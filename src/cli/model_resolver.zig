@@ -8,6 +8,7 @@ const fitq = @import("../loader/fitq.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const st_loader = @import("../loader/safetensors.zig");
+const st_dir = @import("../loader/safetensors_dir.zig");
 const model_config = @import("../loader/model_config.zig");
 const model_pack = @import("../model/pack.zig");
 const qwen4_pack_gguf = @import("../model/qwen4/pack_gguf.zig");
@@ -412,16 +413,37 @@ fn hasHfCheckpointInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []co
     defer allocator.free(params_p);
     if (!pathExists(io, cfg_p) and !pathExists(io, params_p)) return false;
 
-    const shard_files = [_][]const u8{
-        "model.safetensors.index.json",
+    const raw_files = [_][]const u8{
         "model.safetensors",
-        "consolidated.safetensors.index.json",
         "consolidated.safetensors",
     };
-    for (shard_files) |rel| {
+    for (raw_files) |rel| {
         const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });
         defer allocator.free(p);
         if (pathExists(io, p)) return true;
+    }
+
+    const index_files = [_][]const u8{
+        "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
+    };
+    for (index_files) |rel| {
+        const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });
+        defer allocator.free(p);
+        if (!pathExists(io, p)) continue;
+        var sd = st_dir.SafetensorsDir.open(allocator, trimmed) catch continue;
+        defer sd.deinit();
+        if (sd.shard_names.items.len == 0) continue;
+        var all_exist = true;
+        for (sd.shard_names.items) |shard_rel| {
+            const sp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, shard_rel });
+            defer allocator.free(sp);
+            if (!pathExists(io, sp)) {
+                all_exist = false;
+                break;
+            }
+        }
+        if (all_exist) return true;
     }
     return false;
 }
@@ -1388,7 +1410,16 @@ test "resolveOrAcquireModel supports standalone DeepSeek-V4.1 .hix2pack and prun
     try std.testing.expectEqualStrings(pack_path, res_file.pack_path);
     try std.testing.expectEqual(model_config.ModelArch.deepseek41, res_file.config.arch);
 
-    // 2. Directory containing config.json + model.hix2pack (after pruned safetensors)
+    // 2. Directory containing config.json + model.hix2pack + leftover pruned index JSON
+    const idx_path = try std.fmt.allocPrintSentinel(allocator, "{s}/model.safetensors.index.json", .{tmp_dir}, 0);
+    defer {
+        util.common.unlinkZ(idx_path.ptr);
+        allocator.free(idx_path);
+    }
+    const ifd = try util.common.openFd(idx_path.ptr, .write_trunc, 0o600);
+    try util.common.writeAllFd(ifd, "{\"weight_map\":{\"norm.weight\":\"model-00001-of-00001.safetensors\"}}");
+    util.common.closeFd(ifd);
+
     var res_dir = try resolveAndPrepareModel(allocator, io, &env_map, .{
         .model_spec = tmp_dir,
     }, &ow);

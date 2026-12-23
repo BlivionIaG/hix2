@@ -326,17 +326,23 @@ pub fn runTestDeepSeekMxfp(
     try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm, "hix2_mxfp8_w8a16_gemm", 32, 64, 64);
     try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemv, "hix2_mxfp4_gemv_f16", 4, 64, 64);
     try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemv, "hix2_mxfp8_w8a16_gemv", 4, 64, 64);
-    if (device.getKernel(module, "hix2_mxfp4_gemm_64x64")) |_| {
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm_64x64, "hix2_mxfp4_gemm_64x64", 65, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm_64x64, "hix2_mxfp8_w8a16_gemm_64x64", 65, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm, "hix2_mxfp4_gemm_f16", 35, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm, "hix2_mxfp8_w8a16_gemm", 35, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemv, "hix2_mxfp4_gemv_f16", 3, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemv, "hix2_mxfp8_w8a16_gemv", 3, 65, 96);
-    } else |_| {}
-    if (device.getKernel(module, "hix2_mxfp4_gemm_64x128_f16")) |_| {
+    const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
+    try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm, "hix2_mxfp4_gemm_f16", 35, 65, 96);
+    try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm, "hix2_mxfp8_w8a16_gemm", 35, 65, 96);
+    try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemv, "hix2_mxfp4_gemv_f16", 3, 65, 96);
+    try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemv, "hix2_mxfp8_w8a16_gemv", 3, 65, 96);
+    if (is_metal) {
+        if (device.getKernel(module, "hix2_mxfp4_gemm_64x64")) |_| {
+            try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm_64x64, "hix2_mxfp4_gemm_64x64", 65, 65, 96);
+            try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm_64x64, "hix2_mxfp8_w8a16_gemm_64x64", 65, 65, 96);
+        } else |_| {}
+        if (device.getKernel(module, "hix2_mxfp4_gemm_64x128_f16")) |_| {
+            try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm_64x128, "hix2_mxfp4_gemm_64x128_f16", 65, 131, 96);
+            try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm_64x128, "hix2_mxfp8_w8a16_gemm_64x128", 65, 131, 96);
+        } else |_| {}
+    } else {
         try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm_64x128, "hix2_mxfp4_gemm_64x128_f16", 65, 131, 96);
         try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm_64x128, "hix2_mxfp8_w8a16_gemm_64x128", 65, 131, 96);
-    } else |_| {}
+    }
     try out.print("[PASS] deepseek_mxfp: MXFP4/MXFP8 dense kernels within tolerance\n", .{});
 }

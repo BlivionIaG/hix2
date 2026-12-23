@@ -210,8 +210,9 @@ fn runCase(
     const pad_dev = try arena.allocUpload(device, std.mem.asBytes(&r.num_pad), 256);
     const c_dev = try arena.alloc(c.len * @sizeOf(f32), 256);
 
+    const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
     const kern = device.getKernel(module, case.kernel) catch |err| {
-        if (std.mem.indexOf(u8, case.kernel, "x128") != null) return false;
+        if (is_metal and std.mem.indexOf(u8, case.kernel, "x128") != null) return false;
         return err;
     };
     const is_bn128 = std.mem.indexOf(u8, case.kernel, "x128") != null;
@@ -306,11 +307,17 @@ pub fn runTestDeepSeekMxfpMoe(
     out: anytype,
 ) !void {
     const module = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "mxfp_gemm.hsaco");
+    const total_cases: usize = cases.len * 3;
     var ran_cases: usize = 0;
     for (cases) |case| {
         if (try runCase(allocator, device, q, sig, module, mem_kind, out, case)) ran_cases += 3;
     }
-    try out.print("[PASS] deepseek_mxfp_moe: {d}/{d} MXFP4/MXFP8 routed-expert cases within tolerance\n", .{ ran_cases, ran_cases });
+    const skipped = total_cases - ran_cases;
+    if (skipped > 0) {
+        try out.print("[PASS] deepseek_mxfp_moe: {d}/{d} MXFP4/MXFP8 routed-expert cases within tolerance ({d} skipped)\n", .{ ran_cases, total_cases, skipped });
+    } else {
+        try out.print("[PASS] deepseek_mxfp_moe: {d}/{d} MXFP4/MXFP8 routed-expert cases within tolerance\n", .{ ran_cases, total_cases });
+    }
 }
 
 test "MoE fixture covers every route once with valid expert tiles and padding" {

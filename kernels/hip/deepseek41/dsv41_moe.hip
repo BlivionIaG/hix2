@@ -235,46 +235,118 @@ void hix2_ds41_moe_accum(Hix2Ds41MoeAccumArgs a) {
     reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[static_cast<uint64_t>(m) * a.hidden + d] = hix2_f2h_bits(acc);
 }
 
-// Grid: (ceil(n_rows/4), m_tokens, 1), Block: (128, 1, 1) -> 4 Wave32 waves, 1 row per wave.
+__device__ __forceinline__ float ds41_bf16_gemv_step_u4(
+    uint64_t x_va,
+    uint32_t m_row,
+    uint32_t k_cols,
+    uint32_t k_off,
+    const uint32_t (&wp)[4],
+    bool w_is_bf16,
+    float acc
+) {
+    const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(
+        reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(m_row) * k_cols + k_off);
+    const uint32_t xp[4] = { x4.x, x4.y, x4.z, x4.w };
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        if (w_is_bf16) {
+            float x0, x1;
+            hix2_unpack_h2_word(xp[j], x0, x1);
+            acc = fmaf(x0, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu)), acc);
+            acc = fmaf(x1, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16)), acc);
+        } else {
+            acc = hix2_dot2_u32(xp[j], wp[j], acc);
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ void ds41_bf16_gemv_store(
+    uint64_t out_va,
+    uint32_t m_row,
+    uint32_t n_rows,
+    uint32_t n,
+    uint32_t lane,
+    bool out_f32,
+    float acc
+) {
+    const float r = hix2_wave_sum_f32(acc);
+    if (lane == 0u) {
+        const uint64_t o = static_cast<uint64_t>(m_row) * n_rows + n;
+        if (out_f32) reinterpret_cast<G_PTR(float)>(out_va)[o] = r;
+        else reinterpret_cast<G_PTR(uint16_t)>(out_va)[o] = hix2_f2h_bits(r);
+    }
+}
+
+// Grid: (ceil(n_rows/4), m_tokens, 1) when pad0==0, or (ceil(n_rows/4), 1, 1) batched over m=0..m_tokens when pad0!=0.
+// Block: (128, 1, 1) -> 4 Wave32 waves, 1 row per wave.
 extern "C" __global__ __launch_bounds__(128)
 void hix2_ds41_dense_bf16_gemv(Hix2Ds41Bf16GemvArgs a) {
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n = blockIdx.x * 4u + wave;
-    const uint32_t m = blockIdx.y;
-    if (m >= a.m_tokens || n >= a.n_rows) return;
+    if (n >= a.n_rows || a.m_tokens == 0u) return;
 
-    G_CPTR(uint16_t) x = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * a.k_cols;
     G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va) + static_cast<uint64_t>(n) * a.k_cols;
-
-    float acc = 0.0f;
     const uint32_t k_vec = a.k_cols & ~7u;
-    for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
-        const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(x + k);
-        const uint4 w4 = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w + k), 1u);
-        const uint32_t xp[4] = { x4.x, x4.y, x4.z, x4.w };
-        const uint32_t wp[4] = { w4.x, w4.y, w4.z, w4.w };
-        #pragma unroll
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            if (a.w_is_bf16 != 0u) {
-                float x0, x1;
-                hix2_unpack_h2_word(xp[j], x0, x1);
-                acc = fmaf(x0, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu)), acc);
-                acc = fmaf(x1, hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16)), acc);
-            } else {
-                acc = hix2_dot2_u32(xp[j], wp[j], acc);
-            }
+    const bool w_bf16 = (a.w_is_bf16 != 0u);
+    const bool out_f32 = (a.out_f32 != 0u);
+
+    if (a.pad0 == 0u) {
+        const uint32_t m = blockIdx.y;
+        if (m >= a.m_tokens) return;
+        float acc = 0.0f;
+        for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
+            const uint4 w4 = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w + k), 1u);
+            const uint32_t wp[4] = { w4.x, w4.y, w4.z, w4.w };
+            acc = ds41_bf16_gemv_step_u4(a.x_va, m, a.k_cols, k, wp, w_bf16, acc);
         }
+        G_CPTR(uint16_t) x = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * a.k_cols;
+        for (uint32_t k = k_vec + lane; k < a.k_cols; k += 32u) {
+            const float wv = w_bf16 ? hix2_bf16_bits2f(w[k]) : hix2_h_bits2f(w[k]);
+            acc = fmaf(hix2_h_bits2f(x[k]), wv, acc);
+        }
+        ds41_bf16_gemv_store(a.out_va, m, a.n_rows, n, lane, out_f32, acc);
+        return;
     }
-    for (uint32_t k = k_vec + lane; k < a.k_cols; k += 32u) {
-        const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[k]) : hix2_h_bits2f(w[k]);
-        acc = fmaf(hix2_h_bits2f(x[k]), wv, acc);
-    }
-    acc = hix2_wave_sum_f32(acc);
-    if (lane == 0u) {
-        const uint64_t o = static_cast<uint64_t>(m) * a.n_rows + n;
-        if (a.out_f32 != 0u) reinterpret_cast<G_PTR(float)>(a.out_va)[o] = acc;
-        else reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[o] = hix2_f2h_bits(acc);
+
+    if (blockIdx.y != 0u) return;
+    for (uint32_t m0 = 0u; m0 < a.m_tokens; m0 += 8u) {
+        const uint32_t m_cnt = (a.m_tokens - m0 < 8u) ? (a.m_tokens - m0) : 8u;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+        for (uint32_t k = lane * 8u; k < k_vec; k += 256u) {
+            const uint4 w4 = hix2_load_uint4_slc(reinterpret_cast<G_CPTR(uint4)>(w + k), 1u);
+            const uint32_t wp[4] = { w4.x, w4.y, w4.z, w4.w };
+            if (0u < m_cnt) acc0 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 0u, a.k_cols, k, wp, w_bf16, acc0);
+            if (1u < m_cnt) acc1 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 1u, a.k_cols, k, wp, w_bf16, acc1);
+            if (2u < m_cnt) acc2 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 2u, a.k_cols, k, wp, w_bf16, acc2);
+            if (3u < m_cnt) acc3 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 3u, a.k_cols, k, wp, w_bf16, acc3);
+            if (4u < m_cnt) acc4 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 4u, a.k_cols, k, wp, w_bf16, acc4);
+            if (5u < m_cnt) acc5 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 5u, a.k_cols, k, wp, w_bf16, acc5);
+            if (6u < m_cnt) acc6 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 6u, a.k_cols, k, wp, w_bf16, acc6);
+            if (7u < m_cnt) acc7 = ds41_bf16_gemv_step_u4(a.x_va, m0 + 7u, a.k_cols, k, wp, w_bf16, acc7);
+        }
+        for (uint32_t k = k_vec + lane; k < a.k_cols; k += 32u) {
+            const float wv = w_bf16 ? hix2_bf16_bits2f(w[k]) : hix2_h_bits2f(w[k]);
+            G_CPTR(uint16_t) xb = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m0) * a.k_cols + k;
+            if (0u < m_cnt) acc0 = fmaf(hix2_h_bits2f(xb[0u * a.k_cols]), wv, acc0);
+            if (1u < m_cnt) acc1 = fmaf(hix2_h_bits2f(xb[1u * a.k_cols]), wv, acc1);
+            if (2u < m_cnt) acc2 = fmaf(hix2_h_bits2f(xb[2u * a.k_cols]), wv, acc2);
+            if (3u < m_cnt) acc3 = fmaf(hix2_h_bits2f(xb[3u * a.k_cols]), wv, acc3);
+            if (4u < m_cnt) acc4 = fmaf(hix2_h_bits2f(xb[4u * a.k_cols]), wv, acc4);
+            if (5u < m_cnt) acc5 = fmaf(hix2_h_bits2f(xb[5u * a.k_cols]), wv, acc5);
+            if (6u < m_cnt) acc6 = fmaf(hix2_h_bits2f(xb[6u * a.k_cols]), wv, acc6);
+            if (7u < m_cnt) acc7 = fmaf(hix2_h_bits2f(xb[7u * a.k_cols]), wv, acc7);
+        }
+        if (0u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 0u, a.n_rows, n, lane, out_f32, acc0);
+        if (1u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 1u, a.n_rows, n, lane, out_f32, acc1);
+        if (2u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 2u, a.n_rows, n, lane, out_f32, acc2);
+        if (3u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 3u, a.n_rows, n, lane, out_f32, acc3);
+        if (4u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 4u, a.n_rows, n, lane, out_f32, acc4);
+        if (5u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 5u, a.n_rows, n, lane, out_f32, acc5);
+        if (6u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 6u, a.n_rows, n, lane, out_f32, acc6);
+        if (7u < m_cnt) ds41_bf16_gemv_store(a.out_va, m0 + 7u, a.n_rows, n, lane, out_f32, acc7);
     }
 }
 
@@ -398,6 +470,7 @@ __device__ __forceinline__ float ds41_reduce_tok_am_256(
     uint32_t wave,
     uint32_t lane,
     float* s_red) {
+    __syncthreads();
     local_am = hix2_wave_max_f32(local_am);
     if (lane == 0u) s_red[wave] = local_am;
     __syncthreads();

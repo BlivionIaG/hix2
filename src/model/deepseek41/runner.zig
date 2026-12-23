@@ -1984,7 +1984,7 @@ pub const Runner = struct {
                     (if (hm.desc.blk_k >= 64) rk.k.v6_pf_dot4_64x128x64_blk else rk.k.v6_pf_dot4_64x128x64)
                 else
                     null;
-                const dec_pass_k: ?hal.KernelDesc = if (v6_soa and no_cb3) rk.k.v6_decode_i8_soa_coop else rk.k.v6_decode_i8_nosoa;
+                const dec_pass_k: ?hal.KernelDesc = if (v6_soa) (if (no_cb3) rk.k.v6_decode_i8_soa_coop else null) else rk.k.v6_decode_i8_nosoa;
                 if (is_plain8_bm64) {
                     try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (two_pass_k != null and dec_pass_k != null) {
@@ -3316,7 +3316,7 @@ pub const Runner = struct {
                                 .pad0 = 0,
                             };
                             if (mtl != null and sub_m >= 2) {
-                                try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 15) / 16, 1 }, .{ 128, 1, 1 }, idx_args);
+                                try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_args);
                             } else if (mtl != null and idx_dim == 128 and idx_heads <= 32 and mtl.?.indexer_score_m1_nax != null) {
                                 try self.sub(rk, mtl.?.indexer_score_m1_nax.?, .{ (max_c_rows + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, idx_args);
                                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
@@ -3762,6 +3762,8 @@ pub const Runner = struct {
                             .limit = mc.swiglu_limit,
                             .pad0 = 0,
                         });
+                        try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens >= 64 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0 and
                         (sw1.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and (sw3.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
                         sw1.hi2v6.desc.blk_k == 0 and sw3.hi2v6.desc.blk_k == 0 and
@@ -3807,6 +3809,8 @@ pub const Runner = struct {
                             .limit = mc.swiglu_limit,
                             .pad0 = 0,
                         });
+                        try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                         try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
@@ -4351,6 +4355,14 @@ pub const Runner = struct {
                 } else {
                     var worker_errs: [abi.HIX2_TP_MAX_WORLD]?anyerror = @splat(null);
                     var threads: [abi.HIX2_TP_MAX_WORLD]?std.Thread = @splat(null);
+                    errdefer {
+                        for (1..self.ranks.len) |rj| {
+                            if (threads[rj]) |th| {
+                                th.join();
+                                threads[rj] = null;
+                            }
+                        }
+                    }
                     for (1..self.ranks.len) |ri| {
                         threads[ri] = try std.Thread.spawn(.{}, runRankMoEOffloadWorker, .{
                             self,
@@ -4367,7 +4379,10 @@ pub const Runner = struct {
                     }
                     const r0_res = self.runRankMoEOffloadWaves(&self.ranks[0], li, m_tokens, tk, h, mc.swiglu_limit, ne, pairs);
                     for (1..self.ranks.len) |ri| {
-                        if (threads[ri]) |th| th.join();
+                        if (threads[ri]) |th| {
+                            th.join();
+                            threads[ri] = null;
+                        }
                     }
                     try r0_res;
                     for (1..self.ranks.len) |ri| {

@@ -26,6 +26,7 @@ const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
+const ds41_mtp = @import("../model/deepseek41/mtp.zig");
 const ds41_weights = @import("../model/deepseek41/weights.zig");
 const ds41_runner = @import("../model/deepseek41/runner.zig");
 const modernbert_engine = @import("../model/modernbert/engine.zig");
@@ -1847,6 +1848,7 @@ pub fn resolveDs41HostRamCheck(
     explicit_ram_budget_mb: usize,
     tp_world: u32,
     per_rank_cold_bytes: u64,
+    host_embed_total_bytes: u64,
     has_spill_dir: bool,
 ) Ds41HostRamPlan {
     const w: u64 = @max(@as(u64, 1), tp_world);
@@ -1865,16 +1867,18 @@ pub fn resolveDs41HostRamCheck(
         std.math.maxInt(u64);
 
     const eff_usable = @min(host_usable, explicit_total);
+    const embed_fits = host_embed_total_bytes <= eff_usable;
+    const cold_usable: u64 = eff_usable -| host_embed_total_bytes;
     const per_rank_mb: usize = if (eff_usable == std.math.maxInt(u64))
         0
-    else if (explicit_ram_budget_mb > 0 and eff_usable == explicit_total)
-        perRankRamBudgetMb(explicit_ram_budget_mb, tp_world)
+    else if (cold_usable == 0)
+        1
     else
-        @max(@as(usize, 1), @as(usize, @intCast((eff_usable / w) / miB)));
+        @max(@as(usize, 1), @as(usize, @intCast((cold_usable / w) / miB)));
 
-    const fits_without_spill = (total_cold <= eff_usable);
+    const fits_without_spill = embed_fits and (total_cold <= cold_usable);
     return .{
-        .ok = has_spill_dir or fits_without_spill,
+        .ok = embed_fits and (has_spill_dir or fits_without_spill),
         .total_cold_bytes = total_cold,
         .usable_ram_bytes = eff_usable,
         .per_rank_ram_mb = per_rank_mb,
@@ -1943,12 +1947,31 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     defer spill.deinit();
 
     if (c.topo.backend != .metal) {
-        var fp = try ds41_weights.measureModelFootprint(c.allocator, pfp, c.active_model_cfg, @intCast(c.tp_world), 0);
+        var fp = try ds41_weights.measureModelFootprintEx(c.allocator, pfp, c.active_model_cfg, @intCast(c.tp_world), 0, ecfg.allow_no_engram);
         defer fp.deinit(c.allocator);
 
+        const qmode_hint = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
+        const has_engram_hint = ((c.active_model_cfg.engram_layer_mask != 0 or c.active_model_cfg.engram_layer_ids_len > 0) and !ecfg.allow_no_engram);
+        const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0 and c.tp_world == 1);
+        const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
+            try ds41_mtp.MtpWeights.estimateDirectoryFootprint(c.allocator, pfp, &c.active_model_cfg, default_chunk)
+        else
+            .{};
+        const has_mtp_active = has_mtp_hint and (mtp_fp.weights_bytes > 0);
+        const mem_avail = qwen4_runner.qsa_kvstream.readLinuxMemAvailableBytes();
+        const host_embed_total_bytes: u64 = fp.embed_bytes *| @as(u64, c.tp_world);
+        const host_embed_fits = resolveDs41HostRamCheck(
+            mem_avail,
+            c.ram_budget_mb,
+            c.tp_world,
+            0,
+            host_embed_total_bytes,
+            c.spill_dir != null,
+        ).ok;
+
         const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
-        const base_full_weights: u64 = fp.nonMoeBytes() + fp.experts_resident_bytes;
-        const base_off_weights: u64 = fp.nonMoeBytes();
+        const base_full_weights: u64 = fp.nonMoeBytes() +| fp.experts_resident_bytes +| mtp_fp.weights_bytes;
+        const base_off_weights: u64 = fp.nonMoeBytes() +| mtp_fp.weights_bytes;
 
         var max_pb: u64 = 0;
         for (fp.layer_geoms) |g| max_pb = @max(max_pb, g.slot_stride_bytes);
@@ -1961,11 +1984,13 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             computeQwen4MoeOffloadBudget(&c.active_model_cfg, base_full_weights, base_off_weights, pct, min_pool)
         else
             null;
-        const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
-
-        const qmode_hint = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
-        const has_engram_hint = (c.active_model_cfg.engram_layer_mask != 0 and !ecfg.allow_no_engram);
-        const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0 and c.tp_world == 1);
+        const effective_ram_budget_mb: usize = blk_rb: {
+            if (c.ram_budget_mb == 0) break :blk_rb 0;
+            const host_embed_mb: usize = @intCast((host_embed_total_bytes + 1024 * 1024 - 1) / (1024 * 1024));
+            if (ecfg.host_embed) break :blk_rb @max(@as(usize, 1), c.ram_budget_mb -| host_embed_mb);
+            break :blk_rb c.ram_budget_mb;
+        };
+        const per_rank_ram_mb = perRankRamBudgetMb(effective_ram_budget_mb, c.tp_world);
 
         const ds41MemFloor = struct {
             fn calc(
@@ -1974,6 +1999,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 is_mtl: bool,
                 engram_h: bool,
                 mtp_h: bool,
+                mtp_rt_b: u64,
                 qm: ds41_weights.QuantMode,
                 max_s: u32,
                 chk: u32,
@@ -1986,7 +2012,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 };
                 const kv = ds41_runner.KvState.estimateBytes(mc_ptr, rc);
                 const scr = ds41_runner.Runner.estimateScratchBytesEx(mc_ptr, rc, tp_world, 0, is_mtl, engram_h, mtp_h, qm);
-                return .{ .kv = kv, .scratch = scr, .floor = kv +| scr };
+                return .{ .kv = kv, .scratch = scr, .floor = kv +| scr +| mtp_rt_b };
             }
         }.calc;
 
@@ -2001,16 +2027,16 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (explicit_moe_mb == null) {
             const init_he = (c.host_embed_opt == @as(?bool, true));
             const init_full = if (init_he) base_full_weights -| fp.embed_bytes else base_full_weights;
-            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_hint, qmode_hint, ecfg.max_seq_len, default_chunk, ecfg.allow_no_engram);
+            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, default_chunk, ecfg.allow_no_engram);
             budget = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, @min(init_full +| probe_floor.floor, base_off_weights +| probe_floor.floor +| min_pool));
 
-            const he_modes: []const bool = if (c.host_embed_opt != null or fp.embed_bytes == 0)
+            const he_modes: []const bool = if (c.host_embed_opt != null or fp.embed_bytes == 0 or !host_embed_fits)
                 &.{init_he}
             else
                 &.{ false, true };
             var found_resident = false;
             for ([_]u32{ default_chunk, @min(default_chunk, 1024), @min(default_chunk, 512), @min(default_chunk, 256) }) |cand_chk| {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_hint, qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram);
                 for (he_modes) |cand_he| {
                     // Only allow auto host_embed when moving embed.weight saves VRAM cleanly (check chunk=2048/1024 before chunk=512 dev).
                     if (cand_chk == default_chunk or cand_he or he_modes.len == 1) {
@@ -2053,11 +2079,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (!offload_plan.can_fit) {
             ecfg.max_chunk = default_chunk;
             while (true) {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_hint, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram);
                 kv_per_slot = fl.kv;
                 scratch_b = fl.scratch;
                 const fixed_floor = fl.floor;
-                const desired_kv_floor = scratch_b +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
+                const desired_kv_floor = scratch_b +| mtp_fp.runtimeBytes() +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
                 wait_target = if (explicit_moe_mb) |mb|
                     (if (mb > 0) off_weights +| fixed_floor +| (@as(u64, mb) * 1024 * 1024) else full_weights +| fixed_floor)
                 else
@@ -2089,6 +2115,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             });
             return error.OutOfMemory;
         }
+        const active_host_embed_bytes: u64 = if (ecfg.host_embed) host_embed_total_bytes else 0;
         if (offload_plan.moe_offload_vram_mb > 0) {
             if (c.spill_dir != null) {
                 spill = try resolveSpillPaths(c.allocator, c.io, c.spill_dir);
@@ -2103,22 +2130,22 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     .min_slots_per_layer = min_vram_slots,
                 },
             );
-            const mem_avail = qwen4_runner.qsa_kvstream.readLinuxMemAvailableBytes();
             const ram_check = resolveDs41HostRamCheck(
                 mem_avail,
                 c.ram_budget_mb,
                 c.tp_world,
                 per_rank_cold_bytes,
+                active_host_embed_bytes,
                 c.spill_dir != null,
             );
             if (!ram_check.ok) {
                 try out.print(
-                    "Error: deepseek41 MoE offload requires {d:.2} GiB host backing across TP={d} ({d:.2} GiB/rank), " ++
-                        "exceeding safe host RAM limit {d:.2} GiB (MemAvailable={d:.2} GiB); pass --spill-dir <path> and --ram-budget-mb <mb>\n",
+                    "Error: deepseek41 host RAM requirement ({d:.2} GiB cold MoE + {d:.2} GiB host embed across TP={d}) " ++
+                        "exceeds safe host RAM limit {d:.2} GiB (MemAvailable={d:.2} GiB); pass --spill-dir <path> and --ram-budget-mb <mb>\n",
                     .{
                         @as(f64, @floatFromInt(ram_check.total_cold_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                        @as(f64, @floatFromInt(active_host_embed_bytes)) / (1024.0 * 1024.0 * 1024.0),
                         c.tp_world,
-                        @as(f64, @floatFromInt(per_rank_cold_bytes)) / (1024.0 * 1024.0 * 1024.0),
                         @as(f64, @floatFromInt(ram_check.usable_ram_bytes)) / (1024.0 * 1024.0 * 1024.0),
                         @as(f64, @floatFromInt(mem_avail orelse ram_check.usable_ram_bytes)) / (1024.0 * 1024.0 * 1024.0),
                     },
@@ -2138,6 +2165,28 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 scratch_b / (1024 * 1024),
                 @as(f64, @floatFromInt(budget)) / (1024.0 * 1024.0 * 1024.0),
             });
+        } else if (active_host_embed_bytes > 0) {
+            const he_ram_check = resolveDs41HostRamCheck(
+                mem_avail,
+                c.ram_budget_mb,
+                c.tp_world,
+                0,
+                active_host_embed_bytes,
+                c.spill_dir != null,
+            );
+            if (!he_ram_check.ok) {
+                try out.print(
+                    "Error: deepseek41 host embeddings require {d:.2} GiB across TP={d}, " ++
+                        "exceeding safe host RAM limit {d:.2} GiB (MemAvailable={d:.2} GiB)\n",
+                    .{
+                        @as(f64, @floatFromInt(active_host_embed_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                        c.tp_world,
+                        @as(f64, @floatFromInt(he_ram_check.usable_ram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                        @as(f64, @floatFromInt(mem_avail orelse he_ram_check.usable_ram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                    },
+                );
+                return error.OutOfHostRam;
+            }
         }
 
         const w_active: u64 = if (ecfg.moe_offload_vram_mb > 0)
@@ -2151,12 +2200,14 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         }
     }
 
+    var hal_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+    const dev_indices = collectHalDevIndices(c.topo, c.tp_world, &hal_devs);
     const eng = try ds41_engine.DeepSeek41Engine.initEx(
         c.allocator,
         c.io,
         c.device,
         c.topo,
-        c.gpu_ids[0..c.tp_world],
+        dev_indices,
         c.q,
         opts.sig,
         c.hsaco_dir,
@@ -2199,6 +2250,14 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         }.log,
         out,
     );
+}
+
+fn collectHalDevIndices(topo: hal.TopologyInfo, tp_world: u32, out: *[abi.HIX2_TP_MAX_WORLD]u32) []const u32 {
+    const n: usize = @intCast(tp_world);
+    for (0..n) |ri| {
+        out[ri] = topo.gpus[ri].dev_idx;
+    }
+    return out[0..n];
 }
 
 pub const Lfm3ServeOpts = struct {
@@ -5174,20 +5233,40 @@ test "deepseek41 host RAM OOM guard blocks unspillable overflow and budgets spil
     const giB: u64 = 1024 * 1024 * 1024;
     // 64 GiB MemAvailable -> reserves 20% (12.8 GiB) -> ~51.2 GiB usable.
     // Requiring 12 GiB/rank × 8 ranks = 96 GiB without --spill-dir must fail fast.
-    const oom = resolveDs41HostRamCheck(64 * giB, 0, 8, 12 * giB, false);
+    const oom = resolveDs41HostRamCheck(64 * giB, 0, 8, 12 * giB, 0, false);
     try std.testing.expect(!oom.ok);
     try std.testing.expectEqual(@as(u64, 96 * giB), oom.total_cold_bytes);
     try std.testing.expect(oom.per_rank_ram_mb > 0);
 
     // Same setup WITH --spill-dir passes and sets finite per_rank_ram_mb preserving headroom (not maxInt).
-    const spill_ok = resolveDs41HostRamCheck(64 * giB, 0, 8, 12 * giB, true);
+    const spill_ok = resolveDs41HostRamCheck(64 * giB, 0, 8, 12 * giB, 0, true);
     try std.testing.expect(spill_ok.ok);
     try std.testing.expect(spill_ok.per_rank_ram_mb <= (52 * 1024) / 8);
 
     // 500 GiB MemAvailable cleanly fits 6 GiB/rank × 8 = 48 GiB without spill and caps auto RAM at 400 GiB / 8 = 50 GiB.
-    const roomy = resolveDs41HostRamCheck(500 * giB, 0, 8, 6 * giB, false);
+    const roomy = resolveDs41HostRamCheck(500 * giB, 0, 8, 6 * giB, 0, false);
     try std.testing.expect(roomy.ok);
     try std.testing.expectEqual(@as(usize, 50 * 1024), roomy.per_rank_ram_mb);
+
+    // Host embeddings subtract from usable RAM before MoE pager budget, even when --spill-dir is provided.
+    const embed_oom = resolveDs41HostRamCheck(64 * giB, 10_000, 8, 1 * giB, 12 * giB, true);
+    try std.testing.expect(!embed_oom.ok);
+    const embed_fit = resolveDs41HostRamCheck(500 * giB, 20_480, 8, 1 * giB, 10_240 * 1024 * 1024, false);
+    try std.testing.expect(embed_fit.ok);
+    try std.testing.expectEqual(@as(usize, 1280), embed_fit.per_rank_ram_mb);
+}
+
+test "collectHalDevIndices maps nonzero physical --gpus selections to logical HAL ranks" {
+    var topo = hal.TopologyInfo{
+        .backend = .kfd_aql,
+        .num_gpus = 2,
+        .gpus = undefined,
+    };
+    topo.gpus[0] = .{ .dev_idx = 0, .gpu_id = 400, .drm_render_minor = 132, .simd_count = 144, .gfx_target = 103000, .location_id = 0, .vram_bytes = 32 * 1024 * 1024 * 1024 };
+    topo.gpus[1] = .{ .dev_idx = 1, .gpu_id = 500, .drm_render_minor = 133, .simd_count = 144, .gfx_target = 103000, .location_id = 0, .vram_bytes = 32 * 1024 * 1024 * 1024 };
+    var buf: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+    const devs = collectHalDevIndices(topo, 2, &buf);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, devs);
 }
 
 test {

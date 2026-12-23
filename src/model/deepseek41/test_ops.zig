@@ -2313,6 +2313,10 @@ fn benchRdnaHi2V6Gate3(
         const rf: f32 = @floatCast(@as(f16, @bitCast(r_u)));
         const gf: f32 = @floatCast(@as(f16, @bitCast(g_u)));
         const tf: f32 = @floatCast(@as(f16, @bitCast(t_u)));
+        if (!std.math.isFinite(rf) or !std.math.isFinite(gf) or !std.math.isFinite(tf)) {
+            try out.print("PARITY FAIL cid=6 non-finite output ref={e} got={e} twopass={e}\n", .{ rf, gf, tf });
+            return error.VerificationFailed;
+        }
         const d1 = @abs(rf - gf);
         const d2 = @abs(rf - tf);
         if (d1 > c6_max_abs) c6_max_abs = d1;
@@ -2553,6 +2557,13 @@ fn benchRdnaHi2V6Gate3(
         try out.print("PARITY FAIL clamped_swiglu_fwht_i8 max_i8={d} at ({d},{d}) ref={d} got={d} sc_ref={e} sc_got={e}\n", .{ sw_i8_diff, br, bc, sw_ri8_h[sw_bad_idx], sw_gi8_h[sw_bad_idx], sw_rsc_h[br], sw_gsc_h[br] });
         return error.VerificationFailed;
     }
+    for (sw_rsc_h, sw_gsc_h, 0..) |sr, sg, ri| {
+        const sc_tol = @max(@as(f32, 1e-4), @abs(sr) * 1e-3);
+        if (!std.math.isFinite(sr) or !std.math.isFinite(sg) or @abs(sr - sg) > sc_tol) {
+            try out.print("PARITY FAIL clamped_swiglu_fwht_i8 scale row={d} sc_ref={e} sc_got={e}\n", .{ ri, sr, sg });
+            return error.VerificationFailed;
+        }
+    }
 
     const t_sw_unfused = std.Io.Timestamp.now(io, .awake);
     for (0..8) |_| {
@@ -2614,13 +2625,17 @@ fn benchRdnaHi2V6Gate3(
     try device.waitSignal(q, sig, 5_000_000_000);
     const sw_fused_ms = @as(f64, @floatFromInt(t_sw_fused.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 8.0);
 
+    const rn_in_d = try arena.alloc(@as(usize, sw_rows) * K * 2, 256);
+    const rn_w_d = try arena.alloc(@as(usize, K) * 2, 256);
+    const rn_f16_d = try arena.alloc(@as(usize, sw_rows) * K * 2, 256);
+    const rn_i8_d = try arena.alloc(@as(usize, sw_rows) * K, 256);
     const t_rn_fused = std.Io.Timestamp.now(io, .awake);
     for (0..8) |_| {
         try device.submitKernelEx(q, k_rmsnorm_fwht, .{ sw_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41RmsNormFwhtArgs{
-            .x_va = sw_gate_d.va,
-            .w_va = sw_up_d.va,
-            .out_f16_va = sw_tmp_d.va,
-            .out_i8_va = sw_got_i8.va,
+            .x_va = rn_in_d.va,
+            .w_va = rn_w_d.va,
+            .out_f16_va = rn_f16_d.va,
+            .out_i8_va = rn_i8_d.va,
             .out_sc_va = sw_got_sc.va,
             .prev_gates_va = 0,
             .m_tokens = sw_rows,

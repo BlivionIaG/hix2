@@ -1032,13 +1032,16 @@ pub fn main(init: std.process.Init) !void {
         try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_deepseek_engram_mtp) {
+        var engram_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        const n_engram = @min(topo.num_gpus, abi.HIX2_TP_MAX_WORLD);
+        for (0..n_engram) |i| engram_devs[i] = topo.gpus[i].dev_idx;
         try deepseek_engram_mtp_test.runTestDeepSeekEngramMtp(
             allocator,
             io,
             device,
             q,
             &sig,
-            gpu_list,
+            engram_devs[0..n_engram],
             hsaco_dir,
             mem_kind,
             pack_file_path,

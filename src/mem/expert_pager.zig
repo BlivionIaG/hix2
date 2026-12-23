@@ -2334,7 +2334,7 @@ pub const Ds41MoePager = struct {
                 @intCast(g.total_expert_bytes)
             else
                 stride * @as(u64, n_experts);
-            const est = @min(cold_count * stride, (layer_total * cold_count + n_experts - 1) / n_experts + cold_count * 4096);
+            const est = @min(cold_count * stride, layer_total);
             total +|= est;
         }
         return total;
@@ -2491,9 +2491,9 @@ pub const Ds41MoePager = struct {
                 if (dev.allocMem(cfg.dev_idx, sdma_batch_bytes, .host_pinned)) |sb| {
                     if (sb.host_ptr != null) {
                         if (dev.allocSignal(cfg.dev_idx)) |sig| {
-                            sdma_segs = try allocator.alloc(hal.SdmaCopySeg, sdma_max_segs);
                             sdma_stage_buf = sb;
                             sdma_sig = sig;
+                            sdma_segs = try allocator.alloc(hal.SdmaCopySeg, sdma_max_segs);
                         } else |_| {
                             dev.freeMem(sb);
                         }
@@ -2616,7 +2616,11 @@ pub const Ds41MoePager = struct {
             sig,
             .{ .lane = .bulk, .yield_on_gate = true },
         );
-        try dev.waitSignal(.{ .dev_idx = self.dev_idx, .idx = std.math.maxInt(usize) }, sig, 10_000_000_000);
+        dev.waitSignal(.{ .dev_idx = self.dev_idx, .idx = std.math.maxInt(usize) }, sig, 10_000_000_000) catch |err| {
+            self.sdma_cursor = 0;
+            self.sdma_seg_len = 0;
+            return err;
+        };
         self.sdma_cursor = 0;
         self.sdma_seg_len = 0;
     }
@@ -2817,9 +2821,31 @@ pub const Ds41MoePager = struct {
         self.sdma_cursor = 0;
         self.sdma_seg_len = 0;
         const can_sdma_batch = (self.device != null and self.sdma_stage_buf != null and self.sdma_sig != null);
+        const RollbackRec = struct {
+            eid: u32,
+            slot: usize,
+            prev_eid: u32,
+            prev_used: u64,
+        };
+        var rollbacks: std.ArrayListUnmanaged(RollbackRec) = .empty;
+        defer rollbacks.deinit(self.allocator);
+        var committed = false;
         errdefer {
             self.sdma_cursor = 0;
             self.sdma_seg_len = 0;
+            if (!committed) {
+                var ri = rollbacks.items.len;
+                while (ri > 0) {
+                    ri -= 1;
+                    const rb = rollbacks.items[ri];
+                    ls.eid_to_slot[rb.eid] = NONE;
+                    ls.slot_to_eid[rb.slot] = rb.prev_eid;
+                    ls.slot_last_used[rb.slot] = rb.prev_used;
+                    if (rb.prev_eid != NONE) {
+                        ls.eid_to_slot[rb.prev_eid] = @intCast(rb.slot);
+                    }
+                }
+            }
         }
 
         var last_write: ?LastDescWrite = null;
@@ -2844,10 +2870,9 @@ pub const Ds41MoePager = struct {
                 }
             }
             const vs = victim_slot orelse return error.NoAvailableVramSlot;
-            if (ls.slot_to_eid[vs] != NONE) {
-                ls.eid_to_slot[ls.slot_to_eid[vs]] = NONE;
-                self.stats.evictions_clean += 1;
-            }
+            const prev_eid = ls.slot_to_eid[vs];
+            const prev_used = ls.slot_last_used[vs];
+            const evicted_prev = (prev_eid != NONE);
 
             const ex = &ls.experts[eid];
             const src_slice: []const u8 = switch (ex.tier) {
@@ -2912,12 +2937,23 @@ pub const Ds41MoePager = struct {
                 self.stats.bytes_h2d += src_slice.len;
             }
 
+            try rollbacks.append(self.allocator, .{
+                .eid = eid,
+                .slot = vs,
+                .prev_eid = prev_eid,
+                .prev_used = prev_used,
+            });
+            if (evicted_prev) {
+                ls.eid_to_slot[prev_eid] = NONE;
+                self.stats.evictions_clean += 1;
+            }
             ls.eid_to_slot[eid] = @intCast(vs);
             ls.slot_to_eid[vs] = eid;
             ls.slot_last_used[vs] = clk;
         }
         try self.flushSdmaBatch();
         try flushDescBar(self.device, last_write);
+        committed = true;
     }
 };
 

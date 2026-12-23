@@ -273,14 +273,16 @@ pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_ran
     else
         mc.intermediate_size;
     const sh_tp_ok = (tp_world == 1) or
-        ((sh_inter % tp_world) == 0 and ((sh_inter / tp_world) % quant_align) == 0);
+        ((sh_inter % tp_world) == 0 and ((sh_inter / tp_world) % quant_align) == 0 and
+            (mc.hi2_blk_k == 0 or ((sh_inter / tp_world) % mc.hi2_blk_k) == 0));
     const shared_inter_loc = if (sh_tp_ok) sh_inter / tp_world else sh_inter;
     const shared_inter_start = if (sh_tp_ok) tp_rank * shared_inter_loc else 0;
 
     const inter = mc.intermediate_size;
     const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
     const moe_tp_ok = (tp_world == 1) or
-        (!moe_ep_ok and (inter % tp_world) == 0 and ((inter / tp_world) % quant_align) == 0);
+        (!moe_ep_ok and (inter % tp_world) == 0 and ((inter / tp_world) % quant_align) == 0 and
+            (mc.hi2_blk_k == 0 or ((inter / tp_world) % mc.hi2_blk_k) == 0));
     if (!moe_ep_ok and !moe_tp_ok) {
         return error.UnsupportedTpGeometry;
     }
@@ -1480,6 +1482,7 @@ fn measureLayerDenseBytes(
 }
 
 fn measureLayerExpertGeom(
+    allocator: std.mem.Allocator,
     src: TensorSource,
     mc: *const model_config.ModelConfig,
     qmode: QuantMode,
@@ -1499,12 +1502,22 @@ fn measureLayerExpertGeom(
             var sum_e: usize = 0;
             inline for (.{ "w1", "w3", "w2" }) |part| {
                 const p = try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.{s}", .{ layer, geid, part });
-                const raw_b: usize = @intCast(try hi2_blob.measureSingleHi2V6BlobBytes(src.dir, p, mc.hi2_rot_in, mc.hi2_blk_k));
-                const scaled_b = if (plan.moe_inter_local < mc.intermediate_size)
-                    @max(@as(usize, 256), (raw_b * plan.moe_inter_local) / mc.intermediate_size + 4096)
+                const is_w2 = comptime std.mem.eql(u8, part, "w2");
+                const exact_b: usize = @intCast(if (!plan.moe_is_ep and plan.moe_inter_local < mc.intermediate_size)
+                    try hi2_blob.measureSingleHi2V6BlobSlicedBytes(
+                        allocator,
+                        src.dir,
+                        p,
+                        mc.hi2_rot_in,
+                        mc.hi2_blk_k,
+                        if (is_w2) 0 else plan.moe_inter_start,
+                        if (is_w2) 0 else plan.moe_inter_local,
+                        if (is_w2) plan.moe_inter_start else 0,
+                        if (is_w2) plan.moe_inter_local else 0,
+                    )
                 else
-                    raw_b;
-                sum_e += align256(scaled_b);
+                    try hi2_blob.measureSingleHi2V6BlobBytes(src.dir, p, mc.hi2_rot_in, mc.hi2_blk_k));
+                sum_e += align256(exact_b);
             }
             max_expert_bytes = @max(max_expert_bytes, sum_e);
             total_expert_bytes += sum_e;
@@ -1563,12 +1576,34 @@ pub const ModelFootprint = struct {
     }
 };
 
+fn isEngramLayerConfigured(mc: *const model_config.ModelConfig, layer: u32) bool {
+    if (mc.engram_layer_ids_len > 0) {
+        for (mc.engram_layer_ids[0..mc.engram_layer_ids_len]) |lid| {
+            if (lid == layer) return true;
+        }
+        return false;
+    }
+    if (layer >= 64) return false;
+    return (mc.engram_layer_mask & (@as(u64, 1) << @intCast(layer))) != 0;
+}
+
 pub fn measureModelFootprint(
     allocator: std.mem.Allocator,
     model_path: []const u8,
     mc: model_config.ModelConfig,
     tp_world: u32,
     tp_rank: u32,
+) !ModelFootprint {
+    return measureModelFootprintEx(allocator, model_path, mc, tp_world, tp_rank, false);
+}
+
+pub fn measureModelFootprintEx(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    mc: model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    allow_no_engram: bool,
 ) !ModelFootprint {
     const qmode = try QuantMode.fromModelConfig(&mc);
     const plan = try planTpSharding(&mc, tp_world, tp_rank);
@@ -1597,11 +1632,16 @@ pub fn measureModelFootprint(
     var dense_b: usize = 0;
     const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
     errdefer allocator.free(layer_geoms);
+    const has_engram_cfg = !allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
     var exp_b: usize = 0;
     for (0..mc.num_hidden_layers) |li| {
         const l: u32 = @intCast(li);
-        dense_b += try measureLayerDenseBytes(src, &mc, qmode, plan, l);
-        const g = try measureLayerExpertGeom(src, &mc, qmode, plan, l);
+        const engram_b: usize = if (has_engram_cfg and src == .dir and isEngramLayerConfigured(&mc, l))
+            try measureEngramLayerBytes(allocator, src.dir, l)
+        else
+            0;
+        dense_b += (try measureLayerDenseBytes(src, &mc, qmode, plan, l)) + engram_b;
+        const g = try measureLayerExpertGeom(allocator, src, &mc, qmode, plan, l);
         layer_geoms[li] = g;
         const layer_res_exp = if (qmode == .hi2_v6)
             (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * plan.n_experts_local)
@@ -1884,7 +1924,7 @@ pub fn loadFromPathEx(
     const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
     defer allocator.free(layer_geoms);
     for (0..mc.num_hidden_layers) |li| {
-        layer_geoms[li] = try measureLayerExpertGeom(src, &mc, qmode, plan, @intCast(li));
+        layer_geoms[li] = try measureLayerExpertGeom(allocator, src, &mc, qmode, plan, @intCast(li));
     }
 
     var pager_opt: ?*expert_pager.Ds41MoePager = null;
@@ -2121,18 +2161,72 @@ pub fn loadFromPathEx(
 
         const wo_a_groups = try allocator.alloc(Ds41Mat, plan.o_groups_local);
         errdefer allocator.free(wo_a_groups);
-        for (0..plan.o_groups_local) |gl| {
-            const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
-            wo_a_groups[gl] = try loadDs41Mat(
+        const woa_pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{l});
+        if (qmode == .hi2_v6) {
+            if (src != .dir) return error.UnsupportedPackFormat;
+            const full_woa_blob = try hi2_blob.packSingleHi2V6BlobFromDir(
                 allocator,
-                device,
-                &l_arena,
-                src,
-                &mc,
-                qmode,
-                try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{l}),
-                .{ .row_start = g_global * o_rank, .row_count = o_rank },
+                src.dir,
+                woa_pfx,
+                mc.hi2_rot_in,
+                mc.hi2_rot_out,
+                mc.hi2_outer_svh,
+                mc.hi2_col_seed,
+                mc.hi2_row_seed,
+                mc.hi2_blk_k,
             );
+            defer allocator.free(full_woa_blob);
+            for (0..plan.o_groups_local) |gl| {
+                const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
+                const g_blob = try hi2_v6.sliceHi2V6BlobRowSharded(allocator, full_woa_blob, g_global * o_rank, o_rank);
+                defer allocator.free(g_blob);
+                wo_a_groups[gl] = .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, &l_arena, g_blob, true) };
+            }
+        } else {
+            var lk = try openMxfpMatrix(allocator, src, &mc, woa_pfx);
+            defer lk.deinit();
+            const sc_elem_b: usize = if (lk.sc_view) |sv| sv.meta.dtype.byteSize() else 1;
+            for (0..plan.o_groups_local) |gl| {
+                const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
+                var sl = try extractSlicedMxfp(
+                    allocator,
+                    lk.q_view.bytes,
+                    if (lk.sc_view) |sv| sv.bytes else null,
+                    lk.rows,
+                    lk.cols,
+                    lk.is_unquantized,
+                    lk.q_view.meta.dtype == .bf16,
+                    lk.is_fp4,
+                    lk.tiled_32,
+                    lk.group_size,
+                    lk.scale_mode,
+                    sc_elem_b,
+                    .{ .row_start = g_global * o_rank, .row_count = o_rank },
+                );
+                defer sl.deinit();
+                if (sl.is_unquantized) {
+                    const s = try l_arena.allocUpload(device, sl.q_bytes, 256);
+                    wo_a_groups[gl] = .{ .f16_or_bf16 = .{
+                        .va = s.va,
+                        .rows = sl.rows,
+                        .cols = sl.cols,
+                        .is_bf16 = sl.is_bf16,
+                        .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
+                    } };
+                } else {
+                    const q_slice = try l_arena.allocUpload(device, sl.q_bytes, 256);
+                    const sc_slice = try l_arena.allocUpload(device, sl.sc_bytes, 256);
+                    const gm = MxfpMatrixGpu{
+                        .b_q_va = q_slice.va,
+                        .b_sc_va = sc_slice.va,
+                        .rows = sl.rows,
+                        .cols = sl.cols,
+                        .group_size = sl.group_size,
+                        .scale_mode = sl.scale_mode,
+                    };
+                    wo_a_groups[gl] = if (sl.is_fp4) .{ .mxfp4 = gm } else .{ .mxfp8 = gm };
+                }
+            }
         }
         const wo_a_descs_va: u64 = if (qmode == .hi2_v6) blk: {
             const ds = try allocator.alloc(abi.Hix2Hi2V6Desc, plan.o_groups_local);
@@ -3260,9 +3354,93 @@ test "deepseek41 HI2 footprint uses exact total_expert_bytes and proportional sh
     var sdir = try SafetensorsDir.open(allocator, tmp_dir);
     defer sdir.deinit();
     const plan = try planTpSharding(&mc, 1, 0);
-    const geom = try measureLayerExpertGeom(.{ .dir = &sdir }, &mc, .hi2_v6, plan, 0);
+    const geom = try measureLayerExpertGeom(allocator, .{ .dir = &sdir }, &mc, .hi2_v6, plan, 0);
     try std.testing.expect(geom.total_expert_bytes > 0);
     try std.testing.expect(geom.total_expert_bytes < geom.slot_stride_bytes * 4);
+}
+
+test "deepseek41 measureModelFootprintEx includes Engram tensors unless allow_no_engram is set" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_dir_buf: [256]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrint(&tmp_dir_buf, "/tmp/hix2_ds41_eng_fp_{d}", .{std.c.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    var mc = model_config.ModelConfig{};
+    mc.num_hidden_layers = 1;
+    mc.hidden_size = 32;
+    mc.intermediate_size = 32;
+    mc.shared_expert_intermediate_size = 32;
+    mc.n_routed_experts = 1;
+    mc.vocab_size = 32;
+    mc.num_attention_heads = 1;
+    mc.num_key_value_heads = 1;
+    mc.head_dim = 32;
+    mc.q_lora_rank = 32;
+    mc.o_lora_rank = 32;
+    mc.o_groups = 1;
+    mc.indexer_n_heads = 1;
+    mc.indexer_head_dim = 32;
+    mc.quant_format = .mxfp8;
+    mc.engram_layer_mask = 1;
+
+    var fields = std.ArrayList(st_write.Field).empty;
+    defer fields.deinit(allocator);
+    var bufs = std.ArrayList([]u8).empty;
+    defer {
+        for (bufs.items) |b| allocator.free(b);
+        bufs.deinit(allocator);
+    }
+    var shapes = std.ArrayList([]usize).empty;
+    defer {
+        for (shapes.items) |s| allocator.free(s);
+        shapes.deinit(allocator);
+    }
+    const addT = struct {
+        fn add(alloc: std.mem.Allocator, fl: *std.ArrayList(st_write.Field), bl: *std.ArrayList([]u8), sl: *std.ArrayList([]usize), name: []const u8, dt: []const u8, shape: []const usize, nbytes: usize) !void {
+            const so = try alloc.dupe(usize, shape);
+            try sl.append(alloc, so);
+            const bo = try alloc.alloc(u8, nbytes);
+            @memset(bo, 0);
+            try bl.append(alloc, bo);
+            const no = try alloc.dupe(u8, name);
+            try bl.append(alloc, no);
+            try fl.append(alloc, .{ .name = no, .dtype = dt, .shape = so, .data = bo });
+        }
+    }.add;
+
+    try addT(allocator, &fields, &bufs, &shapes, "embed.weight", "F16", &.{ 32, 32 }, 32 * 32 * 2);
+    try addT(allocator, &fields, &bufs, &shapes, "norm.weight", "F32", &.{32}, 32 * 4);
+    try addT(allocator, &fields, &bufs, &shapes, "head.weight", "F16", &.{ 32, 32 }, 32 * 32 * 2);
+    inline for (.{
+        "layers.0.attn.wq_a.weight",
+        "layers.0.attn.wq_b.weight",
+        "layers.0.attn.wkv.weight",
+        "layers.0.attn.wo_a.weight",
+        "layers.0.attn.wo_b.weight",
+        "layers.0.ffn.shared_experts.w1.weight",
+        "layers.0.ffn.shared_experts.w3.weight",
+        "layers.0.ffn.shared_experts.w2.weight",
+    }) |tname| {
+        try addT(allocator, &fields, &bufs, &shapes, tname, "F16", &.{ 32, 32 }, 32 * 32 * 2);
+    }
+    try addT(allocator, &fields, &bufs, &shapes, "layers.0.engram.wkv.weight", "F8_E4M3", &.{ 32, 32 }, 1024);
+    try addT(allocator, &fields, &bufs, &shapes, "layers.0.engram.wkv.scale", "U8", &.{32}, 32);
+    try addT(allocator, &fields, &bufs, &shapes, "layers.0.engram.q_weight", "F16", &.{ 32, 32 }, 2048);
+
+    const st_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{tmp_dir});
+    defer allocator.free(st_path);
+    try st_write.write(allocator, io, st_path, fields.items);
+
+    const fp_with = try measureModelFootprintEx(allocator, tmp_dir, mc, 1, 0, false);
+    defer fp_with.deinit(allocator);
+    const fp_no = try measureModelFootprintEx(allocator, tmp_dir, mc, 1, 0, true);
+    defer fp_no.deinit(allocator);
+    // Engram bytes = 1024+1024 + 32+1024 + 2048*2+1024 = 8224 bytes.
+    try std.testing.expectEqual(@as(usize, 8224), fp_with.dense_bytes - fp_no.dense_bytes);
 }
 
 test "deepseek41 extractSlicedMxfp expands 32x32 tiled MXFP8 scales and slices rows/cols" {

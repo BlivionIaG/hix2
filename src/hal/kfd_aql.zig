@@ -2243,6 +2243,9 @@ pub const KfdAql = struct {
                             );
                         }
                     }
+                    if (q_handle.idx == std.math.maxInt(usize) and q_handle.dev_idx < self.num_devs) {
+                        self.stopDevSdmaLane(q_handle.dev_idx, .bulk);
+                    }
                     return error.Timeout;
                 }
                 // Idempotent re-ring handles async MEC MAP_QUEUES / Navi21 GFXOFF exit race cleanly.
@@ -2365,16 +2368,21 @@ pub const KfdAql = struct {
         const dummy_q = hal.QueueHandle{ .dev_idx = dev, .idx = std.math.maxInt(usize) };
         waitSignal(self, dummy_q, sig_ptr, 5_000_000_000) catch |err| {
             self.devs[dev].blit_poisoned = true;
-            const slot = &self.devs[dev].sdma_lanes[@backingInt(hal.SdmaLane.bulk)];
-            if (slot.q) |*sq| {
-                sq.mu.lock();
-                defer sq.mu.unlock();
-                _ = self.poisonAndStopSdmaQueue(slot, sq);
-            } else {
-                slot.ok.store(false, .release);
-            }
+            self.stopDevSdmaLane(dev, .bulk);
             return err;
         };
+    }
+
+    fn stopDevSdmaLane(self: *KfdAql, dev: u32, lane: hal.SdmaLane) void {
+        if (dev >= self.num_devs) return;
+        const slot = &self.devs[dev].sdma_lanes[@backingInt(lane)];
+        if (slot.q) |*sq| {
+            sq.mu.lock();
+            defer sq.mu.unlock();
+            _ = self.poisonAndStopSdmaQueue(slot, sq);
+        } else {
+            slot.ok.store(false, .release);
+        }
     }
 
     fn blitTransfer(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: ?[]const u8, dst: ?[]u8) hal.Error!void {

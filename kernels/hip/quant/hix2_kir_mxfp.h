@@ -2123,7 +2123,7 @@ __device__ __forceinline__ void kir_mxfp_bn128_core_impl(
     const uint32_t groups32 = K >> 5;
     const uint32_t chunks16 = K >> 4;
     const uint32_t groups = IS_FP8 ? (K / gs) : groups32;
-    const bool split_half = (IS_FP8 && (gs == 16u));
+    const bool split_half = (IS_FP8 && ((gs & 31u) != 0u));
     const uint32_t n_sc_stride = scale_2d32 ? ((N + 31u) >> 5) : N;
 
     __shared__ __attribute__((aligned(16))) uint32_t s_a[16][BM + 4];

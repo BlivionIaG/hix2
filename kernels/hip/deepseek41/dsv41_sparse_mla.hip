@@ -383,14 +383,25 @@ void hix2_ds41_indexer_topk(Hix2Ds41IndexerTopkArgs a) {
 
     __shared__ float s_red[8];
     __shared__ uint32_t s_cnt[8];
-    __shared__ float s_lo;
-    __shared__ float s_hi;
+    __shared__ uint32_t s_lo_u;
+    __shared__ uint32_t s_hi_u;
     __shared__ uint32_t s_emit;
+
+    const auto f32_to_ordered_u32 = [](float v) -> uint32_t {
+        if (v == 0.0f) v = 0.0f;
+        const uint32_t u = __float_as_uint(v);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    };
+    const auto ordered_u32_to_f32 = [](uint32_t o) -> float {
+        const uint32_t u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
+        return __uint_as_float(u);
+    };
 
     if (a.candidate_blocks > 0u && a.out_cand_va != 0ull && count > 0u) {
         G_PTR(uint8_t) cand = reinterpret_cast<G_PTR(uint8_t)>(a.out_cand_va) + static_cast<uint64_t>(m) * a.score_stride;
         const uint32_t nblocks = (count + a.block_size - 1u) / a.block_size;
         for (uint32_t i = tid; i < count; i += 256u) cand[i] = 0u;
+        __syncthreads();
         const uint32_t target_b = (nblocks < a.candidate_blocks) ? nblocks : a.candidate_blocks;
         if (nblocks <= target_b) {
             for (uint32_t i = tid; i < count; i += 256u) cand[i] = 1u;
@@ -419,7 +430,7 @@ void hix2_ds41_indexer_topk(Hix2Ds41IndexerTopkArgs a) {
                 float mn = __builtin_huge_valf();
                 #pragma unroll
                 for (uint32_t w = 0u; w < 8u; ++w) mn = fminf(mn, s_red[w]);
-                s_lo = mn;
+                s_lo_u = f32_to_ordered_u32(mn);
             }
             __syncthreads();
             if ((tid & 31u) == 0u) s_red[tid >> 5] = b_hi;
@@ -428,12 +439,16 @@ void hix2_ds41_indexer_topk(Hix2Ds41IndexerTopkArgs a) {
                 float mx = -__builtin_huge_valf();
                 #pragma unroll
                 for (uint32_t w = 0u; w < 8u; ++w) mx = fmaxf(mx, s_red[w]);
-                s_hi = mx;
+                s_hi_u = f32_to_ordered_u32(mx);
             }
             __syncthreads();
 
-            for (int it = 0; it < 30; ++it) {
-                const float mid = 0.5f * (s_lo + s_hi);
+            for (int it = 0; it < 32; ++it) {
+                const uint32_t lo_u = s_lo_u;
+                const uint32_t hi_u = s_hi_u;
+                if (lo_u >= hi_u) break;
+                const uint32_t mid_u = lo_u + ((hi_u - lo_u + 1u) >> 1);
+                const float mid = ordered_u32_to_f32(mid_u);
                 uint32_t cnt = 0u;
                 for (uint32_t b = tid; b < last_b; b += 256u) {
                     float mx = -__builtin_huge_valf();
@@ -448,13 +463,13 @@ void hix2_ds41_indexer_topk(Hix2Ds41IndexerTopkArgs a) {
                     uint32_t tot = 0u;
                     #pragma unroll
                     for (uint32_t w = 0u; w < 8u; ++w) tot += s_cnt[w];
-                    if (tot >= rem_target) s_lo = mid; else s_hi = mid;
+                    if (tot >= rem_target) s_lo_u = mid_u; else s_hi_u = mid_u - 1u;
                 }
                 __syncthreads();
             }
             if (tid == 0u) s_emit = 0u;
             __syncthreads();
-            const float thresh = s_lo;
+            const float thresh = ordered_u32_to_f32(s_lo_u);
             for (uint32_t b = tid; b < last_b; b += 256u) {
                 float mx = -__builtin_huge_valf();
                 const uint32_t r1 = ((b + 1u) * a.block_size < count) ? ((b + 1u) * a.block_size) : count;
@@ -504,7 +519,7 @@ void hix2_ds41_indexer_topk(Hix2Ds41IndexerTopkArgs a) {
         float mn = __builtin_huge_valf();
         #pragma unroll
         for (uint32_t w = 0u; w < 8u; ++w) mn = fminf(mn, s_red[w]);
-        s_lo = mn;
+        s_lo_u = f32_to_ordered_u32(mn);
     }
     __syncthreads();
     if ((tid & 31u) == 0u) s_red[tid >> 5] = v_hi;
@@ -513,12 +528,16 @@ void hix2_ds41_indexer_topk(Hix2Ds41IndexerTopkArgs a) {
         float mx = -__builtin_huge_valf();
         #pragma unroll
         for (uint32_t w = 0u; w < 8u; ++w) mx = fmaxf(mx, s_red[w]);
-        s_hi = mx;
+        s_hi_u = f32_to_ordered_u32(mx);
     }
     __syncthreads();
 
     for (int it = 0; it < 32; ++it) {
-        const float mid = 0.5f * (s_lo + s_hi);
+        const uint32_t lo_u = s_lo_u;
+        const uint32_t hi_u = s_hi_u;
+        if (lo_u >= hi_u) break;
+        const uint32_t mid_u = lo_u + ((hi_u - lo_u + 1u) >> 1);
+        const float mid = ordered_u32_to_f32(mid_u);
         uint32_t cnt = 0u;
         for (uint32_t r = tid; r < count; r += 256u) {
             if (sc[r] >= mid) ++cnt;
@@ -530,14 +549,14 @@ void hix2_ds41_indexer_topk(Hix2Ds41IndexerTopkArgs a) {
             uint32_t tot = 0u;
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) tot += s_cnt[w];
-            if (tot >= k_sel) s_lo = mid; else s_hi = mid;
+            if (tot >= k_sel) s_lo_u = mid_u; else s_hi_u = mid_u - 1u;
         }
         __syncthreads();
     }
 
     if (tid == 0u) s_emit = 0u;
     __syncthreads();
-    const float thresh = s_lo;
+    const float thresh = ordered_u32_to_f32(s_lo_u);
     for (uint32_t r = tid; r < count; r += 256u) {
         if (sc[r] > thresh) {
             const uint32_t slot = atomicAdd(&s_emit, 1u);

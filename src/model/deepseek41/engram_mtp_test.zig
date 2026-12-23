@@ -1075,11 +1075,12 @@ pub fn runTestDeepSeekEngramMtp(
 
         for (gpu_list, 0..) |dev_i, ri| {
             const owns = (ri > 0);
+            var own_local = true;
             const r_q = if (owns) try device.createQueue(dev_i, .normal) else q;
-            errdefer if (owns) device.destroyQueue(r_q);
+            errdefer if (owns and own_local) device.destroyQueue(r_q);
             var r_sig: hal.Signal = undefined;
             if (owns) r_sig = try device.allocSignal(dev_i);
-            errdefer if (owns) device.freeSignal(dev_i, r_sig);
+            errdefer if (owns and own_local) device.freeSignal(dev_i, r_sig);
 
             const r_mk = try mtp_mod.MtpKernels.load(allocator, io, device, dev_i, hsaco_dir);
             const r_em = try device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "dsv41_engram_mtp.hsaco");
@@ -1087,7 +1088,7 @@ pub fn runTestDeepSeekEngramMtp(
             const r_gate = try device.getKernel(r_em, "hix2_ds41_engram_gate_add");
 
             var r_arena = try VramArena.init(device, dev_i, 2 * 1024 * 1024, mem_kind);
-            errdefer r_arena.deinit(device);
+            errdefer if (own_local) r_arena.deinit(device);
 
             const raw_q_s = try r_arena.allocUpload(device, raw_q, 256);
             const raw_sc_s = try r_arena.allocUpload(device, raw_sc, 256);
@@ -1109,6 +1110,7 @@ pub fn runTestDeepSeekEngramMtp(
             };
             r_ctxs[ri].sig_ptr = if (owns) &r_ctxs[ri].sig else sig;
             inited += 1;
+            own_local = false;
 
             try device.submitKernelEx(r_q, r_deq, .{ m * n_cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41EngramDequantArgs{
                 .raw_q_va = raw_q_s.va,

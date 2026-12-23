@@ -380,6 +380,102 @@ pub const MtpWeights = struct {
         return total;
     }
 
+    pub const MtpFootprint = struct {
+        weights_bytes: u64 = 0,
+        kv_bytes: u64 = 0,
+        scratch_bytes: u64 = 0,
+
+        pub fn runtimeBytes(self: MtpFootprint) u64 {
+            return self.kv_bytes +| self.scratch_bytes;
+        }
+    };
+
+    pub fn estimateDirectoryFootprint(
+        allocator: std.mem.Allocator,
+        model_path: []const u8,
+        mc: *const model_config.ModelConfig,
+        max_prefill_chunk: u32,
+    ) !MtpFootprint {
+        if (std.mem.endsWith(u8, model_path, ".hix2pack") or mc.mtp_num_hidden_layers == 0) return .{};
+        var dir = try SafetensorsDir.open(allocator, model_path);
+        defer dir.deinit();
+        if (!hasMtpInDir(&dir)) return .{};
+
+        const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
+        const last_stage = n_stages - 1;
+        const n_experts = ds41_cfg.dsparkExperts(mc);
+        const top_k = ds41_cfg.dsparkTopK(mc);
+        const block_size: usize = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
+        const n_taps: u32 = try validateDsparkTargets(mc);
+        const markov_rank = if (mc.mtp_markov_rank > 0) mc.mtp_markov_rank else 256;
+
+        var nb: [256]u8 = undefined;
+        const main_proj_w = try reqMtpTensor(&dir, "mtp.0.main_proj.weight");
+        const main_proj_s = (try getScaleTensor(&dir, "mtp.0.main_proj")) orelse return error.MissingMtpWeights;
+        const main_norm_tr = try reqMtpTensor(&dir, "mtp.0.main_norm.weight");
+        var weights_total: u64 = 512 * 1024 + main_proj_w.bytes.len + main_proj_s.bytes.len + main_norm_tr.bytes.len + 3 * 512;
+        const final_norm_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const m_emb_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.embed.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const m_head_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.head.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        const conf_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+        weights_total += final_norm_res.bytes.len + m_emb_res.bytes.len + m_head_res.bytes.len + conf_res.bytes.len + 4096;
+
+        var sh_inter: usize = if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mtpInterDim(mc);
+        for (0..n_stages) |si| {
+            const s_u32: u32 = @intCast(si);
+            weights_total += try measureStageBytes(&dir, s_u32, n_experts);
+            const sw1_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.shared_experts.w1.weight", .{s_u32}))) orelse return error.MissingMtpWeights;
+            if (sw1_res.meta.ndim == 2) sh_inter = @max(sh_inter, sw1_res.meta.shape[0]);
+        }
+
+        const win_cap: u64 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
+        const hd: u64 = mc.head_dim;
+        const taps_elems: u64 = @as(u64, n_taps) * mc.hidden_size;
+        const win_bytes: u64 = win_cap * hd * 2;
+        const kv_bytes: u64 = @as(u64, n_stages) * win_bytes + taps_elems * 2 + @as(u64, n_stages) * (MAX_DRAFT_BLOCK + 1) * hd * 2 + 4096;
+
+        const max_m: u64 = @max(@as(u64, max_prefill_chunk), block_size);
+        const h: u64 = mc.hidden_size;
+        const hc: u64 = @max(mc.hc_count, 4);
+        const n_heads: u64 = mc.num_attention_heads;
+        const o_groups: u64 = ds41_cfg.oGroups(mc);
+        const o_grp_in: u64 = (n_heads * hd) / o_groups;
+        const o_tot: u64 = ds41_cfg.oTotalRank(mc);
+        const inter: u64 = mtpInterDim(mc);
+        const tk: u64 = top_k;
+        const ne: u64 = n_experts;
+
+        var scr: u64 = 0;
+        scr += block_size * 4 + 256;
+        scr += max_m * n_taps * h * 2 + 256;
+        scr += max_m * h * 2 + 256;
+        scr += block_size * hc * h * 4 + 256;
+        scr += block_size * 24 * 4 * 2 + 512;
+        scr += block_size * 64 * 25 * 4 + 256;
+        scr += max_m * h * 4 + max_m * h * 2 * 2 + 1024;
+        scr += block_size * mc.q_lora_rank * 2 + 256;
+        scr += block_size * n_heads * hd * 2 * 2 + 512;
+        scr += max_m * hd * 2 + block_size * hd * 2 + 512;
+        scr += block_size * o_grp_in * 2 + block_size * mc.o_lora_rank * 2 + block_size * o_tot * 2 + 1024;
+        scr += block_size * ne * 4 * 2 + 512;
+        scr += block_size * tk * 4 * 2 + 512;
+        const max_padded = block_size * tk + ne * 32 + 64;
+        scr += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
+        scr += @max(block_size * tk * inter, block_size * sh_inter) * 2 * 2 + 512;
+        scr += block_size * tk * h * 2 + block_size * h * 2 + 512;
+        scr += block_size * h * 2 * 2 + 512;
+        scr += block_size * mc.vocab_size * 4 + 256;
+        scr += block_size * markov_rank * 2 + 256;
+        scr += block_size * 4 + 256;
+        scr += 2 * 1024 * 1024 + 64;
+
+        return .{
+            .weights_bytes = weights_total,
+            .kv_bytes = kv_bytes,
+            .scratch_bytes = scr,
+        };
+    }
+
     pub fn getScaleTensor(dir: *SafetensorsDir, prefix: []const u8) !?SafetensorsDir.LookupResult {
         var nb: [256]u8 = undefined;
         if (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.scale", .{prefix}))) |tr| return tr;
@@ -1289,7 +1385,7 @@ pub const MtpRuntime = struct {
             if (self.draft_graph) |*old| old.deinit();
             self.draft_graph = null;
             self.draft_patches.clearRetainingCapacity();
-            self.draft_graph = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, 128 * 1024);
+            self.draft_graph = try aql_graph.AqlGraph.init(self.allocator, self.device, self.scratch.buf.dev_idx, 128 * 1024);
             try self.device.beginGraphCapture(self.q, &(self.draft_graph.?));
             capturing = true;
             self.draft_graph_embed_va = body_embed_va;

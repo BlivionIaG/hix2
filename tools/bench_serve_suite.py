@@ -181,12 +181,13 @@ def calibrate_prompt(
     target_tokens: int,
     salt_prefix: str,
     needle: Optional[str] = None,
+    timeout: float = 900.0,
 ) -> str:
     # Fast 1-step proportional estimation using a separate cal salt so measured salt stays 100% cold.
     cal_salt = f"cal_{salt_prefix}_{int(time.time() * 1000)}"
     probe_n = min(65536, max(512, int(target_tokens * 0.5)))
     probe = make_varied_prompt(probe_n, cal_salt, needle=needle)
-    r_probe = stream_chat(base, model, probe, max_tokens=1, temperature=0.0)
+    r_probe = stream_chat(base, model, probe, max_tokens=1, temperature=0.0, timeout=timeout)
     pt = max(1, r_probe["prompt_tokens"])
     safety = 0.96 if target_tokens >= 65536 else 0.99
     scaled_n = max(64, int(probe_n * (target_tokens / pt) * safety))
@@ -217,7 +218,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
     m_start = parse_metrics(base)
 
     # Warmup on an unrelated short seed
-    _ = stream_chat(base, args.model, f"Warmup ping {time.time()}: respond with OK.", max_tokens=8, temperature=0.0)
+    _ = stream_chat(base, args.model, f"Warmup ping {time.time()}: respond with OK.", max_tokens=8, temperature=0.0, timeout=args.timeout)
 
     results: Dict[str, Any] = {"mode": args.mode, "base": base, "spec": {}}
 
@@ -233,8 +234,8 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             "and comprehensive edge-case unit tests."
         )
         m_pre = parse_metrics(base)
-        r_math = stream_chat(base, args.model, math_prompt, max_tokens=args.decode_tokens, temperature=0.0)
-        r_code = stream_chat(base, args.model, code_prompt, max_tokens=args.decode_tokens, temperature=0.0)
+        r_math = stream_chat(base, args.model, math_prompt, max_tokens=args.decode_tokens, temperature=0.0, timeout=args.timeout)
+        r_code = stream_chat(base, args.model, code_prompt, max_tokens=args.decode_tokens, temperature=0.0, timeout=args.timeout)
         m_post = parse_metrics(base)
         results["math512"] = summarize_req(r_math)
         results["code512"] = summarize_req(r_code)
@@ -262,7 +263,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             passkey = f"{random.randint(100000, 999999)}" if use_needle else None
             eff_target = target_p
             for attempt in range(3):
-                p_str = calibrate_prompt(base, args.model, eff_target, name, needle=passkey)
+                p_str = calibrate_prompt(base, args.model, eff_target, name, needle=passkey, timeout=args.timeout)
                 m_b = parse_metrics(base)
                 try:
                     r = stream_chat(base, args.model, p_str, max_tokens=dec_n, temperature=0.0, timeout=args.timeout)
@@ -309,7 +310,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
 
         # Mixed 1dec_4k + 1cold_16k
         dec_p = make_varied_prompt(3850, f"mix_dec_{salt_base}")
-        pf_p = calibrate_prompt(base, args.model, 16384, f"mix_pf_{salt_base}")
+        pf_p = calibrate_prompt(base, args.model, 16384, f"mix_pf_{salt_base}", timeout=args.timeout)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             fut_dec = ex.submit(stream_chat, base, args.model, dec_p, 512, 0.0, args.timeout)
             time.sleep(0.5)
