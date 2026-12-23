@@ -3208,9 +3208,11 @@ pub fn resolveInkling2PlacementPlan(
                 ds_cand -= 1;
             }
             if (!chosen_offload.can_fit and p.has_pack and p.hi2_bytes > 0 and exp_seq == null) {
-                const ds_min_kv: u64 = @as(u64, chosen_ds_reqs) * ((4096 + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16) * per_req_ds_blk;
-                const min_res = rt_hr +| res_scr +| ds_min_kv;
-                const min_off = rt_hr +| off_scr +| ds_min_kv;
+                const min_blks_4k: u64 = (4096 + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16;
+                const ds_min_kv: u64 = @as(u64, chosen_ds_reqs) * min_blks_4k * per_req_ds_blk;
+                const min_full_kv_4k: u64 = min_blks_4k * full_blk_b;
+                const min_res = rt_hr +| res_scr +| ds_min_kv +| min_full_kv_4k;
+                const min_off = rt_hr +| off_scr +| ds_min_kv +| min_full_kv_4k;
                 chosen_offload = solveOffloadWithRam(p, w_pair, avail_b, min_res, min_off, pct_opt, ram_mb, eff_ram_mb, ram_allows_embed);
             }
             const active_w = if (chosen_offload.moe_offload_vram_mb > 0)
@@ -4839,6 +4841,7 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     const r1_tp2_b8 = resolveInkling2PlacementPlan(pack_tp2, mc, 2, 8176 * mib, 0.90, .int8_per32, .auto, 8, null, true, null, null, 0);
     try std.testing.expect(r1_tp2_b8.offload.can_fit);
     try std.testing.expect(r1_tp2_b8.host_embed);
+    try std.testing.expect(r1_tp2_b8.sizing.max_seq_len >= 4096);
 
     // 4. Explicit --no-host-embed is honored.
     const forced_dev = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 1, 262_144, true, false, null, 0);
