@@ -1694,7 +1694,7 @@ pub fn measureModelFootprintEx(
     for (0..mc.num_hidden_layers) |li| {
         const l: u32 = @intCast(li);
         const engram_b: usize = if (has_engram_cfg and src == .dir and isEngramLayerConfigured(&mc, l))
-            try measureEngramLayerBytes(allocator, src.dir, l)
+            try measureEngramLayerBytes(allocator, src.dir, l, plan.tp_world)
         else
             0;
         dense_b += (try measureLayerDenseBytes(src, &mc, qmode, plan, l)) + engram_b;

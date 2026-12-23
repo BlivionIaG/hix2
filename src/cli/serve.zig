@@ -2243,20 +2243,20 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             if (ring_plan.enabled) {
                 const host_headroom: u64 = 8 * 1024 * 1024 * 1024;
                 const per_slot_host_bytes: u64 = ring_plan.host_total_bytes *| @as(u64, c.tp_world);
-                if (ds41_kvstream.readLinuxMemAvailableBytes()) |mem_avail| {
+                if (ds41_kvstream.readLinuxMemAvailableBytes()) |ring_mem_avail| {
                     while (ecfg.max_active_seqs > 1 and
-                        (per_slot_host_bytes *| @as(u64, ecfg.max_active_seqs) +| host_headroom) > mem_avail)
+                        (per_slot_host_bytes *| @as(u64, ecfg.max_active_seqs) +| host_headroom) > ring_mem_avail)
                     {
                         ecfg.max_active_seqs -= 1;
                     }
-                    if ((per_slot_host_bytes +| host_headroom) > mem_avail) {
+                    if ((per_slot_host_bytes +| host_headroom) > ring_mem_avail) {
                         try out.print(
                             "Error: deepseek41 --kv-resident={d} requires {d:.2} GiB host mirror across TP={d} (+8 GiB headroom), exceeding MemAvailable={d:.2} GiB\n",
                             .{
                                 ecfg.kv_resident_tokens,
                                 @as(f64, @floatFromInt(per_slot_host_bytes)) / (1024.0 * 1024.0 * 1024.0),
                                 c.tp_world,
-                                @as(f64, @floatFromInt(mem_avail)) / (1024.0 * 1024.0 * 1024.0),
+                                @as(f64, @floatFromInt(ring_mem_avail)) / (1024.0 * 1024.0 * 1024.0),
                             },
                         );
                         return error.OutOfHostRam;
