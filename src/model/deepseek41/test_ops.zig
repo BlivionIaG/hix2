@@ -1060,6 +1060,60 @@ fn testSparseMlaOps(c: Ctx, out: anytype) !void {
     if (big_cand_h[24_000] != 1 or big_cand_h[BIG_KV - 1] != 1) return error.VerificationFailed;
     try out.print("[PASS] dsv41_indexer_cand_blocks_32k: peak@24000=1 tail=1\n", .{});
 
+    // Regression: deterministic ascending-index tie-break when k_sel cuts across equal boundary scores
+    {
+        const TIE_KV: u32 = 4096;
+        const TIE_TOPK: u32 = 600;
+        const tie_sc_h = try c.allocator.alloc(f32, TIE_KV);
+        defer c.allocator.free(tie_sc_h);
+        @memset(tie_sc_h, 2.5);
+        // Place 100 strictly-higher scores in distinct blocks in the upper half; remaining 500 must be rows 0..499.
+        for (0..100) |hi| tie_sc_h[3000 + hi * 8] = 10.0;
+        const tie_sc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(tie_sc_h), 256);
+        const tie_top_d = try c.arena.alloc(TIE_TOPK * 4, 256);
+        const tie_cand_d = try c.arena.alloc(TIE_KV, 256);
+        try launch(c, c.k.indexer_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
+            .scores_va = tie_sc_d.va,
+            .out_indices_va = tie_top_d.va,
+            .out_cand_va = tie_cand_d.va,
+            .m_tokens = 1,
+            .score_stride = TIE_KV,
+            .start_pos = 0,
+            .ratio = 0,
+            .fixed_kv_len = TIE_KV,
+            .topk = TIE_TOPK,
+            .candidate_blocks = 128,
+            .block_size = 8,
+        });
+        const tie_top_h = try c.allocator.alloc(i32, TIE_TOPK);
+        defer c.allocator.free(tie_top_h);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(tie_top_h), tie_top_d);
+        for (0..500) |ti| {
+            if (tie_top_h[ti] != @as(i32, @intCast(ti))) {
+                try out.print("FAIL tie topk[{d}]={d} expected {d}\n", .{ ti, tie_top_h[ti], ti });
+                return error.VerificationFailed;
+            }
+        }
+        for (0..100) |hi| {
+            const exp_r: i32 = @intCast(3000 + hi * 8);
+            if (tie_top_h[500 + hi] != exp_r) {
+                try out.print("FAIL tie high[{d}]={d} expected {d}\n", .{ 500 + hi, tie_top_h[500 + hi], exp_r });
+                return error.VerificationFailed;
+            }
+        }
+        const tie_cand_h = try c.allocator.alloc(u8, TIE_KV);
+        defer c.allocator.free(tie_cand_h);
+        try c.arena.copyOut(c.device, tie_cand_h, tie_cand_d);
+        // 100 high blocks are at rows >= 3000 (blocks >= 375), plus 1 tail block (511), so remaining 27 blocks must be 0..26.
+        for (0..27 * 8) |r| {
+            if (tie_cand_h[r] != 1) return error.VerificationFailed;
+        }
+        for (27 * 8..3000) |r| {
+            if (tie_cand_h[r] != 0) return error.VerificationFailed;
+        }
+        try out.print("[PASS] dsv41_indexer_topk_tied_deterministic: exact ascending tie fill verified\n", .{});
+    }
+
     // 3. Sparse MLA Attention (causal SWA window + compressed selected rows + attn_sink)
     const SWA_POS: u32 = 140;
     const SEL_K: u32 = 32;

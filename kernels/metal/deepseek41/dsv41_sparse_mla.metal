@@ -244,6 +244,83 @@ static inline void ds41_pick_radix_bucket(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+static inline void ds41_pick_asc_bucket(
+    threadgroup atomic_uint* s_hist,
+    uint32_t need,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    threadgroup uint32_t* s_cnt,
+    threadgroup uint32_t& s_wh,
+    threadgroup uint32_t& s_rem_w,
+    threadgroup uint32_t& s_win,
+    threadgroup uint32_t& s_krem) {
+    uint32_t my_sum = 0u;
+    const uint32_t base_t = tid * 8u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        my_sum += atomic_load_explicit(&s_hist[base_t + j], memory_order_relaxed);
+    }
+    const uint32_t wsum = simd_sum(my_sum);
+    if (lane == 0u) s_cnt[wave] = wsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        s_win = 2048u;
+        s_wh = 8u;
+        s_krem = 0u;
+        uint32_t acc = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const uint32_t c = s_cnt[w];
+            if (acc + c >= need) {
+                s_wh = w;
+                s_rem_w = need - acc;
+                break;
+            }
+            acc += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wave == s_wh) {
+        const uint32_t inc = simd_prefix_inclusive_sum(my_sum);
+        const uint32_t prev = inc - my_sum;
+        if (prev < s_rem_w && inc >= s_rem_w) {
+            uint32_t l_acc = prev;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t c = atomic_load_explicit(&s_hist[base_t + j], memory_order_relaxed);
+                if (l_acc + c >= s_rem_w) {
+                    s_win = base_t + j;
+                    s_krem = s_rem_w - l_acc;
+                    break;
+                }
+                l_acc += c;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline uint32_t ds41_block_prefix_rank(
+    bool match,
+    uint32_t emitted_w,
+    uint32_t wave,
+    uint32_t lane,
+    threadgroup uint32_t* s_cnt,
+    thread uint32_t& tot_blk) {
+    const uint32_t eq = match ? 1u : 0u;
+    const uint32_t winc = simd_prefix_inclusive_sum(eq);
+    if (lane == 31u) s_cnt[wave] = winc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint32_t woff = 0u;
+    uint32_t sum_all = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        if (w < wave) woff += s_cnt[w];
+        sum_all += s_cnt[w];
+    }
+    tot_blk = sum_all;
+    return emitted_w + woff + (winc - eq);
+}
+
 // Fast exact top-k selection per token using 3-pass 11-bit LDS radix threshold + parallel emit + LDS bitonic sort.
 // Also populates candidate block mask (`cand_mask_va`) on candidate_source_layer if `candidate_blocks > 0`.
 // Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
@@ -331,15 +408,44 @@ kernel void hix2_ds41_indexer_topk(
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (atomic_load_explicit(&s_emit, memory_order_relaxed) < rem_target) {
+                const uint32_t emit_b = atomic_load_explicit(&s_emit, memory_order_relaxed);
+                if (emit_b < rem_target) {
+                    const uint32_t need_b = rem_target - emit_b;
+                    const uint32_t blk_B = max(1u, (last_b + 2047u) >> 11);
+                    for (uint32_t i = tid; i < 2048u; i += 256u) atomic_store_explicit(&s_hist[i], 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                     for (uint32_t b = tid; b < last_b; b += 256u) {
                         const uint32_t key = ds41_score_ord(ds41_block_max(sc, b, a.block_size, count));
+                        if (key == thresh_ord) atomic_fetch_add_explicit(&s_hist[b / blk_B], 1u, memory_order_relaxed);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    ds41_pick_asc_bucket(s_hist, need_b, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem);
+                    const uint32_t win_b = s_win;
+                    const uint32_t rem_win = s_krem;
+                    const uint32_t pre_b_end = (win_b < 2048u) ? min(win_b * blk_B, last_b) : last_b;
+                    for (uint32_t b = tid; b < pre_b_end; b += 256u) {
+                        const uint32_t key = ds41_score_ord(ds41_block_max(sc, b, a.block_size, count));
                         if (key == thresh_ord) {
-                            const uint32_t old = atomic_fetch_add_explicit(&s_emit, 1u, memory_order_relaxed);
-                            if (old < rem_target) {
+                            const uint32_t r1 = min((b + 1u) * a.block_size, count);
+                            for (uint32_t r = b * a.block_size; r < r1; ++r) cand[r] = 1u;
+                        }
+                    }
+                    if (win_b < 2048u) {
+                        const uint32_t w0 = win_b * blk_B;
+                        const uint32_t w1 = min(w0 + blk_B, last_b);
+                        uint32_t emitted_w = 0u;
+                        for (uint32_t base = w0; base < w1; base += 256u) {
+                            const uint32_t b = base + tid;
+                            const bool match = (b < w1) && (ds41_score_ord(ds41_block_max(sc, b, a.block_size, count)) == thresh_ord);
+                            uint32_t tot_blk = 0u;
+                            const uint32_t rank = ds41_block_prefix_rank(match, emitted_w, wave, lane, s_cnt, tot_blk);
+                            if (match && rank < rem_win) {
                                 const uint32_t r1 = min((b + 1u) * a.block_size, count);
                                 for (uint32_t r = b * a.block_size; r < r1; ++r) cand[r] = 1u;
                             }
+                            emitted_w += tot_blk;
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (emitted_w >= rem_win) break;
                         }
                     }
                 }
@@ -464,9 +570,38 @@ kernel void hix2_ds41_indexer_topk(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (atomic_load_explicit(&s_emit, memory_order_relaxed) < k_sel) {
+    const uint32_t emit_gt = atomic_load_explicit(&s_emit, memory_order_relaxed);
+    if (emit_gt < k_sel) {
+        const uint32_t need = k_sel - emit_gt;
+        const uint32_t row_B = max(4u, (((count + 2047u) >> 11) + 3u) & ~3u);
+        for (uint32_t i = tid; i < 2048u; i += 256u) atomic_store_explicit(&s_hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sc_aligned4) {
+            const uint32_t b_shift_div = row_B >> 2;
             for (uint32_t i4 = tid; i4 < n4; i4 += 256u) {
+                const float4 v = sc4[i4];
+                const uint32_t eq = uint32_t(ds41_score_ord(v.x) == thresh_ord)
+                                  + uint32_t(ds41_score_ord(v.y) == thresh_ord)
+                                  + uint32_t(ds41_score_ord(v.z) == thresh_ord)
+                                  + uint32_t(ds41_score_ord(v.w) == thresh_ord);
+                if (eq != 0u) atomic_fetch_add_explicit(&s_hist[i4 / b_shift_div], eq, memory_order_relaxed);
+            }
+            for (uint32_t r = (n4 << 2) + tid; r < count; r += 256u) {
+                if (ds41_score_ord(sc[r]) == thresh_ord) atomic_fetch_add_explicit(&s_hist[r / row_B], 1u, memory_order_relaxed);
+            }
+        } else {
+            for (uint32_t r = tid; r < count; r += 256u) {
+                if (ds41_score_ord(sc[r]) == thresh_ord) atomic_fetch_add_explicit(&s_hist[r / row_B], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ds41_pick_asc_bucket(s_hist, need, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem);
+        const uint32_t win_b = s_win;
+        const uint32_t rem_win = s_krem;
+        const uint32_t pre_end = (win_b < 2048u) ? min(win_b * row_B, count) : count;
+        if (sc_aligned4) {
+            const uint32_t pre_n4 = min(pre_end >> 2, n4);
+            for (uint32_t i4 = tid; i4 < pre_n4; i4 += 256u) {
                 const float4 v = sc4[i4];
                 const uint32_t base_r = i4 << 2;
                 if (ds41_score_ord(v.x) == thresh_ord) emit_idx(base_r + 0u);
@@ -474,12 +609,27 @@ kernel void hix2_ds41_indexer_topk(
                 if (ds41_score_ord(v.z) == thresh_ord) emit_idx(base_r + 2u);
                 if (ds41_score_ord(v.w) == thresh_ord) emit_idx(base_r + 3u);
             }
-            for (uint32_t r = (n4 << 2) + tid; r < count; r += 256u) {
+            for (uint32_t r = (pre_n4 << 2) + tid; r < pre_end; r += 256u) {
                 if (ds41_score_ord(sc[r]) == thresh_ord) emit_idx(r);
             }
         } else {
-            for (uint32_t r = tid; r < count; r += 256u) {
+            for (uint32_t r = tid; r < pre_end; r += 256u) {
                 if (ds41_score_ord(sc[r]) == thresh_ord) emit_idx(r);
+            }
+        }
+        if (win_b < 2048u) {
+            const uint32_t w0 = win_b * row_B;
+            const uint32_t w1 = min(w0 + row_B, count);
+            uint32_t emitted_w = 0u;
+            for (uint32_t base = w0; base < w1; base += 256u) {
+                const uint32_t r = base + tid;
+                const bool match = (r < w1) && (ds41_score_ord(sc[r]) == thresh_ord);
+                uint32_t tot_blk = 0u;
+                const uint32_t rank = ds41_block_prefix_rank(match, emitted_w, wave, lane, s_cnt, tot_blk);
+                if (match && rank < rem_win) emit_idx(r);
+                emitted_w += tot_blk;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (emitted_w >= rem_win) break;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
