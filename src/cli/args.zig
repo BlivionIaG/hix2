@@ -20,6 +20,20 @@ pub const Command = enum {
     quality,
 };
 
+pub const DecodeQosMode = enum {
+    auto,
+    on,
+    off,
+};
+
+pub fn parseDecodeQosMode(raw: []const u8) ?DecodeQosMode {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "auto")) return .auto;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true")) return .on;
+    if (std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "false")) return .off;
+    return null;
+}
+
 pub const CliConfig = struct {
     command: Command = .help,
     show_help: bool = false,
@@ -34,6 +48,7 @@ pub const CliConfig = struct {
     tp_world: u32 = 1,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
+    decode_qos_mode: DecodeQosMode = .auto,
     p2p_mode_opt: ?util_mod.env.P2pMode = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
 
@@ -291,14 +306,13 @@ fn isKnownOption(s: []const u8) bool {
         "--offline",                "--tokenizer",        "--gpus",
         "--arch",                   "--backend",          "--cpu-isa",
         "--cpu-threads",            "--hsaco-dir",        "--sdma",
-        "--no-sdma",                "--p2p",              "--wmma",
-        "--no-wmma",                "--host",             "--port",
-        "--served-model-name",      "--port",             "--served-model-name",
-        "--max-seq-len",            "--max-active-seqs",  "--kv-cache",
-        "--moe-act",                "--kv-resident",      "--kv-host-tokens",
-        "--gpu-memory-utilization", "--ram-budget-mb",    "--moe-offload-pct",
-        "--spill-dir",              "--moe-ssd-cache",    "--speculator",
-        "--spec-suffix",
+        "--no-sdma",                "--decode-qos",       "--p2p",
+        "--wmma",                   "--no-wmma",          "--host",
+        "--port",                   "--served-model-name","--max-seq-len",
+        "--max-active-seqs",        "--kv-cache",         "--moe-act",
+        "--kv-resident",            "--kv-host-tokens",   "--gpu-memory-utilization",
+        "--ram-budget-mb",          "--moe-offload-pct",  "--spill-dir",
+        "--moe-ssd-cache",          "--speculator",       "--spec-suffix",
         "--mtp-steps",              "--no-vision",        "--spotlight",
         "--spotlight-head",         "--allow-no-engram",  "--mtp-model",
         "--dflash2-model",          "--solospec-adapter", "--solospec-lossy-topk",
@@ -569,6 +583,12 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
     } else if (std.mem.eql(u8, sp.flag, "--no-sdma")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.sdma_enabled = false;
+    } else if (std.mem.eql(u8, sp.flag, "--decode-qos")) {
+        const raw_qos = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.decode_qos_mode = parseDecodeQosMode(raw_qos) orelse {
+            try out.print("Error: unknown --decode-qos '{s}' (expected auto, on, or off)\n", .{raw_qos});
+            return error.InvalidArgs;
+        };
     } else if (std.mem.eql(u8, sp.flag, "--p2p")) {
         const raw_p2p = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.p2p_mode_opt = util_mod.env.parseP2pMode(raw_p2p) orelse {
@@ -1039,6 +1059,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
+            \\  --decode-qos <auto|on|off>        Multi-ACE realtime decode QoS & auto CU mask (default: auto)
             \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
             \\  --wmma <auto|on|off> | --no-wmma  Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback (default: auto)
             \\
@@ -1463,6 +1484,19 @@ test "applyEnv reads only minimal HIX2_* and HF_HUB_OFFLINE, and resolveGpuList 
     var no_sdma_it = SliceArgIter{ .items = &no_sdma_cli };
     try applyArgs(&c_no_sdma, &no_sdma_it, &dw);
     try std.testing.expect(!c_no_sdma.sdma_enabled);
+
+    try std.testing.expectEqual(DecodeQosMode.auto, c_no_sdma.decode_qos_mode);
+    const qos_on = [_][]const u8{ "serve", "org/repo", "--decode-qos", "on" };
+    var qos_on_it = SliceArgIter{ .items = &qos_on };
+    try applyArgs(&c_no_sdma, &qos_on_it, &dw);
+    try std.testing.expectEqual(DecodeQosMode.on, c_no_sdma.decode_qos_mode);
+    const qos_off = [_][]const u8{ "serve", "org/repo", "--decode-qos=off" };
+    var qos_off_it = SliceArgIter{ .items = &qos_off };
+    try applyArgs(&c_no_sdma, &qos_off_it, &dw);
+    try std.testing.expectEqual(DecodeQosMode.off, c_no_sdma.decode_qos_mode);
+    const qos_bad = [_][]const u8{ "serve", "org/repo", "--decode-qos", "maybe" };
+    var qos_bad_it = SliceArgIter{ .items = &qos_bad };
+    try std.testing.expectError(error.InvalidArgs, applyArgs(&c_no_sdma, &qos_bad_it, &dw));
 }
 
 test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL override, explicit TP gpus" {
