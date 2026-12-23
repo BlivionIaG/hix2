@@ -97,13 +97,37 @@ fn archIdFromGfxTarget(gfx_target: u32) arch_spec.ArchId {
     return arch_spec.archIdFromGfxTarget(gfx_target);
 }
 
-fn computeV6GemvUseSlcQuant(gfx_target: u32, m_tokens: u32, r_total: u32, k_cols: u32, bpw_x16: u32) u32 {
+var qwen4_dlc_bypass_mode_cached = std.atomic.Value(u8).init(0);
+
+fn qwen4DlcBypassMode() hi2_cache_hint.DlcBypassMode {
+    const cached = qwen4_dlc_bypass_mode_cached.load(.acquire);
+    if (cached != 0) return @enumFromInt(cached - 1);
+    const mode = hi2_cache_hint.parseDlcBypassMode(
+        if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
+    );
+    qwen4_dlc_bypass_mode_cached.store(@as(u8, @intFromEnum(mode)) + 1, .release);
+    return mode;
+}
+
+fn computeV6GemvUseSlcQuantWithMode(
+    gfx_target: u32,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    bpw_x16: u32,
+    mode: hi2_cache_hint.DlcBypassMode,
+) u32 {
     const spec = arch_spec.specForGfxTarget(gfx_target);
-    return hi2_cache_hint.hi2V6CacheHintBits(
+    return hi2_cache_hint.hi2V6CacheHintBitsWithMode(
         spec,
         m_tokens,
         arch_spec.useSlcForMatrix(spec, m_tokens, 16, r_total, k_cols, bpw_x16, false),
+        mode,
     );
+}
+
+fn computeV6GemvUseSlcQuant(gfx_target: u32, m_tokens: u32, r_total: u32, k_cols: u32, bpw_x16: u32) u32 {
+    return computeV6GemvUseSlcQuantWithMode(gfx_target, m_tokens, r_total, k_cols, bpw_x16, qwen4DlcBypassMode());
 }
 
 fn computeV6GemvUseSlc(gfx_target: u32, cu_count: u32, m_tokens: u32, r_total: u32, k_cols: u32) u32 {
@@ -2267,10 +2291,11 @@ pub fn submitRoutedMoeWave(
             const moe_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const w13_bpw_x16: u32 = if (use_v6_grouped) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
             const w13_slc: u32 = if (use_v6_grouped)
-                hi2_cache_hint.hi2V6CacheHintBits(
+                hi2_cache_hint.hi2V6CacheHintBitsWithMode(
                     moe_spec,
                     m_tokens,
                     arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, 2 * inter, H, w13_bpw_x16),
+                    qwen4DlcBypassMode(),
                 )
             else if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, 2 * inter, H, w13_bpw_x16))
                 1
@@ -2321,10 +2346,11 @@ pub fn submitRoutedMoeWave(
 
             const w2_bpw_x16: u32 = if (use_v6_grouped) arch_spec.hi2V6BpwX16(lw.moe.w2.v6_desc0.n_words) else 64;
             const w2_slc: u32 = if (use_v6_grouped)
-                hi2_cache_hint.hi2V6CacheHintBits(
+                hi2_cache_hint.hi2V6CacheHintBitsWithMode(
                     moe_spec,
                     m_tokens,
                     arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, H, inter, w2_bpw_x16),
+                    qwen4DlcBypassMode(),
                 )
             else if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, H, inter, w2_bpw_x16))
                 1
@@ -2373,10 +2399,11 @@ pub fn submitRoutedMoeWave(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
             const v6_hint: u32 = if (is_v6_moe)
-                hi2_cache_hint.hi2V6CacheHintBits(
+                hi2_cache_hint.hi2V6CacheHintBitsWithMode(
                     arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx))),
                     m_tokens,
                     m_tokens <= 1,
+                    qwen4DlcBypassMode(),
                 )
             else
                 1;
@@ -6248,7 +6275,7 @@ fn trySubmitHybridCpuTailLayer(
                 const cpu_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const cpu_w13_bpw: u32 = if (is_v6_moe) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
                 const cpu_w13_hint: u32 = if (is_v6_moe)
-                    hi2_cache_hint.hi2V6CacheHintBits(cpu_spec, m_tot, arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw))
+                    hi2_cache_hint.hi2V6CacheHintBitsWithMode(cpu_spec, m_tot, arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw), qwen4DlcBypassMode())
                 else if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw))
                     1
                 else
@@ -6304,7 +6331,7 @@ fn trySubmitHybridCpuTailLayer(
 
                 const cpu_w2_bpw: u32 = if (is_v6_moe) arch_spec.hi2V6BpwX16(lw.moe.w2.v6_desc0.n_words) else 64;
                 const cpu_w2_hint: u32 = if (is_v6_moe)
-                    hi2_cache_hint.hi2V6CacheHintBits(cpu_spec, m_tot, arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw))
+                    hi2_cache_hint.hi2V6CacheHintBitsWithMode(cpu_spec, m_tot, arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw), qwen4DlcBypassMode())
                 else if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw))
                     1
                 else
@@ -9538,6 +9565,8 @@ test "computeV6GemvUseSlc streams cold >96 MiB weights and preserves L3-resident
     try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_SLC, computeV6GemvUseSlc(gfx1011_target, 36, 1, 24576, 4096));
     try std.testing.expectEqual(@as(u32, 0), computeV6GemvUseSlcQuant(gfx1030_target, 4, 4096, 4096, 42));
     try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_SLC, computeV6GemvUseSlcQuant(gfx1030_target, 4, 248320, 4096, 64));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_SLC, computeV6GemvUseSlcQuantWithMode(gfx1030_target, 1, 24576, 4096, 128, .off));
+    try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL, computeV6GemvUseSlcQuantWithMode(gfx1030_target, 4, 248320, 4096, 64, .on));
 }
 
 test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1" {
