@@ -167,17 +167,65 @@ constexpr int kir_buf_aux(KirCoherency pol, const ArchSpec& arch = kTargetArch) 
 static_assert(
     kir_buf_aux(KirCoherency::NON_TEMPORAL) == kNontemporalBufAux,
     "KirCoherency::NON_TEMPORAL must match hix2_arch_spec.h kNontemporalBufAux");
-#endif
 
+static_assert(kir_buf_aux(KirCoherency::CACHE_ALL, kArch_gfx1011) == 0);
+static_assert(kir_buf_aux(KirCoherency::CACHE_GLOBAL, kArch_gfx1011) == cpol_gfx10_11::kGlc);
+static_assert(kir_buf_aux(KirCoherency::BYPASS_L1_KEEP_L2, kArch_gfx1011) == cpol_gfx10_11::kGlc);
+static_assert(kir_buf_aux(KirCoherency::BYPASS_L2_STREAM, kArch_gfx1011) == cpol_gfx10_11::kSlc);
 static_assert(
     kir_buf_aux(KirCoherency::BYPASS_MALL_KEEP_L2, kArch_gfx1011) == 0,
     "gfx1011 lacks MALL/Infinity Cache; BYPASS_MALL_KEEP_L2 must degrade to 0");
+static_assert(kir_buf_aux(KirCoherency::NON_TEMPORAL, kArch_gfx1011) == cpol_gfx10_11::kSlc);
+static_assert(
+    kir_buf_aux(KirCoherency::SYSTEM_COHERENT, kArch_gfx1011) ==
+    (cpol_gfx10_11::kGlc | cpol_gfx10_11::kSlc));
+
+static_assert(kir_buf_aux(KirCoherency::CACHE_ALL, kArch_gfx1030) == 0);
+static_assert(kir_buf_aux(KirCoherency::CACHE_GLOBAL, kArch_gfx1030) == cpol_gfx10_11::kGlc);
+static_assert(kir_buf_aux(KirCoherency::BYPASS_L1_KEEP_L2, kArch_gfx1030) == cpol_gfx10_11::kGlc);
+static_assert(kir_buf_aux(KirCoherency::BYPASS_L2_STREAM, kArch_gfx1030) == cpol_gfx10_11::kSlc);
 static_assert(
     kir_buf_aux(KirCoherency::BYPASS_MALL_KEEP_L2, kArch_gfx1030) == cpol_gfx10_11::kDlc,
     "gfx1030 BYPASS_MALL_KEEP_L2 must emit DLC-only");
+static_assert(kir_buf_aux(KirCoherency::NON_TEMPORAL, kArch_gfx1030) == cpol_gfx10_11::kSlc);
+static_assert(
+    kir_buf_aux(KirCoherency::SYSTEM_COHERENT, kArch_gfx1030) ==
+    (cpol_gfx10_11::kGlc | cpol_gfx10_11::kSlc));
+
+static_assert(kir_buf_aux(KirCoherency::CACHE_ALL, kArch_gfx1100) == 0);
+static_assert(kir_buf_aux(KirCoherency::CACHE_GLOBAL, kArch_gfx1100) == cpol_gfx10_11::kGlc);
+static_assert(kir_buf_aux(KirCoherency::BYPASS_L1_KEEP_L2, kArch_gfx1100) == cpol_gfx10_11::kGlc);
+static_assert(kir_buf_aux(KirCoherency::BYPASS_L2_STREAM, kArch_gfx1100) == cpol_gfx10_11::kSlc);
 static_assert(
     kir_buf_aux(KirCoherency::BYPASS_MALL_KEEP_L2, kArch_gfx1100) == cpol_gfx10_11::kDlc,
     "gfx1100 BYPASS_MALL_KEEP_L2 must emit DLC-only");
+static_assert(
+    kir_buf_aux(KirCoherency::NON_TEMPORAL, kArch_gfx1100) ==
+    (cpol_gfx10_11::kSlc | cpol_gfx10_11::kDlc));
+static_assert(
+    kir_buf_aux(KirCoherency::SYSTEM_COHERENT, kArch_gfx1100) ==
+    (cpol_gfx10_11::kGlc | cpol_gfx10_11::kSlc | cpol_gfx10_11::kDlc));
+#endif
+
+// Exhaustive validity check so out-of-range casts fail at compile time.
+constexpr bool kir_is_valid_coherency(KirCoherency pol) {
+    switch (pol) {
+        case KirCoherency::CACHE_ALL:
+        case KirCoherency::CACHE_GLOBAL:
+        case KirCoherency::BYPASS_L1_KEEP_L2:
+        case KirCoherency::BYPASS_L2_STREAM:
+        case KirCoherency::BYPASS_MALL_KEEP_L2:
+        case KirCoherency::NON_TEMPORAL:
+        case KirCoherency::SYSTEM_COHERENT:
+            return true;
+    }
+    return false;
+}
+
+template <KirCoherency Pol>
+struct KirUnsupportedCoherency {
+    static constexpr bool value = false;
+};
 
 // ---------------------------------------------------------------------------
 // Hoisted Buffer Resource Creation & Raw Buffer Load / Store Intrinsics
@@ -203,6 +251,7 @@ __device__ __forceinline__ uint32_t kir_raw_buffer_load_b32(
     const __amdgpu_buffer_rsrc_t& rsrc,
     uint32_t voff,
     uint32_t soff = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     return __builtin_amdgcn_raw_buffer_load_b32(
         rsrc, static_cast<int>(voff), static_cast<int>(soff), kir_buf_aux(Pol));
 }
@@ -212,6 +261,7 @@ __device__ __forceinline__ kir_u32x2 kir_raw_buffer_load_b64(
     const __amdgpu_buffer_rsrc_t& rsrc,
     uint32_t voff,
     uint32_t soff = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     return __builtin_amdgcn_raw_buffer_load_b64(
         rsrc, static_cast<int>(voff), static_cast<int>(soff), kir_buf_aux(Pol));
 }
@@ -221,6 +271,7 @@ __device__ __forceinline__ kir_u32x4 kir_raw_buffer_load_b128(
     const __amdgpu_buffer_rsrc_t& rsrc,
     uint32_t voff,
     uint32_t soff = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     return __builtin_amdgcn_raw_buffer_load_b128(
         rsrc, static_cast<int>(voff), static_cast<int>(soff), kir_buf_aux(Pol));
 }
@@ -231,6 +282,7 @@ __device__ __forceinline__ void kir_raw_buffer_store_b32(
     const __amdgpu_buffer_rsrc_t& rsrc,
     uint32_t voff,
     uint32_t soff = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     __builtin_amdgcn_raw_buffer_store_b32(
         val, rsrc, static_cast<int>(voff), static_cast<int>(soff), kir_buf_aux(Pol));
 }
@@ -241,6 +293,7 @@ __device__ __forceinline__ void kir_raw_buffer_store_b64(
     const __amdgpu_buffer_rsrc_t& rsrc,
     uint32_t voff,
     uint32_t soff = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     __builtin_amdgcn_raw_buffer_store_b64(
         val, rsrc, static_cast<int>(voff), static_cast<int>(soff), kir_buf_aux(Pol));
 }
@@ -251,6 +304,7 @@ __device__ __forceinline__ void kir_raw_buffer_store_b128(
     const __amdgpu_buffer_rsrc_t& rsrc,
     uint32_t voff,
     uint32_t soff = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     __builtin_amdgcn_raw_buffer_store_b128(
         val, rsrc, static_cast<int>(voff), static_cast<int>(soff), kir_buf_aux(Pol));
 }
@@ -272,6 +326,7 @@ __device__ __forceinline__ uint32_t kir_raw_buffer_load_b32(
     const KirHostBufferRsrc&,
     uint32_t,
     uint32_t = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     return 0u;
 }
 
@@ -280,6 +335,7 @@ __device__ __forceinline__ kir_u32x2 kir_raw_buffer_load_b64(
     const KirHostBufferRsrc&,
     uint32_t,
     uint32_t = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     return kir_u32x2{0u, 0u};
 }
 
@@ -288,6 +344,7 @@ __device__ __forceinline__ kir_u32x4 kir_raw_buffer_load_b128(
     const KirHostBufferRsrc&,
     uint32_t,
     uint32_t = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
     return kir_u32x4{0u, 0u, 0u, 0u};
 }
 
@@ -296,22 +353,102 @@ __device__ __forceinline__ void kir_raw_buffer_store_b32(
     uint32_t,
     const KirHostBufferRsrc&,
     uint32_t,
-    uint32_t = 0u) {}
+    uint32_t = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
+}
 
 template <KirCoherency Pol = KirCoherency::CACHE_ALL>
 __device__ __forceinline__ void kir_raw_buffer_store_b64(
     kir_u32x2,
     const KirHostBufferRsrc&,
     uint32_t,
-    uint32_t = 0u) {}
+    uint32_t = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
+}
 
 template <KirCoherency Pol = KirCoherency::CACHE_ALL>
 __device__ __forceinline__ void kir_raw_buffer_store_b128(
     kir_u32x4,
     const KirHostBufferRsrc&,
     uint32_t,
-    uint32_t = 0u) {}
+    uint32_t = 0u) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
+}
 #endif
+
+// Address-space(1) global 128-bit load honoring every KirCoherency policy identically to
+// kir_buf_aux(Pol) across RDNA1 (gfx101x), RDNA2 (gfx103x), and RDNA3 (gfx110x) — zero flat_*.
+template <KirCoherency Pol = KirCoherency::CACHE_ALL>
+__device__ __forceinline__ kir_u32x4 kir_global_load_b128(G_CPTR(kir_u32x4) gp) {
+    static_assert(kir_is_valid_coherency(Pol), "Unsupported KirCoherency value");
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
+    constexpr int aux = kir_buf_aux(Pol);
+    if constexpr (aux == 0) {
+        return *gp;
+    } else if constexpr (aux == cpol_gfx10_11::kGlc) {
+        kir_u32x4 v;
+        asm volatile("global_load_dwordx4 %0, %1, off glc" : "=v"(v) : "v"(gp) : "memory");
+        return v;
+    } else if constexpr (aux == cpol_gfx10_11::kSlc) {
+        kir_u32x4 v;
+        asm("global_load_dwordx4 %0, %1, off slc" : "=v"(v) : "v"(gp));
+        return v;
+    } else if constexpr (aux == cpol_gfx10_11::kDlc) {
+        kir_u32x4 v;
+        asm("global_load_dwordx4 %0, %1, off dlc" : "=v"(v) : "v"(gp));
+        return v;
+    } else if constexpr (aux == (cpol_gfx10_11::kSlc | cpol_gfx10_11::kDlc)) {
+        kir_u32x4 v;
+        asm("global_load_dwordx4 %0, %1, off slc dlc" : "=v"(v) : "v"(gp));
+        return v;
+    } else if constexpr (aux == (cpol_gfx10_11::kGlc | cpol_gfx10_11::kSlc)) {
+        kir_u32x4 v;
+        asm volatile("global_load_dwordx4 %0, %1, off glc slc" : "=v"(v) : "v"(gp) : "memory");
+        return v;
+    } else if constexpr (aux == (cpol_gfx10_11::kGlc | cpol_gfx10_11::kSlc | cpol_gfx10_11::kDlc)) {
+        kir_u32x4 v;
+        asm volatile("global_load_dwordx4 %0, %1, off glc slc dlc" : "=v"(v) : "v"(gp) : "memory");
+        return v;
+    } else {
+        static_assert(KirUnsupportedCoherency<Pol>::value, "Unhandled GFX10 KirCoherency aux encoding");
+        return *gp;
+    }
+#elif defined(HIX2_RDNA3)
+    constexpr int aux = kir_buf_aux(Pol);
+    if constexpr (aux == 0) {
+        return *gp;
+    } else if constexpr (aux == cpol_gfx10_11::kGlc) {
+        kir_u32x4 v;
+        asm volatile("global_load_b128 %0, %1, off glc" : "=v"(v) : "v"(gp) : "memory");
+        return v;
+    } else if constexpr (aux == cpol_gfx10_11::kSlc) {
+        kir_u32x4 v;
+        asm("global_load_b128 %0, %1, off slc" : "=v"(v) : "v"(gp));
+        return v;
+    } else if constexpr (aux == cpol_gfx10_11::kDlc) {
+        kir_u32x4 v;
+        asm("global_load_b128 %0, %1, off dlc" : "=v"(v) : "v"(gp));
+        return v;
+    } else if constexpr (aux == (cpol_gfx10_11::kSlc | cpol_gfx10_11::kDlc)) {
+        kir_u32x4 v;
+        asm("global_load_b128 %0, %1, off slc dlc" : "=v"(v) : "v"(gp));
+        return v;
+    } else if constexpr (aux == (cpol_gfx10_11::kGlc | cpol_gfx10_11::kSlc)) {
+        kir_u32x4 v;
+        asm volatile("global_load_b128 %0, %1, off glc slc" : "=v"(v) : "v"(gp) : "memory");
+        return v;
+    } else if constexpr (aux == (cpol_gfx10_11::kGlc | cpol_gfx10_11::kSlc | cpol_gfx10_11::kDlc)) {
+        kir_u32x4 v;
+        asm volatile("global_load_b128 %0, %1, off glc slc dlc" : "=v"(v) : "v"(gp) : "memory");
+        return v;
+    } else {
+        static_assert(KirUnsupportedCoherency<Pol>::value, "Unhandled GFX11 KirCoherency aux encoding");
+        return *gp;
+    }
+#else
+    return *gp;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Global Layout: kir_gl<T, B, D, R, C, Mutable>
@@ -404,15 +541,7 @@ struct kir_gl {
         uint32_t ci) const {
         const uint64_t va = reinterpret_cast<uint64_t>(ptr) + byte_offset(bi, di, ri, ci);
         G_CPTR(kir_u32x4) gp = reinterpret_cast<G_CPTR(kir_u32x4)>(va);
-        if constexpr (Pol == KirCoherency::NON_TEMPORAL || Pol == KirCoherency::BYPASS_L2_STREAM) {
-#if defined(HIX2_RDNA)
-            return __builtin_nontemporal_load(gp);
-#else
-            return *gp;
-#endif
-        } else {
-            return *gp;
-        }
+        return kir_global_load_b128<Pol>(gp);
     }
 };
 
