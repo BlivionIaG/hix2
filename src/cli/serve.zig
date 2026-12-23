@@ -4722,8 +4722,9 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expectEqual(@as(usize, 262_144), big.sizing.max_seq_len);
 
     // 2. 8 GiB GPUs (gfx1011 V520 TP=4):
-    //    2a. --no-vision + DSpark: auto-enables host_embed to fit 100% resident MoE + 262K.
-    const r1_tp4_novis = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, true, null, null, 0);
+    //    2a. --no-vision + DSpark: auto-enables host_embed to fit 100% resident MoE + 262K (max_active_seqs=4),
+    //        and cleanly falls back to large-pool MoE offload at max_active_seqs=8.
+    const r1_tp4_novis = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 4, 262_144, true, null, null, 0);
     try std.testing.expect(r1_tp4_novis.offload.can_fit);
     try std.testing.expect(r1_tp4_novis.host_embed);
     try std.testing.expect(r1_tp4_novis.auto_host_embed);
@@ -4732,7 +4733,12 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_novis.sizing.max_seq_len);
     // Regression guard: resident weights (full_weights_per_rank) must bound max_fit_blks within VRAM budget.
     try std.testing.expect(r1_tp4_novis.sizing.blocks_per_visit >= 16_400);
-    try std.testing.expect(r1_tp4_novis.sizing.blocks_per_visit <= 49_200);
+    try std.testing.expect(r1_tp4_novis.sizing.blocks_per_visit <= 32_800);
+
+    const r1_tp4_novis_b8 = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, true, null, null, 0);
+    try std.testing.expect(r1_tp4_novis_b8.offload.can_fit);
+    try std.testing.expect(r1_tp4_novis_b8.host_embed);
+    try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_novis_b8.sizing.max_seq_len);
 
     //    2b. vision ON + --speculator none: fits 100% resident MoE + 262K cleanly.
     const r1_tp4_vis_nospec = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .none, 8, 262_144, false, null, null, 0);
