@@ -3019,8 +3019,8 @@ fn computeInkling2Rank0Weights(
     const sharded_bytes = pack.sharded_dense_bytes +| pack.lm_head_bytes;
     const sharded_per_rank = (sharded_bytes + w64 - 1) / w64;
     const emb_bytes: u64 = if (host_embed) 0 else pack.embed_bytes;
-    const rank0_extra: u64 = (if (no_vision) @as(u64, 0) else pack.vis_bytes) +
-        (if (use_dspark) pack.mtp_bytes else @as(u64, 0));
+    const rank0_extra: u64 = (if (no_vision) @as(u64, 0) else pack.vis_bytes +| (64 * 1024 * 1024)) +
+        (if (use_dspark) pack.mtp_bytes +| (if (tp_world > 1) @as(u64, 184 * 1024 * 1024) else @as(u64, 40 * 1024 * 1024)) else @as(u64, 0));
     const dense_est: u64 = if (pack.has_pack and pack.dense_i8_bytes > 0)
         pack.dense_i8_bytes
     else if (pack.has_pack)
@@ -3162,6 +3162,7 @@ pub fn resolveInkling2PlacementPlan(
                 .vision_max_cells = vis_cells,
                 .explicit_max_seq_len = exp_seq,
                 .moe_offload_vram_mb = chosen_offload.moe_offload_vram_mb,
+                .extra_prefill_scratch_bytes = if (chosen_offload.moe_offload_vram_mb == 0) 256 * 1024 * 1024 else 0,
                 .model_cfg = mcfg,
                 .weights_per_rank_override = if (chosen_offload.moe_offload_vram_mb > 0) w_pair.offloaded else w_pair.full,
                 .dspark_max_reqs = chosen_ds_reqs,
@@ -3317,8 +3318,11 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_extra_req: u64 = if (offload_plan.moe_offload_vram_mb > 0)
         ink_target_ws_bytes -| INKLING2_BASELINE_PREFILL_WS_BYTES
     else
-        0;
-    const ink_extra_scratch: u64 = if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0;
+        256 * 1024 * 1024;
+    const ink_extra_scratch: u64 = if (offload_plan.moe_offload_vram_mb > 0)
+        (if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0)
+    else
+        ink_extra_req;
 
     const sizing = if (ink_extra_scratch > 0) resolveServingSeqAndKvBlocks(.{
         .has_pack = pack.has_pack,
