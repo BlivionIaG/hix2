@@ -169,9 +169,11 @@ pub fn parseKToken(raw: []const u8) !u32 {
             3
         else
             return error.InvalidKToken;
-        return whole * 4 + frac_x4;
+        const scaled = std.math.mul(u32, whole, 4) catch return error.InvalidKToken;
+        return std.math.add(u32, scaled, frac_x4) catch return error.InvalidKToken;
     }
-    return (try std.fmt.parseInt(u32, body, 10)) * 4;
+    const whole = try std.fmt.parseInt(u32, body, 10);
+    return std.math.mul(u32, whole, 4) catch return error.InvalidKToken;
 }
 
 pub fn tileByteLen(k_x4: u32) usize {
@@ -458,6 +460,10 @@ pub fn sharedUnitOwnerRank(
     return (num_units_u * num_routed_experts + shared_u_idx + layer_idx) % tp_world;
 }
 
+pub fn isValidStoreName(name: []const u8) bool {
+    return isValidDenseOption(name);
+}
+
 pub fn indexSliceRelPath(
     allocator: std.mem.Allocator,
     tp_world: usize,
@@ -465,6 +471,7 @@ pub fn indexSliceRelPath(
     rank: usize,
 ) ![]u8 {
     if (tp_world == 0 or rank >= tp_world) return error.InvalidTpRank;
+    if (!isValidStoreName(store_name)) return error.InvalidStoreName;
     return std.fmt.allocPrint(allocator, "index-slices/tp{d}/{s}/rank{d}.safetensors", .{
         tp_world, store_name, rank,
     });
@@ -1074,6 +1081,7 @@ fn parseLayersSection(
         const spec_obj = switch (entry.value_ptr.*) {
             .object => |o| o,
             .string => |s| {
+                if (!isValidStoreName(s)) return error.InvalidStoreName;
                 const k_opt: ?u32 = if (std.mem.startsWith(u8, s, "k"))
                     parseKToken(s) catch null
                 else
@@ -1100,6 +1108,7 @@ fn parseLayersSection(
             }
         else
             "default";
+        if (!isValidStoreName(store_s)) return error.InvalidStoreName;
 
         var cb_opt: ?CodebookSpec = null;
         if (spec_obj.get("codebook")) |cv| {
@@ -1114,7 +1123,11 @@ fn parseLayersSection(
         if (spec_obj.get("k")) |kv| {
             k_opt = switch (kv) {
                 .string => |s| try parseKToken(s),
-                .integer => |i| if (i > 0) @as(u32, @intCast(i)) * 4 else return error.InvalidKToken,
+                .integer => |i| blk: {
+                    if (i <= 0) return error.InvalidKToken;
+                    const u = std.math.cast(u32, i) orelse return error.InvalidKToken;
+                    break :blk std.math.mul(u32, u, 4) catch return error.InvalidKToken;
+                },
                 else => return error.InvalidKToken,
             };
         } else if (std.mem.startsWith(u8, store_s, "k")) {

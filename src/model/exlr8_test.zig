@@ -370,9 +370,31 @@ test "exlr8 qheal base-first checksum ordering, refusal cases, TP partition, and
         try std.testing.expectEqual(@as(usize, 4 * (E * U + shared_U)), total);
     }
 
+    // Overflowing K widths must be rejected (never wrap to a valid width like k3=12).
+    try std.testing.expectError(error.InvalidKToken, exlr8.parseKToken("k1073741827"));
+    try std.testing.expectError(error.InvalidKToken, exlr8.parseKToken("k1073741824p5"));
+    try std.testing.expectError(
+        error.InvalidKToken,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":{\"store\":\"k3\",\"k\":1073741827}}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidKToken,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":{\"store\":\"k3\",\"k\":4294967299}}}"),
+    );
+
     const slice_path = try exlr8.indexSliceRelPath(a, 4, "k3", 2);
     defer a.free(slice_path);
     try std.testing.expectEqualStrings("index-slices/tp4/k3/rank2.safetensors", slice_path);
+    try std.testing.expectError(error.InvalidStoreName, exlr8.indexSliceRelPath(a, 4, "../evil", 0));
+    try std.testing.expectError(error.InvalidStoreName, exlr8.indexSliceRelPath(a, 4, "k3/sub", 0));
+    try std.testing.expectError(
+        error.InvalidStoreName,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":\"../evil\"}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidStoreName,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":{\"store\":\"k3/../x\"}}}"),
+    );
 
     // Dense int8 gG: accept [-127, 127], refuse -128 (0x80), refuse row-trellis and matrices-in-v2.
     var q8: [32]u8 = @splat(127);
