@@ -1349,7 +1349,7 @@ fn submitVisitMoEA8PrefillCore(
         return;
     }
 
-    const use_bm16 = (count <= 16 * @as(usize, emod)) and (k.moe_prefill_a8_bm16 != null);
+    const use_bm16 = shouldUsePrefillBm16(pairs_u32, emod, k.moe_prefill_a8_bm16 != null);
     const tile_bm: u32 = if (use_bm16) 16 else 32;
     const moe_k: hal.KernelDesc = if (use_bm16) k.moe_prefill_a8_bm16.? else k.moe_prefill_a8_v8;
     const tiles_w13: u32 = ws.max_tiles_w13;
@@ -3985,4 +3985,18 @@ test "computePrefillL3Splits CU scaling" {
     try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(130560, 512, 0, 4, 72, .fp16).num_splits);
     try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(130048, 1024, 0, 4, 72, .fp16).num_splits);
     try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(130560, 512, 0, 4, 72, .int8_per32).num_splits);
+}
+
+pub fn shouldUsePrefillBm16(pairs: u32, emod: u32, has_bm16: bool) bool {
+    return has_bm16 and (pairs <= 16 * emod);
+}
+
+test "shouldUsePrefillBm16 bounds by routed pairs per expert" {
+    const emod: u32 = 128;
+    const top_k: u32 = 8;
+    // <= 256 tokens (<= 16 avg routed pairs/expert) selects BM16.
+    try std.testing.expect(shouldUsePrefillBm16(256 * top_k, emod, true));
+    // Larger chunks (e.g. 768 tokens = 48 avg pairs/expert) use BM32 instead of BM16.
+    try std.testing.expect(!shouldUsePrefillBm16(768 * top_k, emod, true));
+    try std.testing.expect(!shouldUsePrefillBm16(256 * top_k, emod, false));
 }
