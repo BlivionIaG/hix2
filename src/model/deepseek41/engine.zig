@@ -51,6 +51,7 @@ pub const EngineConfig = struct {
     moe_offload_disk_path: ?[]const u8 = null,
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
+    enforce_zero_eager_decode: bool = false,
 };
 
 const WaitingReq = struct {
@@ -232,6 +233,7 @@ pub const DeepSeek41Engine = struct {
             .allow_no_engram = cfg.allow_no_engram,
             .kv_resident_tokens = eff_kv_ring,
             .kv_i8 = eff_kv_i8,
+            .enforce_zero_eager_decode = cfg.enforce_zero_eager_decode and (backend_kind != .metal and backend_kind != .cpu),
         };
         var rn = try ds41_runner.Runner.initEx(
             allocator,
@@ -304,6 +306,7 @@ pub const DeepSeek41Engine = struct {
                 w_ranks[0].tp_plan.head_sharded,
                 w_ranks[0].tp_plan.head_vocab_local,
             );
+            mtp_rt_opt.?.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode and (backend_kind != .metal and backend_kind != .cpu);
         }
 
         const logits_host = try allocator.alloc(f32, w_ranks[0].mc.vocab_size);

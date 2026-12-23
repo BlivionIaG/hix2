@@ -1959,6 +1959,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
+        .enforce_zero_eager_decode = (c.topo.backend != .metal),
     };
 
     var spill = SpillPaths{ .allocator = c.allocator };

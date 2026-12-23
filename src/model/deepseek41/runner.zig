@@ -34,6 +34,7 @@ pub const RunnerConfig = struct {
     allow_no_engram: bool = false,
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
+    enforce_zero_eager_decode: bool = false,
 };
 
 pub fn resolveIndexerSubChunk(
@@ -430,11 +431,21 @@ const DecodePatch = struct {
     seg_idx: u8 = 0,
 };
 
+const RingResolvePatch = struct {
+    item_idx: u16,
+    owner: u8,
+    ratio: u32,
+    selected_va: u64,
+    selected_k: u32,
+    m_tokens: u32,
+};
+
 const RankDecodeGraph = struct {
     segs: [3]?aql_graph.AqlGraph = .{ null, null, null },
     seg_slot_masks: [3]u32 = .{ 0, 0, 0 },
     seg_count: u8 = 0,
     patches: std.ArrayList(DecodePatch) = std.ArrayList(DecodePatch).empty,
+    ring_items: std.ArrayList(RingResolvePatch) = std.ArrayList(RingResolvePatch).empty,
 
     fn deinit(self: *RankDecodeGraph, allocator: std.mem.Allocator) void {
         for (&self.segs) |*sg| {
@@ -445,6 +456,8 @@ const RankDecodeGraph = struct {
         self.seg_count = 0;
         self.patches.deinit(allocator);
         self.patches = std.ArrayList(DecodePatch).empty;
+        self.ring_items.deinit(allocator);
+        self.ring_items = std.ArrayList(RingResolvePatch).empty;
     }
 };
 
@@ -2720,6 +2733,24 @@ pub const Runner = struct {
         }
     }
 
+    fn prepareRingResolveForReplay(self: *Runner, dg: *const DecodeParityGraph, kv: *KvState, start_pos: u32) !void {
+        if (!kv.kv_ring_active) return;
+        for (0..self.ranks.len) |ri| {
+            var ks_mut = &(kv.ranks[ri].kv_stream orelse continue);
+            for (dg.ranks[ri].ring_items.items) |it| {
+                try ks_mut.writeResolveItemAt(it.item_idx, .{
+                    .selected_va = it.selected_va,
+                    .pos_start = start_pos,
+                    .m_tokens = it.m_tokens,
+                    .ratio = it.ratio,
+                    .selected_k = it.selected_k,
+                    .selected_stride = it.selected_k,
+                    .use_sparse = if (it.selected_va != 0) 1 else 0,
+                });
+            }
+        }
+    }
+
     fn replaySegmentedGraphRank(self: *Runner, rk: *const RankState, dg: *const RankDecodeGraph, engram_async: ?*const AsyncEngramState) !void {
         var si: u8 = 0;
         while (si < dg.seg_count) : (si += 1) {
@@ -2732,6 +2763,7 @@ pub const Runner = struct {
                 }
             }
             const is_last = (si + 1 == dg.seg_count);
+            if (self.rcfg.enforce_zero_eager_decode and !dg.segs[si].?.hasRecordedOps()) return error.EagerDecodeForbidden;
             try self.device.replayGraph(rk.q, &(dg.segs[si].?), if (is_last) rk.sig_ptr else null);
         }
         try self.device.waitSignal(rk.q, rk.sig_ptr, 60_000_000_000);
@@ -3167,6 +3199,7 @@ pub const Runner = struct {
         save_verify_comp: bool,
         engram_buf_idx: u1,
         engram_async: ?*const AsyncEngramState,
+        allow_engram_prelaunch: bool,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -3242,7 +3275,7 @@ pub const Runner = struct {
             const l_u32: u32 = @intCast(li);
             // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
             // Keeps allGatherRowsF16Async and engram_gate_k strictly at the Engram layer itself.
-            if (engram_wkv_prelaunched_li == null and parity_graph == null and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
+            if (engram_wkv_prelaunched_li == null and allow_engram_prelaunch and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
                 prelaunch: {
                     var cand_opt: ?usize = null;
                     for (li + 1..mc.num_hidden_layers) |cli| {
@@ -3999,10 +4032,14 @@ pub const Runner = struct {
                         const ks = &rkv.kv_stream.?;
                         const lo = ks.ownerLayout(ko);
                         const causal_rows: u32 = (start_pos + m_tokens) / @max(ratio, 1);
-                        const per_tok_keys: usize = KvState.ringPerTokKeyBound(lo.n_host_blocks, causal_rows, idx_topk, sel_va != 0);
+                        const per_tok_keys: usize = if (can_record_patch and sel_va == 0)
+                            lo.n_host_blocks
+                        else
+                            KvState.ringPerTokKeyBound(lo.n_host_blocks, causal_rows, idx_topk, sel_va != 0);
                         const sub_m_max: u32 = try KvState.ringSubBatchTokens(lo.n_ring_slots, per_tok_keys, m_tokens);
                         const ring_k = if (rkv.main_kv_is_i8) rk.k.sparse_mla_mqa8_splitk_i8_ring.? else rk.k.sparse_mla_mqa8_splitk_ring.?;
                         const need_mid_win_store = (sub_m_max < m_tokens);
+                        if (can_record_patch and need_mid_win_store) return error.KvRingTooSmall;
                         var m_off: u32 = 0;
                         while (m_off < m_tokens) {
                             const sub_m: u32 = @min(sub_m_max, m_tokens - m_off);
@@ -4010,18 +4047,55 @@ pub const Runner = struct {
                             const sub_q_va: u64 = rk.q_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
                             const sub_o_va: u64 = rk.o_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
                             const sub_kv_va: u64 = rk.kv_va + @as(u64, m_off) * head_dim * 2;
-                            try self.syncRank(rk);
+                            if (can_record_patch) {
+                                const dg_rank = &parity_graph.?.ranks[ri];
+                                var item_idx: u32 = undefined;
+                                var found = false;
+                                for (dg_rank.ring_items.items) |existing| {
+                                    if (existing.owner == ko and existing.selected_va == sub_sel_va and existing.ratio == ratio and existing.selected_k == idx_topk and existing.m_tokens == sub_m) {
+                                        item_idx = existing.item_idx;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                var ks_mut = &kv.ranks[ri].kv_stream.?;
+                                if (!found) {
+                                    item_idx = @intCast(dg_rank.ring_items.items.len);
+                                    if (item_idx >= ks_mut.cfg.max_items) return error.TooManyResolveItems;
+                                    try dg_rank.ring_items.append(self.allocator, .{
+                                        .item_idx = @intCast(item_idx),
+                                        .owner = @intCast(ko),
+                                        .ratio = ratio,
+                                        .selected_va = sub_sel_va,
+                                        .selected_k = idx_topk,
+                                        .m_tokens = sub_m,
+                                    });
+                                }
+                                try ks_mut.writeResolveItemAt(item_idx, .{
+                                    .selected_va = sub_sel_va,
+                                    .pos_start = start_pos + m_off,
+                                    .m_tokens = sub_m,
+                                    .ratio = ratio,
+                                    .selected_k = idx_topk,
+                                    .selected_stride = idx_topk,
+                                    .use_sparse = if (sub_sel_va != 0) 1 else 0,
+                                });
+                                try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgsAt(ko, item_idx, 1));
+                            } else {
+                                try self.syncRank(rk);
+                                var ks_mut = &kv.ranks[ri].kv_stream.?;
+                                try ks_mut.writeResolveItems(&.{.{
+                                    .selected_va = sub_sel_va,
+                                    .pos_start = start_pos + m_off,
+                                    .m_tokens = sub_m,
+                                    .ratio = ratio,
+                                    .selected_k = idx_topk,
+                                    .selected_stride = idx_topk,
+                                    .use_sparse = if (sub_sel_va != 0) 1 else 0,
+                                }});
+                                try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgs(ko, 1));
+                            }
                             var ks_mut = &kv.ranks[ri].kv_stream.?;
-                            try ks_mut.writeResolveItems(&.{.{
-                                .selected_va = sub_sel_va,
-                                .pos_start = start_pos + m_off,
-                                .m_tokens = sub_m,
-                                .ratio = ratio,
-                                .selected_k = idx_topk,
-                                .selected_stride = idx_topk,
-                                .use_sparse = if (sub_sel_va != 0) 1 else 0,
-                            }});
-                            try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgs(ko, 1));
                             try self.sub(rk, rk.k.mla_kv_copy_misses.?, ks_mut.copyMissesGrid(ko), ks_mut.copyMissesBlock(), ks_mut.makeCopyMissesArgs(ko));
                             const eff_split_k: u32 = if (sub_m <= 8)
                                 selectMlaSplitK(rk.live_cus, n_heads_loc, sub_m, idx_topk, rk.mla_max_split_k)
@@ -5910,7 +5984,7 @@ pub const Runner = struct {
     ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
-        const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and !kv.kv_ring_active and (!self.is_metal or self.ranks.len == 1);
+        const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
         const graph_taps = (self.dspark_taps_va != 0);
         const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or (use_graph and self.ranks.len == 1)));
@@ -5971,7 +6045,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -5980,6 +6054,7 @@ pub const Runner = struct {
                 for (0..self.ranks.len) |ri| {
                     patchDecodeGraphRank(&dg.ranks[ri], &self.ranks[ri], &kv.ranks[ri], start_pos, &rk0.w.mc);
                 }
+                try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
             if (self.ranks.len == 1) {
                 try self.replaySegmentedGraphRank(&self.ranks[0], &dg.ranks[0], async_ptr);
@@ -5988,8 +6063,11 @@ pub const Runner = struct {
                     has_async = false;
                 }
             } else {
+                var g_ptrs: [abi.HIX2_TP_MAX_WORLD]*const aql_graph.AqlGraph = undefined;
+                for (0..self.ranks.len) |ri| g_ptrs[ri] = &(dg.ranks[ri].segs[0].?);
+                try aql_graph.validateMultiRankGraphsNonEmpty(g_ptrs[0..self.ranks.len], self.rcfg.enforce_zero_eager_decode);
                 for (self.ranks, 0..) |*rk, ri| {
-                    try self.device.replayGraph(rk.q, &(dg.ranks[ri].segs[0].?), rk.sig_ptr);
+                    try self.device.replayGraph(rk.q, g_ptrs[ri], rk.sig_ptr);
                     self.device.flushQueue(rk.q);
                 }
                 for (self.ranks) |*rk| {
@@ -5998,7 +6076,10 @@ pub const Runner = struct {
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
         } else {
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr);
+            if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
+                return error.EagerDecodeForbidden;
+            }
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -6042,15 +6123,22 @@ pub const Runner = struct {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and !kv.kv_ring_active and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
         defer if (has_async) if (async_ptr) |ap| ap.join();
-        if (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null) {
+        if (can_async_engram_v) {
             has_async = try self.startEngramAsync(tokens, start_pos, ngram_opt, 0, &self.engram_async_slots[0]);
             if (has_async) async_ptr = &self.engram_async_slots[0];
         } else {
             try self.prepareEngram(tokens, start_pos, ngram_opt);
+        }
+        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and !use_graph and
+            start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap and
+            !(self.mega_mode == .on and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8))
+        {
+            return error.EagerDecodeForbidden;
         }
         try self.saveVerifyBackup(kv, start_pos, @intCast(tokens.len));
         for (self.ranks) |*rk| {
@@ -6111,7 +6199,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -6120,6 +6208,7 @@ pub const Runner = struct {
                 for (0..self.ranks.len) |ri| {
                     patchDecodeGraphRank(&dg.ranks[ri], &self.ranks[ri], &kv.ranks[ri], start_pos, &rk0.w.mc);
                 }
+                try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
             if (self.ranks.len == 1) {
                 try self.replaySegmentedGraphRank(rk0, &dg.ranks[0], async_ptr);
@@ -6128,8 +6217,11 @@ pub const Runner = struct {
                     has_async = false;
                 }
             } else {
+                var g_ptrs: [abi.HIX2_TP_MAX_WORLD]*const aql_graph.AqlGraph = undefined;
+                for (0..self.ranks.len) |ri| g_ptrs[ri] = &(dg.ranks[ri].segs[0].?);
+                try aql_graph.validateMultiRankGraphsNonEmpty(g_ptrs[0..self.ranks.len], self.rcfg.enforce_zero_eager_decode);
                 for (self.ranks, 0..) |*rk, ri| {
-                    try self.device.replayGraph(rk.q, &(dg.ranks[ri].segs[0].?), rk.sig_ptr);
+                    try self.device.replayGraph(rk.q, g_ptrs[ri], rk.sig_ptr);
                     self.device.flushQueue(rk.q);
                 }
                 for (self.ranks) |*rk| {
@@ -6138,7 +6230,10 @@ pub const Runner = struct {
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
         } else {
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null);
+            if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
+                return error.EagerDecodeForbidden;
+            }
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
@@ -6674,4 +6769,161 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     try std.testing.expectEqual(@as(u32, 0), out_layers[0].pad0);
     try std.testing.expect((out_layers[1].flags & megakernel.LAY_DSPARK_TAP) != 0);
     try std.testing.expectEqual(@as(u32, 1), out_layers[1].pad0);
+}
+
+test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guard" {
+    const allocator = std.testing.allocator;
+    const MockHal = struct {
+        fn deinit(_: *anyopaque) void {}
+        fn initDevs(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return error.InvalidGpu;
+        }
+        fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn importDma(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn peer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return error.InvalidGpu;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.InvalidGpu;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.InvalidGpu;
+        }
+        fn createQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.InvalidGpu;
+        }
+        fn destroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn barrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn waitSig(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSig(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn copyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn copyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn allocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.InvalidGpu;
+        }
+        fn freeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 1030;
+        }
+        fn info(_: *anyopaque, dev: u32) hal.GpuInfo {
+            return .{ .dev_idx = dev, .gpu_id = 0, .drm_render_minor = 128, .simd_count = 144, .gfx_target = 1030 };
+        }
+        fn beginG(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endG(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayG(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+    var mock_ctx: u8 = 0;
+    const vt: hal.DeviceHAL.VTable = .{
+        .deinit = MockHal.deinit,
+        .initDevices = MockHal.initDevs,
+        .allocMem = MockHal.allocMem,
+        .importDmabuf = MockHal.importDma,
+        .freeMem = MockHal.freeMem,
+        .enablePeerAccess = MockHal.peer,
+        .loadHsaco = MockHal.loadHsaco,
+        .getKernel = MockHal.getKernel,
+        .createQueue = MockHal.createQ,
+        .destroyQueue = MockHal.destroyQ,
+        .submitKernel = MockHal.submit,
+        .submitKernelEx = MockHal.submitEx,
+        .flushQueue = MockHal.flushQ,
+        .submitBarrier = MockHal.barrier,
+        .waitSignal = MockHal.waitSig,
+        .pollSignal = MockHal.pollSig,
+        .submitCopyAsync = MockHal.copyAsync,
+        .submitCopyBatchAsync = MockHal.copyBatchAsync,
+        .copyH2D = MockHal.copyH2D,
+        .copyD2H = MockHal.copyD2H,
+        .allocSignal = MockHal.allocSig,
+        .freeSignal = MockHal.freeSig,
+        .simdCount = MockHal.simd,
+        .gfxTarget = MockHal.gfx,
+        .gpuInfo = MockHal.info,
+        .beginGraphCapture = MockHal.beginG,
+        .endGraphCapture = MockHal.endG,
+        .replayGraph = MockHal.replayG,
+    };
+
+    // 1. Multi-owner resolve item slots stay isolated for AQL graph replay.
+    const specs = [_]mla_kvstream.OwnerSpec{
+        .{ .n_host_blocks = 128, .n_ring_slots = 64, .block_bytes = 1024, .ratio = 2 },
+        .{ .n_host_blocks = 128, .n_ring_slots = 64, .block_bytes = 1024, .ratio = 4 },
+    };
+    var ks = try mla_kvstream.MlaKvStream.init(allocator, null, &specs, .{
+        .dev_idx = 0,
+        .head_dim = 512,
+        .elem_bytes = 2,
+        .max_items = 2,
+        .arch = arch_spec.specFor(.gfx1030),
+        .skip_mem_available_check = true,
+    });
+    defer ks.deinit();
+
+    try ks.writeResolveItemAt(0, .{ .selected_va = 0x1000, .pos_start = 10, .m_tokens = 1, .ratio = 2, .selected_k = 64, .selected_stride = 64, .use_sparse = 1 });
+    try ks.writeResolveItemAt(1, .{ .selected_va = 0x2000, .pos_start = 10, .m_tokens = 1, .ratio = 4, .selected_k = 64, .selected_stride = 64, .use_sparse = 1 });
+    const a0 = ks.makeResolveArgsAt(0, 0, 1);
+    const a1 = ks.makeResolveArgsAt(1, 1, 1);
+    try std.testing.expectEqual(@as(u64, @sizeOf(mla_kvstream.ResolveItem)), a1.items_va - a0.items_va);
+
+    // 2. prepareRingResolveForReplay updates both owners' pos_start cleanly.
+    var kv: KvState = undefined;
+    kv.kv_ring_active = true;
+    kv.ranks[0].kv_stream = ks;
+    var dg: DecodeParityGraph = .{};
+    defer dg.deinit(allocator);
+    dg.n_ranks = 1;
+    try dg.ranks[0].ring_items.append(allocator, .{ .item_idx = 0, .owner = 0, .ratio = 2, .selected_va = 0x1000, .selected_k = 64, .m_tokens = 1 });
+    try dg.ranks[0].ring_items.append(allocator, .{ .item_idx = 1, .owner = 1, .ratio = 4, .selected_va = 0x2000, .selected_k = 64, .m_tokens = 1 });
+
+    var w0: weights_mod.DeepSeek41Weights = undefined;
+    w0.has_offloaded_moe = false;
+    w0.expert_pager = null;
+    w0.mc = ds41_cfg.defaultModelConfig();
+    var ranks: [1]RankState = undefined;
+    ranks[0].w = &w0;
+    ranks[0].ids_s = .{ .va = 0, .offset = 0, .size = 16 };
+    ranks[0].scratch_arena = .{ .buf = .{ .va = 0, .size = 0, .dev_idx = 0, .kind = .host_pinned, .handle = 0, .host_ptr = null }, .offset = 0 };
+    var rn: Runner = undefined;
+    rn.allocator = allocator;
+    rn.io = std.testing.io;
+    rn.device = .{ .ctx = &mock_ctx, .vtable = &vt };
+    rn.is_metal = false;
+    rn.prof_phases = true;
+    rn.mega_mode = .off;
+    rn.verify_logits_cap = 8;
+    rn.dspark_taps_va = 0;
+    rn.rcfg = .{ .allow_no_engram = true, .max_chunk = 256, .enforce_zero_eager_decode = true };
+    rn.ranks = &ranks;
+    rn.prefetch_eng = .{};
+    kv.window_va = 0x9000;
+    kv.window_cap = 128;
+
+    try rn.prepareRingResolveForReplay(&dg, &kv, 77);
+    const ks_after = &kv.ranks[0].kv_stream.?;
+    try std.testing.expectEqual(@as(u32, 77), ks_after.host_resolve_items[0].pos_start);
+    try std.testing.expectEqual(@as(u32, 77), ks_after.host_resolve_items[1].pos_start);
+    try std.testing.expectEqual(@as(u64, 0x1000), ks_after.host_resolve_items[0].selected_va);
+    try std.testing.expectEqual(@as(u64, 0x2000), ks_after.host_resolve_items[1].selected_va);
+
+    // 3. enforce_zero_eager_decode rejects eager decode & verify when graph capture is disabled.
+    const tok1 = [_]u32{42};
+    try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardStepWithPrefetch(&kv, &tok1, 4, null, false, null));
+    const tok4 = [_]u32{ 1, 2, 3, 4 };
+    var out_am: [4]u32 = undefined;
+    try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardVerifyStep(&kv, &tok4, 4, null, null, &out_am));
 }
