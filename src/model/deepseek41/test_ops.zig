@@ -1389,6 +1389,38 @@ fn testSparseMlaOps(c: Ctx, out: anytype) !void {
             try out.print("FAIL w6a_idx_i8 rel_m1={e:.3} rel_pf={e:.3} m1_pf={e:.3}\n", .{ rel_m1, rel_pf, m1_pf_rel });
             return error.VerificationFailed;
         }
+        // Also verify idx_k_quant_i8 with dim < 128 (barrier convergence & zero OOB).
+        const SUB_D: usize = 64;
+        const SUB_R: usize = 4;
+        const sub_src = try c.allocator.alloc(u16, SUB_R * SUB_D);
+        defer c.allocator.free(sub_src);
+        util.common.fillDetF16(sub_src, 991, 1.0);
+        const sub_src_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(sub_src), 256);
+        const sub_q_d = try c.arena.alloc(SUB_R * SUB_D, 256);
+        const sub_sc_d = try c.arena.alloc(SUB_R * 2, 128);
+        try launch(c, c.k.idx_k_quant_i8.?, .{ SUB_R, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Int8QuantizeArgs{
+            .src_f16_va = sub_src_d.va,
+            .dst_i8_va = sub_q_d.va,
+            .dst_sc_va = sub_sc_d.va,
+            .n_rows = SUB_R,
+            .dim = SUB_D,
+            .group_size = SUB_D,
+            .pad0 = 0,
+        });
+        const sub_q_h = try c.allocator.alloc(i8, SUB_R * SUB_D);
+        defer c.allocator.free(sub_q_h);
+        const sub_sc_h = try c.allocator.alloc(u16, SUB_R);
+        defer c.allocator.free(sub_sc_h);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(sub_q_h), sub_q_d);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(sub_sc_h), sub_sc_d);
+        for (0..SUB_R) |row| {
+            const sc_f: f32 = @floatCast(@as(f16, @bitCast(sub_sc_h[row])));
+            for (0..SUB_D) |col| {
+                const orig: f32 = @floatCast(@as(f16, @bitCast(sub_src[row * SUB_D + col])));
+                const dq = @as(f32, @floatFromInt(sub_q_h[row * SUB_D + col])) * sc_f;
+                if (@abs(orig - dq) > sc_f + 1e-2) return error.VerificationFailed;
+            }
+        }
         try out.print("[PASS] dsv41_wave6a_idx_topk_multi_and_i8: exact topk+tie+crows & i8_nax(rel_l2={e:.3}) verified\n", .{rel_m1});
     }
 

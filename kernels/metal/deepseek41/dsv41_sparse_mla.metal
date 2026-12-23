@@ -2329,17 +2329,17 @@ kernel void hix2_ds41_idx_k_quant_i8(
     uint3 lid [[thread_position_in_threadgroup]]) {
     const uint32_t r = gid.x;
     const uint32_t d = lid.x;
-    if (r >= a.n_rows || d >= a.dim || a.dim > 128u) return;
-    const float v = hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.src_f16_va)[uint64_t(r) * a.dim + d]);
+    if (r >= a.n_rows || a.dim == 0u || a.dim > 128u) return;
+    const bool in_row = (d < a.dim);
+    const float v = in_row
+        ? hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.src_f16_va)[uint64_t(r) * a.dim + d])
+        : 0.0f;
     float am = simd_max(fabs(v));
     threadgroup float s_am[4];
     if ((d & 31u) == 0u) s_am[d >> 5] = am;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (d < 32u) {
-        const float w_am = (d < 4u) ? s_am[d] : 0.0f;
-        const float g_am = max(max(s_am[0], s_am[1]), max(s_am[2], s_am[3]));
-        (void)w_am;
-        if (d == 0u) s_am[0] = g_am;
+    if (d == 0u) {
+        s_am[0] = max(max(s_am[0], s_am[1]), max(s_am[2], s_am[3]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float row_am = s_am[0];
@@ -2347,8 +2347,10 @@ kernel void hix2_ds41_idx_k_quant_i8(
     const float sc_f = float(sc_h);
     const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
     if (d == 0u) reinterpret_cast<device uint16_t*>(a.dst_sc_va)[r] = as_type<uint16_t>(sc_h);
-    reinterpret_cast<device int8_t*>(a.dst_i8_va)[uint64_t(r) * a.dim + d] =
-        static_cast<int8_t>(clamp(int(rint(v * inv)), -127, 127));
+    if (in_row) {
+        reinterpret_cast<device int8_t*>(a.dst_i8_va)[uint64_t(r) * a.dim + d] =
+            static_cast<int8_t>(clamp(int(rint(v * inv)), -127, 127));
+    }
 }
 
 // INT8 NAX indexer scoring (m=1..15 or compact cand_rows): 1 matmul2d(32 heads, 32 KV rows, 128, int8->int32)
