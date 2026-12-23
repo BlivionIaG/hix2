@@ -5,8 +5,8 @@
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_kir_spec_verify_greedy(Hix2SpecVerifyDesc args) {
-    __shared__ hix2_kir::Hix2SpecVerifySmem sm;
-    hix2_kir::spec_verify_greedy_impl(args, static_cast<uint32_t>(threadIdx.x), sm);
+    __shared__ hix2_kir::Hix2SpecGreedySmem gsm;
+    hix2_kir::spec_verify_greedy_impl(args, static_cast<uint32_t>(threadIdx.x), gsm);
 }
 
 extern "C" __global__ __launch_bounds__(256)
