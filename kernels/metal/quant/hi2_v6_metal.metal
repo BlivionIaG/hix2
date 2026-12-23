@@ -5838,8 +5838,8 @@ static inline float hix2_v6_soa_tile_dot_h4(
     const uint32_t q1 = is_p3
         ? hix2_v6_decode_p3_f1_k(x1, fw1, k1, dl)
         : hix2_v6_decode_tri_f1_k(x1, fw1, k1, dl);
-    return float(dot(half4(as_type<char4>(q0)), hx0) +
-                 dot(half4(as_type<char4>(q1)), hx1));
+    return dot(float4(as_type<char4>(q0)), float4(hx0)) +
+           dot(float4(as_type<char4>(q1)), float4(hx1));
 }
 
 // Fused m=1 MoE w1 + w3 + clamped_swiglu (all routed experts SoA HI2 v6.2 slot < 8).
@@ -6574,22 +6574,22 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_h4_m8(
                     device const uint4* q2_4 = reinterpret_cast<device const uint4*>(p2);
                     device const uint4* q3_4 = reinterpret_cast<device const uint4*>(p3);
                     for (uint32_t k4 = lane; k4 < n_kt4; k4 += 32u) {
-                        const half4 w00 = half4(as_type<char4>(q0_4[k4].x)) * half(0.5h);
-                        const half4 w10 = half4(as_type<char4>(q1_4[k4].x)) * half(0.5h);
-                        const half4 w20 = half4(as_type<char4>(q2_4[k4].x)) * half(0.5h);
-                        const half4 w30 = half4(as_type<char4>(q3_4[k4].x)) * half(0.5h);
-                        const half4 w01 = half4(as_type<char4>(q0_4[k4].y)) * half(0.5h);
-                        const half4 w11 = half4(as_type<char4>(q1_4[k4].y)) * half(0.5h);
-                        const half4 w21 = half4(as_type<char4>(q2_4[k4].y)) * half(0.5h);
-                        const half4 w31 = half4(as_type<char4>(q3_4[k4].y)) * half(0.5h);
-                        const half4 w02 = half4(as_type<char4>(q0_4[k4].z)) * half(0.5h);
-                        const half4 w12 = half4(as_type<char4>(q1_4[k4].z)) * half(0.5h);
-                        const half4 w22 = half4(as_type<char4>(q2_4[k4].z)) * half(0.5h);
-                        const half4 w32 = half4(as_type<char4>(q3_4[k4].z)) * half(0.5h);
-                        const half4 w03 = half4(as_type<char4>(q0_4[k4].w)) * half(0.5h);
-                        const half4 w13 = half4(as_type<char4>(q1_4[k4].w)) * half(0.5h);
-                        const half4 w23 = half4(as_type<char4>(q2_4[k4].w)) * half(0.5h);
-                        const half4 w33 = half4(as_type<char4>(q3_4[k4].w)) * half(0.5h);
+                        const float4 w00 = float4(as_type<char4>(q0_4[k4].x));
+                        const float4 w10 = float4(as_type<char4>(q1_4[k4].x));
+                        const float4 w20 = float4(as_type<char4>(q2_4[k4].x));
+                        const float4 w30 = float4(as_type<char4>(q3_4[k4].x));
+                        const float4 w01 = float4(as_type<char4>(q0_4[k4].y));
+                        const float4 w11 = float4(as_type<char4>(q1_4[k4].y));
+                        const float4 w21 = float4(as_type<char4>(q2_4[k4].y));
+                        const float4 w31 = float4(as_type<char4>(q3_4[k4].y));
+                        const float4 w02 = float4(as_type<char4>(q0_4[k4].z));
+                        const float4 w12 = float4(as_type<char4>(q1_4[k4].z));
+                        const float4 w22 = float4(as_type<char4>(q2_4[k4].z));
+                        const float4 w32 = float4(as_type<char4>(q3_4[k4].z));
+                        const float4 w03 = float4(as_type<char4>(q0_4[k4].w));
+                        const float4 w13 = float4(as_type<char4>(q1_4[k4].w));
+                        const float4 w23 = float4(as_type<char4>(q2_4[k4].w));
+                        const float4 w33 = float4(as_type<char4>(q3_4[k4].w));
                         const uint32_t kt0 = k4 * 4u;
                         for (uint32_t m = 0u; m < m_cnt; ++m) {
                             device const uint32_t* xu = x_u32_base + x_k_offs[m];
@@ -6597,36 +6597,36 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_h4_m8(
                             const uint4 x1 = *reinterpret_cast<device const uint4*>(xu + (kt0 + 1u) * 4u);
                             const uint4 x2 = *reinterpret_cast<device const uint4*>(xu + (kt0 + 2u) * 4u);
                             const uint4 x3 = *reinterpret_cast<device const uint4*>(xu + (kt0 + 3u) * 4u);
-                            acc[m] += float(dot(w00, half4(as_type<char4>(x0.x))))
-                                    + float(dot(w10, half4(as_type<char4>(x0.y))))
-                                    + float(dot(w20, half4(as_type<char4>(x0.z))))
-                                    + float(dot(w30, half4(as_type<char4>(x0.w))))
-                                    + float(dot(w01, half4(as_type<char4>(x1.x))))
-                                    + float(dot(w11, half4(as_type<char4>(x1.y))))
-                                    + float(dot(w21, half4(as_type<char4>(x1.z))))
-                                    + float(dot(w31, half4(as_type<char4>(x1.w))))
-                                    + float(dot(w02, half4(as_type<char4>(x2.x))))
-                                    + float(dot(w12, half4(as_type<char4>(x2.y))))
-                                    + float(dot(w22, half4(as_type<char4>(x2.z))))
-                                    + float(dot(w32, half4(as_type<char4>(x2.w))))
-                                    + float(dot(w03, half4(as_type<char4>(x3.x))))
-                                    + float(dot(w13, half4(as_type<char4>(x3.y))))
-                                    + float(dot(w23, half4(as_type<char4>(x3.z))))
-                                    + float(dot(w33, half4(as_type<char4>(x3.w))));
+                            acc[m] += dot(w00, float4(as_type<char4>(x0.x)))
+                                    + dot(w10, float4(as_type<char4>(x0.y)))
+                                    + dot(w20, float4(as_type<char4>(x0.z)))
+                                    + dot(w30, float4(as_type<char4>(x0.w)))
+                                    + dot(w01, float4(as_type<char4>(x1.x)))
+                                    + dot(w11, float4(as_type<char4>(x1.y)))
+                                    + dot(w21, float4(as_type<char4>(x1.z)))
+                                    + dot(w31, float4(as_type<char4>(x1.w)))
+                                    + dot(w02, float4(as_type<char4>(x2.x)))
+                                    + dot(w12, float4(as_type<char4>(x2.y)))
+                                    + dot(w22, float4(as_type<char4>(x2.z)))
+                                    + dot(w32, float4(as_type<char4>(x2.w)))
+                                    + dot(w03, float4(as_type<char4>(x3.x)))
+                                    + dot(w13, float4(as_type<char4>(x3.y)))
+                                    + dot(w23, float4(as_type<char4>(x3.z)))
+                                    + dot(w33, float4(as_type<char4>(x3.w)));
                         }
                     }
                 } else {
                     for (uint32_t kt = lane; kt < n_kt; kt += 32u) {
-                        const half4 w0 = half4(as_type<char4>(p0[kt])) * half(0.5h);
-                        const half4 w1 = half4(as_type<char4>(p1[kt])) * half(0.5h);
-                        const half4 w2 = half4(as_type<char4>(p2[kt])) * half(0.5h);
-                        const half4 w3 = half4(as_type<char4>(p3[kt])) * half(0.5h);
+                        const float4 w0 = float4(as_type<char4>(p0[kt]));
+                        const float4 w1 = float4(as_type<char4>(p1[kt]));
+                        const float4 w2 = float4(as_type<char4>(p2[kt]));
+                        const float4 w3 = float4(as_type<char4>(p3[kt]));
                         for (uint32_t m = 0u; m < m_cnt; ++m) {
                             const uint4 xv = *reinterpret_cast<device const uint4*>(x_u32_base + x_k_offs[m] + kt * 4u);
-                            acc[m] += float(dot(w0, half4(as_type<char4>(xv.x))))
-                                    + float(dot(w1, half4(as_type<char4>(xv.y))))
-                                    + float(dot(w2, half4(as_type<char4>(xv.z))))
-                                    + float(dot(w3, half4(as_type<char4>(xv.w))));
+                            acc[m] += dot(w0, float4(as_type<char4>(xv.x)))
+                                    + dot(w1, float4(as_type<char4>(xv.y)))
+                                    + dot(w2, float4(as_type<char4>(xv.z)))
+                                    + dot(w3, float4(as_type<char4>(xv.w)));
                         }
                     }
                 }
@@ -6635,7 +6635,7 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_h4_m8(
                     const float sum = simd_sum(acc[m]);
                     if (lane == 0u) {
                         const uint32_t xr = (a.x_src_div > 1u) ? (m / a.x_src_div) : m;
-                        const float y = sum * (2.0f * x_scs[xr] * rs);
+                        const float y = sum * (x_scs[xr] * rs);
                         const uint64_t out_idx = uint64_t(m) * a.out_stride + out_r;
                         if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
                         else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
