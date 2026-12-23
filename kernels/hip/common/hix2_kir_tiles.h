@@ -473,6 +473,29 @@ struct kir_gl {
     static constexpr bool kMutable = Mutable_;
     static constexpr size_t kElemBytes = sizeof(T);
 
+    static constexpr bool kAllDimsStatic = (B_ > 0) && (D_ > 0) && (R_ > 0) && (C_ > 0);
+    static constexpr uint64_t kMaxBufferRsrcBytes = 0xFFFFFFFFull;
+
+    static constexpr bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+        if (a != 0ull && b > (static_cast<uint64_t>(-1) / a)) {
+            out = 0ull;
+            return false;
+        }
+        out = a * b;
+        return true;
+    }
+
+    static constexpr bool compute_static_fits_srsrc() {
+        if (!kAllDimsStatic) return true;
+        uint64_t n = 0ull;
+        if (!checked_mul_u64(static_cast<uint64_t>(B_), static_cast<uint64_t>(D_), n)) return false;
+        if (!checked_mul_u64(n, static_cast<uint64_t>(R_), n)) return false;
+        if (!checked_mul_u64(n, static_cast<uint64_t>(C_), n)) return false;
+        if (!checked_mul_u64(n, sizeof(T), n)) return false;
+        return n <= kMaxBufferRsrcBytes;
+    }
+    static constexpr bool kStaticFitsSrsrc = compute_static_fits_srsrc();
+
     static_assert(sizeof(T) > 0u, "kir_gl element type must be complete");
     static_assert(B_ != 0 && D_ != 0 && R_ != 0 && C_ != 0, "kir_gl dims must be >0 or runtime (-1)");
 
@@ -511,6 +534,19 @@ struct kir_gl {
         return linear_row * row_stride_bytes + static_cast<uint64_t>(ci) * sizeof(T);
     }
 
+    __device__ __forceinline__ bool checked_total_bytes(uint64_t& out) const {
+        uint64_t n = 0ull;
+        if (!checked_mul_u64(static_cast<uint64_t>(b), static_cast<uint64_t>(d), n)) {
+            out = 0ull;
+            return false;
+        }
+        if (!checked_mul_u64(n, static_cast<uint64_t>(r), n)) {
+            out = 0ull;
+            return false;
+        }
+        return checked_mul_u64(n, row_stride_bytes, out);
+    }
+
     __device__ __forceinline__ uint64_t total_bytes() const {
         const uint64_t total_rows = static_cast<uint64_t>(b) * d * r;
         return total_rows * row_stride_bytes;
@@ -525,12 +561,55 @@ struct kir_gl {
         return reinterpret_cast<ptr_type>(va);
     }
 
-    __device__ __forceinline__ auto make_srsrc(uint32_t override_bytes = 0u) const {
-        const uint64_t bytes = (override_bytes > 0u)
-            ? static_cast<uint64_t>(override_bytes)
-            : total_bytes();
-        const uint32_t clamped = (bytes > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes);
-        return kir_uniform_srsrc(reinterpret_cast<uint64_t>(ptr), clamped);
+    // Raw-buffer descriptors carry a 32-bit byte size (max 4 GiB - 1).
+    // - Static views exceeding 4 GiB fail at compile time here; split them via
+    //   try_make_srsrc(out, slice_offset_bytes, slice_bytes) or make_srsrc(slice_bytes).
+    // - Runtime views exceeding 4 GiB (or overflowing 64-bit byte math) fail fast
+    //   by returning an OOB-safe zero-size descriptor rather than truncating to 0xFFFFFFFF.
+    // - 64-bit load_b128() uses global_load and supports views > 4 GiB directly.
+    __device__ __forceinline__ auto make_srsrc() const {
+        static_assert(
+            !kAllDimsStatic || kStaticFitsSrsrc,
+            "kir_gl exceeds 4 GiB-1 buffer descriptor limit; split via try_make_srsrc() or make_srsrc(slice_bytes)");
+        uint64_t bytes = 0ull;
+        if (!checked_total_bytes(bytes) || bytes > kMaxBufferRsrcBytes) {
+            return kir_uniform_srsrc(0ull, 0u);
+        }
+        return kir_uniform_srsrc(
+            reinterpret_cast<uint64_t>(ptr),
+            static_cast<uint32_t>(bytes));
+    }
+
+    // Explicit <= (4 GiB - 1) slice descriptor starting at ptr (safe for > 4 GiB views).
+    __device__ __forceinline__ auto make_srsrc(uint32_t override_bytes) const {
+        if (override_bytes == 0u) {
+            return kir_uniform_srsrc(0ull, 0u);
+        }
+        return kir_uniform_srsrc(reinterpret_cast<uint64_t>(ptr), override_bytes);
+    }
+
+    // Checked descriptor builder for full views or explicit slices of > 4 GiB tensors.
+    // Returns false and writes an OOB-safe zero-size descriptor on overflow, > 4 GiB-1,
+    // or out-of-range slice bounds.
+    __device__ __forceinline__ bool try_make_srsrc(
+        decltype(kir_uniform_srsrc(0ull, 0u))& out,
+        uint64_t slice_offset_bytes = 0ull,
+        uint64_t slice_bytes = 0ull) const {
+        uint64_t total = 0ull;
+        if (!checked_total_bytes(total) || slice_offset_bytes > total) {
+            out = kir_uniform_srsrc(0ull, 0u);
+            return false;
+        }
+        const uint64_t avail = total - slice_offset_bytes;
+        const uint64_t req = (slice_bytes == 0ull) ? avail : slice_bytes;
+        const uint64_t base_va = reinterpret_cast<uint64_t>(ptr);
+        if (req == 0ull || req > avail || req > kMaxBufferRsrcBytes ||
+            base_va > (static_cast<uint64_t>(-1) - slice_offset_bytes)) {
+            out = kir_uniform_srsrc(0ull, 0u);
+            return false;
+        }
+        out = kir_uniform_srsrc(base_va + slice_offset_bytes, static_cast<uint32_t>(req));
+        return true;
     }
 
     template <KirCoherency Pol = KirCoherency::CACHE_ALL>
