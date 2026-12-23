@@ -361,12 +361,49 @@ test "exlr8 qheal base-first checksum ordering, refusal cases, TP partition, and
     try std.testing.expectError(error.UnsupportedDenseFormat, exlr8.DenseFormat.parse("row-trellis k3", false));
     try std.testing.expectError(error.MatricesInV2Forbidden, exlr8.DenseFormat.parse("int8 g32", true));
 
-    // Mixed codebook metadata validation.
-    const cbs = try exlr8.validateMixedCodebookFile(a, "0=pmcgx; 1=mul1-f16", &.{ 0, 1, 0 }, 1);
+    // Mixed codebook metadata validation: preserve explicit IDs (out-of-order & sparse).
+    const cbs = try exlr8.validateMixedCodebookFile(a, "2=mul1-f16; 0=pmcgx", &.{ 0, 2, 0 }, 2);
     defer a.free(cbs);
-    try std.testing.expectEqual(@as(usize, 2), cbs.len);
+    try std.testing.expectEqual(@as(usize, 3), cbs.len);
+    try std.testing.expectEqual(exlr8.CodebookKind.pmcgx, cbs[0].?.kind);
+    try std.testing.expect(cbs[1] == null);
+    try std.testing.expectEqual(exlr8.CodebookKind.mul1, cbs[2].?.kind);
+    try std.testing.expect(cbs[2].?.f16_mode);
+
+    // Colon separator + bare contiguous form both preserve exact ID indexing.
+    const cbs_colon = try exlr8.validateMixedCodebookFile(a, "1:q7x; 0:mcg", &.{ 0, 1 }, 0);
+    defer a.free(cbs_colon);
+    try std.testing.expectEqual(exlr8.CodebookKind.mcg, cbs_colon[0].?.kind);
+    try std.testing.expectEqual(exlr8.CodebookKind.q7x, cbs_colon[1].?.kind);
+
+    const cbs_bare = try exlr8.validateMixedCodebookFile(a, "pmcgx; mul1-f16", &.{ 0, 1 }, 1);
+    defer a.free(cbs_bare);
+    try std.testing.expectEqual(exlr8.CodebookKind.pmcgx, cbs_bare[0].?.kind);
+    try std.testing.expectEqual(exlr8.CodebookKind.mul1, cbs_bare[1].?.kind);
+
+    // Missing/sparse hole ID, duplicate ID, invalid ID, and mixed implicit+explicit must fail.
+    try std.testing.expectError(
+        error.CodebookIdOutOfBounds,
+        exlr8.validateMixedCodebookFile(a, "2=mul1-f16; 0=pmcgx", &.{ 0, 1 }, null),
+    );
     try std.testing.expectError(
         error.CodebookIdOutOfBounds,
         exlr8.validateMixedCodebookFile(a, "0=pmcgx", &.{ 0, 2 }, null),
+    );
+    try std.testing.expectError(
+        error.DuplicateCodebookId,
+        exlr8.validateMixedCodebookFile(a, "0=pmcgx; 0=mul1", &.{0}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidCodebookId,
+        exlr8.validateMixedCodebookFile(a, "abc=pmcgx", &.{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidCodebookId,
+        exlr8.validateMixedCodebookFile(a, "256=pmcgx", &.{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidCodebookId,
+        exlr8.validateMixedCodebookFile(a, "0=pmcgx; mul1", &.{0}, null),
     );
 }

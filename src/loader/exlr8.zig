@@ -7,6 +7,12 @@
 //! Zero new `HIX2_*` environment variables: release discovery picks a unique
 //! manifest automatically and only asks for `--manifest <name>` when multiple
 //! manifests coexist.
+//!
+//! Standalone pre-build (Section 13 Phase 2a): this module intentionally ships
+//! the verified normative `exlr8-v4` / `exlr8-v2` parser, overlay validator,
+//! and codec reference library + unit test suite ahead of production CLI/GPU
+//! kernel/serve integration in Section 13 Phase 2b (`model_resolver.zig`,
+//! `expert_pager.zig`, `hix2_kir_exlr8.h`, `hix2_exlr8_metal.metal`).
 
 const std = @import("std");
 const st = @import("safetensors.zig");
@@ -591,35 +597,60 @@ pub fn validateDenseInt8Group(
     }
 }
 
-/// Validates mixed-codebook file metadata (`; `-separated descriptor list) and per-expert IDs.
+/// Validates mixed-codebook file metadata (`;`-separated descriptor list) and
+/// per-expert IDs, returning an ID-indexed slice (`table[id]`).
+/// Supports either explicit `<id>=<codebook>` / `<id>:<codebook>` entries
+/// (preserving out-of-order and sparse IDs while rejecting duplicates, invalid
+/// IDs, and mixed implicit/explicit lists) or contiguous bare descriptors.
 pub fn validateMixedCodebookFile(
     allocator: std.mem.Allocator,
     codebooks_meta: []const u8,
     expert_cb_ids: []const u8,
     shared_cb_id_opt: ?u8,
-) ![]CodebookSpec {
-    var list: std.ArrayList(CodebookSpec) = .empty;
-    errdefer list.deinit(allocator);
+) ![]?CodebookSpec {
+    var slots: [256]?CodebookSpec = @splat(null);
+    var count: usize = 0;
+    var max_id: usize = 0;
+    var next_implicit: usize = 0;
+    var mode: enum { unset, implicit, explicit } = .unset;
 
     var it = std.mem.splitScalar(u8, codebooks_meta, ';');
     while (it.next()) |raw_part| {
         const part = std.mem.trim(u8, raw_part, " \t");
         if (part.len == 0) continue;
-        // Accept both `"0=pmcgx"` / `"0:pmcgx"` and bare `"pmcgx"`.
-        const spec_str = if (std.mem.indexOfAny(u8, part, "=:")) |sep|
-            std.mem.trim(u8, part[sep + 1 ..], " \t")
-        else
-            part;
-        try list.append(allocator, try parseCodebookSuffix(spec_str));
+
+        var id_usize: usize = undefined;
+        var spec_str: []const u8 = undefined;
+        if (std.mem.indexOfAny(u8, part, "=:")) |sep| {
+            if (mode == .implicit) return error.InvalidCodebookId;
+            mode = .explicit;
+            const id_str = std.mem.trim(u8, part[0..sep], " \t");
+            const id_u8 = std.fmt.parseInt(u8, id_str, 10) catch return error.InvalidCodebookId;
+            id_usize = id_u8;
+            spec_str = std.mem.trim(u8, part[sep + 1 ..], " \t");
+        } else {
+            if (mode == .explicit) return error.InvalidCodebookId;
+            mode = .implicit;
+            if (next_implicit >= slots.len) return error.InvalidCodebookId;
+            id_usize = next_implicit;
+            next_implicit += 1;
+            spec_str = part;
+        }
+        if (slots[id_usize] != null) return error.DuplicateCodebookId;
+        slots[id_usize] = try parseCodebookSuffix(spec_str);
+        if (id_usize > max_id) max_id = id_usize;
+        count += 1;
     }
-    if (list.items.len == 0) return error.EmptyCodebookTable;
+    if (count == 0) return error.EmptyCodebookTable;
     for (expert_cb_ids) |id| {
-        if (id >= list.items.len) return error.CodebookIdOutOfBounds;
+        if (id > max_id or slots[id] == null) return error.CodebookIdOutOfBounds;
     }
     if (shared_cb_id_opt) |sid| {
-        if (sid >= list.items.len) return error.CodebookIdOutOfBounds;
+        if (sid > max_id or slots[sid] == null) return error.CodebookIdOutOfBounds;
     }
-    return list.toOwnedSlice(allocator);
+    const out = try allocator.alloc(?CodebookSpec, max_id + 1);
+    @memcpy(out, slots[0 .. max_id + 1]);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
