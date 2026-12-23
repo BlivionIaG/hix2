@@ -102,6 +102,7 @@ pub const Names = struct {
     pub const dsv41_i8_idx: [:0]const u8 = "HIX2_DSV41_I8_IDX";
     pub const dsv41_kv_i8: [:0]const u8 = "HIX2_DSV41_KV_I8";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
+    pub const kir_prefetch: [:0]const u8 = "HIX2_KIR_PREFETCH";
 
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
@@ -173,6 +174,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.m5_batch_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable batched c>=2 MTP verify/draft execution on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_plain8_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR plain8 SoA zero-LDS decode GEMV kernels for Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_smalln_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable small-N split-K F16 GEMV kernel on small batched Mistral-5 projections (A/B toggle)" },
+    .{ .name = Names.kir_prefetch, .subsystem = .gpu, .values = "auto|1|0", .default_value = "auto (opt-in off)", .description = "Enable HIX2-KIR hardware cache-line prefetch in HI2 v6 decode/prefill loops (A/B toggle)" },
 };
 
 // ---------------------------------------------------------------------------
@@ -601,6 +603,14 @@ pub fn getDsv41MegaMode() AutoToggle {
     return getAutoToggle(Names.dsv41_mega);
 }
 
+pub fn getKirPrefetchMode() AutoToggle {
+    return getAutoToggle(Names.kir_prefetch);
+}
+
+pub fn isKirPrefetchEnabled() bool {
+    return getKirPrefetchMode() == .on;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -845,4 +855,8 @@ test "DeepSeek-V4.1 unified auto|1|0 toggles default to auto" {
     if (std.c.getenv(Names.dsv41_i8_idx) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41I8IdxMode());
     if (std.c.getenv(Names.dsv41_kv_i8) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41KvI8Mode());
     if (std.c.getenv(Names.dsv41_mega) == null) try std.testing.expectEqual(AutoToggle.auto, getDsv41MegaMode());
+    if (std.c.getenv(Names.kir_prefetch) == null) {
+        try std.testing.expectEqual(AutoToggle.auto, getKirPrefetchMode());
+        try std.testing.expect(!isKirPrefetchEnabled());
+    }
 }

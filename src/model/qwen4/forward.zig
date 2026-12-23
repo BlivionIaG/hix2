@@ -737,7 +737,8 @@ fn makeV5GemvArgs(
     out_f32: bool,
     use_slc: u32,
 ) abi.Hix2V5GemvA8Args {
-    return dense_gemm.makeV5GemvArgs(x_i8_va, x_sc_va, vh.descs.va, 0, out_va, m_tokens, out_stride, 1, 1, out_f32, use_slc);
+    const slc_flags = arch_spec.v5GemvUseSlcFlags((use_slc & 1) != 0, (use_slc & 2) != 0, util.env.isKirPrefetchEnabled());
+    return dense_gemm.makeV5GemvArgs(x_i8_va, x_sc_va, vh.descs.va, 0, out_va, m_tokens, out_stride, 1, 1, out_f32, slc_flags);
 }
 
 fn makeV5GemmArgs(
@@ -750,7 +751,9 @@ fn makeV5GemmArgs(
     out_f32: bool,
     split_k: u32,
 ) abi.Hix2V5GemmA8Args {
-    return dense_gemm.makeV5GemmArgs(x_i8_va, x_sc_va, 0, 0, 0, vh.descs.va, out_va, m_tokens, 1, out_stride, 1, out_f32, split_k);
+    var mm = dense_gemm.makeV5GemmArgs(x_i8_va, x_sc_va, 0, 0, 0, vh.descs.va, out_va, m_tokens, 1, out_stride, 1, out_f32, split_k);
+    mm.out_f32 = arch_spec.v5GemmOutF32Flags(out_f32, util.env.isKirPrefetchEnabled());
+    return mm;
 }
 
 fn makeV5SplitKReduceArgs(
@@ -2265,7 +2268,7 @@ pub fn submitRoutedMoeWave(
                 .out_va = rk.scratch.gu.va,
                 .out_stride = 2 * inter,
                 .out_f32 = 0,
-                .use_slc = w13_slc,
+                .use_slc = arch_spec.v5GemvUseSlcFlags(w13_slc != 0, false, util.env.isKirPrefetchEnabled()),
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
@@ -2309,7 +2312,7 @@ pub fn submitRoutedMoeWave(
                 .out_va = r_out_va,
                 .out_stride = H,
                 .out_f32 = 0,
-                .use_slc = w2_slc,
+                .use_slc = arch_spec.v5GemvUseSlcFlags(w2_slc != 0, false, util.env.isKirPrefetchEnabled()),
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {
@@ -2341,7 +2344,7 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
-            const v6_slc: u32 = if (is_v6_moe and m_tokens > 1) 0 else 1;
+            const v6_slc: u32 = arch_spec.v5GemvUseSlcFlags(!(is_v6_moe and m_tokens > 1), false, util.env.isKirPrefetchEnabled());
             const gv13 = abi.Hix2V5GemvA8Args{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -2529,7 +2532,7 @@ pub fn submitRoutedMoeWave(
             .x_src_div = w13_x_src_div,
             .out_stride = 2 * inter,
             .expert_mod = n_exp_local,
-            .out_f32 = 0,
+            .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
             .split_k = 0,
         };
         const mm1_grid: [3]u32 = if (bn13 != null) .{ moe_gy13, moe_grid_x, 1 } else .{ moe_grid_x, moe_gy13, 1 };
@@ -2550,7 +2553,7 @@ pub fn submitRoutedMoeWave(
             .x_src_div = 1,
             .out_stride = H,
             .expert_mod = n_exp_local,
-            .out_f32 = 0,
+            .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
             .split_k = 0,
         };
         const mm2_grid: [3]u32 = if (bn2 != null) .{ moe_gy2, moe_grid_x, 1 } else .{ moe_grid_x, moe_gy2, 1 };
@@ -6215,7 +6218,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.gu.va,
                     .out_stride = 2 * inter,
                     .out_f32 = 0,
-                    .use_slc = if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw)) 1 else 0,
+                    .use_slc = arch_spec.v5GemvUseSlcFlags(arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw), false, util.env.isKirPrefetchEnabled()),
                     .x_is_pid = if (pair_quant_13) 1 else 0,
                 };
                 if (is_v6_moe) {
@@ -6264,7 +6267,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.r_out.va,
                     .out_stride = H,
                     .out_f32 = 0,
-                    .use_slc = if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw)) 1 else 0,
+                    .use_slc = arch_spec.v5GemvUseSlcFlags(arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw), false, util.env.isKirPrefetchEnabled()),
                     .x_is_pid = 1,
                 };
                 if (is_v6_moe) {
