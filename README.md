@@ -24,10 +24,10 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 | **DeepSeek-V4.1** (`HI2 v6.x`, native `MXFP4`/`MXFP8`, NVMe Engrams, DSpark) | Text | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | `pack` / tests |
 | **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2`, `MXFP4`, MTP, Pixtral) | Text, Image | `TP=1, 2, 4` P2P | — |
 | **Muse-Glimmer-1.5** (`30B`, `FITQ`, `DFlash-2`) | Text | 1 GPU (`gfx1030`, `gfx1100`) | — |
-| **Qwen4** (`HI2 v5/v6`, `FITQ`, `GGUF IQ4`, MTP / DFlash2) | Text, Image, MJPEG | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
+| **Qwen4** (`HI2 v5/v6`, `FITQ`, `GGUF IQ4`, MTP / DFlash2) | Text, Image, MJPEG (`HI2`); Text (`GGUF`) | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
 | **Inkling-2-Mini** (`HI2 v4.1`, DSpark) | Text, Image, MJPEG | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
 | **LFM3-Omni / LFM3-2B** (`256K` SWA, Spotlight) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA1/2/3`, Metal) | `serve` / `test` |
-| **LiquidAI `d1-Omni-2B` / `d1-2B`** (`/v1/decisions`) | Text, Image, Video, Audio | 1 GPU (`RDNA1/2/3`, Metal) | `serve` / `test` |
+| **LiquidAI `d1-Omni-2B` / `d1-2B`** (`/v1/decisions`) | Text, Image, Video, Audio (`d1-Omni-2B`) | 1 GPU (`RDNA1/2/3`, Metal) | `serve` / `test` |
 | **`ctxprune-small`** (ModernBERT, `/v1/spotlight`) | Text | — (auto CPU SIMD) | `serve` / `test` |
 
 - **RDNA2 (`gfx1030`–`gfx1036`, qualified):** Radeon PRO V620 (`TP=1, 2, 4, 8`, VCN 3.0).
@@ -80,6 +80,7 @@ Auto-sizing defaults to `--gpu-memory-utilization 0.94` (override for tighter or
 ```
 
 ```bash
+# Match "model" to the active id returned by GET /v1/models
 curl -s http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model":"Qwen4-35B-A3B-hi2-v6-4bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
@@ -103,9 +104,8 @@ AMD runs are verified with `0B` register scratch, `0 ms` KFD evictions, and no R
 | **Muse-Glimmer-1.5** (`30B`, `262K`) | RX 7900 XTX (`gfx1100`) | `60.8 tok/s` (`c=4` agg) | `636 tok/s` (`256K`) |
 | **Inkling-2-Mini** (`3.5bpw`, `262K`) | RX 7900 XTX (`gfx1100`) | `99.8 / 99.0 tok/s` | `1,362 tok/s` (`256K`) |
 | **Inkling-2-Mini** (`3.5bpw`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`) | `64.8 / 65.0 tok/s` | `1,393 / 1,223 / 1,056 / 961 tok/s` (`64K–256K`) |
-| **LFM3-Omni** (`1K`) | V620 / RX 7900 XTX | `99.0 / 234.6 tok/s` | `7,815 / 23,304 tok/s` (`1K`) |
 
-Decode pairs report `c=1` `math512 / code512` where measured. Full receipts, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
+Decode pairs report `c=1` `math512 / code512` where measured. Full receipts, `LFM3-Omni` / speech RT results, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
 
 ## Docs
 
