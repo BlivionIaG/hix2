@@ -9,6 +9,7 @@
 //! adds `#include "deepseek41/hix2_dsv41_mega_abi.h"`.
 
 const std = @import("std");
+const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -280,6 +281,12 @@ comptime {
     if (@sizeOf(Hix2Ds41MegaState) != 776) @compileError("Hix2Ds41MegaState size mismatch");
     if (@sizeOf(Hix2Ds41MegaLaunchArgs) != 8) @compileError("Hix2Ds41MegaLaunchArgs size mismatch");
     if (@sizeOf(Hix2Ds41MegaSliceArgs) != 24) @compileError("Hix2Ds41MegaSliceArgs size mismatch");
+    if (@sizeOf(Hix2Ds41MegaLayerDesc) != @sizeOf(abi.Hix2Ds41MegaLayerDesc)) @compileError("Hix2Ds41MegaLayerDesc ABI drift");
+    if (@sizeOf(Hix2Ds41StepPacket) != @sizeOf(abi.Hix2Ds41StepPacket)) @compileError("Hix2Ds41StepPacket ABI drift");
+    if (@offsetOf(Hix2Ds41StepPacket, "done_seq") != @offsetOf(abi.Hix2Ds41StepPacket, "done_seq")) @compileError("Hix2Ds41StepPacket done_seq ABI drift");
+    if (@sizeOf(Hix2Ds41MegaState) != @sizeOf(abi.Hix2Ds41MegaState)) @compileError("Hix2Ds41MegaState ABI drift");
+    if (@sizeOf(Hix2Ds41MegaLaunchArgs) != @sizeOf(abi.Hix2Ds41MegaLaunchArgs)) @compileError("Hix2Ds41MegaLaunchArgs ABI drift");
+    if (@sizeOf(Hix2Ds41MegaSliceArgs) != @sizeOf(abi.Hix2Ds41MegaSliceArgs)) @compileError("Hix2Ds41MegaSliceArgs ABI drift");
 }
 
 pub fn resolveMegaCtas(gpu: hal.GpuInfo) u32 {
@@ -530,7 +537,7 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
         decode_kernel: hal.KernelDesc,
         slice_kernel: hal.KernelDesc,
         sync_arena: arena_mod.VramArena,
-        pkt_buf: hal.MemHandle,
+        pkt_buf: hal.GpuBuf,
         state_slice: arena_mod.VramSlice,
         layers_slice: arena_mod.VramSlice,
         ctr_slice: arena_mod.VramSlice,
@@ -558,7 +565,7 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             const arena_bytes = @sizeOf(Hix2Ds41MegaState) +
                 layers.len * @sizeOf(Hix2Ds41MegaLayerDesc) +
                 2 * MEGA_SYNC_WORDS * 4 + 4096;
-            var sync_arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, .vram);
+            var sync_arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, .device_uncached);
             errdefer sync_arena.deinit(device);
 
             const state_slice = try sync_arena.alloc(@sizeOf(Hix2Ds41MegaState), 256);
@@ -697,15 +704,15 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             return segs;
         }
 
-        pub fn runStep(
+        pub fn submitStep(
             self: *Self,
             q: hal.QueueHandle,
-            sig: hal.Signal,
+            sig: *hal.Signal,
             tokens: []const u32,
             pos_start: u32,
             pkt_flags: u32,
             engram_ready: bool,
-        ) !StepResult {
+        ) !u64 {
             try self.resetBarriers();
             const eff_flags = pkt_flags |
                 (if (self.allow_no_engram) PKT_FLAG_ALLOW_NO_ENGRAM else 0) |
@@ -722,6 +729,11 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
                     try self.device.replayGraph(q, &gs.*.?, if (last) sig else null);
                 }
             }
+            self.device.flushQueue(q);
+            return seq;
+        }
+
+        pub fn finishStep(self: *Self, q: hal.QueueHandle, sig: *hal.Signal, seq: u64) !StepResult {
             try self.device.waitSignal(q, sig, @as(u64, MEGA_TIMEOUT_MS) * 1_000_000);
             const pkt: *const Hix2Ds41StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
             const done = @atomicLoad(u64, &pkt.done_seq, .acquire);
@@ -737,6 +749,19 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
                 .status = pkt.status,
                 .step_cycles = pkt.step_cycles,
             };
+        }
+
+        pub fn runStep(
+            self: *Self,
+            q: hal.QueueHandle,
+            sig: *hal.Signal,
+            tokens: []const u32,
+            pos_start: u32,
+            pkt_flags: u32,
+            engram_ready: bool,
+        ) !StepResult {
+            const seq = try self.submitStep(q, sig, tokens, pos_start, pkt_flags, engram_ready);
+            return self.finishStep(q, sig, seq);
         }
     };
 }

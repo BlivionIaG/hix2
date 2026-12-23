@@ -8,6 +8,7 @@ const STD_FORBID_INSNS = [_][]const u8{
 const KernelAuditSpec = struct {
     name: []const u8,
     max_vgprs: []const u8,
+    max_sgprs: ?[]const u8 = null,
     require_insns: []const []const u8 = &.{},
     forbid_insns: []const []const u8 = &.{},
 };
@@ -185,6 +186,9 @@ fn buildHipHsacoModule(
             "--max-vgprs",
             aud.max_vgprs,
         });
+        if (aud.max_sgprs) |ms| {
+            audit_cmd.addArgs(&.{ "--max-sgprs", ms });
+        }
         for (aud.require_insns) |pat| {
             audit_cmd.addArgs(&.{ "--require-insn", pat });
         }
@@ -1934,6 +1938,14 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/deepseek41/dsv41_mla_kvstream.hip", "dsv41_mla_kvstream", isa_audit_step, &.{
         .{ .name = "hix2_ds41_mla_kv_resolve_meta", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mla_kv_copy_misses", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/deepseek41/dsv41_megakernel.hip", "dsv41_megakernel", isa_audit_step, &.{
+        .{ .name = "hix2_dsv41_decode_megakernel_v6", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_decode_megakernel_v6_tp", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_decode_slice_v6_tp", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m6", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m8", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/deepseek41/dsv41_moe.hip", "dsv41_moe", isa_audit_step, &.{

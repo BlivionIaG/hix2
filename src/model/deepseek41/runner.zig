@@ -15,6 +15,7 @@ const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_cfg = @import("config.zig");
 const engram_mod = @import("engram.zig");
+pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const weights_mod = @import("weights.zig");
@@ -489,6 +490,11 @@ pub const Ds41Kernels = struct {
     sparse_mla_splitk_reduce: ?hal.KernelDesc = null,
     mla_kv_resolve_meta: ?hal.KernelDesc = null,
     mla_kv_copy_misses: ?hal.KernelDesc = null,
+    mega_decode_k: ?hal.KernelDesc = null,
+    mega_decode_tp_k: ?hal.KernelDesc = null,
+    mega_slice_tp_k: ?hal.KernelDesc = null,
+    mega_verify_m6_tp_k: ?hal.KernelDesc = null,
+    mega_verify_m8_tp_k: ?hal.KernelDesc = null,
     copy_rows: hal.KernelDesc,
     strided_copy_2d: hal.KernelDesc,
     router: hal.KernelDesc,
@@ -631,6 +637,13 @@ pub const Ds41Kernels = struct {
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_mla_kvstream.hsaco")) |kvs_mod| {
             out.mla_kv_resolve_meta = device.getKernel(kvs_mod, "hix2_ds41_mla_kv_resolve_meta") catch null;
             out.mla_kv_copy_misses = device.getKernel(kvs_mod, "hix2_ds41_mla_kv_copy_misses") catch null;
+        } else |_| {}
+        if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_megakernel.hsaco")) |mega_mod| {
+            out.mega_decode_k = device.getKernel(mega_mod, "hix2_dsv41_decode_megakernel_v6") catch null;
+            out.mega_decode_tp_k = device.getKernel(mega_mod, "hix2_dsv41_decode_megakernel_v6_tp") catch null;
+            out.mega_slice_tp_k = device.getKernel(mega_mod, "hix2_dsv41_decode_slice_v6_tp") catch null;
+            out.mega_verify_m6_tp_k = device.getKernel(mega_mod, "hix2_dsv41_verify_megakernel_v6_tp_m6") catch null;
+            out.mega_verify_m8_tp_k = device.getKernel(mega_mod, "hix2_dsv41_verify_megakernel_v6_tp_m8") catch null;
         } else |_| {}
 
         if (qmode == .hi2_v6) {
@@ -789,9 +802,38 @@ pub const RankState = struct {
     logits_s: VramSlice,
     argmax_val_s: VramSlice,
     next_tok_s: VramSlice,
+    mega_argmax_val_va: u64 = 0,
+    mega_argmax_idx_va: u64 = 0,
     host_wave_rids: []u32 = &.{},
     host_wave_wts: []f32 = &.{},
     host_uniq_eids: []u32 = &.{},
+};
+
+const MegaKvSessionSet = struct {
+    kv_window_va: u64 = 0,
+    init_m1_failed: bool = false,
+    init_m6_failed: bool = false,
+    init_m8_failed: bool = false,
+    n_ranks: usize = 0,
+    m1: [abi.HIX2_TP_MAX_WORLD]?megakernel.Ds41MegakernelSession = @splat(null),
+    m6: [abi.HIX2_TP_MAX_WORLD]?megakernel.Ds41VerifyMegakernelSession = @splat(null),
+    m8: [abi.HIX2_TP_MAX_WORLD]?megakernel.Ds41VerifyM8MegakernelSession = @splat(null),
+
+    fn deinit(self: *MegaKvSessionSet) void {
+        for (0..self.n_ranks) |ri| {
+            if (self.m1[ri]) |*s| s.deinit();
+            self.m1[ri] = null;
+            if (self.m6[ri]) |*s| s.deinit();
+            self.m6[ri] = null;
+            if (self.m8[ri]) |*s| s.deinit();
+            self.m8[ri] = null;
+        }
+        self.n_ranks = 0;
+        self.kv_window_va = 0;
+        self.init_m1_failed = false;
+        self.init_m6_failed = false;
+        self.init_m8_failed = false;
+    }
 };
 
 pub const Runner = struct {
@@ -804,6 +846,7 @@ pub const Runner = struct {
     m1_kernel_override: u8 = 0,
     i8_idx_mode: util.env.AutoToggle = .auto,
     kv_i8_mode: util.env.AutoToggle = .auto,
+    mega_mode: util.env.AutoToggle = .auto,
     ranks: []RankState,
     tp_group: ?tp_group_mod.TpGroup = null,
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
@@ -823,6 +866,8 @@ pub const Runner = struct {
     next_graph_slot: usize = 0,
     verify_graphs: [4]KvVerifyGraphSet = @splat(.{}),
     next_verify_graph_slot: usize = 0,
+    mega_sessions: [8]MegaKvSessionSet = @splat(.{}),
+    next_mega_slot: usize = 0,
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -928,6 +973,7 @@ pub const Runner = struct {
         if (!is_metal) {
             tot += m * @as(usize, mc.indexer_n_heads) * @as(usize, mc.indexer_head_dim) + m * @as(usize, mc.indexer_n_heads) * 4 + 512; // q_idx_i8 + q_idx_sc
             tot += m * @as(usize, mc.head_dim) * 2 + 256; // comp_kv_stage_va for kv_i8 / ring
+            tot += @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4 * 2 + 512; // mega argmax val/idx
         }
         tot += 16 * m * mc.indexer_budget * 4 + 4096; // selected_slots
         tot += m * o_tot_loc * 2 + 256; // grouped
@@ -1177,6 +1223,9 @@ pub const Runner = struct {
             const logits_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * head_vocab_loc * 4, 256) else .{ .va = 0, .offset = 0, .size = 0 };
             const argmax_val_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * 4 + 64, 64) else .{ .va = 0, .offset = 0, .size = 0 };
             const next_tok_s = try arena.alloc(verify_cap * 4 + 64, 64);
+            const mega_am_bytes: usize = @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4;
+            const mega_argmax_val_va: u64 = if (!is_metal) (try arena.alloc(mega_am_bytes, 256)).va else 0;
+            const mega_argmax_idx_va: u64 = if (!is_metal) (try arena.alloc(mega_am_bytes, 256)).va else 0;
 
             if (ri == 0) {
                 if (w_r.mtp) |*mw| {
@@ -1323,6 +1372,8 @@ pub const Runner = struct {
                 .logits_s = logits_s,
                 .argmax_val_s = argmax_val_s,
                 .next_tok_s = next_tok_s,
+                .mega_argmax_val_va = mega_argmax_val_va,
+                .mega_argmax_idx_va = mega_argmax_idx_va,
                 .host_wave_rids = rk_wave_rids,
                 .host_wave_wts = rk_wave_wts,
                 .host_uniq_eids = rk_uniq_eids,
@@ -1376,6 +1427,7 @@ pub const Runner = struct {
             .m1_kernel_override = m1_ov,
             .i8_idx_mode = util.env.getDsv41I8IdxMode(),
             .kv_i8_mode = util.env.getDsv41KvI8Mode(),
+            .mega_mode = util.env.getDsv41MegaMode(),
             .ranks = ranks,
             .tp_group = tp_group,
             .tp_queues = tp_queues,
@@ -1395,6 +1447,7 @@ pub const Runner = struct {
         for (&self.engram_async_slots) |*st| st.join();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.verify_graphs) |*gs| gs.deinit(self.allocator);
+        for (&self.mega_sessions) |*ms| ms.deinit();
         if (self.eids_host.len > 0) self.allocator.free(self.eids_host);
         if (self.engram_row_ids_host.len > 0) self.allocator.free(self.engram_row_ids_host);
         if (self.tp_group) |*tp| tp.deinit();
@@ -5069,6 +5122,394 @@ pub const Runner = struct {
         return &self.verify_graphs[slot];
     }
 
+    fn getOrInitMegaSessionSet(self: *Runner, kv: *const KvState) *MegaKvSessionSet {
+        for (&self.mega_sessions) |*ms| {
+            if (ms.kv_window_va == kv.window_va) return ms;
+        }
+        for (&self.mega_sessions) |*ms| {
+            if (ms.kv_window_va == 0) {
+                ms.kv_window_va = kv.window_va;
+                return ms;
+            }
+        }
+        const slot = self.next_mega_slot % self.mega_sessions.len;
+        self.next_mega_slot += 1;
+        self.mega_sessions[slot].deinit();
+        self.mega_sessions[slot].kv_window_va = kv.window_va;
+        return &self.mega_sessions[slot];
+    }
+
+    fn hi2DescVaOrZero(mat: weights_mod.Ds41Mat) ?u64 {
+        return switch (mat) {
+            .hi2v6 => |m| m.desc_va,
+            else => null,
+        };
+    }
+
+    fn buildMegaRankConfig(
+        self: *Runner,
+        rk: *const RankState,
+        rkv: *const RankKvState,
+        kv: *const KvState,
+        m_cap: u32,
+        out_layers: []megakernel.Hix2Ds41MegaLayerDesc,
+    ) ?megakernel.Hix2Ds41MegaState {
+        if (self.is_metal or kv.kv_ring_active or kv.main_kv_is_i8) return null;
+        if (rk.w.quant_mode != .hi2_v6 or rk.w.has_offloaded_moe or rk.w.expert_pager != null) return null;
+        if (kv.n_owners > megakernel.MEGA_MAX_COMPRESS_LEVELS) return null;
+        if (rk.mega_argmax_val_va == 0 or rk.mega_argmax_idx_va == 0) return null;
+        if (out_layers.len != rk.w.layers.len or rk.w.layers.len == 0) return null;
+
+        const mc = &rk.w.mc;
+        const tp_plan = rk.w.tp_plan;
+        const gpu_info = self.device.gpuInfo(rk.dev_idx);
+        const mega_ctas = megakernel.resolveMegaCtas(gpu_info);
+        const mla_sk = selectMlaSplitK(rk.live_cus, tp_plan.n_heads_local, m_cap, mc.indexer_budget, rk.mla_max_split_k);
+        const ep_world: u32 = if (tp_plan.moe_is_ep) tp_plan.tp_world else 1;
+        const ep_rank: u32 = if (tp_plan.moe_is_ep) tp_plan.tp_rank else 0;
+        var st = megakernel.buildStateBase(mc, kv.window_cap, mega_ctas, mla_sk, tp_plan.tp_world, tp_plan.tp_rank, ep_world, ep_rank, self.rcfg.allow_no_engram);
+        st.n_heads_local = tp_plan.n_heads_local;
+        st.o_groups_local = tp_plan.o_groups_local;
+        st.n_experts_local = tp_plan.n_experts_local;
+        st.moe_inter_local = tp_plan.moe_inter_local;
+        st.shared_inter_local = tp_plan.shared_inter_local;
+        st.head_vocab_local = tp_plan.head_vocab_local;
+        st.head_vocab_offset = tp_plan.head_vocab_offset;
+
+        if (rk.w.embed_is_bf16) st.state_flags |= megakernel.ST_EMBED_BF16;
+        if (rk.w.norm_is_bf16) st.state_flags |= megakernel.ST_FINAL_NORM_BF16;
+        if (rk.w.head_is_bf16) st.state_flags |= megakernel.ST_HEAD_BF16;
+
+        st.p2p_state_va = if (self.tp_group) |*tp| tp.state_vas[rk.rank] else 0;
+        st.embed_va = rk.w.embed_va;
+        st.final_norm_va = rk.w.norm_va;
+        st.head_va = rk.w.head_va;
+        st.head_desc_va = 0;
+
+        for (0..kv.n_owners) |oi| {
+            st.main_kv_vas[oi] = rkv.main_kv_vas[oi];
+            st.index_k_vas[oi] = rkv.index_k_vas[oi];
+            st.partial_kv_vas[oi] = rkv.partial_kv_vas[oi];
+            st.partial_gate_vas[oi] = rkv.partial_gate_vas[oi];
+            st.selected_slots_vas[oi] = rk.selected_slots[oi];
+        }
+
+        st.res_va = rk.res_va;
+        st.gates_va = rk.gates_va;
+        st.prev_gates_va = rk.prev_gates_va;
+        st.mhc_part_va = rk.mhc_part_va;
+        st.norm_out_va = rk.norm_out_va;
+        st.x_i8_va = rk.x_i8_va;
+        st.x_sc_va = rk.x_sc_va;
+        st.x_i8_alt_va = rk.x_i8_alt_va;
+        st.x_sc_alt_va = rk.x_sc_alt_va;
+        st.qr_va = rk.qr_va;
+        st.q_va = rk.q_va;
+        st.kv_va = rk.kv_va;
+        st.comp_kv_tmp_va = rk.comp_kv_tmp_va;
+        st.comp_gate_tmp_va = rk.comp_gate_tmp_va;
+        st.q_idx_va = rk.q_idx_va;
+        st.w_idx_va = rk.w_idx_va;
+        st.scores_va = rk.scores_va;
+        st.cand_mask_va = rk.cand_mask_va;
+        st.mla_part_o_va = rk.mla_part_o_va;
+        st.mla_part_lse_va = rk.mla_part_lse_va;
+        st.o_va = rk.o_va;
+        st.grouped_va = rk.grouped_va;
+        st.delta_va = rk.delta_va;
+        st.router_sc_va = rk.router_sc_va;
+        st.router_ch_va = rk.router_ch_va;
+        st.router_ids_va = rk.eids_va;
+        st.router_wts_va = rk.eweights_va;
+        st.gate_buf_va = rk.gate_buf_va;
+        st.up_buf_va = rk.up_buf_va;
+        st.routed_out_va = rk.routed_out_va;
+        st.shared_out_va = rk.shared_out_va;
+        st.final_h_va = rk.hidden_last_va;
+        st.logits_va = rk.logits_s.va;
+        st.argmax_val_va = rk.mega_argmax_val_va;
+        st.argmax_idx_va = rk.mega_argmax_idx_va;
+        st.engram_emb_va = rk.engram_emb_va;
+        st.engram_kv_va = rk.engram_kv_va;
+        st.score_stride = @intCast(maxCompressedLen(mc, self.rcfg.max_seq_len));
+
+        for (rk.w.layers, 0..) |*lay, li| {
+            var d = megakernel.Hix2Ds41MegaLayerDesc{
+                .compress_ratio = lay.compress_ratio,
+                .kv_source_slot = @intCast(lay.kv_source_slot orelse 0),
+                .index_source_slot = @intCast(lay.index_source_slot orelse 0),
+                .hc_attn_fn_va = lay.hc_attn.fn_va,
+                .hc_attn_base_va = lay.hc_attn.base_va,
+                .hc_attn_scale_va = lay.hc_attn.scale_va,
+                .hc_ffn_fn_va = lay.hc_ffn.fn_va,
+                .hc_ffn_base_va = lay.hc_ffn.base_va,
+                .hc_ffn_scale_va = lay.hc_ffn.scale_va,
+                .attn_norm_va = lay.attn_norm_va,
+                .q_norm_va = lay.q_norm_va,
+                .kv_norm_va = lay.kv_norm_va,
+                .attn_sink_va = lay.attn_sink_va,
+                .wq_a_desc_va = hi2DescVaOrZero(lay.wq_a) orelse return null,
+                .wq_b_desc_va = hi2DescVaOrZero(lay.wq_b) orelse return null,
+                .wkv_desc_va = hi2DescVaOrZero(lay.wkv) orelse return null,
+                .wo_a_descs_va = lay.wo_a_descs_va,
+                .wo_b_desc_va = hi2DescVaOrZero(lay.wo_b) orelse return null,
+                .ffn_norm_va = lay.ffn_norm_va,
+                .gate_w_va = lay.gate_w_va,
+                .gate_bias_va = lay.gate_bias_va,
+                .kv_window_va = rkv.window_va + li * @as(usize, kv.window_cap) * @as(usize, mc.head_dim) * 2,
+            };
+            if (d.wo_a_descs_va == 0) return null;
+            if (lay.attn_norm_is_bf16) d.flags |= megakernel.LAY_ATTN_NORM_BF16;
+            if (lay.q_norm_is_bf16) d.flags |= megakernel.LAY_Q_NORM_BF16;
+            if (lay.kv_norm_is_bf16) d.flags |= megakernel.LAY_KV_NORM_BF16;
+            if (lay.ffn_norm_is_bf16) d.flags |= megakernel.LAY_FFN_NORM_BF16;
+            if (lay.gate_w_is_bf16) d.flags |= megakernel.LAY_GATE_W_BF16;
+            if (lay.is_kv_source) d.flags |= megakernel.LAY_IS_KV_SOURCE;
+            if (lay.is_index_source) d.flags |= megakernel.LAY_IS_INDEX_SOURCE;
+            if (mc.candidate_source_layer_id >= 0) {
+                const src_lid: usize = @intCast(mc.candidate_source_layer_id);
+                if (li == src_lid) d.flags |= megakernel.LAY_IS_CAND_SOURCE;
+                if (li > src_lid) d.flags |= megakernel.LAY_USE_CAND_MASK;
+            }
+            if (lay.compressor) |*comp| {
+                d.comp_wkv_desc_va = hi2DescVaOrZero(comp.wkv) orelse return null;
+                if (comp.wgate) |wg| {
+                    d.comp_wgate_desc_va = hi2DescVaOrZero(wg) orelse return null;
+                    d.flags |= megakernel.LAY_HAS_WGATE;
+                }
+                d.comp_norm_va = comp.norm_va;
+                if (comp.norm_is_bf16) d.flags |= megakernel.LAY_COMP_NORM_BF16;
+            }
+            if (lay.indexer) |*idx| {
+                d.idx_wq_b_desc_va = hi2DescVaOrZero(idx.wq_b) orelse return null;
+                d.idx_wproj_desc_va = hi2DescVaOrZero(idx.weights_proj) orelse return null;
+                if (idx.wk) |wk| d.idx_wk_desc_va = hi2DescVaOrZero(wk) orelse return null;
+                d.idx_k_norm_va = idx.k_norm_va;
+                if (idx.k_norm_is_bf16) d.flags |= megakernel.LAY_IDX_K_NORM_BF16;
+            }
+            if (tp_plan.shared_active) {
+                d.flags |= megakernel.LAY_SHARED_ACTIVE;
+                d.shared_w1_desc_va = hi2DescVaOrZero(lay.shared_w1 orelse return null) orelse return null;
+                d.shared_w3_desc_va = hi2DescVaOrZero(lay.shared_w3 orelse return null) orelse return null;
+                d.shared_w2_desc_va = hi2DescVaOrZero(lay.shared_w2 orelse return null) orelse return null;
+                if (li == 0) {
+                    if (lay.shared_w2) |sw2| st.shared_w2_col_off = sw2.colOff();
+                }
+            }
+            switch (lay.experts) {
+                .hi2v6 => |eb| {
+                    if (eb.offloaded) return null;
+                    if (eb.is_ep) d.flags |= megakernel.LAY_MOE_IS_EP;
+                    d.moe_w1_descs_va = eb.w1_descs_va;
+                    d.moe_w3_descs_va = eb.w3_descs_va;
+                    d.moe_w2_descs_va = eb.w2_descs_va;
+                    if (li == 0) st.moe_w2_col_off = eb.w2_col_off;
+                },
+                .mxfp => return null,
+            }
+            if (!self.rcfg.allow_no_engram) {
+                if (lay.engram) |*el| {
+                    if (el.wkv_sharded) return null;
+                    const er = if (rk.w.engram) |*e| e else return null;
+                    d.flags |= megakernel.LAY_HAS_ENGRAM;
+                    d.engram_slot = @intCast(el.slot);
+                    d.engram_n_hash_cols = @intCast(er.layout.layers[el.slot].n_hash_cols);
+                    d.engram_head_dim = el.embed_head_dim;
+                    d.engram_wkv_q_va = el.wkv.q_va;
+                    d.engram_wkv_sc_va = el.wkv.sc_va;
+                    d.engram_qk_weight_va = el.qk_weight_va;
+                    d.engram_raw_q_va[0] = rk.engram_raw_q_s[0][el.slot].va;
+                    d.engram_raw_q_va[1] = rk.engram_raw_q_s[1][el.slot].va;
+                    d.engram_raw_sc_va[0] = rk.engram_raw_sc_s[0][el.slot].va;
+                    d.engram_raw_sc_va[1] = rk.engram_raw_sc_s[1][el.slot].va;
+                }
+            }
+            out_layers[li] = d;
+        }
+        return st;
+    }
+
+    fn tryRunMegaDecodeM1(
+        self: *Runner,
+        kv: *KvState,
+        tok: u32,
+        start_pos: u32,
+        engram_buf_idx: u1,
+        engram_ready: bool,
+    ) !?u32 {
+        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active or kv.main_kv_is_i8) return null;
+        const ms = self.getOrInitMegaSessionSet(kv);
+        if (ms.init_m1_failed) return null;
+        if (ms.m1[0] == null) {
+            const is_tp = (self.ranks.len > 1);
+            const lay_buf = try self.allocator.alloc(megakernel.Hix2Ds41MegaLayerDesc, self.ranks[0].w.layers.len);
+            defer self.allocator.free(lay_buf);
+            for (self.ranks, 0..) |*rk, ri| {
+                const dec_k = if (is_tp) rk.k.mega_decode_tp_k else rk.k.mega_decode_k;
+                const slc_k = rk.k.mega_slice_tp_k orelse dec_k;
+                if (dec_k == null or slc_k == null) {
+                    ms.init_m1_failed = true;
+                    return null;
+                }
+                const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 1, lay_buf) orelse {
+                    ms.init_m1_failed = true;
+                    return null;
+                };
+                ms.m1[ri] = megakernel.Ds41MegakernelSession.init(
+                    self.allocator,
+                    self.device,
+                    rk.dev_idx,
+                    self.device.gpuInfo(rk.dev_idx),
+                    dec_k.?,
+                    slc_k.?,
+                    st,
+                    lay_buf,
+                    is_tp,
+                    self.rcfg.allow_no_engram,
+                ) catch |err| {
+                    std.debug.print("[dsv41-mega] M=1 init fallback on rank {d}: {s}\n", .{ ri, @errorName(err) });
+                    for (0..ri) |j| {
+                        if (ms.m1[j]) |*s| s.deinit();
+                        ms.m1[j] = null;
+                    }
+                    ms.init_m1_failed = true;
+                    return null;
+                };
+                ms.n_ranks = @max(ms.n_ranks, ri + 1);
+            }
+        }
+        var pkt_flags: u32 = if (engram_buf_idx != 0) megakernel.PKT_FLAG_ENGRAM_BUF1 else 0;
+        if (engram_ready) pkt_flags |= megakernel.PKT_FLAG_ENGRAM_READY;
+        const toks = [_]u32{tok};
+        var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (self.ranks, 0..) |*rk, ri| {
+            seqs[ri] = try ms.m1[ri].?.submitStep(rk.q, rk.sig_ptr, &toks, start_pos, pkt_flags, engram_ready);
+        }
+        var res0: megakernel.StepResult = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            const res = try ms.m1[ri].?.finishStep(rk.q, rk.sig_ptr, seqs[ri]);
+            if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
+            if (ri == 0) res0 = res;
+        }
+        return res0.preds[0];
+    }
+
+    fn tryRunMegaVerify(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        want_full_logits: bool,
+        engram_ready: bool,
+        out_argmax: []u32,
+    ) !bool {
+        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active or kv.main_kv_is_i8) return false;
+        if (tokens.len == 0 or tokens.len > 8) return false;
+        const use_m6 = (tokens.len <= 6);
+        const ms = self.getOrInitMegaSessionSet(kv);
+        if (use_m6 and ms.init_m6_failed) return false;
+        if (!use_m6 and ms.init_m8_failed) return false;
+
+        const pkt_flags: u32 = (if (want_full_logits) megakernel.PKT_FLAG_FULL_LOGITS else 0) |
+            (if (engram_ready) megakernel.PKT_FLAG_ENGRAM_READY else 0);
+        const is_tp = (self.ranks.len > 1);
+        var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+
+        if (use_m6) {
+            if (ms.m6[0] == null) {
+                const lay_buf = try self.allocator.alloc(megakernel.Hix2Ds41MegaLayerDesc, self.ranks[0].w.layers.len);
+                defer self.allocator.free(lay_buf);
+                for (self.ranks, 0..) |*rk, ri| {
+                    const vk = rk.k.mega_verify_m6_tp_k;
+                    if (vk == null) {
+                        ms.init_m6_failed = true;
+                        return false;
+                    }
+                    const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 6, lay_buf) orelse {
+                        ms.init_m6_failed = true;
+                        return false;
+                    };
+                    ms.m6[ri] = megakernel.Ds41VerifyMegakernelSession.init(
+                        self.allocator,
+                        self.device,
+                        rk.dev_idx,
+                        self.device.gpuInfo(rk.dev_idx),
+                        vk.?,
+                        vk.?,
+                        st,
+                        lay_buf,
+                        is_tp,
+                        self.rcfg.allow_no_engram,
+                    ) catch |err| {
+                        std.debug.print("[dsv41-mega] verify M6 init fallback on rank {d}: {s}\n", .{ ri, @errorName(err) });
+                        for (0..ri) |j| {
+                            if (ms.m6[j]) |*s| s.deinit();
+                            ms.m6[j] = null;
+                        }
+                        ms.init_m6_failed = true;
+                        return false;
+                    };
+                    ms.n_ranks = @max(ms.n_ranks, ri + 1);
+                }
+            }
+            for (self.ranks, 0..) |*rk, ri| {
+                seqs[ri] = try ms.m6[ri].?.submitStep(rk.q, rk.sig_ptr, tokens, start_pos, pkt_flags, engram_ready);
+            }
+            for (self.ranks, 0..) |*rk, ri| {
+                const res = try ms.m6[ri].?.finishStep(rk.q, rk.sig_ptr, seqs[ri]);
+                if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
+                if (ri == 0) @memcpy(out_argmax, res.preds[0..tokens.len]);
+            }
+            return true;
+        }
+
+        if (ms.m8[0] == null) {
+            const lay_buf = try self.allocator.alloc(megakernel.Hix2Ds41MegaLayerDesc, self.ranks[0].w.layers.len);
+            defer self.allocator.free(lay_buf);
+            for (self.ranks, 0..) |*rk, ri| {
+                const vk = rk.k.mega_verify_m8_tp_k;
+                if (vk == null) {
+                    ms.init_m8_failed = true;
+                    return false;
+                }
+                const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 8, lay_buf) orelse {
+                    ms.init_m8_failed = true;
+                    return false;
+                };
+                ms.m8[ri] = megakernel.Ds41VerifyM8MegakernelSession.init(
+                    self.allocator,
+                    self.device,
+                    rk.dev_idx,
+                    self.device.gpuInfo(rk.dev_idx),
+                    vk.?,
+                    vk.?,
+                    st,
+                    lay_buf,
+                    is_tp,
+                    self.rcfg.allow_no_engram,
+                ) catch |err| {
+                    std.debug.print("[dsv41-mega] verify M8 init fallback on rank {d}: {s}\n", .{ ri, @errorName(err) });
+                    for (0..ri) |j| {
+                        if (ms.m8[j]) |*s| s.deinit();
+                        ms.m8[j] = null;
+                    }
+                    ms.init_m8_failed = true;
+                    return false;
+                };
+                ms.n_ranks = @max(ms.n_ranks, ri + 1);
+            }
+        }
+        for (self.ranks, 0..) |*rk, ri| {
+            seqs[ri] = try ms.m8[ri].?.submitStep(rk.q, rk.sig_ptr, tokens, start_pos, pkt_flags, engram_ready);
+        }
+        for (self.ranks, 0..) |*rk, ri| {
+            const res = try ms.m8[ri].?.finishStep(rk.q, rk.sig_ptr, seqs[ri]);
+            if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
+            if (ri == 0) @memcpy(out_argmax, res.preds[0..tokens.len]);
+        }
+        return true;
+    }
+
     pub fn forwardStep(
         self: *Runner,
         kv: *KvState,
@@ -5121,6 +5562,17 @@ pub const Runner = struct {
         }
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
+        }
+
+        if (tokens.len == 1 and !capture_dspark_taps and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null) {
+            if (has_async) {
+                if (async_ptr) |ap| ap.join();
+                has_async = false;
+                async_ptr = null;
+            }
+            if (try self.tryRunMegaDecodeM1(kv, tokens[0], start_pos, active_buf, true)) |mega_tok| {
+                return mega_tok;
+            }
         }
 
         if (use_graph) {
@@ -5227,6 +5679,42 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
         const graph_taps = (self.dspark_taps_va != 0);
+        if (!graph_taps and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8) {
+            if (has_async) {
+                if (async_ptr) |ap| ap.join();
+                has_async = false;
+                async_ptr = null;
+            }
+            if (try self.tryRunMegaVerify(kv, tokens, start_pos, out_logits_rows != null, true, out_argmax)) {
+                if (out_logits_rows) |lr| {
+                    const vocab_sz: usize = rk0.w.mc.vocab_size;
+                    if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) {
+                        for (self.ranks) |*rk| {
+                            const off: usize = rk.w.tp_plan.head_vocab_offset;
+                            const v_loc: usize = rk.w.tp_plan.head_vocab_local;
+                            for (0..tokens.len) |ti| {
+                                try rk.scratch_arena.copyOut(
+                                    self.device,
+                                    std.mem.sliceAsBytes(lr[ti * vocab_sz + off .. ti * vocab_sz + off + v_loc]),
+                                    .{
+                                        .va = rk.logits_s.va + ti * v_loc * 4,
+                                        .offset = rk.logits_s.offset + ti * v_loc * 4,
+                                        .size = v_loc * 4,
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(lr), .{
+                            .va = rk0.logits_s.va,
+                            .offset = rk0.logits_s.offset,
+                            .size = lr.len * 4,
+                        });
+                    }
+                }
+                return;
+            }
+        }
         if (use_graph) {
             const vgs = self.getOrInitKvVerifyGraphSet(kv);
             const dg = &vgs.by_m[tokens.len][start_pos & 1];

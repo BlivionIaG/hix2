@@ -1312,6 +1312,7 @@ test {
     _ = @import("mem/sparse_kv_ring.zig");
     _ = @import("model/deepseek41/config.zig");
     _ = @import("model/deepseek41/engram.zig");
+    _ = @import("model/deepseek41/megakernel.zig");
     _ = @import("model/deepseek41/mla_kvstream.zig");
     _ = @import("model/deepseek41/mtp.zig");
     _ = @import("model/deepseek41/loader.zig");
