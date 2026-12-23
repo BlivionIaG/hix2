@@ -444,6 +444,24 @@ __device__ __forceinline__ void hix2_v6_prefetch_ptr(
 }
 
 template <bool USE_SLC>
+__device__ __forceinline__ void hix2_v6_prefetch_ptr_lanes(
+    G_CPTR(void) p,
+    uint32_t use_slc_rt = 0u) {
+    uint32_t mask = static_cast<uint32_t>(__ballot(p != nullptr));
+    const uint64_t va = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo = static_cast<uint32_t>(va);
+    const uint32_t hi = static_cast<uint32_t>(va >> 32);
+    while (mask != 0u) {
+        const uint32_t src_lane = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= (mask - 1u);
+        const uint32_t u_lo = static_cast<uint32_t>(__shfl(static_cast<int>(lo), static_cast<int>(src_lane), 32));
+        const uint32_t u_hi = static_cast<uint32_t>(__shfl(static_cast<int>(hi), static_cast<int>(src_lane), 32));
+        const uint64_t u_va = static_cast<uint64_t>(u_lo) | (static_cast<uint64_t>(u_hi) << 32);
+        hix2_v6_prefetch_ptr<USE_SLC>(reinterpret_cast<G_CPTR(void)>(u_va), use_slc_rt);
+    }
+}
+
+template <bool USE_SLC, bool PER_LANE = false>
 __device__ __forceinline__ void hix2_v6_prefetch_kt_ahead(
     G_CPTR(Hix2Hi2V6Desc) desc,
     int rt,
@@ -452,22 +470,32 @@ __device__ __forceinline__ void hix2_v6_prefetch_kt_ahead(
     int next_kt,
     int n_kt,
     uint32_t use_slc_rt = 0u) {
-    if (next_kt >= n_kt) return;
+    if constexpr (!PER_LANE) {
+        if (next_kt >= n_kt) return;
+    }
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
     const int ucid = desc->uniform_cid;
     const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
-    if (is_soa && ucid == 23) {
-        const size_t base_idx = (static_cast<size_t>(rt) * 64 + slice_idx * (rows * 4)) * n_kt + next_kt;
-        hix2_v6_prefetch_ptr<USE_SLC>(codes + base_idx, use_slc_rt);
-    } else if (is_soa && ucid == 9) {
-        const size_t base_idx = static_cast<size_t>(rt) * 32 * n_kt + slice_idx * rows * n_kt + next_kt;
-        hix2_v6_prefetch_ptr<USE_SLC>(codes + base_idx, use_slc_rt);
-    } else if (is_soa) {
-        const size_t base_idx = static_cast<size_t>(rt) * desc->n_words * n_kt + next_kt;
-        hix2_v6_prefetch_ptr<USE_SLC>(codes + base_idx, use_slc_rt);
-    } else if (desc->tile_off_va != 0ull) {
-        G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-        hix2_v6_prefetch_ptr<USE_SLC>(codes + tile_off[rt * n_kt + next_kt], use_slc_rt);
+    G_CPTR(void) pf_ptr = nullptr;
+    if (next_kt < n_kt) {
+        if (is_soa && ucid == 23) {
+            const size_t base_idx = (static_cast<size_t>(rt) * 64 + slice_idx * (rows * 4)) * n_kt + next_kt;
+            pf_ptr = codes + base_idx;
+        } else if (is_soa && ucid == 9) {
+            const size_t base_idx = static_cast<size_t>(rt) * 32 * n_kt + slice_idx * rows * n_kt + next_kt;
+            pf_ptr = codes + base_idx;
+        } else if (is_soa) {
+            const size_t base_idx = static_cast<size_t>(rt) * desc->n_words * n_kt + next_kt;
+            pf_ptr = codes + base_idx;
+        } else if (desc->tile_off_va != 0ull) {
+            G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+            pf_ptr = codes + tile_off[rt * n_kt + next_kt];
+        }
+    }
+    if constexpr (PER_LANE) {
+        hix2_v6_prefetch_ptr_lanes<USE_SLC>(pf_ptr, use_slc_rt);
+    } else if (pf_ptr != nullptr) {
+        hix2_v6_prefetch_ptr<USE_SLC>(pf_ptr, use_slc_rt);
     }
 }
 
@@ -870,7 +898,7 @@ __device__ __forceinline__ void hix2_v6_run_kt_loop(
         #pragma nounroll
         for (int kt = kt_start; kt < n_kt; kt += kt_stride) {
             if (do_prefetch) {
-                hix2_v6_prefetch_kt_ahead<USE_SLC>(desc, rt, slice_idx, ROWS, kt + kt_stride, n_kt, use_slc_rt);
+                hix2_v6_prefetch_kt_ahead<USE_SLC, true>(desc, rt, slice_idx, ROWS, kt + kt_stride, n_kt, use_slc_rt);
             }
             visit_kt(kt, [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
                 step_fn(kt, r_sub, q0, q1, q2, q3);
