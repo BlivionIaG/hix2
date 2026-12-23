@@ -20,6 +20,7 @@ extern "C" {
 #define HIX2_DS41_MEGA_MAX_CTAS            96u
 #define HIX2_DS41_MEGA_MAX_M               8u
 #define HIX2_DS41_MEGA_MAX_COMPRESS_LEVELS 4u
+#define HIX2_DS41_MEGA_MAX_INDEX_LEVELS 16u
 #define HIX2_DS41_MEGA_TIMEOUT_MS          5000u
 
 #define HIX2_DS41_MEGA_CMD_NONE            0u
@@ -182,7 +183,7 @@ struct Hix2Ds41MegaState {
     uint64_t index_k_vas[HIX2_DS41_MEGA_MAX_COMPRESS_LEVELS];
     uint64_t partial_kv_vas[HIX2_DS41_MEGA_MAX_COMPRESS_LEVELS];
     uint64_t partial_gate_vas[HIX2_DS41_MEGA_MAX_COMPRESS_LEVELS];
-    uint64_t selected_slots_vas[HIX2_DS41_MEGA_MAX_COMPRESS_LEVELS];
+    uint64_t selected_slots_vas[HIX2_DS41_MEGA_MAX_INDEX_LEVELS];
     /* Scratch buffers (sized for MaxM) */
     uint64_t res_va;               /* float[MaxM, hc_count, hidden_size] */
     uint64_t gates_va;             /* float[MaxM, 24] */
@@ -305,7 +306,7 @@ struct Hix2Ds41MegaSliceArgs {
 static_assert(sizeof(struct Hix2Ds41MegaLayerDesc) == 392, "Hix2Ds41MegaLayerDesc size");
 static_assert(sizeof(struct Hix2Ds41StepPacket) == 128, "Hix2Ds41StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Ds41StepPacket, done_seq) == 64, "Hix2Ds41StepPacket CL split");
-static_assert(sizeof(struct Hix2Ds41MegaState) == 792, "Hix2Ds41MegaState size");
+static_assert(sizeof(struct Hix2Ds41MegaState) == 888, "Hix2Ds41MegaState size");
 static_assert(sizeof(struct Hix2Ds41MegaLaunchArgs) == 8, "Hix2Ds41MegaLaunchArgs size");
 static_assert(sizeof(struct Hix2Ds41MegaSliceArgs) == 24, "Hix2Ds41MegaSliceArgs size");
 #endif

@@ -221,9 +221,15 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
                 for (uint32_t m = cta; m < m_tokens; m += mega_ctas) {
                     mhc_sinkhorn20_redundant(st, lay->hc_attn_base_va, lay->hc_attn_scale_va, st->gates_va, m, tid, smem.mhc.proj);
+                    float pm[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    if (lp.has_prev != 0u) {
+                        G_CPTR(float) prev_g = reinterpret_cast<G_CPTR(float)>(st->prev_gates_va) + static_cast<uint64_t>(m) * 24u;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) pm[i] = prev_g[i];
+                    }
                     phase_rmsnorm_fwht_i8_row(
                         st->res_va, lay->attn_norm_va, (lay->flags & HIX2_DS41_LAY_ATTN_NORM_BF16) != 0u,
-                        true, lp.has_prev != 0u, smem.mhc.proj,
+                        true, lp.has_prev != 0u, pm,
                         st->norm_out_va, st->x_i8_va, st->x_sc_va,
                         st->hidden_size, st->hc_count, m, 0u, st->hi2_rot_in, st->hi2_col_seed,
                         st->rms_eps, tid, wave, lane, smem.mhc.red);
