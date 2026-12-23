@@ -662,20 +662,20 @@ pub const VirtualPagePool = struct {
     pub fn hasHostRamSlab(self: *const VirtualPagePool, page_id: PageId) bool {
         if (page_id >= self.cfg.num_pages) return false;
         const e = self.entries[page_id];
-        return e.ram_slot != NONE and e.transfer == .idle;
+        return e.ram_slot != NONE and e.transfer == .idle and !e.disk_loading;
     }
 
     pub fn ramSlabSliceForPage(self: *VirtualPagePool, page_id: PageId) ?[]u8 {
         if (page_id >= self.cfg.num_pages) return null;
         const e = self.entries[page_id];
-        if (e.ram_slot == NONE or e.transfer != .idle) return null;
+        if (e.ram_slot == NONE or e.transfer != .idle or e.disk_loading) return null;
         return self.ramSlotSlice(e.ram_slot);
     }
 
     pub fn ramSlabVaForPage(self: *const VirtualPagePool, page_id: PageId) u64 {
         if (page_id >= self.cfg.num_pages) return 0;
         const e = self.entries[page_id];
-        if (e.ram_slot == NONE or e.transfer != .idle) return 0;
+        if (e.ram_slot == NONE or e.transfer != .idle or e.disk_loading) return 0;
         return self.ramSlotVa(e.ram_slot);
     }
 
@@ -1815,6 +1815,9 @@ pub const VirtualPagePool = struct {
             }
             return err;
         }
+        for (job.pids) |pid| {
+            if (self.entries[pid].tier == .disk) self.entries[pid].tier = .ram;
+        }
         self.stats.bytes_disk_read += job.ops.len * self.cfg.page_bytes;
     }
 
@@ -2057,7 +2060,7 @@ pub const VirtualPagePool = struct {
             rslot_owned = false;
             e.ram_slot = rslot;
             e.disk_loading = true;
-            if (e.tier == .disk) e.tier = .ram;
+            // Keep e.tier == .disk until joinAsyncDiskPrefetch completes so cold routes never read partial bytes.
         }
         const n_ops = self.scratch_ops.items.len;
         if (n_ops == 0) {
@@ -2066,11 +2069,14 @@ pub const VirtualPagePool = struct {
         }
 
         const pids_copy = try self.allocator.dupe(PageId, self.scratch_staged_pids.items);
-        errdefer self.allocator.free(pids_copy);
+        var pids_owned = true;
+        errdefer if (pids_owned) self.allocator.free(pids_copy);
         const ops_copy = try self.allocator.dupe(DirectIoRing.IoOp, self.scratch_ops.items);
-        errdefer self.allocator.free(ops_copy);
+        var ops_owned = true;
+        errdefer if (ops_owned) self.allocator.free(ops_copy);
         const job = try self.allocator.create(AsyncDiskPrefetch);
-        errdefer self.allocator.destroy(job);
+        var job_owned = true;
+        errdefer if (job_owned) self.allocator.destroy(job);
         job.* = .{
             .fd = fd,
             .verify_ctx = self.cfg.disk_read_verify_ctx,
@@ -2082,10 +2088,16 @@ pub const VirtualPagePool = struct {
         if (std.Thread.spawn(.{}, AsyncDiskPrefetch.run, .{job})) |thr| {
             job.thread = thr;
             self.async_disk_job = job;
+            pids_owned = false;
+            ops_owned = false;
+            job_owned = false;
             rollback_needed = false;
             return n_ops;
         } else |_| {
-            // Clean synchronous fallback if thread creation is constrained.
+            // Disarm errdefers before freeing fallback buffers so a read/CRC error never double-frees.
+            job_owned = false;
+            ops_owned = false;
+            pids_owned = false;
             self.allocator.destroy(job);
             self.allocator.free(ops_copy);
             self.allocator.free(pids_copy);
@@ -2099,6 +2111,9 @@ pub const VirtualPagePool = struct {
                 true,
                 diskWorkerCount(n_ops),
             );
+            for (self.scratch_staged_pids.items) |spid| {
+                if (self.entries[spid].tier == .disk) self.entries[spid].tier = .ram;
+            }
             self.stats.bytes_disk_read += n_ops * self.cfg.page_bytes;
             rollback_needed = false;
             return n_ops;
@@ -3750,6 +3765,18 @@ test "VirtualPagePool batched parallel stageManyDiskToRam CRC rollback and async
         const pf_ids = [_]PageId{ 0, 1, 2, 3 };
         const kicked = try pool.prefetchManyH2DEx(&pf_ids, true);
         try std.testing.expectEqual(@as(usize, 4), kicked);
+        // While disk_loading is set, cold-route RAM slab accessors must hide the partial slot.
+        if (pool.async_disk_job != null) {
+            try std.testing.expect(pool.entries[0].disk_loading);
+            try std.testing.expectEqual(Tier.disk, pool.entries[0].tier);
+            try std.testing.expect(!pool.hasHostRamSlab(0));
+            try std.testing.expectEqual(@as(?[]u8, null), pool.ramSlabSliceForPage(0));
+            try std.testing.expectEqual(@as(u64, 0), pool.ramSlabVaForPage(0));
+        }
+        try pool.joinAsyncDiskPrefetch();
+        try std.testing.expect(!pool.entries[0].disk_loading);
+        try std.testing.expectEqual(Tier.ram, pool.entries[0].tier);
+        try std.testing.expect(pool.hasHostRamSlab(0));
         var vas: [4]u64 = undefined;
         try pool.ensureManyResident(&pf_ids, null, &vas);
         try std.testing.expectEqual(@as(usize, 4), vctx.calls.load(.monotonic));

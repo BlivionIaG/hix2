@@ -2098,7 +2098,7 @@ pub const MoeExpertPager = struct {
         if (layer_idx >= self.core.num_layers or eid >= self.core.num_experts) return null;
         const lp = &self.core.layers[layer_idx];
         const e = lp.pool.entries[eid];
-        if (e.ram_slot == vpage.NONE) return null;
+        if (e.ram_slot == vpage.NONE or e.disk_loading) return null;
         return lp.pool.ramSlotSlice(e.ram_slot);
     }
 
