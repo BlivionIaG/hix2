@@ -1341,7 +1341,7 @@ pub const RegexNfa = struct {
             if (pos.* >= pat.len) return error.InvalidRegex;
             cb = parseEscapeClass(pat[pos.*]);
             pos.* += 1;
-        } else if (ch == '^' or ch == '$') {
+        } else if (ch == '^' or ch == '$' or ch == '?' or ch == '*' or ch == '+' or isBoundedQuantifier(pat, pos.*)) {
             return error.InvalidRegex;
         } else {
             cb.set(ch);
@@ -1354,10 +1354,24 @@ pub const RegexNfa = struct {
         return .{ .start = s0, .out = s1 };
     }
 
+    fn isBoundedQuantifier(pat: []const u8, start: usize) bool {
+        if (start >= pat.len or pat[start] != '{') return false;
+        var i = start + 1;
+        const d0 = i;
+        while (i < pat.len and pat[i] >= '0' and pat[i] <= '9') : (i += 1) {}
+        if (i == d0) return false;
+        if (i < pat.len and pat[i] == ',') {
+            i += 1;
+            while (i < pat.len and pat[i] >= '0' and pat[i] <= '9') : (i += 1) {}
+        }
+        return i < pat.len and pat[i] == '}';
+    }
+
     fn parseQuant(self: *RegexNfa, pat: []const u8, pos: *usize) RegexError!Frag {
         const atom = try self.parseAtom(pat, pos);
         if (pos.* >= pat.len) return atom;
         const q = pat[pos.*];
+        if (isBoundedQuantifier(pat, pos.*)) return error.InvalidRegex;
         if (q == '?') {
             pos.* += 1;
             const s = try self.addState();
@@ -1830,6 +1844,22 @@ test "regex NFA supports tool-call identifiers, digits, alternation, classes, an
     try std.testing.expect(nfa_dollar.isAccepting(st_dol));
     try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a^b"));
     try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a$b"));
+    // Regression: unsupported bounded/lazy/stacked quantifiers fail closed;
+    // escaped braces and literal non-quantifier braces (e.g. {"a":1}) still match literally.
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("^\\d{3}$"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a{1,2}"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a{2,}"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("^{3}$"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a+?"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a**"));
+    const nfa_lit_brace = try RegexNfa.compile("^\\d\\{3\\}$");
+    var st_lb = nfa_lit_brace.initialState();
+    for ("7{3}") |ch| st_lb = nfa_lit_brace.step(st_lb, ch);
+    try std.testing.expect(nfa_lit_brace.isAccepting(st_lb));
+    const nfa_json_lit = try RegexNfa.compile("{\"a\":1}");
+    var st_jl = nfa_json_lit.initialState();
+    for ("{\"a\":1}") |ch| st_jl = nfa_json_lit.step(st_jl, ch);
+    try std.testing.expect(nfa_json_lit.isAccepting(st_jl));
     // Regression: terminal root integer/number allows EOS immediately after last digit.
     var int_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"integer\"}");
     defer int_cs.deinit(std.testing.allocator);
