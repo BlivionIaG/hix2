@@ -2159,7 +2159,7 @@ kernel void hix2_ds41_indexer_topk_p1(
     if (a.candidate_blocks > 0u && a.block_size > 0u) {
         const uint32_t nblocks = (count + a.block_size - 1u) / a.block_size;
         const uint32_t last_b = min((nblocks > 0u) ? (nblocks - 1u) : 0u, DS41_TK_BMAX_CAP);
-        const uint32_t target_b = min(nblocks, a.candidate_blocks);
+        const uint32_t target_b = min(nblocks, min(a.candidate_blocks, 2048u));
         const uint32_t c_sel = (target_b > 0u) ? (target_b - 1u) : 0u;
         if (tg == 0u && tid == 0u) {
             meta[34] = last_b;
@@ -2267,7 +2267,7 @@ kernel void hix2_ds41_indexer_topk_fin(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint32_t nblocks = (count + a.block_size - 1u) / a.block_size;
         const uint32_t last_b = direct_1tg ? min((nblocks > 0u) ? (nblocks - 1u) : 0u, DS41_TK_BMAX_CAP) : meta[34];
-        const uint32_t target_b = min(nblocks, a.candidate_blocks);
+        const uint32_t target_b = min(nblocks, min(a.candidate_blocks, 2048u));
         const uint32_t c_sel = direct_1tg ? ((target_b > 0u) ? (target_b - 1u) : 0u) : meta[35];
         const bool has_tail = (count > 0u);
         uint32_t tot_blks = has_tail ? (c_sel + 1u) : 0u;

@@ -1385,7 +1385,9 @@ fn testSparseMlaOps(c: Ctx, out: anytype) !void {
         }
         const rel_m1 = @sqrt(m1_err2 / @max(1e-12, ref_s2));
         const rel_pf = @sqrt(pf_err2 / @max(1e-12, ref_s2));
-        if (rel_m1 > 2e-2 or rel_pf > 2e-2 or m1_pf_rel > 5e-4) {
+        if (!std.math.isFinite(rel_m1) or !std.math.isFinite(rel_pf) or !std.math.isFinite(m1_pf_rel) or
+            rel_m1 > 2e-2 or rel_pf > 2e-2 or m1_pf_rel > 5e-4)
+        {
             try out.print("FAIL w6a_idx_i8 rel_m1={e:.3} rel_pf={e:.3} m1_pf={e:.3}\n", .{ rel_m1, rel_pf, m1_pf_rel });
             return error.VerificationFailed;
         }
@@ -1415,10 +1417,12 @@ fn testSparseMlaOps(c: Ctx, out: anytype) !void {
         try c.arena.copyOut(c.device, std.mem.sliceAsBytes(sub_sc_h), sub_sc_d);
         for (0..SUB_R) |row| {
             const sc_f: f32 = @floatCast(@as(f16, @bitCast(sub_sc_h[row])));
+            if (!std.math.isFinite(sc_f)) return error.VerificationFailed;
             for (0..SUB_D) |col| {
                 const orig: f32 = @floatCast(@as(f16, @bitCast(sub_src[row * SUB_D + col])));
                 const dq = @as(f32, @floatFromInt(sub_q_h[row * SUB_D + col])) * sc_f;
-                if (@abs(orig - dq) > sc_f + 1e-2) return error.VerificationFailed;
+                const d = @abs(orig - dq);
+                if (!std.math.isFinite(d) or d > sc_f + 1e-2) return error.VerificationFailed;
             }
         }
         try out.print("[PASS] dsv41_wave6a_idx_topk_multi_and_i8: exact topk+tie+crows & i8_nax(rel_l2={e:.3}) verified\n", .{rel_m1});
@@ -3878,18 +3882,27 @@ pub fn runBenchDeepSeek41Kernels(
             const cold_rows: u32 = 131072;
             const cold_main_i8 = try arena.alloc(cold_rows * 512, 256);
             const cold_main_sc = try arena.alloc(cold_rows * 16 * 2, 256);
+            const cold_sel_h = try allocator.alloc(i32, 6 * 512);
+            defer allocator.free(cold_sel_h);
+            for (0..6) |mi| {
+                const step = cold_rows / 512;
+                for (0..512) |si| {
+                    cold_sel_h[mi * 512 + si] = @intCast((si * step + mi * 37) % cold_rows);
+                }
+            }
+            const cold_sel_d = try arena.allocUpload(device, std.mem.sliceAsBytes(cold_sel_h), 256);
             var mqai1 = abi.Hix2Ds41SparseMlaMqaI8Args{
                 .q_va = q_mla.va,
                 .window_va = kv_mla.va,
                 .recent_kv_va = kv_mla.va,
                 .main_kv_i8_va = cold_main_i8.va,
-                .selected_va = sel_mla.va,
+                .selected_va = cold_sel_d.va,
                 .sink_va = sink_mla.va,
                 .out_va = o_mla.va,
                 .partial_o_va = po_b.va,
                 .partial_lse_va = pl_b.va,
                 .m_tokens = 1,
-                .start_pos = 1500,
+                .start_pos = cold_rows * 2 - 1,
                 .n_heads = 64,
                 .head_dim = 512,
                 .window_cap = 128,
@@ -4606,7 +4619,11 @@ pub fn runBenchDeepSeek41Kernels(
     if (k.indexer_score_i8_m1_nax != null and k.indexer_score_i8_nax != null) {
         const k_i8_d = try arena.alloc(idx_kv_len * 128, 256);
         const k_sc_d = try arena.alloc(idx_kv_len * 2, 128);
-        const cr_d = try arena.alloc(16384 * 4, 256);
+        const cr_h = try allocator.alloc(i32, 16384);
+        defer allocator.free(cr_h);
+        const cr_step = @max(@as(u32, 1), idx_kv_len / 16384);
+        for (0..16384) |ci| cr_h[ci] = @intCast((@as(u32, @intCast(ci)) * cr_step) % idx_kv_len);
+        const cr_d = try arena.allocUpload(device, std.mem.sliceAsBytes(cr_h), 256);
         const cl_d = try arena.allocUpload(device, std.mem.asBytes(&@as(u32, 16384)), 64);
         var i8m1_a = abi.Hix2Ds41IndexerScoreI8CrowsArgs{
             .q_idx_va = idx_q.va,
@@ -5402,7 +5419,11 @@ pub fn runBenchDeepSeek41Kernels(
                 try device.waitSignal(q, sig, 5_000_000_000);
                 try arena.copyOut(device, std.mem.sliceAsBytes(sk16_h4_h), out_buf);
                 var diff_sc_coal: f64 = 0.0;
-                for (sk16_ref_h, sk16_h4_h) |rv, gv| diff_sc_coal = @max(diff_sc_coal, @abs(util.common.f16BitsToF64(rv) - util.common.f16BitsToF64(gv)));
+                for (sk16_ref_h, sk16_h4_h) |rv, gv| {
+                    const d = @abs(util.common.f16BitsToF64(rv) - util.common.f16BitsToF64(gv));
+                    if (!std.math.isFinite(d)) return error.VerificationFailed;
+                    diff_sc_coal = @max(diff_sc_coal, d);
+                }
                 if (diff_sc_coal > 5e-3) {
                     try out.print("PARITY FAIL soa_coal_cid6={e}\n", .{diff_sc_coal});
                     return error.VerificationFailed;
@@ -5440,7 +5461,11 @@ pub fn runBenchDeepSeek41Kernels(
                     try cold_arena.copyOut(device, std.mem.sliceAsBytes(tr_h), to_ref);
                     try cold_arena.copyOut(device, std.mem.sliceAsBytes(tg_h), to_got);
                     var tdiff: f64 = 0.0;
-                    for (tr_h, tg_h) |rv, gv| tdiff = @max(tdiff, @abs(util.common.f16BitsToF64(rv) - util.common.f16BitsToF64(gv)));
+                    for (tr_h, tg_h) |rv, gv| {
+                        const d = @abs(util.common.f16BitsToF64(rv) - util.common.f16BitsToF64(gv));
+                        if (!std.math.isFinite(d)) return error.VerificationFailed;
+                        tdiff = @max(tdiff, d);
+                    }
                     if (tdiff > 5e-3) {
                         try out.print("PARITY FAIL soa_coal_cid{d}_K{d}={e}\n", .{ tc.cid, tc.k, tdiff });
                         return error.VerificationFailed;
@@ -5483,18 +5508,30 @@ pub fn runBenchDeepSeek41Kernels(
                     try arena.copyOut(device, std.mem.sliceAsBytes(got_kv), qkv_got_kv);
                     try arena.copyOut(device, std.mem.sliceAsBytes(got_idx), qkv_got_idx);
                     var qkv_diff: f64 = 0.0;
-                    for (got_q, 0..) |gv, qi| qkv_diff = @max(qkv_diff, @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv)));
-                    for (got_kv, 0..) |gv, qi| qkv_diff = @max(qkv_diff, @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv)));
-                    for (got_idx, 0..) |gv, qi| qkv_diff = @max(qkv_diff, @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv)));
+                    for (got_q, 0..) |gv, qi| {
+                        const d = @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv));
+                        if (!std.math.isFinite(d)) return error.VerificationFailed;
+                        qkv_diff = @max(qkv_diff, d);
+                    }
+                    for (got_kv, 0..) |gv, qi| {
+                        const d = @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv));
+                        if (!std.math.isFinite(d)) return error.VerificationFailed;
+                        qkv_diff = @max(qkv_diff, d);
+                    }
+                    for (got_idx, 0..) |gv, qi| {
+                        const d = @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv));
+                        if (!std.math.isFinite(d)) return error.VerificationFailed;
+                        qkv_diff = @max(qkv_diff, d);
+                    }
                     if (qkv_diff > 1e-4) {
                         try out.print("PARITY FAIL qkv_soa_h4={e}\n", .{qkv_diff});
                         return error.VerificationFailed;
                     }
                 }
                 if (k.v6_gemv_qkv_soa_coal) |qkv_coal_k| {
-                    try cold_arena.zeroSlice(allocator, device, qkv_got_q);
-                    try cold_arena.zeroSlice(allocator, device, qkv_got_kv);
-                    try cold_arena.zeroSlice(allocator, device, qkv_got_idx);
+                    try arena.zeroSlice(allocator, device, qkv_got_q);
+                    try arena.zeroSlice(allocator, device, qkv_got_kv);
+                    try arena.zeroSlice(allocator, device, qkv_got_idx);
                     try device.submitKernel(q, qkv_coal_k, .{ (1280 + 15) / 16 + (576 + 15) / 16 + (32 + 15) / 16, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_a), sig);
                     try device.waitSignal(q, sig, 5_000_000_000);
                     try arena.copyOut(device, std.mem.sliceAsBytes(sk16_ref_h), qkv_ref_o);
@@ -5502,9 +5539,21 @@ pub fn runBenchDeepSeek41Kernels(
                     try arena.copyOut(device, std.mem.sliceAsBytes(got_kv), qkv_got_kv);
                     try arena.copyOut(device, std.mem.sliceAsBytes(got_idx), qkv_got_idx);
                     var qkv_cdiff: f64 = 0.0;
-                    for (got_q, 0..) |gv, qi| qkv_cdiff = @max(qkv_cdiff, @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv)));
-                    for (got_kv, 0..) |gv, qi| qkv_cdiff = @max(qkv_cdiff, @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv)));
-                    for (got_idx, 0..) |gv, qi| qkv_cdiff = @max(qkv_cdiff, @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv)));
+                    for (got_q, 0..) |gv, qi| {
+                        const d = @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv));
+                        if (!std.math.isFinite(d)) return error.VerificationFailed;
+                        qkv_cdiff = @max(qkv_cdiff, d);
+                    }
+                    for (got_kv, 0..) |gv, qi| {
+                        const d = @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv));
+                        if (!std.math.isFinite(d)) return error.VerificationFailed;
+                        qkv_cdiff = @max(qkv_cdiff, d);
+                    }
+                    for (got_idx, 0..) |gv, qi| {
+                        const d = @abs(util.common.f16BitsToF64(sk16_ref_h[qi]) - util.common.f16BitsToF64(gv));
+                        if (!std.math.isFinite(d)) return error.VerificationFailed;
+                        qkv_cdiff = @max(qkv_cdiff, d);
+                    }
                     if (qkv_cdiff > 5e-3) {
                         try out.print("PARITY FAIL qkv_soa_coal={e}\n", .{qkv_cdiff});
                         return error.VerificationFailed;
@@ -6316,7 +6365,9 @@ pub fn runBenchDeepSeek41Kernels(
                 try cold_arena.copyOut(device, std.mem.sliceAsBytes(m6_gh), f13_got);
                 var f13_cdiff: f64 = 0.0;
                 for (m6_rh, m6_gh) |rv, gv| {
-                    f13_cdiff = @max(f13_cdiff, @abs(util.common.f16BitsToF64(rv) - util.common.f16BitsToF64(gv)));
+                    const d = @abs(util.common.f16BitsToF64(rv) - util.common.f16BitsToF64(gv));
+                    if (!std.math.isFinite(d)) return error.VerificationFailed;
+                    f13_cdiff = @max(f13_cdiff, d);
                 }
                 if (f13_cdiff > 5e-3) {
                     try out.print("PARITY FAIL moe_m1_w13_coal={e}\n", .{f13_cdiff});

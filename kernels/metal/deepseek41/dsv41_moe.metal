@@ -465,7 +465,10 @@ kernel void hix2_ds41_dense_bf16_gemv(
             } else {
                 const half2 w0 = as_type<half2>(wv.x), w1 = as_type<half2>(wv.y);
                 const half2 w2 = as_type<half2>(wv.z), w3 = as_type<half2>(wv.w);
-                acc += float(dot(x0, w0)) + float(dot(x1, w1)) + float(dot(x2, w2)) + float(dot(x3, w3));
+                acc = fma(float(x0.x), float(w0.x), acc); acc = fma(float(x0.y), float(w0.y), acc);
+                acc = fma(float(x1.x), float(w1.x), acc); acc = fma(float(x1.y), float(w1.y), acc);
+                acc = fma(float(x2.x), float(w2.x), acc); acc = fma(float(x2.y), float(w2.y), acc);
+                acc = fma(float(x3.x), float(w3.x), acc); acc = fma(float(x3.y), float(w3.y), acc);
             }
         }
     } else {

@@ -263,8 +263,8 @@ pub const KvState = struct {
             const cap: usize = (rcfg.max_seq_len + ratio - 1) / ratio + 8;
             extra += cap * (kv_dim + (kv_dim / 32) * 2 + idx_dim + 2) + 2048;
         }
-        const crs: usize = @as(usize, @max(mc.candidate_topk_blocks, 1)) * @as(usize, @max(mc.candidate_block_size, 1));
-        extra += max_v * crs * 4 + max_v * 64 + max_v * 1114112 + 4096;
+        const crs_cap: usize = @as(usize, @max(@min(mc.candidate_topk_blocks, 2048), 1)) * @as(usize, @max(mc.candidate_block_size, 1));
+        extra += max_v * crs_cap * 4 + max_v * 64 + max_v * 1114112 + 4096;
         return extra;
     }
 
@@ -303,7 +303,7 @@ pub const KvState = struct {
             .kv_resident_tokens = rcfg.kv_resident_tokens,
             .kv_i8 = use_kv_i8,
         }, spec0, if (is_mtl) .metal else if (is_cpu) .cpu else .kfd_aql) + (if (use_metal_extra) estimateMetalExtraBytes(mc, rcfg) else 0);
-        const crs: u32 = if (use_metal_extra and mc.candidate_topk_blocks > 0 and mc.candidate_block_size > 0)
+        const crs: u32 = if (use_metal_extra and mc.candidate_topk_blocks > 0 and mc.candidate_topk_blocks <= 2048 and mc.candidate_block_size > 0)
             mc.candidate_topk_blocks * mc.candidate_block_size
         else
             0;
@@ -1146,7 +1146,12 @@ pub const Runner = struct {
         tot += m * q_idx_elems * 2 + 256; // q_idx
         tot += m * mc.indexer_n_heads * 2 + 256; // w_idx
         const idx_sub_m: usize = @min(m, resolveIndexerSubChunk(arch_spec.specFor(.gfx1030), mc, rcfg.max_seq_len, rcfg.max_chunk));
-        tot += idx_sub_m * max_comp_len * 4 + 256; // scores (sub-batched by derived indexer_sub_chunk)
+        const crs_scratch: usize = if (is_metal and tp_world == 1 and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_topk_blocks <= 2048 and mc.candidate_block_size > 0)
+            @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size)
+        else
+            0;
+        const scores_elems: usize = @max(idx_sub_m * max_comp_len, @min(m, 8) * crs_scratch);
+        tot += scores_elems * 4 + 256; // scores (sub-batched by derived indexer_sub_chunk, or <=8 * crs)
         tot += m * max_comp_len + 256; // cand_mask (per-rank runner scratch, not per-slot KvState)
         if (!is_metal and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_block_size > 0) {
             const cand_cap = @min(max_comp_len, @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size));
@@ -1364,7 +1369,12 @@ pub const Runner = struct {
             const rk_live_cus: u32 = if (is_metal) rk_spec.default_cus else @max(@as(u32, 1), device.simdCount(dev_i) / @max(rk_spec.simds_per_cu, 1));
             const rk_idx_sub_chunk = resolveIndexerSubChunk(rk_spec, &w_r.mc, rcfg.max_seq_len, rcfg.max_chunk);
             const idx_sub_m: usize = @min(m, rk_idx_sub_chunk);
-            const scores_va = (try arena.alloc(idx_sub_m * max_comp_len * 4, 256)).va;
+            const crs_scratch: usize = if (is_metal and w_ranks.len == 1 and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_topk_blocks <= 2048 and mc.candidate_block_size > 0)
+                @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size)
+            else
+                0;
+            const scores_elems: usize = @max(idx_sub_m * max_comp_len, @min(m, 8) * crs_scratch);
+            const scores_va = (try arena.alloc(scores_elems * 4, 256)).va;
             const cand_mask_va = (try arena.alloc(m * max_comp_len, 256)).va;
             const cand_idx_cap_u32: u32 = if (!is_metal and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_block_size > 0)
                 @intCast(@min(max_comp_len, @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size)))
@@ -4189,6 +4199,7 @@ pub const Runner = struct {
 
                             const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
                                 m_tokens <= 8 and sub_m == m_tokens and
+                                mc.candidate_topk_blocks <= 2048 and
                                 rkv.cand_row_stride > 0 and
                                 rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
                                 mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and

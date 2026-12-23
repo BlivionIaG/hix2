@@ -6694,12 +6694,12 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_h4_m8(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, has_f ? ((wf >> fsb) & 0x01010101u) : 0u, k0, dl2, bias_c);
                         const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, has_f ? ((wf >> (fsb + 1u)) & 0x01010101u) : 0u, k1, dl2, bias_c);
-                        const half4 qh0 = half4(as_type<char4>(q0));
-                        const half4 qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0));
+                        const float4 qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = (kt0 + t) * 4u + half_in_row * 2u;
                         for (uint32_t m = 0u; m < m_cnt; ++m) {
                             const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32_base + x_k_offs[m] + x_off);
-                            f_acc[m] += float(dot(qh0, half4(as_type<char4>(xv.x))) + dot(qh1, half4(as_type<char4>(xv.y))));
+                            f_acc[m] += dot(qf0, float4(as_type<char4>(xv.x))) + dot(qf1, float4(as_type<char4>(xv.y)));
                         }
                     }
                 } else {
@@ -6714,12 +6714,12 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_h4_m8(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, has_f ? ((wf >> fsb) & 0x01010101u) : 0u, k0, dl2, bias_c);
                         const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, has_f ? ((wf >> (fsb + 1u)) & 0x01010101u) : 0u, k1, dl2, bias_c);
-                        const half4 qh0 = half4(as_type<char4>(q0));
-                        const half4 qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0));
+                        const float4 qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = kt * 4u + half_in_row * 2u;
                         for (uint32_t m = 0u; m < m_cnt; ++m) {
                             const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32_base + x_k_offs[m] + x_off);
-                            f_acc[m] += float(dot(qh0, half4(as_type<char4>(xv.x))) + dot(qh1, half4(as_type<char4>(xv.y))));
+                            f_acc[m] += dot(qf0, float4(as_type<char4>(xv.x))) + dot(qf1, float4(as_type<char4>(xv.y)));
                         }
                     }
                 }
@@ -6740,12 +6740,12 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_h4_m8(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_p3_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl);
                         const uint32_t q1 = hix2_v6_decode_p3_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl);
-                        const half4 qh0 = half4(as_type<char4>(q0));
-                        const half4 qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0));
+                        const float4 qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = (kt0 + t) * 4u + half_in_row * 2u;
                         for (uint32_t m = 0u; m < m_cnt; ++m) {
                             const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32_base + x_k_offs[m] + x_off);
-                            f_acc[m] += float(dot(qh0, half4(as_type<char4>(xv.x))) + dot(qh1, half4(as_type<char4>(xv.y))));
+                            f_acc[m] += dot(qf0, float4(as_type<char4>(xv.x))) + dot(qf1, float4(as_type<char4>(xv.y)));
                         }
                     }
                 } else {
@@ -6760,12 +6760,12 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_h4_m8(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_p3_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl);
                         const uint32_t q1 = hix2_v6_decode_p3_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl);
-                        const half4 qh0 = half4(as_type<char4>(q0));
-                        const half4 qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0));
+                        const float4 qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = kt * 4u + half_in_row * 2u;
                         for (uint32_t m = 0u; m < m_cnt; ++m) {
                             const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32_base + x_k_offs[m] + x_off);
-                            f_acc[m] += float(dot(qh0, half4(as_type<char4>(xv.x))) + dot(qh1, half4(as_type<char4>(xv.y))));
+                            f_acc[m] += dot(qf0, float4(as_type<char4>(xv.x))) + dot(qf1, float4(as_type<char4>(xv.y)));
                         }
                     }
                 }
@@ -7419,13 +7419,13 @@ kernel void hix2_v6_moe_bucketed_soa_h4_w4(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, has_f ? ((wf >> fsb) & 0x01010101u) : 0u, k0, dl2, bias_c);
                         const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, has_f ? ((wf >> (fsb + 1u)) & 0x01010101u) : 0u, k1, dl2, bias_c);
-                        const half4 qh0 = half4(as_type<char4>(q0)), qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0)), qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = (kt0 + t) * 4u + half_in_row * 2u;
                         const uint2 xv0 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off0 + x_off);
-                        f0 += float(dot(qh0, half4(as_type<char4>(xv0.x))) + dot(qh1, half4(as_type<char4>(xv0.y))));
+                        f0 += dot(qf0, float4(as_type<char4>(xv0.x))) + dot(qf1, float4(as_type<char4>(xv0.y)));
                         if (c2) {
                             const uint2 xv1 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off1 + x_off);
-                            f1 += float(dot(qh0, half4(as_type<char4>(xv1.x))) + dot(qh1, half4(as_type<char4>(xv1.y))));
+                            f1 += dot(qf0, float4(as_type<char4>(xv1.x))) + dot(qf1, float4(as_type<char4>(xv1.y)));
                         }
                     }
                 } else {
@@ -7440,13 +7440,13 @@ kernel void hix2_v6_moe_bucketed_soa_h4_w4(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, has_f ? ((wf >> fsb) & 0x01010101u) : 0u, k0, dl2, bias_c);
                         const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, has_f ? ((wf >> (fsb + 1u)) & 0x01010101u) : 0u, k1, dl2, bias_c);
-                        const half4 qh0 = half4(as_type<char4>(q0)), qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0)), qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = kt * 4u + half_in_row * 2u;
                         const uint2 xv0 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off0 + x_off);
-                        f0 += float(dot(qh0, half4(as_type<char4>(xv0.x))) + dot(qh1, half4(as_type<char4>(xv0.y))));
+                        f0 += dot(qf0, float4(as_type<char4>(xv0.x))) + dot(qf1, float4(as_type<char4>(xv0.y)));
                         if (c2) {
                             const uint2 xv1 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off1 + x_off);
-                            f1 += float(dot(qh0, half4(as_type<char4>(xv1.x))) + dot(qh1, half4(as_type<char4>(xv1.y))));
+                            f1 += dot(qf0, float4(as_type<char4>(xv1.x))) + dot(qf1, float4(as_type<char4>(xv1.y)));
                         }
                     }
                 }
@@ -7465,13 +7465,13 @@ kernel void hix2_v6_moe_bucketed_soa_h4_w4(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_p3_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl);
                         const uint32_t q1 = hix2_v6_decode_p3_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl);
-                        const half4 qh0 = half4(as_type<char4>(q0)), qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0)), qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = (kt0 + t) * 4u + half_in_row * 2u;
                         const uint2 xv0 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off0 + x_off);
-                        f0 += float(dot(qh0, half4(as_type<char4>(xv0.x))) + dot(qh1, half4(as_type<char4>(xv0.y))));
+                        f0 += dot(qf0, float4(as_type<char4>(xv0.x))) + dot(qf1, float4(as_type<char4>(xv0.y)));
                         if (c2) {
                             const uint2 xv1 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off1 + x_off);
-                            f1 += float(dot(qh0, half4(as_type<char4>(xv1.x))) + dot(qh1, half4(as_type<char4>(xv1.y))));
+                            f1 += dot(qf0, float4(as_type<char4>(xv1.x))) + dot(qf1, float4(as_type<char4>(xv1.y)));
                         }
                     }
                 } else {
@@ -7486,13 +7486,13 @@ kernel void hix2_v6_moe_bucketed_soa_h4_w4(
                         const uint32_t x1 = (ge32_1 ? (wa >> rsh1) : ((wa << lsh1) | (wb >> rsh1))) & 0xFFFFFFu;
                         const uint32_t q0 = hix2_v6_decode_p3_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl);
                         const uint32_t q1 = hix2_v6_decode_p3_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl);
-                        const half4 qh0 = half4(as_type<char4>(q0)), qh1 = half4(as_type<char4>(q1));
+                        const float4 qf0 = float4(as_type<char4>(q0)), qf1 = float4(as_type<char4>(q1));
                         const uint32_t x_off = kt * 4u + half_in_row * 2u;
                         const uint2 xv0 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off0 + x_off);
-                        f0 += float(dot(qh0, half4(as_type<char4>(xv0.x))) + dot(qh1, half4(as_type<char4>(xv0.y))));
+                        f0 += dot(qf0, float4(as_type<char4>(xv0.x))) + dot(qf1, float4(as_type<char4>(xv0.y)));
                         if (c2) {
                             const uint2 xv1 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off1 + x_off);
-                            f1 += float(dot(qh0, half4(as_type<char4>(xv1.x))) + dot(qh1, half4(as_type<char4>(xv1.y))));
+                            f1 += dot(qf0, float4(as_type<char4>(xv1.x))) + dot(qf1, float4(as_type<char4>(xv1.y)));
                         }
                     }
                 }
@@ -7743,21 +7743,21 @@ kernel void hix2_v6_moe_bucketed_w13_soa_h4_opt(
                     const uint32_t x_off = (kt0 + t) * 4u + half_in_row * 2u;
                     const uint2 xv0 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off0 + x_off);
                     const uint2 xv1 = c2 ? *reinterpret_cast<device const uint2*>(x_u32_base + x_off1 + x_off) : uint2(0u);
-                    const half4 xh00 = half4(as_type<char4>(xv0.x)), xh01 = half4(as_type<char4>(xv0.y));
-                    const half4 xh10 = half4(as_type<char4>(xv1.x)), xh11 = half4(as_type<char4>(xv1.y));
+                    const float4 xf00 = float4(as_type<char4>(xv0.x)), xf01 = float4(as_type<char4>(xv0.y));
+                    const float4 xf10 = float4(as_type<char4>(xv1.x)), xf11 = float4(as_type<char4>(xv1.y));
                     {
                         const uint32_t wt1 = (t == 0u) ? w4_1.x : (t == 1u) ? w4_1.y : (t == 2u) ? w4_1.z : w4_1.w;
                         const uint2 q1 = hix2_v6_soa_decode_q01(wt1, idx_a1, idx_b1, idx_f1, ge32_10, rsh10, lsh10, ge32_11, rsh11, lsh11, fsb1, k0, k1, dl1, has_f1, is_p3_1);
-                        const half4 q1h0 = half4(as_type<char4>(q1.x)), q1h1 = half4(as_type<char4>(q1.y));
-                        f1_0 += float(dot(q1h0, xh00) + dot(q1h1, xh01));
-                        if (c2) f1_1 += float(dot(q1h0, xh10) + dot(q1h1, xh11));
+                        const float4 q1f0 = float4(as_type<char4>(q1.x)), q1f1 = float4(as_type<char4>(q1.y));
+                        f1_0 += dot(q1f0, xf00) + dot(q1f1, xf01);
+                        if (c2) f1_1 += dot(q1f0, xf10) + dot(q1f1, xf11);
                     }
                     {
                         const uint32_t wt3 = (t == 0u) ? w4_3.x : (t == 1u) ? w4_3.y : (t == 2u) ? w4_3.z : w4_3.w;
                         const uint2 q3 = hix2_v6_soa_decode_q01(wt3, idx_a3, idx_b3, idx_f3, ge32_30, rsh30, lsh30, ge32_31, rsh31, lsh31, fsb3, k0, k1, dl3, has_f3, is_p3_3);
-                        const half4 q3h0 = half4(as_type<char4>(q3.x)), q3h1 = half4(as_type<char4>(q3.y));
-                        f3_0 += float(dot(q3h0, xh00) + dot(q3h1, xh01));
-                        if (c2) f3_1 += float(dot(q3h0, xh10) + dot(q3h1, xh11));
+                        const float4 q3f0 = float4(as_type<char4>(q3.x)), q3f1 = float4(as_type<char4>(q3.y));
+                        f3_0 += dot(q3f0, xf00) + dot(q3f1, xf01);
+                        if (c2) f3_1 += dot(q3f0, xf10) + dot(q3f1, xf11);
                     }
                 }
             } else {
@@ -7767,21 +7767,21 @@ kernel void hix2_v6_moe_bucketed_w13_soa_h4_opt(
                     const uint32_t x_off = kt * 4u + half_in_row * 2u;
                     const uint2 xv0 = *reinterpret_cast<device const uint2*>(x_u32_base + x_off0 + x_off);
                     const uint2 xv1 = c2 ? *reinterpret_cast<device const uint2*>(x_u32_base + x_off1 + x_off) : uint2(0u);
-                    const half4 xh00 = half4(as_type<char4>(xv0.x)), xh01 = half4(as_type<char4>(xv0.y));
-                    const half4 xh10 = half4(as_type<char4>(xv1.x)), xh11 = half4(as_type<char4>(xv1.y));
+                    const float4 xf00 = float4(as_type<char4>(xv0.x)), xf01 = float4(as_type<char4>(xv0.y));
+                    const float4 xf10 = float4(as_type<char4>(xv1.x)), xf11 = float4(as_type<char4>(xv1.y));
                     {
                         const uint32_t wt1 = (lane < nw1) ? codes1[w1_base + kt] : 0u;
                         const uint2 q1 = hix2_v6_soa_decode_q01(wt1, idx_a1, idx_b1, idx_f1, ge32_10, rsh10, lsh10, ge32_11, rsh11, lsh11, fsb1, k0, k1, dl1, has_f1, is_p3_1);
-                        const half4 q1h0 = half4(as_type<char4>(q1.x)), q1h1 = half4(as_type<char4>(q1.y));
-                        f1_0 += float(dot(q1h0, xh00) + dot(q1h1, xh01));
-                        if (c2) f1_1 += float(dot(q1h0, xh10) + dot(q1h1, xh11));
+                        const float4 q1f0 = float4(as_type<char4>(q1.x)), q1f1 = float4(as_type<char4>(q1.y));
+                        f1_0 += dot(q1f0, xf00) + dot(q1f1, xf01);
+                        if (c2) f1_1 += dot(q1f0, xf10) + dot(q1f1, xf11);
                     }
                     {
                         const uint32_t wt3 = (lane < nw3) ? codes3[w3_base + kt] : 0u;
                         const uint2 q3 = hix2_v6_soa_decode_q01(wt3, idx_a3, idx_b3, idx_f3, ge32_30, rsh30, lsh30, ge32_31, rsh31, lsh31, fsb3, k0, k1, dl3, has_f3, is_p3_3);
-                        const half4 q3h0 = half4(as_type<char4>(q3.x)), q3h1 = half4(as_type<char4>(q3.y));
-                        f3_0 += float(dot(q3h0, xh00) + dot(q3h1, xh01));
-                        if (c2) f3_1 += float(dot(q3h0, xh10) + dot(q3h1, xh11));
+                        const float4 q3f0 = float4(as_type<char4>(q3.x)), q3f1 = float4(as_type<char4>(q3.y));
+                        f3_0 += dot(q3f0, xf00) + dot(q3f1, xf01);
+                        if (c2) f3_1 += dot(q3f0, xf10) + dot(q3f1, xf11);
                     }
                 }
             }
@@ -7902,14 +7902,14 @@ kernel void hix2_v6_moe_bucketed_w13_soa_h4_opt(
                         const uint32_t wt3 = (t == 0u) ? w4_3.x : (t == 1u) ? w4_3.y : (t == 2u) ? w4_3.z : w4_3.w;
                         const uint2 q1 = hix2_v6_soa_decode_q01(wt1, idx_a1, idx_b1, idx_f1, ge32_10, rsh10, lsh10, ge32_11, rsh11, lsh11, fsb1, k0, k1, dl1, has_f1, is_p3_1);
                         const uint2 q3 = hix2_v6_soa_decode_q01(wt3, idx_a3, idx_b3, idx_f3, ge32_30, rsh30, lsh30, ge32_31, rsh31, lsh31, fsb3, k0, k1, dl3, has_f3, is_p3_3);
-                        const half4 q1h0 = half4(as_type<char4>(q1.x)), q1h1 = half4(as_type<char4>(q1.y));
-                        const half4 q3h0 = half4(as_type<char4>(q3.x)), q3h1 = half4(as_type<char4>(q3.y));
+                        const float4 q1f0 = float4(as_type<char4>(q1.x)), q1f1 = float4(as_type<char4>(q1.y));
+                        const float4 q3f0 = float4(as_type<char4>(q3.x)), q3f1 = float4(as_type<char4>(q3.y));
                         const uint32_t x_off = (kt0 + t) * 4u + half_in_row * 2u;
                         for (uint32_t m = 0u; m < batch_cnt; ++m) {
                             const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32_base + x_k_offs[m] + x_off);
-                            const half4 xh0 = half4(as_type<char4>(xv.x)), xh1 = half4(as_type<char4>(xv.y));
-                            f_acc1[m] += float(dot(q1h0, xh0) + dot(q1h1, xh1));
-                            f_acc3[m] += float(dot(q3h0, xh0) + dot(q3h1, xh1));
+                            const float4 xf0 = float4(as_type<char4>(xv.x)), xf1 = float4(as_type<char4>(xv.y));
+                            f_acc1[m] += dot(q1f0, xf0) + dot(q1f1, xf1);
+                            f_acc3[m] += dot(q3f0, xf0) + dot(q3f1, xf1);
                         }
                     }
                 } else {
@@ -7920,14 +7920,14 @@ kernel void hix2_v6_moe_bucketed_w13_soa_h4_opt(
                         const uint32_t wt3 = (lane < nw3) ? codes3[w3_base + kt] : 0u;
                         const uint2 q1 = hix2_v6_soa_decode_q01(wt1, idx_a1, idx_b1, idx_f1, ge32_10, rsh10, lsh10, ge32_11, rsh11, lsh11, fsb1, k0, k1, dl1, has_f1, is_p3_1);
                         const uint2 q3 = hix2_v6_soa_decode_q01(wt3, idx_a3, idx_b3, idx_f3, ge32_30, rsh30, lsh30, ge32_31, rsh31, lsh31, fsb3, k0, k1, dl3, has_f3, is_p3_3);
-                        const half4 q1h0 = half4(as_type<char4>(q1.x)), q1h1 = half4(as_type<char4>(q1.y));
-                        const half4 q3h0 = half4(as_type<char4>(q3.x)), q3h1 = half4(as_type<char4>(q3.y));
+                        const float4 q1f0 = float4(as_type<char4>(q1.x)), q1f1 = float4(as_type<char4>(q1.y));
+                        const float4 q3f0 = float4(as_type<char4>(q3.x)), q3f1 = float4(as_type<char4>(q3.y));
                         const uint32_t x_off = kt * 4u + half_in_row * 2u;
                         for (uint32_t m = 0u; m < batch_cnt; ++m) {
                             const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32_base + x_k_offs[m] + x_off);
-                            const half4 xh0 = half4(as_type<char4>(xv.x)), xh1 = half4(as_type<char4>(xv.y));
-                            f_acc1[m] += float(dot(q1h0, xh0) + dot(q1h1, xh1));
-                            f_acc3[m] += float(dot(q3h0, xh0) + dot(q3h1, xh1));
+                            const float4 xf0 = float4(as_type<char4>(xv.x)), xf1 = float4(as_type<char4>(xv.y));
+                            f_acc1[m] += dot(q1f0, xf0) + dot(q1f1, xf1);
+                            f_acc3[m] += dot(q3f0, xf0) + dot(q3f1, xf1);
                         }
                     }
                 }
@@ -8143,12 +8143,11 @@ static inline float hix2_v6_soa_coal_m1_run(
     const uint32_t wi = tid >> 3, q8 = tid & 7u;
     const uint64_t w_ptr_base = (uint64_t(rt) * nw + wi) * n_kt + q8 * 4u;
     const bool wi_ok = (wi < nw);
-    const half h_qtr = half(0.25h);
 
     uint32_t buf = 0u;
     {
         const uint32_t c0 = min(32u, n_kt);
-        if (tid < c0 * 4u) s_x[0][tid] = half4(as_type<char4>(x_u32[tid])) * h_qtr;
+        if (tid < c0 * 4u) s_x[0][tid] = half4(as_type<char4>(x_u32[tid]));
         if (wi_ok && (q8 * 4u) < c0) {
             const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + w_ptr_base);
             const uint32_t t0 = q8 * 4u;
@@ -8158,7 +8157,7 @@ static inline float hix2_v6_soa_coal_m1_run(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float f_acc = 0.0f;
+    float4 f_acc_v = float4(0.0f);
     uint32_t kt_base = 0u;
     if (is_p3) {
         for (; kt_base + 32u <= n_kt; kt_base += 32u) {
@@ -8167,7 +8166,7 @@ static inline float hix2_v6_soa_coal_m1_run(
             const uint32_t nbuf = buf ^ 1u;
             if (has_next) {
                 const uint32_t nc = min(32u, n_kt - n_kt_base);
-                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid])) * h_qtr;
+                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid]));
                 if (wi_ok && (q8 * 4u) < nc) {
                     const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + w_ptr_base + n_kt_base);
                     const uint32_t t0 = q8 * 4u;
@@ -8175,7 +8174,6 @@ static inline float hix2_v6_soa_coal_m1_run(
                     s_w[nbuf][t0 + 2u][wi] = w4.z; s_w[nbuf][t0 + 3u][wi] = w4.w;
                 }
             }
-            half4 h_acc = half4(0.0h);
             #pragma unroll
             for (uint32_t pass = 0u; pass < 4u; ++pass) {
                 const uint32_t t = pass * 8u + wave;
@@ -8185,15 +8183,13 @@ static inline float hix2_v6_soa_coal_m1_run(
                 const uint32_t q0 = hix2_v6_decode_p3_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl);
                 const uint32_t q1 = hix2_v6_decode_p3_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl);
                 const uint32_t xo = t * 4u + half_in_row * 2u;
-                h_acc = fma(half4(as_type<char4>(q0)), s_x[buf][xo + 0u], h_acc);
-                h_acc = fma(half4(as_type<char4>(q1)), s_x[buf][xo + 1u], h_acc);
+                f_acc_v = fma(float4(as_type<char4>(q0)), float4(s_x[buf][xo + 0u]), f_acc_v);
+                f_acc_v = fma(float4(as_type<char4>(q1)), float4(s_x[buf][xo + 1u]), f_acc_v);
             }
-            f_acc += float(dot(h_acc, half4(1.0h)));
             if (has_next) { threadgroup_barrier(mem_flags::mem_threadgroup); buf = nbuf; }
         }
         if (kt_base < n_kt) {
             const uint32_t c_tiles = n_kt - kt_base;
-            half4 h_acc = half4(0.0h);
             #pragma unroll
             for (uint32_t pass = 0u; pass < 4u; ++pass) {
                 const uint32_t t = pass * 8u + wave;
@@ -8204,11 +8200,10 @@ static inline float hix2_v6_soa_coal_m1_run(
                     const uint32_t q0 = hix2_v6_decode_p3_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl);
                     const uint32_t q1 = hix2_v6_decode_p3_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl);
                     const uint32_t xo = t * 4u + half_in_row * 2u;
-                    h_acc = fma(half4(as_type<char4>(q0)), s_x[buf][xo + 0u], h_acc);
-                    h_acc = fma(half4(as_type<char4>(q1)), s_x[buf][xo + 1u], h_acc);
+                    f_acc_v = fma(float4(as_type<char4>(q0)), float4(s_x[buf][xo + 0u]), f_acc_v);
+                    f_acc_v = fma(float4(as_type<char4>(q1)), float4(s_x[buf][xo + 1u]), f_acc_v);
                 }
             }
-            f_acc += float(dot(h_acc, half4(1.0h)));
         }
     } else if (has_f) {
         for (; kt_base + 32u <= n_kt; kt_base += 32u) {
@@ -8217,7 +8212,7 @@ static inline float hix2_v6_soa_coal_m1_run(
             const uint32_t nbuf = buf ^ 1u;
             if (has_next) {
                 const uint32_t nc = min(32u, n_kt - n_kt_base);
-                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid])) * h_qtr;
+                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid]));
                 if (wi_ok && (q8 * 4u) < nc) {
                     const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + w_ptr_base + n_kt_base);
                     const uint32_t t0 = q8 * 4u;
@@ -8225,7 +8220,6 @@ static inline float hix2_v6_soa_coal_m1_run(
                     s_w[nbuf][t0 + 2u][wi] = w4.z; s_w[nbuf][t0 + 3u][wi] = w4.w;
                 }
             }
-            half4 h_acc = half4(0.0h);
             #pragma unroll
             for (uint32_t pass = 0u; pass < 4u; ++pass) {
                 const uint32_t t = pass * 8u + wave;
@@ -8235,15 +8229,13 @@ static inline float hix2_v6_soa_coal_m1_run(
                 const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl2, bias_c);
                 const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl2, bias_c);
                 const uint32_t xo = t * 4u + half_in_row * 2u;
-                h_acc = fma(half4(as_type<char4>(q0)), s_x[buf][xo + 0u], h_acc);
-                h_acc = fma(half4(as_type<char4>(q1)), s_x[buf][xo + 1u], h_acc);
+                f_acc_v = fma(float4(as_type<char4>(q0)), float4(s_x[buf][xo + 0u]), f_acc_v);
+                f_acc_v = fma(float4(as_type<char4>(q1)), float4(s_x[buf][xo + 1u]), f_acc_v);
             }
-            f_acc += float(dot(h_acc, half4(1.0h)));
             if (has_next) { threadgroup_barrier(mem_flags::mem_threadgroup); buf = nbuf; }
         }
         if (kt_base < n_kt) {
             const uint32_t c_tiles = n_kt - kt_base;
-            half4 h_acc = half4(0.0h);
             #pragma unroll
             for (uint32_t pass = 0u; pass < 4u; ++pass) {
                 const uint32_t t = pass * 8u + wave;
@@ -8254,11 +8246,10 @@ static inline float hix2_v6_soa_coal_m1_run(
                     const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, (wf >> fsb) & 0x01010101u, k0, dl2, bias_c);
                     const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, (wf >> (fsb + 1u)) & 0x01010101u, k1, dl2, bias_c);
                     const uint32_t xo = t * 4u + half_in_row * 2u;
-                    h_acc = fma(half4(as_type<char4>(q0)), s_x[buf][xo + 0u], h_acc);
-                    h_acc = fma(half4(as_type<char4>(q1)), s_x[buf][xo + 1u], h_acc);
+                    f_acc_v = fma(float4(as_type<char4>(q0)), float4(s_x[buf][xo + 0u]), f_acc_v);
+                    f_acc_v = fma(float4(as_type<char4>(q1)), float4(s_x[buf][xo + 1u]), f_acc_v);
                 }
             }
-            f_acc += float(dot(h_acc, half4(1.0h)));
         }
     } else {
         for (; kt_base + 32u <= n_kt; kt_base += 32u) {
@@ -8267,7 +8258,7 @@ static inline float hix2_v6_soa_coal_m1_run(
             const uint32_t nbuf = buf ^ 1u;
             if (has_next) {
                 const uint32_t nc = min(32u, n_kt - n_kt_base);
-                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid])) * h_qtr;
+                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid]));
                 if (wi_ok && (q8 * 4u) < nc) {
                     const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + w_ptr_base + n_kt_base);
                     const uint32_t t0 = q8 * 4u;
@@ -8275,7 +8266,6 @@ static inline float hix2_v6_soa_coal_m1_run(
                     s_w[nbuf][t0 + 2u][wi] = w4.z; s_w[nbuf][t0 + 3u][wi] = w4.w;
                 }
             }
-            half4 h_acc = half4(0.0h);
             #pragma unroll
             for (uint32_t pass = 0u; pass < 4u; ++pass) {
                 const uint32_t t = pass * 8u + wave;
@@ -8285,15 +8275,13 @@ static inline float hix2_v6_soa_coal_m1_run(
                 const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, 0u, k0, 0u, 0x80808080u);
                 const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, 0u, k1, 0u, 0x80808080u);
                 const uint32_t xo = t * 4u + half_in_row * 2u;
-                h_acc = fma(half4(as_type<char4>(q0)), s_x[buf][xo + 0u], h_acc);
-                h_acc = fma(half4(as_type<char4>(q1)), s_x[buf][xo + 1u], h_acc);
+                f_acc_v = fma(float4(as_type<char4>(q0)), float4(s_x[buf][xo + 0u]), f_acc_v);
+                f_acc_v = fma(float4(as_type<char4>(q1)), float4(s_x[buf][xo + 1u]), f_acc_v);
             }
-            f_acc += float(dot(h_acc, half4(1.0h)));
             if (has_next) { threadgroup_barrier(mem_flags::mem_threadgroup); buf = nbuf; }
         }
         if (kt_base < n_kt) {
             const uint32_t c_tiles = n_kt - kt_base;
-            half4 h_acc = half4(0.0h);
             #pragma unroll
             for (uint32_t pass = 0u; pass < 4u; ++pass) {
                 const uint32_t t = pass * 8u + wave;
@@ -8304,14 +8292,13 @@ static inline float hix2_v6_soa_coal_m1_run(
                     const uint32_t q0 = hix2_v6_decode_tri_f1_fast(x0, 0u, k0, 0u, 0x80808080u);
                     const uint32_t q1 = hix2_v6_decode_tri_f1_fast(x1, 0u, k1, 0u, 0x80808080u);
                     const uint32_t xo = t * 4u + half_in_row * 2u;
-                    h_acc = fma(half4(as_type<char4>(q0)), s_x[buf][xo + 0u], h_acc);
-                    h_acc = fma(half4(as_type<char4>(q1)), s_x[buf][xo + 1u], h_acc);
+                    f_acc_v = fma(float4(as_type<char4>(q0)), float4(s_x[buf][xo + 0u]), f_acc_v);
+                    f_acc_v = fma(float4(as_type<char4>(q1)), float4(s_x[buf][xo + 1u]), f_acc_v);
                 }
             }
-            f_acc += float(dot(h_acc, half4(1.0h)));
         }
     }
-    return f_acc;
+    return f_acc_v.x + f_acc_v.y + f_acc_v.z + f_acc_v.w;
 }
 
 // Production W6 coalesced m=1 GEMV (dense + MoE w2, slot < 8, no blk_scale, no cb3, (n_kt&3)==0).
@@ -8372,7 +8359,7 @@ kernel void hix2_v6_gemv_a8_dsv41_soa_coal(
             float sum = 0.0f;
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) sum += s_acc[w][tid];
-            const float y = sum * (4.0f * x_sc * rs);
+            const float y = sum * (x_sc * rs);
             const uint64_t out_idx = uint64_t(m_idx) * a.out_stride + out_r;
             if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
             else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
@@ -8444,7 +8431,7 @@ kernel void hix2_v6_gemv_qkv_soa_coal(
             float sum = 0.0f;
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) sum += s_acc[w][tid];
-            reinterpret_cast<device uint16_t*>(out_va)[out_r] = hix2_f2h_bits(sum * (4.0f * x_sc * rs));
+            reinterpret_cast<device uint16_t*>(out_va)[out_r] = hix2_f2h_bits(sum * (x_sc * rs));
         }
     }
 }
@@ -8515,7 +8502,6 @@ kernel void hix2_v6_moe_m1_w13_coal(
     const uint64_t wp1 = (uint64_t(rt) * nw1 + wi) * n_kt + q8 * 4u;
     const uint64_t wp3 = (uint64_t(rt) * nw3 + wi) * n_kt + q8 * 4u;
     const bool ok1 = (wi < nw1), ok3 = (wi < nw3);
-    const half h_qtr = half(0.25h);
 
     threadgroup uint32_t s_w1[2][32][29];
     threadgroup uint32_t s_w3[2][32][29];
@@ -8524,7 +8510,7 @@ kernel void hix2_v6_moe_m1_w13_coal(
     uint32_t buf = 0u;
     {
         const uint32_t c0 = min(32u, n_kt);
-        if (tid < c0 * 4u) s_x[0][tid] = half4(as_type<char4>(x_u32[tid])) * h_qtr;
+        if (tid < c0 * 4u) s_x[0][tid] = half4(as_type<char4>(x_u32[tid]));
         if ((q8 * 4u) < c0) {
             const uint32_t t0 = q8 * 4u;
             if (ok1) {
@@ -8541,7 +8527,7 @@ kernel void hix2_v6_moe_m1_w13_coal(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float acc1 = 0.0f, acc3 = 0.0f;
+    float4 acc1_v = float4(0.0f), acc3_v = float4(0.0f);
     uint32_t kt_base = 0u;
     if (!p3_1 && !p3_3) {
         for (; kt_base + 32u <= n_kt; kt_base += 32u) {
@@ -8550,7 +8536,7 @@ kernel void hix2_v6_moe_m1_w13_coal(
             const uint32_t nbuf = buf ^ 1u;
             if (has_next) {
                 const uint32_t nc = min(32u, n_kt - n_kt_base);
-                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid])) * h_qtr;
+                if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid]));
                 if ((q8 * 4u) < nc) {
                     const uint32_t t0 = q8 * 4u;
                     if (ok1) {
@@ -8565,20 +8551,19 @@ kernel void hix2_v6_moe_m1_w13_coal(
                     }
                 }
             }
-            half4 h1 = half4(0.0h), h3 = half4(0.0h);
             #pragma unroll
             for (uint32_t pass = 0u; pass < 4u; ++pass) {
                 const uint32_t t = pass * 8u + wave;
                 const uint32_t xo = t * 4u + half_in_row * 2u;
-                const half4 hx0 = s_x[buf][xo + 0u], hx1 = s_x[buf][xo + 1u];
+                const float4 fx0 = float4(s_x[buf][xo + 0u]), fx1 = float4(s_x[buf][xo + 1u]);
                 const uint32_t wa1 = s_w1[buf][t][ia1], wb1 = s_w1[buf][t][ib1];
                 const uint32_t wf1 = hf1 ? s_w1[buf][t][if1] : 0u;
                 const uint32_t x10 = (g10 ? (wa1 >> r10) : ((wa1 << l10) | (wb1 >> r10))) & 0xFFFFFFu;
                 const uint32_t x11 = (g11 ? (wa1 >> r11) : ((wa1 << l11) | (wb1 >> r11))) & 0xFFFFFFu;
                 const uint32_t q10 = hix2_v6_decode_tri_f1_fast(x10, hf1 ? ((wf1 >> fs1) & 0x01010101u) : 0u, k0, dl1_2, bc1);
                 const uint32_t q11 = hix2_v6_decode_tri_f1_fast(x11, hf1 ? ((wf1 >> (fs1 + 1u)) & 0x01010101u) : 0u, k1, dl1_2, bc1);
-                h1 = fma(half4(as_type<char4>(q10)), hx0, h1);
-                h1 = fma(half4(as_type<char4>(q11)), hx1, h1);
+                acc1_v = fma(float4(as_type<char4>(q10)), fx0, acc1_v);
+                acc1_v = fma(float4(as_type<char4>(q11)), fx1, acc1_v);
 
                 const uint32_t wa3 = s_w3[buf][t][ia3], wb3 = s_w3[buf][t][ib3];
                 const uint32_t wf3 = hf3 ? s_w3[buf][t][if3] : 0u;
@@ -8586,11 +8571,9 @@ kernel void hix2_v6_moe_m1_w13_coal(
                 const uint32_t x31 = (g31 ? (wa3 >> r31) : ((wa3 << l31) | (wb3 >> r31))) & 0xFFFFFFu;
                 const uint32_t q30 = hix2_v6_decode_tri_f1_fast(x30, hf3 ? ((wf3 >> fs3) & 0x01010101u) : 0u, k0, dl3_2, bc3);
                 const uint32_t q31 = hix2_v6_decode_tri_f1_fast(x31, hf3 ? ((wf3 >> (fs3 + 1u)) & 0x01010101u) : 0u, k1, dl3_2, bc3);
-                h3 = fma(half4(as_type<char4>(q30)), hx0, h3);
-                h3 = fma(half4(as_type<char4>(q31)), hx1, h3);
+                acc3_v = fma(float4(as_type<char4>(q30)), fx0, acc3_v);
+                acc3_v = fma(float4(as_type<char4>(q31)), fx1, acc3_v);
             }
-            acc1 += float(dot(h1, half4(1.0h)));
-            acc3 += float(dot(h3, half4(1.0h)));
             if (has_next) { threadgroup_barrier(mem_flags::mem_threadgroup); buf = nbuf; }
         }
     }
@@ -8601,7 +8584,7 @@ kernel void hix2_v6_moe_m1_w13_coal(
         const uint32_t nbuf = buf ^ 1u;
         if (has_next) {
             const uint32_t nc = min(32u, n_kt - n_kt_base);
-            if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid])) * h_qtr;
+            if (tid < nc * 4u) s_x[nbuf][tid] = half4(as_type<char4>(x_u32[n_kt_base * 4u + tid]));
             if ((q8 * 4u) < nc) {
                 const uint32_t t0 = q8 * 4u;
                 if (ok1) {
@@ -8616,13 +8599,12 @@ kernel void hix2_v6_moe_m1_w13_coal(
                 }
             }
         }
-        half4 h1 = half4(0.0h), h3 = half4(0.0h);
         #pragma unroll
         for (uint32_t pass = 0u; pass < 4u; ++pass) {
             const uint32_t t = pass * 8u + wave;
             if (t < c_tiles) {
                 const uint32_t xo = t * 4u + half_in_row * 2u;
-                const half4 hx0 = s_x[buf][xo + 0u], hx1 = s_x[buf][xo + 1u];
+                const float4 fx0 = float4(s_x[buf][xo + 0u]), fx1 = float4(s_x[buf][xo + 1u]);
                 const uint32_t wa1 = s_w1[buf][t][ia1], wb1 = s_w1[buf][t][ib1];
                 const uint32_t wf1 = hf1 ? s_w1[buf][t][if1] : 0u;
                 const uint32_t x10 = (g10 ? (wa1 >> r10) : ((wa1 << l10) | (wb1 >> r10))) & 0xFFFFFFu;
@@ -8631,8 +8613,8 @@ kernel void hix2_v6_moe_m1_w13_coal(
                 const uint32_t fw11 = hf1 ? ((wf1 >> (fs1 + 1u)) & 0x01010101u) : 0u;
                 const uint32_t q10 = p3_1 ? hix2_v6_decode_p3_f1_fast(x10, fw10, k0, dl1) : hix2_v6_decode_tri_f1_fast(x10, fw10, k0, dl1_2, bc1);
                 const uint32_t q11 = p3_1 ? hix2_v6_decode_p3_f1_fast(x11, fw11, k1, dl1) : hix2_v6_decode_tri_f1_fast(x11, fw11, k1, dl1_2, bc1);
-                h1 = fma(half4(as_type<char4>(q10)), hx0, h1);
-                h1 = fma(half4(as_type<char4>(q11)), hx1, h1);
+                acc1_v = fma(float4(as_type<char4>(q10)), fx0, acc1_v);
+                acc1_v = fma(float4(as_type<char4>(q11)), fx1, acc1_v);
 
                 const uint32_t wa3 = s_w3[buf][t][ia3], wb3 = s_w3[buf][t][ib3];
                 const uint32_t wf3 = hf3 ? s_w3[buf][t][if3] : 0u;
@@ -8642,14 +8624,14 @@ kernel void hix2_v6_moe_m1_w13_coal(
                 const uint32_t fw31 = hf3 ? ((wf3 >> (fs3 + 1u)) & 0x01010101u) : 0u;
                 const uint32_t q30 = p3_3 ? hix2_v6_decode_p3_f1_fast(x30, fw30, k0, dl3) : hix2_v6_decode_tri_f1_fast(x30, fw30, k0, dl3_2, bc3);
                 const uint32_t q31 = p3_3 ? hix2_v6_decode_p3_f1_fast(x31, fw31, k1, dl3) : hix2_v6_decode_tri_f1_fast(x31, fw31, k1, dl3_2, bc3);
-                h3 = fma(half4(as_type<char4>(q30)), hx0, h3);
-                h3 = fma(half4(as_type<char4>(q31)), hx1, h3);
+                acc3_v = fma(float4(as_type<char4>(q30)), fx0, acc3_v);
+                acc3_v = fma(float4(as_type<char4>(q31)), fx1, acc3_v);
             }
         }
-        acc1 += float(dot(h1, half4(1.0h)));
-        acc3 += float(dot(h3, half4(1.0h)));
         if (has_next) { threadgroup_barrier(mem_flags::mem_threadgroup); buf = nbuf; }
     }
+    const float acc1 = acc1_v.x + acc1_v.y + acc1_v.z + acc1_v.w;
+    const float acc3 = acc3_v.x + acc3_v.y + acc3_v.z + acc3_v.w;
 
     threadgroup float s_a1[8][16];
     threadgroup float s_a3[8][16];
@@ -8668,8 +8650,8 @@ kernel void hix2_v6_moe_m1_w13_coal(
             for (uint32_t w = 0u; w < 8u; ++w) { sg += s_a1[w][tid]; su += s_a3[w][tid]; }
             const float rs_1 = apply_rs1 ? rs1[out_r] : 1.0f;
             const float rs_3 = apply_rs3 ? rs3[out_r] : 1.0f;
-            float g = sg * (4.0f * x_sc * rs_1);
-            float u = su * (4.0f * x_sc * rs_3);
+            float g = sg * (x_sc * rs_1);
+            float u = su * (x_sc * rs_3);
             if (a.limit > 0.0f) {
                 g = min(g, a.limit);
                 u = clamp(u, -a.limit, a.limit);
