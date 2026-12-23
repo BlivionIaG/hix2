@@ -189,6 +189,7 @@ pub const Lfm3Engine = struct {
     total_prefix_hit_tokens: u64 = 0,
     total_vision_calls: u64 = 0,
     total_vcn_decodes: u64 = 0,
+    total_metal_media_decodes: u64 = 0,
     tick: u64 = 0,
     mixed_policy: chunk_policy.MixedBatchPolicy,
     prof: ?*prof_mod.ProfSession = null,
@@ -240,6 +241,7 @@ pub const Lfm3Engine = struct {
         eng.total_prefix_hit_tokens = 0;
         eng.total_vision_calls = 0;
         eng.total_vcn_decodes = 0;
+        eng.total_metal_media_decodes = 0;
         eng.tick = 0;
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
@@ -383,9 +385,13 @@ pub const Lfm3Engine = struct {
         return self.metal_media_ctx != null and self.metal_media_k != null and self.metal_hal_ref != null;
     }
 
-    /// Hardware image/video decode (AMD VCN or Apple Media Engine) is attached for this device.
+    /// Hardware JPEG decode (AMD VCN) is attached for this device.
     fn jpegAvailable(self: *const Lfm3Engine) bool {
-        return (if (self.vcn_ctx) |*vc| vc.probe.hasHardwareJpeg() else false) or self.metalMediaAvailable();
+        return if (self.vcn_ctx) |*vc| vc.probe.hasHardwareJpeg() else false;
+    }
+
+    fn hwImageAvailable(self: *const Lfm3Engine) bool {
+        return self.jpegAvailable() or self.metalMediaAvailable();
     }
 
     /// Attach Apple Silicon VideoToolbox + ImageIO + Metal TMU pipeline on macOS Metal devices.
@@ -453,7 +459,7 @@ pub const Lfm3Engine = struct {
             const mk = self.metal_media_k.?;
             const fa = try self.resolveSurfaceForMetal(img);
             defer if (fa.owned) fa.surf.deinit();
-            if (fa.hw_dec) self.total_vcn_decodes += 1;
+            if (fa.hw_dec) self.total_metal_media_decodes += 1;
             const grid = if (max_pixels) |mp| blk_g: {
                 const cap = d1_engine.cappedImageDims(fa.width, fa.height, mp);
                 break :blk_g try prep.smartResize(cap.h, cap.w);
@@ -462,7 +468,7 @@ pub const Lfm3Engine = struct {
             if (img.second) |sec| {
                 const fb = try self.resolveSurfaceForMetal(sec);
                 defer if (fb.owned) fb.surf.deinit();
-                if (fb.hw_dec) self.total_vcn_decodes += 1;
+                if (fb.hw_dec) self.total_metal_media_decodes += 1;
                 return try vis.encodeSurfacePairAsync(mh, mk, fa.surf, fb.surf, grid, filter);
             }
             return try vis.encodeSurfaceAsync(mh, mk, fa.surf, grid, filter);
@@ -599,12 +605,12 @@ pub const Lfm3Engine = struct {
                 h0 = std.hash.Wyhash.hash(0xA0D10, std.mem.sliceAsBytes(pcm));
             } else {
                 if (self.vision == null) return error.VisionNotAvailable;
-                if (img.rgb.len == 0 and img.hw_surface == null and !((img.jpeg_bytes != null or img.hw_image_bytes != null) and self.jpegAvailable())) return error.UnsupportedImageFormat;
+                if (img.rgb.len == 0 and img.hw_surface == null and !((img.jpeg_bytes != null or img.hw_image_bytes != null) and self.hwImageAvailable())) return error.UnsupportedImageFormat;
                 if (prep.tokenCount(img.width, img.height) != j - i) return error.ImageTokenCountMismatch;
                 if (prep.smartResize(img.height, img.width) catch null == null) return error.InvalidImageAspect;
                 h0 = imageCacheHash(img, self.next_req_id ^ @as(u64, k), 0x4D4D3031);
                 if (img.second) |sec| {
-                    if (sec.rgb.len == 0 and sec.hw_surface == null and !((sec.jpeg_bytes != null or sec.hw_image_bytes != null) and self.jpegAvailable())) return error.UnsupportedImageFormat;
+                    if (sec.rgb.len == 0 and sec.hw_surface == null and !((sec.jpeg_bytes != null or sec.hw_image_bytes != null) and self.hwImageAvailable())) return error.UnsupportedImageFormat;
                     h0 = imageCacheHash(sec, self.next_req_id ^ @as(u64, k), h0 ^ 0x71DE0);
                 }
             }
@@ -1252,6 +1258,7 @@ pub const Lfm3Engine = struct {
             .total_radix_hits = self.total_prefix_hits,
             .total_vision_calls = self.total_vision_calls,
             .total_vcn_decodes = self.total_vcn_decodes,
+            .total_metal_media_decodes = self.total_metal_media_decodes,
         };
     }
 
@@ -1368,6 +1375,7 @@ pub const Lfm3Engine = struct {
             .image_token_id = image_token_id,
             .supports_vision = self.vision != null,
             .has_vcn = self.jpegAvailable(),
+            .has_hw_media = self.metalMediaAvailable(),
             .audio_token_count = if (self.audio != null) audio_mod.tokenCount else null,
             .audio_token_id = audio_token_id,
             .image_token_count = if (self.vision != null) prep.tokenCount else null,
