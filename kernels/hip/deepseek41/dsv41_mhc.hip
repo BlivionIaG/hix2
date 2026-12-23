@@ -461,7 +461,9 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
         }
     }
 
-    for (uint32_t t = 0u; t < m_cnt; ++t) {
+    #pragma unroll
+    for (uint32_t t = 0u; t < Tm; ++t) {
+        if (t >= m_cnt) break;
         if (r_grp == 0u) {
             const float s = hix2_wave_sum_f32(sq[t]);
             if (lane == 0u) s_red[wave][8] = s;

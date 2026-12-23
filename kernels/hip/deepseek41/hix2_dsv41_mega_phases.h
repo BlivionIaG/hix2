@@ -938,17 +938,15 @@ __device__ __forceinline__ float v6_eval_row_single_site(
             G_CPTR(uint32_t) p = codes_rt + static_cast<uint64_t>(wi) * n_kt + kt;
             return (kUseSlcMall && use_slc) ? __builtin_nontemporal_load(p) : *p;
         };
-        int32_t acc_i = 0;
         float acc_f = 0.0f;
         for (uint32_t kt = k0 + lane; kt < k1; kt += kWaveSize) {
             const uint32_t w0 = ld_soa(wi0, kt);
             const uint32_t w1 = ld_soa(wi1, kt);
             const uint32_t w2 = ld_soa(wi2, kt);
             const uint32_t f_sh = ld_soa(wif, kt) >> fsb;
-            const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(x_u32 + kt * 4u);
-            const uint32_t xv[4] = { x4.x, x4.y, x4.z, x4.w };
             int32_t d_kt = 0;
-            #pragma unroll
+            // Unroll 1 + per-word x load keeps RDNA3 (gfx1100/1102) <= 128 VGPRs with 0v/0s spills.
+            #pragma unroll 1
             for (int p = 0; p < 4; ++p) {
                 const uint32_t rel = sb0 + static_cast<uint32_t>(p * ks);
                 const uint32_t wt = (rel < 32u) ? w0 : w1;
@@ -956,16 +954,18 @@ __device__ __forceinline__ float v6_eval_row_single_site(
                 const uint32_t sb = rel & 31u;
                 const uint32_t x_win = static_cast<uint32_t>(
                     ((static_cast<uint64_t>(wt) << 32) | static_cast<uint64_t>(wb)) >> (40u - sb)) & 0xFFFFFFu;
+                const uint32_t k0p = (p == 0) ? kHix2V6U24K0[0]
+                    : ((p == 1) ? kHix2V6U24K0[1] : ((p == 2) ? kHix2V6U24K0[2] : kHix2V6U24K0[3]));
                 uint32_t q;
                 if (u_cid == 5) {
                     const uint32_t fw8 = (f_sh << static_cast<uint32_t>(3 - p)) & 0x08080808u;
-                    q = hix2_v6_decode_cid5_k_fw8(x_win, fw8, kHix2V6U24K0[p]);
+                    q = hix2_v6_decode_cid5_k_fw8(x_win, fw8, k0p);
                 } else if (u_cid == 6) {
                     const uint32_t fw1 = (f_sh >> static_cast<uint32_t>(p)) & 0x01010101u;
-                    q = hix2_v6_decode_cid6_k_fw1(x_win, fw1, kHix2V6U24K0[p]);
+                    q = hix2_v6_decode_cid6_k_fw1(x_win, fw1, k0p);
                 } else {
                     // cid=17: fam=3, cb_idx=0, f_bits=1, delta=16, !has_cb3 (va+vb+fw5-16 in [53..203]).
-                    const uint32_t a = hix2_v6_umul24(x_win, kHix2V6U24K0[p]);
+                    const uint32_t a = hix2_v6_umul24(x_win, k0p);
                     const uint32_t ia = (a >> 5) & 0x07070707u;
                     const uint32_t ib = (a >> 1) & 0x07070707u;
                     const uint32_t va = hix2_v_perm_u32(kHix2V6P3Lut[1], kHix2V6P3Lut[0], ia);
@@ -973,15 +973,13 @@ __device__ __forceinline__ float v6_eval_row_single_site(
                     const uint32_t fw5 = ((f_sh >> static_cast<uint32_t>(p)) & 0x01010101u) << 5;
                     q = ((va + vb + fw5) - 0x10101010u) ^ 0x80808080u;
                 }
-                d_kt = sdot4_i8(static_cast<int32_t>(q), static_cast<int32_t>(xv[p]), d_kt);
+                const uint32_t xw = x_u32[kt * 4u + static_cast<uint32_t>(p)];
+                d_kt = sdot4_i8(static_cast<int32_t>(q), static_cast<int32_t>(xw), d_kt);
             }
-            if (has_bs) {
-                acc_f = fmaf(static_cast<float>(d_kt), hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]), acc_f);
-            } else {
-                acc_i += d_kt;
-            }
+            const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
+            acc_f = fmaf(static_cast<float>(d_kt), bs, acc_f);
         }
-        raw = hix2_wave_sum_f32(has_bs ? acc_f : static_cast<float>(acc_i));
+        raw = hix2_wave_sum_f32(acc_f);
     } else if (split_id == 0u) {
         G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
         G_CPTR(uint32_t) tile_off = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
