@@ -881,18 +881,26 @@ pub const SoloSpecRuntime = struct {
 
         var draft_toks: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
         if (!is_stoch) {
-            if (w == 1 or use_gpu_tp_carry_draft) {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
-                const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].draft_preds_host.host_ptr.?));
-                for (0..k_draft) |di| {
-                    draft_toks[di] = p_ptr[1 + di];
-                }
-            } else {
-                var all_preds: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
-                try self.mergeTpPartArgmax(engine, block_w, 1, &all_preds, null, null);
-                for (0..k_draft) |di| {
-                    draft_toks[di] = all_preds[1 + di];
-                }
+            if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+            const draft_tp_mode = try resolveTpCarryMode(
+                w,
+                use_gpu_tp_carry_draft,
+                if (engine.tp_group) |*tpg| tpg else null,
+            );
+            switch (draft_tp_mode) {
+                .use_gpu_outputs => {
+                    const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].draft_preds_host.host_ptr.?));
+                    for (0..k_draft) |di| {
+                        draft_toks[di] = p_ptr[1 + di];
+                    }
+                },
+                .host_merge => {
+                    var all_preds: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
+                    try self.mergeTpPartArgmax(engine, block_w, 1, &all_preds, null, null);
+                    for (0..k_draft) |di| {
+                        draft_toks[di] = all_preds[1 + di];
+                    }
+                },
             }
         } else {
             const d_logits = self.draft_logits_host[0 .. block_w * vocab_size];
@@ -1008,15 +1016,23 @@ pub const SoloSpecRuntime = struct {
 
         if (!is_stoch) {
             if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+            const verify_tp_mode = try resolveTpCarryMode(
+                w,
+                use_gpu_tp_carry_verify,
+                if (engine.tp_group) |*tpg| tpg else null,
+            );
             const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].verify_preds_host.host_ptr.?));
             @memcpy(ver_preds[0..block_w], p_ptr[0..block_w]);
-            if (w == 1 or use_gpu_tp_carry_verify) {
-                const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
-                const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
-                @memcpy(ver_carry_ids[0 .. block_w * CARRY_TOPK], cid_ptr[0 .. block_w * CARRY_TOPK]);
-                @memcpy(ver_carry_wts[0 .. block_w * CARRY_TOPK], cwt_ptr[0 .. block_w * CARRY_TOPK]);
-            } else {
-                try self.mergeTpPartArgmax(engine, block_w, topk, null, &ver_carry_ids, &ver_carry_wts);
+            switch (verify_tp_mode) {
+                .use_gpu_outputs => {
+                    const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
+                    const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
+                    @memcpy(ver_carry_ids[0 .. block_w * CARRY_TOPK], cid_ptr[0 .. block_w * CARRY_TOPK]);
+                    @memcpy(ver_carry_wts[0 .. block_w * CARRY_TOPK], cwt_ptr[0 .. block_w * CARRY_TOPK]);
+                },
+                .host_merge => {
+                    try self.mergeTpPartArgmax(engine, block_w, topk, null, &ver_carry_ids, &ver_carry_wts);
+                },
             }
             var acc: usize = 0;
             while (acc < k_draft) : (acc += 1) {
@@ -1188,6 +1204,14 @@ pub const SoloSpecRuntime = struct {
     }
 };
 
+pub const TpCarryMode = enum { use_gpu_outputs, host_merge };
+
+pub fn resolveTpCarryMode(w: usize, use_gpu_tp_carry: bool, tpg_opt: anytype) !TpCarryMode {
+    if (w <= 1) return .use_gpu_outputs;
+    if (tpg_opt) |tpg| try tpg.checkAbort();
+    return if (use_gpu_tp_carry) .use_gpu_outputs else .host_merge;
+}
+
 pub const prepareDraftInputs = adapter_mod.prepareDraftInputs;
 pub const mergePartCandidatesHost = adapter_mod.mergePartCandidatesHost;
 pub const extractCarryFromLogitsHost = adapter_mod.extractCarryFromLogitsHost;
@@ -1290,4 +1314,38 @@ test "SoloSpecSlotState request-local PRNG is deterministic per seed" {
     try std.testing.expectEqual(r1.*, s1.ensurePrng(42).*);
     s1.reset();
     try std.testing.expectEqual(r2.*, s1.ensurePrng(42).*);
+}
+
+test "resolveTpCarryMode propagates P2P timeout abort instead of consuming shard outputs" {
+    const FakeTpGroup = struct {
+        aborted: bool,
+        calls: usize = 0,
+        fn checkAbort(self: *@This()) !void {
+            self.calls += 1;
+            if (self.aborted) return error.P2pTimeoutAbort;
+        }
+    };
+
+    var ok_tp = FakeTpGroup{ .aborted = false };
+    var bad_tp = FakeTpGroup{ .aborted = true };
+
+    // TP=1 bypasses TP group check and reads local rank 0 outputs directly.
+    try std.testing.expectEqual(TpCarryMode.use_gpu_outputs, try resolveTpCarryMode(1, false, @as(?*FakeTpGroup, &bad_tp)));
+    try std.testing.expectEqual(@as(usize, 0), bad_tp.calls);
+
+    // TP>1 healthy GPU carry path consumes GPU outputs after checking abort.
+    try std.testing.expectEqual(TpCarryMode.use_gpu_outputs, try resolveTpCarryMode(2, true, @as(?*FakeTpGroup, &ok_tp)));
+    try std.testing.expectEqual(@as(usize, 1), ok_tp.calls);
+
+    // TP>1 fallback without GPU carry uses host merge when healthy.
+    try std.testing.expectEqual(TpCarryMode.host_merge, try resolveTpCarryMode(4, false, @as(?*FakeTpGroup, &ok_tp)));
+    try std.testing.expectEqual(@as(usize, 2), ok_tp.calls);
+
+    // TP>1 timeout abort propagates error for both GPU carry and host-merge paths.
+    try std.testing.expectError(error.P2pTimeoutAbort, resolveTpCarryMode(2, true, @as(?*FakeTpGroup, &bad_tp)));
+    try std.testing.expectError(error.P2pTimeoutAbort, resolveTpCarryMode(4, false, @as(?*FakeTpGroup, &bad_tp)));
+    try std.testing.expectEqual(@as(usize, 2), bad_tp.calls);
+
+    // TP>1 without TP group keeps host merge fallback.
+    try std.testing.expectEqual(TpCarryMode.host_merge, try resolveTpCarryMode(2, false, @as(?*FakeTpGroup, null)));
 }

@@ -514,10 +514,16 @@ void hix2_solospec_carry_tp_merge_f32(Hix2SoloSpecCarryTpMergeArgs args) {
     __shared__ float s_best_v[8];
 
     uint32_t p = 0u;
-    bool local_only = (world <= 1u) || (static_cast<uint64_t>(n_elems) > max_elems);
-    if (!local_only) {
+    if (world > 1u) {
         G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
         G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+        if (static_cast<uint64_t>(n_elems) > max_elems) {
+            if (tid == 0u) {
+                const uint32_t seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                hix2_p2p_abort_ms(timeout_p, reinterpret_cast<G_PTR(uint64_t)>(ps->report_va), 3u, rank, seq, 0ull, 0u);
+            }
+            return;
+        }
         if (tid == 0u) {
             s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
             s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
@@ -529,47 +535,57 @@ void hix2_solospec_carry_tp_merge_f32(Hix2SoloSpecCarryTpMergeArgs args) {
             if (tid == 0u) {
                 __hip_atomic_store(seq_p, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 hix2_p2p_announce_fast<false>(ps, rank, world, seq);
-            }
-            local_only = true;
-        } else {
-            const uint64_t slot_off = (static_cast<uint64_t>(p) * world + rank) * max_elems;
-            const bool pow2_world = (world & (world - 1u)) == 0u;
-            for (uint32_t i = tid; i < n_elems; i += 256u) {
-                const uint32_t raw_id = pids[i];
-                const Hix2P2pValIdxPair pair{
-                    pvals[i],
-                    (raw_id == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (raw_id + args.vocab_offset)};
-                if (host_mb) {
-                    G_PTR(Hix2P2pValIdxPair) self_dst =
-                        reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) + slot_off;
-                    self_dst[i] = pair;
-                } else {
-                    for (uint32_t k = 1u; k < world; ++k) {
-                        const uint32_t j = pow2_world
-                            ? (rank ^ k)
-                            : ((rank + k < world) ? (rank + k) : (rank + k - world));
-                        G_PTR(Hix2P2pValIdxPair) dst =
-                            reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[j]) + slot_off;
-                        dst[i] = pair;
-                    }
+                G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                if ((__hip_atomic_load(report_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) & 1ull) == 0ull) {
+                    hix2_g_atomic_store_sys_u64(report_p, hix2_p2p_ms_code(3u, rank, seq, 0ull, 2u));
                 }
             }
-            asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
-            __syncthreads();
+            return;
+        }
+        const uint64_t slot_off = (static_cast<uint64_t>(p) * world + rank) * max_elems;
+        const bool pow2_world = (world & (world - 1u)) == 0u;
+        for (uint32_t i = tid; i < n_elems; i += 256u) {
+            const uint32_t raw_id = pids[i];
+            const Hix2P2pValIdxPair pair{
+                pvals[i],
+                (raw_id == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (raw_id + args.vocab_offset)};
+            if (host_mb) {
+                G_PTR(Hix2P2pValIdxPair) self_dst =
+                    reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) + slot_off;
+                self_dst[i] = pair;
+            } else {
+                for (uint32_t k = 1u; k < world; ++k) {
+                    const uint32_t j = pow2_world
+                        ? (rank ^ k)
+                        : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                    G_PTR(Hix2P2pValIdxPair) dst =
+                        reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[j]) + slot_off;
+                    dst[i] = pair;
+                }
+            }
+        }
+        asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+        __syncthreads();
+        if (tid == 0u) {
+            __hip_atomic_store(seq_p, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq);
+            if (hix2_p2p_wait_peers_fast<false>(ps, rank, world, seq)) {
+                s_abort = 1u;
+            }
+        }
+        __syncthreads();
+        hix2_solospec_p2p_cache_inv();
+        if (s_abort != 0u) {
             if (tid == 0u) {
-                __hip_atomic_store(seq_p, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                hix2_p2p_announce_fast<false>(ps, rank, world, seq);
-                if (hix2_p2p_wait_peers_fast<false>(ps, rank, world, seq)) {
-                    s_abort = 1u;
+                G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+                if ((__hip_atomic_load(report_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) & 1ull) == 0ull) {
+                    hix2_g_atomic_store_sys_u64(report_p, hix2_p2p_ms_code(3u, rank, seq, 0ull, 2u));
                 }
             }
-            __syncthreads();
-            hix2_solospec_p2p_cache_inv();
-            if (s_abort != 0u) local_only = true;
+            return;
         }
     }
 
-    const uint32_t active_world = local_only ? 1u : world;
     G_CPTR(Hix2P2pValIdxPair) mine_stage =
         reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) +
         static_cast<uint64_t>(p) * world * max_elems;
@@ -584,8 +600,7 @@ void hix2_solospec_carry_tp_merge_f32(Hix2SoloSpecCarryTpMergeArgs args) {
         for (uint32_t k = 0u; k < args.topk; ++k) {
             float bv = -1.0e30f;
             uint32_t bi = 0xFFFFFFFFu;
-            for (uint32_t wr_i = 0u; wr_i < active_world; ++wr_i) {
-                const uint32_t wr = local_only ? rank : wr_i;
+            for (uint32_t wr = 0u; wr < world; ++wr) {
                 G_CPTR(Hix2P2pValIdxPair) src_pair = nullptr;
                 if (wr != rank) {
                     src_pair = host_mb
