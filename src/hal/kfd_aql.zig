@@ -637,20 +637,8 @@ pub fn autoPrefillCuMask(cu_count: u32, mode: DecodeQosMode) ?CuMask {
     return CuMask.fromCount(enabled, cu_count) catch null;
 }
 
-pub const DuplexTransfer = struct {
-    segs: []const hal.SdmaCopySeg,
-    wait_sigs: []const hal.Signal = &.{},
-    done_sig: ?*hal.Signal = null,
-    yield_on_gate: bool = true,
-};
-
-pub const DuplexPairOutcome = struct {
-    full_duplex: bool,
-    d2h_submitted: bool = false,
-    h2d_submitted: bool = false,
-    d2h_err: ?hal.Error = null,
-    h2d_err: ?hal.Error = null,
-};
+pub const DuplexTransfer = hal.SdmaDuplexTransfer;
+pub const DuplexPairOutcome = hal.SdmaDuplexPairOutcome;
 
 const SdmaCreateResult = struct {
     queue_id: u32,
@@ -1126,6 +1114,15 @@ pub const KfdAql = struct {
         return out;
     }
 
+    fn submitSdmaDuplexPairVt(
+        ctx: *anyopaque,
+        dev: u32,
+        d2h: ?hal.SdmaDuplexTransfer,
+        h2d: ?hal.SdmaDuplexTransfer,
+    ) hal.SdmaDuplexPairOutcome {
+        return fromCtx(ctx).submitSdmaDuplexPair(dev, d2h, h2d);
+    }
+
     pub fn halHandle(self: *KfdAql) hal.DeviceHAL {
         return .{ .ctx = self, .vtable = &vtable };
     }
@@ -1171,6 +1168,7 @@ pub const KfdAql = struct {
         .openSmiEvents = openSmiEvents,
         .sdmaSupported = sdmaSupported,
         .submitSdmaCopyList = submitSdmaCopyList,
+        .submitSdmaDuplexPair = submitSdmaDuplexPairVt,
         .linkHold = linkHold,
         .linkGateSignal = linkGateSignal,
     };
