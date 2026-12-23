@@ -425,35 +425,40 @@ pub const Lfm3Engine = struct {
         try self.vcn_pool.?.markSlotGpuBusy(self.rn.q, slot_idx);
     }
 
-    fn resolveSurfaceForMetal(self: *Lfm3Engine, img: *const mm.DecodedImage) !struct { surf: metal_media.Surface, owned: bool, hw_dec: bool } {
+    fn resolveSurfaceForMetal(self: *Lfm3Engine, img: *const mm.DecodedImage) !struct { surf: metal_media.Surface, owned: bool, hw_dec: bool, width: u32, height: u32 } {
         const mc = &(self.metal_media_ctx.?);
+        var surf: metal_media.Surface = undefined;
+        var owned: bool = true;
         if (img.hw_surface) |hs| {
-            return .{ .surf = .{ .ptr = hs }, .owned = false, .hw_dec = true };
+            surf = .{ .ptr = hs };
+            owned = false;
+        } else if (img.jpeg_bytes) |jb| {
+            surf = try mc.decodeImage(jb, true);
+        } else if (img.hw_image_bytes) |hb| {
+            surf = try mc.decodeImage(hb, false);
+        } else {
+            surf = try mc.surfaceFromRgb(img.rgb, img.width, img.height);
         }
-        if (img.jpeg_bytes) |jb| {
-            return .{ .surf = try mc.decodeImage(jb, true), .owned = true, .hw_dec = true };
-        }
-        if (img.hw_image_bytes) |hb| {
-            return .{ .surf = try mc.decodeImage(hb, false), .owned = true, .hw_dec = true };
-        }
-        return .{ .surf = try mc.surfaceFromRgb(img.rgb, img.width, img.height), .owned = true, .hw_dec = false };
+        errdefer if (owned) surf.deinit();
+        const si = try surf.info();
+        return .{ .surf = surf, .owned = owned, .hw_dec = (si.hw_decoded != 0), .width = si.width, .height = si.height };
     }
 
     fn encodeImageItemAsync(self: *Lfm3Engine, img: *const mm.DecodedImage, max_pixels: ?u32) !u64 {
-        const grid = if (max_pixels) |mp| blk_g: {
-            const cap = d1_engine.cappedImageDims(img.width, img.height, mp);
-            break :blk_g try prep.smartResize(cap.h, cap.w);
-        } else try prep.smartResize(img.height, img.width);
         const vis = &self.vision.?;
         if (self.metalMediaAvailable() and (img.hw_surface != null or img.jpeg_bytes != null or img.hw_image_bytes != null or
             (img.second != null and (img.second.?.hw_surface != null or img.second.?.jpeg_bytes != null or img.second.?.hw_image_bytes != null))))
         {
             const mh = self.metal_hal_ref.?;
             const mk = self.metal_media_k.?;
-            const filter: metal_media.FilterMode = if (img.width > grid.w * 2 or img.height > grid.h * 2) .area_3x3 else .bilinear;
             const fa = try self.resolveSurfaceForMetal(img);
             defer if (fa.owned) fa.surf.deinit();
             if (fa.hw_dec) self.total_vcn_decodes += 1;
+            const grid = if (max_pixels) |mp| blk_g: {
+                const cap = d1_engine.cappedImageDims(fa.width, fa.height, mp);
+                break :blk_g try prep.smartResize(cap.h, cap.w);
+            } else try prep.smartResize(fa.height, fa.width);
+            const filter: metal_media.FilterMode = if (fa.width > grid.w * 2 or fa.height > grid.h * 2) .area_3x3 else .bilinear;
             if (img.second) |sec| {
                 const fb = try self.resolveSurfaceForMetal(sec);
                 defer if (fb.owned) fb.surf.deinit();
@@ -462,6 +467,10 @@ pub const Lfm3Engine = struct {
             }
             return try vis.encodeSurfaceAsync(mh, mk, fa.surf, grid, filter);
         }
+        const grid = if (max_pixels) |mp| blk_g: {
+            const cap = d1_engine.cappedImageDims(img.width, img.height, mp);
+            break :blk_g try prep.smartResize(cap.h, cap.w);
+        } else try prep.smartResize(img.height, img.width);
         if (img.second) |sec| {
             const ja: ?VcnJob = if (img.jpeg_bytes) |jb| try self.submitVcn(0, jb) else null;
             const jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| try self.submitVcn(1, jb2) else null;

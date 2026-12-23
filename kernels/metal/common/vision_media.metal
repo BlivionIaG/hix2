@@ -58,12 +58,12 @@ inline float3 sample_filtered_rgb(
     }
     // Scale-aware antialiased area integration using hardware bilinear TMU taps.
     // Each bilinear tap covers up to 2x2 source texels, so subdividing the output
-    // pixel footprint into nx x ny subcells with nx = clamp(ceil(scale_x * 0.5), 2, 16)
-    // covers the entire support without aliasing gaps at arbitrarily strong downscales.
+    // pixel footprint into nx x ny subcells with nx = max(2, ceil(scale_x * 0.5))
+    // covers the entire support without aliasing gaps at any shrink ratio.
     const float sx = float(a.src_w) * inv_w;
     const float sy = float(a.src_h) * inv_h;
-    const uint32_t nx = clamp((uint32_t)ceil(sx * 0.5f), 2u, 16u);
-    const uint32_t ny = clamp((uint32_t)ceil(sy * 0.5f), 2u, 16u);
+    const uint32_t nx = max(2u, (uint32_t)ceil(sx * 0.5f));
+    const uint32_t ny = max(2u, (uint32_t)ceil(sy * 0.5f));
     const float step_u = inv_w / float(nx);
     const float step_v = inv_h / float(ny);
     const float u0 = float(x) * inv_w + 0.5f * step_u;

@@ -437,7 +437,7 @@ int32_t hix2_metal_media_decode_image(
         CGImageRelease(img);
 
         pthread_mutex_lock(&ctx->lock);
-        int rc = wrap_pixel_buffer_locked(ctx, pb, 0, 1, HIX2_MM_FMT_BGRA8, out_surface);
+        int rc = wrap_pixel_buffer_locked(ctx, pb, 0, 0, HIX2_MM_FMT_BGRA8, out_surface);
         pthread_mutex_unlock(&ctx->lock);
         CVPixelBufferRelease(pb);
         return rc;

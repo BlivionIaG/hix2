@@ -570,11 +570,12 @@ test "metal_media BGRA surface roundtrip, TMU patchify, VTPixelTransfer and VT i
     defer heic_surf.deinit();
     try std.testing.expectEqual(w, (try heic_surf.info()).width);
 
-    // 6. Transparent RGBA PNG decoded via ImageIO composites onto 8x8 204/153 checkerboard
+    // 6. Transparent RGBA PNG decoded via ImageIO composites onto 8x8 204/153 checkerboard and reports hw_decoded=0
     const png_bytes = try buildTestRgbaPng16x16(alloc);
     defer alloc.free(png_bytes);
     const png_surf = try mctx.decodeImage(png_bytes, false);
     defer png_surf.deinit();
+    try std.testing.expectEqual(@as(u32, 0), (try png_surf.info()).hw_decoded);
     const png_rgb = try png_surf.toRgbAlloc(alloc, &mctx);
     defer alloc.free(png_rgb);
     // Pixel (0,0) transparent -> 204; pixel (8,0) transparent -> 153; pixel (0,8) opaque (10,20,30) -> (10,20,30)
@@ -595,9 +596,9 @@ test "metal_media BGRA surface roundtrip, TMU patchify, VTPixelTransfer and VT i
     try std.testing.expect(sort_res.surfaces[1] != null);
     sort_res.surfaces[1].?.deinit();
 
-    // 8. Strong downscale antialiasing (512x512 1px checkerboard -> 32x32 via area_3x3 -> neutral ~127.5 gray, zero moire)
-    const cw: u32 = 512;
-    const ch: u32 = 512;
+    // 8. Strong downscale antialiasing (>32x ratio: 2048x16 1px vertical stripes -> 32x16 via area_3x3 => ~128 gray)
+    const cw: u32 = 2048;
+    const ch: u32 = 16;
     const chk_rgb = try alloc.alloc(u8, cw * ch * 3);
     defer alloc.free(chk_rgb);
     for (0..ch) |y| {
@@ -611,11 +612,11 @@ test "metal_media BGRA surface roundtrip, TMU patchify, VTPixelTransfer and VT i
     }
     const chk_surf = try mctx.surfaceFromRgb(chk_rgb, cw, ch);
     defer chk_surf.deinit();
-    const ds_buf = try dev.allocMem(0, 32 * 32 * 3, .device_cached);
+    const ds_buf = try dev.allocMem(0, 32 * 16 * 3, .device_cached);
     defer dev.freeMem(ds_buf);
-    try dispatchToRgbU8(mh, q, kernels, chk_surf, ds_buf.va, 32, 32, .area_3x3, &sig);
+    try dispatchToRgbU8(mh, q, kernels, chk_surf, ds_buf.va, 32, 16, .area_3x3, &sig);
     try dev.waitSignal(q, &sig, hal.DEFAULT_WAIT_TIMEOUT_NS);
-    var ds_got: [32 * 32 * 3]u8 = undefined;
+    var ds_got: [32 * 16 * 3]u8 = undefined;
     try dev.copyD2H(&ds_got, ds_buf, 0);
     for (ds_got) |b| {
         try std.testing.expect(@abs(@as(i32, b) - 128) <= 6);
