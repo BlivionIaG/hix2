@@ -738,8 +738,10 @@ pub const Ds41Kernels = struct {
     v6_decode_i8_nosoa: ?hal.KernelDesc = null,
     v6_pf_dot4_64x128x64: ?hal.KernelDesc = null,
     v6_pf_dot4_64x128x64_blk: ?hal.KernelDesc = null,
+    v6_pf_dot4_64x128x64_plain8: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_blk: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_soa: ?hal.KernelDesc = null,
     qwen4_moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     qwen4_moe_group_small_m: ?hal.KernelDesc = null,
 
@@ -886,8 +888,10 @@ pub const Ds41Kernels = struct {
             out.v6_decode_i8_nosoa = device.getKernel(v6_mod, "hix2_v6_decode_to_i8_nosoa") catch null;
             out.v6_pf_dot4_64x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64") catch null;
             out.v6_pf_dot4_64x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_blk") catch null;
+            out.v6_pf_dot4_64x128x64_plain8 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_plain8") catch null;
             out.v6_pf_dot4_32x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64") catch null;
             out.v6_pf_dot4_32x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_blk") catch null;
+            out.v6_pf_dot4_32x128x64_soa = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null;
             out.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
             out.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
         } else {
@@ -2688,7 +2692,11 @@ pub const Runner = struct {
                     (rk.w4a4_aq_va != 0 and rk.w4a4_wq_va != 0) and
                     (rk.k.w4a4_pack_act != null and rk.k.w4a4_pack_w_i8 != null and rk.k.w4a4_gemm_64x128 != null);
                 if (is_plain8_bm64) {
-                    try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
+                    const plain8_k = if ((k_cols & 63) == 0 and rk.k.v6_pf_dot4_64x128x64_plain8 != null)
+                        rk.k.v6_pf_dot4_64x128x64_plain8.?
+                    else
+                        rk.k.v6_gemm_a8_bm64_bn128_plain8.?;
+                    try self.sub(rk, plain8_k, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;
@@ -3300,12 +3308,13 @@ pub const Runner = struct {
                     const can_bn128 = (m_tokens >= 256 and
                         eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
                         (inter_loc & 127) == 0 and (h & 127) == 0 and
-                        (rk.k.v6_gemm_a8_bm32_bn128_soa != null or rk.k.v6_gemm_a8_bm64_bn128_soa != null));
-                    const sel_bm = if (can_bn128) arch_spec.selectPfDot4Bm(rk.arch_spec_v, m_tokens, inter_loc, rk.live_cus) else 0;
-                    const use_bm64_bn128 = can_bn128 and sel_bm == 64 and rk.k.v6_gemm_a8_bm64_bn128_soa != null;
-                    const use_bm32_bn128 = can_bn128 and !use_bm64_bn128 and rk.k.v6_gemm_a8_bm32_bn128_soa != null;
-                    const use_bn128 = use_bm64_bn128 or use_bm32_bn128;
-                    const tile_bm: u32 = if (use_bm64_bn128) 64 else if (use_bm32_bn128) 32 else if (m_tokens >= 768) 64 else 16;
+                        (rk.k.v6_pf_dot4_32x128x64_soa != null or rk.k.v6_gemm_a8_bm32_bn128_soa != null or rk.k.v6_gemm_a8_bm64_bn128_soa != null));
+                    const use_pf_32x128_soa = can_bn128 and rk.k.v6_pf_dot4_32x128x64_soa != null;
+                    const sel_bm = if (can_bn128 and !use_pf_32x128_soa) arch_spec.selectPfDot4Bm(rk.arch_spec_v, m_tokens, inter_loc, rk.live_cus) else 0;
+                    const use_bm64_bn128 = can_bn128 and !use_pf_32x128_soa and sel_bm == 64 and rk.k.v6_gemm_a8_bm64_bn128_soa != null;
+                    const use_bm32_bn128 = can_bn128 and !use_pf_32x128_soa and !use_bm64_bn128 and rk.k.v6_gemm_a8_bm32_bn128_soa != null;
+                    const use_bn128 = use_pf_32x128_soa or use_bm64_bn128 or use_bm32_bn128;
+                    const tile_bm: u32 = if (use_bm64_bn128) 64 else if (use_pf_32x128_soa or use_bm32_bn128) 32 else if (m_tokens >= 768) 64 else 16;
                     const sa = abi.Hix2MoeSortTilesArgs{
                         .router_ids_va = rids_va,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
@@ -3319,8 +3328,8 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa);
 
                     const max_ctas: u32 = @min(pairs, n_exp_arg) + (pairs + tile_bm - 1) / tile_bm;
-                    const gk = if (use_bm64_bn128) rk.k.v6_gemm_a8_bm64_bn128_soa.? else if (use_bm32_bn128) rk.k.v6_gemm_a8_bm32_bn128_soa.? else if (tile_bm == 64) rk.k.v6_gemm_a8_bm64.? else rk.k.v6_gemm_a8_bm16.?;
-                    const blk: u32 = if (use_bm64_bn128) 256 else if (use_bm32_bn128) 128 else if (tile_bm == 64 or rk.is_rdna3) 128 else 64;
+                    const gk = if (use_pf_32x128_soa) rk.k.v6_pf_dot4_32x128x64_soa.? else if (use_bm64_bn128) rk.k.v6_gemm_a8_bm64_bn128_soa.? else if (use_bm32_bn128) rk.k.v6_gemm_a8_bm32_bn128_soa.? else if (tile_bm == 64) rk.k.v6_gemm_a8_bm64.? else rk.k.v6_gemm_a8_bm16.?;
+                    const blk: u32 = if (use_pf_32x128_soa or use_bm64_bn128) 256 else if (use_bm32_bn128) 128 else if (tile_bm == 64 or rk.is_rdna3) 128 else 64;
 
                     const mm1 = abi.Hix2V5GemmA8Args{
                         .x_i8_va = rk.x_i8_va,

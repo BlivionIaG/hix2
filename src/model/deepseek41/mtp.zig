@@ -4314,6 +4314,7 @@ test "deepseek41 TP=8 EP draftBlockEx captures and replays all 8 AQL graphs (gre
     tp_g.piecewise_mode = .off;
     tp_g.coded_mode = .off;
     tp_g.hier_mode = .off;
+    tp_g.hier_prefill_mode = .auto;
     tp_g.hier_group_size = 0;
     tp_g.handoff_seq = 0;
     tp_g.shard_weights = @splat(1);
