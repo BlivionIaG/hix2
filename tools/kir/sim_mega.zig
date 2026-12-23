@@ -753,13 +753,25 @@ fn injectFaultCopy(allocator: std.mem.Allocator, vm: MegaVm, ref_tape: []const H
         // Skip ops whose src_a/dst cannot support an in-place `scale` of length `op.len`.
         if (op.dst >= vm.slots.len or op.src_a >= vm.slots.len) continue;
         if (op.len > vm.slots[op.dst].len or op.len > vm.slots[op.src_a].len) continue;
-        op.op = @backingInt(MegaOpKind.scale);
-        op.imm_f32 = 1.25;
+        if (kind == .scale and op.imm_f32 == 1.25) {
+            op.imm_f32 = 1.5;
+        } else {
+            op.op = @backingInt(MegaOpKind.scale);
+            op.imm_f32 = 1.25;
+        }
         injected = true;
         break;
     }
     if (!injected) return error.PhaseNotFound;
     return cand;
+}
+
+fn writeJsonF32(out: anytype, v: f32) !void {
+    if (std.math.isFinite(v)) {
+        try out.print("{d:.6}", .{v});
+    } else {
+        try out.writeAll("null");
+    }
 }
 
 pub fn runCli(
@@ -843,20 +855,27 @@ pub fn runCli(
     if (cand_tape_opt) |cand_tape| {
         const cand_vm = if (cand_bundle_opt) |cb| cb.vm else bundle.vm;
         const br = try bisectByPhaseWithVms(allocator, bundle.vm, cand_vm, bundle.tape, cand_tape, tol);
+        if (inject_fault_phase != null and br.matched) {
+            try err_w.print("sim-mega: fault phase {d} produced no observable divergence at tol={e}\n", .{ inject_fault_phase.?, tol });
+            return 2;
+        }
         if (json_mode) {
             try out.print("{{\"matched\":{s}", .{if (br.matched) "true" else "false"});
             if (br.first_diverging_phase) |p| {
-                try out.print(",\"first_diverging_phase\":{d},\"op\":\"{s}\",\"dst_slot\":{d},\"first_bad_elem\":{d},\"ref_val\":{d:.6},\"cand_val\":{d:.6},\"max_abs_diff\":{d:.6},\"max_rel_diff\":{d:.6},\"non_finite\":{s}", .{
+                try out.print(",\"first_diverging_phase\":{d},\"op\":\"{s}\",\"dst_slot\":{d},\"first_bad_elem\":{d},\"ref_val\":", .{
                     p,
                     if (br.op) |ok| ok.name() else "unknown",
                     br.dst_slot orelse 0,
                     br.first_bad_elem orelse 0,
-                    br.ref_val,
-                    br.cand_val,
-                    br.max_abs_diff,
-                    br.max_rel_diff,
-                    if (br.non_finite) "true" else "false",
                 });
+                try writeJsonF32(out, br.ref_val);
+                try out.writeAll(",\"cand_val\":");
+                try writeJsonF32(out, br.cand_val);
+                try out.writeAll(",\"max_abs_diff\":");
+                try writeJsonF32(out, br.max_abs_diff);
+                try out.writeAll(",\"max_rel_diff\":");
+                try writeJsonF32(out, br.max_rel_diff);
+                try out.print(",\"non_finite\":{s}", .{if (br.non_finite) "true" else "false"});
             }
             try out.writeAll("}\n");
         } else if (br.matched) {
@@ -890,9 +909,11 @@ pub fn runCli(
         for (trace.items, 0..) |t, i| {
             if (i > 0) try out.writeByte(',');
             try out.print(
-                "{{\"phase\":{d},\"op\":\"{s}\",\"dst\":{d},\"len\":{d},\"checksum\":\"0x{x:0>16}\",\"max_abs\":{d:.6},\"non_finite\":{d}}}",
-                .{ t.phase, t.op.name(), t.dst, t.len, t.checksum, t.max_abs, t.non_finite },
+                "{{\"phase\":{d},\"op\":\"{s}\",\"dst\":{d},\"len\":{d},\"checksum\":\"0x{x:0>16}\",\"max_abs\":",
+                .{ t.phase, t.op.name(), t.dst, t.len, t.checksum },
             );
+            try writeJsonF32(out, t.max_abs);
+            try out.print(",\"non_finite\":{d}}}", .{t.non_finite});
         }
         try out.writeAll("]}\n");
     } else {
@@ -1134,4 +1155,45 @@ test "sim-mega honors candidate initial slots and rejects missing fault phase" {
     try std.testing.expectEqual(@as(?u32, 0), r4.first_diverging_phase);
     try std.testing.expectEqual(@as(?MegaOpKind, null), r4.op);
     try std.testing.expectEqual(@as(?u16, 2), r4.dst_slot);
+}
+
+test "sim-mega mutates scale(1.25) observably and encodes non-finite JSON floats as null" {
+    const allocator = std.testing.allocator;
+    const scale_json =
+        \\{
+        \\  "slots": [[2.0, -4.0], 2],
+        \\  "ops": [
+        \\    {"op": "scale", "dst": 1, "src_a": 0, "len": 2, "phase": 0, "imm_f32": 1.25},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    var sb = try loadJsonTape(allocator, scale_json);
+    defer sb.deinit(allocator);
+    const bad = try injectFaultCopy(allocator, sb.vm, sb.tape, 0);
+    defer allocator.free(bad);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), bad[0].imm_f32, 1e-6);
+    const sr = try bisectByPhase(allocator, sb.vm, sb.tape, bad, 1e-4);
+    try std.testing.expect(!sr.matched);
+    try std.testing.expectEqual(@as(?u32, 0), sr.first_diverging_phase);
+
+    var aw = std.Io.Writer.Allocating.init(allocator);
+    defer aw.deinit();
+    try aw.writer.writeAll("{\"fin\":");
+    try writeJsonF32(&aw.writer, 1.5);
+    try aw.writer.writeAll(",\"pinf\":");
+    try writeJsonF32(&aw.writer, std.math.inf(f32));
+    try aw.writer.writeAll(",\"ninf\":");
+    try writeJsonF32(&aw.writer, -std.math.inf(f32));
+    try aw.writer.writeAll(",\"nan\":");
+    try writeJsonF32(&aw.writer, std.math.nan(f32));
+    try aw.writer.writeAll("}");
+    const json_bytes = try aw.toOwnedSlice();
+    defer allocator.free(json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("pinf").? == .null);
+    try std.testing.expect(parsed.value.object.get("ninf").? == .null);
+    try std.testing.expect(parsed.value.object.get("nan").? == .null);
 }
