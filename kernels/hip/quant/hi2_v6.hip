@@ -4307,17 +4307,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
     const int tiles_per_blk = has_bs ? static_cast<int>(desc->blk_k / HIX2_HI2V6_TILE_W) : 0;
     const uint32_t n_bk_u = has_bs ? hix2_readfirst_u32(n_kt_u / static_cast<uint32_t>(tiles_per_blk)) : 0u;
-    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
     auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
         if constexpr (IS_GROUPED) {
-            return (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+            return hix2_readfirst_u32((((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu);
         } else {
             return m_base + m;
         }
     };
-    const uint32_t xr0_u = hix2_readfirst_u32(get_xrow(0u));
-    const int64_t xr0_i = static_cast<int64_t>(xr0_u);
-    G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va) + static_cast<uint64_t>(xr0_u) * k_cols;
+    G_CPTR(int8_t) x_i8_root = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
 
     V6MultiDotAcc acc = {
         make_float4(0.0f, 0.0f, 0.0f, 0.0f),
@@ -4382,7 +4380,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
         const float bs2 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 & 0xFFFFu)) : 1.0f;
         const float bs3 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 >> 16)) : 1.0f;
 
-        const int64_t x0_off = static_cast<int64_t>(kt_v) * 16;
+        const uint32_t x0_off = kt_v * 16u;
         if constexpr (IS_GROUPED) {
             if (!is_cid9) {
                 auto load_grouped_half = [&](size_t r_start,
@@ -4416,8 +4414,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                 uint32_t p00, p01, p02, p03, p10, p11, p12, p13;
                 load_grouped_half(0u, p00, p01, p02, p03, p10, p11, p12, p13);
                 auto do_tok_lo2 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
-                    const int64_t rel = (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
-                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
+                    G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
+                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
                     int32_t d0 = hix2_v6_sdot4(p00, xv.x, 0);
                     d0 = hix2_v6_sdot4(p01, xv.y, d0);
                     d0 = hix2_v6_sdot4(p02, xv.z, d0);
@@ -4438,8 +4436,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                 uint32_t p20, p21, p22, p23, p30, p31, p32, p33;
                 load_grouped_half(8u, p20, p21, p22, p23, p30, p31, p32, p33);
                 auto do_tok_hi2 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
-                    const int64_t rel = (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
-                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
+                    G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
+                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
                     int32_t d2 = hix2_v6_sdot4(p20, xv.x, 0);
                     d2 = hix2_v6_sdot4(p21, xv.y, d2);
                     d2 = hix2_v6_sdot4(p22, xv.z, d2);
@@ -4540,8 +4538,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
             }
         }
         auto do_tok_all4 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
-            const int64_t rel = (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
-            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
+            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
+            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
             int32_t d0 = hix2_v6_sdot4(q00, xv.x, 0);
             d0 = hix2_v6_sdot4(q01, xv.y, d0);
             d0 = hix2_v6_sdot4(q02, xv.z, d0);
@@ -4607,16 +4605,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
     const int tiles_per_blk = has_bs ? static_cast<int>(desc->blk_k / HIX2_HI2V6_TILE_W) : 0;
     const int n_blk_k = has_bs ? (n_kt / tiles_per_blk) : 0;
-    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
     auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
         if constexpr (IS_GROUPED) {
-            return (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+            return hix2_readfirst_u32((((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu);
         } else {
             return m_base + m;
         }
     };
-    const uint32_t xr0_u = get_xrow(0u);
-    G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va) + static_cast<uint64_t>(xr0_u) * k_cols;
+    G_CPTR(int8_t) x_i8_root = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
 
     V6MultiDotAcc acc = {
         make_float4(0.0f, 0.0f, 0.0f, 0.0f),
@@ -4639,11 +4636,10 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
                     const int b = hix2_v6_div_blk(kt, tiles_per_blk);
                     bs_val = hix2_h_bits2f(blk_scale[(static_cast<size_t>(rt) * 16 + q * 4 + r_sub) * n_blk_k + b]);
                 }
-                const int64_t x0_off = static_cast<int64_t>(kt) * 16;
-                const int64_t xr0_i = static_cast<int64_t>(xr0_u);
+                const uint32_t x0_off = static_cast<uint32_t>(kt) * 16u;
                 auto do_tok = [&](uint32_t xrow, float4& acc_m) __attribute__((always_inline)) {
-                    const int64_t rel = (static_cast<int64_t>(xrow) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
-                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
+                    G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(xrow) * k_cols;
+                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
                     int32_t d = hix2_v6_sdot4(q0, xv.x, 0);
                     d = hix2_v6_sdot4(q1, xv.y, d);
                     d = hix2_v6_sdot4(q2, xv.z, d);
