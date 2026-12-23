@@ -4757,15 +4757,20 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expect(r1_tp4_vis.offload.moe_offload_vram_mb >= 512);
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_vis.sizing.max_seq_len);
 
-    // 3. 8 GiB GPUs (gfx1011 V520 TP=2) --no-vision: auto-enables host_embed for larger MoE VRAM pool + 262K.
+    // 3. 8 GiB GPUs (gfx1011 V520 TP=2) --no-vision: auto-enables host_embed for larger MoE VRAM pool + 262K at seqs=4.
     var pack_tp2 = pack;
     pack_tp2.dense_i8_bytes = 385 * mib;
-    const r1_tp2 = resolveInkling2PlacementPlan(pack_tp2, mc, 2, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, true, null, null, 0);
+    const r1_tp2 = resolveInkling2PlacementPlan(pack_tp2, mc, 2, 8176 * mib, 0.90, .int8_per32, .auto, 4, 262_144, true, null, null, 0);
     try std.testing.expect(r1_tp2.offload.can_fit);
     try std.testing.expect(r1_tp2.host_embed);
     try std.testing.expectEqual(@as(usize, 1), r1_tp2.dspark_max_reqs);
     try std.testing.expect(r1_tp2.offload.moe_offload_vram_mb >= 512);
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp2.sizing.max_seq_len);
+
+    //    3b. TP=2 at seqs=8 with auto seq_len still fits cleanly via bounded context + MoE offload.
+    const r1_tp2_b8 = resolveInkling2PlacementPlan(pack_tp2, mc, 2, 8176 * mib, 0.90, .int8_per32, .auto, 8, null, true, null, null, 0);
+    try std.testing.expect(r1_tp2_b8.offload.can_fit);
+    try std.testing.expect(r1_tp2_b8.host_embed);
 
     // 4. Explicit --no-host-embed is honored.
     const forced_dev = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 1, 262_144, true, false, null, 0);
