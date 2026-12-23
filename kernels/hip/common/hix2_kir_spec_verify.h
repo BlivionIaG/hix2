@@ -255,8 +255,15 @@ struct Hix2SpecVerifySmem {
     uint32_t s_fallback;
     uint32_t s_n_rej;
     uint32_t s_p_valid;
-    uint32_t s_accept_any;
     uint32_t s_sub_q;
+    uint32_t s_phase;
+    uint32_t s_dist_is_target;
+    uint32_t s_dist_use_sparse;
+    float s_dist_gmax;
+    float s_dist_thr;
+    float s_dist_totk;
+    float s_dist_lo;
+    float s_dist_hi;
     float s_p_max;
     float s_p_thr;
     float s_p_invz;
@@ -330,13 +337,13 @@ __device__ __forceinline__ float spec_eval_hot_q(
     return 0.0f;
 }
 
-// Writes target (is_target=true) or dense draft (is_target=false) params into LDS.
-// Keeping parameters out of long-lived SGPRs prevents spills on gfx1011/1030/1100.
+// Single-site dense distribution builder driven by sm.s_dist_is_target.
+// Intermediates live in LDS so SGPR count stays well below 96 with 0v/0s spills.
 __device__ __forceinline__ void spec_build_dense_dist_lds(
     const Hix2SpecVerifyDesc& args,
-    bool is_target,
     uint32_t tid,
     Hix2SpecVerifySmem& sm) {
+    const bool is_target = (sm.s_dist_is_target != 0u);
     const uint64_t row_va = is_target ? sm.s_p_row_va : sm.s_q_row_va;
     const uint32_t vocab_size = is_target ? args.vocab_size : spec_args_draft_v(args);
     const bool is_f16 = is_target
@@ -372,18 +379,24 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
     }
     block_argmax<kSpecBlockThreads>(bv, bi, tid, sm.g.s_wval, sm.g.s_widx);
     const float g_min = -block_max_f32<kSpecBlockThreads>(-mv, tid, sm.g.s_wval);
-    const float g_max = bv;
-    const uint32_t argmax_i = (bi == 0xFFFFFFFFu) ? 0u : bi;
+    if (tid == 0u) {
+        sm.s_dist_gmax = bv;
+        sm.s_dist_thr = g_min - 1.0f;
+        if (is_target) sm.s_argmax = (bi == 0xFFFFFFFFu) ? 0u : bi;
+    }
+    __syncthreads();
 
-    float thr = g_min - 1.0f;
-    const uint32_t top_k = args.top_k;
-    if (top_k > 0u && top_k < vocab_size) {
-        uint32_t prefix = 0u;
-        uint32_t rem_k = top_k;
+    if (args.top_k > 0u && args.top_k < vocab_size) {
+        if (tid == 0u) {
+            sm.s_prefix = 0u;
+            sm.s_rem_k = args.top_k;
+        }
+        __syncthreads();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const uint32_t shift = static_cast<uint32_t>((3 - pass) * 8);
             const uint32_t mask = (pass == 0) ? 0u : (~0u << static_cast<uint32_t>((4 - pass) * 8));
+            const uint32_t prefix = sm.s_prefix;
             sm.s_bin.u[tid] = 0u;
             __syncthreads();
             for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
@@ -395,6 +408,7 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
             }
             __syncthreads();
             if (tid == 0u) {
+                uint32_t rem_k = sm.s_rem_k;
                 uint32_t acc = 0u;
                 uint32_t chosen = 0u;
                 for (int b = 255; b >= 0; --b) {
@@ -406,35 +420,42 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
                     }
                     acc += c;
                 }
-                prefix |= (chosen << shift);
-                sm.s_prefix = prefix;
+                sm.s_prefix = prefix | (chosen << shift);
                 sm.s_rem_k = rem_k;
             }
             __syncthreads();
-            prefix = sm.s_prefix;
-            rem_k = sm.s_rem_k;
         }
-        thr = spec_ordered_u32_to_float(prefix);
+        if (tid == 0u) {
+            sm.s_dist_thr = spec_ordered_u32_to_float(sm.s_prefix);
+        }
+        __syncthreads();
     }
 
-    float tot_k = 0.0f;
-    for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-        const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
-        if (v >= thr) {
-            tot_k += hw_exp2_f32((v - g_max) * inv_t_log2e);
+    {
+        const float thr = sm.s_dist_thr;
+        const float g_max = sm.s_dist_gmax;
+        float tot_k = 0.0f;
+        for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
+            const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
+            if (v >= thr) {
+                tot_k += hw_exp2_f32((v - g_max) * inv_t_log2e);
+            }
         }
+        tot_k = block_sum_f32<kSpecBlockThreads>(tot_k, tid, sm.g.s_wval);
+        if (tid == 0u) {
+            sm.s_dist_totk = tot_k;
+            sm.s_dist_lo = thr;
+            sm.s_dist_hi = g_max;
+        }
+        __syncthreads();
     }
-    tot_k = block_sum_f32<kSpecBlockThreads>(tot_k, tid, sm.g.s_wval);
 
-    float final_thr = thr;
-    float final_tot = tot_k;
-    const float top_p = args.top_p;
-    if (tot_k > 0.0f && top_p > 0.0f && top_p < 1.0f) {
-        float lo = thr;
-        float hi = g_max;
-        const float target_sum = top_p * tot_k;
+    if (sm.s_dist_totk > 0.0f && args.top_p > 0.0f && args.top_p < 1.0f) {
+        const float target_sum = args.top_p * sm.s_dist_totk;
+        const float thr = sm.s_dist_thr;
+        const float g_max = sm.s_dist_gmax;
         for (int it = 0; it < 24; ++it) {
-            const float mid = 0.5f * (lo + hi);
+            const float mid = 0.5f * (sm.s_dist_lo + sm.s_dist_hi);
             float partial = 0.0f;
             for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
                 const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
@@ -443,9 +464,12 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
                 }
             }
             const float psum = block_sum_f32<kSpecBlockThreads>(partial, tid, sm.g.s_wval);
-            if (psum >= target_sum) lo = mid; else hi = mid;
+            if (tid == 0u) {
+                if (psum >= target_sum) sm.s_dist_lo = mid; else sm.s_dist_hi = mid;
+            }
+            __syncthreads();
         }
-        final_thr = lo;
+        const float final_thr = sm.s_dist_lo;
         float ft = 0.0f;
         for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
             const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
@@ -453,20 +477,25 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
                 ft += hw_exp2_f32((v - g_max) * inv_t_log2e);
             }
         }
-        final_tot = block_sum_f32<kSpecBlockThreads>(ft, tid, sm.g.s_wval);
+        ft = block_sum_f32<kSpecBlockThreads>(ft, tid, sm.g.s_wval);
+        if (tid == 0u) {
+            sm.s_dist_thr = final_thr;
+            sm.s_dist_totk = ft;
+        }
+        __syncthreads();
     }
 
     if (tid == 0u) {
+        const float final_tot = sm.s_dist_totk;
         const bool ok = (final_tot > 0.0f);
         if (is_target) {
-            sm.s_p_max = g_max;
-            sm.s_p_thr = ok ? final_thr : g_max;
+            sm.s_p_max = sm.s_dist_gmax;
+            sm.s_p_thr = ok ? sm.s_dist_thr : sm.s_dist_gmax;
             sm.s_p_invz = ok ? (1.0f / final_tot) : 0.0f;
-            sm.s_argmax = argmax_i;
             sm.s_p_valid = ok ? 1u : 0u;
         } else {
-            sm.s_q_max = g_max;
-            sm.s_q_thr = ok ? final_thr : g_max;
+            sm.s_q_max = sm.s_dist_gmax;
+            sm.s_q_thr = ok ? sm.s_dist_thr : sm.s_dist_gmax;
             sm.s_q_invz = ok ? (1.0f / final_tot) : 0.0f;
         }
     }
@@ -780,6 +809,7 @@ __device__ __forceinline__ void spec_verify_stochastic_impl(
         sm.g.s_cur = 0u;
         sm.g.s_n_acc = 0u;
         sm.s_fallback = 0u;
+        sm.s_phase = invalid ? 3u : 0u;
         sm.g.s_accept = invalid ? 0xFFFFFFFFu : 0u;
     }
     __syncthreads();
@@ -795,172 +825,169 @@ __device__ __forceinline__ void spec_verify_stochastic_impl(
         return;
     }
 
-    for (;;) {
-        if (tid == 0u) {
-            const bool t_is_f16 = (args.flags & HIX2_SPEC_FLAG_TARGET_IS_F16) != 0u;
-            sm.s_p_row_va = args.target_logits_va +
-                static_cast<uint64_t>(sm.g.s_cur) * static_cast<uint64_t>(args.vocab_size) * (t_is_f16 ? 2ull : 4ull);
-            sm.s_n_rej = 0u;
-            sm.s_accept_any = 0u;
-        }
-        __syncthreads();
-
-        spec_build_dense_dist_lds(args, true, tid, sm);
-
-        if (sm.s_p_valid == 0u) {
+    // Flat 3-phase state machine (0=build_p, 1=check_child, 2=sample, 3=done):
+    // exactly one inlined site each for dense_dist, sparse_q, and sample_streaming.
+    while (sm.s_phase < 3u) {
+        const uint32_t phase = sm.s_phase;
+        if (phase < 2u) {
             if (tid == 0u) {
-                sm.g.s_out_tok = sm.s_argmax;
-                sm.s_fallback = HIX2_SPEC_DEC_FALLBACK_ARGMAX;
-            }
-            __syncthreads();
-            break;
-        }
-
-        if (tid == 0u) {
-            const bool tree_mode = spec_args_tree_mode(args);
-            const uint32_t m_tokens = tree_mode ? spec_mask_m_tokens(args.block_mask_va, args.active_k) : (args.active_k + 1u);
-            const uint32_t cur = sm.g.s_cur;
-            uint32_t child = 0xFFFFFFFFu;
-            if (sm.g.s_n_acc < args.active_k) {
-                child = tree_mode
-                    ? spec_tree_next_child(args.block_mask_va, cur, cur + 1u, m_tokens)
-                    : ((cur + 1u < m_tokens) ? (cur + 1u) : 0xFFFFFFFFu);
-            }
-            sm.s_child = child;
-            if (child == 0xFFFFFFFFu) {
-                const uint32_t tag = tree_mode ? 0x54524545u : 0x4C494E45u;
-                sm.s_u_samp = spec_philox_u01(args.seed, cur, 1u, tag);
-                sm.s_sub_q = 0u;
-            }
-        }
-        __syncthreads();
-
-        // Verify direct child(ren) of sm.g.s_cur (skipped when s_child == 0xFFFFFFFFu for bonus draw).
-        while (sm.s_child != 0xFFFFFFFFu) {
-            if (tid == 0u) {
-                const bool q_is_f16 = (args.flags & HIX2_SPEC_FLAG_DRAFT_IS_F16) != 0u;
-                const bool q_is_sparse = (args.flags & HIX2_SPEC_FLAG_DRAFT_SPARSE) != 0u;
-                const uint32_t draft_v = spec_args_draft_v(args);
-                const uint32_t d_row = sm.s_child - 1u;
-                sm.s_d_row = d_row;
-                sm.s_dt = reinterpret_cast<G_CPTR(uint32_t)>(args.draft_tokens_va)[d_row];
-                sm.s_q_row_va = args.draft_logits_va +
-                    static_cast<uint64_t>(d_row) * static_cast<uint64_t>(draft_v) * (q_is_f16 ? 2ull : 4ull);
-                sm.s_q_cand_va = q_is_sparse
-                    ? (args.draft_cand_ids_va + static_cast<uint64_t>(d_row) * static_cast<uint64_t>(draft_v) * 4ull)
-                    : args.draft_cand_ids_va;
+                if (phase == 0u) {
+                    const bool t_is_f16 = (args.flags & HIX2_SPEC_FLAG_TARGET_IS_F16) != 0u;
+                    sm.s_p_row_va = args.target_logits_va +
+                        static_cast<uint64_t>(sm.g.s_cur) * static_cast<uint64_t>(args.vocab_size) * (t_is_f16 ? 2ull : 4ull);
+                    sm.s_n_rej = 0u;
+                    sm.s_dist_is_target = 1u;
+                    sm.s_dist_use_sparse = 0u;
+                } else {
+                    const bool q_is_f16 = (args.flags & HIX2_SPEC_FLAG_DRAFT_IS_F16) != 0u;
+                    const bool q_is_sparse = (args.flags & HIX2_SPEC_FLAG_DRAFT_SPARSE) != 0u;
+                    const bool q_is_hot = !q_is_sparse && (args.flags & HIX2_SPEC_FLAG_DRAFT_HOT_IDS) != 0u;
+                    const uint32_t draft_v = spec_args_draft_v(args);
+                    const uint32_t d_row = sm.s_child - 1u;
+                    sm.s_d_row = d_row;
+                    sm.s_dt = reinterpret_cast<G_CPTR(uint32_t)>(args.draft_tokens_va)[d_row];
+                    sm.s_q_row_va = args.draft_logits_va +
+                        static_cast<uint64_t>(d_row) * static_cast<uint64_t>(draft_v) * (q_is_f16 ? 2ull : 4ull);
+                    sm.s_q_cand_va = q_is_sparse
+                        ? (args.draft_cand_ids_va + static_cast<uint64_t>(d_row) * static_cast<uint64_t>(draft_v) * 4ull)
+                        : args.draft_cand_ids_va;
+                    sm.s_dist_is_target = 0u;
+                    sm.s_dist_use_sparse = (q_is_sparse || (q_is_hot && draft_v <= HIX2_SPEC_MAX_SPARSE_CAND)) ? 1u : 0u;
+                }
             }
             __syncthreads();
 
-            const bool q_is_sparse = (args.flags & HIX2_SPEC_FLAG_DRAFT_SPARSE) != 0u;
-            const bool q_is_hot = !q_is_sparse && (args.flags & HIX2_SPEC_FLAG_DRAFT_HOT_IDS) != 0u;
-            const bool q_sparse_lds = q_is_sparse || (q_is_hot && spec_args_draft_v(args) <= HIX2_SPEC_MAX_SPARSE_CAND);
-            if (q_sparse_lds) {
+            if (sm.s_dist_use_sparse != 0u) {
                 spec_build_sparse_q_lds(args, tid, sm);
             } else {
-                spec_build_dense_dist_lds(args, false, tid, sm);
+                spec_build_dense_dist_lds(args, tid, sm);
             }
 
             if (tid == 0u) {
-                const bool t_is_f16 = (args.flags & HIX2_SPEC_FLAG_TARGET_IS_F16) != 0u;
-                const bool q_is_f16 = (args.flags & HIX2_SPEC_FLAG_DRAFT_IS_F16) != 0u;
                 const bool tree_mode = spec_args_tree_mode(args);
-                const uint32_t draft_v = spec_args_draft_v(args);
-                const uint32_t mask_tok = spec_args_mask_tok(args);
-                const float inv_t = 1.0f / args.temperature;
-                const uint32_t dt = sm.s_dt;
-
-                float pv = spec_eval_dense_prob(
-                    sm.s_p_row_va, dt, args.vocab_size, t_is_f16, args.softcap, inv_t,
-                    HIX2_SPEC_MASK_TOKEN_NONE, sm.s_p_max, sm.s_p_thr, sm.s_p_invz);
-                if (tree_mode && pv > 0.0f) {
-                    const uint64_t q_row_bytes = static_cast<uint64_t>(draft_v) * (q_is_f16 ? 2ull : 4ull);
-                    for (uint32_t r = 0u; r < sm.s_n_rej; ++r) {
-                        if (q_sparse_lds) {
-                            for (uint32_t j = 0u; j < draft_v; ++j) {
-                                if (sm.s_rej_sp_id[r][j] == dt) pv = fmaxf(0.0f, pv - sm.s_rej_sp_q[r][j]);
-                            }
+                const uint32_t tag = tree_mode ? 0x54524545u : 0x4C494E45u;
+                if (phase == 0u) {
+                    if (sm.s_p_valid == 0u) {
+                        sm.g.s_out_tok = sm.s_argmax;
+                        sm.s_fallback = HIX2_SPEC_DEC_FALLBACK_ARGMAX;
+                        sm.s_phase = 3u;
+                    } else {
+                        const uint32_t m_tokens = tree_mode
+                            ? spec_mask_m_tokens(args.block_mask_va, args.active_k)
+                            : (args.active_k + 1u);
+                        const uint32_t cur = sm.g.s_cur;
+                        uint32_t child = 0xFFFFFFFFu;
+                        if (sm.g.s_n_acc < args.active_k) {
+                            child = tree_mode
+                                ? spec_tree_next_child(args.block_mask_va, cur, cur + 1u, m_tokens)
+                                : ((cur + 1u < m_tokens) ? (cur + 1u) : 0xFFFFFFFFu);
+                        }
+                        if (child == 0xFFFFFFFFu) {
+                            sm.s_u_samp = spec_philox_u01(args.seed, cur, 1u, tag);
+                            sm.s_sub_q = 0u;
+                            sm.s_phase = 2u;
                         } else {
-                            const uint64_t rs_va = args.draft_logits_va +
-                                static_cast<uint64_t>(sm.s_rej_row[r]) * q_row_bytes;
-                            const float rq = q_is_hot
-                                ? spec_eval_hot_q(args.draft_cand_ids_va, rs_va, dt, draft_v, q_is_f16,
-                                                  args.softcap, inv_t, mask_tok,
-                                                  sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r])
-                                : spec_eval_dense_prob(rs_va, dt, draft_v, q_is_f16, args.softcap, inv_t,
-                                                       mask_tok, sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r]);
-                            pv = fmaxf(0.0f, pv - rq);
+                            sm.s_child = child;
+                            sm.s_phase = 1u;
                         }
                     }
-                }
-                const float qv = q_sparse_lds
-                    ? spec_eval_sparse_q_lds(dt, draft_v, sm)
-                    : (q_is_hot
-                        ? spec_eval_hot_q(sm.s_q_cand_va, sm.s_q_row_va, dt, draft_v,
-                                          q_is_f16, args.softcap, inv_t, mask_tok,
-                                          sm.s_q_max, sm.s_q_thr, sm.s_q_invz)
-                        : spec_eval_dense_prob(sm.s_q_row_va, dt, draft_v, q_is_f16, args.softcap,
-                                               inv_t, mask_tok, sm.s_q_max, sm.s_q_thr, sm.s_q_invz));
-                const uint32_t tag = tree_mode ? 0x54524545u : 0x4C494E45u;
-                const uint32_t rng_row = tree_mode ? sm.s_child : sm.g.s_cur;
-                const float u_acc = spec_philox_u01(args.seed, rng_row, 0u, tag);
-                if (qv > 0.0f && u_acc * qv < pv) {
-                    sm.g.s_cur = sm.s_child;
-                    sm.g.s_n_acc += 1u;
-                    sm.s_accept_any = 1u;
-                    sm.g.s_accept = 1u;
                 } else {
-                    const uint32_t m_tokens = tree_mode
-                        ? spec_mask_m_tokens(args.block_mask_va, args.active_k)
-                        : (args.active_k + 1u);
-                    const uint32_t nc = tree_mode
-                        ? spec_tree_next_child(args.block_mask_va, sm.g.s_cur, sm.s_child + 1u, m_tokens)
-                        : 0xFFFFFFFFu;
-                    sm.g.s_accept = 0u;
-                    if (nc == 0xFFFFFFFFu) {
-                        sm.s_u_samp = spec_philox_u01(args.seed, rng_row, 1u, tag);
-                        sm.s_sub_q = 1u;
-                        sm.s_child = 0xFFFFFFFFu;
-                    } else {
-                        if (sm.s_n_rej < kSpecMaxRejSiblings) {
-                            const uint32_t slot = sm.s_n_rej;
-                            sm.s_rej_row[slot] = sm.s_d_row;
-                            sm.s_rej_max[slot] = sm.s_q_max;
-                            sm.s_rej_thr[slot] = sm.s_q_thr;
-                            sm.s_rej_invz[slot] = sm.s_q_invz;
+                    const bool t_is_f16 = (args.flags & HIX2_SPEC_FLAG_TARGET_IS_F16) != 0u;
+                    const bool q_is_f16 = (args.flags & HIX2_SPEC_FLAG_DRAFT_IS_F16) != 0u;
+                    const bool q_is_sparse = (args.flags & HIX2_SPEC_FLAG_DRAFT_SPARSE) != 0u;
+                    const bool q_is_hot = !q_is_sparse && (args.flags & HIX2_SPEC_FLAG_DRAFT_HOT_IDS) != 0u;
+                    const bool q_sparse_lds = (sm.s_dist_use_sparse != 0u);
+                    const uint32_t draft_v = spec_args_draft_v(args);
+                    const uint32_t mask_tok = spec_args_mask_tok(args);
+                    const float inv_t = 1.0f / args.temperature;
+                    const uint32_t dt = sm.s_dt;
+
+                    float pv = spec_eval_dense_prob(
+                        sm.s_p_row_va, dt, args.vocab_size, t_is_f16, args.softcap, inv_t,
+                        HIX2_SPEC_MASK_TOKEN_NONE, sm.s_p_max, sm.s_p_thr, sm.s_p_invz);
+                    if (tree_mode && pv > 0.0f) {
+                        const uint64_t q_row_bytes = static_cast<uint64_t>(draft_v) * (q_is_f16 ? 2ull : 4ull);
+                        for (uint32_t r = 0u; r < sm.s_n_rej; ++r) {
                             if (q_sparse_lds) {
                                 for (uint32_t j = 0u; j < draft_v; ++j) {
-                                    sm.s_rej_sp_id[slot][j] = sm.s_sparse_id[j];
-                                    sm.s_rej_sp_q[slot][j] = sm.s_sparse_q[j];
+                                    if (sm.s_rej_sp_id[r][j] == dt) pv = fmaxf(0.0f, pv - sm.s_rej_sp_q[r][j]);
                                 }
+                            } else {
+                                const uint64_t rs_va = args.draft_logits_va +
+                                    static_cast<uint64_t>(sm.s_rej_row[r]) * q_row_bytes;
+                                const float rq = q_is_hot
+                                    ? spec_eval_hot_q(args.draft_cand_ids_va, rs_va, dt, draft_v, q_is_f16,
+                                                      args.softcap, inv_t, mask_tok,
+                                                      sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r])
+                                    : spec_eval_dense_prob(rs_va, dt, draft_v, q_is_f16, args.softcap, inv_t,
+                                                           mask_tok, sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r]);
+                                pv = fmaxf(0.0f, pv - rq);
                             }
-                            sm.s_n_rej = slot + 1u;
                         }
-                        sm.s_sub_q = 0u;
-                        sm.s_child = nc;
+                    }
+                    const float qv = q_sparse_lds
+                        ? spec_eval_sparse_q_lds(dt, draft_v, sm)
+                        : (q_is_hot
+                            ? spec_eval_hot_q(sm.s_q_cand_va, sm.s_q_row_va, dt, draft_v,
+                                              q_is_f16, args.softcap, inv_t, mask_tok,
+                                              sm.s_q_max, sm.s_q_thr, sm.s_q_invz)
+                            : spec_eval_dense_prob(sm.s_q_row_va, dt, draft_v, q_is_f16, args.softcap,
+                                                   inv_t, mask_tok, sm.s_q_max, sm.s_q_thr, sm.s_q_invz));
+                    const uint32_t rng_row = tree_mode ? sm.s_child : sm.g.s_cur;
+                    const float u_acc = spec_philox_u01(args.seed, rng_row, 0u, tag);
+                    if (qv > 0.0f && u_acc * qv < pv) {
+                        sm.g.s_cur = sm.s_child;
+                        sm.g.s_n_acc += 1u;
+                        sm.s_phase = 0u;
+                    } else {
+                        const uint32_t m_tokens = tree_mode
+                            ? spec_mask_m_tokens(args.block_mask_va, args.active_k)
+                            : (args.active_k + 1u);
+                        const uint32_t nc = tree_mode
+                            ? spec_tree_next_child(args.block_mask_va, sm.g.s_cur, sm.s_child + 1u, m_tokens)
+                            : 0xFFFFFFFFu;
+                        if (nc == 0xFFFFFFFFu) {
+                            sm.s_u_samp = spec_philox_u01(args.seed, rng_row, 1u, tag);
+                            sm.s_sub_q = 1u;
+                            sm.s_phase = 2u;
+                        } else {
+                            if (sm.s_n_rej < kSpecMaxRejSiblings) {
+                                const uint32_t slot = sm.s_n_rej;
+                                sm.s_rej_row[slot] = sm.s_d_row;
+                                sm.s_rej_max[slot] = sm.s_q_max;
+                                sm.s_rej_thr[slot] = sm.s_q_thr;
+                                sm.s_rej_invz[slot] = sm.s_q_invz;
+                                if (q_sparse_lds) {
+                                    for (uint32_t j = 0u; j < draft_v; ++j) {
+                                        sm.s_rej_sp_id[slot][j] = sm.s_sparse_id[j];
+                                        sm.s_rej_sp_q[slot][j] = sm.s_sparse_q[j];
+                                    }
+                                }
+                                sm.s_n_rej = slot + 1u;
+                            }
+                            sm.s_child = nc;
+                            sm.s_phase = 1u;
+                        }
                     }
                 }
             }
             __syncthreads();
-
-            if (sm.g.s_accept != 0u || sm.s_sub_q != 0u) break;
-        }
-
-        if (sm.s_accept_any == 0u) {
-            // Single streaming sampler site: bonus (s_sub_q==0), or residual then target fallback (s_sub_q==1).
-            bool sampled = false;
-            const uint32_t start_attempt = (sm.s_sub_q != 0u) ? 0u : 1u;
-            for (uint32_t attempt = start_attempt; attempt < 2u && !sampled; ++attempt) {
-                sampled = spec_sample_streaming_lds(args, tid, sm, attempt == 0u);
-            }
-            if (!sampled) {
-                if (tid == 0u) {
+        } else {
+            const bool sub_q = (sm.s_sub_q != 0u);
+            const bool sampled = spec_sample_streaming_lds(args, tid, sm, sub_q);
+            if (tid == 0u) {
+                if (sampled) {
+                    sm.s_phase = 3u;
+                } else if (sub_q) {
+                    sm.s_sub_q = 0u;
+                    sm.s_phase = 2u;
+                } else {
                     sm.g.s_out_tok = sm.s_argmax;
                     sm.s_fallback = HIX2_SPEC_DEC_FALLBACK_ARGMAX;
+                    sm.s_phase = 3u;
                 }
-                __syncthreads();
             }
-            break;
+            __syncthreads();
         }
     }
 
