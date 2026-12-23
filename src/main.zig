@@ -1241,6 +1241,7 @@ test {
     _ = multimodal_decode;
     _ = openai_anthropic;
     _ = io_uring_http;
+    _ = @import("server/grammar_mask.zig");
     _ = @import("server/reasoning.zig");
     _ = @import("model/mistral5/tools.zig");
     _ = continuous_batch;

@@ -2105,6 +2105,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_clamped_swiglu_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/grammar_mask_emit.hip", "grammar_mask_emit", isa_audit_step, &.{
+        .{ .name = "hix2_grammar_mask_f32", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_grammar_mask_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)
     return buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/blit_copy.hip", "blit_copy", isa_audit_step, &.{
         .{ .name = "hix2_blit_copy", .max_vgprs = "32" },
@@ -2169,6 +2174,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
+        .{ .src = "kernels/metal/common/grammar_mask_metal.metal", .stem = "grammar_mask_metal" },
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
@@ -2710,6 +2716,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const grammar_mask_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/server/grammar_mask.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const spec_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/spec/spec.zig"),
@@ -2786,6 +2799,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(engram_prefetch_tests).step);
     test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
     test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
+    test_step.dependOn(&b.addRunArtifact(grammar_mask_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_tests).step);
     test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
