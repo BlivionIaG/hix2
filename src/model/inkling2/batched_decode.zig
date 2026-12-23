@@ -1656,7 +1656,6 @@ fn runBatchedDecodeStepCore(
                         try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, null, sink_mode == .strict_zero_eager);
                     }
                 } else {
-                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
                     try runPagedBatchedMoeWaves(
                         models[0..w],
                         workspaces[0..w],
@@ -1796,7 +1795,6 @@ fn runBatchedDecodeStepCore(
                         try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
                     }
                 } else {
-                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
                     try runPagedBatchedMoeWaves(
                         models[0..w],
                         workspaces[0..w],
