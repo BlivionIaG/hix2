@@ -565,7 +565,8 @@ struct kir_gl {
         const uint64_t stride_elems = (row_stride_elems > 0ull)
             ? row_stride_elems
             : static_cast<uint64_t>(C_ > 0 ? static_cast<uint32_t>(C_) : c_rt);
-        stride_valid = checked_mul_u64(stride_elems, sizeof(T), row_stride_bytes);
+        stride_valid = (stride_elems >= static_cast<uint64_t>(c)) &&
+                       checked_mul_u64(stride_elems, sizeof(T), row_stride_bytes);
     }
 
     __device__ __forceinline__ uint64_t byte_offset(
