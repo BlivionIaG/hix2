@@ -11,6 +11,9 @@ pub const planner = @import("planner.zig");
 pub const emit = @import("emit.zig");
 pub const verify_isa = @import("verify_isa.zig");
 pub const graph_contract = @import("graph_contract.zig");
+pub const lint_sched = @import("lint_sched.zig");
+pub const gen_harness = @import("gen_harness.zig");
+pub const sim_mega = @import("sim_mega.zig");
 
 fn writeJsonStr(w: anytype, s: []const u8) !void {
     try w.writeByte('"');
@@ -43,6 +46,9 @@ fn printUsage(w: anytype) !void {
         \\  verify-isa    Run Tier-1 static AMDGCN CFG / divergent barrier / LDS / P2P happens-before verifier
         \\  verify-graph  Verify structural zero-eager decode & VCN vision AQL graph contracts across HIX2-KIR and serve
         \\  pareto        Solve and rank Pareto-optimal dense_gemm or quant-family schedules for a target RDNA architecture
+        \\  lint-sched    Lint HIP/AMDGCN schedules for loop waitcnt(0), raw literals/primitives, s_setprio balance, LDS stride conflicts, and VOPD ratio
+        \\  gen-harness   Generate standalone HIP harness with Kernel Specification, checked_bind, 10s parity, and 2x L3 cache-flushed microbench
+        \\  sim-mega      Pure-host Zig reference VM stepping Hix2MegaTapeOp tapes to bisect megakernel bugs by phase index
         \\
     );
 }
@@ -703,6 +709,12 @@ pub fn main(init: std.process.Init) !u8 {
         return cmdVerifyGraph(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "pareto")) {
         return cmdPareto(allocator, &arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "lint-sched")) {
+        return lint_sched.runCli(allocator, io, &arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "gen-harness")) {
+        return gen_harness.runCli(allocator, io, &arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "sim-mega")) {
+        return sim_mega.runCli(allocator, io, &arg_it, out, err_w);
     } else {
         try err_w.print("Unknown subcommand: {s}\n", .{sub});
         try printUsage(err_w);
@@ -867,9 +879,13 @@ test "emit matches repo hix2_arch_spec.h, src/gpu/arch_spec.zig, and dense_gemm.
         "hix2_solospec_lora_up_add_f16",
         "hix2_solospec_carry_part_f32",
         "hix2_solospec_carry_final_f32",
+        "hix2_solospec_carry_tp_merge_f32",
     }) |sym| {
         try std.testing.expect(std.mem.indexOf(u8, ss_src, sym) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, ss_src, "active_world = local_only ? 1u : world") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ss_src, "hix2_p2p_abort_ms(timeout_p, reinterpret_cast<G_PTR(uint64_t)>(ps->report_va)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ss_src, "hix2_g_atomic_store_sys_u64(report_p, hix2_p2p_ms_code(3u, rank, seq, 0ull, 2u))") != null);
 }
 
 test "quant-family pareto enumeration and scoring across gfx1030, gfx1100, and gfx1201" {
@@ -1323,4 +1339,10 @@ test "Qwen4 fusion kernels: NT GDN stores and DFlash2 Wave32 VGPR occupancy" {
         const vgpr_occ = planner.calcWave32OccupancyForMcpu(mcpu, 64);
         try std.testing.expect(vgpr_occ.waves_per_simd >= 8);
     }
+}
+
+test {
+    _ = lint_sched;
+    _ = gen_harness;
+    _ = sim_mega;
 }

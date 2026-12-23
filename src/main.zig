@@ -135,12 +135,17 @@ fn probeHsacoRoot(io: std.Io, root_dir: []const u8, backend_kind: hal.BackendKin
     return false;
 }
 
+const EMBEDDED_HSACO_BUNDLE: []const u8 = @embedFile("embedded_hsaco_bundle");
+
 fn resolveHsacoDir(io: std.Io, override: ?[]const u8, backend_kind: hal.BackendKind) []const u8 {
     if (override) |d| return d;
     if (backend_kind == .metal) {
         if (probeHsacoRoot(io, "zig-out/metallib", .metal)) return "zig-out/metallib";
         if (probeHsacoRoot(io, "zig-out/hsaco", .metal)) return "zig-out/hsaco";
         return "zig-out/metallib";
+    }
+    if (backend_kind != .cpu and hal.hsaco_bundle.hasEmbedded()) {
+        return hal.hsaco_bundle.EMBEDDED_SENTINEL;
     }
     if (probeHsacoRoot(io, "zig-out/hsaco", backend_kind)) return "zig-out/hsaco";
     if (probeHsacoRoot(io, "/opt/hix2/hsaco", backend_kind)) return "/opt/hix2/hsaco";
@@ -206,6 +211,7 @@ fn makeCommonServeOpts(
         .mtp_model_spec = cli.mtp_model_spec,
         .dflash2_model_spec = cli.dflash2_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
+        .solospec_lossy_topk = cli.solospec_lossy_topk,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
         .run_test_server = cli.run_test_server,
@@ -434,6 +440,10 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --allow-no-engram is only supported on deepseek41\n", .{});
         return error.InvalidArgs;
     }
+    if (cli.suffix_spec_mode != .off and (cli.run_test_server or cli.isServe())) {
+        try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
+        return error.InvalidArgs;
+    }
 
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
 
@@ -471,6 +481,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    hal.hsaco_bundle.setEmbeddedBundle(EMBEDDED_HSACO_BUNDLE);
     const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt, cli.backend_kind);
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
@@ -1322,6 +1333,7 @@ test {
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
+    _ = @import("model/deepseek41/test_w4a4_prefill.zig");
     _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");
