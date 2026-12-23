@@ -217,17 +217,19 @@ fn parseOutputFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u
         };
         parsed_args.deinit();
 
-        const id = try makeToolCallId(allocator, req_id, calls.items.len);
-        errdefer allocator.free(id);
-        const owned_name = try allocator.dupe(u8, name);
-        errdefer allocator.free(owned_name);
-        const owned_arguments = try allocator.dupe(u8, arguments);
-        errdefer allocator.free(owned_arguments);
-        try calls.append(allocator, .{
-            .id = id,
-            .name = owned_name,
-            .arguments = owned_arguments,
-        });
+        {
+            const id = try makeToolCallId(allocator, req_id, calls.items.len);
+            errdefer allocator.free(id);
+            const owned_name = try allocator.dupe(u8, name);
+            errdefer allocator.free(owned_name);
+            const owned_arguments = try allocator.dupe(u8, arguments);
+            errdefer allocator.free(owned_arguments);
+            try calls.append(allocator, .{
+                .id = id,
+                .name = owned_name,
+                .arguments = owned_arguments,
+            });
+        }
 
         cursor += args_len;
         while (cursor < raw.len and isJsonWhitespace(raw[cursor])) cursor += 1;
@@ -480,6 +482,13 @@ test "Mistral5 malformed tool payload falls back to text" {
     defer parsed.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
     try std.testing.expectEqualStrings(raw, parsed.content);
+
+    // Regression: trailing junk after an already-parsed call must not double-free via per-call errdefers.
+    const trailing_junk = "[TOOL_CALLS]foo[ARGS]{}junk";
+    var parsed_junk = try parseOutput(allocator, 2, trailing_junk);
+    defer parsed_junk.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed_junk.calls.len);
+    try std.testing.expectEqualStrings(trailing_junk, parsed_junk.content);
 }
 
 test "Mistral5 request rendering uses native available tools and history markers" {

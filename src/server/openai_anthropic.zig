@@ -759,7 +759,17 @@ pub fn parseApiRequestWithOpts(
             if (template == .mistral5) {
                 var tools_disabled = false;
                 if (root.get("tool_choice")) |choice| {
-                    if (choice == .string and std.mem.eql(u8, choice.string, "none")) tools_disabled = true;
+                    switch (choice) {
+                        .null => {},
+                        .string => |s| {
+                            if (std.mem.eql(u8, s, "none")) {
+                                tools_disabled = true;
+                            } else if (!std.mem.eql(u8, s, "auto")) {
+                                return error.InvalidJsonBody;
+                            }
+                        },
+                        else => return error.InvalidJsonBody,
+                    }
                 }
                 if (root.get("tools")) |tools_value| {
                     if (tools_value != .null) {
@@ -807,6 +817,11 @@ pub fn parseApiRequestWithOpts(
                         }
                         try appendChatTurnEx(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), m_obj.get("reasoning_content"), m_obj.get("reasoning"));
                     }
+                    if (template == .mistral5 and !mistral_tools_emitted) {
+                        if (mistral_tools) |tools_value| try mistral5_tools.appendAvailableTools(allocator, &prompt, tools_value);
+                        try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+                        mistral_tools_emitted = true;
+                    }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
                     if (template == .mistral5 and mistral_thinking_disabled) try prompt.appendSlice(allocator, "[THINK][/THINK]");
                     try prompt.appendSlice(allocator, speech_marker);
@@ -834,6 +849,10 @@ pub fn parseApiRequestWithOpts(
                             mistral_settings_emitted = true;
                         }
                         try appendChatTurnEx(allocator, &prompt, role, m_obj.get("content"), &images, opts, m_obj.get("tool_calls"), m_obj.get("reasoning_content"), m_obj.get("reasoning"));
+                    }
+                    if (template == .mistral5 and !mistral_settings_emitted) {
+                        try appendMistralModelSettings(allocator, &prompt, mistral_reasoning_effort);
+                        mistral_settings_emitted = true;
                     }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
                     if (template == .mistral5 and mistral_thinking_disabled) try prompt.appendSlice(allocator, "[THINK][/THINK]");
@@ -2268,6 +2287,28 @@ test "Mistral5 native tools render request history and structured responses" {
     defer none_req.deinit();
     try std.testing.expect(!none_req.allow_native_tools);
     try std.testing.expect(std.mem.indexOf(u8, none_req.prompt_text, "[AVAILABLE_TOOLS]") == null);
+
+    const auto_body = "{\"model\":\"mistral5\",\"tool_choice\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var auto_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", auto_body, "mistral5", .mistral5);
+    defer auto_req.deinit();
+    try std.testing.expect(auto_req.allow_native_tools);
+
+    const required_body = "{\"model\":\"mistral5\",\"tool_choice\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", required_body, "mistral5", .mistral5));
+
+    const named_body = "{\"model\":\"mistral5\",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", named_body, "mistral5", .mistral5));
+
+    const sys_only_body = "{\"model\":\"mistral5\",\"reasoning_effort\":\"max\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],\"messages\":[{\"role\":\"system\",\"content\":\"Sys\"}]}";
+    var sys_only_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", sys_only_body, "mistral5", .mistral5);
+    defer sys_only_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, sys_only_req.prompt_text, "[AVAILABLE_TOOLS]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sys_only_req.prompt_text, "\"reasoning_effort\": \"max\"") != null);
+
+    const sys_only_anth_body = "{\"model\":\"mistral5\",\"reasoning_effort\":\"max\",\"system\":\"Sys\",\"messages\":[]}";
+    var sys_only_anth_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", sys_only_anth_body, "mistral5", .mistral5);
+    defer sys_only_anth_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, sys_only_anth_req.prompt_text, "\"reasoning_effort\": \"max\"") != null);
 
     const plain_body = "{\"model\":\"mistral5\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
     var plain_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", plain_body, "mistral5", .mistral5);
