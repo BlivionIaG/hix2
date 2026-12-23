@@ -5367,7 +5367,7 @@ pub const Runner = struct {
                         const use_dsv41_moe = !eb.has_cb3;
                         const use_moe_nax = (m_tokens >= 64 and mc.hi2_blk_k == 0 and !eb.has_blk_scales and !eb.has_cb3 and (inter_loc & 15) == 0 and (h & 63) == 0);
                         const use_chunked_moe = use_moe_nax and m_tokens >= 1024 and mk.moe_make_chunks != null and mk.v6_moe_nax_bucketed_bm64_bk128_chunked != null;
-                        const use_fused_m1_w13_coal = (m_tokens == 1) and self.is_metal and lay.moe_all_soa_shfl and !eb.has_blk_scales and !eb.has_cb3 and self.m1_kernel_override != 1 and (mk.v6_moe_m1_w13_coal != null);
+                        const use_fused_m1_w13_coal = (m_tokens == 1) and self.is_metal and lay.moe_all_soa_shfl and lay.moe_all_w13_coal_ok and !eb.has_blk_scales and !eb.has_cb3 and self.m1_kernel_override != 1 and (mk.v6_moe_m1_w13_coal != null);
                         const use_fused_m1_w13 = use_fused_m1_w13_coal or ((m_tokens == 1) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (mk.v6_moe_m1_w13_swiglu != null));
                         const use_fused_m8_w13_opt = (m_tokens > 1 and m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (mk.v6_moe_bucketed_w13_soa_h4_opt != null);
                         const use_fused_m8_w13 = use_fused_m8_w13_opt or ((m_tokens > 1 and m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (mk.v6_moe_bucketed_w13_soa_h4 != null));
