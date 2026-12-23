@@ -445,11 +445,40 @@ pub fn bisectByPhase(
     cand_tape: []const Hix2MegaTapeOp,
     tol: f32,
 ) !BisectResult {
+    return bisectByPhaseWithVms(allocator, initial_vm, initial_vm, ref_tape, cand_tape, tol);
+}
+
+/// Like `bisectByPhase`, but runs the reference and candidate tapes against
+/// their respective initial VMs so candidate-declared initial slots are honored.
+pub fn bisectByPhaseWithVms(
+    allocator: std.mem.Allocator,
+    ref_initial_vm: MegaVm,
+    cand_initial_vm: MegaVm,
+    ref_tape: []const Hix2MegaTapeOp,
+    cand_tape: []const Hix2MegaTapeOp,
+    tol: f32,
+) !BisectResult {
+    if (ref_initial_vm.slots.len != cand_initial_vm.slots.len) {
+        return .{
+            .matched = false,
+            .first_diverging_phase = 0,
+            .dst_slot = @intCast(@min(ref_initial_vm.slots.len, cand_initial_vm.slots.len)),
+        };
+    }
+    for (ref_initial_vm.slots, cand_initial_vm.slots, 0..) |rs, cs, si| {
+        if (rs.len != cs.len) {
+            return .{
+                .matched = false,
+                .first_diverging_phase = 0,
+                .dst_slot = @intCast(si),
+            };
+        }
+    }
     if (ref_tape.len == 0 and cand_tape.len == 0) return .{ .matched = true };
 
-    var rv = try initial_vm.clone(allocator);
+    var rv = try ref_initial_vm.clone(allocator);
     defer rv.deinit();
-    var cv = try initial_vm.clone(allocator);
+    var cv = try cand_initial_vm.clone(allocator);
     defer cv.deinit();
 
     var r_idx: usize = 0;
@@ -679,13 +708,17 @@ pub fn loadJsonTape(allocator: std.mem.Allocator, bytes: []const u8) !DemoBundle
 
 fn injectFaultCopy(allocator: std.mem.Allocator, ref_tape: []const Hix2MegaTapeOp, fault_phase: u32) ![]Hix2MegaTapeOp {
     const cand = try allocator.dupe(Hix2MegaTapeOp, ref_tape);
+    errdefer allocator.free(cand);
+    var injected = false;
     for (cand) |*op| {
         if (op.phase == fault_phase) {
             op.op = @backingInt(MegaOpKind.scale);
             op.imm_f32 = 1.25;
+            injected = true;
             break;
         }
     }
+    if (!injected) return error.PhaseNotFound;
     return cand;
 }
 
@@ -752,7 +785,13 @@ pub fn runCli(
     defer if (cand_bundle_opt) |*cb| cb.deinit(allocator);
 
     const cand_tape_opt: ?[]const Hix2MegaTapeOp = if (inject_fault_phase) |fp| blk: {
-        cand_owned = try injectFaultCopy(allocator, bundle.tape, fp);
+        cand_owned = injectFaultCopy(allocator, bundle.tape, fp) catch |err| switch (err) {
+            error.PhaseNotFound => {
+                try err_w.print("sim-mega: fault phase {d} not found in tape\n", .{fp});
+                return 2;
+            },
+            else => return err,
+        };
         break :blk cand_owned.?;
     } else if (cand_tape_path) |cp| blk: {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, cp, allocator, .limited(16 * 1024 * 1024));
@@ -762,7 +801,8 @@ pub fn runCli(
     } else null;
 
     if (cand_tape_opt) |cand_tape| {
-        const br = try bisectByPhase(allocator, bundle.vm, bundle.tape, cand_tape, tol);
+        const cand_vm = if (cand_bundle_opt) |cb| cb.vm else bundle.vm;
+        const br = try bisectByPhaseWithVms(allocator, bundle.vm, cand_vm, bundle.tape, cand_tape, tol);
         if (json_mode) {
             try out.print("{{\"matched\":{s}", .{if (br.matched) "true" else "false"});
             if (br.first_diverging_phase) |p| {
@@ -951,4 +991,52 @@ test "sim-mega preserves early scratch divergence overwritten by later phase" {
     try std.testing.expect(!res.matched);
     try std.testing.expectEqual(@as(?u32, 0), res.first_diverging_phase);
     try std.testing.expectEqual(@as(?u16, 2), res.dst_slot);
+}
+
+test "sim-mega honors candidate initial slots and rejects missing fault phase" {
+    const allocator = std.testing.allocator;
+    const ref_json =
+        \\{
+        \\  "slots": [[1.0, 2.0], [1.0, 1.0], 2],
+        \\  "ops": [
+        \\    {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 2, "phase": 0},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    const cand_diff_init =
+        \\{
+        \\  "slots": [[10.0, 2.0], [1.0, 1.0], 2],
+        \\  "ops": [
+        \\    {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 2, "phase": 0},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    const cand_diff_len =
+        \\{
+        \\  "slots": [[1.0, 2.0, 3.0], [1.0, 1.0], 2],
+        \\  "ops": [
+        \\    {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 2, "phase": 0},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    var ref_b = try loadJsonTape(allocator, ref_json);
+    defer ref_b.deinit(allocator);
+    var cand_init_b = try loadJsonTape(allocator, cand_diff_init);
+    defer cand_init_b.deinit(allocator);
+    var cand_len_b = try loadJsonTape(allocator, cand_diff_len);
+    defer cand_len_b.deinit(allocator);
+
+    const r1 = try bisectByPhaseWithVms(allocator, ref_b.vm, cand_init_b.vm, ref_b.tape, cand_init_b.tape, 1e-5);
+    try std.testing.expect(!r1.matched);
+    try std.testing.expectEqual(@as(?u32, 0), r1.first_diverging_phase);
+    try std.testing.expectEqual(@as(?u16, 0), r1.dst_slot);
+
+    const r2 = try bisectByPhaseWithVms(allocator, ref_b.vm, cand_len_b.vm, ref_b.tape, cand_len_b.tape, 1e-5);
+    try std.testing.expect(!r2.matched);
+    try std.testing.expectEqual(@as(?u16, 0), r2.dst_slot);
+
+    try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, ref_b.tape, 999));
 }
