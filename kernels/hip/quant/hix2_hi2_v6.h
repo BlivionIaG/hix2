@@ -851,7 +851,7 @@ __device__ __forceinline__ void hix2_v6_visit_slice_soa(
 
 // Hoists `is_soa && uniform_cid` dispatch OUTSIDE the `kt` reduction loop so
 // fast-path SoA codebooks do not suffer register pressure from the generic path.
-template <int ROWS, bool USE_SLC, typename StepFn>
+template <int ROWS, bool USE_SLC, bool ALLOW_PREFETCH = true, typename StepFn>
 __device__ __forceinline__ void hix2_v6_run_kt_loop(
     G_CPTR(Hix2Hi2V6Desc) desc,
     int rt,
@@ -865,7 +865,7 @@ __device__ __forceinline__ void hix2_v6_run_kt_loop(
     const int ucid = desc->uniform_cid;
     const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-    const bool do_prefetch = (use_slc_rt & HIX2_V5_KIR_PREFETCH_BIT) != 0u;
+    const bool do_prefetch = ALLOW_PREFETCH && ((use_slc_rt & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
     auto run_loop = [&](auto visit_kt) __attribute__((always_inline)) {
         #pragma nounroll
         for (int kt = kt_start; kt < n_kt; kt += kt_stride) {

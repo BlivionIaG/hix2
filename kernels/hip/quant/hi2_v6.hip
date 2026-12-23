@@ -4270,7 +4270,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_reduce(
     red_row(3, acc.a0.w, acc.a1.w, acc.a2.w, acc.a3.w, acc.a4.w, acc.a5.w, acc.a6.w, acc.a7.w);
 }
 
-template <int MAX_M, bool IS_GROUPED>
+template <int MAX_M, bool IS_GROUPED, bool ALLOW_PREFETCH = true>
 __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     G_CPTR(Hix2Hi2V6Desc) desc,
     uint32_t rt,
@@ -4284,9 +4284,11 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     bool is_cid9,
     V6MultiRowVal& mv,
     uint32_t use_slc = 0u) {
-    const uint32_t use_slc_raw = IS_GROUPED ? (hix2_readfirst_u32(use_slc) & HIX2_V5_KIR_PREFETCH_BIT) : hix2_readfirst_u32(use_slc);
-    const uint32_t use_slc_s = use_slc_raw & HIX2_V5_USE_SLC_BIT;
-    const bool do_prefetch = (use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u;
+    const uint32_t use_slc_raw = IS_GROUPED
+        ? (ALLOW_PREFETCH ? (hix2_readfirst_u32(use_slc) & HIX2_V5_KIR_PREFETCH_BIT) : 0u)
+        : hix2_readfirst_u32(use_slc);
+    const uint32_t use_slc_s = ALLOW_PREFETCH ? (use_slc_raw & HIX2_V5_USE_SLC_BIT) : use_slc_raw;
+    const bool do_prefetch = ALLOW_PREFETCH && ((use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
     const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
     G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
     const bool has_bs = (blk_scale != nullptr);
@@ -4515,7 +4517,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     uint64_t x_i8_va,
     V6MultiRowVal& mv,
     uint32_t use_slc = 0u) {
-    const uint32_t use_slc_s = IS_GROUPED ? (hix2_readfirst_u32(use_slc) & HIX2_V5_KIR_PREFETCH_BIT) : hix2_readfirst_u32(use_slc);
+    const uint32_t use_slc_s = IS_GROUPED ? 0u : hix2_readfirst_u32(use_slc);
     const int q = static_cast<int>(wave);
     const int n_kt = static_cast<int>(desc->k_cols / HIX2_HI2V6_TILE_W);
     G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
@@ -4545,7 +4547,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
         make_float4(0.0f, 0.0f, 0.0f, 0.0f),
     };
 
-    hix2_v6_run_kt_loop<4, false>(
+    hix2_v6_run_kt_loop<4, false, false>(
         desc, static_cast<int>(rt), q, static_cast<int>(lane), 32, n_kt,
         [&](int kt, int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
             float bs_val = 1.0f;
@@ -5255,7 +5257,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
 typedef uint32_t v6_u32x4 __attribute__((ext_vector_type(4), aligned(16)));
 typedef uint32_t v6_u32x2 __attribute__((ext_vector_type(2), aligned(8)));
 
-template <int MAX_M, bool IS_GROUPED, int CID = 18>
+template <int MAX_M, bool IS_GROUPED, int CID = 18, bool ALLOW_PREFETCH = true>
 __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     G_CPTR(Hix2Hi2V6Desc) desc,
     uint32_t rt,
@@ -5271,8 +5273,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     static_assert(CID == 18 || CID == 2 || CID == 5 || CID == 6, "unsupported fast SoA cid");
     constexpr uint32_t kNWords = (CID == 18) ? 30u : ((CID == 6) ? 24u : ((CID == 5) ? 22u : 20u));
     const uint32_t use_slc_raw = hix2_readfirst_u32(use_slc);
-    const uint32_t use_slc_s = use_slc_raw & HIX2_V5_USE_SLC_BIT;
-    const bool do_prefetch = (use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u;
+    const uint32_t use_slc_s = ALLOW_PREFETCH ? (use_slc_raw & HIX2_V5_USE_SLC_BIT) : use_slc_raw;
+    const bool do_prefetch = ALLOW_PREFETCH && ((use_slc_raw & HIX2_V5_KIR_PREFETCH_BIT) != 0u);
     const uint32_t m_cnt_u = hix2_readfirst_u32(m_cnt);
     const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
     const uint32_t k_cols_u = n_kt_u * 16u;
@@ -5528,19 +5530,20 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     V6MultiRowVal mv = {};
     const uint32_t ucid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
     const uint32_t has_cb3 = hix2_readfirst_u32(desc->flags & HIX2_HI2V6_FLAG_HAS_CB3);
+    constexpr bool kAllowPrefetch = (MAX_M != 6);
     const uint32_t raw_slc = hix2_readfirst_u32(use_slc);
-    const uint32_t slc_only = raw_slc & (HIX2_V5_USE_SLC_BIT | HIX2_V5_KIR_PREFETCH_BIT);
+    const uint32_t slc_only = raw_slc & (kAllowPrefetch ? (HIX2_V5_USE_SLC_BIT | HIX2_V5_KIR_PREFETCH_BIT) : HIX2_V5_USE_SLC_BIT);
     const bool allow_cid18 = ((raw_slc & HIX2_V5_DISABLE_CID18_BIT) == 0u);
     if (ucid == 23u || ucid == 9u) {
-        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, slc_only);
     } else if (allow_cid18 && ucid == 18u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 18>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 18, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     } else if (IS_GROUPED && ucid == 5u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 5>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 5, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     } else if (IS_GROUPED && ucid == 6u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 6>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 6, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     } else if (IS_GROUPED && ucid == 2u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 2>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
+        v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 2, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     } else {
         v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     }
