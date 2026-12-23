@@ -1800,6 +1800,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_adaptive_skip = c.moe_adaptive_skip,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
+    if (q4_eng.w.expert_pager) |*ep| {
+        if (ep.ssdOffloadActive()) try ep.logP2pDmaDiagnostic(out);
+    }
     if (q4_eng.vision != null) {
         attachVcnAuto(q4_eng, c, "Qwen4", out);
     }
@@ -3500,6 +3503,9 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         ecfg,
     );
     defer eng.deinit();
+    if (eng.rn.ranks[0].w.expert_pager) |*ep| {
+        if (ep.ssdOffloadActive()) try ep.logP2pDmaDiagnostic(out);
+    }
 
     if (eng.vision != null and c.backend_kind == .kfd_aql and c.topo.num_gpus > 0 and c.topo.gpus[0].drm_render_minor != 0) {
         const gpu0_minor = c.topo.gpus[0].drm_render_minor;

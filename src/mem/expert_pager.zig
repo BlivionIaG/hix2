@@ -4773,7 +4773,13 @@ test "MoeExpertPager 3-tier SSD offload VRAM->RAM->SSD->VRAM round-trip and CRC 
     }
     try std.testing.expectError(error.SlabCrcMismatch, pager.prepareLayerExperts(0, &.{victim_eid}, null));
     try std.testing.expectEqual(@as(u64, 1), pager.core.ssd_store.?.stats.crc_failures);
-    try std.testing.expectEqual(ram_free_before, pager.core.layers[0].pool.ram_free_len);
+    var used_ram_after: usize = 0;
+    for (pager.core.layers[0].pool.entries) |ent| {
+        if (ent.ram_slot != vpage.NONE) used_ram_after += 1;
+    }
+    try std.testing.expectEqual(pager.core.layers[0].pool.cfg.num_ram_slots, used_ram_after + pager.core.layers[0].pool.ram_free_len);
+    try std.testing.expectEqual(vpage.NONE, pager.core.layers[0].pool.entries[victim_eid].ram_slot);
+    try std.testing.expect(pager.core.layers[0].pool.ram_free_len >= ram_free_before);
     try std.testing.expectEqual(vpage.Tier.disk, pager.core.layers[0].pool.entries[victim_eid].tier);
 }
 

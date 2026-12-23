@@ -1445,15 +1445,13 @@ pub const VirtualPagePool = struct {
         const ve = &self.entries[victim_pid];
 
         if (self.cfg.non_inclusive and self.ram_free_len == 0) {
+            const pe = &self.entries[promote_pid];
+            if (ve.ram_slot == NONE and pe.ram_slot != NONE and pe.transfer == .idle) {
+                try self.swapPromoteWithEvict(promote_pid, cand);
+                return .{ .vslot = cand, .swapped = true };
+            }
             if (self.cfg.disk_fd != null) {
                 try self.reclaimCleanRamSlotExcluding(exclude_pids);
-            }
-            if (self.ram_free_len == 0 and ve.ram_slot == NONE and !(ve.has_disk and self.cfg.disk_fd != null)) {
-                const pe = &self.entries[promote_pid];
-                if (pe.ram_slot != NONE and pe.transfer == .idle) {
-                    try self.swapPromoteWithEvict(promote_pid, cand);
-                    return .{ .vslot = cand, .swapped = true };
-                }
             }
         }
 
@@ -1588,6 +1586,11 @@ pub const VirtualPagePool = struct {
         }
 
         if (!e.dirty and e.has_disk and self.cfg.disk_fd != null) {
+            if (self.ram_free_len > 0) {
+                const rslot = try self.allocRamSlot();
+                try self.startD2hDemote(page_id, vslot, rslot, true, sync_wait, false);
+                return;
+            }
             self.dropCleanVramToLowerTier(page_id, vslot, .disk);
             return;
         }
@@ -2499,6 +2502,101 @@ test "VirtualPagePool 3-tier read-only oversubscribed RAM reclaims clean disk-ba
     }
     try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions_dirty_d2h);
     try std.testing.expect(pool.stats.bytes_disk_read > 0);
+}
+
+test "VirtualPagePool keeps clean disk-backed VRAM victims in RAM and swaps without disk reads" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_vpage_noswap_thrash");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            util.common.rmdirZ(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+    const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/slab.bin", .{tmp_dir}, 0);
+    defer {
+        util.common.unlinkZ(disk_path.ptr);
+        allocator.free(disk_path);
+    }
+    const fd = try util.common.openFd(disk_path.ptr, .rdwr_creat_trunc, 0o600);
+    defer util.common.closeFd(fd);
+
+    const page_bytes: usize = 256;
+    var page0: [page_bytes]u8 = undefined;
+    var page1: [page_bytes]u8 = undefined;
+    @memset(&page0, 0x31);
+    @memset(&page1, 0x42);
+    try pwriteExactFd(fd, &page0, 0);
+    try pwriteExactFd(fd, &page1, page_bytes);
+
+    // 1. Inclusive mode with free RAM slot demotes clean has_disk victim to .ram (0 disk reads).
+    {
+        var pool = try VirtualPagePool.init(allocator, null, null, .{
+            .page_bytes = page_bytes,
+            .num_pages = 2,
+            .num_vram_slots = 1,
+            .num_ram_slots = 2,
+            .disk_fd = fd,
+            .non_inclusive = false,
+        });
+        defer pool.deinit();
+
+        pool.bindDiskPage(0, 0);
+        pool.bindDiskPage(1, page_bytes);
+        const vs0 = try pool.allocFreeVramSlot();
+        @memcpy(pool.vramSlotEmuSlice(vs0).?, &page0);
+        pool.bindVramPage(0, vs0);
+        const rs1 = try pool.allocRamSlot();
+        @memcpy(pool.ramSlotSlice(rs1).?, &page1);
+        pool.bindRamPage(1, rs1, false);
+
+        const va1 = try pool.ensureResident(1, null);
+        try std.testing.expectEqual(@as(u8, 0x42), @as([*]const u8, @ptrFromInt(va1))[0]);
+        try std.testing.expectEqual(Tier.ram, pool.entries[0].tier);
+        try std.testing.expect(pool.entries[0].ram_slot != NONE);
+        try std.testing.expectEqual(@as(u64, 0), pool.stats.bytes_disk_read);
+        try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions_dirty_d2h);
+
+        const va0 = try pool.ensureResident(0, null);
+        try std.testing.expectEqual(@as(u8, 0x31), @as([*]const u8, @ptrFromInt(va0))[0]);
+        try std.testing.expectEqual(@as(u64, 0), pool.stats.bytes_disk_read);
+    }
+
+    // 2. Non-inclusive mode with ram_free_len == 0 swaps RAM<->VRAM instead of dropping to .disk.
+    {
+        var pool = try VirtualPagePool.init(allocator, null, null, .{
+            .page_bytes = page_bytes,
+            .num_pages = 2,
+            .num_vram_slots = 1,
+            .num_ram_slots = 1,
+            .disk_fd = fd,
+            .non_inclusive = true,
+        });
+        defer pool.deinit();
+
+        pool.bindDiskPage(0, 0);
+        pool.bindDiskPage(1, page_bytes);
+        const vs0 = try pool.allocFreeVramSlot();
+        @memcpy(pool.vramSlotEmuSlice(vs0).?, &page0);
+        pool.bindVramPage(0, vs0);
+        const rs1 = try pool.allocRamSlot();
+        @memcpy(pool.ramSlotSlice(rs1).?, &page1);
+        pool.bindRamPage(1, rs1, false);
+
+        const va1 = try pool.ensureResident(1, null);
+        try std.testing.expectEqual(@as(u8, 0x42), @as([*]const u8, @ptrFromInt(va1))[0]);
+        try std.testing.expectEqual(Tier.ram, pool.entries[0].tier);
+        try std.testing.expect(pool.entries[0].ram_slot != NONE);
+        try std.testing.expect(pool.entries[0].has_disk);
+        try std.testing.expectEqual(@as(u64, 0), pool.stats.bytes_disk_read);
+
+        const va0 = try pool.ensureResident(0, null);
+        try std.testing.expectEqual(@as(u8, 0x31), @as([*]const u8, @ptrFromInt(va0))[0]);
+        try std.testing.expectEqual(@as(u64, 0), pool.stats.bytes_disk_read);
+    }
 }
 
 test "DirectIoRing 4KiB O_DIRECT fallback and batched QD=32 write/read round-trip" {
