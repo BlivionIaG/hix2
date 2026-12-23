@@ -5,8 +5,8 @@
 // Consolidates duplicated per-model helpers (e4m3/ue8m0, sigmoid/softplus/silu,
 // v_cvt_pkrtz_f16_f32 packing, and address_space(1) NT loads/stores) under hix2_kir::.
 
-#include "hix2_arch_spec.h"
 #include "hix2_rdna.h"
+#include "hix2_arch_spec.h"
 
 #include <stdint.h>
 
@@ -27,8 +27,8 @@ __device__ __forceinline__ uint32_t f32_to_bits(float f) {
 }
 
 __device__ __forceinline__ float f16_bits_to_f32(uint16_t b) {
-#if defined(__HIPCC__)
-    return __half2float(__builtin_bit_cast(__half, b));
+#if defined(__HIPCC__) || defined(HIX2_RDNA)
+    return static_cast<float>(__builtin_bit_cast(_Float16, b));
 #else
     const uint32_t sign = static_cast<uint32_t>(b & 0x8000u) << 16;
     const uint32_t exp = (static_cast<uint32_t>(b) >> 10) & 0x1Fu;
@@ -52,8 +52,8 @@ __device__ __forceinline__ float f16_bits_to_f32(uint16_t b) {
 }
 
 __device__ __forceinline__ uint16_t f32_to_f16_bits_rn(float v) {
-#if defined(__HIPCC__)
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
+#if defined(__HIPCC__) || defined(HIX2_RDNA)
+    return __builtin_bit_cast(uint16_t, static_cast<_Float16>(v));
 #else
     const uint32_t x = f32_to_bits(v);
     const uint32_t sign = (x >> 16) & 0x8000u;

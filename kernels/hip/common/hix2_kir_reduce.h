@@ -8,8 +8,8 @@
 //   - wave_sum_f32_swz / wave_max_f32_swz: exact ds_swizzle butterfly fallback.
 //   - block_sum_f32<BlockThreads> / block_max_f32<BlockThreads> / block_argmax<BlockThreads>.
 
-#include "hix2_arch_spec.h"
 #include "hix2_rdna.h"
+#include "hix2_arch_spec.h"
 
 #include <stdint.h>
 

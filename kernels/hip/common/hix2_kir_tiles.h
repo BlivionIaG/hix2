@@ -14,8 +14,8 @@
 //   - gfx1250 s_setreg (expert_scope / lock_simd / s_setprio_inc_wg): gfx1250-only encodings.
 //   - TMA / WGMMA / tcgen05 / mbarrier / setmaxnreg / cluster_dims / multimem: NVIDIA-only.
 
-#include "hix2_arch_spec.h"
 #include "hix2_rdna.h"
+#include "hix2_arch_spec.h"
 
 #include <stddef.h>
 #include <stdint.h>
