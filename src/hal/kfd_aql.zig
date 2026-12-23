@@ -621,6 +621,28 @@ pub fn parseDecodeQosMode(raw: []const u8) ?DecodeQosMode {
     return null;
 }
 
+/// Derives whether a queue gets `.realtime` (`priority=15`) and/or the automatic
+/// prefill CU mask. Generic `createQueue(.high/.normal)` queues are shared across
+/// prefill, decode, and copy traffic, so they must stay at their baseline priority
+/// and unmasked; QoS promotion applies strictly to dedicated decode/prefill queues.
+pub const QueueQosPolicy = struct {
+    is_realtime: bool,
+    apply_auto_prefill_mask: bool,
+};
+
+pub fn resolveQueueQosPolicy(
+    priority: hal.QueuePriority,
+    dedicated_decode: bool,
+    dedicated_prefill_auto_mask: bool,
+    mode: DecodeQosMode,
+) QueueQosPolicy {
+    if (mode == .off) return .{ .is_realtime = false, .apply_auto_prefill_mask = false };
+    return .{
+        .is_realtime = dedicated_decode and priority == .high,
+        .apply_auto_prefill_mask = dedicated_prefill_auto_mask and priority == .normal,
+    };
+}
+
 /// Derives the automatic prefill CU mask from live KFD topology `cu_count` and
 /// `--decode-qos <auto|on|off>` (zero hardcoded CU counts, zero user hex masks):
 ///   - `off`: null (full CUs, standard priority)
@@ -1009,7 +1031,8 @@ pub const KfdAql = struct {
     pub fn createIsolatedDecodeQueue(self: *KfdAql, dev: u32) hal.Error!hal.QueueHandle {
         self.mu.lock();
         defer self.mu.unlock();
-        return self.createQueueInternalEx(dev, .high, true, null, false);
+        const qos = resolveQueueQosPolicy(.high, true, false, self.decode_qos_mode);
+        return self.createQueueInternalEx(dev, .high, qos.is_realtime, null, qos.apply_auto_prefill_mask);
     }
 
     /// Creates a prefill compute queue (`priority=3`) with an explicit CU mask spec
@@ -1017,7 +1040,8 @@ pub const KfdAql = struct {
     pub fn createPrefillQueue(self: *KfdAql, dev: u32, cu_mask_spec: ?[]const u8) hal.Error!hal.QueueHandle {
         self.mu.lock();
         defer self.mu.unlock();
-        return self.createQueueInternalEx(dev, .normal, false, cu_mask_spec, cu_mask_spec == null);
+        const qos = resolveQueueQosPolicy(.normal, false, cu_mask_spec == null, self.decode_qos_mode);
+        return self.createQueueInternalEx(dev, .normal, qos.is_realtime, cu_mask_spec, qos.apply_auto_prefill_mask);
     }
 
     pub fn setQueueCuMask(self: *KfdAql, q_handle: hal.QueueHandle, mask_words: []const u32) CuMaskError!void {
@@ -1893,12 +1917,13 @@ pub const KfdAql = struct {
     }
 
     fn createQueueInternal(self: *KfdAql, dev: u32, priority: hal.QueuePriority) hal.Error!hal.QueueHandle {
+        const qos = resolveQueueQosPolicy(priority, false, false, self.decode_qos_mode);
         return self.createQueueInternalEx(
             dev,
             priority,
-            priority == .high and self.decode_qos_mode != .off,
+            qos.is_realtime,
             null,
-            priority == .normal,
+            qos.apply_auto_prefill_mask,
         );
     }
 
@@ -4022,6 +4047,23 @@ test "CuMask validation, encoding and HIX2_PREFILL_CU_MASK parsing across gfx101
     try std.testing.expectEqual(@as(u32, 60), autoPrefillCuMask(80, .auto).?.popCount()); // gfx1030 RX6900XT
     try std.testing.expectEqual(@as(u32, 52), autoPrefillCuMask(70, .auto).?.popCount()); // gfx1100 W7800
     try std.testing.expectEqual(@as(u32, 72), autoPrefillCuMask(96, .auto).?.popCount()); // gfx1100 7900XTX
+
+    // Generic queues keep baseline priority and remain unmasked across all modes.
+    for ([_]DecodeQosMode{ .off, .auto, .on }) |mode| {
+        const gh = resolveQueueQosPolicy(.high, false, false, mode);
+        try std.testing.expect(!gh.is_realtime);
+        try std.testing.expect(!gh.apply_auto_prefill_mask);
+        const gn = resolveQueueQosPolicy(.normal, false, false, mode);
+        try std.testing.expect(!gn.is_realtime);
+        try std.testing.expect(!gn.apply_auto_prefill_mask);
+    }
+    // Dedicated decode/prefill queues opt into realtime priority and auto CU mask unless `.off`.
+    try std.testing.expect(resolveQueueQosPolicy(.high, true, false, .auto).is_realtime);
+    try std.testing.expect(resolveQueueQosPolicy(.high, true, false, .on).is_realtime);
+    try std.testing.expect(!resolveQueueQosPolicy(.high, true, false, .off).is_realtime);
+    try std.testing.expect(resolveQueueQosPolicy(.normal, false, true, .auto).apply_auto_prefill_mask);
+    try std.testing.expect(resolveQueueQosPolicy(.normal, false, true, .on).apply_auto_prefill_mask);
+    try std.testing.expect(!resolveQueueQosPolicy(.normal, false, true, .off).apply_auto_prefill_mask);
 }
 
 test "setCuMaskWithIoctl and realtime priority fallback ladder encode Linux KFD UAPI cleanly" {
