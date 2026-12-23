@@ -2684,22 +2684,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const max_active = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots);
     const kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
     var eff_host_embed = c.host_embed_opt orelse vinfo.host_embed_recommended;
-    const df2_est_bytes: u64 = if (df2_spec) |ds|
-        df_weights.DFlash2Weights.estimateTotalVramBytes(
-            c.allocator,
-            c.io,
-            ds,
-            vinfo.mc.hidden_size,
-            vinfo.mc.intermediate_size,
-            vinfo.mc.vocab_size,
-            512,
-            max_active,
-        )
-    else
-        0;
-    const w_est_override = if (eff_host_embed) vinfo.weights_host_embed_bytes else vinfo.weights_dev_embed_bytes;
-
-    var ecfg = glimmer_types.EngineConfig{
+    const baseline_ecfg = glimmer_types.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = 512,
         .max_active_seqs = max_active,
@@ -2716,39 +2701,75 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .steer_vram_bytes = steer_vram,
     };
 
+    var ecfg = baseline_ecfg;
+    var df2_est_bytes: u64 = 0;
+    var avail_util: u64 = 0;
+    var avail_phys: u64 = 0;
+    var placement_opt: ?GlimmerPlacement = null;
+    var chunk_cand: u32 = 1024;
+    while (true) {
+        ecfg.max_chunk = chunk_cand;
+        df2_est_bytes = if (df2_spec) |ds|
+            df_weights.DFlash2Weights.estimateTotalVramBytes(
+                c.allocator,
+                c.io,
+                ds,
+                vinfo.mc.hidden_size,
+                vinfo.mc.intermediate_size,
+                vinfo.mc.vocab_size,
+                chunk_cand,
+                max_active,
+            )
+        else
+            0;
+        const w_est_override = if (eff_host_embed) vinfo.weights_host_embed_bytes else vinfo.weights_dev_embed_bytes;
+        const budget_probe = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
+        const probe_min_need_init = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
+            budget_probe.dflash2_bytes + budget_probe.steer_bytes + budget_probe.kv_global_per_block_bytes * 64;
+        const probe_min_need = if (c.host_embed_opt == null and !eff_host_embed) blk_pmn: {
+            var host_ecfg = ecfg;
+            host_ecfg.host_embed = true;
+            const br_h = glimmer_types.estimateVramBreakdown(&vinfo.mc, vinfo.weights_host_embed_bytes, true, df2_est_bytes, host_ecfg);
+            break :blk_pmn @min(probe_min_need_init, glimmerMinNeed(br_h));
+        } else probe_min_need_init;
+        avail_util = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, probe_min_need);
+        avail_phys = computeMinAvailVram(c.io, c.allocator, c.topo, 1, 0.98, probe_min_need);
+
+        if (resolveGlimmerPlacement(
+            &vinfo.mc,
+            vinfo.weights_dev_embed_bytes,
+            vinfo.weights_host_embed_bytes,
+            c.host_embed_opt,
+            vinfo.host_embed_recommended,
+            df2_est_bytes,
+            ecfg,
+            c.max_seq_len_opt != null,
+            avail_util,
+            avail_phys,
+        )) |pl| {
+            // Never shrink auto context length just to keep chunk=1024; fall back 1024 -> 512 -> 256.
+            if (chunk_cand > 512 and c.max_seq_len_opt == null and pl.budget.max_seq < max_seq) {
+                chunk_cand = 512;
+                continue;
+            }
+            placement_opt = pl;
+            break;
+        } else |err| {
+            if (err == error.OutOfMemory and chunk_cand > 256) {
+                chunk_cand = @max(@as(u32, 256), chunk_cand / 2);
+                continue;
+            }
+            if (err == error.OutOfMemory) {
+                std.log.err("muse_glimmer context preflight exceeded available GPU VRAM (~{d} MiB)", .{
+                    avail_phys / (1024 * 1024),
+                });
+            }
+            return err;
+        }
+    }
+    const placement = placement_opt.?;
     var br: glimmer_types.VramEstimate = undefined;
     var min_need: u64 = 0;
-    const budget_probe = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
-    const probe_min_need_init = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
-        budget_probe.dflash2_bytes + budget_probe.steer_bytes + budget_probe.kv_global_per_block_bytes * 64;
-    const probe_min_need = if (c.host_embed_opt == null and !eff_host_embed) blk_pmn: {
-        var host_ecfg = ecfg;
-        host_ecfg.host_embed = true;
-        const br_h = glimmer_types.estimateVramBreakdown(&vinfo.mc, vinfo.weights_host_embed_bytes, true, df2_est_bytes, host_ecfg);
-        break :blk_pmn @min(probe_min_need_init, glimmerMinNeed(br_h));
-    } else probe_min_need_init;
-    const avail_util = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, probe_min_need);
-    const avail_phys = computeMinAvailVram(c.io, c.allocator, c.topo, 1, 0.98, probe_min_need);
-
-    const placement = resolveGlimmerPlacement(
-        &vinfo.mc,
-        vinfo.weights_dev_embed_bytes,
-        vinfo.weights_host_embed_bytes,
-        c.host_embed_opt,
-        vinfo.host_embed_recommended,
-        df2_est_bytes,
-        ecfg,
-        c.max_seq_len_opt != null,
-        avail_util,
-        avail_phys,
-    ) catch |err| {
-        if (err == error.OutOfMemory) {
-            std.log.err("muse_glimmer context preflight exceeded available GPU VRAM (~{d} MiB)", .{
-                avail_phys / (1024 * 1024),
-            });
-        }
-        return err;
-    };
     if (placement.auto_host_embed) {
         try out.print("[hix2-serve] muse_glimmer auto-enabled --host-embed to fit ctx={d} in VRAM\n", .{
             placement.budget.max_seq,

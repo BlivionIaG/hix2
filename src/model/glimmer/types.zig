@@ -15,6 +15,7 @@ const glp_runtime = @import("../glp_runtime.zig");
 pub const KV_BLOCK_SIZE: u32 = abi.HIX2_GLIMMER_KV_BLOCK_SIZE;
 pub const KvCacheMode = kv_pager.KvCacheMode;
 pub const max_batch_slots: usize = abi.HIX2_GLIMMER_MAX_BATCH;
+pub const max_attn_splits: u32 = 48;
 
 pub const F16Mat = struct {
     va: u64,
@@ -272,6 +273,8 @@ pub const Kernels = struct {
     attn_tiled_split_nowmma_i8: hal.KernelDesc,
     attn_tiled_bq8_f16: hal.KernelDesc,
     attn_tiled_bq8_i8: hal.KernelDesc,
+    attn_tiled_split_bq8_f16: hal.KernelDesc,
+    attn_tiled_split_bq8_i8: hal.KernelDesc,
     swiglu: hal.KernelDesc,
     logit_scale_softcap: hal.KernelDesc,
     embed_gather_f16: hal.KernelDesc,
@@ -349,6 +352,8 @@ pub fn loadKernels(
         .attn_tiled_split_nowmma_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_nowmma_i8"),
         .attn_tiled_bq8_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_bq8_f16"),
         .attn_tiled_bq8_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_bq8_i8"),
+        .attn_tiled_split_bq8_f16 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_bq8_f16"),
+        .attn_tiled_split_bq8_i8 = try device.getKernel(gl_mod, "hix2_glimmer_attn_tiled_split_bq8_i8"),
         .swiglu = try device.getKernel(gl_mod, "hix2_glimmer_swiglu_f16"),
         .logit_scale_softcap = try device.getKernel(gl_mod, "hix2_glimmer_logit_scale_softcap_f32"),
         .embed_gather_f16 = try device.getKernel(gl_mod, "hix2_glimmer_embed_gather_f16"),
@@ -625,7 +630,7 @@ pub fn estimateScratchVramBytes(mc: *const model_config.ModelConfig, max_chunk: 
     b += 2 * m * KV * 2; // k_raw, v_raw
     b += 3 * m * I * 2; // mlp_gate, mlp_up, mlp_hid
     b += m * max_k + m * 4 + m * n_groups * 4; // quant a8 buffers (i8, scale, gsum/i32sum)
-    b += 32 * @as(u64, mc.num_attention_heads) * 16 * (mc.head_dim + 2) * 4; // attn_partial (up to 32 splits)
+    b += max_attn_splits * @as(u64, mc.num_attention_heads) * 16 * (mc.head_dim + 2) * 4; // attn_partial
     b += 16 * mc.vocab_size * 4; // logits (max batch decode / verify chunk = 16)
     b += 32 * 1024 * 1024; // align + dense_partial (16 MiB) + workspace headroom
     return b;
