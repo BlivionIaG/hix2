@@ -4197,12 +4197,17 @@ pub const Runner = struct {
                             const sub_sel_va = rk.selected_slots[owner] + @as(u64, idx_m0) * idx_topk * 4;
                             const sub_start_pos = start_pos + idx_m0;
 
+                            const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
                             const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
                                 m_tokens <= 8 and sub_m == m_tokens and
+                                idx_topk <= 2048 and
                                 mc.candidate_topk_blocks <= 2048 and
+                                mc.candidate_block_size > 0 and
+                                max_cand_blocks <= 65536 and
                                 rkv.cand_row_stride > 0 and
                                 rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
                                 mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and
+                                mtl.?.idx_k_quant_i8 != null and
                                 mtl.?.indexer_score_i8_m1_nax != null and rkv.index_k_i8_vas[kv_owner] != 0 and
                                 idx_dim == 128 and idx_heads <= 32;
 
@@ -4380,7 +4385,7 @@ pub const Runner = struct {
                 const kv_owner_opt = lay.kv_source_slot;
                 const idx_owner_opt = lay.index_source_slot;
                 var did_ring_win_store: bool = false;
-                if (mtl != null and mtl.?.sparse_mla_mqa_i8_nax != null and head_dim == 512 and
+                if (mtl != null and mtl.?.kv_quant_i8_g32 != null and mtl.?.sparse_mla_mqa_i8_nax != null and head_dim == 512 and
                     (kv_owner_opt == null or rkv.main_kv_i8_vas[kv_owner_opt.?] != 0))
                 {
                     const split_k: u32 = if (m_tokens == 1) 16 else if (m_tokens <= 8) 8 else 1;

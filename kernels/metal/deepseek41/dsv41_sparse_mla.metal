@@ -2158,14 +2158,14 @@ kernel void hix2_ds41_indexer_topk_p1(
 
     if (a.candidate_blocks > 0u && a.block_size > 0u) {
         const uint32_t nblocks = (count + a.block_size - 1u) / a.block_size;
-        const uint32_t last_b = min((nblocks > 0u) ? (nblocks - 1u) : 0u, DS41_TK_BMAX_CAP);
+        const uint32_t last_b = (nblocks > 0u) ? (nblocks - 1u) : 0u;
         const uint32_t target_b = min(nblocks, min(a.candidate_blocks, 2048u));
         const uint32_t c_sel = (target_b > 0u) ? (target_b - 1u) : 0u;
         if (tg == 0u && tid == 0u) {
             meta[34] = last_b;
             meta[35] = c_sel;
         }
-        if (last_b > c_sel && c_sel > 0u) {
+        if (last_b <= DS41_TK_BMAX_CAP && last_b > c_sel && c_sel > 0u) {
             const uint32_t b_per = (last_b + n_tg - 1u) / n_tg;
             const uint32_t b0 = min(tg * b_per, last_b);
             const uint32_t b1 = min(b0 + b_per, last_b);
@@ -2261,16 +2261,35 @@ kernel void hix2_ds41_indexer_topk_fin(
         for (uint32_t i = tid; i < a.topk; i += 256u) {
             out_idx[i] = (i < k_sel) ? ((in_crows != nullptr) ? in_crows[s_sort[i]] : s_sort[i]) : -1;
         }
+    } else {
+        for (uint32_t i = tid; i < a.topk; i += 256u) {
+            out_idx[i] = (i < count) ? ((in_crows != nullptr) ? in_crows[i] : static_cast<int32_t>(i)) : -1;
+        }
     }
 
     if (a.candidate_blocks > 0u && a.block_size > 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint32_t nblocks = (count + a.block_size - 1u) / a.block_size;
-        const uint32_t last_b = direct_1tg ? min((nblocks > 0u) ? (nblocks - 1u) : 0u, DS41_TK_BMAX_CAP) : meta[34];
+        const uint32_t last_b = direct_1tg ? ((nblocks > 0u) ? (nblocks - 1u) : 0u) : meta[34];
         const uint32_t target_b = min(nblocks, min(a.candidate_blocks, 2048u));
         const uint32_t c_sel = direct_1tg ? ((target_b > 0u) ? (target_b - 1u) : 0u) : meta[35];
         const bool has_tail = (count > 0u);
         uint32_t tot_blks = has_tail ? (c_sel + 1u) : 0u;
+        if (last_b > DS41_TK_BMAX_CAP) {
+            if (a.out_cand_va != 0ull) {
+                device uint8_t* cand = reinterpret_cast<device uint8_t*>(a.out_cand_va) + uint64_t(m) * a.score_stride;
+                for (uint32_t r = tid; r < a.score_stride; r += 256u) cand[r] = (r < count) ? 1u : 0u;
+            }
+            if (a.out_cand_rows_va != 0ull) {
+                device int32_t* crows = reinterpret_cast<device int32_t*>(a.out_cand_rows_va) + uint64_t(m) * a.cand_row_stride;
+                const uint32_t total_rows = min(count, a.cand_row_stride);
+                for (uint32_t idx = tid; idx < total_rows; idx += 256u) crows[idx] = static_cast<int32_t>(idx);
+                if (a.out_cand_len_va != 0ull && tid == 0u) {
+                    reinterpret_cast<device uint32_t*>(a.out_cand_len_va)[m] = total_rows;
+                }
+            }
+            return;
+        }
         if (last_b <= c_sel) {
             for (uint32_t i = tid; i < last_b && i < 2048u; i += 256u) s_sort[i] = static_cast<int32_t>(i);
             if (has_tail && tid == 0u && last_b < 2048u) s_sort[last_b] = static_cast<int32_t>(last_b);
