@@ -2993,8 +2993,16 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
         util.common.fillDetF16(bshared_h, 0x9999_AAAA, 0.04);
         for (bsuh_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(if ((i & 1) == 0) 1.0 else -1.0);
         for (bdsvh_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(if ((i % 3) == 0) -0.75 else 1.25);
-        for (bsvh_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(if ((i & 2) == 0) 1.0 else -0.5);
-        for (bdsuh_h, 0..) |*v, i| v.* = util.common.f32ToF16Bits(if ((i & 1) == 0) 0.5 else -1.0);
+        for (bsvh_h, 0..) |*v, i| {
+            const e_idx = i / (2 * bi);
+            const sign: f32 = if (e_idx == 0) 1.0 else -1.0;
+            v.* = util.common.f32ToF16Bits(sign * (if ((i & 2) == 0) @as(f32, 1.0) else -0.5));
+        }
+        for (bdsuh_h, 0..) |*v, i| {
+            const e_idx = i / bi;
+            const sign: f32 = if (e_idx == 0) 1.0 else -1.0;
+            v.* = util.common.f32ToF16Bits(sign * (if ((i & 1) == 0) @as(f32, 0.5) else -1.0));
+        }
 
         const bx_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bx_h), 256);
         const bsuh_d = try arena.allocUpload(device, std.mem.sliceAsBytes(bsuh_h), 256);
@@ -3055,6 +3063,7 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             .down_suh_va = bdsuh_d.va,
             .pre_signs_va = 0,
             .post_signs_va = 0,
+            .router_ids_va = 0,
             .out_i8_va = bout_i8_d.va,
             .out_sc_va = bout_sc_d.va,
             .pairs = bpairs,
@@ -3062,6 +3071,29 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             .n_experts = ne,
             .silu_limit = 7.0,
         });
+        const inter_eid0_pair1 = try allocator.alloc(i8, bi);
+        defer allocator.free(inter_eid0_pair1);
+        try arena.copyOut(device, std.mem.sliceAsBytes(inter_eid0_pair1), .{ .va = bout_i8_d.va, .offset = bout_i8_d.offset + bi, .size = bi });
+
+        try launch(c, k_inter_b, .{ bpairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
+            .gate_va = bgate_d.va,
+            .up_va = bup_d.va,
+            .svh_interleaved_va = bsvh_d.va,
+            .down_suh_va = bdsuh_d.va,
+            .pre_signs_va = 0,
+            .post_signs_va = 0,
+            .router_ids_va = rids_d.va,
+            .out_i8_va = bout_i8_d.va,
+            .out_sc_va = bout_sc_d.va,
+            .pairs = bpairs,
+            .inter = bi,
+            .n_experts = ne,
+            .silu_limit = 7.0,
+        });
+        const inter_routed_pair1 = try allocator.alloc(i8, bi);
+        defer allocator.free(inter_routed_pair1);
+        try arena.copyOut(device, std.mem.sliceAsBytes(inter_routed_pair1), .{ .va = bout_i8_d.va, .offset = bout_i8_d.offset + bi, .size = bi });
+        if (std.mem.eql(i8, inter_eid0_pair1, inter_routed_pair1)) return error.VerificationFailed;
         try launch(c, k_out_acc, .{ bm_b, bh / 512, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisOutputArgs{
             .routed_va = brouted_d.va,
             .shared_va = bshared_d.va,
@@ -3117,6 +3149,7 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             .down_suh_va = bdsuh_d.va,
             .pre_signs_va = 0,
             .post_signs_va = 0,
+            .router_ids_va = rids_d.va,
             .out_i8_va = bout_i8_d.va,
             .out_sc_va = bout_sc_d.va,
             .pairs = bpairs,

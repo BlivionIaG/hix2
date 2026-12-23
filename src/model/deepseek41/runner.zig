@@ -5505,6 +5505,7 @@ pub const Runner = struct {
                             .down_suh_va = tb.down_suh_va,
                             .pre_signs_va = 0,
                             .post_signs_va = 0,
+                            .router_ids_va = rk.eids_va,
                             .out_i8_va = rk.x_i8_va,
                             .out_sc_va = rk.x_sc_va,
                             .pairs = pairs,
