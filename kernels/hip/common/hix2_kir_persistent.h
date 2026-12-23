@@ -13,32 +13,16 @@
 // ---------------------------------------------------------------------------
 // 1. Hardware Prefetch Macros (`10C #2`)
 // ---------------------------------------------------------------------------
-// Emits non-blocking cache-line prefetches into L0/L1/L2 (L1) or L2/MALL (L2,
-// bypassing L0/L1 via glc+dlc on RDNA1..3 or TH_LOAD_NT on RDNA4) without
-// emitting `flat_*` or `ds_*` instructions.
+// Emits non-blocking scalar/L2 cache-line prefetches into K$/GL2 (L1) or GL2/MALL
+// (L2, `glc dlc` on RDNA1..3) without allocating a destination GPR or emitting
+// `flat_*` / `ds_*`. (Never emit fire-and-forget `global_load_* %vdst` or
+// `s_load_* %sdst` with an unconsumed output: LLVM reuses the dead register
+// before VMEM/LGKM returns and the async writeback corrupts live state.)
 //
 // Callers MUST ensure `(ptr)` lies within a valid mapped global allocation
 // (never prefetch past buffer end).
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
-#define HIX2_KIR_PREFETCH_L1(ptr)                                                        \
-    do {                                                                                 \
-        const uint64_t _hix2_pf_va = reinterpret_cast<uint64_t>(ptr);                    \
-        uint32_t _hix2_pf_sink;                                                          \
-        asm volatile("global_load_b32 %0, %1, off"                                       \
-                     : "=v"(_hix2_pf_sink)                                               \
-                     : "v"(_hix2_pf_va));                                                \
-    } while (0)
-
-#define HIX2_KIR_PREFETCH_L2(ptr)                                                        \
-    do {                                                                                 \
-        const uint64_t _hix2_pf_va = reinterpret_cast<uint64_t>(ptr);                    \
-        uint32_t _hix2_pf_sink;                                                          \
-        asm volatile("global_load_b32 %0, %1, off th:TH_LOAD_NT"                         \
-                     : "=v"(_hix2_pf_sink)                                               \
-                     : "v"(_hix2_pf_va));                                                \
-    } while (0)
-
 #define HIX2_KIR_PREFETCH_L1_UNIFORM(ptr)                                                \
     do {                                                                                 \
         const uint64_t _hix2_pf_va_s = hix2_uniform_u64<false>(                          \
@@ -49,85 +33,49 @@
     } while (0)
 
 #define HIX2_KIR_PREFETCH_L2_UNIFORM(ptr) HIX2_KIR_PREFETCH_L1_UNIFORM(ptr)
+#define HIX2_KIR_PREFETCH_L1(ptr)         HIX2_KIR_PREFETCH_L1_UNIFORM(ptr)
+#define HIX2_KIR_PREFETCH_L2(ptr)         HIX2_KIR_PREFETCH_L2_UNIFORM(ptr)
 
 #elif defined(HIX2_RDNA3) || defined(__gfx1100__) || defined(__gfx1101__) || \
       defined(__gfx1150__) || defined(__gfx1151__)
-#define HIX2_KIR_PREFETCH_L1(ptr)                                                        \
-    do {                                                                                 \
-        const uint64_t _hix2_pf_va = reinterpret_cast<uint64_t>(ptr);                    \
-        uint32_t _hix2_pf_sink;                                                          \
-        asm volatile("global_load_b32 %0, %1, off"                                       \
-                     : "=v"(_hix2_pf_sink)                                               \
-                     : "v"(_hix2_pf_va));                                                \
-    } while (0)
-
-#define HIX2_KIR_PREFETCH_L2(ptr)                                                        \
-    do {                                                                                 \
-        const uint64_t _hix2_pf_va = reinterpret_cast<uint64_t>(ptr);                    \
-        uint32_t _hix2_pf_sink;                                                          \
-        asm volatile("global_load_b32 %0, %1, off glc dlc"                               \
-                     : "=v"(_hix2_pf_sink)                                               \
-                     : "v"(_hix2_pf_va));                                                \
-    } while (0)
-
 #define HIX2_KIR_PREFETCH_L1_UNIFORM(ptr)                                                \
     do {                                                                                 \
         const uint64_t _hix2_pf_va_s = hix2_uniform_u64<false>(                          \
             reinterpret_cast<uint64_t>(ptr));                                            \
-        uint32_t _hix2_pf_s_sink;                                                        \
-        asm volatile("s_load_b32 %0, %1, 0x0"                                            \
-                     : "=s"(_hix2_pf_s_sink)                                             \
-                     : "s"(_hix2_pf_va_s));                                              \
+        asm volatile("s_load_b32 null, %0, 0x0"                                          \
+                     :: "s"(_hix2_pf_va_s));                                             \
     } while (0)
 
 #define HIX2_KIR_PREFETCH_L2_UNIFORM(ptr)                                                \
     do {                                                                                 \
         const uint64_t _hix2_pf_va_s = hix2_uniform_u64<false>(                          \
             reinterpret_cast<uint64_t>(ptr));                                            \
-        uint32_t _hix2_pf_s_sink;                                                        \
-        asm volatile("s_load_b32 %0, %1, 0x0 glc dlc"                                    \
-                     : "=s"(_hix2_pf_s_sink)                                             \
-                     : "s"(_hix2_pf_va_s));                                              \
+        asm volatile("s_load_b32 null, %0, 0x0 glc dlc"                                  \
+                     :: "s"(_hix2_pf_va_s));                                             \
     } while (0)
+
+#define HIX2_KIR_PREFETCH_L1(ptr) HIX2_KIR_PREFETCH_L1_UNIFORM(ptr)
+#define HIX2_KIR_PREFETCH_L2(ptr) HIX2_KIR_PREFETCH_L2_UNIFORM(ptr)
 
 #elif defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
-#define HIX2_KIR_PREFETCH_L1(ptr)                                                        \
-    do {                                                                                 \
-        const uint64_t _hix2_pf_va = reinterpret_cast<uint64_t>(ptr);                    \
-        uint32_t _hix2_pf_sink;                                                          \
-        asm volatile("global_load_dword %0, %1, off"                                     \
-                     : "=v"(_hix2_pf_sink)                                               \
-                     : "v"(_hix2_pf_va));                                                \
-    } while (0)
-
-#define HIX2_KIR_PREFETCH_L2(ptr)                                                        \
-    do {                                                                                 \
-        const uint64_t _hix2_pf_va = reinterpret_cast<uint64_t>(ptr);                    \
-        uint32_t _hix2_pf_sink;                                                          \
-        asm volatile("global_load_dword %0, %1, off glc dlc"                             \
-                     : "=v"(_hix2_pf_sink)                                               \
-                     : "v"(_hix2_pf_va));                                                \
-    } while (0)
-
 #define HIX2_KIR_PREFETCH_L1_UNIFORM(ptr)                                                \
     do {                                                                                 \
         const uint64_t _hix2_pf_va_s = hix2_uniform_u64<false>(                          \
             reinterpret_cast<uint64_t>(ptr));                                            \
-        uint32_t _hix2_pf_s_sink;                                                        \
-        asm volatile("s_load_dword %0, %1, 0x0"                                          \
-                     : "=s"(_hix2_pf_s_sink)                                             \
-                     : "s"(_hix2_pf_va_s));                                              \
+        asm volatile("s_load_dword null, %0, 0x0"                                       \
+                     :: "s"(_hix2_pf_va_s));                                             \
     } while (0)
 
 #define HIX2_KIR_PREFETCH_L2_UNIFORM(ptr)                                                \
     do {                                                                                 \
         const uint64_t _hix2_pf_va_s = hix2_uniform_u64<false>(                          \
             reinterpret_cast<uint64_t>(ptr));                                            \
-        uint32_t _hix2_pf_s_sink;                                                        \
-        asm volatile("s_load_dword %0, %1, 0x0 glc dlc"                                  \
-                     : "=s"(_hix2_pf_s_sink)                                             \
-                     : "s"(_hix2_pf_va_s));                                              \
+        asm volatile("s_load_dword null, %0, 0x0 glc dlc"                               \
+                     :: "s"(_hix2_pf_va_s));                                             \
     } while (0)
+
+#define HIX2_KIR_PREFETCH_L1(ptr) HIX2_KIR_PREFETCH_L1_UNIFORM(ptr)
+#define HIX2_KIR_PREFETCH_L2(ptr) HIX2_KIR_PREFETCH_L2_UNIFORM(ptr)
 
 #else
 #define HIX2_KIR_PREFETCH_L1(ptr)         ((void)(ptr))
