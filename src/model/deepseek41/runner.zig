@@ -163,12 +163,18 @@ pub const KvState = struct {
         return estimateBytesForArch(mc, rcfg, arch_spec.specFor(.gfx1030), .kfd_aql);
     }
 
-    pub fn estimateBytesForArch(
+    pub fn ringSubBatchTokens(n_ring_slots: usize, per_tok_keys: usize, m_tokens: u32) error{KvRingTooSmall}!u32 {
+        if (m_tokens == 0 or per_tok_keys == 0) return m_tokens;
+        if (n_ring_slots < per_tok_keys) return error.KvRingTooSmall;
+        return @intCast(@min(@as(usize, m_tokens), n_ring_slots / per_tok_keys));
+    }
+
+    pub fn estimateSplitForArch(
         mc: *const model_config.ModelConfig,
         rcfg: RunnerConfig,
         spec: arch_spec.ArchSpec,
         backend_kind: hal.BackendKind,
-    ) usize {
+    ) struct { arena_bytes: usize, ring_bytes: usize } {
         const kv_dim: usize = mc.head_dim; // 512
         const idx_dim: usize = mc.indexer_head_dim; // 128
         const win_cap: usize = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
@@ -199,7 +205,29 @@ pub const KvState = struct {
                 ring_vram = @intCast(pl.vram_total_bytes);
             } else |_| {}
         }
-        return win_bytes + backup_bytes + comp_bytes + ring_vram + 1024 * 1024;
+        return .{
+            .arena_bytes = win_bytes + backup_bytes + comp_bytes + 1024 * 1024,
+            .ring_bytes = ring_vram,
+        };
+    }
+
+    pub fn estimateBytesForArch(
+        mc: *const model_config.ModelConfig,
+        rcfg: RunnerConfig,
+        spec: arch_spec.ArchSpec,
+        backend_kind: hal.BackendKind,
+    ) usize {
+        const parts = estimateSplitForArch(mc, rcfg, spec, backend_kind);
+        return parts.arena_bytes + parts.ring_bytes;
+    }
+
+    pub fn estimateArenaBytesForArch(
+        mc: *const model_config.ModelConfig,
+        rcfg: RunnerConfig,
+        spec: arch_spec.ArchSpec,
+        backend_kind: hal.BackendKind,
+    ) usize {
+        return estimateSplitForArch(mc, rcfg, spec, backend_kind).arena_bytes;
     }
 
     pub fn init(device: hal.DeviceHAL, mem_kind: hal.MemKind, mc: *const model_config.ModelConfig, rcfg: RunnerConfig) !KvState {
@@ -226,13 +254,13 @@ pub const KvState = struct {
         const use_kv_i8 = (!use_ring) and rcfg.kv_i8 and !is_mtl and ((kv_dim & 31) == 0);
         const main_rb: u32 = kvMainRowBytes(@intCast(kv_dim), use_kv_i8);
         const spec0 = if (is_mtl or is_cpu) arch_spec.specFor(.gfx1030) else arch_spec.specForGfxTarget(gfx0);
-        const total = estimateBytesForArch(mc, .{
+        const total = estimateArenaBytesForArch(mc, .{
             .max_seq_len = rcfg.max_seq_len,
             .max_chunk = rcfg.max_chunk,
             .prefill_nax_min_m = rcfg.prefill_nax_min_m,
             .nax_row_chunk = rcfg.nax_row_chunk,
             .allow_no_engram = rcfg.allow_no_engram,
-            .kv_resident_tokens = 0,
+            .kv_resident_tokens = rcfg.kv_resident_tokens,
             .kv_i8 = use_kv_i8,
         }, spec0, if (is_mtl) .metal else if (is_cpu) .cpu else .kfd_aql);
 
@@ -3836,6 +3864,7 @@ pub const Runner = struct {
                 const win_layer_va = rkv.window_va + li * kv.window_cap * head_dim * 2;
                 const kv_owner_opt = lay.kv_source_slot;
                 const idx_owner_opt = lay.index_source_slot;
+                var did_ring_win_store: bool = false;
                 if (mtl != null and mtl.?.sparse_mla_mqa_nax != null and head_dim == 512) {
                     const split_k: u32 = if (m_tokens == 1) 16 else if (m_tokens <= 8) 8 else 1;
                     const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
@@ -3872,82 +3901,111 @@ pub const Runner = struct {
                     if (use_ring_now) {
                         const ko = kv_owner_opt.?;
                         const sel_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0;
-                        try self.syncRank(rk);
-                        var ks_mut = &kv.ranks[ri].kv_stream.?;
-                        try ks_mut.writeResolveItems(&.{.{
-                            .selected_va = sel_va,
-                            .pos_start = start_pos,
-                            .m_tokens = m_tokens,
-                            .ratio = ratio,
-                            .selected_k = idx_topk,
-                            .selected_stride = idx_topk,
-                            .use_sparse = if (sel_va != 0) 1 else 0,
-                        }});
-                        try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgs(ko, 1));
-                        try self.sub(rk, rk.k.mla_kv_copy_misses.?, ks_mut.copyMissesGrid(ko), ks_mut.copyMissesBlock(), ks_mut.makeCopyMissesArgs(ko));
-                    }
-                    const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, m_tokens, idx_topk, rk.mla_max_split_k);
-                    const eff_split_k: u32 = if (m_tokens <= 8) split_k else 1;
-                    if (use_ring_now) {
-                        const ko = kv_owner_opt.?;
                         const ks = &rkv.kv_stream.?;
                         const lo = ks.ownerLayout(ko);
-                        const ring_args = abi.Hix2Ds41SparseMlaMqaRingArgs{
-                            .q_va = rk.q_va,
-                            .window_va = win_layer_va,
-                            .recent_kv_va = rk.kv_va,
-                            .main_kv_va = ks.ringOwnerVa(ko),
-                            .selected_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0,
-                            .sink_va = lay.attn_sink_va,
-                            .out_va = rk.o_va,
-                            .partial_o_va = rk.mla_part_o_va,
-                            .partial_lse_va = rk.mla_part_lse_va,
-                            .res_va = ks.resVa(ko),
-                            .m_tokens = m_tokens,
-                            .start_pos = start_pos,
-                            .n_heads = n_heads_loc,
-                            .head_dim = head_dim,
-                            .window_cap = kv.window_cap,
-                            .ratio = ratio,
-                            .selected_k = idx_topk,
-                            .selected_stride = idx_topk,
-                            .prefill_kv_len = m_tokens,
-                            .split_k = eff_split_k,
-                            .scale = mla_scale,
-                            .n_rows = @intCast(lo.n_host_blocks),
-                            .n_slots = @intCast(lo.n_ring_slots),
-                            .flags = if (rkv.main_kv_is_i8) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
-                        };
+                        const per_tok_keys: usize = if (sel_va != 0)
+                            @intCast(idx_topk)
+                        else
+                            @intCast(@min((start_pos + m_tokens) / @max(ratio, 1), @as(u32, @intCast(lo.n_host_blocks))));
+                        const sub_m_max: u32 = try KvState.ringSubBatchTokens(lo.n_ring_slots, per_tok_keys, m_tokens);
                         const ring_k = if (rkv.main_kv_is_i8) rk.k.sparse_mla_mqa8_splitk_i8_ring.? else rk.k.sparse_mla_mqa8_splitk_ring.?;
-                        try self.sub(rk, ring_k, .{ (n_heads_loc + 7) / 8, m_tokens, eff_split_k }, .{ 256, 1, 1 }, ring_args);
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_ring_pos });
-                        if (eff_split_k > 1) {
-                            const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
-                                .q_va = rk.q_va,
+                        const need_mid_win_store = (sub_m_max < m_tokens);
+                        var m_off: u32 = 0;
+                        while (m_off < m_tokens) {
+                            const sub_m: u32 = @min(sub_m_max, m_tokens - m_off);
+                            const sub_sel_va: u64 = if (sel_va != 0) sel_va + @as(u64, m_off) * idx_topk * 4 else 0;
+                            const sub_q_va: u64 = rk.q_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
+                            const sub_o_va: u64 = rk.o_va + @as(u64, m_off) * n_heads_loc * head_dim * 2;
+                            const sub_kv_va: u64 = rk.kv_va + @as(u64, m_off) * head_dim * 2;
+                            try self.syncRank(rk);
+                            var ks_mut = &kv.ranks[ri].kv_stream.?;
+                            try ks_mut.writeResolveItems(&.{.{
+                                .selected_va = sub_sel_va,
+                                .pos_start = start_pos + m_off,
+                                .m_tokens = sub_m,
+                                .ratio = ratio,
+                                .selected_k = idx_topk,
+                                .selected_stride = idx_topk,
+                                .use_sparse = if (sub_sel_va != 0) 1 else 0,
+                            }});
+                            try self.sub(rk, rk.k.mla_kv_resolve_meta.?, mla_kvstream.MlaKvStream.resolveGrid(), ks_mut.resolveBlock(), ks_mut.makeResolveArgs(ko, 1));
+                            try self.sub(rk, rk.k.mla_kv_copy_misses.?, ks_mut.copyMissesGrid(ko), ks_mut.copyMissesBlock(), ks_mut.makeCopyMissesArgs(ko));
+                            const eff_split_k: u32 = if (sub_m <= 8)
+                                selectMlaSplitK(rk.live_cus, n_heads_loc, sub_m, idx_topk, rk.mla_max_split_k)
+                            else
+                                1;
+                            const ring_args = abi.Hix2Ds41SparseMlaMqaRingArgs{
+                                .q_va = sub_q_va,
                                 .window_va = win_layer_va,
-                                .recent_kv_va = rk.kv_va,
+                                .recent_kv_va = sub_kv_va,
                                 .main_kv_va = ks.ringOwnerVa(ko),
-                                .selected_va = ring_args.selected_va,
+                                .selected_va = sub_sel_va,
                                 .sink_va = lay.attn_sink_va,
-                                .out_va = rk.o_va,
+                                .out_va = sub_o_va,
                                 .partial_o_va = rk.mla_part_o_va,
                                 .partial_lse_va = rk.mla_part_lse_va,
-                                .m_tokens = m_tokens,
-                                .start_pos = start_pos,
+                                .res_va = ks.resVa(ko),
+                                .m_tokens = sub_m,
+                                .start_pos = start_pos + m_off,
                                 .n_heads = n_heads_loc,
                                 .head_dim = head_dim,
                                 .window_cap = kv.window_cap,
                                 .ratio = ratio,
                                 .selected_k = idx_topk,
                                 .selected_stride = idx_topk,
-                                .prefill_kv_len = m_tokens,
+                                .prefill_kv_len = sub_m,
                                 .split_k = eff_split_k,
                                 .scale = mla_scale,
-                                .pad0 = ring_args.flags,
+                                .n_rows = @intCast(lo.n_host_blocks),
+                                .n_slots = @intCast(lo.n_ring_slots),
+                                .flags = if (rkv.main_kv_is_i8) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
                             };
-                            try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, m_tokens, 1 }, .{ 256, 1, 1 }, red_args);
+                            try self.sub(rk, ring_k, .{ (n_heads_loc + 7) / 8, sub_m, eff_split_k }, .{ 256, 1, 1 }, ring_args);
+                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_ring_pos });
+                            if (eff_split_k > 1) {
+                                const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                                    .q_va = sub_q_va,
+                                    .window_va = win_layer_va,
+                                    .recent_kv_va = sub_kv_va,
+                                    .main_kv_va = ks.ringOwnerVa(ko),
+                                    .selected_va = ring_args.selected_va,
+                                    .sink_va = lay.attn_sink_va,
+                                    .out_va = sub_o_va,
+                                    .partial_o_va = rk.mla_part_o_va,
+                                    .partial_lse_va = rk.mla_part_lse_va,
+                                    .m_tokens = sub_m,
+                                    .start_pos = start_pos + m_off,
+                                    .n_heads = n_heads_loc,
+                                    .head_dim = head_dim,
+                                    .window_cap = kv.window_cap,
+                                    .ratio = ratio,
+                                    .selected_k = idx_topk,
+                                    .selected_stride = idx_topk,
+                                    .prefill_kv_len = sub_m,
+                                    .split_k = eff_split_k,
+                                    .scale = mla_scale,
+                                    .pad0 = ring_args.flags,
+                                };
+                                try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, sub_m, 1 }, .{ 256, 1, 1 }, red_args);
+                            }
+                            if (need_mid_win_store) {
+                                const sub_win_rows = @min(sub_m, kv.window_cap);
+                                const sub_win_skip = sub_m - sub_win_rows;
+                                try self.sub(rk, rk.k.kv_window_store, .{ sub_win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
+                                    .kv_va = sub_kv_va + @as(u64, sub_win_skip) * head_dim * 2,
+                                    .window_va = win_layer_va,
+                                    .m_tokens = sub_win_rows,
+                                    .start_pos = start_pos + m_off + sub_win_skip,
+                                    .hidden = head_dim,
+                                    .window_cap = kv.window_cap,
+                                });
+                            }
+                            m_off += sub_m;
                         }
+                        if (need_mid_win_store) did_ring_win_store = true;
                     } else {
+                        const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, m_tokens, idx_topk, rk.mla_max_split_k);
+                        const eff_split_k: u32 = if (m_tokens <= 8) split_k else 1;
                         const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
                         const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
                             .q_va = rk.q_va,
@@ -4008,15 +4066,17 @@ pub const Runner = struct {
 
                 const win_rows = @min(m_tokens, kv.window_cap);
                 const win_skip = m_tokens - win_rows;
-                try self.sub(rk, rk.k.kv_window_store, .{ win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
-                    .kv_va = rk.kv_va + @as(u64, win_skip) * head_dim * 2,
-                    .window_va = win_layer_va,
-                    .m_tokens = win_rows,
-                    .start_pos = start_pos + win_skip,
-                    .hidden = head_dim,
-                    .window_cap = kv.window_cap,
-                });
-                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .win_store_pos });
+                if (!did_ring_win_store) {
+                    try self.sub(rk, rk.k.kv_window_store, .{ win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
+                        .kv_va = rk.kv_va + @as(u64, win_skip) * head_dim * 2,
+                        .window_va = win_layer_va,
+                        .m_tokens = win_rows,
+                        .start_pos = start_pos + win_skip,
+                        .hidden = head_dim,
+                        .window_cap = kv.window_cap,
+                    });
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .win_store_pos });
+                }
 
                 try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
                     .x_va = rk.o_va,
@@ -6170,4 +6230,43 @@ test "deepseek41 recordPatch and patchDecodeGraph update AQL packets without fal
     std.mem.writeInt(u16, dg.segs[0].?.packets.items[0][4..6], 256, .little);
     Runner.patchDecodeGraphRank(&dg, &rk_dummy, &kv.ranks[0], 129, &mc);
     try std.testing.expectEqual(@as(u32, 9 * 256), std.mem.readInt(u32, dg.segs[0].?.packets.items[0][12..16], .little));
+}
+
+test "deepseek41 KvState ring-backed arena sizing avoids double-reserving full main KV" {
+    const mc = ds41_cfg.defaultModelConfig();
+    const spec = arch_spec.specFor(.gfx1030);
+    const full = KvState.estimateBytesForArch(&mc, .{
+        .max_seq_len = 262_144,
+        .kv_resident_tokens = 0,
+    }, spec, .kfd_aql);
+    const ring_split = KvState.estimateSplitForArch(&mc, .{
+        .max_seq_len = 262_144,
+        .kv_resident_tokens = 32_768,
+    }, spec, .kfd_aql);
+    const ring_total = KvState.estimateBytesForArch(&mc, .{
+        .max_seq_len = 262_144,
+        .kv_resident_tokens = 32_768,
+    }, spec, .kfd_aql);
+    try std.testing.expectEqual(ring_split.arena_bytes + ring_split.ring_bytes, ring_total);
+    try std.testing.expect(ring_split.ring_bytes > 0);
+    try std.testing.expect(ring_split.arena_bytes < full);
+    try std.testing.expect(ring_total < full);
+}
+
+test "deepseek41 ringSubBatchTokens partitions prefill batches exceeding n_ring_slots" {
+    // Union of 10 tokens * 512 selected keys = 5120 > 2048 ring slots -> sub_m = 4 (4, 4, 2).
+    const sub_m = try KvState.ringSubBatchTokens(2048, 512, 10);
+    try std.testing.expectEqual(@as(u32, 4), sub_m);
+    var off: u32 = 0;
+    var batches: usize = 0;
+    while (off < 10) {
+        const cur = @min(sub_m, 10 - off);
+        try std.testing.expect(@as(usize, cur) * 512 <= 2048);
+        off += cur;
+        batches += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), batches);
+    try std.testing.expectEqual(@as(u32, 10), off);
+    // Single token exceeding n_ring_slots returns KvRingTooSmall instead of dropping keys.
+    try std.testing.expectError(error.KvRingTooSmall, KvState.ringSubBatchTokens(256, 512, 4));
 }

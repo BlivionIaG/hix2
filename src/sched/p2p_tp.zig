@@ -707,7 +707,12 @@ pub const TpGroup = struct {
                 0;
             const hier_chunk_vecs: u64 = if (hier_g >= 2) (@as(u64, chunk) + 7 + (@as(u64, hier_g) - 1) * 8) / (8 * @as(u64, hier_g)) else 0;
             const hier_shard_bytes: u64 = hier_chunk_vecs * 8 * 2;
-            const hier_fits = (hier_g >= 2) and (self.max_bytes & 15) == 0 and (self.max_bytes / 2 >= hier_shard_bytes + 256);
+            const hier_wire_mode: u32 = if (self.coded_mode == .u4 and chunk <= 8192) 0 else 2;
+            const hier_half_slot: u64 = (self.max_bytes >> 1) & ~@as(u64, 255);
+            const hier_cross_bytes: u64 = if (hier_wire_mode == 2) hier_shard_bytes * 2 else hier_shard_bytes + 256;
+            const hier_fits = (hier_g >= 2) and (self.max_bytes & 15) == 0 and
+                (hier_half_slot >= hier_shard_bytes) and
+                (hier_half_slot + hier_cross_bytes <= self.max_bytes);
             const use_hier = (dtype == .f16) and
                 !self.host_mailbox and
                 !self.has_asymmetric_shards and
@@ -723,9 +728,8 @@ pub const TpGroup = struct {
             var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
             for (0..self.world) |r| {
                 if (use_hier) {
-                    // Measured on 8x V620 (4+4 PLX cb+d9): coded_u4 wins at M=1 (<=8192 elems: 35.2us vs 40.7us flat),
-                    // while raw_f16 dominates at M>=8 (80KiB: 50.9us vs 84.6us flat = 1.66x; 640KiB: 196us vs 214us flat).
-                    const wire_mode: u32 = if (chunk <= 8192 and self.coded_mode != .off) 0 else 2;
+                    // Default to exact FP32 cross-island subtotals (mode 2) with ascending rank/island order.
+                    const wire_mode: u32 = hier_wire_mode;
                     const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
                     const args = abi.Hix2P2pAllReduceArgs{
                         .p2p_state_va = self.state_vas[r],
