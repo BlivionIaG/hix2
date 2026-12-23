@@ -25,6 +25,7 @@ const ds41_cfg = @import("config.zig");
 const engram_mod = @import("engram.zig");
 const mtp_mod = @import("mtp.zig");
 const ds41_loader = @import("loader.zig");
+const trellismx_mod = @import("trellismx.zig");
 
 const SafetensorsDir = st_dir_mod.SafetensorsDir;
 const VramArena = arena_mod.VramArena;
@@ -77,6 +78,7 @@ pub const QuantMode = enum {
     mxfp4,
     mxfp8,
     mxfp4_mxfp8,
+    trellismx,
 
     pub fn fromModelConfig(mc: *const model_config.ModelConfig) !QuantMode {
         if (mc.quant_format.isHi2V6()) return .hi2_v6;
@@ -84,6 +86,7 @@ pub const QuantMode = enum {
             .mxfp4 => .mxfp4,
             .mxfp8 => .mxfp8,
             .mxfp4_mxfp8 => .mxfp4_mxfp8,
+            .trellismx => .trellismx,
             else => error.UnsupportedQuantMethod,
         };
     }
@@ -91,7 +94,7 @@ pub const QuantMode = enum {
     pub fn expertFormat(self: QuantMode) expert_pager.Ds41ExpertFormat {
         return switch (self) {
             .hi2_v6 => .hi2v6,
-            .mxfp4, .mxfp4_mxfp8 => .mxfp4,
+            .mxfp4, .mxfp4_mxfp8, .trellismx => .mxfp4,
             .mxfp8 => .mxfp8,
         };
     }
@@ -132,16 +135,26 @@ pub const DenseFloatMatrixGpu = struct {
     fp16_range_safe: bool = true,
 };
 
+pub const I8BlkMatrixGpu = struct {
+    w_i8_va: u64,
+    blk_sc_va: u64,
+    rows: u32,
+    cols: u32,
+    blk_k: u32 = 64,
+};
+
 pub const Ds41Mat = union(enum) {
     hi2v6: Hi2MatrixGpu,
     mxfp4: MxfpMatrixGpu,
     mxfp8: MxfpMatrixGpu,
+    i8_blk: I8BlkMatrixGpu,
     f16_or_bf16: DenseFloatMatrixGpu,
 
     pub fn rows(self: Ds41Mat) u32 {
         return switch (self) {
             .hi2v6 => |m| m.desc.r_total,
             .mxfp4, .mxfp8 => |m| m.rows,
+            .i8_blk => |m| m.rows,
             .f16_or_bf16 => |m| m.rows,
         };
     }
@@ -150,6 +163,7 @@ pub const Ds41Mat = union(enum) {
         return switch (self) {
             .hi2v6 => |m| m.desc.k_cols,
             .mxfp4, .mxfp8 => |m| m.cols,
+            .i8_blk => |m| m.cols,
             .f16_or_bf16 => |m| m.cols,
         };
     }
@@ -214,6 +228,7 @@ pub const Ds41ExpertBank = union(enum) {
         moe_resident: bool = true,
         moe_pool_layer_idx: u32 = 0,
     },
+    trellismx: trellismx_mod.TrellisBankGpu,
 };
 
 pub const MhcGpu = struct {
@@ -287,6 +302,8 @@ pub fn planTpShardingEx(
     const o_groups_loc = o_groups / tp_world;
     const quant_align: u32 = if (mc.quant_format.isHi2V6())
         @max(@as(u32, mc.hi2_rot_in), 16)
+    else if (mc.quant_format == .trellismx)
+        64
     else
         32;
 
@@ -1366,6 +1383,57 @@ pub fn extractSlicedMxfp(
     };
 }
 
+fn finalizeSlicedMxfpMat(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *VramArena,
+    sl: SlicedMxfpHost,
+    convert_i8_blk64: bool,
+) !Ds41Mat {
+    if (sl.is_unquantized) {
+        const s = try arena.allocUpload(device, sl.q_bytes, 256);
+        return .{ .f16_or_bf16 = .{
+            .va = s.va,
+            .rows = sl.rows,
+            .cols = sl.cols,
+            .is_bf16 = sl.is_bf16,
+            .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
+        } };
+    }
+    if (convert_i8_blk64 and !sl.is_fp4 and (sl.cols % 64) == 0 and sl.group_size > 0 and (64 % sl.group_size) == 0) {
+        var conv = try trellismx_mod.convertMxfp8ToInt8Blk64(
+            allocator,
+            sl.q_bytes,
+            sl.sc_bytes,
+            sl.rows,
+            sl.cols,
+            sl.group_size,
+            sl.scale_mode,
+        );
+        defer conv.deinit();
+        const q_slice = try arena.allocUpload(device, std.mem.sliceAsBytes(conv.w_i8), 256);
+        const sc_slice = try arena.allocUpload(device, std.mem.sliceAsBytes(conv.blk_sc_f16), 256);
+        return .{ .i8_blk = .{
+            .w_i8_va = q_slice.va,
+            .blk_sc_va = sc_slice.va,
+            .rows = conv.rows,
+            .cols = conv.cols,
+            .blk_k = 64,
+        } };
+    }
+    const q_slice = try arena.allocUpload(device, sl.q_bytes, 256);
+    const sc_slice = try arena.allocUpload(device, sl.sc_bytes, 256);
+    const gm = MxfpMatrixGpu{
+        .b_q_va = q_slice.va,
+        .b_sc_va = sc_slice.va,
+        .rows = sl.rows,
+        .cols = sl.cols,
+        .group_size = sl.group_size,
+        .scale_mode = sl.scale_mode,
+    };
+    return if (sl.is_fp4) .{ .mxfp4 = gm } else .{ .mxfp8 = gm };
+}
+
 fn loadMxfpMatFromSource(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1374,6 +1442,7 @@ fn loadMxfpMatFromSource(
     mc: *const model_config.ModelConfig,
     prefix: []const u8,
     slice_spec: MatrixSliceSpec,
+    convert_i8_blk64: bool,
 ) !Ds41Mat {
     var lk = try openMxfpMatrix(allocator, src, mc, prefix);
     defer lk.deinit();
@@ -1396,27 +1465,7 @@ fn loadMxfpMatFromSource(
     );
     defer sl.deinit();
 
-    if (sl.is_unquantized) {
-        const s = try arena.allocUpload(device, sl.q_bytes, 256);
-        return .{ .f16_or_bf16 = .{
-            .va = s.va,
-            .rows = sl.rows,
-            .cols = sl.cols,
-            .is_bf16 = sl.is_bf16,
-            .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
-        } };
-    }
-    const q_slice = try arena.allocUpload(device, sl.q_bytes, 256);
-    const sc_slice = try arena.allocUpload(device, sl.sc_bytes, 256);
-    const gm = MxfpMatrixGpu{
-        .b_q_va = q_slice.va,
-        .b_sc_va = sc_slice.va,
-        .rows = sl.rows,
-        .cols = sl.cols,
-        .group_size = sl.group_size,
-        .scale_mode = sl.scale_mode,
-    };
-    return if (sl.is_fp4) .{ .mxfp4 = gm } else .{ .mxfp8 = gm };
+    return finalizeSlicedMxfpMat(allocator, device, arena, sl, convert_i8_blk64);
 }
 
 fn loadHi2BlobSliced(
@@ -1492,6 +1541,7 @@ fn loadDs41Mat(
     src: TensorSource,
     mc: *const model_config.ModelConfig,
     qmode: QuantMode,
+    is_metal: bool,
     prefix: []const u8,
     slice_spec: MatrixSliceSpec,
 ) !Ds41Mat {
@@ -1501,7 +1551,7 @@ fn loadDs41Mat(
         defer allocator.free(blob);
         return .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, arena, blob, true) };
     }
-    return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec);
+    return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec, !is_metal and qmode == .trellismx);
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,6 +1669,7 @@ fn measureLayerDenseBytes(
 
 fn measureLayerExpertGeom(
     allocator: std.mem.Allocator,
+    model_path: []const u8,
     src: TensorSource,
     mc: *const model_config.ModelConfig,
     qmode: QuantMode,
@@ -1626,6 +1677,25 @@ fn measureLayerExpertGeom(
     layer: u32,
 ) !expert_pager.Ds41LayerGeom {
     var nb: [256]u8 = undefined;
+    if (qmode == .trellismx) {
+        if (src != .dir) return error.UnsupportedPackFormat;
+        const total_b = try trellismx_mod.measureLayerTrellisBytes(
+            allocator,
+            model_path,
+            layer,
+            mc.n_routed_experts,
+            mc.hidden_size,
+            plan.moe_inter_local,
+            plan.tp_world,
+            plan.tp_rank,
+            plan.moe_is_ep,
+        );
+        const ne_loc = @max(@as(usize, plan.n_experts_local), 1);
+        return .{
+            .slot_stride_bytes = align256(@max((total_b + ne_loc - 1) / ne_loc, 256)),
+            .total_expert_bytes = align256(@max(total_b, 256)),
+        };
+    }
     if (qmode == .hi2_v6) {
         if (src != .dir) return error.UnsupportedPackFormat;
         var max_expert_bytes: usize = 0;
@@ -1782,6 +1852,9 @@ pub fn measureModelFootprintEx(
         break :blk .{ .pack = &(pack_opt.?) };
     } else blk: {
         dir_opt = try SafetensorsDir.open(allocator, model_path);
+        if (qmode == .trellismx) {
+            _ = try dir_opt.?.applyOverlayIfExists("model-qad-engram-norm-delta.safetensors");
+        }
         break :blk .{ .dir = &(dir_opt.?) };
     };
     const mc = try resolveEffectiveModelConfig(src, mc_in);
@@ -1807,9 +1880,9 @@ pub fn measureModelFootprintEx(
         else
             0;
         dense_b += (try measureLayerDenseBytes(src, &mc, qmode, plan, l)) + engram_b;
-        const g = try measureLayerExpertGeom(allocator, src, &mc, qmode, plan, l);
+        const g = try measureLayerExpertGeom(allocator, model_path, src, &mc, qmode, plan, l);
         layer_geoms[li] = g;
-        const layer_res_exp = if (qmode == .hi2_v6)
+        const layer_res_exp = if (qmode == .hi2_v6 or qmode == .trellismx)
             (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * plan.n_experts_local)
         else
             expert_pager.Ds41MoePager.computeMxfpLayout(g, plan.n_experts_local).total_bytes;
@@ -1866,7 +1939,7 @@ pub fn loadFromDirWithOptions(
     out_log: anytype,
 ) !DeepSeek41Weights {
     if (isUnsupportedPackPath(model_dir)) return error.UnsupportedPackFormat;
-    if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp()) return error.UnsupportedQuantMethod;
+    if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp() and !mc.quant_format.isTrellisMx()) return error.UnsupportedQuantMethod;
     return loadFromPathEx(allocator, io, device, 0, mem_kind, model_dir, mc, 1, 0, null, opts, out_log);
 }
 
@@ -1997,11 +2070,14 @@ pub fn loadFromPathEx(
     defer if (pack_opt) |*p| p.deinit();
 
     const src: TensorSource = if (std.mem.endsWith(u8, model_path, ".hix2pack")) blk: {
-        if (qmode == .hi2_v6 or is_metal) return error.UnsupportedPackFormat;
+        if (qmode == .hi2_v6 or qmode == .trellismx or is_metal) return error.UnsupportedPackFormat;
         pack_opt = try hix2pack.Hix2PackStream.open(allocator, model_path, false, false);
         break :blk .{ .pack = &(pack_opt.?) };
     } else blk: {
         dir_opt = try SafetensorsDir.open(allocator, model_path);
+        if (qmode == .trellismx) {
+            _ = try dir_opt.?.applyOverlayIfExists("model-qad-engram-norm-delta.safetensors");
+        }
         break :blk .{ .dir = &(dir_opt.?) };
     };
     const mc = try resolveEffectiveModelConfig(src, mc_in);
@@ -2109,11 +2185,12 @@ pub fn loadFromPathEx(
         (oc.vram_budget_mb > 0 or oc.vram_slots_per_layer > 0 or oc.vram_slots_total > 0)
     else
         false;
+    if (want_pager and qmode == .trellismx) return error.UnsupportedQuantMethod;
 
     const layer_geoms = try allocator.alloc(expert_pager.Ds41LayerGeom, mc.num_hidden_layers);
     defer allocator.free(layer_geoms);
     for (0..mc.num_hidden_layers) |li| {
-        layer_geoms[li] = try measureLayerExpertGeom(allocator, src, &mc, qmode, plan, @intCast(li));
+        layer_geoms[li] = try measureLayerExpertGeom(allocator, model_path, src, &mc, qmode, plan, @intCast(li));
     }
 
     var pager_opt: ?*expert_pager.Ds41MoePager = null;
@@ -2284,7 +2361,7 @@ pub fn loadFromPathEx(
         var nb: [256]u8 = undefined;
         const l: u32 = @intCast(li);
         const engram_slot: ?usize = if (engram_rt_opt) |*er| er.layout.slotForLayer(l) else null;
-        const is_moe_resident = (qmode == .hi2_v6) or (!is_metal) or (l < resident_moe_layers);
+        const is_moe_resident = (qmode == .hi2_v6 or qmode == .trellismx) or (!is_metal) or (l < resident_moe_layers);
         const engram_b: usize = if (engram_slot != null and dir_opt != null)
             try measureEngramLayerBytes(allocator, &dir_opt.?, l, tp_world)
         else
@@ -2292,7 +2369,7 @@ pub fn loadFromPathEx(
         const dense_b = try measureLayerDenseBytes(src, &mc, qmode, plan, l);
         const resident_exp_b: usize = if (pager_opt == null and is_moe_resident) blk_rb: {
             const g = layer_geoms[li];
-            break :blk_rb if (qmode == .hi2_v6)
+            break :blk_rb if (qmode == .hi2_v6 or qmode == .trellismx)
                 (if (g.total_expert_bytes > 0) g.total_expert_bytes else g.slot_stride_bytes * ne_loc) + 256 * 1024
             else
                 expert_pager.Ds41MoePager.computeMxfpLayout(g, ne_loc).total_bytes + 256 * 1024;
@@ -2349,7 +2426,7 @@ pub fn loadFromPathEx(
             break :blk full_va + @as(u64, plan.head_start) * 4;
         };
 
-        const wq_a = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_a", .{l}), .{});
+        const wq_a = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_a", .{l}), .{});
         const wq_b = try loadDs41Mat(
             allocator,
             device,
@@ -2357,10 +2434,11 @@ pub fn loadFromPathEx(
             src,
             &mc,
             qmode,
+            is_metal,
             try std.fmt.bufPrint(&nb, "layers.{d}.attn.wq_b", .{l}),
             .{ .row_start = plan.head_start * hd, .row_count = plan.n_heads_local * hd },
         );
-        const wkv = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wkv", .{l}), .{});
+        const wkv = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, try std.fmt.bufPrint(&nb, "layers.{d}.attn.wkv", .{l}), .{});
         const wo_b = try loadDs41Mat(
             allocator,
             device,
@@ -2368,6 +2446,7 @@ pub fn loadFromPathEx(
             src,
             &mc,
             qmode,
+            is_metal,
             try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_b", .{l}),
             .{ .col_start = plan.o_group_start * o_rank, .col_count = plan.o_groups_local * o_rank },
         );
@@ -2417,28 +2496,7 @@ pub fn loadFromPathEx(
                     .{ .row_start = g_global * o_rank, .row_count = o_rank },
                 );
                 defer sl.deinit();
-                if (sl.is_unquantized) {
-                    const s = try l_arena.allocUpload(device, sl.q_bytes, 256);
-                    wo_a_groups[gl] = .{ .f16_or_bf16 = .{
-                        .va = s.va,
-                        .rows = sl.rows,
-                        .cols = sl.cols,
-                        .is_bf16 = sl.is_bf16,
-                        .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
-                    } };
-                } else {
-                    const q_slice = try l_arena.allocUpload(device, sl.q_bytes, 256);
-                    const sc_slice = try l_arena.allocUpload(device, sl.sc_bytes, 256);
-                    const gm = MxfpMatrixGpu{
-                        .b_q_va = q_slice.va,
-                        .b_sc_va = sc_slice.va,
-                        .rows = sl.rows,
-                        .cols = sl.cols,
-                        .group_size = sl.group_size,
-                        .scale_mode = sl.scale_mode,
-                    };
-                    wo_a_groups[gl] = if (sl.is_fp4) .{ .mxfp4 = gm } else .{ .mxfp8 = gm };
-                }
+                wo_a_groups[gl] = try finalizeSlicedMxfpMat(allocator, device, &l_arena, sl, !is_metal and qmode == .trellismx);
             }
         }
         const wo_a_descs_va: u64 = if (qmode == .hi2_v6) blk: {
@@ -2454,9 +2512,9 @@ pub fn loadFromPathEx(
 
         var comp_opt: ?CompressorGpu = null;
         if (is_kv_src) {
-            const c_wkv = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wkv", .{l}), .{});
+            const c_wkv = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wkv", .{l}), .{});
             const c_wgate = if (ratio > 1)
-                try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wgate", .{l}), .{})
+                try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.wgate", .{l}), .{})
             else
                 null;
             var c_norm_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn.compressor.norm.weight", .{l}));
@@ -2467,13 +2525,13 @@ pub fn loadFromPathEx(
 
         var idx_opt: ?IndexerGpu = null;
         if (is_idx_src) {
-            const i_qb = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wq_b", .{l}), .{});
-            const i_wp = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.weights_proj", .{l}), .{});
+            const i_qb = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wq_b", .{l}), .{});
+            const i_wp = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.weights_proj", .{l}), .{});
             var i_wk: ?Ds41Mat = null;
             var kn_va: u64 = 0;
             var kn_bf16 = true;
             if (is_kv_src) {
-                i_wk = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wk", .{l}), .{});
+                i_wk = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.wk", .{l}), .{});
                 var kn_tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.attn.indexer.k_norm.weight", .{l}));
                 defer kn_tv.deinit();
                 const kn = try uploadNormF16OrBf16(allocator, device, &l_arena, kn_tv);
@@ -2522,6 +2580,7 @@ pub fn loadFromPathEx(
                 src,
                 &mc,
                 qmode,
+                is_metal,
                 try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w1", .{l}),
                 .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
             );
@@ -2532,6 +2591,7 @@ pub fn loadFromPathEx(
                 src,
                 &mc,
                 qmode,
+                is_metal,
                 try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{l}),
                 .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
             );
@@ -2542,6 +2602,7 @@ pub fn loadFromPathEx(
                 src,
                 &mc,
                 qmode,
+                is_metal,
                 try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{l}),
                 .{ .col_start = plan.shared_inter_start, .col_count = plan.shared_inter_local },
             );
@@ -2554,7 +2615,24 @@ pub fn loadFromPathEx(
 
         const w1_spec = MatrixSliceSpec{ .row_start = plan.moe_inter_start, .row_count = plan.moe_inter_local };
         const w2_spec = MatrixSliceSpec{ .col_start = plan.moe_inter_start, .col_count = plan.moe_inter_local };
-        const experts_bank: Ds41ExpertBank = if (qmode == .hi2_v6) blk_hi2: {
+        const experts_bank: Ds41ExpertBank = if (qmode == .trellismx) blk_trellis: {
+            if (is_metal or src != .dir) return error.UnsupportedQuantMethod;
+            const tb = try trellismx_mod.loadLayerTrellisBank(
+                allocator,
+                device,
+                &l_arena,
+                model_path,
+                l,
+                mc.n_routed_experts,
+                mc.hidden_size,
+                plan.moe_inter_local,
+                plan.moe_inter_start,
+                tp_world,
+                tp_rank,
+                plan.moe_is_ep,
+            );
+            break :blk_trellis .{ .trellismx = tb };
+        } else if (qmode == .hi2_v6) blk_hi2: {
             var w1_d0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc);
             var w2_d0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc);
             var has_blk = false;
@@ -3675,7 +3753,7 @@ test "deepseek41 HI2 footprint uses exact total_expert_bytes and proportional sh
     var sdir = try SafetensorsDir.open(allocator, tmp_dir);
     defer sdir.deinit();
     const plan = try planTpSharding(&mc, 1, 0);
-    const geom = try measureLayerExpertGeom(allocator, .{ .dir = &sdir }, &mc, .hi2_v6, plan, 0);
+    const geom = try measureLayerExpertGeom(allocator, tmp_dir, .{ .dir = &sdir }, &mc, .hi2_v6, plan, 0);
     try std.testing.expect(geom.total_expert_bytes > 0);
     try std.testing.expect(geom.total_expert_bytes < geom.slot_stride_bytes * 4);
 }
@@ -3795,4 +3873,35 @@ test "deepseek41 extractSlicedMxfp expands 32x32 tiled MXFP8 scales and slices r
     try std.testing.expectEqual(@as(u32, 4), sliced.rows);
     try std.testing.expectEqual(@as(u32, 32), sliced.cols);
     try std.testing.expectEqualSlices(u8, &.{ 102, 102, 112, 112 }, sliced.sc_bytes);
+}
+
+test "deepseek41 TrellisMX TP=8 sharding keeps 64-element blk_k alignment and EP=8" {
+    var mc = model_config.ModelConfig{};
+    mc.arch = .deepseek41;
+    mc.quant_format = .trellismx;
+    mc.hidden_size = 5120;
+    mc.num_attention_heads = 64;
+    mc.head_dim = 512;
+    mc.q_lora_rank = 1536;
+    mc.o_lora_rank = 512;
+    mc.o_groups = 16;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+    mc.n_routed_experts = 384;
+    mc.vocab_size = 129_280;
+
+    try std.testing.expectEqual(QuantMode.trellismx, try QuantMode.fromModelConfig(&mc));
+    const plan = try planTpSharding(&mc, 8, 2);
+    try std.testing.expect(plan.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 48), plan.n_experts_local);
+    try std.testing.expectEqual(@as(u32, 2304), plan.moe_inter_local);
+    try std.testing.expect(plan.shared_active);
+    try std.testing.expect(plan.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 576), plan.shared_inter_local);
+    try std.testing.expectEqual(@as(u32, 0), plan.shared_inter_local % 64);
+    try std.testing.expect(plan.head_sharded);
+
+    const plan_odd = try planTpSharding(&mc, 8, 3);
+    try std.testing.expect(!plan_odd.shared_active);
+    try std.testing.expectEqual(@as(u32, 48), plan_odd.n_experts_local);
 }

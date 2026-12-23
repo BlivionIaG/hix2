@@ -19,6 +19,7 @@ pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const weights_mod = @import("weights.zig");
+const trellismx_mod = @import("trellismx.zig");
 const test_ops = @import("test_ops.zig");
 
 const VramArena = arena_mod.VramArena;
@@ -94,8 +95,10 @@ pub fn validateRunnerConfigEx(
     allow_no_engram: bool,
     backend_kind: hal.BackendKind,
 ) !void {
-    _ = backend_kind;
-    if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp()) {
+    if (mc.quant_format.isTrellisMx() and backend_kind == .metal) {
+        return error.UnsupportedQuantMethod;
+    }
+    if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp() and !mc.quant_format.isTrellisMx()) {
         return error.UnsupportedQuantMethod;
     }
     try validateEngramSupport(mc, allow_no_engram);
@@ -478,8 +481,10 @@ const DecodePatch = struct {
         kv_comp_out,
         kv_rmsnorm,
         kv_quant_x,
+        kv_quant_i8_row_x,
         kv_quant_i8_dst,
         kv_idx_wk_out,
+        kv_i8_blk_wk_out,
         kv_dense_wk,
         kv_mxfp8_wk,
         kv_mxfp4_wk,
@@ -713,6 +718,15 @@ pub const Ds41Kernels = struct {
     mxfp8_moe_w8a16_gemm_32x128: ?hal.KernelDesc = null,
     mxfp_moe_sort_1cta: ?hal.KernelDesc = null,
 
+    // RDNA TrellisMX kernels
+    trellis_input_boundary_i8: ?hal.KernelDesc = null,
+    trellis_inter_boundary_i8: ?hal.KernelDesc = null,
+    trellis_output_accum: ?hal.KernelDesc = null,
+    trellis_gemv_grouped: ?hal.KernelDesc = null,
+    trellis_moe_gemm: ?hal.KernelDesc = null,
+    trellis_quant_i8_row: ?hal.KernelDesc = null,
+    trellis_i8_blk64_gemv: ?hal.KernelDesc = null,
+
     pub fn load(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -800,46 +814,57 @@ pub const Ds41Kernels = struct {
             out.mega_verify_slice_m8_tp_k = device.getKernel(mega_mod, "hix2_dsv41_verify_slice_v6_tp_m8") catch null;
         } else |_| {}
 
-        if (qmode == .hi2_v6) {
-            const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
+        if (qmode == .hi2_v6 or qmode == .trellismx) {
             const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
             const qmoe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
-            out.v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8");
-            out.v5_fwht_quant_multirow = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_multirow");
-            out.v6_gemv_a8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8");
-            out.v6_gemv_a8_cta_sk4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cta_sk4");
-            out.v6_gemv_a8_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m4");
-            out.v6_gemv_a8_m6 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m6");
-            out.v6_gemv_a8_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m8");
-            out.v6_gemv_a8_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_grouped");
-            out.v6_gemv_a8_cid18_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m4");
-            out.v6_gemv_a8_cid18_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m8");
-            out.v6_gemv_a8_cid2_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid2_soa_m4");
-            out.v6_gemv_a8_cid2_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid2_soa_m8");
-            out.v6_gemv_a8_cid5_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid5_soa_m4");
-            out.v6_gemv_a8_cid5_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid5_soa_m8");
-            out.v6_gemv_a8_cid6_soa_m4 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m4") catch null;
-            out.v6_gemv_a8_cid6_soa_m8 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m8") catch null;
-            out.v6_gemv_a8_cid6_soa_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_grouped") catch null;
-            out.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
-            out.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
-            out.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
-            out.v6_gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64");
-            out.v6_gemm_a8_bm32_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_plain8");
-            out.v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8");
-            out.v6_gemm_a8_bm64_bn128_cid18 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid18");
-            out.v6_gemm_a8_bm64_bn128_cid2 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid2");
-            out.v6_gemm_a8_bm64_bn128_cid5 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid5");
-            out.v6_gemm_a8_bm64_bn128_soa = device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_soa") catch null;
-            out.v6_gemm_a8_bm32_bn128_soa = device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_soa") catch null;
-            out.v6_decode_i8_soa_coop = device.getKernel(v6_mod, "hix2_v6_decode_to_i8_soa_coop") catch null;
-            out.v6_decode_i8_nosoa = device.getKernel(v6_mod, "hix2_v6_decode_to_i8_nosoa") catch null;
-            out.v6_pf_dot4_64x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64") catch null;
             out.v6_pf_dot4_64x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_blk") catch null;
-            out.v6_pf_dot4_32x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64") catch null;
             out.v6_pf_dot4_32x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_blk") catch null;
             out.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
             out.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
+            if (qmode == .hi2_v6) {
+                const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
+                out.v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8");
+                out.v5_fwht_quant_multirow = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_multirow");
+                out.v6_gemv_a8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8");
+                out.v6_gemv_a8_cta_sk4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cta_sk4");
+                out.v6_gemv_a8_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m4");
+                out.v6_gemv_a8_m6 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m6");
+                out.v6_gemv_a8_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m8");
+                out.v6_gemv_a8_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_grouped");
+                out.v6_gemv_a8_cid18_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m4");
+                out.v6_gemv_a8_cid18_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m8");
+                out.v6_gemv_a8_cid2_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid2_soa_m4");
+                out.v6_gemv_a8_cid2_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid2_soa_m8");
+                out.v6_gemv_a8_cid5_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid5_soa_m4");
+                out.v6_gemv_a8_cid5_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid5_soa_m8");
+                out.v6_gemv_a8_cid6_soa_m4 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m4") catch null;
+                out.v6_gemv_a8_cid6_soa_m8 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m8") catch null;
+                out.v6_gemv_a8_cid6_soa_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_grouped") catch null;
+                out.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
+                out.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
+                out.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
+                out.v6_gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64");
+                out.v6_gemm_a8_bm32_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_plain8");
+                out.v6_gemm_a8_bm64_bn128_plain8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_plain8");
+                out.v6_gemm_a8_bm64_bn128_cid18 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid18");
+                out.v6_gemm_a8_bm64_bn128_cid2 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid2");
+                out.v6_gemm_a8_bm64_bn128_cid5 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_cid5");
+                out.v6_gemm_a8_bm64_bn128_soa = device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_bn128_soa") catch null;
+                out.v6_gemm_a8_bm32_bn128_soa = device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm32_bn128_soa") catch null;
+                out.v6_decode_i8_soa_coop = device.getKernel(v6_mod, "hix2_v6_decode_to_i8_soa_coop") catch null;
+                out.v6_decode_i8_nosoa = device.getKernel(v6_mod, "hix2_v6_decode_to_i8_nosoa") catch null;
+                out.v6_pf_dot4_64x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64") catch null;
+                out.v6_pf_dot4_32x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64") catch null;
+            } else {
+                const tm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_trellismx.hsaco");
+                out.trellis_input_boundary_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_input_boundary_i8");
+                out.trellis_inter_boundary_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_inter_boundary_i8");
+                out.trellis_output_accum = try device.getKernel(tm_mod, "hix2_ds41_trellismx_output_accum");
+                out.trellis_gemv_grouped = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
+                out.trellis_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
+                out.trellis_quant_i8_row = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
+                out.trellis_i8_blk64_gemv = try device.getKernel(tm_mod, "hix2_ds41_i8_blk64_gemv");
+            }
         } else {
             const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
             const m5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mistral5_ops.hsaco");
@@ -969,6 +994,8 @@ pub const RankState = struct {
     host_wave_rids: []u32 = &.{},
     host_wave_wts: []f32 = &.{},
     host_uniq_eids: []u32 = &.{},
+    trellis_lut_e2m1_va: u64 = 0,
+    trellis_lut_e4m3_va: u64 = 0,
 };
 
 const MegaKvSessionSet = struct {
@@ -1113,7 +1140,7 @@ pub const Runner = struct {
         const up_buf_bytes: usize = @max(m * tk * inter_loc, m * sh_inter_loc) * 2;
         const max_pairs: usize = m * tk;
         const ne: usize = @max(@as(usize, mc.n_routed_experts), 1);
-        const need_i8_act = (quant_mode == .hi2_v6);
+        const need_i8_act = (quant_mode == .hi2_v6 or quant_mode == .trellismx);
         const max_comp_len = maxCompressedLen(mc, rcfg.max_seq_len);
 
         var tot: usize = 0;
@@ -1129,7 +1156,7 @@ pub const Runner = struct {
             tot += m * @max(mc.q_lora_rank, @max(inter_loc, sh_inter_loc)) + 256; // x_i8_alt
             tot += m * 4 + 256; // x_sc_alt
         }
-        if (is_metal or need_i8_act) {
+        if (is_metal or quant_mode == .hi2_v6) {
             tot += w_i8_pf_bytes + 256; // w_i8_pf
         }
         if (!is_metal and need_i8_act and util.env.getW4A4Prefill()) {
@@ -1138,6 +1165,9 @@ pub const Runner = struct {
             tot += m * w4_g_a * 4 * 2 + 512; // w4a4_sa + w4a4_zp
             tot += 2048 * (nax_k / 2) + 256; // w4a4_wq
             tot += 2048 * w4_g_a * 2 * 2 + 512; // w4a4_ws (f16) + w4a4_sumq (i16)
+        }
+        if (!is_metal and quant_mode == .trellismx) {
+            tot += 96 * 1024 + 512; // trellis_lut_e2m1 (32 KiB) + trellis_lut_e4m3 (64 KiB)
         }
         tot += m * mc.q_lora_rank * 2 + 256; // qr
         tot += m * n_heads_loc * mc.head_dim * 2 * 2 + 512; // q, o
@@ -1318,7 +1348,7 @@ pub const Runner = struct {
             const o_tot_loc: usize = o_groups_loc * w_r.mc.o_lora_rank;
             const inter_loc: usize = plan_r.moe_inter_local;
             const sh_inter_loc: usize = plan_r.shared_inter_local;
-            const need_i8_act = (w_r.quant_mode == .hi2_v6);
+            const need_i8_act = (w_r.quant_mode == .hi2_v6 or w_r.quant_mode == .trellismx);
             const max_k_act: usize = @max(h, @max(mc.q_lora_rank, @max(o_tot_loc, @max(inter_loc, sh_inter_loc))));
             const nax_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), @max(inter, sh_inter))));
             const gate_buf_bytes: usize = @max(m * tk * inter_loc, @max(@as(usize, 2), m) * sh_inter_loc) * 2;
@@ -1349,7 +1379,7 @@ pub const Runner = struct {
             const x_sc_va: u64 = if (need_i8_act) (try arena.alloc(m * x_sc_slots * 4, 256)).va else 0;
             const x_i8_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * @max(mc.q_lora_rank, @max(inter_loc, sh_inter_loc)), 256)).va else 0;
             const x_sc_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * 4, 256)).va else 0;
-            const w_i8_pf_va: u64 = if (is_metal or need_i8_act) (try arena.alloc(w_i8_pf_bytes, 256)).va else 0;
+            const w_i8_pf_va: u64 = if (is_metal or w_r.quant_mode == .hi2_v6) (try arena.alloc(w_i8_pf_bytes, 256)).va else 0;
             const use_w4a4_alloc = (!is_metal and need_i8_act and util.env.getW4A4Prefill());
             const w4_g_a: usize = (nax_k + 31) / 32;
             const w4a4_aq_va: u64 = if (use_w4a4_alloc) (try arena.alloc(m * (nax_k / 2), 256)).va else 0;
@@ -1358,6 +1388,13 @@ pub const Runner = struct {
             const w4a4_wq_va: u64 = if (use_w4a4_alloc) (try arena.alloc(2048 * (nax_k / 2), 256)).va else 0;
             const w4a4_ws_va: u64 = if (use_w4a4_alloc) (try arena.alloc(2048 * w4_g_a * 2, 256)).va else 0;
             const w4a4_sumq_va: u64 = if (use_w4a4_alloc) (try arena.alloc(2048 * w4_g_a * 2, 256)).va else 0;
+            var trellis_lut_e2m1_va: u64 = 0;
+            var trellis_lut_e4m3_va: u64 = 0;
+            if (!is_metal and w_r.quant_mode == .trellismx) {
+                const luts = trellismx_mod.buildTrellisMxLuts();
+                trellis_lut_e2m1_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(&luts.e2m1_u32), 256)).va;
+                trellis_lut_e4m3_va = (try arena.allocUpload(device, &luts.e4m3_u8, 256)).va;
+            }
             const qr_va = (try arena.alloc(m * mc.q_lora_rank * 2, 256)).va;
             const q_va = (try arena.alloc(m * n_heads_loc * mc.head_dim * 2, 256)).va;
             const kv_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
@@ -1539,6 +1576,8 @@ pub const Runner = struct {
                 .kv_va = kv_va,
                 .q_idx_va = q_idx_va,
                 .q_idx_i8_va = q_idx_i8_va,
+                .trellis_lut_e2m1_va = trellis_lut_e2m1_va,
+                .trellis_lut_e4m3_va = trellis_lut_e4m3_va,
                 .q_idx_sc_va = q_idx_sc_va,
                 .w_idx_va = w_idx_va,
                 .scores_va = scores_va,
@@ -2221,7 +2260,7 @@ pub const Runner = struct {
                 const le: u32 = if (is_ep) (geid / ep_w) else geid;
                 if (std.mem.indexOfScalar(u32, wave_slice, le) != null) {
                     rk.host_wave_rids[pi] = switch (lay.experts) {
-                        .hi2v6 => le,
+                        .hi2v6, .trellismx => le,
                         .mxfp => if (pager_opt) |ep| ep.expertVramSlot(li, le).? else le,
                     };
                 } else {
@@ -2231,6 +2270,7 @@ pub const Runner = struct {
             try self.device.copyH2D(rk.scratch_arena.buf, rk.eids_s.offset, std.mem.sliceAsBytes(rk.host_wave_rids[0..pairs]));
             const n_exp_arg: u32 = switch (lay.experts) {
                 .hi2v6 => |eb| eb.n_experts_local,
+                .trellismx => |eb| eb.n_experts_local,
                 .mxfp => |eb| eb.n_vram_slots,
             };
             try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs);
@@ -2269,6 +2309,18 @@ pub const Runner = struct {
     }
 
     fn quantizeAct(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
+        if (rk.w.quant_mode == .trellismx) {
+            try self.sub(rk, rk.k.trellis_quant_i8_row.?, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
+                .x_va = src_va,
+                .out_i8_va = dst_i8_va,
+                .out_sc_va = dst_sc_va,
+                .n_rows = n_rows,
+                .k_cols = k_cols,
+                .x_stride = 0,
+                .pad0 = 0,
+            });
+            return;
+        }
         if (rk.w.quant_mode != .hi2_v6) return;
         const qa = abi.Hix2FwhtQuantI8Args{
             .x_va = src_va,
@@ -2303,6 +2355,9 @@ pub const Runner = struct {
     }
 
     fn quantizeActWithOff(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, col_off: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
+        if (rk.w.quant_mode == .trellismx) {
+            return self.quantizeAct(rk, src_va, n_rows, k_cols, dst_i8_va, dst_sc_va);
+        }
         if (rk.w.quant_mode != .hi2_v6) return;
         if (col_off == 0) {
             return self.quantizeAct(rk, src_va, n_rows, k_cols, dst_i8_va, dst_sc_va);
@@ -2646,6 +2701,46 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.v6_gemm_a8_bm16.?, .{ (m_tokens + 15) / 16, n_rt, 1 }, .{ bm16_blk, 1, 1 }, mm);
                 }
             },
+            .i8_blk => |im| {
+                const slc_bit: u32 = if (arch_spec.useSlcForMatrixInModel(rk.arch_spec_v, m_tokens, 1, im.rows, im.cols, 132, m_tokens > 1, rk.w.total_vram_bytes)) 1 else 0;
+                if (m_tokens <= 8) {
+                    try self.sub(rk, rk.k.trellis_i8_blk64_gemv.?, .{ (im.rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41I8BlkGemvArgs{
+                        .x_i8_va = x_i8_va,
+                        .x_sc_va = x_sc_va,
+                        .w_i8_va = im.w_i8_va,
+                        .blk_sc_va = im.blk_sc_va,
+                        .out_va = out_va,
+                        .m_tokens = m_tokens,
+                        .n_rows = im.rows,
+                        .k_cols = im.cols,
+                        .out_stride = im.rows,
+                        .use_slc = slc_bit,
+                        .pad0 = 0,
+                    });
+                    return;
+                }
+                const pf_bm = arch_spec.selectPfDot4Bm(rk.arch_spec_v, m_tokens, im.rows, rk.live_cus);
+                const use_bm32 = (pf_bm == 32) and (rk.k.v6_pf_dot4_32x128x64_blk != null);
+                const pf_k = if (use_bm32) rk.k.v6_pf_dot4_32x128x64_blk.? else rk.k.v6_pf_dot4_64x128x64_blk.?;
+                const eff_bm: u32 = if (use_bm32) 32 else 64;
+                const pf_grid_x = ((m_tokens + eff_bm - 1) / eff_bm) * ((im.rows + 127) / 128);
+                try self.sub(rk, pf_k, .{ pf_grid_x, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2V6PfDot4Args{
+                    .x_q_va = x_i8_va,
+                    .x_sc_va = x_sc_va,
+                    .w_i8_va = im.w_i8_va,
+                    .blk_scale_va = im.blk_sc_va,
+                    .row_scale_va = 0,
+                    .out_va = out_va,
+                    .M = m_tokens,
+                    .ns = im.rows,
+                    .K = im.cols,
+                    .out_stride = im.rows,
+                    .blk_k = im.blk_k,
+                    .n_blk = im.cols / im.blk_k,
+                    .flags = 0,
+                    .split_k = 1,
+                });
+            },
             .mxfp4 => |mm| {
                 if (self.is_metal) {
                     try mtp_mod.launchMxfpMatmul(self.device, rk.q, &rk.mk_opt.?, mm.toMtpMat(true), true, x_f16_va, m_tokens, out_va);
@@ -2823,6 +2918,14 @@ pub const Runner = struct {
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FwhtQuantI8Args, "x_va"), u64, dst_va);
                 },
+                .kv_quant_i8_row_x => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const dst_va = if (rkv.main_kv_is_i8)
+                        rk.comp_kv_stage_va
+                    else
+                        rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41QuantI8RowArgs, "x_va"), u64, dst_va);
+                },
                 .kv_quant_i8_dst => {
                     const row_start: u32 = start_pos / p.ratio;
                     const dst_va = rkv.main_kv_vas[p.owner] + @as(u64, row_start) * rkv.main_kv_row_bytes;
@@ -2832,6 +2935,11 @@ pub const Runner = struct {
                     const row_start: u32 = start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2V5GemvA8Args, "out_va"), u64, dst_va);
+                },
+                .kv_i8_blk_wk_out => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va"), u64, dst_va);
                 },
                 .kv_dense_wk => {
                     const row_start: u32 = start_pos / p.ratio;
@@ -3048,6 +3156,146 @@ pub const Runner = struct {
         _ = active_pairs_for_mxfp;
         const pairs = m_tokens * tk;
         switch (lay.experts) {
+            .trellismx => |tb| {
+                try self.sub(rk, rk.k.trellis_input_boundary_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
+                    .x_va = rk.norm_out_va,
+                    .suh_va = tb.gate_up_suh_va,
+                    .out_i8_va = rk.x_i8_va,
+                    .out_sc_va = rk.x_sc_va,
+                    .m_tokens = m_tokens,
+                    .hidden = h,
+                });
+                const slc1: u32 = if (arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, tb.n_experts_local, inter_loc, h, 38)) 1 else 0;
+                const slc2: u32 = if (arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, tb.n_experts_local, h, inter_loc, 38)) 1 else 0;
+                const silu_lim: f32 = if (clamp_lim > 0.0) clamp_lim else 10.0;
+                const use_small_m = (m_tokens <= 8 and pairs <= 128);
+                if (use_small_m) {
+                    try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, abi.Hix2Qwen4MoeGroupSmallMArgs{
+                        .router_ids_va = rids_va,
+                        .groups_va = rk.moe_groups_va,
+                        .num_uniq_va = rk.moe_num_uniq_va,
+                        .pairs = pairs,
+                        .top_k = tk,
+                        .expert_mod = n_exp_arg,
+                        .pad = 2,
+                    });
+                    const gg1 = abi.Hix2Ds41TrellisGemvGroupedArgs{
+                        .x_i8_va = rk.x_i8_va,
+                        .x_sc_va = rk.x_sc_va,
+                        .descs_va = tb.w1_descs_va,
+                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .groups_va = rk.moe_groups_va,
+                        .num_uniq_va = rk.moe_num_uniq_va,
+                        .out_va = rk.gate_buf_va,
+                        .out_stride = inter_loc,
+                        .x_is_pid = 0,
+                        .use_slc = slc1,
+                        .pad0 = 0,
+                    };
+                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ inter_loc / 16, pairs, 1 }, .{ 128, 1, 1 }, gg1);
+                    var gg3 = gg1;
+                    gg3.descs_va = tb.w3_descs_va;
+                    gg3.out_va = rk.up_buf_va;
+                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ inter_loc / 16, pairs, 1 }, .{ 128, 1, 1 }, gg3);
+
+                    try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
+                        .gate_va = rk.gate_buf_va,
+                        .up_va = rk.up_buf_va,
+                        .svh_interleaved_va = tb.svh_interleaved_va,
+                        .down_suh_va = tb.down_suh_va,
+                        .pre_signs_va = 0,
+                        .post_signs_va = 0,
+                        .router_ids_va = rids_va,
+                        .out_i8_va = rk.x_i8_va,
+                        .out_sc_va = rk.x_sc_va,
+                        .pairs = pairs,
+                        .inter = inter_loc,
+                        .n_experts = n_exp_arg,
+                        .silu_limit = silu_lim,
+                    });
+                    const gg2 = abi.Hix2Ds41TrellisGemvGroupedArgs{
+                        .x_i8_va = rk.x_i8_va,
+                        .x_sc_va = rk.x_sc_va,
+                        .descs_va = tb.w2_descs_va,
+                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .groups_va = rk.moe_groups_va,
+                        .num_uniq_va = rk.moe_num_uniq_va,
+                        .out_va = rk.routed_out_va,
+                        .out_stride = h,
+                        .x_is_pid = 1,
+                        .use_slc = slc2,
+                        .pad0 = 0,
+                    };
+                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ h / 16, pairs, 1 }, .{ 128, 1, 1 }, gg2);
+                } else {
+                    const tile_bm: u32 = 32;
+                    try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
+                        .router_ids_va = rids_va,
+                        .sorted_ids_va = rk.moe_sorted_ids_va,
+                        .cta_info_va = rk.moe_cta_info_va,
+                        .num_ctas_va = rk.moe_n_cta_va,
+                        .m_tokens = m_tokens,
+                        .top_k = tk,
+                        .expert_mod = n_exp_arg,
+                        .tile_bm = tile_bm,
+                    });
+                    const max_ctas: u32 = @min(pairs, n_exp_arg) + (pairs + tile_bm - 1) / tile_bm;
+                    const mg1 = abi.Hix2Ds41TrellisMoeGemmArgs{
+                        .x_i8_va = rk.x_i8_va,
+                        .x_sc_va = rk.x_sc_va,
+                        .descs_va = tb.w1_descs_va,
+                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .sorted_ids_va = rk.moe_sorted_ids_va,
+                        .cta_info_va = rk.moe_cta_info_va,
+                        .num_ctas_va = rk.moe_n_cta_va,
+                        .out_va = rk.gate_buf_va,
+                        .x_src_div = tk,
+                        .out_stride = inter_loc,
+                        .expert_mod = n_exp_arg,
+                        .use_slc = slc1,
+                    };
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (inter_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, mg1);
+                    var mg3 = mg1;
+                    mg3.descs_va = tb.w3_descs_va;
+                    mg3.out_va = rk.up_buf_va;
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (inter_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, mg3);
+
+                    try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
+                        .gate_va = rk.gate_buf_va,
+                        .up_va = rk.up_buf_va,
+                        .svh_interleaved_va = tb.svh_interleaved_va,
+                        .down_suh_va = tb.down_suh_va,
+                        .pre_signs_va = 0,
+                        .post_signs_va = 0,
+                        .router_ids_va = rids_va,
+                        .out_i8_va = rk.x_i8_va,
+                        .out_sc_va = rk.x_sc_va,
+                        .pairs = pairs,
+                        .inter = inter_loc,
+                        .n_experts = n_exp_arg,
+                        .silu_limit = silu_lim,
+                    });
+                    const mg2 = abi.Hix2Ds41TrellisMoeGemmArgs{
+                        .x_i8_va = rk.x_i8_va,
+                        .x_sc_va = rk.x_sc_va,
+                        .descs_va = tb.w2_descs_va,
+                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .sorted_ids_va = rk.moe_sorted_ids_va,
+                        .cta_info_va = rk.moe_cta_info_va,
+                        .num_ctas_va = rk.moe_n_cta_va,
+                        .out_va = rk.routed_out_va,
+                        .x_src_div = 1,
+                        .out_stride = h,
+                        .expert_mod = n_exp_arg,
+                        .use_slc = slc2,
+                    };
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (h + 63) / 64, 1 }, .{ 128, 1, 1 }, mg2);
+                }
+            },
             .hi2v6 => |eb| {
                 if (m_tokens <= 8 and pairs <= 128) {
                     const ga = abi.Hix2Qwen4MoeGroupSmallMArgs{
@@ -4029,14 +4277,20 @@ pub const Runner = struct {
                         });
                         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rmsnorm, .owner = @intCast(owner), .ratio = ratio });
 
-                        if (rk.w.quant_mode == .hi2_v6) {
+                        if (rk.w.quant_mode == .hi2_v6 or rk.w.quant_mode == .trellismx) {
                             try self.quantizeAct(rk, main_dst_va, new_rows, head_dim, rk.x_i8_va, rk.x_sc_va);
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_quant_x, .owner = @intCast(owner), .ratio = ratio });
+                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{
+                                .ka_off = 0,
+                                .kind = if (rk.w.quant_mode == .trellismx) .kv_quant_i8_row_x else .kv_quant_x,
+                                .owner = @intCast(owner),
+                                .ratio = ratio,
+                            });
                         }
                         try self.submitMat(rk, idxr.wk.?, main_dst_va, rk.x_i8_va, rk.x_sc_va, new_rows, idx_dst_va);
                         if (can_record_patch) {
                             switch (idxr.wk.?) {
                                 .hi2v6 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_wk_out, .owner = @intCast(owner), .ratio = ratio }),
+                                .i8_blk => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_i8_blk_wk_out, .owner = @intCast(owner), .ratio = ratio }),
                                 .mxfp4 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp4_wk, .owner = @intCast(owner), .ratio = ratio }),
                                 .mxfp8 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp8_wk, .owner = @intCast(owner), .ratio = ratio }),
                                 .f16_or_bf16 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_dense_wk, .owner = @intCast(owner), .ratio = ratio }),
@@ -5164,6 +5418,7 @@ pub const Runner = struct {
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
                 .mxfp => |eb| eb.offloaded,
+                .trellismx => false,
             };
             const pairs = m_tokens * tk;
 
@@ -5171,6 +5426,7 @@ pub const Runner = struct {
                 const rk = &self.ranks[0];
                 const lay = &rk.w.layers[li];
                 switch (lay.experts) {
+                    .trellismx => return error.UnsupportedQuantMethod,
                     .mxfp => |eb| {
                         const inter_loc = eb.w1_rows_local;
                         const mk = rk.mk_opt.?;
@@ -5638,10 +5894,12 @@ pub const Runner = struct {
                     const n_exp_arg: u32 = switch (lay.experts) {
                         .hi2v6 => |eb| eb.n_experts_local,
                         .mxfp => |eb| eb.n_experts_local,
+                        .trellismx => |eb| eb.n_experts_local,
                     };
                     const is_ep: bool = switch (lay.experts) {
                         .hi2v6 => |eb| eb.is_ep,
                         .mxfp => |eb| eb.is_ep,
+                        .trellismx => |eb| eb.is_ep,
                     };
                     var rids_va = rk.eids_va;
                     if (is_ep) {
@@ -5725,19 +5983,40 @@ pub const Runner = struct {
                 const lay0_is_ep: bool = switch (lay0.experts) {
                     .hi2v6 => |eb| eb.is_ep,
                     .mxfp => |eb| eb.is_ep,
+                    .trellismx => |eb| eb.is_ep,
                 };
                 const accum_use_wave_wts = (!self.is_metal and !need_wave_host and lay0_is_ep);
-                for (self.ranks) |*rk| {
-                    try self.sub(rk, rk.k.moe_accum, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
-                        .routed_va = rk.routed_out_va,
-                        .shared_va = rk.shared_out_va,
-                        .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
-                        .out_va = rk.delta_va,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .top_k = tk,
-                        .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
-                    });
+                switch (lay0.experts) {
+                    .trellismx => {
+                        for (self.ranks) |*rk| {
+                            const tb = rk.w.layers[li].experts.trellismx;
+                            try self.sub(rk, rk.k.trellis_output_accum.?, .{ m_tokens, (h + 511) / 512, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisOutputArgs{
+                                .routed_va = rk.routed_out_va,
+                                .shared_va = rk.shared_out_va,
+                                .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
+                                .down_svh_va = tb.down_svh_va,
+                                .out_va = rk.delta_va,
+                                .m_tokens = m_tokens,
+                                .hidden = h,
+                                .top_k = tk,
+                                .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
+                            });
+                        }
+                    },
+                    else => {
+                        for (self.ranks) |*rk| {
+                            try self.sub(rk, rk.k.moe_accum, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
+                                .routed_va = rk.routed_out_va,
+                                .shared_va = rk.shared_out_va,
+                                .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
+                                .out_va = rk.delta_va,
+                                .m_tokens = m_tokens,
+                                .hidden = h,
+                                .top_k = tk,
+                                .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
+                            });
+                        }
+                    },
                 }
 
                 if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph);
@@ -6100,7 +6379,7 @@ pub const Runner = struct {
                     d.moe_w2_descs_va = eb.w2_descs_va;
                     if (li == 0) st.moe_w2_col_off = eb.w2_col_off;
                 },
-                .mxfp => return null,
+                .mxfp, .trellismx => return null,
             }
             if (ds41_cfg.dsparkTargetSlotForLayer(mc, @intCast(li))) |tap_idx| {
                 if (st.dspark_taps_va != 0 and st.dspark_n_taps > 0) {
@@ -7445,4 +7724,88 @@ test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guar
     const tok4 = [_]u32{ 1, 2, 3, 4 };
     var out_am: [4]u32 = undefined;
     try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardVerifyStep(&kv, &tok4, 4, null, null, &out_am));
+}
+
+test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode graph patch" {
+    const alloc = std.testing.allocator;
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.quant_format = .trellismx;
+    mc.hidden_size = 5120;
+    mc.num_attention_heads = 64;
+    mc.head_dim = 512;
+    mc.q_lora_rank = 1536;
+    mc.o_lora_rank = 512;
+    mc.o_groups = 16;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+    mc.n_routed_experts = 384;
+    mc.vocab_size = 129_280;
+    mc.engram_layer_mask = 0;
+    mc.compress_ratios = @splat(0);
+    mc.compress_ratios[0] = 1;
+    mc.compress_ratios[1] = 2;
+    mc.compress_ratios[2] = 2;
+    mc.compress_ratios[3] = 2;
+    mc.kv_source_layer_ids = @splat(-1);
+    mc.kv_source_layer_ids[2] = 0;
+    mc.kv_source_layer_ids[3] = 1;
+    mc.kv_source_layer_ids_len = 4;
+
+    try validateRunnerConfigEx(&mc, true, .kfd_aql);
+    try validateRunnerConfigEx(&mc, true, .hip_thin);
+    try std.testing.expectError(error.UnsupportedQuantMethod, validateRunnerConfigEx(&mc, true, .metal));
+
+    const rcfg = RunnerConfig{ .max_seq_len = 262_144, .max_chunk = 2048 };
+    const trellis_scr = Runner.estimateScratchBytesEx(&mc, rcfg, 8, 0, false, false, false, .trellismx);
+    const hi2_scr = Runner.estimateScratchBytesEx(&mc, rcfg, 8, 0, false, false, false, .hi2_v6);
+    // TrellisMX omits the 10 MiB w_i8_pf staging slab while keeping 96 KiB LUTs.
+    try std.testing.expect(trellis_scr + 9 * 1024 * 1024 < hi2_scr);
+
+    var ka_buf: [512]u8 = @splat(0);
+    const pkt: aql_graph.RawAqlPacket = @splat(0);
+    var dg = RankDecodeGraph{
+        .segs = .{
+            aql_graph.AqlGraph{
+                .allocator = alloc,
+                .device = undefined,
+                .dev_idx = 0,
+                .kernarg_buf = .{
+                    .va = 0,
+                    .size = ka_buf.len,
+                    .handle = 0,
+                    .host_ptr = &ka_buf,
+                    .kind = .host_pinned,
+                    .dev_idx = 0,
+                },
+                .kernarg_cap = ka_buf.len,
+                .last_ka_off = 128,
+            },
+            null,
+            null,
+        },
+        .seg_count = 1,
+    };
+    defer {
+        dg.segs[0].?.packets.deinit(alloc);
+        dg.patches.deinit(alloc);
+    }
+    try dg.segs[0].?.packets.append(alloc, pkt);
+    try dg.segs[0].?.packets.append(alloc, pkt);
+    try Runner.recordPatch(&dg.patches, &dg.segs[0], .{ .ka_off = 0, .kind = .kv_quant_i8_row_x, .owner = 0, .ratio = 2 });
+    dg.segs[0].?.last_ka_off = 256;
+    try Runner.recordPatch(&dg.patches, &dg.segs[0], .{ .ka_off = 0, .kind = .kv_i8_blk_wk_out, .owner = 0, .ratio = 2 });
+
+    var kv: KvState = undefined;
+    kv.ranks[0].main_kv_vas = @splat(0);
+    kv.ranks[0].index_k_vas = @splat(0);
+    kv.ranks[0].main_kv_vas[0] = 0x100000;
+    kv.ranks[0].index_k_vas[0] = 0x200000;
+    kv.ranks[0].main_kv_is_i8 = false;
+    const rk_dummy: RankState = .{ .comp_kv_stage_va = 0, .rank = 0, .dev_idx = 0, .is_rdna2 = true, .is_rdna3 = false, .owns_q = false, .q = undefined, .sig = undefined, .owns_sig = false, .sig_ptr = undefined, .w = undefined, .k = undefined, .scratch_arena = undefined, .ids_s = undefined, .res_va = 0, .gates_va = 0, .prev_gates_va = 0, .mhc_part_va = 0, .router_sc_va = 0, .router_ch_va = 0, .layer_in_va = 0, .norm_out_va = 0, .x_i8_va = 0, .x_sc_va = 0, .x_i8_alt_va = 0, .x_sc_alt_va = 0, .w_i8_pf_va = 0, .qr_va = 0, .q_va = 0, .kv_va = 0, .q_idx_va = 0, .w_idx_va = 0, .scores_va = 0, .cand_mask_va = 0, .selected_slots = @splat(0), .o_va = 0, .mla_part_o_va = 0, .mla_part_lse_va = 0, .grouped_va = 0, .delta_va = 0, .comp_kv_tmp_va = 0, .comp_gate_tmp_va = 0, .eids_s = undefined, .eweights_s = undefined, .eids_offset = 0, .eids_va = 0, .eweights_va = 0, .moe_act_eids_va = 0, .moe_act_offs_va = 0, .moe_sorted_pairs_va = 0, .moe_num_pad_va = 0, .moe_chunks_va = 0, .moe_slot_map_s = undefined, .moe_sorted_ids_va = 0, .moe_expert_ids_va = 0, .moe_n_pad_va = 0, .moe_cta_info_va = 0, .moe_n_cta_va = 0, .moe_groups_va = 0, .moe_num_uniq_va = 0, .gate_buf_va = 0, .up_buf_va = 0, .routed_out_va = 0, .shared_out_va = 0, .hidden_last_va = 0, .logits_s = undefined, .argmax_val_s = undefined, .next_tok_s = undefined };
+    Runner.patchDecodeGraphRank(&dg, &rk_dummy, &kv.ranks[0], 10, &mc);
+
+    const expected_main_va: u64 = 0x100000 + @as(u64, 5) * mc.head_dim * 2;
+    const expected_idx_va: u64 = 0x200000 + @as(u64, 5) * mc.indexer_head_dim * 2;
+    try std.testing.expectEqual(expected_main_va, std.mem.readInt(u64, ka_buf[128 + @offsetOf(abi.Hix2Ds41QuantI8RowArgs, "x_va") ..][0..8], .little));
+    try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[256 + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va") ..][0..8], .little));
 }
