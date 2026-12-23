@@ -3162,7 +3162,7 @@ pub fn resolveInkling2PlacementPlan(
                 .vision_max_cells = vis_cells,
                 .explicit_max_seq_len = exp_seq,
                 .moe_offload_vram_mb = chosen_offload.moe_offload_vram_mb,
-                .extra_prefill_scratch_bytes = if (chosen_offload.moe_offload_vram_mb == 0) 256 * 1024 * 1024 else 0,
+                .extra_prefill_scratch_bytes = 256 * 1024 * 1024,
                 .model_cfg = mcfg,
                 .weights_per_rank_override = if (chosen_offload.moe_offload_vram_mb > 0) w_pair.offloaded else w_pair.full,
                 .dspark_max_reqs = chosen_ds_reqs,
@@ -3316,11 +3316,11 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_offload_target_chunk: u32 = if (offload_plan.moe_offload_vram_mb > 0) 1024 else 768;
     const ink_target_ws_bytes: u64 = INKLING2_PREFILL_WS_BASE_BYTES + @as(u64, ink_offload_target_chunk) * ink_ws_per_tok;
     const ink_extra_req: u64 = if (offload_plan.moe_offload_vram_mb > 0)
-        ink_target_ws_bytes -| INKLING2_BASELINE_PREFILL_WS_BYTES
+        (ink_target_ws_bytes -| INKLING2_BASELINE_PREFILL_WS_BYTES) + (256 * 1024 * 1024)
     else
         256 * 1024 * 1024;
     const ink_extra_scratch: u64 = if (offload_plan.moe_offload_vram_mb > 0)
-        (if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0)
+        (if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 8) ink_extra_req else 256 * 1024 * 1024)
     else
         ink_extra_req;
 
@@ -3441,6 +3441,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .enable_graphs = true,
         .enforce_zero_eager_decode = true,
         .max_active_seqs = c.max_active_seqs,
+        .max_snapshots = if (avail_budget <= 12 * @as(u64, 1024 * 1024 * 1024)) 4 else continuous_batch.DEFAULT_MAX_SNAPSHOTS,
         .prefill_chunk = ink_prefill_chunk,
         .blocks_per_visit = sizing.blocks_per_visit,
         .max_seq_len = sizing.max_seq_len,
