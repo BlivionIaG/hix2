@@ -742,7 +742,7 @@ pub fn loadJsonTape(allocator: std.mem.Allocator, bytes: []const u8) !DemoBundle
     return .{ .vm = vm, .tape = ops };
 }
 
-fn injectFaultCopy(allocator: std.mem.Allocator, ref_tape: []const Hix2MegaTapeOp, fault_phase: u32) ![]Hix2MegaTapeOp {
+fn injectFaultCopy(allocator: std.mem.Allocator, vm: MegaVm, ref_tape: []const Hix2MegaTapeOp, fault_phase: u32) ![]Hix2MegaTapeOp {
     const cand = try allocator.dupe(Hix2MegaTapeOp, ref_tape);
     errdefer allocator.free(cand);
     var injected = false;
@@ -750,6 +750,9 @@ fn injectFaultCopy(allocator: std.mem.Allocator, ref_tape: []const Hix2MegaTapeO
         if (op.phase != fault_phase) continue;
         const kind = MegaOpKind.fromByte(op.op) orelse continue;
         if (kind == .nop or kind == .barrier or kind == .halt or op.len == 0) continue;
+        // Skip ops whose src_a/dst cannot support an in-place `scale` of length `op.len`.
+        if (op.dst >= vm.slots.len or op.src_a >= vm.slots.len) continue;
+        if (op.len > vm.slots[op.dst].len or op.len > vm.slots[op.src_a].len) continue;
         op.op = @backingInt(MegaOpKind.scale);
         op.imm_f32 = 1.25;
         injected = true;
@@ -822,7 +825,7 @@ pub fn runCli(
     defer if (cand_bundle_opt) |*cb| cb.deinit(allocator);
 
     const cand_tape_opt: ?[]const Hix2MegaTapeOp = if (inject_fault_phase) |fp| blk: {
-        cand_owned = injectFaultCopy(allocator, bundle.tape, fp) catch |err| switch (err) {
+        cand_owned = injectFaultCopy(allocator, bundle.vm, bundle.tape, fp) catch |err| switch (err) {
             error.PhaseNotFound => {
                 try err_w.print("sim-mega: fault phase {d} not found in tape\n", .{fp});
                 return 2;
@@ -933,12 +936,15 @@ test "sim-mega demo tape runs cleanly and bisects injected fault by phase" {
     try std.testing.expect(ok_res.matched);
 
     // Fault at phase 8 (swiglu) is pinpointed to phase 8.
-    const bad_tape = try injectFaultCopy(allocator, bundle.tape, 8);
+    const bad_tape = try injectFaultCopy(allocator, bundle.vm, bundle.tape, 8);
     defer allocator.free(bad_tape);
     const bad_res = try bisectByPhase(allocator, bundle.vm, bundle.tape, bad_tape, 1e-4);
     try std.testing.expect(!bad_res.matched);
     try std.testing.expectEqual(@as(?u32, 8), bad_res.first_diverging_phase);
     try std.testing.expectEqual(@as(?MegaOpKind, .swiglu), bad_res.op);
+
+    // Phase 12 (argmax) has a 1-element dst with len=8; replacing it with `scale` would OOB.
+    try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, bundle.vm, bundle.tape, 12));
 }
 
 test "sim-mega JSON tape loader executes custom ops" {
@@ -1075,9 +1081,9 @@ test "sim-mega honors candidate initial slots and rejects missing fault phase" {
     try std.testing.expect(!r2.matched);
     try std.testing.expectEqual(@as(?u16, 0), r2.dst_slot);
 
-    try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, ref_b.tape, 999));
+    try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, ref_b.vm, ref_b.tape, 999));
     // Phase 1 is a control `halt` (len=0) and must not silently become a no-op fault.
-    try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, ref_b.tape, 1));
+    try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, ref_b.vm, ref_b.tape, 1));
 
     // Empty tapes still compare initial VM states.
     const empty_ref =

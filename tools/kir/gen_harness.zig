@@ -433,6 +433,21 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
     return aw.toOwnedSlice();
 }
 
+fn writeJsonString(out: anytype, s: []const u8) !void {
+    try out.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.writeAll("\\\""),
+            '\\' => try out.writeAll("\\\\"),
+            '\n' => try out.writeAll("\\n"),
+            '\r' => try out.writeAll("\\r"),
+            '\t' => try out.writeAll("\\t"),
+            else => if (c < 0x20) try out.print("\\u{x:0>4}", .{c}) else try out.writeByte(c),
+        }
+    }
+    try out.writeByte('"');
+}
+
 pub fn runCli(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -507,9 +522,11 @@ pub fn runCli(
     if (out_path) |op| {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = op, .data = code });
         if (json_mode) {
+            try out.print("{{\"kernel\":\"{s}\",\"arch\":\"{s}\",\"out\":", .{ spec.kernel, target.name() });
+            try writeJsonString(out, op);
             try out.print(
-                "{{\"kernel\":\"{s}\",\"arch\":\"{s}\",\"out\":\"{s}\",\"bytes\":{d},\"flush_bytes\":{d}}}\n",
-                .{ spec.kernel, target.name(), op, code.len, if (target.l3Bytes() > 0) 2 * target.l3Bytes() else 2 * target.l2Bytes() },
+                ",\"bytes\":{d},\"flush_bytes\":{d}}}\n",
+                .{ code.len, if (target.l3Bytes() > 0) 2 * target.l3Bytes() else 2 * target.l2Bytes() },
             );
         } else {
             try out.print("Wrote harness ({d} bytes) to {s}\n", .{ code.len, op });
@@ -519,18 +536,8 @@ pub fn runCli(
             "{{\"kernel\":\"{s}\",\"arch\":\"{s}\",\"bytes\":{d},\"flush_bytes\":{d},\"code\":",
             .{ spec.kernel, target.name(), code.len, if (target.l3Bytes() > 0) 2 * target.l3Bytes() else 2 * target.l2Bytes() },
         );
-        try out.writeByte('"');
-        for (code) |c| {
-            switch (c) {
-                '"' => try out.writeAll("\\\""),
-                '\\' => try out.writeAll("\\\\"),
-                '\n' => try out.writeAll("\\n"),
-                '\r' => try out.writeAll("\\r"),
-                '\t' => try out.writeAll("\\t"),
-                else => if (c < 0x20) try out.print("\\u{x:0>4}", .{c}) else try out.writeByte(c),
-            }
-        }
-        try out.writeAll("\"}\n");
+        try writeJsonString(out, code);
+        try out.writeAll("}\n");
     } else {
         try out.writeAll(code);
     }
@@ -581,4 +588,20 @@ test "generateHarness emits Kernel Specification, checked_bind, 10s parity, and 
     try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "k", .align_bytes = 12 }));
     try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "k", .block_threads = 48 }));
     try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "k", .lds_bytes = 131072 }));
+}
+
+test "writeJsonString escapes quotes, backslashes, and control characters" {
+    const allocator = std.testing.allocator;
+    var aw = std.Io.Writer.Allocating.init(allocator);
+    defer aw.deinit();
+    const raw_path = "out\\dir\"a\tb\n.hip";
+    try aw.writer.writeAll("{\"out\":");
+    try writeJsonString(&aw.writer, raw_path);
+    try aw.writer.writeAll("}");
+    const json_bytes = try aw.toOwnedSlice();
+    defer allocator.free(json_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(raw_path, parsed.value.object.get("out").?.string);
 }

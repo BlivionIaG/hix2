@@ -159,6 +159,43 @@ fn stripLineComment(line: []const u8, is_asm: bool, in_block_comment: *bool) []c
     return if (in_block_comment.*) "" else line[start..];
 }
 
+fn stripSourceLine(
+    allocator: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    line: []const u8,
+    in_block_comment: *bool,
+) ![]const u8 {
+    scratch.clearRetainingCapacity();
+    var i: usize = 0;
+    while (i < line.len) {
+        if (in_block_comment.*) {
+            if (i + 1 < line.len and line[i] == '*' and line[i + 1] == '/') {
+                in_block_comment.* = false;
+                i += 2;
+                if (scratch.items.len > 0) try scratch.append(allocator, ' ');
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '/') {
+            break;
+        }
+        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '*') {
+            if (std.mem.indexOf(u8, line[i + 2 ..], "*/")) |rel_end| {
+                if (scratch.items.len > 0) try scratch.append(allocator, ' ');
+                i = i + 2 + rel_end + 2;
+                continue;
+            }
+            in_block_comment.* = true;
+            break;
+        }
+        try scratch.append(allocator, line[i]);
+        i += 1;
+    }
+    return scratch.items;
+}
+
 fn containsCaseInsensitive(haystack: []const u8, needle_lower: []const u8) bool {
     if (needle_lower.len > haystack.len) return false;
     var i: usize = 0;
@@ -521,11 +558,15 @@ fn lintSourceText(
     var prio_line: usize = 0;
     var func_start_depth: ?usize = null;
 
+    var line_scratch: std.ArrayList(u8) = .empty;
+    defer line_scratch.deinit(allocator);
+
     var it = std.mem.splitScalar(u8, content, '\n');
     var line_no: usize = 0;
     while (it.next()) |raw_line| {
         line_no += 1;
-        const code = std.mem.trim(u8, stripLineComment(raw_line, false, &in_block_comment), " \t\r");
+        const stripped = try stripSourceLine(allocator, &line_scratch, raw_line, &in_block_comment);
+        const code = std.mem.trim(u8, stripped, " \t\r");
         if (code.len == 0) continue;
 
         if (!allow_arch_lit and containsCaseInsensitive(code, "0x31014000")) {
@@ -919,4 +960,28 @@ test "lint-sched AMDGCN asm detects loop waitcnt, LDS stride conflicts, unbalanc
     try std.testing.expectEqual(@as(usize, 2), rep.vopd.valu_insns);
     try std.testing.expectEqual(@as(usize, 1), rep.vopd.dual_insns);
     try std.testing.expectApproxEqAbs(@as(f64, 50.0), rep.vopd.ratioPct().?, 0.01);
+}
+
+test "lint-sched continues scanning code after same-line block comments" {
+    const allocator = std.testing.allocator;
+    const src =
+        \\__global__ void k(float* out) {
+        \\    for (int stage = 0; stage < 4; ++stage) {
+        \\        float x = out[stage]; /* note */ asm volatile("s_waitcnt vmcnt(0)");
+        \\        int y = 0; /* inline */ asm volatile("s_setprio 2");
+        \\    }
+        \\}
+    ;
+    var rep = LintReport{};
+    defer rep.deinit(allocator);
+    try lintText(allocator, &rep, "test_inline_comment.hip", src);
+
+    var saw_wait = false;
+    var saw_prio = false;
+    for (rep.findings.items) |f| {
+        if (std.mem.eql(u8, f.rule, "blanket_waitcnt_in_loop")) saw_wait = true;
+        if (std.mem.eql(u8, f.rule, "unbalanced_s_setprio")) saw_prio = true;
+    }
+    try std.testing.expect(saw_wait);
+    try std.testing.expect(saw_prio);
 }
