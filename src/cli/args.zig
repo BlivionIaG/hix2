@@ -3,6 +3,7 @@ const util_mod = @import("util");
 const hal = @import("../hal/hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
 const model_config = @import("../loader/model_config.zig");
+const moe_adaptive_skip = @import("../model/moe_adaptive_skip.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
@@ -102,6 +103,7 @@ pub const CliConfig = struct {
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
+    moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
 
     // Test & bench suites
     run_smoke: bool = false,
@@ -309,6 +311,7 @@ fn isKnownOption(s: []const u8) bool {
         "--min-tokens",             "--steer-file",                "--steer-alpha",
         "--steer-layers",           "--steer-allow-hook-mismatch", "--host-embed",
         "--no-host-embed",          "--moe-topk",                  "--moe-token-alpha",
+        "--moe-adaptive-skip",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -375,6 +378,9 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
     if (util_mod.env.getMoeTokenAlphaRaw(em)) |raw| {
         c.moe_token_alpha = model_config.parseMoeTokenAlphaMode(raw) orelse return error.InvalidArgs;
         c.moe_token_alpha_explicit = true;
+    }
+    if (util_mod.env.getMoeAdaptiveSkipRaw(em)) |raw| {
+        c.moe_adaptive_skip = moe_adaptive_skip.parseMode(raw) orelse return error.InvalidArgs;
     }
 }
 
@@ -719,6 +725,12 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             return error.InvalidArgs;
         };
         c.moe_token_alpha_explicit = true;
+    } else if (std.mem.eql(u8, sp.flag, "--moe-adaptive-skip")) {
+        const raw_as = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.moe_adaptive_skip = moe_adaptive_skip.parseMode(raw_as) orelse {
+            try out.print("Error: unknown --moe-adaptive-skip '{s}' (expected off or auto)\n", .{raw_as});
+            return error.InvalidArgs;
+        };
     } else {
         var at_opts = AutotuneCliOpts{
             .autotune_mode = c.autotune_mode,
@@ -1065,6 +1077,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Test-Time MoE Top-k Scaling (Ebing & Glavas, arXiv:2612.13386, EMNLP 2026 Eq. 4):
             \\  --moe-topk <1..16>                Override active routed experts/token on qwen4_moe (env: HIX2_MOE_TOPK)
             \\  --moe-token-alpha <auto|on|off>   Token-alpha norm rescaling: auto enables when r != k_trained (env: HIX2_MOE_TOKEN_ALPHA, default: auto)
+            \\  --moe-adaptive-skip <off|auto>    ACE/ASET entropy-weighted expert skipping via HIX2_MOE_SKIP_EID (env: HIX2_MOE_ADAPTIVE_SKIP=0|1, default: off)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -2026,6 +2039,25 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(@as(?u32, 16), c.moe_topk);
         try std.testing.expectEqual(model_config.MoeTokenAlphaMode.on, c.moe_token_alpha);
+        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.off, c.moe_adaptive_skip);
+    }
+    {
+        var env_map = std.StringHashMap([]const u8).init(std.testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("HIX2_MOE_ADAPTIVE_SKIP", "1");
+        var c = CliConfig{};
+        try applyEnv(&c, env_map);
+        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.auto, c.moe_adaptive_skip);
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip=off" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.off, c.moe_adaptive_skip);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }
     for ([_][]const u8{ "0", "17", "abc" }) |bad_k| {
         var c = CliConfig{};
