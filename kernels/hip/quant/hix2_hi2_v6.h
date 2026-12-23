@@ -935,7 +935,8 @@ __device__ __forceinline__ void hix2_v6_visit_slice_soa_dlc(
         const uint32_t bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(sr_bytes, true);
         if (bytes32 != 0u) {
             const uint64_t base_va = reinterpret_cast<uint64_t>(sr_base);
-            const Hix2V6DlcCtx dlc{hix2_kir::kir_uniform_srsrc(base_va, bytes32), static_cast<uint32_t>(base_va)};
+            const uint32_t base_lo = hix2_readfirst_u32(static_cast<uint32_t>(base_va));
+            const Hix2V6DlcCtx dlc{hix2_kir::kir_uniform_srsrc(base_va, bytes32), base_lo};
             dispatch(Hix2V6BoolTag<true>{}, dlc);
             return;
         }
@@ -1036,7 +1037,8 @@ __device__ __forceinline__ void hix2_v6_run_kt_loop_dlc(
         const uint32_t bytes32 = hix2_kir::kir_dlc_srsrc_bytes32(sr_bytes, true);
         if (bytes32 != 0u) {
             const uint64_t base_va = reinterpret_cast<uint64_t>(sr_base);
-            const Hix2V6DlcCtx dlc{hix2_kir::kir_uniform_srsrc(base_va, bytes32), static_cast<uint32_t>(base_va)};
+            const uint32_t base_lo = hix2_readfirst_u32(static_cast<uint32_t>(base_va));
+            const Hix2V6DlcCtx dlc{hix2_kir::kir_uniform_srsrc(base_va, bytes32), base_lo};
             dispatch(Hix2V6BoolTag<true>{}, dlc);
             return;
         }
