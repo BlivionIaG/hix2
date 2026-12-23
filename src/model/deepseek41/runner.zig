@@ -3776,30 +3776,7 @@ pub const Runner = struct {
                             .pad0 = 0,
                         });
                         const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
-                        const did_sdot4 = try mtp_mod.launchMxfp8W8a8Sdot4Matmul(
-                            self.device,
-                            rk.q,
-                            &rk.mk_opt.?,
-                            el.wkv,
-                            rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                            rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                            m_tokens,
-                            el.embed_head_dim,
-                            dst_kv_va,
-                        );
-                        if (!did_sdot4) {
-                            try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                                .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                                .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                                .out_f16_va = rk.engram_emb_va,
-                                .token_mask_va = 0,
-                                .m_tokens = m_tokens,
-                                .n_hash_cols = n_cols,
-                                .head_dim = el.embed_head_dim,
-                                .pad0 = 0,
-                            });
-                            try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
-                        }
+                        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
                     }
                 }
                 if (el0.wkv_sharded and self.ranks.len > 1) {
