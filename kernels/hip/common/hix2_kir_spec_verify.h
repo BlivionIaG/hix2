@@ -281,15 +281,12 @@ struct Hix2SpecVerifySmem {
     float s_u_samp;
 };
 
-// Non-hoistable LDS read (prevents LLVM from promoting all 28 descriptor fields
-// and cross-phase state into persistent SGPRs across the phase state-machine loop).
+// Phase-local LDS read helper; paired with the compiler memory barrier at the
+// phase-loop header so Clang keeps AS3 inference (zero flat_*, low VGPRs) while
+// preventing LLVM from hoisting all 28 descriptor fields into persistent SGPRs.
 template <typename T>
 __device__ __forceinline__ T spec_lds_read(const T& ref) {
-#if defined(HIX2_RDNA)
-    return *static_cast<const volatile T*>(&ref);
-#else
     return ref;
-#endif
 }
 
 __device__ __forceinline__ bool spec_args_tree_mode(const Hix2SpecVerifySmem& sm) {
@@ -876,6 +873,7 @@ __device__ __forceinline__ void spec_verify_stochastic_impl(
     //       2=normalize rejected sibling Z, 3=single-tok pv=p_r(dt); s_pass: 0=scan, 1=pick),
     //   4 = done.
     while (spec_lds_read(sm.s_phase) != 4u) {
+        asm volatile("" ::: "memory");
         const uint32_t phase = spec_lds_read(sm.s_phase);
         if (phase == 0u) {
             if (spec_lds_read(sm.s_build_target) != 0u && tid == 0u) {
