@@ -1929,7 +1929,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         (if (c.active_model_cfg.quant_format.isMxfp() or gpu0.vram_bytes >= 128 * 1024 * 1024 * 1024) @as(u32, 4096) else 512)
     else
         2048;
-    const dsv41_chunk: u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else default_chunk;
+    const explicit_chunk: ?u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else null;
+    const dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
     var ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = dsv41_chunk,
@@ -2034,12 +2035,16 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 &.{init_he}
             else
                 &.{ false, true };
+            const cand_chunks: []const u32 = if (explicit_chunk) |ec|
+                &.{ec}
+            else
+                &.{ default_chunk, @min(default_chunk, 1024), @min(default_chunk, 512), @min(default_chunk, 256) };
             var found_resident = false;
-            for ([_]u32{ default_chunk, @min(default_chunk, 1024), @min(default_chunk, 512), @min(default_chunk, 256) }) |cand_chk| {
+            for (cand_chunks) |cand_chk| {
                 const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, cand_chk, ecfg.allow_no_engram);
                 for (he_modes) |cand_he| {
                     // Only allow auto host_embed when moving embed.weight saves VRAM cleanly (check chunk=2048/1024 before chunk=512 dev).
-                    if (cand_chk == default_chunk or cand_he or he_modes.len == 1) {
+                    if (cand_chk == dsv41_chunk or cand_he or he_modes.len == 1) {
                         const cand_full = if (cand_he) base_full_weights -| fp.embed_bytes else base_full_weights;
                         if (cand_full +| fl.floor <= budget) {
                             ecfg.max_chunk = cand_chk;
@@ -2077,7 +2082,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const off_weights: u64 = if (ecfg.host_embed) base_off_weights -| fp.embed_bytes else base_off_weights;
 
         if (!offload_plan.can_fit) {
-            ecfg.max_chunk = default_chunk;
+            ecfg.max_chunk = dsv41_chunk;
             while (true) {
                 const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.allow_no_engram);
                 kv_per_slot = fl.kv;
@@ -2100,7 +2105,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     if (with_multi_kv.can_fit) break :blk_auto with_multi_kv;
                     break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, 92);
                 };
-                if (offload_plan.can_fit or ecfg.max_chunk <= 512) break;
+                if (offload_plan.can_fit or explicit_chunk != null or ecfg.max_chunk <= 512) break;
                 ecfg.max_chunk = @max(@as(u32, 512), ecfg.max_chunk / 2);
             }
         }

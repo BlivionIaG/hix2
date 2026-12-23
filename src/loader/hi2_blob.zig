@@ -1728,6 +1728,13 @@ pub fn measureSingleHi2V6BlobSlicedBytes(
         try inferHi2V6BlkScaleShape(bs_res, r_total, k_cols, rot_in, expected_blk_k)
     else
         0;
+    var src_uniform = true;
+    for (tile_code_id) |cid| {
+        if (cid != tile_code_id[0]) {
+            src_uniform = false;
+            break;
+        }
+    }
 
     if (row_count > 0 and row_count < r_total) {
         if ((row_start % hi2_v6.TILE_H_V6) != 0 or (row_count % hi2_v6.TILE_H_V6) != 0 or row_start + row_count > r_total) {
@@ -1738,7 +1745,7 @@ pub fn measureSingleHi2V6BlobSlicedBytes(
         const w0: usize = if (to_res_opt) |to_res| try readNonNegI32(to_res.bytes, t0) else slim_opt.?.tile_off[t0];
         const w1: usize = if (to_res_opt) |to_res| try readNonNegI32(to_res.bytes, t1) else slim_opt.?.tile_off[t1];
         if (w1 < w0) return error.InvalidHi2V6TileBounds;
-        const layout = try hi2_v6.computeV6BlobLayout(1, row_count, k_cols, tile_code_id[t0..t1], w1 - w0, has_cb3, blk_k);
+        const layout = try hi2_v6.computeV6BlobLayoutEx(1, row_count, k_cols, tile_code_id[t0..t1], w1 - w0, has_cb3, blk_k, !src_uniform);
         return @intCast(layout.total_bytes);
     }
     if (col_count > 0 and col_count < k_cols) {
@@ -1759,11 +1766,11 @@ pub fn measureSingleHi2V6BlobSlicedBytes(
             w_cnt += (w1 - w0);
             @memcpy(sub_tc[rt * n_kt_dst ..][0..n_kt_dst], tile_code_id[t_base..t_end]);
         }
-        const layout = try hi2_v6.computeV6BlobLayout(1, r_total, col_count, sub_tc, w_cnt, has_cb3, blk_k);
+        const layout = try hi2_v6.computeV6BlobLayoutEx(1, r_total, col_count, sub_tc, w_cnt, has_cb3, blk_k, !src_uniform);
         return @intCast(layout.total_bytes);
     }
 
-    const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tile_code_id, total_words, has_cb3, blk_k);
+    const layout = try hi2_v6.computeV6BlobLayoutEx(1, r_total, k_cols, tile_code_id, total_words, has_cb3, blk_k, !src_uniform);
     return @intCast(layout.total_bytes);
 }
 

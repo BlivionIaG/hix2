@@ -2824,11 +2824,10 @@ pub const Ds41MoePager = struct {
         const RollbackRec = struct {
             eid: u32,
             slot: usize,
-            prev_eid: u32,
-            prev_used: u64,
         };
         var rollbacks: std.ArrayListUnmanaged(RollbackRec) = .empty;
         defer rollbacks.deinit(self.allocator);
+        try rollbacks.ensureTotalCapacity(self.allocator, wave_eids.len);
         var committed = false;
         errdefer {
             self.sdma_cursor = 0;
@@ -2839,11 +2838,8 @@ pub const Ds41MoePager = struct {
                     ri -= 1;
                     const rb = rollbacks.items[ri];
                     ls.eid_to_slot[rb.eid] = NONE;
-                    ls.slot_to_eid[rb.slot] = rb.prev_eid;
-                    ls.slot_last_used[rb.slot] = rb.prev_used;
-                    if (rb.prev_eid != NONE) {
-                        ls.eid_to_slot[rb.prev_eid] = @intCast(rb.slot);
-                    }
+                    ls.slot_to_eid[rb.slot] = NONE;
+                    ls.slot_last_used[rb.slot] = 0;
                 }
             }
         }
@@ -2871,7 +2867,6 @@ pub const Ds41MoePager = struct {
             }
             const vs = victim_slot orelse return error.NoAvailableVramSlot;
             const prev_eid = ls.slot_to_eid[vs];
-            const prev_used = ls.slot_last_used[vs];
             const evicted_prev = (prev_eid != NONE);
 
             const ex = &ls.experts[eid];
@@ -2886,6 +2881,16 @@ pub const Ds41MoePager = struct {
                 },
                 else => return error.MissingHostExpertBacking,
             };
+
+            if (evicted_prev) {
+                ls.eid_to_slot[prev_eid] = NONE;
+                self.stats.evictions_clean += 1;
+            }
+            ls.slot_to_eid[vs] = NONE;
+            rollbacks.appendAssumeCapacity(.{
+                .eid = eid,
+                .slot = vs,
+            });
 
             const batch_expert = can_sdma_batch and src_slice.len <= self.sdma_stage_buf.?.size;
             if (self.format == .hi2v6) {
@@ -2937,16 +2942,6 @@ pub const Ds41MoePager = struct {
                 self.stats.bytes_h2d += src_slice.len;
             }
 
-            try rollbacks.append(self.allocator, .{
-                .eid = eid,
-                .slot = vs,
-                .prev_eid = prev_eid,
-                .prev_used = prev_used,
-            });
-            if (evicted_prev) {
-                ls.eid_to_slot[prev_eid] = NONE;
-                self.stats.evictions_clean += 1;
-            }
             ls.eid_to_slot[eid] = @intCast(vs);
             ls.slot_to_eid[vs] = eid;
             ls.slot_last_used[vs] = clk;

@@ -1597,22 +1597,50 @@ pub fn measureModelFootprint(
     return measureModelFootprintEx(allocator, model_path, mc, tp_world, tp_rank, false);
 }
 
+fn resolveEffectiveModelConfig(
+    src: TensorSource,
+    mc_in: model_config.ModelConfig,
+) !model_config.ModelConfig {
+    var mc = mc_in;
+    if (mc.hi2_blk_k > 0 or !mc.quant_format.isHi2V6() or src != .dir or mc.num_hidden_layers == 0) return mc;
+
+    const sh_inter: u32 = if (mc.shared_expert_intermediate_size > 0)
+        mc.shared_expert_intermediate_size
+    else
+        mc.intermediate_size;
+    if (sh_inter > 0) {
+        if (try getTensorMeta(src, "layers.0.ffn.shared_experts.w2.hi2v6_blk_scale")) |tm| {
+            if (tm.ndim == 2 and tm.shape[1] > 0 and (sh_inter % tm.shape[1]) == 0) {
+                mc.hi2_blk_k = @intCast(sh_inter / tm.shape[1]);
+                return mc;
+            }
+        }
+    }
+    if (mc.n_routed_experts > 0 and mc.intermediate_size > 0) {
+        if (try getTensorMeta(src, "layers.0.ffn.experts.0.w2.hi2v6_blk_scale")) |tm| {
+            if (tm.ndim == 2 and tm.shape[1] > 0 and (mc.intermediate_size % tm.shape[1]) == 0) {
+                mc.hi2_blk_k = @intCast(mc.intermediate_size / tm.shape[1]);
+                return mc;
+            }
+        }
+    }
+    return mc;
+}
+
 pub fn measureModelFootprintEx(
     allocator: std.mem.Allocator,
     model_path: []const u8,
-    mc: model_config.ModelConfig,
+    mc_in: model_config.ModelConfig,
     tp_world: u32,
     tp_rank: u32,
     allow_no_engram: bool,
 ) !ModelFootprint {
-    const qmode = try QuantMode.fromModelConfig(&mc);
-    const plan = try planTpSharding(&mc, tp_world, tp_rank);
-
     var dir_opt: ?SafetensorsDir = null;
     defer if (dir_opt) |*d| d.deinit();
     var pack_opt: ?hix2pack.Hix2PackStream = null;
     defer if (pack_opt) |*p| p.deinit();
 
+    const qmode = try QuantMode.fromModelConfig(&mc_in);
     const src: TensorSource = if (std.mem.endsWith(u8, model_path, ".hix2pack")) blk: {
         pack_opt = try hix2pack.Hix2PackStream.open(allocator, model_path, false, false);
         break :blk .{ .pack = &(pack_opt.?) };
@@ -1620,6 +1648,8 @@ pub fn measureModelFootprintEx(
         dir_opt = try SafetensorsDir.open(allocator, model_path);
         break :blk .{ .dir = &(dir_opt.?) };
     };
+    const mc = try resolveEffectiveModelConfig(src, mc_in);
+    const plan = try planTpSharding(&mc, tp_world, tp_rank);
 
     const emb_m = (try getTensorMeta(src, "embed.weight")) orelse return error.MissingTensor;
     const head_m = if (plan.head_vocab_local > 0) (try getTensorMeta(src, "head.weight")) orelse return error.MissingTensor else null;
@@ -1791,7 +1821,7 @@ pub fn loadFromPathEx(
     dev_idx: u32,
     mem_kind: hal.MemKind,
     model_path: []const u8,
-    mc: model_config.ModelConfig,
+    mc_in: model_config.ModelConfig,
     tp_world: u32,
     tp_rank: u32,
     offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
@@ -1801,8 +1831,7 @@ pub fn loadFromPathEx(
     _ = io;
     if (isUnsupportedContainerPath(model_path)) return error.UnsupportedPackFormat;
     const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
-    const qmode = try QuantMode.fromModelConfig(&mc);
-    const plan = try planTpSharding(&mc, tp_world, tp_rank);
+    const qmode = try QuantMode.fromModelConfig(&mc_in);
 
     var dir_opt: ?SafetensorsDir = null;
     defer if (dir_opt) |*d| d.deinit();
@@ -1817,6 +1846,8 @@ pub fn loadFromPathEx(
         dir_opt = try SafetensorsDir.open(allocator, model_path);
         break :blk .{ .dir = &(dir_opt.?) };
     };
+    const mc = try resolveEffectiveModelConfig(src, mc_in);
+    const plan = try planTpSharding(&mc, tp_world, tp_rank);
 
     var engram_rt_opt: ?engram_mod.EngramRuntimeData = null;
     errdefer if (engram_rt_opt) |*er| er.deinit();

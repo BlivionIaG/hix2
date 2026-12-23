@@ -3764,53 +3764,6 @@ pub const Runner = struct {
                         });
                         try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
-                    } else if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens >= 64 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0 and
-                        (sw1.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and (sw3.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                        sw1.hi2v6.desc.blk_k == 0 and sw3.hi2v6.desc.blk_k == 0 and
-                        (h & 31) == 0 and (sh_inter_loc & 15) == 0 and
-                        mtl.?.v6_wo_a_pf_nax_64x64_2p != null)
-                    {
-                        const n_kt_sh = h / 16;
-                        try self.sub(rk, mtl.?.v6_decode_batch_i8_soa_u4, .{ sh_inter_loc / 16, (n_kt_sh + 15) / 16, 2 }, .{ 128, 1, 1 }, abi.Hix2V6DecodeBatchI8Args{
-                            .desc_va = lay.shared_w13_descs_va,
-                            .active_eids_va = 0,
-                            .out_i8_va = rk.w_i8_pf_va,
-                            .r_total = sh_inter_loc,
-                            .n_kt = n_kt_sh,
-                            .expert_mod = 2,
-                            .u_off = 0,
-                            .u_cnt = 2,
-                            ._pad0 = 0,
-                        });
-                        try self.sub(rk, mtl.?.v6_wo_a_pf_nax_64x64_2p.?, .{ (sh_inter_loc + 63) / 64, (m_tokens + 63) / 64, 2 }, .{ 128, 1, 1 }, abi.Hix2V6MoeTwoPassArgs{
-                            .x_g_i8_va = rk.x_i8_va,
-                            .x_g_sc_va = rk.x_sc_va,
-                            .w_batch_i8_va = rk.w_i8_pf_va,
-                            .desc_va = lay.shared_w13_descs_va,
-                            .active_eids_va = 0,
-                            .active_offs_va = 0,
-                            .sorted_pairs_va = 0,
-                            .out_va = rk.gate_buf_va,
-                            .out_stride = sh_inter_loc,
-                            .expert_mod = 2,
-                            .u_off = m_tokens,
-                            .u_cnt = 2,
-                            .out_f32 = 1,
-                            ._pad0 = 0,
-                        });
-                        try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
-                            .gate_va = rk.gate_buf_va,
-                            .up_va = rk.gate_buf_va + @as(u64, m_tokens) * sh_inter_loc * 2,
-                            .out_va = rk.gate_buf_va,
-                            .n_rows = m_tokens,
-                            .inter_dim = sh_inter_loc,
-                            .in_stride = sh_inter_loc,
-                            .out_stride = sh_inter_loc,
-                            .limit = mc.swiglu_limit,
-                            .pad0 = 0,
-                        });
-                        try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
-                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                         try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
