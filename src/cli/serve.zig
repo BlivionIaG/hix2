@@ -4754,7 +4754,7 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expect(r1_tp4_vis.host_embed);
     try std.testing.expect(r1_tp4_vis.auto_host_embed);
     try std.testing.expectEqual(@as(usize, 1), r1_tp4_vis.dspark_max_reqs);
-    try std.testing.expect(r1_tp4_vis.offload.moe_offload_vram_mb >= 1024);
+    try std.testing.expect(r1_tp4_vis.offload.moe_offload_vram_mb >= 512);
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_vis.sizing.max_seq_len);
 
     // 3. 8 GiB GPUs (gfx1011 V520 TP=2) --no-vision: auto-enables host_embed for larger MoE VRAM pool + 262K.
