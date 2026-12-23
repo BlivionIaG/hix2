@@ -166,7 +166,7 @@ void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     if ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_SOA) == 0u) {
         v6_gemv_a8_multi_coop_non_soa<6, true>(
             desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
-            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
+            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, args.use_slc);
     } else if (wave < 4u) {
         v6_gemv_a8_multi_soa_exec<6, true>(
             desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,

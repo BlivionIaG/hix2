@@ -4766,7 +4766,9 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     uint32_t use_slc = 0u) {
     constexpr bool USE_FAST_HOST = !IS_GROUPED;
     constexpr int CHUNK_CAP = (!IS_GROUPED && (MAX_M <= 6)) ? 160 : 64;
-    const uint32_t use_slc_s = IS_GROUPED ? 0u : hix2_readfirst_u32(use_slc);
+    // Grouped MoE suppresses SLC (bit 0) but preserves DLC-only MALL bypass (bit 3).
+    const uint32_t raw_hint = hix2_readfirst_u32(use_slc);
+    const uint32_t use_slc_s = IS_GROUPED ? (raw_hint & HIX2_V5_DLC_BYPASS_BIT) : raw_hint;
     __shared__ alignas(16) union {
         float f[16][16][MAX_M];
         uint32_t x_u32[MAX_M][CHUNK_CAP * 4];
@@ -4820,8 +4822,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
     G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
     G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-    const bool want_dlc_sr = (!IS_GROUPED) &&
-                             (tile_off != nullptr) &&
+    const bool want_dlc_sr = (tile_off != nullptr) &&
                              ((use_slc_s & HIX2_V5_USE_SLC_BIT) == 0u) &&
                              ((use_slc_s & HIX2_V5_DLC_BYPASS_BIT) != 0u);
     const uint64_t sr_codes_bytes = want_dlc_sr
@@ -5234,17 +5235,17 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                         };
                         if constexpr (!USE_FAST_HOST) {
                             if (b_cnt == 4) {
-                                const uint32_t w0 = codes[to0 + ((lane < nw0) ? lane : 0u)];
-                                const uint32_t w1 = codes[to1 + ((lane < nw1) ? lane : 0u)];
+                                const uint32_t w0 = hix2_v6_load_u32_codes_rt(codes, to0 + ((lane < nw0) ? lane : 0u), use_slc_s, dlc_bytes32);
+                                const uint32_t w1 = hix2_v6_load_u32_codes_rt(codes, to1 + ((lane < nw1) ? lane : 0u), use_slc_s, dlc_bytes32);
                                 step_pair(0, w0, w1);
-                                const uint32_t w2 = codes[to2 + ((lane < nw2) ? lane : 0u)];
-                                const uint32_t w3 = codes[to3 + ((lane < nw3) ? lane : 0u)];
+                                const uint32_t w2 = hix2_v6_load_u32_codes_rt(codes, to2 + ((lane < nw2) ? lane : 0u), use_slc_s, dlc_bytes32);
+                                const uint32_t w3 = hix2_v6_load_u32_codes_rt(codes, to3 + ((lane < nw3) ? lane : 0u), use_slc_s, dlc_bytes32);
                                 step_pair(2, w2, w3);
                             } else {
-                                const uint32_t w0 = codes[to0 + ((lane < nw0) ? lane : 0u)];
-                                const uint32_t w1 = (1 < b_cnt) ? codes[to1 + ((lane < nw1) ? lane : 0u)] : 0u;
-                                const uint32_t w2 = (2 < b_cnt) ? codes[to2 + ((lane < nw2) ? lane : 0u)] : 0u;
-                                const uint32_t w3 = (3 < b_cnt) ? codes[to3 + ((lane < nw3) ? lane : 0u)] : 0u;
+                                const uint32_t w0 = hix2_v6_load_u32_codes_rt(codes, to0 + ((lane < nw0) ? lane : 0u), use_slc_s, dlc_bytes32);
+                                const uint32_t w1 = (1 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to1 + ((lane < nw1) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
+                                const uint32_t w2 = (2 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to2 + ((lane < nw2) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
+                                const uint32_t w3 = (3 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to3 + ((lane < nw3) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
                                 for (int t = 0; t < b_cnt; ++t) {
                                     const uint32_t wl = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3));
                                     const bool f = ((is20_mask >> (kb + t)) & 1u) != 0u;
@@ -5733,7 +5734,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dense_impl(Hix2V5GemvA8Args arg
     if ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_SOA) == 0u) {
         v6_gemv_a8_multi_coop_non_soa<MAX_M, false>(
             desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
-            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc & 1u);
+            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32,
+            use_slc & (HIX2_V5_USE_SLC_BIT | HIX2_V5_DLC_BYPASS_BIT));
         return;
     }
     if (wave >= 4u) return;
