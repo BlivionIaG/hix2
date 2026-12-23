@@ -59,6 +59,8 @@ __device__ __forceinline__ float tmac_lookup_quad_pair(
 }
 
 __device__ __forceinline__ float tmac_eval_word32_plane(uint32_t w, const uint32_t lut_reg[4]) {
+    // `__builtin_amdgcn_perm(src0, src1, sel)` places `src1` in bytes 0..3 and `src0` in bytes 4..7,
+    // so `0x05010400` interleaves [evens[0], odds[0], evens[1], odds[1]] (matching `fq4_unpack8_s8`).
     const uint32_t evens = w & 0x0F0F0F0Fu;
     const uint32_t odds = (w >> 4u) & 0x0F0F0F0Fu;
     const uint32_t p_lo = __builtin_amdgcn_perm(odds, evens, 0x05010400u);
@@ -191,18 +193,24 @@ __device__ __forceinline__ void tmac_gemm_m8_impl(Hix2TmacGemvArgs args) {
 
             for (uint32_t wsub = 0u; wsub < words_per_grp; ++wsub) {
                 const uint32_t w_idx = gi * words_per_grp + wsub;
-                uint32_t lut_m[4][4];
-                for (uint32_t mi = 0u; mi < m_n; ++mi) {
-                    float s32 = 0.0f;
-                    tmac_build_lut32(x_base + static_cast<uint64_t>(m0 + mi) * k_cols, w_idx * 32u, lane, lut_m[mi], s32);
-                    grp_sum_x[mi] += s32;
+                uint32_t lut_m[4][4] = {};
+                #pragma unroll
+                for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                    if (mi < m_n) {
+                        float s32 = 0.0f;
+                        tmac_build_lut32(x_base + static_cast<uint64_t>(m0 + mi) * k_cols, w_idx * 32u, lane, lut_m[mi], s32);
+                        grp_sum_x[mi] += s32;
+                    }
                 }
                 if (row_valid) {
                     float p_pow = 1.0f;
                     for (uint32_t p = 0u; p < bits; ++p) {
                         const uint32_t w = tmac_load_u32<UseSlc>(planes + row_plane_off + static_cast<uint64_t>(p) * n_words + w_idx);
-                        for (uint32_t mi = 0u; mi < m_n; ++mi) {
-                            grp_dot[mi] += tmac_eval_word32_plane(w, lut_m[mi]) * p_pow;
+                        #pragma unroll
+                        for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                            if (mi < m_n) {
+                                grp_dot[mi] += tmac_eval_word32_plane(w, lut_m[mi]) * p_pow;
+                            }
                         }
                         p_pow *= 2.0f;
                     }
@@ -213,15 +221,21 @@ __device__ __forceinline__ void tmac_gemm_m8_impl(Hix2TmacGemvArgs args) {
                 const uint64_t sc_idx = static_cast<uint64_t>(row) * n_grps + gi;
                 const float sc = hix2_h_bits2f(scales[sc_idx]);
                 const float zp = (zeros != nullptr) ? hix2_h_bits2f(zeros[sc_idx]) : def_zp;
-                for (uint32_t mi = 0u; mi < m_n; ++mi) {
-                    acc[mi] += sc * (grp_dot[mi] - zp * grp_sum_x[mi]);
+                #pragma unroll
+                for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                    if (mi < m_n) {
+                        acc[mi] += sc * (grp_dot[mi] - zp * grp_sum_x[mi]);
+                    }
                 }
             }
         }
 
         if (row_valid) {
-            for (uint32_t mi = 0u; mi < m_n; ++mi) {
-                out_base[static_cast<uint64_t>(m0 + mi) * args.n_rows + row] = hix2_f2h_bits(acc[mi]);
+            #pragma unroll
+            for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                if (mi < m_n) {
+                    out_base[static_cast<uint64_t>(m0 + mi) * args.n_rows + row] = hix2_f2h_bits(acc[mi]);
+                }
             }
         }
     }
