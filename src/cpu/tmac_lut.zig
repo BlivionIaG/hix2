@@ -1,4 +1,6 @@
-//! T-MAC Bit-Serial LUT-GEMM for CPU cold-expert tail & LFM3/d1 (`2/3/4-bit`).
+//! Foundation module for 10D #5 T-MAC Bit-Serial LUT-GEMM (`2/3/4-bit`).
+//! Runtime dispatch wiring into `cpu_tail.zig` and RDNA model runners is intentionally deferred
+//! to the follow-up ABBA qualification PR so this pre-build stays 100% file-disjoint.
 //!
 //! Layout (`TmacMatrix`):
 //!   - `planes`: `[rows, bits, cols / 8]` u8 bytes.
@@ -55,7 +57,7 @@ pub const TmacExecPath = enum {
     gpu_wave32_reg_lut,
 };
 
-/// Zero-env automatic selector for CPU cold-expert tail, LFM3/d1, and RDNA1 (`gfx1011`) sub-4-bit decode.
+/// Zero-env dispatch policy helper staged for post-ABBA wiring (CPU cold-expert tail, LFM3/d1, and RDNA1 `gfx1011` sub-4-bit decode).
 pub fn autoSelectTmacPath(arch: TmacArchKind, bits: u8, m_tokens: u32, is_cold_tail: bool) TmacExecPath {
     if (bits < 2 or bits > 4) return .none;
     return switch (arch) {
