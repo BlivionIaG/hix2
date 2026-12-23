@@ -1557,6 +1557,7 @@ pub const Runner = struct {
             .moe_accum = rk0.k.moe_accum,
             .dense_bf16_gemv = rk0.k.dense_bf16_gemv,
             .argmax_f32 = rk0.k.argmax_f32,
+            .argmax_pair_f32 = rk0.k.argmax_pair_f32,
             .ep_filter_routes = rk0.k.ds41_ep_filter_routes,
         };
     }
@@ -6407,4 +6408,270 @@ test "deepseek41 ringSubBatchTokens partitions prefill batches exceeding n_ring_
     const capped_causal = KvState.ringPerTokKeyBound(1024, 64, 512, true);
     try std.testing.expectEqual(@as(usize, 64), capped_causal);
     try std.testing.expectEqual(@as(u32, 4), try KvState.ringSubBatchTokens(256, capped_causal, 8));
+}
+
+test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPARK_TAP on rank 7" {
+    const allocator = std.testing.allocator;
+    const MockGpu = struct {
+        fn deinit(_: *anyopaque) void {}
+        fn initDevs(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return error.InvalidGpu;
+        }
+        fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn importDma(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn peer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return error.InvalidGpu;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.InvalidGpu;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.InvalidGpu;
+        }
+        fn createQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.InvalidGpu;
+        }
+        fn destroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn flushQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn barrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn waitSig(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSig(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn copyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn copyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn allocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.InvalidGpu;
+        }
+        fn freeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 1030;
+        }
+        fn info(_: *anyopaque, dev: u32) hal.GpuInfo {
+            return .{ .dev_idx = dev, .gpu_id = 0, .drm_render_minor = 128, .simd_count = 144, .gfx_target = 1030 };
+        }
+        fn beginG(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endG(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayG(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+    var mock_ctx: u8 = 0;
+    const vt: hal.DeviceHAL.VTable = .{
+        .deinit = MockGpu.deinit,
+        .initDevices = MockGpu.initDevs,
+        .allocMem = MockGpu.allocMem,
+        .importDmabuf = MockGpu.importDma,
+        .freeMem = MockGpu.freeMem,
+        .enablePeerAccess = MockGpu.peer,
+        .loadHsaco = MockGpu.loadHsaco,
+        .getKernel = MockGpu.getKernel,
+        .createQueue = MockGpu.createQ,
+        .destroyQueue = MockGpu.destroyQ,
+        .submitKernel = MockGpu.submit,
+        .submitKernelEx = MockGpu.submitEx,
+        .flushQueue = MockGpu.flushQ,
+        .submitBarrier = MockGpu.barrier,
+        .waitSignal = MockGpu.waitSig,
+        .pollSignal = MockGpu.pollSig,
+        .submitCopyAsync = MockGpu.copyAsync,
+        .submitCopyBatchAsync = MockGpu.copyBatchAsync,
+        .copyH2D = MockGpu.copyH2D,
+        .copyD2H = MockGpu.copyD2H,
+        .allocSignal = MockGpu.allocSig,
+        .freeSignal = MockGpu.freeSig,
+        .simdCount = MockGpu.simd,
+        .gfxTarget = MockGpu.gfx,
+        .gpuInfo = MockGpu.info,
+        .beginGraphCapture = MockGpu.beginG,
+        .endGraphCapture = MockGpu.endG,
+        .replayGraph = MockGpu.replayG,
+    };
+
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.num_hidden_layers = 2;
+    mc.dspark_target_layer_ids_len = 2;
+    mc.dspark_target_layer_ids[0] = 0;
+    mc.dspark_target_layer_ids[1] = 1;
+    mc.quant_format = .hi2_v6_0;
+
+    const hi2_mat: weights_mod.Ds41Mat = .{ .hi2v6 = .{
+        .desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+        .desc_va = 0x2000,
+        .blob_bytes = 256,
+    } };
+    const lay_stub = weights_mod.LayerWeights{
+        .arena = undefined,
+        .hc_attn = .{ .fn_va = 0, .base_va = 0, .scale_va = 0 },
+        .hc_ffn = .{ .fn_va = 0, .base_va = 0, .scale_va = 0 },
+        .attn_norm_va = 0,
+        .attn_norm_is_bf16 = false,
+        .wq_a = hi2_mat,
+        .q_norm_va = 0,
+        .q_norm_is_bf16 = false,
+        .wq_b = hi2_mat,
+        .wkv = hi2_mat,
+        .kv_norm_va = 0,
+        .kv_norm_is_bf16 = false,
+        .wo_a_groups = &.{},
+        .wo_a_descs_va = 0x3000,
+        .wo_b = hi2_mat,
+        .attn_sink_va = 0,
+        .ffn_norm_va = 0,
+        .ffn_norm_is_bf16 = false,
+        .gate_w_va = 0,
+        .gate_w_is_bf16 = false,
+        .gate_bias_va = 0,
+        .experts = .{ .hi2v6 = .{
+            .w1_descs_va = 0x4000,
+            .w3_descs_va = 0x5000,
+            .w2_descs_va = 0x6000,
+            .w1_rows_local = 1536,
+            .w1_cols = 5120,
+            .w2_rows = 5120,
+            .w2_cols_local = 1536,
+            .w2_col_off = 0,
+            .has_blk_scales = false,
+            .n_experts_global = 128,
+            .n_experts_local = 16,
+            .is_ep = true,
+            .ep_rank = 7,
+            .ep_world = 8,
+            .desc0_w1 = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+            .desc0_w2 = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+            .offloaded = false,
+        } },
+        .compress_ratio = 0,
+        .kv_source_slot = null,
+        .index_source_slot = null,
+        .is_kv_source = false,
+        .is_index_source = false,
+    };
+    const layers = try allocator.alloc(weights_mod.LayerWeights, 2);
+    defer allocator.free(layers);
+    layers[0] = lay_stub;
+    layers[1] = lay_stub;
+
+    var w_r7: weights_mod.DeepSeek41Weights = undefined;
+    w_r7.mc = mc;
+    w_r7.quant_mode = .hi2_v6;
+    w_r7.has_offloaded_moe = false;
+    w_r7.expert_pager = null;
+    w_r7.embed_is_bf16 = false;
+    w_r7.norm_is_bf16 = false;
+    w_r7.head_is_bf16 = false;
+    w_r7.embed_va = 0;
+    w_r7.norm_va = 0;
+    w_r7.head_va = 0;
+    w_r7.layers = layers;
+    w_r7.tp_plan = .{
+        .tp_world = 8,
+        .tp_rank = 7,
+        .n_heads_local = 8,
+        .head_start = 56,
+        .o_groups_local = 1,
+        .o_group_start = 7,
+        .shared_active = false,
+        .shared_sharded = true,
+        .shared_inter_local = 384,
+        .shared_inter_start = 0,
+        .moe_is_ep = true,
+        .n_experts_local = 16,
+        .moe_inter_local = 1536,
+        .moe_inter_start = 0,
+        .head_sharded = true,
+        .head_vocab_local = 16160,
+        .head_vocab_offset = 7 * 16160,
+    };
+    var mtp_stub: mtp_mod.MtpWeights = undefined;
+    mtp_stub.n_taps = 2;
+    w_r7.mtp = mtp_stub;
+
+    var rk7: RankState = undefined;
+    rk7.rank = 7;
+    rk7.dev_idx = 7;
+    rk7.w = &w_r7;
+    rk7.live_cus = 72;
+    rk7.mla_max_split_k = 16;
+    rk7.mega_argmax_val_va = 0x7000;
+    rk7.mega_argmax_idx_va = 0x8000;
+    rk7.res_va = 0;
+    rk7.gates_va = 0;
+    rk7.prev_gates_va = 0;
+    rk7.mhc_part_va = 0;
+    rk7.norm_out_va = 0;
+    rk7.x_i8_va = 0;
+    rk7.x_sc_va = 0;
+    rk7.x_i8_alt_va = 0;
+    rk7.x_sc_alt_va = 0;
+    rk7.qr_va = 0;
+    rk7.q_va = 0;
+    rk7.kv_va = 0;
+    rk7.comp_kv_tmp_va = 0;
+    rk7.comp_gate_tmp_va = 0;
+    rk7.q_idx_va = 0;
+    rk7.w_idx_va = 0;
+    rk7.scores_va = 0;
+    rk7.cand_mask_va = 0;
+    rk7.mla_part_o_va = 0;
+    rk7.mla_part_lse_va = 0;
+    rk7.o_va = 0;
+    rk7.grouped_va = 0;
+    rk7.delta_va = 0;
+    rk7.router_sc_va = 0;
+    rk7.router_ch_va = 0;
+    rk7.eids_va = 0;
+    rk7.eweights_va = 0;
+    rk7.gate_buf_va = 0;
+    rk7.up_buf_va = 0;
+    rk7.routed_out_va = 0;
+    rk7.shared_out_va = 0;
+    rk7.hidden_last_va = 0;
+    rk7.logits_s = .{ .va = 0, .offset = 0, .size = 0 };
+    rk7.engram_emb_va = 0;
+    rk7.engram_kv_va = 0;
+    rk7.selected_slots = @splat(0);
+
+    var rkv: RankKvState = undefined;
+    rkv.window_va = 0x9000;
+    rkv.main_kv_vas = @splat(0);
+    rkv.index_k_vas = @splat(0);
+    rkv.partial_kv_vas = @splat(0);
+    rkv.partial_gate_vas = @splat(0);
+
+    var kv: KvState = undefined;
+    kv.kv_ring_active = false;
+    kv.main_kv_is_i8 = true;
+    kv.n_owners = 0;
+    kv.window_cap = 128;
+
+    var self_rn: Runner = undefined;
+    self_rn.device = .{ .ctx = &mock_ctx, .vtable = &vt };
+    self_rn.is_metal = false;
+    self_rn.rcfg = .{ .allow_no_engram = true };
+    self_rn.tp_group = null;
+    self_rn.rank_dspark_taps_va = @splat(0);
+    self_rn.rank_dspark_taps_va[0] = 0xAAAA0000;
+    self_rn.rank_dspark_taps_va[7] = 0x77770000;
+
+    var out_layers: [2]megakernel.Hix2Ds41MegaLayerDesc = undefined;
+    var ext_eng = false;
+    const st = self_rn.buildMegaRankConfig(&rk7, &rkv, &kv, 1, &out_layers, &ext_eng) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0x77770000), st.dspark_taps_va);
+    try std.testing.expectEqual(@as(u32, 2), st.dspark_n_taps);
+    try std.testing.expect((st.state_flags & megakernel.ST_MAIN_KV_I8) != 0);
+    try std.testing.expect((out_layers[0].flags & megakernel.LAY_DSPARK_TAP) != 0);
+    try std.testing.expectEqual(@as(u32, 0), out_layers[0].pad0);
+    try std.testing.expect((out_layers[1].flags & megakernel.LAY_DSPARK_TAP) != 0);
+    try std.testing.expectEqual(@as(u32, 1), out_layers[1].pad0);
 }
