@@ -1736,7 +1736,7 @@ void hix2_ds41_sparse_mla(Hix2Ds41SparseMlaArgs a) {
 // 8-head MQA Wave32 Sparse MLA Attention (FP16 or INT8 per-32 compressed KV gather + optional split-K).
 // Phase 1 attends FP16 SWA window/recent keys; Phase 2 attends main_kv_va (FP16 or 576B/row INT8 per-32 sdot4).
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1), requires head_dim <= 512.
-template <bool MainKvI8, bool SplitK>
+template <bool MainKvI8, bool SplitK, bool UseRing = false>
 __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
     uint64_t q_va,
     uint64_t window_va,
@@ -1757,7 +1757,10 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
     uint32_t selected_stride,
     uint32_t prefill_kv_len,
     uint32_t split_k_in,
-    float scale) {
+    float scale,
+    uint64_t res_va = 0ull,
+    uint32_t n_rows = 0u,
+    uint32_t n_slots = 0u) {
     const uint32_t m = blockIdx.y;
     const uint32_t sp = SplitK ? blockIdx.z : 0u;
     const uint32_t split_k = SplitK ? ((split_k_in > 0u) ? split_k_in : 1u) : 1u;
@@ -1905,8 +1908,17 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                 G_CPTR(uint16_t) key_row = nullptr;
                 if (s_idx < sel_hi) {
                     const int32_t crow = sel_ptr[s_idx];
-                    if (crow >= 0) {
-                        key_row = main_ptr + static_cast<uint64_t>(static_cast<uint32_t>(crow)) * head_dim;
+                    if constexpr (UseRing) {
+                        if (crow >= 0 && static_cast<uint32_t>(crow) < n_rows && res_va != 0ull) {
+                            const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(res_va)[crow];
+                            if (slot >= 0 && static_cast<uint32_t>(slot) < n_slots) {
+                                key_row = main_ptr + static_cast<uint64_t>(static_cast<uint32_t>(slot)) * head_dim;
+                            }
+                        }
+                    } else {
+                        if (crow >= 0) {
+                            key_row = main_ptr + static_cast<uint64_t>(static_cast<uint32_t>(crow)) * head_dim;
+                        }
                     }
                 }
                 if (lane == 0u) s_valid[wave] = (key_row != nullptr) ? 1u : 0u;
@@ -1986,8 +1998,17 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                 G_CPTR(uint8_t) key_rec = nullptr;
                 if (s_idx < sel_hi) {
                     const int32_t crow = sel_ptr[s_idx];
-                    if (crow >= 0) {
-                        key_rec = main_i8_ptr + static_cast<uint64_t>(static_cast<uint32_t>(crow)) * rec_bytes;
+                    if constexpr (UseRing) {
+                        if (crow >= 0 && static_cast<uint32_t>(crow) < n_rows && res_va != 0ull) {
+                            const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(res_va)[crow];
+                            if (slot >= 0 && static_cast<uint32_t>(slot) < n_slots) {
+                                key_rec = main_i8_ptr + static_cast<uint64_t>(static_cast<uint32_t>(slot)) * rec_bytes;
+                            }
+                        }
+                    } else {
+                        if (crow >= 0) {
+                            key_rec = main_i8_ptr + static_cast<uint64_t>(static_cast<uint32_t>(crow)) * rec_bytes;
+                        }
                     }
                 }
                 if (lane == 0u) s_valid[wave] = (key_rec != nullptr) ? 1u : 0u;
@@ -2148,6 +2169,30 @@ void hix2_ds41_sparse_mla_mqa8_splitk_i8(Hix2Ds41SparseMlaMqaArgs a) {
         a.partial_o_va, a.partial_lse_va,
         a.m_tokens, a.start_pos, a.n_heads, a.head_dim, a.window_cap, a.ratio,
         a.selected_k, a.selected_stride, a.prefill_kv_len, a.split_k, a.scale);
+}
+
+// Ring-indirect Split-K 8-head MQA Sparse MLA (FP16 VRAM ring via res_va[crow]).
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_sparse_mla_mqa8_splitk_ring(Hix2Ds41SparseMlaMqaRingArgs a) {
+    ds41_sparse_mla_mqa8_impl<false, true, true>(
+        a.q_va, a.window_va, a.recent_kv_va, a.main_kv_va, a.selected_va, a.sink_va, a.out_va,
+        a.partial_o_va, a.partial_lse_va,
+        a.m_tokens, a.start_pos, a.n_heads, a.head_dim, a.window_cap, a.ratio,
+        a.selected_k, a.selected_stride, a.prefill_kv_len, a.split_k, a.scale,
+        a.res_va, a.n_rows, a.n_slots);
+}
+
+// Ring-indirect Split-K 8-head MQA Sparse MLA (INT8 per-32 VRAM ring via res_va[crow]).
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_sparse_mla_mqa8_splitk_i8_ring(Hix2Ds41SparseMlaMqaRingArgs a) {
+    ds41_sparse_mla_mqa8_impl<true, true, true>(
+        a.q_va, a.window_va, a.recent_kv_va, a.main_kv_va, a.selected_va, a.sink_va, a.out_va,
+        a.partial_o_va, a.partial_lse_va,
+        a.m_tokens, a.start_pos, a.n_heads, a.head_dim, a.window_cap, a.ratio,
+        a.selected_k, a.selected_stride, a.prefill_kv_len, a.split_k, a.scale,
+        a.res_va, a.n_rows, a.n_slots);
 }
 
 // Split-K online-softmax combine across split_k chunks + attention sink (matches Metal ABI & layout).

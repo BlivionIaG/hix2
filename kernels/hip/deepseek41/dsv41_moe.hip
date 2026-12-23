@@ -378,22 +378,7 @@ void hix2_ds41_router_gemm_bf16(Hix2Ds41RouterSplitArgs a) {
     }
 }
 
-struct Hix2Ds41RouterGemmI8Args {
-    uint64_t x_i8_va;      /* const int8_t[m_tokens, hidden] */
-    uint64_t x_sc_va;      /* const float[m_tokens] or 0 */
-    uint64_t gate_i8_va;   /* const int8_t[n_experts, hidden] */
-    uint64_t gate_sc_va;   /* const float[n_experts] or 0 */
-    uint64_t gate_bias_va; /* const float[n_experts] or 0 */
-    uint64_t scores_va;    /* float[m_tokens, n_experts] */
-    uint64_t choices_va;   /* float[m_tokens, n_experts] */
-    uint32_t m_tokens;
-    uint32_t hidden;
-    uint32_t n_experts;
-    uint32_t scoring_sqrtsoftplus;
-    uint32_t pad0;
-    uint32_t pad1;
-};
-static_assert(sizeof(Hix2Ds41RouterGemmI8Args) == 80, "Hix2Ds41RouterGemmI8Args size");
+// Hix2Ds41RouterGemmI8Args is defined in abi/deepseek41/hix2_deepseek41_abi.h.
 
 // Tiled 32x64x64 sdot4 int8 router GEMM for M >= 32 (zero wasted lanes on n_experts=384).
 // Grid = (ceil(n_experts/64), ceil(m_tokens/32), 1), block = 256.

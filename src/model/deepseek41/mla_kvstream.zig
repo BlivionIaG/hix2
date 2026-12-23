@@ -15,6 +15,7 @@
 //! copy overhead.
 
 const std = @import("std");
+const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -78,6 +79,9 @@ comptime {
     if (@sizeOf(ResolveItem) != 56) @compileError("ResolveItem must match Hix2Ds41MlaKvResolveItem (56 bytes)");
     if (@sizeOf(ResolveArgs) != 72) @compileError("ResolveArgs must match Hix2Ds41MlaKvResolveArgs (72 bytes)");
     if (@sizeOf(CopyMissesArgs) != 56) @compileError("CopyMissesArgs must match Hix2Ds41MlaKvCopyMissesArgs (56 bytes)");
+    if (@sizeOf(ResolveItem) != @sizeOf(abi.Hix2Ds41MlaKvResolveItem)) @compileError("ResolveItem ABI size drift");
+    if (@sizeOf(ResolveArgs) != @sizeOf(abi.Hix2Ds41MlaKvResolveArgs)) @compileError("ResolveArgs ABI size drift");
+    if (@sizeOf(CopyMissesArgs) != @sizeOf(abi.Hix2Ds41MlaKvCopyMissesArgs)) @compileError("CopyMissesArgs ABI size drift");
 }
 
 pub const Config = struct {
