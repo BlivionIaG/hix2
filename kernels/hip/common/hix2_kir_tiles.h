@@ -580,9 +580,13 @@ struct kir_gl {
             static_cast<uint32_t>(bytes));
     }
 
-    // Explicit <= (4 GiB - 1) slice descriptor starting at ptr (safe for > 4 GiB views).
+    // Explicit <= (4 GiB - 1) slice descriptor starting at ptr (safe for > 4 GiB views),
+    // bounded to checked_total_bytes(). Returns an OOB-safe zero-size descriptor if
+    // override_bytes == 0, total byte count overflows, or override_bytes exceeds the view.
     __device__ __forceinline__ auto make_srsrc(uint32_t override_bytes) const {
-        if (override_bytes == 0u) {
+        uint64_t total = 0ull;
+        if (override_bytes == 0u || !checked_total_bytes(total) ||
+            static_cast<uint64_t>(override_bytes) > total) {
             return kir_uniform_srsrc(0ull, 0u);
         }
         return kir_uniform_srsrc(reinterpret_cast<uint64_t>(ptr), override_bytes);
