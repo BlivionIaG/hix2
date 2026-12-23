@@ -381,13 +381,17 @@ pub const DeepSeek41Engine = struct {
         for (0..tp_world) |ri| {
             eng.rn.ranks[ri].w = &eng.w_ranks[ri];
         }
-        if (eng.mtp_rt) |*mr| {
-            if (mr.ep_world > 1) {
-                mr.tp_group = if (eng.rn.tp_group) |*tp| tp else null;
-            }
-        }
+        rebindMtpTpGroup(&eng.mtp_rt, &eng.rn);
         if (mc.eosTokenSlice().len > 0) eng.eos.set(mc.eosTokenSlice());
         return eng;
+    }
+
+    fn rebindMtpTpGroup(mtp_rt_opt: *?mtp_mod.MtpRuntime, rn: *ds41_runner.Runner) void {
+        if (mtp_rt_opt.*) |*mr| {
+            if (mr.mw.ep_world > 1) {
+                mr.tp_group = if (rn.tp_group) |*tp| tp else null;
+            }
+        }
     }
 
     pub fn deinit(self: *DeepSeek41Engine) void {
@@ -1008,4 +1012,29 @@ test "deepseek41 effectiveVerifyTopP aligns non-positive top_p with sampler" {
     try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(-0.25));
     try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(1.5));
     try std.testing.expectApproxEqAbs(@as(f64, 0.85), DeepSeek41Engine.effectiveVerifyTopP(0.85), 1e-6);
+}
+
+test "deepseek41 rebindMtpTpGroup points EP MTP runtime at stored runner tp_group" {
+    var rn_src: ds41_runner.Runner = undefined;
+    rn_src.tp_group = @as(@typeInfo(@TypeOf(rn_src.tp_group)).optional.child, undefined);
+    var rn_dst: ds41_runner.Runner = undefined;
+    rn_dst.tp_group = @as(@typeInfo(@TypeOf(rn_dst.tp_group)).optional.child, undefined);
+
+    var mw_ep: mtp_mod.MtpWeights = undefined;
+    mw_ep.ep_world = 8;
+    var mr_ep: mtp_mod.MtpRuntime = undefined;
+    mr_ep.mw = &mw_ep;
+    mr_ep.tp_group = &rn_src.tp_group.?;
+    var mtp_opt: ?mtp_mod.MtpRuntime = mr_ep;
+    DeepSeek41Engine.rebindMtpTpGroup(&mtp_opt, &rn_dst);
+    try std.testing.expectEqual(&rn_dst.tp_group.?, mtp_opt.?.tp_group.?);
+
+    var mw_single: mtp_mod.MtpWeights = undefined;
+    mw_single.ep_world = 1;
+    var mr_single: mtp_mod.MtpRuntime = undefined;
+    mr_single.mw = &mw_single;
+    mr_single.tp_group = null;
+    var mtp_single_opt: ?mtp_mod.MtpRuntime = mr_single;
+    DeepSeek41Engine.rebindMtpTpGroup(&mtp_single_opt, &rn_dst);
+    try std.testing.expect(mtp_single_opt.?.tp_group == null);
 }
