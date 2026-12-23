@@ -400,8 +400,9 @@ void hix2_ds41_mxfp_moe_sort(Hix2Ds41MxfpMoeSortArgs a) {
     __syncthreads();
 
     for (uint32_t p = tid; p < pairs; p += 256u) {
-        const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
-        atomicAdd(&s_cnt[eid], 1u);
+        const int32_t raw_id = eids[p];
+        if (raw_id < 0 || static_cast<uint32_t>(raw_id) >= a.n_experts) continue;
+        atomicAdd(&s_cnt[static_cast<uint32_t>(raw_id)], 1u);
     }
     __syncthreads();
 
@@ -424,7 +425,9 @@ void hix2_ds41_mxfp_moe_sort(Hix2Ds41MxfpMoeSortArgs a) {
     __syncthreads();
 
     for (uint32_t p = tid; p < pairs; p += 256u) {
-        const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
+        const int32_t raw_id = eids[p];
+        if (raw_id < 0 || static_cast<uint32_t>(raw_id) >= a.n_experts) continue;
+        const uint32_t eid = static_cast<uint32_t>(raw_id);
         const uint32_t slot = atomicAdd(&s_pos[eid], 1u);
         sorted_ids[s_start[eid] + slot] = static_cast<int32_t>(p);
     }

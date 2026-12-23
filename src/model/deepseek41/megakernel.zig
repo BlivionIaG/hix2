@@ -66,6 +66,7 @@ pub const LAY_FFN_NORM_BF16: u32 = 1 << 12;
 pub const LAY_GATE_W_BF16: u32 = 1 << 13;
 pub const LAY_HAS_WGATE: u32 = 1 << 14;
 pub const LAY_DSPARK_TAP: u32 = 1 << 15;
+pub const LAY_ENGRAM_WKV_SHARDED: u32 = 1 << 16;
 
 pub const ST_EMBED_BF16: u32 = 1 << 0;
 pub const ST_FINAL_NORM_BF16: u32 = 1 << 1;
@@ -75,6 +76,7 @@ pub const ST_NORM_TOPK_PROB: u32 = 1 << 4;
 pub const ST_HEAD_SHARDED: u32 = 1 << 5;
 pub const ST_MOE_IS_EP: u32 = 1 << 6;
 pub const ST_ALLOW_NO_ENGRAM: u32 = 1 << 7;
+pub const ST_MAIN_KV_I8: u32 = 1 << 8;
 
 pub const Hix2Ds41MegaLayerDesc = extern struct {
     compress_ratio: u32 = 0,
@@ -917,4 +919,20 @@ test "dsv41 megakernel 3-segment Engram SliceRange plan and TP=2 shared 1152" {
     try std.testing.expectEqual(@as(u32, 1152), st.shared_inter_local);
     try std.testing.expectEqual(@as(u32, 0), st.shared_inter_local & 127);
     try std.testing.expectEqual(@as(u32, 0), st.mla_kvstream_flags);
+    try std.testing.expectEqual(@as(u32, 1 << 16), LAY_ENGRAM_WKV_SHARDED);
+    try std.testing.expectEqual(@as(u32, 1 << 8), ST_MAIN_KV_I8);
+
+    // Padded 128-aligned TP=8 shared_expert sharding (2304 -> 6 x 384, ranks 6..7 inactive).
+    const weights_mod = @import("weights.zig");
+    mc.quant_format = .hi2_v6_0;
+    mc.hi2_rot_in = 128;
+    const p2_0 = try weights_mod.planTpShardingEx(&mc, 2, 0, .padded);
+    try std.testing.expectEqual(@as(u32, 1152), p2_0.shared_inter_local);
+    try std.testing.expect(p2_0.shared_active and p2_0.shared_sharded);
+    const p8_5 = try weights_mod.planTpShardingEx(&mc, 8, 5, .padded);
+    const p8_6 = try weights_mod.planTpShardingEx(&mc, 8, 6, .padded);
+    try std.testing.expect(p8_5.shared_active and p8_5.shared_sharded);
+    try std.testing.expectEqual(@as(u32, 5 * 384), p8_5.shared_inter_start);
+    try std.testing.expectEqual(@as(u32, 384), p8_5.shared_inter_local);
+    try std.testing.expect(!p8_6.shared_active);
 }

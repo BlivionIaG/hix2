@@ -508,6 +508,8 @@ pub const Ds41Kernels = struct {
     rmsnorm: hal.KernelDesc,
     mhc_gates: hal.KernelDesc,
     mhc_gates_p1: hal.KernelDesc,
+    mhc_gates_p1_m4: ?hal.KernelDesc = null,
+    mhc_gates_p1_m8: ?hal.KernelDesc = null,
     mhc_gates_p2: hal.KernelDesc,
     mhc_pre_mix: hal.KernelDesc,
     mhc_combine: hal.KernelDesc,
@@ -546,6 +548,7 @@ pub const Ds41Kernels = struct {
     router_p2: hal.KernelDesc,
     router_gemm_bf16: ?hal.KernelDesc = null,
     router_gemm_i8: ?hal.KernelDesc = null,
+    router_quant_x_i8: ?hal.KernelDesc = null,
     clamped_swiglu: hal.KernelDesc,
     moe_accum: hal.KernelDesc,
     dense_bf16_gemv: hal.KernelDesc,
@@ -638,6 +641,8 @@ pub const Ds41Kernels = struct {
             .rmsnorm = try device.getKernel(mhc_mod, "hix2_ds41_rmsnorm"),
             .mhc_gates = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates"),
             .mhc_gates_p1 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1"),
+            .mhc_gates_p1_m4 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m4") catch null else null,
+            .mhc_gates_p1_m8 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m8") catch null else null,
             .mhc_gates_p2 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p2"),
             .mhc_pre_mix = try device.getKernel(mhc_mod, "hix2_ds41_mhc_pre_mix"),
             .mhc_combine = try device.getKernel(mhc_mod, "hix2_ds41_mhc_combine"),
@@ -667,6 +672,7 @@ pub const Ds41Kernels = struct {
             .router_p2 = try device.getKernel(moe_mod, "hix2_ds41_router_p2"),
             .router_gemm_bf16 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_bf16") catch null else null,
             .router_gemm_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_i8") catch null else null,
+            .router_quant_x_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_quant_x_i8") catch null else null,
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
             .moe_accum = try device.getKernel(moe_mod, "hix2_ds41_moe_accum"),
             .dense_bf16_gemv = try device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemv"),
@@ -805,6 +811,8 @@ pub const RankState = struct {
     mhc_part_va: u64,
     router_sc_va: u64,
     router_ch_va: u64,
+    router_x_i8_va: u64 = 0,
+    router_x_sc_va: u64 = 0,
     layer_in_va: u64,
     norm_out_va: u64,
     x_i8_va: u64,
@@ -916,6 +924,9 @@ pub const Runner = struct {
     i8_idx_mode: util.env.AutoToggle = .auto,
     kv_i8_mode: util.env.AutoToggle = .auto,
     mega_mode: util.env.AutoToggle = .auto,
+    shared_shard_mode: weights_mod.SharedShardMode = .exact,
+    router_i8_mode: util.env.AutoToggle = .auto,
+    mhc_tile_mode: util.env.AutoToggle = .auto,
     ranks: []RankState,
     tp_group: ?tp_group_mod.TpGroup = null,
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
@@ -927,6 +938,7 @@ pub const Runner = struct {
     engram_async_slots: [2]AsyncEngramState = .{ .{}, .{} },
     prefetch_eng: PrefetchEngramState = .{},
     dspark_taps_va: u64 = 0,
+    rank_dspark_taps_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     verify_logits_cap: usize = 1,
 
     // Kept for rank-0 scratch accounting compatibility
@@ -971,7 +983,12 @@ pub const Runner = struct {
         const h: usize = mc.hidden_size; // 5120
         const hc: usize = @max(mc.hc_count, 4);
         const tk: usize = @max(mc.num_experts_per_tok, 6);
-        const plan = weights_mod.planTpSharding(mc, tp_world, tp_rank) catch weights_mod.TpShardPlan{
+        const plan = weights_mod.planTpShardingEx(
+            mc,
+            tp_world,
+            tp_rank,
+            weights_mod.sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()),
+        ) catch weights_mod.TpShardPlan{
             .tp_world = tp_world,
             .tp_rank = tp_rank,
             .n_heads_local = @max(@as(u32, 1), mc.num_attention_heads / @max(tp_world, 1)),
@@ -1047,6 +1064,7 @@ pub const Runner = struct {
             tot += m * cand_cap * 4 + m * 4 + 512; // compact cand_idx + cand_cnt
         }
         if (!is_metal) {
+            tot += m * h + m * 4 + 512; // router_x_i8 + router_x_sc
             tot += m * @as(usize, mc.indexer_n_heads) * @as(usize, mc.indexer_head_dim) + m * @as(usize, mc.indexer_n_heads) * 4 + 512; // q_idx_i8 + q_idx_sc
             tot += m * @as(usize, mc.head_dim) * 2 + 256; // comp_kv_stage_va for kv_i8 / ring
             tot += @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4 * 2 + 512; // mega argmax val/idx
@@ -1068,7 +1086,7 @@ pub const Runner = struct {
             tot += verify_cap * head_vocab_loc * 4 + 256; // logits f32
             tot += verify_cap * 4 + 64; // argmax_val_s
         }
-        if (tp_rank == 0 and has_mtp) {
+        if (has_mtp) {
             tot += m * @max(@as(usize, mc.dspark_target_layer_ids_len), 1) * h * 4 + 256; // dspark_taps (f32)
         }
         const mla_max_sk = estimateMlaSplitKMax(n_heads_loc, is_metal);
@@ -1153,7 +1171,7 @@ pub const Runner = struct {
             }
         }
 
-        var dspark_taps_va: u64 = 0;
+        var rank_dspark_taps_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var max_engram_cols: usize = 0;
         var tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
         for (dev_indices, w_ranks, 0..) |dev_i, w_r, ri| {
@@ -1172,7 +1190,7 @@ pub const Runner = struct {
             var rk_engram_dequant_k: ?hal.KernelDesc = null;
             var rk_engram_gate_k: ?hal.KernelDesc = null;
             var rk_dspark_concat_taps_k: ?hal.KernelDesc = null;
-            const need_dspark_taps = (ri == 0 and w_r.mtp != null);
+            const need_dspark_taps = (w_r.mtp != null);
             if ((is_metal and w_r.mc.quant_format.isMxfp()) or w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
                 rk_mk_opt = try mtp_mod.MtpKernels.load(allocator, io, device, dev_i, hsaco_dir);
                 if (w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
@@ -1221,6 +1239,8 @@ pub const Runner = struct {
             const mhc_part_va = (try arena.alloc(m * 64 * 25 * 4, 256)).va;
             const router_sc_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
             const router_ch_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
+            const router_x_i8_va: u64 = if (!is_metal) (try arena.alloc(m * h, 256)).va else 0;
+            const router_x_sc_va: u64 = if (!is_metal) (try arena.alloc(m * 4, 256)).va else 0;
             const layer_in_va = (try arena.alloc(m * h * res_elem_bytes, 256)).va;
             const norm_out_va = (try arena.alloc(m * h * 2, 256)).va;
             const o_grp_in: usize = (n_heads_loc * mc.head_dim) / @max(o_groups_loc, 1);
@@ -1311,10 +1331,8 @@ pub const Runner = struct {
             const mega_argmax_val_va: u64 = if (!is_metal) (try arena.alloc(mega_am_bytes, 256)).va else 0;
             const mega_argmax_idx_va: u64 = if (!is_metal) (try arena.alloc(mega_am_bytes, 256)).va else 0;
 
-            if (ri == 0) {
-                if (w_r.mtp) |*mw| {
-                    dspark_taps_va = (try arena.alloc(m * mw.n_taps * h * 4, 256)).va;
-                }
+            if (w_r.mtp) |*mw| {
+                rank_dspark_taps_va[ri] = (try arena.alloc(m * mw.n_taps * h * 4, 256)).va;
             }
 
             var engram_arena: ?VramArena = null;
@@ -1401,6 +1419,8 @@ pub const Runner = struct {
                 .mhc_part_va = mhc_part_va,
                 .router_sc_va = router_sc_va,
                 .router_ch_va = router_ch_va,
+                .router_x_i8_va = router_x_i8_va,
+                .router_x_sc_va = router_x_sc_va,
                 .layer_in_va = layer_in_va,
                 .norm_out_va = norm_out_va,
                 .x_i8_va = x_i8_va,
@@ -1525,6 +1545,9 @@ pub const Runner = struct {
             .i8_idx_mode = util.env.getDsv41I8IdxMode(),
             .kv_i8_mode = util.env.getDsv41KvI8Mode(),
             .mega_mode = util.env.getDsv41MegaMode(),
+            .shared_shard_mode = weights_mod.sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()),
+            .router_i8_mode = util.env.getDsv41RouterI8Mode(),
+            .mhc_tile_mode = util.env.getDsv41MhcTileMode(),
             .ranks = ranks,
             .tp_group = tp_group,
             .tp_queues = tp_queues,
@@ -1533,7 +1556,8 @@ pub const Runner = struct {
             .eids_host = eids_host,
             .engram_row_ids_host = engram_row_ids_host,
             .engram_row_slot_stride = engram_row_slot_stride,
-            .dspark_taps_va = dspark_taps_va,
+            .dspark_taps_va = rank_dspark_taps_va[0],
+            .rank_dspark_taps_va = rank_dspark_taps_va,
             .verify_logits_cap = verify_cap,
             .scratch_arena = ranks[0].scratch_arena,
         };
@@ -1581,6 +1605,7 @@ pub const Runner = struct {
             .moe_accum = rk0.k.moe_accum,
             .dense_bf16_gemv = rk0.k.dense_bf16_gemv,
             .argmax_f32 = rk0.k.argmax_f32,
+            .ep_filter_routes = rk0.k.ds41_ep_filter_routes,
         };
     }
 
@@ -1911,6 +1936,29 @@ pub const Runner = struct {
 
     fn sub(self: *const Runner, rk: *const RankState, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
         try self.device.submitKernelEx(rk.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
+
+    fn submitMhcGatesP1(
+        self: *const Runner,
+        rk: *const RankState,
+        m_tokens: u32,
+        args: abi.Hix2Ds41MhcGatesSplitArgs,
+    ) !void {
+        if (!self.is_metal and self.mhc_tile_mode != .off) {
+            if (m_tokens >= 8) {
+                if (rk.k.mhc_gates_p1_m8) |k8| {
+                    try self.sub(rk, k8, .{ 3, args.n_chunks, (m_tokens + 7) / 8 }, .{ 128, 1, 1 }, args);
+                    return;
+                }
+            }
+            if (m_tokens >= 4) {
+                if (rk.k.mhc_gates_p1_m4) |k4| {
+                    try self.sub(rk, k4, .{ 3, args.n_chunks, (m_tokens + 3) / 4 }, .{ 128, 1, 1 }, args);
+                    return;
+                }
+            }
+        }
+        try self.sub(rk, rk.k.mhc_gates_p1, .{ m_tokens, args.n_chunks, 1 }, .{ 128, 1, 1 }, args);
     }
 
     const M1KernelSel = struct { kd: hal.KernelDesc, blk: [3]u32, row_div: u32 = 16 };
@@ -3298,46 +3346,87 @@ pub const Runner = struct {
             cur_gates_vas[ri] = rk.gates_va;
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
+        var engram_wkv_prelaunched_li: ?usize = null;
         for (0..mc.num_hidden_layers) |li| {
             const l_u32: u32 = @intCast(li);
+            // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
+            // Keeps allGatherRowsF16Async and engram_gate_k strictly at the Engram layer itself.
+            if (engram_wkv_prelaunched_li == null and parity_graph == null and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
+                prelaunch: {
+                    var cand_opt: ?usize = null;
+                    for (li + 1..mc.num_hidden_layers) |cli| {
+                        if (self.ranks[0].w.layers[cli].engram != null) {
+                            cand_opt = cli;
+                            break;
+                        }
+                    }
+                    const cand_li = cand_opt orelse break :prelaunch;
+                    const el0_p = self.ranks[0].w.layers[cand_li].engram.?;
+                    if (engram_async) |ea_st| {
+                        if (ea_st.err != null or !ea_st.ready[el0_p.slot].load(.acquire)) break :prelaunch;
+                    }
+                    for (self.ranks) |*rk| {
+                        const el = rk.w.layers[cand_li].engram.?;
+                        const er = &rk.w.engram.?;
+                        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
+                        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
+                            .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
+                            .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
+                            .out_f16_va = rk.engram_emb_va,
+                            .token_mask_va = 0,
+                            .m_tokens = m_tokens,
+                            .n_hash_cols = n_cols,
+                            .head_dim = el.embed_head_dim,
+                            .pad0 = 0,
+                        });
+                        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+                        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+                    }
+                    engram_wkv_prelaunched_li = cand_li;
+                }
+            }
             // Hoist Engram across all ranks so wkv_sharded can all-gather cleanly before gate_add.
             if (!self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram != null) {
                 const el0 = self.ranks[0].w.layers[li].engram.?;
-                for (self.ranks, 0..) |*rk, ri| {
-                    const el = rk.w.layers[li].engram.?;
-                    if (parity_graph) |pg| {
-                        if (self.ranks.len == 1 and ri == 0 and cur_seg < 2) {
-                            const dg0 = &pg.ranks[0];
-                            const next_seg: u8 = cur_seg + 1;
-                            seg_splits[next_seg - 1] = dg0.patches.items.len;
-                            try self.device.endGraphCapture(rk.q);
-                            dg0.segs[next_seg] = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, if (next_seg == 2) 512 * 1024 else 256 * 1024);
-                            cur_seg = next_seg;
-                            try self.device.beginGraphCapture(rk.q, &(dg0.segs[cur_seg].?));
+                const prelaunched_here = (engram_wkv_prelaunched_li == li);
+                if (prelaunched_here) engram_wkv_prelaunched_li = null;
+                if (!prelaunched_here) {
+                    for (self.ranks, 0..) |*rk, ri| {
+                        const el = rk.w.layers[li].engram.?;
+                        if (parity_graph) |pg| {
+                            if (self.ranks.len == 1 and ri == 0 and cur_seg < 2) {
+                                const dg0 = &pg.ranks[0];
+                                const next_seg: u8 = cur_seg + 1;
+                                seg_splits[next_seg - 1] = dg0.patches.items.len;
+                                try self.device.endGraphCapture(rk.q);
+                                dg0.segs[next_seg] = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, if (next_seg == 2) 512 * 1024 else 256 * 1024);
+                                cur_seg = next_seg;
+                                try self.device.beginGraphCapture(rk.q, &(dg0.segs[cur_seg].?));
+                            }
+                            if (el.slot < 32) {
+                                pg.ranks[ri].seg_slot_masks[if (ri == 0) cur_seg else 0] |= (@as(u32, 1) << @intCast(el.slot));
+                            }
+                        } else if (engram_async) |ea_st| {
+                            if (ri == 0) {
+                                self.device.flushQueue(rk.q);
+                                try ea_st.waitSlot(el.slot);
+                            }
                         }
-                        if (el.slot < 32) {
-                            pg.ranks[ri].seg_slot_masks[if (ri == 0) cur_seg else 0] |= (@as(u32, 1) << @intCast(el.slot));
-                        }
-                    } else if (engram_async) |ea_st| {
-                        if (ri == 0) {
-                            self.device.flushQueue(rk.q);
-                            try ea_st.waitSlot(el.slot);
-                        }
+                        const er = &rk.w.engram.?;
+                        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
+                        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
+                            .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
+                            .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
+                            .out_f16_va = rk.engram_emb_va,
+                            .token_mask_va = 0,
+                            .m_tokens = m_tokens,
+                            .n_hash_cols = n_cols,
+                            .head_dim = el.embed_head_dim,
+                            .pad0 = 0,
+                        });
+                        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+                        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
                     }
-                    const er = &rk.w.engram.?;
-                    const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
-                    try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                        .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                        .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                        .out_f16_va = rk.engram_emb_va,
-                        .token_mask_va = 0,
-                        .m_tokens = m_tokens,
-                        .n_hash_cols = n_cols,
-                        .head_dim = el.embed_head_dim,
-                        .pad0 = 0,
-                    });
-                    const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
-                    try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
                 }
                 if (el0.wkv_sharded and self.ranks.len > 1) {
                     const w = self.ranks.len;
@@ -3378,11 +3467,11 @@ pub const Runner = struct {
                 const o_groups_loc = plan.o_groups_local;
                 const cur_gates_va = cur_gates_vas[ri];
                 const cur_prev_gates_va = cur_prev_gates_vas[ri];
-                if (ri == 0 and capture_dspark_taps and self.dspark_taps_va != 0) {
+                if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
                     if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
                         try self.sub(rk, rk.dspark_concat_taps_k.?, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkTapsArgs{
                             .res_va = rk.res_va,
-                            .out_va = self.dspark_taps_va,
+                            .out_va = self.rank_dspark_taps_va[ri],
                             .m_tokens = m_tokens,
                             .hc_mult = hc,
                             .hidden = h,
@@ -3424,7 +3513,7 @@ pub const Runner = struct {
                     try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ m_tokens, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
                 } else {
-                    try self.sub(rk, rk.k.mhc_gates_p1, .{ m_tokens, 64, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
+                    try self.submitMhcGatesP1(rk, m_tokens, attn_mhc_args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
                 }
 
@@ -4445,7 +4534,7 @@ pub const Runner = struct {
                     try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ m_tokens, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
                 } else {
-                    try self.sub(rk, rk.k.mhc_gates_p1, .{ m_tokens, 64, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                    try self.submitMhcGatesP1(rk, m_tokens, ffn_mhc_args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
                 }
                 const sh_w1 = lay.shared_w1;
@@ -4518,6 +4607,44 @@ pub const Runner = struct {
                 if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
                     try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
                     try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
+                } else if (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
+                    rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
+                    lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0)
+                {
+                    try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                        .x_va = rk.norm_out_va,
+                        .w_va = 0,
+                        .out_f16_va = 0,
+                        .out_i8_va = rk.router_x_i8_va,
+                        .out_sc_va = rk.router_x_sc_va,
+                        .prev_gates_va = 0,
+                        .m_tokens = m_tokens,
+                        .hidden = h,
+                        .in_stride = h,
+                        .w_is_bf16 = 0,
+                        .in_is_f32 = 0,
+                        .rot_in = 0,
+                        .col_off = 0,
+                        .seed = 0,
+                        .eps = 0.0,
+                        .has_prev = 0,
+                    });
+                    try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
+                        .x_i8_va = rk.router_x_i8_va,
+                        .x_sc_va = rk.router_x_sc_va,
+                        .gate_i8_va = lay.gate_i8_va,
+                        .gate_sc_va = lay.gate_sc_va,
+                        .gate_bias_va = lay.gate_bias_va,
+                        .scores_va = rk.router_sc_va,
+                        .choices_va = rk.router_ch_va,
+                        .m_tokens = m_tokens,
+                        .hidden = h,
+                        .n_experts = ne,
+                        .scoring_sqrtsoftplus = @intFromBool(mc.scoring_func_sqrtsoftplus),
+                        .pad0 = 0,
+                        .pad1 = 0,
+                    });
+                    try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                 } else if (!self.is_metal and m_tokens >= 128 and rk.k.router_gemm_bf16 != null) {
                     try self.sub(rk, rk.k.router_gemm_bf16.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, rt_args);
                     try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
@@ -5379,7 +5506,7 @@ pub const Runner = struct {
         out_ext_engram: *bool,
     ) ?megakernel.Hix2Ds41MegaState {
         out_ext_engram.* = false;
-        if (self.is_metal or kv.kv_ring_active or kv.main_kv_is_i8) return null;
+        if (self.is_metal or kv.kv_ring_active) return null;
         if (rk.w.quant_mode != .hi2_v6 or rk.w.has_offloaded_moe or rk.w.expert_pager != null) return null;
         if (kv.n_owners > megakernel.MEGA_MAX_COMPRESS_LEVELS) return null;
         if (rk.mega_argmax_val_va == 0 or rk.mega_argmax_idx_va == 0) return null;
@@ -5404,6 +5531,7 @@ pub const Runner = struct {
         if (rk.w.embed_is_bf16) st.state_flags |= megakernel.ST_EMBED_BF16;
         if (rk.w.norm_is_bf16) st.state_flags |= megakernel.ST_FINAL_NORM_BF16;
         if (rk.w.head_is_bf16) st.state_flags |= megakernel.ST_HEAD_BF16;
+        if (kv.main_kv_is_i8) st.state_flags |= megakernel.ST_MAIN_KV_I8;
 
         st.p2p_state_va = if (self.tp_group) |*tp| tp.state_vas[rk.rank] else 0;
         st.embed_va = rk.w.embed_va;
@@ -5457,7 +5585,7 @@ pub const Runner = struct {
         st.engram_emb_va = rk.engram_emb_va;
         st.engram_kv_va = rk.engram_kv_va;
         st.score_stride = @intCast(maxCompressedLen(mc, self.rcfg.max_seq_len));
-        st.dspark_taps_va = if (rk.rank == 0) self.dspark_taps_va else 0;
+        st.dspark_taps_va = self.rank_dspark_taps_va[rk.rank];
         st.dspark_n_taps = if (rk.w.mtp) |*mw| mw.n_taps else 0;
 
         for (rk.w.layers, 0..) |*lay, li| {
@@ -5688,7 +5816,7 @@ pub const Runner = struct {
         engram_buf_idx: u1,
         engram_ready: bool,
     ) !?u32 {
-        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active or kv.main_kv_is_i8) return null;
+        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active) return null;
         const ms = self.getOrInitMegaSessionSet(kv);
         if (ms.init_m1_failed) return null;
         if (ms.m1[0] == null) {
@@ -5763,7 +5891,7 @@ pub const Runner = struct {
         engram_ready: bool,
         out_argmax: []u32,
     ) !bool {
-        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active or kv.main_kv_is_i8) return false;
+        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active) return false;
         if (tokens.len == 0 or tokens.len > 8) return false;
         const use_m6 = (tokens.len <= 6);
         const ms = self.getOrInitMegaSessionSet(kv);
@@ -5957,7 +6085,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
 
-        if (tokens.len == 1 and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null) {
+        if (tokens.len == 1 and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -6072,7 +6200,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
         const graph_taps = (self.dspark_taps_va != 0);
-        if (self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8) {
+        if (self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;

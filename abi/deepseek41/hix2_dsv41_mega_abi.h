@@ -67,6 +67,7 @@ extern "C" {
 #define HIX2_DS41_LAY_GATE_W_BF16          (1u << 13)
 #define HIX2_DS41_LAY_HAS_WGATE            (1u << 14)
 #define HIX2_DS41_LAY_DSPARK_TAP           (1u << 15)
+#define HIX2_DS41_LAY_ENGRAM_WKV_SHARDED   (1u << 16)
 
 /* Hix2Ds41MegaState.state_flags */
 #define HIX2_DS41_ST_EMBED_BF16            (1u << 0)
@@ -77,6 +78,7 @@ extern "C" {
 #define HIX2_DS41_ST_HEAD_SHARDED          (1u << 5)
 #define HIX2_DS41_ST_MOE_IS_EP             (1u << 6)
 #define HIX2_DS41_ST_ALLOW_NO_ENGRAM       (1u << 7)
+#define HIX2_DS41_ST_MAIN_KV_I8            (1u << 8)
 
 struct Hix2Ds41MegaLayerDesc {
     uint32_t compress_ratio;       /* 0 => SWA only */
