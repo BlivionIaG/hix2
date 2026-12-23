@@ -102,6 +102,9 @@ pub const Names = struct {
     pub const dsv41_i8_idx: [:0]const u8 = "HIX2_DSV41_I8_IDX";
     pub const dsv41_kv_i8: [:0]const u8 = "HIX2_DSV41_KV_I8";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
+    pub const dsv41_shared_shard: [:0]const u8 = "HIX2_DSV41_SHARED_SHARD";
+    pub const dsv41_router_i8: [:0]const u8 = "HIX2_DSV41_ROUTER_I8";
+    pub const dsv41_mhc_tile: [:0]const u8 = "HIX2_DSV41_MHC_TILE";
 
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
@@ -169,6 +172,9 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.dsv41_i8_idx, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 sdot4 BM64 indexer scoring on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_kv_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
+    .{ .name = Names.dsv41_shared_shard, .subsystem = .model_deepseek41, .values = "auto|exact|padded", .default_value = "auto", .description = "DeepSeek-V4.1 shared_expert sharding mode: exact (pow2 zero-repack) or padded (rot_in-aligned across up to TP ranks)" },
+    .{ .name = Names.dsv41_router_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Load-time Q8 router.gate_w + sdot4 int8 router GEMM on DeepSeek-V4.1 RDNA (A/B toggle)" },
+    .{ .name = Names.dsv41_mhc_tile, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Tiled M=4..8 rows/CTA mhc_gates_p1 on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.m5_graph_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable AQL graph capture/replay for Mistral-5 MTP draft and verify steps (A/B toggle)" },
     .{ .name = Names.m5_batch_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable batched c>=2 MTP verify/draft execution on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_plain8_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR plain8 SoA zero-LDS decode GEMV kernels for Mistral-5 (A/B toggle)" },
@@ -599,6 +605,23 @@ pub fn getDsv41KvI8Mode() AutoToggle {
 
 pub fn getDsv41MegaMode() AutoToggle {
     return getAutoToggle(Names.dsv41_mega);
+}
+
+pub const Dsv41SharedShardEnv = enum { auto, exact, padded };
+
+pub fn getDsv41SharedShardMode() Dsv41SharedShardEnv {
+    const s = getRawSlice(Names.dsv41_shared_shard) orelse return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "padded")) return .padded;
+    if (std.ascii.eqlIgnoreCase(s, "exact")) return .exact;
+    return .auto;
+}
+
+pub fn getDsv41RouterI8Mode() AutoToggle {
+    return getAutoToggle(Names.dsv41_router_i8);
+}
+
+pub fn getDsv41MhcTileMode() AutoToggle {
+    return getAutoToggle(Names.dsv41_mhc_tile);
 }
 
 // ---------------------------------------------------------------------------

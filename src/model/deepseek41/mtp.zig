@@ -17,6 +17,7 @@ const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
 const ds41_cfg = @import("config.zig");
 const engram_mod = @import("engram.zig");
+const tp_group_mod = @import("../../sched/p2p_tp.zig");
 
 const SafetensorsDir = st_dir_mod.SafetensorsDir;
 const VramArena = arena_mod.VramArena;
@@ -102,6 +103,30 @@ pub const MtpStageWeights = struct {
     w2_scales_stride: u32,
 };
 
+pub const MtpEpPlan = struct {
+    ep_world: u32,
+    ep_rank: u32,
+    n_experts_local: u32,
+    is_ep: bool,
+};
+
+pub fn planMtpEpSharding(n_experts: u32, tp_world: u32, tp_rank: u32) MtpEpPlan {
+    if (tp_world > 1 and n_experts > 0 and (n_experts % tp_world) == 0 and tp_rank < tp_world) {
+        return .{
+            .ep_world = tp_world,
+            .ep_rank = tp_rank,
+            .n_experts_local = n_experts / tp_world,
+            .is_ep = true,
+        };
+    }
+    return .{
+        .ep_world = 1,
+        .ep_rank = 0,
+        .n_experts_local = n_experts,
+        .is_ep = false,
+    };
+}
+
 pub const MtpWeights = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -112,6 +137,9 @@ pub const MtpWeights = struct {
     noise_token_id: u32,
     markov_rank: u32,
     n_experts: u32,
+    n_experts_local: u32 = 0,
+    ep_world: u32 = 1,
+    ep_rank: u32 = 0,
     top_k: u32,
 
     main_proj: Mxfp8MatrixGpu,
@@ -149,9 +177,24 @@ pub const MtpWeights = struct {
         mc: *const model_config.ModelConfig,
         out_log: anytype,
     ) !MtpWeights {
+        return loadFromDirEx(allocator, device, dev_idx, mem_kind, dir, mc, 1, 0, out_log);
+    }
+
+    pub fn loadFromDirEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        mem_kind: hal.MemKind,
+        dir: *SafetensorsDir,
+        mc: *const model_config.ModelConfig,
+        ep_world_in: u32,
+        ep_rank_in: u32,
+        out_log: anytype,
+    ) !MtpWeights {
         const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
         const last_stage = n_stages - 1;
         const n_experts = ds41_cfg.dsparkExperts(mc);
+        const ep_plan = planMtpEpSharding(n_experts, ep_world_in, ep_rank_in);
         const top_k = ds41_cfg.dsparkTopK(mc);
         const block_size = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
         const n_taps: u32 = try validateDsparkTargets(mc);
@@ -203,7 +246,7 @@ pub const MtpWeights = struct {
 
         for (0..n_stages) |si| {
             const s_u32: u32 = @intCast(si);
-            const s_bytes = try measureStageBytes(dir, s_u32, n_experts);
+            const s_bytes = try measureStageBytesEx(dir, s_u32, n_experts, ep_plan.ep_world, ep_plan.ep_rank);
             var s_arena = try VramArena.init(device, dev_idx, s_bytes, mem_kind);
             errdefer s_arena.deinit(device);
 
@@ -254,9 +297,9 @@ pub const MtpWeights = struct {
             var st_pbuf: [64]u8 = undefined;
             const st_pref = try std.fmt.bufPrint(&st_pbuf, "mtp.{d}", .{s_u32});
             const exp_is_mxfp4 = if (n_experts == 0) true else try detectStageExpertsIsMxfp4(dir, s_u32, mc.quant_format);
-            const exp_w1 = try uploadStackedMxfpExperts(allocator, device, &s_arena, dir, st_pref, n_experts, "w1", mtp_inter, mc.hidden_size, exp_is_mxfp4);
-            const exp_w3 = try uploadStackedMxfpExperts(allocator, device, &s_arena, dir, st_pref, n_experts, "w3", mtp_inter, mc.hidden_size, exp_is_mxfp4);
-            const exp_w2 = try uploadStackedMxfpExperts(allocator, device, &s_arena, dir, st_pref, n_experts, "w2", mc.hidden_size, mtp_inter, exp_is_mxfp4);
+            const exp_w1 = try uploadStackedMxfpExpertsEx(allocator, device, &s_arena, dir, st_pref, n_experts, ep_plan.ep_world, ep_plan.ep_rank, "w1", mtp_inter, mc.hidden_size, exp_is_mxfp4);
+            const exp_w3 = try uploadStackedMxfpExpertsEx(allocator, device, &s_arena, dir, st_pref, n_experts, ep_plan.ep_world, ep_plan.ep_rank, "w3", mtp_inter, mc.hidden_size, exp_is_mxfp4);
+            const exp_w2 = try uploadStackedMxfpExpertsEx(allocator, device, &s_arena, dir, st_pref, n_experts, ep_plan.ep_world, ep_plan.ep_rank, "w2", mc.hidden_size, mtp_inter, exp_is_mxfp4);
 
             total_vram += s_arena.usedBytes();
             dir.releaseShards();
@@ -308,8 +351,8 @@ pub const MtpWeights = struct {
         }
 
         try out_log.print(
-            "[dsv41-mtp] loaded {d} DSpark/MTP stages (block={d} experts={d} top_k={d} resident={d:.2} GiB)\n",
-            .{ n_stages, block_size, n_experts, top_k, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0) },
+            "[dsv41-mtp] loaded {d} DSpark/MTP stages (block={d} experts={d}/{d} ep={d}/{d} top_k={d} resident={d:.2} GiB)\n",
+            .{ n_stages, block_size, ep_plan.n_experts_local, n_experts, ep_plan.ep_rank, ep_plan.ep_world, top_k, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0) },
         );
         try out_log.flush();
 
@@ -323,6 +366,9 @@ pub const MtpWeights = struct {
             .noise_token_id = mc.dspark_noise_token_id,
             .markov_rank = markov_rank,
             .n_experts = n_experts,
+            .n_experts_local = ep_plan.n_experts_local,
+            .ep_world = ep_plan.ep_world,
+            .ep_rank = ep_plan.ep_rank,
             .top_k = top_k,
             .main_proj = main_proj,
             .main_norm_va = main_norm.va,
@@ -343,6 +389,10 @@ pub const MtpWeights = struct {
     }
 
     fn measureStageBytes(dir: *SafetensorsDir, stage_idx: u32, n_experts: u32) !usize {
+        return measureStageBytesEx(dir, stage_idx, n_experts, 1, 0);
+    }
+
+    fn measureStageBytesEx(dir: *SafetensorsDir, stage_idx: u32, n_experts: u32, ep_world: u32, ep_rank: u32) !usize {
         var nb: [256]u8 = undefined;
         var total: usize = 2 * 1024 * 1024;
         const dense_prefixes = [_][]const u8{
@@ -368,10 +418,12 @@ pub const MtpWeights = struct {
                 total += tr.meta.numel() * 4 + 512;
             }
         }
-        for (0..n_experts) |ei| {
+        const ep_plan = planMtpEpSharding(n_experts, ep_world, ep_rank);
+        for (0..ep_plan.n_experts_local) |ei_loc| {
+            const geid: usize = ei_loc * ep_plan.ep_world + ep_plan.ep_rank;
             inline for (.{ "w1", "w3", "w2" }) |part| {
                 var pfx_buf: [256]u8 = undefined;
-                const pfx = try std.fmt.bufPrint(&pfx_buf, "mtp.{d}.ffn.experts.{d}.{s}", .{ stage_idx, ei, part });
+                const pfx = try std.fmt.bufPrint(&pfx_buf, "mtp.{d}.ffn.experts.{d}.{s}", .{ stage_idx, geid, part });
                 const w_tr = (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.weight", .{pfx}))) orelse return error.MissingMtpWeights;
                 const s_tr = (try getScaleTensor(dir, pfx)) orelse return error.MissingMtpWeights;
                 total += w_tr.bytes.len + s_tr.bytes.len + 64;
@@ -396,6 +448,16 @@ pub const MtpWeights = struct {
         mc: *const model_config.ModelConfig,
         max_prefill_chunk: u32,
     ) !MtpFootprint {
+        return estimateDirectoryFootprintEx(allocator, model_path, mc, max_prefill_chunk, 1);
+    }
+
+    pub fn estimateDirectoryFootprintEx(
+        allocator: std.mem.Allocator,
+        model_path: []const u8,
+        mc: *const model_config.ModelConfig,
+        max_prefill_chunk: u32,
+        tp_world: u32,
+    ) !MtpFootprint {
         if (std.mem.endsWith(u8, model_path, ".hix2pack") or mc.mtp_num_hidden_layers == 0) return .{};
         var dir = try SafetensorsDir.open(allocator, model_path);
         defer dir.deinit();
@@ -404,6 +466,7 @@ pub const MtpWeights = struct {
         const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
         const last_stage = n_stages - 1;
         const n_experts = ds41_cfg.dsparkExperts(mc);
+        const ep_plan = planMtpEpSharding(n_experts, tp_world, 0);
         const top_k = ds41_cfg.dsparkTopK(mc);
         const block_size: usize = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
         const n_taps: u32 = try validateDsparkTargets(mc);
@@ -423,7 +486,7 @@ pub const MtpWeights = struct {
         var sh_inter: usize = if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mtpInterDim(mc);
         for (0..n_stages) |si| {
             const s_u32: u32 = @intCast(si);
-            weights_total += try measureStageBytes(&dir, s_u32, n_experts);
+            weights_total += try measureStageBytesEx(&dir, s_u32, n_experts, ep_plan.ep_world, 0);
             const sw1_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.shared_experts.w1.weight", .{s_u32}))) orelse return error.MissingMtpWeights;
             if (sw1_res.meta.ndim == 2) sh_inter = @max(sh_inter, sw1_res.meta.shape[0]);
         }
@@ -580,17 +643,36 @@ pub const MtpWeights = struct {
         expected_k: u32,
         is_mxfp4: bool,
     ) !MxfpStackedExperts {
+        return uploadStackedMxfpExpertsEx(allocator, device, arena, dir, layer_prefix, n_experts, 1, 0, part, expected_n, expected_k, is_mxfp4);
+    }
+
+    pub fn uploadStackedMxfpExpertsEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        arena: *VramArena,
+        dir: *SafetensorsDir,
+        layer_prefix: []const u8,
+        n_experts: u32,
+        ep_world: u32,
+        ep_rank: u32,
+        part: []const u8,
+        expected_n: u32,
+        expected_k: u32,
+        is_mxfp4: bool,
+    ) !MxfpStackedExperts {
+        const ep_plan = planMtpEpSharding(n_experts, ep_world, ep_rank);
+        const n_loc: usize = ep_plan.n_experts_local;
         var nb: [256]u8 = undefined;
         const q_bytes_per_exp = if (is_mxfp4)
             @as(usize, expected_n) * (expected_k / 2)
         else
             @as(usize, expected_n) * expected_k;
         const sc_bytes_per_exp = @as(usize, expected_n) * (expected_k / 32);
-        const q_slice = try arena.alloc(n_experts * q_bytes_per_exp, 256);
-        const sc_slice = try arena.alloc(n_experts * sc_bytes_per_exp, 256);
+        const q_slice = try arena.alloc(n_loc * q_bytes_per_exp, 256);
+        const sc_slice = try arena.alloc(n_loc * sc_bytes_per_exp, 256);
 
         if (arena.buf.host_ptr) |hp| {
-            if (n_experts >= 8 and dir.mtp_file == null) {
+            if (n_loc >= 8 and dir.mtp_file == null) {
                 const ExpertReadLoc = struct {
                     q_fd_idx: u32 = 0,
                     q_off: u64 = 0,
@@ -608,12 +690,13 @@ pub const MtpWeights = struct {
                     for (fds.items) |fd| engram_mod.closeNvmeFd(fd);
                     fds.deinit(allocator);
                 }
-                const jobs = try allocator.alloc(ExpertReadLoc, n_experts);
+                const jobs = try allocator.alloc(ExpertReadLoc, n_loc);
                 defer allocator.free(jobs);
 
                 var used_fast = true;
-                for (0..n_experts) |ei| {
-                    const p_pref = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ layer_prefix, ei, part });
+                for (0..n_loc) |ei_loc| {
+                    const geid: usize = ei_loc * ep_plan.ep_world + ep_plan.ep_rank;
+                    const p_pref = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ layer_prefix, geid, part });
                     var wb: [256]u8 = undefined;
                     var q_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&wb, "{s}.weight", .{p_pref}))) orelse {
                         used_fast = false;
@@ -655,7 +738,7 @@ pub const MtpWeights = struct {
                         try fd_map.put(dup, idx);
                         break :blk_s idx;
                     };
-                    jobs[ei] = .{
+                    jobs[ei_loc] = .{
                         .q_fd_idx = q_fd_idx,
                         .q_off = q_loc.file_offset,
                         .sc_fd_idx = sc_fd_idx,
@@ -736,8 +819,9 @@ pub const MtpWeights = struct {
             }
         }
 
-        for (0..n_experts) |ei| {
-            const p_pref = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ layer_prefix, ei, part });
+        for (0..n_loc) |ei_loc| {
+            const geid: usize = ei_loc * ep_plan.ep_world + ep_plan.ep_rank;
+            const p_pref = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ layer_prefix, geid, part });
             var wb: [256]u8 = undefined;
             const q_res = try reqMtpTensor(dir, try std.fmt.bufPrint(&wb, "{s}.weight", .{p_pref}));
             const s_res = (try getScaleTensor(dir, p_pref)) orelse return error.MissingMtpWeights;
@@ -748,8 +832,8 @@ pub const MtpWeights = struct {
             }
             if (s_res.meta.dtype != .f8_e8m0 and s_res.meta.dtype != .u8) return error.InvalidScaleDType;
             if (q_res.bytes.len != q_bytes_per_exp or s_res.bytes.len != sc_bytes_per_exp) return error.InvalidWeightShape;
-            try arena.copyIn(device, .{ .va = q_slice.va + ei * q_bytes_per_exp, .offset = q_slice.offset + ei * q_bytes_per_exp, .size = q_bytes_per_exp }, q_res.bytes);
-            try arena.copyIn(device, .{ .va = sc_slice.va + ei * sc_bytes_per_exp, .offset = sc_slice.offset + ei * sc_bytes_per_exp, .size = sc_bytes_per_exp }, s_res.bytes);
+            try arena.copyIn(device, .{ .va = q_slice.va + ei_loc * q_bytes_per_exp, .offset = q_slice.offset + ei_loc * q_bytes_per_exp, .size = q_bytes_per_exp }, q_res.bytes);
+            try arena.copyIn(device, .{ .va = sc_slice.va + ei_loc * sc_bytes_per_exp, .offset = sc_slice.offset + ei_loc * sc_bytes_per_exp, .size = sc_bytes_per_exp }, s_res.bytes);
         }
         return .{
             .q_va = q_slice.va,
@@ -923,6 +1007,7 @@ pub const BaseDs41Kernels = struct {
     moe_accum: hal.KernelDesc,
     dense_bf16_gemv: hal.KernelDesc,
     argmax_f32: hal.KernelDesc,
+    ep_filter_routes: ?hal.KernelDesc = null,
 };
 
 const Hix2Ds41Bf16GemvArgs = extern struct {
@@ -1029,6 +1114,99 @@ pub const DsparkPatch = struct {
     stage: u8 = 0,
 };
 
+pub const MtpPeerInit = struct {
+    dev_idx: u32,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    mw: *const MtpWeights,
+    bk: BaseDs41Kernels,
+};
+
+const MtpPeerRank = struct {
+    dev_idx: u32,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    mw: *const MtpWeights,
+    mk: MtpKernels,
+    bk: BaseDs41Kernels,
+    scratch: VramArena,
+    ids_s: arena_mod.VramSlice,
+    taps_f16_va: u64,
+    main_x_va: u64,
+    res_va: u64,
+    gates_va: u64,
+    prev_gates_va: u64,
+    mhc_part_va: u64,
+    layer_in_va: u64,
+    norm_out_va: u64,
+    qr_va: u64,
+    q_va: u64,
+    kv_va: u64,
+    draft_kv_va: u64,
+    o_va: u64,
+    wo_a_in_va: u64,
+    wo_a_out_va: u64,
+    grouped_va: u64,
+    delta_va: u64,
+    router_sc_va: u64,
+    router_ch_va: u64,
+    eids_va: u64,
+    eweights_va: u64,
+    filt_eids_va: u64,
+    filt_wts_va: u64,
+    sorted_ids_va: u64,
+    expert_ids_va: u64,
+    num_pad_va: u64,
+    gate_buf_va: u64,
+    up_buf_va: u64,
+    routed_out_va: u64,
+    shared_out_va: u64,
+};
+
+const MtpRankView = struct {
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    mw: *const MtpWeights,
+    mk: *const MtpKernels,
+    bk: *const BaseDs41Kernels,
+    scratch: *VramArena,
+    ids_s: arena_mod.VramSlice,
+    taps_f16_va: u64,
+    main_x_va: u64,
+    res_va: u64,
+    gates_va: u64,
+    prev_gates_va: u64,
+    mhc_part_va: u64,
+    layer_in_va: u64,
+    norm_out_va: u64,
+    qr_va: u64,
+    q_va: u64,
+    kv_va: u64,
+    draft_kv_va: u64,
+    o_va: u64,
+    wo_a_in_va: u64,
+    wo_a_out_va: u64,
+    grouped_va: u64,
+    delta_va: u64,
+    router_sc_va: u64,
+    router_ch_va: u64,
+    eids_va: u64,
+    eweights_va: u64,
+    filt_eids_va: u64,
+    filt_wts_va: u64,
+    sorted_ids_va: u64,
+    expert_ids_va: u64,
+    num_pad_va: u64,
+    gate_buf_va: u64,
+    up_buf_va: u64,
+    routed_out_va: u64,
+    shared_out_va: u64,
+
+    fn sub(self: MtpRankView, device: hal.DeviceHAL, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
+        try device.submitKernelEx(self.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
+};
+
 pub const MtpRuntime = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1062,6 +1240,8 @@ pub const MtpRuntime = struct {
     router_ch_va: u64,
     eids_va: u64,
     eweights_va: u64,
+    filt_eids_va: u64 = 0,
+    filt_wts_va: u64 = 0,
     sorted_ids_va: u64,
     expert_ids_va: u64,
     num_pad_va: u64,
@@ -1081,6 +1261,9 @@ pub const MtpRuntime = struct {
     draft_graph_embed_va: u64 = 0,
     draft_graph_head_va: u64 = 0,
     draft_graph_b: u32 = 0,
+    peers: []MtpPeerRank = &.{},
+    tp_group: ?*tp_group_mod.TpGroup = null,
+    tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1096,6 +1279,29 @@ pub const MtpRuntime = struct {
         bk: BaseDs41Kernels,
         max_prefill_chunk: u32,
     ) !MtpRuntime {
+        return initEx(allocator, io, device, dev_idx, q, sig, hsaco_dir, mem_kind, mc, mw, bk, max_prefill_chunk, &.{}, null);
+    }
+
+    pub fn initEx(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        mc: model_config.ModelConfig,
+        mw: *const MtpWeights,
+        bk: BaseDs41Kernels,
+        max_prefill_chunk: u32,
+        peer_inits: []const MtpPeerInit,
+        tp_group: ?*tp_group_mod.TpGroup,
+    ) !MtpRuntime {
+        const is_ep = (mw.ep_world > 1);
+        if (is_ep and (peer_inits.len + 1 != mw.ep_world or tp_group == null or bk.ep_filter_routes == null)) {
+            return error.UnsupportedTpGeometry;
+        }
         const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         const max_m: usize = @max(@as(usize, max_prefill_chunk), mw.block_size);
         const b: usize = mw.block_size;
@@ -1126,21 +1332,77 @@ pub const MtpRuntime = struct {
         tot += b * o_grp_in * 2 + b * mc.o_lora_rank * 2 + b * o_tot * 2 + 1024;
         tot += b * ne * 4 * 2 + 512;
         tot += b * tk * 4 * 2 + 512;
+        if (is_ep) tot += b * tk * 4 * 2 + 512; // filt_eids + filt_wts
         const max_padded = b * tk + ne * 32 + 64;
         tot += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
         tot += @max(b * tk * inter, b * sh_inter) * 2 * 2 + 512; // gate_buf, up_buf
         tot += b * tk * h * 2 + b * h * 2 + 512; // routed_out, shared_out
-        tot += b * h * 2 * 2 + 512; // hidden_pre, hidden_norm
-        tot += b * mc.vocab_size * 4 + 256; // logits f32
-        tot += b * mw.markov_rank * 2 + 256;
-        tot += b * 4 + 256; // conf
-        tot += 64;
+        const r0_tot = tot + b * h * 2 * 2 + 512 + b * mc.vocab_size * 4 + 256 + b * mw.markov_rank * 2 + 256 + b * 4 + 256 + 64;
 
-        var scratch = try VramArena.init(device, dev_idx, tot + 2 * 1024 * 1024, mem_kind);
+        var scratch = try VramArena.init(device, dev_idx, r0_tot + 2 * 1024 * 1024, mem_kind);
         errdefer scratch.deinit(device);
 
         const logits_row_host = try allocator.alloc(f32, mc.vocab_size);
         errdefer allocator.free(logits_row_host);
+
+        var peers: []MtpPeerRank = &.{};
+        var peers_inited: usize = 0;
+        var tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+        tp_queues[0] = q;
+        errdefer {
+            for (peers[0..peers_inited]) |*p| p.scratch.deinit(device);
+            if (peers.len > 0) allocator.free(peers);
+        }
+        if (is_ep) {
+            peers = try allocator.alloc(MtpPeerRank, peer_inits.len);
+            for (peer_inits, 0..) |pi, idx| {
+                const p_mk = try MtpKernels.load(allocator, io, device, pi.dev_idx, hsaco_dir);
+                var p_scr = try VramArena.init(device, pi.dev_idx, tot + 2 * 1024 * 1024, mem_kind);
+                errdefer p_scr.deinit(device);
+                peers[idx] = .{
+                    .dev_idx = pi.dev_idx,
+                    .q = pi.q,
+                    .sig = pi.sig,
+                    .mw = pi.mw,
+                    .mk = p_mk,
+                    .bk = pi.bk,
+                    .scratch = p_scr,
+                    .ids_s = try p_scr.alloc(b * 4, 256),
+                    .taps_f16_va = (try p_scr.alloc(max_m * mw.n_taps * h * 2, 256)).va,
+                    .main_x_va = (try p_scr.alloc(max_m * h * 2, 256)).va,
+                    .res_va = (try p_scr.alloc(b * hc * h * 4, 256)).va,
+                    .gates_va = (try p_scr.alloc(b * 24 * 4, 256)).va,
+                    .prev_gates_va = (try p_scr.alloc(b * 24 * 4, 256)).va,
+                    .mhc_part_va = (try p_scr.alloc(b * 64 * 25 * 4, 256)).va,
+                    .layer_in_va = (try p_scr.alloc(max_m * h * 4, 256)).va,
+                    .norm_out_va = (try p_scr.alloc(max_m * h * 2, 256)).va,
+                    .qr_va = (try p_scr.alloc(b * mc.q_lora_rank * 2, 256)).va,
+                    .q_va = (try p_scr.alloc(b * n_heads * hd * 2, 256)).va,
+                    .kv_va = (try p_scr.alloc(max_m * hd * 2, 256)).va,
+                    .draft_kv_va = (try p_scr.alloc(b * hd * 2, 256)).va,
+                    .o_va = (try p_scr.alloc(b * n_heads * hd * 2, 256)).va,
+                    .wo_a_in_va = (try p_scr.alloc(b * o_grp_in * 2, 256)).va,
+                    .wo_a_out_va = (try p_scr.alloc(b * mc.o_lora_rank * 2, 256)).va,
+                    .grouped_va = (try p_scr.alloc(b * o_tot * 2, 256)).va,
+                    .delta_va = (try p_scr.alloc(b * h * 2, 256)).va,
+                    .router_sc_va = (try p_scr.alloc(b * ne * 4, 256)).va,
+                    .router_ch_va = (try p_scr.alloc(b * ne * 4, 256)).va,
+                    .eids_va = (try p_scr.alloc(b * tk * 4, 256)).va,
+                    .eweights_va = (try p_scr.alloc(b * tk * 4, 256)).va,
+                    .filt_eids_va = (try p_scr.alloc(b * tk * 4, 256)).va,
+                    .filt_wts_va = (try p_scr.alloc(b * tk * 4, 256)).va,
+                    .sorted_ids_va = (try p_scr.alloc(max_padded * 4, 256)).va,
+                    .expert_ids_va = (try p_scr.alloc((max_padded / 4 + 16) * 4, 256)).va,
+                    .num_pad_va = (try p_scr.alloc(64, 64)).va,
+                    .gate_buf_va = (try p_scr.alloc(@max(b * tk * inter, b * sh_inter) * 2, 256)).va,
+                    .up_buf_va = (try p_scr.alloc(@max(b * tk * inter, b * sh_inter) * 2, 256)).va,
+                    .routed_out_va = (try p_scr.alloc(b * tk * h * 2, 256)).va,
+                    .shared_out_va = (try p_scr.alloc(b * h * 2, 256)).va,
+                };
+                tp_queues[idx + 1] = pi.q;
+                peers_inited += 1;
+            }
+        }
 
         return .{
             .allocator = allocator,
@@ -1173,6 +1435,8 @@ pub const MtpRuntime = struct {
             .router_ch_va = (try scratch.alloc(b * ne * 4, 256)).va,
             .eids_va = (try scratch.alloc(b * tk * 4, 256)).va,
             .eweights_va = (try scratch.alloc(b * tk * 4, 256)).va,
+            .filt_eids_va = if (is_ep) (try scratch.alloc(b * tk * 4, 256)).va else 0,
+            .filt_wts_va = if (is_ep) (try scratch.alloc(b * tk * 4, 256)).va else 0,
             .sorted_ids_va = (try scratch.alloc(max_padded * 4, 256)).va,
             .expert_ids_va = (try scratch.alloc((max_padded / 4 + 16) * 4, 256)).va,
             .num_pad_va = (try scratch.alloc(64, 64)).va,
@@ -1188,14 +1452,103 @@ pub const MtpRuntime = struct {
             .next_tok_s = try scratch.alloc(64, 64),
             .scratch = scratch,
             .logits_row_host = logits_row_host,
+            .peers = peers,
+            .tp_group = tp_group,
+            .tp_queues = tp_queues,
         };
     }
 
     pub fn deinit(self: *MtpRuntime) void {
         if (self.draft_graph) |*g| g.deinit();
         self.draft_patches.deinit(self.allocator);
+        for (self.peers) |*p| p.scratch.deinit(self.device);
+        if (self.peers.len > 0) self.allocator.free(self.peers);
         self.allocator.free(self.logits_row_host);
         self.scratch.deinit(self.device);
+    }
+
+    fn rank0View(self: *MtpRuntime) MtpRankView {
+        return .{
+            .q = self.q,
+            .sig = self.sig,
+            .mw = self.mw,
+            .mk = &self.mk,
+            .bk = &self.bk,
+            .scratch = &self.scratch,
+            .ids_s = self.ids_s,
+            .taps_f16_va = self.taps_f16_va,
+            .main_x_va = self.main_x_va,
+            .res_va = self.res_va,
+            .gates_va = self.gates_va,
+            .prev_gates_va = self.prev_gates_va,
+            .mhc_part_va = self.mhc_part_va,
+            .layer_in_va = self.layer_in_va,
+            .norm_out_va = self.norm_out_va,
+            .qr_va = self.qr_va,
+            .q_va = self.q_va,
+            .kv_va = self.kv_va,
+            .draft_kv_va = self.draft_kv_va,
+            .o_va = self.o_va,
+            .wo_a_in_va = self.wo_a_in_va,
+            .wo_a_out_va = self.wo_a_out_va,
+            .grouped_va = self.grouped_va,
+            .delta_va = self.delta_va,
+            .router_sc_va = self.router_sc_va,
+            .router_ch_va = self.router_ch_va,
+            .eids_va = self.eids_va,
+            .eweights_va = self.eweights_va,
+            .filt_eids_va = self.filt_eids_va,
+            .filt_wts_va = self.filt_wts_va,
+            .sorted_ids_va = self.sorted_ids_va,
+            .expert_ids_va = self.expert_ids_va,
+            .num_pad_va = self.num_pad_va,
+            .gate_buf_va = self.gate_buf_va,
+            .up_buf_va = self.up_buf_va,
+            .routed_out_va = self.routed_out_va,
+            .shared_out_va = self.shared_out_va,
+        };
+    }
+
+    fn peerView(p: *MtpPeerRank) MtpRankView {
+        return .{
+            .q = p.q,
+            .sig = p.sig,
+            .mw = p.mw,
+            .mk = &p.mk,
+            .bk = &p.bk,
+            .scratch = &p.scratch,
+            .ids_s = p.ids_s,
+            .taps_f16_va = p.taps_f16_va,
+            .main_x_va = p.main_x_va,
+            .res_va = p.res_va,
+            .gates_va = p.gates_va,
+            .prev_gates_va = p.prev_gates_va,
+            .mhc_part_va = p.mhc_part_va,
+            .layer_in_va = p.layer_in_va,
+            .norm_out_va = p.norm_out_va,
+            .qr_va = p.qr_va,
+            .q_va = p.q_va,
+            .kv_va = p.kv_va,
+            .draft_kv_va = p.draft_kv_va,
+            .o_va = p.o_va,
+            .wo_a_in_va = p.wo_a_in_va,
+            .wo_a_out_va = p.wo_a_out_va,
+            .grouped_va = p.grouped_va,
+            .delta_va = p.delta_va,
+            .router_sc_va = p.router_sc_va,
+            .router_ch_va = p.router_ch_va,
+            .eids_va = p.eids_va,
+            .eweights_va = p.eweights_va,
+            .filt_eids_va = p.filt_eids_va,
+            .filt_wts_va = p.filt_wts_va,
+            .sorted_ids_va = p.sorted_ids_va,
+            .expert_ids_va = p.expert_ids_va,
+            .num_pad_va = p.num_pad_va,
+            .gate_buf_va = p.gate_buf_va,
+            .up_buf_va = p.up_buf_va,
+            .routed_out_va = p.routed_out_va,
+            .shared_out_va = p.shared_out_va,
+        };
     }
 
     fn recordDraftPatch(self: *MtpRuntime, cap: bool, kind: @FieldType(DsparkPatch, "kind"), stage: u8, field_byte_offset: usize) !void {
@@ -1225,24 +1578,21 @@ pub const MtpRuntime = struct {
         try self.device.submitKernelEx(self.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     }
 
-    /// Seeds all MTP stage SWA-128 KV window caches from body target taps (`m_tokens` at `start_pos`)
-    /// and saves the final row's tap (`last_main_hidden_va`) for the next draft step.
-    pub fn seedFromTaps(self: *MtpRuntime, m_kv: *MtpKvState, taps_va: u64, m_tokens: u32, start_pos: u32) !void {
-        if (m_tokens == 0) return;
+    fn seedRankFromTaps(self: *const MtpRuntime, rv: MtpRankView, m_kv: *MtpKvState, taps_va: u64, m_tokens: u32, start_pos: u32) !void {
         const h = self.mc.hidden_size;
         const hd = self.mc.head_dim;
         const eps = self.mc.rms_norm_eps;
-        try self.sub(self.mk.safe_scale_f32_to_f16, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41SafeScaleF32ToF16Args{
+        try rv.sub(self.device, rv.mk.safe_scale_f32_to_f16, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41SafeScaleF32ToF16Args{
             .src_va = taps_va,
-            .dst_va = self.taps_f16_va,
+            .dst_va = rv.taps_f16_va,
             .m_tokens = m_tokens,
             .row_elems = m_kv.taps_elems,
             .max_abs_target = 16384.0,
             .pad0 = 0,
         });
         const last_off = @as(u64, m_tokens - 1) * m_kv.taps_elems * 2;
-        try self.sub(self.bk.copy_rows, .{ (m_kv.taps_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-            .src_va = self.taps_f16_va + last_off,
+        try rv.sub(self.device, rv.bk.copy_rows, .{ (m_kv.taps_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+            .src_va = rv.taps_f16_va + last_off,
             .dst_va = m_kv.last_main_hidden_va,
             .n_elems = m_kv.taps_elems,
             .pad0 = 0,
@@ -1250,28 +1600,28 @@ pub const MtpRuntime = struct {
         m_kv.next_main_pos = start_pos + m_tokens - 1;
         m_kv.has_seeded = true;
 
-        try launchMxfp8Matmul(self.device, self.q, &self.mk, self.mw.main_proj, self.taps_f16_va, m_tokens, self.main_x_va);
-        try self.sub(self.bk.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-            .x_va = self.main_x_va,
-            .w_va = self.mw.main_norm_va,
-            .out_va = self.main_x_va,
+        try launchMxfp8Matmul(self.device, rv.q, rv.mk, rv.mw.main_proj, rv.taps_f16_va, m_tokens, rv.main_x_va);
+        try rv.sub(self.device, rv.bk.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+            .x_va = rv.main_x_va,
+            .w_va = rv.mw.main_norm_va,
+            .out_va = rv.main_x_va,
             .m_tokens = m_tokens,
             .hidden = h,
             .in_stride = h,
             .out_stride = h,
-            .w_is_bf16 = @intFromBool(self.mw.main_norm_is_bf16),
+            .w_is_bf16 = @intFromBool(rv.mw.main_norm_is_bf16),
             .in_is_f32 = 0,
             .out_is_f32 = 0,
             .eps = eps,
         });
 
         const win_rows = @min(m_tokens, m_kv.window_cap);
-        for (self.mw.stages, 0..) |*st_w, si| {
-            try launchMxfp8Matmul(self.device, self.q, &self.mk, st_w.wkv, self.main_x_va, m_tokens, self.kv_va);
-            try self.sub(self.bk.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                .x_va = self.kv_va,
+        for (rv.mw.stages, 0..) |*st_w, si| {
+            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wkv, rv.main_x_va, m_tokens, rv.kv_va);
+            try rv.sub(self.device, rv.bk.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                .x_va = rv.kv_va,
                 .w_va = st_w.kv_norm_va,
-                .out_va = self.kv_va,
+                .out_va = rv.kv_va,
                 .m_tokens = m_tokens,
                 .hidden = hd,
                 .in_stride = hd,
@@ -1281,8 +1631,8 @@ pub const MtpRuntime = struct {
                 .out_is_f32 = 0,
                 .eps = eps,
             });
-            try self.sub(self.bk.rope_partial, .{ 1, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                .x_va = self.kv_va,
+            try rv.sub(self.device, rv.bk.rope_partial, .{ 1, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                .x_va = rv.kv_va,
                 .m_tokens = m_tokens,
                 .n_heads = 1,
                 .head_dim = hd,
@@ -1298,8 +1648,8 @@ pub const MtpRuntime = struct {
                 .beta_slow = 1.0,
                 .pad0 = 0,
             });
-            try self.sub(self.mk.kv_commit, .{ win_rows, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkKvCommitArgs{
-                .kv_va = self.kv_va,
+            try rv.sub(self.device, rv.mk.kv_commit, .{ win_rows, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkKvCommitArgs{
+                .kv_va = rv.kv_va,
                 .window_va = m_kv.window_vas[si],
                 .m_tokens = m_tokens,
                 .start_pos = start_pos,
@@ -1307,8 +1657,558 @@ pub const MtpRuntime = struct {
                 .window_cap = m_kv.window_cap,
             });
         }
-        try self.device.submitBarrier(self.q, &.{}, self.sig);
+        try self.device.submitBarrier(rv.q, &.{}, rv.sig);
+    }
+
+    /// Seeds all MTP stage SWA-128 KV window caches from body target taps (`m_tokens` at `start_pos`)
+    /// and saves the final row's tap (`last_main_hidden_va`) for the next draft step.
+    pub fn seedFromTaps(self: *MtpRuntime, m_kv: *MtpKvState, taps_va: u64, m_tokens: u32, start_pos: u32) !void {
+        try self.seedFromTapsEx(m_kv, &.{}, &.{taps_va}, m_tokens, start_pos);
+    }
+
+    pub fn seedFromTapsEx(
+        self: *MtpRuntime,
+        m_kv: *MtpKvState,
+        peer_kvs: []const ?*MtpKvState,
+        taps_vas: []const u64,
+        m_tokens: u32,
+        start_pos: u32,
+    ) !void {
+        if (m_tokens == 0) return;
+        try self.seedRankFromTaps(self.rank0View(), m_kv, taps_vas[0], m_tokens, start_pos);
+        for (self.peers, 0..) |*p, idx| {
+            const p_kv = peer_kvs[idx].?;
+            try self.seedRankFromTaps(peerView(p), p_kv, taps_vas[idx + 1], m_tokens, start_pos);
+        }
         try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+        for (self.peers) |*p| {
+            try self.device.waitSignal(p.q, p.sig, 60_000_000_000);
+        }
+    }
+
+    fn runRankStageEpPart1(
+        self: *const MtpRuntime,
+        rv: MtpRankView,
+        m_kv: *const MtpKvState,
+        st_w: *const MtpStageWeights,
+        si: usize,
+        main_pos: u32,
+        draft_pos: u32,
+        b: u32,
+        has_prev: bool,
+    ) !void {
+        const h = self.mc.hidden_size;
+        const n_heads = self.mc.num_attention_heads;
+        const hd = self.mc.head_dim;
+        const q_rank = self.mc.q_lora_rank;
+        const o_groups = ds41_cfg.oGroups(&self.mc);
+        const o_rank = self.mc.o_lora_rank;
+        const o_grp_in = (n_heads * hd) / o_groups;
+        const o_tot = o_groups * o_rank;
+        const ne = rv.mw.n_experts;
+        const ne_loc = rv.mw.n_experts_local;
+        const tk = rv.mw.top_k;
+        const inter = mtpInterDim(&self.mc);
+        const eps = self.mc.rms_norm_eps;
+        const mla_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+        const attn_mhc = abi.Hix2Ds41MhcGatesSplitArgs{
+            .res_va = rv.res_va,
+            .fn_va = st_w.hc_attn.fn_va,
+            .base_va = st_w.hc_attn.base_va,
+            .scale_va = st_w.hc_attn.scale_va,
+            .part_va = rv.mhc_part_va,
+            .out_gates_va = rv.gates_va,
+            .m_tokens = b,
+            .hidden = h,
+            .n_chunks = 64,
+            .sinkhorn_iters = self.mc.hc_sinkhorn_iters,
+            .hc_eps = self.mc.hc_eps,
+            .rms_eps = eps,
+            .res_is_f32 = 1,
+            .pad0 = 0,
+        };
+        try rv.sub(self.device, rv.bk.mhc_gates_p1, .{ b, 64, 1 }, .{ 128, 1, 1 }, attn_mhc);
+        try rv.sub(self.device, rv.bk.mhc_gates_p2, .{ b, 1, 1 }, .{ 32, 1, 1 }, attn_mhc);
+        try rv.sub(self.device, rv.bk.mhc_pre_mix, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+            .res_va = rv.res_va,
+            .prev_gates_va = if (has_prev) rv.prev_gates_va else 0,
+            .out_va = rv.layer_in_va,
+            .m_tokens = b,
+            .hidden = h,
+            .has_prev = @intFromBool(has_prev),
+            .io_flags = 3,
+        });
+        try rv.sub(self.device, rv.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+            .x_va = rv.layer_in_va,
+            .w_va = st_w.attn_norm_va,
+            .out_va = rv.norm_out_va,
+            .m_tokens = b,
+            .hidden = h,
+            .in_stride = h,
+            .out_stride = h,
+            .w_is_bf16 = @intFromBool(st_w.attn_norm_is_bf16),
+            .in_is_f32 = 1,
+            .out_is_f32 = 0,
+            .eps = eps,
+        });
+
+        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wkv, rv.main_x_va, 1, rv.kv_va);
+        try rv.sub(self.device, rv.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+            .x_va = rv.kv_va,
+            .w_va = st_w.kv_norm_va,
+            .out_va = rv.kv_va,
+            .m_tokens = 1,
+            .hidden = hd,
+            .in_stride = hd,
+            .out_stride = hd,
+            .w_is_bf16 = @intFromBool(st_w.kv_norm_is_bf16),
+            .in_is_f32 = 0,
+            .out_is_f32 = 0,
+            .eps = eps,
+        });
+        try rv.sub(self.device, rv.bk.rope_partial, .{ 1, 1, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+            .x_va = rv.kv_va,
+            .m_tokens = 1,
+            .n_heads = 1,
+            .head_dim = hd,
+            .rope_dim = self.mc.qk_rope_head_dim,
+            .start_pos = main_pos,
+            .pos_stride = 1,
+            .inverse = 0,
+            .compressed = 0,
+            .orig_max_pos = 0,
+            .theta = self.mc.rope_theta,
+            .factor = 1.0,
+            .beta_fast = 32.0,
+            .beta_slow = 1.0,
+            .pad0 = 0,
+        });
+        try rv.sub(self.device, rv.mk.kv_commit, .{ 1, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkKvCommitArgs{
+            .kv_va = rv.kv_va,
+            .window_va = m_kv.window_vas[si],
+            .m_tokens = 1,
+            .start_pos = main_pos,
+            .head_dim = hd,
+            .window_cap = m_kv.window_cap,
+        });
+
+        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wq_a, rv.norm_out_va, b, rv.qr_va);
+        try rv.sub(self.device, rv.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+            .x_va = rv.qr_va,
+            .w_va = st_w.q_norm_va,
+            .out_va = rv.qr_va,
+            .m_tokens = b,
+            .hidden = q_rank,
+            .in_stride = q_rank,
+            .out_stride = q_rank,
+            .w_is_bf16 = @intFromBool(st_w.q_norm_is_bf16),
+            .in_is_f32 = 0,
+            .out_is_f32 = 0,
+            .eps = eps,
+        });
+        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wq_b, rv.qr_va, b, rv.q_va);
+        try rv.sub(self.device, rv.bk.rope_partial, .{ n_heads, b, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+            .x_va = rv.q_va,
+            .m_tokens = b,
+            .n_heads = n_heads,
+            .head_dim = hd,
+            .rope_dim = self.mc.qk_rope_head_dim,
+            .start_pos = draft_pos,
+            .pos_stride = 1,
+            .inverse = 0,
+            .compressed = 0,
+            .orig_max_pos = 0,
+            .theta = self.mc.rope_theta,
+            .factor = 1.0,
+            .beta_fast = 32.0,
+            .beta_slow = 1.0,
+            .pad0 = 0,
+        });
+
+        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wkv, rv.norm_out_va, b, rv.draft_kv_va);
+        try rv.sub(self.device, rv.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+            .x_va = rv.draft_kv_va,
+            .w_va = st_w.kv_norm_va,
+            .out_va = rv.draft_kv_va,
+            .m_tokens = b,
+            .hidden = hd,
+            .in_stride = hd,
+            .out_stride = hd,
+            .w_is_bf16 = @intFromBool(st_w.kv_norm_is_bf16),
+            .in_is_f32 = 0,
+            .out_is_f32 = 0,
+            .eps = eps,
+        });
+        try rv.sub(self.device, rv.bk.rope_partial, .{ 1, b, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+            .x_va = rv.draft_kv_va,
+            .m_tokens = b,
+            .n_heads = 1,
+            .head_dim = hd,
+            .rope_dim = self.mc.qk_rope_head_dim,
+            .start_pos = draft_pos,
+            .pos_stride = 1,
+            .inverse = 0,
+            .compressed = 0,
+            .orig_max_pos = 0,
+            .theta = self.mc.rope_theta,
+            .factor = 1.0,
+            .beta_fast = 32.0,
+            .beta_slow = 1.0,
+            .pad0 = 0,
+        });
+        try rv.sub(self.device, rv.mk.sparse_attn, .{ n_heads, b, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkSparseAttnArgs{
+            .q_va = rv.q_va,
+            .window_va = m_kv.window_vas[si],
+            .draft_kv_va = rv.draft_kv_va,
+            .sink_va = st_w.attn_sink_va,
+            .out_va = rv.o_va,
+            .block_size = b,
+            .start_pos = main_pos,
+            .n_heads = n_heads,
+            .head_dim = hd,
+            .window_cap = m_kv.window_cap,
+            .scale = mla_scale,
+        });
+        try rv.sub(self.device, rv.bk.rope_partial, .{ n_heads, b, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+            .x_va = rv.o_va,
+            .m_tokens = b,
+            .n_heads = n_heads,
+            .head_dim = hd,
+            .rope_dim = self.mc.qk_rope_head_dim,
+            .start_pos = draft_pos,
+            .pos_stride = 1,
+            .inverse = 1,
+            .compressed = 0,
+            .orig_max_pos = 0,
+            .theta = self.mc.rope_theta,
+            .factor = 1.0,
+            .beta_fast = 32.0,
+            .beta_slow = 1.0,
+            .pad0 = 0,
+        });
+
+        const row_in_stride = n_heads * hd;
+        const row_out_stride = o_tot;
+        if (!st_w.wo_a_is_mxfp4 and rv.mk.mxfp8_wo_a_gemv != null and row_in_stride == o_groups * o_grp_in and row_out_stride == o_groups * o_rank) {
+            try rv.sub(self.device, rv.mk.mxfp8_wo_a_gemv.?, .{ (st_w.wo_a_group_n + 3) / 4, o_groups, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Mxfp8WoAArgs{
+                .a_va = rv.o_va,
+                .b_q_va = st_w.wo_a_q_va,
+                .b_scale_va = st_w.wo_a_sc_va,
+                .c_va = rv.grouped_va,
+                .m_tokens = b,
+                .o_groups = o_groups,
+                .group_n = st_w.wo_a_group_n,
+                .group_k = st_w.wo_a_group_k,
+                .q_stride = @intCast(st_w.wo_a_q_stride),
+                .sc_stride = @intCast(st_w.wo_a_sc_stride),
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR | (if (st_w.wo_a_scale_2d32) abi.HIX2_MXFP_LAYOUT_SCALE_2D32 else 0),
+            });
+        } else {
+            for (0..o_groups) |g| {
+                try rv.sub(self.device, rv.bk.strided_copy_2d, .{ (b * o_grp_in + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                    .src_va = rv.o_va + @as(u64, g) * o_grp_in * 2,
+                    .dst_va = rv.wo_a_in_va,
+                    .m_tokens = b,
+                    .width = o_grp_in,
+                    .src_stride = row_in_stride,
+                    .dst_stride = o_grp_in,
+                });
+                const gmat = Mxfp8MatrixGpu{
+                    .q_va = st_w.wo_a_q_va + g * st_w.wo_a_q_stride,
+                    .sc_va = st_w.wo_a_sc_va + g * st_w.wo_a_sc_stride,
+                    .n_rows = st_w.wo_a_group_n,
+                    .k_cols = st_w.wo_a_group_k,
+                    .group_size = 32,
+                    .scale_2d32 = st_w.wo_a_scale_2d32,
+                    .is_mxfp4 = st_w.wo_a_is_mxfp4,
+                };
+                try launchMxfp8Matmul(self.device, rv.q, rv.mk, gmat, rv.wo_a_in_va, b, rv.wo_a_out_va);
+                try rv.sub(self.device, rv.bk.strided_copy_2d, .{ (b * o_rank + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{
+                    .src_va = rv.wo_a_out_va,
+                    .dst_va = rv.grouped_va + @as(u64, g) * o_rank * 2,
+                    .m_tokens = b,
+                    .width = o_rank,
+                    .src_stride = o_rank,
+                    .dst_stride = row_out_stride,
+                });
+            }
+        }
+        try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.wo_b, rv.grouped_va, b, rv.delta_va);
+        try rv.sub(self.device, rv.bk.mhc_combine, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+            .res_va = rv.res_va,
+            .delta_va = rv.delta_va,
+            .gates_va = rv.gates_va,
+            .m_tokens = b,
+            .hidden = h,
+            .res_is_f32 = 1,
+            .pad0 = 0,
+        });
+        try rv.sub(self.device, rv.bk.copy_rows, .{ (b * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+            .src_va = rv.gates_va,
+            .dst_va = rv.prev_gates_va,
+            .n_elems = b * 48,
+            .pad0 = 0,
+        });
+
+        const ffn_mhc = abi.Hix2Ds41MhcGatesSplitArgs{
+            .res_va = rv.res_va,
+            .fn_va = st_w.hc_ffn.fn_va,
+            .base_va = st_w.hc_ffn.base_va,
+            .scale_va = st_w.hc_ffn.scale_va,
+            .part_va = rv.mhc_part_va,
+            .out_gates_va = rv.gates_va,
+            .m_tokens = b,
+            .hidden = h,
+            .n_chunks = 64,
+            .sinkhorn_iters = self.mc.hc_sinkhorn_iters,
+            .hc_eps = self.mc.hc_eps,
+            .rms_eps = eps,
+            .res_is_f32 = 1,
+            .pad0 = 0,
+        };
+        try rv.sub(self.device, rv.bk.mhc_gates_p1, .{ b, 64, 1 }, .{ 128, 1, 1 }, ffn_mhc);
+        try rv.sub(self.device, rv.bk.mhc_gates_p2, .{ b, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc);
+        try rv.sub(self.device, rv.bk.mhc_pre_mix, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+            .res_va = rv.res_va,
+            .prev_gates_va = rv.prev_gates_va,
+            .out_va = rv.layer_in_va,
+            .m_tokens = b,
+            .hidden = h,
+            .has_prev = 1,
+            .io_flags = 3,
+        });
+        try rv.sub(self.device, rv.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+            .x_va = rv.layer_in_va,
+            .w_va = st_w.ffn_norm_va,
+            .out_va = rv.norm_out_va,
+            .m_tokens = b,
+            .hidden = h,
+            .in_stride = h,
+            .out_stride = h,
+            .w_is_bf16 = @intFromBool(st_w.ffn_norm_is_bf16),
+            .in_is_f32 = 1,
+            .out_is_f32 = 0,
+            .eps = eps,
+        });
+
+        // Shared expert computed on rank 0 only so AllReduce adds shared exactly once.
+        if (rv.mw.ep_rank == 0) {
+            const sh_inter = st_w.shared_w1.n_rows;
+            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w1, rv.norm_out_va, b, rv.gate_buf_va);
+            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w3, rv.norm_out_va, b, rv.up_buf_va);
+            try rv.sub(self.device, rv.bk.clamped_swiglu, .{ (b * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                .gate_va = rv.gate_buf_va,
+                .up_va = rv.up_buf_va,
+                .out_va = rv.gate_buf_va,
+                .n_rows = b,
+                .inter_dim = sh_inter,
+                .in_stride = sh_inter,
+                .out_stride = sh_inter,
+                .limit = self.mc.swiglu_limit,
+                .pad0 = 0,
+            });
+            try launchMxfp8Matmul(self.device, rv.q, rv.mk, st_w.shared_w2, rv.gate_buf_va, b, rv.shared_out_va);
+        }
+
+        const rt_args = abi.Hix2Ds41RouterSplitArgs{
+            .x_va = rv.norm_out_va,
+            .gate_w_va = st_w.gate_w_va,
+            .gate_bias_va = st_w.gate_bias_va,
+            .scores_va = rv.router_sc_va,
+            .choices_va = rv.router_ch_va,
+            .out_eids_va = rv.eids_va,
+            .out_weights_va = rv.eweights_va,
+            .m_tokens = b,
+            .hidden = h,
+            .n_experts = ne,
+            .top_k = tk,
+            .w_is_bf16 = @intFromBool(st_w.gate_w_is_bf16),
+            .scoring_sqrtsoftplus = @intFromBool(self.mc.scoring_func_sqrtsoftplus),
+            .norm_topk_prob = @intFromBool(self.mc.norm_topk_prob),
+            .routed_scaling_factor = self.mc.routed_scaling_factor,
+        };
+        try rv.sub(self.device, rv.bk.router_p1, .{ (ne + 7) / 8, b, 1 }, .{ 256, 1, 1 }, rt_args);
+        try rv.sub(self.device, rv.bk.router_p2, .{ b, 1, 1 }, .{ 256, 1, 1 }, rt_args);
+
+        const pairs = b * tk;
+        try rv.sub(self.device, rv.bk.ep_filter_routes.?, .{ (pairs + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EpFilterArgs{
+            .in_eids_va = rv.eids_va,
+            .in_weights_va = rv.eweights_va,
+            .out_eids_va = rv.filt_eids_va,
+            .out_weights_va = rv.filt_wts_va,
+            .pairs = pairs,
+            .n_experts = ne,
+            .ep_rank = rv.mw.ep_rank,
+            .ep_world = rv.mw.ep_world,
+        });
+        try rv.sub(self.device, rv.mk.mxfp_moe_sort, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MxfpMoeSortArgs{
+            .eids_va = rv.filt_eids_va,
+            .sorted_token_ids_va = rv.sorted_ids_va,
+            .expert_ids_va = rv.expert_ids_va,
+            .num_tokens_post_padded_va = rv.num_pad_va,
+            .size_m = b,
+            .top_k = tk,
+            .n_experts = ne_loc,
+            .block_m = 4,
+            .identity_routes = 0,
+            .pad0 = 0,
+        });
+        const max_blocks: u32 = (pairs + @min(pairs, ne_loc) * 3) / 4 + 1;
+        if (st_w.experts_is_mxfp4) {
+            const w1_moe_args = abi.Hix2Mxfp4MoeArgs{
+                .a_va = rv.norm_out_va,
+                .a_scale_va = 0,
+                .c_va = rv.gate_buf_va,
+                .b_q_va = st_w.experts_w1_q_va,
+                .b_scale_va = st_w.experts_w1_sc_va,
+                .topk_weights_va = 0,
+                .sorted_token_ids_va = rv.sorted_ids_va,
+                .expert_ids_va = rv.expert_ids_va,
+                .num_tokens_post_padded_va = rv.num_pad_va,
+                .size_m = b,
+                .size_n = inter,
+                .size_k = h,
+                .top_k = tk,
+                .expert_weight_stride = st_w.w13_weight_stride,
+                .expert_scales_stride = st_w.w13_scales_stride,
+                .mul_topk_weight = 0,
+                .output_topk = 0,
+                .use_slc = 0,
+                .out_f32 = 0,
+            };
+            try rv.sub(self.device, rv.mk.mxfp4_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w1_moe_args);
+            var w3_moe_args = w1_moe_args;
+            w3_moe_args.c_va = rv.up_buf_va;
+            w3_moe_args.b_q_va = st_w.experts_w3_q_va;
+            w3_moe_args.b_scale_va = st_w.experts_w3_sc_va;
+            try rv.sub(self.device, rv.mk.mxfp4_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w3_moe_args);
+        } else {
+            const w1_moe8_args = abi.Hix2Mxfp8MoeArgs{
+                .a_va = rv.norm_out_va,
+                .a_scale_va = 0,
+                .c_va = rv.gate_buf_va,
+                .b_q_va = st_w.experts_w1_q_va,
+                .b_scale_va = st_w.experts_w1_sc_va,
+                .topk_weights_va = 0,
+                .sorted_token_ids_va = rv.sorted_ids_va,
+                .expert_ids_va = rv.expert_ids_va,
+                .num_tokens_post_padded_va = rv.num_pad_va,
+                .size_m = b,
+                .size_n = inter,
+                .size_k = h,
+                .group_size = 32,
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .top_k = tk,
+                .expert_weight_stride = st_w.w13_weight_stride * 4,
+                .expert_scales_stride = st_w.w13_scales_stride,
+                .mul_topk_weight = 0,
+                .output_topk = 0,
+                .use_slc = 0,
+                .a_scale_k_groups = 0,
+                .out_f32 = 0,
+                .pad = 0,
+            };
+            try rv.sub(self.device, rv.mk.mxfp8_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w1_moe8_args);
+            var w3_moe8_args = w1_moe8_args;
+            w3_moe8_args.c_va = rv.up_buf_va;
+            w3_moe8_args.b_q_va = st_w.experts_w3_q_va;
+            w3_moe8_args.b_scale_va = st_w.experts_w3_sc_va;
+            try rv.sub(self.device, rv.mk.mxfp8_moe_gemv, .{ (inter + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w3_moe8_args);
+        }
+
+        try rv.sub(self.device, rv.bk.clamped_swiglu, .{ (pairs * inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+            .gate_va = rv.gate_buf_va,
+            .up_va = rv.up_buf_va,
+            .out_va = rv.gate_buf_va,
+            .n_rows = pairs,
+            .inter_dim = inter,
+            .in_stride = inter,
+            .out_stride = inter,
+            .limit = self.mc.swiglu_limit,
+            .pad0 = 0,
+        });
+        if (st_w.experts_is_mxfp4) {
+            const w2_moe_args = abi.Hix2Mxfp4MoeArgs{
+                .a_va = rv.gate_buf_va,
+                .a_scale_va = 0,
+                .c_va = rv.routed_out_va,
+                .b_q_va = st_w.experts_w2_q_va,
+                .b_scale_va = st_w.experts_w2_sc_va,
+                .topk_weights_va = 0,
+                .sorted_token_ids_va = rv.sorted_ids_va,
+                .expert_ids_va = rv.expert_ids_va,
+                .num_tokens_post_padded_va = rv.num_pad_va,
+                .size_m = pairs,
+                .size_n = h,
+                .size_k = inter,
+                .top_k = 1,
+                .expert_weight_stride = st_w.w2_weight_stride,
+                .expert_scales_stride = st_w.w2_scales_stride,
+                .mul_topk_weight = 0,
+                .output_topk = 0,
+                .use_slc = 0,
+                .out_f32 = 0,
+            };
+            try rv.sub(self.device, rv.mk.mxfp4_moe_gemv, .{ (h + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w2_moe_args);
+        } else {
+            const w2_moe8_args = abi.Hix2Mxfp8MoeArgs{
+                .a_va = rv.gate_buf_va,
+                .a_scale_va = 0,
+                .c_va = rv.routed_out_va,
+                .b_q_va = st_w.experts_w2_q_va,
+                .b_scale_va = st_w.experts_w2_sc_va,
+                .topk_weights_va = 0,
+                .sorted_token_ids_va = rv.sorted_ids_va,
+                .expert_ids_va = rv.expert_ids_va,
+                .num_tokens_post_padded_va = rv.num_pad_va,
+                .size_m = pairs,
+                .size_n = h,
+                .size_k = inter,
+                .group_size = 32,
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .top_k = 1,
+                .expert_weight_stride = st_w.w2_weight_stride * 4,
+                .expert_scales_stride = st_w.w2_scales_stride,
+                .mul_topk_weight = 0,
+                .output_topk = 0,
+                .use_slc = 0,
+                .a_scale_k_groups = 0,
+                .out_f32 = 0,
+                .pad = 0,
+            };
+            try rv.sub(self.device, rv.mk.mxfp8_moe_gemv, .{ (h + 1) / 2, max_blocks, 1 }, .{ 64, 1, 1 }, w2_moe8_args);
+        }
+
+        try rv.sub(self.device, rv.bk.moe_accum, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
+            .routed_va = rv.routed_out_va,
+            .shared_va = rv.shared_out_va,
+            .weights_va = rv.filt_wts_va,
+            .out_va = rv.delta_va,
+            .m_tokens = b,
+            .hidden = h,
+            .top_k = tk,
+            .has_shared = @intFromBool(rv.mw.ep_rank == 0),
+        });
+    }
+
+    fn runRankStageEpPart2(self: *const MtpRuntime, rv: MtpRankView, b: u32, h: u32) !void {
+        try rv.sub(self.device, rv.bk.mhc_combine, .{ b, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+            .res_va = rv.res_va,
+            .delta_va = rv.delta_va,
+            .gates_va = rv.gates_va,
+            .m_tokens = b,
+            .hidden = h,
+            .res_is_f32 = 1,
+            .pad0 = 0,
+        });
+        try rv.sub(self.device, rv.bk.copy_rows, .{ (b * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+            .src_va = rv.gates_va,
+            .dst_va = rv.prev_gates_va,
+            .n_elems = b * 48,
+            .pad0 = 0,
+        });
     }
 
     /// Runs `DSpark` (`mtp.0/1/2`) to draft `block_size` (`5`) candidate tokens and their confidence scores.
@@ -1324,7 +2224,25 @@ pub const MtpRuntime = struct {
         prng_state: *u64,
         out_draft_logits: ?[]f32, // if non-null, length = block_size * vocab_size
     ) !MtpDraftOutput {
+        return self.draftBlockEx(m_kv, &.{}, anchor_tok, body_embed_va, &.{}, body_embed_is_bf16, body_head_va, body_head_is_bf16, sampling, prng_state, out_draft_logits);
+    }
+
+    pub fn draftBlockEx(
+        self: *MtpRuntime,
+        m_kv: *MtpKvState,
+        peer_kvs: []const ?*MtpKvState,
+        anchor_tok: u32,
+        body_embed_va: u64,
+        peer_embed_vas: []const u64,
+        body_embed_is_bf16: bool,
+        body_head_va: u64,
+        body_head_is_bf16: bool,
+        sampling: api.SamplingParams,
+        prng_state: *u64,
+        out_draft_logits: ?[]f32, // if non-null, length = block_size * vocab_size
+    ) !MtpDraftOutput {
         if (!m_kv.has_seeded) return error.MtpWindowNotSeeded;
+        const is_ep = (self.mw.ep_world > 1);
         const b = self.mw.block_size;
         const h = self.mc.hidden_size;
         const hc: u32 = @max(self.mc.hc_count, 4);
@@ -1343,11 +2261,16 @@ pub const MtpRuntime = struct {
         const draft_pos = main_pos + 1;
         const mla_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         const greedy = util.sampling.isGreedy(sampling);
-        const can_graph = greedy and out_draft_logits == null and self.mk.markov_bias_step != null and b + 1 <= 16;
+        const can_graph = !is_ep and greedy and out_draft_logits == null and self.mk.markov_bias_step != null and b + 1 <= 16;
 
         var draft_ids: [MAX_DRAFT_BLOCK]u32 = @splat(self.mw.noise_token_id);
         draft_ids[0] = anchor_tok;
         try self.scratch.copyIn(self.device, self.ids_s, std.mem.sliceAsBytes(draft_ids[0..b]));
+        if (is_ep) {
+            for (self.peers) |*p| {
+                try p.scratch.copyIn(self.device, p.ids_s, std.mem.sliceAsBytes(draft_ids[0..b]));
+            }
+        }
         if (can_graph) {
             const anc_arr = [_]u32{anchor_tok};
             try self.scratch.copyIn(self.device, .{ .va = self.next_tok_s.va, .offset = self.next_tok_s.offset, .size = 4 }, std.mem.sliceAsBytes(&anc_arr));
@@ -1429,7 +2352,52 @@ pub const MtpRuntime = struct {
         });
 
         var has_prev = false;
-        for (self.mw.stages, 0..) |*st_w, si| {
+        if (is_ep) {
+            const w = self.mw.ep_world;
+            const r0 = self.rank0View();
+            for (self.peers, 0..) |*p, idx| {
+                const pv = peerView(p);
+                const p_kv = peer_kvs[idx].?;
+                try launchMxfp8Matmul(self.device, pv.q, pv.mk, pv.mw.main_proj, p_kv.last_main_hidden_va, 1, pv.main_x_va);
+                try pv.sub(self.device, pv.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                    .x_va = pv.main_x_va,
+                    .w_va = pv.mw.main_norm_va,
+                    .out_va = pv.main_x_va,
+                    .m_tokens = 1,
+                    .hidden = h,
+                    .in_stride = h,
+                    .out_stride = h,
+                    .w_is_bf16 = @intFromBool(pv.mw.main_norm_is_bf16),
+                    .in_is_f32 = 0,
+                    .out_is_f32 = 0,
+                    .eps = eps,
+                });
+                try pv.sub(self.device, pv.bk.embed_gather, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EmbedArgs{
+                    .ids_va = pv.ids_s.va,
+                    .embed_va = peer_embed_vas[idx],
+                    .out_va = pv.res_va,
+                    .m_tokens = b,
+                    .hidden = h,
+                    .stream_count = hc,
+                    .embed_is_bf16 = @intFromBool(body_embed_is_bf16),
+                    .out_is_f32 = 1,
+                    .pad0 = 0,
+                });
+            }
+            var delta_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            delta_vas[0] = r0.delta_va;
+            for (self.peers, 0..) |*p, idx| delta_vas[idx + 1] = p.delta_va;
+            for (0..self.mw.stages.len) |si| {
+                try self.runRankStageEpPart1(r0, m_kv, &r0.mw.stages[si], si, main_pos, draft_pos, b, has_prev);
+                for (self.peers, 0..) |*p, idx| {
+                    try self.runRankStageEpPart1(peerView(p), peer_kvs[idx].?, &p.mw.stages[si], si, main_pos, draft_pos, b, has_prev);
+                }
+                try self.tp_group.?.allReduceF16Async(delta_vas[0..w], delta_vas[0..w], @as(usize, b) * h, self.tp_queues[0..w]);
+                try self.runRankStageEpPart2(r0, b, h);
+                for (self.peers) |*p| try self.runRankStageEpPart2(peerView(p), b, h);
+                has_prev = true;
+            }
+        } else for (self.mw.stages, 0..) |*st_w, si| {
             // Save slot `main_pos % window_cap` for rollback on verify rejection? Actually `main_pos` IS committed!
             // `main_kv` at `main_pos` belongs permanently to the accepted anchor prefix, so committing it directly is exact!
             const attn_mhc = abi.Hix2Ds41MhcGatesSplitArgs{
@@ -2157,6 +3125,29 @@ test "deepseek41 validateDsparkTargets rejects empty or out-of-range tap target 
     mc.dspark_target_layer_ids[1] = 38;
     mc.dspark_target_layer_ids[2] = 39;
     try std.testing.expectEqual(@as(u32, 3), try validateDsparkTargets(&mc));
+}
+
+test "deepseek41 planMtpEpSharding splits divisible expert counts and falls back cleanly" {
+    const p8_0 = planMtpEpSharding(128, 8, 0);
+    try std.testing.expect(p8_0.is_ep);
+    try std.testing.expectEqual(@as(u32, 8), p8_0.ep_world);
+    try std.testing.expectEqual(@as(u32, 0), p8_0.ep_rank);
+    try std.testing.expectEqual(@as(u32, 16), p8_0.n_experts_local);
+
+    const p8_7 = planMtpEpSharding(128, 8, 7);
+    try std.testing.expect(p8_7.is_ep);
+    try std.testing.expectEqual(@as(u32, 7), p8_7.ep_rank);
+    try std.testing.expectEqual(@as(u32, 16), p8_7.n_experts_local);
+
+    const p_indiv = planMtpEpSharding(12, 8, 3);
+    try std.testing.expect(!p_indiv.is_ep);
+    try std.testing.expectEqual(@as(u32, 1), p_indiv.ep_world);
+    try std.testing.expectEqual(@as(u32, 0), p_indiv.ep_rank);
+    try std.testing.expectEqual(@as(u32, 12), p_indiv.n_experts_local);
+
+    const p1 = planMtpEpSharding(128, 1, 0);
+    try std.testing.expect(!p1.is_ep);
+    try std.testing.expectEqual(@as(u32, 128), p1.n_experts_local);
 }
 
 test "deepseek41 MtpWeights.hasMtpInDir checks safely without opening shards" {

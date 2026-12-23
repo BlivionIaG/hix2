@@ -65,6 +65,7 @@ const Slot = struct {
     kv: ds41_runner.KvState,
     ngram: engram_mod.NgramHashState = undefined,
     mtp_kv: ?mtp_mod.MtpKvState = null,
+    mtp_kv_peers: [abi.HIX2_TP_MAX_WORLD]?mtp_mod.MtpKvState = @splat(null),
     spec_sched: spec.AdaptiveSpecSchedule = .{},
     in_use: bool = false,
     req_id: u64 = 0,
@@ -250,7 +251,41 @@ pub const DeepSeek41Engine = struct {
         var mtp_rt_opt: ?mtp_mod.MtpRuntime = null;
         errdefer if (mtp_rt_opt) |*mr| mr.deinit();
         if (w_ranks[0].mtp) |*mw| {
-            mtp_rt_opt = try mtp_mod.MtpRuntime.init(
+            var peer_inits: [abi.HIX2_TP_MAX_WORLD]mtp_mod.MtpPeerInit = undefined;
+            var n_peers: usize = 0;
+            if (mw.ep_world > 1) {
+                for (1..tp_world) |ri| {
+                    const p_mw = if (w_ranks[ri].mtp) |*pm| pm else return error.MissingMtpWeights;
+                    const p_rk = &rn.ranks[ri];
+                    peer_inits[n_peers] = .{
+                        .dev_idx = dev_indices[ri],
+                        .q = p_rk.q,
+                        .sig = p_rk.sig_ptr,
+                        .mw = p_mw,
+                        .bk = .{
+                            .embed_gather = p_rk.k.embed_gather,
+                            .rmsnorm = p_rk.k.rmsnorm,
+                            .mhc_gates_p1 = p_rk.k.mhc_gates_p1,
+                            .mhc_gates_p2 = p_rk.k.mhc_gates_p2,
+                            .mhc_pre_mix = p_rk.k.mhc_pre_mix,
+                            .mhc_combine = p_rk.k.mhc_combine,
+                            .mhc_collapse = p_rk.k.mhc_collapse,
+                            .rope_partial = p_rk.k.rope_partial,
+                            .strided_copy_2d = p_rk.k.strided_copy_2d,
+                            .copy_rows = p_rk.k.copy_rows,
+                            .router_p1 = p_rk.k.router_p1,
+                            .router_p2 = p_rk.k.router_p2,
+                            .clamped_swiglu = p_rk.k.clamped_swiglu,
+                            .moe_accum = p_rk.k.moe_accum,
+                            .dense_bf16_gemv = p_rk.k.dense_bf16_gemv,
+                            .argmax_f32 = p_rk.k.argmax_f32,
+                            .ep_filter_routes = p_rk.k.ds41_ep_filter_routes,
+                        },
+                    };
+                    n_peers += 1;
+                }
+            }
+            mtp_rt_opt = try mtp_mod.MtpRuntime.initEx(
                 allocator,
                 io,
                 device,
@@ -263,6 +298,8 @@ pub const DeepSeek41Engine = struct {
                 mw,
                 rn.baseKernels(),
                 cfg.max_chunk,
+                peer_inits[0..n_peers],
+                if (mw.ep_world > 1) (if (rn.tp_group) |*tp| tp else null) else null,
             );
         }
 
@@ -283,6 +320,9 @@ pub const DeepSeek41Engine = struct {
         var slots_inited: usize = 0;
         errdefer {
             for (slots[0..slots_inited]) |*sl| {
+                for (&sl.mtp_kv_peers) |*pk| {
+                    if (pk.*) |*mk| mk.deinit(device);
+                }
                 if (sl.mtp_kv) |*mk| mk.deinit(device);
                 sl.ngram.deinit();
                 sl.history.deinit(allocator);
@@ -295,11 +335,23 @@ pub const DeepSeek41Engine = struct {
             else
                 null;
             errdefer if (mtp_kv_opt) |*mk| mk.deinit(device);
+            var mtp_kv_peers: [abi.HIX2_TP_MAX_WORLD]?mtp_mod.MtpKvState = @splat(null);
+            errdefer for (&mtp_kv_peers) |*pk| {
+                if (pk.*) |*mk| mk.deinit(device);
+            };
+            if (w_ranks[0].mtp) |*mw| {
+                if (mw.ep_world > 1) {
+                    for (1..tp_world) |ri| {
+                        mtp_kv_peers[ri - 1] = try mtp_mod.MtpKvState.init(device, dev_indices[ri], mem_kind, &w_ranks[ri].mc, mw.stages.len, mw.n_taps);
+                    }
+                }
+            }
             sl.* = .{
                 .slot_idx = i,
                 .kv = try ds41_runner.KvState.initEx(device, dev_indices, mem_kind, &w_ranks[0].mc, rcfg),
                 .ngram = engram_mod.NgramHashState.init(allocator),
                 .mtp_kv = mtp_kv_opt,
+                .mtp_kv_peers = mtp_kv_peers,
             };
             slots_inited += 1;
         }
@@ -332,6 +384,9 @@ pub const DeepSeek41Engine = struct {
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
         for (self.slots) |*sl| {
+            for (&sl.mtp_kv_peers) |*pk| {
+                if (pk.*) |*mk| mk.deinit(self.device);
+            }
             if (sl.mtp_kv) |*mk| mk.deinit(self.device);
             sl.ngram.deinit();
             sl.history.deinit(self.allocator);
@@ -396,6 +451,9 @@ pub const DeepSeek41Engine = struct {
                 sl.processed_pos = 0; // Invalidate prefix cache when cancelled mid-flight
                 sl.ngram.reset();
                 if (sl.mtp_kv) |*mk| mk.reset();
+                for (&sl.mtp_kv_peers) |*pk| {
+                    if (pk.*) |*mk| mk.reset();
+                }
                 sl.history.clearRetainingCapacity();
                 self.total_requests_cancelled += 1;
                 return true;
@@ -475,6 +533,9 @@ pub const DeepSeek41Engine = struct {
                 sl.cached_prompt_tokens = 0;
                 sl.ngram.reset();
                 if (sl.mtp_kv) |*mk| mk.reset();
+                for (&sl.mtp_kv_peers) |*pk| {
+                    if (pk.*) |*mk| mk.reset();
+                }
             }
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
@@ -596,10 +657,19 @@ pub const DeepSeek41Engine = struct {
                         if (cap_k >= 1) {
                             const greedy_req = util.sampling.isGreedy(sl.sampling);
                             const t_mtp0 = std.Io.Timestamp.now(self.rn.io, .awake);
-                            const draft_out = try mr.draftBlock(
+                            var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                            var peer_emb_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                            const n_ep_peers = mr.peers.len;
+                            for (0..n_ep_peers) |pi| {
+                                peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                                peer_emb_vas[pi] = self.w_ranks[pi + 1].embed_va;
+                            }
+                            const draft_out = try mr.draftBlockEx(
                                 mk,
+                                peer_kv_ptrs[0..n_ep_peers],
                                 anchor_tok,
                                 self.w.embed_va,
+                                peer_emb_vas[0..n_ep_peers],
                                 self.w.embed_is_bf16,
                                 self.w.head_va,
                                 self.w.head_is_bf16,
@@ -699,7 +769,12 @@ pub const DeepSeek41Engine = struct {
             self.total_decode_steps += 1;
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
-                    try mr.seedFromTaps(mk, self.rn.dspark_taps_va, 1, @intCast(p_pos));
+                    var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                    const n_ep_peers = mr.peers.len;
+                    for (0..n_ep_peers) |pi| {
+                        peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                    }
+                    try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], 1, @intCast(p_pos));
                 }
             }
 
@@ -733,7 +808,12 @@ pub const DeepSeek41Engine = struct {
             const greedy = try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
-                    try mr.seedFromTaps(mk, self.rn.dspark_taps_va, @intCast(chunk), @intCast(start_pos));
+                    var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                    const n_ep_peers = mr.peers.len;
+                    for (0..n_ep_peers) |pi| {
+                        peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                    }
+                    try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(chunk), @intCast(start_pos));
                 }
             }
             sl.processed_pos += chunk;
@@ -840,6 +920,9 @@ pub const DeepSeek41Engine = struct {
                 sl.processed_pos = 0;
                 sl.ngram.reset();
                 if (sl.mtp_kv) |*mk| mk.reset();
+                for (&sl.mtp_kv_peers) |*pk| {
+                    if (pk.*) |*mk| mk.reset();
+                }
                 sl.history.clearRetainingCapacity();
             }
         }
