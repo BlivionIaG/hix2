@@ -738,7 +738,8 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
         }
 
         pub fn finishStep(self: *Self, q: hal.QueueHandle, sig: *hal.Signal, seq: u64) !StepResult {
-            try self.device.waitSignal(q, sig, @as(u64, MEGA_TIMEOUT_MS) * 1_000_000);
+            // Give the GPU-side bounded timeout (MEGA_TIMEOUT_MS) headroom to write STATUS_ABORT cleanly.
+            try self.device.waitSignal(q, sig, @as(u64, MEGA_TIMEOUT_MS + 3000) * 1_000_000);
             const pkt: *const Hix2Ds41StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
             const done = @atomicLoad(u64, &pkt.done_seq, .acquire);
             if (done != seq or pkt.status != STATUS_OK) {

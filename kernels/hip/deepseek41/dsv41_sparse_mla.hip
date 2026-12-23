@@ -1505,7 +1505,11 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
             }
         }
 
+#if defined(HIX2_RDNA3)
+        #pragma unroll 2
+#else
         #pragma unroll 4
+#endif
         for (uint32_t kk = 0u; kk < 32u; ++kk) {
             const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sQ[kk][swz_idx(kk, m_lds)]);
             const int32_t av[4] = {
