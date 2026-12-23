@@ -4,7 +4,7 @@
 //! Design invariants:
 //!   - `0 B` VRAM across all models and GPU/Metal targets.
 //!   - Zero allocations in the hot `observe`/`propose`/`observeVerify` paths.
-//!   - Opt-in default `.off` (`--spec-suffix <off|on|auto>`, `HIX2_SPEC_SUFFIX=0|1`).
+//!   - Opt-in default `.off` (`--spec-suffix <auto|on|off>`).
 //!   - Proposals strictly clamp to the active model's captured verify graph
 //!     capacity (`m <= 32`, i.e. `max_draft <= min(m, 32) - 1`), so callers
 //!     never fall back to eager execution.
@@ -19,7 +19,7 @@ pub const MAX_DRAFT_TOKENS: usize = MAX_VERIFY_TOKENS - 1;
 pub const MAX_SLOT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_RECYCLER_BYTES: usize = 2 * 1024 * 1024;
 
-/// Opt-in cascade toggle (`--spec-suffix <off|on|auto>`, `HIX2_SPEC_SUFFIX=0|1`).
+/// Opt-in cascade toggle (`--spec-suffix <auto|on|off>`).
 pub const SuffixSpecMode = enum(u8) {
     off = 0,
     on = 1,

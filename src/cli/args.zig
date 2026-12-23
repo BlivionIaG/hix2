@@ -378,9 +378,6 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
         c.moe_token_alpha = model_config.parseMoeTokenAlphaMode(raw) orelse return error.InvalidArgs;
         c.moe_token_alpha_explicit = true;
     }
-    if (em.get("HIX2_SPEC_SUFFIX")) |raw| {
-        c.suffix_spec_mode = spec.parseSuffixSpecMode(raw) catch return error.InvalidArgs;
-    }
 }
 
 fn isTestSuiteName(s: []const u8) bool {
@@ -646,7 +643,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--spec-suffix")) {
         const ss_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.suffix_spec_mode = spec.parseSuffixSpecMode(ss_s) catch {
-            try out.print("Error: unknown --spec-suffix '{s}' (expected off, on, or auto)\n", .{ss_s});
+            try out.print("Error: unknown --spec-suffix '{s}' (expected auto, on, or off)\n", .{ss_s});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--mtp-steps")) {
@@ -1054,7 +1051,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
-            \\  --spec-suffix <off|on|auto>       Zero-VRAM suffix automaton + token recycling cascade (env: HIX2_SPEC_SUFFIX, default: off)
+            \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off until ABBA-proven)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
             \\  --spotlight                       Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM)
@@ -2039,26 +2036,25 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         try std.testing.expectEqual(@as(?u32, 16), c.moe_topk);
         try std.testing.expectEqual(model_config.MoeTokenAlphaMode.on, c.moe_token_alpha);
     }
-    // --spec-suffix CLI and HIX2_SPEC_SUFFIX env precedence (default: off)
+    // --spec-suffix CLI flag parsing (default: off)
     {
         var c = CliConfig{};
         try std.testing.expectEqual(spec.SuffixSpecMode.off, c.suffix_spec_mode);
-        var env_map = std.StringHashMap([]const u8).init(std.testing.allocator);
-        defer env_map.deinit();
-        try env_map.put("HIX2_SPEC_SUFFIX", "1");
-        try applyEnv(&c, env_map);
+        const on_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix", "on" };
+        var on_it = SliceArgIter{ .items = &on_argv };
+        try applyArgs(&c, &on_it, &disc.writer);
         try std.testing.expectEqual(spec.SuffixSpecMode.on, c.suffix_spec_mode);
-        const argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix", "auto" };
-        var it = SliceArgIter{ .items = &argv };
-        try applyArgs(&c, &it, &disc.writer);
+        const auto_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix", "auto" };
+        var auto_it = SliceArgIter{ .items = &auto_argv };
+        try applyArgs(&c, &auto_it, &disc.writer);
         try std.testing.expectEqual(spec.SuffixSpecMode.auto, c.suffix_spec_mode);
+        const off_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix=off" };
+        var off_it = SliceArgIter{ .items = &off_argv };
+        try applyArgs(&c, &off_it, &disc.writer);
+        try std.testing.expectEqual(spec.SuffixSpecMode.off, c.suffix_spec_mode);
         const bad_argv = [_][]const u8{ "serve", "/models/m", "--spec-suffix", "bogus" };
         var bad_it = SliceArgIter{ .items = &bad_argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &bad_it, &disc.writer));
-        var c_off = CliConfig{};
-        try env_map.put("HIX2_SPEC_SUFFIX", "0");
-        try applyEnv(&c_off, env_map);
-        try std.testing.expectEqual(spec.SuffixSpecMode.off, c_off.suffix_spec_mode);
     }
     for ([_][]const u8{ "0", "17", "abc" }) |bad_k| {
         var c = CliConfig{};
