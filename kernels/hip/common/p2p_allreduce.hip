@@ -2021,10 +2021,10 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
             const float4 r1 = res4[1ull * h4 + half];
             const float4 r2 = res4[2ull * h4 + half];
             const float4 r3 = res4[3ull * h4 + half];
-            const float d0v = dv[half * 4u + 0u];
-            const float d1v = dv[half * 4u + 1u];
-            const float d2v = dv[half * 4u + 2u];
-            const float d3v = dv[half * 4u + 3u];
+            const float d0v = (half == 0u) ? dv[0] : dv[4];
+            const float d1v = (half == 0u) ? dv[1] : dv[5];
+            const float d2v = (half == 0u) ? dv[2] : dv[6];
+            const float d3v = (half == 0u) ? dv[3] : dv[7];
             const float g_posts[4] = { g_post0, g_post1, g_post2, g_post3 };
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -2053,6 +2053,10 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
                 hix2_unpack_h2_word(p.x, r[i][0], r[i][1]);
                 hix2_unpack_h2_word(p.y, r[i][2], r[i][3]);
             }
+            const float d0v = (half == 0u) ? dv[0] : dv[4];
+            const float d1v = (half == 0u) ? dv[1] : dv[5];
+            const float d2v = (half == 0u) ? dv[2] : dv[6];
+            const float d3v = (half == 0u) ? dv[3] : dv[7];
             const float g_posts[4] = { g_post0, g_post1, g_post2, g_post3 };
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -2061,10 +2065,10 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
                 const float c2 = g[8u + 8u + j];
                 const float c3 = g[8u + 12u + j];
                 const float gp = g_posts[j];
-                float o0 = fmaf(c3, r[3][0], fmaf(c2, r[2][0], fmaf(c1, r[1][0], fmaf(c0, r[0][0], gp * dv[half * 4u + 0u]))));
-                float o1 = fmaf(c3, r[3][1], fmaf(c2, r[2][1], fmaf(c1, r[1][1], fmaf(c0, r[0][1], gp * dv[half * 4u + 1u]))));
-                float o2 = fmaf(c3, r[3][2], fmaf(c2, r[2][2], fmaf(c1, r[1][2], fmaf(c0, r[0][2], gp * dv[half * 4u + 2u]))));
-                float o3 = fmaf(c3, r[3][3], fmaf(c2, r[2][3], fmaf(c1, r[1][3], fmaf(c0, r[0][3], gp * dv[half * 4u + 3u]))));
+                float o0 = fmaf(c3, r[3][0], fmaf(c2, r[2][0], fmaf(c1, r[1][0], fmaf(c0, r[0][0], gp * d0v))));
+                float o1 = fmaf(c3, r[3][1], fmaf(c2, r[2][1], fmaf(c1, r[1][1], fmaf(c0, r[0][1], gp * d1v))));
+                float o2 = fmaf(c3, r[3][2], fmaf(c2, r[2][2], fmaf(c1, r[1][2], fmaf(c0, r[0][2], gp * d2v))));
+                float o3 = fmaf(c3, r[3][3], fmaf(c2, r[2][3], fmaf(c1, r[1][3], fmaf(c0, r[0][3], gp * d3v))));
                 res2[static_cast<uint64_t>(j) * h4 + half] = make_uint2(hix2_pack_h2_bits(o0, o1), hix2_pack_h2_bits(o2, o3));
             }
         }

@@ -1843,9 +1843,6 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
 
     for (uint32_t h = 0u; h < a.n_heads; ++h) {
         const bool has_next = (h + 1u < a.n_heads);
-        if (has_next) {
-            load_q_head(h + 1u, q_pref0, q_pref1, qw_pref);
-        }
 
         int32_t tmp[4][8];
         #pragma unroll
@@ -1856,37 +1853,36 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
             }
         }
 
-        {
-            Ds41SetPrioScope<1> prio_idx_bm64;
 #if defined(HIX2_RDNA3)
-            #pragma unroll 2
+        #pragma unroll 2
 #else
-            #pragma unroll 4
+        #pragma unroll 4
 #endif
-            for (uint32_t kk = 0u; kk < 32u; ++kk) {
-                const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sQ[kk][swz_idx(kk, m_lds)]);
-                const uint4 wr0 = *reinterpret_cast<const uint4*>(&sK[kk][swz_idx(kk, n_lds0)]);
-                const uint4 wr1 = *reinterpret_cast<const uint4*>(&sK[kk][swz_idx(kk, n_lds1)]);
-                ds41_sched_group<ds41_sched_mask::kDsRead, 3, 1>();
-                const int32_t av[4] = {
-                    static_cast<int32_t>(ar_cur.x), static_cast<int32_t>(ar_cur.y),
-                    static_cast<int32_t>(ar_cur.z), static_cast<int32_t>(ar_cur.w),
-                };
+        for (uint32_t kk = 0u; kk < 32u; ++kk) {
+            const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sQ[kk][swz_idx(kk, m_lds)]);
+            const int32_t av[4] = {
+                static_cast<int32_t>(ar_cur.x), static_cast<int32_t>(ar_cur.y),
+                static_cast<int32_t>(ar_cur.z), static_cast<int32_t>(ar_cur.w),
+            };
+            {
+                const uint4 wr = *reinterpret_cast<const uint4*>(&sK[kk][swz_idx(kk, n_lds0)]);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    tmp[r][0] = sdot4_i8(static_cast<int32_t>(wr0.x), av[r], tmp[r][0]);
-                    tmp[r][1] = sdot4_i8(static_cast<int32_t>(wr0.y), av[r], tmp[r][1]);
-                    tmp[r][2] = sdot4_i8(static_cast<int32_t>(wr0.z), av[r], tmp[r][2]);
-                    tmp[r][3] = sdot4_i8(static_cast<int32_t>(wr0.w), av[r], tmp[r][3]);
+                    tmp[r][0] = sdot4_i8(static_cast<int32_t>(wr.x), av[r], tmp[r][0]);
+                    tmp[r][1] = sdot4_i8(static_cast<int32_t>(wr.y), av[r], tmp[r][1]);
+                    tmp[r][2] = sdot4_i8(static_cast<int32_t>(wr.z), av[r], tmp[r][2]);
+                    tmp[r][3] = sdot4_i8(static_cast<int32_t>(wr.w), av[r], tmp[r][3]);
                 }
+            }
+            {
+                const uint4 wr = *reinterpret_cast<const uint4*>(&sK[kk][swz_idx(kk, n_lds1)]);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    tmp[r][4] = sdot4_i8(static_cast<int32_t>(wr1.x), av[r], tmp[r][4]);
-                    tmp[r][5] = sdot4_i8(static_cast<int32_t>(wr1.y), av[r], tmp[r][5]);
-                    tmp[r][6] = sdot4_i8(static_cast<int32_t>(wr1.z), av[r], tmp[r][6]);
-                    tmp[r][7] = sdot4_i8(static_cast<int32_t>(wr1.w), av[r], tmp[r][7]);
+                    tmp[r][4] = sdot4_i8(static_cast<int32_t>(wr.x), av[r], tmp[r][4]);
+                    tmp[r][5] = sdot4_i8(static_cast<int32_t>(wr.y), av[r], tmp[r][5]);
+                    tmp[r][6] = sdot4_i8(static_cast<int32_t>(wr.z), av[r], tmp[r][6]);
+                    tmp[r][7] = sdot4_i8(static_cast<int32_t>(wr.w), av[r], tmp[r][7]);
                 }
-                ds41_sched_group<ds41_sched_mask::kValu, 32, 1>();
             }
         }
 
@@ -1902,6 +1898,8 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
         }
 
         if (has_next) {
+            // Load next head after tmp is dead so prefetch VGPRs do not overlap the kk GEMM loop.
+            load_q_head(h + 1u, q_pref0, q_pref1, qw_pref);
             __syncthreads();
             store_q_head(q_pref0, q_pref1, qw_pref);
             __syncthreads();
@@ -3042,7 +3040,7 @@ void hix2_ds41_sparse_mla_mqa8_splitk(Hix2Ds41SparseMlaMqaArgs a) {
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
 #if defined(__gfx1030__)
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+__attribute__((amdgpu_waves_per_eu(12, 16)))
 #endif
 void hix2_ds41_sparse_mla_mqa8_splitk_i8(Hix2Ds41SparseMlaMqaArgs a) {
     ds41_sparse_mla_mqa8_impl<true, true>(
@@ -3068,7 +3066,7 @@ void hix2_ds41_sparse_mla_mqa8_splitk_ring(Hix2Ds41SparseMlaMqaRingArgs a) {
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
 #if defined(__gfx1030__)
-__attribute__((amdgpu_waves_per_eu(16, 16)))
+__attribute__((amdgpu_waves_per_eu(12, 16)))
 #endif
 void hix2_ds41_sparse_mla_mqa8_splitk_i8_ring(Hix2Ds41SparseMlaMqaRingArgs a) {
     ds41_sparse_mla_mqa8_impl<true, true, true>(
