@@ -1097,7 +1097,7 @@ pub const KfdAql = struct {
                 out.d2h_submitted = true;
             } else |err| switch (err) {
                 error.WouldBlock => d2h_deferred = true,
-                else => out.d2h_err = err,
+                else => out.d2h_err = @errorCast(err),
             }
         }
         if (h2d) |req| {
@@ -1108,7 +1108,7 @@ pub const KfdAql = struct {
                 out.h2d_submitted = true;
             } else |err| switch (err) {
                 error.WouldBlock => h2d_deferred = true,
-                else => out.h2d_err = err,
+                else => out.h2d_err = @errorCast(err),
             }
         }
 
