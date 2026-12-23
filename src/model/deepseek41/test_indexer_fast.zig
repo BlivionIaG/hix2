@@ -1864,3 +1864,83 @@ test "wave3c pillar 2: double-buffered mqa8 INT8 g32 with pre-multiplied scale &
     }
     try std.testing.expect(max_err < 5.0e-3);
 }
+
+test "wave3e: bm64 LDS fits 5 WGs/WGP (10w/simd), k4/kc swizzle identity, and uint4 cand_mask parity" {
+    // 1. Exact bm64 LDS without s_cand[64][4]: 25,348 B <= floor(131,072 / 5) = 26,214 B (gfx1030 WGP).
+    const bm: usize = 64;
+    const bn: usize = 128;
+    const k4_dim: usize = 32;
+    const bm64_lds = k4_dim * bn * @sizeOf(u32) + k4_dim * bm * @sizeOf(u32) +
+        bm * @sizeOf(f32) + bn * @sizeOf(f32) + @sizeOf(u32);
+    try std.testing.expectEqual(@as(usize, 25_348), bm64_lds);
+    try std.testing.expect(bm64_lds <= 131_072 / 5);
+
+    // 2. Verify factored k4/kc swizzle matches original swz_idx, n_swz1 == n_swz0 + 4, swz_m1 == swz_m0 ^ 32.
+    const swz_orig = struct {
+        fn f(kk: u32, idx: u32) u32 {
+            return (((idx >> 2) ^ ((kk >> 2) << 1)) << 2) | (idx & 3);
+        }
+    }.f;
+    for (0..8) |k4_u| {
+        const k4: u32 = @intCast(k4_u);
+        const swz_xor = k4 << 3;
+        for (0..4) |kc_u| {
+            const kk: u32 = k4 * 4 + @as(u32, @intCast(kc_u));
+            for (0..2) |wm_u| {
+                for (0..8) |lm_u| {
+                    const m_lds: u32 = @intCast(wm_u * 32 + lm_u * 4);
+                    try std.testing.expectEqual(swz_orig(kk, m_lds), m_lds ^ swz_xor);
+                }
+            }
+            for (0..4) |wn_u| {
+                for (0..4) |ln_u| {
+                    const n_lds0: u32 = @intCast(wn_u * 32 + ln_u * 8);
+                    const n_swz0 = n_lds0 ^ swz_xor;
+                    try std.testing.expectEqual(swz_orig(kk, n_lds0), n_swz0);
+                    try std.testing.expectEqual(swz_orig(kk, n_lds0 + 4), n_swz0 + 4);
+                }
+            }
+        }
+        for (0..32) |lr_u| {
+            const lr: u32 = @intCast(lr_u);
+            const swz_m0 = (((lr >> 2) ^ (k4 << 1)) << 2) | (lr & 3);
+            const swz_m1_ref = ((((32 + lr) >> 2) ^ (k4 << 1)) << 2) | (lr & 3);
+            try std.testing.expectEqual(swz_m1_ref, swz_m0 ^ 32);
+        }
+    }
+
+    // 3. Verify uint4 32-byte s_any scan and uint2 8-byte epilogue mask parity vs scalar byte scan.
+    var rng: u32 = 0xB640_E3E3;
+    const strides = [_]usize{ 127, 128, 129 };
+    for (strides) |stride| {
+        var mask_buf: [256]u8 = @splat(0);
+        for (0..stride) |i| {
+            mask_buf[i] = if ((xorshift32(&rng) & 7) == 0) 1 else 0;
+        }
+        // Test empty, single-byte at index 31, and random dense patterns on 32-byte groups.
+        var patterns: [3][32]u8 = undefined;
+        @memset(&patterns[0], 0);
+        @memset(&patterns[1], 0);
+        patterns[1][31] = 255;
+        @memcpy(&patterns[2], mask_buf[0..32]);
+        for (patterns) |pat| {
+            var scalar_any: bool = false;
+            for (pat) |b| if (b != 0) {
+                scalar_any = true;
+            };
+            var vec_or: u32 = 0;
+            for (0..8) |w| {
+                vec_or |= std.mem.readInt(u32, pat[w * 4 ..][0..4], .little);
+            }
+            try std.testing.expectEqual(scalar_any, vec_or != 0);
+            for (0..4) |g8| {
+                const lo = std.mem.readInt(u32, pat[g8 * 8 ..][0..4], .little);
+                const hi = std.mem.readInt(u32, pat[g8 * 8 + 4 ..][0..4], .little);
+                for (0..4) |c| {
+                    try std.testing.expectEqual(pat[g8 * 8 + c] != 0, ((lo >> @intCast(c * 8)) & 0xFF) != 0);
+                    try std.testing.expectEqual(pat[g8 * 8 + 4 + c] != 0, ((hi >> @intCast(c * 8)) & 0xFF) != 0);
+                }
+            }
+        }
+    }
+}
