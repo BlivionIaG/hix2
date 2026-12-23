@@ -1,5 +1,5 @@
 //! HIX2-KIR Stream-K LeanAttention scheduler, ABI descriptors, zero-eager graph sizing,
-//! opt-in `HIX2_LEAN_ATTN` toggle, and standalone GPU parity harness.
+//! zero-env auto-selection helper, and standalone GPU parity harness.
 //!
 //! Matches:
 //!   - `kernels/hip/common/hix2_kir_lean_attn.h`
@@ -11,7 +11,6 @@ const metal_arch = @import("metal_arch.zig");
 
 const WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
 
-pub const ENV_LEAN_ATTN: [:0]const u8 = "HIX2_LEAN_ATTN";
 pub const BLOCK_THREADS: u32 = 128;
 pub const WAVE_SIZE: u32 = 32;
 pub const NUM_WAVES: u32 = BLOCK_THREADS / WAVE_SIZE;
@@ -147,15 +146,33 @@ pub const AttnShape = struct {
     }
 };
 
-/// Opt-in parser for `HIX2_LEAN_ATTN=0|1` (strictly defaults to `false`).
-pub fn parseLeanAttnEnv(raw: ?[]const u8) bool {
-    const s = raw orelse return false;
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
-}
+/// Zero-env automatic Stream-K eligibility heuristic based on sequence length,
+/// ragged batch imbalance, and target GPU persistent CTA capacity.
+/// Intended for follow-up model decode dispatch after GPU parity & ABBA validation
+/// (no runtime `HIX2_*` knob required for users).
+pub fn selectLeanAttnAuto(
+    spec: arch_spec.ArchSpec,
+    live_num_cus: u32,
+    shape: AttnShape,
+    seq_lens: []const u32,
+    kv_dtype: KvDtype,
+) bool {
+    shape.validate() catch return false;
+    if (seq_lens.len == 0) return false;
+    const max_ctas = maxPersistentCtasForArch(spec, live_num_cus, shape, kv_dtype);
+    if (max_ctas == 0) return false;
 
-pub fn isLeanAttnEnabled() bool {
-    const raw = std.c.getenv(ENV_LEAN_ATTN) orelse return false;
-    return parseLeanAttnEnv(std.mem.sliceTo(raw, 0));
+    var total_tiles: u64 = 0;
+    var min_nz: u32 = std.math.maxInt(u32);
+    var max_seq: u32 = 0;
+    for (seq_lens) |sl| {
+        total_tiles += @as(u64, tileCountForSeq(sl, shape.tile_k)) * shape.n_q_heads;
+        if (sl > 0 and sl < min_nz) min_nz = sl;
+        if (sl > max_seq) max_seq = sl;
+    }
+    if (max_seq == 0 or total_tiles < max_ctas) return false;
+    const is_ragged = (min_nz < std.math.maxInt(u32)) and (max_seq >= min_nz *| 2);
+    return is_ragged or (max_seq >= 16384);
 }
 
 pub fn kernelSymbol(shape: AttnShape, kv_dtype: KvDtype) ![:0]const u8 {
@@ -836,17 +853,26 @@ fn verifyExactTileCoverage(
     return plan;
 }
 
-test "HIX2_LEAN_ATTN env defaults to disabled (opt-in)" {
-    try std.testing.expect(!parseLeanAttnEnv(null));
-    try std.testing.expect(!parseLeanAttnEnv(""));
-    try std.testing.expect(!parseLeanAttnEnv("0"));
-    try std.testing.expect(!parseLeanAttnEnv("false"));
-    try std.testing.expect(parseLeanAttnEnv("1"));
-    try std.testing.expect(parseLeanAttnEnv("true"));
-    try std.testing.expect(parseLeanAttnEnv("TRUE"));
-    if (std.c.getenv(ENV_LEAN_ATTN) == null) {
-        try std.testing.expect(!isLeanAttnEnabled());
-    }
+test "selectLeanAttnAuto picks Stream-K for long/ragged decode without env knobs" {
+    const v620 = arch_spec.specFor(.gfx1030);
+    const g1 = arch_spec.specFor(.gfx1011);
+    const xtx = arch_spec.specFor(.gfx1100);
+    const sh = AttnShape.mla576(8, 64);
+
+    // Tiny short uniform batch stays off Stream-K.
+    const short_u = [_]u32{ 128, 128 };
+    try std.testing.expect(!selectLeanAttnAuto(v620, v620.default_cus, sh, &short_u, .fp16));
+    // All-empty batch stays off Stream-K.
+    const empty_b = [_]u32{ 0, 0 };
+    try std.testing.expect(!selectLeanAttnAuto(v620, v620.default_cus, sh, &empty_b, .fp16));
+    // Ragged long-context batch activates Stream-K across RDNA1/2/3.
+    const ragged = [_]u32{ 64, 65536, 262144 };
+    try std.testing.expect(selectLeanAttnAuto(g1, g1.default_cus, sh, &ragged, .int8_per32));
+    try std.testing.expect(selectLeanAttnAuto(v620, v620.default_cus, sh, &ragged, .int8_per32));
+    try std.testing.expect(selectLeanAttnAuto(xtx, xtx.default_cus, sh, &ragged, .fp16));
+    // Uniform 64K long-context decode activates Stream-K.
+    const long_u = [_]u32{65536};
+    try std.testing.expect(selectLeanAttnAuto(v620, v620.default_cus, sh, &long_u, .fp16));
 }
 
 test "exact tile coverage, zero gaps/duplicates, and bounded scratch across gfx1011/gfx1030/gfx1100/Metal" {
