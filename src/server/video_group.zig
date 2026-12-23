@@ -102,6 +102,8 @@ pub fn group(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), images: *
             const o = &images.items[k]; // ownership moved: blank the original so an error path cannot free it twice
             o.rgb = &.{};
             o.jpeg_bytes = null;
+            o.hw_surface = null;
+            o.hw_image_bytes = null;
             o.audio_f32 = null;
             o.second = null;
             k += 1;
@@ -172,10 +174,14 @@ pub fn group(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), images: *
                 first.second = sec;
                 frames[ib].rgb = &.{};
                 frames[ib].jpeg_bytes = null;
+                frames[ib].hw_surface = null;
+                frames[ib].hw_image_bytes = null;
                 frames[ib].second = null;
             }
             frames[ia].rgb = &.{};
             frames[ia].jpeg_bytes = null;
+            frames[ia].hw_surface = null;
+            frames[ia].hw_image_bytes = null;
             try out_imgs.append(allocator, first);
             if (has_sound and bounds[g + 1] > bounds[g]) {
                 try out_text.appendSlice(allocator, audio_seg_marker);
