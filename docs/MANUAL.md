@@ -57,7 +57,8 @@ CPU SIMD (`AVX-512` / `AVX2` / ARM64 `NEON`) serves **`ctxprune-small`** (auto-s
 
 `hix2` reads `config.json` and `generation_config.json` (or `.hix2pack` metadata) to detect model family, stop tokens, and max context length.
 Default context sizing:
-- **Mistral-5-Nano / Muse-Glimmer-1.5 / DeepSeek-V4.1:** `min(262144, model max)` (auto-fits KV / `dsa_kvstream` / chunk size to VRAM).
+- **Mistral-5-Nano:** `min(131072, model max)` (pass `--max-seq-len 262144` for `262K`; auto-fits KV / `dsa_kvstream` / chunk size to VRAM).
+- **Muse-Glimmer-1.5 / DeepSeek-V4.1:** `min(262144, model max)` (Muse-Glimmer steps down to `131072` if needed to fit VRAM).
 - **Inkling-2-Mini:** fits `--max-seq-len` to `--gpu-memory-utilization` (default `0.90`).
 - **Qwen4:** `min(131072, model max)` (`TP=1`) or `min(262144, model max)` (`TP>=2`), auto-fit to VRAM.
 - **LFM3-Omni / `d1-2B` / `d1-Omni-2B`:** `min(32768, model max)` (SWA ring KV supports up to `256K` via `--max-seq-len`).
