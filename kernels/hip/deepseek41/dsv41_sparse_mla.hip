@@ -1822,7 +1822,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
     float high = -1.0e30f;
     float denom = 0.0f;
 
-    __shared__ union {
+    __shared__ alignas(16) union {
         uint2 k_f16[8][128];
         struct {
             uint32_t k_i8[8][128];
@@ -1938,8 +1938,13 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                 if (head < n_heads) {
                     const uint32_t rem = sel_hi - s_base;
                     const uint32_t n_kt = (rem < 8u) ? rem : 8u;
-                    for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-                        if (s_valid[kt] == 0u) continue;
+                    float tile_scores[8];
+                    float tile_high = high;
+                    uint32_t valid_mask = 0u;
+                    #pragma unroll
+                    for (uint32_t kt = 0u; kt < 8u; ++kt) {
+                        if (kt >= n_kt || s_valid[kt] == 0u) continue;
+                        valid_mask |= (1u << kt);
                         float dot = 0.0f;
                         #pragma unroll
                         for (int b = 0; b < 4; ++b) {
@@ -1948,21 +1953,33 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                             dot = hix2_dot2_u32(qp[b].y, kv.y, dot);
                         }
                         const float score = hix2_wave_sum_f32(dot) * scale;
-                        const float next_high = fmaxf(high, score);
-                        const float corr = ds41_exp_f32(high - next_high);
-                        const float p = ds41_exp_f32(score - next_high);
-                        denom = denom * corr + p;
-                        high = next_high;
+                        tile_scores[kt] = score;
+                        tile_high = fmaxf(tile_high, score);
+                    }
+                    if (valid_mask != 0u) {
+                        if (tile_high > high) {
+                            const float tile_corr = ds41_exp_f32(high - tile_high);
+                            denom *= tile_corr;
+                            #pragma unroll
+                            for (int i = 0; i < 16; ++i) acc[i] *= tile_corr;
+                            high = tile_high;
+                        }
                         #pragma unroll
-                        for (int b = 0; b < 4; ++b) {
-                            const uint2 kv = s_u.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
-                            float k0, k1, k2, k3;
-                            hix2_unpack_h2_word(kv.x, k0, k1);
-                            hix2_unpack_h2_word(kv.y, k2, k3);
-                            acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0] * corr);
-                            acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1] * corr);
-                            acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2] * corr);
-                            acc[b * 4 + 3] = fmaf(p, k3, acc[b * 4 + 3] * corr);
+                        for (uint32_t kt = 0u; kt < 8u; ++kt) {
+                            if ((valid_mask & (1u << kt)) == 0u) continue;
+                            const float p = ds41_exp_f32(tile_scores[kt] - high);
+                            denom += p;
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {
+                                const uint2 kv = s_u.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
+                                float k0, k1, k2, k3;
+                                hix2_unpack_h2_word(kv.x, k0, k1);
+                                hix2_unpack_h2_word(kv.y, k2, k3);
+                                acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
+                                acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
+                                acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
+                                acc[b * 4 + 3] = fmaf(p, k3, acc[b * 4 + 3]);
+                            }
                         }
                     }
                 }
@@ -1970,19 +1987,22 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             }
         } else {
             // Quantize Q per-32 groups on the fly (8 lanes per group, 4 elements/lane).
+            // Since k_sc and k_zp are uniform across each 8-lane group, precomputing each lane's
+            // own q_lane_sum eliminates all 12 inner group shuffles during Q@K.
             int32_t q_i8[4] = { 0, 0, 0, 0 };
             float q_sc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            float q_fsum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float q_lane_sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float zp_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             if (head < n_heads) {
                 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
                     float q0, q1, q2, q3;
                     hix2_unpack_h2_word(qp[b].x, q0, q1);
                     hix2_unpack_h2_word(qp[b].y, q2, q3);
-                    float fsum = 0.0f;
-                    const float amax = __builtin_bit_cast(float, hix2_group8_absmax_and_sum(q0, q1, q2, q3, fsum));
+                    float fsum_unused = 0.0f;
+                    const float amax = __builtin_bit_cast(float, hix2_group8_absmax_and_sum(q0, q1, q2, q3, fsum_unused));
                     q_sc[b] = amax * (1.0f / 127.0f);
-                    q_fsum[b] = fsum;
+                    q_lane_sum[b] = (q0 + q1) + (q2 + q3);
                     const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
                     q_i8[b] = static_cast<int32_t>(hix2_pack_i8x4_from_f(q0, q1, q2, q3, inv));
                 }
@@ -2016,11 +2036,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                     if ((head_dim & 127u) == 0u) {
                         if (lane < n_u4) {
                             const uint4 kv4 = reinterpret_cast<G_CPTR(uint4)>(key_rec)[lane];
-                            const uint32_t wbase = lane * 4u;
-                            s_u.i8.k_i8[wave][wbase + 0u] = kv4.x;
-                            s_u.i8.k_i8[wave][wbase + 1u] = kv4.y;
-                            s_u.i8.k_i8[wave][wbase + 2u] = kv4.z;
-                            s_u.i8.k_i8[wave][wbase + 3u] = kv4.w;
+                            *reinterpret_cast<uint4*>(&s_u.i8.k_i8[wave][lane * 4u]) = kv4;
                         }
                     } else {
                         const uint32_t n_u32 = head_dim >> 2;
@@ -2038,58 +2054,89 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                     const uint32_t rem = sel_hi - s_base;
                     const uint32_t n_kt = (rem < 8u) ? rem : 8u;
                     const uint32_t g_in_b = lane >> 3;
-                    const uint32_t sub_lane = lane & 7u;
-                    for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-                        if (s_valid[kt] == 0u) continue;
-                        float d_acc = 0.0f;
+                    for (uint32_t kt_base = 0u; kt_base < n_kt; kt_base += 4u) {
+                        const uint32_t sub_rem = n_kt - kt_base;
+                        const uint32_t n_sub = (sub_rem < 4u) ? sub_rem : 4u;
+                        float tile_scores[4];
+                        float tile_high = high;
+                        uint32_t valid_mask = 0u;
                         #pragma unroll
-                        for (int b = 0; b < 4; ++b) {
-                            const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
-                            uint32_t kw = 0u;
-                            uint32_t km = 0u;
-                            if (d + 3u < head_dim) {
-                                kw = s_u.i8.k_i8[kt][static_cast<uint32_t>(b) * 32u + lane];
-                                km = s_u.i8.k_meta[kt][static_cast<uint32_t>(b) * 4u + g_in_b];
+                        for (uint32_t s = 0u; s < 4u; ++s) {
+                            const uint32_t kt = kt_base + s;
+                            if (s >= n_sub || s_valid[kt] == 0u) continue;
+                            valid_mask |= (1u << s);
+                            float d_acc = 0.0f;
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {
+                                const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+                                if (d + 3u < head_dim) {
+                                    const uint32_t kw = s_u.i8.k_i8[kt][static_cast<uint32_t>(b) * 32u + lane];
+                                    const uint32_t km = s_u.i8.k_meta[kt][static_cast<uint32_t>(b) * 4u + g_in_b];
+                                    float k_sc = 0.0f, k_zp = 0.0f;
+                                    hix2_unpack_h2_word(km, k_sc, k_zp);
+                                    const int32_t gd = sdot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
+                                    d_acc = fmaf(k_zp, q_lane_sum[b], fmaf(q_sc[b] * k_sc, static_cast<float>(gd), d_acc));
+                                }
                             }
-                            float k_sc = 0.0f, k_zp = 0.0f;
-                            hix2_unpack_h2_word(km, k_sc, k_zp);
-                            int32_t gd = sdot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
-                            gd += hix2_shfl_xor_i32<4>(gd);
-                            gd += hix2_shfl_xor_i32<2>(gd);
-                            gd += hix2_shfl_xor_i32<1>(gd);
-                            if (sub_lane == 0u && d + 3u < head_dim) {
-                                d_acc += fmaf(k_zp, q_fsum[b], (q_sc[b] * k_sc) * static_cast<float>(gd));
-                            }
+                            const float score_v = hix2_wave_sum_f32(d_acc) * scale;
+                            const float score = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, score_v)));
+                            tile_scores[s] = score;
+                            tile_high = fmaxf(tile_high, score);
                         }
-                        const float score = hix2_wave_sum_f32(d_acc) * scale;
-                        const float next_high = fmaxf(high, score);
-                        const float corr = ds41_exp_f32(high - next_high);
-                        const float p = ds41_exp_f32(score - next_high);
-                        denom = denom * corr + p;
-                        high = next_high;
-                        #pragma unroll
-                        for (int b = 0; b < 4; ++b) {
-                            const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
-                            if (d + 3u < head_dim) {
-                                const uint32_t kw = s_u.i8.k_i8[kt][static_cast<uint32_t>(b) * 32u + lane];
-                                const uint32_t km = s_u.i8.k_meta[kt][static_cast<uint32_t>(b) * 4u + g_in_b];
-                                float k_sc = 0.0f, k_zp = 0.0f;
-                                hix2_unpack_h2_word(km, k_sc, k_zp);
-                                const float p_sc = p * k_sc;
-                                const float p_zp = p * k_zp;
-                                const float v0 = static_cast<float>(static_cast<int8_t>(kw & 0xFFu));
-                                const float v1 = static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu));
-                                const float v2 = static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu));
-                                const float v3 = static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu));
-                                acc[b * 4 + 0] = fmaf(p_sc, v0, fmaf(acc[b * 4 + 0], corr, p_zp));
-                                acc[b * 4 + 1] = fmaf(p_sc, v1, fmaf(acc[b * 4 + 1], corr, p_zp));
-                                acc[b * 4 + 2] = fmaf(p_sc, v2, fmaf(acc[b * 4 + 2], corr, p_zp));
-                                acc[b * 4 + 3] = fmaf(p_sc, v3, fmaf(acc[b * 4 + 3], corr, p_zp));
+                        if (valid_mask != 0u) {
+                            if (tile_high > high) {
+                                const float tile_corr = ds41_exp_f32(high - tile_high);
+                                denom *= tile_corr;
+                                #pragma unroll
+                                for (int i = 0; i < 16; ++i) acc[i] *= tile_corr;
+                                #pragma unroll
+                                for (int b = 0; b < 4; ++b) zp_acc[b] *= tile_corr;
+                                high = tile_high;
+                            }
+                            #pragma unroll
+                            for (uint32_t s = 0u; s < 4u; ++s) {
+                                if ((valid_mask & (1u << s)) == 0u) continue;
+                                const uint32_t kt = kt_base + s;
+                                const float p = ds41_exp_f32(tile_scores[s] - high);
+                                denom += p;
+                                #pragma unroll
+                                for (int b = 0; b < 4; ++b) {
+                                    const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+                                    if (d + 3u < head_dim) {
+                                        const uint32_t kw = s_u.i8.k_i8[kt][static_cast<uint32_t>(b) * 32u + lane];
+                                        const uint32_t km = s_u.i8.k_meta[kt][static_cast<uint32_t>(b) * 4u + g_in_b];
+                                        float k_sc = 0.0f, k_zp = 0.0f;
+                                        hix2_unpack_h2_word(km, k_sc, k_zp);
+                                        const float p_sc = p * k_sc;
+                                        zp_acc[b] = fmaf(p, k_zp, zp_acc[b]);
+                                        const float v0 = static_cast<float>(static_cast<int8_t>(kw & 0xFFu));
+                                        const float v1 = static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu));
+                                        const float v2 = static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu));
+                                        const float v3 = static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu));
+                                        acc[b * 4 + 0] = fmaf(p_sc, v0, acc[b * 4 + 0]);
+                                        acc[b * 4 + 1] = fmaf(p_sc, v1, acc[b * 4 + 1]);
+                                        acc[b * 4 + 2] = fmaf(p_sc, v2, acc[b * 4 + 2]);
+                                        acc[b * 4 + 3] = fmaf(p_sc, v3, acc[b * 4 + 3]);
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 __syncthreads();
+            }
+            if (head < n_heads) {
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+                    if (d + 3u < head_dim) {
+                        const float zb = zp_acc[b];
+                        acc[b * 4 + 0] += zb;
+                        acc[b * 4 + 1] += zb;
+                        acc[b * 4 + 2] += zb;
+                        acc[b * 4 + 3] += zb;
+                    }
+                }
             }
         }
     }
@@ -2163,6 +2210,9 @@ void hix2_ds41_sparse_mla_mqa8_splitk(Hix2Ds41SparseMlaMqaArgs a) {
 // Split-K 8-head MQA Sparse MLA with INT8 per-32 compressed main_kv_va gather (576 B/row @ head_dim=512).
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
+#if defined(__gfx1030__)
+__attribute__((amdgpu_waves_per_eu(16, 16)))
+#endif
 void hix2_ds41_sparse_mla_mqa8_splitk_i8(Hix2Ds41SparseMlaMqaArgs a) {
     ds41_sparse_mla_mqa8_impl<true, true>(
         a.q_va, a.window_va, a.recent_kv_va, a.main_kv_va, a.selected_va, a.sink_va, a.out_va,
@@ -2186,6 +2236,9 @@ void hix2_ds41_sparse_mla_mqa8_splitk_ring(Hix2Ds41SparseMlaMqaRingArgs a) {
 // Ring-indirect Split-K 8-head MQA Sparse MLA (INT8 per-32 VRAM ring via res_va[crow]).
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
+#if defined(__gfx1030__)
+__attribute__((amdgpu_waves_per_eu(16, 16)))
+#endif
 void hix2_ds41_sparse_mla_mqa8_splitk_i8_ring(Hix2Ds41SparseMlaMqaRingArgs a) {
     ds41_sparse_mla_mqa8_impl<true, true, true>(
         a.q_va, a.window_va, a.recent_kv_va, a.main_kv_va, a.selected_va, a.sink_va, a.out_va,
