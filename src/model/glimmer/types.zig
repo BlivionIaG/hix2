@@ -123,6 +123,7 @@ pub const FitqCodecKernels = struct {
     gemv_a8_cta_sk4: hal.KernelDesc = undefined,
     gemm_a8: hal.KernelDesc = undefined,
     gemm_a8_bm16: hal.KernelDesc = undefined,
+    gemm_a8_bm64: hal.KernelDesc = undefined,
 };
 
 pub const FitqKernels = struct {
@@ -152,6 +153,7 @@ pub const FitqKernels = struct {
                 .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemv_a8_cta_sk4"),
                 .gemm_a8 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemm_a8"),
                 .gemm_a8_bm16 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemm_a8_bm16"),
+                .gemm_a8_bm64 = try device.getKernel(mod, "hix2_fitq_" ++ nm ++ "_gemm_a8_bm64"),
             };
         }
         return out;
@@ -167,6 +169,7 @@ pub const GgmlKindKernels = struct {
     gemv_a8_cta_sk4: hal.KernelDesc = undefined,
     gemm_a8: hal.KernelDesc = undefined,
     gemm_a8_bm16: hal.KernelDesc = undefined,
+    gemm_a8_bm64: hal.KernelDesc = undefined,
 };
 
 pub const GgmlKernels = struct {
@@ -193,6 +196,7 @@ pub const GgmlKernels = struct {
                 .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4"),
                 .gemm_a8 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8"),
                 .gemm_a8_bm16 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm16"),
+                .gemm_a8_bm64 = try device.getKernel(mod, "hix2_ggml_" ++ sfx ++ "_gemm_a8_bm64"),
             };
         }
         return out;
