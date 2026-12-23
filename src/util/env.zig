@@ -169,7 +169,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.m5_dsa_4head, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable 4-head Wave32 DSA MQA decode kernel for sm<=2 on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_moe_dual_ar, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Combine Shortcut MoE latent + shared_out all-reduce into a single TP collective on Mistral-5 (A/B toggle)" },
     .{ .name = Names.p2p_hier, .subsystem = .sched, .values = "auto|1|0", .default_value = "auto", .description = "2-level hierarchical PCIe-switch PLX AllReduce (A/B toggle)" },
-    .{ .name = Names.p2p_hier_prefill_mode, .subsystem = .sched, .values = "auto|raw|i8|u4", .default_value = "auto", .description = "Cross-island wire encoding for hierarchical prefill AllReduce (raw=exact FP32, i8=FP32-scaled int8_g32, u4=lossless coded_u4)" },
+    .{ .name = Names.p2p_hier_prefill_mode, .subsystem = .sched, .values = "auto|raw|u4", .default_value = "auto", .description = "Cross-island wire encoding for hierarchical prefill AllReduce (raw=exact FP32, u4=lossless coded_u4; lossy int8_g32 excluded from runtime TP)" },
     .{ .name = Names.dsv41_i8_idx, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 sdot4 BM64 indexer scoring on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_kv_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "INT8 per-32 compressed main KV + split-K MQA8 MLA on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
@@ -598,14 +598,12 @@ pub fn getP2pHierMode() AutoToggle {
 pub const HierPrefillMode = enum(u8) {
     auto = 0,
     raw = 1,
-    i8 = 2,
-    u4 = 3,
+    u4 = 2,
 };
 
 pub fn parseHierPrefillMode(raw: []const u8) ?HierPrefillMode {
     if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
     if (std.ascii.eqlIgnoreCase(raw, "raw") or std.ascii.eqlIgnoreCase(raw, "f32") or std.ascii.eqlIgnoreCase(raw, "f16")) return .raw;
-    if (std.ascii.eqlIgnoreCase(raw, "i8") or std.ascii.eqlIgnoreCase(raw, "int8") or std.ascii.eqlIgnoreCase(raw, "i8_g32")) return .i8;
     if (std.ascii.eqlIgnoreCase(raw, "u4") or std.ascii.eqlIgnoreCase(raw, "coded_u4")) return .u4;
     return null;
 }
@@ -885,8 +883,8 @@ test "DeepSeek-V4.1 unified auto|1|0 toggles default to auto" {
     try std.testing.expectEqual(@as(?HierPrefillMode, .auto), parseHierPrefillMode("auto"));
     try std.testing.expectEqual(@as(?HierPrefillMode, .raw), parseHierPrefillMode("raw"));
     try std.testing.expectEqual(@as(?HierPrefillMode, .raw), parseHierPrefillMode("f32"));
-    try std.testing.expectEqual(@as(?HierPrefillMode, .i8), parseHierPrefillMode("i8"));
-    try std.testing.expectEqual(@as(?HierPrefillMode, .i8), parseHierPrefillMode("int8"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("i8"));
+    try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("int8"));
     try std.testing.expectEqual(@as(?HierPrefillMode, .u4), parseHierPrefillMode("u4"));
     try std.testing.expectEqual(@as(?HierPrefillMode, .u4), parseHierPrefillMode("coded_u4"));
     try std.testing.expectEqual(@as(?HierPrefillMode, null), parseHierPrefillMode("fp4"));

@@ -1509,6 +1509,9 @@ pub const Runner = struct {
 
         const prof_prefill = util.env.getDsv41PrefillProfile();
         const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
+        if (w4a4_prefill) {
+            std.debug.print("[hix2-warn] HIX2_W4A4_PREFILL=1 enables EXPERIMENTAL lossy W4A4 prefill (default off; measure KLD/needles before use)\n", .{});
+        }
         return .{
             .allocator = allocator,
             .io = io,

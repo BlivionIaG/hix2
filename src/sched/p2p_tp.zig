@@ -127,6 +127,8 @@ pub const HIER_I8_GROUP_ELEMS: u64 = 32;
 pub const HIER_I8_GROUP_BYTES: u64 = 36; // 32x int8 + float32 scale
 pub const HIER_PREFILL_MIN_ELEMS: usize = 32768; // e.g. M>=6 * H=5120
 
+/// Production hierarchical wire-mode selector: exact FP32 (`2`) or lossless `coded_u4` (`0`) only.
+/// Lossy `int8_g32` (`1`) is excluded from runtime TP reductions; see `allReduceHierI8ExperimentalF16`.
 pub fn selectHierWireMode(
     hier_prefill_mode: util.env.HierPrefillMode,
     coded_mode: policy.CodedMode,
@@ -134,7 +136,6 @@ pub fn selectHierWireMode(
 ) u32 {
     if (chunk >= HIER_PREFILL_MIN_ELEMS) {
         return switch (hier_prefill_mode) {
-            .i8 => 1,
             .u4 => 0,
             .raw => 2,
             .auto => if (coded_mode == .u4) 0 else 2,
@@ -824,6 +825,58 @@ pub const TpGroup = struct {
         }
         released = true;
         try self.releaseAllLinks(ext_queues, held_n);
+    }
+
+    /// Experimental lossy FP32-scaled `int8_g32` hierarchical cross-island helper strictly
+    /// for explicit kernel self-testing / microbenchmarking. Excluded from production TP reductions.
+    pub fn allReduceHierI8ExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        if (self.world <= 1 or n_elems == 0) return;
+        if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
+        if (self.host_mailbox or self.has_asymmetric_shards or self.ar_hier_f16[0] == null) return error.UnsupportedTopology;
+        const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+            self.hier_group_size
+        else if (self.world >= 4 and (self.world & 1) == 0)
+            self.world / 2
+        else
+            return error.UnsupportedTopology;
+        const max_chunk_elems = self.max_bytes / 2;
+        const held_n = try self.holdAllLinks(null, true);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(null, held_n) catch {};
+        var off: usize = 0;
+        while (off < n_elems) {
+            const chunk = @min(max_chunk_elems, n_elems - off);
+            if (!hierFitsHalfSlot(chunk, hier_g, 1, self.max_bytes)) return error.InvalidChunkSize;
+            const nblocks = pickBlocks(chunk * 2, self.world);
+            const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+            self.handoff_seq +%= 1;
+            const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+            var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+            for (0..self.world) |r| {
+                const args = abi.Hix2P2pAllReduceArgs{
+                    .p2p_state_va = self.state_vas[r],
+                    .in_va = in_vas[r] + off * 2,
+                    .out_va = out_vas[r] + off * 2,
+                    .n_elems = @intCast(chunk),
+                    .n_blocks = nblocks,
+                    .dtype = @backingInt(policy.Dtype.f16),
+                    .pad = 1 | (cfg_g << 4),
+                };
+                wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
+            }
+            for (0..self.world) |r| {
+                try self.device.waitSignal(wait_qs[r], &self.sigs[r], 65_000_000_000);
+            }
+            try self.checkAbort();
+            off += chunk;
+        }
+        released = true;
+        try self.releaseAllLinks(null, held_n);
     }
 
     /// Lossy WHT6 rotated 6-bit collective helper strictly for explicit kernel self-testing.
@@ -1928,12 +1981,11 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
 
 test "selectHierWireMode and hierFitsHalfSlot match HIP kernel layout" {
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .auto, 2048 * 5120));
-    try std.testing.expectEqual(@as(u32, 1), selectHierWireMode(.i8, .auto, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 0), selectHierWireMode(.u4, .auto, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 0), selectHierWireMode(.auto, .u4, 2048 * 5120));
     // Decode path (< 32768) keeps exact FP32 unless coded_mode=.u4 & <= 8192.
-    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.i8, .auto, 5120));
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .auto, 5120));
     try std.testing.expectEqual(@as(u32, 0), selectHierWireMode(.auto, .u4, 5120));
 
     // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=2 (128B/32).
