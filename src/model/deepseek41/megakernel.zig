@@ -20,6 +20,7 @@ const ds41_cfg = @import("config.zig");
 pub const MEGA_MAX_CTAS: u32 = 96;
 pub const MEGA_MAX_M: u32 = 8;
 pub const MEGA_MAX_COMPRESS_LEVELS: usize = 4;
+pub const MEGA_MAX_INDEX_LEVELS: usize = 16;
 pub const MEGA_TIMEOUT_MS: u32 = 5000;
 pub const MEGA_SYNC_WORDS: usize = 256;
 pub const MEGA_ABORT_BYTE_OFF: usize = 128 * 4;
@@ -169,7 +170,7 @@ pub const Hix2Ds41MegaState = extern struct {
     index_k_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
     partial_kv_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
     partial_gate_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
-    selected_slots_vas: [MEGA_MAX_COMPRESS_LEVELS]u64 = @splat(0),
+    selected_slots_vas: [MEGA_MAX_INDEX_LEVELS]u64 = @splat(0),
     res_va: u64 = 0,
     gates_va: u64 = 0,
     prev_gates_va: u64 = 0,
@@ -284,7 +285,7 @@ comptime {
     if (@sizeOf(Hix2Ds41MegaLayerDesc) != 392) @compileError("Hix2Ds41MegaLayerDesc size mismatch");
     if (@sizeOf(Hix2Ds41StepPacket) != 128) @compileError("Hix2Ds41StepPacket size mismatch");
     if (@offsetOf(Hix2Ds41StepPacket, "done_seq") != 64) @compileError("Hix2Ds41StepPacket cacheline split mismatch");
-    if (@sizeOf(Hix2Ds41MegaState) != 776 + 16) @compileError("Hix2Ds41MegaState size mismatch");
+    if (@sizeOf(Hix2Ds41MegaState) != 888) @compileError("Hix2Ds41MegaState size mismatch");
     if (@sizeOf(Hix2Ds41MegaLaunchArgs) != 8) @compileError("Hix2Ds41MegaLaunchArgs size mismatch");
     if (@sizeOf(Hix2Ds41MegaSliceArgs) != 24) @compileError("Hix2Ds41MegaSliceArgs size mismatch");
     if (@sizeOf(Hix2Ds41MegaLayerDesc) != @sizeOf(abi.Hix2Ds41MegaLayerDesc)) @compileError("Hix2Ds41MegaLayerDesc ABI drift");
@@ -813,7 +814,14 @@ test "dsv41 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(usize, 392), @sizeOf(Hix2Ds41MegaLayerDesc));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(Hix2Ds41StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(Hix2Ds41StepPacket, "done_seq"));
-    try std.testing.expectEqual(@as(usize, 792), @sizeOf(Hix2Ds41MegaState));
+    try std.testing.expectEqual(@as(usize, 888), @sizeOf(Hix2Ds41MegaState));
+    try std.testing.expectEqual(@as(usize, 16), MEGA_MAX_INDEX_LEVELS);
+    var st_idx = Hix2Ds41MegaState{};
+    st_idx.selected_slots_vas[4] = 0xDEAD_BEEF_0004;
+    st_idx.selected_slots_vas[7] = 0xDEAD_BEEF_0007;
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_0004), st_idx.selected_slots_vas[4]);
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_0007), st_idx.selected_slots_vas[7]);
+    try std.testing.expectEqual(@as(u64, 0), st_idx.res_va);
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Hix2Ds41MegaLaunchArgs));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Hix2Ds41MegaSliceArgs));
 

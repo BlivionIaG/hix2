@@ -5588,6 +5588,7 @@ pub const Runner = struct {
         if (out_layers.len != rk.w.layers.len or rk.w.layers.len == 0) return null;
 
         const mc = &rk.w.mc;
+        if (mc.index_source_layer_ids_len > megakernel.MEGA_MAX_INDEX_LEVELS) return null;
         const tp_plan = rk.w.tp_plan;
         const gpu_info = self.device.gpuInfo(rk.dev_idx);
         const mega_ctas = megakernel.resolveMegaCtas(gpu_info);
@@ -5619,6 +5620,9 @@ pub const Runner = struct {
             st.index_k_vas[oi] = rkv.index_k_vas[oi];
             st.partial_kv_vas[oi] = rkv.partial_kv_vas[oi];
             st.partial_gate_vas[oi] = rkv.partial_gate_vas[oi];
+        }
+        const n_sel_slots = @min(rk.selected_slots.len, megakernel.MEGA_MAX_INDEX_LEVELS);
+        for (0..n_sel_slots) |oi| {
             st.selected_slots_vas[oi] = rk.selected_slots[oi];
         }
 
@@ -5851,7 +5855,7 @@ pub const Runner = struct {
             seqs[ri] = try sessions[ri].?.submitSingleSlice(rk.q, rk.sig_ptr, segs[0], tokens, start_pos, pkt_flags);
         }
         for (self.ranks) |*rk| {
-            try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS) * 1_000_000);
+            try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS + 3000) * 1_000_000);
         }
         if (e0 < nl) {
             try self.runExternalEngramLayer(e0, m_tokens, engram_buf_idx);
@@ -5863,7 +5867,7 @@ pub const Runner = struct {
                 seqs[ri] = try sessions[ri].?.submitSingleSlice(rk.q, rk.sig_ptr, segs[1], tokens, start_pos, pkt_flags);
             }
             for (self.ranks) |*rk| {
-                try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS) * 1_000_000);
+                try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS + 3000) * 1_000_000);
             }
         }
         if (e1 < nl) {

@@ -260,8 +260,8 @@ pub const SharedShardMode = enum { exact, padded };
 
 pub fn sharedShardModeFromEnv(m: util.env.Dsv41SharedShardEnv) SharedShardMode {
     return switch (m) {
-        .padded => .padded,
-        .auto, .exact => .exact,
+        .exact => .exact,
+        .auto, .padded => .padded,
     };
 }
 
