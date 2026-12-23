@@ -688,6 +688,7 @@ pub const Ds41Kernels = struct {
     router_quant_x_i8: ?hal.KernelDesc = null,
     clamped_swiglu: hal.KernelDesc,
     moe_accum: hal.KernelDesc,
+    moe_accum_vec8: ?hal.KernelDesc = null,
     dense_bf16_gemv: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
     argmax_f32: hal.KernelDesc,
@@ -695,7 +696,10 @@ pub const Ds41Kernels = struct {
     moe_bucket: hal.KernelDesc,
     ds41_ep_filter_routes: ?hal.KernelDesc = null,
     ds41_rmsnorm_fwht_i8: ?hal.KernelDesc = null,
+    ds41_rmsnorm_fwht_router_i8: ?hal.KernelDesc = null,
     ds41_clamped_swiglu_fwht_i8: ?hal.KernelDesc = null,
+    ds41_clamped_swiglu_fwht_i8_w32: ?hal.KernelDesc = null,
+    ds41_clamped_swiglu_fwht_i8_cta: ?hal.KernelDesc = null,
     ds41_fwht_quant_i8_strided: ?hal.KernelDesc = null,
     w4a4_pack_act: ?hal.KernelDesc = null,
     w4a4_pack_w_i8: ?hal.KernelDesc = null,
@@ -817,6 +821,7 @@ pub const Ds41Kernels = struct {
             .router_quant_x_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_quant_x_i8") catch null else null,
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
             .moe_accum = try device.getKernel(moe_mod, "hix2_ds41_moe_accum"),
+            .moe_accum_vec8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_moe_accum_vec8") catch null else null,
             .dense_bf16_gemv = try device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemv"),
             .dense_bf16_gemm = device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemm") catch null,
             .argmax_f32 = try device.getKernel(moe_mod, "hix2_ds41_argmax_f32"),
@@ -824,7 +829,10 @@ pub const Ds41Kernels = struct {
             .moe_bucket = try device.getKernel(moe_mod, "hix2_ds41_moe_bucket"),
             .ds41_ep_filter_routes = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_ep_filter_routes") catch null else null,
             .ds41_rmsnorm_fwht_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_rmsnorm_fwht_i8") catch null else null,
+            .ds41_rmsnorm_fwht_router_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_rmsnorm_fwht_router_i8") catch null else null,
             .ds41_clamped_swiglu_fwht_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu_fwht_i8") catch null else null,
+            .ds41_clamped_swiglu_fwht_i8_w32 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu_fwht_i8_w32") catch null else null,
+            .ds41_clamped_swiglu_fwht_i8_cta = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu_fwht_i8_cta") catch null else null,
             .ds41_fwht_quant_i8_strided = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_fwht_quant_i8_strided") catch null else null,
         };
 
@@ -3354,7 +3362,22 @@ pub const Runner = struct {
                     };
                     try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g3);
 
-                    if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                    if (rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null and inter_loc <= 512 and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (pairs + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .n_rows = pairs,
+                            .inter_dim = inter_loc,
+                            .in_stride = inter_loc,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = eb.w2_col_off,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .limit = clamp_lim,
+                            .pad0 = 0,
+                        });
+                    } else if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
                             .gate_va = rk.gate_buf_va,
                             .up_va = rk.up_buf_va,
@@ -3453,7 +3476,25 @@ pub const Runner = struct {
                     mm3.out_va = rk.up_buf_va;
                     try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm3);
 
-                    if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                    if (rk.k.ds41_clamped_swiglu_fwht_i8_cta != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ max_ctas, 8, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .sorted_ids_va = rk.moe_sorted_ids_va,
+                            .cta_info_va = rk.moe_cta_info_va,
+                            .num_ctas_va = rk.moe_n_cta_va,
+                            .n_rows = pairs,
+                            .inter_dim = inter_loc,
+                            .in_stride = inter_loc,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = eb.w2_col_off,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .limit = clamp_lim,
+                            .pad0 = 0,
+                        });
+                    } else if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
                             .gate_va = rk.gate_buf_va,
                             .up_va = rk.up_buf_va,
@@ -3977,7 +4018,7 @@ pub const Runner = struct {
                         });
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
                     } else {
-                        try self.sub(rk, rk.k.mhc_gates_p1, .{ sm, 64, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
+                        try self.submitMhcGatesP1(rk, sm, attn_mhc_args);
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
                     }
 
@@ -5254,6 +5295,10 @@ pub const Runner = struct {
                 const ffn_need_norm_i8 = (rk.w.quant_mode == .hi2_v6);
                 const ffn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
                 const ffn_fused_norm = (ffn_fused_norm_k != null and ffn_need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120);
+                const use_router_i8_now = (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
+                    rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
+                    lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0);
+                const ffn_fuse_router_i8 = ffn_fused_norm and use_router_i8_now and (rk.k.ds41_rmsnorm_fwht_router_i8 != null);
                 const ffn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
                 const ffn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
                 var ffn_m0: u32 = 0;
@@ -5323,10 +5368,31 @@ pub const Runner = struct {
                         });
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
                     } else {
-                        try self.sub(rk, rk.k.mhc_gates_p1, .{ sm, 64, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                        try self.submitMhcGatesP1(rk, sm, ffn_mhc_args);
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
                     }
-                    if (ffn_fused_norm) {
+                    if (ffn_fuse_router_i8) {
+                        try self.sub(rk, rk.k.ds41_rmsnorm_fwht_router_i8.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtRouterArgs{
+                            .x_va = sub_res_va,
+                            .w_va = lay.ffn_norm_va,
+                            .out_f16_va = 0,
+                            .out_i8_va = sub_x_i8_va,
+                            .out_sc_va = sub_x_sc_va,
+                            .out_router_i8_va = rk.router_x_i8_va + @as(u64, ffn_m0) * h,
+                            .out_router_sc_va = rk.router_x_sc_va + @as(u64, ffn_m0) * 4,
+                            .prev_gates_va = sub_gates_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .in_stride = 4 * h,
+                            .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                            .in_is_f32 = 2,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = 0,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .eps = eps,
+                            .has_prev = 1,
+                        });
+                    } else if (ffn_fused_norm) {
                         try self.sub(rk, ffn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                             .x_va = sub_res_va,
                             .w_va = lay.ffn_norm_va,
@@ -5396,28 +5462,27 @@ pub const Runner = struct {
                 if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
                     try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
                     try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                } else if (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
-                    rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
-                    lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0)
-                {
-                    try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
-                        .x_va = rk.norm_out_va,
-                        .w_va = 0,
-                        .out_f16_va = 0,
-                        .out_i8_va = rk.router_x_i8_va,
-                        .out_sc_va = rk.router_x_sc_va,
-                        .prev_gates_va = 0,
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .in_stride = h,
-                        .w_is_bf16 = 0,
-                        .in_is_f32 = 0,
-                        .rot_in = 0,
-                        .col_off = 0,
-                        .seed = 0,
-                        .eps = 0.0,
-                        .has_prev = 0,
-                    });
+                } else if (use_router_i8_now) {
+                    if (!ffn_fuse_router_i8) {
+                        try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                            .x_va = rk.norm_out_va,
+                            .w_va = 0,
+                            .out_f16_va = 0,
+                            .out_i8_va = rk.router_x_i8_va,
+                            .out_sc_va = rk.router_x_sc_va,
+                            .prev_gates_va = 0,
+                            .m_tokens = m_tokens,
+                            .hidden = h,
+                            .in_stride = h,
+                            .w_is_bf16 = 0,
+                            .in_is_f32 = 0,
+                            .rot_in = 0,
+                            .col_off = 0,
+                            .seed = 0,
+                            .eps = 0.0,
+                            .has_prev = 0,
+                        });
+                    }
                     try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
                         .x_i8_va = rk.router_x_i8_va,
                         .x_sc_va = rk.router_x_sc_va,
@@ -5490,20 +5555,55 @@ pub const Runner = struct {
                     } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                         try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
-                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
-                            .gate_va = rk.gate_buf_va,
-                            .up_va = rk.up_buf_va,
-                            .out_i8_va = rk.x_i8_alt_va,
-                            .out_sc_va = rk.x_sc_alt_va,
-                            .n_rows = m_tokens,
-                            .inter_dim = sh_inter_loc,
-                            .in_stride = sh_inter_loc,
-                            .rot_in = rk.w.mc.hi2_rot_in,
-                            .col_off = sw2.colOff(),
-                            .seed = rk.w.mc.hi2_col_seed,
-                            .limit = mc.swiglu_limit,
-                            .pad0 = 0,
-                        });
+                        if (sh_inter_loc <= 512 and rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null) {
+                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (m_tokens + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_i8_va = rk.x_i8_alt_va,
+                                .out_sc_va = rk.x_sc_alt_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = sw2.colOff(),
+                                .seed = rk.w.mc.hi2_col_seed,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                        } else if (rk.k.ds41_clamped_swiglu_fwht_i8_cta != null) {
+                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ m_tokens, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_i8_va = rk.x_i8_alt_va,
+                                .out_sc_va = rk.x_sc_alt_va,
+                                .sorted_ids_va = 0,
+                                .cta_info_va = 0,
+                                .num_ctas_va = 0,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = sw2.colOff(),
+                                .seed = rk.w.mc.hi2_col_seed,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                        } else {
+                            try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                                .gate_va = rk.gate_buf_va,
+                                .up_va = rk.up_buf_va,
+                                .out_i8_va = rk.x_i8_alt_va,
+                                .out_sc_va = rk.x_sc_alt_va,
+                                .n_rows = m_tokens,
+                                .inter_dim = sh_inter_loc,
+                                .in_stride = sh_inter_loc,
+                                .rot_in = rk.w.mc.hi2_rot_in,
+                                .col_off = sw2.colOff(),
+                                .seed = rk.w.mc.hi2_col_seed,
+                                .limit = mc.swiglu_limit,
+                                .pad0 = 0,
+                            });
+                        }
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
@@ -6095,7 +6195,10 @@ pub const Runner = struct {
                 };
                 const accum_use_wave_wts = (!self.is_metal and !need_wave_host and lay0_is_ep);
                 for (self.ranks) |*rk| {
-                    try self.sub(rk, rk.k.moe_accum, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
+                    const use_accum_vec8 = (!self.is_metal and (h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
+                    const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
+                    const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;
+                    try self.sub(rk, accum_k, .{ m_tokens, accum_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
                         .routed_va = rk.routed_out_va,
                         .shared_va = rk.shared_out_va,
                         .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
