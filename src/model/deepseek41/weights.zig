@@ -385,6 +385,16 @@ pub fn planTpShardingEx(
     };
 }
 
+pub const WoAMxfpContigGpu = struct {
+    q_va: u64,
+    sc_va: u64,
+    group_n: u32,
+    group_k: u32,
+    q_stride: u32,
+    sc_stride: u32,
+    scale_mode: u32,
+};
+
 pub const LayerWeights = struct {
     arena: VramArena,
     hc_attn: MhcGpu,
@@ -400,6 +410,7 @@ pub const LayerWeights = struct {
     kv_norm_is_bf16: bool,
     wo_a_groups: []Ds41Mat,
     wo_a_descs_va: u64, // Hix2Hi2V6Desc[o_groups_local] when quant_mode == .hi2_v6
+    wo_a_mxfp: ?WoAMxfpContigGpu = null,
     wo_b: Ds41Mat,
     attn_sink_va: u64, // float[num_attention_heads]
     compressor: ?CompressorGpu = null,
@@ -2454,6 +2465,7 @@ pub fn loadFromPathEx(
         const wo_a_groups = try allocator.alloc(Ds41Mat, plan.o_groups_local);
         errdefer allocator.free(wo_a_groups);
         const woa_pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attn.wo_a", .{l});
+        var wo_a_mxfp_opt: ?WoAMxfpContigGpu = null;
         if (qmode == .hi2_v6) {
             if (src != .dir) return error.UnsupportedPackFormat;
             const full_woa_blob = try hi2_blob.packSingleHi2V6BlobFromDir(
@@ -2478,25 +2490,79 @@ pub fn loadFromPathEx(
             var lk = try openMxfpMatrix(allocator, src, &mc, woa_pfx);
             defer lk.deinit();
             const sc_elem_b: usize = if (lk.sc_view) |sv| sv.meta.dtype.byteSize() else 1;
-            for (0..plan.o_groups_local) |gl| {
-                const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
-                var sl = try extractSlicedMxfp(
-                    allocator,
-                    lk.q_view.bytes,
-                    if (lk.sc_view) |sv| sv.bytes else null,
-                    lk.rows,
-                    lk.cols,
-                    lk.is_unquantized,
-                    lk.q_view.meta.dtype == .bf16,
-                    lk.is_fp4,
-                    lk.tiled_32,
-                    lk.group_size,
-                    lk.scale_mode,
-                    sc_elem_b,
-                    .{ .row_start = g_global * o_rank, .row_count = o_rank },
-                );
-                defer sl.deinit();
-                wo_a_groups[gl] = try finalizeSlicedMxfpMat(allocator, device, &l_arena, sl, !is_metal and qmode == .trellismx);
+            const q_grp_stride: usize = @as(usize, o_rank) * lk.cols;
+            const sc_grp_stride: usize = @as(usize, o_rank) * (lk.cols / lk.group_size) * sc_elem_b;
+            const can_contig_mxfp8 = is_metal and !lk.is_unquantized and !lk.is_fp4 and
+                (lk.group_size == 32) and (lk.scale_mode == abi.HIX2_MXFP_SCALE_UE8M0_32) and
+                ((q_grp_stride & 255) == 0) and ((sc_grp_stride & 255) == 0) and (lk.cols > 0);
+            if (can_contig_mxfp8) {
+                const q_all = try allocator.alloc(u8, plan.o_groups_local * q_grp_stride);
+                defer allocator.free(q_all);
+                const sc_all = try allocator.alloc(u8, plan.o_groups_local * sc_grp_stride);
+                defer allocator.free(sc_all);
+                for (0..plan.o_groups_local) |gl| {
+                    const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
+                    var sl = try extractSlicedMxfp(
+                        allocator,
+                        lk.q_view.bytes,
+                        if (lk.sc_view) |sv| sv.bytes else null,
+                        lk.rows,
+                        lk.cols,
+                        lk.is_unquantized,
+                        lk.q_view.meta.dtype == .bf16,
+                        lk.is_fp4,
+                        lk.tiled_32,
+                        lk.group_size,
+                        lk.scale_mode,
+                        sc_elem_b,
+                        .{ .row_start = g_global * o_rank, .row_count = o_rank },
+                    );
+                    defer sl.deinit();
+                    @memcpy(q_all[gl * q_grp_stride ..][0..q_grp_stride], sl.q_bytes);
+                    @memcpy(sc_all[gl * sc_grp_stride ..][0..sc_grp_stride], sl.sc_bytes);
+                }
+                const q_slice = try l_arena.allocUpload(device, q_all, 256);
+                const sc_slice = try l_arena.allocUpload(device, sc_all, 256);
+                for (0..plan.o_groups_local) |gl| {
+                    wo_a_groups[gl] = .{ .mxfp8 = .{
+                        .b_q_va = q_slice.va + @as(u64, gl) * q_grp_stride,
+                        .b_sc_va = sc_slice.va + @as(u64, gl) * sc_grp_stride,
+                        .rows = o_rank,
+                        .cols = lk.cols,
+                        .group_size = lk.group_size,
+                        .scale_mode = lk.scale_mode,
+                    } };
+                }
+                wo_a_mxfp_opt = .{
+                    .q_va = q_slice.va,
+                    .sc_va = sc_slice.va,
+                    .group_n = o_rank,
+                    .group_k = lk.cols,
+                    .q_stride = @intCast(q_grp_stride),
+                    .sc_stride = @intCast(sc_grp_stride),
+                    .scale_mode = lk.scale_mode,
+                };
+            } else {
+                for (0..plan.o_groups_local) |gl| {
+                    const g_global: u32 = plan.o_group_start + @as(u32, @intCast(gl));
+                    var sl = try extractSlicedMxfp(
+                        allocator,
+                        lk.q_view.bytes,
+                        if (lk.sc_view) |sv| sv.bytes else null,
+                        lk.rows,
+                        lk.cols,
+                        lk.is_unquantized,
+                        lk.q_view.meta.dtype == .bf16,
+                        lk.is_fp4,
+                        lk.tiled_32,
+                        lk.group_size,
+                        lk.scale_mode,
+                        sc_elem_b,
+                        .{ .row_start = g_global * o_rank, .row_count = o_rank },
+                    );
+                    defer sl.deinit();
+                    wo_a_groups[gl] = try finalizeSlicedMxfpMat(allocator, device, &l_arena, sl, !is_metal and qmode == .trellismx);
+                }
             }
         }
         const wo_a_descs_va: u64 = if (qmode == .hi2_v6) blk: {
@@ -2970,6 +3036,7 @@ pub fn loadFromPathEx(
             .kv_norm_is_bf16 = kv_norm.is_bf16,
             .wo_a_groups = wo_a_groups,
             .wo_a_descs_va = wo_a_descs_va,
+            .wo_a_mxfp = wo_a_mxfp_opt,
             .wo_b = wo_b,
             .attn_sink_va = attn_sink_va,
             .compressor = comp_opt,

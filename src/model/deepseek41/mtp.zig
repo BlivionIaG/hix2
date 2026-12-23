@@ -943,6 +943,7 @@ pub const MtpKvState = struct {
 
 pub const MtpKernels = struct {
     mxfp8_gemv: hal.KernelDesc,
+    mxfp8_gemv_fast: ?hal.KernelDesc,
     mxfp8_gemv_m8: ?hal.KernelDesc,
     mxfp8_gemm: hal.KernelDesc,
     mxfp8_gemm_64: ?hal.KernelDesc,
@@ -955,6 +956,7 @@ pub const MtpKernels = struct {
     mxfp8_moe_gemv: hal.KernelDesc,
     mxfp8_moe_gemm: hal.KernelDesc,
     mxfp8_wo_a_gemv: ?hal.KernelDesc,
+    mxfp8_wo_a_gemm: ?hal.KernelDesc,
     concat_taps: hal.KernelDesc,
     kv_commit: hal.KernelDesc,
     sparse_attn: hal.KernelDesc,
@@ -970,6 +972,7 @@ pub const MtpKernels = struct {
         const em_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_engram_mtp.hsaco");
         return .{
             .mxfp8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv"),
+            .mxfp8_gemv_fast = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_fast") catch null,
             .mxfp8_gemv_m8 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv_m8") catch null,
             .mxfp8_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm"),
             .mxfp8_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x64") catch null,
@@ -982,6 +985,7 @@ pub const MtpKernels = struct {
             .mxfp8_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemv"),
             .mxfp8_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemm"),
             .mxfp8_wo_a_gemv = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemv") catch null,
+            .mxfp8_wo_a_gemm = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemm") catch null,
             .concat_taps = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps"),
             .kv_commit = try device.getKernel(em_mod, "hix2_ds41_dspark_kv_commit"),
             .sparse_attn = try device.getKernel(em_mod, "hix2_ds41_dspark_sparse_attn"),
@@ -1085,7 +1089,9 @@ pub fn launchMxfpMatmul(
         .use_slc = 0,
         .layout_flags = lflags,
     };
-    if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8 != null) {
+    if (m_tokens == 1 and mk.mxfp8_gemv_fast != null and mat.group_size == 32 and (mat.k_cols & 31) == 0 and (mat.q_va & 15) == 0 and (a_va & 15) == 0) {
+        try device.submitKernelEx(q, mk.mxfp8_gemv_fast.?, .{ (mat.n_rows + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    } else if (m_tokens > 1 and m_tokens <= 8 and mk.mxfp8_gemv_m8 != null) {
         try device.submitKernelEx(q, mk.mxfp8_gemv_m8.?, .{ (mat.n_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else if (m_tokens <= 8) {
         try device.submitKernelEx(q, mk.mxfp8_gemv, .{ (mat.n_rows + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });

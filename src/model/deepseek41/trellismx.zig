@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const st = @import("../../loader/safetensors.zig");
@@ -21,15 +22,23 @@ const NPK_MASK: u32 = 0x8FFF8FFF;
 const NPK_OR: u32 = 0x3B603B60;
 const E2M1_PREGAIN_F32: f32 = @bitCast(@as(u32, 0x3FB33332)); // nextafter(1.4f, 0.0f)
 const E2M1_POS_GRID = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+const E2M1_X2_I8 = [8]i8{ 0, 1, 2, 3, 4, 6, 8, 12 };
 
-pub const TrellisLuts = struct {
+pub const TrellisLuts = extern struct {
     e2m1_u32: [8192]u32, // 32 KiB: 65,536 4-bit E2M1 nibbles packed 8 per u32
+    e2m1_i8: [65536]i8, // 64 KiB: 65,536 signed 2x values [-12, +12], contiguous after e2m1_u32
     e4m3_u8: [65536]u8, // 64 KiB: 65,536 OCP E4M3FN bytes
+
+    pub inline fn e2m1CombinedBytes(self: *const TrellisLuts) []const u8 {
+        comptime std.debug.assert(@offsetOf(TrellisLuts, "e2m1_i8") == 32768);
+        return std.mem.asBytes(self)[0 .. 98304];
+    }
 };
 
 pub fn buildTrellisMxLuts() TrellisLuts {
     var out: TrellisLuts = .{
         .e2m1_u32 = @splat(0),
+        .e2m1_i8 = @splat(0),
         .e4m3_u8 = @splat(0),
     };
     for (0..65536) |s| {
@@ -52,7 +61,10 @@ pub fn buildTrellisMxLuts() TrellisLuts {
                 best_i = @intCast(gi);
             }
         }
-        const nib: u4 = if (best_i == 0) 0 else ((if (std.math.signbit(val_e2)) @as(u4, 8) else 0) | best_i);
+        const is_neg = best_i != 0 and std.math.signbit(val_e2);
+        const nib: u4 = if (best_i == 0) 0 else ((if (is_neg) @as(u4, 8) else 0) | best_i);
+        const mag_i8 = E2M1_X2_I8[best_i];
+        out.e2m1_i8[s] = if (best_i == 0) 0 else if (is_neg) -mag_i8 else mag_i8;
         const shift: u5 = @intCast((s & 7) * 4);
         out.e2m1_u32[s >> 3] |= (@as(u32, nib) << shift);
 
@@ -400,6 +412,7 @@ pub const TrellisBankGpu = struct {
     w2_rows: u32,
     w2_cols_local: u32,
     is_ep: bool,
+    has_k4: bool,
     ep_rank: u32,
     ep_world: u32,
 };
@@ -586,121 +599,248 @@ pub fn loadLayerTrellisBank(
     const istart_16 = istart / 16;
     const il_k32 = il / 32;
 
-    const exps13_tmp = try allocator.alloc(u8, il * h_k32);
-    defer allocator.free(exps13_tmp);
-    const exps2_tmp = try allocator.alloc(u8, h * il_k32);
-    defer allocator.free(exps2_tmp);
-
+    const RateSlices = struct {
+        valid: bool = false,
+        bits: u32 = 0,
+        words_pt: usize = 0,
+        raw_words_i16: usize = 0,
+        tile_bytes: usize = 0,
+        cnt13: usize = 0,
+        slot13_elems: usize = 0,
+        slot2_elems: usize = 0,
+        b13_0: []const u8 = &.{},
+        b13_1: []const u8 = &.{},
+        b2_0: []const u8 = &.{},
+        b2_1: []const u8 = &.{},
+    };
+    var rate_slices: [4]RateSlices = .{ .{}, .{}, .{}, .{} };
+    const known_rates = [_]u8{ RATE_K2, RATE_K3, RATE_K4 };
     var tb_name: [64]u8 = undefined;
-
-    for (0..ne_loc) |ei_loc| {
-        const geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
-        const rate = rates[geid];
-        const slot = std.mem.readInt(u16, slot_bytes[geid * 2 ..][0..2], .little);
-        const bits = try rateBits(rate);
-        const sfx = try rateTrellisSuffix(rate);
+    for (known_rates) |r_val| {
+        const sfx = try rateTrellisSuffix(r_val);
+        const bits = try rateBits(r_val);
         const words_pt: usize = @intCast(bits * 8);
         const raw_words_i16: usize = words_pt * 2;
-        const tile_bytes: usize = words_pt * 4;
-
-        const w13_tm0 = sf0.getTensor(try std.fmt.bufPrint(&tb_name, "w13_trellis_{s}", .{sfx})) orelse return error.MissingTensor;
+        const w13_tm0 = sf0.getTensor(try std.fmt.bufPrint(&tb_name, "w13_trellis_{s}", .{sfx})) orelse continue;
         const w13_tm1 = sf1.getTensor(try std.fmt.bufPrint(&tb_name, "w13_trellis_{s}", .{sfx})) orelse return error.MissingTensor;
         const w2_tm0 = sf0.getTensor(try std.fmt.bufPrint(&tb_name, "w2_trellis_{s}", .{sfx})) orelse return error.MissingTensor;
         const w2_tm1 = sf1.getTensor(try std.fmt.bufPrint(&tb_name, "w2_trellis_{s}", .{sfx})) orelse return error.MissingTensor;
-        const b13_0 = sf0.tensorBytes(w13_tm0);
-        const b13_1 = sf1.tensorBytes(w13_tm1);
-        const b2_0 = sf0.tensorBytes(w2_tm0);
-        const b2_1 = sf1.tensorBytes(w2_tm1);
-
         const cnt13 = w13_tm0.shape[1];
-        const slot13_elems = k16_h * n16_tp2 * raw_words_i16;
-        const slot2_elems = n16_tp2 * k16_h * raw_words_i16;
-
-        // Reorder w1 (dim0=0) and w3 (dim0=1) into [n16_loc, k16_h, words_pt] uint32
-        const tbuf1 = try allocator.alloc(u8, n16_loc * k16_h * tile_bytes);
-        defer allocator.free(tbuf1);
-        const tbuf3 = try allocator.alloc(u8, n16_loc * k16_h * tile_bytes);
-        defer allocator.free(tbuf3);
-
-        for (0..n16_loc) |nl| {
-            const g_n16 = istart_16 + nl;
-            const in_r1 = (g_n16 >= n16_tp2);
-            const r_n16 = if (in_r1) g_n16 - n16_tp2 else g_n16;
-            const src_b = if (in_r1) b13_1 else b13_0;
-            for (0..k16_h) |kt| {
-                const s0_idx = (0 * cnt13 + slot) * slot13_elems + (kt * n16_tp2 + r_n16) * raw_words_i16;
-                const s1_idx = (1 * cnt13 + slot) * slot13_elems + (kt * n16_tp2 + r_n16) * raw_words_i16;
-                const d_idx = (nl * k16_h + kt) * tile_bytes;
-                @memcpy(tbuf1[d_idx..][0..tile_bytes], src_b[s0_idx * 2 ..][0..tile_bytes]);
-                @memcpy(tbuf3[d_idx..][0..tile_bytes], src_b[s1_idx * 2 ..][0..tile_bytes]);
-            }
-        }
-        const t1_va = (try arena.allocUpload(device, tbuf1, 256)).va;
-        const t3_va = (try arena.allocUpload(device, tbuf3, 256)).va;
-
-        // Reorder w2 into [k16_h, n16_loc, words_pt] uint32
-        const tbuf2 = try allocator.alloc(u8, k16_h * n16_loc * tile_bytes);
-        defer allocator.free(tbuf2);
-        for (0..k16_h) |nt| {
-            for (0..n16_loc) |kl| {
-                const g_k16 = istart_16 + kl;
-                const in_r1 = (g_k16 >= n16_tp2);
-                const r_k16 = if (in_r1) g_k16 - n16_tp2 else g_k16;
-                const src_b = if (in_r1) b2_1 else b2_0;
-                const s2_idx = @as(usize, slot) * slot2_elems + (r_k16 * k16_h + nt) * raw_words_i16;
-                const d_idx = (nt * n16_loc + kl) * tile_bytes;
-                @memcpy(tbuf2[d_idx..][0..tile_bytes], src_b[s2_idx * 2 ..][0..tile_bytes]);
-            }
-        }
-        const t2_va = (try arena.allocUpload(device, tbuf2, 256)).va;
-
-        // Expand & encode scales: w13 is up-gate [0..local_tp2 = up(w3), local_tp2..2*local_tp2 = gate(w1)]!
-        // w1 (gate)
-        for (0..il) |rl| {
-            const gr = istart + rl;
-            const in_r1 = (gr >= local_tp2);
-            const rr = if (in_r1) gr - local_tp2 else gr;
-            const plane = if (in_r1) csf13_1 else csf13_0;
-            const csf_row = geid * 2 * local_tp2 + local_tp2 + rr;
-            try plane.expandRowSlice(csf_row, 0, h_k32, exps13_tmp[rl * h_k32 ..][0..h_k32]);
-        }
-        var enc1 = try encodeMatrixScales(allocator, exps13_tmp, il, h_k32, rate == RATE_K4);
-        defer enc1.deinit();
-
-        // w3 (up)
-        for (0..il) |rl| {
-            const gr = istart + rl;
-            const in_r1 = (gr >= local_tp2);
-            const rr = if (in_r1) gr - local_tp2 else gr;
-            const plane = if (in_r1) csf13_1 else csf13_0;
-            const csf_row = geid * 2 * local_tp2 + rr;
-            try plane.expandRowSlice(csf_row, 0, h_k32, exps13_tmp[rl * h_k32 ..][0..h_k32]);
-        }
-        var enc3 = try encodeMatrixScales(allocator, exps13_tmp, il, h_k32, rate == RATE_K4);
-        defer enc3.deinit();
-
-        // w2
-        const istart_k32 = istart / 32;
-        for (0..h) |row_h| {
-            const dst_row = exps2_tmp[row_h * il_k32 ..][0..il_k32];
-            const csf_row = geid * h + row_h;
-            if (istart_k32 < i_half_k32) {
-                const cnt0 = @min(il_k32, i_half_k32 - istart_k32);
-                try csf2_0.expandRowSlice(csf_row, istart_k32, cnt0, dst_row[0..cnt0]);
-                if (cnt0 < il_k32) {
-                    try csf2_1.expandRowSlice(csf_row, 0, il_k32 - cnt0, dst_row[cnt0..il_k32]);
-                }
-            } else {
-                try csf2_1.expandRowSlice(csf_row, istart_k32 - i_half_k32, il_k32, dst_row);
-            }
-        }
-        var enc2 = try encodeMatrixScales(allocator, exps2_tmp, h, il_k32, rate == RATE_K4);
-        defer enc2.deinit();
-
-        w1_descs[ei_loc] = try buildUploadedDesc(device, arena, t1_va, &enc1, @intCast(il), hidden_size, rate, bits, words_pt);
-        w3_descs[ei_loc] = try buildUploadedDesc(device, arena, t3_va, &enc3, @intCast(il), hidden_size, rate, bits, words_pt);
-        w2_descs[ei_loc] = try buildUploadedDesc(device, arena, t2_va, &enc2, hidden_size, @intCast(il), rate, bits, words_pt);
+        rate_slices[r_val] = .{
+            .valid = true,
+            .bits = bits,
+            .words_pt = words_pt,
+            .raw_words_i16 = raw_words_i16,
+            .tile_bytes = words_pt * 4,
+            .cnt13 = cnt13,
+            .slot13_elems = k16_h * n16_tp2 * raw_words_i16,
+            .slot2_elems = n16_tp2 * k16_h * raw_words_i16,
+            .b13_0 = sf0.tensorBytes(w13_tm0),
+            .b13_1 = sf1.tensorBytes(w13_tm1),
+            .b2_0 = sf0.tensorBytes(w2_tm0),
+            .b2_1 = sf1.tensorBytes(w2_tm1),
+        };
     }
+
+    const LoadSharedCtx = struct {
+        device: hal.DeviceHAL,
+        arena: *VramArena,
+        ne_loc: usize,
+        is_ep: bool,
+        tp_world: u32,
+        tp_rank: u32,
+        rates: []const u8,
+        slot_bytes: []const u8,
+        rate_slices: *const [4]RateSlices,
+        csf13_0: CsfPlaneView,
+        csf13_1: CsfPlaneView,
+        csf2_0: CsfPlaneView,
+        csf2_1: CsfPlaneView,
+        hidden_size: u32,
+        h: usize,
+        il: usize,
+        istart: usize,
+        local_tp2: usize,
+        n16_loc: usize,
+        k16_h: usize,
+        n16_tp2: usize,
+        istart_16: usize,
+        h_k32: usize,
+        il_k32: usize,
+        i_half_k32: usize,
+        w1_descs: []abi.Hix2Ds41TrellisDesc,
+        w3_descs: []abi.Hix2Ds41TrellisDesc,
+        w2_descs: []abi.Hix2Ds41TrellisDesc,
+        next_ei: std.atomic.Value(usize),
+        has_k4: std.atomic.Value(bool),
+        has_err: std.atomic.Value(bool),
+        mu: util.common.FutexMutex,
+        first_err: ?anyerror,
+
+        fn workerMain(ctx: *@This()) void {
+            var work_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer work_arena.deinit();
+
+            while (true) {
+                if (ctx.has_err.load(.acquire)) break;
+                const ei_loc = ctx.next_ei.fetchAdd(1, .monotonic);
+                if (ei_loc >= ctx.ne_loc) break;
+
+                _ = work_arena.reset(.retain_capacity);
+                const walloc = work_arena.allocator();
+                ctx.processOne(walloc, ei_loc) catch |err| {
+                    ctx.mu.lock();
+                    if (ctx.first_err == null) ctx.first_err = err;
+                    ctx.has_err.store(true, .release);
+                    ctx.mu.unlock();
+                    break;
+                };
+            }
+        }
+
+        fn processOne(ctx: *@This(), walloc: std.mem.Allocator, ei_loc: usize) !void {
+            const geid: usize = if (ctx.is_ep) ei_loc * ctx.tp_world + ctx.tp_rank else ei_loc;
+            const rate = ctx.rates[geid];
+            if (rate == RATE_K4) ctx.has_k4.store(true, .monotonic);
+            if (rate >= 4 or !ctx.rate_slices[rate].valid) {
+                const bits_chk = try rateBits(rate);
+                _ = bits_chk;
+                return error.MissingTensor;
+            }
+            const rs = ctx.rate_slices[rate];
+            const slot = std.mem.readInt(u16, ctx.slot_bytes[geid * 2 ..][0..2], .little);
+
+            const tbuf1 = try walloc.alloc(u8, ctx.n16_loc * ctx.k16_h * rs.tile_bytes);
+            const tbuf3 = try walloc.alloc(u8, ctx.n16_loc * ctx.k16_h * rs.tile_bytes);
+            for (0..ctx.n16_loc) |nl| {
+                const g_n16 = ctx.istart_16 + nl;
+                const in_r1 = (g_n16 >= ctx.n16_tp2);
+                const r_n16 = if (in_r1) g_n16 - ctx.n16_tp2 else g_n16;
+                const src_b = if (in_r1) rs.b13_1 else rs.b13_0;
+                for (0..ctx.k16_h) |kt| {
+                    const s0_idx = (0 * rs.cnt13 + slot) * rs.slot13_elems + (kt * ctx.n16_tp2 + r_n16) * rs.raw_words_i16;
+                    const s1_idx = (1 * rs.cnt13 + slot) * rs.slot13_elems + (kt * ctx.n16_tp2 + r_n16) * rs.raw_words_i16;
+                    const d_idx = (nl * ctx.k16_h + kt) * rs.tile_bytes;
+                    @memcpy(tbuf1[d_idx..][0..rs.tile_bytes], src_b[s0_idx * 2 ..][0..rs.tile_bytes]);
+                    @memcpy(tbuf3[d_idx..][0..rs.tile_bytes], src_b[s1_idx * 2 ..][0..rs.tile_bytes]);
+                }
+            }
+
+            const tbuf2 = try walloc.alloc(u8, ctx.k16_h * ctx.n16_loc * rs.tile_bytes);
+            for (0..ctx.k16_h) |nt| {
+                for (0..ctx.n16_loc) |kl| {
+                    const g_k16 = ctx.istart_16 + kl;
+                    const in_r1 = (g_k16 >= ctx.n16_tp2);
+                    const r_k16 = if (in_r1) g_k16 - ctx.n16_tp2 else g_k16;
+                    const src_b = if (in_r1) rs.b2_1 else rs.b2_0;
+                    const s2_idx = @as(usize, slot) * rs.slot2_elems + (r_k16 * ctx.k16_h + nt) * rs.raw_words_i16;
+                    const d_idx = (nt * ctx.n16_loc + kl) * rs.tile_bytes;
+                    @memcpy(tbuf2[d_idx..][0..rs.tile_bytes], src_b[s2_idx * 2 ..][0..rs.tile_bytes]);
+                }
+            }
+
+            const exps13_tmp = try walloc.alloc(u8, ctx.il * ctx.h_k32);
+            for (0..ctx.il) |rl| {
+                const gr = ctx.istart + rl;
+                const in_r1 = (gr >= ctx.local_tp2);
+                const rr = if (in_r1) gr - ctx.local_tp2 else gr;
+                const plane = if (in_r1) ctx.csf13_1 else ctx.csf13_0;
+                const csf_row = geid * 2 * ctx.local_tp2 + ctx.local_tp2 + rr;
+                try plane.expandRowSlice(csf_row, 0, ctx.h_k32, exps13_tmp[rl * ctx.h_k32 ..][0..ctx.h_k32]);
+            }
+            var enc1 = try encodeMatrixScales(walloc, exps13_tmp, ctx.il, ctx.h_k32, rate == RATE_K4);
+
+            for (0..ctx.il) |rl| {
+                const gr = ctx.istart + rl;
+                const in_r1 = (gr >= ctx.local_tp2);
+                const rr = if (in_r1) gr - ctx.local_tp2 else gr;
+                const plane = if (in_r1) ctx.csf13_1 else ctx.csf13_0;
+                const csf_row = geid * 2 * ctx.local_tp2 + rr;
+                try plane.expandRowSlice(csf_row, 0, ctx.h_k32, exps13_tmp[rl * ctx.h_k32 ..][0..ctx.h_k32]);
+            }
+            var enc3 = try encodeMatrixScales(walloc, exps13_tmp, ctx.il, ctx.h_k32, rate == RATE_K4);
+
+            const exps2_tmp = try walloc.alloc(u8, ctx.h * ctx.il_k32);
+            const istart_k32 = ctx.istart / 32;
+            for (0..ctx.h) |row_h| {
+                const dst_row = exps2_tmp[row_h * ctx.il_k32 ..][0..ctx.il_k32];
+                const csf_row = geid * ctx.h + row_h;
+                if (istart_k32 < ctx.i_half_k32) {
+                    const cnt0 = @min(ctx.il_k32, ctx.i_half_k32 - istart_k32);
+                    try ctx.csf2_0.expandRowSlice(csf_row, istart_k32, cnt0, dst_row[0..cnt0]);
+                    if (cnt0 < ctx.il_k32) {
+                        try ctx.csf2_1.expandRowSlice(csf_row, 0, ctx.il_k32 - cnt0, dst_row[cnt0..ctx.il_k32]);
+                    }
+                } else {
+                    try ctx.csf2_1.expandRowSlice(csf_row, istart_k32 - ctx.i_half_k32, ctx.il_k32, dst_row);
+                }
+            }
+            var enc2 = try encodeMatrixScales(walloc, exps2_tmp, ctx.h, ctx.il_k32, rate == RATE_K4);
+
+            ctx.mu.lock();
+            defer ctx.mu.unlock();
+            const t1_va = (try ctx.arena.allocUpload(ctx.device, tbuf1, 256)).va;
+            const t3_va = (try ctx.arena.allocUpload(ctx.device, tbuf3, 256)).va;
+            const t2_va = (try ctx.arena.allocUpload(ctx.device, tbuf2, 256)).va;
+            ctx.w1_descs[ei_loc] = try buildUploadedDesc(ctx.device, ctx.arena, t1_va, &enc1, @intCast(ctx.il), ctx.hidden_size, rate, rs.bits, rs.words_pt);
+            ctx.w3_descs[ei_loc] = try buildUploadedDesc(ctx.device, ctx.arena, t3_va, &enc3, @intCast(ctx.il), ctx.hidden_size, rate, rs.bits, rs.words_pt);
+            ctx.w2_descs[ei_loc] = try buildUploadedDesc(ctx.device, ctx.arena, t2_va, &enc2, ctx.hidden_size, @intCast(ctx.il), rate, rs.bits, rs.words_pt);
+        }
+    };
+
+    var ctx = LoadSharedCtx{
+        .device = device,
+        .arena = arena,
+        .ne_loc = ne_loc,
+        .is_ep = is_ep,
+        .tp_world = tp_world,
+        .tp_rank = tp_rank,
+        .rates = rates,
+        .slot_bytes = slot_bytes,
+        .rate_slices = &rate_slices,
+        .csf13_0 = csf13_0,
+        .csf13_1 = csf13_1,
+        .csf2_0 = csf2_0,
+        .csf2_1 = csf2_1,
+        .hidden_size = hidden_size,
+        .h = h,
+        .il = il,
+        .istart = istart,
+        .local_tp2 = local_tp2,
+        .n16_loc = n16_loc,
+        .k16_h = k16_h,
+        .n16_tp2 = n16_tp2,
+        .istart_16 = istart_16,
+        .h_k32 = h_k32,
+        .il_k32 = il_k32,
+        .i_half_k32 = i_half_k32,
+        .w1_descs = w1_descs,
+        .w3_descs = w3_descs,
+        .w2_descs = w2_descs,
+        .next_ei = std.atomic.Value(usize).init(0),
+        .has_k4 = std.atomic.Value(bool).init(false),
+        .has_err = std.atomic.Value(bool).init(false),
+        .mu = .{},
+        .first_err = null,
+    };
+
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers: usize = @min(ne_loc, @max(@as(usize, 1), @min(cpus, 16)));
+    if (n_workers <= 1) {
+        LoadSharedCtx.workerMain(&ctx);
+    } else {
+        const workers = try allocator.alloc(std.Thread, n_workers);
+        defer allocator.free(workers);
+        var spawned: usize = 0;
+        errdefer for (workers[0..spawned]) |w| w.join();
+        for (0..n_workers) |wi| {
+            workers[wi] = try std.Thread.spawn(.{}, LoadSharedCtx.workerMain, .{&ctx});
+            spawned += 1;
+        }
+        for (workers[0..spawned]) |w| w.join();
+    }
+    if (ctx.first_err) |err| return err;
+    const has_k4 = ctx.has_k4.load(.monotonic);
 
     const w1_dva = (try arena.allocUpload(device, std.mem.sliceAsBytes(w1_descs), 256)).va;
     const w3_dva = (try arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
@@ -722,6 +862,7 @@ pub fn loadLayerTrellisBank(
         .w2_rows = hidden_size,
         .w2_cols_local = moe_inter_local,
         .is_ep = is_ep,
+        .has_k4 = has_k4,
         .ep_rank = tp_rank,
         .ep_world = tp_world,
     };
@@ -801,6 +942,9 @@ test "trellismx buildTrellisMxLuts matches exact procedural-NPK across all 65536
         const nib: u4 = @truncate((luts.e2m1_u32[s >> 3] >> @intCast((s & 7) * 4)) & 0xF);
         try std.testing.expect((nib & 7) <= 7);
         try std.testing.expect(nib != 8); // no -0 nibble
+        const exp_mag = E2M1_X2_I8[nib & 7];
+        const exp_i8: i8 = if ((nib & 8) != 0) -exp_mag else exp_mag;
+        try std.testing.expectEqual(exp_i8, luts.e2m1_i8[s]);
         if (nib != 0) saw_nonzero_e2 += 1;
         const e8 = luts.e4m3_u8[s];
         try std.testing.expect(e8 != 0x80 and (e8 & 0x7F) != 0x7F); // no -0 and no NaN
