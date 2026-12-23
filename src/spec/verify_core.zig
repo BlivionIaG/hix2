@@ -617,9 +617,9 @@ test "verify_core greedy parity vs spec.zig oracle and causal tree masks" {
     const draft_toks = [_]u32{ 2, 4, 1 };
     const target_rows = [_]f32{
         -1.0, 0.0, 5.0, 1.0, 2.0, -3.0, // argmax 2 (accept)
-        0.0,  1.0, 2.0, 0.5, 9.0, -1.0, // argmax 4 (accept)
-        0.0,  2.0, 1.0, 8.0, 0.0, 0.0,  // argmax 3 != 1 (fix=3)
-        0.0,  0.0, 0.0, 0.0, 0.0, 7.0,
+        0.0, 1.0, 2.0, 0.5, 9.0, -1.0, // argmax 4 (accept)
+        0.0, 2.0, 1.0, 8.0, 0.0, 0.0, // argmax 3 != 1 (fix=3)
+        0.0, 0.0, 0.0, 0.0, 0.0, 7.0,
     };
     const oracle = spec.verifyGreedy(&draft_toks, &target_rows, V);
     const dec_raw = verifyGreedyCpu(&draft_toks, &target_rows, V, 3, null, 2, 4, true);

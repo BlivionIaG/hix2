@@ -381,16 +381,16 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",               "layer0",      "decode",            "contract",
-        "prefill",             "concurrency", "spec",              "vision",
-        "loader",              "hf",          "server",            "graphs",
-        "p2p",                 "tp",          "ebpf",              "vpage",
-        "kv-offload",          "moe-offload", "hi2v5",             "deepseek-mxfp",
-        "iq4",                 "fitq",        "real-inkling2",     "real-qwen4",
-        "qwen4",               "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
-        "qwen4-tp",            "lfm3",        "mistral5",          "mistral5-vision",
-        "glimmer",             "lean-attn",   "vektor1",           "deepseek-mxfp-moe", "deepseek41",
-        "deepseek-engram-mtp",
+        "smoke",      "layer0",              "decode",        "contract",
+        "prefill",    "concurrency",         "spec",          "vision",
+        "loader",     "hf",                  "server",        "graphs",
+        "p2p",        "tp",                  "ebpf",          "vpage",
+        "kv-offload", "moe-offload",         "hi2v5",         "deepseek-mxfp",
+        "iq4",        "fitq",                "real-inkling2", "real-qwen4",
+        "qwen4",      "qwen4-e2e",           "qwen4-vision",  "qwen4-megakernel",
+        "qwen4-tp",   "lfm3",                "mistral5",      "mistral5-vision",
+        "glimmer",    "lean-attn",           "vektor1",       "deepseek-mxfp-moe",
+        "deepseek41", "deepseek-engram-mtp",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;

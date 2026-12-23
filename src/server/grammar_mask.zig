@@ -353,14 +353,14 @@ const FrameKind = enum(u8) {
 };
 
 const FramePhase = enum(u8) {
-    obj_open,       // expecting '}' (if req met) or '"' key
-    obj_after_key,  // expecting ':'
-    obj_value,      // expecting value of matched property
-    obj_after_val,  // expecting ',' or '}' (if req met)
-    obj_need_key,   // after ',', expecting '"' key (no '}')
-    arr_open,       // expecting ']' or first item value
-    arr_after_val,  // expecting ',' or ']'
-    arr_need_val,   // after ',', expecting item value (no ']')
+    obj_open, // expecting '}' (if req met) or '"' key
+    obj_after_key, // expecting ':'
+    obj_value, // expecting value of matched property
+    obj_after_val, // expecting ',' or '}' (if req met)
+    obj_need_key, // after ',', expecting '"' key (no '}')
+    arr_open, // expecting ']' or first item value
+    arr_after_val, // expecting ',' or ']'
+    arr_need_val, // after ',', expecting item value (no ']')
 };
 
 const Frame = struct {
@@ -382,14 +382,14 @@ const ValueMode = enum(u8) {
 };
 
 const NumPhase = enum(u8) {
-    after_minus,     // expecting '0' or '1'..'9'
-    after_zero,      // expecting '.', 'e'/'E' (if !int_only), or terminator
-    int_digits,      // expecting '0'..'9', '.', 'e'/'E' (if !int_only), or terminator
+    after_minus, // expecting '0' or '1'..'9'
+    after_zero, // expecting '.', 'e'/'E' (if !int_only), or terminator
+    int_digits, // expecting '0'..'9', '.', 'e'/'E' (if !int_only), or terminator
     frac_need_digit, // after '.', expecting '0'..'9'
-    frac_digits,     // expecting '0'..'9', 'e'/'E', or terminator
+    frac_digits, // expecting '0'..'9', 'e'/'E', or terminator
     exp_sign_or_dig, // after 'e'/'E', expecting '+', '-', or '0'..'9'
-    exp_need_digit,  // after 'e+', 'e-', expecting '0'..'9'
-    exp_digits,      // expecting '0'..'9' or terminator
+    exp_need_digit, // after 'e+', 'e-', expecting '0'..'9'
+    exp_digits, // expecting '0'..'9' or terminator
 };
 
 const LitKind = enum(u8) {

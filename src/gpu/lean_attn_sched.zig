@@ -935,8 +935,8 @@ test "associative online-softmax merge parity vs FP64 reference including extrem
 
     // 1. Extreme logit range (+1000 vs -1000) and interleaved -inf masks across 3 uneven splits.
     const scores = [_]f64{
-        inf_neg, -1000.0, 999.5, -500.0,
-        1000.0,  inf_neg, 998.0, 1000.25,
+        inf_neg, -1000.0, 999.5,   -500.0,
+        1000.0,  inf_neg, 998.0,   1000.25,
         -1000.0, 999.0,   inf_neg, inf_neg,
     };
     var vals: [scores.len * dim]f64 = undefined;

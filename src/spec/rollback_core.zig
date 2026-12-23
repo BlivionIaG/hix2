@@ -53,7 +53,7 @@ pub const RollbackPlan = struct {
             .bank_base_va = bank_base_va,
             .bank_stride = bank_stride,
             .nbytes = nbytes,
-            .kind = @intFromEnum(kind),
+            .kind = @backingInt(kind),
             .flags = if (allow_same_va) abi.HIX2_SPEC_RB_ENTRY_ALLOW_SAME else 0,
         };
         self.len += 1;
@@ -123,7 +123,7 @@ pub const RollbackPlan = struct {
             .num_entries = @intCast(self.len),
             .num_banks = num_banks,
             .fallback_bank = fallback_bank,
-            .mode = @intFromEnum(mode),
+            .mode = @backingInt(mode),
             .active_mask = active_mask,
             .pad = 0,
         };
