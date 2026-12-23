@@ -749,7 +749,7 @@ struct Hix2Ds41SparseMlaMqaI8Args {
 
 /* DeepSeek-V4.1 TrellisMX-2.35bpw-FLARE (procedural-NPK + CSF + coupled boundaries + dense INT8 blk64) */
 #define HIX2_TRELLIS_RATE_K2  0u
-#define HIX2_TRELLIS_RATE_P25 1u
+/* Rate 1 (P25) is omitted: DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE uses pure {k2, k3, k4}. */
 #define HIX2_TRELLIS_RATE_K3  2u
 #define HIX2_TRELLIS_RATE_K4  3u
 

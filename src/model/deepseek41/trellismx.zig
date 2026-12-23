@@ -12,7 +12,7 @@ const mxfp = @import("../../quant/mxfp.zig");
 const VramArena = arena_mod.VramArena;
 
 pub const RATE_K2: u8 = 0;
-pub const RATE_P25: u8 = 1;
+// Rate 1 (P25) is omitted: DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE uses pure {k2, k3, k4}.
 pub const RATE_K3: u8 = 2;
 pub const RATE_K4: u8 = 3;
 
@@ -897,4 +897,15 @@ test "trellismx convertMxfp8ToInt8Blk64 preserves MXFP8 dot product precision" {
     const rel_l2 = @sqrt(err_sq / ref_sq);
     try std.testing.expect(rel_l2 < 0.025);
     try std.testing.expect(@abs(ref_dot - got_dot) / @max(@abs(ref_dot), 1e-6) < 0.025);
+}
+
+test "trellismx rateBits and rateTrellisSuffix support pure k2/k3/k4 and reject unsupported p25" {
+    try std.testing.expectEqual(@as(u32, 2), try rateBits(RATE_K2));
+    try std.testing.expectEqual(@as(u32, 3), try rateBits(RATE_K3));
+    try std.testing.expectEqual(@as(u32, 4), try rateBits(RATE_K4));
+    try std.testing.expectEqualStrings("k2", try rateTrellisSuffix(RATE_K2));
+    try std.testing.expectEqualStrings("k3", try rateTrellisSuffix(RATE_K3));
+    try std.testing.expectEqualStrings("k4", try rateTrellisSuffix(RATE_K4));
+    try std.testing.expectError(error.UnsupportedTrellisRate, rateBits(1));
+    try std.testing.expectError(error.UnsupportedTrellisRate, rateTrellisSuffix(1));
 }
