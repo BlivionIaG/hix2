@@ -125,6 +125,9 @@ union MegaSmem {
         uint32_t pair_idx[MaxM * 16u];
         int32_t eid[MaxM * 16u];
         uint32_t count;
+        // Offsets >= 1028B do not overlap smem.lm (164B) or pair_idx/eid/count; total << 16 KiB topk.hist.
+        float v6_saved_g[2][kThreads];
+        uint32_t v6_saved_bi[2][kThreads];
     } rt_pairs;
     struct {
         float s_val[kWaves];
@@ -682,13 +685,16 @@ __device__ __forceinline__ void phase_rmsnorm_fwht_i8_row(
         if (do_pre_mix) {
             if (has_prev && pm_g != nullptr) {
                 xv[0] = xv[1] = xv[2] = xv[3] = 0.0f;
-                for (uint32_t s = 0u; s < hc_count && s < 4u; ++s) {
-                    const float4 r = *reinterpret_cast<G_CPTR(float4)>(x32 + static_cast<uint64_t>(s) * dim + col0);
-                    const float g = pm_g[s];
-                    xv[0] = fmaf(g, r.x, xv[0]);
-                    xv[1] = fmaf(g, r.y, xv[1]);
-                    xv[2] = fmaf(g, r.z, xv[2]);
-                    xv[3] = fmaf(g, r.w, xv[3]);
+                #pragma unroll
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    if (s < hc_count) {
+                        const float4 r = *reinterpret_cast<G_CPTR(float4)>(x32 + static_cast<uint64_t>(s) * dim + col0);
+                        const float g = pm_g[s];
+                        xv[0] = fmaf(g, r.x, xv[0]);
+                        xv[1] = fmaf(g, r.y, xv[1]);
+                        xv[2] = fmaf(g, r.z, xv[2]);
+                        xv[3] = fmaf(g, r.w, xv[3]);
+                    }
                 }
             } else {
                 const float4 r0 = *reinterpret_cast<G_CPTR(float4)>(x32 + col0);
@@ -1199,12 +1205,12 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
 
     for (uint32_t m0 = 0u; m0 < m_batch_eval; m0 += kEvalTileM) {
         const uint32_t m_tile_cap = (m_batch_eval - m0 < kEvalTileM) ? (m_batch_eval - m0) : kEvalTileM;
-        float lm_or_g[kEvalTileM]; // lm_bv on kSiteLmHead, saved_v0 (gate) on kSiteSharedW13/kSiteMoeW13
-        uint32_t lm_bi[kEvalTileM];
-        #pragma unroll
-        for (uint32_t m = 0u; m < kEvalTileM; ++m) {
-            lm_or_g[m] = is_lm_top1 ? -__builtin_huge_valf() : 0.0f;
-            lm_bi[m] = kSkipEid;
+        if (is_lm_top1) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < kEvalTileM; ++m) {
+                smem.rt_pairs.v6_saved_g[m][tid_l] = -__builtin_huge_valf();
+                smem.rt_pairs.v6_saved_bi[m][tid_l] = kSkipEid;
+            }
         }
 
         for (uint32_t it = 0u; it < n_iters; ++it) {
@@ -1466,36 +1472,35 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     for (uint32_t m = 0u; m < kEvalTileM; ++m) {
                         if (m < m_tile_cap) {
                             const float mv = vals[m];
-                            const uint32_t w0 = hix2_pack_h2_bits(__shfl(mv, 0, 32), __shfl(mv, 2, 32));
-                            const uint32_t w1 = hix2_pack_h2_bits(__shfl(mv, 4, 32), __shfl(mv, 6, 32));
-                            const uint32_t w2 = hix2_pack_h2_bits(__shfl(mv, 8, 32), __shfl(mv, 10, 32));
-                            const uint32_t w3 = hix2_pack_h2_bits(__shfl(mv, 12, 32), __shfl(mv, 14, 32));
-                            const uint32_t w4 = hix2_pack_h2_bits(__shfl(mv, 16, 32), __shfl(mv, 18, 32));
-                            const uint32_t w5 = hix2_pack_h2_bits(__shfl(mv, 20, 32), __shfl(mv, 22, 32));
-                            const uint32_t w6 = hix2_pack_h2_bits(__shfl(mv, 24, 32), __shfl(mv, 26, 32));
-                            const uint32_t w7 = hix2_pack_h2_bits(__shfl(mv, 28, 32), __shfl(mv, 30, 32));
-                            if (vec_ok && lane_e == 0u) {
-                                const uint4 pk0 = make_uint4(w0, w1, w2, w3);
-                                const uint4 pk1 = make_uint4(w4, w5, w6, w7);
-                                const uint64_t idx4 = static_cast<uint64_t>(m0 + m) * h_u4 + (out_r0 >> 3);
-                                reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[idx4 + 0u] = pk0;
-                                reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[idx4 + 1u] = pk1;
-                                if constexpr (IsTp) {
-                                    if (lp.p2p_ar1_active != 0u && st_e->p2p_state_va != 0ull) {
-                                        G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st_e->p2p_state_va);
-                                        const uint32_t rank = ps->rank;
-                                        const uint32_t world = ps->world;
-                                        const uint64_t max_u4 = ps->max_bytes >> 4;
-                                        const uint64_t dst_off4 = (static_cast<uint64_t>(lp.p2p_seq_ar1 & 1u) * world + rank) * max_u4;
-                                        for (uint32_t k = 1u; k < world; ++k) {
-                                            const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
-                                            G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
-                                            store_nt_u4(&peer4[idx4 + 0u], pk0);
-                                            store_nt_u4(&peer4[idx4 + 1u], pk1);
+                            if (vec_ok) {
+                                #pragma unroll
+                                for (uint32_t h8 = 0u; h8 < 2u; ++h8) {
+                                    const uint32_t base_l = h8 * 16u;
+                                    const uint32_t w0 = hix2_pack_h2_bits(__shfl(mv, static_cast<int>(base_l + 0u), 32), __shfl(mv, static_cast<int>(base_l + 2u), 32));
+                                    const uint32_t w1 = hix2_pack_h2_bits(__shfl(mv, static_cast<int>(base_l + 4u), 32), __shfl(mv, static_cast<int>(base_l + 6u), 32));
+                                    const uint32_t w2 = hix2_pack_h2_bits(__shfl(mv, static_cast<int>(base_l + 8u), 32), __shfl(mv, static_cast<int>(base_l + 10u), 32));
+                                    const uint32_t w3 = hix2_pack_h2_bits(__shfl(mv, static_cast<int>(base_l + 12u), 32), __shfl(mv, static_cast<int>(base_l + 14u), 32));
+                                    if (lane_e == 0u) {
+                                        const uint4 pk = make_uint4(w0, w1, w2, w3);
+                                        const uint64_t idx4 = static_cast<uint64_t>(m0 + m) * h_u4 + (out_r0 >> 3) + h8;
+                                        reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[idx4] = pk;
+                                        if constexpr (IsTp) {
+                                            if (lp.p2p_ar1_active != 0u && st_e->p2p_state_va != 0ull) {
+                                                G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st_e->p2p_state_va);
+                                                const uint32_t rank = ps->rank;
+                                                const uint32_t world = ps->world;
+                                                const uint64_t max_u4 = ps->max_bytes >> 4;
+                                                const uint64_t dst_off4 = (static_cast<uint64_t>(lp.p2p_seq_ar1 & 1u) * world + rank) * max_u4;
+                                                for (uint32_t k = 1u; k < world; ++k) {
+                                                    const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                                                    G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                                                    store_nt_u4(&peer4[idx4], pk);
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            } else if (!vec_ok && row_ok && row_e < h_e) {
+                            } else if (row_ok && row_e < h_e) {
                                 const uint16_t hv = hix2_f2h_bits(mv);
                                 const uint64_t idx1 = static_cast<uint64_t>(m0 + m) * h_e + row_e;
                                 reinterpret_cast<G_PTR(uint16_t)>(st_e->delta_va)[idx1] = hv;
@@ -1519,14 +1524,14 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 } else if (site_e == kSiteSharedW13 || site_e == kSiteMoeW13) {
                     if (sub == 0u) {
                         #pragma unroll
-                        for (uint32_t m = 0u; m < kEvalTileM; ++m) lm_or_g[m] = vals[m];
+                        for (uint32_t m = 0u; m < kEvalTileM; ++m) smem.rt_pairs.v6_saved_g[m][tid_l] = vals[m];
                     } else if (row_ok) {
                         const float lim = st_e->swiglu_limit;
                         const uint64_t ova = (site_e == kSiteSharedW13) ? st_e->up_buf_va : st_e->gate_buf_va;
                         #pragma unroll
                         for (uint32_t m = 0u; m < kEvalTileM; ++m) {
                             if (m < m_eval) {
-                                float g = hix2_round_f16_f(lm_or_g[m]);
+                                float g = hix2_round_f16_f(smem.rt_pairs.v6_saved_g[m][tid_l]);
                                 float u = hix2_round_f16_f(vals[m]);
                                 if (lim > 0.0f) {
                                     g = fminf(g, lim);
@@ -1565,9 +1570,11 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                             if (lp.need_full_logits != 0u) {
                                 reinterpret_cast<G_PTR(float)>(st_e->logits_va)[static_cast<uint64_t>(m0 + m) * v_loc_e + row_e] = val;
                             }
-                            if (val > lm_or_g[m] || (val == lm_or_g[m] && g_vid < lm_bi[m])) {
-                                lm_or_g[m] = val;
-                                lm_bi[m] = g_vid;
+                            const float prev_bv = smem.rt_pairs.v6_saved_g[m][tid_l];
+                            const uint32_t prev_bi = smem.rt_pairs.v6_saved_bi[m][tid_l];
+                            if (val > prev_bv || (val == prev_bv && g_vid < prev_bi)) {
+                                smem.rt_pairs.v6_saved_g[m][tid_l] = val;
+                                smem.rt_pairs.v6_saved_bi[m][tid_l] = g_vid;
                             }
                         }
                     }
@@ -1582,8 +1589,8 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             #pragma unroll
             for (uint32_t oi = 0u; oi < kEvalTileM; ++oi) {
                 if (oi < m_tile_cap) {
-                    const float lane_bv = ((lane_l & 1u) == 0u) ? lm_or_g[oi] : -__builtin_huge_valf();
-                    const uint32_t lane_bi = ((lane_l & 1u) == 0u) ? lm_bi[oi] : kSkipEid;
+                    const float lane_bv = ((lane_l & 1u) == 0u) ? smem.rt_pairs.v6_saved_g[oi][tid_l] : -__builtin_huge_valf();
+                    const uint32_t lane_bi = ((lane_l & 1u) == 0u) ? smem.rt_pairs.v6_saved_bi[oi][tid_l] : kSkipEid;
                     hix2_block_argmax_256(lane_bv, lane_bi, tid_l, smem.lm.s_val, smem.lm.s_idx);
                     if (tid_l == 0u) {
                         reinterpret_cast<G_PTR(float)>(st_lm->argmax_val_va)[static_cast<uint64_t>(m0 + oi) * mc_lm + cta_lm] = smem.lm.s_val[0];
