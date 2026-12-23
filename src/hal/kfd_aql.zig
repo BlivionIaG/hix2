@@ -958,6 +958,10 @@ const LoadedModule = struct {
 const FutexMutex = struct {
     state: std.atomic.Value(u32) = .init(0),
 
+    fn tryLock(self: *FutexMutex) bool {
+        return self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
+    }
+
     fn lock(self: *FutexMutex) void {
         if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
         while (true) {
@@ -1047,9 +1051,10 @@ pub const KfdAql = struct {
         return self.setQueueCuMask(q_handle, mask.slice());
     }
 
-    /// Concurrently submits D2H on SDMA0 (`.bulk`) and H2D on SDMA1 (`.prefetch`)
-    /// using unlock-after-kick ordering so locks are never nested (zero AB-BA deadlock,
-    /// safe even when SDMA1 falls back to SDMA0).
+    /// Concurrently submits D2H on SDMA0 (`.bulk`) and H2D on SDMA1 (`.prefetch`).
+    /// Phase 1 tries BOTH lanes non-blockingly (`tryLock` + `trySubmitList`) so a
+    /// full or busy SDMA0 ring never stalls kicking SDMA1; Phase 2 performs blocking
+    /// submission only for lanes that returned `WouldBlock`. Never holds nested locks.
     pub fn submitSdmaDuplexPair(
         self: *KfdAql,
         dev: u32,
@@ -1068,29 +1073,51 @@ pub const KfdAql = struct {
         var out: DuplexPairOutcome = .{
             .full_duplex = (d2h_slot != null and h2d_slot != null and d2h_slot.? != h2d_slot.?),
         };
+        var d2h_deferred = false;
+        var h2d_deferred = false;
+
+        // Phase 1: non-blocking kick of both lanes before any ring wait.
         if (d2h) |req| {
-            if (submitSdmaCopyList(
-                self,
-                dev,
-                req.segs,
-                req.wait_sigs,
-                req.done_sig,
-                .{ .lane = .bulk, .yield_on_gate = req.yield_on_gate },
-            )) {
+            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .bulk,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.d2h_submitted = true;
+            } else |err| switch (err) {
+                error.WouldBlock => d2h_deferred = true,
+                else => out.d2h_err = err,
+            }
+        }
+        if (h2d) |req| {
+            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .prefetch,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
+                out.h2d_submitted = true;
+            } else |err| switch (err) {
+                error.WouldBlock => h2d_deferred = true,
+                else => out.h2d_err = err,
+            }
+        }
+
+        // Phase 2: retry only deferred lanes with blocking ring wait.
+        if (d2h_deferred) {
+            const req = d2h.?;
+            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .bulk,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
                 out.d2h_submitted = true;
             } else |err| {
                 out.d2h_err = err;
             }
         }
-        if (h2d) |req| {
-            if (submitSdmaCopyList(
-                self,
-                dev,
-                req.segs,
-                req.wait_sigs,
-                req.done_sig,
-                .{ .lane = .prefetch, .yield_on_gate = req.yield_on_gate },
-            )) {
+        if (h2d_deferred) {
+            const req = h2d.?;
+            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
+                .lane = .prefetch,
+                .yield_on_gate = req.yield_on_gate,
+            })) {
                 out.h2d_submitted = true;
             } else |err| {
                 out.h2d_err = err;
@@ -3302,6 +3329,64 @@ pub const KfdAql = struct {
     fn sdmaSupported(ctx: *anyopaque, dev: u32, lane: hal.SdmaLane) bool {
         const self = fromCtx(ctx);
         return self.ensureSdmaSlot(dev, lane) != null;
+    }
+
+    fn submitSdmaCopyListNonBlocking(
+        self: *KfdAql,
+        dev: u32,
+        segs: []const hal.SdmaCopySeg,
+        wait_sigs: []const hal.Signal,
+        done_sig: ?*hal.Signal,
+        opts: hal.SdmaCopyOpts,
+    ) (hal.Error || error{WouldBlock})!void {
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        const slot = self.ensureSdmaSlot(dev, opts.lane) orelse return error.Unsupported;
+        const sq = &(slot.q.?);
+
+        if (!sq.mu.tryLock()) return error.WouldBlock;
+        defer sq.mu.unlock();
+        if (sq.poisoned) return error.Timeout;
+
+        var stack_wait_vas: [16]u64 = undefined;
+        const heap_wait_vas: ?[]u64 = if (wait_sigs.len > stack_wait_vas.len)
+            (self.allocator.alloc(u64, wait_sigs.len) catch return error.OutOfMemory)
+        else
+            null;
+        defer if (heap_wait_vas) |hv| self.allocator.free(hv);
+        const wait_vas = if (heap_wait_vas) |hv| hv else stack_wait_vas[0..wait_sigs.len];
+        for (wait_sigs, 0..) |ws, i| {
+            wait_vas[i] = ws.valueVa();
+        }
+
+        const d = &self.devs[dev];
+        const gate_va: u64 = if (opts.yield_on_gate and (self.num_devs > 1 or d.link_gate_ever_held.load(.acquire)))
+            (if (d.link_gate_sig) |gs| gs.valueVa() else 0)
+        else
+            0;
+        const done_va: u64 = if (done_sig) |sig| sig.valueVa() else 0;
+        const list_opts: sdma.SubmitListOpts = .{
+            .gate_value_va = gate_va,
+            .yield_on_gate = (gate_va != 0),
+        };
+        if (!sq.ring.canFitListNonBlocking(segs, wait_vas, done_va, list_opts)) {
+            return error.WouldBlock;
+        }
+        if (done_sig) |sig| {
+            const hp = sig.host_ptr orelse return error.InvalidGpu;
+            @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+        }
+        errdefer if (done_sig) |sig| {
+            if (sig.host_ptr) |hp| {
+                @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 0, .release);
+            }
+        };
+        if (segs.len > 0) _ = self.host_write_gen.fetchAdd(1, .release);
+        sq.ring.trySubmitList(segs, wait_vas, done_va, list_opts) catch |err| {
+            if (err == error.Timeout or err == error.HipError) {
+                if (!self.poisonAndStopSdmaQueue(slot, sq)) return error.HipError;
+            }
+            return err;
+        };
     }
 
     fn submitSdmaCopyList(

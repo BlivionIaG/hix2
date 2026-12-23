@@ -326,6 +326,74 @@ pub const RingState = struct {
         self.kicked_bytes = self.w_bytes;
     }
 
+    /// Returns true if `submitList` with these parameters fits in the ring immediately
+    /// without kicking mid-batch or blocking on `rptr`/`fin_ptr`.
+    pub fn canFitListNonBlocking(
+        self: *RingState,
+        segs: []const hal.SdmaCopySeg,
+        wait_sig_vas: []const u64,
+        done_sig_va: u64,
+        opts: SubmitListOpts,
+    ) bool {
+        const cap: u64 = self.ring_dwords.len;
+        const rb = self.ringBytes();
+        self.seen_bytes = self.readBytes();
+        var sim_w = self.w_bytes;
+
+        const simPut = struct {
+            fn f(cur_w: *u64, seen: u64, cap_dw: u64, ring_b: u64, dw_len: usize) bool {
+                if (dw_len > cap_dw) return false;
+                const at: u64 = (cur_w.* / 4) & (cap_dw - 1);
+                const pad: u64 = if (at + dw_len > cap_dw) cap_dw - at else 0;
+                const need: u64 = (pad + dw_len) * 4;
+                if (cur_w.* + need - seen > ring_b) return false;
+                cur_w.* += need;
+                return true;
+            }
+        }.f;
+
+        for (wait_sig_vas) |wva| {
+            if (wva != 0 and !simPut(&sim_w, self.seen_bytes, cap, rb, 6)) return false;
+        }
+        const yield = opts.yield_on_gate and opts.gate_value_va != 0;
+        const raw_piece = if (yield) opts.yield_bytes else opts.max_copy_bytes;
+        const piece: u64 = @min(@max(raw_piece, 1), MAX_COPY_BYTES);
+        var since: u64 = piece;
+        for (segs) |seg| {
+            if (seg.nbytes == 0) continue;
+            var off: u64 = 0;
+            while (off < seg.nbytes) {
+                if (yield and since >= piece) {
+                    if (!simPut(&sim_w, self.seen_bytes, cap, rb, 6)) return false;
+                    since = 0;
+                }
+                const budget = if (yield) piece - since else piece;
+                const len = @min(budget, seg.nbytes - off);
+                if (!simPut(&sim_w, self.seen_bytes, cap, rb, 7)) return false;
+                off += len;
+                since += len;
+            }
+        }
+        if (done_sig_va != 0 and !simPut(&sim_w, self.seen_bytes, cap, rb, 4)) return false;
+        if (self.fin_va != 0 and !simPut(&sim_w, self.seen_bytes, cap, rb, 4)) return false;
+        return true;
+    }
+
+    /// Non-blocking variant of `submitList`: returns `error.WouldBlock` immediately
+    /// without mutating ring state if the entire command list cannot fit right now.
+    pub fn trySubmitList(
+        self: *RingState,
+        segs: []const hal.SdmaCopySeg,
+        wait_sig_vas: []const u64,
+        done_sig_va: u64,
+        opts: SubmitListOpts,
+    ) (hal.Error || error{WouldBlock})!void {
+        if (!self.canFitListNonBlocking(segs, wait_sig_vas, done_sig_va, opts)) {
+            return error.WouldBlock;
+        }
+        return self.submitList(segs, wait_sig_vas, done_sig_va, opts, .{});
+    }
+
     /// Submits a complete SDMA command list: optional dependency signal polls,
     /// linear copy segments chunked at `1 MiB` (when link-gate yielding is enabled)
     /// with `POLL_REGMEM` link-gate checks, completion signal fence, list-number
@@ -617,26 +685,55 @@ pub const FullDuplexPair = struct {
         return ticket;
     }
 
-    /// Concurrently kicks D2H (SDMA0) and H2D (SDMA1) without stalling between them.
+    fn tryCommitDir(
+        self: *FullDuplexPair,
+        dir: DuplexDirection,
+        req: DuplexCopyReq,
+    ) (DuplexError || error{WouldBlock})!u64 {
+        const idx = dir.index();
+        const ring = self.rings[idx];
+        if (!ring.canFitListNonBlocking(req.segs, req.wait_sig_vas, req.done_sig_va, req.opts)) {
+            return error.WouldBlock;
+        }
+        return self.commitDir(dir, req, .{});
+    }
+
+    /// Concurrently kicks D2H (SDMA0) and H2D (SDMA1) non-blockingly so a full/backpressured
+    /// ring on SDMA0 never stalls kicking SDMA1.
     pub fn submitPair(
         self: *FullDuplexPair,
         d2h_req: ?DuplexCopyReq,
         h2d_req: ?DuplexCopyReq,
         hooks: WaitHooks,
     ) DuplexPairResult {
+        _ = hooks;
         var res: DuplexPairResult = .{};
         if (d2h_req) |req| {
-            if (self.trySubmitDir(.d2h, req, hooks)) |t| {
-                res.d2h_ticket = t;
-            } else |err| {
-                res.d2h_err = err;
+            if (req.done_sig_ptr != null and req.done_sig_va == 0) {
+                res.d2h_err = error.SignalMissing;
+            } else {
+                _ = self.lanes[0].reclaim(self.rings[0]);
+                if (self.lanes[0].in_flight >= self.max_inflight) {
+                    res.d2h_err = error.BackpressureFull;
+                } else if (self.tryCommitDir(.d2h, req)) |t| {
+                    res.d2h_ticket = t;
+                } else |err| {
+                    res.d2h_err = if (err == error.WouldBlock) error.BackpressureFull else @errorCast(err);
+                }
             }
         }
         if (h2d_req) |req| {
-            if (self.trySubmitDir(.h2d, req, hooks)) |t| {
-                res.h2d_ticket = t;
-            } else |err| {
-                res.h2d_err = err;
+            if (req.done_sig_ptr != null and req.done_sig_va == 0) {
+                res.h2d_err = error.SignalMissing;
+            } else {
+                _ = self.lanes[1].reclaim(self.rings[1]);
+                if (self.lanes[1].in_flight >= self.max_inflight) {
+                    res.h2d_err = error.BackpressureFull;
+                } else if (self.tryCommitDir(.h2d, req)) |t| {
+                    res.h2d_ticket = t;
+                } else |err| {
+                    res.h2d_err = if (err == error.WouldBlock) error.BackpressureFull else @errorCast(err);
+                }
             }
         }
         return res;
@@ -1178,4 +1275,50 @@ test "FullDuplexPair waitForBackpressure wakes cleanly when oldest slot complete
     try std.testing.expectEqual(@as(u64, 2), t2);
     try std.testing.expectEqual(@as(u64, 1), pair.retiredTicket(.d2h));
     try std.testing.expectEqual(@as(usize, 1), pair.inFlight(.d2h));
+}
+
+test "submitPair kicks SDMA1 immediately even when SDMA0 ring is completely full" {
+    var d2h_buf: [16]u32 = @splat(0); // 64 bytes — fills in 1 copy + done + fin (15 dwords)
+    var h2d_buf: [64]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var d2h_fin: u32 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var h2d_fin: u32 = 0;
+
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, &d2h_fin, 0x9000);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, &h2d_fin, 0xA000);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_s1: i64 = 0;
+    var d2h_s2: i64 = 0;
+    var h2d_s1: i64 = 0;
+
+    // Fill SDMA0 ring completely without advancing rptr/fin.
+    const t1 = try pair.trySubmitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x5008, .done_sig_ptr = &d2h_s1 }, .{});
+    try std.testing.expectEqual(@as(u64, 1), t1);
+    const saved_d2h_w = d2h_ring.w_bytes;
+    const saved_d2h_db = d2h_db;
+    try std.testing.expect(!d2h_ring.canFitListNonBlocking(&seg, &.{}, 0x5048, .{}));
+
+    // submitPair sees SDMA0 ring full -> returns BackpressureFull without blocking AND
+    // immediately kicks SDMA1 (ticket 1, doorbell advanced, signal armed)!
+    const res = pair.submitPair(
+        .{ .segs = &seg, .done_sig_va = 0x5048, .done_sig_ptr = &d2h_s2 },
+        .{ .segs = &seg, .done_sig_va = 0x6008, .done_sig_ptr = &h2d_s1 },
+        .{},
+    );
+    try std.testing.expect(res.d2h_ticket == null);
+    try std.testing.expectEqual(@as(?DuplexError, error.BackpressureFull), res.d2h_err);
+    try std.testing.expectEqual(saved_d2h_w, d2h_ring.w_bytes);
+    try std.testing.expectEqual(saved_d2h_db, d2h_db);
+    try std.testing.expectEqual(@as(i64, 0), d2h_s2);
+    try std.testing.expectEqual(@as(?u64, 1), res.h2d_ticket);
+    try std.testing.expect(res.h2d_err == null);
+    try std.testing.expect(h2d_db > 0);
+    try std.testing.expectEqual(@as(i64, 1), h2d_s1);
 }
