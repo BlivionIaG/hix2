@@ -3197,7 +3197,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     else
         0;
     const has_vcn_jpeg = if (c.backend_kind == .kfd_aql and c.topo.num_gpus > 0 and c.topo.gpus[0].drm_render_minor != 0)
-        vcn.probeRenderMinor(c.allocator, c.topo.gpus[0].drm_render_minor).hasHardwareJpeg()
+        vcn.VcnContext.probeRenderMinor(c.allocator, c.topo.gpus[0].drm_render_minor).hasHardwareJpeg()
     else
         false;
     var ecfg = mistral5_engine.EngineConfig{
