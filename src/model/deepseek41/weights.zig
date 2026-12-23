@@ -155,6 +155,7 @@ pub const LayerWeights = struct {
     w2_descs_va: u64,
     moe_has_blk_scales: bool = false,
     moe_has_cb3: bool = false,
+    moe_all_soa_shfl: bool = false,
     shared_w13_has_cb3: bool = false,
     moe_is_mxfp: bool = false,
     moe_is_mxfp4: bool = true,
@@ -1336,6 +1337,7 @@ pub fn loadFromDirWithOptions(
         var w2_descs_va: u64 = 0;
         var layer_moe_has_blk_scales = false;
         var layer_moe_has_cb3 = false;
+        var layer_moe_all_soa_shfl = (!is_mxfp_ckpt and is_moe_resident and ne > 0);
         var experts_w1_q_va: u64 = 0;
         var experts_w1_sc_va: u64 = 0;
         var experts_w3_q_va: u64 = 0;
@@ -1365,6 +1367,23 @@ pub fn loadFromDirWithOptions(
                 w2_descs[ei] = w2;
                 if (w1.blk_k != 0 or w3.blk_k != 0 or w2.blk_k != 0) layer_moe_has_blk_scales = true;
                 if (((w1.flags | w3.flags | w2.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) layer_moe_has_cb3 = true;
+                if (layer_moe_all_soa_shfl) {
+                    const ShflCheck = struct {
+                        fn ok(d: abi.Hix2Hi2V6Desc) bool {
+                            if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
+                                (d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
+                                d.blk_k != 0 or d.n_words > 32 or
+                                ((d.k_cols >> 4) & 7) != 0 or (d.codes_va & 15) != 0) return false;
+                            return switch (d.uniform_cid) {
+                                1, 2, 5, 6, 17, 33, 38 => true,
+                                else => false,
+                            };
+                        }
+                    };
+                    if (!ShflCheck.ok(w1) or !ShflCheck.ok(w3) or !ShflCheck.ok(w2)) {
+                        layer_moe_all_soa_shfl = false;
+                    }
+                }
             }
             w1_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w1_descs), 256)).va;
             w3_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
@@ -1493,6 +1512,7 @@ pub fn loadFromDirWithOptions(
             .w2_descs_va = w2_descs_va,
             .moe_has_blk_scales = layer_moe_has_blk_scales,
             .moe_has_cb3 = layer_moe_has_cb3,
+            .moe_all_soa_shfl = layer_moe_all_soa_shfl,
             .shared_w13_has_cb3 = shared_w13_has_cb3,
             .moe_is_mxfp = is_mxfp_ckpt,
             .moe_is_mxfp4 = moe_is_mxfp4,
