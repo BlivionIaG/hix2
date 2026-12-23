@@ -925,7 +925,7 @@ pub fn runCli(
                 );
             }
         }
-        try out.print("kir sim-mega: ran {d} phases (Hix2MegaTapeOp={d}B)\n", .{ trace.items.len, @sizeOf(Hix2MegaTapeOp) });
+        try out.print("kir sim-mega: ran {d} steps (Hix2MegaTapeOp={d}B)\n", .{ trace.items.len, @sizeOf(Hix2MegaTapeOp) });
     }
     return 0;
 }
