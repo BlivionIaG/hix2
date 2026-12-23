@@ -192,6 +192,32 @@ pub const CompiledSchema = struct {
         return try arena.dupe(u8, s);
     }
 
+    fn isMetaKeyword(k: []const u8) bool {
+        return std.mem.eql(u8, k, "$schema") or
+            std.mem.eql(u8, k, "$id") or
+            std.mem.eql(u8, k, "title") or
+            std.mem.eql(u8, k, "description") or
+            std.mem.eql(u8, k, "default") or
+            std.mem.eql(u8, k, "examples") or
+            std.mem.eql(u8, k, "$comment");
+    }
+
+    fn validateKeywords(obj: std.json.ObjectMap, allowed: []const []const u8) error{InvalidSchema}!void {
+        var it = obj.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (isMetaKeyword(k)) continue;
+            var ok = false;
+            for (allowed) |ak| {
+                if (std.mem.eql(u8, k, ak)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) return error.InvalidSchema;
+        }
+    }
+
     fn compileValue(
         allocator: std.mem.Allocator,
         arena: std.mem.Allocator,
@@ -203,6 +229,10 @@ pub const CompiledSchema = struct {
         const obj = val.object;
 
         if (obj.get("enum")) |ev| {
+            try validateKeywords(obj, &.{ "enum", "type" });
+            if (obj.get("type")) |tv| {
+                if (tv != .string or !std.mem.eql(u8, tv.string, "string")) return error.InvalidSchema;
+            }
             if (ev != .array or ev.array.items.len == 0 or ev.array.items.len > MAX_ENUM_ITEMS) {
                 return error.InvalidSchema;
             }
@@ -230,6 +260,7 @@ pub const CompiledSchema = struct {
             null;
 
         if (type_str == null) {
+            try validateKeywords(obj, &.{"type"});
             const idx: u16 = @intCast(cs.nodes.items.len);
             try cs.nodes.append(allocator, .{ .kind = .any_json });
             return idx;
@@ -237,26 +268,32 @@ pub const CompiledSchema = struct {
 
         const ts = type_str.?;
         if (std.mem.eql(u8, ts, "string")) {
+            try validateKeywords(obj, &.{"type"});
             const idx: u16 = @intCast(cs.nodes.items.len);
             try cs.nodes.append(allocator, .{ .kind = .string });
             return idx;
         } else if (std.mem.eql(u8, ts, "integer")) {
+            try validateKeywords(obj, &.{"type"});
             const idx: u16 = @intCast(cs.nodes.items.len);
             try cs.nodes.append(allocator, .{ .kind = .integer });
             return idx;
         } else if (std.mem.eql(u8, ts, "number")) {
+            try validateKeywords(obj, &.{"type"});
             const idx: u16 = @intCast(cs.nodes.items.len);
             try cs.nodes.append(allocator, .{ .kind = .number });
             return idx;
         } else if (std.mem.eql(u8, ts, "boolean")) {
+            try validateKeywords(obj, &.{"type"});
             const idx: u16 = @intCast(cs.nodes.items.len);
             try cs.nodes.append(allocator, .{ .kind = .boolean });
             return idx;
         } else if (std.mem.eql(u8, ts, "null")) {
+            try validateKeywords(obj, &.{"type"});
             const idx: u16 = @intCast(cs.nodes.items.len);
             try cs.nodes.append(allocator, .{ .kind = .null_val });
             return idx;
         } else if (std.mem.eql(u8, ts, "array")) {
+            try validateKeywords(obj, &.{ "type", "items" });
             const item_idx: u16 = if (obj.get("items")) |iv|
                 try compileValue(allocator, arena, cs, iv)
             else blk: {
@@ -270,6 +307,7 @@ pub const CompiledSchema = struct {
             try cs.nodes.append(allocator, .{ .kind = .array, .item_node = item_idx });
             return idx;
         } else if (std.mem.eql(u8, ts, "object")) {
+            try validateKeywords(obj, &.{ "type", "properties", "required", "additionalProperties" });
             const add_props: bool = if (obj.get("additionalProperties")) |ap|
                 switch (ap) {
                     .bool => |bv| bv,
@@ -1521,6 +1559,30 @@ test "JSON schema object, array, enum, number, escape, and strict rejection tran
         error.InvalidSchema,
         CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}"),
     );
+
+    // Regression: unimplemented JSON Schema assertion keywords must fail closed.
+    const unsupported_schemas = [_][]const u8{
+        "{\"type\":\"string\",\"minLength\":3}",
+        "{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}",
+        "{\"type\":\"integer\",\"minimum\":0}",
+        "{\"type\":\"number\",\"maximum\":1.5}",
+        "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1}",
+        "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"uniqueItems\":true}",
+        "{\"type\":\"object\",\"minProperties\":1}",
+        "{\"enum\":[\"a\",\"b\"],\"maxLength\":1}",
+        "{\"minLength\":2}",
+        "{\"const\":\"fixed\"}",
+        "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}",
+    };
+    for (unsupported_schemas) |bad_schema| {
+        try std.testing.expectError(error.InvalidSchema, CompiledSchema.compileFromJson(std.testing.allocator, bad_schema));
+    }
+    // Metadata annotations remain accepted.
+    var meta_cs = try CompiledSchema.compileFromJson(
+        std.testing.allocator,
+        "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"T\",\"description\":\"D\",\"type\":\"string\"}",
+    );
+    meta_cs.deinit(std.testing.allocator);
 
     // Regression: \uXXXX in object keys must not bypass declared property schema checks.
     var esc_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}}}");

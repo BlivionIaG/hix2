@@ -169,6 +169,7 @@ struct SpecMetalSmem {
     float s_rej_max[kSpecMaxAllRej];
     float s_rej_thr[kSpecMaxAllRej];
     float s_rej_invz[kSpecMaxAllRej];
+    float s_rej_res_invz[kSpecMaxAllRej];
     uint64_t s_rej_sp_keep[kSpecMaxAllRej];
     uint32_t s_rej_sp_id[kSpecMaxRejSiblings][HIX2_SPEC_MAX_SPARSE_CAND];
     float s_rej_sp_q[kSpecMaxRejSiblings][HIX2_SPEC_MAX_SPARSE_CAND];
@@ -449,6 +450,50 @@ static inline float spec_eval_hot_q(
     return 0.0f;
 }
 
+static inline float spec_apply_rej_history(
+    float val, uint32_t i,
+    uint64_t draft_logits_base_va, uint64_t draft_cand_base_va,
+    uint32_t draft_vocab_size, bool q_is_f16, bool q_is_sparse_lds,
+    bool q_is_sparse_rows, bool q_is_hot_ids,
+    float softcap, float inv_t, uint32_t mask_token_id,
+    threadgroup const SpecMetalSmem& sm) {
+    const uint32_t n_rej = sm.s_n_rej;
+    if (n_rej == 0u || !(val > 0.0f)) return val;
+    for (uint32_t r = 0u; r < n_rej; ++r) {
+        float rq = 0.0f;
+        if (q_is_sparse_lds) {
+            if (r < kSpecMaxRejSiblings) {
+                for (uint32_t j = 0u; j < draft_vocab_size; ++j) {
+                    if (sm.s_rej_sp_id[r][j] == i) rq += sm.s_rej_sp_q[r][j];
+                }
+            } else {
+                const uint32_t rr = sm.s_rej_row[r];
+                const uint64_t rs_va = draft_logits_base_va +
+                    uint64_t(rr) * uint64_t(draft_vocab_size) * (q_is_f16 ? 2ull : 4ull);
+                const uint64_t rc_va = q_is_sparse_rows
+                    ? (draft_cand_base_va + uint64_t(rr) * uint64_t(draft_vocab_size) * 4ull)
+                    : draft_cand_base_va;
+                rq = spec_eval_sparse_q_global(
+                    rc_va, rs_va, i, draft_vocab_size, q_is_f16, softcap, inv_t,
+                    mask_token_id, sm.s_rej_max[r], sm.s_rej_invz[r], sm.s_rej_sp_keep[r]);
+            }
+        } else {
+            const uint32_t r_row = sm.s_rej_row[r];
+            const uint64_t rs_va = draft_logits_base_va +
+                uint64_t(r_row) * uint64_t(draft_vocab_size) * (q_is_f16 ? 2ull : 4ull);
+            rq = q_is_hot_ids
+                ? spec_eval_hot_q(draft_cand_base_va, rs_va, i, draft_vocab_size, q_is_f16,
+                                  softcap, inv_t, mask_token_id,
+                                  sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r])
+                : spec_eval_dense_prob(rs_va, i, draft_vocab_size, q_is_f16, softcap, inv_t,
+                                       mask_token_id, sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r]);
+        }
+        val = fmax(0.0f, val - rq) * sm.s_rej_res_invz[r];
+        if (!(val > 0.0f)) return 0.0f;
+    }
+    return val;
+}
+
 static inline float spec_apply_subtract_q(
     float val, uint32_t i,
     uint64_t q_row_va, uint64_t draft_cand_ids_va,
@@ -459,44 +504,11 @@ static inline float spec_apply_subtract_q(
     float q_max, float q_thr, float q_invz,
     threadgroup const SpecMetalSmem& sm) {
     if (!(val > 0.0f)) return 0.0f;
-    const uint32_t n_rej = sm.s_n_rej;
-    for (uint32_t r = 0u; r < n_rej; ++r) {
-        if (q_is_sparse_lds) {
-            if (r < kSpecMaxRejSiblings) {
-                for (uint32_t j = 0u; j < draft_vocab_size; ++j) {
-                    if (sm.s_rej_sp_id[r][j] == i) {
-                        val = fmax(0.0f, val - sm.s_rej_sp_q[r][j]);
-                    }
-                }
-            } else {
-                const uint32_t rr = sm.s_rej_row[r];
-                const uint64_t rs_va = draft_logits_base_va +
-                    uint64_t(rr) * uint64_t(draft_vocab_size) * (q_is_f16 ? 2ull : 4ull);
-                const uint64_t rc_va = q_is_sparse_rows
-                    ? (draft_cand_base_va + uint64_t(rr) * uint64_t(draft_vocab_size) * 4ull)
-                    : draft_cand_base_va;
-                val = fmax(0.0f, val - spec_eval_sparse_q_global(
-                    rc_va, rs_va, i, draft_vocab_size, q_is_f16, softcap, inv_t,
-                    mask_token_id, sm.s_rej_max[r], sm.s_rej_invz[r], sm.s_rej_sp_keep[r]));
-            }
-        } else {
-            const uint32_t r_row = sm.s_rej_row[r];
-            const float r_max = sm.s_rej_max[r];
-            const float r_thr = sm.s_rej_thr[r];
-            const float r_invz = sm.s_rej_invz[r];
-            const uint64_t rs_va = draft_logits_base_va +
-                uint64_t(r_row) * uint64_t(draft_vocab_size) * (q_is_f16 ? 2ull : 4ull);
-            if (q_is_hot_ids) {
-                val = fmax(0.0f, val - spec_eval_hot_q(
-                    draft_cand_base_va, rs_va, i, draft_vocab_size, q_is_f16,
-                    softcap, inv_t, mask_token_id, r_max, r_thr, r_invz));
-            } else {
-                val = fmax(0.0f, val - spec_eval_dense_prob(
-                    rs_va, i, draft_vocab_size, q_is_f16, softcap, inv_t,
-                    mask_token_id, r_max, r_thr, r_invz));
-            }
-        }
-    }
+    val = spec_apply_rej_history(
+        val, i, draft_logits_base_va, draft_cand_base_va,
+        draft_vocab_size, q_is_f16, q_is_sparse_lds, q_is_sparse_rows, q_is_hot_ids,
+        softcap, inv_t, mask_token_id, sm);
+    if (!(val > 0.0f)) return 0.0f;
     if (q_is_sparse_lds) {
         val = fmax(0.0f, val - spec_eval_sparse_q_lds(i, draft_vocab_size, sm));
     } else if (q_is_hot_ids) {
@@ -809,40 +821,10 @@ kernel void hix2_kir_spec_verify_stochastic(
                     p_row_va, dt, vocab, t_is_f16, args.softcap, inv_t,
                     HIX2_SPEC_MASK_TOKEN_NONE, pd.g_max, pd.thr, pd.inv_z);
                 if (tree_mode && pv > 0.0f) {
-                    const uint32_t n_rej = sm.s_n_rej;
-                    for (uint32_t r = 0u; r < n_rej; ++r) {
-                        if (q_is_sparse || q_hot_lds) {
-                            if (r < kSpecMaxRejSiblings) {
-                                for (uint32_t j = 0u; j < draft_v; ++j) {
-                                    if (sm.s_rej_sp_id[r][j] == dt) {
-                                        pv = fmax(0.0f, pv - sm.s_rej_sp_q[r][j]);
-                                    }
-                                }
-                            } else {
-                                const uint32_t rr = sm.s_rej_row[r];
-                                const uint64_t rs_va = args.draft_logits_va + uint64_t(rr) * q_row_bytes;
-                                const uint64_t rc_va = q_is_sparse
-                                    ? (args.draft_cand_ids_va + uint64_t(rr) * uint64_t(draft_v) * 4ull)
-                                    : args.draft_cand_ids_va;
-                                pv = fmax(0.0f, pv - spec_eval_sparse_q_global(
-                                    rc_va, rs_va, dt, draft_v, q_is_f16, args.softcap, inv_t,
-                                    mask_tok, sm.s_rej_max[r], sm.s_rej_invz[r], sm.s_rej_sp_keep[r]));
-                            }
-                        } else {
-                            const uint32_t rr = sm.s_rej_row[r];
-                            const uint64_t rs_va = args.draft_logits_va + uint64_t(rr) * q_row_bytes;
-                            if (q_is_hot) {
-                                pv = fmax(0.0f, pv - spec_eval_hot_q(
-                                    args.draft_cand_ids_va, rs_va, dt, draft_v, q_is_f16,
-                                    args.softcap, inv_t, mask_tok,
-                                    sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r]));
-                            } else {
-                                pv = fmax(0.0f, pv - spec_eval_dense_prob(
-                                    rs_va, dt, draft_v, q_is_f16, args.softcap, inv_t,
-                                    mask_tok, sm.s_rej_max[r], sm.s_rej_thr[r], sm.s_rej_invz[r]));
-                            }
-                        }
-                    }
+                    pv = spec_apply_rej_history(
+                        pv, dt, args.draft_logits_va, args.draft_cand_ids_va,
+                        draft_v, q_is_f16, (q_is_sparse || q_hot_lds), q_is_sparse,
+                        (q_is_hot && !q_hot_lds), args.softcap, inv_t, mask_tok, sm);
                 }
                 const float qv = (q_is_sparse || q_hot_lds)
                     ? spec_eval_sparse_q_lds(dt, draft_v, sm)
@@ -921,6 +903,25 @@ kernel void hix2_kir_spec_verify_stochastic(
                     sm.s_rej_invz[slot] = qd.inv_z;
                     sm.s_rej_sp_keep[slot] = 0ull;
                 }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Compute normalized residual mass before testing the next sibling.
+            float local_sum = 0.0f;
+            for (uint32_t i = tid; i < vocab; i += kSpecBlockThreads) {
+                const float base_p = spec_eval_dense_prob(
+                    p_row_va, i, vocab, t_is_f16, args.softcap, inv_t,
+                    HIX2_SPEC_MASK_TOKEN_NONE, pd.g_max, pd.thr, pd.inv_z);
+                local_sum += spec_apply_subtract_q(
+                    base_p, i, q_row_va, q_cand_va, args.draft_logits_va, args.draft_cand_ids_va,
+                    draft_v, q_is_f16, (q_is_sparse || q_hot_lds), q_is_sparse,
+                    (q_is_hot && !q_hot_lds), args.softcap, inv_t, mask_tok,
+                    qd.g_max, qd.thr, qd.inv_z, sm);
+            }
+            const float z = kir_metal_block_sum_f32<kSpecBlockThreads>(local_sum, tid, sm.s_wval);
+            if (tid == 0u && sm.s_n_rej < kSpecMaxAllRej) {
+                const uint32_t slot = sm.s_n_rej;
+                const float rz = (z > 0.0f) ? (1.0f / z) : 0.0f;
+                sm.s_rej_res_invz[slot] = isfinite(rz) ? rz : 0.0f;
                 sm.s_n_rej = slot + 1u;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -542,6 +542,10 @@ pub fn verifyStochasticPhiloxF64(
                 res_sum += d;
             }
             if (next_child_opt) |nc| {
+                if (res_sum > 0.0) {
+                    const inv = 1.0 / res_sum;
+                    for (p_rem) |*v_ref| v_ref.* *= inv;
+                }
                 child = nc;
                 continue;
             }
@@ -795,7 +799,65 @@ test "verify_core stochastic Philox f64 oracle preserves target distribution acr
         const emp = @as(f64, @floatFromInt(tree_counts[v])) / @as(f64, @floatFromInt(N));
         tvd_tree += 0.5 * @abs(emp - p_exact[v]);
     }
-    // Two independent sibling proposals from q under sequential residual rejection slightly over-approx
-    // if correlated, so verify bounded closeness (< 0.05) and determinism.
-    try std.testing.expect(tvd_tree < 0.05);
+    // Two independent sibling proposals from q under normalized residual rejection preserve exact p.
+    try std.testing.expect(tvd_tree < 0.015);
+
+    // Regression: 3-sibling tree with distinct proposal distributions requires iterative
+    // residual normalization (unnormalized subtraction collapses residual mass to 0).
+    const p3 = [_]f64{ 0.6, 0.3, 0.1 };
+    const q3_0 = [_]f64{ 0.9, 0.05, 0.05 };
+    const q3_1 = [_]f64{ 0.05, 0.8, 0.15 };
+    const q3_2 = [_]f64{ 0.1, 0.1, 0.8 };
+    const p3_logits = [_]f32{
+        @floatCast(@log(p3[0])), @floatCast(@log(p3[1])), @floatCast(@log(p3[2])),
+        0,                       0,                       0,
+        0,                       0,                       0,
+        0,                       0,                       0,
+    };
+    const q3_logits = [_]f32{
+        @floatCast(@log(q3_0[0])), @floatCast(@log(q3_0[1])), @floatCast(@log(q3_0[2])),
+        @floatCast(@log(q3_1[0])), @floatCast(@log(q3_1[1])), @floatCast(@log(q3_1[2])),
+        @floatCast(@log(q3_2[0])), @floatCast(@log(q3_2[1])), @floatCast(@log(q3_2[2])),
+    };
+    const parents3 = [_]u32{ 0, 0, 0, 0 };
+    const tree_mask3 = try buildTreeBlockMask(&parents3, true);
+    var tree3_counts: [3]usize = @splat(0);
+    for (0..N) |step| {
+        const d_toks3 = [_]u32{
+            spec.sampleCategorical(&q3_0, &rng),
+            spec.sampleCategorical(&q3_1, &rng),
+            spec.sampleCategorical(&q3_2, &rng),
+        };
+        const dec_raw = try verifyStochasticPhiloxF64(
+            std.testing.allocator,
+            &d_toks3,
+            &q3_logits,
+            null,
+            &p3_logits,
+            3,
+            3,
+            1,
+            &tree_mask3,
+            false,
+            false,
+            0.0,
+            1.0,
+            0,
+            1.0,
+            null,
+            0x8888_0000_0000_0000 +% step,
+            0,
+            4,
+            true,
+        );
+        const d = decodeDecision(dec_raw);
+        const tok = if (d.n_accepted >= 1) d_toks3[d.last_node_idx - 1] else d.bonus_or_fix_tok;
+        tree3_counts[tok] += 1;
+    }
+    var tvd_tree3: f64 = 0.0;
+    for (0..3) |v| {
+        const emp = @as(f64, @floatFromInt(tree3_counts[v])) / @as(f64, @floatFromInt(N));
+        tvd_tree3 += 0.5 * @abs(emp - p3[v]);
+    }
+    try std.testing.expect(tvd_tree3 < 0.015);
 }
