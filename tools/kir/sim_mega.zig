@@ -435,7 +435,9 @@ fn compareSlots(ref_vm: MegaVm, cand_vm: MegaVm, slot: u16, tol: f32) struct {
     };
 }
 
-/// Binary-searches the tape by phase index to find the first diverging phase.
+/// Steps reference and candidate tapes phase by phase, comparing all slots at
+/// every phase boundary so earlier scratch divergences overwritten by later
+/// phases are never skipped.
 pub fn bisectByPhase(
     allocator: std.mem.Allocator,
     initial_vm: MegaVm,
@@ -443,45 +445,57 @@ pub fn bisectByPhase(
     cand_tape: []const Hix2MegaTapeOp,
     tol: f32,
 ) !BisectResult {
-    var phases: std.ArrayList(u32) = .empty;
-    defer phases.deinit(allocator);
-    for (ref_tape) |op| {
-        if (phases.items.len == 0 or phases.items[phases.items.len - 1] != op.phase) {
-            try phases.append(allocator, op.phase);
+    if (ref_tape.len == 0 and cand_tape.len == 0) return .{ .matched = true };
+
+    var rv = try initial_vm.clone(allocator);
+    defer rv.deinit();
+    var cv = try initial_vm.clone(allocator);
+    defer cv.deinit();
+
+    var r_idx: usize = 0;
+    var c_idx: usize = 0;
+    var r_halted = false;
+    var c_halted = false;
+
+    while ((!r_halted and r_idx < ref_tape.len) or (!c_halted and c_idx < cand_tape.len)) {
+        const has_r = !r_halted and r_idx < ref_tape.len;
+        const has_c = !c_halted and c_idx < cand_tape.len;
+        const phase = if (has_r and has_c)
+            @min(ref_tape[r_idx].phase, cand_tape[c_idx].phase)
+        else if (has_r)
+            ref_tape[r_idx].phase
+        else
+            cand_tape[c_idx].phase;
+
+        while (!r_halted and r_idx < ref_tape.len and ref_tape[r_idx].phase == phase) : (r_idx += 1) {
+            if (try rv.step(ref_tape[r_idx]) == .halt) r_halted = true;
         }
-    }
-    if (phases.items.len == 0) return .{ .matched = true };
+        while (!c_halted and c_idx < cand_tape.len and cand_tape[c_idx].phase == phase) : (c_idx += 1) {
+            if (try cv.step(cand_tape[c_idx]) == .halt) c_halted = true;
+        }
 
-    var lo: usize = 0;
-    var hi: usize = phases.items.len;
-    var found: ?BisectResult = null;
-
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const stop_phase = phases.items[mid];
-        var rv = try initial_vm.clone(allocator);
-        defer rv.deinit();
-        var cv = try initial_vm.clone(allocator);
-        defer cv.deinit();
-
-        try rv.run(allocator, ref_tape, stop_phase, null);
-        try cv.run(allocator, cand_tape, stop_phase, null);
-
-        var any_div: ?BisectResult = null;
         var slot: u16 = 0;
         while (slot < @min(rv.slots.len, cv.slots.len)) : (slot += 1) {
             const cmp = compareSlots(rv, cv, slot, tol);
             if (!cmp.ok) {
                 var op_kind: ?MegaOpKind = null;
                 for (ref_tape) |op| {
-                    if (op.phase == stop_phase and op.dst == slot) {
+                    if (op.phase == phase and op.dst == slot) {
                         op_kind = MegaOpKind.fromByte(op.op);
                         break;
                     }
                 }
-                any_div = .{
+                if (op_kind == null) {
+                    for (cand_tape) |op| {
+                        if (op.phase == phase and op.dst == slot) {
+                            op_kind = MegaOpKind.fromByte(op.op);
+                            break;
+                        }
+                    }
+                }
+                return .{
                     .matched = false,
-                    .first_diverging_phase = stop_phase,
+                    .first_diverging_phase = phase,
                     .op = op_kind,
                     .dst_slot = slot,
                     .first_bad_elem = cmp.first_bad,
@@ -491,18 +505,11 @@ pub fn bisectByPhase(
                     .max_rel_diff = cmp.max_rel,
                     .non_finite = cmp.non_finite,
                 };
-                break;
             }
-        }
-        if (any_div) |d| {
-            found = d;
-            hi = mid;
-        } else {
-            lo = mid + 1;
         }
     }
 
-    return found orelse .{ .matched = true };
+    return .{ .matched = true };
 }
 
 pub const DemoBundle = struct {
@@ -911,4 +918,37 @@ test "sim-mega finishes all ops in stop_after_phase and bisects multi-op phases"
     try std.testing.expect(!res.matched);
     try std.testing.expectEqual(@as(?u32, 0), res.first_diverging_phase);
     try std.testing.expectEqual(@as(?u16, 3), res.dst_slot);
+}
+
+test "sim-mega preserves early scratch divergence overwritten by later phase" {
+    const allocator = std.testing.allocator;
+    const ref_json =
+        \\{
+        \\  "slots": [[1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0], 4],
+        \\  "ops": [
+        \\    {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 4, "phase": 0},
+        \\    {"op": "copy", "dst": 2, "src_a": 0, "len": 4, "phase": 1},
+        \\    {"op": "halt", "phase": 2}
+        \\  ]
+        \\}
+    ;
+    const cand_json =
+        \\{
+        \\  "slots": [[1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0], 4],
+        \\  "ops": [
+        \\    {"op": "copy", "dst": 2, "src_a": 0, "len": 4, "phase": 0},
+        \\    {"op": "copy", "dst": 2, "src_a": 0, "len": 4, "phase": 1},
+        \\    {"op": "halt", "phase": 2}
+        \\  ]
+        \\}
+    ;
+    var ref_b = try loadJsonTape(allocator, ref_json);
+    defer ref_b.deinit(allocator);
+    var cand_b = try loadJsonTape(allocator, cand_json);
+    defer cand_b.deinit(allocator);
+
+    const res = try bisectByPhase(allocator, ref_b.vm, ref_b.tape, cand_b.tape, 1e-5);
+    try std.testing.expect(!res.matched);
+    try std.testing.expectEqual(@as(?u32, 0), res.first_diverging_phase);
+    try std.testing.expectEqual(@as(?u16, 2), res.dst_slot);
 }
