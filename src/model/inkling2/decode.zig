@@ -1631,12 +1631,16 @@ pub const MegaModel = struct {
             .host_embed_buf = null,
         };
 
+        errdefer if (self.host_embed_buf) |hb| {
+            device.freeMem(hb);
+            self.host_embed_buf = null;
+        };
         if (host_embed) {
             const emb_ent = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
             const emb_len: usize = @intCast(emb_ent.byte_len);
             const aligned_emb = std.mem.alignForward(usize, @max(emb_len, 64), 4096);
             const hbuf = try device.allocMem(dev_idx, aligned_emb, .host_pinned);
-            errdefer device.freeMem(hbuf);
+            self.host_embed_buf = hbuf;
             if (hbuf.host_ptr) |hp| {
                 if (emb_len > 0) try stream.readEntryInto(emb_ent, hp[0..emb_len]);
                 if (aligned_emb > emb_len) @memset(hp[emb_len..aligned_emb], 0);
@@ -1646,15 +1650,10 @@ pub const MegaModel = struct {
                 defer allocator.free(emb_bytes);
                 try device.copyH2D(hbuf, 0, emb_bytes);
             }
-            self.host_embed_buf = hbuf;
             self.embed_table_va = hbuf.va;
         } else {
             self.embed_table_va = try self.uploadStreamEntry(&stream, "embed_tokens.weight");
         }
-        errdefer if (self.host_embed_buf) |hb| {
-            device.freeMem(hb);
-            self.host_embed_buf = null;
-        };
         self.embed_norm_w_va = try self.uploadStreamEntry(&stream, "embed_norm.weight");
         self.final_norm_w_va = try self.uploadStreamEntry(&stream, "norm.weight");
         self.final_ar_q_va = try self.uploadStreamEntry(&stream, "final_ar_q");
