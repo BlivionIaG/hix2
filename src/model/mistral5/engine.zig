@@ -265,13 +265,13 @@ pub fn effectiveWeightsBytes(info: *const weights_mod.PackVramInfo, cfg: EngineC
 fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
     if (cfg.no_vision or !info.has_vision) return 0;
     const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
-    if (!cfg.has_vcn_jpeg) {
-        // Without hardware VCN JPEG decode, images use CPU decoding + a compact RGB staging buffer.
-        const staging_b: u64 = @as(u64, vc.max_image_size) * @as(u64, vc.max_image_size) * 16 + 16 * 1024 * 1024;
-        return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + staging_b, 4096);
-    }
-    // VCN permits frames up to 16384/side with <=256 MiB NV12 (<=512 MiB RGB + 16384*max_image_size*12 resize_tmp + 2*256 MiB VCN slots).
-    const staging_b: u64 = 512 * 1024 * 1024 + 16384 * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32) + 512 * 1024 * 1024;
+    const resize_tmp_max_b: u64 = @as(u64, vision_mod.MAX_STAGE_DIM) * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32);
+    // CPU decode enforces <= MAX_STAGE_PIXELS (192 MiB RGB) and <= MAX_STAGE_DIM height (resize_tmp).
+    // VCN adds <= 512 MiB RGB/NV12 headroom + 2 * 256 MiB VCN JPEG slots.
+    const staging_b: u64 = if (cfg.has_vcn_jpeg)
+        512 * 1024 * 1024 + resize_tmp_max_b + 512 * 1024 * 1024
+    else
+        vision_mod.MAX_STAGE_PIXELS * 3 + resize_tmp_max_b;
     return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + staging_b, 4096);
 }
 
@@ -3062,8 +3062,21 @@ test "Mistral5 Vision ON 262K fits 7624 MiB per rank when has_vcn_jpeg is false"
     no_vcn_cfg.has_vcn_jpeg = false;
     const br_no_vcn = estimateVramBreakdown(&info, no_vcn_cfg, 4);
 
-    try std.testing.expect(br_vcn.vision_scratch_bytes > br_no_vcn.vision_scratch_bytes + 900 * 1024 * 1024);
+    try std.testing.expect(br_vcn.vision_scratch_bytes >= br_no_vcn.vision_scratch_bytes + 832 * 1024 * 1024);
     try std.testing.expect(br_no_vcn.total_bytes < budget);
+
+    // Accepted large CPU image (e.g. 16000x4000 JPEG <= 64M pixels) must fit within budgeted scratch,
+    // while exceeding MAX_STAGE_PIXELS / MAX_STAGE_DIM must be rejected.
+    const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(mc);
+    const act_b = vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches());
+    const cpu_staging_budget = br_no_vcn.vision_scratch_bytes - act_b;
+    const raw_16k_4k: u64 = 16_000 * 4_000 * 3;
+    const tmp_16k_4k: u64 = 4_000 * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32);
+    try vision_mod.validateStageDims(16_000, 4_000);
+    try vision_mod.validateStageDims(4_096, 16_384);
+    try std.testing.expect(raw_16k_4k + tmp_16k_4k <= cpu_staging_budget);
+    try std.testing.expectError(error.ImageDimensionsTooLarge, vision_mod.validateStageDims(16_384, 16_384));
+    try std.testing.expectError(error.ImageDimensionsTooLarge, vision_mod.validateStageDims(16_385, 1));
 }
 
 test "Mistral5 engine and runner semantic closure" {
