@@ -766,6 +766,12 @@ struct Hix2Ds41SparseMlaMqaI8Args {
     uint64_t main_kv_sc_va;  /* uint16_t[main_kv_stride, 16] f16 per-32 group scales */
 };
 
+/* Wave 3C dense indexer BM32xBN64 H_TILE=4 & topk coarse block-max/min constants. */
+#define HIX2_DS41_IDX_FAST_BM 32u
+#define HIX2_DS41_IDX_FAST_BN 64u
+#define HIX2_DS41_IDX_FAST_HTILE 4u
+#define HIX2_DS41_TOPK_COARSE_BLOCKS 256u
+
 #ifdef __cplusplus
 }
 #endif
