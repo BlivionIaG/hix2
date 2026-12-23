@@ -199,7 +199,7 @@ pub fn ExpertPager(comptime Format: type) type {
         rebalance_step_ctr: u32 = 0,
         lookahead_stage_disk: bool = true,
         non_inclusive: bool = true,
-        ssd_store: ?ssd_expert_store.SsdExpertStore = null,
+        ssd_store: ?*ssd_expert_store.SsdExpertStore = null,
         disk_fd: ?util.common.Fd = null,
         owns_disk_fd: bool = false,
         owned_disk_path_z: ?[:0]u8 = null,
@@ -493,7 +493,7 @@ pub fn ExpertPager(comptime Format: type) type {
             const ram_slots_per_layer = plan.ram_slots_per_layer;
             const need_disk = plan.need_disk;
 
-            var ssd_store_opt: ?ssd_expert_store.SsdExpertStore = null;
+            var ssd_store_opt: ?*ssd_expert_store.SsdExpertStore = null;
             var disk_fd_opt: ?util.common.Fd = null;
             var owns_disk_fd = false;
             var path_z_opt: ?[:0]u8 = null;
@@ -505,10 +505,15 @@ pub fn ExpertPager(comptime Format: type) type {
                     util.common.unlinkZ(pz.ptr);
                     allocator.free(pz);
                 }
-                if (ssd_store_opt) |*ss| ss.deinit();
+                if (ssd_store_opt) |ss| {
+                    ss.deinit();
+                    allocator.destroy(ss);
+                }
             }
             if (plan.use_ssd_store) {
-                ssd_store_opt = try ssd_expert_store.SsdExpertStore.create(allocator, .{
+                const ss_ptr = try allocator.create(ssd_expert_store.SsdExpertStore);
+                errdefer allocator.destroy(ss_ptr);
+                ss_ptr.* = try ssd_expert_store.SsdExpertStore.create(allocator, .{
                     .dir = cfg.ssd_cache_dir orelse "/tmp",
                     .num_layers = n_layers,
                     .num_experts = n_exp,
@@ -516,7 +521,8 @@ pub fn ExpertPager(comptime Format: type) type {
                     .unlink_on_deinit = true,
                     .probe_p2pdma = true,
                 });
-                disk_fd_opt = ssd_store_opt.?.fd;
+                ssd_store_opt = ss_ptr;
+                disk_fd_opt = ss_ptr.fd;
             } else if (need_disk or cfg.disk_path != null) {
                 const pz = if (cfg.disk_path) |dp|
                     try allocator.allocSentinel(u8, dp.len, 0)
@@ -589,6 +595,8 @@ pub fn ExpertPager(comptime Format: type) type {
                     .num_ram_slots = ram_slots_per_layer[l],
                     .promote_threshold = cfg.promote_threshold,
                     .disk_fd = disk_fd_opt,
+                    .disk_read_verify_ctx = if (ssd_store_opt) |ss| @ptrCast(ss) else null,
+                    .disk_read_verify_fn = if (ssd_store_opt != null) ssd_expert_store.SsdExpertStore.verifyDiskReadCallback else null,
                     .vram_kind = cfg.vram_kind,
                     .external_vram = use_shared,
                     .initial_slot_vas = if (use_shared) shared_vas[va_cursor .. va_cursor + n_v] else null,
@@ -682,7 +690,7 @@ pub fn ExpertPager(comptime Format: type) type {
             }
 
             const pb = lp.pool.cfg.page_bytes;
-            if (self.ssd_store) |*ss| {
+            if (self.ssd_store) |ss| {
                 const sl = self.stage_slab_buf[0..pb];
                 for (0..self.num_experts) |eid| {
                     @memset(sl, 0);
@@ -806,7 +814,10 @@ pub fn ExpertPager(comptime Format: type) type {
                 util.common.unlinkZ(pz.ptr);
                 self.allocator.free(pz);
             }
-            if (self.ssd_store) |*ss| ss.deinit();
+            if (self.ssd_store) |ss| {
+                ss.deinit();
+                self.allocator.destroy(ss);
+            }
         }
 
         pub fn ssdOffloadActive(self: *const Self) bool {
@@ -814,7 +825,7 @@ pub fn ExpertPager(comptime Format: type) type {
         }
 
         pub fn p2pDmaReport(self: *const Self) ?*const ssd_expert_store.P2pDmaReport {
-            if (self.ssd_store) |*ss| {
+            if (self.ssd_store) |ss| {
                 if (ss.p2p_report) |*rep| return rep;
             }
             return null;
@@ -827,7 +838,7 @@ pub fn ExpertPager(comptime Format: type) type {
         }
 
         pub fn verifySsdExpert(self: *Self, l: usize, eid: usize, dst: []align(vpage.DISK_ALIGN) u8) ![]const u8 {
-            const ss = &(self.ssd_store orelse return error.Unsupported);
+            const ss = self.ssd_store orelse return error.Unsupported;
             return ss.readExpertVerified(l, eid, dst);
         }
 
@@ -4742,6 +4753,22 @@ test "MoeExpertPager 3-tier SSD offload VRAM->RAM->SSD->VRAM round-trip and CRC 
 
     const st = pager.snapshotStats();
     try std.testing.expect(st.bytes_disk_read > 0);
+    try std.testing.expect(pager.core.ssd_store.?.stats.crc_checks > 0);
+    try std.testing.expectEqual(@as(u64, 0), pager.core.ssd_store.?.stats.crc_failures);
+
+    // Corrupt an expert currently evicted to .disk and confirm pager promotion rejects it via CRC.
+    const victim_eid: u32 = 3;
+    try std.testing.expectEqual(vpage.Tier.disk, pager.core.layers[0].pool.entries[victim_eid].tier);
+    const victim_off = pager.core.layers[0].pool.entries[victim_eid].disk_offset;
+    const ram_free_before = pager.core.layers[0].pool.ram_free_len;
+    var bad_byte: [1]u8 = .{0};
+    try util.common.preadExactFd(pager.core.disk_fd.?, &bad_byte, victim_off + 7);
+    bad_byte[0] ^= 0xFF;
+    try util.common.pwriteExactFd(pager.core.disk_fd.?, &bad_byte, victim_off + 7);
+    try std.testing.expectError(error.SlabCrcMismatch, pager.prepareLayerExperts(0, &.{victim_eid}, null));
+    try std.testing.expectEqual(@as(u64, 1), pager.core.ssd_store.?.stats.crc_failures);
+    try std.testing.expectEqual(ram_free_before, pager.core.layers[0].pool.ram_free_len);
+    try std.testing.expectEqual(vpage.Tier.disk, pager.core.layers[0].pool.entries[victim_eid].tier);
 }
 
 test "MoeExpertPager SSD offload preserves zero-eager split-graph residency contract" {

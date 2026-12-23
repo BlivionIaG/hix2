@@ -552,6 +552,31 @@ pub const SsdExpertStore = struct {
         const en = try self.getEntry(layer_idx, expert_idx);
         return dst[0..en.payload_len];
     }
+
+    /// O(1) CRC32 and bounds verification for a slab read directly at `file_offset`
+    /// (used as `vpage.PoolConfig.disk_read_verify_fn` on every SSD->RAM promotion).
+    pub fn verifyBufferForOffset(self: *SsdExpertStore, file_offset: u64, buf: []const u8) !void {
+        if (file_offset < self.payload_offset) return error.InvalidSlabEntry;
+        const rel = file_offset - self.payload_offset;
+        const stride: u64 = @intCast(self.slot_stride_bytes);
+        if (stride == 0 or (rel % stride) != 0) return error.InvalidSlabEntry;
+        const idx_u64 = rel / stride;
+        if (idx_u64 >= self.entries.len) return error.OutOfBounds;
+        const en = self.entries[@intCast(idx_u64)];
+        if ((en.flags & ENTRY_FLAG_VALID) == 0) return error.SlabNotPresent;
+        if (buf.len < en.payload_len) return error.BufferTooSmall;
+        self.stats.crc_checks += 1;
+        const got_crc = computeCrc32(buf[0..en.payload_len]);
+        if (got_crc != en.crc32) {
+            self.stats.crc_failures += 1;
+            return error.SlabCrcMismatch;
+        }
+    }
+
+    pub fn verifyDiskReadCallback(ctx: *anyopaque, _: vpage.PageId, disk_offset: u64, buf: []const u8) anyerror!void {
+        const self: *SsdExpertStore = @ptrCast(@alignCast(ctx));
+        return self.verifyBufferForOffset(disk_offset, buf);
+    }
 };
 
 // ---------------------------------------------------------------------------

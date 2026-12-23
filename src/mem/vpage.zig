@@ -68,6 +68,8 @@ pub const Stats = struct {
     ram_slabs_released: u64 = 0,
 };
 
+pub const DiskReadVerifyFn = *const fn (ctx: *anyopaque, page_id: PageId, disk_offset: u64, buf: []const u8) anyerror!void;
+
 pub const PoolConfig = struct {
     dev_idx: u32 = 0,
     page_bytes: usize,
@@ -79,6 +81,8 @@ pub const PoolConfig = struct {
     promote_threshold: u8 = 2,
     aging_interval: u32 = 2048,
     disk_fd: ?util.common.Fd = null,
+    disk_read_verify_ctx: ?*anyopaque = null,
+    disk_read_verify_fn: ?DiskReadVerifyFn = null,
     vram_kind: hal.MemKind = .device_cached,
     external_vram: bool = false,
     initial_slot_vas: ?[]const u64 = null,
@@ -1680,6 +1684,9 @@ pub const VirtualPagePool = struct {
         errdefer self.freeRamSlot(rslot);
         const dst = self.ramSlotSlice(rslot) orelse return error.Unsupported;
         try util.common.preadExactFd(fd, dst, e.disk_offset);
+        if (self.cfg.disk_read_verify_fn) |vfn| {
+            try vfn(self.cfg.disk_read_verify_ctx.?, page_id, e.disk_offset, dst);
+        }
         self.stats.bytes_disk_read += self.cfg.page_bytes;
         e.ram_slot = rslot;
         if (e.tier == .disk) e.tier = .ram;
@@ -1827,6 +1834,11 @@ pub const VirtualPagePool = struct {
         } else {
             for (self.scratch_ops.items) |op| {
                 try preadExactFd(fd, op.buf[0..op.len], op.offset);
+            }
+        }
+        if (self.cfg.disk_read_verify_fn) |vfn| {
+            for (self.scratch_staged_pids.items, self.scratch_ops.items) |spid, op| {
+                try vfn(self.cfg.disk_read_verify_ctx.?, spid, op.offset, op.buf[0..op.len]);
             }
         }
         self.stats.bytes_disk_read += self.scratch_ops.items.len * self.cfg.page_bytes;
