@@ -408,9 +408,8 @@ int32_t hix2_metal_media_decode_image(
                 CGContextScaleCTM(cg, 1, -1);
                 break;
             case 5:
-                CGContextTranslateCTM(cg, (CGFloat)w, 0);
-                CGContextRotateCTM(cg, M_PI_2);
-                CGContextTranslateCTM(cg, 0, (CGFloat)h);
+                CGContextTranslateCTM(cg, (CGFloat)w, (CGFloat)h);
+                CGContextRotateCTM(cg, -M_PI_2);
                 CGContextScaleCTM(cg, 1, -1);
                 break;
             case 6:
@@ -911,7 +910,7 @@ int32_t hix2_metal_media_decode_video_packets(
             if (sort_by_pts == 0 && st.items[i].pkt_idx < num_packets && out_surfaces[st.items[i].pkt_idx] == NULL) {
                 out_surfaces[st.items[i].pkt_idx] = surf;
             } else {
-                while (out_written < num_packets && out_surfaces[out_written] != NULL) out_written++;
+                while (out_written < num_packets && (packets[out_written].keep_output == 0 || out_surfaces[out_written] != NULL)) out_written++;
                 if (out_written < num_packets) {
                     out_surfaces[out_written++] = surf;
                 } else {

@@ -178,17 +178,19 @@ fn tryMetalVideoFrames(
         if (res.surfaces[pkt_idx]) |surf| {
             const si = try surf.info();
             if (allow_vcn_defer) {
-                res.surfaces[pkt_idx] = null;
+                const c_hash = std.hash.Wyhash.hash(@as(u64, @intFromEnum(codec)) ^ @as(u64, @bitCast(pkts[pkt_idx].pts_ns)), pkts[pkt_idx].data[0..pkts[pkt_idx].size]);
                 try imgs_out.append(allocator, .{
                     .allocator = allocator,
                     .width = si.width,
                     .height = si.height,
                     .rgb = &.{},
                     .hw_surface = surf.ptr,
+                    .content_hash = c_hash,
                     .clip = clip_id,
                     .clip_fps = @floatCast(fps),
                     .src_index = @intCast(disp_idx),
                 });
+                res.surfaces[pkt_idx] = null;
             } else {
                 const rgb = try surf.toRgbAlloc(allocator, mc);
                 errdefer allocator.free(rgb);

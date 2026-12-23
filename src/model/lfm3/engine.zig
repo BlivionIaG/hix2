@@ -533,6 +533,16 @@ pub const Lfm3Engine = struct {
         self.eos.set(ids);
     }
 
+    fn imageCacheHash(img: *const mm.DecodedImage, fallback_nonce: u64, salt: u64) u64 {
+        const dims = (@as(u64, img.width) << 32) | img.height;
+        const seed = salt ^ dims;
+        if (img.jpeg_bytes) |jb| return std.hash.Wyhash.hash(seed, jb);
+        if (img.hw_image_bytes) |hb| return std.hash.Wyhash.hash(seed, hb);
+        if (img.rgb.len > 0) return std.hash.Wyhash.hash(seed, img.rgb);
+        if (img.content_hash != 0) return std.hash.Wyhash.hash(seed, std.mem.asBytes(&img.content_hash));
+        return std.hash.Wyhash.hash(seed ^ 0x4E4F4E43, std.mem.asBytes(&fallback_nonce));
+    }
+
     pub fn enqueue(
         self: *Lfm3Engine,
         prompt_tokens: []const u32,
@@ -583,12 +593,10 @@ pub const Lfm3Engine = struct {
                 if (img.rgb.len == 0 and img.hw_surface == null and !((img.jpeg_bytes != null or img.hw_image_bytes != null) and self.jpegAvailable())) return error.UnsupportedImageFormat;
                 if (prep.tokenCount(img.width, img.height) != j - i) return error.ImageTokenCountMismatch;
                 if (prep.smartResize(img.height, img.width) catch null == null) return error.InvalidImageAspect;
-                const h_in = if (img.jpeg_bytes) |jb| jb else if (img.hw_image_bytes) |hb| hb else if (img.rgb.len > 0) img.rgb else std.mem.asBytes(&@intFromPtr(img.hw_surface));
-                h0 = std.hash.Wyhash.hash(@as(u64, img.width) << 32 | img.height, h_in);
+                h0 = imageCacheHash(img, self.next_req_id ^ @as(u64, k), 0x4D4D3031);
                 if (img.second) |sec| {
                     if (sec.rgb.len == 0 and sec.hw_surface == null and !((sec.jpeg_bytes != null or sec.hw_image_bytes != null) and self.jpegAvailable())) return error.UnsupportedImageFormat;
-                    const s_in = if (sec.jpeg_bytes) |jb| jb else if (sec.hw_image_bytes) |hb| hb else if (sec.rgb.len > 0) sec.rgb else std.mem.asBytes(&@intFromPtr(sec.hw_surface));
-                    h0 = std.hash.Wyhash.hash(h0 ^ 0x71DE0, s_in);
+                    h0 = imageCacheHash(sec, self.next_req_id ^ @as(u64, k), h0 ^ 0x71DE0);
                 }
             }
             if (total_img_tokens + (j - i) > max_image_tokens) return error.TooManyImageTokens;

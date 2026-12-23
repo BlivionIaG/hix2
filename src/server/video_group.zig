@@ -165,6 +165,7 @@ pub fn group(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), images: *
             var tag: [48]u8 = undefined;
             try out_text.appendSlice(allocator, try fmtSeconds(&tag, ts));
             try out_text.appendSlice(allocator, image_marker);
+            try out_imgs.ensureUnusedCapacity(allocator, 1);
             var first = frames[ia];
             first.clip = 0;
             if (has_b) {
@@ -172,6 +173,9 @@ pub fn group(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), images: *
                 sec.* = frames[ib];
                 sec.clip = 0;
                 first.second = sec;
+            }
+            out_imgs.appendAssumeCapacity(first);
+            if (has_b) {
                 frames[ib].rgb = &.{};
                 frames[ib].jpeg_bytes = null;
                 frames[ib].hw_surface = null;
@@ -182,7 +186,6 @@ pub fn group(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), images: *
             frames[ia].jpeg_bytes = null;
             frames[ia].hw_surface = null;
             frames[ia].hw_image_bytes = null;
-            try out_imgs.append(allocator, first);
             if (has_sound and bounds[g + 1] > bounds[g]) {
                 try out_text.appendSlice(allocator, audio_seg_marker);
                 var seg = mm.DecodedImage{ .allocator = allocator, .width = 0, .height = 0, .rgb = &.{}, .is_seg = true, .audio_tokens = @intCast(bounds[g + 1] - bounds[g]), .audio_start = @intCast(bounds[g]) };

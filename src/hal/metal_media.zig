@@ -583,6 +583,17 @@ test "metal_media BGRA surface roundtrip, TMU patchify, VTPixelTransfer and VT i
     try std.testing.expect(@abs(@as(i32, png_rgb[(8 * 16) * 3 + 0]) - 10) <= 1);
     try std.testing.expect(@abs(@as(i32, png_rgb[(8 * 16) * 3 + 1]) - 20) <= 1);
     try std.testing.expect(@abs(@as(i32, png_rgb[(8 * 16) * 3 + 2]) - 30) <= 1);
+
+    // 7. sort_by_pts=true with keep_output=[0, 1] preserves NULL in slot 0 and places surface in slot 1
+    const sort_pkts = [_]VideoPacket{
+        .{ .data = h264_annexb.ptr, .size = h264_annexb.len, .pts_ns = 0, .is_keyframe = 1, .keep_output = 0 },
+        .{ .data = h264_annexb.ptr, .size = h264_annexb.len, .pts_ns = 33_333_333, .is_keyframe = 1, .keep_output = 1 },
+    };
+    const sort_res = try mctx.decodeVideoPackets(alloc, .h264, 32, 32, null, true, &sort_pkts, true, false);
+    defer alloc.free(sort_res.surfaces);
+    try std.testing.expect(sort_res.surfaces[0] == null);
+    try std.testing.expect(sort_res.surfaces[1] != null);
+    sort_res.surfaces[1].?.deinit();
 }
 
 fn appendPngChunk(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, tag: *const [4]u8, payload: []const u8) !void {

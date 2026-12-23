@@ -27,8 +27,8 @@ inline float3 sample_surface_rgb_at(
     const bool is_video = (pixel_format == HIX2_METAL_PIXEL_NV12_VIDEO_709 || pixel_format == HIX2_METAL_PIXEL_NV12_VIDEO_601);
     const bool is_709 = (pixel_format == HIX2_METAL_PIXEL_NV12_VIDEO_709 || pixel_format == HIX2_METAL_PIXEL_NV12_FULL_709);
     const float y = is_video ? ((y_raw - 16.0f / 255.0f) * (255.0f / 219.0f)) : y_raw;
-    const float cb = is_video ? ((uv_raw.x - 0.5f) * (255.0f / 224.0f)) : (uv_raw.x - 0.5f);
-    const float cr = is_video ? ((uv_raw.y - 0.5f) * (255.0f / 224.0f)) : (uv_raw.y - 0.5f);
+    const float cb = is_video ? ((uv_raw.x - 128.0f / 255.0f) * (255.0f / 224.0f)) : (uv_raw.x - 128.0f / 255.0f);
+    const float cr = is_video ? ((uv_raw.y - 128.0f / 255.0f) * (255.0f / 224.0f)) : (uv_raw.y - 128.0f / 255.0f);
     if (is_709) {
         return clamp(float3(
             y + 1.5748f * cr,
