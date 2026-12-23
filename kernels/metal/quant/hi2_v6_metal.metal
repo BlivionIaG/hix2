@@ -6118,7 +6118,6 @@ kernel void hix2_v6_gemv_qkv_soa_h4(
     const bool base_aligned = ((n_kt & 3u) == 0u) && ((reinterpret_cast<uint64_t>(codes) & 15ull) == 0ull);
 
     if (desc->uniform_cid == 23) {
-        const half h_half = half(0.5h);
         const uint64_t rt_base = uint64_t(rt) * 64ull * n_kt;
         #pragma unroll
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
@@ -6144,36 +6143,36 @@ kernel void hix2_v6_gemv_qkv_soa_h4(
                         const uint4 x1 = *reinterpret_cast<device const uint4*>(x_u32 + (kt0 + 1u) * 4u);
                         const uint4 x2 = *reinterpret_cast<device const uint4*>(x_u32 + (kt0 + 2u) * 4u);
                         const uint4 x3 = *reinterpret_cast<device const uint4*>(x_u32 + (kt0 + 3u) * 4u);
-                        acc += float(dot(half4(as_type<char4>(wv0.x)), half4(as_type<char4>(x0.x)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv1.x)), half4(as_type<char4>(x0.y)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv2.x)), half4(as_type<char4>(x0.z)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv3.x)), half4(as_type<char4>(x0.w)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv0.y)), half4(as_type<char4>(x1.x)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv1.y)), half4(as_type<char4>(x1.y)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv2.y)), half4(as_type<char4>(x1.z)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv3.y)), half4(as_type<char4>(x1.w)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv0.z)), half4(as_type<char4>(x2.x)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv1.z)), half4(as_type<char4>(x2.y)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv2.z)), half4(as_type<char4>(x2.z)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv3.z)), half4(as_type<char4>(x2.w)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv0.w)), half4(as_type<char4>(x3.x)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv1.w)), half4(as_type<char4>(x3.y)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv2.w)), half4(as_type<char4>(x3.z)) * h_half))
-                             + float(dot(half4(as_type<char4>(wv3.w)), half4(as_type<char4>(x3.w)) * h_half));
+                        acc += dot(float4(as_type<char4>(wv0.x)), float4(as_type<char4>(x0.x)))
+                             + dot(float4(as_type<char4>(wv1.x)), float4(as_type<char4>(x0.y)))
+                             + dot(float4(as_type<char4>(wv2.x)), float4(as_type<char4>(x0.z)))
+                             + dot(float4(as_type<char4>(wv3.x)), float4(as_type<char4>(x0.w)))
+                             + dot(float4(as_type<char4>(wv0.y)), float4(as_type<char4>(x1.x)))
+                             + dot(float4(as_type<char4>(wv1.y)), float4(as_type<char4>(x1.y)))
+                             + dot(float4(as_type<char4>(wv2.y)), float4(as_type<char4>(x1.z)))
+                             + dot(float4(as_type<char4>(wv3.y)), float4(as_type<char4>(x1.w)))
+                             + dot(float4(as_type<char4>(wv0.z)), float4(as_type<char4>(x2.x)))
+                             + dot(float4(as_type<char4>(wv1.z)), float4(as_type<char4>(x2.y)))
+                             + dot(float4(as_type<char4>(wv2.z)), float4(as_type<char4>(x2.z)))
+                             + dot(float4(as_type<char4>(wv3.z)), float4(as_type<char4>(x2.w)))
+                             + dot(float4(as_type<char4>(wv0.w)), float4(as_type<char4>(x3.x)))
+                             + dot(float4(as_type<char4>(wv1.w)), float4(as_type<char4>(x3.y)))
+                             + dot(float4(as_type<char4>(wv2.w)), float4(as_type<char4>(x3.z)))
+                             + dot(float4(as_type<char4>(wv3.w)), float4(as_type<char4>(x3.w)));
                     }
                 } else {
                     for (uint32_t kt = lane; kt < n_kt; kt += 32u) {
                         const uint4 xv = *reinterpret_cast<device const uint4*>(x_u32 + kt * 4u);
-                        acc += float(dot(half4(as_type<char4>(p0[kt])), half4(as_type<char4>(xv.x)) * h_half))
-                             + float(dot(half4(as_type<char4>(p1[kt])), half4(as_type<char4>(xv.y)) * h_half))
-                             + float(dot(half4(as_type<char4>(p2[kt])), half4(as_type<char4>(xv.z)) * h_half))
-                             + float(dot(half4(as_type<char4>(p3[kt])), half4(as_type<char4>(xv.w)) * h_half));
+                        acc += dot(float4(as_type<char4>(p0[kt])), float4(as_type<char4>(xv.x)))
+                             + dot(float4(as_type<char4>(p1[kt])), float4(as_type<char4>(xv.y)))
+                             + dot(float4(as_type<char4>(p2[kt])), float4(as_type<char4>(xv.z)))
+                             + dot(float4(as_type<char4>(p3[kt])), float4(as_type<char4>(xv.w)));
                     }
                 }
                 const float sum = simd_sum(acc);
                 if (lane == 0u) {
                     const float rs = apply_rs ? rs_ptr[out_r] : 1.0f;
-                    reinterpret_cast<device uint16_t*>(out_va)[out_r] = hix2_f2h_bits(sum * (2.0f * x_sc * rs));
+                    reinterpret_cast<device uint16_t*>(out_va)[out_r] = hix2_f2h_bits(sum * (x_sc * rs));
                 }
             }
         }
