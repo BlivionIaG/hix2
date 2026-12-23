@@ -666,8 +666,8 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
                 const uint32_t col32 = kt >> 1;
                 const uint32_t sh0 = hix2_trellismx::csf_block_shift(desc, row0, col32);
                 const uint32_t sh1 = hix2_trellismx::csf_block_shift(desc, row1, col32);
-                G_PTR(int8_t) dst0 = reinterpret_cast<G_PTR(int8_t)>(&sW_i8[wave][n0][0]);
-                G_PTR(int8_t) dst1 = reinterpret_cast<G_PTR(int8_t)>(&sW_i8[wave][n0 + 8u][0]);
+                int8_t* dst0 = reinterpret_cast<int8_t*>(&sW_i8[wave][n0][0]);
+                int8_t* dst1 = reinterpret_cast<int8_t*>(&sW_i8[wave][n0 + 8u][0]);
                 dst0[2u * r + 0u] = static_cast<int8_t>(hix2_trellismx::lut_e2m1_x2(lut2, wins[0]) << sh0);
                 dst0[2u * r + 1u] = static_cast<int8_t>(hix2_trellismx::lut_e2m1_x2(lut2, wins[1]) << sh0);
                 dst0[2u * r + 8u] = static_cast<int8_t>(hix2_trellismx::lut_e2m1_x2(lut2, wins[2]) << sh0);
