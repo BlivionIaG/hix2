@@ -4161,7 +4161,7 @@ pub const Runner = struct {
 
                         const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
                         const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
-                        const use_i8_idx_now = rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                        const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
                         if (use_i8_idx_now) {
                             try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (m_tokens * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
                                 .src_f16_va = rk.q_idx_va,
@@ -4357,6 +4357,7 @@ pub const Runner = struct {
                                     });
                                     if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk, .ratio = ratio, .m_tokens = sub_m });
                                 }
+                            }
                         }
                     }
                 }
@@ -5060,38 +5061,34 @@ pub const Runner = struct {
                     const sw1 = sh_w1.?;
                     const sw3 = sh_w3.?;
                     const sw2 = lay.shared_w2.?;
-                    if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens <= 8 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0) {
+                    if (mtl != null and rk.w.quant_mode == .hi2_v6 and m_tokens == 1 and !lay.shared_w13_has_cb3 and lay.shared_w13_descs_va != 0) {
                         const sh_args = abi.Hix2V5GemvA8Args{
                             .x_i8_va = rk.x_i8_va,
                             .x_sc_va = rk.x_sc_va,
                             .desc_va = lay.shared_w13_descs_va,
                             .router_ids_va = 0,
                             .out_va = rk.gate_buf_va,
-                            .m_tokens = if (m_tokens == 1) 2 else m_tokens,
+                            .m_tokens = 2,
                             .out_stride = sh_inter_loc,
                             .expert_mod = 2,
-                            .x_src_div = if (m_tokens == 1) 2 else m_tokens,
+                            .x_src_div = 2,
                             .out_f32 = 0,
                             .use_slc = 0,
                         };
-                        if (m_tokens == 1) {
-                            const sh_both_p8 = sw1 == .hi2v6 and sw3 == .hi2v6 and
-                                (sw1.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                                (sw3.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                                sw1.hi2v6.desc.uniform_cid == 23 and sw3.hi2v6.desc.uniform_cid == 23 and
-                                sw1.hi2v6.desc.blk_k == 0 and sw3.hi2v6.desc.blk_k == 0;
-                            const sh_both_coal = sw1 == .hi2v6 and sw3 == .hi2v6 and
-                                self.isSoaCoalDesc(sw1.hi2v6.desc) and self.isSoaCoalDesc(sw3.hi2v6.desc);
-                            const m1_sh = if (sh_both_p8)
-                                self.selectM1KernelForDesc(rk, sw1.hi2v6.desc, true)
-                            else if (sh_both_coal and mtl.?.v6_gemv_a8_dsv41_soa_coal != null)
-                                M1KernelSel{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_coal.?, .blk = .{ 256, 1, 1 } }
-                            else
-                                self.selectM1Kernel(rk, !lay.shared_w13_has_cb3);
-                            try self.sub(rk, m1_sh.kd, .{ (sh_inter_loc + m1_sh.row_div - 1) / m1_sh.row_div, 2, 1 }, m1_sh.blk, sh_args);
-                        } else {
-                            try self.sub(rk, mtl.?.v6_wo_a_dsv41_sk16_m8, .{ (sh_inter_loc + 15) / 16, 2, 1 }, .{ 512, 1, 1 }, sh_args);
-                        }
+                        const sh_both_p8 = sw1 == .hi2v6 and sw3 == .hi2v6 and
+                            (sw1.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                            (sw3.hi2v6.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                            sw1.hi2v6.desc.uniform_cid == 23 and sw3.hi2v6.desc.uniform_cid == 23 and
+                            sw1.hi2v6.desc.blk_k == 0 and sw3.hi2v6.desc.blk_k == 0;
+                        const sh_both_coal = sw1 == .hi2v6 and sw3 == .hi2v6 and
+                            self.isSoaCoalDesc(sw1.hi2v6.desc) and self.isSoaCoalDesc(sw3.hi2v6.desc);
+                        const m1_sh = if (sh_both_p8)
+                            self.selectM1KernelForDesc(rk, sw1.hi2v6.desc, true)
+                        else if (sh_both_coal and mtl.?.v6_gemv_a8_dsv41_soa_coal != null)
+                            M1KernelSel{ .kd = mtl.?.v6_gemv_a8_dsv41_soa_coal.?, .blk = .{ 256, 1, 1 } }
+                        else
+                            self.selectM1Kernel(rk, !lay.shared_w13_has_cb3);
+                        try self.sub(rk, m1_sh.kd, .{ (sh_inter_loc + m1_sh.row_div - 1) / m1_sh.row_div, 2, 1 }, m1_sh.blk, sh_args);
                         try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
                             .gate_va = rk.gate_buf_va,
                             .up_va = rk.gate_buf_va + @as(u64, m_tokens) * sh_inter_loc * 2,
