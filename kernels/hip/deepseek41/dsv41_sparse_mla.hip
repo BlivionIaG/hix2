@@ -2084,9 +2084,11 @@ void hix2_ds41_indexer_score_i8_bm32_bn64_h4(Hix2Ds41IndexerScoreI8Args a) {
         #pragma unroll
         for (uint32_t hi = 0u; hi < kDs41IdxFastHTile; ++hi) {
             const uint32_t h = h0 + hi;
-            q_buf[hi] = (row_ok && h < a.n_heads)
-                ? q_i8_u4[(static_cast<uint64_t>(m0 + l_row) * a.n_heads + h) * kDs41IdxK16 + l_k4]
-                : make_uint4(0u, 0u, 0u, 0u);
+            uint4 qv = make_uint4(0u, 0u, 0u, 0u);
+            if (row_ok && h < a.n_heads) {
+                qv = q_i8_u4[(static_cast<uint64_t>(m0 + l_row) * a.n_heads + h) * kDs41IdxK16 + l_k4];
+            }
+            q_buf[hi] = qv;
         }
         if (tid < kDs41IdxFastHTile * kDs41IdxFastBM) {
             const uint32_t h = h0 + qw_h;
@@ -2692,9 +2694,11 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
                     const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
-                    kv_reg[b] = (key_row != nullptr && d + 3u < head_dim)
-                        ? *reinterpret_cast<G_CPTR(uint2)>(key_row + d)
-                        : make_uint2(0u, 0u);
+                    uint2 kv_tmp = make_uint2(0u, 0u);
+                    if (key_row != nullptr && d + 3u < head_dim) {
+                        kv_tmp = *reinterpret_cast<G_CPTR(uint2)>(key_row + d);
+                    }
+                    kv_reg[b] = kv_tmp;
                 }
             };
             auto store_f16_tile = [&](uint32_t buf, const uint2 (&kv_reg)[4], uint8_t valid_in) __attribute__((always_inline)) {

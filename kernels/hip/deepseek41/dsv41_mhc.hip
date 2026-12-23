@@ -545,7 +545,7 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
 
         for (uint32_t dv = dv0 + tid; dv < dv1; dv += 128u) {
             float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
-            #pragma unroll
+            #pragma nounroll
             for (uint32_t s = 0u; s < 4u; ++s) {
                 const uint32_t cv = s * h_v + dv;
                 float v0, v1, v2, v3;
@@ -569,16 +569,16 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
 
                 G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(fn + static_cast<uint64_t>(cv) * 4u);
                 #pragma unroll
-                for (int grp = 0; grp < 6; ++grp) {
-                    uint4 fv[4];
+                for (int grp = 0; grp < 12; ++grp) {
+                    uint4 fv[2];
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
+                    for (int j = 0; j < 2; ++j) {
                         fv[j] = hix2_load_uint4_slc(fn_p, use_slc_fn);
                         fn_p += dim4_v;
                     }
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int r = grp * 4 + j;
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = grp * 2 + j;
                         p[r] = fmaf(v0, __uint_as_float(fv[j].x),
                                fmaf(v1, __uint_as_float(fv[j].y),
                                fmaf(v2, __uint_as_float(fv[j].z),
@@ -602,7 +602,7 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
         const uint32_t d1 = d0 + q + ((ch < rem) ? 1u : 0u);
         for (uint32_t d = d0 + tid; d < d1; d += 128u) {
             float mix = 0.0f;
-            #pragma unroll
+            #pragma nounroll
             for (uint32_t s = 0u; s < 4u; ++s) {
                 const uint32_t c = s * h + d;
                 const float v = res_f32 ? res32[c] : hix2_h_bits2f(res16[c]);

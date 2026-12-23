@@ -2015,7 +2015,7 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
         G_PTR(float4) res4 = reinterpret_cast<G_PTR(float4)>(res_va) +
                              (static_cast<uint64_t>(m) * 4u * hidden + d0) / 4u;
         const uint64_t h4 = hidden >> 2;
-        #pragma unroll
+        #pragma nounroll
         for (uint32_t half = 0u; half < 2u; ++half) {
             const float4 r0 = res4[0ull * h4 + half];
             const float4 r1 = res4[1ull * h4 + half];
@@ -2044,7 +2044,7 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
         G_PTR(uint2) res2 = reinterpret_cast<G_PTR(uint2)>(res_va) +
                             (static_cast<uint64_t>(m) * 4u * hidden + d0) / 4u;
         const uint64_t h4 = hidden >> 2;
-        #pragma unroll
+        #pragma nounroll
         for (uint32_t half = 0u; half < 2u; ++half) {
             float r[4][4];
             #pragma unroll
