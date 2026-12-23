@@ -163,6 +163,11 @@ pub const KvState = struct {
         return estimateBytesForArch(mc, rcfg, arch_spec.specFor(.gfx1030), .kfd_aql);
     }
 
+    pub fn ringPerTokKeyBound(n_host_blocks: usize, causal_rows: u32, idx_topk: u32, has_sparse_sel: bool) usize {
+        const cap_causal: usize = @min(@as(usize, causal_rows), n_host_blocks);
+        return if (has_sparse_sel) @min(@as(usize, idx_topk), cap_causal) else cap_causal;
+    }
+
     pub fn ringSubBatchTokens(n_ring_slots: usize, per_tok_keys: usize, m_tokens: u32) error{KvRingTooSmall}!u32 {
         if (m_tokens == 0 or per_tok_keys == 0) return m_tokens;
         if (n_ring_slots < per_tok_keys) return error.KvRingTooSmall;
@@ -3903,10 +3908,8 @@ pub const Runner = struct {
                         const sel_va = if (idx_owner_opt) |io_slot| rk.selected_slots[io_slot] else 0;
                         const ks = &rkv.kv_stream.?;
                         const lo = ks.ownerLayout(ko);
-                        const per_tok_keys: usize = if (sel_va != 0)
-                            @intCast(idx_topk)
-                        else
-                            @intCast(@min((start_pos + m_tokens) / @max(ratio, 1), @as(u32, @intCast(lo.n_host_blocks))));
+                        const causal_rows: u32 = (start_pos + m_tokens) / @max(ratio, 1);
+                        const per_tok_keys: usize = KvState.ringPerTokKeyBound(lo.n_host_blocks, causal_rows, idx_topk, sel_va != 0);
                         const sub_m_max: u32 = try KvState.ringSubBatchTokens(lo.n_ring_slots, per_tok_keys, m_tokens);
                         const ring_k = if (rkv.main_kv_is_i8) rk.k.sparse_mla_mqa8_splitk_i8_ring.? else rk.k.sparse_mla_mqa8_splitk_ring.?;
                         const need_mid_win_store = (sub_m_max < m_tokens);
@@ -6269,4 +6272,11 @@ test "deepseek41 ringSubBatchTokens partitions prefill batches exceeding n_ring_
     try std.testing.expectEqual(@as(u32, 10), off);
     // Single token exceeding n_ring_slots returns KvRingTooSmall instead of dropping keys.
     try std.testing.expectError(error.KvRingTooSmall, KvState.ringSubBatchTokens(256, 512, 4));
+    // When n_host_blocks < idx_topk, cap selected-key bound to available host rows & causal rows.
+    const capped_host = KvState.ringPerTokKeyBound(256, 400, 512, true);
+    try std.testing.expectEqual(@as(usize, 256), capped_host);
+    try std.testing.expectEqual(@as(u32, 1), try KvState.ringSubBatchTokens(256, capped_host, 4));
+    const capped_causal = KvState.ringPerTokKeyBound(1024, 64, 512, true);
+    try std.testing.expectEqual(@as(usize, 64), capped_causal);
+    try std.testing.expectEqual(@as(u32, 4), try KvState.ringSubBatchTokens(256, capped_causal, 8));
 }
