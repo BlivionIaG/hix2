@@ -396,9 +396,6 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
         c.moe_token_alpha = model_config.parseMoeTokenAlphaMode(raw) orelse return error.InvalidArgs;
         c.moe_token_alpha_explicit = true;
     }
-    if (util_mod.env.getMoeAdaptiveSkipRaw(em)) |raw| {
-        c.moe_adaptive_skip = moe_adaptive_skip.parseMode(raw) orelse return error.InvalidArgs;
-    }
 }
 
 fn isTestSuiteName(s: []const u8) bool {
@@ -1111,7 +1108,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Test-Time MoE Top-k Scaling (Ebing & Glavas, arXiv:2612.13386, EMNLP 2026 Eq. 4):
             \\  --moe-topk <1..16>                Override active routed experts/token on qwen4_moe (env: HIX2_MOE_TOPK)
             \\  --moe-token-alpha <auto|on|off>   Token-alpha norm rescaling: auto enables when r != k_trained (env: HIX2_MOE_TOKEN_ALPHA, default: auto)
-            \\  --moe-adaptive-skip <off|auto>    ACE/ASET entropy-weighted expert skipping via HIX2_MOE_SKIP_EID (env: HIX2_MOE_ADAPTIVE_SKIP=0|1, default: off)
+            \\  --moe-adaptive-skip <off|auto>    ACE/ASET entropy-weighted expert skipping via HIX2_MOE_SKIP_EID (default: off)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -2091,15 +2088,14 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.off, c.moe_adaptive_skip);
     }
     {
-        var env_map = std.StringHashMap([]const u8).init(std.testing.allocator);
-        defer env_map.deinit();
-        try env_map.put("HIX2_MOE_ADAPTIVE_SKIP", "1");
         var c = CliConfig{};
-        try applyEnv(&c, env_map);
-        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.auto, c.moe_adaptive_skip);
-        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip=off" };
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip=auto" };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.auto, c.moe_adaptive_skip);
+        const argv_off = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--moe-adaptive-skip", "off" };
+        var it_off = SliceArgIter{ .items = &argv_off };
+        try applyArgs(&c, &it_off, &disc.writer);
         try std.testing.expectEqual(moe_adaptive_skip.MoeAdaptiveSkipMode.off, c.moe_adaptive_skip);
     }
     {
