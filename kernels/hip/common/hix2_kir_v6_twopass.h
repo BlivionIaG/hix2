@@ -1243,25 +1243,28 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
         }
         {
             V6SetPrioScope<1> prio_sdot;
-            uint4 ar0 = *reinterpret_cast<const uint4*>(&sA[0][swz_idx(0, m_lds)]);
-            uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[0][swz_idx(0, n_lds0)]);
-            uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[0][swz_idx(0, n_lds1)]);
-            #pragma unroll 2
-            for (int kk = 0; kk < 15; ++kk) {
-                sdot_half(ar0, wr0, 0);
-                wr0 = *reinterpret_cast<const uint4*>(&sW[kk + 1][swz_idx(kk + 1, n_lds0)]);
-                const uint4 ar1 = *reinterpret_cast<const uint4*>(&sA[kk + 1][swz_idx(kk + 1, m_lds)]);
-                v6_sched_group<kV6SchedDsRead, 2, 1>();
-                __builtin_amdgcn_sched_barrier(0);
-                sdot_half(ar0, wr1, 4);
-                wr1 = *reinterpret_cast<const uint4*>(&sW[kk + 1][swz_idx(kk + 1, n_lds1)]);
-                v6_sched_group<kV6SchedMma, 16, 1>();
-                __builtin_amdgcn_sched_barrier(0);
-                ar0 = ar1;
+            #pragma unroll 1
+            for (int k4 = 0; k4 < 4; ++k4) {
+                const int kk_base = k4 << 2;
+                const int swz_xor = k4 << 3;
+                const int m_swz = m_lds ^ swz_xor;
+                const int n_swz0 = n_lds0 ^ swz_xor;
+                #pragma unroll 2
+                for (int kc = 0; kc < 4; ++kc) {
+                    const int kk = kk_base + kc;
+                    const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[kk][m_swz]);
+                    {
+                        const uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[kk][n_swz0]);
+                        sdot_half(ar_cur, wr0, 0);
+                    }
+                    {
+                        const uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[kk][n_swz0 + 4]);
+                        v6_sched_group<kV6SchedDsRead, 2, 1>();
+                        sdot_half(ar_cur, wr1, 4);
+                        v6_sched_group<kV6SchedMma, 32, 1>();
+                    }
+                }
             }
-            sdot_half(ar0, wr0, 0);
-            sdot_half(ar0, wr1, 4);
-            v6_sched_group<kV6SchedMma, 32, 1>();
         }
         if (has_next) {
             __syncthreads();
