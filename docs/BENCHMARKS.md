@@ -63,10 +63,10 @@ Measured on **`8× Radeon PRO V620`** (`gfx1030`, `4+4` PLX `cb/d9`, `--backend 
   - `128K` (`130,153` tok): **`1,141.1 tok/s`** (`114.059s` TTFT, dec `31.22 tok/s`, ITL `p50/p95=34.5/34.7 ms`, needle `V620-1956E4-94` **PASS**).
   - `200K` (`201,533` tok): **`1,075.0 tok/s`** (`187.468s` TTFT, dec `29.28 tok/s`, ITL `p50/p95=36.6/37.1 ms`, needle `V620-D9FDFC-94` **PASS**).
   - `255K` (`254,743` tok): **`1,038.6 tok/s`** (`245.273s` TTFT, dec `25.67 tok/s`, ITL `p50/p95=38.6/45.7 ms`, needle `V620-A67F50-94` **PASS**; `85.2%` prefill retention `64K→255K`).
-- **Decode & Concurrency (`c=1` / `c=4` / `mixed`):**
+- **Decode (`c=1`) & Queued Single-Slot Observations (`max_seqs=1` — serialized queue only, not multi-slot concurrent guard; Wave 2 `#239` lifts `max_seqs=2`):**
   - `code512`: **`36.94 tok/s`** (`p50/p95/p99=27.0/27.9/28.4 ms`); `dec_16k_256` *(early EOS at `13` tok)*: `38.27 tok/s` (`pf=1,260.2 tok/s`); `dec_64k_256` *(early EOS at `30` tok)*: `33.10 tok/s` (`pf=1,204.0 tok/s`); `math512` emitted early EOS at token `1` on raw completion prompt (`0.348s` TTFT; Engram coherence prompt `17 * 23 + 41` → `432`).
-  - `c=4` (`4K→256`, queued): `19.83 wall tok/s`, per-req `[36.28, 37.07, 38.51, 37.71] tok/s` (`p50/p95=27.1/28.4 ms`).
-  - `mixed` (`1dec_4k + 1cold_16k`, queued): `bg_pf=709.4 tok/s`, dec **`36.65 tok/s`** (`p50/p95=27.3/28.1 ms`, **`0` stalls `>250ms`**).
+  - Queued `c=4` (`4K→256`, `max_seqs=1` queue behavior, not a multi-slot concurrency guard): `19.83 wall tok/s`, per-req `[36.28, 37.07, 38.51, 37.71] tok/s` (`p50/p95=27.1/28.4 ms`).
+  - Queued `mixed` (`1dec_4k + 1cold_16k`, `max_seqs=1` queue behavior, not a multi-slot concurrency guard): `bg_pf=709.4 tok/s`, dec `36.65 tok/s` (`p50/p95=27.3/28.1 ms`, `0` stalls `>250ms`).
 - **`TP=8` Hierarchical P2P & Roofline Microbenches (`8× V620`):**
   - `hix2 test p2p --backend kfd --gpus 0,1,2,3,4,5,6,7` (post-`352cf518` `p2p_allreduce.hip`): ALL suites (`f16`, `ti8_f16`, `f32`, `pipe_f16`, `coded_u4_{f16,bf16}`, `host_mailbox`, `ag`, `argmax`) **PASS** (`max_abs=0.000e0`, `rank_diff_bytes=0`, `aborts=0`, `ev=0`). `ar_64KB_f16`: `p50=74.00 us` (`6.20 GB/s`) vs flat `130.94 us` (`3.50 GB/s`, **`1.77×`**); `hix2_p2p_hier_4x2_allreduce_f16` `vgpr=35/96`, `spill=0v/0s`, `lds=20B`, `scratch=0B`.
   - V620 microbenches: `indexer_score_i8_bm64` `50.77 TOPS` (`64K`) / `46.61 TOPS` (`262K`), compact `16K` `topk_radix` `3.40–4.32×`, `mhc_gates` `1.97×`, `router_gemm_i8` `3.29×`, `dspark_concat_taps` `3.58×`, `cid=6 m=1` `3.35×`, `bm32_bn128` `2.69×`.
@@ -385,7 +385,7 @@ Measured on **RX 7900 XTX (`gfx1100`, `24 GiB`, `192.168.1.133`)** (`--kv-cache 
 - **Inkling-2-Mini-3.5bpw (`PR #227` `262K` ABBA `A1/B1/B2/A2`, `chunk=768`, `megakernel=true`):**
   - Decode (`c=1`): `math512 = 99.81 → 99.81 tok/s`, `code512 = 99.40 → 99.02 tok/s`; `c=4` agg: `72.81 → 73.32 tok/s (+0.7%)`; `mixed` during-PF p95: `262.03 → 259.97 ms (+0.8%)`.
   - Cold PF TTFT (`64K→256K`): `24.81s → 24.32s (+2.0%)`, `64.19s → 62.97s (+1.9%)`, `127.69s → 124.47s (+2.6%)`, `192.30s → 185.91s (+3.4%)` (`256K` eff `1,315.07 → 1,361.55 tok/s`); `12/12` needles **PASS**.
-  - Zero-LDS `DPP` + RDNA3 `VOPD` follow-up (`PR #233`, `51c8b8cf`, `A1→B1`): `math512 = 99.63 → 101.03 tok/s (+1.4%)`, `code512 = 98.81 → 100.45 tok/s (+1.7%)`, `c4_4k = 72.62 → 73.81 tok/s (+1.6%)`, `128K/200K/256K` needles **PASS**; **`DSPARK_BENCH` (`ctx=131072`):** `K=2` `6.733 → 4.790 ms` (`backbone_p50 6.348 → 4.398 ms`, **`1.44×`**) & `K=7` `6.894 → 5.001 ms` (`backbone_p50 6.159 → 4.265 ms`, **`1.44×`**); `megakernel_48v` (`ctx=2048`): `fp16 110.55 → 113.31 tok/s`, `w8a16_i8kv 136.87 → 138.59 tok/s`.
+  - Zero-LDS `DPP` + RDNA3 `VOPD` follow-up (`PR #233`, `51c8b8cf` — single-pair `A1` vs `B1` serving observation and single-run microbenches, provisional pending full ABBA repeat; see Section 5 for full `2×2` `LFM3-Omni` ABBA): `math512 = 99.63` (`A1`) / `101.03 tok/s` (`B1`), `code512 = 98.81` (`A1`) / `100.45 tok/s` (`B1`), `c4_4k = 72.62` (`A1`) / `73.81 tok/s` (`B1`), `128K/200K/256K` needles **PASS**; single-run `DSPARK_BENCH` (`ctx=131072`): `K=2` `6.733` (`A`) vs `4.790 ms` (`B`, `backbone_p50` `6.348` vs `4.398 ms`) & `K=7` `6.894` (`A`) vs `5.001 ms` (`B`, `backbone_p50` `6.159` vs `4.265 ms`); single-run `megakernel_48v` (`ctx=2048`): `fp16` `110.55` vs `113.31 tok/s`, `w8a16_i8kv` `136.87` vs `138.59 tok/s`.
 - **Muse-Glimmer-1.5 (`30B`, `FITQ` + `DFlash-2`, `PR #227` `262K` ABBA `A1/B1/B2/A2`, `chunk=512→1024`, `bq8`, `MAX_ATTN_SPLITS=48`):**
   - Cold PF TTFT: `16K` `13.16s → 12.06s (+9.2%)`, `64K` `63.88s → 59.53s (+7.3%)`, `128K` `166.82s → 144.07s (+15.8%)`, `200K` `320.77s → 278.31s (+15.3%)`, `256K` `472.76s → 397.33s (+19.0%)` (`256K` eff `534.58 → 636.06 tok/s`, **`+19.0%`**); `12/12` needles **PASS**.
   - Verify ITL p95: `64K` `43.50 → 40.89 ms`, `128K` `51.09 → 46.20 ms`, `200K` `61.70 → 54.27 ms`, `256K` `69.50 → 58.23 ms (+19.4%)`; `c=4` agg decode `60.64 → 60.82 tok/s`, `mixed` during-PF p95 `486.90 → 474.42 ms` (`math512`/`code512` step ITL p95 `31.96/31.69 ms`).
@@ -492,7 +492,7 @@ Measured on **RX 7900 XTX (`gfx1100`, `192.168.1.133`)** after replacing LDS `ds
   - `math512` `237.06 →` **`238.87 tok/s`** (`+0.8%`), `code512` `236.90 →` **`238.94 tok/s`** (`+0.9%`).
   - `pf16k` TTFT `1.18s →` **`1.13s`** (`+4.2%`); `pf64k` TTFT `9.07s (6,991.9 tok/s) →` **`8.40s (7,543.3 tok/s)`** (**`+7.9%` faster**).
   - `mixed` ITL p95 `37.78 →` **`35.40 ms`** (`-6.3%`).
-- **`lfm3-bench` (`prefill 16384`):** `1,060.0 → 1,012.3..1,017.5 ms` (`15,456 → 16,103..16,185 tok/s`).
+- **`lfm3-bench` (`prefill 16384`, single-run microbench):** `1,060.0 ms` (`15,456 tok/s`, baseline) vs `1,012.3..1,017.5 ms` (`16,103..16,185 tok/s`, `PR #233`).
 
 ---
 
