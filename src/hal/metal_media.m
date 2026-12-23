@@ -370,6 +370,20 @@ int32_t hix2_metal_media_decode_image(
         if (!cs) cs = CGColorSpaceCreateDeviceRGB();
         CGImageAlphaInfo ai = CGImageGetAlphaInfo(img);
         bool opaque = (ai == kCGImageAlphaNone || ai == kCGImageAlphaNoneSkipFirst || ai == kCGImageAlphaNoneSkipLast);
+        if (!opaque) {
+            uint8_t* px_base = (uint8_t*)base;
+            for (uint32_t y = 0; y < h; y++) {
+                uint8_t* row = px_base + (size_t)y * stride;
+                uint32_t yb = y >> 3;
+                for (uint32_t x = 0; x < w; x++) {
+                    uint8_t bg = (uint8_t)((((x >> 3) + yb) & 1u) ? 153u : 204u);
+                    row[x * 4 + 0] = bg;
+                    row[x * 4 + 1] = bg;
+                    row[x * 4 + 2] = bg;
+                    row[x * 4 + 3] = 255u;
+                }
+            }
+        }
         CGBitmapInfo bmi = kCGBitmapByteOrder32Little | (opaque ? kCGImageAlphaNoneSkipFirst : kCGImageAlphaPremultipliedFirst);
         CGContextRef cg = CGBitmapContextCreate(base, w, h, 8, stride, cs, bmi);
         CGColorSpaceRelease(cs);
@@ -417,7 +431,7 @@ int32_t hix2_metal_media_decode_image(
                 break;
         }
 
-        CGContextSetBlendMode(cg, kCGBlendModeCopy);
+        CGContextSetBlendMode(cg, opaque ? kCGBlendModeCopy : kCGBlendModeNormal);
         CGContextDrawImage(cg, CGRectMake(0, 0, (CGFloat)raw_w, (CGFloat)raw_h), img);
         CGContextRelease(cg);
         CVPixelBufferUnlockBaseAddress(pb, 0);

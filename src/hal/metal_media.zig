@@ -569,4 +569,77 @@ test "metal_media BGRA surface roundtrip, TMU patchify, VTPixelTransfer and VT i
     const heic_surf = try mctx.decodeImage(heic_bytes, false);
     defer heic_surf.deinit();
     try std.testing.expectEqual(w, (try heic_surf.info()).width);
+
+    // 6. Transparent RGBA PNG decoded via ImageIO composites onto 8x8 204/153 checkerboard
+    const png_bytes = try buildTestRgbaPng16x16(alloc);
+    defer alloc.free(png_bytes);
+    const png_surf = try mctx.decodeImage(png_bytes, false);
+    defer png_surf.deinit();
+    const png_rgb = try png_surf.toRgbAlloc(alloc, &mctx);
+    defer alloc.free(png_rgb);
+    // Pixel (0,0) transparent -> 204; pixel (8,0) transparent -> 153; pixel (0,8) opaque (10,20,30) -> (10,20,30)
+    try std.testing.expect(@abs(@as(i32, png_rgb[0]) - 204) <= 1);
+    try std.testing.expect(@abs(@as(i32, png_rgb[8 * 3]) - 153) <= 1);
+    try std.testing.expect(@abs(@as(i32, png_rgb[(8 * 16) * 3 + 0]) - 10) <= 1);
+    try std.testing.expect(@abs(@as(i32, png_rgb[(8 * 16) * 3 + 1]) - 20) <= 1);
+    try std.testing.expect(@abs(@as(i32, png_rgb[(8 * 16) * 3 + 2]) - 30) <= 1);
+}
+
+fn appendPngChunk(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, tag: *const [4]u8, payload: []const u8) !void {
+    var len_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_be, @intCast(payload.len), .big);
+    try buf.appendSlice(alloc, &len_be);
+    try buf.appendSlice(alloc, tag);
+    try buf.appendSlice(alloc, payload);
+    var crc = std.hash.Crc32.init();
+    crc.update(tag);
+    crc.update(payload);
+    var crc_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_be, crc.final(), .big);
+    try buf.appendSlice(alloc, &crc_be);
+}
+
+fn buildTestRgbaPng16x16(alloc: std.mem.Allocator) ![]u8 {
+    // 16x16 RGBA scanlines: 16 rows * (1 filter byte + 16*4 RGBA bytes) = 1040 bytes raw
+    var raw: [16 * 65]u8 = undefined;
+    for (0..16) |y| {
+        const ro = y * 65;
+        raw[ro] = 0; // filter None
+        for (0..16) |x| {
+            const p = ro + 1 + x * 4;
+            if (y < 8) {
+                raw[p + 0] = 255;
+                raw[p + 1] = 0;
+                raw[p + 2] = 0;
+                raw[p + 3] = 0; // fully transparent
+            } else {
+                raw[p + 0] = 10;
+                raw[p + 1] = 20;
+                raw[p + 2] = 30;
+                raw[p + 3] = 255; // fully opaque
+            }
+        }
+    }
+    var zlib_buf: [2 + 5 + raw.len + 4]u8 = undefined;
+    zlib_buf[0] = 0x78;
+    zlib_buf[1] = 0x01;
+    zlib_buf[2] = 0x01; // BFINAL=1, BTYPE=00 (stored)
+    std.mem.writeInt(u16, zlib_buf[3..5], raw.len, .little);
+    std.mem.writeInt(u16, zlib_buf[5..7], ~@as(u16, raw.len), .little);
+    @memcpy(zlib_buf[7..][0..raw.len], &raw);
+    const adler = std.hash.Adler32.hash(&raw);
+    std.mem.writeInt(u32, zlib_buf[7 + raw.len ..][0..4], adler, .big);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "\x89PNG\r\n\x1a\n");
+    var ihdr: [13]u8 = @splat(0);
+    std.mem.writeInt(u32, ihdr[0..4], 16, .big);
+    std.mem.writeInt(u32, ihdr[4..8], 16, .big);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    try appendPngChunk(&out, alloc, "IHDR", &ihdr);
+    try appendPngChunk(&out, alloc, "IDAT", &zlib_buf);
+    try appendPngChunk(&out, alloc, "IEND", &.{});
+    return out.toOwnedSlice(alloc);
 }
