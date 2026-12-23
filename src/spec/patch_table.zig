@@ -51,17 +51,26 @@ pub fn applyStepPatchToSlice(
     patches: []const aql_graph.PatchSlot,
     args: SpecStepPatchArgs,
 ) void {
-    const anchors = [_]u32{args.anchor_tok};
-    const seeds = [_]u64{args.seed};
-    const ks = [_]u32{args.active_k};
-    const banks = [_]u32{args.bank_idx};
-    aql_graph.applyPatchesToSliceWithContext(hp, patches, &.{}, .{
-        .spec_anchor_tok_per_seq = &anchors,
-        .spec_seed_per_seq = &seeds,
-        .spec_block_mask_va = args.block_mask_va,
-        .spec_active_k_per_seq = &ks,
-        .spec_bank_idx_per_seq = &banks,
-    });
+    if (patches.len == 0) return;
+    for (patches) |slot| {
+        switch (slot.kind) {
+            .spec_anchor_tok_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], args.anchor_tok, .little),
+            .spec_seed_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], args.seed, .little),
+            .spec_block_mask_va_u64 => {
+                if (args.block_mask_va) |va| {
+                    std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], va, .little);
+                }
+            },
+            .spec_active_k_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], args.active_k, .little),
+            .spec_bank_idx_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], args.bank_idx, .little),
+            else => {},
+        }
+    }
+    if (@import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("sfence" ::: .{ .memory = true });
+    } else {
+        asm volatile ("" ::: .{ .memory = true });
+    }
 }
 
 test "patch_table updates Hix2SpecVerifyDesc and Hix2SpecRollbackDesc in place" {
@@ -88,4 +97,30 @@ test "patch_table updates Hix2SpecVerifyDesc and Hix2SpecRollbackDesc in place" 
     try std.testing.expectEqual(@as(u32, 3), vdesc.base_bank);
     try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_1000), vdesc.block_mask_va);
     try std.testing.expectEqual(@as(u32, 3), rdesc.fallback_bank);
+}
+
+test "patch_table applies scalar step args for nonzero seq_idx slots" {
+    var ka: [256]u8 align(16) = @splat(0);
+    const v_off: u32 = 0;
+    const r_off: u32 = 128;
+    const v_slots = verifyDescPatchSlots(v_off, 3);
+    const r_slot = rollbackDescPatchSlot(r_off, 3);
+    const all_slots = v_slots ++ [_]aql_graph.PatchSlot{r_slot};
+
+    applyStepPatchToSlice(&ka, &all_slots, .{
+        .anchor_tok = 42,
+        .seed = 0xDEAD_BEEF_CAFE_BABE,
+        .active_k = 6,
+        .bank_idx = 2,
+        .block_mask_va = 0x9000_0000_0000_2000,
+    });
+
+    const vdesc: *const abi.Hix2SpecVerifyDesc = @ptrCast(@alignCast(&ka[v_off]));
+    const rdesc: *const abi.Hix2SpecRollbackDesc = @ptrCast(@alignCast(&ka[r_off]));
+    try std.testing.expectEqual(@as(u32, 42), vdesc.anchor_tok);
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_CAFE_BABE), vdesc.seed);
+    try std.testing.expectEqual(@as(u32, 6), vdesc.active_k);
+    try std.testing.expectEqual(@as(u32, 2), vdesc.base_bank);
+    try std.testing.expectEqual(@as(u64, 0x9000_0000_0000_2000), vdesc.block_mask_va);
+    try std.testing.expectEqual(@as(u32, 2), rdesc.fallback_bank);
 }
