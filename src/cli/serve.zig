@@ -3060,6 +3060,14 @@ fn computeInkling2ExtraScratch(mc: model_config.ModelConfig, tp_world: u32, avai
     return if (extra_req > 0 and extra_req <= avail_budget / 8) extra_req else res_slack;
 }
 
+pub fn resolveInkling2ServeSpeculatorMode(
+    requested: continuous_batch.SpeculatorMode,
+    enforce_zero_eager_decode: bool,
+) continuous_batch.SpeculatorMode {
+    if (enforce_zero_eager_decode) return .none;
+    return requested;
+}
+
 pub fn resolveInkling2PlacementPlan(
     pack: Inkling2PackSizing,
     mc: model_config.ModelConfig,
@@ -3349,6 +3357,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
         return error.InvalidArgs;
     }
+    const effective_spec_mode = resolveInkling2ServeSpeculatorMode(c.speculator_mode, true);
+    if (pack.has_dspark and c.speculator_mode == .dspark and effective_spec_mode == .none) {
+        try out.print("[hix2-serve] DSpark speculative decode is disabled under strict zero-eager serve until verifier graph capture lands; falling back to --speculator none\n", .{});
+    }
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const placement = resolveInkling2PlacementPlan(
         pack,
@@ -3357,7 +3369,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         min_vram_bytes,
         c.gpu_mem_util,
         opts.kv_cache_mode,
-        c.speculator_mode,
+        effective_spec_mode,
         c.max_active_seqs,
         c.max_seq_len_opt,
         c.no_vision,
@@ -3389,7 +3401,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .rank0_vram_bytes = min_vram_bytes,
         .gpu_mem_utilization = c.gpu_mem_util,
         .kv_mode = opts.kv_cache_mode,
-        .speculator_mode = c.speculator_mode,
+        .speculator_mode = effective_spec_mode,
         .max_active_seqs = c.max_active_seqs,
         .vision_max_cells = vis_cells_budget,
         .explicit_max_seq_len = c.max_seq_len_opt,
@@ -3490,7 +3502,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .kv_mode = opts.kv_cache_mode,
         .dense_mode = .auto,
         .moe_prefill_act = opts.moe_prefill_act,
-        .speculator_mode = c.speculator_mode,
+        .speculator_mode = effective_spec_mode,
         .vcn_mode = .auto,
         .enable_megakernel = true,
         .enable_graphs = true,
@@ -4857,6 +4869,10 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
         const edge_hr = computeInkling2RuntimeHeadroom(mc, .int8_per32, 2, 4, 0) + edge_explicit.extra_prefill_scratch_bytes;
         try std.testing.expect(edge_explicit.active_weights_per_rank + edge_hr + edge_kv <= edge_avail);
     }
+
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.auto, true));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.dspark, true));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.auto, resolveInkling2ServeSpeculatorMode(.auto, false));
 }
 
 test {

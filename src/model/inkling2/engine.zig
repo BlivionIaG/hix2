@@ -2698,7 +2698,7 @@ pub const ContinuousBatchEngine = struct {
             try self.syncAllPagerTables();
             var h = try self.gatherExecHandles(false);
 
-            var all_can_spec = self.enable_dspark and
+            var all_can_spec = self.enable_dspark and !self.b_ws.enforce_zero_eager_decode and
                 (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
                 (self.p3_k.batch_copy_u32 != null);
             if (all_can_spec and n_dec == 1) {
