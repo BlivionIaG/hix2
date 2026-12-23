@@ -198,6 +198,7 @@ const DecodePatch = struct {
 
 const DecodeParityGraph = struct {
     segs: [3]?aql_graph.AqlGraph = .{ null, null, null },
+    seg_slot_masks: [3]u32 = .{ 0, 0, 0 },
     seg_count: u8 = 0,
     patches: std.ArrayList(DecodePatch) = std.ArrayList(DecodePatch).empty,
 
@@ -206,6 +207,7 @@ const DecodeParityGraph = struct {
             if (sg.*) |*g| g.deinit();
             sg.* = null;
         }
+        self.seg_slot_masks = .{ 0, 0, 0 };
         self.seg_count = 0;
         self.patches.deinit(allocator);
         self.patches = std.ArrayList(DecodePatch).empty;
@@ -1339,8 +1341,13 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
     fn replaySegmentedGraph(self: *Runner, dg: *const DecodeParityGraph, engram_async: ?*const AsyncEngramState) !void {
         var si: u8 = 0;
         while (si < dg.seg_count) : (si += 1) {
-            if (si > 0) {
-                if (engram_async) |ea_st| try ea_st.waitSlot(si - 1);
+            if (engram_async) |ea_st| {
+                var mask = dg.seg_slot_masks[si];
+                while (mask != 0) {
+                    const slot: usize = @ctz(mask);
+                    try ea_st.waitSlot(slot);
+                    mask &= mask - 1;
+                }
             }
             const is_last = (si + 1 == dg.seg_count);
             try self.device.replayGraph(self.q, &(dg.segs[si].?), if (is_last) self.sig else null);
@@ -1432,14 +1439,17 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             if (!self.rcfg.allow_no_engram) {
                 if (lay.engram) |el| {
                     if (capture_dg) |dg| {
-                        if (el.slot < 2 and cur_seg < @as(u8, @intCast(el.slot + 1))) {
-                            const next_seg: u8 = @intCast(el.slot + 1);
+                        if (cur_seg < 2) {
+                            const next_seg: u8 = cur_seg + 1;
                             seg_splits[next_seg - 1] = dg.patches.items.len;
                             try self.device.endGraphCapture(self.q);
                             dg.segs[next_seg] = try aql_graph.AqlGraph.init(self.allocator, self.device, 0, if (next_seg == 2) 512 * 1024 else 256 * 1024);
                             cur_seg = next_seg;
                             active_graph = &dg.segs[cur_seg];
                             try self.device.beginGraphCapture(self.q, &(dg.segs[cur_seg].?));
+                        }
+                        if (el.slot < 32) {
+                            dg.seg_slot_masks[cur_seg] |= (@as(u32, 1) << @intCast(el.slot));
                         }
                     } else if (engram_async) |ea_st| {
                         self.device.flushQueue(self.q);
@@ -3233,6 +3243,7 @@ test "deepseek41 DecodeParityGraph deinit resets graph and patches for slot reus
     pg.deinit(allocator);
     try std.testing.expect(pg.segs[0] == null);
     try std.testing.expectEqual(@as(u8, 0), pg.seg_count);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, &pg.seg_slot_masks);
     try std.testing.expectEqual(@as(usize, 0), pg.patches.items.len);
     try pg.patches.append(allocator, .{ .ka_off = 8, .kind = .idx_score_nax, .m_tokens = 6, .seg_idx = 2 });
     pg.deinit(allocator);

@@ -456,7 +456,10 @@ pub fn runTestDeepSeekEngramMtp(
             try arena.copyOut(device, std.mem.sliceAsBytes(got_mqa), out_s);
             var mqa_err: f64 = 0.0;
             for (got, got_mqa) |rv, gv| {
-                const diff = @abs(f16BitsToF64(rv) - f16BitsToF64(gv));
+                const rf = f16BitsToF64(rv);
+                const gf = f16BitsToF64(gv);
+                if (!std.math.isFinite(rf) or !std.math.isFinite(gf)) return error.ParityMismatch;
+                const diff = @abs(rf - gf);
                 if (diff > mqa_err) mqa_err = diff;
             }
             if (!(mqa_err < 1e-3)) return error.ParityMismatch;
@@ -581,7 +584,9 @@ pub fn runTestDeepSeekEngramMtp(
             try arena.copyOut(device, std.mem.sliceAsBytes(sgot), sl_s);
             var serr: f64 = 0.0;
             for (sgot, slog_f64) |g, r| {
-                const diff = @abs(@as(f64, g) - r);
+                const gf: f64 = g;
+                if (!std.math.isFinite(gf) or !std.math.isFinite(r)) return error.ParityMismatch;
+                const diff = @abs(gf - r);
                 if (diff > serr) serr = diff;
             }
             if (!(serr < 1e-3)) return error.ParityMismatch;

@@ -1877,7 +1877,7 @@ pub const MtpRuntime = struct {
             for (0..b) |bi| {
                 const lrow_va = self.logits_s.va + @as(u64, bi) * v_sz * 4;
                 const emb_out_va = self.markov_embeds_va + @as(u64, bi) * self.mw.markov_rank * 2;
-                try self.sub(self.mk.markov_bias_step.?, .{ (v_sz + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
+                try self.sub(self.mk.markov_bias_step.?, .{ (v_sz + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
                     .markov_embed_va = self.mw.markov_embed_va,
                     .markov_head_va = self.mw.markov_head_va,
                     .logits_va = lrow_va,
