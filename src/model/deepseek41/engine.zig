@@ -613,7 +613,16 @@ pub const DeepSeek41Engine = struct {
             const chunk = @min(rem, self.cfg.max_chunk);
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
             const start_pos = sl.processed_pos;
-            const greedy = try self.rn.forwardStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null);
+            const next_pos = sl.processed_pos + chunk;
+            const next_hint: ?ds41_runner.EngramPrefetchHint = if (rem > chunk) blk_nh: {
+                const next_chunk = @min(rem - chunk, self.cfg.max_chunk);
+                break :blk_nh .{
+                    .tokens = sl.history.items[next_pos .. next_pos + next_chunk],
+                    .start_pos = @intCast(next_pos),
+                    .ngram_opt = &sl.ngram,
+                };
+            } else null;
+            const greedy = try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
                     try mr.seedFromTaps(mk, self.rn.dspark_taps_va, @intCast(chunk), @intCast(start_pos));
