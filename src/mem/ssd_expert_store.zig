@@ -195,6 +195,7 @@ pub const SsdExpertStore = struct {
     entries: []SlabEntry,
     io_ring: vpage.DirectIoRing,
     io_buf: []align(DISK_ALIGN) u8,
+    batch_in_flight: bool = false,
     stats: StoreStats = .{},
     p2p_report: ?P2pDmaReport = null,
 
@@ -479,7 +480,10 @@ pub const SsdExpertStore = struct {
 
     /// Submit up to `MAX_BATCH_OPS` (64) aligned expert reads asynchronously via `io_uring`
     /// (falls back to synchronous `pread` on macOS or when `io_uring` is unavailable).
+    /// Only one asynchronous `io_uring` batch may be outstanding per store so per-batch
+    /// CQE indices cannot collide (`error.BatchInFlight` is returned otherwise).
     pub fn submitReadBatch(self: *SsdExpertStore, reqs: []const ReadReq) !PendingBatch {
+        if (self.batch_in_flight) return error.BatchInFlight;
         if (reqs.len == 0) return .{ .ops = &.{}, .entries = &.{}, .reqs = &.{}, .pending_cqes = 0 };
         if (reqs.len > MAX_BATCH_OPS) return error.BatchTooLarge;
 
@@ -504,6 +508,7 @@ pub const SsdExpertStore = struct {
 
         const pending = try self.io_ring.submitBatchAsync(self.fd, ops);
         if (pending > 0) {
+            self.batch_in_flight = true;
             self.stats.uring_batches += 1;
         } else {
             self.stats.fallback_batches += 1;
@@ -518,7 +523,10 @@ pub const SsdExpertStore = struct {
     }
 
     pub fn waitReadBatch(self: *SsdExpertStore, batch: *PendingBatch) !void {
-        defer batch.deinit(self.allocator);
+        defer {
+            if (batch.pending_cqes > 0) self.batch_in_flight = false;
+            batch.deinit(self.allocator);
+        }
         if (batch.ops.len == 0) return;
         try self.io_ring.waitBatch(self.fd, batch.ops, batch.pending_cqes);
 
@@ -1160,4 +1168,69 @@ test "P2PDMA probe parser classifies p2pdma_direct, dmabuf_bar1_bounce, and pinn
     var r_ram = try probeP2pDmaAt(allocator, io, true, pci_p, missing_p, missing_p, missing_p);
     defer r_ram.deinit(allocator);
     try std.testing.expectEqual(P2pTransport.pinned_ram_bounce, r_ram.recommended);
+}
+
+test "SsdExpertStore rejects overlapping async read batches until waited" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    var store = try SsdExpertStore.create(allocator, .{
+        .dir = dir,
+        .num_layers = 1,
+        .num_experts = 2,
+        .slot_stride_bytes = DISK_ALIGN,
+        .probe_p2pdma = false,
+    });
+    defer store.deinit();
+
+    const payload = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), DISK_ALIGN);
+    defer allocator.free(payload);
+    @memset(payload, 0xA5);
+    _ = try store.writeExpert(0, 0, payload);
+    try store.flushHeaderAndIndex();
+
+    const dst = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), DISK_ALIGN);
+    defer allocator.free(dst);
+    const reqs = [_]ReadReq{.{ .layer_idx = 0, .expert_idx = 0, .dst = dst, .verify_crc = true }};
+
+    // Simulate an outstanding async io_uring batch; second submit must fail closed.
+    store.batch_in_flight = true;
+    try std.testing.expectError(error.BatchInFlight, store.submitReadBatch(&reqs));
+
+    // Also test waitReadBatch on an empty/drained flight slot resets the guard.
+    var empty_ops = try allocator.alloc(vpage.DirectIoRing.IoOp, 1);
+    const empty_entries = try allocator.alloc(SlabEntry, 1);
+    const empty_reqs = try allocator.alloc(ReadReq, 1);
+    empty_ops[0] = .{ .op = .read, .buf = dst.ptr, .len = DISK_ALIGN, .offset = store.entries[0].file_offset };
+    empty_entries[0] = store.entries[0];
+    empty_reqs[0] = reqs[0];
+    var synth = PendingBatch{
+        .ops = empty_ops,
+        .entries = empty_entries,
+        .reqs = empty_reqs,
+        .pending_cqes = 1,
+    };
+    if (comptime !is_linux) {
+        // On non-Linux, io_ring.waitBatch returns immediately; read synchronously first so CRC matches.
+        try util.common.preadExactFd(store.fd, dst, store.entries[0].file_offset);
+        try store.waitReadBatch(&synth);
+        try std.testing.expect(!store.batch_in_flight);
+    } else {
+        synth.deinit(allocator);
+        store.batch_in_flight = false;
+    }
+
+    // Real sequential batch submission works cleanly (and rejects a second concurrent submit on io_uring).
+    var b1 = try store.submitReadBatch(&reqs);
+    if (b1.pending_cqes > 0) {
+        try std.testing.expectError(error.BatchInFlight, store.submitReadBatch(&reqs));
+    }
+    try store.waitReadBatch(&b1);
+    try std.testing.expect(!store.batch_in_flight);
+    try std.testing.expectEqual(@as(u8, 0xA5), dst[0]);
 }

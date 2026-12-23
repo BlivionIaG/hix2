@@ -2200,11 +2200,13 @@ fn sortWaveSliceByFreqDesc(eids: []u32, counts: []const u32) void {
     }
 }
 
-/// Deduplicates IDs from `src` into `dst`, preserving first-seen order.
+/// Deduplicates active IDs from `src` into `dst`, skipping `abi.HIX2_MOE_SKIP_EID`
+/// and preserving first-seen order.
 pub fn dedupU32Into(src: []const u32, dst: []u32) usize {
     var bits: [16]u64 = @splat(0);
     var n: usize = 0;
     for (src) |v| {
+        if (v == abi.HIX2_MOE_SKIP_EID) continue;
         if (n >= dst.len) break;
         if (v < 1024) {
             const w = v >> 6;
@@ -4823,4 +4825,14 @@ test "MoeExpertPager SSD offload preserves zero-eager split-graph residency cont
         try std.testing.expectEqual(SplitGraphDecision.all_resident, decision);
         pager.unpinLayer(0);
     }
+}
+
+test "dedupU32Into skips HIX2_MOE_SKIP_EID sentinels while preserving active IDs" {
+    const src = [_]u32{ abi.HIX2_MOE_SKIP_EID, 7, 3, abi.HIX2_MOE_SKIP_EID, 7, 1029, 3, 1029 };
+    var dst: [8]u32 = undefined;
+    const n = dedupU32Into(&src, &dst);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 3, 1029 }, dst[0..n]);
+
+    const all_skip = [_]u32{ abi.HIX2_MOE_SKIP_EID, abi.HIX2_MOE_SKIP_EID };
+    try std.testing.expectEqual(@as(usize, 0), dedupU32Into(&all_skip, &dst));
 }
