@@ -3387,11 +3387,13 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         for (res_candidates) |cand_res| {
             var stream_cfg = ecfg;
             stream_cfg.kv_resident_tokens = cand_res;
+            if (stream_cfg.moe_offload_vram_mb > 0 and stream_cfg.max_active_seqs > 4) {
+                stream_cfg.max_active_seqs = 4;
+            }
             stream_cfg.max_chunk = M5FitCtx.resolveChunk(&info, stream_cfg, c.tp_world, budget, min_pool_blocks, m5_chunk_auto);
             const stream_blocks = mistral5_engine.computePoolBlocksForBudget(&info, stream_cfg, c.tp_world, budget);
-            if (stream_blocks >= min_pool_blocks or opts.kv_cache_mode_opt != null) {
+            if (stream_blocks >= min_pool_blocks or cand_res == res_candidates[res_candidates.len - 1] and opts.kv_cache_mode_opt != null) {
                 ecfg.kv_resident_tokens = cand_res;
-                ecfg.max_chunk = stream_cfg.max_chunk;
                 try out.print("[hix2-serve] mistral5 auto-enabled dsa_kvstream (resident={d}tok kv_cache={s} ctx={d} TP={d})\n", .{
                     ecfg.kv_resident_tokens,
                     @tagName(ecfg.kv_mode),
