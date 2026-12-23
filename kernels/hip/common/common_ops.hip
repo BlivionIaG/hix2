@@ -504,26 +504,14 @@ __device__ __forceinline__ void hix2_gemv_m8_dot_step(
         const uint4 xa = x4[p];
         acc[0] = hix2_dot_u4_f16(xa, wv, acc[0]);
     } else if constexpr (NM > 6u) {
-        // Keep NM=7..8 inside <=80 VGPRs (without v_movrel) while pairing m,m+1 for VOPD.
+        // Keep NM=7..8 inside <=80 VGPRs (without v_movrel) while preserving 2-accumulator parity.
         #pragma unroll
-        for (uint32_t m = 0u; m < NM; m += 2u) {
-            if constexpr (NM == 8u && ExactM) {
-                const uint4 x0 = x4[static_cast<uint64_t>(m) * n_v4 + p];
-                const uint4 x1 = x4[static_cast<uint64_t>(m + 1u) * n_v4 + p];
-                hix2_dot_u4_pair_f16(x0, wv, acc[m], x1, wv, acc[m + 1u]);
-            } else {
-                const bool ok0 = ExactM || (m < rem_m);
-                const bool ok1 = (m + 1u < NM) && (ExactM || (m + 1u) < rem_m);
-                if (ok0 && ok1) {
-                    const uint4 x0 = x4[static_cast<uint64_t>(m) * n_v4 + p];
-                    const uint4 x1 = x4[static_cast<uint64_t>(m + 1u) * n_v4 + p];
-                    hix2_dot_u4_pair_f16(x0, wv, acc[m], x1, wv, acc[m + 1u]);
-                } else if (ok0) {
-                    const uint4 x0 = x4[static_cast<uint64_t>(m) * n_v4 + p];
-                    acc[m] = hix2_dot_u4_f16(x0, wv, acc[m]);
-                }
+        for (uint32_t m = 0u; m < NM; ++m) {
+            if (ExactM || m < rem_m) {
+                const uint4 xcur = x4[static_cast<uint64_t>(m) * n_v4 + p];
+                acc[m] = hix2_dot_u4_f16(xcur, wv, acc[m]);
+                __builtin_amdgcn_sched_barrier(0);
             }
-            __builtin_amdgcn_sched_barrier(0);
         }
     } else {
         uint4 xa = x4[p];
