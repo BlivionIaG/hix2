@@ -2656,8 +2656,9 @@ pub fn canUseForwardGraph(
     if (verify_opt) |vo| {
         if (items.len > MAX_BANKED_VERIFY_BATCH and vo.num_banks != 0) return false;
     }
+    const max_item_toks: usize = if (verify_opt != null) abi.HIX2_SOLOSPEC_MAX_BLOCK else 8;
     for (items) |it| {
-        if (it.tokens.len < 1 or it.tokens.len > 8 or it.sl.slot_idx >= 256) return false;
+        if (it.tokens.len < 1 or it.tokens.len > max_item_toks or it.sl.slot_idx >= 256) return false;
         if (itemUsesMropeTable(it, compress_ratio) or itemHasVisInject(it)) return false;
     }
     return true;
@@ -9395,6 +9396,18 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     vo_unbanked.num_banks = 0;
     try std.testing.expect(canUseForwardGraph(true, false, false, &c2_verify, vo_unbanked, 4));
     try std.testing.expect(canUseForwardGraph(true, false, false, &c9_verify, vo_unbanked, 4));
+
+    // SoloSpec verify/draft (verify_opt != null) allows S <= HIX2_SOLOSPEC_MAX_BLOCK (32) in AQL graphs;
+    // S > 32 and non-verify chunks > 8 remain ungraphed.
+    var tok16: [16]u32 = @splat(1);
+    var tok32: [32]u32 = @splat(1);
+    var tok33: [33]u32 = @splat(1);
+    const ss16 = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok16, .pos_start = 10, .do_sample = false }};
+    const ss32 = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok32, .pos_start = 10, .do_sample = false }};
+    const ss33 = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok33, .pos_start = 10, .do_sample = false }};
+    try std.testing.expect(canUseForwardGraph(true, false, false, &ss16, vo_unbanked, 4));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &ss32, vo_unbanked, 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &ss33, vo_unbanked, 4));
 
     // Chunk >8 tokens, qsa_ws, qsa_stage_active, or enable_graphs=false stay ungraphed
     const big_chunk = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok9, .pos_start = 0, .do_sample = false }};

@@ -745,6 +745,9 @@ pub const SoloSpecRuntime = struct {
                 min_nv = @min(min_nv, ep0.layerVramSlots(l));
             }
         }
+        // Under strict zero-eager split graphs, size the block for Pass 2 Verify's exact full
+        // top_k so every layer stays .all_resident without triggering eager multi-wave fallback.
+        const clamp_lossy_topk: u32 = if (engine.cfg.enforce_zero_eager_decode) 0 else engine.cfg.solospec_lossy_topk;
         const block_w: usize = adapter_mod.clampBlockSize(
             self.cfg.block_size,
             max_room,
@@ -753,7 +756,7 @@ pub const SoloSpecRuntime = struct {
             engine.w.expert_pager != null,
             min_nv,
             mc.activeMoeTopk(),
-            engine.cfg.solospec_lossy_topk,
+            clamp_lossy_topk,
         );
         if (block_w < 2 or sl.processed_pos + block_w + 1 >= engine.cfg.max_seq_len) return false;
         const snap_sched = adapter_mod.StrideBankSchedule.plan(block_w, MIN_SNAP_BANKS, NUM_VERIFY_BANKS);
