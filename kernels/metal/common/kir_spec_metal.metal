@@ -119,7 +119,6 @@ static inline void spec_write_decision(
     if (out_va == 0ull) return;
     device uint4* dst = reinterpret_cast<device uint4*>(out_va);
     *dst = uint4(n_accepted, bonus_or_fix_tok, commit_bank_idx, flags);
-    threadgroup_barrier(mem_flags::mem_device);
 }
 
 static inline uint32_t spec_clz64(uint64_t x) {
