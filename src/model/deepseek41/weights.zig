@@ -185,6 +185,9 @@ pub const Ds41ExpertBank = union(enum) {
         moe_all_soa_shfl: bool = false,
         moe_all_w13_coal_ok: bool = false,
         all_soa: bool = false,
+        w1_cid_mask: u64 = 0,
+        w3_cid_mask: u64 = 0,
+        w2_cid_mask: u64 = 0,
     },
     mxfp: struct {
         is_mxfp8: bool,
@@ -264,6 +267,17 @@ pub fn sharedShardModeFromEnv(m: util.env.Dsv41SharedShardEnv) SharedShardMode {
         .exact => .exact,
         .auto, .padded => .padded,
     };
+}
+
+pub fn hi2DescCidMaskBit(d: abi.Hix2Hi2V6Desc) u64 {
+    if ((d.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
+        (d.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
+        d.blk_k != 0 or
+        d.uniform_cid >= 63)
+    {
+        return @as(u64, 1) << 63;
+    }
+    return @as(u64, 1) << @intCast(d.uniform_cid);
 }
 
 pub fn planTpSharding(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !TpShardPlan {
@@ -2559,6 +2573,9 @@ pub fn loadFromPathEx(
             var w2_d0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc);
             var has_blk = false;
             var has_cb3 = false;
+            var w1_cid_mask: u64 = 0;
+            var w3_cid_mask: u64 = 0;
+            var w2_cid_mask: u64 = 0;
             if (pager_opt) |ep| {
                 for (0..ne_loc) |ei_loc| {
                     const geid: usize = if (plan.moe_is_ep) ei_loc * tp_world + tp_rank else ei_loc;
@@ -2580,6 +2597,9 @@ pub fn loadFromPathEx(
                     }
                     if (r1[0].blk_k != 0 or r3[0].blk_k != 0 or r2[0].blk_k != 0) has_blk = true;
                     if (((r1[0].flags | r3[0].flags | r2[0].flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) has_cb3 = true;
+                    w1_cid_mask |= hi2DescCidMaskBit(r1[0]);
+                    w3_cid_mask |= hi2DescCidMaskBit(r3[0]);
+                    w2_cid_mask |= hi2DescCidMaskBit(r2[0]);
                     try ep.stageHi2Expert(li, ei_loc, b1, b3, b2, r1[0], r3[0], r2[0]);
                 }
                 const pls = &ep.layers[li];
@@ -2603,6 +2623,9 @@ pub fn loadFromPathEx(
                     .desc0_w2 = w2_d0,
                     .offloaded = (ep.layerVramSlots(li) < ne_loc),
                     .moe_all_soa_shfl = false,
+                    .w1_cid_mask = w1_cid_mask,
+                    .w3_cid_mask = w3_cid_mask,
+                    .w2_cid_mask = w2_cid_mask,
                 } };
             } else {
                 const w1_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne_loc);
@@ -2640,6 +2663,9 @@ pub fn loadFromPathEx(
                     if (w1_descs[ei_loc].blk_k != 0 or w3_descs[ei_loc].blk_k != 0 or w2_descs[ei_loc].blk_k != 0) has_blk = true;
                     if (((w1_descs[ei_loc].flags | w3_descs[ei_loc].flags | w2_descs[ei_loc].flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) has_cb3 = true;
                     if (((w1_descs[ei_loc].flags & w3_descs[ei_loc].flags & w2_descs[ei_loc].flags) & abi.HIX2_HI2V6_FLAG_SOA) == 0) all_soa = false;
+                    w1_cid_mask |= hi2DescCidMaskBit(w1_descs[ei_loc]);
+                    w3_cid_mask |= hi2DescCidMaskBit(w3_descs[ei_loc]);
+                    w2_cid_mask |= hi2DescCidMaskBit(w2_descs[ei_loc]);
                     if (!ShflCheck.ok(w1_descs[ei_loc]) or !ShflCheck.ok(w3_descs[ei_loc]) or !ShflCheck.ok(w2_descs[ei_loc])) {
                         all_soa_shfl = false;
                     }
@@ -2672,6 +2698,9 @@ pub fn loadFromPathEx(
                     .moe_all_soa_shfl = all_soa_shfl,
                     .moe_all_w13_coal_ok = all_w13_coal_ok,
                     .all_soa = all_soa,
+                    .w1_cid_mask = w1_cid_mask,
+                    .w3_cid_mask = w3_cid_mask,
+                    .w2_cid_mask = w2_cid_mask,
                 } };
             }
         } else if (is_metal and !is_moe_resident) blk_pool: {
@@ -3795,4 +3824,33 @@ test "deepseek41 extractSlicedMxfp expands 32x32 tiled MXFP8 scales and slices r
     try std.testing.expectEqual(@as(u32, 4), sliced.rows);
     try std.testing.expectEqual(@as(u32, 32), sliced.cols);
     try std.testing.expectEqualSlices(u8, &.{ 102, 102, 112, 112 }, sliced.sc_bytes);
+}
+
+test "deepseek41 hi2DescCidMaskBit tracks uniform SoA CIDs and fallback sentinel" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.uniform_cid = 6;
+    try std.testing.expectEqual(@as(u64, 1) << 6, hi2DescCidMaskBit(d));
+
+    d.uniform_cid = 17;
+    try std.testing.expectEqual(@as(u64, 1) << 17, hi2DescCidMaskBit(d));
+
+    d.uniform_cid = 33;
+    try std.testing.expectEqual(@as(u64, 1) << 33, hi2DescCidMaskBit(d));
+
+    var cb3 = d;
+    cb3.flags |= abi.HIX2_HI2V6_FLAG_HAS_CB3;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(cb3));
+
+    var blk = d;
+    blk.blk_k = 128;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(blk));
+
+    var aos = d;
+    aos.flags = 0;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(aos));
+
+    var oob = d;
+    oob.uniform_cid = 63;
+    try std.testing.expectEqual(@as(u64, 1) << 63, hi2DescCidMaskBit(oob));
 }

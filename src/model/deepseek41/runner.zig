@@ -746,6 +746,10 @@ pub const Ds41Kernels = struct {
     v6_pf_dot4_32x128x64: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_blk: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_soa: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid2: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid5: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid6: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_cid17: ?hal.KernelDesc = null,
     qwen4_moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     qwen4_moe_group_small_m: ?hal.KernelDesc = null,
 
@@ -900,6 +904,10 @@ pub const Ds41Kernels = struct {
             out.v6_pf_dot4_32x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64") catch null;
             out.v6_pf_dot4_32x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_blk") catch null;
             out.v6_pf_dot4_32x128x64_soa = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null;
+            out.v6_pf_dot4_32x128x64_cid2 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid2") catch null;
+            out.v6_pf_dot4_32x128x64_cid5 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid5") catch null;
+            out.v6_pf_dot4_32x128x64_cid6 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid6") catch null;
+            out.v6_pf_dot4_32x128x64_cid17 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid17") catch null;
             out.qwen4_moe_sort_tiles_1cta = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_sort_tiles_1cta");
             out.qwen4_moe_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
         } else {
@@ -3286,6 +3294,47 @@ pub const Runner = struct {
         return n;
     }
 
+    fn submitRdnaMoe32x128Soa(
+        self: *const Runner,
+        rk: *const RankState,
+        args_in: abi.Hix2V5GemmA8Args,
+        gx: u32,
+        max_ctas: u32,
+        cid_mask: u64,
+        has_cb3: bool,
+        has_blk: bool,
+    ) !void {
+        const k_spec_mask: u64 = (@as(u64, 1) << 2) | (@as(u64, 1) << 5) | (@as(u64, 1) << 6) | (@as(u64, 1) << 17);
+        const k_soa = rk.k.v6_pf_dot4_32x128x64_soa.?;
+        const spec_ready = (!has_cb3 and !has_blk and cid_mask != 0 and
+            rk.k.v6_pf_dot4_32x128x64_cid2 != null and
+            rk.k.v6_pf_dot4_32x128x64_cid5 != null and
+            rk.k.v6_pf_dot4_32x128x64_cid6 != null and
+            rk.k.v6_pf_dot4_32x128x64_cid17 != null);
+        if (!spec_ready) {
+            try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
+            return;
+        }
+        const known = cid_mask & k_spec_mask;
+        const other = cid_mask & ~k_spec_mask;
+        const cid_entries = [_]struct { bit: u64, kd: hal.KernelDesc }{
+            .{ .bit = @as(u64, 1) << 5, .kd = rk.k.v6_pf_dot4_32x128x64_cid5.? },
+            .{ .bit = @as(u64, 1) << 6, .kd = rk.k.v6_pf_dot4_32x128x64_cid6.? },
+            .{ .bit = @as(u64, 1) << 2, .kd = rk.k.v6_pf_dot4_32x128x64_cid2.? },
+            .{ .bit = @as(u64, 1) << 17, .kd = rk.k.v6_pf_dot4_32x128x64_cid17.? },
+        };
+        for (cid_entries) |ent| {
+            if ((known & ent.bit) != 0) {
+                try self.sub(rk, ent.kd, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
+            }
+        }
+        if (other != 0) {
+            var rem_args = args_in;
+            rem_args.split_k = if (known != 0) 1 else 0;
+            try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, rem_args);
+        }
+    }
+
     fn submitRdnaRoutedMoeDispatch(
         self: *const Runner,
         rk: *const RankState,
@@ -3466,12 +3515,20 @@ pub const Runner = struct {
                     };
                     const gx13: u32 = if (use_bn128) (inter_loc + 127) / 128 else max_ctas;
                     const gy13: u32 = if (use_bn128) max_ctas else (inter_loc + 15) / 16;
-                    try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
+                    if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm1, gx13, max_ctas, eb.w1_cid_mask, eb.has_cb3, eb.has_blk_scales);
+                    } else {
+                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
+                    }
 
                     var mm3 = mm1;
                     mm3.descs_va = eb.w3_descs_va;
                     mm3.out_va = rk.up_buf_va;
-                    try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm3);
+                    if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm3, gx13, max_ctas, eb.w3_cid_mask, eb.has_cb3, eb.has_blk_scales);
+                    } else {
+                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm3);
+                    }
 
                     if (rk.k.ds41_clamped_swiglu_fwht_i8_cta != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ max_ctas, 8, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
@@ -3538,7 +3595,11 @@ pub const Runner = struct {
                     };
                     const gx2: u32 = if (use_bn128) (h + 127) / 128 else max_ctas;
                     const gy2: u32 = if (use_bn128) max_ctas else (h + 15) / 16;
-                    try self.sub(rk, gk, .{ gx2, gy2, 1 }, .{ blk, 1, 1 }, mm2);
+                    if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm2, gx2, max_ctas, eb.w2_cid_mask, eb.has_cb3, eb.has_blk_scales);
+                    } else {
+                        try self.sub(rk, gk, .{ gx2, gy2, 1 }, .{ blk, 1, 1 }, mm2);
+                    }
                 }
             },
             .mxfp => |eb| {

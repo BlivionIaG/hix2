@@ -1024,18 +1024,14 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     const bool a_valid = (a_row_g < M);
     const int a_xrow_g = (args.x_src_div > 1u) ? (a_row_g / static_cast<int>(args.x_src_div)) : a_row_g;
 
-    const int w_row_l0 = tid >> 2;
-    const int w_row_l1 = w_row_l0 + 64;
-    const int w_k4 = tid & 3;
-    const int w_row_g0 = n_base + w_row_l0;
-    const int w_row_g1 = n_base + w_row_l1;
-    const int w_rt0 = (n_base >> 4) + (tid >> 6);
-    const int w_rt1 = w_rt0 + 4;
-    const int w_sub = tid & 63;
-    const bool w_valid0 = (w_row_g0 < N) && (w_rt0 < n_rt);
-    const bool w_valid1 = (w_row_g1 < N) && (w_rt1 < n_rt);
+    const int w_n_local0 = tid >> 2;        // 0..63 -> n_base + 0..63
+    const int w_n_local1 = w_n_local0 + 64; // 64..127 -> n_base + 64..127
+    const int w_kt_in = tid & 3;            // 0..3 -> 4 contiguous kt tiles along K64
+    const int w_row_g0 = n_base + w_n_local0;
+    const int w_row_g1 = n_base + w_n_local1;
+    const bool w_valid0 = (w_row_g0 < N);
+    const bool w_valid1 = (w_row_g1 < N);
 
-    const bool vec4_w_ok = ((reinterpret_cast<uintptr_t>(codes) & 15ull) == 0ull) && ((n_kt & 3) == 0);
     const bool want_w_dlc = (tiles_m == 1) && (kTargetArch.l3_infinity_cache_mb > 0);
     const uint64_t w_total_bytes = static_cast<uint64_t>(n_rt) * 64ull * static_cast<uint64_t>(n_kt) * 4ull;
     const bool w_dlc_sr = want_w_dlc && (w_total_bytes > 0ull) && (w_total_bytes <= 0xFFFFFFFFull);
@@ -1043,28 +1039,24 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
         w_dlc_sr ? reinterpret_cast<uint64_t>(codes) : 0ull,
         w_dlc_sr ? static_cast<uint32_t>(w_total_bytes) : 0u);
 
-    auto load_plain8_kt4 = [&](int rt, int kt64) __attribute__((always_inline)) -> uint4 {
-        const uint64_t elem_off = (static_cast<uint64_t>(rt) * 64ull + static_cast<uint64_t>(w_sub)) * static_cast<uint64_t>(n_kt) +
-                                  static_cast<uint64_t>(kt64) * 4ull;
-        if (vec4_w_ok) {
-            if (w_dlc_sr) {
-                const kir_u32x4 q = kir_raw_buffer_load_b128<KirCoherency::BYPASS_MALL_KEEP_L2>(
-                    w_srsrc, static_cast<uint32_t>(elem_off * 4ull));
-                return make_uint4(q[0], q[1], q[2], q[3]);
-            }
-            return *reinterpret_cast<G_CPTR(uint4)>(codes + elem_off);
-        }
-        const int kt_base = kt64 * 4;
-        auto ld_u32 = [&](int s) __attribute__((always_inline)) -> uint32_t {
-            if (kt_base + s >= n_kt) return 0u;
-            const uint64_t off = elem_off + static_cast<uint64_t>(s);
+    // Coalesced plain8 weight load: 4 adjacent lanes (w_kt_in = tid & 3) read 4 contiguous u32s
+    // along kt, touching 4x fewer cache lines than n_kt-strided uint4 loads and storing to sW
+    // with zero LDS bank conflicts (w_kt_in maps directly to XOR-swizzled kk block).
+    auto load_plain8_kt4 = [&](int w_row_g, int kt64) __attribute__((always_inline)) -> uint4 {
+        const int kt_idx = kt64 * 4 + w_kt_in;
+        if (kt_idx >= n_kt) return make_uint4(0u, 0u, 0u, 0u);
+        const uint64_t row_off = (static_cast<uint64_t>(w_row_g) * 4ull) * static_cast<uint64_t>(n_kt) +
+                                 static_cast<uint64_t>(kt_idx);
+        const uint64_t st = static_cast<uint64_t>(n_kt);
+        auto ld_u32 = [&](uint64_t k4) __attribute__((always_inline)) -> uint32_t {
+            const uint64_t off = row_off + k4 * st;
             if (w_dlc_sr) {
                 return kir_raw_buffer_load_b32<KirCoherency::BYPASS_MALL_KEEP_L2>(
                     w_srsrc, static_cast<uint32_t>(off * 4ull));
             }
             return codes[off];
         };
-        return make_uint4(ld_u32(0), ld_u32(1), ld_u32(2), ld_u32(3));
+        return make_uint4(ld_u32(0ull), ld_u32(1ull), ld_u32(2ull), ld_u32(3ull));
     };
 
     auto load_act_k16 = [&](int ka) __attribute__((always_inline)) -> uint4 {
@@ -1085,8 +1077,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
 
     auto prefetch_k64 = [&](int kt64, uint4& av, uint4& wv0, uint4& wv1) __attribute__((always_inline)) {
         av = load_act_k16(kt64 * 64 + a_k4 * 16);
-        wv0 = w_valid0 ? load_plain8_kt4(w_rt0, kt64) : make_uint4(0u, 0u, 0u, 0u);
-        wv1 = w_valid1 ? load_plain8_kt4(w_rt1, kt64) : make_uint4(0u, 0u, 0u, 0u);
+        wv0 = w_valid0 ? load_plain8_kt4(w_row_g0, kt64) : make_uint4(0u, 0u, 0u, 0u);
+        wv1 = w_valid1 ? load_plain8_kt4(w_row_g1, kt64) : make_uint4(0u, 0u, 0u, 0u);
     };
 
 #if defined(HIX2_RDNA3)
@@ -1096,18 +1088,9 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     auto store_lds = [&](const uint4& av, const uint4& wv0, const uint4& wv1) __attribute__((always_inline)) {
         const int sa_off = (a_k4 ^ (a_row_l & 3)) << 2;
         *reinterpret_cast<uint4*>(&sA_w[a_row_l][sa_off]) = av;
-        const int sw0_0 = ((0 ^ (w_row_l0 & 3)) << 2) + w_k4;
-        const int sw0_1 = ((1 ^ (w_row_l0 & 3)) << 2) + w_k4;
-        const int sw0_2 = ((2 ^ (w_row_l0 & 3)) << 2) + w_k4;
-        const int sw0_3 = ((3 ^ (w_row_l0 & 3)) << 2) + w_k4;
-        sW_w[w_row_l0][sw0_0] = wv0.x;
-        sW_w[w_row_l0][sw0_1] = wv0.y;
-        sW_w[w_row_l0][sw0_2] = wv0.z;
-        sW_w[w_row_l0][sw0_3] = wv0.w;
-        sW_w[w_row_l1][sw0_0] = wv1.x;
-        sW_w[w_row_l1][sw0_1] = wv1.y;
-        sW_w[w_row_l1][sw0_2] = wv1.z;
-        sW_w[w_row_l1][sw0_3] = wv1.w;
+        const int sw0_off = (w_kt_in ^ (w_n_local0 & 3)) << 2;
+        *reinterpret_cast<uint4*>(&sW_w[w_n_local0][sw0_off]) = wv0;
+        *reinterpret_cast<uint4*>(&sW_w[w_n_local1][sw0_off]) = wv1;
     };
 
     uint4 a_pref, w_pref0, w_pref1;
@@ -1200,10 +1183,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     };
 
     const int swz_a = (((a_row_l >> 2) ^ (a_k4 << 1)) << 2) | (a_row_l & 3);
-    const int swz_w0 = (((w_row_l0 >> 2) ^ 0) << 2) | (w_row_l0 & 3);
-    const int swz_w1 = (((w_row_l0 >> 2) ^ 2) << 2) | (w_row_l0 & 3);
-    const int swz_w2 = (((w_row_l0 >> 2) ^ 4) << 2) | (w_row_l0 & 3);
-    const int swz_w3 = (((w_row_l0 >> 2) ^ 6) << 2) | (w_row_l0 & 3);
+    const int swz_w = (((w_n_local0 >> 2) ^ (w_kt_in << 1)) << 2) | (w_n_local0 & 3);
 
     auto store_lds = [&](const uint4& av, const uint4& wv0, const uint4& wv1) __attribute__((always_inline)) {
         const int ka0 = a_k4 * 4;
@@ -1211,14 +1191,15 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
         sA[ka0 + 1][swz_a] = av.y;
         sA[ka0 + 2][swz_a] = av.z;
         sA[ka0 + 3][swz_a] = av.w;
-        sW[0 + w_k4][swz_w0] = wv0.x;
-        sW[4 + w_k4][swz_w1] = wv0.y;
-        sW[8 + w_k4][swz_w2] = wv0.z;
-        sW[12 + w_k4][swz_w3] = wv0.w;
-        sW[0 + w_k4][swz_w0 + 64] = wv1.x;
-        sW[4 + w_k4][swz_w1 + 64] = wv1.y;
-        sW[8 + w_k4][swz_w2 + 64] = wv1.z;
-        sW[12 + w_k4][swz_w3 + 64] = wv1.w;
+        const int kw0 = w_kt_in * 4;
+        sW[kw0 + 0][swz_w] = wv0.x;
+        sW[kw0 + 1][swz_w] = wv0.y;
+        sW[kw0 + 2][swz_w] = wv0.z;
+        sW[kw0 + 3][swz_w] = wv0.w;
+        sW[kw0 + 0][swz_w + 64] = wv1.x;
+        sW[kw0 + 1][swz_w + 64] = wv1.y;
+        sW[kw0 + 2][swz_w + 64] = wv1.z;
+        sW[kw0 + 3][swz_w + 64] = wv1.w;
     };
 
     uint4 a_pref, w_pref0, w_pref1;
@@ -1241,6 +1222,20 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     const int n_lds0 = wn * 32 + ln * 8;
     const int n_lds1 = n_lds0 + 4;
 
+    auto sdot_half = [&](const uint4& av_q, const uint4& wr_q, int col_off) __attribute__((always_inline)) {
+        const int av[4] = {
+            static_cast<int>(av_q.x), static_cast<int>(av_q.y),
+            static_cast<int>(av_q.z), static_cast<int>(av_q.w),
+        };
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            tmp[r][col_off + 0] = sdot4_i8(static_cast<int>(wr_q.x), av[r], tmp[r][col_off + 0]);
+            tmp[r][col_off + 1] = sdot4_i8(static_cast<int>(wr_q.y), av[r], tmp[r][col_off + 1]);
+            tmp[r][col_off + 2] = sdot4_i8(static_cast<int>(wr_q.z), av[r], tmp[r][col_off + 2]);
+            tmp[r][col_off + 3] = sdot4_i8(static_cast<int>(wr_q.w), av[r], tmp[r][col_off + 3]);
+        }
+    };
+
     for (int kt64 = 0; kt64 < n_k64; ++kt64) {
         const bool has_next = (kt64 + 1 < n_k64);
         if (has_next) {
@@ -1248,32 +1243,25 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
         }
         {
             V6SetPrioScope<1> prio_sdot;
-            #pragma unroll 4
-            for (int kk = 0; kk < 16; ++kk) {
-                const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[kk][swz_idx(kk, m_lds)]);
-                const uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds0)]);
-                const uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds1)]);
-                v6_sched_group<kV6SchedDsRead, 3, 1>();
-                const int av[4] = {
-                    static_cast<int>(ar_cur.x), static_cast<int>(ar_cur.y),
-                    static_cast<int>(ar_cur.z), static_cast<int>(ar_cur.w),
-                };
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    tmp[r][0] = sdot4_i8(static_cast<int>(wr0.x), av[r], tmp[r][0]);
-                    tmp[r][1] = sdot4_i8(static_cast<int>(wr0.y), av[r], tmp[r][1]);
-                    tmp[r][2] = sdot4_i8(static_cast<int>(wr0.z), av[r], tmp[r][2]);
-                    tmp[r][3] = sdot4_i8(static_cast<int>(wr0.w), av[r], tmp[r][3]);
-                }
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    tmp[r][4] = sdot4_i8(static_cast<int>(wr1.x), av[r], tmp[r][4]);
-                    tmp[r][5] = sdot4_i8(static_cast<int>(wr1.y), av[r], tmp[r][5]);
-                    tmp[r][6] = sdot4_i8(static_cast<int>(wr1.z), av[r], tmp[r][6]);
-                    tmp[r][7] = sdot4_i8(static_cast<int>(wr1.w), av[r], tmp[r][7]);
-                }
-                v6_sched_group<kV6SchedMma, 32, 1>();
+            uint4 ar0 = *reinterpret_cast<const uint4*>(&sA[0][swz_idx(0, m_lds)]);
+            uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[0][swz_idx(0, n_lds0)]);
+            uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[0][swz_idx(0, n_lds1)]);
+            #pragma unroll 2
+            for (int kk = 0; kk < 15; ++kk) {
+                sdot_half(ar0, wr0, 0);
+                wr0 = *reinterpret_cast<const uint4*>(&sW[kk + 1][swz_idx(kk + 1, n_lds0)]);
+                const uint4 ar1 = *reinterpret_cast<const uint4*>(&sA[kk + 1][swz_idx(kk + 1, m_lds)]);
+                v6_sched_group<kV6SchedDsRead, 2, 1>();
+                __builtin_amdgcn_sched_barrier(0);
+                sdot_half(ar0, wr1, 4);
+                wr1 = *reinterpret_cast<const uint4*>(&sW[kk + 1][swz_idx(kk + 1, n_lds1)]);
+                v6_sched_group<kV6SchedMma, 16, 1>();
+                __builtin_amdgcn_sched_barrier(0);
+                ar0 = ar1;
             }
+            sdot_half(ar0, wr0, 0);
+            sdot_half(ar0, wr1, 4);
+            v6_sched_group<kV6SchedMma, 32, 1>();
         }
         if (has_next) {
             __syncthreads();
@@ -1619,6 +1607,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
         }
     } else {
         if (cid_rt < 0 || desc->n_words == 0u) return;
+        if (args.split_k == 1u && !has_cb3 &&
+            (cid_rt == 2 || cid_rt == 5 || cid_rt == 6 || cid_rt == 17)) return;
     }
 
     const int N = static_cast<int>(hix2_readfirst_u32(desc->r_total));
