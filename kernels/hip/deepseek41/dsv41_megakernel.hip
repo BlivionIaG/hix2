@@ -93,7 +93,11 @@ __device__ __forceinline__ void dsv41_megakernel_body(
         }
         lp.state_va = state_va_arg;
         lp.seen_seq = seq;
-        lp.t0_clk = gpu_wall_clock64();
+        const uint64_t t0_now = gpu_wall_clock64();
+        lp.t0_clk = t0_now;
+        if (static_cast<uint32_t>(blockIdx.x) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u && st0->profile_va != 0ull) {
+            reinterpret_cast<G_PTR(uint64_t)>(st0->profile_va)[31] = t0_now;
+        }
         lp.p2p_timeout_ticks = resolve_timeout_ticks(st0);
         lp.step_gen = init_gen;
         lp.cta = static_cast<uint32_t>(blockIdx.x);
@@ -117,7 +121,6 @@ __device__ __forceinline__ void dsv41_megakernel_body(
         lp.p2p_ar1_active = 0u;
         lp.p2p_ar2_active = 0u;
         lp.comp_new_rows = 0u;
-        for (uint32_t t = 0u; t < MaxM; ++t) lp.tokens[t] = pkt->tokens[t];
 
         if (cmd == HIX2_DS41_MEGA_CMD_SHUTDOWN || cmd == HIX2_DS41_MEGA_CMD_NONE) {
             lp.phase = kPhDone;
@@ -182,7 +185,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
         switch (ph) {
             case kPhEmbed: {
                 phase_embed_gather(st, lp, cta, mega_ctas, tid);
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 0u, cta, tid);
+                prof_mark(st->profile_va, 0u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) lp.phase = (lp.layer_idx < lp.layer_end) ? kPhEngram : (lp.run_lm ? kPhFinalCollapse : kPhDone);
                 break;
@@ -205,7 +208,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                         }
                     }
                 }
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 1u, cta, tid);
+                prof_mark(st->profile_va, 1u, cta, tid);
                 if (tid == 0u) lp.phase = kPhAttnMhcPart;
                 break;
             }
@@ -219,22 +222,25 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             }
             case kPhAttnMhcNorm: {
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
+                const bool has_prev = (lp.has_prev != 0u);
                 for (uint32_t m = cta; m < m_tokens; m += mega_ctas) {
                     mhc_sinkhorn20_redundant(st, lay->hc_attn_base_va, lay->hc_attn_scale_va, st->gates_va, m, tid, smem.mhc.proj);
-                    float pm[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                    if (lp.has_prev != 0u) {
+                    // Delayed mHC: pre-mix for layer L attention uses layer L-1's FFN gates (prev_gates_va),
+                    // NOT layer L's own attention gates (gates_va / smem.mhc.proj), which feed post-attn mhc_combine.
+                    float pm[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+                    if (has_prev) {
                         G_CPTR(float) prev_g = reinterpret_cast<G_CPTR(float)>(st->prev_gates_va) + static_cast<uint64_t>(m) * 24u;
                         #pragma unroll
                         for (int i = 0; i < 4; ++i) pm[i] = prev_g[i];
                     }
                     phase_rmsnorm_fwht_i8_row(
                         st->res_va, lay->attn_norm_va, (lay->flags & HIX2_DS41_LAY_ATTN_NORM_BF16) != 0u,
-                        true, lp.has_prev != 0u, pm,
+                        true, has_prev, pm,
                         st->norm_out_va, st->x_i8_va, st->x_sc_va,
                         st->hidden_size, st->hc_count, m, 0u, st->hi2_rot_in, st->hi2_col_seed,
                         st->rms_eps, tid, wave, lane, smem.mhc.red);
                 }
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 2u, cta, tid);
+                prof_mark(st->profile_va, 2u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) schedule_v6(kSiteQkv, kPhQrKvPrep);
                 break;
@@ -303,7 +309,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                     theta, st->rope_compress_factor, st->rope_compress_beta_fast, st->rope_compress_beta_slow,
                     cta * kWaves + wave, mega_ctas * kWaves, lane);
                 grid_sync(true, false);
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 3u, cta, tid);
+                prof_mark(st->profile_va, 3u, cta, tid);
                 if (tid == 0u) schedule_v6(kSiteWqB, kPhMlaSplitK);
                 break;
             }
@@ -313,16 +319,21 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 const uint32_t owner = lay->kv_source_slot;
                 const uint32_t hd = st->head_dim;
                 uint32_t new_rows = 0u;
+                uint32_t tok_off = 0u;
                 if (ratio == 1u) {
                     new_rows = m_tokens;
                 } else {
-                    uint32_t tok_off = 0u;
                     if ((pos_start & 1u) != 0u) { new_rows = 1u; tok_off = 1u; }
                     new_rows += (m_tokens - tok_off) >> 1;
                 }
-                if (cta == 0u) {
-                    const uint32_t row_start = pos_start / ratio;
-                    const bool main_kv_i8 = ((st->state_flags & HIX2_DS41_ST_MAIN_KV_I8) != 0u);
+                const uint32_t row_start = pos_start / ratio;
+                const bool main_kv_i8 = ((st->state_flags & HIX2_DS41_ST_MAIN_KV_I8) != 0u);
+                const bool can_parallel = !(main_kv_i8 && ratio > 1u && m_tokens > 1u);
+                if (can_parallel || cta == 0u) {
+                    const uint32_t c_id = can_parallel ? cta : 0u;
+                    const uint32_t c_str = can_parallel ? mega_ctas : 1u;
+                    const uint32_t g_tid = c_id * kThreads + tid;
+                    const uint32_t g_str = c_str * kThreads;
                     G_PTR(uint16_t) main_kv = main_kv_i8
                         ? reinterpret_cast<G_PTR(uint16_t)>(st->comp_kv_tmp_va)
                         : (reinterpret_cast<G_PTR(uint16_t)>(st->main_kv_vas[owner]) + static_cast<uint64_t>(row_start) * hd);
@@ -331,36 +342,37 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                     if (ratio == 1u) {
                         if (!main_kv_i8) {
                             const uint32_t n = m_tokens * hd;
-                            for (uint32_t i = tid; i < n; i += kThreads) main_kv[i] = kv_tmp[i];
+                            for (uint32_t i = g_tid; i < n; i += g_str) main_kv[i] = kv_tmp[i];
                         }
                     } else {
                         G_PTR(uint16_t) pkv = reinterpret_cast<G_PTR(uint16_t)>(st->partial_kv_vas[owner]);
                         G_PTR(uint16_t) pgt = reinterpret_cast<G_PTR(uint16_t)>(st->partial_gate_vas[owner]);
-                        uint32_t nr = 0u, tok_off = 0u;
+                        uint32_t nr = 0u;
                         if ((pos_start & 1u) != 0u) {
-                            for (uint32_t d = tid; d < hd; d += kThreads) {
+                            for (uint32_t d = g_tid; d < hd; d += g_str) {
                                 const float g0 = hix2_h_bits2f(pgt[d]), g1 = hix2_h_bits2f(gt_tmp[d]);
                                 const float hi = fmaxf(g0, g1), p0 = exp_f32(g0 - hi), p1 = exp_f32(g1 - hi);
                                 main_kv[d] =
                                     hix2_f2h_bits((hix2_h_bits2f(pkv[d]) * p0 + hix2_h_bits2f(kv_tmp[d]) * p1) / (p0 + p1));
                             }
-                            nr = 1u; tok_off = 1u;
+                            nr = 1u;
                         }
                         const uint32_t rem = m_tokens - tok_off;
-                        for (uint32_t pr = 0u; pr < (rem >> 1); ++pr) {
+                        const uint32_t n_pairs = rem >> 1;
+                        for (uint32_t idx = g_tid; idx < n_pairs * hd; idx += g_str) {
+                            const uint32_t pr = idx / hd;
+                            const uint32_t d = idx - pr * hd;
                             const uint32_t t0 = tok_off + pr * 2u;
-                            for (uint32_t d = tid; d < hd; d += kThreads) {
-                                const float g0 = hix2_h_bits2f(gt_tmp[static_cast<uint64_t>(t0) * hd + d]);
-                                const float g1 = hix2_h_bits2f(gt_tmp[static_cast<uint64_t>(t0 + 1u) * hd + d]);
-                                const float hi = fmaxf(g0, g1), p0 = exp_f32(g0 - hi), p1 = exp_f32(g1 - hi);
-                                main_kv[static_cast<uint64_t>(nr + pr) * hd + d] =
-                                    hix2_f2h_bits((hix2_h_bits2f(kv_tmp[static_cast<uint64_t>(t0) * hd + d]) * p0 +
-                                                   hix2_h_bits2f(kv_tmp[static_cast<uint64_t>(t0 + 1u) * hd + d]) * p1) / (p0 + p1));
-                            }
+                            const float g0 = hix2_h_bits2f(gt_tmp[static_cast<uint64_t>(t0) * hd + d]);
+                            const float g1 = hix2_h_bits2f(gt_tmp[static_cast<uint64_t>(t0 + 1u) * hd + d]);
+                            const float hi = fmaxf(g0, g1), p0 = exp_f32(g0 - hi), p1 = exp_f32(g1 - hi);
+                            main_kv[static_cast<uint64_t>(nr + pr) * hd + d] =
+                                hix2_f2h_bits((hix2_h_bits2f(kv_tmp[static_cast<uint64_t>(t0) * hd + d]) * p0 +
+                                               hix2_h_bits2f(kv_tmp[static_cast<uint64_t>(t0 + 1u) * hd + d]) * p1) / (p0 + p1));
                         }
                         if ((rem & 1u) != 0u) {
                             const uint32_t last = m_tokens - 1u;
-                            for (uint32_t d = tid; d < hd; d += kThreads) {
+                            for (uint32_t d = g_tid; d < hd; d += g_str) {
                                 pkv[d] = kv_tmp[static_cast<uint64_t>(last) * hd + d];
                                 pgt[d] = gt_tmp[static_cast<uint64_t>(last) * hd + d];
                             }
@@ -454,7 +466,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             case kPhIdxTopk: {
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
                 phase_indexer_topk_2pass_radix<MaxM>(st, lay, m_tokens, pos_start, cta, mega_ctas, tid, smem);
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 4u, cta, tid);
+                prof_mark(st->profile_va, 4u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) lp.phase = kPhMlaSplitK;
                 break;
@@ -473,7 +485,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             case kPhMlaReduce: {
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
                 phase_mla_reduce_invrope_fwht(st, lay, m_tokens, pos_start, cta, mega_ctas, tid, wave, lane, smem.mla.s_red);
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 5u, cta, tid);
+                prof_mark(st->profile_va, 5u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) lp.phase = kPhWoAPrep;
                 break;
@@ -518,7 +530,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             case kPhAr1Combine: {
                 phase_ar_mhc_combine_fused<IsTp>(
                     st, st->gates_va, m_tokens, lp.p2p_seq_ar1, lp.p2p_ar1_active != 0u, cta, mega_ctas, tid);
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 6u, cta, tid);
+                prof_mark(st->profile_va, 6u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) lp.phase = kPhFfnMhcPart;
                 break;
@@ -561,6 +573,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 phase_router_topk_ep_filter(
                     st, lay, m_tokens, cta, mega_ctas, tid,
                     smem.router.s_score, smem.router.s_choice, smem.router.s_val, smem.router.s_idx);
+                prof_mark(st->profile_va, 7u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) schedule_v6(kSiteSharedW13, kPhMoeQuant);
                 break;
@@ -623,7 +636,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             case kPhAr2Combine: {
                 phase_ar_mhc_combine_fused<IsTp>(
                     st, st->prev_gates_va, m_tokens, lp.p2p_seq_ar2, lp.p2p_ar2_active != 0u, cta, mega_ctas, tid);
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 7u, cta, tid);
+                prof_mark(st->profile_va, 8u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) {
                     lp.has_prev = 1u;
@@ -656,7 +669,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 const uint32_t n_out = (lp.need_full_logits != 0u) ? m_tokens : 1u;
                 phase_lm_head_dense_top1(
                     st, n_out, lp.need_full_logits != 0u, cta, mega_ctas, tid, wave, lane, smem.lm.s_val, smem.lm.s_idx);
-                if constexpr (EnableProfile) prof_mark(st->profile_va, 8u, cta, tid);
+                prof_mark(st->profile_va, 9u, cta, tid);
                 grid_sync(true, false);
                 if (tid == 0u) lp.phase = kPhLmFinish;
                 break;

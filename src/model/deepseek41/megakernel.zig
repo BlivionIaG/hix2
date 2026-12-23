@@ -15,6 +15,7 @@ const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const model_config = @import("../../loader/model_config.zig");
+const prof_mod = @import("../../sched/prof.zig");
 const ds41_cfg = @import("config.zig");
 
 pub const MEGA_MAX_CTAS: u32 = 96;
@@ -522,6 +523,51 @@ pub const StepResult = struct {
     step_cycles: u64,
 };
 
+pub const MEGA_PROF_BUCKETS: usize = 32;
+pub const MEGA_PROF_NAMES = [_][]const u8{
+    "embed",
+    "engram",
+    "attn_mhc",
+    "qkv_qrkv",
+    "wqb_idx",
+    "mla",
+    "wo_ar1",
+    "ffn_rt",
+    "moe_ar2",
+    "lm_head",
+};
+
+pub fn phaseProfEnabledFromCli() bool {
+    const mode = prof_mod.parseProfModeEnv();
+    return mode == .phase or mode == .full;
+}
+
+pub fn formatPhaseProfileLine(buf: []u8, dev_idx: u32, m_tokens: u32, step_cycles: u64, buckets: *const [MEGA_PROF_BUCKETS]u64) []const u8 {
+    var sum_b: u64 = 0;
+    for (0..MEGA_PROF_NAMES.len) |i| sum_b += buckets[i];
+    const total = if (step_cycles > 0) step_cycles else @max(sum_b, 1);
+    const scale: f64 = 100.0 / @as(f64, @floatFromInt(total));
+    return std.fmt.bufPrint(
+        buf,
+        "[dsv41-mega-prof dev={d} m={d}] cyc={d} embed={d:.1}% engram={d:.1}% attn_mhc={d:.1}% qkv={d:.1}% idx={d:.1}% mla={d:.1}% wo_ar1={d:.1}% ffn_rt={d:.1}% moe_ar2={d:.1}% lm={d:.1}%",
+        .{
+            dev_idx,
+            m_tokens,
+            total,
+            @as(f64, @floatFromInt(buckets[0])) * scale,
+            @as(f64, @floatFromInt(buckets[1])) * scale,
+            @as(f64, @floatFromInt(buckets[2])) * scale,
+            @as(f64, @floatFromInt(buckets[3])) * scale,
+            @as(f64, @floatFromInt(buckets[4])) * scale,
+            @as(f64, @floatFromInt(buckets[5])) * scale,
+            @as(f64, @floatFromInt(buckets[6])) * scale,
+            @as(f64, @floatFromInt(buckets[7])) * scale,
+            @as(f64, @floatFromInt(buckets[8])) * scale,
+            @as(f64, @floatFromInt(buckets[9])) * scale,
+        },
+    ) catch "[dsv41-mega-prof] fmt_overflow";
+}
+
 pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
     comptime {
         if (MaxM != 1 and MaxM != 6 and MaxM != 8) {
@@ -549,6 +595,9 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
         layers_slice: arena_mod.VramSlice,
         ctr_slice: arena_mod.VramSlice,
         gen_slice: arena_mod.VramSlice,
+        prof_slice: ?arena_mod.VramSlice = null,
+        prof_enabled: bool = false,
+        last_m_tokens: u32 = 1,
         graph_full: ?aql_graph.AqlGraph = null,
         graph_segs: [3]?aql_graph.AqlGraph = .{ null, null, null },
         next_seq: u64 = 1,
@@ -569,9 +618,12 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             _ = try checkMegaResidency(gpu_info, mega_ctas, MEGA_BLOCK_THREADS, 0, decode_kernel);
             _ = try checkMegaResidency(gpu_info, mega_ctas, MEGA_BLOCK_THREADS, 0, slice_kernel);
 
+            const prof_enabled = phaseProfEnabledFromCli() or (initial_state.profile_va != 0);
             const arena_bytes = @sizeOf(Hix2Ds41MegaState) +
                 layers.len * @sizeOf(Hix2Ds41MegaLayerDesc) +
-                2 * MEGA_SYNC_WORDS * 4 + 4096;
+                2 * MEGA_SYNC_WORDS * 4 +
+                (if (prof_enabled) MEGA_PROF_BUCKETS * @sizeOf(u64) else 0) +
+                4096;
             var sync_arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, .device_uncached);
             errdefer sync_arena.deinit(device);
 
@@ -579,6 +631,10 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             const layers_slice = try sync_arena.alloc(layers.len * @sizeOf(Hix2Ds41MegaLayerDesc), 256);
             const ctr_slice = try sync_arena.alloc(MEGA_SYNC_WORDS * 4, 256);
             const gen_slice = try sync_arena.alloc(MEGA_SYNC_WORDS * 4, 256);
+            const prof_slice: ?arena_mod.VramSlice = if (prof_enabled and initial_state.profile_va == 0)
+                try sync_arena.alloc(MEGA_PROF_BUCKETS * @sizeOf(u64), 256)
+            else
+                null;
 
             const pkt_buf = try device.allocMem(dev_idx, @sizeOf(Hix2Ds41StepPacket), .host_pinned);
             errdefer device.freeMem(pkt_buf);
@@ -587,12 +643,17 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             var zeros: [MEGA_SYNC_WORDS * 4]u8 = @splat(0);
             try sync_arena.copyIn(device, ctr_slice, &zeros);
             try sync_arena.copyIn(device, gen_slice, &zeros);
+            if (prof_slice) |ps| {
+                var pzeros: [MEGA_PROF_BUCKETS * @sizeOf(u64)]u8 = @splat(0);
+                try sync_arena.copyIn(device, ps, &pzeros);
+            }
 
             var st = initial_state;
             st.step_pkt_va = pkt_buf.va;
             st.layers_va = layers_slice.va;
             st.barrier_ctr_va = ctr_slice.va;
             st.barrier_gen_va = gen_slice.va;
+            if (prof_slice) |ps| st.profile_va = ps.va;
             st.mega_ctas = mega_ctas;
             st.num_layers = @intCast(layers.len);
 
@@ -618,6 +679,8 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
                 .layers_slice = layers_slice,
                 .ctr_slice = ctr_slice,
                 .gen_slice = gen_slice,
+                .prof_slice = prof_slice,
+                .prof_enabled = prof_enabled,
             };
         }
 
@@ -634,6 +697,10 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             var zeros: [MEGA_SYNC_WORDS * 4]u8 = @splat(0);
             try self.sync_arena.copyIn(self.device, self.ctr_slice, &zeros);
             try self.sync_arena.copyIn(self.device, self.gen_slice, &zeros);
+            if (self.prof_slice) |ps| {
+                var pzeros: [MEGA_PROF_BUCKETS * @sizeOf(u64)]u8 = @splat(0);
+                try self.sync_arena.copyIn(self.device, ps, &pzeros);
+            }
         }
 
         pub fn writeStepPacket(
@@ -643,6 +710,7 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             flags: u32,
         ) u64 {
             std.debug.assert(tokens.len >= 1 and tokens.len <= MaxM);
+            self.last_m_tokens = @intCast(tokens.len);
             const seq = self.next_seq;
             self.next_seq += 1;
             const pkt: *Hix2Ds41StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
@@ -745,6 +813,15 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             try self.device.waitSignal(q, sig, @as(u64, MEGA_TIMEOUT_MS + 3000) * 1_000_000);
             const pkt: *const Hix2Ds41StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
             const done = @atomicLoad(u64, &pkt.done_seq, .acquire);
+            if (self.prof_enabled) {
+                if (self.prof_slice) |ps| {
+                    var buckets: [MEGA_PROF_BUCKETS]u64 = @splat(0);
+                    self.sync_arena.copyOut(self.device, std.mem.sliceAsBytes(&buckets), ps) catch {};
+                    var line_buf: [512]u8 = undefined;
+                    const line = formatPhaseProfileLine(&line_buf, self.dev_idx, self.last_m_tokens, pkt.step_cycles, &buckets);
+                    std.debug.print("{s}\n", .{line});
+                }
+            }
             if (done != seq or pkt.status != STATUS_OK) {
                 return .{
                     .preds = pkt.preds,
@@ -943,4 +1020,27 @@ test "dsv41 megakernel 3-segment Engram SliceRange plan and TP=2 shared 1152" {
     try std.testing.expectEqual(@as(u32, 5 * 384), p8_5.shared_inter_start);
     try std.testing.expectEqual(@as(u32, 384), p8_5.shared_inter_local);
     try std.testing.expect(!p8_6.shared_active);
+}
+
+test "dsv41 megakernel phase profile formatter" {
+    var buckets: [MEGA_PROF_BUCKETS]u64 = @splat(0);
+    buckets[0] = 10;
+    buckets[1] = 20;
+    buckets[2] = 30;
+    buckets[3] = 40;
+    buckets[4] = 50;
+    buckets[5] = 150;
+    buckets[6] = 100;
+    buckets[7] = 50;
+    buckets[8] = 500;
+    buckets[9] = 50;
+    var buf: [512]u8 = undefined;
+    const line = formatPhaseProfileLine(&buf, 0, 1, 1000, &buckets);
+    try std.testing.expect(std.mem.indexOf(u8, line, "cyc=1000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "moe_ar2=50.0%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "mla=15.0%") != null);
+}
+
+test {
+    _ = @import("test_mega_parity.zig");
 }
