@@ -3087,12 +3087,47 @@ pub fn resolveInkling2PlacementPlan(
             vis_cells: ?usize,
         ) Inkling2PlacementPlan {
             const w_pair = computeInkling2Rank0Weights(p, tw, no_vis, use_ds, he);
+            const mib_u64: u64 = 1024 * 1024;
+            const embed_ram_mb: usize = if (he and p.embed_bytes > 0)
+                @intCast((std.mem.alignForward(u64, @max(p.embed_bytes, 64), 4096) + mib_u64 - 1) / mib_u64)
+            else
+                0;
+            const eff_ram_mb: usize = if (ram_mb > 0) ram_mb -| embed_ram_mb else 0;
+            const ram_allows_embed = (ram_mb == 0) or (embed_ram_mb <= ram_mb);
             const target_seq: usize = exp_seq orelse @min(mcfg.max_position_embeddings, 262_144);
             const target_blks: u64 = @intCast((target_seq + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
             const tight_vram = avail_b <= 12 * @as(u64, 1024 * 1024 * 1024);
             const max_ds_req: usize = if (!use_ds) 0 else if (tight_vram) @min(mas, 3) else @min(mas, 8);
             const mtp_nkv: u64 = @max(@as(u64, 1), @as(u64, mcfg.mtp_num_key_value_heads));
             const per_req_ds_blk: u64 = mtp_nkv * 2 * kv_conv_pager.BLOCK_SIZE * @as(u64, mcfg.mtp_head_dim) * @sizeOf(u16);
+
+            const solveOffloadWithRam = struct {
+                fn call(
+                    pk: Inkling2PackSizing,
+                    wp: @TypeOf(w_pair),
+                    ab: u64,
+                    ovh: u64,
+                    pct_o: ?u8,
+                    total_ram_mb: usize,
+                    rem_ram_mb: usize,
+                    emb_ok: bool,
+                ) AutoOffloadPlan {
+                    if (!emb_ok) return .{ .can_fit = false };
+                    var plan: AutoOffloadPlan = if (pk.has_pack and pk.hi2_bytes > 0) blk_o: {
+                        if (pct_o) |pct| {
+                            const moe_total = wp.full -| wp.offloaded;
+                            const res_bytes = (moe_total * (100 - @min(@as(u64, pct), 100))) / 100;
+                            const res_mb: usize = if (pct == 0) 0 else @intCast(@max(@as(u64, 512), res_bytes / (1024 * 1024)));
+                            break :blk_o resolveExplicitMoeOffload(ab, wp.full, wp.offloaded, ovh, rem_ram_mb, res_mb);
+                        }
+                        break :blk_o resolveAutoOffload(ab, wp.full, wp.offloaded, ovh, rem_ram_mb);
+                    } else .{ .can_fit = (wp.full +| ovh <= ab), .kv_offload_ram_mb = rem_ram_mb };
+                    if (total_ram_mb > 0 and rem_ram_mb == 0 and plan.moe_offload_vram_mb > 0) {
+                        plan.can_fit = false;
+                    }
+                    return plan;
+                }
+            }.call;
 
             var chosen_ds_reqs: usize = max_ds_req;
             var chosen_offload = AutoOffloadPlan{ .can_fit = false };
@@ -3102,15 +3137,7 @@ pub fn resolveInkling2PlacementPlan(
             while (true) {
                 const ds_kv_bytes: u64 = @as(u64, ds_cand) * target_blks * per_req_ds_blk;
                 const fixed_ovh = base_hr +| min_kv_floor +| ds_kv_bytes;
-                const off_cand: AutoOffloadPlan = if (p.has_pack and p.hi2_bytes > 0) blk_o: {
-                    if (pct_opt) |pct| {
-                        const moe_total = w_pair.full -| w_pair.offloaded;
-                        const res_bytes = (moe_total * (100 - @min(@as(u64, pct), 100))) / 100;
-                        const res_mb: usize = if (pct == 0) 0 else @intCast(@max(@as(u64, 512), res_bytes / (1024 * 1024)));
-                        break :blk_o resolveExplicitMoeOffload(avail_b, w_pair.full, w_pair.offloaded, fixed_ovh, ram_mb, res_mb);
-                    }
-                    break :blk_o resolveAutoOffload(avail_b, w_pair.full, w_pair.offloaded, fixed_ovh, ram_mb);
-                } else .{ .can_fit = (w_pair.full +| fixed_ovh <= avail_b), .kv_offload_ram_mb = ram_mb };
+                const off_cand = solveOffloadWithRam(p, w_pair, avail_b, fixed_ovh, pct_opt, ram_mb, eff_ram_mb, ram_allows_embed);
 
                 if (off_cand.can_fit) {
                     if (ds_cand > 1 and off_cand.moe_offload_vram_mb > 0 and chosen_offload.can_fit == false) {
@@ -3135,12 +3162,7 @@ pub fn resolveInkling2PlacementPlan(
             if (!chosen_offload.can_fit and p.has_pack and p.hi2_bytes > 0 and exp_seq == null) {
                 const ds_min_kv: u64 = @as(u64, chosen_ds_reqs) * ((4096 + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16) * per_req_ds_blk;
                 const min_fixed = base_hr +| ds_min_kv;
-                chosen_offload = if (pct_opt) |pct| blk_fb: {
-                    const moe_total = w_pair.full -| w_pair.offloaded;
-                    const res_bytes = (moe_total * (100 - @min(@as(u64, pct), 100))) / 100;
-                    const res_mb: usize = if (pct == 0) 0 else @intCast(@max(@as(u64, 512), res_bytes / (1024 * 1024)));
-                    break :blk_fb resolveExplicitMoeOffload(avail_b, w_pair.full, w_pair.offloaded, min_fixed, ram_mb, res_mb);
-                } else resolveAutoOffload(avail_b, w_pair.full, w_pair.offloaded, min_fixed, ram_mb);
+                chosen_offload = solveOffloadWithRam(p, w_pair, avail_b, min_fixed, pct_opt, ram_mb, eff_ram_mb, ram_allows_embed);
             }
             const active_w = if (chosen_offload.moe_offload_vram_mb > 0)
                 w_pair.offloaded +| @as(u64, chosen_offload.moe_offload_vram_mb) * 1024 * 1024
@@ -4777,6 +4799,19 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     const forced_dev = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 1, 262_144, true, false, null, 0);
     try std.testing.expect(!forced_dev.host_embed);
     try std.testing.expect(!forced_dev.auto_host_embed);
+
+    // 5. Bounded --ram-budget-mb reserves pinned host embeddings before allocating MoE/KV offload RAM.
+    const tp2_bounded_ram = resolveInkling2PlacementPlan(pack_tp2, mc, 2, 8176 * mib, 0.90, .int8_per32, .none, 4, 262_144, true, true, null, 4096);
+    try std.testing.expect(tp2_bounded_ram.offload.can_fit);
+    try std.testing.expect(tp2_bounded_ram.host_embed);
+    try std.testing.expect(883 + tp2_bounded_ram.offload.moe_offload_ram_mb + tp2_bounded_ram.offload.kv_offload_ram_mb <= 4096);
+
+    const tp4_tight_ram_auto = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .none, 4, 262_144, true, null, null, 512);
+    try std.testing.expect(tp4_tight_ram_auto.offload.can_fit);
+    try std.testing.expect(!tp4_tight_ram_auto.host_embed);
+
+    const tp4_tight_ram_forced = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .none, 4, 262_144, true, true, null, 512);
+    try std.testing.expect(!tp4_tight_ram_forced.offload.can_fit);
 }
 
 test {
