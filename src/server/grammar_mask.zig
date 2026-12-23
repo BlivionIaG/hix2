@@ -1288,8 +1288,23 @@ pub const RegexNfa = struct {
             }
             if (pos.* + 1 < pat.len and pat[pos.*] == '-' and pat[pos.* + 1] != ']') {
                 pos.* += 1;
-                const last = pat[pos.*];
-                pos.* += 1;
+                const last: u8 = if (pat[pos.*] == '\\') blk: {
+                    pos.* += 1;
+                    if (pos.* >= pat.len) return error.InvalidRegex;
+                    const ec = pat[pos.*];
+                    pos.* += 1;
+                    switch (ec) {
+                        'd', 'D', 'w', 'W', 's', 'S' => return error.InvalidRegex,
+                        'n' => break :blk '\n',
+                        't' => break :blk '\t',
+                        'r' => break :blk '\r',
+                        else => break :blk ec,
+                    }
+                } else blk: {
+                    const ch = pat[pos.*];
+                    pos.* += 1;
+                    break :blk ch;
+                };
                 if (last < first) return error.InvalidRegex;
                 var ch: usize = first;
                 while (ch <= last) : (ch += 1) cb.set(@intCast(ch));
@@ -1786,6 +1801,18 @@ test "regex NFA supports tool-call identifiers, digits, alternation, classes, an
     for ("1-a-x y") |ch| st_ws = nfa_cls.step(st_ws, ch);
     try std.testing.expectEqual(@as(u64, 0), st_ws[0] | st_ws[1]);
     try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("[\\d-a]"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("^[0-\\d]+$"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("[a-\\s]"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("[a-\\w]"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("[a-\\D]"));
+    const nfa_esc_rng = try RegexNfa.compile("[\\t-\\r]");
+    var st_nl = nfa_esc_rng.step(nfa_esc_rng.initialState(), '\n');
+    try std.testing.expect(nfa_esc_rng.isAccepting(st_nl));
+    st_nl = nfa_esc_rng.step(nfa_esc_rng.initialState(), 'a');
+    try std.testing.expectEqual(@as(u64, 0), st_nl[0] | st_nl[1]);
+    const nfa_bs_rng = try RegexNfa.compile("[0-\\\\]");
+    try std.testing.expect(nfa_bs_rng.isAccepting(nfa_bs_rng.step(nfa_bs_rng.initialState(), '\\')));
+    try std.testing.expect(!nfa_bs_rng.isAccepting(nfa_bs_rng.step(nfa_bs_rng.initialState(), 'd')));
 
     // Regression: ^ and $ anchors are stripped for full-string NFA matching (mid-pattern rejected; escaped literal kept).
     const nfa_anc = try RegexNfa.compile("^[a-z]+$");
