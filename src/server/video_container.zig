@@ -86,6 +86,14 @@ pub fn append(
     }
 }
 
+fn samplePtsNs(s: mp4.Sample, timescale: u32, fallback_idx: usize) !i64 {
+    const pts_ticks: i128 = @as(i128, s.dts) + s.cts_offset;
+    if (timescale > 0) {
+        return std.math.cast(i64, @divTrunc(pts_ticks * 1_000_000_000, timescale)) orelse return error.InvalidMediaPayload;
+    }
+    return std.math.cast(i64, @as(i128, @intCast(fallback_idx)) * 33_333_333) orelse return error.InvalidMediaPayload;
+}
+
 fn tryMetalVideoFrames(
     allocator: std.mem.Allocator,
     movie: *const mp4.Movie,
@@ -108,11 +116,11 @@ fn tryMetalVideoFrames(
     else
         return false;
 
-    const OrderItem = struct { pts: i64, idx: usize };
+    const OrderItem = struct { pts: i128, idx: usize };
     const order = try allocator.alloc(OrderItem, v.samples.len);
     defer allocator.free(order);
     for (v.samples, 0..) |s, idx| {
-        order[idx] = .{ .pts = @as(i64, @intCast(s.dts)) + s.cts_offset, .idx = idx };
+        order[idx] = .{ .pts = @as(i128, s.dts) + s.cts_offset, .idx = idx };
     }
     std.mem.sort(OrderItem, order, {}, struct {
         fn less(_: void, a: OrderItem, b: OrderItem) bool {
@@ -132,8 +140,7 @@ fn tryMetalVideoFrames(
     for (0..n_feed) |pi| {
         const s = v.samples[pi];
         const sb = try movie.sampleBytes(s);
-        const pts_val = @as(i64, @intCast(s.dts)) + s.cts_offset;
-        const pts_ns: i64 = if (v.timescale > 0) @intCast(@divTrunc(@as(i128, pts_val) * 1_000_000_000, v.timescale)) else @intCast(@as(i64, @intCast(pi)) * 33_333_333);
+        const pts_ns = try samplePtsNs(s, v.timescale, pi);
         pkts[pi] = .{
             .data = sb.ptr,
             .size = sb.len,
@@ -381,4 +388,13 @@ test "video_container H.264 MP4 decodes to hw_surface or rgb and materializes cl
     const rgb = try imgs.items[0].materializeRgbAlloc(alloc);
     defer alloc.free(rgb);
     try std.testing.expectEqual(@as(usize, imgs.items[0].width) * imgs.items[0].height * 3, rgb.len);
+}
+
+test "samplePtsNs rejects overflowing timescale conversions cleanly" {
+    const big = mp4.Sample{ .offset = 0, .size = 4, .dts = 10_000_000_000, .cts_offset = 0, .sync = true };
+    try std.testing.expectError(error.InvalidMediaPayload, samplePtsNs(big, 1, 0));
+    const u64_huge = mp4.Sample{ .offset = 0, .size = 4, .dts = std.math.maxInt(u64), .cts_offset = 100, .sync = true };
+    try std.testing.expectError(error.InvalidMediaPayload, samplePtsNs(u64_huge, 1000, 0));
+    const normal = mp4.Sample{ .offset = 0, .size = 4, .dts = 3000, .cts_offset = 1000, .sync = true };
+    try std.testing.expectEqual(@as(i64, 44_444_444), try samplePtsNs(normal, 90000, 0));
 }
