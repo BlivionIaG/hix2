@@ -25,7 +25,13 @@ static inline float kir_metal_silu_f32(float x) {
 }
 
 static inline float kir_metal_softplus_f32(float x) {
-    return (x > 20.0f) ? x : metal::log(1.0f + metal::exp2(x * kMetalLog2e));
+    if (x > 20.0f) return x;
+    const float u = metal::exp(x);
+    if (x < -3.0f) {
+        // Cancellation-safe log1p(u) for fast-math MSL GPUs (truncation error <= u^4/5 ~ 1.2e-6 at x=-3).
+        return u * (1.0f - u * (0.5f - u * (0.33333334f - 0.25f * u)));
+    }
+    return metal::log(1.0f + u);
 }
 
 static inline float kir_metal_erf_f32(float x) {
