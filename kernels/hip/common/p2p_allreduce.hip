@@ -1997,23 +1997,28 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
     uint32_t hidden,
     uint32_t res_is_f32,
     uint32_t elem_idx,
-    const float (&dv)[8]) {
+    float d0, float d1, float d2, float d3,
+    float d4, float d5, float d6, float d7) {
     const bool vec_row_ok = ((hidden & 7u) == 0u) &&
         ((res_is_f32 != 0u) ? ((res_va & 15ull) == 0ull) : ((res_va & 7ull) == 0ull));
     if (!vec_row_ok) {
-        #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + k, dv[k]);
-        }
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 0u, d0);
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 1u, d1);
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 2u, d2);
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 3u, d3);
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 4u, d4);
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 5u, d5);
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 6u, d6);
+        hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + 7u, d7);
         return;
     }
     const uint32_t m = elem_idx / hidden;
-    const uint32_t d0 = elem_idx - m * hidden;
+    const uint32_t d0_off = elem_idx - m * hidden;
     G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(gates_va) + static_cast<uint64_t>(m) * 24u;
     const float g_post0 = g[4], g_post1 = g[5], g_post2 = g[6], g_post3 = g[7];
     if (res_is_f32 != 0u) {
         G_PTR(float4) res4 = reinterpret_cast<G_PTR(float4)>(res_va) +
-                             (static_cast<uint64_t>(m) * 4u * hidden + d0) / 4u;
+                             (static_cast<uint64_t>(m) * 4u * hidden + d0_off) / 4u;
         const uint64_t h4 = hidden >> 2;
         #pragma nounroll
         for (uint32_t half = 0u; half < 2u; ++half) {
@@ -2021,10 +2026,10 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
             const float4 r1 = res4[1ull * h4 + half];
             const float4 r2 = res4[2ull * h4 + half];
             const float4 r3 = res4[3ull * h4 + half];
-            const float d0v = (half == 0u) ? dv[0] : dv[4];
-            const float d1v = (half == 0u) ? dv[1] : dv[5];
-            const float d2v = (half == 0u) ? dv[2] : dv[6];
-            const float d3v = (half == 0u) ? dv[3] : dv[7];
+            const float d0v = (half == 0u) ? d0 : d4;
+            const float d1v = (half == 0u) ? d1 : d5;
+            const float d2v = (half == 0u) ? d2 : d6;
+            const float d3v = (half == 0u) ? d3 : d7;
             const float g_posts[4] = { g_post0, g_post1, g_post2, g_post3 };
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -2042,7 +2047,7 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
         }
     } else {
         G_PTR(uint2) res2 = reinterpret_cast<G_PTR(uint2)>(res_va) +
-                            (static_cast<uint64_t>(m) * 4u * hidden + d0) / 4u;
+                            (static_cast<uint64_t>(m) * 4u * hidden + d0_off) / 4u;
         const uint64_t h4 = hidden >> 2;
         #pragma nounroll
         for (uint32_t half = 0u; half < 2u; ++half) {
@@ -2053,10 +2058,10 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
                 hix2_unpack_h2_word(p.x, r[i][0], r[i][1]);
                 hix2_unpack_h2_word(p.y, r[i][2], r[i][3]);
             }
-            const float d0v = (half == 0u) ? dv[0] : dv[4];
-            const float d1v = (half == 0u) ? dv[1] : dv[5];
-            const float d2v = (half == 0u) ? dv[2] : dv[6];
-            const float d3v = (half == 0u) ? dv[3] : dv[7];
+            const float d0v = (half == 0u) ? d0 : d4;
+            const float d1v = (half == 0u) ? d1 : d5;
+            const float d2v = (half == 0u) ? d2 : d6;
+            const float d3v = (half == 0u) ? d3 : d7;
             const float g_posts[4] = { g_post0, g_post1, g_post2, g_post3 };
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -2681,7 +2686,7 @@ __device__ __forceinline__ void p2p_hier_4x2_impl(
                 hix2_unpack_h2_word(rv[1], dv[2], dv[3]);
                 hix2_unpack_h2_word(rv[2], dv[4], dv[5]);
                 hix2_unpack_h2_word(rv[3], dv[6], dv[7]);
-                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv[0], dv[1], dv[2], dv[3], dv[4], dv[5], dv[6], dv[7]);
             }
             for (uint32_t k = 1u; k < G; ++k) {
                 const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
@@ -2737,7 +2742,7 @@ __device__ __forceinline__ void p2p_hier_4x2_impl(
                 hix2_unpack_h2_word(rv[1], dv[2], dv[3]);
                 hix2_unpack_h2_word(rv[2], dv[4], dv[5]);
                 hix2_unpack_h2_word(rv[3], dv[6], dv[7]);
-                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv[0], dv[1], dv[2], dv[3], dv[4], dv[5], dv[6], dv[7]);
             }
             for (uint32_t k = 1u; k < G; ++k) {
                 const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
@@ -2790,7 +2795,7 @@ __device__ __forceinline__ void p2p_hier_4x2_impl(
                 hix2_unpack_h2_word(rv[1], dv[2], dv[3]);
                 hix2_unpack_h2_word(rv[2], dv[4], dv[5]);
                 hix2_unpack_h2_word(rv[3], dv[6], dv[7]);
-                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv[0], dv[1], dv[2], dv[3], dv[4], dv[5], dv[6], dv[7]);
             }
             for (uint32_t k = 1u; k < G; ++k) {
                 const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
@@ -2840,7 +2845,7 @@ __device__ __forceinline__ void p2p_hier_4x2_impl(
                 hix2_unpack_h2_word(rv.y, dv[2], dv[3]);
                 hix2_unpack_h2_word(rv.z, dv[4], dv[5]);
                 hix2_unpack_h2_word(rv.w, dv[6], dv[7]);
-                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, j_start + vi * 8u, dv);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, j_start + vi * 8u, dv[0], dv[1], dv[2], dv[3], dv[4], dv[5], dv[6], dv[7]);
             }
         }
         for (uint32_t i = (j_vec << 3) + gid; i < j_len; i += gstride) {
