@@ -4346,8 +4346,14 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
         }
 
         G_CPTR(uint32_t) wp = w_base + kt_v;
-        if (do_prefetch && (kt + 32 < static_cast<int>(n_kt_u))) {
-            hix2_v6_prefetch_ptr<false>(wp + 32, use_slc_s);
+        if (do_prefetch && (kt + 32 < static_cast<int>(n_kt_u)) && (lane == 0u)) {
+            const uint32_t n_pf_rows = is_cid9 ? 4u : 16u;
+            #pragma nounroll
+            for (uint32_t r = 0u; r < n_pf_rows; ++r) {
+                hix2_v6_prefetch_ptr<false>(
+                    w_base + static_cast<size_t>(r) * n_kt_s + kt_v + 32u,
+                    use_slc_s);
+            }
         }
         uint32_t q00, q01, q02, q03;
         uint32_t q10, q11, q12, q13;
@@ -5357,8 +5363,13 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
             }
         }
         __syncthreads();
-        if (do_prefetch && (kt0 + 16u < main_kt) && (wave == 0u) && (lane < kNWords)) {
-            hix2_v6_prefetch_ptr<false>(codes_rt + static_cast<size_t>(lane) * static_cast<size_t>(n_kt_u) + kt0 + 16u, use_slc_s);
+        if (do_prefetch && (kt0 + 16u < main_kt) && (lane == 0u)) {
+            #pragma nounroll
+            for (uint32_t w_i = wave; w_i < kNWords; w_i += 4u) {
+                hix2_v6_prefetch_ptr<false>(
+                    codes_rt + static_cast<size_t>(w_i) * static_cast<size_t>(n_kt_u) + kt0 + 16u,
+                    use_slc_s);
+            }
         }
 
         const uint32_t w_base_kt = wave * 4u;
