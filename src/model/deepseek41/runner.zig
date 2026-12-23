@@ -1590,7 +1590,7 @@ pub const Runner = struct {
                 .idx_sub_chunk = rk_idx_sub_chunk,
                 .scores_cap_floats = idx_sub_m * max_comp_len,
                 .cand_idx_cap = cand_idx_cap_u32,
-                .use_i8_idx = (!is_metal and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and (k.indexer_score_i8_bm64 != null or k.indexer_score_i8_bm32_bn64_h4 != null)),
+                .use_i8_idx = (!is_metal and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and k.indexer_score_i8_bm64 != null),
                 .scratch_arena = arena,
                 .ids_s = ids_s,
                 .res_va = res_va,
