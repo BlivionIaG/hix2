@@ -3439,7 +3439,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .vcn_mode = .auto,
         .enable_megakernel = true,
         .enable_graphs = true,
-        .enforce_zero_eager_decode = true,
+        .enforce_zero_eager_decode = (offload_plan.moe_offload_vram_mb == 0),
         .max_active_seqs = c.max_active_seqs,
         .max_snapshots = if (avail_budget <= 12 * @as(u64, 1024 * 1024 * 1024)) 4 else continuous_batch.DEFAULT_MAX_SNAPSHOTS,
         .prefill_chunk = ink_prefill_chunk,
