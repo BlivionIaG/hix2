@@ -608,6 +608,25 @@ struct Hix2Ds41IndexerScoreI8Args {
     uint32_t pad0;
 };
 
+struct Hix2Ds41IndexerScoreI8CompactArgs {
+    uint64_t q_i8_va;        /* int8_t[m_tokens, n_heads, head_dim] */
+    uint64_t q_sc_va;        /* float[m_tokens, n_heads] */
+    uint64_t weights_va;     /* uint16_t[m_tokens, n_heads] (f16) */
+    uint64_t k_i8_va;        /* int8_t[kv_len, head_dim] */
+    uint64_t k_sc_va;        /* float[kv_len] */
+    uint64_t in_cand_idx_va; /* int32_t[m_tokens, in_cand_stride] */
+    uint64_t in_cand_cnt_va; /* uint32_t[m_tokens] or 0 */
+    uint64_t out_scores_va;  /* float[m_tokens, in_cand_stride] (packed for cand_mode=2) */
+    uint32_t m_tokens;
+    uint32_t kv_len;
+    uint32_t in_cand_stride;
+    uint32_t n_heads;        /* 32 */
+    uint32_t head_dim;       /* 128 */
+    uint32_t start_pos;
+    uint32_t ratio;
+    float weight_scale;      /* 1 / sqrt(head_dim * n_heads) = 1/64 */
+};
+
 struct Hix2Ds41IndexerTopkRadixArgs {
     uint64_t scores_va;       /* float[m_tokens, score_stride] */
     uint64_t out_indices_va;  /* int32_t[m_tokens, topk] (sorted ascending) */
@@ -795,6 +814,7 @@ static_assert(sizeof(struct Hix2Ds41FwhtQuantStridedArgs) == 48, "Hix2Ds41FwhtQu
 static_assert(sizeof(struct Hix2Ds41ArgmaxPairArgs) == 32, "Hix2Ds41ArgmaxPairArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerQuantI8Args) == 40, "Hix2Ds41IndexerQuantI8Args size");
 static_assert(sizeof(struct Hix2Ds41IndexerScoreI8Args) == 96, "Hix2Ds41IndexerScoreI8Args size");
+static_assert(sizeof(struct Hix2Ds41IndexerScoreI8CompactArgs) == 96, "Hix2Ds41IndexerScoreI8CompactArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerTopkRadixArgs) == 104, "Hix2Ds41IndexerTopkRadixArgs size");
 static_assert(sizeof(struct Hix2Ds41KvQuantI8G32Args) == 32, "Hix2Ds41KvQuantI8G32Args size");
 static_assert(sizeof(struct Hix2Ds41RouterGemmI8Args) == 80, "Hix2Ds41RouterGemmI8Args size");

@@ -1583,6 +1583,101 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
     }
 }
 
+// Compact candidate INT8 sdot4 Indexer Score for L24/28/32/36 (Wave32, 1 token/blockIdx.y, 128 cands/CTA).
+// Loads Q_i8[n_heads, 128] once into LDS (4 KiB, 1 barrier total), scores only in_cand_idx[m, 0..in_n-1],
+// and writes packed contiguous float[m_tokens, in_cand_stride] scores for topk_radix cand_mode=2.
+// Grid: (ceil(in_cand_stride / 128), m_tokens, 1), Block: (256, 1, 1). Requires head_dim == 128, n_heads <= 32.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
+    const uint32_t m = blockIdx.y;
+    if (m >= a.m_tokens || a.head_dim != kDs41IdxK || a.n_heads > 32u || a.in_cand_stride == 0u) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & (kDs41WaveSize - 1u);
+
+    alignas(16) __shared__ uint32_t sQ[32][kDs41IdxK4];
+    alignas(16) __shared__ float s_qw[32];
+    __shared__ uint32_t s_in_n;
+
+    if (tid == 0u) {
+        uint32_t n = (a.in_cand_cnt_va != 0ull)
+            ? reinterpret_cast<G_CPTR(uint32_t)>(a.in_cand_cnt_va)[m]
+            : a.in_cand_stride;
+        if (n > a.in_cand_stride) n = a.in_cand_stride;
+        s_in_n = n;
+    }
+
+    const uint32_t qh = tid >> 3;  // 0..31
+    const uint32_t ql = tid & 7u;  // 0..7 (uint4 = 4 uint32 words)
+    if (qh < a.n_heads) {
+        G_CPTR(uint4) q_u4 = reinterpret_cast<G_CPTR(uint4)>(a.q_i8_va);
+        const uint4 qv = q_u4[(static_cast<uint64_t>(m) * a.n_heads + qh) * kDs41IdxK16 + ql];
+        const uint32_t kw = ql * 4u;
+        sQ[qh][kw + 0u] = qv.x;
+        sQ[qh][kw + 1u] = qv.y;
+        sQ[qh][kw + 2u] = qv.z;
+        sQ[qh][kw + 3u] = qv.w;
+    }
+    if (tid < 32u) {
+        if (tid < a.n_heads) {
+            const uint64_t off = static_cast<uint64_t>(m) * a.n_heads + tid;
+            const uint16_t wb = reinterpret_cast<G_CPTR(uint16_t)>(a.weights_va)[off];
+            const float qsc = reinterpret_cast<G_CPTR(float)>(a.q_sc_va)[off];
+            s_qw[tid] = hix2_h_bits2f(wb) * a.weight_scale * qsc;
+        } else {
+            s_qw[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t in_n = s_in_n;
+    const uint32_t wave_j0 = blockIdx.x * 128u + wave * 16u;
+    if (wave_j0 >= in_n) return;
+
+    const uint32_t c_len_raw = (a.ratio > 0u) ? ((a.start_pos + m + 1u) / a.ratio) : a.kv_len;
+    const uint32_t c_len = (c_len_raw < a.kv_len) ? c_len_raw : a.kv_len;
+    const uint32_t sub = lane >> 3;     // 0..3 candidates in parallel per wave
+    const uint32_t lane_k = lane & 7u;  // 0..7 (uint4 = 16 bytes -> 128 bytes/row)
+
+    G_CPTR(int32_t) cand_ptr = reinterpret_cast<G_CPTR(int32_t)>(a.in_cand_idx_va) +
+        static_cast<uint64_t>(m) * a.in_cand_stride;
+    G_CPTR(uint4) k_i8_u4 = reinterpret_cast<G_CPTR(uint4)>(a.k_i8_va);
+    G_CPTR(float) k_sc_ptr = reinterpret_cast<G_CPTR(float)>(a.k_sc_va);
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_scores_va) +
+        static_cast<uint64_t>(m) * a.in_cand_stride;
+
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        const uint32_t step_base = wave_j0 + step * 4u;
+        if (step_base >= in_n) break;
+        const uint32_t j = step_base + sub;
+        const bool in_bounds = (j < in_n);
+        const int32_t row = in_bounds ? cand_ptr[j] : -1;
+        const bool valid = in_bounds && (row >= 0) && (static_cast<uint32_t>(row) < c_len);
+        const uint4 kv = valid
+            ? k_i8_u4[static_cast<uint64_t>(row) * kDs41IdxK16 + lane_k]
+            : make_uint4(0u, 0u, 0u, 0u);
+        const float ksc = valid ? k_sc_ptr[row] : 0.0f;
+
+        float acc = 0.0f;
+        for (uint32_t h = 0u; h < a.n_heads; ++h) {
+            const uint4 qv = *reinterpret_cast<const uint4*>(&sQ[h][lane_k * 4u]);
+            int32_t d = sdot4_i8(static_cast<int32_t>(kv.x), static_cast<int32_t>(qv.x), 0);
+            d = sdot4_i8(static_cast<int32_t>(kv.y), static_cast<int32_t>(qv.y), d);
+            d = sdot4_i8(static_cast<int32_t>(kv.z), static_cast<int32_t>(qv.z), d);
+            d = sdot4_i8(static_cast<int32_t>(kv.w), static_cast<int32_t>(qv.w), d);
+            d += hix2_shfl_xor_i32<4>(d);
+            d += hix2_shfl_xor_i32<2>(d);
+            d += hix2_shfl_xor_i32<1>(d);
+            const int32_t pos = (d > 0) ? d : 0;
+            acc = fmaf(static_cast<float>(pos), s_qw[h], acc);
+        }
+        if (in_bounds && lane_k == 0u) {
+            out_sc[j] = valid ? (acc * ksc) : -__builtin_huge_valf();
+        }
+    }
+}
+
 // Per-32 asymmetric INT8 compressed KV quantizer (matches repo-canonical hix2_kv_quant_group32_write).
 // Record layout: [int8[head_dim], h2(scale, zero)[head_dim/32]] (576 B/row = 9x64B cachelines @ head_dim=512).
 // Grid: (n_rows, ceil(head_dim / 256), 1), Block: (256, 1, 1) (8 Wave32 groups/WG).

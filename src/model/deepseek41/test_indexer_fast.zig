@@ -39,6 +39,25 @@ const Hix2Ds41IndexerScoreI8Args = extern struct {
     pad0: u32,
 };
 
+const Hix2Ds41IndexerScoreI8CompactArgs = extern struct {
+    q_i8_va: u64,
+    q_sc_va: u64,
+    weights_va: u64,
+    k_i8_va: u64,
+    k_sc_va: u64,
+    in_cand_idx_va: u64,
+    in_cand_cnt_va: u64,
+    out_scores_va: u64,
+    m_tokens: u32,
+    kv_len: u32,
+    in_cand_stride: u32,
+    n_heads: u32,
+    head_dim: u32,
+    start_pos: u32,
+    ratio: u32,
+    weight_scale: f32,
+};
+
 const Hix2Ds41IndexerTopkRadixArgs = extern struct {
     scores_va: u64,
     out_indices_va: u64,
@@ -559,6 +578,7 @@ fn kirSplitKRange(total: usize, split_k: usize, sp: usize) struct { start: usize
 test "abi struct sizes match hix2_deepseek41_abi.h static_asserts" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(Hix2Ds41IndexerQuantI8Args));
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(Hix2Ds41IndexerScoreI8Args));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(Hix2Ds41IndexerScoreI8CompactArgs));
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(Hix2Ds41IndexerTopkRadixArgs));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(Hix2Ds41KvQuantI8G32Args));
     try std.testing.expectEqual(@as(usize, 120), @sizeOf(Hix2Ds41SparseMlaMqaArgs));
