@@ -2155,7 +2155,19 @@ pub fn loadFromPathEx(
     var mtp_opt: ?mtp_mod.MtpWeights = null;
     errdefer if (mtp_opt) |*m| m.deinit();
     const mtp_ep_plan = mtp_mod.planMtpEpSharding(ds41_cfg.dsparkExperts(&mc), tp_world, tp_rank);
-    const load_mtp_on_this_rank = (mtp_ep_plan.is_ep or tp_rank == 0);
+    const mtp_head_compat = mtp_mod.canUseMtpWithHeadPlan(ds41_cfg.dsparkExperts(&mc), tp_world, plan.head_sharded);
+    const load_mtp_on_this_rank = mtp_head_compat and (mtp_ep_plan.is_ep or tp_rank == 0);
+    if (!mtp_head_compat and (opts.speculator_mode == .mtp or opts.speculator_mode == .dspark)) {
+        return error.UnsupportedTpGeometry;
+    }
+    if (!mtp_head_compat and opts.speculator_mode == .auto and tp_rank == 0) {
+        if (dir_opt) |*dir_ptr| {
+            if (mtp_mod.MtpWeights.hasMtpInDir(dir_ptr)) {
+                try out_log.print("[dsv41-mtp] skipped: head_sharded=true with non-EP DSpark fallback (expert count not divisible by tp_world)\n", .{});
+                try out_log.flush();
+            }
+        }
+    }
     if (load_mtp_on_this_rank and dir_opt != null) {
         const dir_ptr = &dir_opt.?;
         const has_mtp_files = mtp_mod.MtpWeights.hasMtpInDir(dir_ptr);

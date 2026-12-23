@@ -110,6 +110,11 @@ pub const MtpEpPlan = struct {
     is_ep: bool,
 };
 
+pub fn canUseMtpWithHeadPlan(n_experts: u32, tp_world: u32, head_sharded: bool) bool {
+    if (!head_sharded or tp_world <= 1) return true;
+    return planMtpEpSharding(n_experts, tp_world, 0).is_ep;
+}
+
 pub fn planMtpEpSharding(n_experts: u32, tp_world: u32, tp_rank: u32) MtpEpPlan {
     if (tp_world > 1 and n_experts > 0 and (n_experts % tp_world) == 0 and tp_rank < tp_world) {
         return .{
@@ -3727,6 +3732,10 @@ test "deepseek41 planMtpEpSharding splits divisible expert counts and falls back
     const p1 = planMtpEpSharding(128, 1, 0);
     try std.testing.expect(!p1.is_ep);
     try std.testing.expectEqual(@as(u32, 128), p1.n_experts_local);
+    try std.testing.expect(canUseMtpWithHeadPlan(128, 8, true));
+    try std.testing.expect(!canUseMtpWithHeadPlan(12, 8, true));
+    try std.testing.expect(canUseMtpWithHeadPlan(12, 8, false));
+    try std.testing.expect(canUseMtpWithHeadPlan(12, 1, true));
 }
 
 test "deepseek41 TP=8 sharded lm_head pickGlobalArgmaxPair and tie-breaking" {

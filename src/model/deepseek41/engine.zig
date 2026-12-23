@@ -381,6 +381,11 @@ pub const DeepSeek41Engine = struct {
         for (0..tp_world) |ri| {
             eng.rn.ranks[ri].w = &eng.w_ranks[ri];
         }
+        if (eng.mtp_rt) |*mr| {
+            if (mr.ep_world > 1) {
+                mr.tp_group = if (eng.rn.tp_group) |*tp| tp else null;
+            }
+        }
         if (mc.eosTokenSlice().len > 0) eng.eos.set(mc.eosTokenSlice());
         return eng;
     }
