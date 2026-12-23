@@ -247,6 +247,7 @@ struct KirMetalRtSimd8 {
         thread const KirMetalStView<ElemT, TileM_, BK, PadA, false>& a_tile,
         thread const KirMetalStView<ElemT, TileN_, BK, PadB, false>& b_tile,
         int k8_idx) {
+        static_assert(BK > 0 && (BK % 8 == 0), "BK must be a positive multiple of 8 for simdgroup_matrix 8x8");
         metal::simdgroup_matrix<ElemT, 8, 8> b_frag[kN8];
         for (int ni = 0; ni < kN8; ++ni) {
             metal::simdgroup_load(
