@@ -12,6 +12,7 @@ const arch_spec = @import("../../gpu/arch_spec.zig");
 const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const prof_mod = @import("../../sched/prof.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_cfg = @import("config.zig");
@@ -1054,6 +1055,9 @@ pub const Runner = struct {
     rcfg: RunnerConfig,
     prof_phases: bool = false,
     prof_prefill: bool = false,
+    prof_sys_freq: u64 = 1_000_000_000,
+    prof_ts_sigs: []hal.Signal = &.{},
+    prof_ts_buckets: []u8 = &.{},
     w4a4_prefill: bool = false,
     dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = .auto,
     m1_kernel_override: u8 = 0,
@@ -1662,10 +1666,12 @@ pub const Runner = struct {
             &.{};
         errdefer if (engram_row_ids_host.len > 0) allocator.free(engram_row_ids_host);
 
-        const prof_phases = if (std.c.getenv("HIX2_DSV41_PHASE_PROF")) |raw|
-            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
-        else
-            false;
+        const cli_prof_mode = prof_mod.parseProfModeEnv();
+        const prof_phases = (cli_prof_mode == .phase or cli_prof_mode == .full) or
+            if (std.c.getenv("HIX2_DSV41_PHASE_PROF")) |raw|
+                !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+            else
+                false;
         const m1_ov: u8 = if (std.c.getenv("HIX2_DSV41_M1")) |raw| blk_ov: {
             const s = std.mem.sliceTo(raw, 0);
             if (std.mem.eql(u8, s, "sk16")) break :blk_ov 1;
@@ -1674,7 +1680,30 @@ pub const Runner = struct {
             break :blk_ov 0;
         } else 0;
 
-        const prof_prefill = util.env.getDsv41PrefillProfile();
+        const prof_prefill = util.env.getDsv41PrefillProfile() or (cli_prof_mode == .phase or cli_prof_mode == .full);
+        var prof_sys_freq: u64 = 1_000_000_000;
+        var prof_ts_sigs: []hal.Signal = &.{};
+        var prof_ts_buckets: []u8 = &.{};
+        errdefer {
+            for (prof_ts_sigs) |s| device.freeSignal(dev_indices[0], s);
+            if (prof_ts_sigs.len > 0) allocator.free(prof_ts_sigs);
+            if (prof_ts_buckets.len > 0) allocator.free(prof_ts_buckets);
+        }
+        if ((prof_phases or prof_prefill) and !is_metal and device.vtable.readSignalTs != null) {
+            const n_ts: usize = @as(usize, mc.num_hidden_layers) * 10 + 16;
+            device.setQueueProfiling(ranks[0].q, true);
+            if (device.getClockCounters(dev_indices[0])) |ck| {
+                if (ck.system_freq > 0) prof_sys_freq = ck.system_freq;
+            } else |_| {}
+            prof_ts_sigs = try allocator.alloc(hal.Signal, n_ts);
+            var n_alloc: usize = 0;
+            errdefer for (prof_ts_sigs[0..n_alloc]) |s| device.freeSignal(dev_indices[0], s);
+            for (prof_ts_sigs) |*s| {
+                s.* = try device.allocSignal(dev_indices[0]);
+                n_alloc += 1;
+            }
+            prof_ts_buckets = try allocator.alloc(u8, n_ts);
+        }
         const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
         const dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = hi2_cache_hint.parseDlcBypassMode(
             if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
@@ -1690,6 +1719,9 @@ pub const Runner = struct {
             .rcfg = rcfg,
             .prof_phases = prof_phases,
             .prof_prefill = prof_prefill,
+            .prof_sys_freq = prof_sys_freq,
+            .prof_ts_sigs = prof_ts_sigs,
+            .prof_ts_buckets = prof_ts_buckets,
             .w4a4_prefill = w4a4_prefill,
             .dlc_bypass_mode = dlc_bypass_mode,
             .m1_kernel_override = m1_ov,
@@ -1722,6 +1754,12 @@ pub const Runner = struct {
         for (&self.mega_sessions) |*ms| ms.deinit();
         if (self.eids_host.len > 0) self.allocator.free(self.eids_host);
         if (self.engram_row_ids_host.len > 0) self.allocator.free(self.engram_row_ids_host);
+        if (self.prof_ts_sigs.len > 0) {
+            const dev0 = self.ranks[0].dev_idx;
+            for (self.prof_ts_sigs) |s| self.device.freeSignal(dev0, s);
+            self.allocator.free(self.prof_ts_sigs);
+            self.allocator.free(self.prof_ts_buckets);
+        }
         if (self.tp_group) |*tp| tp.deinit();
         self.allocator.free(self.host_wts);
         self.allocator.free(self.host_rids);
@@ -3563,9 +3601,21 @@ pub const Runner = struct {
         var has_prev = false;
         const do_prof = (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
             (self.prof_prefill and (parity_graph == null) and m_tokens >= 16);
+        const use_gpu_ts = do_prof and (!self.is_metal and self.device.vtable.readSignalTs != null and self.prof_ts_sigs.len > 1);
+        var ts_len: usize = 0;
         var p_acc: [10]f64 = @splat(0.0);
         const profTick = struct {
-            fn tick(r: *const Runner, acc: *[10]f64, idx: usize, t_prev: *std.Io.Timestamp) !void {
+            fn tick(r: *const Runner, acc: *[10]f64, idx: usize, t_prev: *std.Io.Timestamp, gpu_ts: bool, n_ts: *usize) !void {
+                if (gpu_ts) {
+                    if (n_ts.* < r.prof_ts_sigs.len) {
+                        const self_mut = @constCast(r);
+                        const slot = n_ts.*;
+                        try r.device.submitBarrierEx(r.ranks[0].q, &.{}, &self_mut.prof_ts_sigs[slot], .{ .flush_doorbell = false });
+                        self_mut.prof_ts_buckets[slot] = @intCast(idx);
+                        n_ts.* = slot + 1;
+                    }
+                    return;
+                }
                 if (r.ranks.len > 1) {
                     try @constCast(r).syncAll();
                 } else {
@@ -3580,14 +3630,19 @@ pub const Runner = struct {
         };
         var t_ph = std.Io.Timestamp.now(self.io, .awake);
         if (do_prof) {
-            if (self.ranks.len > 1) {
+            if (use_gpu_ts) {
+                try self.device.submitBarrierEx(self.ranks[0].q, &.{}, &self.prof_ts_sigs[0], .{ .flush_doorbell = false });
+                self.prof_ts_buckets[0] = 0xFF;
+                ts_len = 1;
+            } else if (self.ranks.len > 1) {
                 try @constCast(self).syncAll();
+                t_ph = std.Io.Timestamp.now(self.io, .awake);
             } else {
                 const rk0_p = &self.ranks[0];
                 try self.device.submitBarrier(rk0_p.q, &.{}, rk0_p.sig_ptr);
                 try self.device.waitSignal(rk0_p.q, rk0_p.sig_ptr, 60_000_000_000);
+                t_ph = std.Io.Timestamp.now(self.io, .awake);
             }
-            t_ph = std.Io.Timestamp.now(self.io, .awake);
         }
         var cur_gates_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var cur_prev_gates_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -3754,7 +3809,7 @@ pub const Runner = struct {
                     }
                 }
                 const ratio = lay.compress_ratio;
-                if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
                 const compressed: u32 = if (ratio != 0) 1 else 0;
                 const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
                 const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
@@ -3937,8 +3992,9 @@ pub const Runner = struct {
 
                 const need_qr_i8 = (rk.w.quant_mode == .hi2_v6) and ((lay.wq_b == .hi2v6) or (lay.is_index_source and lay.indexer.?.wq_b == .hi2v6));
                 const all_qr_hi2 = (lay.wq_b == .hi2v6) and (!lay.is_index_source or lay.indexer.?.wq_b == .hi2v6);
-                if (mtl != null and need_qr_i8 and mtl.?.ds41_rmsnorm_fwht_i8 != null and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120) {
-                    try self.sub(rk, mtl.?.ds41_rmsnorm_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                const qn_fused_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
+                if (qn_fused_k != null and need_qr_i8 and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120) {
+                    try self.sub(rk, qn_fused_k.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                         .x_va = rk.qr_va,
                         .w_va = lay.q_norm_va,
                         .out_f16_va = if (all_qr_hi2) 0 else rk.qr_va,
@@ -4025,7 +4081,7 @@ pub const Runner = struct {
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                 // 3. Publish compressed main_kv & index_k if kv_source
-                if (do_prof) try profTick.tick(self, &p_acc, 1, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
                 if (lay.is_kv_source) {
                     const owner = lay.kv_source_slot.?;
                     const comp = lay.compressor.?;
@@ -4529,7 +4585,7 @@ pub const Runner = struct {
                 }
 
                 // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
-                if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
                 const win_layer_va = rkv.window_va + li * kv.window_cap * head_dim * 2;
                 const kv_owner_opt = lay.kv_source_slot;
                 const idx_owner_opt = lay.index_source_slot;
@@ -4862,7 +4918,7 @@ pub const Runner = struct {
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                 // Grouped wo_a -> wo_b
-                if (do_prof) try profTick.tick(self, &p_acc, 3, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
                 const o_grp_in = (n_heads_loc * head_dim) / o_groups_loc;
                 var wo_a_all_hi2 = (mtl != null and lay.wo_a_descs_va != 0);
                 var wo_a_all_2p = wo_a_all_hi2 and
@@ -5055,11 +5111,11 @@ pub const Runner = struct {
                 try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
             }
 
-            if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph);
+            if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, &ts_len);
             if (self.ranks.len > 1) {
                 try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
             }
-            if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph);
+            if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
 
             for (self.ranks, 0..) |*rk, ri| {
                 // 6. FFN Delayed mHC + router + shared expert
@@ -5321,7 +5377,7 @@ pub const Runner = struct {
             }
 
             // 7. Routed MoE
-            if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph);
+            if (do_prof) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
             const lay0 = &self.ranks[0].w.layers[li];
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
@@ -5902,11 +5958,11 @@ pub const Runner = struct {
                     });
                 }
 
-                if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
                 if (self.ranks.len > 1) {
                     try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
                 }
-                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph);
+                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
 
                 for (self.ranks, 0..) |*rk, ri| {
                     try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
@@ -6020,7 +6076,11 @@ pub const Runner = struct {
             }
         }
         if (do_prof) {
-            try profTick.tick(self, &p_acc, 9, &t_ph);
+            try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, &ts_len);
+            if (use_gpu_ts and ts_len > 1) {
+                try self.device.waitSignal(self.ranks[0].q, &self.prof_ts_sigs[ts_len - 1], 60_000_000_000);
+                harvestGpuPhaseSignals(self.device, self.prof_ts_sigs[0..ts_len], self.prof_ts_buckets[0..ts_len], self.prof_sys_freq, &p_acc);
+            }
             const sum_ms = p_acc[0] + p_acc[1] + p_acc[2] + p_acc[3] + p_acc[4] + p_acc[5] + p_acc[6] + p_acc[7] + p_acc[8] + p_acc[9];
             if (self.prof_prefill and m_tokens >= 16) {
                 std.debug.print(
@@ -7634,6 +7694,27 @@ test "deepseek41 deriveMhcNormSubChunk keeps res_va within LLC budget on gfx1030
     try std.testing.expectEqual(@as(u32, 2048), deriveMhcNormSubChunk(v620, 2048, 4, 5120, false));
 }
 
+pub fn harvestGpuPhaseSignals(
+    device: hal.DeviceHAL,
+    sigs: []const hal.Signal,
+    buckets: []const u8,
+    sys_freq: u64,
+    out_ms: *[10]f64,
+) void {
+    if (sigs.len < 2 or buckets.len < sigs.len or sys_freq == 0) return;
+    const freq_f: f64 = @floatFromInt(sys_freq);
+    var prev_ts: u64 = 0;
+    for (sigs, buckets) |*sig, b| {
+        const ts = device.readSignalTs(sig);
+        const cur = if (ts.end_ts != 0) ts.end_ts else ts.start_ts;
+        if (cur == 0) continue;
+        if (prev_ts != 0 and cur >= prev_ts and b < out_ms.len) {
+            out_ms[b] += (@as(f64, @floatFromInt(cur - prev_ts)) * 1000.0) / freq_f;
+        }
+        prev_ts = cur;
+    }
+}
+
 test "deepseek41 deriveDynamicIdxSubChunk scales sub_m with actual row stride" {
     // 64 * 262144 = 16,777,216 floats buffer.
     const cap: usize = 64 * 262_144;
@@ -7645,4 +7726,55 @@ test "deepseek41 deriveDynamicIdxSubChunk scales sub_m with actual row stride" {
     try std.testing.expectEqual(@as(u32, 2048), deriveDynamicIdxSubChunk(cap, 2048, 2048, 1));
     // Compact cand_idx_cap=16384 -> 1024 tokens per launch.
     try std.testing.expectEqual(@as(u32, 1024), deriveDynamicIdxSubChunk(cap, 16_384, 2048, 1));
+}
+
+test "deepseek41 harvestGpuPhaseSignals accumulates AmdSignal end_ts deltas without syncAll" {
+    const Mock = struct {
+        fn readTs(_: *anyopaque, sig: *const hal.Signal) hal.SignalTimestamps {
+            return .{ .start_ts = sig.handle_va, .end_ts = sig.handle_va };
+        }
+    };
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = undefined,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+        .readSignalTs = Mock.readTs,
+    };
+    var dummy_ctx: u8 = 0;
+    const dev = hal.DeviceHAL{ .ctx = @ptrCast(&dummy_ctx), .vtable = &vt };
+    const sigs = [_]hal.Signal{
+        .{ .handle_va = 1_000_000, .host_ptr = null },
+        .{ .handle_va = 1_500_000, .host_ptr = null },
+        .{ .handle_va = 3_000_000, .host_ptr = null },
+        .{ .handle_va = 3_250_000, .host_ptr = null },
+    };
+    const buckets = [_]u8{ 0xFF, 0, 2, 0 };
+    var acc: [10]f64 = @splat(0.0);
+    harvestGpuPhaseSignals(dev, &sigs, &buckets, 1_000_000_000, &acc);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), acc[0], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.50), acc[2], 1e-9);
 }
