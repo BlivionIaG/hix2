@@ -491,6 +491,8 @@ pub const JsonState = struct {
     lit_pos: u8 = 0,
     // Track UTF-8 multi-byte continuation expectation inside raw JSON strings.
     utf8_cont_rem: u8 = 0,
+    utf8_next_min: u8 = 0x80,
+    utf8_next_max: u8 = 0xBF,
 };
 
 pub const JsonMatcher = struct {
@@ -916,8 +918,10 @@ pub const JsonMatcher = struct {
                     return true;
                 }
                 if (s.utf8_cont_rem > 0) {
-                    if ((b & 0xC0) != 0x80) return false;
+                    if (b < s.utf8_next_min or b > s.utf8_next_max) return false;
                     s.utf8_cont_rem -= 1;
+                    s.utf8_next_min = 0x80;
+                    s.utf8_next_max = 0xBF;
                     if (s.str_match_active) {
                         if (!stepConstrainedStringByte(s, schema, b)) return false;
                     }
@@ -949,12 +953,34 @@ pub const JsonMatcher = struct {
                 }
                 if (b < 0x20) return false; // Unescaped control chars forbidden by RFC 8259.
                 if (b >= 0x80) {
-                    if ((b & 0xE0) == 0xC0 and b >= 0xC2) {
+                    if (b >= 0xC2 and b <= 0xDF) {
                         s.utf8_cont_rem = 1;
-                    } else if ((b & 0xF0) == 0xE0) {
+                        s.utf8_next_min = 0x80;
+                        s.utf8_next_max = 0xBF;
+                    } else if (b == 0xE0) {
                         s.utf8_cont_rem = 2;
-                    } else if ((b & 0xF8) == 0xF0 and b <= 0xF4) {
+                        s.utf8_next_min = 0xA0;
+                        s.utf8_next_max = 0xBF;
+                    } else if ((b >= 0xE1 and b <= 0xEC) or (b >= 0xEE and b <= 0xEF)) {
+                        s.utf8_cont_rem = 2;
+                        s.utf8_next_min = 0x80;
+                        s.utf8_next_max = 0xBF;
+                    } else if (b == 0xED) {
+                        s.utf8_cont_rem = 2;
+                        s.utf8_next_min = 0x80;
+                        s.utf8_next_max = 0x9F;
+                    } else if (b == 0xF0) {
                         s.utf8_cont_rem = 3;
+                        s.utf8_next_min = 0x90;
+                        s.utf8_next_max = 0xBF;
+                    } else if (b >= 0xF1 and b <= 0xF3) {
+                        s.utf8_cont_rem = 3;
+                        s.utf8_next_min = 0x80;
+                        s.utf8_next_max = 0xBF;
+                    } else if (b == 0xF4) {
+                        s.utf8_cont_rem = 3;
+                        s.utf8_next_min = 0x80;
+                        s.utf8_next_max = 0x8F;
                     } else {
                         return false;
                     }
@@ -1583,6 +1609,38 @@ test "JSON schema object, array, enum, number, escape, and strict rejection tran
         "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"T\",\"description\":\"D\",\"type\":\"string\"}",
     );
     meta_cs.deinit(std.testing.allocator);
+
+    // Regression: malformed UTF-8 (overlong, surrogate, >U+10FFFF) must be rejected in raw strings.
+    var str_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"string\"}");
+    defer str_cs.deinit(std.testing.allocator);
+    const bad_utf8_cases = [_][]const u8{
+        "\"\xE0\x80\x80\"", // overlong U+0000
+        "\"\xE0\x9F\xBF\"", // overlong U+07FF
+        "\"\xED\xA0\x80\"", // UTF-16 high surrogate U+D800
+        "\"\xED\xBF\xBF\"", // UTF-16 low surrogate U+DFFF
+        "\"\xF0\x80\x80\x80\"", // overlong 4-byte
+        "\"\xF0\x8F\xBF\xBF\"", // overlong U+FFFF
+        "\"\xF4\x90\x80\x80\"", // U+110000 (> U+10FFFF)
+        "\"\xC0\xAF\"", // overlong '/'
+        "\"\xC1\xBF\"", // overlong U+007F
+    };
+    for (bad_utf8_cases) |bad| {
+        var um = JsonMatcher.init(&str_cs);
+        try std.testing.expect(!um.advanceBytes(bad));
+    }
+    const ok_utf8_cases = [_][]const u8{
+        "\"\xC2\x80\"", // U+0080
+        "\"\xE0\xA0\x80\"", // U+0800
+        "\"\xED\x9F\xBF\"", // U+D7FF
+        "\"\xEE\x80\x80\"", // U+E000
+        "\"\xF0\x90\x80\x80\"", // U+10000
+        "\"\xF4\x8F\xBF\xBF\"", // U+10FFFF
+    };
+    for (ok_utf8_cases) |ok| {
+        var um = JsonMatcher.init(&str_cs);
+        try std.testing.expect(um.advanceBytes(ok));
+        try std.testing.expect(um.isComplete());
+    }
 
     // Regression: \uXXXX in object keys must not bypass declared property schema checks.
     var esc_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}}}");
