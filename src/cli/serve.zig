@@ -4709,7 +4709,7 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
         .sharded_dense_bytes = 1233 * mib,
         .replicated_other_bytes = 112 * mib,
         .hi2_bytes = 10328 * mib,
-        .dense_i8_bytes = 230 * mib,
+        .dense_i8_bytes = 196 * mib,
         .has_dspark = true,
         .is_single_copy = true,
     };
