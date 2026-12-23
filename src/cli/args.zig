@@ -141,6 +141,7 @@ pub const CliConfig = struct {
     run_test_mistral5: bool = false,
     run_test_mistral5_vision: bool = false,
     run_test_glimmer: bool = false,
+    run_test_lean_attn: bool = false,
     run_test_vektor1: bool = false,
 
     run_bench_attn: bool = false,
@@ -191,7 +192,7 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_deepseek_engram_mtp or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_vektor1;
+            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_lean_attn or self.run_test_vektor1;
     }
 
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
@@ -210,7 +211,7 @@ pub const CliConfig = struct {
             self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_deepseek_engram_mtp or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
-            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.hasAnyBenchSuite();
+            self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_lean_attn or self.hasAnyBenchSuite();
     }
 
     pub fn shouldResolveModel(self: *const CliConfig) bool {
@@ -388,7 +389,7 @@ fn isTestSuiteName(s: []const u8) bool {
         "iq4",                 "fitq",        "real-inkling2",     "real-qwen4",
         "qwen4",               "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
         "qwen4-tp",            "lfm3",        "mistral5",          "mistral5-vision",
-        "glimmer",             "vektor1",     "deepseek-mxfp-moe", "deepseek41",
+        "glimmer",             "lean-attn",   "vektor1",           "deepseek-mxfp-moe", "deepseek41",
         "deepseek-engram-mtp",
     };
     for (suites) |name| {
@@ -470,6 +471,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_mistral5_vision = true;
     } else if (std.mem.eql(u8, name, "glimmer")) {
         c.run_test_glimmer = true;
+    } else if (std.mem.eql(u8, name, "lean-attn")) {
+        c.run_test_lean_attn = true;
     } else if (std.mem.eql(u8, name, "vektor1")) {
         c.run_test_vektor1 = true;
     } else {
@@ -1087,7 +1090,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  smoke | layer0 | decode | contract | prefill | concurrency | spec | vision
             \\  loader | hf [<org/repo>] | server | graphs | p2p | tp | ebpf | vpage
             \\  kv-offload | moe-offload | hi2v5 | deepseek-mxfp | deepseek-mxfp-moe | deepseek41 | iq4 | fitq | real-inkling2 | real-qwen4
-            \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | vektor1
+            \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | lean-attn | vektor1
             \\
             \\Test Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Iterations for microbenchmarks (default: 200)

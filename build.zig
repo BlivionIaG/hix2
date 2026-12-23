@@ -2105,6 +2105,15 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_clamped_swiglu_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/lean_attn_emit.hip", "lean_attn_emit", isa_audit_step, &.{
+        .{ .name = "hix2_lean_attn_gqa128_fp16", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_gqa128_i8", .max_vgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_gqa256_fp16", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_gqa256_i8", .max_vgprs = "80", .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_mla576_fp16", .max_vgprs = "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+        .{ .name = "hix2_lean_attn_mla576_i8", .max_vgprs = "96", .forbid_insns = &.{ "flat_load_|flat_store_", "flat_atomic_" } },
+    });
+
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)
     return buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/blit_copy.hip", "blit_copy", isa_audit_step, &.{
         .{ .name = "hix2_blit_copy", .max_vgprs = "32" },
@@ -2169,6 +2178,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
+        .{ .src = "kernels/metal/common/lean_attn_metal.metal", .stem = "lean_attn_metal" },
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
@@ -2710,6 +2720,14 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const lean_attn_sched_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/gpu/lean_attn_sched.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
     const spec_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/spec/spec.zig"),
@@ -2786,6 +2804,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(engram_prefetch_tests).step);
     test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
     test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
+    test_step.dependOn(&b.addRunArtifact(lean_attn_sched_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_tests).step);
     test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
