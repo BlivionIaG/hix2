@@ -237,9 +237,12 @@ pub const MegaVm = struct {
             .linear => {
                 const k: usize = inst.aux0;
                 if (n == 0 or k == 0) return error.InvalidDim;
-                const a = try self.slotSlice(inst.src_a, k);
+                const a_in = try self.slotSlice(inst.src_a, k);
                 const w = try self.slotSlice(inst.src_b, n * k);
                 const d = try self.slotSlice(inst.dst, n);
+                const a_tmp = if (inst.dst == inst.src_a) try self.allocator.dupe(f32, a_in) else null;
+                defer if (a_tmp) |t| self.allocator.free(t);
+                const a = a_tmp orelse a_in;
                 for (0..n) |row| {
                     var acc: f64 = 0.0;
                     const base = row * k;
@@ -365,7 +368,11 @@ pub const MegaVm = struct {
             const kind = try self.step(inst);
             if (trace_out) |tr| {
                 if (inst.dst < self.slots.len and kind != .nop and kind != .barrier and kind != .halt) {
-                    const hlen = if (kind == .argmax) @as(usize, 1) else @min(self.slots[inst.dst].len, @as(usize, inst.len));
+                    const hlen = switch (kind) {
+                        .argmax => @as(usize, 1),
+                        .attn_dot => @min(self.slots[inst.dst].len, @as(usize, inst.aux1)),
+                        else => @min(self.slots[inst.dst].len, @as(usize, inst.len)),
+                    };
                     const hs = hashF32Slice(self.slots[inst.dst][0..hlen]);
                     try tr.append(allocator, .{
                         .phase = inst.phase,
@@ -458,6 +465,19 @@ pub fn bisectByPhaseWithVms(
     cand_tape: []const Hix2MegaTapeOp,
     tol: f32,
 ) !BisectResult {
+    return bisectByPhaseWithOpts(allocator, ref_initial_vm, cand_initial_vm, ref_tape, cand_tape, tol, null);
+}
+
+pub fn bisectByPhaseWithOpts(
+    allocator: std.mem.Allocator,
+    ref_initial_vm: MegaVm,
+    cand_initial_vm: MegaVm,
+    ref_tape: []const Hix2MegaTapeOp,
+    cand_tape: []const Hix2MegaTapeOp,
+    tol: f32,
+    stop_after_phase: ?u32,
+) !BisectResult {
+    if (!std.math.isFinite(tol) or tol < 0.0) return error.InvalidTolerance;
     if (ref_initial_vm.slots.len != cand_initial_vm.slots.len) {
         return .{
             .matched = false,
@@ -481,15 +501,15 @@ pub fn bisectByPhaseWithVms(
 
     // Compare initial slot values before executing (or returning early for empty tapes).
     {
-        var slot: u16 = 0;
+        var slot: usize = 0;
         while (slot < @min(rv.slots.len, cv.slots.len)) : (slot += 1) {
-            const cmp = compareSlots(rv, cv, slot, tol);
+            const cmp = compareSlots(rv, cv, @intCast(slot), tol);
             if (!cmp.ok) {
                 return .{
                     .matched = false,
                     .first_diverging_phase = 0,
                     .op = null,
-                    .dst_slot = slot,
+                    .dst_slot = @intCast(slot),
                     .first_bad_elem = cmp.first_bad,
                     .ref_val = cmp.ref_v,
                     .cand_val = cmp.cand_v,
@@ -516,6 +536,9 @@ pub fn bisectByPhaseWithVms(
             ref_tape[r_idx].phase
         else
             cand_tape[c_idx].phase;
+        if (stop_after_phase) |stop| {
+            if (phase > stop) break;
+        }
 
         const r_start = r_idx;
         while (!r_halted and r_idx < ref_tape.len and ref_tape[r_idx].phase == phase) : (r_idx += 1) {
@@ -529,9 +552,9 @@ pub fn bisectByPhaseWithVms(
         }
         const c_end = c_idx;
 
-        var slot: u16 = 0;
+        var slot: usize = 0;
         while (slot < @min(rv.slots.len, cv.slots.len)) : (slot += 1) {
-            const cmp = compareSlots(rv, cv, slot, tol);
+            const cmp = compareSlots(rv, cv, @intCast(slot), tol);
             if (!cmp.ok) {
                 // Only attribute `op` when a single non-control writer touched `slot` in this phase.
                 var op_kind: ?MegaOpKind = null;
@@ -562,7 +585,7 @@ pub fn bisectByPhaseWithVms(
                     .matched = false,
                     .first_diverging_phase = phase,
                     .op = op_kind,
-                    .dst_slot = slot,
+                    .dst_slot = @intCast(slot),
                     .first_bad_elem = cmp.first_bad,
                     .ref_val = cmp.ref_v,
                     .cand_val = cmp.cand_v,
@@ -725,9 +748,11 @@ pub fn loadJsonTape(allocator: std.mem.Allocator, bytes: []const u8) !DemoBundle
             .integer => |n| if (n >= 0 and n <= 255) (MegaOpKind.fromByte(@intCast(n)) orelse return error.UnknownOp) else return error.UnknownOp,
             else => return error.InvalidTape,
         };
+        const raw_flags = try jsonGetU16(obj, "flags", 0);
+        if (raw_flags > std.math.maxInt(u8)) return error.InvalidTape;
         ops[i] = .{
             .op = @backingInt(kind),
-            .flags = @intCast(try jsonGetU16(obj, "flags", 0)),
+            .flags = @intCast(raw_flags),
             .dst = try jsonGetU16(obj, "dst", 0),
             .src_a = try jsonGetU16(obj, "src_a", 0),
             .src_b = try jsonGetU16(obj, "src_b", 0),
@@ -820,6 +845,10 @@ pub fn runCli(
         try err_w.writeAll("sim-mega: pass exactly one of --demo or --tape <json>\n");
         return 2;
     }
+    if (!std.math.isFinite(tol) or tol < 0.0) {
+        try err_w.writeAll("sim-mega: --tol must be finite and non-negative\n");
+        return 2;
+    }
 
     var bundle = if (demo)
         try buildDemoTape(allocator)
@@ -854,7 +883,7 @@ pub fn runCli(
 
     if (cand_tape_opt) |cand_tape| {
         const cand_vm = if (cand_bundle_opt) |cb| cb.vm else bundle.vm;
-        const br = try bisectByPhaseWithVms(allocator, bundle.vm, cand_vm, bundle.tape, cand_tape, tol);
+        const br = try bisectByPhaseWithOpts(allocator, bundle.vm, cand_vm, bundle.tape, cand_tape, tol, stop_phase);
         if (inject_fault_phase != null and br.matched) {
             try err_w.print("sim-mega: fault phase {d} produced no observable divergence at tol={e}\n", .{ inject_fault_phase.?, tol });
             return 2;
@@ -1196,4 +1225,25 @@ test "sim-mega mutates scale(1.25) observably and encodes non-finite JSON floats
     try std.testing.expect(parsed.value.object.get("pinf").? == .null);
     try std.testing.expect(parsed.value.object.get("ninf").? == .null);
     try std.testing.expect(parsed.value.object.get("nan").? == .null);
+
+    try std.testing.expectError(error.InvalidTolerance, bisectByPhaseWithVms(allocator, sb.vm, sb.vm, sb.tape, sb.tape, -1.0));
+    try std.testing.expectError(error.InvalidTolerance, bisectByPhaseWithVms(allocator, sb.vm, sb.vm, sb.tape, sb.tape, std.math.nan(f32)));
+
+    const bad_flags =
+        \\{"slots": [[1.0]], "ops": [{"op": "nop", "flags": 300, "phase": 0}]}
+    ;
+    try std.testing.expectError(error.InvalidTape, loadJsonTape(allocator, bad_flags));
+
+    const two_phase_ref =
+        \\{"slots": [[1.0, 2.0], [1.0, 1.0], 2], "ops": [{"op": "copy", "dst": 2, "src_a": 0, "len": 2, "phase": 0}, {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 2, "phase": 1}]}
+    ;
+    const two_phase_cand =
+        \\{"slots": [[1.0, 2.0], [1.0, 1.0], 2], "ops": [{"op": "copy", "dst": 2, "src_a": 0, "len": 2, "phase": 0}, {"op": "copy", "dst": 2, "src_a": 0, "len": 2, "phase": 1}]}
+    ;
+    var tpr = try loadJsonTape(allocator, two_phase_ref);
+    defer tpr.deinit(allocator);
+    var tpc = try loadJsonTape(allocator, two_phase_cand);
+    defer tpc.deinit(allocator);
+    const p0_res = try bisectByPhaseWithOpts(allocator, tpr.vm, tpc.vm, tpr.tape, tpc.tape, 1e-5, 0);
+    try std.testing.expect(p0_res.matched);
 }

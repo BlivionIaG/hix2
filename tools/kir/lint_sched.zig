@@ -115,13 +115,13 @@ fn isSourcePath(path: []const u8) bool {
 
 fn stripLineComment(line: []const u8, is_asm: bool, in_block_comment: *bool) []const u8 {
     if (is_asm) {
-        if (std.mem.indexOfScalar(u8, line, ';')) |semi| {
-            return line[0..semi];
-        }
-        if (std.mem.indexOf(u8, line, "//")) |sl| {
-            return line[0..sl];
-        }
-        return line;
+        const semi = std.mem.indexOfScalar(u8, line, ';');
+        const sl = std.mem.indexOf(u8, line, "//");
+        const cut = if (semi != null and sl != null)
+            @min(semi.?, sl.?)
+        else
+            semi orelse sl;
+        return if (cut) |c| line[0..c] else line;
     }
 
     var start: usize = 0;
@@ -167,6 +167,7 @@ fn stripSourceLine(
 ) ![]const u8 {
     scratch.clearRetainingCapacity();
     var i: usize = 0;
+    var quote: u8 = 0;
     while (i < line.len) {
         if (in_block_comment.*) {
             if (i + 1 < line.len and line[i] == '*' and line[i + 1] == '/') {
@@ -178,10 +179,28 @@ fn stripSourceLine(
             i += 1;
             continue;
         }
-        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '/') {
+        const c = line[i];
+        if (quote != 0) {
+            try scratch.append(allocator, c);
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+                try scratch.append(allocator, line[i]);
+            } else if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+            try scratch.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        if (i + 1 < line.len and c == '/' and line[i + 1] == '/') {
             break;
         }
-        if (i + 1 < line.len and line[i] == '/' and line[i + 1] == '*') {
+        if (i + 1 < line.len and c == '/' and line[i + 1] == '*') {
             if (std.mem.indexOf(u8, line[i + 2 ..], "*/")) |rel_end| {
                 if (scratch.items.len > 0) try scratch.append(allocator, ' ');
                 i = i + 2 + rel_end + 2;
@@ -190,7 +209,7 @@ fn stripSourceLine(
             in_block_comment.* = true;
             break;
         }
-        try scratch.append(allocator, line[i]);
+        try scratch.append(allocator, c);
         i += 1;
     }
     return scratch.items;
@@ -228,11 +247,25 @@ fn hasBlanketWaitcnt(text: []const u8) ?[]const u8 {
 
 fn parseSetPrio(text: []const u8) ?u32 {
     const idx = std.mem.indexOf(u8, text, "s_setprio") orelse return null;
-    var rest = std.mem.trimStart(u8, text[idx + "s_setprio".len ..], " \t");
+    const rest = std.mem.trimStart(u8, text[idx + "s_setprio".len ..], " \t");
     if (rest.len == 0 or !std.ascii.isDigit(rest[0])) return null;
     var end: usize = 0;
     while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
     return std.fmt.parseInt(u32, rest[0..end], 10) catch null;
+}
+
+fn nextSetPrio(text: []const u8, cursor: *usize) ?u32 {
+    while (cursor.* < text.len) {
+        const rel = std.mem.indexOf(u8, text[cursor.*..], "s_setprio") orelse return null;
+        const start = cursor.* + rel + "s_setprio".len;
+        cursor.* = start;
+        const rest = std.mem.trimStart(u8, text[start..], " \t");
+        if (rest.len == 0 or !std.ascii.isDigit(rest[0])) continue;
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
+        return std.fmt.parseInt(u32, rest[0..end], 10) catch continue;
+    }
+    return null;
 }
 
 fn isDoubleBufferHint(text: []const u8) bool {
@@ -375,7 +408,7 @@ fn parseDsOffset(line: []const u8) ?struct { base: []const u8, off: i64 } {
     const trimmed = std.mem.trimStart(u8, line, " \t");
     if (!std.mem.startsWith(u8, trimmed, "ds_read_") and !std.mem.startsWith(u8, trimmed, "ds_write_")) return null;
     const off_pos = std.mem.indexOf(u8, trimmed, "offset:") orelse return null;
-    var val_s = std.mem.trimStart(u8, trimmed[off_pos + "offset:".len ..], " \t");
+    const val_s = std.mem.trimStart(u8, trimmed[off_pos + "offset:".len ..], " \t");
     var end: usize = 0;
     while (end < val_s.len and (std.ascii.isDigit(val_s[end]) or val_s[end] == 'x' or val_s[end] == 'X' or (val_s[end] >= 'a' and val_s[end] <= 'f') or (val_s[end] >= 'A' and val_s[end] <= 'F'))) : (end += 1) {}
     if (end == 0) return null;
@@ -390,7 +423,7 @@ fn parseDsOffset(line: []const u8) ?struct { base: []const u8, off: i64 } {
 
 fn isBranchTarget(line: []const u8) ?[]const u8 {
     const trimmed = std.mem.trimStart(u8, line, " \t");
-    if (std.mem.startsWith(u8, trimmed, "s_cbranch_") or std.mem.startsWith(u8, trimmed, "s_branch ")) {
+    if (std.mem.startsWith(u8, trimmed, "s_cbranch_") or std.mem.startsWith(u8, trimmed, "s_branch ") or std.mem.startsWith(u8, trimmed, "s_branch\t")) {
         const sp = std.mem.indexOfAny(u8, trimmed, " \t") orelse return null;
         var tgt = std.mem.trim(u8, trimmed[sp..], " \t");
         if (std.mem.indexOfScalar(u8, tgt, ';')) |semi| tgt = std.mem.trim(u8, tgt[0..semi], " \t");
@@ -493,7 +526,8 @@ fn lintAsmText(
                 try addFinding(allocator, report, .err, "blanket_waitcnt_in_loop", path, line_no, msg);
             }
         }
-        if (parseSetPrio(code)) |p| {
+        var prio_cursor: usize = 0;
+        while (nextSetPrio(code, &prio_cursor)) |p| {
             if (p == 0) {
                 if (cur_prio == 0) {
                     try addFinding(allocator, report, .err, "unbalanced_s_setprio", path, line_no, "s_setprio 0 with no matching non-zero s_setprio");
@@ -582,6 +616,10 @@ fn lintSourceText(
         try checkStaticLdsDecl(allocator, report, path, line_no, code);
 
         if (std.mem.indexOf(u8, code, "__global__") != null) {
+            if (cur_prio != 0) {
+                try addFinding(allocator, report, .err, "unbalanced_s_setprio", path, prio_line, "non-zero s_setprio not reset to 0 before next __global__ function");
+                cur_prio = 0;
+            }
             func_start_depth = brace_depth;
         }
 
@@ -618,7 +656,8 @@ fn lintSourceText(
             }
         }
 
-        if (parseSetPrio(code)) |p| {
+        var prio_cursor: usize = 0;
+        while (nextSetPrio(code, &prio_cursor)) |p| {
             if (p == 0) {
                 if (cur_prio == 0) {
                     try addFinding(allocator, report, .err, "unbalanced_s_setprio", path, line_no, "s_setprio 0 with no matching non-zero s_setprio");

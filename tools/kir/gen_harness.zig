@@ -30,6 +30,17 @@ pub const DType = enum {
         };
     }
 
+    pub fn cppElemType(self: DType) []const u8 {
+        return switch (self) {
+            .f16, .bf16 => "uint16_t",
+            .f32 => "float",
+            .i8 => "int8_t",
+            .u8 => "uint8_t",
+            .i32 => "int32_t",
+            .u32 => "uint32_t",
+        };
+    }
+
     pub fn elemBytes(self: DType) u32 {
         return switch (self) {
             .f16, .bf16 => 2,
@@ -65,8 +76,17 @@ fn parseDType(s: []const u8) ?DType {
     return null;
 }
 
+fn isValidCIdent(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
+    for (name[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
 pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
-    if (spec.kernel.len == 0) return error.InvalidArgs;
+    if (!isValidCIdent(spec.kernel)) return error.InvalidArgs;
     if (spec.rank < 1 or spec.rank > 4) return error.InvalidArgs;
     if (spec.align_bytes == 0 or (spec.align_bytes & (spec.align_bytes - 1)) != 0) return error.InvalidArgs;
     if (spec.block_threads == 0 or (spec.block_threads % 32) != 0) return error.InvalidArgs;
@@ -92,7 +112,7 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\//   problem_shape : M={d} N={d} K={d} (block_threads={d})
         \\//   tolerances    : atol={e} rtol={e}
         \\//   parity_budget : 10000 ms (10s standalone gate)
-        \\//   cache_flush   : 2 * kTargetArch.l3_bytes() = {d} bytes (L2 fallback: {d} bytes)
+        \\//   cache_flush   : 2 * kTargetArch.l3_bytes() = {d} bytes (L2 fallback: {d} bytes; compile target must match --arch)
         \\// ============================================================================
         \\
     ,
@@ -253,6 +273,9 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\    template <typename U> bool operator!=(const AlignedAlloc<U>&) const noexcept {{ return false; }}
         \\}};
         \\using AlignedVec = std::vector<float, AlignedAlloc<float>>;
+        \\using ElemT = {s};
+        \\using AlignedElemVec = std::vector<ElemT, AlignedAlloc<ElemT>>;
+        \\static_assert(sizeof(ElemT) == {d}u, "ElemT width must match requested dtype");
         \\
         \\static inline void fill_deterministic(AlignedVec& buf, uint64_t seed) {{
         \\    uint64_t st = seed;
@@ -274,9 +297,12 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\static inline ParityResult check_parity(
         \\    const AlignedVec& ref,
         \\    const AlignedVec& got,
-        \\    double elapsed_ms) {{
-        \\    ParityResult r{{false, 0.0, 0.0, 0.0, 0ull, elapsed_ms}};
-        \\    if (ref.size() != got.size() || ref.empty()) return r;
+        \\    std::chrono::steady_clock::time_point t0) {{
+        \\    ParityResult r{{false, 0.0, 0.0, 0.0, 0ull, 0.0}};
+        \\    if (ref.size() != got.size() || ref.empty()) {{
+        \\        r.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        \\        return r;
+        \\    }}
         \\    double dot = 0.0, nr = 0.0, ng = 0.0;
         \\    for (size_t i = 0; i < ref.size(); ++i) {{
         \\        const float a = ref[i], b = got[i];
@@ -291,7 +317,8 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\    }}
         \\    r.cos_sim = (nr > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 0.0;
         \\    const bool tol_ok = (r.max_abs <= kAtol + kRtol * std::sqrt(nr / ref.size()));
-        \\    r.passed = (r.non_finite == 0ull) && tol_ok && (elapsed_ms <= kParityBudgetMs);
+        \\    r.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        \\    r.passed = (r.non_finite == 0ull) && tol_ok && (r.elapsed_ms <= kParityBudgetMs);
         \\    return r;
         \\}}
         \\
@@ -333,6 +360,8 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
             spec.atol,
             spec.rtol,
             spec.dtype.cppEnum(),
+            spec.dtype.cppElemType(),
+            spec.dtype.elemBytes(),
             spec.kernel,
             spec.kernel,
         },
@@ -347,35 +376,41 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\    AlignedVec b(static_cast<size_t>(n) * k);
         \\    AlignedVec ref(static_cast<size_t>(m) * n, 0.0f);
         \\    AlignedVec got(static_cast<size_t>(m) * n, 0.0f);
+        \\    AlignedElemVec a_dev(static_cast<size_t>(m) * k, ElemT{{}});
+        \\    AlignedElemVec b_dev(static_cast<size_t>(n) * k, ElemT{{}});
+        \\    AlignedElemVec got_dev(static_cast<size_t>(m) * n, ElemT{{}});
         \\    fill_deterministic(a, 0x123456789abcdef0ull);
         \\    fill_deterministic(b, 0xfedcba9876543210ull);
         \\
-        \\    Hix2TensorDesc a_desc{{a.data(), kExpectedDType, kExpectedRank, {{m, k, 1u, 1u}}}};
-        \\    Hix2TensorDesc b_desc{{b.data(), kExpectedDType, kExpectedRank, {{n, k, 1u, 1u}}}};
-        \\    Hix2TensorDesc c_desc{{got.data(), kExpectedDType, kExpectedRank, {{m, n, 1u, 1u}}}};
+        \\    const uint32_t a_s0 = (kExpectedRank == 1u) ? (m * k) : m;
+        \\    const uint32_t a_s1 = (kExpectedRank == 1u) ? 1u : k;
+        \\    const uint32_t b_s0 = (kExpectedRank == 1u) ? (n * k) : n;
+        \\    const uint32_t b_s1 = (kExpectedRank == 1u) ? 1u : k;
+        \\    const uint32_t c_s0 = (kExpectedRank == 1u) ? (m * n) : m;
+        \\    const uint32_t c_s1 = (kExpectedRank == 1u) ? 1u : n;
+        \\    Hix2TensorDesc a_desc{{a_dev.data(), kExpectedDType, kExpectedRank, {{a_s0, a_s1, 1u, 1u}}}};
+        \\    Hix2TensorDesc b_desc{{b_dev.data(), kExpectedDType, kExpectedRank, {{b_s0, b_s1, 1u, 1u}}}};
+        \\    Hix2TensorDesc c_desc{{got_dev.data(), kExpectedDType, kExpectedRank, {{c_s0, c_s1, 1u, 1u}}}};
         \\    if (!checked_bind("a", a_desc, kExpectedDType, kExpectedRank, kAlignBytes) ||
         \\        !checked_bind("b", b_desc, kExpectedDType, kExpectedRank, kAlignBytes) ||
         \\        !checked_bind("out", c_desc, kExpectedDType, kExpectedRank, kAlignBytes)) {{
         \\        return 2;
         \\    }}
         \\
-        \\    ref_{s}(a, b, ref, m, n, k);
-        \\#ifdef HIX2_HARNESS_HAS_CANDIDATE
-        \\    // TODO: launch {s} on device and copy result into `got`.
-        \\#else
+        \\#ifndef HIX2_HARNESS_HAS_CANDIDATE
         \\    std::printf("{{\"kernel\":\"{s}\",\"arch\":\"{s}\",\"status\":\"incomplete\",\"reason\":\"candidate launch not implemented\",\"flush_bytes\":%llu}}\n",
         \\                static_cast<unsigned long long>(kCacheFlushBytes));
         \\    return 4;
-        \\#endif
-        \\
-        \\    const auto t1 = std::chrono::steady_clock::now();
-        \\    const double parity_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        \\    const ParityResult pr = check_parity(ref, got, parity_ms);
+        \\#else
+        \\    ref_{s}(a, b, ref, m, n, k);
+        \\    // TODO: convert a/b into a_dev/b_dev (dtype={s}), launch {s} on device, and decode got_dev into `got`.
+        \\    const ParityResult pr = check_parity(ref, got, t0);
         \\    std::printf("{{\"kernel\":\"{s}\",\"arch\":\"{s}\",\"parity_passed\":%s,\"max_abs\":%.6g,\"max_rel\":%.6g,\"cos_sim\":%.8f,\"non_finite\":%llu,\"parity_ms\":%.3f,\"flush_bytes\":%llu}}\n",
         \\                pr.passed ? "true" : "false", pr.max_abs, pr.max_rel, pr.cos_sim,
         \\                static_cast<unsigned long long>(pr.non_finite), pr.elapsed_ms,
         \\                static_cast<unsigned long long>(kCacheFlushBytes));
         \\    if (!pr.passed) return 1;
+        \\#endif
         \\
         \\#ifndef HIX2_HOST_REF_ONLY
         \\    uint4* d_flush = nullptr;
@@ -418,9 +453,10 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
             spec.n,
             spec.k,
             spec.kernel,
-            spec.kernel,
-            spec.kernel,
             target.name(),
+            spec.kernel,
+            @tagName(spec.dtype),
+            spec.kernel,
             spec.kernel,
             target.name(),
             spec.kernel,
@@ -578,11 +614,14 @@ test "generateHarness emits Kernel Specification, checked_bind, 10s parity, and 
         "\\\"status\\\":\\\"incomplete\\\"",
         "std::aligned_alloc(",
         "AlignedVec",
+        "AlignedElemVec",
+        "sizeof(ElemT) == 2u",
     };
     for (required) |tok| {
         try std.testing.expect(std.mem.indexOf(u8, code, tok) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, code, "got = ref;") == null);
+    try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "bad\"name" }));
 
     try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "k", .rank = 5 }));
     try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "k", .align_bytes = 12 }));

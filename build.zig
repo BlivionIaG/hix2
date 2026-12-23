@@ -117,11 +117,15 @@ const KNOWN_HIP_GROUPS = [_][]const u8{
     "qwen4",
 };
 
-fn isKnownHipGroup(name: []const u8) bool {
-    for (KNOWN_HIP_GROUPS) |g| {
-        if (std.mem.eql(u8, name, g)) return true;
+fn hipGroupIndex(name: []const u8) ?usize {
+    for (KNOWN_HIP_GROUPS, 0..) |g, i| {
+        if (std.mem.eql(u8, name, g)) return i;
     }
-    return false;
+    return null;
+}
+
+fn isKnownHipGroup(name: []const u8) bool {
+    return hipGroupIndex(name) != null;
 }
 
 fn kernelGroupFromSrcRel(src_rel: []const u8) ?[]const u8 {
@@ -164,11 +168,13 @@ const HipBuildFilter = struct {
     module_stem: ?[]const u8 = null,
     only_models: ?[]const []const u8 = null,
     matched_module: bool = false,
+    matched_groups: [KNOWN_HIP_GROUPS.len]bool = @splat(false),
     matched_count: usize = 0,
 
     fn matches(self: *HipBuildFilter, src_rel: []const u8, stem: []const u8) bool {
+        const grp_opt = kernelGroupFromSrcRel(src_rel);
         if (self.only_models) |models| {
-            const grp = kernelGroupFromSrcRel(src_rel) orelse return false;
+            const grp = grp_opt orelse return false;
             var group_ok = std.mem.eql(u8, grp, "common") or std.mem.eql(u8, grp, "quant");
             if (!group_ok) {
                 for (models) |m| {
@@ -183,6 +189,9 @@ const HipBuildFilter = struct {
         if (self.module_stem) |want| {
             if (!std.mem.eql(u8, stem, want)) return false;
             self.matched_module = true;
+        }
+        if (grp_opt) |grp| {
+            if (hipGroupIndex(grp)) |gi| self.matched_groups[gi] = true;
         }
         self.matched_count += 1;
         return true;
@@ -2269,6 +2278,16 @@ pub fn build(b: *std.Build) void {
     if (hip_filter.module_stem) |want| {
         if ((build_hip or build_metal) and !hip_filter.matched_module) {
             std.debug.panic("Unknown -Dmodule={s} (no matching HIP/Metal module stem)", .{want});
+        }
+    }
+    if (hip_filter.only_models) |models| {
+        if (build_hip or build_metal) {
+            for (models) |m| {
+                const gi = hipGroupIndex(m) orelse continue;
+                if (!hip_filter.matched_groups[gi]) {
+                    std.debug.panic("No matching HIP/Metal module for '{s}' in -Donly-models (with current enabled backends)", .{m});
+                }
+            }
         }
     }
     if (embed_hsaco and !build_hip) {
