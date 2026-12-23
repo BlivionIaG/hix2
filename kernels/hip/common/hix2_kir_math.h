@@ -114,22 +114,27 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
     return bits_to_f32(static_cast<uint32_t>(e) << 23);
 }
 
-// Branch-free OCP FP8 E4M3FN pair -> packed fp16x2 scaled by 2^-8.
+// OCP FP8 E4M3FN byte -> fp16 bits scaled by 2^-8, preserving NaN encodings (0x7F / 0xFF).
+__device__ __forceinline__ uint16_t e4m3_to_raw_h16(uint8_t b) {
+    const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 8;
+    const uint32_t mag = static_cast<uint32_t>(b) & 0x7Fu;
+    return static_cast<uint16_t>((mag == 0x7Fu) ? (sign | 0x7E00u) : (sign | (mag << 7)));
+}
+
+// OCP FP8 E4M3FN pair -> packed fp16x2 scaled by 2^-8, preserving NaN (0x7F / 0xFF).
 __device__ __forceinline__ uint32_t e4m3x2_to_raw_h2(uint8_t b0, uint8_t b1) {
-    const uint32_t u0 = static_cast<uint32_t>(b0);
-    const uint32_t u1 = static_cast<uint32_t>(b1);
-    return ((u0 & 0x80u) << 8) | ((u0 & 0x7Fu) << 7) |
-           ((u1 & 0x80u) << 24) | ((u1 & 0x7Fu) << 23);
+    return static_cast<uint32_t>(e4m3_to_raw_h16(b0)) |
+           (static_cast<uint32_t>(e4m3_to_raw_h16(b1)) << 16);
 }
 
 __device__ __forceinline__ void e4m3x4_to_raw_h2(
     uint32_t packed, uint32_t& h2_01, uint32_t& h2_23) {
-    const uint32_t lo = packed & 0x0000FFFFu;
-    const uint32_t hi = packed >> 16;
-    h2_01 = ((lo & 0x0080u) << 8) | ((lo & 0x007Fu) << 7) |
-            ((lo & 0x8000u) << 16) | ((lo & 0x7F00u) << 15);
-    h2_23 = ((hi & 0x0080u) << 8) | ((hi & 0x007Fu) << 7) |
-            ((hi & 0x8000u) << 16) | ((hi & 0x7F00u) << 15);
+    h2_01 = e4m3x2_to_raw_h2(
+        static_cast<uint8_t>(packed & 0xFFu),
+        static_cast<uint8_t>((packed >> 8) & 0xFFu));
+    h2_23 = e4m3x2_to_raw_h2(
+        static_cast<uint8_t>((packed >> 16) & 0xFFu),
+        static_cast<uint8_t>((packed >> 24) & 0xFFu));
 }
 
 // Exact OCP FP8 E4M3FN -> f32 (0x7F / 0xFF preserve NaN, normals & subnormals exact).
