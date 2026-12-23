@@ -627,6 +627,16 @@ fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]con
     return .{ .allocator = allocator, .instance_dir = inst_dir, .kv_path = kv_p, .moe_path = moe_p };
 }
 
+fn resolveMoeSsdCacheDir(io: std.Io, moe_ssd_cache: ?[]const u8, spill_dir: ?[]const u8) !?[]const u8 {
+    const raw = moe_ssd_cache orelse if (util_mod.env.isMoeSsdOffloadEnabled()) spill_dir else null;
+    const dir = raw orelse return null;
+    if (dir.len == 0) return error.InvalidArgs;
+    const clean = std.mem.trimEnd(u8, dir, "/");
+    const base = if (clean.len > 0) clean else "/";
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    return base;
+}
+
 fn attachVcnAuto(
     eng: anytype,
     c: CommonServeOpts,
@@ -678,6 +688,7 @@ pub const CommonServeOpts = struct {
     host_embed_opt: ?bool = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
+    moe_ssd_cache: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
@@ -1763,6 +1774,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache, c.spill_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
         .no_vision = c.no_vision,
@@ -3322,6 +3335,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         if (m5_chunk_auto and ecfg.max_chunk < 4096) {
             ecfg.max_chunk = 4096;
         }
+        ecfg.moe_ssd_cache_dir = try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache, c.spill_dir);
+        ecfg.moe_ssd_offload = if (c.moe_ssd_cache != null) true else null;
         try out.print("[hix2-serve] mistral5 auto-enabled MoeExpertPager (moe_offload_vram_mb={d} ram_mb={d} spill={s} TP={d})\n", .{
             ecfg.moe_offload_vram_mb,
             ecfg.moe_offload_ram_mb,
@@ -4100,6 +4115,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
+        .moe_ssd_cache_dir = if (offload_plan.moe_offload_vram_mb > 0) try resolveMoeSsdCacheDir(c.io, c.moe_ssd_cache, c.spill_dir) else null,
+        .moe_ssd_offload = if (c.moe_ssd_cache != null) true else null,
         .moe_lookahead = true,
         .host_embed = placement.host_embed,
         .dspark_max_reqs = placement.dspark_max_reqs,

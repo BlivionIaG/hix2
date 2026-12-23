@@ -33,6 +33,7 @@ const vpage_test = @import("mem/vpage_test.zig");
 const kv_offload = @import("mem/kv_offload.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
+const ssd_expert_store = @import("mem/ssd_expert_store.zig");
 const inkling2_expert_pager = @import("model/inkling2/expert_pager.zig");
 const moe_offload_test = @import("mem/moe_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
@@ -201,6 +202,7 @@ fn makeCommonServeOpts(
         .host_embed_opt = cli.host_embed_opt,
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
+        .moe_ssd_cache = cli.moe_ssd_cache,
         .speculator_mode = cli.speculator_mode,
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
@@ -1222,6 +1224,7 @@ test {
     _ = kv_offload_test;
     _ = @import("model/qwen4/qsa_working_set.zig");
     _ = expert_pager;
+    _ = ssd_expert_store;
     _ = inkling2_expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;

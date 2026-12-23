@@ -77,6 +77,7 @@ pub const CliConfig = struct {
     kv_host_tokens: usize = 0,
     host_embed_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
+    moe_ssd_cache: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     suffix_spec_mode: spec.SuffixSpecMode = .off,
     mtp_steps: spec.MtpStepsMode = .auto,
@@ -296,7 +297,8 @@ fn isKnownOption(s: []const u8) bool {
         "--max-seq-len",            "--max-active-seqs",  "--kv-cache",
         "--moe-act",                "--kv-resident",      "--kv-host-tokens",
         "--gpu-memory-utilization", "--ram-budget-mb",    "--moe-offload-pct",
-        "--spill-dir",              "--speculator",       "--spec-suffix",
+        "--spill-dir",              "--moe-ssd-cache",    "--speculator",
+        "--spec-suffix",
         "--mtp-steps",              "--no-vision",        "--spotlight",
         "--spotlight-head",         "--allow-no-engram",  "--mtp-model",
         "--dflash2-model",          "--solospec-adapter", "--solospec-lossy-topk",
@@ -634,6 +636,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.moe_offload_pct = try parseIntRange(u8, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 100);
     } else if (std.mem.eql(u8, sp.flag, "--spill-dir")) {
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--moe-ssd-cache")) {
+        c.moe_ssd_cache = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
         const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
@@ -1049,6 +1053,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --kv-resident <tokens>            VRAM KV ring tokens/layer for Qwen4 QSA / Mistral-5 DSA (0=all-VRAM, host-authoritative streaming when >0)
             \\  --kv-host-tokens <tokens>         Host pinned KV mirror token capacity for Qwen4 QSA / Mistral-5 DSA (0=auto, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
+            \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (4KiB O_DIRECT + io_uring; env: HIX2_MOE_SSD_OFFLOAD=0|1, default: off)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
@@ -1221,6 +1226,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
             "--kv-resident",     "16384",
             "--kv-host-tokens",  "1048576",
             "--spill-dir",       "/tmp/hix2-spill",
+            "--moe-ssd-cache",   "/tmp/hix2-ssd",
             "--max-active-seqs", "16",
         };
         var it = SliceArgIter{ .items = &argv };
@@ -1236,6 +1242,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expectEqual(@as(u32, 16384), c.kv_resident_tokens);
         try std.testing.expectEqual(@as(usize, 1048576), c.kv_host_tokens);
         try std.testing.expectEqualStrings("/tmp/hix2-spill", c.spill_dir.?);
+        try std.testing.expectEqualStrings("/tmp/hix2-ssd", c.moe_ssd_cache.?);
         try std.testing.expectEqual(@as(usize, 16), c.max_active_seqs);
         try std.testing.expect(c.shouldResolveModel());
     }
