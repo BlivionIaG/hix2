@@ -48,6 +48,7 @@ pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []co
         };
         if (any_bus_nz) {
             var ok = true;
+            var max_intra_step: u32 = 0;
             var isl_lo: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
             var isl_hi: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
             for (0..n_isl) |isl| {
@@ -55,7 +56,10 @@ pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []co
                 var lo: u32 = pcie_buses[base];
                 var hi: u32 = lo;
                 for (1..g_cand) |k| {
+                    const prev = pcie_buses[base + k - 1];
                     const b = pcie_buses[base + k];
+                    const step = if (b >= prev) b - prev else prev - b;
+                    if (step > max_intra_step) max_intra_step = step;
                     if (b < lo) lo = b;
                     if (b > hi) hi = b;
                 }
@@ -69,8 +73,15 @@ pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []co
             if (ok) {
                 for (0..n_isl) |i| {
                     for (i + 1..n_isl) |j| {
-                        const sep = (isl_hi[i] + 0x10 < isl_lo[j]) or (isl_hi[j] + 0x10 < isl_lo[i]);
-                        if (!sep) {
+                        const gap = if (isl_lo[j] > isl_hi[i])
+                            isl_lo[j] - isl_hi[i]
+                        else if (isl_lo[i] > isl_hi[j])
+                            isl_lo[i] - isl_hi[j]
+                        else
+                            0;
+                        // Accept either a large bus window gap (> 0x10) or a clear jump above intra-switch stride
+                        // (e.g. par1-cs25 cb/d9 switches: cf,d2,d5,d8 | dd,e0,e3,e6 -> stride 3, inter-switch gap 5).
+                        if (gap <= 0x10 and (max_intra_step == 0 or gap <= max_intra_step)) {
                             ok = false;
                             break;
                         }
@@ -712,7 +723,9 @@ pub const TpGroup = struct {
             var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
             for (0..self.world) |r| {
                 if (use_hier) {
-                    const wire_mode: u32 = if (self.coded_mode != .off) 0 else 2;
+                    // Measured on 8x V620 (4+4 PLX cb+d9): coded_u4 wins at M=1 (<=8192 elems: 35.2us vs 40.7us flat),
+                    // while raw_f16 dominates at M>=8 (80KiB: 50.9us vs 84.6us flat = 1.66x; 640KiB: 196us vs 214us flat).
+                    const wire_mode: u32 = if (chunk <= 8192 and self.coded_mode != .off) 0 else 2;
                     const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
                     const args = abi.Hix2P2pAllReduceArgs{
                         .p2p_state_va = self.state_vas[r],
@@ -1853,6 +1866,14 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
     const plx_buses = [_]u32{ 0xce, 0xd3, 0xd8, 0xdb, 0x0a, 0x0f, 0x14, 0x17 };
     const no_numa = [_]i32{ -1, -1, -1, -1, -1, -1, -1, -1 };
     try std.testing.expectEqual(@as(u32, 4), deriveHierGroupSize(8, &plx_buses, &no_numa));
+
+    // Real par1-cs25 cb/d9 dual PLX switches (intra stride 3, inter-switch gap 5).
+    const cs25_buses = [_]u32{ 0xcf, 0xd2, 0xd5, 0xd8, 0xdd, 0xe0, 0xe3, 0xe6 };
+    try std.testing.expectEqual(@as(u32, 4), deriveHierGroupSize(8, &cs25_buses, &no_numa));
+
+    // Evenly strided unswitched buses must not falsely report islands.
+    const flat_buses = [_]u32{ 0x10, 0x13, 0x16, 0x19, 0x1c, 0x1f, 0x22, 0x25 };
+    try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(8, &flat_buses, &no_numa));
 
     const zero_buses = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
     const bal_numa = [_]i32{ 0, 0, 0, 0, 1, 1, 1, 1 };

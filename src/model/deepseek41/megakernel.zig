@@ -724,9 +724,9 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
                 try self.device.replayGraph(q, g, sig);
             } else {
                 _ = try self.captureEngramSegmentGraphs(q);
-                for (self.graph_segs, 0..) |*gs, i| {
+                for (&self.graph_segs, 0..) |*gs, i| {
                     const last = (i == 2);
-                    try self.device.replayGraph(q, &gs.*.?, if (last) sig else null);
+                    try self.device.replayGraph(q, &(gs.*.?), if (last) sig else null);
                 }
             }
             self.device.flushQueue(q);

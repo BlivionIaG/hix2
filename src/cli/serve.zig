@@ -1943,7 +1943,9 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const explicit_chunk: ?u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else null;
     const dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
     const dsv41_kv_ring: u32 = if (c.topo.backend != .metal) c.kv_resident_tokens else 0;
-    const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and (util_mod.env.getDsv41KvI8Mode() != .off);
+    // Measured on gfx1030 (131K compressed rows, cold IC): FP16 split-K MLA is 1.54x-1.92x faster than i8_g32
+    // at M=1 K=2048 and M=8 K=512/2048 due to per-32 dequant in P@V; keep i8 opt-in via HIX2_DSV41_KV_I8=1.
+    const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and (util_mod.env.getDsv41KvI8Mode() == .on);
     var ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = dsv41_chunk,
