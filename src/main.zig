@@ -1203,6 +1203,7 @@ test {
     _ = cpu_isa;
     _ = cpu_pool;
     _ = cpu_tail;
+    _ = @import("cpu/tmac_lut.zig");
     _ = moe_expert;
     _ = cpu_hal;
     _ = @import("loader/glp.zig");
@@ -1349,6 +1350,7 @@ test {
     _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");
+    _ = @import("model/exlr8_test.zig");
     _ = @import("spec/verify_core.zig");
     _ = @import("spec/rollback_core.zig");
     _ = @import("spec/depth_controller.zig");
