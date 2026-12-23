@@ -126,24 +126,34 @@ pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []co
 pub const HIER_I8_GROUP_ELEMS: u64 = 32;
 pub const HIER_I8_GROUP_BYTES: u64 = 36; // 32x int8 + float32 scale
 pub const HIER_PREFILL_MIN_ELEMS: usize = 32768; // e.g. M>=6 * H=5120
+pub const HIER_F16_MAX_FINITE: f32 = 65504.0;
 
-/// Production hierarchical wire-mode selector: always returns exact FP32 cross-island
-/// subtotals (`mode=2`) so neither `coded_u4` (`mode=0`, rounds subtotals to FP16) nor
-/// `int8_g32` (`mode=1`) introduces intermediate rounding in TP reductions.
-/// Use `allReduceHierCodedU4ExperimentalF16` / `allReduceHierI8ExperimentalF16` for self-tests.
+pub fn hierF16OvBytes(chunk_elems: u64) u64 {
+    const n_vec: u64 = (chunk_elems + 7) >> 3;
+    const ov_words: u64 = ((n_vec + 31) >> 5) + 1;
+    return (ov_words * 4 + 15) & ~@as(u64, 15);
+}
+
+/// Hierarchical cross-island wire-mode selector (zero new env vars):
+/// - `.raw` override -> `mode=2` (exact FP32 cross-island subtotals).
+/// - `.auto` prefill (`chunk >= HIER_PREFILL_MIN_ELEMS`) -> `mode=3` (overflow-guarded FP16-wire
+///   with wave-ballot `1/nextPow2(G)` prescale and FP32 L1/L2 accum; ~1.98x fewer cross-island bytes).
+/// - Small decode (`chunk < HIER_PREFILL_MIN_ELEMS`) -> `mode=2` (latency-bound; exact FP32).
 pub fn selectHierWireMode(
     hier_prefill_mode: util.env.HierPrefillMode,
     coded_mode: policy.CodedMode,
     chunk: usize,
 ) u32 {
-    _ = hier_prefill_mode;
     _ = coded_mode;
-    _ = chunk;
-    return 2;
+    return switch (hier_prefill_mode) {
+        .raw => 2,
+        .auto => if (chunk >= HIER_PREFILL_MIN_ELEMS) 3 else 2,
+    };
 }
 
 pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {
     return switch (wire_mode) {
+        3 => ((chunk_elems * 2 + 15) & ~@as(u64, 15)) + hierF16OvBytes(chunk_elems),
         2 => chunk_elems * 4,
         1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 96,
         else => (chunk_elems / policy.CODED_U4_TILE_ELEMS) * policy.CODED_U4_TILE_SLOT_BYTES + 96,
@@ -215,6 +225,7 @@ pub const TpGroup = struct {
     ar_wht6_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_wht6_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_hier_mhc_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     hier_mode: util.env.AutoToggle = .auto,
     hier_prefill_mode: util.env.HierPrefillMode = .auto,
     hier_group_size: u32 = 0,
@@ -406,6 +417,7 @@ pub const TpGroup = struct {
             self.ar_wht6_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_f16");
             self.ar_wht6_bf16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_wht6_bf16");
             self.ar_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_f16") catch null;
+            self.ar_hier_mhc_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_mhc_combine_f16") catch null;
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
@@ -874,6 +886,75 @@ pub const TpGroup = struct {
         }
         released = true;
         try self.releaseAllLinks(null, held_n);
+    }
+
+    /// Explicit FP16-wire overflow-guarded hierarchical helper (`mode=3`) for parity testing / microbench.
+    pub fn allReduceHierF16WireF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 3);
+    }
+
+    /// Fused hierarchical 4+4 PLX FP16 AllReduce + mHC residual combine.
+    /// Pass `out_vas == null` to skip writing `delta_va` completely (saves `2 * m * H * 2 B` HBM traffic).
+    pub fn allReduceMhcCombineF16Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: ?[]const u64,
+        res_vas: []const u64,
+        gates_vas: []const u64,
+        m_tokens: usize,
+        hidden: usize,
+        res_is_f32: bool,
+        ext_queues: []const hal.QueueHandle,
+    ) !void {
+        if (self.world <= 1 or m_tokens == 0 or hidden == 0) return;
+        const n_elems = m_tokens * hidden;
+        if (in_vas.len < self.world or res_vas.len < self.world or gates_vas.len < self.world) return error.InvalidArgs;
+        if (out_vas) |ov| {
+            if (ov.len < self.world) return error.InvalidArgs;
+        }
+        if (self.host_mailbox or self.has_asymmetric_shards or self.ar_hier_mhc_f16[0] == null) {
+            return error.UnsupportedTopology;
+        }
+        const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+            self.hier_group_size
+        else if (self.hier_mode == .on and self.world >= 4 and (self.world & 1) == 0)
+            self.world / 2
+        else
+            return error.UnsupportedTopology;
+        const wire_mode = selectHierWireMode(self.hier_prefill_mode, self.coded_mode, n_elems);
+        if (n_elems > self.max_bytes / 2 or !hierFitsHalfSlot(n_elems, hier_g, wire_mode, self.max_bytes)) {
+            return error.InvalidChunkSize;
+        }
+        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        for (0..self.world) |r| {
+            const args = abi.Hix2P2pAllReduceMhcArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = in_vas[r],
+                .out_va = if (out_vas) |ov| ov[r] else 0,
+                .res_va = res_vas[r],
+                .gates_va = gates_vas[r],
+                .n_elems = @intCast(n_elems),
+                .n_blocks = nblocks,
+                .hidden = @intCast(hidden),
+                .res_is_f32 = @intFromBool(res_is_f32),
+                .pad = (wire_mode & 3) | (cfg_g << 4),
+                .pad1 = 0,
+            };
+            _ = try self.dispatchCollectiveKernel(r, self.ar_hier_mhc_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     /// Experimental `coded_u4` hierarchical helper (rounds island subtotals to FP16 before
@@ -1901,7 +1982,9 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     grp.ar_wht6_f16 = @splat(dummy_k);
     grp.ar_wht6_bf16 = @splat(dummy_k);
     grp.ar_hier_f16 = @splat(null);
+    grp.ar_hier_mhc_f16 = @splat(null);
     grp.hier_mode = .auto;
+    grp.hier_prefill_mode = .auto;
     grp.hier_group_size = 0;
     grp.use_ti8 = false;
     grp.host_mailbox = false;
@@ -1998,29 +2081,105 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(2, plx_buses[0..2], no_numa[0..2]));
 }
 
-test "selectHierWireMode preserves exact FP32 and hierFitsHalfSlot matches HIP kernel layout" {
-    // Production TP reductions must never round island subtotals to FP16 (mode=0) or int8 (mode=1).
-    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .auto, 2048 * 5120));
+test "selectHierWireMode auto-selects mode=3 for prefill and hierFitsHalfSlot matches HIP kernel layout" {
+    // Auto mode selects overflow-guarded FP16-wire (mode=3) for prefill and exact FP32 (mode=2) for decode / raw override.
+    try std.testing.expectEqual(@as(u32, 3), selectHierWireMode(.auto, .auto, 2048 * 5120));
+    try std.testing.expectEqual(@as(u32, 3), selectHierWireMode(.auto, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));
-    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .auto, 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 5120));
 
-    // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=2 (128B/32).
+    // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=3 (~64.5B/32) vs mode=2 (128B/32).
     const chunk_e: u64 = 2048 * 5120 / 4;
     const b_raw = hierCrossMaxBytes(chunk_e, 2);
+    const b_f16 = hierCrossMaxBytes(chunk_e, 3);
     const b_u4 = hierCrossMaxBytes(chunk_e, 0);
     const b_i8 = hierCrossMaxBytes(chunk_e, 1);
-    try std.testing.expect(b_i8 < b_u4 and b_u4 < b_raw);
+    try std.testing.expect(b_i8 < b_f16 and b_f16 < b_u4 and b_u4 < b_raw);
     try std.testing.expect(b_raw > b_i8 * 3); // >= 3.5x smaller than FP32 cross-island
+    try std.testing.expect(b_f16 * 2 <= b_raw + 90_000); // ~1.98x smaller than FP32 cross-island
 
     // Slot fit checks for G=4 and G=2 on real 20 MiB + 4096B max_bytes slot.
     const slot: usize = (2048 * 5120 * 2 + 4096 + 255) & ~@as(usize, 255);
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 3, slot));
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 2, slot));
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 1, slot));
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 0, slot));
+    try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 2, 3, slot)); // G=2 f16 + ov bitmap exceeds tight 20MiB+4K half-slot
     try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 2, 2, slot)); // G=2 raw_f32 exceeds half-slot
     try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 2, 1, slot)); // G=2 i8_g32 fits easily!
     try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 1, 2, slot));
     try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 4, 2, slot + 1)); // unaligned max_bytes
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(abi.Hix2P2pAllReduceMhcArgs));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.Hix2Ds41MhcGatesPreMixArgs));
+}
+
+fn refHierMode2F16(inputs: [8][16]f16) [16]f16 {
+    var out: [16]f16 = undefined;
+    for (0..16) |i| {
+        const s0: f32 = (@as(f32, inputs[0][i]) + @as(f32, inputs[1][i])) + (@as(f32, inputs[2][i]) + @as(f32, inputs[3][i]));
+        const s1: f32 = (@as(f32, inputs[4][i]) + @as(f32, inputs[5][i])) + (@as(f32, inputs[6][i]) + @as(f32, inputs[7][i]));
+        out[i] = @floatCast(s0 + s1);
+    }
+    return out;
+}
+
+fn refHierMode3F16(inputs: [8][16]f16) [16]f16 {
+    const ov_scale: f32 = 4.0;
+    const ov_inv: f32 = 0.25;
+    var wire: [2][2][8]f16 = undefined;
+    var ov_mask: [2][2]bool = @splat(@splat(false));
+    for (0..2) |isl| {
+        for (0..2) |v| {
+            var a: [8]f32 = @splat(0);
+            var ov = false;
+            for (0..4) |lj| {
+                const r = isl * 4 + lj;
+                for (0..8) |k| a[k] += @as(f32, inputs[r][v * 8 + k]);
+            }
+            for (a) |x| {
+                if (!std.math.isFinite(x) or @abs(x) > HIER_F16_MAX_FINITE) ov = true;
+            }
+            ov_mask[isl][v] = ov;
+            for (0..8) |k| wire[isl][v][k] = @floatCast(if (ov) a[k] * ov_inv else a[k]);
+        }
+    }
+    var out: [16]f16 = undefined;
+    for (0..2) |v| {
+        for (0..8) |k| {
+            const sc0: f32 = if (ov_mask[0][v]) ov_scale else 1.0;
+            const sc1: f32 = if (ov_mask[1][v]) ov_scale else 1.0;
+            const acc: f32 = @as(f32, wire[0][v][k]) * sc0 + @as(f32, wire[1][v][k]) * sc1;
+            out[v * 8 + k] = @floatCast(acc);
+        }
+    }
+    return out;
+}
+
+test "mode=3 FP16-wire overflow guard matches mode=2 on normal, cancelling-overflow, and NaN/Inf" {
+    var inputs: [8][16]f16 = undefined;
+    for (0..8) |r| {
+        for (0..16) |i| {
+            const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + i * 13) % 29)) - 14)) * 0.25;
+            inputs[r][i] = @floatCast(val);
+        }
+    }
+    // Vector 0: extreme cancelling overflow (+240000 on island 0, -240000 on island 1 -> 0.0 exact!).
+    for (0..4) |lj| {
+        inputs[lj][0] = 60000.0;
+        inputs[4 + lj][0] = -60000.0;
+    }
+    // Vector 1: non-finite propagation (+Inf, NaN).
+    inputs[0][8] = std.math.inf(f16);
+    inputs[1][9] = std.math.nan(f16);
+
+    const ref2 = refHierMode2F16(inputs);
+    const got3 = refHierMode3F16(inputs);
+
+    try std.testing.expectEqual(@as(f16, 0.0), got3[0]);
+    try std.testing.expectEqual(ref2[0], got3[0]);
+    try std.testing.expect(std.math.isPositiveInf(got3[8]));
+    try std.testing.expect(std.math.isNan(got3[9]));
+    for (1..8) |i| try std.testing.expectApproxEqAbs(@as(f32, ref2[i]), @as(f32, got3[i]), 0.01);
+    for (10..16) |i| try std.testing.expectApproxEqAbs(@as(f32, ref2[i]), @as(f32, got3[i]), 0.01);
 }

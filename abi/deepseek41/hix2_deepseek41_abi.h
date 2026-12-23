@@ -277,6 +277,25 @@ struct Hix2Ds41MhcGatesSplitArgs {
     uint32_t pad0;
 };
 
+struct Hix2Ds41MhcGatesPreMixArgs {
+    uint64_t res_va;        /* f16 or f32[m_tokens, 4, hidden] */
+    uint64_t fn_va;         /* float[24, 4 * hidden] */
+    uint64_t base_va;       /* float[24] */
+    uint64_t scale_va;      /* float[3] */
+    uint64_t part_va;       /* float[m_tokens, n_chunks, 25] */
+    uint64_t out_gates_va;  /* float[m_tokens, 24] */
+    uint64_t prev_gates_va; /* float[m_tokens, 24] or 0 (uses stream 0) */
+    uint64_t out_va;        /* f16 or f32[m_tokens, hidden] */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t n_chunks;
+    uint32_t sinkhorn_iters;
+    float hc_eps;
+    float rms_eps;
+    uint32_t has_prev;
+    uint32_t io_flags;      /* bit0: res_is_f32, bit1: out_is_f32 */
+};
+
 struct Hix2Ds41RouterSplitArgs {
     uint64_t x_va;         /* uint16_t[m_tokens, hidden] (f16) */
     uint64_t gate_w_va;    /* uint16_t[n_experts, hidden] (f16 or bf16) */
@@ -795,6 +814,7 @@ static_assert(sizeof(struct Hix2Ds41MoeAccumArgs) == 48, "Hix2Ds41MoeAccumArgs s
 static_assert(sizeof(struct Hix2Ds41MoeBucketArgs) == 40, "Hix2Ds41MoeBucketArgs size");
 static_assert(sizeof(struct Hix2Ds41StridedCopy2dArgs) == 32, "Hix2Ds41StridedCopy2dArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcGatesSplitArgs) == 80, "Hix2Ds41MhcGatesSplitArgs size");
+static_assert(sizeof(struct Hix2Ds41MhcGatesPreMixArgs) == 96, "Hix2Ds41MhcGatesPreMixArgs size");
 static_assert(sizeof(struct Hix2Ds41RouterSplitArgs) == 88, "Hix2Ds41RouterSplitArgs size");
 static_assert(sizeof(struct Hix2Ds41EngramDequantArgs) == 48, "Hix2Ds41EngramDequantArgs size");
 static_assert(sizeof(struct Hix2Ds41EngramGateArgs) == 64, "Hix2Ds41EngramGateArgs size");

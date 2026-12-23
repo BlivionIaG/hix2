@@ -1934,15 +1934,142 @@ void hix2_p2p_zero_u32(uint64_t va, uint32_t n_words) {
 // 2-Level Hierarchical PCIe-Island AllReduce (FP16) — e.g. 4+4 PLX 88096
 // ---------------------------------------------------------------------------
 // Parameterized by `Hix2P2pHierTopo` decoded from `world`, `rank`, and `args.pad`:
-//   args.pad[1:0]: cross-island wire mode (0=coded_u4 lossless, 1=int8_g32, 2=raw_f32 cross-island)
+//   args.pad[1:0]: cross-island wire mode
+//     0 = coded_u4 (lossless entropy-coded FP16 subtotal)
+//     1 = int8_g32 (experimental lossy FP32 group-32 scale + 8x int8)
+//     2 = raw_f32 (exact FP32 cross-island subtotals)
+//     3 = f16_ov (FP16-wire with wave-ballot overflow guard: 1/nextPow2(G) exact exponent prescale,
+//                 FP32 L1 & L2 accum, 1.98x fewer cross-island bytes vs mode=2)
 //   args.pad[7:4]: explicit switch/island group size G from TopoInfo (0 => world/2 for even world >= 4)
 // Level 1: Intra-switch Reduce-Scatter inside local group [group_base .. group_base + G) (0 CPU-root traffic).
-// Level 2: Cross-island AllReduce on 1/G-sized shard across (world/G - 1) peers (coded_u4 / int8_g32 / raw_f32).
+// Level 2: Cross-island AllReduce on 1/G-sized shard across (world/G - 1) peers.
 //          For 4+4 (G=4, world=8): 1 peer (rank^4) and 1/4 shard -> >=4x less CPU-root traffic!
-//          mode=1 uses FP32 group-32 scale + 8x int8 (36B/32 elems = 3.56x less than FP32, 1.78x less than FP16).
 // Level 3: Intra-switch All-Gather of final reduced shard inside local switch (disjoint half-slot offset).
 static constexpr uint32_t kHierI8Group = 32u;
 static constexpr uint32_t kHierI8GroupBytes = 36u; // 32x int8 + 1x float32 scale
+static constexpr float kHierF16MaxFinite = 65504.0f;
+
+__device__ __forceinline__ uint64_t hier_f16_ov_bytes(uint64_t chunk_elems) {
+    const uint64_t n_vec = (chunk_elems + 7ull) >> 3;
+    const uint64_t ov_words = ((n_vec + 31ull) >> 5) + 1ull; // +1 word for tail (<8 elems)
+    return (ov_words * 4ull + 15ull) & ~15ull;
+}
+
+__device__ __forceinline__ uint32_t hier_next_pow2_u32(uint32_t v) {
+    uint32_t p = 1u;
+    while (p < v) p <<= 1u;
+    return p;
+}
+
+__device__ __forceinline__ void hier_mhc_combine_elem(
+    uint64_t res_va,
+    uint64_t gates_va,
+    uint32_t hidden,
+    uint32_t res_is_f32,
+    uint32_t elem_idx,
+    float dv) {
+    const uint32_t m = elem_idx / hidden;
+    const uint32_t d = elem_idx - m * hidden;
+    G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(gates_va) + static_cast<uint64_t>(m) * 24u;
+    G_PTR(float) res32 = reinterpret_cast<G_PTR(float)>(res_va) + static_cast<uint64_t>(m) * 4u * hidden;
+    G_PTR(uint16_t) res16 = reinterpret_cast<G_PTR(uint16_t)>(res_va) + static_cast<uint64_t>(m) * 4u * hidden;
+    float old_r[4];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        old_r[i] = (res_is_f32 != 0u) ? res32[static_cast<uint64_t>(i) * hidden + d]
+                                      : hix2_h_bits2f(res16[static_cast<uint64_t>(i) * hidden + d]);
+    }
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        float acc = g[4u + j] * dv;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            acc = fmaf(g[8u + i * 4u + j], old_r[i], acc);
+        }
+        if (res_is_f32 != 0u) res32[static_cast<uint64_t>(j) * hidden + d] = acc;
+        else res16[static_cast<uint64_t>(j) * hidden + d] = hix2_f2h_bits(acc);
+    }
+}
+
+__device__ __forceinline__ void hier_mhc_combine_vec8(
+    uint64_t res_va,
+    uint64_t gates_va,
+    uint32_t hidden,
+    uint32_t res_is_f32,
+    uint32_t elem_idx,
+    const float (&dv)[8]) {
+    const bool vec_row_ok = ((hidden & 7u) == 0u) &&
+        ((res_is_f32 != 0u) ? ((res_va & 15ull) == 0ull) : ((res_va & 7ull) == 0ull));
+    if (!vec_row_ok) {
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, elem_idx + k, dv[k]);
+        }
+        return;
+    }
+    const uint32_t m = elem_idx / hidden;
+    const uint32_t d0 = elem_idx - m * hidden;
+    G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(gates_va) + static_cast<uint64_t>(m) * 24u;
+    const float g_post0 = g[4], g_post1 = g[5], g_post2 = g[6], g_post3 = g[7];
+    if (res_is_f32 != 0u) {
+        G_PTR(float4) res4 = reinterpret_cast<G_PTR(float4)>(res_va) +
+                             (static_cast<uint64_t>(m) * 4u * hidden + d0) / 4u;
+        const uint64_t h4 = hidden >> 2;
+        #pragma unroll
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            const float4 r0 = res4[0ull * h4 + half];
+            const float4 r1 = res4[1ull * h4 + half];
+            const float4 r2 = res4[2ull * h4 + half];
+            const float4 r3 = res4[3ull * h4 + half];
+            const float d0v = dv[half * 4u + 0u];
+            const float d1v = dv[half * 4u + 1u];
+            const float d2v = dv[half * 4u + 2u];
+            const float d3v = dv[half * 4u + 3u];
+            const float g_posts[4] = { g_post0, g_post1, g_post2, g_post3 };
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float c0 = g[8u + 0u + j];
+                const float c1 = g[8u + 4u + j];
+                const float c2 = g[8u + 8u + j];
+                const float c3 = g[8u + 12u + j];
+                const float gp = g_posts[j];
+                res4[static_cast<uint64_t>(j) * h4 + half] = make_float4(
+                    fmaf(c3, r3.x, fmaf(c2, r2.x, fmaf(c1, r1.x, fmaf(c0, r0.x, gp * d0v)))),
+                    fmaf(c3, r3.y, fmaf(c2, r2.y, fmaf(c1, r1.y, fmaf(c0, r0.y, gp * d1v)))),
+                    fmaf(c3, r3.z, fmaf(c2, r2.z, fmaf(c1, r1.z, fmaf(c0, r0.z, gp * d2v)))),
+                    fmaf(c3, r3.w, fmaf(c2, r2.w, fmaf(c1, r1.w, fmaf(c0, r0.w, gp * d3v)))));
+            }
+        }
+    } else {
+        G_PTR(uint2) res2 = reinterpret_cast<G_PTR(uint2)>(res_va) +
+                            (static_cast<uint64_t>(m) * 4u * hidden + d0) / 4u;
+        const uint64_t h4 = hidden >> 2;
+        #pragma unroll
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            float r[4][4];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint2 p = res2[static_cast<uint64_t>(i) * h4 + half];
+                hix2_unpack_h2_word(p.x, r[i][0], r[i][1]);
+                hix2_unpack_h2_word(p.y, r[i][2], r[i][3]);
+            }
+            const float g_posts[4] = { g_post0, g_post1, g_post2, g_post3 };
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float c0 = g[8u + 0u + j];
+                const float c1 = g[8u + 4u + j];
+                const float c2 = g[8u + 8u + j];
+                const float c3 = g[8u + 12u + j];
+                const float gp = g_posts[j];
+                float o0 = fmaf(c3, r[3][0], fmaf(c2, r[2][0], fmaf(c1, r[1][0], fmaf(c0, r[0][0], gp * dv[half * 4u + 0u]))));
+                float o1 = fmaf(c3, r[3][1], fmaf(c2, r[2][1], fmaf(c1, r[1][1], fmaf(c0, r[0][1], gp * dv[half * 4u + 1u]))));
+                float o2 = fmaf(c3, r[3][2], fmaf(c2, r[2][2], fmaf(c1, r[1][2], fmaf(c0, r[0][2], gp * dv[half * 4u + 2u]))));
+                float o3 = fmaf(c3, r[3][3], fmaf(c2, r[2][3], fmaf(c1, r[1][3], fmaf(c0, r[0][3], gp * dv[half * 4u + 3u]))));
+                res2[static_cast<uint64_t>(j) * h4 + half] = make_uint2(hix2_pack_h2_bits(o0, o1), hix2_pack_h2_bits(o2, o3));
+            }
+        }
+    }
+}
 
 // Reduce 8 FP16 elements belonging to one 4-lane sub-group of a 32-element group
 // in strict ascending global rank order inside the local island (coalesced uint4 reads).
@@ -2012,39 +2139,61 @@ __device__ __forceinline__ void hier_i8_decode_subgrp4(
     acc[7] += static_cast<float>(static_cast<int8_t>((q.y >> 24) & 0xFFu)) * sc;
 }
 
-extern "C" __global__ __launch_bounds__(256)
-void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
-    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
-    const uint32_t n = args.n_elems;
+template <bool FuseMhc>
+__device__ __forceinline__ void p2p_hier_4x2_impl(
+    uint64_t p2p_state_va,
+    uint64_t in_va,
+    uint64_t out_va,
+    uint32_t n,
+    uint32_t n_blocks,
+    uint32_t topo_pad,
+    uint64_t res_va,
+    uint64_t gates_va,
+    uint32_t hidden,
+    uint32_t res_is_f32) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(p2p_state_va);
     const uint32_t rank = ps->rank;
     const uint32_t world = ps->world;
-    const bool aligned_io = ((args.in_va | args.out_va) & 15ull) == 0ull;
+    const bool write_out = (!FuseMhc) || (out_va != 0ull);
+    const bool aligned_io = ((in_va & 15ull) == 0ull) && (!write_out || ((out_va & 15ull) == 0ull));
     const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
-    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, args.pad);
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_pad);
 
     const uint32_t n_vec_ceil = (n + 7u) / 8u;
     const uint32_t chunk_vecs = (topo.group_size >= 2u) ? ((n_vec_ceil + topo.group_size - 1u) / topo.group_size) : 0u;
     const uint32_t chunk_elems = chunk_vecs * 8u;
     const uint64_t half_slot_bytes = (ps->max_bytes >> 1) & ~255ull;
     const uint64_t shard_max_bytes = static_cast<uint64_t>(chunk_elems) * 2ull;
-    const uint64_t cross_max_bytes = (topo.mode == 2u)
-        ? (static_cast<uint64_t>(chunk_elems) * 4ull)
-        : ((topo.mode == 1u)
-            ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytes) + 96ull)
-            : (((static_cast<uint64_t>(chunk_elems) / HIX2_CODED_U4_TILE_ELEMS) * HIX2_CODED_U4_TILE_BYTES) + 96ull));
+    const uint64_t ov_mask_off = (shard_max_bytes + 15ull) & ~15ull;
+    const uint64_t ov_words_main = ((static_cast<uint64_t>(chunk_elems) >> 3) + 31ull) >> 5;
+    const uint64_t ov_tail_off = ov_mask_off + ov_words_main * 4ull;
+    const uint64_t cross_max_bytes = (topo.mode == 3u)
+        ? (ov_mask_off + hier_f16_ov_bytes(chunk_elems))
+        : ((topo.mode == 2u)
+            ? (static_cast<uint64_t>(chunk_elems) * 4ull)
+            : ((topo.mode == 1u)
+                ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytes) + 96ull)
+                : (((static_cast<uint64_t>(chunk_elems) / HIX2_CODED_U4_TILE_ELEMS) * HIX2_CODED_U4_TILE_BYTES) + 96ull)));
     const bool fits_half_slot = ((ps->max_bytes & 15ull) == 0ull) &&
         (half_slot_bytes >= shard_max_bytes) &&
         (half_slot_bytes + cross_max_bytes <= ps->max_bytes);
+    const bool mhc_valid = (!FuseMhc) || (hidden != 0u);
 
-    if (host_mb || ps->pace != 0u || !aligned_io || topo.group_size < 2u || topo.n_islands < 2u || !fits_half_slot) {
-        G_CPTR(uint16_t) fb_in = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
-        G_PTR(uint16_t) fb_out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    if (host_mb || ps->pace != 0u || !aligned_io || !mhc_valid || topo.group_size < 2u || topo.n_islands < 2u || !fits_half_slot) {
+        G_CPTR(uint16_t) fb_in = reinterpret_cast<G_CPTR(uint16_t)>(in_va);
+        G_PTR(uint16_t) fb_out = reinterpret_cast<G_PTR(uint16_t)>(out_va);
         const uint32_t fb_gid = static_cast<uint32_t>(blockIdx.x) * kP2pThreads + static_cast<uint32_t>(threadIdx.x);
-        const uint32_t fb_stride = args.n_blocks * kP2pThreads;
+        const uint32_t fb_stride = n_blocks * kP2pThreads;
         const uint64_t max_elems = ps->max_bytes >> 1;
         uint32_t fb_p = 0u;
-        if (p2p_exchange_barrier<uint16_t>(ps, DirectLoad<uint16_t>{fb_in}, n, args.n_blocks, fb_p)) {
-            for (uint32_t i = fb_gid; i < n; i += fb_stride) fb_out[i] = fb_in[i];
+        if (p2p_exchange_barrier<uint16_t>(ps, DirectLoad<uint16_t>{fb_in}, n, n_blocks, fb_p)) {
+            for (uint32_t i = fb_gid; i < n; i += fb_stride) {
+                const uint16_t h = fb_in[i];
+                if (write_out) fb_out[i] = h;
+                if constexpr (FuseMhc) {
+                    if (hidden != 0u) hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, i, hix2_h_bits2f(h));
+                }
+            }
             return;
         }
         G_CPTR(uint16_t) mine = reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
@@ -2059,7 +2208,11 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                         : mine[static_cast<uint64_t>(j) * max_elems + i]);
                 sum += hix2_h_bits2f(val);
             }
-            fb_out[i] = hix2_f2h_bits(sum);
+            const uint16_t out_h = hix2_f2h_bits(sum);
+            if (write_out) fb_out[i] = out_h;
+            if constexpr (FuseMhc) {
+                if (hidden != 0u) hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, i, hix2_h_bits2f(out_h));
+            }
         }
         return;
     }
@@ -2067,9 +2220,8 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
     __shared__ uint32_t s_seq_base;
     __shared__ uint32_t s_abort;
 
-    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
-    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
-    const uint32_t n_blocks = args.n_blocks;
+    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(in_va);
+    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(out_va);
     const uint32_t t = static_cast<uint32_t>(threadIdx.x);
     const uint32_t b = static_cast<uint32_t>(blockIdx.x);
     const uint32_t lane = t & 31u;
@@ -2079,6 +2231,9 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
     const uint32_t n_waves = n_blocks * 8u;
     const uint64_t max_bytes = ps->max_bytes;
     const uint32_t G = topo.group_size;
+    const uint32_t ov_p2 = hier_next_pow2_u32(G);
+    const float ov_scale = static_cast<float>(ov_p2);
+    const float ov_inv_scale = 1.0f / ov_scale;
 
     G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
     G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
@@ -2095,7 +2250,11 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
             __atomic_store_n(seq_p, seq_bail, __ATOMIC_RELEASE);
             hix2_p2p_announce_fast<false>(ps, rank, world, seq_bail);
         }
-        for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
+        for (uint32_t i = gid; i < n; i += gstride) {
+            const uint16_t h = in_p[i];
+            if (write_out) out_p[i] = h;
+            if constexpr (FuseMhc) hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, i, hix2_h_bits2f(h));
+        }
         return;
     }
 
@@ -2126,7 +2285,11 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
     __syncthreads();
 
     if (p2p_barrier_sync_mask(ps, seq_base + 1u, p1, n_blocks, topo.group_peer_mask)) {
-        for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
+        for (uint32_t i = gid; i < n; i += gstride) {
+            const uint16_t h = in_p[i];
+            if (write_out) out_p[i] = h;
+            if constexpr (FuseMhc) hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, i, hix2_h_bits2f(h));
+        }
         return;
     }
 
@@ -2169,8 +2332,10 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 w1 = hix2_pack_h2_bits(a[2], a[3]);
                 w2 = hix2_pack_h2_bits(a[4], a[5]);
                 w3 = hix2_pack_h2_bits(a[6], a[7]);
-                *reinterpret_cast<G_PTR(uint4)>(out_p + my_start + g * HIX2_CODED_U4_TILE_ELEMS + lane * 8u) =
-                    make_uint4(w0, w1, w2, w3);
+                if (write_out) {
+                    *reinterpret_cast<G_PTR(uint4)>(out_p + my_start + g * HIX2_CODED_U4_TILE_ELEMS + lane * 8u) =
+                        make_uint4(w0, w1, w2, w3);
+                }
             }
             const int src_l = static_cast<int>(lane >> 3);
             const uint32_t sw0 = static_cast<uint32_t>(__shfl(static_cast<int>(w0), src_l, HIX2_WAVE_SIZE));
@@ -2193,7 +2358,7 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
         if (my_len > tail_off) {
             for (uint32_t i = tail_off + gid; i < my_len; i += gstride) {
                 const uint16_t part_h = hix2_f2h_bits(reduce_local_elem(i));
-                out_p[my_start + i] = part_h;
+                if (write_out) out_p[my_start + i] = part_h;
                 uint32_t cm = topo.cross_peer_mask;
                 while (cm != 0u) {
                     const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
@@ -2207,15 +2372,12 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
             }
         }
     } else if (topo.mode == 1u) {
-        // Symmetric group-32 int8 with FP32 scale cross-island exchange (36B/32 elems):
-        // 8 groups per Wave32 (4 lanes/group) -> fully coalesced uint4 L1 reads + uint2 P2P writes.
-        // Also writes self_p2 so all islands decode bit-identical values (rank_diff_bytes == 0).
+        // Symmetric group-32 int8 with FP32 scale cross-island exchange (36B/32 elems).
         const uint32_t n_grp = my_len / kHierI8Group;
         const uint32_t tail_off = n_grp * kHierI8Group;
         const uint64_t sc_off = static_cast<uint64_t>(n_grp) * kHierI8Group;
         const uint64_t tail_byte_off = (sc_off + static_cast<uint64_t>(n_grp) * 4ull + 15ull) & ~15ull;
         const uint32_t sub_l = lane & 3u;
-        const uint32_t grp_in_wave = lane >> 2;
         G_CPTR(uint8_t) mine_p1 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
                                   static_cast<uint64_t>(p1) * world * max_bytes;
         G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p + my_start);
@@ -2244,7 +2406,6 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 }
             }
         }
-        (void)grp_in_wave;
         if (my_len > tail_off) {
             G_PTR(uint16_t) self_t = reinterpret_cast<G_PTR(uint16_t)>(self_p2 + tail_byte_off);
             for (uint32_t i = tail_off + gid; i < my_len; i += gstride) {
@@ -2261,6 +2422,103 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 }
             }
         }
+    } else if (topo.mode == 3u) {
+        // Overflow-guarded FP16-wire cross-island exchange (2B/elem + 4B/256-elem __ballot mask):
+        // L1 accumulates in FP32 ascending rank order. When any element in an 8-elem vector exceeds
+        // FP16 max finite (65504) or is non-finite, the owning lane flags its wave __ballot bit and
+        // scales the vector by exact 1/nextPow2(G) (zero mantissa loss on normals; prevents spurious
+        // +/-Inf overflow on G-rank sums; NaN/Inf inputs propagate faithfully). Both self_p2 and
+        // cross peers receive identical packed bytes + ov_mask -> rank_diff_bytes == 0.
+        const uint32_t my_vec = my_len >> 3;
+        G_CPTR(uint8_t) mine_p1 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                                  static_cast<uint64_t>(p1) * world * max_bytes;
+        G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p + my_start);
+        G_PTR(uint8_t) self_p2 = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                                 (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot_bytes;
+        G_PTR(v4u32) self_h4 = reinterpret_cast<G_PTR(v4u32)>(self_p2);
+        G_PTR(uint32_t) self_ov = reinterpret_cast<G_PTR(uint32_t)>(self_p2 + ov_mask_off);
+        for (uint32_t base = b * kP2pThreads; base < my_vec; base += gstride) {
+            const uint32_t vi = base + t;
+            bool local_ov = false;
+            v4u32 packed{ 0u, 0u, 0u, 0u };
+            if (vi < my_vec) {
+                float a[8];
+                hier_reduce_l1_vec8(in4, mine_p1, max_bytes, topo.group_base, topo.local_rank, G, vi, a);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (!isfinite(a[i]) || fabsf(a[i]) > kHierF16MaxFinite) local_ov = true;
+                }
+                if (local_ov) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) a[i] *= ov_inv_scale;
+                }
+                packed = v4u32{
+                    hix2_pack_h2_bits(a[0], a[1]),
+                    hix2_pack_h2_bits(a[2], a[3]),
+                    hix2_pack_h2_bits(a[4], a[5]),
+                    hix2_pack_h2_bits(a[6], a[7]),
+                };
+                self_h4[vi] = packed;
+            }
+            // All 32 lanes in the wave stay converged for __ballot (no tail-wave divergence).
+            const uint32_t ov_mask = static_cast<uint32_t>(__ballot(local_ov));
+            const uint32_t wave_base = base + (t & ~31u);
+            if (vi < my_vec) {
+                uint32_t cm = topo.cross_peer_mask;
+                while (cm != 0u) {
+                    const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
+                    cm &= (cm - 1u);
+                    G_PTR(uint8_t) dst_b = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[cp]) +
+                                           (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot_bytes;
+                    __builtin_nontemporal_store(packed, reinterpret_cast<G_PTR(v4u32)>(dst_b) + vi);
+                }
+            }
+            if (lane == 0u && wave_base < my_vec) {
+                const uint32_t ow = wave_base >> 5;
+                self_ov[ow] = ov_mask;
+                uint32_t cm = topo.cross_peer_mask;
+                while (cm != 0u) {
+                    const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
+                    cm &= (cm - 1u);
+                    G_PTR(uint32_t) dst_ov = reinterpret_cast<G_PTR(uint32_t)>(
+                        reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[cp]) +
+                        (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot_bytes + ov_mask_off);
+                    __builtin_nontemporal_store(ov_mask, dst_ov + ow);
+                }
+            }
+        }
+        const uint32_t tail_start = my_vec << 3;
+        if (my_len > tail_start && b == 0u && t < 32u) {
+            const uint32_t i = tail_start + t;
+            bool local_ov = false;
+            uint16_t part_h = 0u;
+            if (i < my_len) {
+                float v = reduce_local_elem(i);
+                if (!isfinite(v) || fabsf(v) > kHierF16MaxFinite) {
+                    local_ov = true;
+                    v *= ov_inv_scale;
+                }
+                part_h = hix2_f2h_bits(v);
+                reinterpret_cast<G_PTR(uint16_t)>(self_p2)[i] = part_h;
+            }
+            const uint32_t tail_mask = static_cast<uint32_t>(__ballot(local_ov));
+            uint32_t cm = topo.cross_peer_mask;
+            while (cm != 0u) {
+                const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
+                cm &= (cm - 1u);
+                G_PTR(uint8_t) dst_b = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[cp]) +
+                                       (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot_bytes;
+                if (i < my_len) {
+                    __builtin_nontemporal_store(part_h, reinterpret_cast<G_PTR(uint16_t)>(dst_b) + i);
+                }
+                if (lane == 0u) {
+                    __builtin_nontemporal_store(tail_mask, reinterpret_cast<G_PTR(uint32_t)>(dst_b + ov_tail_off));
+                }
+            }
+            if (lane == 0u) {
+                *reinterpret_cast<G_PTR(uint32_t)>(self_p2 + ov_tail_off) = tail_mask;
+            }
+        }
     } else {
         // Exact FP32 cross-island exchange: accumulate local island in ascending rank order,
         // carry FP32 subtotals (zero intermediate FP16 rounding), then sum islands ascending.
@@ -2272,25 +2530,15 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
             reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank]) +
             (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot_bytes);
         for (uint32_t vi = gid; vi < my_vec; vi += gstride) {
-            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
-            for (uint32_t lj = 0u; lj < G; ++lj) {
-                const uint4 xj = (lj == topo.local_rank)
-                    ? in4[vi]
-                    : reinterpret_cast<G_CPTR(uint4)>(mine_p1 + static_cast<uint64_t>(topo.group_base + lj) * max_bytes)[vi];
-                float f0, f1;
-                hix2_unpack_h2_word(xj.x, f0, f1); a0 += f0; a1 += f1;
-                hix2_unpack_h2_word(xj.y, f0, f1); a2 += f0; a3 += f1;
-                hix2_unpack_h2_word(xj.z, f0, f1); a4 += f0; a5 += f1;
-                hix2_unpack_h2_word(xj.w, f0, f1); a6 += f0; a7 += f1;
-            }
+            float a[8];
+            hier_reduce_l1_vec8(in4, mine_p1, max_bytes, topo.group_base, topo.local_rank, G, vi, a);
             const v4u32 lo4{
-                __builtin_bit_cast(uint32_t, a0), __builtin_bit_cast(uint32_t, a1),
-                __builtin_bit_cast(uint32_t, a2), __builtin_bit_cast(uint32_t, a3),
+                __builtin_bit_cast(uint32_t, a[0]), __builtin_bit_cast(uint32_t, a[1]),
+                __builtin_bit_cast(uint32_t, a[2]), __builtin_bit_cast(uint32_t, a[3]),
             };
             const v4u32 hi4{
-                __builtin_bit_cast(uint32_t, a4), __builtin_bit_cast(uint32_t, a5),
-                __builtin_bit_cast(uint32_t, a6), __builtin_bit_cast(uint32_t, a7),
+                __builtin_bit_cast(uint32_t, a[4]), __builtin_bit_cast(uint32_t, a[5]),
+                __builtin_bit_cast(uint32_t, a[6]), __builtin_bit_cast(uint32_t, a[7]),
             };
             self_p2_f4[static_cast<uint64_t>(vi) * 2ull + 0ull] = lo4;
             self_p2_f4[static_cast<uint64_t>(vi) * 2ull + 1ull] = hi4;
@@ -2330,7 +2578,10 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
     // Fused Level-2 cross-island reduce + Level-3 intra-switch broadcast (p3=p1, off=half_slot_bytes).
     const uint32_t p3 = p1;
     auto broadcast_final_elem = [&](uint32_t i, uint16_t fv) __attribute__((always_inline)) {
-        out_p[my_start + i] = fv;
+        if (write_out) out_p[my_start + i] = fv;
+        if constexpr (FuseMhc) {
+            hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, my_start + i, hix2_h_bits2f(fv));
+        }
         for (uint32_t k = 1u; k < G; ++k) {
             const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
             const uint32_t peer = topo.group_base + local_j;
@@ -2351,7 +2602,7 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
             float acc = 0.0f;
             for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
                 if (isl == topo.group_id) {
-                    acc += hix2_h_bits2f(out_p[my_start + i]);
+                    acc += write_out ? hix2_h_bits2f(out_p[my_start + i]) : hix2_h_bits2f(hix2_f2h_bits(reduce_local_elem(i)));
                 } else {
                     const uint32_t cp = isl * G + topo.local_rank;
                     G_CPTR(uint32_t) src_w = reinterpret_cast<G_CPTR(uint32_t)>(mine_p2 + static_cast<uint64_t>(cp) * max_bytes);
@@ -2361,7 +2612,12 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 }
             }
             const uint16_t fv = hix2_f2h_bits(acc);
-            kir_store_wave32_u16_vec4(out_p + my_start + g * HIX2_CODED_U4_TILE_ELEMS, fv, lane);
+            if (write_out) {
+                kir_store_wave32_u16_vec4(out_p + my_start + g * HIX2_CODED_U4_TILE_ELEMS, fv, lane);
+            }
+            if constexpr (FuseMhc) {
+                hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, my_start + i, hix2_h_bits2f(fv));
+            }
             for (uint32_t k = 1u; k < G; ++k) {
                 const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
                 const uint32_t peer = topo.group_base + local_j;
@@ -2376,7 +2632,7 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 float acc = 0.0f;
                 for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
                     if (isl == topo.group_id) {
-                        acc += hix2_h_bits2f(out_p[my_start + i]);
+                        acc += write_out ? hix2_h_bits2f(out_p[my_start + i]) : hix2_h_bits2f(hix2_f2h_bits(reduce_local_elem(i)));
                     } else {
                         const uint32_t cp = isl * G + topo.local_rank;
                         G_CPTR(uint32_t) src_w = reinterpret_cast<G_CPTR(uint32_t)>(mine_p2 + static_cast<uint64_t>(cp) * max_bytes);
@@ -2414,7 +2670,15 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 hix2_pack_h2_bits(acc[4], acc[5]),
                 hix2_pack_h2_bits(acc[6], acc[7]),
             };
-            out4[vi] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+            if (write_out) out4[vi] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+            if constexpr (FuseMhc) {
+                float dv[8];
+                hix2_unpack_h2_word(rv[0], dv[0], dv[1]);
+                hix2_unpack_h2_word(rv[1], dv[2], dv[3]);
+                hix2_unpack_h2_word(rv[2], dv[4], dv[5]);
+                hix2_unpack_h2_word(rv[3], dv[6], dv[7]);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv);
+            }
             for (uint32_t k = 1u; k < G; ++k) {
                 const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
                 const uint32_t peer = topo.group_base + local_j;
@@ -2434,6 +2698,64 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 }
                 broadcast_final_elem(i, hix2_f2h_bits(acc));
             }
+        }
+    } else if (topo.mode == 3u) {
+        G_CPTR(uint8_t) mine_p2 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                                  static_cast<uint64_t>(p2) * world * max_bytes + half_slot_bytes;
+        const uint32_t my_vec = my_len >> 3;
+        G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(out_p + my_start);
+        for (uint32_t vi = gid; vi < my_vec; vi += gstride) {
+            float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+            const uint32_t ow = vi >> 5;
+            const uint32_t obit = 1u << (vi & 31u);
+            for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
+                const uint32_t src_r = isl * G + topo.local_rank;
+                G_CPTR(uint8_t) src_b = mine_p2 + static_cast<uint64_t>(src_r) * max_bytes;
+                const uint4 xj = reinterpret_cast<G_CPTR(uint4)>(src_b)[vi];
+                const uint32_t ov_word = reinterpret_cast<G_CPTR(uint32_t)>(src_b + ov_mask_off)[ow];
+                const float sc = ((ov_word & obit) != 0u) ? ov_scale : 1.0f;
+                float f0, f1;
+                hix2_unpack_h2_word(xj.x, f0, f1); a[0] += f0 * sc; a[1] += f1 * sc;
+                hix2_unpack_h2_word(xj.y, f0, f1); a[2] += f0 * sc; a[3] += f1 * sc;
+                hix2_unpack_h2_word(xj.z, f0, f1); a[4] += f0 * sc; a[5] += f1 * sc;
+                hix2_unpack_h2_word(xj.w, f0, f1); a[6] += f0 * sc; a[7] += f1 * sc;
+            }
+            const v4u32 rv{
+                hix2_pack_h2_bits(a[0], a[1]),
+                hix2_pack_h2_bits(a[2], a[3]),
+                hix2_pack_h2_bits(a[4], a[5]),
+                hix2_pack_h2_bits(a[6], a[7]),
+            };
+            if (write_out) out4[vi] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+            if constexpr (FuseMhc) {
+                float dv[8];
+                hix2_unpack_h2_word(rv[0], dv[0], dv[1]);
+                hix2_unpack_h2_word(rv[1], dv[2], dv[3]);
+                hix2_unpack_h2_word(rv[2], dv[4], dv[5]);
+                hix2_unpack_h2_word(rv[3], dv[6], dv[7]);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv);
+            }
+            for (uint32_t k = 1u; k < G; ++k) {
+                const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
+                const uint32_t peer = topo.group_base + local_j;
+                G_PTR(v4u32) dst4 = reinterpret_cast<G_PTR(v4u32)>(
+                    reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
+                    (static_cast<uint64_t>(p3) * world + rank) * max_bytes + half_slot_bytes);
+                __builtin_nontemporal_store(rv, dst4 + vi);
+            }
+        }
+        const uint32_t tail_start = my_vec << 3;
+        for (uint32_t i = tail_start + gid; i < my_len; i += gstride) {
+            float acc = 0.0f;
+            const uint32_t obit = 1u << (i - tail_start);
+            for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
+                const uint32_t src_r = isl * G + topo.local_rank;
+                G_CPTR(uint8_t) src_b = mine_p2 + static_cast<uint64_t>(src_r) * max_bytes;
+                const uint32_t ov_word = *reinterpret_cast<G_CPTR(uint32_t)>(src_b + ov_tail_off);
+                const float sc = ((ov_word & obit) != 0u) ? ov_scale : 1.0f;
+                acc += hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(src_b)[i]) * sc;
+            }
+            broadcast_final_elem(i, hix2_f2h_bits(acc));
         }
     } else {
         G_CPTR(uint8_t) mine_p2 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
@@ -2457,7 +2779,15 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
                 hix2_pack_h2_bits(a4, a5),
                 hix2_pack_h2_bits(a6, a7),
             };
-            out4[vi] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+            if (write_out) out4[vi] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+            if constexpr (FuseMhc) {
+                float dv[8];
+                hix2_unpack_h2_word(rv[0], dv[0], dv[1]);
+                hix2_unpack_h2_word(rv[1], dv[2], dv[3]);
+                hix2_unpack_h2_word(rv[2], dv[4], dv[5]);
+                hix2_unpack_h2_word(rv[3], dv[6], dv[7]);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, my_start + vi * 8u, dv);
+            }
             for (uint32_t k = 1u; k < G; ++k) {
                 const uint32_t local_j = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
                 const uint32_t peer = topo.group_base + local_j;
@@ -2484,7 +2814,7 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
         return;
     }
 
-    // Level 3: Local intra-switch All-Gather of peers' final reduced shards.
+    // Level 3: Local intra-switch All-Gather of peers' final reduced shards (+ fused mHC combine).
     G_CPTR(uint8_t) mine_p3 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
                               static_cast<uint64_t>(p3) * world * max_bytes + half_slot_bytes;
     for (uint32_t k = 1u; k < G; ++k) {
@@ -2498,12 +2828,37 @@ void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
         G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(src_b);
         G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(out_p + j_start);
         for (uint32_t vi = gid; vi < j_vec; vi += gstride) {
-            dst4[vi] = src4[vi];
+            const uint4 rv = src4[vi];
+            if (write_out) dst4[vi] = rv;
+            if constexpr (FuseMhc) {
+                float dv[8];
+                hix2_unpack_h2_word(rv.x, dv[0], dv[1]);
+                hix2_unpack_h2_word(rv.y, dv[2], dv[3]);
+                hix2_unpack_h2_word(rv.z, dv[4], dv[5]);
+                hix2_unpack_h2_word(rv.w, dv[6], dv[7]);
+                hier_mhc_combine_vec8(res_va, gates_va, hidden, res_is_f32, j_start + vi * 8u, dv);
+            }
         }
         for (uint32_t i = (j_vec << 3) + gid; i < j_len; i += gstride) {
-            out_p[j_start + i] = reinterpret_cast<G_CPTR(uint16_t)>(src_b)[i];
+            const uint16_t h = reinterpret_cast<G_CPTR(uint16_t)>(src_b)[i];
+            if (write_out) out_p[j_start + i] = h;
+            if constexpr (FuseMhc) {
+                hier_mhc_combine_elem(res_va, gates_va, hidden, res_is_f32, j_start + i, hix2_h_bits2f(h));
+            }
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_hier_4x2_allreduce_f16(Hix2P2pAllReduceArgs args) {
+    p2p_hier_4x2_impl<false>(args.p2p_state_va, args.in_va, args.out_va, args.n_elems, args.n_blocks, args.pad, 0ull, 0ull, 0u, 0u);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_hier_4x2_allreduce_mhc_combine_f16(Hix2P2pAllReduceMhcArgs args) {
+    p2p_hier_4x2_impl<true>(
+        args.p2p_state_va, args.in_va, args.out_va, args.n_elems, args.n_blocks, args.pad,
+        args.res_va, args.gates_va, args.hidden, args.res_is_f32);
 }
 
 #include "p2p_allreduce_emit.hip"
