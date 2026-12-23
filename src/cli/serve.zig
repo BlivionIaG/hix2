@@ -1866,7 +1866,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const default_chunk: u32 = if (c.active_model_cfg.quant_format.isMxfp())
         4096
     else if (gpu0.gfx_target == hal.METAL_GFX_TARGET and gpu0.vram_bytes >= 128 * 1024 * 1024 * 1024)
-        2048
+        4096
     else
         512;
     const dsv41_chunk: u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else default_chunk;

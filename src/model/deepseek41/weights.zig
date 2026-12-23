@@ -155,6 +155,7 @@ pub const LayerWeights = struct {
     w2_descs_va: u64,
     moe_has_blk_scales: bool = false,
     moe_has_cb3: bool = false,
+    shared_w13_has_cb3: bool = false,
     moe_is_mxfp: bool = false,
     moe_is_mxfp4: bool = true,
     moe_resident: bool = true,
@@ -1326,6 +1327,8 @@ pub fn loadFromDirWithOptions(
             const sh_w13_descs = [2]abi.Hix2Hi2V6Desc{ sh_w1.hi2_v6.desc, sh_w3.hi2_v6.desc };
             break :blk_sh (try l_arena.allocUpload(device, std.mem.sliceAsBytes(&sh_w13_descs), 256)).va;
         } else 0;
+        const shared_w13_has_cb3 = (!is_mxfp_ckpt) and
+            (((sh_w1.hi2_v6.desc.flags | sh_w3.hi2_v6.desc.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0);
         const sh_w2 = try loadMatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{l}), &mc, true);
 
         var w1_descs_va: u64 = 0;
@@ -1490,6 +1493,7 @@ pub fn loadFromDirWithOptions(
             .w2_descs_va = w2_descs_va,
             .moe_has_blk_scales = layer_moe_has_blk_scales,
             .moe_has_cb3 = layer_moe_has_cb3,
+            .shared_w13_has_cb3 = shared_w13_has_cb3,
             .moe_is_mxfp = is_mxfp_ckpt,
             .moe_is_mxfp4 = moe_is_mxfp4,
             .moe_resident = is_moe_resident,

@@ -820,8 +820,9 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 });
                 return;
             }
-            const k_m1 = if (use_dsv41_fast) self.k.v6_gemv_a8_dsv41_sk16 else self.k.v6_gemv_a8_sk16;
-            try self.sub(k_m1, .{ (r + 15) / 16, m_tokens, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+            const k_m1 = if (use_dsv41_fast) self.k.v6_gemv_a8_dsv41_c32_h4 else self.k.v6_gemv_a8_sk16;
+            const blk_m1: [3]u32 = if (use_dsv41_fast) .{ 256, 1, 1 } else .{ 512, 1, 1 };
+            try self.sub(k_m1, .{ (r + 15) / 16, m_tokens, 1 }, blk_m1, abi.Hix2V5GemvA8Args{
                 .x_i8_va = x_i8_va,
                 .x_sc_va = x_sc_va,
                 .desc_va = mat.desc_va,
@@ -1692,7 +1693,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                     .use_slc = 0,
                 };
                 if (m_tokens == 1) {
-                    try self.sub(self.k.v6_gemv_a8_dsv41_sk16, .{ (o_rank + 15) / 16, o_groups, 1 }, .{ 512, 1, 1 }, wo_args);
+                    try self.sub(self.k.v6_gemv_a8_dsv41_c32_h4, .{ (o_rank + 15) / 16, o_groups, 1 }, .{ 256, 1, 1 }, wo_args);
                 } else if (m_tokens <= 8) {
                     try self.sub(self.k.v6_wo_a_dsv41_sk16_m8, .{ (o_rank + 15) / 16, o_groups, 1 }, .{ 512, 1, 1 }, wo_args);
                 } else {
@@ -1812,7 +1813,9 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             const sh_inter: u32 = sharedInterDim(mc);
             // Shared expert (m_tokens == 1 HI2 v6 batches w1+w3 in 1 launch into contiguous [2, sh_inter])
             if (m_tokens == 1 and lay.shared_w13_descs_va != 0) {
-                try self.sub(self.k.v6_gemv_a8_sk16, .{ (sh_inter + 15) / 16, 2, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+                const sh_k = if (!lay.shared_w13_has_cb3) self.k.v6_gemv_a8_dsv41_c32_h4 else self.k.v6_gemv_a8_sk16;
+                const sh_blk: [3]u32 = if (!lay.shared_w13_has_cb3) .{ 256, 1, 1 } else .{ 512, 1, 1 };
+                try self.sub(sh_k, .{ (sh_inter + 15) / 16, 2, 1 }, sh_blk, abi.Hix2V5GemvA8Args{
                     .x_i8_va = self.x_i8_va,
                     .x_sc_va = self.x_sc_va,
                     .desc_va = lay.shared_w13_descs_va,
@@ -2064,11 +2067,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         .n_experts = ne,
                     });
                     const moe_k13 = if (use_moe_nax)
-                        (if (m_tokens >= 2048) self.k.v6_moe_nax_bucketed_bm64 else self.k.v6_moe_nax_bucketed)
+                        (if (m_tokens >= 3072) self.k.v6_moe_nax_bucketed_bm64 else self.k.v6_moe_nax_bucketed)
                     else
-                        (if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_bucketed_sk16 else self.k.v6_gemv_a8_bucketed);
+                        (if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_bucketed_lds_u4 else self.k.v6_gemv_a8_bucketed);
                     const grid_x13: u32 = if (use_moe_nax) (inter + 63) / 64 else (inter + 15) / 16;
-                    const blk13: [3]u32 = if (!use_moe_nax and use_dsv41_moe) .{ 512, 1, 1 } else .{ 256, 1, 1 };
+                    const blk13: [3]u32 = if (use_moe_nax or use_dsv41_moe) .{ 128, 1, 1 } else .{ 256, 1, 1 };
                     try self.sub(moe_k13, .{ grid_x13, max_act_u, 1 }, blk13, abi.Hix2V6BucketGemvArgs{
                         .x_i8_va = self.x_i8_va,
                         .x_sc_va = self.x_sc_va,
@@ -2100,8 +2103,9 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         ._pad0 = 0,
                     });
                 } else {
-                    const moe_k13_m1 = if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_sk16 else self.k.v6_gemv_a8_sk16;
-                    try self.sub(moe_k13_m1, .{ (inter + 15) / 16, pairs, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+                    const moe_k13_m1 = if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_c32_h4 else self.k.v6_gemv_a8_sk16;
+                    const blk13_m1: [3]u32 = if (use_dsv41_moe) .{ 256, 1, 1 } else .{ 512, 1, 1 };
+                    try self.sub(moe_k13_m1, .{ (inter + 15) / 16, pairs, 1 }, blk13_m1, abi.Hix2V5GemvA8Args{
                         .x_i8_va = self.x_i8_va,
                         .x_sc_va = self.x_sc_va,
                         .desc_va = lay.w1_descs_va,
@@ -2143,11 +2147,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 if (m_tokens > 1) {
                     const max_act_u = @min(pairs, ne);
                     const moe_k2 = if (use_moe_nax)
-                        (if (m_tokens >= 2048) self.k.v6_moe_nax_bucketed_bm64 else self.k.v6_moe_nax_bucketed)
+                        (if (m_tokens >= 3072) self.k.v6_moe_nax_bucketed_bm64 else self.k.v6_moe_nax_bucketed)
                     else
-                        (if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_bucketed_sk16 else self.k.v6_gemv_a8_bucketed);
+                        (if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_bucketed_lds_u4 else self.k.v6_gemv_a8_bucketed);
                     const grid_x2: u32 = if (use_moe_nax) (h + 63) / 64 else (h + 15) / 16;
-                    const blk2: [3]u32 = if (!use_moe_nax and use_dsv41_moe) .{ 512, 1, 1 } else .{ 256, 1, 1 };
+                    const blk2: [3]u32 = if (use_moe_nax or use_dsv41_moe) .{ 128, 1, 1 } else .{ 256, 1, 1 };
                     try self.sub(moe_k2, .{ grid_x2, max_act_u, 1 }, blk2, abi.Hix2V6BucketGemvArgs{
                         .x_i8_va = self.x_i8_va,
                         .x_sc_va = self.x_sc_va,
@@ -2164,8 +2168,9 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         ._pad0 = 0,
                     });
                 } else {
-                    const moe_k2_m1 = if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_sk16 else self.k.v6_gemv_a8_sk16;
-                    try self.sub(moe_k2_m1, .{ (h + 15) / 16, pairs, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+                    const moe_k2_m1 = if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_c32_h4 else self.k.v6_gemv_a8_sk16;
+                    const blk2_m1: [3]u32 = if (use_dsv41_moe) .{ 256, 1, 1 } else .{ 512, 1, 1 };
+                    try self.sub(moe_k2_m1, .{ (h + 15) / 16, pairs, 1 }, blk2_m1, abi.Hix2V5GemvA8Args{
                         .x_i8_va = self.x_i8_va,
                         .x_sc_va = self.x_sc_va,
                         .desc_va = lay.w2_descs_va,
