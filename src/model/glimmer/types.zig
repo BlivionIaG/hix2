@@ -622,17 +622,20 @@ pub fn estimateScratchVramBytes(mc: *const model_config.ModelConfig, max_chunk: 
     const Q: u64 = @as(u64, mc.num_attention_heads) * mc.head_dim;
     const KV: u64 = @as(u64, mc.num_key_value_heads) * mc.head_dim;
     const max_k: u64 = @max(H, @max(I, Q));
-    const n_groups: u64 = max_k / abi.HIX2_FQ4_GROUP_SIZE;
+    const n_groups: u64 = @max(@as(u64, 1), max_k / abi.HIX2_FQ4_GROUP_SIZE);
 
     var b: u64 = 0;
-    b += 2 * m * H * 2; // h_resid, h_norm
-    b += 3 * m * Q * 2; // q_raw/prepped, attn_gate, attn_out
-    b += 2 * m * KV * 2; // k_raw, v_raw
+    b += m * 4; // tok_ids
+    b += 3 * m * H * 2; // h_resid, h_norm, ffn_out
+    b += 4 * m * Q * 2; // q_buf, q_prep, attn_gate, attn_out
+    b += 2 * m * KV * 2; // k_buf, v_buf
     b += 3 * m * I * 2; // mlp_gate, mlp_up, mlp_hid
-    b += m * max_k + m * 4 + m * n_groups * 4; // quant a8 buffers (i8, scale, gsum/i32sum)
+    b += m * max_k + 2 * m * n_groups * 4; // quant a8 buffers (act_i8, act_sc, act_sum)
     b += max_attn_splits * @as(u64, mc.num_attention_heads) * 16 * (mc.head_dim + 2) * 4; // attn_partial
+    b += @as(u64, mc.num_hidden_layers) * max_batch_slots * 8 + max_batch_slots * 4; // batch_bt, batch_pos
     b += 16 * mc.vocab_size * 4; // logits (max batch decode / verify chunk = 16)
-    b += 32 * 1024 * 1024; // align + dense_partial (16 MiB) + workspace headroom
+    b += 16 * 64 * 4 * 2 + 16 * 4 * 3; // argmax partials + out_tok
+    b += 32 * 1024 * 1024; // dense_partial (16 MiB) + alignment/workspace headroom
     return b;
 }
 
@@ -700,4 +703,53 @@ test "glpHookTable exposes Muse-Glimmer single-residual non-fused hook policy" {
     try std.testing.expect((tbl.supported_hooks_mask & glp.HookPoint.residual_stream_post_layer.bit()) != 0);
     try std.testing.expect((tbl.supported_hooks_mask & glp.HookPoint.attn_out_pre_residual.bit()) != 0);
     try std.testing.expect((tbl.supported_hooks_mask & glp.HookPoint.ffn_out_pre_residual.bit()) != 0);
+}
+
+test "estimateScratchVramBytes covers all aligned Scratch.alloc allocations through chunk=1024" {
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    for ([_]u32{ 512, 1024 }) |chunk| {
+        const m: u64 = @max(@as(u64, 16), chunk);
+        const H: u64 = mc.hidden_size;
+        const I: u64 = mc.intermediate_size;
+        const Q: u64 = @as(u64, mc.num_attention_heads) * mc.head_dim;
+        const KV: u64 = @as(u64, mc.num_key_value_heads) * mc.head_dim;
+        const V: u64 = mc.vocab_size;
+        const max_k: u64 = @max(H, @max(I, Q));
+        const sc_elems: u64 = @max(@as(u64, 1), max_k / 32);
+
+        const sizes = [_]u64{
+            m * 4,
+            m * H * 2,
+            m * H * 2,
+            m * Q * 2,
+            m * Q * 2,
+            m * Q * 2,
+            m * Q * 2,
+            m * KV * 2,
+            m * KV * 2,
+            m * I * 2,
+            m * I * 2,
+            m * I * 2,
+            m * H * 2,
+            m * max_k,
+            m * sc_elems * 4,
+            m * sc_elems * 4,
+            16 * 1024 * 1024,
+            16 * mc.num_attention_heads * max_attn_splits * (mc.head_dim + 2) * 4,
+            @as(u64, mc.num_hidden_layers) * max_batch_slots * 8,
+            max_batch_slots * 4,
+            16 * V * 4,
+            16 * 64 * 4,
+            16 * 64 * 4,
+            16 * 4,
+            16 * 4,
+            16 * 4,
+        };
+        var exact_aligned: u64 = 0;
+        for (sizes) |sz| {
+            exact_aligned = std.mem.alignForward(u64, exact_aligned, 256) + sz;
+        }
+        const est = estimateScratchVramBytes(&mc, chunk);
+        try std.testing.expect(est >= exact_aligned);
+    }
 }
