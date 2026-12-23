@@ -660,6 +660,7 @@ pub const Mistral5Engine = struct {
 
     pub fn attachVcn(self: *Mistral5Engine, drm_render_minor: u32) !void {
         if (self.vcn_ctx != null) return;
+        if (!self.cfg.has_vcn_jpeg) return error.VcnJpegUnavailable;
         var ctx = try vcn.VcnContext.openForRenderMinor(self.allocator, drm_render_minor);
         if (!ctx.hasHardwareJpeg()) {
             ctx.deinit();
@@ -3075,8 +3076,9 @@ test "Mistral5 Vision ON 262K fits 7624 MiB per rank when has_vcn_jpeg is false"
     try vision_mod.validateStageDims(16_000, 4_000);
     try vision_mod.validateStageDims(4_096, 16_384);
     try std.testing.expect(raw_16k_4k + tmp_16k_4k <= cpu_staging_budget);
-    try std.testing.expectError(error.ImageDimensionsTooLarge, vision_mod.validateStageDims(16_384, 16_384));
-    try std.testing.expectError(error.ImageDimensionsTooLarge, vision_mod.validateStageDims(16_385, 1));
+    try std.testing.expectError(error.InvalidImageDimensions, vision_mod.validateStageDims(0, 100));
+    try std.testing.expectError(error.ImageTooLarge, vision_mod.validateStageDims(16_384, 16_384));
+    try std.testing.expectError(error.ImageTooLarge, vision_mod.validateStageDims(16_385, 1));
 }
 
 test "Mistral5 engine and runner semantic closure" {

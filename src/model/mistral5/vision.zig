@@ -23,10 +23,11 @@ pub const MAX_STAGE_DIM: u32 = 16_384;
 pub const MAX_STAGE_PIXELS: u64 = 64 * 1024 * 1024;
 
 pub fn validateStageDims(width: u32, height: u32) !void {
-    if (width == 0 or height == 0 or width > MAX_STAGE_DIM or height > MAX_STAGE_DIM or
+    if (width == 0 or height == 0) return error.InvalidImageDimensions;
+    if (width > MAX_STAGE_DIM or height > MAX_STAGE_DIM or
         @as(u64, width) * @as(u64, height) > MAX_STAGE_PIXELS)
     {
-        return error.ImageDimensionsTooLarge;
+        return error.ImageTooLarge;
     }
 }
 
