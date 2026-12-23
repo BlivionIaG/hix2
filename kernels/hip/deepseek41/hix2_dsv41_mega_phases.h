@@ -465,6 +465,35 @@ __device__ __forceinline__ void phase_engram_gate_add(
     }
 }
 
+__device__ __forceinline__ void phase_dspark_tap_capture(
+    G_CPTR(Hix2Ds41MegaState) st,
+    G_CPTR(Hix2Ds41MegaLayerDesc) lay,
+    uint32_t m_tokens,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    if (st->dspark_taps_va == 0ull || st->tp_rank != 0u ||
+        (lay->flags & HIX2_DS41_LAY_DSPARK_TAP) == 0u || st->dspark_n_taps == 0u) return;
+    const uint32_t h = st->hidden_size;
+    const uint32_t hc = st->hc_count;
+    const float f_hc = static_cast<float>(hc);
+    const uint32_t n_taps = st->dspark_n_taps;
+    const uint32_t tap_idx = lay->pad0;
+    G_CPTR(float) res_base = reinterpret_cast<G_CPTR(float)>(st->res_va);
+    G_PTR(float) out_base = reinterpret_cast<G_PTR(float)>(st->dspark_taps_va);
+    for (uint32_t m = cta; m < m_tokens; m += mega_ctas) {
+        G_CPTR(float) rm = res_base + static_cast<uint64_t>(m) * hc * h;
+        G_PTR(float) om = out_base + (static_cast<uint64_t>(m) * n_taps + tap_idx) * h;
+        for (uint32_t d = tid; d < h; d += kThreads) {
+            float sum = 0.0f;
+            for (uint32_t c = 0u; c < hc; ++c) {
+                sum += rm[static_cast<uint64_t>(c) * h + d];
+            }
+            om[d] = sum / f_hc;
+        }
+    }
+}
+
 __device__ __forceinline__ void phase_mhc_proj_part(
     G_CPTR(Hix2Ds41MegaState) st,
     uint64_t fn_va,

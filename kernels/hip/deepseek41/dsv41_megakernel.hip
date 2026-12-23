@@ -211,6 +211,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             }
             case kPhAttnMhcPart: {
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
+                phase_dspark_tap_capture(st, lay, m_tokens, cta, mega_ctas, tid);
                 phase_mhc_proj_part(st, lay->hc_attn_fn_va, m_tokens, cta, mega_ctas, tid, wave, lane, smem.mhc.red);
                 grid_sync(true, false);
                 if (tid == 0u) lp.phase = kPhAttnMhcNorm;
@@ -727,4 +728,22 @@ HIX2_DS41_MEGA_KERNEL(hix2_dsv41_verify_megakernel_v6_tp_m6, Hix2Ds41MegaLaunchA
 
 HIX2_DS41_MEGA_KERNEL(hix2_dsv41_verify_megakernel_v6_tp_m8, Hix2Ds41MegaLaunchArgs, launch_args) {
     dsv41_megakernel_body<true, 8u, true, false, ds41_mega::kSliceAll>(launch_args.state_va);
+}
+
+HIX2_DS41_MEGA_KERNEL(hix2_dsv41_verify_slice_v6_tp_m6, Hix2Ds41MegaSliceArgs, slice_args) {
+    dsv41_megakernel_body<true, 6u, true, false, ds41_mega::kSliceDynamic>(
+        slice_args.state_va,
+        slice_args.layer_begin,
+        slice_args.layer_end,
+        slice_args.slice_kind,
+        slice_args.flags);
+}
+
+HIX2_DS41_MEGA_KERNEL(hix2_dsv41_verify_slice_v6_tp_m8, Hix2Ds41MegaSliceArgs, slice_args) {
+    dsv41_megakernel_body<true, 8u, true, false, ds41_mega::kSliceDynamic>(
+        slice_args.state_va,
+        slice_args.layer_begin,
+        slice_args.layer_end,
+        slice_args.slice_kind,
+        slice_args.flags);
 }

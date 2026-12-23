@@ -1946,6 +1946,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_dsv41_decode_slice_v6_tp", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m6", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_dsv41_verify_megakernel_v6_tp_m8", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_slice_v6_tp_m6", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dsv41_verify_slice_v6_tp_m8", .max_vgprs = if (is_rdna3) "144" else "128", .max_sgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/deepseek41/dsv41_moe.hip", "dsv41_moe", isa_audit_step, &.{

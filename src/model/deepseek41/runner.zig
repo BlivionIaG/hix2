@@ -49,16 +49,25 @@ pub fn selectMlaSplitK(live_cus: u32, n_heads_loc: u32, m_tokens: u32, selected_
     if (m_tokens == 0 or selected_k < 64 or max_split_k <= 1) return 1;
     const head_ctas = (n_heads_loc + 7) / 8;
     const base_ctas = @max(@as(u32, 1), head_ctas * m_tokens);
-    const target = @max(live_cus, base_ctas);
+    // Measured on gfx1030 (131K rows, cold IC, 16w/simd): K=512 M=1 SK=36 hits 20.4us FP16 / 23.5us i8
+    // (2.19x-2.27x vs old SK=8); M=8 K=512 SK=18 hits 31.9us / 38.8us (1.30x-1.36x vs SK=9).
+    const target = if (m_tokens == 1 and selected_k <= 512)
+        @max(@as(u32, 1), (live_cus + 1) / 2)
+    else if (m_tokens == 1)
+        @max(live_cus, base_ctas)
+    else if (selected_k <= 512)
+        @max(live_cus * 2, base_ctas)
+    else
+        @max(live_cus * 4, base_ctas);
     const raw = (target + base_ctas - 1) / base_ctas;
-    const by_keys = @max(@as(u32, 1), selected_k / 64);
+    const by_keys = @max(@as(u32, 1), selected_k / 14);
     return @max(@as(u32, 1), @min(raw, @min(max_split_k, by_keys)));
 }
 
 pub fn estimateMlaSplitKMax(n_heads_loc: usize, is_metal: bool) usize {
     if (is_metal) return 16;
     const head_ctas = @max(@as(usize, 1), (n_heads_loc + 7) / 8);
-    return @min(@as(usize, 64), @max(@as(usize, 16), (72 + head_ctas - 1) / head_ctas));
+    return @min(@as(usize, 72), @max(@as(usize, 16), (72 + head_ctas - 1) / head_ctas));
 }
 
 pub fn kvMainRowBytes(kv_dim: u32, is_i8: bool) u32 {
@@ -495,6 +504,8 @@ pub const Ds41Kernels = struct {
     mega_slice_tp_k: ?hal.KernelDesc = null,
     mega_verify_m6_tp_k: ?hal.KernelDesc = null,
     mega_verify_m8_tp_k: ?hal.KernelDesc = null,
+    mega_verify_slice_m6_tp_k: ?hal.KernelDesc = null,
+    mega_verify_slice_m8_tp_k: ?hal.KernelDesc = null,
     copy_rows: hal.KernelDesc,
     strided_copy_2d: hal.KernelDesc,
     router: hal.KernelDesc,
@@ -644,6 +655,8 @@ pub const Ds41Kernels = struct {
             out.mega_slice_tp_k = device.getKernel(mega_mod, "hix2_dsv41_decode_slice_v6_tp") catch null;
             out.mega_verify_m6_tp_k = device.getKernel(mega_mod, "hix2_dsv41_verify_megakernel_v6_tp_m6") catch null;
             out.mega_verify_m8_tp_k = device.getKernel(mega_mod, "hix2_dsv41_verify_megakernel_v6_tp_m8") catch null;
+            out.mega_verify_slice_m6_tp_k = device.getKernel(mega_mod, "hix2_dsv41_verify_slice_v6_tp_m6") catch null;
+            out.mega_verify_slice_m8_tp_k = device.getKernel(mega_mod, "hix2_dsv41_verify_slice_v6_tp_m8") catch null;
         } else |_| {}
 
         if (qmode == .hi2_v6) {
@@ -814,6 +827,9 @@ const MegaKvSessionSet = struct {
     init_m1_failed: bool = false,
     init_m6_failed: bool = false,
     init_m8_failed: bool = false,
+    ext_engram_m1: bool = false,
+    ext_engram_m6: bool = false,
+    ext_engram_m8: bool = false,
     n_ranks: usize = 0,
     m1: [abi.HIX2_TP_MAX_WORLD]?megakernel.Ds41MegakernelSession = @splat(null),
     m6: [abi.HIX2_TP_MAX_WORLD]?megakernel.Ds41VerifyMegakernelSession = @splat(null),
@@ -4304,7 +4320,7 @@ pub const Runner = struct {
                 if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
                     try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
                     try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                } else if (!self.is_metal and m_tokens >= 32 and rk.k.router_gemm_bf16 != null) {
+                } else if (!self.is_metal and m_tokens >= 128 and rk.k.router_gemm_bf16 != null) {
                     try self.sub(rk, rk.k.router_gemm_bf16.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, rt_args);
                     try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                 } else {
@@ -5153,7 +5169,9 @@ pub const Runner = struct {
         kv: *const KvState,
         m_cap: u32,
         out_layers: []megakernel.Hix2Ds41MegaLayerDesc,
+        out_ext_engram: *bool,
     ) ?megakernel.Hix2Ds41MegaState {
+        out_ext_engram.* = false;
         if (self.is_metal or kv.kv_ring_active or kv.main_kv_is_i8) return null;
         if (rk.w.quant_mode != .hi2_v6 or rk.w.has_offloaded_moe or rk.w.expert_pager != null) return null;
         if (kv.n_owners > megakernel.MEGA_MAX_COMPRESS_LEVELS) return null;
@@ -5232,6 +5250,8 @@ pub const Runner = struct {
         st.engram_emb_va = rk.engram_emb_va;
         st.engram_kv_va = rk.engram_kv_va;
         st.score_stride = @intCast(maxCompressedLen(mc, self.rcfg.max_seq_len));
+        st.dspark_taps_va = if (rk.rank == 0) self.dspark_taps_va else 0;
+        st.dspark_n_taps = if (rk.w.mtp) |*mw| mw.n_taps else 0;
 
         for (rk.w.layers, 0..) |*lay, li| {
             var d = megakernel.Hix2Ds41MegaLayerDesc{
@@ -5307,26 +5327,150 @@ pub const Runner = struct {
                 },
                 .mxfp => return null,
             }
+            if (ds41_cfg.dsparkTargetSlotForLayer(mc, @intCast(li))) |tap_idx| {
+                if (st.dspark_taps_va != 0 and st.dspark_n_taps > 0) {
+                    d.flags |= megakernel.LAY_DSPARK_TAP;
+                    d.pad0 = @intCast(tap_idx);
+                }
+            }
             if (!self.rcfg.allow_no_engram) {
                 if (lay.engram) |*el| {
-                    if (el.wkv_sharded) return null;
-                    const er = if (rk.w.engram) |*e| e else return null;
-                    d.flags |= megakernel.LAY_HAS_ENGRAM;
-                    d.engram_slot = @intCast(el.slot);
-                    d.engram_n_hash_cols = @intCast(er.layout.layers[el.slot].n_hash_cols);
-                    d.engram_head_dim = el.embed_head_dim;
-                    d.engram_wkv_q_va = el.wkv.q_va;
-                    d.engram_wkv_sc_va = el.wkv.sc_va;
-                    d.engram_qk_weight_va = el.qk_weight_va;
-                    d.engram_raw_q_va[0] = rk.engram_raw_q_s[0][el.slot].va;
-                    d.engram_raw_q_va[1] = rk.engram_raw_q_s[1][el.slot].va;
-                    d.engram_raw_sc_va[0] = rk.engram_raw_sc_s[0][el.slot].va;
-                    d.engram_raw_sc_va[1] = rk.engram_raw_sc_s[1][el.slot].va;
+                    if (el.wkv_sharded) {
+                        // Run TP-sharded Engram + allGatherRowsF16Async on host between megakernel slices.
+                        out_ext_engram.* = true;
+                    } else {
+                        const er = if (rk.w.engram) |*e| e else return null;
+                        d.flags |= megakernel.LAY_HAS_ENGRAM;
+                        d.engram_slot = @intCast(el.slot);
+                        d.engram_n_hash_cols = @intCast(er.layout.layers[el.slot].n_hash_cols);
+                        d.engram_head_dim = el.embed_head_dim;
+                        d.engram_wkv_q_va = el.wkv.q_va;
+                        d.engram_wkv_sc_va = el.wkv.sc_va;
+                        d.engram_qk_weight_va = el.qk_weight_va;
+                        d.engram_raw_q_va[0] = rk.engram_raw_q_s[0][el.slot].va;
+                        d.engram_raw_q_va[1] = rk.engram_raw_q_s[1][el.slot].va;
+                        d.engram_raw_sc_va[0] = rk.engram_raw_sc_s[0][el.slot].va;
+                        d.engram_raw_sc_va[1] = rk.engram_raw_sc_s[1][el.slot].va;
+                    }
                 }
             }
             out_layers[li] = d;
         }
         return st;
+    }
+
+    fn runExternalEngramLayer(
+        self: *Runner,
+        li: usize,
+        m_tokens: u32,
+        engram_buf_idx: u1,
+    ) !void {
+        const mc = &self.ranks[0].w.mc;
+        const h: u32 = mc.hidden_size;
+        const hc: u32 = @max(mc.hc_count, 4);
+        const eps: f32 = mc.rms_norm_eps;
+        const el0 = self.ranks[0].w.layers[li].engram orelse return;
+        for (self.ranks) |*rk| {
+            const el = rk.w.layers[li].engram.?;
+            const er = &rk.w.engram.?;
+            const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
+            try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
+                .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
+                .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
+                .out_f16_va = rk.engram_emb_va,
+                .token_mask_va = 0,
+                .m_tokens = m_tokens,
+                .n_hash_cols = n_cols,
+                .head_dim = el.embed_head_dim,
+                .pad0 = 0,
+            });
+            const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+            try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+        }
+        if (el0.wkv_sharded and self.ranks.len > 1) {
+            const w = self.ranks.len;
+            var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            for (0..w) |ri| {
+                in_vas[ri] = self.ranks[ri].engram_kv_shard_va;
+                out_vas[ri] = self.ranks[ri].engram_kv_va;
+            }
+            try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]);
+        }
+        for (self.ranks) |*rk| {
+            const el = rk.w.layers[li].engram.?;
+            try self.sub(rk, rk.engram_gate_k.?, .{ m_tokens, hc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramGateArgs{
+                .res_va = rk.res_va,
+                .kv_va = rk.engram_kv_va,
+                .qk_weight_va = el.qk_weight_va,
+                .token_mask_va = 0,
+                .m_tokens = m_tokens,
+                .hc_mult = hc,
+                .hidden = h,
+                .res_is_f32 = 1,
+                .rms_eps = eps,
+                .clamp_value = 1e-6,
+                .inv_sqrt_dim = 1.0 / @sqrt(@as(f32, @floatFromInt(h))),
+                .pad1 = 0,
+            });
+        }
+        try self.syncAll();
+    }
+
+    fn executeMegaExtEngramSlices(
+        self: *Runner,
+        sessions: anytype,
+        tokens: []const u32,
+        start_pos: u32,
+        pkt_flags: u32,
+        engram_buf_idx: u1,
+    ) !megakernel.StepResult {
+        const mc = &self.ranks[0].w.mc;
+        const nl: u32 = mc.num_hidden_layers;
+        const e0: u32 = if (mc.engram_layer_ids_len >= 1) mc.engram_layer_ids[0] else nl;
+        const e1: u32 = if (mc.engram_layer_ids_len >= 2) mc.engram_layer_ids[1] else nl;
+        var segs = megakernel.planEngramSegments(nl, e0, e1, false, false);
+        // External host Engram layers clear LAY_HAS_ENGRAM, so drop WAIT_ENGRAM.
+        for (&segs) |*seg| seg.flags &= ~megakernel.SLICE_FLAG_WAIT_ENGRAM;
+
+        var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        const m_tokens: u32 = @intCast(tokens.len);
+
+        // Segment 0: embed + [0, e0)
+        for (self.ranks, 0..) |*rk, ri| {
+            seqs[ri] = try sessions[ri].?.submitSingleSlice(rk.q, rk.sig_ptr, segs[0], tokens, start_pos, pkt_flags);
+        }
+        for (self.ranks) |*rk| {
+            try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS) * 1_000_000);
+        }
+        if (e0 < nl) {
+            try self.runExternalEngramLayer(e0, m_tokens, engram_buf_idx);
+        }
+
+        // Segment 1: [e0, e1)
+        if (segs[1].layer_begin < segs[1].layer_end) {
+            for (self.ranks, 0..) |*rk, ri| {
+                seqs[ri] = try sessions[ri].?.submitSingleSlice(rk.q, rk.sig_ptr, segs[1], tokens, start_pos, pkt_flags);
+            }
+            for (self.ranks) |*rk| {
+                try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS) * 1_000_000);
+            }
+        }
+        if (e1 < nl) {
+            try self.runExternalEngramLayer(e1, m_tokens, engram_buf_idx);
+        }
+
+        // Segment 2: [e1, nl) + LM head
+        for (self.ranks, 0..) |*rk, ri| {
+            seqs[ri] = try sessions[ri].?.submitSingleSlice(rk.q, rk.sig_ptr, segs[2], tokens, start_pos, pkt_flags);
+        }
+        var res0: megakernel.StepResult = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            const res = try sessions[ri].?.finishStep(rk.q, rk.sig_ptr, seqs[ri]);
+            if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
+            if (ri == 0) res0 = res;
+        }
+        return res0;
     }
 
     fn tryRunMegaDecodeM1(
@@ -5344,6 +5488,7 @@ pub const Runner = struct {
             const is_tp = (self.ranks.len > 1);
             const lay_buf = try self.allocator.alloc(megakernel.Hix2Ds41MegaLayerDesc, self.ranks[0].w.layers.len);
             defer self.allocator.free(lay_buf);
+            var any_ext = false;
             for (self.ranks, 0..) |*rk, ri| {
                 const dec_k = if (is_tp) rk.k.mega_decode_tp_k else rk.k.mega_decode_k;
                 const slc_k = rk.k.mega_slice_tp_k orelse dec_k;
@@ -5351,10 +5496,12 @@ pub const Runner = struct {
                     ms.init_m1_failed = true;
                     return null;
                 }
-                const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 1, lay_buf) orelse {
+                var rk_ext = false;
+                const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 1, lay_buf, &rk_ext) orelse {
                     ms.init_m1_failed = true;
                     return null;
                 };
+                if (rk_ext) any_ext = true;
                 ms.m1[ri] = megakernel.Ds41MegakernelSession.init(
                     self.allocator,
                     self.device,
@@ -5365,7 +5512,7 @@ pub const Runner = struct {
                     st,
                     lay_buf,
                     is_tp,
-                    self.rcfg.allow_no_engram,
+                    self.rcfg.allow_no_engram or rk_ext,
                 ) catch |err| {
                     std.debug.print("[dsv41-mega] M=1 init fallback on rank {d}: {s}\n", .{ ri, @errorName(err) });
                     for (0..ri) |j| {
@@ -5377,10 +5524,15 @@ pub const Runner = struct {
                 };
                 ms.n_ranks = @max(ms.n_ranks, ri + 1);
             }
+            ms.ext_engram_m1 = any_ext;
         }
         var pkt_flags: u32 = if (engram_buf_idx != 0) megakernel.PKT_FLAG_ENGRAM_BUF1 else 0;
         if (engram_ready) pkt_flags |= megakernel.PKT_FLAG_ENGRAM_READY;
         const toks = [_]u32{tok};
+        if (ms.ext_engram_m1) {
+            const res = try self.executeMegaExtEngramSlices(&ms.m1, &toks, start_pos, pkt_flags, engram_buf_idx);
+            return res.preds[0];
+        }
         var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         for (self.ranks, 0..) |*rk, ri| {
             seqs[ri] = try ms.m1[ri].?.submitStep(rk.q, rk.sig_ptr, &toks, start_pos, pkt_flags, engram_ready);
@@ -5400,6 +5552,7 @@ pub const Runner = struct {
         tokens: []const u32,
         start_pos: u32,
         want_full_logits: bool,
+        engram_buf_idx: u1,
         engram_ready: bool,
         out_argmax: []u32,
     ) !bool {
@@ -5411,6 +5564,7 @@ pub const Runner = struct {
         if (!use_m6 and ms.init_m8_failed) return false;
 
         const pkt_flags: u32 = (if (want_full_logits) megakernel.PKT_FLAG_FULL_LOGITS else 0) |
+            (if (engram_buf_idx != 0) megakernel.PKT_FLAG_ENGRAM_BUF1 else 0) |
             (if (engram_ready) megakernel.PKT_FLAG_ENGRAM_READY else 0);
         const is_tp = (self.ranks.len > 1);
         var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -5419,27 +5573,37 @@ pub const Runner = struct {
             if (ms.m6[0] == null) {
                 const lay_buf = try self.allocator.alloc(megakernel.Hix2Ds41MegaLayerDesc, self.ranks[0].w.layers.len);
                 defer self.allocator.free(lay_buf);
+                var any_ext = false;
                 for (self.ranks, 0..) |*rk, ri| {
                     const vk = rk.k.mega_verify_m6_tp_k;
-                    if (vk == null) {
+                    const slc_k = rk.k.mega_verify_slice_m6_tp_k orelse vk;
+                    if (vk == null or slc_k == null) {
                         ms.init_m6_failed = true;
                         return false;
                     }
-                    const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 6, lay_buf) orelse {
+                    var rk_ext = false;
+                    const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 6, lay_buf, &rk_ext) orelse {
                         ms.init_m6_failed = true;
                         return false;
                     };
+                    if (rk_ext) {
+                        if (rk.k.mega_verify_slice_m6_tp_k == null) {
+                            ms.init_m6_failed = true;
+                            return false;
+                        }
+                        any_ext = true;
+                    }
                     ms.m6[ri] = megakernel.Ds41VerifyMegakernelSession.init(
                         self.allocator,
                         self.device,
                         rk.dev_idx,
                         self.device.gpuInfo(rk.dev_idx),
                         vk.?,
-                        vk.?,
+                        slc_k.?,
                         st,
                         lay_buf,
                         is_tp,
-                        self.rcfg.allow_no_engram,
+                        self.rcfg.allow_no_engram or rk_ext,
                     ) catch |err| {
                         std.debug.print("[dsv41-mega] verify M6 init fallback on rank {d}: {s}\n", .{ ri, @errorName(err) });
                         for (0..ri) |j| {
@@ -5451,6 +5615,12 @@ pub const Runner = struct {
                     };
                     ms.n_ranks = @max(ms.n_ranks, ri + 1);
                 }
+                ms.ext_engram_m6 = any_ext;
+            }
+            if (ms.ext_engram_m6) {
+                const res = try self.executeMegaExtEngramSlices(&ms.m6, tokens, start_pos, pkt_flags, engram_buf_idx);
+                @memcpy(out_argmax, res.preds[0..tokens.len]);
+                return true;
             }
             for (self.ranks, 0..) |*rk, ri| {
                 seqs[ri] = try ms.m6[ri].?.submitStep(rk.q, rk.sig_ptr, tokens, start_pos, pkt_flags, engram_ready);
@@ -5466,27 +5636,37 @@ pub const Runner = struct {
         if (ms.m8[0] == null) {
             const lay_buf = try self.allocator.alloc(megakernel.Hix2Ds41MegaLayerDesc, self.ranks[0].w.layers.len);
             defer self.allocator.free(lay_buf);
+            var any_ext = false;
             for (self.ranks, 0..) |*rk, ri| {
                 const vk = rk.k.mega_verify_m8_tp_k;
-                if (vk == null) {
+                const slc_k = rk.k.mega_verify_slice_m8_tp_k orelse vk;
+                if (vk == null or slc_k == null) {
                     ms.init_m8_failed = true;
                     return false;
                 }
-                const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 8, lay_buf) orelse {
+                var rk_ext = false;
+                const st = self.buildMegaRankConfig(rk, &kv.ranks[ri], kv, 8, lay_buf, &rk_ext) orelse {
                     ms.init_m8_failed = true;
                     return false;
                 };
+                if (rk_ext) {
+                    if (rk.k.mega_verify_slice_m8_tp_k == null) {
+                        ms.init_m8_failed = true;
+                        return false;
+                    }
+                    any_ext = true;
+                }
                 ms.m8[ri] = megakernel.Ds41VerifyM8MegakernelSession.init(
                     self.allocator,
                     self.device,
                     rk.dev_idx,
                     self.device.gpuInfo(rk.dev_idx),
                     vk.?,
-                    vk.?,
+                    slc_k.?,
                     st,
                     lay_buf,
                     is_tp,
-                    self.rcfg.allow_no_engram,
+                    self.rcfg.allow_no_engram or rk_ext,
                 ) catch |err| {
                     std.debug.print("[dsv41-mega] verify M8 init fallback on rank {d}: {s}\n", .{ ri, @errorName(err) });
                     for (0..ri) |j| {
@@ -5498,6 +5678,12 @@ pub const Runner = struct {
                 };
                 ms.n_ranks = @max(ms.n_ranks, ri + 1);
             }
+            ms.ext_engram_m8 = any_ext;
+        }
+        if (ms.ext_engram_m8) {
+            const res = try self.executeMegaExtEngramSlices(&ms.m8, tokens, start_pos, pkt_flags, engram_buf_idx);
+            @memcpy(out_argmax, res.preds[0..tokens.len]);
+            return true;
         }
         for (self.ranks, 0..) |*rk, ri| {
             seqs[ri] = try ms.m8[ri].?.submitStep(rk.q, rk.sig_ptr, tokens, start_pos, pkt_flags, engram_ready);
@@ -5564,7 +5750,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
 
-        if (tokens.len == 1 and !capture_dspark_taps and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null) {
+        if (tokens.len == 1 and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -5679,13 +5865,13 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
         const graph_taps = (self.dspark_taps_va != 0);
-        if (!graph_taps and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8) {
+        if (self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !kv.main_kv_is_i8 and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
                 async_ptr = null;
             }
-            if (try self.tryRunMegaVerify(kv, tokens, start_pos, out_logits_rows != null, true, out_argmax)) {
+            if (try self.tryRunMegaVerify(kv, tokens, start_pos, out_logits_rows != null, 0, true, out_argmax)) {
                 if (out_logits_rows) |lr| {
                     const vocab_sz: usize = rk0.w.mc.vocab_size;
                     if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) {

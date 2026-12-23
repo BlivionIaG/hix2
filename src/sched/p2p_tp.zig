@@ -712,7 +712,7 @@ pub const TpGroup = struct {
                 !self.host_mailbox and
                 !self.has_asymmetric_shards and
                 (self.ar_hier_f16[0] != null) and
-                (chunk >= 8) and
+                (chunk >= 4096) and
                 hier_fits and
                 switch (self.hier_mode) {
                     .off => false,

@@ -65,6 +65,7 @@ pub const LAY_IDX_K_NORM_BF16: u32 = 1 << 11;
 pub const LAY_FFN_NORM_BF16: u32 = 1 << 12;
 pub const LAY_GATE_W_BF16: u32 = 1 << 13;
 pub const LAY_HAS_WGATE: u32 = 1 << 14;
+pub const LAY_DSPARK_TAP: u32 = 1 << 15;
 
 pub const ST_EMBED_BF16: u32 = 1 << 0;
 pub const ST_FINAL_NORM_BF16: u32 = 1 << 1;
@@ -260,6 +261,9 @@ pub const Hix2Ds41MegaState = extern struct {
     inv_sqrt_hidden: f32 = 0.0,
     mla_kvstream_flags: u32 = 0,
     mla_kvstream_pad: u32 = 0,
+    dspark_taps_va: u64 = 0,
+    dspark_n_taps: u32 = 0,
+    dspark_pad0: u32 = 0,
 };
 
 pub const Hix2Ds41MegaLaunchArgs = extern struct {
@@ -278,7 +282,7 @@ comptime {
     if (@sizeOf(Hix2Ds41MegaLayerDesc) != 392) @compileError("Hix2Ds41MegaLayerDesc size mismatch");
     if (@sizeOf(Hix2Ds41StepPacket) != 128) @compileError("Hix2Ds41StepPacket size mismatch");
     if (@offsetOf(Hix2Ds41StepPacket, "done_seq") != 64) @compileError("Hix2Ds41StepPacket cacheline split mismatch");
-    if (@sizeOf(Hix2Ds41MegaState) != 776) @compileError("Hix2Ds41MegaState size mismatch");
+    if (@sizeOf(Hix2Ds41MegaState) != 776 + 16) @compileError("Hix2Ds41MegaState size mismatch");
     if (@sizeOf(Hix2Ds41MegaLaunchArgs) != 8) @compileError("Hix2Ds41MegaLaunchArgs size mismatch");
     if (@sizeOf(Hix2Ds41MegaSliceArgs) != 24) @compileError("Hix2Ds41MegaSliceArgs size mismatch");
     if (@sizeOf(Hix2Ds41MegaLayerDesc) != @sizeOf(abi.Hix2Ds41MegaLayerDesc)) @compileError("Hix2Ds41MegaLayerDesc ABI drift");
@@ -751,6 +755,38 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             };
         }
 
+        pub fn submitSingleSlice(
+            self: *Self,
+            q: hal.QueueHandle,
+            sig: *hal.Signal,
+            seg: SliceRange,
+            tokens: []const u32,
+            pos_start: u32,
+            pkt_flags: u32,
+        ) !u64 {
+            try self.resetBarriers();
+            const seq = self.writeStepPacket(tokens, pos_start, pkt_flags);
+            const sargs = Hix2Ds41MegaSliceArgs{
+                .state_va = self.state_slice.va,
+                .layer_begin = seg.layer_begin,
+                .layer_end = seg.layer_end,
+                .slice_kind = seg.slice_kind,
+                .flags = seg.flags,
+            };
+            try self.device.submitKernelEx(
+                q,
+                self.slice_kernel,
+                .{ self.mega_ctas, 1, 1 },
+                .{ MEGA_BLOCK_THREADS, 1, 1 },
+                0,
+                std.mem.asBytes(&sargs),
+                sig,
+                .{ .barrier = true },
+            );
+            self.device.flushQueue(q);
+            return seq;
+        }
+
         pub fn runStep(
             self: *Self,
             q: hal.QueueHandle,
@@ -774,7 +810,7 @@ test "dsv41 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(usize, 392), @sizeOf(Hix2Ds41MegaLayerDesc));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(Hix2Ds41StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(Hix2Ds41StepPacket, "done_seq"));
-    try std.testing.expectEqual(@as(usize, 776), @sizeOf(Hix2Ds41MegaState));
+    try std.testing.expectEqual(@as(usize, 792), @sizeOf(Hix2Ds41MegaState));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Hix2Ds41MegaLaunchArgs));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Hix2Ds41MegaSliceArgs));
 

@@ -66,6 +66,7 @@ extern "C" {
 #define HIX2_DS41_LAY_FFN_NORM_BF16        (1u << 12)
 #define HIX2_DS41_LAY_GATE_W_BF16          (1u << 13)
 #define HIX2_DS41_LAY_HAS_WGATE            (1u << 14)
+#define HIX2_DS41_LAY_DSPARK_TAP           (1u << 15)
 
 /* Hix2Ds41MegaState.state_flags */
 #define HIX2_DS41_ST_EMBED_BF16            (1u << 0)
@@ -276,6 +277,10 @@ struct Hix2Ds41MegaState {
     /* Reserved host-authoritative MLA KV streaming config (must stay 0) */
     uint32_t mla_kvstream_flags;
     uint32_t mla_kvstream_pad;
+    /* Optional DSpark tap output (rank 0 only; 0 => disabled) */
+    uint64_t dspark_taps_va;       /* f32[MaxM, dspark_n_taps, hidden_size] */
+    uint32_t dspark_n_taps;
+    uint32_t dspark_pad0;
 };
 
 struct Hix2Ds41MegaLaunchArgs {
@@ -298,7 +303,7 @@ struct Hix2Ds41MegaSliceArgs {
 static_assert(sizeof(struct Hix2Ds41MegaLayerDesc) == 392, "Hix2Ds41MegaLayerDesc size");
 static_assert(sizeof(struct Hix2Ds41StepPacket) == 128, "Hix2Ds41StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Ds41StepPacket, done_seq) == 64, "Hix2Ds41StepPacket CL split");
-static_assert(sizeof(struct Hix2Ds41MegaState) == 776, "Hix2Ds41MegaState size");
+static_assert(sizeof(struct Hix2Ds41MegaState) == 792, "Hix2Ds41MegaState size");
 static_assert(sizeof(struct Hix2Ds41MegaLaunchArgs) == 8, "Hix2Ds41MegaLaunchArgs size");
 static_assert(sizeof(struct Hix2Ds41MegaSliceArgs) == 24, "Hix2Ds41MegaSliceArgs size");
 #endif
