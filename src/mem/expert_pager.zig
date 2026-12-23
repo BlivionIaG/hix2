@@ -4756,19 +4756,18 @@ test "MoeExpertPager 3-tier SSD offload VRAM->RAM->SSD->VRAM round-trip and CRC 
     try std.testing.expect(pager.core.ssd_store.?.stats.crc_checks > 0);
     try std.testing.expectEqual(@as(u64, 0), pager.core.ssd_store.?.stats.crc_failures);
 
-    // Corrupt an expert currently evicted to .disk via a buffered fd (disk_fd is O_DIRECT on Linux)
-    // and confirm pager promotion rejects it via CRC.
+    // Corrupt an expert currently evicted to .disk using a 4KiB-aligned O_DIRECT-safe write
+    // directly on the anonymous (already-unlinked) slab fd and confirm promotion rejects it via CRC.
     const victim_eid: u32 = 3;
     try std.testing.expectEqual(vpage.Tier.disk, pager.core.layers[0].pool.entries[victim_eid].tier);
     const victim_off = pager.core.layers[0].pool.entries[victim_eid].disk_offset;
     const ram_free_before = pager.core.layers[0].pool.ram_free_len;
     {
-        const rw_fd = try util.common.openFd(pager.core.ssd_store.?.path_z.ptr, .rdwr_creat, 0o600);
-        defer util.common.closeFd(rw_fd);
-        var bad_byte: [1]u8 = .{0};
-        try util.common.preadExactFd(rw_fd, &bad_byte, victim_off + 7);
-        bad_byte[0] ^= 0xFF;
-        try util.common.pwriteExactFd(rw_fd, &bad_byte, victim_off + 7);
+        const sector_buf = try ssd_expert_store.allocAlignedSlab(allocator, vpage.DISK_ALIGN);
+        defer allocator.free(sector_buf);
+        try util.common.preadExactFd(pager.core.disk_fd.?, sector_buf, victim_off);
+        sector_buf[7] ^= 0xFF;
+        try util.common.pwriteExactFd(pager.core.disk_fd.?, sector_buf, victim_off);
     }
     try std.testing.expectError(error.SlabCrcMismatch, pager.prepareLayerExperts(0, &.{victim_eid}, null));
     try std.testing.expectEqual(@as(u64, 1), pager.core.ssd_store.?.stats.crc_failures);

@@ -184,6 +184,7 @@ pub const SsdExpertStore = struct {
     fd: util.common.Fd,
     path_z: [:0]u8,
     unlink_on_deinit: bool,
+    unlinked_on_open: bool = false,
     read_only: bool,
     direct_io: bool,
     nocache: bool,
@@ -223,9 +224,15 @@ pub const SsdExpertStore = struct {
         errdefer allocator.free(path_z);
 
         const opened = try openSlabCreateDirectOrBuffered(path_z.ptr);
+        var unlinked_on_open = false;
         errdefer {
             util.common.closeFd(opened.fd);
-            if (opts.unlink_on_deinit) util.common.unlinkZ(path_z.ptr);
+            if (opts.unlink_on_deinit and !unlinked_on_open) util.common.unlinkZ(path_z.ptr);
+        }
+        // Unlink ephemeral slabs immediately so abnormal exit / SIGKILL reclaims 100% of SSD space.
+        if (opts.unlink_on_deinit) {
+            util.common.unlinkZ(path_z.ptr);
+            unlinked_on_open = true;
         }
 
         const entry_count = std.math.mul(usize, opts.num_layers, opts.num_experts) catch return error.Overflow;
@@ -269,6 +276,7 @@ pub const SsdExpertStore = struct {
             .fd = opened.fd,
             .path_z = path_z,
             .unlink_on_deinit = opts.unlink_on_deinit,
+            .unlinked_on_open = unlinked_on_open,
             .read_only = false,
             .direct_io = opened.direct,
             .nocache = opened.nocache,
@@ -365,7 +373,7 @@ pub const SsdExpertStore = struct {
         self.allocator.free(self.io_buf);
         self.allocator.free(self.entries);
         util.common.closeFd(self.fd);
-        if (self.unlink_on_deinit) {
+        if (self.unlink_on_deinit and !self.unlinked_on_open) {
             util.common.unlinkZ(self.path_z.ptr);
         }
         self.allocator.free(self.path_z);
@@ -1063,6 +1071,12 @@ test "SsdExpertStore 4KiB alignment, CRC/bounds validation, reopen, and async ba
         .probe_p2pdma = false,
     });
     defer shared_store.deinit();
+    // Ephemeral slab (unlink_on_deinit=true) must already be unlinked on open so SIGKILL leaves zero orphans.
+    try std.testing.expect(shared_store.unlinked_on_open);
+    {
+        const reopened = openSlabReadOnlyDirectOrBuffered(shared_store.path_z.ptr);
+        try std.testing.expectError(error.OpenFailed, reopened);
+    }
     var small_payload: [1000]u8 = undefined;
     for (&small_payload, 0..) |*b, i| b.* = @truncate(i ^ 0x5A);
     const last_off = try shared_store.writeExpert(1, 0, &small_payload);
