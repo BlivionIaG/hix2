@@ -1102,6 +1102,8 @@ pub fn launchMxfpMatmul(
     }
 }
 
+/// Dispatches the MXFP8 W8A8 sdot4 64x128 kernel. Callers must pass VRAM-resident
+/// `a_q_va` / `a_sc_va` (never `.host_pinned`, which triggers N_tiles x PCIe re-reads).
 pub fn launchMxfp8W8a8Sdot4Matmul(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,

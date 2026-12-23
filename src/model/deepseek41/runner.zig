@@ -1064,7 +1064,7 @@ pub const Runner = struct {
     rcfg: RunnerConfig,
     prof_phases: bool = false,
     prof_prefill: bool = false,
-    prof_sys_freq: u64 = 1_000_000_000,
+    prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
     prof_ts_buckets: []u8 = &.{},
     w4a4_prefill: bool = false,
@@ -1690,7 +1690,10 @@ pub const Runner = struct {
         } else 0;
 
         const prof_prefill = util.env.getDsv41PrefillProfile() or (cli_prof_mode == .phase or cli_prof_mode == .full);
-        var prof_sys_freq: u64 = 1_000_000_000;
+        // AmdSignal.start_ts/end_ts ticks at the 100 MHz GPU wall clock on RDNA2/3 KFD
+        // (verified on gfx1030 via AMDGPU_INFO_TIMESTAMP and gpu_clock_counter), NOT
+        // AMDKFD_IOC_GET_CLOCK_COUNTERS.system_clock_freq (1 GHz CLOCK_MONOTONIC).
+        const prof_sys_freq: u64 = 100_000_000;
         var prof_ts_sigs: []hal.Signal = &.{};
         var prof_ts_buckets: []u8 = &.{};
         errdefer {
@@ -1701,9 +1704,6 @@ pub const Runner = struct {
         if ((prof_phases or prof_prefill) and !is_metal and device.vtable.readSignalTs != null) {
             const n_ts: usize = @as(usize, mc.num_hidden_layers) * 10 + 16;
             device.setQueueProfiling(ranks[0].q, true);
-            if (device.getClockCounters(dev_indices[0])) |ck| {
-                if (ck.system_freq > 0) prof_sys_freq = ck.system_freq;
-            } else |_| {}
             prof_ts_sigs = try allocator.alloc(hal.Signal, n_ts);
             var n_alloc: usize = 0;
             errdefer for (prof_ts_sigs[0..n_alloc]) |s| device.freeSignal(dev_indices[0], s);
@@ -3856,7 +3856,7 @@ pub const Runner = struct {
                     }
                 }
                 const ratio = lay.compress_ratio;
-                if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
                 const compressed: u32 = if (ratio != 0) 1 else 0;
                 const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
                 const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
@@ -4152,7 +4152,7 @@ pub const Runner = struct {
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                 // 3. Publish compressed main_kv & index_k if kv_source
-                if (do_prof) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
                 if (lay.is_kv_source) {
                     const owner = lay.kv_source_slot.?;
                     const comp = lay.compressor.?;
@@ -4656,7 +4656,7 @@ pub const Runner = struct {
                 }
 
                 // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
-                if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
                 const win_layer_va = rkv.window_va + li * kv.window_cap * head_dim * 2;
                 const kv_owner_opt = lay.kv_source_slot;
                 const idx_owner_opt = lay.index_source_slot;
@@ -4989,7 +4989,7 @@ pub const Runner = struct {
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                 // Grouped wo_a -> wo_b
-                if (do_prof) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
                 const o_grp_in = (n_heads_loc * head_dim) / o_groups_loc;
                 var wo_a_all_hi2 = (mtl != null and lay.wo_a_descs_va != 0);
                 var wo_a_all_2p = wo_a_all_hi2 and
@@ -6478,30 +6478,17 @@ pub const Runner = struct {
             const er = &rk.w.engram.?;
             const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
             const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
-            const did_sdot4 = try mtp_mod.launchMxfp8W8a8Sdot4Matmul(
-                self.device,
-                rk.q,
-                &rk.mk_opt.?,
-                el.wkv,
-                rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                m_tokens,
-                el.embed_head_dim,
-                dst_kv_va,
-            );
-            if (!did_sdot4) {
-                try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                    .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                    .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                    .out_f16_va = rk.engram_emb_va,
-                    .token_mask_va = 0,
-                    .m_tokens = m_tokens,
-                    .n_hash_cols = n_cols,
-                    .head_dim = el.embed_head_dim,
-                    .pad0 = 0,
-                });
-                try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
-            }
+            try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
+                .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
+                .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
+                .out_f16_va = rk.engram_emb_va,
+                .token_mask_va = 0,
+                .m_tokens = m_tokens,
+                .n_hash_cols = n_cols,
+                .head_dim = el.embed_head_dim,
+                .pad0 = 0,
+            });
+            try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
         }
         if (el0.wkv_sharded and self.ranks.len > 1) {
             const w = self.ranks.len;
