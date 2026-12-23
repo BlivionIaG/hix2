@@ -425,8 +425,10 @@ pub const SsdExpertStore = struct {
         if (payload.len > self.slot_stride_bytes) return error.SlabTooLarge;
         const idx = try self.entryIndex(layer_idx, expert_idx);
         const off = self.entries[idx].file_offset;
-        const padded_len = @max(DISK_ALIGN, alignSlabSize(payload.len));
-        if (padded_len > self.slot_stride_bytes or padded_len > self.io_buf.len) return error.SlabTooLarge;
+        const padded_len = self.slot_stride_bytes;
+        if (padded_len == 0 or (padded_len & (DISK_ALIGN - 1)) != 0 or padded_len > self.io_buf.len) {
+            return error.SlabTooLarge;
+        }
 
         @memcpy(self.io_buf[0..payload.len], payload);
         if (padded_len > payload.len) @memset(self.io_buf[payload.len..padded_len], 0);
@@ -1048,6 +1050,31 @@ test "SsdExpertStore 4KiB alignment, CRC/bounds validation, reopen, and async ba
     bad_byte[0] ^= 0xFF;
     try util.common.pwriteExactFd(rw_fd, &bad_byte, off0 + 13);
     try std.testing.expectError(error.SlabCrcMismatch, ro_store.readExpertVerified(0, 0, dsts[0]));
+
+    // Smaller-layer payload written into a larger shared slot stride must zero-pad to full stride
+    // so full-stride pool reads on the final slot never hit short-read EOF.
+    var shared_store = try SsdExpertStore.create(allocator, .{
+        .dir = dir,
+        .filename = "shared_stride.slab",
+        .num_layers = 2,
+        .num_experts = 1,
+        .slot_stride_bytes = 12288,
+        .unlink_on_deinit = true,
+        .probe_p2pdma = false,
+    });
+    defer shared_store.deinit();
+    var small_payload: [1000]u8 = undefined;
+    for (&small_payload, 0..) |*b, i| b.* = @truncate(i ^ 0x5A);
+    const last_off = try shared_store.writeExpert(1, 0, &small_payload);
+    const last_en = try shared_store.getEntry(1, 0);
+    try std.testing.expectEqual(@as(u32, 1000), last_en.payload_len);
+    try std.testing.expectEqual(@as(u32, 12288), last_en.padded_len);
+    const full_dst = try allocAlignedSlab(allocator, 12288);
+    defer allocator.free(full_dst);
+    try util.common.preadExactFd(shared_store.fd, full_dst, last_off);
+    try shared_store.verifyBufferForOffset(last_off, full_dst);
+    try std.testing.expectEqualSlices(u8, &small_payload, full_dst[0..1000]);
+    for (full_dst[1000..]) |z| try std.testing.expectEqual(@as(u8, 0), z);
 }
 
 test "P2PDMA probe parser classifies p2pdma_direct, dmabuf_bar1_bounce, and pinned_ram_bounce" {
