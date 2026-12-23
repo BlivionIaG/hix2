@@ -125,6 +125,7 @@ pub fn deriveHierGroupSize(world: u32, pcie_buses: []const u32, numa_nodes: []co
 
 pub const HIER_I8_GROUP_ELEMS: u64 = 32;
 pub const HIER_I8_GROUP_BYTES: u64 = 36; // 32x int8 + float32 scale
+pub const HIER_I8_F16S_GROUP_BYTES: u64 = 34; // 32x int8 + fp16 scale
 pub const HIER_PREFILL_MIN_ELEMS: usize = 32768; // e.g. M>=6 * H=5120
 pub const HIER_F16_MAX_FINITE: f32 = 65504.0;
 
@@ -153,9 +154,10 @@ pub fn selectHierWireMode(
 
 pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {
     return switch (wire_mode) {
+        5 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_F16S_GROUP_BYTES + 96,
+        4, 1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 96,
         3 => ((chunk_elems * 2 + 15) & ~@as(u64, 15)) + hierF16OvBytes(chunk_elems),
         2 => chunk_elems * 4,
-        1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 96,
         else => (chunk_elems / policy.CODED_U4_TILE_ELEMS) * policy.CODED_U4_TILE_SLOT_BYTES + 96,
     };
 }
@@ -164,9 +166,9 @@ pub fn hierFitsHalfSlot(chunk: usize, hier_g: u32, wire_mode: u32, max_bytes: us
     if (hier_g < 2 or (max_bytes & 15) != 0) return false;
     const chunk_vecs: u64 = (@as(u64, chunk) + 7 + (@as(u64, hier_g) - 1) * 8) / (8 * @as(u64, hier_g));
     const chunk_elems: u64 = chunk_vecs * 8;
-    const shard_bytes: u64 = chunk_elems * 2;
-    const half_slot: u64 = (@as(u64, max_bytes) >> 1) & ~@as(u64, 255);
     const cross_bytes: u64 = hierCrossMaxBytes(chunk_elems, wire_mode);
+    const shard_bytes: u64 = if (wire_mode >= 4) cross_bytes else chunk_elems * 2;
+    const half_slot: u64 = (@as(u64, max_bytes) >> 1) & ~@as(u64, 255);
     return (half_slot >= shard_bytes) and (half_slot + cross_bytes <= max_bytes);
 }
 
@@ -786,7 +788,7 @@ pub const TpGroup = struct {
                         .n_elems = @intCast(chunk),
                         .n_blocks = nblocks,
                         .dtype = @backingInt(dtype),
-                        .pad = wire_mode | (cfg_g << 4),
+                        .pad = (wire_mode & 7) | (cfg_g << 4),
                     };
                     wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
                     continue;
@@ -874,7 +876,7 @@ pub const TpGroup = struct {
                     .n_elems = @intCast(chunk),
                     .n_blocks = nblocks,
                     .dtype = @backingInt(policy.Dtype.f16),
-                    .pad = (wire_mode & 3) | (cfg_g << 4),
+                    .pad = (wire_mode & 7) | (cfg_g << 4),
                 };
                 wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
             }
@@ -896,6 +898,36 @@ pub const TpGroup = struct {
         n_elems: usize,
     ) !void {
         return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 3);
+    }
+
+    /// Explicit 3-hop (L1+L2+L3) `int8_g32` FP32-scale helper (`mode=4`, `36B/32 = 1.125 B/elem`).
+    pub fn allReduceHierI83HopF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 4);
+    }
+
+    /// Explicit 3-hop (L1+L2+L3) `int8_g32` FP16-scale helper (`mode=5`, `34B/32 = 1.0625 B/elem`).
+    pub fn allReduceHierI8F16s3HopF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 5);
+    }
+
+    /// Explicit 3-hop (L1+L2+L3) lossless `coded_u4` helper (`mode=6`).
+    pub fn allReduceHierCodedU43HopF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 6);
     }
 
     /// Fused hierarchical 4+4 PLX FP16 AllReduce + mHC residual combine.
@@ -2260,4 +2292,154 @@ test "mode=3 FP16-wire overflow guard matches mode=2 on normal, cancelling-overf
     try std.testing.expect(std.math.isNan(got3[9]));
     for (1..8) |i| try std.testing.expectApproxEqAbs(@as(f32, ref2[i]), @as(f32, got3[i]), 0.01);
     for (10..16) |i| try std.testing.expectApproxEqAbs(@as(f32, ref2[i]), @as(f32, got3[i]), 0.01);
+}
+
+fn refI8G32Roundtrip(vals: *const [32]f32, comptime f16_scale: bool, out: *[32]f32) void {
+    var any_nf = false;
+    var amax: f32 = 0.0;
+    for (vals) |x| {
+        if (!std.math.isFinite(x)) {
+            any_nf = true;
+        } else {
+            amax = @max(amax, @abs(x));
+        }
+    }
+    if (any_nf) {
+        for (vals, 0..) |x, i| {
+            out[i] = if (std.math.isNan(x))
+                std.math.nan(f32)
+            else if (std.math.isInf(x))
+                if (x > 0) std.math.inf(f32) else -std.math.inf(f32)
+            else
+                0.0;
+        }
+        return;
+    }
+    if (amax == 0.0) {
+        out.* = @splat(0.0);
+        return;
+    }
+    var sc: f32 = amax * (1.0 / 127.0);
+    if (f16_scale) {
+        const sh: f16 = @floatCast(sc);
+        sc = @as(f32, sh);
+        if (sc <= 0.0 or !std.math.isFinite(sc)) {
+            out.* = @splat(0.0);
+            return;
+        }
+    }
+    const inv: f32 = 1.0 / sc;
+    for (vals, 0..) |x, i| {
+        const q_f = @round(std.math.clamp(x * inv, -127.0, 127.0));
+        const q_i: i8 = @intFromFloat(q_f);
+        out[i] = @as(f32, @floatFromInt(q_i)) * sc;
+    }
+}
+
+fn refHierI83Hop(inputs: [8][32]f16, comptime f16_scale: bool) [32]f16 {
+    // Hop 1: rank 0..3 -> rank 0 (island 0), rank 4..7 -> rank 4 (island 1) via int8_g32.
+    var p1: [8][32]f32 = undefined;
+    for (0..8) |r| {
+        var f: [32]f32 = undefined;
+        for (0..32) |i| f[i] = @as(f32, inputs[r][i]);
+        refI8G32Roundtrip(&f, f16_scale, &p1[r]);
+    }
+    // Hop 2: local reduce in ascending global rank order + int8_g32 re-encode across islands.
+    var p2: [2][32]f32 = undefined;
+    for (0..2) |isl| {
+        var acc: [32]f32 = @splat(0.0);
+        for (0..4) |lj| {
+            const r = isl * 4 + lj;
+            for (0..32) |i| {
+                acc[i] += if (lj == 0) @as(f32, inputs[r][i]) else p1[r][i];
+            }
+        }
+        refI8G32Roundtrip(&acc, f16_scale, &p2[isl]);
+    }
+    // Hop 3: cross-island reduce in ascending island order + int8_g32 broadcast.
+    var acc3: [32]f32 = @splat(0.0);
+    for (0..32) |i| acc3[i] = p2[0][i] + p2[1][i];
+    var p3: [32]f32 = undefined;
+    refI8G32Roundtrip(&acc3, f16_scale, &p3);
+    var out: [32]f16 = undefined;
+    for (0..32) |i| out[i] = @floatCast(p3[i]);
+    return out;
+}
+
+test "3-hop modes 4/5/6 slot sizing, HierFastDiv exactness, and int8_g32 3-hop parity" {
+    // Byte sizing & slot fit checks (mode=4: 36B/32, mode=5: 34B/32, mode=6: 68B/32 max).
+    const chunk_e: u64 = 2048 * 5120 / 4;
+    const b_f16 = hierCrossMaxBytes(chunk_e, 3);
+    const b_i8 = hierCrossMaxBytes(chunk_e, 4);
+    const b_i8_f16s = hierCrossMaxBytes(chunk_e, 5);
+    const b_u4_3h = hierCrossMaxBytes(chunk_e, 6);
+    try std.testing.expect(b_i8_f16s < b_i8 and b_i8 < b_f16 and b_f16 < b_u4_3h);
+    try std.testing.expectEqual(hierCrossMaxBytes(chunk_e, 1), b_i8);
+    try std.testing.expectEqual(hierCrossMaxBytes(chunk_e, 0), b_u4_3h);
+
+    const slot: usize = (2048 * 5120 * 2 + 4096 + 255) & ~@as(usize, 255);
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 4, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 5, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 4, 6, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 2, 4, slot));
+    try std.testing.expect(hierFitsHalfSlot(2048 * 5120, 2, 5, slot));
+    try std.testing.expect(!hierFitsHalfSlot(2048 * 5120, 2, 6, slot));
+
+    // Verify HierFastDiv math matches exact division across edge dimensions.
+    for ([_]u32{ 1, 2, 3, 7, 128, 4096, 5120, 5121, 7168, 8192 }) |d| {
+        const is_p2 = (d <= 1) or ((d & (d - 1)) == 0);
+        const shift: u5 = if (d <= 1) 0 else if (is_p2) @intCast(@ctz(d)) else @intCast(31 - @clz(d - 1));
+        const magic: u32 = if (is_p2) 0 else @intCast(((@as(u64, 1) << (@as(u6, 32) + shift)) + d - 1) / d);
+        for ([_]u32{ 0, 1, d - 1, d, d + 1, 2048 * d - 1, 10_485_759 }) |x| {
+            const q: u32 = if (is_p2) (x >> shift) else @intCast((@as(u64, x) * magic) >> (@as(u6, 32) + shift));
+            const r: u32 = if (is_p2 and d > 1) (x & (d - 1)) else (x - q * d);
+            try std.testing.expectEqual(x / d, q);
+            try std.testing.expectEqual(x % d, r);
+        }
+    }
+
+    // Simulated 8-rank 4+4 PLX 3-hop parity on normal activations (both FP32 and FP16 scales).
+    var norm_in: [8][32]f16 = undefined;
+    var ref_norm: [32]f32 = @splat(0.0);
+    for (0..8) |r| {
+        for (0..32) |i| {
+            const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + i * 13) % 29)) - 14)) * 0.25;
+            norm_in[r][i] = @floatCast(val);
+            ref_norm[i] += @as(f32, norm_in[r][i]);
+        }
+    }
+    const got4 = refHierI83Hop(norm_in, false);
+    const got5 = refHierI83Hop(norm_in, true);
+    var max_abs4: f32 = 0.0;
+    var max_abs5: f32 = 0.0;
+    var ref_max: f32 = 0.0;
+    for (0..32) |i| {
+        ref_max = @max(ref_max, @abs(ref_norm[i]));
+        max_abs4 = @max(max_abs4, @abs(@as(f32, got4[i]) - ref_norm[i]));
+        max_abs5 = @max(max_abs5, @abs(@as(f32, got5[i]) - ref_norm[i]));
+    }
+    // 3-hop int8_g32 relative error stays < 3% of group peak on balanced activations.
+    try std.testing.expect(max_abs4 / ref_max < 0.03);
+    try std.testing.expect(max_abs5 / ref_max < 0.03);
+
+    // Outlier + cancelling overflow: +60000 on island 0, -60000 on island 1 -> finite ~0.
+    var ov_in = norm_in;
+    for (0..4) |lj| {
+        ov_in[lj][0] = 60000.0;
+        ov_in[4 + lj][0] = -60000.0;
+    }
+    const ov4 = refHierI83Hop(ov_in, false);
+    const ov5 = refHierI83Hop(ov_in, true);
+    try std.testing.expect(std.math.isFinite(ov4[0]) and @abs(@as(f32, ov4[0])) < 1.0);
+    try std.testing.expect(std.math.isFinite(ov5[0]) and @abs(@as(f32, ov5[0])) < 1.0);
+
+    // Non-finite propagation via negative scale sentinel (`sc = -1.0f` / `0xBC00`).
+    var nf_in = norm_in;
+    nf_in[0][5] = std.math.inf(f16);
+    nf_in[2][6] = -std.math.inf(f16);
+    nf_in[7][7] = std.math.nan(f16);
+    const nf4 = refHierI83Hop(nf_in, false);
+    const nf5 = refHierI83Hop(nf_in, true);
+    try std.testing.expect(std.math.isPositiveInf(nf4[5]) and std.math.isNegativeInf(nf4[6]) and std.math.isNan(nf4[7]));
+    try std.testing.expect(std.math.isPositiveInf(nf5[5]) and std.math.isNegativeInf(nf5[6]) and std.math.isNan(nf5[7]));
 }
