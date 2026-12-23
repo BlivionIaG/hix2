@@ -94,11 +94,9 @@ const cli_graphs_bench = @import("cli/graphs_bench.zig");
 const cli_quality = @import("cli/quality.zig");
 
 fn allowDeepSeek41OnBackend(cli: cli_args.CliConfig) bool {
-    if (cli.backend_kind == .metal) return true;
-    return cli.run_test_deepseek_engram_mtp and
-        !cli.isServe() and
-        !cli.run_test_server and
-        !cli.run_bench_deepseek41;
+    return cli.backend_kind == .metal or
+        cli.backend_kind == .kfd_aql or
+        cli.backend_kind == .hip_thin;
 }
 
 const nowNs = util_mod.common.nowNs;
@@ -1040,6 +1038,7 @@ pub fn main(init: std.process.Init) !void {
             device,
             q,
             &sig,
+            gpu_list,
             hsaco_dir,
             mem_kind,
             pack_file_path,
@@ -1316,10 +1315,11 @@ test {
     _ = cli_serve;
 }
 
-test "allowDeepSeek41OnBackend permits RDNA deepseek-engram-mtp --model while keeping full serve Metal-only" {
+test "allowDeepSeek41OnBackend permits Metal and RDNA serve/bench while rejecting CPU" {
     try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .metal, .command = .serve }));
     try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true }));
-    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .serve }));
-    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .bench, .run_bench_deepseek41 = true }));
-    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true, .run_test_server = true }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .serve }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .bench, .run_bench_deepseek41 = true }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .hip_thin, .command = .serve }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .cpu, .command = .serve }));
 }

@@ -1615,12 +1615,18 @@ fn expandSlimHi2V6Layout(
     return .{ .tile_code_id = tile_code_id, .tile_off = tile_off, .n_kt = n_kt };
 }
 
-pub fn measureSingleHi2V6BlobBytes(
+pub const Hi2V6BlobInfo = struct {
+    bytes: u64,
+    rows: u32,
+    cols: u32,
+};
+
+pub fn measureSingleHi2V6BlobInfo(
     dir: *SafetensorsDir,
     prefix: []const u8,
     rot_in: u16,
     expected_blk_k: u32,
-) !u64 {
+) !Hi2V6BlobInfo {
     var name_buf: [256]u8 = undefined;
     const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
     const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
@@ -1660,7 +1666,20 @@ pub fn measureSingleHi2V6BlobBytes(
         0;
 
     const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tile_code_id, total_words, has_cb3, blk_k);
-    return @intCast(layout.total_bytes);
+    return .{
+        .bytes = @intCast(layout.total_bytes),
+        .rows = r_total,
+        .cols = k_cols,
+    };
+}
+
+pub fn measureSingleHi2V6BlobBytes(
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    expected_blk_k: u32,
+) !u64 {
+    return (try measureSingleHi2V6BlobInfo(dir, prefix, rot_in, expected_blk_k)).bytes;
 }
 
 const OwnedSingleHi2V6 = struct {

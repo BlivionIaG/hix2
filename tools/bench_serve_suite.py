@@ -64,7 +64,7 @@ def stream_chat(
     prompt: str,
     max_tokens: int,
     temperature: float = 0.0,
-    timeout: float = 1800.0,
+    timeout: float = 3600.0,
 ) -> Dict[str, Any]:
     body = json.dumps({
         "model": model,
@@ -265,7 +265,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
                 p_str = calibrate_prompt(base, args.model, eff_target, name, needle=passkey)
                 m_b = parse_metrics(base)
                 try:
-                    r = stream_chat(base, args.model, p_str, max_tokens=dec_n, temperature=0.0)
+                    r = stream_chat(base, args.model, p_str, max_tokens=dec_n, temperature=0.0, timeout=args.timeout)
                     break
                 except urllib.error.HTTPError as e:
                     if e.code == 400 and attempt < 2:
@@ -288,7 +288,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             for i in range(4)
         ]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            futs = [ex.submit(stream_chat, base, args.model, p, 256, 0.0) for p in c4_prompts]
+            futs = [ex.submit(stream_chat, base, args.model, p, 256, 0.0, args.timeout) for p in c4_prompts]
             c4_res = [f.result() for f in futs]
         t_start = min(r["t0"] for r in c4_res)
         t_first = min(r["first_tok_t"] for r in c4_res)
@@ -311,9 +311,9 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
         dec_p = make_varied_prompt(3850, f"mix_dec_{salt_base}")
         pf_p = calibrate_prompt(base, args.model, 16384, f"mix_pf_{salt_base}")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            fut_dec = ex.submit(stream_chat, base, args.model, dec_p, 512, 0.0)
+            fut_dec = ex.submit(stream_chat, base, args.model, dec_p, 512, 0.0, args.timeout)
             time.sleep(0.5)
-            fut_pf = ex.submit(stream_chat, base, args.model, pf_p, 16, 0.0)
+            fut_pf = ex.submit(stream_chat, base, args.model, pf_p, 16, 0.0, args.timeout)
             r_mix_dec = fut_dec.result()
             r_mix_pf = fut_pf.result()
         mix_itls = r_mix_dec["itls_ms"]
@@ -400,6 +400,7 @@ def main() -> None:
     ap.add_argument("--mode", choices=["all", "c1", "decode", "prefill", "conc"], default="all")
     ap.add_argument("--decode-tokens", type=int, default=512)
     ap.add_argument("--max-ctx", type=int, default=131072)
+    ap.add_argument("--timeout", type=float, default=3600.0)
     args = ap.parse_args()
     out = run_suite(args)
     print(json.dumps(out, indent=2))

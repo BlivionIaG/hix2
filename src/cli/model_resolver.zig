@@ -597,8 +597,9 @@ fn prepareDirPack(
         errdefer allocator.free(served_name);
         const snap_dir_dup = try allocator.dupe(u8, effective_dir);
         errdefer allocator.free(snap_dir_dup);
-        const ret_pack = try allocator.dupe(u8, effective_dir);
-        allocator.free(pack_path);
+        const use_packed = (cfg_info.arch == .deepseek41 and !has_hf and cache_hit);
+        const ret_pack = if (use_packed) pack_path else try allocator.dupe(u8, effective_dir);
+        if (!use_packed) allocator.free(pack_path);
         return .{
             .allocator = allocator,
             .pack_path = ret_pack,
@@ -722,7 +723,6 @@ pub fn resolveAndPrepareModel(
                     tok_path = try findTokenizerInDir(allocator, io, pdir);
                 }
             }
-            if (mc.arch == .deepseek41) return error.UnsupportedPackFormat;
             return .{
                 .allocator = allocator,
                 .pack_path = try allocator.dupe(u8, pf),
@@ -762,7 +762,6 @@ pub fn resolveAndPrepareModel(
             } else if (loadConfigFromPackPath(allocator, parsed.target)) |pm| {
                 mc = pm;
             }
-            if (mc.arch == .deepseek41) return error.UnsupportedPackFormat;
             return .{
                 .allocator = allocator,
                 .pack_path = try allocator.dupe(u8, parsed.target),
@@ -1328,4 +1327,72 @@ test "defaultGgufPackPath separates distinct GGUF models and groups split shards
     defer alloc.free(s2);
     try std.testing.expectEqualStrings("/models/Qwen4-UD.gguf.hix2pack", s1);
     try std.testing.expectEqualStrings(s1, s2);
+}
+
+test "resolveOrAcquireModel supports standalone DeepSeek-V4.1 .hix2pack and pruned pack dir" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const util = @import("util");
+
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_ds41_res_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            util.common.rmdirZ(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+
+    const cfg_path = try std.fmt.allocPrintSentinel(allocator, "{s}/config.json", .{tmp_dir}, 0);
+    defer {
+        util.common.unlinkZ(cfg_path.ptr);
+        allocator.free(cfg_path);
+    }
+    const cfg_json =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek41","hidden_size":128,"num_hidden_layers":1,"num_attention_heads":4,"o_groups":4,"qk_nope_head_dim":32,"qk_rope_head_dim":32,"v_head_dim":64,"vocab_size":64,"quantization_config":{"quant_method":"mxfp4"}}
+    ;
+    const cfd = try util.common.openFd(cfg_path.ptr, .write_trunc, 0o600);
+    try util.common.writeAllFd(cfd, cfg_json);
+    util.common.closeFd(cfd);
+
+    const pack_path = try std.fmt.allocPrintSentinel(allocator, "{s}/model.hix2pack", .{tmp_dir}, 0);
+    defer {
+        util.common.unlinkZ(pack_path.ptr);
+        allocator.free(pack_path);
+    }
+    var meta: hix2pack.ModelMeta = .{};
+    meta.hidden_size = 64;
+    meta.num_layers = 1;
+    meta.vocab_size = 64;
+    const dummy: [64]u8 = @splat(1);
+    const shape = [_]usize{ 1, 64 };
+    _ = try hix2pack.writePackFile(allocator, pack_path, meta, &.{.{
+        .name = "norm.weight",
+        .dtype = .u8,
+        .shape = &shape,
+        .data = &dummy,
+    }});
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    var out_buf: [1024]u8 = undefined;
+    var ow = std.Io.Writer.fixed(&out_buf);
+
+    // 1. Standalone .hix2pack spec
+    var res_file = try resolveAndPrepareModel(allocator, io, &env_map, .{
+        .model_spec = pack_path,
+    }, &ow);
+    defer res_file.deinit();
+    try std.testing.expectEqualStrings(pack_path, res_file.pack_path);
+    try std.testing.expectEqual(model_config.ModelArch.deepseek41, res_file.config.arch);
+
+    // 2. Directory containing config.json + model.hix2pack (after pruned safetensors)
+    var res_dir = try resolveAndPrepareModel(allocator, io, &env_map, .{
+        .model_spec = tmp_dir,
+    }, &ow);
+    defer res_dir.deinit();
+    try std.testing.expectEqualStrings(pack_path, res_dir.pack_path);
+    try std.testing.expectEqual(model_config.ModelArch.deepseek41, res_dir.config.arch);
 }
