@@ -919,7 +919,8 @@ pub fn computeSoloSpecRuntimeScratchBytesForBlock(
         2 * sz_cpart + 2 * sz_cvec + total_snap + 64 * 1024;
 }
 
-/// Compute per-rank runtime scratch + snapshot pool VRAM bytes for SoloSpec.
+/// Conservative per-rank runtime scratch + snapshot pool VRAM estimate sized for MAX_SOLOSPEC_BLOCK.
+/// Callers with adapter metadata should prefer computeSoloSpecRuntimeScratchBytesForBlock(meta.cfg.block_size, ...).
 pub fn computeSoloSpecRuntimeScratchBytes(
     r: u32,
     H: u32,
