@@ -1487,10 +1487,7 @@ test "wave3c pillar 2: coarse block-max/min topk exact parity, tail regression, 
     defer allocator.free(mix_sc);
     const base_bits: u32 = @bitCast(@as(f32, 2.0));
     for (mix_sc, 0..) |*v, i| {
-        if (i % 64 == 0) v.* = -std.math.inf(f32)
-        else if (i % 64 == 1) v.* = std.math.inf(f32)
-        else if (i % 64 == 2) v.* = std.math.nan(f32)
-        else v.* = @bitCast((base_bits & 0xFFFF_FF00) | (xorshift32(&rng) & 0xFF));
+        if (i % 64 == 0) v.* = -std.math.inf(f32) else if (i % 64 == 1) v.* = std.math.inf(f32) else if (i % 64 == 2) v.* = std.math.nan(f32) else v.* = @bitCast((base_bits & 0xFFFF_FF00) | (xorshift32(&rng) & 0xFF));
     }
     const mgot = try allocator.alloc(i32, 333);
     defer allocator.free(mgot);

@@ -531,6 +531,7 @@ const DecodePatch = struct {
         kv_main_quant_i8,
         idx_score,
         idx_score_i8,
+        idx_score_i8_bn64,
         idx_score_i8_compact,
         idx_score_nax,
         idx_score_i8_crows,
@@ -643,6 +644,7 @@ pub const Ds41Kernels = struct {
     mhc_gates_p1: hal.KernelDesc,
     mhc_gates_p1_m4: ?hal.KernelDesc = null,
     mhc_gates_p1_m8: ?hal.KernelDesc = null,
+    mhc_gates_p1_pre_mix: ?hal.KernelDesc = null,
     mhc_gates_p2: hal.KernelDesc,
     mhc_pre_mix: hal.KernelDesc,
     mhc_combine: hal.KernelDesc,
@@ -655,6 +657,7 @@ pub const Ds41Kernels = struct {
     indexer_score_bm32: ?hal.KernelDesc = null,
     indexer_quant_i8: ?hal.KernelDesc = null,
     indexer_score_i8_bm64: ?hal.KernelDesc = null,
+    indexer_score_i8_bm32_bn64_h4: ?hal.KernelDesc = null,
     indexer_score_i8_compact: ?hal.KernelDesc = null,
     indexer_topk: hal.KernelDesc,
     indexer_topk_radix: ?hal.KernelDesc = null,
@@ -777,6 +780,7 @@ pub const Ds41Kernels = struct {
             .mhc_gates_p1 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1"),
             .mhc_gates_p1_m4 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m4") catch null else null,
             .mhc_gates_p1_m8 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m8") catch null else null,
+            .mhc_gates_p1_pre_mix = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_pre_mix") catch null else null,
             .mhc_gates_p2 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p2"),
             .mhc_pre_mix = try device.getKernel(mhc_mod, "hix2_ds41_mhc_pre_mix"),
             .mhc_combine = try device.getKernel(mhc_mod, "hix2_ds41_mhc_combine"),
@@ -789,6 +793,7 @@ pub const Ds41Kernels = struct {
             .indexer_score_bm32 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_bm32") catch null else null,
             .indexer_quant_i8 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_quant_i8") catch null else null,
             .indexer_score_i8_bm64 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_bm64") catch null else null,
+            .indexer_score_i8_bm32_bn64_h4 = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_bm32_bn64_h4") catch null else null,
             .indexer_score_i8_compact = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_score_i8_compact") catch null else null,
             .indexer_topk = try device.getKernel(mla_mod, "hix2_ds41_indexer_topk"),
             .indexer_topk_radix = if (!is_metal) device.getKernel(mla_mod, "hix2_ds41_indexer_topk_radix") catch null else null,
@@ -1561,7 +1566,7 @@ pub const Runner = struct {
                 .idx_sub_chunk = rk_idx_sub_chunk,
                 .scores_cap_floats = idx_sub_m * max_comp_len,
                 .cand_idx_cap = cand_idx_cap_u32,
-                .use_i8_idx = (!is_metal and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and k.indexer_score_i8_bm64 != null),
+                .use_i8_idx = (!is_metal and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and (k.indexer_score_i8_bm64 != null or k.indexer_score_i8_bm32_bn64_h4 != null)),
                 .scratch_arena = arena,
                 .ids_s = ids_s,
                 .res_va = res_va,
@@ -2357,6 +2362,39 @@ pub const Runner = struct {
         try self.tp_group.?.allReduceF16Async(vas[0..w], vas[0..w], n_elems, self.tp_queues[0..w]);
     }
 
+    fn tryAllReduceMhcCombineF16(
+        self: *Runner,
+        gates_vas: []const u64,
+        m_tokens: u32,
+        hidden: u32,
+        res_f32: u32,
+    ) !bool {
+        const w = self.ranks.len;
+        if (w <= 1 or self.is_metal or self.tp_group == null) return false;
+        const tp = &self.tp_group.?;
+        if (tp.hier_mode == .off or tp.ar_hier_mhc_f16[0] == null) return false;
+        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var res_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (0..w) |ri| {
+            in_vas[ri] = self.ranks[ri].delta_va;
+            res_vas[ri] = self.ranks[ri].res_va;
+        }
+        tp.allReduceMhcCombineF16Async(
+            in_vas[0..w],
+            null,
+            res_vas[0..w],
+            gates_vas[0..w],
+            m_tokens,
+            hidden,
+            res_f32 != 0,
+            self.tp_queues[0..w],
+        ) catch |err| switch (err) {
+            error.InvalidChunkSize, error.UnsupportedTopology => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     fn quantizeAct(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
         if (rk.w.quant_mode != .hi2_v6) return;
         const qa = abi.Hix2FwhtQuantI8Args{
@@ -3015,9 +3053,9 @@ pub const Runner = struct {
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreArgs, "max_kv_stride"), u32, max_c_rows);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreArgs, "start_pos"), u32, start_pos);
                 },
-                .idx_score_i8 => {
+                .idx_score_i8, .idx_score_i8_bn64 => {
                     const max_c_rows: u32 = (start_pos + p.m_tokens) / p.ratio;
-                    const grid_x = (max_c_rows + 127) / 128;
+                    const grid_x = if (p.kind == .idx_score_i8_bn64) (max_c_rows + 63) / 64 else (max_c_rows + 127) / 128;
                     if (g.packets.items.len > 0) {
                         const pkt = &g.packets.items[p.op_idx];
                         const wg_x = std.mem.readInt(u16, pkt[4..6], .little);
@@ -3852,11 +3890,33 @@ pub const Runner = struct {
                         .res_is_f32 = res_f32,
                         .pad0 = 0,
                     };
+                    const attn_fused_norm = (attn_fused_norm_k != null and need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120);
+                    const attn_p1_pre_mix = (!attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
                     if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                         try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
                         try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_mhc_args);
                     } else if (use_p1_r25) {
                         try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
+                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                    } else if (attn_p1_pre_mix) {
+                        try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                            .res_va = sub_res_va,
+                            .fn_va = lay.hc_attn.fn_va,
+                            .base_va = lay.hc_attn.base_va,
+                            .scale_va = lay.hc_attn.scale_va,
+                            .part_va = rk.mhc_part_va,
+                            .out_gates_va = sub_gates_va,
+                            .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                            .out_va = rk.layer_in_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .n_chunks = 64,
+                            .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                            .hc_eps = mc.hc_eps,
+                            .rms_eps = eps,
+                            .has_prev = @intFromBool(has_prev),
+                            .io_flags = if (res_f32 != 0) 3 else 0,
+                        });
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
                     } else {
                         try self.sub(rk, rk.k.mhc_gates_p1, .{ sm, 64, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
@@ -3864,7 +3924,7 @@ pub const Runner = struct {
                     }
 
                     // 2. Fused mhc_pre_mix + rmsnorm + fwht_quant
-                    if (attn_fused_norm_k != null and need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120) {
+                    if (attn_fused_norm) {
                         try self.sub(rk, attn_fused_norm_k.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                             .x_va = sub_res_va,
                             .w_va = lay.attn_norm_va,
@@ -3884,15 +3944,17 @@ pub const Runner = struct {
                             .has_prev = @intFromBool(has_prev),
                         });
                     } else {
-                        try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
-                            .res_va = sub_res_va,
-                            .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
-                            .out_va = rk.layer_in_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .has_prev = @intFromBool(has_prev),
-                            .io_flags = if (res_f32 != 0) 3 else 0,
-                        });
+                        if (!attn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                .res_va = sub_res_va,
+                                .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                .out_va = rk.layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .has_prev = @intFromBool(has_prev),
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                        }
                         try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                             .x_va = rk.layer_in_va,
                             .w_va = lay.attn_norm_va,
@@ -5112,8 +5174,12 @@ pub const Runner = struct {
             }
 
             if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, &ts_len);
+            var attn_ar_mhc_fused = false;
             if (self.ranks.len > 1) {
-                try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                attn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                if (!attn_ar_mhc_fused) {
+                    try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                }
             }
             if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
 
@@ -5143,15 +5209,17 @@ pub const Runner = struct {
                     const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
                     const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
 
-                    try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
-                        .res_va = sub_res_va,
-                        .delta_va = sub_delta_va,
-                        .gates_va = sub_gates_va,
-                        .m_tokens = sm,
-                        .hidden = h,
-                        .res_is_f32 = res_f32,
-                        .pad0 = 0,
-                    });
+                    if (!attn_ar_mhc_fused) {
+                        try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                            .res_va = sub_res_va,
+                            .delta_va = sub_delta_va,
+                            .gates_va = sub_gates_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .res_is_f32 = res_f32,
+                            .pad0 = 0,
+                        });
+                    }
 
                     const ffn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
                         .res_va = sub_res_va,
@@ -5169,11 +5237,32 @@ pub const Runner = struct {
                         .res_is_f32 = res_f32,
                         .pad0 = 0,
                     };
+                    const ffn_p1_pre_mix = (!ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
                     if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                         try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
                         try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_mhc_args);
                     } else if (use_ffn_p1_r25) {
                         try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                    } else if (ffn_p1_pre_mix) {
+                        try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                            .res_va = sub_res_va,
+                            .fn_va = lay.hc_ffn.fn_va,
+                            .base_va = lay.hc_ffn.base_va,
+                            .scale_va = lay.hc_ffn.scale_va,
+                            .part_va = rk.mhc_part_va,
+                            .out_gates_va = sub_prev_gates_va,
+                            .prev_gates_va = sub_gates_va,
+                            .out_va = rk.layer_in_va,
+                            .m_tokens = sm,
+                            .hidden = h,
+                            .n_chunks = 64,
+                            .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                            .hc_eps = mc.hc_eps,
+                            .rms_eps = eps,
+                            .has_prev = 1,
+                            .io_flags = if (res_f32 != 0) 3 else 0,
+                        });
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
                     } else {
                         try self.sub(rk, rk.k.mhc_gates_p1, .{ sm, 64, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
@@ -5199,15 +5288,17 @@ pub const Runner = struct {
                             .has_prev = 1,
                         });
                     } else {
-                        try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
-                            .res_va = sub_res_va,
-                            .prev_gates_va = sub_gates_va,
-                            .out_va = rk.layer_in_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .has_prev = 1,
-                            .io_flags = if (res_f32 != 0) 3 else 0,
-                        });
+                        if (!ffn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                .res_va = sub_res_va,
+                                .prev_gates_va = sub_gates_va,
+                                .out_va = rk.layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .has_prev = 1,
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                        }
                         try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                             .x_va = rk.layer_in_va,
                             .w_va = lay.ffn_norm_va,
@@ -5959,21 +6050,27 @@ pub const Runner = struct {
                 }
 
                 if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
+                var ffn_ar_mhc_fused = false;
                 if (self.ranks.len > 1) {
-                    try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                    ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                    if (!ffn_ar_mhc_fused) {
+                        try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                    }
                 }
                 if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
 
-                for (self.ranks, 0..) |*rk, ri| {
-                    try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
-                        .res_va = rk.res_va,
-                        .delta_va = rk.delta_va,
-                        .gates_va = cur_prev_gates_vas[ri],
-                        .m_tokens = m_tokens,
-                        .hidden = h,
-                        .res_is_f32 = res_f32,
-                        .pad0 = 0,
-                    });
+                if (!ffn_ar_mhc_fused) {
+                    for (self.ranks, 0..) |*rk, ri| {
+                        try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                            .res_va = rk.res_va,
+                            .delta_va = rk.delta_va,
+                            .gates_va = cur_prev_gates_vas[ri],
+                            .m_tokens = m_tokens,
+                            .hidden = h,
+                            .res_is_f32 = res_f32,
+                            .pad0 = 0,
+                        });
+                    }
                 }
             }
             has_prev = true;
