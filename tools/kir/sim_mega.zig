@@ -359,6 +359,9 @@ pub const MegaVm = struct {
         trace_out: ?*std.ArrayList(PhaseTrace),
     ) !void {
         for (tape) |inst| {
+            if (stop_after_phase) |stop| {
+                if (inst.phase > stop) break;
+            }
             const kind = try self.step(inst);
             if (trace_out) |tr| {
                 if (inst.dst < self.slots.len and kind != .nop and kind != .barrier and kind != .halt) {
@@ -376,9 +379,6 @@ pub const MegaVm = struct {
                 }
             }
             if (kind == .halt) break;
-            if (stop_after_phase) |stop| {
-                if (inst.phase >= stop) break;
-            }
         }
     }
 };
@@ -872,4 +872,43 @@ test "sim-mega JSON tape loader executes custom ops" {
     defer bundle.deinit(allocator);
     try bundle.vm.run(allocator, bundle.tape, null, null);
     try std.testing.expectEqualSlices(f32, &.{ 3.0, 0.0, 5.0, -2.0 }, bundle.vm.slots[2]);
+}
+
+test "sim-mega finishes all ops in stop_after_phase and bisects multi-op phases" {
+    const allocator = std.testing.allocator;
+    const ref_json =
+        \\{
+        \\  "slots": [[1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0], 4, 4],
+        \\  "ops": [
+        \\    {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 4, "phase": 0},
+        \\    {"op": "add", "dst": 3, "src_a": 2, "src_b": 1, "len": 4, "phase": 0},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    const cand_json =
+        \\{
+        \\  "slots": [[1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0], 4, 4],
+        \\  "ops": [
+        \\    {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 4, "phase": 0},
+        \\    {"op": "copy", "dst": 3, "src_a": 2, "len": 4, "phase": 0},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    var ref_b = try loadJsonTape(allocator, ref_json);
+    defer ref_b.deinit(allocator);
+    var cand_b = try loadJsonTape(allocator, cand_json);
+    defer cand_b.deinit(allocator);
+
+    var stop_vm = try ref_b.vm.clone(allocator);
+    defer stop_vm.deinit();
+    try stop_vm.run(allocator, ref_b.tape, 0, null);
+    try std.testing.expectEqualSlices(f32, &.{ 2.0, 3.0, 4.0, 5.0 }, stop_vm.slots[2]);
+    try std.testing.expectEqualSlices(f32, &.{ 3.0, 4.0, 5.0, 6.0 }, stop_vm.slots[3]);
+
+    const res = try bisectByPhase(allocator, ref_b.vm, ref_b.tape, cand_b.tape, 1e-5);
+    try std.testing.expect(!res.matched);
+    try std.testing.expectEqual(@as(?u32, 0), res.first_diverging_phase);
+    try std.testing.expectEqual(@as(?u16, 3), res.dst_slot);
 }

@@ -338,8 +338,13 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\    }}
         \\
         \\    ref_{s}(a, b, ref, m, n, k);
+        \\#ifdef HIX2_HARNESS_HAS_CANDIDATE
         \\    // TODO: launch {s} on device and copy result into `got`.
-        \\    got = ref;
+        \\#else
+        \\    std::printf("{{\"kernel\":\"{s}\",\"arch\":\"{s}\",\"status\":\"incomplete\",\"reason\":\"candidate launch not implemented\",\"flush_bytes\":%llu}}\n",
+        \\                static_cast<unsigned long long>(kCacheFlushBytes));
+        \\    return 4;
+        \\#endif
         \\
         \\    const auto t1 = std::chrono::steady_clock::now();
         \\    const double parity_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -392,6 +397,8 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
             spec.k,
             spec.kernel,
             spec.kernel,
+            spec.kernel,
+            target.name(),
             spec.kernel,
             target.name(),
             spec.kernel,
@@ -538,10 +545,13 @@ test "generateHarness emits Kernel Specification, checked_bind, 10s parity, and 
         "hix2_cache_flush_kernel",
         "201326592", // 2 * 96 MiB L3 on gfx1100
         "ref_hix2_demo_gemm",
+        "HIX2_HARNESS_HAS_CANDIDATE",
+        "\\\"status\\\":\\\"incomplete\\\"",
     };
     for (required) |tok| {
         try std.testing.expect(std.mem.indexOf(u8, code, tok) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, code, "got = ref;") == null);
 
     try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "k", .rank = 5 }));
     try std.testing.expectError(error.InvalidArgs, generateHarness(allocator, .{ .kernel = "k", .align_bytes = 12 }));
