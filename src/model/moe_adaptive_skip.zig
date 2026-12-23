@@ -19,6 +19,54 @@ const abi = @import("abi");
 pub const SKIP_EID: u32 = abi.HIX2_MOE_SKIP_EID;
 pub const MAX_STATIC_TOPK: usize = 32;
 
+pub const Hix2MoeAdaptiveSkipArgs = extern struct {
+    eids_va: u64,
+    wts_va: u64,
+    skip_mask_va: u64,
+    m_tokens: u32,
+    top_k: u32,
+    min_active: u32,
+    mode: u32,
+    base_top_p: f32,
+    min_top_p: f32,
+    entropy_gamma: f32,
+    pad: u32,
+};
+
+comptime {
+    if (@sizeOf(Hix2MoeAdaptiveSkipArgs) != 56) @compileError("Hix2MoeAdaptiveSkipArgs size mismatch");
+}
+
+pub fn buildKernelArgs(
+    cfg: AdaptiveSkipConfig,
+    eids_va: u64,
+    wts_va: u64,
+    skip_mask_va: u64,
+    m_tokens: u32,
+    top_k: u32,
+) Hix2MoeAdaptiveSkipArgs {
+    const mode_u32: u32 = switch (cfg.mode) {
+        .off => 0,
+        .auto => switch (cfg.renorm_target) {
+            .original_sum => 1,
+            .unit_sum => 2,
+        },
+    };
+    return .{
+        .eids_va = eids_va,
+        .wts_va = wts_va,
+        .skip_mask_va = skip_mask_va,
+        .m_tokens = m_tokens,
+        .top_k = top_k,
+        .min_active = @max(@as(u32, 1), cfg.min_active),
+        .mode = mode_u32,
+        .base_top_p = cfg.base_top_p,
+        .min_top_p = cfg.min_top_p,
+        .entropy_gamma = cfg.entropy_gamma,
+        .pad = 0,
+    };
+}
+
 pub const MoeAdaptiveSkipMode = enum(u8) {
     off = 0,
     auto = 1,
@@ -583,4 +631,12 @@ test "FateLookaheadPredictor recall, ring wrap-around, reset, and shallow bias w
     var lw1: [1]f32 = undefined;
     computeShallowBiasLayerWeights(&lw1, 0.5);
     try std.testing.expectEqual(@as(f32, 1.0), lw1[0]);
+
+    const ka = buildKernelArgs(.{ .mode = .auto, .renorm_target = .original_sum }, 0x1000, 0x2000, 0, 4, 8);
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(Hix2MoeAdaptiveSkipArgs));
+    try std.testing.expectEqual(@as(u32, 1), ka.mode);
+    try std.testing.expectEqual(@as(u32, 4), ka.m_tokens);
+    try std.testing.expectEqual(@as(u32, 8), ka.top_k);
+    const ka_off = buildKernelArgs(.{ .mode = .off }, 0x1000, 0x2000, 0, 4, 8);
+    try std.testing.expectEqual(@as(u32, 0), ka_off.mode);
 }

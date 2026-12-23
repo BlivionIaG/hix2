@@ -7,6 +7,7 @@ const vcn = @import("../hal/vcn.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
+const moe_adaptive_skip = @import("../model/moe_adaptive_skip.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
@@ -712,6 +713,7 @@ pub const CommonServeOpts = struct {
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
+    moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     cpu_threads: usize = 0,
 };
 
@@ -1795,6 +1797,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
         .moe_topk_override = c.moe_topk,
         .moe_token_alpha = c.moe_token_alpha,
+        .moe_adaptive_skip = c.moe_adaptive_skip,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
     if (q4_eng.vision != null) {
@@ -1914,6 +1917,7 @@ pub fn resolveDs41HostRamCheck(
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: deepseek41 serving requires --model <dir|repo|pack>\n", .{});
@@ -2375,6 +2379,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -2556,6 +2561,13 @@ pub fn rejectMistral5OnlyServeOpts(no_vision: bool, mtp_steps_explicit: bool, ou
     }
     if (mtp_steps_explicit) {
         try out.print("Error: --mtp-steps is currently supported on mistral5 only\n", .{});
+        return error.InvalidArgs;
+    }
+}
+
+fn rejectNonQwen4AdaptiveSkip(mode: moe_adaptive_skip.MoeAdaptiveSkipMode, out: anytype) !void {
+    if (mode != .off) {
+        try out.print("Error: --moe-adaptive-skip auto is currently supported on qwen4_moe only\n", .{});
         return error.InvalidArgs;
     }
 }
@@ -2758,6 +2770,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
         return error.InvalidArgs;
@@ -3153,6 +3166,7 @@ pub fn selectInkling2RuntimePrefillChunk(
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -3871,6 +3885,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     var pack = Inkling2PackSizing{};
     if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);

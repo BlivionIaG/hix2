@@ -227,6 +227,7 @@ fn makeCommonServeOpts(
         .moe_topk = cli.moe_topk,
         .moe_token_alpha = cli.moe_token_alpha,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
+        .moe_adaptive_skip = cli.moe_adaptive_skip,
         .cpu_threads = cli.cpu_threads,
         .prefill_chunk_opt = cli.prefill_chunk_opt,
     };
