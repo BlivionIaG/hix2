@@ -1965,6 +1965,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_dspark_kv_commit", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_dspark_sparse_attn", .max_vgprs = "112", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_dspark_markov_bias", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_dspark_markov_bias_step", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_dspark_confidence", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mxfp_moe_sort", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_safe_scale_f32_to_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -2068,6 +2069,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_rmsnorm", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_gates", .max_vgprs = if (is_rdna3) "88" else "72", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_gates_p1", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_mhc_gates_p1_m4", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_mhc_gates_p1_m8", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_gates_p2", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_pre_mix", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_combine", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -2118,6 +2121,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_router_p2", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_router_gemm_bf16", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_router_gemm_i8", .max_vgprs = "96", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_router_quant_x_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_clamped_swiglu", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_moe_accum", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_dense_bf16_gemv", .max_vgprs = "48", .require_insns = &.{"global_load_.*slc"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -2741,6 +2745,17 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    const fitq2_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/fitq2.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+            },
+        }),
+    });
     const solospec_adapter_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/solospec_adapter.zig"),
@@ -2883,6 +2898,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq_tests).step);
+    test_step.dependOn(&b.addRunArtifact(fitq2_tests).step);
     test_step.dependOn(&b.addRunArtifact(solospec_adapter_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);
@@ -2900,6 +2916,20 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(spec_verify_core_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_rollback_core_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_depth_controller_tests).step);
+    const kir_persistent_host_test = b.addExecutable(.{
+        .name = "test_kir_persistent_host",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libcpp = true,
+        }),
+    });
+    kir_persistent_host_test.root_module.addIncludePath(b.path("kernels/hip/common"));
+    kir_persistent_host_test.root_module.addCSourceFiles(.{
+        .files = &.{"kernels/hip/common/test_kir_persistent_host.cpp"},
+        .flags = &.{ "-std=c++17", "-DHIX2_KIR_HOST_TEST=1" },
+    });
+    test_step.dependOn(&b.addRunArtifact(kir_persistent_host_test).step);
     test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
 }
