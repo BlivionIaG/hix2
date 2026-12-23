@@ -474,12 +474,33 @@ pub fn bisectByPhaseWithVms(
             };
         }
     }
-    if (ref_tape.len == 0 and cand_tape.len == 0) return .{ .matched = true };
-
     var rv = try ref_initial_vm.clone(allocator);
     defer rv.deinit();
     var cv = try cand_initial_vm.clone(allocator);
     defer cv.deinit();
+
+    // Compare initial slot values before executing (or returning early for empty tapes).
+    {
+        var slot: u16 = 0;
+        while (slot < @min(rv.slots.len, cv.slots.len)) : (slot += 1) {
+            const cmp = compareSlots(rv, cv, slot, tol);
+            if (!cmp.ok) {
+                return .{
+                    .matched = false,
+                    .first_diverging_phase = 0,
+                    .op = null,
+                    .dst_slot = slot,
+                    .first_bad_elem = cmp.first_bad,
+                    .ref_val = cmp.ref_v,
+                    .cand_val = cmp.cand_v,
+                    .max_abs_diff = cmp.max_abs,
+                    .max_rel_diff = cmp.max_rel,
+                    .non_finite = cmp.non_finite,
+                };
+            }
+        }
+    }
+    if (ref_tape.len == 0 and cand_tape.len == 0) return .{ .matched = true };
 
     var r_idx: usize = 0;
     var c_idx: usize = 0;
@@ -496,31 +517,46 @@ pub fn bisectByPhaseWithVms(
         else
             cand_tape[c_idx].phase;
 
+        const r_start = r_idx;
         while (!r_halted and r_idx < ref_tape.len and ref_tape[r_idx].phase == phase) : (r_idx += 1) {
             if (try rv.step(ref_tape[r_idx]) == .halt) r_halted = true;
         }
+        const r_end = r_idx;
+
+        const c_start = c_idx;
         while (!c_halted and c_idx < cand_tape.len and cand_tape[c_idx].phase == phase) : (c_idx += 1) {
             if (try cv.step(cand_tape[c_idx]) == .halt) c_halted = true;
         }
+        const c_end = c_idx;
 
         var slot: u16 = 0;
         while (slot < @min(rv.slots.len, cv.slots.len)) : (slot += 1) {
             const cmp = compareSlots(rv, cv, slot, tol);
             if (!cmp.ok) {
+                // Only attribute `op` when a single non-control writer touched `slot` in this phase.
                 var op_kind: ?MegaOpKind = null;
-                for (ref_tape) |op| {
-                    if (op.phase == phase and op.dst == slot) {
-                        op_kind = MegaOpKind.fromByte(op.op);
-                        break;
+                var ref_writers: usize = 0;
+                for (ref_tape[r_start..r_end]) |op| {
+                    const k = MegaOpKind.fromByte(op.op) orelse continue;
+                    if (k == .nop or k == .barrier or k == .halt) continue;
+                    if (op.dst == slot) {
+                        ref_writers += 1;
+                        op_kind = k;
                     }
                 }
-                if (op_kind == null) {
-                    for (cand_tape) |op| {
-                        if (op.phase == phase and op.dst == slot) {
-                            op_kind = MegaOpKind.fromByte(op.op);
-                            break;
+                if (ref_writers > 1) {
+                    op_kind = null;
+                } else if (ref_writers == 0) {
+                    var cand_writers: usize = 0;
+                    for (cand_tape[c_start..c_end]) |op| {
+                        const k = MegaOpKind.fromByte(op.op) orelse continue;
+                        if (k == .nop or k == .barrier or k == .halt) continue;
+                        if (op.dst == slot) {
+                            cand_writers += 1;
+                            op_kind = k;
                         }
                     }
+                    if (cand_writers > 1) op_kind = null;
                 }
                 return .{
                     .matched = false,
@@ -711,12 +747,13 @@ fn injectFaultCopy(allocator: std.mem.Allocator, ref_tape: []const Hix2MegaTapeO
     errdefer allocator.free(cand);
     var injected = false;
     for (cand) |*op| {
-        if (op.phase == fault_phase) {
-            op.op = @backingInt(MegaOpKind.scale);
-            op.imm_f32 = 1.25;
-            injected = true;
-            break;
-        }
+        if (op.phase != fault_phase) continue;
+        const kind = MegaOpKind.fromByte(op.op) orelse continue;
+        if (kind == .nop or kind == .barrier or kind == .halt or op.len == 0) continue;
+        op.op = @backingInt(MegaOpKind.scale);
+        op.imm_f32 = 1.25;
+        injected = true;
+        break;
     }
     if (!injected) return error.PhaseNotFound;
     return cand;
@@ -1039,4 +1076,56 @@ test "sim-mega honors candidate initial slots and rejects missing fault phase" {
     try std.testing.expectEqual(@as(?u16, 0), r2.dst_slot);
 
     try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, ref_b.tape, 999));
+    // Phase 1 is a control `halt` (len=0) and must not silently become a no-op fault.
+    try std.testing.expectError(error.PhaseNotFound, injectFaultCopy(allocator, ref_b.tape, 1));
+
+    // Empty tapes still compare initial VM states.
+    const empty_ref =
+        \\{"slots": [[1.0, 2.0]], "ops": []}
+    ;
+    const empty_cand =
+        \\{"slots": [[9.0, 2.0]], "ops": []}
+    ;
+    var er = try loadJsonTape(allocator, empty_ref);
+    defer er.deinit(allocator);
+    var ec = try loadJsonTape(allocator, empty_cand);
+    defer ec.deinit(allocator);
+    const r3 = try bisectByPhaseWithVms(allocator, er.vm, ec.vm, er.tape, ec.tape, 1e-5);
+    try std.testing.expect(!r3.matched);
+    try std.testing.expectEqual(@as(?u32, 0), r3.first_diverging_phase);
+    try std.testing.expectEqual(@as(?MegaOpKind, null), r3.op);
+    try std.testing.expectEqual(@as(?u16, 0), r3.dst_slot);
+
+    // Multi-writer same-phase slot avoids attributing divergence to a `nop` or first writer.
+    const mw_ref =
+        \\{
+        \\  "slots": [[1.0, 2.0], [1.0, 1.0], 2],
+        \\  "ops": [
+        \\    {"op": "nop", "phase": 0},
+        \\    {"op": "copy", "dst": 2, "src_a": 0, "len": 2, "phase": 0},
+        \\    {"op": "add", "dst": 2, "src_a": 0, "src_b": 1, "len": 2, "phase": 0},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    const mw_cand =
+        \\{
+        \\  "slots": [[1.0, 2.0], [1.0, 1.0], 2],
+        \\  "ops": [
+        \\    {"op": "nop", "phase": 0},
+        \\    {"op": "copy", "dst": 2, "src_a": 0, "len": 2, "phase": 0},
+        \\    {"op": "copy", "dst": 2, "src_a": 0, "len": 2, "phase": 0},
+        \\    {"op": "halt", "phase": 1}
+        \\  ]
+        \\}
+    ;
+    var mr = try loadJsonTape(allocator, mw_ref);
+    defer mr.deinit(allocator);
+    var mc = try loadJsonTape(allocator, mw_cand);
+    defer mc.deinit(allocator);
+    const r4 = try bisectByPhaseWithVms(allocator, mr.vm, mc.vm, mr.tape, mc.tape, 1e-5);
+    try std.testing.expect(!r4.matched);
+    try std.testing.expectEqual(@as(?u32, 0), r4.first_diverging_phase);
+    try std.testing.expectEqual(@as(?MegaOpKind, null), r4.op);
+    try std.testing.expectEqual(@as(?u16, 2), r4.dst_slot);
 }
