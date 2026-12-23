@@ -1,7 +1,7 @@
 //! Calibration-free `ACE`/`ASET` adaptive expert skipping + `Fate` cross-layer gate lookahead.
 //!
 //! Design:
-//!   - Default mode is `.off` (`--moe-adaptive-skip off`, `HIX2_MOE_ADAPTIVE_SKIP=0`) — bit-identical
+//!   - Default mode is `.off` (`--moe-adaptive-skip off`) — bit-identical
 //!     pass-through with zero changes to routed IDs or weights.
 //!   - In `.auto` mode, per-token Shannon entropy `H_norm = H(p) / ln(valid_k)` scales the active
 //!     nucleus threshold monotonically from `min_top_p` (peaked/confident routing -> skips more) to
