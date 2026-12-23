@@ -867,6 +867,7 @@ test "emit matches repo hix2_arch_spec.h, src/gpu/arch_spec.zig, and dense_gemm.
         "hix2_solospec_lora_up_add_f16",
         "hix2_solospec_carry_part_f32",
         "hix2_solospec_carry_final_f32",
+        "hix2_solospec_carry_tp_merge_f32",
     }) |sym| {
         try std.testing.expect(std.mem.indexOf(u8, ss_src, sym) != null);
     }

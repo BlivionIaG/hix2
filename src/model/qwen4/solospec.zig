@@ -8,6 +8,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const adapter_mod = @import("../../loader/solospec_adapter.zig");
@@ -25,7 +26,14 @@ pub const CARRY_TOPK: usize = abi.HIX2_SOLOSPEC_CARRY_TOPK;
 pub const CARRY_PARTS: usize = abi.HIX2_SOLOSPEC_CARRY_PARTS;
 pub const NUM_VERIFY_BANKS: usize = abi.HIX2_QWEN4_VERIFY_BANKS;
 pub const NUM_BANK_POOLS: usize = NUM_VERIFY_BANKS - 1;
+pub const MIN_SNAP_BANKS: usize = @max(@as(usize, 4), NUM_VERIFY_BANKS / 2);
 const SNAP_COPY_CHUNK_BYTES: usize = 256 * 1024;
+
+comptime {
+    if (@sizeOf(abi.Hix2SoloSpecLoraDownArgs) != 48) @compileError("Hix2SoloSpecLoraDownArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecLoraUpAddArgs) != 56) @compileError("Hix2SoloSpecLoraUpAddArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoloSpecCarryTpMergeArgs) != 72) @compileError("Hix2SoloSpecCarryTpMergeArgs size mismatch");
+}
 
 pub const LoraSliceDevice = struct {
     a_va: u64 = 0,
@@ -174,7 +182,9 @@ pub const SoloSpecRankRuntime = struct {
             lora_vram += std.mem.alignForward(usize, @as(usize, p.r) * dims.in_dim * 2, 256) + 256;
             lora_vram += std.mem.alignForward(usize, @as(usize, dims.out_dim) * p.r * 2, 256) + 256;
         }
-        const runtime_scratch = adapter_mod.computeSoloSpecRuntimeScratchBytes(
+        const block_cap: usize = @max(@as(usize, 2), @min(@as(usize, bundle.cfg.block_size), MAX_SOLOSPEC_BLOCK));
+        const runtime_scratch = adapter_mod.computeSoloSpecRuntimeScratchBytesForBlock(
+            block_cap,
             bundle.cfg.r,
             H,
             v_loc,
@@ -205,7 +215,7 @@ pub const SoloSpecRankRuntime = struct {
             const b_dev = try arena.alloc(@max(b_slice_host.data.len * 2, 64), 256);
             try arena.copyIn(device, b_dev, std.mem.sliceAsBytes(b_slice_host.data));
 
-            const pi = @intFromEnum(p.proj);
+            const pi = @backingInt(p.proj);
             layers[p.layer_idx].projs[pi] = .{
                 .a_va = a_dev.va,
                 .b_va = b_dev.va,
@@ -218,15 +228,15 @@ pub const SoloSpecRankRuntime = struct {
             layers[p.layer_idx].has_any = true;
         }
 
-        const sz_mid = MAX_SOLOSPEC_BLOCK * @as(usize, bundle.cfg.r) * 2 + 256;
-        const sz_in_ids = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-        const sz_in_wts = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-        const sz_vfh = MAX_SOLOSPEC_BLOCK * @as(usize, H) * 2 + 256;
-        const sz_logits = MAX_SOLOSPEC_BLOCK * v_loc * 4 + 256;
-        const sz_preds = MAX_SOLOSPEC_BLOCK * 4 + 256;
-        const sz_argmax = MAX_SOLOSPEC_BLOCK * 64 * 4 + 256;
-        const sz_cpart = MAX_SOLOSPEC_BLOCK * CARRY_PARTS * CARRY_TOPK * 4 + 256;
-        const sz_cvec = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
+        const sz_mid = block_cap * @as(usize, bundle.cfg.r) * 2 + 256;
+        const sz_in_ids = block_cap * CARRY_TOPK * 4 + 256;
+        const sz_in_wts = block_cap * CARRY_TOPK * 4 + 256;
+        const sz_vfh = block_cap * @as(usize, H) * 2 + 256;
+        const sz_logits = block_cap * v_loc * 4 + 256;
+        const sz_preds = block_cap * 4 + 256;
+        const sz_argmax = block_cap * 64 * 4 + 256;
+        const sz_cpart = block_cap * CARRY_PARTS * CARRY_TOPK * 4 + 256;
+        const sz_cvec = block_cap * CARRY_TOPK * 4 + 256;
         const lora_mid = try arena.alloc(sz_mid, 256);
         const draft_in_ids_dev = try arena.alloc(sz_in_ids, 256);
         const draft_in_wts_dev = try arena.alloc(sz_in_wts, 256);
@@ -635,10 +645,16 @@ pub const SoloSpecRuntime = struct {
     ) !bool {
         const rr = &self.ranks[r_idx];
         if (layer_idx >= rr.layers.len) return false;
-        const sl = rr.layers[layer_idx].projs[@intFromEnum(proj)];
+        const sl = rr.layers[layer_idx].projs[@backingInt(proj)];
         if (!sl.active or m_tokens == 0) return false;
 
         const row_start: u32 = if (self.cfg.lora_off_at_seed) 1 else 0;
+        const arch = arch_spec.specForGfxTarget(device.gfxTarget(rk.dev_idx));
+        // Must match HIX2_RDNA3 in kernels/hip/common/hix2_rdna.h (gfx1100..gfx1103).
+        const use_wmma_tile = (arch.id == .gfx1100 or arch.id == .gfx1101) and arch.has_wmma_f16;
+        const tile_m: u32 = if (use_wmma_tile) @intCast(arch.wmma_mnk.m) else 8;
+        const n_per_cta: u32 = if (use_wmma_tile) @as(u32, @intCast(arch.wmma_mnk.n)) * 4 else 4;
+        const grid_y: u32 = (m_tokens + tile_m - 1) / tile_m;
         const down_args = abi.Hix2SoloSpecLoraDownArgs{
             .x_va = x_va,
             .lora_a_va = sl.a_va,
@@ -648,12 +664,12 @@ pub const SoloSpecRuntime = struct {
             .in_dim = sl.in_dim,
             .rank = sl.r,
             .x_stride = x_stride,
-            .pad = 0,
+            .row_end = 0,
         };
         try device.submitKernelEx(
             rk.q,
             rk.k.solospec.lora_down,
-            .{ (sl.r + 3) / 4, m_tokens, 1 },
+            .{ (sl.r + n_per_cta - 1) / n_per_cta, grid_y, 1 },
             .{ 128, 1, 1 },
             0,
             std.mem.asBytes(&down_args),
@@ -672,12 +688,12 @@ pub const SoloSpecRuntime = struct {
             .y_stride = y_stride,
             .y_row_off = 0,
             .scale = sl.scaling,
-            .pad = 0,
+            .row_end = 0,
         };
         try device.submitKernelEx(
             rk.q,
             rk.k.solospec.lora_up_add,
-            .{ (sl.out_dim + 3) / 4, m_tokens, 1 },
+            .{ (sl.out_dim + n_per_cta - 1) / n_per_cta, grid_y, 1 },
             .{ 128, 1, 1 },
             0,
             std.mem.asBytes(&up_args),
@@ -689,7 +705,7 @@ pub const SoloSpecRuntime = struct {
 
     pub fn layerHasLoraProj(self: *const SoloSpecRuntime, layer_idx: usize, proj: adapter_mod.ProjectionKind) bool {
         if (self.ranks.len == 0 or layer_idx >= self.ranks[0].layers.len) return false;
-        return self.ranks[0].layers[layer_idx].projs[@intFromEnum(proj)].active;
+        return self.ranks[0].layers[layer_idx].projs[@backingInt(proj)].active;
     }
 
     fn uploadDraftInputs(
@@ -722,18 +738,25 @@ pub const SoloSpecRuntime = struct {
         const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
         const rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
         const max_room: usize = @min(rem_toks, rem_seq);
-        const cfg_block: usize = @min(@as(usize, self.cfg.block_size), MAX_SOLOSPEC_BLOCK);
         const mc = &engine.w.mc;
-        var block_w: usize = @min(cfg_block, @min(max_room, @as(usize, engine.cfg.max_chunk)));
+        var min_nv: usize = std.math.maxInt(usize);
         if (engine.w.expert_pager) |*ep0| {
-            const top_k_moe: usize = @max(@as(usize, 1), @as(usize, mc.activeMoeTopk()));
-            var min_nv: usize = std.math.maxInt(usize);
             for (0..engine.w.layers.len) |l| {
                 min_nv = @min(min_nv, ep0.layerVramSlots(l));
             }
-            block_w = @min(block_w, min_nv / top_k_moe);
         }
+        const block_w: usize = adapter_mod.clampBlockSize(
+            self.cfg.block_size,
+            max_room,
+            @as(usize, engine.cfg.max_chunk),
+            sl.processed_pos + 1,
+            engine.w.expert_pager != null,
+            min_nv,
+            mc.activeMoeTopk(),
+            engine.cfg.solospec_lossy_topk,
+        );
         if (block_w < 2 or sl.processed_pos + block_w + 1 >= engine.cfg.max_seq_len) return false;
+        const snap_sched = adapter_mod.StrideBankSchedule.plan(block_w, MIN_SNAP_BANKS, NUM_VERIFY_BANKS);
 
         const k_draft: usize = block_w - 1;
         const w: usize = @intCast(engine.tp_world);
@@ -842,9 +865,20 @@ pub const SoloSpecRuntime = struct {
             });
         }
 
+        const need_p2p_draft = block_w * CARRY_PARTS * 1 * 8;
+        const need_p2p_verify = block_w * CARRY_PARTS * topk * 8;
+        const use_gpu_tp_carry_draft: bool = (w > 1) and blk_tpd: {
+            if (engine.tp_group) |*tpg| break :blk_tpd (need_p2p_draft <= tpg.max_bytes);
+            break :blk_tpd false;
+        };
+        const use_gpu_tp_carry_verify: bool = (w > 1) and blk_tpv: {
+            if (engine.tp_group) |*tpg| break :blk_tpv (need_p2p_verify <= tpg.max_bytes);
+            break :blk_tpv false;
+        };
+
         var draft_toks: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
         if (!is_stoch) {
-            if (w == 1) {
+            if (w == 1 or use_gpu_tp_carry_draft) {
                 if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
                 const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].draft_preds_host.host_ptr.?));
                 for (0..k_draft) |di| {
@@ -959,8 +993,8 @@ pub const SoloSpecRuntime = struct {
             .solospec_carry_topk = @intCast(topk),
             .solospec_carry_part_vals_vas = if (!is_stoch) v_cpart_v_vas else @splat(0),
             .solospec_carry_part_ids_vas = if (!is_stoch) v_cpart_i_vas else @splat(0),
-            .solospec_carry_ids_vas = if (!is_stoch and w == 1) v_cids_vas else @splat(0),
-            .solospec_carry_wts_vas = if (!is_stoch and w == 1) v_cwts_vas else @splat(0),
+            .solospec_carry_ids_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cids_vas else @splat(0),
+            .solospec_carry_wts_vas = if (!is_stoch and (w == 1 or use_gpu_tp_carry_verify)) v_cwts_vas else @splat(0),
         });
 
         var ver_preds: [MAX_SOLOSPEC_BLOCK]u32 = @splat(0);
@@ -973,7 +1007,7 @@ pub const SoloSpecRuntime = struct {
             if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
             const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].verify_preds_host.host_ptr.?));
             @memcpy(ver_preds[0..block_w], p_ptr[0..block_w]);
-            if (w == 1) {
+            if (w == 1 or use_gpu_tp_carry_verify) {
                 const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
                 const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
                 @memcpy(ver_carry_ids[0 .. block_w * CARRY_TOPK], cid_ptr[0 .. block_w * CARRY_TOPK]);
@@ -1044,28 +1078,40 @@ pub const SoloSpecRuntime = struct {
             }
             self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
         } else if (commit_n < block_w) {
+            // Bank 0 (`draft_snap_pool`) is always populated; banks 1..num_banks-1 are enabled
+            // once per-layer stride-snapshot hooks populate them (bounded 0..3 tok replay at S<=32).
+            const valid_snap_mask: u64 = 1;
+            const snap_bank = snap_sched.bestValidBankForCommit(commit_n, valid_snap_mask);
+            const snap_off = snap_sched.bankPosOffset(snap_bank);
+            const replay_cnt = commit_n - snap_off;
             sl.history.items.len = orig_hist_len + n_accepted;
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
-                try rr.submitPoolStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, q_pipe);
+                if (snap_bank == 0) {
+                    try rr.submitPoolStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], rr.draft_snap_pool.va, false, q_pipe);
+                } else {
+                    try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], @intCast(snap_bank), false, q_pipe);
+                }
                 try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
             }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
             }
-            engine.truncateSequenceAllRanks(sl.slot_idx, pos_before);
+            engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + snap_off);
 
-            engine.batch_items[0] = .{
-                .sl = sl,
-                .tokens = ver_in[0..commit_n],
-                .pos_start = @intCast(pos_before),
-                .do_sample = false,
-                .sampling = sl.sampling,
-            };
-            var dummy_out: [1]u32 = .{0};
-            try engine.forwardBatch(engine.batch_items[0..1], &dummy_out);
+            if (replay_cnt > 0) {
+                engine.batch_items[0] = .{
+                    .sl = sl,
+                    .tokens = ver_in[snap_off .. snap_off + replay_cnt],
+                    .pos_start = @intCast(pos_before + snap_off),
+                    .do_sample = false,
+                    .sampling = sl.sampling,
+                };
+                var dummy_out: [1]u32 = .{0};
+                try engine.forwardBatch(engine.batch_items[0..1], &dummy_out);
+            }
         }
 
         sl.processed_pos = pos_before + commit_n;
