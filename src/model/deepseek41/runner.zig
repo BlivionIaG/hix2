@@ -226,8 +226,9 @@ pub const KvState = struct {
                 ring_vram = @intCast(pl.vram_total_bytes);
             } else |_| {}
         }
+        const metal_extra: usize = if (backend_kind == .metal) estimateMetalExtraBytes(mc, rcfg) else 0;
         return .{
-            .arena_bytes = win_bytes + backup_bytes + comp_bytes + 1024 * 1024,
+            .arena_bytes = win_bytes + backup_bytes + comp_bytes + metal_extra + 1024 * 1024,
             .ring_bytes = ring_vram,
         };
     }
@@ -302,7 +303,7 @@ pub const KvState = struct {
             .allow_no_engram = rcfg.allow_no_engram,
             .kv_resident_tokens = rcfg.kv_resident_tokens,
             .kv_i8 = use_kv_i8,
-        }, spec0, if (is_mtl) .metal else if (is_cpu) .cpu else .kfd_aql) + (if (use_metal_extra) estimateMetalExtraBytes(mc, rcfg) else 0);
+        }, spec0, if (is_mtl) .metal else if (is_cpu) .cpu else .kfd_aql);
         const crs: u32 = if (use_metal_extra and mc.candidate_topk_blocks > 0 and mc.candidate_topk_blocks <= 2048 and mc.candidate_block_size > 0)
             mc.candidate_topk_blocks * mc.candidate_block_size
         else
@@ -6986,6 +6987,16 @@ test "deepseek41 KvState ring-backed arena sizing avoids double-reserving full m
     try std.testing.expect(ring_split.ring_bytes > 0);
     try std.testing.expect(ring_split.arena_bytes < full);
     try std.testing.expect(ring_total < full);
+}
+
+test "deepseek41 KvState Metal estimate includes extra int8 and topk workspace" {
+    const mc = ds41_cfg.defaultModelConfig();
+    const spec = arch_spec.specFor(.gfx1030);
+    const rcfg: RunnerConfig = .{ .max_seq_len = 262_144, .kv_resident_tokens = 0 };
+    const metal_arena = KvState.estimateArenaBytesForArch(&mc, rcfg, spec, .metal);
+    const metal_total = KvState.estimateBytesForArch(&mc, rcfg, spec, .metal);
+    try std.testing.expectEqual(metal_arena, metal_total);
+    try std.testing.expect(metal_arena > KvState.estimateMetalExtraBytes(&mc, rcfg));
 }
 
 test "deepseek41 ringSubBatchTokens partitions prefill batches exceeding n_ring_slots" {
