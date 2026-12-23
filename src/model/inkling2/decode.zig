@@ -1632,12 +1632,20 @@ pub const MegaModel = struct {
         };
 
         if (host_embed) {
-            const emb_bytes = try stream.readEntryAlloc(allocator, "embed_tokens.weight");
-            defer allocator.free(emb_bytes);
-            const aligned_emb = std.mem.alignForward(usize, @max(emb_bytes.len, 64), 4096);
+            const emb_ent = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
+            const emb_len: usize = @intCast(emb_ent.byte_len);
+            const aligned_emb = std.mem.alignForward(usize, @max(emb_len, 64), 4096);
             const hbuf = try device.allocMem(dev_idx, aligned_emb, .host_pinned);
             errdefer device.freeMem(hbuf);
-            try device.copyH2D(hbuf, 0, emb_bytes);
+            if (hbuf.host_ptr) |hp| {
+                if (emb_len > 0) try stream.readEntryInto(emb_ent, hp[0..emb_len]);
+                if (aligned_emb > emb_len) @memset(hp[emb_len..aligned_emb], 0);
+                if (stream.drop_page_cache) stream.dropEntryPageCache(emb_ent);
+            } else {
+                const emb_bytes = try stream.readEntryAlloc(allocator, "embed_tokens.weight");
+                defer allocator.free(emb_bytes);
+                try device.copyH2D(hbuf, 0, emb_bytes);
+            }
             self.host_embed_buf = hbuf;
             self.embed_table_va = hbuf.va;
         } else {
