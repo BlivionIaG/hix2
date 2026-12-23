@@ -2683,11 +2683,7 @@ __device__ __forceinline__ void kir_mxfp8_w8a8_sdot4_gemm_64x128_impl(Hix2Mxfp8G
             #pragma unroll
             for (int c = 0; c < 8; ++c) tmp[r][c] = 0;
 
-#if defined(HIX2_RDNA3)
         #pragma unroll 2
-#else
-        #pragma unroll 4
-#endif
         for (uint32_t kk = 0u; kk < 8u; ++kk) {
             const uint4 ar = *reinterpret_cast<const uint4*>(&s_a[kk][swz_idx(kk, m_lds)]);
             const int32_t av[4] = {
