@@ -1,11 +1,14 @@
 //! Host-RAM MLA compressed KV mirror + per-owner VRAM CLOCK ring ("mla_kvstream")
-//! for DeepSeek-V4.1-Flash (`deepseek41`) on discrete RDNA GPUs.
+//! for discrete RDNA GPUs, parameterized dynamically from `ModelConfig`,
+//! `HIX2-KIR` (`arch_spec.zig`), and ABI descriptors (`hix2_dsv41_kvstream_abi.h`).
 //!
-//! Because `main_kv` stores compressed 512-dim FP16 latent rows (`B=1` row =
-//! `1024 B` = exact Wave32 burst: 32 lanes x 2 x `uint4`), streaming individual
-//! selected rows suffers zero block amplification while allowing heterogeneous
-//! per-owner capacities (e.g., `[cap/2, cap/2, cap/2, cap/1]`) to stay in
-//! pinned GPU-cached host RAM (`.host_gpu_cached`) backed by small VRAM rings.
+//! Zero model-specific constants are hardcoded here:
+//!   - Owner count and per-owner compression ratios (`[2, 2, 2, 1]`, `[1, 4, 16, 64]`,
+//!     etc.) are derived directly from `ModelConfig.kv_source_layer_ids` and
+//!     `ModelConfig.compress_ratios`.
+//!   - Row byte widths are derived from `ModelConfig.head_dim * elem_bytes`.
+//!   - `index_topk`, `n_ring_slots`, `indexer_sub_chunk`, `max_batch_slots`, and
+//!     copy-miss CTA counts are derived from `ModelConfig` + `arch_spec.ArchSpec`.
 //!
 //! Disabled on Metal unified memory (`BackendKind.metal` / `METAL_GFX_TARGET`),
 //! where DRAM and GPU share a single physical pool and ring mirroring adds pure
@@ -13,16 +16,13 @@
 
 const std = @import("std");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
+const model_config = @import("../../loader/model_config.zig");
 const sparse_kv_ring = @import("../../mem/sparse_kv_ring.zig");
 
 pub const BLOCK_SIZE: u32 = 1;
-pub const DEFAULT_HEAD_DIM: u32 = 512;
-pub const DEFAULT_ROW_BYTES: usize = 1024;
 pub const CTL_LEN: usize = sparse_kv_ring.CTL_LEN;
-pub const MAX_OWNERS: usize = 16;
-pub const MAX_COPY_CTAS: u32 = 64;
-pub const DEFAULT_MAX_BATCH_SLOTS: usize = 64;
-pub const INDEXER_SUB_CHUNK: u32 = 64;
+pub const MAX_OWNERS: usize = @typeInfo(@FieldType(model_config.ModelConfig, "kv_source_layer_ids")).array.len;
 pub const INVALID_ROW: i32 = -1;
 
 pub const Stats = sparse_kv_ring.Stats;
@@ -82,8 +82,11 @@ comptime {
 
 pub const Config = struct {
     dev_idx: u32 = 0,
-    head_dim: u32 = DEFAULT_HEAD_DIM,
-    max_items: usize = DEFAULT_MAX_BATCH_SLOTS,
+    head_dim: u32,
+    elem_bytes: u32,
+    max_items: usize,
+    arch: arch_spec.ArchSpec = arch_spec.specFor(.gfx1030),
+    live_num_cus: u32 = 0,
     vram_kind: hal.MemKind = .device_cached,
     host_headroom_bytes: u64 = 8 * 1024 * 1024 * 1024,
     skip_mem_available_check: bool = false,
@@ -93,6 +96,7 @@ pub const StreamPlan = struct {
     enabled: bool = false,
     n_owners: usize = 0,
     row_bytes: usize = 0,
+    index_topk: u32 = 0,
     owner_ratios: [MAX_OWNERS]u32 = @splat(1),
     owner_host_rows: [MAX_OWNERS]usize = @splat(0),
     owner_ring_slots: [MAX_OWNERS]usize = @splat(0),
@@ -111,28 +115,71 @@ pub inline fn isUnifiedMemoryTarget(gfx_target: u32) bool {
     return gfx_target == hal.METAL_GFX_TARGET;
 }
 
-pub inline fn rowBytes(head_dim: u32) usize {
-    return @as(usize, head_dim) * 2;
+pub inline fn elemBytesForFormat(fmt: model_config.KvLatentFormat) u32 {
+    return switch (fmt) {
+        .bf16 => 2,
+        .e4m3_e4m3_16, .e4m3_ue8m0_32 => 1,
+    };
 }
 
-/// Host row capacity for one owner, matching `runner.KvState.initEx`:
-/// `ceil(max_seq_len / ratio) + 8`.
-pub fn computeOwnerHostCap(max_seq_len: u32, ratio: u32) usize {
+pub inline fn kvRowBytes(head_dim: u32, elem_bytes: u32) usize {
+    return @as(usize, head_dim) * @as(usize, @max(elem_bytes, 1));
+}
+
+/// Derive runtime compressed KV row byte width from `ModelConfig`.
+/// Pass `active_elem_bytes` explicitly when runtime cache dtype differs from the
+/// checkpoint storage format (e.g. `2` for decoded FP16 `main_kv` buffers).
+pub inline fn kvRowBytesFromConfig(mc: *const model_config.ModelConfig, active_elem_bytes: ?u32) usize {
+    const eb = active_elem_bytes orelse elemBytesForFormat(mc.kv_latent_format);
+    return kvRowBytes(mc.head_dim, eb);
+}
+
+/// Derive per-owner compression ratios straight from `ModelConfig`:
+///   - When `kv_source_layer_ids_len > 0`, reads `compress_ratios[kv_source_layer_ids[oi]]`.
+///   - Otherwise falls back to `compress_ratios[0..compress_ratios_len]`, or `&.{1}`.
+pub fn collectOwnerRatios(mc: *const model_config.ModelConfig, out: *[MAX_OWNERS]u32) []const u32 {
+    if (mc.kv_source_layer_ids_len > 0) {
+        const n = @min(@as(usize, mc.kv_source_layer_ids_len), MAX_OWNERS);
+        for (0..n) |oi| {
+            const raw_lid = mc.kv_source_layer_ids[oi];
+            const lid: usize = @intCast(@max(raw_lid, 0));
+            const r: u32 = if (lid < mc.compress_ratios_len and mc.compress_ratios[lid] > 0)
+                mc.compress_ratios[lid]
+            else
+                1;
+            out[oi] = r;
+        }
+        return out[0..n];
+    }
+    if (mc.compress_ratios_len > 0) {
+        const n = @min(@as(usize, mc.compress_ratios_len), MAX_OWNERS);
+        for (0..n) |oi| {
+            out[oi] = @max(mc.compress_ratios[oi], 1);
+        }
+        return out[0..n];
+    }
+    out[0] = 1;
+    return out[0..1];
+}
+
+/// Host row capacity for one owner: `ceil(max_seq_len / ratio) + tail_pad`.
+pub fn computeOwnerHostCap(max_seq_len: u32, ratio: u32, tail_pad: usize) usize {
     const r: usize = @max(@as(usize, ratio), 1);
-    return (@as(usize, max_seq_len) + r - 1) / r + 8;
+    return (@as(usize, max_seq_len) + r - 1) / r + tail_pad;
 }
 
-/// Minimum safe VRAM ring slots per owner for `B=1` compressed MLA rows so a
-/// single decode step across `max_active_seqs` cannot overflow the ring.
-/// With `B=1`, each active token selects at most `index_topk` distinct rows
-/// (zero block amplification); floor to `max(256, index_topk)` for small tests.
+/// Minimum safe VRAM ring slots per owner for `B=1` compressed rows so a single
+/// decode step across `max_active_seqs` cannot overflow the ring.
+/// Floor scales from HIX2-KIR `ArchSpec.wave_size * 8` rather than a magic literal.
 pub fn computeMinSafeRingSlots(
+    spec: arch_spec.ArchSpec,
     max_active_seqs: usize,
     index_topk: u32,
     n_host_rows: usize,
 ) usize {
     const eff_seqs: usize = @max(max_active_seqs, 1);
-    const want = @max(@as(usize, 256), eff_seqs *| @as(usize, index_topk));
+    const wave_cta_floor: usize = @as(usize, @max(spec.wave_size, 1)) * 8;
+    const want = @max(wave_cta_floor, eff_seqs *| @as(usize, index_topk));
     return @min(n_host_rows, want);
 }
 
@@ -152,24 +199,65 @@ pub fn computeEffectiveRingSlots(
     return @min(n_host_rows, floored);
 }
 
-/// Compute heterogeneous per-owner streaming plan from DeepSeek-V4.1 owner ratios
-/// (e.g. `&.{ 2, 2, 2, 1 }` -> `[cap/2, cap/2, cap/2, cap/1]`).
-/// Returns `enabled = false` with zero streaming footprint on Metal UMA.
+/// Dynamically derive `indexer_sub_chunk` from HIX2-KIR `ArchSpec` LLC threshold
+/// (or an explicit scratch byte cap) so `sub_m * max_comp_len * (f32 + u8)` fits
+/// cleanly in cache/scratch and stays aligned to `spec.wave_size`.
+pub fn deriveIndexerSubChunk(
+    spec: arch_spec.ArchSpec,
+    max_comp_len: usize,
+    max_chunk: u32,
+    scratch_budget_bytes: u64,
+) u32 {
+    if (max_chunk <= 1 or max_comp_len == 0) return @max(max_chunk, 1);
+    const wave_sz: u32 = @max(spec.wave_size, 1);
+    const per_tok_bytes: u64 = @as(u64, max_comp_len) * (@sizeOf(f32) + @sizeOf(u8));
+    const budget: u64 = if (scratch_budget_bytes > 0) scratch_budget_bytes else spec.llcThresholdBytes();
+    const fit_u64: u64 = budget / @max(per_tok_bytes, 1);
+    const fit: u32 = @intCast(@min(fit_u64, @as(u64, max_chunk)));
+    if (fit >= wave_sz) {
+        return @max(wave_sz, (fit / wave_sz) * wave_sz);
+    }
+    return @max(@as(u32, 1), fit);
+}
+
+/// Dynamically derive `max_batch_slots` from `ModelConfig`, `HIX2-KIR` `ArchSpec`,
+/// and the VRAM ring budget across all heterogeneous KV owners.
+pub fn deriveMaxBatchSlots(
+    spec: arch_spec.ArchSpec,
+    mc: *const model_config.ModelConfig,
+    active_elem_bytes: ?u32,
+    vram_ring_budget_bytes: u64,
+) usize {
+    var ratios_buf: [MAX_OWNERS]u32 = undefined;
+    const ratios = collectOwnerRatios(mc, &ratios_buf);
+    const rb: u64 = @intCast(kvRowBytesFromConfig(mc, active_elem_bytes));
+    const topk: u64 = @max(@as(u64, mc.indexer_budget), 1);
+    const per_slot_bytes: u64 = @max(rb *| topk *| @as(u64, ratios.len), 1);
+    const budget: u64 = if (vram_ring_budget_bytes > 0) vram_ring_budget_bytes else spec.llcThresholdBytes();
+    return @max(@as(usize, 1), @as(usize, @intCast(budget / per_slot_bytes)));
+}
+
+/// Compute heterogeneous per-owner streaming plan from explicit owner ratios and
+/// target `arch_spec.ArchSpec`. Returns `enabled = false` with zero streaming
+/// footprint on Metal unified memory.
 pub fn planFromParams(
+    spec: arch_spec.ArchSpec,
     head_dim: u32,
+    elem_bytes: u32,
     owner_ratios: []const u32,
     max_seq_len: u32,
+    tail_pad: usize,
     kv_resident_tokens: u32,
     max_active_seqs: usize,
     index_topk: u32,
     enforce_min_safe: bool,
     backend_kind: hal.BackendKind,
 ) !StreamPlan {
-    if (owner_ratios.len == 0 or owner_ratios.len > MAX_OWNERS) {
+    if (owner_ratios.len == 0 or owner_ratios.len > MAX_OWNERS or elem_bytes == 0) {
         return error.InvalidMlaKvStreamConfig;
     }
-    const rb = rowBytes(head_dim);
-    if (rb == 0 or (rb & 15) != 0) {
+    const rb = kvRowBytes(head_dim, elem_bytes);
+    if (rb == 0 or (rb & (sparse_kv_ring.VEC_ALIGN_BYTES - 1)) != 0) {
         return error.InvalidMlaKvStreamConfig;
     }
 
@@ -177,14 +265,15 @@ pub fn planFromParams(
         .enabled = false,
         .n_owners = owner_ratios.len,
         .row_bytes = rb,
+        .index_topk = index_topk,
     };
 
     var full_kv: u64 = 0;
     var specs: [MAX_OWNERS]OwnerSpec = undefined;
     for (owner_ratios, 0..) |raw_r, oi| {
         const r = @max(raw_r, 1);
-        const host_rows = computeOwnerHostCap(max_seq_len, r);
-        const min_safe = computeMinSafeRingSlots(max_active_seqs, index_topk, host_rows);
+        const host_rows = computeOwnerHostCap(max_seq_len, r, tail_pad);
+        const min_safe = computeMinSafeRingSlots(spec, max_active_seqs, index_topk, host_rows);
         const ring_slots = computeEffectiveRingSlots(
             kv_resident_tokens,
             r,
@@ -209,7 +298,7 @@ pub fn planFromParams(
         return plan;
     }
 
-    const sizes = try sparse_kv_ring.computePoolSizes(specs[0..owner_ratios.len]);
+    const sizes = try sparse_kv_ring.computePoolSizesForArch(specs[0..owner_ratios.len], spec);
     plan.enabled = true;
     plan.host_total_bytes = sizes.host_total_bytes;
     plan.vram_ring_bytes = sizes.vram_ring_bytes;
@@ -218,10 +307,42 @@ pub fn planFromParams(
     return plan;
 }
 
+/// Derive full streaming plan directly from `ModelConfig` and `HIX2-KIR` `ArchSpec`.
+pub fn planFromModelConfig(
+    mc: *const model_config.ModelConfig,
+    spec: arch_spec.ArchSpec,
+    active_elem_bytes: ?u32,
+    max_seq_len_override: ?u32,
+    tail_pad: usize,
+    kv_resident_tokens: u32,
+    max_active_seqs: usize,
+    enforce_min_safe: bool,
+    backend_kind: hal.BackendKind,
+) !StreamPlan {
+    var ratios_buf: [MAX_OWNERS]u32 = undefined;
+    const ratios = collectOwnerRatios(mc, &ratios_buf);
+    const eb = active_elem_bytes orelse elemBytesForFormat(mc.kv_latent_format);
+    const max_seq: u32 = max_seq_len_override orelse @intCast(@min(mc.max_position_embeddings, std.math.maxInt(u32)));
+    return planFromParams(
+        spec,
+        mc.head_dim,
+        eb,
+        ratios,
+        max_seq,
+        tail_pad,
+        kv_resident_tokens,
+        max_active_seqs,
+        mc.indexer_budget,
+        enforce_min_safe,
+        backend_kind,
+    );
+}
+
 pub const MlaKvStream = struct {
     allocator: std.mem.Allocator,
     device: ?hal.DeviceHAL,
     cfg: Config,
+    arch: arch_spec.ArchSpec,
     row_bytes: usize,
     resolve_items_bytes: usize,
     ring: sparse_kv_ring.SparseKvRing,
@@ -235,20 +356,26 @@ pub const MlaKvStream = struct {
         owners: []const OwnerSpec,
         cfg: Config,
     ) !MlaKvStream {
-        const rb = rowBytes(cfg.head_dim);
-        if (owners.len == 0 or owners.len > MAX_OWNERS or cfg.max_items == 0 or rb == 0 or (rb & 15) != 0) {
+        const rb = kvRowBytes(cfg.head_dim, cfg.elem_bytes);
+        if (owners.len == 0 or owners.len > MAX_OWNERS or cfg.max_items == 0 or rb == 0 or (rb & (sparse_kv_ring.VEC_ALIGN_BYTES - 1)) != 0) {
             return error.InvalidMlaKvStreamConfig;
         }
-        for (owners) |spec| {
-            if (spec.block_bytes != rb) return error.InvalidMlaKvStreamConfig;
+        for (owners) |os| {
+            if (os.block_bytes != rb) return error.InvalidMlaKvStreamConfig;
         }
+        var eff_arch = cfg.arch;
         if (device) |dev| {
-            if (isUnifiedMemoryTarget(dev.gfxTarget(cfg.dev_idx))) {
+            const gfx = dev.gfxTarget(cfg.dev_idx);
+            if (isUnifiedMemoryTarget(gfx)) {
                 return error.UnsupportedOnUnifiedMemory;
+            }
+            if (gfx != hal.CPU_GFX_TARGET) {
+                eff_arch = arch_spec.specForGfxTarget(gfx);
             }
         }
 
-        const resolve_items_bytes = std.mem.alignForward(usize, cfg.max_items * @sizeOf(ResolveItem), 256);
+        const map_align = sparse_kv_ring.mapAlignForArch(eff_arch);
+        const resolve_items_bytes = std.mem.alignForward(usize, cfg.max_items * @sizeOf(ResolveItem), map_align);
         const host_resolve_items = try allocator.alloc(ResolveItem, cfg.max_items);
         errdefer allocator.free(host_resolve_items);
         @memset(host_resolve_items, .{});
@@ -256,6 +383,7 @@ pub const MlaKvStream = struct {
         var ring = try sparse_kv_ring.SparseKvRing.init(allocator, device, owners, .{
             .dev_idx = cfg.dev_idx,
             .vram_kind = cfg.vram_kind,
+            .arch = eff_arch,
             .host_headroom_bytes = cfg.host_headroom_bytes,
             .skip_mem_available_check = cfg.skip_mem_available_check,
             .reject_unified_memory = true,
@@ -271,6 +399,7 @@ pub const MlaKvStream = struct {
             .allocator = allocator,
             .device = device,
             .cfg = cfg,
+            .arch = eff_arch,
             .row_bytes = rb,
             .resolve_items_bytes = resolve_items_bytes,
             .ring = ring,
@@ -286,7 +415,7 @@ pub const MlaKvStream = struct {
         cfg: Config,
     ) !MlaKvStream {
         if (!plan.enabled or plan.n_owners == 0) return error.UnsupportedOnUnifiedMemory;
-        if (plan.row_bytes != rowBytes(cfg.head_dim)) return error.InvalidMlaKvStreamConfig;
+        if (plan.row_bytes != kvRowBytes(cfg.head_dim, cfg.elem_bytes)) return error.InvalidMlaKvStreamConfig;
 
         var specs: [MAX_OWNERS]OwnerSpec = undefined;
         for (0..plan.n_owners) |oi| {
@@ -298,6 +427,47 @@ pub const MlaKvStream = struct {
             };
         }
         return init(allocator, device, specs[0..plan.n_owners], cfg);
+    }
+
+    pub fn initFromModelConfig(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        mc: *const model_config.ModelConfig,
+        dev_idx: u32,
+        live_num_cus: u32,
+        active_elem_bytes: ?u32,
+        max_seq_len_override: ?u32,
+        tail_pad: usize,
+        kv_resident_tokens: u32,
+        max_active_seqs: usize,
+        enforce_min_safe: bool,
+        backend_kind: hal.BackendKind,
+    ) !MlaKvStream {
+        const spec = if (device) |dev| blk: {
+            const gfx = dev.gfxTarget(dev_idx);
+            if (isUnifiedMemoryTarget(gfx)) return error.UnsupportedOnUnifiedMemory;
+            break :blk if (gfx == hal.CPU_GFX_TARGET) arch_spec.specFor(.gfx1030) else arch_spec.specForGfxTarget(gfx);
+        } else arch_spec.specFor(.gfx1030);
+        const eb = active_elem_bytes orelse elemBytesForFormat(mc.kv_latent_format);
+        const plan = try planFromModelConfig(
+            mc,
+            spec,
+            eb,
+            max_seq_len_override,
+            tail_pad,
+            kv_resident_tokens,
+            max_active_seqs,
+            enforce_min_safe,
+            backend_kind,
+        );
+        return initFromPlan(allocator, device, plan, .{
+            .dev_idx = dev_idx,
+            .head_dim = mc.head_dim,
+            .elem_bytes = eb,
+            .max_items = @max(max_active_seqs, 1),
+            .arch = spec,
+            .live_num_cus = live_num_cus,
+        });
     }
 
     pub fn deinit(self: *MlaKvStream) void {
@@ -379,17 +549,18 @@ pub const MlaKvStream = struct {
         return .{ 1, 1, 1 };
     }
 
-    pub fn resolveBlock() [3]u32 {
-        return .{ 1024, 1, 1 };
+    pub fn resolveBlock(self: *const MlaKvStream) [3]u32 {
+        return .{ sparse_kv_ring.defaultResolveThreads(self.arch), 1, 1 };
     }
 
     pub fn copyMissesGrid(self: *const MlaKvStream, owner_idx: usize) [3]u32 {
-        const n_slots: u32 = @intCast(self.ring.ownerLayout(owner_idx).n_ring_slots);
-        return .{ @min(@max(n_slots, 1), MAX_COPY_CTAS), 1, 1 };
+        const n_slots = self.ring.ownerLayout(owner_idx).n_ring_slots;
+        return .{ sparse_kv_ring.defaultCopyCtas(self.arch, self.cfg.live_num_cus, n_slots), 1, 1 };
     }
 
-    pub fn copyMissesBlock() [3]u32 {
-        return .{ 256, 1, 1 };
+    pub fn copyMissesBlock(self: *const MlaKvStream) [3]u32 {
+        const wave_sz: u32 = @max(self.arch.wave_size, 1);
+        return .{ wave_sz * 8, 1, 1 };
     }
 
     pub fn snapshotOwnerStats(self: *const MlaKvStream, owner_idx: usize) !Stats {
@@ -449,45 +620,83 @@ pub const MlaKvStream = struct {
 // Unit Tests
 // ===========================================================================
 
-test "mla_kvstream B=1 1KiB sizing, [cap/2, cap/2, cap/2, cap/1] plan, and Metal UMA gate" {
-    const ratios = [_]u32{ 2, 2, 2, 1 };
-    try std.testing.expectEqual(@as(usize, 1024), rowBytes(DEFAULT_HEAD_DIM));
-    try std.testing.expectEqual(@as(usize, 131_080), computeOwnerHostCap(262_144, 2));
-    try std.testing.expectEqual(@as(usize, 262_152), computeOwnerHostCap(262_144, 1));
-    try std.testing.expectEqual(@as(usize, 2048), computeMinSafeRingSlots(1, 2048, 131_080));
-    try std.testing.expectEqual(@as(usize, 8192), computeMinSafeRingSlots(4, 2048, 131_080));
-    try std.testing.expectEqual(@as(usize, 256), computeMinSafeRingSlots(1, 64, 1024));
-    try std.testing.expectEqual(@as(usize, 16), computeEffectiveRingSlots(32, 2, 128, 256, false));
-    try std.testing.expectEqual(@as(usize, 128), computeEffectiveRingSlots(32, 2, 128, 256, true));
+test "mla_kvstream derives geometry dynamically from ModelConfig and HIX2-KIR ArchSpec" {
+    const v620 = arch_spec.specFor(.gfx1030);
+    const xtx = arch_spec.specFor(.gfx1100);
+    const g1 = arch_spec.specFor(.gfx1011);
 
-    // Discrete RDNA2 (`kfd_aql`): enabled, huge VRAM savings vs full 262K KV.
-    const plan_rdna = try planFromParams(512, &ratios, 262_144, 16_384, 4, 2048, true, .kfd_aql);
-    try std.testing.expect(plan_rdna.enabled);
-    try std.testing.expectEqual(@as(usize, 4), plan_rdna.n_owners);
-    try std.testing.expectEqual(@as(usize, 1024), plan_rdna.row_bytes);
-    try std.testing.expectEqual(@as(usize, 131_080), plan_rdna.owner_host_rows[0]);
-    try std.testing.expectEqual(@as(usize, 131_080), plan_rdna.owner_host_rows[1]);
-    try std.testing.expectEqual(@as(usize, 131_080), plan_rdna.owner_host_rows[2]);
-    try std.testing.expectEqual(@as(usize, 262_152), plan_rdna.owner_host_rows[3]);
-    try std.testing.expectEqual(@as(usize, 8192), plan_rdna.owner_ring_slots[0]);
-    try std.testing.expectEqual(@as(usize, 16_384), plan_rdna.owner_ring_slots[3]);
-    try std.testing.expect(plan_rdna.vram_total_bytes < plan_rdna.full_resident_kv_bytes / 10);
+    // Schedule A: [2, 2, 2, 1] with head_dim=512, fp16 (1024 B rows)
+    var mc_a = model_config.defaultsForArch(.deepseek41);
+    mc_a.head_dim = 512;
+    mc_a.max_position_embeddings = 262_144;
+    mc_a.indexer_budget = 2048;
+    mc_a.compress_ratios_len = 4;
+    mc_a.compress_ratios = @splat(0);
+    mc_a.compress_ratios[0] = 2;
+    mc_a.compress_ratios[1] = 2;
+    mc_a.compress_ratios[2] = 2;
+    mc_a.compress_ratios[3] = 1;
+    mc_a.kv_source_layer_ids_len = 4;
+    mc_a.kv_source_layer_ids[0] = 0;
+    mc_a.kv_source_layer_ids[1] = 1;
+    mc_a.kv_source_layer_ids[2] = 2;
+    mc_a.kv_source_layer_ids[3] = 3;
+
+    const plan_a = try planFromModelConfig(&mc_a, v620, 2, null, 8, 16_384, 4, true, .kfd_aql);
+    try std.testing.expect(plan_a.enabled);
+    try std.testing.expectEqual(@as(usize, 4), plan_a.n_owners);
+    try std.testing.expectEqual(@as(usize, 1024), plan_a.row_bytes);
+    try std.testing.expectEqual(@as(usize, 131_080), plan_a.owner_host_rows[0]);
+    try std.testing.expectEqual(@as(usize, 262_152), plan_a.owner_host_rows[3]);
+    try std.testing.expectEqual(@as(usize, 8192), plan_a.owner_ring_slots[0]);
+    try std.testing.expectEqual(@as(usize, 16_384), plan_a.owner_ring_slots[3]);
+    try std.testing.expect(plan_a.vram_total_bytes < plan_a.full_resident_kv_bytes / 10);
+
+    // Schedule B: [1, 4, 16, 64] with fp8/e4m3 (512 B rows = 1x uint4/lane Wave32 burst)
+    var mc_b = mc_a;
+    mc_b.kv_latent_format = .e4m3_ue8m0_32;
+    mc_b.compress_ratios[0] = 1;
+    mc_b.compress_ratios[1] = 4;
+    mc_b.compress_ratios[2] = 16;
+    mc_b.compress_ratios[3] = 64;
+    const plan_b = try planFromModelConfig(&mc_b, xtx, null, 131_072, 4, 16_384, 2, true, .kfd_aql);
+    try std.testing.expectEqual(@as(usize, 512), plan_b.row_bytes);
+    try std.testing.expectEqual(@as(u32, 1), plan_b.owner_ratios[0]);
+    try std.testing.expectEqual(@as(u32, 4), plan_b.owner_ratios[1]);
+    try std.testing.expectEqual(@as(u32, 16), plan_b.owner_ratios[2]);
+    try std.testing.expectEqual(@as(u32, 64), plan_b.owner_ratios[3]);
+    try std.testing.expectEqual(@as(usize, 131_076), plan_b.owner_host_rows[0]);
+    try std.testing.expectEqual(@as(usize, 2052), plan_b.owner_host_rows[3]);
+
+    // Copy CTAs scale from ArchSpec CU counts (36 vs 72 vs 96).
+    try std.testing.expectEqual(@as(u32, 36), sparse_kv_ring.defaultCopyCtas(g1, 0, 2048));
+    try std.testing.expectEqual(@as(u32, 72), sparse_kv_ring.defaultCopyCtas(v620, 0, 2048));
+    try std.testing.expectEqual(@as(u32, 96), sparse_kv_ring.defaultCopyCtas(xtx, 0, 2048));
+    try std.testing.expectEqual(@as(u32, 2), sparse_kv_ring.defaultCopyCtas(v620, 0, 12));
+
+    // Sub-chunk and max_batch_slots scale dynamically from ArchSpec LLC / VRAM budget.
+    const sc_v620 = deriveIndexerSubChunk(v620, 131_072, 2048, 0);
+    const sc_g1 = deriveIndexerSubChunk(g1, 131_072, 2048, 0);
+    try std.testing.expect(sc_v620 >= sc_g1);
+    try std.testing.expect(sc_v620 <= 2048);
+    try std.testing.expect(deriveMaxBatchSlots(v620, &mc_a, 2, 0) > 0);
+    try std.testing.expect(deriveMaxBatchSlots(v620, &mc_a, 2, 64 * 1024 * 1024) == 8);
 
     // Metal unified memory: cleanly gated off with zero streaming footprint.
-    const plan_mtl = try planFromParams(512, &ratios, 262_144, 16_384, 4, 2048, true, .metal);
+    const plan_mtl = try planFromModelConfig(&mc_a, v620, 2, null, 8, 16_384, 4, true, .metal);
     try std.testing.expect(!plan_mtl.enabled);
     try std.testing.expectEqual(@as(u64, 0), plan_mtl.host_total_bytes);
     try std.testing.expectEqual(@as(u64, 0), plan_mtl.vram_total_bytes);
-    try std.testing.expectEqual(plan_rdna.full_resident_kv_bytes, plan_mtl.full_resident_kv_bytes);
+    try std.testing.expectEqual(plan_a.full_resident_kv_bytes, plan_mtl.full_resident_kv_bytes);
 
     // Invalid configs fail cleanly.
     try std.testing.expectError(
         error.InvalidMlaKvStreamConfig,
-        planFromParams(512, &.{}, 4096, 1024, 1, 512, true, .kfd_aql),
+        planFromParams(v620, 512, 2, &.{}, 4096, 8, 1024, 1, 512, true, .kfd_aql),
     );
     try std.testing.expectError(
         error.InvalidMlaKvStreamConfig,
-        planFromParams(515, &ratios, 4096, 1024, 1, 512, true, .kfd_aql),
+        planFromParams(v620, 515, 2, &.{ 2, 1 }, 4096, 8, 1024, 1, 512, true, .kfd_aql),
     );
 }
 
@@ -578,12 +787,13 @@ test "mla_kvstream rejects Metal DeviceHAL on init" {
     const dev = hal.DeviceHAL{ .ctx = &dummy, .vtable = &MockMetal.vtable };
     const res = MlaKvStream.init(std.testing.allocator, dev, &.{
         .{ .n_host_blocks = 32, .n_ring_slots = 8, .block_bytes = 1024, .ratio = 2 },
-    }, .{ .skip_mem_available_check = true });
+    }, .{ .head_dim = 512, .elem_bytes = 2, .max_items = 8, .skip_mem_available_check = true });
     try std.testing.expectError(error.UnsupportedOnUnifiedMemory, res);
 }
 
-test "mla_kvstream host-emulated 4-owner [cap/2,cap/2,cap/2,cap/1] CLOCK oracle & 1KiB row copies" {
+test "mla_kvstream host-emulated 4-owner [cap/2,cap/2,cap/2,cap/1] CLOCK oracle & row copies" {
     const alloc = std.testing.allocator;
+    const v620 = arch_spec.specFor(.gfx1030);
     const owners = [_]OwnerSpec{
         .{ .n_host_blocks = 32, .n_ring_slots = 6, .block_bytes = 1024, .ratio = 2 },
         .{ .n_host_blocks = 32, .n_ring_slots = 6, .block_bytes = 1024, .ratio = 2 },
@@ -591,15 +801,20 @@ test "mla_kvstream host-emulated 4-owner [cap/2,cap/2,cap/2,cap/1] CLOCK oracle 
         .{ .n_host_blocks = 64, .n_ring_slots = 12, .block_bytes = 1024, .ratio = 1 },
     };
 
-    var stream = try MlaKvStream.init(alloc, null, &owners, .{ .max_items = 64 });
+    var stream = try MlaKvStream.init(alloc, null, &owners, .{
+        .head_dim = 512,
+        .elem_bytes = 2,
+        .max_items = 16,
+        .arch = v620,
+    });
     defer stream.deinit();
 
-    // Launch dimensions match the ABI contract.
+    // Launch dimensions derive from ArchSpec and per-owner n_ring_slots.
     try std.testing.expectEqual([3]u32{ 1, 1, 1 }, MlaKvStream.resolveGrid());
-    try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, MlaKvStream.resolveBlock());
-    try std.testing.expectEqual([3]u32{ 6, 1, 1 }, stream.copyMissesGrid(0));
-    try std.testing.expectEqual([3]u32{ 12, 1, 1 }, stream.copyMissesGrid(3));
-    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, MlaKvStream.copyMissesBlock());
+    try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, stream.resolveBlock());
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, stream.copyMissesGrid(0)); // 6 slots -> 1 CTA (8 waves/CTA)
+    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, stream.copyMissesGrid(3)); // 12 slots -> 2 CTAs
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, stream.copyMissesBlock());
 
     // Populate distinct 1 KiB rows in each owner's host mirror and check ABI args.
     for (0..4) |oi| {
@@ -617,7 +832,6 @@ test "mla_kvstream host-emulated 4-owner [cap/2,cap/2,cap/2,cap/1] CLOCK oracle 
         try std.testing.expectEqual(stream.missSlotVa(oi), ca.miss_slot_va);
     }
 
-    // Write resolve items and verify copy-miss bounds.
     try stream.writeResolveItems(&.{.{
         .pos_start = 64,
         .m_tokens = 1,
@@ -628,7 +842,6 @@ test "mla_kvstream host-emulated 4-owner [cap/2,cap/2,cap/2,cap/1] CLOCK oracle 
     }});
     try std.testing.expectEqual(@as(u32, 1), stream.last_n_items);
 
-    // Helper simulating `hix2_ds41_mla_kv_resolve_meta` + `hix2_ds41_mla_kv_copy_misses`.
     const runStep = struct {
         fn exec(a: std.mem.Allocator, s: *MlaKvStream, oi: usize, sel_rows: []const i32) !void {
             const m = s.ring.emuOwnerMaps(oi).?;

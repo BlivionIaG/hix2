@@ -22,8 +22,37 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hal = @import("../hal/hal.zig");
+const arch_spec = @import("../gpu/arch_spec.zig");
 
 pub const CTL_LEN: usize = 16;
+pub const VEC_ALIGN_BYTES: usize = @sizeOf(u32) * 4;
+pub const GPU_PAGE_BYTES: usize = 4096;
+
+/// Derive metadata array alignment from HIX2-KIR `ArchSpec.cache_line_bytes`
+/// (2 cache lines = 256 B across RDNA1/2/3/4).
+pub inline fn mapAlignForArch(spec: arch_spec.ArchSpec) usize {
+    return @max(@as(usize, spec.cache_line_bytes) * 2, VEC_ALIGN_BYTES);
+}
+
+/// Derive copy-miss CTA count dynamically from HIX2-KIR `ArchSpec` and live CU count
+/// (1 wave per row for `B=1` burst copies, `copy_threads / wave_size` waves per CTA).
+pub fn defaultCopyCtas(spec: arch_spec.ArchSpec, live_num_cus: u32, n_slots: usize) u32 {
+    const cus: u32 = @max(if (live_num_cus > 0) live_num_cus else spec.default_cus, 1);
+    const wave_sz: u32 = @max(spec.wave_size, 1);
+    const waves_per_cta: u32 = @max((wave_sz * 8) / wave_sz, 1);
+    const slots_u32: u32 = @intCast(@min(@max(n_slots, 1), std.math.maxInt(u32)));
+    const ctas_needed: u32 = (slots_u32 + waves_per_cta - 1) / waves_per_cta;
+    return @max(@as(u32, 1), @min(ctas_needed, cus));
+}
+
+/// Derive resolve CTA thread count from HIX2-KIR `ArchSpec`, capped to 1024 as
+/// required by `kernels/hip/common/hix2_kv_ring.h`.
+pub fn defaultResolveThreads(spec: arch_spec.ArchSpec) u32 {
+    const wave_sz: u32 = @max(spec.wave_size, 1);
+    const max_cu_threads = spec.simds_per_cu * spec.max_waves_per_simd * wave_sz;
+    const capped = @min(@as(u32, 1024), max_cu_threads);
+    return @max(wave_sz, (capped / wave_sz) * wave_sz);
+}
 
 pub const Error = error{
     InvalidSparseKvRingConfig,
@@ -78,6 +107,9 @@ pub const PoolSizes = struct {
 pub const Config = struct {
     dev_idx: u32 = 0,
     vram_kind: hal.MemKind = .device_cached,
+    /// Optional HIX2-KIR architecture override for CPU emulation (`device == null`).
+    /// When `device != null`, `arch_spec.specForGfxTarget(device.gfxTarget(dev_idx))` is used.
+    arch: arch_spec.ArchSpec = arch_spec.specFor(.gfx1030),
     /// Minimum Linux MemAvailable headroom left unpinned after the host mirror.
     host_headroom_bytes: u64 = 8 * 1024 * 1024 * 1024,
     skip_mem_available_check: bool = false,
@@ -156,7 +188,7 @@ fn validateOwnerSpec(spec: OwnerSpec) Error!void {
     if (spec.n_host_blocks == 0 or spec.n_ring_slots == 0 or spec.block_bytes == 0) {
         return error.InvalidSparseKvRingConfig;
     }
-    if ((spec.block_bytes & 15) != 0) {
+    if ((spec.block_bytes & (VEC_ALIGN_BYTES - 1)) != 0) {
         return error.InvalidSparseKvRingConfig;
     }
     if (spec.n_ring_slots > (@as(usize, 1) << 30)) {
@@ -166,6 +198,8 @@ fn validateOwnerSpec(spec: OwnerSpec) Error!void {
 
 fn computeOwnerLayoutAt(
     spec: OwnerSpec,
+    map_align: usize,
+    data_align: usize,
     host_cur: usize,
     ring_cur: usize,
     maps_cur: usize,
@@ -173,22 +207,22 @@ fn computeOwnerLayoutAt(
     try validateOwnerSpec(spec);
 
     const host_raw = std.math.mul(usize, spec.n_host_blocks, spec.block_bytes) catch return error.Overflow;
-    const host_stride = try alignForwardChecked(host_raw, 4096);
+    const host_stride = try alignForwardChecked(host_raw, data_align);
     const ring_raw = std.math.mul(usize, spec.n_ring_slots, spec.block_bytes) catch return error.Overflow;
-    const ring_stride = try alignForwardChecked(ring_raw, 4096);
+    const ring_stride = try alignForwardChecked(ring_raw, data_align);
 
     const res_raw = std.math.mul(usize, spec.n_host_blocks, @sizeOf(i32)) catch return error.Overflow;
-    const res_stride = try alignForwardChecked(res_raw, 256);
+    const res_stride = try alignForwardChecked(res_raw, map_align);
     const sb_raw = std.math.mul(usize, spec.n_ring_slots, @sizeOf(i32)) catch return error.Overflow;
-    const sb_stride = try alignForwardChecked(sb_raw, 256);
+    const sb_stride = try alignForwardChecked(sb_raw, map_align);
     const ss_elems = std.math.mul(usize, spec.n_ring_slots, 2) catch return error.Overflow;
     const ss_raw = std.math.mul(usize, ss_elems, @sizeOf(i32)) catch return error.Overflow;
-    const ss_stride = try alignForwardChecked(ss_raw, 256);
-    const ctl_stride = try alignForwardChecked(CTL_LEN * @sizeOf(i32), 256);
+    const ss_stride = try alignForwardChecked(ss_raw, map_align);
+    const ctl_stride = try alignForwardChecked(CTL_LEN * @sizeOf(i32), map_align);
     // Size miss_block to pow2Ceil(n_ring_slots) so bitonic sort in hix2_kv_ring.h
     // stays strictly in-bounds even for non-power-of-two ring capacities.
     const mb_raw = std.math.mul(usize, pow2Ceil(spec.n_ring_slots), @sizeOf(i32)) catch return error.Overflow;
-    const mb_stride = try alignForwardChecked(mb_raw, 256);
+    const mb_stride = try alignForwardChecked(mb_raw, map_align);
     const ms_stride = sb_stride;
 
     const sb_off = std.math.add(usize, maps_cur, res_stride) catch return error.Overflow;
@@ -229,20 +263,21 @@ fn computeOwnerLayoutAt(
     };
 }
 
-pub fn computePoolSizes(owners: []const OwnerSpec) Error!PoolSizes {
+pub fn computePoolSizesForArch(owners: []const OwnerSpec, spec: arch_spec.ArchSpec) Error!PoolSizes {
     if (owners.len == 0) return error.InvalidSparseKvRingConfig;
+    const map_align = mapAlignForArch(spec);
     var host_cur: usize = 0;
     var ring_cur: usize = 0;
     var maps_cur: usize = 0;
-    for (owners) |spec| {
-        const step = try computeOwnerLayoutAt(spec, host_cur, ring_cur, maps_cur);
+    for (owners) |os| {
+        const step = try computeOwnerLayoutAt(os, map_align, GPU_PAGE_BYTES, host_cur, ring_cur, maps_cur);
         host_cur = step.next_host;
         ring_cur = step.next_ring;
         maps_cur = step.next_maps;
     }
-    const host_total = try alignForwardChecked(host_cur, 4096);
-    const ring_total = try alignForwardChecked(ring_cur, 4096);
-    const maps_total = try alignForwardChecked(maps_cur, 4096);
+    const host_total = try alignForwardChecked(host_cur, GPU_PAGE_BYTES);
+    const ring_total = try alignForwardChecked(ring_cur, GPU_PAGE_BYTES);
+    const maps_total = try alignForwardChecked(maps_cur, GPU_PAGE_BYTES);
     const vram_total = std.math.add(u64, ring_total, maps_total) catch return error.Overflow;
     return .{
         .host_total_bytes = host_total,
@@ -252,27 +287,38 @@ pub fn computePoolSizes(owners: []const OwnerSpec) Error!PoolSizes {
     };
 }
 
-pub fn buildOwnerLayouts(
+pub fn computePoolSizes(owners: []const OwnerSpec) Error!PoolSizes {
+    return computePoolSizesForArch(owners, arch_spec.specFor(.gfx1030));
+}
+
+pub const BuiltLayouts = struct {
+    layouts: []OwnerLayout,
+    sizes: PoolSizes,
+};
+
+pub fn buildOwnerLayoutsForArch(
     allocator: std.mem.Allocator,
     owners: []const OwnerSpec,
-) Error!struct { layouts: []OwnerLayout, sizes: PoolSizes } {
+    spec: arch_spec.ArchSpec,
+) Error!BuiltLayouts {
     if (owners.len == 0) return error.InvalidSparseKvRingConfig;
+    const map_align = mapAlignForArch(spec);
     const layouts = try allocator.alloc(OwnerLayout, owners.len);
     errdefer allocator.free(layouts);
 
     var host_cur: usize = 0;
     var ring_cur: usize = 0;
     var maps_cur: usize = 0;
-    for (owners, 0..) |spec, i| {
-        const step = try computeOwnerLayoutAt(spec, host_cur, ring_cur, maps_cur);
+    for (owners, 0..) |os, i| {
+        const step = try computeOwnerLayoutAt(os, map_align, GPU_PAGE_BYTES, host_cur, ring_cur, maps_cur);
         layouts[i] = step.layout;
         host_cur = step.next_host;
         ring_cur = step.next_ring;
         maps_cur = step.next_maps;
     }
-    const host_total = try alignForwardChecked(host_cur, 4096);
-    const ring_total = try alignForwardChecked(ring_cur, 4096);
-    const maps_total = try alignForwardChecked(maps_cur, 4096);
+    const host_total = try alignForwardChecked(host_cur, GPU_PAGE_BYTES);
+    const ring_total = try alignForwardChecked(ring_cur, GPU_PAGE_BYTES);
+    const maps_total = try alignForwardChecked(maps_cur, GPU_PAGE_BYTES);
     const vram_total = std.math.add(u64, ring_total, maps_total) catch return error.Overflow;
     return .{
         .layouts = layouts,
@@ -283,6 +329,13 @@ pub fn buildOwnerLayouts(
             .vram_total_bytes = vram_total,
         },
     };
+}
+
+pub fn buildOwnerLayouts(
+    allocator: std.mem.Allocator,
+    owners: []const OwnerSpec,
+) Error!BuiltLayouts {
+    return buildOwnerLayoutsForArch(allocator, owners, arch_spec.specFor(.gfx1030));
 }
 
 pub const SparseKvRing = struct {
@@ -307,13 +360,18 @@ pub const SparseKvRing = struct {
         owners: []const OwnerSpec,
         cfg: Config,
     ) !SparseKvRing {
+        var eff_arch = cfg.arch;
         if (device) |dev| {
-            if (cfg.reject_unified_memory and dev.gfxTarget(cfg.dev_idx) == hal.METAL_GFX_TARGET) {
+            const gfx = dev.gfxTarget(cfg.dev_idx);
+            if (cfg.reject_unified_memory and gfx == hal.METAL_GFX_TARGET) {
                 return error.UnsupportedOnUnifiedMemory;
+            }
+            if (gfx != hal.METAL_GFX_TARGET and gfx != hal.CPU_GFX_TARGET) {
+                eff_arch = arch_spec.specForGfxTarget(gfx);
             }
         }
 
-        const built = try buildOwnerLayouts(allocator, owners);
+        const built = try buildOwnerLayoutsForArch(allocator, owners, eff_arch);
         const layouts = built.layouts;
         errdefer allocator.free(layouts);
         const sizes = built.sizes;
