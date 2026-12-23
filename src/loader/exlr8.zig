@@ -842,7 +842,7 @@ pub fn verifyBaseAndApplyOverlays(
         if (got != u.expected_xxh64) return error.BaseChecksumMismatch;
     }
 
-    var applied: usize = 0;
+    // Pass 2: validate EVERY overlay against target slots before mutating any buffer.
     for (overlays) |ov| {
         if (isPadTensorName(ov.name)) continue;
         if (parseBundledSliceKey(ov.name) != null) continue;
@@ -855,12 +855,23 @@ pub fn verifyBaseAndApplyOverlays(
             if (dst.dtype != ov.dtype) return error.OverlayDTypeMismatch;
             if (!std.mem.eql(usize, dst.shape, ov.shape)) return error.OverlayShapeMismatch;
             if (dst.data.len != ov.bytes.len) return error.OverlayShapeMismatch;
-            @memcpy(dst.data, ov.bytes);
-            applied += 1;
             matched = true;
             break;
         }
         if (!matched) return error.OverlayTargetMissing;
+    }
+
+    // Pass 3: apply validated overlays atomically (infallible copies).
+    var applied: usize = 0;
+    for (overlays) |ov| {
+        if (isPadTensorName(ov.name)) continue;
+        if (parseBundledSliceKey(ov.name) != null) continue;
+        for (targets) |*dst| {
+            if (!std.mem.eql(u8, dst.name, ov.name)) continue;
+            @memcpy(dst.data, ov.bytes);
+            applied += 1;
+            break;
+        }
     }
     return applied;
 }
@@ -1063,9 +1074,14 @@ fn parseLayersSection(
         const spec_obj = switch (entry.value_ptr.*) {
             .object => |o| o,
             .string => |s| {
+                const k_opt: ?u32 = if (std.mem.startsWith(u8, s, "k"))
+                    parseKToken(s) catch null
+                else
+                    null;
                 try list.append(allocator, .{
                     .layer_idx = lidx,
                     .store = try allocator.dupe(u8, s),
+                    .k_x4 = k_opt,
                 });
                 continue;
             },

@@ -250,6 +250,21 @@ test "exlr8 manifest parsing handles v2, v4, per_expert, LatentMoE, overrides, d
         "exlr8-manifest-k3.json",
         try exlr8.selectManifestFile(&.{"exlr8-manifest-k3.json"}, null),
     );
+    // String-form layer shorthand infers k_x4 just like object form.
+    var m_str = try exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":\"k3\",\"1\":\"mxfp4\"}}");
+    defer m_str.deinit();
+    var saw_str_k3 = false;
+    var saw_str_mxfp4 = false;
+    for (m_str.layers) |lp| {
+        if (lp.layer_idx == 0) {
+            saw_str_k3 = true;
+            try std.testing.expectEqual(@as(?u32, 12), lp.k_x4);
+        } else if (lp.layer_idx == 1) {
+            saw_str_mxfp4 = true;
+            try std.testing.expectEqual(@as(?u32, null), lp.k_x4);
+        }
+    }
+    try std.testing.expect(saw_str_k3 and saw_str_mxfp4);
     try std.testing.expectError(
         error.MultipleManifestsRequireFlag,
         exlr8.selectManifestFile(&.{ "exlr8-manifest-bit322.json", "exlr8-manifest-qh322.safetensors" }, null),
@@ -315,6 +330,13 @@ test "exlr8 qheal base-first checksum ordering, refusal cases, TP partition, and
     try std.testing.expectError(error.OverlayDTypeMismatch, exlr8.verifyBaseAndApplyOverlays(&good_base, &targets, &.{
         .{ .name = "experts.L000.Pk3.gate.su_block", .dtype = .f32, .shape = &shape, .bytes = &new_scale },
     }));
+
+    // Multi-patch atomicity: valid patch followed by failing patch leaves targets untouched.
+    try std.testing.expectError(error.NonFiniteOverlay, exlr8.verifyBaseAndApplyOverlays(&good_base, &targets, &.{
+        .{ .name = "experts.L000.Pk3.gate.su_block", .dtype = .f16, .shape = &shape, .bytes = &new_scale },
+        .{ .name = "experts.L000.Pk3.gate.su_block", .dtype = .f16, .shape = &shape, .bytes = &nan_scale },
+    }));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x3C, 0x00, 0x3C }, &target_bytes);
 
     // Valid base + finite scale overlay succeeds and updates memory in-place.
     try std.testing.expectEqual(@as(usize, 1), try exlr8.verifyBaseAndApplyOverlays(&good_base, &targets, &good_ov));
