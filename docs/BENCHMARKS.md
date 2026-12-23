@@ -64,7 +64,7 @@ Measured on **`8× Radeon PRO V620`** (`gfx1030`, `4+4` PLX `cb/d9`, `--backend 
   - `200K` (`201,533` tok): **`1,075.0 tok/s`** (`187.468s` TTFT, dec `29.28 tok/s`, ITL `p50/p95=36.6/37.1 ms`, needle `V620-D9FDFC-94` **PASS**).
   - `255K` (`254,743` tok): **`1,038.6 tok/s`** (`245.273s` TTFT, dec `25.67 tok/s`, ITL `p50/p95=38.6/45.7 ms`, needle `V620-A67F50-94` **PASS**; `85.2%` prefill retention `64K→255K`).
 - **Decode & Concurrency (`c=1` / `c=4` / `mixed`):**
-  - `code512`: **`36.94 tok/s`** (`p50/p95/p99=27.0/27.9/28.4 ms`); `dec_16k_256`: **`38.27 tok/s`** (`pf=1,260.2 tok/s`, EOS at `13` tok); `dec_64k_256`: **`33.10 tok/s`** (`pf=1,204.0 tok/s`, EOS at `30` tok); `math512` emitted early EOS at token `1` on raw completion prompt (`0.348s` TTFT; Engram coherence prompt `17 * 23 + 41` → `432`).
+  - `code512`: **`36.94 tok/s`** (`p50/p95/p99=27.0/27.9/28.4 ms`); `dec_16k_256` *(early EOS at `13` tok)*: `38.27 tok/s` (`pf=1,260.2 tok/s`); `dec_64k_256` *(early EOS at `30` tok)*: `33.10 tok/s` (`pf=1,204.0 tok/s`); `math512` emitted early EOS at token `1` on raw completion prompt (`0.348s` TTFT; Engram coherence prompt `17 * 23 + 41` → `432`).
   - `c=4` (`4K→256`, queued): `19.83 wall tok/s`, per-req `[36.28, 37.07, 38.51, 37.71] tok/s` (`p50/p95=27.1/28.4 ms`).
   - `mixed` (`1dec_4k + 1cold_16k`, queued): `bg_pf=709.4 tok/s`, dec **`36.65 tok/s`** (`p50/p95=27.3/28.1 ms`, **`0` stalls `>250ms`**).
 - **`TP=8` Hierarchical P2P & Roofline Microbenches (`8× V620`):**
@@ -488,7 +488,7 @@ Measured on Radeon PRO V620 (`gfx1030`, 512 GB/s peak GDDR6) with `hix2 bench lf
 
 Measured on **RX 7900 XTX (`gfx1100`, `192.168.1.133`)** after replacing LDS `ds_swizzle` reductions (`common_ops 1024→0`, `lfm3_block 1076→0`, `inkling2_megakernel 623→0`, `inkling2_batched_decode 376→0`, `inkling2_dspark 136→0`, `inkling2_glue 110→0`, `inkling2_attn 20→0`) with zero-LDS `DPP + v_permlanex16_b32` and checkerboard `v_dual_dot2acc_f32_f16` (`0v/0s` spills, `0B` scratch across `45` `.hsaco` modules on `gfx1011`/`gfx1030`/`gfx1100`, `kfd_evicted_ms_delta=0 ms`):
 
-- **`LFM3-Omni-2B` (`128K`, `chunk=768`, `max_seqs=8`, `2×2` ABBA `A1/B1/B2/A2`):**
+- **`LFM3-Omni-2B` (`128K`, `chunk=768`, `max_seqs=8`, `2×2` ABBA `A1/B1/B2/A2`, partial serving receipt — short decode, `16K`/`64K` PF, `mixed`; `c=1` long-context decode and `c=4` steady-state guard not run):**
   - `math512` `237.06 →` **`238.87 tok/s`** (`+0.8%`), `code512` `236.90 →` **`238.94 tok/s`** (`+0.9%`).
   - `pf16k` TTFT `1.18s →` **`1.13s`** (`+4.2%`); `pf64k` TTFT `9.07s (6,991.9 tok/s) →` **`8.40s (7,543.3 tok/s)`** (**`+7.9%` faster**).
   - `mixed` ITL p95 `37.78 →` **`35.40 ms`** (`-6.3%`).

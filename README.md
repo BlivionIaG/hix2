@@ -94,7 +94,7 @@ AMD runs are verified with `0B` register scratch, `0 ms` KFD evictions, and no R
 | Model | Hardware | Decode | Cold Prefill |
 |---|---|---:|---:|
 | **DeepSeek-V4.1** (`2.8bpw`, `262K`) | M5 Ultra (Metal, DSpark) | `42.9 / 36.9 tok/s` | `1,504 / 1,361 / 1,225 / 1,144 tok/s` (`64K–256K`) |
-| **DeepSeek-V4.1** (`2.8bpw`, `262K`) | `8×` V620 (`TP=8`, NVMe Engrams) | `— / 36.9 tok/s` (`38.3` @16K) | `1,219 / 1,141 / 1,075 / 1,039 tok/s` (`64K–255K`) |
+| **DeepSeek-V4.1** (`2.8bpw`, `262K`) | `8×` V620 (`TP=8`, NVMe Engrams) | `— / 36.9 tok/s` | `1,219 / 1,141 / 1,075 / 1,039 tok/s` (`64K–255K`) |
 | **Mistral-5-Nano** (`3.9bpw`, `262K`) | `4×` V620 (`TP=4`, MTP) | `105.5 / 98.4 tok/s` | `4,219 / 3,547 / 2,985 / 2,651 tok/s` (`64K–256K`) |
 | **Qwen3.8-Flash-Next** (`3.9bpw`) | `4×` V620 (`TP=4`, MTP) | `186.4 / 128.7 tok/s` | `4,992 / 4,870 / 4,696 tok/s` (`16K–128K`) |
 | **Qwen4-35B-A3B** (`HI2 v6`, `4bpw`) | `1×` V620 (MTP / no-spec) | `107.8 / 84.8 tok/s` (`65.5` off) | `3,344 / 3,258 / 3,167 tok/s` (`16K–128K`) |
