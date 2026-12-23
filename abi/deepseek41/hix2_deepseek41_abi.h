@@ -853,6 +853,24 @@ struct Hix2Ds41TrellisMoeGemmArgs {
     uint32_t use_slc;
 };
 
+struct Hix2Ds41TrellisMoeBucketArgs {
+    uint64_t x_i8_va;         /* int8_t[m_src, K] */
+    uint64_t x_sc_va;         /* float[m_src] */
+    uint64_t descs_va;        /* const Hix2Ds41TrellisDesc[n_experts] */
+    uint64_t lut_e2m1_va;     /* const uint32_t[8192] */
+    uint64_t lut_e4m3_va;     /* const uint8_t[65536] */
+    uint64_t active_eids_va;  /* const uint32_t[max_active_u] */
+    uint64_t active_offs_va;  /* const uint32_t[max_active_u * 2] (start, cnt) */
+    uint64_t sorted_pairs_va; /* const uint32_t[pairs] */
+    uint64_t out_va;          /* uint16_t[pairs, out_stride] (f16) */
+    uint32_t max_active_u;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+    uint32_t x_src_div;       /* tk for w1/w3, 1 for w2 */
+    uint32_t x_is_pid;        /* 0 for w1/w3, 1 for w2 */
+    uint32_t use_slc;
+};
+
 struct Hix2Ds41QuantI8RowArgs {
     uint64_t x_va;      /* const uint16_t[n_rows, x_stride] (f16) */
     uint64_t out_i8_va; /* int8_t[n_rows, k_cols] */
@@ -889,6 +907,7 @@ static_assert(sizeof(struct Hix2Ds41TrellisOutputArgs) == 56, "Hix2Ds41TrellisOu
 static_assert(sizeof(struct Hix2Ds41TrellisDecodeArgs) == 56, "Hix2Ds41TrellisDecodeArgs size");
 static_assert(sizeof(struct Hix2Ds41TrellisGemvGroupedArgs) == 80, "Hix2Ds41TrellisGemvGroupedArgs size");
 static_assert(sizeof(struct Hix2Ds41TrellisMoeGemmArgs) == 88, "Hix2Ds41TrellisMoeGemmArgs size");
+static_assert(sizeof(struct Hix2Ds41TrellisMoeBucketArgs) == 96, "Hix2Ds41TrellisMoeBucketArgs size");
 static_assert(sizeof(struct Hix2Ds41QuantI8RowArgs) == 40, "Hix2Ds41QuantI8RowArgs size");
 static_assert(sizeof(struct Hix2Ds41I8BlkGemvArgs) == 64, "Hix2Ds41I8BlkGemvArgs size");
 static_assert(sizeof(struct Hix2Ds41EmbedArgs) == 48, "Hix2Ds41EmbedArgs size");

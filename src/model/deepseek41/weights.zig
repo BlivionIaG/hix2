@@ -2276,7 +2276,7 @@ pub fn loadFromPathEx(
     }
 
     var moe_is_mxfp4 = (qmode == .mxfp4 or qmode == .mxfp4_mxfp8);
-    if (is_metal and qmode != .hi2_v6 and dir_opt != null and ne_loc > 0 and mc.num_hidden_layers > 0) {
+    if (is_metal and qmode != .hi2_v6 and qmode != .trellismx and dir_opt != null and ne_loc > 0 and mc.num_hidden_layers > 0) {
         var e0_loc = try reqLocation(allocator, &dir_opt.?, "layers.0.ffn.experts.0.w1.weight");
         defer e0_loc.deinit(allocator);
         moe_is_mxfp4 = (e0_loc.dtype == .i8 or (e0_loc.dtype == .u8 and e0_loc.shapeSlice().len == 2 and e0_loc.shape[1] == mc.hidden_size / 2));
@@ -2289,7 +2289,7 @@ pub fn loadFromPathEx(
         allocator.destroy(p);
     };
 
-    if (is_metal and pager_opt == null and qmode != .hi2_v6 and dir_opt != null and mc.num_hidden_layers > 0 and ne_loc > 0) {
+    if (is_metal and pager_opt == null and qmode != .hi2_v6 and qmode != .trellismx and dir_opt != null and mc.num_hidden_layers > 0 and ne_loc > 0) {
         const w13_q_bytes: usize = if (moe_is_mxfp4) @as(usize, mc.intermediate_size) * (mc.hidden_size / 2) else @as(usize, mc.intermediate_size) * mc.hidden_size;
         const w13_sc_bytes: usize = @as(usize, mc.intermediate_size) * (mc.hidden_size / 32);
         const w2_q_bytes: usize = if (moe_is_mxfp4) @as(usize, mc.hidden_size) * (mc.intermediate_size / 2) else @as(usize, mc.hidden_size) * mc.intermediate_size;
@@ -2616,7 +2616,7 @@ pub fn loadFromPathEx(
         const w1_spec = MatrixSliceSpec{ .row_start = plan.moe_inter_start, .row_count = plan.moe_inter_local };
         const w2_spec = MatrixSliceSpec{ .col_start = plan.moe_inter_start, .col_count = plan.moe_inter_local };
         const experts_bank: Ds41ExpertBank = if (qmode == .trellismx) blk_trellis: {
-            if (is_metal or src != .dir) return error.UnsupportedQuantMethod;
+            if (src != .dir) return error.UnsupportedQuantMethod;
             const tb = try trellismx_mod.loadLayerTrellisBank(
                 allocator,
                 device,

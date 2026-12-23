@@ -2160,7 +2160,6 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
     });
-
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_trellismx.hip", "dsv41_trellismx", isa_audit_step, &.{
         .{ .name = "hix2_ds41_trellismx_input_boundary_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_inter_boundary_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -2245,6 +2244,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/deepseek41/dsv41_sparse_mla.metal", .stem = "dsv41_sparse_mla" },
         .{ .src = "kernels/metal/deepseek41/dsv41_moe.metal", .stem = "dsv41_moe" },
         .{ .src = "kernels/metal/deepseek41/dsv41_engram_mtp.metal", .stem = "dsv41_engram_mtp" },
+        .{ .src = "kernels/metal/deepseek41/dsv41_trellismx_metal.metal", .stem = "dsv41_trellismx" },
     };
     for (specs) |s| {
         if (!filter.matches(s.src, s.stem)) continue;

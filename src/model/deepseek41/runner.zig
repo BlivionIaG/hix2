@@ -95,9 +95,7 @@ pub fn validateRunnerConfigEx(
     allow_no_engram: bool,
     backend_kind: hal.BackendKind,
 ) !void {
-    if (mc.quant_format.isTrellisMx() and backend_kind == .metal) {
-        return error.UnsupportedQuantMethod;
-    }
+    _ = backend_kind;
     if (!mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp() and !mc.quant_format.isTrellisMx()) {
         return error.UnsupportedQuantMethod;
     }
@@ -718,7 +716,7 @@ pub const Ds41Kernels = struct {
     mxfp8_moe_w8a16_gemm_32x128: ?hal.KernelDesc = null,
     mxfp_moe_sort_1cta: ?hal.KernelDesc = null,
 
-    // RDNA TrellisMX kernels
+    // TrellisMX kernels (RDNA + Metal)
     trellis_input_boundary_i8: ?hal.KernelDesc = null,
     trellis_inter_boundary_i8: ?hal.KernelDesc = null,
     trellis_output_accum: ?hal.KernelDesc = null,
@@ -726,6 +724,11 @@ pub const Ds41Kernels = struct {
     trellis_moe_gemm: ?hal.KernelDesc = null,
     trellis_quant_i8_row: ?hal.KernelDesc = null,
     trellis_i8_blk64_gemv: ?hal.KernelDesc = null,
+    trellis_decode_i8_csf: ?hal.KernelDesc = null,
+    trellis_gemv_bucketed: ?hal.KernelDesc = null,
+    trellis_moe_nax_bm16_bn64: ?hal.KernelDesc = null,
+    trellis_moe_nax_bm64_bn128: ?hal.KernelDesc = null,
+    trellis_moe_nax_bm64_bk128: ?hal.KernelDesc = null,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -792,6 +795,18 @@ pub const Ds41Kernels = struct {
 
         if (is_metal) {
             out.metal = try test_ops.MetalKernels.load(allocator, io, device, hsaco_dir);
+            if (qmode == .trellismx) {
+                const tm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_trellismx.hsaco");
+                out.trellis_input_boundary_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_input_boundary_i8");
+                out.trellis_inter_boundary_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_inter_boundary_i8");
+                out.trellis_output_accum = try device.getKernel(tm_mod, "hix2_ds41_trellismx_output_accum");
+                out.trellis_quant_i8_row = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
+                out.trellis_decode_i8_csf = try device.getKernel(tm_mod, "hix2_ds41_trellismx_decode_i8_csf");
+                out.trellis_gemv_bucketed = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
+                out.trellis_moe_nax_bm16_bn64 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bn64");
+                out.trellis_moe_nax_bm64_bn128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bn128");
+                out.trellis_moe_nax_bm64_bk128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128");
+            }
             return out;
         }
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "w4a4_prefill.hsaco")) |w4_mod| {
@@ -1166,7 +1181,7 @@ pub const Runner = struct {
             tot += 2048 * (nax_k / 2) + 256; // w4a4_wq
             tot += 2048 * w4_g_a * 2 * 2 + 512; // w4a4_ws (f16) + w4a4_sumq (i16)
         }
-        if (!is_metal and quant_mode == .trellismx) {
+        if (quant_mode == .trellismx) {
             tot += 96 * 1024 + 512; // trellis_lut_e2m1 (32 KiB) + trellis_lut_e4m3 (64 KiB)
         }
         tot += m * mc.q_lora_rank * 2 + 256; // qr
@@ -1316,7 +1331,7 @@ pub const Runner = struct {
             var rk_engram_gate_k: ?hal.KernelDesc = null;
             var rk_dspark_concat_taps_k: ?hal.KernelDesc = null;
             const need_dspark_taps = (w_r.mtp != null);
-            if ((is_metal and w_r.mc.quant_format.isMxfp()) or w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
+            if ((is_metal and (w_r.mc.quant_format.isMxfp() or w_r.mc.quant_format.isTrellisMx())) or w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
                 rk_mk_opt = try mtp_mod.MtpKernels.load(allocator, io, device, dev_i, hsaco_dir);
                 if (w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
                     const em_mod = try device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "dsv41_engram_mtp.hsaco");
@@ -1390,7 +1405,7 @@ pub const Runner = struct {
             const w4a4_sumq_va: u64 = if (use_w4a4_alloc) (try arena.alloc(2048 * w4_g_a * 2, 256)).va else 0;
             var trellis_lut_e2m1_va: u64 = 0;
             var trellis_lut_e4m3_va: u64 = 0;
-            if (!is_metal and w_r.quant_mode == .trellismx) {
+            if (w_r.quant_mode == .trellismx) {
                 const luts = trellismx_mod.buildTrellisMxLuts();
                 trellis_lut_e2m1_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(&luts.e2m1_u32), 256)).va;
                 trellis_lut_e4m3_va = (try arena.allocUpload(device, &luts.e4m3_u8, 256)).va;
@@ -2309,6 +2324,7 @@ pub const Runner = struct {
     }
 
     fn quantizeAct(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
+        if (self.is_metal and rk.w.quant_mode == .trellismx) return;
         if (rk.w.quant_mode == .trellismx) {
             try self.sub(rk, rk.k.trellis_quant_i8_row.?, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
                 .x_va = src_va,
@@ -4277,7 +4293,7 @@ pub const Runner = struct {
                         });
                         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_rmsnorm, .owner = @intCast(owner), .ratio = ratio });
 
-                        if (rk.w.quant_mode == .hi2_v6 or rk.w.quant_mode == .trellismx) {
+                        if (rk.w.quant_mode == .hi2_v6 or (!self.is_metal and rk.w.quant_mode == .trellismx)) {
                             try self.quantizeAct(rk, main_dst_va, new_rows, head_dim, rk.x_i8_va, rk.x_sc_va);
                             if (can_record_patch) try recordPatch(patches_out, active_graph, .{
                                 .ka_off = 0,
@@ -5426,7 +5442,100 @@ pub const Runner = struct {
                 const rk = &self.ranks[0];
                 const lay = &rk.w.layers[li];
                 switch (lay.experts) {
-                    .trellismx => return error.UnsupportedQuantMethod,
+                    .trellismx => |tb| {
+                        const inter_loc = tb.w1_rows_local;
+                        const max_act_u = @min(pairs, ne);
+                        const silu_lim: f32 = if (mc.swiglu_limit > 0.0) mc.swiglu_limit else 10.0;
+                        try self.sub(rk, rk.k.trellis_input_boundary_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
+                            .x_va = rk.norm_out_va,
+                            .suh_va = tb.gate_up_suh_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .m_tokens = m_tokens,
+                            .hidden = h,
+                        });
+                        try self.sub(rk, rk.k.moe_bucket, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeBucketArgs{
+                            .eids_va = rk.eids_va,
+                            .active_eids_va = rk.moe_act_eids_va,
+                            .active_offs_va = rk.moe_act_offs_va,
+                            .sorted_pairs_va = rk.moe_sorted_pairs_va,
+                            .pairs = pairs,
+                            .n_experts = ne,
+                        });
+                        const use_decode = (m_tokens == 1);
+                        const use_bm16 = (!use_decode and m_tokens <= 8);
+                        const k_proj = if (use_decode)
+                            rk.k.trellis_gemv_bucketed.?
+                        else if (use_bm16)
+                            rk.k.trellis_moe_nax_bm16_bn64.?
+                        else
+                            rk.k.trellis_moe_nax_bm64_bn128.?;
+                        const n_blk_13: u32 = if (use_decode)
+                            (inter_loc + 15) / 16
+                        else if (use_bm16)
+                            (inter_loc + 63) / 64
+                        else
+                            (inter_loc + 127) / 128;
+                        const tg_blk: [3]u32 = if (use_decode or use_bm16) .{ 128, 1, 1 } else .{ 256, 1, 1 };
+                        var mb1 = abi.Hix2Ds41TrellisMoeBucketArgs{
+                            .x_i8_va = rk.x_i8_va,
+                            .x_sc_va = rk.x_sc_va,
+                            .descs_va = tb.w1_descs_va,
+                            .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                            .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                            .active_eids_va = rk.moe_act_eids_va,
+                            .active_offs_va = rk.moe_act_offs_va,
+                            .sorted_pairs_va = rk.moe_sorted_pairs_va,
+                            .out_va = rk.gate_buf_va,
+                            .max_active_u = max_act_u,
+                            .out_stride = inter_loc,
+                            .expert_mod = tb.n_experts_local,
+                            .x_src_div = tk,
+                            .x_is_pid = 0,
+                            .use_slc = 0,
+                        };
+                        try self.sub(rk, k_proj, .{ n_blk_13, max_act_u, 1 }, tg_blk, mb1);
+                        mb1.descs_va = tb.w3_descs_va;
+                        mb1.out_va = rk.up_buf_va;
+                        try self.sub(rk, k_proj, .{ n_blk_13, max_act_u, 1 }, tg_blk, mb1);
+                        try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .svh_interleaved_va = tb.svh_interleaved_va,
+                            .down_suh_va = tb.down_suh_va,
+                            .pre_signs_va = 0,
+                            .post_signs_va = 0,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .pairs = pairs,
+                            .inter = inter_loc,
+                            .n_experts = tb.n_experts_local,
+                            .silu_limit = silu_lim,
+                        });
+                        const n_blk_2: u32 = if (use_decode)
+                            (h + 15) / 16
+                        else if (use_bm16)
+                            (h + 63) / 64
+                        else
+                            (h + 127) / 128;
+                        try self.sub(rk, k_proj, .{ n_blk_2, max_act_u, 1 }, tg_blk, abi.Hix2Ds41TrellisMoeBucketArgs{
+                            .x_i8_va = rk.x_i8_va,
+                            .x_sc_va = rk.x_sc_va,
+                            .descs_va = tb.w2_descs_va,
+                            .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                            .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                            .active_eids_va = rk.moe_act_eids_va,
+                            .active_offs_va = rk.moe_act_offs_va,
+                            .sorted_pairs_va = rk.moe_sorted_pairs_va,
+                            .out_va = rk.routed_out_va,
+                            .max_active_u = max_act_u,
+                            .out_stride = h,
+                            .expert_mod = tb.n_experts_local,
+                            .x_src_div = 1,
+                            .x_is_pid = 1,
+                            .use_slc = 0,
+                        });
+                    },
                     .mxfp => |eb| {
                         const inter_loc = eb.w1_rows_local;
                         const mk = rk.mk_opt.?;
@@ -5964,7 +6073,7 @@ pub const Runner = struct {
                 }
             }
 
-            if (self.ranks.len == 1 and self.ranks[0].k.metal != null and self.ranks[0].k.metal.?.moe_accum_mhc_combine != null) {
+            if (self.ranks.len == 1 and lay0.experts != .trellismx and self.ranks[0].k.metal != null and self.ranks[0].k.metal.?.moe_accum_mhc_combine != null) {
                 const rk = &self.ranks[0];
                 try self.sub(rk, rk.k.metal.?.moe_accum_mhc_combine.?, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumMhcArgs{
                     .routed_va = rk.routed_out_va,
@@ -7753,13 +7862,15 @@ test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode gra
 
     try validateRunnerConfigEx(&mc, true, .kfd_aql);
     try validateRunnerConfigEx(&mc, true, .hip_thin);
-    try std.testing.expectError(error.UnsupportedQuantMethod, validateRunnerConfigEx(&mc, true, .metal));
+    try validateRunnerConfigEx(&mc, true, .metal);
 
     const rcfg = RunnerConfig{ .max_seq_len = 262_144, .max_chunk = 2048 };
     const trellis_scr = Runner.estimateScratchBytesEx(&mc, rcfg, 8, 0, false, false, false, .trellismx);
+    const trellis_metal_scr = Runner.estimateScratchBytesEx(&mc, rcfg, 1, 0, true, false, false, .trellismx);
     const hi2_scr = Runner.estimateScratchBytesEx(&mc, rcfg, 8, 0, false, false, false, .hi2_v6);
     // TrellisMX omits the 10 MiB w_i8_pf staging slab while keeping 96 KiB LUTs.
     try std.testing.expect(trellis_scr + 9 * 1024 * 1024 < hi2_scr);
+    try std.testing.expect(trellis_metal_scr > 0);
 
     var ka_buf: [512]u8 = @splat(0);
     const pkt: aql_graph.RawAqlPacket = @splat(0);

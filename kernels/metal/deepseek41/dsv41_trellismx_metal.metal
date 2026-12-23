@@ -1,0 +1,1614 @@
+// HIX2-KIR-METAL: DeepSeek-V4.1 TrellisMX-2.35bpw-FLARE Kernels (Metal 4 NAX + Metal 3.2 fallback)
+#include "../common/hix2_metal_common.h"
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#define HIX2_HAS_NAX_TENSOR_OPS 1
+#else
+#define HIX2_HAS_NAX_TENSOR_OPS 0
+#endif
+
+constant float TM_SQRT512 = 22.627416610717773f;
+constant float TM_SQRT128 = 11.313708305358887f;
+constant uint32_t TM_E2M1_POS_LO = 0x03020100u;
+constant uint32_t TM_E2M1_POS_HI = 0x0C080604u;
+
+static inline float tm_sigmoid_f32(float x) {
+    return 1.0f / (1.0f + exp2(-x * HIX2_LOG2E));
+}
+
+static inline int8_t tm_f32_to_i8_rne(float v) {
+    return static_cast<int8_t>(clamp(int(rint(v)), -127, 127));
+}
+
+static inline int32_t tm_decode_e2m1_nib_x2(uint32_t nib) {
+    const uint32_t mag_idx = nib & 7u;
+    const uint32_t word = (mag_idx < 4u) ? TM_E2M1_POS_LO : TM_E2M1_POS_HI;
+    const int32_t mag = static_cast<int32_t>((word >> ((mag_idx & 3u) * 8u)) & 0xFFu);
+    return ((nib & 8u) != 0u) ? -mag : mag;
+}
+
+static inline int32_t tm_lut_e2m1_x2(device const uint32_t* lut_e2m1, uint32_t state16) {
+    const uint32_t word = lut_e2m1[state16 >> 3];
+    const uint32_t nib = (word >> ((state16 & 7u) * 4u)) & 0xFu;
+    return tm_decode_e2m1_nib_x2(nib);
+}
+
+static inline float tm_e4m3_byte_to_f32(uint8_t b) {
+    const uint32_t mag = static_cast<uint32_t>(b) & 0x7Fu;
+    if (mag == 0x7Fu) return 0.0f;
+    const uint16_t raw_h = static_cast<uint16_t>(((static_cast<uint32_t>(b) & 0x80u) << 8) | (mag << 7));
+    return hix2_h_bits2f(raw_h) * 256.0f;
+}
+
+static inline float tm_lut_e4m3_f32(device const uint8_t* lut_e4m3, uint32_t state16) {
+    return tm_e4m3_byte_to_f32(lut_e4m3[state16]);
+}
+
+static inline float tm_ue8m0_to_f32(uint32_t exp_u8) {
+    if (exp_u8 >= 255u) return 0.0f;
+    if (exp_u8 == 0u) return as_type<float>(0x00400000u);
+    return as_type<float>(exp_u8 << 23);
+}
+
+static inline float tm_rs_from_base(uint32_t b) {
+    if (b == 0u) return 0.0f;
+    if (b == 1u) return 0.5f * as_type<float>(1u << 23);
+    return as_type<float>((b - 1u) << 23);
+}
+
+static inline void tm_ring3_extract_lane(
+    device const uint32_t* tile_u32,
+    uint32_t lane,
+    uint32_t bits,
+    thread uint32_t* wins) {
+    const uint32_t ring_sz = 8u * bits;
+    const uint32_t b1 = (8u * lane + 257u) * bits;
+    const uint32_t b0 = b1 - 16u;
+    const uint32_t b2 = b1 + 7u * bits;
+    const uint32_t i0 = b0 >> 5;
+    const uint32_t i2 = (b2 - 1u) >> 5;
+    const uint32_t span = i2 - i0;
+    const uint32_t ia = (i0 >= ring_sz) ? (i0 - ring_sz) : i0;
+    const uint32_t ib = (i2 >= ring_sz) ? (i2 - ring_sz) : i2;
+    const uint32_t s2 = (i2 + 1u) * 32u - b2;
+
+    if (span == 0u) {
+        const uint32_t w = tile_u32[ia];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            wins[j] = (w >> (s2 + (7u - j) * bits)) & 0xFFFFu;
+        }
+    } else if (span == 1u) {
+        const uint64_t pair = (static_cast<uint64_t>(tile_u32[ia]) << 32) | static_cast<uint64_t>(tile_u32[ib]);
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            wins[j] = static_cast<uint32_t>(pair >> (s2 + (7u - j) * bits)) & 0xFFFFu;
+        }
+    } else {
+        const uint32_t im_raw = i0 + 1u;
+        const uint32_t im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw;
+        const uint64_t w_ia = static_cast<uint64_t>(tile_u32[ia]);
+        const uint64_t w_im = static_cast<uint64_t>(tile_u32[im]);
+        const uint64_t w_ib = static_cast<uint64_t>(tile_u32[ib]);
+        const uint64_t pair_hi = (w_im << 32) | w_ib;
+        const uint64_t pair_lo = (w_ia << 32) | w_im;
+        const uint32_t s2_lo = s2 + 4u * bits - 32u;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            wins[j] = static_cast<uint32_t>(pair_lo >> (s2_lo + (3u - j) * bits)) & 0xFFFFu;
+        }
+        #pragma unroll
+        for (uint32_t j = 4u; j < 8u; ++j) {
+            wins[j] = static_cast<uint32_t>(pair_hi >> (s2 + (7u - j) * bits)) & 0xFFFFu;
+        }
+    }
+}
+
+static inline uint32_t tm_csf_block_exp(
+    Hix2Ds41TrellisDesc desc,
+    uint32_t row,
+    uint32_t col32) {
+    if ((desc.flags & HIX2_TRELLIS_FLAG_CSF) == 0u) {
+        device const uint8_t* sc = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
+        return static_cast<uint32_t>(sc[static_cast<uint64_t>(row) * (desc.k_cols >> 5) + col32]);
+    }
+    device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
+    device const uint8_t* metas = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
+    device const uint32_t* bps = reinterpret_cast<device const uint32_t*>(desc.scale_bp_va);
+    const uint32_t base = static_cast<uint32_t>(bases[row]);
+    const uint32_t meta = (metas != nullptr) ? static_cast<uint32_t>(metas[row]) : 0u;
+    if ((meta & 0x80u) != 0u && desc.exc_row_off_va != 0ull) {
+        device const uint32_t* exc_off = reinterpret_cast<device const uint32_t*>(desc.exc_row_off_va);
+        device const uint16_t* exc_col = reinterpret_cast<device const uint16_t*>(desc.exc_col_va);
+        device const uint8_t* exc_exp = reinterpret_cast<device const uint8_t*>(desc.exc_exp_va);
+        const uint32_t e0 = exc_off[row];
+        const uint32_t e1 = exc_off[row + 1u];
+        for (uint32_t i = e0; i < e1; ++i) {
+            if (static_cast<uint32_t>(exc_col[i]) == col32) {
+                return static_cast<uint32_t>(exc_exp[i]);
+            }
+        }
+    }
+    const uint32_t bp_word = bps[static_cast<uint64_t>(row) * desc.bp_words + (col32 >> 5)];
+    const uint32_t bit = (bp_word >> (col32 & 31u)) & 1u;
+    return base + (meta & 3u) + bit;
+}
+
+static inline uint32_t tm_csf_block_shift(Hix2Ds41TrellisDesc desc, uint32_t row, uint32_t col32) {
+    device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
+    const uint32_t base = static_cast<uint32_t>(bases[row]);
+    const uint32_t exp_v = tm_csf_block_exp(desc, row, col32);
+    return (exp_v >= base) ? (exp_v - base) : 0u;
+}
+
+static inline void tm_h128_wave_inplace(thread float* v, uint32_t lane) {
+    const float a0 = v[0] + v[1];
+    const float a1 = v[0] - v[1];
+    const float a2 = v[2] + v[3];
+    const float a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+
+    #pragma unroll
+    for (uint32_t b = 0u; b < 5u; ++b) {
+        const ushort mask = static_cast<ushort>(1u << b);
+        const bool is_hi = (lane & mask) != 0u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float p = simd_shuffle_xor(v[i], mask);
+            v[i] = is_hi ? (p - v[i]) : (v[i] + p);
+        }
+    }
+    const float inv = 1.0f / TM_SQRT128;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= inv;
+}
+
+static inline void tm_h512_block_to_tg(
+    float v0,
+    float v1,
+    threadgroup float* s512,
+    uint32_t tid) {
+    float q0 = v0 + v1;
+    float q1 = v0 - v1;
+    const uint32_t lane = tid & 31u;
+
+    #pragma unroll
+    for (uint32_t b = 0u; b < 5u; ++b) {
+        const ushort mask = static_cast<ushort>(1u << b);
+        const bool is_hi = (lane & mask) != 0u;
+        const float p0 = simd_shuffle_xor(q0, mask);
+        const float p1 = simd_shuffle_xor(q1, mask);
+        q0 = is_hi ? (p0 - q0) : (q0 + p0);
+        q1 = is_hi ? (p1 - q1) : (q1 + p1);
+    }
+
+    s512[tid * 2u + 0u] = q0;
+    s512[tid * 2u + 1u] = q1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint32_t stride = 64u; stride <= 256u; stride <<= 1) {
+        const uint32_t blk = stride << 1;
+        const uint32_t idx = (tid / stride) * blk + (tid % stride);
+        const float a = s512[idx];
+        const float b = s512[idx + stride];
+        s512[idx] = a + b;
+        s512[idx + stride] = a - b;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv = 1.0f / TM_SQRT512;
+    s512[tid * 2u + 0u] *= inv;
+    s512[tid * 2u + 1u] *= inv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Coupled Input Boundary: H512 -> * gate_up_suh -> H128 -> symmetric int8
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_input_boundary_i8(
+    constant Hix2Ds41TrellisInputArgs& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    if (m >= args.m_tokens) return;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t H = args.hidden;
+    if ((H & 511u) != 0u || H > 6144u) return;
+
+    device const uint16_t* x_in = reinterpret_cast<device const uint16_t*>(args.x_va) + static_cast<uint64_t>(m) * H;
+    device const uint16_t* suh = reinterpret_cast<device const uint16_t*>(args.suh_va);
+    device int8_t* out_i8 = reinterpret_cast<device int8_t*>(args.out_i8_va) + static_cast<uint64_t>(m) * H;
+    device float* out_sc = reinterpret_cast<device float*>(args.out_sc_va);
+
+    threadgroup float s512[512];
+    threadgroup float sRow[6144];
+    threadgroup float sWaveMax[8];
+
+    float local_max = 0.0f;
+    for (uint32_t base = 0u; base < H; base += 512u) {
+        const uint32_t idx0 = base + tid * 2u;
+        const float v0 = hix2_h_bits2f(x_in[idx0 + 0u]);
+        const float v1 = hix2_h_bits2f(x_in[idx0 + 1u]);
+        tm_h512_block_to_tg(v0, v1, s512, tid);
+
+        s512[tid * 2u + 0u] *= hix2_h_bits2f(suh[idx0 + 0u]);
+        s512[tid * 2u + 1u] *= hix2_h_bits2f(suh[idx0 + 1u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (wave < 4u) {
+            float v[4];
+            const uint32_t off128 = wave * 128u + lane * 4u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = s512[off128 + i];
+            tm_h128_wave_inplace(v, lane);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sRow[base + off128 + i] = v[i];
+                local_max = fmax(local_max, fabs(v[i]));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float wmax = simd_max(local_max);
+    if (lane == 0u) sWaveMax[wave] = wmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_max = (tid < 8u) ? sWaveMax[tid] : 0.0f;
+    row_max = simd_max(row_max);
+    if (tid == 0u) sWaveMax[0] = row_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float amax = sWaveMax[0];
+    const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (tid == 0u) out_sc[m] = sc;
+
+    for (uint32_t idx = tid * 4u; idx < H; idx += 256u * 4u) {
+        const uint32_t q0 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sRow[idx + 0u] * inv_sc)));
+        const uint32_t q1 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sRow[idx + 1u] * inv_sc)));
+        const uint32_t q2 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sRow[idx + 2u] * inv_sc)));
+        const uint32_t q3 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sRow[idx + 3u] * inv_sc)));
+        *reinterpret_cast<device uint32_t*>(out_i8 + idx) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Coupled Intermediate Boundary:
+//    interleave_atom32(gate, up) -> H128 -> *svh_interleaved -> H128 ->
+//    (*pre_signs) -> silu_cap10 -> (*post_signs) -> H128 -> *down_suh -> H128 -> int8
+// Grid: (pairs, 1, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_inter_boundary_i8(
+    constant Hix2Ds41TrellisInterArgs& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t p = gid.x;
+    if (p >= args.pairs) return;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t I = args.inter;
+    if ((I & 127u) != 0u || I > 4096u) return;
+
+    int32_t eid = 0;
+    if (args.router_ids_va != 0ull) {
+        eid = reinterpret_cast<device const int32_t*>(args.router_ids_va)[p];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= args.n_experts) {
+            if (tid == 0u) reinterpret_cast<device float*>(args.out_sc_va)[p] = 0.0f;
+            device uint32_t* out_z = reinterpret_cast<device uint32_t*>(
+                reinterpret_cast<device int8_t*>(args.out_i8_va) + static_cast<uint64_t>(p) * I);
+            for (uint32_t w = tid; w < (I >> 2); w += 256u) out_z[w] = 0u;
+            return;
+        }
+    }
+    const uint32_t ue = static_cast<uint32_t>(eid);
+
+    device const uint16_t* g_in = reinterpret_cast<device const uint16_t*>(args.gate_va) + static_cast<uint64_t>(p) * I;
+    device const uint16_t* u_in = reinterpret_cast<device const uint16_t*>(args.up_va) + static_cast<uint64_t>(p) * I;
+    device const uint16_t* svh_p = reinterpret_cast<device const uint16_t*>(args.svh_interleaved_va) + static_cast<uint64_t>(ue) * (2u * I);
+    device const uint16_t* dsuh_p = reinterpret_cast<device const uint16_t*>(args.down_suh_va) + static_cast<uint64_t>(ue) * I;
+    device const uint16_t* pre_s = (args.pre_signs_va != 0ull)
+        ? (reinterpret_cast<device const uint16_t*>(args.pre_signs_va) + static_cast<uint64_t>(ue) * (2u * I))
+        : nullptr;
+    device const uint16_t* post_s = (args.post_signs_va != 0ull)
+        ? (reinterpret_cast<device const uint16_t*>(args.post_signs_va) + static_cast<uint64_t>(ue) * I)
+        : nullptr;
+
+    device int8_t* out_i8 = reinterpret_cast<device int8_t*>(args.out_i8_va) + static_cast<uint64_t>(p) * I;
+    device float* out_sc = reinterpret_cast<device float*>(args.out_sc_va);
+
+    threadgroup float sAct[4096];
+    threadgroup float sWaveMax[8];
+
+    const uint32_t n_b = I >> 7;
+    const float lim = args.silu_limit;
+    float local_max = 0.0f;
+
+    for (uint32_t b = wave; b < n_b; b += 8u) {
+        #pragma unroll
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            const uint32_t c = b * 2u + sub;
+            const uint32_t src_base = c * 64u + ((lane >> 4) << 5) + ((lane & 7u) << 2);
+            const bool is_up = ((lane & 8u) != 0u);
+            device const uint16_t* src_ptr = is_up ? (u_in + src_base) : (g_in + src_base);
+
+            float v[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = hix2_h_bits2f(src_ptr[i]);
+            tm_h128_wave_inplace(v, lane);
+
+            const uint32_t svh_off = c * 128u + lane * 4u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] *= hix2_h_bits2f(svh_p[svh_off + i]);
+            tm_h128_wave_inplace(v, lane);
+
+            if (pre_s != nullptr) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] *= hix2_h_bits2f(pre_s[svh_off + i]);
+            }
+
+            const float g0 = fmin(v[0], lim);
+            const float u0 = clamp(v[1], -lim, lim);
+            const float a0 = g0 * tm_sigmoid_f32(g0) * u0;
+            const float g1 = fmin(v[2], lim);
+            const float u1 = clamp(v[3], -lim, lim);
+            const float a1 = g1 * tm_sigmoid_f32(g1) * u1;
+
+            const uint32_t dst_off = b * 128u + sub * 64u + lane * 2u;
+            sAct[dst_off + 0u] = a0;
+            sAct[dst_off + 1u] = a1;
+        }
+
+        const uint32_t off128 = b * 128u + lane * 4u;
+        float wv[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float val = sAct[off128 + i];
+            if (post_s != nullptr) val *= hix2_h_bits2f(post_s[off128 + i]);
+            wv[i] = val;
+        }
+        tm_h128_wave_inplace(wv, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) wv[i] *= hix2_h_bits2f(dsuh_p[off128 + i]);
+        tm_h128_wave_inplace(wv, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sAct[off128 + i] = wv[i];
+            local_max = fmax(local_max, fabs(wv[i]));
+        }
+    }
+
+    const float wmax = simd_max(local_max);
+    if (lane == 0u) sWaveMax[wave] = wmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_max = (tid < 8u) ? sWaveMax[tid] : 0.0f;
+    row_max = simd_max(row_max);
+    if (tid == 0u) sWaveMax[0] = row_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float amax = sWaveMax[0];
+    const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (tid == 0u) out_sc[p] = sc;
+
+    for (uint32_t idx = tid * 4u; idx < I; idx += 256u * 4u) {
+        const uint32_t q0 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sAct[idx + 0u] * inv_sc)));
+        const uint32_t q1 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sAct[idx + 1u] * inv_sc)));
+        const uint32_t q2 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sAct[idx + 2u] * inv_sc)));
+        const uint32_t q3 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sAct[idx + 3u] * inv_sc)));
+        *reinterpret_cast<device uint32_t*>(out_i8 + idx) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Coupled Output Accumulator:
+//    H512( H128( sum_k w_k * routed_k ) * down_svh ) + shared
+// Grid: (m_tokens, hidden / 512, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_output_accum(
+    constant Hix2Ds41TrellisOutputArgs& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    const uint32_t h512_blk = gid.y;
+    const uint32_t H = args.hidden;
+    if (m >= args.m_tokens || h512_blk * 512u >= H) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t tk = args.top_k;
+    const uint32_t col_base = h512_blk * 512u;
+
+    device const uint16_t* routed = reinterpret_cast<device const uint16_t*>(args.routed_va);
+    device const float* wts = reinterpret_cast<device const float*>(args.weights_va);
+    device const uint16_t* dsvh = reinterpret_cast<device const uint16_t*>(args.down_svh_va);
+    device const uint16_t* shared = reinterpret_cast<device const uint16_t*>(args.shared_va);
+    device uint16_t* out = reinterpret_cast<device uint16_t*>(args.out_va);
+
+    threadgroup float s512[512];
+
+    if (wave < 4u) {
+        const uint32_t off128 = wave * 128u + lane * 4u;
+        const uint32_t g_col = col_base + off128;
+        float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t k = 0u; k < tk; ++k) {
+            const float wt = wts[static_cast<uint64_t>(m) * tk + k];
+            if (wt != 0.0f) {
+                device const uint16_t* rp = routed + (static_cast<uint64_t>(m) * tk + k) * H + g_col;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sum[i] = fma(wt, hix2_h_bits2f(rp[i]), sum[i]);
+                }
+            }
+        }
+        tm_h128_wave_inplace(sum, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s512[off128 + i] = sum[i] * hix2_h_bits2f(dsvh[g_col + i]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float e0 = s512[tid * 2u + 0u];
+    const float e1 = s512[tid * 2u + 1u];
+    tm_h512_block_to_tg(e0, e1, s512, tid);
+
+    const uint32_t c0 = col_base + tid * 2u;
+    float y0 = s512[tid * 2u + 0u];
+    float y1 = s512[tid * 2u + 1u];
+    if (args.has_shared != 0u && shared != nullptr) {
+        const uint64_t sh_off = static_cast<uint64_t>(m) * H + c0;
+        y0 += hix2_h_bits2f(shared[sh_off + 0u]);
+        y1 += hix2_h_bits2f(shared[sh_off + 1u]);
+    }
+    const uint64_t out_off = static_cast<uint64_t>(m) * H + c0;
+    *reinterpret_cast<device uint32_t*>(out + out_off) = hix2_pack_h2_bits(y0, y1);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Plain Row-Wise F16 -> Symmetric INT8 Quantizer
+// Grid: (n_rows, 1, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_quant_i8_row(
+    constant Hix2Ds41QuantI8RowArgs& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t r = gid.x;
+    if (r >= args.n_rows) return;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t K = args.k_cols;
+    const uint32_t x_st = (args.x_stride > 0u) ? args.x_stride : K;
+
+    device const uint16_t* x_row = reinterpret_cast<device const uint16_t*>(args.x_va) + static_cast<uint64_t>(r) * x_st;
+    device int8_t* out_i8 = reinterpret_cast<device int8_t*>(args.out_i8_va) + static_cast<uint64_t>(r) * K;
+    device float* out_sc = reinterpret_cast<device float*>(args.out_sc_va);
+
+    threadgroup float sWaveMax[8];
+
+    float lmax = 0.0f;
+    for (uint32_t k = tid * 4u; k < K; k += 256u * 4u) {
+        const uint2 pv = *reinterpret_cast<device const uint2*>(x_row + k);
+        float f0, f1, f2, f3;
+        hix2_unpack_h2_word(pv.x, f0, f1);
+        hix2_unpack_h2_word(pv.y, f2, f3);
+        lmax = fmax(lmax, fmax(fmax(fabs(f0), fabs(f1)), fmax(fabs(f2), fabs(f3))));
+    }
+    const float wmax = simd_max(lmax);
+    if (lane == 0u) sWaveMax[wave] = wmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rmax = (tid < 8u) ? sWaveMax[tid] : 0.0f;
+    rmax = simd_max(rmax);
+    if (tid == 0u) sWaveMax[0] = rmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float amax = sWaveMax[0];
+    const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (tid == 0u) out_sc[r] = sc;
+
+    for (uint32_t k = tid * 4u; k < K; k += 256u * 4u) {
+        const uint2 pv = *reinterpret_cast<device const uint2*>(x_row + k);
+        float f0, f1, f2, f3;
+        hix2_unpack_h2_word(pv.x, f0, f1);
+        hix2_unpack_h2_word(pv.y, f2, f3);
+        const uint32_t q0 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(f0 * inv_sc)));
+        const uint32_t q1 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(f1 * inv_sc)));
+        const uint32_t q2 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(f2 * inv_sc)));
+        const uint32_t q3 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(f3 * inv_sc)));
+        *reinterpret_cast<device uint32_t*>(out_i8 + k) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Tile Decoder -> row-major int8[ns, K] (+ scale)
+// Grid: (ceil(n_tiles / 8), 1, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_decode_i8_csf(
+    constant Hix2Ds41TrellisDecodeArgs& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t tile_idx = gid.x * 8u + wave;
+
+    const Hix2Ds41TrellisDesc desc = *reinterpret_cast<device const Hix2Ds41TrellisDesc*>(args.desc_va);
+    const uint32_t n_kt = args.k_cols >> 4;
+    const uint32_t rt0 = args.r0 >> 4;
+    const uint32_t n_rt_s = (args.ns + 15u) >> 4;
+    if (tile_idx >= n_rt_s * n_kt) return;
+
+    const uint32_t rt_local = tile_idx / n_kt;
+    const uint32_t kt = tile_idx - rt_local * n_kt;
+    const uint32_t rt = rt0 + rt_local;
+    const uint32_t g_tile = rt * n_kt + kt;
+
+    device const uint32_t* tile_u32 = reinterpret_cast<device const uint32_t*>(desc.trellis_va) +
+        static_cast<uint64_t>(g_tile) * desc.words_per_tile;
+    device int8_t* out_i8 = reinterpret_cast<device int8_t*>(args.out_i8_va);
+
+    uint32_t wins[8];
+    tm_ring3_extract_lane(tile_u32, lane, desc.bits, wins);
+
+    const uint32_t r = lane & 3u;
+    const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    const uint32_t col32 = kt >> 1;
+
+    threadgroup union {
+        int8_t i8[8][16][16];
+        float f32[8][16][16];
+    } sTile;
+
+    if (desc.rate != HIX2_TRELLIS_RATE_K4) {
+        device const uint32_t* lut2 = reinterpret_cast<device const uint32_t*>(args.lut_e2m1_va);
+        const uint32_t row0 = rt * 16u + n0;
+        const uint32_t row1 = row0 + 8u;
+        const uint32_t sh0 = tm_csf_block_shift(desc, row0, col32);
+        const uint32_t sh1 = tm_csf_block_shift(desc, row1, col32);
+
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t jm = j & 3u;
+            const uint32_t col_k = 2u * r + (((jm & 2u) << 2) | (jm & 1u));
+            const uint32_t row_l = n0 + ((j >= 4u) ? 8u : 0u);
+            const uint32_t sh = (j >= 4u) ? sh1 : sh0;
+            sTile.i8[wave][row_l][col_k] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[j]) << sh);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane < 16u) {
+            const uint32_t out_row = rt_local * 16u + lane;
+            if (out_row < args.ns) {
+                const uint4 vec = *reinterpret_cast<threadgroup const uint4*>(&sTile.i8[wave][lane][0]);
+                *reinterpret_cast<device uint4*>(out_i8 + static_cast<uint64_t>(out_row) * args.k_cols + kt * 16u) = vec;
+            }
+        }
+        if (kt == 0u && args.out_scale_va != 0ull && lane < 16u) {
+            const uint32_t out_row = rt_local * 16u + lane;
+            if (out_row < args.ns) {
+                device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
+                reinterpret_cast<device float*>(args.out_scale_va)[out_row] = tm_rs_from_base(static_cast<uint32_t>(bases[rt * 16u + lane]));
+            }
+        }
+    } else {
+        device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(args.lut_e4m3_va);
+        device const uint8_t* sc_p = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
+        const uint32_t row0 = rt * 16u + n0;
+        const uint32_t row1 = row0 + 8u;
+        const float sc0 = tm_ue8m0_to_f32(sc_p[static_cast<uint64_t>(row0) * (args.k_cols >> 5) + col32]);
+        const float sc1 = tm_ue8m0_to_f32(sc_p[static_cast<uint64_t>(row1) * (args.k_cols >> 5) + col32]);
+
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t jm = j & 3u;
+            const uint32_t col_k = 2u * r + (((jm & 2u) << 2) | (jm & 1u));
+            const uint32_t row_l = n0 + ((j >= 4u) ? 8u : 0u);
+            const float sc = (j >= 4u) ? sc1 : sc0;
+            sTile.f32[wave][row_l][col_k] = tm_lut_e4m3_f32(lut8, wins[j]) * sc;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane < 16u) {
+            const uint32_t out_row = rt_local * 16u + lane;
+            if (out_row < args.ns) {
+                float amax = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 16u; ++k) amax = fmax(amax, fabs(sTile.f32[wave][lane][k]));
+                const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                uint32_t row_q[4];
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sTile.f32[wave][lane][q * 4u + 0u] * inv_s)));
+                    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sTile.f32[wave][lane][q * 4u + 1u] * inv_s)));
+                    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sTile.f32[wave][lane][q * 4u + 2u] * inv_s)));
+                    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(tm_f32_to_i8_rne(sTile.f32[wave][lane][q * 4u + 3u] * inv_s)));
+                    row_q[q] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                }
+                *reinterpret_cast<device uint4*>(out_i8 + static_cast<uint64_t>(out_row) * args.k_cols + kt * 16u) =
+                    uint4(row_q[0], row_q[1], row_q[2], row_q[3]);
+                if (args.out_scale_va != 0ull) {
+                    reinterpret_cast<device uint16_t*>(args.out_scale_va)[static_cast<uint64_t>(out_row) * n_kt + kt] =
+                        hix2_f2h_bits((amax > 0.0f) ? (amax / 127.0f) : 0.0f);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Bucketed Small-M SIMDgroup-32 Decode / Verify GEMV (M = 1..8)
+// Grid: (ceil(N/16), max_active_u, 1), Block: (128, 1, 1) — 4 SIMDgroups splitting K
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_gemv_grouped(
+    constant Hix2Ds41TrellisMoeBucketArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t rt = gid.x;
+    const uint32_t u = gid.y;
+    if (u >= a.max_active_u) return;
+
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    const uint32_t start = act_offs[u * 2u + 0u];
+    const uint32_t cnt = act_offs[u * 2u + 1u];
+    if (cnt == 0u) return;
+
+    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
+    const Hix2Ds41TrellisDesc desc = reinterpret_cast<device const Hix2Ds41TrellisDesc*>(a.descs_va)[eid];
+    const uint32_t n_rt = desc.r_total >> 4;
+    if (rt >= n_rt) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t K = desc.k_cols;
+    const uint32_t n_kt = K >> 4;
+    const uint32_t r = lane & 3u;
+    const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    const uint32_t row0 = rt * 16u + n0;
+    const uint32_t row1 = row0 + 8u;
+
+    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
+    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(a.x_sc_va);
+    device const uint32_t* base_trellis = reinterpret_cast<device const uint32_t*>(desc.trellis_va) +
+        static_cast<uint64_t>(rt) * n_kt * desc.words_per_tile;
+    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
+
+    threadgroup float sOut[4][8][16];
+    threadgroup uint32_t sPids[8];
+    threadgroup uint32_t sXrows[8];
+    threadgroup float sXsc[8];
+
+    for (uint32_t base_m = 0u; base_m < cnt; base_m += 8u) {
+        const uint32_t m_cnt = min(8u, cnt - base_m);
+        if (tid < m_cnt) {
+            const uint32_t pid = sorted_pairs[start + base_m + tid];
+            const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? pid : (pid / a.x_src_div);
+            sPids[tid] = pid;
+            sXrows[tid] = xrow;
+            sXsc[tid] = x_sc[xrow];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (desc.rate != HIX2_TRELLIS_RATE_K4) {
+            device const uint32_t* lut2 = reinterpret_cast<device const uint32_t*>(a.lut_e2m1_va);
+            int32_t acc0[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            int32_t acc1[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+            for (uint32_t kt = wave; kt < n_kt; kt += 4u) {
+                device const uint32_t* tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
+                uint32_t wins[8];
+                tm_ring3_extract_lane(tile_p, lane, desc.bits, wins);
+
+                const uint32_t col32 = kt >> 1;
+                const uint32_t sh0 = tm_csf_block_shift(desc, row0, col32);
+                const uint32_t sh1 = tm_csf_block_shift(desc, row1, col32);
+
+                const uint32_t w0_a = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[0]) << sh0));
+                const uint32_t w0_b = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[1]) << sh0));
+                const uint32_t w0_c = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[2]) << sh0));
+                const uint32_t w0_d = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[3]) << sh0));
+                const uint32_t wpack0 = w0_a | (w0_b << 8) | (w0_c << 16) | (w0_d << 24);
+
+                const uint32_t w1_a = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[4]) << sh1));
+                const uint32_t w1_b = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[5]) << sh1));
+                const uint32_t w1_c = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[6]) << sh1));
+                const uint32_t w1_d = static_cast<uint32_t>(static_cast<uint8_t>(tm_lut_e2m1_x2(lut2, wins[7]) << sh1));
+                const uint32_t wpack1 = w1_a | (w1_b << 8) | (w1_c << 16) | (w1_d << 24);
+
+                const uint32_t kx0 = kt * 16u + 2u * r;
+                const uint32_t kx1 = kx0 + 8u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_cnt) {
+                        device const int8_t* xp = x_i8 + static_cast<uint64_t>(sXrows[m]) * K;
+                        const uint32_t xlo = static_cast<uint32_t>(*reinterpret_cast<device const uint16_t*>(xp + kx0));
+                        const uint32_t xhi = static_cast<uint32_t>(*reinterpret_cast<device const uint16_t*>(xp + kx1));
+                        const uint32_t xpack = xlo | (xhi << 16);
+                        acc0[m] = hix2_dot_i8x4_s16(wpack0, xpack, acc0[m]);
+                        acc1[m] = hix2_dot_i8x4_s16(wpack1, xpack, acc1[m]);
+                    }
+                }
+            }
+
+            device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
+            const float rs0 = tm_rs_from_base(static_cast<uint32_t>(bases[row0]));
+            const float rs1 = tm_rs_from_base(static_cast<uint32_t>(bases[row1]));
+
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_cnt) {
+                    int32_t s0 = acc0[m];
+                    s0 += simd_shuffle_xor(s0, ushort(1));
+                    s0 += simd_shuffle_xor(s0, ushort(2));
+                    int32_t s1 = acc1[m];
+                    s1 += simd_shuffle_xor(s1, ushort(1));
+                    s1 += simd_shuffle_xor(s1, ushort(2));
+                    if (r == 0u) {
+                        const float xs = sXsc[m];
+                        sOut[wave][m][n0] = static_cast<float>(s0) * rs0 * xs;
+                        sOut[wave][m][n0 + 8u] = static_cast<float>(s1) * rs1 * xs;
+                    }
+                }
+            }
+        } else {
+            device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(a.lut_e4m3_va);
+            device const uint8_t* sc_p = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
+            const uint32_t n_k32 = K >> 5;
+            float facc0[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+            float facc1[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+            for (uint32_t kt = wave; kt < n_kt; kt += 4u) {
+                device const uint32_t* tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
+                uint32_t wins[8];
+                tm_ring3_extract_lane(tile_p, lane, desc.bits, wins);
+
+                const uint32_t col32 = kt >> 1;
+                const float sc0 = tm_ue8m0_to_f32(sc_p[static_cast<uint64_t>(row0) * n_k32 + col32]);
+                const float sc1 = tm_ue8m0_to_f32(sc_p[static_cast<uint64_t>(row1) * n_k32 + col32]);
+                float wf[8];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) wf[j] = tm_lut_e4m3_f32(lut8, wins[j]) * sc0;
+                #pragma unroll
+                for (int j = 4; j < 8; ++j) wf[j] = tm_lut_e4m3_f32(lut8, wins[j]) * sc1;
+
+                const uint32_t kx0 = kt * 16u + 2u * r;
+                const uint32_t kx1 = kx0 + 8u;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_cnt) {
+                        device const int8_t* xp = x_i8 + static_cast<uint64_t>(sXrows[m]) * K;
+                        const float x0 = static_cast<float>(xp[kx0 + 0u]);
+                        const float x1 = static_cast<float>(xp[kx0 + 1u]);
+                        const float x2 = static_cast<float>(xp[kx1 + 0u]);
+                        const float x3 = static_cast<float>(xp[kx1 + 1u]);
+                        facc0[m] += wf[0] * x0 + wf[1] * x1 + wf[2] * x2 + wf[3] * x3;
+                        facc1[m] += wf[4] * x0 + wf[5] * x1 + wf[6] * x2 + wf[7] * x3;
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_cnt) {
+                    float v0 = facc0[m];
+                    v0 += simd_shuffle_xor(v0, ushort(1));
+                    v0 += simd_shuffle_xor(v0, ushort(2));
+                    float v1 = facc1[m];
+                    v1 += simd_shuffle_xor(v1, ushort(1));
+                    v1 += simd_shuffle_xor(v1, ushort(2));
+                    if (r == 0u) {
+                        const float xs = sXsc[m];
+                        sOut[wave][m][n0] = v0 * xs;
+                        sOut[wave][m][n0 + 8u] = v1 * xs;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < m_cnt * 16u) {
+            const uint32_t m = tid >> 4;
+            const uint32_t row_l = tid & 15u;
+            const float sum = sOut[0][m][row_l] + sOut[1][m][row_l] + sOut[2][m][row_l] + sOut[3][m][row_l];
+            out[static_cast<uint64_t>(sPids[m]) * a.out_stride + rt * 16u + row_l] = hix2_f2h_bits(sum);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Cooperative 16x16 LUT Decode -> threadgroup int8_t / half
+// ---------------------------------------------------------------------------
+static inline void tm_decode_tile_i8_tg(
+    Hix2Ds41TrellisDesc desc,
+    device const uint32_t* lut2,
+    uint32_t rt,
+    uint32_t kt,
+    uint32_t n_kt,
+    uint32_t lane,
+    threadgroup int8_t* dst,
+    uint32_t dst_stride) {
+    device const uint32_t* tile_u32 = reinterpret_cast<device const uint32_t*>(desc.trellis_va) +
+        (static_cast<uint64_t>(rt) * n_kt + kt) * desc.words_per_tile;
+    uint32_t wins[8];
+    tm_ring3_extract_lane(tile_u32, lane, desc.bits, wins);
+    const uint32_t r = lane & 3u;
+    const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    const uint32_t col32 = kt >> 1;
+    const uint32_t row0 = rt * 16u + n0;
+    const uint32_t row1 = row0 + 8u;
+    const uint32_t sh0 = tm_csf_block_shift(desc, row0, col32);
+    const uint32_t sh1 = tm_csf_block_shift(desc, row1, col32);
+    threadgroup int8_t* d0 = dst + n0 * dst_stride;
+    threadgroup int8_t* d1 = dst + (n0 + 8u) * dst_stride;
+    d0[2u * r + 0u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[0]) << sh0);
+    d0[2u * r + 1u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[1]) << sh0);
+    d0[2u * r + 8u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[2]) << sh0);
+    d0[2u * r + 9u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[3]) << sh0);
+    d1[2u * r + 0u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[4]) << sh1);
+    d1[2u * r + 1u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[5]) << sh1);
+    d1[2u * r + 8u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[6]) << sh1);
+    d1[2u * r + 9u] = static_cast<int8_t>(tm_lut_e2m1_x2(lut2, wins[7]) << sh1);
+}
+
+static inline void tm_decode_tile_f16_tg(
+    Hix2Ds41TrellisDesc desc,
+    device const uint8_t* lut8,
+    uint32_t rt,
+    uint32_t kt,
+    uint32_t n_kt,
+    uint32_t lane,
+    threadgroup half* dst,
+    uint32_t dst_stride) {
+    device const uint32_t* tile_u32 = reinterpret_cast<device const uint32_t*>(desc.trellis_va) +
+        (static_cast<uint64_t>(rt) * n_kt + kt) * desc.words_per_tile;
+    device const uint8_t* sc_p = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
+    uint32_t wins[8];
+    tm_ring3_extract_lane(tile_u32, lane, desc.bits, wins);
+    const uint32_t r = lane & 3u;
+    const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    const uint32_t col32 = kt >> 1;
+    const uint32_t n_k32 = desc.k_cols >> 5;
+    const float sc0 = tm_ue8m0_to_f32(sc_p[static_cast<uint64_t>(rt * 16u + n0) * n_k32 + col32]);
+    const float sc1 = tm_ue8m0_to_f32(sc_p[static_cast<uint64_t>(rt * 16u + n0 + 8u) * n_k32 + col32]);
+    threadgroup half* d0 = dst + n0 * dst_stride;
+    threadgroup half* d1 = dst + (n0 + 8u) * dst_stride;
+    d0[2u * r + 0u] = half(tm_lut_e4m3_f32(lut8, wins[0]) * sc0);
+    d0[2u * r + 1u] = half(tm_lut_e4m3_f32(lut8, wins[1]) * sc0);
+    d0[2u * r + 8u] = half(tm_lut_e4m3_f32(lut8, wins[2]) * sc0);
+    d0[2u * r + 9u] = half(tm_lut_e4m3_f32(lut8, wins[3]) * sc0);
+    d1[2u * r + 0u] = half(tm_lut_e4m3_f32(lut8, wins[4]) * sc1);
+    d1[2u * r + 1u] = half(tm_lut_e4m3_f32(lut8, wins[5]) * sc1);
+    d1[2u * r + 8u] = half(tm_lut_e4m3_f32(lut8, wins[6]) * sc1);
+    d1[2u * r + 9u] = half(tm_lut_e4m3_f32(lut8, wins[7]) * sc1);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Fused TG-SRAM LUT + Metal 4 NAX (BM=16, BN=64, BK=64) for MTP Verify (m=2..8)
+// Grid: (ceil(N/64), max_active_u, 1), Block: (128, 1, 1) (4 SIMDgroups)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_moe_nax_bm16_bn64(
+    constant Hix2Ds41TrellisMoeBucketArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t n0 = gid.x * 64u;
+    const uint32_t u = gid.y;
+    if (u >= a.max_active_u) return;
+
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    const uint32_t start = act_offs[u * 2u + 0u];
+    const uint32_t cnt = act_offs[u * 2u + 1u];
+    if (cnt == 0u) return;
+
+    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
+    const Hix2Ds41TrellisDesc desc = reinterpret_cast<device const Hix2Ds41TrellisDesc*>(a.descs_va)[eid];
+    const uint32_t R = desc.r_total;
+    const uint32_t K = desc.k_cols;
+    if (n0 >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_kt = K >> 4;
+    const uint32_t n_rt = R >> 4;
+
+    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+    device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
+    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
+
+    threadgroup uint32_t s_pair[16];
+    threadgroup uint64_t s_xrow[16];
+    threadgroup float s_xsc[16];
+    threadgroup union {
+        struct {
+            int8_t X[16][64];
+            int8_t W[64][64];
+        } i8;
+        struct {
+            half X[16][64];
+            half W[64][64];
+        } f16;
+        int32_t C_i32[16][64];
+        float C_f32[16][64];
+    } s_mem;
+
+    for (uint32_t base_p = 0u; base_p < cnt; base_p += 16u) {
+        const uint32_t c_n = min(16u, cnt - base_p);
+        if (tid < c_n) {
+            const uint32_t p = sorted_pairs[start + base_p + tid];
+            const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? p : (p / a.x_src_div);
+            s_pair[tid] = p;
+            s_xrow[tid] = static_cast<uint64_t>(xrow) * K;
+            s_xsc[tid] = x_scs[xrow];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (desc.rate != HIX2_TRELLIS_RATE_K4) {
+            device const uint32_t* lut2 = reinterpret_cast<device const uint32_t*>(a.lut_e2m1_va);
+#if HIX2_HAS_NAX_TENSOR_OPS
+            constexpr auto mm_desc = matmul2d_descriptor(
+                16, 64, 64, false, true, false,
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<mm_desc, execution_simdgroups<4>> op;
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.i8.X[0][0], dextents<int32_t, 2>(64, 16));
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.i8.W[0][0], dextents<int32_t, 2>(64, 64));
+            tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C_i32[0][0], dextents<int32_t, 2>(64, 16));
+            auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+            #pragma unroll
+            for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) cT[i] = 0;
+            }
+#else
+            int32_t fallback_c[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            for (uint32_t idx = tid; idx < 16u * 64u; idx += 128u) s_mem.C_i32[idx >> 6][idx & 63u] = 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+            const uint32_t xr = tid >> 2;
+            const uint32_t xc = (tid & 3u) * 16u;
+            for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+                if (xr < 16u) {
+                    const uint32_t k_abs = kt0 * 16u + xc;
+                    uint4 xv = uint4(0u);
+                    if (xr < c_n && k_abs < K) {
+                        xv = *reinterpret_cast<device const uint4*>(x_base + s_xrow[xr] + k_abs);
+                    }
+                    *reinterpret_cast<threadgroup uint4*>(&s_mem.i8.X[xr][xc]) = xv;
+                }
+                #pragma unroll
+                for (uint32_t pass = 0u; pass < 4u; ++pass) {
+                    const uint32_t ti = pass * 4u + wave;
+                    const uint32_t rt_l = ti >> 2;
+                    const uint32_t kt_l = ti & 3u;
+                    const uint32_t rt = (n0 >> 4) + rt_l;
+                    const uint32_t kt = kt0 + kt_l;
+                    threadgroup int8_t* dst = &s_mem.i8.W[rt_l * 16u][kt_l * 16u];
+                    if (rt < n_rt && kt < n_kt) {
+                        tm_decode_tile_i8_tg(desc, lut2, rt, kt, n_kt, lane, dst, 64u);
+                    } else {
+                        for (uint32_t rr = lane; rr < 16u * 16u; rr += 32u) dst[(rr >> 4) * 64u + (rr & 15u)] = 0;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+#if HIX2_HAS_NAX_TENSOR_OPS
+                op.run(tA, tB, cT);
+#else
+                for (uint32_t idx = tid, step = 0u; idx < 16u * 64u; idx += 128u, ++step) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t nc = idx & 63u;
+                    if (mr < c_n) {
+                        int32_t acc = fallback_c[step];
+                        threadgroup const uint32_t* xp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.i8.X[mr][0]);
+                        threadgroup const uint32_t* wp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.i8.W[nc][0]);
+                        for (uint32_t k4 = 0u; k4 < 16u; ++k4) acc = hix2_dot_i8x4_s16(wp[k4], xp[k4], acc);
+                        fallback_c[step] = acc;
+                    }
+                }
+#endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+#if HIX2_HAS_NAX_TENSOR_OPS
+            cT.store(tC);
+#else
+            for (uint32_t idx = tid, step = 0u; idx < 16u * 64u; idx += 128u, ++step) {
+                s_mem.C_i32[idx >> 6][idx & 63u] = fallback_c[step];
+            }
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint32_t idx = tid; idx < c_n * 64u; idx += 128u) {
+                const uint32_t mr = idx >> 6;
+                const uint32_t nc = idx & 63u;
+                const uint32_t gn = n0 + nc;
+                if (gn < R) {
+                    const float rs = tm_rs_from_base(static_cast<uint32_t>(bases[gn]));
+                    const float y = float(s_mem.C_i32[mr][nc]) * s_xsc[mr] * rs;
+                    out[static_cast<uint64_t>(s_pair[mr]) * a.out_stride + gn] = hix2_f2h_bits(y);
+                }
+            }
+        } else {
+            device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(a.lut_e4m3_va);
+#if HIX2_HAS_NAX_TENSOR_OPS
+            constexpr auto mm_desc = matmul2d_descriptor(
+                16, 64, 64, false, true, false,
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<mm_desc, execution_simdgroups<4>> op;
+            tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.f16.X[0][0], dextents<int32_t, 2>(64, 16));
+            tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.f16.W[0][0], dextents<int32_t, 2>(64, 64));
+            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C_f32[0][0], dextents<int32_t, 2>(64, 16));
+            auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+            #pragma unroll
+            for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) cT[i] = 0.0f;
+            }
+#else
+            float fallback_c[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+#endif
+            for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+                for (uint32_t idx = tid; idx < 16u * 64u; idx += 128u) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t kc = idx & 63u;
+                    const uint32_t k_abs = kt0 * 16u + kc;
+                    s_mem.f16.X[mr][kc] = (mr < c_n && k_abs < K)
+                        ? half(x_base[s_xrow[mr] + k_abs]) : half(0.0f);
+                }
+                #pragma unroll
+                for (uint32_t pass = 0u; pass < 4u; ++pass) {
+                    const uint32_t ti = pass * 4u + wave;
+                    const uint32_t rt_l = ti >> 2;
+                    const uint32_t kt_l = ti & 3u;
+                    const uint32_t rt = (n0 >> 4) + rt_l;
+                    const uint32_t kt = kt0 + kt_l;
+                    threadgroup half* dst = &s_mem.f16.W[rt_l * 16u][kt_l * 16u];
+                    if (rt < n_rt && kt < n_kt) {
+                        tm_decode_tile_f16_tg(desc, lut8, rt, kt, n_kt, lane, dst, 64u);
+                    } else {
+                        for (uint32_t rr = lane; rr < 16u * 16u; rr += 32u) dst[(rr >> 4) * 64u + (rr & 15u)] = half(0.0f);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+#if HIX2_HAS_NAX_TENSOR_OPS
+                op.run(tA, tB, cT);
+#else
+                for (uint32_t idx = tid, step = 0u; idx < 16u * 64u; idx += 128u, ++step) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t nc = idx & 63u;
+                    if (mr < c_n) {
+                        float acc = fallback_c[step];
+                        threadgroup const uint32_t* xp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.f16.X[mr][0]);
+                        threadgroup const uint32_t* wp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.f16.W[nc][0]);
+                        for (uint32_t k2 = 0u; k2 < 32u; ++k2) acc = hix2_dot2_u32(wp[k2], xp[k2], acc);
+                        fallback_c[step] = acc;
+                    }
+                }
+#endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+#if HIX2_HAS_NAX_TENSOR_OPS
+            cT.store(tC);
+#else
+            for (uint32_t idx = tid, step = 0u; idx < 16u * 64u; idx += 128u, ++step) {
+                s_mem.C_f32[idx >> 6][idx & 63u] = fallback_c[step];
+            }
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint32_t idx = tid; idx < c_n * 64u; idx += 128u) {
+                const uint32_t mr = idx >> 6;
+                const uint32_t nc = idx & 63u;
+                const uint32_t gn = n0 + nc;
+                if (gn < R) {
+                    const float y = s_mem.C_f32[mr][nc] * s_xsc[mr];
+                    out[static_cast<uint64_t>(s_pair[mr]) * a.out_stride + gn] = hix2_f2h_bits(y);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Fused TG-SRAM LUT + Metal 4 NAX Prefill (BM=64, BN=128, BK=64)
+// Grid: (ceil(N/128), max_active_u, 1), Block: (256, 1, 1) (8 SIMDgroups)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_moe_nax_bm64_bn128(
+    constant Hix2Ds41TrellisMoeBucketArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t n0 = gid.x * 128u;
+    const uint32_t u = gid.y;
+    if (u >= a.max_active_u) return;
+
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    const uint32_t start = act_offs[u * 2u + 0u];
+    const uint32_t cnt = act_offs[u * 2u + 1u];
+    if (cnt == 0u) return;
+
+    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
+    const Hix2Ds41TrellisDesc desc = reinterpret_cast<device const Hix2Ds41TrellisDesc*>(a.descs_va)[eid];
+    const uint32_t R = desc.r_total;
+    const uint32_t K = desc.k_cols;
+    if (n0 >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_kt = K >> 4;
+    const uint32_t n_rt = R >> 4;
+
+    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+    device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
+    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
+
+    threadgroup uint32_t s_pair[64];
+    threadgroup uint64_t s_xrow[64];
+    threadgroup float s_xsc[64];
+    threadgroup union {
+        struct {
+            int8_t X[64][64];
+            int8_t W0[64][64];
+            int8_t W1[64][64];
+        } i8;
+        struct {
+            half X[64][64];
+            half W[64][64];
+        } f16;
+        int32_t C_i32[64][64];
+        float C_f32[64][64];
+    } s_mem;
+
+    for (uint32_t base_p = 0u; base_p < cnt; base_p += 64u) {
+        const uint32_t c_n = min(64u, cnt - base_p);
+        if (tid < c_n) {
+            const uint32_t p = sorted_pairs[start + base_p + tid];
+            const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? p : (p / a.x_src_div);
+            s_pair[tid] = p;
+            s_xrow[tid] = static_cast<uint64_t>(xrow) * K;
+            s_xsc[tid] = x_scs[xrow];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (desc.rate != HIX2_TRELLIS_RATE_K4) {
+            device const uint32_t* lut2 = reinterpret_cast<device const uint32_t*>(a.lut_e2m1_va);
+#if HIX2_HAS_NAX_TENSOR_OPS
+            constexpr auto mm_desc = matmul2d_descriptor(
+                64, 64, 64, false, true, false,
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<mm_desc, execution_simdgroups<8>> op;
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.i8.X[0][0], dextents<int32_t, 2>(64, 64));
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB0(&s_mem.i8.W0[0][0], dextents<int32_t, 2>(64, 64));
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB1(&s_mem.i8.W1[0][0], dextents<int32_t, 2>(64, 64));
+            tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C_i32[0][0], dextents<int32_t, 2>(64, 64));
+            auto cT0 = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB0), int32_t>();
+            auto cT1 = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB1), int32_t>();
+            #pragma unroll
+            for (uint16_t i = 0u; i < cT0.get_capacity(); ++i) {
+                if (cT0.is_valid_element(i)) cT0[i] = 0;
+            }
+            #pragma unroll
+            for (uint16_t i = 0u; i < cT1.get_capacity(); ++i) {
+                if (cT1.is_valid_element(i)) cT1[i] = 0;
+            }
+#else
+            int32_t fb0[16];
+            int32_t fb1[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) { fb0[i] = 0; fb1[i] = 0; }
+#endif
+            const uint32_t xr = tid >> 2;
+            const uint32_t xc = (tid & 3u) * 16u;
+            for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+                const uint32_t k_abs = kt0 * 16u + xc;
+                uint4 xv = uint4(0u);
+                if (xr < c_n && k_abs < K) {
+                    xv = *reinterpret_cast<device const uint4*>(x_base + s_xrow[xr] + k_abs);
+                }
+                *reinterpret_cast<threadgroup uint4*>(&s_mem.i8.X[xr][xc]) = xv;
+
+                #pragma unroll
+                for (uint32_t pass = 0u; pass < 4u; ++pass) {
+                    const uint32_t ti = pass * 8u + wave;
+                    const uint32_t rt_l = ti >> 2;
+                    const uint32_t kt_l = ti & 3u;
+                    const uint32_t rt = (n0 >> 4) + rt_l;
+                    const uint32_t kt = kt0 + kt_l;
+                    threadgroup int8_t* dst = (rt_l < 4u)
+                        ? &s_mem.i8.W0[rt_l * 16u][kt_l * 16u]
+                        : &s_mem.i8.W1[(rt_l - 4u) * 16u][kt_l * 16u];
+                    if (rt < n_rt && kt < n_kt) {
+                        tm_decode_tile_i8_tg(desc, lut2, rt, kt, n_kt, lane, dst, 64u);
+                    } else {
+                        for (uint32_t rr = lane; rr < 16u * 16u; rr += 32u) dst[(rr >> 4) * 64u + (rr & 15u)] = 0;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+#if HIX2_HAS_NAX_TENSOR_OPS
+                op.run(tA, tB0, cT0);
+                op.run(tA, tB1, cT1);
+#else
+                for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t nc = idx & 63u;
+                    if (mr < c_n) {
+                        threadgroup const uint32_t* xp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.i8.X[mr][0]);
+                        threadgroup const uint32_t* w0p = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.i8.W0[nc][0]);
+                        threadgroup const uint32_t* w1p = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.i8.W1[nc][0]);
+                        int32_t a0 = fb0[step], a1 = fb1[step];
+                        for (uint32_t k4 = 0u; k4 < 16u; ++k4) {
+                            const uint32_t xv_k = xp[k4];
+                            a0 = hix2_dot_i8x4_s16(w0p[k4], xv_k, a0);
+                            a1 = hix2_dot_i8x4_s16(w1p[k4], xv_k, a1);
+                        }
+                        fb0[step] = a0;
+                        fb1[step] = a1;
+                    }
+                }
+#endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+#if HIX2_HAS_NAX_TENSOR_OPS
+            cT0.store(tC);
+#else
+            for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) s_mem.C_i32[idx >> 6][idx & 63u] = fb0[step];
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint32_t idx = tid; idx < c_n * 64u; idx += 256u) {
+                const uint32_t mr = idx >> 6;
+                const uint32_t nc = idx & 63u;
+                const uint32_t gn = n0 + nc;
+                if (gn < R) {
+                    const float rs = tm_rs_from_base(static_cast<uint32_t>(bases[gn]));
+                    const float y = float(s_mem.C_i32[mr][nc]) * s_xsc[mr] * rs;
+                    out[static_cast<uint64_t>(s_pair[mr]) * a.out_stride + gn] = hix2_f2h_bits(y);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (n0 + 64u < R) {
+#if HIX2_HAS_NAX_TENSOR_OPS
+                cT1.store(tC);
+#else
+                for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) s_mem.C_i32[idx >> 6][idx & 63u] = fb1[step];
+#endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint32_t idx = tid; idx < c_n * 64u; idx += 256u) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t nc = idx & 63u;
+                    const uint32_t gn = n0 + 64u + nc;
+                    if (gn < R) {
+                        const float rs = tm_rs_from_base(static_cast<uint32_t>(bases[gn]));
+                        const float y = float(s_mem.C_i32[mr][nc]) * s_xsc[mr] * rs;
+                        out[static_cast<uint64_t>(s_pair[mr]) * a.out_stride + gn] = hix2_f2h_bits(y);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(a.lut_e4m3_va);
+            for (uint32_t half_n = 0u; half_n < 2u; ++half_n) {
+                const uint32_t hn0 = n0 + half_n * 64u;
+                if (hn0 >= R) break;
+#if HIX2_HAS_NAX_TENSOR_OPS
+                constexpr auto mm_desc = matmul2d_descriptor(
+                    64, 64, 64, false, true, false,
+                    matmul2d_descriptor::mode::multiply_accumulate);
+                matmul2d<mm_desc, execution_simdgroups<8>> op;
+                tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.f16.X[0][0], dextents<int32_t, 2>(64, 64));
+                tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.f16.W[0][0], dextents<int32_t, 2>(64, 64));
+                tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C_f32[0][0], dextents<int32_t, 2>(64, 64));
+                auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+                #pragma unroll
+                for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) cT[i] = 0.0f;
+                }
+#else
+                float fb[16];
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) fb[i] = 0.0f;
+#endif
+                for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+                    for (uint32_t idx = tid; idx < 64u * 64u; idx += 256u) {
+                        const uint32_t mr = idx >> 6;
+                        const uint32_t kc = idx & 63u;
+                        const uint32_t k_abs = kt0 * 16u + kc;
+                        s_mem.f16.X[mr][kc] = (mr < c_n && k_abs < K)
+                            ? half(x_base[s_xrow[mr] + k_abs]) : half(0.0f);
+                    }
+                    #pragma unroll
+                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                        const uint32_t ti = pass * 8u + wave;
+                        const uint32_t rt_l = ti >> 2;
+                        const uint32_t kt_l = ti & 3u;
+                        const uint32_t rt = (hn0 >> 4) + rt_l;
+                        const uint32_t kt = kt0 + kt_l;
+                        threadgroup half* dst = &s_mem.f16.W[rt_l * 16u][kt_l * 16u];
+                        if (rt < n_rt && kt < n_kt) {
+                            tm_decode_tile_f16_tg(desc, lut8, rt, kt, n_kt, lane, dst, 64u);
+                        } else {
+                            for (uint32_t rr = lane; rr < 16u * 16u; rr += 32u) dst[(rr >> 4) * 64u + (rr & 15u)] = half(0.0f);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+#if HIX2_HAS_NAX_TENSOR_OPS
+                    op.run(tA, tB, cT);
+#else
+                    for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) {
+                        const uint32_t mr = idx >> 6;
+                        const uint32_t nc = idx & 63u;
+                        if (mr < c_n) {
+                            float acc = fb[step];
+                            threadgroup const uint32_t* xp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.f16.X[mr][0]);
+                            threadgroup const uint32_t* wp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.f16.W[nc][0]);
+                            for (uint32_t k2 = 0u; k2 < 32u; ++k2) acc = hix2_dot2_u32(wp[k2], xp[k2], acc);
+                            fb[step] = acc;
+                        }
+                    }
+#endif
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+#if HIX2_HAS_NAX_TENSOR_OPS
+                cT.store(tC);
+#else
+                for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) s_mem.C_f32[idx >> 6][idx & 63u] = fb[step];
+#endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint32_t idx = tid; idx < c_n * 64u; idx += 256u) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t nc = idx & 63u;
+                    const uint32_t gn = hn0 + nc;
+                    if (gn < R) {
+                        const float y = s_mem.C_f32[mr][nc] * s_xsc[mr];
+                        out[static_cast<uint64_t>(s_pair[mr]) * a.out_stride + gn] = hix2_f2h_bits(y);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Fused TG-SRAM LUT + Metal 4 NAX Prefill (BM=64, BN=64, BK=128)
+// Grid: (ceil(N/64), max_active_u, 1), Block: (256, 1, 1) (8 SIMDgroups)
+// ---------------------------------------------------------------------------
+kernel void hix2_ds41_trellismx_moe_nax_bm64_bk128(
+    constant Hix2Ds41TrellisMoeBucketArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t n0 = gid.x * 64u;
+    const uint32_t u = gid.y;
+    if (u >= a.max_active_u) return;
+
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    const uint32_t start = act_offs[u * 2u + 0u];
+    const uint32_t cnt = act_offs[u * 2u + 1u];
+    if (cnt == 0u) return;
+
+    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
+    const Hix2Ds41TrellisDesc desc = reinterpret_cast<device const Hix2Ds41TrellisDesc*>(a.descs_va)[eid];
+    const uint32_t R = desc.r_total;
+    const uint32_t K = desc.k_cols;
+    if (n0 >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_kt = K >> 4;
+    const uint32_t n_rt = R >> 4;
+
+    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+    device const uint8_t* bases = reinterpret_cast<device const uint8_t*>(desc.scale_base_va);
+    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
+
+    threadgroup uint32_t s_pair[64];
+    threadgroup uint64_t s_xrow[64];
+    threadgroup float s_xsc[64];
+    threadgroup union {
+        struct {
+            int8_t X[64][128];
+            int8_t W[64][128];
+        } i8;
+        struct {
+            half X[64][64];
+            half W[64][64];
+        } f16;
+        int32_t C_i32[64][64];
+        float C_f32[64][64];
+    } s_mem;
+
+    for (uint32_t base_p = 0u; base_p < cnt; base_p += 64u) {
+        const uint32_t c_n = min(64u, cnt - base_p);
+        if (tid < c_n) {
+            const uint32_t p = sorted_pairs[start + base_p + tid];
+            const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? p : (p / a.x_src_div);
+            s_pair[tid] = p;
+            s_xrow[tid] = static_cast<uint64_t>(xrow) * K;
+            s_xsc[tid] = x_scs[xrow];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (desc.rate != HIX2_TRELLIS_RATE_K4 && (K & 127u) == 0u) {
+            device const uint32_t* lut2 = reinterpret_cast<device const uint32_t*>(a.lut_e2m1_va);
+#if HIX2_HAS_NAX_TENSOR_OPS
+            constexpr auto mm_desc = matmul2d_descriptor(
+                64, 64, 128, false, true, false,
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<mm_desc, execution_simdgroups<8>> op;
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.i8.X[0][0], dextents<int32_t, 2>(128, 64));
+            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.i8.W[0][0], dextents<int32_t, 2>(128, 64));
+            tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C_i32[0][0], dextents<int32_t, 2>(64, 64));
+            auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+            #pragma unroll
+            for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) cT[i] = 0;
+            }
+#else
+            int32_t fb[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) fb[i] = 0;
+#endif
+            const uint32_t xr = tid >> 3;
+            const uint32_t xc = (tid & 7u) * 16u;
+            for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 8u) {
+                const uint32_t k_abs = kt0 * 16u + xc;
+                #pragma unroll
+                for (uint32_t xp = 0u; xp < 2u; ++xp) {
+                    const uint32_t mr = xp * 32u + xr;
+                    uint4 xv = uint4(0u);
+                    if (mr < c_n && k_abs < K) {
+                        xv = *reinterpret_cast<device const uint4*>(x_base + s_xrow[mr] + k_abs);
+                    }
+                    *reinterpret_cast<threadgroup uint4*>(&s_mem.i8.X[mr][xc]) = xv;
+                }
+                #pragma unroll
+                for (uint32_t pass = 0u; pass < 4u; ++pass) {
+                    const uint32_t ti = pass * 8u + wave;
+                    const uint32_t rt_l = ti >> 3;
+                    const uint32_t kt_l = ti & 7u;
+                    const uint32_t rt = (n0 >> 4) + rt_l;
+                    const uint32_t kt = kt0 + kt_l;
+                    threadgroup int8_t* dst = &s_mem.i8.W[rt_l * 16u][kt_l * 16u];
+                    if (rt < n_rt && kt < n_kt) {
+                        tm_decode_tile_i8_tg(desc, lut2, rt, kt, n_kt, lane, dst, 128u);
+                    } else {
+                        for (uint32_t rr = lane; rr < 16u * 16u; rr += 32u) dst[(rr >> 4) * 128u + (rr & 15u)] = 0;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+#if HIX2_HAS_NAX_TENSOR_OPS
+                op.run(tA, tB, cT);
+#else
+                for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t nc = idx & 63u;
+                    if (mr < c_n) {
+                        int32_t acc = fb[step];
+                        threadgroup const uint32_t* xp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.i8.X[mr][0]);
+                        threadgroup const uint32_t* wp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.i8.W[nc][0]);
+                        for (uint32_t k4 = 0u; k4 < 32u; ++k4) acc = hix2_dot_i8x4_s16(wp[k4], xp[k4], acc);
+                        fb[step] = acc;
+                    }
+                }
+#endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+#if HIX2_HAS_NAX_TENSOR_OPS
+            cT.store(tC);
+#else
+            for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) s_mem.C_i32[idx >> 6][idx & 63u] = fb[step];
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint32_t idx = tid; idx < c_n * 64u; idx += 256u) {
+                const uint32_t mr = idx >> 6;
+                const uint32_t nc = idx & 63u;
+                const uint32_t gn = n0 + nc;
+                if (gn < R) {
+                    const float rs = tm_rs_from_base(static_cast<uint32_t>(bases[gn]));
+                    const float y = float(s_mem.C_i32[mr][nc]) * s_xsc[mr] * rs;
+                    out[static_cast<uint64_t>(s_pair[mr]) * a.out_stride + gn] = hix2_f2h_bits(y);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else if (desc.rate == HIX2_TRELLIS_RATE_K4) {
+            device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(a.lut_e4m3_va);
+#if HIX2_HAS_NAX_TENSOR_OPS
+            constexpr auto mm_desc = matmul2d_descriptor(
+                64, 64, 64, false, true, false,
+                matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<mm_desc, execution_simdgroups<8>> op;
+            tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.f16.X[0][0], dextents<int32_t, 2>(64, 64));
+            tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.f16.W[0][0], dextents<int32_t, 2>(64, 64));
+            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C_f32[0][0], dextents<int32_t, 2>(64, 64));
+            auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+            #pragma unroll
+            for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) cT[i] = 0.0f;
+            }
+#else
+            float fb[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) fb[i] = 0.0f;
+#endif
+            for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+                for (uint32_t idx = tid; idx < 64u * 64u; idx += 256u) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t kc = idx & 63u;
+                    const uint32_t k_abs = kt0 * 16u + kc;
+                    s_mem.f16.X[mr][kc] = (mr < c_n && k_abs < K)
+                        ? half(x_base[s_xrow[mr] + k_abs]) : half(0.0f);
+                }
+                #pragma unroll
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t ti = pass * 8u + wave;
+                    const uint32_t rt_l = ti >> 2;
+                    const uint32_t kt_l = ti & 3u;
+                    const uint32_t rt = (n0 >> 4) + rt_l;
+                    const uint32_t kt = kt0 + kt_l;
+                    threadgroup half* dst = &s_mem.f16.W[rt_l * 16u][kt_l * 16u];
+                    if (rt < n_rt && kt < n_kt) {
+                        tm_decode_tile_f16_tg(desc, lut8, rt, kt, n_kt, lane, dst, 64u);
+                    } else {
+                        for (uint32_t rr = lane; rr < 16u * 16u; rr += 32u) dst[(rr >> 4) * 64u + (rr & 15u)] = half(0.0f);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+#if HIX2_HAS_NAX_TENSOR_OPS
+                op.run(tA, tB, cT);
+#else
+                for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) {
+                    const uint32_t mr = idx >> 6;
+                    const uint32_t nc = idx & 63u;
+                    if (mr < c_n) {
+                        float acc = fb[step];
+                        threadgroup const uint32_t* xp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.f16.X[mr][0]);
+                        threadgroup const uint32_t* wp = reinterpret_cast<threadgroup const uint32_t*>(&s_mem.f16.W[nc][0]);
+                        for (uint32_t k2 = 0u; k2 < 32u; ++k2) acc = hix2_dot2_u32(wp[k2], xp[k2], acc);
+                        fb[step] = acc;
+                    }
+                }
+#endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+#if HIX2_HAS_NAX_TENSOR_OPS
+            cT.store(tC);
+#else
+            for (uint32_t idx = tid, step = 0u; idx < 64u * 64u; idx += 256u, ++step) s_mem.C_f32[idx >> 6][idx & 63u] = fb[step];
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint32_t idx = tid; idx < c_n * 64u; idx += 256u) {
+                const uint32_t mr = idx >> 6;
+                const uint32_t nc = idx & 63u;
+                const uint32_t gn = n0 + nc;
+                if (gn < R) {
+                    const float y = s_mem.C_f32[mr][nc] * s_xsc[mr];
+                    out[static_cast<uint64_t>(s_pair[mr]) * a.out_stride + gn] = hix2_f2h_bits(y);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
