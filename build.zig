@@ -2609,6 +2609,20 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
     test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_tests).step);
+    const kir_persistent_host_test = b.addExecutable(.{
+        .name = "test_kir_persistent_host",
+        .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libcpp = true,
+        }),
+    });
+    kir_persistent_host_test.root_module.addIncludePath(b.path("kernels/hip/common"));
+    kir_persistent_host_test.root_module.addCSourceFiles(.{
+        .files = &.{"kernels/hip/common/test_kir_persistent_host.cpp"},
+        .flags = &.{ "-std=c++17", "-DHIX2_KIR_HOST_TEST=1" },
+    });
+    test_step.dependOn(&b.addRunArtifact(kir_persistent_host_test).step);
     test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
 }

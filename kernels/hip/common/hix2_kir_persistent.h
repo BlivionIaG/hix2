@@ -6,9 +6,20 @@
 // Header-only, 100% AQL graph compatible (no eager host synchronization).
 
 #include "hix2_arch_spec.h"
+#if defined(HIX2_KIR_HOST_TEST)
+#include <stddef.h>
+#include <stdint.h>
+#ifndef __device__
+#define __device__
+#endif
+#ifndef __forceinline__
+#define __forceinline__ inline
+#endif
+#else
 #include "hix2_common.h"
 #include "hix2_mega_sync.h"
 #include "hix2_rdna.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // 1. Hardware Prefetch Macros (`10C #2`)
@@ -166,19 +177,25 @@ struct KirPagePool {
     static_assert(TotalLdsBytes <= static_cast<size_t>(kTargetArch.lds_per_cu_bytes),
                   "KirPagePool exceeds target CU LDS capacity");
 
-    static constexpr size_t kTotalBytes = TotalLdsBytes;
-    static constexpr size_t kPageBytes  = PageBytes;
-    static constexpr size_t kNumPages   = TotalLdsBytes / PageBytes;
+    static constexpr size_t kTotalBytes   = TotalLdsBytes;
+    static constexpr size_t kPageBytes    = PageBytes;
+    static constexpr size_t kNumPages     = TotalLdsBytes / PageBytes;
+    static constexpr size_t kStorageAlign = (PageBytes <= 256u) ? PageBytes : 256u;
 
-    struct alignas(16) Storage {
+    struct alignas(kStorageAlign) Storage {
         uint8_t bytes[TotalLdsBytes];
     };
+
+    template <typename T>
+    static constexpr bool supports_type() {
+        return alignof(T) <= alignof(Storage) && alignof(T) <= kPageBytes;
+    }
 
     template <typename T, size_t NumPages>
     struct PageHandle {
         static_assert(NumPages >= 1u && NumPages <= kNumPages, "PageHandle page count out of range");
         static_assert(sizeof(T) <= NumPages * kPageBytes, "Type exceeds allocated LDS pages");
-        static_assert(alignof(T) <= 16u || alignof(T) <= kPageBytes, "Type alignment exceeds Storage alignment");
+        static_assert(supports_type<T>(), "Type alignment exceeds Storage/PageBytes alignment");
 
         void* raw;
 
@@ -206,24 +223,37 @@ struct KirPagePool {
         size_t   next_page;
 
         __device__ __forceinline__ explicit ScopedCursor(Storage& s, size_t base_page = 0u)
-            : storage(s), next_page(base_page) {}
+            : storage(s), next_page((base_page <= kNumPages) ? base_page : kNumPages) {}
+
+        template <typename T>
+        __device__ __forceinline__ bool can_acquire() const {
+            constexpr size_t need_pages = (sizeof(T) + kPageBytes - 1u) / kPageBytes;
+            return next_page <= kNumPages && need_pages <= (kNumPages - next_page);
+        }
 
         template <typename T>
         __device__ __forceinline__ T* acquire() {
             constexpr size_t need_pages = (sizeof(T) + kPageBytes - 1u) / kPageBytes;
             static_assert(need_pages >= 1u && need_pages <= kNumPages, "Acquired type exceeds pool");
-            static_assert(alignof(T) <= 16u || alignof(T) <= kPageBytes, "Type alignment exceeds Storage alignment");
+            static_assert(supports_type<T>(), "Type alignment exceeds Storage/PageBytes alignment");
             const size_t cur = next_page;
-            next_page += need_pages;
-            return reinterpret_cast<T*>(&storage.bytes[(cur < kNumPages ? cur : 0u) * kPageBytes]);
+            if (cur > kNumPages || need_pages > (kNumPages - cur)) {
+                next_page = kNumPages;
+                return nullptr;
+            }
+            next_page = cur + need_pages;
+            return reinterpret_cast<T*>(&storage.bytes[cur * kPageBytes]);
         }
 
         __device__ __forceinline__ size_t checkpoint() const { return next_page; }
-        __device__ __forceinline__ void restore(size_t mark) { next_page = mark; }
+        __device__ __forceinline__ void restore(size_t mark) {
+            next_page = (mark <= kNumPages) ? mark : kNumPages;
+        }
         __device__ __forceinline__ size_t used_bytes() const { return next_page * kPageBytes; }
     };
 };
 
+#if !defined(HIX2_KIR_HOST_TEST)
 // ---------------------------------------------------------------------------
 // 3. In-Kernel Profiler (`Hix2KirProfiler`)
 // ---------------------------------------------------------------------------
@@ -554,6 +584,7 @@ struct PersistentGrid {
         }
     }
 };
+#endif // !HIX2_KIR_HOST_TEST
 
 } // namespace hix2_kir
 
