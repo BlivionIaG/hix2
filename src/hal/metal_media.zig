@@ -594,6 +594,32 @@ test "metal_media BGRA surface roundtrip, TMU patchify, VTPixelTransfer and VT i
     try std.testing.expect(sort_res.surfaces[0] == null);
     try std.testing.expect(sort_res.surfaces[1] != null);
     sort_res.surfaces[1].?.deinit();
+
+    // 8. Strong downscale antialiasing (512x512 1px checkerboard -> 32x32 via area_3x3 -> neutral ~127.5 gray, zero moire)
+    const cw: u32 = 512;
+    const ch: u32 = 512;
+    const chk_rgb = try alloc.alloc(u8, cw * ch * 3);
+    defer alloc.free(chk_rgb);
+    for (0..ch) |y| {
+        for (0..cw) |x| {
+            const v: u8 = if (((x + y) & 1) == 0) 255 else 0;
+            const p = (y * cw + x) * 3;
+            chk_rgb[p + 0] = v;
+            chk_rgb[p + 1] = v;
+            chk_rgb[p + 2] = v;
+        }
+    }
+    const chk_surf = try mctx.surfaceFromRgb(chk_rgb, cw, ch);
+    defer chk_surf.deinit();
+    const ds_buf = try dev.allocMem(0, 32 * 32 * 3, .device_cached);
+    defer dev.freeMem(ds_buf);
+    try dispatchToRgbU8(mh, q, kernels, chk_surf, ds_buf.va, 32, 32, .area_3x3, &sig);
+    try dev.waitSignal(q, &sig, hal.DEFAULT_WAIT_TIMEOUT_NS);
+    var ds_got: [32 * 32 * 3]u8 = undefined;
+    try dev.copyD2H(&ds_got, ds_buf, 0);
+    for (ds_got) |b| {
+        try std.testing.expect(@abs(@as(i32, b) - 128) <= 6);
+    }
 }
 
 fn appendPngChunk(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, tag: *const [4]u8, payload: []const u8) !void {

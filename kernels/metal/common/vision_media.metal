@@ -56,13 +56,27 @@ inline float3 sample_filtered_rgb(
     if (a.filter_mode == HIX2_METAL_FILTER_BILINEAR) {
         return sample_surface_rgb_at(c, a.pixel_format, tex0, tex1);
     }
-    // 4-tap subpixel box inside output pixel footprint using hardware bilinear TMU.
-    const float2 d = float2(0.25f * inv_w, 0.25f * inv_h);
-    float3 acc = sample_surface_rgb_at(c + float2(-d.x, -d.y), a.pixel_format, tex0, tex1);
-    acc += sample_surface_rgb_at(c + float2( d.x, -d.y), a.pixel_format, tex0, tex1);
-    acc += sample_surface_rgb_at(c + float2(-d.x,  d.y), a.pixel_format, tex0, tex1);
-    acc += sample_surface_rgb_at(c + float2( d.x,  d.y), a.pixel_format, tex0, tex1);
-    return acc * 0.25f;
+    // Scale-aware antialiased area integration using hardware bilinear TMU taps.
+    // Each bilinear tap covers up to 2x2 source texels, so subdividing the output
+    // pixel footprint into nx x ny subcells with nx = clamp(ceil(scale_x * 0.5), 2, 16)
+    // covers the entire support without aliasing gaps at arbitrarily strong downscales.
+    const float sx = float(a.src_w) * inv_w;
+    const float sy = float(a.src_h) * inv_h;
+    const uint32_t nx = clamp((uint32_t)ceil(sx * 0.5f), 2u, 16u);
+    const uint32_t ny = clamp((uint32_t)ceil(sy * 0.5f), 2u, 16u);
+    const float step_u = inv_w / float(nx);
+    const float step_v = inv_h / float(ny);
+    const float u0 = float(x) * inv_w + 0.5f * step_u;
+    const float v0 = float(y) * inv_h + 0.5f * step_v;
+    float3 acc = float3(0.0f);
+    for (uint32_t j = 0; j < ny; j++) {
+        const float v = v0 + float(j) * step_v;
+        for (uint32_t i = 0; i < nx; i++) {
+            const float u = u0 + float(i) * step_u;
+            acc += sample_surface_rgb_at(float2(u, v), a.pixel_format, tex0, tex1);
+        }
+    }
+    return acc / float(nx * ny);
 }
 
 } // namespace
