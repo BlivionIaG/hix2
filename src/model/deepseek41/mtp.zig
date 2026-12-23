@@ -1007,6 +1007,7 @@ pub const BaseDs41Kernels = struct {
     moe_accum: hal.KernelDesc,
     dense_bf16_gemv: hal.KernelDesc,
     argmax_f32: hal.KernelDesc,
+    argmax_pair_f32: ?hal.KernelDesc = null,
     ep_filter_routes: ?hal.KernelDesc = null,
 };
 
@@ -1161,6 +1162,11 @@ const MtpPeerRank = struct {
     up_buf_va: u64,
     routed_out_va: u64,
     shared_out_va: u64,
+    hidden_pre_va: u64 = 0,
+    hidden_norm_va: u64 = 0,
+    logits_s: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    argmax_val_s: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    next_tok_s: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
 };
 
 const MtpRankView = struct {
@@ -1252,6 +1258,7 @@ pub const MtpRuntime = struct {
     hidden_pre_va: u64,
     hidden_norm_va: u64,
     logits_s: arena_mod.VramSlice,
+    argmax_val_s: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     markov_embeds_va: u64,
     conf_s: arena_mod.VramSlice,
     next_tok_s: arena_mod.VramSlice,
@@ -1264,6 +1271,8 @@ pub const MtpRuntime = struct {
     peers: []MtpPeerRank = &.{},
     tp_group: ?*tp_group_mod.TpGroup = null,
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
+    head_sharded: bool = false,
+    head_vocab_local: u32 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1279,7 +1288,7 @@ pub const MtpRuntime = struct {
         bk: BaseDs41Kernels,
         max_prefill_chunk: u32,
     ) !MtpRuntime {
-        return initEx(allocator, io, device, dev_idx, q, sig, hsaco_dir, mem_kind, mc, mw, bk, max_prefill_chunk, &.{}, null);
+        return initEx(allocator, io, device, dev_idx, q, sig, hsaco_dir, mem_kind, mc, mw, bk, max_prefill_chunk, &.{}, null, false, 0);
     }
 
     pub fn initEx(
@@ -1297,9 +1306,14 @@ pub const MtpRuntime = struct {
         max_prefill_chunk: u32,
         peer_inits: []const MtpPeerInit,
         tp_group: ?*tp_group_mod.TpGroup,
+        head_sharded: bool,
+        head_vocab_local: u32,
     ) !MtpRuntime {
         const is_ep = (mw.ep_world > 1);
         if (is_ep and (peer_inits.len + 1 != mw.ep_world or tp_group == null or bk.ep_filter_routes == null)) {
+            return error.UnsupportedTpGeometry;
+        }
+        if (head_sharded and (!is_ep or head_vocab_local == 0 or head_vocab_local * mw.ep_world != mc.vocab_size or bk.argmax_pair_f32 == null)) {
             return error.UnsupportedTpGeometry;
         }
         const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
@@ -1337,7 +1351,9 @@ pub const MtpRuntime = struct {
         tot += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
         tot += @max(b * tk * inter, b * sh_inter) * 2 * 2 + 512; // gate_buf, up_buf
         tot += b * tk * h * 2 + b * h * 2 + 512; // routed_out, shared_out
-        const r0_tot = tot + b * h * 2 * 2 + 512 + b * mc.vocab_size * 4 + 256 + b * mw.markov_rank * 2 + 256 + b * 4 + 256 + 64;
+        const r0_tot = tot + b * h * 2 * 2 + 512 + b * mc.vocab_size * 4 + 256 + b * mw.markov_rank * 2 + 256 + b * 4 + 256 + 128;
+        const peer_head_extra: usize = if (head_sharded) b * h * 2 * 2 + 512 + b * @as(usize, head_vocab_local) * 4 + 256 + 128 else 0;
+        const peer_tot = tot + peer_head_extra;
 
         var scratch = try VramArena.init(device, dev_idx, r0_tot + 2 * 1024 * 1024, mem_kind);
         errdefer scratch.deinit(device);
@@ -1357,7 +1373,7 @@ pub const MtpRuntime = struct {
             peers = try allocator.alloc(MtpPeerRank, peer_inits.len);
             for (peer_inits, 0..) |pi, idx| {
                 const p_mk = try MtpKernels.load(allocator, io, device, pi.dev_idx, hsaco_dir);
-                var p_scr = try VramArena.init(device, pi.dev_idx, tot + 2 * 1024 * 1024, mem_kind);
+                var p_scr = try VramArena.init(device, pi.dev_idx, peer_tot + 2 * 1024 * 1024, mem_kind);
                 errdefer p_scr.deinit(device);
                 peers[idx] = .{
                     .dev_idx = pi.dev_idx,
@@ -1398,6 +1414,11 @@ pub const MtpRuntime = struct {
                     .up_buf_va = (try p_scr.alloc(@max(b * tk * inter, b * sh_inter) * 2, 256)).va,
                     .routed_out_va = (try p_scr.alloc(b * tk * h * 2, 256)).va,
                     .shared_out_va = (try p_scr.alloc(b * h * 2, 256)).va,
+                    .hidden_pre_va = if (head_sharded) (try p_scr.alloc(b * h * 2, 256)).va else 0,
+                    .hidden_norm_va = if (head_sharded) (try p_scr.alloc(b * h * 2, 256)).va else 0,
+                    .logits_s = if (head_sharded) try p_scr.alloc(b * @as(usize, head_vocab_local) * 4, 256) else .{ .va = 0, .offset = 0, .size = 0 },
+                    .argmax_val_s = if (head_sharded) try p_scr.alloc(64, 64) else .{ .va = 0, .offset = 0, .size = 0 },
+                    .next_tok_s = if (head_sharded) try p_scr.alloc(64, 64) else .{ .va = 0, .offset = 0, .size = 0 },
                 };
                 tp_queues[idx + 1] = pi.q;
                 peers_inited += 1;
@@ -1447,6 +1468,7 @@ pub const MtpRuntime = struct {
             .hidden_pre_va = (try scratch.alloc(b * h * 2, 256)).va,
             .hidden_norm_va = (try scratch.alloc(b * h * 2, 256)).va,
             .logits_s = try scratch.alloc(b * mc.vocab_size * 4, 256),
+            .argmax_val_s = try scratch.alloc(64, 64),
             .markov_embeds_va = (try scratch.alloc(b * mw.markov_rank * 2, 256)).va,
             .conf_s = try scratch.alloc(b * 4, 256),
             .next_tok_s = try scratch.alloc(64, 64),
@@ -1455,6 +1477,8 @@ pub const MtpRuntime = struct {
             .peers = peers,
             .tp_group = tp_group,
             .tp_queues = tp_queues,
+            .head_sharded = head_sharded,
+            .head_vocab_local = head_vocab_local,
         };
     }
 
@@ -2224,7 +2248,7 @@ pub const MtpRuntime = struct {
         prng_state: *u64,
         out_draft_logits: ?[]f32, // if non-null, length = block_size * vocab_size
     ) !MtpDraftOutput {
-        return self.draftBlockEx(m_kv, &.{}, anchor_tok, body_embed_va, &.{}, body_embed_is_bf16, body_head_va, body_head_is_bf16, sampling, prng_state, out_draft_logits);
+        return self.draftBlockEx(m_kv, &.{}, anchor_tok, body_embed_va, &.{}, body_embed_is_bf16, body_head_va, &.{}, body_head_is_bf16, sampling, prng_state, out_draft_logits);
     }
 
     pub fn draftBlockEx(
@@ -2236,6 +2260,7 @@ pub const MtpRuntime = struct {
         peer_embed_vas: []const u64,
         body_embed_is_bf16: bool,
         body_head_va: u64,
+        peer_head_vas: []const u64,
         body_head_is_bf16: bool,
         sampling: api.SamplingParams,
         prng_state: *u64,
@@ -2926,12 +2951,216 @@ pub const MtpRuntime = struct {
             .eps = eps,
         });
         const lm_batched = (b > 1 and b <= 8);
-        try self.sub(self.bk.dense_bf16_gemv, .{ (self.mc.vocab_size + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+        const v_sz = self.mc.vocab_size;
+        if (self.head_sharded) {
+            if (peer_head_vas.len != self.peers.len) return error.UnsupportedTpGeometry;
+            const v_loc = self.head_vocab_local;
+            const n_ranks = self.peers.len + 1;
+            // All ranks hold identical post-AllReduce res_va; compute sharded LM head in parallel.
+            try self.sub(self.bk.mhc_collapse, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
+                .res_va = self.res_va,
+                .prev_gates_va = self.prev_gates_va,
+                .norm_w_va = 0,
+                .out_va = self.hidden_pre_va,
+                .m_tokens = b,
+                .hidden = h,
+                .has_prev = 1,
+                .w_is_bf16 = 0,
+                .rms_eps = eps,
+                .res_is_f32 = 1,
+            });
+            try self.sub(self.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                .x_va = self.hidden_pre_va,
+                .w_va = self.mw.norm_va,
+                .out_va = self.hidden_norm_va,
+                .m_tokens = b,
+                .hidden = h,
+                .in_stride = h,
+                .out_stride = h,
+                .w_is_bf16 = @intFromBool(self.mw.norm_is_bf16),
+                .in_is_f32 = 0,
+                .out_is_f32 = 0,
+                .eps = eps,
+            });
+            try self.sub(self.bk.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+                .x_va = self.hidden_norm_va,
+                .w_va = body_head_va,
+                .out_va = self.logits_s.va,
+                .m_tokens = b,
+                .n_rows = v_loc,
+                .k_cols = h,
+                .w_is_bf16 = @intFromBool(body_head_is_bf16),
+                .out_f32 = 1,
+                .pad0 = if (lm_batched) 1 else 0,
+            });
+            for (self.peers, 0..) |*p, idx| {
+                const pv = peerView(p);
+                try pv.sub(self.device, pv.bk.mhc_collapse, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
+                    .res_va = pv.res_va,
+                    .prev_gates_va = pv.prev_gates_va,
+                    .norm_w_va = 0,
+                    .out_va = p.hidden_pre_va,
+                    .m_tokens = b,
+                    .hidden = h,
+                    .has_prev = 1,
+                    .w_is_bf16 = 0,
+                    .rms_eps = eps,
+                    .res_is_f32 = 1,
+                });
+                try pv.sub(self.device, pv.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                    .x_va = p.hidden_pre_va,
+                    .w_va = pv.mw.norm_va,
+                    .out_va = p.hidden_norm_va,
+                    .m_tokens = b,
+                    .hidden = h,
+                    .in_stride = h,
+                    .out_stride = h,
+                    .w_is_bf16 = @intFromBool(pv.mw.norm_is_bf16),
+                    .in_is_f32 = 0,
+                    .out_is_f32 = 0,
+                    .eps = eps,
+                });
+                try pv.sub(self.device, pv.bk.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+                    .x_va = p.hidden_norm_va,
+                    .w_va = peer_head_vas[idx],
+                    .out_va = p.logits_s.va,
+                    .m_tokens = b,
+                    .n_rows = v_loc,
+                    .k_cols = h,
+                    .w_is_bf16 = @intFromBool(body_head_is_bf16),
+                    .out_f32 = 1,
+                    .pad0 = if (lm_batched) 1 else 0,
+                });
+            }
+
+            var cur_tok = anchor_tok;
+            for (0..b) |bi| {
+                const emb_out_va = self.markov_embeds_va + @as(u64, bi) * self.mw.markov_rank * 2;
+                const lrow0_va = self.logits_s.va + @as(u64, bi) * v_loc * 4;
+                const lrow0_off = self.logits_s.offset + bi * v_loc * 4;
+                try self.sub(self.mk.markov_bias, .{ (v_loc + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovArgs{
+                    .markov_embed_va = self.mw.markov_embed_va,
+                    .markov_head_va = self.mw.markov_head_va,
+                    .logits_va = lrow0_va,
+                    .out_embed_va = emb_out_va,
+                    .token_id = cur_tok,
+                    .vocab = v_loc,
+                    .rank = self.mw.markov_rank,
+                    .w_is_bf16 = @intFromBool(self.mw.markov_is_bf16),
+                    .out_embed_f16 = 1,
+                    .pad0 = 0,
+                });
+                for (self.peers, 0..) |*p, idx| {
+                    const pv = peerView(p);
+                    const v_off: u64 = @as(u64, idx + 1) * v_loc;
+                    const lrow_va = p.logits_s.va + @as(u64, bi) * v_loc * 4;
+                    try pv.sub(self.device, pv.mk.markov_bias, .{ (v_loc + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovArgs{
+                        .markov_embed_va = pv.mw.markov_embed_va,
+                        .markov_head_va = pv.mw.markov_head_va + v_off * pv.mw.markov_rank * 2,
+                        .logits_va = lrow_va,
+                        .out_embed_va = 0,
+                        .token_id = cur_tok,
+                        .vocab = v_loc,
+                        .rank = pv.mw.markov_rank,
+                        .w_is_bf16 = @intFromBool(pv.mw.markov_is_bf16),
+                        .out_embed_f16 = 1,
+                        .pad0 = 0,
+                    });
+                }
+
+                if (greedy and out_draft_logits == null) {
+                    try self.sub(self.bk.argmax_pair_f32.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
+                        .logits_va = lrow0_va,
+                        .out_vals_va = self.argmax_val_s.va,
+                        .out_ids_va = self.next_tok_s.va,
+                        .m_tokens = 1,
+                        .vocab = v_loc,
+                    });
+                    try self.device.submitBarrier(self.q, &.{}, self.sig);
+                    for (self.peers) |*p| {
+                        const pv = peerView(p);
+                        try pv.sub(self.device, pv.bk.argmax_pair_f32.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
+                            .logits_va = p.logits_s.va + @as(u64, bi) * v_loc * 4,
+                            .out_vals_va = p.argmax_val_s.va,
+                            .out_ids_va = p.next_tok_s.va,
+                            .m_tokens = 1,
+                            .vocab = v_loc,
+                        });
+                        try self.device.submitBarrier(p.q, &.{}, p.sig);
+                    }
+                    try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+                    for (self.peers) |*p| try self.device.waitSignal(p.q, p.sig, 60_000_000_000);
+
+                    var vals: [abi.HIX2_TP_MAX_WORLD]f32 = undefined;
+                    var lids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                    var offs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                    try self.scratch.copyOut(self.device, std.mem.asBytes(&vals[0]), .{ .va = self.argmax_val_s.va, .offset = self.argmax_val_s.offset, .size = 4 });
+                    try self.scratch.copyOut(self.device, std.mem.asBytes(&lids[0]), .{ .va = self.next_tok_s.va, .offset = self.next_tok_s.offset, .size = 4 });
+                    offs[0] = 0;
+                    for (self.peers, 0..) |*p, idx| {
+                        try p.scratch.copyOut(self.device, std.mem.asBytes(&vals[idx + 1]), .{ .va = p.argmax_val_s.va, .offset = p.argmax_val_s.offset, .size = 4 });
+                        try p.scratch.copyOut(self.device, std.mem.asBytes(&lids[idx + 1]), .{ .va = p.next_tok_s.va, .offset = p.next_tok_s.offset, .size = 4 });
+                        offs[idx + 1] = @as(u32, @intCast(idx + 1)) * v_loc;
+                    }
+                    cur_tok = pickGlobalArgmaxPair(vals[0..n_ranks], lids[0..n_ranks], offs[0..n_ranks]);
+                } else {
+                    try self.device.submitBarrier(self.q, &.{}, self.sig);
+                    for (self.peers) |*p| try self.device.submitBarrier(p.q, &.{}, p.sig);
+                    try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+                    for (self.peers) |*p| try self.device.waitSignal(p.q, p.sig, 60_000_000_000);
+
+                    try self.scratch.copyOut(self.device, std.mem.sliceAsBytes(self.logits_row_host[0..v_loc]), .{
+                        .va = lrow0_va,
+                        .offset = lrow0_off,
+                        .size = v_loc * 4,
+                    });
+                    for (self.peers, 0..) |*p, idx| {
+                        const off_i = (idx + 1) * v_loc;
+                        try p.scratch.copyOut(self.device, std.mem.sliceAsBytes(self.logits_row_host[off_i .. off_i + v_loc]), .{
+                            .va = p.logits_s.va + @as(u64, bi) * v_loc * 4,
+                            .offset = p.logits_s.offset + bi * v_loc * 4,
+                            .size = v_loc * 4,
+                        });
+                    }
+                    if (out_draft_logits) |dl| {
+                        @memcpy(dl[bi * v_sz ..][0..v_sz], self.logits_row_host);
+                    }
+                    if (greedy) {
+                        cur_tok = util.sampling.argmaxRawLogits(self.logits_row_host).idx;
+                    } else {
+                        const rand_u = util.sampling.nextPrngU01(prng_state, sampling.seed);
+                        cur_tok = util.sampling.sampleFromLogits(self.logits_row_host, sampling, 0.0, rand_u);
+                    }
+                }
+                out.tokens[bi] = cur_tok;
+            }
+
+            try self.sub(self.mk.confidence, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkConfidenceArgs{
+                .hidden_va = self.hidden_pre_va,
+                .markov_embed_va = self.markov_embeds_va,
+                .proj_w_va = self.mw.confidence_proj_va,
+                .out_conf_va = self.conf_s.va,
+                .block_size = b,
+                .hidden = h,
+                .rank = self.mw.markov_rank,
+                .w_dtype = self.mw.confidence_w_dtype,
+            });
+            try self.device.submitBarrier(self.q, &.{}, self.sig);
+            try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
+            try self.scratch.copyOut(self.device, std.mem.sliceAsBytes(out.confidences[0..b]), .{
+                .va = self.conf_s.va,
+                .offset = self.conf_s.offset,
+                .size = b * 4,
+            });
+            return out;
+        }
+
+        try self.sub(self.bk.dense_bf16_gemv, .{ (v_sz + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
             .x_va = self.hidden_norm_va,
             .w_va = body_head_va,
             .out_va = self.logits_s.va,
             .m_tokens = b,
-            .n_rows = self.mc.vocab_size,
+            .n_rows = v_sz,
             .k_cols = h,
             .w_is_bf16 = @intFromBool(body_head_is_bf16),
             .out_f32 = 1,
@@ -2939,7 +3168,6 @@ pub const MtpRuntime = struct {
         });
 
         // Sequential markov_head loop i = 0..b-1
-        const v_sz = self.mc.vocab_size;
         if (can_graph) {
             for (0..b) |bi| {
                 const lrow_va = self.logits_s.va + @as(u64, bi) * v_sz * 4;
@@ -3098,6 +3326,19 @@ pub fn dsparkMarkovLogitBiasF64(
     }
 }
 
+pub fn pickGlobalArgmaxPair(vals: []const f32, local_ids: []const u32, vocab_offs: []const u32) u32 {
+    var best_val: f32 = -std.math.inf(f32);
+    var best_id: u32 = 0;
+    for (vals, local_ids, vocab_offs, 0..) |v, lid, voff, i| {
+        const gid = voff + lid;
+        if (i == 0 or v > best_val or (v == best_val and gid < best_id)) {
+            best_val = v;
+            best_id = gid;
+        }
+    }
+    return best_id;
+}
+
 pub fn mtpInterDim(mc: *const model_config.ModelConfig) u32 {
     return if (mc.mtp_intermediate_size > 0) mc.mtp_intermediate_size else mc.intermediate_size;
 }
@@ -3148,6 +3389,18 @@ test "deepseek41 planMtpEpSharding splits divisible expert counts and falls back
     const p1 = planMtpEpSharding(128, 1, 0);
     try std.testing.expect(!p1.is_ep);
     try std.testing.expectEqual(@as(u32, 128), p1.n_experts_local);
+}
+
+test "deepseek41 TP=8 sharded lm_head pickGlobalArgmaxPair and tie-breaking" {
+    const v_loc: u32 = 16160; // 129280 / 8
+    var vals = [_]f32{ 1.5, 3.25, 3.25, 2.0, -4.0, 3.25, 0.0, 3.0 };
+    var lids = [_]u32{ 10, 42, 7, 100, 0, 5, 99, 1 };
+    var offs: [8]u32 = undefined;
+    for (0..8) |r| offs[r] = @as(u32, @intCast(r)) * v_loc;
+    // Tie across ranks 1, 2, 5 at 3.25 -> lowest global id wins (rank 1).
+    try std.testing.expectEqual(v_loc + 42, pickGlobalArgmaxPair(&vals, &lids, &offs));
+    vals[7] = 9.5;
+    try std.testing.expectEqual(7 * v_loc + 1, pickGlobalArgmaxPair(&vals, &lids, &offs));
 }
 
 test "deepseek41 MtpWeights.hasMtpInDir checks safely without opening shards" {

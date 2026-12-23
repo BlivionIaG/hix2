@@ -279,6 +279,7 @@ pub const DeepSeek41Engine = struct {
                             .moe_accum = p_rk.k.moe_accum,
                             .dense_bf16_gemv = p_rk.k.dense_bf16_gemv,
                             .argmax_f32 = p_rk.k.argmax_f32,
+                            .argmax_pair_f32 = p_rk.k.argmax_pair_f32,
                             .ep_filter_routes = p_rk.k.ds41_ep_filter_routes,
                         },
                     };
@@ -300,6 +301,8 @@ pub const DeepSeek41Engine = struct {
                 cfg.max_chunk,
                 peer_inits[0..n_peers],
                 if (mw.ep_world > 1) (if (rn.tp_group) |*tp| tp else null) else null,
+                w_ranks[0].tp_plan.head_sharded,
+                w_ranks[0].tp_plan.head_vocab_local,
             );
         }
 
@@ -659,10 +662,12 @@ pub const DeepSeek41Engine = struct {
                             const t_mtp0 = std.Io.Timestamp.now(self.rn.io, .awake);
                             var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
                             var peer_emb_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                            var peer_head_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
                             const n_ep_peers = mr.peers.len;
                             for (0..n_ep_peers) |pi| {
                                 peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
                                 peer_emb_vas[pi] = self.w_ranks[pi + 1].embed_va;
+                                peer_head_vas[pi] = self.w_ranks[pi + 1].head_va;
                             }
                             const draft_out = try mr.draftBlockEx(
                                 mk,
@@ -672,6 +677,7 @@ pub const DeepSeek41Engine = struct {
                                 peer_emb_vas[0..n_ep_peers],
                                 self.w.embed_is_bf16,
                                 self.w.head_va,
+                                peer_head_vas[0..n_ep_peers],
                                 self.w.head_is_bf16,
                                 sl.sampling,
                                 &sl.draft_prng_state,
@@ -740,7 +746,7 @@ pub const DeepSeek41Engine = struct {
                                 sl.ngram.truncate(p_pos + keep_acc + 1);
                             }
                             const t_mtp3 = std.Io.Timestamp.now(self.rn.io, .awake);
-                            try mr.seedFromTaps(mk, self.rn.dspark_taps_va, @intCast(keep_acc + 1), @intCast(p_pos));
+                            try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(keep_acc + 1), @intCast(p_pos));
                             const t_mtp4 = std.Io.Timestamp.now(self.rn.io, .awake);
                             if (self.rn.prof_phases) {
                                 const d_ms = @as(f64, @floatFromInt(t_mtp0.durationTo(t_mtp1).nanoseconds)) / 1.0e6;

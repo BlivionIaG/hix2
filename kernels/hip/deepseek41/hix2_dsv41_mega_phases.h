@@ -481,7 +481,7 @@ __device__ __forceinline__ void phase_dspark_tap_capture(
     uint32_t cta,
     uint32_t mega_ctas,
     uint32_t tid) {
-    if (st->dspark_taps_va == 0ull || st->tp_rank != 0u ||
+    if (st->dspark_taps_va == 0ull ||
         (lay->flags & HIX2_DS41_LAY_DSPARK_TAP) == 0u || st->dspark_n_taps == 0u) return;
     const uint32_t h = st->hidden_size;
     const uint32_t hc = st->hc_count;
