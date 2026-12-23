@@ -1033,6 +1033,25 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         if (m_tokens < self.rcfg.prefill_nax_min_m) {
             const use_dsv41_fast = (mat.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0;
             if (m_tokens > 1 and m_tokens <= 8) {
+                const is_soa = (mat.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+                const has_blk = (mat.desc.blk_scale_va != 0) and (mat.desc.blk_k > 0);
+                const use_p8_r4_m8 = use_dsv41_fast and is_soa and !has_blk and mat.desc.uniform_cid == 23 and (k_cols & 15) == 0 and self.m1_kernel_override != 1 and (self.k.v6_gemv_a8_dsv41_p8_r4_m8 != null);
+                if (use_p8_r4_m8) {
+                    try self.sub(self.k.v6_gemv_a8_dsv41_p8_r4_m8.?, .{ (r + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2V5GemvA8Args{
+                        .x_i8_va = x_i8_va,
+                        .x_sc_va = x_sc_va,
+                        .desc_va = mat.desc_va,
+                        .router_ids_va = 0,
+                        .out_va = out_va,
+                        .m_tokens = m_tokens,
+                        .out_stride = r,
+                        .expert_mod = 1,
+                        .x_src_div = 1,
+                        .out_f32 = 0,
+                        .use_slc = 0,
+                    });
+                    return;
+                }
                 const use_soa_h4_m8 = use_dsv41_fast and self.m1_kernel_override != 1 and (self.k.v6_gemv_a8_dsv41_soa_h4_m8 != null);
                 const k_m8 = if (use_soa_h4_m8) self.k.v6_gemv_a8_dsv41_soa_h4_m8.? else if (use_dsv41_fast) self.k.v6_gemv_a8_dsv41_sk16_m8 else self.k.v6_gemv_a8_sk16_m8;
                 const blk_m8: [3]u32 = if (use_soa_h4_m8) .{ 256, 1, 1 } else .{ 512, 1, 1 };
@@ -1378,7 +1397,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         });
 
         var has_prev = false;
-        const do_prof = self.prof_phases and (active_graph.* == null) and (m_tokens == 1 or m_tokens >= 256);
+        const do_prof = self.prof_phases and (active_graph.* == null) and (m_tokens <= 8 or m_tokens >= 256);
         var p_acc: [9]f64 = @splat(0.0);
         const profTick = struct {
             fn tick(r: *const Runner, acc: *[9]f64, idx: usize, t_prev: *std.Io.Timestamp) !void {
@@ -2170,7 +2189,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         self.selectM1Kernel(true);
                     try self.sub(m1_wo.kd, .{ (o_rank + m1_wo.row_div - 1) / m1_wo.row_div, o_groups, 1 }, m1_wo.blk, wo_args);
                 } else if (m_tokens <= 8) {
-                    try self.sub(self.k.v6_wo_a_dsv41_sk16_m8, .{ (o_rank + 15) / 16, o_groups, 1 }, .{ 512, 1, 1 }, wo_args);
+                    if (wo_a_all_p8 and self.m1_kernel_override != 1 and (o_grp_in & 63) == 0 and (o_rank & 15) == 0 and self.k.v6_p8_nax_16x64 != null) {
+                        try self.sub(self.k.v6_p8_nax_16x64.?, .{ (o_rank + 63) / 64, 1, @intCast(o_groups) }, .{ 128, 1, 1 }, wo_args);
+                    } else {
+                        try self.sub(self.k.v6_wo_a_dsv41_sk16_m8, .{ (o_rank + 15) / 16, o_groups, 1 }, .{ 512, 1, 1 }, wo_args);
+                    }
                 } else {
                     try self.sub(self.k.v6_wo_a_tg_nax_64x64, .{ (o_rank + 63) / 64, (m_tokens + 63) / 64, o_groups }, .{ 256, 1, 1 }, wo_args);
                 }
@@ -2597,7 +2620,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 const use_moe_nax = (m_tokens >= 64 and mc.hi2_blk_k == 0 and !lay.moe_has_blk_scales and !lay.moe_has_cb3 and (inter & 15) == 0 and (h & 63) == 0);
                 const use_chunked_moe = use_moe_nax and m_tokens >= 1024 and self.k.moe_make_chunks != null and self.k.v6_moe_nax_bucketed_bm64_bk128_chunked != null;
                 const use_fused_m1_w13 = (m_tokens == 1) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_m1_w13_swiglu != null);
-                const use_fused_m8_w13 = (m_tokens > 1 and m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_w13_soa_h4 != null);
+                const use_fused_m8_w13_opt = (m_tokens > 1 and m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_w13_soa_h4_opt != null);
+                const use_fused_m8_w13 = use_fused_m8_w13_opt or ((m_tokens > 1 and m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_w13_soa_h4 != null));
                 if (m_tokens > 1) {
                     const max_act_u = @min(pairs, ne);
                     try self.sub(self.k.moe_bucket, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeBucketArgs{
@@ -2655,7 +2679,9 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                             ._pad0 = 0,
                         });
                     } else if (use_fused_m8_w13) {
-                        try self.sub(self.k.v6_moe_bucketed_w13_soa_h4.?, .{ (inter + 15) / 16, max_act_u, 1 }, .{ 256, 1, 1 }, abi.Hix2V6MoeW13Args{
+                        const w13_k = if (use_fused_m8_w13_opt) self.k.v6_moe_bucketed_w13_soa_h4_opt.? else self.k.v6_moe_bucketed_w13_soa_h4.?;
+                        const w13_blk: [3]u32 = if (use_fused_m8_w13_opt) .{ 128, 1, 1 } else .{ 256, 1, 1 };
+                        try self.sub(w13_k, .{ (inter + 15) / 16, max_act_u, 1 }, w13_blk, abi.Hix2V6MoeW13Args{
                             .x_i8_va = self.x_i8_va,
                             .x_sc_va = self.x_sc_va,
                             .w1_desc_va = lay.w1_descs_va,
@@ -2797,18 +2823,21 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                             ._pad0 = 0,
                         });
                     } else {
-                        const use_bkt_soa_w2 = !use_moe_nax and (m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_soa_h4 != null);
+                        const use_bkt_soa_w4 = !use_moe_nax and (m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_soa_h4_w4 != null);
+                        const use_bkt_soa_w2 = use_bkt_soa_w4 or (!use_moe_nax and (m_tokens <= 8) and lay.moe_all_soa_shfl and self.m1_kernel_override != 1 and (self.k.v6_moe_bucketed_soa_h4 != null));
                         const use_bk128_2 = use_moe_nax and m_tokens >= 3072 and self.k.v6_moe_nax_bucketed_bm64_bk128 != null;
                         const moe_k2 = if (use_bk128_2)
                             self.k.v6_moe_nax_bucketed_bm64_bk128.?
                         else if (use_moe_nax)
                             (if (m_tokens >= 3072) self.k.v6_moe_nax_bucketed_bm64 else self.k.v6_moe_nax_bucketed)
+                        else if (use_bkt_soa_w4)
+                            self.k.v6_moe_bucketed_soa_h4_w4.?
                         else if (use_bkt_soa_w2)
                             self.k.v6_moe_bucketed_soa_h4.?
                         else
                             (if (use_dsv41_moe) self.k.v6_gemv_a8_dsv41_bucketed_lds_u4 else self.k.v6_gemv_a8_bucketed);
                         const grid_x2: u32 = if (use_moe_nax) (h + 63) / 64 else (h + 15) / 16;
-                        const blk2: [3]u32 = if (use_bk128_2 or use_bkt_soa_w2) .{ 256, 1, 1 } else if (use_moe_nax or use_dsv41_moe) .{ 128, 1, 1 } else .{ 256, 1, 1 };
+                        const blk2: [3]u32 = if (use_bkt_soa_w4) .{ 128, 1, 1 } else if (use_bk128_2 or use_bkt_soa_w2) .{ 256, 1, 1 } else if (use_moe_nax or use_dsv41_moe) .{ 128, 1, 1 } else .{ 256, 1, 1 };
                         try self.sub(moe_k2, .{ grid_x2, max_act_u, 1 }, blk2, abi.Hix2V6BucketGemvArgs{
                             .x_i8_va = self.x_i8_va,
                             .x_sc_va = self.x_sc_va,
@@ -3078,7 +3107,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             if (lr.len != tokens.len * self.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.w.has_offloaded_moe and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and !self.w.has_offloaded_moe and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
         defer if (has_async) if (async_ptr) |ap| ap.join();
