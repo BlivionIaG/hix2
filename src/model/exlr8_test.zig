@@ -382,6 +382,46 @@ test "exlr8 qheal base-first checksum ordering, refusal cases, TP partition, and
         exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":{\"store\":\"k3\",\"k\":4294967299}}}"),
     );
 
+    // Invalid/out-of-range keys in `layers` / `experts` must be rejected instead of silently skipped.
+    try std.testing.expectError(
+        error.InvalidLayerIndex,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"abc\":\"k3\"}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidLayerIndex,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"experts\":{\"4294967296\":\"k3\"}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidLayerIndex,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"-1\":\"k3\"}}"),
+    );
+
+    // Oversized manifest integers must return InvalidManifest rather than trapping.
+    try std.testing.expectError(
+        error.InvalidManifest,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4294967296}"),
+    );
+    try std.testing.expectError(
+        error.InvalidManifest,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"shared_U\":4294967296}"),
+    );
+    try std.testing.expectError(
+        error.InvalidManifest,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":{\"store\":\"k3\",\"shared_u\":4294967296}}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidManifest,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"layers\":{\"0\":{\"store\":\"k3\",\"moe_intermediate_size\":4294967296}}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidManifest,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"moe_intermediate_sizes\":[4294967296],\"layers\":{\"0\":{\"store\":\"k3\"}}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidManifest,
+        exlr8.parseManifestJson(a, "{\"format\":\"exlr8-v2-manifest\",\"version\":4,\"moe_intermediate_sizes\":{\"0\":4294967296},\"layers\":{\"0\":{\"store\":\"k3\"}}}"),
+    );
+
     const slice_path = try exlr8.indexSliceRelPath(a, 4, "k3", 2);
     defer a.free(slice_path);
     try std.testing.expectEqualStrings("index-slices/tp4/k3/rank2.safetensors", slice_path);

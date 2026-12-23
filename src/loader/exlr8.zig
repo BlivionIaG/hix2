@@ -1057,6 +1057,22 @@ fn parseDenseSection(
     }
 }
 
+fn jsonNonNegativeU32(val: std.json.Value) !u32 {
+    return switch (val) {
+        .integer => |i| blk: {
+            if (i < 0) return error.InvalidManifest;
+            break :blk std.math.cast(u32, i) orelse return error.InvalidManifest;
+        },
+        else => error.InvalidManifest,
+    };
+}
+
+fn jsonPositiveU32(val: std.json.Value) !u32 {
+    const v = try jsonNonNegativeU32(val);
+    if (v == 0) return error.InvalidManifest;
+    return v;
+}
+
 fn parseLayersSection(
     allocator: std.mem.Allocator,
     root: std.json.ObjectMap,
@@ -1077,7 +1093,7 @@ fn parseLayersSection(
 
     var it = lobj.iterator();
     while (it.next()) |entry| {
-        const lidx = std.fmt.parseInt(u32, entry.key_ptr.*, 10) catch continue;
+        const lidx = std.fmt.parseInt(u32, entry.key_ptr.*, 10) catch return error.InvalidLayerIndex;
         const spec_obj = switch (entry.value_ptr.*) {
             .object => |o| o,
             .string => |s| {
@@ -1159,20 +1175,20 @@ fn parseLayersSection(
 
         var moe_int: ?u32 = null;
         if (spec_obj.get("moe_intermediate_size")) |iv| {
-            if (iv == .integer and iv.integer > 0) moe_int = @intCast(iv.integer);
+            moe_int = try jsonPositiveU32(iv);
         } else if (moe_sizes_opt) |ms| {
-            if (ms == .array and lidx < ms.array.items.len and ms.array.items[lidx] == .integer and ms.array.items[lidx].integer > 0) {
-                moe_int = @intCast(ms.array.items[lidx].integer);
+            if (ms == .array and lidx < ms.array.items.len and ms.array.items[lidx] != .null) {
+                moe_int = try jsonPositiveU32(ms.array.items[lidx]);
             } else if (ms == .object) {
                 if (ms.object.get(entry.key_ptr.*)) |lv_int| {
-                    if (lv_int == .integer and lv_int.integer > 0) moe_int = @intCast(lv_int.integer);
+                    if (lv_int != .null) moe_int = try jsonPositiveU32(lv_int);
                 }
             }
         }
 
         var shared_u: ?u32 = shared_u_default;
         if (spec_obj.get("shared_u")) |su| {
-            if (su == .integer and su.integer > 0) shared_u = @intCast(su.integer);
+            shared_u = try jsonPositiveU32(su);
         }
 
         try list.append(allocator, .{
@@ -1195,10 +1211,7 @@ fn parseCommonManifest(
     require_req_section: bool,
 ) !Manifest {
     const ver_v = root.get("version") orelse return error.InvalidManifest;
-    const version: u32 = switch (ver_v) {
-        .integer => |i| if (i >= 0) @intCast(i) else return error.InvalidManifest,
-        else => return error.InvalidManifest,
-    };
+    const version: u32 = try jsonNonNegativeU32(ver_v);
 
     var has_requires = false;
     var mixing: MixingMode = .none;
@@ -1265,7 +1278,7 @@ fn parseCommonManifest(
 
     var shared_u_default: ?u32 = null;
     if (root.get("shared_U") orelse root.get("shared_u")) |suv| {
-        if (suv == .integer and suv.integer > 0) shared_u_default = @intCast(suv.integer);
+        shared_u_default = try jsonPositiveU32(suv);
     }
     const layers = try parseLayersSection(allocator, root, root.get("moe_intermediate_sizes"), shared_u_default);
 
@@ -1390,7 +1403,7 @@ pub fn parseManifestSafetensors(
 /// safetensors bytes without mutating `src/loader/safetensors.zig`.
 pub fn extractEmbeddedManifestJson(allocator: std.mem.Allocator, raw_safetensors: []const u8) !?[]u8 {
     if (raw_safetensors.len < 8) return error.InvalidSafetensors;
-    const hdr_len: usize = @intCast(std.mem.readInt(u64, raw_safetensors[0..8], .little));
+    const hdr_len = std.math.cast(usize, std.mem.readInt(u64, raw_safetensors[0..8], .little)) orelse return error.InvalidSafetensors;
     if (hdr_len > raw_safetensors.len - 8) return error.InvalidSafetensors;
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_safetensors[8 .. 8 + hdr_len], .{});
     defer parsed.deinit();
