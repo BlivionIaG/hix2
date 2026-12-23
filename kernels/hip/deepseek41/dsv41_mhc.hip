@@ -395,16 +395,16 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
         const uint32_t cv0 = ch * q + ((ch < rem) ? ch : rem);
         const uint32_t cv1 = cv0 + q + ((ch < rem) ? 1u : 0u);
         for (uint32_t cv = cv0 + tid; cv < cv1; cv += 128u) {
-            // Process fn in two 4-row groups to keep peak live VGPRs <= 128 for Tm=8 (<= 96 for Tm=4)
-            // while reading each fn row once per Tm tokens and reusing res from L1 across grp=0..1.
+            // Process fn in four 2-row groups with per-row sched fences so LLVM keeps 1 rv + 2 fv
+            // live at a time (~96-112 VGPRs for Tm=8, ~64 for Tm=4) with zero spills or v_movrel.
             #pragma unroll
-            for (int grp = 0; grp < 2; ++grp) {
-                uint4 fv[4];
+            for (int grp = 0; grp < 4; ++grp) {
+                uint4 fv[2];
                 G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(
-                    fn + (static_cast<uint64_t>(r_base + static_cast<uint32_t>(grp * 4)) * dim4) +
+                    fn + (static_cast<uint64_t>(r_base + static_cast<uint32_t>(grp * 2)) * dim4) +
                     static_cast<uint64_t>(cv) * 4u);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < 2; ++j) {
                     fv[j] = *fn_p;
                     fn_p += dim4_v;
                 }
@@ -427,12 +427,13 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
                         sq[t] = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq[t]))));
                     }
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int r = grp * 4 + j;
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = grp * 2 + j;
                         p[t][r] = fmaf(v0, __uint_as_float(fv[j].x),
                                   fmaf(v1, __uint_as_float(fv[j].y),
                                   fmaf(v2, __uint_as_float(fv[j].z),
                                   fmaf(v3, __uint_as_float(fv[j].w), p[t][r]))));
+                        asm volatile("" : "+v"(p[t][r]));
                     }
                 }
             }
