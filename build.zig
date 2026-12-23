@@ -2178,6 +2178,8 @@ fn buildMetalModule(
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
         "kernels/metal/common/hix2_metal_common.h",
+        "kernels/metal/common/hix2_metal_reduce.h",
+        "kernels/metal/common/hix2_metal_tiles.h",
         "kernels/metal/quant/hix2_metal_hi2_v6.h",
     };
     for (dep_headers) |hdr| {

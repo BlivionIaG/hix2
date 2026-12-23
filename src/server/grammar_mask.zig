@@ -1,14 +1,16 @@
 //! Pure-Zig zero-allocation incremental grammar/JSON-schema/regex constrained-decode
 //! vocabulary bitmask engine for fused GPU logit masking (zero host logit D2H sync).
 //!
-//! Auto-activates natively whenever a request specifies structured output
-//! (`response_format` JSON object/schema, grammar, or constrained tool choice),
-//! with zero new `HIX2_*` env knobs and zero overhead on unconstrained decode.
+//! Test-only primitive pre-build (zero GPU access, zero new `HIX2_*` env knobs).
+//! HTTP serving (`response_format` / `tool_choice`) dispatch wiring is deferred to
+//! a GPU-validated follow-up PR; `shouldActivate` encodes the zero-env activation rule.
 //!
 //! Binary ABI matches:
 //!   - `kernels/hip/common/hix2_kir_grammar_mask.h`
 //!   - `kernels/metal/common/grammar_mask_metal.metal`
 const std = @import("std");
+
+const ANY_JSON_NODE: u16 = 0xFFFE;
 
 pub const MAX_SUPPORTED_VOCAB: u32 = 262_144;
 pub const MAX_BITMASK_WORDS: usize = MAX_SUPPORTED_VOCAB / 32; // 8,192 u32 words
@@ -282,31 +284,60 @@ pub const CompiledSchema = struct {
             const prop_start: u16 = @intCast(cs.props.items.len);
             var req_mask: u64 = 0;
 
-            if (obj.get("properties")) |pv| {
+            // Reserve direct property slots BEFORE compiling children so every node's
+            // [prop_start .. prop_start + prop_count] range stays contiguous.
+            const pv_opt = obj.get("properties");
+            var declared_count: usize = 0;
+            if (pv_opt) |pv| {
                 if (pv != .object) return error.InvalidSchema;
-                if (pv.object.count() > MAX_SCHEMA_PROPS) return error.SchemaTooComplex;
+                declared_count = pv.object.count();
+                if (declared_count > MAX_SCHEMA_PROPS) return error.SchemaTooComplex;
                 var pit = pv.object.iterator();
                 while (pit.next()) |entry| {
-                    const child = try compileValue(allocator, arena, cs, entry.value_ptr.*);
                     try cs.props.append(allocator, .{
                         .name = try dupeStr(arena, entry.key_ptr.*),
-                        .node_idx = child,
+                        .node_idx = ANY_JSON_NODE,
                         .required = false,
                     });
                     prop_count += 1;
                 }
             }
+
             if (obj.get("required")) |rv| {
                 if (rv != .array) return error.InvalidSchema;
                 for (rv.array.items) |req_val| {
                     if (req_val != .string) return error.InvalidSchema;
+                    var matched = false;
                     for (cs.props.items[prop_start .. prop_start + prop_count], 0..) |*pr, pi| {
                         if (std.mem.eql(u8, pr.name, req_val.string)) {
                             pr.required = true;
                             req_mask |= (@as(u64, 1) << @intCast(pi));
+                            matched = true;
                             break;
                         }
                     }
+                    if (!matched) {
+                        if (!add_props) return error.InvalidSchema;
+                        if (prop_count >= MAX_SCHEMA_PROPS) return error.SchemaTooComplex;
+                        const pi = prop_count;
+                        try cs.props.append(allocator, .{
+                            .name = try dupeStr(arena, req_val.string),
+                            .node_idx = ANY_JSON_NODE,
+                            .required = true,
+                        });
+                        req_mask |= (@as(u64, 1) << @intCast(pi));
+                        prop_count += 1;
+                    }
+                }
+            }
+
+            // Now recursively compile direct property value schemas into their reserved slots.
+            if (pv_opt) |pv| {
+                var pit = pv.object.iterator();
+                var pi: usize = 0;
+                while (pit.next()) |entry| : (pi += 1) {
+                    const child = try compileValue(allocator, arena, cs, entry.value_ptr.*);
+                    cs.props.items[prop_start + pi].node_idx = child;
                 }
             }
             cs.nodes.items[idx].prop_start = prop_start;
@@ -492,8 +523,6 @@ pub const JsonMatcher = struct {
             .lit_null => "null",
         };
     }
-
-    const ANY_JSON_NODE: u16 = 0xFFFE;
 
     fn getNode(schema: *const CompiledSchema, node_idx: u16) SchemaNode {
         if (node_idx == ANY_JSON_NODE) return .{ .kind = .any_json, .additional_properties = true };
@@ -833,7 +862,9 @@ pub const JsonMatcher = struct {
                 if (s.str_escape) {
                     s.str_escape = false;
                     if (b == 'u') {
-                        if (s.str_match_active and !s.str_allow_unknown_key) return false;
+                        // Reject \uXXXX inside constrained keys/enums so escaped spelling
+                        // cannot alias a declared key and bypass schema validation.
+                        if (s.str_match_active) return false;
                         s.u_hex_rem = 4;
                         return true;
                     }
@@ -1401,6 +1432,56 @@ test "JSON schema object, array, enum, number, escape, and strict rejection tran
         \\{"name":"","status":"pending","score":-0.0,"count":-0,"tags":[],"ok":false,"meta":null}
     ));
     try std.testing.expect(mz.isComplete());
+
+    // Regression: nested object schemas must keep owning node's properties contiguous.
+    const nested_schema =
+        \\{
+        \\  "type": "object",
+        \\  "additionalProperties": false,
+        \\  "required": ["outer", "tail"],
+        \\  "properties": {
+        \\    "outer": {
+        \\      "type": "object",
+        \\      "additionalProperties": false,
+        \\      "required": ["inner", "flag"],
+        \\      "properties": {
+        \\        "inner": { "type": "integer" },
+        \\        "flag": { "type": "boolean" }
+        \\      }
+        \\    },
+        \\    "tail": { "type": "string" }
+        \\  }
+        \\}
+    ;
+    var ncs = try CompiledSchema.compileFromJson(std.testing.allocator, nested_schema);
+    defer ncs.deinit(std.testing.allocator);
+    var nm_ok = JsonMatcher.init(&ncs);
+    try std.testing.expect(nm_ok.advanceBytes("{\"outer\":{\"inner\":7,\"flag\":true},\"tail\":\"ok\"}"));
+    try std.testing.expect(nm_ok.isComplete());
+    var nm_bad = JsonMatcher.init(&ncs);
+    try std.testing.expect(!nm_bad.advanceBytes("{\"outer\":{\"inner\":\"bad\",\"flag\":true},\"tail\":\"ok\"}"));
+
+    // Regression: required keys without a declared properties entry must still be enforced.
+    var req_only_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"required\":[\"id\"]}");
+    defer req_only_cs.deinit(std.testing.allocator);
+    var ro_empty = JsonMatcher.init(&req_only_cs);
+    try std.testing.expect(!ro_empty.advanceBytes("{}"));
+    var ro_ok = JsonMatcher.init(&req_only_cs);
+    try std.testing.expect(ro_ok.advanceBytes("{\"id\":123,\"extra\":\"ok\"}"));
+    try std.testing.expect(ro_ok.isComplete());
+    try std.testing.expectError(
+        error.InvalidSchema,
+        CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\"]}"),
+    );
+
+    // Regression: \uXXXX in object keys must not bypass declared property schema checks.
+    var esc_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}}}");
+    defer esc_cs.deinit(std.testing.allocator);
+    var esc_key = JsonMatcher.init(&esc_cs);
+    try std.testing.expect(!esc_key.advanceBytes("{\"\\u0069d\":\"wrong\"}"));
+    var esc_val = JsonMatcher.init(&esc_cs);
+    try std.testing.expect(esc_val.advanceBytes("{\"id\":1,\"name\":\"\\u0041\"}"));
+    try std.testing.expect(esc_val.isComplete());
 }
 
 test "speculative rollback restores exact grammar state and zero-alloc hot step + ragged bitmask" {
