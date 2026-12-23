@@ -103,7 +103,7 @@ pub fn encodeAtomic(
     loop_interval: u16,
 ) [8]u32 {
     return .{
-        OP_ATOMIC | (@as(u32, @intFromBool(loop)) << 16) | (@as(u32, @intFromBool(tmz)) << 18) | (@as(u32, @intFromEnum(op)) << 25),
+        OP_ATOMIC | (@as(u32, @intFromBool(loop)) << 16) | (@as(u32, @intFromBool(tmz)) << 18) | (@as(u32, @backingInt(op)) << 25),
         @truncate(addr),
         @truncate(addr >> 32),
         @truncate(src_data),
@@ -381,6 +381,307 @@ pub const RingState = struct {
         }
 
         self.kick();
+    }
+};
+
+/// Maximum entries tracked per direction in `FullDuplexPair`.
+pub const DUPLEX_MAX_INFLIGHT_CAP: usize = 64;
+/// Default per-direction in-flight backpressure bound for full-duplex SDMA0/SDMA1.
+pub const DEFAULT_DUPLEX_MAX_INFLIGHT: usize = 8;
+
+/// Direction-to-engine binding for full-duplex dual-SDMA execution:
+///   - `d2h` -> SDMA0 (`.bulk`): device-to-host eviction / KV offload / paging out
+///   - `h2d` -> SDMA1 (`.prefetch`): host-to-device prefetch / KV reload / staging in
+pub const DuplexDirection = enum(u1) {
+    d2h = 0,
+    h2d = 1,
+
+    pub fn lane(self: DuplexDirection) hal.SdmaLane {
+        return switch (self) {
+            .d2h => .bulk,
+            .h2d => .prefetch,
+        };
+    }
+
+    pub inline fn index(self: DuplexDirection) usize {
+        return @backingInt(self);
+    }
+};
+
+pub const DuplexError = hal.Error || error{
+    InvalidBackpressure,
+    BackpressureFull,
+    SignalMissing,
+    InvalidTicket,
+};
+
+pub const DuplexCopyReq = struct {
+    segs: []const hal.SdmaCopySeg,
+    wait_sig_vas: []const u64 = &.{},
+    done_sig_va: u64 = 0,
+    done_sig_ptr: ?*volatile i64 = null,
+    opts: SubmitListOpts = .{},
+};
+
+pub const DuplexPairResult = struct {
+    d2h_ticket: ?u64 = null,
+    h2d_ticket: ?u64 = null,
+    d2h_err: ?DuplexError = null,
+    h2d_err: ?DuplexError = null,
+};
+
+const DuplexInflightSlot = struct {
+    ticket: u64 = 0,
+    end_w_bytes: u64 = 0,
+    done_sig_ptr: ?*const volatile i64 = null,
+    nbytes: u64 = 0,
+    active: bool = false,
+};
+
+const DuplexLaneState = struct {
+    slots: [DUPLEX_MAX_INFLIGHT_CAP]DuplexInflightSlot = @splat(.{}),
+    head: usize = 0,
+    tail: usize = 0,
+    in_flight: usize = 0,
+    next_ticket: u64 = 1,
+    retired_ticket: u64 = 0,
+    submitted_total: u64 = 0,
+    completed_total: u64 = 0,
+    bytes_total: u64 = 0,
+
+    fn slotDone(ring: *const RingState, s: DuplexInflightSlot) bool {
+        if (!s.active) return true;
+        if (s.done_sig_ptr) |sp| {
+            return @atomicLoad(i64, @as(*const i64, @volatileCast(sp)), .acquire) == 0;
+        }
+        return ring.readBytes() >= s.end_w_bytes;
+    }
+
+    fn reclaim(self: *DuplexLaneState, ring: *const RingState) usize {
+        var retired: usize = 0;
+        while (self.in_flight > 0) {
+            const s = self.slots[self.head];
+            if (!slotDone(ring, s)) break;
+            self.slots[self.head] = .{};
+            self.head = (self.head + 1) % DUPLEX_MAX_INFLIGHT_CAP;
+            self.in_flight -= 1;
+            self.retired_ticket = s.ticket;
+            self.completed_total += 1;
+            retired += 1;
+        }
+        return retired;
+    }
+};
+
+/// Full-duplex SDMA0 (D2H) + SDMA1 (H2D) pairing state with bounded per-lane
+/// backpressure and independent FIFO completion ticket tracking.
+///
+/// Deadlock-freedom invariants:
+///   - `d2h` (`SDMA0`) and `h2d` (`SDMA1`) track independent rings and tickets;
+///     backpressure on one engine never stalls the opposite engine when distinct.
+///   - If both pointers alias (single-engine fallback), `isFullDuplex()` returns
+///     false while per-direction ticket tracking and backpressure remain isolated.
+///   - `submitPair()` kicks `d2h` then `h2d` without waiting between them, and
+///     always preserves the ticket of a succeeded lane if the peer lane errors.
+pub const FullDuplexPair = struct {
+    rings: [2]*RingState,
+    lanes: [2]DuplexLaneState = .{ .{}, .{} },
+    max_inflight: usize,
+
+    pub fn init(
+        d2h_ring: *RingState,
+        h2d_ring: *RingState,
+        max_inflight: usize,
+    ) DuplexError!FullDuplexPair {
+        if (max_inflight == 0 or max_inflight > DUPLEX_MAX_INFLIGHT_CAP) {
+            return error.InvalidBackpressure;
+        }
+        return .{
+            .rings = .{ d2h_ring, h2d_ring },
+            .max_inflight = max_inflight,
+        };
+    }
+
+    pub inline fn isFullDuplex(self: *const FullDuplexPair) bool {
+        return self.rings[0] != self.rings[1];
+    }
+
+    pub inline fn inFlight(self: *const FullDuplexPair, dir: DuplexDirection) usize {
+        return self.lanes[dir.index()].in_flight;
+    }
+
+    pub inline fn retiredTicket(self: *const FullDuplexPair, dir: DuplexDirection) u64 {
+        return self.lanes[dir.index()].retired_ticket;
+    }
+
+    pub inline fn completedTotal(self: *const FullDuplexPair, dir: DuplexDirection) u64 {
+        return self.lanes[dir.index()].completed_total;
+    }
+
+    pub inline fn bytesTotal(self: *const FullDuplexPair, dir: DuplexDirection) u64 {
+        return self.lanes[dir.index()].bytes_total;
+    }
+
+    pub fn reclaim(self: *FullDuplexPair, dir: DuplexDirection) usize {
+        const idx = dir.index();
+        return self.lanes[idx].reclaim(self.rings[idx]);
+    }
+
+    fn waitForBackpressure(self: *FullDuplexPair, dir: DuplexDirection, hooks: WaitHooks) DuplexError!void {
+        const idx = dir.index();
+        const ring = self.rings[idx];
+        const lane = &self.lanes[idx];
+        if (lane.reclaim(ring) > 0 or lane.in_flight < self.max_inflight) return;
+
+        const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
+        while (lane.in_flight >= self.max_inflight) {
+            _ = lane.reclaim(ring);
+            if (lane.in_flight < self.max_inflight) return;
+            if (hooks.isFaulted) |fault_fn| {
+                if (fault_fn(hooks.ctx)) return error.HipError;
+            }
+            if (hooks.nowNs) |now_fn| {
+                if (now_fn(hooks.ctx) - t0 >= ring.timeout_ns) return error.Timeout;
+            } else {
+                return error.Timeout;
+            }
+            if (hooks.nap) |nap_fn| {
+                nap_fn(hooks.ctx);
+            } else {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    pub fn trySubmitDir(
+        self: *FullDuplexPair,
+        dir: DuplexDirection,
+        req: DuplexCopyReq,
+        hooks: WaitHooks,
+    ) DuplexError!u64 {
+        if (req.done_sig_ptr != null and req.done_sig_va == 0) return error.SignalMissing;
+        const idx = dir.index();
+        const ring = self.rings[idx];
+        const lane = &self.lanes[idx];
+        _ = lane.reclaim(ring);
+        if (lane.in_flight >= self.max_inflight) return error.BackpressureFull;
+        return self.commitDir(dir, req, hooks);
+    }
+
+    pub fn submitDir(
+        self: *FullDuplexPair,
+        dir: DuplexDirection,
+        req: DuplexCopyReq,
+        hooks: WaitHooks,
+    ) DuplexError!u64 {
+        if (req.done_sig_ptr != null and req.done_sig_va == 0) return error.SignalMissing;
+        try self.waitForBackpressure(dir, hooks);
+        return self.commitDir(dir, req, hooks);
+    }
+
+    fn commitDir(
+        self: *FullDuplexPair,
+        dir: DuplexDirection,
+        req: DuplexCopyReq,
+        hooks: WaitHooks,
+    ) DuplexError!u64 {
+        const idx = dir.index();
+        const ring = self.rings[idx];
+        const lane = &self.lanes[idx];
+
+        if (req.done_sig_ptr) |sp| {
+            @atomicStore(i64, @as(*i64, @volatileCast(sp)), 1, .release);
+        }
+        errdefer if (req.done_sig_ptr) |sp| {
+            @atomicStore(i64, @as(*i64, @volatileCast(sp)), 0, .release);
+        };
+
+        try ring.submitList(req.segs, req.wait_sig_vas, req.done_sig_va, req.opts, hooks);
+
+        var total_bytes: u64 = 0;
+        for (req.segs) |seg| total_bytes +%= seg.nbytes;
+
+        const ticket = lane.next_ticket;
+        lane.next_ticket += 1;
+        lane.slots[lane.tail] = .{
+            .ticket = ticket,
+            .end_w_bytes = ring.w_bytes,
+            .done_sig_ptr = if (req.done_sig_ptr) |sp| sp else null,
+            .nbytes = total_bytes,
+            .active = true,
+        };
+        lane.tail = (lane.tail + 1) % DUPLEX_MAX_INFLIGHT_CAP;
+        lane.in_flight += 1;
+        lane.submitted_total += 1;
+        lane.bytes_total +%= total_bytes;
+        return ticket;
+    }
+
+    /// Concurrently kicks D2H (SDMA0) and H2D (SDMA1) without stalling between them.
+    pub fn submitPair(
+        self: *FullDuplexPair,
+        d2h_req: ?DuplexCopyReq,
+        h2d_req: ?DuplexCopyReq,
+        hooks: WaitHooks,
+    ) DuplexPairResult {
+        var res: DuplexPairResult = .{};
+        if (d2h_req) |req| {
+            if (self.trySubmitDir(.d2h, req, hooks)) |t| {
+                res.d2h_ticket = t;
+            } else |err| {
+                res.d2h_err = err;
+            }
+        }
+        if (h2d_req) |req| {
+            if (self.trySubmitDir(.h2d, req, hooks)) |t| {
+                res.h2d_ticket = t;
+            } else |err| {
+                res.h2d_err = err;
+            }
+        }
+        return res;
+    }
+
+    pub fn waitTicket(
+        self: *FullDuplexPair,
+        dir: DuplexDirection,
+        ticket: u64,
+        hooks: WaitHooks,
+    ) DuplexError!void {
+        if (ticket == 0) return;
+        const idx = dir.index();
+        const ring = self.rings[idx];
+        const lane = &self.lanes[idx];
+        if (ticket >= lane.next_ticket) return error.InvalidTicket;
+        if (ticket <= lane.retired_ticket) return;
+
+        const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
+        while (true) {
+            _ = lane.reclaim(ring);
+            if (ticket <= lane.retired_ticket) return;
+            if (hooks.isFaulted) |fault_fn| {
+                if (fault_fn(hooks.ctx)) return error.HipError;
+            }
+            if (hooks.nowNs) |now_fn| {
+                if (now_fn(hooks.ctx) - t0 >= ring.timeout_ns) return error.Timeout;
+            } else {
+                return error.Timeout;
+            }
+            if (hooks.nap) |nap_fn| {
+                nap_fn(hooks.ctx);
+            } else {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    pub fn waitAll(self: *FullDuplexPair, hooks: WaitHooks) DuplexError!void {
+        if (self.lanes[0].next_ticket > 1) {
+            try self.waitTicket(.d2h, self.lanes[0].next_ticket - 1, hooks);
+        }
+        if (self.lanes[1].next_ticket > 1) {
+            try self.waitTicket(.h2d, self.lanes[1].next_ticket - 1, hooks);
+        }
     }
 };
 
@@ -722,4 +1023,159 @@ test "RingState terminal fin_fence does not collide with mid-batch fin_fence IDs
     try std.testing.expectEqual(@as(u32, 1), rs.lists);
     try std.testing.expectEqual(rs.w_bytes, rs.ends[1]);
     try std.testing.expect(rs.w_bytes == rs.kicked_bytes);
+}
+
+test "FullDuplexPair pairs SDMA0 D2H and SDMA1 H2D concurrently with independent backpressure and tickets" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var d2h_fin: u32 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var h2d_fin: u32 = 0;
+
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, &d2h_fin, 0x9000);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, &h2d_fin, 0xA000);
+
+    try std.testing.expectError(error.InvalidBackpressure, FullDuplexPair.init(&d2h_ring, &h2d_ring, 0));
+    try std.testing.expectError(
+        error.InvalidBackpressure,
+        FullDuplexPair.init(&d2h_ring, &h2d_ring, DUPLEX_MAX_INFLIGHT_CAP + 1),
+    );
+
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 2);
+    try std.testing.expect(pair.isFullDuplex());
+    try std.testing.expectEqual(hal.SdmaLane.bulk, DuplexDirection.d2h.lane());
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, DuplexDirection.h2d.lane());
+
+    // Signal missing check: done_sig_ptr without done_sig_va fails closed.
+    var bad_sig: i64 = 0;
+    const seg_d2h = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x8000, .nbytes = 4096 }};
+    const seg_h2d = [_]hal.SdmaCopySeg{.{ .dst_va = 0x9000, .src_va = 0x2000, .nbytes = 8192 }};
+    try std.testing.expectError(
+        error.SignalMissing,
+        pair.trySubmitDir(.d2h, .{ .segs = &seg_d2h, .done_sig_ptr = &bad_sig }, .{}),
+    );
+
+    var d2h_s1: i64 = 0;
+    var d2h_s2: i64 = 0;
+    var h2d_s1: i64 = 0;
+    var h2d_s2: i64 = 0;
+
+    // Concurrent pair #1 kicks both SDMA0 and SDMA1 without stalling between them.
+    const r1 = pair.submitPair(
+        .{ .segs = &seg_d2h, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_s1 },
+        .{ .segs = &seg_h2d, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_s1 },
+        .{},
+    );
+    try std.testing.expectEqual(@as(?u64, 1), r1.d2h_ticket);
+    try std.testing.expectEqual(@as(?u64, 1), r1.h2d_ticket);
+    try std.testing.expect(r1.d2h_err == null and r1.h2d_err == null);
+    try std.testing.expectEqual(@as(i64, 1), d2h_s1);
+    try std.testing.expectEqual(@as(i64, 1), h2d_s1);
+    try std.testing.expect(d2h_db > 0 and h2d_db > 0);
+    try std.testing.expectEqual(@as(usize, 1), pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(usize, 1), pair.inFlight(.h2d));
+
+    // Fill D2H to max_inflight=2, then submitPair with both: D2H returns BackpressureFull
+    // while H2D STILL submits concurrently and returns ticket 2!
+    const d2_t = try pair.trySubmitDir(
+        .d2h,
+        .{ .segs = &seg_d2h, .done_sig_va = 0x7048, .done_sig_ptr = &d2h_s2 },
+        .{},
+    );
+    try std.testing.expectEqual(@as(u64, 2), d2_t);
+    try std.testing.expectEqual(@as(usize, 2), pair.inFlight(.d2h));
+
+    const r2 = pair.submitPair(
+        .{ .segs = &seg_d2h, .done_sig_va = 0x7088, .done_sig_ptr = &bad_sig },
+        .{ .segs = &seg_h2d, .done_sig_va = 0x7148, .done_sig_ptr = &h2d_s2 },
+        .{},
+    );
+    try std.testing.expect(r2.d2h_ticket == null);
+    try std.testing.expectEqual(@as(?DuplexError, error.BackpressureFull), r2.d2h_err);
+    try std.testing.expectEqual(@as(?u64, 2), r2.h2d_ticket);
+    try std.testing.expect(r2.h2d_err == null);
+    try std.testing.expectEqual(@as(usize, 2), pair.inFlight(.h2d));
+
+    // Complete only D2H ticket 1 -> reclaims slot 1, leaving ticket 2 in flight.
+    d2h_s1 = 0;
+    try std.testing.expectEqual(@as(usize, 1), pair.reclaim(.d2h));
+    try std.testing.expectEqual(@as(u64, 1), pair.retiredTicket(.d2h));
+    try std.testing.expectEqual(@as(usize, 1), pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(usize, 2), pair.inFlight(.h2d));
+
+    // Out-of-range ticket fails cleanly.
+    try std.testing.expectError(error.InvalidTicket, pair.waitTicket(.d2h, 99, .{}));
+
+    // Complete remaining signals and drain via waitAll.
+    d2h_s2 = 0;
+    h2d_s1 = 0;
+    h2d_s2 = 0;
+    try pair.waitAll(.{});
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.h2d));
+    try std.testing.expectEqual(@as(u64, 2), pair.completedTotal(.d2h));
+    try std.testing.expectEqual(@as(u64, 2), pair.completedTotal(.h2d));
+    try std.testing.expectEqual(@as(u64, 8192), pair.bytesTotal(.d2h));
+    try std.testing.expectEqual(@as(u64, 16384), pair.bytesTotal(.h2d));
+
+    // Single-engine fallback detection (aliased ring pointers): isFullDuplex() is false,
+    // waitTicket retires cleanly via ring.readBytes() when no host done_sig_ptr is supplied.
+    var fallback_pair = try FullDuplexPair.init(&d2h_ring, &d2h_ring, 4);
+    try std.testing.expect(!fallback_pair.isFullDuplex());
+    const t_fb_d2h = try fallback_pair.trySubmitDir(.d2h, .{ .segs = &seg_d2h }, .{});
+    const t_fb_h2d = try fallback_pair.trySubmitDir(.h2d, .{ .segs = &seg_h2d }, .{});
+    try std.testing.expectEqual(@as(usize, 1), fallback_pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(usize, 1), fallback_pair.inFlight(.h2d));
+    d2h_rptr = d2h_ring.w_bytes;
+    try fallback_pair.waitTicket(.d2h, t_fb_d2h, .{});
+    try fallback_pair.waitTicket(.h2d, t_fb_h2d, .{});
+    try std.testing.expectEqual(@as(usize, 0), fallback_pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(usize, 0), fallback_pair.inFlight(.h2d));
+}
+
+test "FullDuplexPair waitForBackpressure wakes cleanly when oldest slot completes" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 1);
+
+    var s1: i64 = 0;
+    var s2: i64 = 0;
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    _ = try pair.submitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x5008, .done_sig_ptr = &s1 }, .{});
+
+    const SimHook = struct {
+        sig: *i64,
+        tick: i128 = 0,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.tick += 1;
+            return self.tick * 1_000_000;
+        }
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            @atomicStore(i64, self.sig, 0, .release);
+        }
+    };
+    var hook = SimHook{ .sig = &s1 };
+    const t2 = try pair.submitDir(
+        .d2h,
+        .{ .segs = &seg, .done_sig_va = 0x5048, .done_sig_ptr = &s2 },
+        .{ .ctx = &hook, .nowNs = SimHook.now, .nap = SimHook.nap },
+    );
+    try std.testing.expectEqual(@as(u64, 2), t2);
+    try std.testing.expectEqual(@as(u64, 1), pair.retiredTicket(.d2h));
+    try std.testing.expectEqual(@as(usize, 1), pair.inFlight(.d2h));
 }
