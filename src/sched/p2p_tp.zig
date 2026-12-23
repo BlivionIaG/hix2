@@ -1885,6 +1885,9 @@ pub fn runP2pSelfTest(
             .{ .label = "hier_mode3_f16wire", .mode = 3 },
             .{ .label = "hier_mode1_i8g32", .mode = 1 },
             .{ .label = "hier_mode0_coded_u4", .mode = 0 },
+            .{ .label = "hier_mode4_i8g32_3hop", .mode = 4 },
+            .{ .label = "hier_mode5_i8f16s_3hop", .mode = 5 },
+            .{ .label = "hier_mode6_coded_u4_3hop", .mode = 6 },
         };
         const big_iters: usize = 25;
         for (mode_labels) |ml| {
