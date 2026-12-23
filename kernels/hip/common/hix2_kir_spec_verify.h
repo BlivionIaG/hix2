@@ -20,6 +20,7 @@ static_assert(kTargetArch.wave_size == 32, "hix2_kir_spec_verify.h requires Wave
 inline constexpr uint32_t kSpecBlockThreads = 256u;
 inline constexpr uint32_t kSpecNumWaves = kSpecBlockThreads / static_cast<uint32_t>(kWaveSize);
 inline constexpr uint32_t kSpecMaxRejSiblings = 8u;
+inline constexpr uint32_t kSpecMaxAllRej = HIX2_SPEC_MAX_BLOCK_M - 1u;
 inline constexpr float kSpecNegInf = -1.0e30f;
 inline constexpr float kSpecPosInf = 1.0e30f;
 
@@ -236,15 +237,18 @@ struct Hix2SpecVerifySmem {
     } s_bin;
     uint32_t s_sparse_id[HIX2_SPEC_MAX_SPARSE_CAND];
     float s_sparse_q[HIX2_SPEC_MAX_SPARSE_CAND];
-    uint32_t s_rej_row[kSpecMaxRejSiblings];
-    float s_rej_max[kSpecMaxRejSiblings];
-    float s_rej_thr[kSpecMaxRejSiblings];
-    float s_rej_invz[kSpecMaxRejSiblings];
+    uint8_t s_sparse_orig[HIX2_SPEC_MAX_SPARSE_CAND];
+    uint32_t s_rej_row[kSpecMaxAllRej];
+    float s_rej_max[kSpecMaxAllRej];
+    float s_rej_thr[kSpecMaxAllRej];
+    float s_rej_invz[kSpecMaxAllRej];
+    uint64_t s_rej_sp_keep[kSpecMaxAllRej];
     uint32_t s_rej_sp_id[kSpecMaxRejSiblings][HIX2_SPEC_MAX_SPARSE_CAND];
     float s_rej_sp_q[kSpecMaxRejSiblings][HIX2_SPEC_MAX_SPARSE_CAND];
     uint64_t s_p_row_va;
     uint64_t s_q_row_va;
     uint64_t s_q_cand_va;
+    uint64_t s_q_keep;
     uint32_t s_child;
     uint32_t s_d_row;
     uint32_t s_dt;
@@ -307,6 +311,31 @@ __device__ __forceinline__ float spec_eval_sparse_q_lds(
     float qv = 0.0f;
     for (uint32_t j = 0u; j < cand_k; ++j) {
         if (sm.s_sparse_id[j] == tok) qv += sm.s_sparse_q[j];
+    }
+    return qv;
+}
+
+__device__ __forceinline__ float spec_eval_sparse_q_global(
+    uint64_t cand_ids_va,
+    uint64_t scores_va,
+    uint32_t tok,
+    uint32_t cand_k,
+    bool scores_f16,
+    float softcap,
+    float inv_t_log2e,
+    uint32_t mask_token_id,
+    float mx,
+    float inv_z,
+    uint64_t keep_mask) {
+    if (tok == mask_token_id || !(inv_z > 0.0f) || keep_mask == 0ull) return 0.0f;
+    G_CPTR(uint32_t) cids = reinterpret_cast<G_CPTR(uint32_t)>(cand_ids_va);
+    float qv = 0.0f;
+    for (uint32_t j = 0u; j < cand_k; ++j) {
+        if (((keep_mask >> j) & 1ull) == 0ull) continue;
+        if (cids[j] == tok) {
+            const float v = spec_load_logit_row(scores_va, j, scores_f16, softcap, HIX2_SPEC_MASK_TOKEN_NONE);
+            qv += hw_exp2_f32((v - mx) * inv_t_log2e) * inv_z;
+        }
     }
     return qv;
 }
@@ -499,6 +528,7 @@ __device__ __forceinline__ void spec_build_sparse_q_lds(
                 (cid == mask_tok) ? j : HIX2_SPEC_MASK_TOKEN_NONE);
             sm.s_sparse_id[j] = cid;
             sm.s_sparse_q[j] = v;
+            sm.s_sparse_orig[j] = static_cast<uint8_t>(j);
             if (v > mx) mx = v;
         }
         float tot = 0.0f;
@@ -510,6 +540,8 @@ __device__ __forceinline__ void spec_build_sparse_q_lds(
         const float inv = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
         for (uint32_t j = 0u; j < cand_k; ++j) sm.s_sparse_q[j] *= inv;
 
+        uint64_t keep_mask = (cand_k == 64u) ? ~0ull : ((1ull << cand_k) - 1ull);
+        float post_inv = inv;
         const uint32_t top_k = args.top_k;
         const float top_p = args.top_p;
         const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
@@ -517,15 +549,18 @@ __device__ __forceinline__ void spec_build_sparse_q_lds(
             for (uint32_t i = 1u; i < cand_k; ++i) {
                 const float kp = sm.s_sparse_q[i];
                 const uint32_t ki = sm.s_sparse_id[i];
+                const uint8_t ko = sm.s_sparse_orig[i];
                 int32_t j = static_cast<int32_t>(i) - 1;
                 while (j >= 0 && (sm.s_sparse_q[j] < kp ||
                        (sm.s_sparse_q[j] == kp && sm.s_sparse_id[j] > ki))) {
                     sm.s_sparse_q[j + 1] = sm.s_sparse_q[j];
                     sm.s_sparse_id[j + 1] = sm.s_sparse_id[j];
+                    sm.s_sparse_orig[j + 1] = sm.s_sparse_orig[j];
                     --j;
                 }
                 sm.s_sparse_q[j + 1] = kp;
                 sm.s_sparse_id[j + 1] = ki;
+                sm.s_sparse_orig[j + 1] = ko;
             }
             const uint32_t k_lim = (top_k > 0u && top_k < cand_k) ? top_k : cand_k;
             float tot_k = 0.0f;
@@ -545,17 +580,24 @@ __device__ __forceinline__ void spec_build_sparse_q_lds(
                 }
             }
             if (keep == 0u) keep = 1u;
+            keep_mask = 0ull;
+            for (uint32_t i = 0u; i < keep; ++i) keep_mask |= (1ull << sm.s_sparse_orig[i]);
             for (uint32_t i = keep; i < cand_k; ++i) sm.s_sparse_q[i] = 0.0f;
             float rsum = 0.0f;
             for (uint32_t i = 0u; i < keep; ++i) rsum += sm.s_sparse_q[i];
             if (rsum > 0.0f) {
                 const float rinv = 1.0f / rsum;
                 for (uint32_t i = 0u; i < keep; ++i) sm.s_sparse_q[i] *= rinv;
+                post_inv = inv / rsum;
+            } else {
+                keep_mask = 0ull;
+                post_inv = 0.0f;
             }
         }
         sm.s_q_max = mx;
         sm.s_q_thr = kSpecNegInf;
-        sm.s_q_invz = inv;
+        sm.s_q_invz = post_inv;
+        sm.s_q_keep = keep_mask;
     }
     __syncthreads();
 }
@@ -584,8 +626,19 @@ __device__ __forceinline__ float spec_eval_residual_elem(
 
     for (uint32_t r = 0u; r < n_rej; ++r) {
         if (q_sparse_lds) {
-            for (uint32_t j = 0u; j < draft_v; ++j) {
-                if (sm.s_rej_sp_id[r][j] == tok) val = fmaxf(0.0f, val - sm.s_rej_sp_q[r][j]);
+            if (r < kSpecMaxRejSiblings) {
+                for (uint32_t j = 0u; j < draft_v; ++j) {
+                    if (sm.s_rej_sp_id[r][j] == tok) val = fmaxf(0.0f, val - sm.s_rej_sp_q[r][j]);
+                }
+            } else {
+                const uint32_t rr = sm.s_rej_row[r];
+                const uint64_t rs_va = args.draft_logits_va + static_cast<uint64_t>(rr) * q_row_bytes;
+                const uint64_t rc_va = q_is_sparse
+                    ? (args.draft_cand_ids_va + static_cast<uint64_t>(rr) * static_cast<uint64_t>(draft_v) * 4ull)
+                    : args.draft_cand_ids_va;
+                val = fmaxf(0.0f, val - spec_eval_sparse_q_global(
+                    rc_va, rs_va, tok, draft_v, q_is_f16, softcap, sm.s_inv_t_log2e,
+                    mask_tok, sm.s_rej_max[r], sm.s_rej_invz[r], sm.s_rej_sp_keep[r]));
             }
         } else {
             const uint64_t rs_va = args.draft_logits_va + static_cast<uint64_t>(sm.s_rej_row[r]) * q_row_bytes;
@@ -905,8 +958,20 @@ __device__ __forceinline__ void spec_verify_stochastic_impl(
                     const uint64_t q_row_bytes = static_cast<uint64_t>(draft_v) * (q_is_f16 ? 2ull : 4ull);
                     for (uint32_t r = 0u; r < sm.s_n_rej; ++r) {
                         if (q_sparse_lds) {
-                            for (uint32_t j = 0u; j < draft_v; ++j) {
-                                if (sm.s_rej_sp_id[r][j] == dt) pv = fmaxf(0.0f, pv - sm.s_rej_sp_q[r][j]);
+                            if (r < kSpecMaxRejSiblings) {
+                                for (uint32_t j = 0u; j < draft_v; ++j) {
+                                    if (sm.s_rej_sp_id[r][j] == dt) pv = fmaxf(0.0f, pv - sm.s_rej_sp_q[r][j]);
+                                }
+                            } else {
+                                const uint32_t rr = sm.s_rej_row[r];
+                                const uint64_t rs_va = args.draft_logits_va +
+                                    static_cast<uint64_t>(rr) * q_row_bytes;
+                                const uint64_t rc_va = q_is_sparse
+                                    ? (args.draft_cand_ids_va + static_cast<uint64_t>(rr) * static_cast<uint64_t>(draft_v) * 4ull)
+                                    : args.draft_cand_ids_va;
+                                pv = fmaxf(0.0f, pv - spec_eval_sparse_q_global(
+                                    rc_va, rs_va, dt, draft_v, q_is_f16, args.softcap, sm.s_inv_t_log2e,
+                                    mask_tok, sm.s_rej_max[r], sm.s_rej_invz[r], sm.s_rej_sp_keep[r]));
                             }
                         } else {
                             const uint64_t rs_va = args.draft_logits_va +
@@ -953,13 +1018,14 @@ __device__ __forceinline__ void spec_verify_stochastic_impl(
                         sm.s_child = 0xFFFFFFFFu;
                         sm.s_phase = 3u;
                     } else {
-                        if (sm.s_n_rej < kSpecMaxRejSiblings) {
+                        if (sm.s_n_rej < kSpecMaxAllRej) {
                             const uint32_t slot = sm.s_n_rej;
                             sm.s_rej_row[slot] = sm.s_d_row;
                             sm.s_rej_max[slot] = sm.s_q_max;
                             sm.s_rej_thr[slot] = sm.s_q_thr;
                             sm.s_rej_invz[slot] = sm.s_q_invz;
-                            if (q_sparse_lds) {
+                            sm.s_rej_sp_keep[slot] = sm.s_q_keep;
+                            if (q_sparse_lds && slot < kSpecMaxRejSiblings) {
                                 for (uint32_t j = 0u; j < draft_v; ++j) {
                                     sm.s_rej_sp_id[slot][j] = sm.s_sparse_id[j];
                                     sm.s_rej_sp_q[slot][j] = sm.s_sparse_q[j];

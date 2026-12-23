@@ -102,6 +102,11 @@ pub const RollbackPlan = struct {
             if (!live_r.overlaps(bank_r)) {
                 ranges[n_ranges] = bank_r;
                 n_ranges += 1;
+            } else if (num_banks > 1) {
+                // When ALLOW_SAME aliases bank 0 to live_va, banks 1..num_banks-1
+                // must still be tracked against subsequent entries.
+                ranges[n_ranges] = .{ .start = e.bank_base_va + e.bank_stride, .end = bank_end };
+                n_ranges += 1;
             }
         }
     }
@@ -194,6 +199,12 @@ test "rollback_core validates non-aliasing across KV/GDN/GDP/conv/PLE pools" {
     var ok_same = RollbackPlan{};
     try ok_same.add(.ring, 0x1000, 0x1000, 0x100, 0x100, true);
     try ok_same.validateNoAliasing(4);
+
+    // Reject a later entry that aliases bank 1..3 of an ALLOW_SAME bank-0 entry.
+    var bad_same_tail = RollbackPlan{};
+    try bad_same_tail.add(.ring, 0x1000, 0x1000, 0x100, 0x100, true);
+    try bad_same_tail.add(.kv, 0x1100, 0x4000, 0x100, 0x100, false);
+    try std.testing.expectError(error.CrossEntryAlias, bad_same_tail.validateNoAliasing(4));
 }
 
 test "rollback_core simulateRollbackCopy reads commit_bank_idx from VRAM decision" {

@@ -271,7 +271,10 @@ pub const CompiledSchema = struct {
             return idx;
         } else if (std.mem.eql(u8, ts, "object")) {
             const add_props: bool = if (obj.get("additionalProperties")) |ap|
-                (if (ap == .bool) ap.bool else true)
+                switch (ap) {
+                    .bool => |bv| bv,
+                    else => return error.InvalidSchema,
+                }
             else
                 true;
             // Reserve node slot first so child nodes have stable indices.
@@ -1138,11 +1141,22 @@ pub const RegexNfa = struct {
         var cb = ClassBits{};
         switch (c) {
             'd' => for ('0'..'9' + 1) |ch| cb.set(@intCast(ch)),
+            'D' => {
+                for ('0'..'9' + 1) |ch| cb.set(@intCast(ch));
+                cb.invert();
+            },
             'w' => {
                 for ('0'..'9' + 1) |ch| cb.set(@intCast(ch));
                 for ('a'..'z' + 1) |ch| cb.set(@intCast(ch));
                 for ('A'..'Z' + 1) |ch| cb.set(@intCast(ch));
                 cb.set('_');
+            },
+            'W' => {
+                for ('0'..'9' + 1) |ch| cb.set(@intCast(ch));
+                for ('a'..'z' + 1) |ch| cb.set(@intCast(ch));
+                for ('A'..'Z' + 1) |ch| cb.set(@intCast(ch));
+                cb.set('_');
+                cb.invert();
             },
             's' => {
                 cb.set(' ');
@@ -1150,6 +1164,16 @@ pub const RegexNfa = struct {
                 cb.set('\n');
                 cb.set('\r');
             },
+            'S' => {
+                cb.set(' ');
+                cb.set('\t');
+                cb.set('\n');
+                cb.set('\r');
+                cb.invert();
+            },
+            'n' => cb.set('\n'),
+            't' => cb.set('\t'),
+            'r' => cb.set('\r'),
             else => cb.set(c),
         }
         return cb;
@@ -1162,17 +1186,35 @@ pub const RegexNfa = struct {
         const neg = pat[pos.*] == '^';
         if (neg) pos.* += 1;
         while (pos.* < pat.len and pat[pos.*] != ']') {
+            var is_shorthand = false;
             const first: u8 = if (pat[pos.*] == '\\') blk: {
                 pos.* += 1;
                 if (pos.* >= pat.len) return error.InvalidRegex;
                 const ec = pat[pos.*];
                 pos.* += 1;
-                break :blk ec;
+                switch (ec) {
+                    'd', 'D', 'w', 'W', 's', 'S' => {
+                        const scb = parseEscapeClass(ec);
+                        for (&cb.words, scb.words) |*dst, src| dst.* |= src;
+                        is_shorthand = true;
+                        break :blk 0;
+                    },
+                    'n' => break :blk '\n',
+                    't' => break :blk '\t',
+                    'r' => break :blk '\r',
+                    else => break :blk ec,
+                }
             } else blk: {
                 const ch = pat[pos.*];
                 pos.* += 1;
                 break :blk ch;
             };
+            if (is_shorthand) {
+                if (pos.* + 1 < pat.len and pat[pos.*] == '-' and pat[pos.* + 1] != ']') {
+                    return error.InvalidRegex;
+                }
+                continue;
+            }
             if (pos.* + 1 < pat.len and pat[pos.*] == '-' and pat[pos.* + 1] != ']') {
                 pos.* += 1;
                 const last = pat[pos.*];
@@ -1474,6 +1516,12 @@ test "JSON schema object, array, enum, number, escape, and strict rejection tran
         CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\"]}"),
     );
 
+    // Regression: schema-valued (non-boolean) additionalProperties must be rejected.
+    try std.testing.expectError(
+        error.InvalidSchema,
+        CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}"),
+    );
+
     // Regression: \uXXXX in object keys must not bypass declared property schema checks.
     var esc_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}}}");
     defer esc_cs.deinit(std.testing.allocator);
@@ -1576,4 +1624,17 @@ test "regex NFA supports tool-call identifiers, digits, alternation, classes, an
     var bad_st = nfa.initialState();
     for ("del_x:1") |ch| bad_st = nfa.step(bad_st, ch);
     try std.testing.expectEqual(@as(u64, 0), bad_st[0] | bad_st[1]);
+
+    // Regression: shorthand escapes (\d, \w, \s, \D) inside character classes [...].
+    const nfa_cls = try RegexNfa.compile("[\\d]+-[\\w-]+-[^\\s]+");
+    var st_cls = nfa_cls.initialState();
+    for ("42-a_B9-xyz") |ch| st_cls = nfa_cls.step(st_cls, ch);
+    try std.testing.expect(nfa_cls.isAccepting(st_cls));
+    var st_lit_d = nfa_cls.initialState();
+    for ("dd-a-x") |ch| st_lit_d = nfa_cls.step(st_lit_d, ch);
+    try std.testing.expectEqual(@as(u64, 0), st_lit_d[0] | st_lit_d[1]);
+    var st_ws = nfa_cls.initialState();
+    for ("1-a-x y") |ch| st_ws = nfa_cls.step(st_ws, ch);
+    try std.testing.expectEqual(@as(u64, 0), st_ws[0] | st_ws[1]);
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("[\\d-a]"));
 }
