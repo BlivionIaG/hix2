@@ -994,7 +994,7 @@ pub const KfdAql = struct {
     kfd_major: u32 = 0,
     kfd_minor: u32 = 0,
     sdma_enabled: bool = false,
-    decode_qos_mode: DecodeQosMode = .auto,
+    decode_qos_mode: DecodeQosMode = .off,
     num_devs: u32 = 0,
     devs: [8]DeviceCtx = undefined,
     queues: std.ArrayList(?QueueCtx) = .empty,
@@ -1012,7 +1012,7 @@ pub const KfdAql = struct {
         self.* = .{
             .allocator = allocator,
             .sdma_enabled = isSdmaEnvEnabled(),
-            .decode_qos_mode = .auto,
+            .decode_qos_mode = .off,
             .arch_filter_gfx = if (arch_filter) |a| hal.parseGfxTarget(a) else null,
         };
         return self;

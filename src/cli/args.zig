@@ -49,7 +49,7 @@ pub const CliConfig = struct {
     tp_world: u32 = 1,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
-    decode_qos_mode: DecodeQosMode = .auto,
+    decode_qos_mode: DecodeQosMode = .off,
     p2p_mode_opt: ?util_mod.env.P2pMode = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
 
@@ -587,10 +587,15 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
         c.sdma_enabled = false;
     } else if (std.mem.eql(u8, sp.flag, "--decode-qos")) {
         const raw_qos = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
-        c.decode_qos_mode = parseDecodeQosMode(raw_qos) orelse {
+        const parsed_qos = parseDecodeQosMode(raw_qos) orelse {
             try out.print("Error: unknown --decode-qos '{s}' (expected auto, on, or off)\n", .{raw_qos});
             return error.InvalidArgs;
         };
+        if (parsed_qos != .off) {
+            try out.print("Error: --decode-qos {s} requires dedicated decode/prefill queues (serve wiring pending; omit or pass --decode-qos off)\n", .{raw_qos});
+            return error.InvalidArgs;
+        }
+        c.decode_qos_mode = parsed_qos;
     } else if (std.mem.eql(u8, sp.flag, "--p2p")) {
         const raw_p2p = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.p2p_mode_opt = util_mod.env.parseP2pMode(raw_p2p) orelse {
@@ -1067,7 +1072,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
-            \\  --decode-qos <auto|on|off>        Multi-ACE realtime decode QoS & auto CU mask (default: auto)
+            \\  --decode-qos <auto|on|off>        Multi-ACE realtime decode QoS & auto CU mask (default: off; serve queue split pending)
             \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
             \\  --wmma <auto|on|off> | --no-wmma  Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback (default: auto)
             \\
@@ -1494,17 +1499,22 @@ test "applyEnv reads only minimal HIX2_* and HF_HUB_OFFLINE, and resolveGpuList 
     try applyArgs(&c_no_sdma, &no_sdma_it, &dw);
     try std.testing.expect(!c_no_sdma.sdma_enabled);
 
-    try std.testing.expectEqual(DecodeQosMode.auto, c_no_sdma.decode_qos_mode);
+    try std.testing.expectEqual(DecodeQosMode.off, c_no_sdma.decode_qos_mode);
+    const qos_auto = [_][]const u8{ "serve", "org/repo", "--decode-qos", "auto" };
+    var qos_auto_it = SliceArgIter{ .items = &qos_auto };
+    dw = std.Io.Writer.fixed(&discard_buf);
+    try std.testing.expectError(error.InvalidArgs, applyArgs(&c_no_sdma, &qos_auto_it, &dw));
     const qos_on = [_][]const u8{ "serve", "org/repo", "--decode-qos", "on" };
     var qos_on_it = SliceArgIter{ .items = &qos_on };
-    try applyArgs(&c_no_sdma, &qos_on_it, &dw);
-    try std.testing.expectEqual(DecodeQosMode.on, c_no_sdma.decode_qos_mode);
+    dw = std.Io.Writer.fixed(&discard_buf);
+    try std.testing.expectError(error.InvalidArgs, applyArgs(&c_no_sdma, &qos_on_it, &dw));
     const qos_off = [_][]const u8{ "serve", "org/repo", "--decode-qos=off" };
     var qos_off_it = SliceArgIter{ .items = &qos_off };
     try applyArgs(&c_no_sdma, &qos_off_it, &dw);
     try std.testing.expectEqual(DecodeQosMode.off, c_no_sdma.decode_qos_mode);
     const qos_bad = [_][]const u8{ "serve", "org/repo", "--decode-qos", "maybe" };
     var qos_bad_it = SliceArgIter{ .items = &qos_bad };
+    dw = std.Io.Writer.fixed(&discard_buf);
     try std.testing.expectError(error.InvalidArgs, applyArgs(&c_no_sdma, &qos_bad_it, &dw));
 }
 
