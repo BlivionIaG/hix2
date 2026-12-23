@@ -533,7 +533,8 @@ pub const JsonMatcher = struct {
     }
 
     pub fn isComplete(self: *const JsonMatcher) bool {
-        return self.state.mode == .complete;
+        return self.state.mode == .complete or
+            (self.state.mode == .in_number and self.state.depth == 0 and numCanTerminate(self.state.num_phase));
     }
 
     fn finishValue(s: *JsonState, schema: *const CompiledSchema) void {
@@ -1802,4 +1803,32 @@ test "regex NFA supports tool-call identifiers, digits, alternation, classes, an
     try std.testing.expect(nfa_dollar.isAccepting(st_dol));
     try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a^b"));
     try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a$b"));
+    // Regression: terminal root integer/number allows EOS immediately after last digit.
+    var int_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"integer\"}");
+    defer int_cs.deinit(std.testing.allocator);
+    var im = JsonMatcher.init(&int_cs);
+    try std.testing.expect(im.advanceBytes("42"));
+    try std.testing.expect(im.isComplete());
+    const int_toks = [_][]const u8{ "0", " ", "<eos>" };
+    var int_words: [1]u32 = @splat(0);
+    _ = try im.fillBitmask(.{ .tokens = &int_toks, .vocab_size = 3, .eos_token_id = 2 }, &int_words);
+    try std.testing.expect((int_words[0] & (@as(u32, 1) << 2)) != 0);
+    var im_neg = JsonMatcher.init(&int_cs);
+    try std.testing.expect(im_neg.advanceBytes("-"));
+    try std.testing.expect(!im_neg.isComplete());
+    _ = try im_neg.fillBitmask(.{ .tokens = &int_toks, .vocab_size = 3, .eos_token_id = 2 }, &int_words);
+    try std.testing.expect((int_words[0] & (@as(u32, 1) << 2)) == 0);
+
+    var num_cs = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"number\"}");
+    defer num_cs.deinit(std.testing.allocator);
+    inline for (.{
+        .{ "3.14", true },
+        .{ "3.", false },
+        .{ "1e+", false },
+        .{ "1e+2", true },
+    }) |tc| {
+        var nm = JsonMatcher.init(&num_cs);
+        try std.testing.expect(nm.advanceBytes(tc[0]));
+        try std.testing.expectEqual(tc[1], nm.isComplete());
+    }
 }
