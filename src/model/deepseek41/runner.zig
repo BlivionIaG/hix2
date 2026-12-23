@@ -2798,11 +2798,8 @@ pub const Runner = struct {
                     (rk.w4a4_aq_va != 0 and rk.w4a4_wq_va != 0) and
                     (rk.k.w4a4_pack_act != null and rk.k.w4a4_pack_w_i8 != null and rk.k.w4a4_gemm_64x128 != null);
                 if (is_plain8_bm64) {
-                    const plain8_k = if ((k_cols & 63) == 0 and rk.k.v6_pf_dot4_64x128x64_plain8 != null)
-                        rk.k.v6_pf_dot4_64x128x64_plain8.?
-                    else
-                        rk.k.v6_gemm_a8_bm64_bn128_plain8.?;
-                    try self.sub(rk, plain8_k, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
+                    // Use proven bm64_bn128_plain8 (64x128x64_plain8 regressed wo 2.06x and qkv +29% on gfx1030).
+                    try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;

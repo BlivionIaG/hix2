@@ -1810,6 +1810,84 @@ pub fn runP2pSelfTest(
             bc.label, w, bc.iters, min_us, p50_us, p99_us, eff_gbps,
         });
     }
+
+    // 4. Real DeepSeek-V4.1 prefill chunk shootout (m=2048 x H=5120 = 20.97 MiB FP16):
+    // mode=2 (FP32 exact) vs mode=3 (FP16-wire) vs mode=1 (INT8 g32) vs mode=0 (coded_u4).
+    if (!grp.host_mailbox and grp.ar_hier_f16[0] != null and w >= 4 and (w & 1) == 0) {
+        const big_n: usize = 2048 * 5120;
+        const big_bytes: usize = big_n * 2;
+        var big_in_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+        var big_out_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+        var big_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var big_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (0..w) |r| {
+            big_in_bufs[r] = try device.allocMem(@intCast(r), big_bytes, mem_kind);
+            big_out_bufs[r] = try device.allocMem(@intCast(r), big_bytes, mem_kind);
+            big_in_vas[r] = big_in_bufs[r].va;
+            big_out_vas[r] = big_out_bufs[r].va;
+        }
+        defer for (0..w) |r| {
+            device.freeMem(big_in_bufs[r]);
+            device.freeMem(big_out_bufs[r]);
+        };
+        const big_h_in = try allocator.alloc(u8, big_bytes);
+        defer allocator.free(big_h_in);
+        const big_h_out0 = try allocator.alloc(u8, big_bytes);
+        defer allocator.free(big_h_out0);
+        const big_h_outr = try allocator.alloc(u8, big_bytes);
+        defer allocator.free(big_h_outr);
+        const b16 = std.mem.bytesAsSlice(u16, big_h_in);
+        for (0..w) |r| {
+            for (0..big_n) |i| b16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+            try device.copyH2D(big_in_bufs[r], 0, big_h_in);
+        }
+
+        var big_grp = try TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, big_bytes + 4096, .{
+            .hier_prefill_mode = .raw,
+            .log_config = false,
+        });
+        defer big_grp.deinit();
+
+        const mode_labels = [_]struct { label: []const u8, mode: u32 }{
+            .{ .label = "hier_mode2_fp32", .mode = 2 },
+            .{ .label = "hier_mode3_f16wire", .mode = 3 },
+            .{ .label = "hier_mode1_i8g32", .mode = 1 },
+            .{ .label = "hier_mode0_coded_u4", .mode = 0 },
+        };
+        const big_iters: usize = 25;
+        for (mode_labels) |ml| {
+            for (0..3) |_| {
+                try big_grp.allReduceHierModeExperimentalF16(big_in_vas[0..w], big_out_vas[0..w], big_n, ml.mode);
+            }
+            for (0..big_iters) |it| {
+                const t0 = nowNs();
+                try big_grp.allReduceHierModeExperimentalF16(big_in_vas[0..w], big_out_vas[0..w], big_n, ml.mode);
+                lats[it] = @intCast(nowNs() - t0);
+            }
+            try device.copyD2H(big_h_out0, big_out_bufs[0], 0);
+            const got0 = std.mem.bytesAsSlice(u16, big_h_out0);
+            var max_abs: f64 = 0.0;
+            for (0..big_n) |i| {
+                var ref_sum: f64 = 0.0;
+                for (0..w) |r| ref_sum += @as(f64, @floatCast(@as(f16, @floatCast(detPatternF64(r, i)))));
+                max_abs = @max(max_abs, @abs(@as(f64, @floatCast(@as(f16, @bitCast(got0[i])))) - ref_sum));
+            }
+            var diff_bytes: usize = 0;
+            for (1..w) |r| {
+                try device.copyD2H(big_h_outr, big_out_bufs[r], 0);
+                for (big_h_out0, big_h_outr) |a, b| {
+                    if (a != b) diff_bytes += 1;
+                }
+            }
+            std.mem.sort(i64, lats[0..big_iters], {}, std.sort.asc(i64));
+            const min_ms = @as(f64, @floatFromInt(lats[0])) / 1.0e6;
+            const p50_ms = @as(f64, @floatFromInt(lats[big_iters / 2])) / 1.0e6;
+            const p99_ms = @as(f64, @floatFromInt(lats[(big_iters * 99) / 100])) / 1.0e6;
+            try out.print("[P2P_20MB] {s} (W={d}, n={d}, {d} iters): min={d:.3} ms p50={d:.3} ms p99={d:.3} ms max_abs={e:.3} rank_diff_bytes={d} aborts=0\n", .{
+                ml.label, w, big_n, big_iters, min_ms, p50_ms, p99_ms, max_abs, diff_bytes,
+            });
+        }
+    }
     try out.flush();
 }
 
