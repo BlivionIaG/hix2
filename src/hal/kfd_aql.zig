@@ -607,24 +607,34 @@ fn createComputeQueueWithPriorityFallback(
     return error.IoctlFailed;
 }
 
-pub fn parseBoolEnvSlice(s: []const u8) bool {
-    const t = std.mem.trim(u8, s, " \t\r\n");
-    if (t.len == 0) return false;
-    return std.mem.eql(u8, t, "1") or
-        std.ascii.eqlIgnoreCase(t, "true") or
-        std.ascii.eqlIgnoreCase(t, "on") or
-        std.ascii.eqlIgnoreCase(t, "yes");
+pub const DecodeQosMode = enum {
+    auto,
+    on,
+    off,
+};
+
+pub fn parseDecodeQosMode(raw: []const u8) ?DecodeQosMode {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "auto")) return .auto;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true")) return .on;
+    if (std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "false")) return .off;
+    return null;
 }
 
-fn isDecodeQosEnvEnabled() bool {
-    const raw = std.c.getenv("HIX2_DECODE_QOS") orelse return false;
-    return parseBoolEnvSlice(std.mem.sliceTo(raw, 0));
-}
-
-fn getPrefillCuMaskEnv() ?[]const u8 {
-    const raw = std.c.getenv("HIX2_PREFILL_CU_MASK") orelse return null;
-    const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-    return if (s.len > 0) s else null;
+/// Derives the automatic prefill CU mask from live KFD topology `cu_count` and
+/// `--decode-qos <auto|on|off>` (zero hardcoded CU counts, zero user hex masks):
+///   - `off`: null (full CUs, standard priority)
+///   - `auto`: reserves 25% of CUs for `.realtime` decode when `cu_count >= 16` (caps prefill at 75%);
+///             leaves smaller GPUs (<16 CUs) unmasked so compute isn't starved
+///   - `on`: caps prefill at `max(1, cu_count * 75 / 100)` whenever `cu_count >= 2`
+pub fn autoPrefillCuMask(cu_count: u32, mode: DecodeQosMode) ?CuMask {
+    if (cu_count == 0 or cu_count > KFD_MAX_CU_MASK_BITS) return null;
+    const enabled: u32 = switch (mode) {
+        .off => return null,
+        .auto => if (cu_count >= 16) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
+        .on => if (cu_count >= 2) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
+    };
+    return CuMask.fromCount(enabled, cu_count) catch null;
 }
 
 pub const DuplexTransfer = struct {
@@ -970,8 +980,7 @@ pub const KfdAql = struct {
     kfd_major: u32 = 0,
     kfd_minor: u32 = 0,
     sdma_enabled: bool = false,
-    decode_qos_enabled: bool = false,
-    prefill_cu_mask_spec: ?[]const u8 = null,
+    decode_qos_mode: DecodeQosMode = .auto,
     num_devs: u32 = 0,
     devs: [8]DeviceCtx = undefined,
     queues: std.ArrayList(?QueueCtx) = .empty,
@@ -989,8 +998,7 @@ pub const KfdAql = struct {
         self.* = .{
             .allocator = allocator,
             .sdma_enabled = isSdmaEnvEnabled(),
-            .decode_qos_enabled = isDecodeQosEnvEnabled(),
-            .prefill_cu_mask_spec = getPrefillCuMaskEnv(),
+            .decode_qos_mode = .auto,
             .arch_filter_gfx = if (arch_filter) |a| hal.parseGfxTarget(a) else null,
         };
         return self;
@@ -1000,17 +1008,8 @@ pub const KfdAql = struct {
         self.sdma_enabled = enable;
     }
 
-    pub fn setDecodeQosEnabled(self: *KfdAql, enable: bool) void {
-        self.decode_qos_enabled = enable;
-    }
-
-    pub fn setPrefillCuMaskSpec(self: *KfdAql, spec: ?[]const u8) void {
-        if (spec) |s| {
-            const t = std.mem.trim(u8, s, " \t\r\n");
-            self.prefill_cu_mask_spec = if (t.len > 0) t else null;
-        } else {
-            self.prefill_cu_mask_spec = null;
-        }
+    pub fn setDecodeQosMode(self: *KfdAql, mode: DecodeQosMode) void {
+        self.decode_qos_mode = mode;
     }
 
     /// Creates an isolated `.realtime` (`priority=15`, fallback `11 -> 7`) compute queue
@@ -1022,7 +1021,7 @@ pub const KfdAql = struct {
     }
 
     /// Creates a prefill compute queue (`priority=3`) with an explicit CU mask spec
-    /// (or `HIX2_PREFILL_CU_MASK` when `cu_mask_spec == null`).
+    /// or the topology-derived `autoPrefillCuMask()` when `cu_mask_spec == null`.
     pub fn createPrefillQueue(self: *KfdAql, dev: u32, cu_mask_spec: ?[]const u8) hal.Error!hal.QueueHandle {
         self.mu.lock();
         defer self.mu.unlock();
@@ -1869,7 +1868,13 @@ pub const KfdAql = struct {
     }
 
     fn createQueueInternal(self: *KfdAql, dev: u32, priority: hal.QueuePriority) hal.Error!hal.QueueHandle {
-        return self.createQueueInternalEx(dev, priority, priority == .high and self.decode_qos_enabled, null, priority == .normal);
+        return self.createQueueInternalEx(
+            dev,
+            priority,
+            priority == .high and self.decode_qos_mode != .off,
+            null,
+            priority == .normal,
+        );
     }
 
     fn createQueueInternalEx(
@@ -1878,20 +1883,22 @@ pub const KfdAql = struct {
         priority: hal.QueuePriority,
         is_realtime: bool,
         explicit_cu_mask_spec: ?[]const u8,
-        apply_env_prefill_mask: bool,
+        apply_auto_prefill_mask: bool,
     ) hal.Error!hal.QueueHandle {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const d = self.devs[dev];
         const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
 
-        // Validate CU mask spec before allocating ring/CWSR/kernarg buffers.
-        const mask_spec: ?[]const u8 = explicit_cu_mask_spec orelse
-            if (apply_env_prefill_mask and priority == .normal) self.prefill_cu_mask_spec else null;
-        const pre_mask: ?CuMask = if (mask_spec) |ms| blk: {
+        // Derive/validate CU mask before allocating ring/CWSR/kernarg buffers.
+        const explicit_mask = (explicit_cu_mask_spec != null);
+        const pre_mask: ?CuMask = if (explicit_cu_mask_spec) |ms| blk: {
             break :blk parseCuMaskSpec(ms, cu_count) catch {
                 return error.IoctlFailed;
             };
-        } else null;
+        } else if (apply_auto_prefill_mask and priority == .normal)
+            autoPrefillCuMask(cu_count, self.decode_qos_mode)
+        else
+            null;
 
         const ring_buf = try self.allocMemInternal(dev, RING_BYTES, .host_pinned);
         errdefer self.freeMemInternal(ring_buf);
@@ -1968,11 +1975,18 @@ pub const KfdAql = struct {
         var has_cu_mask = false;
         var cu_mask_cus: u32 = 0;
         if (pre_mask) |cm| {
-            setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, cq.queue_id, cm.slice(), cu_count) catch {
-                return error.IoctlFailed;
-            };
-            has_cu_mask = true;
-            cu_mask_cus = cm.popCount();
+            if (setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, cq.queue_id, cm.slice(), cu_count)) {
+                has_cu_mask = true;
+                cu_mask_cus = cm.popCount();
+            } else |err| {
+                // In default `auto` mode, gracefully skip if the kernel/sandbox refuses SET_CU_MASK;
+                // fail closed when explicitly requested via `--decode-qos on` or `createPrefillQueue`.
+                if (explicit_mask or self.decode_qos_mode == .on or
+                    (err != error.Unsupported and err != error.PermissionDenied and err != error.InvalidArgument))
+                {
+                    return error.IoctlFailed;
+                }
+            }
         }
 
         const db_page_off = cq.doorbell_offset & ~@as(u64, 0x1fff);
@@ -3908,16 +3922,23 @@ test "CuMask validation, encoding and HIX2_PREFILL_CU_MASK parsing across gfx101
     try std.testing.expectError(error.EmptyCuMask, validateRawCuMask(&.{ 0, 0, 0 }, 72));
     try std.testing.expectError(error.CuMaskOutOfRange, validateRawCuMask(&.{ 0, 0, 0x100 }, 72));
 
-    // HIX2_DECODE_QOS boolean parser
-    try std.testing.expect(!parseBoolEnvSlice(""));
-    try std.testing.expect(!parseBoolEnvSlice("0"));
-    try std.testing.expect(!parseBoolEnvSlice("false"));
-    try std.testing.expect(!parseBoolEnvSlice("off"));
-    try std.testing.expect(parseBoolEnvSlice("1"));
-    try std.testing.expect(parseBoolEnvSlice(" 1 "));
-    try std.testing.expect(parseBoolEnvSlice("true"));
-    try std.testing.expect(parseBoolEnvSlice("ON"));
-    try std.testing.expect(parseBoolEnvSlice("yes"));
+    // DecodeQosMode parser & automatic topology-derived prefill CU mask (zero env vars).
+    try std.testing.expectEqual(DecodeQosMode.auto, parseDecodeQosMode("auto").?);
+    try std.testing.expectEqual(DecodeQosMode.on, parseDecodeQosMode("on").?);
+    try std.testing.expectEqual(DecodeQosMode.on, parseDecodeQosMode("1").?);
+    try std.testing.expectEqual(DecodeQosMode.off, parseDecodeQosMode("off").?);
+    try std.testing.expectEqual(DecodeQosMode.off, parseDecodeQosMode("0").?);
+    try std.testing.expect(parseDecodeQosMode("invalid") == null);
+
+    try std.testing.expect(autoPrefillCuMask(72, .off) == null);
+    try std.testing.expect(autoPrefillCuMask(12, .auto) == null); // small GPU stays unmasked in auto
+    try std.testing.expectEqual(@as(u32, 9), autoPrefillCuMask(12, .on).?.popCount());
+    try std.testing.expectEqual(@as(u32, 27), autoPrefillCuMask(36, .auto).?.popCount()); // gfx1011
+    try std.testing.expectEqual(@as(u32, 30), autoPrefillCuMask(40, .auto).?.popCount()); // gfx1011
+    try std.testing.expectEqual(@as(u32, 54), autoPrefillCuMask(72, .auto).?.popCount()); // gfx1030 V620
+    try std.testing.expectEqual(@as(u32, 60), autoPrefillCuMask(80, .auto).?.popCount()); // gfx1030 RX6900XT
+    try std.testing.expectEqual(@as(u32, 52), autoPrefillCuMask(70, .auto).?.popCount()); // gfx1100 W7800
+    try std.testing.expectEqual(@as(u32, 72), autoPrefillCuMask(96, .auto).?.popCount()); // gfx1100 7900XTX
 }
 
 test "setCuMaskWithIoctl and realtime priority fallback ladder encode Linux KFD UAPI cleanly" {

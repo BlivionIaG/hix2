@@ -493,6 +493,11 @@ pub fn main(init: std.process.Init) !void {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
             kd.setSdmaEnabled(cli.sdma_enabled);
+            kd.setDecodeQosMode(switch (cli.decode_qos_mode) {
+                .auto => .auto,
+                .on => .on,
+                .off => .off,
+            });
             break :blk_kfd kd.halHandle();
         },
         .hip_thin => blk_hip: {
