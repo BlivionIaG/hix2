@@ -933,11 +933,13 @@ pub const RankState = struct {
     mk_opt: ?mtp_mod.MtpKernels = null,
     engram_dequant_k: ?hal.KernelDesc = null,
     engram_gate_k: ?hal.KernelDesc = null,
+    engram_copy_k: ?hal.KernelDesc = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     engram_arena: ?VramArena = null,
     engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
     engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
     engram_emb_va: u64 = 0,
+    engram_emb_size: usize = 0,
     engram_kv_va: u64 = 0,
     engram_kv_shard_va: u64 = 0,
     arch_spec_v: arch_spec.ArchSpec = arch_spec.specFor(.gfx1030),
@@ -1343,6 +1345,7 @@ pub const Runner = struct {
             var rk_remap_i32_k: ?hal.KernelDesc = null;
             var rk_engram_dequant_k: ?hal.KernelDesc = null;
             var rk_engram_gate_k: ?hal.KernelDesc = null;
+            var rk_engram_copy_k: ?hal.KernelDesc = null;
             var rk_dspark_concat_taps_k: ?hal.KernelDesc = null;
             const need_dspark_taps = (w_r.mtp != null);
             if ((is_metal and w_r.mc.quant_format.isMxfp()) or w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
@@ -1355,6 +1358,10 @@ pub const Runner = struct {
                     if (w_r.engram != null) {
                         rk_engram_dequant_k = try device.getKernel(em_mod, "hix2_ds41_engram_dequant_f8_to_f16");
                         rk_engram_gate_k = try device.getKernel(em_mod, "hix2_ds41_engram_gate_add");
+                        if (!is_metal) {
+                            const common_mod = device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "common_ops.hsaco") catch null;
+                            if (common_mod) |cm| rk_engram_copy_k = device.getKernel(cm, "hix2_copy_bytes_u32") catch null;
+                        }
                     }
                     if (need_dspark_taps) {
                         rk_dspark_concat_taps_k = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps");
@@ -1499,6 +1506,7 @@ pub const Runner = struct {
             var engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
             var engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
             var engram_emb_va: u64 = 0;
+            var engram_emb_size: usize = 0;
             var engram_kv_va: u64 = 0;
             var engram_kv_shard_va: u64 = 0;
             if (w_r.engram) |*er| {
@@ -1524,7 +1532,9 @@ pub const Runner = struct {
                         engram_raw_sc_s[bi][es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
                     }
                 }
-                engram_emb_va = (try arena.alloc(m * max_wkv_k * 2, 256)).va;
+                const emb_sl = try arena.alloc(m * max_wkv_k * 2, 256);
+                engram_emb_va = emb_sl.va;
+                engram_emb_size = emb_sl.size;
                 engram_kv_va = (try arena.alloc(m * (hc + 1) * h * 2, 256)).va;
                 if (w_ranks.len > 1) {
                     engram_kv_shard_va = (try arena.alloc(m * (((hc + 1) * h) / w_ranks.len + 32) * 2, 256)).va;
@@ -1557,11 +1567,13 @@ pub const Runner = struct {
                 .mk_opt = rk_mk_opt,
                 .engram_dequant_k = rk_engram_dequant_k,
                 .engram_gate_k = rk_engram_gate_k,
+                .engram_copy_k = rk_engram_copy_k,
                 .dspark_concat_taps_k = rk_dspark_concat_taps_k,
                 .engram_arena = engram_arena,
                 .engram_raw_q_s = engram_raw_q_s,
                 .engram_raw_sc_s = engram_raw_sc_s,
                 .engram_emb_va = engram_emb_va,
+                .engram_emb_size = engram_emb_size,
                 .engram_kv_va = engram_kv_va,
                 .engram_kv_shard_va = engram_kv_shard_va,
                 .arch_spec_v = rk_spec,
@@ -1676,7 +1688,9 @@ pub const Runner = struct {
         errdefer if (engram_row_ids_host.len > 0) allocator.free(engram_row_ids_host);
 
         const cli_prof_mode = prof_mod.parseProfModeEnv();
-        const prof_phases = (cli_prof_mode == .phase or cli_prof_mode == .full) or
+        // Keep AQL graph capture enabled under enforce_zero_eager_decode so `--profile phase`
+        // profiles prefill chunks (`prof_prefill`) without triggering EagerDecodeForbidden on decode.
+        const prof_phases = (!rcfg.enforce_zero_eager_decode and (cli_prof_mode == .phase or cli_prof_mode == .full)) or
             if (std.c.getenv("HIX2_DSV41_PHASE_PROF")) |raw|
                 !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
             else
@@ -2135,6 +2149,90 @@ pub const Runner = struct {
 
     fn sub(self: *const Runner, rk: *const RankState, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
         try self.device.submitKernelEx(rk.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    }
+
+    fn engramSdot4StagingScOff(
+        m_tokens: u32,
+        n_cols: u32,
+        embed_head_dim: u32,
+        wkv_k_cols: u32,
+        raw_q_size: usize,
+        raw_sc_size: usize,
+        emb_size: usize,
+    ) ?usize {
+        if (m_tokens <= 8 or (embed_head_dim & 31) != 0) return null;
+        if (@as(usize, n_cols) * embed_head_dim != wkv_k_cols) return null;
+        const q_bytes: usize = @as(usize, m_tokens) * n_cols * embed_head_dim;
+        const sc_bytes: usize = @as(usize, m_tokens) * n_cols * (embed_head_dim >> 5);
+        if (q_bytes == 0 or sc_bytes == 0 or (q_bytes & 3) != 0 or (sc_bytes & 3) != 0) return null;
+        if (q_bytes > raw_q_size or sc_bytes > raw_sc_size) return null;
+        const sc_off = std.mem.alignForward(usize, q_bytes, 256);
+        if (sc_off + sc_bytes > emb_size) return null;
+        return sc_off;
+    }
+
+    fn launchEngramWkv(
+        self: *const Runner,
+        rk: *const RankState,
+        el: weights_mod.EngramLayerWeights,
+        m_tokens: u32,
+        engram_buf_idx: u1,
+    ) !void {
+        const er = &rk.w.engram.?;
+        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
+        const raw_q_sl = rk.engram_raw_q_s[engram_buf_idx][el.slot];
+        const raw_sc_sl = rk.engram_raw_sc_s[engram_buf_idx][el.slot];
+        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+        // Stage raw E4M3 + UE8M0 once from host_pinned into VRAM (reusing engram_emb_va) before sdot4
+        // so the 64x128 GEMM never re-reads host_pinned over PCIe N_tiles times.
+        if (!self.is_metal and !el.wkv.is_mxfp4 and el.wkv.group_size == 32 and (el.wkv.k_cols & 31) == 0) {
+            if (rk.engram_copy_k) |copy_k| {
+                if (engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, el.wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size)) |sc_off| {
+                    if (rk.mk_opt) |*mk| {
+                        if (mk.mxfp8_w8a8_sdot4_64x128 != null) {
+                            const q_u32: u32 = @intCast((@as(usize, m_tokens) * n_cols * el.embed_head_dim) >> 2);
+                            const sc_u32: u32 = @intCast((@as(usize, m_tokens) * n_cols * (el.embed_head_dim >> 5)) >> 2);
+                            const q_grid: u32 = @min((q_u32 + 1023) / 1024, 1024);
+                            const sc_grid: u32 = @min((sc_u32 + 1023) / 1024, 1024);
+                            try self.sub(rk, copy_k, .{ q_grid, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2CopyBytesU32Args{
+                                .src_va = raw_q_sl.va,
+                                .dst_va = rk.engram_emb_va,
+                                .count_u32 = q_u32,
+                                .pad = 0,
+                            });
+                            try self.sub(rk, copy_k, .{ sc_grid, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2CopyBytesU32Args{
+                                .src_va = raw_sc_sl.va,
+                                .dst_va = rk.engram_emb_va + sc_off,
+                                .count_u32 = sc_u32,
+                                .pad = 0,
+                            });
+                            if (try mtp_mod.launchMxfp8W8a8Sdot4Matmul(
+                                self.device,
+                                rk.q,
+                                mk,
+                                el.wkv,
+                                rk.engram_emb_va,
+                                rk.engram_emb_va + sc_off,
+                                m_tokens,
+                                el.embed_head_dim,
+                                dst_kv_va,
+                            )) return;
+                        }
+                    }
+                }
+            }
+        }
+        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
+            .raw_q_va = raw_q_sl.va,
+            .raw_sc_va = raw_sc_sl.va,
+            .out_f16_va = rk.engram_emb_va,
+            .token_mask_va = 0,
+            .m_tokens = m_tokens,
+            .n_hash_cols = n_cols,
+            .head_dim = el.embed_head_dim,
+            .pad0 = 0,
+        });
+        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
     }
 
     fn submitMhcGatesP1(
@@ -3718,20 +3816,7 @@ pub const Runner = struct {
                     }
                     for (self.ranks) |*rk| {
                         const el = rk.w.layers[cand_li].engram.?;
-                        const er = &rk.w.engram.?;
-                        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
-                        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                            .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                            .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                            .out_f16_va = rk.engram_emb_va,
-                            .token_mask_va = 0,
-                            .m_tokens = m_tokens,
-                            .n_hash_cols = n_cols,
-                            .head_dim = el.embed_head_dim,
-                            .pad0 = 0,
-                        });
-                        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
-                        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
                     }
                     engram_wkv_prelaunched_li = cand_li;
                 }
@@ -3763,20 +3848,7 @@ pub const Runner = struct {
                                 try ea_st.waitSlot(el.slot);
                             }
                         }
-                        const er = &rk.w.engram.?;
-                        const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
-                        try self.sub(rk, rk.engram_dequant_k.?, .{ m_tokens * n_cols, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EngramDequantArgs{
-                            .raw_q_va = rk.engram_raw_q_s[engram_buf_idx][el.slot].va,
-                            .raw_sc_va = rk.engram_raw_sc_s[engram_buf_idx][el.slot].va,
-                            .out_f16_va = rk.engram_emb_va,
-                            .token_mask_va = 0,
-                            .m_tokens = m_tokens,
-                            .n_hash_cols = n_cols,
-                            .head_dim = el.embed_head_dim,
-                            .pad0 = 0,
-                        });
-                        const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
-                        try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
+                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
                     }
                 }
                 if (el0.wkv_sharded and self.ranks.len > 1) {
@@ -7762,6 +7834,25 @@ test "deepseek41 deriveMhcNormSubChunk keeps res_va within LLC budget on gfx1030
     try std.testing.expectEqual(@as(u32, 1), deriveMhcNormSubChunk(v620, 1, 4, 5120, true));
     // FP16 residual halves footprint so m=2048 fits in one pass.
     try std.testing.expectEqual(@as(u32, 2048), deriveMhcNormSubChunk(v620, 2048, 4, 5120, false));
+}
+
+test "deepseek41 engramSdot4StagingScOff fits aligned E4M3 + UE8M0 inside engram_emb_va" {
+    const m: u32 = 2048;
+    const n_cols: u32 = 6;
+    const hd: u32 = 1024;
+    const k: u32 = n_cols * hd;
+    const q_bytes: usize = @as(usize, m) * k;
+    const sc_bytes: usize = @as(usize, m) * (k / 32);
+    const emb_bytes: usize = q_bytes * 2;
+    const sc_off = Runner.engramSdot4StagingScOff(m, n_cols, hd, k, q_bytes, sc_bytes, emb_bytes).?;
+    try std.testing.expectEqual(q_bytes, sc_off);
+    try std.testing.expect((sc_off & 255) == 0);
+    try std.testing.expect(sc_off + sc_bytes <= emb_bytes);
+    // Rejects small decode batches, unaligned bytes, mismatched k_cols, and undersized arenas.
+    try std.testing.expect(Runner.engramSdot4StagingScOff(8, n_cols, hd, k, q_bytes, sc_bytes, emb_bytes) == null);
+    try std.testing.expect(Runner.engramSdot4StagingScOff(9, 1, 32, 32, 288, 9, 576) == null);
+    try std.testing.expect(Runner.engramSdot4StagingScOff(m, n_cols, hd, k - 32, q_bytes, sc_bytes, emb_bytes) == null);
+    try std.testing.expect(Runner.engramSdot4StagingScOff(m, n_cols, hd, k, q_bytes, sc_bytes, sc_off + sc_bytes - 1) == null);
 }
 
 pub fn harvestGpuPhaseSignals(
