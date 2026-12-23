@@ -4307,7 +4307,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
     const int tiles_per_blk = has_bs ? static_cast<int>(desc->blk_k / HIX2_HI2V6_TILE_W) : 0;
     const uint32_t n_bk_u = has_bs ? hix2_readfirst_u32(n_kt_u / static_cast<uint32_t>(tiles_per_blk)) : 0u;
-    const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
+    const uint32_t k_cols = IS_GROUPED ? hix2_readfirst_u32(desc->k_cols) : desc->k_cols;
     auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
         if constexpr (IS_GROUPED) {
             return hix2_readfirst_u32((((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu);
@@ -4316,6 +4316,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
         }
     };
     G_CPTR(int8_t) x_i8_root = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
+    G_CPTR(int8_t) x_i8_base = IS_GROUPED ? x_i8_root : (x_i8_root + static_cast<uint64_t>(hix2_readfirst_u32(m_base)) * k_cols);
+    auto load_x_u4 = [&](uint32_t m, uint32_t x0_off) __attribute__((always_inline)) -> uint4 {
+        if constexpr (IS_GROUPED) {
+            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
+            return *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
+        } else {
+            return *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + (static_cast<uint64_t>(m) * k_cols + x0_off));
+        }
+    };
 
     V6MultiDotAcc acc = {
         make_float4(0.0f, 0.0f, 0.0f, 0.0f),
@@ -4414,8 +4423,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                 uint32_t p00, p01, p02, p03, p10, p11, p12, p13;
                 load_grouped_half(0u, p00, p01, p02, p03, p10, p11, p12, p13);
                 auto do_tok_lo2 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
-                    G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
-                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
+                    const uint4 xv = load_x_u4(m, x0_off);
                     int32_t d0 = hix2_v6_sdot4(p00, xv.x, 0);
                     d0 = hix2_v6_sdot4(p01, xv.y, d0);
                     d0 = hix2_v6_sdot4(p02, xv.z, d0);
@@ -4436,8 +4444,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                 uint32_t p20, p21, p22, p23, p30, p31, p32, p33;
                 load_grouped_half(8u, p20, p21, p22, p23, p30, p31, p32, p33);
                 auto do_tok_hi2 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
-                    G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
-                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
+                    const uint4 xv = load_x_u4(m, x0_off);
                     int32_t d2 = hix2_v6_sdot4(p20, xv.x, 0);
                     d2 = hix2_v6_sdot4(p21, xv.y, d2);
                     d2 = hix2_v6_sdot4(p22, xv.z, d2);
@@ -4538,8 +4545,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
             }
         }
         auto do_tok_all4 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
-            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
-            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
+            const uint4 xv = load_x_u4(m, x0_off);
             int32_t d0 = hix2_v6_sdot4(q00, xv.x, 0);
             d0 = hix2_v6_sdot4(q01, xv.y, d0);
             d0 = hix2_v6_sdot4(q02, xv.z, d0);
@@ -4605,7 +4611,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     const bool single_blk = has_bs && (desc->blk_k == desc->k_cols);
     const int tiles_per_blk = has_bs ? static_cast<int>(desc->blk_k / HIX2_HI2V6_TILE_W) : 0;
     const int n_blk_k = has_bs ? (n_kt / tiles_per_blk) : 0;
-    const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
+    const uint32_t k_cols = IS_GROUPED ? hix2_readfirst_u32(desc->k_cols) : desc->k_cols;
     auto get_xrow = [&](uint32_t m) __attribute__((always_inline)) -> uint32_t {
         if constexpr (IS_GROUPED) {
             return hix2_readfirst_u32((((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu);
@@ -4614,6 +4620,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
         }
     };
     G_CPTR(int8_t) x_i8_root = reinterpret_cast<G_CPTR(int8_t)>(x_i8_va);
+    G_CPTR(int8_t) x_i8_base = IS_GROUPED ? x_i8_root : (x_i8_root + static_cast<uint64_t>(hix2_readfirst_u32(m_base)) * k_cols);
+    auto load_x_u4 = [&](uint32_t m, uint32_t x0_off) __attribute__((always_inline)) -> uint4 {
+        if constexpr (IS_GROUPED) {
+            G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(get_xrow(m)) * k_cols;
+            return *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
+        } else {
+            return *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + (static_cast<uint64_t>(m) * k_cols + x0_off));
+        }
+    };
 
     V6MultiDotAcc acc = {
         make_float4(0.0f, 0.0f, 0.0f, 0.0f),
@@ -4637,9 +4652,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
                     bs_val = hix2_h_bits2f(blk_scale[(static_cast<size_t>(rt) * 16 + q * 4 + r_sub) * n_blk_k + b]);
                 }
                 const uint32_t x0_off = static_cast<uint32_t>(kt) * 16u;
-                auto do_tok = [&](uint32_t xrow, float4& acc_m) __attribute__((always_inline)) {
-                    G_CPTR(int8_t) x_row = x_i8_root + static_cast<uint64_t>(xrow) * k_cols;
-                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_row + x0_off);
+                auto do_tok = [&](uint32_t m_idx, float4& acc_m) __attribute__((always_inline)) {
+                    const uint4 xv = load_x_u4(m_idx, x0_off);
                     int32_t d = hix2_v6_sdot4(q0, xv.x, 0);
                     d = hix2_v6_sdot4(q1, xv.y, d);
                     d = hix2_v6_sdot4(q2, xv.z, d);
@@ -4650,16 +4664,16 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
                     acc_m.z += (r_sub == 2) ? f : 0.0f;
                     acc_m.w += (r_sub == 3) ? f : 0.0f;
                 };
-                do_tok(get_xrow(0u), acc.a0);
-                if (m_cnt > 1u) do_tok(get_xrow(1u), acc.a1);
-                if (m_cnt > 2u) do_tok(get_xrow(2u), acc.a2);
-                if (m_cnt > 3u) do_tok(get_xrow(3u), acc.a3);
+                do_tok(0u, acc.a0);
+                if (m_cnt > 1u) do_tok(1u, acc.a1);
+                if (m_cnt > 2u) do_tok(2u, acc.a2);
+                if (m_cnt > 3u) do_tok(3u, acc.a3);
                 if constexpr (MAX_M > 4) {
-                    if (m_cnt > 4u) do_tok(get_xrow(4u), acc.a4);
-                    if (m_cnt > 5u) do_tok(get_xrow(5u), acc.a5);
+                    if (m_cnt > 4u) do_tok(4u, acc.a4);
+                    if (m_cnt > 5u) do_tok(5u, acc.a5);
                     if constexpr (MAX_M > 6) {
-                        if (m_cnt > 6u) do_tok(get_xrow(6u), acc.a6);
-                        if (m_cnt > 7u) do_tok(get_xrow(7u), acc.a7);
+                        if (m_cnt > 6u) do_tok(6u, acc.a6);
+                        if (m_cnt > 7u) do_tok(7u, acc.a7);
                     }
                 }
             },
