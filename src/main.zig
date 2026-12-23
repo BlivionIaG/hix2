@@ -1332,6 +1332,10 @@ test {
     _ = deepseek_engram_mtp_test;
     _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");
+    _ = @import("spec/verify_core.zig");
+    _ = @import("spec/rollback_core.zig");
+    _ = @import("spec/depth_controller.zig");
+    _ = @import("spec/patch_table.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

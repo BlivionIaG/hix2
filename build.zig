@@ -429,6 +429,30 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_solospec_carry_tp_merge_f32", .max_vgprs = "48", .require_insns = &.{ if (is_rdna3) "buffer_gl0_inv" else "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kir_spec_ops.hip", "kir_spec_ops", isa_audit_step, &.{
+        .{
+            .name = "hix2_kir_spec_verify_greedy",
+            .max_vgprs = "64",
+            .max_sgprs = "96",
+            .require_insns = &.{"v_permlanex16_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_spec_verify_stochastic",
+            .max_vgprs = "96",
+            .max_sgprs = "96",
+            .require_insns = &.{"v_permlanex16_b32"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_kir_spec_rollback_copy",
+            .max_vgprs = "48",
+            .max_sgprs = "96",
+            .require_insns = &.{"global_load_.*slc"},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/hi2_gemv.hip", "hi2_gemv", isa_audit_step, &.{
         .{
             .name = "hix2_hi2_gemv_f16",
@@ -2136,6 +2160,7 @@ fn buildMetalModule(
         "abi/hix2_abi.h",
         "abi/common/hix2_common_abi.h",
         "abi/common/hix2_quant_abi.h",
+        "abi/common/hix2_spec_abi.h",
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
         "kernels/metal/common/hix2_metal_common.h",
@@ -2168,6 +2193,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/vision_media.metal", .stem = "vision_media" },
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
+        .{ .src = "kernels/metal/common/kir_spec_metal.metal", .stem = "kir_spec_ops" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
@@ -2721,6 +2747,41 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const spec_verify_core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/verify_core.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    const spec_rollback_core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/rollback_core.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+            },
+        }),
+    });
+    const spec_depth_controller_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/depth_controller.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const spotlight_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/spotlight_test.zig"),
@@ -2787,6 +2848,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
     test_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
     test_step.dependOn(&b.addRunArtifact(spec_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_verify_core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_rollback_core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(spec_depth_controller_tests).step);
     test_step.dependOn(&b.addRunArtifact(spotlight_tests).step);
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
 }
