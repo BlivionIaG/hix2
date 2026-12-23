@@ -127,21 +127,19 @@ pub const HIER_I8_GROUP_ELEMS: u64 = 32;
 pub const HIER_I8_GROUP_BYTES: u64 = 36; // 32x int8 + float32 scale
 pub const HIER_PREFILL_MIN_ELEMS: usize = 32768; // e.g. M>=6 * H=5120
 
-/// Production hierarchical wire-mode selector: exact FP32 (`2`) or lossless `coded_u4` (`0`) only.
-/// Lossy `int8_g32` (`1`) is excluded from runtime TP reductions; see `allReduceHierI8ExperimentalF16`.
+/// Production hierarchical wire-mode selector: always returns exact FP32 cross-island
+/// subtotals (`mode=2`) so neither `coded_u4` (`mode=0`, rounds subtotals to FP16) nor
+/// `int8_g32` (`mode=1`) introduces intermediate rounding in TP reductions.
+/// Use `allReduceHierCodedU4ExperimentalF16` / `allReduceHierI8ExperimentalF16` for self-tests.
 pub fn selectHierWireMode(
     hier_prefill_mode: util.env.HierPrefillMode,
     coded_mode: policy.CodedMode,
     chunk: usize,
 ) u32 {
-    if (chunk >= HIER_PREFILL_MIN_ELEMS) {
-        return switch (hier_prefill_mode) {
-            .u4 => 0,
-            .raw => 2,
-            .auto => if (coded_mode == .u4) 0 else 2,
-        };
-    }
-    return if (coded_mode == .u4 and chunk <= 8192) 0 else 2;
+    _ = hier_prefill_mode;
+    _ = coded_mode;
+    _ = chunk;
+    return 2;
 }
 
 pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {
@@ -827,13 +825,12 @@ pub const TpGroup = struct {
         try self.releaseAllLinks(ext_queues, held_n);
     }
 
-    /// Experimental lossy FP32-scaled `int8_g32` hierarchical cross-island helper strictly
-    /// for explicit kernel self-testing / microbenchmarking. Excluded from production TP reductions.
-    pub fn allReduceHierI8ExperimentalF16(
+    fn allReduceHierModeExperimentalF16(
         self: *TpGroup,
         in_vas: []const u64,
         out_vas: []const u64,
         n_elems: usize,
+        wire_mode: u32,
     ) !void {
         if (self.world <= 1 or n_elems == 0) return;
         if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
@@ -851,7 +848,7 @@ pub const TpGroup = struct {
         var off: usize = 0;
         while (off < n_elems) {
             const chunk = @min(max_chunk_elems, n_elems - off);
-            if (!hierFitsHalfSlot(chunk, hier_g, 1, self.max_bytes)) return error.InvalidChunkSize;
+            if (!hierFitsHalfSlot(chunk, hier_g, wire_mode, self.max_bytes)) return error.InvalidChunkSize;
             const nblocks = pickBlocks(chunk * 2, self.world);
             const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
             self.handoff_seq +%= 1;
@@ -865,7 +862,7 @@ pub const TpGroup = struct {
                     .n_elems = @intCast(chunk),
                     .n_blocks = nblocks,
                     .dtype = @backingInt(policy.Dtype.f16),
-                    .pad = 1 | (cfg_g << 4),
+                    .pad = (wire_mode & 3) | (cfg_g << 4),
                 };
                 wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_f16[r].?, nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
             }
@@ -877,6 +874,28 @@ pub const TpGroup = struct {
         }
         released = true;
         try self.releaseAllLinks(null, held_n);
+    }
+
+    /// Experimental `coded_u4` hierarchical helper (rounds island subtotals to FP16 before
+    /// cross-island reduction). Strictly for explicit self-testing / microbenchmarking.
+    pub fn allReduceHierCodedU4ExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 0);
+    }
+
+    /// Experimental lossy FP32-scaled `int8_g32` hierarchical cross-island helper strictly
+    /// for explicit kernel self-testing / microbenchmarking. Excluded from production TP reductions.
+    pub fn allReduceHierI8ExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+    ) !void {
+        return self.allReduceHierModeExperimentalF16(in_vas, out_vas, n_elems, 1);
     }
 
     /// Lossy WHT6 rotated 6-bit collective helper strictly for explicit kernel self-testing.
@@ -1979,14 +1998,13 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(2, plx_buses[0..2], no_numa[0..2]));
 }
 
-test "selectHierWireMode and hierFitsHalfSlot match HIP kernel layout" {
+test "selectHierWireMode preserves exact FP32 and hierFitsHalfSlot matches HIP kernel layout" {
+    // Production TP reductions must never round island subtotals to FP16 (mode=0) or int8 (mode=1).
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .auto, 2048 * 5120));
-    try std.testing.expectEqual(@as(u32, 0), selectHierWireMode(.u4, .auto, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));
-    try std.testing.expectEqual(@as(u32, 0), selectHierWireMode(.auto, .u4, 2048 * 5120));
-    // Decode path (< 32768) keeps exact FP32 unless coded_mode=.u4 & <= 8192.
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .auto, 5120));
-    try std.testing.expectEqual(@as(u32, 0), selectHierWireMode(.auto, .u4, 5120));
+    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 5120));
 
     // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=2 (128B/32).
     const chunk_e: u64 = 2048 * 5120 / 4;
