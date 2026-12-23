@@ -382,6 +382,22 @@ __device__ __forceinline__ float spec_eval_hot_q(
 }
 
 // Writes target (sm.s_build_target!=0) or dense draft params into LDS.
+__device__ __forceinline__ float spec_load_dist_logit(
+    uint64_t row_va,
+    uint64_t hot_ids_va,
+    uint32_t idx,
+    bool is_f16,
+    float softcap,
+    uint32_t mask_tok) {
+    if (mask_tok != HIX2_SPEC_MASK_TOKEN_NONE) {
+        const uint32_t gid = (hot_ids_va != 0ull)
+            ? reinterpret_cast<G_CPTR(uint32_t)>(hot_ids_va)[idx]
+            : idx;
+        if (gid == mask_tok) return kSpecNegInf;
+    }
+    return spec_load_logit_row(row_va, idx, is_f16, softcap, HIX2_SPEC_MASK_TOKEN_NONE);
+}
+
 // Invoked from a single call site in spec_verify_stochastic_impl so LLVM does
 // not duplicate the radix top-k / top-p binary search or spill SGPRs on gfx1011.
 __device__ __forceinline__ void spec_build_dense_dist_lds(
@@ -394,6 +410,9 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
     const bool is_f16 = is_target
         ? ((flags & HIX2_SPEC_FLAG_TARGET_IS_F16) != 0u)
         : ((flags & HIX2_SPEC_FLAG_DRAFT_IS_F16) != 0u);
+    const bool q_is_hot = !is_target && (flags & HIX2_SPEC_FLAG_DRAFT_SPARSE) == 0u &&
+                          (flags & HIX2_SPEC_FLAG_DRAFT_HOT_IDS) != 0u;
+    const uint64_t hot_ids_va = q_is_hot ? spec_lds_read(sm.s_q_cand_va) : 0ull;
     const uint32_t mask_tok = is_target ? HIX2_SPEC_MASK_TOKEN_NONE : spec_args_mask_tok(sm);
     const float softcap = spec_lds_read(sm.s_args.softcap);
     const float inv_t_log2e = spec_lds_read(sm.s_inv_t_log2e);
@@ -415,7 +434,7 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
     float mv = kSpecPosInf;
     uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-        const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
+        const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_tok);
         mv = fminf(mv, v);
         if (v > bv || (v == bv && i < bi)) {
             bv = v;
@@ -439,7 +458,7 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
             sm.s_bin.u[tid] = 0u;
             __syncthreads();
             for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-                const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
+                const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_tok);
                 const uint32_t key = spec_float_to_ordered_u32(v);
                 if ((key & mask) == prefix) {
                     atomicAdd(&sm.s_bin.u[(key >> shift) & 0xFFu], 1u);
@@ -471,7 +490,7 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
 
     float tot_k = 0.0f;
     for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-        const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
+        const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_tok);
         if (v >= thr) {
             tot_k += hw_exp2_f32((v - g_max) * inv_t_log2e);
         }
@@ -489,7 +508,7 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
             const float mid = 0.5f * (lo + hi);
             float partial = 0.0f;
             for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-                const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
+                const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_tok);
                 if (v >= thr && v >= mid) {
                     partial += hw_exp2_f32((v - g_max) * inv_t_log2e);
                 }
@@ -500,7 +519,7 @@ __device__ __forceinline__ void spec_build_dense_dist_lds(
         final_thr = lo;
         float ft = 0.0f;
         for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-            const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_tok);
+            const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_tok);
             if (v >= thr && v >= final_thr) {
                 ft += hw_exp2_f32((v - g_max) * inv_t_log2e);
             }

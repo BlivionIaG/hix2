@@ -197,8 +197,20 @@ struct SpecDistParams {
     bool valid;
 };
 
+static inline float spec_load_dist_logit(
+    uint64_t row_va, uint64_t hot_ids_va, uint32_t idx,
+    bool is_f16, float softcap, uint32_t mask_token_id) {
+    if (mask_token_id != HIX2_SPEC_MASK_TOKEN_NONE) {
+        const uint32_t gid = (hot_ids_va != 0ull)
+            ? reinterpret_cast<device const uint32_t*>(hot_ids_va)[idx]
+            : idx;
+        if (gid == mask_token_id) return kSpecNegInf;
+    }
+    return spec_load_logit_row(row_va, idx, is_f16, softcap, HIX2_SPEC_MASK_TOKEN_NONE);
+}
+
 static inline SpecDistParams spec_build_dense_dist(
-    uint64_t row_va, uint32_t vocab_size, bool is_f16, float softcap, float inv_t,
+    uint64_t row_va, uint64_t hot_ids_va, uint32_t vocab_size, bool is_f16, float softcap, float inv_t,
     uint32_t top_k, float top_p, uint32_t mask_token_id, uint32_t tid,
     threadgroup SpecMetalSmem& sm) {
     SpecDistParams out{kSpecNegInf, kSpecNegInf, 0.0f, 0u, false};
@@ -208,7 +220,7 @@ static inline SpecDistParams spec_build_dense_dist(
     float mv = kSpecPosInf;
     uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-        const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_token_id);
+        const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_token_id);
         mv = fmin(mv, v);
         if (v > bv || (v == bv && i < bi)) {
             bv = v;
@@ -233,7 +245,7 @@ static inline SpecDistParams spec_build_dense_dist(
             atomic_store_explicit(&sm.s_cnt[tid], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-                const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_token_id);
+                const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_token_id);
                 const uint32_t key = spec_float_to_ordered_u32(v);
                 if ((key & mask) == prefix) {
                     atomic_fetch_add_explicit(&sm.s_cnt[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
@@ -265,7 +277,7 @@ static inline SpecDistParams spec_build_dense_dist(
 
     float tot_k = 0.0f;
     for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-        const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_token_id);
+        const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_token_id);
         if (v >= thr) tot_k += exp2((v - g_max) * inv_t_log2e);
     }
     tot_k = kir_metal_block_sum_f32<kSpecBlockThreads>(tot_k, tid, sm.s_wval);
@@ -287,7 +299,7 @@ static inline SpecDistParams spec_build_dense_dist(
             const float mid = 0.5f * (lo + hi);
             float partial = 0.0f;
             for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-                const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_token_id);
+                const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_token_id);
                 if (v >= thr && v >= mid) partial += exp2((v - g_max) * inv_t_log2e);
             }
             const float psum = kir_metal_block_sum_f32<kSpecBlockThreads>(partial, tid, sm.s_wval);
@@ -296,7 +308,7 @@ static inline SpecDistParams spec_build_dense_dist(
         final_thr = lo;
         float ft = 0.0f;
         for (uint32_t i = tid; i < vocab_size; i += kSpecBlockThreads) {
-            const float v = spec_load_logit_row(row_va, i, is_f16, softcap, mask_token_id);
+            const float v = spec_load_dist_logit(row_va, hot_ids_va, i, is_f16, softcap, mask_token_id);
             if (v >= thr && v >= final_thr) ft += exp2((v - g_max) * inv_t_log2e);
         }
         final_tot = kir_metal_block_sum_f32<kSpecBlockThreads>(ft, tid, sm.s_wval);
@@ -756,7 +768,7 @@ kernel void hix2_kir_spec_verify_stochastic(
     for (;;) {
         const uint64_t p_row_va = args.target_logits_va + uint64_t(cur) * t_row_bytes;
         const SpecDistParams pd = spec_build_dense_dist(
-            p_row_va, vocab, t_is_f16, args.softcap, inv_t,
+            p_row_va, 0ull, vocab, t_is_f16, args.softcap, inv_t,
             args.top_k, args.top_p, HIX2_SPEC_MASK_TOKEN_NONE, tid, sm);
         if (tid == 0u) sm.s_n_rej = 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -812,7 +824,7 @@ kernel void hix2_kir_spec_verify_stochastic(
                     args.top_k, args.top_p, mask_tok, tid, sm);
             } else {
                 qd = spec_build_dense_dist(
-                    q_row_va, draft_v, q_is_f16, args.softcap, inv_t,
+                    q_row_va, q_is_hot ? q_cand_va : 0ull, draft_v, q_is_f16, args.softcap, inv_t,
                     args.top_k, args.top_p, mask_tok, tid, sm);
             }
 
