@@ -735,10 +735,13 @@ pub const JsonMatcher = struct {
             for (0..node.prop_count) |i| {
                 const bit = @as(u64, 1) << @intCast(i);
                 if ((s.str_match_mask & bit) == 0) continue;
-                if ((seen & bit) != 0) continue;
                 const cand = schema.props.items[node.prop_start + i].name;
                 if (pos < cand.len and cand[pos] == ch) next_mask |= bit;
             }
+            if ((next_mask & ~seen) == 0 and !s.str_allow_unknown_key) return false;
+            s.str_match_mask = next_mask;
+            s.str_match_pos +|= 1;
+            return true;
         }
         if (next_mask == 0 and !s.str_allow_unknown_key) return false;
         s.str_match_mask = next_mask;
@@ -757,11 +760,14 @@ pub const JsonMatcher = struct {
             }
             return false;
         }
-        // Object key: exact match against an unseen declared property, or unknown if allowed.
+        // Object key: exact match against a declared property (rejecting duplicates),
+        // or unknown if additionalProperties=true.
+        const f = &s.frames[s.depth - 1];
         for (0..node.prop_count) |i| {
             const bit = @as(u64, 1) << @intCast(i);
             if ((s.str_match_mask & bit) == 0) continue;
             if (schema.props.items[node.prop_start + i].name.len == pos) {
+                if ((f.seen_mask & bit) != 0) return false;
                 s.key_exact_prop = @intCast(i);
                 return true;
             }
@@ -801,11 +807,11 @@ pub const JsonMatcher = struct {
                     s.str_match_pos = 0;
                     s.key_exact_prop = 0xFFFF;
                     s.str_match_mask = if (pnode.prop_count == 64)
-                        std.math.maxInt(u64) & ~f.seen_mask
+                        std.math.maxInt(u64)
                     else
-                        ((@as(u64, 1) << @intCast(pnode.prop_count)) - 1) & ~f.seen_mask;
+                        (@as(u64, 1) << @intCast(pnode.prop_count)) - 1;
                     // Reject immediately if no properties remain and additionalProperties=false.
-                    if (s.str_match_mask == 0 and !s.str_allow_unknown_key) return false;
+                    if ((s.str_match_mask & ~f.seen_mask) == 0 and !s.str_allow_unknown_key) return false;
                     return true;
                 }
                 return false;
@@ -824,10 +830,10 @@ pub const JsonMatcher = struct {
                     s.str_match_pos = 0;
                     s.key_exact_prop = 0xFFFF;
                     s.str_match_mask = if (pnode.prop_count == 64)
-                        std.math.maxInt(u64) & ~f.seen_mask
+                        std.math.maxInt(u64)
                     else
-                        ((@as(u64, 1) << @intCast(pnode.prop_count)) - 1) & ~f.seen_mask;
-                    if (s.str_match_mask == 0 and !s.str_allow_unknown_key) return false;
+                        (@as(u64, 1) << @intCast(pnode.prop_count)) - 1;
+                    if ((s.str_match_mask & ~f.seen_mask) == 0 and !s.str_allow_unknown_key) return false;
                     return true;
                 }
                 return false;
@@ -1319,6 +1325,8 @@ pub const RegexNfa = struct {
             if (pos.* >= pat.len) return error.InvalidRegex;
             cb = parseEscapeClass(pat[pos.*]);
             pos.* += 1;
+        } else if (ch == '^' or ch == '$') {
+            return error.InvalidRegex;
         } else {
             cb.set(ch);
             pos.* += 1;
@@ -1398,10 +1406,21 @@ pub const RegexNfa = struct {
     }
 
     pub fn compile(pattern: []const u8) !RegexNfa {
+        var pat = pattern;
+        if (pat.len > 0 and pat[0] == '^') pat = pat[1..];
+        if (pat.len > 0 and pat[pat.len - 1] == '$') {
+            var bs: usize = 0;
+            var idx: usize = pat.len - 1;
+            while (idx > 0 and pat[idx - 1] == '\\') {
+                bs += 1;
+                idx -= 1;
+            }
+            if ((bs & 1) == 0) pat = pat[0 .. pat.len - 1];
+        }
         var nfa = RegexNfa{};
         var pos: usize = 0;
-        const frag = try nfa.parseAlt(pattern, &pos);
-        if (pos != pattern.len) return error.InvalidRegex;
+        const frag = try nfa.parseAlt(pat, &pos);
+        if (pos != pat.len) return error.InvalidRegex;
         nfa.start = frag.start;
         nfa.accept = frag.out;
         return nfa;
@@ -1650,6 +1669,15 @@ test "JSON schema object, array, enum, number, escape, and strict rejection tran
     var esc_val = JsonMatcher.init(&esc_cs);
     try std.testing.expect(esc_val.advanceBytes("{\"id\":1,\"name\":\"\\u0041\"}"));
     try std.testing.expect(esc_val.isComplete());
+
+    // Regression: duplicate declared object keys must be rejected even when additionalProperties=true.
+    var dup_bad1 = JsonMatcher.init(&esc_cs);
+    try std.testing.expect(!dup_bad1.advanceBytes("{\"id\":1,\"id\":\"wrong\"}"));
+    var dup_bad2 = JsonMatcher.init(&esc_cs);
+    try std.testing.expect(!dup_bad2.advanceBytes("{\"id\":1,\"id\":2}"));
+    var dup_ok = JsonMatcher.init(&esc_cs);
+    try std.testing.expect(dup_ok.advanceBytes("{\"id\":1,\"extra\":\"ok\"}"));
+    try std.testing.expect(dup_ok.isComplete());
 }
 
 test "speculative rollback restores exact grammar state and zero-alloc hot step + ragged bitmask" {
@@ -1757,4 +1785,21 @@ test "regex NFA supports tool-call identifiers, digits, alternation, classes, an
     for ("1-a-x y") |ch| st_ws = nfa_cls.step(st_ws, ch);
     try std.testing.expectEqual(@as(u64, 0), st_ws[0] | st_ws[1]);
     try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("[\\d-a]"));
+
+    // Regression: ^ and $ anchors are stripped for full-string NFA matching (mid-pattern rejected; escaped literal kept).
+    const nfa_anc = try RegexNfa.compile("^[a-z]+$");
+    var st_anc = nfa_anc.initialState();
+    for ("abc") |ch| st_anc = nfa_anc.step(st_anc, ch);
+    try std.testing.expect(nfa_anc.isAccepting(st_anc));
+    var st_lit_anc = nfa_anc.initialState();
+    for ("^abc$") |ch| st_lit_anc = nfa_anc.step(st_lit_anc, ch);
+    try std.testing.expectEqual(@as(u64, 0), st_lit_anc[0] | st_lit_anc[1]);
+    const nfa_empty = try RegexNfa.compile("^$");
+    try std.testing.expect(nfa_empty.isAccepting(nfa_empty.initialState()));
+    const nfa_dollar = try RegexNfa.compile("^foo\\$");
+    var st_dol = nfa_dollar.initialState();
+    for ("foo$") |ch| st_dol = nfa_dollar.step(st_dol, ch);
+    try std.testing.expect(nfa_dollar.isAccepting(st_dol));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a^b"));
+    try std.testing.expectError(error.InvalidRegex, RegexNfa.compile("a$b"));
 }
