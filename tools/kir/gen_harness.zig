@@ -131,6 +131,7 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\#include <cstdio>
         \\#include <cstdlib>
         \\#include <limits>
+        \\#include <new>
         \\#include <vector>
         \\#include "hix2_arch_spec.h"
         \\#ifndef HIX2_HOST_REF_ONLY
@@ -232,7 +233,28 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\    return z ^ (z >> 31);
         \\}}
         \\
-        \\static inline void fill_deterministic(std::vector<float>& buf, uint64_t seed) {{
+        \\template <typename T>
+        \\struct AlignedAlloc {{
+        \\    using value_type = T;
+        \\    AlignedAlloc() = default;
+        \\    template <typename U> AlignedAlloc(const AlignedAlloc<U>&) noexcept {{}}
+        \\    T* allocate(size_t n) {{
+        \\        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) throw std::bad_alloc();
+        \\        const size_t align = std::max<size_t>(kAlignBytes, std::max<size_t>(alignof(T), alignof(void*)));
+        \\        const size_t raw = n * sizeof(T);
+        \\        if (raw > std::numeric_limits<size_t>::max() - (align - 1u)) throw std::bad_alloc();
+        \\        const size_t bytes = ((raw + align - 1u) / align) * align;
+        \\        void* p = std::aligned_alloc(align, bytes ? bytes : align);
+        \\        if (!p) throw std::bad_alloc();
+        \\        return static_cast<T*>(p);
+        \\    }}
+        \\    void deallocate(T* p, size_t) noexcept {{ std::free(p); }}
+        \\    template <typename U> bool operator==(const AlignedAlloc<U>&) const noexcept {{ return true; }}
+        \\    template <typename U> bool operator!=(const AlignedAlloc<U>&) const noexcept {{ return false; }}
+        \\}};
+        \\using AlignedVec = std::vector<float, AlignedAlloc<float>>;
+        \\
+        \\static inline void fill_deterministic(AlignedVec& buf, uint64_t seed) {{
         \\    uint64_t st = seed;
         \\    for (float& v : buf) {{
         \\        const double u = static_cast<double>(splitmix64(st) >> 11) * (1.0 / 9007199254740992.0);
@@ -250,8 +272,8 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\}};
         \\
         \\static inline ParityResult check_parity(
-        \\    const std::vector<float>& ref,
-        \\    const std::vector<float>& got,
+        \\    const AlignedVec& ref,
+        \\    const AlignedVec& got,
         \\    double elapsed_ms) {{
         \\    ParityResult r{{false, 0.0, 0.0, 0.0, 0ull, elapsed_ms}};
         \\    if (ref.size() != got.size() || ref.empty()) return r;
@@ -274,9 +296,9 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\}}
         \\
         \\static inline void ref_{s}(
-        \\    const std::vector<float>& a,
-        \\    const std::vector<float>& b,
-        \\    std::vector<float>& out,
+        \\    const AlignedVec& a,
+        \\    const AlignedVec& b,
+        \\    AlignedVec& out,
         \\    uint32_t m, uint32_t n, uint32_t k) {{
         \\    // TODO: replace stub with exact reference math for {s}.
         \\    for (uint32_t i = 0; i < m; ++i) {{
@@ -321,10 +343,10 @@ pub fn generateHarness(allocator: std.mem.Allocator, spec: HarnessSpec) ![]u8 {
         \\    using namespace hix2_harness;
         \\    const uint32_t m = {d}u, n = {d}u, k = {d}u;
         \\    const auto t0 = std::chrono::steady_clock::now();
-        \\    std::vector<float> a(static_cast<size_t>(m) * k);
-        \\    std::vector<float> b(static_cast<size_t>(n) * k);
-        \\    std::vector<float> ref(static_cast<size_t>(m) * n, 0.0f);
-        \\    std::vector<float> got(static_cast<size_t>(m) * n, 0.0f);
+        \\    AlignedVec a(static_cast<size_t>(m) * k);
+        \\    AlignedVec b(static_cast<size_t>(n) * k);
+        \\    AlignedVec ref(static_cast<size_t>(m) * n, 0.0f);
+        \\    AlignedVec got(static_cast<size_t>(m) * n, 0.0f);
         \\    fill_deterministic(a, 0x123456789abcdef0ull);
         \\    fill_deterministic(b, 0xfedcba9876543210ull);
         \\
@@ -547,6 +569,8 @@ test "generateHarness emits Kernel Specification, checked_bind, 10s parity, and 
         "ref_hix2_demo_gemm",
         "HIX2_HARNESS_HAS_CANDIDATE",
         "\\\"status\\\":\\\"incomplete\\\"",
+        "std::aligned_alloc(",
+        "AlignedVec",
     };
     for (required) |tok| {
         try std.testing.expect(std.mem.indexOf(u8, code, tok) != null);
