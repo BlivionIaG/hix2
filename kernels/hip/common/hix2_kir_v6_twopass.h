@@ -2047,6 +2047,9 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
         desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va) + (eid_u % args.expert_mod);
     } else {
         desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va);
+        if (!dual_w13 && gridDim.z > 1u) {
+            desc += static_cast<uint32_t>(blockIdx.z);
+        }
     }
 
     if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u ||
@@ -2058,6 +2061,13 @@ __device__ __forceinline__ void kir_v6_pf_dot4_bm_soa_fast_dual_impl(Hix2V6GemmA
 
     const int N = static_cast<int>(hix2_readfirst_u32(desc->r_total));
     const int K = static_cast<int>(hix2_readfirst_u32(desc->k_cols));
+    if (!is_routed && !dual_w13 && gridDim.z > 1u) {
+        const uint32_t grp = static_cast<uint32_t>(blockIdx.z);
+        const bool grp_out_f32 = (hix2_readfirst_u32(args.out_f32) & HIX2_V5_GEMM_OUT_F32_BIT) != 0u;
+        args.x_i8_va += static_cast<uint64_t>(grp) * static_cast<uint64_t>(args.pairs) * static_cast<uint64_t>(K);
+        args.x_sc_va += static_cast<uint64_t>(grp) * static_cast<uint64_t>(args.pairs) * 4ull;
+        args.out_va += static_cast<uint64_t>(grp) * static_cast<uint64_t>(N) * (grp_out_f32 ? 4ull : 2ull);
+    }
     const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
     const int x_row_stride = (x_stride_k16 != 0u) ? static_cast<int>(x_stride_k16 << 4) : K;
     const int n_rt = N >> 4;
