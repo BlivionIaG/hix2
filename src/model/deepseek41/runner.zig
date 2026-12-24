@@ -3062,6 +3062,21 @@ pub const Runner = struct {
                 if (is_plain8_bm64) {
                     // Use proven BK=128 bm64_bn128_plain8 (1.70 ms @ m=2048, 0.124 ms @ m=47 vs 4.73 ms / 0.166 ms for 64x128x64_plain8).
                     try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
+                } else if (!use_w4a4_now and
+                    canUseDirectDenseSoaFast(hm.desc, m_tokens, r, k_cols) and
+                    rk.k.v6_pf_dot4_32x128x64_soa != null)
+                {
+                    // Direct-decode uniform non-plain8 Hi2 V6 SoA ({1,2,5,6,17,33}) in dense mode (cta_info_va==0),
+                    // eliminating two-pass v6_decode_i8_soa_coop -> w_i8_pf_va -> v6_pf_dot4_64x128x64 HBM round-trips.
+                    try self.submitRdnaMoe32x128Soa(
+                        rk,
+                        mm,
+                        (r + 127) / 128,
+                        (m_tokens + 31) / 32,
+                        weights_mod.hi2DescCidMaskBit(hm.desc),
+                        false,
+                        false,
+                    );
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;
@@ -9211,4 +9226,52 @@ test "deepseek41 TP=W mhc_gates sharding handles uneven tails, empty ranks, gati
     // 6. AllGather chunking handles tight max_bytes budgets cleanly.
     try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * mhc_gates_cols, 16 * 1024));
     try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(251 * mhc_gates_cols, 32 * 1024));
+}
+
+pub fn canUseDirectDenseSoaFast(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, k_cols: u32) bool {
+    const k_direct_fast_mask: u64 = (@as(u64, 1) << 1) |
+        (@as(u64, 1) << 2) |
+        (@as(u64, 1) << 5) |
+        (@as(u64, 1) << 6) |
+        (@as(u64, 1) << 17) |
+        (@as(u64, 1) << 33);
+    if (m_tokens < 17) return false;
+    if ((desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0) return false;
+    if ((desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) return false;
+    if (desc.blk_k != 0) return false;
+    if ((k_cols & 63) != 0 or r < 128 or (r & 127) != 0) return false;
+    if (desc.uniform_cid < 0) return false;
+    return (weights_mod.hi2DescCidMaskBit(desc) & k_direct_fast_mask) != 0;
+}
+
+test "canUseDirectDenseSoaFast gating" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.blk_k = 0;
+
+    for ([_]i32{ 1, 2, 5, 6, 17, 33 }) |cid| {
+        d.uniform_cid = cid;
+        try std.testing.expect(canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+        try std.testing.expect(canUseDirectDenseSoaFast(d, 17, 128, 64));
+    }
+
+    // Disallowed CIDs (plain8, mixed, or unsupported CID).
+    for ([_]i32{ -1, 0, 9, 18, 20, 23, 38, 63 }) |cid| {
+        d.uniform_cid = cid;
+        try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+    }
+
+    // Alignment, shape, and descriptor flags.
+    d.uniform_cid = 6;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 16, 5120, 5120));
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 64, 5120));
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5184, 5120));
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5152));
+    d.blk_k = 64;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+    d.blk_k = 0;
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA | abi.HIX2_HI2V6_FLAG_HAS_CB3;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+    d.flags = 0;
+    try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
 }
