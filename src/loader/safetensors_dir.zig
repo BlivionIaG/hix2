@@ -158,9 +158,21 @@ pub const SafetensorsDir = struct {
 
         const s_idx = self.shard_names.items.len;
         const s_dup = try self.allocator.dupe(u8, rel_filename);
-        errdefer self.allocator.free(s_dup);
+        var s_owned = true;
+        errdefer if (s_owned) self.allocator.free(s_dup);
         try self.shard_names.append(self.allocator, s_dup);
+        s_owned = false;
+        errdefer {
+            if (self.shard_names.items.len > s_idx) {
+                self.allocator.free(self.shard_names.pop().?);
+            }
+        }
         try self.shard_files.append(self.allocator, null);
+        errdefer {
+            if (self.shard_files.items.len > s_idx) {
+                _ = self.shard_files.pop();
+            }
+        }
 
         for (sf.tensors) |tm| {
             if (self.key_to_shard.getPtr(tm.name)) |existing_ptr| {

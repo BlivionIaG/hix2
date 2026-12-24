@@ -483,6 +483,7 @@ const DecodePatch = struct {
         kv_quant_i8_dst,
         kv_idx_wk_out,
         kv_i8_blk_wk_out,
+        kv_i8_blk_pf_wk_out,
         kv_dense_wk,
         kv_mxfp8_wk,
         kv_mxfp4_wk,
@@ -2725,6 +2726,7 @@ pub const Runner = struct {
             },
             .i8_blk => |im| {
                 const slc_bit: u32 = if (arch_spec.useSlcForMatrixInModel(rk.arch_spec_v, m_tokens, 1, im.rows, im.cols, 132, m_tokens > 1, rk.w.total_vram_bytes)) 1 else 0;
+                const out_stride: u32 = if (out_stride_in > 0) out_stride_in else im.rows;
                 if (m_tokens <= 8) {
                     try self.sub(rk, rk.k.trellis_i8_blk64_gemv.?, .{ (im.rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41I8BlkGemvArgs{
                         .x_i8_va = x_i8_va,
@@ -2735,7 +2737,7 @@ pub const Runner = struct {
                         .m_tokens = m_tokens,
                         .n_rows = im.rows,
                         .k_cols = im.cols,
-                        .out_stride = im.rows,
+                        .out_stride = out_stride,
                         .use_slc = slc_bit,
                         .pad0 = 0,
                     });
@@ -2756,7 +2758,7 @@ pub const Runner = struct {
                     .M = m_tokens,
                     .ns = im.rows,
                     .K = im.cols,
-                    .out_stride = im.rows,
+                    .out_stride = out_stride,
                     .blk_k = im.blk_k,
                     .n_blk = im.cols / im.blk_k,
                     .flags = 0,
@@ -2962,6 +2964,11 @@ pub const Runner = struct {
                     const row_start: u32 = start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va"), u64, dst_va);
+                },
+                .kv_i8_blk_pf_wk_out => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2V6PfDot4Args, "out_va"), u64, dst_va);
                 },
                 .kv_dense_wk => {
                     const row_start: u32 = start_pos / p.ratio;
@@ -4312,7 +4319,12 @@ pub const Runner = struct {
                         if (can_record_patch) {
                             switch (idxr.wk.?) {
                                 .hi2v6 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_wk_out, .owner = @intCast(owner), .ratio = ratio }),
-                                .i8_blk => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_i8_blk_wk_out, .owner = @intCast(owner), .ratio = ratio }),
+                                .i8_blk => try recordPatch(patches_out, active_graph, .{
+                                    .ka_off = 0,
+                                    .kind = if (new_rows <= 8) .kv_i8_blk_wk_out else .kv_i8_blk_pf_wk_out,
+                                    .owner = @intCast(owner),
+                                    .ratio = ratio,
+                                }),
                                 .mxfp4 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp4_wk, .owner = @intCast(owner), .ratio = ratio }),
                                 .mxfp8 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp8_wk, .owner = @intCast(owner), .ratio = ratio }),
                                 .f16_or_bf16 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_dense_wk, .owner = @intCast(owner), .ratio = ratio }),
@@ -5111,7 +5123,9 @@ pub const Runner = struct {
                     } else {
                         try self.sub(rk, mtl.?.v6_wo_a_tg_nax_64x64, .{ (o_rank + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 256, 1, 1 }, wo_args);
                     }
-                } else if (self.is_metal and lay.wo_a_mxfp != null and rk.mk_opt != null and (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in)) {
+                } else if (self.is_metal and lay.wo_a_mxfp != null and rk.mk_opt != null and (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
+                    (if (m_tokens <= 8) rk.mk_opt.?.mxfp8_wo_a_gemv != null else rk.mk_opt.?.mxfp8_wo_a_gemm != null))
+                {
                     const wm = lay.wo_a_mxfp.?;
                     const woa_args = abi.Hix2Ds41Mxfp8WoAArgs{
                         .a_va = rk.o_va,
@@ -5127,15 +5141,10 @@ pub const Runner = struct {
                         .scale_mode = wm.scale_mode,
                         .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
                     };
-                    if (m_tokens <= 8 and rk.mk_opt.?.mxfp8_wo_a_gemv != null) {
+                    if (m_tokens <= 8) {
                         try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemv.?, .{ (wm.group_n + 3) / 4, o_groups_loc, 1 }, .{ 128, 1, 1 }, woa_args);
-                    } else if (m_tokens > 8 and rk.mk_opt.?.mxfp8_wo_a_gemm != null) {
-                        try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemm.?, .{ (wm.group_n + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, woa_args);
                     } else {
-                        for (0..o_groups_loc) |g| {
-                            const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
-                            try self.submitMat(rk, lay.wo_a_groups[g], grp_in_va, rk.x_i8_va, rk.x_sc_va, 1, rk.grouped_va + @as(u64, g) * o_rank * 2);
-                        }
+                        try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemm.?, .{ (wm.group_n + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, woa_args);
                     }
                 } else if (m_tokens == 1) {
                     for (0..o_groups_loc) |g| {
@@ -8009,9 +8018,12 @@ test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode gra
     }
     try dg.segs[0].?.packets.append(alloc, pkt);
     try dg.segs[0].?.packets.append(alloc, pkt);
+    try dg.segs[0].?.packets.append(alloc, pkt);
     try Runner.recordPatch(&dg.patches, &dg.segs[0], .{ .ka_off = 0, .kind = .kv_quant_i8_row_x, .owner = 0, .ratio = 2 });
     dg.segs[0].?.last_ka_off = 256;
     try Runner.recordPatch(&dg.patches, &dg.segs[0], .{ .ka_off = 0, .kind = .kv_i8_blk_wk_out, .owner = 0, .ratio = 2 });
+    dg.segs[0].?.last_ka_off = 384;
+    try Runner.recordPatch(&dg.patches, &dg.segs[0], .{ .ka_off = 0, .kind = .kv_i8_blk_pf_wk_out, .owner = 0, .ratio = 2 });
 
     var kv: KvState = undefined;
     kv.ranks[0].main_kv_vas = @splat(0);
@@ -8026,4 +8038,5 @@ test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode gra
     const expected_idx_va: u64 = 0x200000 + @as(u64, 5) * mc.indexer_head_dim * 2;
     try std.testing.expectEqual(expected_main_va, std.mem.readInt(u64, ka_buf[128 + @offsetOf(abi.Hix2Ds41QuantI8RowArgs, "x_va") ..][0..8], .little));
     try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[256 + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va") ..][0..8], .little));
+    try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[384 + @offsetOf(abi.Hix2V6PfDot4Args, "out_va") ..][0..8], .little));
 }

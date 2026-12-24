@@ -435,8 +435,12 @@ pub fn measureLayerTrellisBytes(
 ) !usize {
     const p0 = try std.fmt.allocPrint(allocator, "{s}/trellismx_tp2/layer-{d:0>3}-rank-0.safetensors", .{ model_path, layer });
     defer allocator.free(p0);
+    const p1 = try std.fmt.allocPrint(allocator, "{s}/trellismx_tp2/layer-{d:0>3}-rank-1.safetensors", .{ model_path, layer });
+    defer allocator.free(p1);
     var sf0 = try st.SafetensorsFile.openHeaderOnly(allocator, p0);
     defer sf0.deinit();
+    var sf1 = try st.SafetensorsFile.openHeaderOnly(allocator, p1);
+    defer sf1.deinit();
 
     const rate_tm = sf0.getTensor("expert_rate_u8") orelse return error.MissingTensor;
     if (rate_tm.numel() != n_experts_global) return error.InvalidShape;
@@ -478,9 +482,52 @@ pub fn measureLayerTrellisBytes(
             total += 2 * (il * (2 + w13_bp_b + 4)) + h * (2 + w2_bp_b + 4) + 2048;
         }
     }
-    const exc13_b = if (sf0.getTensor("w13_scale_csf_exceptions")) |t| t.data_off_end - t.data_off_start else 0;
-    const exc2_b = if (sf0.getTensor("w2_scale_csf_exceptions")) |t| t.data_off_end - t.data_off_start else 0;
-    total += (exc13_b + exc2_b) * 8 + 64 * 1024;
+    const exc13_b0 = if (sf0.getTensor("w13_scale_csf_exceptions")) |t| t.data_off_end - t.data_off_start else 0;
+    const exc13_b1 = if (sf1.getTensor("w13_scale_csf_exceptions")) |t| t.data_off_end - t.data_off_start else 0;
+    const exc2_b0 = if (sf0.getTensor("w2_scale_csf_exceptions")) |t| t.data_off_end - t.data_off_start else 0;
+    const exc2_b1 = if (sf1.getTensor("w2_scale_csf_exceptions")) |t| t.data_off_end - t.data_off_start else 0;
+    // Merged w2 columns across rank-0 and rank-1 can turn up to half the columns into CSF exceptions when row base exponents differ.
+    var merged_w2_exc_rows: usize = 0;
+    if (sf0.getTensor("w2_scale_csf_base")) |b0_tm| {
+        if (sf1.getTensor("w2_scale_csf_base")) |b1_tm| {
+            const expected_b = @as(usize, n_experts_global) * h;
+            if (b0_tm.data_off_end - b0_tm.data_off_start == expected_b and b1_tm.data_off_end - b1_tm.data_off_start == expected_b) {
+                const f1 = try std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), p1, .{});
+                defer f1.close(std.Io.Threaded.global_single_threaded.io());
+                const b0 = try allocator.alloc(u8, expected_b);
+                defer allocator.free(b0);
+                const b1 = try allocator.alloc(u8, expected_b);
+                defer allocator.free(b1);
+                var p0_rd: usize = 0;
+                while (p0_rd < b0.len) {
+                    const got = try f0.readPositionalAll(std.Io.Threaded.global_single_threaded.io(), b0[p0_rd..], @as(u64, sf0.payload_start) + b0_tm.data_off_start + p0_rd);
+                    if (got == 0) return error.UnexpectedEof;
+                    p0_rd += got;
+                }
+                var p1_rd: usize = 0;
+                while (p1_rd < b1.len) {
+                    const got = try f1.readPositionalAll(std.Io.Threaded.global_single_threaded.io(), b1[p1_rd..], @as(u64, sf1.payload_start) + b1_tm.data_off_start + p1_rd);
+                    if (got == 0) return error.UnexpectedEof;
+                    p1_rd += got;
+                }
+                for (0..ne_loc) |ei_loc| {
+                    const geid: usize = if (is_ep) ei_loc * tp_world + tp_rank else ei_loc;
+                    if (rates[geid] == RATE_K4) continue;
+                    const off = geid * h;
+                    for (0..h) |rh| {
+                        if (b0[off + rh] != b1[off + rh]) merged_w2_exc_rows += 1;
+                    }
+                }
+            } else {
+                merged_w2_exc_rows = ne_loc * h;
+            }
+        } else {
+            merged_w2_exc_rows = ne_loc * h;
+        }
+    } else {
+        merged_w2_exc_rows = ne_loc * h;
+    }
+    total += (exc13_b0 + exc13_b1 + exc2_b0 + exc2_b1) * 3 + merged_w2_exc_rows * ((w2_k32 / 2) * 3) + 256 * 1024;
     return total;
 }
 
@@ -518,9 +565,13 @@ pub fn loadLayerTrellisBank(
     const inter1_tm = sf1.getTensor("intermediate_scales_fp16") orelse return error.MissingTensor;
 
     if (rate_tm.numel() != n_experts_global or slot_tm.numel() != n_experts_global) return error.InvalidShape;
+    if (suh_tm.numel() != hidden_size or dsvh_tm.numel() != hidden_size) return error.InvalidShape;
+    if (inter0_tm.shape.len != 2 or inter0_tm.shape[0] != n_experts_global) return error.InvalidShape;
+    if (inter1_tm.shape.len != 2 or inter1_tm.shape[0] != n_experts_global) return error.InvalidShape;
     const rates = sf0.tensorBytes(rate_tm);
     const slot_bytes = sf0.tensorBytes(slot_tm);
     const draw_bytes = sf0.tensorBytes(draw_tm);
+    if (draw_bytes.len != n_experts_global) return error.InvalidShape;
     for (draw_bytes) |d| {
         if (d != 0) return error.UnsupportedCoupledSignDraw;
     }
@@ -534,8 +585,17 @@ pub fn loadLayerTrellisBank(
     if (istart + il > global_inter) return error.InvalidShardGeometry;
     if (inter1_tm.shape[1] != 3 * local_tp2) return error.InvalidShardGeometry;
 
-    const gate_up_suh_va = (try arena.allocUpload(device, sf0.tensorBytes(suh_tm), 256)).va;
-    const down_svh_va = (try arena.allocUpload(device, sf0.tensorBytes(dsvh_tm), 256)).va;
+    const suh_bytes = sf0.tensorBytes(suh_tm);
+    const dsvh_bytes = sf0.tensorBytes(dsvh_tm);
+    const i0_bytes = sf0.tensorBytes(inter0_tm);
+    const i1_bytes = sf1.tensorBytes(inter1_tm);
+    if (suh_bytes.len != h * 2 or dsvh_bytes.len != h * 2) return error.InvalidShape;
+    if (i0_bytes.len != @as(usize, n_experts_global) * 3 * local_tp2 * 2 or i1_bytes.len != i0_bytes.len) {
+        return error.InvalidShape;
+    }
+
+    const gate_up_suh_va = (try arena.allocUpload(device, suh_bytes, 256)).va;
+    const down_svh_va = (try arena.allocUpload(device, dsvh_bytes, 256)).va;
 
     const ne_loc: usize = if (is_ep) n_experts_global / tp_world else n_experts_global;
 
@@ -544,9 +604,6 @@ pub fn loadLayerTrellisBank(
     defer allocator.free(svh_interleaved);
     const down_suh = try allocator.alloc(u8, ne_loc * il * 2);
     defer allocator.free(down_suh);
-
-    const i0_bytes = sf0.tensorBytes(inter0_tm);
-    const i1_bytes = sf1.tensorBytes(inter1_tm);
     const blocks32 = il / 32;
 
     for (0..ne_loc) |ei_loc| {

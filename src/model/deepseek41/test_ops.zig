@@ -2950,45 +2950,52 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             .use_slc = 0,
         };
         if (m_cur == 1) {
-            try launch(c, k_gemv, .{ R / 16, max_act_u, 1 }, .{ 128, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_gemv_m1_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
-
-            try launch(c, k_gemv_fast, .{ R / 16, max_act_u, 1 }, .{ 256, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_gemv_fast_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
-
-            // Check K2+K3+K4 parity on lean gemv_m1_lut (4 waves = 128 threads) and gemv_m1_2rt (32 rows/TG)
-            try launch(c, k_gemv_m1_lut, .{ R / 16, max_act_u, 1 }, .{ 128, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_gemv_m1_lut_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
-
-            try launch(c, k_gemv_m1_2rt, .{ (R / 16 + 1) / 2, max_act_u, 1 }, .{ 128, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_gemv_m1_2rt_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+            const m1_cases = [_]struct {
+                kern: hal.KernelDesc,
+                grid_x: u32,
+                blk_x: u32,
+                name: []const u8,
+            }{
+                .{ .kern = k_gemv, .grid_x = R / 16, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_m1_k2k3k4" },
+                .{ .kern = k_gemv_fast, .grid_x = R / 16, .blk_x = 256, .name = "dsv41_trellismx_metal_gemv_fast_k2k3k4" },
+                .{ .kern = k_gemv_m1_lut, .grid_x = R / 16, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_m1_lut_k2k3k4" },
+                .{ .kern = k_gemv_m1_2rt, .grid_x = (R / 16 + 1) / 2, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_m1_2rt_k2k3k4" },
+            };
+            for (m1_cases) |tc| {
+                @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+                try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+                try launch(c, tc.kern, .{ tc.grid_x, max_act_u, 1 }, .{ tc.blk_x, 1, 1 }, mb_args);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+                try report(out, tc.name, util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+            }
         } else if (m_cur == 6) {
+            const m6_cases = [_]struct {
+                kern: hal.KernelDesc,
+                grid_x: u32,
+                blk_x: u32,
+                name: []const u8,
+            }{
+                .{ .kern = k_gemv_2rt_loop, .grid_x = (R / 16 + 1) / 2, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_2rt_loop_m6_k2k3k4" },
+                .{ .kern = k_bm16, .grid_x = R / 64, .blk_x = 128, .name = "dsv41_trellismx_metal_nax_bm16_m6_k2k3k4" },
+                .{ .kern = k_bm16_bk128, .grid_x = R / 64, .blk_x = 256, .name = "dsv41_trellismx_metal_nax_bm16_bk128_m6_k2k3k4" },
+                .{ .kern = k_gemv_fast, .grid_x = R / 16, .blk_x = 256, .name = "dsv41_trellismx_metal_gemv_fast_m6_k2k3k4" },
+            };
+            for (m6_cases) |tc| {
+                @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+                try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+                try launch(c, tc.kern, .{ tc.grid_x, max_act_u, 1 }, .{ tc.blk_x, 1, 1 }, mb_args);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+                try report(out, tc.name, util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+            }
+        } else {
             @memset(got_h[0 .. pairs_cur * R], 0x7E00);
             try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
-            try launch(c, k_gemv_2rt_loop, .{ (R / 16 + 1) / 2, max_act_u, 1 }, .{ 128, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_gemv_2rt_loop_m6_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
-            try launch(c, k_bm16, .{ R / 64, max_act_u, 1 }, .{ 128, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_nax_bm16_m6_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
-
-            try launch(c, k_bm16_bk128, .{ R / 64, max_act_u, 1 }, .{ 256, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_nax_bm16_bk128_m6_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
-
-            // Fast K2+K3+K4 parity across m=6 bucket.
-            try launch(c, k_gemv_fast, .{ R / 16, max_act_u, 1 }, .{ 256, 1, 1 }, mb_args);
-            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
-            try report(out, "dsv41_trellismx_metal_gemv_fast_m6_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
-        } else {
             try launch(c, k_bm64, .{ R / 128, max_act_u, 1 }, .{ 256, 1, 1 }, mb_args);
             try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
             try report(out, "dsv41_trellismx_metal_nax_bm64_bn128_m64_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
 
+            @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+            try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
             try launch(c, k_bk128, .{ R / 64, max_act_u, 1 }, .{ 256, 1, 1 }, mb_args);
             try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
             try report(out, "dsv41_trellismx_metal_nax_bm64_bk128_m64_k2k3k4", util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
@@ -3162,6 +3169,48 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
         defer allocator.free(inter_routed_pair1);
         try arena.copyOut(device, std.mem.sliceAsBytes(inter_routed_pair1), .{ .va = bout_i8_d.va, .offset = bout_i8_d.offset + bi, .size = bi });
         if (std.mem.eql(i8, inter_eid0_pair1, inter_routed_pair1)) return error.VerificationFailed;
+        const eager_inter_i8 = try allocator.alloc(i8, bpairs * bi);
+        defer allocator.free(eager_inter_i8);
+        const eager_inter_sc = try allocator.alloc(f32, bpairs);
+        defer allocator.free(eager_inter_sc);
+        try arena.copyOut(device, std.mem.sliceAsBytes(eager_inter_i8), .{ .va = bout_i8_d.va, .offset = bout_i8_d.offset, .size = bpairs * bi });
+        try arena.copyOut(device, std.mem.sliceAsBytes(eager_inter_sc), .{ .va = bout_sc_d.va, .offset = bout_sc_d.offset, .size = bpairs * 4 });
+        try launch(c, k_in_b, .{ bm_b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
+            .x_va = bx_d.va,
+            .suh_va = bsuh_d.va,
+            .out_i8_va = bout_i8_d.va,
+            .out_sc_va = bout_sc_d.va,
+            .m_tokens = bm_b,
+            .hidden = bh,
+        });
+        try launch(c, c.k.moe_bucket, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeBucketArgs{
+            .eids_va = rids_d.va,
+            .active_eids_va = act_eids_d.va,
+            .active_offs_va = act_offs_d.va,
+            .sorted_pairs_va = sorted_d.va,
+            .pairs = btk,
+            .n_experts = ne,
+        });
+        try launch(c, k_gemv, .{ R / 16, @min(btk, ne), 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41TrellisMoeBucketArgs{
+            .x_i8_va = bout_i8_d.va,
+            .x_sc_va = bout_sc_d.va,
+            .descs_va = descs_d.va,
+            .lut_e2m1_va = lut2_va,
+            .lut_e4m3_va = lut8_va,
+            .active_eids_va = act_eids_d.va,
+            .active_offs_va = act_offs_d.va,
+            .sorted_pairs_va = sorted_d.va,
+            .out_va = out_d.va,
+            .max_active_u = @min(btk, ne),
+            .out_stride = R,
+            .expert_mod = ne,
+            .x_src_div = btk,
+            .x_is_pid = 0,
+            .use_slc = 0,
+        });
+        const eager_gemv_out = try allocator.alloc(u16, btk * R);
+        defer allocator.free(eager_gemv_out);
+        try arena.copyOut(device, std.mem.sliceAsBytes(eager_gemv_out), .{ .va = out_d.va, .offset = out_d.offset, .size = btk * R * 2 });
         try launch(c, k_out_acc, .{ bm_b, bh / 512, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisOutputArgs{
             .routed_va = brouted_d.va,
             .shared_va = bshared_d.va,
@@ -3237,15 +3286,31 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             .has_shared = 1,
         }), null, .{});
         try device.endGraphCapture(c.q);
+        try arena.zeroSlice(allocator, device, out_d);
+        try arena.zeroSlice(allocator, device, bout_i8_d);
+        try arena.zeroSlice(allocator, device, bout_sc_d);
+        try arena.zeroSlice(allocator, device, bdelta_graph_d);
         try device.replayGraph(c.q, &graph, c.sig);
         try device.waitSignal(c.q, c.sig, 5_000_000_000);
 
+        const graph_inter_i8 = try allocator.alloc(i8, bpairs * bi);
+        defer allocator.free(graph_inter_i8);
+        const graph_inter_sc = try allocator.alloc(f32, bpairs);
+        defer allocator.free(graph_inter_sc);
+        const graph_gemv_out = try allocator.alloc(u16, btk * R);
+        defer allocator.free(graph_gemv_out);
         const eager_out = try allocator.alloc(u16, bm_b * bh);
         defer allocator.free(eager_out);
         const graph_out = try allocator.alloc(u16, bm_b * bh);
         defer allocator.free(graph_out);
+        try arena.copyOut(device, std.mem.sliceAsBytes(graph_inter_i8), .{ .va = bout_i8_d.va, .offset = bout_i8_d.offset, .size = bpairs * bi });
+        try arena.copyOut(device, std.mem.sliceAsBytes(graph_inter_sc), .{ .va = bout_sc_d.va, .offset = bout_sc_d.offset, .size = bpairs * 4 });
+        try arena.copyOut(device, std.mem.sliceAsBytes(graph_gemv_out), .{ .va = out_d.va, .offset = out_d.offset, .size = btk * R * 2 });
         try arena.copyOut(device, std.mem.sliceAsBytes(eager_out), bdelta_eager_d);
         try arena.copyOut(device, std.mem.sliceAsBytes(graph_out), bdelta_graph_d);
+        if (!std.mem.eql(i8, eager_inter_i8, graph_inter_i8)) return error.VerificationFailed;
+        if (!std.mem.eql(f32, eager_inter_sc, graph_inter_sc)) return error.VerificationFailed;
+        if (!std.mem.eql(u16, eager_gemv_out, graph_gemv_out)) return error.VerificationFailed;
         if (!std.mem.eql(u16, eager_out, graph_out)) return error.VerificationFailed;
         try out.print("  [PASS] dsv41_trellismx_metal boundary + output_accum + AqlGraph replay bit-exact (in_diff={e})\n", .{max_in_deq_diff});
     }
