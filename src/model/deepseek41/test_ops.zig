@@ -4601,6 +4601,7 @@ pub fn runBenchDeepSeek41Kernels(
     var mla_pf8_base_ms: f64 = 0.0;
     var mla_pf8_mqa_ms: f64 = 0.0;
     var mla_sk_m2k_ms: f64 = 0.0;
+    var mla_sk_i8_m2k_ms: f64 = 0.0;
     if (!is_metal and k.sparse_mla_mqa8.symbol_ptr != 0) {
         const t_mqa1 = std.Io.Timestamp.now(io, .awake);
         for (0..iters) |_| {
@@ -4701,6 +4702,37 @@ pub fn runBenchDeepSeek41Kernels(
                 try device.waitSignal(q, sig, 5_000_000_000);
             }
             mla_sk_m2k_ms = @as(f64, @floatFromInt(t_sk2k.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(sk2k_iters)));
+
+            // INT8 per-32 equivalent (576 B/row = 90 MiB for the same 163,840-row KV pool).
+            if ((device.getKernel(mla_rdna_mod, "hix2_ds41_kv_quant_i8_g32") catch null)) |qkv_k| {
+                if ((device.getKernel(mla_rdna_mod, "hix2_ds41_sparse_mla_mqa8_splitk_i8") catch null)) |ski8_k| {
+                    const kv2k_i8_dev = try arena.alloc(@as(usize, kv2k_rows) * 576, 256);
+                    try device.submitKernelEx(q, qkv_k, .{ kv2k_rows, 2, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41KvQuantI8G32Args{
+                        .src_f16_va = kv2k_dev.va,
+                        .dst_i8_va = kv2k_i8_dev.va,
+                        .n_rows = kv2k_rows,
+                        .head_dim = 512,
+                        .src_stride = 512,
+                        .pad0 = 0,
+                    }), sig, .{ .flush_doorbell = true });
+                    try device.waitSignal(q, sig, 5_000_000_000);
+                    var ski8_args = sk2k_args;
+                    ski8_args.main_kv_va = kv2k_i8_dev.va;
+                    ski8_args.pad0 = abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8;
+                    for (0..2) |_| {
+                        try device.submitKernelEx(q, ski8_k, .{ 1, m2k, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ski8_args), null, .{ .flush_doorbell = false });
+                        try device.submitBarrier(q, &.{}, sig);
+                        try device.waitSignal(q, sig, 5_000_000_000);
+                    }
+                    const t_ski8 = std.Io.Timestamp.now(io, .awake);
+                    for (0..sk2k_iters) |_| {
+                        try device.submitKernelEx(q, ski8_k, .{ 1, m2k, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ski8_args), null, .{ .flush_doorbell = false });
+                        try device.submitBarrier(q, &.{}, sig);
+                        try device.waitSignal(q, sig, 5_000_000_000);
+                    }
+                    mla_sk_i8_m2k_ms = @as(f64, @floatFromInt(t_ski8.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(sk2k_iters)));
+                }
+            }
         }
     }
 
@@ -5679,7 +5711,7 @@ pub fn runBenchDeepSeek41Kernels(
             "  mtp_mxfp8_m5 (5k):     gemv={d:.3} ms vs gemm={d:.3} ms | m1_gemv={d:.3} ms | markov_5x={d:.3} ms\n" ++
                 "  mxfp_pf_m{d} (5k):    mxfp8={d:.3} ms ({d:.2} TF) | mxfp4={d:.3} ms ({d:.2} TF) | m1_fp4={d:.3} ms\n" ++
                 "  indexer_32k_m1:        1w={d:.3} ms vs b8_sharedQ={d:.3} ms | pf_m64={d:.2} ms | bm32={d:.2} ms\n" ++
-                "  sparse_mla_mqa8:       m1(64h)={d:.3} ms | m256(64h)={d:.3}->{d:.3} ms | m256(8h)={d:.3}->{d:.3} ms | splitk_m2048(8h,sp1,160M)={d:.3} ms\n" ++
+                "  sparse_mla_mqa8:       m1(64h)={d:.3} ms | m256(64h)={d:.3}->{d:.3} ms | m256(8h)={d:.3}->{d:.3} ms | splitk_m2048(8h,sp1,160M)={d:.3} ms i8(90M)={d:.3} ms ({d:.2}x)\n" ++
                 "  mhc_gates_m1 (24x20K): 1tg={d:.4} ms vs split64={d:.4} ms | r25={d:.4} ms\n" ++
                 "  router_m1 (384x5120):  1tg={d:.4} ms vs split48={d:.4} ms\n" ++
                 "  indexer_topk_256k:     cand={d:.3} ms | mask={d:.3} ms\n",
@@ -5704,6 +5736,8 @@ pub fn runBenchDeepSeek41Kernels(
                 mla_pf8_base_ms,
                 mla_pf8_mqa_ms,
                 mla_sk_m2k_ms,
+                mla_sk_i8_m2k_ms,
+                if (mla_sk_i8_m2k_ms > 0.0) (mla_sk_m2k_ms / mla_sk_i8_m2k_ms) else 0.0,
                 mhc1_ms,
                 mhc2_ms,
                 mhc_r25_ms,

@@ -3096,70 +3096,58 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                     const uint32_t rem = sel_hi - s_base;
                     const uint32_t n_kt = (rem < 8u) ? rem : 8u;
                     const uint32_t g_in_b = lane >> 3;
-                    for (uint32_t kt_base = 0u; kt_base < n_kt; kt_base += 2u) {
-                        const uint32_t sub_rem = n_kt - kt_base;
-                        const uint32_t n_sub = (sub_rem < 2u) ? sub_rem : 2u;
-                        float tile_scores[2];
-                        float tile_high = high;
-                        uint32_t valid_mask = 0u;
+                    for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                        if (s_m.valid[cur_buf][kt] == 0u) continue;
+                        // Cache packed h2(scale, zero) once per (kt, b) across Q.K and P.V:
+                        // halves k_meta LDS reads and avoids double unpack while holding 43 persistent VGPRs.
+                        uint32_t km_pk[4];
+                        float d_acc = 0.0f;
                         #pragma unroll
-                        for (uint32_t s = 0u; s < 2u; ++s) {
-                            const uint32_t kt = kt_base + s;
-                            if (s >= n_sub || s_m.valid[cur_buf][kt] == 0u) continue;
-                            valid_mask |= (1u << s);
-                            float d_acc = 0.0f;
-                            #pragma unroll
-                            for (int b = 0; b < 4; ++b) {
-                                const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
-                                if (d + 3u < head_dim) {
-                                    const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
-                                    const uint32_t km = s_m.u.i8.k_meta[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
-                                    float k_sc = 0.0f, k_zp = 0.0f;
-                                    hix2_unpack_h2_word(km, k_sc, k_zp);
-                                    const int32_t gd = sdot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
-                                    d_acc = fmaf(k_zp, q_lane_sum[b], fmaf(q_sc[b] * k_sc, static_cast<float>(gd), d_acc));
-                                }
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+                            if (d + 3u < head_dim) {
+                                const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
+                                const uint32_t km = s_m.u.i8.k_meta[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
+                                km_pk[b] = km;
+                                float k_sc = 0.0f, k_zp = 0.0f;
+                                hix2_unpack_h2_word(km, k_sc, k_zp);
+                                const int32_t gd = sdot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
+                                d_acc = fmaf(k_zp, q_lane_sum[b], fmaf(q_sc[b] * k_sc, static_cast<float>(gd), d_acc));
                             }
-                            const float score = hix2_wave_sum_f32(d_acc);
-                            tile_scores[s] = score;
-                            tile_high = fmaxf(tile_high, score);
                         }
-                        if (valid_mask != 0u) {
-                            if (tile_high > high) {
-                                const float tile_corr = ds41_exp_f32(high - tile_high);
-                                denom *= tile_corr;
-                                #pragma unroll
-                                for (int i = 0; i < 16; ++i) acc[i] *= tile_corr;
-                                #pragma unroll
-                                for (int b = 0; b < 4; ++b) zp_acc[b] *= tile_corr;
-                                high = tile_high;
-                            }
+                        const float score = hix2_wave_sum_f32(d_acc);
+                        float p;
+                        if (score > high) {
+                            const float corr = ds41_exp_f32(high - score);
+                            denom *= corr;
                             #pragma unroll
-                            for (uint32_t s = 0u; s < 2u; ++s) {
-                                if ((valid_mask & (1u << s)) == 0u) continue;
-                                const uint32_t kt = kt_base + s;
-                                const float p = ds41_exp_f32(tile_scores[s] - high);
-                                denom += p;
-                                #pragma unroll
-                                for (int b = 0; b < 4; ++b) {
-                                    const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
-                                    if (d + 3u < head_dim) {
-                                        const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
-                                        const uint32_t km = s_m.u.i8.k_meta[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
-                                        float k_sc = 0.0f, k_zp = 0.0f;
-                                        hix2_unpack_h2_word(km, k_sc, k_zp);
-                                        const float p_sc = p * k_sc;
-                                        zp_acc[b] = fmaf(p, k_zp, zp_acc[b]);
-                                        const float v0 = static_cast<float>(static_cast<int8_t>(kw & 0xFFu));
-                                        const float v1 = static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu));
-                                        const float v2 = static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu));
-                                        const float v3 = static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu));
-                                        acc[b * 4 + 0] = fmaf(p_sc, v0, acc[b * 4 + 0]);
-                                        acc[b * 4 + 1] = fmaf(p_sc, v1, acc[b * 4 + 1]);
-                                        acc[b * 4 + 2] = fmaf(p_sc, v2, acc[b * 4 + 2]);
-                                        acc[b * 4 + 3] = fmaf(p_sc, v3, acc[b * 4 + 3]);
-                                    }
-                                }
+                            for (int i = 0; i < 16; ++i) acc[i] *= corr;
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) zp_acc[b] *= corr;
+                            high = score;
+                            p = 1.0f;
+                        } else {
+                            p = ds41_exp_f32(score - high);
+                        }
+                        denom += p;
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+                            if (d + 3u < head_dim) {
+                                const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
+                                float k_sc = 0.0f, k_zp = 0.0f;
+                                hix2_unpack_h2_word(km_pk[b], k_sc, k_zp);
+                                const float p_sc = p * k_sc;
+                                zp_acc[b] = fmaf(p, k_zp, zp_acc[b]);
+                                const int32_t kwi = static_cast<int32_t>(kw);
+                                const float v0 = static_cast<float>(static_cast<int8_t>(kw));
+                                const float v1 = static_cast<float>(static_cast<int8_t>(kw >> 8));
+                                const float v2 = static_cast<float>(static_cast<int8_t>(kw >> 16));
+                                const float v3 = static_cast<float>(kwi >> 24);
+                                acc[b * 4 + 0] = fmaf(p_sc, v0, acc[b * 4 + 0]);
+                                acc[b * 4 + 1] = fmaf(p_sc, v1, acc[b * 4 + 1]);
+                                acc[b * 4 + 2] = fmaf(p_sc, v2, acc[b * 4 + 2]);
+                                acc[b * 4 + 3] = fmaf(p_sc, v3, acc[b * 4 + 3]);
                             }
                         }
                     }
