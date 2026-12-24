@@ -7838,7 +7838,7 @@ pub const Runner = struct {
         return switch (self.mega_mode) {
             .off => false,
             .on => true,
-            .auto => rk0.is_rdna2,
+            .auto => false,
         };
     }
 
@@ -9137,7 +9137,7 @@ test "deepseek41 TrellisMX config validation, scratch sizing, and AQL decode gra
     try std.testing.expectEqual(expected_idx_va, std.mem.readInt(u64, ka_buf[384 + @offsetOf(abi.Hix2V6PfDot4Args, "out_va") ..][0..8], .little));
 }
 
-test "deepseek41 isMegaEnabled auto-enables on eligible RDNA2 and respects opt-out" {
+test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and respects guards" {
     var w0: weights_mod.DeepSeek41Weights = undefined;
     w0.has_offloaded_moe = false;
     w0.expert_pager = null;
@@ -9151,17 +9151,18 @@ test "deepseek41 isMegaEnabled auto-enables on eligible RDNA2 and respects opt-o
     rn.mega_mode = .auto;
     rn.ranks = &ranks;
 
-    // Auto enables on eligible RDNA2, disables on non-RDNA2 / Metal / KV ring / offload / pager.
-    try std.testing.expect(rn.isMegaEnabled(&kv));
+    // Auto stays off on RDNA2 and non-RDNA2; explicit .on enables only when eligible.
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
     ranks[0].is_rdna2 = false;
     try std.testing.expect(!rn.isMegaEnabled(&kv));
     rn.mega_mode = .on;
     try std.testing.expect(rn.isMegaEnabled(&kv));
-    rn.mega_mode = .off;
     ranks[0].is_rdna2 = true;
+    try std.testing.expect(rn.isMegaEnabled(&kv));
+    rn.mega_mode = .off;
     try std.testing.expect(!rn.isMegaEnabled(&kv));
 
-    rn.mega_mode = .auto;
+    rn.mega_mode = .on;
     rn.is_metal = true;
     try std.testing.expect(!rn.isMegaEnabled(&kv));
     rn.is_metal = false;
