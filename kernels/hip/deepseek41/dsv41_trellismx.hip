@@ -519,11 +519,12 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
                 sOut[wave][0][n0 + 8u] = static_cast<float>(a1) * rs1 * xs;
             }
         } else {
-            // Process up to 4 tokens per pass (1 pass for m_cnt <= 4) with unroll(1) on sub to keep VGPRs <= 96.
+            // Single-pass up to 6 tokens (covers DSpark verify m=5..6 without 2x weight reads)
+            // with unroll(1) on sub/col32 to stay <= 112 VGPRs (0v/0s spills).
             #pragma unroll 1
-            for (uint32_t m_base = 0u; m_base < m_cnt; m_base += 4u) {
-                int32_t acc0[4] = {0, 0, 0, 0};
-                int32_t acc1[4] = {0, 0, 0, 0};
+            for (uint32_t m_base = 0u; m_base < m_cnt; m_base += 6u) {
+                int32_t acc0[6] = {0, 0, 0, 0, 0, 0};
+                int32_t acc1[6] = {0, 0, 0, 0, 0, 0};
                 #pragma unroll 1
                 for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
                     const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta(desc, csf0, col32);
@@ -539,7 +540,7 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
                         const uint32_t kx0 = kt * 16u + 2u * r;
                         const uint32_t kx1 = kx0 + 8u;
                         #pragma unroll
-                        for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                        for (uint32_t mi = 0u; mi < 6u; ++mi) {
                             const uint32_t m = m_base + mi;
                             if (m < m_cnt) {
                                 const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
@@ -554,7 +555,7 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
                     }
                 }
                 #pragma unroll
-                for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                for (uint32_t mi = 0u; mi < 6u; ++mi) {
                     const uint32_t m = m_base + mi;
                     if (m < m_cnt) {
                         int32_t s0 = acc0[mi];
@@ -615,11 +616,12 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
                 sOut[wave][0][n0 + 8u] = f1 * xs;
             }
         } else {
-            // Process up to 4 tokens per pass (1 pass for m_cnt <= 4) with unroll(1) on sub to keep VGPRs <= 96.
+            // Single-pass up to 6 tokens (covers DSpark verify m=5..6 without 2x weight reads)
+            // with unroll(1) on sub/col32 to stay <= 112 VGPRs (0v/0s spills).
             #pragma unroll 1
-            for (uint32_t m_base = 0u; m_base < m_cnt; m_base += 4u) {
-                float facc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float facc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint32_t m_base = 0u; m_base < m_cnt; m_base += 6u) {
+                float facc0[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                float facc1[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
                 #pragma unroll 1
                 for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
                     const float sc0 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row0) * n_k32 + col32]);
@@ -636,7 +638,7 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
                         const uint32_t w1_hi = hix2_trellismx::npk_e4m3_h2_bits(wins[6], wins[7]);
                         const uint32_t kx0 = kt * 16u + 2u * r;
                         #pragma unroll
-                        for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                        for (uint32_t mi = 0u; mi < 6u; ++mi) {
                             const uint32_t m = m_base + mi;
                             if (m < m_cnt) {
                                 const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
@@ -652,7 +654,7 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
                     }
                 }
                 #pragma unroll
-                for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                for (uint32_t mi = 0u; mi < 6u; ++mi) {
                     const uint32_t m = m_base + mi;
                     if (m < m_cnt) {
                         float v0 = facc0[mi];
