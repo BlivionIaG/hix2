@@ -759,6 +759,7 @@ pub const DeepSeek41Engine = struct {
                             self.total_mtp_verify_steps += 1;
                             self.total_decode_steps += keep_acc + 1;
 
+                            const t_mtp2b = std.Io.Timestamp.now(self.rn.io, .awake);
                             if (keep_acc < eff_k) {
                                 try self.rn.restoreVerifyBackup(&sl.kv, @intCast(p_pos), @intCast(keep_acc), @intCast(eff_k));
                                 sl.ngram.truncate(p_pos + keep_acc + 1);
@@ -769,9 +770,10 @@ pub const DeepSeek41Engine = struct {
                             if (self.rn.prof_phases or self.mtp_prof) {
                                 const d_ms = @as(f64, @floatFromInt(t_mtp0.durationTo(t_mtp1).nanoseconds)) / 1.0e6;
                                 const v_ms = @as(f64, @floatFromInt(t_mtp1.durationTo(t_mtp2).nanoseconds)) / 1.0e6;
-                                const r_ms = @as(f64, @floatFromInt(t_mtp2.durationTo(t_mtp3).nanoseconds)) / 1.0e6;
+                                const sv_ms = @as(f64, @floatFromInt(t_mtp2.durationTo(t_mtp2b).nanoseconds)) / 1.0e6;
+                                const r_ms = @as(f64, @floatFromInt(t_mtp2b.durationTo(t_mtp3).nanoseconds)) / 1.0e6;
                                 const s_ms = @as(f64, @floatFromInt(t_mtp3.durationTo(t_mtp4).nanoseconds)) / 1.0e6;
-                                std.debug.print("[MTP-PROF step] draft={d:.2}ms verify={d:.2}ms restore={d:.2}ms seed={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, r_ms, s_ms, d_ms + v_ms + r_ms + s_ms, keep_acc, eff_k });
+                                std.debug.print("[MTP-PROF step] draft={d:.2}ms verify={d:.2}ms ver_samp={d:.2}ms restore={d:.2}ms seed={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, sv_ms, r_ms, s_ms, d_ms + v_ms + sv_ms + r_ms + s_ms, keep_acc, eff_k });
                             }
 
                             sl.processed_pos = p_pos + keep_acc + 1;

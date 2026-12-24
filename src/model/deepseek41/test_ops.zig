@@ -3037,6 +3037,73 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
         }
     }
 
+    // Full-range [-127, 127] activations including cancellation blocks for 2rt_m4 (m=1, m=6).
+    for ([_]u32{ 1, 6 }) |m_cur| {
+        for (0..m_cur) |mi| {
+            for (0..K) |kc| {
+                const mod8 = kc % 8;
+                const val: i8 = switch (mod8) {
+                    0 => 127,
+                    1 => -119,
+                    2 => -119,
+                    3 => 119,
+                    4 => -127,
+                    5 => 119,
+                    6 => 119,
+                    else => -118,
+                };
+                x_i8_h[mi * K + kc] = if (((mi + kc / 8) % 3) == 0) val else @intCast(@as(i32, @intCast(xs32(&xs) % 255)) - 127);
+            }
+        }
+        try arena.copyIn(device, .{ .va = x_i8_d.va, .offset = x_i8_d.offset, .size = m_cur * K }, std.mem.sliceAsBytes(x_i8_h[0 .. m_cur * K]));
+        const pairs_cur = m_cur * TK;
+        const max_act_u = @min(pairs_cur, ne);
+        try launch(c, c.k.moe_bucket, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeBucketArgs{
+            .eids_va = rids_d.va,
+            .active_eids_va = act_eids_d.va,
+            .active_offs_va = act_offs_d.va,
+            .sorted_pairs_va = sorted_d.va,
+            .pairs = pairs_cur,
+            .n_experts = ne,
+        });
+        for (0..pairs_cur) |pid| {
+            const mi = pid / TK;
+            const eid: usize = @intCast(rids_h[pid]);
+            const xsc_f: f64 = x_sc_h[mi];
+            const w_slice = w_refs[eid * R * K ..][0 .. R * K];
+            for (0..R) |rn| {
+                var acc: f64 = 0.0;
+                for (0..K) |kc| {
+                    acc += w_slice[rn * K + kc] * (@as(f64, @floatFromInt(x_i8_h[mi * K + kc])) * xsc_f);
+                }
+                ref64[pid * R + rn] = acc;
+            }
+        }
+        const mb_args = abi.Hix2Ds41TrellisMoeBucketArgs{
+            .x_i8_va = x_i8_d.va,
+            .x_sc_va = x_sc_d.va,
+            .descs_va = descs_d.va,
+            .lut_e2m1_va = lut2_va,
+            .lut_e4m3_va = lut8_va,
+            .active_eids_va = act_eids_d.va,
+            .active_offs_va = act_offs_d.va,
+            .sorted_pairs_va = sorted_d.va,
+            .out_va = out_d.va,
+            .max_active_u = max_act_u,
+            .out_stride = R,
+            .expert_mod = ne,
+            .x_src_div = TK,
+            .x_is_pid = 0,
+            .use_slc = 0,
+        };
+        @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+        try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+        try launch(c, k_gemv_2rt_m4, .{ (R / 16 + 1) / 2, max_act_u, 1 }, .{ 128, 1, 1 }, mb_args);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+        const label = if (m_cur == 1) "dsv41_trellismx_metal_gemv_2rt_m4_m1_full_i8" else "dsv41_trellismx_metal_gemv_2rt_m4_m6_full_i8";
+        try report(out, label, util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+    }
+
     // 3. Coupled boundary kernels + output_accum + Metal AqlGraph single-encoder capture/replay
     {
         const bm_b: u32 = 1;
