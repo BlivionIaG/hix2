@@ -2361,7 +2361,7 @@ pub const Runner = struct {
         args: abi.Hix2Ds41MhcGatesSplitArgs,
     ) !void {
         if (!self.is_metal and self.mhc_tile_mode != .off) {
-            if (m_tokens >= 8) {
+            if (m_tokens >= 4) {
                 if (rk.k.mhc_gates_p1_gemm) |kg| {
                     var g_args = args;
                     const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
@@ -5932,7 +5932,7 @@ pub const Runner = struct {
                             .has_prev = 0,
                         });
                     }
-                    try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
+                    try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
                         .x_i8_va = rk.router_x_i8_va,
                         .x_sc_va = rk.router_x_sc_va,
                         .gate_i8_va = lay.gate_i8_va,
