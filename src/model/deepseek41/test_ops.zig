@@ -2769,6 +2769,7 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
     const k_gemv_m1_lut = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_m1_lut");
     const k_gemv_m1_2rt = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_m1_2rt");
     const k_gemv_2rt_loop = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_2rt_loop");
+    const k_gemv_2rt_m4 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_2rt_m4");
     const k_bm16 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bn64");
     const k_bm16_bk128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bk128");
     const k_bm64 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bn128");
@@ -2960,6 +2961,7 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
                 .{ .kern = k_gemv_fast, .grid_x = R / 16, .blk_x = 256, .name = "dsv41_trellismx_metal_gemv_fast_k2k3k4" },
                 .{ .kern = k_gemv_m1_lut, .grid_x = R / 16, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_m1_lut_k2k3k4" },
                 .{ .kern = k_gemv_m1_2rt, .grid_x = (R / 16 + 1) / 2, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_m1_2rt_k2k3k4" },
+                .{ .kern = k_gemv_2rt_m4, .grid_x = (R / 16 + 1) / 2, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_2rt_m4_m1_k2k3k4" },
             };
             for (m1_cases) |tc| {
                 @memset(got_h[0 .. pairs_cur * R], 0x7E00);
@@ -2976,6 +2978,7 @@ fn testTrellisMxMetalParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
                 name: []const u8,
             }{
                 .{ .kern = k_gemv_2rt_loop, .grid_x = (R / 16 + 1) / 2, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_2rt_loop_m6_k2k3k4" },
+                .{ .kern = k_gemv_2rt_m4, .grid_x = (R / 16 + 1) / 2, .blk_x = 128, .name = "dsv41_trellismx_metal_gemv_2rt_m4_m6_k2k3k4" },
                 .{ .kern = k_bm16, .grid_x = R / 64, .blk_x = 128, .name = "dsv41_trellismx_metal_nax_bm16_m6_k2k3k4" },
                 .{ .kern = k_bm16_bk128, .grid_x = R / 64, .blk_x = 256, .name = "dsv41_trellismx_metal_nax_bm16_bk128_m6_k2k3k4" },
                 .{ .kern = k_gemv_fast, .grid_x = R / 16, .blk_x = 256, .name = "dsv41_trellismx_metal_gemv_fast_m6_k2k3k4" },
@@ -3338,6 +3341,7 @@ fn benchTrellisMxMetalGate3(
     const k_gemv_m1_lut = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_m1_lut");
     const k_gemv_m1_2rt = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_m1_2rt");
     const k_gemv_2rt_loop = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_2rt_loop");
+    const k_gemv_2rt_m4 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_2rt_m4");
     const k_bm16 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bn64");
     const k_bm16_bk128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bk128");
     const k_bm64 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bn128");
@@ -3599,6 +3603,7 @@ fn benchTrellisMxMetalGate3(
     const m1_fast = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_gemv_fast, 1, I / 16, H / 16, .{ 256, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, iters);
     const m1_clut = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_gemv_m1_lut, 1, I / 16, H / 16, .{ 128, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, iters);
     const m1_2rt = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_gemv_m1_2rt, 1, (I / 16 + 1) / 2, (H / 16 + 1) / 2, .{ 128, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, iters);
+    const m1_m4 = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_gemv_2rt_m4, 1, (I / 16 + 1) / 2, (H / 16 + 1) / 2, .{ 128, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, iters);
     const m6_bm16 = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_bm16, 6, (I + 63) / 64, (H + 63) / 64, .{ 128, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, iters);
     const m6_bk128 = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_bm16_bk128, 6, (I + 63) / 64, (H + 63) / 64, .{ 256, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, iters);
     const m6_gv = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_gemv, 6, I / 16, H / 16, .{ 128, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, iters);
@@ -3651,9 +3656,21 @@ fn benchTrellisMxMetalGate3(
     try device.waitSignal(q, sig, 5_000_000_000);
     const r6_lp_ms = @as(f64, @floatFromInt(t_r6_lp.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters)));
 
+    const t_r6_m4 = std.Io.Timestamp.now(io, .awake);
+    for (0..iters) |_| {
+        mb_r6_13.descs_va = w1_dva; mb_r6_13.out_va = gate_d.va;
+        try device.submitKernelEx(q, k_gemv_2rt_m4, .{ (I / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
+        mb_r6_13.descs_va = w3_dva; mb_r6_13.out_va = up_d.va;
+        try device.submitKernelEx(q, k_gemv_2rt_m4, .{ (I / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
+        try device.submitKernelEx(q, k_gemv_2rt_m4, .{ (H / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_2), null, .{ .flush_doorbell = false });
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const r6_m4_ms = @as(f64, @floatFromInt(t_r6_m4.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters)));
+
     try out.print(
-        "  TRELLISMX_M6_REAL34u:   bm16={d:.3}ms (40L={d:.2}ms) | gemv_fast={d:.3}ms (40L={d:.2}ms) | 2rt_loop={d:.3}ms (40L={d:.2}ms)\n",
-        .{ r6_bm_ms, r6_bm_ms * 40.0, r6_gv_ms, r6_gv_ms * 40.0, r6_lp_ms, r6_lp_ms * 40.0 },
+        "  TRELLISMX_M6_REAL34u:   bm16={d:.3}ms (40L={d:.2}ms) | gemv_fast={d:.3}ms (40L={d:.2}ms) | 2rt_loop={d:.3}ms (40L={d:.2}ms) | 2rt_m4={d:.3}ms (40L={d:.2}ms)\n",
+        .{ r6_bm_ms, r6_bm_ms * 40.0, r6_gv_ms, r6_gv_ms * 40.0, r6_lp_ms, r6_lp_ms * 40.0, r6_m4_ms, r6_m4_ms * 40.0 },
     );
 
     const m256_bm128 = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_bm64, M_PF, (I + 127) / 128, (H + 127) / 128, .{ 256, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, @max(1, iters / 4));
@@ -3670,8 +3687,12 @@ fn benchTrellisMxMetalGate3(
         },
     );
     try out.print(
-        "  TRELLISMX_M1_2RT (ms):   in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n",
-        .{ m1_2rt.in_ms, m1_2rt.p13_ms, m1_2rt.int_ms, m1_2rt.p2_ms, m1_2rt.out_ms, m1_2rt.tot_ms, m1_2rt.tot_ms * 40.0 },
+        "  TRELLISMX_M1_2RT (ms):   in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n" ++
+            "  TRELLISMX_M1_M4 (ms):    in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n",
+        .{
+            m1_2rt.in_ms, m1_2rt.p13_ms, m1_2rt.int_ms, m1_2rt.p2_ms, m1_2rt.out_ms, m1_2rt.tot_ms, m1_2rt.tot_ms * 40.0,
+            m1_m4.in_ms, m1_m4.p13_ms, m1_m4.int_ms, m1_m4.p2_ms, m1_m4.out_ms, m1_m4.tot_ms, m1_m4.tot_ms * 40.0,
+        },
     );
     try out.print(
         "  TRELLISMX_M6_BM16 (ms): in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n",
