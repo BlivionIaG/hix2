@@ -1822,7 +1822,11 @@ pub fn emitMxfpGemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    hix2_kir::kir_mxfp_moe_16x128_impl<true>(args);
         \\}
         \\
-        \\extern "C" __global__ __launch_bounds__(128, 4)
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(12, 16)))
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(16, 16)))
+        \\#endif
         \\void hix2_mxfp4_gemv_f16_m8(Hix2Mxfp4GemmArgs args) {
         \\    hix2_kir::kir_mxfp4_gemv_f16_m8_impl(args);
         \\}
