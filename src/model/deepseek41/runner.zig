@@ -7144,6 +7144,17 @@ pub const Runner = struct {
         return res0;
     }
 
+    fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
+        if (self.is_metal or kv.kv_ring_active) return false;
+        const rk0 = &self.ranks[0];
+        if (rk0.w.has_offloaded_moe or rk0.w.expert_pager != null) return false;
+        return switch (self.mega_mode) {
+            .off => false,
+            .on => true,
+            .auto => rk0.is_rdna2,
+        };
+    }
+
     fn tryRunMegaDecodeM1(
         self: *Runner,
         kv: *KvState,
@@ -7152,7 +7163,7 @@ pub const Runner = struct {
         engram_buf_idx: u1,
         engram_ready: bool,
     ) !?u32 {
-        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active) return null;
+        if (!self.isMegaEnabled(kv)) return null;
         const ms = self.getOrInitMegaSessionSet(kv);
         if (ms.init_m1_failed) return null;
         if (ms.m1[0] == null) {
@@ -7227,7 +7238,7 @@ pub const Runner = struct {
         engram_ready: bool,
         out_argmax: []u32,
     ) !bool {
-        if (self.mega_mode != .on or self.is_metal or kv.kv_ring_active) return false;
+        if (!self.isMegaEnabled(kv)) return false;
         if (tokens.len == 0 or tokens.len > 8) return false;
         const use_m6 = (tokens.len <= 6);
         const ms = self.getOrInitMegaSessionSet(kv);
@@ -7421,7 +7432,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
 
-        if (tokens.len == 1 and self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null) {
+        if (tokens.len == 1 and self.isMegaEnabled(kv)) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -7541,7 +7552,7 @@ pub const Runner = struct {
         }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and !use_graph and
             start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap and
-            !(self.mega_mode == .on and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8))
+            !(self.isMegaEnabled(kv) and tokens.len <= 8))
         {
             return error.EagerDecodeForbidden;
         }
@@ -7550,7 +7561,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
         const graph_taps = (self.dspark_taps_va != 0);
-        if (self.mega_mode == .on and !self.is_metal and !kv.kv_ring_active and !rk0.w.has_offloaded_moe and rk0.w.expert_pager == null and tokens.len <= 8) {
+        if (self.isMegaEnabled(kv) and tokens.len <= 8) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8341,6 +8352,44 @@ test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guar
     const tok4 = [_]u32{ 1, 2, 3, 4 };
     var out_am: [4]u32 = undefined;
     try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardVerifyStep(&kv, &tok4, 4, null, null, &out_am));
+}
+
+test "deepseek41 isMegaEnabled auto-enables on eligible RDNA2 and respects opt-out" {
+    var w0: weights_mod.DeepSeek41Weights = undefined;
+    w0.has_offloaded_moe = false;
+    w0.expert_pager = null;
+    var ranks: [1]RankState = undefined;
+    ranks[0].w = &w0;
+    ranks[0].is_rdna2 = true;
+    var kv: KvState = undefined;
+    kv.kv_ring_active = false;
+    var rn: Runner = undefined;
+    rn.is_metal = false;
+    rn.mega_mode = .auto;
+    rn.ranks = &ranks;
+
+    // Auto enables on eligible RDNA2, disables on non-RDNA2 / Metal / KV ring / offload / pager.
+    try std.testing.expect(rn.isMegaEnabled(&kv));
+    ranks[0].is_rdna2 = false;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    rn.mega_mode = .on;
+    try std.testing.expect(rn.isMegaEnabled(&kv));
+    rn.mega_mode = .off;
+    ranks[0].is_rdna2 = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+
+    rn.mega_mode = .auto;
+    rn.is_metal = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    rn.is_metal = false;
+    kv.kv_ring_active = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    kv.kv_ring_active = false;
+    w0.has_offloaded_moe = true;
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
+    w0.has_offloaded_moe = false;
+    w0.expert_pager = @ptrFromInt(0x1000);
+    try std.testing.expect(!rn.isMegaEnabled(&kv));
 }
 
 test "deepseek41 deriveMhcNormSubChunk keeps res_va within LLC budget on gfx1030" {
