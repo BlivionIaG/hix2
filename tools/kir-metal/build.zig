@@ -3,8 +3,13 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const mod = b.createModule(.{
+    const targets_mod = b.createModule(.{
         .root_source_file = b.path("targets.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const nax_plan_mod = b.createModule(.{
+        .root_source_file = b.path("nax_plan.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -27,8 +32,9 @@ pub fn build(b: *std.Build) void {
     host_exe.use_llvm = true;
     b.installArtifact(host_exe);
 
-    const tests = b.addTest(.{ .root_module = mod });
-    const run = b.addRunArtifact(tests);
-    const step = b.step("test", "Test kir-metal targets");
-    step.dependOn(&run.step);
+    const targets_tests = b.addTest(.{ .root_module = targets_mod });
+    const nax_plan_tests = b.addTest(.{ .root_module = nax_plan_mod });
+    const step = b.step("test", "Test kir-metal targets and NAX planner");
+    step.dependOn(&b.addRunArtifact(targets_tests).step);
+    step.dependOn(&b.addRunArtifact(nax_plan_tests).step);
 }
