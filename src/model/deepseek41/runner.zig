@@ -727,6 +727,7 @@ pub const Ds41Kernels = struct {
     trellis_decode_i8_csf: ?hal.KernelDesc = null,
     trellis_gemv_bucketed: ?hal.KernelDesc = null,
     trellis_gemv_fast: ?hal.KernelDesc = null,
+    trellis_gemv_2rt_loop: ?hal.KernelDesc = null,
     trellis_moe_nax_bm16_bn64: ?hal.KernelDesc = null,
     trellis_moe_nax_bm64_bn128: ?hal.KernelDesc = null,
     trellis_moe_nax_bm64_bk128: ?hal.KernelDesc = null,
@@ -804,7 +805,8 @@ pub const Ds41Kernels = struct {
                 out.trellis_quant_i8_row = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
                 out.trellis_decode_i8_csf = try device.getKernel(tm_mod, "hix2_ds41_trellismx_decode_i8_csf");
                 out.trellis_gemv_bucketed = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
-                out.trellis_gemv_fast = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_fast");
+                out.trellis_gemv_fast = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_m1_2rt");
+                out.trellis_gemv_2rt_loop = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_2rt_loop");
                 out.trellis_moe_nax_bm16_bn64 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bn64");
                 out.trellis_moe_nax_bm64_bn128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bn128");
                 out.trellis_moe_nax_bm64_bk128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128");
@@ -5490,24 +5492,25 @@ pub const Runner = struct {
                             .pairs = pairs,
                             .n_experts = ne,
                         });
-                        const use_fast_gemv = (m_tokens <= 8);
-                        const use_bm16 = (!use_fast_gemv and m_tokens <= 8);
-                        const use_bk128_13 = (!use_fast_gemv and !use_bm16 and (inter_loc & 63) == 0 and (h & 127) == 0);
+                        const use_fast_gemv = (m_tokens == 1 and ne >= tk);
+                        const use_verify_2rt = (!use_fast_gemv and m_tokens <= 8);
+                        const use_2rt = (use_fast_gemv or use_verify_2rt);
+                        const use_bk128_13 = (!use_2rt and (inter_loc & 63) == 0 and (h & 127) == 0);
                         const k_proj_13 = if (use_fast_gemv)
                             rk.k.trellis_gemv_fast.?
-                        else if (use_bm16)
-                            rk.k.trellis_moe_nax_bm16_bn64.?
+                        else if (use_verify_2rt)
+                            rk.k.trellis_gemv_2rt_loop.?
                         else if (use_bk128_13)
                             rk.k.trellis_moe_nax_bm64_bk128.?
                         else
                             rk.k.trellis_moe_nax_bm64_bn128.?;
-                        const n_blk_13: u32 = if (use_fast_gemv)
-                            (inter_loc + 15) / 16
-                        else if (use_bm16 or use_bk128_13)
+                        const n_blk_13: u32 = if (use_2rt)
+                            (((inter_loc + 15) / 16) + 1) / 2
+                        else if (use_bk128_13)
                             (inter_loc + 63) / 64
                         else
                             (inter_loc + 127) / 128;
-                        const tg_blk_13: [3]u32 = if (use_bm16) .{ 128, 1, 1 } else .{ 256, 1, 1 };
+                        const tg_blk_13: [3]u32 = if (use_2rt) .{ 128, 1, 1 } else .{ 256, 1, 1 };
                         var mb1 = abi.Hix2Ds41TrellisMoeBucketArgs{
                             .x_i8_va = rk.x_i8_va,
                             .x_sc_va = rk.x_sc_va,
@@ -5544,22 +5547,22 @@ pub const Runner = struct {
                             .n_experts = tb.n_experts_local,
                             .silu_limit = silu_lim,
                         });
-                        const use_bk128_2 = (!use_fast_gemv and !use_bm16 and (h & 63) == 0 and (inter_loc & 127) == 0);
+                        const use_bk128_2 = (!use_2rt and (h & 63) == 0 and (inter_loc & 127) == 0);
                         const k_proj_2 = if (use_fast_gemv)
                             rk.k.trellis_gemv_fast.?
-                        else if (use_bm16)
-                            rk.k.trellis_moe_nax_bm16_bn64.?
+                        else if (use_verify_2rt)
+                            rk.k.trellis_gemv_2rt_loop.?
                         else if (use_bk128_2)
                             rk.k.trellis_moe_nax_bm64_bk128.?
                         else
                             rk.k.trellis_moe_nax_bm64_bn128.?;
-                        const n_blk_2: u32 = if (use_fast_gemv)
-                            (h + 15) / 16
-                        else if (use_bm16 or use_bk128_2)
+                        const n_blk_2: u32 = if (use_2rt)
+                            (((h + 15) / 16) + 1) / 2
+                        else if (use_bk128_2)
                             (h + 63) / 64
                         else
                             (h + 127) / 128;
-                        const tg_blk_2: [3]u32 = if (use_bm16) .{ 128, 1, 1 } else .{ 256, 1, 1 };
+                        const tg_blk_2: [3]u32 = if (use_2rt) .{ 128, 1, 1 } else .{ 256, 1, 1 };
                         try self.sub(rk, k_proj_2, .{ n_blk_2, max_act_u, 1 }, tg_blk_2, abi.Hix2Ds41TrellisMoeBucketArgs{
                             .x_i8_va = rk.x_i8_va,
                             .x_sc_va = rk.x_sc_va,

@@ -448,13 +448,14 @@ kernel void hix2_mxfp8_w8a16_gemv(
 
 // Fast m=1 MXFP8 W8A16 GEMV (4 waves = 128 threads, 2 rows/wave sharing activation reads, 32 weights/lane per group).
 // Grid: (ceil(n_rows/8), 1, 1), Block: (128, 1, 1)
-kernel void hix2_mxfp8_w8a16_gemv_fast(
-    constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
-    uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
+template <uint32_t kWaves>
+static inline void mxfp8_w8a16_gemv_fast_body(
+    constant Hix2Mxfp8GemmArgs& a,
+    uint3 gid,
+    uint3 lid) {
     const uint32_t wave = lid.x >> 5;
     const uint32_t lane = lid.x & 31u;
-    const uint32_t n0 = gid.x * 8u + wave * 2u;
+    const uint32_t n0 = gid.x * (kWaves * 2u) + wave * 2u;
     const uint32_t n1 = n0 + 1u;
     if (n0 >= a.n_rows || a.m_tokens == 0u) return;
 
@@ -596,6 +597,20 @@ kernel void hix2_mxfp8_w8a16_gemv_fast(
             }
         }
     }
+}
+
+kernel void hix2_mxfp8_w8a16_gemv_fast(
+    constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    mxfp8_w8a16_gemv_fast_body<4u>(a, gid, lid);
+}
+
+kernel void hix2_mxfp8_w8a16_gemv_fast_w1(
+    constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    mxfp8_w8a16_gemv_fast_body<1u>(a, gid, lid);
 }
 
 #if HIX2_MXFP_HAS_NAX
@@ -1608,13 +1623,10 @@ kernel void hix2_mxfp8_moe_w8a16_gemm(
 // ---------------------------------------------------------------------------
 
 // Reads MXFP8 weights ONCE across m_tokens <= 8. Grid: (ceil(n_rows/4), 1, 1), Block: (128, 1, 1).
-kernel void hix2_mxfp8_w8a16_gemv_m8(
-    constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
-    uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
-    const uint32_t wave = lid.x >> 5;
-    const uint32_t lane = lid.x & 31u;
-    const uint32_t n = gid.x * 4u + wave;
+static inline void mxfp8_w8a16_gemv_m8_row(
+    constant Hix2Mxfp8GemmArgs& a,
+    uint32_t lane,
+    uint32_t n) {
     const uint32_t m_lim = min(a.m_tokens, 8u);
     if (n >= a.n_rows || m_lim == 0u) return;
 
@@ -1632,11 +1644,58 @@ kernel void hix2_mxfp8_w8a16_gemv_m8(
     device const uint16_t* b_sc16 = reinterpret_cast<device const uint16_t*>(a.b_scale_va);
 
     float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    const bool fast_nm32 = !k_major && (gs == 32u) && ((K & 31u) == 0u) &&
+        ((reinterpret_cast<uint64_t>(a.b_q_va) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(a.a_va) & 15ull) == 0ull);
     const bool fast_nm = !k_major && ((K & 15u) == 0u) && ((gs & 15u) == 0u) &&
         ((reinterpret_cast<uint64_t>(a.b_q_va) & 15ull) == 0ull) &&
         ((reinterpret_cast<uint64_t>(a.a_va) & 15ull) == 0ull);
 
-    if (fast_nm) {
+    if (fast_nm32) {
+        device const uint4* b_q4 = reinterpret_cast<device const uint4*>(b_q + uint64_t(n) * K);
+        for (uint32_t g = lane; g < groups; g += 32u) {
+            const uint4 bw0 = b_q4[g * 2u + 0u];
+            const uint4 bw1 = b_q4[g * 2u + 1u];
+            const uint64_t sidx = uint64_t(n_sc) * groups + g;
+            const uint32_t sraw = (a.scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[sidx]) : uint32_t(b_sc8[sidx]);
+            const float w_scale = mxfp_scale_w8a16_f32(a.scale_mode, sraw);
+            uint32_t bh0, bh1, bh2, bh3, bh4, bh5, bh6, bh7, bh8, bh9, bha, bhb, bhc, bhd, bhe, bhf;
+            mxfp8_e4m3x4_to_raw_h2(bw0.x, bh0, bh1);
+            mxfp8_e4m3x4_to_raw_h2(bw0.y, bh2, bh3);
+            mxfp8_e4m3x4_to_raw_h2(bw0.z, bh4, bh5);
+            mxfp8_e4m3x4_to_raw_h2(bw0.w, bh6, bh7);
+            mxfp8_e4m3x4_to_raw_h2(bw1.x, bh8, bh9);
+            mxfp8_e4m3x4_to_raw_h2(bw1.y, bha, bhb);
+            mxfp8_e4m3x4_to_raw_h2(bw1.z, bhc, bhd);
+            mxfp8_e4m3x4_to_raw_h2(bw1.w, bhe, bhf);
+            const uint32_t k_off = g * 32u;
+            for (uint32_t m = 0u; m < m_lim; ++m) {
+                device const uint4* ar4 = reinterpret_cast<device const uint4*>(a16 + uint64_t(m) * K + k_off);
+                const uint4 a0 = ar4[0];
+                const uint4 a1 = ar4[1];
+                const uint4 a2 = ar4[2];
+                const uint4 a3 = ar4[3];
+                float cdot = 0.0f;
+                cdot = hix2_dot2_u32(bh0, a0.x, cdot);
+                cdot = hix2_dot2_u32(bh1, a0.y, cdot);
+                cdot = hix2_dot2_u32(bh2, a0.z, cdot);
+                cdot = hix2_dot2_u32(bh3, a0.w, cdot);
+                cdot = hix2_dot2_u32(bh4, a1.x, cdot);
+                cdot = hix2_dot2_u32(bh5, a1.y, cdot);
+                cdot = hix2_dot2_u32(bh6, a1.z, cdot);
+                cdot = hix2_dot2_u32(bh7, a1.w, cdot);
+                cdot = hix2_dot2_u32(bh8, a2.x, cdot);
+                cdot = hix2_dot2_u32(bh9, a2.y, cdot);
+                cdot = hix2_dot2_u32(bha, a2.z, cdot);
+                cdot = hix2_dot2_u32(bhb, a2.w, cdot);
+                cdot = hix2_dot2_u32(bhc, a3.x, cdot);
+                cdot = hix2_dot2_u32(bhd, a3.y, cdot);
+                cdot = hix2_dot2_u32(bhe, a3.z, cdot);
+                cdot = hix2_dot2_u32(bhf, a3.w, cdot);
+                acc[m] = fma(cdot, w_scale, acc[m]);
+            }
+        }
+    } else if (fast_nm) {
         device const uint4* b_q4 = reinterpret_cast<device const uint4*>(b_q + uint64_t(n) * K);
         const uint32_t k_chunks = K >> 4;
         const uint32_t c_per_g = gs >> 4;
@@ -1690,6 +1749,22 @@ kernel void hix2_mxfp8_w8a16_gemv_m8(
             else reinterpret_cast<device uint16_t*>(a.c_va)[oidx] = hix2_f2h_bits(s);
         }
     }
+}
+
+kernel void hix2_mxfp8_w8a16_gemv_m8(
+    constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t wave = lid.x >> 5;
+    const uint32_t lane = lid.x & 31u;
+    mxfp8_w8a16_gemv_m8_row(a, lane, gid.x * 4u + wave);
+}
+
+kernel void hix2_mxfp8_w8a16_gemv_m8_w1(
+    constant Hix2Mxfp8GemmArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    mxfp8_w8a16_gemv_m8_row(a, lid.x & 31u, gid.x);
 }
 
 // Reads MXFP4 weights ONCE across m_tokens <= 8. Grid: (ceil(n_rows/4), 1, 1), Block: (128, 1, 1).
