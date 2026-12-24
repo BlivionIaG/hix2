@@ -2347,10 +2347,14 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
         #pragma unroll
         for (uint32_t half = 0u; half < 2u; ++half) {
             const uint32_t off = half * 4u;
-            const float4 r0 = (hc > 0u) ? *reinterpret_cast<G_CPTR(float4)>(res + off) : make_float4(0.f, 0.f, 0.f, 0.f);
-            const float4 r1 = (hc > 1u) ? *reinterpret_cast<G_CPTR(float4)>(res + h + off) : make_float4(0.f, 0.f, 0.f, 0.f);
-            const float4 r2 = (hc > 2u) ? *reinterpret_cast<G_CPTR(float4)>(res + static_cast<uint64_t>(2u) * h + off) : make_float4(0.f, 0.f, 0.f, 0.f);
-            const float4 r3 = (hc > 3u) ? *reinterpret_cast<G_CPTR(float4)>(res + static_cast<uint64_t>(3u) * h + off) : make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 r0 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 r1 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 r2 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 r3 = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (hc > 0u) r0 = *reinterpret_cast<G_CPTR(float4)>(res + off);
+            if (hc > 1u) r1 = *reinterpret_cast<G_CPTR(float4)>(res + h + off);
+            if (hc > 2u) r2 = *reinterpret_cast<G_CPTR(float4)>(res + static_cast<uint64_t>(2u) * h + off);
+            if (hc > 3u) r3 = *reinterpret_cast<G_CPTR(float4)>(res + static_cast<uint64_t>(3u) * h + off);
             for (uint32_t j = 0u; j < hc && j < 4u; ++j) {
                 const float gj_d = g[4u + j];
                 const float g0 = g[8u + 0u + j], g1 = g[8u + 4u + j], g2 = g[8u + 8u + j], g3 = g[8u + 12u + j];
@@ -2419,9 +2423,12 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
             for (uint32_t i = gid; i < my_n4f; i += gstride) {
                 float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
                 for (uint32_t lj = 0u; lj < G; ++lj) {
-                    const uint2 v2 = (lj == topo.local_rank)
-                        ? self2[my_u2_off + i]
-                        : reinterpret_cast<G_CPTR(uint2)>(mine_p1 + static_cast<uint64_t>(topo.group_base + lj) * max_bytes)[i];
+                    uint2 v2;
+                    if (lj == topo.local_rank) {
+                        v2 = self2[my_u2_off + i];
+                    } else {
+                        v2 = reinterpret_cast<G_CPTR(uint2)>(mine_p1 + static_cast<uint64_t>(topo.group_base + lj) * max_bytes)[i];
+                    }
                     float f0, f1, f2, f3;
                     hix2_unpack_h2_word(v2.x, f0, f1);
                     hix2_unpack_h2_word(v2.y, f2, f3);
@@ -2491,9 +2498,12 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
             for (uint32_t idx8 = gid; idx8 < tot_u4; idx8 += gstride) {
                 const uint32_t owner_l = (idx8 * 8u) / chunk_elems;
                 const uint32_t loc_i = idx8 - (owner_l * (chunk_elems >> 3));
-                const uint4 dv_pk = (owner_l == topo.local_rank)
-                    ? self_delta4[idx8]
-                    : reinterpret_cast<G_CPTR(uint4)>(mine_p3 + static_cast<uint64_t>(topo.group_base + owner_l) * max_bytes)[loc_i];
+                uint4 dv_pk;
+                if (owner_l == topo.local_rank) {
+                    dv_pk = self_delta4[idx8];
+                } else {
+                    dv_pk = reinterpret_cast<G_CPTR(uint4)>(mine_p3 + static_cast<uint64_t>(topo.group_base + owner_l) * max_bytes)[loc_i];
+                }
                 combine_u4(idx8, dv_pk);
             }
             return;
@@ -2514,7 +2524,12 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
             float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
             if (IsTp && ps != nullptr) {
                 for (uint32_t j = 0u; j < world; ++j) {
-                    const uint4 v4 = (j == rank) ? self4[idx8] : mine4[static_cast<uint64_t>(j) * max_u4 + idx8];
+                    uint4 v4;
+                    if (j == rank) {
+                        v4 = self4[idx8];
+                    } else {
+                        v4 = mine4[static_cast<uint64_t>(j) * max_u4 + idx8];
+                    }
                     float f0, f1;
                     hix2_unpack_h2_word(v4.x, f0, f1); a[0] += f0; a[1] += f1;
                     hix2_unpack_h2_word(v4.y, f0, f1); a[2] += f0; a[3] += f1;
