@@ -122,14 +122,21 @@ __device__ __forceinline__ void dsv41_megakernel_body(
 
         if (cmd == HIX2_DS41_MEGA_CMD_SHUTDOWN || cmd == HIX2_DS41_MEGA_CMD_NONE) {
             lp.phase = kPhDone;
-        } else if (run_embed != 0u) {
-            lp.phase = kPhEmbed;
-        } else if (l_begin < l_end) {
-            lp.phase = kPhEngram;
-        } else if (run_lm != 0u) {
-            lp.phase = kPhFinalCollapse;
         } else {
-            lp.phase = kPhDone;
+            if constexpr (EnableProfile) {
+                if (st0->profile_va != 0ull && blockIdx.x == 0u) {
+                    reinterpret_cast<G_PTR(uint64_t)>(st0->profile_va)[31] = lp.t0_clk;
+                }
+            }
+            if (run_embed != 0u) {
+                lp.phase = kPhEmbed;
+            } else if (l_begin < l_end) {
+                lp.phase = kPhEngram;
+            } else if (run_lm != 0u) {
+                lp.phase = kPhFinalCollapse;
+            } else {
+                lp.phase = kPhDone;
+            }
         }
     }
     __syncthreads();
@@ -241,6 +248,12 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 break;
             }
             case kPhV6Dispatch: {
+                uint64_t v6_t0 = 0ull;
+                if constexpr (EnableProfile) {
+                    if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                        v6_t0 = gpu_wall_clock64();
+                    }
+                }
                 phase_v6_dispatch_site<IsTp, MaxM>(lp, smem);
                 G_CPTR(Hix2Ds41MegaState) st_p = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
                 const uint32_t site_p = hix2_uniform_u32<false>(lp.v6_site);
@@ -260,6 +273,11 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                     }
                 } else {
                     grid_sync(true, false);
+                }
+                if constexpr (EnableProfile) {
+                    if (st_p->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u && site_p <= kSiteLmHead) {
+                        reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va)[9u + site_p] += (gpu_wall_clock64() - v6_t0);
+                    }
                 }
                 if (static_cast<uint32_t>(threadIdx.x) == 0u) {
                     if (site_p == kSiteWqB) {
@@ -742,7 +760,7 @@ HIX2_DS41_MEGA_KERNEL(hix2_dsv41_decode_megakernel_v6, Hix2Ds41MegaLaunchArgs, l
 }
 
 HIX2_DS41_MEGA_KERNEL(hix2_dsv41_decode_megakernel_v6_tp, Hix2Ds41MegaLaunchArgs, launch_args) {
-    dsv41_megakernel_body<false, 1u, true, false, ds41_mega::kSliceAll>(launch_args.state_va);
+    dsv41_megakernel_body<false, 1u, true, true, ds41_mega::kSliceAll>(launch_args.state_va);
 }
 
 HIX2_DS41_MEGA_KERNEL(hix2_dsv41_decode_slice_v6_tp, Hix2Ds41MegaSliceArgs, slice_args) {
@@ -755,7 +773,7 @@ HIX2_DS41_MEGA_KERNEL(hix2_dsv41_decode_slice_v6_tp, Hix2Ds41MegaSliceArgs, slic
 }
 
 HIX2_DS41_MEGA_KERNEL(hix2_dsv41_verify_megakernel_v6_tp_m6, Hix2Ds41MegaLaunchArgs, launch_args) {
-    dsv41_megakernel_body<true, 6u, true, false, ds41_mega::kSliceAll>(launch_args.state_va);
+    dsv41_megakernel_body<true, 6u, true, true, ds41_mega::kSliceAll>(launch_args.state_va);
 }
 
 HIX2_DS41_MEGA_KERNEL(hix2_dsv41_verify_megakernel_v6_tp_m8, Hix2Ds41MegaLaunchArgs, launch_args) {

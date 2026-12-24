@@ -11753,7 +11753,39 @@ fn compareLogitsRow(a: []const f32, b: []const f32) struct { max_abs: f32, cosin
 /// Fast (~2s boot, zero 200 GB load) synthetic TP=1..8 DeepSeek-V4.1 megakernel vs AQL-graph
 /// parity check and m=1 / m=6 latency benchmark using real model dims, asymmetric
 /// shared_expert [384,384,256x6], and mixed-rate cid5/cid6/{1,2,33} + uniform {17,23} tiles.
-pub fn runBenchDeepSeek41Mega(
+const SynthMegaTiming = struct {
+    aql_m1_ms: f64,
+    mega_m1_ms: f64,
+    aql_m6_ms: f64,
+    mega_m6_ms: f64,
+    ok: bool,
+};
+
+fn printMegaProfileBuckets(out: anytype, label: []const u8, prof: [32]u64, ticks_per_ms: f64) !void {
+    const ph_names = [_][]const u8{
+        "embed", "engram", "attn_mhc", "qr_kv", "comp_idx", "mla", "wo_ar1", "ffn_ar2", "lm_head",
+    };
+    const site_names = [_][]const u8{
+        "qkv", "wqb", "comp", "idx_wk", "idx_wqb", "wo_a", "wo_b", "sh_w13", "moe_w13", "moe_w2", "lm_v6",
+    };
+    var ph_sum: f64 = 0.0;
+    try out.print("  PROFILE {s} (ms):\n    phases:", .{label});
+    for (ph_names, 0..) |nm, bi| {
+        const ms = @as(f64, @floatFromInt(prof[bi])) / ticks_per_ms;
+        ph_sum += ms;
+        if (ms > 0.001) try out.print(" {s}={d:.3}", .{ nm, ms });
+    }
+    try out.print(" | sum={d:.3}\n    v6_sites:", .{ph_sum});
+    var site_sum: f64 = 0.0;
+    for (site_names, 0..) |nm, si| {
+        const ms = @as(f64, @floatFromInt(prof[9 + si])) / ticks_per_ms;
+        site_sum += ms;
+        if (ms > 0.001) try out.print(" {s}={d:.3}", .{ nm, ms });
+    }
+    try out.print(" | v6_sum={d:.3}\n", .{site_sum});
+}
+
+fn runBenchDeepSeek41MegaCase(
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
@@ -11763,22 +11795,23 @@ pub fn runBenchDeepSeek41Mega(
     sig: *hal.Signal,
     hsaco_dir: []const u8,
     mem_kind: hal.MemKind,
-    iters_in: u32,
+    n_layers: u32,
+    iters: usize,
+    want_parity: bool,
+    want_profile: bool,
     out: anytype,
-) !void {
+) !SynthMegaTiming {
     const ds41_cfg = @import("config.zig");
     const weights_mod = @import("weights.zig");
     const runner_mod = @import("runner.zig");
     const megakernel_mod = @import("megakernel.zig");
 
     const world: usize = gpu_list.len;
-    if (world == 0 or world > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
-    const iters: usize = @max(@as(usize, iters_in), 5);
     const warmup: usize = 3;
 
     var mc = ds41_cfg.defaultModelConfig();
     mc.quant_format = .hi2_v6_0;
-    mc.num_hidden_layers = 4;
+    mc.num_hidden_layers = n_layers;
     mc.hidden_size = 5120;
     mc.hc_count = 4;
     mc.hc_sinkhorn_iters = 20;
@@ -11812,7 +11845,7 @@ pub fn runBenchDeepSeek41Mega(
     mc.index_source_layer_ids_len = 2;
     mc.index_source_layer_ids[0] = 0;
     mc.index_source_layer_ids[1] = 2;
-    mc.compress_ratios_len = 4;
+    mc.compress_ratios_len = @intCast(@min(@as(usize, n_layers), mc.compress_ratios.len));
     mc.compress_ratios = @splat(0);
     mc.compress_ratios[0] = 1;
     mc.compress_ratios[2] = 2;
@@ -11848,8 +11881,8 @@ pub fn runBenchDeepSeek41Mega(
         const sh_loc: u32 = plan.shared_inter_local;
         const ne_loc: u32 = plan.n_experts_local;
 
-        // Generous per-rank globals & layer arenas (exact usage well under caps for L=4, E=64).
-        const glob_bytes: usize = (@as(usize, 4096) + v_loc) * h * 2 + h * 4 + 16 * 1024 * 1024;
+        // Size embed arena with full mc.vocab_size (fixed from hardcoded 4096).
+        const glob_bytes: usize = (@as(usize, mc.vocab_size) + v_loc) * h * 2 + h * 4 + 16 * 1024 * 1024;
         var g_arena = try arena_mod.VramArena.init(device, dev_i, glob_bytes, mem_kind);
         errdefer g_arena.deinit(device);
 
@@ -11868,7 +11901,7 @@ pub fn runBenchDeepSeek41Mega(
 
         for (0..mc.num_hidden_layers) |li| {
             const l_u32: u32 = @intCast(li);
-            const lay_bytes: usize = 512 * 1024 * 1024;
+            const lay_bytes: usize = 256 * 1024 * 1024;
             var l_arena = try arena_mod.VramArena.init(device, dev_i, lay_bytes, mem_kind);
             errdefer l_arena.deinit(device);
             const ls: u32 = 0x10000 * @as(u32, @intCast(li + 1)) + @as(u32, @intCast(ri)) * 97;
@@ -12043,13 +12076,21 @@ pub fn runBenchDeepSeek41Mega(
         .prefill_nax_min_m = 16,
         .nax_row_chunk = 2048,
         .allow_no_engram = true,
+        .min_verify_logits_cap = 8,
     };
     const dev_indices = try allocator.alloc(u32, world);
     defer allocator.free(dev_indices);
     for (0..world) |ri| dev_indices[ri] = @intCast(ri);
 
+    var prof_buf: ?hal.GpuBuf = null;
+    defer if (prof_buf) |pb| device.freeMem(pb);
     var rn = try runner_mod.Runner.initEx(allocator, io, device, topo, dev_indices, q, sig, hsaco_dir, mem_kind, w_ptrs, rcfg);
     defer rn.deinit();
+    if (want_profile) {
+        const pb = try device.allocMem(0, 32 * 8, .device_uncached);
+        prof_buf = pb;
+        rn.mega_profile_va = pb.va;
+    }
     var kv = try runner_mod.KvState.initEx(device, dev_indices, mem_kind, &mc, rcfg);
     defer kv.deinit(device);
 
@@ -12085,66 +12126,95 @@ pub fn runBenchDeepSeek41Mega(
         }
     }.run;
 
-    const v_sz: usize = mc.vocab_size;
-    const aql_l6 = try allocator.alloc(f32, 6 * v_sz);
-    defer allocator.free(aql_l6);
-    const mega_l6 = try allocator.alloc(f32, 6 * v_sz);
-    defer allocator.free(mega_l6);
+    var ok_all = true;
+    const vtok6 = [_]u32{ 17, 29, 43, 59, 71, 83 };
     var am_aql: [6]u32 = undefined;
     var am_mega: [6]u32 = undefined;
-    var ok_all = true;
 
-    // 1. m=1 parity at pos=132 (even) and pos=133 (odd: exercises partial_kv / compress_pool).
-    for ([_]u32{ 132, 133 }) |pos| {
-        const tok = [_]u32{@intCast(pos + 7)};
+    if (want_parity) {
+        const v_sz: usize = mc.vocab_size;
+        const aql_l6 = try allocator.alloc(f32, 6 * v_sz);
+        defer allocator.free(aql_l6);
+        const mega_l6 = try allocator.alloc(f32, 6 * v_sz);
+        defer allocator.free(mega_l6);
+
+        // 1. m=1 parity at pos=132 (even) and pos=133 (odd: exercises partial_kv / compress_pool).
+        for ([_]u32{ 132, 133 }) |pos| {
+            const tok = [_]u32{@intCast(pos + 7)};
+            try restoreKv(device, &kv, kv_snaps);
+            rn.mega_mode = .off;
+            try rn.forwardVerifyStep(&kv, &tok, pos, null, aql_l6[0..v_sz], am_aql[0..1]);
+
+            try restoreKv(device, &kv, kv_snaps);
+            rn.mega_mode = .on;
+            const steps0 = rn.total_megakernel_steps;
+            try rn.forwardVerifyStep(&kv, &tok, pos, null, mega_l6[0..v_sz], am_mega[0..1]);
+            const steps_d = rn.total_megakernel_steps - steps0;
+            const cmp = compareLogitsRow(aql_l6[0..v_sz], mega_l6[0..v_sz]);
+            const pass = cmp.finite and steps_d == 1 and cmp.cosine > 0.999 and cmp.argmax_a == cmp.argmax_b;
+            if (!pass) ok_all = false;
+            try out.print(
+                "  PARITY m=1 pos={d}: steps={d} max_abs={e:.4} cos={d:.6} top1=({d} vs {d}) finite={} -> {s}\n",
+                .{ pos, steps_d, cmp.max_abs, cmp.cosine, cmp.argmax_a, cmp.argmax_b, cmp.finite, if (pass) "PASS" else "FAIL" },
+            );
+        }
+
+        // 2. m=6 verify parity at pos=132 (contiguous immediately after prompt[0..132], zero stale KV).
         try restoreKv(device, &kv, kv_snaps);
         rn.mega_mode = .off;
-        try rn.forwardVerifyStep(&kv, &tok, pos, null, aql_l6[0..v_sz], am_aql[0..1]);
-
+        try rn.forwardVerifyStep(&kv, &vtok6, 132, null, aql_l6, &am_aql);
         try restoreKv(device, &kv, kv_snaps);
         rn.mega_mode = .on;
-        const steps0 = rn.total_megakernel_steps;
-        try rn.forwardVerifyStep(&kv, &tok, pos, null, mega_l6[0..v_sz], am_mega[0..1]);
-        const steps_d = rn.total_megakernel_steps - steps0;
-        const cmp = compareLogitsRow(aql_l6[0..v_sz], mega_l6[0..v_sz]);
-        const pass = cmp.finite and steps_d == 1 and cmp.cosine > 0.999 and cmp.argmax_a == cmp.argmax_b;
-        if (!pass) ok_all = false;
+        const vsteps0 = rn.total_megakernel_steps;
+        try rn.forwardVerifyStep(&kv, &vtok6, 132, null, mega_l6, &am_mega);
+        const vsteps_d = rn.total_megakernel_steps - vsteps0;
+        var v6_min_cos: f64 = 1.0;
+        var v6_max_abs: f32 = 0.0;
+        var v6_match: usize = 0;
+        var v6_finite = true;
+        for (0..6) |ti| {
+            const cmp = compareLogitsRow(aql_l6[ti * v_sz ..][0..v_sz], mega_l6[ti * v_sz ..][0..v_sz]);
+            if (!cmp.finite) v6_finite = false;
+            if (cmp.cosine < v6_min_cos) v6_min_cos = cmp.cosine;
+            if (cmp.max_abs > v6_max_abs) v6_max_abs = cmp.max_abs;
+            if (cmp.argmax_a == cmp.argmax_b) v6_match += 1;
+            try out.print(
+                "    m=6 ti={d} pos={d}: max_abs={e:.4} cos={d:.6} top1=({d} vs {d})\n",
+                .{ ti, 132 + ti, cmp.max_abs, cmp.cosine, cmp.argmax_a, cmp.argmax_b },
+            );
+        }
+        const v6_pass = v6_finite and vsteps_d == 1 and v6_min_cos > 0.999 and v6_match == 6;
+        if (!v6_pass) ok_all = false;
         try out.print(
-            "  PARITY m=1 pos={d}: steps={d} max_abs={e:.4} cos={d:.6} top1=({d} vs {d}) finite={} -> {s}\n",
-            .{ pos, steps_d, cmp.max_abs, cmp.cosine, cmp.argmax_a, cmp.argmax_b, cmp.finite, if (pass) "PASS" else "FAIL" },
+            "  PARITY m=6 pos=132: steps={d} max_abs={e:.4} min_cos={d:.6} top1_match={d}/6 finite={} -> {s}\n",
+            .{ vsteps_d, v6_max_abs, v6_min_cos, v6_match, v6_finite, if (v6_pass) "PASS" else "FAIL" },
+        );
+
+        // Cross-check AQL m=6 vs sequential AQL 6x(m=1) to isolate AQL batching vs megakernel.
+        const seq_l6 = try allocator.alloc(f32, 6 * v_sz);
+        defer allocator.free(seq_l6);
+        try restoreKv(device, &kv, kv_snaps);
+        rn.mega_mode = .off;
+        for (0..6) |ti| {
+            var am1: [1]u32 = undefined;
+            try rn.forwardVerifyStep(&kv, vtok6[ti .. ti + 1], 132 + @as(u32, @intCast(ti)), null, seq_l6[ti * v_sz ..][0..v_sz], &am1);
+        }
+        var seq_min_cos: f64 = 1.0;
+        var seq_max_abs: f32 = 0.0;
+        var seq_match_mega: usize = 0;
+        for (0..6) |ti| {
+            const cmp = compareLogitsRow(seq_l6[ti * v_sz ..][0..v_sz], mega_l6[ti * v_sz ..][0..v_sz]);
+            if (cmp.cosine < seq_min_cos) seq_min_cos = cmp.cosine;
+            if (cmp.max_abs > seq_max_abs) seq_max_abs = cmp.max_abs;
+            if (cmp.argmax_a == cmp.argmax_b) seq_match_mega += 1;
+        }
+        try out.print(
+            "  PARITY m=6 vs AQL_6x(m=1): max_abs={e:.4} min_cos={d:.6} top1_match={d}/6\n",
+            .{ seq_max_abs, seq_min_cos, seq_match_mega },
         );
     }
 
-    // 2. m=6 verify parity at pos=134.
-    const vtok6 = [_]u32{ 17, 29, 43, 59, 71, 83 };
-    try restoreKv(device, &kv, kv_snaps);
-    rn.mega_mode = .off;
-    try rn.forwardVerifyStep(&kv, &vtok6, 134, null, aql_l6, &am_aql);
-    try restoreKv(device, &kv, kv_snaps);
-    rn.mega_mode = .on;
-    const vsteps0 = rn.total_megakernel_steps;
-    try rn.forwardVerifyStep(&kv, &vtok6, 134, null, mega_l6, &am_mega);
-    const vsteps_d = rn.total_megakernel_steps - vsteps0;
-    var v6_min_cos: f64 = 1.0;
-    var v6_max_abs: f32 = 0.0;
-    var v6_match: usize = 0;
-    var v6_finite = true;
-    for (0..6) |ti| {
-        const cmp = compareLogitsRow(aql_l6[ti * v_sz ..][0..v_sz], mega_l6[ti * v_sz ..][0..v_sz]);
-        if (!cmp.finite) v6_finite = false;
-        if (cmp.cosine < v6_min_cos) v6_min_cos = cmp.cosine;
-        if (cmp.max_abs > v6_max_abs) v6_max_abs = cmp.max_abs;
-        if (cmp.argmax_a == cmp.argmax_b) v6_match += 1;
-    }
-    const v6_pass = v6_finite and vsteps_d == 1 and v6_min_cos > 0.999 and v6_match == 6;
-    if (!v6_pass) ok_all = false;
-    try out.print(
-        "  PARITY m=6 pos=134: steps={d} max_abs={e:.4} min_cos={d:.6} top1_match={d}/6 finite={} -> {s}\n",
-        .{ vsteps_d, v6_max_abs, v6_min_cos, v6_match, v6_finite, if (v6_pass) "PASS" else "FAIL" },
-    );
-
-    // 3. Latency timing (4-layer measured + 40-layer linear extrapolation).
-    const scale_40: f64 = 40.0 / @as(f64, @floatFromInt(mc.num_hidden_layers));
+    // 3. Latency timing (exact per-layer measurement; caller computes L=4/L=8 slope).
     const bench_m1 = struct {
         fn run(io_i: std.Io, r: *runner_mod.Runner, kvs: *runner_mod.KvState, mode: util.env.AutoToggle, wu: usize, it: usize) !f64 {
             r.mega_mode = mode;
@@ -12158,9 +12228,9 @@ pub fn runBenchDeepSeek41Mega(
     const bench_m6 = struct {
         fn run(io_i: std.Io, r: *runner_mod.Runner, kvs: *runner_mod.KvState, mode: util.env.AutoToggle, tok6: []const u32, am6: []u32, wu: usize, it: usize) !f64 {
             r.mega_mode = mode;
-            for (0..wu) |_| try r.forwardVerifyStep(kvs, tok6, 134, null, null, am6);
+            for (0..wu) |_| try r.forwardVerifyStep(kvs, tok6, 132, null, null, am6);
             const t0 = std.Io.Timestamp.now(io_i, .awake);
-            for (0..it) |_| try r.forwardVerifyStep(kvs, tok6, 134, null, null, am6);
+            for (0..it) |_| try r.forwardVerifyStep(kvs, tok6, 132, null, null, am6);
             return @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io_i, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(it)));
         }
     }.run;
@@ -12170,29 +12240,90 @@ pub fn runBenchDeepSeek41Mega(
     const aql_m6_ms = try bench_m6(io, &rn, &kv, .off, &vtok6, &am_aql, warmup, iters);
     const mega_m6_ms = try bench_m6(io, &rn, &kv, .on, &vtok6, &am_mega, warmup, iters);
     try out.print(
-        "  LATENCY (iters={d}):\n" ++
-            "    AQL  m=1: {d:.3} ms/4L  | ~{d:.2} ms/40L ({d:.1} tok/s)\n" ++
-            "    MEGA m=1: {d:.3} ms/4L  | ~{d:.2} ms/40L ({d:.1} tok/s) | speedup={d:.2}x\n" ++
-            "    AQL  m=6: {d:.3} ms/4L  | ~{d:.2} ms/40L\n" ++
-            "    MEGA m=6: {d:.3} ms/4L  | ~{d:.2} ms/40L | speedup={d:.2}x\n" ++
-            "    total_megakernel_steps={d}\n",
+        "  LATENCY (L={d}, iters={d}): AQL m=1={d:.3}ms MEGA m=1={d:.3}ms ({d:.2}x) | AQL m=6={d:.3}ms MEGA m=6={d:.3}ms ({d:.2}x) | mega_steps={d}\n",
         .{
+            n_layers,
             iters,
             aql_m1_ms,
-            aql_m1_ms * scale_40,
-            1000.0 / (aql_m1_ms * scale_40),
             mega_m1_ms,
-            mega_m1_ms * scale_40,
-            1000.0 / (mega_m1_ms * scale_40),
             aql_m1_ms / mega_m1_ms,
             aql_m6_ms,
-            aql_m6_ms * scale_40,
             mega_m6_ms,
-            mega_m6_ms * scale_40,
             aql_m6_ms / mega_m6_ms,
             rn.total_megakernel_steps,
         },
     );
+
+    if (prof_buf) |pb| {
+        const zeros: [32]u64 = @splat(0);
+        var prof_out: [32]u64 = @splat(0);
+        const tpm: f64 = 100_000.0; // gfx1030 wall-clock 100 MHz (100,000 ticks/ms)
+        rn.mega_mode = .on;
+        try restoreKv(device, &kv, kv_snaps);
+        try device.copyH2D(pb, 0, std.mem.sliceAsBytes(&zeros));
+        const tok1 = [_]u32{42};
+        _ = try rn.forwardStep(&kv, &tok1, 132, null, false);
+        try device.copyD2H(std.mem.sliceAsBytes(&prof_out), pb, 0);
+        try printMegaProfileBuckets(out, if (n_layers == 4) "m=1 (L=4)" else "m=1 (L=8)", prof_out, tpm);
+
+        try restoreKv(device, &kv, kv_snaps);
+        try device.copyH2D(pb, 0, std.mem.sliceAsBytes(&zeros));
+        try rn.forwardVerifyStep(&kv, &vtok6, 132, null, null, &am_mega);
+        try device.copyD2H(std.mem.sliceAsBytes(&prof_out), pb, 0);
+        try printMegaProfileBuckets(out, if (n_layers == 4) "m=6 (L=4)" else "m=6 (L=8)", prof_out, tpm);
+    }
     try out.flush();
-    if (!ok_all) return error.MegakernelParityMismatch;
+    return .{
+        .aql_m1_ms = aql_m1_ms,
+        .mega_m1_ms = mega_m1_ms,
+        .aql_m6_ms = aql_m6_ms,
+        .mega_m6_ms = mega_m6_ms,
+        .ok = ok_all,
+    };
+}
+
+pub fn runBenchDeepSeek41Mega(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    topo: hal.TopologyInfo,
+    gpu_list: []const u32,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    iters_in: u32,
+    out: anytype,
+) !void {
+    if (gpu_list.len == 0 or gpu_list.len > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
+    const iters: usize = @max(@as(usize, iters_in), 5);
+    const r4 = try runBenchDeepSeek41MegaCase(allocator, io, device, topo, gpu_list, q, sig, hsaco_dir, mem_kind, 4, iters, true, true, out);
+    const r8 = try runBenchDeepSeek41MegaCase(allocator, io, device, topo, gpu_list, q, sig, hsaco_dir, mem_kind, 8, iters, false, false, out);
+
+    const extrap = struct {
+        fn calc(t4: f64, t8: f64) struct { fixed: f64, slope: f64, t40: f64 } {
+            const slope = (t8 - t4) / 4.0;
+            const fixed = t4 - 4.0 * slope;
+            return .{ .fixed = fixed, .slope = slope, .t40 = fixed + 40.0 * slope };
+        }
+    }.calc;
+    const em1_a = extrap(r4.aql_m1_ms, r8.aql_m1_ms);
+    const em1_m = extrap(r4.mega_m1_ms, r8.mega_m1_ms);
+    const em6_a = extrap(r4.aql_m6_ms, r8.aql_m6_ms);
+    const em6_m = extrap(r4.mega_m6_ms, r8.mega_m6_ms);
+    try out.print(
+        "  SLOPE EXTRAP (L=4 vs L=8 -> 40L = fixed + 40*slope):\n" ++
+            "    AQL  m=1: fixed={d:.3}ms slope={d:.3}ms/L -> ~{d:.2} ms/40L ({d:.1} tok/s)\n" ++
+            "    MEGA m=1: fixed={d:.3}ms slope={d:.3}ms/L -> ~{d:.2} ms/40L ({d:.1} tok/s) | speedup={d:.2}x\n" ++
+            "    AQL  m=6: fixed={d:.3}ms slope={d:.3}ms/L -> ~{d:.2} ms/40L\n" ++
+            "    MEGA m=6: fixed={d:.3}ms slope={d:.3}ms/L -> ~{d:.2} ms/40L | speedup={d:.2}x\n",
+        .{
+            em1_a.fixed,           em1_a.slope, em1_a.t40,   1000.0 / em1_a.t40,
+            em1_m.fixed,           em1_m.slope, em1_m.t40,   1000.0 / em1_m.t40,
+            em1_a.t40 / em1_m.t40, em6_a.fixed, em6_a.slope, em6_a.t40,
+            em6_m.fixed,           em6_m.slope, em6_m.t40,   em6_a.t40 / em6_m.t40,
+        },
+    );
+    try out.flush();
+    if (!r4.ok or !r8.ok) return error.MegakernelParityMismatch;
 }
