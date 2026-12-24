@@ -173,16 +173,6 @@ pub const PrepareHandle = struct {
     last_write: ?LastDescWrite = null,
 };
 
-/// Returns the per-wave expert budget for ping-pong A/B wave overlap.
-/// When `uniq_n > slot_budget` and at least 2 VRAM slots exist, splits slots into
-/// two banks so wave `w+1` H2D overlaps wave `w` compute without evicting pinned slots.
-pub fn pingPongWaveSize(uniq_n: usize, slot_budget: usize) usize {
-    if (slot_budget >= 2 and uniq_n > slot_budget) {
-        return @max(@as(usize, 1), slot_budget / 2);
-    }
-    return slot_budget;
-}
-
 /// Generic 3-tier MoE Expert Weight Pager (VRAM slot pool <-> Pinned Host RAM <-> Disk)
 /// built on `VirtualPagePool` + `vpage.allocateLayerSlots` knapsack allocation.
 pub fn ExpertPager(comptime Format: type) type {
@@ -4944,16 +4934,7 @@ test "dedupU32Into skips HIX2_MOE_SKIP_EID sentinels while preserving active IDs
     try std.testing.expectEqual(@as(usize, 0), dedupU32Into(&all_skip, &dst));
 }
 
-test "pingPongWaveSize splits VRAM slots into A/B banks only when oversubscribed" {
-    try std.testing.expectEqual(@as(usize, 8), pingPongWaveSize(4, 8));
-    try std.testing.expectEqual(@as(usize, 8), pingPongWaveSize(8, 8));
-    try std.testing.expectEqual(@as(usize, 4), pingPongWaveSize(9, 8));
-    try std.testing.expectEqual(@as(usize, 2), pingPongWaveSize(7, 5));
-    try std.testing.expectEqual(@as(usize, 1), pingPongWaveSize(3, 1));
-    try std.testing.expectEqual(@as(usize, 0), pingPongWaveSize(3, 0));
-}
-
-test "MoeExpertPager two-phase parallel TP=2 prepare and ping-pong prefetchWaveExperts" {
+test "MoeExpertPager two-phase parallel TP=2 prepare and spare-slot prefetchWaveExperts" {
     const a = std.testing.allocator;
     var w13_blobs: [1][]u8 = .{try buildTestBlob(a, 8, 128, 128, 0x111)};
     var w2_blobs: [1][]u8 = .{try buildTestBlob(a, 8, 128, 128, 0x333)};

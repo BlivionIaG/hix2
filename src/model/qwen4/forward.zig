@@ -6912,8 +6912,9 @@ fn finishLayerMoePostRouter(
                     0,
                     self.host_uniq_eids,
                 );
-                const wave_cap = expert_pager.pingPongWaveSize(plan.uniq_n, slot_budget);
-                const n_waves: usize = if (wave_cap > 0) (plan.uniq_n + wave_cap - 1) / wave_cap else 0;
+                // Preserve the full `slot_budget` per wave (never halve capacity, which doubles
+                // waves and evicts warm slots across waves/chunks on PCIe-bound MoE layers).
+                const n_waves: usize = if (slot_budget > 0) (plan.uniq_n + slot_budget - 1) / slot_budget else 0;
                 const use_batched_rids = (n_waves >= 2) and (n_waves <= 64) and (pairs_usize > 0) and
                     (n_waves * pairs_usize <= self.host_wave_rids.len) and
                     (n_waves * pairs_usize * 4 <= self.rankAt(0).scratch.rids.size);
@@ -6922,7 +6923,7 @@ fn finishLayerMoePostRouter(
                     var b_start: usize = 0;
                     var b_idx: usize = 0;
                     while (b_start < plan.uniq_n) : (b_idx += 1) {
-                        const b_end = @min(plan.uniq_n, b_start + wave_cap);
+                        const b_end = @min(plan.uniq_n, b_start + slot_budget);
                         batched_active_n[b_idx] = expert_pager.buildWaveRids(
                             self.host_rids[0..pairs_usize],
                             self.host_wave_rids[b_idx * pairs_usize ..][0..pairs_usize],
@@ -6943,7 +6944,7 @@ fn finishLayerMoePostRouter(
                 var raw_wave_idx: usize = 0;
                 var wave_idx: usize = 0;
                 while (w_start < plan.uniq_n) : (raw_wave_idx += 1) {
-                    const w_end = @min(plan.uniq_n, w_start + wave_cap);
+                    const w_end = @min(plan.uniq_n, w_start + slot_budget);
                     const active_n = if (use_batched_rids)
                         batched_active_n[raw_wave_idx]
                     else
@@ -6999,13 +7000,6 @@ fn finishLayerMoePostRouter(
                             }
                         }
                         if (more_waves) {
-                            const nw_end = @min(plan.uniq_n, w_end + wave_cap);
-                            if (nw_end > w_end) {
-                                for (0..w) |r| {
-                                    var ep_r = &(self.rankAt(r).w.expert_pager.?);
-                                    _ = try ep_r.prefetchWaveExperts(l, self.host_uniq_eids[w_end..nw_end]);
-                                }
-                            }
                             for (0..w) |r| {
                                 const rk = self.rankAt(r);
                                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);

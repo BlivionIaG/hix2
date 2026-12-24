@@ -683,9 +683,7 @@ pub const Runner = struct {
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
     router_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
-    moe_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
     router_sig_armed: bool = false,
-    moe_sig_armed: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
     max_m: u32,
     max_seq_len: u32,
     n_gdp_banks: u32 = types.GDP_BANKS,
@@ -851,7 +849,6 @@ pub const Runner = struct {
         var init_cnt: usize = 0;
         var sig_cnt: usize = 0;
         var router_sig_cnt: usize = 0;
-        var moe_sig_cnt: usize = 0;
         var res = Runner{
             .allocator = allocator,
             .device = device,
@@ -881,9 +878,6 @@ pub const Runner = struct {
             .m5_smalln_gemv = util.env.isM5SmallnGemvEnabled(),
         };
         errdefer {
-            for (0..moe_sig_cnt) |ri| {
-                device.freeSignal(@intCast(ri), res.moe_sigs[ri]);
-            }
             for (0..router_sig_cnt) |ri| {
                 device.freeSignal(@intCast(ri), res.router_sigs[ri]);
             }
@@ -999,8 +993,6 @@ pub const Runner = struct {
             sig_cnt += 1;
             res.router_sigs[ri] = try device.allocSignal(dev_i);
             router_sig_cnt += 1;
-            res.moe_sigs[ri] = try device.allocSignal(dev_i);
-            moe_sig_cnt += 1;
         }
 
         if (tp_world > 1) {
@@ -1136,7 +1128,6 @@ pub const Runner = struct {
         self.allocator.free(self.ref_counts);
         if (self.tp_group) |*tp| tp.deinit();
         for (self.ranks, 0..) |*rk, ri| {
-            self.device.freeSignal(rk.dev_idx, self.moe_sigs[ri]);
             self.device.freeSignal(rk.dev_idx, self.router_sigs[ri]);
             self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
             if (rk.dsa_kv_stream) |*ds| ds.deinit();
@@ -1396,7 +1387,6 @@ pub const Runner = struct {
             try self.device.waitSignal(rk.q, &self.sigs[ri], 65_000_000_000);
         }
         self.router_sig_armed = false;
-        self.moe_sig_armed = @splat(false);
         if (self.tp_group) |*tp| try tp.checkAbort();
     }
 
@@ -2051,10 +2041,6 @@ pub const Runner = struct {
             var started: usize = 0;
             errdefer for (0..started) |ri| self.ranks[ri].w.expert_pager.?.unpinLayer(moe_idx);
             for (self.ranks, 0..) |*rk, ri| {
-                if (self.moe_sig_armed[ri]) {
-                    try self.device.waitSignal(rk.q, &self.moe_sigs[ri], 65_000_000_000);
-                    self.moe_sig_armed[ri] = false;
-                }
                 var ep = &(rk.w.expert_pager.?);
                 if (moe_idx > 0) ep.unpinLayer(moe_idx - 1);
                 handles[ri] = try ep.beginPrepareLayerExpertsEx(moe_idx, self.host_uniq_eids[0..uniq_n], is_scan);
@@ -2064,7 +2050,9 @@ pub const Runner = struct {
             for (self.ranks, 0..) |*rk, ri| {
                 var ep = &(rk.w.expert_pager.?);
                 try ep.finishPrepareLayerExperts(handles[ri], rk.q);
-                if (is_decode and moe_idx + 1 < rk.w.n_moe and moe_idx + 1 < self.last_layer_eids_len.len) {
+                // Match qwen4: only prefetch next layer on single-sequence decode (`m_tokens == 1`)
+                // so multi-sequence batches (`c=4`) do not evict warm slots with stale guesses.
+                if (is_decode and m_tokens == 1 and moe_idx + 1 < rk.w.n_moe and moe_idx + 1 < self.last_layer_eids_len.len) {
                     const next_len = self.last_layer_eids_len[moe_idx + 1];
                     if (next_len > 0 and ep.core.layers[moe_idx + 1].pinned_eids.items.len == 0) {
                         const next_off = (moe_idx + 1) * top_k;
@@ -2074,11 +2062,7 @@ pub const Runner = struct {
             }
             return true;
         }
-        for (self.ranks, 0..) |*rk, ri| {
-            if (self.moe_sig_armed[ri]) {
-                try self.device.waitSignal(rk.q, &self.moe_sigs[ri], 65_000_000_000);
-                self.moe_sig_armed[ri] = false;
-            }
+        for (self.ranks) |*rk| {
             if (moe_idx > 0) rk.w.expert_pager.?.unpinLayer(moe_idx - 1);
         }
         return false;
@@ -2510,7 +2494,6 @@ pub const Runner = struct {
         shared_out_va: []const u64,
         routed_out_va: []const u64,
         all_resident: bool,
-        emit_moe_sig: bool,
     ) !void {
         const w = self.ranks.len;
         const mc0 = &self.ranks[0].w.mc;
@@ -2538,8 +2521,9 @@ pub const Runner = struct {
                 self.host_uniq_eids,
             );
             const uniq_n = plan.uniq_n;
-            const wave_cap = expert_pager.pingPongWaveSize(uniq_n, slot_budget);
-            const n_waves: usize = if (wave_cap > 0) (uniq_n + wave_cap - 1) / wave_cap else 0;
+            // Preserve the full `slot_budget` per wave (never halve capacity, which doubles
+            // waves and evicts warm slots across waves/chunks on PCIe-bound MoE layers).
+            const n_waves: usize = if (slot_budget > 0) (uniq_n + slot_budget - 1) / slot_budget else 0;
             const use_batched_wave_ids = (n_waves >= 2) and (n_waves <= MAX_BATCHED_MOE_WAVES) and (pairs > 0) and
                 (n_waves * pairs <= self.host_all_wave_rids.len);
             var batched_active_n: [MAX_BATCHED_MOE_WAVES]usize = @splat(0);
@@ -2547,7 +2531,7 @@ pub const Runner = struct {
                 var b_start: usize = 0;
                 var b_idx: usize = 0;
                 while (b_start < uniq_n) : (b_idx += 1) {
-                    const b_end = @min(uniq_n, b_start + wave_cap);
+                    const b_end = @min(uniq_n, b_start + slot_budget);
                     batched_active_n[b_idx] = expert_pager.buildWaveRids(
                         self.host_rids[0..pairs],
                         self.host_all_wave_rids[b_idx * pairs ..][0..pairs],
@@ -2578,7 +2562,7 @@ pub const Runner = struct {
             var w_start: usize = 0;
             var raw_wave_idx: usize = 0;
             while (w_start < uniq_n) : (raw_wave_idx += 1) {
-                const w_end = @min(uniq_n, w_start + wave_cap);
+                const w_end = @min(uniq_n, w_start + slot_budget);
                 const active_n = if (use_batched_wave_ids)
                     batched_active_n[raw_wave_idx]
                 else
@@ -2618,12 +2602,6 @@ pub const Runner = struct {
                         }
                     }
                     if (more_waves) {
-                        const nw_end = @min(uniq_n, w_end + wave_cap);
-                        if (nw_end > w_end) {
-                            for (self.ranks) |*rk| {
-                                _ = try rk.w.expert_pager.?.prefetchWaveExperts(moe_idx, self.host_uniq_eids[w_end..nw_end]);
-                            }
-                        }
                         for (self.ranks, 0..) |*rk, ri| {
                             try self.device.waitSignal(rk.q, &self.sigs[ri], 65_000_000_000);
                         }
@@ -2650,13 +2628,6 @@ pub const Runner = struct {
             for (self.ranks, 0..) |*rk, ri| {
                 const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
                 try self.submitShortcutMoeRoutedBatch(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri]);
-            }
-        }
-        if (emit_moe_sig) {
-            for (self.ranks, 0..) |*rk, ri| {
-                try self.device.submitBarrier(rk.q, &.{}, &self.moe_sigs[ri]);
-                self.device.flushQueue(rk.q);
-                self.moe_sig_armed[ri] = true;
             }
         }
 
@@ -2708,7 +2679,7 @@ pub const Runner = struct {
         ffn_prequantized: bool,
     ) !void {
         try self.submitShortcutMoePre(block_idx, is_mtp, shortcut_in_va, ffn_in_va, m_tokens, shared_out_va, ffn_prequantized, false);
-        try self.submitShortcutMoePost(block_idx, 0, is_mtp, m_tokens, shared_out_va, routed_out_va, true, false);
+        try self.submitShortcutMoePost(block_idx, 0, is_mtp, m_tokens, shared_out_va, routed_out_va, true);
     }
 
     pub fn forwardTokens(
@@ -3526,17 +3497,17 @@ pub const Runner = struct {
                             seg_gkey.seg_idx = @intCast(2 * blk0.moe_idx + 1);
                             active_graph_ent = try self.prepareGraphOrReplay(seg_gkey, KA_BYTES_SPLIT, capture_sink.?, opt_steer, &seg_replayed);
                             if (!seg_replayed) {
-                                try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true, false);
+                                try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true);
                             }
                         } else {
-                            try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], false, false);
+                            try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], false);
                             seg_replayed = false;
                         }
                     } else if (self.ranks[0].w.expert_pager != null) {
                         const paged_ok = try self.preparePagedLayer(blk0.moe_idx, m_tokens, is_decode);
-                        try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], paged_ok, true);
+                        try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], paged_ok);
                     } else {
-                        try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true, false);
+                        try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true);
                     }
                     if (!seg_replayed) {
                         const steer_moe_ffn = steer_active and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.plan.layer_active[bi];
