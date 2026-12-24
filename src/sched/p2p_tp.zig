@@ -268,6 +268,7 @@ pub const TpGroup = struct {
     handoff_seq: usize = 0,
     p2p_stage_kind: hal.MemKind = .device_cached,
     stage_valid: bool = false,
+    queues_valid: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -446,6 +447,7 @@ pub const TpGroup = struct {
             self.state_bufs[r] = try device.allocMem(dev, 4096, mem_kind);
             self.state_vas[r] = if (w > 1) self.state_bufs[r].va else 0;
         }
+        self.queues_valid = true;
 
         self.p2p_stage_kind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
         try self.setupStage();
@@ -466,7 +468,10 @@ pub const TpGroup = struct {
         }
 
         if (shouldRunAutotune(w, init_opts.autotune != null, p2p_mode, coded_mode, hier_mode, prio_mode, util.env.getTpAutotuneEnabled())) {
-            try self.autotune(init_opts.autotune.?, init_opts.log_config);
+            self.autotune(init_opts.autotune.?, init_opts.log_config) catch |err| {
+                self.deinit();
+                return err;
+            };
         }
         if (init_opts.log_config and w > 1) {
             std.debug.print("[P2P] world={d} transport={s} hier={s}(G={d},pf={s}) asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
@@ -596,19 +601,50 @@ pub const TpGroup = struct {
 
     /// Median wall time (ns) of `iters` synchronous-completion f16 all-reduces issued through the same
     /// async queue path used by serving.
-    fn timeAllReduce(self: *TpGroup, in_vas: []const u64, out_vas: []const u64, elems: usize, warm: u32, iters: u32) !u64 {
+    fn timeAllReduce(self: *TpGroup, in_vas: []const u64, out_vas: []const u64, elems: usize, warm: u32, iters: u32, queues_dirty: *bool) !u64 {
         var samples: [64]u64 = undefined;
         const n: u32 = @min(iters, @as(u32, samples.len));
         const w = self.world;
         var i: u32 = 0;
         while (i < warm + n) : (i += 1) {
             const t0 = nowNs();
+            queues_dirty.* = true;
             try self.submitAllReduceTyped(in_vas, out_vas, elems, .f16, self.queues[0..w], null, false);
             try self.syncCollectiveQueues();
+            queues_dirty.* = false;
             if (i >= warm) samples[i - warm] = @intCast(nowNs() - t0);
         }
         std.mem.sort(u64, samples[0..n], {}, std.sort.asc(u64));
         return samples[n / 2];
+    }
+
+    fn stopCollectiveQueues(self: *TpGroup) void {
+        if (!self.queues_valid) return;
+        self.queues_valid = false;
+        for (0..self.world) |r| {
+            self.device.destroyQueue(self.queues[r]);
+        }
+    }
+
+    fn selectMatchingTransportCand(
+        cands: []const AutotuneCand,
+        samples: []const policy.AutotuneSample,
+        cand_idx: []const usize,
+        actual_hmb: bool,
+    ) ?AutotuneCand {
+        var fb_samples: [4]policy.AutotuneSample = undefined;
+        var fb_cand_idx: [4]usize = undefined;
+        var fb_ns: usize = 0;
+        for (samples, cand_idx) |sm, ci| {
+            if (cands[ci].hmb == actual_hmb) {
+                fb_samples[fb_ns] = sm;
+                fb_cand_idx[fb_ns] = ci;
+                fb_ns += 1;
+            }
+        }
+        if (fb_ns == 0) return null;
+        const fb_pick = policy.pickAutotuneCandidate(fb_samples[0..fb_ns]);
+        return cands[fb_cand_idx[fb_pick]];
     }
 
     fn applyAutotuneCand(self: *TpGroup, c: AutotuneCand) !void {
@@ -656,6 +692,8 @@ pub const TpGroup = struct {
             self.device.freeMem(in_bufs[r]);
             self.device.freeMem(out_bufs[r]);
         };
+        var queues_dirty = false;
+        errdefer if (queues_dirty) self.stopCollectiveQueues();
         const host = self.allocator.alloc(u16, pf_elems) catch |err| switch (err) {
             error.OutOfMemory => {
                 if (log) std.debug.print("[P2P-AUTOTUNE] skipped (host OOM allocating {d} KiB scratch)\n", .{pf_elems * 2 / 1024});
@@ -711,8 +749,8 @@ pub const TpGroup = struct {
                 try self.applyAutotuneCand(cands[0]);
                 continue;
             }
-            const pf_ns = try self.timeAllReduce(in_vas[0..w], out_vas[0..w], pf_elems, 2, 5);
-            const dc_ns = try self.timeAllReduce(in_vas[0..w], out_vas[0..w], dc_elems, 5, 40);
+            const pf_ns = try self.timeAllReduce(in_vas[0..w], out_vas[0..w], pf_elems, 2, 5, &queues_dirty);
+            const dc_ns = try self.timeAllReduce(in_vas[0..w], out_vas[0..w], dc_elems, 5, 40, &queues_dirty);
             samples[ns] = .{ .prefill_ns = pf_ns, .decode_ns = dc_ns };
             cand_idx[ns] = ci;
             ns += 1;
@@ -726,11 +764,25 @@ pub const TpGroup = struct {
         }
 
         const pick = policy.pickAutotuneCandidate(samples[0..ns]);
-        const chosen = cands[cand_idx[pick]];
+        var chosen = cands[cand_idx[pick]];
+        var fell_back_transport = false;
         try self.applyAutotuneCand(chosen);
+        if (self.host_mailbox != chosen.hmb) {
+            if (log) std.debug.print("[P2P-AUTOTUNE] {s}: unavailable on final apply (transport fell back to {s})\n", .{
+                chosen.name(if (!chosen.hmb) start_hier_wire else null),
+                if (self.host_mailbox) "host_mailbox" else "p2p_bar",
+            });
+            if (selectMatchingTransportCand(cands[0..nc], samples[0..ns], cand_idx[0..ns], self.host_mailbox)) |fb| {
+                chosen = fb;
+                self.coded_mode = fb.coded;
+            } else {
+                chosen.hmb = self.host_mailbox;
+            }
+            fell_back_transport = true;
+        }
         if (log) std.debug.print("[P2P-AUTOTUNE] selected {s}{s}\n", .{
             chosen.name(if (!chosen.hmb) start_hier_wire else null),
-            if (pick == 0) " (default)" else "",
+            if (pick == 0 and !fell_back_transport) " (default)" else "",
         });
     }
 
@@ -751,8 +803,8 @@ pub const TpGroup = struct {
             }
             self.allocator.free(d_ring);
         }
+        self.stopCollectiveQueues();
         for (0..self.world) |r| {
-            self.device.destroyQueue(self.queues[r]);
             self.device.freeSignal(@intCast(r), self.sigs[r]);
         }
         // Free peer-mapped stage_bufs while all devices remain initialized.
@@ -3553,7 +3605,7 @@ test "setupStage stage_valid prevents double-free and autotune falls back cleanl
         freed_vas: [64]u64 = @splat(0),
         freed_n: usize = 0,
         double_free: bool = false,
-        report_mem: [2][64]u8 = @splat(@splat(0)),
+        report_mem: [2][64]u8 align(8) = @splat(@splat(0)),
 
         fn uninit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
             unreachable;
@@ -3676,6 +3728,7 @@ test "setupStage stage_valid prevents double-free and autotune falls back cleanl
     grp.hier_group_size = 0;
     grp.has_asymmetric_shards = false;
     grp.stage_valid = false;
+    grp.queues_valid = false;
     grp.ar_hier_f16 = @splat(null);
     grp.handoff_ring = null;
     grp.done_ring = null;
@@ -3732,4 +3785,256 @@ test "shouldRunAutotune skips explicit HIX2_TP_PRIO_QUEUE overrides (0 and 1) an
     try std.testing.expect(!TpGroup.shouldRunAutotune(4, true, .auto, .auto, .auto, null, false));
     try std.testing.expect(!TpGroup.shouldRunAutotune(4, false, .auto, .auto, .auto, null, true));
     try std.testing.expect(!TpGroup.shouldRunAutotune(1, true, .auto, .auto, .auto, null, true));
+}
+
+test "autotune quiesces queues before freeing scratch, propagates non-OOM, and handles final-apply fallback" {
+    const Event = enum { destroy_q, free_scratch, free_other };
+    const TraceHal = struct {
+        fail_alloc_err: ?hal.Error = null,
+        fail_alloc_at: ?usize = null,
+        fail_submit_at: ?usize = null,
+        fail_wait_err: ?hal.Error = null,
+        alloc_calls: usize = 0,
+        submit_calls: usize = 0,
+        destroy_q_calls: usize = 0,
+        events: [64]Event = undefined,
+        ev_n: usize = 0,
+        scratch_min_va: u64 = 0,
+        report_mem: [2][64]u8 align(8) = @splat(@splat(0)),
+        next_va: u64 = 0x2000_0000,
+
+        fn record(self: *@This(), ev: Event) void {
+            if (self.ev_n < self.events.len) {
+                self.events[self.ev_n] = ev;
+                self.ev_n += 1;
+            }
+        }
+        fn uninit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn noop(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_calls;
+            self.alloc_calls += 1;
+            if (self.fail_alloc_at) |at| {
+                if (idx >= at) return self.fail_alloc_err orelse error.OutOfMemory;
+            }
+            const va = self.next_va;
+            self.next_va += ((bytes + 4095) & ~@as(usize, 4095)) + 4096;
+            return .{ .va = va, .size = bytes, .handle = va, .host_ptr = null, .kind = kind, .dev_idx = dev };
+        }
+        fn imp(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (buf.va == 0) return;
+            if (self.scratch_min_va != 0 and buf.va >= self.scratch_min_va) {
+                self.record(.free_scratch);
+            } else {
+                self.record(.free_other);
+            }
+        }
+        fn peer(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+            return buf.va;
+        }
+        fn load(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn kern(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn cq(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
+        fn dq(ctx: *anyopaque, _: hal.QueueHandle) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroy_q_calls += 1;
+            self.record(.destroy_q);
+        }
+        fn sk(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn ske(ctx: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.submit_calls;
+            self.submit_calls += 1;
+            if (self.fail_submit_at) |at| {
+                if (idx == at) return error.IoctlFailed;
+            }
+        }
+        fn fq(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn sb(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn ws(ctx: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_wait_err) |err| return err;
+        }
+        fn ps(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn sca(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn scba(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn h2d(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn d2h(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn asig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
+        fn fsig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn bg(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn eg(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn rg(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+
+        const vt = hal.DeviceHAL.VTable{
+            .initDevices = uninit,
+            .deinit = noop,
+            .allocMem = allocMem,
+            .importDmabuf = imp,
+            .freeMem = freeMem,
+            .enablePeerAccess = peer,
+            .loadHsaco = load,
+            .getKernel = kern,
+            .createQueue = cq,
+            .destroyQueue = dq,
+            .submitKernel = sk,
+            .submitKernelEx = ske,
+            .flushQueue = fq,
+            .submitBarrier = sb,
+            .waitSignal = ws,
+            .pollSignal = ps,
+            .submitCopyAsync = sca,
+            .submitCopyBatchAsync = scba,
+            .copyH2D = h2d,
+            .copyD2H = d2h,
+            .allocSignal = asig,
+            .freeSignal = fsig,
+            .simdCount = simd,
+            .gfxTarget = gfx,
+            .beginGraphCapture = bg,
+            .endGraphCapture = eg,
+            .replayGraph = rg,
+        };
+
+        fn makeGroup(self: *@This()) TpGroup {
+            const dev = hal.DeviceHAL{ .ctx = self, .vtable = &vt };
+            const dummy_k = std.mem.zeroes(hal.KernelDesc);
+            const zero_buf = hal.GpuBuf{ .va = 0, .size = 0, .handle = 0, .host_ptr = null, .kind = .device_cached, .dev_idx = 0 };
+            var grp = TpGroup{
+                .allocator = std.testing.allocator,
+                .device = dev,
+                .world = 2,
+                .max_bytes = 256 * 1024,
+                .mem_kind = .device_cached,
+                .gpu_indices = @splat(0),
+                .queues = @splat(.{ .dev_idx = 0, .idx = 0 }),
+                .sigs = @splat(.{ .handle_va = 0, .host_ptr = null }),
+                .ar_f16 = @splat(dummy_k),
+                .ar_ti8_f16 = @splat(dummy_k),
+                .ar_f32 = @splat(dummy_k),
+                .ar_pipe_f16 = @splat(dummy_k),
+                .ar_pipe_f32 = @splat(dummy_k),
+                .ar_pipe_bf16 = @splat(dummy_k),
+                .ar_coded_u4_f16 = @splat(dummy_k),
+                .ar_coded_u4_bf16 = @splat(dummy_k),
+                .ar_wht6_f16 = @splat(dummy_k),
+                .ar_wht6_bf16 = @splat(dummy_k),
+                .use_ti8 = true,
+                .host_mailbox = false,
+                .p2p_mode = .auto,
+                .piecewise_mode = .auto,
+                .coded_mode = .auto,
+                .prio_queue = false,
+                .prio_queue_handoff = false,
+                .has_asymmetric_shards = false,
+                .shard_weights = @splat(1.0),
+                .pcie_rates_gbs = @splat(32.0),
+                .numa_nodes = @splat(0),
+                .ag_f16 = @splat(dummy_k),
+                .argmax_f32 = @splat(dummy_k),
+                .zero_u32 = @splat(dummy_k),
+                .stage_bufs = @splat(zero_buf),
+                .arrive_bufs = @splat(zero_buf),
+                .seq_bufs = @splat(zero_buf),
+                .timeout_bufs = @splat(zero_buf),
+                .report_bufs = @splat(zero_buf),
+                .state_bufs = @splat(zero_buf),
+                .state_vas = @splat(0),
+                .p2p_stage_kind = .device_uncached,
+                .stage_valid = false,
+                .queues_valid = true,
+            };
+            grp.report_bufs[0].host_ptr = &self.report_mem[0];
+            grp.report_bufs[1].host_ptr = &self.report_mem[1];
+            return grp;
+        }
+    };
+
+    // 1. Timeout during timeAllReduce stops all collective queues before freeing scratch, and deinit does not double-destroy.
+    {
+        var mock = TraceHal{};
+        var grp = mock.makeGroup();
+        try grp.setupStage();
+        mock.scratch_min_va = mock.next_va;
+        mock.fail_wait_err = error.Timeout;
+        try std.testing.expectError(error.Timeout, grp.autotune(.{ .prefill_elems = 65536, .decode_elems = 1024 }, false));
+        try std.testing.expectEqual(@as(usize, 2), mock.destroy_q_calls);
+        try std.testing.expect(!grp.queues_valid);
+        try std.testing.expect(mock.ev_n >= 6);
+        try std.testing.expectEqual(Event.destroy_q, mock.events[0]);
+        try std.testing.expectEqual(Event.destroy_q, mock.events[1]);
+        try std.testing.expectEqual(Event.free_scratch, mock.events[2]);
+        grp.deinit();
+        try std.testing.expectEqual(@as(usize, 2), mock.destroy_q_calls);
+    }
+
+    // 2. Mid-rank submit error also stops all queues before freeing scratch.
+    {
+        var mock = TraceHal{};
+        var grp = mock.makeGroup();
+        try grp.setupStage();
+        mock.scratch_min_va = mock.next_va;
+        mock.fail_submit_at = 1; // rank 0 submitted, rank 1 fails
+        try std.testing.expectError(error.IoctlFailed, grp.autotune(.{ .prefill_elems = 65536, .decode_elems = 1024 }, false));
+        try std.testing.expectEqual(@as(usize, 2), mock.destroy_q_calls);
+        try std.testing.expectEqual(Event.destroy_q, mock.events[0]);
+        try std.testing.expectEqual(Event.destroy_q, mock.events[1]);
+        try std.testing.expectEqual(Event.free_scratch, mock.events[2]);
+        grp.deinit();
+        try std.testing.expectEqual(@as(usize, 2), mock.destroy_q_calls);
+    }
+
+    // 3. Non-OOM scratch allocation error propagates cleanly instead of silently skipping autotune.
+    {
+        var mock = TraceHal{};
+        var grp = mock.makeGroup();
+        try grp.setupStage();
+        mock.fail_alloc_at = mock.alloc_calls;
+        mock.fail_alloc_err = error.IoctlFailed;
+        try std.testing.expectError(error.IoctlFailed, grp.autotune(.{ .prefill_elems = 65536, .decode_elems = 1024 }, false));
+        grp.deinit();
+    }
+
+    // 4. Final-apply BAR->host_mailbox fallback selects the best measured host_mailbox candidate.
+    {
+        const cands = [_]TpGroup.AutotuneCand{
+            .{ .hmb = false, .coded = .auto },
+            .{ .hmb = false, .coded = .off },
+            .{ .hmb = true, .coded = .off },
+            .{ .hmb = true, .coded = .auto },
+        };
+        const samples = [_]policy.AutotuneSample{
+            .{ .prefill_ns = 1_000_000, .decode_ns = 20_000 },
+            .{ .prefill_ns = 900_000, .decode_ns = 20_000 },
+            .{ .prefill_ns = 5_000_000, .decode_ns = 25_000 },
+            .{ .prefill_ns = 2_000_000, .decode_ns = 22_000 },
+        };
+        const cand_idx = [_]usize{ 0, 1, 2, 3 };
+        const fb = TpGroup.selectMatchingTransportCand(&cands, &samples, &cand_idx, true).?;
+        try std.testing.expectEqual(true, fb.hmb);
+        try std.testing.expectEqual(policy.CodedMode.auto, fb.coded);
+    }
 }
