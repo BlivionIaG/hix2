@@ -1944,3 +1944,143 @@ test "wave3e: bm64 LDS fits 5 WGs/WGP (10w/simd), k4/kc swizzle identity, and ui
         }
     }
 }
+
+test "TP=W query-token-sharded comp_idx matches unsharded sel_indices bit-for-bit across uneven tails and compact mode" {
+    const allocator = std.testing.allocator;
+    var rng: u32 = 0x39A1_77CC;
+    const ratio: usize = 2;
+    const start_pos: usize = 235_000;
+    const max_kv: usize = 1024;
+    const topk: usize = 64;
+
+    const test_cases = [_]struct { m: usize, w: usize }{
+        .{ .m = 128, .w = 8 }, // even
+        .{ .m = 131, .w = 8 }, // uneven tail
+        .{ .m = 73, .w = 16 }, // includes empty tail rank (r=15)
+    };
+
+    const scores = try allocator.alloc(f32, 131 * max_kv);
+    defer allocator.free(scores);
+    for (scores, 0..) |*v, i| {
+        v.* = if (i % 13 == 0) -std.math.inf(f32) else randSignedF32(&rng, 4.0);
+    }
+
+    for (test_cases) |tc| {
+        const m_chunk = (tc.m + tc.w - 1) / tc.w;
+        const padded_m = m_chunk * tc.w;
+        const ref_sel = try allocator.alloc(i32, tc.m * topk);
+        defer allocator.free(ref_sel);
+        const gathered_sel = try allocator.alloc(i32, padded_m * topk);
+        defer allocator.free(gathered_sel);
+        @memset(gathered_sel, -99);
+
+        // Unsharded reference over [0..m).
+        for (0..tc.m) |tok| {
+            const causal = @min((start_pos + tok + 1) / ratio, max_kv);
+            _ = try simRadixTopk(
+                allocator,
+                scores[tok * max_kv ..][0..max_kv],
+                causal,
+                topk,
+                0,
+                null,
+                0,
+                8,
+                ref_sel[tok * topk ..][0..topk],
+                null,
+                null,
+            );
+        }
+
+        // Sharded across W ranks with exact causal start_pos + m_start + local token index.
+        const shard_buf = try allocator.alloc(i32, m_chunk * topk);
+        defer allocator.free(shard_buf);
+        for (0..tc.w) |r| {
+            const m_start = r * m_chunk;
+            const m_loc = if (m_start < tc.m) @min(m_chunk, tc.m - m_start) else 0;
+            @memset(shard_buf, -77);
+            for (0..m_loc) |lt| {
+                const tok = m_start + lt;
+                const causal = @min((start_pos + m_start + lt + 1) / ratio, max_kv);
+                _ = try simRadixTopk(
+                    allocator,
+                    scores[tok * max_kv ..][0..max_kv],
+                    causal,
+                    topk,
+                    0,
+                    null,
+                    0,
+                    8,
+                    shard_buf[lt * topk ..][0..topk],
+                    null,
+                    null,
+                );
+            }
+            // Simulate flat allGatherU32Async of m_chunk * topk words from each rank into rank slot r.
+            @memcpy(gathered_sel[r * m_chunk * topk ..][0 .. m_chunk * topk], shard_buf);
+        }
+
+        // Bit-identical across all [0..m) rows (dense mode).
+        try std.testing.expectEqualSlices(i32, ref_sel, gathered_sel[0 .. tc.m * topk]);
+
+        // Also verify compact candidate list mode (cand_mode=1 gather & cand_mode=2 packed)
+        // when each rank owns its own [m_start..m_start+m_loc) candidate slice.
+        const cand_cap: usize = 256;
+        const cand_idx = try allocator.alloc(i32, tc.m * cand_cap);
+        defer allocator.free(cand_idx);
+        const packed_sc = try allocator.alloc(f32, tc.m * cand_cap);
+        defer allocator.free(packed_sc);
+        for (0..tc.m) |tok| {
+            const causal = @min((start_pos + tok + 1) / ratio, max_kv);
+            for (0..cand_cap) |j| {
+                const r_val: i32 = if (j % 19 == 0) -1 else @intCast((tok * 17 + j * 3) % causal);
+                cand_idx[tok * cand_cap + j] = r_val;
+                packed_sc[tok * cand_cap + j] = if (r_val < 0) -std.math.inf(f32) else scores[tok * max_kv + @as(usize, @intCast(r_val))];
+            }
+            _ = try simRadixTopk(
+                allocator,
+                scores[tok * max_kv ..][0..max_kv],
+                causal,
+                topk,
+                1,
+                cand_idx[tok * cand_cap ..][0..cand_cap],
+                0,
+                8,
+                ref_sel[tok * topk ..][0..topk],
+                null,
+                null,
+            );
+        }
+        inline for ([_]u32{ 1, 2 }) |cmode| {
+            @memset(gathered_sel, -88);
+            for (0..tc.w) |r| {
+                const m_start = r * m_chunk;
+                const m_loc = if (m_start < tc.m) @min(m_chunk, tc.m - m_start) else 0;
+                @memset(shard_buf, -66);
+                for (0..m_loc) |lt| {
+                    const tok = m_start + lt;
+                    const causal = @min((start_pos + m_start + lt + 1) / ratio, max_kv);
+                    const sc_slice = if (cmode == 2)
+                        packed_sc[tok * cand_cap ..][0..cand_cap]
+                    else
+                        scores[tok * max_kv ..][0..max_kv];
+                    _ = try simRadixTopk(
+                        allocator,
+                        sc_slice,
+                        causal,
+                        topk,
+                        cmode,
+                        cand_idx[tok * cand_cap ..][0..cand_cap],
+                        0,
+                        8,
+                        shard_buf[lt * topk ..][0..topk],
+                        null,
+                        null,
+                    );
+                }
+                @memcpy(gathered_sel[r * m_chunk * topk ..][0 .. m_chunk * topk], shard_buf);
+            }
+            try std.testing.expectEqualSlices(i32, ref_sel, gathered_sel[0 .. tc.m * topk]);
+        }
+    }
+}

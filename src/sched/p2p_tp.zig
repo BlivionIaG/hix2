@@ -1333,6 +1333,19 @@ pub const TpGroup = struct {
         try self.submitAllGatherF16(in_vas, out_vas, m_rows, row_elems_per_rank, ext_queues, null, false);
     }
 
+    /// Gathers `[n_u32_per_rank]` raw 32-bit words per rank into `[world * n_u32_per_rank]`
+    /// on all ranks asynchronously via `hix2_p2p_allgather_f16` (auto-chunks at `max_bytes`).
+    pub fn allGatherU32Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_u32_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        const n_u16 = try std.math.mul(usize, n_u32_per_rank, 2);
+        try self.submitAllGatherF16(in_vas, out_vas, 1, n_u16, ext_queues, null, false);
+    }
+
     fn submitArgmaxF32(
         self: *TpGroup,
         in_val_vas: []const u64,

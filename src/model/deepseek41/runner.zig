@@ -70,6 +70,57 @@ pub fn deriveMhcNormSubChunk(
     return @max(@as(u32, 1), fit);
 }
 
+pub const IdxTokenShard = struct {
+    m_chunk: u32,
+    m_start: u32,
+    m_loc: u32,
+};
+
+pub const comp_idx_shard_min_m: u32 = 64;
+pub const comp_idx_shard_min_c_rows: u32 = 4096;
+
+pub fn computeIdxTokenShard(m_tokens: u32, world: usize, rank: usize) IdxTokenShard {
+    const w: u32 = @intCast(@max(world, 1));
+    const r: u32 = @intCast(rank);
+    const m_chunk: u32 = (m_tokens + w - 1) / w;
+    const m_start: u32 = r * m_chunk;
+    const m_loc: u32 = if (m_start < m_tokens) @min(m_chunk, m_tokens - m_start) else 0;
+    return .{ .m_chunk = m_chunk, .m_start = m_start, .m_loc = m_loc };
+}
+
+pub fn computeSelAllocRows(max_m: usize, world: usize) usize {
+    if (world <= 1) return max_m;
+    return ((max_m + world - 1) / world) * world;
+}
+
+pub fn computeIdxSelShardRows(max_m: usize, world: usize) usize {
+    if (world <= 1) return 0;
+    return (max_m + world - 1) / world;
+}
+
+pub fn computeIdxAllGatherChunks(n_u32_per_rank: usize, max_bytes: usize) usize {
+    if (n_u32_per_rank == 0) return 0;
+    const max_chunk_u16 = @max(@as(usize, 1), max_bytes / 2);
+    const total_u16 = n_u32_per_rank * 2;
+    return (total_u16 + max_chunk_u16 - 1) / max_chunk_u16;
+}
+
+pub fn shouldShardCompIdx(
+    is_metal: bool,
+    world: usize,
+    has_tp_group: bool,
+    is_graph_capture: bool,
+    is_index_source: bool,
+    m_tokens: u32,
+    max_c_rows: u32,
+    cand_sharded_for_chunk: bool,
+    has_shard_buf: bool,
+) bool {
+    if (is_metal or world <= 1 or !has_tp_group or is_graph_capture or !is_index_source or !has_shard_buf) return false;
+    if (m_tokens < comp_idx_shard_min_m) return false;
+    return cand_sharded_for_chunk or (max_c_rows >= comp_idx_shard_min_c_rows);
+}
+
 /// Derive dynamic indexer sub-chunk size from actual `scores_va` capacity and the
 /// current row stride (`max_c_rows` for dense layers, `cand_idx_cap` for compact layers).
 pub fn deriveDynamicIdxSubChunk(
@@ -1000,6 +1051,7 @@ pub const RankState = struct {
     cand_mask_va: u64,
     cand_idx_va: u64 = 0,
     cand_cnt_va: u64 = 0,
+    idx_sel_shard_va: u64 = 0,
     selected_slots: [16]u64,
     o_va: u64,
     mla_part_o_va: u64,
@@ -1241,7 +1293,12 @@ pub const Runner = struct {
             tot += m * @as(usize, mc.head_dim) * 2 + 256; // comp_kv_stage_va for kv_i8 / ring
             tot += @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4 * 2 + 512; // mega argmax val/idx
         }
-        tot += 16 * m * mc.indexer_budget * 4 + 4096; // selected_slots
+        const sel_alloc_rows: usize = computeSelAllocRows(m, @max(tp_world, 1));
+        tot += 16 * sel_alloc_rows * mc.indexer_budget * 4 + 4096; // selected_slots (padded to W * m_chunk)
+        if (!is_metal and tp_world > 1) {
+            const shard_rows = computeIdxSelShardRows(m, tp_world);
+            tot += shard_rows * mc.indexer_budget * 4 + 256; // idx_sel_shard_va
+        }
         tot += m * o_tot_loc * 2 + 256; // grouped
         tot += m * tk * 4 * 4 + 1024; // eids, eweights, wave_eids, wave_eweights
         const max_moe_blocks: usize = @max(@as(usize, 512), (max_pairs + 512 * 32 + 3) / 4 + 64);
@@ -1465,9 +1522,12 @@ pub const Runner = struct {
                 0;
             const cand_idx_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * @as(usize, cand_idx_cap_u32) * 4, 256)).va else 0;
             const cand_cnt_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * 4, 256)).va else 0;
+            const sel_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
+            const idx_sel_shard_rows: usize = if (!is_metal and w_ranks.len > 1) computeIdxSelShardRows(m, w_ranks.len) else 0;
+            const idx_sel_shard_va: u64 = if (idx_sel_shard_rows > 0) (try arena.alloc(idx_sel_shard_rows * mc.indexer_budget * 4, 256)).va else 0;
             var selected_slots: [16]u64 = undefined;
             for (&selected_slots) |*slot| {
-                slot.* = (try arena.alloc(m * mc.indexer_budget * 4, 256)).va;
+                slot.* = (try arena.alloc(sel_alloc_rows * mc.indexer_budget * 4, 256)).va;
             }
             const o_va = (try arena.alloc(m * n_heads_loc * mc.head_dim * 2, 256)).va;
             const mla_max_sk = estimateMlaSplitKMax(n_heads_loc, is_metal);
@@ -1633,6 +1693,7 @@ pub const Runner = struct {
                 .cand_mask_va = cand_mask_va,
                 .cand_idx_va = cand_idx_va,
                 .cand_cnt_va = cand_cnt_va,
+                .idx_sel_shard_va = idx_sel_shard_va,
                 .selected_slots = selected_slots,
                 .o_va = o_va,
                 .mla_part_o_va = mla_part_o_va,
@@ -3842,6 +3903,7 @@ pub const Runner = struct {
         }
 
         var has_prev = false;
+        var cand_sharded_for_chunk = false;
         const do_prof = (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
             (self.prof_prefill and (parity_graph == null) and m_tokens >= 16);
         const use_gpu_ts = do_prof and (!self.is_metal and self.device.vtable.readSignalTs != null and self.prof_ts_sigs.len > 1);
@@ -4532,283 +4594,357 @@ pub const Runner = struct {
                     }
                 }
 
-                // 4. Indexer scoring & topk
-                if (lay.is_index_source) {
+                // 4. Indexer scoring & topk (run below Loop 1 so TP=W query-token sharding can gather cleanly).
+            }
+
+            // 4. Indexer scoring & topk: shard query tokens across TP=W ranks on long prefill chunks.
+            const lay0_idx = &self.ranks[0].w.layers[li];
+            const ratio0_idx = lay0_idx.compress_ratio;
+            const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
+            const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+            const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
+            const shard_idx_now = shouldShardCompIdx(
+                self.is_metal,
+                self.ranks.len,
+                self.tp_group != null,
+                parity_graph != null,
+                lay0_idx.is_index_source,
+                m_tokens,
+                max_c_rows0,
+                use_cand0 and cand_sharded_for_chunk,
+                self.ranks[0].idx_sel_shard_va != 0,
+            );
+            if (is_cand_src0) {
+                cand_sharded_for_chunk = shard_idx_now;
+            }
+            if (lay0_idx.is_index_source and max_c_rows0 > 0) {
+                for (self.ranks, 0..) |*rk, ri| {
+                    const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                    const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                    const can_record_patch = (patches_out != null);
+                    const lay = &rk.w.layers[li];
+                    const rkv = &kv.ranks[ri];
+                    const mtl = rk.k.metal;
+                    const ratio = lay.compress_ratio;
                     const idxr = lay.indexer.?;
                     const owner = lay.index_source_slot.?;
                     const kv_owner = lay.kv_source_slot.?;
                     const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
-                    if (max_c_rows > 0) {
-                        try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
-                        try self.sub(rk, rk.k.rope_partial, .{ idx_heads, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                            .x_va = rk.q_idx_va,
-                            .m_tokens = m_tokens,
-                            .n_heads = idx_heads,
+                    const shard = if (shard_idx_now)
+                        computeIdxTokenShard(m_tokens, self.ranks.len, ri)
+                    else
+                        IdxTokenShard{ .m_chunk = m_tokens, .m_start = 0, .m_loc = m_tokens };
+                    if (shard.m_loc == 0) continue;
+                    const slice_start_pos: u32 = start_pos + shard.m_start;
+                    const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
+                    const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
+                    const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
+                    const out_sel_base = if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner];
+
+                    try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
+                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                        .x_va = rk.q_idx_va,
+                        .m_tokens = shard.m_loc,
+                        .n_heads = idx_heads,
+                        .head_dim = idx_dim,
+                        .rope_dim = mc.qk_rope_head_dim,
+                        .start_pos = slice_start_pos,
+                        .pos_stride = 1,
+                        .inverse = 0,
+                        .compressed = 1,
+                        .orig_max_pos = mc.rope_compress_orig_max_pos,
+                        .theta = mc.compress_rope_theta,
+                        .factor = mc.rope_compress_factor,
+                        .beta_fast = mc.rope_compress_beta_fast,
+                        .beta_slow = mc.rope_compress_beta_slow,
+                        .pad0 = 0,
+                    });
+                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+
+                    const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
+                    const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+                    const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                    if (use_i8_idx_now) {
+                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                            .src_f16_va = rk.q_idx_va,
+                            .dst_i8_va = rk.q_idx_i8_va,
+                            .dst_sc_va = rk.q_idx_sc_va,
+                            .n_rows = shard.m_loc * idx_heads,
                             .head_dim = idx_dim,
-                            .rope_dim = mc.qk_rope_head_dim,
-                            .start_pos = start_pos,
-                            .pos_stride = 1,
-                            .inverse = 0,
-                            .compressed = 1,
-                            .orig_max_pos = mc.rope_compress_orig_max_pos,
-                            .theta = mc.compress_rope_theta,
-                            .factor = mc.rope_compress_factor,
-                            .beta_fast = mc.rope_compress_beta_fast,
-                            .beta_slow = mc.rope_compress_beta_slow,
+                            .src_stride = idx_dim,
                             .pad0 = 0,
                         });
-                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+                    }
+                    const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
+                    const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
+                    const use_compact_score = use_i8_idx_now and use_compact_cand and (rk.k.indexer_score_i8_compact != null);
+                    const score_stride_now: u32 = if (use_compact_score) rk.cand_idx_cap else max_c_rows;
+                    const sub_cap: u32 = if (use_compact_score)
+                        deriveDynamicIdxSubChunk(rk.scores_cap_floats, rk.cand_idx_cap, shard.m_loc, 1)
+                    else if (can_record_patch)
+                        rk.idx_sub_chunk
+                    else
+                        deriveDynamicIdxSubChunk(rk.scores_cap_floats, max_c_rows, shard.m_loc, 64);
+                    var idx_m0: u32 = 0;
+                    while (idx_m0 < shard.m_loc) : (idx_m0 += sub_cap) {
+                        const sub_m: u32 = @min(sub_cap, shard.m_loc - idx_m0);
+                        const global_m0: u32 = shard.m_start + idx_m0;
+                        const sub_q_va = rk.q_idx_va + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
+                        const sub_w_va = rk.w_idx_va + @as(u64, global_m0) * idx_heads * 2;
+                        const sub_cand_va = rk.cand_mask_va + @as(u64, global_m0) * max_c_rows;
+                        const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, global_m0) * rk.cand_idx_cap * 4 else 0;
+                        const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, global_m0) * 4 else 0;
+                        const sub_sel_va = out_sel_base + @as(u64, idx_m0) * idx_topk * 4;
+                        const sub_start_pos = slice_start_pos + idx_m0;
 
-                        const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
-                        const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
-                        const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                        if (use_i8_idx_now) {
-                            try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (m_tokens * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                .src_f16_va = rk.q_idx_va,
-                                .dst_i8_va = rk.q_idx_i8_va,
-                                .dst_sc_va = rk.q_idx_sc_va,
-                                .n_rows = m_tokens * idx_heads,
+                        const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
+                        const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
+                            m_tokens <= 8 and sub_m == m_tokens and
+                            idx_topk <= 2048 and
+                            mc.candidate_topk_blocks <= 2048 and
+                            mc.candidate_block_size > 0 and
+                            max_cand_blocks <= 65536 and
+                            rkv.cand_row_stride > 0 and
+                            rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
+                            mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and
+                            mtl.?.idx_k_quant_i8 != null and
+                            mtl.?.indexer_score_i8_m1_nax != null and rkv.index_k_i8_vas[kv_owner] != 0 and
+                            idx_dim == 128 and idx_heads <= 32;
+
+                        if (use_w6a_crows and use_cand != 0) {
+                            const crs = rkv.cand_row_stride;
+                            try self.sub(rk, mtl.?.indexer_score_i8_m1_nax.?, .{ (crs + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreI8CrowsArgs{
+                                .q_idx_va = sub_q_va,
+                                .weights_va = sub_w_va,
+                                .k_idx_i8_va = rkv.index_k_i8_vas[kv_owner],
+                                .k_idx_sc_va = rkv.index_k_sc_vas[kv_owner],
+                                .cand_rows_va = rkv.cand_rows_va,
+                                .cand_len_va = rkv.cand_len_va,
+                                .cand_mask_va = 0,
+                                .out_scores_va = rk.scores_va,
+                                .m_tokens = sub_m,
+                                .kv_len = max_c_rows,
+                                .out_stride = crs,
+                                .n_heads = idx_heads,
                                 .head_dim = idx_dim,
-                                .src_stride = idx_dim,
-                                .pad0 = 0,
+                                .cand_row_stride = crs,
+                                .start_pos = sub_start_pos,
+                                .ratio = ratio,
+                                .weight_scale = idx_w_scale,
+                                .use_cand_mask = 0,
                             });
-                        }
-                        const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
-                        const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
-                        const use_compact_score = use_i8_idx_now and use_compact_cand and (rk.k.indexer_score_i8_compact != null);
-                        const score_stride_now: u32 = if (use_compact_score) rk.cand_idx_cap else max_c_rows;
-                        const sub_cap: u32 = if (use_compact_score)
-                            deriveDynamicIdxSubChunk(rk.scores_cap_floats, rk.cand_idx_cap, m_tokens, 1)
-                        else if (can_record_patch)
-                            rk.idx_sub_chunk
-                        else
-                            deriveDynamicIdxSubChunk(rk.scores_cap_floats, max_c_rows, m_tokens, 64);
-                        var idx_m0: u32 = 0;
-                        while (idx_m0 < m_tokens) : (idx_m0 += sub_cap) {
-                            const sub_m: u32 = @min(sub_cap, m_tokens - idx_m0);
-                            const sub_q_va = rk.q_idx_va + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
-                            const sub_w_va = rk.w_idx_va + @as(u64, idx_m0) * idx_heads * 2;
-                            const sub_cand_va = rk.cand_mask_va + @as(u64, idx_m0) * max_c_rows;
-                            const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, idx_m0) * rk.cand_idx_cap * 4 else 0;
-                            const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, idx_m0) * 4 else 0;
-                            const sub_sel_va = rk.selected_slots[owner] + @as(u64, idx_m0) * idx_topk * 4;
-                            const sub_start_pos = start_pos + idx_m0;
-
-                            const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
-                            const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
-                                m_tokens <= 8 and sub_m == m_tokens and
-                                idx_topk <= 2048 and
-                                mc.candidate_topk_blocks <= 2048 and
-                                mc.candidate_block_size > 0 and
-                                max_cand_blocks <= 65536 and
-                                rkv.cand_row_stride > 0 and
-                                rkv.cand_rows_va != 0 and rkv.cand_len_va != 0 and rkv.topk_ws_va != 0 and
-                                mtl.?.indexer_topk_p1 != null and mtl.?.indexer_topk_fin != null and
-                                mtl.?.idx_k_quant_i8 != null and
-                                mtl.?.indexer_score_i8_m1_nax != null and rkv.index_k_i8_vas[kv_owner] != 0 and
-                                idx_dim == 128 and idx_heads <= 32;
-
-                            if (use_w6a_crows and use_cand != 0) {
-                                const crs = rkv.cand_row_stride;
-                                try self.sub(rk, mtl.?.indexer_score_i8_m1_nax.?, .{ (crs + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreI8CrowsArgs{
-                                    .q_idx_va = sub_q_va,
+                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_crows, .ratio = ratio, .m_tokens = sub_m });
+                            try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkMultiArgs{
+                                .scores_va = rk.scores_va,
+                                .out_indices_va = sub_sel_va,
+                                .out_cand_va = 0,
+                                .out_cand_rows_va = rkv.cand_rows_va,
+                                .out_cand_len_va = rkv.cand_len_va,
+                                .scratch_va = rkv.topk_ws_va,
+                                .m_tokens = sub_m,
+                                .score_stride = crs,
+                                .start_pos = sub_start_pos,
+                                .ratio = ratio,
+                                .fixed_kv_len = max_c_rows,
+                                .topk = idx_topk,
+                                .candidate_blocks = 0,
+                                .block_size = mc.candidate_block_size,
+                                .cand_row_stride = crs,
+                                .n_tg = 0,
+                            });
+                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 1, .ratio = ratio, .m_tokens = sub_m });
+                        } else {
+                            if (use_compact_score) {
+                                const compact_args = abi.Hix2Ds41IndexerScoreI8CompactArgs{
+                                    .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
+                                    .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
                                     .weights_va = sub_w_va,
-                                    .k_idx_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                    .k_idx_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                    .cand_rows_va = rkv.cand_rows_va,
-                                    .cand_len_va = rkv.cand_len_va,
-                                    .cand_mask_va = 0,
+                                    .k_i8_va = rkv.index_k_i8_vas[kv_owner],
+                                    .k_sc_va = rkv.index_k_sc_vas[kv_owner],
+                                    .in_cand_idx_va = sub_cand_idx_va,
+                                    .in_cand_cnt_va = sub_cand_cnt_va,
                                     .out_scores_va = rk.scores_va,
                                     .m_tokens = sub_m,
                                     .kv_len = max_c_rows,
-                                    .out_stride = crs,
+                                    .in_cand_stride = rk.cand_idx_cap,
                                     .n_heads = idx_heads,
                                     .head_dim = idx_dim,
-                                    .cand_row_stride = crs,
                                     .start_pos = sub_start_pos,
                                     .ratio = ratio,
                                     .weight_scale = idx_w_scale,
-                                    .use_cand_mask = 0,
-                                });
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_crows, .ratio = ratio, .m_tokens = sub_m });
-                                try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkMultiArgs{
+                                };
+                                try self.sub(rk, rk.k.indexer_score_i8_compact.?, .{ (rk.cand_idx_cap + 127) / 128, sub_m, 1 }, .{ 256, 1, 1 }, compact_args);
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_compact, .ratio = ratio, .m_tokens = sub_m });
+                            } else if (!self.is_metal and use_i8_idx_now) {
+                                const idx_i8_args = abi.Hix2Ds41IndexerScoreI8Args{
+                                    .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
+                                    .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
+                                    .weights_va = sub_w_va,
+                                    .k_i8_va = rkv.index_k_i8_vas[kv_owner],
+                                    .k_sc_va = rkv.index_k_sc_vas[kv_owner],
+                                    .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
+                                    .out_scores_va = rk.scores_va,
+                                    .m_tokens = sub_m,
+                                    .kv_len = max_c_rows,
+                                    .max_kv_stride = max_c_rows,
+                                    .n_heads = idx_heads,
+                                    .head_dim = idx_dim,
+                                    .use_cand_mask = use_cand,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .weight_scale = idx_w_scale,
+                                    .pad0 = 0,
+                                };
+                                if (rk.k.indexer_score_i8_bm64 != null) {
+                                    try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
+                                } else {
+                                    try self.sub(rk, rk.k.indexer_score_i8_bm32_bn64_h4.?, .{ (max_c_rows + 63) / 64, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_bn64, .ratio = ratio, .m_tokens = sub_m });
+                                }
+                            } else {
+                                const idx_args = abi.Hix2Ds41IndexerScoreArgs{
+                                    .q_idx_va = sub_q_va,
+                                    .weights_va = sub_w_va,
+                                    .k_idx_va = rkv.index_k_vas[kv_owner],
+                                    .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
+                                    .out_scores_va = rk.scores_va,
+                                    .m_tokens = sub_m,
+                                    .kv_len = max_c_rows,
+                                    .max_kv_stride = max_c_rows,
+                                    .n_heads = idx_heads,
+                                    .head_dim = idx_dim,
+                                    .use_cand_mask = use_cand,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .weight_scale = idx_w_scale,
+                                    .pad0 = 0,
+                                };
+                                if (mtl != null and idx_dim == 128 and sub_m >= 2) {
+                                    try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
+                                } else if (mtl != null and idx_dim == 128 and idx_heads <= 32 and mtl.?.indexer_score_m1_nax != null) {
+                                    try self.sub(rk, mtl.?.indexer_score_m1_nax.?, .{ (max_c_rows + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, idx_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
+                                } else {
+                                    const use_b8 = (!self.is_metal and idx_heads <= 32 and idx_dim == 128);
+                                    const use_bm32 = use_b8 and sub_m >= 8 and (rk.k.indexer_score_bm32 != null);
+                                    const idx_kern = if (use_bm32) rk.k.indexer_score_bm32.? else if (use_b8) rk.k.indexer_score_b8 else rk.k.indexer_score;
+                                    const idx_gx: u32 = if (use_b8) (max_c_rows + 7) / 8 else max_c_rows;
+                                    const idx_gy: u32 = if (use_bm32) (sub_m + 31) / 32 else sub_m;
+                                    const idx_bx: u32 = if (use_b8) 256 else 32;
+                                    try self.sub(rk, idx_kern, .{ idx_gx, idx_gy, 1 }, .{ idx_bx, 1, 1 }, idx_args);
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio, .m_tokens = sub_m });
+                                }
+                            }
+
+                            if (use_w6a_crows and is_cand_src) {
+                                const tk_m = abi.Hix2Ds41IndexerTopkMultiArgs{
                                     .scores_va = rk.scores_va,
                                     .out_indices_va = sub_sel_va,
-                                    .out_cand_va = 0,
+                                    .out_cand_va = sub_cand_va,
                                     .out_cand_rows_va = rkv.cand_rows_va,
                                     .out_cand_len_va = rkv.cand_len_va,
                                     .scratch_va = rkv.topk_ws_va,
                                     .m_tokens = sub_m,
-                                    .score_stride = crs,
+                                    .score_stride = max_c_rows,
                                     .start_pos = sub_start_pos,
                                     .ratio = ratio,
                                     .fixed_kv_len = max_c_rows,
                                     .topk = idx_topk,
-                                    .candidate_blocks = 0,
+                                    .candidate_blocks = mc.candidate_topk_blocks,
                                     .block_size = mc.candidate_block_size,
-                                    .cand_row_stride = crs,
-                                    .n_tg = 0,
+                                    .cand_row_stride = rkv.cand_row_stride,
+                                    .n_tg = 16,
+                                };
+                                try self.sub(rk, mtl.?.indexer_topk_p1.?, .{ 16, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
+                                try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
+                            } else if (use_radix_topk) {
+                                try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
+                                    .scores_va = rk.scores_va,
+                                    .out_indices_va = sub_sel_va,
+                                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                                    .in_cand_idx_va = if (use_compact_cand) sub_cand_idx_va else 0,
+                                    .in_cand_cnt_va = if (use_compact_cand) sub_cand_cnt_va else 0,
+                                    .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
+                                    .out_cand_cnt_va = if (is_cand_src) sub_cand_cnt_va else 0,
+                                    .m_tokens = sub_m,
+                                    .score_stride = score_stride_now,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .fixed_kv_len = max_c_rows,
+                                    .topk = idx_topk,
+                                    .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
+                                    .block_size = mc.candidate_block_size,
+                                    .in_cand_stride = if (use_compact_cand) rk.cand_idx_cap else 0,
+                                    .in_cand_len = 0,
+                                    .out_cand_stride = if (is_cand_src) rk.cand_idx_cap else 0,
+                                    .cand_mode = if (use_compact_score) 2 else if (use_compact_cand) 1 else 0,
                                 });
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 1, .ratio = ratio, .m_tokens = sub_m });
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{
+                                    .ka_off = 0,
+                                    .kind = if (use_compact_score) .idx_topk_radix_compact else .idx_topk_radix,
+                                    .ratio = ratio,
+                                    .m_tokens = sub_m,
+                                });
                             } else {
-                                if (use_compact_score) {
-                                    const compact_args = abi.Hix2Ds41IndexerScoreI8CompactArgs{
-                                        .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
-                                        .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
-                                        .weights_va = sub_w_va,
-                                        .k_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                        .k_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                        .in_cand_idx_va = sub_cand_idx_va,
-                                        .in_cand_cnt_va = sub_cand_cnt_va,
-                                        .out_scores_va = rk.scores_va,
-                                        .m_tokens = sub_m,
-                                        .kv_len = max_c_rows,
-                                        .in_cand_stride = rk.cand_idx_cap,
-                                        .n_heads = idx_heads,
-                                        .head_dim = idx_dim,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .weight_scale = idx_w_scale,
-                                    };
-                                    try self.sub(rk, rk.k.indexer_score_i8_compact.?, .{ (rk.cand_idx_cap + 127) / 128, sub_m, 1 }, .{ 256, 1, 1 }, compact_args);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_compact, .ratio = ratio, .m_tokens = sub_m });
-                                } else if (!self.is_metal and use_i8_idx_now) {
-                                    const idx_i8_args = abi.Hix2Ds41IndexerScoreI8Args{
-                                        .q_i8_va = rk.q_idx_i8_va + @as(u64, idx_m0) * idx_heads * idx_dim,
-                                        .q_sc_va = rk.q_idx_sc_va + @as(u64, idx_m0) * idx_heads * 4,
-                                        .weights_va = sub_w_va,
-                                        .k_i8_va = rkv.index_k_i8_vas[kv_owner],
-                                        .k_sc_va = rkv.index_k_sc_vas[kv_owner],
-                                        .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
-                                        .out_scores_va = rk.scores_va,
-                                        .m_tokens = sub_m,
-                                        .kv_len = max_c_rows,
-                                        .max_kv_stride = max_c_rows,
-                                        .n_heads = idx_heads,
-                                        .head_dim = idx_dim,
-                                        .use_cand_mask = use_cand,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .weight_scale = idx_w_scale,
-                                        .pad0 = 0,
-                                    };
-                                    if (rk.k.indexer_score_i8_bm64 != null) {
-                                        try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
-                                    } else {
-                                        try self.sub(rk, rk.k.indexer_score_i8_bm32_bn64_h4.?, .{ (max_c_rows + 63) / 64, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_i8_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_bn64, .ratio = ratio, .m_tokens = sub_m });
-                                    }
-                                } else {
-                                    const idx_args = abi.Hix2Ds41IndexerScoreArgs{
-                                        .q_idx_va = sub_q_va,
-                                        .weights_va = sub_w_va,
-                                        .k_idx_va = rkv.index_k_vas[kv_owner],
-                                        .cand_mask_va = if (use_cand != 0) sub_cand_va else 0,
-                                        .out_scores_va = rk.scores_va,
-                                        .m_tokens = sub_m,
-                                        .kv_len = max_c_rows,
-                                        .max_kv_stride = max_c_rows,
-                                        .n_heads = idx_heads,
-                                        .head_dim = idx_dim,
-                                        .use_cand_mask = use_cand,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .weight_scale = idx_w_scale,
-                                        .pad0 = 0,
-                                    };
-                                    if (mtl != null and idx_dim == 128 and sub_m >= 2) {
-                                        try self.sub(rk, mtl.?.indexer_score_nax, .{ (max_c_rows + 31) / 32, (sub_m + 31) / 32, 1 }, .{ 256, 1, 1 }, idx_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
-                                    } else if (mtl != null and idx_dim == 128 and idx_heads <= 32 and mtl.?.indexer_score_m1_nax != null) {
-                                        try self.sub(rk, mtl.?.indexer_score_m1_nax.?, .{ (max_c_rows + 31) / 32, sub_m, 1 }, .{ 256, 1, 1 }, idx_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_nax, .ratio = ratio, .m_tokens = sub_m });
-                                    } else {
-                                        const use_b8 = (!self.is_metal and idx_heads <= 32 and idx_dim == 128);
-                                        const use_bm32 = use_b8 and sub_m >= 8 and (rk.k.indexer_score_bm32 != null);
-                                        const idx_kern = if (use_bm32) rk.k.indexer_score_bm32.? else if (use_b8) rk.k.indexer_score_b8 else rk.k.indexer_score;
-                                        const idx_gx: u32 = if (use_b8) (max_c_rows + 7) / 8 else max_c_rows;
-                                        const idx_gy: u32 = if (use_bm32) (sub_m + 31) / 32 else sub_m;
-                                        const idx_bx: u32 = if (use_b8) 256 else 32;
-                                        try self.sub(rk, idx_kern, .{ idx_gx, idx_gy, 1 }, .{ idx_bx, 1, 1 }, idx_args);
-                                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio, .m_tokens = sub_m });
-                                    }
-                                }
-
-                                if (use_w6a_crows and is_cand_src) {
-                                    const tk_m = abi.Hix2Ds41IndexerTopkMultiArgs{
-                                        .scores_va = rk.scores_va,
-                                        .out_indices_va = sub_sel_va,
-                                        .out_cand_va = sub_cand_va,
-                                        .out_cand_rows_va = rkv.cand_rows_va,
-                                        .out_cand_len_va = rkv.cand_len_va,
-                                        .scratch_va = rkv.topk_ws_va,
-                                        .m_tokens = sub_m,
-                                        .score_stride = max_c_rows,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .fixed_kv_len = max_c_rows,
-                                        .topk = idx_topk,
-                                        .candidate_blocks = mc.candidate_topk_blocks,
-                                        .block_size = mc.candidate_block_size,
-                                        .cand_row_stride = rkv.cand_row_stride,
-                                        .n_tg = 16,
-                                    };
-                                    try self.sub(rk, mtl.?.indexer_topk_p1.?, .{ 16, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
-                                    try self.sub(rk, mtl.?.indexer_topk_fin.?, .{ 1, sub_m, 1 }, .{ 256, 1, 1 }, tk_m);
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk_multi, .row_delta = 0, .ratio = ratio, .m_tokens = sub_m });
-                                } else if (use_radix_topk) {
-                                    try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
-                                        .scores_va = rk.scores_va,
-                                        .out_indices_va = sub_sel_va,
-                                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
-                                        .in_cand_idx_va = if (use_compact_cand) sub_cand_idx_va else 0,
-                                        .in_cand_cnt_va = if (use_compact_cand) sub_cand_cnt_va else 0,
-                                        .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
-                                        .out_cand_cnt_va = if (is_cand_src) sub_cand_cnt_va else 0,
-                                        .m_tokens = sub_m,
-                                        .score_stride = score_stride_now,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .fixed_kv_len = max_c_rows,
-                                        .topk = idx_topk,
-                                        .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
-                                        .block_size = mc.candidate_block_size,
-                                        .in_cand_stride = if (use_compact_cand) rk.cand_idx_cap else 0,
-                                        .in_cand_len = 0,
-                                        .out_cand_stride = if (is_cand_src) rk.cand_idx_cap else 0,
-                                        .cand_mode = if (use_compact_score) 2 else if (use_compact_cand) 1 else 0,
-                                    });
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{
-                                        .ka_off = 0,
-                                        .kind = if (use_compact_score) .idx_topk_radix_compact else .idx_topk_radix,
-                                        .ratio = ratio,
-                                        .m_tokens = sub_m,
-                                    });
-                                } else {
-                                    try self.sub(rk, rk.k.indexer_topk, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
-                                        .scores_va = rk.scores_va,
-                                        .out_indices_va = sub_sel_va,
-                                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
-                                        .m_tokens = sub_m,
-                                        .score_stride = max_c_rows,
-                                        .start_pos = sub_start_pos,
-                                        .ratio = ratio,
-                                        .fixed_kv_len = max_c_rows,
-                                        .topk = idx_topk,
-                                        .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
-                                        .block_size = mc.candidate_block_size,
-                                    });
-                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk, .ratio = ratio, .m_tokens = sub_m });
-                                }
+                                try self.sub(rk, rk.k.indexer_topk, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
+                                    .scores_va = rk.scores_va,
+                                    .out_indices_va = sub_sel_va,
+                                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                                    .m_tokens = sub_m,
+                                    .score_stride = max_c_rows,
+                                    .start_pos = sub_start_pos,
+                                    .ratio = ratio,
+                                    .fixed_kv_len = max_c_rows,
+                                    .topk = idx_topk,
+                                    .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
+                                    .block_size = mc.candidate_block_size,
+                                });
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_topk, .ratio = ratio, .m_tokens = sub_m });
                             }
                         }
                     }
                 }
+                if (shard_idx_now) {
+                    const w = self.ranks.len;
+                    const owner = lay0_idx.index_source_slot.?;
+                    const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
+                    var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                    var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                    for (0..w) |ri| {
+                        in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
+                        out_vas[ri] = self.ranks[ri].selected_slots[owner];
+                    }
+                    try self.tp_group.?.allGatherU32Async(
+                        in_vas[0..w],
+                        out_vas[0..w],
+                        @as(usize, m_chunk) * idx_topk,
+                        self.tp_queues[0..w],
+                    );
+                }
+            }
+
+            if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
+
+            for (self.ranks, 0..) |*rk, ri| {
+                const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                const can_record_patch = (patches_out != null);
+                const lay = &rk.w.layers[li];
+                const rkv = &kv.ranks[ri];
+                const plan = rk.w.tp_plan;
+                const n_heads_loc = plan.n_heads_local;
+                const o_groups_loc = plan.o_groups_local;
+                const ratio = lay.compress_ratio;
+                const compressed: u32 = if (ratio != 0) 1 else 0;
+                const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
+                const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
+                const mtl = rk.k.metal;
 
                 // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
-                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
                 const win_layer_va = rkv.window_va + li * kv.window_cap * head_dim * 2;
                 const kv_owner_opt = lay.kv_source_slot;
                 const idx_owner_opt = lay.index_source_slot;
@@ -8103,4 +8239,69 @@ test "deepseek41 harvestGpuPhaseSignals accumulates AmdSignal end_ts deltas with
     harvestGpuPhaseSignals(dev, &sigs, &buckets, 1_000_000_000, &acc);
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), acc[0], 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 1.50), acc[2], 1e-9);
+}
+
+test "deepseek41 TP=W comp_idx token sharding handles uneven tails, empty ranks, causal offsets, and allGather chunking" {
+    // 1. Even split: m=2048, W=8 -> 256 tokens/rank, zero padding.
+    try std.testing.expectEqual(@as(usize, 2048), computeSelAllocRows(2048, 8));
+    try std.testing.expectEqual(@as(usize, 256), computeIdxSelShardRows(2048, 8));
+    for (0..8) |r| {
+        const s = computeIdxTokenShard(2048, 8, r);
+        try std.testing.expectEqual(@as(u32, 256), s.m_chunk);
+        try std.testing.expectEqual(@as(u32, @intCast(r * 256)), s.m_start);
+        try std.testing.expectEqual(@as(u32, 256), s.m_loc);
+    }
+
+    // 2. Uneven split: m=2001, W=8 -> m_chunk=251, rank 7 gets 244, padded rows=2008.
+    try std.testing.expectEqual(@as(usize, 2008), computeSelAllocRows(2001, 8));
+    try std.testing.expectEqual(@as(usize, 251), computeIdxSelShardRows(2001, 8));
+    var covered: u32 = 0;
+    const start_pos: u32 = 235_000;
+    for (0..8) |r| {
+        const s = computeIdxTokenShard(2001, 8, r);
+        try std.testing.expectEqual(@as(u32, 251), s.m_chunk);
+        try std.testing.expectEqual(covered, s.m_start);
+        try std.testing.expectEqual(start_pos + covered, start_pos + s.m_start);
+        const exp_loc: u32 = if (r < 7) 251 else 244;
+        try std.testing.expectEqual(exp_loc, s.m_loc);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 2001), covered);
+
+    // 3. Tail empty rank: m=73, W=16 -> m_chunk=5, ranks 0..13 get 5, rank 14 gets 3, rank 15 gets 0.
+    try std.testing.expectEqual(@as(usize, 80), computeSelAllocRows(73, 16));
+    try std.testing.expectEqual(@as(usize, 5), computeIdxSelShardRows(73, 16));
+    covered = 0;
+    for (0..16) |r| {
+        const s = computeIdxTokenShard(73, 16, r);
+        try std.testing.expectEqual(@as(u32, 5), s.m_chunk);
+        try std.testing.expectEqual(@as(u32, @intCast(r * 5)), s.m_start);
+        const exp_loc: u32 = if (r < 14) 5 else if (r == 14) 3 else 0;
+        try std.testing.expectEqual(exp_loc, s.m_loc);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 73), covered);
+
+    // 4. TP=1 sizing remains unpadded with zero shard buffer.
+    try std.testing.expectEqual(@as(usize, 2001), computeSelAllocRows(2001, 1));
+    try std.testing.expectEqual(@as(usize, 0), computeIdxSelShardRows(2001, 1));
+
+    // 5. Gating policy + candidate-source consistency when downstream ratio yields max_c_rows < 4096.
+    try std.testing.expect(shouldShardCompIdx(false, 8, true, false, true, 2048, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 8, true, false, true, 63, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 8, true, false, true, 2048, 4095, false, true));
+    try std.testing.expect(shouldShardCompIdx(false, 8, true, false, true, 2048, 3671, true, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 8, true, true, true, 2048, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(true, 8, true, false, true, 2048, 118_524, false, true));
+    try std.testing.expect(!shouldShardCompIdx(false, 1, true, false, true, 2048, 118_524, false, true));
+
+    // 6. allGather byte sizing & max_bytes chunking (m=2048, W=8, topk=2048 -> 2 MiB/rank, 16 MiB total).
+    const per_rank_u32: usize = 256 * 2048;
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), per_rank_u32 * 4);
+    try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(per_rank_u32, 20 * 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(per_rank_u32, 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 4), computeIdxAllGatherChunks(per_rank_u32, 512 * 1024));
+    // Odd byte budget: 251 * 2048 * 4 = 2,056,192 B > 1 MiB -> 2 chunks.
+    try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * 2048, 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), computeIdxAllGatherChunks(0, 1024 * 1024));
 }
