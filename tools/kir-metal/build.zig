@@ -13,6 +13,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const codec_k0_mod = b.createModule(.{
+        .root_source_file = b.path("codec_k0.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const host_mod = b.createModule(.{
         .root_source_file = b.path("host.zig"),
         .target = target,
@@ -34,7 +39,9 @@ pub fn build(b: *std.Build) void {
 
     const targets_tests = b.addTest(.{ .root_module = targets_mod });
     const nax_plan_tests = b.addTest(.{ .root_module = nax_plan_mod });
-    const step = b.step("test", "Test kir-metal targets and NAX planner");
+    const codec_k0_tests = b.addTest(.{ .root_module = codec_k0_mod });
+    const step = b.step("test", "Test kir-metal targets, NAX planner, and U24 K0/K1 parity");
     step.dependOn(&b.addRunArtifact(targets_tests).step);
     step.dependOn(&b.addRunArtifact(nax_plan_tests).step);
+    step.dependOn(&b.addRunArtifact(codec_k0_tests).step);
 }
