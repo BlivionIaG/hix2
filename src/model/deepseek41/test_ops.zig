@@ -4381,7 +4381,11 @@ fn benchTrellisMxMetalGate3(
                 try out.print(" [{d}x{d}]x{d}={d:.2}", .{ sh[0], sh[1], rep, pms });
             }
         }
-        try out.print(" | SUM_40L={d:.1}/{d:.1}ms\n", .{ pf_tot_ms * 40.0, pf128_tot_ms * 40.0 });
+        if (k_mx_gemm128 != null) {
+            try out.print(" | SUM_40L={d:.1}/{d:.1}ms\n", .{ pf_tot_ms * 40.0, pf128_tot_ms * 40.0 });
+        } else {
+            try out.print(" | SUM_40L={d:.1}ms\n", .{ pf_tot_ms * 40.0 });
+        }
     }
     const k_woa_pf = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemm") catch null;
     if (k_woa_pf) |kwp| {

@@ -367,6 +367,7 @@ pub fn verifyCandidateTile(
     if (problem.m == 0 or problem.n == 0 or problem.k == 0 or problem.batch_or_heads == 0) {
         return error.InvalidProblem;
     }
+    if (problem.stages == 0 or problem.stages > 2) return error.InvalidProblem;
     if (!isAllowedDim(&inference_tile_m_set, tile_m) or
         !isAllowedDim(&inference_tile_n_set, tile_n) or
         !isAllowedDim(&inference_tile_k_set, tile_k))
@@ -435,6 +436,7 @@ pub fn selectInferencePlan(problem: InferenceTileProblem, caps: M5Capabilities) 
     if (problem.m == 0 or problem.n == 0 or problem.k == 0 or problem.batch_or_heads == 0) {
         return error.InvalidProblem;
     }
+    if (problem.stages == 0 or problem.stages > 2) return error.InvalidProblem;
     if (problem.stages == 0 or problem.stages > 2) return error.InvalidProblem;
 
     var path: ExecutionPath = .nax_tensor;
@@ -766,6 +768,8 @@ test "inference planner enforces 32 KiB TG limit and Metal 3.2 simdgroup_matrix 
 
     // Invalid dims and stages rejected cleanly.
     try std.testing.expectError(error.InvalidProblem, verifyCandidateTile(.{ .m = 64, .n = 64, .k = 64 }, m5_capabilities, 12, 64, 64, 4));
+    try std.testing.expectError(error.InvalidProblem, verifyCandidateTile(.{ .m = 8, .n = 32, .k = 32, .stages = 3 }, m5_capabilities, 8, 32, 32, 4));
+    try std.testing.expectError(error.InvalidProblem, verifyCandidateTile(.{ .m = 8, .n = 32, .k = 32, .stages = 0 }, m5_capabilities, 8, 32, 32, 4));
     try std.testing.expectError(error.InvalidProblem, selectM5InferencePlan(.{ .m = 64, .n = 64, .k = 64, .stages = 3 }));
     try std.testing.expectError(error.InvalidProblem, selectM5InferencePlan(.{ .m = 0, .n = 64, .k = 64 }));
 }

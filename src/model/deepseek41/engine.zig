@@ -830,7 +830,11 @@ pub const DeepSeek41Engine = struct {
 
             // Continuous batching for non-speculative decode turns: step all ready
             // non-speculative slots together in one weight sweep (up to verify_logits_cap).
-            const max_batch = @min(max_batch_slots, @min(self.rn.verify_logits_cap, self.cfg.max_chunk));
+            // Non-Metal strict zero-eager-decode mode stays single-slot on graph-backed forwardStep.
+            const max_batch = if (self.rn.rcfg.enforce_zero_eager_decode and !self.rn.is_metal)
+                1
+            else
+                @min(max_batch_slots, @min(self.rn.verify_logits_cap, self.cfg.max_chunk));
             var batch_idxs: [max_batch_slots]usize = undefined;
             var batch_refs: [max_batch_slots]ds41_runner.BatchSlotRef = undefined;
             var batch_toks: [max_batch_slots]u32 = undefined;
@@ -839,6 +843,7 @@ pub const DeepSeek41Engine = struct {
             batch_refs[0] = .{ .kv = &sl.kv, .start_pos = @intCast(p_pos), .ngram = &sl.ngram };
             batch_toks[0] = anchor_tok;
             var batch_len: usize = 1;
+            var first_skipped_ready: ?usize = null;
 
             if (max_batch > 1) {
                 for (off + 1..n) |off2| {
@@ -846,7 +851,10 @@ pub const DeepSeek41Engine = struct {
                     const idx2 = (self.rr_cursor + off2) % n;
                     const sl2 = &self.slots[idx2];
                     if (!slotReadyToDecode(sl2)) continue;
-                    if (self.slotWillMtpVerify(sl2, active_dec)) continue;
+                    if (self.slotWillMtpVerify(sl2, active_dec)) {
+                        if (first_skipped_ready == null) first_skipped_ready = idx2;
+                        continue;
+                    }
                     if (self.mtp_rt != null and self.cfg.mtp_steps == .auto) {
                         if (sl2.mtp_kv) |mk2| {
                             if (mk2.has_seeded) _ = sl2.spec_sched.stepSelectK(active_dec);
@@ -912,10 +920,14 @@ pub const DeepSeek41Engine = struct {
                 const tok_b = try self.pickNextTokenAtRow(sl_b, batch_greedy[bi], bi);
                 _ = try self.emitSlotToken(sl_b, tok_b, pos_b + 1);
             }
-            self.rr_cursor = (batch_idxs[batch_len - 1] + 1) % n;
+            self.rr_cursor = nextBatchCursor(n, first_skipped_ready, batch_idxs[batch_len - 1]);
             return true;
         }
         return false;
+    }
+
+    fn nextBatchCursor(n: usize, first_skipped_ready: ?usize, last_batched_idx: usize) usize {
+        return first_skipped_ready orelse ((last_batched_idx + 1) % n);
     }
 
     fn stepPrefillTurn(self: *DeepSeek41Engine) !bool {
@@ -1183,4 +1195,11 @@ test "deepseek41 slotWillMtpVerify enables continuous batching when active_dec >
     sl.spec_sched.ema_accept = 0.72;
     eng.mtp_rt = null;
     try std.testing.expect(!eng.slotWillMtpVerify(&sl, 1));
+}
+
+test "deepseek41 nextBatchCursor preserves skipped ready MTP slot before wrapping" {
+    // Slots 0 and 2 batched while ready slot 1 (MTP verify) was skipped: next turn visits slot 1.
+    try std.testing.expectEqual(@as(usize, 1), DeepSeek41Engine.nextBatchCursor(3, 1, 2));
+    // No skipped ready slots: advance past the last batched slot.
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.nextBatchCursor(3, null, 2));
 }

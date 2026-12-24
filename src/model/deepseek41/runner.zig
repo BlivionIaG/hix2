@@ -5994,9 +5994,15 @@ pub const Runner = struct {
             if (batch_slots_opt) |bs| {
                 if (lay0_idx.is_index_source and ratio0_idx > 0) {
                     var max_c_rows_batch: u32 = 0;
+                    var max_batch_pos: u32 = 0;
                     for (bs) |bs_ref| {
                         max_c_rows_batch = @max(max_c_rows_batch, (bs_ref.start_pos + 1) / ratio0_idx);
+                        max_batch_pos = @max(max_batch_pos, bs_ref.start_pos);
                     }
+                    const cand_mask_stride_batch: u32 = @intCast(@min(
+                        maxCompressedLen(mc, self.rcfg.max_seq_len),
+                        maxCompressedLen(mc, max_batch_pos + 1),
+                    ));
                     if (max_c_rows_batch > 0) {
                         for (self.ranks, 0..) |*rk, ri| {
                             const lay = &rk.w.layers[li];
@@ -6054,7 +6060,7 @@ pub const Runner = struct {
                                     @intCast(si),
                                     slot_q_idx_va,
                                     slot_sel_va,
-                                    max_c_rows_batch,
+                                    cand_mask_stride_batch,
                                     use_i8_idx_now,
                                     false,
                                     null,
@@ -8547,6 +8553,9 @@ pub const Runner = struct {
             out_greedy[0] = try self.forwardStep(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps);
             return;
         }
+        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
+            return error.EagerDecodeForbidden;
+        }
         const rk0 = &self.ranks[0];
         self.cancelPrefetchEngram();
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or (tokens.len >= 2 and self.ranks.len == 1)));
@@ -9851,4 +9860,20 @@ test "canUseDirectDenseSoaFast gating" {
     try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
     d.flags = 0;
     try std.testing.expect(!canUseDirectDenseSoaFast(d, 2048, 5120, 5120));
+}
+
+test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_zero_eager_decode" {
+    var rn: Runner = undefined;
+    rn.is_metal = false;
+    rn.verify_logits_cap = 8;
+    rn.rcfg = .{ .max_chunk = 16, .enforce_zero_eager_decode = true };
+    var kv0: KvState = undefined;
+    var kv1: KvState = undefined;
+    const refs = [_]BatchSlotRef{
+        .{ .kv = &kv0, .start_pos = 4, .ngram = null },
+        .{ .kv = &kv1, .start_pos = 5, .ngram = null },
+    };
+    const toks = [_]u32{ 10, 20 };
+    var greedy: [2]u32 = undefined;
+    try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardBatchStep(&refs, &toks, &greedy, false));
 }

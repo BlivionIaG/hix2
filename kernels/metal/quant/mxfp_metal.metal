@@ -972,7 +972,7 @@ static inline void mxfp8_dequant_32_to_tg(
             const uint32_t gk = kk / gs;
             const uint64_t si = k_major ? (uint64_t(gk) * n_sc_stride + gn_sc) : (uint64_t(gn_sc) * groups + gk);
             const uint32_t sr = (scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[si]) : uint32_t(b_sc8[si]);
-            const float sc = mxfp_scale_w8a16_f32(scale_mode, sr);
+            const float sc = mxfp_scale_to_f32(scale_mode, sr);
             const uint64_t qi = k_major ? (uint64_t(kk) * n_rows + gn) : (uint64_t(gn) * k_cols + kk);
             v0 = mxfp_e4m3_to_f32(b_q8[qi]) * sc;
         }
@@ -980,7 +980,7 @@ static inline void mxfp8_dequant_32_to_tg(
             const uint32_t gk = (kk + 1u) / gs;
             const uint64_t si = k_major ? (uint64_t(gk) * n_sc_stride + gn_sc) : (uint64_t(gn_sc) * groups + gk);
             const uint32_t sr = (scale_mode == HIX2_MXFP_SCALE_F16_GRP) ? uint32_t(b_sc16[si]) : uint32_t(b_sc8[si]);
-            const float sc = mxfp_scale_w8a16_f32(scale_mode, sr);
+            const float sc = mxfp_scale_to_f32(scale_mode, sr);
             const uint64_t qi = k_major ? (uint64_t(kk + 1u) * n_rows + gn) : (uint64_t(gn) * k_cols + kk + 1u);
             v1 = mxfp_e4m3_to_f32(b_q8[qi]) * sc;
         }
