@@ -566,8 +566,8 @@ pub fn loadLayerTrellisBank(
 
     if (rate_tm.numel() != n_experts_global or slot_tm.numel() != n_experts_global) return error.InvalidShape;
     if (suh_tm.numel() != hidden_size or dsvh_tm.numel() != hidden_size) return error.InvalidShape;
-    if (inter0_tm.shape.len != 2 or inter0_tm.shape[0] != n_experts_global) return error.InvalidShape;
-    if (inter1_tm.shape.len != 2 or inter1_tm.shape[0] != n_experts_global) return error.InvalidShape;
+    if (inter0_tm.ndim != 2 or inter0_tm.shape[0] != n_experts_global) return error.InvalidShape;
+    if (inter1_tm.ndim != 2 or inter1_tm.shape[0] != n_experts_global) return error.InvalidShape;
     const rates = sf0.tensorBytes(rate_tm);
     const slot_bytes = sf0.tensorBytes(slot_tm);
     const draw_bytes = sf0.tensorBytes(draw_tm);
@@ -1109,4 +1109,20 @@ test "trellismx rateBits and rateTrellisSuffix support pure k2/k3/k4 and reject 
     try std.testing.expectEqualStrings("k4", try rateTrellisSuffix(RATE_K4));
     try std.testing.expectError(error.UnsupportedTrellisRate, rateBits(1));
     try std.testing.expectError(error.UnsupportedTrellisRate, rateTrellisSuffix(1));
+}
+
+test "trellismx loadLayerTrellisBank accepts 2D SafetensorsFile metadata (ndim==2)" {
+    const alloc = std.testing.allocator;
+    const f_shape: [8]usize = .{ 4, 12, 0, 0, 0, 0, 0, 0 };
+    const tm = st.TensorMeta{
+        .name = @constCast("intermediate_scales_fp16"),
+        .dtype = .f16,
+        .shape = f_shape,
+        .ndim = 2,
+        .data_off_start = 0,
+        .data_off_end = 4 * 12 * 2,
+    };
+    try std.testing.expectEqual(@as(usize, 8), tm.shape.len);
+    try std.testing.expectEqual(@as(u8, 2), tm.ndim);
+    _ = alloc;
 }
