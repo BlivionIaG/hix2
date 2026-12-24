@@ -2016,7 +2016,12 @@ pub fn runP2pSelfTest(
             try device.copyH2D(big_in_bufs[r], 0, big_h_in);
         }
 
-        var big_grp = try TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, big_bytes + 4096, .{
+        const big_hier_g: u32 = if (grp.hier_group_size >= 2 and grp.hier_group_size <= w) grp.hier_group_size else @intCast(w / 2);
+        const big_chunk_vecs: u64 = (@as(u64, big_n) + 7 + (@as(u64, big_hier_g) - 1) * 8) / (8 * @as(u64, big_hier_g));
+        const big_chunk_elems: u64 = big_chunk_vecs * 8;
+        const big_need_half: usize = @intCast(@max(big_chunk_elems * 2, hierCrossMaxBytes(big_chunk_elems, 2)));
+        const big_slot_bytes: usize = @max(big_bytes + 4096, (big_need_half * 2 + 4096 + 255) & ~@as(usize, 255));
+        var big_grp = try TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, big_slot_bytes, .{
             .hier_prefill_mode = .raw,
             .log_config = false,
         });

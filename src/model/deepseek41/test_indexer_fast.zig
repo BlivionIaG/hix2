@@ -1054,7 +1054,8 @@ fn simRadixTopkCoarse(
     const sc_aligned4 = !use_cand;
     const n4 = eff_n >> 2;
     const use_coarse = eff_n >= 1024;
-    const block_v4_raw = if (use_coarse) (n4 + HIX2_DS41_TOPK_COARSE_BLOCKS - 1) / HIX2_DS41_TOPK_COARSE_BLOCKS else 0;
+    const eff_n4 = (eff_n + 3) >> 2;
+    const block_v4_raw = if (use_coarse) (eff_n4 + HIX2_DS41_TOPK_COARSE_BLOCKS - 1) / HIX2_DS41_TOPK_COARSE_BLOCKS else 0;
     const block_v4 = if (block_v4_raw > 0) block_v4_raw else 1;
     const n_coarse = if (use_coarse) (n4 + block_v4 - 1) / block_v4 else 0;
     const block_rows = block_v4 << 2;
@@ -2082,5 +2083,29 @@ test "TP=W query-token-sharded comp_idx matches unsharded sel_indices bit-for-bi
             }
             try std.testing.expectEqualSlices(i32, ref_sel, gathered_sel[0 .. tc.m * topk]);
         }
+    }
+}
+
+test "simRadixTopkCoarse handles unaligned trailing rows (eff_n=2049, 1025) within 256 coarse blocks" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 1025, 2049 }) |eff_n| {
+        const topk: usize = @min(eff_n, 2048);
+        const scores = try allocator.alloc(f32, eff_n);
+        defer allocator.free(scores);
+        const cand_idx = try allocator.alloc(i32, eff_n);
+        defer allocator.free(cand_idx);
+        const out_ref = try allocator.alloc(i32, topk);
+        defer allocator.free(out_ref);
+        const out_got = try allocator.alloc(i32, topk);
+        defer allocator.free(out_got);
+        for (0..eff_n) |i| {
+            scores[i] = @as(f32, @floatFromInt((i * 37 + 11) % 997)) * 0.01;
+            cand_idx[i] = @intCast(i);
+        }
+        // Make the trailing row the highest score so dropping it would fail exactness.
+        scores[eff_n - 1] = 999.0;
+        _ = try simRadixTopk(allocator, scores, eff_n, topk, 0, null, 0, 8, out_ref, null, null);
+        _ = try simRadixTopkCoarse(allocator, scores, eff_n, topk, 1, cand_idx, out_got);
+        try std.testing.expectEqualSlices(i32, out_ref, out_got);
     }
 }

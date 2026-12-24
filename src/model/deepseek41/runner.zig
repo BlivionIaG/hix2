@@ -1874,9 +1874,10 @@ pub const Runner = struct {
         // AMDKFD_IOC_GET_CLOCK_COUNTERS.system_clock_freq (1 GHz CLOCK_MONOTONIC).
         const prof_sys_freq: u64 = 100_000_000;
         var prof_ts_sigs: []hal.Signal = &.{};
+        var prof_ts_sigs_init: usize = 0;
         var prof_ts_buckets: []u8 = &.{};
         errdefer {
-            for (prof_ts_sigs) |s| device.freeSignal(dev_indices[0], s);
+            for (prof_ts_sigs[0..prof_ts_sigs_init]) |s| device.freeSignal(dev_indices[0], s);
             if (prof_ts_sigs.len > 0) allocator.free(prof_ts_sigs);
             if (prof_ts_buckets.len > 0) allocator.free(prof_ts_buckets);
         }
@@ -1884,11 +1885,9 @@ pub const Runner = struct {
             const n_ts: usize = @as(usize, mc.num_hidden_layers) * 10 + 16;
             device.setQueueProfiling(ranks[0].q, true);
             prof_ts_sigs = try allocator.alloc(hal.Signal, n_ts);
-            var n_alloc: usize = 0;
-            errdefer for (prof_ts_sigs[0..n_alloc]) |s| device.freeSignal(dev_indices[0], s);
             for (prof_ts_sigs) |*s| {
                 s.* = try device.allocSignal(dev_indices[0]);
-                n_alloc += 1;
+                prof_ts_sigs_init += 1;
             }
             prof_ts_buckets = try allocator.alloc(u8, n_ts);
         }
@@ -3899,6 +3898,8 @@ pub const Runner = struct {
                             .expert_mod = n_exp_arg,
                             .pad1 = 0,
                         });
+                    } else if (eb.has_variable_inter) {
+                        return error.MissingKernel;
                     } else if (rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null and inter_loc <= 512 and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (pairs + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
                             .gate_va = rk.gate_buf_va,
@@ -4042,6 +4043,8 @@ pub const Runner = struct {
                             .expert_mod = n_exp_arg,
                             .pad1 = 0,
                         });
+                    } else if (eb.has_variable_inter) {
+                        return error.MissingKernel;
                     } else if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
                             .gate_va = rk.gate_buf_va,
@@ -6094,7 +6097,7 @@ pub const Runner = struct {
                         try self.sub(rk, rk.k.ds41_rmsnorm_fwht_router_i8.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtRouterArgs{
                             .x_va = sub_res_va,
                             .w_va = lay.ffn_norm_va,
-                            .out_f16_va = 0,
+                            .out_f16_va = if (rk.w.has_offloaded_moe) sub_norm_va else 0,
                             .out_i8_va = sub_x_i8_va,
                             .out_sc_va = sub_x_sc_va,
                             .out_router_i8_va = rk.router_x_i8_va + @as(u64, ffn_m0) * h,

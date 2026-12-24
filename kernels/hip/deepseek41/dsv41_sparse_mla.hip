@@ -1070,7 +1070,8 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
     // 1 coarse block spans block_v4 float4s (e.g. 128 floats = 32 float4s = 1 Wave32 at 32K),
     // keeping reads 100% coalesced while letting Passes 2/3/4/5 skip ~90-99% of HBM traffic.
     const bool use_coarse = (eff_n >= 1024u);
-    const uint32_t block_v4_raw = use_coarse ? ((n4 + kDs41TopkCoarseBlocks - 1u) / kDs41TopkCoarseBlocks) : 0u;
+    const uint32_t eff_n4 = (eff_n + 3u) >> 2;
+    const uint32_t block_v4_raw = use_coarse ? ((eff_n4 + kDs41TopkCoarseBlocks - 1u) / kDs41TopkCoarseBlocks) : 0u;
     const uint32_t block_v4 = (block_v4_raw > 0u) ? block_v4_raw : 1u;
     const uint32_t n_coarse = use_coarse ? ((n4 + block_v4 - 1u) / block_v4) : 0u;
     const uint32_t block_rows = block_v4 << 2;

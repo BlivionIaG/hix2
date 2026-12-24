@@ -844,6 +844,10 @@ fn testMhcAndNorm(c: Ctx, out: anytype) !void {
             };
             try launch(c, c.k.mhc_gates_p1, .{ m_tail, n_ch_tail, 1 }, .{ 128, 1, 1 }, ta);
             try launch(c, c.k.mhc_gates_p2, .{ m_tail, 1, 1 }, .{ 32, 1, 1 }, ta);
+            const pt_nan_h = try c.allocator.alloc(f32, @as(usize, m_tail) * n_ch_tail * 25);
+            defer c.allocator.free(pt_nan_h);
+            @memset(pt_nan_h, std.math.nan(f32));
+            try c.arena.copyIn(c.device, pt_d, std.mem.sliceAsBytes(pt_nan_h));
             ta.out_gates_va = gt_got_d.va;
             try launch(c, kg, .{ 1, n_ch_tail, (m_tail + 31) / 32 }, .{ 256, 1, 1 }, ta);
             try launch(c, c.k.mhc_gates_p2, .{ m_tail, 1, 1 }, .{ 32, 1, 1 }, ta);
@@ -4691,7 +4695,15 @@ fn benchRdnaHi2V6Gate3(
     const k_router_quant_x = try device.getKernel(moe_rdna_m, "hix2_ds41_router_quant_x_i8");
     const k_moe_accum_vec8 = try device.getKernel(moe_rdna_m, "hix2_ds41_moe_accum_vec8");
 
-    // 1) _cta dense parity vs sw_ri8_h / sw_rsc_h
+    // 1) _cta dense parity vs sw_ri8_h / sw_rsc_h (sentinel-fill candidate outputs first)
+    const sw_sent_i8 = try allocator.alloc(i8, @as(usize, sw_rows) * inter_ep);
+    defer allocator.free(sw_sent_i8);
+    @memset(sw_sent_i8, -128);
+    const sw_sent_sc = try allocator.alloc(f32, sw_rows);
+    defer allocator.free(sw_sent_sc);
+    @memset(sw_sent_sc, std.math.nan(f32));
+    try arena.copyIn(device, sw_got_i8, std.mem.sliceAsBytes(sw_sent_i8));
+    try arena.copyIn(device, sw_got_sc, std.mem.sliceAsBytes(sw_sent_sc));
     try device.submitKernel(q, k_swiglu_fwht_cta, .{ sw_rows, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
         .gate_va = sw_gate_d.va,
         .up_va = sw_up_d.va,
@@ -4722,6 +4734,13 @@ fn benchRdnaHi2V6Gate3(
             return error.VerificationFailed;
         }
     }
+    for (sw_rsc_h, sw_gsc_h, 0..) |rs, gs, ri| {
+        const tol: f32 = @max(@as(f32, 1e-6), @abs(rs) * 1e-5);
+        if (!std.math.isFinite(rs) or !std.math.isFinite(gs) or @abs(rs - gs) > tol) {
+            try out.print("PARITY FAIL swiglu_fwht_cta dense scale row={d} ref={e} got={e}\n", .{ ri, rs, gs });
+            return error.VerificationFailed;
+        }
+    }
 
     // 2) _cta EP-sparse parity (only 1/8 active rows written)
     const sw_ep_rids_h = try allocator.alloc(i32, sw_rows);
@@ -4742,10 +4761,9 @@ fn benchRdnaHi2V6Gate3(
         .tile_bm = 32,
     }), null);
     try device.submitBarrier(q, &.{}, null);
-    const sw_zero_i8 = try allocator.alloc(i8, @as(usize, sw_rows) * inter_ep);
-    defer allocator.free(sw_zero_i8);
-    @memset(sw_zero_i8, 0);
-    try arena.copyIn(device, sw_got_i8, std.mem.sliceAsBytes(sw_zero_i8));
+    @memset(sw_sent_i8, -128);
+    try arena.copyIn(device, sw_got_i8, std.mem.sliceAsBytes(sw_sent_i8));
+    try arena.copyIn(device, sw_got_sc, std.mem.sliceAsBytes(sw_sent_sc));
     try device.submitKernel(q, k_swiglu_fwht_cta, .{ ne_ep + (sw_rows + 31) / 32, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
         .gate_va = sw_gate_d.va,
         .up_va = sw_up_d.va,
@@ -4771,6 +4789,13 @@ fn benchRdnaHi2V6Gate3(
     try arena.copyOut(device, std.mem.sliceAsBytes(sw_gsc_h), sw_got_sc);
     for (0..sw_rows) |ri| {
         if (sw_ep_rids_h[ri] < 0) continue;
+        const rsc = sw_rsc_h[ri];
+        const gsc = sw_gsc_h[ri];
+        const sc_tol: f32 = @max(@as(f32, 1e-6), @abs(rsc) * 1e-5);
+        if (!std.math.isFinite(rsc) or !std.math.isFinite(gsc) or @abs(rsc - gsc) > sc_tol) {
+            try out.print("PARITY FAIL swiglu_fwht_cta sparse scale row={d} ref={e} got={e}\n", .{ ri, rsc, gsc });
+            return error.VerificationFailed;
+        }
         for (0..inter_ep) |ci| {
             const idx = ri * inter_ep + ci;
             const d = @as(i32, sw_ri8_h[idx]) - @as(i32, sw_gi8_h[idx]);
@@ -4797,6 +4822,8 @@ fn benchRdnaHi2V6Gate3(
         .limit = 7.0,
         .pad0 = 0,
     }), null);
+    try arena.copyIn(device, sw_got_i8, std.mem.sliceAsBytes(sw_sent_i8));
+    try arena.copyIn(device, sw_got_sc, std.mem.sliceAsBytes(sw_sent_sc));
     try device.submitKernel(q, k_swiglu_fwht_w32, .{ (sw_rows + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41ClampedSwigluFwhtArgs{
         .gate_va = sw_gate_d.va,
         .up_va = sw_up_d.va,
@@ -4814,9 +4841,18 @@ fn benchRdnaHi2V6Gate3(
     try device.waitSignal(q, sig, 5_000_000_000);
     try arena.copyOut(device, std.mem.sliceAsBytes(sw_ri8_h[0 .. sw_rows * sh_inter]), sw_ref_i8);
     try arena.copyOut(device, std.mem.sliceAsBytes(sw_gi8_h[0 .. sw_rows * sh_inter]), sw_got_i8);
+    try arena.copyOut(device, std.mem.sliceAsBytes(sw_rsc_h), sw_ref_sc);
+    try arena.copyOut(device, std.mem.sliceAsBytes(sw_gsc_h), sw_got_sc);
     for (0..sw_rows * sh_inter) |si| {
         if (sw_ri8_h[si] != sw_gi8_h[si]) {
             try out.print("PARITY FAIL swiglu_fwht_w32 idx={d} ref={d} got={d}\n", .{ si, sw_ri8_h[si], sw_gi8_h[si] });
+            return error.VerificationFailed;
+        }
+    }
+    for (sw_rsc_h, sw_gsc_h, 0..) |rs, gs, ri| {
+        const sc_tol: f32 = @max(@as(f32, 1e-6), @abs(rs) * 1e-5);
+        if (!std.math.isFinite(rs) or !std.math.isFinite(gs) or @abs(rs - gs) > sc_tol) {
+            try out.print("PARITY FAIL swiglu_fwht_w32 scale row={d} ref={e} got={e}\n", .{ ri, rs, gs });
             return error.VerificationFailed;
         }
     }
@@ -5092,19 +5128,41 @@ fn benchRdnaHi2V6Gate3(
     defer allocator.free(rn_ref_a);
     const rn_got_a = try allocator.alloc(i8, @as(usize, rn_m) * rn_h);
     defer allocator.free(rn_got_a);
+    const rn_ref_sc_h = try allocator.alloc(f32, rn_m);
+    defer allocator.free(rn_ref_sc_h);
+    const rn_got_sc_h = try allocator.alloc(f32, rn_m);
+    defer allocator.free(rn_got_sc_h);
     try arena.copyOut(device, std.mem.sliceAsBytes(rn_ref_a), rn4_ref_i8);
     try arena.copyOut(device, std.mem.sliceAsBytes(rn_got_a), rn4_got_i8);
+    try arena.copyOut(device, std.mem.sliceAsBytes(rn_ref_sc_h), rn4_ref_sc);
+    try arena.copyOut(device, std.mem.sliceAsBytes(rn_got_sc_h), rn4_got_sc);
     for (rn_ref_a, rn_got_a, 0..) |rv, gv, si| {
         if (rv != gv) {
             try out.print("PARITY FAIL rmsnorm_fwht_router rot idx={d} ref={d} got={d}\n", .{ si, rv, gv });
             return error.VerificationFailed;
         }
     }
+    for (rn_ref_sc_h, rn_got_sc_h, 0..) |rs, gs, ri| {
+        const sc_tol: f32 = @max(@as(f32, 1e-6), @abs(rs) * 1e-5);
+        if (!std.math.isFinite(rs) or !std.math.isFinite(gs) or @abs(rs - gs) > sc_tol) {
+            try out.print("PARITY FAIL rmsnorm_fwht_router rot scale row={d} ref={e} got={e}\n", .{ ri, rs, gs });
+            return error.VerificationFailed;
+        }
+    }
     try arena.copyOut(device, std.mem.sliceAsBytes(rn_ref_a), rn4_ref_ri8);
     try arena.copyOut(device, std.mem.sliceAsBytes(rn_got_a), rn4_got_ri8);
+    try arena.copyOut(device, std.mem.sliceAsBytes(rn_ref_sc_h), rn4_ref_rsc);
+    try arena.copyOut(device, std.mem.sliceAsBytes(rn_got_sc_h), rn4_got_rsc);
     for (rn_ref_a, rn_got_a, 0..) |rv, gv, si| {
         if (rv != gv) {
             try out.print("PARITY FAIL rmsnorm_fwht_router unrot idx={d} ref={d} got={d}\n", .{ si, rv, gv });
+            return error.VerificationFailed;
+        }
+    }
+    for (rn_ref_sc_h, rn_got_sc_h, 0..) |rs, gs, ri| {
+        const sc_tol: f32 = @max(@as(f32, 1e-6), @abs(rs) * 1e-5);
+        if (!std.math.isFinite(rs) or !std.math.isFinite(gs) or @abs(rs - gs) > sc_tol) {
+            try out.print("PARITY FAIL rmsnorm_fwht_router unrot scale row={d} ref={e} got={e}\n", .{ ri, rs, gs });
             return error.VerificationFailed;
         }
     }
@@ -5420,6 +5478,10 @@ fn benchRdnaHi2V6Gate3(
     }), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
     const ep_out_ref = try arena.alloc(@as(usize, pairs_ep) * inter_ep * 2, 256);
+    const ep_out_sent = try allocator.alloc(u16, @as(usize, pairs_ep) * inter_ep);
+    defer allocator.free(ep_out_sent);
+    @memset(ep_out_sent, 0x7E00);
+    try arena.copyIn(device, ep_out_d, std.mem.sliceAsBytes(ep_out_sent));
     var mm_moe_ref = mm_moe_64;
     mm_moe_ref.out_va = ep_out_ref.va;
     try device.submitKernel(q, k_bm32_soa, .{ inter_ep / 128, max_ctas_32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_moe_ref), null);
@@ -5513,9 +5575,13 @@ fn benchRdnaHi2V6Gate3(
     var idx_max_abs: f32 = 0.0;
     for (isc_ref_h, isc_got_h, 0..) |rf, gf, ii| {
         if (rf == -std.math.inf(f32) and gf == -std.math.inf(f32)) continue;
+        if (!std.math.isFinite(rf) or !std.math.isFinite(gf)) {
+            try out.print("PARITY FAIL idx_bm64 non-finite idx={d} (m={d},k={d}) ref={e} got={e}\n", .{ ii, ii / ikv, ii % ikv, rf, gf });
+            return error.VerificationFailed;
+        }
         const d = @abs(rf - gf);
         if (d > idx_max_abs) idx_max_abs = d;
-        if (d > 1e-2 or std.math.isNan(rf) != std.math.isNan(gf)) {
+        if (d > 1e-2) {
             try out.print("PARITY FAIL idx_bm64 idx={d} (m={d},k={d}) ref={e} got={e}\n", .{ ii, ii / ikv, ii % ikv, rf, gf });
             return error.VerificationFailed;
         }

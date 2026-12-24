@@ -440,7 +440,7 @@ pub fn planTpShardingEx(
         const rem_b = n_blocks % moe_tp_world;
         moe_inter_min = base_b * stride_align;
         moe_inter_local = (base_b + @as(u32, if (rem_b > 0) 1 else 0)) * stride_align;
-        moe_inter_start = 0;
+        moe_inter_start = if (rem_b == 0) moe_tp_rank * moe_inter_local else 0;
     } else {
         const moe_ep_ok = (tp_world > 1) and ((mc.n_routed_experts % tp_world) == 0);
         const moe_tp_ok = (tp_world == 1) or
