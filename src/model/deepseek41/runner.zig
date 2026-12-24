@@ -1396,7 +1396,7 @@ pub const Runner = struct {
         tot += gate_buf_bytes + up_buf_bytes + 512; // gate_buf, up_buf
         tot += m * tk * h * 2 + 256; // routed_out
         tot += h * 2 + 256; // hidden_last
-        const verify_cap: usize = if (has_mtp) mtp_mod.MAX_DRAFT_BLOCK + 1 else 1;
+        const verify_cap: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const head_vocab_loc: usize = if (plan.head_sharded) mc.vocab_size / @max(tp_world, 1) else if (tp_rank == 0) mc.vocab_size else 0;
         tot += verify_cap * h * 2 + 256; // hidden_last verify extension (all ranks for mega HIX2_DSV41_MEGA=1)
         if (head_vocab_loc > 0) {
@@ -1471,7 +1471,7 @@ pub const Runner = struct {
             &.{};
         errdefer if (eids_host.len > 0) allocator.free(eids_host);
 
-        const verify_cap: usize = if (w_ranks[0].mtp != null) mtp_mod.MAX_DRAFT_BLOCK + 1 else 1;
+        const verify_cap: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const res_elem_bytes: usize = 4;
         const ranks = try allocator.alloc(RankState, dev_indices.len);
         errdefer allocator.free(ranks);
