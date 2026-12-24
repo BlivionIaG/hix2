@@ -1982,74 +1982,74 @@ kernel void hix2_ds41_trellismx_gemv_2rt_loop(
     }
 }
 
-static inline void tm_hdot_p32_pair(
+static inline void tm_fdot_p32_pair(
     device const int8_t* lut_i8,
     uint32_t p0,
     uint32_t p1,
     uint32_t sh0,
     uint32_t sh1,
-    half4 x0,
-    half4 x1,
+    float4 x0,
+    float4 x1,
     thread float& acc0,
     thread float& acc1) {
     if (sh0 <= 3u && sh1 <= 3u) {
-        const half4 w0a = half4(lut_i8[(p0 >> 14) & 0xFFFFu], lut_i8[(p0 >> 12) & 0xFFFFu], lut_i8[(p0 >> 10) & 0xFFFFu], lut_i8[(p0 >> 8) & 0xFFFFu]);
-        const half4 w0b = half4(lut_i8[(p1 >> 14) & 0xFFFFu], lut_i8[(p1 >> 12) & 0xFFFFu], lut_i8[(p1 >> 10) & 0xFFFFu], lut_i8[(p1 >> 8) & 0xFFFFu]);
-        const half4 s0 = w0a * x0 + w0b * x1;
-        acc0 = fma(float(s0.x + s0.y + s0.z + s0.w), float(1u << sh0), acc0);
-        const half4 w1a = half4(lut_i8[(p0 >> 6) & 0xFFFFu], lut_i8[(p0 >> 4) & 0xFFFFu], lut_i8[(p0 >> 2) & 0xFFFFu], lut_i8[p0 & 0xFFFFu]);
-        const half4 w1b = half4(lut_i8[(p1 >> 6) & 0xFFFFu], lut_i8[(p1 >> 4) & 0xFFFFu], lut_i8[(p1 >> 2) & 0xFFFFu], lut_i8[p1 & 0xFFFFu]);
-        const half4 s1 = w1a * x0 + w1b * x1;
-        acc1 = fma(float(s1.x + s1.y + s1.z + s1.w), float(1u << sh1), acc1);
+        const float4 w0a = float4(lut_i8[(p0 >> 14) & 0xFFFFu], lut_i8[(p0 >> 12) & 0xFFFFu], lut_i8[(p0 >> 10) & 0xFFFFu], lut_i8[(p0 >> 8) & 0xFFFFu]);
+        const float4 w0b = float4(lut_i8[(p1 >> 14) & 0xFFFFu], lut_i8[(p1 >> 12) & 0xFFFFu], lut_i8[(p1 >> 10) & 0xFFFFu], lut_i8[(p1 >> 8) & 0xFFFFu]);
+        const float4 s0 = fma(w0a, x0, w0b * x1);
+        acc0 = fma((s0.x + s0.y) + (s0.z + s0.w), float(1u << sh0), acc0);
+        const float4 w1a = float4(lut_i8[(p0 >> 6) & 0xFFFFu], lut_i8[(p0 >> 4) & 0xFFFFu], lut_i8[(p0 >> 2) & 0xFFFFu], lut_i8[p0 & 0xFFFFu]);
+        const float4 w1b = float4(lut_i8[(p1 >> 6) & 0xFFFFu], lut_i8[(p1 >> 4) & 0xFFFFu], lut_i8[(p1 >> 2) & 0xFFFFu], lut_i8[p1 & 0xFFFFu]);
+        const float4 s1 = fma(w1a, x0, w1b * x1);
+        acc1 = fma((s1.x + s1.y) + (s1.z + s1.w), float(1u << sh1), acc1);
         return;
     }
-    const half4 w0a = half4(int8_t(lut_i8[(p0 >> 14) & 0xFFFFu] << sh0), int8_t(lut_i8[(p0 >> 12) & 0xFFFFu] << sh0), int8_t(lut_i8[(p0 >> 10) & 0xFFFFu] << sh0), int8_t(lut_i8[(p0 >> 8) & 0xFFFFu] << sh0));
-    const half4 w0b = half4(int8_t(lut_i8[(p1 >> 14) & 0xFFFFu] << sh0), int8_t(lut_i8[(p1 >> 12) & 0xFFFFu] << sh0), int8_t(lut_i8[(p1 >> 10) & 0xFFFFu] << sh0), int8_t(lut_i8[(p1 >> 8) & 0xFFFFu] << sh0));
-    const half4 s0 = w0a * x0 + w0b * x1;
-    acc0 += float(s0.x + s0.y + s0.z + s0.w);
-    const half4 w1a = half4(int8_t(lut_i8[(p0 >> 6) & 0xFFFFu] << sh1), int8_t(lut_i8[(p0 >> 4) & 0xFFFFu] << sh1), int8_t(lut_i8[(p0 >> 2) & 0xFFFFu] << sh1), int8_t(lut_i8[p0 & 0xFFFFu] << sh1));
-    const half4 w1b = half4(int8_t(lut_i8[(p1 >> 6) & 0xFFFFu] << sh1), int8_t(lut_i8[(p1 >> 4) & 0xFFFFu] << sh1), int8_t(lut_i8[(p1 >> 2) & 0xFFFFu] << sh1), int8_t(lut_i8[p1 & 0xFFFFu] << sh1));
-    const half4 s1 = w1a * x0 + w1b * x1;
-    acc1 += float(s1.x + s1.y + s1.z + s1.w);
+    const float4 w0a = float4(int8_t(lut_i8[(p0 >> 14) & 0xFFFFu] << sh0), int8_t(lut_i8[(p0 >> 12) & 0xFFFFu] << sh0), int8_t(lut_i8[(p0 >> 10) & 0xFFFFu] << sh0), int8_t(lut_i8[(p0 >> 8) & 0xFFFFu] << sh0));
+    const float4 w0b = float4(int8_t(lut_i8[(p1 >> 14) & 0xFFFFu] << sh0), int8_t(lut_i8[(p1 >> 12) & 0xFFFFu] << sh0), int8_t(lut_i8[(p1 >> 10) & 0xFFFFu] << sh0), int8_t(lut_i8[(p1 >> 8) & 0xFFFFu] << sh0));
+    const float4 s0 = fma(w0a, x0, w0b * x1);
+    acc0 += (s0.x + s0.y) + (s0.z + s0.w);
+    const float4 w1a = float4(int8_t(lut_i8[(p0 >> 6) & 0xFFFFu] << sh1), int8_t(lut_i8[(p0 >> 4) & 0xFFFFu] << sh1), int8_t(lut_i8[(p0 >> 2) & 0xFFFFu] << sh1), int8_t(lut_i8[p0 & 0xFFFFu] << sh1));
+    const float4 w1b = float4(int8_t(lut_i8[(p1 >> 6) & 0xFFFFu] << sh1), int8_t(lut_i8[(p1 >> 4) & 0xFFFFu] << sh1), int8_t(lut_i8[(p1 >> 2) & 0xFFFFu] << sh1), int8_t(lut_i8[p1 & 0xFFFFu] << sh1));
+    const float4 s1 = fma(w1a, x0, w1b * x1);
+    acc1 += (s1.x + s1.y) + (s1.z + s1.w);
 }
 
-static inline half4 tm_lut_i8_h4_wins(
+static inline float4 tm_lut_i8_f4_wins(
     device const int8_t* lut_i8,
     thread const uint32_t* wins,
     uint32_t off,
     uint32_t sh,
     bool sh_fast) {
     if (sh_fast) {
-        return half4(lut_i8[wins[off + 0u]], lut_i8[wins[off + 1u]], lut_i8[wins[off + 2u]], lut_i8[wins[off + 3u]]);
+        return float4(lut_i8[wins[off + 0u]], lut_i8[wins[off + 1u]], lut_i8[wins[off + 2u]], lut_i8[wins[off + 3u]]);
     }
-    return half4(
+    return float4(
         int8_t(lut_i8[wins[off + 0u]] << sh),
         int8_t(lut_i8[wins[off + 1u]] << sh),
         int8_t(lut_i8[wins[off + 2u]] << sh),
         int8_t(lut_i8[wins[off + 3u]] << sh));
 }
 
-static inline half4 tm_lut_i8_h4_p32(
+static inline float4 tm_lut_i8_f4_p32(
     device const int8_t* lut_i8,
     uint32_t p32,
     uint32_t sb,
     uint32_t sh,
     bool sh_fast) {
     if (sh_fast) {
-        return half4(
+        return float4(
             lut_i8[(p32 >> (sb + 6u)) & 0xFFFFu],
             lut_i8[(p32 >> (sb + 4u)) & 0xFFFFu],
             lut_i8[(p32 >> (sb + 2u)) & 0xFFFFu],
             lut_i8[(p32 >> sb) & 0xFFFFu]);
     }
-    return half4(
+    return float4(
         int8_t(lut_i8[(p32 >> (sb + 6u)) & 0xFFFFu] << sh),
         int8_t(lut_i8[(p32 >> (sb + 4u)) & 0xFFFFu] << sh),
         int8_t(lut_i8[(p32 >> (sb + 2u)) & 0xFFFFu] << sh),
         int8_t(lut_i8[(p32 >> sb) & 0xFFFFu] << sh));
 }
 
-static inline void tm_gemv_2rt_m1_k2_hdot(
+static inline void tm_gemv_2rt_m1_k2_fdot(
     constant Hix2Ds41TrellisMoeBucketArgs& a,
     Hix2Ds41TrellisDesc desc,
     uint32_t rt0,
@@ -2136,9 +2136,9 @@ static inline void tm_gemv_2rt_m1_k2_hdot(
         const uint32_t b_ib1 = simd_shuffle(twB, ushort(16u + ib2)), b_ia1 = simd_shuffle(twB, ushort(16u + ia2));
         const uint32_t pB0 = (odd != 0u) ? b_ib0 : ((b_ia0 << 16) | (b_ib0 >> 16));
         const uint32_t pB1 = (odd != 0u) ? b_ib1 : ((b_ia1 << 16) | (b_ib1 >> 16));
-        const half4 xh0 = half4(as_type<char4>(xpack_s0)), xh1 = half4(as_type<char4>(xpack_s1));
-        tm_hdot_p32_pair(lut_i8, pA0, pA1, sh0a, sh1a, xh0, xh1, fa0, fa1);
-        tm_hdot_p32_pair(lut_i8, pB0, pB1, sh0b, sh1b, xh0, xh1, fb0, fb1);
+        const float4 xf0 = float4(as_type<char4>(xpack_s0)), xf1 = float4(as_type<char4>(xpack_s1));
+        tm_fdot_p32_pair(lut_i8, pA0, pA1, sh0a, sh1a, xf0, xf1, fa0, fa1);
+        tm_fdot_p32_pair(lut_i8, pB0, pB1, sh0b, sh1b, xf0, xf1, fb0, fb1);
     }
     fa0 += simd_shuffle_xor(fa0, ushort(1)); fa0 += simd_shuffle_xor(fa0, ushort(2));
     fa1 += simd_shuffle_xor(fa1, ushort(1)); fa1 += simd_shuffle_xor(fa1, ushort(2));
@@ -2157,7 +2157,7 @@ static inline void tm_gemv_2rt_m1_k2_hdot(
     }
 }
 
-// 4-wave split-K 2RT GEMV using half4 dots across K2, K3, and K4 with cnt <= 4 weight reuse.
+// 4-wave split-K 2RT GEMV using FP32 float4 dots across K2, K3, and K4 with cnt <= 4 weight reuse.
 // Grid: (ceil(n_rt/2), max_active_u, 1), Block: (128, 1, 1)
 kernel void hix2_ds41_trellismx_gemv_2rt_m4(
     constant Hix2Ds41TrellisMoeBucketArgs& a [[buffer(0)]],
@@ -2197,7 +2197,7 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
     }
 
     if (cnt == 1u && desc.bits == 2u) {
-        tm_gemv_2rt_m1_k2_hdot(a, desc, rt0, sorted_pairs[start], lid.x, s_acc);
+        tm_gemv_2rt_m1_k2_fdot(a, desc, rt0, sorted_pairs[start], lid.x, s_acc);
         return;
     }
 
@@ -2287,7 +2287,7 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
             const uint32_t kt0 = col32 * 2u;
             device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * desc.words_per_tile;
             device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * desc.words_per_tile;
-            half4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
+            float4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
             if (bits == 2u) {
                 const uint32_t twA = pA[lane], twB = pB[lane];
                 const uint32_t a_ib0 = simd_shuffle(twA, ushort(ib2)), a_ia0 = simd_shuffle(twA, ushort(ia2));
@@ -2298,10 +2298,10 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
                 const uint32_t b_ib1 = simd_shuffle(twB, ushort(16u + ib2)), b_ia1 = simd_shuffle(twB, ushort(16u + ia2));
                 const uint32_t pB0 = (odd != 0u) ? b_ib0 : ((b_ia0 << 16) | (b_ib0 >> 16));
                 const uint32_t pB1 = (odd != 0u) ? b_ib1 : ((b_ia1 << 16) | (b_ib1 >> 16));
-                wa0 = tm_lut_i8_h4_p32(lut_i8, pA0, 8u, sh0a, fast_a); wa1 = tm_lut_i8_h4_p32(lut_i8, pA1, 8u, sh0a, fast_a);
-                wa2 = tm_lut_i8_h4_p32(lut_i8, pA0, 0u, sh1a, fast_a); wa3 = tm_lut_i8_h4_p32(lut_i8, pA1, 0u, sh1a, fast_a);
-                wb0 = tm_lut_i8_h4_p32(lut_i8, pB0, 8u, sh0b, fast_b); wb1 = tm_lut_i8_h4_p32(lut_i8, pB1, 8u, sh0b, fast_b);
-                wb2 = tm_lut_i8_h4_p32(lut_i8, pB0, 0u, sh1b, fast_b); wb3 = tm_lut_i8_h4_p32(lut_i8, pB1, 0u, sh1b, fast_b);
+                wa0 = tm_lut_i8_f4_p32(lut_i8, pA0, 8u, sh0a, fast_a); wa1 = tm_lut_i8_f4_p32(lut_i8, pA1, 8u, sh0a, fast_a);
+                wa2 = tm_lut_i8_f4_p32(lut_i8, pA0, 0u, sh1a, fast_a); wa3 = tm_lut_i8_f4_p32(lut_i8, pA1, 0u, sh1a, fast_a);
+                wb0 = tm_lut_i8_f4_p32(lut_i8, pB0, 8u, sh0b, fast_b); wb1 = tm_lut_i8_f4_p32(lut_i8, pB1, 8u, sh0b, fast_b);
+                wb2 = tm_lut_i8_f4_p32(lut_i8, pB0, 0u, sh1b, fast_b); wb3 = tm_lut_i8_f4_p32(lut_i8, pB1, 0u, sh1b, fast_b);
             } else {
                 const uint32_t twA0 = pA[lane], twA1 = (lane < 16u) ? pA[32u + lane] : 0u;
                 const uint32_t twB0 = pB[lane], twB1 = (lane < 16u) ? pB[32u + lane] : 0u;
@@ -2317,10 +2317,10 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
                     (ia1 < 32u) ? simd_shuffle(twB0, ushort(ia1 & 31u)) : simd_shuffle(twB1, ushort(ia1 & 15u)),
                     (im1 < 32u) ? simd_shuffle(twB0, ushort(im1 & 31u)) : simd_shuffle(twB1, ushort(im1 & 15u)),
                     (ib1 < 32u) ? simd_shuffle(twB0, ushort(ib1 & 31u)) : simd_shuffle(twB1, ushort(ib1 & 15u)), span, s2, 3u, wB1);
-                wa0 = tm_lut_i8_h4_wins(lut_i8, wA0, 0u, sh0a, fast_a); wa1 = tm_lut_i8_h4_wins(lut_i8, wA1, 0u, sh0a, fast_a);
-                wa2 = tm_lut_i8_h4_wins(lut_i8, wA0, 4u, sh1a, fast_a); wa3 = tm_lut_i8_h4_wins(lut_i8, wA1, 4u, sh1a, fast_a);
-                wb0 = tm_lut_i8_h4_wins(lut_i8, wB0, 0u, sh0b, fast_b); wb1 = tm_lut_i8_h4_wins(lut_i8, wB1, 0u, sh0b, fast_b);
-                wb2 = tm_lut_i8_h4_wins(lut_i8, wB0, 4u, sh1b, fast_b); wb3 = tm_lut_i8_h4_wins(lut_i8, wB1, 4u, sh1b, fast_b);
+                wa0 = tm_lut_i8_f4_wins(lut_i8, wA0, 0u, sh0a, fast_a); wa1 = tm_lut_i8_f4_wins(lut_i8, wA1, 0u, sh0a, fast_a);
+                wa2 = tm_lut_i8_f4_wins(lut_i8, wA0, 4u, sh1a, fast_a); wa3 = tm_lut_i8_f4_wins(lut_i8, wA1, 4u, sh1a, fast_a);
+                wb0 = tm_lut_i8_f4_wins(lut_i8, wB0, 0u, sh0b, fast_b); wb1 = tm_lut_i8_f4_wins(lut_i8, wB1, 0u, sh0b, fast_b);
+                wb2 = tm_lut_i8_f4_wins(lut_i8, wB0, 4u, sh1b, fast_b); wb3 = tm_lut_i8_f4_wins(lut_i8, wB1, 4u, sh1b, fast_b);
             }
             for (uint32_t mi = 0u; mi < c_n; ++mi) {
                 device const int8_t* xp = x_i8 + xoffs[mi];
@@ -2330,13 +2330,13 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
                 const uint32_t xpack_s0 = ((r & 1u) == 0u) ? ((xp_lo0 & 0xFFFFu) | ((xp_hi0 & 0xFFFFu) << 16)) : ((xp_lo0 >> 16) | (xp_hi0 & 0xFFFF0000u));
                 const uint32_t xp_lo1 = ((r & 2u) == 0u) ? x4_1.x : x4_1.y, xp_hi1 = ((r & 2u) == 0u) ? x4_1.z : x4_1.w;
                 const uint32_t xpack_s1 = ((r & 1u) == 0u) ? ((xp_lo1 & 0xFFFFu) | ((xp_hi1 & 0xFFFFu) << 16)) : ((xp_lo1 >> 16) | (xp_hi1 & 0xFFFF0000u));
-                const half4 xh0 = half4(as_type<char4>(xpack_s0)), xh1 = half4(as_type<char4>(xpack_s1));
-                const half4 sa0 = wa0 * xh0 + wa1 * xh1, sa1 = wa2 * xh0 + wa3 * xh1;
-                const half4 sb0 = wb0 * xh0 + wb1 * xh1, sb1 = wb2 * xh0 + wb3 * xh1;
-                fa0[mi] = fma(float(sa0.x + sa0.y + sa0.z + sa0.w), f0a, fa0[mi]);
-                fa1[mi] = fma(float(sa1.x + sa1.y + sa1.z + sa1.w), f1a, fa1[mi]);
-                fb0[mi] = fma(float(sb0.x + sb0.y + sb0.z + sb0.w), f0b, fb0[mi]);
-                fb1[mi] = fma(float(sb1.x + sb1.y + sb1.z + sb1.w), f1b, fb1[mi]);
+                const float4 xf0 = float4(as_type<char4>(xpack_s0)), xf1 = float4(as_type<char4>(xpack_s1));
+                const float4 sa0 = fma(wa0, xf0, wa1 * xf1), sa1 = fma(wa2, xf0, wa3 * xf1);
+                const float4 sb0 = fma(wb0, xf0, wb1 * xf1), sb1 = fma(wb2, xf0, wb3 * xf1);
+                fa0[mi] = fma((sa0.x + sa0.y) + (sa0.z + sa0.w), f0a, fa0[mi]);
+                fa1[mi] = fma((sa1.x + sa1.y) + (sa1.z + sa1.w), f1a, fa1[mi]);
+                fb0[mi] = fma((sb0.x + sb0.y) + (sb0.z + sb0.w), f0b, fb0[mi]);
+                fb1[mi] = fma((sb1.x + sb1.y) + (sb1.z + sb1.w), f1b, fb1[mi]);
             }
         }
         for (uint32_t mi = 0u; mi < c_n; ++mi) {
