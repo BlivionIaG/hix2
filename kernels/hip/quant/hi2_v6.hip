@@ -2178,7 +2178,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
 
         const bool cta_all_a = (hix2_readfirst_u32(sh_all_a) != 0u);
         if (n_kt > 0) {
-            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || tiles_per_blk >= 8)) {
+            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || (!IS_PLAIN8_SOA && tiles_per_blk >= 8))) {
                 const int full_kt = (n_kt / 8) * 8;
                 auto run_soa_fast = [&](auto blk_tag) __attribute__((always_inline)) {
                     constexpr bool kHasBlk = decltype(blk_tag)::value;
@@ -2283,7 +2283,9 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                     }
                 };
                 if (has_blk_scale) {
-                    run_soa_fast(V6TrueTag{});
+                    if constexpr (!IS_PLAIN8_SOA) {
+                        run_soa_fast(V6TrueTag{});
+                    }
                 } else {
                     run_soa_fast(V6FalseTag{});
                 }
@@ -3517,7 +3519,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
             }
         };
         if (n_kt > 0) {
-            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || tiles_per_blk >= 8)) {
+            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || (!IS_PLAIN8_SOA && tiles_per_blk >= 8))) {
                 const int full_kt = (n_kt / 8) * 8;
                 auto run_soa_fast = [&](auto blk_tag) __attribute__((always_inline)) {
                     constexpr bool kHasBlk = decltype(blk_tag)::value;
@@ -3598,7 +3600,9 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
                     }
                 };
                 if (has_blk_scale) {
-                    run_soa_fast(V6TrueTag{});
+                    if constexpr (!IS_PLAIN8_SOA) {
+                        run_soa_fast(V6TrueTag{});
+                    }
                 } else {
                     run_soa_fast(V6FalseTag{});
                 }
