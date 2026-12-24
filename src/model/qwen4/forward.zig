@@ -6763,7 +6763,11 @@ fn preparePagedLayerExperts(
             const rk = self.rankAt(r);
             var ep_r = &(rk.w.expert_pager.?);
             try ep_r.finishPrepareLayerExperts(handles[r], rk.q);
-            if (want_lookahead) {
+        }
+        // Kick L+1 lookahead only after all ranks have queued their layer-L waits.
+        if (want_lookahead) {
+            for (0..w) |r| {
+                var ep_r = &(self.rankAt(r).w.expert_pager.?);
                 try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
             }
         }

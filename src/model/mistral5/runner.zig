@@ -2050,13 +2050,19 @@ pub const Runner = struct {
             for (self.ranks, 0..) |*rk, ri| {
                 var ep = &(rk.w.expert_pager.?);
                 try ep.finishPrepareLayerExperts(handles[ri], rk.q);
-                // Match qwen4: only prefetch next layer on single-sequence decode (`m_tokens == 1`)
-                // so multi-sequence batches (`c=4`) do not evict warm slots with stale guesses.
-                if (is_decode and m_tokens == 1 and moe_idx + 1 < rk.w.n_moe and moe_idx + 1 < self.last_layer_eids_len.len) {
-                    const next_len = self.last_layer_eids_len[moe_idx + 1];
-                    if (next_len > 0 and ep.core.layers[moe_idx + 1].pinned_eids.items.len == 0) {
-                        const next_off = (moe_idx + 1) * top_k;
-                        try ep.prefetchLayerExperts(moe_idx + 1, self.last_layer_eids[next_off .. next_off + next_len]);
+            }
+            // Match qwen4: only prefetch next layer on single-sequence decode (`m_tokens == 1`)
+            // so multi-sequence batches (`c=4`) do not evict warm slots with stale guesses,
+            // and do it after all ranks have queued their current-layer waits.
+            if (is_decode and m_tokens == 1) {
+                for (self.ranks) |*rk| {
+                    var ep = &(rk.w.expert_pager.?);
+                    if (moe_idx + 1 < rk.w.n_moe and moe_idx + 1 < self.last_layer_eids_len.len) {
+                        const next_len = self.last_layer_eids_len[moe_idx + 1];
+                        if (next_len > 0 and ep.core.layers[moe_idx + 1].pinned_eids.items.len == 0) {
+                            const next_off = (moe_idx + 1) * top_k;
+                            try ep.prefetchLayerExperts(moe_idx + 1, self.last_layer_eids[next_off .. next_off + next_len]);
+                        }
                     }
                 }
             }
