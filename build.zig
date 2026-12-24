@@ -740,6 +740,12 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v6_wo_a_soa_m6",
+            .max_vgprs = if (is_rdna3) "128" else "96",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v6_gemv_a8_plain8_soa_m4",
             .max_vgprs = if (is_rdna3) "80" else "64",
             .require_insns = &.{DOT4_I8},

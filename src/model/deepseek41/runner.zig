@@ -797,6 +797,7 @@ pub const Ds41Kernels = struct {
     v6_gemv_a8_cid6_soa_m8: ?hal.KernelDesc = null,
     v6_gemv_a8_cid6_soa_grouped: ?hal.KernelDesc = null,
     v6_gemv_a8_soa_fast_grouped: ?hal.KernelDesc = null,
+    v6_wo_a_soa_m6: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm16: ?hal.KernelDesc = null,
@@ -1007,6 +1008,7 @@ pub const Ds41Kernels = struct {
                 out.v6_gemv_a8_cid6_soa_m8 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m8") catch null;
                 out.v6_gemv_a8_cid6_soa_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_grouped") catch null;
                 out.v6_gemv_a8_soa_fast_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_soa_fast_grouped") catch null;
+                out.v6_wo_a_soa_m6 = device.getKernel(v6_mod, "hix2_v6_wo_a_soa_m6") catch null;
                 out.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
                 out.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
                 out.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
@@ -2518,7 +2520,7 @@ pub const Runner = struct {
         args: abi.Hix2Ds41MhcGatesSplitArgs,
     ) !void {
         if (!self.is_metal and self.mhc_tile_mode != .off) {
-            if (m_tokens >= 4) {
+            if (m_tokens > 8) {
                 if (rk.k.mhc_gates_p1_gemm) |kg| {
                     var g_args = args;
                     const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
@@ -2530,7 +2532,7 @@ pub const Runner = struct {
                     return;
                 }
             }
-            if (m_tokens >= 8) {
+            if (m_tokens >= 5) {
                 if (rk.k.mhc_gates_p1_m8) |k8| {
                     try self.sub(rk, k8, .{ 3, args.n_chunks, (m_tokens + 7) / 8 }, .{ 128, 1, 1 }, args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
@@ -2541,6 +2543,17 @@ pub const Runner = struct {
                 if (rk.k.mhc_gates_p1_m4) |k4| {
                     try self.sub(rk, k4, .{ 3, args.n_chunks, (m_tokens + 3) / 4 }, .{ 128, 1, 1 }, args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
+                    return;
+                }
+            }
+            if (m_tokens >= 4) {
+                if (rk.k.mhc_gates_p1_gemm) |kg| {
+                    var g_args = args;
+                    const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
+                    g_args.n_chunks = n_chunks;
+                    g_args.pad0 = 0;
+                    try self.sub(rk, kg, .{ 1, n_chunks, (m_tokens + 31) / 32 }, .{ 256, 1, 1 }, g_args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, g_args);
                     return;
                 }
             }
@@ -3939,18 +3952,8 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
                     const k_fast_grp_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
                         (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
-                    const w13_mask = eb.w1_cid_mask | eb.w3_cid_mask;
-                    const use_cid6_grp = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        w13_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const use_fast_grp = !use_cid6_grp and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        w13_mask != 0 and (w13_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
-                    const grp_k = if (use_cid6_grp)
-                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
-                    else if (use_fast_grp)
-                        rk.k.v6_gemv_a8_soa_fast_grouped.?
-                    else
-                        rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx: u32 = if (use_cid6_grp or use_fast_grp) 128 else 256;
+                    const k_skip_fast_shard_bit: u32 = 1 << 4;
+                    const can_fast_grp = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and rk.k.v6_gemv_a8_soa_fast_grouped != null;
                     const slc1: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
                         rk.arch_spec_v,
                         m_tokens,
@@ -3963,6 +3966,35 @@ pub const Runner = struct {
                         arch_spec.useSlcForMoe(rk.arch_spec_v, m_tokens, eb.n_experts_local, h, inter_loc, arch_spec.hi2V6BpwX16(eb.desc0_w2.n_words)),
                         self.dlc_bypass_mode,
                     );
+                    const use_slc1 = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
+                        (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL);
+                    const submit_grp = struct {
+                        fn run(
+                            s: *const Runner,
+                            rk_p: *const RankState,
+                            mask: u64,
+                            can_fast: bool,
+                            fast_mask: u64,
+                            skip_bit: u32,
+                            grid_x: u32,
+                            pairs_u: u32,
+                            base_args: abi.Hix2V5GemvA8GroupedArgs,
+                        ) !void {
+                            if (can_fast and mask == (@as(u64, 1) << 6) and rk_p.k.v6_gemv_a8_cid6_soa_grouped != null) {
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_cid6_soa_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 128, 1, 1 }, base_args);
+                            } else if (can_fast and mask != 0 and (mask & ~fast_mask) == 0) {
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_soa_fast_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 128, 1, 1 }, base_args);
+                            } else if (can_fast and (mask & fast_mask) != 0) {
+                                // Per-expert fast routing: fast shards run on 128t kernel; remaining experts skip them on 256t fallback.
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_soa_fast_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 128, 1, 1 }, base_args);
+                                var slow_args = base_args;
+                                slow_args.use_slc |= skip_bit;
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 256, 1, 1 }, slow_args);
+                            } else {
+                                try s.sub(rk_p, rk_p.k.v6_gemv_a8_grouped.?, .{ grid_x, pairs_u, 1 }, .{ 256, 1, 1 }, base_args);
+                            }
+                        }
+                    }.run;
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -3972,11 +4004,10 @@ pub const Runner = struct {
                         .out_va = rk.gate_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
-                            (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
+                        .use_slc = use_slc1,
                         .x_is_pid = 0,
                     };
-                    try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g1);
+                    try submit_grp(self, rk, eb.w1_cid_mask, can_fast_grp, k_fast_grp_mask, k_skip_fast_shard_bit, (inter_loc + 15) / 16, pairs, g1);
                     const g3 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -3986,11 +4017,10 @@ pub const Runner = struct {
                         .out_va = rk.up_buf_va,
                         .out_stride = inter_loc,
                         .out_f32 = 0,
-                        .use_slc = arch_spec.v5GemvUseSlcFlags((slc1 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
-                            (slc1 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
+                        .use_slc = use_slc1,
                         .x_is_pid = 0,
                     };
-                    try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g3);
+                    try submit_grp(self, rk, eb.w3_cid_mask, can_fast_grp, k_fast_grp_mask, k_skip_fast_shard_bit, (inter_loc + 15) / 16, pairs, g3);
 
                     if (eb.has_variable_inter and rk.k.ds41_clamped_swiglu_fwht_i8_cta != null and rk.k.qwen4_moe_sort_tiles_1cta != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         const sa_s = abi.Hix2MoeSortTilesArgs{
@@ -4072,17 +4102,6 @@ pub const Runner = struct {
                         try self.quantizeActWithOff(rk, rk.gate_buf_va, pairs, inter_loc, eb.w2_col_off, rk.x_i8_va, rk.x_sc_va);
                     }
 
-                    const use_cid6_grp2 = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.w2_cid_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const use_fast_grp2 = !use_cid6_grp2 and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.w2_cid_mask != 0 and (eb.w2_cid_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
-                    const grp_k2 = if (use_cid6_grp2)
-                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
-                    else if (use_fast_grp2)
-                        rk.k.v6_gemv_a8_soa_fast_grouped.?
-                    else
-                        rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx2: u32 = if (use_cid6_grp2 or use_fast_grp2) 128 else 256;
                     const g2 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
@@ -4096,7 +4115,7 @@ pub const Runner = struct {
                             (slc2 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 1,
                     };
-                    try self.sub(rk, grp_k2, .{ (h + 15) / 16, pairs, 1 }, .{ grp_bx2, 1, 1 }, g2);
+                    try submit_grp(self, rk, eb.w2_cid_mask, can_fast_grp, k_fast_grp_mask, k_skip_fast_shard_bit, (h + 15) / 16, pairs, g2);
                 } else {
                     const can_bn128 = (m_tokens >= 64 and
                         eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
@@ -6057,6 +6076,43 @@ pub const Runner = struct {
                     } else {
                         try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemm.?, .{ (wm.group_n + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, woa_args);
                     }
+                } else if (!self.is_metal and m_tokens <= 8 and o_groups_loc > 1 and
+                    @as(u32, m_tokens) * o_groups_loc <= 255 and
+                    (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
+                    (o_rank & 15) == 0 and lay.wo_a_descs_va != 0 and
+                    rk.k.v6_wo_a_soa_m6 != null and
+                    blk: {
+                        for (0..o_groups_loc) |g| {
+                            switch (lay.wo_a_groups[g]) {
+                                .hi2v6 => |hm| {
+                                    if ((hm.desc.flags & abi.HIX2_HI2V6_FLAG_SOA) == 0 or
+                                        (hm.desc.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0 or
+                                        hm.desc.k_cols != o_grp_in or hm.desc.r_total != o_rank)
+                                    {
+                                        break :blk false;
+                                    }
+                                },
+                                else => break :blk false,
+                            }
+                        }
+                        break :blk true;
+                    })
+                {
+                    try self.quantizeAct(rk, rk.o_va, m_tokens * o_groups_loc, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                    const wo_a_args = abi.Hix2V5GemvA8Args{
+                        .x_i8_va = rk.x_i8_va,
+                        .x_sc_va = rk.x_sc_va,
+                        .desc_va = lay.wo_a_descs_va,
+                        .router_ids_va = 0,
+                        .out_va = rk.grouped_va,
+                        .m_tokens = m_tokens,
+                        .out_stride = o_rank,
+                        .expert_mod = o_groups_loc,
+                        .x_src_div = 1,
+                        .out_f32 = 0,
+                        .use_slc = arch_spec.v5GemvUseSlcFlags(false, false, util.env.isKirPrefetchEnabled()),
+                    };
+                    try self.sub(rk, rk.k.v6_wo_a_soa_m6.?, .{ o_rank / 16, o_groups_loc, 1 }, .{ 128, 1, 1 }, wo_a_args);
                 } else if (m_tokens == 1) {
                     for (0..o_groups_loc) |g| {
                         const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
