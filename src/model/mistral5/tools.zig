@@ -352,33 +352,69 @@ const RecoveredParts = struct {
     id: ?[]const u8 = null,
 };
 
+/// Finds the start of the JSON payload (`{` or `[`) in a tool-call segment,
+/// skipping leading `[CALL_ID]` / `[ARGS]` header markers.
+fn findJsonPayloadStart(text: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.mem.startsWith(u8, text[i..], args_marker)) {
+            i += args_marker.len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[i..], call_id_marker)) {
+            i += call_id_marker.len;
+            continue;
+        }
+        if (text[i] == '{' or text[i] == '[') return i;
+        i += 1;
+    }
+    return null;
+}
+
 fn recoverParts(segment: []const u8) !RecoveredParts {
     const text = std.mem.trim(u8, segment, " \n\r\t");
     if (text.len == 0) return error.InvalidToolCall;
 
+    // Restrict header-marker searches (`[CALL_ID]`, `[ARGS]`) to bytes before
+    // the JSON payload opener so literal markers inside string arguments
+    // (e.g. `bash{"command":"echo [ARGS]"}`) are never misread as separators.
+    const header_end = findJsonPayloadStart(text) orelse text.len;
+    const header = text[0..header_end];
+
     // 1. Documented `[CALL_ID]id[ARGS]{...}` grammar.
-    if (std.mem.indexOf(u8, text, call_id_marker)) |cid_pos| {
-        const name = std.mem.trim(u8, text[0..cid_pos], " \n\r\t");
+    if (std.mem.indexOf(u8, header, call_id_marker)) |cid_pos| {
+        const name = std.mem.trim(u8, header[0..cid_pos], " \n\r\t");
         if (isValidFunctionName(name)) {
-            const after_cid = text[cid_pos + call_id_marker.len ..];
-            if (std.mem.indexOf(u8, after_cid, args_marker)) |args_pos| {
-                const possible_id = std.mem.trim(u8, after_cid[0..args_pos], " \n\r\t");
+            const after_cid_off = cid_pos + call_id_marker.len;
+            const after_cid_hdr = header[after_cid_off..];
+            if (std.mem.indexOf(u8, after_cid_hdr, args_marker)) |args_pos| {
+                const possible_id = std.mem.trim(u8, after_cid_hdr[0..args_pos], " \n\r\t");
                 if (isCallIdChars(possible_id)) {
-                    return .{ .name = name, .args = after_cid[args_pos + args_marker.len ..], .id = possible_id };
+                    return .{
+                        .name = name,
+                        .args = text[after_cid_off + args_pos + args_marker.len ..],
+                        .id = possible_id,
+                    };
                 }
             }
         }
     }
 
     // 2. `[ARGS]` marker forms: `[ARGS]id[ARGS]{...}`, `[ARGS]id{...}`, `[ARGS]{...}`.
-    if (std.mem.indexOf(u8, text, args_marker)) |args_pos| {
-        const name = std.mem.trim(u8, text[0..args_pos], " \n\r\t");
+    if (std.mem.indexOf(u8, header, args_marker)) |args_pos| {
+        const name = std.mem.trim(u8, header[0..args_pos], " \n\r\t");
         if (!isValidFunctionName(name)) return error.InvalidToolCall;
-        const rest = text[args_pos + args_marker.len ..];
-        if (std.mem.indexOf(u8, rest, args_marker)) |second| {
-            const possible_id = std.mem.trim(u8, rest[0..second], " \n\r\t");
+        const rest_off = args_pos + args_marker.len;
+        const rest_hdr = header[rest_off..];
+        const rest = text[rest_off..];
+        if (std.mem.indexOf(u8, rest_hdr, args_marker)) |second| {
+            const possible_id = std.mem.trim(u8, rest_hdr[0..second], " \n\r\t");
             if (isCallIdChars(possible_id)) {
-                return .{ .name = name, .args = rest[second + args_marker.len ..], .id = possible_id };
+                return .{
+                    .name = name,
+                    .args = text[rest_off + second + args_marker.len ..],
+                    .id = possible_id,
+                };
             }
         }
         if (splitGluedCallIdPrefix(rest)) |glued| {
@@ -533,6 +569,49 @@ fn scanBareSegmentEnd(raw: []const u8, start: usize) !usize {
     return raw.len;
 }
 
+/// Like `jsonValueEnd`, but recognizes half-quoted bare object keys (`ident":`)
+/// anywhere inside a `{...}` payload so recovery can locate the true closing
+/// brace before `recoverQuoteBareKeys` repairs the keys. Still rejects
+/// unterminated strings and unbalanced containers (truncated payloads).
+fn jsonValueEndWithHalfQuotedKeys(bytes: []const u8) ?usize {
+    var start: usize = 0;
+    while (start < bytes.len and isJsonWhitespace(bytes[start])) start += 1;
+    if (start >= bytes.len or bytes[start] != '{') return null;
+
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i = start;
+    while (i < bytes.len) : (i += 1) {
+        const c = bytes[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (matchHalfQuotedKeyEnd(bytes, i)) |key_end| {
+            i = key_end - 1;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '{', '[' => depth += 1,
+            '}', ']' => {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) return i + 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Finds the end of one call segment starting at `start` (right after
 /// `[TOOL_CALLS]`), respecting JSON string literals so `[TOOL_CALLS]` inside a
 /// quoted argument never splits a call or injects a second call.
@@ -551,13 +630,11 @@ fn recoverSegmentEnd(raw: []const u8, start: usize) !usize {
             continue;
         }
         if (raw[scan] == '{' or raw[scan] == '[') {
-            var after_open = scan + 1;
-            while (after_open < raw.len and isJsonWhitespace(raw[after_open])) after_open += 1;
-            if (raw[scan] == '{' and matchHalfQuotedKeyEnd(raw, after_open) != null) {
-                return scanBareSegmentEnd(raw, start);
+            if (jsonValueEnd(raw[scan..])) |len| return scan + len;
+            if (raw[scan] == '{') {
+                if (jsonValueEndWithHalfQuotedKeys(raw[scan..])) |len| return scan + len;
             }
-            const len = jsonValueEnd(raw[scan..]) orelse return error.InvalidToolCall;
-            return scan + len;
+            return error.InvalidToolCall;
         }
         if (raw[scan] == '"') {
             return scanBareSegmentEnd(raw, start);
@@ -1230,5 +1307,20 @@ test "Mistral5 recovery preserves quoted markers, tool names, array args, and re
         defer parsed.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
         try std.testing.expectEqualStrings(bad_legacy, parsed.content);
+    }
+
+    // 8. Literal [ARGS] / [CALL_ID] inside JSON strings of glued `name{...}` calls must not hijack header parsing.
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash{\"command\":\"echo [ARGS]\"}", "bash", null, "{\"command\":\"echo [ARGS]\"}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash{\"command\":\"echo [CALL_ID]foo[ARGS]bar\"}", "bash", null, "{\"command\":\"echo [CALL_ID]foo[ARGS]bar\"}");
+
+    // 9. Half-quoted keys after the first properly-quoted object member are recovered safely,
+    //    while truncated objects with half-quoted keys still fall back to raw text.
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]read[ARGS]{\"limit\":60,path\":\"/tmp/a\"}", "read", null, "{\"limit\":60,\"path\":\"/tmp/a\"}");
+    const trunc_half_quoted = "[TOOL_CALLS]read[ARGS]{\"limit\":60,path\":\"/tmp/a";
+    {
+        var parsed = try parseOutput(allocator, 15, trunc_half_quoted);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
+        try std.testing.expectEqualStrings(trunc_half_quoted, parsed.content);
     }
 }
