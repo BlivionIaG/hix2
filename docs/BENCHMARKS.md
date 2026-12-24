@@ -74,10 +74,10 @@ Measured on **`8× Radeon PRO V620`** (`gfx1030`, `4+4` PLX `cb/d9`, `--backend 
 
 ### `8× Radeon PRO V620` Wave 5A (`HI2 v6.2 2.8bpw`, `262K`, `PR #315`, `f94a6adb`)
 
-Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, fixed `175 W` GPU[1..7] / `250 W` GPU[0], `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `resident=25.12GiB`, `offload_vram=0MiB`, `max_seqs=1`, `power=108–121 W/GPU`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
+Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `108–121 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `resident=25.12GiB`, `offload_vram=0MiB`, `max_seqs=1`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
 
 - **Fast `--hsaco-dir` A/B screen (`hsaco_baseline_e2240794` → `f94a6adb`):** `DEC_math512` `59.75 →` **`85.14 tok/s`** (`+42.5%`; `+6.5%` vs `#298` `79.97`), `DEC_code512` `60.23 →` **`64.29 tok/s`** (`+6.7%`), `COLD_64K eff_pf` `2,163.49 → 2,161.74 tok/s` (`-0.08%`), `COLD_64K dec` `68.15 →` **`71.10 tok/s`** (`+4.3%`, needle **PASS**), `spec_accept_rate / tok_per_step` `0.5259 / 2.805 → 0.5400 / 2.829`.
-- **Stage B `262K` qualification (`spec_accept_rate=0.555286`, `2.911519 tok/step`, `2,290/4,124` over `1,198` steps, `decode_steps_total=3,778`):**
+- **Partial Stage B `262K` receipt (`max_seqs=1` — `C4_4K`/`MIXED` are serialized single-slot queue observations, not a multi-slot concurrent `c=4`/mixed ITL guard; `spec_accept_rate=0.555286`, `2.911519 tok/step`, `2,290/4,124` over `1,198` steps, `decode_steps_total=3,778`):**
 
 | Workload | Prompt / Gen | `eff_pf` / TTFT | `dec` tok/s | `itl_p50 / p95` | Verdict / Notes |
 |---|---:|---:|---:|---:|---|
@@ -95,7 +95,7 @@ Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, fixed `175 W` GPU[1..7] 
 
 ### `8× Radeon PRO V620` TrellisMX (`2.35bpw-FLARE`, `262K`, `PR #316`, `e2240794 → 34bf127c → cc85e697`)
 
-Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_bar hier=auto(G=4)`, fixed `175 W` GPU[1..7] / `250 W` GPU[0], `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `max_seqs=4`, `chunk=2048`, `offload_vram=0MiB`, `resident=22.37GiB/rank`, `power=93–108 W/GPU`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
+Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_bar hier=auto(G=4)`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `93–108 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `max_seqs=4`, `chunk=2048`, `offload_vram=0MiB`, `resident=22.37GiB/rank`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
 
 - **Gate 0/1 (`cc85e697`, ROCm 7.14):** `dsv41_trellismx.hsaco` (`relocs=0`, `v_movrel=0`, `flat_ops=0`, `spill=0v/0s`, `scratch=0B`, `kir verify-graph: 28/28 PASS`); `test deepseek41-trellismx --gpus 0` **29/29 PASS**; `test deepseek41 --gpus 0,1` **PASS**.
 - **Progression (`--profile full --speculator none` & `HIX2_MTP_PROF=1`, `e2240794` → `34bf127c` → `cc85e697`):**
@@ -215,7 +215,7 @@ Quiet-window single-run **partial** serving check on `par1-cs25` (`kfd_evicted_m
 
 ### Non-Regression A/B (`PR #300`, `6e26a177` → `5902a609`, `par1-cs25`, `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
 
-Same host (`8× Radeon PRO V620 gfx1030`, fixed `175 W` GPU[1..7] / `250 W` GPU[0]), `env -u HIX2_MTP_PROF`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0.0`, `test p2p --gpus 0,1,2,3` **PASS** (`same_pex_switch=true`, `aborts=0`, `rank_diff_bytes=0`, `ev=0 ms`), MTP active (`spec_accept_rate` rose `0.4889 → 0.5037` on `TP=4` and `0.4748 → 0.4806` on `TP=2`):
+Same host (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap), `env -u HIX2_MTP_PROF`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0.0`, `test p2p --gpus 0,1,2,3` **PASS** (`same_pex_switch=true`, `aborts=0`, `rank_diff_bytes=0`, `ev=0 ms`), MTP active (`spec_accept_rate` rose `0.4889 → 0.5037` on `TP=4` and `0.4748 → 0.4806` on `TP=2`):
 
 | Config / Workload | `6e26a177` (`origin/main`) | `5902a609` (`#300`) | Delta / Notes |
 |---|---:|---:|---|
