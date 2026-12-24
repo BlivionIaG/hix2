@@ -267,6 +267,7 @@ pub const TpGroup = struct {
     done_armed: [abi.HIX2_TP_MAX_WORLD][HANDOFF_RING_LEN]bool = @splat(@splat(false)),
     handoff_seq: usize = 0,
     p2p_stage_kind: hal.MemKind = .device_cached,
+    stage_valid: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -447,7 +448,7 @@ pub const TpGroup = struct {
         }
 
         self.p2p_stage_kind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
-        try self.setupStage(false);
+        try self.setupStage();
 
         if (prio_queue_handoff and w > 1) {
             const h_ring = try allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
@@ -488,14 +489,15 @@ pub const TpGroup = struct {
     /// (Re)allocates the peer-visible staging area for the current `host_mailbox` setting and
     /// reinitializes `Hix2P2pState` + control/flag pages on every rank. Must only be called while all
     /// collective queues are idle (init, or between synchronous autotune measurements).
-    fn setupStage(self: *TpGroup, switching: bool) !void {
+    fn setupStage(self: *TpGroup) !void {
         const device = self.device;
         const w = self.world;
         const max_bytes = self.max_bytes;
         const stage_bytes = 2 * @as(usize, w) * max_bytes;
         const total_stage_bytes = stage_bytes + abi.HIX2_AR_FLAG_PAGE;
 
-        if (switching) {
+        if (self.stage_valid) {
+            self.stage_valid = false;
             for (0..w) |r| device.freeMem(self.stage_bufs[r]);
         }
         if (!self.host_mailbox) {
@@ -507,6 +509,7 @@ pub const TpGroup = struct {
         } else {
             try allocAndMapStage(device, w, total_stage_bytes, .host_pinned, &self.stage_bufs);
         }
+        self.stage_valid = true;
 
         var peer_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var peer_flags_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -593,9 +596,9 @@ pub const TpGroup = struct {
     }
 
     fn applyAutotuneCand(self: *TpGroup, c: AutotuneCand) !void {
-        if (c.hmb != self.host_mailbox) {
+        if (c.hmb != self.host_mailbox or !self.stage_valid) {
             self.host_mailbox = c.hmb;
-            try self.setupStage(true);
+            try self.setupStage();
         }
         self.coded_mode = c.coded;
     }
@@ -637,7 +640,12 @@ pub const TpGroup = struct {
             self.device.freeMem(in_bufs[r]);
             self.device.freeMem(out_bufs[r]);
         };
-        const host = try self.allocator.alloc(u16, pf_elems);
+        const host = self.allocator.alloc(u16, pf_elems) catch |err| switch (err) {
+            error.OutOfMemory => {
+                if (log) std.debug.print("[P2P-AUTOTUNE] skipped (host OOM allocating {d} KiB scratch)\n", .{pf_elems * 2 / 1024});
+                return;
+            },
+        };
         defer self.allocator.free(host);
         for (0..w) |r| {
             // ~N(0,1)-like f16 data (sum of uniforms): coded transports are data dependent, so avoid zeros.
@@ -647,10 +655,22 @@ pub const TpGroup = struct {
                 const x: f32 = (rnd.float(f32) + rnd.float(f32) + rnd.float(f32) + rnd.float(f32)) - 2.0;
                 v.* = @bitCast(@as(f16, @floatCast(x * 1.7)));
             }
-            in_bufs[r] = try self.device.allocMem(@intCast(r), pf_elems * 2, self.mem_kind);
+            in_bufs[r] = self.device.allocMem(@intCast(r), pf_elems * 2, self.mem_kind) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    if (log) std.debug.print("[P2P-AUTOTUNE] skipped (OOM allocating {d} KiB scratch on rank {d})\n", .{ pf_elems * 2 / 1024, r });
+                    return;
+                },
+                else => return err,
+            };
             out_bufs[r] = self.device.allocMem(@intCast(r), pf_elems * 2, self.mem_kind) catch |err| {
                 self.device.freeMem(in_bufs[r]);
-                return err;
+                switch (err) {
+                    error.OutOfMemory => {
+                        if (log) std.debug.print("[P2P-AUTOTUNE] skipped (OOM allocating {d} KiB scratch on rank {d})\n", .{ pf_elems * 2 / 1024, r });
+                        return;
+                    },
+                    else => return err,
+                }
             };
             n_alloc += 1;
             in_vas[r] = in_bufs[r].va;
@@ -726,8 +746,9 @@ pub const TpGroup = struct {
             self.device.freeMem(self.timeout_bufs[r]);
             self.device.freeMem(self.seq_bufs[r]);
             self.device.freeMem(self.arrive_bufs[r]);
-            self.device.freeMem(self.stage_bufs[r]);
+            if (self.stage_valid) self.device.freeMem(self.stage_bufs[r]);
         }
+        self.stage_valid = false;
     }
 
     pub fn checkAbort(self: *const TpGroup) !void {
@@ -3505,4 +3526,181 @@ test "mode=3 prestaged L1 sharding matches p2p_hier_4x2_impl vec8 alignment" {
         try std.testing.expectEqual(n_elems, seen);
     }
     try std.testing.expectEqual(@as(u32, 3 | (4 << 4) | abi.HIX2_P2P_HIER_FLAG_PRESTAGED_L1), @as(u32, 0x143));
+}
+
+test "setupStage stage_valid prevents double-free and autotune falls back cleanly on OOM" {
+    const MockHal = struct {
+        fail_alloc_at: ?usize = null,
+        alloc_calls: usize = 0,
+        next_va: u64 = 0x1000_0000,
+        live_count: usize = 0,
+        freed_vas: [64]u64 = @splat(0),
+        freed_n: usize = 0,
+        double_free: bool = false,
+        report_mem: [2][64]u8 = @splat(@splat(0)),
+
+        fn uninit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn noop(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_calls;
+            self.alloc_calls += 1;
+            if (self.fail_alloc_at) |fail_at| {
+                if (idx >= fail_at) return error.OutOfMemory;
+            }
+            const va = self.next_va;
+            self.next_va += ((bytes + 4095) & ~@as(usize, 4095)) + 4096;
+            self.live_count += 1;
+            return .{ .va = va, .size = bytes, .handle = va, .host_ptr = null, .kind = kind, .dev_idx = dev };
+        }
+        fn imp(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (buf.va == 0) return;
+            for (self.freed_vas[0..self.freed_n]) |prev| {
+                if (prev == buf.va) {
+                    self.double_free = true;
+                    return;
+                }
+            }
+            if (self.freed_n < self.freed_vas.len) {
+                self.freed_vas[self.freed_n] = buf.va;
+                self.freed_n += 1;
+            }
+            self.live_count -= 1;
+        }
+        fn peer(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+            return buf.va;
+        }
+        fn load(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn kern(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn cq(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
+        fn dq(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn sk(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn ske(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn fq(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn sb(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn ws(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn ps(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn sca(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn scba(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn h2d(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn d2h(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn asig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
+        fn fsig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simd(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfx(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn bg(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn eg(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn rg(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+
+        const vt = hal.DeviceHAL.VTable{
+            .initDevices = uninit,
+            .deinit = noop,
+            .allocMem = allocMem,
+            .importDmabuf = imp,
+            .freeMem = freeMem,
+            .enablePeerAccess = peer,
+            .loadHsaco = load,
+            .getKernel = kern,
+            .createQueue = cq,
+            .destroyQueue = dq,
+            .submitKernel = sk,
+            .submitKernelEx = ske,
+            .flushQueue = fq,
+            .submitBarrier = sb,
+            .waitSignal = ws,
+            .pollSignal = ps,
+            .submitCopyAsync = sca,
+            .submitCopyBatchAsync = scba,
+            .copyH2D = h2d,
+            .copyD2H = d2h,
+            .allocSignal = asig,
+            .freeSignal = fsig,
+            .simdCount = simd,
+            .gfxTarget = gfx,
+            .beginGraphCapture = bg,
+            .endGraphCapture = eg,
+            .replayGraph = rg,
+        };
+    };
+
+    var mock = MockHal{};
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockHal.vt };
+    var grp: TpGroup = undefined;
+    grp.allocator = std.testing.allocator;
+    grp.device = dev;
+    grp.world = 2;
+    grp.max_bytes = 256 * 1024;
+    grp.mem_kind = .device_cached;
+    grp.p2p_stage_kind = .device_cached;
+    grp.host_mailbox = false;
+    grp.p2p_mode = .on;
+    grp.coded_mode = .auto;
+    grp.hier_mode = .off;
+    grp.hier_prefill_mode = .auto;
+    grp.hier_group_size = 0;
+    grp.has_asymmetric_shards = false;
+    grp.stage_valid = false;
+    grp.ar_hier_f16 = @splat(null);
+    grp.handoff_ring = null;
+    grp.done_ring = null;
+    grp.queues = @splat(.{ .dev_idx = 0, .idx = 0 });
+    grp.sigs = @splat(.{ .handle_va = 0, .host_ptr = null });
+    grp.zero_u32 = @splat(std.mem.zeroes(hal.KernelDesc));
+    const empty_buf: hal.GpuBuf = .{ .va = 0, .size = 0, .handle = 0, .host_ptr = null, .kind = .device_cached, .dev_idx = 0 };
+    grp.stage_bufs = @splat(empty_buf);
+    grp.arrive_bufs = @splat(empty_buf);
+    grp.seq_bufs = @splat(empty_buf);
+    grp.timeout_bufs = @splat(empty_buf);
+    grp.state_bufs = @splat(empty_buf);
+    grp.report_bufs = @splat(empty_buf);
+    grp.report_bufs[0] = .{ .va = 0, .size = 64, .handle = 0, .host_ptr = &mock.report_mem[0], .kind = .host_pinned, .dev_idx = 0 };
+    grp.report_bufs[1] = .{ .va = 0, .size = 64, .handle = 0, .host_ptr = &mock.report_mem[1], .kind = .host_pinned, .dev_idx = 1 };
+
+    // 1. Initial setup succeeds -> stage_valid == true, 2 live stage bufs.
+    try grp.setupStage();
+    try std.testing.expect(grp.stage_valid);
+    try std.testing.expectEqual(@as(usize, 2), mock.live_count);
+
+    // 2. autotune() hits OOM on rank 0 out_buf (alloc call #3: rank0 in succeeds, rank0 out fails).
+    mock.fail_alloc_at = mock.alloc_calls + 1;
+    try grp.autotune(.{ .prefill_elems = 65536, .decode_elems = 1024 }, false);
+    try std.testing.expect(grp.stage_valid);
+    try std.testing.expectEqual(false, grp.host_mailbox);
+    try std.testing.expectEqual(policy.CodedMode.auto, grp.coded_mode);
+    try std.testing.expectEqual(@as(usize, 2), mock.live_count);
+    try std.testing.expect(!mock.double_free);
+
+    // 3. Failed stage switch leaves stage_valid == false without double-freeing in recovery or deinit.
+    mock.fail_alloc_at = mock.alloc_calls;
+    try std.testing.expectError(error.OutOfMemory, grp.applyAutotuneCand(.{ .hmb = true, .coded = .off }));
+    try std.testing.expect(!grp.stage_valid);
+    try std.testing.expectEqual(@as(usize, 0), mock.live_count);
+    try std.testing.expect(!mock.double_free);
+
+    // Recovery attempt fails cleanly too, still zero double-frees, and deinit is a safe no-op for stage_bufs.
+    try std.testing.expectError(error.OutOfMemory, grp.applyAutotuneCand(.{ .hmb = false, .coded = .auto }));
+    try std.testing.expect(!grp.stage_valid);
+    grp.deinit();
+    try std.testing.expect(!mock.double_free);
+    try std.testing.expectEqual(@as(usize, 0), mock.live_count);
 }
