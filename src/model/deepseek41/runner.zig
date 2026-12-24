@@ -3978,7 +3978,7 @@ pub const Runner = struct {
                     };
                     try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ h / 16, pairs, 1 }, .{ 128, 1, 1 }, gg2);
                 } else {
-                    const tile_bm: u32 = 32;
+                    const tile_bm: u32 = 64;
                     try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
                         .router_ids_va = rids_va,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
@@ -4005,11 +4005,12 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc1,
                     };
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (inter_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, mg1);
+                    // N-tile in grid.x keeps concurrent CTAs on the same expert's x_i8 tokens in L2/MALL.
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg1);
                     var mg3 = mg1;
                     mg3.descs_va = tb.w3_descs_va;
                     mg3.out_va = rk.up_buf_va;
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (inter_loc + 63) / 64, 1 }, .{ 128, 1, 1 }, mg3);
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg3);
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -4041,7 +4042,7 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc2,
                     };
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ max_ctas, (h + 63) / 64, 1 }, .{ 128, 1, 1 }, mg2);
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (h + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg2);
                 }
             },
             .hi2v6 => |eb| {
