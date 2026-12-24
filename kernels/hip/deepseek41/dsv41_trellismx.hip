@@ -56,13 +56,15 @@ void hix2_ds41_trellismx_input_boundary_i8(Hix2Ds41TrellisInputArgs args) {
     float local_max = 0.0f;
     for (uint32_t base = 0u; base < H; base += 512u) {
         const uint32_t idx0 = base + tid * 2u;
-        const float v0 = hix2_h_bits2f(x_in[idx0 + 0u]);
-        const float v1 = hix2_h_bits2f(x_in[idx0 + 1u]);
+        float v0, v1;
+        hix2_unpack_h2_word(*reinterpret_cast<G_CPTR(uint32_t)>(x_in + idx0), v0, v1);
         hix2_trellismx::h512_block_to_lds(v0, v1, s512, tid);
 
         // Apply gate_up_suh in s512 (2 elems/thread)
-        s512[tid * 2u + 0u] *= hix2_h_bits2f(suh[idx0 + 0u]);
-        s512[tid * 2u + 1u] *= hix2_h_bits2f(suh[idx0 + 1u]);
+        float s0, s1;
+        hix2_unpack_h2_word(*reinterpret_cast<G_CPTR(uint32_t)>(suh + idx0), s0, s1);
+        s512[tid * 2u + 0u] *= s0;
+        s512[tid * 2u + 1u] *= s1;
         __syncthreads();
 
         // 4 chunks of 128 per 512-block: waves 0..3 execute H128 in pure Wave32 registers.
@@ -165,18 +167,27 @@ void hix2_ds41_trellismx_inter_boundary_i8(Hix2Ds41TrellisInterArgs args) {
             G_CPTR(uint16_t) src_ptr = is_up ? (u_in + src_base) : (g_in + src_base);
 
             float v[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = hix2_h_bits2f(src_ptr[i]);
+            const uint2 src_v = *reinterpret_cast<G_CPTR(uint2)>(src_ptr);
+            hix2_unpack_h2_word(src_v.x, v[0], v[1]);
+            hix2_unpack_h2_word(src_v.y, v[2], v[3]);
             hix2_trellismx::h128_wave_inplace(v, lane);
 
             const uint32_t svh_off = c * 128u + lane * 4u;
+            const uint2 svh_v = *reinterpret_cast<G_CPTR(uint2)>(svh_p + svh_off);
+            float sv[4];
+            hix2_unpack_h2_word(svh_v.x, sv[0], sv[1]);
+            hix2_unpack_h2_word(svh_v.y, sv[2], sv[3]);
             #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] *= hix2_h_bits2f(svh_p[svh_off + i]);
+            for (int i = 0; i < 4; ++i) v[i] *= sv[i];
             hix2_trellismx::h128_wave_inplace(v, lane);
 
             if (pre_s != nullptr) {
+                const uint2 pre_v = *reinterpret_cast<G_CPTR(uint2)>(pre_s + svh_off);
+                float pv[4];
+                hix2_unpack_h2_word(pre_v.x, pv[0], pv[1]);
+                hix2_unpack_h2_word(pre_v.y, pv[2], pv[3]);
                 #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] *= hix2_h_bits2f(pre_s[svh_off + i]);
+                for (int i = 0; i < 4; ++i) v[i] *= pv[i];
             }
 
             const float g0 = fminf(v[0], lim);
@@ -195,14 +206,22 @@ void hix2_ds41_trellismx_inter_boundary_i8(Hix2Ds41TrellisInterArgs args) {
         const uint32_t off128 = b * 128u + lane * 4u;
         float wv[4];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float val = sAct[off128 + i];
-            if (post_s != nullptr) val *= hix2_h_bits2f(post_s[off128 + i]);
-            wv[i] = val;
+        for (int i = 0; i < 4; ++i) wv[i] = sAct[off128 + i];
+        if (post_s != nullptr) {
+            const uint2 post_v = *reinterpret_cast<G_CPTR(uint2)>(post_s + off128);
+            float qv[4];
+            hix2_unpack_h2_word(post_v.x, qv[0], qv[1]);
+            hix2_unpack_h2_word(post_v.y, qv[2], qv[3]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) wv[i] *= qv[i];
         }
         hix2_trellismx::h128_wave_inplace(wv, lane);
+        const uint2 dsuh_v = *reinterpret_cast<G_CPTR(uint2)>(dsuh_p + off128);
+        float dv[4];
+        hix2_unpack_h2_word(dsuh_v.x, dv[0], dv[1]);
+        hix2_unpack_h2_word(dsuh_v.y, dv[2], dv[3]);
         #pragma unroll
-        for (int i = 0; i < 4; ++i) wv[i] *= hix2_h_bits2f(dsuh_p[off128 + i]);
+        for (int i = 0; i < 4; ++i) wv[i] *= dv[i];
         hix2_trellismx::h128_wave_inplace(wv, lane);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -269,16 +288,24 @@ void hix2_ds41_trellismx_output_accum(Hix2Ds41TrellisOutputArgs args) {
             const float wt = wts[static_cast<uint64_t>(m) * tk + k];
             if (wt != 0.0f) {
                 G_CPTR(uint16_t) rp = routed + (static_cast<uint64_t>(m) * tk + k) * H + g_col;
+                const uint2 rv = *reinterpret_cast<G_CPTR(uint2)>(rp);
+                float rf[4];
+                hix2_unpack_h2_word(rv.x, rf[0], rf[1]);
+                hix2_unpack_h2_word(rv.y, rf[2], rf[3]);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    sum[i] = fmaf(wt, hix2_h_bits2f(rp[i]), sum[i]);
+                    sum[i] = fmaf(wt, rf[i], sum[i]);
                 }
             }
         }
         hix2_trellismx::h128_wave_inplace(sum, lane);
+        const uint2 dsv = *reinterpret_cast<G_CPTR(uint2)>(dsvh + g_col);
+        float df[4];
+        hix2_unpack_h2_word(dsv.x, df[0], df[1]);
+        hix2_unpack_h2_word(dsv.y, df[2], df[3]);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            s512[off128 + i] = sum[i] * hix2_h_bits2f(dsvh[g_col + i]);
+            s512[off128 + i] = sum[i] * df[i];
         }
     }
     __syncthreads();
@@ -292,8 +319,10 @@ void hix2_ds41_trellismx_output_accum(Hix2Ds41TrellisOutputArgs args) {
     float y1 = s512[tid * 2u + 1u];
     if (args.has_shared != 0u && shared != nullptr) {
         const uint64_t sh_off = static_cast<uint64_t>(m) * H + c0;
-        y0 += hix2_h_bits2f(shared[sh_off + 0u]);
-        y1 += hix2_h_bits2f(shared[sh_off + 1u]);
+        float s0, s1;
+        hix2_unpack_h2_word(*reinterpret_cast<G_CPTR(uint32_t)>(shared + sh_off), s0, s1);
+        y0 += s0;
+        y1 += s1;
     }
     const uint64_t out_off = static_cast<uint64_t>(m) * H + c0;
     *reinterpret_cast<G_PTR(uint32_t)>(out + out_off) = hix2_pack_h2_bits(y0, y1);
@@ -958,8 +987,74 @@ void hix2_ds41_i8_blk64_gemv(Hix2Ds41I8BlkGemvArgs args) {
     G_CPTR(uint16_t) blk_sc = reinterpret_cast<G_CPTR(uint16_t)>(args.blk_sc_va) + static_cast<uint64_t>(row) * n_blk;
     G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
 
-    // 32 lanes handle 16 K64 blocks? Look: 32 lanes * 2 int8? No: 16 lanes = 1 K64 block (4 bytes/lane = 64 bytes!),
-    // so 1 Wave32 processes TWO K64 blocks per iteration (lo half lanes 0..15 -> blk0, hi half lanes 16..31 -> blk1)!
+    // Fast path: 4 lanes = 1 K64 block (16 B/lane uint4), so 1 Wave32 processes 8 K64 blocks/iter.
+    const bool use_vec16 = ((K & 63u) == 0u) && (((args.w_i8_va | args.x_i8_va) & 15ull) == 0ull);
+    if (use_vec16) {
+        const uint32_t blk_g = lane >> 2;
+        const uint32_t l4 = lane & 3u;
+        auto load_w16 = [&](uint32_t k_off) __attribute__((always_inline)) -> hix2_kir::kir_u32x4 {
+            if (args.use_slc != 0u && w_view.valid) {
+                return hix2_kir::kir_raw_buffer_load_b128<hix2_kir::KirCoherency::NON_TEMPORAL>(
+                    w_view.srsrc, k_off);
+            }
+            const uint4 v = *reinterpret_cast<G_CPTR(uint4)>(w_row + k_off);
+            return hix2_kir::kir_u32x4{v.x, v.y, v.z, v.w};
+        };
+
+        if (M == 1u) {
+            float f0 = 0.0f;
+            for (uint32_t blk0 = 0u; blk0 < n_blk; blk0 += 8u) {
+                const uint32_t blk = blk0 + blk_g;
+                if (blk < n_blk) {
+                    const uint32_t k_off = blk * 64u + l4 * 16u;
+                    const hix2_kir::kir_u32x4 wv = load_w16(k_off);
+                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8 + k_off);
+                    const float bsc = hix2_h_bits2f(blk_sc[blk]);
+                    int32_t d = sdot4_i8(static_cast<int32_t>(wv[0]), static_cast<int32_t>(xv.x), 0);
+                    d = sdot4_i8(static_cast<int32_t>(wv[1]), static_cast<int32_t>(xv.y), d);
+                    d = sdot4_i8(static_cast<int32_t>(wv[2]), static_cast<int32_t>(xv.z), d);
+                    d = sdot4_i8(static_cast<int32_t>(wv[3]), static_cast<int32_t>(xv.w), d);
+                    f0 = fmaf(static_cast<float>(d), bsc, f0);
+                }
+            }
+            const float sum = hix2_wave_sum_f32(f0) * x_sc[0];
+            if (lane == 0u) out[row] = hix2_f2h_bits(sum);
+            return;
+        }
+
+        float facc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t blk0 = 0u; blk0 < n_blk; blk0 += 8u) {
+            const uint32_t blk = blk0 + blk_g;
+            if (blk < n_blk) {
+                const uint32_t k_off = blk * 64u + l4 * 16u;
+                const hix2_kir::kir_u32x4 wv = load_w16(k_off);
+                const float bsc = hix2_h_bits2f(blk_sc[blk]);
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < M) {
+                        const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8 + static_cast<uint64_t>(m) * K + k_off);
+                        int32_t d = sdot4_i8(static_cast<int32_t>(wv[0]), static_cast<int32_t>(xv.x), 0);
+                        d = sdot4_i8(static_cast<int32_t>(wv[1]), static_cast<int32_t>(xv.y), d);
+                        d = sdot4_i8(static_cast<int32_t>(wv[2]), static_cast<int32_t>(xv.z), d);
+                        d = sdot4_i8(static_cast<int32_t>(wv[3]), static_cast<int32_t>(xv.w), d);
+                        facc[m] = fmaf(static_cast<float>(d), bsc, facc[m]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            if (m < M) {
+                const float sum = hix2_wave_sum_f32(facc[m]) * x_sc[m];
+                if (lane == 0u) {
+                    out[static_cast<uint64_t>(m) * args.out_stride + row] = hix2_f2h_bits(sum);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fallback (unaligned w_i8_va/x_i8_va or K % 64 != 0): 16 lanes = 1 K64 block (4 B/lane), 2 blocks/iter.
     const uint32_t half_w = lane >> 4;
     const uint32_t l16 = lane & 15u;
 
