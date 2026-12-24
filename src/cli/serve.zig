@@ -5378,25 +5378,23 @@ test "computeQwen4StreamSizingEx shares MTP stage buffer and shrinks ring when s
     try std.testing.expect(mtp_p.vram_pool_bytes < unshared_mtp_stage);
     try std.testing.expect(unshared_mtp_stage - mtp_p.vram_pool_bytes > 110 * 1024 * 1024);
 
-    // Speculator off at c=1/c=4 shrinks main ring slots strictly below the MTP-on floor of 3160.
+    // Non-spec and non-MTP speculators keep at least the 6-row (3160-slot) safety floor so
+    // multi-sequence prefill tails exceeding single-seq stage_cap_blocks cannot overflow the ring.
     const ss_c1 = computeQwen4StreamSizingEx(&mc, 262_144, .int8_per32, 2, false, false, 16_384, 0, 1).?;
+    const ss_c3 = computeQwen4StreamSizingEx(&mc, 262_144, .int8_per32, 2, false, false, 16_384, 0, 3).?;
     const ss_c4 = computeQwen4StreamSizingEx(&mc, 262_144, .int8_per32, 2, false, false, 16_384, 0, 4).?;
-    try std.testing.expectEqual(@as(usize, 1024), ss_c1.main.n_ring_slots);
-    try std.testing.expectEqual(@as(usize, 2128), ss_c4.main.n_ring_slots);
-    try std.testing.expect(ss_c1.main.n_ring_slots < ss_mtp.main.n_ring_slots);
-    try std.testing.expect(ss_c4.main.n_ring_slots < ss_mtp.main.n_ring_slots);
-
-    // Non-MTP speculators (DFlash2/SoloSpec: want_mtp=false, has_spec_verify=true) must reserve the verifier ring.
     const ss_df2 = computeQwen4StreamSizingEx(&mc, 262_144, .int8_per32, 2, false, true, 16_384, 0, 1).?;
+    try std.testing.expectEqual(@as(usize, 3160), ss_c1.main.n_ring_slots);
+    try std.testing.expectEqual(@as(usize, 3160), ss_c3.main.n_ring_slots);
+    try std.testing.expectEqual(@as(usize, 3160), ss_c4.main.n_ring_slots);
     try std.testing.expectEqual(@as(usize, 3160), ss_df2.main.n_ring_slots);
-    try std.testing.expect(ss_df2.vram_bytes > ss_c1.vram_bytes);
+    try std.testing.expectEqual(ss_mtp.main.n_ring_slots, ss_df2.main.n_ring_slots);
     const num_blks: u64 = (262_144 + 15) / 16 + 2;
     const kv_blk = qwen4_runner.weights.computeKvBytesPerBlockTp(&mc, .int8_per32, 2, false);
     const non_kv_per_slot: u64 = 64 * 1024 * 1024;
     const per_slot = num_blks * kv_blk + non_kv_per_slot;
     const avail_tight = ss_df2.vram_bytes + non_kv_per_slot;
     try std.testing.expectEqual(@as(usize, 1), computeQwen4MaxSlotsEx(&mc, per_slot, avail_tight, 262_144, .int8_per32, 2, false, true, 16_384, 0, 4));
-    try std.testing.expect(computeQwen4MaxSlotsEx(&mc, per_slot, avail_tight, 262_144, .int8_per32, 2, false, false, 16_384, 0, 4) > 1);
 }
 
 test "resolveGlimmerBudget keeps omitted context >= 128K or fails preflight" {

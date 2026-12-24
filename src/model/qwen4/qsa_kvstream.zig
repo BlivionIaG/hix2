@@ -87,7 +87,8 @@ pub fn computeMinSafeRingSlotsEx(
     const cr: usize = @max(@as(usize, compress_ratio), 1);
     const unit = @min(cr, bs);
     const sel_blks_per_row = (indexer_budget + unit - 1) / unit + 4;
-    const eff_rows = if (has_spec_verify) @max(max_seqs, 6) else @max(max_seqs, 1);
+    const eff_rows = @max(max_seqs, 6);
+    _ = has_spec_verify;
     return @max(@as(usize, 64), eff_rows * sel_blks_per_row + 64);
 }
 
@@ -1377,10 +1378,11 @@ test "QsaKvStream sizing max(ring, stage) and safe ring floor" {
     const safe = computeEffectiveRingSlots(1024, 65536, 4, 2048, 4, 16);
     try std.testing.expect(safe >= 6 * (512 + 4) + 64);
 
-    // Without speculator verify, safe ring floor scales with actual max_seqs instead of clamping to 6.
-    try std.testing.expectEqual(@as(usize, 580), computeEffectiveRingSlotsEx(4096, 65536, 1, false, 2048, 4, 16));
-    try std.testing.expectEqual(@as(usize, 1096), computeEffectiveRingSlotsEx(4096, 65536, 2, false, 2048, 4, 16));
-    try std.testing.expectEqual(@as(usize, 2128), computeEffectiveRingSlotsEx(4096, 65536, 4, false, 2048, 4, 16));
+    // Keep at least 6 rows even with speculator verify off so multi-sequence 2-token prefill
+    // tails (e.g. 3x100K contexts exceeding single-seq stage_cap_blocks) cannot overflow the ring.
+    try std.testing.expectEqual(@as(usize, 3160), computeEffectiveRingSlotsEx(4096, 65536, 1, false, 2048, 4, 16));
+    try std.testing.expectEqual(@as(usize, 3160), computeEffectiveRingSlotsEx(4096, 65536, 3, false, 2048, 4, 16));
+    try std.testing.expect(computeMinSafeRingSlotsEx(3, false, 2048, 4, 16) >= 3160);
     try std.testing.expectEqual(@as(usize, 3160), computeEffectiveRingSlotsEx(4096, 65536, 4, true, 2048, 4, 16));
 }
 
