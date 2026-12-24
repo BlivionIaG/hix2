@@ -1148,3 +1148,59 @@ test "trellismx validateInterScaleMeta enforces 2D rank, expert count, and 32-co
     bad_align.shape[1] = 48; // local_tp2 = 16, not a multiple of 32
     try std.testing.expectError(error.UnsupportedTpGeometry, validateInterScaleMeta(&bad_align, 4));
 }
+
+pub fn npkE2m1X2Alu(state16: u32) i8 {
+    const w: u32 = (state16 & 0xFFFF) *% NPK_MCG;
+    const x: u32 = (w & NPK_MASK) ^ NPK_OR;
+    const lo_h: f16 = @bitCast(@as(u16, @truncate(x)));
+    const hi_h: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
+    const ch: u16 = @bitCast(lo_h + hi_h);
+    const ac: u16 = ch & 0x7FFF;
+    const mag: i32 = @as(i32, @intFromBool(ac > 0x31B6)) +
+        @as(i32, @intFromBool(ac > 0x3849)) +
+        @as(i32, @intFromBool(ac > 0x3B24)) +
+        @as(i32, @intFromBool(ac > 0x3D00)) +
+        (@as(i32, @intFromBool(ac > 0x3F24)) << 1) +
+        (@as(i32, @intFromBool(ac > 0x4100)) << 1) +
+        (@as(i32, @intFromBool(ac > 0x4324)) << 2);
+    return @intCast(if ((ch & 0x8000) != 0) -mag else mag);
+}
+
+pub fn npkE4m3F32Alu(state16: u32) f32 {
+    const w: u32 = (state16 & 0xFFFF) *% NPK_MCG;
+    const x: u32 = (w & NPK_MASK) ^ NPK_OR;
+    const lo_h: f16 = @bitCast(@as(u16, @truncate(x)));
+    const hi_h: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
+    const comb_h: f16 = lo_h + hi_h;
+    const comp_h: f16 = comb_h + comb_h;
+    const bits: u32 = @bitCast(@as(f32, @floatCast(comp_h)));
+    const sign: u32 = bits & 0x80000000;
+    const ab: u32 = bits & 0x7FFFFFFF;
+    const out_bits: u32 = if (ab < 0x3C800000) blk: {
+        const ax: f32 = @bitCast(ab);
+        const q: f32 = @round(ax * 512.0);
+        // Tie-to-even matching rintf() for subnormals (checked exhaustively below).
+        const qi: u32 = if (ax * 512.0 - @floor(ax * 512.0) == 0.5)
+            (@as(u32, @intFromFloat(@floor(ax * 512.0) + 1.0)) & ~@as(u32, 1))
+        else
+            @intFromFloat(q);
+        break :blk @bitCast(@as(f32, @floatFromInt(qi)) * (1.0 / 512.0));
+    } else blk: {
+        const mant_lsb: u32 = (ab >> 20) & 1;
+        break :blk (ab +% 0x7FFFF +% mant_lsb) & 0xFFF00000;
+    };
+    return @bitCast(if (out_bits == 0) @as(u32, 0) else (out_bits | sign));
+}
+
+test "trellismx pure-ALU NPK E2M1 and E4M3 match buildTrellisMxLuts bit-exact on all 65536 states" {
+    const luts = buildTrellisMxLuts();
+    for (0..65536) |s| {
+        const st16: u32 = @intCast(s);
+        try std.testing.expectEqual(luts.e2m1_i8[s], npkE2m1X2Alu(st16));
+        const ref_e4: f32 = mxfp.fp8E4m3ToF32(luts.e4m3_u8[s]);
+        const got_e4: f32 = npkE4m3F32Alu(st16);
+        try std.testing.expectEqual(@as(u32, @bitCast(ref_e4)), @as(u32, @bitCast(got_e4)));
+        const gh: f16 = @floatCast(got_e4);
+        try std.testing.expectEqual(got_e4, @as(f32, @floatCast(gh)));
+    }
+}
