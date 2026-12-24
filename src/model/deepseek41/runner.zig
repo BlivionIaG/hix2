@@ -3178,20 +3178,31 @@ pub const Runner = struct {
                     // Use proven BK=128 bm64_bn128_plain8 (1.70 ms @ m=2048, 0.124 ms @ m=47 vs 4.73 ms / 0.166 ms for 64x128x64_plain8).
                     try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (!use_w4a4_now and
-                    canUseDirectDenseSoaFast(hm.desc, m_tokens, r, k_cols) and
-                    rk.k.v6_pf_dot4_32x128x64_soa != null)
+                    ((canUseDirectDenseSoaFastBm64(hm.desc, m_tokens, r, k_cols, rk.live_cus) and rk.k.v6_pf_dot4_64x128x64_soa_fast != null) or
+                        (canUseDirectDenseSoaFast(hm.desc, m_tokens, r, k_cols) and rk.k.v6_pf_dot4_32x128x64_soa != null)))
                 {
                     // Direct-decode uniform non-plain8 Hi2 V6 SoA ({1,2,5,6,17,33}) in dense mode (cta_info_va==0),
                     // eliminating two-pass v6_decode_i8_soa_coop -> w_i8_pf_va -> v6_pf_dot4_64x128x64 HBM round-trips.
-                    try self.submitRdnaMoe32x128Soa(
-                        rk,
-                        mm,
-                        (r + 127) / 128,
-                        (m_tokens + 31) / 32,
-                        weights_mod.hi2DescCidMaskBit(hm.desc),
-                        false,
-                        false,
-                    );
+                    // Prefer BM=64 (2x fewer weight decodes/loads + L3 reuse) when the grid saturates live CUs.
+                    if (canUseDirectDenseSoaFastBm64(hm.desc, m_tokens, r, k_cols, rk.live_cus) and
+                        rk.k.v6_pf_dot4_64x128x64_soa_fast != null)
+                    {
+                        try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2V6GemmA8DualArgs{
+                            .base = mm,
+                            .descs3_va = 0,
+                            .out3_va = 0,
+                        });
+                    } else {
+                        try self.submitRdnaMoe32x128Soa(
+                            rk,
+                            mm,
+                            (r + 127) / 128,
+                            (m_tokens + 31) / 32,
+                            weights_mod.hi2DescCidMaskBit(hm.desc),
+                            false,
+                            false,
+                        );
+                    }
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;
@@ -9502,6 +9513,39 @@ pub fn canUseDirectDenseSoaFast(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, 
     if ((k_cols & 63) != 0 or r < 128 or (r & 127) != 0) return false;
     if (desc.uniform_cid < 0) return false;
     return (weights_mod.hi2DescCidMaskBit(desc) & k_direct_fast_mask) != 0;
+}
+
+pub fn canUseDirectDenseSoaFastBm64(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, k_cols: u32, live_cus: u32) bool {
+    if (!canUseDirectDenseSoaFast(desc, m_tokens, r, k_cols)) return false;
+    if (m_tokens < 48) return false;
+    const ctas: u64 = @as(u64, (r + 127) / 128) * @as(u64, (m_tokens + 63) / 64);
+    if (live_cus > 0) return ctas >= @as(u64, live_cus);
+    return m_tokens >= 128;
+}
+
+test "canUseDirectDenseSoaFastBm64 gating" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.blk_k = 0;
+    d.uniform_cid = 6;
+
+    // 72 CUs (V620): saturate on large dense prefill shapes, fall back to BM=32 on small grids.
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 2048, 5120, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 2048, 1536, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 2048, 512, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 128, 5120, 5120, 72));
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 48, 10240, 5120, 72));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 64, 5120, 5120, 72));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 256, 1536, 5120, 72));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 32, 10240, 5120, 72));
+
+    // Unknown CU count defaults to m_tokens >= 128.
+    try std.testing.expect(canUseDirectDenseSoaFastBm64(d, 128, 128, 64, 0));
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 127, 5120, 5120, 0));
+
+    // Inherits base descriptor gating.
+    d.uniform_cid = 23;
+    try std.testing.expect(!canUseDirectDenseSoaFastBm64(d, 2048, 5120, 5120, 72));
 }
 
 test "canUseDirectDenseSoaFast gating" {
