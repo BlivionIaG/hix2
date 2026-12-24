@@ -1386,8 +1386,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
             // Single shared decode loop for all DeepSeek-V4.1 MoE shard CIDs {1,2,5,6,17,33} (nw_u <= 26, zero wv_hi).
             // cid_rt is CTA-uniform so branch cost is ~1 s_cbranch per step while keeping I-cache & VGPRs minimal.
             const uint32_t h = ln & 1u;
-            const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
-            const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+            const uint32_t k0 = h ? 0xBE79B1u : 0x9C08B7u;
+            const uint32_t k1 = h ? 0x93FDEDu : 0x21C301u;
             uint32_t x0 = 0u, x1 = 0u;
             uint32_t f0 = 0u, f1 = 0u;
             uint32_t bias = 0x80808080u;
@@ -1423,8 +1423,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
                     const uint32_t f_raw = hix2_v6_shfl_u32(w_lo_k, 18u + (ln >> 2));
                     const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
                     const uint32_t vz = hix2_v6_vz_from_v(w_lo_k);
-                    const uint32_t a1 = kHix2V6P3Lut[1] ^ vz;
-                    const uint32_t b1 = kHix2V6P3Lut[3] ^ vz;
+                    const uint32_t a1 = 0x66544A43u ^ vz;
+                    const uint32_t b1 = 0x554B4541u ^ vz;
                     q0 = hix2_v6_decode_cid17_k_fw1(x0, f_sh & 0x01010101u, k0, a1, b1, vz);
                     q1 = hix2_v6_decode_cid17_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1, a1, b1, vz);
                     return;

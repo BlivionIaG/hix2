@@ -512,7 +512,11 @@ __device__ __forceinline__ uint2 ds41_load_u2_slc(G_CPTR(uint2) __restrict__ p, 
 // and sq accumulated directly in registers during res_va load (reduced across r_grp via 3 shuffles).
 // `a.pad0 & 1u`: stream res_va with SLC/DLC when res_bytes exceeds LLC so fn stays pinned in L2/L3.
 // Writes exact part_va[m, n_chunks, 25] layout (drop-in compatible with hix2_ds41_mhc_gates_p2).
+#if defined(HIX2_RDNA3)
 extern "C" __global__ __launch_bounds__(256)
+#else
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 16)))
+#endif
 void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
     const uint32_t ch = blockIdx.y;
     const uint32_t m_base = blockIdx.z * 32u;
@@ -611,7 +615,7 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
                 if (has_next) {
                     prefetch_step(cv0 + 8u, rv_pref, fv_pref);
                 }
-                #pragma unroll
+                #pragma unroll 2
                 for (int k4 = 0; k4 < 8; ++k4) {
                     const float4 xv = sRes[m_l][k4];
                     const float4 f0 = sFn[k4][r_grp];
@@ -660,7 +664,7 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
                 sFn[f_k4][f_r] = make_float4(fv[0], fv[1], fv[2], fv[3]);
             }
             __syncthreads();
-            #pragma unroll
+            #pragma unroll 2
             for (int k4 = 0; k4 < 8; ++k4) {
                 const float4 xv = sRes[m_l][k4];
                 const float4 f0 = sFn[k4][r_grp];

@@ -108,6 +108,8 @@ pub const MetalKernels = struct {
     v6_decode_batch_i8_soa_u4: hal.KernelDesc,
     v6_pf_nax_64x32: hal.KernelDesc,
     v6_pf_nax_64x64: hal.KernelDesc,
+    v6_pf_dot4_32x128x64_soa: ?hal.KernelDesc,
+    v6_pf_dot4_32x128x64_soa_fast: ?hal.KernelDesc,
     v6_mul_row_scale: hal.KernelDesc,
     v6_unrot_out_128: hal.KernelDesc,
     // DSV41 mHC
@@ -115,6 +117,7 @@ pub const MetalKernels = struct {
     rmsnorm: hal.KernelDesc,
     mhc_gates: hal.KernelDesc,
     mhc_gates_p1: hal.KernelDesc,
+    mhc_gates_p1_gemm: ?hal.KernelDesc,
     mhc_gates_p1_r25: ?hal.KernelDesc,
     mhc_gates_p2: hal.KernelDesc,
     mhc_gates_pf_nax: ?hal.KernelDesc,
@@ -229,12 +232,15 @@ pub const MetalKernels = struct {
             .v6_decode_batch_i8_soa_u4 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_decode_batch_to_i8_soa_u4") else zero_k,
             .v6_pf_nax_64x32 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_pf_nax_64x32") else zero_k,
             .v6_pf_nax_64x64 = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_pf_nax_64x64") else zero_k,
+            .v6_pf_dot4_32x128x64_soa = if (!is_metal) device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null else null,
+            .v6_pf_dot4_32x128x64_soa_fast = if (!is_metal) device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast") catch null else null,
             .v6_mul_row_scale = if (is_metal) try device.getKernel(v6_mod, "hix2_v6_mul_row_scale") else zero_k,
             .v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128"),
             .embed_gather = try device.getKernel(mhc_mod, "hix2_ds41_embed_gather"),
             .rmsnorm = try device.getKernel(mhc_mod, "hix2_ds41_rmsnorm"),
             .mhc_gates = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates"),
             .mhc_gates_p1 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1"),
+            .mhc_gates_p1_gemm = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_gemm") catch null else null,
             .mhc_gates_p1_r25 = device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_r25") catch null,
             .mhc_gates_p2 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p2"),
             .mhc_gates_pf_nax = device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_pf_nax") catch null,
@@ -782,6 +788,67 @@ fn testMhcAndNorm(c: Ctx, out: anytype) !void {
     defer c.allocator.free(got_gates_sp);
     try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_gates_sp), gates_sp_d);
     try report(out, "dsv41_mhc_gates_split64", util.common.compareF32(got_gates_sp, ref_gates), 1e-4);
+
+    if (c.k.mhc_gates_p1_gemm) |kg| {
+        const part_g = try c.arena.alloc(M * n_mhc_chunks * 25 * 4, 256);
+        const gates_g = try c.arena.alloc(M * 24 * 4, 128);
+        var gemm_args = sp_args;
+        gemm_args.part_va = part_g.va;
+        gemm_args.out_gates_va = gates_g.va;
+        try launch(c, kg, .{ 1, n_mhc_chunks, (M + 31) / 32 }, .{ 256, 1, 1 }, gemm_args);
+        try launch(c, c.k.mhc_gates_p2, .{ M, 1, 1 }, .{ 32, 1, 1 }, gemm_args);
+        const got_gemm = try c.allocator.alloc(f32, M * 24);
+        defer c.allocator.free(got_gemm);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_gemm), gates_g);
+        try report(out, "dsv41_mhc_gates_p1_gemm", util.common.compareF32(got_gemm, ref_gates), 1e-5);
+
+        const m_tail: u32 = 179;
+        const n_ch_tail: u32 = 16;
+        const res_tail16 = try c.allocator.alloc(u16, m_tail * 4 * H);
+        defer c.allocator.free(res_tail16);
+        util.common.fillDetF16(res_tail16, 205, 0.03);
+        const res_tail32 = try c.allocator.alloc(f32, m_tail * 4 * H);
+        defer c.allocator.free(res_tail32);
+        for (res_tail16, res_tail32) |hv, *fv| fv.* = @floatCast(@as(f16, @bitCast(hv)));
+        const rt16_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(res_tail16), 256);
+        const rt32_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(res_tail32), 256);
+        const pt_d = try c.arena.alloc(@as(usize, m_tail) * n_ch_tail * 25 * 4, 256);
+        const gt_ref_d = try c.arena.alloc(@as(usize, m_tail) * 24 * 4, 128);
+        const gt_got_d = try c.arena.alloc(@as(usize, m_tail) * 24 * 4, 128);
+        const ref_t = try c.allocator.alloc(f32, @as(usize, m_tail) * 24);
+        defer c.allocator.free(ref_t);
+        const got_t = try c.allocator.alloc(f32, @as(usize, m_tail) * 24);
+        defer c.allocator.free(got_t);
+        for ([_]struct { is_f32: u32, va: u64, lbl: []const u8 }{
+            .{ .is_f32 = 0, .va = rt16_d.va, .lbl = "dsv41_mhc_gates_p1_gemm_m179_f16" },
+            .{ .is_f32 = 1, .va = rt32_d.va, .lbl = "dsv41_mhc_gates_p1_gemm_m179_f32" },
+        }) |tc| {
+            var ta = abi.Hix2Ds41MhcGatesSplitArgs{
+                .res_va = tc.va,
+                .fn_va = fn_d.va,
+                .base_va = base_d.va,
+                .scale_va = sc_d.va,
+                .part_va = pt_d.va,
+                .out_gates_va = gt_ref_d.va,
+                .m_tokens = m_tail,
+                .hidden = H,
+                .n_chunks = n_ch_tail,
+                .sinkhorn_iters = sinkhorn_iters,
+                .hc_eps = hc_eps,
+                .rms_eps = eps,
+                .res_is_f32 = tc.is_f32,
+                .pad0 = 0,
+            };
+            try launch(c, c.k.mhc_gates_p1, .{ m_tail, n_ch_tail, 1 }, .{ 128, 1, 1 }, ta);
+            try launch(c, c.k.mhc_gates_p2, .{ m_tail, 1, 1 }, .{ 32, 1, 1 }, ta);
+            ta.out_gates_va = gt_got_d.va;
+            try launch(c, kg, .{ 1, n_ch_tail, (m_tail + 31) / 32 }, .{ 256, 1, 1 }, ta);
+            try launch(c, c.k.mhc_gates_p2, .{ m_tail, 1, 1 }, .{ 32, 1, 1 }, ta);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(ref_t), gt_ref_d);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_t), gt_got_d);
+            try report(out, tc.lbl, util.common.compareF32(got_t, ref_t), 1e-5);
+        }
+    }
 
     try launch(c, c.k.mhc_combine, .{ M, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
         .res_va = res_d.va,
@@ -2348,6 +2415,119 @@ pub fn runTestDeepSeek41(
         kp.k = &k_p8;
         try testHi2V6Case(kp, "hi2v6_rdna_gemv_plain8_soa_m1", 1, 256, 512, &.{23}, 1, true, 0, false, out);
         try testHi2V6Case(kp, "hi2v6_rdna_gemv_plain8_soa_m3", 3, 256, 512, &.{23}, 1, true, 0, false, out);
+        if (c.k.v6_pf_dot4_32x128x64_soa_fast) |k_sf| {
+            const fast_cids = [_]u8{ 1, 2, 5, 6, 17, 33 };
+            const m_sf: u32 = 179;
+            const r_sf: u32 = 256;
+            const k_sf_cols: u32 = 512;
+            for (fast_cids) |fcid| {
+                const sf_saved = c.arena.mark();
+                defer c.arena.reset(sf_saved);
+                var synth_sf = try buildSynthV6(c.allocator, r_sf, k_sf_cols, &.{fcid}, 1, true, 0, @as(u32, 0xF541_0000) ^ @as(u32, fcid));
+                defer synth_sf.deinit();
+                const blob_sf_d = try c.arena.allocUpload(c.device, synth_sf.blob, 256);
+                var desc_sf_h: [1]abi.Hix2Hi2V6Desc = undefined;
+                try hi2_blob.fillV6DescsFromBlob(synth_sf.blob, blob_sf_d.va, &desc_sf_h);
+                const desc_sf_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&desc_sf_h), 128);
+                const x_sf_f16 = try c.allocator.alloc(u16, @as(usize, m_sf) * k_sf_cols);
+                defer c.allocator.free(x_sf_f16);
+                util.common.fillDetF16(x_sf_f16, @as(u32, 0x5F17_0000) ^ @as(u32, fcid), 0.01);
+                const x_sf_f32 = try c.allocator.alloc(f32, x_sf_f16.len);
+                defer c.allocator.free(x_sf_f32);
+                for (x_sf_f16, x_sf_f32) |hv, *fv| fv.* = @floatCast(@as(f16, @bitCast(hv)));
+                const x_sf_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_sf_f16), 256);
+                const xi_sf_d = try c.arena.alloc(@as(usize, m_sf) * k_sf_cols, 256);
+                const xs_sf_d = try c.arena.alloc(@as(usize, m_sf) * 4, 128);
+                const out_sf_d = try c.arena.alloc(@as(usize, m_sf) * r_sf * 4, 256);
+                try launch(c, c.k.fwht_quant_i8, .{ m_sf, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FwhtQuantI8Args{
+                    .x_va = x_sf_d.va,
+                    .inv_col_scale_va = 0,
+                    .experts_desc_va = 0,
+                    .router_ids_va = 0,
+                    .out_i8_va = xi_sf_d.va,
+                    .out_sc_va = xs_sf_d.va,
+                    .n_rows = m_sf,
+                    .x_src_div = 1,
+                    .expert_mod = 1,
+                    .k_cols = k_sf_cols,
+                    .rot_in = 128,
+                    .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
+                    .gate_cap = 0.0,
+                    .up_cap = 0.0,
+                    .col_off = 0,
+                    .seed = hi2_v6.SEED_COL,
+                });
+                try launch(c, k_sf, .{ r_sf / 128, (m_sf + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2V5GemmA8Args{
+                    .x_i8_va = xi_sf_d.va,
+                    .x_sc_va = xs_sf_d.va,
+                    .sorted_ids_va = 0,
+                    .cta_info_va = 0,
+                    .num_ctas_va = 0,
+                    .descs_va = desc_sf_d.va,
+                    .out_va = out_sf_d.va,
+                    .pairs = m_sf,
+                    .x_src_div = 1,
+                    .out_stride = r_sf,
+                    .expert_mod = 1,
+                    .out_f32 = abi.HIX2_V5_GEMM_OUT_F32_BIT,
+                    .split_k = 0,
+                });
+                const ref_sf_f64 = try hi2_v6.evalLinearV6A8SimF64(
+                    c.allocator,
+                    x_sf_f32,
+                    synth_sf.codes,
+                    synth_sf.tile_off,
+                    synth_sf.tile_cid,
+                    synth_sf.row_scale,
+                    m_sf,
+                    r_sf,
+                    k_sf_cols,
+                    .{
+                        .rot_in = 128,
+                        .rot_out = 1,
+                        .outer_svh = true,
+                        .col_seed = hi2_v6.SEED_COL,
+                        .row_seed = hi2_v6.SEED_ROW_V6,
+                        .blk_scale = synth_sf.blk_scale,
+                        .blk_k = 0,
+                    },
+                );
+                defer c.allocator.free(ref_sf_f64);
+                const got_sf = try c.allocator.alloc(f32, ref_sf_f64.len);
+                defer c.allocator.free(got_sf);
+                try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_sf), out_sf_d);
+                if (c.k.v6_pf_dot4_32x128x64_soa) |k_gen| {
+                    const out_gen_d = try c.arena.alloc(@as(usize, m_sf) * r_sf * 4, 256);
+                    try launch(c, k_gen, .{ r_sf / 128, (m_sf + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2V5GemmA8Args{
+                        .x_i8_va = xi_sf_d.va,
+                        .x_sc_va = xs_sf_d.va,
+                        .sorted_ids_va = 0,
+                        .cta_info_va = 0,
+                        .num_ctas_va = 0,
+                        .descs_va = desc_sf_d.va,
+                        .out_va = out_gen_d.va,
+                        .pairs = m_sf,
+                        .x_src_div = 1,
+                        .out_stride = r_sf,
+                        .expert_mod = 1,
+                        .out_f32 = abi.HIX2_V5_GEMM_OUT_F32_BIT,
+                        .split_k = 0,
+                    });
+                    const got_gen = try c.allocator.alloc(f32, ref_sf_f64.len);
+                    defer c.allocator.free(got_gen);
+                    try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_gen), out_gen_d);
+                    var cmp_name_buf: [64]u8 = undefined;
+                    const cmp_name = try std.fmt.bufPrint(&cmp_name_buf, "hi2v6_rdna_pf_soa_fast_vs_gen_cid{d}_m179", .{fcid});
+                    try report(out, cmp_name, util.common.compareF32(got_sf, got_gen), 1e-5);
+                }
+                const ref_sf_f32 = try c.allocator.alloc(f32, ref_sf_f64.len);
+                defer c.allocator.free(ref_sf_f32);
+                for (ref_sf_f64, ref_sf_f32) |v, *dst| dst.* = @floatCast(v);
+                var name_sf_buf: [64]u8 = undefined;
+                const sf_name = try std.fmt.bufPrint(&name_sf_buf, "hi2v6_rdna_pf_32x128x64_soa_fast_cid{d}_m179", .{fcid});
+                try report(out, sf_name, util.common.compareF32(got_sf, ref_sf_f32), 2e-3);
+            }
+        }
     }
     try testHi2V6Case(c, "hi2v6_metal_gemv_rotout128", 2, 256, 512, &mix_cids, 128, true, 0, false, out);
     try testHi2V6Case(c, "hi2v6_metal_gemv_blk128", 1, 128, 512, &.{18}, 1, true, 128, false, out);
