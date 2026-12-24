@@ -1339,6 +1339,32 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
 #endif
 }
 
+template <int CID_K, typename StoreQFn>
+__device__ __forceinline__ void kir_v6_store_w_fast_ks4(
+    uint32_t ln,
+    const uint4& wv_lo,
+    StoreQFn&& store_q) {
+    #pragma nounroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const uint32_t wlo_k = (ks == 0) ? wv_lo.x : ((ks == 1) ? wv_lo.y : ((ks == 2) ? wv_lo.z : wv_lo.w));
+        uint32_t q0 = 0u, q1 = 0u;
+        if constexpr (CID_K == 1) {
+            hix2_v6_decode_cid1_pre(ln, wlo_k, q0, q1);
+        } else if constexpr (CID_K == 2) {
+            hix2_v6_decode_cid2_pre(ln, wlo_k, q0, q1);
+        } else if constexpr (CID_K == 5) {
+            hix2_v6_decode_cid5_pre(ln, wlo_k, q0, q1);
+        } else if constexpr (CID_K == 6) {
+            hix2_v6_decode_cid6_pre(ln, wlo_k, q0, q1);
+        } else if constexpr (CID_K == 17) {
+            hix2_v6_decode_cid17_pre(ln, wlo_k, q0, q1);
+        } else {
+            hix2_v6_decode_cid33_pre(ln, wlo_k, q0, q1);
+        }
+        store_q(ks, q0, q1);
+    }
+}
+
 template <int CID_MODE, typename LoadWFn, typename LoadAFn>
 __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -1358,12 +1384,12 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
     LoadAFn&& load_act_k16,
     LoadWFn&& load_soa_kt4,
 #if defined(HIX2_RDNA3)
-    uint32_t (&sA_w)[32][16],
-    uint32_t (&sW_w)[128][16],
+    uint32_t (&sA_w)[2][32][16],
+    uint32_t (&sW_w)[2][128][16],
     hix2_i32x8 (&acc)[2]
 #else
-    uint32_t (&sA)[16][32],
-    uint32_t (&sW)[16][128],
+    uint32_t (&sA)[2][16][32],
+    uint32_t (&sW)[2][16][128],
     int (&tmp)[4][4]
 #endif
 ) {
@@ -1385,58 +1411,6 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
             hix2_v6_decode_cid17_pre(ln, w_lo_k, q0, q1);
         } else if constexpr (CID_MODE == 33) {
             hix2_v6_decode_cid33_pre(ln, w_lo_k, q0, q1);
-        } else if constexpr (IS_FAST_DSV41) {
-            // Single shared decode loop for all DeepSeek-V4.1 MoE shard CIDs {1,2,5,6,17,33} (nw_u <= 26, zero wv_hi).
-            // cid_rt is CTA-uniform so branch cost is ~1 s_cbranch per step while keeping I-cache & VGPRs minimal.
-            const uint32_t h = ln & 1u;
-            const uint32_t k0 = h ? 0xBE79B1u : 0x9C08B7u;
-            const uint32_t k1 = h ? 0x93FDEDu : 0x21C301u;
-            uint32_t x0 = 0u, x1 = 0u;
-            uint32_t f0 = 0u, f1 = 0u;
-            uint32_t bias = 0x80808080u;
-            if (cid_rt == 5) {
-                hix2_v6_extract_ksc7_pair(w_lo_k, ln, x0, x1);
-                const uint32_t f_raw = hix2_v6_shfl_u32(w_lo_k, 14u + (ln >> 2));
-                const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
-                f0 = (f_sh << 3) & 0x08080808u;
-                f1 = (f_sh << 2) & 0x08080808u;
-                bias = 0x7C7C7C7Cu;
-            } else if (cid_rt == 6 || cid_rt == 1) {
-                hix2_v6_extract_ksc8_pair(w_lo_k, ln, x0, x1);
-                if (cid_rt == 6) {
-                    const uint32_t f_raw = hix2_v6_shfl_u32(w_lo_k, 16u + (ln >> 2));
-                    const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
-                    f0 = (f_sh & 0x01010101u) * 6u;
-                    f1 = ((f_sh >> 1) & 0x01010101u) * 6u;
-                    bias = 0x7D7D7D7Du;
-                }
-            } else if (cid_rt == 2) {
-                int s0 = static_cast<int>(2u * ln + 1u) * 10 - 24;
-                if (s0 < 0) s0 += 640;
-                const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
-                const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
-                const uint32_t wi1 = (wi0 + 1u < 20u) ? (wi0 + 1u) : 0u;
-                const uint32_t wa = hix2_v6_shfl_u32(w_lo_k, wi0);
-                const uint32_t wb = hix2_v6_shfl_u32(w_lo_k, wi1);
-                x0 = ((sb0 <= 8u) ? (wa >> (8u - sb0)) : __builtin_amdgcn_alignbit(wa, wb, 40u - sb0)) & 0xFFFFFFu;
-                x1 = __builtin_amdgcn_alignbit(wa, wb, 30u - sb0) & 0xFFFFFFu;
-            } else {
-                hix2_v6_extract_ksc9_pair(w_lo_k, ln, x0, x1);
-                if (cid_rt == 17) {
-                    const uint32_t f_raw = hix2_v6_shfl_u32(w_lo_k, 18u + (ln >> 2));
-                    const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
-                    const uint32_t vz = hix2_v6_vz_from_v(w_lo_k);
-                    const uint32_t a1 = 0x66544A43u ^ vz;
-                    const uint32_t b1 = 0x554B4541u ^ vz;
-                    q0 = hix2_v6_decode_cid17_k_fw1(x0, f_sh & 0x01010101u, k0, a1, b1, vz);
-                    q1 = hix2_v6_decode_cid17_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1, a1, b1, vz);
-                    return;
-                }
-            }
-            const uint32_t a0 = hix2_v6_umul24(x0, k0);
-            q0 = ((((a0 >> 4) & 0x0F0F0F0Fu) + f0 + bias) - (a0 & 0x0F0F0F0Fu)) ^ 0x80808080u;
-            const uint32_t a1 = hix2_v6_umul24(x1, k1);
-            q1 = ((((a1 >> 4) & 0x0F0F0F0Fu) + f1 + bias) - (a1 & 0x0F0F0F0Fu)) ^ 0x80808080u;
         } else {
             hix2_v6_decode_tile_coop_w32_generic_w_fn(
                 [&]() __attribute__((always_inline)) { return desc; },
@@ -1460,31 +1434,48 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
         return (((idx >> 2) ^ ((kk >> 2) << 1)) << 2) | (idx & 3);
     };
 
-    auto store_lds = [&](const uint4& av, const uint4& wv_lo, const uint4& wv_hi) __attribute__((always_inline)) {
+    auto store_lds = [&](int buf, const uint4& av, const uint4& wv_lo, const uint4& wv_hi) __attribute__((always_inline)) {
 #if defined(HIX2_RDNA3)
         if (a_active) {
             const int sa_off = (a_k4 ^ (a_row_l & 3)) << 2;
-            *reinterpret_cast<uint4*>(&sA_w[a_row_l][sa_off]) = av;
+            *reinterpret_cast<uint4*>(&sA_w[buf][a_row_l][sa_off]) = av;
         }
         if (rt_live) {
             uint32_t ln = lane;
             asm volatile("" : "+v"(ln));
             const int col_n = wave * 16 + static_cast<int>(ln >> 1);
             const int h2 = static_cast<int>(ln & 1u) * 2;
+            auto store_q = [&](int ks, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+                const int k_base = (ks ^ (col_n & 3)) << 2;
+                sW_w[buf][col_n][k_base + h2 + 0] = q0;
+                sW_w[buf][col_n][k_base + h2 + 1] = q1;
+            };
             auto step_ks = [&](int ks, uint32_t wlo_k, uint32_t whi_k) __attribute__((always_inline)) {
                 uint32_t q0 = 0u, q1 = 0u;
                 decode_ks(ln, wlo_k, whi_k, q0, q1);
-                const int k_base = (ks ^ (col_n & 3)) << 2;
-                sW_w[col_n][k_base + h2 + 0] = q0;
-                sW_w[col_n][k_base + h2 + 1] = q1;
+                store_q(ks, q0, q1);
             };
-            if constexpr (IS_GENERIC || IS_FAST_DSV41) {
+            if constexpr (IS_FAST_DSV41) {
+                // Hoist CTA-uniform cid_rt dispatch outside ks=0..3 so each CID runs a tight
+                // #pragma nounroll loop with minimal live VGPRs and zero branch-table relocs.
+                if (cid_rt == 5) {
+                    kir_v6_store_w_fast_ks4<5>(ln, wv_lo, store_q);
+                } else if (cid_rt == 6) {
+                    kir_v6_store_w_fast_ks4<6>(ln, wv_lo, store_q);
+                } else if (cid_rt == 1) {
+                    kir_v6_store_w_fast_ks4<1>(ln, wv_lo, store_q);
+                } else if (cid_rt == 2) {
+                    kir_v6_store_w_fast_ks4<2>(ln, wv_lo, store_q);
+                } else if (cid_rt == 17) {
+                    kir_v6_store_w_fast_ks4<17>(ln, wv_lo, store_q);
+                } else {
+                    kir_v6_store_w_fast_ks4<33>(ln, wv_lo, store_q);
+                }
+            } else if constexpr (IS_GENERIC) {
                 #pragma nounroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const uint32_t wlo_k = (ks == 0) ? wv_lo.x : ((ks == 1) ? wv_lo.y : ((ks == 2) ? wv_lo.z : wv_lo.w));
-                    const uint32_t whi_k = IS_GENERIC
-                        ? ((ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w)))
-                        : 0u;
+                    const uint32_t whi_k = (ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w));
                     step_ks(ks, wlo_k, whi_k);
                 }
             } else {
@@ -1498,31 +1489,48 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
         if (a_active) {
             const int ka0 = a_k4 * 4;
             const int swz_a = (((a_row_l >> 2) ^ (a_k4 << 1)) << 2) | (a_row_l & 3);
-            sA[ka0 + 0][swz_a] = av.x;
-            sA[ka0 + 1][swz_a] = av.y;
-            sA[ka0 + 2][swz_a] = av.z;
-            sA[ka0 + 3][swz_a] = av.w;
+            sA[buf][ka0 + 0][swz_a] = av.x;
+            sA[buf][ka0 + 1][swz_a] = av.y;
+            sA[buf][ka0 + 2][swz_a] = av.z;
+            sA[buf][ka0 + 3][swz_a] = av.w;
         }
         if (rt_live) {
             uint32_t ln = lane;
             asm volatile("" : "+v"(ln));
             const int col_n = wave * 16 + static_cast<int>(ln >> 1);
             const int h2 = static_cast<int>(ln & 1u) * 2;
+            auto store_q = [&](int ks, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+                const int ka_base = ks * 4 + h2;
+                const int swz_c = (((col_n >> 2) ^ (ks << 1)) << 2) | (col_n & 3);
+                sW[buf][ka_base + 0][swz_c] = q0;
+                sW[buf][ka_base + 1][swz_c] = q1;
+            };
             auto step_ks = [&](int ks, uint32_t wlo_k, uint32_t whi_k) __attribute__((always_inline)) {
                 uint32_t q0 = 0u, q1 = 0u;
                 decode_ks(ln, wlo_k, whi_k, q0, q1);
-                const int ka_base = ks * 4 + h2;
-                const int swz_c = (((col_n >> 2) ^ (ks << 1)) << 2) | (col_n & 3);
-                sW[ka_base + 0][swz_c] = q0;
-                sW[ka_base + 1][swz_c] = q1;
+                store_q(ks, q0, q1);
             };
-            if constexpr (IS_GENERIC || IS_FAST_DSV41) {
+            if constexpr (IS_FAST_DSV41) {
+                // Hoist CTA-uniform cid_rt dispatch outside ks=0..3 so each CID runs a tight
+                // #pragma nounroll loop with minimal live VGPRs and zero branch-table relocs.
+                if (cid_rt == 5) {
+                    kir_v6_store_w_fast_ks4<5>(ln, wv_lo, store_q);
+                } else if (cid_rt == 6) {
+                    kir_v6_store_w_fast_ks4<6>(ln, wv_lo, store_q);
+                } else if (cid_rt == 1) {
+                    kir_v6_store_w_fast_ks4<1>(ln, wv_lo, store_q);
+                } else if (cid_rt == 2) {
+                    kir_v6_store_w_fast_ks4<2>(ln, wv_lo, store_q);
+                } else if (cid_rt == 17) {
+                    kir_v6_store_w_fast_ks4<17>(ln, wv_lo, store_q);
+                } else {
+                    kir_v6_store_w_fast_ks4<33>(ln, wv_lo, store_q);
+                }
+            } else if constexpr (IS_GENERIC) {
                 #pragma nounroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const uint32_t wlo_k = (ks == 0) ? wv_lo.x : ((ks == 1) ? wv_lo.y : ((ks == 2) ? wv_lo.z : wv_lo.w));
-                    const uint32_t whi_k = IS_GENERIC
-                        ? ((ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w)))
-                        : 0u;
+                    const uint32_t whi_k = (ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w));
                     step_ks(ks, wlo_k, whi_k);
                 }
             } else {
@@ -1535,10 +1543,16 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
 #endif
     };
 
+    // Single-site store_lds with 20 KiB double-buffered LDS:
+    // - kt64 == 0: writes tile 0 into buf 0, single __syncthreads()
+    // - kt64 in [1..n_k64-1]: prefetches tile kt64, computes cur_buf (kt64-1),
+    //   writes tile kt64 into disjoint cur_buf^1 without a pre-store barrier,
+    //   single __syncthreads(), flips cur_buf.
+    // - kt64 == n_k64: computes final tile without prefetch, store, or barrier.
+    // Halves per-tile barriers (2*(n_k64-1)+1 -> n_k64) and keeps store_lds emitted once.
     uint4 a_pref, w_pref_lo, w_pref_hi;
     prefetch_k64(0, a_pref, w_pref_lo, w_pref_hi);
-    store_lds(a_pref, w_pref_lo, w_pref_hi);
-    __syncthreads();
+    int cur_buf = 1;
 
 #if defined(HIX2_RDNA3)
     const int l16 = static_cast<int>(lane & 15u);
@@ -1546,19 +1560,19 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
     const int m0_w = wm * 16 + l16;
     const int n0_w = wn * 32 + l16;
 
-    for (int kt64 = 0; kt64 < n_k64; ++kt64) {
-        const bool has_next = (kt64 + 1 < n_k64);
-        if (has_next) {
-            prefetch_k64(kt64 + 1, a_pref, w_pref_lo, w_pref_hi);
-        }
-        {
+    for (int kt64 = 0; kt64 <= n_k64; ++kt64) {
+        const bool has_next = (kt64 < n_k64);
+        if (kt64 > 0) {
+            if (has_next) {
+                prefetch_k64(kt64, a_pref, w_pref_lo, w_pref_hi);
+            }
             V6SetPrioScope<1> prio_wmma;
             #pragma nounroll
             for (int kk = 0; kk < 4; ++kk) {
                 const int k_off = (kk ^ sw_l16) << 2;
-                const uint4 av0 = *reinterpret_cast<const uint4*>(&sA_w[m0_w][k_off]);
-                const uint4 wv0 = *reinterpret_cast<const uint4*>(&sW_w[n0_w + 0][k_off]);
-                const uint4 wv1 = *reinterpret_cast<const uint4*>(&sW_w[n0_w + 16][k_off]);
+                const uint4 av0 = *reinterpret_cast<const uint4*>(&sA_w[cur_buf][m0_w][k_off]);
+                const uint4 wv0 = *reinterpret_cast<const uint4*>(&sW_w[cur_buf][n0_w + 0][k_off]);
+                const uint4 wv1 = *reinterpret_cast<const uint4*>(&sW_w[cur_buf][n0_w + 16][k_off]);
                 const hix2_i32x4 a0 = {static_cast<int>(av0.x), static_cast<int>(av0.y), static_cast<int>(av0.z), static_cast<int>(av0.w)};
                 const hix2_i32x4 b0 = {static_cast<int>(wv0.x), static_cast<int>(wv0.y), static_cast<int>(wv0.z), static_cast<int>(wv0.w)};
                 const hix2_i32x4 b1 = {static_cast<int>(wv1.x), static_cast<int>(wv1.y), static_cast<int>(wv1.z), static_cast<int>(wv1.w)};
@@ -1569,9 +1583,10 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
             }
         }
         if (has_next) {
+            const int nxt_buf = cur_buf ^ 1;
+            store_lds(nxt_buf, a_pref, w_pref_lo, w_pref_hi);
             __syncthreads();
-            store_lds(a_pref, w_pref_lo, w_pref_hi);
-            __syncthreads();
+            cur_buf = nxt_buf;
         }
     }
 #else
@@ -1580,17 +1595,17 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
     const int m_lds = wm * 16 + lm * 4;
     const int n_lds = wn * 32 + ln * 4;
 
-    for (int kt64 = 0; kt64 < n_k64; ++kt64) {
-        const bool has_next = (kt64 + 1 < n_k64);
-        if (has_next) {
-            prefetch_k64(kt64 + 1, a_pref, w_pref_lo, w_pref_hi);
-        }
-        {
+    for (int kt64 = 0; kt64 <= n_k64; ++kt64) {
+        const bool has_next = (kt64 < n_k64);
+        if (kt64 > 0) {
+            if (has_next) {
+                prefetch_k64(kt64, a_pref, w_pref_lo, w_pref_hi);
+            }
             V6SetPrioScope<1> prio_sdot;
             #pragma unroll 2
             for (int kk = 0; kk < 16; ++kk) {
-                const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[kk][swz_idx(kk, m_lds)]);
-                const uint4 wr = *reinterpret_cast<const uint4*>(&sW[kk][swz_idx(kk, n_lds)]);
+                const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sA[cur_buf][kk][swz_idx(kk, m_lds)]);
+                const uint4 wr = *reinterpret_cast<const uint4*>(&sW[cur_buf][kk][swz_idx(kk, n_lds)]);
                 v6_sched_group<kV6SchedDsRead, 2, 1>();
                 const int av[4] = {
                     static_cast<int>(ar_cur.x), static_cast<int>(ar_cur.y),
@@ -1607,17 +1622,18 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
             }
         }
         if (has_next) {
+            const int nxt_buf = cur_buf ^ 1;
+            store_lds(nxt_buf, a_pref, w_pref_lo, w_pref_hi);
             __syncthreads();
-            store_lds(a_pref, w_pref_lo, w_pref_hi);
-            __syncthreads();
+            cur_buf = nxt_buf;
         }
     }
 #endif
 }
 
-// Direct-decode 32x128x64 Wave32 SoA GEMM (`10 KiB` LDS):
+// Direct-decode 32x128x64 Wave32 SoA GEMM (`20 KiB` double-buffered LDS, 1 barrier/kt64):
 // - CID_FILTER in {2, 5, 6, 17}: compile-time specialized DeepSeek-V4.1 shard codecs (`<= 96` VGPRs)
-// - CID_FILTER == -2: single shared loop covering {1, 2, 5, 6, 17, 33} (`nw_u <= 26`, zero wv_hi, `<= 96` VGPRs)
+// - CID_FILTER == -2: single shared loop covering {1, 2, 5, 6, 17, 33} (`nw_u <= 26`, zero wv_hi, hoisted `cid_rt` outside `ks=0..3`, `<= 96` VGPRs)
 // - CID_FILTER == -1: generic SoA fallback (`cb3` / `blk_scales` / unknown CIDs, single <0> loop)
 // - DLC-only streaming when `is_routed || tiles_m == 1` on L3/MALL targets.
 template <int CID_FILTER>
@@ -1691,11 +1707,11 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
     if (n_base >= N || n_k64 <= 0) return;
 
 #if defined(HIX2_RDNA3)
-    __shared__ uint32_t sA_w[32][16];
-    __shared__ uint32_t sW_w[128][16];
+    __shared__ uint32_t sA_w[2][32][16];
+    __shared__ uint32_t sW_w[2][128][16];
 #else
-    __shared__ uint32_t sA[16][32];
-    __shared__ uint32_t sW[16][128];
+    __shared__ uint32_t sA[2][16][32];
+    __shared__ uint32_t sW[2][16][128];
 #endif
     __shared__ int32_t sh_id[32];
     __shared__ int32_t sh_xrow[32];
