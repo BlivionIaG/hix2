@@ -1599,6 +1599,15 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\#if defined(HIX2_RDNA3)
         \\extern "C" __global__ __launch_bounds__(256)
         \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 16)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_soa_fast(Hix2V5GemmA8Args args) {
+        \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-2>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
         \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
         \\#endif
         \\void hix2_v6_pf_dot4_32x128x64_soa(Hix2V5GemmA8Args args) {

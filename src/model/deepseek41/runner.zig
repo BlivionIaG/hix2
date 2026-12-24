@@ -746,6 +746,7 @@ pub const Ds41Kernels = struct {
     v6_pf_dot4_32x128x64: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_blk: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_soa: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_soa_fast: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid2: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid5: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid6: ?hal.KernelDesc = null,
@@ -904,6 +905,7 @@ pub const Ds41Kernels = struct {
             out.v6_pf_dot4_32x128x64 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64") catch null;
             out.v6_pf_dot4_32x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_blk") catch null;
             out.v6_pf_dot4_32x128x64_soa = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null;
+            out.v6_pf_dot4_32x128x64_soa_fast = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast") catch null;
             out.v6_pf_dot4_32x128x64_cid2 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid2") catch null;
             out.v6_pf_dot4_32x128x64_cid5 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid5") catch null;
             out.v6_pf_dot4_32x128x64_cid6 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid6") catch null;
@@ -3305,31 +3307,36 @@ pub const Runner = struct {
         has_blk: bool,
     ) !void {
         const k_spec_mask: u64 = (@as(u64, 1) << 2) | (@as(u64, 1) << 5) | (@as(u64, 1) << 6) | (@as(u64, 1) << 17);
+        const k_fast_mask: u64 = (@as(u64, 1) << 1) | k_spec_mask | (@as(u64, 1) << 33);
         const k_soa = rk.k.v6_pf_dot4_32x128x64_soa.?;
-        const spec_ready = (!has_cb3 and !has_blk and cid_mask != 0 and
-            rk.k.v6_pf_dot4_32x128x64_cid2 != null and
-            rk.k.v6_pf_dot4_32x128x64_cid5 != null and
-            rk.k.v6_pf_dot4_32x128x64_cid6 != null and
-            rk.k.v6_pf_dot4_32x128x64_cid17 != null);
-        if (!spec_ready) {
-            try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
-            return;
-        }
-        const known = cid_mask & k_spec_mask;
-        const other = cid_mask & ~k_spec_mask;
-        // Only swap to a specialized 10w/simd cid kernel when the entire bank uses one uniform CID;
-        // mixed-CID banks fall through to single-launch k_soa to avoid 4x redundant full-grid dispatches.
-        if (other == 0 and @popCount(known) == 1) {
-            const kd = if ((known & (@as(u64, 1) << 5)) != 0)
-                rk.k.v6_pf_dot4_32x128x64_cid5.?
-            else if ((known & (@as(u64, 1) << 6)) != 0)
-                rk.k.v6_pf_dot4_32x128x64_cid6.?
-            else if ((known & (@as(u64, 1) << 2)) != 0)
-                rk.k.v6_pf_dot4_32x128x64_cid2.?
-            else
-                rk.k.v6_pf_dot4_32x128x64_cid17.?;
-            try self.sub(rk, kd, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
-            return;
+        if (!has_cb3 and !has_blk and cid_mask != 0) {
+            const known = cid_mask & k_spec_mask;
+            const other = cid_mask & ~k_spec_mask;
+            // Single uniform CID in {2, 5, 6, 17}: use compile-time specialized 10w/simd kernel.
+            if (other == 0 and @popCount(known) == 1 and
+                rk.k.v6_pf_dot4_32x128x64_cid2 != null and
+                rk.k.v6_pf_dot4_32x128x64_cid5 != null and
+                rk.k.v6_pf_dot4_32x128x64_cid6 != null and
+                rk.k.v6_pf_dot4_32x128x64_cid17 != null)
+            {
+                const kd = if ((known & (@as(u64, 1) << 5)) != 0)
+                    rk.k.v6_pf_dot4_32x128x64_cid5.?
+                else if ((known & (@as(u64, 1) << 6)) != 0)
+                    rk.k.v6_pf_dot4_32x128x64_cid6.?
+                else if ((known & (@as(u64, 1) << 2)) != 0)
+                    rk.k.v6_pf_dot4_32x128x64_cid2.?
+                else
+                    rk.k.v6_pf_dot4_32x128x64_cid17.?;
+                try self.sub(rk, kd, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
+                return;
+            }
+            // Mixed/uniform DeepSeek-V4.1 shard CIDs in {1, 2, 5, 6, 17, 33}: single shared 10w/simd loop.
+            if ((cid_mask & ~k_fast_mask) == 0) {
+                if (rk.k.v6_pf_dot4_32x128x64_soa_fast) |k_fast| {
+                    try self.sub(rk, k_fast, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
+                    return;
+                }
+            }
         }
         try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
     }
@@ -3471,7 +3478,7 @@ pub const Runner = struct {
                     };
                     try self.sub(rk, grp_k2, .{ (h + 15) / 16, pairs, 1 }, .{ grp_bx2, 1, 1 }, g2);
                 } else {
-                    const can_bn128 = (m_tokens >= 256 and
+                    const can_bn128 = (m_tokens >= 64 and
                         eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
                         (inter_loc & 127) == 0 and (h & 127) == 0 and
                         (rk.k.v6_pf_dot4_32x128x64_soa != null or rk.k.v6_gemm_a8_bm32_bn128_soa != null or rk.k.v6_gemm_a8_bm64_bn128_soa != null));

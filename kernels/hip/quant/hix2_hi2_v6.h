@@ -1183,6 +1183,28 @@ __device__ __forceinline__ void hix2_v6_decode_cid6_pre(
     q1_out = hix2_v6_decode_cid6_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1);
 }
 
+__device__ __forceinline__ void hix2_v6_decode_cid1_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    uint32_t x0 = 0u, x1 = 0u;
+    hix2_v6_extract_ksc8_pair(w_lo, ln, x0, x1);
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    q0_out = hix2_v6_decode_cid2_k(x0, k0);
+    q1_out = hix2_v6_decode_cid2_k(x1, k1);
+}
+
+__device__ __forceinline__ void hix2_v6_decode_cid33_pre(
+    uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
+    uint32_t x0 = 0u, x1 = 0u;
+    hix2_v6_extract_ksc9_pair(w_lo, ln, x0, x1);
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    q0_out = hix2_v6_decode_cid2_k(x0, k0);
+    q1_out = hix2_v6_decode_cid2_k(x1, k1);
+}
+
 __device__ __forceinline__ void hix2_v6_decode_cid2_pre(
     uint32_t ln, uint32_t w_lo, uint32_t& q0_out, uint32_t& q1_out) {
     int s0 = static_cast<int>(2u * ln + 1u) * 10 - 24;
