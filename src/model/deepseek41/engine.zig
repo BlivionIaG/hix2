@@ -572,11 +572,15 @@ pub const DeepSeek41Engine = struct {
         }
     }
 
-    fn pickNextToken(self: *DeepSeek41Engine, sl: *Slot, greedy_tok: u32) !u32 {
+    fn pickNextTokenAtRow(self: *DeepSeek41Engine, sl: *Slot, greedy_tok: u32, row_idx: usize) !u32 {
         if (util.sampling.isGreedy(sl.sampling)) return greedy_tok;
-        try self.rn.readLastLogits(self.logits_host);
+        try self.rn.readLogitRow(row_idx, self.logits_host);
         const u: f32 = @floatCast(util.sampling.nextPrngU01(&sl.prng_state, sl.sampling.seed));
         return util.sampling.sampleFromLogits(self.logits_host, sl.sampling, 0.0, u);
+    }
+
+    fn pickNextToken(self: *DeepSeek41Engine, sl: *Slot, greedy_tok: u32) !u32 {
+        return self.pickNextTokenAtRow(sl, greedy_tok, 0);
     }
 
     fn willStopAtEmit(self: *const DeepSeek41Engine, sl: *const Slot, tok: u32, next_generated: usize, pos_after: usize) bool {
@@ -656,15 +660,40 @@ pub const DeepSeek41Engine = struct {
         return @max(c, 1);
     }
 
+    fn slotReadyToDecode(sl: *const Slot) bool {
+        return sl.in_use and sl.processed_pos >= sl.orig_prompt_len and sl.processed_pos < sl.history.items.len;
+    }
+
+    fn slotWillMtpVerify(self: *const DeepSeek41Engine, sl: *const Slot, active_dec: u32) bool {
+        const mr = if (self.mtp_rt) |*m| m else return false;
+        const mk = if (sl.mtp_kv) |*m| m else return false;
+        if (!mk.has_seeded) return false;
+        const p_pos = sl.processed_pos;
+        const rem_gen: usize = if (sl.sampling.max_tokens > 0)
+            (sl.sampling.max_tokens -| sl.generated_count)
+        else
+            std.math.maxInt(usize);
+        const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
+        const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
+        if (max_k_avail == 0) return false;
+        if (self.cfg.mtp_steps != .auto) {
+            return @min(mr.mw.block_size, @as(u32, @backingInt(self.cfg.mtp_steps))) >= 1;
+        }
+        if (sl.spec_sched.selectK(active_dec) > 0) return true;
+        if (active_dec <= 2 and sl.spec_sched.max_draft > 0) {
+            const interval = sl.spec_sched.effectiveProbeInterval();
+            if (interval > 0 and (sl.spec_sched.cooldown_steps +% 1) >= interval) return true;
+        }
+        return false;
+    }
+
     fn stepDecodeTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         const active_dec = self.activeDecodeCount();
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
             const sl = &self.slots[idx];
-            if (!sl.in_use) continue;
-            if (sl.processed_pos < sl.orig_prompt_len) continue;
-            if (sl.processed_pos >= sl.history.items.len) continue;
+            if (!slotReadyToDecode(sl)) continue;
 
             const p_pos = sl.processed_pos;
             const anchor_tok = sl.history.items[p_pos];
@@ -799,23 +828,91 @@ pub const DeepSeek41Engine = struct {
                 }
             }
 
-            const greedy = try self.rn.forwardStep(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null);
-            sl.processed_pos = p_pos + 1;
-            self.total_decode_steps += 1;
-            if (self.mtp_rt) |*mr| {
-                if (sl.mtp_kv) |*mk| {
-                    var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
-                    const n_ep_peers = mr.peers.len;
-                    for (0..n_ep_peers) |pi| {
-                        peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+            // Continuous batching for non-speculative decode turns: step all ready
+            // non-speculative slots together in one weight sweep (up to verify_logits_cap).
+            const max_batch = @min(max_batch_slots, @min(self.rn.verify_logits_cap, self.cfg.max_chunk));
+            var batch_idxs: [max_batch_slots]usize = undefined;
+            var batch_refs: [max_batch_slots]ds41_runner.BatchSlotRef = undefined;
+            var batch_toks: [max_batch_slots]u32 = undefined;
+            var batch_greedy: [max_batch_slots]u32 = undefined;
+            batch_idxs[0] = idx;
+            batch_refs[0] = .{ .kv = &sl.kv, .start_pos = @intCast(p_pos), .ngram = &sl.ngram };
+            batch_toks[0] = anchor_tok;
+            var batch_len: usize = 1;
+
+            if (max_batch > 1) {
+                for (off + 1..n) |off2| {
+                    if (batch_len >= max_batch) break;
+                    const idx2 = (self.rr_cursor + off2) % n;
+                    const sl2 = &self.slots[idx2];
+                    if (!slotReadyToDecode(sl2)) continue;
+                    if (self.slotWillMtpVerify(sl2, active_dec)) continue;
+                    if (self.mtp_rt != null and self.cfg.mtp_steps == .auto) {
+                        if (sl2.mtp_kv) |mk2| {
+                            if (mk2.has_seeded) _ = sl2.spec_sched.stepSelectK(active_dec);
+                        }
                     }
-                    try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], 1, @intCast(p_pos));
+                    batch_idxs[batch_len] = idx2;
+                    batch_refs[batch_len] = .{
+                        .kv = &sl2.kv,
+                        .start_pos = @intCast(sl2.processed_pos),
+                        .ngram = &sl2.ngram,
+                    };
+                    batch_toks[batch_len] = sl2.history.items[sl2.processed_pos];
+                    batch_len += 1;
                 }
             }
 
-            const tok = try self.pickNextToken(sl, greedy);
-            self.rr_cursor = (idx + 1) % n;
-            _ = try self.emitSlotToken(sl, tok, p_pos + 1);
+            if (batch_len == 1) {
+                const greedy = try self.rn.forwardStep(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null);
+                sl.processed_pos = p_pos + 1;
+                self.total_decode_steps += 1;
+                if (self.mtp_rt) |*mr| {
+                    if (sl.mtp_kv) |*mk| {
+                        var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                        const n_ep_peers = mr.peers.len;
+                        for (0..n_ep_peers) |pi| {
+                            peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                        }
+                        try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], 1, @intCast(p_pos));
+                    }
+                }
+
+                const tok = try self.pickNextToken(sl, greedy);
+                self.rr_cursor = (idx + 1) % n;
+                _ = try self.emitSlotToken(sl, tok, p_pos + 1);
+                return true;
+            }
+
+            try self.rn.forwardBatchStep(
+                batch_refs[0..batch_len],
+                batch_toks[0..batch_len],
+                batch_greedy[0..batch_len],
+                self.mtp_rt != null,
+            );
+            for (0..batch_len) |bi| {
+                const sl_b = &self.slots[batch_idxs[bi]];
+                const pos_b = batch_refs[bi].start_pos;
+                sl_b.processed_pos = pos_b + 1;
+                self.total_decode_steps += 1;
+                if (self.mtp_rt) |*mr| {
+                    if (sl_b.mtp_kv) |*mk| {
+                        var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                        var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        const n_ep_peers = mr.peers.len;
+                        const tap_row_bytes: u64 = @as(u64, mk.taps_elems) * 4;
+                        taps_vas[0] = self.rn.rank_dspark_taps_va[0] + @as(u64, bi) * tap_row_bytes;
+                        for (0..n_ep_peers) |pi| {
+                            peer_kv_ptrs[pi] = if (sl_b.mtp_kv_peers[pi]) |*pk| pk else null;
+                            taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + @as(u64, bi) * tap_row_bytes;
+                        }
+                        try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], 1, pos_b);
+                    }
+                }
+                const tok_b = try self.pickNextTokenAtRow(sl_b, batch_greedy[bi], bi);
+                _ = try self.emitSlotToken(sl_b, tok_b, pos_b + 1);
+            }
+            self.rr_cursor = (batch_idxs[batch_len - 1] + 1) % n;
             return true;
         }
         return false;
@@ -1055,4 +1152,35 @@ test "deepseek41 rebindMtpTpGroup points EP MTP runtime at stored runner tp_grou
     var mtp_single_opt: ?mtp_mod.MtpRuntime = mr_single;
     DeepSeek41Engine.rebindMtpTpGroup(&mtp_single_opt, &rn_dst);
     try std.testing.expect(mtp_single_opt.?.tp_group == null);
+}
+
+test "deepseek41 slotWillMtpVerify enables continuous batching when active_dec >= 4" {
+    var eng: DeepSeek41Engine = undefined;
+    var mr_dummy: mtp_mod.MtpRuntime = undefined;
+    var mw_dummy: mtp_mod.MtpWeights = undefined;
+    mw_dummy.block_size = 5;
+    mr_dummy.mw = &mw_dummy;
+    eng.mtp_rt = mr_dummy;
+    eng.cfg = .{ .max_seq_len = 256, .mtp_steps = .auto };
+
+    var mk_dummy: mtp_mod.MtpKvState = undefined;
+    mk_dummy.has_seeded = true;
+    var sl = Slot{
+        .slot_idx = 0,
+        .kv = undefined,
+        .mtp_kv = mk_dummy,
+        .in_use = true,
+        .orig_prompt_len = 4,
+        .processed_pos = 10,
+        .generated_count = 6,
+        .sampling = .{ .max_tokens = 32 },
+    };
+    try std.testing.expect(eng.slotWillMtpVerify(&sl, 1));
+    try std.testing.expect(!eng.slotWillMtpVerify(&sl, 4));
+    sl.spec_sched.ema_accept = 0.2;
+    sl.spec_sched.cooldown_steps = 0;
+    try std.testing.expect(!eng.slotWillMtpVerify(&sl, 1));
+    sl.spec_sched.ema_accept = 0.72;
+    eng.mtp_rt = null;
+    try std.testing.expect(!eng.slotWillMtpVerify(&sl, 1));
 }
