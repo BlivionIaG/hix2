@@ -172,7 +172,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--backend <name>` | — | `metal` (macOS) / `kfd` (Linux) | `kfd` \| `hip` \| `metal` \| `cpu` | HAL backend (`kfd` zero-ROCm Linux, `metal` Apple Silicon, `cpu` SIMD serve/test, `hip` glibc profiler) |
 | `--cpu-isa <isa>` | — | `auto` | `auto` \| `scalar` \| `avx2` \| `avx512` | Select CPU SIMD ISA for `--backend cpu` |
 | `--cpu-threads <n>` | — | `0` (`auto`) | integer >= 0 | Worker threads for `--backend cpu` / ModernBERT |
-| `--hsaco-dir <dir>` | `HIX2_HSACO_DIR` | `auto` | directory path | Override kernel dir (default order: `zig-out/metallib`→`zig-out/hsaco` on Metal; embedded bundle if present on non-CPU; else `zig-out/hsaco`→`/opt/hix2/hsaco`) |
+| `--hsaco-dir <dir>` | `HIX2_HSACO_DIR` | `auto` | directory path | Override kernel dir (default order: on Metal, `zig-out/metallib`→`zig-out/hsaco`, falling back to `zig-out/metallib` without checking the embedded bundle; on other non-CPU backends, embedded bundle if present, else `zig-out/hsaco`→`/opt/hix2/hsaco`) |
 | `--p2p <mode>` | `HIX2_P2P` | `auto` | `auto` \| `on` \| `off` | Peer-to-peer BAR transport or host-mailbox fallback |
 | `--wmma <mode>` / `--no-wmma` | — | `auto` | `auto` \| `on` \| `off` | Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback |
 | `--max-seq-len <n>` | — | auto-fit per family | `>= 128` (up to model max) | Maximum context length |
@@ -180,7 +180,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision (`auto` selects per-family default from table above) |
 | `--kv-resident <tokens>` | — | `0` | integer >= 0 | VRAM KV ring tokens/layer for Qwen4 `qsa_kvstream` / Mistral-5 `dsa_kvstream` (`0` = all-VRAM) |
 | `--kv-host-tokens <tokens>` | — | `0` (`auto`) | integer >= 0 | Host pinned KV mirror capacity for Qwen4 / Mistral-5 KV streaming |
-| `--host-embed` / `--no-host-embed` | — | `auto` | flag | Keep token embeddings in host RAM vs VRAM (`Muse-Glimmer`, `Qwen4`, `Inkling-2`; `DeepSeek-V4.1` auto-enables for 100% MoE residency) |
+| `--host-embed` / `--no-host-embed` | — | `auto` | flag | Keep token embeddings in host RAM vs VRAM (`Muse-Glimmer`, `Qwen4`, `Inkling-2`; `DeepSeek-V4.1` leaves it disabled on Metal and skips auto-sizing, and auto-enables on non-Metal backends only when RAM and residency checks pass) |
 | `--moe-act <mode>` | — | `a8` | `a8` \| `a16` | MoE prefill activation precision (Inkling-2-Mini only) |
 | `--gpu-memory-utilization <f>` | — | `0.94` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 / Mistral-5; required `> 0` for KV disk spill) |

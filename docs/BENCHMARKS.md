@@ -77,7 +77,7 @@ Measured on **`8× Radeon PRO V620`** (`gfx1030`, `4+4` PLX `cb/d9`, `--backend 
 Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, caps untouched as observed on host: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default cap; actual draw `108–121 W/GPU`, strictly `< 175 W`, `--max-seq-len 262144 --host-embed --speculator auto`, `env -u HIX2_MTP_PROF`, `engram=nvme_mxfp8`, `mtp=dspark_mxfp`, `kv=f16`, `resident=25.12GiB`, `offload_vram=0MiB`, `max_seqs=1`, `kfd_evicted_ms_delta=0.0`, `zero_rocm_maps=true`):
 
 - **Fast `--hsaco-dir` A/B screen (`hsaco_baseline_e2240794` → `f94a6adb`):** `DEC_math512` `59.75 →` **`85.14 tok/s`** (`+42.5%`; `+6.5%` vs `#298` `79.97`), `DEC_code512` `60.23 →` **`64.29 tok/s`** (`+6.7%`), `COLD_64K eff_pf` `2,163.49 → 2,161.74 tok/s` (`-0.08%`), `COLD_64K dec` `68.15 →` **`71.10 tok/s`** (`+4.3%`, needle **PASS**), `spec_accept_rate / tok_per_step` `0.5259 / 2.805 → 0.5400 / 2.829`.
-- **Partial Stage B `262K` receipt (`max_seqs=1` — `C4_4K`/`MIXED` are serialized single-slot queue observations, not a multi-slot concurrent `c=4`/mixed ITL guard; `spec_accept_rate=0.555286`, `2.911519 tok/step`, `2,290/4,124` over `1,198` steps, `decode_steps_total=3,778`):**
+- **Partial Stage B `262K`-ctx receipt (`max_seqs=1` — `C4_4K`/`MIXED` are serialized single-slot queue observations, not a multi-slot concurrent `c=4`/mixed ITL guard; omits sustained `16K`/`64K` `c=1` decode; `COLD_256K` prompt is `238,166` tokens, below `262,144`; `spec_accept_rate=0.555286`, `2.911519 tok/step`, `2,290/4,124` over `1,198` steps, `decode_steps_total=3,778`):**
 
 | Workload | Prompt / Gen | `eff_pf` / TTFT | `dec` tok/s | `itl_p50 / p95` | Verdict / Notes |
 |---|---:|---:|---:|---:|---|
@@ -87,7 +87,7 @@ Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, caps untouched as observ
 | `COLD_64K` | `60,670 / 402` | **`2,162.98 tok/s`** (`28.049s`) | **`59.78`** | `0.05 ms / 42.69 ms` | needle **PASS** (`ev=0.0`) |
 | `COLD_128K` | `121,892 / 128` | **`2,124.30 tok/s`** (`57.380s`) | **`63.82`** | `0.04 ms / 42.98 ms` | needle **PASS** (`ev=0.0`) |
 | `COLD_200K` | `190,439 / 64` | **`2,108.82 tok/s`** (`90.306s`) | **`79.71`** | `0.04 ms / 45.36 ms` | needle **PASS** (`ev=0.0`) |
-| `COLD_256K` | `238,166 / 128` | **`2,094.69 tok/s`** (`113.700s`) | **`62.36`** | `0.04 ms / 48.17 ms` | needle **PASS** (`ev=0.0`) |
+| `COLD_256K` (`238K` tok) | `238,166 / 128` | **`2,094.69 tok/s`** (`113.700s`) | **`62.36`** | `0.04 ms / 48.17 ms` | needle **PASS** (`ev=0.0`) |
 | `C4_4K` (`max_seqs=1`) | `1,024` (`20.01s`) | `agg_e2e=51.17` | `per_req=81.10` | `0.04 ms / 40.16 ms` | `max=52.04 ms` (queued) |
 | `MIXED_1D4K_1P16K` (`max_seqs=1`) | `15,402 / 512` | BG `1,103.82` (`13.953s`) | **`68.89`** | `0.04 ms / 40.39 ms` | `during_pf_max=43.21 ms`, `stalls_250/500=0/0` (queued) |
 
@@ -110,7 +110,7 @@ Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_
 | `m=1` decode (`--speculator none`) | `16.3 tok/s` (`61.28 ms`) | `27.7 tok/s` (`36.16 ms`) | **`28.2 tok/s`** (`35.45 ms`) | **`1.73×`** |
 | `HIX2_MTP_PROF=1` (`--speculator auto`, `pt=16 ct=24`) | `26.1 tok/s` (`96.2–117.2 ms`) | `46.3 tok/s` (`53.1–56.9 ms`) | `45.7 tok/s` (`51.9–57.1 ms`) | **`1.75×`** |
 
-- **Stage B `262K` qualification (`--speculator auto`, `env -u HIX2_MTP_PROF`, `spec_accept_rate=0.575839`, `2.991989 tok/step`, `1,492/2,591` over `749` steps, `5/5` needles PASS):**
+- **Partial Stage B `262K`-ctx receipt (`--speculator auto`, `env -u HIX2_MTP_PROF`, `spec_accept_rate=0.575839`, `2.991989 tok/step`, `1,492/2,591` over `749` steps, `5/5` needles PASS; omits sustained `16K`/`64K` `c=1` decode, and `COLD_256K` TTFT/rate implies `~238K` prompt tokens, below `262,144`):**
 
 | Cell | `e2240794` | `cc85e697` | Speedup |
 |---|---:|---:|---:|
@@ -120,7 +120,7 @@ Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_
 | `COLD_64K` (`eff_pf` / `dec` / needle) | `418.46 / 25.34` / PASS | **`1,059.90` (`57.241s`) / `46.08`** / PASS | **`2.53×` pf / `1.82×` dec** |
 | `COLD_128K` (`eff_pf` / `dec` / needle) | `435.80 / 24.52` / PASS | **`1,048.25` (`116.282s`) / `41.24`** / PASS | **`2.41×` pf / `1.68×` dec** |
 | `COLD_200K` (`eff_pf` / `dec` / needle) | `444.80 / 25.42` / PASS | **`1,047.47` (`181.808s`) / `40.91`** / PASS | **`2.35×` pf / `1.61×` dec** |
-| `COLD_256K` (`eff_pf` / `dec` / needle) | `447.59 / 16.07` / PASS | **`1,047.24` (`227.422s`) / `36.82`** / PASS | **`2.34×` pf / `2.29×` dec** |
+| `COLD_256K` (`~238K` tok implied) | `447.59 / 16.07` / PASS | **`1,047.24` (`227.422s`) / `36.82`** / PASS | **`2.34×` pf / `2.29×` dec** |
 | `C4_4K` (`agg_e2e / per_req_dec / p95 / max`) | `9.71 / 3.70 / 252.28 ms / 16,076.33 ms` | **`19.50 / 6.46 / 151.09 ms / 5,774.44 ms`** | **`2.01×`** |
 | `MIXED_1D4K_1P16K` (`eff_pf / dec / during_pf_max / stalls`) | `315.92 / 8.70 / 5,770.16 ms / 7,7` | **`916.89 / 18.27 / 2,091.31 ms / 8,8`** | **`2.90×` pf / `2.10×` dec** |
 
