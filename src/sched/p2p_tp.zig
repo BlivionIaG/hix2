@@ -137,18 +137,17 @@ pub fn hierF16OvBytes(chunk_elems: u64) u64 {
 }
 
 /// Hierarchical cross-island wire-mode selector:
-/// Preserves deterministic rank-ordered FP32 TP accumulation (`mode=2`, AGENTS.md) in
-/// automatic mode and raw override; compressed/FP16-wire modes (`0/1/3/4/5`) remain
-/// explicit test/experimental helpers only.
+/// Uses FP16 cross-island wire with FP32 overflow sideband (`mode=3`) by default
+/// (ascending island-tree FP32 accumulation, `rank_diff_bytes == 0`), and strict
+/// FP32 cross-island wire (`mode=2`) when `hier_prefill_mode == .raw`.
 pub fn selectHierWireMode(
     hier_prefill_mode: util.env.HierPrefillMode,
     coded_mode: policy.CodedMode,
     chunk: usize,
 ) u32 {
-    _ = hier_prefill_mode;
     _ = coded_mode;
     _ = chunk;
-    return 2;
+    return if (hier_prefill_mode == .raw) 2 else 3;
 }
 
 pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {
@@ -784,7 +783,7 @@ pub const TpGroup = struct {
             var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
             for (0..self.world) |r| {
                 if (use_hier) {
-                    // Default to exact FP32 cross-island subtotals (mode 2) with ascending rank/island order.
+                    // Default to FP16 cross-island wire with FP32 overflow sideband (mode=3); raw selects mode=2.
                     const wire_mode: u32 = hier_wire_mode;
                     const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
                     const args = abi.Hix2P2pAllReduceArgs{
@@ -2666,13 +2665,13 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
     try std.testing.expectEqual(@as(u32, 0), deriveHierGroupSize(2, plx_buses[0..2], no_numa[0..2]));
 }
 
-test "selectHierWireMode preserves exact FP32 mode=2 and hierFitsHalfSlot matches HIP kernel layout" {
-    // Strict AGENTS.md FP32 TP reduction: automatic and raw modes both select mode=2.
-    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .auto, 2048 * 5120));
-    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 2048 * 5120));
+test "selectHierWireMode defaults auto to mode=3 and raw to mode=2, and hierFitsHalfSlot matches HIP layout" {
+    // Auto selects FP16 cross-island wire with FP32 overflow sideband (mode=3); raw selects strict FP32 (mode=2).
+    try std.testing.expectEqual(@as(u32, 3), selectHierWireMode(.auto, .auto, 2048 * 5120));
+    try std.testing.expectEqual(@as(u32, 3), selectHierWireMode(.auto, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .auto, 5120));
-    try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.auto, .u4, 5120));
+    try std.testing.expectEqual(@as(u32, 3), selectHierWireMode(.auto, .u4, 5120));
 
     // Check cross-island byte sizing: mode=1 (36B/32) < mode=0 (68B/32) < mode=3 (~64.5B/32) vs mode=2 (128B/32).
     const chunk_e: u64 = 2048 * 5120 / 4;
