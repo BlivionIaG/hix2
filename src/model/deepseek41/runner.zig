@@ -644,6 +644,7 @@ pub const Ds41Kernels = struct {
     mhc_gates_p1: hal.KernelDesc,
     mhc_gates_p1_m4: ?hal.KernelDesc = null,
     mhc_gates_p1_m8: ?hal.KernelDesc = null,
+    mhc_gates_p1_gemm: ?hal.KernelDesc = null,
     mhc_gates_p1_pre_mix: ?hal.KernelDesc = null,
     mhc_gates_p2: hal.KernelDesc,
     mhc_pre_mix: hal.KernelDesc,
@@ -790,6 +791,7 @@ pub const Ds41Kernels = struct {
             .mhc_gates_p1 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1"),
             .mhc_gates_p1_m4 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m4") catch null else null,
             .mhc_gates_p1_m8 = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_m8") catch null else null,
+            .mhc_gates_p1_gemm = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_gemm") catch null else null,
             .mhc_gates_p1_pre_mix = if (!is_metal) device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p1_pre_mix") catch null else null,
             .mhc_gates_p2 = try device.getKernel(mhc_mod, "hix2_ds41_mhc_gates_p2"),
             .mhc_pre_mix = try device.getKernel(mhc_mod, "hix2_ds41_mhc_pre_mix"),
@@ -2251,7 +2253,17 @@ pub const Runner = struct {
         try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
     }
 
-    fn submitMhcGatesP1(
+    pub fn selectMhcGatesP1Chunks(live_cus: u32, m_tokens: u32, hidden: u32) u32 {
+        const cus = @max(@as(u32, 1), live_cus);
+        const m_tiles = (m_tokens + 31) / 32;
+        const max_chunks = @max(@as(u32, 1), @min(@as(u32, 64), hidden));
+        const target_ctas = cus * 2;
+        var chunks: u32 = 8;
+        while (chunks < max_chunks and m_tiles * chunks < target_ctas) : (chunks *= 2) {}
+        return @min(chunks, max_chunks);
+    }
+
+    fn submitMhcGatesP1AndP2(
         self: *const Runner,
         rk: *const RankState,
         m_tokens: u32,
@@ -2259,19 +2271,37 @@ pub const Runner = struct {
     ) !void {
         if (!self.is_metal and self.mhc_tile_mode != .off) {
             if (m_tokens >= 8) {
+                if (rk.k.mhc_gates_p1_gemm) |kg| {
+                    var g_args = args;
+                    const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
+                    const elem_bytes: u64 = if (args.res_is_f32 != 0) 4 else 2;
+                    const res_bytes: u64 = @as(u64, m_tokens) * @as(u64, args.hidden) * 4 * elem_bytes;
+                    const l3_b = rk.arch_spec_v.l3Bytes();
+                    const llc = if (l3_b > 0) l3_b else rk.arch_spec_v.l2Bytes();
+                    g_args.n_chunks = n_chunks;
+                    g_args.pad0 = if (res_bytes > llc) 1 else 0;
+                    try self.sub(rk, kg, .{ 1, n_chunks, (m_tokens + 31) / 32 }, .{ 256, 1, 1 }, g_args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, g_args);
+                    return;
+                }
+            }
+            if (m_tokens >= 8) {
                 if (rk.k.mhc_gates_p1_m8) |k8| {
                     try self.sub(rk, k8, .{ 3, args.n_chunks, (m_tokens + 7) / 8 }, .{ 128, 1, 1 }, args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
                     return;
                 }
             }
             if (m_tokens >= 4) {
                 if (rk.k.mhc_gates_p1_m4) |k4| {
                     try self.sub(rk, k4, .{ 3, args.n_chunks, (m_tokens + 3) / 4 }, .{ 128, 1, 1 }, args);
+                    try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
                     return;
                 }
             }
         }
         try self.sub(rk, rk.k.mhc_gates_p1, .{ m_tokens, args.n_chunks, 1 }, .{ 128, 1, 1 }, args);
+        try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
     }
 
     const M1KernelSel = struct { kd: hal.KernelDesc, blk: [3]u32, row_div: u32 = 16 };
@@ -4075,8 +4105,7 @@ pub const Runner = struct {
                         });
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
                     } else {
-                        try self.submitMhcGatesP1(rk, sm, attn_mhc_args);
-                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                        try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
                     }
 
                     // 2. Fused mhc_pre_mix + rmsnorm + fwht_quant
@@ -5430,8 +5459,7 @@ pub const Runner = struct {
                         });
                         try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
                     } else {
-                        try self.submitMhcGatesP1(rk, sm, ffn_mhc_args);
-                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                        try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
                     }
                     if (ffn_fuse_router_i8) {
                         try self.sub(rk, rk.k.ds41_rmsnorm_fwht_router_i8.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtRouterArgs{
@@ -8103,4 +8131,14 @@ test "deepseek41 harvestGpuPhaseSignals accumulates AmdSignal end_ts deltas with
     harvestGpuPhaseSignals(dev, &sigs, &buckets, 1_000_000_000, &acc);
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), acc[0], 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 1.50), acc[2], 1e-9);
+}
+
+test "selectMhcGatesP1Chunks scales chunks dynamically from live_cus and caps at 64" {
+    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 1024, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 512, 5120));
+    try std.testing.expectEqual(@as(u32, 32), Runner.selectMhcGatesP1Chunks(72, 256, 5120));
+    try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 64, 5120));
+    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(96, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 16, 16));
 }
