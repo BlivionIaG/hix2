@@ -1665,15 +1665,14 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
         auto col1 = [&](uint32_t sa0) __attribute__((always_inline)) -> uint32_t {
             return sa0 + 4u;
         };
-        hix2_kir::V6SetPrioScope<1> prio_sdot;
         uint4 av0_0 = *reinterpret_cast<const uint4*>(&s_a[0][m_base0]);
         uint4 av1_0 = *reinterpret_cast<const uint4*>(&s_a[0][col1(m_base0)]);
         uint4 b0_0 = *reinterpret_cast<const uint4*>(&lds_w[0][c0]);
-        hix2_kir::v6_sched_group<hix2_kir::kV6SchedDsRead, 3, 1>();
+        __builtin_amdgcn_sched_barrier(0);
         uint4 av0_1 = *reinterpret_cast<const uint4*>(&s_a[1][m_base0]);
         uint4 av1_1 = *reinterpret_cast<const uint4*>(&s_a[1][col1(m_base0)]);
         uint4 b0_1 = *reinterpret_cast<const uint4*>(&lds_w[1][c0]);
-        hix2_kir::v6_sched_group<hix2_kir::kV6SchedDsRead, 3, 1>();
+        __builtin_amdgcn_sched_barrier(0);
         if constexpr (kZeroInit) {
             sdot4_4x4_zero(acc, 0, b0_0, av0_0);
             sdot4_4x4_zero(acc, 4, b0_0, av1_0);
@@ -1681,7 +1680,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
             sdot4_4x4(acc, 0, b0_0, av0_0);
             sdot4_4x4(acc, 4, b0_0, av1_0);
         }
-        hix2_kir::v6_sched_group<hix2_kir::kV6SchedValu, 32, 1>();
+        __builtin_amdgcn_sched_barrier(0);
         #pragma nounroll
         for (int kp = 2; kp < 32; kp += 2) {
             const uint32_t k0 = static_cast<uint32_t>(kp);
@@ -1690,21 +1689,20 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
             av0_0 = *reinterpret_cast<const uint4*>(&s_a[k0][sa0]);
             av1_0 = *reinterpret_cast<const uint4*>(&s_a[k0][col1(sa0)]);
             b0_0 = *reinterpret_cast<const uint4*>(&lds_w[k0][c0]);
-            hix2_kir::v6_sched_group<hix2_kir::kV6SchedDsRead, 3, 1>();
+            __builtin_amdgcn_sched_barrier(0);
             sdot4_4x4(acc, 0, b0_1, av0_1);
             sdot4_4x4(acc, 4, b0_1, av1_1);
-            hix2_kir::v6_sched_group<hix2_kir::kV6SchedValu, 32, 1>();
+            __builtin_amdgcn_sched_barrier(0);
             av0_1 = *reinterpret_cast<const uint4*>(&s_a[k1][sa0]);
             av1_1 = *reinterpret_cast<const uint4*>(&s_a[k1][col1(sa0)]);
             b0_1 = *reinterpret_cast<const uint4*>(&lds_w[k1][c0]);
-            hix2_kir::v6_sched_group<hix2_kir::kV6SchedDsRead, 3, 1>();
+            __builtin_amdgcn_sched_barrier(0);
             sdot4_4x4(acc, 0, b0_0, av0_0);
             sdot4_4x4(acc, 4, b0_0, av1_0);
-            hix2_kir::v6_sched_group<hix2_kir::kV6SchedValu, 32, 1>();
+            __builtin_amdgcn_sched_barrier(0);
         }
         sdot4_4x4(acc, 0, b0_1, av0_1);
         sdot4_4x4(acc, 4, b0_1, av1_1);
-        hix2_kir::v6_sched_group<hix2_kir::kV6SchedValu, 32, 1>();
     };
 
     auto store_a_hybrid_fast = [&](uint4 av0, uint4 av1) __attribute__((always_inline)) {
@@ -1741,8 +1739,8 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
             uint32_t a_lo[4];
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                a_lo[r] = static_cast<uint32_t>(__builtin_amdgcn_readlane(
-                    static_cast<int>(vword), static_cast<int>((static_cast<uint32_t>(r) << 2) | aseg_u)));
+                a_lo[r] = hix2_readfirst_u32(static_cast<uint32_t>(__builtin_amdgcn_readlane(
+                    static_cast<int>(vword), static_cast<int>((static_cast<uint32_t>(r) << 2) | aseg_u))));
             }
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -1803,8 +1801,8 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
             uint32_t a_lo[4];
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                a_lo[r] = static_cast<uint32_t>(__builtin_amdgcn_readlane(
-                    static_cast<int>(vword), static_cast<int>((static_cast<uint32_t>(r) << 2) | aseg_u)));
+                a_lo[r] = hix2_readfirst_u32(static_cast<uint32_t>(__builtin_amdgcn_readlane(
+                    static_cast<int>(vword), static_cast<int>((static_cast<uint32_t>(r) << 2) | aseg_u))));
             }
             if constexpr (decltype(ztag)::value) {
                 sdot4_4x4_zero(acc, 4, bv, av_hi);
@@ -2184,57 +2182,43 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
 
         const bool cta_all_a = (hix2_readfirst_u32(sh_all_a) != 0u);
         if (n_kt > 0) {
-            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || (!IS_PLAIN8_SOA && tiles_per_blk >= 8))) {
+            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || tiles_per_blk >= 8)) {
                 const int full_kt = (n_kt / 8) * 8;
                 auto run_soa_fast = [&](auto blk_tag) __attribute__((always_inline)) {
                     constexpr bool kHasBlk = decltype(blk_tag)::value;
                     if (full_kt > 0) {
-                        uint32_t c0_fast = 0u;
-                        if constexpr (!IS_PLAIN8_SOA) {
-                            uint32_t ln_c0 = lane;
-                            asm volatile("" : "+v"(ln_c0));
-                            c0_fast = ln_c0 * 4u;
-                        }
+                        uint32_t ln_c0 = lane;
+                        asm volatile("" : "+v"(ln_c0));
+                        const uint32_t c0_fast = ln_c0 * 4u;
                         uint4 p_av0, p_av1;
                         V6SoaBuf8 p_buf{};
                         uint16_t p_bs = 0u;
                         if constexpr (kHasBlk) {
                             if (tid < 128) p_bs = blk_scale[bs_tid_stride];
                         }
-                        if constexpr (IS_PLAIN8_SOA) {
-                            load_a_regs_8_fast(0, p_av0, p_av1);
-                        } else {
-                            load_a_regs_8(0, 8, p_av0, p_av1);
-                        }
+                        load_a_regs_8(0, 8, p_av0, p_av1);
                         load_soa_regs_8_vec4_fast(0, p_buf);
 
                         #pragma nounroll
                         for (int kt_base = 0; kt_base < full_kt; kt_base += 8) {
                             if (kt_base > 0) v6_lds_barrier();
-                            uint4 cur_av0{}, cur_av1{};
-                            if constexpr (IS_PLAIN8_SOA) {
-                                // plain8 uses full-wave s_a broadcast via run_sdot_chunk_32_tagged:
-                                // eliminates 128 v_readlane_b32 + 128 v_readfirstlane_b32 + 8 live cur_av VGPRs.
-                                store_a_regs_8_fast(p_av0, p_av1);
-                            } else {
-                                cur_av0 = p_av0;
-                                cur_av1 = p_av1;
-                                if (lane >= 16u) {
-                                    uint32_t ln = lane;
-                                    asm volatile("" : "+v"(ln));
-                                    const uint32_t aseg = ln & 3u;
-                                    const uint32_t ax = (static_cast<uint32_t>(wave * 8) + (ln >> 2)) ^ ((aseg & 2u) << 2);
-                                    const uint32_t ak0 = aseg * 4u;
-                                    const uint32_t ak1 = (aseg + 4u) * 4u;
-                                    s_a[ak0 + 0u][ax] = cur_av0.x;
-                                    s_a[ak0 + 1u][ax] = cur_av0.y;
-                                    s_a[ak0 + 2u][ax] = cur_av0.z;
-                                    s_a[ak0 + 3u][ax] = cur_av0.w;
-                                    s_a[ak1 + 0u][ax] = cur_av1.x;
-                                    s_a[ak1 + 1u][ax] = cur_av1.y;
-                                    s_a[ak1 + 2u][ax] = cur_av1.z;
-                                    s_a[ak1 + 3u][ax] = cur_av1.w;
-                                }
+                            const uint4 cur_av0 = p_av0;
+                            const uint4 cur_av1 = p_av1;
+                            if (lane >= 16u) {
+                                uint32_t ln = lane;
+                                asm volatile("" : "+v"(ln));
+                                const uint32_t aseg = ln & 3u;
+                                const uint32_t ax = (static_cast<uint32_t>(wave * 8) + (ln >> 2)) ^ ((aseg & 2u) << 2);
+                                const uint32_t ak0 = aseg * 4u;
+                                const uint32_t ak1 = (aseg + 4u) * 4u;
+                                s_a[ak0 + 0u][ax] = cur_av0.x;
+                                s_a[ak0 + 1u][ax] = cur_av0.y;
+                                s_a[ak0 + 2u][ax] = cur_av0.z;
+                                s_a[ak0 + 3u][ax] = cur_av0.w;
+                                s_a[ak1 + 0u][ax] = cur_av1.x;
+                                s_a[ak1 + 1u][ax] = cur_av1.y;
+                                s_a[ak1 + 2u][ax] = cur_av1.z;
+                                s_a[ak1 + 3u][ax] = cur_av1.w;
                             }
                             store_soa_regs_8_fast(p_buf);
                             if constexpr (kHasBlk) {
@@ -2243,11 +2227,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                             v6_lds_barrier();
                             const int next_kt = kt_base + 8;
                             if (next_kt < full_kt) {
-                                if constexpr (IS_PLAIN8_SOA) {
-                                    load_a_regs_8_fast(next_kt, p_av0, p_av1);
-                                } else {
-                                    load_a_regs_8(next_kt, 8, p_av0, p_av1);
-                                }
+                                load_a_regs_8(next_kt, 8, p_av0, p_av1);
                                 load_soa_regs_8_vec4_fast(next_kt, p_buf);
                                 if constexpr (kHasBlk) {
                                     if (tid < 128) {
@@ -2257,15 +2237,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                                 }
                             }
                             if (w_act) {
-                                if constexpr (IS_PLAIN8_SOA) {
-                                    if constexpr (kHasBlk) {
-                                        int32_t acc_blk[8][4];
-                                        run_sdot_chunk_32_tagged(acc_blk, V6TrueTag{});
-                                        apply_blk_scale_lds(acc_blk);
-                                    } else {
-                                        run_sdot_chunk_32_tagged(out.i, V6FalseTag{});
-                                    }
-                                } else if constexpr (kHasBlk) {
+                                if constexpr (kHasBlk) {
                                     int32_t acc_blk[8][4];
                                     run_sdot_chunk_32_hybrid(acc_blk, cur_av0, cur_av1, c0_fast, V6TrueTag{});
                                     apply_blk_scale_lds(acc_blk);
@@ -2289,9 +2261,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm64_bn128_impl(Hix2V5GemmA8Args args
                     }
                 };
                 if (has_blk_scale) {
-                    if constexpr (!IS_PLAIN8_SOA) {
-                        run_soa_fast(V6TrueTag{});
-                    }
+                    run_soa_fast(V6TrueTag{});
                 } else {
                     run_soa_fast(V6FalseTag{});
                 }
@@ -3222,8 +3192,8 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
             uint32_t a_lo[4];
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                a_lo[r] = static_cast<uint32_t>(__builtin_amdgcn_readlane(
-                    static_cast<int>(vword), static_cast<int>((static_cast<uint32_t>(r) << 2) | aseg_u)));
+                a_lo[r] = hix2_readfirst_u32(static_cast<uint32_t>(__builtin_amdgcn_readlane(
+                    static_cast<int>(vword), static_cast<int>((static_cast<uint32_t>(r) << 2) | aseg_u))));
             }
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -3527,7 +3497,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
             }
         };
         if (n_kt > 0) {
-            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || (!IS_PLAIN8_SOA && tiles_per_blk >= 8))) {
+            if (cta_all_a && cta_all_w && bs_full_tile && vec4_ok && (!has_blk_scale || tiles_per_blk >= 8)) {
                 const int full_kt = (n_kt / 8) * 8;
                 auto run_soa_fast = [&](auto blk_tag) __attribute__((always_inline)) {
                     constexpr bool kHasBlk = decltype(blk_tag)::value;
@@ -3608,9 +3578,7 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
                     }
                 };
                 if (has_blk_scale) {
-                    if constexpr (!IS_PLAIN8_SOA) {
-                        run_soa_fast(V6TrueTag{});
-                    }
+                    run_soa_fast(V6TrueTag{});
                 } else {
                     run_soa_fast(V6FalseTag{});
                 }

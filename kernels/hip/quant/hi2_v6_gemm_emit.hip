@@ -310,7 +310,7 @@ void hix2_v6_gemm_a8_bm64_bn128(Hix2V5GemmA8Args args) {
 #if defined(HIX2_RDNA3)
 extern "C" __global__ __launch_bounds__(256)
 #else
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(9, 10)))
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
 #endif
 void hix2_v6_gemm_a8_bm64_bn128_plain8(Hix2V5GemmA8Args args) {
     v6_gemm_a8_bm64_bn128_impl<1>(args);

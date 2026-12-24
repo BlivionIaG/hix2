@@ -1431,7 +1431,7 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         allocator,
         "hix2_v6_gemm_a8_bm64_bn128_plain8",
         "extern \"C\" __global__ __launch_bounds__(256)",
-        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(9, 10)))",
+        "extern \"C\" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))",
         "v6_gemm_a8_bm64_bn128_impl<1>",
     );
     try appendV6ArchGemmWrapper(

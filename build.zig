@@ -746,8 +746,7 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_v6_gemm_a8_bm64_bn128_plain8",
-            .max_vgprs = if (is_rdna3) "160" else "112",
-            .max_sgprs = "96",
+            .max_vgprs = if (is_rdna3) "160" else "128",
             .require_insns = &.{DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
