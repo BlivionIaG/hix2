@@ -509,7 +509,7 @@ __device__ __forceinline__ uint2 ds41_load_u2_slc(G_CPTR(uint2) __restrict__ p, 
 // Grid: (1, n_chunks, ceil(m_tokens / 32)), Block: (256, 1, 1) -> BM=32 tokens/CTA, BK=32 floats.
 // Thread mapping: m_l = tid >> 3 (0..31), r_grp = tid & 7 (0..7) owning rows {r_grp, r_grp+8, r_grp+16}.
 // Zero wasted lanes, res_va loaded strictly 1x per chunk (12x cut vs p1_m8), fn reused 32x in LDS,
-// and sq accumulated directly in registers during res_va load (reduced across r_grp via 3 shuffles).
+// and sq accumulated in store_lds (after k4=0..7 completes) so both global loads overlap the FMA loop.
 // `a.pad0 & 1u`: stream res_va with SLC/DLC when res_bytes exceeds LLC so fn stays pinned in L2/L3.
 // Writes exact part_va[m, n_chunks, 25] layout (drop-in compatible with hix2_ds41_mhc_gates_p2).
 #if defined(HIX2_RDNA3)
@@ -562,50 +562,56 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
         const uint32_t cv_end = cv_start + q + ((ch < rem) ? 1u : 0u);
         G_CPTR(uint4) fn_v = reinterpret_cast<G_CPTR(uint4)>(fn) + static_cast<uint64_t>(f_r) * dim4_v;
 
-        auto prefetch_step = [&](uint32_t cv0, float4& rv_out, float4& fv_out) __attribute__((always_inline)) {
+        // Raw uint4 prefetch: zero dependent ALU (no f16 unpack, no sq_acc FMA) before both global
+        // loads issue, so res32 and fn_v fully overlap the k4=0..7 FMA loop without vmcnt(0) stalls.
+        auto prefetch_step = [&](uint32_t cv0, uint4& rv_out, uint4& fv_out) __attribute__((always_inline)) {
             const uint32_t cv_r = cv0 + r_grp;
             if (m_valid && cv_r < cv_end) {
                 if (a.res_is_f32 != 0u) {
-                    const uint4 rv = hix2_load_uint4_slc(
+                    rv_out = hix2_load_uint4_slc(
                         reinterpret_cast<G_CPTR(uint4)>(res32) + cv_r, use_slc_res);
-                    rv_out = make_float4(
-                        __uint_as_float(rv.x), __uint_as_float(rv.y),
-                        __uint_as_float(rv.z), __uint_as_float(rv.w));
                 } else {
                     const uint2 rp = ds41_load_u2_slc(
                         reinterpret_cast<G_CPTR(uint2)>(res16) + cv_r, use_slc_res);
-                    float v0, v1, v2, v3;
-                    hix2_unpack_h2_word(rp.x, v0, v1);
-                    hix2_unpack_h2_word(rp.y, v2, v3);
-                    rv_out = make_float4(v0, v1, v2, v3);
+                    rv_out = make_uint4(rp.x, rp.y, 0u, 0u);
                 }
-                sq_acc = fmaf(rv_out.x, rv_out.x,
-                         fmaf(rv_out.y, rv_out.y,
-                         fmaf(rv_out.z, rv_out.z,
-                         fmaf(rv_out.w, rv_out.w, sq_acc))));
             } else {
-                rv_out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                rv_out = make_uint4(0u, 0u, 0u, 0u);
             }
             const uint32_t cv_f = cv0 + f_k4;
             if (fn_loader && cv_f < cv_end) {
-                const uint4 fv = fn_v[cv_f];
-                fv_out = make_float4(
-                    __uint_as_float(fv.x), __uint_as_float(fv.y),
-                    __uint_as_float(fv.z), __uint_as_float(fv.w));
+                fv_out = fn_v[cv_f];
             } else {
-                fv_out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                fv_out = make_uint4(0u, 0u, 0u, 0u);
             }
         };
 
-        auto store_lds = [&](const float4& rv_in, const float4& fv_in) __attribute__((always_inline)) {
-            sRes[m_l][r_grp] = rv_in;
-            if (fn_loader) {
-                sFn[f_k4][f_r] = fv_in;
+        auto store_lds = [&](const uint4& rv_in, const uint4& fv_in) __attribute__((always_inline)) {
+            float4 rv_f;
+            if (a.res_is_f32 != 0u) {
+                rv_f = make_float4(
+                    __uint_as_float(rv_in.x), __uint_as_float(rv_in.y),
+                    __uint_as_float(rv_in.z), __uint_as_float(rv_in.w));
+            } else {
+                float v0, v1, v2, v3;
+                hix2_unpack_h2_word(rv_in.x, v0, v1);
+                hix2_unpack_h2_word(rv_in.y, v2, v3);
+                rv_f = make_float4(v0, v1, v2, v3);
             }
+            sRes[m_l][r_grp] = rv_f;
+            if (fn_loader) {
+                sFn[f_k4][f_r] = make_float4(
+                    __uint_as_float(fv_in.x), __uint_as_float(fv_in.y),
+                    __uint_as_float(fv_in.z), __uint_as_float(fv_in.w));
+            }
+            sq_acc = fmaf(rv_f.x, rv_f.x,
+                     fmaf(rv_f.y, rv_f.y,
+                     fmaf(rv_f.z, rv_f.z,
+                     fmaf(rv_f.w, rv_f.w, sq_acc))));
         };
 
         if (cv_start < cv_end) {
-            float4 rv_pref, fv_pref;
+            uint4 rv_pref, fv_pref;
             prefetch_step(cv_start, rv_pref, fv_pref);
             store_lds(rv_pref, fv_pref);
             __syncthreads();

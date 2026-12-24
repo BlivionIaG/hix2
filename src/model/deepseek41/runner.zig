@@ -78,6 +78,19 @@ pub const IdxTokenShard = struct {
 
 pub const comp_idx_shard_min_m: u32 = 64;
 pub const comp_idx_shard_min_c_rows: u32 = 4096;
+pub const mhc_gates_shard_min_m: u32 = 64;
+pub const mhc_gates_cols: usize = 24;
+
+pub fn shouldShardMhcGates(
+    is_metal: bool,
+    world: usize,
+    has_tp_group: bool,
+    is_graph_capture: bool,
+    m_tokens: u32,
+    has_shard_buf: bool,
+) bool {
+    return !is_metal and world > 1 and has_tp_group and !is_graph_capture and m_tokens >= mhc_gates_shard_min_m and has_shard_buf;
+}
 
 pub fn computeIdxTokenShard(m_tokens: u32, world: usize, rank: usize) IdxTokenShard {
     const w: u32 = @intCast(@max(world, 1));
@@ -1026,6 +1039,7 @@ pub const RankState = struct {
     res_va: u64,
     gates_va: u64,
     prev_gates_va: u64,
+    mhc_gates_shard_va: u64 = 0,
     mhc_part_va: u64,
     router_sc_va: u64,
     router_ch_va: u64,
@@ -1252,7 +1266,11 @@ pub const Runner = struct {
         var tot: usize = 0;
         tot += m * 4 + 256; // ids
         tot += m * hc * h * 4 + 256; // res (f32: avoids FP16 65504 overflow on BOS/outliers)
-        tot += m * 24 * 4 * 2 + 512; // gates + prev_gates
+        const gates_alloc_rows: usize = computeSelAllocRows(m, @max(tp_world, 1));
+        tot += gates_alloc_rows * mhc_gates_cols * 4 * 2 + 512; // gates + prev_gates (padded to W * m_chunk)
+        if (!is_metal and tp_world > 1) {
+            tot += computeIdxSelShardRows(m, tp_world) * mhc_gates_cols * 4 + 256; // mhc_gates_shard_va
+        }
         tot += m * 64 * 25 * 4 + 512; // mhc_part
         tot += m * ne * 4 * 2 + 512; // router scores + choices
         tot += m * h * 4 + m * h * 2 * 3 + 1024; // layer_in (f32), norm_out, delta, shared_out
@@ -1472,8 +1490,11 @@ pub const Runner = struct {
 
             const ids_s = try arena.alloc(m * 4, 256);
             const res_va = (try arena.alloc(m * hc * h * res_elem_bytes, 256)).va;
-            const gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
-            const prev_gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
+            const gates_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
+            const mhc_gates_shard_rows: usize = if (!is_metal and w_ranks.len > 1) computeIdxSelShardRows(m, w_ranks.len) else 0;
+            const gates_va = (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
+            const prev_gates_va = (try arena.alloc(gates_alloc_rows * mhc_gates_cols * 4, 256)).va;
+            const mhc_gates_shard_va: u64 = if (mhc_gates_shard_rows > 0) (try arena.alloc(mhc_gates_shard_rows * mhc_gates_cols * 4, 256)).va else 0;
             const mhc_part_va = (try arena.alloc(m * 64 * 25 * 4, 256)).va;
             const router_sc_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
             const router_ch_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
@@ -1668,6 +1689,7 @@ pub const Runner = struct {
                 .res_va = res_va,
                 .gates_va = gates_va,
                 .prev_gates_va = prev_gates_va,
+                .mhc_gates_shard_va = mhc_gates_shard_va,
                 .mhc_part_va = mhc_part_va,
                 .router_sc_va = router_sc_va,
                 .router_ch_va = router_ch_va,
@@ -2337,12 +2359,9 @@ pub const Runner = struct {
                 if (rk.k.mhc_gates_p1_gemm) |kg| {
                     var g_args = args;
                     const n_chunks = selectMhcGatesP1Chunks(rk.live_cus, m_tokens, args.hidden);
-                    const elem_bytes: u64 = if (args.res_is_f32 != 0) 4 else 2;
-                    const res_bytes: u64 = @as(u64, m_tokens) * @as(u64, args.hidden) * 4 * elem_bytes;
-                    const l3_b = rk.arch_spec_v.l3Bytes();
-                    const llc = if (l3_b > 0) l3_b else rk.arch_spec_v.l2Bytes();
                     g_args.n_chunks = n_chunks;
-                    g_args.pad0 = if (res_bytes > llc) 1 else 0;
+                    // Keep res_va L3-cached (pad0=0) so rmsnorm_fwht_i8 right after stays hot.
+                    g_args.pad0 = 0;
                     try self.sub(rk, kg, .{ 1, n_chunks, (m_tokens + 31) / 32 }, .{ 256, 1, 1 }, g_args);
                     try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, g_args);
                     return;
@@ -2365,6 +2384,70 @@ pub const Runner = struct {
         }
         try self.sub(rk, rk.k.mhc_gates_p1, .{ m_tokens, args.n_chunks, 1 }, .{ 128, 1, 1 }, args);
         try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
+    }
+
+    fn submitShardedMhcGates(
+        self: *Runner,
+        li: usize,
+        is_ffn: bool,
+        do_combine_first: bool,
+        cur_gates_vas: []const u64,
+        out_gates_vas: []const u64,
+        m_tokens: u32,
+        hc: u32,
+        h: u32,
+        eps: f32,
+        res_f32: u32,
+        sinkhorn_iters: u32,
+        hc_eps: f32,
+    ) !void {
+        const w = self.ranks.len;
+        const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
+        const res_eb: u64 = if (res_f32 != 0) 4 else 2;
+        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            if (do_combine_first) {
+                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                    .res_va = rk.res_va,
+                    .delta_va = rk.delta_va,
+                    .gates_va = cur_gates_vas[ri],
+                    .m_tokens = m_tokens,
+                    .hidden = h,
+                    .res_is_f32 = res_f32,
+                    .pad0 = 0,
+                });
+            }
+            const s = computeIdxTokenShard(m_tokens, w, ri);
+            if (s.m_loc > 0) {
+                const lay = &rk.w.layers[li];
+                const hc_w = if (is_ffn) lay.hc_ffn else lay.hc_attn;
+                try self.submitMhcGatesP1AndP2(rk, s.m_loc, .{
+                    .res_va = rk.res_va + @as(u64, s.m_start) * hc * h * res_eb,
+                    .fn_va = hc_w.fn_va,
+                    .base_va = hc_w.base_va,
+                    .scale_va = hc_w.scale_va,
+                    .part_va = rk.mhc_part_va,
+                    .out_gates_va = rk.mhc_gates_shard_va,
+                    .m_tokens = s.m_loc,
+                    .hidden = h,
+                    .n_chunks = 64,
+                    .sinkhorn_iters = sinkhorn_iters,
+                    .hc_eps = hc_eps,
+                    .rms_eps = eps,
+                    .res_is_f32 = res_f32,
+                    .pad0 = 0,
+                });
+            }
+            in_vas[ri] = rk.mhc_gates_shard_va;
+            out_vas[ri] = out_gates_vas[ri];
+        }
+        try self.tp_group.?.allGatherU32Async(
+            in_vas[0..w],
+            out_vas[0..w],
+            @as(usize, m_chunk) * mhc_gates_cols,
+            self.tp_queues[0..w],
+        );
     }
 
     const M1KernelSel = struct { kd: hal.KernelDesc, blk: [3]u32, row_div: u32 = 16 };
@@ -4076,6 +4159,31 @@ pub const Runner = struct {
                     });
                 }
             }
+            const shard_mhc_attn = shouldShardMhcGates(
+                self.is_metal,
+                self.ranks.len,
+                self.tp_group != null,
+                parity_graph != null,
+                m_tokens,
+                self.ranks[0].mhc_gates_shard_va != 0,
+            );
+            if (shard_mhc_attn) {
+                if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                try self.submitShardedMhcGates(
+                    li,
+                    false,
+                    false,
+                    cur_gates_vas[0..self.ranks.len],
+                    cur_gates_vas[0..self.ranks.len],
+                    m_tokens,
+                    hc,
+                    h,
+                    eps,
+                    res_f32,
+                    mc.hc_sinkhorn_iters,
+                    mc.hc_eps,
+                );
+            }
             for (self.ranks, 0..) |*rk, ri| {
                 const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
                 const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
@@ -4101,7 +4209,7 @@ pub const Runner = struct {
                     }
                 }
                 const ratio = lay.compress_ratio;
-                if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof and ri == 0 and !shard_mhc_attn) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
                 const compressed: u32 = if (ratio != 0) 1 else 0;
                 const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
                 const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
@@ -4145,35 +4253,37 @@ pub const Runner = struct {
                         .pad0 = 0,
                     };
                     const attn_fused_norm = (attn_fused_norm_k != null and need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120);
-                    const attn_p1_pre_mix = (!attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                    if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
-                        try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
-                        try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_mhc_args);
-                    } else if (use_p1_r25) {
-                        try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
-                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
-                    } else if (attn_p1_pre_mix) {
-                        try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
-                            .res_va = sub_res_va,
-                            .fn_va = lay.hc_attn.fn_va,
-                            .base_va = lay.hc_attn.base_va,
-                            .scale_va = lay.hc_attn.scale_va,
-                            .part_va = rk.mhc_part_va,
-                            .out_gates_va = sub_gates_va,
-                            .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
-                            .out_va = rk.layer_in_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .n_chunks = 64,
-                            .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                            .hc_eps = mc.hc_eps,
-                            .rms_eps = eps,
-                            .has_prev = @intFromBool(has_prev),
-                            .io_flags = if (res_f32 != 0) 3 else 0,
-                        });
-                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
-                    } else {
-                        try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
+                    const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                    if (!shard_mhc_attn) {
+                        if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
+                            try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
+                            try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_mhc_args);
+                        } else if (use_p1_r25) {
+                            try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, attn_mhc_args);
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                        } else if (attn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                                .res_va = sub_res_va,
+                                .fn_va = lay.hc_attn.fn_va,
+                                .base_va = lay.hc_attn.base_va,
+                                .scale_va = lay.hc_attn.scale_va,
+                                .part_va = rk.mhc_part_va,
+                                .out_gates_va = sub_gates_va,
+                                .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                .out_va = rk.layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .n_chunks = 64,
+                                .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                                .hc_eps = mc.hc_eps,
+                                .rms_eps = eps,
+                                .has_prev = @intFromBool(has_prev),
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                        } else {
+                            try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
+                        }
                     }
 
                     // 2. Fused mhc_pre_mix + rmsnorm + fwht_quant
@@ -5515,6 +5625,31 @@ pub const Runner = struct {
             }
             if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
 
+            const shard_mhc_ffn = shouldShardMhcGates(
+                self.is_metal,
+                self.ranks.len,
+                self.tp_group != null,
+                parity_graph != null,
+                m_tokens,
+                self.ranks[0].mhc_gates_shard_va != 0,
+            );
+            if (shard_mhc_ffn) {
+                try self.submitShardedMhcGates(
+                    li,
+                    true,
+                    !attn_ar_mhc_fused,
+                    cur_gates_vas[0..self.ranks.len],
+                    cur_prev_gates_vas[0..self.ranks.len],
+                    m_tokens,
+                    hc,
+                    h,
+                    eps,
+                    res_f32,
+                    mc.hc_sinkhorn_iters,
+                    mc.hc_eps,
+                );
+            }
+
             for (self.ranks, 0..) |*rk, ri| {
                 // 6. FFN Delayed mHC + router + shared expert
                 const lay = &rk.w.layers[li];
@@ -5545,7 +5680,7 @@ pub const Runner = struct {
                     const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
                     const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
 
-                    if (!attn_ar_mhc_fused) {
+                    if (!attn_ar_mhc_fused and !shard_mhc_ffn) {
                         try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                             .res_va = sub_res_va,
                             .delta_va = sub_delta_va,
@@ -5573,35 +5708,37 @@ pub const Runner = struct {
                         .res_is_f32 = res_f32,
                         .pad0 = 0,
                     };
-                    const ffn_p1_pre_mix = (!ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                    if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
-                        try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
-                        try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_mhc_args);
-                    } else if (use_ffn_p1_r25) {
-                        try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
-                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
-                    } else if (ffn_p1_pre_mix) {
-                        try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
-                            .res_va = sub_res_va,
-                            .fn_va = lay.hc_ffn.fn_va,
-                            .base_va = lay.hc_ffn.base_va,
-                            .scale_va = lay.hc_ffn.scale_va,
-                            .part_va = rk.mhc_part_va,
-                            .out_gates_va = sub_prev_gates_va,
-                            .prev_gates_va = sub_gates_va,
-                            .out_va = rk.layer_in_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .n_chunks = 64,
-                            .sinkhorn_iters = mc.hc_sinkhorn_iters,
-                            .hc_eps = mc.hc_eps,
-                            .rms_eps = eps,
-                            .has_prev = 1,
-                            .io_flags = if (res_f32 != 0) 3 else 0,
-                        });
-                        try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
-                    } else {
-                        try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
+                    const ffn_p1_pre_mix = (!shard_mhc_ffn and !ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                    if (!shard_mhc_ffn) {
+                        if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
+                            try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                            try self.sub(rk, mtl.?.mhc_gates_pf_sq_p2.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_mhc_args);
+                        } else if (use_ffn_p1_r25) {
+                            try self.sub(rk, mtl.?.mhc_gates_p1_r25.?, .{ sm, 25, 8 }, .{ 128, 1, 1 }, ffn_mhc_args);
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                        } else if (ffn_p1_pre_mix) {
+                            try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ sm, 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+                                .res_va = sub_res_va,
+                                .fn_va = lay.hc_ffn.fn_va,
+                                .base_va = lay.hc_ffn.base_va,
+                                .scale_va = lay.hc_ffn.scale_va,
+                                .part_va = rk.mhc_part_va,
+                                .out_gates_va = sub_prev_gates_va,
+                                .prev_gates_va = sub_gates_va,
+                                .out_va = rk.layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .n_chunks = 64,
+                                .sinkhorn_iters = mc.hc_sinkhorn_iters,
+                                .hc_eps = mc.hc_eps,
+                                .rms_eps = eps,
+                                .has_prev = 1,
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                            try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                        } else {
+                            try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
+                        }
                     }
                     if (ffn_fuse_router_i8) {
                         try self.sub(rk, rk.k.ds41_rmsnorm_fwht_router_i8.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtRouterArgs{
@@ -8348,4 +8485,69 @@ test "selectMhcGatesP1Chunks scales chunks dynamically from live_cus and caps at
     try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 64, 5120));
     try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(96, 2048, 5120));
     try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 16, 16));
+}
+
+test "deepseek41 TP=W mhc_gates sharding handles uneven tails, empty ranks, gating, and allGather sizing" {
+    // 1. Even split: m=2048, W=8 -> 256 tokens/rank (20 MiB res_va/rank < 128 MiB L3), 24 KiB allGather/rank.
+    try std.testing.expectEqual(@as(usize, 2048), computeSelAllocRows(2048, 8));
+    try std.testing.expectEqual(@as(usize, 256 * mhc_gates_cols * 4), computeIdxSelShardRows(2048, 8) * mhc_gates_cols * 4);
+    const even_u32: usize = @as(usize, computeIdxTokenShard(2048, 8, 0).m_chunk) * mhc_gates_cols;
+    try std.testing.expectEqual(@as(usize, 6144), even_u32);
+    try std.testing.expectEqual(@as(usize, 24 * 1024), even_u32 * 4);
+    try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(even_u32, 20 * 1024 * 1024));
+
+    // 2. Uneven split: m=2001, W=8 -> m_chunk=251, padded out_gates=2008*24, rank 7 has 244 active rows.
+    const odd_alloc_bytes = computeSelAllocRows(2001, 8) * mhc_gates_cols * 4;
+    const odd_shard_bytes = computeIdxSelShardRows(2001, 8) * mhc_gates_cols * 4;
+    try std.testing.expectEqual(@as(usize, 2008 * 24 * 4), odd_alloc_bytes);
+    try std.testing.expectEqual(@as(usize, 251 * 24 * 4), odd_shard_bytes);
+    try std.testing.expectEqual(odd_alloc_bytes, odd_shard_bytes * 8);
+    var covered: u32 = 0;
+    for (0..8) |r| {
+        const s = computeIdxTokenShard(2001, 8, r);
+        try std.testing.expectEqual(@as(u32, 251), s.m_chunk);
+        try std.testing.expectEqual(covered, s.m_start);
+        try std.testing.expectEqual(@as(u32, if (r < 7) 251 else 244), s.m_loc);
+        // Every gathered slot [r * m_chunk .. (r + 1) * m_chunk) fits inside padded out_gates_va.
+        try std.testing.expect((r + 1) * @as(usize, s.m_chunk) * mhc_gates_cols * 4 <= odd_alloc_bytes);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 2001), covered);
+
+    // 3. Smaller uneven m=65, W=16 -> m_chunk=5, ranks 13..15 empty (m_loc=0), padded alloc covers 80 rows.
+    const small_alloc_bytes = computeSelAllocRows(65, 16) * mhc_gates_cols * 4;
+    try std.testing.expectEqual(@as(usize, 80 * 24 * 4), small_alloc_bytes);
+    try std.testing.expectEqual(@as(usize, 5 * 24 * 4), computeIdxSelShardRows(65, 16) * mhc_gates_cols * 4);
+    covered = 0;
+    for (0..16) |r| {
+        const s = computeIdxTokenShard(65, 16, r);
+        try std.testing.expectEqual(@as(u32, 5), s.m_chunk);
+        try std.testing.expectEqual(@as(u32, if (r < 13) 5 else 0), s.m_loc);
+        try std.testing.expect((r + 1) * @as(usize, s.m_chunk) * mhc_gates_cols * 4 <= small_alloc_bytes);
+        covered += s.m_loc;
+    }
+    try std.testing.expectEqual(@as(u32, 65), covered);
+
+    // 4. All runtime m <= max_m fit cleanly inside max_m's padded allocation and shard buffer.
+    const max_alloc_rows = computeSelAllocRows(2048, 8);
+    const max_shard_rows = computeIdxSelShardRows(2048, 8);
+    for ([_]u32{ 64, 65, 127, 255, 257, 1023, 2001, 2048 }) |mt| {
+        const s0 = computeIdxTokenShard(mt, 8, 0);
+        try std.testing.expect(@as(usize, s0.m_chunk) <= max_shard_rows);
+        try std.testing.expect(@as(usize, s0.m_chunk) * 8 <= max_alloc_rows);
+    }
+
+    // 5. Gating policy: non-metal, TP>1, tp_group present, no graph capture, m>=64, shard buf present.
+    try std.testing.expect(shouldShardMhcGates(false, 8, true, false, 2048, true));
+    try std.testing.expect(shouldShardMhcGates(false, 8, true, false, 64, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, true, false, 63, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, true, true, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, false, false, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 1, true, false, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(true, 8, true, false, 2048, true));
+    try std.testing.expect(!shouldShardMhcGates(false, 8, true, false, 2048, false));
+
+    // 6. AllGather chunking handles tight max_bytes budgets cleanly.
+    try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * mhc_gates_cols, 16 * 1024));
+    try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(251 * mhc_gates_cols, 32 * 1024));
 }
