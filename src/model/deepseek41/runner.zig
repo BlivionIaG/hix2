@@ -1242,6 +1242,7 @@ pub const Runner = struct {
     next_verify_graph_slot: usize = 0,
     mega_sessions: [8]MegaKvSessionSet = @splat(.{}),
     next_mega_slot: usize = 0,
+    total_megakernel_steps: u64 = 0,
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -7783,8 +7784,9 @@ pub const Runner = struct {
     ) !megakernel.StepResult {
         const mc = &self.ranks[0].w.mc;
         const nl: u32 = mc.num_hidden_layers;
-        const e0: u32 = if (mc.engram_layer_ids_len >= 1) mc.engram_layer_ids[0] else nl;
-        const e1: u32 = if (mc.engram_layer_ids_len >= 2) mc.engram_layer_ids[1] else nl;
+        const eng_ids = megakernel.resolveEngramLayerIds(mc);
+        const e0: u32 = @min(eng_ids.e0, nl);
+        const e1: u32 = @min(eng_ids.e1, nl);
         var segs = megakernel.planEngramSegments(nl, e0, e1, false, false);
         // External host Engram layers clear LAY_HAS_ENGRAM, so drop WAIT_ENGRAM.
         for (&segs) |*seg| seg.flags &= ~megakernel.SLICE_FLAG_WAIT_ENGRAM;
@@ -7898,6 +7900,7 @@ pub const Runner = struct {
         const toks = [_]u32{tok};
         if (ms.ext_engram_m1) {
             const res = try self.executeMegaExtEngramSlices(&ms.m1, &toks, start_pos, pkt_flags, engram_buf_idx);
+            self.total_megakernel_steps += 1;
             return res.preds[0];
         }
         var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -7910,6 +7913,7 @@ pub const Runner = struct {
             if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
             if (ri == 0) res0 = res;
         }
+        self.total_megakernel_steps += 1;
         return res0.preds[0];
     }
 
@@ -7987,6 +7991,7 @@ pub const Runner = struct {
             if (ms.ext_engram_m6) {
                 const res = try self.executeMegaExtEngramSlices(&ms.m6, tokens, start_pos, pkt_flags, engram_buf_idx);
                 @memcpy(out_argmax, res.preds[0..tokens.len]);
+                self.total_megakernel_steps += 1;
                 return true;
             }
             for (self.ranks, 0..) |*rk, ri| {
@@ -7997,6 +8002,7 @@ pub const Runner = struct {
                 if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
                 if (ri == 0) @memcpy(out_argmax, res.preds[0..tokens.len]);
             }
+            self.total_megakernel_steps += 1;
             return true;
         }
 
@@ -8050,6 +8056,7 @@ pub const Runner = struct {
         if (ms.ext_engram_m8) {
             const res = try self.executeMegaExtEngramSlices(&ms.m8, tokens, start_pos, pkt_flags, engram_buf_idx);
             @memcpy(out_argmax, res.preds[0..tokens.len]);
+            self.total_megakernel_steps += 1;
             return true;
         }
         for (self.ranks, 0..) |*rk, ri| {
@@ -8060,6 +8067,7 @@ pub const Runner = struct {
             if (res.status != megakernel.STATUS_OK) return error.MegakernelAborted;
             if (ri == 0) @memcpy(out_argmax, res.preds[0..tokens.len]);
         }
+        self.total_megakernel_steps += 1;
         return true;
     }
 

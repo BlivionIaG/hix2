@@ -583,10 +583,13 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 }
                 if ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u) {
                     const uint32_t sh_inter = st->shared_inter_local; // exact TP=2 1152 = 9 * 128
+                    const uint32_t sh_col_off = (lay->shared_w2_desc_va != 0ull)
+                        ? reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay->shared_w2_desc_va)->col_off
+                        : st->shared_w2_col_off;
                     for (uint32_t m = cta; m < m_tokens; m += mega_ctas) {
                         phase_fwht_quant_f16_row(
                             st->up_buf_va, st->x_i8_alt_va, st->x_sc_alt_va, sh_inter, m, m,
-                            st->shared_w2_col_off, st->hi2_rot_in, st->hi2_col_seed, tid, wave, lane, smem.red);
+                            sh_col_off, st->hi2_rot_in, st->hi2_col_seed, tid, wave, lane, smem.red);
                     }
                 }
                 if constexpr (IsTp) {
