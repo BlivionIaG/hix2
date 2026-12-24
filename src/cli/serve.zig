@@ -5269,11 +5269,29 @@ test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {
 
 test "computeQwen4StreamSizingEx shares MTP stage buffer and shrinks ring when speculator is off" {
     var mc = model_config.defaultsForArch(.qwen4_moe);
+    mc.quant_format = .hi2_v5_0;
+    mc.hidden_size = 2048;
+    mc.vocab_size = 248_320;
+    mc.padded_vocab_size = 248_320;
     mc.num_hidden_layers = 40;
-    mc.full_attention_interval = 4; // 10 main QSA layers
+    mc.full_attention_interval = 4; // 10 main QSA layers (3, 7, ..., 39)
+    mc.full_attn_layer_mask = 0;
+    for (0..mc.num_hidden_layers) |l| {
+        if (((l + 1) % mc.full_attention_interval) == 0) {
+            mc.full_attn_layer_mask |= @as(u64, 1) << @intCast(l);
+        }
+    }
     mc.num_attention_heads = 16;
     mc.num_key_value_heads = 2; // h_kv_local=1 at TP=2
     mc.head_dim = 256;
+    mc.linear_num_key_heads = 16;
+    mc.linear_num_value_heads = 32;
+    mc.linear_key_head_dim = 128;
+    mc.linear_value_head_dim = 128;
+    mc.n_routed_experts = 256;
+    mc.num_experts_per_tok = 8;
+    mc.intermediate_size = 512;
+    mc.shared_expert_intermediate_size = 512;
     mc.indexer_budget = 2048;
     mc.indexer_compress_ratio = 4;
     mc.mtp_num_hidden_layers = 1;

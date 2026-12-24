@@ -128,6 +128,7 @@ pub fn computeEffectiveRingSlotsEx(
 }
 
 pub fn readLinuxMemAvailableBytes() ?u64 {
+    if (comptime @import("builtin").os.tag != .linux) return null;
     var fd_buf: [64]u8 = undefined;
     _ = &fd_buf;
     const path: [*:0]const u8 = "/proc/meminfo";
