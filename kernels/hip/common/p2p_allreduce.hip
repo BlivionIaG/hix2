@@ -3713,6 +3713,235 @@ void hix2_p2p_hier_4x2_allreduce_mhc_combine_f16(Hix2P2pAllReduceMhcArgs args) {
         args.res_va, args.gates_va, args.hidden, args.res_is_f32);
 }
 
+// 2-Level 4+4 PLX Hierarchical AllGather with symmetric group-32 INT8 (FP16 scale, `34B/32`).
+// Cuts wire payload 1.88x vs FP16 (`2048x3200`: 12.5 MiB -> 6.64 MiB/rank; cross-switch 100 ->
+// 53.1 MiB, intra-PLX pull 75 -> 39.8 MiB) while reusing hier_i8_encode/decode_subgrp4_ex and
+// emitting identical decoded bytes on the owning rank for rank_diff_bytes == 0 determinism.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_hier_4x2_allgather_rows_i8_f16(Hix2P2pAllReduceArgs args) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
+    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    const uint32_t n = args.n_elems;
+    const uint32_t n_blocks = args.n_blocks;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t lane = tid & 31u;
+    const uint32_t sub_l = lane & 3u;
+    const uint32_t gid = bid * kP2pThreads + tid;
+    const uint32_t gstride = n_blocks * kP2pThreads;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint64_t max_elems = ps->max_bytes / sizeof(uint16_t);
+    const uint32_t row_elems = (args.dtype != 0u) ? args.dtype : n;
+    const uint32_t out_rank_stride = (args.pad != 0u) ? args.pad : row_elems;
+    const bool flat_1d = (row_elems >= n);
+
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const uint32_t n_grp = n >> 5;
+    const uint64_t sc_off = static_cast<uint64_t>(n_grp) * kHierI8Group;
+    const uint64_t wire_bytes = sc_off + static_cast<uint64_t>(n_grp) * 2ull;
+    const bool aligned_io = (((args.in_va | args.out_va) & 15ull) == 0ull) &&
+        ((n & 31u) == 0u) &&
+        ((row_elems & 31u) == 0u) &&
+        ((out_rank_stride & 31u) == 0u) &&
+        ((ps->max_bytes & 15ull) == 0ull) &&
+        n >= kHierI8Group;
+    const bool fits_slot = (wire_bytes <= ps->max_bytes);
+
+    if (host_mb || world != 8u || ps->pace != 0u || !aligned_io || !fits_slot || args.in_va == args.out_va) {
+        uint32_t fb_p = 0u;
+        if (p2p_exchange_barrier<uint16_t>(ps, DirectLoad<uint16_t>{in_p}, n, n_blocks, fb_p)) {
+            for (uint32_t i = gid; i < n; i += gstride) {
+                const uint32_t t = flat_1d ? 0u : (i / row_elems);
+                const uint32_t c = flat_1d ? i : (i - t * row_elems);
+                out_p[(static_cast<uint64_t>(t) * world + rank) * out_rank_stride + c] = in_p[i];
+            }
+            return;
+        }
+        G_CPTR(uint16_t) mine = reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
+                                (static_cast<uint64_t>(fb_p) * world) * max_elems;
+        for (uint32_t i = gid; i < n; i += gstride) {
+            const uint32_t t = flat_1d ? 0u : (i / row_elems);
+            const uint32_t c = flat_1d ? i : (i - t * row_elems);
+            const uint64_t row_base = static_cast<uint64_t>(t) * world * out_rank_stride + c;
+            for (uint32_t j = 0u; j < world; ++j) {
+                const uint16_t val = (j == rank)
+                    ? in_p[i]
+                    : (host_mb
+                        ? reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[j])[(static_cast<uint64_t>(fb_p) * world + j) * max_elems + i]
+                        : mine[static_cast<uint64_t>(j) * max_elems + i]);
+                out_p[row_base + static_cast<uint64_t>(j) * out_rank_stride] = val;
+            }
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_abort;
+    G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
+    G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+    if (tid == 0u) {
+        s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const uint32_t seq = s_seq;
+    const uint32_t p = seq & 1u;
+    const uint32_t n_vec = n_grp * 4u;
+    const uint32_t row_v4 = row_elems >> 3;
+    const uint32_t stride_v4 = out_rank_stride >> 3;
+    G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p);
+    G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(out_p);
+
+    if (s_abort != 0u) {
+        if (bid == 0u && tid == 0u) {
+            __atomic_store_n(seq_p, seq, __ATOMIC_RELEASE);
+            hix2_p2p_announce_fast<false>(ps, rank, 8u, seq);
+        }
+        for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+            const uint32_t t_row = flat_1d ? 0u : (vi / row_v4);
+            const uint32_t c4 = flat_1d ? vi : (vi - t_row * row_v4);
+            out4[(static_cast<uint64_t>(t_row) * 8ull + rank) * stride_v4 + c4] = in4[vi];
+        }
+        return;
+    }
+
+    const uint32_t v_align = 32u; // multiple of 4 so subgroup-4 shfl_xor stays uniform
+    const uint32_t vpb = (((n_vec + n_blocks - 1u) / n_blocks) + (v_align - 1u)) & ~(v_align - 1u);
+    const uint32_t vA = (bid * vpb < n_vec) ? (bid * vpb) : n_vec;
+    const uint32_t vB = (vA + vpb < n_vec) ? (vA + vpb) : n_vec;
+    const uint64_t max_bytes = ps->max_bytes;
+    const uint64_t p_base_b = (static_cast<uint64_t>(p) * 8ull) * max_bytes;
+    const uint64_t self_slot_b = p_base_b + static_cast<uint64_t>(rank) * max_bytes;
+    const uint32_t opp_rank = rank ^ 4u;
+
+    const bool pow2_row = (row_v4 & (row_v4 - 1u)) == 0u;
+    const uint32_t row_shift = pow2_row ? static_cast<uint32_t>(__builtin_ctz(row_v4)) : 0u;
+    const uint32_t row_mask = row_v4 - 1u;
+    const uint32_t dt = flat_1d ? 0u : (pow2_row ? (kP2pThreads >> row_shift) : (kP2pThreads / row_v4));
+    const uint32_t dc = flat_1d ? kP2pThreads : (pow2_row ? (kP2pThreads & row_mask) : (kP2pThreads - dt * row_v4));
+
+    // Phase 1: Encode int8_g32 f16s, stage locally + 1:1 cross-island posted push to (rank ^ 4),
+    //          and emit decoded values locally for exact rank_diff_bytes == 0 determinism.
+    if (vA < vB) {
+        G_PTR(uint8_t) d_self = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank]) + self_slot_b;
+        G_PTR(uint8_t) d_opp = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[opp_rank]) + self_slot_b;
+        uint32_t vi = vA + tid;
+        if (vi < vB) {
+            uint32_t t_row = flat_1d ? 0u : (pow2_row ? (vi >> row_shift) : (vi / row_v4));
+            uint32_t c4 = flat_1d ? vi : (pow2_row ? (vi & row_mask) : (vi - t_row * row_v4));
+            for (; vi < vB; vi += kP2pThreads) {
+                const uint32_t g = vi >> 2;
+                const uint4 x0 = in4[vi];
+                float a[8];
+                hix2_unpack_h2_word(x0.x, a[0], a[1]);
+                hix2_unpack_h2_word(x0.y, a[2], a[3]);
+                hix2_unpack_h2_word(x0.z, a[4], a[5]);
+                hix2_unpack_h2_word(x0.w, a[6], a[7]);
+                uint32_t qlo = 0u, qhi = 0u;
+                float sc_f = 0.0f;
+                uint16_t sc_h = 0u;
+                hier_i8_encode_subgrp4_ex(a, true, qlo, qhi, sc_f, sc_h);
+                const uint64_t q64 = static_cast<uint64_t>(qlo) | (static_cast<uint64_t>(qhi) << 32);
+                __builtin_nontemporal_store(q64, reinterpret_cast<G_PTR(uint64_t)>(d_self) + vi);
+                __builtin_nontemporal_store(q64, reinterpret_cast<G_PTR(uint64_t)>(d_opp) + vi);
+                if (sub_l == 0u) {
+                    __builtin_nontemporal_store(sc_h, reinterpret_cast<G_PTR(uint16_t)>(d_self + sc_off) + g);
+                    __builtin_nontemporal_store(sc_h, reinterpret_cast<G_PTR(uint16_t)>(d_opp + sc_off) + g);
+                }
+                float dec[8];
+                if (sc_f < 0.0f) {
+                    dec[0] = hier_decode_nf_i8(static_cast<int8_t>(qlo & 0xFFu));
+                    dec[1] = hier_decode_nf_i8(static_cast<int8_t>((qlo >> 8) & 0xFFu));
+                    dec[2] = hier_decode_nf_i8(static_cast<int8_t>((qlo >> 16) & 0xFFu));
+                    dec[3] = hier_decode_nf_i8(static_cast<int8_t>((qlo >> 24) & 0xFFu));
+                    dec[4] = hier_decode_nf_i8(static_cast<int8_t>(qhi & 0xFFu));
+                    dec[5] = hier_decode_nf_i8(static_cast<int8_t>((qhi >> 8) & 0xFFu));
+                    dec[6] = hier_decode_nf_i8(static_cast<int8_t>((qhi >> 16) & 0xFFu));
+                    dec[7] = hier_decode_nf_i8(static_cast<int8_t>((qhi >> 24) & 0xFFu));
+                } else {
+                    dec[0] = static_cast<float>(static_cast<int8_t>(qlo & 0xFFu)) * sc_f;
+                    dec[1] = static_cast<float>(static_cast<int8_t>((qlo >> 8) & 0xFFu)) * sc_f;
+                    dec[2] = static_cast<float>(static_cast<int8_t>((qlo >> 16) & 0xFFu)) * sc_f;
+                    dec[3] = static_cast<float>(static_cast<int8_t>((qlo >> 24) & 0xFFu)) * sc_f;
+                    dec[4] = static_cast<float>(static_cast<int8_t>(qhi & 0xFFu)) * sc_f;
+                    dec[5] = static_cast<float>(static_cast<int8_t>((qhi >> 8) & 0xFFu)) * sc_f;
+                    dec[6] = static_cast<float>(static_cast<int8_t>((qhi >> 16) & 0xFFu)) * sc_f;
+                    dec[7] = static_cast<float>(static_cast<int8_t>((qhi >> 24) & 0xFFu)) * sc_f;
+                }
+                const uint64_t out_idx = flat_1d
+                    ? (static_cast<uint64_t>(rank) * stride_v4 + vi)
+                    : ((static_cast<uint64_t>(t_row) * 8ull + rank) * stride_v4 + c4);
+                out4[out_idx] = make_uint4(
+                    hix2_pack_h2_bits(dec[0], dec[1]),
+                    hix2_pack_h2_bits(dec[2], dec[3]),
+                    hix2_pack_h2_bits(dec[4], dec[5]),
+                    hix2_pack_h2_bits(dec[6], dec[7]));
+                if (!flat_1d) {
+                    t_row += dt;
+                    c4 += dc;
+                    if (c4 >= row_v4) { c4 -= row_v4; ++t_row; }
+                }
+            }
+        }
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+
+    if (p2p_barrier_sync(ps, seq, p, n_blocks, false)) {
+        return;
+    }
+
+    // Phase 2: Decode partner (rank ^ 4) from local HBM, then pull & decode [stage_self, stage_peer]
+    //          from the 3 intra-switch PLX peers (zero CPU-root traffic).
+    if (vA < vB) {
+        const uint32_t local_base = rank & ~3u;
+        const uint32_t local_rank = rank & 3u;
+        const uint32_t lp0 = local_base + ((local_rank + 1u) & 3u);
+        const uint32_t lp1 = local_base + ((local_rank + 2u) & 3u);
+        const uint32_t lp2 = local_base + ((local_rank + 3u) & 3u);
+        G_CPTR(uint8_t) s_self_base = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) + p_base_b;
+        G_CPTR(uint8_t) s_lp0_base = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[lp0]) + p_base_b;
+        G_CPTR(uint8_t) s_lp1_base = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[lp1]) + p_base_b;
+        G_CPTR(uint8_t) s_lp2_base = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[lp2]) + p_base_b;
+
+        auto decode_store = [&](G_CPTR(uint8_t) base_p, uint32_t slot_r, uint32_t g, uint64_t row_base, uint32_t dst_col) __attribute__((always_inline)) {
+            G_CPTR(uint8_t) src_b = base_p + static_cast<uint64_t>(slot_r) * max_bytes;
+            float dec[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+            hier_i8_decode_subgrp4_ex(reinterpret_cast<G_CPTR(uint2)>(src_b), src_b + sc_off, true, g, sub_l, dec);
+            out4[row_base + static_cast<uint64_t>(dst_col) * stride_v4] = make_uint4(
+                hix2_pack_h2_bits(dec[0], dec[1]),
+                hix2_pack_h2_bits(dec[2], dec[3]),
+                hix2_pack_h2_bits(dec[4], dec[5]),
+                hix2_pack_h2_bits(dec[6], dec[7]));
+        };
+
+        uint32_t vi = vA + tid;
+        if (vi < vB) {
+            uint32_t t_row = flat_1d ? 0u : (pow2_row ? (vi >> row_shift) : (vi / row_v4));
+            uint32_t c4 = flat_1d ? vi : (pow2_row ? (vi & row_mask) : (vi - t_row * row_v4));
+            for (; vi < vB; vi += kP2pThreads) {
+                const uint32_t g = vi >> 2;
+                const uint64_t row_base = flat_1d ? vi : (static_cast<uint64_t>(t_row) * 8ull * stride_v4 + c4);
+                decode_store(s_self_base, opp_rank, g, row_base, opp_rank);
+                decode_store(s_lp0_base, lp0, g, row_base, lp0);
+                decode_store(s_lp0_base, lp0 ^ 4u, g, row_base, lp0 ^ 4u);
+                decode_store(s_lp1_base, lp1, g, row_base, lp1);
+                decode_store(s_lp1_base, lp1 ^ 4u, g, row_base, lp1 ^ 4u);
+                decode_store(s_lp2_base, lp2, g, row_base, lp2);
+                decode_store(s_lp2_base, lp2 ^ 4u, g, row_base, lp2 ^ 4u);
+                if (!flat_1d) {
+                    t_row += dt;
+                    c4 += dc;
+                    if (c4 >= row_v4) { c4 -= row_v4; ++t_row; }
+                }
+            }
+        }
+    }
+}
+
 // 2-Level 4+4 PLX Hierarchical AllGather (FP16, world == 8, island group_size == 4).
 // Phase 1: Each rank loads in_va once, writes its own output column, stages stage_self locally
 //          at slot (p, rank), and pushes ONE copy across the CPU root to its opposite-island
