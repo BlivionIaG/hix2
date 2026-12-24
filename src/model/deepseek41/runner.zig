@@ -796,6 +796,7 @@ pub const Ds41Kernels = struct {
     v6_gemv_a8_cid6_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_cid6_soa_m8: ?hal.KernelDesc = null,
     v6_gemv_a8_cid6_soa_grouped: ?hal.KernelDesc = null,
+    v6_gemv_a8_soa_fast_grouped: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_plain8_soa_m8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm16: ?hal.KernelDesc = null,
@@ -1001,6 +1002,7 @@ pub const Ds41Kernels = struct {
                 out.v6_gemv_a8_cid6_soa_m4 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m4") catch null;
                 out.v6_gemv_a8_cid6_soa_m8 = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_m8") catch null;
                 out.v6_gemv_a8_cid6_soa_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid6_soa_grouped") catch null;
+                out.v6_gemv_a8_soa_fast_grouped = device.getKernel(v6_mod, "hix2_v6_gemv_a8_soa_fast_grouped") catch null;
                 out.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
                 out.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
                 out.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
@@ -3930,10 +3932,20 @@ pub const Runner = struct {
                         .pad = 2,
                     };
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
+                    const k_fast_grp_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
+                        (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
+                    const w13_mask = eb.w1_cid_mask | eb.w3_cid_mask;
                     const use_cid6_grp = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.desc0_w1.uniform_cid == 6 and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const grp_k = if (use_cid6_grp) rk.k.v6_gemv_a8_cid6_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx: u32 = if (use_cid6_grp) 128 else 256;
+                        w13_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
+                    const use_fast_grp = !use_cid6_grp and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        w13_mask != 0 and (w13_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
+                    const grp_k = if (use_cid6_grp)
+                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
+                    else if (use_fast_grp)
+                        rk.k.v6_gemv_a8_soa_fast_grouped.?
+                    else
+                        rk.k.v6_gemv_a8_grouped.?;
+                    const grp_bx: u32 = if (use_cid6_grp or use_fast_grp) 128 else 256;
                     const slc1: u32 = hi2_cache_hint.hi2V6CacheHintBitsWithMode(
                         rk.arch_spec_v,
                         m_tokens,
@@ -4056,9 +4068,16 @@ pub const Runner = struct {
                     }
 
                     const use_cid6_grp2 = eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
-                        eb.desc0_w2.uniform_cid == 6 and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
-                    const grp_k2 = if (use_cid6_grp2) rk.k.v6_gemv_a8_cid6_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
-                    const grp_bx2: u32 = if (use_cid6_grp2) 128 else 256;
+                        eb.w2_cid_mask == (@as(u64, 1) << 6) and rk.k.v6_gemv_a8_cid6_soa_grouped != null;
+                    const use_fast_grp2 = !use_cid6_grp2 and eb.all_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        eb.w2_cid_mask != 0 and (eb.w2_cid_mask & ~k_fast_grp_mask) == 0 and rk.k.v6_gemv_a8_soa_fast_grouped != null;
+                    const grp_k2 = if (use_cid6_grp2)
+                        rk.k.v6_gemv_a8_cid6_soa_grouped.?
+                    else if (use_fast_grp2)
+                        rk.k.v6_gemv_a8_soa_fast_grouped.?
+                    else
+                        rk.k.v6_gemv_a8_grouped.?;
+                    const grp_bx2: u32 = if (use_cid6_grp2 or use_fast_grp2) 128 else 256;
                     const g2 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,

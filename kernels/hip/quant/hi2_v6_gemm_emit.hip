@@ -234,6 +234,11 @@ void hix2_v6_gemv_a8_cid6_soa_grouped(Hix2V5GemvA8GroupedArgs args) {
     v6_gemv_a8_cid_soa_grouped_impl<6>(args);
 }
 
+extern "C" __global__ __launch_bounds__(128, 8)
+void hix2_v6_gemv_a8_soa_fast_grouped(Hix2V5GemvA8GroupedArgs args) {
+    v6_gemv_a8_soa_fast_grouped_impl(args);
+}
+
 extern "C" __global__ __launch_bounds__(128, 12)
 void hix2_v6_gemv_a8_plain8_soa_m4(Hix2V5GemvA8Args args) {
     v6_gemv_a8_plain8_soa_dense_impl<4>(args);
