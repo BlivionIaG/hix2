@@ -4047,7 +4047,6 @@ pub const Runner = struct {
                 const rkv = &kv.ranks[ri];
                 const plan = rk.w.tp_plan;
                 const n_heads_loc = plan.n_heads_local;
-                const o_groups_loc = plan.o_groups_local;
                 const cur_gates_va = cur_gates_vas[ri];
                 const cur_prev_gates_va = cur_prev_gates_vas[ri];
                 if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
