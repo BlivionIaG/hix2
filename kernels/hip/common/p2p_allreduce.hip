@@ -2167,8 +2167,8 @@ __device__ __forceinline__ void hier_i8_encode_subgrp4(
     float local_max = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) local_max = fmaxf(local_max, fabsf(a[i]));
-    float amax = fmaxf(local_max, __shfl_xor(local_max, 1, HIX2_WAVE_SIZE));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, HIX2_WAVE_SIZE));
+    float amax = fmaxf(local_max, hix2_shfl_xor_f32<1>(local_max));
+    amax = fmaxf(amax, hix2_shfl_xor_f32<2>(amax));
     float sc = 0.0f;
     float inv = 0.0f;
     if (amax > 0.0f && isfinite(amax)) {
@@ -2233,10 +2233,10 @@ __device__ __forceinline__ void hier_i8_encode_subgrp4_ex(
         else local_max = fmaxf(local_max, fabsf(a[i]));
     }
     uint32_t any_nf = local_nf ? 1u : 0u;
-    any_nf |= __shfl_xor(any_nf, 1, HIX2_WAVE_SIZE);
-    any_nf |= __shfl_xor(any_nf, 2, HIX2_WAVE_SIZE);
-    float amax = fmaxf(local_max, __shfl_xor(local_max, 1, HIX2_WAVE_SIZE));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, HIX2_WAVE_SIZE));
+    any_nf |= hix2_shfl_xor_u32<1>(any_nf);
+    any_nf |= hix2_shfl_xor_u32<2>(any_nf);
+    float amax = fmaxf(local_max, hix2_shfl_xor_f32<1>(local_max));
+    amax = fmaxf(amax, hix2_shfl_xor_f32<2>(amax));
     if (any_nf != 0u) {
         out_sc_f32 = -1.0f;
         out_sc_f16 = 0xBC00u; // -1.0 in fp16
@@ -2320,10 +2320,10 @@ __device__ __forceinline__ void hier_i4_encode_subgrp4_f16s(
         else local_max = fmaxf(local_max, fabsf(a[i]));
     }
     uint32_t any_nf = local_nf ? 1u : 0u;
-    any_nf |= __shfl_xor(any_nf, 1, HIX2_WAVE_SIZE);
-    any_nf |= __shfl_xor(any_nf, 2, HIX2_WAVE_SIZE);
-    float amax = fmaxf(local_max, __shfl_xor(local_max, 1, HIX2_WAVE_SIZE));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, HIX2_WAVE_SIZE));
+    any_nf |= hix2_shfl_xor_u32<1>(any_nf);
+    any_nf |= hix2_shfl_xor_u32<2>(any_nf);
+    float amax = fmaxf(local_max, hix2_shfl_xor_f32<1>(local_max));
+    amax = fmaxf(amax, hix2_shfl_xor_f32<2>(amax));
     if (any_nf != 0u) {
         out_sc_f16 = 0xBC00u;
         uint32_t pk = 0u;

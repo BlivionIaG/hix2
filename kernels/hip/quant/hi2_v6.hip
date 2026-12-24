@@ -5685,7 +5685,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_cid(
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (static_cast<uint32_t>(m) < m_cnt_u) {
-            fsum[m] += __shfl_xor(fsum[m], 1u, 32);
+            fsum[m] = hix2_dpp_add_step<1>(fsum[m]);
         }
     }
     if ((lane & 1u) == 0u) {
@@ -6149,7 +6149,7 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
     for (int m = 0; m < 6; ++m) {
         fsum[m] = (static_cast<uint32_t>(m) < m_cnt_u) ? static_cast<float>(idot[m]) : 0.0f;
         if (static_cast<uint32_t>(m) < m_cnt_u) {
-            fsum[m] += __shfl_xor(fsum[m], 1u, 32);
+            fsum[m] = hix2_dpp_add_step<1>(fsum[m]);
         }
     }
     if ((lane & 1u) == 0u) {
