@@ -509,6 +509,16 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        (if (prefetch) @as(u32, 1) << 31 else 0);
         \\}
         \\
+        \\/// Pack `Hix2V5GemmA8Args.out_f32` / `Hix2V5GemvA8GroupedArgs.out_f32` flag bits,
+        \\/// encoding an optional activation row stride (`x_stride`, multiple of 16, `0` => `K`)
+        \\/// in bits `8..23`.
+        \\pub fn v5GemmOutF32FlagsWithXStride(out_f32: bool, prefetch: bool, x_stride: u32) u32 {
+        \\    std.debug.assert((x_stride & 15) == 0);
+        \\    const k16: u32 = x_stride >> 4;
+        \\    std.debug.assert(k16 <= 0xFFFF);
+        \\    return v5GemmOutF32Flags(out_f32, prefetch) | (k16 << 8);
+        \\}
+        \\
         \\pub const RuntimeSchedulePlan = struct {
         \\    split_k: u32,
         \\    rast_m: u32,
@@ -799,6 +809,9 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(@as(u32, 0), v5GemmOutF32Flags(false, false));
         \\    try std.testing.expectEqual(@as(u32, 1), v5GemmOutF32Flags(true, false));
         \\    try std.testing.expectEqual(@as(u32, (@as(u32, 1) << 31) | 1), v5GemmOutF32Flags(true, true));
+        \\    try std.testing.expectEqual(@as(u32, 0), v5GemmOutF32FlagsWithXStride(false, false, 0));
+        \\    try std.testing.expectEqual(@as(u32, 40 << 8), v5GemmOutF32FlagsWithXStride(false, false, 640));
+        \\    try std.testing.expectEqual(@as(u32, (@as(u32, 1) << 31) | (40 << 8) | 1), v5GemmOutF32FlagsWithXStride(true, true, 640));
         \\}
         \\
     );

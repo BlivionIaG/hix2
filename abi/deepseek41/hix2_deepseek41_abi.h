@@ -709,6 +709,9 @@ struct Hix2Ds41ClampedSwigluFwhtCtaArgs {
     uint32_t seed;
     float limit;
     uint32_t pad0;
+    uint64_t w2_descs_va;  /* optional Hix2Hi2V6Desc[expert_mod] for variable-inter TPxEP */
+    uint32_t expert_mod;   /* descriptor table modulo when w2_descs_va != 0 */
+    uint32_t pad1;
 };
 
 struct Hix2Ds41RmsNormFwhtRouterArgs {
@@ -887,7 +890,7 @@ static_assert(sizeof(struct Hix2Ds41SparseMlaMqaRingArgs) == 136, "Hix2Ds41Spars
 static_assert(sizeof(struct Hix2Ds41IndexerTopkMultiArgs) == 88, "Hix2Ds41IndexerTopkMultiArgs size");
 static_assert(sizeof(struct Hix2Ds41IndexerScoreI8CrowsArgs) == 104, "Hix2Ds41IndexerScoreI8CrowsArgs size");
 static_assert(sizeof(struct Hix2Ds41SparseMlaMqaI8Args) == 128, "Hix2Ds41SparseMlaMqaI8Args size");
-static_assert(sizeof(struct Hix2Ds41ClampedSwigluFwhtCtaArgs) == 88, "Hix2Ds41ClampedSwigluFwhtCtaArgs size");
+static_assert(sizeof(struct Hix2Ds41ClampedSwigluFwhtCtaArgs) == 104, "Hix2Ds41ClampedSwigluFwhtCtaArgs size");
 static_assert(sizeof(struct Hix2Ds41RmsNormFwhtRouterArgs) == 104, "Hix2Ds41RmsNormFwhtRouterArgs size");
 #endif
 

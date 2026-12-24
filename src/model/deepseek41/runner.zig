@@ -2529,8 +2529,8 @@ pub const Runner = struct {
         const lay = &rk.w.layers[li];
         const plan = rk.w.tp_plan;
         const is_ep = plan.moe_is_ep;
-        const ep_w = plan.tp_world;
-        const ep_r = plan.tp_rank;
+        const ep_w = plan.moe_ep_world;
+        const ep_r = plan.moe_ep_rank;
 
         var raw_cnt: usize = 0;
         for (0..pairs) |pi| {
@@ -3588,7 +3588,40 @@ pub const Runner = struct {
                     };
                     try self.sub(rk, grp_k, .{ (inter_loc + 15) / 16, pairs, 1 }, .{ grp_bx, 1, 1 }, g3);
 
-                    if (rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null and inter_loc <= 512 and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                    if (eb.has_variable_inter and rk.k.ds41_clamped_swiglu_fwht_i8_cta != null and rk.k.qwen4_moe_sort_tiles_1cta != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
+                        const sa_s = abi.Hix2MoeSortTilesArgs{
+                            .router_ids_va = rids_va,
+                            .sorted_ids_va = rk.moe_sorted_ids_va,
+                            .cta_info_va = rk.moe_cta_info_va,
+                            .num_ctas_va = rk.moe_n_cta_va,
+                            .m_tokens = m_tokens,
+                            .top_k = tk,
+                            .expert_mod = n_exp_arg,
+                            .tile_bm = 32,
+                        };
+                        try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa_s);
+                        const max_ctas_s: u32 = @min(pairs, n_exp_arg) + (pairs + 31) / 32;
+                        try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_cta.?, .{ max_ctas_s, 8, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .sorted_ids_va = rk.moe_sorted_ids_va,
+                            .cta_info_va = rk.moe_cta_info_va,
+                            .num_ctas_va = rk.moe_n_cta_va,
+                            .n_rows = pairs,
+                            .inter_dim = inter_loc,
+                            .in_stride = inter_loc,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = eb.w2_col_off,
+                            .seed = rk.w.mc.hi2_col_seed,
+                            .limit = clamp_lim,
+                            .pad0 = 0,
+                            .w2_descs_va = eb.w2_descs_va,
+                            .expert_mod = n_exp_arg,
+                            .pad1 = 0,
+                        });
+                    } else if (rk.k.ds41_clamped_swiglu_fwht_i8_w32 != null and inter_loc <= 512 and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8_w32.?, .{ (pairs + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
                             .gate_va = rk.gate_buf_va,
                             .up_va = rk.up_buf_va,
@@ -3645,7 +3678,7 @@ pub const Runner = struct {
                         .num_uniq_va = rk.moe_num_uniq_va,
                         .out_va = rk.routed_out_va,
                         .out_stride = h,
-                        .out_f32 = 0,
+                        .out_f32 = arch_spec.v5GemmOutF32FlagsWithXStride(false, false, if (eb.has_variable_inter) inter_loc else 0),
                         .use_slc = arch_spec.v5GemvUseSlcFlags((slc2 & 1) != 0, false, util.env.isKirPrefetchEnabled()) |
                             (slc2 & hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL),
                         .x_is_pid = 1,
@@ -3727,6 +3760,9 @@ pub const Runner = struct {
                             .seed = rk.w.mc.hi2_col_seed,
                             .limit = clamp_lim,
                             .pad0 = 0,
+                            .w2_descs_va = if (eb.has_variable_inter) eb.w2_descs_va else 0,
+                            .expert_mod = n_exp_arg,
+                            .pad1 = 0,
                         });
                     } else if (rk.k.ds41_clamped_swiglu_fwht_i8 != null and (inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
@@ -3770,7 +3806,7 @@ pub const Runner = struct {
                         .x_src_div = 1,
                         .out_stride = h,
                         .expert_mod = n_exp_arg,
-                        .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
+                        .out_f32 = arch_spec.v5GemmOutF32FlagsWithXStride(false, util.env.isKirPrefetchEnabled(), if (eb.has_variable_inter) inter_loc else 0),
                         .split_k = 0,
                     };
                     const gx2: u32 = if (use_bn128) (h + 127) / 128 else max_ctas;
@@ -5956,6 +5992,9 @@ pub const Runner = struct {
                                 .seed = rk.w.mc.hi2_col_seed,
                                 .limit = mc.swiglu_limit,
                                 .pad0 = 0,
+                                .w2_descs_va = 0,
+                                .expert_mod = 0,
+                                .pad1 = 0,
                             });
                         } else {
                             try self.sub(rk, rk.k.ds41_clamped_swiglu_fwht_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
@@ -6481,6 +6520,14 @@ pub const Runner = struct {
                     };
                     var rids_va = rk.eids_va;
                     if (is_ep) {
+                        const ep_r: u32 = switch (lay.experts) {
+                            .hi2v6 => |eb| eb.ep_rank,
+                            .mxfp => |eb| eb.ep_rank,
+                        };
+                        const ep_w: u32 = switch (lay.experts) {
+                            .hi2v6 => |eb| eb.ep_world,
+                            .mxfp => |eb| eb.ep_world,
+                        };
                         try self.sub(rk, rk.k.ds41_ep_filter_routes.?, .{ (pairs + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EpFilterArgs{
                             .in_eids_va = rk.eids_va,
                             .in_weights_va = rk.eweights_va,
@@ -6488,8 +6535,8 @@ pub const Runner = struct {
                             .out_weights_va = rk.wave_eweights_va,
                             .pairs = pairs,
                             .n_experts = ne,
-                            .ep_rank = rk.w.tp_plan.tp_rank,
-                            .ep_world = rk.w.tp_plan.tp_world,
+                            .ep_rank = ep_r,
+                            .ep_world = ep_w,
                         });
                         rids_va = rk.wave_eids_va;
                     }
@@ -6803,8 +6850,8 @@ pub const Runner = struct {
         const gpu_info = self.device.gpuInfo(rk.dev_idx);
         const mega_ctas = megakernel.resolveMegaCtas(gpu_info);
         const mla_sk = selectMlaSplitK(rk.live_cus, tp_plan.n_heads_local, m_cap, mc.indexer_budget, rk.mla_max_split_k);
-        const ep_world: u32 = if (tp_plan.moe_is_ep) tp_plan.tp_world else 1;
-        const ep_rank: u32 = if (tp_plan.moe_is_ep) tp_plan.tp_rank else 0;
+        const ep_world: u32 = tp_plan.moe_ep_world;
+        const ep_rank: u32 = tp_plan.moe_ep_rank;
         var st = megakernel.buildStateBase(mc, kv.window_cap, mega_ctas, mla_sk, tp_plan.tp_world, tp_plan.tp_rank, ep_world, ep_rank, self.rcfg.allow_no_engram);
         st.n_heads_local = tp_plan.n_heads_local;
         st.o_groups_local = tp_plan.o_groups_local;

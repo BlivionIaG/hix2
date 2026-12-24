@@ -1059,9 +1059,12 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
         return make_uint4(ld_u32(0ull), ld_u32(1ull), ld_u32(2ull), ld_u32(3ull));
     };
 
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const int x_row_stride = (x_stride_k16 != 0u) ? static_cast<int>(x_stride_k16 << 4) : K;
+
     auto load_act_k16 = [&](int ka) __attribute__((always_inline)) -> uint4 {
         if (!a_valid || ka >= K) return make_uint4(0u, 0u, 0u, 0u);
-        G_CPTR(int8_t) ap = x_q + static_cast<uint64_t>(a_xrow_g) * K + ka;
+        G_CPTR(int8_t) ap = x_q + static_cast<uint64_t>(a_xrow_g) * x_row_stride + ka;
         if ((ka + 16) <= K && ((reinterpret_cast<uintptr_t>(ap) & 15ull) == 0ull)) {
             return *reinterpret_cast<G_CPTR(uint4)>(ap);
         }
@@ -1679,6 +1682,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
 
     const int N = static_cast<int>(hix2_readfirst_u32(desc->r_total));
     const int K = static_cast<int>(hix2_readfirst_u32(desc->k_cols));
+    const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
+    const int x_row_stride = (x_stride_k16 != 0u) ? static_cast<int>(x_stride_k16 << 4) : K;
     const int n_rt = N >> 4;
     const int n_kt = K >> 4;
     const int n_k64 = (K + 63) >> 6;
@@ -1768,7 +1773,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
 
     auto load_act_k16 = [&](int ka) __attribute__((always_inline)) -> uint4 {
         if (!a_valid || ka >= K) return make_uint4(0u, 0u, 0u, 0u);
-        G_CPTR(int8_t) ap = x_q + static_cast<uint64_t>(a_xrow) * K + ka;
+        G_CPTR(int8_t) ap = x_q + static_cast<uint64_t>(a_xrow) * x_row_stride + ka;
         if ((ka + 16) <= K && ((reinterpret_cast<uintptr_t>(ap) & 15ull) == 0ull)) {
             return *reinterpret_cast<G_CPTR(uint4)>(ap);
         }

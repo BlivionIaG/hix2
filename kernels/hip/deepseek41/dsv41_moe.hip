@@ -1651,6 +1651,7 @@ __device__ __forceinline__ void ds41_swiglu_fwht_row_128(
     uint32_t r,
     uint32_t inter_dim,
     uint32_t in_st,
+    uint32_t out_st,
     uint32_t rot_in,
     uint32_t col_off,
     uint32_t seed,
@@ -1666,7 +1667,7 @@ __device__ __forceinline__ void ds41_swiglu_fwht_row_128(
     float* s_red) {
     G_CPTR(uint16_t) g_row = reinterpret_cast<G_CPTR(uint16_t)>(gate_va) + static_cast<uint64_t>(r) * in_st;
     G_CPTR(uint16_t) u_row = reinterpret_cast<G_CPTR(uint16_t)>(up_va) + static_cast<uint64_t>(r) * in_st;
-    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(r) * inter_dim;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(r) * out_st;
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(out_sc_va);
 
     auto reduce_128 = [&](float lam) __attribute__((always_inline)) -> float {
@@ -1746,6 +1747,20 @@ void hix2_ds41_clamped_swiglu_fwht_i8_cta(Hix2Ds41ClampedSwigluFwhtCtaArgs a) {
         if (c >= n_ctas) return;
         const Hix2MoeCtaInfo info = reinterpret_cast<G_CPTR(Hix2MoeCtaInfo)>(a.cta_info_va)[c];
         if (info.count <= 0) return;
+        uint32_t row_inter = inter_dim;
+        uint32_t row_col_off = a.col_off;
+        uint32_t row_tiles = tiles;
+        uint32_t out_st = inter_dim;
+        if (a.w2_descs_va != 0ull && a.expert_mod > 0u && info.eid >= 0) {
+            G_CPTR(Hix2Hi2V6Desc) d2 = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(a.w2_descs_va) +
+                                       (static_cast<uint32_t>(info.eid) % a.expert_mod);
+            row_inter = hix2_readfirst_u32(d2->k_cols);
+            row_col_off = hix2_readfirst_u32(d2->col_off);
+            row_tiles = row_inter >> 7;
+            if (row_tiles == 0u || (row_inter & 127u) != 0u) return;
+            // Write at stride in_st (max_inter) so variable-inter rows never overlap.
+            out_st = in_st;
+        }
         G_CPTR(int32_t) sorted = reinterpret_cast<G_CPTR(int32_t)>(a.sorted_ids_va);
         const uint32_t cnt = static_cast<uint32_t>(info.count);
         for (uint32_t ri = blockIdx.y; ri < cnt; ri += gridDim.y) {
@@ -1754,7 +1769,7 @@ void hix2_ds41_clamped_swiglu_fwht_i8_cta(Hix2Ds41ClampedSwigluFwhtCtaArgs a) {
             const uint32_t r = static_cast<uint32_t>(pid_i);
             if (r >= a.n_rows) continue;
             ds41_swiglu_fwht_row_128(
-                r, inter_dim, in_st, a.rot_in, a.col_off, a.seed, a.limit, tiles,
+                r, row_inter, in_st, out_st, a.rot_in, row_col_off, a.seed, a.limit, row_tiles,
                 wave, lane, tid, a.gate_va, a.up_va, a.out_i8_va, a.out_sc_va, s_red);
         }
         return;
@@ -1763,6 +1778,6 @@ void hix2_ds41_clamped_swiglu_fwht_i8_cta(Hix2Ds41ClampedSwigluFwhtCtaArgs a) {
     const uint32_t r = blockIdx.x;
     if (r >= a.n_rows) return;
     ds41_swiglu_fwht_row_128(
-        r, inter_dim, in_st, a.rot_in, a.col_off, a.seed, a.limit, tiles,
+        r, inter_dim, in_st, inter_dim, a.rot_in, a.col_off, a.seed, a.limit, tiles,
         wave, lane, tid, a.gate_va, a.up_va, a.out_i8_va, a.out_sc_va, s_red);
 }
