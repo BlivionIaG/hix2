@@ -731,6 +731,7 @@ pub const Ds41Kernels = struct {
     trellis_moe_nax_bm16_bn64: ?hal.KernelDesc = null,
     trellis_moe_nax_bm64_bn128: ?hal.KernelDesc = null,
     trellis_moe_nax_bm64_bk128: ?hal.KernelDesc = null,
+    trellis_moe_nax_bm64_bk128_chunked: ?hal.KernelDesc = null,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -810,6 +811,7 @@ pub const Ds41Kernels = struct {
                 out.trellis_moe_nax_bm16_bn64 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm16_bn64");
                 out.trellis_moe_nax_bm64_bn128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bn128");
                 out.trellis_moe_nax_bm64_bk128 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128");
+                out.trellis_moe_nax_bm64_bk128_chunked = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_nax_bm64_bk128_chunked");
             }
             return out;
         }
@@ -5496,14 +5498,21 @@ pub const Runner = struct {
                         const use_verify_2rt = (!use_fast_gemv and m_tokens <= 8);
                         const use_2rt = (use_fast_gemv or use_verify_2rt);
                         const use_bk128_13 = (!use_2rt and (inter_loc & 63) == 0 and (h & 127) == 0);
-                        const k_proj_13 = if (use_fast_gemv)
-                            rk.k.trellis_gemv_fast.?
-                        else if (use_verify_2rt)
-                            rk.k.trellis_gemv_2rt_loop.?
-                        else if (use_bk128_13)
-                            rk.k.trellis_moe_nax_bm64_bk128.?
-                        else
-                            rk.k.trellis_moe_nax_bm64_bn128.?;
+                        const use_bk128_2 = (!use_2rt and (h & 63) == 0 and (inter_loc & 127) == 0);
+                        const can_chunked = (m_tokens >= 9 and rk.k.metal != null and rk.k.metal.?.moe_make_chunks != null and rk.k.trellis_moe_nax_bm64_bk128_chunked != null);
+                        const use_chunked_13 = can_chunked and use_bk128_13;
+                        const use_chunked_2 = can_chunked and use_bk128_2;
+                        const max_chunks: u32 = max_act_u + pairs / 64;
+                        if (use_chunked_13 or use_chunked_2) {
+                            try self.sub(rk, rk.k.metal.?.moe_make_chunks.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeBucketArgs{
+                                .eids_va = 0,
+                                .active_eids_va = rk.moe_chunks_va,
+                                .active_offs_va = rk.moe_act_offs_va,
+                                .sorted_pairs_va = 0,
+                                .pairs = max_act_u,
+                                .n_experts = max_chunks,
+                            });
+                        }
                         const n_blk_13: u32 = if (use_2rt)
                             (((inter_loc + 15) / 16) + 1) / 2
                         else if (use_bk128_13)
@@ -5511,27 +5520,60 @@ pub const Runner = struct {
                         else
                             (inter_loc + 127) / 128;
                         const tg_blk_13: [3]u32 = if (use_2rt) .{ 128, 1, 1 } else .{ 256, 1, 1 };
-                        var mb1 = abi.Hix2Ds41TrellisMoeBucketArgs{
-                            .x_i8_va = rk.x_i8_va,
-                            .x_sc_va = rk.x_sc_va,
-                            .descs_va = tb.w1_descs_va,
-                            .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                            .lut_e4m3_va = rk.trellis_lut_e4m3_va,
-                            .active_eids_va = rk.moe_act_eids_va,
-                            .active_offs_va = rk.moe_act_offs_va,
-                            .sorted_pairs_va = rk.moe_sorted_pairs_va,
-                            .out_va = rk.gate_buf_va,
-                            .max_active_u = max_act_u,
-                            .out_stride = inter_loc,
-                            .expert_mod = tb.n_experts_local,
-                            .x_src_div = tk,
-                            .x_is_pid = 0,
-                            .use_slc = 0,
-                        };
-                        try self.sub(rk, k_proj_13, .{ n_blk_13, max_act_u, 1 }, tg_blk_13, mb1);
-                        mb1.descs_va = tb.w3_descs_va;
-                        mb1.out_va = rk.up_buf_va;
-                        try self.sub(rk, k_proj_13, .{ n_blk_13, max_act_u, 1 }, tg_blk_13, mb1);
+                        if (use_chunked_13) {
+                            var mc1 = abi.Hix2Ds41TrellisMoeChunkedArgs{
+                                .x_i8_va = rk.x_i8_va,
+                                .x_sc_va = rk.x_sc_va,
+                                .descs_va = tb.w1_descs_va,
+                                .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                                .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                                .active_eids_va = rk.moe_act_eids_va,
+                                .active_offs_va = rk.moe_act_offs_va,
+                                .sorted_pairs_va = rk.moe_sorted_pairs_va,
+                                .chunks_va = rk.moe_chunks_va,
+                                .out_va = rk.gate_buf_va,
+                                .max_chunks = max_chunks,
+                                .out_stride = inter_loc,
+                                .expert_mod = tb.n_experts_local,
+                                .x_src_div = tk,
+                                .x_is_pid = 0,
+                                .use_slc = 0,
+                            };
+                            try self.sub(rk, rk.k.trellis_moe_nax_bm64_bk128_chunked.?, .{ n_blk_13, max_chunks, 1 }, tg_blk_13, mc1);
+                            mc1.descs_va = tb.w3_descs_va;
+                            mc1.out_va = rk.up_buf_va;
+                            try self.sub(rk, rk.k.trellis_moe_nax_bm64_bk128_chunked.?, .{ n_blk_13, max_chunks, 1 }, tg_blk_13, mc1);
+                        } else {
+                            const k_proj_13 = if (use_fast_gemv)
+                                rk.k.trellis_gemv_fast.?
+                            else if (use_verify_2rt)
+                                rk.k.trellis_gemv_2rt_loop.?
+                            else if (use_bk128_13)
+                                rk.k.trellis_moe_nax_bm64_bk128.?
+                            else
+                                rk.k.trellis_moe_nax_bm64_bn128.?;
+                            var mb1 = abi.Hix2Ds41TrellisMoeBucketArgs{
+                                .x_i8_va = rk.x_i8_va,
+                                .x_sc_va = rk.x_sc_va,
+                                .descs_va = tb.w1_descs_va,
+                                .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                                .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                                .active_eids_va = rk.moe_act_eids_va,
+                                .active_offs_va = rk.moe_act_offs_va,
+                                .sorted_pairs_va = rk.moe_sorted_pairs_va,
+                                .out_va = rk.gate_buf_va,
+                                .max_active_u = max_act_u,
+                                .out_stride = inter_loc,
+                                .expert_mod = tb.n_experts_local,
+                                .x_src_div = tk,
+                                .x_is_pid = 0,
+                                .use_slc = 0,
+                            };
+                            try self.sub(rk, k_proj_13, .{ n_blk_13, max_act_u, 1 }, tg_blk_13, mb1);
+                            mb1.descs_va = tb.w3_descs_va;
+                            mb1.out_va = rk.up_buf_va;
+                            try self.sub(rk, k_proj_13, .{ n_blk_13, max_act_u, 1 }, tg_blk_13, mb1);
+                        }
                         try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                             .gate_va = rk.gate_buf_va,
                             .up_va = rk.up_buf_va,
@@ -5547,15 +5589,6 @@ pub const Runner = struct {
                             .n_experts = tb.n_experts_local,
                             .silu_limit = silu_lim,
                         });
-                        const use_bk128_2 = (!use_2rt and (h & 63) == 0 and (inter_loc & 127) == 0);
-                        const k_proj_2 = if (use_fast_gemv)
-                            rk.k.trellis_gemv_fast.?
-                        else if (use_verify_2rt)
-                            rk.k.trellis_gemv_2rt_loop.?
-                        else if (use_bk128_2)
-                            rk.k.trellis_moe_nax_bm64_bk128.?
-                        else
-                            rk.k.trellis_moe_nax_bm64_bn128.?;
                         const n_blk_2: u32 = if (use_2rt)
                             (((h + 15) / 16) + 1) / 2
                         else if (use_bk128_2)
@@ -5563,23 +5596,52 @@ pub const Runner = struct {
                         else
                             (h + 127) / 128;
                         const tg_blk_2: [3]u32 = if (use_2rt) .{ 128, 1, 1 } else .{ 256, 1, 1 };
-                        try self.sub(rk, k_proj_2, .{ n_blk_2, max_act_u, 1 }, tg_blk_2, abi.Hix2Ds41TrellisMoeBucketArgs{
-                            .x_i8_va = rk.x_i8_va,
-                            .x_sc_va = rk.x_sc_va,
-                            .descs_va = tb.w2_descs_va,
-                            .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                            .lut_e4m3_va = rk.trellis_lut_e4m3_va,
-                            .active_eids_va = rk.moe_act_eids_va,
-                            .active_offs_va = rk.moe_act_offs_va,
-                            .sorted_pairs_va = rk.moe_sorted_pairs_va,
-                            .out_va = rk.routed_out_va,
-                            .max_active_u = max_act_u,
-                            .out_stride = h,
-                            .expert_mod = tb.n_experts_local,
-                            .x_src_div = 1,
-                            .x_is_pid = 1,
-                            .use_slc = 0,
-                        });
+                        if (use_chunked_2) {
+                            try self.sub(rk, rk.k.trellis_moe_nax_bm64_bk128_chunked.?, .{ n_blk_2, max_chunks, 1 }, tg_blk_2, abi.Hix2Ds41TrellisMoeChunkedArgs{
+                                .x_i8_va = rk.x_i8_va,
+                                .x_sc_va = rk.x_sc_va,
+                                .descs_va = tb.w2_descs_va,
+                                .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                                .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                                .active_eids_va = rk.moe_act_eids_va,
+                                .active_offs_va = rk.moe_act_offs_va,
+                                .sorted_pairs_va = rk.moe_sorted_pairs_va,
+                                .chunks_va = rk.moe_chunks_va,
+                                .out_va = rk.routed_out_va,
+                                .max_chunks = max_chunks,
+                                .out_stride = h,
+                                .expert_mod = tb.n_experts_local,
+                                .x_src_div = 1,
+                                .x_is_pid = 1,
+                                .use_slc = 0,
+                            });
+                        } else {
+                            const k_proj_2 = if (use_fast_gemv)
+                                rk.k.trellis_gemv_fast.?
+                            else if (use_verify_2rt)
+                                rk.k.trellis_gemv_2rt_loop.?
+                            else if (use_bk128_2)
+                                rk.k.trellis_moe_nax_bm64_bk128.?
+                            else
+                                rk.k.trellis_moe_nax_bm64_bn128.?;
+                            try self.sub(rk, k_proj_2, .{ n_blk_2, max_act_u, 1 }, tg_blk_2, abi.Hix2Ds41TrellisMoeBucketArgs{
+                                .x_i8_va = rk.x_i8_va,
+                                .x_sc_va = rk.x_sc_va,
+                                .descs_va = tb.w2_descs_va,
+                                .lut_e2m1_va = rk.trellis_lut_e2m1_va,
+                                .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                                .active_eids_va = rk.moe_act_eids_va,
+                                .active_offs_va = rk.moe_act_offs_va,
+                                .sorted_pairs_va = rk.moe_sorted_pairs_va,
+                                .out_va = rk.routed_out_va,
+                                .max_active_u = max_act_u,
+                                .out_stride = h,
+                                .expert_mod = tb.n_experts_local,
+                                .x_src_div = 1,
+                                .x_is_pid = 1,
+                                .use_slc = 0,
+                            });
+                        }
                     },
                     .mxfp => |eb| {
                         const inter_loc = eb.w1_rows_local;
