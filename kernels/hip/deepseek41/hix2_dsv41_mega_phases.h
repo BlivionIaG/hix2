@@ -154,6 +154,7 @@ struct MegaLoopState {
     uint32_t engram_buf_idx;
     uint32_t run_lm;
     uint32_t need_full_logits;
+    uint32_t lm_n_out;
     uint32_t p2p_seq_ar1;
     uint32_t p2p_seq_ar2;
     uint32_t p2p_ar1_active;
@@ -1108,7 +1109,7 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 : 0u;
             tot_jobs = pairs * h + sh_jobs;
         } else if (site == kSiteLmHead) {
-            const uint32_t n_out = (lp.need_full_logits != 0u) ? m_tokens : 1u;
+            const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
             tot_jobs = n_out * st->head_vocab_local;
             use_slc_u = 1u;
             is_lm_top1_u = 1u;
