@@ -243,6 +243,7 @@ pub const TpGroup = struct {
     pcie_rates_gbs: [abi.HIX2_TP_MAX_WORLD]f64,
     numa_nodes: [abi.HIX2_TP_MAX_WORLD]i32,
     ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ag_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
@@ -421,6 +422,7 @@ pub const TpGroup = struct {
             self.ar_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_f16") catch null;
             self.ar_hier_mhc_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_mhc_combine_f16") catch null;
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
+            self.ag_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allgather_rows_f16") catch null;
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
 
@@ -1179,6 +1181,25 @@ pub const TpGroup = struct {
         try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .f32, ext_queues, null, false);
     }
 
+    pub fn shouldUseHierAllGather(
+        host_mailbox: bool,
+        has_kernel: bool,
+        hier_mode: util.env.AutoToggle,
+        world: u32,
+        hier_group_size: u32,
+        chunk_elems: usize,
+        max_bytes: usize,
+    ) bool {
+        return !host_mailbox and
+            has_kernel and
+            hier_mode != .off and
+            world == 8 and
+            hier_group_size == 4 and
+            chunk_elems >= 8 and
+            (chunk_elems & 7) == 0 and
+            chunk_elems <= max_bytes / 2;
+    }
+
     fn dispatchAllGatherChunk(
         self: *TpGroup,
         in_vas: []const u64,
@@ -1195,6 +1216,17 @@ pub const TpGroup = struct {
         const nblocks = pickBlocks(chunk_elems * 2, self.world);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
+        const row_eff: usize = if (row_arg != 0) row_arg else chunk_elems;
+        const stride_eff: usize = if (stride_arg != 0) stride_arg else row_eff;
+        const use_hier = shouldUseHierAllGather(
+            self.host_mailbox,
+            self.ag_hier_f16[0] != null,
+            self.hier_mode,
+            self.world,
+            self.hier_group_size,
+            chunk_elems,
+            self.max_bytes,
+        ) and (row_eff & 7) == 0 and (stride_eff & 7) == 0;
 
         var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
         for (0..self.world) |r| {
@@ -1207,7 +1239,8 @@ pub const TpGroup = struct {
                 .dtype = row_arg,
                 .pad = stride_arg,
             };
-            wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ag_f16[r], nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
+            const kd = if (use_hier) (self.ag_hier_f16[r] orelse self.ag_f16[r]) else self.ag_f16[r];
+            wait_qs[r] = try self.dispatchCollectiveKernel(r, kd, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
         }
         if (sync_host) {
             for (0..self.world) |r| {
@@ -1784,6 +1817,8 @@ pub fn runP2pSelfTest(
             .{ .m_rows = 4, .row_elems = 80 },
             .{ .m_rows = 16, .row_elems = 512 },
             .{ .m_rows = 32, .row_elems = 640 },
+            .{ .m_rows = 64, .row_elems = 3200 },
+            .{ .m_rows = 2048, .row_elems = 3200 },
         };
         for (ag_cases) |ac| {
             const per_rank_elems = ac.m_rows * ac.row_elems;
@@ -2257,6 +2292,7 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     grp.pcie_rates_gbs = @splat(0.0);
     grp.numa_nodes = @splat(-1);
     grp.ag_f16 = @splat(dummy_k);
+    grp.ag_hier_f16 = @splat(null);
     grp.argmax_f32 = @splat(dummy_k);
     grp.zero_u32 = @splat(dummy_k);
     grp.state_vas = @splat(0x1000);
@@ -2591,4 +2627,87 @@ test "3-hop modes 4/5/6 slot sizing, HierFastDiv exactness, and int8_g32 3-hop p
     const nf5 = refHierI83Hop(nf_in, true);
     try std.testing.expect(std.math.isPositiveInf(nf4[5]) and std.math.isNegativeInf(nf4[6]) and std.math.isNan(nf4[7]));
     try std.testing.expect(std.math.isPositiveInf(nf5[5]) and std.math.isNegativeInf(nf5[6]) and std.math.isNan(nf5[7]));
+}
+
+test "shouldUseHierAllGather gating and 4+4 hierarchical allGatherRowsF16 bit-exactness" {
+    const max_b: usize = 20 * 1024 * 1024;
+    try std.testing.expect(TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, 2048 * 3200, max_b));
+    try std.testing.expect(TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(true, true, .auto, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, false, .auto, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .off, 8, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 4, 4, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 2, 64 * 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, 64 * 3200 + 1, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGather(false, true, .auto, 8, 4, max_b / 2 + 8, max_b));
+
+    // Bit-exact simulation of hix2_p2p_hier_4x2_allgather_rows_f16 (Phase 1 1:1 cross-island push
+    // + Phase 2 local PLX gather) on the exact wave3i shapes: (64, 3200) and (2048, 3200).
+    const shapes = [_]struct { m_rows: usize, row_elems: usize }{
+        .{ .m_rows = 64, .row_elems = 3200 },
+        .{ .m_rows = 2048, .row_elems = 3200 },
+    };
+    const strip_rows: usize = 64;
+    var stage_self: [8][]u16 = undefined;
+    var stage_peer: [8][]u16 = undefined;
+    var inputs: [8][]u16 = undefined;
+    const row_buf = try std.testing.allocator.alloc(u16, 8 * 3200);
+    defer std.testing.allocator.free(row_buf);
+    var alloc_ok: usize = 0;
+    defer for (0..alloc_ok) |r| {
+        std.testing.allocator.free(inputs[r]);
+        std.testing.allocator.free(stage_self[r]);
+        std.testing.allocator.free(stage_peer[r]);
+    };
+    for (0..8) |r| {
+        inputs[r] = try std.testing.allocator.alloc(u16, strip_rows * 3200);
+        stage_self[r] = try std.testing.allocator.alloc(u16, strip_rows * 3200);
+        stage_peer[r] = try std.testing.allocator.alloc(u16, strip_rows * 3200);
+        alloc_ok += 1;
+    }
+    for (shapes) |sh| {
+        const total_n = sh.m_rows * sh.row_elems;
+        try std.testing.expect(total_n * 2 <= max_b);
+        var row0: usize = 0;
+        while (row0 < sh.m_rows) : (row0 += strip_rows) {
+            const cur_rows = @min(strip_rows, sh.m_rows - row0);
+            const cur_n = cur_rows * sh.row_elems;
+            for (0..8) |r| {
+                for (0..cur_n) |i| {
+                    const gi = row0 * sh.row_elems + i;
+                    inputs[r][i] = @truncate((r *% 1315423911 +% gi *% 2654435761) >> 16);
+                }
+            }
+            // Phase 1: write self + push to (r ^ 4).
+            for (0..8) |r| {
+                const opp = r ^ 4;
+                @memcpy(stage_self[r][0..cur_n], inputs[r][0..cur_n]);
+                @memcpy(stage_peer[opp][0..cur_n], inputs[r][0..cur_n]);
+            }
+            // Phase 2: verify every rank reconstructs all 8 columns from local + 3 intra-island peers.
+            for (0..8) |r| {
+                const opp = r ^ 4;
+                const local_base = r & ~@as(usize, 3);
+                const local_rank = r & 3;
+                for (0..cur_rows) |t| {
+                    const src_off = t * sh.row_elems;
+                    @memcpy(row_buf[r * sh.row_elems .. (r + 1) * sh.row_elems], inputs[r][src_off .. src_off + sh.row_elems]);
+                    @memcpy(row_buf[opp * sh.row_elems .. (opp + 1) * sh.row_elems], stage_peer[r][src_off .. src_off + sh.row_elems]);
+                    for (1..4) |k| {
+                        const lp = local_base + ((local_rank + k) & 3);
+                        const op = lp ^ 4;
+                        @memcpy(row_buf[lp * sh.row_elems .. (lp + 1) * sh.row_elems], stage_self[lp][src_off .. src_off + sh.row_elems]);
+                        @memcpy(row_buf[op * sh.row_elems .. (op + 1) * sh.row_elems], stage_peer[lp][src_off .. src_off + sh.row_elems]);
+                    }
+                    for (0..8) |src_r| {
+                        try std.testing.expectEqualSlices(
+                            u16,
+                            inputs[src_r][src_off .. src_off + sh.row_elems],
+                            row_buf[src_r * sh.row_elems .. (src_r + 1) * sh.row_elems],
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
