@@ -136,6 +136,350 @@ fn jsonValueEnd(bytes: []const u8) ?usize {
     return null;
 }
 
+fn recoverValidJson(allocator: std.mem.Allocator, s: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), s, .{ .parse_numbers = false }) catch return false;
+    return parsed.value == .object or parsed.value == .array;
+}
+
+fn recoverQuoteBareKeys(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    var changed = false;
+    var in_str = false;
+    var esc = false;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (in_str) {
+            try out.append(allocator, ch);
+            if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') in_str = false;
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+            try out.append(allocator, ch);
+            continue;
+        }
+        if (std.ascii.isAlphabetic(ch) or ch == '_' or ch == '$') {
+            var j = i + 1;
+            while (j < s.len and (std.ascii.isAlphanumeric(s[j]) or s[j] == '_' or s[j] == '$')) : (j += 1) {}
+            if (j + 1 < s.len and s[j] == '"' and s[j + 1] == ':') {
+                try out.append(allocator, '"');
+                try out.appendSlice(allocator, s[i..j]);
+                try out.append(allocator, '"');
+                try out.append(allocator, ':');
+                changed = true;
+                i = j + 1;
+                continue;
+            }
+            try out.appendSlice(allocator, s[i..j]);
+            i = j - 1;
+            continue;
+        }
+        try out.append(allocator, ch);
+    }
+    if (!changed) return null;
+    return try out.toOwnedSlice(allocator);
+}
+
+fn recoverCloseJson(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
+    var stack: [32]u8 = undefined;
+    var n: usize = 0;
+    var in_str = false;
+    var esc = false;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (in_str) {
+            try out.append(allocator, ch);
+            if (esc) {
+                esc = false;
+            } else if (ch == '\\') {
+                esc = true;
+            } else if (ch == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        switch (ch) {
+            '"' => {
+                in_str = true;
+                try out.append(allocator, ch);
+            },
+            '{', '[' => {
+                if (n >= stack.len) return null;
+                stack[n] = ch;
+                n += 1;
+                try out.append(allocator, ch);
+            },
+            '}', ']' => {
+                if (n == 0) continue;
+                const top = stack[n - 1];
+                try out.append(allocator, if (top == '{') '}' else ']');
+                n -= 1;
+            },
+            ',' => {
+                var j = i + 1;
+                while (j < s.len and isJsonWhitespace(s[j])) : (j += 1) {}
+                if (j >= s.len or s[j] == '}' or s[j] == ']') continue;
+                try out.append(allocator, ch);
+            },
+            else => try out.append(allocator, ch),
+        }
+    }
+    if (esc) try out.append(allocator, '\\');
+    if (in_str) try out.append(allocator, '"');
+    while (n > 0) : (n -= 1) try out.append(allocator, if (stack[n - 1] == '{') '}' else ']');
+    const candidate = try out.toOwnedSlice(allocator);
+    if (recoverValidJson(allocator, candidate)) return candidate;
+    allocator.free(candidate);
+    return null;
+}
+
+fn recoverFirstCompleteJsonObject(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
+    var stack: [32]u8 = undefined;
+    var n: usize = 0;
+    var in_str = false;
+    var esc = false;
+    for (s, 0..) |ch, i| {
+        if (in_str) {
+            if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') in_str = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => in_str = true,
+            '{', '[' => {
+                if (n >= stack.len) return null;
+                stack[n] = ch;
+                n += 1;
+            },
+            '}', ']' => {
+                if (n == 0) return null;
+                const top = stack[n - 1];
+                if ((top == '{') != (ch == '}')) return null;
+                n -= 1;
+                if (n == 0) {
+                    const candidate = try allocator.dupe(u8, s[0 .. i + 1]);
+                    if (recoverValidJson(allocator, candidate)) return candidate;
+                    allocator.free(candidate);
+                    return null;
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn recoverArgs(allocator: std.mem.Allocator, args: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, args, " \n\r\t");
+    if (trimmed.len == 0) return null;
+    if (trimmed[0] != '{') {
+        if (std.mem.indexOfScalar(u8, trimmed, '{')) |brace| {
+            if (brace > 0 and std.mem.indexOfScalar(u8, trimmed[0..brace], '"') == null) {
+                if (recoverValidJson(allocator, trimmed[brace..])) return try allocator.dupe(u8, trimmed[brace..]);
+                if (try recoverCloseJson(allocator, trimmed[brace..])) |fixed| return fixed;
+            }
+        }
+        const prefixes = [_][]const u8{ "{", "{\"" };
+        for (prefixes) |prefix| {
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            try out.appendSlice(allocator, prefix);
+            try out.appendSlice(allocator, trimmed);
+            const candidate = try out.toOwnedSlice(allocator);
+            if (recoverValidJson(allocator, candidate)) return candidate;
+            if (try recoverCloseJson(allocator, candidate)) |fixed| {
+                allocator.free(candidate);
+                return fixed;
+            }
+            allocator.free(candidate);
+        }
+        if (try recoverQuoteBareKeys(allocator, trimmed)) |quoted| {
+            defer allocator.free(quoted);
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            try out.append(allocator, '{');
+            try out.appendSlice(allocator, quoted);
+            const candidate = try out.toOwnedSlice(allocator);
+            if (recoverValidJson(allocator, candidate)) return candidate;
+            if (try recoverCloseJson(allocator, candidate)) |fixed| {
+                allocator.free(candidate);
+                return fixed;
+            }
+            allocator.free(candidate);
+        }
+        return null;
+    }
+    if (try recoverCloseJson(allocator, trimmed)) |fixed| return fixed;
+    if (try recoverQuoteBareKeys(allocator, trimmed)) |quoted| {
+        defer allocator.free(quoted);
+        if (try recoverCloseJson(allocator, quoted)) |fixed| return fixed;
+    }
+    return null;
+}
+
+fn recoverValidCallId(id: []const u8) bool {
+    if (id.len == 0) return false;
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    }
+    return true;
+}
+
+fn recoverCallIdPrefix(text: []const u8) ?[]const u8 {
+    const brace = std.mem.indexOfScalar(u8, text, '{') orelse return null;
+    if (brace == 0) return null;
+    const prefix = std.mem.trim(u8, text[0..brace], " \n\r\t");
+    if (!recoverValidCallId(prefix)) return null;
+    return prefix;
+}
+
+const RecoveredParts = struct {
+    name: []const u8,
+    args: []const u8,
+    id: ?[]const u8 = null,
+};
+
+fn recoverParts(segment: []const u8) !RecoveredParts {
+    const text = std.mem.trim(u8, segment, " \n\r\t");
+    if (text.len == 0) return error.InvalidToolCall;
+    if (std.mem.indexOf(u8, text, args_marker)) |args_pos| {
+        const name = std.mem.trim(u8, text[0..args_pos], " \n\r\t");
+        if (!isValidFunctionName(name)) return error.InvalidToolCall;
+        const rest = text[args_pos + args_marker.len ..];
+        if (std.mem.indexOf(u8, rest, args_marker)) |second| {
+            const possible_id = std.mem.trim(u8, rest[0..second], " \n\r\t");
+            if (recoverValidCallId(possible_id)) {
+                return .{ .name = name, .args = rest[second + args_marker.len ..], .id = possible_id };
+            }
+        }
+        return .{ .name = name, .args = rest, .id = recoverCallIdPrefix(rest) };
+    }
+    if (std.mem.indexOfScalar(u8, text, ':')) |colon| {
+        const name = std.mem.trim(u8, text[0..colon], " \n\r\t");
+        if (isValidFunctionName(name)) return .{ .name = name, .args = text[colon + 1 ..] };
+    }
+    const keys = [_][]const u8{ "command", "limit", "offset", "path", "workdir", "query" };
+    for (keys) |key| {
+        if (std.mem.indexOf(u8, text, key)) |pos| {
+            if (pos == 0) continue;
+            const name = text[0..pos];
+            if (isValidFunctionName(name)) return .{ .name = name, .args = text[pos..] };
+        }
+    }
+    if (std.mem.indexOfScalar(u8, text, '{')) |brace| {
+        const name = std.mem.trim(u8, text[0..brace], " \n\r\t");
+        if (isValidFunctionName(name)) return .{ .name = name, .args = text[brace..] };
+    }
+    return error.InvalidToolCall;
+}
+
+fn recoverAppendCall(
+    allocator: std.mem.Allocator,
+    calls: *std.ArrayList(ToolCall),
+    req_id: u64,
+    name: []const u8,
+    args_text: []const u8,
+    id: ?[]const u8,
+) !void {
+    const trimmed_name = std.mem.trim(u8, name, " \n\r\t");
+    if (!isValidFunctionName(trimmed_name)) return error.InvalidToolCall;
+    const repaired = try recoverArgs(allocator, args_text) orelse return error.InvalidToolCall;
+    defer allocator.free(repaired);
+    if (!recoverValidJson(allocator, repaired)) return error.InvalidToolCall;
+    const owned_name = try allocator.dupe(u8, trimmed_name);
+    errdefer allocator.free(owned_name);
+    const owned_args = try allocator.dupe(u8, repaired);
+    errdefer allocator.free(owned_args);
+    var owned_id: []u8 = undefined;
+    if (id) |value| {
+        const trimmed_id = std.mem.trim(u8, value, " \n\r\t");
+        owned_id = if (recoverValidCallId(trimmed_id))
+            try allocator.dupe(u8, trimmed_id)
+        else
+            try makeToolCallId(allocator, req_id, calls.items.len);
+    } else {
+        owned_id = try makeToolCallId(allocator, req_id, calls.items.len);
+    }
+    errdefer allocator.free(owned_id);
+    try calls.append(allocator, .{ .id = owned_id, .name = owned_name, .arguments = owned_args });
+}
+
+fn recoverLegacyArray(
+    allocator: std.mem.Allocator,
+    calls: *std.ArrayList(ToolCall),
+    req_id: u64,
+    text: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), text, .{ .parse_numbers = false }) catch return error.InvalidToolCall;
+    if (parsed.value != .array) return error.InvalidToolCall;
+    var count: usize = 0;
+    for (parsed.value.array.items) |element| {
+        if (element != .object) continue;
+        const name_value = element.object.get("name") orelse element.object.get("tool") orelse continue;
+        if (name_value != .string) continue;
+        const args_value = element.object.get("arguments") orelse element.object.get("parameters");
+        var args = std.ArrayList(u8).empty;
+        defer args.deinit(allocator);
+        if (args_value) |value| {
+            if (value == .string) {
+                try args.appendSlice(allocator, value.string);
+            } else if (value == .object or value == .array) {
+                try appendJsonValue(allocator, &args, value);
+            } else {
+                continue;
+            }
+        } else {
+            try args.appendSlice(allocator, "{}");
+        }
+        const id_value = element.object.get("id");
+        const id: ?[]const u8 = if (id_value != null and id_value.? == .string) id_value.?.string else null;
+        try recoverAppendCall(allocator, calls, req_id, name_value.string, args.items, id);
+        count += 1;
+    }
+    if (count == 0) return error.InvalidToolCall;
+}
+
+fn recoverParseOutput(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
+    const first_marker = std.mem.indexOf(u8, raw, tool_call_marker) orelse return error.InvalidToolCall;
+    const content = try allocator.dupe(u8, raw[0..first_marker]);
+    errdefer allocator.free(content);
+    var calls = std.ArrayList(ToolCall).empty;
+    errdefer {
+        for (calls.items) |*call| call.deinit(allocator);
+        calls.deinit(allocator);
+    }
+    var cursor = first_marker + tool_call_marker.len;
+    while (true) {
+        while (cursor < raw.len and isJsonWhitespace(raw[cursor])) cursor += 1;
+        if (cursor == raw.len) break;
+        if (raw[cursor] == '[') {
+            const len = jsonValueEnd(raw[cursor..]) orelse return error.InvalidToolCall;
+            try recoverLegacyArray(allocator, &calls, req_id, raw[cursor .. cursor + len]);
+            cursor += len;
+        } else {
+            const next = std.mem.indexOfPos(u8, raw, cursor, tool_call_marker);
+            const end = next orelse raw.len;
+            const parts = try recoverParts(raw[cursor..end]);
+            try recoverAppendCall(allocator, &calls, req_id, parts.name, parts.args, parts.id);
+            cursor = end;
+        }
+        while (cursor < raw.len and isJsonWhitespace(raw[cursor])) cursor += 1;
+        if (cursor == raw.len) break;
+        if (!std.mem.startsWith(u8, raw[cursor..], tool_call_marker)) return error.InvalidToolCall;
+        cursor += tool_call_marker.len;
+    }
+    if (calls.items.len == 0) return error.InvalidToolCall;
+    return .{ .content = content, .calls = try calls.toOwnedSlice(allocator) };
+}
+
 fn makeToolCallId(allocator: std.mem.Allocator, req_id: u64, index: usize) ![]u8 {
     // Mistral tool-call IDs are nine alphanumeric characters. Keep them
     // deterministic for reproducible responses and tests.
@@ -243,15 +587,20 @@ fn parseOutputFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u
 /// Parse a complete Mistral 5 response. Malformed tool payloads are treated as
 /// ordinary text instead of failing the HTTP request; valid calls are returned
 /// as OpenAI-compatible function calls with deterministic IDs.
+fn rawOutput(allocator: std.mem.Allocator, raw: []const u8) !ParsedOutput {
+    const content = try allocator.dupe(u8, raw);
+    errdefer allocator.free(content);
+    const calls = try allocator.alloc(ToolCall, 0);
+    return .{ .content = content, .calls = calls };
+}
+
 pub fn parseOutput(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
-    return parseOutputFallible(allocator, req_id, raw) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => blk: {
-            const content = try allocator.dupe(u8, raw);
-            errdefer allocator.free(content);
-            const calls = try allocator.alloc(ToolCall, 0);
-            break :blk ParsedOutput{ .content = content, .calls = calls };
-        },
+    return parseOutputFallible(allocator, req_id, raw) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return recoverParseOutput(allocator, req_id, raw) catch |recover_err| {
+            if (recover_err == error.OutOfMemory) return error.OutOfMemory;
+            return rawOutput(allocator, raw);
+        };
     };
 }
 
@@ -628,4 +977,60 @@ test "Mistral5 disabled tools preserve marker-like text" {
     try std.testing.expectEqualStrings(raw, content.items);
     try std.testing.expect(!stream.in_tool_calls);
     try std.testing.expectEqual(@as(usize, 0), stream.finishContent().len);
+}
+
+fn expectRecoveredCall(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    expected_name: []const u8,
+    expected_id: ?[]const u8,
+) !void {
+    var parsed = try parseOutput(allocator, 99, raw);
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), parsed.calls.len);
+    try std.testing.expectEqualStrings(expected_name, parsed.calls[0].name);
+    if (expected_id) |id| try std.testing.expectEqualStrings(id, parsed.calls[0].id);
+    try std.testing.expect(recoverValidJson(allocator, parsed.calls[0].arguments));
+}
+
+test "Mistral5 recovers issue 263 separator and glued call IDs" {
+    const allocator = std.testing.allocator;
+    const wrong_separator = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "bash", args_marker, "call_0", args_marker, "{\"command\":\"ls\"}",
+    });
+    defer allocator.free(wrong_separator);
+    try expectRecoveredCall(allocator, wrong_separator, "bash", "call_0");
+
+    const glued_id = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "bash", args_marker, "call_2{\"command\":\"ls\"}",
+    });
+    defer allocator.free(glued_id);
+    try expectRecoveredCall(allocator, glued_id, "bash", "call_2");
+}
+
+test "Mistral5 recovers issue 263 malformed JSON and legacy arrays" {
+    const allocator = std.testing.allocator;
+    const glued_name = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "read:limit\":80,offset\":1,path\":\"/tmp/x\"}",
+    });
+    defer allocator.free(glued_name);
+    try expectRecoveredCall(allocator, glued_name, "read", null);
+
+    const missing_brace = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "readlimit\":60,offset\": 1,path\": \"/tmp/a\"}",
+    });
+    defer allocator.free(missing_brace);
+    try expectRecoveredCall(allocator, missing_brace, "read", null);
+
+    const trailing_comma = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, "bash", args_marker, "{\"command\":\"ls\",}",
+    });
+    defer allocator.free(trailing_comma);
+    try expectRecoveredCall(allocator, trailing_comma, "bash", null);
+
+    const legacy_array = try std.mem.concat(allocator, u8, &.{
+        tool_call_marker, " [{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}]",
+    });
+    defer allocator.free(legacy_array);
+    try expectRecoveredCall(allocator, legacy_array, "bash", null);
 }
