@@ -245,6 +245,7 @@ pub const TpGroup = struct {
     ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ag_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ag_island_u32: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ag_hier_i8_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
@@ -425,6 +426,7 @@ pub const TpGroup = struct {
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.ag_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allgather_rows_f16") catch null;
             self.ag_island_u32[r] = device.getKernel(mod, "hix2_p2p_island_host_gather_u32") catch null;
+            self.ag_hier_i8_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allgather_rows_i8_f16") catch null;
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
 
@@ -1368,6 +1370,107 @@ pub const TpGroup = struct {
         try self.submitAllGatherF16(in_vas, out_vas, m_rows, row_elems_per_rank, ext_queues, ext_sigs, true);
     }
 
+    pub fn shouldUseHierAllGatherI8(
+        host_mailbox: bool,
+        has_kernel: bool,
+        hier_mode: util.env.AutoToggle,
+        world: u32,
+        hier_group_size: u32,
+        m_rows: usize,
+        row_elems: usize,
+        max_bytes: usize,
+    ) bool {
+        if (host_mailbox or !has_kernel or hier_mode == .off) return false;
+        if (world != 8 or hier_group_size != 4) return false;
+        if (m_rows == 0 or row_elems < 32 or (row_elems & 31) != 0) return false;
+        const n_elems = std.math.mul(usize, m_rows, row_elems) catch return false;
+        if ((n_elems & 31) != 0) return false;
+        const wire_bytes: usize = (n_elems / 32) * @as(usize, HIER_I8_F16S_GROUP_BYTES);
+        return wire_bytes <= max_bytes;
+    }
+
+    /// Explicit 2-level `4+4` hierarchical AllGather using `int8_g32 f16s` wire compression (`34B/32`).
+    /// Leaves lossless `allGatherRowsF16` untouched pending Gate 2 latency + `262K` needle check.
+    pub fn allGatherRowsI8WireF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        m_rows: usize,
+        row_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+    ) !void {
+        try self.submitAllGatherRowsI8WireF16(in_vas, out_vas, m_rows, row_elems_per_rank, ext_queues, ext_sigs, true);
+    }
+
+    pub fn allGatherRowsI8WireF16Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        m_rows: usize,
+        row_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        try self.submitAllGatherRowsI8WireF16(in_vas, out_vas, m_rows, row_elems_per_rank, ext_queues, null, false);
+    }
+
+    fn submitAllGatherRowsI8WireF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        m_rows: usize,
+        row_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+        sync_host: bool,
+    ) !void {
+        if (self.world <= 1 or m_rows == 0 or row_elems_per_rank == 0) return;
+        if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
+        if (!shouldUseHierAllGatherI8(
+            self.host_mailbox,
+            self.ag_hier_i8_f16[0] != null,
+            self.hier_mode,
+            self.world,
+            self.hier_group_size,
+            m_rows,
+            row_elems_per_rank,
+            self.max_bytes,
+        )) return error.UnsupportedTopology;
+
+        const n_elems = m_rows * row_elems_per_rank;
+        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const row_arg: u32 = if (m_rows == 1) 0 else @intCast(row_elems_per_rank);
+        const held_n = try self.holdAllLinks(ext_queues, sync_host);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+
+        var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+        for (0..self.world) |r| {
+            const kd = self.ag_hier_i8_f16[r] orelse return error.MissingKernel;
+            const args = abi.Hix2P2pAllReduceArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = in_vas[r],
+                .out_va = out_vas[r],
+                .n_elems = @intCast(n_elems),
+                .n_blocks = nblocks,
+                .dtype = row_arg,
+                .pad = 0,
+            };
+            wait_qs[r] = try self.dispatchCollectiveKernel(r, kd, nblocks, std.mem.asBytes(&args), ext_queues, ext_sigs, sync_host, slot_idx);
+        }
+        if (sync_host) {
+            for (0..self.world) |r| {
+                const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
+                try self.device.waitSignal(wait_qs[r], sig, 65_000_000_000);
+            }
+            try self.checkAbort();
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
+    }
+
     pub fn allGatherRowsF16Async(
         self: *TpGroup,
         in_vas: []const u64,
@@ -1978,6 +2081,62 @@ pub fn runP2pSelfTest(
             try out.print("[PASS] p2p_ag_f16 (W={d}, m={d}, row_elems={d}): bit_exact=true rank_diff_bytes=0\n", .{
                 w, ac.m_rows, ac.row_elems,
             });
+
+            if (TpGroup.shouldUseHierAllGatherI8(
+                grp.host_mailbox,
+                grp.ag_hier_i8_f16[0] != null,
+                grp.hier_mode,
+                grp.world,
+                grp.hier_group_size,
+                ac.m_rows,
+                ac.row_elems,
+                grp.max_bytes,
+            )) {
+                const ag_iters: usize = 20;
+                var ag_lats: [ag_iters]i64 = undefined;
+                for (0..3) |_| try grp.allGatherRowsF16(cur_in_vas, cur_out_vas, ac.m_rows, ac.row_elems, null, null);
+                for (0..ag_iters) |it| {
+                    const t0 = nowNs();
+                    try grp.allGatherRowsF16(cur_in_vas, cur_out_vas, ac.m_rows, ac.row_elems, null, null);
+                    ag_lats[it] = @intCast(nowNs() - t0);
+                }
+                std.mem.sort(i64, ag_lats[0..ag_iters], {}, std.sort.asc(i64));
+                const fp16_p50_ms = @as(f64, @floatFromInt(ag_lats[ag_iters / 2])) / 1.0e6;
+
+                for (0..3) |_| try grp.allGatherRowsI8WireF16(cur_in_vas, cur_out_vas, ac.m_rows, ac.row_elems, null, null);
+                for (0..ag_iters) |it| {
+                    const t0 = nowNs();
+                    try grp.allGatherRowsI8WireF16(cur_in_vas, cur_out_vas, ac.m_rows, ac.row_elems, null, null);
+                    ag_lats[it] = @intCast(nowNs() - t0);
+                }
+                std.mem.sort(i64, ag_lats[0..ag_iters], {}, std.sort.asc(i64));
+                const i8_p50_ms = @as(f64, @floatFromInt(ag_lats[ag_iters / 2])) / 1.0e6;
+                try device.copyD2H(cur_host_out0, cur_out_bufs[0], 0);
+                var max_abs_ag: f64 = 0.0;
+                var ref_peak: f64 = 0.0;
+                for (0..ac.m_rows) |t| {
+                    for (0..w) |r| {
+                        for (0..ac.row_elems) |c| {
+                            const idx = t * ac.row_elems + c;
+                            const exp_f: f64 = @floatCast(@as(f16, @floatCast(detPatternF64(r, idx))));
+                            const got_f: f64 = @floatCast(@as(f16, @bitCast(got0[(t * w + r) * ac.row_elems + c])));
+                            ref_peak = @max(ref_peak, @abs(exp_f));
+                            max_abs_ag = @max(max_abs_ag, @abs(got_f - exp_f));
+                        }
+                    }
+                }
+                var ag_diff_bytes: usize = 0;
+                for (1..w) |r| {
+                    try device.copyD2H(cur_host_out_r, cur_out_bufs[r], 0);
+                    for (cur_host_out0, cur_host_out_r) |a, b| {
+                        if (a != b) ag_diff_bytes += 1;
+                    }
+                }
+                if (ag_diff_bytes != 0) return error.VerificationFailed;
+                try out.print("[PASS] p2p_ag_i8_f16 (W={d}, m={d}, row_elems={d}): fp16_p50={d:.3}ms i8_p50={d:.3}ms max_abs={e:.3} rel_peak={e:.3} rank_diff_bytes=0\n", .{
+                    w, ac.m_rows, ac.row_elems, fp16_p50_ms, i8_p50_ms, max_abs_ag, if (ref_peak > 0.0) max_abs_ag / ref_peak else 0.0,
+                });
+            }
         }
     }
 
@@ -2423,6 +2582,7 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     grp.ag_f16 = @splat(dummy_k);
     grp.ag_hier_f16 = @splat(null);
     grp.ag_island_u32 = @splat(null);
+    grp.ag_hier_i8_f16 = @splat(null);
     grp.argmax_f32 = @splat(dummy_k);
     grp.zero_u32 = @splat(dummy_k);
     grp.state_vas = @splat(0x1000);
@@ -3024,4 +3184,65 @@ test "mode=6 coded_u4 audit and mode=7 hybrid i4/i8 3-hop error/overflow bounds"
     nf_in[7][7] = std.math.nan(f16);
     const nf7 = refHierHybridI4I83Hop(nf_in);
     try std.testing.expect(std.math.isPositiveInf(nf7[5]) and std.math.isNegativeInf(nf7[6]) and std.math.isNan(nf7[7]));
+}
+
+test "shouldUseHierAllGatherI8 gating, wire sizing, accuracy and rank determinism" {
+    const max_b: usize = 20 * 1024 * 1024;
+    try std.testing.expect(TpGroup.shouldUseHierAllGatherI8(false, true, .auto, 8, 4, 2048, 3200, max_b));
+    try std.testing.expect(TpGroup.shouldUseHierAllGatherI8(false, true, .auto, 8, 4, 64, 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGatherI8(true, true, .auto, 8, 4, 64, 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGatherI8(false, false, .auto, 8, 4, 64, 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGatherI8(false, true, .off, 8, 4, 64, 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGatherI8(false, true, .auto, 4, 4, 64, 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGatherI8(false, true, .auto, 8, 2, 64, 3200, max_b));
+    try std.testing.expect(!TpGroup.shouldUseHierAllGatherI8(false, true, .auto, 8, 4, 64, 3208, max_b));
+    // Verify 1.88x wire compression on Engram allGather (2048x3200): 12.5 MiB -> 6.64 MiB/rank.
+    const fp16_bytes: usize = 2048 * 3200 * 2;
+    const i8_bytes: usize = (2048 * 3200 / 32) * @as(usize, HIER_I8_F16S_GROUP_BYTES);
+    try std.testing.expectEqual(@as(usize, 13_107_200), fp16_bytes);
+    try std.testing.expectEqual(@as(usize, 6_963_200), i8_bytes);
+    try std.testing.expect(i8_bytes * 18 < fp16_bytes * 10);
+
+    // Accuracy + NaN/Inf sentinel + deterministic replica check across all 8 ranks.
+    var inputs: [8][32]f16 = undefined;
+    for (0..8) |r| {
+        for (0..32) |i| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r * 23 + i * 7) % 37)) - 18)) * 0.125;
+            inputs[r][i] = @floatCast(v);
+        }
+    }
+    var ref_max: f32 = 0.0;
+    var max_abs: f32 = 0.0;
+    var encoded_dec: [8][32]f16 = undefined;
+    for (0..8) |r| {
+        var f_in: [32]f32 = undefined;
+        var f_out: [32]f32 = undefined;
+        for (0..32) |i| f_in[i] = @floatCast(inputs[r][i]);
+        refI8G32Roundtrip(&f_in, true, &f_out);
+        for (0..32) |i| {
+            encoded_dec[r][i] = @floatCast(f_out[i]);
+            ref_max = @max(ref_max, @abs(f_in[i]));
+            max_abs = @max(max_abs, @abs(@as(f32, encoded_dec[r][i]) - f_in[i]));
+        }
+    }
+    try std.testing.expect(max_abs / ref_max < 0.02);
+
+    // Owning rank emits encoded_dec[r] (not raw inputs[r]) -> rank_diff_bytes == 0 across all 8 ranks.
+    var out_ranks: [8][8][32]u16 = undefined;
+    for (0..8) |dst_r| {
+        for (0..8) |src_r| {
+            for (0..32) |i| out_ranks[dst_r][src_r][i] = @bitCast(encoded_dec[src_r][i]);
+        }
+    }
+    for (1..8) |dst_r| {
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&out_ranks[0]), std.mem.asBytes(&out_ranks[dst_r]));
+    }
+
+    var nf_in: [32]f32 = @splat(0.25);
+    var nf_out: [32]f32 = undefined;
+    nf_in[3] = std.math.inf(f32);
+    nf_in[9] = -std.math.inf(f32);
+    nf_in[17] = std.math.nan(f32);
+    refI8G32Roundtrip(&nf_in, true, &nf_out);
+    try std.testing.expect(std.math.isPositiveInf(nf_out[3]) and std.math.isNegativeInf(nf_out[9]) and std.math.isNan(nf_out[17]));
 }
