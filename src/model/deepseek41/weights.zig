@@ -415,7 +415,7 @@ pub fn planTpShardingEx(
 
     if (mc.quant_format.isHi2V6() and mc.hi2_blk_k == 0 and tp_world >= 4 and (inter % stride_align) == 0) {
         const n_blocks = inter / stride_align;
-        var cand_tp: u32 = @min(tp_world, @as(u32, 4));
+        var cand_tp: u32 = tp_world;
         while (cand_tp > 1) : (cand_tp /= 2) {
             const cand_ep = tp_world / cand_tp;
             if ((tp_world % cand_tp) == 0 and n_blocks >= cand_tp and (mc.n_routed_experts % cand_ep) == 0) {
@@ -3418,59 +3418,59 @@ test "deepseek41 planTpSharding selects TP vs EP fallback for HI2 v6 vs MXFP" {
     try std.testing.expect(p_hi2_2304_4.shared_sharded);
 
     const p_hi2_8 = try planTpSharding(&mc_hi2, 8, 5);
-    try std.testing.expect(p_hi2_8.moe_is_ep);
-    try std.testing.expectEqual(@as(u32, 2), p_hi2_8.moe_ep_world);
-    try std.testing.expectEqual(@as(u32, 1), p_hi2_8.moe_ep_rank);
-    try std.testing.expectEqual(@as(u32, 4), p_hi2_8.moe_tp_world);
-    try std.testing.expectEqual(@as(u32, 1), p_hi2_8.moe_tp_rank);
-    try std.testing.expectEqual(@as(u32, 64), p_hi2_8.n_experts_local);
-    try std.testing.expectEqual(@as(u32, 384), p_hi2_8.moe_inter_local);
+    try std.testing.expect(!p_hi2_8.moe_is_ep);
+    try std.testing.expectEqual(@as(u32, 1), p_hi2_8.moe_ep_world);
+    try std.testing.expectEqual(@as(u32, 0), p_hi2_8.moe_ep_rank);
+    try std.testing.expectEqual(@as(u32, 8), p_hi2_8.moe_tp_world);
+    try std.testing.expectEqual(@as(u32, 5), p_hi2_8.moe_tp_rank);
+    try std.testing.expectEqual(@as(u32, 128), p_hi2_8.n_experts_local);
+    try std.testing.expectEqual(@as(u32, 256), p_hi2_8.moe_inter_local);
+    try std.testing.expectEqual(@as(u32, 128), p_hi2_8.moe_inter_min);
     try std.testing.expect(!p_hi2_8.shared_active);
     try std.testing.expect(p_hi2_8.shared_sharded);
     try std.testing.expectEqual(@as(u32, 384), p_hi2_8.shared_inter_local);
 
-    // Hybrid TP=4 x EP=2 for DSV4.1 HI2-2.8bpw (inter=2304=18*128, ne=384, TP=8).
+    // Pure TP=8 x EP=1 for DSV4.1 HI2-2.8bpw (inter=2304=18*128, ne=384, TP=8).
     var mc_ds41_hi2 = mc_hi2;
     mc_ds41_hi2.intermediate_size = 2304;
     mc_ds41_hi2.n_routed_experts = 384;
     var rank_total_inter: [8]u64 = @splat(0);
     for (0..8) |r| {
         const p = try planTpSharding(&mc_ds41_hi2, 8, @intCast(r));
-        try std.testing.expect(p.moe_is_ep);
-        try std.testing.expectEqual(@as(u32, 2), p.moe_ep_world);
-        try std.testing.expectEqual(@as(u32, @intCast(r / 4)), p.moe_ep_rank);
-        try std.testing.expectEqual(@as(u32, 4), p.moe_tp_world);
-        try std.testing.expectEqual(@as(u32, @intCast(r % 4)), p.moe_tp_rank);
-        try std.testing.expectEqual(@as(u32, 192), p.n_experts_local);
-        try std.testing.expectEqual(@as(u32, 640), p.moe_inter_local);
-        try std.testing.expectEqual(@as(u32, 512), p.moe_inter_min);
+        try std.testing.expect(!p.moe_is_ep);
+        try std.testing.expectEqual(@as(u32, 1), p.moe_ep_world);
+        try std.testing.expectEqual(@as(u32, 0), p.moe_ep_rank);
+        try std.testing.expectEqual(@as(u32, 8), p.moe_tp_world);
+        try std.testing.expectEqual(@as(u32, @intCast(r)), p.moe_tp_rank);
+        try std.testing.expectEqual(@as(u32, 384), p.n_experts_local);
+        try std.testing.expectEqual(@as(u32, 384), p.moe_inter_local);
+        try std.testing.expectEqual(@as(u32, 256), p.moe_inter_min);
         try std.testing.expectEqual(@as(u32, 128), p.moe_stride_align);
         try std.testing.expectEqual(@as(u32, 2304), p.moe_inter_total);
         for (0..p.n_experts_local) |ei| {
             const es = planMoeExpertSlice(p, @intCast(ei));
             try std.testing.expect((es.start % 128) == 0 and (es.count % 128) == 0);
-            try std.testing.expect(es.count == 512 or es.count == 640);
+            try std.testing.expect(es.count == 256 or es.count == 384);
             rank_total_inter[r] += es.count;
         }
     }
-    // Every rank holds identical total intermediate rows (96*640 + 96*512 = 110592 = 48*2304).
+    // Every rank holds identical total intermediate rows (96*384 + 288*256 = 110592 = 48*2304).
     for (rank_total_inter) |tot_i| {
         try std.testing.expectEqual(@as(u64, 48 * 2304), tot_i);
     }
-    // Every local expert partitions [0..2304) with zero overlap and zero gaps.
-    for (0..192) |ei| {
-        for (0..2) |ep_r| {
-            var cursor: u32 = 0;
-            for (0..4) |tp_r| {
-                const p = try planTpSharding(&mc_ds41_hi2, 8, @intCast(ep_r * 4 + tp_r));
-                const es = planMoeExpertSlice(p, @intCast(ei));
-                try std.testing.expectEqual(cursor, es.start);
-                const exp_cnt: u32 = if (((ei & 1) == 0 and tp_r < 2) or ((ei & 1) == 1 and tp_r >= 2)) 640 else 512;
-                try std.testing.expectEqual(exp_cnt, es.count);
-                cursor += es.count;
-            }
-            try std.testing.expectEqual(@as(u32, 2304), cursor);
+    // Every expert 0..383 partitions [0..2304) with zero overlap and zero gaps.
+    for (0..384) |ei| {
+        var cursor: u32 = 0;
+        const rot: u32 = (@as(u32, @intCast(ei)) * 2) % 8;
+        for (0..8) |tp_r| {
+            const p = try planTpSharding(&mc_ds41_hi2, 8, @intCast(tp_r));
+            const es = planMoeExpertSlice(p, @intCast(ei));
+            try std.testing.expectEqual(cursor, es.start);
+            const exp_cnt: u32 = if (((@as(u32, @intCast(tp_r)) + 8 - rot) % 8) < 2) 384 else 256;
+            try std.testing.expectEqual(exp_cnt, es.count);
+            cursor += es.count;
         }
+        try std.testing.expectEqual(@as(u32, 2304), cursor);
     }
 
     const p_hi2_8_r0 = try planTpSharding(&mc_hi2, 8, 0);
