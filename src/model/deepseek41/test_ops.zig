@@ -3454,6 +3454,212 @@ fn benchRdnaHi2V6Gate3(
             rn_fused_ms,
         },
     );
+
+    // Wave 3E parity + timing: 64x128x64_plain8 vs bm64_bn128_plain8 (m=2048 & m=47),
+    // 32x128x64_cid6 EP=8 MoE, and indexer_score_i8_bm64 vs bm32_bn64_h4 (m=179).
+    const k_pf_plain8 = try device.getKernel(v6_rdna_m, "hix2_v6_pf_dot4_64x128x64_plain8");
+    const k_bm64_plain8 = try device.getKernel(v6_rdna_m, "hix2_v6_gemm_a8_bm64_bn128_plain8");
+    const k_cid6_moe = try device.getKernel(v6_rdna_m, "hix2_v6_pf_dot4_32x128x64_cid6");
+    const mla_rdna_m = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_sparse_mla.hsaco");
+    const k_idx_bm64 = try device.getKernel(mla_rdna_m, "hix2_ds41_indexer_score_i8_bm64");
+    const k_idx_h4 = try device.getKernel(mla_rdna_m, "hix2_ds41_indexer_score_i8_bm32_bn64_h4");
+
+    var synth_p8 = try buildSynthV6(allocator, R, K, &.{23}, 1, true, 0, 0x23_4102);
+    defer synth_p8.deinit();
+    const blob_p8_d = try arena.allocUpload(device, synth_p8.blob, 256);
+    var desc_p8_h: [1]abi.Hix2Hi2V6Desc = undefined;
+    try hi2_blob.fillV6DescsFromBlob(synth_p8.blob, blob_p8_d.va, &desc_p8_h);
+    const desc_p8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&desc_p8_h), 128);
+
+    const mm_p8_ref = abi.Hix2V5GemmA8Args{
+        .x_i8_va = x_lg_i8.va,
+        .x_sc_va = x_lg_sc.va,
+        .sorted_ids_va = 0,
+        .cta_info_va = 0,
+        .num_ctas_va = 0,
+        .descs_va = desc_p8_d.va,
+        .out_va = out_ref_c6.va,
+        .pairs = m_pf_lg,
+        .x_src_div = 1,
+        .out_stride = R,
+        .expert_mod = 0,
+        .out_f32 = 0,
+        .split_k = 0,
+    };
+    var mm_p8_pf = mm_p8_ref;
+    mm_p8_pf.out_va = out_got_c6.va;
+    try device.submitKernel(q, k_bm64_plain8, .{ R / 128, (m_pf_lg + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_p8_ref), null);
+    try device.submitKernel(q, k_pf_plain8, .{ R / 128, (m_pf_lg + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_p8_pf), sig);
+    try device.waitSignal(q, sig, 10_000_000_000);
+    try arena.copyOut(device, std.mem.sliceAsBytes(ref_c6_h), out_ref_c6);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_c6_h), out_got_c6);
+    var p8_max_abs: f32 = 0.0;
+    for (ref_c6_h, got_c6_h) |r_u, g_u| {
+        const rf: f32 = @floatCast(@as(f16, @bitCast(r_u)));
+        const gf: f32 = @floatCast(@as(f16, @bitCast(g_u)));
+        if (!std.math.isFinite(rf) or !std.math.isFinite(gf)) {
+            try out.print("PARITY FAIL plain8_64x128x64 non-finite ref={e} got={e}\n", .{ rf, gf });
+            return error.VerificationFailed;
+        }
+        p8_max_abs = @max(p8_max_abs, @abs(rf - gf));
+    }
+    if (p8_max_abs > 1e-3) {
+        try out.print("PARITY FAIL plain8_64x128x64 max_abs={e}\n", .{p8_max_abs});
+        return error.VerificationFailed;
+    }
+
+    const t_p8_old = std.Io.Timestamp.now(io, .awake);
+    for (0..3) |_| {
+        try device.submitKernelEx(q, k_bm64_plain8, .{ R / 128, (m_pf_lg + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_p8_ref), null, .{ .flush_doorbell = false });
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 10_000_000_000);
+    const p8_old_ms = @as(f64, @floatFromInt(t_p8_old.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 3.0);
+
+    const t_p8_new = std.Io.Timestamp.now(io, .awake);
+    for (0..3) |_| {
+        try device.submitKernelEx(q, k_pf_plain8, .{ R / 128, (m_pf_lg + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_p8_pf), null, .{ .flush_doorbell = false });
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 10_000_000_000);
+    const p8_new_ms = @as(f64, @floatFromInt(t_p8_new.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 3.0);
+
+    var mm_p8_47 = mm_p8_ref;
+    mm_p8_47.pairs = 47;
+    const t_p8_old47 = std.Io.Timestamp.now(io, .awake);
+    for (0..10) |_| {
+        try device.submitKernelEx(q, k_bm64_plain8, .{ R / 128, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_p8_47), null, .{ .flush_doorbell = false });
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const p8_old47_ms = @as(f64, @floatFromInt(t_p8_old47.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 10.0);
+
+    const t_p8_new47 = std.Io.Timestamp.now(io, .awake);
+    for (0..10) |_| {
+        try device.submitKernelEx(q, k_pf_plain8, .{ R / 128, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_p8_47), null, .{ .flush_doorbell = false });
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const p8_new47_ms = @as(f64, @floatFromInt(t_p8_new47.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 10.0);
+
+    // Check EP=8 cid6 32x128x64 parity against bm64_soa on m=2048 sorted tiles
+    try device.submitKernel(q, k_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2MoeSortTilesArgs{
+        .router_ids_va = ep_rids_d.va,
+        .sorted_ids_va = ep_sorted_d.va,
+        .cta_info_va = ep_cta_d.va,
+        .num_ctas_va = ep_ncta_d.va,
+        .m_tokens = m_pf_lg,
+        .top_k = 6,
+        .expert_mod = ne_ep,
+        .tile_bm = 32,
+    }), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const ep_out_ref = try arena.alloc(@as(usize, pairs_ep) * inter_ep * 2, 256);
+    var mm_moe_ref = mm_moe_64;
+    mm_moe_ref.out_va = ep_out_ref.va;
+    try device.submitKernel(q, k_bm32_soa, .{ inter_ep / 128, max_ctas_32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_moe_ref), null);
+    try device.submitKernel(q, k_cid6_moe, .{ inter_ep / 128, max_ctas_32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_moe_64), sig);
+    try device.waitSignal(q, sig, 10_000_000_000);
+    const ep_moe_ref_h = try allocator.alloc(u16, @as(usize, pairs_ep) * inter_ep);
+    defer allocator.free(ep_moe_ref_h);
+    const ep_moe_got_h = try allocator.alloc(u16, @as(usize, pairs_ep) * inter_ep);
+    defer allocator.free(ep_moe_got_h);
+    try arena.copyOut(device, std.mem.sliceAsBytes(ep_moe_ref_h), ep_out_ref);
+    try arena.copyOut(device, std.mem.sliceAsBytes(ep_moe_got_h), ep_out_d);
+    var cid6_moe_abs: f32 = 0.0;
+    for (ep_moe_ref_h, ep_moe_got_h) |rv, gv| {
+        const rf: f32 = @floatCast(@as(f16, @bitCast(rv)));
+        const gf: f32 = @floatCast(@as(f16, @bitCast(gv)));
+        if (!std.math.isFinite(rf) or !std.math.isFinite(gf)) {
+            try out.print("PARITY FAIL cid6_moe non-finite ref={e} got={e}\n", .{ rf, gf });
+            return error.VerificationFailed;
+        }
+        cid6_moe_abs = @max(cid6_moe_abs, @abs(rf - gf));
+    }
+    if (cid6_moe_abs > 1e-3) {
+        try out.print("PARITY FAIL cid6_moe max_abs={e}\n", .{cid6_moe_abs});
+        return error.VerificationFailed;
+    }
+    const t_cid6_moe = std.Io.Timestamp.now(io, .awake);
+    for (0..3) |_| {
+        try device.submitKernelEx(q, k_cid6_moe, .{ inter_ep / 128, max_ctas_32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_moe_64), null, .{ .flush_doorbell = false });
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 10_000_000_000);
+    const moe_cid6_ms = @as(f64, @floatFromInt(t_cid6_moe.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 3.0);
+
+    // Check indexer_score_i8_bm64 vs bm32_bn64_h4 (m=179, kv=179, dense)
+    const im: u32 = 179;
+    const ikv: u32 = 179;
+    const ih: u32 = 32;
+    const idim: u32 = 128;
+    const iq_h = try allocator.alloc(i8, @as(usize, im) * ih * idim);
+    defer allocator.free(iq_h);
+    for (iq_h, 0..) |*v, idx_i| v.* = @intCast(@as(i32, @intCast((idx_i * 13 + 7) % 63)) - 31);
+    const ik_h = try allocator.alloc(i8, @as(usize, ikv) * idim);
+    defer allocator.free(ik_h);
+    for (ik_h, 0..) |*v, idx_i| v.* = @intCast(@as(i32, @intCast((idx_i * 17 + 3) % 63)) - 31);
+    const iq_sc_h = try allocator.alloc(f32, @as(usize, im) * ih);
+    defer allocator.free(iq_sc_h);
+    for (iq_sc_h, 0..) |*v, idx_i| v.* = 0.02 + @as(f32, @floatFromInt(idx_i & 7)) * 0.005;
+    const ik_sc_h = try allocator.alloc(f32, ikv);
+    defer allocator.free(ik_sc_h);
+    for (ik_sc_h, 0..) |*v, idx_i| v.* = 0.03 + @as(f32, @floatFromInt(idx_i & 3)) * 0.004;
+    const iw_h = try allocator.alloc(u16, @as(usize, im) * ih);
+    defer allocator.free(iw_h);
+    for (iw_h, 0..) |*v, idx_i| v.* = @bitCast(@as(f16, @floatCast(0.1 + @as(f32, @floatFromInt(idx_i & 5)) * 0.05)));
+    const iq_d = try arena.allocUpload(device, std.mem.sliceAsBytes(iq_h), 256);
+    const iq_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(iq_sc_h), 256);
+    const ik_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ik_h), 256);
+    const ik_sc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ik_sc_h), 256);
+    const iw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(iw_h), 256);
+    const isc_ref_d = try arena.alloc(@as(usize, im) * ikv * 4, 256);
+    const isc_got_d = try arena.alloc(@as(usize, im) * ikv * 4, 256);
+    const idx_ref_a = abi.Hix2Ds41IndexerScoreI8Args{
+        .q_i8_va = iq_d.va,
+        .q_sc_va = iq_sc_d.va,
+        .weights_va = iw_d.va,
+        .k_i8_va = ik_d.va,
+        .k_sc_va = ik_sc_d.va,
+        .cand_mask_va = 0,
+        .out_scores_va = isc_ref_d.va,
+        .m_tokens = im,
+        .kv_len = ikv,
+        .max_kv_stride = ikv,
+        .n_heads = ih,
+        .head_dim = idim,
+        .use_cand_mask = 0,
+        .start_pos = 0,
+        .ratio = 1,
+        .weight_scale = 1.0,
+        .pad0 = 0,
+    };
+    var idx_got_a = idx_ref_a;
+    idx_got_a.out_scores_va = isc_got_d.va;
+    try device.submitKernel(q, k_idx_h4, .{ (ikv + 63) / 64, (im + 31) / 32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&idx_ref_a), null);
+    try device.submitKernel(q, k_idx_bm64, .{ (ikv + 127) / 128, (im + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&idx_got_a), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const isc_ref_h = try allocator.alloc(f32, @as(usize, im) * ikv);
+    defer allocator.free(isc_ref_h);
+    const isc_got_h = try allocator.alloc(f32, @as(usize, im) * ikv);
+    defer allocator.free(isc_got_h);
+    try arena.copyOut(device, std.mem.sliceAsBytes(isc_ref_h), isc_ref_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(isc_got_h), isc_got_d);
+    var idx_max_abs: f32 = 0.0;
+    for (isc_ref_h, isc_got_h, 0..) |rf, gf, ii| {
+        if (rf == -std.math.inf(f32) and gf == -std.math.inf(f32)) continue;
+        const d = @abs(rf - gf);
+        if (d > idx_max_abs) idx_max_abs = d;
+        if (d > 1e-2 or std.math.isNan(rf) != std.math.isNan(gf)) {
+            try out.print("PARITY FAIL idx_bm64 idx={d} (m={d},k={d}) ref={e} got={e}\n", .{ ii, ii / ikv, ii % ikv, rf, gf });
+            return error.VerificationFailed;
+        }
+    }
+
+    try out.print(
+        "  [Wave3E parity+bench] plain8_2048: old={d:.2}ms new64x128={d:.2}ms (abs={e}) | plain8_47: old={d:.3}ms new={d:.3}ms | cid6_ep8_2048: cid6={d:.2}ms (abs={e}) | idx_bm64_179 max_abs={e}\n",
+        .{ p8_old_ms, p8_new_ms, p8_max_abs, p8_old47_ms, p8_new47_ms, moe_cid6_ms, cid6_moe_abs, idx_max_abs },
+    );
 }
 
 /// Gate 2 standalone 10s microbenchmarks (`hix2 bench deepseek41-kernels --backend metal`).
@@ -7774,7 +7980,7 @@ pub fn runBenchDeepSeek41Kernels(
         },
     );
     try out.print(
-            "  PREFILL_4K_MOE (ms):   unif_bm64={d:.2} bk128={d:.2} | skew_bm64={d:.2} bk128={d:.2} z4={d:.2} | w2_bm64={d:.2} z4={d:.2} | w13_unif: sep={d:.2} fus={d:.2} | w13_hot4: sep={d:.2} fus_z8={d:.2} chk={d:.2} chk_soa={d:.2} shfl={d:.2} d2p={d:.2}\n" ++
+        "  PREFILL_4K_MOE (ms):   unif_bm64={d:.2} bk128={d:.2} | skew_bm64={d:.2} bk128={d:.2} z4={d:.2} | w2_bm64={d:.2} z4={d:.2} | w13_unif: sep={d:.2} fus={d:.2} | w13_hot4: sep={d:.2} fus_z8={d:.2} chk={d:.2} chk_soa={d:.2} shfl={d:.2} d2p={d:.2}\n" ++
             "  PREFILL_4K_OVHD (ms):  fw4k={d:.2} | fw24k={d:.2} | bkt={d:.2} | swiglu={d:.2} | tw6x={d:.2} | mhc4k={d:.2} mhc_nax={d:.2} | rt4k={d:.2} rt_nax={d:.2} | wo_2p={d:.2} | mqa={d:.2} | idx_sc={d:.2} | idx_tk={d:.2}\n",
         .{
             m4k_cold_moe_ms,

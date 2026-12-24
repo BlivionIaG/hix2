@@ -2806,11 +2806,8 @@ pub const Runner = struct {
                     (rk.w4a4_aq_va != 0 and rk.w4a4_wq_va != 0) and
                     (rk.k.w4a4_pack_act != null and rk.k.w4a4_pack_w_i8 != null and rk.k.w4a4_gemm_64x128 != null);
                 if (is_plain8_bm64) {
-                    const plain8_k = if ((k_cols & 63) == 0 and rk.k.v6_pf_dot4_64x128x64_plain8 != null)
-                        rk.k.v6_pf_dot4_64x128x64_plain8.?
-                    else
-                        rk.k.v6_gemm_a8_bm64_bn128_plain8.?;
-                    try self.sub(rk, plain8_k, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
+                    // Use proven BK=128 bm64_bn128_plain8 (1.70 ms @ m=2048, 0.124 ms @ m=47 vs 4.73 ms / 0.166 ms for 64x128x64_plain8).
+                    try self.sub(rk, rk.k.v6_gemm_a8_bm64_bn128_plain8.?, .{ (r + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, mm);
                 } else if (two_pass_k != null and dec_pass_k != null) {
                     const max_chunk_rows: u32 = @min(@max(self.rcfg.nax_row_chunk, 2048), 2048);
                     const n_kt = k_cols / 16;
@@ -3320,22 +3317,21 @@ pub const Runner = struct {
         }
         const known = cid_mask & k_spec_mask;
         const other = cid_mask & ~k_spec_mask;
-        const cid_entries = [_]struct { bit: u64, kd: hal.KernelDesc }{
-            .{ .bit = @as(u64, 1) << 5, .kd = rk.k.v6_pf_dot4_32x128x64_cid5.? },
-            .{ .bit = @as(u64, 1) << 6, .kd = rk.k.v6_pf_dot4_32x128x64_cid6.? },
-            .{ .bit = @as(u64, 1) << 2, .kd = rk.k.v6_pf_dot4_32x128x64_cid2.? },
-            .{ .bit = @as(u64, 1) << 17, .kd = rk.k.v6_pf_dot4_32x128x64_cid17.? },
-        };
-        for (cid_entries) |ent| {
-            if ((known & ent.bit) != 0) {
-                try self.sub(rk, ent.kd, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
-            }
+        // Only swap to a specialized 10w/simd cid kernel when the entire bank uses one uniform CID;
+        // mixed-CID banks fall through to single-launch k_soa to avoid 4x redundant full-grid dispatches.
+        if (other == 0 and @popCount(known) == 1) {
+            const kd = if ((known & (@as(u64, 1) << 5)) != 0)
+                rk.k.v6_pf_dot4_32x128x64_cid5.?
+            else if ((known & (@as(u64, 1) << 6)) != 0)
+                rk.k.v6_pf_dot4_32x128x64_cid6.?
+            else if ((known & (@as(u64, 1) << 2)) != 0)
+                rk.k.v6_pf_dot4_32x128x64_cid2.?
+            else
+                rk.k.v6_pf_dot4_32x128x64_cid17.?;
+            try self.sub(rk, kd, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
+            return;
         }
-        if (other != 0) {
-            var rem_args = args_in;
-            rem_args.split_k = if (known != 0) 1 else 0;
-            try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, rem_args);
-        }
+        try self.sub(rk, k_soa, .{ gx, max_ctas, 1 }, .{ 256, 1, 1 }, args_in);
     }
 
     fn submitRdnaRoutedMoeDispatch(

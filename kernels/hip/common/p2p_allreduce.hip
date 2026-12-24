@@ -2026,7 +2026,7 @@ __device__ __forceinline__ void hier_mhc_combine_elem(
     float old_r[4];
     #pragma unroll
     for (uint32_t i = 0u; i < 4u; ++i) {
-        old_r[i] = (res_is_f32 != 0u) ? __builtin_nontemporal_load(res32 + static_cast<uint64_t>(i) * hidden + d)
+        old_r[i] = (res_is_f32 != 0u) ? res32[static_cast<uint64_t>(i) * hidden + d]
                                       : hix2_h_bits2f(res16[static_cast<uint64_t>(i) * hidden + d]);
     }
     #pragma unroll
@@ -2036,7 +2036,7 @@ __device__ __forceinline__ void hier_mhc_combine_elem(
         for (uint32_t i = 0u; i < 4u; ++i) {
             acc = fmaf(g[8u + i * 4u + j], old_r[i], acc);
         }
-        if (res_is_f32 != 0u) __builtin_nontemporal_store(acc, res32 + static_cast<uint64_t>(j) * hidden + d);
+        if (res_is_f32 != 0u) res32[static_cast<uint64_t>(j) * hidden + d] = acc;
         else res16[static_cast<uint64_t>(j) * hidden + d] = hix2_f2h_bits(acc);
     }
 }
@@ -2068,20 +2068,15 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
     G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(gates_va) + static_cast<uint64_t>(m) * 24u;
     const float g_post0 = g[4], g_post1 = g[5], g_post2 = g[6], g_post3 = g[7];
     if (res_is_f32 != 0u) {
-        // Streaming NT loads/stores avoid evicting p1/p2/p3 staging buffers from 128 MiB L3 on 160 MiB res_va.
-        G_PTR(v4u32) res4 = reinterpret_cast<G_PTR(v4u32)>(res_va) +
-                            (static_cast<uint64_t>(m) * 4u * hidden + d0_off) / 4u;
+        G_PTR(float4) res4 = reinterpret_cast<G_PTR(float4)>(res_va) +
+                             (static_cast<uint64_t>(m) * 4u * hidden + d0_off) / 4u;
         const uint64_t h4 = hidden >> 2;
         #pragma nounroll
         for (uint32_t half = 0u; half < 2u; ++half) {
-            const v4u32 rv0 = __builtin_nontemporal_load(res4 + 0ull * h4 + half);
-            const v4u32 rv1 = __builtin_nontemporal_load(res4 + 1ull * h4 + half);
-            const v4u32 rv2 = __builtin_nontemporal_load(res4 + 2ull * h4 + half);
-            const v4u32 rv3 = __builtin_nontemporal_load(res4 + 3ull * h4 + half);
-            const float4 r0 = make_float4(__builtin_bit_cast(float, rv0[0]), __builtin_bit_cast(float, rv0[1]), __builtin_bit_cast(float, rv0[2]), __builtin_bit_cast(float, rv0[3]));
-            const float4 r1 = make_float4(__builtin_bit_cast(float, rv1[0]), __builtin_bit_cast(float, rv1[1]), __builtin_bit_cast(float, rv1[2]), __builtin_bit_cast(float, rv1[3]));
-            const float4 r2 = make_float4(__builtin_bit_cast(float, rv2[0]), __builtin_bit_cast(float, rv2[1]), __builtin_bit_cast(float, rv2[2]), __builtin_bit_cast(float, rv2[3]));
-            const float4 r3 = make_float4(__builtin_bit_cast(float, rv3[0]), __builtin_bit_cast(float, rv3[1]), __builtin_bit_cast(float, rv3[2]), __builtin_bit_cast(float, rv3[3]));
+            const float4 r0 = res4[0ull * h4 + half];
+            const float4 r1 = res4[1ull * h4 + half];
+            const float4 r2 = res4[2ull * h4 + half];
+            const float4 r3 = res4[3ull * h4 + half];
             const float d0v = (half == 0u) ? d0 : d4;
             const float d1v = (half == 0u) ? d1 : d5;
             const float d2v = (half == 0u) ? d2 : d6;
@@ -2094,27 +2089,25 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
                 const float c2 = g[8u + 8u + j];
                 const float c3 = g[8u + 12u + j];
                 const float gp = g_posts[j];
-                const v4u32 outv{
-                    __builtin_bit_cast(uint32_t, fmaf(c3, r3.x, fmaf(c2, r2.x, fmaf(c1, r1.x, fmaf(c0, r0.x, gp * d0v))))),
-                    __builtin_bit_cast(uint32_t, fmaf(c3, r3.y, fmaf(c2, r2.y, fmaf(c1, r1.y, fmaf(c0, r0.y, gp * d1v))))),
-                    __builtin_bit_cast(uint32_t, fmaf(c3, r3.z, fmaf(c2, r2.z, fmaf(c1, r1.z, fmaf(c0, r0.z, gp * d2v))))),
-                    __builtin_bit_cast(uint32_t, fmaf(c3, r3.w, fmaf(c2, r2.w, fmaf(c1, r1.w, fmaf(c0, r0.w, gp * d3v))))),
-                };
-                __builtin_nontemporal_store(outv, res4 + static_cast<uint64_t>(j) * h4 + half);
+                res4[static_cast<uint64_t>(j) * h4 + half] = make_float4(
+                    fmaf(c3, r3.x, fmaf(c2, r2.x, fmaf(c1, r1.x, fmaf(c0, r0.x, gp * d0v)))),
+                    fmaf(c3, r3.y, fmaf(c2, r2.y, fmaf(c1, r1.y, fmaf(c0, r0.y, gp * d1v)))),
+                    fmaf(c3, r3.z, fmaf(c2, r2.z, fmaf(c1, r1.z, fmaf(c0, r0.z, gp * d2v)))),
+                    fmaf(c3, r3.w, fmaf(c2, r2.w, fmaf(c1, r1.w, fmaf(c0, r0.w, gp * d3v)))));
             }
         }
     } else {
-        G_PTR(v2u32_local) res2 = reinterpret_cast<G_PTR(v2u32_local)>(res_va) +
-                                  (static_cast<uint64_t>(m) * 4u * hidden + d0_off) / 4u;
+        G_PTR(uint2) res2 = reinterpret_cast<G_PTR(uint2)>(res_va) +
+                            (static_cast<uint64_t>(m) * 4u * hidden + d0_off) / 4u;
         const uint64_t h4 = hidden >> 2;
         #pragma nounroll
         for (uint32_t half = 0u; half < 2u; ++half) {
             float r[4][4];
             #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
-                const v2u32_local p = __builtin_nontemporal_load(res2 + static_cast<uint64_t>(i) * h4 + half);
-                hix2_unpack_h2_word(p[0], r[i][0], r[i][1]);
-                hix2_unpack_h2_word(p[1], r[i][2], r[i][3]);
+                const uint2 p = res2[static_cast<uint64_t>(i) * h4 + half];
+                hix2_unpack_h2_word(p.x, r[i][0], r[i][1]);
+                hix2_unpack_h2_word(p.y, r[i][2], r[i][3]);
             }
             const float d0v = (half == 0u) ? d0 : d4;
             const float d1v = (half == 0u) ? d1 : d5;
@@ -2132,8 +2125,7 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
                 float o1 = fmaf(c3, r[3][1], fmaf(c2, r[2][1], fmaf(c1, r[1][1], fmaf(c0, r[0][1], gp * d1v))));
                 float o2 = fmaf(c3, r[3][2], fmaf(c2, r[2][2], fmaf(c1, r[1][2], fmaf(c0, r[0][2], gp * d2v))));
                 float o3 = fmaf(c3, r[3][3], fmaf(c2, r[2][3], fmaf(c1, r[1][3], fmaf(c0, r[0][3], gp * d3v))));
-                const v2u32_local outv{ hix2_pack_h2_bits(o0, o1), hix2_pack_h2_bits(o2, o3) };
-                __builtin_nontemporal_store(outv, res2 + static_cast<uint64_t>(j) * h4 + half);
+                res2[static_cast<uint64_t>(j) * h4 + half] = make_uint2(hix2_pack_h2_bits(o0, o1), hix2_pack_h2_bits(o2, o3));
             }
         }
     }

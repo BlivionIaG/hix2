@@ -1146,7 +1146,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     }
 
     const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
-    const bool out_f32 = (args.out_f32 != 0u);
+    const bool out_f32 = (args.out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u;
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
     G_CPTR(float) row_scale = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
     #pragma unroll
@@ -1274,7 +1274,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     }
 
     const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
-    const bool out_f32 = (args.out_f32 != 0u);
+    const bool out_f32 = (args.out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u;
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
     G_CPTR(float) row_scale = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
     float rs_c[8];
@@ -1752,7 +1752,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
     }
 
     const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
-    const bool out_f32 = (args.out_f32 != 0u);
+    const bool out_f32 = (args.out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u;
     G_CPTR(float) row_scale = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
     #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
@@ -1817,7 +1817,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
     const int lm = static_cast<int>(lane & 3u);
     const int ln = static_cast<int>(lane >> 2);
     const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
-    const bool out_f32 = (args.out_f32 != 0u);
+    const bool out_f32 = (args.out_f32 & HIX2_V5_GEMM_OUT_F32_BIT) != 0u;
     G_CPTR(float) row_scale = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
     const int col_base = n_base + wn * 32 + ln * 4;
     float rs_c[4];

@@ -980,13 +980,67 @@ pub const TpGroup = struct {
                 .n_blocks = nblocks,
                 .hidden = @intCast(hidden),
                 .res_is_f32 = @intFromBool(res_is_f32),
-                .pad = (wire_mode & 3) | (cfg_g << 4),
+                .pad = (wire_mode & 7) | (cfg_g << 4),
                 .pad1 = 0,
             };
             _ = try self.dispatchCollectiveKernel(r, self.ar_hier_mhc_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
         }
         released = true;
         try self.releaseAllLinks(ext_queues, held_n);
+    }
+
+    /// Explicit-mode fused hierarchical AllReduce + mHC combine helper for parity testing.
+    pub fn allReduceMhcCombineModeExperimentalF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        res_vas: []const u64,
+        gates_vas: []const u64,
+        m_tokens: usize,
+        hidden: usize,
+        res_is_f32: bool,
+        wire_mode: u32,
+    ) !void {
+        if (self.world <= 1 or m_tokens == 0 or hidden == 0) return;
+        const n_elems = m_tokens * hidden;
+        if (in_vas.len < self.world or res_vas.len < self.world or gates_vas.len < self.world) return error.InvalidArgs;
+        if (self.host_mailbox or self.has_asymmetric_shards or self.ar_hier_mhc_f16[0] == null) return error.UnsupportedTopology;
+        const hier_g: u32 = if (self.hier_group_size >= 2 and self.hier_group_size <= self.world)
+            self.hier_group_size
+        else if (self.world >= 4 and (self.world & 1) == 0)
+            self.world / 2
+        else
+            return error.UnsupportedTopology;
+        if (n_elems > self.max_bytes / 2 or !hierFitsHalfSlot(n_elems, hier_g, wire_mode, self.max_bytes)) return error.InvalidChunkSize;
+        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
+        const held_n = try self.holdAllLinks(null, true);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(null, held_n) catch {};
+        var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+        for (0..self.world) |r| {
+            const args = abi.Hix2P2pAllReduceMhcArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = in_vas[r],
+                .out_va = 0,
+                .res_va = res_vas[r],
+                .gates_va = gates_vas[r],
+                .n_elems = @intCast(n_elems),
+                .n_blocks = nblocks,
+                .hidden = @intCast(hidden),
+                .res_is_f32 = @intFromBool(res_is_f32),
+                .pad = (wire_mode & 7) | (cfg_g << 4),
+                .pad1 = 0,
+            };
+            wait_qs[r] = try self.dispatchCollectiveKernel(r, self.ar_hier_mhc_f16[r].?, nblocks, std.mem.asBytes(&args), null, null, true, slot_idx);
+        }
+        for (0..self.world) |r| {
+            try self.device.waitSignal(wait_qs[r], &self.sigs[r], 65_000_000_000);
+        }
+        try self.checkAbort();
+        released = true;
+        try self.releaseAllLinks(null, held_n);
     }
 
     /// Experimental `coded_u4` hierarchical helper (rounds island subtotals to FP16 before
@@ -1921,6 +1975,85 @@ pub fn runP2pSelfTest(
             try out.print("[P2P_20MB] {s} (W={d}, n={d}, {d} iters): min={d:.3} ms p50={d:.3} ms p99={d:.3} ms max_abs={e:.3} rank_diff_bytes={d} aborts=0\n", .{
                 ml.label, w, big_n, big_iters, min_ms, p50_ms, p99_ms, max_abs, diff_bytes,
             });
+        }
+
+        if (big_grp.ar_hier_mhc_f16[0] != null) {
+            const mhc_m: usize = 179;
+            const mhc_h: usize = 5120;
+            const mhc_n: usize = mhc_m * mhc_h;
+            const res_elems: usize = mhc_m * 4 * mhc_h;
+            const gates_elems: usize = mhc_m * 24;
+            var res_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var gates_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var res_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var gates_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            for (0..w) |r| {
+                res_bufs[r] = try device.allocMem(@intCast(r), res_elems * 4, mem_kind);
+                gates_bufs[r] = try device.allocMem(@intCast(r), gates_elems * 4, mem_kind);
+                res_vas[r] = res_bufs[r].va;
+                gates_vas[r] = gates_bufs[r].va;
+            }
+            defer for (0..w) |r| {
+                device.freeMem(res_bufs[r]);
+                device.freeMem(gates_bufs[r]);
+            };
+            const h_res_init = try allocator.alloc(f32, res_elems);
+            defer allocator.free(h_res_init);
+            const h_res_got0 = try allocator.alloc(f32, res_elems);
+            defer allocator.free(h_res_got0);
+            const h_res_gotr = try allocator.alloc(f32, res_elems);
+            defer allocator.free(h_res_gotr);
+            const h_gates = try allocator.alloc(f32, gates_elems);
+            defer allocator.free(h_gates);
+            for (0..res_elems) |i| {
+                const v: i32 = @intCast((i * 19 + 5) % 101);
+                h_res_init[i] = @as(f32, @floatFromInt(v - 50)) * 0.01;
+            }
+            for (0..mhc_m) |mi| {
+                const base = mi * 24;
+                for (0..4) |j| h_gates[base + j] = 0.25;
+                for (0..4) |j| h_gates[base + 4 + j] = 0.1 + @as(f32, @floatFromInt(j)) * 0.05;
+                for (0..16) |k| h_gates[base + 8 + k] = if ((k / 4) == (k % 4)) 0.85 else 0.05;
+            }
+            for (0..w) |r| try device.copyH2D(gates_bufs[r], 0, std.mem.sliceAsBytes(h_gates));
+            const mhc_modes = [_]struct { label: []const u8, mode: u32, tol: f64 }{
+                .{ .label = "mhc_mode3_f16wire", .mode = 3, .tol = 0.05 },
+                .{ .label = "mhc_mode4_i8g32_3hop", .mode = 4, .tol = 0.25 },
+                .{ .label = "mhc_mode5_i8f16s_3hop", .mode = 5, .tol = 0.25 },
+            };
+            for (mhc_modes) |mm| {
+                for (0..w) |r| try device.copyH2D(res_bufs[r], 0, std.mem.sliceAsBytes(h_res_init));
+                try big_grp.allReduceMhcCombineModeExperimentalF16(big_in_vas[0..w], res_vas[0..w], gates_vas[0..w], mhc_m, mhc_h, true, mm.mode);
+                try device.copyD2H(std.mem.sliceAsBytes(h_res_got0), res_bufs[0], 0);
+                var mhc_max_abs: f64 = 0.0;
+                for (0..mhc_n) |idx_e| {
+                    const mi = idx_e / mhc_h;
+                    const di = idx_e % mhc_h;
+                    var dv: f64 = 0.0;
+                    for (0..w) |r| dv += @as(f64, @floatCast(@as(f16, @floatCast(detPatternF64(r, idx_e)))));
+                    if (mm.mode == 3) dv = @as(f64, @floatCast(@as(f16, @floatCast(dv))));
+                    const gbase = mi * 24;
+                    for (0..4) |j| {
+                        var acc: f64 = @as(f64, h_gates[gbase + 4 + j]) * dv;
+                        for (0..4) |i| {
+                            acc += @as(f64, h_gates[gbase + 8 + i * 4 + j]) * @as(f64, h_res_init[(mi * 4 + i) * mhc_h + di]);
+                        }
+                        const got_v: f64 = @floatCast(h_res_got0[(mi * 4 + j) * mhc_h + di]);
+                        mhc_max_abs = @max(mhc_max_abs, @abs(got_v - acc));
+                    }
+                }
+                var mhc_diff_ranks: usize = 0;
+                for (1..w) |r| {
+                    try device.copyD2H(std.mem.sliceAsBytes(h_res_gotr), res_bufs[r], 0);
+                    for (h_res_got0, h_res_gotr) |a, b| {
+                        if (a != b) mhc_diff_ranks += 1;
+                    }
+                }
+                try out.print("[P2P_MHC] {s} (W={d}, m={d}, H={d}): max_abs={e:.3} rank_diff_elems={d}\n", .{
+                    mm.label, w, mhc_m, mhc_h, mhc_max_abs, mhc_diff_ranks,
+                });
+                if (mhc_max_abs > mm.tol or mhc_diff_ranks != 0) return error.VerificationFailed;
+            }
         }
     }
     try out.flush();
