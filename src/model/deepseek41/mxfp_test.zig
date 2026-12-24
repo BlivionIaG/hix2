@@ -377,6 +377,8 @@ pub fn runTestDeepSeekMxfp(
         } else |_| {}
         if (device.getKernel(module, "hix2_mxfp4_gemm_64x128_f16")) |_| {
             try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm_64x128, "hix2_mxfp4_gemm_64x128_f16", 65, 131, 96);
+        } else |_| {}
+        if (device.getKernel(module, "hix2_mxfp8_w8a16_gemm_64x128")) |_| {
             try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm_64x128, "hix2_mxfp8_w8a16_gemm_64x128", 65, 131, 96);
         } else |_| {}
     } else {

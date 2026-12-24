@@ -4342,9 +4342,11 @@ fn benchTrellisMxMetalGate3(
         try out.print("  DSV41_MXFP8_SH13_W13: m1={d:.3} w1={d:.3} (40L={d:.2}ms) | m6={d:.3} w1={d:.3} (40L={d:.2}ms)\n", .{ sw1_ms, sw1w_ms, @min(sw1_ms, sw1w_ms) * 40.0, sw6_ms, sw6w_ms, @min(sw6_ms, sw6w_ms) * 40.0 });
     }
     if (k_mx_gemm64) |kg64| {
+        const k_mx_gemm128 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x128") catch null;
         const pf4k_a = try arena.alloc(4096 * 8192 * 2, 256);
         const pf4k_c = try arena.alloc(4096 * 32768 * 2, 256);
         var pf_tot_ms: f64 = 0;
+        var pf128_tot_ms: f64 = 0;
         try out.print("  DSV41_MXFP8_PF_M4096:", .{});
         for (dsv_shapes, 0..) |sh, si| {
             const rep: usize = if (si == 1) 2 else 1;
@@ -4364,9 +4366,22 @@ fn benchTrellisMxMetalGate3(
             try device.waitSignal(q, sig, 10_000_000_000);
             const pms = @as(f64, @floatFromInt(tp.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 2.0);
             pf_tot_ms += pms;
-            try out.print(" [{d}x{d}]x{d}={d:.2}", .{ sh[0], sh[1], rep, pms });
+            if (k_mx_gemm128) |kg128| {
+                try device.submitKernelEx(q, kg128, .{ (sh[0] + 127) / 128, 4096 / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pa), null, .{ .flush_doorbell = false });
+                try device.submitBarrier(q, &.{}, sig);
+                try device.waitSignal(q, sig, 10_000_000_000);
+                const tp128 = std.Io.Timestamp.now(io, .awake);
+                for (0..2 * rep) |_| try device.submitKernelEx(q, kg128, .{ (sh[0] + 127) / 128, 4096 / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pa), null, .{ .flush_doorbell = false });
+                try device.submitBarrier(q, &.{}, sig);
+                try device.waitSignal(q, sig, 10_000_000_000);
+                const pms128 = @as(f64, @floatFromInt(tp128.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 2.0);
+                pf128_tot_ms += pms128;
+                try out.print(" [{d}x{d}]x{d}={d:.2}/{d:.2}", .{ sh[0], sh[1], rep, pms, pms128 });
+            } else {
+                try out.print(" [{d}x{d}]x{d}={d:.2}", .{ sh[0], sh[1], rep, pms });
+            }
         }
-        try out.print(" | SUM_40L={d:.1}ms\n", .{pf_tot_ms * 40.0});
+        try out.print(" | SUM_40L={d:.1}/{d:.1}ms\n", .{ pf_tot_ms * 40.0, pf128_tot_ms * 40.0 });
     }
     const k_woa_pf = device.getKernel(mxfp_mod, "hix2_mxfp8_wo_a_gemm") catch null;
     if (k_woa_pf) |kwp| {
