@@ -3214,30 +3214,33 @@ __device__ __forceinline__ void kir_mxfp4_gemv_f16_m8_impl(Hix2Mxfp4GemmArgs arg
         G_CPTR(uint4) b_q4 = reinterpret_cast<G_CPTR(uint4)>(args.b_q_va) + static_cast<uint64_t>(n) * groups;
         G_CPTR(uint8_t) s_row = b_sc + static_cast<uint64_t>(n) * groups;
         G_CPTR(uint32_t) a_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.a_va);
+        const uint32_t a_stride_u32 = K >> 1;
         for (uint32_t g = lane; g < groups; g += 32u) {
             const uint4 bw = mxfp_load_u128(b_q4 + g, use_slc);
             const float w_scale = mxfp_ue8m0_to_f32<false>(s_row[g]);
-            const uint32_t bwords[4] = {bw.x, bw.y, bw.z, bw.w};
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+            auto step_p = [&](uint32_t wp, uint32_t p_idx) __attribute__((always_inline)) {
                 uint32_t dq[4];
-                mxfp4_dequant_8_f16(bwords[p], dq);
+                mxfp4_dequant_8_f16(wp, dq);
+                G_CPTR(uint32_t) ar = a_u32 + static_cast<uint64_t>(g) * 16u + p_idx * 4u;
                 #pragma unroll
                 for (uint32_t m = 0u; m < 8u; ++m) {
                     if (m < m_lim) {
-                        const uint64_t a_off =
-                            ((static_cast<uint64_t>(m) * K + static_cast<uint64_t>(g) * 32u) >> 1) +
-                            static_cast<uint64_t>(p) * 4u;
-                        const uint4 av = *reinterpret_cast<G_CPTR(uint4)>(a_u32 + a_off);
+                        const uint4 av = *reinterpret_cast<G_CPTR(uint4)>(ar);
                         float d = 0.0f;
                         d = hix2_dot2_u32(dq[0], av.x, d);
                         d = hix2_dot2_u32(dq[1], av.y, d);
                         d = hix2_dot2_u32(dq[2], av.z, d);
                         d = hix2_dot2_u32(dq[3], av.w, d);
                         acc[m] = fmaf(d, w_scale, acc[m]);
+                        asm volatile("" : "+v"(acc[m]));
                     }
+                    ar += a_stride_u32;
                 }
-            }
+            };
+            step_p(bw.x, 0u);
+            step_p(bw.y, 1u);
+            step_p(bw.z, 2u);
+            step_p(bw.w, 3u);
         }
     } else {
         G_CPTR(uint8_t) b_q8 = reinterpret_cast<G_CPTR(uint8_t)>(args.b_q_va);
@@ -3269,11 +3272,10 @@ __device__ __forceinline__ void kir_mxfp4_gemv_f16_m8_impl(Hix2Mxfp4GemmArgs arg
                 }
                 uint32_t dq[4];
                 mxfp4_dequant_8_f16(w, dq);
-                const uint32_t k_off = g * 32u + p * 8u;
+                G_CPTR(uint16_t) ar = a16 + static_cast<uint64_t>(g) * 32u + p * 8u;
                 #pragma unroll
                 for (uint32_t m = 0u; m < 8u; ++m) {
                     if (m < m_lim) {
-                        G_CPTR(uint16_t) ar = a16 + static_cast<uint64_t>(m) * K + k_off;
                         float d = 0.0f;
                         #pragma unroll
                         for (int i = 0; i < 4; ++i) {
@@ -3282,7 +3284,9 @@ __device__ __forceinline__ void kir_mxfp4_gemv_f16_m8_impl(Hix2Mxfp4GemmArgs arg
                             d = hix2_dot2_u32(dq[i], aw, d);
                         }
                         acc[m] = fmaf(d, w_scale, acc[m]);
+                        asm volatile("" : "+v"(acc[m]));
                     }
+                    ar += K;
                 }
             }
         }
