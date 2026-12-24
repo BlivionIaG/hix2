@@ -908,6 +908,34 @@ pub fn computeQwen4MaxSlots(
     kv_host_tokens: usize,
     user_max_active_seqs: usize,
 ) usize {
+    return computeQwen4MaxSlotsEx(
+        mc,
+        est_per_slot_bytes,
+        avail_state_vram,
+        max_seq,
+        kv_mode,
+        tp_world,
+        want_mtp,
+        want_mtp,
+        kv_resident_tokens,
+        kv_host_tokens,
+        user_max_active_seqs,
+    );
+}
+
+pub fn computeQwen4MaxSlotsEx(
+    mc: *const model_config.ModelConfig,
+    est_per_slot_bytes: u64,
+    avail_state_vram: u64,
+    max_seq: u32,
+    kv_mode: kv_conv_pager.KvCacheMode,
+    tp_world: u32,
+    want_mtp: bool,
+    has_spec_verify: bool,
+    kv_resident_tokens: u32,
+    kv_host_tokens: usize,
+    user_max_active_seqs: usize,
+) usize {
     const q4_max_slots_cap: usize = if (kv_resident_tokens > 0)
         @max(@as(usize, 1), user_max_active_seqs)
     else if (tp_world >= 2)
@@ -918,7 +946,7 @@ pub fn computeQwen4MaxSlots(
     const kv_blk_bytes = qwen4_runner.weights.computeKvBytesPerBlockTp(mc, kv_mode, tp_world, want_mtp);
     const full_kv_per_slot: u64 = @as(u64, num_blocks_per_seq) * kv_blk_bytes;
     const non_kv_per_slot: u64 = est_per_slot_bytes -| full_kv_per_slot;
-    const fitting_slots: usize = if (computeQwen4StreamSizing(mc, max_seq, kv_mode, tp_world, want_mtp, kv_resident_tokens, kv_host_tokens, user_max_active_seqs)) |ss| blk: {
+    const fitting_slots: usize = if (computeQwen4StreamSizingEx(mc, max_seq, kv_mode, tp_world, want_mtp, has_spec_verify, kv_resident_tokens, kv_host_tokens, user_max_active_seqs)) |ss| blk: {
         if (non_kv_per_slot > 0 and avail_state_vram >= ss.vram_bytes) {
             const fit_u: usize = @intCast((avail_state_vram -| ss.vram_bytes) / non_kv_per_slot);
             break :blk @max(@as(usize, 1), fit_u);
@@ -1591,7 +1619,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                     auto_pl.offloaded_weights_bytes +| (@as(u64, est_off.moe_offload_vram_mb) * 1024 * 1024)
                 else
                     auto_pl.full_weights_bytes;
-                var est_max_seqs = computeQwen4MaxSlots(
+                var est_max_seqs = computeQwen4MaxSlotsEx(
                     &pack_info.mc,
                     q4_est_full.per_slot_bytes,
                     q4_avail_vram -| (est_w_active +| q4_target_scratch),
@@ -1599,6 +1627,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                     eff_kv_mode,
                     c.tp_world,
                     want_q4_mtp,
+                    has_q4_spec_verify,
                     eff_kv_resident_tokens,
                     c.kv_host_tokens,
                     c.max_active_seqs,
@@ -1724,7 +1753,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_full_kv_per_slot: u64 = q4_full_kv_est;
     const q4_non_kv_per_slot: u64 = q4_non_kv_est;
     const q4_avail_state: u64 = q4_avail_vram -| q4_fixed;
-    var q4_max_seqs: usize = computeQwen4MaxSlots(
+    var q4_max_seqs: usize = computeQwen4MaxSlotsEx(
         &pack_info.mc,
         q4_est_full.per_slot_bytes,
         q4_avail_state,
@@ -1732,6 +1761,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         eff_kv_mode,
         c.tp_world,
         want_q4_mtp,
+        has_q4_spec_verify,
         eff_kv_resident_tokens,
         c.kv_host_tokens,
         c.max_active_seqs,
@@ -5355,6 +5385,18 @@ test "computeQwen4StreamSizingEx shares MTP stage buffer and shrinks ring when s
     try std.testing.expectEqual(@as(usize, 2128), ss_c4.main.n_ring_slots);
     try std.testing.expect(ss_c1.main.n_ring_slots < ss_mtp.main.n_ring_slots);
     try std.testing.expect(ss_c4.main.n_ring_slots < ss_mtp.main.n_ring_slots);
+
+    // Non-MTP speculators (DFlash2/SoloSpec: want_mtp=false, has_spec_verify=true) must reserve the verifier ring.
+    const ss_df2 = computeQwen4StreamSizingEx(&mc, 262_144, .int8_per32, 2, false, true, 16_384, 0, 1).?;
+    try std.testing.expectEqual(@as(usize, 3160), ss_df2.main.n_ring_slots);
+    try std.testing.expect(ss_df2.vram_bytes > ss_c1.vram_bytes);
+    const num_blks: u64 = (262_144 + 15) / 16 + 2;
+    const kv_blk = qwen4_runner.weights.computeKvBytesPerBlockTp(&mc, .int8_per32, 2, false);
+    const non_kv_per_slot: u64 = 64 * 1024 * 1024;
+    const per_slot = num_blks * kv_blk + non_kv_per_slot;
+    const avail_tight = ss_df2.vram_bytes + non_kv_per_slot;
+    try std.testing.expectEqual(@as(usize, 1), computeQwen4MaxSlotsEx(&mc, per_slot, avail_tight, 262_144, .int8_per32, 2, false, true, 16_384, 0, 4));
+    try std.testing.expect(computeQwen4MaxSlotsEx(&mc, per_slot, avail_tight, 262_144, .int8_per32, 2, false, false, 16_384, 0, 4) > 1);
 }
 
 test "resolveGlimmerBudget keeps omitted context >= 128K or fails preflight" {

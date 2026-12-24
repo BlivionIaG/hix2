@@ -4794,7 +4794,9 @@ pub fn initRankResources(
     const use_qsa_stream = (weights.num_qsa_layers > 0 and !use_qsa_ws and cfg.kv_resident_tokens > 0);
     const blk_bytes = KvPagerMod.bytesPerBlock(cfg.kv_mode, h_kv, D, blk_sz);
     const has_spec_verify = (cfg.speculator_mode != .none) and
-        (cfg.speculator_mode == .dflash2 or cfg.speculator_mode == .solospec or cfg.mtp_model_path != null or weights.mtp != null);
+        (cfg.speculator_mode == .dflash2 or cfg.speculator_mode == .solospec or
+            (cfg.speculator_mode == .auto and cfg.solospec_adapter_path != null) or
+            cfg.mtp_model_path != null or weights.mtp != null);
     const total_host_qsa = weights.num_qsa_layers + @as(usize, if (cfg.speculator_mode != .none and (cfg.speculator_mode == .mtp or weights.mtp != null)) 1 else 0);
     const stream_plan_opt: ?qsa_kvstream_mod.StreamPlan = if (use_qsa_stream)
         qsa_kvstream_mod.planFromParamsEx(
