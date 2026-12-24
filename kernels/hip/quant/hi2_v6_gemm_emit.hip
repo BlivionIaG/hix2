@@ -240,7 +240,7 @@ void hix2_v6_gemv_a8_soa_fast_grouped(Hix2V5GemvA8GroupedArgs args) {
     v6_gemv_a8_soa_fast_grouped_impl(args);
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 12)))
 void hix2_v6_wo_a_soa_m6(Hix2V5GemvA8Args args) {
     v6_gemv_a8_wo_a_soa_impl(args);
 }

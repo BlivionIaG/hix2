@@ -6179,14 +6179,14 @@ __device__ __forceinline__ void v6_gemv_a8_soa_fast_grouped_impl(Hix2V5GemvA8Gro
         args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
 }
 
-// Batched contiguous o_groups HI2-v6 SoA GEMV for decode/verify wo_a (m_tokens <= 8).
+// Batched contiguous o_groups HI2-v6 SoA GEMV for decode/verify wo_a (m_tokens <= 6).
 // Grid: (o_rank / 16, o_groups_loc, 1), Block: (128, 1, 1).
 __device__ __forceinline__ void v6_gemv_a8_wo_a_soa_impl(Hix2V5GemvA8Args args) {
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t g = static_cast<uint32_t>(blockIdx.y);
     const uint32_t o_groups = hix2_readfirst_u32(args.expert_mod);
     const uint32_t m_tot = hix2_readfirst_u32(args.m_tokens);
-    if (g >= o_groups || m_tot == 0u || m_tot * o_groups > 255u) return;
+    if (g >= o_groups || m_tot == 0u || m_tot > 6u || m_tot * o_groups > 255u) return;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -6197,20 +6197,21 @@ __device__ __forceinline__ void v6_gemv_a8_wo_a_soa_impl(Hix2V5GemvA8Args args) 
     const uint32_t n_rt = hix2_readfirst_u32(desc->r_total / HIX2_HI2V6_TILE_H);
     if (rt >= n_rt) return;
 
-    for (uint32_t m_base = 0u; m_base < m_tot; m_base += 6u) {
-        const uint32_t m_cnt = (m_tot - m_base < 6u) ? (m_tot - m_base) : 6u;
-        uint32_t op_lo = 0u, op_hi = 0u;
-        #pragma unroll
-        for (uint32_t m = 0u; m < 6u; ++m) {
-            const uint32_t pid = (m < m_cnt) ? ((m_base + m) * o_groups + g) : 0u;
-            if (m < 4u) op_lo |= (pid & 0xFFu) << (m * 8u);
-            else op_hi |= (pid & 0xFFu) << ((m - 4u) * 8u);
-        }
-        v6_gemv_a8_multi_soa_exec<6, true>(
-            desc, rt, wave, lane, m_cnt, 0u, op_lo, op_hi, op_lo, op_hi,
-            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, args.use_slc);
-        if (m_base + 6u < m_tot) __syncthreads();
+    uint32_t op_lo = 0u, op_hi = 0u;
+    #pragma unroll
+    for (uint32_t m = 0u; m < 6u; ++m) {
+        const uint32_t pid = (m < m_tot) ? (m * o_groups + g) : 0u;
+        if (m < 4u) op_lo |= (pid & 0xFFu) << (m * 8u);
+        else op_hi |= (pid & 0xFFu) << ((m - 4u) * 8u);
     }
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc) & (HIX2_V5_USE_SLC_BIT | HIX2_V5_DLC_BYPASS_BIT);
+    V6MultiRowVal mv = {};
+    v6_gemv_a8_multi_dot<6, true>(
+        desc, rt, wave, lane, m_tot, 0u, op_lo, op_hi,
+        args.x_i8_va, mv, use_slc, 0u);
+    v6_gemv_a8_multi_store<6, true>(
+        desc, rt, wave, lane, m_tot, 0u, op_lo, op_hi, op_lo, op_hi,
+        args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
 }
 
 } // namespace

@@ -6096,7 +6096,7 @@ pub const Runner = struct {
                     } else {
                         try self.sub(rk, rk.mk_opt.?.mxfp8_wo_a_gemm.?, .{ (wm.group_n + 63) / 64, (m_tokens + 63) / 64, o_groups_loc }, .{ 128, 1, 1 }, woa_args);
                     }
-                } else if (!self.is_metal and m_tokens <= 8 and o_groups_loc > 1 and
+                } else if (!self.is_metal and m_tokens <= 6 and o_groups_loc > 1 and
                     @as(u32, m_tokens) * o_groups_loc <= 255 and
                     (n_heads_loc * head_dim) == (o_groups_loc * o_grp_in) and
                     (o_rank & 15) == 0 and lay.wo_a_descs_va != 0 and
