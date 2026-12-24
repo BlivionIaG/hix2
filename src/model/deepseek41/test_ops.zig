@@ -3907,6 +3907,7 @@ fn benchTrellisMxMetalGate3(
     try device.submitBarrier(q, &.{}, sig);
     try device.waitSignal(q, sig, 5_000_000_000);
     const r6_gv_ms = @as(f64, @floatFromInt(t_r6_gv.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters)));
+    _ = r6_gv_ms;
 
     const t_r6_lp = std.Io.Timestamp.now(io, .awake);
     for (0..iters) |_| {
@@ -3933,10 +3934,9 @@ fn benchTrellisMxMetalGate3(
     const r6_m4_ms = @as(f64, @floatFromInt(t_r6_m4.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters)));
 
     try out.print(
-        "  TRELLISMX_M6_REAL34u:   bm16={d:.3}ms | gemv_fast={d:.3}ms | 2rt_m4={d:.3}ms (40L={d:.2}ms)\n",
-        .{ r6_bm_ms, r6_gv_ms, r6_m4_ms, r6_m4_ms * 40.0 },
+        "  TRELLISMX_M6_REAL34u:   bm16={d:.3}ms | 2rt_lp={d:.3}ms (40L={d:.2}) | 2rt_m4={d:.3}ms (40L={d:.2})\n",
+        .{ r6_bm_ms, r6_lp_ms, r6_lp_ms * 40.0, r6_m4_ms, r6_m4_ms * 40.0 },
     );
-    _ = r6_lp_ms;
 
     const m256_bm128 = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_bm64, M_PF, (I + 127) / 128, (H + 127) / 128, .{ 256, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, @max(1, iters / 4));
     const m256_bk128 = try runStep.timeMoE(io, device, q, sig, k_moe_bucket, k_in, k_inter, k_out_acc, k_bk128, M_PF, (I + 63) / 64, (H + 63) / 64, .{ 256, 1, 1 }, rids_d.va, ae_d.va, ao_d.va, sp_d.va, suh_d.va, dsvh_d.va, svh_d.va, dsuh_d.va, norm_d.va, shared_d.va, x_i8_d.va, x_sc_d.va, gate_d.va, up_d.va, routed_d.va, delta_d.va, wts_d.va, w1_dva, w3_dva, w2_dva, lut2_va, lut8_va, @max(1, iters / 4));

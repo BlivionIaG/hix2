@@ -2162,6 +2162,83 @@ static inline void tm_gemv_2rt_m1_k2_fdot(
     }
 }
 
+static inline void tm_gemv_2rt_m1_k4_sim(
+    constant Hix2Ds41TrellisMoeBucketArgs& a,
+    Hix2Ds41TrellisDesc desc,
+    uint32_t rt0,
+    uint32_t pid,
+    uint32_t tid,
+    threadgroup float (*s_acc)[32]) {
+    const uint32_t wave = tid >> 5, lane = tid & 31u, K = desc.k_cols, n_kt = K >> 4, n_k32 = K >> 5;
+    const uint32_t r = lane & 3u, n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    const uint32_t row0_a = rt0 * 16u + n0, row1_a = row0_a + 8u;
+    const uint32_t row0_b = (rt0 + 1u) * 16u + n0, row1_b = row0_b + 8u;
+    device const uint8_t* metas = reinterpret_cast<device const uint8_t*>(desc.scale_meta_va);
+    device const uint8_t* lut8 = reinterpret_cast<device const uint8_t*>(a.lut_e4m3_va);
+    device const uint32_t* base_trellis_a = reinterpret_cast<device const uint32_t*>(desc.trellis_va) + static_cast<uint64_t>(rt0) * n_kt * 32u;
+    device const uint32_t* base_trellis_b = base_trellis_a + static_cast<uint64_t>(n_kt) * 32u;
+    const uint32_t xrow = (a.x_is_pid != 0u || a.x_src_div <= 1u) ? pid : (pid / a.x_src_div);
+    device const int8_t* xp0 = reinterpret_cast<device const int8_t*>(a.x_i8_va) + static_cast<uint64_t>(xrow) * K;
+    const float xs0 = reinterpret_cast<device const float*>(a.x_sc_va)[xrow];
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    float fa0 = 0.0f, fa1 = 0.0f, fb0 = 0.0f, fb1 = 0.0f;
+
+    for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
+        const float sc0a = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row0_a) * n_k32 + col32]);
+        const float sc1a = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row1_a) * n_k32 + col32]);
+        const float sc0b = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row0_b) * n_k32 + col32]);
+        const float sc1b = tm_ue8m0_to_f32(metas[static_cast<uint64_t>(row1_b) * n_k32 + col32]);
+        const uint32_t kt0 = col32 * 2u;
+        const uint4 x4_0 = *reinterpret_cast<device const uint4*>(xp0 + kt0 * 16u);
+        const uint4 x4_1 = *reinterpret_cast<device const uint4*>(xp0 + (kt0 + 1u) * 16u);
+        const uint32_t xp_lo0 = ((r & 2u) == 0u) ? x4_0.x : x4_0.y, xp_hi0 = ((r & 2u) == 0u) ? x4_0.z : x4_0.w;
+        const uint32_t xpack_s0 = ((r & 1u) == 0u) ? ((xp_lo0 & 0xFFFFu) | ((xp_hi0 & 0xFFFFu) << 16)) : ((xp_lo0 >> 16) | (xp_hi0 & 0xFFFF0000u));
+        const uint32_t xp_lo1 = ((r & 2u) == 0u) ? x4_1.x : x4_1.y, xp_hi1 = ((r & 2u) == 0u) ? x4_1.z : x4_1.w;
+        const uint32_t xpack_s1 = ((r & 1u) == 0u) ? ((xp_lo1 & 0xFFFFu) | ((xp_hi1 & 0xFFFFu) << 16)) : ((xp_lo1 >> 16) | (xp_hi1 & 0xFFFF0000u));
+        const float4 xf0 = float4(as_type<char4>(xpack_s0)), xf1 = float4(as_type<char4>(xpack_s1));
+
+        device const uint32_t* pA = base_trellis_a + static_cast<uint64_t>(kt0) * 32u;
+        device const uint32_t* pB = base_trellis_b + static_cast<uint64_t>(kt0) * 32u;
+        const uint32_t twA0 = pA[lane], twA1 = pA[32u + lane];
+        const uint32_t twB0 = pB[lane], twB1 = pB[32u + lane];
+        const uint32_t pA0 = simd_shuffle(twA0, prev_lane), pA1 = simd_shuffle(twA1, prev_lane);
+        const uint64_t uA0 = (static_cast<uint64_t>(pA0) << 32) | static_cast<uint64_t>(twA0);
+        const uint64_t uA1 = (static_cast<uint64_t>(pA1) << 32) | static_cast<uint64_t>(twA1);
+        const float4 wa0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 16) & 0xFFFFu));
+        const float4 wa1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 16) & 0xFFFFu));
+        const float4 wa2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA0) & 0xFFFFu));
+        const float4 wa3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uA1) & 0xFFFFu));
+        const float4 sa0 = fma(wa0, xf0, wa1 * xf1), sa1 = fma(wa2, xf0, wa3 * xf1);
+        fa0 = fma((sa0.x + sa0.y) + (sa0.z + sa0.w), sc0a, fa0);
+        fa1 = fma((sa1.x + sa1.y) + (sa1.z + sa1.w), sc1a, fa1);
+
+        const uint32_t pB0 = simd_shuffle(twB0, prev_lane), pB1 = simd_shuffle(twB1, prev_lane);
+        const uint64_t uB0 = (static_cast<uint64_t>(pB0) << 32) | static_cast<uint64_t>(twB0);
+        const uint64_t uB1 = (static_cast<uint64_t>(pB1) << 32) | static_cast<uint64_t>(twB1);
+        const float4 wb0 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 16) & 0xFFFFu));
+        const float4 wb1 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 28) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 24) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 20) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 16) & 0xFFFFu));
+        const float4 wb2 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB0) & 0xFFFFu));
+        const float4 wb3 = float4(tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 12) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 8) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1 >> 4) & 0xFFFFu), tm_lut_e4m3_f32(lut8, uint32_t(uB1) & 0xFFFFu));
+        const float4 sb0 = fma(wb0, xf0, wb1 * xf1), sb1 = fma(wb2, xf0, wb3 * xf1);
+        fb0 = fma((sb0.x + sb0.y) + (sb0.z + sb0.w), sc0b, fb0);
+        fb1 = fma((sb1.x + sb1.y) + (sb1.z + sb1.w), sc1b, fb1);
+    }
+    fa0 += simd_shuffle_xor(fa0, ushort(1)); fa0 += simd_shuffle_xor(fa0, ushort(2));
+    fa1 += simd_shuffle_xor(fa1, ushort(1)); fa1 += simd_shuffle_xor(fa1, ushort(2));
+    fb0 += simd_shuffle_xor(fb0, ushort(1)); fb0 += simd_shuffle_xor(fb0, ushort(2));
+    fb1 += simd_shuffle_xor(fb1, ushort(1)); fb1 += simd_shuffle_xor(fb1, ushort(2));
+    if (r == 0u) {
+        s_acc[wave][n0]       = fa0 * xs0;
+        s_acc[wave][n0 + 8u]  = fa1 * xs0;
+        s_acc[wave][16u + n0] = fb0 * xs0;
+        s_acc[wave][24u + n0] = fb1 * xs0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        reinterpret_cast<device uint16_t*>(a.out_va)[static_cast<uint64_t>(pid) * a.out_stride + rt0 * 16u + tid] =
+            hix2_f2h_bits(s_acc[0][tid] + s_acc[1][tid] + s_acc[2][tid] + s_acc[3][tid]);
+    }
+}
 
 // 4-wave split-K 2RT GEMV using FP32 float4 dots across K2, K3, and K4 with cnt <= 4 weight reuse.
 // Grid: (ceil(n_rt/2), max_active_u, 1), Block: (128, 1, 1)
@@ -2193,10 +2270,7 @@ kernel void hix2_ds41_trellismx_gemv_2rt_m4(
 
     if (desc.rate == HIX2_TRELLIS_RATE_K4) {
         for (uint32_t mi = 0u; mi < cnt; ++mi) {
-            const uint32_t pid = sorted_pairs[start + mi];
-            tm_gemv_m1_single_rt<4u, 32u>(a, desc, rt0, pid, lid.x, s_acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            tm_gemv_m1_single_rt<4u, 32u>(a, desc, rt0 + 1u, pid, lid.x, s_acc);
+            tm_gemv_2rt_m1_k4_sim(a, desc, rt0, sorted_pairs[start + mi], lid.x, s_acc);
             if (mi + 1u < cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         return;
