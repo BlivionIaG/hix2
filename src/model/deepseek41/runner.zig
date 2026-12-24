@@ -813,6 +813,8 @@ pub const Ds41Kernels = struct {
     v6_pf_dot4_32x128x64_blk: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_soa: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_soa_fast: ?hal.KernelDesc = null,
+    v6_pf_dot4_32x128x64_soa_fast_dual: ?hal.KernelDesc = null,
+    v6_pf_dot4_64x128x64_soa_fast: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid2: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid5: ?hal.KernelDesc = null,
     v6_pf_dot4_32x128x64_cid6: ?hal.KernelDesc = null,
@@ -974,6 +976,8 @@ pub const Ds41Kernels = struct {
             out.v6_pf_dot4_32x128x64_blk = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_blk") catch null;
             out.v6_pf_dot4_32x128x64_soa = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa") catch null;
             out.v6_pf_dot4_32x128x64_soa_fast = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast") catch null;
+            out.v6_pf_dot4_32x128x64_soa_fast_dual = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_soa_fast_dual") catch null;
+            out.v6_pf_dot4_64x128x64_soa_fast = device.getKernel(v6_mod, "hix2_v6_pf_dot4_64x128x64_soa_fast") catch null;
             out.v6_pf_dot4_32x128x64_cid2 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid2") catch null;
             out.v6_pf_dot4_32x128x64_cid5 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid5") catch null;
             out.v6_pf_dot4_32x128x64_cid6 = device.getKernel(v6_mod, "hix2_v6_pf_dot4_32x128x64_cid6") catch null;
@@ -3747,18 +3751,28 @@ pub const Runner = struct {
                     };
                     const gx13: u32 = if (use_bn128) (inter_loc + 127) / 128 else max_ctas;
                     const gy13: u32 = if (use_bn128) max_ctas else (inter_loc + 15) / 16;
-                    if (use_pf_32x128_soa) {
-                        try self.submitRdnaMoe32x128Soa(rk, mm1, gx13, max_ctas, eb.w1_cid_mask, eb.has_cb3, eb.has_blk_scales);
-                    } else {
-                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
-                    }
-
                     var mm3 = mm1;
                     mm3.descs_va = eb.w3_descs_va;
                     mm3.out_va = rk.up_buf_va;
-                    if (use_pf_32x128_soa) {
+                    const k_dual_fast_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
+                        (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
+                    const w13_dual_mask = eb.w1_cid_mask | eb.w3_cid_mask;
+                    const use_hybrid_dual_w13 = use_pf_32x128_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        w13_dual_mask != 0 and (w13_dual_mask & ~k_dual_fast_mask) == 0 and
+                        rk.k.v6_pf_dot4_64x128x64_soa_fast != null and rk.k.v6_pf_dot4_32x128x64_soa_fast_dual != null;
+                    if (use_hybrid_dual_w13) {
+                        const d13 = abi.Hix2V6GemmA8DualArgs{
+                            .base = mm1,
+                            .descs3_va = eb.w3_descs_va,
+                            .out3_va = rk.up_buf_va,
+                        };
+                        try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ 2 * gx13, max_ctas, 1 }, .{ 256, 1, 1 }, d13);
+                        try self.sub(rk, rk.k.v6_pf_dot4_32x128x64_soa_fast_dual.?, .{ 2 * gx13, max_ctas, 1 }, .{ 256, 1, 1 }, d13);
+                    } else if (use_pf_32x128_soa) {
+                        try self.submitRdnaMoe32x128Soa(rk, mm1, gx13, max_ctas, eb.w1_cid_mask, eb.has_cb3, eb.has_blk_scales);
                         try self.submitRdnaMoe32x128Soa(rk, mm3, gx13, max_ctas, eb.w3_cid_mask, eb.has_cb3, eb.has_blk_scales);
                     } else {
+                        try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm1);
                         try self.sub(rk, gk, .{ gx13, gy13, 1 }, .{ blk, 1, 1 }, mm3);
                     }
 
@@ -3830,7 +3844,18 @@ pub const Runner = struct {
                     };
                     const gx2: u32 = if (use_bn128) (h + 127) / 128 else max_ctas;
                     const gy2: u32 = if (use_bn128) max_ctas else (h + 15) / 16;
-                    if (use_pf_32x128_soa) {
+                    const use_hybrid_w2 = use_pf_32x128_soa and !eb.has_cb3 and !eb.has_blk_scales and
+                        eb.w2_cid_mask != 0 and (eb.w2_cid_mask & ~k_dual_fast_mask) == 0 and
+                        rk.k.v6_pf_dot4_64x128x64_soa_fast != null and rk.k.v6_pf_dot4_32x128x64_soa_fast_dual != null;
+                    if (use_hybrid_w2) {
+                        const d2 = abi.Hix2V6GemmA8DualArgs{
+                            .base = mm2,
+                            .descs3_va = 0,
+                            .out3_va = 0,
+                        };
+                        try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ gx2, max_ctas, 1 }, .{ 256, 1, 1 }, d2);
+                        try self.sub(rk, rk.k.v6_pf_dot4_32x128x64_soa_fast_dual.?, .{ gx2, max_ctas, 1 }, .{ 256, 1, 1 }, d2);
+                    } else if (use_pf_32x128_soa) {
                         try self.submitRdnaMoe32x128Soa(rk, mm2, gx2, max_ctas, eb.w2_cid_mask, eb.has_cb3, eb.has_blk_scales);
                     } else {
                         try self.sub(rk, gk, .{ gx2, gy2, 1 }, .{ blk, 1, 1 }, mm2);
