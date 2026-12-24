@@ -2555,7 +2555,7 @@ __device__ __forceinline__ void p2p_hier_i8_3hop_body(
         }
     }
     if (my_len > my_tail_off) {
-        G_PTR(uint16_t) self_t = reinterpret_cast<G_PTR(uint16_t)>(self_p2 + my_l2_tail_byte_off);
+        G_PTR(float) self_t = reinterpret_cast<G_PTR(float)>(self_p2 + my_l2_tail_byte_off);
         for (uint32_t i = my_tail_off + gid; i < my_len; i += gstride) {
             float acc = 0.0f;
             for (uint32_t lj = 0u; lj < G; ++lj) {
@@ -2566,16 +2566,15 @@ __device__ __forceinline__ void p2p_hier_i8_3hop_body(
                     acc += hix2_h_bits2f(src_t[i - my_tail_off]);
                 }
             }
-            const uint16_t part_h = hix2_f2h_bits(acc);
-            __builtin_nontemporal_store(part_h, self_t + (i - my_tail_off));
+            __builtin_nontemporal_store(acc, self_t + (i - my_tail_off));
             uint32_t cm = topo.cross_peer_mask;
             while (cm != 0u) {
                 const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
                 cm &= (cm - 1u);
-                G_PTR(uint16_t) dst_t = reinterpret_cast<G_PTR(uint16_t)>(
+                G_PTR(float) dst_t = reinterpret_cast<G_PTR(float)>(
                     reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[cp]) +
                     (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot_bytes + my_l2_tail_byte_off);
-                __builtin_nontemporal_store(part_h, dst_t + (i - my_tail_off));
+                __builtin_nontemporal_store(acc, dst_t + (i - my_tail_off));
             }
         }
     }
@@ -2665,9 +2664,9 @@ __device__ __forceinline__ void p2p_hier_i8_3hop_body(
             float acc = 0.0f;
             for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
                 const uint32_t src_r = isl * G + topo.local_rank;
-                G_CPTR(uint16_t) src_t = reinterpret_cast<G_CPTR(uint16_t)>(
+                G_CPTR(float) src_t = reinterpret_cast<G_CPTR(float)>(
                     mine_p2 + static_cast<uint64_t>(src_r) * max_bytes + my_l2_tail_byte_off);
-                acc += hix2_h_bits2f(src_t[i - my_tail_off]);
+                acc += src_t[i - my_tail_off];
             }
             const uint16_t fv = hix2_f2h_bits(acc);
             emit_tail_elem(my_start + i, fv);
@@ -2982,18 +2981,18 @@ __device__ __forceinline__ void p2p_hier_4x2_impl(
     const uint32_t chunk_elems = chunk_vecs * 8u;
     const uint64_t half_slot_bytes = (ps->max_bytes >> 1) & ~255ull;
     const uint64_t cross_max_bytes = (topo.mode == 7u)
-        ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI4GroupBytesF16s) + 96ull)
+        ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI4GroupBytesF16s) + 128ull)
         : ((topo.mode == 5u)
-            ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytesF16s) + 96ull)
+            ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytesF16s) + 128ull)
             : ((topo.mode == 4u || topo.mode == 1u)
-                ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytes) + 96ull)
+                ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytes) + 128ull)
                 : ((topo.mode == 3u)
                     ? ((((static_cast<uint64_t>(chunk_elems) * 2ull) + 15ull) & ~15ull) + hier_f16_ov_bytes(chunk_elems))
                     : ((topo.mode == 2u)
                         ? (static_cast<uint64_t>(chunk_elems) * 4ull)
                         : (((static_cast<uint64_t>(chunk_elems) / HIX2_CODED_U4_TILE_ELEMS) * HIX2_CODED_U4_TILE_BYTES) + 96ull)))));
     const uint64_t shard_max_bytes = (topo.mode == 7u)
-        ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytesF16s) + 96ull)
+        ? (((static_cast<uint64_t>(chunk_elems) / kHierI8Group) * kHierI8GroupBytesF16s) + 128ull)
         : ((topo.mode >= 4u) ? cross_max_bytes : (static_cast<uint64_t>(chunk_elems) * 2ull));
     const bool fits_half_slot = ((ps->max_bytes & 15ull) == 0ull) &&
         (half_slot_bytes >= shard_max_bytes) &&

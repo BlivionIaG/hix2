@@ -137,7 +137,7 @@ pub fn hierF16OvBytes(chunk_elems: u64) u64 {
 }
 
 /// Hierarchical cross-island wire-mode selector:
-/// Uses FP16 cross-island wire with FP32 overflow sideband (`mode=3`) by default
+/// Uses FP16 cross-island wire with FP32 accumulation and a per-vector overflow ballot mask (scaled FP16 values) (`mode=3`) by default
 /// (ascending island-tree FP32 accumulation, `rank_diff_bytes == 0`), and strict
 /// FP32 cross-island wire (`mode=2`) when `hier_prefill_mode == .raw`.
 pub fn selectHierWireMode(
@@ -152,9 +152,9 @@ pub fn selectHierWireMode(
 
 pub fn hierCrossMaxBytes(chunk_elems: u64, wire_mode: u32) u64 {
     return switch (wire_mode) {
-        7 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I4_F16S_GROUP_BYTES + 96,
-        5 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_F16S_GROUP_BYTES + 96,
-        4, 1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 96,
+        7 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I4_F16S_GROUP_BYTES + 128,
+        5 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_F16S_GROUP_BYTES + 128,
+        4, 1 => (chunk_elems / HIER_I8_GROUP_ELEMS) * HIER_I8_GROUP_BYTES + 128,
         3 => ((chunk_elems * 2 + 15) & ~@as(u64, 15)) + hierF16OvBytes(chunk_elems),
         2 => chunk_elems * 4,
         else => (chunk_elems / policy.CODED_U4_TILE_ELEMS) * policy.CODED_U4_TILE_SLOT_BYTES + 96,
@@ -783,7 +783,7 @@ pub const TpGroup = struct {
             var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
             for (0..self.world) |r| {
                 if (use_hier) {
-                    // Default to FP16 cross-island wire with FP32 overflow sideband (mode=3); raw selects mode=2.
+                    // Default to FP16 cross-island wire with FP32 accumulation and a per-vector overflow ballot mask (scaled FP16 values) (mode=3); raw selects mode=2.
                     const wire_mode: u32 = hier_wire_mode;
                     const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
                     const args = abi.Hix2P2pAllReduceArgs{
@@ -2113,12 +2113,14 @@ pub fn runP2pSelfTest(
                 try device.copyD2H(cur_host_out0, cur_out_bufs[0], 0);
                 var max_abs_ag: f64 = 0.0;
                 var ref_peak: f64 = 0.0;
+                var ag_nonfinite: usize = 0;
                 for (0..ac.m_rows) |t| {
                     for (0..w) |r| {
                         for (0..ac.row_elems) |c| {
                             const idx = t * ac.row_elems + c;
                             const exp_f: f64 = @floatCast(@as(f16, @floatCast(detPatternF64(r, idx))));
                             const got_f: f64 = @floatCast(@as(f16, @bitCast(got0[(t * w + r) * ac.row_elems + c])));
+                            if (!std.math.isFinite(got_f)) ag_nonfinite += 1;
                             ref_peak = @max(ref_peak, @abs(exp_f));
                             max_abs_ag = @max(max_abs_ag, @abs(got_f - exp_f));
                         }
@@ -2131,9 +2133,13 @@ pub fn runP2pSelfTest(
                         if (a != b) ag_diff_bytes += 1;
                     }
                 }
-                if (ag_diff_bytes != 0) return error.VerificationFailed;
+                const rel_peak_ag: f64 = if (ref_peak > 0.0) max_abs_ag / ref_peak else 0.0;
+                const ag_err_bad = if (ref_peak > 0.0) rel_peak_ag >= 0.02 else max_abs_ag > 0.0;
+                if (ag_diff_bytes != 0 or ag_nonfinite != 0 or !std.math.isFinite(max_abs_ag) or ag_err_bad) {
+                    return error.VerificationFailed;
+                }
                 try out.print("[PASS] p2p_ag_i8_f16 (W={d}, m={d}, row_elems={d}): fp16_p50={d:.3}ms i8_p50={d:.3}ms max_abs={e:.3} rel_peak={e:.3} rank_diff_bytes=0\n", .{
-                    w, ac.m_rows, ac.row_elems, fp16_p50_ms, i8_p50_ms, max_abs_ag, if (ref_peak > 0.0) max_abs_ag / ref_peak else 0.0,
+                    w, ac.m_rows, ac.row_elems, fp16_p50_ms, i8_p50_ms, max_abs_ag, rel_peak_ag,
                 });
             }
         }
@@ -2666,7 +2672,7 @@ test "deriveHierGroupSize detects balanced PCIe bus and NUMA islands" {
 }
 
 test "selectHierWireMode defaults auto to mode=3 and raw to mode=2, and hierFitsHalfSlot matches HIP layout" {
-    // Auto selects FP16 cross-island wire with FP32 overflow sideband (mode=3); raw selects strict FP32 (mode=2).
+    // Auto selects FP16 cross-island wire with FP32 accumulation and a per-vector overflow ballot mask (scaled FP16 values) (mode=3); raw selects strict FP32 (mode=2).
     try std.testing.expectEqual(@as(u32, 3), selectHierWireMode(.auto, .auto, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 3), selectHierWireMode(.auto, .u4, 2048 * 5120));
     try std.testing.expectEqual(@as(u32, 2), selectHierWireMode(.raw, .u4, 2048 * 5120));

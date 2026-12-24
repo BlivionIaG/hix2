@@ -1392,8 +1392,8 @@ pub const Runner = struct {
         tot += h * 2 + 256; // hidden_last
         const verify_cap: usize = if (has_mtp) mtp_mod.MAX_DRAFT_BLOCK + 1 else 1;
         const head_vocab_loc: usize = if (plan.head_sharded) mc.vocab_size / @max(tp_world, 1) else if (tp_rank == 0) mc.vocab_size else 0;
+        tot += verify_cap * h * 2 + 256; // hidden_last verify extension (all ranks for mega HIX2_DSV41_MEGA=1)
         if (head_vocab_loc > 0) {
-            tot += verify_cap * h * 2 + 256; // hidden_last verify extension
             tot += verify_cap * head_vocab_loc * 4 + 256; // logits f32
             tot += verify_cap * 4 + 64; // argmax_val_s
         }
@@ -1657,7 +1657,7 @@ pub const Runner = struct {
             const routed_out_va = (try arena.alloc(m * tk * h * 2, 256)).va;
             const shared_out_va = (try arena.alloc(m * h * 2, 256)).va;
             const head_vocab_loc: usize = w_r.tp_plan.head_vocab_local;
-            const hidden_last_va = (try arena.alloc((if (head_vocab_loc > 0) verify_cap else 1) * h * 2, 256)).va;
+            const hidden_last_va = (try arena.alloc(verify_cap * h * 2, 256)).va;
             const logits_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * head_vocab_loc * 4, 256) else .{ .va = 0, .offset = 0, .size = 0 };
             const argmax_val_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * 4 + 64, 64) else .{ .va = 0, .offset = 0, .size = 0 };
             const next_tok_s = try arena.alloc(verify_cap * 4 + 64, 64);
