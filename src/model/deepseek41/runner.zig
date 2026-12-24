@@ -1942,7 +1942,7 @@ pub const Runner = struct {
 
     pub fn deinit(self: *Runner) void {
         self.cancelPrefetchEngram();
-        for (&self.engram_async_slots) |*st| st.join();
+        for (&self.engram_async_slots) |*st| st.deinit();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.verify_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.mega_sessions) |*ms| ms.deinit();
@@ -1994,6 +1994,14 @@ pub const Runner = struct {
     }
 
     const AsyncEngramState = struct {
+        io: std.Io = std.Io.Threaded.global_single_threaded.io(),
+        mu: std.Io.Mutex = .init,
+        cv: std.Io.Condition = .init,
+        has_job: bool = false,
+        job_done: bool = true,
+        stop_req: bool = false,
+        worker: ?std.Thread = null,
+
         er: *engram_mod.EngramRuntimeData = undefined,
         ea_host: [*]u8 = undefined,
         raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
@@ -2007,7 +2015,26 @@ pub const Runner = struct {
         m_tokens: usize = 0,
         ready: [engram_mod.MAX_ENGRAM_LAYERS]std.atomic.Value(bool) = @splat(std.atomic.Value(bool).init(false)),
         err: ?anyerror = null,
-        thread: ?std.Thread = null,
+
+        fn workerMain(st: *@This()) void {
+            while (true) {
+                st.mu.lockUncancelable(st.io);
+                while (!st.has_job and !st.stop_req) {
+                    st.cv.waitUncancelable(st.io, &st.mu);
+                }
+                const should_stop = st.stop_req and !st.has_job;
+                if (!should_stop) st.has_job = false;
+                st.mu.unlock(st.io);
+                if (should_stop) return;
+
+                st.run();
+
+                st.mu.lockUncancelable(st.io);
+                st.job_done = true;
+                st.cv.broadcast(st.io);
+                st.mu.unlock(st.io);
+            }
+        }
 
         fn run(st: *@This()) void {
             for (0..st.er.layout.n_layers) |es| {
@@ -2046,10 +2073,25 @@ pub const Runner = struct {
             if (st.err) |e| return e;
         }
 
+        fn waitIdle(st: *@This()) void {
+            if (st.worker == null) return;
+            st.mu.lockUncancelable(st.io);
+            while (!st.job_done) st.cv.waitUncancelable(st.io, &st.mu);
+            st.mu.unlock(st.io);
+        }
+
         fn join(st: *@This()) void {
-            if (st.thread) |th| {
+            st.waitIdle();
+        }
+
+        fn deinit(st: *@This()) void {
+            if (st.worker) |th| {
+                st.mu.lockUncancelable(st.io);
+                st.stop_req = true;
+                st.cv.broadcast(st.io);
+                st.mu.unlock(st.io);
                 th.join();
-                st.thread = null;
+                st.worker = null;
             }
         }
     };
@@ -2105,20 +2147,32 @@ pub const Runner = struct {
             rank_raw_q_s[ri] = rk.engram_raw_q_s[buf_idx];
             rank_raw_sc_s[ri] = rk.engram_raw_sc_s[buf_idx];
         }
-        out_state.* = .{
-            .er = er,
-            .ea_host = ea_host,
-            .raw_q_s = rk0.engram_raw_q_s[buf_idx],
-            .raw_sc_s = rk0.engram_raw_sc_s[buf_idx],
-            .n_ranks = self.ranks.len,
-            .rank_ea_hosts = rank_ea_hosts,
-            .rank_raw_q_s = rank_raw_q_s,
-            .rank_raw_sc_s = rank_raw_sc_s,
-            .row_ids_base = self.engram_row_ids_host[row_base_off..].ptr,
-            .slot_stride = slot_stride,
-            .m_tokens = m_tokens,
-        };
-        out_state.thread = try std.Thread.spawn(.{}, AsyncEngramState.run, .{out_state});
+        out_state.waitIdle();
+        if (out_state.worker == null) {
+            out_state.stop_req = false;
+            out_state.has_job = false;
+            out_state.job_done = true;
+            out_state.worker = try std.Thread.spawn(.{}, AsyncEngramState.workerMain, .{out_state});
+        }
+        out_state.er = er;
+        out_state.ea_host = ea_host;
+        out_state.raw_q_s = rk0.engram_raw_q_s[buf_idx];
+        out_state.raw_sc_s = rk0.engram_raw_sc_s[buf_idx];
+        out_state.n_ranks = self.ranks.len;
+        out_state.rank_ea_hosts = rank_ea_hosts;
+        out_state.rank_raw_q_s = rank_raw_q_s;
+        out_state.rank_raw_sc_s = rank_raw_sc_s;
+        out_state.row_ids_base = self.engram_row_ids_host[row_base_off..].ptr;
+        out_state.slot_stride = slot_stride;
+        out_state.m_tokens = m_tokens;
+        out_state.err = null;
+        for (&out_state.ready) |*r| r.store(false, .monotonic);
+
+        out_state.mu.lockUncancelable(out_state.io);
+        out_state.job_done = false;
+        out_state.has_job = true;
+        out_state.cv.signal(out_state.io);
+        out_state.mu.unlock(out_state.io);
         return true;
     }
 
@@ -8096,7 +8150,7 @@ pub const Runner = struct {
         const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
         const graph_taps = (self.dspark_taps_va != 0);
         const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
-        const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or (use_graph and self.ranks.len == 1)));
+        const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
         var active_buf: u1 = 0;
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
