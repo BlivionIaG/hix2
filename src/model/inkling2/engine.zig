@@ -2025,7 +2025,8 @@ pub const ContinuousBatchEngine = struct {
         var sl = &self.slots[slot_idx];
         try sl.generated.append(self.allocator, tok);
         const hit_eos = self.eos.contains(sl.eos_token_id, tok);
-        const done = hit_eos or (sl.generated.items.len >= sl.max_new_tokens);
+        const hit_len = (sl.generated.items.len >= sl.max_new_tokens) or (@as(usize, sl.seq_pos) >= self.m.pager.max_seq_len);
+        const done = hit_eos or hit_len;
         const fr: []const u8 = if (hit_eos) "stop" else if (done) "length" else "";
 
         try self.deltas.append(self.allocator, .{
@@ -2421,7 +2422,7 @@ pub const ContinuousBatchEngine = struct {
             const ctok = ver_out[ci];
             commit_n += 1;
             const hit_eos = if (sl.eos_token_id) |eid| ctok == eid else false;
-            const hit_len = (sl.generated.items.len + commit_n >= sl.max_new_tokens);
+            const hit_len = (sl.generated.items.len + commit_n >= sl.max_new_tokens) or (pos_before + commit_n >= self.m.pager.max_seq_len);
             if (hit_eos or hit_len) {
                 finished_in_spec = true;
                 break;
