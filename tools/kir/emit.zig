@@ -1632,6 +1632,24 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    hix2_kir::kir_v6_pf_dot4_32x128x64_soa_impl<-1>(args);
         \\}
         \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 16)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_32x128x64_soa_fast_dual(Hix2V6GemmA8DualArgs args) {
+        \\    hix2_kir::kir_v6_pf_dot4_bm_soa_fast_dual_impl<32>(args);
+        \\}
+        \\
+        \\#if defined(HIX2_RDNA3)
+        \\extern "C" __global__ __launch_bounds__(256)
+        \\#else
+        \\extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8)))
+        \\#endif
+        \\void hix2_v6_pf_dot4_64x128x64_soa_fast(Hix2V6GemmA8DualArgs args) {
+        \\    hix2_kir::kir_v6_pf_dot4_bm_soa_fast_dual_impl<64>(args);
+        \\}
+        \\
     );
 
     return buf.toOwnedSlice(allocator);
