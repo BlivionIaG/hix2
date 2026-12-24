@@ -242,6 +242,7 @@ pub const TpGroup = struct {
     numa_nodes: [abi.HIX2_TP_MAX_WORLD]i32,
     ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ag_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ag_island_u32: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
@@ -421,6 +422,7 @@ pub const TpGroup = struct {
             self.ar_hier_mhc_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allreduce_mhc_combine_f16") catch null;
             self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.ag_hier_f16[r] = device.getKernel(mod, "hix2_p2p_hier_4x2_allgather_rows_f16") catch null;
+            self.ag_island_u32[r] = device.getKernel(mod, "hix2_p2p_island_host_gather_u32") catch null;
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
 
@@ -1375,6 +1377,74 @@ pub const TpGroup = struct {
     ) !void {
         const n_u16 = try std.math.mul(usize, n_u32_per_rank, 2);
         try self.submitAllGatherF16(in_vas, out_vas, 1, n_u16, ext_queues, null, false);
+    }
+
+    pub fn shouldUseIslandHostGather(
+        host_mailbox: bool,
+        has_kernel: bool,
+        hier_mode: util.env.AutoToggle,
+        world: u32,
+        hier_group_size: u32,
+        n_u32: usize,
+        max_bytes: usize,
+    ) bool {
+        if (host_mailbox or !has_kernel or hier_mode == .off) return false;
+        if (hier_group_size < 2 or hier_group_size > world) return false;
+        if ((hier_group_size & (hier_group_size - 1)) != 0 or (world % hier_group_size) != 0) return false;
+        if (n_u32 < 16384 or n_u32 > std.math.maxInt(u32)) return false;
+        const n_vec: usize = n_u32 >> 2;
+        if (n_vec == 0) return false;
+        const chunk_u4: usize = (n_vec + hier_group_size - 1) / hier_group_size;
+        return chunk_u4 <= max_bytes / 16;
+    }
+
+    /// Intra-island split `host_pinned -> VRAM` copy + PLX P2P gather for replicated host inputs.
+    /// Each rank reads only `1 / hier_group_size` of `count_u32` from `src_vas[r]` and pushes it
+    /// to its `hier_group_size - 1` intra-island peers (4x less host->PLX traffic for G=4).
+    pub fn islandHostGatherU32Async(
+        self: *TpGroup,
+        src_vas: []const u64,
+        dst_vas: []const u64,
+        count_u32: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        if (self.world <= 1 or count_u32 == 0) return;
+        if (src_vas.len < self.world or dst_vas.len < self.world) return error.InvalidArgs;
+        const g = self.hier_group_size;
+        if (!shouldUseIslandHostGather(
+            self.host_mailbox,
+            self.ag_island_u32[0] != null,
+            self.hier_mode,
+            self.world,
+            g,
+            count_u32,
+            self.max_bytes,
+        )) return error.UnsupportedTopology;
+
+        const n_vec: usize = count_u32 >> 2;
+        const chunk_u4: usize = (n_vec + g - 1) / g;
+        const nblocks = pickBlocks(chunk_u4 * 16, self.world);
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+
+        for (0..self.world) |r| {
+            const kd = self.ag_island_u32[r] orelse return error.MissingKernel;
+            const args = abi.Hix2P2pAllReduceArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = src_vas[r],
+                .out_va = dst_vas[r],
+                .n_elems = @intCast(count_u32),
+                .n_blocks = nblocks,
+                .dtype = g,
+                .pad = 0,
+            };
+            _ = try self.dispatchCollectiveKernel(r, kd, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     fn submitArgmaxF32(
@@ -2338,6 +2408,7 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     grp.numa_nodes = @splat(-1);
     grp.ag_f16 = @splat(dummy_k);
     grp.ag_hier_f16 = @splat(null);
+    grp.ag_island_u32 = @splat(null);
     grp.argmax_f32 = @splat(dummy_k);
     grp.zero_u32 = @splat(dummy_k);
     grp.state_vas = @splat(0x1000);
@@ -2753,6 +2824,82 @@ test "shouldUseHierAllGather gating and 4+4 hierarchical allGatherRowsF16 bit-ex
                     }
                 }
             }
+        }
+    }
+}
+
+test "shouldUseIslandHostGather gating and 4+4 intra-island bit-exactness" {
+    const max_b: usize = 20 * 1024 * 1024;
+    const engram_q_u32: usize = (2048 * 6 * 1024) >> 2; // 12 MiB
+    const engram_sc_u32: usize = (2048 * 6 * 32) >> 2; // 384 KiB
+    try std.testing.expect(TpGroup.shouldUseIslandHostGather(false, true, .auto, 8, 4, engram_q_u32, max_b));
+    try std.testing.expect(TpGroup.shouldUseIslandHostGather(false, true, .auto, 8, 4, engram_sc_u32, max_b));
+    try std.testing.expect(!TpGroup.shouldUseIslandHostGather(true, true, .auto, 8, 4, engram_q_u32, max_b));
+    try std.testing.expect(!TpGroup.shouldUseIslandHostGather(false, false, .auto, 8, 4, engram_q_u32, max_b));
+    try std.testing.expect(!TpGroup.shouldUseIslandHostGather(false, true, .off, 8, 4, engram_q_u32, max_b));
+    try std.testing.expect(!TpGroup.shouldUseIslandHostGather(false, true, .auto, 8, 3, engram_q_u32, max_b));
+    try std.testing.expect(!TpGroup.shouldUseIslandHostGather(false, true, .auto, 6, 4, engram_q_u32, max_b));
+    try std.testing.expect(!TpGroup.shouldUseIslandHostGather(false, true, .auto, 8, 4, 16383, max_b));
+    try std.testing.expect(!TpGroup.shouldUseIslandHostGather(false, true, .auto, 8, 4, (max_b / 16) * 4 * 4 + 4, max_b));
+
+    // Bit-exact simulation of hix2_p2p_island_host_gather_u32 (world=8, G=4) covering aligned
+    // (sc-sized) and odd-tail (non-multiple-of-4-u32 & non-divisible-by-4-chunks) inputs.
+    const sizes = [_]usize{ 65536, 98304, 65539 };
+    for (sizes) |count_u32| {
+        const n_vec = count_u32 >> 2;
+        const chunk_u4 = (n_vec + 3) / 4;
+        const src = try std.testing.allocator.alloc(u32, count_u32);
+        defer std.testing.allocator.free(src);
+        for (0..count_u32) |i| src[i] = @truncate(i *% 2654435761 +% 0x9E3779B9);
+
+        var stage: [8][8][]u32 = undefined;
+        var dst: [8][]u32 = undefined;
+        for (0..8) |r| {
+            dst[r] = try std.testing.allocator.alloc(u32, count_u32);
+            @memset(dst[r], 0);
+            for (0..8) |p| {
+                stage[r][p] = try std.testing.allocator.alloc(u32, chunk_u4 * 4);
+                @memset(stage[r][p], 0);
+            }
+        }
+        defer for (0..8) |r| {
+            std.testing.allocator.free(dst[r]);
+            for (0..8) |p| std.testing.allocator.free(stage[r][p]);
+        };
+
+        // Phase 1: each rank reads only 1/4 from host_pinned, writes local dst + 3 intra-island peers.
+        for (0..8) |r| {
+            const local_base = r & ~@as(usize, 3);
+            const local_rank = r & 3;
+            const my_start = @min(local_rank * chunk_u4, n_vec);
+            const my_end = @min(my_start + chunk_u4, n_vec);
+            const my_len_u32 = (my_end - my_start) * 4;
+            const s_off = my_start * 4;
+            if (my_len_u32 > 0) {
+                @memcpy(dst[r][s_off .. s_off + my_len_u32], src[s_off .. s_off + my_len_u32]);
+                for (1..4) |k| {
+                    const peer = local_base + ((local_rank + k) & 3);
+                    @memcpy(stage[peer][r][0..my_len_u32], src[s_off .. s_off + my_len_u32]);
+                }
+            }
+            for (n_vec * 4..count_u32) |t| dst[r][t] = src[t];
+        }
+        // Phase 2: pure local gather from own staging buffer for the 3 intra-island peers.
+        for (0..8) |r| {
+            const local_base = r & ~@as(usize, 3);
+            const local_rank = r & 3;
+            for (1..4) |k| {
+                const peer_loc = (local_rank + k) & 3;
+                const peer = local_base + peer_loc;
+                const p_start = @min(peer_loc * chunk_u4, n_vec);
+                const p_end = @min(p_start + chunk_u4, n_vec);
+                const p_len_u32 = (p_end - p_start) * 4;
+                const d_off = p_start * 4;
+                if (p_len_u32 > 0) {
+                    @memcpy(dst[r][d_off .. d_off + p_len_u32], stage[r][peer][0..p_len_u32]);
+                }
+            }
+            try std.testing.expectEqualSlices(u32, src, dst[r]);
         }
     }
 }

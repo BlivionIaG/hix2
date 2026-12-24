@@ -3785,4 +3785,140 @@ void hix2_p2p_hier_4x2_allgather_rows_f16(Hix2P2pAllReduceArgs args) {
     }
 }
 
+// Intra-island split host_pinned -> VRAM copy + PLX P2P gather (Wave 3J Track G).
+// Assumes all ranks hold identical source bytes at args.in_va (e.g. Engram raw E4M3/UE8M0).
+// Splits [0, n_elems/4) uint4 vectors across G ranks inside each PLX island (G=4 -> 4x less
+// host_pinned->PLX upstream traffic; zero cross-switch CPU-root bulk traffic).
+// Uses one global barrier (4B flag/rank) so consecutive collectives across islands can never
+// suffer parity-slot reuse races.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_island_host_gather_u32(Hix2P2pAllReduceArgs args) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    G_CPTR(uint32_t) src1 = reinterpret_cast<G_CPTR(uint32_t)>(args.in_va);
+    G_PTR(uint32_t) dst1 = reinterpret_cast<G_PTR(uint32_t)>(args.out_va);
+    const uint32_t count = args.n_elems;
+    const uint32_t n_blocks = args.n_blocks;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t gid = bid * kP2pThreads + tid;
+    const uint32_t gstride = n_blocks * kP2pThreads;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t G = args.dtype;
+    const uint32_t n_vec = count >> 2;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const bool valid_g = (G >= 2u) && (G <= world) && ((G & (G - 1u)) == 0u) && ((world % G) == 0u);
+    const bool aligned_io = (((args.in_va | args.out_va) & 15ull) == 0ull) && ((ps->max_bytes & 15ull) == 0ull);
+    const uint32_t chunk_u4 = valid_g ? ((n_vec + G - 1u) / G) : 0u;
+    const bool fits_slot = (static_cast<uint64_t>(chunk_u4) * 16ull) <= ps->max_bytes;
+
+    auto copy_local_all = [&]() __attribute__((always_inline)) {
+        if (aligned_io) {
+            G_CPTR(uint4) s4 = reinterpret_cast<G_CPTR(uint4)>(args.in_va);
+            G_PTR(uint4) d4 = reinterpret_cast<G_PTR(uint4)>(args.out_va);
+            for (uint32_t i = gid; i < n_vec; i += gstride) {
+                d4[i] = s4[i];
+            }
+            for (uint32_t i = (n_vec << 2) + gid; i < count; i += gstride) {
+                dst1[i] = src1[i];
+            }
+        } else {
+            for (uint32_t i = gid; i < count; i += gstride) {
+                dst1[i] = src1[i];
+            }
+        }
+    };
+
+    if (host_mb || ps->pace != 0u || !valid_g || !aligned_io || !fits_slot || n_vec == 0u || args.in_va == args.out_va) {
+        copy_local_all();
+        return;
+    }
+
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_abort;
+    G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
+    G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+    if (tid == 0u) {
+        s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const uint32_t seq = s_seq;
+    const uint32_t p = seq & 1u;
+    if (s_abort != 0u) {
+        if (bid == 0u && tid == 0u) {
+            __atomic_store_n(seq_p, seq, __ATOMIC_RELEASE);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq);
+        }
+        copy_local_all();
+        return;
+    }
+
+    const uint32_t local_base = (rank / G) * G;
+    const uint32_t local_rank = rank - local_base;
+    const uint32_t my_start = (local_rank * chunk_u4 < n_vec) ? (local_rank * chunk_u4) : n_vec;
+    const uint32_t my_end = (my_start + chunk_u4 < n_vec) ? (my_start + chunk_u4) : n_vec;
+    const uint32_t my_len = my_end - my_start;
+    const uint64_t max_u4 = ps->max_bytes >> 4;
+    const uint64_t p_base_u4 = (static_cast<uint64_t>(p) * world) * max_u4;
+    const uint64_t self_slot_u4 = p_base_u4 + static_cast<uint64_t>(rank) * max_u4;
+
+    G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(args.in_va);
+    G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(args.out_va);
+
+    // Phase 1: Pull ONLY 1/G slice from host_pinned, write local dst4, push to G-1 intra-island peers.
+    if (G == 4u) {
+        const uint32_t p1 = local_base + ((local_rank + 1u) & 3u);
+        const uint32_t p2 = local_base + ((local_rank + 2u) & 3u);
+        const uint32_t p3 = local_base + ((local_rank + 3u) & 3u);
+        G_PTR(v4u32) d1 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[p1]) + self_slot_u4;
+        G_PTR(v4u32) d2 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[p2]) + self_slot_u4;
+        G_PTR(v4u32) d3 = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[p3]) + self_slot_u4;
+        for (uint32_t i = gid; i < my_len; i += gstride) {
+            const uint4 x0 = src4[my_start + i];
+            dst4[my_start + i] = x0;
+            const v4u32 v0{x0.x, x0.y, x0.z, x0.w};
+            __builtin_nontemporal_store(v0, d1 + i);
+            __builtin_nontemporal_store(v0, d2 + i);
+            __builtin_nontemporal_store(v0, d3 + i);
+        }
+    } else {
+        for (uint32_t i = gid; i < my_len; i += gstride) {
+            const uint4 x0 = src4[my_start + i];
+            dst4[my_start + i] = x0;
+            const v4u32 v0{x0.x, x0.y, x0.z, x0.w};
+            for (uint32_t k = 1u; k < G; ++k) {
+                const uint32_t peer = local_base + ((local_rank + k) & (G - 1u));
+                G_PTR(v4u32) dk = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[peer]) + self_slot_u4;
+                __builtin_nontemporal_store(v0, dk + i);
+            }
+        }
+    }
+    for (uint32_t t = (n_vec << 2) + gid; t < count; t += gstride) {
+        dst1[t] = src1[t];
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+
+    if (p2p_barrier_sync(ps, seq, p, n_blocks, false)) {
+        copy_local_all();
+        return;
+    }
+
+    // Phase 2: Pure local HBM-to-HBM gather from own staging slots populated by intra-island peers.
+    G_CPTR(uint4) mine_p = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) + p_base_u4;
+    for (uint32_t k = 1u; k < G; ++k) {
+        const uint32_t peer_loc = (local_rank + k) & (G - 1u);
+        const uint32_t peer = local_base + peer_loc;
+        const uint32_t p_start = (peer_loc * chunk_u4 < n_vec) ? (peer_loc * chunk_u4) : n_vec;
+        const uint32_t p_end = (p_start + chunk_u4 < n_vec) ? (p_start + chunk_u4) : n_vec;
+        const uint32_t p_len = p_end - p_start;
+        G_CPTR(uint4) s_peer = mine_p + static_cast<uint64_t>(peer) * max_u4;
+        for (uint32_t i = gid; i < p_len; i += gstride) {
+            dst4[p_start + i] = s_peer[i];
+        }
+    }
+}
+
 #include "p2p_allreduce_emit.hip"

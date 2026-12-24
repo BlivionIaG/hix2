@@ -2399,6 +2399,101 @@ pub const Runner = struct {
         try mtp_mod.launchMxfp8Matmul(self.device, rk.q, &rk.mk_opt.?, el.wkv, rk.engram_emb_va, m_tokens, dst_kv_va);
     }
 
+    fn launchEngramSdot4IslandAllRanks(
+        self: *Runner,
+        li: usize,
+        m_tokens: u32,
+        engram_buf_idx: u1,
+    ) !bool {
+        if (self.is_metal) return false;
+        const tp = if (self.tp_group) |*t| t else return false;
+        const w = self.ranks.len;
+        if (w < 2 or w > abi.HIX2_TP_MAX_WORLD) return false;
+        const el0 = self.ranks[0].w.layers[li].engram orelse return false;
+        if (el0.wkv.is_mxfp4 or el0.wkv.group_size != 32 or (el0.wkv.k_cols & 31) != 0) return false;
+        const er0 = self.ranks[0].w.engram orelse return false;
+        const n_cols: u32 = @intCast(er0.layout.layers[el0.slot].n_hash_cols);
+        const q_bytes: usize = @as(usize, m_tokens) * n_cols * el0.embed_head_dim;
+        const sc_bytes: usize = @as(usize, m_tokens) * n_cols * (el0.embed_head_dim >> 5);
+        const q_u32: usize = q_bytes >> 2;
+        const sc_u32: usize = sc_bytes >> 2;
+        if (!tp_group_mod.TpGroup.shouldUseIslandHostGather(
+            tp.host_mailbox,
+            tp.ag_island_u32[0] != null,
+            tp.hier_mode,
+            tp.world,
+            tp.hier_group_size,
+            q_u32,
+            tp.max_bytes,
+        )) return false;
+
+        const gather_sc = tp_group_mod.TpGroup.shouldUseIslandHostGather(
+            tp.host_mailbox,
+            tp.ag_island_u32[0] != null,
+            tp.hier_mode,
+            tp.world,
+            tp.hier_group_size,
+            sc_u32,
+            tp.max_bytes,
+        );
+
+        var src_q_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var dst_q_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var src_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var dst_sc_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var sc_offs: [abi.HIX2_TP_MAX_WORLD]usize = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            const el = rk.w.layers[li].engram orelse return false;
+            if (el.wkv.is_mxfp4 or el.wkv.group_size != 32 or el.wkv.k_cols != el0.wkv.k_cols or el.embed_head_dim != el0.embed_head_dim or el.slot != el0.slot) return false;
+            const mk = if (rk.mk_opt) |*m| m else return false;
+            if (mk.mxfp8_w8a8_sdot4_64x128 == null) return false;
+            const raw_q_sl = rk.engram_raw_q_s[engram_buf_idx][el.slot];
+            const raw_sc_sl = rk.engram_raw_sc_s[engram_buf_idx][el.slot];
+            const sc_off = engramSdot4StagingScOff(m_tokens, n_cols, el.embed_head_dim, el.wkv.k_cols, raw_q_sl.size, raw_sc_sl.size, rk.engram_emb_size) orelse return false;
+            if (!gather_sc and rk.engram_copy_k == null) return false;
+            if (((raw_q_sl.va | rk.engram_emb_va | raw_sc_sl.va | (rk.engram_emb_va + sc_off)) & 15) != 0) return false;
+            if (raw_q_sl.va == rk.engram_emb_va or raw_sc_sl.va == rk.engram_emb_va + sc_off) return false;
+            src_q_vas[ri] = raw_q_sl.va;
+            dst_q_vas[ri] = rk.engram_emb_va;
+            src_sc_vas[ri] = raw_sc_sl.va;
+            dst_sc_vas[ri] = rk.engram_emb_va + sc_off;
+            sc_offs[ri] = sc_off;
+        }
+
+        try tp.islandHostGatherU32Async(src_q_vas[0..w], dst_q_vas[0..w], q_u32, self.tp_queues[0..w]);
+        if (gather_sc) {
+            try tp.islandHostGatherU32Async(src_sc_vas[0..w], dst_sc_vas[0..w], sc_u32, self.tp_queues[0..w]);
+        } else {
+            const sc_grid: u32 = @min((@as(u32, @intCast(sc_u32)) + 1023) / 1024, 1024);
+            for (self.ranks, 0..) |*rk, ri| {
+                try self.sub(rk, rk.engram_copy_k.?, .{ sc_grid, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2CopyBytesU32Args{
+                    .src_va = src_sc_vas[ri],
+                    .dst_va = dst_sc_vas[ri],
+                    .count_u32 = @intCast(sc_u32),
+                    .pad = 0,
+                });
+            }
+        }
+
+        for (self.ranks, 0..) |*rk, ri| {
+            const el = rk.w.layers[li].engram.?;
+            const dst_kv_va = if (el.wkv_sharded) rk.engram_kv_shard_va else rk.engram_kv_va;
+            const ok = try mtp_mod.launchMxfp8W8a8Sdot4Matmul(
+                self.device,
+                rk.q,
+                &rk.mk_opt.?,
+                el.wkv,
+                rk.engram_emb_va,
+                rk.engram_emb_va + sc_offs[ri],
+                m_tokens,
+                el.embed_head_dim,
+                dst_kv_va,
+            );
+            if (!ok) return error.MissingKernel;
+        }
+        return true;
+    }
+
     pub fn selectMhcGatesP1Chunks(live_cus: u32, m_tokens: u32, hidden: u32) u32 {
         const cus = @max(@as(u32, 1), live_cus);
         const m_tiles = (m_tokens + 31) / 32;
@@ -4426,9 +4521,11 @@ pub const Runner = struct {
                     if (engram_async) |ea_st| {
                         if (ea_st.err != null or !ea_st.ready[el0_p.slot].load(.acquire)) break :prelaunch;
                     }
-                    for (self.ranks) |*rk| {
-                        const el = rk.w.layers[cand_li].engram.?;
-                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                    if (!try self.launchEngramSdot4IslandAllRanks(cand_li, m_tokens, engram_buf_idx)) {
+                        for (self.ranks) |*rk| {
+                            const el = rk.w.layers[cand_li].engram.?;
+                            try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                        }
                     }
                     engram_wkv_prelaunched_li = cand_li;
                 }
@@ -4460,7 +4557,12 @@ pub const Runner = struct {
                                 try ea_st.waitSlot(el.slot);
                             }
                         }
-                        try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                    }
+                    if (!try self.launchEngramSdot4IslandAllRanks(li, m_tokens, engram_buf_idx)) {
+                        for (self.ranks) |*rk| {
+                            const el = rk.w.layers[li].engram.?;
+                            try self.launchEngramWkv(rk, el, m_tokens, engram_buf_idx);
+                        }
                     }
                 }
                 if (el0.wkv_sharded and self.ranks.len > 1) {
