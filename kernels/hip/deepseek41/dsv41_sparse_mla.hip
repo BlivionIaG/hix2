@@ -3099,9 +3099,6 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                     const uint32_t g_in_b = lane >> 3;
                     for (uint32_t kt = 0u; kt < n_kt; ++kt) {
                         if (s_m.valid[cur_buf][kt] == 0u) continue;
-                        // Cache packed h2(scale, zero) once per (kt, b) across Q.K and P.V:
-                        // halves k_meta LDS reads and avoids double unpack while holding 43 persistent VGPRs.
-                        uint32_t km_pk[4];
                         float d_acc = 0.0f;
                         #pragma unroll
                         for (int b = 0; b < 4; ++b) {
@@ -3109,7 +3106,6 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                             if (d + 3u < head_dim) {
                                 const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
                                 const uint32_t km = s_m.u.i8.k_meta[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
-                                km_pk[b] = km;
                                 float k_sc = 0.0f, k_zp = 0.0f;
                                 hix2_unpack_h2_word(km, k_sc, k_zp);
                                 const int32_t gd = sdot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
@@ -3136,8 +3132,9 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                             const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
                             if (d + 3u < head_dim) {
                                 const uint32_t kw = s_m.u.i8.k_i8[cur_buf][kt][static_cast<uint32_t>(b) * 32u + lane];
+                                const uint32_t km = s_m.u.i8.k_meta[cur_buf][kt][static_cast<uint32_t>(b) * 4u + g_in_b];
                                 float k_sc = 0.0f, k_zp = 0.0f;
-                                hix2_unpack_h2_word(km_pk[b], k_sc, k_zp);
+                                hix2_unpack_h2_word(km, k_sc, k_zp);
                                 const float p_sc = p * k_sc;
                                 zp_acc[b] = fmaf(p, k_zp, zp_acc[b]);
                                 const int32_t kwi = static_cast<int32_t>(kw);
