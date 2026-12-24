@@ -4535,7 +4535,10 @@ test "deepseek41 selectDraftMoeDispatch chooses 16x128 when aligned and falls ba
     const fake_kd: hal.KernelDesc = .{ .module_idx = 0, .symbol_ptr = 1, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null, .vgpr_count = 16 };
     var mk: MtpKernels = .{
         .mxfp8_gemv = fake_kd,
+        .mxfp8_gemv_fast = null,
+        .mxfp8_gemv_fast_w1 = null,
         .mxfp8_gemv_m8 = null,
+        .mxfp8_gemv_m8_w1 = null,
         .mxfp8_gemm = fake_kd,
         .mxfp8_gemm_64 = null,
         .mxfp4_gemv = fake_kd,
@@ -4549,6 +4552,7 @@ test "deepseek41 selectDraftMoeDispatch chooses 16x128 when aligned and falls ba
         .mxfp8_moe_gemm = fake_kd,
         .mxfp8_moe_gemm_16x128 = fake_kd,
         .mxfp8_wo_a_gemv = null,
+        .mxfp8_wo_a_gemm = null,
         .concat_taps = fake_kd,
         .kv_commit = fake_kd,
         .sparse_attn = fake_kd,
