@@ -80,6 +80,9 @@ enum PhaseId : uint32_t {
     kPhLmHeadDense = 24u,
     kPhLmFinish = 25u,
     kPhDone = 26u,
+    kPhArHierHop1 = 27u,
+    kPhArHierHop2 = 28u,
+    kPhArHierHop3 = 29u,
 };
 
 template <uint32_t MaxM>
@@ -167,6 +170,7 @@ struct MegaLoopState {
     uint32_t p2p_seq_ar2;
     uint32_t p2p_ar1_active;
     uint32_t p2p_ar2_active;
+    uint32_t ar_is_ar2;
     uint32_t comp_new_rows;
     uint32_t tokens[HIX2_DS41_MEGA_MAX_M];
 };
@@ -2371,6 +2375,167 @@ __device__ __forceinline__ void phase_mla_reduce_invrope_fwht(
 // Fused AR + mhc_combine, Vectorized float4 router + EP filter, MoE accum, LM head
 // ---------------------------------------------------------------------------
 
+// Exact-FP32 3-hop hierarchical 4+4 PLX P2P AR split into disjoint phase helpers so
+// Hop 1/2/3 pointers and topo masks are never kept live across hix2_mega_p2p_sync_mask_fused.
+__device__ __forceinline__ uint32_t phase_ar_hier_hop1(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t seq_base,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    G_CPTR(Hix2P2pState) ps = (st->p2p_state_va != 0ull)
+        ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
+        : nullptr;
+    if (ps == nullptr) return 0u;
+    const uint32_t tot_elems = m_tokens * st->hidden_size;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, 0u);
+    const uint32_t G = topo.group_size;
+    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+    const uint64_t max_bytes = ps->max_bytes;
+    const uint32_t p1 = (seq_base + 1u) & 1u;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    G_CPTR(uint4) self4 = reinterpret_cast<G_CPTR(uint4)>(st->delta_va);
+    for (uint32_t k = 1u; k < G; ++k) {
+        const uint32_t lj = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
+        const uint32_t peer = topo.group_base + lj;
+        const uint32_t j_start = (lj * chunk_elems < tot_elems) ? (lj * chunk_elems) : tot_elems;
+        const uint32_t j_end = ((lj + 1u) * chunk_elems < tot_elems) ? ((lj + 1u) * chunk_elems) : tot_elems;
+        const uint32_t n4 = (j_end - j_start) >> 3;
+        const uint32_t s4_off = j_start >> 3;
+        G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
+            reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
+            (static_cast<uint64_t>(p1) * world + rank) * max_bytes);
+        for (uint32_t i = gid; i < n4; i += gstride) {
+            store_nt_u4(&dst4[i], self4[s4_off + i]);
+        }
+    }
+    return topo.group_peer_mask;
+}
+
+__device__ __forceinline__ uint32_t phase_ar_hier_hop2(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t seq_base,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    G_CPTR(Hix2P2pState) ps = (st->p2p_state_va != 0ull)
+        ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
+        : nullptr;
+    if (ps == nullptr) return 0u;
+    const uint32_t tot_elems = m_tokens * st->hidden_size;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, 0u);
+    const uint32_t G = topo.group_size;
+    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+    const uint64_t max_bytes = ps->max_bytes;
+    const uint64_t half_slot = (max_bytes >> 1) & ~15ull;
+    const uint32_t p1 = (seq_base + 1u) & 1u;
+    const uint32_t p2 = (seq_base + 2u) & 1u;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    const uint32_t my_start = (topo.local_rank * chunk_elems < tot_elems) ? (topo.local_rank * chunk_elems) : tot_elems;
+    const uint32_t my_end = ((topo.local_rank + 1u) * chunk_elems < tot_elems) ? ((topo.local_rank + 1u) * chunk_elems) : tot_elems;
+    const uint32_t my_n4f = (my_end - my_start) >> 2;
+    const uint32_t my_u2_off = my_start >> 2;
+    G_CPTR(uint8_t) mine_p1 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                              static_cast<uint64_t>(p1) * world * max_bytes;
+    G_CPTR(uint2) self2 = reinterpret_cast<G_CPTR(uint2)>(st->delta_va);
+    G_PTR(uint4) self_p2 = reinterpret_cast<G_PTR(uint4)>(
+        reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank]) +
+        (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot);
+    for (uint32_t i = gid; i < my_n4f; i += gstride) {
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        for (uint32_t lj = 0u; lj < G; ++lj) {
+            uint2 v2;
+            if (lj == topo.local_rank) {
+                v2 = self2[my_u2_off + i];
+            } else {
+                v2 = reinterpret_cast<G_CPTR(uint2)>(mine_p1 + static_cast<uint64_t>(topo.group_base + lj) * max_bytes)[i];
+            }
+            float f0, f1, f2, f3;
+            hix2_unpack_h2_word(v2.x, f0, f1);
+            hix2_unpack_h2_word(v2.y, f2, f3);
+            s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+        }
+        const uint4 pk_f4 = make_uint4(
+            __builtin_bit_cast(uint32_t, s0), __builtin_bit_cast(uint32_t, s1),
+            __builtin_bit_cast(uint32_t, s2), __builtin_bit_cast(uint32_t, s3));
+        self_p2[i] = pk_f4;
+        uint32_t cm = topo.cross_peer_mask;
+        while (cm != 0u) {
+            const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
+            cm &= (cm - 1u);
+            G_PTR(uint4) dst_cp = reinterpret_cast<G_PTR(uint4)>(
+                reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[cp]) +
+                (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot);
+            store_nt_u4(&dst_cp[i], pk_f4);
+        }
+    }
+    return topo.cross_peer_mask;
+}
+
+__device__ __forceinline__ uint32_t phase_ar_hier_hop3(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t seq_base,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    G_CPTR(Hix2P2pState) ps = (st->p2p_state_va != 0ull)
+        ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
+        : nullptr;
+    if (ps == nullptr) return 0u;
+    const uint32_t tot_elems = m_tokens * st->hidden_size;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, 0u);
+    const uint32_t G = topo.group_size;
+    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
+    const uint64_t max_bytes = ps->max_bytes;
+    const uint64_t half_slot = (max_bytes >> 1) & ~15ull;
+    const uint32_t p2 = (seq_base + 2u) & 1u;
+    const uint32_t p3 = (seq_base + 1u) & 1u;
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    const uint32_t my_start = (topo.local_rank * chunk_elems < tot_elems) ? (topo.local_rank * chunk_elems) : tot_elems;
+    const uint32_t my_end = ((topo.local_rank + 1u) * chunk_elems < tot_elems) ? ((topo.local_rank + 1u) * chunk_elems) : tot_elems;
+    const uint32_t my_n4h = (my_end - my_start) >> 3;
+    const uint32_t my_u4_off = my_start >> 3;
+    G_CPTR(uint8_t) mine_p2 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
+                              static_cast<uint64_t>(p2) * world * max_bytes + half_slot;
+    G_PTR(uint4) self_delta4 = reinterpret_cast<G_PTR(uint4)>(st->delta_va);
+    for (uint32_t i = gid; i < my_n4h; i += gstride) {
+        float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
+            const uint32_t sr = isl * G + topo.local_rank;
+            G_CPTR(float4) sf = reinterpret_cast<G_CPTR(float4)>(mine_p2 + static_cast<uint64_t>(sr) * max_bytes);
+            const float4 f0 = sf[i * 2u + 0u];
+            const float4 f1 = sf[i * 2u + 1u];
+            a[0] += f0.x; a[1] += f0.y; a[2] += f0.z; a[3] += f0.w;
+            a[4] += f1.x; a[5] += f1.y; a[6] += f1.z; a[7] += f1.w;
+        }
+        const uint4 pk_h = make_uint4(
+            hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]),
+            hix2_pack_h2_bits(a[4], a[5]), hix2_pack_h2_bits(a[6], a[7]));
+        self_delta4[my_u4_off + i] = pk_h;
+        for (uint32_t k = 1u; k < G; ++k) {
+            const uint32_t lj = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
+            const uint32_t peer = topo.group_base + lj;
+            G_PTR(uint4) dst_ag = reinterpret_cast<G_PTR(uint4)>(
+                reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
+                (static_cast<uint64_t>(p3) * world + rank) * max_bytes + half_slot);
+            store_nt_u4(&dst_ag[i], pk_h);
+        }
+    }
+    return topo.group_peer_mask;
+}
+
 template <bool IsTp>
 __device__ __forceinline__ void phase_ar_mhc_combine_fused(
     G_CPTR(Hix2Ds41MegaState) st,
@@ -2380,9 +2545,7 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
     uint32_t p2p_ar_mode,
     uint32_t cta,
     uint32_t mega_ctas,
-    uint32_t tid,
-    uint32_t* lds_step_gen,
-    uint64_t p2p_timeout_ticks) {
+    uint32_t tid) {
     const uint32_t h = st->hidden_size;
     const uint32_t hc = st->hc_count;
     const uint32_t tot_elems = m_tokens * h;
@@ -2432,7 +2595,7 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
 
     if constexpr (IsTp) {
         if (ps != nullptr && p2p_ar_mode == 2u) {
-            // Exact-FP32 3-hop hierarchical 4+4 PLX P2P AR (uint4 intra-switch RS/AG, float4 cross-switch).
+            // Final fused float4 mHC combine from own delta_va + 3 intra-island AG chunks (after Hop 1..3).
             const uint32_t rank = ps->rank;
             const uint32_t world = ps->world;
             const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, 0u);
@@ -2440,120 +2603,8 @@ __device__ __forceinline__ void phase_ar_mhc_combine_fused(
             const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
             const uint64_t max_bytes = ps->max_bytes;
             const uint64_t half_slot = (max_bytes >> 1) & ~15ull;
-            const uint32_t seq1 = p2p_seq_or_base + 1u;
-            const uint32_t seq2 = p2p_seq_or_base + 2u;
-            const uint32_t seq3 = p2p_seq_or_base + 3u;
-            const uint32_t p1 = seq1 & 1u;
-            const uint32_t p2 = seq2 & 1u;
-            const uint32_t p3 = p1;
-
-            // Hop 1: L1 intra-island RS (uint4 FP16 -> offset 0 of slot p1).
-            G_CPTR(uint4) self4 = reinterpret_cast<G_CPTR(uint4)>(self_d);
-            for (uint32_t k = 1u; k < G; ++k) {
-                const uint32_t lj = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
-                const uint32_t peer = topo.group_base + lj;
-                const uint32_t j_start = (lj * chunk_elems < tot_elems) ? (lj * chunk_elems) : tot_elems;
-                const uint32_t j_end = ((lj + 1u) * chunk_elems < tot_elems) ? ((lj + 1u) * chunk_elems) : tot_elems;
-                const uint32_t n4 = (j_end - j_start) >> 3;
-                const uint32_t s4_off = j_start >> 3;
-                G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
-                    reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
-                    (static_cast<uint64_t>(p1) * world + rank) * max_bytes);
-                for (uint32_t i = gid; i < n4; i += gstride) {
-                    store_nt_u4(&dst4[i], self4[s4_off + i]);
-                }
-            }
-            if (hix2_mega_p2p_sync_mask_fused(
-                    reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
-                    reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
-                    mega_ctas, lds_step_gen, ps, seq1, topo.group_peer_mask, p2p_timeout_ticks)) {
-                return;
-            }
-
-            // Hop 2: L1 exact-FP32 reduce + cross-island float4 NT push (-> half_slot of slot p2).
-            const uint32_t my_start = (topo.local_rank * chunk_elems < tot_elems) ? (topo.local_rank * chunk_elems) : tot_elems;
-            const uint32_t my_end = ((topo.local_rank + 1u) * chunk_elems < tot_elems) ? ((topo.local_rank + 1u) * chunk_elems) : tot_elems;
-            const uint32_t my_len = my_end - my_start;
-            const uint32_t my_n4f = my_len >> 2;
-            const uint32_t my_u2_off = my_start >> 2;
-            G_CPTR(uint8_t) mine_p1 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
-                                      static_cast<uint64_t>(p1) * world * max_bytes;
-            G_CPTR(uint2) self2 = reinterpret_cast<G_CPTR(uint2)>(self_d);
-            G_PTR(uint4) self_p2 = reinterpret_cast<G_PTR(uint4)>(
-                reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[rank]) +
-                (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot);
-            for (uint32_t i = gid; i < my_n4f; i += gstride) {
-                float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-                for (uint32_t lj = 0u; lj < G; ++lj) {
-                    uint2 v2;
-                    if (lj == topo.local_rank) {
-                        v2 = self2[my_u2_off + i];
-                    } else {
-                        v2 = reinterpret_cast<G_CPTR(uint2)>(mine_p1 + static_cast<uint64_t>(topo.group_base + lj) * max_bytes)[i];
-                    }
-                    float f0, f1, f2, f3;
-                    hix2_unpack_h2_word(v2.x, f0, f1);
-                    hix2_unpack_h2_word(v2.y, f2, f3);
-                    s0 += f0; s1 += f1; s2 += f2; s3 += f3;
-                }
-                const uint4 pk_f4 = make_uint4(
-                    __builtin_bit_cast(uint32_t, s0), __builtin_bit_cast(uint32_t, s1),
-                    __builtin_bit_cast(uint32_t, s2), __builtin_bit_cast(uint32_t, s3));
-                self_p2[i] = pk_f4;
-                uint32_t cm = topo.cross_peer_mask;
-                while (cm != 0u) {
-                    const uint32_t cp = static_cast<uint32_t>(__builtin_ctz(cm));
-                    cm &= (cm - 1u);
-                    G_PTR(uint4) dst_cp = reinterpret_cast<G_PTR(uint4)>(
-                        reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[cp]) +
-                        (static_cast<uint64_t>(p2) * world + rank) * max_bytes + half_slot);
-                    store_nt_u4(&dst_cp[i], pk_f4);
-                }
-            }
-            if (hix2_mega_p2p_sync_mask_fused(
-                    reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
-                    reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
-                    mega_ctas, lds_step_gen, ps, seq2, topo.cross_peer_mask, p2p_timeout_ticks)) {
-                return;
-            }
-
-            // Hop 3: L2 exact-FP32 reduce (ascending island order) + L3 intra-island uint4 FP16 AG (-> half_slot of slot p3).
-            const uint32_t my_n4h = my_len >> 3;
-            const uint32_t my_u4_off = my_start >> 3;
-            G_CPTR(uint8_t) mine_p2 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
-                                      static_cast<uint64_t>(p2) * world * max_bytes + half_slot;
-            G_PTR(uint4) self_delta4 = reinterpret_cast<G_PTR(uint4)>(st->delta_va);
-            for (uint32_t i = gid; i < my_n4h; i += gstride) {
-                float a[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-                for (uint32_t isl = 0u; isl < topo.n_islands; ++isl) {
-                    const uint32_t sr = isl * G + topo.local_rank;
-                    G_CPTR(float4) sf = reinterpret_cast<G_CPTR(float4)>(mine_p2 + static_cast<uint64_t>(sr) * max_bytes);
-                    const float4 f0 = sf[i * 2u + 0u];
-                    const float4 f1 = sf[i * 2u + 1u];
-                    a[0] += f0.x; a[1] += f0.y; a[2] += f0.z; a[3] += f0.w;
-                    a[4] += f1.x; a[5] += f1.y; a[6] += f1.z; a[7] += f1.w;
-                }
-                const uint4 pk_h = make_uint4(
-                    hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]),
-                    hix2_pack_h2_bits(a[4], a[5]), hix2_pack_h2_bits(a[6], a[7]));
-                self_delta4[my_u4_off + i] = pk_h;
-                for (uint32_t k = 1u; k < G; ++k) {
-                    const uint32_t lj = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
-                    const uint32_t peer = topo.group_base + lj;
-                    G_PTR(uint4) dst_ag = reinterpret_cast<G_PTR(uint4)>(
-                        reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
-                        (static_cast<uint64_t>(p3) * world + rank) * max_bytes + half_slot);
-                    store_nt_u4(&dst_ag[i], pk_h);
-                }
-            }
-            if (hix2_mega_p2p_sync_mask_fused(
-                    reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
-                    reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
-                    mega_ctas, lds_step_gen, ps, seq3, topo.group_peer_mask, p2p_timeout_ticks)) {
-                return;
-            }
-
-            // Final fused float4 mHC combine from own delta_va + 3 intra-island AG chunks.
+            const uint32_t p3 = (p2p_seq_or_base + 1u) & 1u;
+            G_CPTR(uint4) self_delta4 = reinterpret_cast<G_CPTR(uint4)>(st->delta_va);
             G_CPTR(uint8_t) mine_p3 = reinterpret_cast<G_CPTR(uint8_t)>(ps->peer_stage_va[rank]) +
                                       static_cast<uint64_t>(p3) * world * max_bytes + half_slot;
             const uint32_t tot_u4 = tot_elems >> 3;
