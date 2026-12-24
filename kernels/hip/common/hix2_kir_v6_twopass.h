@@ -1365,11 +1365,14 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
 #endif
 ) {
     constexpr bool IS_GENERIC = (CID_MODE == 0);
+    constexpr bool IS_FAST_DSV41 = (CID_MODE == -2);
     const int rt_w = (n_base >> 4) + wave;
     const bool rt_live = (rt_w < n_rt);
 
     auto decode_ks = [&](uint32_t ln, uint32_t w_lo_k, uint32_t w_hi_k, uint32_t& q0, uint32_t& q1) __attribute__((always_inline)) {
-        if constexpr (CID_MODE == 2) {
+        if constexpr (CID_MODE == 1) {
+            hix2_v6_decode_cid1_pre(ln, w_lo_k, q0, q1);
+        } else if constexpr (CID_MODE == 2) {
             hix2_v6_decode_cid2_pre(ln, w_lo_k, q0, q1);
         } else if constexpr (CID_MODE == 5) {
             hix2_v6_decode_cid5_pre(ln, w_lo_k, q0, q1);
@@ -1377,6 +1380,60 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
             hix2_v6_decode_cid6_pre(ln, w_lo_k, q0, q1);
         } else if constexpr (CID_MODE == 17) {
             hix2_v6_decode_cid17_pre(ln, w_lo_k, q0, q1);
+        } else if constexpr (CID_MODE == 33) {
+            hix2_v6_decode_cid33_pre(ln, w_lo_k, q0, q1);
+        } else if constexpr (IS_FAST_DSV41) {
+            // Single shared decode loop for all DeepSeek-V4.1 MoE shard CIDs {1,2,5,6,17,33} (nw_u <= 26, zero wv_hi).
+            // cid_rt is CTA-uniform so branch cost is ~1 s_cbranch per step while keeping I-cache & VGPRs minimal.
+            const uint32_t h = ln & 1u;
+            const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+            const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+            uint32_t x0 = 0u, x1 = 0u;
+            uint32_t f0 = 0u, f1 = 0u;
+            uint32_t bias = 0x80808080u;
+            if (cid_rt == 5) {
+                hix2_v6_extract_ksc7_pair(w_lo_k, ln, x0, x1);
+                const uint32_t f_raw = hix2_v6_shfl_u32(w_lo_k, 14u + (ln >> 2));
+                const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
+                f0 = (f_sh << 3) & 0x08080808u;
+                f1 = (f_sh << 2) & 0x08080808u;
+                bias = 0x7C7C7C7Cu;
+            } else if (cid_rt == 6 || cid_rt == 1) {
+                hix2_v6_extract_ksc8_pair(w_lo_k, ln, x0, x1);
+                if (cid_rt == 6) {
+                    const uint32_t f_raw = hix2_v6_shfl_u32(w_lo_k, 16u + (ln >> 2));
+                    const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
+                    f0 = (f_sh & 0x01010101u) * 6u;
+                    f1 = ((f_sh >> 1) & 0x01010101u) * 6u;
+                    bias = 0x7D7D7D7Du;
+                }
+            } else if (cid_rt == 2) {
+                int s0 = static_cast<int>(2u * ln + 1u) * 10 - 24;
+                if (s0 < 0) s0 += 640;
+                const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
+                const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
+                const uint32_t wi1 = (wi0 + 1u < 20u) ? (wi0 + 1u) : 0u;
+                const uint32_t wa = hix2_v6_shfl_u32(w_lo_k, wi0);
+                const uint32_t wb = hix2_v6_shfl_u32(w_lo_k, wi1);
+                x0 = ((sb0 <= 8u) ? (wa >> (8u - sb0)) : __builtin_amdgcn_alignbit(wa, wb, 40u - sb0)) & 0xFFFFFFu;
+                x1 = __builtin_amdgcn_alignbit(wa, wb, 30u - sb0) & 0xFFFFFFu;
+            } else {
+                hix2_v6_extract_ksc9_pair(w_lo_k, ln, x0, x1);
+                if (cid_rt == 17) {
+                    const uint32_t f_raw = hix2_v6_shfl_u32(w_lo_k, 18u + (ln >> 2));
+                    const uint32_t f_sh = f_raw >> ((ln & 3u) * 2u);
+                    const uint32_t vz = hix2_v6_vz_from_v(w_lo_k);
+                    const uint32_t a1 = kHix2V6P3Lut[1] ^ vz;
+                    const uint32_t b1 = kHix2V6P3Lut[3] ^ vz;
+                    q0 = hix2_v6_decode_cid17_k_fw1(x0, f_sh & 0x01010101u, k0, a1, b1, vz);
+                    q1 = hix2_v6_decode_cid17_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1, a1, b1, vz);
+                    return;
+                }
+            }
+            const uint32_t a0 = hix2_v6_umul24(x0, k0);
+            q0 = ((((a0 >> 4) & 0x0F0F0F0Fu) + f0 + bias) - (a0 & 0x0F0F0F0Fu)) ^ 0x80808080u;
+            const uint32_t a1 = hix2_v6_umul24(x1, k1);
+            q1 = ((((a1 >> 4) & 0x0F0F0F0Fu) + f1 + bias) - (a1 & 0x0F0F0F0Fu)) ^ 0x80808080u;
         } else {
             hix2_v6_decode_tile_coop_w32_generic_w_fn(
                 [&]() __attribute__((always_inline)) { return desc; },
@@ -1418,11 +1475,13 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
                 sW_w[col_n][k_base + h2 + 0] = q0;
                 sW_w[col_n][k_base + h2 + 1] = q1;
             };
-            if constexpr (IS_GENERIC) {
+            if constexpr (IS_GENERIC || IS_FAST_DSV41) {
                 #pragma nounroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const uint32_t wlo_k = (ks == 0) ? wv_lo.x : ((ks == 1) ? wv_lo.y : ((ks == 2) ? wv_lo.z : wv_lo.w));
-                    const uint32_t whi_k = (ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w));
+                    const uint32_t whi_k = IS_GENERIC
+                        ? ((ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w)))
+                        : 0u;
                     step_ks(ks, wlo_k, whi_k);
                 }
             } else {
@@ -1454,11 +1513,13 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
                 sW[ka_base + 0][swz_c] = q0;
                 sW[ka_base + 1][swz_c] = q1;
             };
-            if constexpr (IS_GENERIC) {
+            if constexpr (IS_GENERIC || IS_FAST_DSV41) {
                 #pragma nounroll
                 for (int ks = 0; ks < 4; ++ks) {
                     const uint32_t wlo_k = (ks == 0) ? wv_lo.x : ((ks == 1) ? wv_lo.y : ((ks == 2) ? wv_lo.z : wv_lo.w));
-                    const uint32_t whi_k = (ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w));
+                    const uint32_t whi_k = IS_GENERIC
+                        ? ((ks == 0) ? wv_hi.x : ((ks == 1) ? wv_hi.y : ((ks == 2) ? wv_hi.z : wv_hi.w)))
+                        : 0u;
                     step_ks(ks, wlo_k, whi_k);
                 }
             } else {
@@ -1553,8 +1614,9 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_run_loop(
 
 // Direct-decode 32x128x64 Wave32 SoA GEMM (`10 KiB` LDS):
 // - CID_FILTER in {2, 5, 6, 17}: compile-time specialized DeepSeek-V4.1 shard codecs (`<= 96` VGPRs)
-// - CID_FILTER == -1: routed/dense SoA dispatcher specializing {5, 6, 2, 17} and keeping generic fallback (`cid=33` etc.)
-// - DLC-only streaming when `tiles_m == 1` (routed MoE or single-M-tile dense) on L3/MALL targets.
+// - CID_FILTER == -2: single shared loop covering {1, 2, 5, 6, 17, 33} (`nw_u <= 26`, zero wv_hi, `<= 96` VGPRs)
+// - CID_FILTER == -1: generic SoA fallback (`cb3` / `blk_scales` / unknown CIDs, single <0> loop)
+// - DLC-only streaming when `is_routed || tiles_m == 1` on L3/MALL targets.
 template <int CID_FILTER>
 __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Args args) {
     const bool is_routed = (args.cta_info_va != 0ull);
@@ -1608,10 +1670,11 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
         if constexpr (CID_FILTER == 17) {
             if (has_cb3) return;
         }
+    } else if constexpr (CID_FILTER == -2) {
+        if (has_cb3 || desc->n_words == 0u || desc->n_words > 32u) return;
+        if (cid_rt != 1 && cid_rt != 2 && cid_rt != 5 && cid_rt != 6 && cid_rt != 17 && cid_rt != 33) return;
     } else {
         if (cid_rt < 0 || desc->n_words == 0u) return;
-        if (args.split_k == 1u && !has_cb3 &&
-            (cid_rt == 2 || cid_rt == 5 || cid_rt == 6 || cid_rt == 17)) return;
     }
 
     const int N = static_cast<int>(hix2_readfirst_u32(desc->r_total));
@@ -1723,32 +1786,14 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
     hix2_i32x8 acc[2];
     acc[0] = {0, 0, 0, 0, 0, 0, 0, 0};
     acc[1] = {0, 0, 0, 0, 0, 0, 0, 0};
-    if constexpr (CID_FILTER >= 0) {
-        kir_v6_pf_dot4_32x128x64_soa_run_loop<CID_FILTER>(
+    if constexpr (CID_FILTER == -1) {
+        kir_v6_pf_dot4_32x128x64_soa_run_loop<0>(
             desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
             load_act_k16, load_soa_kt4, sA_w, sW_w, acc);
     } else {
-        if (cid_rt == 5) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<5>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA_w, sW_w, acc);
-        } else if (cid_rt == 6) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<6>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA_w, sW_w, acc);
-        } else if (cid_rt == 2) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<2>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA_w, sW_w, acc);
-        } else if (cid_rt == 17 && !has_cb3) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<17>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA_w, sW_w, acc);
-        } else {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<0>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA_w, sW_w, acc);
-        }
+        kir_v6_pf_dot4_32x128x64_soa_run_loop<CID_FILTER>(
+            desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
+            load_act_k16, load_soa_kt4, sA_w, sW_w, acc);
     }
 
     const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
@@ -1786,32 +1831,14 @@ __device__ __forceinline__ void kir_v6_pf_dot4_32x128x64_soa_impl(Hix2V5GemmA8Ar
             tmp[r][c] = 0;
         }
     }
-    if constexpr (CID_FILTER >= 0) {
-        kir_v6_pf_dot4_32x128x64_soa_run_loop<CID_FILTER>(
+    if constexpr (CID_FILTER == -1) {
+        kir_v6_pf_dot4_32x128x64_soa_run_loop<0>(
             desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
             load_act_k16, load_soa_kt4, sA, sW, tmp);
     } else {
-        if (cid_rt == 5) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<5>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA, sW, tmp);
-        } else if (cid_rt == 6) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<6>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA, sW, tmp);
-        } else if (cid_rt == 2) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<2>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA, sW, tmp);
-        } else if (cid_rt == 17 && !has_cb3) {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<17>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA, sW, tmp);
-        } else {
-            kir_v6_pf_dot4_32x128x64_soa_run_loop<0>(
-                desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
-                load_act_k16, load_soa_kt4, sA, sW, tmp);
-        }
+        kir_v6_pf_dot4_32x128x64_soa_run_loop<CID_FILTER>(
+            desc, has_cb3, cid_rt, nw_u, n_rt, n_base, n_k64, wave, lane, wm, wn, a_active, a_row_l, a_k4,
+            load_act_k16, load_soa_kt4, sA, sW, tmp);
     }
 
     const int lm = static_cast<int>(lane & 3u);
