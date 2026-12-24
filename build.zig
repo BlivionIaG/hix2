@@ -2128,6 +2128,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_mhc_gates_p1", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_gates_p1_m4", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_gates_p1_m8", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_mhc_gates_p1_gemm", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_gates_p1_pre_mix", .max_vgprs = "72", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_gates_p2", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_mhc_pre_mix", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
