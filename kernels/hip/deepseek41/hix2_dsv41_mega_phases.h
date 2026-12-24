@@ -954,6 +954,74 @@ __device__ __forceinline__ uint32_t pick_waves_per_rt(uint32_t n_rt_jobs, uint32
     return w;
 }
 
+// Compact DeepSeek-V4.1 HI2-2.8bpw Wave32-cooperative tile decoder.
+// Specializes the hot CID set {1, 2, 5, 6, 17, 33, 23} and drops unused {9,10,18,20,25,27}
+// inline arms so sgpr<=96 / vgpr<=128 stay green without falling into generic nounroll loops.
+__device__ __forceinline__ void ds41_v6_decode_tile_w32(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    bool has_cb3,
+    bool is_soa,
+    G_CPTR(uint32_t) tile_ptr,
+    int cid,
+    uint32_t lane,
+    uint32_t tile_stride,
+    uint32_t use_slc_rt,
+    uint32_t& q0_out,
+    uint32_t& q1_out) {
+    uint32_t ln = lane;
+    asm volatile("" : "+v"(ln));
+    const uint32_t lo_off = is_soa ? (ln * tile_stride) : ln;
+    if (cid == 5) {
+        const uint32_t w_lo = (ln < 22u) ? hix2_v6_load_u32<false>(tile_ptr + lo_off, use_slc_rt) : 0u;
+        hix2_v6_decode_cid5_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 6) {
+        const uint32_t w_lo = (ln < 24u) ? hix2_v6_load_u32<false>(tile_ptr + lo_off, use_slc_rt) : 0u;
+        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 2) {
+        const uint32_t w_lo = (ln < 20u) ? hix2_v6_load_u32<false>(tile_ptr + lo_off, use_slc_rt) : 0u;
+        hix2_v6_decode_cid2_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 1) {
+        const uint32_t w_lo = (ln < 16u) ? hix2_v6_load_u32<false>(tile_ptr + lo_off, use_slc_rt) : 0u;
+        hix2_v6_decode_cid1_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 33) {
+        const uint32_t w_lo = (ln < 18u) ? hix2_v6_load_u32<false>(tile_ptr + lo_off, use_slc_rt) : 0u;
+        hix2_v6_decode_cid33_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 17 && !has_cb3) {
+        const uint32_t w_lo = (ln < 26u) ? hix2_v6_load_u32<false>(tile_ptr + lo_off, use_slc_rt) : 0u;
+        hix2_v6_decode_cid17_pre(ln, w_lo, q0_out, q1_out);
+        return;
+    }
+    if (cid == 23) {
+        if (is_soa) {
+            q0_out = hix2_v6_load_u32<false>(tile_ptr + static_cast<size_t>(2u * ln) * tile_stride, use_slc_rt);
+            q1_out = hix2_v6_load_u32<false>(tile_ptr + static_cast<size_t>(2u * ln + 1u) * tile_stride, use_slc_rt);
+        } else {
+            q0_out = hix2_v6_load_u32<false>(tile_ptr + 2u * ln, use_slc_rt);
+            q1_out = hix2_v6_load_u32<false>(tile_ptr + 2u * ln + 1u, use_slc_rt);
+        }
+        return;
+    }
+    const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid);
+    const uint32_t nw = static_cast<uint32_t>(meta.n_words);
+    const uint32_t w_lo = (ln < nw) ? hix2_v6_load_u32<false>(tile_ptr + lo_off, use_slc_rt) : 0u;
+    const uint32_t w_hi = (32u + ln < nw)
+        ? hix2_v6_load_u32<false>(tile_ptr + (is_soa ? (static_cast<size_t>(32u + ln) * tile_stride) : static_cast<size_t>(32u + ln)), use_slc_rt)
+        : 0u;
+    hix2_v6_decode_tile_coop_w32_generic_w_fn(
+        [&]() __attribute__((always_inline)) { return desc; },
+        has_cb3, cid, ln, w_lo, w_hi, q0_out, q1_out);
+}
+
 template <uint32_t TileM>
 __device__ __forceinline__ void v6_eval_tile_m(
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -983,6 +1051,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
     const int u_cid = desc->uniform_cid;
     const uint32_t nw_soa = desc->n_words;
     const uint32_t tile_stride = is_soa ? n_kt : 1u;
+    const uint32_t use_slc_rt = (kUseSlcMall && use_slc) ? HIX2_V5_USE_SLC_BIT : 0u;
     const uint32_t blk_k = desc->blk_k;
     const uint32_t n_blk = (blk_k > 0u) ? (desc->k_cols / blk_k) : 0u;
     const bool has_bs = (desc->blk_scale_va != 0ull) && (blk_k > 0u) && (n_blk > 0u);
@@ -1002,12 +1071,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
             ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
             : (codes + hix2_readfirst_u32(tile_offs[tid_tile]));
         uint32_t q0 = 0u, q1 = 0u;
-        // Single Wave32-cooperative tile decoder; ENABLE_DSV41_SHARD_CIDS=false keeps SGPR <= 96
-        // across all 3 arches while still decoding all 39 CIDs via generic fallback.
-        (void)use_slc;
-        hix2_v6_decode_tile_coop_w32_fn<false, false, true, false>(
-            [&]() __attribute__((always_inline)) { return desc; },
-            has_cb3, tp, cid, lane, q0, q1, tile_stride);
+        ds41_v6_decode_tile_w32(desc, has_cb3, is_soa, tp, cid, lane, tile_stride, use_slc_rt, q0, q1);
         const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
         const uint32_t xk_off = kt * 4u + half_u32;
         #pragma unroll
