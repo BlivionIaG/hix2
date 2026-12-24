@@ -3,6 +3,7 @@
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_sched.h"
 
 #ifndef HIX2_MOE_SKIP_EID
 #define HIX2_MOE_SKIP_EID 0xFFFFFFFFu
@@ -511,6 +512,7 @@ void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
             if (has_next) {
                 prefetch_k64(kt64, x_pref, w_pref0, w_pref1);
             }
+            hix2_kir::KirSetPrioScope<1> prio_sdot;
             #pragma unroll 1
             for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
                 const uint32_t kk_base = k4 << 2;
@@ -523,11 +525,15 @@ void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
                     const uint4 ar_cur = *reinterpret_cast<const uint4*>(&sX[cur_buf][kk][m_swz]);
                     {
                         const uint4 wr0 = *reinterpret_cast<const uint4*>(&sW[cur_buf][kk][n_swz0]);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kDsRead, 2, 1>();
                         sdot_half(ar_cur, wr0, 0);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kValu, 16, 1>();
                     }
                     {
                         const uint4 wr1 = *reinterpret_cast<const uint4*>(&sW[cur_buf][kk][n_swz0 + 4u]);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kDsRead, 1, 1>();
                         sdot_half(ar_cur, wr1, 4);
+                        hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kValu, 16, 1>();
                     }
                 }
             }
@@ -554,22 +560,48 @@ void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
 
     G_PTR(float) scores = reinterpret_cast<G_PTR(float)>(a.scores_va);
     G_PTR(float) choices = reinterpret_cast<G_PTR(float)>(a.choices_va);
+    const uint32_t col_base = n_base + wn * 32u + ln * 8u;
+    const bool vec_out = ((a.n_experts & 7u) == 0u) && (((a.scores_va | a.choices_va) & 15ull) == 0ull) &&
+        (col_base + 7u < a.n_experts);
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const uint32_t row = m_base + wm * 32u + lm * 4u + static_cast<uint32_t>(r);
         if (row < a.m_tokens) {
             const float xs = (x_sc != nullptr) ? x_sc[row] : 1.0f;
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const uint32_t col = n_base + wn * 32u + ln * 8u + static_cast<uint32_t>(c);
-                if (col < a.n_experts) {
+            if (vec_out) {
+                float sc_v[8];
+                float ch_v[8];
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
                     const float dot = static_cast<float>(acc[r][c]) * (xs * ws_c[c]);
                     const float sc = (a.scoring_sqrtsoftplus != 0u)
                         ? sqrtf(fmaxf(ds41_softplus_f32(dot), 1.0e-30f))
                         : ds41_sigmoid_f32(dot);
-                    const uint64_t idx = static_cast<uint64_t>(row) * a.n_experts + col;
-                    scores[idx] = sc;
-                    choices[idx] = sc + b_c[c];
+                    sc_v[c] = sc;
+                    ch_v[c] = sc + b_c[c];
+                }
+                const uint64_t row_off = static_cast<uint64_t>(row) * a.n_experts + col_base;
+                *reinterpret_cast<G_PTR(float4)>(scores + row_off + 0u) =
+                    make_float4(sc_v[0], sc_v[1], sc_v[2], sc_v[3]);
+                *reinterpret_cast<G_PTR(float4)>(scores + row_off + 4u) =
+                    make_float4(sc_v[4], sc_v[5], sc_v[6], sc_v[7]);
+                *reinterpret_cast<G_PTR(float4)>(choices + row_off + 0u) =
+                    make_float4(ch_v[0], ch_v[1], ch_v[2], ch_v[3]);
+                *reinterpret_cast<G_PTR(float4)>(choices + row_off + 4u) =
+                    make_float4(ch_v[4], ch_v[5], ch_v[6], ch_v[7]);
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const uint32_t col = col_base + static_cast<uint32_t>(c);
+                    if (col < a.n_experts) {
+                        const float dot = static_cast<float>(acc[r][c]) * (xs * ws_c[c]);
+                        const float sc = (a.scoring_sqrtsoftplus != 0u)
+                            ? sqrtf(fmaxf(ds41_softplus_f32(dot), 1.0e-30f))
+                            : ds41_sigmoid_f32(dot);
+                        const uint64_t idx = static_cast<uint64_t>(row) * a.n_experts + col;
+                        scores[idx] = sc;
+                        choices[idx] = sc + b_c[c];
+                    }
                 }
             }
         }
