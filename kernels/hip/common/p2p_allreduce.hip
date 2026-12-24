@@ -3595,4 +3595,194 @@ void hix2_p2p_hier_4x2_allreduce_mhc_combine_f16(Hix2P2pAllReduceMhcArgs args) {
         args.res_va, args.gates_va, args.hidden, args.res_is_f32);
 }
 
+// 2-Level 4+4 PLX Hierarchical AllGather (FP16, world == 8, island group_size == 4).
+// Phase 1: Each rank loads in_va once, writes its own output column, stages stage_self locally
+//          at slot (p, rank), and pushes ONE copy across the CPU root to its opposite-island
+//          partner (rank ^ 4) at slot (p, rank) (4x less cross-root PCIe traffic vs flat W=8).
+// Barrier: Single global barrier (seq = seq_base + 1, p = seq & 1) eliminates parity races across
+//          consecutive calls while reusing the full max_bytes staging slot (no half-slot split).
+// Phase 2: Reads stage_peer locally for (rank ^ 4), then reads [stage_self, stage_peer] from the
+//          3 intra-switch PLX peers (local_base + 0..3) and writes all 8 columns via uint4 stores.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_hier_4x2_allgather_rows_f16(Hix2P2pAllReduceArgs args) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
+    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    const uint32_t n = args.n_elems;
+    const uint32_t n_blocks = args.n_blocks;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t gid = bid * kP2pThreads + tid;
+    const uint32_t gstride = n_blocks * kP2pThreads;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint64_t max_elems = ps->max_bytes / sizeof(uint16_t);
+    const uint32_t row_elems = (args.dtype != 0u) ? args.dtype : n;
+    const uint32_t out_rank_stride = (args.pad != 0u) ? args.pad : row_elems;
+    const bool flat_1d = (row_elems >= n);
+    constexpr uint32_t kVec = static_cast<uint32_t>(16u / sizeof(uint16_t));
+
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const bool aligned_io = (((args.in_va | args.out_va) & 15ull) == 0ull) &&
+        ((n & (kVec - 1u)) == 0u) &&
+        ((row_elems & (kVec - 1u)) == 0u) &&
+        ((out_rank_stride & (kVec - 1u)) == 0u) &&
+        ((ps->max_bytes & 15ull) == 0ull) &&
+        n >= kVec;
+    const bool fits_slot = (static_cast<uint64_t>(n) * sizeof(uint16_t)) <= ps->max_bytes;
+
+    if (host_mb || world != 8u || ps->pace != 0u || !aligned_io || !fits_slot || args.in_va == args.out_va) {
+        uint32_t fb_p = 0u;
+        if (p2p_exchange_barrier<uint16_t>(ps, DirectLoad<uint16_t>{in_p}, n, n_blocks, fb_p)) {
+            for (uint32_t i = gid; i < n; i += gstride) {
+                const uint32_t t = flat_1d ? 0u : (i / row_elems);
+                const uint32_t c = flat_1d ? i : (i - t * row_elems);
+                out_p[(static_cast<uint64_t>(t) * world + rank) * out_rank_stride + c] = in_p[i];
+            }
+            return;
+        }
+        G_CPTR(uint16_t) mine = reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
+                                (static_cast<uint64_t>(fb_p) * world) * max_elems;
+        for (uint32_t i = gid; i < n; i += gstride) {
+            const uint32_t t = flat_1d ? 0u : (i / row_elems);
+            const uint32_t c = flat_1d ? i : (i - t * row_elems);
+            const uint64_t row_base = static_cast<uint64_t>(t) * world * out_rank_stride + c;
+            for (uint32_t j = 0u; j < world; ++j) {
+                const uint16_t val = (j == rank)
+                    ? in_p[i]
+                    : (host_mb
+                        ? reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[j])[(static_cast<uint64_t>(fb_p) * world + j) * max_elems + i]
+                        : mine[static_cast<uint64_t>(j) * max_elems + i]);
+                out_p[row_base + static_cast<uint64_t>(j) * out_rank_stride] = val;
+            }
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_abort;
+    G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
+    G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+    if (tid == 0u) {
+        s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const uint32_t seq = s_seq;
+    const uint32_t p = seq & 1u;
+    const uint32_t n_vec = n / kVec;
+    const uint32_t row_v4 = row_elems / kVec;
+    const uint32_t stride_v4 = out_rank_stride / kVec;
+    G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p);
+    G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(out_p);
+
+    if (s_abort != 0u) {
+        if (bid == 0u && tid == 0u) {
+            __atomic_store_n(seq_p, seq, __ATOMIC_RELEASE);
+            hix2_p2p_announce_fast<false>(ps, rank, 8u, seq);
+        }
+        for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+            const uint32_t t_row = flat_1d ? 0u : (vi / row_v4);
+            const uint32_t c4 = flat_1d ? vi : (vi - t_row * row_v4);
+            out4[(static_cast<uint64_t>(t_row) * 8ull + rank) * stride_v4 + c4] = in4[vi];
+        }
+        return;
+    }
+
+    const uint32_t v_align = 32u;
+    const uint32_t vpb = (((n_vec + n_blocks - 1u) / n_blocks) + (v_align - 1u)) & ~(v_align - 1u);
+    const uint32_t vA = (bid * vpb < n_vec) ? (bid * vpb) : n_vec;
+    const uint32_t vB = (vA + vpb < n_vec) ? (vA + vpb) : n_vec;
+    const uint64_t max_u4 = max_elems / kVec;
+    const uint64_t p_base_u4 = (static_cast<uint64_t>(p) * 8ull) * max_u4;
+    const uint64_t self_slot_u4 = p_base_u4 + static_cast<uint64_t>(rank) * max_u4;
+    const uint32_t opp_rank = rank ^ 4u;
+
+    const bool pow2_row = (row_v4 & (row_v4 - 1u)) == 0u;
+    const uint32_t row_shift = pow2_row ? static_cast<uint32_t>(__builtin_ctz(row_v4)) : 0u;
+    const uint32_t row_mask = row_v4 - 1u;
+    const uint32_t dt = flat_1d ? 0u : (pow2_row ? (kP2pThreads >> row_shift) : (kP2pThreads / row_v4));
+    const uint32_t dc = flat_1d ? kP2pThreads : (pow2_row ? (kP2pThreads & row_mask) : (kP2pThreads - dt * row_v4));
+
+    // Phase 1: Stage self locally + single 1:1 cross-island posted push to (rank ^ 4) + local out4 store.
+    if (vA < vB) {
+        G_PTR(v4u32) d_self = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[rank]) + self_slot_u4;
+        G_PTR(v4u32) d_opp = reinterpret_cast<G_PTR(v4u32)>(ps->peer_stage_va[opp_rank]) + self_slot_u4;
+        uint32_t vi = vA + tid;
+        if (vi < vB) {
+            uint32_t t_row = flat_1d ? 0u : (pow2_row ? (vi >> row_shift) : (vi / row_v4));
+            uint32_t c4 = flat_1d ? vi : (pow2_row ? (vi & row_mask) : (vi - t_row * row_v4));
+            for (; vi < vB; vi += kP2pThreads) {
+                const uint4 x0 = in4[vi];
+                const v4u32 v0{x0.x, x0.y, x0.z, x0.w};
+                __builtin_nontemporal_store(v0, d_self + vi);
+                __builtin_nontemporal_store(v0, d_opp + vi);
+                const uint64_t out_idx = flat_1d
+                    ? (static_cast<uint64_t>(rank) * stride_v4 + vi)
+                    : ((static_cast<uint64_t>(t_row) * 8ull + rank) * stride_v4 + c4);
+                out4[out_idx] = x0;
+                if (!flat_1d) {
+                    t_row += dt;
+                    c4 += dc;
+                    if (c4 >= row_v4) { c4 -= row_v4; ++t_row; }
+                }
+            }
+        }
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+
+    if (p2p_barrier_sync(ps, seq, p, n_blocks, false)) {
+        return;
+    }
+
+    // Phase 2: Copy partner (rank ^ 4) from local HBM, then pull [stage_self, stage_peer]
+    //          from each of the 3 local-island PLX peers (zero CPU-root traffic).
+    if (vA < vB) {
+        const uint32_t local_base = rank & ~3u;
+        const uint32_t local_rank = rank & 3u;
+        const uint32_t lp0 = local_base + ((local_rank + 1u) & 3u);
+        const uint32_t lp1 = local_base + ((local_rank + 2u) & 3u);
+        const uint32_t lp2 = local_base + ((local_rank + 3u) & 3u);
+
+        G_CPTR(uint4) s_opp_local = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) +
+                                    p_base_u4 + static_cast<uint64_t>(opp_rank) * max_u4;
+        G_CPTR(uint4) s_lp0_base = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[lp0]) + p_base_u4;
+        G_CPTR(uint4) s_lp1_base = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[lp1]) + p_base_u4;
+        G_CPTR(uint4) s_lp2_base = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[lp2]) + p_base_u4;
+
+        uint32_t vi = vA + tid;
+        if (vi < vB) {
+            uint32_t t_row = flat_1d ? 0u : (pow2_row ? (vi >> row_shift) : (vi / row_v4));
+            uint32_t c4 = flat_1d ? vi : (pow2_row ? (vi & row_mask) : (vi - t_row * row_v4));
+            for (; vi < vB; vi += kP2pThreads) {
+                const uint64_t row_base = flat_1d ? vi : (static_cast<uint64_t>(t_row) * 8ull * stride_v4 + c4);
+                out4[row_base + static_cast<uint64_t>(opp_rank) * stride_v4] = s_opp_local[vi];
+
+                const uint4 a0 = s_lp0_base[static_cast<uint64_t>(lp0) * max_u4 + vi];
+                const uint4 b0 = s_lp0_base[static_cast<uint64_t>(lp0 ^ 4u) * max_u4 + vi];
+                out4[row_base + static_cast<uint64_t>(lp0) * stride_v4] = a0;
+                out4[row_base + static_cast<uint64_t>(lp0 ^ 4u) * stride_v4] = b0;
+
+                const uint4 a1 = s_lp1_base[static_cast<uint64_t>(lp1) * max_u4 + vi];
+                const uint4 b1 = s_lp1_base[static_cast<uint64_t>(lp1 ^ 4u) * max_u4 + vi];
+                out4[row_base + static_cast<uint64_t>(lp1) * stride_v4] = a1;
+                out4[row_base + static_cast<uint64_t>(lp1 ^ 4u) * stride_v4] = b1;
+
+                const uint4 a2 = s_lp2_base[static_cast<uint64_t>(lp2) * max_u4 + vi];
+                const uint4 b2 = s_lp2_base[static_cast<uint64_t>(lp2 ^ 4u) * max_u4 + vi];
+                out4[row_base + static_cast<uint64_t>(lp2) * stride_v4] = a2;
+                out4[row_base + static_cast<uint64_t>(lp2 ^ 4u) * stride_v4] = b2;
+
+                if (!flat_1d) {
+                    t_row += dt;
+                    c4 += dc;
+                    if (c4 >= row_v4) { c4 -= row_v4; ++t_row; }
+                }
+            }
+        }
+    }
+}
+
 #include "p2p_allreduce_emit.hip"

@@ -2336,18 +2336,35 @@ void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_scores_va) +
         static_cast<uint64_t>(m) * a.in_cand_stride;
 
+    auto load_cand = [&](uint32_t step_i, bool& in_b_o, bool& valid_o, uint4& kv_o, float& ksc_o) __attribute__((always_inline)) {
+        const uint32_t j_i = wave_j0 + step_i * 4u + sub;
+        in_b_o = (j_i < in_n);
+        const int32_t row_i = in_b_o ? cand_ptr[j_i] : -1;
+        valid_o = in_b_o && (row_i >= 0) && (static_cast<uint32_t>(row_i) < c_len);
+        kv_o = valid_o ? k_i8_u4[static_cast<uint64_t>(row_i) * kDs41IdxK16 + lane_k] : make_uint4(0u, 0u, 0u, 0u);
+        ksc_o = valid_o ? k_sc_ptr[row_i] : 0.0f;
+    };
+
+    bool in_b_cur = false;
+    bool valid_cur = false;
+    uint4 kv_cur = make_uint4(0u, 0u, 0u, 0u);
+    float ksc_cur = 0.0f;
+    load_cand(0u, in_b_cur, valid_cur, kv_cur, ksc_cur);
+
     for (uint32_t step = 0u; step < 4u; ++step) {
         const uint32_t step_base = wave_j0 + step * 4u;
         if (step_base >= in_n) break;
         const uint32_t j = step_base + sub;
-        const bool in_bounds = (j < in_n);
-        const int32_t row = in_bounds ? cand_ptr[j] : -1;
-        const bool valid = in_bounds && (row >= 0) && (static_cast<uint32_t>(row) < c_len);
-        uint4 kv = make_uint4(0u, 0u, 0u, 0u);
-        if (valid) {
-            kv = k_i8_u4[static_cast<uint64_t>(row) * kDs41IdxK16 + lane_k];
+
+        // 2-step software-pipelined prefetch: overlap step+1 random HBM gather with step's sdot4 loop.
+        const bool has_nxt = (step + 1u < 4u) && (wave_j0 + (step + 1u) * 4u < in_n);
+        bool in_b_nxt = false;
+        bool valid_nxt = false;
+        uint4 kv_nxt = make_uint4(0u, 0u, 0u, 0u);
+        float ksc_nxt = 0.0f;
+        if (has_nxt) {
+            load_cand(step + 1u, in_b_nxt, valid_nxt, kv_nxt, ksc_nxt);
         }
-        const float ksc = valid ? k_sc_ptr[row] : 0.0f;
 
         float acc = 0.0f;
         if (a.n_heads > 0u) {
@@ -2360,10 +2377,10 @@ void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
                     q_nxt = *reinterpret_cast<const uint4*>(&sQ[h + 1u][kw_off]);
                     ds41_sched_group<ds41_sched_mask::kDsRead, 1, 1>();
                 }
-                int32_t d = sdot4_i8(static_cast<int32_t>(kv.x), static_cast<int32_t>(q_cur.x), 0);
-                d = sdot4_i8(static_cast<int32_t>(kv.y), static_cast<int32_t>(q_cur.y), d);
-                d = sdot4_i8(static_cast<int32_t>(kv.z), static_cast<int32_t>(q_cur.z), d);
-                d = sdot4_i8(static_cast<int32_t>(kv.w), static_cast<int32_t>(q_cur.w), d);
+                int32_t d = sdot4_i8(static_cast<int32_t>(kv_cur.x), static_cast<int32_t>(q_cur.x), 0);
+                d = sdot4_i8(static_cast<int32_t>(kv_cur.y), static_cast<int32_t>(q_cur.y), d);
+                d = sdot4_i8(static_cast<int32_t>(kv_cur.z), static_cast<int32_t>(q_cur.z), d);
+                d = sdot4_i8(static_cast<int32_t>(kv_cur.w), static_cast<int32_t>(q_cur.w), d);
                 ds41_sched_group<ds41_sched_mask::kValu, 4, 1>();
                 d += hix2_shfl_xor_i32<4>(d);
                 d += hix2_shfl_xor_i32<2>(d);
@@ -2373,8 +2390,14 @@ void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
                 if (h + 1u < a.n_heads) q_cur = q_nxt;
             }
         }
-        if (in_bounds && lane_k == 0u) {
-            out_sc[j] = valid ? (acc * ksc) : -__builtin_huge_valf();
+        if (in_b_cur && lane_k == 0u) {
+            out_sc[j] = valid_cur ? (acc * ksc_cur) : -__builtin_huge_valf();
+        }
+        if (has_nxt) {
+            in_b_cur = in_b_nxt;
+            valid_cur = valid_nxt;
+            kv_cur = kv_nxt;
+            ksc_cur = ksc_nxt;
         }
     }
 }

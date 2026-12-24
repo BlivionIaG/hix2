@@ -92,6 +92,18 @@ pub fn shouldShardMhcGates(
     return !is_metal and world > 1 and has_tp_group and !is_graph_capture and m_tokens >= mhc_gates_shard_min_m and has_shard_buf;
 }
 
+pub fn shouldShardRouter(
+    is_metal: bool,
+    world: usize,
+    has_tp_group: bool,
+    is_graph_capture: bool,
+    use_router_i8: bool,
+    m_tokens: u32,
+    has_shard_buf: bool,
+) bool {
+    return !is_metal and world > 1 and has_tp_group and !is_graph_capture and use_router_i8 and m_tokens >= mhc_gates_shard_min_m and has_shard_buf;
+}
+
 pub fn computeIdxTokenShard(m_tokens: u32, world: usize, rank: usize) IdxTokenShard {
     const w: u32 = @intCast(@max(world, 1));
     const r: u32 = @intCast(rank);
@@ -1081,6 +1093,8 @@ pub const RankState = struct {
     comp_gate_tmp_va: u64,
     eids_s: VramSlice,
     eweights_s: VramSlice,
+    router_eids_shard_va: u64 = 0,
+    router_ewts_shard_va: u64 = 0,
     eids_offset: usize,
     eids_va: u64,
     eweights_va: u64,
@@ -1322,7 +1336,12 @@ pub const Runner = struct {
             tot += shard_rows * mc.indexer_budget * 4 + 256; // idx_sel_shard_va
         }
         tot += m * o_tot_loc * 2 + 256; // grouped
-        tot += m * tk * 4 * 4 + 1024; // eids, eweights, wave_eids, wave_eweights
+        const router_sel_alloc_rows: usize = computeSelAllocRows(m, @max(tp_world, 1));
+        tot += router_sel_alloc_rows * tk * 4 * 2 + m * tk * 4 * 2 + 1024; // eids, eweights (padded to W * m_chunk), wave_eids, wave_eweights
+        if (!is_metal and tp_world > 1) {
+            const router_shard_rows = computeIdxSelShardRows(m, tp_world);
+            tot += router_shard_rows * tk * 4 * 2 + 512; // router_eids_shard, router_ewts_shard
+        }
         const max_moe_blocks: usize = @max(@as(usize, 512), (max_pairs + 512 * 32 + 3) / 4 + 64);
         const max_moe_chunks: usize = @max(ne, 512) + max_pairs / 64 + 64;
         tot += max_moe_blocks * 4 * 2 + 512 * 8 + (max_pairs + 512 * 32) * 4 + max_moe_chunks * 4 + @max(ne, 512) * 4 + 1024; // moe bucket/slot_map/chunk scratch
@@ -1564,8 +1583,12 @@ pub const Runner = struct {
             const comp_kv_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
             const comp_kv_stage_va: u64 = if (!is_metal) (try arena.alloc(m * mc.head_dim * 2, 256)).va else 0;
             const comp_gate_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
-            const eids_s = try arena.alloc(m * tk * 4, 256);
-            const eweights_s = try arena.alloc(m * tk * 4, 256);
+            const router_sel_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
+            const router_shard_rows: usize = if (!is_metal and w_ranks.len > 1) computeIdxSelShardRows(m, w_ranks.len) else 0;
+            const router_eids_shard_va: u64 = if (router_shard_rows > 0) (try arena.alloc(router_shard_rows * tk * 4, 256)).va else 0;
+            const router_ewts_shard_va: u64 = if (router_shard_rows > 0) (try arena.alloc(router_shard_rows * tk * 4, 256)).va else 0;
+            const eids_s = try arena.alloc(router_sel_alloc_rows * tk * 4, 256);
+            const eweights_s = try arena.alloc(router_sel_alloc_rows * tk * 4, 256);
             const wave_eids_va = (try arena.alloc(m * tk * 4, 256)).va;
             const wave_eweights_va = (try arena.alloc(m * tk * 4, 256)).va;
             const max_moe_blocks: usize = @max(@as(usize, 512), (m * tk + 512 * 32 + 3) / 4 + 64);
@@ -1731,6 +1754,8 @@ pub const Runner = struct {
                 .comp_gate_tmp_va = comp_gate_tmp_va,
                 .eids_s = eids_s,
                 .eweights_s = eweights_s,
+                .router_eids_shard_va = router_eids_shard_va,
+                .router_ewts_shard_va = router_ewts_shard_va,
                 .eids_offset = eids_s.offset,
                 .eids_va = eids_s.va,
                 .eweights_va = eweights_s.va,
@@ -5650,6 +5675,26 @@ pub const Runner = struct {
                 );
             }
 
+            const shard_router = blk: {
+                if (!shouldShardRouter(
+                    self.is_metal,
+                    self.ranks.len,
+                    self.tp_group != null,
+                    parity_graph != null,
+                    self.router_i8_mode != .off,
+                    m_tokens,
+                    self.ranks[0].router_eids_shard_va != 0 and self.ranks[0].router_ewts_shard_va != 0,
+                )) break :blk false;
+                for (self.ranks) |*rk_c| {
+                    const lay_c = &rk_c.w.layers[li];
+                    if (rk_c.k.router_quant_x_i8 == null or rk_c.k.router_gemm_i8 == null or
+                        lay_c.gate_i8_va == 0 or lay_c.gate_sc_va == 0 or
+                        rk_c.router_x_i8_va == 0 or rk_c.router_eids_shard_va == 0 or rk_c.router_ewts_shard_va == 0)
+                        break :blk false;
+                }
+                break :blk true;
+            };
+
             for (self.ranks, 0..) |*rk, ri| {
                 // 6. FFN Delayed mHC + router + shared expert
                 const lay = &rk.w.layers[li];
@@ -5828,7 +5873,31 @@ pub const Runner = struct {
                     .norm_topk_prob = @intFromBool(mc.norm_topk_prob),
                     .routed_scaling_factor = mc.routed_scaling_factor,
                 };
-                if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
+                if (shard_router) {
+                    if (!ffn_fuse_router_i8) {
+                        const s_rt = computeIdxTokenShard(m_tokens, self.ranks.len, ri);
+                        if (s_rt.m_loc > 0) {
+                            try self.sub(rk, rk.k.router_quant_x_i8.?, .{ s_rt.m_loc, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                                .x_va = rk.norm_out_va + @as(u64, s_rt.m_start) * h * 2,
+                                .w_va = 0,
+                                .out_f16_va = 0,
+                                .out_i8_va = rk.router_x_i8_va + @as(u64, s_rt.m_start) * h,
+                                .out_sc_va = rk.router_x_sc_va + @as(u64, s_rt.m_start) * 4,
+                                .prev_gates_va = 0,
+                                .m_tokens = s_rt.m_loc,
+                                .hidden = h,
+                                .in_stride = h,
+                                .w_is_bf16 = 0,
+                                .in_is_f32 = 0,
+                                .rot_in = 0,
+                                .col_off = 0,
+                                .seed = 0,
+                                .eps = 0.0,
+                                .has_prev = 0,
+                            });
+                        }
+                    }
+                } else if (mtl != null and m_tokens >= 64 and mtl.?.router_pf_nax != null and mtl.?.router_p2_raw != null) {
                     try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
                     try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                 } else if (use_router_i8_now) {
@@ -5992,6 +6061,60 @@ pub const Runner = struct {
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     }
                 }
+            }
+
+            if (shard_router) {
+                const w_rt = self.ranks.len;
+                const m_chunk_rt = computeIdxTokenShard(m_tokens, w_rt, 0).m_chunk;
+                var eids_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                var eids_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                var ewts_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                var ewts_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                for (self.ranks, 0..) |*rk, ri| {
+                    const lay = &rk.w.layers[li];
+                    const s_rt = computeIdxTokenShard(m_tokens, w_rt, ri);
+                    if (s_rt.m_loc > 0) {
+                        try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 63) / 64, (s_rt.m_loc + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
+                            .x_i8_va = rk.router_x_i8_va + @as(u64, s_rt.m_start) * h,
+                            .x_sc_va = rk.router_x_sc_va + @as(u64, s_rt.m_start) * 4,
+                            .gate_i8_va = lay.gate_i8_va,
+                            .gate_sc_va = lay.gate_sc_va,
+                            .gate_bias_va = lay.gate_bias_va,
+                            .scores_va = rk.router_sc_va,
+                            .choices_va = rk.router_ch_va,
+                            .m_tokens = s_rt.m_loc,
+                            .hidden = h,
+                            .n_experts = ne,
+                            .scoring_sqrtsoftplus = @intFromBool(mc.scoring_func_sqrtsoftplus),
+                            .pad0 = 0,
+                            .pad1 = 0,
+                        });
+                        try self.sub(rk, rk.k.router_p2, .{ s_rt.m_loc, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterSplitArgs{
+                            .x_va = rk.norm_out_va,
+                            .gate_w_va = lay.gate_w_va,
+                            .gate_bias_va = lay.gate_bias_va,
+                            .scores_va = rk.router_sc_va,
+                            .choices_va = rk.router_ch_va,
+                            .out_eids_va = rk.router_eids_shard_va,
+                            .out_weights_va = rk.router_ewts_shard_va,
+                            .m_tokens = s_rt.m_loc,
+                            .hidden = h,
+                            .n_experts = ne,
+                            .top_k = tk,
+                            .w_is_bf16 = @intFromBool(lay.gate_w_is_bf16),
+                            .scoring_sqrtsoftplus = @intFromBool(mc.scoring_func_sqrtsoftplus),
+                            .norm_topk_prob = @intFromBool(mc.norm_topk_prob),
+                            .routed_scaling_factor = mc.routed_scaling_factor,
+                        });
+                    }
+                    eids_in_vas[ri] = rk.router_eids_shard_va;
+                    eids_out_vas[ri] = rk.eids_va;
+                    ewts_in_vas[ri] = rk.router_ewts_shard_va;
+                    ewts_out_vas[ri] = rk.eweights_va;
+                }
+                const n_rt_u32 = @as(usize, m_chunk_rt) * tk;
+                try self.tp_group.?.allGatherU32Async(eids_in_vas[0..w_rt], eids_out_vas[0..w_rt], n_rt_u32, self.tp_queues[0..w_rt]);
+                try self.tp_group.?.allGatherU32Async(ewts_in_vas[0..w_rt], ewts_out_vas[0..w_rt], n_rt_u32, self.tp_queues[0..w_rt]);
             }
 
             // 7. Routed MoE
@@ -8550,4 +8673,42 @@ test "deepseek41 TP=W mhc_gates sharding handles uneven tails, empty ranks, gati
     // 6. AllGather chunking handles tight max_bytes budgets cleanly.
     try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * mhc_gates_cols, 16 * 1024));
     try std.testing.expectEqual(@as(usize, 1), computeIdxAllGatherChunks(251 * mhc_gates_cols, 32 * 1024));
+}
+
+test "shouldShardRouter gating and padded eids/eweights sizing" {
+    try std.testing.expect(shouldShardRouter(false, 8, true, false, true, 2048, true));
+    try std.testing.expect(shouldShardRouter(false, 8, true, false, true, 64, true));
+    try std.testing.expect(!shouldShardRouter(false, 8, true, false, true, 63, true));
+    try std.testing.expect(!shouldShardRouter(false, 8, true, false, false, 2048, true));
+    try std.testing.expect(!shouldShardRouter(false, 8, true, true, true, 2048, true));
+    try std.testing.expect(!shouldShardRouter(false, 8, false, false, true, 2048, true));
+    try std.testing.expect(!shouldShardRouter(false, 1, true, false, true, 2048, true));
+    try std.testing.expect(!shouldShardRouter(true, 8, true, false, true, 2048, true));
+    try std.testing.expect(!shouldShardRouter(false, 8, true, false, true, 2048, false));
+
+    const tk: usize = 6;
+    const cases = [_]u32{ 2048, 2001, 73 };
+    for (cases) |mt| {
+        const alloc_rows = computeSelAllocRows(mt, 8);
+        const shard_rows = computeIdxSelShardRows(mt, 8);
+        const alloc_bytes = alloc_rows * tk * 4;
+        const shard_bytes = shard_rows * tk * 4;
+        var covered: u32 = 0;
+        for (0..8) |r| {
+            const s = computeIdxTokenShard(mt, 8, r);
+            try std.testing.expect(@as(usize, s.m_chunk) <= shard_rows);
+            try std.testing.expect(@as(usize, s.m_loc) * tk * 4 <= shard_bytes);
+            try std.testing.expect((r + 1) * @as(usize, s.m_chunk) * tk * 4 <= alloc_bytes);
+            covered += s.m_loc;
+        }
+        try std.testing.expectEqual(mt, covered);
+        try std.testing.expect(alloc_rows >= mt);
+        try std.testing.expectEqual(@as(usize, 0), alloc_rows % 8);
+    }
+    try std.testing.expectEqual(@as(usize, 2048), computeSelAllocRows(2048, 8));
+    try std.testing.expectEqual(@as(usize, 256), computeIdxSelShardRows(2048, 8));
+    try std.testing.expectEqual(@as(usize, 2008), computeSelAllocRows(2001, 8));
+    try std.testing.expectEqual(@as(usize, 251), computeIdxSelShardRows(2001, 8));
+    try std.testing.expectEqual(@as(usize, 80), computeSelAllocRows(73, 8));
+    try std.testing.expectEqual(@as(usize, 10), computeIdxSelShardRows(73, 8));
 }
