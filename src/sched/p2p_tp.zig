@@ -1820,22 +1820,64 @@ pub fn runP2pSelfTest(
             .{ .m_rows = 64, .row_elems = 3200 },
             .{ .m_rows = 2048, .row_elems = 3200 },
         };
+        const max_ag_out_bytes: usize = @max(max_test_bytes, w * grp.max_bytes * 2);
         for (ag_cases) |ac| {
             const per_rank_elems = ac.m_rows * ac.row_elems;
             const per_rank_bytes = per_rank_elems * 2;
             const out_bytes = w * per_rank_bytes;
-            if (out_bytes > max_test_bytes) continue;
+            if (out_bytes > max_ag_out_bytes) continue;
 
-            const h16 = std.mem.bytesAsSlice(u16, host_in[0..per_rank_bytes]);
+            const use_tmp = (out_bytes > max_test_bytes);
+            var ag_in_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var ag_out_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+            var ag_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var ag_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var tmp_inited: usize = 0;
+            defer if (use_tmp) {
+                for (0..tmp_inited) |r| {
+                    device.freeMem(ag_in_bufs[r]);
+                    device.freeMem(ag_out_bufs[r]);
+                }
+            };
+            var tmp_host_in: []u8 = &.{};
+            var tmp_host_out0: []u8 = &.{};
+            var tmp_host_out_r: []u8 = &.{};
+            defer {
+                if (tmp_host_in.len > 0) allocator.free(tmp_host_in);
+                if (tmp_host_out0.len > 0) allocator.free(tmp_host_out0);
+                if (tmp_host_out_r.len > 0) allocator.free(tmp_host_out_r);
+            }
+            if (use_tmp) {
+                for (0..w) |r| {
+                    ag_in_bufs[r] = try device.allocMem(@intCast(r), per_rank_bytes, mem_kind);
+                    errdefer device.freeMem(ag_in_bufs[r]);
+                    ag_out_bufs[r] = try device.allocMem(@intCast(r), out_bytes, mem_kind);
+                    ag_in_vas[r] = ag_in_bufs[r].va;
+                    ag_out_vas[r] = ag_out_bufs[r].va;
+                    tmp_inited += 1;
+                }
+                tmp_host_in = try allocator.alloc(u8, per_rank_bytes);
+                tmp_host_out0 = try allocator.alloc(u8, out_bytes);
+                tmp_host_out_r = try allocator.alloc(u8, out_bytes);
+            }
+            const cur_in_bufs = if (use_tmp) ag_in_bufs[0..w] else in_bufs[0..w];
+            const cur_out_bufs = if (use_tmp) ag_out_bufs[0..w] else out_bufs[0..w];
+            const cur_in_vas = if (use_tmp) ag_in_vas[0..w] else in_vas[0..w];
+            const cur_out_vas = if (use_tmp) ag_out_vas[0..w] else out_vas[0..w];
+            const cur_host_in = if (use_tmp) tmp_host_in else host_in[0..per_rank_bytes];
+            const cur_host_out0 = if (use_tmp) tmp_host_out0 else host_out0[0..out_bytes];
+            const cur_host_out_r = if (use_tmp) tmp_host_out_r else host_out_r[0..out_bytes];
+
+            const h16 = std.mem.bytesAsSlice(u16, cur_host_in);
             for (0..w) |r| {
                 for (0..per_rank_elems) |i| {
                     h16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
                 }
-                try device.copyH2D(in_bufs[r], 0, host_in[0..per_rank_bytes]);
+                try device.copyH2D(cur_in_bufs[r], 0, cur_host_in);
             }
-            try grp.allGatherRowsF16(in_vas[0..w], out_vas[0..w], ac.m_rows, ac.row_elems, null, null);
-            try device.copyD2H(host_out0[0..out_bytes], out_bufs[0], 0);
-            const got0 = std.mem.bytesAsSlice(u16, host_out0[0..out_bytes]);
+            try grp.allGatherRowsF16(cur_in_vas, cur_out_vas, ac.m_rows, ac.row_elems, null, null);
+            try device.copyD2H(cur_host_out0, cur_out_bufs[0], 0);
+            const got0 = std.mem.bytesAsSlice(u16, cur_host_out0);
             for (0..ac.m_rows) |t| {
                 for (0..w) |r| {
                     for (0..ac.row_elems) |c| {
@@ -1847,8 +1889,8 @@ pub fn runP2pSelfTest(
                 }
             }
             for (1..w) |r| {
-                try device.copyD2H(host_out_r[0..out_bytes], out_bufs[r], 0);
-                if (!std.mem.eql(u8, host_out0[0..out_bytes], host_out_r[0..out_bytes])) {
+                try device.copyD2H(cur_host_out_r, cur_out_bufs[r], 0);
+                if (!std.mem.eql(u8, cur_host_out0, cur_host_out_r)) {
                     return error.VerificationFailed;
                 }
             }
