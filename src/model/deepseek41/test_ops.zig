@@ -11782,7 +11782,10 @@ fn printMegaProfileBuckets(out: anytype, label: []const u8, prof: [32]u64, ticks
         site_sum += ms;
         if (ms > 0.001) try out.print(" {s}={d:.3}", .{ nm, ms });
     }
-    try out.print(" | v6_sum={d:.3}\n", .{site_sum});
+    try out.print(" | v6_sum={d:.3}", .{site_sum});
+    const p2p_sync_ms = @as(f64, @floatFromInt(prof[20])) / ticks_per_ms;
+    if (p2p_sync_ms > 0.001) try out.print(" p2p_sync={d:.3}", .{p2p_sync_ms});
+    try out.print("\n", .{});
 }
 
 fn runBenchDeepSeek41MegaCase(
