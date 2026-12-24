@@ -9448,6 +9448,7 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     self_rn.rank_dspark_taps_va = @splat(0);
     self_rn.rank_dspark_taps_va[0] = 0xAAAA0000;
     self_rn.rank_dspark_taps_va[7] = 0x77770000;
+    self_rn.mega_profile_va = 0;
 
     var out_layers: [2]megakernel.Hix2Ds41MegaLayerDesc = undefined;
     var ext_eng = false;
