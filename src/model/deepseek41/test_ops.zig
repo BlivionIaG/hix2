@@ -3616,6 +3616,89 @@ fn benchRdnaHi2V6Gate3(
         }
     }
 
+    // 4b) Wave 3J Track F microbench: m=2048, hidden=5120, in_is_f32=2, has_prev=1 (160 MiB res_va > 128 MiB MALL).
+    const rn2k_m: u32 = 2048;
+    const rn2k_res_elems: usize = @as(usize, rn2k_m) * 4 * rn_h;
+    const rn2k_res_h = try allocator.alloc(f32, rn2k_res_elems);
+    defer allocator.free(rn2k_res_h);
+    @memset(rn2k_res_h, 0.125);
+    const rn2k_pg_h = try allocator.alloc(f32, @as(usize, rn2k_m) * 24);
+    defer allocator.free(rn2k_pg_h);
+    @memset(rn2k_pg_h, 0.25);
+    const rn2k_res_d = try arena.allocUpload(device, std.mem.sliceAsBytes(rn2k_res_h), 256);
+    const rn2k_pg_d = try arena.allocUpload(device, std.mem.sliceAsBytes(rn2k_pg_h), 128);
+    const rn2k_i8_d = try arena.alloc(@as(usize, rn2k_m) * rn_h, 256);
+    const rn2k_ri8_d = try arena.alloc(@as(usize, rn2k_m) * rn_h, 256);
+    const rn2k_sc_d = try arena.alloc(@as(usize, rn2k_m) * 4, 256);
+    const rn2k_rsc_d = try arena.alloc(@as(usize, rn2k_m) * 4, 256);
+    const rn2k_args = abi.Hix2Ds41RmsNormFwhtArgs{
+        .x_va = rn2k_res_d.va,
+        .w_va = rn4_w_d.va,
+        .out_f16_va = 0,
+        .out_i8_va = rn2k_i8_d.va,
+        .out_sc_va = rn2k_sc_d.va,
+        .prev_gates_va = rn2k_pg_d.va,
+        .m_tokens = rn2k_m,
+        .hidden = rn_h,
+        .in_stride = 4 * rn_h,
+        .w_is_bf16 = 1,
+        .in_is_f32 = 2,
+        .rot_in = 128,
+        .col_off = 0,
+        .seed = hi2_v6.SEED_COL,
+        .eps = 1e-6,
+        .has_prev = 1,
+    };
+    const rn2k_rt_args = abi.Hix2Ds41RmsNormFwhtRouterArgs{
+        .x_va = rn2k_res_d.va,
+        .w_va = rn4_w_d.va,
+        .out_f16_va = 0,
+        .out_i8_va = rn2k_i8_d.va,
+        .out_sc_va = rn2k_sc_d.va,
+        .out_router_i8_va = rn2k_ri8_d.va,
+        .out_router_sc_va = rn2k_rsc_d.va,
+        .prev_gates_va = rn2k_pg_d.va,
+        .m_tokens = rn2k_m,
+        .hidden = rn_h,
+        .in_stride = 4 * rn_h,
+        .w_is_bf16 = 1,
+        .in_is_f32 = 2,
+        .rot_in = 128,
+        .col_off = 0,
+        .seed = hi2_v6.SEED_COL,
+        .eps = 1e-6,
+        .has_prev = 1,
+    };
+    for (0..2) |_| {
+        try device.submitKernelEx(q, k_rmsnorm_fwht, .{ rn2k_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rn2k_args), null, .{ .flush_doorbell = false });
+        try device.submitBarrier(q, &.{}, null);
+        try device.submitKernelEx(q, k_rmsnorm_fwht_router, .{ rn2k_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rn2k_rt_args), null, .{ .flush_doorbell = false });
+        try device.submitBarrier(q, &.{}, null);
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const rn2k_iters: usize = 8;
+    const t_rn2k = std.Io.Timestamp.now(io, .awake);
+    for (0..rn2k_iters) |_| {
+        try device.submitKernelEx(q, k_rmsnorm_fwht, .{ rn2k_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rn2k_args), null, .{ .flush_doorbell = false });
+        try device.submitBarrier(q, &.{}, null);
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const rn2k_ms = @as(f64, @floatFromInt(t_rn2k.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(rn2k_iters)));
+    const t_rn2k_rt = std.Io.Timestamp.now(io, .awake);
+    for (0..rn2k_iters) |_| {
+        try device.submitKernelEx(q, k_rmsnorm_fwht_router, .{ rn2k_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rn2k_rt_args), null, .{ .flush_doorbell = false });
+        try device.submitBarrier(q, &.{}, null);
+    }
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const rn2k_rt_ms = @as(f64, @floatFromInt(t_rn2k_rt.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(rn2k_iters)));
+    const rn2k_res_bytes: f64 = @floatFromInt(rn2k_res_elems * 4);
+    const rn2k_i8_bytes: f64 = @floatFromInt(@as(usize, rn2k_m) * rn_h);
+    const rn2k_gbs = (rn2k_res_bytes + rn2k_i8_bytes) / (rn2k_ms * 1.0e6);
+    const rn2k_rt_gbs = (rn2k_res_bytes + 2.0 * rn2k_i8_bytes) / (rn2k_rt_ms * 1.0e6);
+
     // 5) hix2_ds41_moe_accum_vec8 parity vs k.moe_accum (incl. zero-weight EP skip slots)
     const ac_m: u32 = 32;
     const ac_tk: u32 = 6;
@@ -3800,7 +3883,8 @@ fn benchRdnaHi2V6Gate3(
         "  [Gate3 cid=6 m=2048 5120^2] bm64(BN=16)={d:.2}ms bm64_bn128_soa={d:.2}ms twopass={d:.2}ms (parity abs={e}/{e})\n" ++
             "  [Gate3 cid=6 EP=8 32x2304x5120] m2048: bm64(BN=16)={d:.2}ms bm64_bn128_soa={d:.2}ms bm32_bn128_soa={d:.2}ms | m512: bm16={d:.2}ms bm32_bn128={d:.2}ms (abs={e})\n" ++
             "  [Gate3 m=1 5120^2] cid6: cta_sk4={d:.4}ms m4_gen={d:.4}ms cid6_soa={d:.4}ms (abs={e}) | cid5: cta_sk4={d:.4}ms m4_gen={d:.4}ms cid5_soa={d:.4}ms\n" ++
-            "  [Gate3 fusions m=256] swiglu_fwht unfused={d:.3}ms fused={d:.3}ms (i8_diff={d}) | rmsnorm_fwht_m256={d:.3}ms\n",
+            "  [Gate3 fusions m=256] swiglu_fwht unfused={d:.3}ms fused={d:.3}ms (i8_diff={d}) | rmsnorm_fwht_m256={d:.3}ms\n" ++
+            "  [Gate3 norm_fwht m=2048 in=f32x4 160M] rmsnorm_fwht_i8={d:.3}ms ({d:.1} GB/s) | rmsnorm_fwht_router_i8={d:.3}ms ({d:.1} GB/s)\n",
         .{
             c6_bm16_ms,
             c6_bm128_ms,
@@ -3824,6 +3908,10 @@ fn benchRdnaHi2V6Gate3(
             sw_fused_ms,
             sw_i8_diff,
             rn_fused_ms,
+            rn2k_ms,
+            rn2k_gbs,
+            rn2k_rt_ms,
+            rn2k_rt_gbs,
         },
     );
 
