@@ -1400,16 +1400,23 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
         sW[mi][hi] = hix2_h_bits2f(w_proj[static_cast<uint64_t>(t0 + mi) * H + hi]) * args.scale;
     }
 
-    // 8 waves mapped as 4 (M: 8 rows/wave) x 2 (N: 32 cols/wave)
-    const uint32_t wm = wave >> 1;
-    const uint32_t wn = wave & 1u;
-    const uint32_t m_base = wm * 8u;
-    const uint32_t k_local = wn * 32u + lane;
-    const uint32_t kp_self = k0 + k_local;
+    // 8 waves, each owning 4 rows (R=4) x 2 keys per lane (C=2: keys `lane` and `lane+32` of the 64-key tile).
+    // Per 4-word chunk a thread issues 2 K + 4 Q ds_read_b128 for 32 dot2 (vs 1 + 8 for 8 rows x 1 key), cutting
+    // LDS instructions per dot2 by 1.5x. Out-of-range keys are zero-filled in sK, so their dot is 0 and the
+    // final store masks them exactly as before.
+    const uint32_t m_base = wave * 4u;
+    const uint32_t kl0 = lane;
+    const uint32_t kl1 = lane + 32u;
+    const uint32_t kp0 = k0 + kl0;
+    const uint32_t kp1 = k0 + kl1;
 
-    float total[8];
+    float total0[4];
+    float total1[4];
     #pragma unroll
-    for (uint32_t mi = 0u; mi < 8u; ++mi) total[mi] = 0.0f;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        total0[r] = 0.0f;
+        total1[r] = 0.0f;
+    }
 
     #pragma unroll 1
     for (uint32_t h = 0u; h < H; ++h) {
@@ -1426,46 +1433,56 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
         }
         __syncthreads();
 
-        float dot[8];
+        float dot0[4];
+        float dot1[4];
         #pragma unroll
-        for (uint32_t mi = 0u; mi < 8u; ++mi) dot[mi] = 0.0f;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            dot0[r] = 0.0f;
+            dot1[r] = 0.0f;
+        }
 
-        if (m_base < m_rem && kp_self < args.scores_stride && kp_self <= q_abs_max) {
-            // 16 chunks x 4 words; per (row, key, head) the dot2 chain stays strictly ascending in the
-            // word index, so results are bit-identical to the former scalar-LDS loop.
+        const bool k0_live = (kp0 < args.scores_stride) && (kp0 <= q_abs_max);
+        const bool k1_live = (kp1 < args.scores_stride) && (kp1 <= q_abs_max);
+        if (m_base < m_rem && (k0_live || k1_live)) {
+            // Per (row, key, head) the dot2 chain stays strictly ascending in the word index.
             #pragma unroll 1
             for (uint32_t c4 = 0u; c4 < 16u; ++c4) {
-                const uint4 kw4 = *reinterpret_cast<const uint4*>(&sK[k_local][c4 * 4u]);
+                const uint4 ka = *reinterpret_cast<const uint4*>(&sK[kl0][c4 * 4u]);
+                const uint4 kb = *reinterpret_cast<const uint4*>(&sK[kl1][c4 * 4u]);
                 #pragma unroll
-                for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                    const uint4 qw4 = *reinterpret_cast<const uint4*>(&sQ[m_base + mi][c4 * 4u]);
-                    float a = dot[mi];
-                    a = hix2_dot2_u32(qw4.x, kw4.x, a);
-                    a = hix2_dot2_u32(qw4.y, kw4.y, a);
-                    a = hix2_dot2_u32(qw4.z, kw4.z, a);
-                    a = hix2_dot2_u32(qw4.w, kw4.w, a);
-                    dot[mi] = a;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint4 qw4 = *reinterpret_cast<const uint4*>(&sQ[m_base + r][c4 * 4u]);
+                    float a = dot0[r];
+                    a = hix2_dot2_u32(qw4.x, ka.x, a);
+                    a = hix2_dot2_u32(qw4.y, ka.y, a);
+                    a = hix2_dot2_u32(qw4.z, ka.z, a);
+                    a = hix2_dot2_u32(qw4.w, ka.w, a);
+                    dot0[r] = a;
+                    float b = dot1[r];
+                    b = hix2_dot2_u32(qw4.x, kb.x, b);
+                    b = hix2_dot2_u32(qw4.y, kb.y, b);
+                    b = hix2_dot2_u32(qw4.z, kb.z, b);
+                    b = hix2_dot2_u32(qw4.w, kb.w, b);
+                    dot1[r] = b;
                 }
             }
             #pragma unroll
-            for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                if (dot[mi] > 0.0f) {
-                    total[mi] += dot[mi] * sW[m_base + mi][h];
-                }
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                if (dot0[r] > 0.0f) total0[r] += dot0[r] * sW[m_base + r][h];
+                if (dot1[r] > 0.0f) total1[r] += dot1[r] * sW[m_base + r][h];
             }
         }
         __syncthreads();
     }
 
-    if (kp_self < args.scores_stride) {
-        #pragma unroll
-        for (uint32_t mi = 0u; mi < 8u; ++mi) {
-            const uint32_t m_off = m_base + mi;
-            if (m_off < m_rem) {
-                const uint32_t q_abs = q_start + t0 + m_off;
-                sc_out[static_cast<uint64_t>(t0 + m_off) * args.scores_stride + kp_self] =
-                    (kp_self <= q_abs) ? total[mi] : -1.0e30f;
-            }
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t m_off = m_base + r;
+        if (m_off < m_rem) {
+            const uint32_t q_abs = q_start + t0 + m_off;
+            G_PTR(float) row = sc_out + static_cast<uint64_t>(t0 + m_off) * args.scores_stride;
+            if (kp0 < args.scores_stride) row[kp0] = (kp0 <= q_abs) ? total0[r] : -1.0e30f;
+            if (kp1 < args.scores_stride) row[kp1] = (kp1 <= q_abs) ? total1[r] : -1.0e30f;
         }
     }
 }
