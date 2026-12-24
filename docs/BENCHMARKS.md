@@ -132,7 +132,7 @@ Quiet-window `2×2` ABBA (`A1, B1, B2, A2`) comparing `origin/main` baseline `A`
 
 **Host:** `4× Radeon PRO V620` (`gfx1030`) on `4` separate EPYC 7532 root complexes (Gen4 x16, `32 GiB` BARs, no PCIe switch, no KFD GPU↔GPU links, IOMMU in translated `DMA_LAZY` mode). This is a different topology from the reference host behind the `PR #190` tables above, so absolute numbers are **not** comparable across the two. Same host/GPUs for `base` and `head`; fresh server per run; `env -u HIX2_MTP_PROF`; loopback; `--max-seq-len 262144 --max-active-seqs 4`, `kv_cache=fp16`, MTP `k=3`, chunk `2048`; `kfd_evicted_ms_delta = 0` and `zero_rocm_maps = true` in every run.
 
-ABBA (`base, head, head, base`), `base = 6d7f87f` (upstream `main`), `head = e65f83f`, cold prompts (`cached_tokens = 0`), `128`-token greedy generation (**screening-only** — this run omits sustained long-context `c=1` decode and uses `128`-token decode after cold prefill; see the switched `par1-cs25` qualification table below for full `BENCHMARKING.md` serving numbers):
+ABBA (`base, head, head, base`), `base = 6d7f87f` (upstream `main`), `head = e65f83f`, cold prompts (`cached_tokens = 0`), `128`-token greedy generation (**screening-only** — this run omits sustained long-context `c=1` decode and uses `128`-token decode after cold prefill; see the partial switched-host `par1-cs25` verification table below):
 
 | Workload | Metric | `base` runs | `head` runs | Verdict |
 |---|---|---:|---:|---|
@@ -150,14 +150,14 @@ ABBA (`base, head, head, base`), `base = 6d7f87f` (upstream `main`), `head = e65
 - **Determinism caveat:** for prompts `>= 16K` greedy text is not run-to-run reproducible even on `base` (near-tie flips in the sparse indexer path); `1K`, `math512`, `code512` text hashes are identical across all four runs. See the PR for the noise-relative comparison.
 - VRAM: KV pool `1,048,576 → 1,040,960` tokens (`-0.7%`, larger indexer scratch).
 
-### Switched PEX88096 Qualification (`par1-cs25`, `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
+### Partial Switched-Host Verification (`par1-cs25`, single-run, non-ABBA; `Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw/model.hix2pack`)
 
-Quiet-window `BENCHMARKING.md` serving verification on `par1-cs25` (`kfd_evicted_ms_delta = 0.0`, `zero_rocm_maps = true`):
+Quiet-window single-run **partial** serving check on `par1-cs25` (`kfd_evicted_ms_delta = 0.0`, `zero_rocm_maps = true`). **Not a full Stage B `BENCHMARKING.md` qualification:** sustained `16K`/`64K` `c=1` decode, mixed prefill/decode ITL guard, and an ABBA repeat pair were not run in this check, and post-prefill decode after needle verification uses short completions (`ct = 152–192`).
 
-| Config | `[P2P-AUTOTUNE]` Selection | Sustained Decode (`c=1` / `c=4`) | Cold Long-Context Prefill / Decode (needle) |
+| Config | `[P2P-AUTOTUNE]` Selection | Sustained Decode (`c=1` / `c=4`) | Cold Long-Context Prefill / Decode (needle, `ct = 152–192`) |
 |---|---|---|---|
 | `TP=2 --kv-cache int8` (`131K`) | `p2p_bar/coded_auto` (`1.97 ms` / `23.6 µs`) | `DEC_math512 = 54.51 tok/s` (`p95 = 46.11 ms`) | `COLD_64K = 1,114.83 tok/s` (`dec = 47.47`, **PASS**) |
-| `TP=4` (`262K`, `0xcf,0xd2,0xd5,0xd8`) | `p2p_bar/coded_auto` (`0.72 ms` / `28.3 µs`, `2.17×` vs `p2p_bar/exact`, `15.1×` vs `host_mailbox/exact`) | `DEC_math512 = 105.98 tok/s` (`p95 = 21.06 ms`), `DEC_code512 = 92.10 tok/s` (`p95 = 19.32 ms`), `C4_4K agg_e2e = 102.63 tok/s` | `64K = 4,923.47` (`dec = 93.19`, **PASS**), `128K = 4,427.12` (`dec = 97.33`, **PASS**), `200K = 3,810.28` (`dec = 90.35`, **PASS**), `256K = 3,476.39` (`dec = 92.90`, **PASS**) |
+| `TP=4` (`262K`, `0xcf,0xd2,0xd5,0xd8`) | `p2p_bar/coded_auto` (`0.72 ms` / `28.3 µs`, `2.17×` vs `p2p_bar/exact`, `15.1×` vs `host_mailbox/exact`) | `DEC_math512 = 105.98 tok/s` (`p50 = 0.04 ms`, `p95 = 21.06 ms`, `p99 = 21.41 ms`), `DEC_code512 = 92.10 tok/s` (`p50 = 17.89 ms`, `p95 = 19.32 ms`, `p99 = 20.93 ms`), `C4_4K agg_e2e = 102.63 tok/s` (`per_req_dec = 37.87 tok/s`, `itl_p50 = 22.14 ms`, `itl_p95 = 104.12 ms`, `itl_max = 181.51 ms`) | `64K = 4,923.47` (`dec = 93.19`, **PASS**), `128K = 4,427.12` (`dec = 97.33`, **PASS**), `200K = 3,810.28` (`dec = 90.35`, **PASS**), `256K = 3,476.39` (`dec = 92.90`, **PASS**) |
 
 ---
 
