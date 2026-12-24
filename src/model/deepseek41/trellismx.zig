@@ -1150,46 +1150,48 @@ test "trellismx validateInterScaleMeta enforces 2D rank, expert count, and 32-co
 }
 
 pub fn npkE2m1X2Alu(state16: u32) i8 {
-    const w: u32 = (state16 & 0xFFFF) *% NPK_MCG;
+    const s: u32 = state16 & 0xFFFF;
+    const w: u32 = (s *% 0x1FED) +% ((s *% 0xCBAC) << 16);
     const x: u32 = (w & NPK_MASK) ^ NPK_OR;
     const lo_h: f16 = @bitCast(@as(u16, @truncate(x)));
     const hi_h: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
     const ch: u16 = @bitCast(lo_h + hi_h);
     const ac: u16 = ch & 0x7FFF;
-    const mag: i32 = @as(i32, @intFromBool(ac > 0x31B6)) +
-        @as(i32, @intFromBool(ac > 0x3849)) +
-        @as(i32, @intFromBool(ac > 0x3B24)) +
-        @as(i32, @intFromBool(ac > 0x3D00)) +
-        (@as(i32, @intFromBool(ac > 0x3F24)) << 1) +
-        (@as(i32, @intFromBool(ac > 0x4100)) << 1) +
-        (@as(i32, @intFromBool(ac > 0x4324)) << 2);
+    const q: bool = ac > 0x3D00;
+    const b1: bool = ac > (if (q) @as(u16, 0x4100) else 0x3849);
+    const hi_t: u16 = if (q) (if (b1) 0x4324 else 0x3F24) else (if (b1) 0x3B24 else 0x31B6);
+    const b0: bool = ac > hi_t;
+    const word: u32 = if (q) 0x0C080604 else 0x03020100;
+    const shift: u5 = @intCast(((@as(u32, @intFromBool(b1)) << 1) | @as(u32, @intFromBool(b0))) << 3);
+    const mag: i32 = @intCast((word >> shift) & 0xFF);
     return @intCast(if ((ch & 0x8000) != 0) -mag else mag);
 }
 
-pub fn npkE4m3F32Alu(state16: u32) f32 {
-    const w: u32 = (state16 & 0xFFFF) *% NPK_MCG;
+pub fn npkE4m3HBitsAlu(state16: u32) u16 {
+    const s: u32 = state16 & 0xFFFF;
+    const w: u32 = (s *% 0x1FED) +% ((s *% 0xCBAC) << 16);
     const x: u32 = (w & NPK_MASK) ^ NPK_OR;
     const lo_h: f16 = @bitCast(@as(u16, @truncate(x)));
     const hi_h: f16 = @bitCast(@as(u16, @truncate(x >> 16)));
     const comb_h: f16 = lo_h + hi_h;
     const comp_h: f16 = comb_h + comb_h;
-    const bits: u32 = @bitCast(@as(f32, @floatCast(comp_h)));
-    const sign: u32 = bits & 0x80000000;
-    const ab: u32 = bits & 0x7FFFFFFF;
-    const out_bits: u32 = if (ab < 0x3C800000) blk: {
-        const ax: f32 = @bitCast(ab);
-        const q: f32 = @round(ax * 512.0);
-        // Tie-to-even matching rintf() for subnormals (checked exhaustively below).
-        const qi: u32 = if (ax * 512.0 - @floor(ax * 512.0) == 0.5)
-            (@as(u32, @intFromFloat(@floor(ax * 512.0) + 1.0)) & ~@as(u32, 1))
-        else
-            @intFromFloat(q);
-        break :blk @bitCast(@as(f32, @floatFromInt(qi)) * (1.0 / 512.0));
+    const bits: u16 = @bitCast(comp_h);
+    const sign: u16 = bits & 0x8000;
+    const ab: u16 = bits & 0x7FFF;
+    const out_ab: u16 = if (ab < 0x2400) blk: {
+        const abs_h: f16 = @bitCast(ab);
+        const two_h: f16 = @bitCast(@as(u16, 0x4000));
+        const r_h: f16 = (abs_h + two_h) - two_h;
+        break :blk @as(u16, @bitCast(r_h)) & 0x7FFF;
     } else blk: {
-        const mant_lsb: u32 = (ab >> 20) & 1;
-        break :blk (ab +% 0x7FFFF +% mant_lsb) & 0xFFF00000;
+        const mant_lsb: u16 = (ab >> 7) & 1;
+        break :blk (ab +% 0x3F +% mant_lsb) & 0xFF80;
     };
-    return @bitCast(if (out_bits == 0) @as(u32, 0) else (out_bits | sign));
+    return if (out_ab == 0) 0 else (out_ab | sign);
+}
+
+pub fn npkE4m3F32Alu(state16: u32) f32 {
+    return @floatCast(@as(f16, @bitCast(npkE4m3HBitsAlu(state16))));
 }
 
 test "trellismx pure-ALU NPK E2M1 and E4M3 match buildTrellisMxLuts bit-exact on all 65536 states" {

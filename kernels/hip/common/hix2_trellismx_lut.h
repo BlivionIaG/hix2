@@ -24,7 +24,9 @@ inline constexpr uint32_t kE2M1DoubledPosLo = 0x03020100u;
 inline constexpr uint32_t kE2M1DoubledPosHi = 0x0C080604u;
 
 __device__ __forceinline__ uint16_t npk_comb_h_bits(uint32_t state16) {
-    const uint32_t w = (state16 & 0xFFFFu) * kNpkMcg;
+    const uint32_t s = state16 & 0xFFFFu;
+    // Split 16x32 into two full-rate 24-bit muls to avoid 1/4-rate v_mul_lo_u32 on RDNA2.
+    const uint32_t w = __umul24(s, 0x1FEDu) + (__umul24(s, 0xCBACu) << 16);
     const uint32_t x = (w & kNpkMask) ^ kNpkOr;
     const __half lo_h = __builtin_bit_cast(__half, static_cast<uint16_t>(x));
     const __half hi_h = __builtin_bit_cast(__half, static_cast<uint16_t>(x >> 16));
@@ -32,42 +34,49 @@ __device__ __forceinline__ uint16_t npk_comb_h_bits(uint32_t state16) {
 }
 
 // Pure-ALU NPK MCG -> signed 2x E2M1 int8 in [-12, +12]; zero global LUT loads.
-// Verified 0/65536 mismatches vs trellismx.zig buildTrellisMxLuts() using order-preserving IEEE f16 thresholds.
+// 3-step exact binary search verified 0/65536 mismatches vs trellismx.zig buildTrellisMxLuts().
 __device__ __forceinline__ int32_t npk_e2m1_x2(uint32_t state16) {
     const uint32_t ch = static_cast<uint32_t>(npk_comb_h_bits(state16));
     const uint32_t ac = ch & 0x7FFFu;
-    const int32_t mag = static_cast<int32_t>(ac > 0x31B6u)
-                      + static_cast<int32_t>(ac > 0x3849u)
-                      + static_cast<int32_t>(ac > 0x3B24u)
-                      + static_cast<int32_t>(ac > 0x3D00u)
-                      + (static_cast<int32_t>(ac > 0x3F24u) << 1)
-                      + (static_cast<int32_t>(ac > 0x4100u) << 1)
-                      + (static_cast<int32_t>(ac > 0x4324u) << 2);
+    const uint32_t q = static_cast<uint32_t>(ac > 0x3D00u);
+    const uint32_t b1 = static_cast<uint32_t>(ac > (q ? 0x4100u : 0x3849u));
+    const uint32_t hi_t = q ? (b1 ? 0x4324u : 0x3F24u) : (b1 ? 0x3B24u : 0x31B6u);
+    const uint32_t b0 = static_cast<uint32_t>(ac > hi_t);
+    const uint32_t word = q ? kE2M1DoubledPosHi : kE2M1DoubledPosLo;
+    const int32_t mag = static_cast<int32_t>((word >> (((b1 << 1) | b0) << 3)) & 0xFFu);
     return ((ch & 0x8000u) != 0u) ? -mag : mag;
 }
 
-// Pure-ALU NPK MCG -> exact E4M3FN value in f32 (|val| <= 7.8984375, lossless in f16 too).
-// Verified 0/65536 bit-exact mismatches vs trellismx.zig buildTrellisMxLuts() including -0 -> +0.
-__device__ __forceinline__ float npk_e4m3_f32(uint32_t state16) {
+// Pure-ALU NPK MCG -> exact E4M3FN value directly in f16 bits (|val| <= 7.8984375, lossless in f16).
+// Avoids __half2float / rintf / f32->f16; verified 0/65536 bit-exact mismatches vs buildTrellisMxLuts().
+__device__ __forceinline__ uint16_t npk_e4m3_h_bits(uint32_t state16) {
     const __half comb_h = __builtin_bit_cast(__half, npk_comb_h_bits(state16));
     const __half comp_h = __hadd(comb_h, comb_h);
-    const uint32_t bits = __builtin_bit_cast(uint32_t, __half2float(comp_h));
-    const uint32_t sign = bits & 0x80000000u;
-    const uint32_t ab = bits & 0x7FFFFFFFu;
-    uint32_t out_bits;
-    if (ab < 0x3C800000u) {
-        const float ax = __builtin_bit_cast(float, ab);
-        const float q = rintf(ax * 512.0f) * (1.0f / 512.0f);
-        out_bits = __builtin_bit_cast(uint32_t, q);
+    const uint32_t bits = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, comp_h));
+    const uint32_t sign = bits & 0x8000u;
+    const uint32_t ab = bits & 0x7FFFu;
+    uint32_t out_ab;
+    if (ab < 0x2400u) {
+        const __half abs_h = __builtin_bit_cast(__half, static_cast<uint16_t>(ab));
+        const __half r = __hadd(
+            __hadd(abs_h, __builtin_bit_cast(__half, static_cast<uint16_t>(0x4000u))),
+            __builtin_bit_cast(__half, static_cast<uint16_t>(0xC000u)));
+        out_ab = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, r)) & 0x7FFFu;
     } else {
-        const uint32_t mant_lsb = (ab >> 20) & 1u;
-        out_bits = (ab + 0x7FFFFu + mant_lsb) & 0xFFF00000u;
+        const uint32_t mant_lsb = (ab >> 7) & 1u;
+        out_ab = (ab + 0x3Fu + mant_lsb) & 0xFF80u;
     }
-    return __builtin_bit_cast(float, (out_bits == 0u) ? 0u : (out_bits | sign));
+    return static_cast<uint16_t>((out_ab == 0u) ? 0u : (out_ab | sign));
+}
+
+// Pure-ALU NPK MCG -> exact E4M3FN value in f32 (|val| <= 7.8984375, lossless in f16 too).
+__device__ __forceinline__ float npk_e4m3_f32(uint32_t state16) {
+    return hix2_h_bits2f(npk_e4m3_h_bits(state16));
 }
 
 __device__ __forceinline__ uint32_t npk_e4m3_h2_bits(uint32_t s_lo, uint32_t s_hi) {
-    return hix2_pack_h2_bits(npk_e4m3_f32(s_lo), npk_e4m3_f32(s_hi));
+    return static_cast<uint32_t>(npk_e4m3_h_bits(s_lo)) |
+           (static_cast<uint32_t>(npk_e4m3_h_bits(s_hi)) << 16);
 }
 
 __device__ __forceinline__ int32_t decode_e2m1_nib_x2(uint32_t nib) {
