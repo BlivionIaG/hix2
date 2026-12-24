@@ -4328,7 +4328,7 @@ pub fn runBenchDeepSeek41Kernels(
             .hidden = K,
             .has_prev = 1,
             .io_flags = 3,
-        }), sig);
+        }), null);
         try device.submitKernel(q, k.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41RmsNormArgs{
             .x_va = pm_lin.va,
             .w_va = rf_w.va,
@@ -4341,8 +4341,8 @@ pub fn runBenchDeepSeek41Kernels(
             .in_is_f32 = 1,
             .out_is_f32 = 0,
             .eps = 1e-6,
-        }), sig);
-        try device.submitKernel(q, k.fwht_quant_i8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw_rf), sig);
+        }), null);
+        try device.submitKernel(q, k.fwht_quant_i8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw_rf), null);
         try device.submitKernel(q, rf_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41RmsNormFwhtArgs{
             .x_va = pm_res.va,
             .w_va = rf_w.va,
@@ -4600,6 +4600,7 @@ pub fn runBenchDeepSeek41Kernels(
     var mla_pf_mqa_ms: f64 = 0.0;
     var mla_pf8_base_ms: f64 = 0.0;
     var mla_pf8_mqa_ms: f64 = 0.0;
+    var mla_sk_m2k_ms: f64 = 0.0;
     if (!is_metal and k.sparse_mla_mqa8.symbol_ptr != 0) {
         const t_mqa1 = std.Io.Timestamp.now(io, .awake);
         for (0..iters) |_| {
@@ -4645,6 +4646,62 @@ pub fn runBenchDeepSeek41Kernels(
             try device.waitSignal(q, sig, 5_000_000_000);
         }
         mla_pf8_mqa_ms = @as(f64, @floatFromInt(t_mqa8.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * 5.0);
+
+        // Prefill MLA microbench matching TP=8 Wave 3J shape: m=2048, n_heads=8, head_dim=512,
+        // swa=128, sel=512, split_k=1 over a 160 MiB KV pool (> 128 MiB MALL on gfx1030).
+        const mla_rdna_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_sparse_mla.hsaco");
+        if (device.getKernel(mla_rdna_mod, "hix2_ds41_sparse_mla_mqa8_splitk") catch null) |sk_k| {
+            const m2k: u32 = 2048;
+            const kv2k_rows: u32 = 163_840;
+            const kv2k_h = try allocator.alloc(u16, @as(usize, kv2k_rows) * 512);
+            defer allocator.free(kv2k_h);
+            @memset(kv2k_h, 0x3400);
+            const kv2k_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(kv2k_h), 256);
+            const sel2k_h = try allocator.alloc(i32, @as(usize, m2k) * 512);
+            defer allocator.free(sel2k_h);
+            for (0..m2k) |mi| {
+                for (0..512) |si| {
+                    sel2k_h[mi * 512 + si] = @intCast((mi * 997 + si * 313 + 17) % kv2k_rows);
+                }
+            }
+            const sel2k_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(sel2k_h), 256);
+            const sk2k_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                .q_va = q_mla.va,
+                .window_va = kv_mla.va,
+                .recent_kv_va = kv_mla.va,
+                .main_kv_va = kv2k_dev.va,
+                .selected_va = sel2k_dev.va,
+                .sink_va = sink_mla.va,
+                .out_va = o_mla.va,
+                .partial_o_va = 0,
+                .partial_lse_va = 0,
+                .m_tokens = m2k,
+                .start_pos = 1500,
+                .n_heads = 8,
+                .head_dim = 512,
+                .window_cap = 128,
+                .ratio = 2,
+                .selected_k = 512,
+                .selected_stride = 512,
+                .prefill_kv_len = 0,
+                .split_k = 1,
+                .scale = 0.044194,
+                .pad0 = 0,
+            };
+            for (0..2) |_| {
+                try device.submitKernelEx(q, sk_k, .{ 1, m2k, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sk2k_args), null, .{ .flush_doorbell = false });
+                try device.submitBarrier(q, &.{}, sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+            }
+            const sk2k_iters: usize = 5;
+            const t_sk2k = std.Io.Timestamp.now(io, .awake);
+            for (0..sk2k_iters) |_| {
+                try device.submitKernelEx(q, sk_k, .{ 1, m2k, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sk2k_args), null, .{ .flush_doorbell = false });
+                try device.submitBarrier(q, &.{}, sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+            }
+            mla_sk_m2k_ms = @as(f64, @floatFromInt(t_sk2k.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(sk2k_iters)));
+        }
     }
 
     var mla6_args = mla_args;
@@ -5622,7 +5679,7 @@ pub fn runBenchDeepSeek41Kernels(
             "  mtp_mxfp8_m5 (5k):     gemv={d:.3} ms vs gemm={d:.3} ms | m1_gemv={d:.3} ms | markov_5x={d:.3} ms\n" ++
                 "  mxfp_pf_m{d} (5k):    mxfp8={d:.3} ms ({d:.2} TF) | mxfp4={d:.3} ms ({d:.2} TF) | m1_fp4={d:.3} ms\n" ++
                 "  indexer_32k_m1:        1w={d:.3} ms vs b8_sharedQ={d:.3} ms | pf_m64={d:.2} ms | bm32={d:.2} ms\n" ++
-                "  sparse_mla_mqa8:       m1(64h)={d:.3} ms | m256(64h)={d:.3}->{d:.3} ms | m256(8h)={d:.3}->{d:.3} ms\n" ++
+                "  sparse_mla_mqa8:       m1(64h)={d:.3} ms | m256(64h)={d:.3}->{d:.3} ms | m256(8h)={d:.3}->{d:.3} ms | splitk_m2048(8h,sp1,160M)={d:.3} ms\n" ++
                 "  mhc_gates_m1 (24x20K): 1tg={d:.4} ms vs split64={d:.4} ms | r25={d:.4} ms\n" ++
                 "  router_m1 (384x5120):  1tg={d:.4} ms vs split48={d:.4} ms\n" ++
                 "  indexer_topk_256k:     cand={d:.3} ms | mask={d:.3} ms\n",
@@ -5646,6 +5703,7 @@ pub fn runBenchDeepSeek41Kernels(
                 mla_pf_mqa_ms,
                 mla_pf8_base_ms,
                 mla_pf8_mqa_ms,
+                mla_sk_m2k_ms,
                 mhc1_ms,
                 mhc2_ms,
                 mhc_r25_ms,
