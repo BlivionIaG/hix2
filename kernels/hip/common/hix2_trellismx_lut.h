@@ -51,6 +51,25 @@ __device__ __forceinline__ float ue8m0_to_f32(uint32_t exp_u8) {
     return __builtin_bit_cast(float, exp_u8 << 23);
 }
 
+__device__ __forceinline__ uint32_t trellis_load_u32_slc(
+    G_CPTR(uint32_t) __restrict__ p,
+    uint32_t use_slc) {
+    if (use_slc != 0u) {
+        return __builtin_nontemporal_load(p);
+    }
+    return *p;
+}
+
+__device__ __forceinline__ int32_t trellis_load_i32_slc(
+    G_CPTR(int32_t) __restrict__ p,
+    uint32_t use_slc) {
+    if (use_slc != 0u) {
+        return static_cast<int32_t>(
+            __builtin_nontemporal_load(reinterpret_cast<G_CPTR(uint32_t)>(p)));
+    }
+    return *p;
+}
+
 // Extracts all 8 16-bit cyclic trellis windows for one Wave32 lane (0..31) inside
 // a 16x16 tile packed as [8 * bits] uint32_t words (MSB-first stream matching
 // trellismx_moe._unpack_native_tiles + _cyclic_states for bits in {2, 3, 4}).
@@ -58,7 +77,8 @@ __device__ __forceinline__ void ring3_extract_lane(
     G_CPTR(uint32_t) tile_u32,
     uint32_t lane,
     uint32_t bits,
-    uint32_t wins[8]) {
+    uint32_t wins[8],
+    uint32_t use_slc = 0u) {
     const uint32_t ring_sz = 8u * bits;
     const uint32_t b1 = (8u * lane + 257u) * bits;
     const uint32_t b0 = b1 - 16u;
@@ -71,13 +91,14 @@ __device__ __forceinline__ void ring3_extract_lane(
     const uint32_t s2 = (i2 + 1u) * 32u - b2;
 
     if (span == 0u) {
-        const uint32_t w = tile_u32[ia];
+        const uint32_t w = trellis_load_u32_slc(tile_u32 + ia, use_slc);
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             wins[j] = (w >> (s2 + (7u - j) * bits)) & 0xFFFFu;
         }
     } else if (span == 1u) {
-        const uint64_t pair = (static_cast<uint64_t>(tile_u32[ia]) << 32) | static_cast<uint64_t>(tile_u32[ib]);
+        const uint64_t pair = (static_cast<uint64_t>(trellis_load_u32_slc(tile_u32 + ia, use_slc)) << 32) |
+                              static_cast<uint64_t>(trellis_load_u32_slc(tile_u32 + ib, use_slc));
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
             wins[j] = static_cast<uint32_t>(pair >> (s2 + (7u - j) * bits)) & 0xFFFFu;
@@ -85,9 +106,9 @@ __device__ __forceinline__ void ring3_extract_lane(
     } else {
         const uint32_t im_raw = i0 + 1u;
         const uint32_t im = (im_raw >= ring_sz) ? (im_raw - ring_sz) : im_raw;
-        const uint64_t w_ia = static_cast<uint64_t>(tile_u32[ia]);
-        const uint64_t w_im = static_cast<uint64_t>(tile_u32[im]);
-        const uint64_t w_ib = static_cast<uint64_t>(tile_u32[ib]);
+        const uint64_t w_ia = static_cast<uint64_t>(trellis_load_u32_slc(tile_u32 + ia, use_slc));
+        const uint64_t w_im = static_cast<uint64_t>(trellis_load_u32_slc(tile_u32 + im, use_slc));
+        const uint64_t w_ib = static_cast<uint64_t>(trellis_load_u32_slc(tile_u32 + ib, use_slc));
         const uint64_t pair_hi = (w_im << 32) | w_ib;
         const uint64_t pair_lo = (w_ia << 32) | w_im;
         const uint32_t s2_lo = s2 + 4u * bits - 32u;
