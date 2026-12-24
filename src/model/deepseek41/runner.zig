@@ -7519,7 +7519,7 @@ pub const Runner = struct {
         const rk0 = &self.ranks[0];
         const n_out: u32 = if (want_all_logits) m_tokens else 1;
         const head_tp = (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded and rk0.k.argmax_pair_f32 != null and self.tp_group != null);
-        const lm_batched = self.is_metal and (n_out > 1 and n_out <= 8);
+        const lm_batched = (n_out > 1 and n_out <= 8);
         if (head_tp) {
             var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
             var id_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
