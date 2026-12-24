@@ -883,6 +883,7 @@ __device__ __forceinline__ float v6_eval_row_single_site(
     uint32_t split_k,
     uint32_t split_id,
     bool use_slc) {
+    static constexpr uint64_t kFastU24CidMask = 0x000000460003C6FFull; // {0..7,9,10,14..17,33,34,38}
     const uint32_t n_kt = desc->k_cols >> 4;
     const uint32_t rt = row >> 4;
     const uint32_t ri = row & 15u;
@@ -890,13 +891,18 @@ __device__ __forceinline__ float v6_eval_row_single_site(
     const int u_cid = desc->uniform_cid;
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
     const bool is_p8 = is_soa && (u_cid == 23) && (desc->blk_scale_va == 0ull);
-    const uint32_t fast_nw = (u_cid == 5) ? 22u : ((u_cid == 6) ? 24u : ((u_cid == 17) ? 26u : 0u));
-    const bool is_fast_soa = is_soa && !has_cb3 && (fast_nw != 0u) && (desc->n_words == fast_nw);
+    const bool is_fast_u24_ucid = (u_cid >= 0 && u_cid < 39) &&
+                                  (((kFastU24CidMask >> static_cast<uint32_t>(u_cid)) & 1ull) != 0ull);
+    const bool is_fast_soa = is_soa && !has_cb3 &&
+                             ((is_fast_u24_ucid && (desc->n_words == static_cast<uint32_t>(hix2_v6_code_meta(u_cid).n_words))) ||
+                              (u_cid == 23 && desc->n_words == 64u));
+    const bool is_fast_mixed = !is_soa && !has_cb3 &&
+                               (desc->tile_off_va != 0ull) && (desc->tile_cid_va != 0ull);
+    const uint32_t k_per = (split_k > 1u) ? ((n_kt + split_k - 1u) / split_k) : n_kt;
+    const uint32_t k0 = split_id * k_per;
+    const uint32_t k1 = ((k0 + k_per) < n_kt) ? (k0 + k_per) : n_kt;
     float raw = 0.0f;
     if (is_p8) {
-        const uint32_t k_per = (split_k > 1u) ? ((n_kt + split_k - 1u) / split_k) : n_kt;
-        const uint32_t k0 = split_id * k_per;
-        const uint32_t k1 = ((k0 + k_per) < n_kt) ? (k0 + k_per) : n_kt;
         const uint32_t w_base = ri * 4u;
         G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) +
                                  (static_cast<uint64_t>(rt) * 64u) * n_kt;
@@ -921,112 +927,152 @@ __device__ __forceinline__ float v6_eval_row_single_site(
             acc = sdot4_i8(static_cast<int32_t>(w3), static_cast<int32_t>(x4.w), acc);
         }
         raw = hix2_wave_sum_f32(static_cast<float>(acc));
-    } else if (is_fast_soa) {
-        // Fast Wave32 parallel-kt SoA decoder for cid in {5, 6, 17} (!has_cb3):
-        // every lane decodes row `ri` of its own coalesced `kt` tile (32x parallelism vs
-        // the serial 1-tile generic switch). Matches hix2_v6_decode_tile_coop_w32_fn bit-for-bit.
-        const uint32_t k_per = (split_k > 1u) ? ((n_kt + split_k - 1u) / split_k) : n_kt;
-        const uint32_t k0 = split_id * k_per;
-        const uint32_t k1 = ((k0 + k_per) < n_kt) ? (k0 + k_per) : n_kt;
-        const int ks = (u_cid == 5) ? 7 : ((u_cid == 6) ? 8 : 9);
-        const uint32_t wc = (u_cid == 5) ? 14u : ((u_cid == 6) ? 16u : 18u);
-        const int bc = static_cast<int>(wc * 32u);
-        const int s0_raw = static_cast<int>(ri * 4u + 1u) * ks - 24;
-        const int s0 = (s0_raw < 0) ? (s0_raw + bc) : s0_raw;
-        const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
-        const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
-        const uint32_t wi1 = (wi0 + 1u < wc) ? (wi0 + 1u) : 0u;
-        const uint32_t wi2 = (wi0 + 2u < wc) ? (wi0 + 2u) : (wi0 + 2u - wc);
-        const uint32_t wif = wc + (ri >> 1);
-        const uint32_t fsb = (ri & 1u) * 4u;
+    } else {
         const uint32_t blk_k = desc->blk_k;
         const uint32_t n_blk = (blk_k > 0u) ? (desc->k_cols / blk_k) : 0u;
         const bool has_bs = (desc->blk_scale_va != 0ull) && (blk_k > 0u) && (n_blk > 0u);
         G_CPTR(uint16_t) bs_row = has_bs
             ? (reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) + static_cast<uint64_t>(row) * n_blk)
             : nullptr;
-        G_CPTR(uint32_t) codes_rt = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) +
-                                    (static_cast<uint64_t>(rt) * fast_nw) * n_kt;
-        auto ld_soa = [&](uint32_t wi, uint32_t kt) __attribute__((always_inline)) -> uint32_t {
-            G_CPTR(uint32_t) p = codes_rt + static_cast<uint64_t>(wi) * n_kt + kt;
-            return (kUseSlcMall && use_slc) ? __builtin_nontemporal_load(p) : *p;
-        };
-        float acc_f = 0.0f;
-        for (uint32_t kt = k0 + lane; kt < k1; kt += kWaveSize) {
-            const uint32_t w0 = ld_soa(wi0, kt);
-            const uint32_t w1 = ld_soa(wi1, kt);
-            const uint32_t w2 = ld_soa(wi2, kt);
-            const uint32_t f_sh = ld_soa(wif, kt) >> fsb;
-            int32_t d_kt = 0;
-            // Unroll 1 + per-word x load keeps RDNA3 (gfx1100/1102) <= 128 VGPRs with 0v/0s spills.
-            #pragma unroll 1
-            for (int p = 0; p < 4; ++p) {
-                const uint32_t rel = sb0 + static_cast<uint32_t>(p * ks);
-                const uint32_t wt = (rel < 32u) ? w0 : w1;
-                const uint32_t wb = (rel < 32u) ? w1 : w2;
-                const uint32_t sb = rel & 31u;
-                const uint32_t x_win = static_cast<uint32_t>(
-                    ((static_cast<uint64_t>(wt) << 32) | static_cast<uint64_t>(wb)) >> (40u - sb)) & 0xFFFFFFu;
-                const uint32_t k0p = (p == 0) ? kHix2V6U24K0[0]
-                    : ((p == 1) ? kHix2V6U24K0[1] : ((p == 2) ? kHix2V6U24K0[2] : kHix2V6U24K0[3]));
-                uint32_t q;
-                if (u_cid == 5) {
-                    const uint32_t fw8 = (f_sh << static_cast<uint32_t>(3 - p)) & 0x08080808u;
-                    q = hix2_v6_decode_cid5_k_fw8(x_win, fw8, k0p);
-                } else if (u_cid == 6) {
-                    const uint32_t fw1 = (f_sh >> static_cast<uint32_t>(p)) & 0x01010101u;
-                    q = hix2_v6_decode_cid6_k_fw1(x_win, fw1, k0p);
-                } else {
-                    // cid=17: fam=3, cb_idx=0, f_bits=1, delta=16, !has_cb3 (va+vb+fw5-16 in [53..203]).
-                    const uint32_t a = hix2_v6_umul24(x_win, k0p);
-                    const uint32_t ia = (a >> 5) & 0x07070707u;
-                    const uint32_t ib = (a >> 1) & 0x07070707u;
-                    const uint32_t va = hix2_v_perm_u32(kHix2V6P3Lut[1], kHix2V6P3Lut[0], ia);
-                    const uint32_t vb = hix2_v_perm_u32(kHix2V6P3Lut[3], kHix2V6P3Lut[2], ib);
-                    const uint32_t fw5 = ((f_sh >> static_cast<uint32_t>(p)) & 0x01010101u) << 5;
-                    q = ((va + vb + fw5) - 0x10101010u) ^ 0x80808080u;
-                }
-                const uint32_t xw = x_u32[kt * 4u + static_cast<uint32_t>(p)];
-                d_kt = sdot4_i8(static_cast<int32_t>(q), static_cast<int32_t>(xw), d_kt);
-            }
-            const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
-            acc_f = fmaf(static_cast<float>(d_kt), bs, acc_f);
-        }
-        raw = hix2_wave_sum_f32(acc_f);
-    } else if (split_id == 0u) {
         G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-        G_CPTR(uint32_t) tile_off = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-        G_CPTR(uint8_t) tile_cid = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-        const uint32_t blk_k = desc->blk_k;
-        const uint32_t n_blk = (blk_k > 0u) ? (desc->k_cols / blk_k) : 0u;
-        const bool has_bs = (desc->blk_scale_va != 0ull) && (blk_k > 0u) && (n_blk > 0u);
-        G_CPTR(uint16_t) bs_row = has_bs
-            ? (reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) + static_cast<uint64_t>(row) * n_blk)
-            : nullptr;
-        const uint32_t nw = desc->n_words;
-        const uint32_t tile_stride = is_soa ? n_kt : 1u;
         float acc_f = 0.0f;
-        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-            uint32_t q0 = 0u, q1 = 0u;
-            const uint32_t tid_tile = rt * n_kt + kt;
-            G_CPTR(uint32_t) tp = is_soa
-                ? (codes + (static_cast<uint64_t>(rt) * nw) * n_kt + kt)
-                : (codes + tile_off[tid_tile]);
-            const int cid = is_soa ? u_cid : static_cast<int>(tile_cid[tid_tile]);
-            // Single STRIDED=true instantiation (stride=1 for non-SoA) halves decoder I-cache & SGPRs!
-            hix2_v6_decode_tile_coop_w32_fn<false, false, true>(
-                [&]() __attribute__((always_inline)) { return desc; },
-                has_cb3, tp, cid, lane, q0, q1, tile_stride);
-            const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32 + kt * 4u + (lane & 1u) * 2u);
-            int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
-            d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-            const float pair_sum = static_cast<float>(d) + hix2_shfl_xor_f32<1>(static_cast<float>(d));
-            if ((lane >> 1) == ri && (lane & 1u) == 0u) {
+        float coop_acc = 0.0f;
+        uint32_t need_coop = (is_fast_soa || is_fast_mixed) ? 0u : 1u;
+
+        if (is_fast_soa || is_fast_mixed) {
+            // Fast Wave32 parallel-kt decoder for BOTH:
+            //   1. Uniform SoA (!has_cb3) in {0..7,9,10,14..17,23,33,34,38}
+            //   2. Mixed-rate non-SoA (!has_cb3) with per-tile tile_cid/tile_off (e.g. HI2-2.8bpw)
+            // Every lane decodes row `ri` of its own `kt` tile (32x parallelism vs serial 1-tile coop).
+            // Rare tiles outside this 18-CID mask set `lane_miss` and run in the single coop fallback below.
+            const uint32_t nw_soa = desc->n_words;
+            uint32_t lane_miss = 0u;
+            for (uint32_t kt = k0 + lane; kt < k1; kt += kWaveSize) {
+                G_CPTR(uint32_t) tile_ptr = codes;
+                uint32_t t_stride = n_kt;
+                int cid_t = u_cid;
+                if (is_fast_soa) {
+                    tile_ptr = codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt;
+                } else {
+                    const uint32_t tid_tile = rt * n_kt + kt;
+                    cid_t = static_cast<int>(reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_tile]);
+                    tile_ptr = codes + reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_tile];
+                    t_stride = 1u;
+                }
+                auto ld_w = [&](uint32_t wi) __attribute__((always_inline)) -> uint32_t {
+                    G_CPTR(uint32_t) p = tile_ptr + static_cast<uint64_t>(wi) * t_stride;
+                    return (kUseSlcMall && use_slc) ? __builtin_nontemporal_load(p) : *p;
+                };
+                if (cid_t == 23) {
+                    const uint4 x4 = *reinterpret_cast<G_CPTR(uint4)>(x_u32 + kt * 4u);
+                    const uint32_t w_b = ri * 4u;
+                    int32_t d_kt = sdot4_i8(static_cast<int32_t>(ld_w(w_b + 0u)), static_cast<int32_t>(x4.x), 0);
+                    d_kt = sdot4_i8(static_cast<int32_t>(ld_w(w_b + 1u)), static_cast<int32_t>(x4.y), d_kt);
+                    d_kt = sdot4_i8(static_cast<int32_t>(ld_w(w_b + 2u)), static_cast<int32_t>(x4.z), d_kt);
+                    d_kt = sdot4_i8(static_cast<int32_t>(ld_w(w_b + 3u)), static_cast<int32_t>(x4.w), d_kt);
+                    const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
+                    acc_f = fmaf(static_cast<float>(d_kt), bs, acc_f);
+                    continue;
+                }
+                const bool ok_u24 = (cid_t >= 0 && cid_t < 39) &&
+                                    (((kFastU24CidMask >> static_cast<uint32_t>(cid_t)) & 1ull) != 0ull);
+                if (!ok_u24) {
+                    lane_miss = 1u;
+                    continue;
+                }
+                const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid_t);
+                const uint32_t ks = static_cast<uint32_t>(meta.ks_c);
+                const uint32_t wc = ks * 2u;
+                const uint32_t fb = static_cast<uint32_t>(meta.f_bits);
+                const uint32_t dl = static_cast<uint32_t>(meta.delta);
+                const uint32_t fam = static_cast<uint32_t>(meta.fam);
+                const int bc = static_cast<int>(wc * 32u);
+                const int s0_raw = static_cast<int>(ri * 4u + 1u) * static_cast<int>(ks) - 24;
+                const int s0 = (s0_raw < 0) ? (s0_raw + bc) : s0_raw;
+                const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
+                const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
+                const uint32_t wi1 = (wi0 + 1u < wc) ? (wi0 + 1u) : 0u;
+                const uint32_t wi2 = (wi0 + 2u < wc) ? (wi0 + 2u) : (wi0 + 2u - wc);
+                const uint32_t w0 = ld_w(wi0);
+                const uint32_t w1 = ld_w(wi1);
+                const uint32_t w2 = ld_w(wi2);
+                uint32_t f_sh = 0u;
+                if (fb == 1u) {
+                    f_sh = ld_w(wc + (ri >> 1)) >> ((ri & 1u) * 4u);
+                } else if (fb == 2u) {
+                    f_sh = ld_w(wc + ri);
+                }
+                const uint32_t sym = (1u << fb) - 1u;
+                const uint32_t fw_mul = 2u * dl;
+                const uint32_t bias_sub = (dl * sym) * 0x01010101u;
+                const uint32_t bias_fam0 = 0x80808080u - bias_sub;
+                const uint32_t f_mask = sym * 0x01010101u;
+                int32_t d_kt = 0;
+                // Unroll 1 + per-word x load keeps RDNA2/RDNA3 <= 128 VGPRs with 0v/0s spills.
+                #pragma unroll 1
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t rel = sb0 + static_cast<uint32_t>(p) * ks;
+                    const uint32_t wt = (rel < 32u) ? w0 : w1;
+                    const uint32_t wb = (rel < 32u) ? w1 : w2;
+                    const uint32_t sb = rel & 31u;
+                    const uint32_t x_win = static_cast<uint32_t>(
+                        ((static_cast<uint64_t>(wt) << 32) | static_cast<uint64_t>(wb)) >> (40u - sb)) & 0xFFFFFFu;
+                    const uint32_t k0p = (p == 0) ? kHix2V6U24K0[0]
+                        : ((p == 1) ? kHix2V6U24K0[1] : ((p == 2) ? kHix2V6U24K0[2] : kHix2V6U24K0[3]));
+                    const uint32_t fw_w = (fb > 0u) ? ((f_sh >> (static_cast<uint32_t>(p) * fb)) & f_mask) : 0u;
+                    const uint32_t a = hix2_v6_umul24(x_win, k0p);
+                    uint32_t q;
+                    if (fam == 0u) {
+                        const uint32_t hi = (a >> 4) & 0x0F0F0F0Fu;
+                        const uint32_t lo = a & 0x0F0F0F0Fu;
+                        q = ((hi + fw_w * fw_mul + bias_fam0) - lo) ^ 0x80808080u;
+                    } else {
+                        const uint32_t ia = (a >> 5) & 0x07070707u;
+                        const uint32_t ib = (a >> 1) & 0x07070707u;
+                        const uint32_t va = hix2_v_perm_u32(kHix2V6P3Lut[1], kHix2V6P3Lut[0], ia);
+                        const uint32_t vb = hix2_v_perm_u32(kHix2V6P3Lut[3], kHix2V6P3Lut[2], ib);
+                        q = ((va + vb + fw_w * fw_mul) - bias_sub) ^ 0x80808080u;
+                    }
+                    const uint32_t xw = x_u32[kt * 4u + static_cast<uint32_t>(p)];
+                    d_kt = sdot4_i8(static_cast<int32_t>(q), static_cast<int32_t>(xw), d_kt);
+                }
                 const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
-                acc_f = fmaf(pair_sum, bs, acc_f);
+                acc_f = fmaf(static_cast<float>(d_kt), bs, acc_f);
+            }
+            need_coop = static_cast<uint32_t>(__any(lane_miss != 0u));
+        }
+        if (need_coop != 0u) {
+            const uint32_t nw = desc->n_words;
+            const uint32_t tile_stride = is_soa ? n_kt : 1u;
+            for (uint32_t kt = k0; kt < k1; ++kt) {
+                const uint32_t tid_tile = rt * n_kt + kt;
+                const int cid = is_soa
+                    ? u_cid
+                    : static_cast<int>(reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_tile]);
+                if (is_fast_mixed &&
+                    (cid == 23 ||
+                     (cid >= 0 && cid < 39 && (((kFastU24CidMask >> static_cast<uint32_t>(cid)) & 1ull) != 0ull)))) {
+                    continue;
+                }
+                G_CPTR(uint32_t) tp = is_soa
+                    ? (codes + (static_cast<uint64_t>(rt) * nw) * n_kt + kt)
+                    : (codes + reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_tile]);
+                uint32_t q0 = 0u, q1 = 0u;
+                // Single STRIDED=true instantiation (stride=1 for non-SoA) halves decoder I-cache & SGPRs!
+                hix2_v6_decode_tile_coop_w32_fn<false, false, true>(
+                    [&]() __attribute__((always_inline)) { return desc; },
+                    has_cb3, tp, cid, lane, q0, q1, tile_stride);
+                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32 + kt * 4u + (lane & 1u) * 2u);
+                int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                const float pair_sum = static_cast<float>(d) + hix2_shfl_xor_f32<1>(static_cast<float>(d));
+                if ((lane >> 1) == ri && (lane & 1u) == 0u) {
+                    const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
+                    coop_acc = fmaf(pair_sum, bs, coop_acc);
+                }
             }
         }
-        raw = __shfl(acc_f, static_cast<int>(ri * 2u), kWaveSize);
+        raw = hix2_wave_sum_f32(acc_f) + __shfl(coop_acc, static_cast<int>(ri * 2u), kWaveSize);
     }
     const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
     const float rs = (apply_rs && desc->row_scale_va != 0ull)
