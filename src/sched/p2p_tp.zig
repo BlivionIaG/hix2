@@ -465,9 +465,7 @@ pub const TpGroup = struct {
             self.done_ring = d_ring;
         }
 
-        if (w > 1 and init_opts.autotune != null and p2p_mode == .auto and coded_mode == .auto and
-            hier_mode != .on and !prio_queue_handoff and util.env.getTpAutotuneEnabled())
-        {
+        if (shouldRunAutotune(w, init_opts.autotune != null, p2p_mode, coded_mode, hier_mode, prio_mode, util.env.getTpAutotuneEnabled())) {
             try self.autotune(init_opts.autotune.?, init_opts.log_config);
         }
         if (init_opts.log_config and w > 1) {
@@ -484,6 +482,24 @@ pub const TpGroup = struct {
             });
         }
         return self;
+    }
+
+    pub fn shouldRunAutotune(
+        world: u32,
+        autotune_enabled_for_model: bool,
+        p2p_mode: policy.P2pMode,
+        coded_mode: policy.CodedMode,
+        hier_mode: util.env.AutoToggle,
+        prio_mode: ?bool,
+        env_autotune_enabled: bool,
+    ) bool {
+        return world > 1 and
+            autotune_enabled_for_model and
+            p2p_mode == .auto and
+            coded_mode == .auto and
+            hier_mode != .on and
+            prio_mode == null and
+            env_autotune_enabled;
     }
 
     /// (Re)allocates the peer-visible staging area for the current `host_mailbox` setting and
@@ -3703,4 +3719,17 @@ test "setupStage stage_valid prevents double-free and autotune falls back cleanl
     grp.deinit();
     try std.testing.expect(!mock.double_free);
     try std.testing.expectEqual(@as(usize, 0), mock.live_count);
+}
+
+test "shouldRunAutotune skips explicit HIX2_TP_PRIO_QUEUE overrides (0 and 1) and keeps auto" {
+    try std.testing.expect(TpGroup.shouldRunAutotune(4, true, .auto, .auto, .auto, null, true));
+    try std.testing.expect(TpGroup.shouldRunAutotune(4, true, .auto, .auto, .off, null, true));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(4, true, .auto, .auto, .auto, false, true));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(4, true, .auto, .auto, .auto, true, true));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(4, true, .auto, .auto, .on, null, true));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(4, true, .on, .auto, .auto, null, true));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(4, true, .auto, .off, .auto, null, true));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(4, true, .auto, .auto, .auto, null, false));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(4, false, .auto, .auto, .auto, null, true));
+    try std.testing.expect(!TpGroup.shouldRunAutotune(1, true, .auto, .auto, .auto, null, true));
 }
