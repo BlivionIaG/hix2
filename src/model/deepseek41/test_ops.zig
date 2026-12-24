@@ -10428,26 +10428,26 @@ pub fn runBenchDeepSeek41Kernels(
 
         var ds_dense_opt_ms: f64 = ds_dense_3x_ms;
         if (mk.mxfp8_gemv_m8) |m8k| {
-            const timeOne128 = struct {
-                fn ms(dev: hal.DeviceHAL, qu: hal.QueueHandle, sg: *hal.Signal, io_h: std.Io, kd: hal.KernelDesc, g: [3]u32, arg_bytes: []const u8) !f64 {
-                    try dev.submitKernelEx(qu, kd, g, .{ 128, 1, 1 }, 0, arg_bytes, null, .{ .flush_doorbell = false });
+            const timeOneDisp = struct {
+                fn ms(dev: hal.DeviceHAL, qu: hal.QueueHandle, sg: *hal.Signal, io_h: std.Io, kd: hal.KernelDesc, g: [3]u32, b: [3]u32, arg_bytes: []const u8) !f64 {
+                    try dev.submitKernelEx(qu, kd, g, b, 0, arg_bytes, null, .{ .flush_doorbell = false });
                     try dev.submitBarrier(qu, &.{}, sg);
                     try dev.waitSignal(qu, sg, 5_000_000_000);
                     const ts0 = std.Io.Timestamp.now(io_h, .awake);
                     for (0..3) |_| {
-                        try dev.submitKernelEx(qu, kd, g, .{ 128, 1, 1 }, 0, arg_bytes, null, .{ .flush_doorbell = false });
+                        try dev.submitKernelEx(qu, kd, g, b, 0, arg_bytes, null, .{ .flush_doorbell = false });
                     }
                     try dev.submitBarrier(qu, &.{}, sg);
                     try dev.waitSignal(qu, sg, 5_000_000_000);
                     return @as(f64, @floatFromInt(ts0.durationTo(std.Io.Timestamp.now(io_h, .awake)).nanoseconds)) / 1.0e6;
                 }
             }.ms;
-            const ot_wqa = try timeOne128(device, q, sig, io, m8k, .{ (1280 + 3) / 4, 1, 1 }, std.mem.asBytes(&wqa_a));
-            const ot_wqb = try timeOne128(device, q, sig, io, m8k, .{ (32768 + 3) / 4, 1, 1 }, std.mem.asBytes(&wqb_a));
-            const ot_wkv5 = try timeOne128(device, q, sig, io, m8k, .{ (576 + 3) / 4, 1, 1 }, std.mem.asBytes(&wkv5_a));
-            const ot_wob = try timeOne128(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, std.mem.asBytes(&wob_a));
-            const ot_sh13 = try timeOne128(device, q, sig, io, m8k, .{ (2048 + 3) / 4, 1, 1 }, std.mem.asBytes(&sh13_a));
-            const ot_sh2 = try timeOne128(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, std.mem.asBytes(&sh2_a));
+            const ot_wqa = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ 1280, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wqa_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (1280 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wqa_a));
+            const ot_wqb = if (mk.mxfp8_gemv_m8_16t) |t16| try timeOneDisp(device, q, sig, io, t16, .{ (32768 + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wqb_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (32768 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wqb_a));
+            const ot_wkv5 = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ 576, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wkv5_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (576 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wkv5_a));
+            const ot_wob = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ K, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&wob_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&wob_a));
+            const ot_sh13 = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ 2048, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&sh13_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (2048 + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh13_a));
+            const ot_sh2 = if (mk.mxfp8_gemv_m8_w1) |w1k| try timeOneDisp(device, q, sig, io, w1k, .{ K, 1, 1 }, .{ 32, 1, 1 }, std.mem.asBytes(&sh2_a)) else try timeOneDisp(device, q, sig, io, m8k, .{ (K + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, std.mem.asBytes(&sh2_a));
             ds_dense_opt_ms = t_wkv1 + ot_wqa + ot_wqb + ot_wkv5 + ot_wob + 2.0 * ot_sh13 + ot_sh2;
         }
 

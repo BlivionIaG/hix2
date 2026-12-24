@@ -537,8 +537,17 @@ pub const DeepSeek41Engine = struct {
                 break :blk if (mixed == wr.sampling.seed) (mixed ^ 0x9E3779B97F4A7C15) else mixed;
             } else (0x517cc1b727220a95 ^ wr.req_id);
             sl.draft_prng_state = sl.prng_state ^ 0x9E3779B97F4A7C15;
-            sl.spec_sched = .{
-                .max_draft = if (self.mtp_rt) |*mr| mr.mw.block_size else 1,
+            const max_draft: u32 = if (self.mtp_rt) |*mr| mr.mw.block_size else 1;
+            sl.spec_sched = if (self.rn.is_metal and self.w.quant_mode == .trellismx and max_draft >= 4) .{
+                .max_draft = max_draft,
+                // Metal TrellisMX m=6 verify/m=1 ratio is ~2.7x; bypass below break-even acceptance (~0.56) so low-alpha long prompts stay at m=1 speed.
+                .min_ema = 0.56,
+                .k4_ema = 0.56,
+                .k2_ema = 0.56,
+                .cooldown_interval = 32,
+                .probe_backoff_max = 2,
+            } else .{
+                .max_draft = max_draft,
             };
             sl.spec_sched.seedFromPrior(&self.spec_prior);
             self.tick += 1;
