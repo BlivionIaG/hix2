@@ -7,7 +7,7 @@
 #include "../../../abi/common/hix2_glp_abi.h"
 
 /*
- * HIX2-KIR GLP v1-v4 HIP Steering Primitives (gfx1030 / gfx1100 Wave32)
+ * HIX2-KIR GLP v1-v5 HIP Steering Primitives (gfx1030 / gfx1100 Wave32)
  * Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
  * — https://github.com/msuiche/weightless
  *
@@ -228,6 +228,119 @@ __device__ __forceinline__ void hix2_kir_glp_project_impl(const Hix2GlpArgs& arg
         }
         if (pass + 1u < n_passes) {
             __syncthreads();
+        }
+    }
+}
+
+
+__device__ __forceinline__ bool hix2_glp_v5_token_prepare(
+    const Hix2GlpV5Args& args,
+    uint32_t tok,
+    float& out_alpha
+) {
+    if (args.enabled == 0u ||
+        tok >= args.m_tokens ||
+        args.hidden_size == 0u ||
+        args.rank == 0u ||
+        args.rank > HIX2_GLP_MAX_RANK ||
+        args.layer_idx >= HIX2_GLP_MAX_LAYERS ||
+        args.x_io_va == 0ull ||
+        args.dirs_va == 0ull ||
+        args.target_pos_va == 0ull ||
+        args.target_neg_va == 0ull) {
+        return false;
+    }
+    if (args.tok_layer_masks_va != 0ull) {
+        G_CPTR(uint64_t) mask_ptr = reinterpret_cast<G_CPTR(uint64_t)>(args.tok_layer_masks_va) +
+                                    static_cast<uint64_t>(tok) * HIX2_GLP_LAYER_MASK_WORDS +
+                                    static_cast<uint64_t>(args.layer_idx >> 6u);
+        const uint64_t mask_word = *mask_ptr;
+        const uint32_t enabled = hix2_glp_uniform_u32(
+            static_cast<uint32_t>((mask_word >> (args.layer_idx & 63u)) & 1ull)
+        );
+        if (enabled == 0u) return false;
+    }
+    uint32_t alpha_bits;
+    if (args.tok_alphas_va != 0ull) {
+        G_CPTR(uint32_t) alpha_ptr = reinterpret_cast<G_CPTR(uint32_t)>(args.tok_alphas_va) + tok;
+        alpha_bits = hix2_glp_uniform_u32(*alpha_ptr);
+    } else {
+        alpha_bits = __float_as_uint(args.alpha);
+    }
+    out_alpha = __uint_as_float(alpha_bits);
+    return true;
+}
+
+template <uint32_t DTYPE>
+__device__ __forceinline__ void hix2_kir_glp_basis_impl(const Hix2GlpV5Args& args) {
+    const uint32_t tok = hix2_glp_uniform_u32(blockIdx.x);
+    float alpha_t = 0.0f;
+    if (!hix2_glp_v5_token_prepare(args, tok, alpha_t)) return;
+
+    __shared__ float s_red[8];
+    __shared__ float s_coeff[HIX2_GLP_MAX_RANK];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t D = hix2_glp_uniform_u32(args.hidden_size);
+    const uint32_t k = hix2_glp_uniform_u32(args.rank);
+    const uint32_t elem_bytes = (DTYPE == HIX2_GLP_DTYPE_F32) ? 4u : 2u;
+    const uint64_t x_row = args.x_io_va + static_cast<uint64_t>(tok) * D * elem_bytes;
+    G_CPTR(float) dirs = reinterpret_cast<G_CPTR(float)>(args.dirs_va);
+    G_CPTR(float) target_pos = reinterpret_cast<G_CPTR(float)>(args.target_pos_va);
+    G_CPTR(float) target_neg = reinterpret_cast<G_CPTR(float)>(args.target_neg_va);
+    G_CPTR(float) mix = (args.mix_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.mix_va) : nullptr;
+    G_CPTR(float) gate_w = (args.gate_w_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.gate_w_va) : nullptr;
+    G_CPTR(float) gate_b = (args.gate_b_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.gate_b_va) : nullptr;
+
+    for (uint32_t j = 0u; j < k; ++j) {
+        float q_acc = 0.0f;
+        float g_acc = 0.0f;
+        const uint32_t j_row = j * D;
+        for (uint32_t d = tid; d < D; d += 256u) {
+            const float xv = hix2_glp_load_elem_f32<DTYPE>(x_row, d);
+            q_acc += xv * dirs[j_row + d];
+            if (args.gate_mode == HIX2_GLP_GATE_LINEAR && gate_w != nullptr) {
+                g_acc += xv * gate_w[j_row + d];
+            }
+        }
+        hix2_glp_block_sum_256_f32_to_s0(q_acc, s_red);
+        const float q = s_red[0];
+        float g_raw = 0.0f;
+        if (args.gate_mode == HIX2_GLP_GATE_LINEAR) {
+            hix2_glp_block_sum_256_f32_to_s0(g_acc, s_red);
+            g_raw = s_red[0];
+        }
+        if (tid == 0u) {
+            const float m = (mix != nullptr) ? mix[j] : 1.0f;
+            const float pos = target_pos[j];
+            const float neg = target_neg[j];
+            const float target = ((1.0f + alpha_t) * 0.5f) * pos + ((1.0f - alpha_t) * 0.5f) * neg;
+            float g = 1.0f;
+            if (args.gate_mode == HIX2_GLP_GATE_LINEAR && gate_b != nullptr) {
+                const float z = g_raw + gate_b[j];
+                if (args.gate_activation == HIX2_GLP_GATE_SIGMOID) {
+                    g = 1.0f / (1.0f + expf(-z));
+                } else if (args.gate_activation == HIX2_GLP_GATE_RELU) {
+                    g = fmaxf(z, 0.0f);
+                } else {
+                    g = z;
+                }
+                g = fminf(fmaxf(g, 0.0f), 1.0f);
+            }
+            const float wanted = (1.0f - m) * q + m * target;
+            s_coeff[j] = g * (wanted - q);
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t d = tid; d < D; d += 256u) {
+        float delta = 0.0f;
+        for (uint32_t j = 0u; j < k; ++j) {
+            const float c = s_coeff[j];
+            if (c != 0.0f) delta += c * dirs[j * D + d];
+        }
+        if (delta != 0.0f) {
+            hix2_glp_store_elem_f32<DTYPE>(x_row, d, hix2_glp_load_elem_f32<DTYPE>(x_row, d) + delta);
         }
     }
 }

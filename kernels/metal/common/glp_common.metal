@@ -4,7 +4,7 @@
 using namespace metal;
 
 /*
- * HIX2-KIR-Metal GLP v1-v4 Steering Kernels (Unified Memory VA lowering)
+ * HIX2-KIR-Metal GLP v1-v5 Steering Kernels (Unified Memory VA lowering)
  * Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
  * — https://github.com/msuiche/weightless
  *
@@ -245,6 +245,155 @@ static inline void hix2_kir_glp_project_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+}
+
+
+static inline bool hix2_glp_v5_token_prepare(
+    constant Hix2GlpV5Args& args,
+    uint32_t tok,
+    thread float& out_alpha
+) {
+    if (args.enabled == 0u ||
+        tok >= args.m_tokens ||
+        args.hidden_size == 0u ||
+        args.rank == 0u ||
+        args.rank > HIX2_GLP_MAX_RANK ||
+        args.layer_idx >= HIX2_GLP_MAX_LAYERS ||
+        args.x_io_va == 0ull ||
+        args.dirs_va == 0ull ||
+        args.target_pos_va == 0ull ||
+        args.target_neg_va == 0ull) {
+        return false;
+    }
+    if (args.tok_layer_masks_va != 0ull) {
+        device const uint64_t* mask_ptr =
+            reinterpret_cast<device const uint64_t*>(args.tok_layer_masks_va) +
+            static_cast<uint64_t>(tok) * HIX2_GLP_LAYER_MASK_WORDS +
+            static_cast<uint64_t>(args.layer_idx >> 6u);
+        if (((*mask_ptr >> (args.layer_idx & 63u)) & 1ull) == 0ull) return false;
+    }
+    out_alpha = (args.tok_alphas_va != 0ull)
+        ? reinterpret_cast<device const float*>(args.tok_alphas_va)[tok]
+        : args.alpha;
+    return true;
+}
+
+template <uint32_t DTYPE>
+static inline void hix2_kir_glp_basis_impl(
+    constant Hix2GlpV5Args& args,
+    uint3 gid,
+    uint tid,
+    uint lane,
+    uint sg,
+    threadgroup float* s_red,
+    threadgroup float* s_coeff
+) {
+    const uint32_t tok = gid.x;
+    float alpha_t = 0.0f;
+    if (!hix2_glp_v5_token_prepare(args, tok, alpha_t)) return;
+
+    const uint32_t D = args.hidden_size;
+    const uint32_t k = args.rank;
+    device const float* dirs = reinterpret_cast<device const float*>(args.dirs_va);
+    device const float* target_pos = reinterpret_cast<device const float*>(args.target_pos_va);
+    device const float* target_neg = reinterpret_cast<device const float*>(args.target_neg_va);
+    device const float* mix = (args.mix_va != 0ull)
+        ? reinterpret_cast<device const float*>(args.mix_va)
+        : nullptr;
+    device const float* gate_w = (args.gate_w_va != 0ull)
+        ? reinterpret_cast<device const float*>(args.gate_w_va)
+        : nullptr;
+    device const float* gate_b = (args.gate_b_va != 0ull)
+        ? reinterpret_cast<device const float*>(args.gate_b_va)
+        : nullptr;
+    const uint64_t x_base = static_cast<uint64_t>(tok) * D;
+
+    for (uint32_t j = 0u; j < k; ++j) {
+        float q_acc = 0.0f;
+        float g_acc = 0.0f;
+        const uint64_t j_base = static_cast<uint64_t>(j) * D;
+        for (uint32_t d = tid; d < D; d += 256u) {
+            const float xv = hix2_glp_load_elem_f32(args.x_io_va, x_base + d, DTYPE);
+            q_acc += xv * dirs[j_base + d];
+            if (args.gate_mode == HIX2_GLP_GATE_LINEAR && gate_w != nullptr) {
+                g_acc += xv * gate_w[j_base + d];
+            }
+        }
+        const float q = hix2_glp_block_sum_256_f32(q_acc, s_red, tid, lane, sg);
+        const float g_raw = (args.gate_mode == HIX2_GLP_GATE_LINEAR)
+            ? hix2_glp_block_sum_256_f32(g_acc, s_red, tid, lane, sg)
+            : 0.0f;
+        if (tid == 0u) {
+            const float m = (mix != nullptr) ? mix[j] : 1.0f;
+            const float pos = target_pos[j];
+            const float neg = target_neg[j];
+            const float t = ((1.0f + alpha_t) * 0.5f) * pos + ((1.0f - alpha_t) * 0.5f) * neg;
+            float g = 1.0f;
+            if (args.gate_mode == HIX2_GLP_GATE_LINEAR && gate_b != nullptr) {
+                const float z = g_raw + gate_b[j];
+                if (args.gate_activation == HIX2_GLP_GATE_SIGMOID) {
+                    g = 1.0f / (1.0f + exp(-z));
+                } else if (args.gate_activation == HIX2_GLP_GATE_RELU) {
+                    g = max(z, 0.0f);
+                } else {
+                    g = z;
+                }
+                g = clamp(g, 0.0f, 1.0f);
+            }
+            const float q_target = (1.0f - m) * q + m * t;
+            s_coeff[j] = g * (q_target - q);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t d = tid; d < D; d += 256u) {
+        float delta = 0.0f;
+        for (uint32_t j = 0u; j < k; ++j) {
+            const float c = s_coeff[j];
+            if (c != 0.0f) delta += c * dirs[static_cast<uint64_t>(j) * D + d];
+        }
+        if (delta != 0.0f) {
+            const uint64_t idx = x_base + d;
+            const float xv = hix2_glp_load_elem_f32(args.x_io_va, idx, DTYPE);
+            hix2_glp_store_elem_f32(args.x_io_va, idx, xv + delta, DTYPE);
+        }
+    }
+}
+
+kernel void hix2_kir_glp_basis_f16(
+    constant Hix2GlpV5Args& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float s_red[8];
+    threadgroup float s_coeff[HIX2_GLP_MAX_RANK];
+    hix2_kir_glp_basis_impl<HIX2_GLP_DTYPE_F16>(args, gid, tid, lane, sg, s_red, s_coeff);
+}
+
+kernel void hix2_kir_glp_basis_f32(
+    constant Hix2GlpV5Args& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float s_red[8];
+    threadgroup float s_coeff[HIX2_GLP_MAX_RANK];
+    hix2_kir_glp_basis_impl<HIX2_GLP_DTYPE_F32>(args, gid, tid, lane, sg, s_red, s_coeff);
+}
+
+kernel void hix2_kir_glp_basis_bf16(
+    constant Hix2GlpV5Args& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float s_red[8];
+    threadgroup float s_coeff[HIX2_GLP_MAX_RANK];
+    hix2_kir_glp_basis_impl<HIX2_GLP_DTYPE_BF16>(args, gid, tid, lane, sg, s_red, s_coeff);
 }
 
 kernel void hix2_kir_glp_add_f16(

@@ -16,7 +16,20 @@ extern "C" {
 
 enum Hix2GlpMode {
     HIX2_GLP_MODE_ADD     = 0u,
-    HIX2_GLP_MODE_PROJECT = 1u
+    HIX2_GLP_MODE_PROJECT = 1u,
+    HIX2_GLP_MODE_SET     = 2u,
+    HIX2_GLP_MODE_BASIS   = 3u
+};
+
+enum Hix2GlpGate {
+    HIX2_GLP_GATE_NONE   = 0u,
+    HIX2_GLP_GATE_LINEAR = 1u
+};
+
+enum Hix2GlpGateActivation {
+    HIX2_GLP_GATE_IDENTITY = 0u,
+    HIX2_GLP_GATE_SIGMOID  = 1u,
+    HIX2_GLP_GATE_RELU     = 2u
 };
 
 enum Hix2GlpClamp {
@@ -76,13 +89,41 @@ struct Hix2GlpArgs {
     uint32_t flags;              /* reserved (0) */
 };
 
+/*
+ * GLP v5 basis/set step arguments. One CTA per token; rank <= 64.
+ * target_* and gate_b are [rank]; gate_w is [rank, D] or 0.
+ * mix is [rank] or 0 (default 1).
+ */
+struct Hix2GlpV5Args {
+    uint64_t x_io_va;
+    uint64_t dirs_va;
+    uint64_t target_pos_va;
+    uint64_t target_neg_va;
+    uint64_t mix_va;
+    uint64_t gate_w_va;
+    uint64_t gate_b_va;
+    uint64_t tok_alphas_va;
+    uint64_t tok_layer_masks_va;
+    float    alpha;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t rank;
+    uint32_t gate_activation;
+    uint32_t gate_mode;
+    uint32_t layer_idx;
+    uint32_t enabled;
+    uint32_t flags;
+};
+
 #ifndef __METAL_VERSION__
 #ifdef __cplusplus
 static_assert(sizeof(struct Hix2GlpSlotControl) == 1288, "Hix2GlpSlotControl must be 1288 bytes");
 static_assert(sizeof(struct Hix2GlpArgs) == 104, "Hix2GlpArgs must be 104 bytes");
+static_assert(sizeof(struct Hix2GlpV5Args) == 112, "Hix2GlpV5Args must be 112 bytes");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct Hix2GlpSlotControl) == 1288, "Hix2GlpSlotControl must be 1288 bytes");
 _Static_assert(sizeof(struct Hix2GlpArgs) == 104, "Hix2GlpArgs must be 104 bytes");
+_Static_assert(sizeof(struct Hix2GlpV5Args) == 112, "Hix2GlpV5Args must be 112 bytes");
 #endif
 
 #ifdef __cplusplus

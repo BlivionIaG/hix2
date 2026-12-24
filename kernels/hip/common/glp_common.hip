@@ -32,4 +32,20 @@ void hix2_kir_glp_project_bf16(Hix2GlpArgs args) {
     hix2_kir_glp_project_impl<HIX2_GLP_DTYPE_BF16>(args);
 }
 
+
+__global__ __launch_bounds__(256, 16)
+void hix2_kir_glp_basis_f16(Hix2GlpV5Args args) {
+    hix2_kir_glp_basis_impl<HIX2_GLP_DTYPE_F16>(args);
+}
+
+__global__ __launch_bounds__(256, 16)
+void hix2_kir_glp_basis_f32(Hix2GlpV5Args args) {
+    hix2_kir_glp_basis_impl<HIX2_GLP_DTYPE_F32>(args);
+}
+
+__global__ __launch_bounds__(256, 16)
+void hix2_kir_glp_basis_bf16(Hix2GlpV5Args args) {
+    hix2_kir_glp_basis_impl<HIX2_GLP_DTYPE_BF16>(args);
+}
+
 } // extern "C"

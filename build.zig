@@ -2187,6 +2187,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/vision_media.metal", .stem = "vision_media" },
         .{ .src = "kernels/metal/common/blit_copy.metal", .stem = "blit_copy" },
         .{ .src = "kernels/metal/common/common_ops.metal", .stem = "common_ops" },
+        .{ .src = "kernels/metal/common/glp_common.metal", .stem = "glp_common" },
         .{ .src = "kernels/metal/common/dense_gemm.metal", .stem = "dense_gemm" },
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },

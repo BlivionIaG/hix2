@@ -1,4 +1,4 @@
-//! Model-agnostic HIX2-KIR GLP v1-v4 runtime (`GlpHookTable`, `GlpKernels`, `GlpRuntime`).
+//! Model-agnostic HIX2-KIR GLP v1-v5 runtime (`GlpHookTable`, `GlpKernels`, `GlpRuntime`).
 //! Attribution: GLP specification & weightle.ss reference design by Matt Suiche (@msuiche)
 //! — https://github.com/msuiche/weightless
 const std = @import("std");
@@ -10,6 +10,9 @@ const glp = @import("../loader/glp.zig");
 comptime {
     if (@sizeOf(abi.Hix2GlpArgs) != 104) {
         @compileError("Hix2GlpArgs ABI size mismatch (expected 104 B)");
+    }
+    if (@sizeOf(abi.Hix2GlpV5Args) != 112) {
+        @compileError("Hix2GlpV5Args ABI size mismatch (expected 112 B)");
     }
     if (@sizeOf(abi.Hix2GlpSlotControl) != 1288) {
         @compileError("Hix2GlpSlotControl ABI size mismatch (expected 1288 B)");
@@ -135,6 +138,9 @@ pub const GlpKernels = struct {
     project_f16: hal.KernelDesc,
     project_f32: hal.KernelDesc,
     project_bf16: hal.KernelDesc,
+    basis_f16: hal.KernelDesc,
+    basis_f32: hal.KernelDesc,
+    basis_bf16: hal.KernelDesc,
 
     pub fn load(
         device: hal.DeviceHAL,
@@ -151,6 +157,9 @@ pub const GlpKernels = struct {
             .project_f16 = try device.getKernel(mod, "hix2_kir_glp_project_f16"),
             .project_f32 = try device.getKernel(mod, "hix2_kir_glp_project_f32"),
             .project_bf16 = try device.getKernel(mod, "hix2_kir_glp_project_bf16"),
+            .basis_f16 = try device.getKernel(mod, "hix2_kir_glp_basis_f16"),
+            .basis_f32 = try device.getKernel(mod, "hix2_kir_glp_basis_f32"),
+            .basis_bf16 = try device.getKernel(mod, "hix2_kir_glp_basis_bf16"),
         };
     }
 
@@ -165,6 +174,11 @@ pub const GlpKernels = struct {
                 .f16 => self.project_f16,
                 .f32 => self.project_f32,
                 .bf16 => self.project_bf16,
+            },
+            .set, .basis => switch (dtype) {
+                .f16 => self.basis_f16,
+                .f32 => self.basis_f32,
+                .bf16 => self.basis_bf16,
             },
         };
     }
@@ -196,6 +210,9 @@ pub const GlpRuntime = struct {
     has_probes: bool,
     has_biases: bool,
     has_taus: bool,
+    gate: glp.Gate,
+    gate_activation: glp.GateActivation,
+    enabled: bool,
 
     layer_active: []bool,
     layer_mask_words: [2]u64,
@@ -206,6 +223,11 @@ pub const GlpRuntime = struct {
     scales_buf: hal.GpuBuf,
     biases_buf: ?hal.GpuBuf,
     taus_buf: ?hal.GpuBuf,
+    targets_pos_buf: ?hal.GpuBuf = null,
+    targets_neg_buf: ?hal.GpuBuf = null,
+    mix_buf: ?hal.GpuBuf = null,
+    gate_w_buf: ?hal.GpuBuf = null,
+    gate_b_buf: ?hal.GpuBuf = null,
 
     /// Double-buffered host_pinned per-token alpha and layer-mask arrays:
     /// decouples live decode steps from graph keys (zero graph recapture on
@@ -280,6 +302,42 @@ pub const GlpRuntime = struct {
         } else null;
         errdefer if (taus_buf) |tb| device.freeMem(tb);
 
+        const targets_pos_buf: ?hal.GpuBuf = if (plan.mode.isV5()) blk: {
+            const tb = try device.allocMem(dev_idx, @max(meta_bytes, 64), weights_mem_kind);
+            errdefer device.freeMem(tb);
+            try device.copyH2D(tb, 0, std.mem.sliceAsBytes(plan.targets_pos));
+            break :blk tb;
+        } else null;
+        errdefer if (targets_pos_buf) |tb| device.freeMem(tb);
+        const targets_neg_buf: ?hal.GpuBuf = if (plan.mode.isV5()) blk: {
+            const tb = try device.allocMem(dev_idx, @max(meta_bytes, 64), weights_mem_kind);
+            errdefer device.freeMem(tb);
+            try device.copyH2D(tb, 0, std.mem.sliceAsBytes(plan.targets_neg));
+            break :blk tb;
+        } else null;
+        errdefer if (targets_neg_buf) |tb| device.freeMem(tb);
+        const mix_buf: ?hal.GpuBuf = if (plan.mode.isV5()) blk: {
+            const tb = try device.allocMem(dev_idx, @max(meta_bytes, 64), weights_mem_kind);
+            errdefer device.freeMem(tb);
+            try device.copyH2D(tb, 0, std.mem.sliceAsBytes(plan.basis_mix));
+            break :blk tb;
+        } else null;
+        errdefer if (mix_buf) |tb| device.freeMem(tb);
+        const gate_w_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.gate == .linear) blk: {
+            const tb = try device.allocMem(dev_idx, @max(dirs_bytes, 64), weights_mem_kind);
+            errdefer device.freeMem(tb);
+            try device.copyH2D(tb, 0, std.mem.sliceAsBytes(plan.gate_w));
+            break :blk tb;
+        } else null;
+        errdefer if (gate_w_buf) |tb| device.freeMem(tb);
+        const gate_b_buf: ?hal.GpuBuf = if (plan.mode.isV5() and plan.gate == .linear) blk: {
+            const tb = try device.allocMem(dev_idx, @max(meta_bytes, 64), weights_mem_kind);
+            errdefer device.freeMem(tb);
+            try device.copyH2D(tb, 0, std.mem.sliceAsBytes(plan.gate_b));
+            break :blk tb;
+        } else null;
+        errdefer if (gate_b_buf) |tb| device.freeMem(tb);
+
         const alpha_bytes: usize = @as(usize, cap_tokens) * @sizeOf(f32);
         const mask_bytes: usize = @as(usize, cap_tokens) * abi.HIX2_GLP_LAYER_MASK_WORDS * @sizeOf(u64);
 
@@ -311,6 +369,9 @@ pub const GlpRuntime = struct {
             .has_probes = plan.has_probes,
             .has_biases = plan.has_biases,
             .has_taus = plan.has_taus,
+            .gate = plan.gate,
+            .gate_activation = plan.gate_activation,
+            .enabled = plan.enabled,
             .layer_active = layer_active,
             .layer_mask_words = plan.layer_mask_words,
             .static_salt_digest = plan.static_salt_digest,
@@ -319,6 +380,11 @@ pub const GlpRuntime = struct {
             .scales_buf = scales_buf,
             .biases_buf = biases_buf,
             .taus_buf = taus_buf,
+            .targets_pos_buf = targets_pos_buf,
+            .targets_neg_buf = targets_neg_buf,
+            .mix_buf = mix_buf,
+            .gate_w_buf = gate_w_buf,
+            .gate_b_buf = gate_b_buf,
             .tok_alphas_bufs = .{ a0, a1 },
             .tok_layer_masks_bufs = .{ m0, m1 },
             .max_tokens = cap_tokens,
@@ -339,6 +405,11 @@ pub const GlpRuntime = struct {
         self.device.freeMem(self.tok_layer_masks_bufs[0]);
         self.device.freeMem(self.tok_alphas_bufs[1]);
         self.device.freeMem(self.tok_alphas_bufs[0]);
+        if (self.gate_b_buf) |gb| self.device.freeMem(gb);
+        if (self.gate_w_buf) |gw| self.device.freeMem(gw);
+        if (self.mix_buf) |mb| self.device.freeMem(mb);
+        if (self.targets_neg_buf) |tn| self.device.freeMem(tn);
+        if (self.targets_pos_buf) |tp| self.device.freeMem(tp);
         if (self.taus_buf) |tb| self.device.freeMem(tb);
         if (self.biases_buf) |bb| self.device.freeMem(bb);
         self.device.freeMem(self.scales_buf);
@@ -358,7 +429,8 @@ pub const GlpRuntime = struct {
 
     pub fn cacheSalt(self: *const GlpRuntime, req_alpha: ?f32, req_layer_mask: ?[2]u64) u128 {
         const alpha_eff = req_alpha orelse self.alpha_default;
-        if (alpha_eff == 0.0) return 0;
+        if (!self.enabled) return 0;
+        if (alpha_eff == 0.0 and !self.mode.isV5()) return 0;
         const eff_mask: [2]u64 = if (req_layer_mask) |rm|
             .{ self.layer_mask_words[0] & rm[0], self.layer_mask_words[1] & rm[1] }
         else
@@ -551,6 +623,31 @@ pub const GlpRuntime = struct {
         return tb.va + off;
     }
 
+    pub fn layerTargetsPosVa(self: *const GlpRuntime, layer: u32) u64 {
+        const tb = self.targets_pos_buf orelse return 0;
+        return tb.va + @as(u64, layer) * @as(u64, self.rank) * @sizeOf(f32);
+    }
+
+    pub fn layerTargetsNegVa(self: *const GlpRuntime, layer: u32) u64 {
+        const tb = self.targets_neg_buf orelse return 0;
+        return tb.va + @as(u64, layer) * @as(u64, self.rank) * @sizeOf(f32);
+    }
+
+    pub fn layerMixVa(self: *const GlpRuntime, layer: u32) u64 {
+        const mb = self.mix_buf orelse return 0;
+        return mb.va + @as(u64, layer) * @as(u64, self.rank) * @sizeOf(f32);
+    }
+
+    pub fn layerGateWVa(self: *const GlpRuntime, layer: u32) u64 {
+        const gb = self.gate_w_buf orelse return 0;
+        return gb.va + @as(u64, layer) * @as(u64, self.rank) * @as(u64, self.hidden_size) * @sizeOf(f32);
+    }
+
+    pub fn layerGateBVa(self: *const GlpRuntime, layer: u32) u64 {
+        const gb = self.gate_b_buf orelse return 0;
+        return gb.va + @as(u64, layer) * @as(u64, self.rank) * @sizeOf(f32);
+    }
+
     pub fn submitSite(
         self: *const GlpRuntime,
         q: hal.QueueHandle,
@@ -612,6 +709,50 @@ pub const GlpRuntime = struct {
         else
             0;
 
+        if (self.mode.isV5()) {
+            if (self.gate == .linear and (self.gate_w_buf == null or self.gate_b_buf == null)) {
+                return error.GlpV5MissingGate;
+            }
+            const args = abi.Hix2GlpV5Args{
+                .x_io_va = x_io_va,
+                .dirs_va = self.layerWriteDirsVa(layer),
+                .target_pos_va = self.layerTargetsPosVa(layer),
+                .target_neg_va = self.layerTargetsNegVa(layer),
+                .mix_va = self.layerMixVa(layer),
+                .gate_w_va = self.layerGateWVa(layer),
+                .gate_b_va = self.layerGateBVa(layer),
+                .tok_alphas_va = alphas_va,
+                .tok_layer_masks_va = masks_va,
+                .alpha = self.alpha_default,
+                .m_tokens = m_tokens,
+                .hidden_size = self.hidden_size,
+                .rank = self.rank,
+                .gate_activation = @intFromEnum(self.gate_activation),
+                .gate_mode = @intFromEnum(self.gate),
+                .layer_idx = layer,
+                .enabled = @intFromBool(self.enabled),
+                .flags = 0,
+            };
+            const kern = self.kernels.select(self.mode, dtype);
+            try self.device.submitKernelEx(
+                q,
+                kern,
+                .{ m_tokens, 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&args),
+                null,
+                .{ .barrier = true },
+            );
+            if (capturing and use_per_tok_controls) {
+                if (graph) |g| {
+                    try g.recordPatch(0, @offsetOf(abi.Hix2GlpV5Args, "tok_alphas_va"), .glp_alphas_va_u64);
+                    try g.recordPatch(0, @offsetOf(abi.Hix2GlpV5Args, "tok_layer_masks_va"), .glp_masks_va_u64);
+                }
+            }
+            return;
+        }
+
         const args = abi.Hix2GlpArgs{
             .x_io_va = x_io_va,
             .write_dirs_va = self.layerWriteDirsVa(layer),
@@ -638,6 +779,7 @@ pub const GlpRuntime = struct {
         const grid: [3]u32 = switch (self.mode) {
             .add => .{ m_tokens, (self.hidden_size + 255) / 256, hc_rows },
             .project => .{ m_tokens, 1, 1 },
+            .set, .basis => unreachable,
         };
 
         try self.device.submitKernelEx(
