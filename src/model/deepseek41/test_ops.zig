@@ -3215,6 +3215,9 @@ fn benchRdnaHi2V6Gate3(
         .seed = hi2_v6.SEED_COL,
         .limit = 7.0,
         .pad0 = 0,
+        .w2_descs_va = 0,
+        .expert_mod = 0,
+        .pad1 = 0,
     }), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
     try arena.copyOut(device, std.mem.sliceAsBytes(sw_gi8_h), sw_got_i8);
@@ -3266,6 +3269,9 @@ fn benchRdnaHi2V6Gate3(
         .seed = hi2_v6.SEED_COL,
         .limit = 7.0,
         .pad0 = 0,
+        .w2_descs_va = 0,
+        .expert_mod = 0,
+        .pad1 = 0,
     }), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
     try arena.copyOut(device, std.mem.sliceAsBytes(sw_gi8_h), sw_got_i8);
@@ -3320,6 +3326,192 @@ fn benchRdnaHi2V6Gate3(
             try out.print("PARITY FAIL swiglu_fwht_w32 idx={d} ref={d} got={d}\n", .{ si, sw_ri8_h[si], sw_gi8_h[si] });
             return error.VerificationFailed;
         }
+    }
+
+    // 3b) Wave 3I parity: variable-inter (640/512) w1/w3 -> clamped_swiglu_fwht_i8_cta (w2_descs_va)
+    //     -> w2 (x_stride=640, col_off=0/640) vs CPU FP64 oracle.
+    if (k.v6_pf_dot4_32x128x64_soa) |k_pf_soa| {
+        const vt_saved = arena.mark();
+        defer arena.reset(vt_saved);
+        const vt_m: u32 = 4;
+        const vt_tk: u32 = 2;
+        const vt_pairs: u32 = vt_m * vt_tk;
+        const vt_h: u32 = 256;
+        const vt_max_i: u32 = 640;
+        const vt_inters = [2]u32{ 640, 512 };
+        const vt_col_offs = [2]u32{ 0, 640 };
+        const vt_limit: f32 = 7.0;
+
+        var vt_w1_syn: [2]@TypeOf(try buildSynthV6(allocator, 640, vt_h, &.{6}, 1, true, 0, 0)) = undefined;
+        var vt_w3_syn: [2]@TypeOf(try buildSynthV6(allocator, 640, vt_h, &.{6}, 1, true, 0, 0)) = undefined;
+        var vt_w2_syn: [2]@TypeOf(try buildSynthV6(allocator, vt_h, 640, &.{6}, 1, true, 0, 0)) = undefined;
+        var vt_w1_desc: [2]abi.Hix2Hi2V6Desc = undefined;
+        var vt_w3_desc: [2]abi.Hix2Hi2V6Desc = undefined;
+        var vt_w2_desc: [2]abi.Hix2Hi2V6Desc = undefined;
+        var vt_inited: usize = 0;
+        defer {
+            for (0..vt_inited) |ei| {
+                vt_w1_syn[ei].deinit();
+                vt_w3_syn[ei].deinit();
+                vt_w2_syn[ei].deinit();
+            }
+        }
+        for (0..2) |ei| {
+            const iv = vt_inters[ei];
+            const seed_e: u32 = 0x3190_0000 + @as(u32, @intCast(ei)) * 17;
+            vt_w1_syn[ei] = try buildSynthV6(allocator, iv, vt_h, &.{6}, 1, true, 0, seed_e + 1);
+            vt_w3_syn[ei] = try buildSynthV6(allocator, iv, vt_h, &.{6}, 1, true, 0, seed_e + 2);
+            vt_w2_syn[ei] = try buildSynthV6(allocator, vt_h, iv, &.{6}, 1, true, 0, seed_e + 3);
+            vt_inited += 1;
+            const b1_d = try arena.allocUpload(device, vt_w1_syn[ei].blob, 256);
+            const b3_d = try arena.allocUpload(device, vt_w3_syn[ei].blob, 256);
+            const b2_d = try arena.allocUpload(device, vt_w2_syn[ei].blob, 256);
+            try hi2_blob.fillV6DescsFromBlob(vt_w1_syn[ei].blob, b1_d.va, vt_w1_desc[ei .. ei + 1]);
+            try hi2_blob.fillV6DescsFromBlob(vt_w3_syn[ei].blob, b3_d.va, vt_w3_desc[ei .. ei + 1]);
+            try hi2_blob.fillV6DescsFromBlob(vt_w2_syn[ei].blob, b2_d.va, vt_w2_desc[ei .. ei + 1]);
+            vt_w2_desc[ei].col_off = vt_col_offs[ei];
+        }
+        const vt_w1_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&vt_w1_desc), 256);
+        const vt_w3_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&vt_w3_desc), 256);
+        const vt_w2_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&vt_w2_desc), 256);
+
+        const vt_x_f16 = try allocator.alloc(u16, @as(usize, vt_m) * vt_h);
+        defer allocator.free(vt_x_f16);
+        util.common.fillDetF16(vt_x_f16, 0x3191_BEEF, 0.02);
+        const vt_x_f32 = try allocator.alloc(f32, vt_x_f16.len);
+        defer allocator.free(vt_x_f32);
+        for (vt_x_f16, vt_x_f32) |hv, *fv| fv.* = @floatCast(@as(f16, @bitCast(hv)));
+        const vt_x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(vt_x_f16), 256);
+        const vt_xi_d = try arena.alloc(@as(usize, vt_m) * vt_h, 256);
+        const vt_xs_d = try arena.alloc(@as(usize, vt_m) * 4, 128);
+        try device.submitKernel(q, k.fwht_quant_i8, .{ vt_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2FwhtQuantI8Args{
+            .x_va = vt_x_d.va,
+            .inv_col_scale_va = 0,
+            .experts_desc_va = 0,
+            .router_ids_va = 0,
+            .out_i8_va = vt_xi_d.va,
+            .out_sc_va = vt_xs_d.va,
+            .n_rows = vt_m,
+            .x_src_div = 1,
+            .expert_mod = 1,
+            .k_cols = vt_h,
+            .rot_in = 128,
+            .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
+            .gate_cap = 0.0,
+            .up_cap = 0.0,
+            .col_off = 0,
+            .seed = hi2_v6.SEED_COL,
+        }), null);
+
+        var vt_rids_h: [vt_pairs]i32 = undefined;
+        for (&vt_rids_h, 0..) |*rv, pi| rv.* = @intCast(pi & 1);
+        const vt_rids_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&vt_rids_h), 256);
+        const vt_srt_d = try arena.alloc(vt_pairs * 4, 256);
+        const vt_cta_d = try arena.alloc((2 + 4) * @sizeOf(abi.Hix2MoeCtaInfo), 256);
+        const vt_ncta_d = try arena.alloc(64, 64);
+        const vt_gate_d = try arena.alloc(@as(usize, vt_pairs) * vt_max_i * 2, 256);
+        const vt_up_d = try arena.alloc(@as(usize, vt_pairs) * vt_max_i * 2, 256);
+        const vt_mid_i8_d = try arena.alloc(@as(usize, vt_pairs) * vt_max_i, 256);
+        const vt_mid_sc_d = try arena.alloc(@as(usize, vt_pairs) * 4, 128);
+        const vt_out_d = try arena.alloc(@as(usize, vt_pairs) * vt_h * 4, 256);
+
+        try device.submitKernel(q, k_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2MoeSortTilesArgs{
+            .router_ids_va = vt_rids_d.va,
+            .sorted_ids_va = vt_srt_d.va,
+            .cta_info_va = vt_cta_d.va,
+            .num_ctas_va = vt_ncta_d.va,
+            .m_tokens = vt_m,
+            .top_k = vt_tk,
+            .expert_mod = 2,
+            .tile_bm = 32,
+        }), null);
+        try device.submitBarrier(q, &.{}, null);
+        const vt_max_ctas: u32 = 2 + (vt_pairs + 31) / 32;
+        const vt_mm1 = abi.Hix2V5GemmA8Args{
+            .x_i8_va = vt_xi_d.va,
+            .x_sc_va = vt_xs_d.va,
+            .sorted_ids_va = vt_srt_d.va,
+            .cta_info_va = vt_cta_d.va,
+            .num_ctas_va = vt_ncta_d.va,
+            .descs_va = vt_w1_d.va,
+            .out_va = vt_gate_d.va,
+            .pairs = vt_pairs,
+            .x_src_div = vt_tk,
+            .out_stride = vt_max_i,
+            .expert_mod = 2,
+            .out_f32 = 0,
+            .split_k = 0,
+        };
+        try device.submitKernel(q, k_pf_soa, .{ vt_max_i / 128, vt_max_ctas, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&vt_mm1), null);
+        var vt_mm3 = vt_mm1;
+        vt_mm3.descs_va = vt_w3_d.va;
+        vt_mm3.out_va = vt_up_d.va;
+        try device.submitKernel(q, k_pf_soa, .{ vt_max_i / 128, vt_max_ctas, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&vt_mm3), null);
+        try device.submitBarrier(q, &.{}, null);
+        try device.submitKernel(q, k_swiglu_fwht_cta, .{ vt_max_ctas, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41ClampedSwigluFwhtCtaArgs{
+            .gate_va = vt_gate_d.va,
+            .up_va = vt_up_d.va,
+            .out_i8_va = vt_mid_i8_d.va,
+            .out_sc_va = vt_mid_sc_d.va,
+            .sorted_ids_va = vt_srt_d.va,
+            .cta_info_va = vt_cta_d.va,
+            .num_ctas_va = vt_ncta_d.va,
+            .n_rows = vt_pairs,
+            .inter_dim = vt_max_i,
+            .in_stride = vt_max_i,
+            .rot_in = 128,
+            .col_off = 0,
+            .seed = hi2_v6.SEED_COL,
+            .limit = vt_limit,
+            .pad0 = 0,
+            .w2_descs_va = vt_w2_d.va,
+            .expert_mod = 2,
+            .pad1 = 0,
+        }), null);
+        try device.submitBarrier(q, &.{}, null);
+        const vt_mm2 = abi.Hix2V5GemmA8Args{
+            .x_i8_va = vt_mid_i8_d.va,
+            .x_sc_va = vt_mid_sc_d.va,
+            .sorted_ids_va = vt_srt_d.va,
+            .cta_info_va = vt_cta_d.va,
+            .num_ctas_va = vt_ncta_d.va,
+            .descs_va = vt_w2_d.va,
+            .out_va = vt_out_d.va,
+            .pairs = vt_pairs,
+            .x_src_div = 1,
+            .out_stride = vt_h,
+            .expert_mod = 2,
+            .out_f32 = abi.HIX2_V5_GEMM_OUT_F32_BIT | (@as(u32, vt_max_i >> 4) << abi.HIX2_V5_GEMM_X_STRIDE_K16_SHIFT),
+            .split_k = 0,
+        };
+        try device.submitKernel(q, k_pf_soa, .{ vt_h / 128, vt_max_ctas, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&vt_mm2), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const vt_got = try allocator.alloc(f32, @as(usize, vt_pairs) * vt_h);
+        defer allocator.free(vt_got);
+        try arena.copyOut(device, std.mem.sliceAsBytes(vt_got), vt_out_d);
+        var vt_ref = try allocator.alloc(f32, @as(usize, vt_pairs) * vt_h);
+        defer allocator.free(vt_ref);
+        for (0..vt_pairs) |pi| {
+            const ei: usize = @intCast(vt_rids_h[pi]);
+            const iv = vt_inters[ei];
+            const tok = pi / vt_tk;
+            const g_f64 = try hi2_v6.evalLinearV6A8SimF64(allocator, vt_x_f32[tok * vt_h ..][0..vt_h], vt_w1_syn[ei].codes, vt_w1_syn[ei].tile_off, vt_w1_syn[ei].tile_cid, vt_w1_syn[ei].row_scale, 1, iv, vt_h, .{ .rot_in = 128, .rot_out = 1, .outer_svh = true, .col_seed = hi2_v6.SEED_COL, .row_seed = hi2_v6.SEED_ROW_V6, .blk_scale = vt_w1_syn[ei].blk_scale, .blk_k = 0 });
+            defer allocator.free(g_f64);
+            const u_f64 = try hi2_v6.evalLinearV6A8SimF64(allocator, vt_x_f32[tok * vt_h ..][0..vt_h], vt_w3_syn[ei].codes, vt_w3_syn[ei].tile_off, vt_w3_syn[ei].tile_cid, vt_w3_syn[ei].row_scale, 1, iv, vt_h, .{ .rot_in = 128, .rot_out = 1, .outer_svh = true, .col_seed = hi2_v6.SEED_COL, .row_seed = hi2_v6.SEED_ROW_V6, .blk_scale = vt_w3_syn[ei].blk_scale, .blk_k = 0 });
+            defer allocator.free(u_f64);
+            const mid_f32 = try allocator.alloc(f32, iv);
+            defer allocator.free(mid_f32);
+            for (0..iv) |ci| {
+                const gf: f32 = @min(@as(f32, @floatCast(@as(f16, @floatCast(g_f64[ci])))), vt_limit);
+                const uf: f32 = @min(@max(@as(f32, @floatCast(@as(f16, @floatCast(u_f64[ci])))), -vt_limit), vt_limit);
+                mid_f32[ci] = (gf / (1.0 + @exp(-gf))) * uf;
+            }
+            const o_f64 = try hi2_v6.evalLinearV6A8SimF64(allocator, mid_f32, vt_w2_syn[ei].codes, vt_w2_syn[ei].tile_off, vt_w2_syn[ei].tile_cid, vt_w2_syn[ei].row_scale, 1, vt_h, iv, .{ .rot_in = 128, .rot_out = 1, .outer_svh = true, .col_seed = hi2_v6.SEED_COL, .row_seed = hi2_v6.SEED_ROW_V6, .col_off = vt_col_offs[ei], .blk_scale = vt_w2_syn[ei].blk_scale, .blk_k = 0 });
+            defer allocator.free(o_f64);
+            for (0..vt_h) |ci| vt_ref[pi * vt_h + ci] = @floatCast(o_f64[ci]);
+        }
+        try report(out, "dsv41_tp4ep2_var_inter_512_640_w13_swiglu_w2", util.common.compareF32(vt_got, vt_ref), 5e-2);
     }
 
     // 4) hix2_ds41_rmsnorm_fwht_router_i8 parity vs k_rmsnorm_fwht + k_router_quant_x
