@@ -1229,9 +1229,12 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
     if (k0 > q_abs_max) return;
 
     // Tiled prefill & decode path: BM=32 x BN=64, D=128 (64 uint32_t words), H<=8.
-    // sK[64][65] (16.25 KiB) + sQ[32][65] (8.125 KiB) + sW[32][8] (1 KiB) + sBlk[4] (16 B) < 32 KiB -> 2 CTAs/CU.
-    __shared__ alignas(16) uint32_t sK[64][65];
-    __shared__ alignas(16) uint32_t sQ[32][65];
+    // Row-major [row][word] tiles with a 68-word (272 B, 16 B-aligned) pitch so the inner loop can use
+    // ds_read_b128 (K: one row per lane, bank-conflict-free per 8-lane phase; Q: wave-uniform broadcast)
+    // instead of one scalar LDS load per dot2 pair.
+    // sK[64][68] (17 KiB) + sQ[32][68] (8.5 KiB) + sW[32][8] (1 KiB) + sBlk[4] (16 B) < 32 KiB -> 2 CTAs/CU.
+    __shared__ alignas(16) uint32_t sK[64][68];
+    __shared__ alignas(16) uint32_t sQ[32][68];
     __shared__ float sW[32][8];
     __shared__ uint32_t sBlk[4];
 
@@ -1356,7 +1359,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
     __syncthreads();
 
     if (!INT8_KV) {
-        // Load 64 keys x 128 fp16s (1024 uint4s) into sK[kw][kb]
+        // Load 64 keys x 128 fp16s (1024 uint4s) into sK[kb][word] (b128 stores)
         for (uint32_t idx = tid; idx < 64u * 16u; idx += 256u) {
             const uint32_t kb = idx >> 4;
             const uint32_t c = idx & 15u;
@@ -1366,14 +1369,10 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 const uint64_t phys_pos = static_cast<uint64_t>(sBlk[kb >> 4]) * 16ull + (kb & 15u);
                 kv = reinterpret_cast<G_CPTR(uint4)>(k_cache + phys_pos * 128u)[c];
             }
-            const uint32_t kw = c * 4u;
-            sK[kw + 0u][kb] = kv.x;
-            sK[kw + 1u][kb] = kv.y;
-            sK[kw + 2u][kb] = kv.z;
-            sK[kw + 3u][kb] = kv.w;
+            *reinterpret_cast<uint4*>(&sK[kb][c * 4u]) = kv;
         }
     } else {
-        // Load 64 keys x 128 int8s (512 uint4s) + f16 scales and dequantize into sK[kw][kb]
+        // Load 64 keys x 128 int8s (512 uint4s) + f16 scales and dequantize into sK[kb][word] (b128 stores)
         for (uint32_t idx = tid; idx < 64u * 8u; idx += 256u) {
             const uint32_t kb = idx >> 3;
             const uint32_t c = idx & 7u;
@@ -1391,15 +1390,8 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 m5_i8x4_to_h2_u32(w4.z, sc_h, h4, h5);
                 m5_i8x4_to_h2_u32(w4.w, sc_h, h6, h7);
             }
-            const uint32_t kw = c * 8u;
-            sK[kw + 0u][kb] = h0;
-            sK[kw + 1u][kb] = h1;
-            sK[kw + 2u][kb] = h2;
-            sK[kw + 3u][kb] = h3;
-            sK[kw + 4u][kb] = h4;
-            sK[kw + 5u][kb] = h5;
-            sK[kw + 6u][kb] = h6;
-            sK[kw + 7u][kb] = h7;
+            *reinterpret_cast<uint4*>(&sK[kb][c * 8u]) = make_uint4(h0, h1, h2, h3);
+            *reinterpret_cast<uint4*>(&sK[kb][c * 8u + 4u]) = make_uint4(h4, h5, h6, h7);
         }
     }
     for (uint32_t idx = tid; idx < m_rem * H; idx += 256u) {
@@ -1430,11 +1422,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 qv = reinterpret_cast<G_CPTR(uint4)>(
                     q_idx + (static_cast<uint64_t>(t0 + mi) * H + h) * 128u)[c];
             }
-            const uint32_t kw = c * 4u;
-            sQ[mi][kw + 0u] = qv.x;
-            sQ[mi][kw + 1u] = qv.y;
-            sQ[mi][kw + 2u] = qv.z;
-            sQ[mi][kw + 3u] = qv.w;
+            *reinterpret_cast<uint4*>(&sQ[mi][c * 4u]) = qv;
         }
         __syncthreads();
 
@@ -1443,12 +1431,20 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
         for (uint32_t mi = 0u; mi < 8u; ++mi) dot[mi] = 0.0f;
 
         if (m_base < m_rem && kp_self < args.scores_stride && kp_self <= q_abs_max) {
+            // 16 chunks x 4 words; per (row, key, head) the dot2 chain stays strictly ascending in the
+            // word index, so results are bit-identical to the former scalar-LDS loop.
             #pragma unroll 1
-            for (uint32_t kw = 0u; kw < 64u; ++kw) {
-                const uint32_t k0_w = sK[kw][k_local];
+            for (uint32_t c4 = 0u; c4 < 16u; ++c4) {
+                const uint4 kw4 = *reinterpret_cast<const uint4*>(&sK[k_local][c4 * 4u]);
                 #pragma unroll
                 for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                    dot[mi] = hix2_dot2_u32(sQ[m_base + mi][kw], k0_w, dot[mi]);
+                    const uint4 qw4 = *reinterpret_cast<const uint4*>(&sQ[m_base + mi][c4 * 4u]);
+                    float a = dot[mi];
+                    a = hix2_dot2_u32(qw4.x, kw4.x, a);
+                    a = hix2_dot2_u32(qw4.y, kw4.y, a);
+                    a = hix2_dot2_u32(qw4.z, kw4.z, a);
+                    a = hix2_dot2_u32(qw4.w, kw4.w, a);
+                    dot[mi] = a;
                 }
             }
             #pragma unroll
