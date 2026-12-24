@@ -1210,6 +1210,7 @@ pub const IoUringHttpServer = struct {
                 if (token_id < t.id_is_special.len and t.id_is_special[token_id]) {
                     const raw = t.decodedTokenBytes(token_id, false);
                     if (!std.mem.eql(u8, raw, mistral5_tools.tool_call_marker) and
+                        !std.mem.eql(u8, raw, mistral5_tools.call_id_marker) and
                         !std.mem.eql(u8, raw, mistral5_tools.args_marker) and
                         !std.mem.eql(u8, raw, reasoning.think_open) and
                         !std.mem.eql(u8, raw, reasoning.think_close)) return self.allocator.alloc(u8, 0);
@@ -3700,13 +3701,15 @@ test "IoUringHttpServer serves Mistral5 reasoning, tool calls, and strips THINK 
         \\    {"id": 3, "content": "[THINK]", "special": true},
         \\    {"id": 4, "content": "[/THINK]", "special": true},
         \\    {"id": 5, "content": "[TOOL_CALLS]", "special": true},
-        \\    {"id": 6, "content": "[ARGS]", "special": true}
+        \\    {"id": 6, "content": "[ARGS]", "special": true},
+        \\    {"id": 12, "content": "[CALL_ID]", "special": true}
         \\  ],
         \\  "model": {
         \\    "type": "BPE",
         \\    "vocab": {
         \\      "<unk>": 0, "<s>": 1, "</s>": 2, "[THINK]": 3, "[/THINK]": 4, "[TOOL_CALLS]": 5, "[ARGS]": 6,
-        \\      "plan": 7, "Check": 8, "get_weather": 9, "{\"city\":\"Paris\"}": 10, "Final": 11
+        \\      "plan": 7, "Check": 8, "get_weather": 9, "{\"city\":\"Paris\"}": 10, "Final": 11,
+        \\      "[CALL_ID]": 12, "call_7": 13
         \\    },
         \\    "merges": []
         \\  }
@@ -3730,7 +3733,9 @@ test "IoUringHttpServer serves Mistral5 reasoning, tool calls, and strips THINK 
                 // Request 1 & 2 (/v1/chat/completions): [THINK]plan[/THINK]Check[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}
                 1, 2 => &.{ 3, 7, 4, 8, 5, 9, 6, 10 },
                 // Request 3 & 4 (/v1/messages): [THINK]plan[/THINK]Final
-                else => &.{ 3, 7, 4, 11 },
+                3, 4 => &.{ 3, 7, 4, 11 },
+                // Request 5 & 6 (/v1/chat/completions with special [CALL_ID]): [THINK]plan[/THINK]Check[TOOL_CALLS]get_weather[CALL_ID]call_7[ARGS]{"city":"Paris"}
+                else => &.{ 3, 7, 4, 8, 5, 9, 12, 13, 6, 10 },
             };
             const pt = prompt_ids.len;
             for (seq, 0..) |tid, i| {
@@ -3837,6 +3842,24 @@ test "IoUringHttpServer serves Mistral5 reasoning, tool calls, and strips THINK 
             if (std.mem.indexOf(u8, r4, "\"text\":\"Final\"") == null) return;
             if (std.mem.indexOf(u8, r4, "[THINK]") != null or std.mem.indexOf(u8, r4, "[/THINK]") != null) return;
             if (std.mem.indexOf(u8, r4, "plan") != null) return;
+
+            // 5. /v1/chat/completions non-streaming with special [CALL_ID] token preserved
+            const r5 = tcpExchange(pa, c.port, req1, "\"tool_calls\"") catch return;
+            defer pa.free(r5);
+            if (std.mem.indexOf(u8, r5, "\"reasoning_content\":\"plan\"") == null) return;
+            if (std.mem.indexOf(u8, r5, "\"content\":\"Check\"") == null) return;
+            if (std.mem.indexOf(u8, r5, "\"id\":\"call_7\"") == null) return;
+            if (std.mem.indexOf(u8, r5, "\"name\":\"get_weather\"") == null) return;
+            if (std.mem.indexOf(u8, r5, "[CALL_ID]") != null or std.mem.indexOf(u8, r5, "[ARGS]") != null) return;
+
+            // 6. /v1/chat/completions streaming with special [CALL_ID] token preserved (no marker leakage)
+            const r6 = tcpExchange(pa, c.port, req2, "data: [DONE]") catch return;
+            defer pa.free(r6);
+            if (std.mem.indexOf(u8, r6, "\"reasoning_content\":\"plan\"") == null) return;
+            if (std.mem.indexOf(u8, r6, "\"content\":\"Check\"") == null) return;
+            if (std.mem.indexOf(u8, r6, "\"id\":\"call_7\"") == null) return;
+            if (std.mem.indexOf(u8, r6, "\"name\":\"get_weather\"") == null) return;
+            if (std.mem.indexOf(u8, r6, "[CALL_ID]") != null or std.mem.indexOf(u8, r6, "[ARGS]") != null) return;
 
             c.ok.store(true, .release);
         }
