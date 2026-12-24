@@ -409,7 +409,9 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
     const uint32_t xr_hi = (args.x_is_pid != 0u) ? op_hi : xr_hi_raw;
 
     const uint32_t K = desc.k_cols;
+    if ((K & 31u) != 0u) return;
     const uint32_t n_kt = K >> 4;
+    const uint32_t n_k32 = K >> 5;
     const uint32_t r = lane & 3u;
     const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
     const uint32_t row0 = rt * 16u + n0;
@@ -424,123 +426,212 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
 
     __shared__ float sOut[4][8][16];
 
+    auto pack_npk_w4 = [](const uint32_t w[4], uint32_t sh) __attribute__((always_inline)) -> int32_t {
+        const uint32_t a = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(w[0]) << sh));
+        const uint32_t b = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(w[1]) << sh));
+        const uint32_t c = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(w[2]) << sh));
+        const uint32_t d = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(w[3]) << sh));
+        return static_cast<int32_t>(a | (b << 8) | (c << 16) | (d << 24));
+    };
+
+    auto pack_x_h2 = [](G_CPTR(int8_t) xp, uint32_t kx0, uint32_t kx1, uint32_t& xh0, uint32_t& xh1) __attribute__((always_inline)) {
+        const uint32_t xlo = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx0));
+        const uint32_t xhi = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx1));
+        xh0 = hix2_pack_h2_bits(
+            static_cast<float>(static_cast<int8_t>(xlo & 0xFFu)),
+            static_cast<float>(static_cast<int8_t>(xlo >> 8)));
+        xh1 = hix2_pack_h2_bits(
+            static_cast<float>(static_cast<int8_t>(xhi & 0xFFu)),
+            static_cast<float>(static_cast<int8_t>(xhi >> 8)));
+    };
+
     if (desc.rate != HIX2_TRELLIS_RATE_K4) {
         const auto csf0 = hix2_trellismx::csf_load_row_meta(desc, row0);
         const auto csf1 = hix2_trellismx::csf_load_row_meta(desc, row1);
-        int32_t acc0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        int32_t acc1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-        for (uint32_t kt = wave; kt < n_kt; kt += 4u) {
-            G_CPTR(uint32_t) tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
-            uint32_t wins[8];
-            hix2_trellismx::ring3_extract_lane_nt(tile_p, lane, desc.bits, wins, trellis_view, args.use_slc);
-
-            const uint32_t col32 = kt >> 1;
-            const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta(desc, csf0, col32);
-            const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta(desc, csf1, col32);
-
-            const uint32_t w0_a = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[0]) << sh0));
-            const uint32_t w0_b = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[1]) << sh0));
-            const uint32_t w0_c = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[2]) << sh0));
-            const uint32_t w0_d = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[3]) << sh0));
-            const int32_t wpack0 = static_cast<int32_t>(w0_a | (w0_b << 8) | (w0_c << 16) | (w0_d << 24));
-
-            const uint32_t w1_a = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[4]) << sh1));
-            const uint32_t w1_b = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[5]) << sh1));
-            const uint32_t w1_c = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[6]) << sh1));
-            const uint32_t w1_d = static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[7]) << sh1));
-            const int32_t wpack1 = static_cast<int32_t>(w1_a | (w1_b << 8) | (w1_c << 16) | (w1_d << 24));
-
-            const uint32_t kx0 = kt * 16u + 2u * r;
-            const uint32_t kx1 = kx0 + 8u;
-            #pragma unroll
-            for (uint32_t m = 0u; m < 8u; ++m) {
-                if (m < m_cnt) {
-                    const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                    G_CPTR(int8_t) xp = x_i8 + static_cast<uint64_t>(xrow) * K;
-                    const uint32_t xlo = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx0));
-                    const uint32_t xhi = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx1));
-                    const int32_t xpack = static_cast<int32_t>(xlo | (xhi << 16));
-                    acc0[m] = sdot4_i8(wpack0, xpack, acc0[m]);
-                    acc1[m] = sdot4_i8(wpack1, xpack, acc1[m]);
-                }
-            }
-        }
-
         G_CPTR(uint8_t) bases = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_base_va);
         const uint32_t b0 = static_cast<uint32_t>(bases[row0]);
         const uint32_t b1 = static_cast<uint32_t>(bases[row1]);
         const float rs0 = (b0 == 0u) ? 0.0f : ((b0 == 1u) ? (0.5f * __builtin_bit_cast(float, 1u << 23)) : __builtin_bit_cast(float, (b0 - 1u) << 23));
         const float rs1 = (b1 == 0u) ? 0.0f : ((b1 == 1u) ? (0.5f * __builtin_bit_cast(float, 1u << 23)) : __builtin_bit_cast(float, (b1 - 1u) << 23));
 
-        #pragma unroll
-        for (uint32_t m = 0u; m < 8u; ++m) {
-            if (m < m_cnt) {
-                int32_t s0 = acc0[m];
-                s0 += hix2_shfl_xor_i32<1>(s0);
-                s0 += hix2_shfl_xor_i32<2>(s0);
-                int32_t s1 = acc1[m];
-                s1 += hix2_shfl_xor_i32<1>(s1);
-                s1 += hix2_shfl_xor_i32<2>(s1);
-                if (r == 0u) {
-                    const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                    const float xs = x_sc[xrow];
-                    sOut[wave][m][n0] = static_cast<float>(s0) * rs0 * xs;
-                    sOut[wave][m][n0 + 8u] = static_cast<float>(s1) * rs1 * xs;
+        if (m_cnt == 1u) {
+            const uint32_t xrow0 = xr_lo & 0xFFu;
+            G_CPTR(int8_t) xp0 = x_i8 + static_cast<uint64_t>(xrow0) * K;
+            int32_t a0 = 0;
+            int32_t a1 = 0;
+            // Process both 16-col tiles of each col32 block together to halve CSF shift lookups.
+            for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
+                const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta(desc, csf0, col32);
+                const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta(desc, csf1, col32);
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t kt = col32 * 2u + sub;
+                    G_CPTR(uint32_t) tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
+                    uint32_t wins[8];
+                    hix2_trellismx::ring3_extract_lane_nt(tile_p, lane, desc.bits, wins, trellis_view, args.use_slc);
+                    const int32_t wpack0 = pack_npk_w4(&wins[0], sh0);
+                    const int32_t wpack1 = pack_npk_w4(&wins[4], sh1);
+                    const uint32_t kx0 = kt * 16u + 2u * r;
+                    const uint32_t kx1 = kx0 + 8u;
+                    const uint32_t xlo = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp0 + kx0));
+                    const uint32_t xhi = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp0 + kx1));
+                    const int32_t xpack = static_cast<int32_t>(xlo | (xhi << 16));
+                    a0 = sdot4_i8(wpack0, xpack, a0);
+                    a1 = sdot4_i8(wpack1, xpack, a1);
+                }
+            }
+            a0 += hix2_shfl_xor_i32<1>(a0);
+            a0 += hix2_shfl_xor_i32<2>(a0);
+            a1 += hix2_shfl_xor_i32<1>(a1);
+            a1 += hix2_shfl_xor_i32<2>(a1);
+            if (r == 0u) {
+                const float xs = x_sc[xrow0];
+                sOut[wave][0][n0] = static_cast<float>(a0) * rs0 * xs;
+                sOut[wave][0][n0 + 8u] = static_cast<float>(a1) * rs1 * xs;
+            }
+        } else {
+            int32_t acc0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            int32_t acc1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
+                const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta(desc, csf0, col32);
+                const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta(desc, csf1, col32);
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t kt = col32 * 2u + sub;
+                    G_CPTR(uint32_t) tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
+                    uint32_t wins[8];
+                    hix2_trellismx::ring3_extract_lane_nt(tile_p, lane, desc.bits, wins, trellis_view, args.use_slc);
+                    const int32_t wpack0 = pack_npk_w4(&wins[0], sh0);
+                    const int32_t wpack1 = pack_npk_w4(&wins[4], sh1);
+                    const uint32_t kx0 = kt * 16u + 2u * r;
+                    const uint32_t kx1 = kx0 + 8u;
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < 8u; ++m) {
+                        if (m < m_cnt) {
+                            const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                            G_CPTR(int8_t) xp = x_i8 + static_cast<uint64_t>(xrow) * K;
+                            const uint32_t xlo = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx0));
+                            const uint32_t xhi = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx1));
+                            const int32_t xpack = static_cast<int32_t>(xlo | (xhi << 16));
+                            acc0[m] = sdot4_i8(wpack0, xpack, acc0[m]);
+                            acc1[m] = sdot4_i8(wpack1, xpack, acc1[m]);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_cnt) {
+                    int32_t s0 = acc0[m];
+                    s0 += hix2_shfl_xor_i32<1>(s0);
+                    s0 += hix2_shfl_xor_i32<2>(s0);
+                    int32_t s1 = acc1[m];
+                    s1 += hix2_shfl_xor_i32<1>(s1);
+                    s1 += hix2_shfl_xor_i32<2>(s1);
+                    if (r == 0u) {
+                        const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                        const float xs = x_sc[xrow];
+                        sOut[wave][m][n0] = static_cast<float>(s0) * rs0 * xs;
+                        sOut[wave][m][n0 + 8u] = static_cast<float>(s1) * rs1 * xs;
+                    }
                 }
             }
         }
     } else {
+        // K4 pure-ALU E4M3 -> exact v2h with v_dot2_f32_f16 (FP32 accum); UE8M0 scale factored per col32.
         G_CPTR(uint8_t) sc_p = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va);
-        const uint32_t n_k32 = K >> 5;
-        float facc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        float facc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-        for (uint32_t kt = wave; kt < n_kt; kt += 4u) {
-            G_CPTR(uint32_t) tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
-            uint32_t wins[8];
-            hix2_trellismx::ring3_extract_lane_nt(tile_p, lane, desc.bits, wins, trellis_view, args.use_slc);
-
-            const uint32_t col32 = kt >> 1;
-            const float sc0 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row0) * n_k32 + col32]);
-            const float sc1 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row1) * n_k32 + col32]);
-            float wf[8];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) wf[j] = hix2_trellismx::npk_e4m3_f32(wins[j]) * sc0;
-            #pragma unroll
-            for (int j = 4; j < 8; ++j) wf[j] = hix2_trellismx::npk_e4m3_f32(wins[j]) * sc1;
-
-            const uint32_t kx0 = kt * 16u + 2u * r;
-            const uint32_t kx1 = kx0 + 8u;
+        if (m_cnt == 1u) {
+            const uint32_t xrow0 = xr_lo & 0xFFu;
+            G_CPTR(int8_t) xp0 = x_i8 + static_cast<uint64_t>(xrow0) * K;
+            float f0 = 0.0f;
+            float f1 = 0.0f;
+            for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
+                const float sc0 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row0) * n_k32 + col32]);
+                const float sc1 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row1) * n_k32 + col32]);
+                float t0 = 0.0f;
+                float t1 = 0.0f;
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t kt = col32 * 2u + sub;
+                    G_CPTR(uint32_t) tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
+                    uint32_t wins[8];
+                    hix2_trellismx::ring3_extract_lane_nt(tile_p, lane, desc.bits, wins, trellis_view, args.use_slc);
+                    const uint32_t w0_lo = hix2_trellismx::npk_e4m3_h2_bits(wins[0], wins[1]);
+                    const uint32_t w0_hi = hix2_trellismx::npk_e4m3_h2_bits(wins[2], wins[3]);
+                    const uint32_t w1_lo = hix2_trellismx::npk_e4m3_h2_bits(wins[4], wins[5]);
+                    const uint32_t w1_hi = hix2_trellismx::npk_e4m3_h2_bits(wins[6], wins[7]);
+                    const uint32_t kx0 = kt * 16u + 2u * r;
+                    uint32_t xh0, xh1;
+                    pack_x_h2(xp0, kx0, kx0 + 8u, xh0, xh1);
+                    t0 = hix2_dot2_u32(w0_hi, xh1, hix2_dot2_u32(w0_lo, xh0, t0));
+                    t1 = hix2_dot2_u32(w1_hi, xh1, hix2_dot2_u32(w1_lo, xh0, t1));
+                }
+                f0 = fmaf(t0, sc0, f0);
+                f1 = fmaf(t1, sc1, f1);
+            }
+            f0 += hix2_shfl_xor_f32<1>(f0);
+            f0 += hix2_shfl_xor_f32<2>(f0);
+            f1 += hix2_shfl_xor_f32<1>(f1);
+            f1 += hix2_shfl_xor_f32<2>(f1);
+            if (r == 0u) {
+                const float xs = x_sc[xrow0];
+                sOut[wave][0][n0] = f0 * xs;
+                sOut[wave][0][n0 + 8u] = f1 * xs;
+            }
+        } else {
+            float facc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float facc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
+                const float sc0 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row0) * n_k32 + col32]);
+                const float sc1 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row1) * n_k32 + col32]);
+                float t0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                float t1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t kt = col32 * 2u + sub;
+                    G_CPTR(uint32_t) tile_p = base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile;
+                    uint32_t wins[8];
+                    hix2_trellismx::ring3_extract_lane_nt(tile_p, lane, desc.bits, wins, trellis_view, args.use_slc);
+                    const uint32_t w0_lo = hix2_trellismx::npk_e4m3_h2_bits(wins[0], wins[1]);
+                    const uint32_t w0_hi = hix2_trellismx::npk_e4m3_h2_bits(wins[2], wins[3]);
+                    const uint32_t w1_lo = hix2_trellismx::npk_e4m3_h2_bits(wins[4], wins[5]);
+                    const uint32_t w1_hi = hix2_trellismx::npk_e4m3_h2_bits(wins[6], wins[7]);
+                    const uint32_t kx0 = kt * 16u + 2u * r;
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < 8u; ++m) {
+                        if (m < m_cnt) {
+                            const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                            G_CPTR(int8_t) xp = x_i8 + static_cast<uint64_t>(xrow) * K;
+                            uint32_t xh0, xh1;
+                            pack_x_h2(xp, kx0, kx0 + 8u, xh0, xh1);
+                            t0[m] = hix2_dot2_u32(w0_hi, xh1, hix2_dot2_u32(w0_lo, xh0, t0[m]));
+                            t1[m] = hix2_dot2_u32(w1_hi, xh1, hix2_dot2_u32(w1_lo, xh0, t1[m]));
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_cnt) {
+                        facc0[m] = fmaf(t0[m], sc0, facc0[m]);
+                        facc1[m] = fmaf(t1[m], sc1, facc1[m]);
+                    }
+                }
+            }
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < m_cnt) {
-                    const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                    G_CPTR(int8_t) xp = x_i8 + static_cast<uint64_t>(xrow) * K;
-                    const float x0 = static_cast<float>(xp[kx0 + 0u]);
-                    const float x1 = static_cast<float>(xp[kx0 + 1u]);
-                    const float x2 = static_cast<float>(xp[kx1 + 0u]);
-                    const float x3 = static_cast<float>(xp[kx1 + 1u]);
-                    facc0[m] += wf[0] * x0 + wf[1] * x1 + wf[2] * x2 + wf[3] * x3;
-                    facc1[m] += wf[4] * x0 + wf[5] * x1 + wf[6] * x2 + wf[7] * x3;
-                }
-            }
-        }
-
-        #pragma unroll
-        for (uint32_t m = 0u; m < 8u; ++m) {
-            if (m < m_cnt) {
-                float v0 = facc0[m];
-                v0 += hix2_shfl_xor_f32<1>(v0);
-                v0 += hix2_shfl_xor_f32<2>(v0);
-                float v1 = facc1[m];
-                v1 += hix2_shfl_xor_f32<1>(v1);
-                v1 += hix2_shfl_xor_f32<2>(v1);
-                if (r == 0u) {
-                    const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                    const float xs = x_sc[xrow];
-                    sOut[wave][m][n0] = v0 * xs;
-                    sOut[wave][m][n0 + 8u] = v1 * xs;
+                    float v0 = facc0[m];
+                    v0 += hix2_shfl_xor_f32<1>(v0);
+                    v0 += hix2_shfl_xor_f32<2>(v0);
+                    float v1 = facc1[m];
+                    v1 += hix2_shfl_xor_f32<1>(v1);
+                    v1 += hix2_shfl_xor_f32<2>(v1);
+                    if (r == 0u) {
+                        const uint32_t xrow = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                        const float xs = x_sc[xrow];
+                        sOut[wave][m][n0] = v0 * xs;
+                        sOut[wave][m][n0 + 8u] = v1 * xs;
+                    }
                 }
             }
         }
@@ -584,7 +675,9 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t K = desc.k_cols;
+    if ((K & 31u) != 0u) return;
     const uint32_t n_kt = K >> 4;
+    const uint32_t n_k32 = K >> 5;
     const uint32_t rt = (n_base >> 4) + wave;
     const bool valid_rt = (rt * 16u < desc.r_total);
     const uint64_t trellis_bytes = static_cast<uint64_t>((desc.r_total + 15u) >> 4) * n_kt * desc.words_per_tile * sizeof(uint32_t);
@@ -596,17 +689,22 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
     G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
 
     __shared__ uint32_t sPids[32];
+    __shared__ uint32_t sXrow[32];
     __shared__ float sXsc[32];
-    __shared__ uint32_t sX[32][4];
     __shared__ union {
-        uint32_t i8[4][16][4];
-        float f32[4][16][16];
+        uint32_t i8[32][8];
+        uint32_t h2[32][16];
+    } sX;
+    __shared__ union {
+        uint32_t i8[4][16][8];
+        uint32_t h2[4][16][16];
     } sW;
 
     if (tid < m_cnt) {
         const uint32_t pid = static_cast<uint32_t>(sorted_ids[p_start + tid]);
         sPids[tid] = pid;
-        const uint32_t xrow = pid / args.x_src_div;
+        const uint32_t xrow = (args.x_src_div == 1u) ? pid : (pid / args.x_src_div);
+        sXrow[tid] = xrow;
         sXsc[tid] = x_sc[xrow];
     }
     __syncthreads();
@@ -619,6 +717,8 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
     // Each thread inside a wave computes 1 N-row (lane & 15) across two M-halves (m_h = 0..15, 16..31) -> 16 pairs/half.
     const uint32_t nl = lane & 15u;
     const uint32_t m_half = (lane >> 4) * 16u;
+    const uint32_t lm = tid >> 2;
+    const uint32_t lw2 = tid & 3u;
 
     if (desc.rate != HIX2_TRELLIS_RATE_K4) {
         const auto csf0 = valid_rt ? hix2_trellismx::csf_load_row_meta(desc, row0) : hix2_trellismx::CsfRowMeta{};
@@ -627,51 +727,61 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
             static_cast<uint64_t>(rt) * n_kt * desc.words_per_tile;
         int32_t acc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
-        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-            // Load 16 bytes of x_i8 for m_cnt pairs via 128 threads (tid / 4 = m, tid & 3 = uint32 word).
-            const uint32_t lm = tid >> 2;
-            const uint32_t lw = tid & 3u;
+        // BK = 32 (one full col32 CSF block per iteration): halves barriers, sX loads, and CSF lookups.
+        for (uint32_t col32 = 0u; col32 < n_k32; ++col32) {
             if (lm < m_cnt) {
-                const uint32_t xrow = sPids[lm] / args.x_src_div;
-                sX[lm][lw] = *reinterpret_cast<G_CPTR(uint32_t)>(
-                    x_i8 + static_cast<uint64_t>(xrow) * K + kt * 16u + lw * 4u);
+                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
+                    x_i8 + static_cast<uint64_t>(sXrow[lm]) * K + col32 * 32u + lw2 * 8u);
+                sX.i8[lm][lw2 * 2u + 0u] = xv.x;
+                sX.i8[lm][lw2 * 2u + 1u] = xv.y;
             }
 
             if (valid_rt) {
-                uint32_t wins[8];
-                hix2_trellismx::ring3_extract_lane_nt(
-                    base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile, lane, desc.bits, wins, trellis_view, args.use_slc);
-                const uint32_t col32 = kt >> 1;
                 const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta(desc, csf0, col32);
                 const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta(desc, csf1, col32);
-                int8_t* dst0 = reinterpret_cast<int8_t*>(&sW.i8[wave][n0][0]);
-                int8_t* dst1 = reinterpret_cast<int8_t*>(&sW.i8[wave][n0 + 8u][0]);
-                dst0[2u * r + 0u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[0]) << sh0);
-                dst0[2u * r + 1u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[1]) << sh0);
-                dst0[2u * r + 8u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[2]) << sh0);
-                dst0[2u * r + 9u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[3]) << sh0);
-                dst1[2u * r + 0u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[4]) << sh1);
-                dst1[2u * r + 1u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[5]) << sh1);
-                dst1[2u * r + 8u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[6]) << sh1);
-                dst1[2u * r + 9u] = static_cast<int8_t>(hix2_trellismx::npk_e2m1_x2(wins[7]) << sh1);
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    uint32_t wins[8];
+                    hix2_trellismx::ring3_extract_lane_nt(
+                        base_trellis + static_cast<uint64_t>(col32 * 2u + sub) * desc.words_per_tile,
+                        lane, desc.bits, wins, trellis_view, args.use_slc);
+                    uint16_t* dst0 = reinterpret_cast<uint16_t*>(&sW.i8[wave][n0][sub * 4u]);
+                    uint16_t* dst1 = reinterpret_cast<uint16_t*>(&sW.i8[wave][n0 + 8u][sub * 4u]);
+                    dst0[r] = static_cast<uint16_t>(
+                        static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[0]) << sh0)) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[1]) << sh0)) << 8));
+                    dst0[4u + r] = static_cast<uint16_t>(
+                        static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[2]) << sh0)) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[3]) << sh0)) << 8));
+                    dst1[r] = static_cast<uint16_t>(
+                        static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[4]) << sh1)) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[5]) << sh1)) << 8));
+                    dst1[4u + r] = static_cast<uint16_t>(
+                        static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[6]) << sh1)) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[7]) << sh1)) << 8));
+                }
             }
             __syncthreads();
 
             if (valid_rt) {
-                const int32_t w0 = static_cast<int32_t>(sW.i8[wave][nl][0]);
-                const int32_t w1 = static_cast<int32_t>(sW.i8[wave][nl][1]);
-                const int32_t w2 = static_cast<int32_t>(sW.i8[wave][nl][2]);
-                const int32_t w3 = static_cast<int32_t>(sW.i8[wave][nl][3]);
                 #pragma unroll
-                for (uint32_t mi = 0u; mi < 16u; ++mi) {
-                    const uint32_t m_g = m_half + mi;
-                    if (m_g < m_cnt) {
-                        int32_t a = acc[mi];
-                        a = sdot4_i8(w0, static_cast<int32_t>(sX[m_g][0]), a);
-                        a = sdot4_i8(w1, static_cast<int32_t>(sX[m_g][1]), a);
-                        a = sdot4_i8(w2, static_cast<int32_t>(sX[m_g][2]), a);
-                        a = sdot4_i8(w3, static_cast<int32_t>(sX[m_g][3]), a);
-                        acc[mi] = a;
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t sw_off = sub * 4u;
+                    const int32_t w0 = static_cast<int32_t>(sW.i8[wave][nl][sw_off + 0u]);
+                    const int32_t w1 = static_cast<int32_t>(sW.i8[wave][nl][sw_off + 1u]);
+                    const int32_t w2 = static_cast<int32_t>(sW.i8[wave][nl][sw_off + 2u]);
+                    const int32_t w3 = static_cast<int32_t>(sW.i8[wave][nl][sw_off + 3u]);
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < 16u; ++mi) {
+                        const uint32_t m_g = m_half + mi;
+                        if (m_g < m_cnt) {
+                            int32_t a = acc[mi];
+                            a = sdot4_i8(w0, static_cast<int32_t>(sX.i8[m_g][sw_off + 0u]), a);
+                            a = sdot4_i8(w1, static_cast<int32_t>(sX.i8[m_g][sw_off + 1u]), a);
+                            a = sdot4_i8(w2, static_cast<int32_t>(sX.i8[m_g][sw_off + 2u]), a);
+                            a = sdot4_i8(w3, static_cast<int32_t>(sX.i8[m_g][sw_off + 3u]), a);
+                            acc[mi] = a;
+                        }
                     }
                 }
             }
@@ -693,52 +803,64 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
             }
         }
     } else {
+        // K4 BK = 32 using exact v2h E4M3 + lossless int8->f16 sX + v_dot2_f32_f16 (FP32 accum).
         G_CPTR(uint8_t) sc_p = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va);
-        const uint32_t n_k32 = K >> 5;
         G_CPTR(uint32_t) base_trellis = reinterpret_cast<G_CPTR(uint32_t)>(desc.trellis_va) +
             static_cast<uint64_t>(rt) * n_kt * desc.words_per_tile;
+        const uint32_t out_row = rt * 16u + nl;
         float facc[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                           0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
-            const uint32_t lm = tid >> 2;
-            const uint32_t lw = tid & 3u;
+        for (uint32_t col32 = 0u; col32 < n_k32; ++col32) {
             if (lm < m_cnt) {
-                const uint32_t xrow = sPids[lm] / args.x_src_div;
-                sX[lm][lw] = *reinterpret_cast<G_CPTR(uint32_t)>(
-                    x_i8 + static_cast<uint64_t>(xrow) * K + kt * 16u + lw * 4u);
+                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
+                    x_i8 + static_cast<uint64_t>(sXrow[lm]) * K + col32 * 32u + lw2 * 8u);
+                const uint32_t ho = lw2 * 4u;
+                sX.h2[lm][ho + 0u] = hix2_pack_h2_bits(
+                    static_cast<float>(static_cast<int8_t>(xv.x & 0xFFu)),
+                    static_cast<float>(static_cast<int8_t>((xv.x >> 8) & 0xFFu)));
+                sX.h2[lm][ho + 1u] = hix2_pack_h2_bits(
+                    static_cast<float>(static_cast<int8_t>((xv.x >> 16) & 0xFFu)),
+                    static_cast<float>(static_cast<int8_t>((xv.x >> 24) & 0xFFu)));
+                sX.h2[lm][ho + 2u] = hix2_pack_h2_bits(
+                    static_cast<float>(static_cast<int8_t>(xv.y & 0xFFu)),
+                    static_cast<float>(static_cast<int8_t>((xv.y >> 8) & 0xFFu)));
+                sX.h2[lm][ho + 3u] = hix2_pack_h2_bits(
+                    static_cast<float>(static_cast<int8_t>((xv.y >> 16) & 0xFFu)),
+                    static_cast<float>(static_cast<int8_t>((xv.y >> 24) & 0xFFu)));
             }
 
             if (valid_rt) {
-                uint32_t wins[8];
-                hix2_trellismx::ring3_extract_lane_nt(
-                    base_trellis + static_cast<uint64_t>(kt) * desc.words_per_tile, lane, desc.bits, wins, trellis_view, args.use_slc);
-                const uint32_t col32 = kt >> 1;
-                const float sc0 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row0) * n_k32 + col32]);
-                const float sc1 = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(row1) * n_k32 + col32]);
-                sW.f32[wave][n0][2u * r + 0u] = hix2_trellismx::npk_e4m3_f32(wins[0]) * sc0;
-                sW.f32[wave][n0][2u * r + 1u] = hix2_trellismx::npk_e4m3_f32(wins[1]) * sc0;
-                sW.f32[wave][n0][2u * r + 8u] = hix2_trellismx::npk_e4m3_f32(wins[2]) * sc0;
-                sW.f32[wave][n0][2u * r + 9u] = hix2_trellismx::npk_e4m3_f32(wins[3]) * sc0;
-                sW.f32[wave][n0 + 8u][2u * r + 0u] = hix2_trellismx::npk_e4m3_f32(wins[4]) * sc1;
-                sW.f32[wave][n0 + 8u][2u * r + 1u] = hix2_trellismx::npk_e4m3_f32(wins[5]) * sc1;
-                sW.f32[wave][n0 + 8u][2u * r + 8u] = hix2_trellismx::npk_e4m3_f32(wins[6]) * sc1;
-                sW.f32[wave][n0 + 8u][2u * r + 9u] = hix2_trellismx::npk_e4m3_f32(wins[7]) * sc1;
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    uint32_t wins[8];
+                    hix2_trellismx::ring3_extract_lane_nt(
+                        base_trellis + static_cast<uint64_t>(col32 * 2u + sub) * desc.words_per_tile,
+                        lane, desc.bits, wins, trellis_view, args.use_slc);
+                    const uint32_t wo = sub * 8u;
+                    sW.h2[wave][n0][wo + r] = hix2_trellismx::npk_e4m3_h2_bits(wins[0], wins[1]);
+                    sW.h2[wave][n0][wo + 4u + r] = hix2_trellismx::npk_e4m3_h2_bits(wins[2], wins[3]);
+                    sW.h2[wave][n0 + 8u][wo + r] = hix2_trellismx::npk_e4m3_h2_bits(wins[4], wins[5]);
+                    sW.h2[wave][n0 + 8u][wo + 4u + r] = hix2_trellismx::npk_e4m3_h2_bits(wins[6], wins[7]);
+                }
             }
             __syncthreads();
 
             if (valid_rt) {
+                const float row_sc = hix2_trellismx::ue8m0_to_f32(sc_p[static_cast<uint64_t>(out_row) * n_k32 + col32]);
+                uint32_t wh[16];
+                #pragma unroll
+                for (uint32_t k = 0u; k < 16u; ++k) wh[k] = sW.h2[wave][nl][k];
                 #pragma unroll
                 for (uint32_t mi = 0u; mi < 16u; ++mi) {
                     const uint32_t m_g = m_half + mi;
                     if (m_g < m_cnt) {
-                        float sum = facc[mi];
-                        const int8_t* xp = reinterpret_cast<const int8_t*>(&sX[m_g][0]);
+                        float td = 0.0f;
                         #pragma unroll
                         for (uint32_t k = 0u; k < 16u; ++k) {
-                            sum = fmaf(sW.f32[wave][nl][k], static_cast<float>(xp[k]), sum);
+                            td = hix2_dot2_u32(wh[k], sX.h2[m_g][k], td);
                         }
-                        facc[mi] = sum;
+                        facc[mi] = fmaf(td, row_sc, facc[mi]);
                     }
                 }
             }
@@ -746,7 +868,6 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
         }
 
         if (valid_rt) {
-            const uint32_t out_row = rt * 16u + nl;
             #pragma unroll
             for (uint32_t mi = 0u; mi < 16u; ++mi) {
                 const uint32_t m_g = m_half + mi;
