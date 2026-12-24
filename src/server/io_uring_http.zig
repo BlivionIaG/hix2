@@ -35,6 +35,7 @@ pub const ServerConfig = struct {
     default_eos_id: ?u32 = null,
     image_token_id: u32 = DEFAULT_IMAGE_TOKEN_ID,
     telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
+    log_requests: bool = !builtin.is_test,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
         if (self.max_conns == 0 or self.max_conns > 1024) return error.InvalidArgs;
@@ -202,6 +203,8 @@ const ConnState = struct {
     reasoning_parser: ?reasoning.Parser = null,
     reasoning_acc: std.ArrayList(u8) = .empty,
     prompt_tokens_n: usize = 0,
+    req_start_ns: u64 = 0,
+    first_tok_ns: u64 = 0,
 };
 
 pub const HttpParseResult = struct {
@@ -427,6 +430,7 @@ pub const IoUringHttpServer = struct {
     spotlight_req_seq: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
     telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
+    log_requests: bool = !builtin.is_test,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -560,6 +564,7 @@ pub const IoUringHttpServer = struct {
             .metrics_cache = engine.snapshotMetrics(),
             .prof = if (engine.profSessionOpaque()) |op| @ptrCast(@alignCast(op)) else null,
             .telemetry_sampler = sc.telemetry_sampler,
+            .log_requests = sc.log_requests,
         };
     }
 
@@ -667,6 +672,85 @@ pub const IoUringHttpServer = struct {
             _ = self.req_to_conn.remove(c.req_id);
             c.req_id = 0;
         }
+        c.req_start_ns = 0;
+        c.first_tok_ns = 0;
+    }
+
+    fn routeLogPath(route: api.RouteKind) []const u8 {
+        return switch (route) {
+            .chat_completions => "/v1/chat/completions",
+            .completions => "/v1/completions",
+            .anthropic_messages => "/v1/messages",
+            .spotlight, .spotlight_probe => "/v1/spotlight",
+            .decisions, .decisions_probe => "/v1/decisions",
+            .health => "/health",
+            .models => "/v1/models",
+            .metrics => "/metrics",
+            .debug_profile => "/debug/profile",
+            .not_found => "/unknown",
+        };
+    }
+
+    fn formatRequestLogLine(
+        buf: []u8,
+        req_id: u64,
+        route: api.RouteKind,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: []const u8,
+        start_ns: u64,
+        first_tok_ns: u64,
+        end_ns: u64,
+    ) []const u8 {
+        const total_ns: u64 = if (start_ns > 0) end_ns -| start_ns else 0;
+        const ttft_ns: u64 = if (start_ns > 0 and first_tok_ns >= start_ns)
+            @min(first_tok_ns - start_ns, total_ns)
+        else
+            total_ns;
+        const ttft_ms: f64 = @as(f64, @floatFromInt(ttft_ns)) / 1.0e6;
+        const total_ms: f64 = @as(f64, @floatFromInt(total_ns)) / 1.0e6;
+        const dec_ns: u64 = total_ns -| ttft_ns;
+        const dec_tps: f64 = if (completion_tokens > 1 and dec_ns > 0)
+            @as(f64, @floatFromInt(completion_tokens - 1)) / (@as(f64, @floatFromInt(dec_ns)) / 1.0e9)
+        else
+            0.0;
+        const fr = if (finish_reason.len > 0) finish_reason else "stop";
+        return std.fmt.bufPrint(
+            buf,
+            "[hix2-serve] req={d} {s} prompt={d} gen={d} finish={s} ttft={d:.1}ms total={d:.1}ms dec={d:.1}tok/s\n",
+            .{ req_id, routeLogPath(route), prompt_tokens, completion_tokens, fr, ttft_ms, total_ms, dec_tps },
+        ) catch "";
+    }
+
+    fn logRequestComplete(
+        self: *const IoUringHttpServer,
+        c: *const ConnState,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: []const u8,
+    ) void {
+        if (!self.log_requests) return;
+        var buf: [256]u8 = undefined;
+        const line = formatRequestLogLine(
+            &buf,
+            c.req_id,
+            c.route,
+            prompt_tokens,
+            completion_tokens,
+            finish_reason,
+            c.req_start_ns,
+            c.first_tok_ns,
+            prof_mod.nowMonotonicNs(),
+        );
+        if (line.len > 0) std.debug.print("{s}", .{line});
+    }
+
+    fn logRequestError(self: *const IoUringHttpServer, c: *const ConnState, status_code: u16, err: anyerror) void {
+        if (!self.log_requests) return;
+        std.debug.print(
+            "[hix2-serve] req={d} {s} status={d} err={s}\n",
+            .{ c.req_id, routeLogPath(c.route), status_code, @errorName(err) },
+        );
     }
 
     fn cancelAndClearConnReq(self: *IoUringHttpServer, c: *ConnState) void {
@@ -989,17 +1073,21 @@ pub const IoUringHttpServer = struct {
             error.MissingYesNoTokens,
             => {
                 self.http_err_400 += 1;
+                self.logRequestError(&self.conns[idx], 400, err);
                 self.sendErrorResponse(idx, "400 Bad Request", "invalid_request_error", @errorName(err));
             },
             error.UnsupportedOperation => {
                 self.http_err_500 += 1;
+                self.logRequestError(&self.conns[idx], 501, err);
                 self.sendErrorResponse(idx, "501 Not Implemented", "not_implemented_error", @errorName(err));
             },
             error.EngineBusy => {
                 self.http_err_500 += 1;
+                self.logRequestError(&self.conns[idx], 503, err);
                 self.sendErrorResponse(idx, "503 Service Unavailable", "engine_busy", "engine is shutting down or busy");
             },
             error.SpotlightNotSupported => {
+                self.logRequestError(&self.conns[idx], 501, err);
                 self.sendErrorResponse(idx, "501 Not Implemented", "not_implemented_error", "spotlight scoring is not supported by this model architecture");
             },
             error.UnsupportedMediaType,
@@ -1028,10 +1116,12 @@ pub const IoUringHttpServer = struct {
             error.VisionBudgetExceeded,
             => {
                 self.http_err_422 += 1;
+                self.logRequestError(&self.conns[idx], 422, err);
                 self.sendErrorResponse(idx, "422 Unprocessable Entity", "invalid_media_error", @errorName(err));
             },
             else => {
                 self.http_err_500 += 1;
+                self.logRequestError(&self.conns[idx], 500, err);
                 self.sendErrorResponse(idx, "500 Internal Server Error", "internal_error", @errorName(err));
             },
         }
@@ -1135,7 +1225,7 @@ pub const IoUringHttpServer = struct {
 
     fn handleCompleteRequest(self: *IoUringHttpServer, idx: usize, parsed: HttpParseResult) !void {
         var c = &self.conns[idx];
-        c.route = .not_found;
+        c.route = api.matchRoute(parsed.method, parsed.target);
         var req = try api.parseApiRequestWithOpts(
             self.allocator,
             parsed.method,
@@ -1439,6 +1529,8 @@ pub const IoUringHttpServer = struct {
                     c.escaped_model_owned = true;
                 }
                 c.prompt_tokens_n = prompt_ids.len;
+                c.req_start_ns = prof_mod.nowMonotonicNs();
+                c.first_tok_ns = 0;
                 c.stream_text_acc.clearRetainingCapacity();
                 c.audio_acc.clearRetainingCapacity();
                 c.native_mistral = (self.chat_template == .mistral5) and (req.route == .chat_completions or req.route == .anthropic_messages);
@@ -1608,11 +1700,14 @@ pub const IoUringHttpServer = struct {
             }.run);
             try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
             c.close_after_send = true;
+            self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, stop_reason);
             self.clearConnReq(c);
             self.cancelDisconnectPoll(ci);
             return;
         }
-        if (!c.allow_native_tools or parsed.calls.len == 0) {
+        const has_calls = c.allow_native_tools and parsed.calls.len > 0;
+        const finish_reason = if (has_calls) "tool_calls" else d.finish_reason;
+        if (!has_calls) {
             // This is also the malformed-payload fallback: emit the unparsed
             // suffix so no generated text is silently lost.
             const tail = c.native_stream.finishContent();
@@ -1640,6 +1735,7 @@ pub const IoUringHttpServer = struct {
         try appendHttpChunk(self.allocator, &c.tx_pending, "data: [DONE]\n\n");
         try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
         c.close_after_send = true;
+        self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, finish_reason);
         self.clearConnReq(c);
         self.cancelDisconnectPoll(ci);
     }
@@ -1667,6 +1763,7 @@ pub const IoUringHttpServer = struct {
             defer self.allocator.free(http_resp);
             try c.tx_pending.appendSlice(self.allocator, http_resp);
             c.close_after_send = !c.keep_alive;
+            self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, stop_reason);
             self.clearConnReq(c);
             self.cancelDisconnectPoll(ci);
             return;
@@ -1686,6 +1783,7 @@ pub const IoUringHttpServer = struct {
         defer self.allocator.free(http_resp);
         try c.tx_pending.appendSlice(self.allocator, http_resp);
         c.close_after_send = !c.keep_alive;
+        self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, finish_reason);
         self.clearConnReq(c);
         self.cancelDisconnectPoll(ci);
     }
@@ -1781,6 +1879,7 @@ pub const IoUringHttpServer = struct {
         const ci = self.req_to_conn.get(d.req_id) orelse return;
         var c = &self.conns[ci];
         if (!c.in_use or c.closing or c.req_id != d.req_id) return;
+        if (c.first_tok_ns == 0) c.first_tok_ns = prof_mod.nowMonotonicNs();
         const piece = if (d.emit_text) try self.decodeTokenPiece(c, d.token_id) else try self.allocator.alloc(u8, 0);
         defer self.allocator.free(piece);
         if (d.audio) |pcm| {
@@ -1831,6 +1930,7 @@ pub const IoUringHttpServer = struct {
                         try appendHttpChunk(self.allocator, &c.tx_pending, "data: [DONE]\n\n");
                         try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
                         c.close_after_send = true;
+                        self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, d.finish_reason);
                         self.clearConnReq(c);
                         self.cancelDisconnectPoll(ci);
                     }
@@ -1852,6 +1952,7 @@ pub const IoUringHttpServer = struct {
                         }.run);
                         try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
                         c.close_after_send = true;
+                        self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, stop_reason);
                         self.clearConnReq(c);
                         self.cancelDisconnectPoll(ci);
                     }
@@ -1868,13 +1969,17 @@ pub const IoUringHttpServer = struct {
                     defer self.allocator.free(rem);
                     try c.stream_text_acc.appendSlice(self.allocator, rem);
                 }
+                const log_finish: []const u8 = if (c.route == .anthropic_messages)
+                    (if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens")
+                else
+                    d.finish_reason;
                 const json_body = switch (c.route) {
                     .completions => try api.formatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason),
                     .chat_completions => if (c.audio_acc.items.len > 0)
                         try api.formatChatCompletionAudioJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason)
                     else
                         try api.formatChatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason),
-                    .anthropic_messages => try api.formatAnthropicMessageJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens"),
+                    .anthropic_messages => try api.formatAnthropicMessageJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, log_finish),
                     else => return,
                 };
                 defer self.allocator.free(json_body);
@@ -1882,6 +1987,7 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(http_resp);
                 try c.tx_pending.appendSlice(self.allocator, http_resp);
                 c.close_after_send = !c.keep_alive;
+                self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, log_finish);
                 self.clearConnReq(c);
                 self.cancelDisconnectPoll(ci);
                 if (self.prof) |p| p.onSseEnqueue(d.req_id, c.tx_pending.items.len);
@@ -3741,4 +3847,58 @@ test "IoUringHttpServer serves Mistral5 reasoning, tool calls, and strips THINK 
     try srv.run(&stop_flag);
     thr.join();
     try std.testing.expect(ctx.ok.load(.acquire));
+}
+
+test "IoUringHttpServer formats concise per-request completion logs without div-by-zero" {
+    var buf: [256]u8 = undefined;
+    // Normal multi-token generation: ttft=50ms, decode=500ms for (51 - 1) = 50 decode intervals -> 100.0 tok/s
+    const normal = IoUringHttpServer.formatRequestLogLine(
+        &buf,
+        7,
+        .chat_completions,
+        128,
+        51,
+        "stop",
+        1_000_000_000,
+        1_050_000_000,
+        1_550_000_000,
+    );
+    try std.testing.expectEqualStrings(
+        "[hix2-serve] req=7 /v1/chat/completions prompt=128 gen=51 finish=stop ttft=50.0ms total=550.0ms dec=100.0tok/s\n",
+        normal,
+    );
+
+    // Single-token generation & zero elapsed time: dec must be 0.0 (no NaN/Inf)
+    const single = IoUringHttpServer.formatRequestLogLine(
+        &buf,
+        8,
+        .anthropic_messages,
+        16,
+        1,
+        "end_turn",
+        1_000_000_000,
+        1_000_000_000,
+        1_000_000_000,
+    );
+    try std.testing.expectEqualStrings(
+        "[hix2-serve] req=8 /v1/messages prompt=16 gen=1 finish=end_turn ttft=0.0ms total=0.0ms dec=0.0tok/s\n",
+        single,
+    );
+
+    // Zero-token generation (max_tokens=0) & empty finish_reason fallback
+    const zero_gen = IoUringHttpServer.formatRequestLogLine(
+        &buf,
+        9,
+        .completions,
+        32,
+        0,
+        "",
+        0,
+        0,
+        0,
+    );
+    try std.testing.expectEqualStrings(
+        "[hix2-serve] req=9 /v1/completions prompt=32 gen=0 finish=stop ttft=0.0ms total=0.0ms dec=0.0tok/s\n",
+        zero_gen,
+    );
 }
