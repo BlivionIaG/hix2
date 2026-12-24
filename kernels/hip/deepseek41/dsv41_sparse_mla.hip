@@ -2341,7 +2341,11 @@ void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
         in_b_o = (j_i < in_n);
         const int32_t row_i = in_b_o ? cand_ptr[j_i] : -1;
         valid_o = in_b_o && (row_i >= 0) && (static_cast<uint32_t>(row_i) < c_len);
-        kv_o = valid_o ? k_i8_u4[static_cast<uint64_t>(row_i) * kDs41IdxK16 + lane_k] : make_uint4(0u, 0u, 0u, 0u);
+        if (valid_o) {
+            kv_o = k_i8_u4[static_cast<uint64_t>(row_i) * kDs41IdxK16 + lane_k];
+        } else {
+            kv_o = make_uint4(0u, 0u, 0u, 0u);
+        }
         ksc_o = valid_o ? k_sc_ptr[row_i] : 0.0f;
     };
 
