@@ -83,6 +83,7 @@ enum PhaseId : uint32_t {
     kPhArHierHop1 = 27u,
     kPhArHierHop2 = 28u,
     kPhArHierHop3 = 29u,
+    kPhWoBReduce = 30u,
 };
 
 template <uint32_t MaxM>
@@ -171,6 +172,8 @@ struct MegaLoopState {
     uint32_t p2p_ar1_active;
     uint32_t p2p_ar2_active;
     uint32_t ar_is_ar2;
+    uint32_t wob_sk;
+    uint32_t sh_sk;
     uint32_t comp_new_rows;
     uint32_t tokens[HIX2_DS41_MEGA_MAX_M];
 };
@@ -873,6 +876,205 @@ __device__ __forceinline__ void phase_fwht_quant_f16_row(
     }
 }
 
+__device__ __forceinline__ void phase_swiglu_fwht_quant_f16_row(
+    uint64_t gate_f16_va,
+    uint64_t up_f16_va,
+    uint64_t out_i8_va,
+    uint64_t out_sc_va,
+    uint32_t dim,
+    uint32_t row_in,
+    uint32_t row_out,
+    uint32_t col_off,
+    uint32_t rot_in,
+    uint32_t seed,
+    float lim,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    float* s_red,
+    uint32_t row_stride = 0u) {
+    const uint32_t tiles = dim >> 7;
+    const uint32_t st = (row_stride > 0u) ? row_stride : dim;
+    G_CPTR(uint16_t) gr = reinterpret_cast<G_CPTR(uint16_t)>(gate_f16_va) + static_cast<uint64_t>(row_in) * st;
+    G_CPTR(uint16_t) ur = reinterpret_cast<G_CPTR(uint16_t)>(up_f16_va) + static_cast<uint64_t>(row_in) * st;
+    G_PTR(int8_t) oi8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(row_out) * st;
+    G_PTR(float) osc = reinterpret_cast<G_PTR(float)>(out_sc_va) + static_cast<uint64_t>(row_out);
+    auto load4 = [&](uint32_t col0, float (&f)[4]) __attribute__((always_inline)) {
+        const uint2 gp = *reinterpret_cast<G_CPTR(uint2)>(gr + col0);
+        const uint2 up = *reinterpret_cast<G_CPTR(uint2)>(ur + col0);
+        float gv[4], uv[4];
+        hix2_unpack_h2_word(gp.x, gv[0], gv[1]);
+        hix2_unpack_h2_word(gp.y, gv[2], gv[3]);
+        hix2_unpack_h2_word(up.x, uv[0], uv[1]);
+        hix2_unpack_h2_word(up.y, uv[2], uv[3]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float g = gv[i];
+            float u = uv[i];
+            if (lim > 0.0f) {
+                g = fminf(g, lim);
+                u = fminf(fmaxf(u, -lim), lim);
+            }
+            f[i] = hix2_round_f16_f(silu_f32(g) * u) * hix2_rademacher_sign(seed, col_off + col0 + static_cast<uint32_t>(i));
+        }
+    };
+    float local_am = 0.0f;
+    for (uint32_t t = wave; t < tiles; t += kWaves) {
+        float f[4];
+        load4(t * 128u + lane * 4u, f);
+        if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+    }
+    const float tok_am = reduce_max_256(local_am, wave, lane, s_red);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) osc[0] = tok_am * (1.0f / 127.0f);
+    for (uint32_t t = wave; t < tiles; t += kWaves) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float f[4];
+        load4(col0, f);
+        if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        *reinterpret_cast<G_PTR(uint32_t)>(oi8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
+    }
+}
+
+__device__ __forceinline__ void phase_swiglu_splitk_fwht_quant_f32_row(
+    uint64_t part_f32_va,
+    uint64_t out_i8_va,
+    uint64_t out_sc_va,
+    uint32_t dim,
+    uint32_t row_m,
+    uint32_t m_tokens,
+    uint32_t sh_sk,
+    uint32_t col_off,
+    uint32_t rot_in,
+    uint32_t seed,
+    float lim,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    float* s_red) {
+    const uint32_t tiles = dim >> 7;
+    G_CPTR(float) part = reinterpret_cast<G_CPTR(float)>(part_f32_va);
+    G_PTR(int8_t) oi8 = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(row_m) * dim;
+    G_PTR(float) osc = reinterpret_cast<G_PTR(float)>(out_sc_va) + static_cast<uint64_t>(row_m);
+    const uint64_t sk_stride = static_cast<uint64_t>(m_tokens) * dim;
+    const uint64_t m_off = static_cast<uint64_t>(row_m) * dim;
+    auto load4 = [&](uint32_t col0, float (&f)[4]) __attribute__((always_inline)) {
+        float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+        float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+        for (uint32_t s = 0u; s < sh_sk; ++s) {
+            const float4 gv = *reinterpret_cast<G_CPTR(float4)>(part + static_cast<uint64_t>(s) * sk_stride + m_off + col0);
+            const float4 uv = *reinterpret_cast<G_CPTR(float4)>(part + static_cast<uint64_t>(sh_sk + s) * sk_stride + m_off + col0);
+            g0 += gv.x; g1 += gv.y; g2 += gv.z; g3 += gv.w;
+            u0 += uv.x; u1 += uv.y; u2 += uv.z; u3 += uv.w;
+        }
+        float ga[4] = { g0, g1, g2, g3 };
+        float ua[4] = { u0, u1, u2, u3 };
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float g = ga[i];
+            float u = ua[i];
+            if (lim > 0.0f) {
+                g = fminf(g, lim);
+                u = fminf(fmaxf(u, -lim), lim);
+            }
+            f[i] = hix2_round_f16_f(silu_f32(g) * u) * hix2_rademacher_sign(seed, col_off + col0 + static_cast<uint32_t>(i));
+        }
+    };
+    float local_am = 0.0f;
+    for (uint32_t t = wave; t < tiles; t += kWaves) {
+        float f[4];
+        load4(t * 128u + lane * 4u, f);
+        if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+    }
+    const float tok_am = reduce_max_256(local_am, wave, lane, s_red);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) osc[0] = tok_am * (1.0f / 127.0f);
+    for (uint32_t t = wave; t < tiles; t += kWaves) {
+        const uint32_t col0 = t * 128u + lane * 4u;
+        float f[4];
+        load4(col0, f);
+        if (rot_in >= 128u) hix2_fwht128_wave32_regs(f, lane);
+        *reinterpret_cast<G_PTR(uint32_t)>(oi8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
+    }
+}
+
+template <bool IsTp>
+__device__ __forceinline__ void phase_wob_splitk_reduce_push(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t m_tokens,
+    uint32_t wob_sk,
+    uint32_t p2p_seq_ar1,
+    uint32_t p2p_ar1_active,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t tid) {
+    const uint32_t h = st->hidden_size;
+    const uint32_t tot_elems = m_tokens * h;
+    G_CPTR(float) part = reinterpret_cast<G_CPTR(float)>(st->routed_out_va);
+    const uint32_t gid = cta * kThreads + tid;
+    const uint32_t gstride = mega_ctas * kThreads;
+    const bool do_1hop_push = IsTp && (p2p_ar1_active == 1u) && (st->p2p_state_va != 0ull);
+    if ((tot_elems & 7u) == 0u && ((st->delta_va & 15ull) == 0ull)) {
+        const uint32_t tot_u4 = tot_elems >> 3;
+        G_PTR(uint4) delta4 = reinterpret_cast<G_PTR(uint4)>(st->delta_va);
+        for (uint32_t idx8 = gid; idx8 < tot_u4; idx8 += gstride) {
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+            for (uint32_t s = 0u; s < wob_sk; ++s) {
+                G_CPTR(float4) sp4 = reinterpret_cast<G_CPTR(float4)>(part + static_cast<uint64_t>(s) * tot_elems);
+                const float4 f0 = sp4[idx8 * 2u + 0u];
+                const float4 f1 = sp4[idx8 * 2u + 1u];
+                a0 += f0.x; a1 += f0.y; a2 += f0.z; a3 += f0.w;
+                a4 += f1.x; a5 += f1.y; a6 += f1.z; a7 += f1.w;
+            }
+            const uint4 pk = make_uint4(
+                hix2_pack_h2_bits(a0, a1), hix2_pack_h2_bits(a2, a3),
+                hix2_pack_h2_bits(a4, a5), hix2_pack_h2_bits(a6, a7));
+            delta4[idx8] = pk;
+            if constexpr (IsTp) {
+                if (do_1hop_push) {
+                    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+                    const uint32_t rank = ps->rank;
+                    const uint32_t world = ps->world;
+                    const uint64_t max_u4 = ps->max_bytes >> 4;
+                    const uint64_t dst_off4 = (static_cast<uint64_t>(p2p_seq_ar1 & 1u) * world + rank) * max_u4;
+                    const bool p2 = (world & (world - 1u)) == 0u;
+                    for (uint32_t k = 1u; k < world; ++k) {
+                        const uint32_t j = p2 ? (rank ^ k) : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                        G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                        store_nt_u4(&peer4[idx8], pk);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    G_PTR(uint16_t) delta = reinterpret_cast<G_PTR(uint16_t)>(st->delta_va);
+    for (uint32_t idx = gid; idx < tot_elems; idx += gstride) {
+        float acc = 0.0f;
+        for (uint32_t s = 0u; s < wob_sk; ++s) {
+            acc += part[static_cast<uint64_t>(s) * tot_elems + idx];
+        }
+        const uint16_t hv = hix2_f2h_bits(acc);
+        delta[idx] = hv;
+        if constexpr (IsTp) {
+            if (do_1hop_push) {
+                G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+                const uint32_t rank = ps->rank;
+                const uint32_t world = ps->world;
+                const uint64_t max_u16 = ps->max_bytes >> 1;
+                const uint64_t dst_off = (static_cast<uint64_t>(p2p_seq_ar1 & 1u) * world + rank) * max_u16;
+                for (uint32_t j = 0u; j < world; ++j) {
+                    if (j == rank) continue;
+                    store_nt_u16_scalar(reinterpret_cast<G_PTR(uint16_t)>(ps->peer_stage_va[j]) + dst_off + idx, hv);
+                }
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void phase_rope_partial_row(
     uint64_t x_va,
     uint32_t m_tokens,
@@ -952,6 +1154,31 @@ __device__ __forceinline__ uint32_t pick_waves_per_rt(uint32_t n_rt_jobs, uint32
         w <<= 1;
     }
     return w;
+}
+
+__device__ __forceinline__ uint32_t compute_wob_sk(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t n_rt_wob,
+    uint32_t mc_w) {
+    if (st->top_k < 4u || n_rt_wob == 0u || n_rt_wob >= mc_w) return 1u;
+    const uint32_t n_kt_wob = (st->o_groups_local * st->o_lora_rank) >> 4;
+    if (n_kt_wob < 16u) return 1u;
+    return 2u;
+}
+
+__device__ __forceinline__ uint32_t compute_sh_sk(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t n_rt_sh,
+    uint32_t base_jobs,
+    uint32_t mc_w) {
+    if (n_rt_sh == 0u) return 1u;
+    const uint32_t sh_inter = st->shared_inter_local;
+    const uint32_t cap_f32 = (st->top_k * st->hidden_size) >> 1; // routed_out_va float32 slots/token
+    // Keep sh_sk=1 when wpr>=2 already splits shared across waves (e.g., m=1).
+    if (base_jobs * 2u <= mc_w && sh_inter <= st->hidden_size) return 1u;
+    if (8u * sh_inter <= cap_f32 && st->hidden_size >= 1024u) return 4u;
+    if (4u * sh_inter <= cap_f32 && st->hidden_size >= 512u) return 2u;
+    return 1u;
 }
 
 // Compact DeepSeek-V4.1 HI2-2.8bpw Wave32-cooperative tile decoder.
@@ -1034,15 +1261,15 @@ __device__ __forceinline__ void v6_eval_tile_m(
     uint32_t xr_lo,
     uint32_t xr_hi,
     uint32_t lane,
-    uint32_t wpr,
-    uint32_t sp,
+    uint32_t k_step,
+    uint32_t k_off,
     bool use_slc,
     float (&acc_out)[TileM]) {
     #pragma unroll
     for (uint32_t tm = 0u; tm < TileM; ++tm) acc_out[tm] = 0.0f;
 
     const uint32_t n_kt = desc->k_cols >> 4;
-    if (sp >= n_kt) return;
+    if (k_off >= n_kt) return;
     const uint32_t ri = lane >> 1;
     const uint32_t half_u32 = (lane & 1u) * 2u;
     const uint32_t row = rt * 16u + ri;
@@ -1062,7 +1289,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
     G_CPTR(uint8_t) tile_cids = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
     G_CPTR(uint32_t) tile_offs = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
 
-    for (uint32_t kt = sp; kt < n_kt; kt += wpr) {
+    for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
         const uint32_t tid_tile = rt * n_kt + kt;
         const int cid = is_soa
             ? u_cid
@@ -1154,7 +1381,7 @@ __device__ __forceinline__ void build_moe_unique_groups(
 // Each wave cooperates on a 16x16 weight tile ONCE across all m=1..MaxM tokens (or grouped MoE pairs).
 template <bool IsTp, uint32_t MaxM>
 __device__ __forceinline__ void phase_v6_dispatch_site(
-    const MegaLoopState& lp,
+    MegaLoopState& lp,
     MegaSmem<MaxM>& smem) {
     constexpr uint32_t kTileM = (MaxM <= 4u) ? MaxM : 4u;
     uint32_t active_jobs_v = 0u;
@@ -1209,10 +1436,12 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             active_jobs_v = og * n_rt_q;
             n_kt_hint = ((st->n_heads_local * st->head_dim) / og) >> 4;
         } else if (site == kSiteWoB) {
-            active_jobs_v = (h + 15u) >> 4;
-            n_kt_hint = (og * o_rank) >> 4;
+            const uint32_t n_rt_wob = (h + 15u) >> 4;
+            const uint32_t wob_sk = hix2_uniform_u32<false>(lp.wob_sk);
+            active_jobs_v = n_rt_wob * ((wob_sk > 0u) ? wob_sk : 1u);
+            n_kt_hint = ((og * o_rank) >> 4) / ((wob_sk > 0u) ? wob_sk : 1u);
         } else if (site == kSiteMoeW13 || site == kSiteSharedW13) {
-            // Fused shared_w13 + grouped routed moe_w13 in ONE dispatch (saves 1 grid_sync, fills all CUs!).
+            // Flatten shared (with split_k=1..4) and routed w1/w3 into one concurrent job grid.
             build_moe_unique_groups<MaxM>(st, m_tokens, smem);
             const uint32_t n_uniq = smem.gemv.grp_n;
             const uint32_t n_rt_sh = ((lay->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u &&
@@ -1220,8 +1449,13 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 ? ((st->shared_inter_local + 15u) >> 4)
                 : 0u;
             const uint32_t n_rt_moe = (st->moe_inter_local + 15u) >> 4;
-            active_jobs_v = n_rt_sh + n_uniq * n_rt_moe;
-            sub_iters = 2u;
+            const uint32_t n_sh_base = 2u * n_rt_sh;
+            const uint32_t n_moe_base = 2u * n_uniq * n_rt_moe;
+            const uint32_t sh_sk = compute_sh_sk(st, n_rt_sh, n_sh_base + n_moe_base, mc_w);
+            if (static_cast<uint32_t>(threadIdx.x) == 0u) lp.sh_sk = sh_sk;
+            __syncthreads();
+            active_jobs_v = n_sh_base * sh_sk + n_moe_base;
+            sub_iters = 1u;
             m_inner_lim_u = (n_rt_sh > 0u && m_tokens > smem.gemv.grp_max_cnt) ? m_tokens : smem.gemv.grp_max_cnt;
         } else if (site == kSiteMoeW2) {
             build_moe_unique_groups<MaxM>(st, m_tokens, smem);
@@ -1279,8 +1513,10 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             uint32_t m_cnt = 0u;
             bool is_grouped = false;
             uint32_t xr_lo = 0u, xr_hi = 0u, op_lo = 0u, op_hi = 0u;
-            uint32_t out_tag = 0u; // site-specific selector (qkv/shared/moe)
+            uint32_t out_tag = 0u; // site-specific selector (qkv/shared/moe + is_w3)
             uint32_t grp_or_g = 0u;
+            uint32_t extra_sk = 1u;
+            uint32_t extra_sp = 0u;
             bool active = job_ok;
 
             if (active) {
@@ -1336,7 +1572,10 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     m_cnt = m_tok_d;
                 } else if (site_d == kSiteWoB) {
                     desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wo_b_desc_va);
-                    rt_local = job;
+                    const uint32_t wob_sk = hix2_uniform_u32<false>(lp.wob_sk);
+                    extra_sk = (wob_sk > 0u) ? wob_sk : 1u;
+                    rt_local = job / extra_sk;
+                    extra_sp = job - rt_local * extra_sk;
                     const uint32_t o_tot = og_d * st_d->o_lora_rank;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = o_tot >> 2;
@@ -1347,21 +1586,29 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                                lay_d->shared_w1_desc_va != 0ull && lay_d->shared_w3_desc_va != 0ull)
                         ? ((st_d->shared_inter_local + 15u) >> 4)
                         : 0u;
+                    const uint32_t sh_sk = (n_rt_sh > 0u) ? hix2_uniform_u32<false>(lp.sh_sk) : 1u;
+                    const uint32_t n_sh_jobs = 2u * n_rt_sh * sh_sk;
                     const uint32_t n_rt_moe = (st_d->moe_inter_local + 15u) >> 4;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = h_d >> 2;
                     x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
-                    if (job < n_rt_sh) {
-                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((sub == 0u) ? lay_d->shared_w1_desc_va : lay_d->shared_w3_desc_va);
-                        rt_local = job;
+                    if (job < n_sh_jobs) {
+                        const uint32_t is_w3 = job & 1u;
+                        const uint32_t j2 = job >> 1;
+                        extra_sk = sh_sk;
+                        rt_local = j2 / sh_sk;
+                        extra_sp = j2 - rt_local * sh_sk;
+                        desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((is_w3 == 0u) ? lay_d->shared_w1_desc_va : lay_d->shared_w3_desc_va);
                         m_cnt = m_tok_d;
-                        out_tag = 1u; // shared
+                        out_tag = 2u + is_w3; // 2=shared w1, 3=shared w3
                     } else {
-                        const uint32_t mj = job - n_rt_sh;
-                        const uint32_t gi = mj / n_rt_moe;
-                        rt_local = mj - gi * n_rt_moe;
+                        const uint32_t mj = job - n_sh_jobs;
+                        const uint32_t is_w3 = mj & 1u;
+                        const uint32_t mj2 = mj >> 1;
+                        const uint32_t gi = mj2 / n_rt_moe;
+                        rt_local = mj2 - gi * n_rt_moe;
                         const uint32_t eid = smem.gemv.grp_eid[gi];
-                        desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((sub == 0u) ? lay_d->moe_w1_descs_va : lay_d->moe_w3_descs_va)[eid];
+                        desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((is_w3 == 0u) ? lay_d->moe_w1_descs_va : lay_d->moe_w3_descs_va)[eid];
                         if (rt_local * 16u >= desc->r_total) {
                             active = false;
                         } else {
@@ -1371,7 +1618,7 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                             xr_hi = smem.gemv.grp_xr_hi[gi];
                             op_lo = smem.gemv.grp_op_lo[gi];
                             op_hi = smem.gemv.grp_op_hi[gi];
-                            out_tag = 0u; // routed
+                            out_tag = is_w3; // 0=routed w1, 1=routed w3
                         }
                     }
                 } else if (site_d == kSiteMoeW2) {
@@ -1427,7 +1674,7 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             if (eval_active) {
                 v6_eval_tile_m<kTileM>(
                     desc, rt_local, x_base_u32, x_stride_u32, m_base_eff, m_cnt_sub, is_grouped, xr_lo, xr_hi,
-                    lane_l, wpr, sp, use_slc, acc);
+                    lane_l, wpr * extra_sk, extra_sp * wpr + sp, use_slc, acc);
             } else {
                 #pragma unroll
                 for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
@@ -1499,35 +1746,50 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                         }
                     }
                 } else if (site_e == kSiteWoB) {
-                    const bool do_1hop_push = IsTp && (lp.p2p_ar1_active == 1u) && (st_e->p2p_state_va != 0ull);
-                    #pragma unroll
-                    for (uint32_t tm = 0u; tm < kTileM; ++tm) {
-                        if (tm < m_cnt_sub) {
-                            const uint32_t m_abs = m_base_eff + tm;
-                            const float v_me = acc[tm] * (x_sc_base[m_abs] * rs);
-                            const uint32_t h_me = static_cast<uint32_t>(hix2_f2h_bits(v_me));
-                            const uint32_t h_nb = static_cast<uint32_t>(__shfl_xor(static_cast<int>(h_me), 2, kWaveSize));
-                            const uint32_t p32 = ((ri_l & 1u) == 0u) ? (h_me | (h_nb << 16)) : 0u;
-                            const uint32_t w0 = p32;
-                            const uint32_t w1 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(p32), 4, kWaveSize));
-                            const uint32_t w2 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(p32), 8, kWaveSize));
-                            const uint32_t w3 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(w1), 8, kWaveSize));
-                            if ((lane_l == 0u || lane_l == 16u) && (row_e + 7u < h_e)) {
-                                const uint4 pk = make_uint4(w0, w1, w2, w3);
-                                const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
-                                reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[u4_idx] = pk;
-                                if constexpr (IsTp) {
-                                    if (do_1hop_push) {
-                                        G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st_e->p2p_state_va);
-                                        const uint32_t rank = ps->rank;
-                                        const uint32_t world = ps->world;
-                                        const uint64_t max_u4 = ps->max_bytes >> 4;
-                                        const uint64_t dst_off4 = (static_cast<uint64_t>(lp.p2p_seq_ar1 & 1u) * world + rank) * max_u4;
-                                        const bool p2 = (world & (world - 1u)) == 0u;
-                                        for (uint32_t k = 1u; k < world; ++k) {
-                                            const uint32_t j = p2 ? (rank ^ k) : ((rank + k < world) ? (rank + k) : (rank + k - world));
-                                            G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
-                                            store_nt_u4(&peer4[u4_idx], pk);
+                    if (extra_sk > 1u) {
+                        if ((lane_l & 1u) == 0u && row_e < h_e) {
+                            const uint32_t m_tok_e = hix2_uniform_u32<false>(lp.m_tokens);
+                            G_PTR(float) part = reinterpret_cast<G_PTR(float)>(st_e->routed_out_va) +
+                                                static_cast<uint64_t>(extra_sp) * m_tok_e * h_e;
+                            #pragma unroll
+                            for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                                if (tm < m_cnt_sub) {
+                                    const uint32_t m_abs = m_base_eff + tm;
+                                    part[static_cast<uint64_t>(m_abs) * h_e + row_e] = acc[tm] * (x_sc_base[m_abs] * rs);
+                                }
+                            }
+                        }
+                    } else {
+                        const bool do_1hop_push = IsTp && (lp.p2p_ar1_active == 1u) && (st_e->p2p_state_va != 0ull);
+                        #pragma unroll
+                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                            if (tm < m_cnt_sub) {
+                                const uint32_t m_abs = m_base_eff + tm;
+                                const float v_me = acc[tm] * (x_sc_base[m_abs] * rs);
+                                const uint32_t h_me = static_cast<uint32_t>(hix2_f2h_bits(v_me));
+                                const uint32_t h_nb = static_cast<uint32_t>(__shfl_xor(static_cast<int>(h_me), 2, kWaveSize));
+                                const uint32_t p32 = ((ri_l & 1u) == 0u) ? (h_me | (h_nb << 16)) : 0u;
+                                const uint32_t w0 = p32;
+                                const uint32_t w1 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(p32), 4, kWaveSize));
+                                const uint32_t w2 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(p32), 8, kWaveSize));
+                                const uint32_t w3 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(w1), 8, kWaveSize));
+                                if ((lane_l == 0u || lane_l == 16u) && (row_e + 7u < h_e)) {
+                                    const uint4 pk = make_uint4(w0, w1, w2, w3);
+                                    const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
+                                    reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[u4_idx] = pk;
+                                    if constexpr (IsTp) {
+                                        if (do_1hop_push) {
+                                            G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st_e->p2p_state_va);
+                                            const uint32_t rank = ps->rank;
+                                            const uint32_t world = ps->world;
+                                            const uint64_t max_u4 = ps->max_bytes >> 4;
+                                            const uint64_t dst_off4 = (static_cast<uint64_t>(lp.p2p_seq_ar1 & 1u) * world + rank) * max_u4;
+                                            const bool p2 = (world & (world - 1u)) == 0u;
+                                            for (uint32_t k = 1u; k < world; ++k) {
+                                                const uint32_t j = p2 ? (rank ^ k) : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                                                G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                                                store_nt_u4(&peer4[u4_idx], pk);
+                                            }
                                         }
                                     }
                                 }
@@ -1580,28 +1842,33 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                             }
                         }
                     } else if (site_e == kSiteMoeW13 || site_e == kSiteSharedW13) {
-                        const bool is_sh = (out_tag != 0u);
-                        G_PTR(uint16_t) ova = reinterpret_cast<G_PTR(uint16_t)>(is_sh ? st_e->up_buf_va : st_e->gate_buf_va);
-                        const uint32_t out_st = is_sh ? st_e->shared_inter_local : st_e->moe_inter_local;
-                        const float lim = st_e->swiglu_limit;
-                        #pragma unroll
-                        for (uint32_t tm = 0u; tm < kTileM; ++tm) {
-                            if (tm < m_cnt_sub) {
-                                const uint32_t m_abs = m_base_eff + tm;
-                                const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
-                                const uint32_t op = is_grouped ? unpack_grp_u8(op_lo, op_hi, m_abs) : m_abs;
-                                const uint64_t oidx = static_cast<uint64_t>(op) * out_st + row_e;
-                                const float v = acc[tm] * (x_sc_base[xr] * rs);
-                                if (sub == 0u) {
-                                    ova[oidx] = hix2_f2h_bits(v);
-                                } else {
-                                    float g = hix2_h_bits2f(ova[oidx]);
-                                    float u = v;
-                                    if (lim > 0.0f) {
-                                        g = fminf(g, lim);
-                                        u = fminf(fmaxf(u, -lim), lim);
-                                    }
-                                    ova[oidx] = hix2_f2h_bits(silu_f32(g) * u);
+                        const bool is_sh = (out_tag >= 2u);
+                        const uint32_t is_w3 = out_tag & 1u;
+                        if (is_sh && extra_sk > 1u) {
+                            const uint32_t sh_st = st_e->shared_inter_local;
+                            const uint32_t m_tok_e = hix2_uniform_u32<false>(lp.m_tokens);
+                            G_PTR(float) part = reinterpret_cast<G_PTR(float)>(st_e->routed_out_va) +
+                                                static_cast<uint64_t>(is_w3 * extra_sk + extra_sp) * m_tok_e * sh_st;
+                            #pragma unroll
+                            for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                                if (tm < m_cnt_sub) {
+                                    const uint32_t m_abs = m_base_eff + tm;
+                                    part[static_cast<uint64_t>(m_abs) * sh_st + row_e] = acc[tm] * (x_sc_base[m_abs] * rs);
+                                }
+                            }
+                        } else {
+                            G_PTR(uint16_t) ova = reinterpret_cast<G_PTR(uint16_t)>(
+                                is_sh
+                                    ? ((is_w3 == 0u) ? st_e->delta_va : st_e->shared_out_va)
+                                    : ((is_w3 == 0u) ? st_e->gate_buf_va : st_e->up_buf_va));
+                            const uint32_t out_st = is_sh ? st_e->shared_inter_local : st_e->moe_inter_local;
+                            #pragma unroll
+                            for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                                if (tm < m_cnt_sub) {
+                                    const uint32_t m_abs = m_base_eff + tm;
+                                    const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                                    const uint32_t op = is_grouped ? unpack_grp_u8(op_lo, op_hi, m_abs) : m_abs;
+                                    ova[static_cast<uint64_t>(op) * out_st + row_e] = hix2_f2h_bits(acc[tm] * (x_sc_base[xr] * rs));
                                 }
                             }
                         }
