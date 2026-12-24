@@ -3886,9 +3886,11 @@ fn benchTrellisMxMetalGate3(
     const mb_r6_2 = abi.Hix2Ds41TrellisMoeBucketArgs{ .x_i8_va = x_i8_d.va, .x_sc_va = x_sc_d.va, .descs_va = w2_dva, .lut_e2m1_va = lut2_va, .lut_e4m3_va = lut8_va, .active_eids_va = ae_d.va, .active_offs_va = ao_d.va, .sorted_pairs_va = sp_d.va, .out_va = routed_d.va, .max_active_u = 6 * TK, .out_stride = H, .expert_mod = NE, .x_src_div = 1, .x_is_pid = 1, .use_slc = 0 };
     const t_r6_bm = std.Io.Timestamp.now(io, .awake);
     for (0..iters) |_| {
-        mb_r6_13.descs_va = w1_dva; mb_r6_13.out_va = gate_d.va;
+        mb_r6_13.descs_va = w1_dva;
+        mb_r6_13.out_va = gate_d.va;
         try device.submitKernelEx(q, k_bm16, .{ (I + 63) / 64, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
-        mb_r6_13.descs_va = w3_dva; mb_r6_13.out_va = up_d.va;
+        mb_r6_13.descs_va = w3_dva;
+        mb_r6_13.out_va = up_d.va;
         try device.submitKernelEx(q, k_bm16, .{ (I + 63) / 64, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
         try device.submitKernelEx(q, k_bm16, .{ (H + 63) / 64, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_2), null, .{ .flush_doorbell = false });
     }
@@ -3898,9 +3900,11 @@ fn benchTrellisMxMetalGate3(
 
     const t_r6_gv = std.Io.Timestamp.now(io, .awake);
     for (0..iters) |_| {
-        mb_r6_13.descs_va = w1_dva; mb_r6_13.out_va = gate_d.va;
+        mb_r6_13.descs_va = w1_dva;
+        mb_r6_13.out_va = gate_d.va;
         try device.submitKernelEx(q, k_gemv_fast, .{ I / 16, 6 * TK, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
-        mb_r6_13.descs_va = w3_dva; mb_r6_13.out_va = up_d.va;
+        mb_r6_13.descs_va = w3_dva;
+        mb_r6_13.out_va = up_d.va;
         try device.submitKernelEx(q, k_gemv_fast, .{ I / 16, 6 * TK, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
         try device.submitKernelEx(q, k_gemv_fast, .{ H / 16, 6 * TK, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mb_r6_2), null, .{ .flush_doorbell = false });
     }
@@ -3911,9 +3915,11 @@ fn benchTrellisMxMetalGate3(
 
     const t_r6_lp = std.Io.Timestamp.now(io, .awake);
     for (0..iters) |_| {
-        mb_r6_13.descs_va = w1_dva; mb_r6_13.out_va = gate_d.va;
+        mb_r6_13.descs_va = w1_dva;
+        mb_r6_13.out_va = gate_d.va;
         try device.submitKernelEx(q, k_gemv_2rt_loop, .{ (I / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
-        mb_r6_13.descs_va = w3_dva; mb_r6_13.out_va = up_d.va;
+        mb_r6_13.descs_va = w3_dva;
+        mb_r6_13.out_va = up_d.va;
         try device.submitKernelEx(q, k_gemv_2rt_loop, .{ (I / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
         try device.submitKernelEx(q, k_gemv_2rt_loop, .{ (H / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_2), null, .{ .flush_doorbell = false });
     }
@@ -3923,9 +3929,11 @@ fn benchTrellisMxMetalGate3(
 
     const t_r6_m4 = std.Io.Timestamp.now(io, .awake);
     for (0..iters) |_| {
-        mb_r6_13.descs_va = w1_dva; mb_r6_13.out_va = gate_d.va;
+        mb_r6_13.descs_va = w1_dva;
+        mb_r6_13.out_va = gate_d.va;
         try device.submitKernelEx(q, k_gemv_2rt_m4, .{ (I / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
-        mb_r6_13.descs_va = w3_dva; mb_r6_13.out_va = up_d.va;
+        mb_r6_13.descs_va = w3_dva;
+        mb_r6_13.out_va = up_d.va;
         try device.submitKernelEx(q, k_gemv_2rt_m4, .{ (I / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_13), null, .{ .flush_doorbell = false });
         try device.submitKernelEx(q, k_gemv_2rt_m4, .{ (H / 16 + 1) / 2, 6 * TK, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mb_r6_2), null, .{ .flush_doorbell = false });
     }
@@ -3946,7 +3954,7 @@ fn benchTrellisMxMetalGate3(
             "  TRELLISMX_M1_FAST (ms):  in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n" ++
             "  TRELLISMX_M1_CLUT (ms):  in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n",
         .{
-            m1_gv.in_ms, m1_gv.p13_ms, m1_gv.int_ms, m1_gv.p2_ms, m1_gv.out_ms, m1_gv.tot_ms, m1_gv.tot_ms * 40.0,
+            m1_gv.in_ms,   m1_gv.p13_ms,   m1_gv.int_ms,   m1_gv.p2_ms,   m1_gv.out_ms,   m1_gv.tot_ms,   m1_gv.tot_ms * 40.0,
             m1_fast.in_ms, m1_fast.p13_ms, m1_fast.int_ms, m1_fast.p2_ms, m1_fast.out_ms, m1_fast.tot_ms, m1_fast.tot_ms * 40.0,
             m1_clut.in_ms, m1_clut.p13_ms, m1_clut.int_ms, m1_clut.p2_ms, m1_clut.out_ms, m1_clut.tot_ms, m1_clut.tot_ms * 40.0,
         },
@@ -3956,7 +3964,7 @@ fn benchTrellisMxMetalGate3(
             "  TRELLISMX_M1_M4 (ms):    in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n",
         .{
             m1_2rt.in_ms, m1_2rt.p13_ms, m1_2rt.int_ms, m1_2rt.p2_ms, m1_2rt.out_ms, m1_2rt.tot_ms, m1_2rt.tot_ms * 40.0,
-            m1_m4.in_ms, m1_m4.p13_ms, m1_m4.int_ms, m1_m4.p2_ms, m1_m4.out_ms, m1_m4.tot_ms, m1_m4.tot_ms * 40.0,
+            m1_m4.in_ms,  m1_m4.p13_ms,  m1_m4.int_ms,  m1_m4.p2_ms,  m1_m4.out_ms,  m1_m4.tot_ms,  m1_m4.tot_ms * 40.0,
         },
     );
     try out.print(
@@ -3969,8 +3977,8 @@ fn benchTrellisMxMetalGate3(
             "  TRELLISMX_M6_FAST (ms): in={d:.3} w13={d:.3} int={d:.3} w2={d:.3} out={d:.3} | 1L={d:.3}ms (40L={d:.2}ms)\n",
         .{
             m6_bk128.in_ms, m6_bk128.p13_ms, m6_bk128.int_ms, m6_bk128.p2_ms, m6_bk128.out_ms, m6_bk128.tot_ms, m6_bk128.tot_ms * 40.0,
-            m6_gv.in_ms, m6_gv.p13_ms, m6_gv.int_ms, m6_gv.p2_ms, m6_gv.out_ms, m6_gv.tot_ms, m6_gv.tot_ms * 40.0,
-            m6_fast.in_ms, m6_fast.p13_ms, m6_fast.int_ms, m6_fast.p2_ms, m6_fast.out_ms, m6_fast.tot_ms, m6_fast.tot_ms * 40.0,
+            m6_gv.in_ms,    m6_gv.p13_ms,    m6_gv.int_ms,    m6_gv.p2_ms,    m6_gv.out_ms,    m6_gv.tot_ms,    m6_gv.tot_ms * 40.0,
+            m6_fast.in_ms,  m6_fast.p13_ms,  m6_fast.int_ms,  m6_fast.p2_ms,  m6_fast.out_ms,  m6_fast.tot_ms,  m6_fast.tot_ms * 40.0,
         },
     );
     try out.print(
@@ -4034,30 +4042,80 @@ fn benchTrellisMxMetalGate3(
 
         const n_it_4k: u32 = @max(1, @min(iters / 4, 3));
         const a4k_bkt_1 = abi.Hix2Ds41TrellisMoeBucketArgs{
-            .x_i8_va = xi8_4k_d.va, .x_sc_va = xsc_4k_d.va, .descs_va = w1_dva, .lut_e2m1_va = lut2_va, .lut_e4m3_va = lut8_va,
-            .active_eids_va = ae_d.va, .active_offs_va = ao_d.va, .sorted_pairs_va = sp4k_d.va, .out_va = gate4k_d.va,
-            .max_active_u = NE, .out_stride = I, .expert_mod = NE, .x_src_div = TK, .x_is_pid = 0, .use_slc = 0,
+            .x_i8_va = xi8_4k_d.va,
+            .x_sc_va = xsc_4k_d.va,
+            .descs_va = w1_dva,
+            .lut_e2m1_va = lut2_va,
+            .lut_e4m3_va = lut8_va,
+            .active_eids_va = ae_d.va,
+            .active_offs_va = ao_d.va,
+            .sorted_pairs_va = sp4k_d.va,
+            .out_va = gate4k_d.va,
+            .max_active_u = NE,
+            .out_stride = I,
+            .expert_mod = NE,
+            .x_src_div = TK,
+            .x_is_pid = 0,
+            .use_slc = 0,
         };
         var a4k_bkt_3 = a4k_bkt_1;
         a4k_bkt_3.descs_va = w3_dva;
         a4k_bkt_3.out_va = up4k_d.va;
         const a4k_bkt_2 = abi.Hix2Ds41TrellisMoeBucketArgs{
-            .x_i8_va = xi8_4k_d.va, .x_sc_va = xsc_4k_d.va, .descs_va = w2_dva, .lut_e2m1_va = lut2_va, .lut_e4m3_va = lut8_va,
-            .active_eids_va = ae_d.va, .active_offs_va = ao_d.va, .sorted_pairs_va = sp4k_d.va, .out_va = rt4k_d.va,
-            .max_active_u = NE, .out_stride = H, .expert_mod = NE, .x_src_div = 1, .x_is_pid = 1, .use_slc = 0,
+            .x_i8_va = xi8_4k_d.va,
+            .x_sc_va = xsc_4k_d.va,
+            .descs_va = w2_dva,
+            .lut_e2m1_va = lut2_va,
+            .lut_e4m3_va = lut8_va,
+            .active_eids_va = ae_d.va,
+            .active_offs_va = ao_d.va,
+            .sorted_pairs_va = sp4k_d.va,
+            .out_va = rt4k_d.va,
+            .max_active_u = NE,
+            .out_stride = H,
+            .expert_mod = NE,
+            .x_src_div = 1,
+            .x_is_pid = 1,
+            .use_slc = 0,
         };
         const a4k_chk_1 = abi.Hix2Ds41TrellisMoeChunkedArgs{
-            .x_i8_va = xi8_4k_d.va, .x_sc_va = xsc_4k_d.va, .descs_va = w1_dva, .lut_e2m1_va = lut2_va, .lut_e4m3_va = lut8_va,
-            .active_eids_va = ae_d.va, .active_offs_va = ao_d.va, .sorted_pairs_va = sp4k_d.va, .chunks_va = chk4k_d.va, .out_va = gate4k_d.va,
-            .max_chunks = max_chunks_4k, .out_stride = I, .expert_mod = NE, .x_src_div = TK, .x_is_pid = 0, .use_slc = 0,
+            .x_i8_va = xi8_4k_d.va,
+            .x_sc_va = xsc_4k_d.va,
+            .descs_va = w1_dva,
+            .lut_e2m1_va = lut2_va,
+            .lut_e4m3_va = lut8_va,
+            .active_eids_va = ae_d.va,
+            .active_offs_va = ao_d.va,
+            .sorted_pairs_va = sp4k_d.va,
+            .chunks_va = chk4k_d.va,
+            .out_va = gate4k_d.va,
+            .max_chunks = max_chunks_4k,
+            .out_stride = I,
+            .expert_mod = NE,
+            .x_src_div = TK,
+            .x_is_pid = 0,
+            .use_slc = 0,
         };
         var a4k_chk_3 = a4k_chk_1;
         a4k_chk_3.descs_va = w3_dva;
         a4k_chk_3.out_va = up4k_d.va;
         const a4k_chk_2 = abi.Hix2Ds41TrellisMoeChunkedArgs{
-            .x_i8_va = xi8_4k_d.va, .x_sc_va = xsc_4k_d.va, .descs_va = w2_dva, .lut_e2m1_va = lut2_va, .lut_e4m3_va = lut8_va,
-            .active_eids_va = ae_d.va, .active_offs_va = ao_d.va, .sorted_pairs_va = sp4k_d.va, .chunks_va = chk4k_d.va, .out_va = rt4k_d.va,
-            .max_chunks = max_chunks_4k, .out_stride = H, .expert_mod = NE, .x_src_div = 1, .x_is_pid = 1, .use_slc = 0,
+            .x_i8_va = xi8_4k_d.va,
+            .x_sc_va = xsc_4k_d.va,
+            .descs_va = w2_dva,
+            .lut_e2m1_va = lut2_va,
+            .lut_e4m3_va = lut8_va,
+            .active_eids_va = ae_d.va,
+            .active_offs_va = ao_d.va,
+            .sorted_pairs_va = sp4k_d.va,
+            .chunks_va = chk4k_d.va,
+            .out_va = rt4k_d.va,
+            .max_chunks = max_chunks_4k,
+            .out_stride = H,
+            .expert_mod = NE,
+            .x_src_div = 1,
+            .x_is_pid = 1,
+            .use_slc = 0,
         };
 
         try device.submitKernelEx(q, k_bk128, .{ (I + 63) / 64, NE, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a4k_bkt_1), null, .{ .flush_doorbell = false });
@@ -6888,6 +6946,58 @@ pub fn runBenchDeepSeek41Kernels(
     const mx8_pf_ms = @as(f64, @floatFromInt(t_mx8_pf.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
     const mx8_pf_tf = (2.0 * @as(f64, M_PF) * @as(f64, K) * @as(f64, K)) / (mx8_pf_ms * 1.0e-3 * 1.0e12);
 
+    // Engram-shaped MXFP8 W8A8 sdot4 64x128 microbench (M=2048, N=5120, K=1280)
+    var mx8_sd_ms: f64 = 0.0;
+    var mx8_sd_tf: f64 = 0.0;
+    if (!is_metal) {
+        if (device.getKernel(mxfp_mod, "hix2_mxfp8_w8a8_sdot4_gemm_64x128") catch null) |sd_k| {
+            const sd_m: u32 = 2048;
+            const sd_n: u32 = 5120;
+            const sd_k_dim: u32 = 1280;
+            const sd_a = try device.allocMem(0, @as(usize, sd_m) * sd_k_dim, mem_kind);
+            defer device.freeMem(sd_a);
+            const sd_asc = try device.allocMem(0, @as(usize, sd_m) * (sd_k_dim / 32), mem_kind);
+            defer device.freeMem(sd_asc);
+            const sd_b = try device.allocMem(0, @as(usize, sd_n) * sd_k_dim, mem_kind);
+            defer device.freeMem(sd_b);
+            const sd_bsc = try device.allocMem(0, @as(usize, sd_n) * (sd_k_dim / 32), mem_kind);
+            defer device.freeMem(sd_bsc);
+            const sd_c = try device.allocMem(0, @as(usize, sd_m) * sd_n * 2, mem_kind);
+            defer device.freeMem(sd_c);
+            const sd_args = abi.Hix2Mxfp8GemmArgs{
+                .a_va = sd_a.va,
+                .a_scale_va = sd_asc.va,
+                .b_q_va = sd_b.va,
+                .b_scale_va = sd_bsc.va,
+                .c_va = sd_c.va,
+                .m_tokens = sd_m,
+                .n_rows = sd_n,
+                .k_cols = sd_k_dim,
+                .ldc = sd_n,
+                .group_size = 32,
+                .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+                .a_scale_k_groups = sd_k_dim / 32,
+                .out_f32 = 0,
+                .use_slc = 1,
+                .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+            };
+            const sd_grid: [3]u32 = .{ (sd_n + 127) / 128, (sd_m + 63) / 64, 1 };
+            try device.submitKernelEx(q, sd_k, sd_grid, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sd_args), null, .{ .flush_doorbell = false });
+            try device.submitBarrier(q, &.{}, sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+            const t_mx8_sd = std.Io.Timestamp.now(io, .awake);
+            for (0..iters) |_| {
+                for (0..batch) |_| {
+                    try device.submitKernelEx(q, sd_k, sd_grid, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sd_args), null, .{ .flush_doorbell = false });
+                }
+                try device.submitBarrier(q, &.{}, sig);
+                try device.waitSignal(q, sig, 5_000_000_000);
+            }
+            mx8_sd_ms = @as(f64, @floatFromInt(t_mx8_sd.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / (1.0e6 * @as(f64, @floatFromInt(iters * batch)));
+            mx8_sd_tf = (2.0 * @as(f64, sd_m) * @as(f64, sd_n) * @as(f64, sd_k_dim)) / (mx8_sd_ms * 1.0e-3 * 1.0e12);
+        }
+    }
+
     const mx4_args = abi.Hix2Mxfp4GemmArgs{
         .a_va = mxfp_a.va,
         .a_scale_va = 0,
@@ -7294,7 +7404,7 @@ pub fn runBenchDeepSeek41Kernels(
         );
         try out.print(
             "  mtp_mxfp8_m5 (5k):     gemv={d:.3} ms vs gemm={d:.3} ms | m1_gemv={d:.3} ms | markov_5x={d:.3} ms\n" ++
-                "  mxfp_pf_m{d} (5k):    mxfp8={d:.3} ms ({d:.2} TF) | mxfp4={d:.3} ms ({d:.2} TF) | m1_fp4={d:.3} ms\n" ++
+                "  mxfp_pf_m{d} (5k):    mxfp8={d:.3} ms ({d:.2} TF) | mxfp4={d:.3} ms ({d:.2} TF) | m1_fp4={d:.3} ms | engram_sdot4_2k={d:.3} ms ({d:.2} TF)\n" ++
                 "  indexer_32k_m1:        1w={d:.3} ms vs b8_sharedQ={d:.3} ms | pf_m64={d:.2} ms | bm32={d:.2} ms\n" ++
                 "  sparse_mla_mqa8:       m1(64h)={d:.3} ms | m256(64h)={d:.3}->{d:.3} ms | m256(8h)={d:.3}->{d:.3} ms\n" ++
                 "  mhc_gates_m1 (24x20K): 1tg={d:.4} ms vs split64={d:.4} ms | r25={d:.4} ms\n" ++
@@ -7311,6 +7421,8 @@ pub fn runBenchDeepSeek41Kernels(
                 mx4_pf_ms,
                 mx4_pf_tf,
                 mx4_gv1_ms,
+                mx8_sd_ms,
+                mx8_sd_tf,
                 ix1_ms,
                 ix8_ms,
                 ix64_ms,
