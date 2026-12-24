@@ -186,7 +186,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 / Mistral-5; required `> 0` for KV disk spill) |
 | `--moe-offload-pct <0..100>` | — | `auto` | `0..100` | Percentage of routed MoE experts to offload from VRAM (preserves AQL graphs) |
 | `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 / Mistral-5; unsupported on `lfm3_omni`) |
-| `--speculator <mode>` | — | `auto` | `auto` \| `mtp` \| `dflash2` \| `dspark` \| `solospec` \| `none` | Speculative decoding mode (`auto` enables the loaded checkpoint's native draft head/speculator; `solospec` auto-selects when `--solospec-adapter` is set) |
+| `--speculator <mode>` | — | `auto` | `auto` \| `mtp` \| `dflash2` \| `dspark` \| `solospec` \| `none` | Speculative decoding mode (`auto` selects native draft weights where serve supports them: `mistral5`/`deepseek41` MTP/DSpark, `qwen4_moe` MTP or SoloSpec when `--solospec-adapter` is set, `muse_glimmer` DFlash-2 when `--dflash2-model` is set; Linux KFD `inkling2_loop` strict zero-eager serve forces `none`) |
 | `--mtp-steps <mode>` | — | `auto` | `auto` \| `1` \| `2` \| `3` | MTP draft depth (`mistral5` and `deepseek41`; `auto` adapts to concurrency) |
 | `--mtp-model <dir\|file>` | — | `null` | path | Companion/override MTP safetensors weights |
 | `--dflash2-model <dir\|file>` | — | `null` | path | Companion DFlash-2 draft model weights |
