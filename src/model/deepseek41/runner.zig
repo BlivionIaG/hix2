@@ -758,6 +758,7 @@ pub const Ds41Kernels = struct {
     clamped_swiglu: hal.KernelDesc,
     moe_accum: hal.KernelDesc,
     moe_accum_vec8: ?hal.KernelDesc = null,
+    moe_accum_vec8_p2p_stage: ?hal.KernelDesc = null,
     dense_bf16_gemv: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
     argmax_f32: hal.KernelDesc,
@@ -917,6 +918,7 @@ pub const Ds41Kernels = struct {
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
             .moe_accum = try device.getKernel(moe_mod, "hix2_ds41_moe_accum"),
             .moe_accum_vec8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_moe_accum_vec8") catch null else null,
+            .moe_accum_vec8_p2p_stage = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_moe_accum_vec8_p2p_stage") catch null else null,
             .dense_bf16_gemv = try device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemv"),
             .dense_bf16_gemm = device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemm") catch null,
             .argmax_f32 = try device.getKernel(moe_mod, "hix2_ds41_argmax_f32"),
@@ -7286,6 +7288,7 @@ pub const Runner = struct {
                     .trellismx => |eb| eb.is_ep,
                 };
                 const accum_use_wave_wts = (!self.is_metal and !need_wave_host and lay0_is_ep);
+                var prestaged_ar2 = false;
                 switch (lay0.experts) {
                     .trellismx => {
                         for (self.ranks) |*rk| {
@@ -7304,20 +7307,52 @@ pub const Runner = struct {
                         }
                     },
                     else => {
-                        for (self.ranks) |*rk| {
-                            const use_accum_vec8 = (!self.is_metal and (h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
-                            const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
-                            const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;
-                            try self.sub(rk, accum_k, .{ m_tokens, accum_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
-                                .routed_va = rk.routed_out_va,
-                                .shared_va = rk.shared_out_va,
-                                .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
-                                .out_va = rk.delta_va,
-                                .m_tokens = m_tokens,
-                                .hidden = h,
-                                .top_k = tk,
-                                .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
-                            });
+                        var can_prestage_l1 = (!self.is_metal and self.ranks.len > 1 and m_tokens >= 64 and
+                            (h & 7) == 0 and tk <= 16 and self.tp_group != null and
+                            self.tp_group.?.canPrestageHierMhcL1(@as(usize, m_tokens) * h));
+                        if (can_prestage_l1) {
+                            for (self.ranks) |*rk| {
+                                if (rk.k.moe_accum_vec8_p2p_stage == null or ((rk.routed_out_va | rk.shared_out_va) & 15) != 0) {
+                                    can_prestage_l1 = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (can_prestage_l1) {
+                            const tp = &self.tp_group.?;
+                            const topo_pad = tp.hierTopoPadForPrestage();
+                            for (self.ranks, 0..) |*rk, ri| {
+                                try self.sub(rk, rk.k.moe_accum_vec8_p2p_stage.?, .{ m_tokens, (h + 2047) / 2048, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumP2pArgs{
+                                    .routed_va = rk.routed_out_va,
+                                    .shared_va = rk.shared_out_va,
+                                    .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
+                                    .p2p_state_va = tp.state_vas[ri],
+                                    .m_tokens = m_tokens,
+                                    .hidden = h,
+                                    .top_k = tk,
+                                    .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
+                                    .topo_pad = topo_pad,
+                                    .pad0 = 0,
+                                    .pad1 = 0,
+                                });
+                            }
+                            prestaged_ar2 = true;
+                        } else {
+                            for (self.ranks) |*rk| {
+                                const use_accum_vec8 = (!self.is_metal and (h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
+                                const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
+                                const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;
+                                try self.sub(rk, accum_k, .{ m_tokens, accum_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeAccumArgs{
+                                    .routed_va = rk.routed_out_va,
+                                    .shared_va = rk.shared_out_va,
+                                    .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
+                                    .out_va = rk.delta_va,
+                                    .m_tokens = m_tokens,
+                                    .hidden = h,
+                                    .top_k = tk,
+                                    .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
+                                });
+                            }
                         }
                     },
                 }
@@ -7325,9 +7360,23 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
                 var ffn_ar_mhc_fused = false;
                 if (self.ranks.len > 1) {
-                    ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
-                    if (!ffn_ar_mhc_fused) {
-                        try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                    if (prestaged_ar2) {
+                        var res_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        for (0..self.ranks.len) |ri| res_vas[ri] = self.ranks[ri].res_va;
+                        try self.tp_group.?.allReduceMhcCombinePrestagedL1F16Async(
+                            res_vas[0..self.ranks.len],
+                            cur_prev_gates_vas[0..self.ranks.len],
+                            m_tokens,
+                            h,
+                            res_f32 != 0,
+                            self.tp_queues[0..self.ranks.len],
+                        );
+                        ffn_ar_mhc_fused = true;
+                    } else {
+                        ffn_ar_mhc_fused = try self.tryAllReduceMhcCombineF16(cur_prev_gates_vas[0..self.ranks.len], m_tokens, h, res_f32);
+                        if (!ffn_ar_mhc_fused) {
+                            try self.allReduceF16(getDeltaVa, @as(usize, m_tokens) * h);
+                        }
                     }
                 }
                 if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
