@@ -2703,52 +2703,83 @@ __device__ __forceinline__ void kir_mxfp8_w8a8_sdot4_gemm_64x128_impl(Hix2Mxfp8G
                 load_raw_tile(g32 + 1u, bw_pref, sraw_b_pref, aw_pref, sraw_a_pref);
             }
 
-            int32_t tmp[4][8];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) tmp[r][c] = 0;
-
+            // Split into two disjoint tmp[4][4] halves (-16 VGPRs + -4 VGPRs dropping br1 +
+            // -4 VGPRs dropping simultaneous bsc0/bsc1) to stay comfortably <= 112 VGPRs (8w/SIMD).
             {
                 KirSetPrioScope<1> prio_sdot;
-                #pragma unroll 2
-                for (uint32_t kk = 0u; kk < 8u; ++kk) {
-                    const uint4 ar = *reinterpret_cast<const uint4*>(&s_a[cur][kk][swz_idx(kk, m_lds)]);
-                    const uint4 br0 = *reinterpret_cast<const uint4*>(&s_b[cur][kk][swz_idx(kk, n_lds0)]);
-                    const uint4 br1 = *reinterpret_cast<const uint4*>(&s_b[cur][kk][swz_idx(kk, n_lds1)]);
-                    kir_sched_group<kir_sched_mask::kDsRead, 3, 1>();
-                    const int32_t av[4] = {
-                        static_cast<int32_t>(ar.x), static_cast<int32_t>(ar.y),
-                        static_cast<int32_t>(ar.z), static_cast<int32_t>(ar.w),
-                    };
+                {
+                    int32_t tmp0[4][4];
                     #pragma unroll
-                    for (int r = 0; r < 4; ++r) {
-                        tmp[r][0] = sdot4_i8(static_cast<int32_t>(br0.x), av[r], tmp[r][0]);
-                        tmp[r][1] = sdot4_i8(static_cast<int32_t>(br0.y), av[r], tmp[r][1]);
-                        tmp[r][2] = sdot4_i8(static_cast<int32_t>(br0.z), av[r], tmp[r][2]);
-                        tmp[r][3] = sdot4_i8(static_cast<int32_t>(br0.w), av[r], tmp[r][3]);
-                    }
-                    #pragma unroll
-                    for (int r = 0; r < 4; ++r) {
-                        tmp[r][4] = sdot4_i8(static_cast<int32_t>(br1.x), av[r], tmp[r][4]);
-                        tmp[r][5] = sdot4_i8(static_cast<int32_t>(br1.y), av[r], tmp[r][5]);
-                        tmp[r][6] = sdot4_i8(static_cast<int32_t>(br1.z), av[r], tmp[r][6]);
-                        tmp[r][7] = sdot4_i8(static_cast<int32_t>(br1.w), av[r], tmp[r][7]);
-                    }
-                    kir_sched_group<kir_sched_mask::kValu, 32, 1>();
-                }
-            }
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) tmp0[r][c] = 0;
 
-            const float4 asc4 = *reinterpret_cast<const float4*>(&s_asc[cur][m_lds]);
-            const float as[4] = { asc4.x, asc4.y, asc4.z, asc4.w };
-            const float4 bsc0 = *reinterpret_cast<const float4*>(&s_bsc[cur][n_lds0]);
-            const float4 bsc1 = *reinterpret_cast<const float4*>(&s_bsc[cur][n_lds1]);
-            const float bs[8] = { bsc0.x, bsc0.y, bsc0.z, bsc0.w, bsc1.x, bsc1.y, bsc1.z, bsc1.w };
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    acc[r][c] = fmaf(static_cast<float>(tmp[r][c]), as[r] * bs[c], acc[r][c]);
+                    #pragma unroll 2
+                    for (uint32_t kk = 0u; kk < 8u; ++kk) {
+                        const uint4 ar = *reinterpret_cast<const uint4*>(&s_a[cur][kk][swz_idx(kk, m_lds)]);
+                        const uint4 br0 = *reinterpret_cast<const uint4*>(&s_b[cur][kk][swz_idx(kk, n_lds0)]);
+                        kir_sched_group<kir_sched_mask::kDsRead, 2, 1>();
+                        const int32_t av[4] = {
+                            static_cast<int32_t>(ar.x), static_cast<int32_t>(ar.y),
+                            static_cast<int32_t>(ar.z), static_cast<int32_t>(ar.w),
+                        };
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            tmp0[r][0] = sdot4_i8(static_cast<int32_t>(br0.x), av[r], tmp0[r][0]);
+                            tmp0[r][1] = sdot4_i8(static_cast<int32_t>(br0.y), av[r], tmp0[r][1]);
+                            tmp0[r][2] = sdot4_i8(static_cast<int32_t>(br0.z), av[r], tmp0[r][2]);
+                            tmp0[r][3] = sdot4_i8(static_cast<int32_t>(br0.w), av[r], tmp0[r][3]);
+                        }
+                        kir_sched_group<kir_sched_mask::kValu, 16, 1>();
+                    }
+                    const float4 asc4 = *reinterpret_cast<const float4*>(&s_asc[cur][m_lds]);
+                    const float as[4] = { asc4.x, asc4.y, asc4.z, asc4.w };
+                    const float4 bsc0 = *reinterpret_cast<const float4*>(&s_bsc[cur][n_lds0]);
+                    const float bs0[4] = { bsc0.x, bsc0.y, bsc0.z, bsc0.w };
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            acc[r][c] = fmaf(static_cast<float>(tmp0[r][c]), as[r] * bs0[c], acc[r][c]);
+                        }
+                    }
+                }
+                {
+                    int32_t tmp1[4][4];
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) tmp1[r][c] = 0;
+
+                    #pragma unroll 2
+                    for (uint32_t kk = 0u; kk < 8u; ++kk) {
+                        const uint4 ar = *reinterpret_cast<const uint4*>(&s_a[cur][kk][swz_idx(kk, m_lds)]);
+                        const uint4 br1 = *reinterpret_cast<const uint4*>(&s_b[cur][kk][swz_idx(kk, n_lds1)]);
+                        kir_sched_group<kir_sched_mask::kDsRead, 2, 1>();
+                        const int32_t av[4] = {
+                            static_cast<int32_t>(ar.x), static_cast<int32_t>(ar.y),
+                            static_cast<int32_t>(ar.z), static_cast<int32_t>(ar.w),
+                        };
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            tmp1[r][0] = sdot4_i8(static_cast<int32_t>(br1.x), av[r], tmp1[r][0]);
+                            tmp1[r][1] = sdot4_i8(static_cast<int32_t>(br1.y), av[r], tmp1[r][1]);
+                            tmp1[r][2] = sdot4_i8(static_cast<int32_t>(br1.z), av[r], tmp1[r][2]);
+                            tmp1[r][3] = sdot4_i8(static_cast<int32_t>(br1.w), av[r], tmp1[r][3]);
+                        }
+                        kir_sched_group<kir_sched_mask::kValu, 16, 1>();
+                    }
+                    const float4 asc4 = *reinterpret_cast<const float4*>(&s_asc[cur][m_lds]);
+                    const float as[4] = { asc4.x, asc4.y, asc4.z, asc4.w };
+                    const float4 bsc1 = *reinterpret_cast<const float4*>(&s_bsc[cur][n_lds1]);
+                    const float bs1[4] = { bsc1.x, bsc1.y, bsc1.z, bsc1.w };
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            acc[r][c + 4] = fmaf(static_cast<float>(tmp1[r][c]), as[r] * bs1[c], acc[r][c + 4]);
+                        }
+                    }
                 }
             }
 
