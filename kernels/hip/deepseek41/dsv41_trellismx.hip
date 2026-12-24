@@ -128,9 +128,16 @@ void hix2_ds41_trellismx_inter_boundary_i8(Hix2Ds41TrellisInterArgs args) {
         eid = reinterpret_cast<G_CPTR(int32_t)>(args.router_ids_va)[p];
         if (eid < 0 || static_cast<uint32_t>(eid) >= args.n_experts) {
             if (tid == 0u) reinterpret_cast<G_PTR(float)>(args.out_sc_va)[p] = 0.0f;
-            G_PTR(uint32_t) out_z = reinterpret_cast<G_PTR(uint32_t)>(
-                reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(p) * I);
-            for (uint32_t w = tid; w < (I >> 2); w += 256u) out_z[w] = 0u;
+            if ((I & 15u) == 0u && (args.out_i8_va & 15ull) == 0ull) {
+                G_PTR(uint4) out_z = reinterpret_cast<G_PTR(uint4)>(
+                    reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(p) * I);
+                const uint4 zero4 = {0u, 0u, 0u, 0u};
+                for (uint32_t w = tid; w < (I >> 4); w += 256u) out_z[w] = zero4;
+            } else {
+                G_PTR(uint32_t) out_z = reinterpret_cast<G_PTR(uint32_t)>(
+                    reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(p) * I);
+                for (uint32_t w = tid; w < (I >> 2); w += 256u) out_z[w] = 0u;
+            }
             return;
         }
     }
@@ -731,11 +738,11 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
     __shared__ uint32_t sPids[64];
     __shared__ uint32_t sXrow[64];
     __shared__ float sXsc[64];
-    __shared__ union {
+    alignas(16) __shared__ union {
         uint32_t i8[64][8];
         uint32_t h2[64][16];
     } sX;
-    __shared__ union {
+    alignas(16) __shared__ union {
         uint32_t i8[4][16][8];
         uint32_t h2[4][16][16];
     } sW;
@@ -806,19 +813,17 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
                 #pragma unroll
                 for (uint32_t sub = 0u; sub < 2u; ++sub) {
                     const uint32_t sw_off = sub * 4u;
-                    const int32_t w0 = static_cast<int32_t>(sW.i8[rt_l][nl][sw_off + 0u]);
-                    const int32_t w1 = static_cast<int32_t>(sW.i8[rt_l][nl][sw_off + 1u]);
-                    const int32_t w2 = static_cast<int32_t>(sW.i8[rt_l][nl][sw_off + 2u]);
-                    const int32_t w3 = static_cast<int32_t>(sW.i8[rt_l][nl][sw_off + 3u]);
+                    const uint4 wv = *reinterpret_cast<const uint4*>(&sW.i8[rt_l][nl][sw_off]);
                     #pragma unroll
                     for (uint32_t mi = 0u; mi < 16u; ++mi) {
                         const uint32_t m_g = m_half + mi;
                         if (m_g < m_cnt) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(&sX.i8[m_g][sw_off]);
                             int32_t a = acc[mi];
-                            a = sdot4_i8(w0, static_cast<int32_t>(sX.i8[m_g][sw_off + 0u]), a);
-                            a = sdot4_i8(w1, static_cast<int32_t>(sX.i8[m_g][sw_off + 1u]), a);
-                            a = sdot4_i8(w2, static_cast<int32_t>(sX.i8[m_g][sw_off + 2u]), a);
-                            a = sdot4_i8(w3, static_cast<int32_t>(sX.i8[m_g][sw_off + 3u]), a);
+                            a = sdot4_i8(static_cast<int32_t>(wv.x), static_cast<int32_t>(xv.x), a);
+                            a = sdot4_i8(static_cast<int32_t>(wv.y), static_cast<int32_t>(xv.y), a);
+                            a = sdot4_i8(static_cast<int32_t>(wv.z), static_cast<int32_t>(xv.z), a);
+                            a = sdot4_i8(static_cast<int32_t>(wv.w), static_cast<int32_t>(xv.w), a);
                             acc[mi] = a;
                         }
                     }
@@ -888,18 +893,22 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
                 #pragma unroll 1
                 for (uint32_t sub = 0u; sub < 2u; ++sub) {
                     const uint32_t wo = sub * 8u;
-                    uint32_t wh[8];
-                    #pragma unroll
-                    for (uint32_t k = 0u; k < 8u; ++k) wh[k] = sW.h2[rt_l][nl][wo + k];
+                    const uint4 wh0 = *reinterpret_cast<const uint4*>(&sW.h2[rt_l][nl][wo + 0u]);
+                    const uint4 wh1 = *reinterpret_cast<const uint4*>(&sW.h2[rt_l][nl][wo + 4u]);
                     #pragma unroll
                     for (uint32_t mi = 0u; mi < 16u; ++mi) {
                         const uint32_t m_g = m_half + mi;
                         if (m_g < m_cnt) {
-                            float td = 0.0f;
-                            #pragma unroll
-                            for (uint32_t k = 0u; k < 8u; ++k) {
-                                td = hix2_dot2_u32(wh[k], sX.h2[m_g][wo + k], td);
-                            }
+                            const uint4 xv0 = *reinterpret_cast<const uint4*>(&sX.h2[m_g][wo + 0u]);
+                            const uint4 xv1 = *reinterpret_cast<const uint4*>(&sX.h2[m_g][wo + 4u]);
+                            float td = hix2_dot2_u32(wh0.x, xv0.x, 0.0f);
+                            td = hix2_dot2_u32(wh0.y, xv0.y, td);
+                            td = hix2_dot2_u32(wh0.z, xv0.z, td);
+                            td = hix2_dot2_u32(wh0.w, xv0.w, td);
+                            td = hix2_dot2_u32(wh1.x, xv1.x, td);
+                            td = hix2_dot2_u32(wh1.y, xv1.y, td);
+                            td = hix2_dot2_u32(wh1.z, xv1.z, td);
+                            td = hix2_dot2_u32(wh1.w, xv1.w, td);
                             facc[mi] = fmaf(td, row_sc, facc[mi]);
                         }
                     }
