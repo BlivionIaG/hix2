@@ -2546,7 +2546,15 @@ pub const MtpRuntime = struct {
         const need_argmax = greedy and out_draft_logits == null;
         const can_graph = (self.mk.markov_bias_step != null and b + 1 <= 16 and b <= MAX_DRAFT_BLOCK);
         if (self.enforce_zero_eager_decode and !can_graph) return error.EagerDecodeForbidden;
-        const fused_mode = can_graph and need_argmax and !self.head_sharded;
+        const fused_head_sharded = blk: {
+            if (!can_graph or !need_argmax or !self.head_sharded or self.tp_group == null) break :blk false;
+            if (self.bk.argmax_pair_f32 == null) break :blk false;
+            for (self.peers) |*p| {
+                if (p.bk.argmax_pair_f32 == null) break :blk false;
+            }
+            break :blk true;
+        };
+        const fused_mode = (can_graph and need_argmax and !self.head_sharded) or fused_head_sharded;
         const n_ranks: usize = if (is_ep) self.peers.len + 1 else 1;
         const markov_ranks: usize = if (self.head_sharded) n_ranks else 1;
 
@@ -2561,6 +2569,11 @@ pub const MtpRuntime = struct {
         if (fused_mode) {
             const anc_arr = [_]u32{anchor_tok};
             try self.scratch.copyIn(self.device, .{ .va = self.next_tok_s.va, .offset = self.next_tok_s.offset, .size = 4 }, std.mem.sliceAsBytes(&anc_arr));
+            if (fused_head_sharded) {
+                for (self.peers) |*p| {
+                    try p.scratch.copyIn(self.device, .{ .va = p.next_tok_s.va, .offset = p.next_tok_s.offset, .size = 4 }, std.mem.sliceAsBytes(&anc_arr));
+                }
+            }
         }
 
         var out = MtpDraftOutput{
@@ -3200,32 +3213,87 @@ pub const MtpRuntime = struct {
             }
         }
 
-        // Mode 1: Fused graph (body + replicated LM head + b Markov/argmax steps + confidence on rank 0).
-        // Applies to both single-rank and EP non-head_sharded, eliminating b+1 extra replays and host round-trips.
+        // Mode 1: Fused graph (body + LM head + b Markov/argmax steps + confidence on rank 0).
+        // Applies to single-rank, EP non-head_sharded, AND head_sharded TP via in-graph P2P argmaxF32Async,
+        // eliminating b+1 extra replays and 6 host<->GPU sync round-trips per draft block.
         if (fused_mode) {
             if (!graph_hit) {
                 for (0..b) |bi| {
-                    const lrow_va = self.logits_s.va + @as(u64, bi) * v_sz * 4;
+                    const lrow_va = self.logits_s.va + @as(u64, bi) * v_loc * 4;
                     const emb_out_va = self.markov_embeds_va + @as(u64, bi) * self.mw.markov_rank * 2;
-                    try self.sub(self.mk.markov_bias_step.?, .{ (v_sz + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
+                    try self.sub(self.mk.markov_bias_step.?, .{ (v_loc + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
                         .markov_embed_va = self.mw.markov_embed_va,
                         .markov_head_va = self.mw.markov_head_va,
                         .logits_va = lrow_va,
                         .out_embed_va = emb_out_va,
                         .tok_ids_va = self.next_tok_s.va,
                         .tok_idx = @intCast(bi),
-                        .vocab = v_sz,
+                        .vocab = v_loc,
                         .rank = self.mw.markov_rank,
                         .w_is_bf16 = @intFromBool(self.mw.markov_is_bf16),
                         .out_embed_f16 = 1,
                         .pad0 = v_sz,
                     });
-                    try self.sub(self.bk.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
-                        .logits_va = lrow_va,
-                        .out_ids_va = self.next_tok_s.va + @as(u64, bi + 1) * 4,
-                        .m_tokens = 1,
-                        .vocab = v_sz,
-                    });
+                    if (fused_head_sharded) {
+                        const tok_out_off: u64 = @as(u64, bi + 1) * 4;
+                        try self.sub(self.bk.argmax_pair_f32.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
+                            .logits_va = lrow_va,
+                            .out_vals_va = self.argmax_val_s.va,
+                            .out_ids_va = self.next_tok_s.va + tok_out_off,
+                            .m_tokens = 1,
+                            .vocab = v_loc,
+                        });
+                        var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        var id_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                        var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                        val_vas[0] = self.argmax_val_s.va;
+                        id_vas[0] = self.next_tok_s.va + tok_out_off;
+                        vocab_offs[0] = 0;
+                        for (self.peers, 0..) |*p, idx| {
+                            const pv = peerView(p);
+                            const v_off: u64 = @as(u64, idx + 1) * v_loc;
+                            const plrow_va = p.logits_s.va + @as(u64, bi) * v_loc * 4;
+                            try pv.sub(self.device, pv.mk.markov_bias_step.?, .{ (v_loc + 15) / 16, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkMarkovStepArgs{
+                                .markov_embed_va = pv.mw.markov_embed_va,
+                                .markov_head_va = pv.mw.markov_head_va + v_off * pv.mw.markov_rank * 2,
+                                .logits_va = plrow_va,
+                                .out_embed_va = 0,
+                                .tok_ids_va = p.next_tok_s.va,
+                                .tok_idx = @intCast(bi),
+                                .vocab = v_loc,
+                                .rank = pv.mw.markov_rank,
+                                .w_is_bf16 = @intFromBool(pv.mw.markov_is_bf16),
+                                .out_embed_f16 = 1,
+                                .pad0 = v_sz,
+                            });
+                            try pv.sub(self.device, pv.bk.argmax_pair_f32.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
+                                .logits_va = plrow_va,
+                                .out_vals_va = p.argmax_val_s.va,
+                                .out_ids_va = p.next_tok_s.va + tok_out_off,
+                                .m_tokens = 1,
+                                .vocab = v_loc,
+                            });
+                            val_vas[idx + 1] = p.argmax_val_s.va;
+                            id_vas[idx + 1] = p.next_tok_s.va + tok_out_off;
+                            vocab_offs[idx + 1] = @intCast(v_off);
+                        }
+                        try self.tp_group.?.argmaxF32Async(
+                            val_vas[0..n_ranks],
+                            id_vas[0..n_ranks],
+                            id_vas[0..n_ranks],
+                            vocab_offs[0..n_ranks],
+                            1,
+                            self.tp_queues[0..n_ranks],
+                            null,
+                        );
+                    } else {
+                        try self.sub(self.bk.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
+                            .logits_va = lrow_va,
+                            .out_ids_va = self.next_tok_s.va + @as(u64, bi + 1) * 4,
+                            .m_tokens = 1,
+                            .vocab = v_sz,
+                        });
+                    }
                 }
                 try self.sub(self.mk.confidence, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkConfidenceArgs{
                     .hidden_va = self.hidden_pre_va,
@@ -4369,6 +4437,7 @@ test "deepseek41 TP=8 EP draftBlockEx captures and replays all 8 AQL graphs (gre
     tp_g.ar_coded_u4_f16 = @splat(fake_kd);
     tp_g.ar_coded_u4_bf16 = @splat(fake_kd);
     tp_g.ar_hier_f16 = @splat(null);
+    tp_g.argmax_f32 = @splat(fake_kd);
     tp_g.queues = queues;
     tp_g.sigs = sigs;
     for (0..8) |ri| {
@@ -4485,30 +4554,30 @@ test "deepseek41 TP=8 EP draftBlockEx captures and replays all 8 AQL graphs (gre
     defer rt.deinit();
 
     var prng: u64 = 12345;
-    // Greedy TP=8 EP head_sharded: call 1 captures 8 body + 24 markov + 1 conf = 33 graphs, call 2 replays all 33.
+    // Greedy TP=8 EP head_sharded: fuses body + sharded LM head + 3 Markov + P2P argmaxF32Async + conf into 8 graphs total (0 extra host round-trips).
     _ = try rt.draftBlockEx(&kvs[0], &peer_kvs, 7, 0x3000, &peer_embed_vas, false, 0x4000, &peer_head_vas, false, .{}, &prng, null);
     try std.testing.expectEqual(@as(usize, 0), mst.eager_submits);
-    try std.testing.expectEqual(@as(usize, 33), mst.begin_count);
-    try std.testing.expectEqual(@as(usize, 33), mst.end_count);
-    try std.testing.expectEqual(@as(usize, 33), mst.replay_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.begin_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.end_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.replay_count);
     for (0..8) |ri| {
-        const expected: usize = if (ri == 0) 5 else 4;
-        try std.testing.expectEqual(expected, mst.replays_by_dev[ri]);
+        try std.testing.expectEqual(@as(usize, 1), mst.replays_by_dev[ri]);
     }
     kvs[0].next_main_pos = 5;
     _ = try rt.draftBlockEx(&kvs[0], &peer_kvs, 9, 0x3000, &peer_embed_vas, false, 0x4000, &peer_head_vas, false, .{}, &prng, null);
     try std.testing.expectEqual(@as(usize, 0), mst.eager_submits);
-    try std.testing.expectEqual(@as(usize, 33), mst.begin_count);
-    try std.testing.expectEqual(@as(usize, 66), mst.replay_count);
+    try std.testing.expectEqual(@as(usize, 8), mst.begin_count);
+    try std.testing.expectEqual(@as(usize, 16), mst.replay_count);
 
-    // Sampled + out_draft_logits TP=8 EP head_sharded: re-captures 33 graphs and replays with zero eager submits.
+    // Sampled + out_draft_logits TP=8 EP head_sharded: re-captures 33 segmented graphs (8 body + 24 markov + 1 conf) and replays with zero eager submits.
     const draft_logits = try allocator.alloc(f32, 3 * 128);
     defer allocator.free(draft_logits);
     const sampled_params: api.SamplingParams = .{ .temperature = 0.8, .top_p = 0.9 };
     _ = try rt.draftBlockEx(&kvs[0], &peer_kvs, 11, 0x3000, &peer_embed_vas, false, 0x4000, &peer_head_vas, false, sampled_params, &prng, draft_logits);
     try std.testing.expectEqual(@as(usize, 0), mst.eager_submits);
-    try std.testing.expectEqual(@as(usize, 66), mst.begin_count);
-    try std.testing.expectEqual(@as(usize, 99), mst.replay_count);
+    try std.testing.expectEqual(@as(usize, 41), mst.begin_count);
+    try std.testing.expectEqual(@as(usize, 41), mst.end_count);
+    try std.testing.expectEqual(@as(usize, 49), mst.replay_count);
 
     // enforce_zero_eager_decode rejects fallback when markov_bias_step is missing.
     rt.mk.markov_bias_step = null;
