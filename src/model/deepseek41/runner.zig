@@ -4650,7 +4650,14 @@ pub const Runner = struct {
                         in_vas[ri] = self.ranks[ri].engram_kv_shard_va;
                         out_vas[ri] = self.ranks[ri].engram_kv_va;
                     }
-                    try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]);
+                    if (!self.is_metal and m_tokens >= 64) {
+                        self.tp_group.?.allGatherRowsI8WireF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]) catch |err| switch (err) {
+                            error.UnsupportedTopology => try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]),
+                            else => return err,
+                        };
+                    } else {
+                        try self.tp_group.?.allGatherRowsF16Async(in_vas[0..w], out_vas[0..w], m_tokens, el0.wkv.n_rows, self.tp_queues[0..w]);
+                    }
                 }
                 for (self.ranks) |*rk| {
                     const el = rk.w.layers[li].engram.?;
@@ -6149,7 +6156,60 @@ pub const Runner = struct {
                     const in_elems = m_tokens * o_grp_in;
                     const out_elems = m_tokens * o_rank;
                     const can_strided_in = (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_fwht_quant_i8_strided != null and (o_grp_in & 127) == 0 and rk.w.mc.hi2_rot_in <= 128);
-                    for (0..o_groups_loc) |g| {
+                    var all_strided_hi2 = can_strided_in and o_groups_loc > 1;
+                    if (all_strided_hi2) {
+                        for (0..o_groups_loc) |g| {
+                            if (lay.wo_a_groups[g] != .hi2v6) {
+                                all_strided_hi2 = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (all_strided_hi2) {
+                        // Batch all o_groups_loc FWHT-128+INT8 quantizations into a single launch (grid.y = o_groups_loc).
+                        try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, o_groups_loc, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
+                            .x_va = rk.o_va,
+                            .out_i8_va = rk.x_i8_va,
+                            .out_sc_va = rk.x_sc_va,
+                            .n_rows = m_tokens,
+                            .k_cols = o_grp_in,
+                            .src_stride = row_in_stride,
+                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .col_off = 0,
+                            .seed = rk.w.mc.hi2_col_seed,
+                        });
+                        if (lay.wo_a_descs_va != 0 and rk.k.v6_pf_dot4_64x128x64_soa_fast != null and
+                            canBatchWoASoaFast(lay.wo_a_groups[0..o_groups_loc], m_tokens, o_rank, o_grp_in, rk.live_cus))
+                        {
+                            // Single batched BM=64 GEMM across all o_groups_loc groups (blockIdx.z = group).
+                            try self.sub(rk, rk.k.v6_pf_dot4_64x128x64_soa_fast.?, .{ (o_rank + 127) / 128, (m_tokens + 63) / 64, o_groups_loc }, .{ 256, 1, 1 }, abi.Hix2V6GemmA8DualArgs{
+                                .base = abi.Hix2V5GemmA8Args{
+                                    .x_i8_va = rk.x_i8_va,
+                                    .x_sc_va = rk.x_sc_va,
+                                    .sorted_ids_va = 0,
+                                    .cta_info_va = 0,
+                                    .num_ctas_va = 0,
+                                    .descs_va = lay.wo_a_descs_va,
+                                    .out_va = rk.grouped_va,
+                                    .pairs = m_tokens,
+                                    .x_src_div = 1,
+                                    .out_stride = row_out_stride,
+                                    .expert_mod = 0,
+                                    .out_f32 = arch_spec.v5GemmOutF32Flags(false, util.env.isKirPrefetchEnabled()),
+                                    .split_k = 0,
+                                },
+                                .descs3_va = 0,
+                                .out3_va = 0,
+                            });
+                        } else {
+                            for (0..o_groups_loc) |g| {
+                                const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
+                                const g_x_i8 = rk.x_i8_va + @as(u64, g) * m_tokens * o_grp_in;
+                                const g_x_sc = rk.x_sc_va + @as(u64, g) * m_tokens * 4;
+                                try self.submitMatStrided(rk, lay.wo_a_groups[g], rk.q_idx_va, g_x_i8, g_x_sc, m_tokens, grp_out_va, row_out_stride);
+                            }
+                        }
+                    } else for (0..o_groups_loc) |g| {
                         const grp_in_va = rk.o_va + @as(u64, g) * o_grp_in * 2;
                         const grp_out_va = rk.grouped_va + @as(u64, g) * o_rank * 2;
                         const mat_g = lay.wo_a_groups[g];
@@ -9562,6 +9622,50 @@ pub fn canUseDirectDenseSoaFast(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, 
     if ((k_cols & 63) != 0 or r < 128 or (r & 127) != 0) return false;
     if (desc.uniform_cid < 0) return false;
     return (weights_mod.hi2DescCidMaskBit(desc) & k_direct_fast_mask) != 0;
+}
+
+pub fn canBatchWoASoaFast(
+    groups: []const weights_mod.Ds41Mat,
+    m_tokens: u32,
+    o_rank: u32,
+    o_grp_in: u32,
+    live_cus: u32,
+) bool {
+    if (groups.len <= 1 or m_tokens < 48) return false;
+    const ctas: u64 = @as(u64, (o_rank + 127) / 128) * @as(u64, (m_tokens + 63) / 64) * @as(u64, groups.len);
+    if (live_cus > 0 and ctas < @as(u64, live_cus)) return false;
+    if (live_cus == 0 and m_tokens < 128) return false;
+    for (groups) |g| {
+        switch (g) {
+            .hi2v6 => |hm| {
+                if (!canUseDirectDenseSoaFast(hm.desc, m_tokens, o_rank, o_grp_in)) return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+test "canBatchWoASoaFast gating" {
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.blk_k = 0;
+    d.uniform_cid = 6;
+    const hm: weights_mod.Hi2MatrixGpu = .{
+        .desc = d,
+        .desc_va = 0x1000,
+        .blob_bytes = 256,
+    };
+    const g2 = [_]weights_mod.Ds41Mat{ .{ .hi2v6 = hm }, .{ .hi2v6 = hm } };
+    try std.testing.expect(canBatchWoASoaFast(&g2, 2048, 512, 2048, 72));
+    try std.testing.expect(canBatchWoASoaFast(&g2, 64, 512, 2048, 8));
+    try std.testing.expect(!canBatchWoASoaFast(g2[0..1], 2048, 512, 2048, 72));
+    try std.testing.expect(!canBatchWoASoaFast(&g2, 32, 512, 2048, 72));
+    // Reject plain8 (cid=23).
+    var dp = d;
+    dp.uniform_cid = 23;
+    const g_mixed = [_]weights_mod.Ds41Mat{ .{ .hi2v6 = hm }, .{ .hi2v6 = .{ .desc = dp, .desc_va = 0x2000, .blob_bytes = 256 } } };
+    try std.testing.expect(!canBatchWoASoaFast(&g_mixed, 2048, 512, 2048, 72));
 }
 
 pub fn canUseDirectDenseSoaFastBm64(desc: abi.Hix2Hi2V6Desc, m_tokens: u32, r: u32, k_cols: u32, live_cus: u32) bool {

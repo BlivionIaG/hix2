@@ -1170,10 +1170,12 @@ void hix2_ds41_clamped_swiglu_fwht_i8(Hix2Ds41ClampedSwigluFwhtArgs a) {
 }
 
 // Strided FWHT-128 + per-row INT8 quantization (eliminates wo_a input strided_copy_2d).
-// Grid: (n_rows, 1, 1), Block: (256, 1, 1). Requires (k_cols & 127) == 0, rot_in <= 128.
+// Grid: (n_rows, n_groups, 1), Block: (256, 1, 1). Requires (k_cols & 127) == 0, rot_in <= 128.
+// Setting grid.y > 1 batches wo_a groups contiguously into out_i8_va/out_sc_va (zero ABI change).
 extern "C" __global__ __launch_bounds__(256)
 void hix2_ds41_fwht_quant_i8_strided(Hix2Ds41FwhtQuantStridedArgs a) {
     const uint32_t r = blockIdx.x;
+    const uint32_t g = blockIdx.y;
     if (r >= a.n_rows || (a.k_cols & 127u) != 0u || a.rot_in > 128u) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
@@ -1182,9 +1184,12 @@ void hix2_ds41_fwht_quant_i8_strided(Hix2Ds41FwhtQuantStridedArgs a) {
     const uint32_t in_st = (a.src_stride > 0u) ? a.src_stride : k_cols;
     const uint32_t tiles = k_cols >> 7;
 
-    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(r) * in_st;
-    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + static_cast<uint64_t>(r) * k_cols;
-    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) +
+        static_cast<uint64_t>(g) * k_cols + static_cast<uint64_t>(r) * in_st;
+    G_PTR(int8_t) out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) +
+        (static_cast<uint64_t>(g) * a.n_rows + static_cast<uint64_t>(r)) * k_cols;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va) +
+        static_cast<uint64_t>(g) * a.n_rows;
     __shared__ float s_red[8];
 
     auto eval_tile = [&](uint32_t col0, float (&f)[4]) __attribute__((always_inline)) {
