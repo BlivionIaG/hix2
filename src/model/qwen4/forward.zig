@@ -3126,7 +3126,7 @@ pub fn submitQsaAttnExResGridPatched(
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
 
-    const is_bidir: bool = if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active")) self.solospec_draft_active else false;
+    const is_bidir: bool = isSoloSpecBidirActive(self);
     const use_sparse_eff: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
         (if (is_bidir) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
 
@@ -5338,7 +5338,7 @@ pub fn submitLayerQsa(
                                 .idx_n_heads = i_h,
                                 .idx_head_dim = i_d,
                                 .compress_ratio = i_comp,
-                                .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                                .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                                 .idx_scale = idx_scale_qsa,
                             };
                             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
@@ -5367,7 +5367,7 @@ pub fn submitLayerQsa(
                             .idx_n_heads = i_h,
                             .idx_head_dim = i_d,
                             .compress_ratio = i_comp,
-                            .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                            .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                             .idx_scale = idx_scale_qsa,
                         };
                         try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
@@ -5411,10 +5411,10 @@ pub fn submitLayerQsa(
                         .idx_n_heads = i_h,
                         .idx_head_dim = i_d,
                         .compress_ratio = i_comp,
-                        .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                        .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                         .idx_scale = idx_scale_qsa,
                     };
-                    const n_vis_max: u32 = if (self.solospec_draft_active)
+                    const n_vis_max: u32 = if (isSoloSpecBidirActive(self))
                         seq_len_total_i / i_comp
                     else
                         @min(seq_len_total_i / i_comp, (tile_pos + tile_m) / i_comp);
@@ -5489,7 +5489,7 @@ pub fn submitLayerQsa(
             const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
 
             const use_sparse_eff_pf: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
-                (if (self.solospec_draft_active) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
+                (if (isSoloSpecBidirActive(self)) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
             if (len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
@@ -6487,6 +6487,17 @@ fn computeLayerMoeNextHcReady(
     }
     const next_precomp_inj = next_prequant and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
     return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16 };
+}
+
+fn isSoloSpecBidirActive(self: anytype) bool {
+    if (comptime !@hasField(@TypeOf(self.*), "solospec_draft_active")) return false;
+    if (!self.solospec_draft_active) return false;
+    if (comptime @hasField(@TypeOf(self.*), "solospec")) {
+        if (self.solospec) |*ss| {
+            return solospec_adapter.isQsaBidirDraftActive(true, ss.cfg.qsa_draft_attention);
+        }
+    }
+    return true;
 }
 
 fn effectiveMoeTopk(self: anytype) u32 {

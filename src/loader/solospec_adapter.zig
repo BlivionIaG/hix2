@@ -69,6 +69,11 @@ pub const QsaDraftAttentionMode = enum(u8) {
     }
 };
 
+/// Returns true when SoloSpec drafting should enable bidirectional intra-block QSA attention.
+pub fn isQsaBidirDraftActive(draft_active: bool, mode: QsaDraftAttentionMode) bool {
+    return draft_active and mode == .bidirectional_block;
+}
+
 pub fn defaultMoeSharedRowWeights(block_w: usize) [MAX_SOLOSPEC_BLOCK]f32 {
     var out: [MAX_SOLOSPEC_BLOCK]f32 = @splat(0.0);
     const lim = @min(block_w, @as(usize, MAX_SOLOSPEC_BLOCK));
@@ -1921,4 +1926,10 @@ test "SharkQuant solospec_config.json parsing, PLE top1 carry pad, and shared Mo
     try std.testing.expectEqual(@as(u32, 3), effectiveDraftMoeTopkWithAdapter(8, 3, 4));
     try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopkWithAdapter(8, 0, 12));
     try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopkWithAdapter(8, 0, null));
+
+    // QSA draft attention mode gating: causal adapters must NOT enable bidir flags.
+    try std.testing.expect(isQsaBidirDraftActive(true, .bidirectional_block));
+    try std.testing.expect(!isQsaBidirDraftActive(true, .causal));
+    try std.testing.expect(!isQsaBidirDraftActive(false, .bidirectional_block));
+    try std.testing.expectEqual(QsaDraftAttentionMode.causal, QsaDraftAttentionMode.fromStr("causal").?);
 }
