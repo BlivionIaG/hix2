@@ -364,14 +364,15 @@ pub fn planTpShardingEx(
     else
         32;
 
+    const sh_quant_align: u32 = if (mc.quant_format == .trellismx) 32 else quant_align;
     const sh_inter: u32 = if (mc.shared_expert_intermediate_size > 0)
         mc.shared_expert_intermediate_size
     else
         mc.intermediate_size;
     const stride_align: u32 = if (mc.hi2_blk_k > 0)
-        (quant_align / std.math.gcd(quant_align, mc.hi2_blk_k)) * mc.hi2_blk_k
+        (sh_quant_align / std.math.gcd(sh_quant_align, mc.hi2_blk_k)) * mc.hi2_blk_k
     else
-        quant_align;
+        sh_quant_align;
 
     var shared_active = true;
     var shared_sharded = false;
@@ -406,7 +407,7 @@ pub fn planTpShardingEx(
         var cand_sh: u32 = tp_world;
         while (cand_sh > 1) : (cand_sh /= 2) {
             if ((tp_world % cand_sh) == 0 and (sh_inter % cand_sh) == 0 and
-                ((sh_inter / cand_sh) % quant_align) == 0 and
+                ((sh_inter / cand_sh) % sh_quant_align) == 0 and
                 (mc.hi2_blk_k == 0 or ((sh_inter / cand_sh) % mc.hi2_blk_k) == 0))
             {
                 sh_groups = cand_sh;
@@ -4268,7 +4269,7 @@ test "deepseek41 extractSlicedMxfp expands 32x32 tiled MXFP8 scales and slices r
     try std.testing.expectEqualSlices(u8, &.{ 102, 102, 112, 112 }, sliced.sc_bytes);
 }
 
-test "deepseek41 TrellisMX TP=8 sharding keeps 64-element blk_k alignment and EP=8" {
+test "deepseek41 TrellisMX TP=8 sharding keeps 32-element shared alignment (288->320 pad) and EP=8" {
     var mc = model_config.ModelConfig{};
     mc.arch = .deepseek41;
     mc.quant_format = .trellismx;
@@ -4290,12 +4291,13 @@ test "deepseek41 TrellisMX TP=8 sharding keeps 64-element blk_k alignment and EP
     try std.testing.expectEqual(@as(u32, 2304), plan.moe_inter_local);
     try std.testing.expect(plan.shared_active);
     try std.testing.expect(plan.shared_sharded);
-    try std.testing.expectEqual(@as(u32, 576), plan.shared_inter_local);
-    try std.testing.expectEqual(@as(u32, 0), plan.shared_inter_local % 64);
+    try std.testing.expectEqual(@as(u32, 288), plan.shared_inter_local);
+    try std.testing.expectEqual(@as(u32, 0), plan.shared_inter_local % 32);
     try std.testing.expect(plan.head_sharded);
 
     const plan_odd = try planTpSharding(&mc, 8, 3);
-    try std.testing.expect(!plan_odd.shared_active);
+    try std.testing.expect(plan_odd.shared_active);
+    try std.testing.expectEqual(@as(u32, 288), plan_odd.shared_inter_local);
     try std.testing.expectEqual(@as(u32, 48), plan_odd.n_experts_local);
 }
 
