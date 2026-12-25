@@ -326,7 +326,7 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core_m(
         const uint64_t g_pk_off = static_cast<uint64_t>(g_u) * 256u + lane;
         const uint32_t g_x_off = g_u * 16u;
 
-        constexpr bool kPrefetch = !UseSlc;
+        constexpr bool kPrefetch = (MaxM == 1u);
         uint4 cur_pk4 = kPrefetch
             ? fq4_read_u128<UseSlc>(pk_u4 + g_pk_off)
             : make_uint4(0u, 0u, 0u, 0u);
@@ -358,7 +358,7 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core_m(
                         d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
                         d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
                         acc[m] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
-                        if constexpr (UseSlc && MaxM == 8u) {
+                        if constexpr (MaxM == 8u) {
                             __builtin_amdgcn_sched_barrier(0);
                         }
                     }
