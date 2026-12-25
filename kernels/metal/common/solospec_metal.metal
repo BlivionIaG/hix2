@@ -3,7 +3,8 @@
 // Method & adapter specification credited to NVIDIA Research (NVlabs/SoloSpec).
 
 #include "hix2_metal_common.h"
-#include "hix2_metal_nax.h"
+#include "hix2_metal_reduce.h"
+#include "hix2_metal_tiles.h"
 #include "common/hix2_solospec_abi.h"
 
 namespace {
@@ -42,7 +43,7 @@ static inline float solospec_metal_dot_f16_simd(
             acc = fma(hix2_h_bits2f(a[k]), hix2_h_bits2f(b[k]), acc);
         }
     }
-    return simd_sum(acc);
+    return hix2_metal::kir_metal_wave_sum_f32(acc);
 }
 
 } // namespace
@@ -115,26 +116,72 @@ kernel void hix2_solospec_lora_down_f16(
     if (m0 >= args.m_tokens || ri >= args.rank) return;
 
 #if HIX2_METAL_HAS_NAX
-    // Metal 4 NAX tensor_ops fast path when active rows fill an 8x32 tile (zero extra staging).
+    // Metal 4 NAX tensor_ops fast path when all 8 rows of the tile are active and 32-aligned.
+    // All 8 sub-CTAs in a 32-col group agree on `tile_in_active`; sub-CTA 0 runs the 8x32 tile.
     const bool tile_in_active = (m0 >= args.row_start) && (m0 + 8u <= eff_end) &&
         ((args.in_dim & 31u) == 0u) && ((args.rank & 31u) == 0u) && (args.x_stride == args.in_dim);
-    if (tile_in_active && (tg_pos.x & 7u) == 0u && false) {
-        // Guarded tile hook kept ready for M>=8 NAX tensor descriptor binding once wired in Metal runtime.
+    if (tile_in_active) {
+        if ((tg_pos.x & 7u) != 0u) return;
+        const uint32_t col0 = (tg_pos.x & ~7u) * 4u;
+        using TileA = hix2_metal::KirMetalStView<half, 8, 32>;
+        using TileB = hix2_metal::KirMetalStView<half, 32, 32>;
+        using NaxSpec = hix2_metal::KirMetalNaxTileSpec<
+            8, 32, 32, 4, half, half, float, false, true, true, 1, 0, true>;
+        threadgroup half s_a[TileA::kTotalElems];
+        threadgroup half s_b[TileB::kTotalElems];
+        threadgroup float s_c[8 * 32];
+        const hix2_metal::KirMetalGl<const uint16_t> gl_x(x_buf, 1, 1, args.m_tokens, args.in_dim, args.x_stride);
+        const hix2_metal::KirMetalGl<const uint16_t> gl_a(lora_a_buf, 1, 1, args.rank, args.in_dim, args.in_dim);
+        const hix2_metal::KirMetalGl<uint16_t, 1, 1, -1, -1, true> gl_out(out_mid_buf, 1, 1, args.m_tokens, args.rank, args.rank);
+        const TileA t_a(s_a);
+        const TileB t_b(s_b);
+        typename NaxSpec::op_type mm_op;
+        auto cT = mm_op.template get_destination_cooperative_tensor<
+            typename NaxSpec::tg_tensor_a,
+            typename NaxSpec::tg_tensor_b,
+            float>();
+        NaxSpec::zero_coop_tensor(cT);
+        for (uint32_t k0 = 0u; k0 < args.in_dim; k0 += 32u) {
+            for (uint32_t i = tid; i < 8u * 32u; i += 128u) {
+                const uint32_t rm = i >> 5;
+                const uint32_t rk = i & 31u;
+                t_a.store_elem(int(rm), int(rk), as_type<half>(*gl_x.at(0, 0, m0 + rm, k0 + rk)));
+            }
+            for (uint32_t i = tid; i < 32u * 32u; i += 128u) {
+                const uint32_t rn = i >> 5;
+                const uint32_t rk = i & 31u;
+                t_b.store_elem(int(rn), int(rk), as_type<half>(*gl_a.at(0, 0, col0 + rn, k0 + rk)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            NaxSpec::run_tg(mm_op, s_a, s_b, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        NaxSpec::store_tg(cT, s_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint32_t i = tid; i < 8u * 32u; i += 128u) {
+            const uint32_t rm = i >> 5;
+            const uint32_t rn = i & 31u;
+            *gl_out.at(0, 0, m0 + rm, col0 + rn) = hix2_f2h_bits(s_c[i]);
+        }
+        return;
     }
 #endif
 
-    device const uint16_t* ap = lora_a_buf + static_cast<uint64_t>(ri) * args.in_dim;
+    const hix2_metal::KirMetalGl<const uint16_t> gl_x(x_buf, 1, 1, args.m_tokens, args.in_dim, args.x_stride);
+    const hix2_metal::KirMetalGl<const uint16_t> gl_a(lora_a_buf, 1, 1, args.rank, args.in_dim, args.in_dim);
+    const hix2_metal::KirMetalGl<uint16_t, 1, 1, -1, -1, true> gl_out(out_mid_buf, 1, 1, args.m_tokens, args.rank, args.rank);
+    device const uint16_t* ap = gl_a.at(0, 0, ri, 0);
     for (uint32_t tm = 0u; tm < 8u; ++tm) {
         const uint32_t t = m0 + tm;
         if (t >= args.m_tokens) break;
         const bool active = (t >= args.row_start) && (t < eff_end);
         float sum = 0.0f;
         if (active) {
-            device const uint16_t* xp = x_buf + static_cast<uint64_t>(t) * args.x_stride;
+            device const uint16_t* xp = gl_x.at(0, 0, t, 0);
             sum = solospec_metal_dot_f16_simd(xp, ap, args.in_dim, lane);
         }
         if (lane == 0u) {
-            solospec_metal_store_f16(out_mid_buf, static_cast<uint64_t>(t) * args.rank + ri, sum);
+            *gl_out.at(0, 0, t, ri) = hix2_f2h_bits(sum);
         }
     }
 }
@@ -161,16 +208,19 @@ kernel void hix2_solospec_lora_up_add_f16(
     const uint32_t m0 = tg_pos.y * 8u;
     if (m0 >= eff_end || m0 + 8u <= args.row_start || eff_end <= args.row_start || row >= args.out_dim) return;
 
-    device const uint16_t* bp = lora_b_buf + static_cast<uint64_t>(row) * args.rank;
+    const hix2_metal::KirMetalGl<const uint16_t> gl_mid(mid_buf, 1, 1, args.m_tokens, args.rank, args.rank);
+    const hix2_metal::KirMetalGl<const uint16_t> gl_b(lora_b_buf, 1, 1, args.out_dim, args.rank, args.rank);
+    const hix2_metal::KirMetalGl<uint16_t, 1, 1, -1, -1, true> gl_y(y_buf, 1, 1, args.m_tokens, args.y_stride, args.y_stride);
+    device const uint16_t* bp = gl_b.at(0, 0, row, 0);
     for (uint32_t tm = 0u; tm < 8u; ++tm) {
         const uint32_t t = m0 + tm;
         if (t < args.row_start || t >= eff_end) continue;
-        device const uint16_t* mp = mid_buf + static_cast<uint64_t>(t) * args.rank;
+        device const uint16_t* mp = gl_mid.at(0, 0, t, 0);
         const float sum = solospec_metal_dot_f16_simd(mp, bp, args.rank, lane);
         if (lane == 0u) {
-            const uint64_t y_idx = static_cast<uint64_t>(t) * args.y_stride + args.y_row_off + row;
-            const float cur = solospec_metal_load_f16(y_buf, y_idx);
-            solospec_metal_store_f16(y_buf, y_idx, fma(args.scale, sum, cur));
+            device uint16_t* yp = gl_y.at(0, 0, t, args.y_row_off + row);
+            const float cur = hix2_h_bits2f(*yp);
+            *yp = hix2_f2h_bits(fma(args.scale, sum, cur));
         }
     }
 }
@@ -222,11 +272,11 @@ kernel void hix2_solospec_carry_part_f32(
                 bi = v;
             }
         }
-        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+        hix2_metal::kir_metal_block_argmax<256>(bv, bi, tid, s_val, s_idx);
         if (tid == 0u) {
-            s_picked[k] = s_idx[0];
-            part_vals_buf[part_base + k] = s_val[0];
-            part_ids_buf[part_base + k] = s_idx[0];
+            s_picked[k] = bi;
+            part_vals_buf[part_base + k] = bv;
+            part_ids_buf[part_base + k] = bi;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -278,10 +328,10 @@ kernel void hix2_solospec_carry_final_f32(
                 bi = cid;
             }
         }
-        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+        hix2_metal::kir_metal_block_argmax<256>(bv, bi, tid, s_val, s_idx);
         if (tid == 0u) {
-            s_picked[k] = s_idx[0];
-            s_best_v[k] = s_val[0];
+            s_picked[k] = bi;
+            s_best_v[k] = bv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

@@ -50,6 +50,10 @@ const GlimmerGraphKey = struct {
     m_tokens: u32,
     seq_idx: usize, // used only when !is_batched so per-layer blockTableVaForSeq(li, seq_idx) matches
     is_batched: bool,
+    is_onepass: bool = false,
+    verify_len: u32 = 0,
+    draft_len: u32 = 0,
+    want_draft_argmax: bool = false,
     wmma_enabled: bool,
     kv_mode: types.KvCacheMode,
     steer_enabled: bool,
@@ -1004,7 +1008,9 @@ pub const Runner = struct {
             else
                 false;
             // 1) Pre-attention RMSNorm + 2) Q, K, V, Gate projections
-            const qkvg_all_fq4 = (!layer_has_qkv_lora and lw.q_proj == .fq4 and lw.k_proj == .fq4 and lw.v_proj == .fq4 and lw.gate_proj == .fq4 and (H & 255) == 0);
+            // Keep fused rmsnorm_quant_fq4 + launchFq4MultiPreQuanted exact on ALL rows (matching AR
+            // f32->i8 rounding); when QKV LoRA is active, compute FP16 h_norm for draft rows only.
+            const qkvg_all_fq4 = (lw.q_proj == .fq4 and lw.k_proj == .fq4 and lw.v_proj == .fq4 and lw.gate_proj == .fq4 and (H & 255) == 0);
             if (qkvg_all_fq4) {
                 const rnq = abi.Hix2GlimmerRmsNormQuantArgs{
                     .x_va = self.scratch.h_resid.va,
@@ -1037,6 +1043,21 @@ pub const Runner = struct {
                     try self.launchMatPreQuanted(lw.k_proj, self.scratch.h_norm.va, self.scratch.k_buf.va, m_tokens, false, .{ .barrier = false });
                     try self.launchMatPreQuanted(lw.v_proj, self.scratch.h_norm.va, self.scratch.v_buf.va, m_tokens, false, .{ .barrier = false });
                     try self.launchMatPreQuanted(lw.gate_proj, self.scratch.h_norm.va, self.scratch.attn_gate.va, m_tokens, false, .{ .barrier = false });
+                }
+                if (layer_has_qkv_lora) {
+                    const op = onepass_opt.?;
+                    const d_rn = abi.Hix2GlimmerRmsNormArgs{
+                        .x_va = self.scratch.h_resid.va + @as(u64, op.verify_len) * H * 2,
+                        .w_va = lw.input_norm_va,
+                        .resid_va = 0,
+                        .out_va = self.scratch.h_norm.va + @as(u64, op.verify_len) * H * 2,
+                        .m_tokens = op.draft_len,
+                        .hidden = H,
+                        .eps = mc.rms_norm_eps,
+                        .pad = 0,
+                    };
+                    // Overlap draft-only FP16 RMSNorm (reads h_resid, writes h_norm[V..]) with fq4_multi4.
+                    try self.submitKernel(self.k.rmsnorm, .{ op.draft_len, 1, 1 }, .{ 256, 1, 1 }, &d_rn, .{ .barrier = false });
                 }
             } else {
                 const in_rn = abi.Hix2GlimmerRmsNormArgs{
@@ -1074,9 +1095,20 @@ pub const Runner = struct {
                 const op = onepass_opt.?;
                 const q_dim = Q_heads * hd;
                 const kv_dim = KV_heads * hd;
-                _ = try ss.submitLoraForProj(self, li, .q_proj, self.scratch.h_norm.va, H, self.scratch.q_buf.va, q_dim, m_tokens, op.verify_len, op.total_m);
-                _ = try ss.submitLoraForProj(self, li, .k_proj, self.scratch.h_norm.va, H, self.scratch.k_buf.va, kv_dim, m_tokens, op.verify_len, op.total_m);
-                _ = try ss.submitLoraForProj(self, li, .v_proj, self.scratch.h_norm.va, H, self.scratch.v_buf.va, kv_dim, m_tokens, op.verify_len, op.total_m);
+                try ss.submitQkvLora(
+                    self,
+                    li,
+                    self.scratch.h_norm.va + @as(u64, op.verify_len) * H * 2,
+                    H,
+                    self.scratch.q_buf.va + @as(u64, op.verify_len) * q_dim * 2,
+                    q_dim,
+                    self.scratch.k_buf.va + @as(u64, op.verify_len) * kv_dim * 2,
+                    self.scratch.v_buf.va + @as(u64, op.verify_len) * kv_dim * 2,
+                    kv_dim,
+                    op.draft_len,
+                    0,
+                    op.draft_len,
+                );
             }
 
             // 3) QK norm + q_scale + NeoX RoPE / NoPE + KV cache store
@@ -1117,14 +1149,18 @@ pub const Runner = struct {
                     .rope_pos_va = op.rope_pos_va,
                     .pad = 0,
                 };
-                const qk_k = self.k.qk_prep_onepass orelse return error.MissingGlimmerOnePassQkPrepKernel;
-                try self.submitKernel(qk_k, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp_op, .{ .barrier = true });
+                try self.submitKernel(self.k.qk_prep_onepass orelse return error.MissingGlimmerOnePassQkPrepKernel, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp_op, .{ .barrier = true });
+                if (capturing and !is_batched) {
+                    if (active_graph) |g| {
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepOnePassArgs, "base") + @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), .pos_u32);
+                    }
+                }
             } else {
                 try self.submitKernel(self.k.qk_prep, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp, .{ .barrier = true });
-            }
-            if (capturing and !is_batched) {
-                if (active_graph) |g| {
-                    try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), .pos_u32);
+                if (capturing and !is_batched) {
+                    if (active_graph) |g| {
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), .pos_u32);
+                    }
                 }
             }
 
@@ -1192,6 +1228,11 @@ pub const Runner = struct {
                 else
                     self.k.attn_split_masked_f16 orelse return error.MissingGlimmerMaskedAttnKernel;
                 try self.submitKernel(split_k, .{ attn_splits, KV_heads, m_tokens }, .{ 256, 1, 1 }, &ma, .{ .barrier = true });
+                if (capturing and !is_batched) {
+                    if (active_graph) |g| {
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnMaskedArgs, "base") + @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), .pos_u32);
+                    }
+                }
                 try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
             } else {
                 const split_k = if (self.kv_mode == .int8_per32) self.k.attn_split_i8 else self.k.attn_split_f16;
@@ -1209,7 +1250,19 @@ pub const Runner = struct {
             if (solospec_rt) |ss| {
                 if (onepass_opt) |op| {
                     if (op.draft_len > 0 and ss.layerHasOLora(li)) {
-                        _ = try ss.submitLoraForProj(self, li, .o_proj, self.scratch.attn_out.va, Q_heads * hd, self.scratch.ffn_out.va, H, m_tokens, op.verify_len, op.total_m);
+                        const q_dim = Q_heads * hd;
+                        _ = try ss.submitLoraForProj(
+                            self,
+                            li,
+                            .o_proj,
+                            self.scratch.attn_out.va + @as(u64, op.verify_len) * q_dim * 2,
+                            q_dim,
+                            self.scratch.ffn_out.va + @as(u64, op.verify_len) * H * 2,
+                            H,
+                            op.draft_len,
+                            0,
+                            op.draft_len,
+                        );
                     }
                 }
             }
@@ -1329,10 +1382,6 @@ pub const Runner = struct {
             const src_row: u32 = if (sample_all_rows) 0 else (m_tokens - 1);
             const src_va = self.scratch.h_resid.va + @as(u64, src_row) * H * 2;
             const dst_logits_va: u64 = if (onepass_opt) |op| op.logits_va else self.scratch.logits.va;
-            const arg_pv_va: u64 = if (onepass_opt) |op| op.argmax_part_val_va else self.scratch.argmax_part_val.va;
-            const arg_pi_va: u64 = if (onepass_opt) |op| op.argmax_part_idx_va else self.scratch.argmax_part_idx.va;
-            const arg_ov_va: u64 = if (onepass_opt) |op| op.argmax_out_val_va else self.scratch.argmax_tp_val.va;
-            const out_tok_va: u64 = if (onepass_opt) |op| op.out_tok_va else self.scratch.out_tok.va;
             if (self.w.lm_head == .fq4 and (H & 255) == 0) {
                 const fnq = abi.Hix2GlimmerRmsNormQuantArgs{
                     .x_va = src_va,
@@ -1372,30 +1421,35 @@ pub const Runner = struct {
             const ls_gx: u32 = @intCast(@min(@as(u64, 4096), (n_logit_elems + 255) / 256));
             try self.submitKernel(self.k.logit_scale_softcap, .{ ls_gx, 1, 1 }, .{ 256, 1, 1 }, &ls, .{ .barrier = true });
 
-            const n_argmax_rows: u32 = if (onepass_opt) |op| op.verify_len else n_rows;
-            const n_parts: u32 = 64;
-            for (0..n_argmax_rows) |si| {
-                const pa = abi.Hix2SoftcapArgmaxPartArgs{
-                    .logits_va = dst_logits_va + @as(u64, si) * V * 4,
-                    .part_val_va = arg_pv_va + @as(u64, si) * 64 * 4,
-                    .part_idx_va = arg_pi_va + @as(u64, si) * 64 * 4,
+            if (onepass_opt) |op| {
+                // Exclude mask_token_id on both verify and draft rows via batched SoloSpec carry kernels.
+                const v_cp = abi.Hix2SoloSpecCarryPartArgs{
+                    .logits_va = dst_logits_va,
+                    .part_vals_va = op.carry_part_vals_va,
+                    .part_ids_va = op.carry_part_ids_va,
+                    .m_tokens = op.verify_len,
                     .vocab_size = V,
+                    .num_parts = abi.HIX2_SOLOSPEC_CARRY_PARTS,
+                    .topk = 1,
+                    .mask_token_id = op.mask_token_id,
                     .softcap = 0.0,
                 };
-                try self.submitKernel(self.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa, .{ .barrier = true });
-                const fa = abi.Hix2SoftcapArgmaxFinalArgs{
-                    .part_val_va = arg_pv_va + @as(u64, si) * 64 * 4,
-                    .part_idx_va = arg_pi_va + @as(u64, si) * 64 * 4,
-                    .out_tok_va = out_tok_va + @as(u64, si) * 4,
-                    .out_val_va = arg_ov_va + @as(u64, si) * 4,
-                    .num_parts = n_parts,
+                try self.submitKernel(self.k.solospec.carry_part, .{ abi.HIX2_SOLOSPEC_CARRY_PARTS, op.verify_len, 1 }, .{ 256, 1, 1 }, &v_cp, .{ .barrier = true });
+                const v_cf = abi.Hix2SoloSpecCarryFinalArgs{
+                    .part_vals_va = op.carry_part_vals_va,
+                    .part_ids_va = op.carry_part_ids_va,
+                    .out_argmax_va = op.out_tok_va,
+                    .out_ids_va = 0,
+                    .out_wts_va = 0,
+                    .m_tokens = op.verify_len,
+                    .num_parts = abi.HIX2_SOLOSPEC_CARRY_PARTS,
+                    .topk = 1,
                     .pad = 0,
                 };
-                try self.submitKernel(self.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa, .{ .barrier = true });
-            }
-            if (onepass_opt) |op| {
+                try self.submitKernel(self.k.solospec.carry_final, .{ op.verify_len, 1, 1 }, .{ 256, 1, 1 }, &v_cf, .{ .barrier = true });
+
                 if (op.want_draft_argmax and op.draft_len > 0) {
-                    const cp = abi.Hix2SoloSpecCarryPartArgs{
+                    const d_cp = abi.Hix2SoloSpecCarryPartArgs{
                         .logits_va = dst_logits_va + @as(u64, op.verify_len) * V * 4,
                         .part_vals_va = op.carry_part_vals_va,
                         .part_ids_va = op.carry_part_ids_va,
@@ -1406,8 +1460,8 @@ pub const Runner = struct {
                         .mask_token_id = op.mask_token_id,
                         .softcap = 0.0,
                     };
-                    try self.submitKernel(self.k.solospec.carry_part, .{ abi.HIX2_SOLOSPEC_CARRY_PARTS, op.draft_len, 1 }, .{ 256, 1, 1 }, &cp, .{ .barrier = true });
-                    const cf = abi.Hix2SoloSpecCarryFinalArgs{
+                    try self.submitKernel(self.k.solospec.carry_part, .{ abi.HIX2_SOLOSPEC_CARRY_PARTS, op.draft_len, 1 }, .{ 256, 1, 1 }, &d_cp, .{ .barrier = true });
+                    const d_cf = abi.Hix2SoloSpecCarryFinalArgs{
                         .part_vals_va = op.carry_part_vals_va,
                         .part_ids_va = op.carry_part_ids_va,
                         .out_argmax_va = op.draft_ids_va,
@@ -1418,7 +1472,28 @@ pub const Runner = struct {
                         .topk = 1,
                         .pad = 0,
                     };
-                    try self.submitKernel(self.k.solospec.carry_final, .{ op.draft_len, 1, 1 }, .{ 256, 1, 1 }, &cf, .{ .barrier = true });
+                    try self.submitKernel(self.k.solospec.carry_final, .{ op.draft_len, 1, 1 }, .{ 256, 1, 1 }, &d_cf, .{ .barrier = true });
+                }
+            } else {
+                const n_parts: u32 = 64;
+                for (0..n_rows) |si| {
+                    const pa = abi.Hix2SoftcapArgmaxPartArgs{
+                        .logits_va = dst_logits_va + @as(u64, si) * V * 4,
+                        .part_val_va = self.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
+                        .part_idx_va = self.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
+                        .vocab_size = V,
+                        .softcap = 0.0,
+                    };
+                    try self.submitKernel(self.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa, .{ .barrier = true });
+                    const fa = abi.Hix2SoftcapArgmaxFinalArgs{
+                        .part_val_va = self.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
+                        .part_idx_va = self.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
+                        .out_tok_va = self.scratch.out_tok.va + @as(u64, si) * 4,
+                        .out_val_va = self.scratch.argmax_tp_val.va + @as(u64, si) * 4,
+                        .num_parts = n_parts,
+                        .pad = 0,
+                    };
+                    try self.submitKernel(self.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa, .{ .barrier = true });
                 }
             }
         }
@@ -1661,25 +1736,66 @@ pub const Runner = struct {
             break :blk_st try sr.glp_rt.prepareStepUniform(m_tokens, eff_alpha, null);
         } else null;
 
-        self.last_decode_mode = .eager_allowed;
-        try self.encodeForwardBody(
-            seq_idx,
-            false,
-            0,
-            pos_start,
-            m_tokens,
-            pos_start + m_tokens,
-            true,
-            true,
-            steer_ctx_opt,
-            null,
-            false,
-            null,
-            &.{},
-            solospec_rt,
-            op,
-        );
-        try self.syncQueue();
+        const kv_len_hint: u32 = pos_start + m_tokens;
+        const is_onepass_masked: bool = (op.draft_len > 0);
+        const attn_splits: u32 = if (is_onepass_masked)
+            self.computeGlimmerAttnSplits(1, kv_len_hint, true)
+        else
+            self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, false);
+        const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
+        var sink = try aql_graph.GraphCaptureSink.init(mode, true);
+        const key = GlimmerGraphKey{
+            .m_tokens = m_tokens,
+            .seq_idx = seq_idx,
+            .is_batched = false,
+            .is_onepass = true,
+            .verify_len = op.verify_len,
+            .draft_len = op.draft_len,
+            .want_draft_argmax = op.want_draft_argmax,
+            .wmma_enabled = self.wmma_enabled,
+            .kv_mode = self.kv_mode,
+            .steer_enabled = steer_ctx_opt != null,
+            .want_logits = true,
+            .sample_all_rows = true,
+            .capture_aux = false,
+            .attn_splits = attn_splits,
+        };
+        var is_hit = false;
+        const ent = try self.graph_cache.acquire(self.allocator, self.device, self.dev_idx, key, &is_hit);
+        if (!is_hit) {
+            sink.markCaptureStart(&ent.graph);
+            try self.device.beginGraphCapture(self.q, &ent.graph);
+            errdefer _ = self.device.endGraphCapture(self.q) catch {};
+            try self.encodeForwardBody(
+                seq_idx,
+                false,
+                0,
+                pos_start,
+                m_tokens,
+                kv_len_hint,
+                true,
+                true,
+                steer_ctx_opt,
+                &ent.graph,
+                true,
+                null,
+                &.{},
+                solospec_rt,
+                op,
+            );
+            try self.device.endGraphCapture(self.q);
+        }
+        const pos_arr = [_]u32{pos_start};
+        var pctx = aql_graph.PatchContext{ .pos_per_seq = &pos_arr };
+        if (steer_ctx_opt) |sc| {
+            pctx.glp_alphas_va = sc.alphas_va;
+            pctx.glp_masks_va = sc.masks_va;
+        }
+        ent.graph.applyPatchContext(pctx);
+        _ = try sink.markReplayed(&ent.graph, !is_hit);
+        self.last_decode_mode = .aql_graph_replay;
+        try self.device.replayGraph(self.q, &ent.graph, self.sig);
+        try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
     }
 
     pub fn sampleRow(

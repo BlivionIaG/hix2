@@ -93,7 +93,7 @@ pub fn estimateVramBytes(
 
     const m: usize = core.MAX_ONEPASS_BATCH;
     const scratch_bytes =
-        m * r_est * 2 + 256 + // lora_mid
+        3 * (m * r_est * 2 + 256) + // lora_mid[0..2] (disjoint q/k/v for overlapped LoRA)
         m * 8 + 256 + // intra_mask_dev
         m * 4 + 256 + // rope_pos_dev
         m * mc.num_attention_heads * types.max_attn_splits * (mc.head_dim + 2) * 4 + 256 + // attn_partial
@@ -118,8 +118,10 @@ pub const GlimmerSoloSpecRuntime = struct {
     slots: []core.SoloSpecSlotState,
     stats: core.SoloSpecStats = .{},
 
-    lora_mid: arena_mod.VramSlice,
+    lora_mid: [3]arena_mod.VramSlice,
     intra_mask_dev: arena_mod.VramSlice,
+    last_mask_v: usize = 0,
+    last_mask_d: usize = 0,
     rope_pos_dev: arena_mod.VramSlice,
     attn_partial: arena_mod.VramSlice,
     logits: arena_mod.VramSlice,
@@ -206,7 +208,7 @@ pub const GlimmerSoloSpecRuntime = struct {
 
         const total_arena_bytes = std.mem.alignForward(
             usize,
-            lora_bytes + sz_mid + sz_mask + sz_ap + sz_logits + 2 * sz_arg_p + 4 * sz_tok + 2 * sz_cpart + 2 * sz_cvec + 64 * 1024,
+            lora_bytes + 3 * sz_mid + sz_mask + sz_ap + sz_logits + 2 * sz_arg_p + 4 * sz_tok + 2 * sz_cpart + 2 * sz_cvec + 64 * 1024,
             4096,
         );
         var arena = try Arena.init(rn.device, rn.dev_idx, total_arena_bytes, mem_kind);
@@ -242,7 +244,11 @@ pub const GlimmerSoloSpecRuntime = struct {
         }
         if (loaded_pairs == 0) return error.EmptySoloSpecAdapter;
 
-        const lora_mid = try arena.alloc(sz_mid, 256);
+        const lora_mid: [3]arena_mod.VramSlice = .{
+            try arena.alloc(sz_mid, 256),
+            try arena.alloc(sz_mid, 256),
+            try arena.alloc(sz_mid, 256),
+        };
         const intra_mask_dev = try arena.alloc(sz_mask, 256);
         const rope_pos_dev = try arena.alloc(sz_tok, 256);
         const attn_partial = try arena.alloc(sz_ap, 256);
@@ -330,6 +336,94 @@ pub const GlimmerSoloSpecRuntime = struct {
         return layer_idx < self.layers.len and self.layers[layer_idx].has_o;
     }
 
+    pub fn submitQkvLora(
+        self: *const GlimmerSoloSpecRuntime,
+        rn: *runner_mod.Runner,
+        layer_idx: usize,
+        x_va: u64,
+        x_stride: u32,
+        q_va: u64,
+        q_stride: u32,
+        k_va: u64,
+        v_va: u64,
+        kv_stride: u32,
+        m_tokens: u32,
+        row_start: u32,
+        row_end: u32,
+    ) !void {
+        if (layer_idx >= self.layers.len or m_tokens == 0 or row_end <= row_start) return;
+        const ll = &self.layers[layer_idx];
+        const y_vas = [3]u64{ q_va, k_va, v_va };
+        const y_strides = [3]u32{ q_stride, kv_stride, kv_stride };
+
+        const arch = arch_spec.specForGfxTarget(rn.device.gfxTarget(rn.dev_idx));
+        const use_wmma_tile = (arch.id == .gfx1100 or arch.id == .gfx1101) and arch.has_wmma_f16;
+        const tile_m: u32 = if (use_wmma_tile) @intCast(arch.wmma_mnk.m) else 8;
+        const n_per_cta: u32 = if (use_wmma_tile) @as(u32, @intCast(arch.wmma_mnk.n)) * 4 else 4;
+        const grid_y: u32 = (m_tokens + tile_m - 1) / tile_m;
+
+        // Overlap all active Q/K/V LoRA-down launches into disjoint lora_mid[0..2] (1 barrier total).
+        var emitted_down = false;
+        for (0..3) |si| {
+            const sl = ll.projs[si];
+            if (!sl.active) continue;
+            const down_args = abi.Hix2SoloSpecLoraDownArgs{
+                .x_va = x_va,
+                .lora_a_va = sl.a_va,
+                .out_mid_va = self.lora_mid[si].va,
+                .m_tokens = m_tokens,
+                .row_start = row_start,
+                .in_dim = sl.in_dim,
+                .rank = sl.r,
+                .x_stride = x_stride,
+                .row_end = row_end,
+            };
+            try rn.device.submitKernelEx(
+                rn.q,
+                rn.k.solospec.lora_down,
+                .{ (sl.r + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+                .{ 128, 1, 1 },
+                0,
+                std.mem.asBytes(&down_args),
+                null,
+                .{ .barrier = !emitted_down },
+            );
+            emitted_down = true;
+        }
+        if (!emitted_down) return;
+
+        // Overlap all active Q/K/V LoRA-up-add launches into disjoint q/k/v_buf (1 barrier total).
+        var emitted_up = false;
+        for (0..3) |si| {
+            const sl = ll.projs[si];
+            if (!sl.active) continue;
+            const up_args = abi.Hix2SoloSpecLoraUpAddArgs{
+                .mid_va = self.lora_mid[si].va,
+                .lora_b_va = sl.b_va,
+                .y_va = y_vas[si],
+                .m_tokens = m_tokens,
+                .row_start = row_start,
+                .out_dim = sl.out_dim,
+                .rank = sl.r,
+                .y_stride = y_strides[si],
+                .y_row_off = 0,
+                .scale = sl.scaling,
+                .row_end = row_end,
+            };
+            try rn.device.submitKernelEx(
+                rn.q,
+                rn.k.solospec.lora_up_add,
+                .{ (sl.out_dim + n_per_cta - 1) / n_per_cta, grid_y, 1 },
+                .{ 128, 1, 1 },
+                0,
+                std.mem.asBytes(&up_args),
+                null,
+                .{ .barrier = !emitted_up },
+            );
+            emitted_up = true;
+        }
+    }
+
     pub fn submitLoraForProj(
         self: *const GlimmerSoloSpecRuntime,
         rn: *runner_mod.Runner,
@@ -347,6 +441,7 @@ pub const GlimmerSoloSpecRuntime = struct {
         const slot_i = projSlotIndex(proj) orelse return false;
         const sl = self.layers[layer_idx].projs[slot_i];
         if (!sl.active or m_tokens == 0 or row_end <= row_start) return false;
+        const mid_idx: usize = if (slot_i < 3) slot_i else 0;
 
         const arch = arch_spec.specForGfxTarget(rn.device.gfxTarget(rn.dev_idx));
         const use_wmma_tile = (arch.id == .gfx1100 or arch.id == .gfx1101) and arch.has_wmma_f16;
@@ -357,7 +452,7 @@ pub const GlimmerSoloSpecRuntime = struct {
         const down_args = abi.Hix2SoloSpecLoraDownArgs{
             .x_va = x_va,
             .lora_a_va = sl.a_va,
-            .out_mid_va = self.lora_mid.va,
+            .out_mid_va = self.lora_mid[mid_idx].va,
             .m_tokens = m_tokens,
             .row_start = row_start,
             .in_dim = sl.in_dim,
@@ -377,7 +472,7 @@ pub const GlimmerSoloSpecRuntime = struct {
         );
 
         const up_args = abi.Hix2SoloSpecLoraUpAddArgs{
-            .mid_va = self.lora_mid.va,
+            .mid_va = self.lora_mid[mid_idx].va,
             .lora_b_va = sl.b_va,
             .y_va = y_va,
             .m_tokens = m_tokens,
@@ -452,11 +547,15 @@ pub const GlimmerSoloSpecRuntime = struct {
         const draft_len: usize = @min(self.draft_len, rem_for_draft);
 
         const layout = try core.OnePassBatchLayout.init(ver_len, draft_len, core.MAX_ONEPASS_BATCH);
-        var masks: [core.MAX_ONEPASS_BATCH]u64 = undefined;
+        if (self.last_mask_v != layout.verify_len or self.last_mask_d != layout.draft_len) {
+            var masks: [core.MAX_ONEPASS_BATCH]u64 = undefined;
+            try layout.buildIntraBlockMasks(masks[0..layout.total_m]);
+            try self.arena.copyIn(rn.device, self.intra_mask_dev, std.mem.sliceAsBytes(masks[0..layout.total_m]));
+            self.last_mask_v = layout.verify_len;
+            self.last_mask_d = layout.draft_len;
+        }
         var rope_pos: [core.MAX_ONEPASS_BATCH]u32 = undefined;
-        try layout.buildIntraBlockMasks(masks[0..layout.total_m]);
         try layout.buildPackedPositions(pos_start, rope_pos[0..layout.total_m]);
-        try self.arena.copyIn(rn.device, self.intra_mask_dev, std.mem.sliceAsBytes(masks[0..layout.total_m]));
         try self.arena.copyIn(rn.device, self.rope_pos_dev, std.mem.sliceAsBytes(rope_pos[0..layout.total_m]));
 
         var packed_toks: [core.MAX_ONEPASS_BATCH]u32 = undefined;

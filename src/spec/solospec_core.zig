@@ -251,19 +251,23 @@ pub const GreedyVerifyOutcome = struct {
     full_accept: bool,
 };
 
-pub fn verifyGreedyVerifyRows(ver_tokens: []const u32, ver_preds: []const u32) GreedyVerifyOutcome {
-    const v = ver_tokens.len;
-    std.debug.assert(v >= 1 and ver_preds.len >= v);
-    const k_draft = v - 1;
+pub fn verifyGreedyDrafts(draft_tokens: []const u32, ver_preds: []const u32) GreedyVerifyOutcome {
+    const k_draft = draft_tokens.len;
+    std.debug.assert(ver_preds.len > k_draft);
     var acc: usize = 0;
     while (acc < k_draft) : (acc += 1) {
-        if (ver_preds[acc] != ver_tokens[1 + acc]) break;
+        if (ver_preds[acc] != draft_tokens[acc]) break;
     }
     return .{
         .n_accepted = acc,
         .bonus_or_fix_tok = ver_preds[acc],
         .full_accept = (acc == k_draft),
     };
+}
+
+pub fn verifyGreedyVerifyRows(ver_tokens: []const u32, ver_preds: []const u32) GreedyVerifyOutcome {
+    std.debug.assert(ver_tokens.len >= 1 and ver_preds.len >= ver_tokens.len);
+    return verifyGreedyDrafts(ver_tokens[1..], ver_preds);
 }
 
 /// Samples one draft token row while suppressing `mask_token_id` after softcapping.
