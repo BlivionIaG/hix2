@@ -125,6 +125,7 @@ pub const Hi2V7Mat = struct {
     codes_va: u64,
     row_scale_va: u64,
     qad_scale_mult_va: u64 = 0,
+    post_unrot_scale_va: u64 = 0,
     exp_u4_va: u64 = 0,
     out_idx_va: u64 = 0,
     out_w_va: u64 = 0,
@@ -150,6 +151,7 @@ pub const BlobBuildSpec = struct {
     cols: u32,
     uniform_cid: u8,
     is_soa: bool = false,
+    outer_svh: bool = false,
     rot_in: u16 = 128,
     rot_out: u16 = 1,
     blk_k: u32 = 0,
@@ -194,6 +196,7 @@ pub fn buildBlobBytes(allocator: std.mem.Allocator, spec: BlobBuildSpec) ![]alig
 
     var cursor: usize = @sizeOf(hi2_v7.Hi2V7BlobHeader);
     var flags: u32 = if (spec.is_soa) hi2_v7.BLOB_FLAG_SOA else 0;
+    if (spec.outer_svh) flags |= hi2_v7.BLOB_FLAG_OUTER_SVH;
 
     const codes_off = cursor;
     cursor = std.mem.alignForward(usize, cursor + spec.codes.len * @sizeOf(u32), 64);
@@ -298,9 +301,12 @@ fn validateFiniteF16Bits(vals: []const u16) !void {
     }
 }
 
-fn validateRotOut(rot_out: u16, rows: u32, k_out: u16) !void {
+fn validateRotOut(rot_out: u16, rows: u32, k_out: u16, outer_svh: bool, uniform_cid: u8) !void {
     if (rot_out == 1) return;
-    if (rot_out == 128 and (rows % 128) == 0 and k_out == 0) return;
+    if (rot_out == 128 and (rows % 128) == 0 and k_out == 0) {
+        if (outer_svh and uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID) return error.UnsupportedHi2V7Rotation;
+        return;
+    }
     return error.UnsupportedHi2V7Rotation;
 }
 
@@ -319,7 +325,8 @@ pub fn uploadHi2V7Blob(
     const rows = view.hdr.r_slice;
     const cols = view.hdr.k_pad;
     if (rows != expect_rows or cols != expect_cols) return error.UnexpectedShape;
-    try validateRotOut(view.hdr.rot_out, rows, view.hdr.k_out);
+    const outer_svh = (view.hdr.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0;
+    try validateRotOut(view.hdr.rot_out, rows, view.hdr.k_out, outer_svh, view.hdr.uniform_cid);
     try validateFiniteF32(view.row_scale);
 
     if (extra.qad_scale_mult) |qm| {
@@ -388,11 +395,42 @@ pub fn uploadHi2V7Blob(
         flags &= ~abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
     }
 
+    // Under `OUTER_SVH` + `rot_out == 128`, `row_scale` (and `qad_scale_mult`) must be applied
+    // after inverse FWHT unrotation, so zero them in the matmul descriptor and forward the
+    // combined post-unrotation scale buffer to `hix2_v6_unrot_out_128`.
+    const outer_svh_post_unrot = (view.hdr.rot_out == 128 and outer_svh);
+    var post_unrot_scale_va: u64 = 0;
+    var desc_row_scale_va: u64 = row_scale_va;
+    var desc_qad_scale_mult_va: u64 = qad_scale_mult_va;
+    var desc_flags: u32 = flags;
+    if (outer_svh_post_unrot) {
+        desc_row_scale_va = 0;
+        desc_qad_scale_mult_va = 0;
+        desc_flags &= ~abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
+        if (extra.qad_scale_mult) |qm| {
+            const post_sl = try arena.alloc(@as(usize, rows) * @sizeOf(f32), 256);
+            var chunk: [256]f32 = undefined;
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += chunk.len) {
+                const n = @min(chunk.len, rows - r0);
+                for (0..n) |i| {
+                    const v = view.row_scale[r0 + i] * qm[r0 + i];
+                    if (!std.math.isFinite(v)) return error.NonFiniteHi2V7Scale;
+                    chunk[i] = v;
+                }
+                try device.copyH2D(arena.buf, post_sl.offset + r0 * @sizeOf(f32), std.mem.sliceAsBytes(chunk[0..n]));
+            }
+            post_unrot_scale_va = post_sl.va;
+        } else {
+            post_unrot_scale_va = row_scale_va;
+        }
+    }
+
     const lut_words = hi2_v7.packLut16Words(view.w4nl_lut orelse hi2_v7.DEFAULT_W4NL_LUT);
     const desc = abi.Hix2Hi2V7Desc{
         .codes_va = codes_va,
-        .row_scale_va = row_scale_va,
-        .qad_scale_mult_va = qad_scale_mult_va,
+        .row_scale_va = desc_row_scale_va,
+        .qad_scale_mult_va = desc_qad_scale_mult_va,
         .exp_u4_va = exp_u4_va,
         .out_idx_va = out_idx_va,
         .out_w_va = out_w_va,
@@ -403,7 +441,7 @@ pub fn uploadHi2V7Blob(
         .r_total = rows,
         .k_cols = cols,
         .n_words = view.hdr.n_words,
-        .flags = flags,
+        .flags = desc_flags,
         .blk_k = view.hdr.blk_k,
         .rot_in = view.hdr.rot_in,
         .rot_out = view.hdr.rot_out,
@@ -421,6 +459,7 @@ pub fn uploadHi2V7Blob(
         .codes_va = codes_va,
         .row_scale_va = row_scale_va,
         .qad_scale_mult_va = qad_scale_mult_va,
+        .post_unrot_scale_va = post_unrot_scale_va,
         .exp_u4_va = exp_u4_va,
         .out_idx_va = out_idx_va,
         .out_w_va = out_w_va,
@@ -625,7 +664,11 @@ pub fn launchMatmul(
 ) !void {
     if (m_tokens == 0) return;
     if (!isGpuDirectCodec(mat.uniform_cid)) return error.UnsupportedHi2V7Codec;
-    try validateRotOut(mat.rot_out, mat.rows, mat.k_out);
+    const outer_svh = (mat.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0;
+    try validateRotOut(mat.rot_out, mat.rows, mat.k_out, outer_svh, mat.uniform_cid);
+    if (mat.rot_out == 128 and outer_svh and mat.post_unrot_scale_va == 0) {
+        return error.MissingOuterSvhRowScale;
+    }
 
     var flags: u32 = 0;
     if (use_slc) flags |= abi.HIX2_HI2V7_USE_SLC_BIT;
@@ -675,8 +718,9 @@ pub fn launchMatmul(
         const u_args = Hix2V6UnrotOut128Args{
             .in_va = out_va,
             .out_va = out_va,
-            // `hi2_v7` matmul kernels already applied `row_scale` and `qad_scale_mult`.
-            .row_scale_va = 0,
+            // Under `OUTER_SVH`, `uploadHi2V7Blob` zeroes scales in the matmul descriptor and
+            // supplies the combined post-unrotation scales here; otherwise matmul already applied them.
+            .row_scale_va = mat.post_unrot_scale_va,
             .m_tokens = m_tokens,
             .n_cols = mat.rows,
             .row_off = 0,
@@ -694,6 +738,9 @@ pub fn launchMatmul(
 
 const TestFakeHal = struct {
     mem: []u8,
+    submit_count: usize = 0,
+    last_matmul_args: ?abi.Hix2Hi2V7MatmulArgs = null,
+    last_unrot_args: ?Hix2V6UnrotOut128Args = null,
 
     fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
         const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
@@ -733,8 +780,18 @@ const TestFakeHal = struct {
     fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
         unreachable;
     }
-    fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
-        unreachable;
+    fn submitKernelEx(ctx: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, kernarg_bytes: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+        const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
+        self.submit_count += 1;
+        if (kernarg_bytes.len == @sizeOf(abi.Hix2Hi2V7MatmulArgs)) {
+            var a: abi.Hix2Hi2V7MatmulArgs = undefined;
+            @memcpy(std.mem.asBytes(&a), kernarg_bytes);
+            self.last_matmul_args = a;
+        } else if (kernarg_bytes.len == @sizeOf(Hix2V6UnrotOut128Args)) {
+            var u: Hix2V6UnrotOut128Args = undefined;
+            @memcpy(std.mem.asBytes(&u), kernarg_bytes);
+            self.last_unrot_args = u;
+        }
     }
     fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
     fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
@@ -1003,5 +1060,135 @@ test "loadHi2V7FromSafetensors handles unaligned blob + draft_u2 siblings and gu
     try std.testing.expectError(
         error.UnsupportedHi2V7Codec,
         launchMatmul(fake.device(), undefined, dummy_k, p8_mat, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{}),
+    );
+}
+
+test "uploadHi2V7Blob and launchMatmul apply OUTER_SVH row scales after unrot_out_128" {
+    const a = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+    const codes = try a.alloc(u32, (rows / 16) * (cols / 16) * 32);
+    defer a.free(codes);
+    @memset(codes, 0x1122_3344);
+    var rs: [rows]f32 = undefined;
+    var qm: [rows]f32 = undefined;
+    for (0..rows) |r| {
+        rs[r] = 0.02 + @as(f32, @floatFromInt(r)) * 0.001;
+        qm[r] = 0.8 + @as(f32, @floatFromInt(r % 11)) * 0.05;
+    }
+
+    const blob_outer = try buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+        .outer_svh = true,
+        .rot_out = 128,
+        .codes = codes,
+        .row_scale = &rs,
+    });
+    defer a.free(blob_outer);
+
+    const blob_inner = try buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+        .outer_svh = false,
+        .rot_out = 128,
+        .codes = codes,
+        .row_scale = &rs,
+    });
+    defer a.free(blob_inner);
+
+    var backing: [128 * 1024]u8 align(256) = @splat(0);
+    var fake = TestFakeHal{ .mem = &backing };
+    var arena = arena_mod.VramArena.initFromBuf(.{
+        .va = 0x3000_0000,
+        .size = backing.len,
+        .handle = 0,
+        .host_ptr = null,
+        .dev_idx = 0,
+        .kind = .device_cached,
+    });
+
+    const dummy_kd: hal.KernelDesc = .{
+        .module_idx = 0,
+        .symbol_ptr = 0,
+        .kernarg_size = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+    };
+    const dummy_k = Hi2V7Kernels{
+        .decode_to_i8 = dummy_kd,
+        .gemv_w4nl_perm = dummy_kd,
+        .gemv_mxfp_e2m1_k2 = dummy_kd,
+        .gemv_mxfp_e2m1_k3 = dummy_kd,
+        .gemv_draft_u2 = dummy_kd,
+        .gemm_w4nl_perm = dummy_kd,
+        .gemm_mxfp_e2m1_k2 = dummy_kd,
+        .gemm_mxfp_e2m1_k3 = dummy_kd,
+        .apply_epilogue = dummy_kd,
+        .fwht_quant_i8 = dummy_kd,
+        .unrot_out_128 = dummy_kd,
+        .is_metal = false,
+    };
+
+    // 1. OUTER_SVH without qad_scale_mult: matmul desc has zeroed scales; unrot receives row_scale_va.
+    const mat_outer = try uploadHi2V7Blob(fake.device(), &arena, blob_outer, .{}, rows, cols);
+    const desc_outer: *const abi.Hix2Hi2V7Desc = @ptrCast(@alignCast(&backing[@intCast(mat_outer.desc_va - arena.buf.va)]));
+    try std.testing.expectEqual(@as(u64, 0), desc_outer.row_scale_va);
+    try std.testing.expectEqual(@as(u64, 0), desc_outer.qad_scale_mult_va);
+    try std.testing.expectEqual(mat_outer.row_scale_va, mat_outer.post_unrot_scale_va);
+    try launchMatmul(fake.device(), undefined, dummy_k, mat_outer, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{});
+    try std.testing.expectEqual(mat_outer.row_scale_va, fake.last_unrot_args.?.row_scale_va);
+
+    // 2. OUTER_SVH with qad_scale_mult: matmul desc has zeroed scales; unrot receives row_scale * qad_scale_mult.
+    const mat_qm = try uploadHi2V7Blob(fake.device(), &arena, blob_outer, .{ .qad_scale_mult = &qm }, rows, cols);
+    const desc_qm: *const abi.Hix2Hi2V7Desc = @ptrCast(@alignCast(&backing[@intCast(mat_qm.desc_va - arena.buf.va)]));
+    try std.testing.expectEqual(@as(u64, 0), desc_qm.row_scale_va);
+    try std.testing.expectEqual(@as(u64, 0), desc_qm.qad_scale_mult_va);
+    try std.testing.expectEqual(@as(u32, 0), desc_qm.flags & abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT);
+    try std.testing.expect(mat_qm.post_unrot_scale_va != 0 and mat_qm.post_unrot_scale_va != mat_qm.row_scale_va);
+    const post_off: usize = @intCast(mat_qm.post_unrot_scale_va - arena.buf.va);
+    const post_ptr: [*]const f32 = @ptrCast(@alignCast(&backing[post_off]));
+    for (0..rows) |r| {
+        try std.testing.expectApproxEqRel(rs[r] * qm[r], post_ptr[r], 1e-6);
+    }
+    try launchMatmul(fake.device(), undefined, dummy_k, mat_qm, 0, 0, 0, 0, 4, rows, cols, cols, true, false, true, .{});
+    try std.testing.expectEqual(mat_qm.post_unrot_scale_va, fake.last_unrot_args.?.row_scale_va);
+
+    // 3. !OUTER_SVH with rot_out=128: matmul keeps row_scale_va; unrot receives 0.
+    const mat_inner = try uploadHi2V7Blob(fake.device(), &arena, blob_inner, .{}, rows, cols);
+    const desc_inner: *const abi.Hix2Hi2V7Desc = @ptrCast(@alignCast(&backing[@intCast(mat_inner.desc_va - arena.buf.va)]));
+    try std.testing.expectEqual(mat_inner.row_scale_va, desc_inner.row_scale_va);
+    try std.testing.expectEqual(@as(u64, 0), mat_inner.post_unrot_scale_va);
+    try launchMatmul(fake.device(), undefined, dummy_k, mat_inner, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u64, 0), fake.last_unrot_args.?.row_scale_va);
+
+    // 4. Guards: missing post_unrot_scale_va on OUTER_SVH and draft_u2 with OUTER_SVH + rot_out=128.
+    var bad_mat = mat_outer;
+    bad_mat.post_unrot_scale_va = 0;
+    try std.testing.expectError(
+        error.MissingOuterSvhRowScale,
+        launchMatmul(fake.device(), undefined, dummy_k, bad_mat, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{}),
+    );
+    const draft_codes = try a.alloc(u32, (rows / 16) * (cols / 16) * 16);
+    defer a.free(draft_codes);
+    @memset(draft_codes, 0);
+    const bad_draft = try buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = hi2_v7.V7_DRAFT_U2_CODE_ID,
+        .outer_svh = true,
+        .rot_out = 128,
+        .codes = draft_codes,
+        .row_scale = &rs,
+    });
+    defer a.free(bad_draft);
+    var ds: [rows]u16 = @splat(@bitCast(@as(f16, 0.25)));
+    var dz: [rows]u16 = @splat(@bitCast(@as(f16, 0.0)));
+    try std.testing.expectError(
+        error.UnsupportedHi2V7Rotation,
+        uploadHi2V7Blob(fake.device(), &arena, bad_draft, .{ .draft_scale = &ds, .draft_zp = &dz }, rows, cols),
     );
 }

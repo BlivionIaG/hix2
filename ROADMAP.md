@@ -15,7 +15,7 @@ Hardware scope: **RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1100`
 
 - **SoloSpec One-Pass (Glimmer + Metal/NAX + LFM3):** Wire shared `solospec_core.zig`, One-Pass `[V verify (LoRA OFF) | D draft (LoRA ON)]` in `glimmer/` targeting `Muse-Glimmer-1.5-30B-SoloSpec-MLX`, Metal/NAX kernels, and `LFM3` `conv_all` hook.
 - **`dsv41_megakernel` beat-AQL & default-ON:** Close `m=1` P2P `ar1/2_sync` (`45.28 vs 36.41 ms`) and `m=6` `moe_w13+w2` (`92.25 vs 47.20 ms`) gaps, then flip default ON with `262K` receipts.
-- **HI2 v7.1 Full KFC (`BlivionIaG/hi2#167`) + `HI2BLOB7` model-loader serving:** Beat rate-matched `v6.2` at every bpw tier on `LFM3-1.7B` & `Muse-Glimmer-1.5-30B`; wire `HI2BLOB7` into `LFM3` (this PR), then `Glimmer` / `DSV4.1`.
+- **HI2 v7 (Full KFC default, validated on `LFM3-1.7B`, `Qwen3.5-9B`, and `Muse-Glimmer-1.5-30B`, `BlivionIaG/hi2#167`):** Beat rate-matched `v6.2` at every bpw tier; wire `HI2BLOB7` into `LFM3` (this PR), then `Glimmer` / `DSV4.1`.
 - **TrellisMX R5 (`1,187 → 1,800+ tok/s` prefill, `55 → 75+ tok/s` decode):** Remove remaining EP skew & `qkv+ffn_sh` floor, cut `m=5` DSpark verify ALU cost.
 - **RDNA1 `--sdma` `<4 MiB` decode blit split:** Follow-up to `#321`.
 - **Native FITQ 2.0 (in progress, post-`#257`, PR TBD):** `fitq2_quant.hsaco` Wave32 RDNA1/2/3 + `fitq2_metal.metallib` Metal 4/NAX + `hix2 test fitq2` + Qwen4 `fitq2_loader.zig` + `MoeExpertPager` offload, followed by Glimmer/Mistral-5 Phase 2 on `Muse-Glimmer-1.5-30B-FITQ2-K6` and `NemoChonk-Flash-422B-FITQ2`.
