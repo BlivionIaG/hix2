@@ -1938,6 +1938,11 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         if constexpr (BN == 128u) {
             __shared__ __attribute__((aligned(16))) uint32_t s_a[32][64];
             __shared__ __attribute__((aligned(16))) uint32_t lds_w[32][136];
+            const Fitq2LanePlan dec_plan = (!M::isPlain8)
+                ? (fitq2_is_v4_template<CodeId>()
+                    ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
+                    : fitq2_make_lane_plan<CodeId>(dec_r, dec_half))
+                : Fitq2LanePlan{0u, 0u};
 
             for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
                 const uint32_t kt_b = kb * 8u;
@@ -1989,9 +1994,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                                 const uint32_t dec_col_lds = tile_loc * 16u + dec_r;
                                 uint32_t q[4] = {0u, 0u, 0u, 0u};
                                 if (dec_tile_r < n_rt_16 && kt_loc_thr < n_kt_kh) {
-                                    const Fitq2LanePlan dec_plan = fitq2_is_v4_template<CodeId>()
-                                        ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
-                                        : fitq2_make_lane_plan<CodeId>(dec_r, dec_half);
                                     if constexpr (fitq2_is_v4_template<CodeId>()) {
                                         fitq2_decode_tile_row_v4<CodeId>(
                                             qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc_thr, dec_r, dec_half, dec_plan, dyn, 0u, q);

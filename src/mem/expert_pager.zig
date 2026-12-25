@@ -721,21 +721,25 @@ pub fn ExpertPager(comptime Format: type) type {
             var dual_stage_cap: usize = 0;
             var perm_total_slots: usize = total_vram_slots;
             var total_norm_exps: usize = 0;
-            for (plan.normal_exp_per_layer) |nl| total_norm_exps += nl;
+            var max_norm_exp: usize = 0;
+            for (plan.normal_exp_per_layer) |nl| {
+                total_norm_exps += nl;
+                max_norm_exp = @max(max_norm_exp, nl);
+            }
             const can_dual_stage = (@hasDecl(Format, "supports_prefill_dual_stage") and Format.supports_prefill_dual_stage) and
                 use_shared and device != null and
                 cfg.layer_weights == null and cfg.vram_slots_per_layer == 0 and
                 !need_disk and disk_fd_opt == null and n_layers >= 4 and
-                total_vram_slots < total_norm_exps and total_vram_slots > 2 * n_exp;
+                total_vram_slots < total_norm_exps and total_vram_slots > 2 * max_norm_exp;
             if (can_dual_stage) {
-                const perm_s = (total_vram_slots - 2 * n_exp) / (n_layers - 2);
-                const rem_s = (total_vram_slots - 2 * n_exp) % (n_layers - 2);
+                const perm_s = (total_vram_slots - 2 * max_norm_exp) / (n_layers - 2);
+                const rem_s = (total_vram_slots - 2 * max_norm_exp) % (n_layers - 2);
                 const cand_perm_total = n_layers * perm_s + rem_s;
                 const cold_total = total_norm_exps -| cand_perm_total;
                 const ram_ok = !non_inclusive or cfg.ram_budget_mb == 0 or
                     (@as(u64, cfg.ram_budget_mb) * 1024 * 1024 >= @as(u64, cold_total) * max_pb);
-                if (perm_s >= min_floor + 4 and perm_s < n_exp and ram_ok) {
-                    dual_stage_cap = n_exp - perm_s;
+                if (perm_s >= min_floor + 4 and perm_s < max_norm_exp and ram_ok) {
+                    dual_stage_cap = max_norm_exp - perm_s;
                     perm_total_slots = cand_perm_total;
                     for (0..n_layers) |l| {
                         vram_slots_per_layer[l] = @min(plan.normal_exp_per_layer[l], perm_s + (if (l < rem_s) @as(usize, 1) else 0));
@@ -876,6 +880,19 @@ pub fn ExpertPager(comptime Format: type) type {
                     .min_slots = @min(plan.normal_exp_per_layer[l], @max(min_floor, (n_v * 92) / 100)),
                 };
                 inited_layers = l + 1;
+            }
+
+            if (device != null and cfg.dev_idx == 0) {
+                var n_outliers: usize = 0;
+                if (plan.outlier_offs) |oo| {
+                    for (oo) |off_val| {
+                        if (off_val != std.math.maxInt(u64)) n_outliers += 1;
+                    }
+                }
+                std.log.info(
+                    "moe_pager init: layers={d} n_exp={d} max_pb={d} min_pb={d} vram_slots={d} n_outliers={d} outlier_bytes={d} dual_stage_cap={d} need_disk={} use_ssd={} ram_mb={d}",
+                    .{ n_layers, n_exp, max_pb, plan.min_pb, total_vram_slots, n_outliers, plan.outlier_total_bytes, dual_stage_cap, need_disk, plan.use_ssd_store, cfg.ram_budget_mb },
+                );
             }
 
             return .{

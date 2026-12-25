@@ -754,8 +754,9 @@ fn submitFitqMoeMatmul(
     else
         expert_mod;
     var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
-    const v4_lo_mask: u32 = if (is_v2 and rk.k.fitq2.has_v4_split) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
-    const v4_hi_mask: u32 = if (is_v2 and rk.k.fitq2.has_v4_split) (mask & FITQ2_V4_HI_CODE_MASK) else 0;
+    const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and (mode == .routed_gemv or mode == .grouped_gemv);
+    const v4_lo_mask: u32 = if (use_v4_for_mode) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
+    const v4_hi_mask: u32 = if (use_v4_for_mode) (mask & FITQ2_V4_HI_CODE_MASK) else 0;
     var dispatch_v4_lo = (@popCount(v4_lo_mask) > 1);
     var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
     if (dispatch_v4_lo) mask &= ~v4_lo_mask;
@@ -1175,9 +1176,11 @@ pub fn submitV5DenseMatmulGroup(
             if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
             const fd0 = op.vh.fitq_desc0;
             const fk = if (is_v2) rk.k.fitq2.forCode(fd0.code) else rk.k.fitq.forCode(fd0.code);
-            const use_v2_multi = is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8;
+            // Only use multi-row GEMV (m4/m8, gy=1, no split-K) when N already saturates all CUs;
+            // smaller-N projections need cta_sk4 (m<=4) or bm16_splitk (m=5..8) to saturate all CUs.
+            const use_v2_multi = is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= cu_count * 4);
             if (m_tokens <= 4 or use_v2_multi) {
-                const use_sk4 = (m_tokens == 1 or !is_v2) and canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
+                const use_sk4 = !use_v2_multi and canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const model_vram_est: u64 = @as(u64, @max(@as(u32, 1), rk.w.mc.num_hidden_layers)) * 128 * 1024 * 1024;
                 const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
@@ -9666,6 +9669,18 @@ fn forwardBatchImpl(
             }
             for (0..w) |r| {
                 try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(0);
+            }
+        }
+        if (m_tot >= 128 and self.w.expert_pager != null) {
+            const ds_cap = if (self.rankAt(0).w.expert_pager) |ep| ep.core.dual_stage_cap else 0;
+            const S = struct {
+                var logged: bool = false;
+            };
+            if (!S.logged) {
+                S.logged = true;
+                std.log.info("qwen4 prefill pager: m_tot={d} use_dual_stage={} dual_stage_cap={d} use_split_graph={}", .{
+                    m_tot, use_dual_stage, ds_cap, use_split_graph,
+                });
             }
         }
         for (0..num_layers) |l| {
