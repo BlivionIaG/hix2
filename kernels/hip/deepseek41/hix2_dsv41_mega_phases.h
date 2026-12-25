@@ -1021,6 +1021,28 @@ __device__ __forceinline__ void ds41_p2p_hier_hop1_store_u4(
     store_nt_u4(&dst4[loc_i], pk);
 }
 
+__device__ __forceinline__ void ds41_p2p_flat_push_u4(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t seq,
+    uint32_t u4_idx,
+    uint4 pk) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+    const uint32_t world = ps->world;
+    if (world <= 1u) return;
+    const uint32_t rank = ps->rank;
+    const uint64_t dst_off4 = (static_cast<uint64_t>(seq & 1u) * world + rank) * (ps->max_bytes >> 4);
+    if ((ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u) {
+        G_PTR(uint4) self_st4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[rank]) + dst_off4;
+        store_nt_u4(&self_st4[u4_idx], pk);
+    } else {
+        for (uint32_t k = 1u; k < world; ++k) {
+            const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
+            G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+            store_nt_u4(&peer4[u4_idx], pk);
+        }
+    }
+}
+
 __device__ __forceinline__ uint32_t p2p_pick_ar_mode(
     G_CPTR(Hix2Ds41MegaState) st,
     uint32_t m_tokens) {
@@ -1033,7 +1055,8 @@ __device__ __forceinline__ uint32_t p2p_pick_ar_mode(
     const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
     const bool aligned8 = ((h & 7u) == 0u) && (((st->routed_out_va | st->shared_out_va | st->delta_va) & 15ull) == 0ull);
     const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
-    if (!host_mb && aligned8 && topo_cfg != 0u && world >= 4u && (world & 1u) == 0u && n_elems >= 256u) {
+    // Use 1-hop flat P2P AR (1 barrier/AR vs 3) for small decode/verify payloads (m=1..8).
+    if (!host_mb && aligned8 && topo_cfg != 0u && world >= 4u && (world & 1u) == 0u && n_elems >= 65536u) {
         const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, ps->rank, topo_cfg);
         if (topo.group_size >= 2u &&
             (topo.group_size & (topo.group_size - 1u)) == 0u &&
@@ -1079,7 +1102,32 @@ __device__ __forceinline__ uint32_t ds41_v6_load_u32_slc(G_CPTR(uint32_t) p) {
 // Compact DeepSeek-V4.1 HI2-2.8bpw Wave32-cooperative tile decoder.
 // Specializes the hot CID set {1, 2, 5, 6, 17, 33, 23} and drops unused {9,10,18,20,25,27}
 // inline arms so sgpr<=96 / vgpr<=128 stay green without falling into generic nounroll loops.
-__device__ __forceinline__ void ds41_v6_decode_tile_w32(
+__device__ __forceinline__ uint32_t ds41_v6_prefetch_wlo(
+    G_CPTR(uint32_t) codes,
+    bool is_soa,
+    bool has_cb3,
+    uint32_t rt,
+    uint32_t nw_soa,
+    uint32_t n_kt,
+    uint32_t kt,
+    uint32_t off_nonsoa,
+    int cid,
+    uint32_t lane) {
+    const uint32_t nw =
+        (cid == 5) ? 22u :
+        (cid == 6) ? 24u :
+        (cid == 2) ? 20u :
+        (cid == 1) ? 16u :
+        (cid == 33) ? 18u :
+        ((cid == 17 && !has_cb3) ? 26u : 0u);
+    if (nw == 0u || lane >= nw) return 0u;
+    G_CPTR(uint32_t) tp = is_soa
+        ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
+        : (codes + off_nonsoa);
+    return ds41_v6_load_u32_slc(tp + (is_soa ? (lane * n_kt) : lane));
+}
+
+__device__ __forceinline__ void ds41_v6_decode_tile_w32_pre(
     G_CPTR(Hix2Hi2V6Desc) desc,
     bool has_cb3,
     bool is_soa,
@@ -1087,41 +1135,36 @@ __device__ __forceinline__ void ds41_v6_decode_tile_w32(
     int cid,
     uint32_t lane,
     uint32_t tile_stride,
+    uint32_t w_lo_pre,
     uint32_t& q0_out,
     uint32_t& q1_out) {
     uint32_t ln = lane;
     asm volatile("" : "+v"(ln));
-    const uint32_t lo_off = is_soa ? (ln * tile_stride) : ln;
     if (cid == 5) {
-        const uint32_t w_lo = (ln < 22u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
-        hix2_v6_decode_cid5_pre(ln, w_lo, q0_out, q1_out);
+        hix2_v6_decode_cid5_pre(ln, w_lo_pre, q0_out, q1_out);
         return;
     }
     if (cid == 6) {
-        const uint32_t w_lo = (ln < 24u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
-        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
+        hix2_v6_decode_cid6_pre(ln, w_lo_pre, q0_out, q1_out);
         return;
     }
     if (cid == 2) {
-        const uint32_t w_lo = (ln < 20u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
-        hix2_v6_decode_cid2_pre(ln, w_lo, q0_out, q1_out);
+        hix2_v6_decode_cid2_pre(ln, w_lo_pre, q0_out, q1_out);
         return;
     }
     if (cid == 1) {
-        const uint32_t w_lo = (ln < 16u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
-        hix2_v6_decode_cid1_pre(ln, w_lo, q0_out, q1_out);
+        hix2_v6_decode_cid1_pre(ln, w_lo_pre, q0_out, q1_out);
         return;
     }
     if (cid == 33) {
-        const uint32_t w_lo = (ln < 18u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
-        hix2_v6_decode_cid33_pre(ln, w_lo, q0_out, q1_out);
+        hix2_v6_decode_cid33_pre(ln, w_lo_pre, q0_out, q1_out);
         return;
     }
     if (cid == 17 && !has_cb3) {
-        const uint32_t w_lo = (ln < 26u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
-        hix2_v6_decode_cid17_pre(ln, w_lo, q0_out, q1_out);
+        hix2_v6_decode_cid17_pre(ln, w_lo_pre, q0_out, q1_out);
         return;
     }
+    const uint32_t lo_off = is_soa ? (ln * tile_stride) : ln;
     if (cid == 23) {
         if (is_soa) {
             q0_out = ds41_v6_load_u32_slc(tile_ptr + static_cast<size_t>(2u * ln) * tile_stride);
@@ -1164,13 +1207,10 @@ __device__ __forceinline__ void v6_eval_tile_m(
     const uint32_t m_cnt_lo = (m_cnt_all < TileM) ? m_cnt_all : TileM;
     #pragma unroll
     for (uint32_t tm = 0u; tm < TileM; ++tm) acc_out[tm] = 0.0f;
+    float acc_ex[(kExtraM > 0u) ? kExtraM : 1u];
     if constexpr (kExtraM > 0u) {
-        if (m_cnt_all > TileM) {
-            #pragma unroll 1
-            for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
-                if (TileM + ex < m_cnt_all) smem.gemv.acc_hi[wave][ex][lane] = 0.0f;
-            }
-        }
+        #pragma unroll
+        for (uint32_t ex = 0u; ex < kExtraM; ++ex) acc_ex[ex] = 0.0f;
     }
 
     const uint32_t n_kt = desc->k_cols >> 4;
@@ -1183,34 +1223,58 @@ __device__ __forceinline__ void v6_eval_tile_m(
     const bool has_bs = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u) && (desc->k_cols >= desc->blk_k);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
 
-    // Single-loop 16-tile LDS metadata batch; re-read cold descriptor fields inside
-    // rare branches (slot==0, has_bs) so verify_* keeps sgpr<=92 and 0v/0s on ROCm 7.14.
-    uint32_t slot = 0u;
-    for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
-        if (!is_soa && slot == 0u) {
+    // Single-loop 1-tile w_lo prefetch + 16-tile LDS metadata batch.
+    // Re-read cold descriptor fields inside rare branches (slot==0, has_bs).
+    auto refill_meta = [&](uint32_t kt_base) __attribute__((always_inline)) {
+        if (lane < 16u) {
             uint8_t raw_c = 0u;
             uint32_t raw_o = 0u;
-            if (lane < 16u) {
-                const uint32_t kt_l = kt + lane * k_step;
-                if (kt_l < n_kt) {
-                    const uint32_t tid_l = rt * n_kt + kt_l;
-                    raw_c = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_l];
-                    raw_o = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_l];
-                }
+            const uint32_t kt_l = kt_base + lane * k_step;
+            if (kt_l < n_kt) {
+                const uint32_t tid_l = rt * n_kt + kt_l;
+                raw_c = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_l];
+                raw_o = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_l];
             }
-            if (lane < 16u) {
-                smem.gemv.m_cid[wave][lane] = raw_c;
-                smem.gemv.m_off[wave][lane] = raw_o;
-            }
-            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            smem.gemv.m_cid[wave][lane] = raw_c;
+            smem.gemv.m_off[wave][lane] = raw_o;
         }
-        const int cid = is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    };
+
+    if (!is_soa) refill_meta(k_off);
+    uint32_t slot = 0u;
+    uint32_t w_pre = ds41_v6_prefetch_wlo(
+        codes, is_soa, has_cb3, rt, nw_soa, n_kt, k_off,
+        is_soa ? 0u : smem.gemv.m_off[wave][0u],
+        is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][0u]),
+        lane);
+    for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
+        const uint32_t w_c = w_pre;
+        const int cid_c = is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]);
+        const uint32_t off_c = is_soa ? 0u : smem.gemv.m_off[wave][slot];
+        const uint32_t kt_n = kt + k_step;
+        const uint32_t slot_n = (slot + 1u) & 15u;
+        if (kt_n < n_kt && (is_soa || slot_n != 0u)) {
+            w_pre = ds41_v6_prefetch_wlo(
+                codes, is_soa, has_cb3, rt, nw_soa, n_kt, kt_n,
+                is_soa ? 0u : smem.gemv.m_off[wave][slot_n],
+                is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][slot_n]),
+                lane);
+        }
         G_CPTR(uint32_t) tp = is_soa
             ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
-            : (codes + smem.gemv.m_off[wave][slot]);
-        slot = (slot + 1u) & 15u;
+            : (codes + off_c);
         uint32_t q0 = 0u, q1 = 0u;
-        ds41_v6_decode_tile_w32(desc, has_cb3, is_soa, tp, cid, lane, tile_stride, q0, q1);
+        ds41_v6_decode_tile_w32_pre(desc, has_cb3, is_soa, tp, cid_c, lane, tile_stride, w_c, q0, q1);
+        if (kt_n < n_kt && !is_soa && slot_n == 0u) {
+            refill_meta(kt_n);
+            w_pre = ds41_v6_prefetch_wlo(
+                codes, false, has_cb3, rt, nw_soa, n_kt, kt_n,
+                smem.gemv.m_off[wave][0u],
+                static_cast<int>(smem.gemv.m_cid[wave][0u]),
+                lane);
+        }
+        if (!is_soa) slot = slot_n;
         float bs = 1.0f;
         if (has_bs) {
             const uint32_t blk_k_b = desc->blk_k;
@@ -1234,7 +1298,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
         }
         if constexpr (kExtraM > 0u) {
             if (m_cnt_all > TileM) {
-                #pragma unroll 1
+                #pragma unroll
                 for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                     if (TileM + ex < m_cnt_all) {
                         const uint32_t m_abs = m_base + TileM + ex;
@@ -1243,11 +1307,20 @@ __device__ __forceinline__ void v6_eval_tile_m(
                             x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
                         int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
                         d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-                        const float cur = smem.gemv.acc_hi[wave][ex][lane];
-                        smem.gemv.acc_hi[wave][ex][lane] = has_bs
-                            ? fmaf(static_cast<float>(d), bs, cur)
-                            : (cur + static_cast<float>(d));
+                        acc_ex[ex] = has_bs
+                            ? fmaf(static_cast<float>(d), bs, acc_ex[ex])
+                            : (acc_ex[ex] + static_cast<float>(d));
                     }
+                }
+            }
+        }
+    }
+    if constexpr (kExtraM > 0u) {
+        if (m_cnt_all > TileM) {
+            #pragma unroll
+            for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                if (TileM + ex < m_cnt_all) {
+                    smem.gemv.acc_hi[wave][ex][lane] = hix2_dpp_add_step<1>(acc_ex[ex]);
                 }
             }
         }
@@ -1633,7 +1706,8 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     #pragma unroll
                     for (uint32_t tm = 0u; tm < kTileM; ++tm) {
                         if (tm < kExtraM && tm < m_cnt_sub) {
-                            acc[tm] = hix2_dpp_add_step<1>(smem.gemv.acc_hi[wave_l][tm][lane_l]);
+                            // hix2_dpp_add_step<1> already applied once after kt loop in v6_eval_tile_m.
+                            acc[tm] = smem.gemv.acc_hi[wave_l][tm][lane_l];
                         } else {
                             acc[tm] = 0.0f;
                         }
@@ -1724,7 +1798,14 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                                 const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
                                 reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[u4_idx] = pk;
                                 if constexpr (IsTp) {
-                                    if (hix2_uniform_u32<false>(lp.p2p_ar1_active) == 2u) {
+                                    const uint32_t ar1_e = hix2_uniform_u32<false>(lp.p2p_ar1_active);
+                                    if (ar1_e == 3u) {
+                                        ds41_p2p_flat_push_u4(
+                                            st_e,
+                                            hix2_uniform_u32<false>(lp.p2p_seq_ar1),
+                                            u4_idx,
+                                            pk);
+                                    } else if (ar1_e == 2u) {
                                         ds41_p2p_hier_hop1_store_u4(
                                             st_e,
                                             hix2_uniform_u32<false>(lp.m_tokens) * h_e,

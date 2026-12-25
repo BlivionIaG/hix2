@@ -12364,8 +12364,12 @@ fn printMegaProfileBuckets(out: anytype, label: []const u8, prof: [32]u64, ticks
 fn printMegaRankSkew(out: anytype, label: []const u8, profs: []const [32]u64, ticks_per_ms: f64) !void {
     if (profs.len <= 1) return;
     const cols = [_]struct { idx: usize, name: []const u8 }{
+        .{ .idx = 3, .name = "qr_kv" },
+        .{ .idx = 9 + 0, .name = "qkv" },
+        .{ .idx = 9 + 1, .name = "wqb" },
         .{ .idx = 4, .name = "comp_idx" },
         .{ .idx = 5, .name = "mla" },
+        .{ .idx = 9 + 5, .name = "wo_a" },
         .{ .idx = 9 + 6, .name = "wo_b" },
         .{ .idx = 9 + 8, .name = "moe_w13" },
         .{ .idx = 9 + 9, .name = "moe_w2" },
