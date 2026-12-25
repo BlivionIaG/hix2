@@ -458,7 +458,7 @@ pub fn main(init: std.process.Init) !void {
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
         const supported_arch = (active_model_cfg.arch == .qwen4_moe);
         const supported_backend = switch (cli.backend_kind) {
-            .kfd_aql, .hip_thin, .metal => true,
+            .kfd_aql, .metal => true,
             else => false,
         };
         if (!supported_arch or !supported_backend) {

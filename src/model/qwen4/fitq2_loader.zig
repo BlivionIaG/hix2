@@ -9,22 +9,26 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
-const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq.zig");
 const fitq2 = @import("../../loader/fitq2.zig");
-const expert_pager = @import("../../mem/expert_pager.zig");
 const types = @import("types.zig");
-const ngram = @import("ngram.zig");
 const util = @import("util").common;
 const weights = @import("weights.zig");
-const fitq_loader = @import("fitq_loader.zig");
+const fitq_common = @import("fitq_common.zig");
 
-pub const QuantBlobShard = fitq_loader.QuantBlobShard;
-const TILE_HW: u32 = 16;
-const FITQ2_MAX_ROT_IN: u32 = 16384;
-const FITQ2_MAX_ROT_OUT: u32 = 128;
+pub const QuantBlobShard = fitq_common.QuantBlobShard;
+
+const v2_codec_opts: fitq_common.CodecOptions = .{
+    .plain8_code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+    .max_rot_in = 16384,
+    .max_rot_out = 128,
+    .flag_base = abi.HIX2_FITQ_FLAG_V2,
+    .scale_is_f32 = true,
+    .pad_unit_in_desc = true,
+    .tag = "fitq2",
+};
 
 /// Extracts the checkpoint folder from either `<dir>` or `<dir>/fitq_manifest.json`.
 pub fn fitq2DirPath(path: []const u8) []const u8 {
@@ -39,35 +43,6 @@ pub fn fitq2DirPath(path: []const u8) []const u8 {
 pub fn isFitq2Path(io: std.Io, path: []const u8) bool {
     if (std.mem.endsWith(u8, path, ".fitq")) return false;
     return fitq2.isDir(io, fitq2DirPath(path)) catch false;
-}
-
-const Fitq2Names = struct {
-    layers: []const u8,
-    experts: []const u8,
-    embedding: []const u8,
-    head: []const u8,
-
-    fn fromMeta(meta: fitq2.JsonNode) !Fitq2Names {
-        const nm = meta.get("names") orelse return error.BadNames;
-        return .{
-            .layers = (nm.get("layers") orelse return error.BadNames).string() orelse return error.BadNames,
-            .experts = (nm.get("experts") orelse return error.BadNames).string() orelse return error.BadNames,
-            .embedding = (nm.get("embedding") orelse return error.BadNames).string() orelse return error.BadNames,
-            .head = (nm.get("head") orelse return error.BadNames).string() orelse return error.BadNames,
-        };
-    }
-};
-
-fn readSignWord(bytes: []const u8, word_idx: usize) u32 {
-    return std.mem.readInt(u32, bytes[word_idx * 4 ..][0..4], .little);
-}
-
-fn sliceSignBitsBytes(allocator: std.mem.Allocator, src_bytes: []const u8, ranges: []const QuantBlobShard.RowRange) ![]u32 {
-    const n_words = src_bytes.len / 4;
-    const words = try allocator.alloc(u32, n_words);
-    defer allocator.free(words);
-    for (0..n_words) |wi| words[wi] = readSignWord(src_bytes, wi);
-    return try fitq_loader.sliceSignBits(allocator, words, ranges);
 }
 
 fn decodeExactDataToF32Alloc(allocator: std.mem.Allocator, dtype: fitq.ExactDType, data: []const u8, elems: usize) ![]f32 {
@@ -97,983 +72,6 @@ fn decodeExactDataToF32Alloc(allocator: std.mem.Allocator, dtype: fitq.ExactDTyp
     return out;
 }
 
-fn decodeRecordToF32Alloc(allocator: std.mem.Allocator, c: *const fitq2.Container, rec: *const fitq2.Record) ![]f32 {
-    if (rec.kind == .exact) {
-        var elems: usize = 1;
-        for (rec.shapeSlice()) |d| elems *= d;
-        return try decodeExactDataToF32Alloc(allocator, rec.dtype orelse return error.BadDType, rec.parts.data, elems);
-    }
-    if (rec.kind != .@"packed" and rec.kind != .plain8) return error.UnsupportedFitqMatrixKind;
-    if (rec.rank != 2) return error.InvalidFitqShape;
-    const n = rec.shape[0];
-    const k = rec.shape[1];
-    const sign_in_bits: []const u8 = if (rec.rot_in > 1) blk: {
-        const sname = rec.sign_in orelse return error.MissingFitqSignIn;
-        const srec = try c.index().lookup(sname, null);
-        if (srec.kind != .signs) return error.InvalidFitqSignIn;
-        break :blk srec.parts.bits;
-    } else &.{};
-    const out_nk = try allocator.alloc(f32, n * k);
-    errdefer allocator.free(out_nk);
-    const scratch_f64 = try allocator.alloc(f64, n * k);
-    defer allocator.free(scratch_f64);
-    const streams_or_u8 = if (rec.kind == .@"packed") rec.parts.streams else rec.parts.u8;
-    fitq2.decodeMatrixOriginal(
-        if (rec.kind == .@"packed") rec.code2 else null,
-        streams_or_u8,
-        rec.parts.s_row,
-        sign_in_bits,
-        rec.parts.out_signs,
-        n,
-        k,
-        rec.rot_in,
-        rec.rot_out,
-        rec.unit32(),
-        out_nk,
-        scratch_f64,
-    );
-    return out_nk;
-}
-
-const ResolvedFitq2Matrix = struct {
-    n_full: u32,
-    k_full: u32,
-    row_ranges_buf: [8]QuantBlobShard.RowRange,
-    row_ranges_len: usize,
-    r_out: u32,
-    k_lo: u32,
-    k_out: u32,
-    needs_reencode_plain8: bool,
-    input_major: bool,
-    code_id: u32,
-    w_words: usize,
-    unit: f32,
-    unit_bits: u32,
-    rot_in: u32,
-    rot_out: u32,
-    flags: u32,
-    sign_in_name: ?[]const u8,
-    s_row_bytes: []const u8,
-    out_signs_bytes: []const u8,
-    qdata_src_bytes: []const u8,
-
-    fn rowRanges(self: *const ResolvedFitq2Matrix) []const QuantBlobShard.RowRange {
-        return self.row_ranges_buf[0..self.row_ranges_len];
-    }
-
-    fn qdataLen(self: *const ResolvedFitq2Matrix) usize {
-        if (self.code_id == abi.HIX2_FITQ_CODE_V2_PLAIN8) {
-            return @as(usize, self.r_out) * self.k_out;
-        }
-        return (@as(usize, self.r_out) / 16) * (@as(usize, self.k_out) / 16) * self.w_words * 4;
-    }
-
-    fn effScaleLen(self: *const ResolvedFitq2Matrix) usize {
-        return @as(usize, self.r_out) * 4;
-    }
-
-    fn signInLen(self: *const ResolvedFitq2Matrix) usize {
-        return if (self.rot_in > 1) ((@as(usize, self.k_out) + 31) / 32) * 4 else 0;
-    }
-
-    fn outSignsLen(self: *const ResolvedFitq2Matrix) usize {
-        return if (self.rot_out > 1) ((@as(usize, self.r_out) + 31) / 32) * 4 else 0;
-    }
-
-    fn toPagerLayout(self: *const ResolvedFitq2Matrix, fixed_sign_in_va: u64, omit_slab_sign_in: bool) expert_pager.FitqSliceLayout {
-        return .{
-            .r_total = self.r_out,
-            .k_cols = self.k_out,
-            .code = self.code_id,
-            .rot_in = self.rot_in,
-            .rot_out = self.rot_out,
-            .flags = self.flags,
-            .unit_bits = self.unit_bits,
-            .fixed_sign_in_va = fixed_sign_in_va,
-            .qdata_len = self.qdataLen(),
-            .eff_scale_len = self.effScaleLen(),
-            .sign_in_len = if (omit_slab_sign_in) 0 else self.signInLen(),
-            .out_signs_len = self.outSignsLen(),
-        };
-    }
-
-    fn resolve(rec: *const fitq2.Record, shard: QuantBlobShard) !ResolvedFitq2Matrix {
-        if (rec.rank != 2) return error.InvalidFitqShape;
-        const n_full: u32 = @intCast(rec.shape[0]);
-        const k_full: u32 = @intCast(rec.shape[1]);
-
-        var row_ranges_buf: [8]QuantBlobShard.RowRange = undefined;
-        var row_ranges_len: usize = 0;
-        var r_out: u32 = n_full;
-        var k_lo: u32 = 0;
-        var k_out: u32 = k_full;
-
-        switch (shard) {
-            .full, .expert_shard => {
-                row_ranges_buf[0] = .{ .row_start = 0, .row_count = n_full };
-                row_ranges_len = 1;
-            },
-            .row_shard => |rs| {
-                if ((rs.row_lo % TILE_HW) != 0 or (rs.row_count % TILE_HW) != 0 or rs.row_lo + rs.row_count > n_full) {
-                    return error.InvalidRowSlice;
-                }
-                row_ranges_buf[0] = .{ .row_start = rs.row_lo, .row_count = rs.row_count };
-                row_ranges_len = 1;
-                r_out = rs.row_count;
-            },
-            .row_ranges => |rrs| {
-                if (rrs.len == 0 or rrs.len > 8) return error.InvalidRowSlice;
-                var sum_r: u32 = 0;
-                for (rrs, 0..) |rg, idx| {
-                    if ((rg.row_start % TILE_HW) != 0 or (rg.row_count % TILE_HW) != 0 or rg.row_start + rg.row_count > n_full) {
-                        return error.InvalidRowSlice;
-                    }
-                    row_ranges_buf[idx] = rg;
-                    sum_r += rg.row_count;
-                }
-                row_ranges_len = rrs.len;
-                r_out = sum_r;
-            },
-            .split_half_row_shard => |shrs| {
-                if ((shrs.half_rows * 2 != n_full) or (shrs.part_off % TILE_HW) != 0 or (shrs.part_len % TILE_HW) != 0 or shrs.part_off + shrs.part_len > shrs.half_rows) {
-                    return error.InvalidRowSlice;
-                }
-                if (shrs.part_off == 0 and shrs.part_len == shrs.half_rows) {
-                    row_ranges_buf[0] = .{ .row_start = 0, .row_count = n_full };
-                    row_ranges_len = 1;
-                } else {
-                    row_ranges_buf[0] = .{ .row_start = shrs.part_off, .row_count = shrs.part_len };
-                    row_ranges_buf[1] = .{ .row_start = shrs.half_rows + shrs.part_off, .row_count = shrs.part_len };
-                    row_ranges_len = 2;
-                }
-                r_out = shrs.part_len * 2;
-            },
-            .k_shard => |ks| {
-                if ((ks.k_lo % TILE_HW) != 0 or (ks.k_slice % TILE_HW) != 0 or ks.k_lo + ks.k_slice > k_full) {
-                    return error.InvalidKSlice;
-                }
-                row_ranges_buf[0] = .{ .row_start = 0, .row_count = n_full };
-                row_ranges_len = 1;
-                k_lo = ks.k_lo;
-                k_out = ks.k_slice;
-            },
-        }
-
-        if ((r_out % TILE_HW) != 0 or (k_out % TILE_HW) != 0) return error.InvalidFitqShape;
-
-        const row_ranges = row_ranges_buf[0..row_ranges_len];
-        var code_id: u32 = abi.HIX2_FITQ_CODE_V2_PLAIN8;
-        var w_words: usize = 0;
-        var unit: f32 = 1.0;
-        var unit_bits: u32 = 0;
-        var rot_in: u32 = 1;
-        var rot_out: u32 = 1;
-        var input_major: bool = false;
-        var sign_in_name: ?[]const u8 = null;
-        var s_row_bytes: []const u8 = &.{};
-        var out_signs_bytes: []const u8 = &.{};
-        var qdata_src_bytes: []const u8 = &.{};
-        var needs_reencode = false;
-
-        switch (rec.kind) {
-            .exact => needs_reencode = true,
-            .@"packed" => {
-                const c2 = rec.code2 orelse return error.BadCode;
-                code_id = c2.abiCode();
-                w_words = c2.spec().W;
-                unit = rec.unit32();
-                unit_bits = @bitCast(unit);
-                rot_in = @intCast(rec.rot_in);
-                rot_out = @intCast(rec.rot_out);
-                input_major = rec.input_major;
-                sign_in_name = rec.sign_in;
-                s_row_bytes = rec.parts.s_row;
-                out_signs_bytes = rec.parts.out_signs;
-                qdata_src_bytes = rec.parts.streams;
-            },
-            .plain8 => {
-                code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8;
-                rot_in = @intCast(rec.rot_in);
-                rot_out = @intCast(rec.rot_out);
-                sign_in_name = rec.sign_in;
-                s_row_bytes = rec.parts.s_row;
-                out_signs_bytes = rec.parts.out_signs;
-                qdata_src_bytes = rec.parts.u8;
-            },
-            else => return error.UnsupportedFitqMatrixKind,
-        }
-
-        if (!needs_reencode) {
-            const out_rot_straddle = rot_out > 1 and blk_or: {
-                for (row_ranges) |rg| {
-                    if ((rg.row_start % rot_out) != 0 or (rg.row_count % rot_out) != 0) break :blk_or true;
-                }
-                break :blk_or false;
-            };
-            const in_rot_straddle = rot_in > 1 and ((k_lo % rot_in) != 0 or (k_out % rot_in) != 0);
-            if (rot_in > FITQ2_MAX_ROT_IN or rot_out > FITQ2_MAX_ROT_OUT or in_rot_straddle or out_rot_straddle) {
-                needs_reencode = true;
-                code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8;
-                w_words = 0;
-                unit = 1.0;
-                unit_bits = 0;
-                rot_in = 1;
-                rot_out = 1;
-                input_major = false;
-                sign_in_name = null;
-                out_signs_bytes = &.{};
-            }
-        }
-
-        var flags: u32 = abi.HIX2_FITQ_FLAG_V2;
-        if (input_major and code_id != abi.HIX2_FITQ_CODE_V2_PLAIN8) flags |= abi.HIX2_FITQ_FLAG_INPUT_MAJOR;
-        if (rot_out > 1) flags |= abi.HIX2_FITQ_FLAG_OUT_ROT;
-
-        return .{
-            .n_full = n_full,
-            .k_full = k_full,
-            .row_ranges_buf = row_ranges_buf,
-            .row_ranges_len = row_ranges_len,
-            .r_out = r_out,
-            .k_lo = k_lo,
-            .k_out = k_out,
-            .needs_reencode_plain8 = needs_reencode,
-            .input_major = input_major,
-            .code_id = code_id,
-            .w_words = w_words,
-            .unit = unit,
-            .unit_bits = unit_bits,
-            .rot_in = rot_in,
-            .rot_out = rot_out,
-            .flags = flags,
-            .sign_in_name = sign_in_name,
-            .s_row_bytes = s_row_bytes,
-            .out_signs_bytes = out_signs_bytes,
-            .qdata_src_bytes = qdata_src_bytes,
-        };
-    }
-};
-
-fn encodeF32SliceToPlain8Buffers(
-    full_f32: []const f32,
-    plan: *const ResolvedFitq2Matrix,
-    q_u8_dst: []u8,
-    eff_sc_dst: []u8,
-) void {
-    var row_dst: usize = 0;
-    for (plan.rowRanges()) |rg| {
-        for (0..rg.row_count) |ri| {
-            const r_src = rg.row_start + ri;
-            const src_row = full_f32[@as(usize, r_src) * plan.k_full + plan.k_lo ..][0..plan.k_out];
-            var amax: f32 = 0.0;
-            for (src_row) |v| amax = @max(amax, @abs(v));
-            const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
-            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-            std.mem.writeInt(u32, eff_sc_dst[row_dst * 4 ..][0..4], @bitCast(sc), .little);
-            const dst_row = q_u8_dst[row_dst * plan.k_out ..][0..plan.k_out];
-            for (src_row, 0..) |v, c| {
-                const q_i = @as(i32, @intFromFloat(@round(v * inv)));
-                const clamped: i8 = @intCast(std.math.clamp(q_i, -127, 127));
-                dst_row[c] = @as(u8, @bitCast(clamped)) ^ 0x80;
-            }
-            row_dst += 1;
-        }
-    }
-}
-
-fn fillEffScaleBytes(plan: *const ResolvedFitq2Matrix, eff_sc_dst: []u8) !void {
-    if (plan.s_row_bytes.len < @as(usize, plan.n_full) * 4 or eff_sc_dst.len != plan.effScaleLen()) {
-        return error.InvalidFitqShape;
-    }
-    var off_dst: usize = 0;
-    for (plan.rowRanges()) |rg| {
-        const byte_len = @as(usize, rg.row_count) * 4;
-        @memcpy(eff_sc_dst[off_dst..][0..byte_len], plan.s_row_bytes[@as(usize, rg.row_start) * 4 ..][0..byte_len]);
-        off_dst += byte_len;
-    }
-}
-
-fn copySignInBytes(
-    allocator: std.mem.Allocator,
-    c: *const fitq2.Container,
-    plan: *const ResolvedFitq2Matrix,
-    sign_in_dst: []u8,
-) !void {
-    if (plan.rot_in <= 1 or sign_in_dst.len == 0) return;
-    const sname = plan.sign_in_name orelse return error.MissingFitqSignIn;
-    const srec = try c.index().lookup(sname, null);
-    if (srec.kind != .signs) return error.InvalidFitqSignIn;
-    const sliced = try sliceSignBitsBytes(allocator, srec.parts.bits, &.{.{ .row_start = plan.k_lo, .row_count = plan.k_out }});
-    defer allocator.free(sliced);
-    const bytes = std.mem.sliceAsBytes(sliced);
-    if (bytes.len != sign_in_dst.len) return error.InvalidFitqSigns;
-    @memcpy(sign_in_dst, bytes);
-}
-
-fn copyOutSignsBytes(
-    allocator: std.mem.Allocator,
-    plan: *const ResolvedFitq2Matrix,
-    out_signs_dst: []u8,
-) !void {
-    if (plan.rot_out <= 1 or out_signs_dst.len == 0) return;
-    const sliced = try sliceSignBitsBytes(allocator, plan.out_signs_bytes, plan.rowRanges());
-    defer allocator.free(sliced);
-    const bytes = std.mem.sliceAsBytes(sliced);
-    if (bytes.len != out_signs_dst.len) return error.InvalidFitqSigns;
-    @memcpy(out_signs_dst, bytes);
-}
-
-fn copyQdataBytes(plan: *const ResolvedFitq2Matrix, qdata_dst: []u8) !void {
-    const src = plan.qdata_src_bytes;
-    const row_ranges = plan.rowRanges();
-    if (plan.code_id == abi.HIX2_FITQ_CODE_V2_PLAIN8) {
-        if (plan.k_lo == 0 and plan.k_out == plan.k_full and row_ranges.len == 1 and row_ranges[0].row_start == 0 and row_ranges[0].row_count == plan.n_full) {
-            if (src.len != qdata_dst.len) return error.InvalidFitqShape;
-            @memcpy(qdata_dst, src);
-            return;
-        }
-        var row_dst: usize = 0;
-        for (row_ranges) |rg| {
-            for (0..rg.row_count) |ri| {
-                const r_src = rg.row_start + ri;
-                @memcpy(qdata_dst[row_dst * plan.k_out ..][0..plan.k_out], src[@as(usize, r_src) * plan.k_full + plan.k_lo ..][0..plan.k_out]);
-                row_dst += 1;
-            }
-        }
-        return;
-    }
-
-    const tile_bytes = plan.w_words * 4;
-    const k_tiles_full: usize = plan.k_full / 16;
-    const k_tiles_out: usize = plan.k_out / 16;
-    const kt_lo: usize = plan.k_lo / 16;
-    const n_rt_full: usize = plan.n_full / 16;
-    const n_rt_out: usize = plan.r_out / 16;
-
-    if (plan.k_lo == 0 and plan.k_out == plan.k_full and row_ranges.len == 1 and row_ranges[0].row_start == 0 and row_ranges[0].row_count == plan.n_full) {
-        if (src.len != qdata_dst.len) return error.InvalidFitqShape;
-        @memcpy(qdata_dst, src);
-        return;
-    }
-
-    if (plan.input_major) {
-        // Input-major layout [k_tiles, r_tiles, W]: k_shard across all rows is a single contiguous span.
-        if (row_ranges.len == 1 and row_ranges[0].row_start == 0 and row_ranges[0].row_count == plan.n_full) {
-            const k_slab_bytes = n_rt_full * tile_bytes;
-            @memcpy(qdata_dst, src[kt_lo * k_slab_bytes ..][0 .. k_tiles_out * k_slab_bytes]);
-            return;
-        }
-        for (0..k_tiles_out) |kt_idx| {
-            const kt_src = kt_lo + kt_idx;
-            var rt_dst: usize = 0;
-            for (row_ranges) |rg| {
-                const rt0 = rg.row_start / 16;
-                const rt_cnt = rg.row_count / 16;
-                const src_off = (kt_src * n_rt_full + rt0) * tile_bytes;
-                const dst_off = (kt_idx * n_rt_out + rt_dst) * tile_bytes;
-                @memcpy(qdata_dst[dst_off..][0 .. rt_cnt * tile_bytes], src[src_off..][0 .. rt_cnt * tile_bytes]);
-                rt_dst += rt_cnt;
-            }
-        }
-        return;
-    }
-
-    var rt_dst: usize = 0;
-    for (row_ranges) |rg| {
-        const rt0 = rg.row_start / 16;
-        const rt_cnt = rg.row_count / 16;
-        if (plan.k_lo == 0 and plan.k_out == plan.k_full) {
-            const row_tile_bytes = k_tiles_full * tile_bytes;
-            @memcpy(qdata_dst[rt_dst * row_tile_bytes ..][0 .. rt_cnt * row_tile_bytes], src[rt0 * row_tile_bytes ..][0 .. rt_cnt * row_tile_bytes]);
-            rt_dst += rt_cnt;
-        } else {
-            const copy_bytes = k_tiles_out * tile_bytes;
-            for (0..rt_cnt) |tri| {
-                const src_off = ((rt0 + tri) * k_tiles_full + kt_lo) * tile_bytes;
-                const dst_off = rt_dst * k_tiles_out * tile_bytes;
-                @memcpy(qdata_dst[dst_off..][0..copy_bytes], src[src_off..][0..copy_bytes]);
-                rt_dst += 1;
-            }
-        }
-    }
-}
-
-fn copyFitq2SliceIntoSlab(
-    allocator: std.mem.Allocator,
-    c: *const fitq2.Container,
-    rec: *const fitq2.Record,
-    plan: *const ResolvedFitq2Matrix,
-    qdata_dst: []u8,
-    eff_scale_dst: []u8,
-    sign_in_dst: []u8,
-    out_signs_dst: []u8,
-) !void {
-    if (plan.needs_reencode_plain8) {
-        const full_f32 = try decodeRecordToF32Alloc(allocator, c, rec);
-        defer allocator.free(full_f32);
-        encodeF32SliceToPlain8Buffers(full_f32, plan, qdata_dst, eff_scale_dst);
-        return;
-    }
-    try fillEffScaleBytes(plan, eff_scale_dst);
-    try copySignInBytes(allocator, c, plan, sign_in_dst);
-    try copyOutSignsBytes(allocator, plan, out_signs_dst);
-    try copyQdataBytes(plan, qdata_dst);
-}
-
-fn quantizeRowI8WithF16Scale(row: []const f32, i8_dst: []u8) u16 {
-    var amax: f32 = 0.0;
-    for (row) |v| amax = @max(amax, @abs(v));
-    const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
-    const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-    for (row, 0..) |v, col| {
-        const qi: i32 = @intFromFloat(@round(v * inv));
-        const cl: i8 = @intCast(std.math.clamp(qi, -127, 127));
-        i8_dst[col] = @bitCast(cl);
-    }
-    return @bitCast(@as(f16, @floatCast(sc)));
-}
-
-const Fitq2Ctx = struct {
-    allocator: std.mem.Allocator,
-    device: hal.DeviceHAL,
-    dev_idx: u32,
-    sh: types.Qwen4ShardingPlan,
-    mc: model_config.ModelConfig,
-    c: *const fitq2.Container,
-    names: Fitq2Names,
-    arena: *arena_mod.VramArena,
-    sign_cache: std.StringHashMap(arena_mod.VramSlice),
-    upload_ns: u64 = 0,
-    host_embed: bool = false,
-    host_embed_buf: ?hal.GpuBuf = null,
-
-    fn uploadSlice(self: *Fitq2Ctx, bytes: []const u8, alignment: usize) !arena_mod.VramSlice {
-        const sl = try self.arena.alloc(@max(bytes.len, 64), alignment);
-        const t0 = util.nowNs();
-        if (bytes.len > 0) try self.device.copyH2D(self.arena.buf, sl.offset, bytes);
-        self.upload_ns += @intCast(@max(@as(i128, 0), util.nowNs() - t0));
-        return sl;
-    }
-
-    fn requireRecord(self: *const Fitq2Ctx, name: []const u8) !*const fitq2.Record {
-        return try self.c.index().lookup(name, null);
-    }
-
-    fn requireFirstRecord(self: *const Fitq2Ctx, candidates: []const []const u8) ![]const u8 {
-        for (candidates) |cand| {
-            if (self.c.record(cand) != null) return cand;
-        }
-        return error.BadParts;
-    }
-
-    fn layerName(self: *const Fitq2Ctx, buf: []u8, layer_idx: usize, suffix: []const u8) ![]const u8 {
-        return std.fmt.bufPrint(buf, "{s}{d}.{s}", .{ self.names.layers, layer_idx, suffix });
-    }
-
-    fn decodeToF16Alloc(self: *const Fitq2Ctx, name: []const u8) ![]u16 {
-        const rec = try self.requireRecord(name);
-        const vals = try decodeRecordToF32Alloc(self.allocator, self.c, rec);
-        defer self.allocator.free(vals);
-        const out = try self.allocator.alloc(u16, vals.len);
-        for (vals, 0..) |v, i| out[i] = @bitCast(@as(f16, @floatCast(v)));
-        return out;
-    }
-
-    fn decodeVectorToF16Slice(self: *Fitq2Ctx, name: []const u8, elem_off: usize, elem_count: usize) !arena_mod.VramSlice {
-        const f16_vals = try self.decodeToF16Alloc(name);
-        defer self.allocator.free(f16_vals);
-        if (elem_off + elem_count > f16_vals.len) return error.ShapeMismatch;
-        return try self.uploadSlice(std.mem.sliceAsBytes(f16_vals[elem_off..][0..elem_count]), 128);
-    }
-
-    fn uploadExactOrConvertedF16(self: *Fitq2Ctx, name: []const u8) !arena_mod.VramSlice {
-        const f16_vals = try self.decodeToF16Alloc(name);
-        defer self.allocator.free(f16_vals);
-        return try self.uploadSlice(std.mem.sliceAsBytes(f16_vals), 128);
-    }
-
-    fn uploadExactF32Range(self: *Fitq2Ctx, name: []const u8, elem_off: usize, elem_count: usize) !arena_mod.VramSlice {
-        const rec = try self.requireRecord(name);
-        const vals = try decodeRecordToF32Alloc(self.allocator, self.c, rec);
-        defer self.allocator.free(vals);
-        if (elem_off + elem_count > vals.len) return error.ShapeMismatch;
-        return try self.uploadSlice(std.mem.sliceAsBytes(vals[elem_off..][0..elem_count]), 128);
-    }
-
-    fn decodeExactI64Alloc(self: *const Fitq2Ctx, name: []const u8) ![]i64 {
-        const rec = try self.requireRecord(name);
-        if (rec.kind != .exact) return error.UnexpectedFitqKind;
-        if ((rec.dtype orelse return error.BadDType) != .I64) return error.UnexpectedFitqDtype;
-        const n = rec.parts.data.len / 8;
-        const out = try self.allocator.alloc(i64, n);
-        for (0..n) |i| out[i] = std.mem.readInt(i64, rec.parts.data[i * 8 ..][0..8], .little);
-        return out;
-    }
-
-    fn uploadSignIn(self: *Fitq2Ctx, sign_name: ?[]const u8, k_lo: u32, k_slice: u32, rot_in: u32) !u64 {
-        if (rot_in <= 1) return 0;
-        const sname = sign_name orelse return error.MissingFitqSignIn;
-        const srec = try self.requireRecord(sname);
-        if (srec.kind != .signs) return error.InvalidFitqSignIn;
-        const k_full: u32 = @intCast(srec.shape[0]);
-        if (k_lo == 0 and k_slice == k_full) {
-            if (self.sign_cache.get(srec.name)) |sl| return sl.va;
-            const sl = try self.uploadSlice(srec.parts.bits, 64);
-            try self.sign_cache.put(srec.name, sl);
-            return sl.va;
-        }
-        const sliced = try sliceSignBitsBytes(self.allocator, srec.parts.bits, &.{.{ .row_start = k_lo, .row_count = k_slice }});
-        defer self.allocator.free(sliced);
-        const sl = try self.uploadSlice(std.mem.sliceAsBytes(sliced), 64);
-        return sl.va;
-    }
-
-    fn uploadHcProjectionWithI8(
-        self: *Fitq2Ctx,
-        kind: enum { down, up },
-        name: []const u8,
-        want_i8: bool,
-    ) !struct { f16_slice: arena_mod.VramSlice, i8_slice: arena_mod.VramSlice, sc_slice: arena_mod.VramSlice } {
-        const HC: usize = @intCast(self.mc.hc_count);
-        const H: usize = @intCast(self.mc.hidden_size);
-        const R_hc: usize = @intCast(self.mc.hc_lowrank);
-        const HCH: usize = HC * H;
-        const full_f16 = try self.decodeToF16Alloc(name);
-        defer self.allocator.free(full_f16);
-        const raw = std.mem.sliceAsBytes(full_f16);
-
-        var owned: ?[]u8 = null;
-        defer if (owned) |b| self.allocator.free(b);
-        var f16_bytes: []const u8 = undefined;
-        var n_rows: usize = undefined;
-        var k_cols: usize = undefined;
-        switch (kind) {
-            .down => {
-                const R_loc: usize = if (self.sh.hc_sharded) @intCast(self.sh.hc_r_local) else R_hc;
-                const row_bytes: usize = HCH * 2;
-                const byte_off: usize = if (self.sh.hc_sharded) @as(usize, self.sh.hc_r_off) * row_bytes else 0;
-                const byte_len: usize = R_loc * row_bytes;
-                if (byte_off + byte_len > raw.len) return error.ShapeMismatch;
-                f16_bytes = raw[byte_off..][0..byte_len];
-                n_rows = R_loc;
-                k_cols = HCH;
-            },
-            .up => {
-                if (raw.len != HC * H * R_hc * 2) return error.ShapeMismatch;
-                if (!self.sh.hc_sharded) {
-                    f16_bytes = raw;
-                    n_rows = HC * H;
-                    k_cols = R_hc;
-                } else {
-                    const H_loc: usize = @intCast(self.sh.hc_h_local);
-                    const chunk_bytes: usize = H_loc * R_hc * 2;
-                    const src_chan_bytes: usize = H * R_hc * 2;
-                    const off_bytes: usize = @as(usize, self.sh.hc_h_off) * R_hc * 2;
-                    const dst = try self.allocator.alloc(u8, HC * chunk_bytes);
-                    owned = dst;
-                    for (0..HC) |c| {
-                        @memcpy(dst[c * chunk_bytes ..][0..chunk_bytes], raw[c * src_chan_bytes + off_bytes ..][0..chunk_bytes]);
-                    }
-                    f16_bytes = dst;
-                    n_rows = HC * H_loc;
-                    k_cols = R_hc;
-                }
-            },
-        }
-        const empty = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
-        const f16_sl = try self.uploadSlice(f16_bytes, 128);
-        if (!want_i8) return .{ .f16_slice = f16_sl, .i8_slice = empty, .sc_slice = empty };
-
-        const i8_buf = try self.allocator.alloc(u8, n_rows * k_cols);
-        defer self.allocator.free(i8_buf);
-        const sc_buf = try self.allocator.alloc(f32, n_rows);
-        defer self.allocator.free(sc_buf);
-        const f16_u16 = @as([*]const u16, @ptrCast(@alignCast(f16_bytes.ptr)))[0 .. f16_bytes.len / 2];
-        for (0..n_rows) |r| {
-            var amax: f32 = 0.0;
-            const row = f16_u16[r * k_cols ..][0..k_cols];
-            for (row) |h| amax = @max(amax, @abs(fitq.f16ToF32(h)));
-            const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
-            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-            sc_buf[r] = sc;
-            for (row, 0..) |h, col| {
-                const q_i = @as(i32, @intFromFloat(@round(fitq.f16ToF32(h) * inv)));
-                const clamped: i8 = @intCast(std.math.clamp(q_i, -127, 127));
-                i8_buf[r * k_cols + col] = @bitCast(clamped);
-            }
-        }
-        return .{
-            .f16_slice = f16_sl,
-            .i8_slice = try self.uploadSlice(i8_buf, 128),
-            .sc_slice = try self.uploadSlice(std.mem.sliceAsBytes(sc_buf), 128),
-        };
-    }
-
-    fn uploadGdnConv1dShard(self: *Fitq2Ctx, name: []const u8, kernel_size: u32) !arena_mod.VramSlice {
-        const f16_vals = try self.decodeToF16Alloc(name);
-        defer self.allocator.free(f16_vals);
-        const bytes = std.mem.sliceAsBytes(f16_vals);
-        if (self.sh.tp_world == 1) return try self.uploadSlice(bytes, 128);
-        const row_bytes: usize = @as(usize, kernel_size) * 2;
-        const dst = try self.allocator.alloc(u8, @as(usize, self.sh.c_gdn_local) * row_bytes);
-        defer self.allocator.free(dst);
-        const q_off = @as(usize, self.sh.gdn_q_row_off) * row_bytes;
-        const k_off = @as(usize, self.sh.gdn_k_row_off) * row_bytes;
-        const v_off = @as(usize, self.sh.gdn_v_row_off) * row_bytes;
-        const q_len = @as(usize, self.sh.k_dim_local) * row_bytes;
-        const v_len = @as(usize, self.sh.v_dim_local) * row_bytes;
-        if (q_off + q_len > bytes.len or k_off + q_len > bytes.len or v_off + v_len > bytes.len) {
-            return error.ShapeMismatch;
-        }
-        @memcpy(dst[0..q_len], bytes[q_off..][0..q_len]);
-        @memcpy(dst[q_len..][0..q_len], bytes[k_off..][0..q_len]);
-        @memcpy(dst[2 * q_len ..][0..v_len], bytes[v_off..][0..v_len]);
-        return try self.uploadSlice(dst, 128);
-    }
-
-    fn v5MirrorFromFitqDesc(df: abi.Hix2FitqDesc) abi.Hix2Hi2V5Desc {
-        var d5 = std.mem.zeroes(abi.Hix2Hi2V5Desc);
-        d5.row_scale_va = df.eff_scale_va;
-        d5.r_total = df.r_total;
-        d5.k_cols = df.k_cols;
-        d5.rot_in = @intCast(df.rot_in);
-        d5.rot_out = @intCast(df.rot_out);
-        return d5;
-    }
-
-    fn buildSingleMatrixDesc(self: *Fitq2Ctx, rec: *const fitq2.Record, shard: QuantBlobShard) !abi.Hix2FitqDesc {
-        const plan = try ResolvedFitq2Matrix.resolve(rec, shard);
-        if (plan.needs_reencode_plain8) {
-            const full_f32 = try decodeRecordToF32Alloc(self.allocator, self.c, rec);
-            defer self.allocator.free(full_f32);
-            const q_u8 = try self.allocator.alloc(u8, plan.qdataLen());
-            defer self.allocator.free(q_u8);
-            const eff_bytes = try self.allocator.alloc(u8, plan.effScaleLen());
-            defer self.allocator.free(eff_bytes);
-            encodeF32SliceToPlain8Buffers(full_f32, &plan, q_u8, eff_bytes);
-            const q_sl = try self.uploadSlice(q_u8, 64);
-            const eff_sl = try self.uploadSlice(eff_bytes, 64);
-            return .{
-                .qdata_va = q_sl.va,
-                .eff_scale_va = eff_sl.va,
-                .sign_in_va = 0,
-                .out_signs_va = 0,
-                .r_total = plan.r_out,
-                .k_cols = plan.k_out,
-                .code = abi.HIX2_FITQ_CODE_V2_PLAIN8,
-                .rot_in = 1,
-                .rot_out = 1,
-                .flags = abi.HIX2_FITQ_FLAG_V2,
-                .pad = .{ 0, 0 },
-            };
-        }
-
-        const q_buf = try self.allocator.alloc(u8, plan.qdataLen());
-        defer self.allocator.free(q_buf);
-        try copyQdataBytes(&plan, q_buf);
-        const q_sl = try self.uploadSlice(q_buf, 64);
-
-        const eff_buf = try self.allocator.alloc(u8, plan.effScaleLen());
-        defer self.allocator.free(eff_buf);
-        try fillEffScaleBytes(&plan, eff_buf);
-        const eff_sl = try self.uploadSlice(eff_buf, 64);
-
-        const sign_in_va = try self.uploadSignIn(plan.sign_in_name, plan.k_lo, plan.k_out, plan.rot_in);
-        const out_signs_va: u64 = if (plan.rot_out > 1) blk_os: {
-            const os_buf = try self.allocator.alloc(u8, plan.outSignsLen());
-            defer self.allocator.free(os_buf);
-            try copyOutSignsBytes(self.allocator, &plan, os_buf);
-            const os_sl = try self.uploadSlice(os_buf, 64);
-            break :blk_os os_sl.va;
-        } else 0;
-
-        return .{
-            .qdata_va = q_sl.va,
-            .eff_scale_va = eff_sl.va,
-            .sign_in_va = sign_in_va,
-            .out_signs_va = out_signs_va,
-            .r_total = plan.r_out,
-            .k_cols = plan.k_out,
-            .code = plan.code_id,
-            .rot_in = plan.rot_in,
-            .rot_out = plan.rot_out,
-            .flags = plan.flags,
-            .pad = .{ plan.unit_bits, 0 },
-        };
-    }
-
-    fn uploadMatrix(
-        self: *Fitq2Ctx,
-        name: []const u8,
-        exp_rows: u32,
-        exp_cols: u32,
-        exact_rows: bool,
-        shard: QuantBlobShard,
-    ) !types.V5WeightHandle {
-        const rec = try self.requireRecord(name);
-        if (rec.rank != 2 or rec.shape[1] != exp_cols) return error.InvalidFitqShape;
-        if (exact_rows) {
-            if (rec.shape[0] != exp_rows) return error.InvalidFitqShape;
-        } else if (rec.shape[0] < exp_rows) {
-            return error.InvalidFitqShape;
-        }
-        const df = try self.buildSingleMatrixDesc(rec, shard);
-        const desc_sl = try self.uploadSlice(std.mem.asBytes(&df), 64);
-        return .{
-            .version = .fitq,
-            .blob = .{ .va = df.qdata_va, .offset = 0, .size = 0 },
-            .descs = desc_sl,
-            .desc0 = v5MirrorFromFitqDesc(df),
-            .fitq_desc0 = df,
-            .fitq_code_mask = @as(u32, 1) << @intCast(df.code),
-            .fitq_has_out_rot = (df.rot_out > 1),
-            .num_slices = 1,
-            .needs_pair_quant = false,
-        };
-    }
-
-    fn expertName(self: *const Fitq2Ctx, buf: []u8, layer_idx: usize, eid: usize, is_w13: bool) ![]const u8 {
-        const leaf = if (is_w13) "gate_up" else "down";
-        return std.fmt.bufPrint(buf, "{s}{d}.{s}.{d}.{s}", .{ self.names.layers, layer_idx, self.names.experts, eid, leaf });
-    }
-
-    fn initOffloadedExpertsHandle(
-        self: *Fitq2Ctx,
-        layer_idx: usize,
-        is_w13: bool,
-        shard: QuantBlobShard,
-        layouts: []expert_pager.FitqExpertLayout,
-    ) !types.V5WeightHandle {
-        const exp_count: usize = @intCast(self.mc.n_routed_experts);
-        if (layouts.len != exp_count) return error.InvalidShape;
-        const host_descs = try self.allocator.alloc(abi.Hix2FitqDesc, exp_count);
-        defer self.allocator.free(host_descs);
-        const exp_r: u64 = if (is_w13) 2 * @as(u64, self.mc.intermediate_size) else @as(u64, self.mc.hidden_size);
-        const exp_c: u64 = if (is_w13) @as(u64, self.mc.hidden_size) else @as(u64, self.mc.intermediate_size);
-
-        var code_mask: u32 = 0;
-        var has_out_rot = false;
-        var shared_w13_sign_in_va: u64 = 0;
-        var nbuf: [256]u8 = undefined;
-        for (0..exp_count) |i| {
-            const ename = try self.expertName(&nbuf, layer_idx, i, is_w13);
-            const rec = try self.requireRecord(ename);
-            if (rec.rank != 2 or rec.shape[0] != exp_r or rec.shape[1] != exp_c) return error.InvalidFitqShape;
-            const plan = try ResolvedFitq2Matrix.resolve(rec, shard);
-            const sign_in_va: u64 = if (is_w13) blk_si: {
-                if (plan.rot_in <= 1) break :blk_si 0;
-                if (shared_w13_sign_in_va == 0) {
-                    shared_w13_sign_in_va = try self.uploadSignIn(plan.sign_in_name, plan.k_lo, plan.k_out, plan.rot_in);
-                }
-                break :blk_si shared_w13_sign_in_va;
-            } else 0;
-
-            if (is_w13 and i > 0 and plan.rot_in != host_descs[0].rot_in) {
-                return error.UnsupportedFitqRotationBlock;
-            }
-            if (plan.rot_out > 1) has_out_rot = true;
-            host_descs[i] = .{
-                .qdata_va = 0,
-                .eff_scale_va = 0,
-                .sign_in_va = sign_in_va,
-                .out_signs_va = 0,
-                .r_total = plan.r_out,
-                .k_cols = plan.k_out,
-                .code = plan.code_id,
-                .rot_in = plan.rot_in,
-                .rot_out = plan.rot_out,
-                .flags = plan.flags,
-                .pad = .{ plan.unit_bits, 0 },
-            };
-            code_mask |= @as(u32, 1) << @intCast(plan.code_id);
-            if (is_w13) {
-                layouts[i].w13 = plan.toPagerLayout(sign_in_va, true);
-            } else {
-                layouts[i].w2 = plan.toPagerLayout(0, false);
-            }
-        }
-        const descs_sl = try self.uploadSlice(std.mem.sliceAsBytes(host_descs), 64);
-        const d0 = host_descs[0];
-        return .{
-            .version = .fitq,
-            .blob = .{ .va = 0, .offset = 0, .size = 0 },
-            .descs = descs_sl,
-            .desc0 = v5MirrorFromFitqDesc(d0),
-            .fitq_desc0 = d0,
-            .fitq_code_mask = code_mask,
-            .fitq_has_out_rot = has_out_rot,
-            .num_slices = @intCast(exp_count),
-            .needs_pair_quant = false,
-        };
-    }
-
-    fn uploadExperts(self: *Fitq2Ctx, layer_idx: usize, is_w13: bool, shard: QuantBlobShard) !types.V5WeightHandle {
-        const total_exp: u32 = self.mc.n_routed_experts;
-        var ep_world: u32 = 1;
-        var ep_rank: u32 = 0;
-        var exp_count: u32 = total_exp;
-        if (shard == .expert_shard) {
-            const es = shard.expert_shard;
-            if (es.ep_world > 1) {
-                if ((total_exp % es.ep_world) != 0) return error.InvalidShape;
-                ep_world = es.ep_world;
-                ep_rank = es.ep_rank;
-                exp_count = total_exp / es.ep_world;
-            }
-        }
-        const host_descs = try self.allocator.alloc(abi.Hix2FitqDesc, exp_count);
-        defer self.allocator.free(host_descs);
-        const exp_r: u64 = if (is_w13) 2 * @as(u64, self.mc.intermediate_size) else @as(u64, self.mc.hidden_size);
-        const exp_c: u64 = if (is_w13) @as(u64, self.mc.hidden_size) else @as(u64, self.mc.intermediate_size);
-
-        var code_mask: u32 = 0;
-        var has_out_rot = false;
-        var nbuf: [256]u8 = undefined;
-        for (0..exp_count) |i| {
-            const eid: u32 = @as(u32, @intCast(i)) * ep_world + ep_rank;
-            const ename = try self.expertName(&nbuf, layer_idx, eid, is_w13);
-            const rec = try self.requireRecord(ename);
-            if (rec.rank != 2 or rec.shape[0] != exp_r or rec.shape[1] != exp_c) return error.InvalidFitqShape;
-            const df = try self.buildSingleMatrixDesc(rec, shard);
-            if (is_w13 and i > 0 and (df.rot_in != host_descs[0].rot_in or df.sign_in_va != host_descs[0].sign_in_va)) {
-                return error.UnsupportedFitqRotationBlock;
-            }
-            if (df.rot_out > 1) has_out_rot = true;
-            host_descs[i] = df;
-            code_mask |= @as(u32, 1) << @intCast(df.code);
-        }
-        const descs_sl = try self.uploadSlice(std.mem.sliceAsBytes(host_descs), 64);
-        const d0 = host_descs[0];
-        return .{
-            .version = .fitq,
-            .blob = .{ .va = d0.qdata_va, .offset = 0, .size = 0 },
-            .descs = descs_sl,
-            .desc0 = v5MirrorFromFitqDesc(d0),
-            .fitq_desc0 = d0,
-            .fitq_code_mask = code_mask,
-            .fitq_has_out_rot = has_out_rot,
-            .num_slices = exp_count,
-            .needs_pair_quant = false,
-        };
-    }
-
-    const EmbedSlices = struct { i8_sl: arena_mod.VramSlice, sc_sl: arena_mod.VramSlice };
-
-    fn uploadEmbedBytes(self: *Fitq2Ctx, i8_bytes: []const u8, sc_bytes: []const u8) !EmbedSlices {
-        if (!self.host_embed) {
-            return .{
-                .i8_sl = try self.uploadSlice(i8_bytes, 128),
-                .sc_sl = try self.uploadSlice(sc_bytes, 128),
-            };
-        }
-        const i8_aligned = std.mem.alignForward(usize, @max(i8_bytes.len, 64), 128);
-        const total_host = std.mem.alignForward(usize, i8_aligned + @max(sc_bytes.len, 64), 4096);
-        const hbuf = try self.device.allocMem(self.dev_idx, total_host, .host_pinned);
-        errdefer self.device.freeMem(hbuf);
-        try self.device.copyH2D(hbuf, 0, i8_bytes);
-        try self.device.copyH2D(hbuf, i8_aligned, sc_bytes);
-        self.host_embed_buf = hbuf;
-        return .{
-            .i8_sl = .{ .va = hbuf.va, .offset = 0, .size = i8_bytes.len },
-            .sc_sl = .{ .va = hbuf.va + i8_aligned, .offset = i8_aligned, .size = sc_bytes.len },
-        };
-    }
-
-    fn uploadEmbed(self: *Fitq2Ctx, name: []const u8) !EmbedSlices {
-        const rec = try self.requireRecord(name);
-        if (rec.rank != 2) return error.InvalidFitqShape;
-        const rows: usize = rec.shape[0];
-        const d: usize = rec.shape[1];
-        if (rows < self.mc.vocab_size or d != self.mc.hidden_size) return error.InvalidFitqShape;
-
-        if (rec.kind == .plain8 and rec.rot_in == 1 and rec.rot_out == 1) {
-            const i8_buf = try self.allocator.alloc(u8, rows * d);
-            defer self.allocator.free(i8_buf);
-            for (rec.parts.u8[0 .. rows * d], 0..) |u, idx| i8_buf[idx] = u ^ 0x80;
-            const sc_buf = try self.allocator.alloc(u16, rows);
-            defer self.allocator.free(sc_buf);
-            for (0..rows) |r| {
-                const sr: f32 = @bitCast(readSignWord(rec.parts.s_row, r));
-                sc_buf[r] = @bitCast(@as(f16, @floatCast(sr)));
-            }
-            return try self.uploadEmbedBytes(i8_buf, std.mem.sliceAsBytes(sc_buf));
-        }
-
-        const f32_all = try decodeRecordToF32Alloc(self.allocator, self.c, rec);
-        defer self.allocator.free(f32_all);
-        const i8_buf = try self.allocator.alloc(u8, rows * d);
-        defer self.allocator.free(i8_buf);
-        const sc_buf = try self.allocator.alloc(u16, rows);
-        defer self.allocator.free(sc_buf);
-        for (0..rows) |r| {
-            sc_buf[r] = quantizeRowI8WithF16Scale(f32_all[r * d ..][0..d], i8_buf[r * d ..][0..d]);
-        }
-        return try self.uploadEmbedBytes(i8_buf, std.mem.sliceAsBytes(sc_buf));
-    }
-};
-
-fn isFitq2RoutedExpertRecord(names: *const Fitq2Names, rec: *const fitq2.Record) bool {
-    if (std.mem.eql(u8, rec.role, "experts")) return true;
-    if (std.mem.startsWith(u8, rec.name, names.layers)) {
-        const rest = rec.name[names.layers.len..];
-        if (std.mem.indexOfScalar(u8, rest, '.')) |dot1| {
-            const after_l = rest[dot1 + 1 ..];
-            if (std.mem.startsWith(u8, after_l, names.experts)) {
-                const after_exp = after_l[names.experts.len..];
-                if (after_exp.len > 0 and after_exp[0] == '.' and
-                    (std.mem.endsWith(u8, after_exp, ".gate_up") or std.mem.endsWith(u8, after_exp, ".down")))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-const Fitq2LayerCopyCtx = struct {
-    allocator: std.mem.Allocator,
-    c: *const fitq2.Container,
-    names: Fitq2Names,
-    layer_idx: usize,
-    w13_shard: QuantBlobShard,
-    w2_shard: QuantBlobShard,
-
-    fn copy(
-        ctx_ptr: *const anyopaque,
-        eid: usize,
-        is_w13: bool,
-        qdata_dst: []u8,
-        eff_scale_dst: []u8,
-        sign_in_dst: []u8,
-        out_signs_dst: []u8,
-    ) anyerror!void {
-        const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
-        var nbuf: [256]u8 = undefined;
-        const leaf = if (is_w13) "gate_up" else "down";
-        const ename = try std.fmt.bufPrint(&nbuf, "{s}{d}.{s}.{d}.{s}", .{
-            self.names.layers,
-            self.layer_idx,
-            self.names.experts,
-            eid,
-            leaf,
-        });
-        const rec = try self.c.index().lookup(ename, null);
-        const shard = if (is_w13) self.w13_shard else self.w2_shard;
-        const plan = try ResolvedFitq2Matrix.resolve(rec, shard);
-        try copyFitq2SliceIntoSlab(
-            self.allocator,
-            self.c,
-            rec,
-            &plan,
-            qdata_dst,
-            eff_scale_dst,
-            sign_in_dst,
-            out_signs_dst,
-        );
-    }
-};
-
 fn headerRecordBytes(rec: *const fitq2.Record) u64 {
     return switch (rec.kind) {
         .@"packed" => blk: {
@@ -1102,86 +100,153 @@ fn headerRecordBytes(rec: *const fitq2.Record) u64 {
     };
 }
 
-pub fn measureFitq2PageBytesPerLayer(
-    allocator: std.mem.Allocator,
+const Fitq2Source = struct {
     head: *const fitq2.Head,
-    mc: *const model_config.ModelConfig,
-    sh: types.Qwen4ShardingPlan,
-) ![]usize {
-    const names = try Fitq2Names.fromMeta(head.meta);
-    const num_layers: usize = @intCast(mc.num_hidden_layers);
-    const n_exp: usize = @intCast(mc.n_routed_experts);
-    const pb_per_layer = try allocator.alloc(usize, num_layers);
-    errdefer allocator.free(pb_per_layer);
-    const layouts = try allocator.alloc(expert_pager.FitqExpertLayout, n_exp);
-    defer allocator.free(layouts);
+    c_opt: ?*const fitq2.Container = null,
 
-    const idx = head.index();
-    var nbuf: [256]u8 = undefined;
-    for (0..num_layers) |l| {
-        const shards = fitq_loader.fitqMoeShardsForLayer(mc, sh, l);
-        for (0..n_exp) |e| {
-            const name13 = try std.fmt.bufPrint(&nbuf, "{s}{d}.{s}.{d}.gate_up", .{ names.layers, l, names.experts, e });
-            const rec13 = try idx.lookup(name13, null);
-            const plan13 = try ResolvedFitq2Matrix.resolve(rec13, shards.w13);
-
-            const name2 = try std.fmt.bufPrint(&nbuf, "{s}{d}.{s}.{d}.down", .{ names.layers, l, names.experts, e });
-            const rec2 = try idx.lookup(name2, null);
-            const plan2 = try ResolvedFitq2Matrix.resolve(rec2, shards.w2);
-
-            layouts[e] = .{
-                .w13 = plan13.toPagerLayout(0, true),
-                .w2 = plan2.toPagerLayout(0, false),
-            };
-        }
-        pb_per_layer[l] = try expert_pager.computeFitqLayerPageBytes(layouts);
+    pub fn names(self: *const Fitq2Source) !fitq_common.ModelNames {
+        const nm = self.head.meta.get("names") orelse return error.BadNames;
+        return .{
+            .layers = (nm.get("layers") orelse return error.BadNames).string() orelse return error.BadNames,
+            .experts = (nm.get("experts") orelse return error.BadNames).string() orelse return error.BadNames,
+            .embedding = (nm.get("embedding") orelse return error.BadNames).string() orelse return error.BadNames,
+            .head = (nm.get("head") orelse return error.BadNames).string() orelse return error.BadNames,
+        };
     }
-    return pb_per_layer;
-}
 
-fn estimateFitq2ArenaBytes(
-    head: *const fitq2.Head,
-    mc: *const model_config.ModelConfig,
-    sh: types.Qwen4ShardingPlan,
-    tp_world: u32,
-    offload_moe: bool,
-) !u64 {
-    const names = try Fitq2Names.fromMeta(head.meta);
-    var payload_sum: u64 = 0;
-    var extra_bytes: u64 = 0;
-    var n_matrices: u64 = 0;
-    for (head.records) |rec| {
-        if (std.mem.eql(u8, rec.role, "vision") or std.mem.eql(u8, rec.role, "table") or
-            std.mem.eql(u8, rec.role, "mtp") or std.mem.eql(u8, rec.role, "drafter"))
-        {
-            continue;
-        }
-        const is_exp = isFitq2RoutedExpertRecord(&names, &rec);
-        if (offload_moe and is_exp) continue;
-        const rec_bytes = headerRecordBytes(&rec);
-        if (rec.kind == .@"packed" and rec.rank == 2 and
-            (rec.rot_in > FITQ2_MAX_ROT_IN or rec.rot_out > FITQ2_MAX_ROT_OUT or (tp_world > 1 and !sh.moe_ep and is_exp)))
-        {
-            const exp_bytes = @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) + @as(u64, rec.shape[0]) * 4;
-            payload_sum += @max(rec_bytes, exp_bytes);
-        } else {
-            payload_sum += rec_bytes;
-        }
-        if (rec.kind == .@"packed" or rec.kind == .plain8) {
-            n_matrices += 1;
-        } else if (rec.kind == .exact and rec.rank == 2) {
-            extra_bytes += @as(u64, rec.shape[0]) * 4;
-            n_matrices += 1;
-        }
+    pub fn recordCount(self: *const Fitq2Source) usize {
+        return self.head.records.len;
     }
-    const w: u64 = @max(@as(u64, 1), tp_world);
-    const base_tp = (payload_sum + extra_bytes) / w + payload_sum / 4;
-    const hc_bytes = @as(u64, mc.num_hidden_layers) * 2 * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) * @as(u64, mc.hc_lowrank) * 4;
-    const emb_extra = @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4;
-    const sign_bytes: u64 = @as(u64, mc.hidden_size) / 4 * 256;
-    const desc_bytes: u64 = (n_matrices + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
-    return @max(base_tp + hc_bytes + emb_extra + sign_bytes + desc_bytes + 64 * 1024 * 1024, 64 * 1024 * 1024);
-}
+
+    pub fn recordMetaAt(self: *const Fitq2Source, idx: usize) fitq_common.RecordMeta {
+        return self.metaFromRecord(&self.head.records[idx]);
+    }
+
+    pub fn hasRecord(self: *const Fitq2Source, name: []const u8) bool {
+        return self.head.index().find(name) != null;
+    }
+
+    pub fn lookupMeta(self: *const Fitq2Source, name: []const u8) !fitq_common.RecordMeta {
+        const rec = try self.head.index().lookup(name, null);
+        return self.metaFromRecord(rec);
+    }
+
+    pub fn decodeToF32Alloc(self: *const Fitq2Source, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
+        const c = self.c_opt orelse return error.InvalidFitqShape;
+        const rec = try c.index().lookup(name, null);
+        if (rec.kind == .exact) {
+            var elems: usize = 1;
+            for (rec.shapeSlice()) |d| elems *= d;
+            return try decodeExactDataToF32Alloc(allocator, rec.dtype orelse return error.BadDType, rec.parts.data, elems);
+        }
+        if (rec.kind != .@"packed" and rec.kind != .plain8) return error.UnsupportedFitqMatrixKind;
+        if (rec.rank != 2) return error.InvalidFitqShape;
+        const n = rec.shape[0];
+        const k = rec.shape[1];
+        const sign_in_bits: []const u8 = if (rec.rot_in > 1) blk: {
+            const sname = rec.sign_in orelse return error.MissingFitqSignIn;
+            const srec = try c.index().lookup(sname, null);
+            if (srec.kind != .signs) return error.InvalidFitqSignIn;
+            break :blk srec.parts.bits;
+        } else &.{};
+        const out_nk = try allocator.alloc(f32, n * k);
+        errdefer allocator.free(out_nk);
+        const scratch_f64 = try allocator.alloc(f64, n * k);
+        defer allocator.free(scratch_f64);
+        const streams_or_u8 = if (rec.kind == .@"packed") rec.parts.streams else rec.parts.u8;
+        fitq2.decodeMatrixOriginal(
+            if (rec.kind == .@"packed") rec.code2 else null,
+            streams_or_u8,
+            rec.parts.s_row,
+            sign_in_bits,
+            rec.parts.out_signs,
+            n,
+            k,
+            rec.rot_in,
+            rec.rot_out,
+            rec.unit32(),
+            out_nk,
+            scratch_f64,
+        );
+        return out_nk;
+    }
+
+    pub fn decodeExactI64Alloc(self: *const Fitq2Source, allocator: std.mem.Allocator, name: []const u8) ![]i64 {
+        const c = self.c_opt orelse return error.InvalidFitqShape;
+        const rec = try c.index().lookup(name, null);
+        if (rec.kind != .exact) return error.UnexpectedFitqKind;
+        if ((rec.dtype orelse return error.BadDType) != .I64) return error.UnexpectedFitqDtype;
+        const bytes = rec.parts.data;
+        const n = bytes.len / 8;
+        const out = try allocator.alloc(i64, n);
+        for (0..n) |i| {
+            out[i] = std.mem.readInt(i64, bytes[i * 8 ..][0..8], .little);
+        }
+        return out;
+    }
+
+    fn metaFromRecord(self: *const Fitq2Source, rec: *const fitq2.Record) fitq_common.RecordMeta {
+        const is_vision_or_table = std.mem.eql(u8, rec.role, "vision") or std.mem.eql(u8, rec.role, "table");
+        const is_mtp = std.mem.eql(u8, rec.role, "mtp") or std.mem.eql(u8, rec.role, "drafter");
+        var m: fitq_common.RecordMeta = .{
+            .name = rec.name,
+            .kind = switch (rec.kind) {
+                .exact => .exact,
+                .@"packed" => .@"packed",
+                .plain8 => .plain8,
+                .signs => .signs,
+                else => .other,
+            },
+            .role = rec.role,
+            .rank = rec.rank,
+            .shape = rec.shape,
+            .skip_in_arena = is_mtp,
+            .is_vision_or_table = is_vision_or_table,
+            .is_expert_role = std.mem.eql(u8, rec.role, "experts"),
+            .payload_bytes = headerRecordBytes(rec),
+        };
+        switch (rec.kind) {
+            .@"packed" => {
+                m.code_id = fitq2.abiCodeFor(rec.code2);
+                m.w_words = if (rec.code2) |c2| c2.spec().W else 0;
+                m.unit = rec.unit32();
+                m.rot_in = @intCast(rec.rot_in);
+                m.rot_out = @intCast(rec.rot_out);
+                m.input_major = rec.input_major;
+                m.sign_in_name = rec.sign_in;
+                if (self.c_opt != null) {
+                    m.streams_or_u8 = rec.parts.streams;
+                    m.s_row_bytes = rec.parts.s_row;
+                    m.out_signs_bytes = rec.parts.out_signs;
+                }
+            },
+            .plain8 => {
+                m.code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8;
+                m.rot_in = @intCast(rec.rot_in);
+                m.rot_out = @intCast(rec.rot_out);
+                m.input_major = rec.input_major;
+                m.sign_in_name = rec.sign_in;
+                if (self.c_opt != null) {
+                    m.streams_or_u8 = rec.parts.u8;
+                    m.s_row_bytes = rec.parts.s_row;
+                    m.out_signs_bytes = rec.parts.out_signs;
+                    if (rec.rot_in == 1 and rec.rot_out == 1) {
+                        m.direct_u8 = .{
+                            .u8_bytes = rec.parts.u8,
+                            .scale_bytes = rec.parts.s_row,
+                            .scale_is_f32 = true,
+                        };
+                    }
+                }
+            },
+            .signs => {
+                if (self.c_opt != null) m.signs_bits_bytes = rec.parts.bits;
+            },
+            else => {},
+        }
+        return m;
+    }
+};
 
 fn openFitq2HeaderAndConfig(
     allocator: std.mem.Allocator,
@@ -1197,6 +262,16 @@ fn openFitq2HeaderAndConfig(
     mc.quant_format = .fitq;
     mc.quant_version = 2;
     return .{ .hdr = hdr, .mc = mc };
+}
+
+pub fn measureFitq2PageBytesPerLayer(
+    allocator: std.mem.Allocator,
+    head: *const fitq2.Head,
+    mc: *const model_config.ModelConfig,
+    sh: types.Qwen4ShardingPlan,
+) ![]usize {
+    const src = Fitq2Source{ .head = head };
+    return try fitq_common.measurePageBytesPerLayer(Fitq2Source, allocator, &src, mc, sh, v2_codec_opts);
 }
 
 pub fn readFitq2PageBytesPerLayer(
@@ -1227,32 +302,20 @@ pub fn computeFitq2ColdRamNoSpillBytes(
     non_inclusive: bool,
 ) !?u64 {
     if (mc.n_routed_experts == 0) return null;
-    const w: u32 = @max(@as(u32, 1), tp_world);
     var opened = try openFitq2HeaderAndConfig(allocator, fitq2_path);
     defer opened.hdr.deinit();
-
-    var max_cold_bytes: ?u64 = null;
-    for (0..w) |r| {
-        const sh_off = try types.Qwen4ShardingPlan.initWithOptions(mc, w, @intCast(r), .{
-            .allow_hc_shard = true,
-            .allow_moe_ep = false,
-        });
-        const pb_per_layer = try measureFitq2PageBytesPerLayer(allocator, &opened.hdr.head, mc, sh_off);
-        defer allocator.free(pb_per_layer);
-        const rank_cold = try expert_pager.MoeExpertPager.computeColdRamNoSpillBytes(
-            allocator,
-            pb_per_layer.len,
-            @intCast(mc.n_routed_experts),
-            pb_per_layer,
-            .{
-                .vram_budget_mb = moe_offload_vram_mb,
-                .min_slots_per_layer = @max(@as(usize, 1), min_slots_per_layer),
-                .non_inclusive = non_inclusive,
-            },
-        );
-        max_cold_bytes = if (max_cold_bytes) |cur| @max(cur, rank_cold) else rank_cold;
-    }
-    return max_cold_bytes;
+    const src = Fitq2Source{ .head = &opened.hdr.head };
+    return try fitq_common.computeColdRamNoSpillBytesFromSource(
+        Fitq2Source,
+        allocator,
+        &src,
+        mc,
+        tp_world,
+        moe_offload_vram_mb,
+        min_slots_per_layer,
+        non_inclusive,
+        v2_codec_opts,
+    );
 }
 
 pub fn readFitq2VramInfo(
@@ -1262,36 +325,8 @@ pub fn readFitq2VramInfo(
 ) !weights.PackVramInfo {
     var opened = try openFitq2HeaderAndConfig(allocator, fitq2_path);
     defer opened.hdr.deinit();
-    try weights.validateQwen4LoadInvariants(&opened.mc);
-    const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh_full = try types.Qwen4ShardingPlan.initWithOptions(&opened.mc, w, 0, .{
-        .allow_hc_shard = false,
-        .allow_moe_ep = types.Qwen4ShardingPlan.resolveAllowMoeEp(&opened.mc, w),
-    });
-    const sh_off = try types.Qwen4ShardingPlan.initWithOptions(&opened.mc, w, 0, .{
-        .allow_hc_shard = true,
-        .allow_moe_ep = false,
-    });
-    const full_bytes = try estimateFitq2ArenaBytes(&opened.hdr.head, &opened.mc, sh_full, w, false);
-    const off_bytes = @min(full_bytes, try estimateFitq2ArenaBytes(&opened.hdr.head, &opened.mc, sh_off, w, true));
-    const min_moe_pool_per_slot_bytes: u64 = if (opened.mc.n_routed_experts > 0) blk_min: {
-        const pb_per_layer = measureFitq2PageBytesPerLayer(allocator, &opened.hdr.head, &opened.mc, sh_off) catch break :blk_min 0;
-        defer allocator.free(pb_per_layer);
-        var max_pb: u64 = 0;
-        for (pb_per_layer) |pb| max_pb = @max(max_pb, pb);
-        break :blk_min @as(u64, pb_per_layer.len) * max_pb;
-    } else 0;
-    const min_moe_top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(@max(opened.mc.n_routed_experts, 1))), @as(u64, @intCast(opened.mc.allocMoeTopk()))));
-    const emb_est_bytes: u64 = @as(u64, opened.mc.vocab_size) * @as(u64, opened.mc.hidden_size) + @as(u64, opened.mc.vocab_size) * 4;
-    return .{
-        .mc = opened.mc,
-        .full_weights_bytes = full_bytes,
-        .offloaded_weights_bytes = off_bytes,
-        .embed_bytes = emb_est_bytes,
-        .min_moe_pool_bytes = min_moe_pool_per_slot_bytes * min_moe_top_k,
-        .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
-        .has_mtp = false,
-    };
+    const src = Fitq2Source{ .head = &opened.hdr.head };
+    return try fitq_common.readVramInfoFromSource(Fitq2Source, allocator, &src, &opened.mc, tp_world, v2_codec_opts);
 }
 
 pub fn estimateServingVramFromFitq2Tp(
@@ -1305,16 +340,18 @@ pub fn estimateServingVramFromFitq2Tp(
 ) !types.Qwen4VramEstimate {
     var opened = try openFitq2HeaderAndConfig(allocator, fitq2_path);
     defer opened.hdr.deinit();
-    try weights.validateQwen4LoadInvariants(&opened.mc);
-    const w: u32 = @max(@as(u32, 1), tp_world);
-    const offload_moe = (moe_offload_vram_mb > 0);
-    const sh = try types.Qwen4ShardingPlan.initWithOptions(&opened.mc, w, 0, .{
-        .allow_hc_shard = offload_moe,
-        .allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&opened.mc, w),
-    });
-    const w_bytes = (try estimateFitq2ArenaBytes(&opened.hdr.head, &opened.mc, sh, w, offload_moe)) +
-        (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
-    return try weights.estimateServingVramFromConfig(&opened.mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
+    const src = Fitq2Source{ .head = &opened.hdr.head };
+    return try fitq_common.estimateServingVramFromSourceTp(
+        Fitq2Source,
+        &src,
+        &opened.mc,
+        max_seq,
+        max_chunk,
+        moe_offload_vram_mb,
+        kv_mode,
+        tp_world,
+        v2_codec_opts,
+    );
 }
 
 pub fn initFromFitq2ShardedEx(
@@ -1327,7 +364,6 @@ pub fn initFromFitq2ShardedEx(
     tp_world: u32,
     tp_rank: u32,
 ) !weights.Qwen4Weights {
-    const t_total0 = util.nowNs();
     const t_open0 = util.nowNs();
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
@@ -1342,427 +378,25 @@ pub fn initFromFitq2ShardedEx(
     });
     defer c.close();
 
-    const names = try Fitq2Names.fromMeta(c.head.meta);
     var mc = (try model_config.loadFromDir(allocator, io, dir_path)) orelse return error.MissingConfigJson;
     mc.quant_format = .fitq;
     mc.quant_version = 2;
-    try weights.validateQwen4LoadInvariants(&mc);
-    mc.moe_topk_override = cfg.moe_topk_override;
-    mc.moe_token_alpha = cfg.moe_token_alpha;
-    try mc.validateMoeTopkOverride();
 
-    const offload_moe = cfg.moeOffloadEnabled();
-    if (cfg.ple_storage == .disk) return error.UnsupportedQuantMethod;
-    if (cfg.mtp_model_path != null or cfg.speculator_mode == .mtp) return error.UnsupportedQuantMethod;
-    const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
-    const allow_hc_shard = cfg.hc_sharded_opt orelse offload_moe;
-    const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
-        .allow_hc_shard = allow_hc_shard,
-        .allow_moe_ep = allow_moe_ep,
-    });
-    if (tp_rank == 0 and tp_world > 1) {
-        std.log.info(
-            "qwen4 fitq2 tp sharding: world={d} moe_ep={} ep_experts={d}/{d} inter_local={d} hc_sharded={}",
-            .{ tp_world, sh.moe_ep, sh.n_routed_experts_local, mc.n_routed_experts, sh.inter_local, sh.hc_sharded },
-        );
-    }
-
-    const num_layers: usize = @intCast(mc.num_hidden_layers);
-    const pb_per_layer: ?[]usize = if (offload_moe)
-        try measureFitq2PageBytesPerLayer(allocator, &c.head, &mc, sh)
-    else
-        null;
-    defer if (pb_per_layer) |pb| allocator.free(pb);
-
-    const pager_cfg_plan = fitq_loader.buildFitqMoeOffloadConfig(
+    const src = Fitq2Source{ .head = &c.head, .c_opt = &c };
+    return try fitq_common.loadQwen4WeightsFromSource(
+        Fitq2Source,
+        allocator,
+        device,
         dev_idx,
         mem_kind,
+        &src,
+        mc,
         cfg,
-        @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
+        tp_world,
+        tp_rank,
+        t_open0,
+        v2_codec_opts,
     );
-    const moe_planned_ram_bytes: u64 = if (pb_per_layer) |pb|
-        try expert_pager.MoeExpertPager.computePlannedRamBytes(
-            allocator,
-            num_layers,
-            @intCast(mc.n_routed_experts),
-            pb,
-            pager_cfg_plan,
-        )
-    else
-        0;
-    var ple_total_bytes_est: u64 = 0;
-    if (tp_rank == 0) {
-        for (c.records()) |rec| {
-            if (std.mem.indexOf(u8, rec.name, ".ple.ple_embedding.ngram_embedding.shard_") != null) {
-                if (rec.kind == .plain8) {
-                    ple_total_bytes_est += rec.parts.u8.len + rec.parts.s_row.len;
-                } else if (rec.rank == 2) {
-                    ple_total_bytes_est += @as(u64, rec.shape[0]) * (@as(u64, rec.shape[1]) + 2);
-                }
-            }
-        }
-    }
-    const ple_reserved_ram_bytes: u64 =
-        moe_planned_ram_bytes +
-        @as(u64, cfg.kv_offload_ram_mb) * 1024 * 1024 +
-        (if (offload_moe and cfg.moe_offload_disk_path != null) @as(u64, 4) * 1024 * 1024 * 1024 else 0);
-    const ple_mode_est = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes_est, ple_reserved_ram_bytes);
-    if (tp_rank == 0 and cfg.ple_storage == .auto and ple_total_bytes_est > 0 and ple_mode_est == .disk) {
-        std.log.warn(
-            "fitq2_loader: ple_storage=auto resolved to disk (ple_mib={d} reserved_mib={d}), keeping PLE in RAM",
-            .{ ple_total_bytes_est / (1024 * 1024), ple_reserved_ram_bytes / (1024 * 1024) },
-        );
-    }
-
-    const emb_fitq_bytes: u64 = if (cfg.host_embed)
-        @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
-    else
-        0;
-    const vram_bytes = (try estimateFitq2ArenaBytes(&c.head, &mc, sh, tp_world, offload_moe)) -| emb_fitq_bytes;
-    var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
-    errdefer weights_arena.deinit(device);
-
-    var q_copy: ?hal.QueueHandle = null;
-    var ep_opt: ?expert_pager.MoeExpertPager = null;
-    errdefer {
-        if (ep_opt) |*ep| ep.deinit();
-        if (q_copy) |qc| device.destroyQueue(qc);
-    }
-    if (pb_per_layer) |pb| {
-        const qc = try device.createQueue(dev_idx, .normal);
-        q_copy = qc;
-        ep_opt = try expert_pager.MoeExpertPager.initStaged(
-            allocator,
-            device,
-            qc,
-            num_layers,
-            @intCast(mc.n_routed_experts),
-            pb,
-            pager_cfg_plan,
-        );
-    }
-
-    const layer_layouts: []expert_pager.FitqExpertLayout = if (offload_moe)
-        try allocator.alloc(expert_pager.FitqExpertLayout, @intCast(mc.n_routed_experts))
-    else
-        &.{};
-    defer if (layer_layouts.len > 0) allocator.free(layer_layouts);
-
-    const layers = try allocator.alloc(types.LayerWeights, num_layers);
-    errdefer allocator.free(layers);
-
-    var ctx = Fitq2Ctx{
-        .allocator = allocator,
-        .device = device,
-        .dev_idx = dev_idx,
-        .sh = sh,
-        .mc = mc,
-        .c = &c,
-        .names = names,
-        .arena = &weights_arena,
-        .sign_cache = std.StringHashMap(arena_mod.VramSlice).init(allocator),
-        .host_embed = cfg.host_embed,
-    };
-    defer ctx.sign_cache.deinit();
-    errdefer if (ctx.host_embed_buf) |hb| device.freeMem(hb);
-
-    const emb = try ctx.uploadEmbed(names.embedding);
-    const f_norm_name = try ctx.requireFirstRecord(&.{
-        "model.language_model.hyper_connection_mixer.hc_norm.weight",
-        "model.language_model.norm.weight",
-        "model.norm.weight",
-        "final_hc.norm",
-    });
-    const f_down_name = try ctx.requireFirstRecord(&.{
-        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
-        "final_hc.down",
-    });
-    const f_up_name = try ctx.requireFirstRecord(&.{
-        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
-        "final_hc.up",
-    });
-    const final_hc_norm = try ctx.uploadExactOrConvertedF16(f_norm_name);
-    const final_hc_down = (try ctx.uploadHcProjectionWithI8(.down, f_down_name, false)).f16_slice;
-    const final_hc_up = (try ctx.uploadHcProjectionWithI8(.up, f_up_name, false)).f16_slice;
-
-    const lm_head = try ctx.uploadMatrix(names.head, mc.vocab_size, mc.hidden_size, false, .{
-        .row_shard = .{ .row_lo = sh.lm_block_lo * 64, .row_count = sh.vocab_local },
-    });
-
-    var num_ple_layers: usize = 0;
-    var ple_total_bytes: u64 = 0;
-    var num_gdn_layers: usize = 0;
-    var num_qsa_layers: usize = 0;
-    var loaded_layers: usize = 0;
-    errdefer {
-        for (layers[0..loaded_layers]) |*lw| {
-            if (lw.ple) |*p| fitq_loader.freePleWeights(allocator, p);
-        }
-    }
-
-    const H: usize = @intCast(mc.hidden_size);
-    const n_parts: usize = @intCast(mc.split_ngram_parts);
-    var nbuf: [256]u8 = undefined;
-
-    for (0..num_layers) |l| {
-        var lw: types.LayerWeights = undefined;
-        lw.ple = null;
-        lw.ple_idx = 0;
-        var layer_committed = false;
-        errdefer if (!layer_committed) {
-            if (lw.ple) |*p| fitq_loader.freePleWeights(allocator, p);
-        };
-
-        if (mc.isPleLayer(@intCast(l))) {
-            var ple_owned = false;
-            const mults = try ctx.decodeExactI64Alloc(try ctx.layerName(&nbuf, l, "ple.ple_embedding.layer_multipliers"));
-            errdefer if (!ple_owned) allocator.free(mults);
-            const offs = try ctx.decodeExactI64Alloc(try ctx.layerName(&nbuf, l, "ple.ple_embedding.ngram_heads_offsets"));
-            errdefer if (!ple_owned) allocator.free(offs);
-            const vszs = try ctx.decodeExactI64Alloc(try ctx.layerName(&nbuf, l, "ple.ple_embedding.ngram_heads_vocab_sizes"));
-            errdefer if (!ple_owned) allocator.free(vszs);
-
-            if (offs.len == 0 or vszs.len != offs.len) return error.InvalidFitqShape;
-            for (vszs) |vs| if (vs <= 0) return error.InvalidFitqShape;
-            const head_dim: u32 = if (mults.len > 0) mc.ple_embed_dim / @as(u32, @intCast(offs.len)) else 128;
-            const spec = ngram.computeTableSpec(vszs, @intCast(n_parts), mc.make_ngram_vocab_size_divisible_by, head_dim);
-
-            var views = try allocator.alloc(ngram.ShardInt8View, if (tp_rank > 0) 0 else n_parts);
-            errdefer if (!ple_owned) allocator.free(views);
-            var i8_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
-            errdefer if (!ple_owned) allocator.free(i8_allocs);
-            var sc_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
-            errdefer if (!ple_owned) allocator.free(sc_allocs);
-
-            var loaded_sh: usize = 0;
-            errdefer if (!ple_owned) {
-                for (0..loaded_sh) |si| {
-                    allocator.free(i8_allocs[si]);
-                    allocator.free(sc_allocs[si]);
-                }
-            };
-            if (tp_rank == 0) {
-                for (0..n_parts) |s| {
-                    const sname = try std.fmt.bufPrint(&nbuf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ names.layers, l, s });
-                    const srec = try ctx.requireRecord(sname);
-                    if (srec.rank != 2 or srec.shape[0] == 0 or srec.shape[1] != head_dim) return error.InvalidFitqShape;
-                    const rows: usize = srec.shape[0];
-                    const i8_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * head_dim);
-                    errdefer allocator.free(i8_buf);
-                    const sc_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * 2);
-                    errdefer allocator.free(sc_buf);
-
-                    if (srec.kind == .plain8 and srec.rot_in == 1 and srec.rot_out == 1) {
-                        for (srec.parts.u8[0 .. rows * head_dim], 0..) |b, idx| i8_buf[idx] = b ^ 0x80;
-                        const sc_u16 = @as([*]u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows];
-                        for (0..rows) |r| {
-                            const sr: f32 = @bitCast(readSignWord(srec.parts.s_row, r));
-                            sc_u16[r] = @bitCast(@as(f16, @floatCast(sr)));
-                        }
-                    } else {
-                        const f32_rows = try decodeRecordToF32Alloc(allocator, &c, srec);
-                        defer allocator.free(f32_rows);
-                        const sc_u16 = @as([*]u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows];
-                        for (0..rows) |r| {
-                            sc_u16[r] = quantizeRowI8WithF16Scale(f32_rows[r * head_dim ..][0..head_dim], i8_buf[r * head_dim ..][0..head_dim]);
-                        }
-                    }
-                    i8_allocs[s] = i8_buf;
-                    sc_allocs[s] = sc_buf;
-                    loaded_sh = s + 1;
-                    ple_total_bytes += i8_buf.len + sc_buf.len;
-                    views[s] = .{
-                        .rows = rows,
-                        .row_i8 = @as([*]const i8, @ptrCast(i8_buf.ptr))[0..i8_buf.len],
-                        .row_scale_f16 = @as([*]const u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows],
-                    };
-                }
-            }
-
-            lw.ple = .{
-                .key_proj = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "ple.key_proj.weight")),
-                .value_proj = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "ple.value_proj.weight")),
-                .norm_key = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "ple.norm_key.weight")),
-                .norm_query = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "ple.norm_query.weight")),
-                .norm_conv = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "ple.norm_conv.weight")),
-                .conv1d = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "ple.conv1d.weight")),
-                .layer_multipliers = mults,
-                .ngram_offsets = offs,
-                .ngram_vocab_sizes = vszs,
-                .ngram_spec = spec,
-                .ngram_backing = .{ .ram = .{ .views = views, .i8_allocs = i8_allocs, .scale_allocs = sc_allocs } },
-            };
-            ple_owned = true;
-            lw.ple_idx = num_ple_layers;
-            num_ple_layers += 1;
-        }
-
-        const attn_hc_down = try ctx.uploadHcProjectionWithI8(.down, try ctx.layerName(&nbuf, l, "attn_hyper_connection.input_mix_weight_down.weight"), true);
-        const attn_hc_up = try ctx.uploadHcProjectionWithI8(.up, try ctx.layerName(&nbuf, l, "attn_hyper_connection.input_mix_weight_up.weight"), true);
-        lw.attn_hc = .{
-            .norm = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "attn_hyper_connection.hc_norm.weight")),
-            .down = attn_hc_down.f16_slice,
-            .down_i8 = attn_hc_down.i8_slice,
-            .down_sc = attn_hc_down.sc_slice,
-            .up = attn_hc_up.f16_slice,
-            .up_i8 = attn_hc_up.i8_slice,
-            .up_sc = attn_hc_up.sc_slice,
-            .inj = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "attn_hyper_connection.block_inject_weight.weight")),
-        };
-
-        const mlp_hc_down = try ctx.uploadHcProjectionWithI8(.down, try ctx.layerName(&nbuf, l, "mlp_hyper_connection.input_mix_weight_down.weight"), true);
-        const mlp_hc_up = try ctx.uploadHcProjectionWithI8(.up, try ctx.layerName(&nbuf, l, "mlp_hyper_connection.input_mix_weight_up.weight"), true);
-        lw.mlp_hc = .{
-            .norm = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "mlp_hyper_connection.hc_norm.weight")),
-            .down = mlp_hc_down.f16_slice,
-            .down_i8 = mlp_hc_down.i8_slice,
-            .down_sc = mlp_hc_down.sc_slice,
-            .up = mlp_hc_up.f16_slice,
-            .up_i8 = mlp_hc_up.i8_slice,
-            .up_sc = mlp_hc_up.sc_slice,
-            .inj = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "mlp_hyper_connection.block_inject_weight.weight")),
-        };
-
-        if (!mc.isFullAttnLayer(@intCast(l))) {
-            const gdn_k_dim = mc.linear_num_key_heads * mc.linear_key_head_dim;
-            const gdn_v_dim = mc.linear_num_value_heads * mc.linear_value_head_dim;
-            const qkv_ranges = [_]QuantBlobShard.RowRange{
-                .{ .row_start = sh.gdn_q_row_off, .row_count = sh.k_dim_local },
-                .{ .row_start = sh.gdn_k_row_off, .row_count = sh.k_dim_local },
-                .{ .row_start = sh.gdn_v_row_off, .row_count = sh.v_dim_local },
-            };
-            const hv_off: usize = sh.gdn_hv_lo;
-            const hv_loc: usize = sh.h_v_local;
-            lw.attn = .{ .gdn = .{
-                .qkv = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_qkv.weight"), 2 * gdn_k_dim + gdn_v_dim, mc.hidden_size, true, .{ .row_ranges = &qkv_ranges }),
-                .z = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_z.weight"), gdn_v_dim, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.gdn_z_row_off, .row_count = sh.v_dim_local } }),
-                .out = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.out_proj.weight"), mc.hidden_size, gdn_v_dim, true, .{ .k_shard = .{ .k_lo = sh.gdn_out_k_lo, .k_slice = sh.v_dim_local } }),
-                .in_proj_a = try ctx.decodeVectorToF16Slice(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_a.weight"), hv_off * H, hv_loc * H),
-                .in_proj_b = try ctx.decodeVectorToF16Slice(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_b.weight"), hv_off * H, hv_loc * H),
-                .conv1d = try ctx.uploadGdnConv1dShard(try ctx.layerName(&nbuf, l, "linear_attn.conv1d.weight"), mc.linear_conv_kernel_dim),
-                .a_log = try ctx.uploadExactF32Range(try ctx.layerName(&nbuf, l, "linear_attn.A_log"), hv_off, hv_loc),
-                .dt_bias = try ctx.decodeVectorToF16Slice(try ctx.layerName(&nbuf, l, "linear_attn.dt_bias"), hv_off, hv_loc),
-                .norm = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "linear_attn.norm.weight")),
-            } };
-            lw.sub_idx = num_gdn_layers;
-            num_gdn_layers += 1;
-        } else {
-            const qsa_q_rows = 2 * mc.num_attention_heads * mc.head_dim;
-            const qsa_kv_rows = mc.num_key_value_heads * mc.head_dim;
-            const qsa_o_cols = mc.num_attention_heads * mc.head_dim;
-            lw.attn = .{ .qsa = .{
-                .q = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.q_proj.weight"), qsa_q_rows, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.qsa_q_row_off, .row_count = sh.qsa_q_rows_local } }),
-                .k = if (sh.shard_qsa_kv)
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.k_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } })
-                else
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.k_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .full),
-                .v = if (sh.shard_qsa_kv)
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.v_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } })
-                else
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.v_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .full),
-                .o = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.o_proj.weight"), mc.hidden_size, qsa_o_cols, true, .{ .k_shard = .{ .k_lo = sh.qsa_o_k_lo, .k_slice = sh.qsa_o_k_slice } }),
-                .q_norm = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.q_norm.weight")),
-                .k_norm = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.k_norm.weight")),
-                .idx_qk = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.indexer.index_qk_proj.weight")),
-                .idx_q_ln = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.indexer.q_layernorm.weight")),
-                .idx_k_ln = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.indexer.k_layernorm.weight")),
-            } };
-            lw.sub_idx = num_qsa_layers;
-            num_qsa_layers += 1;
-        }
-
-        const moe_sh = sh.moeShardForLayer(&mc, l);
-        const sh_sh = sh.shShardForLayer(&mc, l);
-        const shards = fitq_loader.fitqMoeShardsForLayer(&mc, sh, l);
-        const w13_handle = if (offload_moe)
-            try ctx.initOffloadedExpertsHandle(l, true, shards.w13, layer_layouts)
-        else
-            try ctx.uploadExperts(l, true, shards.w13);
-        const w2_handle = if (offload_moe)
-            try ctx.initOffloadedExpertsHandle(l, false, shards.w2, layer_layouts)
-        else
-            try ctx.uploadExperts(l, false, shards.w2);
-
-        if (ep_opt) |*ep| {
-            const copy_ctx = Fitq2LayerCopyCtx{
-                .allocator = allocator,
-                .c = &c,
-                .names = names,
-                .layer_idx = l,
-                .w13_shard = shards.w13,
-                .w2_shard = shards.w2,
-            };
-            try ep.stageLayerFitq(l, .{
-                .experts = layer_layouts,
-                .copy_ctx = &copy_ctx,
-                .copy_fn = Fitq2LayerCopyCtx.copy,
-            });
-            ep.attachLayerDescTables(
-                l,
-                weights_arena.buf,
-                w13_handle.descs.offset,
-                weights_arena.buf,
-                w2_handle.descs.offset,
-            );
-        }
-
-        lw.moe = .{
-            .gate = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "mlp.gate.weight")),
-            .sh_gate_w = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "mlp.shared_expert_gate.weight")),
-            .w13 = w13_handle,
-            .w2 = w2_handle,
-            .sh_gate = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.gate_proj.weight"), mc.shared_expert_intermediate_size, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } }),
-            .sh_up = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.up_proj.weight"), mc.shared_expert_intermediate_size, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } }),
-            .sh_down = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.down_proj.weight"), mc.hidden_size, mc.shared_expert_intermediate_size, true, .{ .k_shard = .{ .k_lo = sh_sh.off, .k_slice = sh_sh.len } }),
-            .inter_local = moe_sh.len,
-            .w13_part_off = moe_sh.off,
-            .sh_inter_local = sh_sh.len,
-        };
-
-        layers[l] = lw;
-        loaded_layers = l + 1;
-        layer_committed = true;
-    }
-
-    const tot_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_total0));
-    const open_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_open0));
-    return .{
-        .allocator = allocator,
-        .device = device,
-        .dev_idx = dev_idx,
-        .tp_world = tp_world,
-        .tp_rank = tp_rank,
-        .sh = sh,
-        .mc = mc,
-        .stream = null,
-        .mapped_pack = null,
-        .owned_mmap = null,
-        .q_copy = q_copy,
-        .expert_pager = ep_opt,
-        .profile = .{
-            .open_mmap_ns = open_ns,
-            .upload_ns = ctx.upload_ns,
-            .rank_total_ns = tot_ns,
-        },
-        .ple_storage = .ram,
-        .ple_total_bytes = ple_total_bytes,
-        .weights_arena = weights_arena,
-        .is_real_weights = num_layers >= 40,
-        .has_vision = false,
-        .host_embed = cfg.host_embed,
-        .host_embed_buf = ctx.host_embed_buf,
-        .mtp = null,
-        .embed_row_i8 = emb.i8_sl,
-        .embed_row_scale = emb.sc_sl,
-        .final_hc_norm = final_hc_norm,
-        .final_hc_down = final_hc_down,
-        .final_hc_up = final_hc_up,
-        .lm_head = lm_head,
-        .layers = layers,
-        .num_ple_layers = num_ple_layers,
-        .num_gdn_layers = num_gdn_layers,
-        .num_qsa_layers = num_qsa_layers,
-    };
 }
 
 // ---------------------------------------------------------------------------
