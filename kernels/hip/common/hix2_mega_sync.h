@@ -333,7 +333,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_peers_bounded(
     uint32_t seq,
     uint64_t timeout_ticks_override) {
     if (timeout_ticks_override == 0ull) {
-        return hix2_p2p_wait_peers_fast<true>(ps, rank, world, seq);
+        return hix2_p2p_wait_peers_fast<false>(ps, rank, world, seq);
     }
     G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
     for (uint32_t j = 0u; j < world; ++j) {
@@ -380,7 +380,6 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_peers_bounded(
             }
         }
     }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return false;
 }
 
@@ -405,7 +404,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
     if (tid == 0u) {
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
         uint32_t next_lds = next_gen;
         if (ticket + 1u == next_gen * n_ctas) {
             const uint32_t rank = ps->rank;
@@ -414,9 +413,9 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
             __hip_atomic_store(
                 reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va),
                 seq,
-                __ATOMIC_RELEASE,
-                __HIP_MEMORY_SCOPE_SYSTEM);
-            hix2_p2p_announce_fast<true>(ps, rank, world, seq);
+                __ATOMIC_RELAXED,
+                __HIP_MEMORY_SCOPE_AGENT);
+            hix2_p2p_announce_fast<false>(ps, rank, world, seq);
             if (hix2_mega_p2p_wait_peers_bounded(ps, rank, world, seq, timeout_ticks_override)) {
                 asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
                 hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
@@ -484,7 +483,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_mask_bounded(
     uint32_t seq,
     uint64_t timeout_ticks_override) {
     if (timeout_ticks_override == 0ull) {
-        return hix2_p2p_wait_mask_fast<true>(ps, rank, peer_mask, seq);
+        return hix2_p2p_wait_mask_fast<false>(ps, rank, peer_mask, seq);
     }
     G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
     uint32_t m = peer_mask & ~(1u << rank);
@@ -533,7 +532,6 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_mask_bounded(
             }
         }
     }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return false;
 }
 
@@ -556,7 +554,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
     if (tid == 0u) {
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
         uint32_t next_lds = next_gen;
         if (ticket + 1u == next_gen * n_ctas) {
             const uint32_t rank = ps->rank;
@@ -564,9 +562,9 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
             __hip_atomic_store(
                 reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va),
                 seq,
-                __ATOMIC_RELEASE,
-                __HIP_MEMORY_SCOPE_SYSTEM);
-            hix2_p2p_announce_mask_fast<true>(ps, rank, peer_mask, seq);
+                __ATOMIC_RELAXED,
+                __HIP_MEMORY_SCOPE_AGENT);
+            hix2_p2p_announce_mask_fast<false>(ps, rank, peer_mask, seq);
             if (hix2_mega_p2p_wait_mask_bounded(ps, rank, peer_mask, seq, timeout_ticks_override)) {
                 asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
                 hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
