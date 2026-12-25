@@ -3927,12 +3927,13 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .pad = 2,
                     });
-                    const gg1 = abi.Hix2Ds41TrellisGemvGroupedArgs{
+                    // Fused dual-grid w1|w3 (reuses unused lut_e2m1_va=w3_descs_va, lut_e4m3_va=up_buf_va).
+                    const gg13 = abi.Hix2Ds41TrellisGemvGroupedArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w1_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = tb.w3_descs_va,
+                        .lut_e4m3_va = rk.up_buf_va,
                         .groups_va = rk.moe_groups_va,
                         .num_uniq_va = rk.moe_num_uniq_va,
                         .out_va = rk.gate_buf_va,
@@ -3941,11 +3942,7 @@ pub const Runner = struct {
                         .use_slc = slc1,
                         .pad0 = 0,
                     };
-                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ inter_loc / 16, pairs, 1 }, .{ 128, 1, 1 }, gg1);
-                    var gg3 = gg1;
-                    gg3.descs_va = tb.w3_descs_va;
-                    gg3.out_va = rk.up_buf_va;
-                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ inter_loc / 16, pairs, 1 }, .{ 128, 1, 1 }, gg3);
+                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ 2 * (inter_loc / 16), pairs, 1 }, .{ 128, 1, 1 }, gg13);
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -3966,8 +3963,8 @@ pub const Runner = struct {
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w2_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = 0,
+                        .lut_e4m3_va = 0,
                         .groups_va = rk.moe_groups_va,
                         .num_uniq_va = rk.moe_num_uniq_va,
                         .out_va = rk.routed_out_va,
@@ -3990,12 +3987,12 @@ pub const Runner = struct {
                         .tile_bm = tile_bm,
                     });
                     const max_ctas: u32 = @min(pairs, n_exp_arg) + (pairs + tile_bm - 1) / tile_bm;
-                    const mg1 = abi.Hix2Ds41TrellisMoeGemmArgs{
+                    const mg13 = abi.Hix2Ds41TrellisMoeGemmArgs{
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w1_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = tb.w3_descs_va,
+                        .lut_e4m3_va = rk.up_buf_va,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
                         .cta_info_va = rk.moe_cta_info_va,
                         .num_ctas_va = rk.moe_n_cta_va,
@@ -4005,12 +4002,8 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc1,
                     };
-                    // N-tile in grid.x keeps concurrent CTAs on the same expert's x_i8 tokens in L2/MALL.
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg1);
-                    var mg3 = mg1;
-                    mg3.descs_va = tb.w3_descs_va;
-                    mg3.out_va = rk.up_buf_va;
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (inter_loc + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg3);
+                    // Fused dual-grid w1|w3: N-tile in grid.x keeps both w1 and w3 for an expert hot in L2/MALL.
+                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ 2 * ((inter_loc + 63) / 64), max_ctas, 1 }, .{ 256, 1, 1 }, mg13);
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -4031,8 +4024,8 @@ pub const Runner = struct {
                         .x_i8_va = rk.x_i8_va,
                         .x_sc_va = rk.x_sc_va,
                         .descs_va = tb.w2_descs_va,
-                        .lut_e2m1_va = rk.trellis_lut_e2m1_va,
-                        .lut_e4m3_va = rk.trellis_lut_e4m3_va,
+                        .lut_e2m1_va = 0,
+                        .lut_e4m3_va = 0,
                         .sorted_ids_va = rk.moe_sorted_ids_va,
                         .cta_info_va = rk.moe_cta_info_va,
                         .num_ctas_va = rk.moe_n_cta_va,

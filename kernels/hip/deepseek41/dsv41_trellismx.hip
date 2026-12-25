@@ -414,11 +414,17 @@ void hix2_ds41_trellismx_decode_i8_csf(Hix2Ds41TrellisDecodeArgs args) {
 
 // ---------------------------------------------------------------------------
 // 5. Grouped Small-M Wave32 Decode / Verify GEMV (M = 1..8, pairs <= 128)
-// Grid: (ceil(N/16), pairs, 1), Block: (128, 1, 1) — 4 Wave32 splitting K
-// ---------------------------------------------------------------------------
+// Grid: (ceil(N/16), pairs, 1) single, or (2*ceil(N/16), pairs, 1) dual w1|w3
+// (dual mode reuses dead lut_e2m1_va=w3_descs_va, lut_e4m3_va=out3_va; zero ABI change).
 extern "C" __global__ __launch_bounds__(128)
 void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
-    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t n_tiles_x = args.out_stride >> 4;
+    const bool is_w3 = (n_tiles_x != 0u) && ((args.out_stride & 15u) == 0u) &&
+                       (static_cast<uint32_t>(blockIdx.x) >= n_tiles_x) &&
+                       (args.lut_e2m1_va != 0ull) && (args.lut_e4m3_va != 0ull);
+    const uint32_t rt = is_w3 ? (static_cast<uint32_t>(blockIdx.x) - n_tiles_x) : static_cast<uint32_t>(blockIdx.x);
+    const uint64_t descs_va = is_w3 ? args.lut_e2m1_va : args.descs_va;
+    const uint64_t out_base_va = is_w3 ? args.lut_e4m3_va : args.out_va;
     const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);
     const uint32_t n_uniq = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_uniq_va));
     if (g_idx >= n_uniq) return;
@@ -429,7 +435,7 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
     if (raw_cnt == 0u || static_cast<int32_t>(eid) < 0) return;
     const uint32_t m_cnt = (raw_cnt <= 8u) ? raw_cnt : 8u;
 
-    const Hix2Ds41TrellisDesc desc = reinterpret_cast<G_CPTR(Hix2Ds41TrellisDesc)>(args.descs_va)[eid];
+    const Hix2Ds41TrellisDesc desc = reinterpret_cast<G_CPTR(Hix2Ds41TrellisDesc)>(descs_va)[eid];
     const uint32_t n_rt = desc.r_total >> 4;
     if (rt >= n_rt) return;
 
@@ -684,7 +690,7 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
     __syncthreads();
 
     // Final cross-wave sum (4 waves -> out): 128 threads cover m_cnt * 16 outputs cleanly.
-    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(out_base_va);
     const uint32_t total_out = m_cnt * 16u;
     if (tid < total_out) {
         const uint32_t m = tid >> 4;
@@ -698,11 +704,17 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
 
 // ---------------------------------------------------------------------------
 // 6. CTA-Sorted TrellisMX MoE Prefill GEMM (BM=64, BN=64, BK=32, 0B extra scratch, AQL-graph safe)
-// Grid: (ceil(N / 64), max_ctas, 1), Block: (256, 1, 1) — 8 Wave32 (4 rt x 2 sub/M-half)
-// ---------------------------------------------------------------------------
+// Grid: (ceil(N / 64), max_ctas, 1) single, or (2*ceil(N / 64), max_ctas, 1) dual w1|w3
+// (dual mode reuses dead lut_e2m1_va=w3_descs_va, lut_e4m3_va=out3_va; zero ABI change).
 extern "C" __global__ __launch_bounds__(256)
 void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
-    const uint32_t n_base = static_cast<uint32_t>(blockIdx.x) * 64u;
+    const uint32_t n_tiles_x = (args.out_stride + 63u) >> 6;
+    const bool is_w3 = (n_tiles_x != 0u) &&
+                       (static_cast<uint32_t>(blockIdx.x) >= n_tiles_x) &&
+                       (args.lut_e2m1_va != 0ull) && (args.lut_e4m3_va != 0ull);
+    const uint32_t n_base = (is_w3 ? (static_cast<uint32_t>(blockIdx.x) - n_tiles_x) : static_cast<uint32_t>(blockIdx.x)) * 64u;
+    const uint64_t descs_va = is_w3 ? args.lut_e2m1_va : args.descs_va;
+    const uint64_t out_base_va = is_w3 ? args.lut_e4m3_va : args.out_va;
     const uint32_t cta_idx = static_cast<uint32_t>(blockIdx.y);
     const uint32_t n_ctas = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va));
     if (cta_idx >= n_ctas) return;
@@ -713,7 +725,7 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
     const uint32_t p_start = static_cast<uint32_t>(ci.start);
     const uint32_t m_cnt = (static_cast<uint32_t>(ci.count) <= 64u) ? static_cast<uint32_t>(ci.count) : 64u;
 
-    const Hix2Ds41TrellisDesc desc = reinterpret_cast<G_CPTR(Hix2Ds41TrellisDesc)>(args.descs_va)[eid];
+    const Hix2Ds41TrellisDesc desc = reinterpret_cast<G_CPTR(Hix2Ds41TrellisDesc)>(descs_va)[eid];
     if (n_base >= desc.r_total) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -733,7 +745,7 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
     G_CPTR(int32_t) sorted_ids = reinterpret_cast<G_CPTR(int32_t)>(args.sorted_ids_va);
     G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
-    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(out_base_va);
 
     __shared__ uint32_t sPids[64];
     __shared__ uint32_t sXrow[64];
