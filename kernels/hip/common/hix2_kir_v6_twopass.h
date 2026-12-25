@@ -341,10 +341,14 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         facc[mi][NI][i] += static_cast<float>(acc_n[mi][i]) * bs;
+                        if constexpr (NI == 0) {
+                            asm volatile("" : "+v"(facc[mi][NI][i]));
+                        }
                     }
                 }
             };
             run_ni(KirPfHalfTag<0>{});
+            asm volatile("" ::: "memory");
             run_ni(KirPfHalfTag<1>{});
             if (kt64 + 1 == next_blk_k64) {
                 blk_idx += 1;
@@ -536,10 +540,14 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         facc[r][kColOff + c] += static_cast<float>(tmp_h[r][c]) * bs;
+                        if constexpr (HALF == 0) {
+                            asm volatile("" : "+v"(facc[r][kColOff + c]));
+                        }
                     }
                 }
             };
             run_half(KirPfHalfTag<0>{});
+            asm volatile("" ::: "memory");
             run_half(KirPfHalfTag<1>{});
             if (kt64 + 1 == next_blk_k64) {
                 blk_idx += 1;
@@ -1127,16 +1135,16 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
         if (kt_idx >= n_kt) return make_uint4(0u, 0u, 0u, 0u);
         const uint64_t row_off = (static_cast<uint64_t>(w_row_g) * 4ull) * static_cast<uint64_t>(n_kt) +
                                  static_cast<uint64_t>(kt_idx);
-        const uint64_t st = static_cast<uint64_t>(n_kt);
-        auto ld_u32 = [&](uint64_t k4) __attribute__((always_inline)) -> uint32_t {
-            const uint64_t off = row_off + k4 * st;
+        const uint32_t st = static_cast<uint32_t>(n_kt);
+        G_CPTR(uint32_t) row_ptr = codes + row_off;
+        auto ld_u32 = [&](uint32_t k4) __attribute__((always_inline)) -> uint32_t {
             if (w_dlc_sr) {
-                return kir_raw_buffer_load_b32<KirCoherency::BYPASS_MALL_KEEP_L2>(
-                    w_srsrc, static_cast<uint32_t>(off * 4ull));
+                const uint32_t byte_off = (static_cast<uint32_t>(row_off) + k4 * st) << 2;
+                return kir_raw_buffer_load_b32<KirCoherency::BYPASS_MALL_KEEP_L2>(w_srsrc, byte_off);
             }
-            return codes[off];
+            return row_ptr[k4 * st];
         };
-        return make_uint4(ld_u32(0ull), ld_u32(1ull), ld_u32(2ull), ld_u32(3ull));
+        return make_uint4(ld_u32(0u), ld_u32(1u), ld_u32(2u), ld_u32(3u));
     };
 
     const uint32_t x_stride_k16 = (hix2_readfirst_u32(args.out_f32) >> HIX2_V5_GEMM_X_STRIDE_K16_SHIFT) & HIX2_V5_GEMM_X_STRIDE_K16_MASK;
