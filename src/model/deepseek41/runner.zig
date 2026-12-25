@@ -16,6 +16,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_cfg = @import("config.zig");
+const dense_gemm_mod = @import("../dense_gemm.zig");
 const engram_mod = @import("engram.zig");
 pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
@@ -767,6 +768,7 @@ pub const Ds41Kernels = struct {
     moe_accum_vec8_p2p_stage: ?hal.KernelDesc = null,
     dense_bf16_gemv: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
+    dense_gemm: ?dense_gemm_mod.Kernels = null,
     argmax_f32: hal.KernelDesc,
     argmax_pair_f32: ?hal.KernelDesc = null,
     moe_bucket: hal.KernelDesc,
@@ -1041,6 +1043,9 @@ pub const Ds41Kernels = struct {
                 out.trellis_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
                 out.trellis_quant_i8_row = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
                 out.trellis_i8_blk64_gemv = try device.getKernel(tm_mod, "hix2_ds41_i8_blk64_gemv");
+                if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco")) |dm| {
+                    out.dense_gemm = dense_gemm_mod.Kernels.load(device, dm) catch null;
+                } else |_| {}
             }
         } else {
             const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
@@ -3493,6 +3498,37 @@ pub const Runner = struct {
                 }
             },
             .f16_or_bf16 => |fm| {
+                if (!self.is_metal and m_tokens > 8 and !fm.is_bf16 and fm.fp16_range_safe and
+                    (fm.cols & 7) == 0 and ((x_f16_va | fm.va | out_va) & 15) == 0)
+                {
+                    if (rk.k.dense_gemm) |dg| {
+                        const seg = [_]abi.Hix2DenseGemmSeg{.{
+                            .x_va = x_f16_va,
+                            .w_va = fm.va,
+                            .out_va = out_va,
+                            .g_begin = 0,
+                            .g_end = 0,
+                            .n_rows = fm.rows,
+                            .ldx = fm.cols,
+                            .ldo = if (out_stride_in > 0) out_stride_in else fm.rows,
+                            .out_f32 = 0,
+                        }};
+                        _ = try dense_gemm_mod.submitExWithSplitK(
+                            self.device,
+                            rk.q,
+                            rk.dev_idx,
+                            dg,
+                            m_tokens,
+                            fm.cols,
+                            &seg,
+                            false,
+                            null,
+                            null,
+                            .{ .flush_doorbell = false },
+                        );
+                        return;
+                    }
+                }
                 if (self.is_metal and m_tokens >= self.rcfg.prefill_nax_min_m and fm.fp16_range_safe) {
                     if (rk.k.dense_bf16_gemm) |gemm_k| {
                         try self.sub(rk, gemm_k, .{ (fm.rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{

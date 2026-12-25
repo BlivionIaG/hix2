@@ -1147,6 +1147,19 @@ fn uploadDenseConvertedF32(
     }
 }
 
+fn convertBf16ToFp16Bytes(allocator: std.mem.Allocator, bf16_bytes: []const u8) ![]u8 {
+    if ((bf16_bytes.len & 1) != 0) return error.InvalidWeightShape;
+    const out = try allocator.alloc(u8, bf16_bytes.len);
+    var i: usize = 0;
+    while (i + 1 < bf16_bytes.len) : (i += 2) {
+        const bits = std.mem.readInt(u16, bf16_bytes[i..][0..2], .little);
+        const f: f32 = @bitCast(@as(u32, bits) << 16);
+        const h: f16 = @floatCast(f);
+        std.mem.writeInt(u16, out[i..][0..2], @bitCast(h), .little);
+    }
+    return out;
+}
+
 const UploadedTensor = struct { va: u64, is_bf16: bool };
 
 fn uploadNormF16OrBf16(
@@ -1522,6 +1535,18 @@ fn finalizeSlicedMxfpMat(
     convert_i8_blk64: bool,
 ) !Ds41Mat {
     if (sl.is_unquantized) {
+        if (convert_i8_blk64 and sl.is_bf16 and bf16BytesFitFp16(sl.q_bytes)) {
+            const f16_bytes = try convertBf16ToFp16Bytes(allocator, sl.q_bytes);
+            defer allocator.free(f16_bytes);
+            const s = try arena.allocUpload(device, f16_bytes, 256);
+            return .{ .f16_or_bf16 = .{
+                .va = s.va,
+                .rows = sl.rows,
+                .cols = sl.cols,
+                .is_bf16 = false,
+                .fp16_range_safe = true,
+            } };
+        }
         const s = try arena.allocUpload(device, sl.q_bytes, 256);
         return .{ .f16_or_bf16 = .{
             .va = s.va,
@@ -3501,6 +3526,20 @@ test "bf16BytesFitFp16 detects overflow, Inf/NaN, and subnormal underflow + grou
     const grp = sliceDenseWoAGroup(parent_dense, 1, 64, 64);
     try std.testing.expect(!grp.f16_or_bf16.fp16_range_safe);
     try std.testing.expectEqual(@as(u64, 0x1000 + 64 * 64 * 2), grp.f16_or_bf16.va);
+}
+
+test "convertBf16ToFp16Bytes converts safe BF16 values bit-exact to FP16" {
+    const safe_bf16 = [_]u16{ 0x0000, 0x8000, 0x3380, 0x3f80, 0xc060, 0x477f, 0xc77f }; // +0, -0, 2^-24, 1.0, -3.5, +65280, -65280
+    var src: [safe_bf16.len * 2]u8 = undefined;
+    for (safe_bf16, 0..) |b, i| std.mem.writeInt(u16, src[i * 2 ..][0..2], b, .little);
+    const dst = try convertBf16ToFp16Bytes(std.testing.allocator, &src);
+    defer std.testing.allocator.free(dst);
+    for (safe_bf16, 0..) |b, i| {
+        const expected_f: f32 = @bitCast(@as(u32, b) << 16);
+        const got_bits = std.mem.readInt(u16, dst[i * 2 ..][0..2], .little);
+        const got_f: f32 = @floatCast(@as(f16, @bitCast(got_bits)));
+        try std.testing.expectEqual(@as(u32, @bitCast(expected_f)), @as(u32, @bitCast(got_f)));
+    }
 }
 
 test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
