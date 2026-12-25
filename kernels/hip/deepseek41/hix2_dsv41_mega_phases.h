@@ -1062,32 +1062,7 @@ __device__ __forceinline__ uint32_t ds41_v6_load_u32_slc(G_CPTR(uint32_t) p) {
 // Compact DeepSeek-V4.1 HI2-2.8bpw Wave32-cooperative tile decoder.
 // Specializes the hot CID set {1, 2, 5, 6, 17, 33, 23} and drops unused {9,10,18,20,25,27}
 // inline arms so sgpr<=96 / vgpr<=128 stay green without falling into generic nounroll loops.
-__device__ __forceinline__ uint32_t ds41_v6_prefetch_wlo(
-    G_CPTR(uint32_t) codes,
-    bool is_soa,
-    bool has_cb3,
-    uint32_t rt,
-    uint32_t nw_soa,
-    uint32_t n_kt,
-    uint32_t kt,
-    uint32_t off_nonsoa,
-    int cid,
-    uint32_t lane) {
-    const uint32_t nw =
-        (cid == 5) ? 22u :
-        (cid == 6) ? 24u :
-        (cid == 2) ? 20u :
-        (cid == 1) ? 16u :
-        (cid == 33) ? 18u :
-        ((cid == 17 && !has_cb3) ? 26u : 0u);
-    if (nw == 0u || lane >= nw) return 0u;
-    G_CPTR(uint32_t) tp = is_soa
-        ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
-        : (codes + off_nonsoa);
-    return ds41_v6_load_u32_slc(tp + (is_soa ? (lane * n_kt) : lane));
-}
-
-__device__ __forceinline__ void ds41_v6_decode_tile_w32_pre(
+__device__ __forceinline__ void ds41_v6_decode_tile_w32(
     G_CPTR(Hix2Hi2V6Desc) desc,
     bool has_cb3,
     bool is_soa,
@@ -1095,36 +1070,41 @@ __device__ __forceinline__ void ds41_v6_decode_tile_w32_pre(
     int cid,
     uint32_t lane,
     uint32_t tile_stride,
-    uint32_t w_lo_pre,
     uint32_t& q0_out,
     uint32_t& q1_out) {
     uint32_t ln = lane;
     asm volatile("" : "+v"(ln));
+    const uint32_t lo_off = is_soa ? (ln * tile_stride) : ln;
     if (cid == 5) {
-        hix2_v6_decode_cid5_pre(ln, w_lo_pre, q0_out, q1_out);
+        const uint32_t w_lo = (ln < 22u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid5_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
     if (cid == 6) {
-        hix2_v6_decode_cid6_pre(ln, w_lo_pre, q0_out, q1_out);
+        const uint32_t w_lo = (ln < 24u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid6_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
     if (cid == 2) {
-        hix2_v6_decode_cid2_pre(ln, w_lo_pre, q0_out, q1_out);
+        const uint32_t w_lo = (ln < 20u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid2_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
     if (cid == 1) {
-        hix2_v6_decode_cid1_pre(ln, w_lo_pre, q0_out, q1_out);
+        const uint32_t w_lo = (ln < 16u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid1_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
     if (cid == 33) {
-        hix2_v6_decode_cid33_pre(ln, w_lo_pre, q0_out, q1_out);
+        const uint32_t w_lo = (ln < 18u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid33_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
     if (cid == 17 && !has_cb3) {
-        hix2_v6_decode_cid17_pre(ln, w_lo_pre, q0_out, q1_out);
+        const uint32_t w_lo = (ln < 26u) ? ds41_v6_load_u32_slc(tile_ptr + lo_off) : 0u;
+        hix2_v6_decode_cid17_pre(ln, w_lo, q0_out, q1_out);
         return;
     }
-    const uint32_t lo_off = is_soa ? (ln * tile_stride) : ln;
     if (cid == 23) {
         if (is_soa) {
             q0_out = ds41_v6_load_u32_slc(tile_ptr + static_cast<size_t>(2u * ln) * tile_stride);
@@ -1184,63 +1164,41 @@ __device__ __forceinline__ void v6_eval_tile_m(
     const uint32_t n_kt = desc->k_cols >> 4;
     if (k_off >= n_kt) return;
     const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
+    const int u_cid = desc->uniform_cid;
+    const uint32_t nw_soa = desc->n_words;
+    const uint32_t tile_stride = is_soa ? n_kt : 1u;
+    const bool has_bs = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u) && (desc->k_cols >= desc->blk_k);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
 
-    // Single-loop 1-tile w_lo prefetch + 16-tile LDS metadata batch.
-    // Re-read cold descriptor fields (flags/uniform_cid/n_words/blk_*) locally from scalar-cached
-    // desc so decode/verify keep sgpr<=92 headroom on ROCm 7.14 while prefetching w_lo.
-    auto refill_meta = [&](uint32_t kt_base) __attribute__((always_inline)) {
-        if (lane < 16u) {
+    // Single-loop 16-tile LDS metadata batch; re-read cold blk_* fields inside
+    // the rare has_bs branch so verify_* keeps sgpr<=96 and 0v/0s on ROCm 7.14.
+    uint32_t slot = 0u;
+    for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
+        if (!is_soa && slot == 0u) {
             uint8_t raw_c = 0u;
             uint32_t raw_o = 0u;
-            const uint32_t kt_l = kt_base + lane * k_step;
-            if (kt_l < n_kt) {
-                const uint32_t tid_l = rt * n_kt + kt_l;
-                raw_c = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_l];
-                raw_o = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_l];
+            if (lane < 16u) {
+                const uint32_t kt_l = kt + lane * k_step;
+                if (kt_l < n_kt) {
+                    const uint32_t tid_l = rt * n_kt + kt_l;
+                    raw_c = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_l];
+                    raw_o = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_l];
+                }
             }
-            smem.gemv.m_cid[wave][lane] = raw_c;
-            smem.gemv.m_off[wave][lane] = raw_o;
+            if (lane < 16u) {
+                smem.gemv.m_cid[wave][lane] = raw_c;
+                smem.gemv.m_off[wave][lane] = raw_o;
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         }
-        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    };
-
-    if (!is_soa) refill_meta(k_off);
-    uint32_t slot = 0u;
-    uint32_t w_pre = ds41_v6_prefetch_wlo(
-        codes, is_soa, (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u, rt, desc->n_words, n_kt, k_off,
-        is_soa ? 0u : smem.gemv.m_off[wave][0u],
-        is_soa ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][0u]),
-        lane);
-    for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
-        const uint32_t w_c = w_pre;
-        const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-        const int cid_c = is_soa ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]);
-        const uint32_t off_c = is_soa ? 0u : smem.gemv.m_off[wave][slot];
-        const uint32_t kt_n = kt + k_step;
-        const uint32_t slot_n = (slot + 1u) & 15u;
-        if (kt_n < n_kt && (is_soa || slot_n != 0u)) {
-            w_pre = ds41_v6_prefetch_wlo(
-                codes, is_soa, has_cb3, rt, desc->n_words, n_kt, kt_n,
-                is_soa ? 0u : smem.gemv.m_off[wave][slot_n],
-                is_soa ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][slot_n]),
-                lane);
-        }
+        const int cid = is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]);
         G_CPTR(uint32_t) tp = is_soa
-            ? (codes + (static_cast<uint64_t>(rt) * desc->n_words) * n_kt + kt)
-            : (codes + off_c);
+            ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
+            : (codes + smem.gemv.m_off[wave][slot]);
+        slot = (slot + 1u) & 15u;
         uint32_t q0 = 0u, q1 = 0u;
-        ds41_v6_decode_tile_w32_pre(desc, has_cb3, is_soa, tp, cid_c, lane, is_soa ? n_kt : 1u, w_c, q0, q1);
-        if (kt_n < n_kt && !is_soa && slot_n == 0u) {
-            refill_meta(kt_n);
-            w_pre = ds41_v6_prefetch_wlo(
-                codes, false, has_cb3, rt, desc->n_words, n_kt, kt_n,
-                smem.gemv.m_off[wave][0u],
-                static_cast<int>(smem.gemv.m_cid[wave][0u]),
-                lane);
-        }
-        if (!is_soa) slot = slot_n;
-        const bool has_bs = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u) && (desc->k_cols >= desc->blk_k);
+        ds41_v6_decode_tile_w32(desc, has_cb3, is_soa, tp, cid, lane, tile_stride, q0, q1);
         float bs = 1.0f;
         if (has_bs) {
             const uint32_t blk_k_b = desc->blk_k;
