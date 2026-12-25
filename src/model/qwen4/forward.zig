@@ -451,7 +451,8 @@ fn fitqCodeBpwX16(code: u32) u32 {
     };
 }
 
-const FITQ2_V4_ANY_CODE_MASK: u32 = ((@as(u32, 1) << 10) - 1) << abi.HIX2_FITQ_CODE_FQ1P75;
+const FITQ2_V4_LO_CODE_MASK: u32 = ((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75;
+const FITQ2_V4_HI_CODE_MASK: u32 = ((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5;
 
 fn fitqUseSlc(
     spec: arch_spec.ArchSpec,
@@ -753,22 +754,33 @@ fn submitFitqMoeMatmul(
     else
         expert_mod;
     var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
-    const v4_mask: u32 = if (is_v2 and rk.k.fitq2.has_v4_any) (mask & FITQ2_V4_ANY_CODE_MASK) else 0;
-    var dispatch_v4_any = (@popCount(v4_mask) > 1);
-    if (dispatch_v4_any) mask &= ~v4_mask;
+    const v4_lo_mask: u32 = if (is_v2 and rk.k.fitq2.has_v4_split) (mask & FITQ2_V4_LO_CODE_MASK) else 0;
+    const v4_hi_mask: u32 = if (is_v2 and rk.k.fitq2.has_v4_split) (mask & FITQ2_V4_HI_CODE_MASK) else 0;
+    var dispatch_v4_lo = (@popCount(v4_lo_mask) > 1);
+    var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
+    if (dispatch_v4_lo) mask &= ~v4_lo_mask;
+    if (dispatch_v4_hi) mask &= ~v4_hi_mask;
     var first_launch = true;
-    while (dispatch_v4_any or mask != 0) {
-        const is_v4_dispatch = dispatch_v4_any;
-        const cid: u32 = if (is_v4_dispatch) blk_c: {
-            dispatch_v4_any = false;
-            break :blk_c @intCast(31 - @clz(v4_mask));
+    while (dispatch_v4_lo or dispatch_v4_hi or mask != 0) {
+        var use_v4_lo = false;
+        var use_v4_hi = false;
+        const cid: u32 = if (dispatch_v4_lo) blk_c: {
+            dispatch_v4_lo = false;
+            use_v4_lo = true;
+            break :blk_c @intCast(31 - @clz(v4_lo_mask));
+        } else if (dispatch_v4_hi) blk_c: {
+            dispatch_v4_hi = false;
+            use_v4_hi = true;
+            break :blk_c @intCast(31 - @clz(v4_hi_mask));
         } else blk_c: {
             const c: u32 = @ctz(mask);
             mask &= mask - 1;
             break :blk_c c;
         };
-        const fk = if (is_v4_dispatch)
-            rk.k.fitq2.v4_any
+        const fk = if (use_v4_lo)
+            rk.k.fitq2.v4_lo
+        else if (use_v4_hi)
+            rk.k.fitq2.v4_hi
         else if (is_v2)
             rk.k.fitq2.forCode(cid)
         else
@@ -10239,14 +10251,19 @@ test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RD
     try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 8, 8, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
 }
 
-test "canUseGgmlCtaSk4 allows g_r >= 4 and FITQ2_V4_ANY_CODE_MASK covers fq1p75..fq6" {
+test "canUseGgmlCtaSk4 allows g_r >= 4 and V4 split masks partition fq1p75..fq6" {
     try std.testing.expect(canUseGgmlCtaSk4(1, 256, 2048));
     try std.testing.expect(!canUseGgmlCtaSk4(1, 192, 2048));
-    try std.testing.expectEqual(@as(u32, 10), @popCount(FITQ2_V4_ANY_CODE_MASK));
-    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P75)) != 0);
-    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ6)) != 0);
-    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P5)) == 0);
-    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_V2_PLAIN8)) == 0);
+    try std.testing.expectEqual(@as(u32, 7), @popCount(FITQ2_V4_LO_CODE_MASK));
+    try std.testing.expectEqual(@as(u32, 3), @popCount(FITQ2_V4_HI_CODE_MASK));
+    try std.testing.expectEqual(@as(u32, 0), FITQ2_V4_LO_CODE_MASK & FITQ2_V4_HI_CODE_MASK);
+    const v4_all = FITQ2_V4_LO_CODE_MASK | FITQ2_V4_HI_CODE_MASK;
+    try std.testing.expect((v4_all & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P75)) != 0);
+    try std.testing.expect((v4_all & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4P5)) != 0);
+    try std.testing.expect((FITQ2_V4_HI_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ5)) != 0);
+    try std.testing.expect((FITQ2_V4_HI_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ6)) != 0);
+    try std.testing.expect((v4_all & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P5)) == 0);
+    try std.testing.expect((v4_all & (@as(u32, 1) << abi.HIX2_FITQ_CODE_V2_PLAIN8)) == 0);
 }
 
 test "canUseGdnFwhtOut enables FITQ2 blk128 fusion while keeping FITQ1 disabled" {

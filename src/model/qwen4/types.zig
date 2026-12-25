@@ -550,13 +550,14 @@ pub const FitqKernels = struct {
 
 pub const Fitq2Kernels = struct {
     loaded: bool = false,
-    has_v4_any: bool = false,
+    has_v4_split: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     unrot_out: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_unrot_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    v4_any: FitqCodeKernels = .{},
+    v4_lo: FitqCodeKernels = .{},
+    v4_hi: FitqCodeKernels = .{},
     by_code: [16]FitqCodeKernels = std.mem.zeroes([16]FitqCodeKernels),
 
     pub fn forCode(self: *const Fitq2Kernels, code_id: u32) FitqCodeKernels {
@@ -636,8 +637,9 @@ pub const Fitq2Kernels = struct {
             fk.by_code[ci] = try loadCodeSuite(device, fitq2_mod, sfx, has_gm4, is_metal);
         }
         if (!is_metal) {
-            fk.v4_any = try loadCodeSuite(device, fitq2_mod, "v4_any", true, false);
-            fk.has_v4_any = true;
+            fk.v4_lo = try loadCodeSuite(device, fitq2_mod, "v4_lo", true, false);
+            fk.v4_hi = try loadCodeSuite(device, fitq2_mod, "v4_hi", true, false);
+            fk.has_v4_split = true;
         }
         return fk;
     }

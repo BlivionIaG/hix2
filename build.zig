@@ -2122,13 +2122,13 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/fitq_quant.hip", "fitq_quant", isa_audit_step, &fitq_audit_specs);
 
     const fitq2_codecs = [_][]const u8{
-        "fq0p5",  "fq0p75", "fq1",   "fq1p25",
-        "fq1p5",  "fq1p75", "fq2",   "fq2p5",
-        "fq3",    "fq3p5",  "fq4",   "fq4p5",
-        "fq5",    "fq5p5",  "fq6",   "v2_plain8",
-        "v4_any",
+        "fq0p5", "fq0p75", "fq1", "fq1p25",
+        "fq1p5", "fq1p75", "fq2", "fq2p5",
+        "fq3",   "fq3p5",  "fq4", "fq4p5",
+        "fq5",   "fq5p5",  "fq6", "v2_plain8",
+        "v4_lo", "v4_hi",
     };
-    var fitq2_audit_specs: [5 + fitq2_codecs.len * 12 + 4]KernelAuditSpec = undefined;
+    var fitq2_audit_specs: [5 + fitq2_codecs.len * 12 + 6]KernelAuditSpec = undefined;
     fitq2_audit_specs[0] = .{
         .name = "hix2_fitq2_quant_a8_blk128",
         .max_vgprs = "64",
@@ -2163,12 +2163,12 @@ fn buildAllHipModulesForArch(
     };
     inline for (fitq2_codecs, 0..) |fc, fi| {
         const base = 5 + fi * 12;
-        const is_v4_any = comptime std.mem.eql(u8, fc, "v4_any");
+        const is_v4_split = comptime (std.mem.eql(u8, fc, "v4_lo") or std.mem.eql(u8, fc, "v4_hi"));
         const req_dot: []const []const u8 = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8};
         const req_gemm: []const []const u8 = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8};
-        const gemm_vgprs = if (is_v4_any and is_rdna3) "144" else if (is_v4_any) "128" else "122";
-        const gemv_vgprs = if (is_v4_any) (if (is_rdna3) "80" else "64") else "80";
-        const grp_vgprs = if (is_v4_any) (if (is_rdna3) "80" else "72") else "90";
+        const gemm_vgprs = if (is_v4_split and is_rdna3) "144" else if (is_v4_split) "128" else "122";
+        const gemv_vgprs = if (is_v4_split) (if (is_rdna3) "80" else "64") else "80";
+        const grp_vgprs = if (is_v4_split) "80" else "90";
         fitq2_audit_specs[base + 0] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8",
             .max_vgprs = gemv_vgprs,
@@ -2256,7 +2256,7 @@ fn buildAllHipModulesForArch(
     }
     const extra_m4_base = 5 + fitq2_codecs.len * 12;
     const req_dot_extra: []const []const u8 = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8};
-    inline for (.{ "v2_plain8", "v4_any" }, 0..) |fc, ei| {
+    inline for (.{ "v2_plain8", "v4_lo", "v4_hi" }, 0..) |fc, ei| {
         const eb = extra_m4_base + ei * 2;
         fitq2_audit_specs[eb + 0] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_grouped_m4",
