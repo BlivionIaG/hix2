@@ -1,7 +1,9 @@
 #ifndef HIX2_GLIMMER_ABI_H
 #define HIX2_GLIMMER_ABI_H
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 #include "../common/hix2_quant_abi.h"
 
 #ifdef __cplusplus

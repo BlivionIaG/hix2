@@ -1,0 +1,54 @@
+[hix2-smoke] backend=metal arch=metal name="Apple M4 Pro" plugin="AGXMetalG16X" cores=20 family=apple9 metal4=true tensor_ops=true nax=false vram=37.4GiB
+[glimmer-test] gfxTarget=1297370164 wmma_mode=auto wmma_enabled=true
+[PASS] fq4_embed_lookup: rel_l2=2.005e-4 max_abs=1.144e-4
+[PASS] fq4_gemv_a8_cta_sk4(m=4): rel_l2=9.154e-3 max_abs=4.238e-2
+[PASS] fq4_gemm_a8_nowmma(m=33): rel_l2=4.322e-3 max_abs=4.605e-2
+[PASS] fq4_gemm_a8_wmma(m=33) vs ref: rel_l2=4.322e-3 max_abs=4.605e-2
+[PASS] fq4_gemm_a8 WMMA=1 vs WMMA=0: rel_l2=0.000e0 max_abs=0.000e0
+[PASS] fq4_gemv_a8_k32(m=4): rel_l2=9.154e-3 max_abs=4.238e-2
+[PASS] fq4_gemm_a8_nowmma_k32(m=33): rel_l2=4.322e-3 max_abs=4.605e-2
+[PASS] fq4_gemm_a8_wmma_k32(m=33) vs ref: rel_l2=4.322e-3 max_abs=4.605e-2
+[PASS] fq4_gemm_a8_k32 WMMA=1 vs WMMA=0: rel_l2=0.000e0 max_abs=0.000e0
+[PASS] fq4_gemm_a8_wmma_128x128_k32(m=33) vs ref: rel_l2=4.322e-3 max_abs=4.605e-2
+[PASS] fq4_gemm_a8_128x128_k32 WMMA=1 vs WMMA=0: rel_l2=0.000e0 max_abs=0.000e0
+[PASS] fq4_gemm_a8_nowmma_m16_k32(m=16): rel_l2=5.354e-3 max_abs=4.605e-2
+[PASS] fq4_gemm_a8_wmma_m16_k32(m=16) vs ref: rel_l2=5.354e-3 max_abs=4.605e-2
+[PASS] fq4_gemm_a8_m16_k32 WMMA=1 vs WMMA=0: rel_l2=0.000e0 max_abs=0.000e0
+[PASS] fq4_gemm_a8_m16_multi4_k32(m=16) exact 4-matrix match
+[PASS] fq4_gemm_a8_multi4_k32(m=33) exact 4-matrix match
+[PASS] fq4_gemv_a8_multi4_k32(m=4) exact 4-matrix match
+[PASS] glimmer_rmsnorm_quant_fq4 act_sc: rel_l2=3.027e-4 max_abs=7.413e-6
+[PASS] glimmer_rmsnorm_quant_fq4 vs unfused: rel_l2=2.605e-3 max_abs=2.739e-2
+[PASS] glimmer_swiglu_quant_fq4 vs unfused: rel_l2=1.326e-3 max_abs=1.406e-2
+[PASS] fq4_gemm_a8(m=24,k=4096) WMMA=1 vs WMMA=0: rel_l2=0.000e0 max_abs=0.000e0
+[PASS] fq4_gemm_a8_nowmma_k32(m=139,k=1024): rel_l2=3.257e-3 max_abs=5.868e-2
+[PASS] fq4_gemm_a8_k32(m=139,k=1024) WMMA=1 vs WMMA=0: rel_l2=0.000e0 max_abs=0.000e0
+[PASS] fq4_gemm_a8_128x128_k32(m=139,k=1024) WMMA=1 vs WMMA=0: rel_l2=0.000e0 max_abs=0.000e0
+[PASS] fq4_gemm_a8_multi4_k32(m=139,k=1024) exact 4-matrix match
+[PASS] glimmer_rmsnorm_f16: rel_l2=1.998e-4 max_abs=9.750e-4
+[PASS] glimmer_logit_scale_softcap_f32: rel_l2=5.810e-8 max_abs=2.710e-6
+[PASS] glimmer_attn_tiled_nowmma_f16(m=24): rel_l2=2.094e-4 max_abs=2.435e-4
+[PASS] glimmer_attn_tiled_f16(m=24): rel_l2=2.094e-4 max_abs=2.435e-4
+[PASS] glimmer_attn_tiled_bq8_f16(m=24): rel_l2=2.094e-4 max_abs=2.435e-4
+[PASS] glimmer_attn_tiled_split_nowmma_f16(m=24): rel_l2=2.094e-4 max_abs=2.435e-4
+[PASS] glimmer_attn_tiled_split_f16(m=24): rel_l2=2.094e-4 max_abs=2.435e-4
+[PASS] glimmer_attn_tiled_split_bq8_f16(m=24): rel_l2=2.094e-4 max_abs=2.435e-4
+[PASS] glimmer_attn_tiled_nowmma_i8(m=24): rel_l2=2.101e-4 max_abs=2.437e-4
+[PASS] glimmer_attn_tiled_i8(m=24): rel_l2=2.101e-4 max_abs=2.437e-4
+[PASS] glimmer_attn_tiled_bq8_i8(m=24): rel_l2=2.101e-4 max_abs=2.437e-4
+[PASS] glimmer_attn_tiled_split_nowmma_i8(m=24): rel_l2=2.101e-4 max_abs=2.437e-4
+[PASS] glimmer_attn_tiled_split_i8(m=24): rel_l2=2.101e-4 max_abs=2.437e-4
+[PASS] glimmer_attn_tiled_split_bq8_i8(m=24): rel_l2=2.101e-4 max_abs=2.437e-4
+[PASS] glimmer_attn_tiled_nowmma_f16(m=139): rel_l2=2.069e-4 max_abs=1.199e-4
+[PASS] glimmer_attn_tiled_f16(m=139): rel_l2=2.069e-4 max_abs=1.199e-4
+[PASS] glimmer_attn_tiled_bq8_f16(m=139): rel_l2=2.069e-4 max_abs=1.199e-4
+[PASS] glimmer_attn_tiled_split_nowmma_f16(m=139): rel_l2=2.069e-4 max_abs=1.199e-4
+[PASS] glimmer_attn_tiled_split_f16(m=139): rel_l2=2.069e-4 max_abs=1.199e-4
+[PASS] glimmer_attn_tiled_split_bq8_f16(m=139): rel_l2=2.069e-4 max_abs=1.199e-4
+[PASS] glimmer_attn_tiled_nowmma_i8(m=139): rel_l2=2.075e-4 max_abs=1.220e-4
+[PASS] glimmer_attn_tiled_i8(m=139): rel_l2=2.075e-4 max_abs=1.220e-4
+[PASS] glimmer_attn_tiled_bq8_i8(m=139): rel_l2=2.075e-4 max_abs=1.220e-4
+[PASS] glimmer_attn_tiled_split_nowmma_i8(m=139): rel_l2=2.075e-4 max_abs=1.220e-4
+[PASS] glimmer_attn_tiled_split_i8(m=139): rel_l2=2.075e-4 max_abs=1.220e-4
+[PASS] glimmer_attn_tiled_split_bq8_i8(m=139): rel_l2=2.075e-4 max_abs=1.220e-4
+[PASS] metal_mode_complete

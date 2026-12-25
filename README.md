@@ -23,7 +23,7 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 |---|---|---|---|
 | **DeepSeek-V4.1** (`HI2 v6.x`, native `MXFP4`/`MXFP8`, NVMe Engrams, DSpark) | Text | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | `pack` / tests |
 | **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2`, `MXFP4`, MTP, Pixtral) | Text, Image | `TP=1, 2, 4` P2P | — |
-| **Muse-Glimmer-1.5** (`30B`, `FITQ`, `DFlash-2`) | Text | 1 GPU (`gfx1030`, `gfx1100`) | — |
+| **Muse-Glimmer-1.5** (`30B`, `FITQ`, `DFlash-2`) | Text | 1 GPU (`gfx1030`, `gfx1100`, Metal) | — |
 | **Qwen4** (`HI2 v5/v6`, `FITQ`, `GGUF IQ4`, MTP / DFlash2) | Text, Image, MJPEG (`HI2`); Text (`GGUF`) | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
 | **Inkling-2-Mini** (`HI2 v4.1`, DSpark) | Text, Image, MJPEG | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
 | **LFM3-Omni / LFM3-2B** (`256K` SWA, Spotlight) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA1/2/3`, Metal) | `serve` / `test` |
