@@ -349,45 +349,15 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core_m(
                 fq4_unpack8_s8(pkw[s * 2u + 0u], q0, q1);
                 fq4_unpack8_s8(pkw[s * 2u + 1u], q2, q3);
                 const uint32_t x_k_off = g_x_off + kt2_u * 2u + s;
-                // Batch up to 4 uniform SMEM x_u4 loads back-to-back, then interleave sdot4 across m
-                // to hide K$/L1 latency and break the 4-deep RAW dependency chain on acc[m].
-                constexpr uint32_t kBatch = (MaxM < 4u) ? MaxM : 4u;
                 #pragma unroll
-                for (uint32_t m_base = 0u; m_base < MaxM; m_base += kBatch) {
-                    const bool full_batch = (MaxM == 1u) || (MaxM == 8u && m_base == 0u) || (m_base + kBatch <= m_lim);
-                    uint4 xv[kBatch];
-                    #pragma unroll
-                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
-                        const uint32_t m = m_base + mi;
-                        if (full_batch || m < m_lim) {
-                            xv[mi] = x_u4[m * k_u4_u + x_k_off];
-                        } else {
-                            xv[mi] = make_uint4(0u, 0u, 0u, 0u);
-                        }
-                    }
-                    #pragma unroll
-                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
-                        if (full_batch || (m_base + mi) < m_lim) {
-                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv[mi].x), acc[m_base + mi]);
-                        }
-                    }
-                    #pragma unroll
-                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
-                        if (full_batch || (m_base + mi) < m_lim) {
-                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv[mi].y), acc[m_base + mi]);
-                        }
-                    }
-                    #pragma unroll
-                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
-                        if (full_batch || (m_base + mi) < m_lim) {
-                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv[mi].z), acc[m_base + mi]);
-                        }
-                    }
-                    #pragma unroll
-                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
-                        if (full_batch || (m_base + mi) < m_lim) {
-                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv[mi].w), acc[m_base + mi]);
-                        }
+                for (uint32_t m = 0u; m < MaxM; ++m) {
+                    if (MaxM == 1u || m < m_lim) {
+                        const uint32_t xm_off = m * k_u4_u + x_k_off;
+                        const uint4 xv = x_u4[xm_off];
+                        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), acc[m]);
+                        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                        d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
+                        acc[m] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
                     }
                 }
             }

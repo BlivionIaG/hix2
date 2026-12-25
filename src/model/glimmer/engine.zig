@@ -468,6 +468,21 @@ pub const GlimmerEngine = struct {
         return null;
     }
 
+    pub fn selectDecodeLookahead(
+        dflash_lookahead: ?u32,
+        solospec_lookahead: ?u32,
+        ready_dec_count: usize,
+        active_slot_count: usize,
+        waiting_len: usize,
+    ) u32 {
+        if (ready_dec_count != 1) return 1;
+        if (dflash_lookahead) |dl| return dl;
+        if (spec.solospec_core.shouldRunSoloSpecStep(ready_dec_count, ready_dec_count, 0, active_slot_count, waiting_len)) {
+            if (solospec_lookahead) |sl| return sl;
+        }
+        return 1;
+    }
+
     pub fn ensureDFlashBlocks(
         owned_blocks: usize,
         max_seq_len: u32,
@@ -633,8 +648,14 @@ pub const GlimmerEngine = struct {
         var slot_views: [types.max_batch_slots]TwoPassPlanner.StepSlotView = undefined;
         for (self.slots[0..n_slots], 0..) |*sl, idx| {
             const is_pf = sl.in_use and (sl.processed_pos < sl.prefill_len);
-            const dec_lookahead: u32 = if (sl.in_use and !is_pf and ready_dec_count == 1)
-                (self.dflashBlockLookahead(sl) orelse self.solospecBlockLookahead(sl) orelse 1)
+            const dec_lookahead: u32 = if (sl.in_use and !is_pf)
+                selectDecodeLookahead(
+                    self.dflashBlockLookahead(sl),
+                    self.solospecBlockLookahead(sl),
+                    ready_dec_count,
+                    active_slot_count,
+                    self.waiting.items.len,
+                )
             else
                 1;
             const owned_blocks = self.slotOwnedBlocks(gl_opt, sl);
@@ -865,4 +886,11 @@ test "glimmer two-pass planner reserves DFlash-2 decode blocks before prefill" {
     try std.testing.expect(GlimmerEngine.canRequeueVictim(120, 131_072, 20, 512, 16));
     try std.testing.expect(!GlimmerEngine.canRequeueVictim(120, 131_072, 512, 512, 16));
     try std.testing.expect(!GlimmerEngine.canRequeueVictim(120, 131_072, 20, 512, 3));
+
+    // SoloSpec lookahead is reserved ONLY when SoloSpec is eligible to run (single active slot, no waiters).
+    try std.testing.expectEqual(@as(u32, 8), GlimmerEngine.selectDecodeLookahead(null, 8, 1, 1, 0));
+    try std.testing.expectEqual(@as(u32, 1), GlimmerEngine.selectDecodeLookahead(null, 8, 1, 1, 1));
+    try std.testing.expectEqual(@as(u32, 1), GlimmerEngine.selectDecodeLookahead(null, 8, 1, 2, 0));
+    try std.testing.expectEqual(@as(u32, 1), GlimmerEngine.selectDecodeLookahead(null, 8, 2, 2, 0));
+    try std.testing.expectEqual(@as(u32, 16), GlimmerEngine.selectDecodeLookahead(16, 8, 1, 2, 1));
 }
