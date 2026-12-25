@@ -1000,6 +1000,15 @@ __device__ __forceinline__ uint32_t unpack_grp_u8(uint32_t lo, uint32_t hi, uint
     return (w >> ((idx & 3u) * 8u)) & 0xFFu;
 }
 
+template <uint32_t MaxM>
+__device__ __forceinline__ uint32_t load_grp_xr_idx(const MegaSmem<MaxM>& smem, uint32_t grp_pack, uint32_t m_abs) {
+    const uint32_t gi = (grp_pack >> 16) & 0xFFu;
+    const bool use_op = (grp_pack & (1u << 13)) != 0u;
+    const uint32_t lo = use_op ? smem.gemv.grp_op_lo[gi] : smem.gemv.grp_xr_lo[gi];
+    const uint32_t hi = use_op ? smem.gemv.grp_op_hi[gi] : smem.gemv.grp_xr_hi[gi];
+    return unpack_grp_u8(lo, hi, m_abs);
+}
+
 __device__ __forceinline__ uint32_t ds41_p2p_hier_topo_cfg(G_CPTR(Hix2Ds41MegaState) st) {
     return (st->state_flags & HIX2_DS41_ST_HIER_GROUP_MASK) >> (HIX2_DS41_ST_HIER_GROUP_SHIFT - 4u);
 }
@@ -1198,9 +1207,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
     uint32_t x_stride_u32,
     uint32_t m_base,
     uint32_t m_cnt_all,
-    bool is_grouped,
-    uint32_t xr_lo,
-    uint32_t xr_hi,
+    uint32_t grp_pack,
     uint32_t wave,
     uint32_t lane,
     uint32_t k_step,
@@ -1296,7 +1303,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
         for (uint32_t tm = 0u; tm < TileM; ++tm) {
             if (tm < m_cnt_lo) {
                 const uint32_t m_abs = m_base + tm;
-                const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                const uint32_t xr = ((grp_pack & (1u << 12)) != 0u) ? load_grp_xr_idx(smem, grp_pack, m_abs) : m_abs;
                 const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
                     x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
                 int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
@@ -1310,7 +1317,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
                 for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                     if (TileM + ex < m_cnt_all) {
                         const uint32_t m_abs = m_base + TileM + ex;
-                        const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                        const uint32_t xr = ((grp_pack & (1u << 12)) != 0u) ? load_grp_xr_idx(smem, grp_pack, m_abs) : m_abs;
                         const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
                             x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
                         int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
@@ -1509,10 +1516,9 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
             uint32_t rt_local = 0u;
             G_CPTR(uint32_t) x_base_u32 = nullptr;
             uint32_t x_stride_u32 = 0u;
-            G_CPTR(float) x_sc_base = nullptr;
             uint32_t m_cnt = 0u;
-            uint32_t xr_lo = 0u, xr_hi = 0u, op_lo = 0u, op_hi = 0u;
-            // Pack [3:0]=out_tag, [12]=is_grouped to save live VGPRs across v6_eval_tile_m.
+            // Pack [3:0]=out_tag, [12]=is_grouped, [13]=grp_use_op, [23:16]=gi.
+            // Keeps x_sc_base and xr_lo/hi/op_lo/hi out of live regs across v6_eval_tile_m.
             uint32_t tag_pack = 0u;
             uint32_t grp_or_g = 0u;
             bool active = job_ok;
@@ -1531,7 +1537,6 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     const uint32_t n_rt_kv = (reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wkv_desc_va)->r_total + 15u) >> 4;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = h_d >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
                     m_cnt = m_tok_d;
                     if (job < n_rt_q) { desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wq_a_desc_va); rt_local = job; tag_pack = 0u; }
                     else if (job < n_rt_q + n_rt_kv) { desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wkv_desc_va); rt_local = job - n_rt_q; tag_pack = 1u; }
@@ -1541,21 +1546,18 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     rt_local = job;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_alt_va);
                     x_stride_u32 = st_d->q_lora_rank >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_alt_va);
                     m_cnt = m_tok_d;
                 } else if (site_d == kSiteCompPool) {
                     desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>((sub == 0u) ? lay_d->comp_wkv_desc_va : lay_d->comp_wgate_desc_va);
                     rt_local = job;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = h_d >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
                     m_cnt = m_tok_d;
                 } else if (site_d == kSiteIdxWk) {
                     desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->idx_wk_desc_va);
                     rt_local = job;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = st_d->head_dim >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
                     m_cnt = hix2_uniform_u32<false>(lp.comp_new_rows);
                 } else if (site_d == kSiteWoA) {
                     const uint32_t n_rt_q = (st_d->o_lora_rank + 15u) >> 4;
@@ -1566,7 +1568,6 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     // Token m's group g sits at row m * og + grp_or_g -> x_stride_u32 = og * (o_grp_in / 4)!
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va + static_cast<uint64_t>(grp_or_g) * o_grp_in);
                     x_stride_u32 = (og_d * o_grp_in) >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va) + grp_or_g;
                     m_cnt = m_tok_d;
                 } else if (site_d == kSiteWoB) {
                     desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->wo_b_desc_va);
@@ -1574,7 +1575,6 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     const uint32_t o_tot = og_d * st_d->o_lora_rank;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = o_tot >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
                     m_cnt = m_tok_d;
                 } else if (site_d == kSiteMoeW13 || site_d == kSiteSharedW13) {
                     const uint32_t n_rt_sh = ((lay_d->flags & HIX2_DS41_LAY_SHARED_ACTIVE) != 0u &&
@@ -1585,7 +1585,6 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                     const uint32_t n_rt_moe = (st_d->moe_inter_local + 15u) >> 4;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = h_d >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
                     if (job < n_sh_jobs) {
                         const uint32_t is_w3 = job & 1u;
                         rt_local = job >> 1;
@@ -1604,11 +1603,7 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                             active = false;
                         } else {
                             m_cnt = smem.gemv.grp_cnt[gi];
-                            xr_lo = smem.gemv.grp_xr_lo[gi];
-                            xr_hi = smem.gemv.grp_xr_hi[gi];
-                            op_lo = smem.gemv.grp_op_lo[gi];
-                            op_hi = smem.gemv.grp_op_hi[gi];
-                            tag_pack = is_w3 | (1u << 12); // 0=routed w1, 1=routed w3
+                            tag_pack = is_w3 | (1u << 12) | ((gi & 0xFFu) << 16); // 0=routed w1, 1=routed w3
                         }
                     }
                 } else if (site_d == kSiteMoeW2) {
@@ -1621,7 +1616,6 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                         rt_local = job;
                         x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_alt_va);
                         x_stride_u32 = st_d->shared_inter_local >> 2;
-                        x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_alt_va);
                         m_cnt = m_tok_d;
                         tag_pack = 1u; // shared
                     } else {
@@ -1632,20 +1626,14 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                         desc = &reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(lay_d->moe_w2_descs_va)[eid];
                         x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                         x_stride_u32 = st_d->moe_inter_local >> 2;
-                        x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
                         m_cnt = smem.gemv.grp_cnt[gi];
-                        xr_lo = smem.gemv.grp_op_lo[gi]; // for W2, x row IS pair index p!
-                        xr_hi = smem.gemv.grp_op_hi[gi];
-                        op_lo = xr_lo;
-                        op_hi = xr_hi;
-                        tag_pack = (1u << 12); // routed
+                        tag_pack = (1u << 12) | (1u << 13) | ((gi & 0xFFu) << 16); // routed W2: x row IS pair index p!
                     }
                 } else if (site_d == kSiteLmHead) {
                     desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(st_d->head_desc_va);
                     rt_local = job;
                     x_base_u32 = reinterpret_cast<G_CPTR(uint32_t)>(st_d->x_i8_va);
                     x_stride_u32 = h_d >> 2;
-                    x_sc_base = reinterpret_cast<G_CPTR(float)>(st_d->x_sc_va);
                     m_cnt = hix2_uniform_u32<false>(lp.lm_n_out);
                 }
             }
@@ -1662,8 +1650,7 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 if (m_eval_cnt > 0u) {
                     v6_eval_tile_m<kTileM, MaxM>(
                         desc, rt_local, x_base_u32, x_stride_u32, is_lm_top1 ? m_outer : 0u, m_eval_cnt,
-                        (tag_pack & (1u << 12)) != 0u, xr_lo, xr_hi,
-                        wave_l, lane_l, wpr, sp, acc, smem);
+                        tag_pack, wave_l, lane_l, wpr, sp, acc, smem);
                 } else {
                     #pragma unroll
                     for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
@@ -1733,6 +1720,10 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                 const uint32_t h_e = st_e->hidden_size;
                 const uint32_t pos_e = hix2_uniform_u32<false>(lp.pos_start);
                 const uint32_t v_loc_e = st_e->head_vocab_local;
+                const bool use_alt_sc = (site_e == kSiteWqB || site_e == kSiteIdxWqB ||
+                                         (site_e == kSiteMoeW2 && (tag_pack & 0xFu) != 0u));
+                G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(use_alt_sc ? st_e->x_sc_alt_va : st_e->x_sc_va) +
+                                          ((site_e == kSiteWoA) ? grp_or_g : 0u);
 
                 if (site_e == kSiteWqB || site_e == kSiteIdxWqB) {
                     const uint32_t d_hd = (site_e == kSiteWqB) ? st_e->head_dim : st_e->indexer_head_dim;
@@ -1784,15 +1775,25 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                                 const uint4 pk = make_uint4(w0, w1, w2, w3);
                                 const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
                                 reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[u4_idx] = pk;
-                                if constexpr (IsTp) {
-                                    if (hix2_uniform_u32<false>(lp.p2p_ar1_active) == 2u) {
-                                        ds41_p2p_hier_hop1_store_u4(
-                                            st_e,
-                                            hix2_uniform_u32<false>(lp.m_tokens) * h_e,
-                                            hix2_uniform_u32<false>(lp.p2p_seq_ar1),
-                                            u4_idx,
-                                            pk);
-                                    }
+                            }
+                        }
+                    }
+                    // Keep Hop1 store out of the unrolled acc[tm] loop (0 v_movrel, 1x inline, acc dead).
+                    if constexpr (IsTp) {
+                        if (hix2_uniform_u32<false>(lp.p2p_ar1_active) == 2u &&
+                            (lane_l == 0u || lane_l == 16u) && (row_e + 7u < h_e)) {
+                            #pragma unroll 1
+                            for (uint32_t tm = 0u; tm < kTileM; ++tm) {
+                                if (tm < m_cnt_sub) {
+                                    const uint32_t m_abs = m_base_eff + tm;
+                                    const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
+                                    const uint4 pk = reinterpret_cast<G_CPTR(uint4)>(st_e->delta_va)[u4_idx];
+                                    ds41_p2p_hier_hop1_store_u4(
+                                        st_e,
+                                        hix2_uniform_u32<false>(lp.m_tokens) * h_e,
+                                        hix2_uniform_u32<false>(lp.p2p_seq_ar1),
+                                        u4_idx,
+                                        pk);
                                 }
                             }
                         }
@@ -1853,26 +1854,27 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                                 : ((is_w3 == 0u) ? st_e->gate_buf_va : st_e->up_buf_va));
                         const uint32_t out_st = is_sh ? st_e->shared_inter_local : st_e->moe_inter_local;
                         const bool is_grouped_e = (tag_pack & (1u << 12)) != 0u;
+                        const uint32_t gi_e = (tag_pack >> 16) & 0xFFu;
                         #pragma unroll
                         for (uint32_t tm = 0u; tm < kTileM; ++tm) {
                             if (tm < m_cnt_sub) {
                                 const uint32_t m_abs = m_base_eff + tm;
-                                const uint32_t xr = is_grouped_e ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
-                                const uint32_t op = is_grouped_e ? unpack_grp_u8(op_lo, op_hi, m_abs) : m_abs;
+                                const uint32_t xr = is_grouped_e ? unpack_grp_u8(smem.gemv.grp_xr_lo[gi_e], smem.gemv.grp_xr_hi[gi_e], m_abs) : m_abs;
+                                const uint32_t op = is_grouped_e ? unpack_grp_u8(smem.gemv.grp_op_lo[gi_e], smem.gemv.grp_op_hi[gi_e], m_abs) : m_abs;
                                 ova[static_cast<uint64_t>(op) * out_st + row_e] = hix2_f2h_bits(acc[tm] * (x_sc_base[xr] * rs));
                             }
                         }
                     } else if (site_e == kSiteMoeW2) {
                         const bool is_sh = ((tag_pack & 0xFu) != 0u);
                         const bool is_grouped_e = (tag_pack & (1u << 12)) != 0u;
+                        const uint32_t gi_e = (tag_pack >> 16) & 0xFFu;
                         G_PTR(uint16_t) ova = reinterpret_cast<G_PTR(uint16_t)>(is_sh ? st_e->shared_out_va : st_e->routed_out_va);
                         #pragma unroll
                         for (uint32_t tm = 0u; tm < kTileM; ++tm) {
                             if (tm < m_cnt_sub) {
                                 const uint32_t m_abs = m_base_eff + tm;
-                                const uint32_t xr = is_grouped_e ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
-                                const uint32_t op = is_grouped_e ? unpack_grp_u8(op_lo, op_hi, m_abs) : m_abs;
-                                ova[static_cast<uint64_t>(op) * h_e + row_e] = hix2_f2h_bits(acc[tm] * (x_sc_base[xr] * rs));
+                                const uint32_t op = is_grouped_e ? unpack_grp_u8(smem.gemv.grp_op_lo[gi_e], smem.gemv.grp_op_hi[gi_e], m_abs) : m_abs;
+                                ova[static_cast<uint64_t>(op) * h_e + row_e] = hix2_f2h_bits(acc[tm] * (x_sc_base[op] * rs));
                             }
                         }
                     } else if (site_e == kSiteLmHead) {
