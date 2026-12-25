@@ -34,6 +34,8 @@ pub fn liteTreeModeName(mode: LiteTreeMode) []const u8 {
 
 pub const SoloSpecBlockMode = enum(u8) {
     auto = 0,
+    b4 = 4,
+    b6 = 6,
     b8 = 8,
     b16 = 16,
     b32 = 32,
@@ -41,6 +43,8 @@ pub const SoloSpecBlockMode = enum(u8) {
     pub fn explicitSize(self: SoloSpecBlockMode) ?u32 {
         return switch (self) {
             .auto => null,
+            .b4 => 4,
+            .b6 => 6,
             .b8 => 8,
             .b16 => 16,
             .b32 => 32,
@@ -50,6 +54,8 @@ pub const SoloSpecBlockMode = enum(u8) {
 
 pub fn parseSoloSpecBlockMode(raw: []const u8) ?SoloSpecBlockMode {
     if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+    if (std.mem.eql(u8, raw, "4")) return .b4;
+    if (std.mem.eql(u8, raw, "6")) return .b6;
     if (std.mem.eql(u8, raw, "8")) return .b8;
     if (std.mem.eql(u8, raw, "16")) return .b16;
     if (std.mem.eql(u8, raw, "32")) return .b32;
@@ -59,10 +65,34 @@ pub fn parseSoloSpecBlockMode(raw: []const u8) ?SoloSpecBlockMode {
 pub fn soloSpecBlockModeName(mode: SoloSpecBlockMode) []const u8 {
     return switch (mode) {
         .auto => "auto",
+        .b4 => "4",
+        .b6 => "6",
         .b8 => "8",
         .b16 => "16",
         .b32 => "32",
     };
+}
+
+/// Resolves the effective SoloSpec draft block size from CLI mode, adapter metadata,
+/// and banked-verify eligibility. In `.auto` mode, clamps blocks larger than
+/// `num_verify_banks` down to `num_verify_banks` when banked verify is eligible so
+/// decode stays on the zero-replay 2-pass AQL graph instead of falling back to 3-pass replay.
+pub fn resolveEffectiveBlockSize(
+    block_mode: SoloSpecBlockMode,
+    adapter_block_size: u32,
+    banked_verify_eligible: bool,
+    num_verify_banks: usize,
+    max_block: u32,
+) u32 {
+    var eff: u32 = if (block_mode.explicitSize()) |eb|
+        eb
+    else if (banked_verify_eligible and num_verify_banks >= 2 and adapter_block_size > num_verify_banks)
+        @intCast(num_verify_banks)
+    else
+        adapter_block_size;
+    if (eff < 2) eff = 2;
+    if (eff > max_block) eff = max_block;
+    return eff;
 }
 
 pub const LiteTreeConfig = struct {
@@ -1077,4 +1107,31 @@ test "QSA bidir and sparse bitmask parity keeps draft O(budget) at 262K" {
     try std.testing.expect((use_sparse_eff & ATTN_BIDIR_BIT) != 0);
     try std.testing.expect(b_res.eff_max_sel * compress_ratio == 2048);
     try std.testing.expect(b_res.eff_max_sel * compress_ratio < seq_len_total);
+}
+
+test "SoloSpecBlockMode supports 4/6/8/16/32 and auto-clamps to banked verify size" {
+    try std.testing.expectEqual(SoloSpecBlockMode.b4, parseSoloSpecBlockMode("4").?);
+    try std.testing.expectEqual(SoloSpecBlockMode.b6, parseSoloSpecBlockMode("6").?);
+    try std.testing.expectEqual(SoloSpecBlockMode.b8, parseSoloSpecBlockMode("8").?);
+    try std.testing.expectEqual(SoloSpecBlockMode.b16, parseSoloSpecBlockMode("16").?);
+    try std.testing.expectEqual(SoloSpecBlockMode.b32, parseSoloSpecBlockMode("32").?);
+    try std.testing.expectEqual(SoloSpecBlockMode.auto, parseSoloSpecBlockMode("auto").?);
+    try std.testing.expect(parseSoloSpecBlockMode("7") == null);
+    try std.testing.expectEqual(@as(?u32, 4), SoloSpecBlockMode.b4.explicitSize());
+    try std.testing.expectEqual(@as(?u32, 6), SoloSpecBlockMode.b6.explicitSize());
+    try std.testing.expectEqualStrings("4", soloSpecBlockModeName(.b4));
+    try std.testing.expectEqualStrings("6", soloSpecBlockModeName(.b6));
+
+    // Auto clamps adapter block 16/32 -> 8 when banked verify (8 banks) is eligible.
+    try std.testing.expectEqual(@as(u32, 8), resolveEffectiveBlockSize(.auto, 16, true, 8, 32));
+    try std.testing.expectEqual(@as(u32, 8), resolveEffectiveBlockSize(.auto, 32, true, 8, 32));
+    try std.testing.expectEqual(@as(u32, 6), resolveEffectiveBlockSize(.auto, 6, true, 8, 32));
+    // Auto keeps adapter block when banked verify is ineligible (e.g., offload).
+    try std.testing.expectEqual(@as(u32, 16), resolveEffectiveBlockSize(.auto, 16, false, 8, 32));
+    // Explicit overrides bypass auto-clamp (still bounded to [2, max_block]).
+    try std.testing.expectEqual(@as(u32, 4), resolveEffectiveBlockSize(.b4, 16, true, 8, 32));
+    try std.testing.expectEqual(@as(u32, 6), resolveEffectiveBlockSize(.b6, 16, true, 8, 32));
+    try std.testing.expectEqual(@as(u32, 16), resolveEffectiveBlockSize(.b16, 16, true, 8, 32));
+    try std.testing.expectEqual(@as(u32, 32), resolveEffectiveBlockSize(.b32, 16, true, 8, 32));
+    try std.testing.expectEqual(@as(u32, 2), resolveEffectiveBlockSize(.auto, 0, true, 8, 32));
 }

@@ -406,16 +406,16 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
 
 fn isTestSuiteName(s: []const u8) bool {
     const suites = [_][]const u8{
-        "smoke",      "layer0",               "decode",              "contract",
-        "prefill",    "concurrency",          "spec",                "vision",
-        "loader",     "hf",                   "server",              "graphs",
-        "p2p",        "tp",                   "ebpf",                "vpage",
-        "kv-offload", "moe-offload",          "hi2v5",               "hi2-v7",              "deepseek-mxfp",
-        "iq4",        "fitq",                 "real-inkling2",       "real-qwen4",
-        "qwen4",      "qwen4-e2e",            "qwen4-vision",        "qwen4-megakernel",
-        "qwen4-tp",   "lfm3",                 "mistral5",            "mistral5-vision",
-        "glimmer",    "lean-attn",            "vektor1",             "deepseek-mxfp-moe",
-        "deepseek41", "deepseek41-trellismx", "deepseek-engram-mtp",
+        "smoke",             "layer0",      "decode",               "contract",
+        "prefill",           "concurrency", "spec",                 "vision",
+        "loader",            "hf",          "server",               "graphs",
+        "p2p",               "tp",          "ebpf",                 "vpage",
+        "kv-offload",        "moe-offload", "hi2v5",                "hi2-v7",
+        "deepseek-mxfp",     "iq4",         "fitq",                 "real-inkling2",
+        "real-qwen4",        "qwen4",       "qwen4-e2e",            "qwen4-vision",
+        "qwen4-megakernel",  "qwen4-tp",    "lfm3",                 "mistral5",
+        "mistral5-vision",   "glimmer",     "lean-attn",            "vektor1",
+        "deepseek-mxfp-moe", "deepseek41",  "deepseek41-trellismx", "deepseek-engram-mtp",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -729,7 +729,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--solospec-block")) {
         const bk_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.solospec_block = spec.parseSoloSpecBlockMode(bk_s) orelse {
-            try out.print("Error: unknown --solospec-block '{s}' (expected auto, 8, 16, or 32)\n", .{bk_s});
+            try out.print("Error: unknown --solospec-block '{s}' (expected auto, 4, 6, 8, 16, or 32)\n", .{bk_s});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--profile")) {
@@ -1126,7 +1126,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --solospec-lossy-topk <u32>       Cap active MoE experts during SoloSpec Pass 1 draft (0 = full top_k; Pass 2 always exact)
             \\  --solospec-litetree <auto|on|off> Enable LiteTree head re-scoring & tree verification (default: auto)
-            \\  --solospec-block <auto|8|16|32>   SoloSpec draft block size override (auto = adapter config, safely clamped)
+            \\  --solospec-block <auto|4|6|8|16|32> SoloSpec draft block size override (auto clamps to banked 2-pass <=8 when eligible)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\
@@ -1932,6 +1932,20 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
         try std.testing.expectEqual(@as(u32, 4), c.solospec_lossy_topk);
         try std.testing.expectEqual(spec.LiteTreeMode.on, c.solospec_litetree);
         try std.testing.expectEqual(spec.SoloSpecBlockMode.b16, c.solospec_block);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=solospec", "--solospec-adapter", "/tmp/solospec_dir", "--solospec-block", "6" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.SoloSpecBlockMode.b6, c.solospec_block);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=solospec", "--solospec-adapter", "/tmp/solospec_dir", "--solospec-block=4" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.SoloSpecBlockMode.b4, c.solospec_block);
     }
     {
         var c = CliConfig{};
