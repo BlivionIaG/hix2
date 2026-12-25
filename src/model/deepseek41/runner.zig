@@ -6840,7 +6840,8 @@ pub const Runner = struct {
                     try self.sub(rk, mtl.?.router_pf_nax.?, .{ (ne + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, rt_args);
                     try self.sub(rk, mtl.?.router_p2_raw.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                 } else if (use_router_i8_now) {
-                    if (!ffn_fuse_router_i8) {
+                    const reuse_trellis_x_i8 = (rk.w.quant_mode == .trellismx);
+                    if (!ffn_fuse_router_i8 and !reuse_trellis_x_i8) {
                         try self.sub(rk, rk.k.router_quant_x_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                             .x_va = rk.norm_out_va,
                             .w_va = 0,
@@ -6861,8 +6862,8 @@ pub const Runner = struct {
                         });
                     }
                     try self.sub(rk, rk.k.router_gemm_i8.?, .{ (ne + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RouterGemmI8Args{
-                        .x_i8_va = rk.router_x_i8_va,
-                        .x_sc_va = rk.router_x_sc_va,
+                        .x_i8_va = if (reuse_trellis_x_i8) rk.x_i8_va else rk.router_x_i8_va,
+                        .x_sc_va = if (reuse_trellis_x_i8) rk.x_sc_va else rk.router_x_sc_va,
                         .gate_i8_va = lay.gate_i8_va,
                         .gate_sc_va = lay.gate_sc_va,
                         .gate_bias_va = lay.gate_bias_va,
