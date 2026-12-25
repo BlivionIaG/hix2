@@ -15,6 +15,13 @@ __device__ __forceinline__ int8_t f32_to_i8_rne(float v) {
     return static_cast<int8_t>(rintf(c));
 }
 
+// Exact int8 -> packed f16x2 via v_cvt_f16_i16 (no f32 intermediate).
+__device__ __forceinline__ uint32_t pack_i8_pair_h2(int8_t a, int8_t b) {
+    const uint16_t ha = __builtin_bit_cast(uint16_t, static_cast<_Float16>(static_cast<short>(a)));
+    const uint16_t hb = __builtin_bit_cast(uint16_t, static_cast<_Float16>(static_cast<short>(b)));
+    return static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16);
+}
+
 // Compute (row_n, col_k) inside a 16x16 tile for (lane in 0..31, j in 0..7)
 __device__ __forceinline__ void trellis_tile_rc(uint32_t lane, uint32_t j, uint32_t& row_n, uint32_t& col_k) {
     const uint32_t r = lane & 3u;
@@ -481,12 +488,8 @@ void hix2_ds41_trellismx_gemv_grouped(Hix2Ds41TrellisGemvGroupedArgs args) {
     auto pack_x_h2 = [](G_CPTR(int8_t) xp, uint32_t kx0, uint32_t kx1, uint32_t& xh0, uint32_t& xh1) __attribute__((always_inline)) {
         const uint32_t xlo = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx0));
         const uint32_t xhi = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(xp + kx1));
-        xh0 = hix2_pack_h2_bits(
-            static_cast<float>(static_cast<int8_t>(xlo & 0xFFu)),
-            static_cast<float>(static_cast<int8_t>(xlo >> 8)));
-        xh1 = hix2_pack_h2_bits(
-            static_cast<float>(static_cast<int8_t>(xhi & 0xFFu)),
-            static_cast<float>(static_cast<int8_t>(xhi >> 8)));
+        xh0 = pack_i8_pair_h2(static_cast<int8_t>(xlo & 0xFFu), static_cast<int8_t>(xlo >> 8));
+        xh1 = pack_i8_pair_h2(static_cast<int8_t>(xhi & 0xFFu), static_cast<int8_t>(xhi >> 8));
     };
 
     if (desc.rate != HIX2_TRELLIS_RATE_K4) {
@@ -926,18 +929,10 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
                     xv_cur = *reinterpret_cast<G_CPTR(uint2)>(x_row_p + static_cast<uint64_t>(col32 + 1u) * 32u);
                 }
                 const uint32_t ho = lw2 * 4u;
-                sX.h2[lm][ho + 0u] = hix2_pack_h2_bits(
-                    static_cast<float>(static_cast<int8_t>(xv.x & 0xFFu)),
-                    static_cast<float>(static_cast<int8_t>((xv.x >> 8) & 0xFFu)));
-                sX.h2[lm][ho + 1u] = hix2_pack_h2_bits(
-                    static_cast<float>(static_cast<int8_t>((xv.x >> 16) & 0xFFu)),
-                    static_cast<float>(static_cast<int8_t>((xv.x >> 24) & 0xFFu)));
-                sX.h2[lm][ho + 2u] = hix2_pack_h2_bits(
-                    static_cast<float>(static_cast<int8_t>(xv.y & 0xFFu)),
-                    static_cast<float>(static_cast<int8_t>((xv.y >> 8) & 0xFFu)));
-                sX.h2[lm][ho + 3u] = hix2_pack_h2_bits(
-                    static_cast<float>(static_cast<int8_t>((xv.y >> 16) & 0xFFu)),
-                    static_cast<float>(static_cast<int8_t>((xv.y >> 24) & 0xFFu)));
+                sX.h2[lm][ho + 0u] = pack_i8_pair_h2(static_cast<int8_t>(xv.x & 0xFFu), static_cast<int8_t>((xv.x >> 8) & 0xFFu));
+                sX.h2[lm][ho + 1u] = pack_i8_pair_h2(static_cast<int8_t>((xv.x >> 16) & 0xFFu), static_cast<int8_t>((xv.x >> 24) & 0xFFu));
+                sX.h2[lm][ho + 2u] = pack_i8_pair_h2(static_cast<int8_t>(xv.y & 0xFFu), static_cast<int8_t>((xv.y >> 8) & 0xFFu));
+                sX.h2[lm][ho + 3u] = pack_i8_pair_h2(static_cast<int8_t>((xv.y >> 16) & 0xFFu), static_cast<int8_t>((xv.y >> 24) & 0xFFu));
             }
 
             if (valid_rt) {
@@ -1019,14 +1014,33 @@ void hix2_ds41_quant_i8_row(Hix2Ds41QuantI8RowArgs args) {
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
 
     __shared__ float sMax[8];
+    alignas(16) __shared__ uint32_t sRowH2[3072];
 
+    const bool single_pass = (K <= 6144u) && ((K & 7u) == 0u) && ((x_stride & 7u) == 0u) &&
+                             ((args.x_va & 15ull) == 0ull) && ((args.out_i8_va & 7ull) == 0ull);
     float lmax = 0.0f;
-    for (uint32_t c = tid * 4u; c < K; c += 256u * 4u) {
-        const uint2 p = *reinterpret_cast<G_CPTR(uint2)>(xp + c);
-        float f0, f1, f2, f3;
-        hix2_unpack_h2_word(p.x, f0, f1);
-        hix2_unpack_h2_word(p.y, f2, f3);
-        lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))));
+    if (single_pass) {
+        // Read x once via uint4 (16 B/thread) into 12 KiB LDS, eliminating 2x HBM read across dense projs.
+        for (uint32_t c = tid * 8u; c < K; c += 256u * 8u) {
+            const uint4 p = *reinterpret_cast<G_CPTR(uint4)>(xp + c);
+            *reinterpret_cast<uint4*>(&sRowH2[c >> 1]) = p;
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            hix2_unpack_h2_word(p.x, f0, f1);
+            hix2_unpack_h2_word(p.y, f2, f3);
+            hix2_unpack_h2_word(p.z, f4, f5);
+            hix2_unpack_h2_word(p.w, f6, f7);
+            const float m0 = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+            const float m1 = fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7)));
+            lmax = fmaxf(lmax, fmaxf(m0, m1));
+        }
+    } else {
+        for (uint32_t c = tid * 4u; c < K; c += 256u * 4u) {
+            const uint2 p = *reinterpret_cast<G_CPTR(uint2)>(xp + c);
+            float f0, f1, f2, f3;
+            hix2_unpack_h2_word(p.x, f0, f1);
+            hix2_unpack_h2_word(p.y, f2, f3);
+            lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))));
+        }
     }
     const float wmax = hix2_wave_max_f32(lmax);
     if (lane == 0u) sMax[wave] = wmax;
@@ -1042,16 +1056,36 @@ void hix2_ds41_quant_i8_row(Hix2Ds41QuantI8RowArgs args) {
     const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     if (tid == 0u) out_sc[row] = sc;
 
-    for (uint32_t c = tid * 4u; c < K; c += 256u * 4u) {
-        const uint2 p = *reinterpret_cast<G_CPTR(uint2)>(xp + c);
-        float f0, f1, f2, f3;
-        hix2_unpack_h2_word(p.x, f0, f1);
-        hix2_unpack_h2_word(p.y, f2, f3);
-        const uint32_t q0 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f0 * inv_sc)));
-        const uint32_t q1 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f1 * inv_sc)));
-        const uint32_t q2 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f2 * inv_sc)));
-        const uint32_t q3 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f3 * inv_sc)));
-        *reinterpret_cast<G_PTR(uint32_t)>(out_q + c) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (single_pass) {
+        for (uint32_t c = tid * 8u; c < K; c += 256u * 8u) {
+            const uint4 p = *reinterpret_cast<const uint4*>(&sRowH2[c >> 1]);
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            hix2_unpack_h2_word(p.x, f0, f1);
+            hix2_unpack_h2_word(p.y, f2, f3);
+            hix2_unpack_h2_word(p.z, f4, f5);
+            hix2_unpack_h2_word(p.w, f6, f7);
+            const uint32_t lo = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f0 * inv_sc))) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f1 * inv_sc))) << 8) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f2 * inv_sc))) << 16) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f3 * inv_sc))) << 24);
+            const uint32_t hi = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f4 * inv_sc))) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f5 * inv_sc))) << 8) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f6 * inv_sc))) << 16) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f7 * inv_sc))) << 24);
+            *reinterpret_cast<G_PTR(uint2)>(out_q + c) = uint2{lo, hi};
+        }
+    } else {
+        for (uint32_t c = tid * 4u; c < K; c += 256u * 4u) {
+            const uint2 p = *reinterpret_cast<G_CPTR(uint2)>(xp + c);
+            float f0, f1, f2, f3;
+            hix2_unpack_h2_word(p.x, f0, f1);
+            hix2_unpack_h2_word(p.y, f2, f3);
+            const uint32_t q0 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f0 * inv_sc)));
+            const uint32_t q1 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f1 * inv_sc)));
+            const uint32_t q2 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f2 * inv_sc)));
+            const uint32_t q3 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f3 * inv_sc)));
+            *reinterpret_cast<G_PTR(uint32_t)>(out_q + c) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
     }
 }
 
