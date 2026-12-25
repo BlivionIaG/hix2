@@ -248,7 +248,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             }
             case kPhV6Dispatch: {
                 // Accumulate via mod-2^64 (-= t0 before, += t1 after) so no live
-                // 64-bit timestamp spans phase_v6_dispatch_site or the P2P sync.
+                // 64-bit timestamp spans phase_v6_dispatch_site or grid_sync.
                 if constexpr (EnableProfile) {
                     if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
                         const uint32_t s0 = hix2_uniform_u32<false>(lp.v6_site);
@@ -258,38 +258,12 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                     }
                 }
                 phase_v6_dispatch_site<IsTp, MaxM>(lp, smem);
+                grid_sync(true, false);
                 G_CPTR(Hix2Ds41MegaState) st_p = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
                 const uint32_t site_p = hix2_uniform_u32<false>(lp.v6_site);
-                const uint32_t mc_p = hix2_uniform_u32<false>(lp.mega_ctas);
-                const bool did_wob_p2p = (IsTp && site_p == kSiteWoB && lp.p2p_ar1_active == 1u);
-                if constexpr (EnableProfile) {
-                    if (did_wob_p2p && st_p->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
-                        const uint64_t t_now = gpu_wall_clock64();
-                        G_PTR(uint64_t) prof = reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va);
-                        prof[9u + site_p] += t_now;
-                        prof[20u] -= t_now;
-                    }
-                }
-                if constexpr (IsTp) {
-                    if (did_wob_p2p) {
-                        hix2_mega_p2p_sync_fused(
-                            reinterpret_cast<G_PTR(uint32_t)>(st_p->barrier_ctr_va),
-                            reinterpret_cast<G_PTR(uint32_t)>(st_p->barrier_gen_va),
-                            mc_p,
-                            &lp.step_gen,
-                            reinterpret_cast<G_CPTR(Hix2P2pState)>(st_p->p2p_state_va),
-                            lp.p2p_seq_ar1,
-                            lp.p2p_timeout_ticks);
-                    } else {
-                        grid_sync(true, false);
-                    }
-                } else {
-                    grid_sync(true, false);
-                }
                 if constexpr (EnableProfile) {
                     if (st_p->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u && site_p <= kSiteLmHead) {
-                        const uint32_t p_slot = did_wob_p2p ? 20u : (9u + site_p);
-                        reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va)[p_slot] += gpu_wall_clock64();
+                        reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va)[9u + site_p] += gpu_wall_clock64();
                     }
                 }
                 if (static_cast<uint32_t>(threadIdx.x) == 0u) {
@@ -551,8 +525,44 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 grid_sync(true, false);
                 if (tid == 0u) {
                     lp.ar_is_ar2 = 0u;
-                    schedule_v6(kSiteWoB, (IsTp && lp.p2p_ar1_active == 2u) ? kPhArHierHop1 : kPhAr1Combine);
+                    const uint32_t wob_next = (IsTp && lp.p2p_ar1_active == 2u)
+                        ? kPhArHierHop1
+                        : ((IsTp && lp.p2p_ar1_active == 1u) ? kPhAr1Push : kPhAr1Combine);
+                    schedule_v6(kSiteWoB, wob_next);
                 }
+                break;
+            }
+            case kPhAr1Push: {
+                if constexpr (IsTp) {
+                    if constexpr (EnableProfile) {
+                        if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                            reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[22u] -= gpu_wall_clock64();
+                        }
+                    }
+                    phase_ar1_nt_push<IsTp>(st, m_tokens, lp.p2p_seq_ar1, cta, mega_ctas, tid);
+                    if constexpr (EnableProfile) {
+                        if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                            const uint64_t t_now = gpu_wall_clock64();
+                            G_PTR(uint64_t) prof = reinterpret_cast<G_PTR(uint64_t)>(st->profile_va);
+                            prof[22u] += t_now;
+                            prof[20u] -= t_now;
+                        }
+                    }
+                    hix2_mega_p2p_sync_fused(
+                        reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
+                        reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
+                        mega_ctas,
+                        &lp.step_gen,
+                        reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va),
+                        lp.p2p_seq_ar1,
+                        lp.p2p_timeout_ticks);
+                    if constexpr (EnableProfile) {
+                        if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                            reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[20u] += gpu_wall_clock64();
+                        }
+                    }
+                }
+                if (tid == 0u) lp.phase = kPhAr1Combine;
                 break;
             }
             case kPhArHierHop1: {
@@ -747,7 +757,17 @@ __device__ __forceinline__ void dsv41_megakernel_body(
             }
             case kPhMoeAccumPush: {
                 G_CPTR(Hix2Ds41MegaLayerDesc) lay = layer_ptr(st, hix2_uniform_u32<true>(lp.layer_idx));
+                if constexpr (EnableProfile) {
+                    if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                        reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[23u] -= gpu_wall_clock64();
+                    }
+                }
                 phase_moe_accum_nt_push<IsTp>(st, lay, m_tokens, lp.p2p_seq_ar2, lp.p2p_ar2_active, cta, mega_ctas, tid);
+                if constexpr (EnableProfile) {
+                    if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                        reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[23u] += gpu_wall_clock64();
+                    }
+                }
                 if constexpr (IsTp) {
                     if (lp.p2p_ar2_active == 1u) {
                         if constexpr (EnableProfile) {
