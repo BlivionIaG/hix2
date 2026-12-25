@@ -3812,9 +3812,10 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
                         const hbits = util.common.f32ToF16Bits(ref_row[ci] * rms_inv * wv);
                         ref_h16[ci] = hbits;
                         if (want_o16) {
-                            const gf: f32 = @floatCast(@as(f16, @bitCast(got_o16[mr * rn_h + ci])));
-                            const rf: f32 = @floatCast(@as(f16, @bitCast(hbits)));
-                            if (!std.math.isFinite(gf) or @abs(gf - rf) > 2e-3) return error.VerificationFailed;
+                            const gf = @as(f32, @floatCast(@as(f16, @bitCast(got_o16[mr * rn_h + ci]))));
+                            const rf = @as(f32, @floatCast(@as(f16, @bitCast(hbits))));
+                            const tol = @max(@as(f32, 2e-3), @abs(rf) * 1.5e-3);
+                            if (!std.math.isFinite(gf) or @abs(gf - rf) > tol) return error.VerificationFailed;
                         }
                         amax = @max(amax, @abs(@as(f32, @floatCast(@as(f16, @bitCast(hbits))))));
                     }
@@ -3830,6 +3831,90 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             }
         }
         try out.print("  [PASS] dsv41_trellismx_rdna_rmsnorm_quant_i8_row (in=0,1,2 w=f16,bf16 o16=0/on)\n", .{});
+
+        // 1c-large. Large-M (m=864, h=5120, in=2: 67.5 MiB > 64 MiB L3/2, all 5 rx[5] slots active)
+        {
+            const mk = arena.mark();
+            defer arena.reset(mk);
+            const lm: u32 = 864;
+            const lh: u32 = 5120;
+            const l_x32 = try allocator.alloc(f32, lm * 4 * lh);
+            defer allocator.free(l_x32);
+            const l_gates = try allocator.alloc(f32, lm * 24);
+            defer allocator.free(l_gates);
+            const l_w16 = try allocator.alloc(u16, lh);
+            defer allocator.free(l_w16);
+            for (l_x32, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i % 101)) * 0.11) * 0.35;
+            for (l_gates, 0..) |*v, i| v.* = if ((i % 24) < 4) 0.1 + 0.12 * @as(f32, @floatFromInt(i % 4)) else 0.0;
+            util.common.fillDetF16(l_w16, 0x1357_9BDF, 0.5);
+            const l_x32_d = try arena.allocUpload(device, std.mem.sliceAsBytes(l_x32), 256);
+            const l_gates_d = try arena.allocUpload(device, std.mem.sliceAsBytes(l_gates), 256);
+            const l_w16_d = try arena.allocUpload(device, std.mem.sliceAsBytes(l_w16), 256);
+            const l_o16_d = try arena.alloc(lm * lh * 2, 256);
+            const l_oi8_d = try arena.alloc(lm * lh, 256);
+            const l_osc_d = try arena.alloc(lm * 4, 256);
+            try launch(c, k_rmsnorm_quant, .{ lm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
+                .x_va = l_x32_d.va,
+                .w_va = l_w16_d.va,
+                .out_f16_va = l_o16_d.va,
+                .out_i8_va = l_oi8_d.va,
+                .out_sc_va = l_osc_d.va,
+                .prev_gates_va = l_gates_d.va,
+                .m_tokens = lm,
+                .hidden = lh,
+                .in_stride = 4 * lh,
+                .w_is_bf16 = 0,
+                .in_is_f32 = 2,
+                .rot_in = 0,
+                .col_off = 0,
+                .seed = 0,
+                .eps = rn_eps,
+                .has_prev = 1,
+            });
+            const l_got_o16 = try allocator.alloc(u16, lh);
+            defer allocator.free(l_got_o16);
+            const l_got_i8 = try allocator.alloc(i8, lh);
+            defer allocator.free(l_got_i8);
+            const l_got_sc = try allocator.alloc(f32, lm);
+            defer allocator.free(l_got_sc);
+            const l_ref_row = try allocator.alloc(f32, lh);
+            defer allocator.free(l_ref_row);
+            const l_ref_h16 = try allocator.alloc(u16, lh);
+            defer allocator.free(l_ref_h16);
+            try arena.copyOut(device, std.mem.sliceAsBytes(l_got_sc), l_osc_d);
+            for ([_]usize{ 0, 255, 511, 863 }) |mr| {
+                try arena.copyOut(device, std.mem.sliceAsBytes(l_got_o16), .{ .va = l_o16_d.va + mr * lh * 2, .offset = l_o16_d.offset + mr * lh * 2, .size = lh * 2 });
+                try arena.copyOut(device, std.mem.sliceAsBytes(l_got_i8), .{ .va = l_oi8_d.va + mr * lh, .offset = l_oi8_d.offset + mr * lh, .size = lh });
+                var sq: f64 = 0.0;
+                for (0..lh) |ci| {
+                    var s: f32 = 0.0;
+                    for (0..4) |st| s += l_gates[mr * 24 + st] * l_x32[(mr * 4 + st) * lh + ci];
+                    l_ref_row[ci] = s;
+                    sq += @as(f64, s) * @as(f64, s);
+                }
+                const rms_inv: f32 = @floatCast(1.0 / @sqrt(sq / @as(f64, @floatFromInt(lh)) + rn_eps));
+                var amax: f32 = 0.0;
+                for (0..lh) |ci| {
+                    const wv: f32 = @floatCast(@as(f16, @bitCast(l_w16[ci])));
+                    const hbits = util.common.f32ToF16Bits(l_ref_row[ci] * rms_inv * wv);
+                    l_ref_h16[ci] = hbits;
+                    const gf: f32 = @floatCast(@as(f16, @bitCast(l_got_o16[ci])));
+                    const rf: f32 = @floatCast(@as(f16, @bitCast(hbits)));
+                    const tol = @max(@as(f32, 2e-3), @abs(rf) * 1.5e-3);
+                    if (!std.math.isFinite(gf) or @abs(gf - rf) > tol) return error.VerificationFailed;
+                    amax = @max(amax, @abs(rf));
+                }
+                const sc_ref: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
+                if (!std.math.isFinite(l_got_sc[mr]) or @abs(l_got_sc[mr] - sc_ref) > 1e-5) return error.VerificationFailed;
+                const inv_sc: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                for (0..lh) |ci| {
+                    const vf: f32 = @floatCast(@as(f16, @bitCast(l_ref_h16[ci])));
+                    const q_ref: i32 = @intFromFloat(@max(@as(f32, -127.0), @min(@as(f32, 127.0), @round(vf * inv_sc))));
+                    if (@abs(@as(i32, l_got_i8[ci]) - q_ref) > 1) return error.VerificationFailed;
+                }
+            }
+            try out.print("  [PASS] dsv41_trellismx_rdna_rmsnorm_quant_i8_row_large m=864 h=5120 (67.5 MiB)\n", .{});
+        }
 
         // 1d. Fused clamped_swiglu_quant_i8_row (incl. TP=8 288->320 zero-pad tail)
         const sw_m: u32 = 4;

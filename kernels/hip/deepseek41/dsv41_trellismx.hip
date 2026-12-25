@@ -2019,12 +2019,6 @@ void hix2_ds41_rmsnorm_quant_i8_row(Hix2Ds41RmsNormFwhtArgs a) {
         pm_g[0] = pg.x; pm_g[1] = pg.y; pm_g[2] = pg.z; pm_g[3] = pg.w;
     }
 
-    const uint64_t total_res_bytes = static_cast<uint64_t>(a.m_tokens) * 4ull * hidden * sizeof(float);
-    const uint64_t mall_thresh = static_cast<uint64_t>(hix2_kir::kTargetArch.l3_infinity_cache_mb) << 19;
-    const bool bypass_mall = do_pre_mix && (hix2_kir::kTargetArch.l3_infinity_cache_mb > 0) && (total_res_bytes > mall_thresh);
-    const auto res_view = hix2_kir::kir_make_raw_buffer_view(
-        reinterpret_cast<uint64_t>(x32), static_cast<uint64_t>(in_stride) * sizeof(float), bypass_mall);
-
     __shared__ float s_red[8];
 
     auto load_w4 = [&](uint32_t col0, float (&wv)[4]) __attribute__((always_inline)) {
@@ -2040,17 +2034,9 @@ void hix2_ds41_rmsnorm_quant_i8_row(Hix2Ds41RmsNormFwhtArgs a) {
         }
     };
 
+    // deriveMhcNormSubChunk bounds sub_res_va <= 0.75 * L3 (96 MiB on V620); read L3-hot
+    // via 128-bit global_load_dwordx4 without dlc/bypass_mall divergence at m >= 820.
     auto load_f4_res = [&](uint32_t off_elems) __attribute__((always_inline)) -> float4 {
-        if (bypass_mall && res_view.valid) {
-            const hix2_kir::kir_u32x4 v =
-                hix2_kir::kir_raw_buffer_load_b128<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                    res_view.srsrc, (off_elems * 4u) & ~15u);
-            return make_float4(
-                __builtin_bit_cast(float, v[0]),
-                __builtin_bit_cast(float, v[1]),
-                __builtin_bit_cast(float, v[2]),
-                __builtin_bit_cast(float, v[3]));
-        }
         return *reinterpret_cast<G_CPTR(float4)>(x32 + off_elems);
     };
 
