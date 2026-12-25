@@ -1707,16 +1707,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         return error.OutOfMemory;
     }
     const non_inc_env_set = (std.c.getenv("HIX2_MOE_NON_INCLUSIVE") != null);
-    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) blk_inc: {
+    const moe_non_inclusive_opt: ?bool = if (!non_inc_env_set and offload_plan.moe_offload_vram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) blk_inc: {
         const offloaded_experts = full_w -| off_weights;
         const host_emb_b: u64 = if (placement.host_embed) pack_info.embed_bytes else 0;
         const ple_ram_b: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, offloaded_experts);
         const kv_mirror_b: u64 = if (q4_stream_sizing) |ss| ss.host_mirror_bytes *| @as(u64, c.tp_world) else 0;
         const inc_ram_total: u64 = (offloaded_experts *| @as(u64, c.tp_world)) +| ple_ram_b +| host_emb_b +| kv_mirror_b +| (@as(u64, 16) * 1024 * 1024 * 1024);
-        const ram_budget_ok = (c.ram_budget_mb == 0) or (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 >= offloaded_experts);
+        const ram_budget_ok = (offload_plan.moe_offload_ram_mb == 0) or (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 >= offloaded_experts);
         const host_avail_ok = if (q4_mem_avail) |avail| avail >= inc_ram_total else false;
         break :blk_inc if (ram_budget_ok and host_avail_ok) false else null;
     } else null;
+    if (moe_non_inclusive_opt == @as(?bool, false)) {
+        try out.print("[hix2-serve] qwen4 auto-enabled inclusive MoE RAM backing (zero D2H eviction + dual-stage prefill)\n", .{});
+    }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null and c.moe_ssd_cache == null) {
         const non_inc = moe_non_inclusive_opt orelse util_mod.env.isMoeNonInclusiveEnabled();
         const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));

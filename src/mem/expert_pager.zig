@@ -585,7 +585,12 @@ pub fn ExpertPager(comptime Format: type) type {
                     for (0..n_layers) |l| {
                         vram_slots_per_layer[l] = perm_s + (if (l < rem_s) @as(usize, 1) else 0);
                         if (non_inclusive) {
-                            ram_slots_per_layer[l] = n_exp - vram_slots_per_layer[l];
+                            const perm_ram_need = n_exp - vram_slots_per_layer[l];
+                            if (ram_slots_per_layer[l] < perm_ram_need) {
+                                ram_slots_per_layer[l] = perm_ram_need;
+                            } else if (cfg.ram_budget_mb == 0) {
+                                ram_slots_per_layer[l] = @min(n_exp, @max(ram_slots_per_layer[l], perm_ram_need + min_floor));
+                            }
                         }
                     }
                 }
@@ -5466,7 +5471,8 @@ test "MoeExpertPager dual-bank prefill cold stage works in non_inclusive mode wi
 
     try std.testing.expect(pager.canUsePrefillDualStage());
     for (0..n_layers) |l| {
-        try std.testing.expectEqual(n_exp, pager.layerVramSlots(l) + pager.core.layers[l].pool.cfg.num_ram_slots);
+        try std.testing.expect(pager.layerVramSlots(l) + pager.core.layers[l].pool.cfg.num_ram_slots >= n_exp);
+        try std.testing.expect(pager.core.layers[l].pool.ram_free_len >= 4);
         try std.testing.expectEqual(@as(usize, 0), pager.core.layers[l].pool.vram_free_len);
     }
 
