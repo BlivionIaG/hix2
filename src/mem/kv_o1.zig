@@ -645,17 +645,27 @@ const SnapshotHeader = extern struct {
     recent_filled: u64,
     recent_write_idx: u64,
     h_ema: f32,
-    pad0: u32,
+    prev_count: u8,
+    pad0: [3]u8,
+    prev_tokens: [2]u32,
     payload_bytes: u64,
-    payload_checksum: u64,
+    checksum: u64,
 };
 
-fn fnv1a64(bytes: []const u8) u64 {
-    var h: u64 = 0xCBF2_9CE4_8422_2325;
+fn fnv1a64Update(h_in: u64, bytes: []const u8) u64 {
+    var h = h_in;
     for (bytes) |b| {
         h ^= b;
         h *%= 0x0000_0100_0000_01B3;
     }
+    return h;
+}
+
+fn snapshotChecksum(bytes: []const u8) u64 {
+    const csum_off = @offsetOf(SnapshotHeader, "checksum");
+    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    h = fnv1a64Update(h, bytes[0..csum_off]);
+    h = fnv1a64Update(h, bytes[@sizeOf(SnapshotHeader)..]);
     return h;
 }
 
@@ -1073,7 +1083,7 @@ pub const KvO1Cache = struct {
             off += chunk.len;
         }
 
-        const hdr = SnapshotHeader{
+        var hdr = SnapshotHeader{
             .magic = SNAPSHOT_MAGIC,
             .version = VERSION,
             .num_layers = @intCast(self.cfg.num_layers),
@@ -1090,10 +1100,14 @@ pub const KvO1Cache = struct {
             .recent_filled = self.recent_filled,
             .recent_write_idx = self.recent_write_idx,
             .h_ema = self.h_ema,
-            .pad0 = 0,
+            .prev_count = self.prev_count,
+            .pad0 = @splat(0),
+            .prev_tokens = self.prev_tokens,
             .payload_bytes = payload_len,
-            .payload_checksum = fnv1a64(out[@sizeOf(SnapshotHeader)..]),
+            .checksum = 0,
         };
+        @memcpy(out[0..@sizeOf(SnapshotHeader)], std.mem.asBytes(&hdr));
+        hdr.checksum = snapshotChecksum(out);
         @memcpy(out[0..@sizeOf(SnapshotHeader)], std.mem.asBytes(&hdr));
         return out;
     }
@@ -1130,9 +1144,27 @@ pub const KvO1Cache = struct {
         if (hdr.payload_bytes != expected_payload or bytes.len != @sizeOf(SnapshotHeader) + expected_payload) {
             return error.InvalidSnapshot;
         }
-        const payload = bytes[@sizeOf(SnapshotHeader)..];
-        if (fnv1a64(payload) != hdr.payload_checksum) return error.SnapshotCorrupted;
+        if (snapshotChecksum(bytes) != hdr.checksum) return error.SnapshotCorrupted;
 
+        // Validate all restored ring/pool indices and counters before mutating self.
+        if (hdr.sink_filled > self.cfg.sink_tokens) return error.InvalidSnapshot;
+        if (hdr.recent_filled > self.cfg.recent_window) return error.InvalidSnapshot;
+        if (self.cfg.recent_window == 0) {
+            if (hdr.recent_write_idx != 0) return error.InvalidSnapshot;
+        } else {
+            if (hdr.recent_write_idx >= self.cfg.recent_window) return error.InvalidSnapshot;
+            if (hdr.recent_filled < self.cfg.recent_window and hdr.recent_write_idx != hdr.recent_filled) {
+                return error.InvalidSnapshot;
+            }
+        }
+        if (hdr.sink_filled < self.cfg.sink_tokens and (hdr.recent_filled != 0 or hdr.recent_write_idx != 0)) {
+            return error.InvalidSnapshot;
+        }
+        if (hdr.prev_count > 2) return error.InvalidSnapshot;
+        if (hdr.total_tokens_seen < hdr.sink_filled + hdr.recent_filled) return error.InvalidSnapshot;
+        if (!std.math.isFinite(hdr.h_ema)) return error.InvalidSnapshot;
+
+        const payload = bytes[@sizeOf(SnapshotHeader)..];
         var off: usize = 0;
         @memcpy(self.tier0_k, payload[off .. off + self.tier0_k.len]);
         off += self.tier0_k.len;
@@ -1151,6 +1183,8 @@ pub const KvO1Cache = struct {
         self.recent_filled = @intCast(hdr.recent_filled);
         self.recent_write_idx = @intCast(hdr.recent_write_idx);
         self.h_ema = hdr.h_ema;
+        self.prev_count = hdr.prev_count;
+        self.prev_tokens = hdr.prev_tokens;
         return .{ .prefix_hash = hdr.prefix_hash, .prefix_len = hdr.prefix_len };
     }
 };
@@ -1344,8 +1378,63 @@ test "KirKvO1 fail-closed spill escalation and radix snapshot round-trip" {
 
     // Corruption and prefix mismatch must fail closed.
     try std.testing.expectError(error.SnapshotPrefixMismatch, restored.deserializeSnapshot(snap, 0x1234));
-    snap[snap.len - 1] ^= 0x55;
-    try std.testing.expectError(error.SnapshotCorrupted, restored.deserializeSnapshot(snap, prefix_hash));
+    const bad_payload = try alloc.dupe(u8, snap);
+    defer alloc.free(bad_payload);
+    bad_payload[bad_payload.len - 1] ^= 0x55;
+    try std.testing.expectError(error.SnapshotCorrupted, restored.deserializeSnapshot(bad_payload, prefix_hash));
+
+    // Header corruption (recent_write_idx bit-flip) is caught by checksum AND by bounds check even with valid checksum.
+    const bad_hdr_raw = try alloc.dupe(u8, snap);
+    defer alloc.free(bad_hdr_raw);
+    bad_hdr_raw[@offsetOf(SnapshotHeader, "recent_write_idx")] ^= 0x10;
+    try std.testing.expectError(error.SnapshotCorrupted, restored.deserializeSnapshot(bad_hdr_raw, prefix_hash));
+
+    const bad_hdr_resigned = try alloc.dupe(u8, snap);
+    defer alloc.free(bad_hdr_resigned);
+    var bad_hdr: SnapshotHeader = undefined;
+    @memcpy(std.mem.asBytes(&bad_hdr), bad_hdr_resigned[0..@sizeOf(SnapshotHeader)]);
+    bad_hdr.recent_write_idx = cfg.recent_window; // out of range
+    @memcpy(bad_hdr_resigned[0..@sizeOf(SnapshotHeader)], std.mem.asBytes(&bad_hdr));
+    bad_hdr.checksum = snapshotChecksum(bad_hdr_resigned);
+    @memcpy(bad_hdr_resigned[0..@sizeOf(SnapshotHeader)], std.mem.asBytes(&bad_hdr));
+    var untouched = try KvO1Cache.init(alloc, cfg);
+    defer untouched.deinit();
+    try std.testing.expectError(error.InvalidSnapshot, untouched.deserializeSnapshot(bad_hdr_resigned, prefix_hash));
+    try std.testing.expectEqual(@as(u64, 0), untouched.total_tokens_seen);
+
+    // Out-of-range prev_count and sink_filled with valid checksum must also fail closed.
+    bad_hdr.recent_write_idx = cache.recent_write_idx;
+    bad_hdr.prev_count = 3;
+    @memcpy(bad_hdr_resigned[0..@sizeOf(SnapshotHeader)], std.mem.asBytes(&bad_hdr));
+    bad_hdr.checksum = snapshotChecksum(bad_hdr_resigned);
+    @memcpy(bad_hdr_resigned[0..@sizeOf(SnapshotHeader)], std.mem.asBytes(&bad_hdr));
+    try std.testing.expectError(error.InvalidSnapshot, untouched.deserializeSnapshot(bad_hdr_resigned, prefix_hash));
+
+    // N-gram history (prev_tokens, prev_count) stays bit-identical across snapshot/resume.
+    var live = try KvO1Cache.init(alloc, cfg);
+    defer live.deinit();
+    for (0..6) |t| {
+        fillTestF16(&k, 900 + t, 1.0);
+        fillTestF16(&v, 950 + t, 1.0);
+        _ = live.appendToken(@intCast(100 + t), 0.2, &k, &v);
+    }
+    const mid_snap = try live.serializeSnapshot(alloc, prefix_hash, 6);
+    defer alloc.free(mid_snap);
+    var resumed = try KvO1Cache.init(alloc, cfg);
+    defer resumed.deinit();
+    _ = try resumed.deserializeSnapshot(mid_snap, prefix_hash);
+    fillTestF16(&k, 999, 1.0);
+    fillTestF16(&v, 998, 1.0);
+    _ = live.appendToken(777, 9.0, &k, &v);
+    _ = resumed.appendToken(777, 9.0, &k, &v);
+    const trigram = [_]u32{ 104, 105, 777 };
+    try std.testing.expect(live.spill_guard.bloom.mayContainNgram(&trigram));
+    try std.testing.expect(resumed.spill_guard.bloom.mayContainNgram(&trigram));
+    try std.testing.expectEqualSlices(u8, &live.spill_guard.bloom.bits, &resumed.spill_guard.bloom.bits);
+    try std.testing.expectEqual(live.prev_count, resumed.prev_count);
+    try std.testing.expectEqual(live.prev_tokens, resumed.prev_tokens);
+    try std.testing.expectEqualSlices(u8, live.tier0_k, resumed.tier0_k);
+    try std.testing.expectEqualSlices(f32, live.state_s, resumed.state_s);
 }
 
 test "KirKvO1 salience CPU reference handles surprisal and decision-fork margin" {
