@@ -1656,6 +1656,7 @@ __device__ __forceinline__ void fitq2_sdot_8x4_k4(
             acc[mi][2] = sdot4_i8(static_cast<int32_t>(bv.z), static_cast<int32_t>(av_r), acc[mi][2]);
             acc[mi][3] = sdot4_i8(static_cast<int32_t>(bv.w), static_cast<int32_t>(av_r), acc[mi][3]);
         }
+        __builtin_amdgcn_sched_barrier(0);
     }
 }
 
@@ -1921,7 +1922,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
 
         const uint32_t x_tm = tid >> 2;
         const uint32_t x_kw4 = (tid & 3u) * 4u;
-        const uint32_t x_sr = src_row_lds[x_tm];
 
         const uint32_t hw = tid >> 4;
         const uint32_t dec_r = tid & 15u;
@@ -1929,9 +1929,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         const uint32_t hw_tile_loc = hw & 3u;
         const uint32_t kt_loc_thr = hw >> 2;
         const uint32_t dec_kw0 = kt_loc_thr * 4u;
-        const Fitq2LanePlan dec_plan = fitq2_is_v4_template<CodeId>()
-            ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
-            : fitq2_make_lane_plan<CodeId>(dec_r, dec_half);
 
         const uint32_t p8_rr0 = tid >> 2;
         const uint32_t p8_kw4 = (tid & 3u) * 4u;
@@ -1947,6 +1944,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
 
             uint4 xv = make_uint4(0u, 0u, 0u, 0u);
             if (x_tm < count && x_kw4 < n_kw) {
+                const uint32_t x_sr = src_row_lds[x_tm];
                 xv = *reinterpret_cast<G_CPTR(uint4)>(
                     xi_base + static_cast<uint64_t>(x_sr) * k_words + static_cast<uint64_t>(kt_base) * 4u + x_kw4);
             }
@@ -1978,6 +1976,9 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     const uint32_t dec_col_lds = tile_loc * 16u + dec_r;
                     uint32_t q[4] = {0u, 0u, 0u, 0u};
                     if (dec_tile_r < n_rt_16 && kt_loc_thr < n_kt) {
+                        const Fitq2LanePlan dec_plan = fitq2_is_v4_template<CodeId>()
+                            ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
+                            : fitq2_make_lane_plan<CodeId>(dec_r, dec_half);
                         if constexpr (fitq2_is_v4_template<CodeId>()) {
                             fitq2_decode_tile_row_v4<CodeId>(
                                 qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc_thr, dec_r, dec_half, dec_plan, dyn, 0u, q);
@@ -1990,6 +1991,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     lds_w[st][dec_kw0 + 1u][dec_col_lds] = q[1];
                     lds_w[st][dec_kw0 + 2u][dec_col_lds] = q[2];
                     lds_w[st][dec_kw0 + 3u][dec_col_lds] = q[3];
+                    __builtin_amdgcn_sched_barrier(0);
                 }
             }
         };
@@ -2009,14 +2011,20 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 const uint32_t n_kw_step = n_kt_step * 4u;
                 const uint32_t next_kt0 = kt0 + 4u;
                 const uint32_t next_st = st ^ 1u;
-                if (next_kt0 < kt_e) stage_stage(next_st, next_kt0, kt_e);
+                if (next_kt0 < kt_e) {
+                    stage_stage(next_st, next_kt0, kt_e);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
 
                 if (n_kw_step == 16u) {
-                    #pragma unroll
-                    for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
-                        if constexpr (BN == 128u) {
+                    if constexpr (BN == 128u) {
+                        #pragma unroll 1
+                        for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
                             fitq2_sdot_8x4_k4(lds_w[st], s_a[st], k4 * 4u, a_m_lane, c_col_base, acc);
-                        } else {
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
                             kir_sdot_8x2_k4(lds_w[st], s_a[st], k4 * 4u, a_m_lane, c_col_base, acc);
                         }
                     }
@@ -2044,6 +2052,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                                 acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv.y), static_cast<int32_t>(av_r), acc[mi][1]);
                             }
                         }
+                        __builtin_amdgcn_sched_barrier(0);
                     }
                 }
                 if (next_kt0 < kt_e) {
@@ -2063,6 +2072,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         facc[mi][ci] += fitq2_blk_contrib<CodeId>(acc[mi][ci], unit, xsc, xsm, dyn.kShiftC);
                     }
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
             if ((kt_e - kt_b) <= 4u && (kb + 1u < kb_end)) __syncthreads();
         }
