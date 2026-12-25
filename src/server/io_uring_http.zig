@@ -1907,8 +1907,8 @@ pub const IoUringHttpServer = struct {
             return;
         }
         const finish_reason = if (has_calls) "tool_calls" else d.finish_reason;
-        const json_body = if (!has_calls and c.audio_acc.items.len > 0 and reasoning_content == null)
-            try api.formatChatCompletionAudioJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, finish_reason)
+        const json_body = if (!has_calls and c.audio_acc.items.len > 0)
+            try api.formatChatCompletionAudioJsonWithReasoning(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, reasoning_content, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, finish_reason)
         else if (c.allow_native_tools)
             try api.formatChatCompletionJsonWithReasoningAndTools(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, reasoning_content, calls, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, finish_reason)
         else

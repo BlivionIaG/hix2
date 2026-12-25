@@ -694,7 +694,7 @@ fn appendChatTurnWithTools(
             try tool_calls_mod.appendToolResultClose(allocator, prompt, .muse_glimmer);
             return;
         }
-        if (std.mem.eql(u8, role, "assistant") and (reasoning_text != null or (tool_calls != null and tool_calls.? == .array and tool_calls.?.array.items.len > 0))) {
+        if (std.mem.eql(u8, role, "assistant") and (structured_tools or reasoning_text != null or (tool_calls != null and tool_calls.? == .array and tool_calls.?.array.items.len > 0))) {
             if (reasoning_text) |rt| try appendReasoningHistory(allocator, prompt, .muse_glimmer, rt);
             if (content_val) |cv| {
                 const start_len = prompt.items.len;
@@ -1884,12 +1884,13 @@ fn appendBase64(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []
     _ = std.base64.standard.Encoder.encode(out.items[start..], bytes);
 }
 
-/// Chat completion with spoken output: `message.audio` carries the transcript and the base64 WAV (24 kHz mono).
-pub fn formatChatCompletionAudioJson(
+/// Chat completion with spoken output and optional reasoning trace: `message.audio` carries the transcript and base64 WAV (24 kHz mono).
+pub fn formatChatCompletionAudioJsonWithReasoning(
     allocator: std.mem.Allocator,
     req_id: u64,
     model_name: []const u8,
     text: []const u8,
+    reasoning_content: ?[]const u8,
     pcm16: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
@@ -1903,6 +1904,10 @@ pub fn formatChatCompletionAudioJson(
     try appendJsonEscaped(allocator, &out, model_name);
     try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     try appendJsonEscaped(allocator, &out, text);
+    if (reasoning_content) |reasoning| {
+        try out.appendSlice(allocator, ",\"reasoning_content\":");
+        try appendJsonEscaped(allocator, &out, reasoning);
+    }
     try out.appendSlice(allocator, ",\"audio\":{\"format\":\"wav\",\"sample_rate\":24000,\"transcript\":");
     try appendJsonEscaped(allocator, &out, text);
     try out.appendSlice(allocator, ",\"data\":\"");
@@ -1916,6 +1921,20 @@ pub fn formatChatCompletionAudioJson(
     try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatChatCompletionAudioJson(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    pcm16: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    return formatChatCompletionAudioJsonWithReasoning(allocator, req_id, model_name, text, null, pcm16, prompt_tokens, completion_tokens, cached_prompt_tokens, finish_reason);
 }
 
 /// Shared helper for System One / Decision media items (`{"type":"image"|"audio"|"video", ...}` or data URI),
@@ -3220,4 +3239,23 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"tool_use\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"partial_json\":\"{\\\"command\\\":\\\"pwd\\\"}\"") != null);
+
+    // Muse Glimmer content-only assistant history inside a tool request must emit `to=user`.
+    const muse_plain_hist =
+        \\{"model":"muse","tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"Hello!"},{"role":"user","content":"run ls"}]}
+    ;
+    var muse_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", muse_plain_hist, "muse", .muse_glimmer);
+    defer muse_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, muse_req.prompt_text, "<|start|>assistant to=user<|message|>Hello!<|eot|>") != null);
+
+    // Audio response preserves both `audio` payload and `reasoning_content`.
+    const pcm = [_]u8{ 0, 0, 1, 0 };
+    const audio_json = try formatChatCompletionAudioJsonWithReasoning(allocator, 11, "lfm3-omni", "Hi", "plan", &pcm, 8, 4, 2, "stop");
+    defer allocator.free(audio_json);
+    const audio_doc = try std.json.parseFromSlice(std.json.Value, allocator, audio_json, .{});
+    defer audio_doc.deinit();
+    const audio_msg = audio_doc.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+    try std.testing.expectEqualStrings("plan", audio_msg.get("reasoning_content").?.string);
+    try std.testing.expectEqualStrings("wav", audio_msg.get("audio").?.object.get("format").?.string);
+    try std.testing.expectEqualStrings("Hi", audio_msg.get("audio").?.object.get("transcript").?.string);
 }
