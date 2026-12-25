@@ -1610,7 +1610,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 eff_kv_resident_tokens = auto_res;
                 // Clamp stream ring sizing to the concurrent seqs that actually fit in VRAM+RAM
                 // rather than raw DEFAULT_MAX_ACTIVE_SEQS (8), freeing the surplus directly into MoE VRAM.
-                const est_pool_pct: u64 = q4_pool_pct_env orelse 95;
+                const est_pool_pct: u64 = q4_pool_pct_env orelse if (c.max_active_seqs == 1) @as(u64, 95) else 92;
                 const est_off = if (explicit_moe_mb) |mb|
                     resolveExplicitMoeOffload(q4_avail_vram, auto_pl.full_weights_bytes, auto_pl.offloaded_weights_bytes, auto_pl.fixed_overhead_bytes, perRankRamBudgetMb(c.ram_budget_mb, c.tp_world), mb)
                 else
@@ -1684,7 +1684,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const fixed_overhead = placement.fixed_overhead_bytes;
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const q4_auto_pool_pct: u64 = q4_pool_pct_env orelse if (q4_stream_sizing != null)
-        95
+        (if (c.max_active_seqs == 1) @as(u64, 95) else 92)
     else if (c.tp_world >= 2 or c.max_active_seqs == 1)
         85
     else
