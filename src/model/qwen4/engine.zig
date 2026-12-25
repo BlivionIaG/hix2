@@ -3612,16 +3612,23 @@ pub const Qwen4Engine = struct {
             sortStepCandsBySlot(self.batch_cands[0..n_decode]);
         }
 
-        const will_run_sync_spec = (pf_toks_this_step == 0) and
-            ((self.solospec != null and n_decode == 1) or
-                (self.dflash2 != null and n_decode == 1) or
-                (self.mtp != null and n_decode >= 1));
+        const allow_solospec_step = (self.solospec != null) and solospec_mod.shouldRunSoloSpecStep(
+            n_decode,
+            strict_bg_dec,
+            pf_toks_this_step,
+            self.activeSlotCount(),
+            self.waiting.items.len,
+        );
+        const will_run_sync_spec = allow_solospec_step or
+            ((pf_toks_this_step == 0) and
+                ((self.dflash2 != null and n_decode == 1) or
+                    (self.mtp != null and n_decode >= 1)));
         if (retired_any and self.deltas.items.len > 0 and will_run_sync_spec) {
             return true;
         }
 
         if (self.solospec) |*ss| {
-            if (n_decode == 1 and pf_toks_this_step == 0) {
+            if (allow_solospec_step) {
                 if (self.step_pipeline.hasInflight()) {
                     _ = try self.retireInflightStep();
                 }

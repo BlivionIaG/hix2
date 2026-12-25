@@ -2103,6 +2103,23 @@ pub const SoloSpecRuntime = struct {
     }
 };
 
+/// Only run single-stream SoloSpec when the engine has exactly one active request
+/// (no concurrent decode batch, no active prefill masked by alternating strict turns,
+/// and no queued requests waiting behind a single slot).
+pub fn shouldRunSoloSpecStep(
+    n_decode: usize,
+    strict_bg_dec: usize,
+    pf_toks_this_step: usize,
+    active_slots: usize,
+    waiting_len: usize,
+) bool {
+    return n_decode == 1 and
+        strict_bg_dec == 1 and
+        pf_toks_this_step == 0 and
+        active_slots == 1 and
+        waiting_len == 0;
+}
+
 pub const TpCarryMode = enum { use_gpu_outputs, host_merge };
 
 pub fn resolveTpCarryMode(w: usize, use_gpu_tp_carry: bool, tpg_opt: anytype) !TpCarryMode {
@@ -2419,4 +2436,20 @@ test "computeKcompSnapRange and computeKcompRestoreSlice cover aligned, unaligne
     try std.testing.expect(!isBankedVerifyEligibleForConfig(false, true, 4, 4, 3, 4));
     try std.testing.expect(!isBankedVerifyEligibleForConfig(false, false, 4, 8, 3, 4));
     try std.testing.expect(!isBankedVerifyEligibleForConfig(false, false, 4, 4, 3, 32));
+}
+
+test "shouldRunSoloSpecStep bypasses concurrent batches, hidden prefills, and queued waiters" {
+    try std.testing.expect(shouldRunSoloSpecStep(1, 1, 0, 1, 0));
+    // Bypass batched decode (c >= 2)
+    try std.testing.expect(!shouldRunSoloSpecStep(2, 2, 0, 2, 0));
+    try std.testing.expect(!shouldRunSoloSpecStep(4, 4, 0, 4, 0));
+    // Bypass when another slot is prefilling even if strict alternating zeroed pf_toks_this_step
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 0, 2, 0));
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 2, 0, 2, 0));
+    // Bypass when prefill tokens are active in this step
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 64, 1, 0));
+    // Bypass when requests are queued behind a single slot (e.g., max_seqs=1 C4_4K)
+    try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 0, 1, 3));
+    // Bypass when no decode token is scheduled
+    try std.testing.expect(!shouldRunSoloSpecStep(0, 0, 0, 1, 0));
 }
