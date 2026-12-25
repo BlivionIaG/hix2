@@ -715,8 +715,9 @@ pub const GlimmerSoloSpecRuntime = struct {
 };
 
 /// Rejects adapter configs incompatible with the packed `[V verify | D draft]` kernel layout.
-/// When `drop_p_prime == false`, the adapter expects an extra `P'` row between verify and draft.
+/// Requires `mode == .onepass` and `drop_p_prime == true` (no extra `P'` row between verify and draft).
 pub fn validateOnePassAdapterConfig(cfg: *const adapter_mod.AdapterConfig) !void {
+    if (cfg.mode != .onepass) return error.UnsupportedSoloSpecMode;
     if (!cfg.drop_p_prime) return error.UnsupportedDropPPrimeFalse;
 }
 
