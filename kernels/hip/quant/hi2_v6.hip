@@ -560,13 +560,17 @@ struct V6Pre20_18 {
         const bool h = (p18_addr & (1u << 26)) != 0u;
         const uint32_t k0 = h ? 0xBE79B1u : 0x9C08B7u;
         const uint32_t k1 = h ? 0x93FDEDu : 0x21C301u;
-        const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
-        const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
-        const uint32_t l5 = kHix2V6Cid20Lut[5] ^ vz;
-        const uint32_t l7 = kHix2V6Cid20Lut[7] ^ vz;
-        const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
-        const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
-        decode_from_shfl_luts(is20, wa, wb, f_raw, k0, k1, l1, l3, l5, l7, a1, b1, q0_out, q1_out);
+        if (is20) {
+            const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
+            const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
+            const uint32_t l5 = kHix2V6Cid20Lut[5] ^ vz;
+            const uint32_t l7 = kHix2V6Cid20Lut[7] ^ vz;
+            decode_from_shfl_luts(true, wa, wb, f_raw, k0, k1, l1, l3, l5, l7, 0u, 0u, q0_out, q1_out);
+        } else {
+            const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
+            const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
+            decode_from_shfl_luts(false, wa, wb, f_raw, k0, k1, 0u, 0u, 0u, 0u, a1, b1, q0_out, q1_out);
+        }
     }
 };
 
@@ -4934,6 +4938,10 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
             if (pv1) px1 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok1) * x_row_stride + static_cast<uint64_t>(pt1) * 16ull);
             if (pv2) px2 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok2) * x_row_stride + static_cast<uint64_t>(pt2) * 16ull);
             if (pv3) px3 = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + static_cast<uint64_t>(m_base + ptok3) * x_row_stride + static_cast<uint64_t>(pt3) * 16ull);
+            if (pv0) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok0][pt0 * 4u]) = px0;
+            if (pv1) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok1][pt1 * 4u]) = px1;
+            if (pv2) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok2][pt2 * 4u]) = px2;
+            if (pv3) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok3][pt3 * 4u]) = px3;
             x_preloaded = true;
         }
     }
@@ -4941,15 +4949,6 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     float f_acc[MAX_M];
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) f_acc[m] = 0.0f;
-
-    if constexpr (CHUNK_CAP == 160) {
-        if (x_preloaded) {
-            if (pv0) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok0][pt0 * 4u]) = px0;
-            if (pv1) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok1][pt1 * 4u]) = px1;
-            if (pv2) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok2][pt2 * 4u]) = px2;
-            if (pv3) *reinterpret_cast<uint4*>(&s_buf.x_u32[ptok3][pt3 * 4u]) = px3;
-        }
-    }
 
     const int step_cap = (n_waves == 8u) ? CHUNK_CAP : ((n_waves == 4u && CHUNK_CAP >= 128) ? 128 : 64);
 
@@ -5023,8 +5022,6 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
         }
 
         if (w_cnt > 0) {
-            V6Pre20_18 pre;
-            pre.init(lane);
             const uint32_t fast_mask = __ballot(tcid_lane == 20u || (tcid_lane == 18u && !has_cb3));
             const uint32_t is20_mask = __ballot(tcid_lane == 20u);
             const uint32_t half_u32 = (lane & 1u) * 2u;
@@ -5036,6 +5033,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
 
             if constexpr (USE_FAST_HOST) {
                 if (all_fast) {
+                    V6Pre20_18 pre;
+                    pre.init(lane);
                     const bool h_lane = (lane & 1u) != 0u;
 
                     auto decode_pair_20_18 = [&](uint32_t wa_a, uint32_t wb_a, uint32_t fr_a,
@@ -5044,14 +5043,18 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                         const uint32_t vz = hix2_v6_vz_from_v(wa_a);
                         const uint32_t k0 = h_lane ? 0xBE79B1u : 0x9C08B7u;
                         const uint32_t k1 = h_lane ? 0x93FDEDu : 0x21C301u;
-                        const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
-                        const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
-                        const uint32_t l5 = kHix2V6Cid20Lut[5] ^ vz;
-                        const uint32_t l7 = kHix2V6Cid20Lut[7] ^ vz;
-                        const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
-                        const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
-                        pre.decode_from_shfl_luts(true, wa_a, wb_a, fr_a, k0, k1, l1, l3, l5, l7, a1, b1, qa0, qa1);
-                        pre.decode_from_shfl_luts(false, wa_b, wb_b, fr_b, k0, k1, l1, l3, l5, l7, a1, b1, qb0, qb1);
+                        {
+                            const uint32_t l1 = kHix2V6Cid20Lut[1] ^ vz;
+                            const uint32_t l3 = kHix2V6Cid20Lut[3] ^ vz;
+                            const uint32_t l5 = kHix2V6Cid20Lut[5] ^ vz;
+                            const uint32_t l7 = kHix2V6Cid20Lut[7] ^ vz;
+                            pre.decode_from_shfl_luts(true, wa_a, wb_a, fr_a, k0, k1, l1, l3, l5, l7, 0u, 0u, qa0, qa1);
+                        }
+                        {
+                            const uint32_t a1 = kHix2V6Cid18Lut[1] ^ vz;
+                            const uint32_t b1 = kHix2V6Cid18Lut[3] ^ vz;
+                            pre.decode_from_shfl_luts(false, wa_b, wb_b, fr_b, k0, k1, 0u, 0u, 0u, 0u, a1, b1, qb0, qb1);
+                        }
                     };
 
                     const uint32_t lane26 = (lane < 26u) ? lane : 0u;
@@ -5095,24 +5098,30 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
 
                         auto dot_tile_fast_off = [&](uint32_t x_off, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
                             if constexpr (!IS_GROUPED && MAX_M >= 6) {
-                                const uint2 xv0 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[0][x_off]);
-                                const uint2 xv1 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[1][x_off]);
-                                const uint2 xv2 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[2][x_off]);
-                                const uint2 xv3 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[3][x_off]);
-                                i_acc[0] = hix2_v6_sdot4(q0, xv0.x, i_acc[0]);
-                                i_acc[0] = hix2_v6_sdot4(q1, xv0.y, i_acc[0]);
-                                i_acc[1] = hix2_v6_sdot4(q0, xv1.x, i_acc[1]);
-                                i_acc[1] = hix2_v6_sdot4(q1, xv1.y, i_acc[1]);
-                                const uint2 xv4 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[4][x_off]);
-                                const uint2 xv5 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[5][x_off]);
-                                i_acc[2] = hix2_v6_sdot4(q0, xv2.x, i_acc[2]);
-                                i_acc[2] = hix2_v6_sdot4(q1, xv2.y, i_acc[2]);
-                                i_acc[3] = hix2_v6_sdot4(q0, xv3.x, i_acc[3]);
-                                i_acc[3] = hix2_v6_sdot4(q1, xv3.y, i_acc[3]);
-                                i_acc[4] = hix2_v6_sdot4(q0, xv4.x, i_acc[4]);
-                                i_acc[4] = hix2_v6_sdot4(q1, xv4.y, i_acc[4]);
-                                i_acc[5] = hix2_v6_sdot4(q0, xv5.x, i_acc[5]);
-                                i_acc[5] = hix2_v6_sdot4(q1, xv5.y, i_acc[5]);
+                                {
+                                    const uint2 xv0 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[0][x_off]);
+                                    const uint2 xv1 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[1][x_off]);
+                                    i_acc[0] = hix2_v6_sdot4(q0, xv0.x, i_acc[0]);
+                                    i_acc[0] = hix2_v6_sdot4(q1, xv0.y, i_acc[0]);
+                                    i_acc[1] = hix2_v6_sdot4(q0, xv1.x, i_acc[1]);
+                                    i_acc[1] = hix2_v6_sdot4(q1, xv1.y, i_acc[1]);
+                                }
+                                {
+                                    const uint2 xv2 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[2][x_off]);
+                                    const uint2 xv3 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[3][x_off]);
+                                    i_acc[2] = hix2_v6_sdot4(q0, xv2.x, i_acc[2]);
+                                    i_acc[2] = hix2_v6_sdot4(q1, xv2.y, i_acc[2]);
+                                    i_acc[3] = hix2_v6_sdot4(q0, xv3.x, i_acc[3]);
+                                    i_acc[3] = hix2_v6_sdot4(q1, xv3.y, i_acc[3]);
+                                }
+                                {
+                                    const uint2 xv4 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[4][x_off]);
+                                    const uint2 xv5 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[5][x_off]);
+                                    i_acc[4] = hix2_v6_sdot4(q0, xv4.x, i_acc[4]);
+                                    i_acc[4] = hix2_v6_sdot4(q1, xv4.y, i_acc[4]);
+                                    i_acc[5] = hix2_v6_sdot4(q0, xv5.x, i_acc[5]);
+                                    i_acc[5] = hix2_v6_sdot4(q1, xv5.y, i_acc[5]);
+                                }
                                 if constexpr (MAX_M == 8) {
                                     const uint2 xv6 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[6][x_off]);
                                     const uint2 xv7 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[7][x_off]);
@@ -5225,18 +5234,24 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                         }
                     } else if (m_cnt == static_cast<uint32_t>(MAX_M)) {
                         if constexpr (MAX_M == 6) {
-                            const uint2 xv0 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[0][x_off]);
-                            const uint2 xv1 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[1][x_off]);
-                            const uint2 xv2 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[2][x_off]);
-                            const uint2 xv3 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[3][x_off]);
-                            dot_tok(xv0, i_acc[0]);
-                            dot_tok(xv1, i_acc[1]);
-                            const uint2 xv4 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[4][x_off]);
-                            const uint2 xv5 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[5][x_off]);
-                            dot_tok(xv2, i_acc[2]);
-                            dot_tok(xv3, i_acc[3]);
-                            dot_tok(xv4, i_acc[4]);
-                            dot_tok(xv5, i_acc[5]);
+                            {
+                                const uint2 xv0 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[0][x_off]);
+                                const uint2 xv1 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[1][x_off]);
+                                dot_tok(xv0, i_acc[0]);
+                                dot_tok(xv1, i_acc[1]);
+                            }
+                            {
+                                const uint2 xv2 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[2][x_off]);
+                                const uint2 xv3 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[3][x_off]);
+                                dot_tok(xv2, i_acc[2]);
+                                dot_tok(xv3, i_acc[3]);
+                            }
+                            {
+                                const uint2 xv4 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[4][x_off]);
+                                const uint2 xv5 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[5][x_off]);
+                                dot_tok(xv4, i_acc[4]);
+                                dot_tok(xv5, i_acc[5]);
+                            }
                         } else {
                             uint2 xv[MAX_M];
                             #pragma unroll
@@ -5249,110 +5264,59 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                             }
                         }
                     } else {
-                        const uint2 xv0 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[0][x_off]);
-                        const uint2 xv1 = (m_cnt > 1u) ? *reinterpret_cast<const uint2*>(&s_buf.x_u32[1][x_off]) : make_uint2(0u, 0u);
-                        const uint2 xv2 = (m_cnt > 2u) ? *reinterpret_cast<const uint2*>(&s_buf.x_u32[2][x_off]) : make_uint2(0u, 0u);
-                        const uint2 xv3 = (m_cnt > 3u) ? *reinterpret_cast<const uint2*>(&s_buf.x_u32[3][x_off]) : make_uint2(0u, 0u);
-                        uint2 xv4 = make_uint2(0u, 0u);
-                        uint2 xv5 = make_uint2(0u, 0u);
-                        uint2 xv6 = make_uint2(0u, 0u);
-                        uint2 xv7 = make_uint2(0u, 0u);
-                        if constexpr (MAX_M > 4) {
-                            if (m_cnt > 4u) xv4 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[4][x_off]);
-                            if (m_cnt > 5u) xv5 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[5][x_off]);
-                            if constexpr (MAX_M > 6) {
-                                if (m_cnt > 6u) xv6 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[6][x_off]);
-                                if (m_cnt > 7u) xv7 = *reinterpret_cast<const uint2*>(&s_buf.x_u32[7][x_off]);
-                            }
-                        }
-                        dot_tok(xv0, i_acc[0]);
-                        if (m_cnt > 1u) dot_tok(xv1, i_acc[1]);
-                        if (m_cnt > 2u) dot_tok(xv2, i_acc[2]);
-                        if (m_cnt > 3u) dot_tok(xv3, i_acc[3]);
-                        if constexpr (MAX_M > 4) {
-                            if (m_cnt > 4u) dot_tok(xv4, i_acc[4]);
-                            if (m_cnt > 5u) dot_tok(xv5, i_acc[5]);
-                            if constexpr (MAX_M > 6) {
-                                if (m_cnt > 6u) dot_tok(xv6, i_acc[6]);
-                                if (m_cnt > 7u) dot_tok(xv7, i_acc[7]);
+                        #pragma unroll
+                        for (int m = 0; m < MAX_M; ++m) {
+                            if (static_cast<uint32_t>(m) < m_cnt) {
+                                const uint2 xv = *reinterpret_cast<const uint2*>(&s_buf.x_u32[m][x_off]);
+                                dot_tok(xv, i_acc[m]);
                             }
                         }
                     }
                 };
 
+                // Process 2 tiles per step in the non-all_fast path to trim live VGPRs/SGPRs
+                // (to0..1/c0..1/w0..1 vs 4-wide) while keeping 2-tile MLP on fast CID{20,18} pairs.
                 #pragma nounroll
-                for (int kb = pos; kb < seg_end; kb += 4) {
-                    const int b_cnt = (seg_end - kb < 4) ? (seg_end - kb) : 4;
-                    const uint32_t need_m = (b_cnt == 4) ? 0xFu : ((1u << b_cnt) - 1u);
-                    if (!USE_FAST_HOST && (((fast_mask >> kb) & need_m) == need_m)) {
+                for (int kb = pos; kb < seg_end; kb += 2) {
+                    const int b_cnt = (seg_end - kb < 2) ? (seg_end - kb) : 2;
+                    const uint32_t need_m = (b_cnt == 2) ? 0x3u : 0x1u;
+                    if (((fast_mask >> kb) & need_m) == need_m) {
+                        V6Pre20_18 pre;
+                        pre.init(lane);
                         uint32_t b_t0 = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((kb + 0) << 2), static_cast<int>(toff_lane)));
-                        uint32_t b_t1 = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((kb + 1) << 2), static_cast<int>(toff_lane)));
-                        uint32_t b_t2 = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((kb + 2) << 2), static_cast<int>(toff_lane)));
-                        uint32_t b_t3 = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((kb + 3) << 2), static_cast<int>(toff_lane)));
-                        asm volatile("" : "+v"(b_t0), "+v"(b_t1), "+v"(b_t2), "+v"(b_t3));
+                        uint32_t b_t1 = (b_cnt == 2)
+                            ? static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>((kb + 1) << 2), static_cast<int>(toff_lane)))
+                            : 0u;
+                        asm volatile("" : "+v"(b_t0), "+v"(b_t1));
                         const uint32_t to0 = hix2_readfirst_u32(b_t0);
                         const uint32_t to1 = hix2_readfirst_u32(b_t1);
-                        const uint32_t to2 = hix2_readfirst_u32(b_t2);
-                        const uint32_t to3 = hix2_readfirst_u32(b_t3);
-                        const uint32_t nw0 = ((is20_mask >> (kb + 0)) & 1u) ? 26u : 30u;
-                        const uint32_t nw1 = ((is20_mask >> (kb + 1)) & 1u) ? 26u : 30u;
-                        const uint32_t nw2 = ((is20_mask >> (kb + 2)) & 1u) ? 26u : 30u;
-                        const uint32_t nw3 = ((is20_mask >> (kb + 3)) & 1u) ? 26u : 30u;
-                        auto step_pair = [&](int p_off, uint32_t wa_lo, uint32_t wb_lo) __attribute__((always_inline)) {
-                            const bool f0 = ((is20_mask >> (kb + p_off + 0)) & 1u) != 0u;
-                            const bool f1 = ((is20_mask >> (kb + p_off + 1)) & 1u) != 0u;
+                        const bool f0 = ((is20_mask >> (kb + 0)) & 1u) != 0u;
+                        const uint32_t nw0 = f0 ? 26u : 30u;
+                        const uint32_t w0 = hix2_v6_load_u32_codes_rt(codes, to0 + ((lane < nw0) ? lane : 0u), use_slc_s, dlc_bytes32);
+                        if (b_cnt == 2) {
+                            const bool f1 = ((is20_mask >> (kb + 1)) & 1u) != 0u;
+                            const uint32_t nw1 = f1 ? 26u : 30u;
+                            const uint32_t w1 = hix2_v6_load_u32_codes_rt(codes, to1 + ((lane < nw1) ? lane : 0u), use_slc_s, dlc_bytes32);
                             uint32_t wa0, wb0, fr0, wa1, wb1, fr1;
-                            pre.shfl_pair(f0, wa_lo, f1, wb_lo, wa0, wb0, fr0, wa1, wb1, fr1);
-                            uint32_t q00, q01, q10, q11;
-                            pre.decode_from_shfl(f0, wa_lo, wa0, wb0, fr0, q00, q01);
-                            pre.decode_from_shfl(f1, wb_lo, wa1, wb1, fr1, q10, q11);
-                            dot_tile(kb + p_off + 0, q00, q01);
-                            dot_tile(kb + p_off + 1, q10, q11);
-                        };
-                        if constexpr (!USE_FAST_HOST) {
-                            if (b_cnt == 4) {
-                                const uint32_t w0 = hix2_v6_load_u32_codes_rt(codes, to0 + ((lane < nw0) ? lane : 0u), use_slc_s, dlc_bytes32);
-                                const uint32_t w1 = hix2_v6_load_u32_codes_rt(codes, to1 + ((lane < nw1) ? lane : 0u), use_slc_s, dlc_bytes32);
-                                step_pair(0, w0, w1);
-                                const uint32_t w2 = hix2_v6_load_u32_codes_rt(codes, to2 + ((lane < nw2) ? lane : 0u), use_slc_s, dlc_bytes32);
-                                const uint32_t w3 = hix2_v6_load_u32_codes_rt(codes, to3 + ((lane < nw3) ? lane : 0u), use_slc_s, dlc_bytes32);
-                                step_pair(2, w2, w3);
-                            } else {
-                                const uint32_t w0 = hix2_v6_load_u32_codes_rt(codes, to0 + ((lane < nw0) ? lane : 0u), use_slc_s, dlc_bytes32);
-                                const uint32_t w1 = (1 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to1 + ((lane < nw1) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
-                                const uint32_t w2 = (2 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to2 + ((lane < nw2) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
-                                const uint32_t w3 = (3 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to3 + ((lane < nw3) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
-                                for (int t = 0; t < b_cnt; ++t) {
-                                    const uint32_t wl = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3));
-                                    const bool f = ((is20_mask >> (kb + t)) & 1u) != 0u;
-                                    uint32_t wa, wb, fr, q0, q1;
-                                    pre.shfl_single(f, wl, wa, wb, fr);
-                                    pre.decode_from_shfl(f, wl, wa, wb, fr, q0, q1);
-                                    dot_tile(kb + t, q0, q1);
-                                }
+                            pre.shfl_pair(f0, w0, f1, w1, wa0, wb0, fr0, wa1, wb1, fr1);
+                            {
+                                uint32_t q00, q01;
+                                pre.decode_from_shfl(f0, w0, wa0, wb0, fr0, q00, q01);
+                                dot_tile(kb + 0, q00, q01);
+                            }
+                            {
+                                uint32_t q10, q11;
+                                pre.decode_from_shfl(f1, w1, wa1, wb1, fr1, q10, q11);
+                                dot_tile(kb + 1, q10, q11);
                             }
                         } else {
-                            // Slow fallback for mixed/non-aligned fast+slow tiles when all_fast is false
-                            const uint32_t w0 = hix2_v6_load_u32_codes_rt(codes, to0 + ((lane < nw0) ? lane : 0u), use_slc_s, dlc_bytes32);
-                            const uint32_t w1 = (1 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to1 + ((lane < nw1) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
-                            const uint32_t w2 = (2 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to2 + ((lane < nw2) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
-                            const uint32_t w3 = (3 < b_cnt) ? hix2_v6_load_u32_codes_rt(codes, to3 + ((lane < nw3) ? lane : 0u), use_slc_s, dlc_bytes32) : 0u;
-                            if (b_cnt == 4) {
-                                step_pair(0, w0, w1);
-                                step_pair(2, w2, w3);
-                            } else {
-                                for (int t = 0; t < b_cnt; ++t) {
-                                    const uint32_t wl = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 : w3));
-                                    const bool f = ((is20_mask >> (kb + t)) & 1u) != 0u;
-                                    uint32_t wa, wb, fr, q0, q1;
-                                    pre.shfl_single(f, wl, wa, wb, fr);
-                                    pre.decode_from_shfl(f, wl, wa, wb, fr, q0, q1);
-                                    dot_tile(kb + t, q0, q1);
-                                }
-                            }
+                            uint32_t wa, wb, fr, q0, q1;
+                            pre.shfl_single(f0, w0, wa, wb, fr);
+                            pre.decode_from_shfl(f0, w0, wa, wb, fr, q0, q1);
+                            dot_tile(kb + 0, q0, q1);
                         }
                     } else {
-                        v6_coop_decode_batch4<false, 4>(
+                        v6_coop_decode_batch4<false, 2>(
                             desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
                             [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
                                 dot_tile(kb + t, q0, q1);
