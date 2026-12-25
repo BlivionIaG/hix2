@@ -865,6 +865,8 @@ pub const Ds41Kernels = struct {
     trellis_moe_gemm_k4: ?hal.KernelDesc = null,
     trellis_quant_i8_row: ?hal.KernelDesc = null,
     trellis_i8_blk64_gemv: ?hal.KernelDesc = null,
+    trellis_rmsnorm_quant_i8_row: ?hal.KernelDesc = null,
+    trellis_clamped_swiglu_quant_i8_row: ?hal.KernelDesc = null,
     trellis_decode_i8_csf: ?hal.KernelDesc = null,
     trellis_gemv_bucketed: ?hal.KernelDesc = null,
     trellis_gemv_fast: ?hal.KernelDesc = null,
@@ -1051,6 +1053,8 @@ pub const Ds41Kernels = struct {
                 out.trellis_moe_gemm_k4 = device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_k4") catch null;
                 out.trellis_quant_i8_row = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
                 out.trellis_i8_blk64_gemv = try device.getKernel(tm_mod, "hix2_ds41_i8_blk64_gemv");
+                out.trellis_rmsnorm_quant_i8_row = device.getKernel(tm_mod, "hix2_ds41_rmsnorm_quant_i8_row") catch null;
+                out.trellis_clamped_swiglu_quant_i8_row = device.getKernel(tm_mod, "hix2_ds41_clamped_swiglu_quant_i8_row") catch null;
                 if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco")) |dm| {
                     out.dense_gemm = dense_gemm_mod.Kernels.load(device, dm) catch null;
                 } else |_| {}
@@ -5772,7 +5776,8 @@ pub const Runner = struct {
                 const all_norm_hi2 = (lay.wq_a == .hi2v6) and (lay.wkv == .hi2v6) and
                     (!lay.is_index_source or lay.indexer.?.weights_proj == .hi2v6) and
                     (!lay.is_kv_source or (lay.compressor.?.wkv == .hi2v6 and (lay.compressor.?.wgate == null or lay.compressor.?.wgate.? == .hi2v6)));
-                const attn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
+                const trellis_attn_norm_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
+                const attn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_attn_norm_k != null) trellis_attn_norm_k else rk.k.ds41_rmsnorm_fwht_i8;
                 const attn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
                 const attn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
                 var attn_m0: u32 = 0;
@@ -5801,7 +5806,7 @@ pub const Runner = struct {
                         .res_is_f32 = res_f32,
                         .pad0 = 0,
                     };
-                    const attn_fused_norm = (attn_fused_norm_k != null and need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120);
+                    const attn_fused_norm = (attn_fused_norm_k != null and (need_norm_i8 or trellis_attn_norm_k != null) and res_f32 != 0 and (trellis_attn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
                     const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
                     if (!shard_mhc_attn) {
                         if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
@@ -5849,9 +5854,9 @@ pub const Runner = struct {
                             .in_stride = 4 * h,
                             .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
                             .in_is_f32 = 2,
-                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .rot_in = if (trellis_attn_norm_k != null) 0 else rk.w.mc.hi2_rot_in,
                             .col_off = 0,
-                            .seed = rk.w.mc.hi2_col_seed,
+                            .seed = if (trellis_attn_norm_k != null) 0 else rk.w.mc.hi2_col_seed,
                             .eps = eps,
                             .has_prev = @intFromBool(has_prev),
                         });
@@ -5966,12 +5971,15 @@ pub const Runner = struct {
 
                 const need_qr_i8 = (rk.w.quant_mode == .hi2_v6) and ((lay.wq_b == .hi2v6) or (lay.is_index_source and lay.indexer.?.wq_b == .hi2v6));
                 const all_qr_hi2 = (lay.wq_b == .hi2v6) and (!lay.is_index_source or lay.indexer.?.wq_b == .hi2v6);
-                const qn_fused_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
-                if (qn_fused_k != null and need_qr_i8 and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120) {
+                const trellis_qn_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
+                const all_qr_i8 = (lay.wq_b == .i8_blk) and (!lay.is_index_source or lay.indexer.?.wq_b == .i8_blk);
+                const qn_fused_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_qn_k != null) trellis_qn_k else rk.k.ds41_rmsnorm_fwht_i8;
+                const qn_fused_ok = if (trellis_qn_k != null) ((q_rank & 3) == 0 and q_rank <= 5120) else (need_qr_i8 and rk.w.mc.hi2_rot_in <= 128 and (q_rank & 127) == 0 and q_rank <= 5120);
+                if (qn_fused_k != null and qn_fused_ok) {
                     try self.sub(rk, qn_fused_k.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormFwhtArgs{
                         .x_va = rk.qr_va,
                         .w_va = lay.q_norm_va,
-                        .out_f16_va = if (all_qr_hi2) 0 else rk.qr_va,
+                        .out_f16_va = if (trellis_qn_k != null) (if (all_qr_i8) 0 else rk.qr_va) else (if (all_qr_hi2) 0 else rk.qr_va),
                         .out_i8_va = rk.x_i8_alt_va,
                         .out_sc_va = rk.x_sc_alt_va,
                         .prev_gates_va = 0,
@@ -5980,9 +5988,9 @@ pub const Runner = struct {
                         .in_stride = q_rank,
                         .w_is_bf16 = @intFromBool(lay.q_norm_is_bf16),
                         .in_is_f32 = 0,
-                        .rot_in = rk.w.mc.hi2_rot_in,
+                        .rot_in = if (trellis_qn_k != null) 0 else rk.w.mc.hi2_rot_in,
                         .col_off = 0,
-                        .seed = rk.w.mc.hi2_col_seed,
+                        .seed = if (trellis_qn_k != null) 0 else rk.w.mc.hi2_col_seed,
                         .eps = eps,
                         .has_prev = 0,
                     });
@@ -6704,12 +6712,13 @@ pub const Runner = struct {
 
                 const use_ffn_p1_r25 = (mtl != null and m_tokens <= 8 and mtl.?.mhc_gates_p1_r25 != null);
                 const ffn_need_norm_i8 = (rk.w.quant_mode == .hi2_v6);
-                const ffn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else rk.k.ds41_rmsnorm_fwht_i8;
-                const ffn_fused_norm = (ffn_fused_norm_k != null and ffn_need_norm_i8 and res_f32 != 0 and rk.w.mc.hi2_rot_in <= 128 and (h & 127) == 0 and h <= 5120);
+                const trellis_ffn_norm_k: ?hal.KernelDesc = if (!self.is_metal and rk.w.quant_mode == .trellismx) rk.k.trellis_rmsnorm_quant_i8_row else null;
+                const ffn_fused_norm_k: ?hal.KernelDesc = if (mtl) |m_k| m_k.ds41_rmsnorm_fwht_i8 else if (trellis_ffn_norm_k != null) trellis_ffn_norm_k else rk.k.ds41_rmsnorm_fwht_i8;
+                const ffn_fused_norm = (ffn_fused_norm_k != null and (ffn_need_norm_i8 or trellis_ffn_norm_k != null) and res_f32 != 0 and (trellis_ffn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
                 const use_router_i8_now = (!self.is_metal and m_tokens >= 32 and self.router_i8_mode != .off and
                     rk.k.router_quant_x_i8 != null and rk.k.router_gemm_i8 != null and
                     lay.gate_i8_va != 0 and lay.gate_sc_va != 0 and rk.router_x_i8_va != 0);
-                const ffn_fuse_router_i8 = ffn_fused_norm and use_router_i8_now and (rk.k.ds41_rmsnorm_fwht_router_i8 != null);
+                const ffn_fuse_router_i8 = ffn_fused_norm and trellis_ffn_norm_k == null and use_router_i8_now and (rk.k.ds41_rmsnorm_fwht_router_i8 != null);
                 const ffn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
                 const ffn_mhc_sub_cap: u32 = if (mtl != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
                 var ffn_m0: u32 = 0;
@@ -6818,9 +6827,9 @@ pub const Runner = struct {
                             .in_stride = 4 * h,
                             .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
                             .in_is_f32 = 2,
-                            .rot_in = rk.w.mc.hi2_rot_in,
+                            .rot_in = if (trellis_ffn_norm_k != null) 0 else rk.w.mc.hi2_rot_in,
                             .col_off = 0,
-                            .seed = rk.w.mc.hi2_col_seed,
+                            .seed = if (trellis_ffn_norm_k != null) 0 else rk.w.mc.hi2_col_seed,
                             .eps = eps,
                             .has_prev = 1,
                         });
@@ -7037,6 +7046,24 @@ pub const Runner = struct {
                                 .pad0 = 0,
                             });
                         }
+                        try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
+                    } else if (!self.is_metal and rk.w.quant_mode == .trellismx and rk.k.trellis_clamped_swiglu_quant_i8_row != null and sw2 == .i8_blk) {
+                        try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
+                        try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
+                        try self.sub(rk, rk.k.trellis_clamped_swiglu_quant_i8_row.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluFwhtArgs{
+                            .gate_va = rk.gate_buf_va,
+                            .up_va = rk.up_buf_va,
+                            .out_i8_va = rk.x_i8_alt_va,
+                            .out_sc_va = rk.x_sc_alt_va,
+                            .n_rows = m_tokens,
+                            .inter_dim = sh_inter_loc,
+                            .in_stride = sh_inter_loc,
+                            .rot_in = 0,
+                            .col_off = if (sw2.i8_blk.orig_cols != 0) sw2.i8_blk.cols else 0,
+                            .seed = 0,
+                            .limit = mc.swiglu_limit,
+                            .pad0 = 0,
+                        });
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
