@@ -388,7 +388,8 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn supportsVerifyMegakernelForSlot(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
-        const max_m: usize = if (self.dflash2 != null or (self.mtp != null and self.w.mc.quant_format.isHi2V6())) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
+        const is_v6_or_fitq2 = self.w.mc.quant_format.isHi2V6() or (self.w.mc.quant_format == .fitq and self.w.mc.quant_version == 2);
+        const max_m: usize = if (self.dflash2 != null or (self.mtp != null and is_v6_or_fitq2)) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
         const uniq_aux_layers = blk_df: {
             if (self.dflash2 == null) break :blk_df true;
             const n_aux: usize = self.dflash2_num_aux;
