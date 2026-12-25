@@ -8166,7 +8166,25 @@ pub const Runner = struct {
         if (rk.w.head_is_bf16) st.state_flags |= megakernel.ST_HEAD_BF16;
         if (kv.main_kv_is_i8) st.state_flags |= megakernel.ST_MAIN_KV_I8;
 
-        st.p2p_state_va = if (self.tp_group) |*tp| tp.state_vas[rk.rank] else 0;
+        if (self.tp_group) |*tp| {
+            st.p2p_state_va = tp.state_vas[rk.rank];
+            const hier_allowed = switch (tp.hier_mode) {
+                .off => false,
+                .on => true,
+                .auto => (tp.hier_group_size >= 2),
+            };
+            const hier_g: u32 = if (!hier_allowed)
+                0
+            else if (tp.hier_group_size >= 2 and tp.hier_group_size <= tp.world)
+                tp.hier_group_size
+            else if (tp.hier_mode == .on and tp.world >= 4 and (tp.world & 1) == 0)
+                tp.world / 2
+            else
+                0;
+            st.state_flags |= megakernel.encodeHierGroupFlag(hier_g);
+        } else {
+            st.p2p_state_va = 0;
+        }
         st.profile_va = if (rk.rank == 0) self.mega_profile_va else 0;
         st.embed_va = rk.w.embed_va;
         st.final_norm_va = rk.w.norm_va;
@@ -9565,6 +9583,35 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     try std.testing.expectEqual(@as(u32, 0), out_layers[0].pad0);
     try std.testing.expect((out_layers[1].flags & megakernel.LAY_DSPARK_TAP) != 0);
     try std.testing.expectEqual(@as(u32, 1), out_layers[1].pad0);
+    try std.testing.expectEqual(@as(u32, 0), megakernel.decodeHierGroupFlag(st.state_flags));
+
+    var tp_mock: tp_group_mod.TpGroup = undefined;
+    tp_mock.state_vas = @splat(0);
+    tp_mock.state_vas[7] = 0x55550000;
+    tp_mock.world = 8;
+    tp_mock.hier_mode = .auto;
+    tp_mock.hier_group_size = 0;
+    self_rn.tp_group = tp_mock;
+    const st_flat = self_rn.buildMegaRankConfig(&rk7, &rkv, &kv, 1, &out_layers, &ext_eng) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0x55550000), st_flat.p2p_state_va);
+    try std.testing.expectEqual(@as(u32, 0), megakernel.decodeHierGroupFlag(st_flat.state_flags));
+
+    self_rn.tp_group.?.hier_group_size = 4;
+    const st_g4 = self_rn.buildMegaRankConfig(&rk7, &rkv, &kv, 1, &out_layers, &ext_eng) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), megakernel.decodeHierGroupFlag(st_g4.state_flags));
+
+    self_rn.tp_group.?.hier_group_size = 2;
+    const st_g2 = self_rn.buildMegaRankConfig(&rk7, &rkv, &kv, 1, &out_layers, &ext_eng) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), megakernel.decodeHierGroupFlag(st_g2.state_flags));
+
+    self_rn.tp_group.?.hier_mode = .off;
+    const st_off = self_rn.buildMegaRankConfig(&rk7, &rkv, &kv, 1, &out_layers, &ext_eng) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 0), megakernel.decodeHierGroupFlag(st_off.state_flags));
+
+    self_rn.tp_group.?.hier_group_size = 0;
+    self_rn.tp_group.?.hier_mode = .on;
+    const st_on = self_rn.buildMegaRankConfig(&rk7, &rkv, &kv, 1, &out_layers, &ext_eng) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), megakernel.decodeHierGroupFlag(st_on.state_flags));
 }
 
 test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guard" {

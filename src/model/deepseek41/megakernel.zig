@@ -78,6 +78,18 @@ pub const ST_HEAD_SHARDED: u32 = 1 << 5;
 pub const ST_MOE_IS_EP: u32 = 1 << 6;
 pub const ST_ALLOW_NO_ENGRAM: u32 = 1 << 7;
 pub const ST_MAIN_KV_I8: u32 = 1 << 8;
+/// Bits [15:12]: detected hierarchical P2P group size G (0 = flat/disabled, 2..15 = topo_cfg G).
+pub const ST_HIER_GROUP_SHIFT: u5 = 12;
+pub const ST_HIER_GROUP_MASK: u32 = 0xF << ST_HIER_GROUP_SHIFT;
+
+pub fn encodeHierGroupFlag(hier_group_size: u32) u32 {
+    if (hier_group_size < 2 or hier_group_size > 15) return 0;
+    return (hier_group_size & 0xF) << ST_HIER_GROUP_SHIFT;
+}
+
+pub fn decodeHierGroupFlag(state_flags: u32) u32 {
+    return (state_flags & ST_HIER_GROUP_MASK) >> ST_HIER_GROUP_SHIFT;
+}
 
 pub const Hix2Ds41MegaLayerDesc = extern struct {
     compress_ratio: u32 = 0,
@@ -1254,4 +1266,20 @@ test "dsv41 megakernel TP=2 and TP=8 multi-rank slice, asymmetric shared, and st
     // 4. Verify Runner and Engine expose total_megakernel_steps counter.
     try std.testing.expect(@hasField(runner_mod.Runner, "total_megakernel_steps"));
     try std.testing.expect(@hasDecl(engine_mod.DeepSeek41Engine, "snapshotMetrics"));
+
+    // 5. Hierarchical P2P group-size flag encoding must stay disjoint from bool state flags.
+    const bool_flags = ST_EMBED_BF16 | ST_FINAL_NORM_BF16 | ST_HEAD_BF16 |
+        ST_SQRTSOFTPLUS | ST_NORM_TOPK_PROB | ST_HEAD_SHARDED |
+        ST_MOE_IS_EP | ST_ALLOW_NO_ENGRAM | ST_MAIN_KV_I8;
+    try std.testing.expectEqual(@as(u32, 0), bool_flags & ST_HIER_GROUP_MASK);
+    try std.testing.expectEqual(@as(u32, 0), encodeHierGroupFlag(0));
+    try std.testing.expectEqual(@as(u32, 0), encodeHierGroupFlag(1));
+    try std.testing.expectEqual(@as(u32, 0), encodeHierGroupFlag(16));
+    for ([_]u32{ 2, 4, 8, 15 }) |g| {
+        const flags = bool_flags | encodeHierGroupFlag(g);
+        try std.testing.expectEqual(g, decodeHierGroupFlag(flags));
+        try std.testing.expectEqual(bool_flags, flags & ~ST_HIER_GROUP_MASK);
+        // Matches hix2_p2p_decode_hier_topo topo_cfg layout: G in bits [7:4].
+        try std.testing.expectEqual(g << 4, (flags & ST_HIER_GROUP_MASK) >> (ST_HIER_GROUP_SHIFT - 4));
+    }
 }
