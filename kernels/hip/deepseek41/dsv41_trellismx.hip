@@ -828,7 +828,8 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
         uint32_t tw_cur = valid_rt
             ? hix2_trellismx::ring3_load_tw_nt(base_trellis + static_cast<uint64_t>(sub_l) * wpt, lane, r3g.ring_sz, trellis_view, args.use_slc)
             : 0u;
-        uint2 xv_cur = (lm < m_cnt) ? *reinterpret_cast<G_CPTR(uint2)>(x_row_p) : uint2{0u, 0u};
+        uint2 xv_cur{0u, 0u};
+        if (lm < m_cnt) xv_cur = *reinterpret_cast<G_CPTR(uint2)>(x_row_p);
 
         // BK = 32 with software-pipelined tw_cur/xv_cur prefetch overlapping HBM slc with compute.
         #pragma unroll 1
@@ -919,7 +920,8 @@ void hix2_ds41_trellismx_moe_gemm(Hix2Ds41TrellisMoeGemmArgs args) {
         uint32_t tw_cur = valid_rt
             ? hix2_trellismx::ring3_load_tw_nt(base_trellis + static_cast<uint64_t>(sub_l) * wpt, lane, r3g.ring_sz, trellis_view, args.use_slc)
             : 0u;
-        uint2 xv_cur = (lm < m_cnt) ? *reinterpret_cast<G_CPTR(uint2)>(x_row_p) : uint2{0u, 0u};
+        uint2 xv_cur{0u, 0u};
+        if (lm < m_cnt) xv_cur = *reinterpret_cast<G_CPTR(uint2)>(x_row_p);
 
         #pragma unroll 1
         for (uint32_t col32 = 0u; col32 < n_k32; ++col32) {
