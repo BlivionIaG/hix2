@@ -62,6 +62,19 @@ fn bf16BytesFitFp16(bytes: []const u8) bool {
     return true;
 }
 
+/// Checks whether all BF16 elements fit inside finite FP16 magnitude (<= 65504).
+/// Allows tiny < 2^-24 near-zero weights to flush/round safely to FP16 subnormal/zero
+/// during RNE conversion (unlocks tiled dense_gemm for compressor/indexer weights).
+fn bf16BytesFitFp16Range(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < bytes.len) : (i += 2) {
+        const bits = std.mem.readInt(u16, bytes[i..][0..2], .little);
+        const mag = bits & 0x7fff;
+        if (mag > 0x477f) return false;
+    }
+    return true;
+}
+
 fn sliceDenseWoAGroup(m: DenseFloatMatrixGpu, g: usize, o_rank: u32, o_grp_in: u32) Ds41Mat {
     const row_bytes: u64 = @as(u64, o_rank) * o_grp_in * 2;
     return .{ .f16_or_bf16 = .{
@@ -1573,7 +1586,7 @@ fn finalizeSlicedMxfpMat(
     convert_i8_blk64: bool,
 ) !Ds41Mat {
     if (sl.is_unquantized) {
-        if (convert_i8_blk64 and sl.is_bf16 and bf16BytesFitFp16(sl.q_bytes)) {
+        if (convert_i8_blk64 and sl.is_bf16 and bf16BytesFitFp16Range(sl.q_bytes)) {
             const f16_bytes = try convertBf16ToFp16Bytes(allocator, sl.q_bytes);
             defer allocator.free(f16_bytes);
             const s = try arena.allocUpload(device, f16_bytes, 256);
@@ -3607,6 +3620,17 @@ test "convertBf16ToFp16Bytes converts safe BF16 values bit-exact to FP16" {
         const got_f: f32 = @floatCast(@as(f16, @bitCast(got_bits)));
         try std.testing.expectEqual(@as(u32, @bitCast(expected_f)), @as(u32, @bitCast(got_f)));
     }
+    // Tiny near-zero BF16 subnormal (2^-26) passes range check and rounds to <= 6e-8; overflow/Inf still rejected.
+    const tiny = [_]u8{ 0x80, 0x3f, 0x80, 0x32 }; // 1.0, 2^-26
+    try std.testing.expect(bf16BytesFitFp16Range(&tiny));
+    const tiny_dst = try convertBf16ToFp16Bytes(std.testing.allocator, &tiny);
+    defer std.testing.allocator.free(tiny_dst);
+    const tiny_got: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, tiny_dst[2..4], .little))));
+    try std.testing.expect(@abs(tiny_got - @as(f32, @bitCast(@as(u32, 0x3280) << 16))) <= 6e-8);
+    const over = [_]u8{ 0x80, 0x3f, 0x80, 0x47 }; // 1.0, 65536.0
+    try std.testing.expect(!bf16BytesFitFp16Range(&over));
+    const inf_val = [_]u8{ 0x80, 0x7f }; // +Inf
+    try std.testing.expect(!bf16BytesFitFp16Range(&inf_val));
 }
 
 test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
