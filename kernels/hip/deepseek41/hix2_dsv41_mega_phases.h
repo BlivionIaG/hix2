@@ -1225,7 +1225,8 @@ __device__ __forceinline__ void v6_eval_tile_m(
 
     // Single-loop 2-tile software-pipelined prefetch (w_cur/w_next) + 16-tile LDS metadata batch.
     // Re-read cold descriptor fields (flags/codes_va/n_words/blk_*) locally from scalar-cached desc
-    // instead of hoisting ~8 SGPRs across the kt loop so verify_* stays well under sgpr<=96 on ROCm 7.14.
+    // and read cid/off straight from LDS m_cid/m_off (no live cid_cur/off_cur/cid_c/off_c SGPRs)
+    // so verify_* stays well under sgpr<=96 on ROCm 7.14.
     auto refill_meta = [&](uint32_t kt_base) __attribute__((always_inline)) {
         if (lane < 16u) {
             uint8_t raw_c = 0u;
@@ -1244,32 +1245,43 @@ __device__ __forceinline__ void v6_eval_tile_m(
 
     const bool is_soa_0 = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
     if (!is_soa_0) refill_meta(k_off);
-    int cid_cur = is_soa_0 ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][0u]);
-    uint32_t off_cur = is_soa_0 ? 0u : smem.gemv.m_off[wave][0u];
+    uint32_t slot = 0u;
     uint32_t w_cur = ds41_v6_load_fast_word_desc(
         desc, is_soa_0, (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u,
-        rt, n_kt, k_off, off_cur, cid_cur, lane);
-    uint32_t slot = 1u;
+        rt, n_kt, k_off,
+        is_soa_0 ? 0u : smem.gemv.m_off[wave][0u],
+        is_soa_0 ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][0u]),
+        lane);
 
     for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
-        const int cid_c = cid_cur;
-        const uint32_t off_c = off_cur;
         const uint32_t w_c = w_cur;
         const uint32_t kt_n = kt + k_step;
         const bool is_soa_l = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
-        if (kt_n < n_kt) {
-            if (!is_soa_l && slot == 0u) refill_meta(kt_n);
-            cid_cur = is_soa_l ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]);
-            off_cur = is_soa_l ? 0u : smem.gemv.m_off[wave][slot];
+        const bool has_cb3_l = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
+        const uint32_t slot_n = (slot + 1u) & 15u;
+        const bool need_refill = !is_soa_l && (slot_n == 0u);
+        if (kt_n < n_kt && !need_refill) {
             w_cur = ds41_v6_load_fast_word_desc(
-                desc, is_soa_l, (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u,
-                rt, n_kt, kt_n, off_cur, cid_cur, lane);
-            if (!is_soa_l) slot = (slot + 1u) & 15u;
+                desc, is_soa_l, has_cb3_l, rt, n_kt, kt_n,
+                is_soa_l ? 0u : smem.gemv.m_off[wave][slot_n],
+                is_soa_l ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][slot_n]),
+                lane);
         }
         uint32_t q0 = 0u, q1 = 0u;
         ds41_v6_decode_tile_w32_pre(
-            desc, is_soa_l, (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u,
-            rt, n_kt, kt, off_c, cid_c, lane, w_c, q0, q1);
+            desc, is_soa_l, has_cb3_l, rt, n_kt, kt,
+            is_soa_l ? 0u : smem.gemv.m_off[wave][slot],
+            is_soa_l ? desc->uniform_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]),
+            lane, w_c, q0, q1);
+        if (kt_n < n_kt && need_refill) {
+            refill_meta(kt_n);
+            w_cur = ds41_v6_load_fast_word_desc(
+                desc, false, has_cb3_l, rt, n_kt, kt_n,
+                smem.gemv.m_off[wave][0u],
+                static_cast<int>(smem.gemv.m_cid[wave][0u]),
+                lane);
+        }
+        if (!is_soa_l) slot = slot_n;
         const bool has_bs = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u) && (desc->k_cols >= desc->blk_k);
         float bs = 1.0f;
         if (has_bs) {

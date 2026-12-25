@@ -258,50 +258,23 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                     }
                 }
                 phase_v6_dispatch_site<IsTp, MaxM>(lp, smem);
-                bool ar1_aborted = false;
                 const bool fused_ar1_h1 = IsTp &&
                     hix2_uniform_u32<false>(lp.v6_site) == kSiteWoB &&
                     hix2_uniform_u32<false>(lp.p2p_ar1_active) == 2u;
-                if constexpr (IsTp) {
-                    if (fused_ar1_h1) {
-                        G_CPTR(Hix2Ds41MegaState) st_s = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
-                        const uint32_t mask = ds41_p2p_hier_group_mask(st_s);
-                        if constexpr (EnableProfile) {
-                            if (st_s->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
-                                const uint64_t t_now = gpu_wall_clock64();
-                                G_PTR(uint64_t) prof = reinterpret_cast<G_PTR(uint64_t)>(st_s->profile_va);
-                                prof[9u + kSiteWoB] += t_now;
-                                if (mask != 0u) prof[20u] -= t_now;
-                            }
-                        }
-                        ar1_aborted = (mask != 0u) && hix2_mega_p2p_sync_mask_fused(
-                            reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_ctr_va),
-                            reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_gen_va),
-                            hix2_uniform_u32<false>(lp.mega_ctas),
-                            &lp.step_gen,
-                            reinterpret_cast<G_CPTR(Hix2P2pState)>(st_s->p2p_state_va),
-                            lp.p2p_seq_ar1 + 1u, mask, lp.p2p_timeout_ticks);
-                        if constexpr (EnableProfile) {
-                            if (mask != 0u && st_s->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
-                                reinterpret_cast<G_PTR(uint64_t)>(st_s->profile_va)[20u] += gpu_wall_clock64();
-                            }
-                        }
-                    } else {
-                        grid_sync(true, false);
-                    }
-                } else {
+                if (!fused_ar1_h1) {
                     grid_sync(true, false);
                 }
                 G_CPTR(Hix2Ds41MegaState) st_p = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
                 const uint32_t site_p = hix2_uniform_u32<false>(lp.v6_site);
                 if constexpr (EnableProfile) {
-                    if (!fused_ar1_h1 && st_p->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u && site_p <= kSiteLmHead) {
+                    if (st_p->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u && site_p <= kSiteLmHead) {
                         reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va)[9u + site_p] += gpu_wall_clock64();
                     }
                 }
                 if (static_cast<uint32_t>(threadIdx.x) == 0u) {
-                    if (ar1_aborted) {
-                        lp.phase = kPhDone;
+                    if (fused_ar1_h1) {
+                        // Hop 1 intra-switch writes were fused into kSiteWoB; jump straight to shared Hop 1 sync.
+                        lp.phase = kPhArHierHop1;
                     } else if (site_p == kSiteWqB) {
                         G_CPTR(Hix2Ds41MegaLayerDesc) lay_p = layer_ptr(st_p, hix2_uniform_u32<false>(lp.layer_idx));
                         if ((lay_p->flags & HIX2_DS41_LAY_IS_KV_SOURCE) != 0u) {
@@ -600,6 +573,35 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 if (tid == 0u) lp.phase = kPhAr1Combine;
                 break;
             }
+            case kPhArHierHop1: {
+                // Hop 1 intra-switch writes are fused into kSiteWoB / phase_moe_accum_nt_push;
+                // keep one shared Hop 1 sync state to avoid duplicating sync_mask call sites.
+                if constexpr (IsTp) {
+                    const uint32_t seq_b = (lp.ar_is_ar2 != 0u) ? lp.p2p_seq_ar2 : lp.p2p_seq_ar1;
+                    const uint32_t mask = ds41_p2p_hier_group_mask(st);
+                    if constexpr (EnableProfile) {
+                        if (mask != 0u && st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                            reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[(lp.ar_is_ar2 != 0u) ? 21u : 20u] -= gpu_wall_clock64();
+                        }
+                    }
+                    const bool aborted = (mask != 0u) && hix2_mega_p2p_sync_mask_fused(
+                        reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
+                        reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
+                        mega_ctas,
+                        &lp.step_gen,
+                        reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va),
+                        seq_b + 1u, mask, lp.p2p_timeout_ticks);
+                    if constexpr (EnableProfile) {
+                        if (mask != 0u && st->profile_va != 0ull && cta == 0u && tid == 0u) {
+                            reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[(lp.ar_is_ar2 != 0u) ? 21u : 20u] += gpu_wall_clock64();
+                        }
+                    }
+                    if (tid == 0u) lp.phase = aborted ? kPhDone : kPhArHierHop2;
+                } else {
+                    if (tid == 0u) lp.phase = kPhDone;
+                }
+                break;
+            }
             case kPhArHierHop2: {
                 if constexpr (IsTp) {
                     const uint32_t seq_b = (lp.ar_is_ar2 != 0u) ? lp.p2p_seq_ar2 : lp.p2p_seq_ar1;
@@ -775,29 +777,8 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                         reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[23u] += gpu_wall_clock64();
                     }
                 }
-                bool ar2_aborted = false;
                 if constexpr (IsTp) {
-                    if (lp.p2p_ar2_active == 2u) {
-                        G_CPTR(Hix2Ds41MegaState) st_s = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
-                        const uint32_t mask = ds41_p2p_hier_group_mask(st_s);
-                        if constexpr (EnableProfile) {
-                            if (mask != 0u && st_s->profile_va != 0ull && cta == 0u && tid == 0u) {
-                                reinterpret_cast<G_PTR(uint64_t)>(st_s->profile_va)[21u] -= gpu_wall_clock64();
-                            }
-                        }
-                        ar2_aborted = (mask != 0u) && hix2_mega_p2p_sync_mask_fused(
-                            reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_ctr_va),
-                            reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_gen_va),
-                            hix2_uniform_u32<false>(lp.mega_ctas),
-                            &lp.step_gen,
-                            reinterpret_cast<G_CPTR(Hix2P2pState)>(st_s->p2p_state_va),
-                            lp.p2p_seq_ar2 + 1u, mask, lp.p2p_timeout_ticks);
-                        if constexpr (EnableProfile) {
-                            if (mask != 0u && st_s->profile_va != 0ull && cta == 0u && tid == 0u) {
-                                reinterpret_cast<G_PTR(uint64_t)>(st_s->profile_va)[21u] += gpu_wall_clock64();
-                            }
-                        }
-                    } else if (lp.p2p_ar2_active == 1u) {
+                    if (lp.p2p_ar2_active == 1u) {
                         if constexpr (EnableProfile) {
                             if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
                                 reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[21u] -= gpu_wall_clock64();
@@ -816,7 +797,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                                 reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[21u] += gpu_wall_clock64();
                             }
                         }
-                    } else {
+                    } else if (lp.p2p_ar2_active != 2u) {
                         grid_sync(true, false);
                     }
                 } else {
@@ -824,7 +805,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 }
                 if (tid == 0u) {
                     lp.ar_is_ar2 = 1u;
-                    lp.phase = ar2_aborted ? kPhDone : ((IsTp && lp.p2p_ar2_active == 2u) ? kPhArHierHop2 : kPhAr1Combine);
+                    lp.phase = (IsTp && lp.p2p_ar2_active == 2u) ? kPhArHierHop1 : kPhAr1Combine;
                 }
                 break;
             }
