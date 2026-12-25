@@ -1839,13 +1839,14 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
 
     if (is_lm_top1) {
         const uint32_t lm_tid = static_cast<uint32_t>(threadIdx.x);
+        const uint32_t lm_sp = (lm_tid >> 5) & (hix2_uniform_u32<false>(smem.gemv.v6_wpr) - 1u);
         const uint32_t n_out = hix2_uniform_u32<false>(lp.lm_n_out);
         #pragma unroll
         for (uint32_t tm = 0u; tm < kTileM; ++tm) {
             const uint32_t oi = hix2_uniform_u32<false>(m_outer + tm);
             if (oi < n_out) {
-                const float lane_bv = (sp == 0u && (lm_tid & 1u) == 0u) ? lm_bv[tm] : -__builtin_huge_valf();
-                const uint32_t lane_bi = (sp == 0u && (lm_tid & 1u) == 0u) ? lm_bi[tm] : kSkipEid;
+                const float lane_bv = (lm_sp == 0u && (lm_tid & 1u) == 0u) ? lm_bv[tm] : -__builtin_huge_valf();
+                const uint32_t lane_bi = (lm_sp == 0u && (lm_tid & 1u) == 0u) ? lm_bi[tm] : kSkipEid;
                 hix2_block_argmax_256(lane_bv, lane_bi, lm_tid, smem.lm.s_val, smem.lm.s_idx);
                 if (lm_tid == 0u) {
                     G_CPTR(Hix2Ds41MegaState) st_lm = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<false>(lp.state_va));
