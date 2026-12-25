@@ -269,10 +269,26 @@ pub const SlotKind = enum(u8) {
 pub const SlotMeta = extern struct {
     token_id: u32 = 0,
     kind: u8 = @backingInt(SlotKind.empty),
-    pad0: [3]u8 = @splat(0),
+    ngram_len: u8 = 0,
+    pad0: [2]u8 = @splat(0),
     token_pos: u64 = 0,
     salience: f32 = 0.0,
+    prev1: u32 = 0,
+    prev2: u32 = 0,
     pad1: u32 = 0,
+
+    pub fn insertNgramSuffixes(self: SlotMeta, bloom: *BloomSummary128) void {
+        var uni = [_]u32{self.token_id};
+        bloom.insertNgram(&uni);
+        if (self.ngram_len >= 2) {
+            var bi = [_]u32{ self.prev1, self.token_id };
+            bloom.insertNgram(&bi);
+        }
+        if (self.ngram_len >= 3) {
+            var tri = [_]u32{ self.prev2, self.prev1, self.token_id };
+            bloom.insertNgram(&tri);
+        }
+    }
 };
 
 /// Tier 2 fail-closed spill guard tracking eviction pressure, 128B Bloom n-grams,
@@ -292,6 +308,11 @@ pub const KvO1SpillGuard = struct {
     pub fn recordPin(self: *KvO1SpillGuard, ngram: []const u32) void {
         self.pinned_admitted_count += 1;
         self.bloom.insertNgram(ngram);
+    }
+
+    pub fn recordPinMeta(self: *KvO1SpillGuard, meta: SlotMeta) void {
+        self.pinned_admitted_count += 1;
+        meta.insertNgramSuffixes(&self.bloom);
     }
 
     pub fn recordEvictedSalient(self: *KvO1SpillGuard, token_pos: u64, cfg: KvO1Config) void {
@@ -885,23 +906,16 @@ pub const KvO1Cache = struct {
         const pos = self.total_tokens_seen;
         self.total_tokens_seen += 1;
 
-        var ngram_buf: [3]u32 = undefined;
-        const ngram_len: usize = switch (self.prev_count) {
-            0 => blk: {
-                ngram_buf[0] = token_id;
-                break :blk 1;
-            },
-            1 => blk: {
-                ngram_buf[0] = self.prev_tokens[0];
-                ngram_buf[1] = token_id;
-                break :blk 2;
-            },
-            else => blk: {
-                ngram_buf[0] = self.prev_tokens[0];
-                ngram_buf[1] = self.prev_tokens[1];
-                ngram_buf[2] = token_id;
-                break :blk 3;
-            },
+        const meta_prev1: u32 = switch (self.prev_count) {
+            0 => 0,
+            1 => self.prev_tokens[0],
+            else => self.prev_tokens[1],
+        };
+        const meta_prev2: u32 = if (self.prev_count >= 2) self.prev_tokens[0] else 0;
+        const ngram_len: u8 = switch (self.prev_count) {
+            0 => 1,
+            1 => 2,
+            else => 3,
         };
         if (self.prev_count == 0) {
             self.prev_tokens[0] = token_id;
@@ -917,8 +931,11 @@ pub const KvO1Cache = struct {
         const incoming_meta = SlotMeta{
             .token_id = token_id,
             .kind = @backingInt(SlotKind.recent),
+            .ngram_len = ngram_len,
             .token_pos = pos,
             .salience = salience,
+            .prev1 = meta_prev1,
+            .prev2 = meta_prev2,
         };
 
         // 1) Fill immutable attention-sink slots first.
@@ -932,7 +949,7 @@ pub const KvO1Cache = struct {
 
         // 2) If recent_window == 0, route directly to salience pool / Tier 1.
         if (self.cfg.recent_window == 0) {
-            self.routeAgedCandidate(incoming_meta, k_f16, v_f16, ngram_buf[0..ngram_len]);
+            self.routeAgedCandidate(incoming_meta, k_f16, v_f16);
             return self.spill_guard.evaluateEscalation(self.cfg, pos);
         }
 
@@ -954,8 +971,7 @@ pub const KvO1Cache = struct {
                 var pm = aged_meta;
                 pm.kind = @backingInt(SlotKind.pinned);
                 self.tier0_meta[victim.slot] = pm;
-                var ag_ng: [1]u32 = .{aged_meta.token_id};
-                self.spill_guard.recordPin(&ag_ng);
+                self.spill_guard.recordPinMeta(pm);
             } else if (aged_meta.salience > victim.meta.salience) {
                 // Displace lower-salience pinned slot into Tier 1 & record eviction pressure.
                 self.compressSlotToFastWeights(victim.slot, victim.meta.token_pos);
@@ -964,8 +980,7 @@ pub const KvO1Cache = struct {
                 var pm = aged_meta;
                 pm.kind = @backingInt(SlotKind.pinned);
                 self.tier0_meta[victim.slot] = pm;
-                var ag_ng: [1]u32 = .{aged_meta.token_id};
-                self.spill_guard.recordPin(&ag_ng);
+                self.spill_guard.recordPinMeta(pm);
             } else {
                 // Candidate is salient but below every pinned slot: compress + flag spill pressure.
                 self.compressSlotToFastWeights(slot_idx, aged_meta.token_pos);
@@ -979,7 +994,7 @@ pub const KvO1Cache = struct {
         self.writeSlotQuantized(slot_idx, incoming_meta, k_f16, v_f16);
         self.recent_write_idx = (self.recent_write_idx + 1) % self.cfg.recent_window;
         if (salience >= self.cfg.salience_pin_threshold) {
-            self.spill_guard.bloom.insertNgram(ngram_buf[0..ngram_len]);
+            incoming_meta.insertNgramSuffixes(&self.spill_guard.bloom);
         }
         return self.spill_guard.evaluateEscalation(self.cfg, pos);
     }
@@ -989,7 +1004,6 @@ pub const KvO1Cache = struct {
         meta: SlotMeta,
         k_f16: []const u16,
         v_f16: []const u16,
-        ngram: []const u32,
     ) void {
         if (self.cfg.salience_cap > 0 and meta.salience >= self.cfg.salience_pin_threshold) {
             const victim = self.findPinnedVictim();
@@ -1001,7 +1015,7 @@ pub const KvO1Cache = struct {
                 var pm = meta;
                 pm.kind = @backingInt(SlotKind.pinned);
                 self.writeSlotQuantized(victim.slot, pm, k_f16, v_f16);
-                self.spill_guard.recordPin(ngram);
+                self.spill_guard.recordPinMeta(pm);
                 return;
             }
             self.spill_guard.recordEvictedSalient(meta.token_pos, self.cfg);
@@ -1165,6 +1179,13 @@ pub const KvO1Cache = struct {
         if (!std.math.isFinite(hdr.h_ema)) return error.InvalidSnapshot;
 
         const payload = bytes[@sizeOf(SnapshotHeader)..];
+        const meta_off = self.tier0_k.len + self.tier0_v.len;
+        const meta_payload = payload[meta_off .. meta_off + meta_bytes.len];
+        for (0..self.tier0_meta.len) |i| {
+            var m: SlotMeta = undefined;
+            @memcpy(std.mem.asBytes(&m), meta_payload[i * @sizeOf(SlotMeta) ..][0..@sizeOf(SlotMeta)]);
+            if (m.ngram_len > 3) return error.InvalidSnapshot;
+        }
         var off: usize = 0;
         @memcpy(self.tier0_k, payload[off .. off + self.tier0_k.len]);
         off += self.tier0_k.len;
@@ -1452,4 +1473,90 @@ test "KirKvO1 salience CPU reference handles surprisal and decision-fork margin"
     try std.testing.expectApproxEqAbs(@as(f32, 0.1), r_hard.margin, 1e-4);
     try std.testing.expect(r_hard.salience > r_easy.salience);
     try std.testing.expect(r_boost.salience > r_easy.salience + 1.9);
+}
+
+test "KirKvO1 early recent-window pin preserves full n-gram on promotion and replacement" {
+    const alloc = std.testing.allocator;
+    const cfg = KvO1Config{
+        .num_layers = 1,
+        .num_kv_heads = 1,
+        .head_dim_k = 32,
+        .head_dim_v = 32,
+        .sink_tokens = 2,
+        .recent_window = 4,
+        .salience_cap = 1,
+        .salience_pin_threshold = 2.0,
+    };
+    var cache = try KvO1Cache.init(alloc, cfg);
+    defer cache.deinit();
+
+    var k: [32]u16 = undefined;
+    var v: [32]u16 = undefined;
+    const tokens = [_]struct { tok: u32, sal: f32 }{
+        .{ .tok = 10, .sal = 0.1 }, // sink 0
+        .{ .tok = 20, .sal = 0.1 }, // sink 1
+        .{ .tok = 30, .sal = 0.2 }, // recent 0 (filling)
+        .{ .tok = 40, .sal = 0.2 }, // recent 1 (filling)
+        .{ .tok = 50, .sal = 8.0 }, // recent 2 (filling, salient! ngram=[30,40,50])
+        .{ .tok = 60, .sal = 0.2 }, // recent 3 (finishes filling)
+    };
+    for (tokens, 0..) |entry, t| {
+        fillTestF16(&k, 1200 + t, 1.0);
+        fillTestF16(&v, 1300 + t, 1.0);
+        _ = cache.appendToken(entry.tok, entry.sal, &k, &v);
+    }
+
+    // Snapshot while token 50 is still inside recent_window (not yet promoted).
+    const prefix_hash: u64 = 0x1122_3344_5566_7788;
+    const snap = try cache.serializeSnapshot(alloc, prefix_hash, 6);
+    defer alloc.free(snap);
+    var restored = try KvO1Cache.init(alloc, cfg);
+    defer restored.deinit();
+    _ = try restored.deserializeSnapshot(snap, prefix_hash);
+
+    // Age token 50 out of recent_window into the empty pinned slot on both caches.
+    for ([_]u32{ 70, 80, 90 }, 0..) |tok, i| {
+        fillTestF16(&k, 1400 + i, 1.0);
+        fillTestF16(&v, 1500 + i, 1.0);
+        _ = cache.appendToken(tok, 0.2, &k, &v);
+        _ = restored.appendToken(tok, 0.2, &k, &v);
+    }
+    const uni1 = [_]u32{50};
+    const bi1 = [_]u32{ 40, 50 };
+    const tri1 = [_]u32{ 30, 40, 50 };
+    try std.testing.expect(cache.spill_guard.bloom.mayContainNgram(&uni1));
+    try std.testing.expect(cache.spill_guard.bloom.mayContainNgram(&bi1));
+    try std.testing.expect(cache.spill_guard.bloom.mayContainNgram(&tri1));
+    try std.testing.expect(restored.spill_guard.bloom.mayContainNgram(&uni1));
+    try std.testing.expect(restored.spill_guard.bloom.mayContainNgram(&bi1));
+    try std.testing.expect(restored.spill_guard.bloom.mayContainNgram(&tri1));
+    try std.testing.expectEqualSlices(u8, &cache.spill_guard.bloom.bits, &restored.spill_guard.bloom.bits);
+
+    // Exercise the replacement branch (salience_cap == 1): promote a higher-salience token 51
+    // from an early-style context (80, 90, 51) and verify its full unigram/bigram/trigram.
+    var early_rep = try KvO1Cache.init(alloc, cfg);
+    defer early_rep.deinit();
+    const rep_seq = [_]struct { tok: u32, sal: f32 }{
+        .{ .tok = 1, .sal = 0.1 }, // sink 0
+        .{ .tok = 2, .sal = 0.1 }, // sink 1
+        .{ .tok = 11, .sal = 5.0 }, // recent 0 (promoted first, empty-slot branch)
+        .{ .tok = 31, .sal = 0.2 }, // recent 1
+        .{ .tok = 41, .sal = 0.2 }, // recent 2
+        .{ .tok = 51, .sal = 9.0 }, // recent 3 (promoted second, replacement branch; ngram=[31,41,51])
+        .{ .tok = 71, .sal = 0.2 },
+        .{ .tok = 72, .sal = 0.2 },
+        .{ .tok = 73, .sal = 0.2 },
+        .{ .tok = 74, .sal = 0.2 },
+    };
+    for (rep_seq, 0..) |entry, t| {
+        fillTestF16(&k, 1600 + t, 1.0);
+        fillTestF16(&v, 1700 + t, 1.0);
+        _ = early_rep.appendToken(entry.tok, entry.sal, &k, &v);
+    }
+    const uni2 = [_]u32{51};
+    const bi2 = [_]u32{ 41, 51 };
+    const tri2 = [_]u32{ 31, 41, 51 };
+    try std.testing.expect(early_rep.spill_guard.bloom.mayContainNgram(&uni2));
+    try std.testing.expect(early_rep.spill_guard.bloom.mayContainNgram(&bi2));
+    try std.testing.expect(early_rep.spill_guard.bloom.mayContainNgram(&tri2));
 }
