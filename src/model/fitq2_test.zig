@@ -971,7 +971,8 @@ fn testFitq2CodePipelineCase(
         .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         ._pad = 0,
     };
-    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null);
+    const q_lds: u32 = if (q_args.rot_in > 128) 16384 else 0;
+    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, q_lds, std.mem.asBytes(&q_args), null);
 
     const elem_bytes: usize = if (out_f32) @sizeOf(f32) else @sizeOf(u16);
     const out_dev = try arena.alloc(@as(usize, m_tokens) * n_rows * elem_bytes, 256);
@@ -1161,7 +1162,8 @@ fn testFitq2GroupedGemvCase(
         .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         ._pad = 0,
     };
-    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null);
+    const q_lds: u32 = if (q_args.rot_in > 128) 16384 else 0;
+    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, q_lds, std.mem.asBytes(&q_args), null);
 
     var groups: [n_exp]abi.Hix2MoeUniqueGroup = undefined;
     for (0..n_exp) |e| {
@@ -1278,7 +1280,8 @@ fn testFitq2SortedMoeBm64Case(
         .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         ._pad = 0,
     };
-    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null);
+    const q_lds: u32 = if (q_args.rot_in > 128) 16384 else 0;
+    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, q_lds, std.mem.asBytes(&q_args), null);
 
     // Deterministic mixed expert assignment: 65 pairs for expert 0 (2 BM64 CTAs) and 5 pairs for expert 1 (1 CTA).
     var rids: [pairs]i32 = undefined;
@@ -1751,7 +1754,8 @@ fn runFitq2OffloadMoePass(
             .x_stride = H,
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         };
-        try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null);
+        const q_lds: u32 = if (q_args.rot_in > 128) 16384 else 0;
+        try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, q_lds, std.mem.asBytes(&q_args), null);
         try device.submitBarrier(q, &.{}, null);
 
         if (m_tokens <= 8) {

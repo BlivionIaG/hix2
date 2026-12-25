@@ -76,7 +76,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaKvStageCopyArgs) != 32) @compileError("Hix2Qwen4QsaKvStageCopyArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaKvResetRingArgs) != 40) @compileError("Hix2Qwen4QsaKvResetRingArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecurrenceBatchedArgs) != 144) @compileError("Hix2Qwen4GdnRecurrenceBatchedArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtArgs) != 200) @compileError("Hix2Qwen4GdnRecNormGateFwhtArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtArgs) != 216) @compileError("Hix2Qwen4GdnRecNormGateFwhtArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnConvSilu2dArgs) != 48) @compileError("Hix2Qwen4GdnConvSilu2dArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnConvStateCommitArgs) != 32) @compileError("Hix2Qwen4GdnConvStateCommitArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnChunkPrepArgs) != 112) @compileError("Hix2Qwen4GdnChunkPrepArgs size mismatch");
@@ -85,7 +85,7 @@ comptime {
     if (@sizeOf(abi.Hix2V5GemvA8GroupedArgs) != 64) @compileError("Hix2V5GemvA8GroupedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4PleConvAddBankedArgs) != 120) @compileError("Hix2Qwen4PleConvAddBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnConvSiluBankedArgs) != 104) @compileError("Hix2Qwen4GdnConvSiluBankedArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs) != 208) @compileError("Hix2Qwen4GdnRecNormGateFwhtBankedArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs) != 224) @compileError("Hix2Qwen4GdnRecNormGateFwhtBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs) != 144) @compileError("Hix2Qwen4GdnRecurrenceBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs) != 104) @compileError("Hix2Qwen4QsaIdxRingCommitBankedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MoeGroupSmallMArgs) != 40) @compileError("Hix2Qwen4MoeGroupSmallMArgs size mismatch");
@@ -2616,6 +2616,7 @@ pub const StepCandidate = struct {
 pub const SharedStage = enum {
     fwht_in,
     gate_up_mm,
+    gate_up_mm_main,
     gate_up_unrot,
     fwht_down,
     down_mm,
