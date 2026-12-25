@@ -3618,6 +3618,8 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
     const k_dec_csf = try device.getKernel(tm_mod, "hix2_ds41_trellismx_decode_i8_csf");
     const k_gemv = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
     const k_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
+    const k_moe_gemm_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_i8");
+    const k_moe_gemm_k4 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_k4");
     const k_quant = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
     const k_i8_blk_gemv = try device.getKernel(tm_mod, "hix2_ds41_i8_blk64_gemv");
     const k_group_small_m = try device.getKernel(qmoe_mod, "hix2_qwen4_moe_group_small_m");
@@ -4119,6 +4121,95 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
         try report(out, "dsv41_trellismx_rdna_moe_gemm_dual_w1_m64", util.common.compareF16VsF64(got_h[0 .. pairs_dual * R], ref64[0 .. pairs_dual * R]), 2e-3);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_dual * R]), .{ .va = out3_d.va, .offset = out3_d.offset, .size = pairs_dual * R * 2 });
         try report(out, "dsv41_trellismx_rdna_moe_gemm_dual_w3_m64", util.common.compareF16VsF64(got_h[0 .. pairs_dual * R], ref3[0 .. pairs_dual * R]), 2e-3);
+
+        // 4c. Split pure-sdot4 moe_gemm_i8 (BN=128) + pure-K4 moe_gemm_k4 (BN=64):
+        //     single-grid m=32,64 (slc=0,1) + dual-grid w1|w3 m=64 (sentinel proves disjoint coverage).
+        for ([_]u32{ 32, 64 }) |m_cur| {
+            const pairs_cur = m_cur * TK;
+            const max_ctas_cur: u32 = @min(pairs_cur, ne) + (pairs_cur + tile_bm - 1) / tile_bm;
+            for (0..pairs_cur) |pid| {
+                const mi = pid / TK;
+                const eid: usize = @intCast(rids_h[pid]);
+                const xsc_f: f64 = x_sc_h[mi];
+                const w_slice = w_refs[eid * R * K ..][0 .. R * K];
+                for (0..R) |rn| {
+                    var acc: f64 = 0.0;
+                    for (0..K) |kc| {
+                        acc += w_slice[rn * K + kc] * (@as(f64, @floatFromInt(x_i8_h[mi * K + kc])) * xsc_f);
+                    }
+                    ref64[pid * R + rn] = acc;
+                }
+            }
+            try launch(c, k_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
+                .router_ids_va = rids_d.va,
+                .sorted_ids_va = sorted_ids_d.va,
+                .cta_info_va = cta_info_d.va,
+                .num_ctas_va = num_ctas_d.va,
+                .m_tokens = m_cur,
+                .top_k = TK,
+                .expert_mod = ne,
+                .tile_bm = tile_bm,
+            });
+            for ([_]u32{ 0, 1 }) |use_slc| {
+                @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+                try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+                const mg_split = abi.Hix2Ds41TrellisMoeGemmArgs{
+                    .x_i8_va = x_i8_d.va,
+                    .x_sc_va = x_sc_d.va,
+                    .descs_va = descs_d.va,
+                    .lut_e2m1_va = lut2_va,
+                    .lut_e4m3_va = lut8_va,
+                    .sorted_ids_va = sorted_ids_d.va,
+                    .cta_info_va = cta_info_d.va,
+                    .num_ctas_va = num_ctas_d.va,
+                    .out_va = out_d.va,
+                    .x_src_div = TK,
+                    .out_stride = R,
+                    .expert_mod = ne,
+                    .use_slc = use_slc,
+                };
+                try launch(c, k_moe_gemm_i8, .{ (R + 127) / 128, max_ctas_cur, 1 }, .{ 256, 1, 1 }, mg_split);
+                try launch(c, k_moe_gemm_k4, .{ (R + 63) / 64, max_ctas_cur, 1 }, .{ 256, 1, 1 }, mg_split);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+                var lbl_buf: [80]u8 = undefined;
+                const lbl = try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_moe_gemm_split_m{d}_slc{d}_k2k3k4", .{ m_cur, use_slc });
+                try report(out, lbl, util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+            }
+        }
+        try launch(c, k_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{
+            .router_ids_va = rids_d.va,
+            .sorted_ids_va = sorted_ids_d.va,
+            .cta_info_va = cta_info_d.va,
+            .num_ctas_va = num_ctas_d.va,
+            .m_tokens = m_dual,
+            .top_k = TK,
+            .expert_mod = ne,
+            .tile_bm = tile_bm,
+        });
+        @memset(got_h[0 .. pairs_dual * R], 0x7E00);
+        try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_dual * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_dual * R]));
+        try arena.copyIn(device, .{ .va = out3_d.va, .offset = out3_d.offset, .size = pairs_dual * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_dual * R]));
+        const mg_split_dual = abi.Hix2Ds41TrellisMoeGemmArgs{
+            .x_i8_va = x_i8_d.va,
+            .x_sc_va = x_sc_d.va,
+            .descs_va = descs_d.va,
+            .lut_e2m1_va = descs3_d.va,
+            .lut_e4m3_va = out3_d.va,
+            .sorted_ids_va = sorted_ids_d.va,
+            .cta_info_va = cta_info_d.va,
+            .num_ctas_va = num_ctas_d.va,
+            .out_va = out_d.va,
+            .x_src_div = TK,
+            .out_stride = R,
+            .expert_mod = ne,
+            .use_slc = 1,
+        };
+        try launch(c, k_moe_gemm_i8, .{ 2 * ((R + 127) / 128), max_ctas, 1 }, .{ 256, 1, 1 }, mg_split_dual);
+        try launch(c, k_moe_gemm_k4, .{ 2 * ((R + 63) / 64), max_ctas, 1 }, .{ 256, 1, 1 }, mg_split_dual);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_dual * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_dual * R * 2 });
+        try report(out, "dsv41_trellismx_rdna_moe_gemm_split_dual_w1_m64", util.common.compareF16VsF64(got_h[0 .. pairs_dual * R], ref64[0 .. pairs_dual * R]), 2e-3);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_dual * R]), .{ .va = out3_d.va, .offset = out3_d.offset, .size = pairs_dual * R * 2 });
+        try report(out, "dsv41_trellismx_rdna_moe_gemm_split_dual_w3_m64", util.common.compareF16VsF64(got_h[0 .. pairs_dual * R], ref3[0 .. pairs_dual * R]), 2e-3);
     }
 
     // 5. Coupled boundaries + output_accum + AQL decode/verify graph capture & replay

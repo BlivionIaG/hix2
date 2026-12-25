@@ -859,6 +859,8 @@ pub const Ds41Kernels = struct {
     trellis_output_accum: ?hal.KernelDesc = null,
     trellis_gemv_grouped: ?hal.KernelDesc = null,
     trellis_moe_gemm: ?hal.KernelDesc = null,
+    trellis_moe_gemm_i8: ?hal.KernelDesc = null,
+    trellis_moe_gemm_k4: ?hal.KernelDesc = null,
     trellis_quant_i8_row: ?hal.KernelDesc = null,
     trellis_i8_blk64_gemv: ?hal.KernelDesc = null,
     trellis_decode_i8_csf: ?hal.KernelDesc = null,
@@ -1041,6 +1043,8 @@ pub const Ds41Kernels = struct {
                 out.trellis_output_accum = try device.getKernel(tm_mod, "hix2_ds41_trellismx_output_accum");
                 out.trellis_gemv_grouped = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
                 out.trellis_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
+                out.trellis_moe_gemm_i8 = device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_i8") catch null;
+                out.trellis_moe_gemm_k4 = device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_k4") catch null;
                 out.trellis_quant_i8_row = try device.getKernel(tm_mod, "hix2_ds41_quant_i8_row");
                 out.trellis_i8_blk64_gemv = try device.getKernel(tm_mod, "hix2_ds41_i8_blk64_gemv");
                 if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco")) |dm| {
@@ -4042,8 +4046,15 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc1,
                     };
-                    // Fused dual-grid w1|w3: N-tile in grid.x keeps both w1 and w3 for an expert hot in L2/MALL.
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ 2 * ((inter_loc + 63) / 64), max_ctas, 1 }, .{ 256, 1, 1 }, mg13);
+                    // Split pure-sdot4 K2/K3 (BN=128 double-buffered) from K4 (skip K4 launch when !tb.has_k4).
+                    if (rk.k.trellis_moe_gemm_i8 != null and (!tb.has_k4 or rk.k.trellis_moe_gemm_k4 != null)) {
+                        try self.sub(rk, rk.k.trellis_moe_gemm_i8.?, .{ 2 * ((inter_loc + 127) / 128), max_ctas, 1 }, .{ 256, 1, 1 }, mg13);
+                        if (tb.has_k4) {
+                            try self.sub(rk, rk.k.trellis_moe_gemm_k4.?, .{ 2 * ((inter_loc + 63) / 64), max_ctas, 1 }, .{ 256, 1, 1 }, mg13);
+                        }
+                    } else {
+                        try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ 2 * ((inter_loc + 63) / 64), max_ctas, 1 }, .{ 256, 1, 1 }, mg13);
+                    }
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -4075,7 +4086,14 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .use_slc = slc2,
                     };
-                    try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (h + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg2);
+                    if (rk.k.trellis_moe_gemm_i8 != null and (!tb.has_k4 or rk.k.trellis_moe_gemm_k4 != null)) {
+                        try self.sub(rk, rk.k.trellis_moe_gemm_i8.?, .{ (h + 127) / 128, max_ctas, 1 }, .{ 256, 1, 1 }, mg2);
+                        if (tb.has_k4) {
+                            try self.sub(rk, rk.k.trellis_moe_gemm_k4.?, .{ (h + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg2);
+                        }
+                    } else {
+                        try self.sub(rk, rk.k.trellis_moe_gemm.?, .{ (h + 63) / 64, max_ctas, 1 }, .{ 256, 1, 1 }, mg2);
+                    }
                 }
             },
             .hi2v6 => |eb| {
