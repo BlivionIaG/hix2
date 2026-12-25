@@ -213,6 +213,40 @@ pub const KvO1Config = struct {
         return self.sink_tokens + self.recent_window + self.salience_cap;
     }
 
+    /// Deterministic bit-level fingerprint binding snapshots to all geometry and
+    /// behavior-affecting config fields (fails closed on any parameter drift).
+    pub fn fingerprint(self: KvO1Config) u64 {
+        comptime {
+            if (@typeInfo(KvO1Config).@"struct".field_names.len != 22) {
+                @compileError("KvO1Config field count changed; update KvO1Config.fingerprint()");
+            }
+        }
+        var h: u64 = 0xCBF2_9CE4_8422_2325;
+        h = fnv1a64U64(h, @intCast(self.num_layers));
+        h = fnv1a64U64(h, @intCast(self.num_kv_heads));
+        h = fnv1a64U64(h, @intCast(self.head_dim_k));
+        h = fnv1a64U64(h, @intCast(self.head_dim_v));
+        h = fnv1a64U64(h, @intCast(self.sink_tokens));
+        h = fnv1a64U64(h, @intCast(self.recent_window));
+        h = fnv1a64U64(h, @intCast(self.salience_cap));
+        h = fnv1a64F32(h, self.salience_pin_threshold);
+        h = fnv1a64F32(h, self.gamma);
+        h = fnv1a64F32(h, self.eta);
+        h = fnv1a64F32(h, self.trust_max_norm);
+        h = fnv1a64F32(h, self.eps);
+        h = fnv1a64F32(h, self.w_surprisal);
+        h = fnv1a64F32(h, self.w_fork);
+        h = fnv1a64F32(h, self.w_ext);
+        h = fnv1a64F32(h, self.ema_alpha);
+        h = fnv1a64F32(h, self.gate_logit);
+        h = fnv1a64F32(h, self.spill_err_ratio_threshold);
+        h = fnv1a64F32(h, self.spill_eviction_pressure_threshold);
+        h = fnv1a64F32(h, self.spill_bloom_saturation_threshold);
+        h = fnv1a64U64(h, @intCast(self.spill_min_consecutive_high_err));
+        h = fnv1a64U64(h, self.spill_err_ema_warmup);
+        return h;
+    }
+
     pub fn kvHeadRecordBytesK(self: KvO1Config) usize {
         return kv_pager.headRecordBytes(.int8_per32, self.head_dim_k);
     }
@@ -669,6 +703,7 @@ const SnapshotHeader = extern struct {
     prev_count: u8,
     pad0: [3]u8,
     prev_tokens: [2]u32,
+    config_fingerprint: u64,
     payload_bytes: u64,
     checksum: u64,
 };
@@ -680,6 +715,18 @@ fn fnv1a64Update(h_in: u64, bytes: []const u8) u64 {
         h *%= 0x0000_0100_0000_01B3;
     }
     return h;
+}
+
+fn fnv1a64U64(h_in: u64, v: u64) u64 {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, v, .little);
+    return fnv1a64Update(h_in, &buf);
+}
+
+fn fnv1a64F32(h_in: u64, v: f32) u64 {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, @bitCast(v), .little);
+    return fnv1a64Update(h_in, &buf);
 }
 
 fn snapshotChecksum(bytes: []const u8) u64 {
@@ -1117,6 +1164,7 @@ pub const KvO1Cache = struct {
             .prev_count = self.prev_count,
             .pad0 = @splat(0),
             .prev_tokens = self.prev_tokens,
+            .config_fingerprint = self.cfg.fingerprint(),
             .payload_bytes = payload_len,
             .checksum = 0,
         };
@@ -1141,7 +1189,8 @@ pub const KvO1Cache = struct {
             hdr.head_dim_v != self.cfg.head_dim_v or
             hdr.sink_tokens != self.cfg.sink_tokens or
             hdr.recent_window != self.cfg.recent_window or
-            hdr.salience_cap != self.cfg.salience_cap)
+            hdr.salience_cap != self.cfg.salience_cap or
+            hdr.config_fingerprint != self.cfg.fingerprint())
         {
             return error.SnapshotConfigMismatch;
         }
@@ -1559,4 +1608,52 @@ test "KirKvO1 early recent-window pin preserves full n-gram on promotion and rep
     try std.testing.expect(early_rep.spill_guard.bloom.mayContainNgram(&uni2));
     try std.testing.expect(early_rep.spill_guard.bloom.mayContainNgram(&bi2));
     try std.testing.expect(early_rep.spill_guard.bloom.mayContainNgram(&tri2));
+}
+
+test "KirKvO1 snapshot rejects mismatches in behavior-affecting config fields" {
+    const alloc = std.testing.allocator;
+    const base_cfg = KvO1Config{
+        .num_layers = 1,
+        .num_kv_heads = 1,
+        .head_dim_k = 32,
+        .head_dim_v = 32,
+        .sink_tokens = 2,
+        .recent_window = 4,
+        .salience_cap = 2,
+    };
+    var src = try KvO1Cache.init(alloc, base_cfg);
+    defer src.deinit();
+    var k: [32]u16 = undefined;
+    var v: [32]u16 = undefined;
+    fillTestF16(&k, 2100, 1.0);
+    fillTestF16(&v, 2200, 1.0);
+    _ = src.appendToken(42, 3.0, &k, &v);
+
+    const prefix_hash: u64 = 0xABCD_1234_5678_EF01;
+    const snap = try src.serializeSnapshot(alloc, prefix_hash, 1);
+    defer alloc.free(snap);
+
+    var drifted = [_]KvO1Config{ base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg, base_cfg };
+    drifted[0].gamma = 0.99;
+    drifted[1].eta = 0.25;
+    drifted[2].trust_max_norm = 4.0;
+    drifted[3].salience_pin_threshold = 2.5;
+    drifted[4].spill_err_ratio_threshold = 0.70;
+    drifted[5].spill_eviction_pressure_threshold = 0.60;
+    drifted[6].spill_bloom_saturation_threshold = 0.80;
+    drifted[7].spill_min_consecutive_high_err = 4;
+    drifted[8].spill_err_ema_warmup = 32;
+    drifted[9].eps = 1e-5;
+    drifted[10].w_surprisal = 2.0;
+    drifted[11].w_fork = 0.25;
+    drifted[12].w_ext = 1.5;
+    drifted[13].ema_alpha = 0.1;
+    drifted[14].gate_logit = 1.0;
+
+    for (drifted) |alt_cfg| {
+        var dst = try KvO1Cache.init(alloc, alt_cfg);
+        defer dst.deinit();
+        try std.testing.expectError(error.SnapshotConfigMismatch, dst.deserializeSnapshot(snap, prefix_hash));
+        try std.testing.expectEqual(@as(u64, 0), dst.total_tokens_seen);
+    }
 }
