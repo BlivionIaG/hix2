@@ -6495,10 +6495,9 @@ fn submitLayerMoePreRouter(
     const top_k: u32 = effectiveMoeTopk(self);
     const router_norm_flags: u32 = types.packQwen4RouterNormFlags(mc.norm_topk_prob, mc.moeRouterAlphaTrainedTopk());
     const n_exp: u32 = mc.n_routed_experts;
-    const num_layers = self.w.layers.len;
 
     var state = MoePreRouterState{};
-    const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
+    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot);
     var mlp_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var mlp_down_i8_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -6727,6 +6726,15 @@ fn submitLayerMoePreRouter(
     return state;
 }
 
+fn shouldUseMoeLookahead(self: anytype, l: usize, m_tot: u32) bool {
+    if (!self.cfg.moe_lookahead or m_tot != 1 or l + 1 >= self.w.layers.len) return false;
+    if (self.w.expert_pager) |*ep| {
+        const n_exp: usize = @intCast(self.w.mc.n_routed_experts);
+        if (ep.layerVramSlots(l + 1) * 4 < n_exp * 3) return false;
+    }
+    return true;
+}
+
 const PagedExpertsResult = enum {
     all_resident,
     need_sub_batches,
@@ -6765,8 +6773,7 @@ fn preparePagedLayerExperts(
     const H: u32 = mc.hidden_size;
     const top_k: u32 = effectiveMoeTopk(self);
     const pairs: u32 = m_tot * top_k;
-    const num_layers = self.w.layers.len;
-    const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < num_layers);
+    const want_lookahead = shouldUseMoeLookahead(self, l, m_tot);
     const ep0 = &(self.w.expert_pager.?);
     for (0..w) |r| {
         const rk = self.rankAt(r);
