@@ -1358,8 +1358,8 @@ pub const IoUringHttpServer = struct {
                 } else {
                     const resp = try std.fmt.allocPrint(
                         self.allocator,
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n",
-                        .{if (parsed.keep_alive) "keep-alive" else "close"},
+                        "HTTP/1.1 204 No Content\r\n{s}Content-Length: 0\r\nConnection: {s}\r\n\r\n",
+                        .{ CORS_HEADERS, if (parsed.keep_alive) "keep-alive" else "close" },
                     );
                     defer self.allocator.free(resp);
                     try c.tx_pending.appendSlice(self.allocator, resp);
@@ -3775,8 +3775,16 @@ test "IoUringHttpServer serves GET/POST /v1/decisions and /decisions/v1/systemon
                 defer c.stop_flag.store(true, .release);
                 const p1 = tcpExchange(std.heap.page_allocator, c.port, "GET /v1/decisions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "204 No Content") catch return;
                 defer std.heap.page_allocator.free(p1);
+                if (std.mem.indexOf(u8, p1, "Access-Control-Allow-Origin: *") == null) return;
                 const p2 = tcpExchange(std.heap.page_allocator, c.port, "GET /decisions/v1/systemone HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "204 No Content") catch return;
                 defer std.heap.page_allocator.free(p2);
+                if (std.mem.indexOf(u8, p2, "Access-Control-Allow-Origin: *") == null) return;
+                const p3 = tcpExchange(std.heap.page_allocator, c.port, "GET /v1/systemone HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "204 No Content") catch return;
+                defer std.heap.page_allocator.free(p3);
+                if (std.mem.indexOf(u8, p3, "Access-Control-Allow-Origin: *") == null) return;
+                const p4 = tcpExchange(std.heap.page_allocator, c.port, "GET /alpha/decisions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "204 No Content") catch return;
+                defer std.heap.page_allocator.free(p4);
+                if (std.mem.indexOf(u8, p4, "Access-Control-Allow-Origin: *") == null) return;
                 const d1 = tcpExchange(std.heap.page_allocator, c.port, "POST /v1/decisions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", "\"output_tokens\":0") catch return;
                 defer std.heap.page_allocator.free(d1);
                 const d2 = tcpExchange(std.heap.page_allocator, c.port, "POST /decisions/v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", "\"noul\":0.9") catch return;
