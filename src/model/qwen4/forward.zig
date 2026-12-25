@@ -6550,19 +6550,46 @@ fn submitLayerMoePreRouter(
         const lw = &rk.w.layers[l];
 
         if (self.w.expert_pager != null) {
-            const ra = abi.Hix2Qwen4RouterTopk8Args{
-                .x_va = rk.scratch.blk_in.va,
-                .gate_w_va = lw.moe.gate.va,
-                .out_ids_va = rk.scratch.rids.va,
-                .out_weights_va = rk.scratch.rwts.va,
-                .m_tokens = m_tot,
-                .hidden_size = H,
-                .num_experts = n_exp,
-                .top_k = top_k,
-                .norm_topk_prob = router_norm_flags,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
+            if (m_tot > 32 and n_exp <= 512 and (H & 7) == 0 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size) {
+                const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
+                    .x_va = rk.scratch.blk_in.va,
+                    .w_va = lw.moe.gate.va,
+                    .out_va = rk.scratch.r_out.va,
+                    .g_begin = 0,
+                    .g_end = 0,
+                    .n_rows = n_exp,
+                    .ldx = H,
+                    .ldo = n_exp,
+                    .out_f32 = 1,
+                }};
+                _ = try submitDenseExSplitK(self, rk, m_tot, H, &rtr_seg, null, q_pipe);
+                const rs = abi.Hix2Qwen4RouterSelectArgs{
+                    .logits_va = rk.scratch.r_out.va,
+                    .out_ids_va = rk.scratch.rids.va,
+                    .out_weights_va = rk.scratch.rwts.va,
+                    .m_tokens = m_tot,
+                    .num_experts = n_exp,
+                    .top_k = top_k,
+                    .norm_topk_prob = router_norm_flags,
+                    .pad = 0,
+                    .pad2 = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+            } else {
+                const ra = abi.Hix2Qwen4RouterTopk8Args{
+                    .x_va = rk.scratch.blk_in.va,
+                    .gate_w_va = lw.moe.gate.va,
+                    .out_ids_va = rk.scratch.rids.va,
+                    .out_weights_va = rk.scratch.rwts.va,
+                    .m_tokens = m_tot,
+                    .hidden_size = H,
+                    .num_experts = n_exp,
+                    .top_k = top_k,
+                    .norm_topk_prob = router_norm_flags,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
+            }
             try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
             if (want_lookahead) {
                 const pra = abi.Hix2Qwen4RouterTopk8Args{
