@@ -388,15 +388,19 @@ __device__ __forceinline__ void ring3_extract_lane_shfl(
     ring3_extract_lane_shfl_impl<false>(tile_u32, lane, bits, wins, nullptr, 0u);
 }
 
-// Hoisted per-row CSF metadata so inner K-loops avoid redundant base/meta/exc_off loads.
+// Compact per-row CSF metadata (3 VGPRs instead of 9 across inner K-loops):
+// info bits 0..7: base, 8..9: base_shift, 10: has_exc, 11: is_flat.
 struct CsfRowMeta {
-    uint32_t base;
-    uint32_t base_shift;
-    uint32_t has_exc;
-    uint32_t exc_e0;
-    uint32_t exc_e1;
-    G_CPTR(uint32_t) bp_row;
-    G_CPTR(uint8_t) flat_row;
+    uint32_t info;
+    union {
+        G_CPTR(uint32_t) bp_row;
+        G_CPTR(uint8_t) flat_row;
+    } ptr;
+
+    __device__ __forceinline__ uint32_t base() const { return info & 0xFFu; }
+    __device__ __forceinline__ uint32_t base_shift() const { return (info >> 8) & 3u; }
+    __device__ __forceinline__ bool has_exc() const { return (info & (1u << 10)) != 0u; }
+    __device__ __forceinline__ bool is_flat() const { return (info & (1u << 11)) != 0u; }
 };
 
 __device__ __forceinline__ CsfRowMeta csf_load_row_meta(
@@ -404,66 +408,79 @@ __device__ __forceinline__ CsfRowMeta csf_load_row_meta(
     uint32_t row) {
     CsfRowMeta m{};
     G_CPTR(uint8_t) bases = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_base_va);
-    m.base = static_cast<uint32_t>(bases[row]);
+    const uint32_t base = static_cast<uint32_t>(bases[row]);
     if ((desc.flags & HIX2_TRELLIS_FLAG_CSF) == 0u) {
-        m.flat_row = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va) +
-                     static_cast<uint64_t>(row) * (desc.k_cols >> 5);
+        m.info = base | (1u << 11);
+        m.ptr.flat_row = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va) +
+                         static_cast<uint64_t>(row) * (desc.k_cols >> 5);
         return m;
     }
     G_CPTR(uint8_t) metas = reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_meta_va);
     const uint32_t meta = (metas != nullptr) ? static_cast<uint32_t>(metas[row]) : 0u;
-    m.base_shift = meta & 3u;
-    m.has_exc = ((meta & 0x80u) != 0u && desc.exc_row_off_va != 0ull) ? 1u : 0u;
-    if (m.has_exc != 0u) {
-        G_CPTR(uint32_t) exc_off = reinterpret_cast<G_CPTR(uint32_t)>(desc.exc_row_off_va);
-        m.exc_e0 = exc_off[row];
-        m.exc_e1 = exc_off[row + 1u];
-    }
-    m.bp_row = reinterpret_cast<G_CPTR(uint32_t)>(desc.scale_bp_va) +
-               static_cast<uint64_t>(row) * desc.bp_words;
+    const uint32_t has_exc_bit = ((meta & 0x80u) != 0u && desc.exc_row_off_va != 0ull) ? (1u << 10) : 0u;
+    m.info = base | ((meta & 3u) << 8) | has_exc_bit;
+    m.ptr.bp_row = reinterpret_cast<G_CPTR(uint32_t)>(desc.scale_bp_va) +
+                   static_cast<uint64_t>(row) * desc.bp_words;
     return m;
 }
 
-__device__ __forceinline__ uint32_t csf_block_shift_meta_bp(
+__device__ __forceinline__ uint32_t csf_load_bp_word(const CsfRowMeta& m, uint32_t wi) {
+    return m.is_flat() ? 0u : m.ptr.bp_row[wi];
+}
+
+__device__ __forceinline__ uint32_t csf_block_shift_meta_cached(
     const Hix2Ds41TrellisDesc& desc,
     const CsfRowMeta& m,
+    uint32_t row,
     uint32_t col32,
-    uint32_t& bp_idx,
-    uint32_t& bp_word) {
-    if (m.flat_row != nullptr) {
-        const uint32_t exp_v = static_cast<uint32_t>(m.flat_row[col32]);
-        return (exp_v >= m.base) ? (exp_v - m.base) : 0u;
+    uint32_t bp_word) {
+    if (m.is_flat()) {
+        const uint32_t exp_v = static_cast<uint32_t>(m.ptr.flat_row[col32]);
+        return (exp_v >= m.base()) ? (exp_v - m.base()) : 0u;
     }
-    if (m.has_exc != 0u) {
+    if (m.has_exc()) {
+        G_CPTR(uint32_t) exc_off = reinterpret_cast<G_CPTR(uint32_t)>(desc.exc_row_off_va);
         G_CPTR(uint16_t) exc_col = reinterpret_cast<G_CPTR(uint16_t)>(desc.exc_col_va);
-        uint32_t lo = m.exc_e0;
-        uint32_t hi = m.exc_e1;
+        uint32_t lo = exc_off[row];
+        uint32_t hi = exc_off[row + 1u];
         while (lo < hi) {
             const uint32_t mid = (lo + hi) >> 1;
             const uint32_t c = static_cast<uint32_t>(exc_col[mid]);
             if (c == col32) {
                 const uint32_t exp_v = static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint8_t)>(desc.exc_exp_va)[mid]);
-                return (exp_v >= m.base) ? (exp_v - m.base) : 0u;
+                return (exp_v >= m.base()) ? (exp_v - m.base()) : 0u;
             }
             if (c < col32) lo = mid + 1u;
             else hi = mid;
         }
     }
-    const uint32_t wi = col32 >> 5;
-    if (wi != bp_idx) {
-        bp_idx = wi;
-        bp_word = m.bp_row[wi];
+    return m.base_shift() + ((bp_word >> (col32 & 31u)) & 1u);
+}
+
+__device__ __forceinline__ uint32_t csf_block_shift_meta_bp(
+    const Hix2Ds41TrellisDesc& desc,
+    const CsfRowMeta& m,
+    uint32_t row,
+    uint32_t col32,
+    uint32_t& bp_idx,
+    uint32_t& bp_word) {
+    if (!m.is_flat()) {
+        const uint32_t wi = col32 >> 5;
+        if (wi != bp_idx) {
+            bp_idx = wi;
+            bp_word = m.ptr.bp_row[wi];
+        }
     }
-    return m.base_shift + ((bp_word >> (col32 & 31u)) & 1u);
+    return csf_block_shift_meta_cached(desc, m, row, col32, bp_word);
 }
 
 __device__ __forceinline__ uint32_t csf_block_shift_meta(
     const Hix2Ds41TrellisDesc& desc,
     const CsfRowMeta& m,
+    uint32_t row,
     uint32_t col32) {
-    uint32_t bp_idx = ~0u;
-    uint32_t bp_word = 0u;
-    return csf_block_shift_meta_bp(desc, m, col32, bp_idx, bp_word);
+    const uint32_t bp_word = m.is_flat() ? 0u : m.ptr.bp_row[col32 >> 5];
+    return csf_block_shift_meta_cached(desc, m, row, col32, bp_word);
 }
 
 // Look up CSF shift (exp[r, col32] - eff_base[r]) for k2/k3; falls back to rare CSR exception table only if meta bit 7 is set.
