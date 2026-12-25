@@ -472,7 +472,7 @@ fn runCpuLongContextChecks(alloc: std.mem.Allocator) !struct { flat_bytes: usize
 
 pub const CliOptions = struct {
     mod_path: ?[]const u8 = null,
-    gpu_idx: u32 = 0,
+    gpu_idx: ?u32 = null,
     cpu_only: bool = false,
 };
 
@@ -495,6 +495,7 @@ pub fn parseCliArgs(args: []const []const u8) !CliOptions {
             return error.UnknownArg;
         }
     }
+    if (!opts.cpu_only and opts.gpu_idx == null) return error.MissingRequiredGpuFlag;
     return opts;
 }
 
@@ -571,7 +572,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const opts = parseCliArgs(arg_list.items) catch |err| {
         try err_out.print(
-            "kv-o1-smoke: invalid arguments ({s})\nusage: kv-o1-smoke [--module <path>] [--gpu <idx>] [--cpu-only]\n",
+            "kv-o1-smoke: invalid arguments ({s})\nusage: kv-o1-smoke --gpu <idx> [--module <path>] | --cpu-only\n",
             .{@errorName(err)},
         );
         return 2;
@@ -584,6 +585,11 @@ pub fn main(init: std.process.Init) !u8 {
         try out.writeAll("kv-o1-smoke GPU: SKIPPED\n");
         return 0;
     }
+
+    const gpu_idx = opts.gpu_idx orelse {
+        try err_out.writeAll("kv-o1-smoke: missing required --gpu <idx> (pass --cpu-only to skip GPU)\n");
+        return 2;
+    };
 
     var device: hal.DeviceHAL = undefined;
     var backend_name: []const u8 = "unknown";
@@ -601,10 +607,10 @@ pub fn main(init: std.process.Init) !u8 {
     }
     defer device.deinit();
 
-    const gpus = [_]u32{opts.gpu_idx};
+    const gpus = [_]u32{gpu_idx};
     const topo = device.initDevices(&gpus) catch |err| {
         if (err == error.InvalidGpu) {
-            try err_out.print("kv-o1-smoke: invalid --gpu {d} (out of range or unavailable on {s})\n", .{ opts.gpu_idx, backend_name });
+            try err_out.print("kv-o1-smoke: invalid --gpu {d} (out of range or unavailable on {s})\n", .{ gpu_idx, backend_name });
             return 2;
         }
         return err;
@@ -634,7 +640,7 @@ pub fn main(init: std.process.Init) !u8 {
         .{
             backend_name,
             dev_label,
-            opts.gpu_idx,
+            gpu_idx,
             sal_err_1,
             sal_err_b,
             fw_128.delta_err,
@@ -649,15 +655,18 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 test "kv-o1-smoke CLI --gpu parsing and validation" {
-    const ok_default = try parseCliArgs(&.{});
-    try std.testing.expectEqual(@as(u32, 0), ok_default.gpu_idx);
-    try std.testing.expectEqual(@as(?[]const u8, null), ok_default.mod_path);
-    try std.testing.expect(!ok_default.cpu_only);
+    try std.testing.expectError(error.MissingRequiredGpuFlag, parseCliArgs(&.{}));
+    try std.testing.expectError(error.MissingRequiredGpuFlag, parseCliArgs(&.{ "--module", "foo.hsaco" }));
 
-    const ok_explicit = try parseCliArgs(&.{ "--gpu", "3", "--module", "foo.hsaco", "--cpu-only" });
-    try std.testing.expectEqual(@as(u32, 3), ok_explicit.gpu_idx);
+    const ok_cpu_only = try parseCliArgs(&.{"--cpu-only"});
+    try std.testing.expectEqual(@as(?u32, null), ok_cpu_only.gpu_idx);
+    try std.testing.expectEqual(@as(?[]const u8, null), ok_cpu_only.mod_path);
+    try std.testing.expect(ok_cpu_only.cpu_only);
+
+    const ok_explicit = try parseCliArgs(&.{ "--gpu", "3", "--module", "foo.hsaco" });
+    try std.testing.expectEqual(@as(?u32, 3), ok_explicit.gpu_idx);
     try std.testing.expectEqualStrings("foo.hsaco", ok_explicit.mod_path.?);
-    try std.testing.expect(ok_explicit.cpu_only);
+    try std.testing.expect(!ok_explicit.cpu_only);
 
     try std.testing.expectError(error.MissingGpuIndex, parseCliArgs(&.{"--gpu"}));
     try std.testing.expectError(error.MissingGpuIndex, parseCliArgs(&.{ "--gpu", "" }));
