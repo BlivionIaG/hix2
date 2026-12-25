@@ -166,6 +166,7 @@ pub const Qwen4EngineConfig = struct {
     moe_offload_disk_path: ?[]const u8 = null,
     moe_ssd_cache_dir: ?[]const u8 = null,
     moe_ssd_offload: ?bool = null,
+    moe_non_inclusive: ?bool = null,
     moe_lookahead: bool = true,
     moe_cpu_cold: bool = true,
     moe_cpu_promote_hits: u8 = 2,
