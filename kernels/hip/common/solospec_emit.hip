@@ -709,11 +709,18 @@ void hix2_solospec_router_shared_topk_f32(Hix2SoloSpecSharedRouterArgs args) {
     __shared__ float s_row_inv[HIX2_SOLOSPEC_MAX_BLOCK];
     __shared__ float s_val[8];
     __shared__ uint32_t s_idx[8];
-    __shared__ uint32_t s_picked[16];
+    __shared__ uint32_t s_picked[64];
     __shared__ float s_red[8];
 
+    const bool do_norm = (args.norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u;
+    const uint32_t alpha_k_raw =
+        (args.norm_topk_prob & HIX2_QWEN4_ROUTER_ALPHA_K_MASK) >> HIX2_QWEN4_ROUTER_ALPHA_K_SHIFT;
+    const uint32_t alpha_k = (alpha_k_raw > ne) ? ne : alpha_k_raw;
+    const uint32_t sel_k = (alpha_k > args.top_k) ? alpha_k : args.top_k;
+    if (sel_k > 64u) return;
+
     for (uint32_t e = tid; e < ne; e += 256u) s_pooled[e] = 0.0f;
-    if (tid < 16u) s_picked[tid] = 0xFFFFFFFFu;
+    if (tid < 64u) s_picked[tid] = 0xFFFFFFFFu;
     __syncthreads();
 
     for (uint32_t t = 0u; t < args.m_tokens; ++t) {
@@ -760,7 +767,7 @@ void hix2_solospec_router_shared_topk_f32(Hix2SoloSpecSharedRouterArgs args) {
         __syncthreads();
     }
 
-    for (uint32_t k = 0u; k < args.top_k; ++k) {
+    for (uint32_t k = 0u; k < sel_k; ++k) {
         float bv = -1.0e30f;
         uint32_t bi = 0xFFFFFFFFu;
         for (uint32_t e = tid; e < ne; e += 256u) {
@@ -782,23 +789,34 @@ void hix2_solospec_router_shared_topk_f32(Hix2SoloSpecSharedRouterArgs args) {
     }
 
     if (tid == 0u) {
-        const bool do_norm = (args.norm_topk_prob & 1u) != 0u;
         for (uint32_t t = 0u; t < args.m_tokens; ++t) {
             G_CPTR(float) row = logits + static_cast<uint64_t>(t) * ne;
             const float rmax = s_row_max[t];
             const float rinv = s_row_inv[t];
-            float wsum = 0.0f;
-            for (uint32_t k = 0u; k < args.top_k; ++k) {
+            float sum_r = 0.0f;
+            float sum_k = 0.0f;
+            for (uint32_t k = 0u; k < sel_k; ++k) {
                 const uint32_t eid = s_picked[k];
-                out_ids[static_cast<uint64_t>(t) * args.top_k + k] = eid;
                 const float wt = (eid < ne) ? (expf(row[eid] - rmax) * rinv) : 0.0f;
-                out_wts[static_cast<uint64_t>(t) * args.top_k + k] = wt;
-                wsum += wt;
+                if (k < args.top_k) {
+                    out_ids[static_cast<uint64_t>(t) * args.top_k + k] = eid;
+                    out_wts[static_cast<uint64_t>(t) * args.top_k + k] = wt;
+                    sum_r += wt;
+                }
+                if (k < alpha_k) {
+                    sum_k += wt;
+                }
             }
             if (do_norm) {
-                const float inv_w = 1.0f / fmaxf(wsum, 1.0e-9f);
+                const float denom = (alpha_k > 0u) ? sum_k : sum_r;
+                const float inv_w = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
                 for (uint32_t k = 0u; k < args.top_k; ++k) {
                     out_wts[static_cast<uint64_t>(t) * args.top_k + k] *= inv_w;
+                }
+            } else if (alpha_k > 0u) {
+                const float alpha = (sum_k > 0.0f) ? (sum_r / sum_k) : 1.0f;
+                for (uint32_t k = 0u; k < args.top_k; ++k) {
+                    out_wts[static_cast<uint64_t>(t) * args.top_k + k] *= alpha;
                 }
             }
         }

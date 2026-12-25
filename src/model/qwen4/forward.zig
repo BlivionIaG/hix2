@@ -6493,7 +6493,11 @@ fn effectiveMoeTopk(self: anytype) u32 {
     const full = self.w.mc.activeMoeTopk();
     if (comptime @hasField(@TypeOf(self.*), "solospec_draft_active") and @hasField(@TypeOf(self.cfg), "solospec_lossy_topk")) {
         if (self.solospec_draft_active) {
-            return solospec_adapter.effectiveDraftMoeTopk(full, self.cfg.solospec_lossy_topk);
+            const adapter_topk: ?u32 = if (comptime @hasField(@TypeOf(self.*), "solospec"))
+                (if (self.solospec) |*ss| ss.cfg.moe_top_k else null)
+            else
+                null;
+            return solospec_adapter.effectiveDraftMoeTopkWithAdapter(full, self.cfg.solospec_lossy_topk, adapter_topk);
         }
     }
     return full;
@@ -6573,6 +6577,7 @@ fn submitLayerMoePreRouter(
             n_exp <= abi.HIX2_SOLOSPEC_MAX_ROUTER_EXPERTS and
             m_tot <= abi.HIX2_SOLOSPEC_MAX_BLOCK and
             top_k <= 16 and
+            (mc.moeRouterAlphaTrainedTopk() orelse 0) <= 64 and
             @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size;
 
         if (self.w.expert_pager != null) {

@@ -16,6 +16,7 @@ pub const DEFAULT_CARRY_TOPK: u32 = 8;
 pub const CARRY_PARTS: usize = 64;
 pub const CARRY_TOPK: usize = 8;
 pub const MAX_SHARED_ROUTER_EXPERTS: usize = 512;
+pub const MAX_SOLOSPEC_MOE_TOPK: u32 = 16;
 
 pub const DEFAULT_MOE_SHARED_ROW_VOTES = [32]f32{
     10.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.5,
@@ -185,6 +186,16 @@ pub fn fillPleDraftPad(
 /// Resolve effective draft MoE active top-k (0 or >= full_topk keeps exact full routing).
 pub fn effectiveDraftMoeTopk(full_topk: u32, lossy_topk: u32) u32 {
     if (lossy_topk > 0 and lossy_topk < full_topk) return lossy_topk;
+    return full_topk;
+}
+
+/// Resolve effective draft MoE active top-k, honoring an explicit CLI lossy override first,
+/// then an adapter-configured `moe_top_k`, and otherwise the exact base-model `full_topk`.
+pub fn effectiveDraftMoeTopkWithAdapter(full_topk: u32, lossy_topk: u32, adapter_moe_topk: ?u32) u32 {
+    if (lossy_topk > 0 and lossy_topk < full_topk) return lossy_topk;
+    if (adapter_moe_topk) |ak| {
+        if (ak > 0 and ak < full_topk) return ak;
+    }
     return full_topk;
 }
 
@@ -609,10 +620,10 @@ pub fn parseAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !
     return cfg;
 }
 
-fn copyFixedPath(dst: *[128]u8, out_len: *usize, src: []const u8) void {
-    const n = @min(src.len, dst.len);
-    @memcpy(dst[0..n], src[0..n]);
-    out_len.* = n;
+fn copyFixedPath(dst: *[128]u8, out_len: *usize, src: []const u8) !void {
+    if (src.len > dst.len) return error.LiteTreePathTooLong;
+    @memcpy(dst[0..src.len], src);
+    out_len.* = src.len;
 }
 
 pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig, bytes: []const u8) !void {
@@ -647,7 +658,9 @@ pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig
         }
     }
     if (obj.get("moe_top_k")) |mtk| {
-        if (jsonU32(mtk)) |k| cfg.moe_top_k = k;
+        const k = jsonU32(mtk) orelse return error.InvalidSoloSpecMoeTopK;
+        if (k == 0 or k > MAX_SOLOSPEC_MOE_TOPK) return error.InvalidSoloSpecMoeTopK;
+        cfg.moe_top_k = k;
     }
     if (obj.get("moe_shared_row_weights")) |rwv| {
         if (rwv == .array) {
@@ -689,12 +702,12 @@ pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig
     }
     if (obj.get("litetree_depth15_path")) |p15| {
         if (p15 == .string and p15.string.len > 0) {
-            copyFixedPath(&cfg.litetree_depth15_path_buf, &cfg.litetree_depth15_path_len, p15.string);
+            try copyFixedPath(&cfg.litetree_depth15_path_buf, &cfg.litetree_depth15_path_len, p15.string);
         }
     }
     if (obj.get("litetree_depth31_path")) |p31| {
         if (p31 == .string and p31.string.len > 0) {
-            copyFixedPath(&cfg.litetree_depth31_path_buf, &cfg.litetree_depth31_path_len, p31.string);
+            try copyFixedPath(&cfg.litetree_depth31_path_buf, &cfg.litetree_depth31_path_len, p31.string);
         }
     }
 }
@@ -1030,6 +1043,31 @@ fn readSafetensorsHeaderPairs(
     }
 }
 
+pub fn loadLiteTreeConfigForBlock(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    adapter_dir: []const u8,
+    cfg: *const AdapterConfig,
+    block_size: u32,
+) !?LiteTreeConfig {
+    const dir = std.mem.trimEnd(u8, adapter_dir, "/");
+    const rel_order = if (block_size > 16)
+        [_][]const u8{ cfg.litetreeDepth31Path(), cfg.litetreeDepth15Path() }
+    else
+        [_][]const u8{ cfg.litetreeDepth15Path(), cfg.litetreeDepth31Path() };
+    for (rel_order) |raw_rel| {
+        const rel = std.mem.trim(u8, raw_rel, "/");
+        if (rel.len == 0) continue;
+        const lt_cfg_path = try std.fmt.allocPrint(allocator, "{s}/{s}/config.json", .{ dir, rel });
+        defer allocator.free(lt_cfg_path);
+        if (try readOptionalFile(allocator, io, lt_cfg_path, 4 * 1024 * 1024)) |lt_bytes| {
+            defer allocator.free(lt_bytes);
+            return try parseLiteTreeConfigJson(allocator, lt_bytes);
+        }
+    }
+    return null;
+}
+
 fn loadAdapterConfigs(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1048,21 +1086,9 @@ fn loadAdapterConfigs(
         try applySoloSpecConfigJson(allocator, &cfg, sc_bytes);
     }
 
-    const rel_order = if (cfg.block_size > 16)
-        [_][]const u8{ cfg.litetreeDepth31Path(), cfg.litetreeDepth15Path() }
-    else
-        [_][]const u8{ cfg.litetreeDepth15Path(), cfg.litetreeDepth31Path() };
-    for (rel_order) |raw_rel| {
-        const rel = std.mem.trim(u8, raw_rel, "/");
-        if (rel.len == 0) continue;
-        const lt_cfg_path = try std.fmt.allocPrint(allocator, "{s}/{s}/config.json", .{ dir, rel });
-        defer allocator.free(lt_cfg_path);
-        if (try readOptionalFile(allocator, io, lt_cfg_path, 4 * 1024 * 1024)) |lt_bytes| {
-            defer allocator.free(lt_bytes);
-            cfg.litetree = try parseLiteTreeConfigJson(allocator, lt_bytes);
-            cfg.has_litetree = true;
-            break;
-        }
+    if (try loadLiteTreeConfigForBlock(allocator, io, dir, &cfg, cfg.block_size)) |lt_cfg| {
+        cfg.litetree = lt_cfg;
+        cfg.has_litetree = true;
     }
     return cfg;
 }
@@ -1878,4 +1904,21 @@ test "SharkQuant solospec_config.json parsing, PLE top1 carry pad, and shared Mo
         .m_h = 32,
     }, 16);
     try std.testing.expect(lt_vram > 4 * 1024 * 1024 and lt_vram < 32 * 1024 * 1024);
+
+    // Oversized LiteTree paths (>128 B) must be rejected rather than truncated.
+    var long_path_buf: [129]u8 = @splat('a');
+    const long_p15 = try std.fmt.allocPrint(alloc, "{{\"litetree_depth15_path\":\"{s}\"}}", .{&long_path_buf});
+    defer alloc.free(long_p15);
+    const long_p31 = try std.fmt.allocPrint(alloc, "{{\"litetree_depth31_path\":\"{s}\"}}", .{&long_path_buf});
+    defer alloc.free(long_p31);
+    try std.testing.expectError(error.LiteTreePathTooLong, applySoloSpecConfigJson(alloc, &cfg, long_p15));
+    try std.testing.expectError(error.LiteTreePathTooLong, applySoloSpecConfigJson(alloc, &cfg, long_p31));
+
+    // Adapter moe_top_k validation and precedence against CLI lossy override.
+    try std.testing.expectError(error.InvalidSoloSpecMoeTopK, applySoloSpecConfigJson(alloc, &cfg, "{\"moe_top_k\":0}"));
+    try std.testing.expectError(error.InvalidSoloSpecMoeTopK, applySoloSpecConfigJson(alloc, &cfg, "{\"moe_top_k\":17}"));
+    try std.testing.expectEqual(@as(u32, 4), effectiveDraftMoeTopkWithAdapter(8, 0, 4));
+    try std.testing.expectEqual(@as(u32, 3), effectiveDraftMoeTopkWithAdapter(8, 3, 4));
+    try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopkWithAdapter(8, 0, 12));
+    try std.testing.expectEqual(@as(u32, 8), effectiveDraftMoeTopkWithAdapter(8, 0, null));
 }

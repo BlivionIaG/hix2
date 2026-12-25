@@ -40,6 +40,9 @@ comptime {
     if (@sizeOf(abi.Hix2SoloSpecLiteTreeProjArgs) != 136) @compileError("Hix2SoloSpecLiteTreeProjArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecLiteTreeScoreArgs) != 128) @compileError("Hix2SoloSpecLiteTreeScoreArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnTreeArgs) != 128) @compileError("Hix2Qwen4QsaAttnTreeArgs size mismatch");
+    if (adapter_mod.MAX_SOLOSPEC_MOE_TOPK != @import("../../loader/model_config.zig").MAX_MOE_TOPK_SUPPORTED) {
+        @compileError("MAX_SOLOSPEC_MOE_TOPK must match model_config.MAX_MOE_TOPK_SUPPORTED");
+    }
 }
 
 pub const LoraSliceDevice = struct {
@@ -742,6 +745,11 @@ pub const SoloSpecRuntime = struct {
         defer bundle.deinit();
 
         const mc = &engine.w.mc;
+        if (bundle.cfg.moe_top_k) |ak| {
+            if (ak == 0 or ak > mc.n_routed_experts or ak > adapter_mod.MAX_SOLOSPEC_MOE_TOPK) {
+                return error.InvalidSoloSpecMoeTopK;
+            }
+        }
         const adapter_block_size = bundle.cfg.block_size;
         const banked_eligible = isBankedVerifyEligibleForConfig(
             engine.w.expert_pager != null,
@@ -1287,9 +1295,12 @@ pub const SoloSpecRuntime = struct {
                         snap_sched,
                     );
                 }
-                // Degenerate chain tree: reuse winning chain directly in single Pass 2!
-                const clen = @min(plan.n_nodes -| 1, k_draft);
-                for (0..clen) |di| draft_toks[di] = plan.tokens[1 + di];
+                // Degenerate chain tree: only replace proposals on greedy decode.
+                // On stochastic decode, verifyStochasticRows reads the original sampled draft
+                // distribution, so replacing sampled tokens with deterministic tree tokens biases output.
+                if (!is_stoch) {
+                    applyDegenerateChainTokens(draft_toks[0..k_draft], &plan);
+                }
             }
         }
 
@@ -1466,6 +1477,11 @@ pub const SoloSpecRuntime = struct {
                 for (0..w) |r| {
                     const rk = engine.rankAt(r);
                     try self.ranks[r].submitKcompRestoreDirty(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], pos_before + commit_n, pos_before + block_w, q_pipe);
+                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
                 }
             }
             self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
@@ -2103,6 +2119,12 @@ pub const SoloSpecRuntime = struct {
     }
 };
 
+/// Copy winning degenerate LiteTree chain tokens into draft proposals (greedy path only).
+pub fn applyDegenerateChainTokens(draft_toks: []u32, plan: *const litetree_mod.TreePlan) void {
+    const clen = @min(plan.n_nodes -| 1, draft_toks.len);
+    for (0..clen) |di| draft_toks[di] = plan.tokens[1 + di];
+}
+
 /// Only run single-stream SoloSpec when the engine has exactly one active request
 /// (no concurrent decode batch, no active prefill masked by alternating strict turns,
 /// and no queued requests waiting behind a single slot).
@@ -2452,4 +2474,16 @@ test "shouldRunSoloSpecStep bypasses concurrent batches, hidden prefills, and qu
     try std.testing.expect(!shouldRunSoloSpecStep(1, 1, 0, 1, 3));
     // Bypass when no decode token is scheduled
     try std.testing.expect(!shouldRunSoloSpecStep(0, 0, 0, 1, 0));
+}
+
+test "applyDegenerateChainTokens replaces greedy proposals only within draft capacity" {
+    var plan = litetree_mod.TreePlan{};
+    plan.n_nodes = 4;
+    plan.tokens[0] = 10;
+    plan.tokens[1] = 20;
+    plan.tokens[2] = 30;
+    plan.tokens[3] = 40;
+    var draft = [_]u32{ 1, 2, 3, 4 };
+    applyDegenerateChainTokens(draft[0..2], &plan);
+    try std.testing.expectEqualSlices(u32, &.{ 20, 30, 3, 4 }, &draft);
 }
