@@ -756,6 +756,7 @@ pub const Parts = struct {
     s_row: []const u8 = &.{},
     out_signs: []const u8 = &.{},
     u8: []const u8 = &.{},
+    scale: []const u8 = &.{},
     data: []const u8 = &.{},
     bits: []const u8 = &.{},
 };
@@ -1280,6 +1281,7 @@ fn allowedKeyV2(k: Kind, key: []const u8) bool {
     const extra: []const []const u8 = switch (k) {
         .@"packed" => &.{ "L", "V", "centre", "code", "effort", "kS", "rot_in", "rot_out", "sign_in", "tile_order", "unit" },
         .plain8 => &.{ "effort", "rot_in", "rot_out", "sign_in" },
+        .int8row => &.{},
         .exact => &.{"dtype"},
         .signs => &.{ "block", "n" },
         else => &.{},
@@ -1426,6 +1428,11 @@ fn expectedParts(r: *const Record, buf: *[3][]const u8) []const []const u8 {
             buf[1] = "u8";
             break :blk buf[0..2];
         },
+        .int8row => blk: {
+            buf[0] = "scale";
+            buf[1] = "u8";
+            break :blk buf[0..2];
+        },
         .exact => blk: {
             buf[0] = "data";
             break :blk buf[0..1];
@@ -1453,7 +1460,7 @@ fn parseRecordV2(
     const members = node.object() orelse return refuse(why, error.BadFieldType, "tensors['{s}']: not object", .{name});
     const kt = try reqStr(node, "kind", name, why);
     const kind = Kind.parse(kt) orelse return refuse(why, error.UnknownKind, "tensors['{s}'].kind: unknown '{s}'", .{ name, kt });
-    if (kind == .int8row or kind == .packedrow) {
+    if (kind == .packedrow) {
         return refuse(why, error.ForbiddenKind, "tensors['{s}'].kind: '{s}' not allowed in FITQ 2.0", .{ name, kt });
     }
     for (members) |m| {
@@ -1481,6 +1488,9 @@ fn parseRecordV2(
             try checkMatrix(&r, node, tensors, why);
             r.s_row_f32 = true;
             if (node.get("effort")) |ef| r.effort = ef.string() orelse return refuse(why, error.BadFieldType, "tensors['{s}'].effort: not string", .{name});
+        },
+        .int8row => {
+            if (r.rank != 2) return refuse(why, error.BadShape, "tensors['{s}'].shape: int8row rank != 2", .{name});
         },
         .exact => try checkExact(&r, node, why),
         .signs => try checkSigns(&r, node, why),
@@ -1650,6 +1660,10 @@ fn checkPartEntry(r: *const Record, logical: []const u8, e: ShardEntry, why: ?*W
             e.dtype == .F32 and e.rank == 1 and e.shape[0] == n
         else
             std.mem.eql(u8, logical, "out_signs") and e.dtype == .U32 and e.rank == 1 and e.shape[0] == sw,
+        .int8row => if (std.mem.eql(u8, logical, "u8"))
+            e.dtype == .U8 and e.rank == 2 and e.shape[0] == n and e.shape[1] == k
+        else
+            std.mem.eql(u8, logical, "scale") and (e.dtype == .F16 or e.dtype == .F32) and e.rank == 1 and e.shape[0] == n,
         .signs => std.mem.eql(u8, logical, "bits") and e.dtype == .U32 and e.rank == 1 and e.shape[0] == sw,
         .exact => std.mem.eql(u8, logical, "data") and e.dtype == r.dtype.? and e.rank == r.rank and std.mem.eql(usize, e.shape[0..e.rank], r.shape[0..r.rank]),
         else => false,
@@ -1855,7 +1869,7 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
             ent.part_slices[pi] = bytes;
             ref.* = .{ .name = pb.logical, .offset = loc.entry.begin, .nbytes = loc.entry.end - loc.entry.begin };
             if (ent.record) |r| {
-                inline for (.{ "streams", "s_row", "out_signs", "u8", "data", "bits" }) |fnm| {
+                inline for (.{ "streams", "s_row", "out_signs", "u8", "scale", "data", "bits" }) |fnm| {
                     if (std.mem.eql(u8, pb.logical, fnm)) {
                         @field(r.parts, fnm) = bytes;
                     }

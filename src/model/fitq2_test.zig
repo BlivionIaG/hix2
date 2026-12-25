@@ -14,6 +14,7 @@ const hal = @import("../hal/hal.zig");
 const arena_mod = @import("../mem/arena.zig");
 const fitq = @import("../loader/fitq.zig");
 const fitq2 = @import("../loader/fitq2.zig");
+const fitq2_loader = @import("qwen4/fitq2_loader.zig");
 const types = @import("qwen4/types.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
 const t = std.testing;
@@ -489,17 +490,14 @@ test "FITQ 2.0 refusals: snapshot, tamper, bad scales/signs, v1 codes/kinds, com
     const bad_is = try writeSynthV2(a, io, tmp, "isign", .{ .bad_in_sign_bits = 0x8000_A5A5 });
     try t.expectError(error.BadSignBits, fitq2.open(t.allocator, io, bad_is.dir, .{ .why = &why }));
 
-    // FITQ 1.0 codes t2..t6 and kinds int8row/packedrow unconditionally refused even when every == false.
+    // FITQ 1.0 codes t2..t6 and kind packedrow unconditionally refused even when every == false.
     for ([_][]const u8{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6" }, 0..) |v1, idx| {
         const sub = try std.fmt.allocPrint(a, "v1_{d}", .{idx});
         const built = try writeSynthV2(a, io, tmp, sub, .{ .packed_code = v1 });
         try t.expectError(error.BadCode, fitq2.open(t.allocator, io, built.dir, .{ .every = false, .why = &why }));
     }
-    for ([_][]const u8{ "int8row", "packedrow" }, 0..) |bad_k, idx| {
-        const sub = try std.fmt.allocPrint(a, "badk_{d}", .{idx});
-        const built = try writeSynthV2(a, io, tmp, sub, .{ .override_plain8_kind = bad_k });
-        try t.expectError(error.ForbiddenKind, fitq2.open(t.allocator, io, built.dir, .{ .every = false, .why = &why }));
-    }
+    const bad_pr = try writeSynthV2(a, io, tmp, "badk_packedrow", .{ .override_plain8_kind = "packedrow" });
+    try t.expectError(error.ForbiddenKind, fitq2.open(t.allocator, io, bad_pr.dir, .{ .every = false, .why = &why }));
 
     // Path traversal, bad tile_order, bad config.json, competing model.fitq, unlisted shard, required_features.
     for ([_][]const u8{ "../evil.safetensors", "sub/model.safetensors" }, 0..) |bad_f, idx| {
@@ -526,6 +524,109 @@ test "FITQ 2.0 refusals: snapshot, tamper, bad scales/signs, v1 codes/kinds, com
     defer cf.close();
     try t.expectEqual(@as(usize, 1), cf.head.skipped.len);
     try t.expectError(error.UnknownKind, cf.index().lookup("z.future", &why));
+}
+
+test "FITQ 2.0 int8row embedding round-trip (F16 and F32 scales)" {
+    const io = t.io;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "int8row_ok");
+    var d = try tmp.dir.openDir(io, "int8row_ok", .{});
+    defer d.close(io);
+    try d.writeFile(io, .{
+        .sub_path = "config.json",
+        .data = "{\"model_type\":\"test_v2\",\"quantization_config\":{\"manifest\":\"fitq_manifest.json\",\"quant_method\":\"fitq\",\"tile_order\":\"input_major\",\"version\":\"2.0\"}}",
+    });
+
+    const rows: usize = 3;
+    const cols: usize = 4;
+    const u8_f16 = [_]u8{
+        128, 129, 127, 255,
+        0,   128, 130, 126,
+        140, 116, 128, 132,
+    };
+    const sc_f16_vals = [_]f16{ 0.5, 0.25, 0.0 };
+    var sc_f16_bytes: [rows * 2]u8 = undefined;
+    for (sc_f16_vals, 0..) |v, i| std.mem.writeInt(u16, sc_f16_bytes[i * 2 ..][0..2], @bitCast(v), .little);
+
+    const u8_f32 = [_]u8{
+        130, 126, 128, 129,
+        120, 136, 128, 127,
+        128, 128, 200, 56,
+    };
+    const sc_f32_vals = [_]f32{ 0.125, 0.5, 0.0625 };
+    var sc_f32_bytes: [rows * 4]u8 = undefined;
+    for (sc_f32_vals, 0..) |v, i| std.mem.writeInt(u32, sc_f32_bytes[i * 4 ..][0..4], @bitCast(v), .little);
+
+    const parts = [_]StPart{
+        .{ .st_name = "emb.q", .dtype = "U8", .shape = &.{ rows, cols }, .data = &u8_f16 },
+        .{ .st_name = "emb.scales", .dtype = "F16", .shape = &.{rows}, .data = &sc_f16_bytes },
+        .{ .st_name = "extra.q", .dtype = "U8", .shape = &.{ rows, cols }, .data = &u8_f32 },
+        .{ .st_name = "extra.scales", .dtype = "F32", .shape = &.{rows}, .data = &sc_f32_bytes },
+    };
+    const sh0 = try buildShard(a, &parts);
+    try d.writeFile(io, .{ .sub_path = "model.safetensors", .data = sh0.bytes });
+
+    // Lexicographical part order for tensor_sha256: ["scale", "u8"].
+    const h_emb = shaHexSlices(&.{ &sc_f16_bytes, &u8_f16 });
+    const h_ext = shaHexSlices(&.{ &sc_f32_bytes, &u8_f32 });
+    const tsha = try std.fmt.allocPrint(a, "{{\"extra.weight\":\"{s}\",\"model.language_model.embed_tokens.weight\":\"{s}\"}}", .{ h_ext, h_emb });
+    const logical = try std.fmt.allocPrint(
+        a,
+        "{{\"tensor_sha256\":{s},\"tensors\":{{\"extra.weight\":{{\"kind\":\"int8row\",\"layer\":0,\"role\":\"misc\",\"shape\":[3,4]}},\"model.language_model.embed_tokens.weight\":{{\"kind\":\"int8row\",\"layer\":-1,\"role\":\"embedding\",\"shape\":[3,4]}}}}}}",
+        .{tsha},
+    );
+    var wdig: [32]u8 = undefined;
+    Sha256.hash(logical, &wdig, .{});
+    var whex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&whex, "{x}", .{wdig}) catch unreachable;
+
+    const unsigned = try std.fmt.allocPrint(
+        a,
+        "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{{\"embedding\":\"model.language_model.embed_tokens.weight\",\"experts\":\"mlp.experts\",\"head\":\"lm_head.weight\",\"layers\":\"model.language_model.layers.\"}},\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"model.safetensors\",\"group\":\"core\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{{\"extra.weight\":{{\"kind\":\"int8row\",\"layer\":0,\"parts\":{{\"scale\":\"extra.scales\",\"u8\":\"extra.q\"}},\"role\":\"misc\",\"shape\":[3,4],\"shard\":0}},\"model.language_model.embed_tokens.weight\":{{\"kind\":\"int8row\",\"layer\":-1,\"parts\":{{\"scale\":\"emb.scales\",\"u8\":\"emb.q\"}},\"role\":\"embedding\",\"shape\":[3,4],\"shard\":0}}}},\"tile_order\":\"input_major\",\"version\":2}}",
+        .{ sh0.bytes.len, sh0.data_offset, sh0.sha_hex, zeros64, tsha, whex },
+    );
+    const signed = try signManifest(a, unsigned);
+    try d.writeFile(io, .{ .sub_path = fitq2.manifest_filename, .data = signed });
+
+    const dir_path = try d.realPathFileAlloc(io, ".", a);
+    var why: fitq2.Why = .{};
+    var c = try fitq2.open(t.allocator, io, dir_path, .{ .why = &why });
+    defer c.close();
+
+    const src: fitq2_loader.Fitq2Source = .{ .head = &c.head, .c_opt = &c };
+    const emb_meta = try src.lookupMeta("model.language_model.embed_tokens.weight");
+    try t.expect(emb_meta.direct_u8 != null);
+    try t.expect(!emb_meta.direct_u8.?.scale_is_f32);
+    try t.expectEqualSlices(u8, &u8_f16, emb_meta.direct_u8.?.u8_bytes);
+    try t.expectEqualSlices(u8, &sc_f16_bytes, emb_meta.direct_u8.?.scale_bytes);
+
+    const emb_f32 = try src.decodeToF32Alloc(t.allocator, "model.language_model.embed_tokens.weight");
+    defer t.allocator.free(emb_f32);
+    for (0..rows) |r| {
+        const sc = @as(f32, @floatCast(sc_f16_vals[r]));
+        for (0..cols) |col| {
+            const exp = @as(f32, @floatFromInt(@as(i32, u8_f16[r * cols + col]) - 128)) * sc;
+            try t.expectApproxEqAbs(exp, emb_f32[r * cols + col], 1e-6);
+        }
+    }
+
+    const ext_meta = try src.lookupMeta("extra.weight");
+    try t.expect(ext_meta.direct_u8 != null);
+    try t.expect(ext_meta.direct_u8.?.scale_is_f32);
+    const ext_f32 = try src.decodeToF32Alloc(t.allocator, "extra.weight");
+    defer t.allocator.free(ext_f32);
+    for (0..rows) |r| {
+        const sc = sc_f32_vals[r];
+        for (0..cols) |col| {
+            const exp = @as(f32, @floatFromInt(@as(i32, u8_f32[r * cols + col]) - 128)) * sc;
+            try t.expectApproxEqAbs(exp, ext_f32[r * cols + col], 1e-6);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

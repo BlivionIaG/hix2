@@ -1203,23 +1203,46 @@ pub fn loadQwen4WeightsFromSource(
             var code_mask: u32 = 0;
             var has_out_rot = false;
             var shared_w13_sign_in_va: u64 = 0;
+            var shared_w13_sign_in_name: ?[]const u8 = null;
+            var shared_w13_sign_in_bytes: []const u8 = &.{};
+            var shared_w13_k_lo: u32 = 0;
+            var shared_w13_k_out: u32 = 0;
             var nbuf: [256]u8 = undefined;
             for (0..exp_count) |i| {
                 const ename = try self.expertName(&nbuf, layer_idx, i, is_w13);
                 const meta = try self.src.lookupMeta(ename);
                 if (meta.rank != 2 or meta.shape[0] != exp_r or meta.shape[1] != exp_c) return error.InvalidFitqShape;
                 const plan = try ResolvedMatrixPlan.resolve(meta, shard, self.opts);
-                const sign_in_va: u64 = if (is_w13) blk_si: {
-                    if (plan.rot_in <= 1) break :blk_si 0;
-                    if (shared_w13_sign_in_va == 0) {
-                        shared_w13_sign_in_va = try self.uploadSignIn(plan.sign_in_name, plan.k_lo, plan.k_out, plan.rot_in);
-                    }
-                    break :blk_si shared_w13_sign_in_va;
-                } else 0;
 
                 if (is_w13 and i > 0 and plan.rot_in != host_descs[0].rot_in) {
                     return error.UnsupportedFitqRotationBlock;
                 }
+                const sign_in_va: u64 = if (is_w13) blk_si: {
+                    if (plan.rot_in <= 1) break :blk_si 0;
+                    const sname = plan.sign_in_name orelse return error.MissingFitqSignIn;
+                    const smeta = try self.src.lookupMeta(sname);
+                    if (smeta.kind != .signs) return error.InvalidFitqSignIn;
+                    if (shared_w13_sign_in_va == 0) {
+                        shared_w13_sign_in_va = try self.uploadSignIn(sname, plan.k_lo, plan.k_out, plan.rot_in);
+                        shared_w13_sign_in_name = smeta.name;
+                        shared_w13_sign_in_bytes = smeta.signs_bits_bytes;
+                        shared_w13_k_lo = plan.k_lo;
+                        shared_w13_k_out = plan.k_out;
+                    } else {
+                        const same_slice = (plan.k_lo == shared_w13_k_lo and plan.k_out == shared_w13_k_out);
+                        const same_bits = same_slice and (std.mem.eql(u8, smeta.name, shared_w13_sign_in_name.?) or
+                            std.mem.eql(u8, smeta.signs_bits_bytes, shared_w13_sign_in_bytes));
+                        if (!same_bits) {
+                            if (!@import("builtin").is_test) {
+                                std.log.err("{s} offloaded layer {d} w13 expert {d} has mismatched sign_in metadata", .{
+                                    self.opts.tag, layer_idx, i,
+                                });
+                            }
+                            return error.UnsupportedFitqRotationBlock;
+                        }
+                    }
+                    break :blk_si shared_w13_sign_in_va;
+                } else 0;
                 if (plan.rot_out > 1) has_out_rot = true;
                 host_descs[i] = .{
                     .qdata_va = 0,

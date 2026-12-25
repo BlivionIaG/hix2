@@ -89,6 +89,12 @@ fn headerRecordBytes(rec: *const fitq2.Record) u64 {
             const osbytes: u64 = if (rec.rot_out > 1) ((n + 31) / 32) * 4 else 0;
             break :blk n * k + n * 4 + osbytes;
         },
+        .int8row => blk: {
+            const n: u64 = rec.shape[0];
+            const k: u64 = rec.shape[1];
+            const sc_bytes: u64 = if (rec.parts.scale.len > 0) @intCast(rec.parts.scale.len) else n * 2;
+            break :blk n * k + sc_bytes;
+        },
         .exact => blk: {
             var elems: u64 = 1;
             for (rec.shapeSlice()) |d| elems *= @intCast(d);
@@ -100,7 +106,7 @@ fn headerRecordBytes(rec: *const fitq2.Record) u64 {
     };
 }
 
-const Fitq2Source = struct {
+pub const Fitq2Source = struct {
     head: *const fitq2.Head,
     c_opt: ?*const fitq2.Container = null,
 
@@ -138,6 +144,30 @@ const Fitq2Source = struct {
             var elems: usize = 1;
             for (rec.shapeSlice()) |d| elems *= d;
             return try decodeExactDataToF32Alloc(allocator, rec.dtype orelse return error.BadDType, rec.parts.data, elems);
+        }
+        if (rec.kind == .int8row) {
+            if (rec.rank != 2) return error.InvalidFitqShape;
+            const n = rec.shape[0];
+            const k = rec.shape[1];
+            if (rec.parts.u8.len != n * k) return error.InvalidFitqShape;
+            const scale_is_f32 = if (rec.parts.scale.len == n * 4)
+                true
+            else if (rec.parts.scale.len == n * 2)
+                false
+            else
+                return error.InvalidFitqShape;
+            const out_nk = try allocator.alloc(f32, n * k);
+            for (0..n) |r| {
+                const sc: f32 = if (scale_is_f32)
+                    @bitCast(std.mem.readInt(u32, rec.parts.scale[r * 4 ..][0..4], .little))
+                else
+                    fitq.f16ToF32(std.mem.readInt(u16, rec.parts.scale[r * 2 ..][0..2], .little));
+                for (0..k) |col| {
+                    const q_i: i32 = @as(i32, rec.parts.u8[r * k + col]) - 128;
+                    out_nk[r * k + col] = @as(f32, @floatFromInt(q_i)) * sc;
+                }
+            }
+            return out_nk;
         }
         if (rec.kind != .@"packed" and rec.kind != .plain8) return error.UnsupportedFitqMatrixKind;
         if (rec.rank != 2) return error.InvalidFitqShape;
@@ -237,6 +267,15 @@ const Fitq2Source = struct {
                             .scale_is_f32 = true,
                         };
                     }
+                }
+            },
+            .int8row => {
+                if (self.c_opt != null) {
+                    m.direct_u8 = .{
+                        .u8_bytes = rec.parts.u8,
+                        .scale_bytes = rec.parts.scale,
+                        .scale_is_f32 = (rec.parts.scale.len == rec.shape[0] * 4),
+                    };
                 }
             },
             .signs => {
@@ -416,6 +455,7 @@ fn writeCanonicalManifestAndShard(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
+    opts: struct { e1_sign_in_alt: bool = false },
 ) !void {
     const H: usize = 128;
     const HC: usize = 4;
@@ -449,6 +489,7 @@ fn writeCanonicalManifestAndShard(
 
         // Signs
         .{ .name = "signs.h", .kind = .signs, .layer = -1, .role = "signs", .shape = .{ H, 1 }, .rank = 1, .block = H, .seed = 20 },
+        .{ .name = "signs.h_alt", .kind = .signs, .layer = -1, .role = "signs", .shape = .{ H, 1 }, .rank = 1, .block = H, .seed = 29 },
         .{ .name = "signs.o", .kind = .signs, .layer = -1, .role = "signs", .shape = .{ K_EXP, 1 }, .rank = 1, .block = 128, .seed = 21 },
         .{ .name = "signs.v", .kind = .signs, .layer = -1, .role = "signs", .shape = .{ 512, 1 }, .rank = 1, .block = 256, .seed = 22 },
 
@@ -479,7 +520,7 @@ fn writeCanonicalManifestAndShard(
         // Experts (mixed codes across experts to test fitq_code_mask u32)
         .{ .name = "model.language_model.layers.0.mlp.experts.0.gate_up", .kind = .pk, .layer = 0, .role = "experts", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq4, .rot_in = H, .rot_out = 64, .sign_in = "signs.h", .unit = 0.0625, .seed = 60 },
         .{ .name = "model.language_model.layers.0.mlp.experts.0.down", .kind = .pk, .layer = 0, .role = "experts", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq5, .rot_in = 128, .sign_in = "signs.o", .unit = 0.03125, .seed = 61 },
-        .{ .name = "model.language_model.layers.0.mlp.experts.1.gate_up", .kind = .pk, .layer = 0, .role = "experts", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq2p5, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 62 },
+        .{ .name = "model.language_model.layers.0.mlp.experts.1.gate_up", .kind = .pk, .layer = 0, .role = "experts", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq2p5, .rot_in = H, .sign_in = if (opts.e1_sign_in_alt) "signs.h_alt" else "signs.h", .unit = 0.0625, .seed = 62 },
         .{ .name = "model.language_model.layers.0.mlp.experts.1.down", .kind = .pk, .layer = 0, .role = "experts", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq4, .rot_in = 128, .sign_in = "signs.o", .unit = 0.0625, .seed = 63 },
         .{ .name = "model.language_model.layers.0.mlp.experts.2.gate_up", .kind = .pk, .layer = 0, .role = "experts", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq6, .rot_in = H, .sign_in = "signs.h", .unit = 0.015625, .seed = 64 },
         .{ .name = "model.language_model.layers.0.mlp.experts.2.down", .kind = .plain8, .layer = 0, .role = "experts", .shape = .{ H, K_EXP }, .rank = 2, .rot_in = 128, .sign_in = "signs.o", .seed = 65 },
@@ -490,8 +531,8 @@ fn writeCanonicalManifestAndShard(
     // Sort indices by record name strictly ascending (required by FITQ 2.0).
     var order: [specs.len]usize = undefined;
     for (0..specs.len) |i| order[i] = i;
-    std.sort.pdq(usize, &order, &specs, struct {
-        fn lt(sp: *const [specs.len]RecSpec, a: usize, b: usize) bool {
+    std.sort.pdq(usize, &order, @as([]const RecSpec, &specs), struct {
+        fn lt(sp: []const RecSpec, a: usize, b: usize) bool {
             return std.mem.lessThan(u8, sp[a].name, sp[b].name);
         }
     }.lt);
@@ -842,7 +883,7 @@ test "fitq2_loader VRAM info, TP sharding, input_major k_shard, and MoeExpertPag
     const io = std.testing.io;
     const tmp_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(tmp_dir);
-    try writeCanonicalManifestAndShard(allocator, io, tmp_dir);
+    try writeCanonicalManifestAndShard(allocator, io, tmp_dir, .{});
     try std.testing.expect(isFitq2Path(io, tmp_dir));
 
     const vinfo = try readFitq2VramInfo(allocator, tmp_dir, 1);
@@ -1031,5 +1072,21 @@ test "fitq2_loader VRAM info, TP sharding, input_major k_shard, and MoeExpertPag
         try std.testing.expect(qw.layers[0].moe.w13.isFitq2());
         try std.testing.expect(qw.layers[0].moe.sh_down.isFitq2());
         try std.testing.expectEqual(@as(u32, 128), qw.layers[0].moe.sh_down.fitq_desc0.k_cols);
+    }
+
+    // 3. Offloaded TP=1 load rejecting W13 experts with matching rot_in but different sign_in bits.
+    {
+        var tmp_bad = std.testing.tmpDir(.{});
+        defer tmp_bad.cleanup();
+        const bad_dir = try tmp_bad.dir.realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(bad_dir);
+        try writeCanonicalManifestAndShard(allocator, io, bad_dir, .{ .e1_sign_in_alt = true });
+
+        var mock = MockHal{ .allocator = allocator };
+        defer mock.deinit();
+        try std.testing.expectError(error.UnsupportedFitqRotationBlock, initFromFitq2ShardedEx(allocator, mock.halInterface(), 0, .device_cached, bad_dir, .{
+            .moe_offload_vram_slots_per_layer = 2,
+            .moe_offload_ram_slots_per_layer = 2,
+        }, 1, 0));
     }
 }
