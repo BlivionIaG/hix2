@@ -787,14 +787,26 @@ void hix2_ds41_trellismx_gemv_grouped_i8(Hix2Ds41TrellisGemvGroupedArgs args) {
     const uint32_t ring_sz = desc.bits << 3;
     const uint32_t wpt = desc.words_per_tile;
 
-    const auto csf0 = hix2_trellismx::csf_load_row_meta(desc, row0);
-    const auto csf1 = hix2_trellismx::csf_load_row_meta(desc, row1);
-
     __shared__ float sOut[4][8][16];
+    __shared__ uint32_t sBpW[2][4][32];
 
     auto load_row_scale = [&](uint32_t row) __attribute__((always_inline)) -> float {
         const uint32_t b = static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint8_t)>(desc.scale_base_va)[row]);
         return (b == 0u) ? 0.0f : ((b == 1u) ? (0.5f * __builtin_bit_cast(float, 1u << 23)) : __builtin_bit_cast(float, (b - 1u) << 23));
+    };
+
+    auto load_col_shift = [&](uint32_t slot, uint32_t row, uint32_t col32_v) __attribute__((always_inline)) -> uint32_t {
+        const auto csf = hix2_trellismx::csf_load_row_meta(desc, row);
+        uint32_t bp_w = 0u;
+        if (!csf.is_flat()) {
+            if ((col32_v & 31u) < 4u) {
+                bp_w = hix2_trellismx::csf_load_bp_word(csf, col32_v >> 5);
+                sBpW[slot][wave][lane] = bp_w;
+            } else {
+                bp_w = sBpW[slot][wave][lane];
+            }
+        }
+        return hix2_trellismx::csf_block_shift_meta_cached(desc, csf, row, col32_v, bp_w);
     };
 
     auto pack_npk_w4 = [](const uint32_t w[4], uint32_t sh) __attribute__((always_inline)) -> int32_t {
@@ -810,18 +822,12 @@ void hix2_ds41_trellismx_gemv_grouped_i8(Hix2Ds41TrellisGemvGroupedArgs args) {
         G_CPTR(int8_t) xp0 = x_i8 + static_cast<uint64_t>(xrow0) * K;
         int32_t a0 = 0;
         int32_t a1 = 0;
-        uint32_t bp_idx = ~0u, bp_w0 = 0u, bp_w1 = 0u;
         uint32_t tw_cur = (wave < n_k32)
             ? hix2_trellismx::ring3_load_tw_nt(base_trellis + static_cast<uint64_t>(wave * 2u) * wpt, lane, ring_sz, trellis_view, args.use_slc)
             : 0u;
         for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
-            if ((col32 >> 5) != bp_idx) {
-                bp_idx = col32 >> 5;
-                bp_w0 = hix2_trellismx::csf_load_bp_word(csf0, bp_idx);
-                bp_w1 = hix2_trellismx::csf_load_bp_word(csf1, bp_idx);
-            }
-            const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf0, row0, col32, bp_w0);
-            const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf1, row1, col32, bp_w1);
+            const uint32_t sh0 = load_col_shift(0u, row0, col32);
+            const uint32_t sh1 = load_col_shift(1u, row1, col32);
             #pragma unroll
             for (uint32_t sub = 0u; sub < 2u; ++sub) {
                 const uint32_t kt = col32 * 2u + sub;
@@ -853,24 +859,18 @@ void hix2_ds41_trellismx_gemv_grouped_i8(Hix2Ds41TrellisGemvGroupedArgs args) {
             sOut[wave][0][n0 + 8u] = static_cast<float>(a1) * load_row_scale(row1) * xs;
         }
     } else {
-        // Pure-sdot4 split frees enough VGPRs to restore tw_cur prefetch + bp_word caching for m=2..6 verify.
+        // Pure-sdot4 split + LDS-backed CSF bitmap cache keeps tw_cur prefetch cleanly <= 80 VGPRs (0v/0s on ROCm 7.14/10.2).
         #pragma unroll 1
         for (uint32_t m_base = 0u; m_base < m_cnt; m_base += 6u) {
             int32_t acc0[6] = {0, 0, 0, 0, 0, 0};
             int32_t acc1[6] = {0, 0, 0, 0, 0, 0};
-            uint32_t bp_idx = ~0u, bp_w0 = 0u, bp_w1 = 0u;
             uint32_t tw_cur = (wave < n_k32)
                 ? hix2_trellismx::ring3_load_tw_nt(base_trellis + static_cast<uint64_t>(wave * 2u) * wpt, lane, ring_sz, trellis_view, args.use_slc)
                 : 0u;
             #pragma unroll 1
             for (uint32_t col32 = wave; col32 < n_k32; col32 += 4u) {
-                if ((col32 >> 5) != bp_idx) {
-                    bp_idx = col32 >> 5;
-                    bp_w0 = hix2_trellismx::csf_load_bp_word(csf0, bp_idx);
-                    bp_w1 = hix2_trellismx::csf_load_bp_word(csf1, bp_idx);
-                }
-                const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf0, row0, col32, bp_w0);
-                const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf1, row1, col32, bp_w1);
+                const uint32_t sh0 = load_col_shift(0u, row0, col32);
+                const uint32_t sh1 = load_col_shift(1u, row1, col32);
                 #pragma unroll 1
                 for (uint32_t sub = 0u; sub < 2u; ++sub) {
                     const uint32_t kt = col32 * 2u + sub;
@@ -1437,6 +1437,7 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
     __shared__ float sXsc[64];
     alignas(16) __shared__ uint32_t sX[2][64][8];
     alignas(16) __shared__ uint32_t sW[2][8][16][8];
+    __shared__ uint32_t sBpW[2][8][32];
 
     if (tid < m_cnt) {
         const uint32_t pid = static_cast<uint32_t>(sorted_ids[p_start + tid]);
@@ -1449,9 +1450,6 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
 
     const uint32_t r = lane & 3u;
     const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
-    const uint32_t row0_l = rt_load * 16u + n0;
-    const auto csf0 = valid_rt_load ? hix2_trellismx::csf_load_row_meta(desc, row0_l) : hix2_trellismx::CsfRowMeta{};
-    const auto csf1 = valid_rt_load ? hix2_trellismx::csf_load_row_meta(desc, row0_l + 8u) : hix2_trellismx::CsfRowMeta{};
 
     const uint32_t r3pk = hix2_trellismx::ring3_lane_geom_pk(lane, desc.bits);
     const uint32_t ring_sz = desc.bits << 3;
@@ -1468,16 +1466,25 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
     const bool active_m0 = ((n_base + rt_l * 16u) < desc.r_total) && (m_half < m_cnt);
     const bool active_m1 = ((n_base + (rt_l + 4u) * 16u) < desc.r_total) && (m_half < m_cnt);
 
-    uint32_t bp_w0 = 0u, bp_w1 = 0u;
+    // Compute CSF shifts with LDS-cached bitmap words so 0 csf/bp VGPRs stay live across sdot4.
+    auto load_col_shift = [&](uint32_t slot, uint32_t row, uint32_t col32_v) __attribute__((always_inline)) -> uint32_t {
+        const auto csf = hix2_trellismx::csf_load_row_meta(desc, row);
+        uint32_t bp_w = 0u;
+        if (!csf.is_flat()) {
+            if ((col32_v & 31u) == 0u) {
+                bp_w = hix2_trellismx::csf_load_bp_word(csf, col32_v >> 5);
+                sBpW[slot][wave][lane] = bp_w;
+            } else {
+                bp_w = sBpW[slot][wave][lane];
+            }
+        }
+        return hix2_trellismx::csf_block_shift_meta_cached(desc, csf, row, col32_v, bp_w);
+    };
 
     auto decode_pair_to_lds = [&](uint32_t buf, uint32_t col32_v, uint32_t tw0, uint32_t tw1) __attribute__((always_inline)) {
-        const uint32_t row1_l = row0_l + 8u;
-        if ((col32_v & 31u) == 0u) {
-            bp_w0 = hix2_trellismx::csf_load_bp_word(csf0, col32_v >> 5);
-            bp_w1 = hix2_trellismx::csf_load_bp_word(csf1, col32_v >> 5);
-        }
-        const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf0, row0_l, col32_v, bp_w0);
-        const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf1, row1_l, col32_v, bp_w1);
+        const uint32_t row0_l = rt_load * 16u + n0;
+        const uint32_t sh0 = load_col_shift(0u, row0_l, col32_v);
+        const uint32_t sh1 = load_col_shift(1u, row0_l + 8u, col32_v);
         #pragma unroll 1
         for (uint32_t sub = 0u; sub < 2u; ++sub) {
             const uint32_t tw = (sub == 0u) ? tw0 : tw1;
@@ -2044,7 +2051,7 @@ void hix2_ds41_rmsnorm_quant_i8_row(Hix2Ds41RmsNormFwhtArgs a) {
         if (bypass_mall && res_view.valid) {
             const hix2_kir::kir_u32x4 v =
                 hix2_kir::kir_raw_buffer_load_b128<hix2_kir::KirCoherency::BYPASS_MALL_KEEP_L2>(
-                    res_view.srsrc, static_cast<uint32_t>(off_elems * 4u));
+                    res_view.srsrc, (off_elems * 4u) & ~15u);
             return make_float4(
                 __builtin_bit_cast(float, v[0]),
                 __builtin_bit_cast(float, v[1]),
