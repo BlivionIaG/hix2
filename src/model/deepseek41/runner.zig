@@ -39,6 +39,7 @@ pub const RunnerConfig = struct {
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
     enforce_zero_eager_decode: bool = false,
+    min_verify_logits_cap: u32 = 1,
 };
 
 pub fn resolveIndexerSubChunk(
@@ -1258,6 +1259,7 @@ pub const Runner = struct {
     mega_sessions: [8]MegaKvSessionSet = @splat(.{}),
     next_mega_slot: usize = 0,
     total_megakernel_steps: u64 = 0,
+    mega_profile_va: u64 = 0,
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -1480,7 +1482,7 @@ pub const Runner = struct {
             &.{};
         errdefer if (eids_host.len > 0) allocator.free(eids_host);
 
-        const verify_cap: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
+        const verify_cap: usize = @max(mtp_mod.MAX_DRAFT_BLOCK + 1, @as(usize, rcfg.min_verify_logits_cap));
         const res_elem_bytes: usize = 4;
         const ranks = try allocator.alloc(RankState, dev_indices.len);
         errdefer allocator.free(ranks);
@@ -8102,6 +8104,7 @@ pub const Runner = struct {
         if (kv.main_kv_is_i8) st.state_flags |= megakernel.ST_MAIN_KV_I8;
 
         st.p2p_state_va = if (self.tp_group) |*tp| tp.state_vas[rk.rank] else 0;
+        st.profile_va = if (rk.rank == 0) self.mega_profile_va else 0;
         st.embed_va = rk.w.embed_va;
         st.final_norm_va = rk.w.norm_va;
         st.head_va = rk.w.head_va;
@@ -9487,6 +9490,7 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     self_rn.rank_dspark_taps_va = @splat(0);
     self_rn.rank_dspark_taps_va[0] = 0xAAAA0000;
     self_rn.rank_dspark_taps_va[7] = 0x77770000;
+    self_rn.mega_profile_va = 0;
 
     var out_layers: [2]megakernel.Hix2Ds41MegaLayerDesc = undefined;
     var ext_eng = false;
