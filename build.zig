@@ -2354,6 +2354,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_trellismx_output_accum", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_decode_i8_csf", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_gemv_grouped", .max_vgprs = if (is_rdna3) "128" else "112", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_trellismx_gemv_grouped_i8", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_trellismx_gemv_grouped_k4", .max_vgprs = "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_moe_gemm", .max_vgprs = if (is_rdna3) "128" else "112", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_moe_gemm_i8", .max_vgprs = if (is_rdna3) "112" else "96", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_trellismx_moe_gemm_k4", .max_vgprs = if (is_rdna3) "112" else "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },

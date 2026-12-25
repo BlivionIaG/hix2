@@ -858,6 +858,8 @@ pub const Ds41Kernels = struct {
     trellis_inter_boundary_i8: ?hal.KernelDesc = null,
     trellis_output_accum: ?hal.KernelDesc = null,
     trellis_gemv_grouped: ?hal.KernelDesc = null,
+    trellis_gemv_grouped_i8: ?hal.KernelDesc = null,
+    trellis_gemv_grouped_k4: ?hal.KernelDesc = null,
     trellis_moe_gemm: ?hal.KernelDesc = null,
     trellis_moe_gemm_i8: ?hal.KernelDesc = null,
     trellis_moe_gemm_k4: ?hal.KernelDesc = null,
@@ -1042,6 +1044,8 @@ pub const Ds41Kernels = struct {
                 out.trellis_inter_boundary_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_inter_boundary_i8");
                 out.trellis_output_accum = try device.getKernel(tm_mod, "hix2_ds41_trellismx_output_accum");
                 out.trellis_gemv_grouped = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
+                out.trellis_gemv_grouped_i8 = device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped_i8") catch null;
+                out.trellis_gemv_grouped_k4 = device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped_k4") catch null;
                 out.trellis_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
                 out.trellis_moe_gemm_i8 = device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_i8") catch null;
                 out.trellis_moe_gemm_k4 = device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_k4") catch null;
@@ -3986,7 +3990,14 @@ pub const Runner = struct {
                         .use_slc = slc1,
                         .pad0 = 0,
                     };
-                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ 2 * (inter_loc / 16), pairs, 1 }, .{ 128, 1, 1 }, gg13);
+                    if (rk.k.trellis_gemv_grouped_i8 != null and (!tb.has_k4 or rk.k.trellis_gemv_grouped_k4 != null)) {
+                        try self.sub(rk, rk.k.trellis_gemv_grouped_i8.?, .{ 2 * (inter_loc / 16), pairs, 1 }, .{ 128, 1, 1 }, gg13);
+                        if (tb.has_k4) {
+                            try self.sub(rk, rk.k.trellis_gemv_grouped_k4.?, .{ 2 * (inter_loc / 16), pairs, 1 }, .{ 128, 1, 1 }, gg13);
+                        }
+                    } else {
+                        try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ 2 * (inter_loc / 16), pairs, 1 }, .{ 128, 1, 1 }, gg13);
+                    }
 
                     try self.sub(rk, rk.k.trellis_inter_boundary_i8.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInterArgs{
                         .gate_va = rk.gate_buf_va,
@@ -4017,7 +4028,14 @@ pub const Runner = struct {
                         .use_slc = slc2,
                         .pad0 = 0,
                     };
-                    try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ h / 16, pairs, 1 }, .{ 128, 1, 1 }, gg2);
+                    if (rk.k.trellis_gemv_grouped_i8 != null and (!tb.has_k4 or rk.k.trellis_gemv_grouped_k4 != null)) {
+                        try self.sub(rk, rk.k.trellis_gemv_grouped_i8.?, .{ h / 16, pairs, 1 }, .{ 128, 1, 1 }, gg2);
+                        if (tb.has_k4) {
+                            try self.sub(rk, rk.k.trellis_gemv_grouped_k4.?, .{ h / 16, pairs, 1 }, .{ 128, 1, 1 }, gg2);
+                        }
+                    } else {
+                        try self.sub(rk, rk.k.trellis_gemv_grouped.?, .{ h / 16, pairs, 1 }, .{ 128, 1, 1 }, gg2);
+                    }
                 } else {
                     const tile_bm: u32 = 64;
                     try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2MoeSortTilesArgs{

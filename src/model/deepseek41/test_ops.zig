@@ -3617,6 +3617,8 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
     const k_out_acc = try device.getKernel(tm_mod, "hix2_ds41_trellismx_output_accum");
     const k_dec_csf = try device.getKernel(tm_mod, "hix2_ds41_trellismx_decode_i8_csf");
     const k_gemv = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped");
+    const k_gemv_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped_i8");
+    const k_gemv_k4 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_gemv_grouped_k4");
     const k_moe_gemm = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm");
     const k_moe_gemm_i8 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_i8");
     const k_moe_gemm_k4 = try device.getKernel(tm_mod, "hix2_ds41_trellismx_moe_gemm_k4");
@@ -3949,6 +3951,28 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             var lbl_buf: [80]u8 = undefined;
             const lbl = try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_gemv_grouped_m{d}_slc{d}_k2k3k4", .{ m_cur, use_slc });
             try report(out, lbl, util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+
+            @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+            try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+            const gg_split = abi.Hix2Ds41TrellisGemvGroupedArgs{
+                .x_i8_va = x_i8_d.va,
+                .x_sc_va = x_sc_d.va,
+                .descs_va = descs_d.va,
+                .lut_e2m1_va = lut2_va,
+                .lut_e4m3_va = lut8_va,
+                .groups_va = groups_d.va,
+                .num_uniq_va = num_uniq_d.va,
+                .out_va = out_d.va,
+                .out_stride = R,
+                .x_is_pid = 0,
+                .use_slc = use_slc,
+                .pad0 = 0,
+            };
+            try launch(c, k_gemv_i8, .{ R / 16, pairs_cur, 1 }, .{ 128, 1, 1 }, gg_split);
+            try launch(c, k_gemv_k4, .{ R / 16, pairs_cur, 1 }, .{ 128, 1, 1 }, gg_split);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+            var lbl_sp: [80]u8 = undefined;
+            try report(out, try std.fmt.bufPrint(&lbl_sp, "dsv41_trellismx_rdna_gemv_split_m{d}_slc{d}_k2k3k4", .{ m_cur, use_slc }), util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
         }
     }
 
@@ -4064,6 +4088,30 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             try report(out, try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_gemv_dual_w1_m{d}", .{m_cur}), util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
             try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out3_d.va, .offset = out3_d.offset, .size = pairs_cur * R * 2 });
             try report(out, try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_gemv_dual_w3_m{d}", .{m_cur}), util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref3[0 .. pairs_cur * R]), 2e-3);
+
+            @memset(got_h[0 .. pairs_cur * R], 0x7E00);
+            try arena.copyIn(device, .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+            try arena.copyIn(device, .{ .va = out3_d.va, .offset = out3_d.offset, .size = pairs_cur * R * 2 }, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]));
+            const gg_split_dual = abi.Hix2Ds41TrellisGemvGroupedArgs{
+                .x_i8_va = x_i8_d.va,
+                .x_sc_va = x_sc_d.va,
+                .descs_va = descs_d.va,
+                .lut_e2m1_va = descs3_d.va,
+                .lut_e4m3_va = out3_d.va,
+                .groups_va = groups_d.va,
+                .num_uniq_va = num_uniq_d.va,
+                .out_va = out_d.va,
+                .out_stride = R,
+                .x_is_pid = 0,
+                .use_slc = 1,
+                .pad0 = 0,
+            };
+            try launch(c, k_gemv_i8, .{ 2 * (R / 16), pairs_cur, 1 }, .{ 128, 1, 1 }, gg_split_dual);
+            try launch(c, k_gemv_k4, .{ 2 * (R / 16), pairs_cur, 1 }, .{ 128, 1, 1 }, gg_split_dual);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out_d.va, .offset = out_d.offset, .size = pairs_cur * R * 2 });
+            try report(out, try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_gemv_split_dual_w1_m{d}", .{m_cur}), util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref64[0 .. pairs_cur * R]), 2e-3);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_h[0 .. pairs_cur * R]), .{ .va = out3_d.va, .offset = out3_d.offset, .size = pairs_cur * R * 2 });
+            try report(out, try std.fmt.bufPrint(&lbl_buf, "dsv41_trellismx_rdna_gemv_split_dual_w3_m{d}", .{m_cur}), util.common.compareF16VsF64(got_h[0 .. pairs_cur * R], ref3[0 .. pairs_cur * R]), 2e-3);
         }
 
         const m_dual: u32 = 64;
