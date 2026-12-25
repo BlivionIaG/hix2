@@ -16,7 +16,7 @@
 //!       43: `v7_draft_u2`     (2.00 bpw + g128 scale/zp, 4 VALU/4w)
 
 const std = @import("std");
-const v6 = @import("hi2_v6");
+const v6 = @import("../loader/hi2_v6.zig");
 
 pub const FORMAT_VERSION_V7: []const u8 = "7.0";
 pub const HI2_V7_BLOB_MAGIC: [8]u8 = "HI2BLOB7".*;

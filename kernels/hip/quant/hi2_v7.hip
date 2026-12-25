@@ -154,7 +154,7 @@ __device__ __forceinline__ uint32_t v7_load_tile_word(
         constexpr uint32_t kQuads = NWORDS >> 2;
         hix2_kir::kir_u32x4 v = {0u, 0u, 0u, 0u};
         if (lane < kQuads) {
-            const G_CPTR(hix2_kir::kir_u32x4) p4 =
+            G_CPTR(hix2_kir::kir_u32x4) p4 =
                 reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(codes_base + tile_off) + lane;
             v = hix2_kir::kir_load_u4_nt_view(p4, view, use_slc);
         }

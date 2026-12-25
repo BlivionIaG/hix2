@@ -2916,12 +2916,9 @@ pub fn build(b: *std.Build) void {
     });
     const hi2_v7_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/quant/hi2_v7.zig"),
+            .root_source_file = b.path("src/hi2_v7_unit_test.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{ .name = "hi2_v6", .module = hi2_v6_tests.root_module },
-            },
         }),
     });
     const engram_prefetch_tests = b.addTest(.{
