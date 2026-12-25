@@ -3704,7 +3704,7 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
             var amax: f32 = 0.0;
             for (0..pk) |ki| amax = @max(amax, @abs(@as(f32, @floatCast(@as(f16, @bitCast(px_h[r * pk + ki]))))));
             const sc: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
-            if (@abs(got_psc[r] - sc) > 1e-6) return error.VerificationFailed;
+            if (!std.math.isFinite(got_psc[r]) or @abs(got_psc[r] - sc) > 1e-6) return error.VerificationFailed;
             for (0..pk) |ki| {
                 const vf: f32 = @floatCast(@as(f16, @bitCast(px_h[r * pk + ki])));
                 const q_ref: i32 = @intFromFloat(@max(@as(f32, -127.0), @min(@as(f32, 127.0), @round(vf * (127.0 / amax)))));

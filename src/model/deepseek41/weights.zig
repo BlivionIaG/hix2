@@ -1584,6 +1584,7 @@ fn finalizeSlicedMxfpMat(
     arena: *VramArena,
     sl: SlicedMxfpHost,
     convert_i8_blk64: bool,
+    allow_pad_64: bool,
 ) !Ds41Mat {
     if (sl.is_unquantized) {
         if (convert_i8_blk64 and sl.is_bf16 and bf16BytesFitFp16Range(sl.q_bytes)) {
@@ -1607,7 +1608,8 @@ fn finalizeSlicedMxfpMat(
             .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
         } };
     }
-    if (convert_i8_blk64 and !sl.is_fp4 and (sl.cols % 32) == 0 and sl.group_size > 0 and (64 % sl.group_size) == 0 and (sl.cols % sl.group_size) == 0) {
+    const cols_ok = (sl.cols % 64) == 0 or (allow_pad_64 and (sl.cols % 32) == 0);
+    if (convert_i8_blk64 and !sl.is_fp4 and cols_ok and sl.group_size > 0 and (64 % sl.group_size) == 0 and (sl.cols % sl.group_size) == 0) {
         var conv = try trellismx_mod.convertMxfp8ToInt8Blk64(
             allocator,
             sl.q_bytes,
@@ -1651,6 +1653,7 @@ fn loadMxfpMatFromSource(
     prefix: []const u8,
     slice_spec: MatrixSliceSpec,
     convert_i8_blk64: bool,
+    allow_pad_64: bool,
 ) !Ds41Mat {
     var lk = try openMxfpMatrix(allocator, src, mc, prefix);
     defer lk.deinit();
@@ -1673,7 +1676,7 @@ fn loadMxfpMatFromSource(
     );
     defer sl.deinit();
 
-    return finalizeSlicedMxfpMat(allocator, device, arena, sl, convert_i8_blk64);
+    return finalizeSlicedMxfpMat(allocator, device, arena, sl, convert_i8_blk64, allow_pad_64);
 }
 
 fn loadHi2BlobSliced(
@@ -1742,6 +1745,27 @@ fn measureEngramLayerBytes(
     return total;
 }
 
+fn loadDs41MatEx(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *VramArena,
+    src: TensorSource,
+    mc: *const model_config.ModelConfig,
+    qmode: QuantMode,
+    is_metal: bool,
+    prefix: []const u8,
+    slice_spec: MatrixSliceSpec,
+    allow_pad_64: bool,
+) !Ds41Mat {
+    if (qmode == .hi2_v6) {
+        if (src != .dir) return error.UnsupportedPackFormat;
+        const blob = try loadHi2BlobSliced(allocator, src.dir, prefix, mc, slice_spec);
+        defer allocator.free(blob);
+        return .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, arena, blob, true) };
+    }
+    return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec, !is_metal and qmode == .trellismx, allow_pad_64);
+}
+
 fn loadDs41Mat(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1753,13 +1777,7 @@ fn loadDs41Mat(
     prefix: []const u8,
     slice_spec: MatrixSliceSpec,
 ) !Ds41Mat {
-    if (qmode == .hi2_v6) {
-        if (src != .dir) return error.UnsupportedPackFormat;
-        const blob = try loadHi2BlobSliced(allocator, src.dir, prefix, mc, slice_spec);
-        defer allocator.free(blob);
-        return .{ .hi2v6 = try uploadHi2MatrixFromBlob(device, arena, blob, true) };
-    }
-    return loadMxfpMatFromSource(allocator, device, arena, src, mc, prefix, slice_spec, !is_metal and qmode == .trellismx);
+    return loadDs41MatEx(allocator, device, arena, src, mc, qmode, is_metal, prefix, slice_spec, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2760,7 +2778,7 @@ pub fn loadFromPathEx(
                         .{ .row_start = g_global * o_rank, .row_count = o_rank },
                     );
                     defer sl.deinit();
-                    wo_a_groups[gl] = try finalizeSlicedMxfpMat(allocator, device, &l_arena, sl, !is_metal and qmode == .trellismx);
+                    wo_a_groups[gl] = try finalizeSlicedMxfpMat(allocator, device, &l_arena, sl, !is_metal and qmode == .trellismx, false);
                 }
             }
         }
@@ -2888,7 +2906,7 @@ pub fn loadFromPathEx(
                 try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{l}),
                 .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
             );
-            sh_w2 = try loadDs41Mat(
+            sh_w2 = try loadDs41MatEx(
                 allocator,
                 device,
                 &l_arena,
@@ -2898,6 +2916,7 @@ pub fn loadFromPathEx(
                 is_metal,
                 try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{l}),
                 .{ .col_start = plan.shared_inter_start, .col_count = plan.shared_inter_local },
+                true,
             );
             if (qmode == .hi2_v6) {
                 shared_w13_has_cb3 = (((sh_w1.?.hi2v6.desc.flags | sh_w3.?.hi2v6.desc.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0);
@@ -3631,6 +3650,163 @@ test "convertBf16ToFp16Bytes converts safe BF16 values bit-exact to FP16" {
     try std.testing.expect(!bf16BytesFitFp16Range(&over));
     const inf_val = [_]u8{ 0x80, 0x7f }; // +Inf
     try std.testing.expect(!bf16BytesFitFp16Range(&inf_val));
+}
+
+test "finalizeSlicedMxfpMat keeps cols%64==32 as mxfp8 unless allow_pad_64 is true" {
+    const allocator = std.testing.allocator;
+    const MockCtx = struct {
+        allocs: std.ArrayList([]align(256) u8) = .empty,
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return .{ .backend = .cpu, .num_gpus = 1, .gpus = undefined };
+        }
+        fn deinit(_: *anyopaque) void {}
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const buf = std.testing.allocator.alignedAlloc(u8, .fromByteUnits(256), bytes) catch return error.OutOfMemory;
+            self.allocs.append(std.testing.allocator, buf) catch return error.OutOfMemory;
+            return .{ .va = @intFromPtr(buf.ptr), .size = bytes, .handle = @intCast(self.allocs.items.len), .host_ptr = buf.ptr, .kind = kind, .dev_idx = dev };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (buf.handle == 0) return;
+            const idx: usize = @intCast(buf.handle - 1);
+            if (idx < self.allocs.items.len and self.allocs.items[idx].len > 0) {
+                std.testing.allocator.free(self.allocs.items[idx]);
+                self.allocs.items[idx] = &.{};
+            }
+        }
+        fn enablePeerAccess(_: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
+            return buf.va;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.Unsupported;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.Unsupported;
+        }
+        fn createQueue(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.Unsupported;
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+            @memcpy(buf.host_ptr.?[off..][0..src.len], src);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, off: usize) hal.Error!void {
+            @memcpy(dst, buf.host_ptr.?[off..][0..dst.len]);
+        }
+        fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.Unsupported;
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 1;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 0;
+        }
+        fn gpuInfo(_: *anyopaque, dev: u32) hal.GpuInfo {
+            return .{ .dev_idx = dev, .gpu_id = 0, .drm_render_minor = 0, .simd_count = 1, .gfx_target = 0 };
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+    };
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = MockCtx.initDevices,
+        .deinit = MockCtx.deinit,
+        .allocMem = MockCtx.allocMem,
+        .importDmabuf = MockCtx.importDmabuf,
+        .freeMem = MockCtx.freeMem,
+        .enablePeerAccess = MockCtx.enablePeerAccess,
+        .loadHsaco = MockCtx.loadHsaco,
+        .getKernel = MockCtx.getKernel,
+        .createQueue = MockCtx.createQueue,
+        .destroyQueue = MockCtx.destroyQueue,
+        .submitKernel = MockCtx.submitKernel,
+        .submitKernelEx = MockCtx.submitKernelEx,
+        .flushQueue = MockCtx.flushQueue,
+        .submitBarrier = MockCtx.submitBarrier,
+        .waitSignal = MockCtx.waitSignal,
+        .pollSignal = MockCtx.pollSignal,
+        .submitCopyAsync = MockCtx.submitCopyAsync,
+        .submitCopyBatchAsync = MockCtx.submitCopyBatchAsync,
+        .copyH2D = MockCtx.copyH2D,
+        .copyD2H = MockCtx.copyD2H,
+        .allocSignal = MockCtx.allocSignal,
+        .freeSignal = MockCtx.freeSignal,
+        .simdCount = MockCtx.simdCount,
+        .gfxTarget = MockCtx.gfxTarget,
+        .gpuInfo = MockCtx.gpuInfo,
+        .beginGraphCapture = MockCtx.beginGraphCapture,
+        .endGraphCapture = MockCtx.endGraphCapture,
+        .replayGraph = MockCtx.replayGraph,
+    };
+    var mock = MockCtx{};
+    defer mock.allocs.deinit(allocator);
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
+    var arena = try VramArena.init(dev, 0, 16 * 1024, .device_cached);
+    defer arena.deinit(dev);
+
+    const rows: u32 = 2;
+    const cols: u32 = 288;
+    const q_bytes = try allocator.alloc(u8, rows * cols);
+    defer allocator.free(q_bytes);
+    @memset(q_bytes, 0x38); // 1.0 in E4M3
+    const sc_bytes = try allocator.alloc(u8, rows * (cols / 32));
+    defer allocator.free(sc_bytes);
+    @memset(sc_bytes, 127); // 1.0 in UE8M0
+    const sl = SlicedMxfpHost{
+        .allocator = allocator,
+        .is_unquantized = false,
+        .is_bf16 = false,
+        .is_fp4 = false,
+        .rows = rows,
+        .cols = cols,
+        .group_size = 32,
+        .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
+        .q_bytes = q_bytes,
+        .sc_bytes = sc_bytes,
+    };
+
+    const m_no_pad = try finalizeSlicedMxfpMat(allocator, dev, &arena, sl, true, false);
+    try std.testing.expect(m_no_pad == .mxfp8);
+    try std.testing.expectEqual(@as(u32, 288), m_no_pad.mxfp8.cols);
+
+    const m_pad = try finalizeSlicedMxfpMat(allocator, dev, &arena, sl, true, true);
+    try std.testing.expect(m_pad == .i8_blk);
+    try std.testing.expectEqual(@as(u32, 320), m_pad.i8_blk.cols);
+    try std.testing.expectEqual(@as(u32, 288), m_pad.i8_blk.orig_cols);
 }
 
 test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
