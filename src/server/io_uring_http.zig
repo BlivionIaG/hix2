@@ -298,7 +298,7 @@ pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_
 const CORS_HEADERS =
     "Access-Control-Allow-Origin: *\r\n" ++
     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id\r\n" ++
+    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id, anthropic-version, anthropic-beta, x-api-key\r\n" ++
     "Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id\r\n";
 
 fn formatHttpResponse(
@@ -4146,6 +4146,13 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
             if (std.mem.indexOf(u8, mr, "\"reasoning\":true") == null) return;
             if (std.mem.indexOf(u8, mr, "\"tools\":true") == null) return;
             if (std.mem.indexOf(u8, mr, "\"vision\":true") == null) return;
+
+            // 1b. OPTIONS /v1/messages allows Anthropic browser headers
+            const opt_msg = tcpExchange(pa, c.port, "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HTTP/1.1 204 No Content") catch return;
+            defer pa.free(opt_msg);
+            if (std.mem.indexOf(u8, opt_msg, "anthropic-version") == null) return;
+            if (std.mem.indexOf(u8, opt_msg, "anthropic-beta") == null) return;
+            if (std.mem.indexOf(u8, opt_msg, "x-api-key") == null) return;
 
             // 2. OpenAI /v1/chat/completions streaming with stream_options.include_usage (FreeHand shape)
             const oai_body = "{\"model\":\"qwen4-test\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"os?\"}]}";
