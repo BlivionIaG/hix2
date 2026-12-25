@@ -2121,7 +2121,14 @@ fn buildAllHipModulesForArch(
     }
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/fitq_quant.hip", "fitq_quant", isa_audit_step, &fitq_audit_specs);
 
-    var fitq2_audit_specs: [5 + 16 * 10]KernelAuditSpec = undefined;
+    const fitq2_codecs = [_][]const u8{
+        "fq0p5",  "fq0p75", "fq1",   "fq1p25",
+        "fq1p5",  "fq1p75", "fq2",   "fq2p5",
+        "fq3",    "fq3p5",  "fq4",   "fq4p5",
+        "fq5",    "fq5p5",  "fq6",   "v2_plain8",
+        "v4_any",
+    };
+    var fitq2_audit_specs: [5 + fitq2_codecs.len * 12 + 4]KernelAuditSpec = undefined;
     fitq2_audit_specs[0] = .{
         .name = "hix2_fitq2_quant_a8_blk128",
         .max_vgprs = "64",
@@ -2154,84 +2161,115 @@ fn buildAllHipModulesForArch(
         .max_sgprs = "92",
         .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
     };
-    const fitq2_codecs = [_][]const u8{
-        "fq0p5", "fq0p75", "fq1", "fq1p25",
-        "fq1p5", "fq1p75", "fq2", "fq2p5",
-        "fq3",   "fq3p5",  "fq4", "fq4p5",
-        "fq5",   "fq5p5",  "fq6", "v2_plain8",
-    };
     inline for (fitq2_codecs, 0..) |fc, fi| {
-        const base = 5 + fi * 10;
+        const base = 5 + fi * 12;
+        const is_v4_any = comptime std.mem.eql(u8, fc, "v4_any");
         const req_dot: []const []const u8 = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8};
         const req_gemm: []const []const u8 = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8};
+        const gemm_vgprs = if (is_v4_any and is_rdna3) "144" else if (is_v4_any) "128" else "122";
+        const gemv_vgprs = if (is_v4_any) (if (is_rdna3) "80" else "64") else "80";
+        const grp_vgprs = if (is_v4_any) (if (is_rdna3) "80" else "72") else "90";
         fitq2_audit_specs[base + 0] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8",
-            .max_vgprs = "80",
+            .max_vgprs = gemv_vgprs,
             .max_sgprs = "92",
             .require_insns = req_dot,
             .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 1] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_cta_sk4",
-            .max_vgprs = "80",
+            .max_vgprs = gemv_vgprs,
             .max_sgprs = "92",
             .require_insns = req_dot,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 2] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_grouped",
-            .max_vgprs = "90",
+            .max_vgprs = grp_vgprs,
             .max_sgprs = "92",
             .require_insns = req_dot,
             .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 3] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_cta_sk4_grouped",
-            .max_vgprs = "90",
+            .max_vgprs = grp_vgprs,
             .max_sgprs = "92",
             .require_insns = req_dot,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 4] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8",
-            .max_vgprs = "122",
+            .max_vgprs = gemm_vgprs,
             .max_sgprs = "92",
             .require_insns = req_gemm,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 5] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_splitk",
-            .max_vgprs = "122",
+            .max_vgprs = gemm_vgprs,
             .max_sgprs = "92",
             .require_insns = req_gemm,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 6] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm16",
-            .max_vgprs = "122",
+            .max_vgprs = gemm_vgprs,
             .max_sgprs = "92",
             .require_insns = req_gemm,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 7] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm16_splitk",
-            .max_vgprs = "122",
+            .max_vgprs = gemm_vgprs,
             .max_sgprs = "92",
             .require_insns = req_gemm,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 8] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm64",
-            .max_vgprs = "122",
+            .max_vgprs = gemm_vgprs,
             .max_sgprs = "92",
             .require_insns = req_gemm,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[base + 9] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm64_splitk",
-            .max_vgprs = "122",
+            .max_vgprs = gemm_vgprs,
             .max_sgprs = "92",
             .require_insns = req_gemm,
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq2_audit_specs[base + 10] = .{
+            .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_m4",
+            .max_vgprs = gemv_vgprs,
+            .max_sgprs = "92",
+            .require_insns = req_dot,
+            .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq2_audit_specs[base + 11] = .{
+            .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_m8",
+            .max_vgprs = grp_vgprs,
+            .max_sgprs = "92",
+            .require_insns = req_dot,
+            .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+        };
+    }
+    const extra_m4_base = 5 + fitq2_codecs.len * 12;
+    const req_dot_extra: []const []const u8 = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8};
+    inline for (.{ "v2_plain8", "v4_any" }, 0..) |fc, ei| {
+        const eb = extra_m4_base + ei * 2;
+        fitq2_audit_specs[eb + 0] = .{
+            .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_grouped_m4",
+            .max_vgprs = if (is_rdna3) "80" else "64",
+            .max_sgprs = "92",
+            .require_insns = req_dot_extra,
+            .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq2_audit_specs[eb + 1] = .{
+            .name = "hix2_fitq2_" ++ fc ++ "_gemv_a8_cta_sk4_grouped_m4",
+            .max_vgprs = if (is_rdna3) "80" else "64",
+            .max_sgprs = "92",
+            .require_insns = req_dot_extra,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
     }

@@ -43,12 +43,20 @@ void hix2_fitq2_##NAME##_gemv_a8_cta_sk4(Hix2FitqGemvA8Args args) { \
     hix2_kir::fitq2_gemv_a8_impl<CODE_ID, 4u>(args); \
 } \
 extern "C" __global__ __launch_bounds__(64, 4) \
+void hix2_fitq2_##NAME##_gemv_a8_m4(Hix2FitqGemvA8Args args) { \
+    hix2_kir::fitq2_gemv_a8_multi_dense_impl<CODE_ID, 4u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(64, 4) \
+void hix2_fitq2_##NAME##_gemv_a8_m8(Hix2FitqGemvA8Args args) { \
+    hix2_kir::fitq2_gemv_a8_multi_dense_impl<CODE_ID, 8u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(64, 4) \
 void hix2_fitq2_##NAME##_gemv_a8_grouped(Hix2FitqGemvA8GroupedArgs args) { \
-    hix2_kir::fitq2_gemv_a8_grouped_impl<CODE_ID, 1u>(args); \
+    hix2_kir::fitq2_gemv_a8_grouped_impl<CODE_ID, 1u, 8u>(args); \
 } \
 extern "C" __global__ __launch_bounds__(256, 2) \
 void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_grouped(Hix2FitqGemvA8GroupedArgs args) { \
-    hix2_kir::fitq2_gemv_a8_grouped_impl<CODE_ID, 4u>(args); \
+    hix2_kir::fitq2_gemv_a8_grouped_impl<CODE_ID, 4u, 8u>(args); \
 } \
 extern "C" __global__ __launch_bounds__(128, 2) \
 void hix2_fitq2_##NAME##_gemm_a8(Hix2FitqGemmA8Args args) { \
@@ -75,6 +83,16 @@ void hix2_fitq2_##NAME##_gemm_a8_bm64_splitk(Hix2FitqGemmA8Args args) { \
     hix2_kir::fitq2_gemm_a8_impl<CODE_ID, true, 64u>(args); \
 }
 
+#define HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(NAME, CODE_ID) \
+extern "C" __global__ __launch_bounds__(64, 4) \
+void hix2_fitq2_##NAME##_gemv_a8_grouped_m4(Hix2FitqGemvA8GroupedArgs args) { \
+    hix2_kir::fitq2_gemv_a8_grouped_impl<CODE_ID, 1u, 4u>(args); \
+} \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_grouped_m4(Hix2FitqGemvA8GroupedArgs args) { \
+    hix2_kir::fitq2_gemv_a8_grouped_impl<CODE_ID, 4u, 4u>(args); \
+}
+
 HIX2_FITQ2_DEFINE_CODE_KERNELS(fq0p5, HIX2_FITQ_CODE_FQ0P5)
 HIX2_FITQ2_DEFINE_CODE_KERNELS(fq0p75, HIX2_FITQ_CODE_FQ0P75)
 HIX2_FITQ2_DEFINE_CODE_KERNELS(fq1, HIX2_FITQ_CODE_FQ1)
@@ -91,3 +109,6 @@ HIX2_FITQ2_DEFINE_CODE_KERNELS(fq5, HIX2_FITQ_CODE_FQ5)
 HIX2_FITQ2_DEFINE_CODE_KERNELS(fq5p5, HIX2_FITQ_CODE_FQ5P5)
 HIX2_FITQ2_DEFINE_CODE_KERNELS(fq6, HIX2_FITQ_CODE_FQ6)
 HIX2_FITQ2_DEFINE_CODE_KERNELS(v2_plain8, HIX2_FITQ_CODE_V2_PLAIN8)
+HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(v2_plain8, HIX2_FITQ_CODE_V2_PLAIN8)
+HIX2_FITQ2_DEFINE_CODE_KERNELS(v4_any, hix2_kir::kFitq2V4AnyId)
+HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(v4_any, hix2_kir::kFitq2V4AnyId)

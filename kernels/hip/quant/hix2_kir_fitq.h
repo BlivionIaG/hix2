@@ -949,11 +949,12 @@ __device__ __forceinline__ void fitq_gemv_a8_impl(const Hix2FitqGemvA8Args& args
     G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va);
     uint32_t xrow = pid;
     if (args.router_ids_va != 0ull) {
-        const uint32_t raw_eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid];
-        if (raw_eid == HIX2_MOE_SKIP_EID) return;
-        const uint32_t eid = raw_eid % args.expert_mod;
-        desc = &desc[eid];
-        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+        const int32_t raw_eid = static_cast<int32_t>(
+            hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid]));
+        const int32_t eid = fitq_resolve_local_eid(raw_eid, args.expert_mod);
+        if (eid < 0) return;
+        desc = &desc[static_cast<uint32_t>(eid)];
+        xrow = hix2_readfirst_u32((args.x_src_div > 1u) ? (pid / args.x_src_div) : pid);
     }
     if (desc->code != CodeId) return;
     if (rt >= ((desc->r_total + 63u) >> 6)) return;

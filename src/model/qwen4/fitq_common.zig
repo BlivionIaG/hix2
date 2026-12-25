@@ -708,6 +708,32 @@ fn isShardedArenaRecord(nm: *const ModelNames, name: []const u8, sh: types.Qwen4
     return false;
 }
 
+fn isUploadedAsF16InArena(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, ".input_mix_weight_down") != null or
+        std.mem.indexOf(u8, name, ".input_mix_weight_up") != null or
+        std.mem.indexOf(u8, name, ".block_inject_weight") != null or
+        std.mem.indexOf(u8, name, ".hc_norm") != null or
+        std.mem.eql(u8, name, "final_hc.down") or
+        std.mem.eql(u8, name, "final_hc.up") or
+        std.mem.eql(u8, name, "final_hc.norm") or
+        std.mem.indexOf(u8, name, ".ple.key_proj") != null or
+        std.mem.indexOf(u8, name, ".ple.value_proj") != null or
+        std.mem.indexOf(u8, name, ".ple.norm_") != null or
+        std.mem.indexOf(u8, name, ".ple.conv1d") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_a") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_b") != null or
+        std.mem.indexOf(u8, name, "linear_attn.conv1d") != null or
+        std.mem.indexOf(u8, name, "linear_attn.dt_bias") != null or
+        std.mem.indexOf(u8, name, "linear_attn.norm") != null or
+        std.mem.indexOf(u8, name, "self_attn.q_norm") != null or
+        std.mem.indexOf(u8, name, "self_attn.k_norm") != null or
+        std.mem.indexOf(u8, name, "indexer.index_qk_proj") != null or
+        std.mem.indexOf(u8, name, "indexer.q_layernorm") != null or
+        std.mem.indexOf(u8, name, "indexer.k_layernorm") != null or
+        std.mem.indexOf(u8, name, "mlp.gate.weight") != null or
+        std.mem.indexOf(u8, name, "mlp.shared_expert_gate") != null;
+}
+
 pub fn estimateArenaBytes(
     comptime SourceT: type,
     src: *const SourceT,
@@ -725,6 +751,7 @@ pub fn estimateArenaBytes(
     var replicated_sum: u64 = 0;
     var sharded_mats: u64 = 0;
     var replicated_mats: u64 = 0;
+    var sign_bytes: u64 = @as(u64, mc.hidden_size) / 4 * 256;
 
     const count = src.recordCount();
     for (0..count) |ri| {
@@ -739,14 +766,22 @@ pub fn estimateArenaBytes(
             replicated_sum += rows * cols + rows * 4 + 512;
             continue;
         }
-        if (rec.kind == .signs) continue;
+        if (rec.kind == .signs) {
+            sign_bytes += std.mem.alignForward(u64, @max(rec.payload_bytes, 64), 64);
+            continue;
+        }
 
         var rec_bytes: u64 = rec.payload_bytes;
-        if (rec.kind == .@"packed" and rec.rank == 2 and (rec.rot_in > opts.max_rot_in or rec.rot_out > opts.max_rot_out)) {
+        if (isUploadedAsF16InArena(rec.name)) {
+            var elems: u64 = 1;
+            for (0..rec.rank) |di| elems *= @as(u64, rec.shape[di]);
+            const f16_sz = elems * 2 + if (rec.rank == 2) @as(u64, rec.shape[0]) * 4 else 0;
+            rec_bytes = @max(rec_bytes, f16_sz);
+        } else if (rec.kind == .@"packed" and rec.rank == 2 and (rec.rot_in > opts.max_rot_in or rec.rot_out > opts.max_rot_out)) {
             rec_bytes = @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) + @as(u64, rec.shape[0]) * 4;
         } else if (rec.kind == .@"packed" or rec.kind == .plain8) {
             if (!opts.scale_is_f32 and rec.rank == 2) rec_bytes += @as(u64, rec.shape[0]) * 4;
-            if (rec.rot_out > 1 and rec.rank == 2) rec_bytes += ((@as(u64, rec.shape[0]) + 31) / 32) * 4;
+            if (rec.rot_out > 1 and rec.rank == 2) rec_bytes += std.mem.alignForward(u64, ((@as(u64, rec.shape[0]) + 31) / 32) * 4, 64);
         } else if (rec.kind == .exact and rec.rank == 2) {
             rec_bytes = @max(rec_bytes, @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) * 2) + @as(u64, rec.shape[0]) * 4;
         }
@@ -775,7 +810,6 @@ pub fn estimateArenaBytes(
     const hc_i8_bytes: u64 = @as(u64, mc.num_hidden_layers) * 2 *
         (@as(u64, sh.hc_r_local) * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) +
             @as(u64, mc.hc_count) * @as(u64, sh.hc_h_local) * @as(u64, mc.hc_lowrank) + 512);
-    const sign_bytes: u64 = @as(u64, mc.hidden_size) / 4 * 256;
     const desc_bytes: u64 = (sharded_mats + replicated_mats + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
     const out_signs_stride: u64 = std.mem.alignForward(u64, ((@as(u64, mc.hidden_size) + 31) / 32) * 4, 64);
     const w2_out_signs_bytes: u64 = if (offload_moe)

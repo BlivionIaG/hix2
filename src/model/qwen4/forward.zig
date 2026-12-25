@@ -419,7 +419,7 @@ pub fn submitV5FwhtQuant(
 }
 
 fn canUseGgmlCtaSk4(m_tokens: u32, r_total: u32, k_cols: u32) bool {
-    return m_tokens > 0 and m_tokens <= 4 and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
+    return m_tokens > 0 and m_tokens <= 4 and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 4;
 }
 
 fn fitqCodeBpwX16(code: u32) u32 {
@@ -451,23 +451,29 @@ fn fitqCodeBpwX16(code: u32) u32 {
     };
 }
 
+const FITQ2_V4_ANY_CODE_MASK: u32 = ((@as(u32, 1) << 10) - 1) << abi.HIX2_FITQ_CODE_FQ1P75;
+
 fn fitqUseSlc(
     spec: arch_spec.ArchSpec,
     is_v2: bool,
     m_tokens: u32,
+    tile_bm: u32,
     r_total: u32,
     k_cols: u32,
     code: u32,
     expert_mod: u32,
     is_moe: bool,
+    model_vram_bytes: u64,
 ) u32 {
     // RDNA1 (gfx1011) has no Infinity Cache / MALL; keep use_slc=0 on FITQ 2.0.
     if (is_v2 and spec.l3_infinity_cache_mb == 0) return 0;
     const bpw_x16 = if (is_v2) fitqCodeBpwX16(code) else 64;
     const stream = if (is_moe)
         arch_spec.useSlcForMoe(spec, m_tokens, expert_mod, r_total, k_cols, bpw_x16)
+    else if (is_v2 and m_tokens <= 8)
+        arch_spec.useSlcForMatrixInModel(spec, m_tokens, tile_bm, r_total, k_cols, bpw_x16, false, model_vram_bytes)
     else
-        arch_spec.useSlcForMatrix(spec, m_tokens, 4, r_total, k_cols, bpw_x16, m_tokens > 1);
+        arch_spec.useSlcForMatrix(spec, m_tokens, tile_bm, r_total, k_cols, bpw_x16, m_tokens > 1);
     return if (stream) 1 else 0;
 }
 
@@ -726,6 +732,7 @@ fn submitFitqMoeMatmul(
     x_sum_va: u64,
     rids_va: u64,
     out_va: u64,
+    m_tokens: u32,
     pairs: u32,
     x_src_div: u32,
     out_stride: u32,
@@ -741,13 +748,32 @@ fn submitFitqMoeMatmul(
     const use_sk4 = canUseGgmlCtaSk4(pairs, fd0.r_total, fd0.k_cols);
     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
     const gemv_m_tok = if (rids_va != 0) pairs / @max(@as(u32, 1), x_src_div) else pairs;
+    const routed_expert_mod = if (rk.w.sh.moe_ep and rk.w.sh.moe_ep_world > 1)
+        fitqPackedExpertMod(rk, rk.w.mc.n_routed_experts)
+    else
+        expert_mod;
     var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
+    const v4_mask: u32 = if (is_v2 and rk.k.fitq2.has_v4_any) (mask & FITQ2_V4_ANY_CODE_MASK) else 0;
+    var dispatch_v4_any = (@popCount(v4_mask) > 1);
+    if (dispatch_v4_any) mask &= ~v4_mask;
     var first_launch = true;
-    while (mask != 0) {
-        const cid: u32 = @ctz(mask);
-        mask &= mask - 1;
-        const fk = if (is_v2) rk.k.fitq2.forCode(cid) else rk.k.fitq.forCode(cid);
-        const fitq_slc = fitqUseSlc(spec, is_v2, gemv_m_tok, fd0.r_total, fd0.k_cols, cid, expert_mod, rids_va != 0);
+    while (dispatch_v4_any or mask != 0) {
+        const is_v4_dispatch = dispatch_v4_any;
+        const cid: u32 = if (is_v4_dispatch) blk_c: {
+            dispatch_v4_any = false;
+            break :blk_c @intCast(31 - @clz(v4_mask));
+        } else blk_c: {
+            const c: u32 = @ctz(mask);
+            mask &= mask - 1;
+            break :blk_c c;
+        };
+        const fk = if (is_v4_dispatch)
+            rk.k.fitq2.v4_any
+        else if (is_v2)
+            rk.k.fitq2.forCode(cid)
+        else
+            rk.k.fitq.forCode(cid);
+        const fitq_slc = fitqUseSlc(spec, is_v2, gemv_m_tok, 4, fd0.r_total, fd0.k_cols, cid, expert_mod, rids_va != 0, 0);
         const launch_opts = if (first_launch) opts else q_par;
         first_launch = false;
         switch (mode) {
@@ -761,7 +787,7 @@ fn submitFitqMoeMatmul(
                     .out_va = out_va,
                     .m_tokens = pairs,
                     .out_stride = out_stride,
-                    .expert_mod = expert_mod,
+                    .expert_mod = routed_expert_mod,
                     .x_src_div = x_src_div,
                     .out_f32 = 0,
                     .use_slc = fitq_slc,
@@ -791,9 +817,13 @@ fn submitFitqMoeMatmul(
                     .use_slc = fitq_slc,
                     .x_is_pid = if (x_src_div == 1) 1 else 0,
                 };
+                const gk = if (m_tokens <= 4)
+                    (if (use_sk4) fk.gemv_a8_cta_sk4_grouped_m4 else fk.gemv_a8_grouped_m4)
+                else
+                    (if (use_sk4) fk.gemv_a8_cta_sk4_grouped else fk.gemv_a8_grouped);
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (use_sk4) fk.gemv_a8_cta_sk4_grouped else fk.gemv_a8_grouped,
+                    gk,
                     .{ g_r, pairs, 1 },
                     .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
@@ -1124,9 +1154,12 @@ pub fn submitV5DenseMatmulGroup(
             if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
             const fd0 = op.vh.fitq_desc0;
             const fk = if (is_v2) rk.k.fitq2.forCode(fd0.code) else rk.k.fitq.forCode(fd0.code);
-            if (m_tokens <= 4) {
-                const use_sk4 = canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
+            const use_v2_multi = is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8;
+            if (m_tokens <= 4 or use_v2_multi) {
+                const use_sk4 = (m_tokens == 1 or !is_v2) and canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                const model_vram_est: u64 = @as(u64, @max(@as(u32, 1), rk.w.mc.num_hidden_layers)) * 128 * 1024 * 1024;
+                const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
                 const dv_args = abi.Hix2FitqGemvA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
@@ -1139,12 +1172,19 @@ pub fn submitV5DenseMatmulGroup(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = fitqUseSlc(fitq_spec, is_v2, m_tokens, fd0.r_total, fd0.k_cols, fd0.code, 1, false),
+                    .use_slc = fitqUseSlc(fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
                 };
+                const dv_kern = if (use_v2_multi)
+                    (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
+                else if (use_sk4)
+                    fk.gemv_a8_cta_sk4
+                else
+                    fk.gemv_a8;
+                const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
-                    .{ g_r, m_tokens, 1 },
+                    dv_kern,
+                    .{ g_r, dv_gy, 1 },
                     .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&dv_args),
@@ -2301,9 +2341,10 @@ pub fn submitRoutedMoeWave(
             ((@as(u32, rk.w.sh.moe_ep_world) << 16) | (@as(u32, rk.w.sh.moe_ep_rank) << 24))
         else
             0);
-        const use_grouped = ((m_tokens >= 2 or is_ep_q) and pairs > 0 and pairs <= 128 and
-            rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
-        if (m_tokens <= 8 and (!is_ep_q or use_grouped)) {
+        const use_grouped = (if (is_fitq_moe) (m_tokens >= 2) else (m_tokens >= 2 or is_ep_q)) and
+            pairs > 0 and pairs <= 128 and
+            rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup);
+        if (m_tokens <= 8 and (!is_ep_q or is_fitq_moe or use_grouped)) {
             if (!early_fwht_w13) {
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
             }
@@ -2321,7 +2362,7 @@ pub fn submitRoutedMoeWave(
                 try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
             }
             if (is_fitq_moe) {
-                try submitFitqMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, m_tokens, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 const sw_args = abi.Hix2FitqSwigluQuantA8Args{
                     .gate_up_va = rk.scratch.gu.va,
@@ -2340,7 +2381,7 @@ pub fn submitRoutedMoeWave(
                 const sw_lds: u32 = if (is_fitq2_moe and lw.moe.w2.fitq_desc0.rot_in > 128) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, 0, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, 0, q_pipe);
             } else {
                 try submitGgmlMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
@@ -2405,7 +2446,7 @@ pub fn submitRoutedMoeWave(
             const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp_local_q, tile_bm);
             const sorted_mode: GgmlMoeMatmulMode = if (tile_bm == 16) .sorted_gemm_bm16 else if (tile_bm == 64) .sorted_gemm_bm64 else .sorted_gemm;
             if (is_fitq_moe) {
-                try submitFitqMoeMatmul(self, rk, lw.moe.w13, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, moe_grid_x, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w13, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, m_tokens, pairs, top_k, 2 * inter, n_exp_local_q, moe_grid_x, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 const sw_args = abi.Hix2FitqSwigluQuantA8Args{
                     .gate_up_va = rk.scratch.gu.va,
@@ -2424,7 +2465,7 @@ pub fn submitRoutedMoeWave(
                 const sw_lds: u32 = if (is_fitq2_moe and lw.moe.w2.fitq_desc0.rot_in > 128) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitFitqMoeMatmul(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
             } else {
                 try submitGgmlMoeMatmul(self, rk, lw.moe.w13, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, moe_grid_x, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
@@ -10183,14 +10224,29 @@ test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RD
     const rdna1 = arch_spec.specFor(.gfx1011);
     const rdna2 = arch_spec.specFor(.gfx1030);
     const rdna3 = arch_spec.specFor(.gfx1100);
+    const big_model_bytes: u64 = 16 * 1024 * 1024 * 1024;
 
-    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna1, true, 1, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false));
-    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna1, true, 1, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true));
-    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false));
-    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 1, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false));
-    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true));
-    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna2, true, 4, 4096, 4096, abi.HIX2_FITQ_CODE_FQ2P5, 1, false));
-    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false));
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna1, true, 1, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna1, true, 1, 4, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false, 0));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 1, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ4, 1, false, 0));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 4, 2048, 2048, abi.HIX2_FITQ_CODE_FQ5P5, 1, false, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 1, 4, 2048, 2048, abi.HIX2_FITQ_CODE_FQ5P5, 1, false, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 4, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true, 0));
+    try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna2, true, 4, 4, 4096, 4096, abi.HIX2_FITQ_CODE_FQ2P5, 1, false, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 4, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 8, 8, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
+    try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 8, 8, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false, big_model_bytes));
+}
+
+test "canUseGgmlCtaSk4 allows g_r >= 4 and FITQ2_V4_ANY_CODE_MASK covers fq1p75..fq6" {
+    try std.testing.expect(canUseGgmlCtaSk4(1, 256, 2048));
+    try std.testing.expect(!canUseGgmlCtaSk4(1, 192, 2048));
+    try std.testing.expectEqual(@as(u32, 10), @popCount(FITQ2_V4_ANY_CODE_MASK));
+    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P75)) != 0);
+    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ6)) != 0);
+    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P5)) == 0);
+    try std.testing.expect((FITQ2_V4_ANY_CODE_MASK & (@as(u32, 1) << abi.HIX2_FITQ_CODE_V2_PLAIN8)) == 0);
 }
 
 test "canUseGdnFwhtOut enables FITQ2 blk128 fusion while keeping FITQ1 disabled" {

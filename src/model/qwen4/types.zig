@@ -484,14 +484,19 @@ pub const Qwen4Kernels = struct {
 pub const FitqCodeKernels = struct {
     gemv_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_m8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_grouped: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_grouped_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4_grouped: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_cta_sk4_grouped_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm16: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm16_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    has_m4_m8: bool = false,
 };
 
 pub const FitqKernels = struct {
@@ -545,11 +550,13 @@ pub const FitqKernels = struct {
 
 pub const Fitq2Kernels = struct {
     loaded: bool = false,
+    has_v4_any: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     unrot_out: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_unrot_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    v4_any: FitqCodeKernels = .{},
     by_code: [16]FitqCodeKernels = std.mem.zeroes([16]FitqCodeKernels),
 
     pub fn forCode(self: *const Fitq2Kernels, code_id: u32) FitqCodeKernels {
@@ -560,6 +567,41 @@ pub const Fitq2Kernels = struct {
         return self.by_code[idx];
     }
 
+    fn loadCodeSuite(
+        device: hal.DeviceHAL,
+        fitq2_mod: hal.ModuleHandle,
+        comptime sfx: [:0]const u8,
+        comptime has_grouped_m4: bool,
+        is_metal: bool,
+    ) !FitqCodeKernels {
+        const gemv_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_grouped");
+        const gemv_cta_sk4_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped");
+        var out: FitqCodeKernels = .{
+            .gemv_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8"),
+            .gemv_a8_cta_sk4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4"),
+            .gemv_a8_grouped = gemv_grouped,
+            .gemv_a8_grouped_m4 = gemv_grouped,
+            .gemv_a8_cta_sk4_grouped = gemv_cta_sk4_grouped,
+            .gemv_a8_cta_sk4_grouped_m4 = gemv_cta_sk4_grouped,
+            .gemm_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8"),
+            .gemm_a8_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_splitk"),
+            .gemm_a8_bm16 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16"),
+            .gemm_a8_bm16_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
+            .gemm_a8_bm64 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64"),
+            .gemm_a8_bm64_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_splitk"),
+        };
+        if (!is_metal) {
+            out.gemv_a8_m4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4");
+            out.gemv_a8_m8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m8");
+            out.has_m4_m8 = true;
+            if (has_grouped_m4) {
+                out.gemv_a8_grouped_m4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_grouped_m4");
+                out.gemv_a8_cta_sk4_grouped_m4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped_m4");
+            }
+        }
+        return out;
+    }
+
     /// Loads `fitq2_quant.hsaco` (or `fitq2_metal.metallib` on Metal) and resolves all FITQ 2.0 entrypoints.
     pub fn load(
         allocator: std.mem.Allocator,
@@ -568,7 +610,8 @@ pub const Fitq2Kernels = struct {
         dev_idx: u32,
         hsaco_dir: []const u8,
     ) !Fitq2Kernels {
-        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET)
+        const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
+        const mod_name = if (is_metal)
             "fitq2_metal.metallib"
         else
             "fitq2_quant.hsaco";
@@ -589,18 +632,12 @@ pub const Fitq2Kernels = struct {
             "fq5",   "fq5p5",  "fq6", "v2_plain8",
         };
         inline for (code_names, 0..) |sfx, ci| {
-            fk.by_code[ci] = .{
-                .gemv_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8"),
-                .gemv_a8_cta_sk4 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4"),
-                .gemv_a8_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_grouped"),
-                .gemv_a8_cta_sk4_grouped = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped"),
-                .gemm_a8 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8"),
-                .gemm_a8_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_splitk"),
-                .gemm_a8_bm16 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16"),
-                .gemm_a8_bm16_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm16_splitk"),
-                .gemm_a8_bm64 = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64"),
-                .gemm_a8_bm64_splitk = try device.getKernel(fitq2_mod, "hix2_fitq2_" ++ sfx ++ "_gemm_a8_bm64_splitk"),
-            };
+            const has_gm4 = comptime std.mem.eql(u8, sfx, "v2_plain8");
+            fk.by_code[ci] = try loadCodeSuite(device, fitq2_mod, sfx, has_gm4, is_metal);
+        }
+        if (!is_metal) {
+            fk.v4_any = try loadCodeSuite(device, fitq2_mod, "v4_any", true, false);
+            fk.has_v4_any = true;
         }
         return fk;
     }
