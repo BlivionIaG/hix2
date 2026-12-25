@@ -55,7 +55,8 @@ fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
     if (a.version != b.version) return false;
     if (a.isGgml()) return a.kCols() == b.kCols();
     if (a.isFitq()) {
-        return a.fitq_desc0.k_cols == b.fitq_desc0.k_cols and
+        return a.isFitq2() == b.isFitq2() and
+            a.fitq_desc0.k_cols == b.fitq_desc0.k_cols and
             a.fitq_desc0.rot_in == b.fitq_desc0.rot_in and
             a.fitq_desc0.sign_in_va == b.fitq_desc0.sign_in_va;
     }
@@ -612,6 +613,23 @@ pub fn submitFitqQuantA8(
     opts: hal.DispatchOpts,
 ) !void {
     if (n_rows == 0) return;
+    if (vh.isFitq2()) {
+        if (!rk.k.fitq2.loaded) return error.MissingKernelModule;
+        const args = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_va,
+            .sign_in_va = vh.fitq_desc0.sign_in_va,
+            .out_i8_va = out_i8_va,
+            .out_sc_va = out_sc_va,
+            .out_sum_va = out_sum_va,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .rot_in = vh.fitq_desc0.rot_in,
+            .x_stride = x_stride,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.fitq2.quant_a8_blk128, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        return;
+    }
     if (!rk.k.fitq.loaded) return error.MissingKernelModule;
     const args = abi.Hix2FitqQuantA8Args{
         .x_va = x_va,
@@ -645,7 +663,8 @@ fn submitFitqMoeMatmul(
     opts: hal.DispatchOpts,
 ) !void {
     if (pairs == 0) return;
-    if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+    const is_v2 = vh.isFitq2();
+    if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
     const fd0 = vh.fitq_desc0;
     const g_r = (fd0.r_total + 63) / 64;
     const use_sk4 = canUseGgmlCtaSk4(pairs, fd0.r_total, fd0.k_cols);
@@ -654,12 +673,12 @@ fn submitFitqMoeMatmul(
         arch_spec.useSlcForMoe(spec, pairs / @max(@as(u32, 1), x_src_div), expert_mod, fd0.r_total, fd0.k_cols, 64)
     else
         arch_spec.useSlcForMatrix(spec, pairs, 4, fd0.r_total, fd0.k_cols, 64, pairs > 1)) 1 else 0;
-    var mask: u8 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u8, 1) << @intCast(fd0.code));
+    var mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(fd0.code));
     var first_launch = true;
     while (mask != 0) {
         const cid: u32 = @ctz(mask);
         mask &= mask - 1;
-        const fk = rk.k.fitq.forCode(cid);
+        const fk = if (is_v2) rk.k.fitq2.forCode(cid) else rk.k.fitq.forCode(cid);
         const launch_opts = if (first_launch) opts else q_par;
         first_launch = false;
         switch (mode) {
@@ -914,6 +933,7 @@ pub fn submitV5DenseMatmulGroup(
     var sk_is_v6: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_ggml: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_fitq: [types.v5_splitk_slots]bool = @splat(false);
+    var sk_is_fitq2: [types.v5_splitk_slots]bool = @splat(false);
     var any_splitk = false;
     var tp_plans: [types.v5_splitk_slots]?hi2_v6_twopass.TwoPassPlan = @splat(null);
     var any_twopass = false;
@@ -1031,9 +1051,10 @@ pub fn submitV5DenseMatmulGroup(
             continue;
         }
         if (op.vh.isFitq()) {
-            if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+            const is_v2 = op.vh.isFitq2();
+            if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
             const fd0 = op.vh.fitq_desc0;
-            const fk = rk.k.fitq.forCode(fd0.code);
+            const fk = if (is_v2) rk.k.fitq2.forCode(fd0.code) else rk.k.fitq.forCode(fd0.code);
             if (m_tokens <= 4) {
                 const use_sk4 = canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
@@ -1062,9 +1083,13 @@ pub fn submitV5DenseMatmulGroup(
                     opts,
                 );
             } else {
-                const sk = chooseBlockedDenseSplitK(64, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+                var sk = chooseBlockedDenseSplitK(64, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+                if (is_v2) {
+                    sk = @min(sk, @max(@as(u32, 1), (fd0.k_cols + 127) / 128));
+                }
                 sks[i] = sk;
                 sk_is_fitq[i] = true;
+                sk_is_fitq2[i] = is_v2;
                 if (sk > 1) any_splitk = true;
                 const is_bm16 = (m_tokens <= 16);
                 const is_bm64 = (m_tokens > 32);
@@ -1299,7 +1324,7 @@ pub fn submitV5DenseMatmulGroup(
         const red_args = makeV5SplitKReduceArgs(
             rk.scratch.v5_splitk_partials[i].va,
             if ((sk_is_v6[i] and op.vh.needsPostUnrotRowScale()) or sk_is_ggml[i]) 0 else if (sk_is_fitq[i]) op.vh.fitq_desc0.eff_scale_va else d0.row_scale_va,
-            if (sk_is_ggml[i]) 0 else op.x_sc_va,
+            if (sk_is_ggml[i] or sk_is_fitq2[i]) 0 else op.x_sc_va,
             op.out_va,
             m_tokens,
             d0.r_total,
@@ -1307,7 +1332,9 @@ pub fn submitV5DenseMatmulGroup(
             sk,
             op.out_f32,
         );
-        const red_kern = if (sk_is_fitq[i])
+        const red_kern = if (sk_is_fitq2[i])
+            rk.k.fitq2.splitk_reduce
+        else if (sk_is_fitq[i])
             rk.k.fitq.splitk_reduce
         else if (sk_is_ggml[i])
             rk.k.ggml.splitk_reduce
@@ -1364,7 +1391,8 @@ pub fn submitV5Unrot(
     const d0 = vh.desc0;
     if (d0.rot_out <= 1) return;
     if (vh.isFitq()) {
-        if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+        const is_v2 = vh.isFitq2();
+        if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
         const n_cols = vh.fitq_desc0.r_total;
         const u_fitq = abi.Hix2FitqUnrotOutArgs{
             .y_va = out_va,
@@ -1378,7 +1406,8 @@ pub fn submitV5Unrot(
             .expert_mod = 0,
             .is_f32 = if (out_f32) 1 else 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.fitq.unrot_out, .{ (n_cols + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&u_fitq), null, opts);
+        const unrot_k = if (is_v2) rk.k.fitq2.unrot_out else rk.k.fitq.unrot_out;
+        try self.device.submitKernelEx(rk.q, unrot_k, .{ (n_cols + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&u_fitq), null, opts);
         return;
     }
     const eff_stride: u32 = if (out_stride == d0.r_total or m_tokens == 1) 0 else out_stride;
@@ -1755,7 +1784,8 @@ pub fn advanceSharedExpert(
         },
         .fwht_down => {
             if (moe.sh_down.isFitq()) {
-                if (!rk.k.fitq.loaded) return error.MissingKernelModule;
+                const is_v2 = moe.sh_down.isFitq2();
+                if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
                 const sw_args = abi.Hix2FitqSwigluQuantA8Args{
                     .gate_up_va = rk.scratch.sh_gu.va,
                     .w13_descs_va = 0,
@@ -1769,7 +1799,8 @@ pub fn advanceSharedExpert(
                     .expert_mod = 1,
                     .gate_up_stride = 2 * sh_inter,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
+                const sw_k = if (is_v2) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                try self.device.submitKernelEx(rk.q, sw_k, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
             } else if (moe.sh_down.isGgml()) {
                 try submitGgmlQuantA8(self, rk, rk.scratch.sh_gu.va, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, rk.scratch.sh_x_sum.va, m, sh_inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * sh_inter, opts);
             } else {
@@ -2068,6 +2099,7 @@ pub fn submitRoutedMoeWave(
 
     const is_ggml_moe = lw.moe.w13.isGgml();
     const is_fitq_moe = lw.moe.w13.isFitq();
+    const is_fitq2_moe = lw.moe.w13.isFitq2() or lw.moe.w2.isFitq2();
     if (!early_fwht_w13) {
         if (is_fitq_moe) {
             try submitFitqQuantA8(self, rk, blk_in_va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tokens, H, H, q_pipe);
@@ -2142,7 +2174,8 @@ pub fn submitRoutedMoeWave(
                     .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+                const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, 0, q_pipe);
             } else {
@@ -2215,7 +2248,8 @@ pub fn submitRoutedMoeWave(
                     .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+                const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
             } else {
@@ -2240,7 +2274,8 @@ pub fn submitRoutedMoeWave(
                 .expert_mod = fitq_ep_mod,
                 .is_f32 = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.fitq.unrot_out, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_fitq), null, q_pipe);
+            const unrot_k = if (is_fitq2_moe) rk.k.fitq2.unrot_out else rk.k.fitq.unrot_out;
+            try self.device.submitKernelEx(rk.q, unrot_k, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_fitq), null, q_pipe);
         }
         if (sh_state) |ss| {
             while (ss.* != .done) {

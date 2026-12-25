@@ -43,7 +43,7 @@ fn codeToAbiId(code: fitq.CodeType) u32 {
     };
 }
 
-fn sliceSignBits(allocator: std.mem.Allocator, src_words: []const u32, ranges: []const QuantBlobShard.RowRange) ![]u32 {
+pub fn sliceSignBits(allocator: std.mem.Allocator, src_words: []const u32, ranges: []const QuantBlobShard.RowRange) ![]u32 {
     var total_bits: usize = 0;
     for (ranges) |rg| total_bits += rg.row_count;
     const out_words = (total_bits + 31) / 32;
@@ -965,7 +965,7 @@ fn isFitqRoutedExpertRecord(ff: *const fitq.FitqFile, rec: *const fitq.TensorRec
     return false;
 }
 
-fn fitqMoeShardsForLayer(
+pub fn fitqMoeShardsForLayer(
     mc: *const model_config.ModelConfig,
     sh: types.Qwen4ShardingPlan,
     layer_idx: usize,
@@ -1232,7 +1232,7 @@ pub fn readFitqVramInfo(
     };
 }
 
-fn freePleWeights(allocator: std.mem.Allocator, p: *types.LayerPleWeights) void {
+pub fn freePleWeights(allocator: std.mem.Allocator, p: *types.LayerPleWeights) void {
     allocator.free(p.layer_multipliers);
     allocator.free(p.ngram_offsets);
     allocator.free(p.ngram_vocab_sizes);
@@ -2501,8 +2501,8 @@ test "fitq_loader readFitqVramInfo, estimateServingVramFromFitqTp, and initFromF
     try std.testing.expect(w.expert_pager != null);
     try std.testing.expect(w.q_copy != null);
     try std.testing.expect(w.layers[0].moe.w13.isFitq());
-    try std.testing.expectEqual(@as(u8, 0b111), w.layers[0].moe.w13.fitq_code_mask);
-    try std.testing.expectEqual(@as(u8, 0b111), w.layers[0].moe.w2.fitq_code_mask);
+    try std.testing.expectEqual(@as(u32, 0b111), w.layers[0].moe.w13.fitq_code_mask);
+    try std.testing.expectEqual(@as(u32, 0b111), w.layers[0].moe.w2.fitq_code_mask);
     try std.testing.expect(w.layers[0].moe.w2.fitq_has_out_rot);
     try std.testing.expect(w.layers[0].moe.w13.fitq_desc0.sign_in_va != 0);
 

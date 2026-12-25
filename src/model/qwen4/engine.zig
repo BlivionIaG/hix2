@@ -28,6 +28,13 @@ const types = @import("types.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const hi2_v6_twopass = @import("../hi2_v6_twopass.zig");
 const weights = @import("weights.zig");
+const fitq2_loader = @import("fitq2_loader.zig");
+
+fn isFitqAnyPath(pack_path: []const u8) bool {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) return true;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    return fitq2_loader.isFitq2Path(threaded.io(), pack_path);
+}
 const qsa_ws = @import("qsa_ws.zig");
 const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const forward = @import("forward.zig");
@@ -689,7 +696,7 @@ pub const Qwen4Engine = struct {
         const ts_alloc = eng.locked_alloc.allocator();
 
         var shared_mmap: ?[]align(4096) const u8 = null;
-        if (tp_world > 1 and !std.mem.endsWith(u8, pack_path, ".fitq")) {
+        if (tp_world > 1 and !isFitqAnyPath(pack_path)) {
             var probe = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer probe.deinit();
             if (weights.shouldUsePackMmap(&probe)) {
@@ -854,9 +861,16 @@ pub const Qwen4Engine = struct {
                 }
             }
             if (rank_outs[0].w.?.mc.quant_format.isFitq()) {
-                if (!kernels.fitq.loaded) return error.MissingKernelModule;
-                for (1..tp_world) |r| {
-                    if (!peer_dev_init[r].k.fitq.loaded) return error.MissingKernelModule;
+                if (rank_outs[0].w.?.mc.quant_version == 2) {
+                    if (!kernels.fitq2.loaded) return error.MissingKernelModule;
+                    for (1..tp_world) |r| {
+                        if (!peer_dev_init[r].k.fitq2.loaded) return error.MissingKernelModule;
+                    }
+                } else {
+                    if (!kernels.fitq.loaded) return error.MissingKernelModule;
+                    for (1..tp_world) |r| {
+                        if (!peer_dev_init[r].k.fitq.loaded) return error.MissingKernelModule;
+                    }
                 }
             }
             w_r0 = rank_outs[0].w.?;
@@ -879,9 +893,12 @@ pub const Qwen4Engine = struct {
                 w_r0.deinit();
                 return error.MissingKernelModule;
             }
-            if (w_r0.mc.quant_format.isFitq() and !kernels.fitq.loaded) {
-                w_r0.deinit();
-                return error.MissingKernelModule;
+            if (w_r0.mc.quant_format.isFitq()) {
+                const req_loaded = if (w_r0.mc.quant_version == 2) kernels.fitq2.loaded else kernels.fitq.loaded;
+                if (!req_loaded) {
+                    w_r0.deinit();
+                    return error.MissingKernelModule;
+                }
             }
         }
         errdefer w_r0.deinit();
@@ -1220,7 +1237,7 @@ pub const Qwen4Engine = struct {
         };
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
-        if (!eff_cfg.no_vision and eng.w.has_vision and !std.mem.endsWith(u8, pack_path, ".fitq")) {
+        if (!eff_cfg.no_vision and eng.w.has_vision and !isFitqAnyPath(pack_path)) {
             var vis_stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer vis_stream.deinit();
             eng.vision = try vision_mod.Qwen4Vision.initFromPack(
