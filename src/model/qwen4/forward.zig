@@ -6226,7 +6226,7 @@ fn trySubmitHybridCpuTailLayer(
         }
 
         const uniq_vram = dedupActiveLocalEids(slot_gpu_rids, n_exp, ep_w, ep_rank, self.host_uniq_eids);
-        try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_vram], rk.q, m_tot > 4);
+        try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..uniq_vram], rk.q, m_tot > 12);
         if (want_lookahead) {
             try ep_r.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
         }
@@ -6888,7 +6888,7 @@ fn preparePagedLayerExperts(
     const uniq_n = types.dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
     const slot_budget = ep0.layerVramSlots(l);
     if (uniq_n <= slot_budget) {
-        const is_scan = (m_tot > 4);
+        const is_scan = (m_tot > 12);
         var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
         var started: usize = 0;
         errdefer for (0..started) |ri| self.rankAt(ri).w.expert_pager.?.unpinLayer(l);
