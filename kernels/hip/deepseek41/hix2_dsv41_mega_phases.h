@@ -1004,6 +1004,45 @@ __device__ __forceinline__ uint32_t ds41_p2p_hier_topo_cfg(G_CPTR(Hix2Ds41MegaSt
     return (st->state_flags & HIX2_DS41_ST_HIER_GROUP_MASK) >> (HIX2_DS41_ST_HIER_GROUP_SHIFT - 4u);
 }
 
+__device__ __forceinline__ uint32_t ds41_p2p_hier_group_mask(G_CPTR(Hix2Ds41MegaState) st) {
+    if (st->p2p_state_va == 0ull) return 0u;
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+    const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
+    if (topo_cfg == 0u) return 0u;
+    return hix2_p2p_decode_hier_topo(ps->world, ps->rank, topo_cfg).group_peer_mask;
+}
+
+__device__ __forceinline__ void ds41_p2p_hier_hop1_store_u4(
+    G_CPTR(Hix2Ds41MegaState) st,
+    uint32_t tot_elems,
+    uint32_t seq_base,
+    uint32_t u4_idx,
+    uint4 pk) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va);
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
+    if (topo_cfg == 0u) return;
+    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_cfg);
+    const uint32_t G = topo.group_size;
+    if (G < 2u) return;
+    const uint32_t chunk_u4 = ((((tot_elems + G - 1u) / G) + 7u) & ~7u) >> 3;
+    // Avoid 32-bit udiv inside kSiteWoB / MoE accum epilogues (G is typically 2..4).
+    uint32_t lj = 0u;
+    uint32_t loc_i = u4_idx;
+    while (loc_i >= chunk_u4 && lj + 1u < G) {
+        loc_i -= chunk_u4;
+        ++lj;
+    }
+    if (lj == topo.local_rank) return;
+    const uint32_t peer = topo.group_base + lj;
+    const uint32_t p1 = (seq_base + 1u) & 1u;
+    G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
+        reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
+        (static_cast<uint64_t>(p1) * world + rank) * ps->max_bytes);
+    store_nt_u4(&dst4[loc_i], pk);
+}
+
 __device__ __forceinline__ uint32_t p2p_pick_ar_mode(
     G_CPTR(Hix2Ds41MegaState) st,
     uint32_t m_tokens) {
@@ -1014,15 +1053,15 @@ __device__ __forceinline__ uint32_t p2p_pick_ar_mode(
     const uint32_t h = st->hidden_size;
     const uint32_t n_elems = m_tokens * h;
     const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
-    const bool aligned8 = ((h & 7u) == 0u) && ((st->delta_va & 15ull) == 0ull);
+    const bool aligned8 = ((h & 7u) == 0u) && (((st->routed_out_va | st->shared_out_va | st->delta_va) & 15ull) == 0ull);
     const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
-    if (!host_mb && aligned8 && topo_cfg != 0u && world >= 4u && (world & 1u) == 0u && n_elems >= 16384u) {
+    if (!host_mb && aligned8 && topo_cfg != 0u && world >= 4u && (world & 1u) == 0u && n_elems >= 256u) {
         const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, ps->rank, topo_cfg);
         if (topo.group_size >= 2u && (n_elems % (topo.group_size * 8u)) == 0u) {
             const uint32_t chunk_elems = n_elems / topo.group_size;
             const uint64_t half_slot = (ps->max_bytes >> 1) & ~15ull;
             if (static_cast<uint64_t>(chunk_elems) * 4ull <= half_slot) {
-                return 2u; // exact-FP32 3-hop hierarchical P2P AR
+                return 2u; // exact-FP32 3-hop hierarchical P2P AR (Hop1 fused into producer)
             }
         }
     }
@@ -1683,6 +1722,16 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                                 const uint4 pk = make_uint4(w0, w1, w2, w3);
                                 const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
                                 reinterpret_cast<G_PTR(uint4)>(st_e->delta_va)[u4_idx] = pk;
+                                if constexpr (IsTp) {
+                                    if (hix2_uniform_u32<false>(lp.p2p_ar1_active) == 2u) {
+                                        ds41_p2p_hier_hop1_store_u4(
+                                            st_e,
+                                            hix2_uniform_u32<false>(lp.m_tokens) * h_e,
+                                            hix2_uniform_u32<false>(lp.p2p_seq_ar1),
+                                            u4_idx,
+                                            pk);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2586,50 +2635,9 @@ __device__ __forceinline__ void phase_mla_reduce_invrope_fwht(
 // Fused AR + mhc_combine, Vectorized float4 router + EP filter, MoE accum, LM head
 // ---------------------------------------------------------------------------
 
-// Exact-FP32 3-hop hierarchical 4+4 PLX P2P AR split into disjoint phase helpers so
-// Hop 1/2/3 pointers and topo masks are never kept live across hix2_mega_p2p_sync_mask_fused.
-__device__ __forceinline__ uint32_t phase_ar_hier_hop1(
-    G_CPTR(Hix2Ds41MegaState) st,
-    uint32_t m_tokens,
-    uint32_t seq_base,
-    uint32_t cta,
-    uint32_t mega_ctas,
-    uint32_t tid) {
-    G_CPTR(Hix2P2pState) ps = (st->p2p_state_va != 0ull)
-        ? reinterpret_cast<G_CPTR(Hix2P2pState)>(st->p2p_state_va)
-        : nullptr;
-    if (ps == nullptr) return 0u;
-    const uint32_t tot_elems = m_tokens * st->hidden_size;
-    const uint32_t rank = ps->rank;
-    const uint32_t world = ps->world;
-    const uint32_t topo_cfg = ds41_p2p_hier_topo_cfg(st);
-    if (topo_cfg == 0u) return 0u;
-    const Hix2P2pHierTopo topo = hix2_p2p_decode_hier_topo(world, rank, topo_cfg);
-    const uint32_t G = topo.group_size;
-    if (G < 2u) return 0u;
-    const uint32_t chunk_elems = (((tot_elems + G - 1u) / G) + 7u) & ~7u;
-    const uint64_t max_bytes = ps->max_bytes;
-    const uint32_t p1 = (seq_base + 1u) & 1u;
-    const uint32_t gid = cta * kThreads + tid;
-    const uint32_t gstride = mega_ctas * kThreads;
-    G_CPTR(uint4) self4 = reinterpret_cast<G_CPTR(uint4)>(st->delta_va);
-    for (uint32_t k = 1u; k < G; ++k) {
-        const uint32_t lj = (topo.local_rank + k < G) ? (topo.local_rank + k) : (topo.local_rank + k - G);
-        const uint32_t peer = topo.group_base + lj;
-        const uint32_t j_start = (lj * chunk_elems < tot_elems) ? (lj * chunk_elems) : tot_elems;
-        const uint32_t j_end = ((lj + 1u) * chunk_elems < tot_elems) ? ((lj + 1u) * chunk_elems) : tot_elems;
-        const uint32_t n4 = (j_end - j_start) >> 3;
-        const uint32_t s4_off = j_start >> 3;
-        G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
-            reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[peer]) +
-            (static_cast<uint64_t>(p1) * world + rank) * max_bytes);
-        for (uint32_t i = gid; i < n4; i += gstride) {
-            store_nt_u4(&dst4[i], self4[s4_off + i]);
-        }
-    }
-    return topo.group_peer_mask;
-}
-
+// Exact-FP32 3-hop hierarchical 4+4 PLX P2P AR (Hop 1 fused directly into kSiteWoB and
+// phase_moe_accum_nt_push); Hop 2/3 stay in disjoint phase helpers so pointers and topo masks
+// are never kept live across hix2_mega_p2p_sync_mask_fused.
 __device__ __forceinline__ uint32_t phase_ar_hier_hop2(
     G_CPTR(Hix2Ds41MegaState) st,
     uint32_t m_tokens,
@@ -3208,7 +3216,9 @@ __device__ __forceinline__ void phase_moe_accum_nt_push(
                 hix2_pack_h2_bits(a[4], a[5]), hix2_pack_h2_bits(a[6], a[7]));
             delta4[idx8] = pk;
             if constexpr (IsTp) {
-                if (do_push_1hop && tot_u4 <= gstride) {
+                if (p2p_ar_mode == 2u) {
+                    ds41_p2p_hier_hop1_store_u4(st, tot_elems, p2p_seq, idx8, pk);
+                } else if (do_push_1hop && tot_u4 <= gstride) {
                     if ((ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u) {
                         G_PTR(uint4) self_st4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[rank]) + dst_off4;
                         store_nt_u4(&self_st4[idx8], pk);
