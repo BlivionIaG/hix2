@@ -218,6 +218,7 @@ __device__ __forceinline__ uint32_t fitq2_load_u32_slc_ex(
     G_CPTR(uint32_t) __restrict__ p, uint32_t use_slc_rt) {
     if constexpr (RuntimeSlc) {
         if (__builtin_expect(use_slc_rt != 0u, 1)) {
+            asm volatile("");
             uint32_t v = __builtin_nontemporal_load(p);
             asm volatile("" : "+v"(v));
             return v;

@@ -1504,7 +1504,8 @@ fn testFitq2SwigluQuantBlk128AndEpMoe(
         .expert_mod = ep_mod,
         .gate_up_stride = 2 * inter,
     };
-    try device.submitKernel(q, fk.swiglu_quant_a8_blk128, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), sig);
+    const sw_lds: u32 = if (w2_rot_in > 128) 16384 else 0;
+    try device.submitKernel(q, fk.swiglu_quant_a8_blk128, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
 
     const gpu_i8 = try allocator.alloc(i8, @as(usize, pairs) * inter);
