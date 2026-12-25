@@ -144,6 +144,11 @@ __device__ __forceinline__ void kir_v6_decode_to_i8_soa_coop_impl(Hix2V6DecodeTo
     }
 }
 
+template <int H>
+struct KirPfHalfTag {
+    static constexpr int value = H;
+};
+
 // Pass 2: 64x128x64 Wave32 large-M GEMM consuming cached int8 W[ns, K] + int8 X[M, K].
 // RDNA2 uses v_dot4c_i32_i8 (sdot4_i8) with XOR-swizzled conflict-free LDS.
 // RDNA3 uses v_wmma_i32_16x16x16_iu8_w32 (hix2_wmma_i32_s8).
@@ -301,14 +306,14 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
         }
 
         if constexpr (HAS_BLK_SCALE) {
-            // Split N-halves so only acc[2] (16 VGPRs) + one wv (4 VGPRs) coexist with facc[2][2][8],
-            // dropping 20 VGPRs (114 -> <= 96, 16w/simd = 8 CTAs/WGP on gfx1100) with zero extra LDS.
-            #pragma unroll 1
-            for (int ni = 0; ni < 2; ++ni) {
+            // Split N-halves via compile-time tags so only acc_n[2] (16 VGPRs) + one wv (4 VGPRs)
+            // coexist with facc[2][2][8] with zero extra LDS and zero v_movrel dynamic indexing.
+            auto run_ni = [&](auto ni_tag) __attribute__((always_inline)) {
+                constexpr int NI = decltype(ni_tag)::value;
                 hix2_i32x8 acc_n[2];
                 acc_n[0] = {0, 0, 0, 0, 0, 0, 0, 0};
                 acc_n[1] = {0, 0, 0, 0, 0, 0, 0, 0};
-                const int n_w = n0_w + (ni << 4);
+                const int n_w = n0_w + (NI << 4);
                 {
                     KirSetPrioScope<1> prio_wmma;
                     #pragma nounroll
@@ -327,7 +332,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                     }
                 }
                 // Per-kt64 int32->float conversion is exact (|sum| <= 2^20 < 2^24) and bit-exact for blk_k==64.
-                const int col = n_base + wn * 32 + ni * 16 + hix2_wmma_col(lane);
+                const int col = n_base + wn * 32 + NI * 16 + hix2_wmma_col(lane);
                 const float bs = (col < N)
                     ? hix2_h_bits2f(blk_scale[static_cast<uint64_t>(col) * n_blk + blk_idx])
                     : 0.0f;
@@ -335,10 +340,12 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                 for (int mi = 0; mi < 2; ++mi) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        facc[mi][ni][i] += static_cast<float>(acc_n[mi][i]) * bs;
+                        facc[mi][NI][i] += static_cast<float>(acc_n[mi][i]) * bs;
                     }
                 }
-            }
+            };
+            run_ni(KirPfHalfTag<0>{});
+            run_ni(KirPfHalfTag<1>{});
             if (kt64 + 1 == next_blk_k64) {
                 blk_idx += 1;
                 next_blk_k64 += k64_per_blk;
@@ -477,18 +484,18 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
         }
 
         if constexpr (HAS_BLK_SCALE) {
-            // Split N-halves so only tmp_h[4][4] (16 VGPRs) + one wr (4 VGPRs) coexist with facc[4][8],
-            // dropping 20 VGPRs (123 -> <= 96 target) with zero extra LDS.
+            // Split N-halves via compile-time tags so only tmp_h[4][4] (16 VGPRs) + one wr (4 VGPRs)
+            // coexist with facc[4][8] with zero extra LDS and zero v_movrel dynamic indexing.
             // Per-kt64 int32->float conversion is exact (|sum| <= 2^20 < 2^24) and bit-exact for blk_k==64.
-            #pragma unroll 1
-            for (int half = 0; half < 2; ++half) {
+            auto run_half = [&](auto half_tag) __attribute__((always_inline)) {
+                constexpr int HALF = decltype(half_tag)::value;
                 int tmp_h[4][4];
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) tmp_h[r][c] = 0;
                 }
-                const int n_lds = n_lds0 + (half << 2);
+                const int n_lds = n_lds0 + (HALF << 2);
                 {
                     KirSetPrioScope<1> prio_sdot;
                     #pragma unroll 1
@@ -518,20 +525,22 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                         }
                     }
                 }
-                const int col_base_h = n_base + wn * 32 + ln * 8 + (half << 2);
+                const int col_base_h = n_base + wn * 32 + ln * 8 + (HALF << 2);
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     const int col = col_base_h + c;
                     const float bs = (col < N)
                         ? hix2_h_bits2f(blk_scale[static_cast<uint64_t>(col) * n_blk + blk_idx])
                         : 0.0f;
-                    const int fc = (half << 2) + c;
+                    constexpr int kColOff = HALF << 2;
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
-                        facc[r][fc] += static_cast<float>(tmp_h[r][c]) * bs;
+                        facc[r][kColOff + c] += static_cast<float>(tmp_h[r][c]) * bs;
                     }
                 }
-            }
+            };
+            run_half(KirPfHalfTag<0>{});
+            run_half(KirPfHalfTag<1>{});
             if (kt64 + 1 == next_blk_k64) {
                 blk_idx += 1;
                 next_blk_k64 += k64_per_blk;
@@ -1089,17 +1098,17 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     G_CPTR(int8_t) x_q = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
 
-    const int a_row_l = tid >> 2;
-    const int a_k4 = tid & 3;
+    const int a_row_l = tid >> 2; // 0..63 (shared with w_n_local0)
+    const int a_k4 = tid & 3;     // 0..3  (shared with w_kt_in)
     const int a_row_g = m_base + a_row_l;
     const bool a_valid = (a_row_g < M);
     const int a_xrow_g = (args.x_src_div > 1u) ? (a_row_g / static_cast<int>(args.x_src_div)) : a_row_g;
 
-    const int w_n_local0 = tid >> 2;        // 0..63 -> n_base + 0..63
-    const int w_n_local1 = w_n_local0 + 64; // 64..127 -> n_base + 64..127
-    const int w_kt_in = tid & 3;            // 0..3 -> 4 contiguous kt tiles along K64
+    const int w_n_local0 = a_row_l;
+    const int w_n_local1 = a_row_l + 64;
+    const int w_kt_in = a_k4;
     const int w_row_g0 = n_base + w_n_local0;
-    const int w_row_g1 = n_base + w_n_local1;
+    const int w_row_g1 = w_row_g0 + 64;
     const bool w_valid0 = (w_row_g0 < N);
     const bool w_valid1 = (w_row_g1 < N);
 
@@ -1252,28 +1261,22 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_plain8_impl(Hix2V5GemmA
     __shared__ uint32_t sA[16][64];
     __shared__ uint32_t sW[16][128];
 
-    auto swz_idx = [](int kk, int idx) __attribute__((always_inline)) -> int {
-        return (((idx >> 2) ^ ((kk >> 2) << 1)) << 2) | (idx & 3);
-    };
-
-    const int swz_a = (((a_row_l >> 2) ^ (a_k4 << 1)) << 2) | (a_row_l & 3);
-    const int swz_w = (((w_n_local0 >> 2) ^ (w_kt_in << 1)) << 2) | (w_n_local0 & 3);
+    const int swz_aw = (((a_row_l >> 2) ^ (a_k4 << 1)) << 2) | (a_row_l & 3);
 
     auto store_lds = [&](const uint4& av, const uint4& wv0, const uint4& wv1) __attribute__((always_inline)) {
         const int ka0 = a_k4 * 4;
-        sA[ka0 + 0][swz_a] = av.x;
-        sA[ka0 + 1][swz_a] = av.y;
-        sA[ka0 + 2][swz_a] = av.z;
-        sA[ka0 + 3][swz_a] = av.w;
-        const int kw0 = w_kt_in * 4;
-        sW[kw0 + 0][swz_w] = wv0.x;
-        sW[kw0 + 1][swz_w] = wv0.y;
-        sW[kw0 + 2][swz_w] = wv0.z;
-        sW[kw0 + 3][swz_w] = wv0.w;
-        sW[kw0 + 0][swz_w + 64] = wv1.x;
-        sW[kw0 + 1][swz_w + 64] = wv1.y;
-        sW[kw0 + 2][swz_w + 64] = wv1.z;
-        sW[kw0 + 3][swz_w + 64] = wv1.w;
+        sA[ka0 + 0][swz_aw] = av.x;
+        sA[ka0 + 1][swz_aw] = av.y;
+        sA[ka0 + 2][swz_aw] = av.z;
+        sA[ka0 + 3][swz_aw] = av.w;
+        sW[ka0 + 0][swz_aw] = wv0.x;
+        sW[ka0 + 1][swz_aw] = wv0.y;
+        sW[ka0 + 2][swz_aw] = wv0.z;
+        sW[ka0 + 3][swz_aw] = wv0.w;
+        sW[ka0 + 0][swz_aw + 64] = wv1.x;
+        sW[ka0 + 1][swz_aw + 64] = wv1.y;
+        sW[ka0 + 2][swz_aw + 64] = wv1.z;
+        sW[ka0 + 3][swz_aw + 64] = wv1.w;
     };
 
     uint4 a_pref, w_pref0, w_pref1;
