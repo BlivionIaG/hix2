@@ -4655,7 +4655,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
 }
 
 template <int MAX_M, bool IS_GROUPED>
-__device__ __forceinline__ void v6_gemv_a8_multi_dot(
+__device__ __forceinline__ void v6_gemv_a8_multi_dot_body(
     G_CPTR(Hix2Hi2V6Desc) desc,
     uint32_t rt,
     uint32_t wave,
@@ -4765,6 +4765,59 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     }
 
     v6_gemv_a8_multi_reduce<MAX_M>(lane, m_cnt, acc, mv);
+}
+
+template <int MAX_M, bool IS_GROUPED>
+__device__ __forceinline__ void v6_gemv_a8_multi_dot(
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t m_cnt,
+    uint32_t m_base,
+    uint32_t xr_lo,
+    uint32_t xr_hi,
+    uint64_t x_i8_va,
+    V6MultiRowVal& mv,
+    uint32_t use_slc = 0u,
+    uint32_t x_row_stride_in = 0u) {
+    if constexpr (MAX_M >= 6) {
+        // Straight-line two-pass split (3 tokens for m6/grouped, 4 for m8) trims live float4 acc
+        // from 24->15 (32->20) VGPRs without loop-carried SGPRs or multi_store inside a loop.
+        constexpr int kHalf = (MAX_M == 8) ? 4 : 3;
+        constexpr uint32_t kHalfU = static_cast<uint32_t>(kHalf);
+        const uint32_t m0 = (m_cnt < kHalfU) ? m_cnt : kHalfU;
+        V6MultiRowVal mv0 = {};
+        v6_gemv_a8_multi_dot_body<kHalf, IS_GROUPED>(
+            desc, rt, wave, lane, m0, m_base, xr_lo, 0u, x_i8_va, mv0, use_slc, x_row_stride_in);
+        mv.v0 = mv0.v0;
+        mv.v1 = mv0.v1;
+        mv.v2 = mv0.v2;
+        if constexpr (kHalf == 4) mv.v3 = mv0.v3;
+        asm volatile("" ::: "memory");
+        if (m_cnt > kHalfU) {
+            const uint32_t xr_c = IS_GROUPED
+                ? ((kHalf == 4) ? xr_hi : ((xr_lo >> 24) | (xr_hi << 8)))
+                : 0u;
+            const uint32_t mb_c = IS_GROUPED ? 0u : (m_base + kHalfU);
+            V6MultiRowVal mv1 = {};
+            v6_gemv_a8_multi_dot_body<kHalf, IS_GROUPED>(
+                desc, rt, wave, lane, m_cnt - kHalfU, mb_c, xr_c, 0u, x_i8_va, mv1, use_slc, x_row_stride_in);
+            if constexpr (kHalf == 3) {
+                mv.v3 = mv1.v0;
+                mv.v4 = mv1.v1;
+                mv.v5 = mv1.v2;
+            } else {
+                mv.v4 = mv1.v0;
+                mv.v5 = mv1.v1;
+                mv.v6 = mv1.v2;
+                mv.v7 = mv1.v3;
+            }
+        }
+    } else {
+        v6_gemv_a8_multi_dot_body<MAX_M, IS_GROUPED>(
+            desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, use_slc, x_row_stride_in);
+    }
 }
 
 template <int MAX_M, bool IS_GROUPED>
@@ -5776,31 +5829,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     } else if (IS_GROUPED && ucid == 2u && has_cb3 == 0u) {
         v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 2, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     } else {
-        if constexpr (MAX_M >= 6) {
-            // Split the rare generic SoA fallback into CHUNK_M passes (3 for m6/grouped, 4 for m8)
-            // so float4 acc[CHUNK_M] uses 12/16 VGPRs instead of 24/32 VGPRs with zero extra LDS.
-            constexpr uint32_t kDotChunk = (MAX_M == 8) ? 4u : 3u;
-            const uint64_t xr_all = static_cast<uint64_t>(xr_lo) | (static_cast<uint64_t>(xr_hi) << 32);
-            const uint64_t op_all = static_cast<uint64_t>(op_lo) | (static_cast<uint64_t>(op_hi) << 32);
-            #pragma nounroll
-            for (uint32_t m_off = 0u; m_off < m_cnt; m_off += kDotChunk) {
-                const uint32_t rem = m_cnt - m_off;
-                const uint32_t mc = (rem < kDotChunk) ? rem : kDotChunk;
-                const uint32_t sh = m_off * 8u;
-                const uint32_t xr_c = IS_GROUPED ? static_cast<uint32_t>(xr_all >> sh) : 0u;
-                const uint32_t op_c = IS_GROUPED ? static_cast<uint32_t>(op_all >> sh) : 0u;
-                const uint32_t mb_c = IS_GROUPED ? 0u : (m_base + m_off);
-                V6MultiRowVal mv_c = {};
-                v6_gemv_a8_multi_dot<static_cast<int>(kDotChunk), IS_GROUPED>(
-                    desc, rt, wave, lane, mc, mb_c, xr_c, 0u, x_i8_va, mv_c, slc_only, x_row_stride_in);
-                v6_gemv_a8_multi_store<static_cast<int>(kDotChunk), IS_GROUPED>(
-                    desc, rt, wave, lane, mc, mb_c, xr_c, 0u, op_c, 0u,
-                    x_sc_va, out_va, out_stride, out_f32, mv_c);
-            }
-            return;
-        } else {
-            v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
-        }
+        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     }
     v6_gemv_a8_multi_store<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, op_lo, op_hi, x_sc_va, out_va, out_stride, out_f32, mv);
 }
