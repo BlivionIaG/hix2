@@ -2130,6 +2130,79 @@ pub fn qsaScoresScratchBytes(max_m: usize, qsa_score_stride: usize) usize {
     return @min(max_m, qsa_score_tile_rows) * qsa_score_stride * 4;
 }
 
+pub const QsaScoreDispatch = struct {
+    scores_va: u64,
+    use_pipe: bool,
+    used_base: bool,
+};
+
+pub fn planQsaScoresDispatch(
+    base_va: u64,
+    buf_bytes: u64,
+    max_seq_len: u32,
+    compress_ratio: u32,
+    row_off: u64,
+    pad_len: u32,
+    force_base: bool,
+    prev_used_base: bool,
+) QsaScoreDispatch {
+    const i_comp: u64 = @max(@as(u32, 1), compress_ratio);
+    const stride_bytes: u64 = (@as(u64, max_seq_len) / i_comp + 1) * 4;
+    const end_row: u64 = row_off +| pad_len;
+    const fits_slice = !force_base and !prev_used_base and
+        (end_row <= qsa_score_tile_rows) and
+        (end_row <= std.math.maxInt(u64) / stride_bytes) and
+        (end_row * stride_bytes <= buf_bytes);
+    if (fits_slice) {
+        return .{
+            .scores_va = base_va + row_off * stride_bytes,
+            .use_pipe = false,
+            .used_base = false,
+        };
+    }
+    return .{
+        .scores_va = base_va,
+        .use_pipe = true,
+        .used_base = true,
+    };
+}
+
+test "planQsaScoresDispatch isolates concurrent slices and serializes shared base" {
+    const base_va: u64 = 0x1000_0000;
+    const max_seq: u32 = 262_144;
+    const i_comp: u32 = 4;
+    const stride_bytes: u64 = (@as(u64, max_seq) / i_comp + 1) * 4;
+    const buf_bytes: u64 = qsaScoresScratchBytes(2048, max_seq / i_comp + 1);
+
+    // c=4 decode/verify fits within 128 rows: strictly disjoint byte ranges, keep q_par.
+    const d0 = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 0, 6, false, false);
+    const d1 = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 6, 6, false, d0.used_base);
+    const d2 = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 12, 6, false, d1.used_base);
+    try std.testing.expect(!d0.use_pipe and !d1.use_pipe and !d2.use_pipe);
+    try std.testing.expectEqual(base_va, d0.scores_va);
+    try std.testing.expectEqual(base_va + 6 * stride_bytes, d1.scores_va);
+    try std.testing.expectEqual(base_va + 12 * stride_bytes, d2.scores_va);
+    try std.testing.expect(d0.scores_va + 6 * stride_bytes <= d1.scores_va);
+    try std.testing.expect(d1.scores_va + 6 * stride_bytes <= d2.scores_va);
+
+    // Overflow past 128 rows or force_base falls back to base with q_pipe and poisons subsequent items.
+    const dt = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 125, 6, false, false);
+    try std.testing.expectEqual(base_va, dt.scores_va);
+    try std.testing.expect(dt.use_pipe and dt.used_base);
+    const df = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 0, 1, false, dt.used_base);
+    try std.testing.expectEqual(base_va, df.scores_va);
+    try std.testing.expect(df.use_pipe and df.used_base);
+    const dg = planQsaScoresDispatch(base_va, buf_bytes, max_seq, i_comp, 0, 1, true, false);
+    try std.testing.expectEqual(base_va, dg.scores_va);
+    try std.testing.expect(dg.use_pipe and dg.used_base);
+
+    // Smaller scratch allocation (max_m < 128) also enforces buf_bytes bound.
+    const small_buf: u64 = qsaScoresScratchBytes(16, max_seq / i_comp + 1);
+    const ds = planQsaScoresDispatch(base_va, small_buf, max_seq, i_comp, 14, 4, false, false);
+    try std.testing.expectEqual(base_va, ds.scores_va);
+    try std.testing.expect(ds.use_pipe and ds.used_base);
+}
+
 pub fn xI8ScratchBytes(
     max_m: usize,
     max_pairs: usize,

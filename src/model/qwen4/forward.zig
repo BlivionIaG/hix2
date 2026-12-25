@@ -101,11 +101,11 @@ var qwen4_dlc_bypass_mode_cached = std.atomic.Value(u8).init(0);
 
 fn qwen4DlcBypassMode() hi2_cache_hint.DlcBypassMode {
     const cached = qwen4_dlc_bypass_mode_cached.load(.acquire);
-    if (cached != 0) return @enumFromInt(cached - 1);
+    if (cached != 0) return @fromBackingInt(@intCast(cached - 1));
     const mode = hi2_cache_hint.parseDlcBypassMode(
         if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
     );
-    qwen4_dlc_bypass_mode_cached.store(@as(u8, @intFromEnum(mode)) + 1, .release);
+    qwen4_dlc_bypass_mode_cached.store(@as(u8, @backingInt(mode)) + 1, .release);
     return mode;
 }
 
@@ -5268,6 +5268,7 @@ pub fn submitLayerQsa(
             );
         }
 
+        var used_base_scores = false;
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
             const pad_len_i: u32 = @intCast(it.tokens.len);
@@ -5319,6 +5320,7 @@ pub fn submitLayerQsa(
                 if (!use_tiled_score_gemm) {
                     const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
                     if (graph_cap == null and pad_len_i > q_tile_cap) {
+                        used_base_scores = true;
                         var q_off: u32 = 0;
                         while (q_off < pad_len_i) : (q_off += q_tile_cap) {
                             const tile_m: u32 = @min(q_tile_cap, pad_len_i - q_off);
@@ -5339,13 +5341,24 @@ pub fn submitLayerQsa(
                                 .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                                 .idx_scale = idx_scale_qsa,
                             };
-                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (q_off == 0) q_par else q_pipe);
+                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
                         }
                     } else {
+                        const sd = types.planQsaScoresDispatch(
+                            rk.scratch.qsa_scores.va,
+                            rk.scratch.qsa_scores.size,
+                            self.cfg.max_seq_len,
+                            i_comp,
+                            toff,
+                            pad_len_i,
+                            false,
+                            used_base_scores,
+                        );
+                        used_base_scores = used_base_scores or sd.used_base;
                         const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
                             .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
                             .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
-                            .scores_scratch_va = rk.scratch.qsa_scores.va,
+                            .scores_scratch_va = sd.scores_va,
                             .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
                             .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
                             .m_tokens = len_i,
@@ -5357,7 +5370,7 @@ pub fn submitLayerQsa(
                             .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                             .idx_scale = idx_scale_qsa,
                         };
-                        try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                        try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
                         if (graph_cap) |gc| {
                             try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
                             try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
@@ -5422,7 +5435,7 @@ pub fn submitLayerQsa(
                         0,
                         std.mem.asBytes(&tka),
                         null,
-                        if (n_vis_max > max_sel) q_pipe else q_par,
+                        q_pipe,
                     );
                 }
             }

@@ -685,7 +685,9 @@ pub const MtpRankRuntime = struct {
         const off = slot_idx * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
-            if (do_sfence) { if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true }); }
+            if (do_sfence) {
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            }
         } else {
             try device.copyH2D(self.aux_descs_buf, off, std.mem.asBytes(&desc));
         }
@@ -711,7 +713,9 @@ pub const MtpRankRuntime = struct {
         const off = slot_idx * @sizeOf(abi.Hix2BatchCopyDesc);
         if (self.aux_descs_buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + @sizeOf(abi.Hix2BatchCopyDesc)], std.mem.asBytes(&desc));
-            if (do_sfence) { if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true }); }
+            if (do_sfence) {
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            }
         } else {
             try device.copyH2D(self.aux_descs_buf, off, std.mem.asBytes(&desc));
         }
@@ -1536,6 +1540,7 @@ pub const MtpRuntime = struct {
         patch_idx: u16,
         opts_idx: u32,
         record_tok_len_patch: bool,
+        used_base_scores: *bool,
     ) !void {
         const mc = &engine.w.mc;
         const mw = &(rk.w.mtp.?);
@@ -1662,12 +1667,14 @@ pub const MtpRuntime = struct {
                         .idx_scale = idx_scale_qsa,
                     };
                     const n_vis_max: u32 = @min(seq_len_total / i_comp, (tile_pos + tile_m) / i_comp);
+                    used_base_scores.* = true;
                     if (n_vis_max > max_sel) {
-                        try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (q_off == 0) prep_opts else q_pipe);
+                        try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
                     }
-                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else if (q_off == 0) q_par else q_pipe);
+                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
                 }
             } else if (!capturing and topk_grid_len > q_tile_cap) {
+                used_base_scores.* = true;
                 var q_off: u32 = 0;
                 while (q_off < topk_grid_len) : (q_off += q_tile_cap) {
                     const tile_m: u32 = @min(q_tile_cap, topk_grid_len - q_off);
@@ -1688,13 +1695,24 @@ pub const MtpRuntime = struct {
                         .max_sel_blocks = max_sel,
                         .idx_scale = idx_scale_qsa,
                     };
-                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (q_off == 0) prep_opts else q_pipe);
+                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_pipe);
                 }
             } else {
+                const sd = types.planQsaScoresDispatch(
+                    rk.scratch.qsa_scores.va,
+                    rk.scratch.qsa_scores.size,
+                    engine.cfg.max_seq_len,
+                    i_comp,
+                    topk_toff,
+                    topk_grid_len,
+                    false,
+                    used_base_scores.*,
+                );
+                used_base_scores.* = used_base_scores.* or sd.used_base;
                 const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
                     .q_idx_va = rk.scratch.qsa_idx_q.va + topk_toff * @as(u64, i_h * i_d) * 2,
                     .k_comp_va = rr.idx_k_comp[sl_idx].va,
-                    .scores_scratch_va = rk.scratch.qsa_scores.va,
+                    .scores_scratch_va = sd.scores_va,
                     .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + topk_toff * @as(u64, max_sel) * 4,
                     .sel_counts_va = rk.scratch.qsa_sel_counts.va + topk_toff * 4,
                     .m_tokens = topk_len,
@@ -1706,7 +1724,7 @@ pub const MtpRuntime = struct {
                     .max_sel_blocks = max_sel,
                     .idx_scale = idx_scale_qsa,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_grid_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, prep_opts);
+                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_grid_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else prep_opts);
                 if (graph) |gc| {
                     try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
                     try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
@@ -2468,6 +2486,7 @@ pub const MtpRuntime = struct {
                     );
                 }
 
+                var used_base_scores = false;
                 for (items, 0..) |it, bi| {
                     const toff: u64 = engine.batch_tok_offs[bi];
                     const pad_len_i: u32 = @intCast(it.tokens.len);
@@ -2495,6 +2514,7 @@ pub const MtpRuntime = struct {
                         @intCast(bi),
                         @intCast(bi),
                         items.len > 1,
+                        &used_base_scores,
                     );
                 }
 
@@ -3130,7 +3150,9 @@ pub const MtpRuntime = struct {
                 }
                 if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
             }
-            if (need_sfence) { if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true }); }
+            if (need_sfence) {
+                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+            }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -3920,6 +3942,7 @@ pub const MtpRuntime = struct {
                     const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
                     const qsa_kv_va: u64 = rr.kv_pager.kv_pool_slices[0].va;
                     const qsa_bt_va: u64 = rr.kv_pager.block_table_slices[0].va + @as(u64, sl_idx) * max_blks_per_seq * 4;
+                    var draft_used_base_scores = false;
                     try submitMtpQsaPrepTopk(
                         engine,
                         rk,
@@ -3942,6 +3965,7 @@ pub const MtpRuntime = struct {
                         @intCast(s),
                         0,
                         false,
+                        &draft_used_base_scores,
                     );
 
                     const sel_blks_va = if (use_sparse != 0) rk.scratch.qsa_sel_blocks.va else 0;
