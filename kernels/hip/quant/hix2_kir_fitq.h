@@ -761,13 +761,10 @@ __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnro
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint64_t t_base = static_cast<uint64_t>(tok) * args.top_k;
     for (uint32_t k = 0u; k < args.top_k; ++k) {
-        const int32_t pid = sids[t_base + k];
-        const int32_t eid_raw = eids[t_base + k];
-        if (pid < 0 || eid_raw < 0) continue;
+        const int32_t pid = (sids != nullptr) ? sids[t_base + k] : static_cast<int32_t>(t_base + k);
+        const int32_t eid = fitq_resolve_local_eid(eids[t_base + k], args.expert_mod);
+        if (pid < 0 || eid < 0) continue;
         const float wt = wts[t_base + k];
-        const uint32_t eid = (args.expert_mod > 0u)
-            ? (static_cast<uint32_t>(eid_raw) % args.expert_mod)
-            : static_cast<uint32_t>(eid_raw);
         const Hix2FitqDesc desc = descs[eid];
         const uint64_t p_off = static_cast<uint64_t>(pid) * y_stride + col;
 

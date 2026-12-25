@@ -583,10 +583,10 @@ pub const Fitq2Kernels = struct {
             .by_code = undefined,
         };
         const code_names = [_][:0]const u8{
-            "fq0p5",  "fq0p75", "fq1",   "fq1p25",
-            "fq1p5",  "fq1p75", "fq2",   "fq2p5",
-            "fq3",    "fq3p5",  "fq4",   "fq4p5",
-            "fq5",    "fq5p5",  "fq6",   "v2_plain8",
+            "fq0p5", "fq0p75", "fq1", "fq1p25",
+            "fq1p5", "fq1p75", "fq2", "fq2p5",
+            "fq3",   "fq3p5",  "fq4", "fq4p5",
+            "fq5",   "fq5p5",  "fq6", "v2_plain8",
         };
         inline for (code_names, 0..) |sfx, ci| {
             fk.by_code[ci] = .{
@@ -1272,6 +1272,7 @@ pub const V5WeightHandle = struct {
     fitq_desc0: abi.Hix2FitqDesc = std.mem.zeroes(abi.Hix2FitqDesc),
     fitq_code_mask: u32 = 0,
     fitq_has_out_rot: bool = false,
+    fitq_out_signs_resident: bool = false,
     ggml_kind: ggml_quant.GgmlKind = .iq4_nl,
     num_slices: u32,
     needs_pair_quant: bool,

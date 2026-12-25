@@ -1674,6 +1674,7 @@ fn runFitq2OffloadMoePass(
     inter: u32,
     allocator: std.mem.Allocator,
     use_paged: bool,
+    defer_unrot_reduce: bool,
     seed: u32,
     out_host: []u16,
 ) !void {
@@ -1701,6 +1702,11 @@ fn runFitq2OffloadMoePass(
         }
     }
     const rids_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(rids), 64);
+    const rwts = try allocator.alloc(f32, pairs);
+    defer allocator.free(rwts);
+    for (0..pairs) |pi| rwts[pi] = 0.25 + @as(f32, @floatFromInt(pi % 5)) * 0.15;
+    const rwts_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(rwts), 64);
+    const red_out_dev = try arena.alloc(@as(usize, m_tokens) * H * @sizeOf(u16), 256);
     const zero_out = try allocator.alloc(u16, @as(usize, pairs) * H);
     defer allocator.free(zero_out);
     @memset(zero_out, 0);
@@ -1932,23 +1938,53 @@ fn runFitq2OffloadMoePass(
                 }
             }
         }
-        const ur_args = abi.Hix2FitqUnrotOutArgs{
-            .y_va = r_out_dev.va,
-            .out_signs_va = 0,
-            .descs_va = w2_va,
-            .eids_va = rids_dev.va,
-            .n_rows = pairs,
-            .n_cols = H,
-            .rot_out = 128,
-            .out_stride = H,
-            .expert_mod = n_exp,
-            .is_f32 = 0,
-        };
-        try device.submitKernel(q, fk.unrot_out, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_args), null);
-        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
-        try device.waitSignal(q, sig, 5_000_000_000);
+        if (!defer_unrot_reduce) {
+            const ur_args = abi.Hix2FitqUnrotOutArgs{
+                .y_va = r_out_dev.va,
+                .out_signs_va = 0,
+                .descs_va = w2_va,
+                .eids_va = rids_dev.va,
+                .n_rows = pairs,
+                .n_cols = H,
+                .rot_out = 128,
+                .out_stride = H,
+                .expert_mod = n_exp,
+                .is_f32 = 0,
+            };
+            try device.submitKernel(q, fk.unrot_out, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_args), null);
+            try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+            try device.waitSignal(q, sig, 5_000_000_000);
+        }
     }
     if (use_paged) pager.unpinLayer(0);
+
+    if (defer_unrot_reduce) {
+        if (use_paged) {
+            try device.copyH2D(arena.buf, rids_dev.offset, std.mem.sliceAsBytes(rids));
+        }
+        const ur_red = abi.Hix2FitqMoeUnrotReduceArgs{
+            .y_pairs_va = r_out_dev.va,
+            .sorted_ids_va = 0,
+            .eids_va = rids_dev.va,
+            .weights_va = rwts_dev.va,
+            .descs_va = w2_va,
+            .out_va = red_out_dev.va,
+            .n_tokens = m_tokens,
+            .top_k = top_k,
+            .n_cols = H,
+            .y_stride = H,
+            .out_stride = H,
+            .expert_mod = n_exp,
+            .y_f32 = 0,
+            .out_f32 = 0,
+            .accum = 0,
+        };
+        try device.submitKernel(q, fk.moe_unrot_reduce, .{ (H + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_red), null);
+        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(out_host), red_out_dev);
+        return;
+    }
 
     try arena.copyOut(device, std.mem.sliceAsBytes(out_host), r_out_dev);
 }
@@ -2001,9 +2037,11 @@ fn testFitq2OffloadPagerCase(
         res_w2_descs[e] = w2_mats[e].desc_host;
         w13_mask |= @as(u32, 1) << @intCast(res_w13_descs[e].code);
         w2_mask |= @as(u32, 1) << @intCast(res_w2_descs[e].code);
+        var w2_spec = w2_mats[e].toPagerSpec();
+        w2_spec.fixed_out_signs_va = w2_mats[e].desc_host.out_signs_va;
         specs[e] = .{
             .w13 = w13_mats[e].toPagerSpec(),
-            .w2 = w2_mats[e].toPagerSpec(),
+            .w2 = w2_spec,
         };
     }
 
@@ -2021,7 +2059,6 @@ fn testFitq2OffloadPagerCase(
         paged_w2_init[e].qdata_va = 0;
         paged_w2_init[e].eff_scale_va = 0;
         paged_w2_init[e].sign_in_va = 0;
-        paged_w2_init[e].out_signs_va = 0;
     }
     const paged_w13_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&paged_w13_init), 64);
     const paged_w2_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&paged_w2_init), 64);
@@ -2053,19 +2090,37 @@ fn testFitq2OffloadPagerCase(
         const paged_out = try allocator.alloc(u16, @as(usize, pairs) * H);
         defer allocator.free(paged_out);
 
-        try runFitq2OffloadMoePass(device, q, sig, fk, arena, &pager, res_w13_dev.va, res_w2_dev.va, paged_w13_dev.va, paged_w2_dev.va, shared_sign_in.va, w13_mask, w2_mask, m_tokens, top_k, n_exp, H, inter, allocator, false, 0xC100 + m_tokens, res_out);
-        try runFitq2OffloadMoePass(device, q, sig, fk, arena, &pager, res_w13_dev.va, res_w2_dev.va, paged_w13_dev.va, paged_w2_dev.va, shared_sign_in.va, w13_mask, w2_mask, m_tokens, top_k, n_exp, H, inter, allocator, true, 0xC100 + m_tokens, paged_out);
+        try runFitq2OffloadMoePass(device, q, sig, fk, arena, &pager, res_w13_dev.va, res_w2_dev.va, paged_w13_dev.va, paged_w2_dev.va, shared_sign_in.va, w13_mask, w2_mask, m_tokens, top_k, n_exp, H, inter, allocator, false, false, 0xC100 + m_tokens, res_out);
+        try runFitq2OffloadMoePass(device, q, sig, fk, arena, &pager, res_w13_dev.va, res_w2_dev.va, paged_w13_dev.va, paged_w2_dev.va, shared_sign_in.va, w13_mask, w2_mask, m_tokens, top_k, n_exp, H, inter, allocator, true, false, 0xC100 + m_tokens, paged_out);
 
-        const res_f64 = try v2F16BitsToF64Slice(allocator, res_out);
-        defer allocator.free(res_f64);
-        const paged_f64 = try v2F16BitsToF64Slice(allocator, paged_out);
-        defer allocator.free(paged_f64);
-        const st = v2ComputeCosF64(paged_f64, res_f64);
+        const st = blk_s: {
+            const res_f64 = try v2F16BitsToF64Slice(allocator, res_out);
+            defer allocator.free(res_f64);
+            const paged_f64 = try v2F16BitsToF64Slice(allocator, paged_out);
+            defer allocator.free(paged_f64);
+            break :blk_s v2ComputeCosF64(paged_f64, res_f64);
+        };
         if (st.nan_count != 0 or st.cos < 0.99999 or st.rel_l2 > 1e-4) {
             try out.print("[FAIL] fitq2 moe_offload M={d} (slots=2/{d}): cos={d:.6} rel={e:.3} nan={d}\n", .{ m_tokens, n_exp, st.cos, st.rel_l2, st.nan_count });
             return error.VerificationFailed;
         }
         try out.print("[PASS] fitq2 moe_offload M={d} (3 waves, mixed w13/w2 codes, rot=128/128): cos={d:.6} rel={e:.3}\n", .{ m_tokens, st.cos, st.rel_l2 });
+
+        const red_len = @as(usize, m_tokens) * H;
+        try runFitq2OffloadMoePass(device, q, sig, fk, arena, &pager, res_w13_dev.va, res_w2_dev.va, paged_w13_dev.va, paged_w2_dev.va, shared_sign_in.va, w13_mask, w2_mask, m_tokens, top_k, n_exp, H, inter, allocator, false, true, 0xD100 + m_tokens, res_out[0..red_len]);
+        try runFitq2OffloadMoePass(device, q, sig, fk, arena, &pager, res_w13_dev.va, res_w2_dev.va, paged_w13_dev.va, paged_w2_dev.va, shared_sign_in.va, w13_mask, w2_mask, m_tokens, top_k, n_exp, H, inter, allocator, true, true, 0xD100 + m_tokens, paged_out[0..red_len]);
+        const st_red = blk_r: {
+            const res_f64 = try v2F16BitsToF64Slice(allocator, res_out[0..red_len]);
+            defer allocator.free(res_f64);
+            const paged_f64 = try v2F16BitsToF64Slice(allocator, paged_out[0..red_len]);
+            defer allocator.free(paged_f64);
+            break :blk_r v2ComputeCosF64(paged_f64, res_f64);
+        };
+        if (st_red.nan_count != 0 or st_red.cos < 0.99999 or st_red.rel_l2 > 1e-4) {
+            try out.print("[FAIL] fitq2 moe_offload unrot_reduce M={d}: cos={d:.6} rel={e:.3} nan={d}\n", .{ m_tokens, st_red.cos, st_red.rel_l2, st_red.nan_count });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] fitq2 moe_offload + moe_unrot_reduce M={d}: cos={d:.6} rel={e:.3}\n", .{ m_tokens, st_red.cos, st_red.rel_l2 });
     }
 }
 

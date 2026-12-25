@@ -256,7 +256,12 @@ pub const ResolvedMatrixPlan = struct {
         return if (self.rot_out > 1) ((@as(usize, self.r_out) + 31) / 32) * 4 else 0;
     }
 
-    pub fn toPagerLayout(self: *const ResolvedMatrixPlan, fixed_sign_in_va: u64, omit_slab_sign_in: bool) expert_pager.FitqSliceLayout {
+    pub fn toPagerLayout(
+        self: *const ResolvedMatrixPlan,
+        fixed_sign_in_va: u64,
+        fixed_out_signs_va: u64,
+        omit_slab_sign_in: bool,
+    ) expert_pager.FitqSliceLayout {
         return .{
             .r_total = self.r_out,
             .k_cols = self.k_out,
@@ -266,10 +271,11 @@ pub const ResolvedMatrixPlan = struct {
             .flags = self.flags,
             .unit_bits = self.unit_bits,
             .fixed_sign_in_va = fixed_sign_in_va,
+            .fixed_out_signs_va = fixed_out_signs_va,
             .qdata_len = self.qdataLen(),
             .eff_scale_len = self.effScaleLen(),
             .sign_in_len = if (omit_slab_sign_in) 0 else self.signInLen(),
-            .out_signs_len = self.outSignsLen(),
+            .out_signs_len = if (fixed_out_signs_va != 0) 0 else self.outSignsLen(),
         };
     }
 
@@ -577,25 +583,43 @@ pub fn isRoutedExpertRecord(names: *const ModelNames, rec: RecordMeta) bool {
     return false;
 }
 
-pub fn measurePageBytesPerLayer(
+pub fn freeSlabBytesPerLayer(allocator: std.mem.Allocator, slabs: [][]usize) void {
+    for (slabs) |row| allocator.free(row);
+    allocator.free(slabs);
+}
+
+pub fn measureOffloadLayoutSizes(
     comptime SourceT: type,
     allocator: std.mem.Allocator,
     src: *const SourceT,
     mc: *const model_config.ModelConfig,
     sh: types.Qwen4ShardingPlan,
     opts: CodecOptions,
-) ![]usize {
+    collect_slabs: bool,
+) !struct { pb_per_layer: []usize, slabs_per_layer: ?[][]usize } {
     const nm = try src.names();
     const num_layers: usize = @intCast(mc.num_hidden_layers);
     const n_exp: usize = @intCast(mc.n_routed_experts);
     const pb_per_layer = try allocator.alloc(usize, num_layers);
     errdefer allocator.free(pb_per_layer);
+    const slabs_per_layer: ?[][]usize = if (collect_slabs) try allocator.alloc([]usize, num_layers) else null;
+    var alloc_rows: usize = 0;
+    errdefer if (slabs_per_layer) |sl| {
+        for (sl[0..alloc_rows]) |row| allocator.free(row);
+        allocator.free(sl);
+    };
     const layouts = try allocator.alloc(expert_pager.FitqExpertLayout, n_exp);
     defer allocator.free(layouts);
 
     var nbuf: [256]u8 = undefined;
     for (0..num_layers) |l| {
+        const slabs_row: ?[]usize = if (slabs_per_layer) |sl| blk: {
+            sl[l] = try allocator.alloc(usize, n_exp);
+            alloc_rows = l + 1;
+            break :blk sl[l];
+        } else null;
         const shards = fitqMoeShardsForLayer(mc, sh, l);
+        var max_slab: usize = 256;
         for (0..n_exp) |e| {
             const name13 = try std.fmt.bufPrint(&nbuf, "{s}{d}.{s}.{d}.gate_up", .{ nm.layers, l, nm.experts, e });
             const meta13 = try src.lookupMeta(name13);
@@ -605,18 +629,83 @@ pub fn measurePageBytesPerLayer(
             const meta2 = try src.lookupMeta(name2);
             const plan2 = try ResolvedMatrixPlan.resolve(meta2, shards.w2, opts);
 
-            layouts[e] = .{
-                .w13 = plan13.toPagerLayout(0, true),
-                .w2 = plan2.toPagerLayout(0, false),
+            const os_va_hint: u64 = if (plan2.rot_out > 1) 1 else 0;
+            const ex_layout = expert_pager.FitqExpertLayout{
+                .w13 = plan13.toPagerLayout(0, 0, true),
+                .w2 = plan2.toPagerLayout(0, os_va_hint, false),
             };
+            layouts[e] = ex_layout;
+            const sb = try expert_pager.computeFitqExpertSlabBytes(ex_layout);
+            if (slabs_row) |sr| sr[e] = sb;
+            max_slab = @max(max_slab, sb);
         }
-        pb_per_layer[l] = try expert_pager.computeFitqLayerPageBytes(layouts);
+        pb_per_layer[l] = max_slab;
     }
-    return pb_per_layer;
+    return .{ .pb_per_layer = pb_per_layer, .slabs_per_layer = slabs_per_layer };
+}
+
+pub fn measurePageBytesPerLayer(
+    comptime SourceT: type,
+    allocator: std.mem.Allocator,
+    src: *const SourceT,
+    mc: *const model_config.ModelConfig,
+    sh: types.Qwen4ShardingPlan,
+    opts: CodecOptions,
+) ![]usize {
+    const res = try measureOffloadLayoutSizes(SourceT, allocator, src, mc, sh, opts, false);
+    return res.pb_per_layer;
 }
 
 pub fn hasMtpRecords(comptime SourceT: type, src: *const SourceT) bool {
     return src.hasRecord("mtp.fc_embedding.weight") or src.hasRecord("mtp.fc_embedding");
+}
+
+fn isPleHostOnlyRecord(name: []const u8) bool {
+    if (std.mem.indexOf(u8, name, ".ple.ple_embedding.ngram_embedding.shard_") != null) return true;
+    if (std.mem.indexOf(u8, name, ".ple.ngram.") != null) return true;
+    return std.mem.endsWith(u8, name, ".ple.ple_embedding.layer_multipliers") or
+        std.mem.endsWith(u8, name, ".ple.ple_embedding.ngram_heads_offsets") or
+        std.mem.endsWith(u8, name, ".ple.ple_embedding.ngram_heads_vocab_sizes");
+}
+
+fn isShardedArenaRecord(nm: *const ModelNames, name: []const u8, sh: types.Qwen4ShardingPlan, is_exp: bool) bool {
+    if (is_exp) return true;
+    if (std.mem.eql(u8, name, nm.head)) return true;
+    if (std.mem.indexOf(u8, name, "self_attn.q_proj.") != null or
+        std.mem.indexOf(u8, name, "self_attn.o_proj.") != null)
+    {
+        return true;
+    }
+    if (sh.shard_qsa_kv and
+        (std.mem.indexOf(u8, name, "self_attn.k_proj.") != null or
+            std.mem.indexOf(u8, name, "self_attn.v_proj.") != null))
+    {
+        return true;
+    }
+    if (std.mem.indexOf(u8, name, "linear_attn.in_proj_qkv.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_z.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.out_proj.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_a.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.in_proj_b.") != null or
+        std.mem.indexOf(u8, name, "linear_attn.conv1d.") != null or
+        std.mem.endsWith(u8, name, "linear_attn.A_log") or
+        std.mem.endsWith(u8, name, "linear_attn.dt_bias"))
+    {
+        return true;
+    }
+    if (std.mem.indexOf(u8, name, "mlp.shared_expert.gate_proj.") != null or
+        std.mem.indexOf(u8, name, "mlp.shared_expert.up_proj.") != null or
+        std.mem.indexOf(u8, name, "mlp.shared_expert.down_proj.") != null)
+    {
+        return true;
+    }
+    if (sh.hc_sharded and
+        (std.mem.indexOf(u8, name, ".input_mix_weight_down.") != null or
+            std.mem.indexOf(u8, name, ".input_mix_weight_up.") != null))
+    {
+        return true;
+    }
+    return false;
 }
 
 pub fn estimateArenaBytes(
@@ -626,43 +715,78 @@ pub fn estimateArenaBytes(
     sh: types.Qwen4ShardingPlan,
     tp_world: u32,
     offload_moe: bool,
+    load_mtp: bool,
     opts: CodecOptions,
 ) !u64 {
     const nm = try src.names();
-    var payload_sum: u64 = 0;
-    var row_scale_f32_extra: u64 = 0;
-    var n_matrices: u64 = 0;
+    const w: u64 = @max(@as(u64, 1), tp_world);
+    var sharded_sum: u64 = 0;
+    var sharded_qsa_kv_sum: u64 = 0;
+    var replicated_sum: u64 = 0;
+    var sharded_mats: u64 = 0;
+    var replicated_mats: u64 = 0;
+
     const count = src.recordCount();
     for (0..count) |ri| {
         const rec = src.recordMetaAt(ri);
-        if (rec.skip_in_arena or rec.is_vision_or_table) continue;
+        if (rec.skip_in_arena or rec.is_vision_or_table or isPleHostOnlyRecord(rec.name)) continue;
         const is_exp = isRoutedExpertRecord(&nm, rec);
         if (offload_moe and is_exp) continue;
-        const rec_bytes = rec.payload_bytes;
-        if (rec.kind == .@"packed" and rec.rank == 2 and
-            (rec.rot_in > opts.max_rot_in or rec.rot_out > opts.max_rot_out or (tp_world > 1 and !sh.moe_ep and is_exp)))
-        {
-            const exp_bytes = @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) + @as(u64, rec.shape[0]) * 4;
-            payload_sum += @max(rec_bytes, exp_bytes);
-        } else {
-            payload_sum += rec_bytes;
+
+        if (std.mem.eql(u8, rec.name, nm.embedding)) {
+            const rows: u64 = rec.shape[0];
+            const cols: u64 = rec.shape[1];
+            replicated_sum += rows * cols + rows * 4 + 512;
+            continue;
         }
-        if (rec.kind == .@"packed" or rec.kind == .plain8) {
-            if (!opts.scale_is_f32) row_scale_f32_extra += @intCast(rec.shape[0] * 4);
-            n_matrices += 1;
+        if (rec.kind == .signs) continue;
+
+        var rec_bytes: u64 = rec.payload_bytes;
+        if (rec.kind == .@"packed" and rec.rank == 2 and (rec.rot_in > opts.max_rot_in or rec.rot_out > opts.max_rot_out)) {
+            rec_bytes = @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) + @as(u64, rec.shape[0]) * 4;
+        } else if (rec.kind == .@"packed" or rec.kind == .plain8) {
+            if (!opts.scale_is_f32 and rec.rank == 2) rec_bytes += @as(u64, rec.shape[0]) * 4;
+            if (rec.rot_out > 1 and rec.rank == 2) rec_bytes += ((@as(u64, rec.shape[0]) + 31) / 32) * 4;
         } else if (rec.kind == .exact and rec.rank == 2) {
-            row_scale_f32_extra += @intCast(rec.shape[0] * 4);
-            n_matrices += 1;
+            rec_bytes = @max(rec_bytes, @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) * 2) + @as(u64, rec.shape[0]) * 4;
+        }
+
+        const is_mat = (rec.rank == 2) and (rec.kind == .@"packed" or rec.kind == .plain8 or rec.kind == .exact);
+        if (w > 1 and isShardedArenaRecord(&nm, rec.name, sh, is_exp)) {
+            const is_qsa_kv = sh.shard_qsa_kv and
+                (std.mem.indexOf(u8, rec.name, "self_attn.k_proj.") != null or
+                    std.mem.indexOf(u8, rec.name, "self_attn.v_proj.") != null);
+            if (is_qsa_kv and w > 2) {
+                sharded_qsa_kv_sum += rec_bytes;
+            } else {
+                sharded_sum += rec_bytes;
+            }
+            if (is_mat) sharded_mats += 1;
+        } else {
+            replicated_sum += rec_bytes;
+            if (is_mat) replicated_mats += 1;
         }
     }
-    const w: u64 = @max(@as(u64, 1), tp_world);
-    const base_tp = (payload_sum + row_scale_f32_extra) / w + payload_sum / 4;
-    const hc_bytes = @as(u64, mc.num_hidden_layers) * 2 * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) * @as(u64, mc.hc_lowrank) * 4;
-    const emb_extra = @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4;
+
+    const qsa_kv_sharded: u64 = (sharded_qsa_kv_sum + 1) / 2;
+    const tp_sharded: u64 = (sharded_sum + w - 1) / w + qsa_kv_sharded;
+    const shard_slack: u64 = if (w > 1) sharded_mats * 4096 + tp_sharded / 64 else sharded_mats * 512;
+    const align_slack: u64 = (sharded_mats + replicated_mats) * 512;
+    const hc_i8_bytes: u64 = @as(u64, mc.num_hidden_layers) * 2 *
+        (@as(u64, sh.hc_r_local) * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) +
+            @as(u64, mc.hc_count) * @as(u64, sh.hc_h_local) * @as(u64, mc.hc_lowrank) + 512);
     const sign_bytes: u64 = @as(u64, mc.hidden_size) / 4 * 256;
-    const desc_bytes: u64 = (n_matrices + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
-    const mtp_bytes: u64 = if (hasMtpRecords(SourceT, src)) types.Qwen4MtpWeights.computeWeightVramBytes(mc, @max(@as(u32, 1), tp_world)) + 64 * 1024 else 0;
-    return @max(base_tp + hc_bytes + emb_extra + sign_bytes + desc_bytes + mtp_bytes + 64 * 1024 * 1024, 64 * 1024 * 1024);
+    const desc_bytes: u64 = (sharded_mats + replicated_mats + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
+    const out_signs_stride: u64 = std.mem.alignForward(u64, ((@as(u64, mc.hidden_size) + 31) / 32) * 4, 64);
+    const w2_out_signs_bytes: u64 = if (offload_moe)
+        @as(u64, mc.num_hidden_layers) * (@as(u64, mc.n_routed_experts) * out_signs_stride + 256)
+    else
+        0;
+    const mtp_bytes: u64 = if (load_mtp)
+        types.Qwen4MtpWeights.computeWeightVramBytes(mc, @max(@as(u32, 1), tp_world)) + 128 * 1024
+    else
+        0;
+    return replicated_sum + tp_sharded + shard_slack + align_slack + hc_i8_bytes + sign_bytes + desc_bytes + w2_out_signs_bytes + mtp_bytes + 8 * 1024 * 1024;
 }
 
 pub fn readVramInfoFromSource(
@@ -683,8 +807,8 @@ pub fn readVramInfoFromSource(
         .allow_hc_shard = true,
         .allow_moe_ep = false,
     });
-    const full_bytes = try estimateArenaBytes(SourceT, src, mc, sh_full, w, false, opts);
-    const off_bytes = @min(full_bytes, try estimateArenaBytes(SourceT, src, mc, sh_off, w, true, opts));
+    const full_bytes = try estimateArenaBytes(SourceT, src, mc, sh_full, w, false, false, opts);
+    const off_bytes = @min(full_bytes, try estimateArenaBytes(SourceT, src, mc, sh_off, w, true, false, opts));
     const min_moe_pool_per_slot_bytes: u64 = if (mc.n_routed_experts > 0) blk_min: {
         const pb_per_layer = measurePageBytesPerLayer(SourceT, allocator, src, mc, sh_off, opts) catch break :blk_min 0;
         defer allocator.free(pb_per_layer);
@@ -723,17 +847,19 @@ pub fn computeColdRamNoSpillBytesFromSource(
             .allow_hc_shard = true,
             .allow_moe_ep = false,
         });
-        const pb_per_layer = try measurePageBytesPerLayer(SourceT, allocator, src, mc, sh_off, opts);
-        defer allocator.free(pb_per_layer);
+        const sizes = try measureOffloadLayoutSizes(SourceT, allocator, src, mc, sh_off, opts, true);
+        defer allocator.free(sizes.pb_per_layer);
+        defer if (sizes.slabs_per_layer) |sl| freeSlabBytesPerLayer(allocator, sl);
         const rank_cold = try expert_pager.MoeExpertPager.computeColdRamNoSpillBytes(
             allocator,
-            pb_per_layer.len,
+            sizes.pb_per_layer.len,
             @intCast(mc.n_routed_experts),
-            pb_per_layer,
+            sizes.pb_per_layer,
             .{
                 .vram_budget_mb = moe_offload_vram_mb,
                 .min_slots_per_layer = @max(@as(usize, 1), min_slots_per_layer),
                 .non_inclusive = non_inclusive,
+                .expert_bytes_per_layer = sizes.slabs_per_layer,
             },
         );
         max_cold_bytes = if (max_cold_bytes) |cur| @max(cur, rank_cold) else rank_cold;
@@ -759,7 +885,7 @@ pub fn estimateServingVramFromSourceTp(
         .allow_hc_shard = offload_moe,
         .allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(mc, w),
     });
-    const w_bytes = (try estimateArenaBytes(SourceT, src, mc, sh, w, offload_moe, opts)) +
+    const w_bytes = (try estimateArenaBytes(SourceT, src, mc, sh, w, offload_moe, false, opts)) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     return try weights.estimateServingVramFromConfig(mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
@@ -921,24 +1047,30 @@ pub fn loadQwen4WeightsFromSource(
 
     const nm = try src.names();
     const num_layers: usize = @intCast(mc.num_hidden_layers);
-    const pb_per_layer: ?[]usize = if (offload_moe)
-        try measurePageBytesPerLayer(SourceT, allocator, src, &mc, sh, opts)
+    const offload_sizes = if (offload_moe)
+        try measureOffloadLayoutSizes(SourceT, allocator, src, &mc, sh, opts, true)
     else
         null;
-    defer if (pb_per_layer) |pb| allocator.free(pb);
+    defer if (offload_sizes) |os| {
+        allocator.free(os.pb_per_layer);
+        if (os.slabs_per_layer) |sl| freeSlabBytesPerLayer(allocator, sl);
+    };
 
-    const pager_cfg_plan = buildFitqMoeOffloadConfig(
+    var pager_cfg_plan = buildFitqMoeOffloadConfig(
         dev_idx,
         mem_kind,
         cfg,
         @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
     );
-    const moe_planned_ram_bytes: u64 = if (pb_per_layer) |pb|
+    if (offload_sizes) |os| {
+        pager_cfg_plan.expert_bytes_per_layer = os.slabs_per_layer;
+    }
+    const moe_planned_ram_bytes: u64 = if (offload_sizes) |os|
         try expert_pager.MoeExpertPager.computePlannedRamBytes(
             allocator,
             num_layers,
             @intCast(mc.n_routed_experts),
-            pb,
+            os.pb_per_layer,
             pager_cfg_plan,
         )
     else
@@ -968,7 +1100,7 @@ pub fn loadQwen4WeightsFromSource(
         @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
     else
         0;
-    const vram_bytes = (try estimateArenaBytes(SourceT, src, &mc, sh, tp_world, offload_moe, opts)) -| emb_fitq_bytes;
+    const vram_bytes = (try estimateArenaBytes(SourceT, src, &mc, sh, tp_world, offload_moe, load_mtp, opts)) -| emb_fitq_bytes;
     var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
     errdefer weights_arena.deinit(device);
 
@@ -978,7 +1110,7 @@ pub fn loadQwen4WeightsFromSource(
         if (ep_opt) |*ep| ep.deinit();
         if (q_copy) |qc| device.destroyQueue(qc);
     }
-    if (pb_per_layer) |pb| {
+    if (offload_sizes) |os| {
         const qc = try device.createQueue(dev_idx, .normal);
         q_copy = qc;
         ep_opt = try expert_pager.MoeExpertPager.initStaged(
@@ -987,7 +1119,7 @@ pub fn loadQwen4WeightsFromSource(
             qc,
             num_layers,
             @intCast(mc.n_routed_experts),
-            pb,
+            os.pb_per_layer,
             pager_cfg_plan,
         );
     }
@@ -1316,6 +1448,11 @@ pub fn loadQwen4WeightsFromSource(
             var shared_w13_sign_in_bytes: []const u8 = &.{};
             var shared_w13_k_lo: u32 = 0;
             var shared_w13_k_out: u32 = 0;
+            const os_bytes_per_exp: usize = (((@as(usize, @intCast(exp_r)) + 31) / 32) * 4);
+            const os_stride: usize = std.mem.alignForward(usize, os_bytes_per_exp, 64);
+            const w2_os_host: ?[]u8 = if (!is_w13) try self.allocator.alloc(u8, exp_count * os_stride) else null;
+            defer if (w2_os_host) |ob| self.allocator.free(ob);
+            if (w2_os_host) |ob| @memset(ob, 0);
             var nbuf: [256]u8 = undefined;
             for (0..exp_count) |i| {
                 const ename = try self.expertName(&nbuf, layer_idx, i, is_w13);
@@ -1352,7 +1489,13 @@ pub fn loadQwen4WeightsFromSource(
                     }
                     break :blk_si shared_w13_sign_in_va;
                 } else 0;
-                if (plan.rot_out > 1) has_out_rot = true;
+                if (plan.rot_out > 1) {
+                    has_out_rot = true;
+                    if (!is_w13) {
+                        const ob = w2_os_host.?;
+                        try plan.copyOutSignsBytes(self.allocator, ob[i * os_stride ..][0..os_bytes_per_exp]);
+                    }
+                }
                 host_descs[i] = .{
                     .qdata_va = 0,
                     .eff_scale_va = 0,
@@ -1368,9 +1511,20 @@ pub fn loadQwen4WeightsFromSource(
                 };
                 code_mask |= @as(u32, 1) << @intCast(plan.code_id);
                 if (is_w13) {
-                    layouts[i].w13 = plan.toPagerLayout(sign_in_va, true);
+                    layouts[i].w13 = plan.toPagerLayout(sign_in_va, 0, true);
                 } else {
-                    layouts[i].w2 = plan.toPagerLayout(0, false);
+                    layouts[i].w2 = plan.toPagerLayout(0, 0, false);
+                }
+            }
+            if (!is_w13 and has_out_rot) {
+                const w2_os_sl = try self.uploadSlice(w2_os_host.?, 64);
+                for (0..exp_count) |i| {
+                    if (host_descs[i].rot_out > 1) {
+                        const os_va = w2_os_sl.va + @as(u64, i) * os_stride;
+                        host_descs[i].out_signs_va = os_va;
+                        layouts[i].w2.fixed_out_signs_va = os_va;
+                        layouts[i].w2.out_signs_len = 0;
+                    }
                 }
             }
             const descs_sl = try self.uploadSlice(std.mem.sliceAsBytes(host_descs), 64);
@@ -1383,6 +1537,7 @@ pub fn loadQwen4WeightsFromSource(
                 .fitq_desc0 = d0,
                 .fitq_code_mask = code_mask,
                 .fitq_has_out_rot = has_out_rot,
+                .fitq_out_signs_resident = (!is_w13 and has_out_rot),
                 .num_slices = @intCast(exp_count),
                 .needs_pair_quant = false,
             };
@@ -1436,6 +1591,7 @@ pub fn loadQwen4WeightsFromSource(
                 .fitq_desc0 = d0,
                 .fitq_code_mask = code_mask,
                 .fitq_has_out_rot = has_out_rot,
+                .fitq_out_signs_resident = !is_w13 and has_out_rot,
                 .num_slices = exp_count,
                 .needs_pair_quant = false,
             };
