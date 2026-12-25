@@ -56,6 +56,9 @@ pub const MoeOffloadStats = struct {
     ram_slabs_released: u64 = 0,
     cpu_cold_evals: u64 = 0,
     rebalances: u64 = 0,
+    dual_stage_resident: u64 = 0,
+    dual_stage_staged: u64 = 0,
+    dual_stage_bytes_h2d: u64 = 0,
 };
 
 pub const LastDescWrite = struct {
@@ -226,8 +229,8 @@ pub fn ExpertPager(comptime Format: type) type {
         dual_stage_free_sig: [2]?hal.Signal = .{ null, null },
         dual_stage_last_write: [2]?LastDescWrite = .{ null, null },
         dual_stage_active_layer: [2]?usize = .{ null, null },
-        dual_stage_hits: u64 = 0,
-        dual_stage_misses: u64 = 0,
+        dual_stage_resident: u64 = 0,
+        dual_stage_staged: u64 = 0,
         dual_stage_bytes_h2d: u64 = 0,
         dual_stage_sdma_transfers: u64 = 0,
         dual_stage_sdma_segs: std.ArrayList(hal.SdmaCopySeg) = .empty,
@@ -1208,8 +1211,8 @@ pub fn ExpertPager(comptime Format: type) type {
 
             self.dual_stage_blit_descs.clearRetainingCapacity();
             self.dual_stage_perm_eids.clearRetainingCapacity();
-            const hits_before = self.dual_stage_hits;
-            const misses_before = self.dual_stage_misses;
+            const resident_before = self.dual_stage_resident;
+            const staged_before = self.dual_stage_staged;
             const bytes_before = self.dual_stage_bytes_h2d;
             var rolled_back = true;
             errdefer if (rolled_back) {
@@ -1222,8 +1225,8 @@ pub fn ExpertPager(comptime Format: type) type {
                     }
                     lp.cached_slot_va[peid] = 0;
                 }
-                self.dual_stage_hits = hits_before;
-                self.dual_stage_misses = misses_before;
+                self.dual_stage_resident = resident_before;
+                self.dual_stage_staged = staged_before;
                 self.dual_stage_bytes_h2d = bytes_before;
             };
 
@@ -1238,7 +1241,7 @@ pub fn ExpertPager(comptime Format: type) type {
                         try Format.writeExpertDescs(self.device, &lp.tables, &lp.metas[eid_u], eid, slot_va, &last_write);
                         lp.cached_slot_va[eid_u] = slot_va;
                     }
-                    self.dual_stage_hits += 1;
+                    self.dual_stage_resident += 1;
                     continue;
                 }
                 if (e.ram_slot == vpage.NONE or e.transfer != .idle) return error.InvalidArgs;
@@ -1269,7 +1272,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     // Force decode promotions to rewrite descs back to permanent VRAM.
                     lp.cached_slot_va[eid_u] = 0;
                 }
-                self.dual_stage_misses += 1;
+                self.dual_stage_staged += 1;
                 self.dual_stage_bytes_h2d += pb;
             }
 
@@ -1400,10 +1403,9 @@ pub fn ExpertPager(comptime Format: type) type {
 
         pub fn snapshotStats(self: *const Self) MoeOffloadStats {
             var s = MoeOffloadStats{
-                .hits_vram = self.dual_stage_hits,
-                .demand_misses = self.dual_stage_misses,
-                .misses_h2d = self.dual_stage_misses,
-                .bytes_h2d = self.dual_stage_bytes_h2d,
+                .dual_stage_resident = self.dual_stage_resident,
+                .dual_stage_staged = self.dual_stage_staged,
+                .dual_stage_bytes_h2d = self.dual_stage_bytes_h2d,
                 .lookahead_prefetches = self.lookahead_prefetches,
                 .lookahead_hits = self.lookahead_hits,
                 .cpu_cold_evals = self.cpu_cold_evals,
@@ -5436,7 +5438,24 @@ test "MoeExpertPager dual-bank prefill cold stage reuses VRAM with zero extra by
         }
     }
     try std.testing.expect(cold_cnt > 0);
-    try std.testing.expect(pager.snapshotStats().misses_h2d >= n_layers * cold_cnt);
+    const st = pager.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 0), st.hits_vram);
+    try std.testing.expectEqual(@as(u64, 0), st.demand_misses);
+    try std.testing.expectEqual(@as(u64, 0), st.misses_h2d);
+    try std.testing.expectEqual(@as(u64, 0), st.bytes_h2d);
+    try std.testing.expect(st.dual_stage_staged >= n_layers * cold_cnt);
+    try std.testing.expectEqual(st.dual_stage_staged * parsed.page_bytes, st.dual_stage_bytes_h2d);
+
+    // Second pass hits permanent VRAM slots without inflating demand hits_vram.
+    try pager.beginPrefillColdStage(0);
+    try pager.waitPrefillColdStage(0, qc);
+    try pager.releasePrefillColdStage(0, qc);
+    try pager.drainPrefillColdStage(qc);
+    const st2 = pager.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 0), st2.hits_vram);
+    try std.testing.expectEqual(@as(u64, 0), st2.demand_misses);
+    try std.testing.expectEqual(@as(u64, 0), st2.misses_h2d);
+    try std.testing.expect(st2.dual_stage_resident >= pager.layerVramSlots(0));
 }
 
 test "MoeExpertPager dual-bank prefill cold stage works in non_inclusive mode with exact RAM split" {
@@ -5495,4 +5514,11 @@ test "MoeExpertPager dual-bank prefill cold stage works in non_inclusive mode wi
     try pager.drainPrefillColdStage(qc);
     try std.testing.expectEqual(@as(usize, 0), pager.core.dual_stage_sigs_to_free.items.len);
     try std.testing.expectEqual(@as(usize, 4), mock.sdma_calls);
+    const st_ni = pager.snapshotStats();
+    try std.testing.expectEqual(@as(u64, 0), st_ni.hits_vram);
+    try std.testing.expectEqual(@as(u64, 0), st_ni.demand_misses);
+    try std.testing.expectEqual(@as(u64, 0), st_ni.misses_h2d);
+    try std.testing.expectEqual(@as(u64, 0), st_ni.bytes_h2d);
+    try std.testing.expect(st_ni.dual_stage_staged > 0);
+    try std.testing.expectEqual(st_ni.dual_stage_staged * parsed.page_bytes, st_ni.dual_stage_bytes_h2d);
 }
