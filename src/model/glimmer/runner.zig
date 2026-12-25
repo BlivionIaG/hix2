@@ -1093,22 +1093,25 @@ pub const Runner = struct {
             if (layer_has_qkv_lora) {
                 const ss = solospec_rt.?;
                 const op = onepass_opt.?;
-                const q_dim = Q_heads * hd;
-                const kv_dim = KV_heads * hd;
-                try ss.submitQkvLora(
-                    self,
-                    li,
-                    self.scratch.h_norm.va + @as(u64, op.verify_len) * H * 2,
-                    H,
-                    self.scratch.q_buf.va + @as(u64, op.verify_len) * q_dim * 2,
-                    q_dim,
-                    self.scratch.k_buf.va + @as(u64, op.verify_len) * kv_dim * 2,
-                    self.scratch.v_buf.va + @as(u64, op.verify_len) * kv_dim * 2,
-                    kv_dim,
-                    op.draft_len,
-                    0,
-                    op.draft_len,
-                );
+                const lora_row_start = @import("solospec.zig").draftLoraRowStartForConfig(&ss.cfg);
+                if (op.draft_len > lora_row_start) {
+                    const q_dim = Q_heads * hd;
+                    const kv_dim = KV_heads * hd;
+                    try ss.submitQkvLora(
+                        self,
+                        li,
+                        self.scratch.h_norm.va + @as(u64, op.verify_len) * H * 2,
+                        H,
+                        self.scratch.q_buf.va + @as(u64, op.verify_len) * q_dim * 2,
+                        q_dim,
+                        self.scratch.k_buf.va + @as(u64, op.verify_len) * kv_dim * 2,
+                        self.scratch.v_buf.va + @as(u64, op.verify_len) * kv_dim * 2,
+                        kv_dim,
+                        op.draft_len,
+                        lora_row_start,
+                        op.draft_len,
+                    );
+                }
             }
 
             // 3) QK norm + q_scale + NeoX RoPE / NoPE + KV cache store
@@ -1249,7 +1252,8 @@ pub const Runner = struct {
             try self.launchMatMul(lw.o_proj, self.scratch.attn_out.va, self.scratch.ffn_out.va, m_tokens, false);
             if (solospec_rt) |ss| {
                 if (onepass_opt) |op| {
-                    if (op.draft_len > 0 and ss.layerHasOLora(li)) {
+                    const lora_row_start = @import("solospec.zig").draftLoraRowStartForConfig(&ss.cfg);
+                    if (op.draft_len > lora_row_start and ss.layerHasOLora(li)) {
                         const q_dim = Q_heads * hd;
                         _ = try ss.submitLoraForProj(
                             self,
@@ -1260,7 +1264,7 @@ pub const Runner = struct {
                             self.scratch.ffn_out.va + @as(u64, op.verify_len) * H * 2,
                             H,
                             op.draft_len,
-                            0,
+                            lora_row_start,
                             op.draft_len,
                         );
                     }

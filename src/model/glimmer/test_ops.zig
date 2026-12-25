@@ -1634,4 +1634,8 @@ test "Muse-Glimmer-1.5 One-Pass SoloSpec VRAM budget and masked attention parity
     var cfg_two_pass = cfg_ok;
     cfg_two_pass.mode = .two_pass;
     try std.testing.expectError(error.UnsupportedSoloSpecMode, solospec_mod.validateOnePassAdapterConfig(&cfg_two_pass));
+    try std.testing.expectEqual(@as(u32, 0), solospec_mod.draftLoraRowStartForConfig(&cfg_ok));
+    var cfg_seed_off = cfg_ok;
+    cfg_seed_off.lora_off_at_seed = true;
+    try std.testing.expectEqual(@as(u32, 1), solospec_mod.draftLoraRowStartForConfig(&cfg_seed_off));
 }

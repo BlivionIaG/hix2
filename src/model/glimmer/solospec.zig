@@ -714,6 +714,10 @@ pub const GlimmerSoloSpecRuntime = struct {
     }
 };
 
+pub fn draftLoraRowStartForConfig(cfg: *const adapter_mod.AdapterConfig) u32 {
+    return if (cfg.lora_off_at_seed) 1 else 0;
+}
+
 /// Rejects adapter configs incompatible with the packed `[V verify | D draft]` kernel layout.
 /// Requires `mode == .onepass` and `drop_p_prime == true` (no extra `P'` row between verify and draft).
 pub fn validateOnePassAdapterConfig(cfg: *const adapter_mod.AdapterConfig) !void {
