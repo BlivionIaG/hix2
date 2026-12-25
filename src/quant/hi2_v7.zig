@@ -670,6 +670,27 @@ pub const Hi2V7BlobView = struct {
     }
 };
 
+const SectionRange = struct {
+    start: u64,
+    end: u64,
+};
+
+const SectionTracker = struct {
+    ranges: [8]SectionRange = undefined,
+    count: usize = 0,
+
+    fn add(self: *SectionTracker, start: u64, byte_len: u64) !void {
+        if (byte_len == 0) return;
+        const end = std.math.add(u64, start, byte_len) catch return error.InvalidBlobSectionOffset;
+        for (self.ranges[0..self.count]) |r| {
+            if (start < r.end and r.start < end) return error.OverlappingSection;
+        }
+        std.debug.assert(self.count < self.ranges.len);
+        self.ranges[self.count] = .{ .start = start, .end = end };
+        self.count += 1;
+    }
+};
+
 /// Parses and validates a complete 64-byte-aligned `HI2BLOB7` buffer.
 pub fn parseBlob(buf: []const u8) !Hi2V7BlobView {
     if (buf.len < @sizeOf(Hi2V7BlobHeader)) return error.TruncatedHi2V7Blob;
@@ -688,14 +709,18 @@ pub fn parseBlob(buf: []const u8) !Hi2V7BlobView {
     if (hdr.total_words != expected_words) return error.InvalidHi2V7TotalWords;
 
     const total_rows: usize = @intCast(std.math.mul(u64, hdr.num_slices, hdr.r_slice) catch return error.InvalidHi2V7Shape);
+    var sections: SectionTracker = .{};
     const codes = try sliceAsConst(u32, buf, hdr.codes_off, @intCast(expected_words));
+    try sections.add(hdr.codes_off, @intCast(expected_words * @sizeOf(u32)));
     const row_scale = try sliceAsConst(f32, buf, hdr.row_scale_off, total_rows);
+    try sections.add(hdr.row_scale_off, total_rows * @sizeOf(f32));
 
     var exp_u4: []const u8 = &.{};
     if ((hdr.flags & BLOB_FLAG_HAS_MICRO_EXP_U4) != 0 or hdr.blk_k > 0) {
         if (hdr.blk_k == 0) return error.InvalidMicroExpShape;
         const exp_len = total_rows * (hdr.k_pad / hdr.blk_k) / 2;
         exp_u4 = try sliceAsConst(u8, buf, hdr.exp_u4_off, exp_len);
+        try sections.add(hdr.exp_u4_off, exp_len);
     }
 
     var out_idx: []const u16 = &.{};
@@ -704,8 +729,11 @@ pub fn parseBlob(buf: []const u8) !Hi2V7BlobView {
     if ((hdr.flags & BLOB_FLAG_HAS_OUTLIER_STRIP) != 0 or hdr.k_out > 0) {
         if (hdr.k_out == 0) return error.InvalidOutlierStripShape;
         out_idx = try sliceAsConst(u16, buf, hdr.out_idx_off, hdr.k_out);
+        try sections.add(hdr.out_idx_off, @as(usize, hdr.k_out) * @sizeOf(u16));
         out_w = try sliceAsConst(i8, buf, hdr.out_w_off, total_rows * hdr.k_out);
+        try sections.add(hdr.out_w_off, total_rows * hdr.k_out * @sizeOf(i8));
         out_scale = try sliceAsConst(u16, buf, hdr.out_scale_off, total_rows);
+        try sections.add(hdr.out_scale_off, total_rows * @sizeOf(u16));
         const full_strip = OutlierStrip{
             .k_out = hdr.k_out,
             .idx = out_idx,
@@ -718,12 +746,14 @@ pub fn parseBlob(buf: []const u8) !Hi2V7BlobView {
     var cb3_words: ?[4]u32 = null;
     if ((hdr.flags & BLOB_FLAG_HAS_CB3) != 0) {
         const words = try sliceAsConst(u32, buf, hdr.cb3_words_off, 4);
+        try sections.add(hdr.cb3_words_off, 4 * @sizeOf(u32));
         cb3_words = words[0..4].*;
     }
 
     var w4nl_lut: ?[16]i8 = null;
     if ((hdr.flags & BLOB_FLAG_HAS_W4NL_LUT) != 0) {
         const lut_bytes = try sliceAsConst(i8, buf, hdr.w4nl_lut_off, 16);
+        try sections.add(hdr.w4nl_lut_off, 16 * @sizeOf(i8));
         const lut: [16]i8 = lut_bytes[0..16].*;
         try validateW4nlLut(lut);
         w4nl_lut = lut;
@@ -1390,6 +1420,22 @@ test "HI2BLOB7 parser validates alignment, uniform codec, input_major, OutlierSt
     bad_hdr.exp_u4_off += 4;
     @memcpy(bad_buf[0..128], std.mem.asBytes(&bad_hdr));
     try std.testing.expectError(error.UnalignedBlobSection, parseBlob(bad_buf));
+
+    // Disjoint sections pass (already asserted above); reject overlapping 64-byte-aligned sections.
+    bad_hdr = hdr;
+    bad_hdr.row_scale_off = bad_hdr.codes_off;
+    @memcpy(bad_buf[0..128], std.mem.asBytes(&bad_hdr));
+    try std.testing.expectError(error.OverlappingSection, parseBlob(bad_buf));
+
+    bad_hdr = hdr;
+    bad_hdr.exp_u4_off = bad_hdr.codes_off + 64;
+    @memcpy(bad_buf[0..128], std.mem.asBytes(&bad_hdr));
+    try std.testing.expectError(error.OverlappingSection, parseBlob(bad_buf));
+
+    bad_hdr = hdr;
+    bad_hdr.w4nl_lut_off = bad_hdr.out_scale_off;
+    @memcpy(bad_buf[0..128], std.mem.asBytes(&bad_hdr));
+    try std.testing.expectError(error.OverlappingSection, parseBlob(bad_buf));
 }
 
 test "v7_w4nl_perm, v7_mxfp_e2m1_k2/k3, and v7_draft_u2 SoA/AoS decode and refGemmI8 parity" {
