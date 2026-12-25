@@ -2128,7 +2128,12 @@ fn buildAllHipModulesForArch(
         "fq5",   "fq5p5",  "fq6", "v2_plain8",
         "v4_lo", "v4_hi",
     };
-    var fitq2_audit_specs: [5 + fitq2_codecs.len * 12 + 6]KernelAuditSpec = undefined;
+    const fitq2_bn128_codecs = [_][]const u8{
+        "fq2p5", "fq3",   "fq3p5", "fq4",       "fq4p5",
+        "fq5",   "fq5p5", "fq6",   "v2_plain8", "v4_lo",
+        "v4_hi",
+    };
+    var fitq2_audit_specs: [5 + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2]KernelAuditSpec = undefined;
     fitq2_audit_specs[0] = .{
         .name = "hix2_fitq2_quant_a8_blk128",
         .max_vgprs = "64",
@@ -2270,6 +2275,26 @@ fn buildAllHipModulesForArch(
             .max_vgprs = if (is_rdna3) "80" else "64",
             .max_sgprs = "92",
             .require_insns = req_dot_extra,
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+    }
+    const bn128_base = extra_m4_base + 6;
+    const req_gemm_bn128: []const []const u8 = if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8};
+    inline for (fitq2_bn128_codecs, 0..) |fc, bi| {
+        const bb = bn128_base + bi * 2;
+        const bn128_vgprs = if (is_rdna3) "144" else "128";
+        fitq2_audit_specs[bb + 0] = .{
+            .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm64_bn128",
+            .max_vgprs = bn128_vgprs,
+            .max_sgprs = "92",
+            .require_insns = req_gemm_bn128,
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+        fitq2_audit_specs[bb + 1] = .{
+            .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm64_bn128_splitk",
+            .max_vgprs = bn128_vgprs,
+            .max_sgprs = "92",
+            .require_insns = req_gemm_bn128,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
     }

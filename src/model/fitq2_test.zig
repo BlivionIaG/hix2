@@ -923,6 +923,8 @@ const V2MatmulMode = enum {
     gemm_bm16_splitk,
     gemm_bm64,
     gemm_bm64_splitk,
+    gemm_bm64_bn128,
+    gemm_bm64_bn128_splitk,
 };
 
 fn v2CodeLabel(code_opt: ?fitq2.Code) []const u8 {
@@ -1045,11 +1047,12 @@ fn testFitq2CodePipelineCaseEx(
             const kern = if (mode == .gemv_m4) ck.gemv_a8_m4 else ck.gemv_a8_m8;
             try device.submitKernel(q, kern, .{ g_r, (m_tokens + m_grp - 1) / m_grp, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), null);
         },
-        .gemm, .gemm_bm16, .gemm_bm64 => {
+        .gemm, .gemm_bm16, .gemm_bm64, .gemm_bm64_bn128 => {
             const is_bm16 = (mode == .gemm_bm16);
-            const is_bm64 = (mode == .gemm_bm64);
+            const is_bn128 = (mode == .gemm_bm64_bn128);
+            const is_bm64 = (mode == .gemm_bm64 or is_bn128);
             const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else if (is_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
-            const gy: u32 = if (is_bm16) (n_rows + 127) / 128 else g_r;
+            const gy: u32 = if (is_bm16 or is_bn128) (n_rows + 127) / 128 else g_r;
             const mm_args = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = x_i8_dev.va,
                 .x_sc_va = x_sc_dev.va,
@@ -1066,16 +1069,17 @@ fn testFitq2CodePipelineCaseEx(
                 .out_f32 = @intFromBool(out_f32),
                 .split_k = 0,
             };
-            const kern = if (is_bm16) ck.gemm_a8_bm16 else if (is_bm64) ck.gemm_a8_bm64 else ck.gemm_a8;
+            const kern = if (is_bm16) ck.gemm_a8_bm16 else if (is_bn128) ck.gemm_a8_bm64_bn128 else if (is_bm64) ck.gemm_a8_bm64 else ck.gemm_a8;
             const nt: u32 = if (is_bm64) 256 else 128;
             try device.submitKernel(q, kern, .{ gx, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
         },
-        .gemm_splitk, .gemm_bm16_splitk, .gemm_bm64_splitk => {
+        .gemm_splitk, .gemm_bm16_splitk, .gemm_bm64_splitk, .gemm_bm64_bn128_splitk => {
             const is_bm16 = (mode == .gemm_bm16_splitk);
-            const is_bm64 = (mode == .gemm_bm64_splitk);
+            const is_bn128 = (mode == .gemm_bm64_bn128_splitk);
+            const is_bm64 = (mode == .gemm_bm64_splitk or is_bn128);
             const split_k: u32 = 2;
             const gx: u32 = if (is_bm16) (m_tokens + 15) / 16 else if (is_bm64) (m_tokens + 63) / 64 else (m_tokens + 31) / 32;
-            const gy: u32 = if (is_bm16) (n_rows + 127) / 128 else g_r;
+            const gy: u32 = if (is_bm16 or is_bn128) (n_rows + 127) / 128 else g_r;
             const part_dev = try arena.alloc(@as(usize, split_k) * m_tokens * n_rows * @sizeOf(f32), 256);
             const mm_args = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = x_i8_dev.va,
@@ -1093,7 +1097,7 @@ fn testFitq2CodePipelineCaseEx(
                 .out_f32 = 1,
                 .split_k = split_k,
             };
-            const kern = if (is_bm16) ck.gemm_a8_bm16_splitk else if (is_bm64) ck.gemm_a8_bm64_splitk else ck.gemm_a8_splitk;
+            const kern = if (is_bm16) ck.gemm_a8_bm16_splitk else if (is_bn128) ck.gemm_a8_bm64_bn128_splitk else if (is_bm64) ck.gemm_a8_bm64_splitk else ck.gemm_a8_splitk;
             const nt: u32 = if (is_bm64) 256 else 128;
             try device.submitKernel(q, kern, .{ gx, gy, split_k }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
             const r_args = abi.Hix2V5SplitKReduceArgs{
@@ -2253,6 +2257,14 @@ pub fn runTestFitq2(
         try testFitq2V4AnyMixedMoeSuite(allocator, device, q, sig, fk, &arena, out);
     }
 
+    // Exercise Commit 4 cooperative-LDS BM=64, BN=128 GEMM (+ split-K) across packed codes + v2_plain8.
+    const bn128_codes = [_]?fitq2.Code{ .fq2p5, .fq3p5, .fq4, .fq5p5, .fq6, null };
+    for (bn128_codes, 0..) |bc, bi| {
+        const sb: u32 = 0x9900 + @as(u32, @intCast(bi)) * 16;
+        try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, bc, 65, 256, 512, 128, 128, false, .gemm_bm64_bn128, sb + 1, out);
+        try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, bc, 67, 256, 512, 128, 1, true, .gemm_bm64_bn128_splitk, sb + 2, out);
+    }
+
     // Exercise blk128 SwiGLU + FWHT + EP expert resolution.
     try testFitq2SwigluQuantBlk128AndEpMoe(allocator, device, q, sig, fk, &arena, out);
 
@@ -2506,6 +2518,52 @@ fn testFitq2V4AnyMixedMoeSuite(
             if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) return error.VerificationFailed;
         }
         try out.print("[PASS] fitq2 v4_any grouped_m4 & cta_sk4_grouped_m4\n", .{});
+
+        // Exercise M=8 (2-pass MChunk=6 loop for counts > 6) on both grouped and cta_sk4_grouped.
+        var grp8: [2]abi.Hix2MoeUniqueGroup = undefined;
+        grp8[0] = .{ .eid = 0, .count = 8, .xrow = @splat(0), .out_pid = @splat(0) };
+        grp8[1] = .{ .eid = 8, .count = 8, .xrow = @splat(0), .out_pid = @splat(0) };
+        for (0..8) |mi| {
+            const x_idx: u8 = @intCast(mi % m_tokens);
+            grp8[0].xrow[mi] = x_idx;
+            grp8[0].out_pid[mi] = @intCast(mi);
+            grp8[1].xrow[mi] = x_idx;
+            grp8[1].out_pid[mi] = @intCast(8 + mi);
+        }
+        const grp8_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&grp8), 256);
+        const out8_rows: usize = 16;
+        const out8_dev = try arena.alloc(out8_rows * n_rows * @sizeOf(u16), 256);
+        var g8_args = g_args;
+        g8_args.groups_va = grp8_dev.va;
+        g8_args.out_va = out8_dev.va;
+        const ref8_0 = try refFitq2MatmulF64(allocator, x_f16, mats_all[0].w_unrot_f32, 5, n_rows, k_cols);
+        defer allocator.free(ref8_0);
+        const ref8_1 = try refFitq2MatmulF64(allocator, x_f16, mats_all[8].w_unrot_f32, 5, n_rows, k_cols);
+        defer allocator.free(ref8_1);
+        const ref8_all = try allocator.alloc(f64, out8_rows * n_rows);
+        defer allocator.free(ref8_all);
+        for (0..8) |mi| {
+            const src_i = mi % m_tokens;
+            @memcpy(ref8_all[mi * n_rows ..][0..n_rows], ref8_0[src_i * n_rows ..][0..n_rows]);
+            @memcpy(ref8_all[(8 + mi) * n_rows ..][0..n_rows], ref8_1[src_i * n_rows ..][0..n_rows]);
+        }
+        for ([_]struct { kern: hal.KernelDesc, kern_hi: hal.KernelDesc, nt: u32 }{
+            .{ .kern = fk.v4_lo.gemv_a8_grouped, .kern_hi = fk.v4_hi.gemv_a8_grouped, .nt = 64 },
+            .{ .kern = fk.v4_lo.gemv_a8_cta_sk4_grouped, .kern_hi = fk.v4_hi.gemv_a8_cta_sk4_grouped, .nt = 256 },
+        }) |gk| {
+            try device.submitKernel(q, gk.kern, .{ (n_rows + 63) / 64, 2, 1 }, .{ gk.nt, 1, 1 }, 0, std.mem.asBytes(&g8_args), null);
+            try device.submitKernel(q, gk.kern_hi, .{ (n_rows + 63) / 64, 2, 1 }, .{ gk.nt, 1, 1 }, 0, std.mem.asBytes(&g8_args), null);
+            try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+            try device.waitSignal(q, sig, 5_000_000_000);
+            const got16 = try allocator.alloc(u16, out8_rows * n_rows);
+            defer allocator.free(got16);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got16), out8_dev);
+            const got_f64 = try v2F16BitsToF64Slice(allocator, got16);
+            defer allocator.free(got_f64);
+            const st = v2ComputeCosF64(got_f64, ref8_all);
+            if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) return error.VerificationFailed;
+        }
+        try out.print("[PASS] fitq2 v4_lo/v4_hi grouped M=8 & cta_sk4_grouped M=8 (2-pass MChunk=6)\n", .{});
     }
 
     // 3) Sorted MoE bm16 & bm64 across ALL 10 mixed V=4 codes in ONE dispatch!
@@ -2569,10 +2627,12 @@ fn testFitq2V4AnyMixedMoeSuite(
             defer allocator.free(r2);
             @memcpy(ref_all[e * 2 * n_rows ..][0 .. 2 * n_rows], r2);
         }
-        for ([_]bool{ true, false }) |is_bm16| {
-            const kern_lo = if (is_bm16) fk.v4_lo.gemm_a8_bm16 else fk.v4_lo.gemm_a8_bm64;
-            const kern_hi = if (is_bm16) fk.v4_hi.gemm_a8_bm16 else fk.v4_hi.gemm_a8_bm64;
-            const gy: u32 = if (is_bm16) (n_rows + 127) / 128 else (n_rows + 63) / 64;
+        for ([_]u8{ 0, 1, 2 }) |kind_id| {
+            const is_bm16 = (kind_id == 0);
+            const is_bn128 = (kind_id == 2);
+            const kern_lo = if (is_bm16) fk.v4_lo.gemm_a8_bm16 else if (is_bn128) fk.v4_lo.gemm_a8_bm64_bn128 else fk.v4_lo.gemm_a8_bm64;
+            const kern_hi = if (is_bm16) fk.v4_hi.gemm_a8_bm16 else if (is_bn128) fk.v4_hi.gemm_a8_bm64_bn128 else fk.v4_hi.gemm_a8_bm64;
+            const gy: u32 = if (is_bm16 or is_bn128) (n_rows + 127) / 128 else (n_rows + 63) / 64;
             const nt: u32 = if (is_bm16) 128 else 256;
             try device.submitKernel(q, kern_lo, .{ n_exp_global, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&ma), null);
             try device.submitKernel(q, kern_hi, .{ n_exp_global, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&ma), null);
@@ -2586,6 +2646,6 @@ fn testFitq2V4AnyMixedMoeSuite(
             const st = v2ComputeCosF64(got_f64, ref_all);
             if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) return error.VerificationFailed;
         }
-        try out.print("[PASS] fitq2 v4_any sorted MoE bm16 & bm64 across all 10 V4 codes\n", .{});
+        try out.print("[PASS] fitq2 v4_lo/v4_hi sorted MoE bm16, bm64 & bm64_bn128 across all 10 V4 codes\n", .{});
     }
 }

@@ -847,6 +847,7 @@ fn submitFitqMoeMatmul(
             .sorted_gemm, .sorted_gemm_bm16, .sorted_gemm_bm64 => {
                 const is_bm16 = (mode == .sorted_gemm_bm16);
                 const is_bm64 = (mode == .sorted_gemm_bm64);
+                const use_bn128 = is_v2 and is_bm64 and fk.has_bm64_bn128;
                 const args = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = x_i8_va,
                     .x_sc_va = x_sc_va,
@@ -863,10 +864,18 @@ fn submitFitqMoeMatmul(
                     .out_f32 = 0,
                     .split_k = 0,
                 };
+                const kern = if (is_bm16)
+                    fk.gemm_a8_bm16
+                else if (use_bn128)
+                    fk.gemm_a8_bm64_bn128
+                else if (is_bm64)
+                    fk.gemm_a8_bm64
+                else
+                    fk.gemm_a8;
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (is_bm16) fk.gemm_a8_bm16 else if (is_bm64) fk.gemm_a8_bm64 else fk.gemm_a8,
-                    .{ moe_grid_x, if (is_bm16) (fd0.r_total + 127) / 128 else g_r, 1 },
+                    kern,
+                    .{ moe_grid_x, if (is_bm16 or use_bn128) (fd0.r_total + 127) / 128 else g_r, 1 },
                     .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
@@ -1207,7 +1216,17 @@ pub fn submitV5DenseMatmulGroup(
                 const is_bm16 = (m_tokens <= 16);
                 const is_bm64 = (m_tokens > 32);
                 const bm: u32 = if (is_bm16) 16 else if (is_bm64) 64 else 32;
-                const bn: u32 = if (is_bm16) 128 else 64;
+                const cbit: u32 = if (fd0.code < 32) (@as(u32, 1) << @intCast(fd0.code)) else 0;
+                const bn_fk = if (is_v2 and is_bm64) blk_bn: {
+                    if (fk.has_bm64_bn128) break :blk_bn fk;
+                    if (rk.k.fitq2.has_v4_split) {
+                        if ((FITQ2_V4_LO_CODE_MASK & cbit) != 0 and rk.k.fitq2.v4_lo.has_bm64_bn128) break :blk_bn rk.k.fitq2.v4_lo;
+                        if ((FITQ2_V4_HI_CODE_MASK & cbit) != 0 and rk.k.fitq2.v4_hi.has_bm64_bn128) break :blk_bn rk.k.fitq2.v4_hi;
+                    }
+                    break :blk_bn fk;
+                } else fk;
+                const use_bn128 = is_v2 and is_bm64 and bn_fk.has_bm64_bn128;
+                const bn: u32 = if (is_bm16 or use_bn128) 128 else 64;
                 const sk = if (is_v2)
                     chooseBlockedGemmSplitK(128, bm, bn, m_tokens, fd0.r_total, fd0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS)
                 else
@@ -1217,10 +1236,12 @@ pub fn submitV5DenseMatmulGroup(
                 sk_is_fitq2[i] = is_v2;
                 if (sk > 1) any_splitk = true;
                 const gx: u32 = (m_tokens + bm - 1) / bm;
-                const gy: u32 = if (is_bm16) (fd0.r_total + 127) / 128 else g_r;
+                const gy: u32 = if (is_bm16 or use_bn128) (fd0.r_total + 127) / 128 else g_r;
                 const nt: u32 = if (is_bm64) 256 else 128;
                 const kern = if (is_bm16)
                     (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
+                else if (use_bn128)
+                    (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else bn_fk.gemm_a8_bm64_bn128)
                 else if (is_bm64)
                     (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
                 else
