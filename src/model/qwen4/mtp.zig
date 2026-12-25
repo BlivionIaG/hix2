@@ -1758,19 +1758,48 @@ pub const MtpRuntime = struct {
             try engine.device.submitKernelEx(rk.q, rk.k.hc_combine, .{ m_eff, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_ca), null, q_pipe);
             try forward.submitHcSublayerIn(engine, rk, mw.mlp_hc, m_eff, false);
             if (m_eff <= 8) {
-                const ra = abi.Hix2Qwen4RouterTopk8Args{
-                    .x_va = rk.scratch.blk_in.va,
-                    .gate_w_va = mw.moe_gate.va,
-                    .out_ids_va = rk.scratch.rids.va,
-                    .out_weights_va = rk.scratch.rwts.va,
-                    .m_tokens = m_eff,
-                    .hidden_size = H,
-                    .num_experts = n_exp,
-                    .top_k = top_k,
-                    .norm_topk_prob = router_norm_flags,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_eff, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
+                if (n_exp <= 512 and @as(u64, m_eff) * n_exp * 4 <= rk.scratch.r_out.size) {
+                    const rl = abi.Hix2Qwen4RouterLogitsArgs{
+                        .x_va = rk.scratch.blk_in.va,
+                        .gate_w_va = mw.moe_gate.va,
+                        .out_logits_va = rk.scratch.r_out.va,
+                        .m_tokens = m_eff,
+                        .hidden_size = H,
+                        .num_experts = n_exp,
+                        .pad = 0,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_eff + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                    const rs = abi.Hix2Qwen4RouterSelectArgs{
+                        .logits_va = rk.scratch.r_out.va,
+                        .out_ids_va = rk.scratch.rids.va,
+                        .out_weights_va = rk.scratch.rwts.va,
+                        .m_tokens = m_eff,
+                        .num_experts = n_exp,
+                        .top_k = top_k,
+                        .norm_topk_prob = router_norm_flags,
+                        .pad = 0,
+                        .pad2 = 0,
+                    };
+                    if (m_eff > 4) {
+                        try engine.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_eff + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                    } else {
+                        try engine.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_eff, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                    }
+                } else {
+                    const ra = abi.Hix2Qwen4RouterTopk8Args{
+                        .x_va = rk.scratch.blk_in.va,
+                        .gate_w_va = mw.moe_gate.va,
+                        .out_ids_va = rk.scratch.rids.va,
+                        .out_weights_va = rk.scratch.rwts.va,
+                        .m_tokens = m_eff,
+                        .hidden_size = H,
+                        .num_experts = n_exp,
+                        .top_k = top_k,
+                        .norm_topk_prob = router_norm_flags,
+                        .pad = 0,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_eff, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
+                }
             } else {
                 const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
                     .x_va = rk.scratch.blk_in.va,
