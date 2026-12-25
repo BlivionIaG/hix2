@@ -1259,6 +1259,43 @@ pub fn quantizeRowsSymI8(
     return .{ .q = q, .sc = sc };
 }
 
+fn permuteRowsBytes(
+    allocator: std.mem.Allocator,
+    src_bytes: []const u8,
+    n_rows: usize,
+    row_bytes: usize,
+    perm: []const u32,
+) ![]u8 {
+    if (perm.len != n_rows or src_bytes.len < n_rows * row_bytes) return error.InvalidShape;
+    const out = try allocator.alloc(u8, n_rows * row_bytes);
+    for (perm, 0..) |old_r, new_r| {
+        @memcpy(out[new_r * row_bytes ..][0..row_bytes], src_bytes[@as(usize, old_r) * row_bytes ..][0..row_bytes]);
+    }
+    return out;
+}
+
+fn permuteDenseConvertedF32(
+    allocator: std.mem.Allocator,
+    src_bytes: []const u8,
+    dtype: st.DType,
+    perm: []const u32,
+) ![]f32 {
+    const out = try allocator.alloc(f32, perm.len);
+    for (perm, 0..) |old_i, new_i| {
+        const i: usize = old_i;
+        out[new_i] = switch (dtype) {
+            .f32 => @bitCast(std.mem.readInt(u32, src_bytes[i * 4 ..][0..4], .little)),
+            .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little)))),
+            .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little)) << 16),
+            else => {
+                allocator.free(out);
+                return error.UnsupportedDType;
+            },
+        };
+    }
+    return out;
+}
+
 fn uploadRawF16OrBf16(
     device: hal.DeviceHAL,
     arena: *VramArena,
@@ -2760,16 +2797,37 @@ pub fn loadFromPathEx(
             defer tv.deinit();
             break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
         };
+        var expert_perm: ?[]u32 = null;
+        defer if (expert_perm) |p| allocator.free(p);
+        if (qmode == .trellismx and plan.moe_is_ep and tp_world > 1 and src == .dir) {
+            const rates = try trellismx_mod.readLayerExpertRates(allocator, model_path, l, mc.n_routed_experts);
+            defer allocator.free(rates);
+            expert_perm = try trellismx_mod.buildBalancedExpertPerm(allocator, rates, tp_world, l);
+        }
+
         var gate_i8_va: u64 = 0;
         var gate_sc_va: u64 = 0;
         const gate_w = blk: {
             var tv = try reqTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.weight", .{l}));
             defer tv.deinit();
-            const uploaded = try uploadRawF16OrBf16(device, &l_arena, tv);
+            var perm_gate_buf: ?[]u8 = null;
+            defer if (perm_gate_buf) |b| allocator.free(b);
+            const gate_bytes: []const u8 = if (expert_perm) |p| pblk: {
+                if (tv.meta.ndim != 2 or tv.meta.shape[0] != mc.n_routed_experts) break :pblk tv.bytes;
+                if (tv.meta.dtype != .bf16 and tv.meta.dtype != .f16) return error.UnsupportedDType;
+                const row_b: usize = @as(usize, @intCast(tv.meta.shape[1])) * 2;
+                const pb = try permuteRowsBytes(allocator, tv.bytes, p.len, row_b, p);
+                perm_gate_buf = pb;
+                break :pblk pb;
+            } else tv.bytes;
+            const uploaded: UploadedTensor = if (perm_gate_buf != null)
+                .{ .va = (try l_arena.allocUpload(device, gate_bytes, 256)).va, .is_bf16 = (tv.meta.dtype == .bf16) }
+            else
+                try uploadRawF16OrBf16(device, &l_arena, tv);
             if (!is_metal and util.env.getDsv41RouterI8Mode() != .off and tv.meta.ndim == 2) {
                 const n_rows: usize = @intCast(tv.meta.shape[0]);
                 const k_cols: usize = @intCast(tv.meta.shape[1]);
-                const qr = try quantizeRowsSymI8(allocator, tv.bytes, tv.meta.dtype, n_rows, k_cols);
+                const qr = try quantizeRowsSymI8(allocator, gate_bytes, tv.meta.dtype, n_rows, k_cols);
                 defer qr.deinit(allocator);
                 gate_i8_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(qr.q), 256)).va;
                 gate_sc_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(qr.sc), 256)).va;
@@ -2779,6 +2837,13 @@ pub fn loadFromPathEx(
         const gate_bias_va: u64 = if (try getTensorView(allocator, src, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias", .{l}))) |br| blk: {
             var tv = br;
             defer tv.deinit();
+            if (expert_perm) |p| {
+                if (tv.meta.numel() == mc.n_routed_experts) {
+                    const pf = try permuteDenseConvertedF32(allocator, tv.bytes, tv.meta.dtype, p);
+                    defer allocator.free(pf);
+                    break :blk (try l_arena.allocUpload(device, std.mem.sliceAsBytes(pf), 256)).va;
+                }
+            }
             break :blk try uploadDenseConvertedF32(allocator, device, &l_arena, tv);
         } else 0;
         var sh_w1: ?Ds41Mat = null;
@@ -2844,6 +2909,7 @@ pub fn loadFromPathEx(
                 tp_world,
                 tp_rank,
                 plan.moe_is_ep,
+                expert_perm,
             );
             break :blk_trellis .{ .trellismx = tb };
         } else if (qmode == .hi2_v6) blk_hi2: {
