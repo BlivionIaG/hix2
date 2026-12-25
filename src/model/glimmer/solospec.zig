@@ -162,6 +162,7 @@ pub const GlimmerSoloSpecRuntime = struct {
 
         var bundle = try adapter_mod.loadAdapterDir(allocator, io, adapter_dir);
         defer bundle.deinit();
+        try validateOnePassAdapterConfig(&bundle.cfg);
 
         const trained_width: u32 = bundle.cfg.trained_width orelse bundle.cfg.block_size;
         const max_packed: u32 = @intCast(@min(core.MAX_ONEPASS_BATCH, @max(@as(usize, 16), rn.max_chunk)));
@@ -712,6 +713,12 @@ pub const GlimmerSoloSpecRuntime = struct {
         return kept;
     }
 };
+
+/// Rejects adapter configs incompatible with the packed `[V verify | D draft]` kernel layout.
+/// When `drop_p_prime == false`, the adapter expects an extra `P'` row between verify and draft.
+pub fn validateOnePassAdapterConfig(cfg: *const adapter_mod.AdapterConfig) !void {
+    if (!cfg.drop_p_prime) return error.UnsupportedDropPPrimeFalse;
+}
 
 fn validatePairShape(p: adapter_mod.LoraMatrixPairHost, H: u32, Q_dim: u32, KV_dim: u32) !void {
     switch (p.proj) {

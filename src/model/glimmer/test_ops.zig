@@ -1618,4 +1618,17 @@ test "Muse-Glimmer-1.5 One-Pass SoloSpec VRAM budget and masked attention parity
     try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 3, 2, 2048));
     try std.testing.expect(!layout.allowsAttention(&masks, &swa_pos, 2048, 7, 5, 2048));
     try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 7, 6, 2048));
+
+    // Adapters with drop_p_prime=false require an extra P' row and must be rejected explicitly.
+    const cfg_ok = @import("../../loader/solospec_adapter.zig").AdapterConfig{
+        .r = 64,
+        .lora_alpha = 128.0,
+        .scaling = 2.0,
+        .mode = .onepass,
+        .drop_p_prime = true,
+    };
+    try solospec_mod.validateOnePassAdapterConfig(&cfg_ok);
+    var cfg_bad = cfg_ok;
+    cfg_bad.drop_p_prime = false;
+    try std.testing.expectError(error.UnsupportedDropPPrimeFalse, solospec_mod.validateOnePassAdapterConfig(&cfg_bad));
 }

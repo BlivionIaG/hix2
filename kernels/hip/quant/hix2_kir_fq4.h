@@ -326,14 +326,21 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core_m(
         const uint64_t g_pk_off = static_cast<uint64_t>(g_u) * 256u + lane;
         const uint32_t g_x_off = g_u * 16u;
 
-        // 1-ahead uint4 weight prefetch overlaps HBM latency with uniform SMEM x loads & sdot4.
-        uint4 cur_pk4 = fq4_read_u128<UseSlc>(pk_u4 + g_pk_off);
+        constexpr bool kPrefetch = (!UseSlc || MaxM < 8u);
+        uint4 cur_pk4 = kPrefetch
+            ? fq4_read_u128<UseSlc>(pk_u4 + g_pk_off)
+            : make_uint4(0u, 0u, 0u, 0u);
         #pragma unroll 1
         for (uint32_t kt2 = 0u; kt2 < 8u; ++kt2) {
             const uint32_t kt2_u = hix2_readfirst_u32(kt2);
-            uint4 nxt_pk4 = make_uint4(0u, 0u, 0u, 0u);
-            if (kt2_u + 1u < 8u) {
-                nxt_pk4 = fq4_read_u128<UseSlc>(pk_u4 + g_pk_off + (kt2_u + 1u) * 32u);
+            uint4 nxt_pk4;
+            if constexpr (kPrefetch) {
+                nxt_pk4 = (kt2_u + 1u < 8u)
+                    ? fq4_read_u128<UseSlc>(pk_u4 + g_pk_off + (kt2_u + 1u) * 32u)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                nxt_pk4 = make_uint4(0u, 0u, 0u, 0u);
+                cur_pk4 = fq4_read_u128<UseSlc>(pk_u4 + g_pk_off + kt2_u * 32u);
             }
             const uint32_t pkw[4] = {cur_pk4.x, cur_pk4.y, cur_pk4.z, cur_pk4.w};
             #pragma unroll
@@ -342,19 +349,51 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core_m(
                 fq4_unpack8_s8(pkw[s * 2u + 0u], q0, q1);
                 fq4_unpack8_s8(pkw[s * 2u + 1u], q2, q3);
                 const uint32_t x_k_off = g_x_off + kt2_u * 2u + s;
+                // Batch up to 4 uniform SMEM x_u4 loads back-to-back, then interleave sdot4 across m
+                // to hide K$/L1 latency and break the 4-deep RAW dependency chain on acc[m].
+                constexpr uint32_t kBatch = (MaxM < 4u) ? MaxM : 4u;
                 #pragma unroll
-                for (uint32_t m = 0u; m < MaxM; ++m) {
-                    if (MaxM == 1u || m < m_lim) {
-                        const uint32_t xm_off = m * k_u4_u + x_k_off;
-                        const uint4 xv = x_u4[xm_off];
-                        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), acc[m]);
-                        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-                        d = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv.z), d);
-                        acc[m] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv.w), d);
+                for (uint32_t m_base = 0u; m_base < MaxM; m_base += kBatch) {
+                    const bool full_batch = (MaxM == 1u) || (MaxM == 8u && m_base == 0u) || (m_base + kBatch <= m_lim);
+                    uint4 xv[kBatch];
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
+                        const uint32_t m = m_base + mi;
+                        if (full_batch || m < m_lim) {
+                            xv[mi] = x_u4[m * k_u4_u + x_k_off];
+                        } else {
+                            xv[mi] = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
+                        if (full_batch || (m_base + mi) < m_lim) {
+                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv[mi].x), acc[m_base + mi]);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
+                        if (full_batch || (m_base + mi) < m_lim) {
+                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv[mi].y), acc[m_base + mi]);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
+                        if (full_batch || (m_base + mi) < m_lim) {
+                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(xv[mi].z), acc[m_base + mi]);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < kBatch; ++mi) {
+                        if (full_batch || (m_base + mi) < m_lim) {
+                            acc[m_base + mi] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(xv[mi].w), acc[m_base + mi]);
+                        }
                     }
                 }
             }
-            cur_pk4 = nxt_pk4;
+            if constexpr (kPrefetch) {
+                cur_pk4 = nxt_pk4;
+            }
         }
 
         const uint64_t m_off = static_cast<uint64_t>(g_u) * 32u + lane;
@@ -404,8 +443,8 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core(
     uint32_t m_cnt,
     uint32_t k_cols,
     uint32_t out_f32,
-    float out_mult) {
-    __shared__ float s_red[8][8][32];
+    float out_mult,
+    float (&s_red)[8][8][32]) {
     const uint32_t m_lim = hix2_readfirst_u32(m_cnt);
     const uint32_t local_t32_u = hix2_readfirst_u32(local_t32);
     const uint32_t row_stride_u = hix2_readfirst_u32(row_stride);
@@ -428,7 +467,7 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core(
 }
 
 template <bool UseSlc>
-__device__ __forceinline__ void fq4_gemv_a8_k32_run(const Hix2Fq4GemvA8Args& args) {
+__device__ __forceinline__ void fq4_gemv_a8_k32_run(const Hix2Fq4GemvA8Args& args, float (&s_red)[8][8][32]) {
     const uint32_t m_cnt = args.m_tokens;
     if (m_cnt == 0u || m_cnt > 8u || args.k_cols == 0u || (args.k_cols & 255u) != 0u || (args.n_rows & 31u) != 0u) return;
     const uint32_t t32 = static_cast<uint32_t>(blockIdx.x);
@@ -437,7 +476,7 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_run(const Hix2Fq4GemvA8Args& arg
     fq4_gemv_a8_k32_core<UseSlc>(
         args.packed_va, args.scale_va, args.offset_va, args.out_va,
         t32, row_stride, args.x_i8_va, args.x_sc_va, args.x_gsum_va,
-        m_cnt, args.k_cols, args.out_f32, args.out_mult);
+        m_cnt, args.k_cols, args.out_f32, args.out_mult, s_red);
 }
 
 __device__ __forceinline__ void fq4_resolve_multi4_t32(
@@ -466,6 +505,7 @@ __device__ __forceinline__ void fq4_resolve_multi4_t32(
 }
 
 __device__ __forceinline__ void fq4_gemv_a8_multi4_k32_impl(const Hix2Fq4Multi4Args& args) {
+    __shared__ float s_red[8][8][32];
     const uint32_t m_cnt = args.m_tokens;
     const uint32_t t32_g = static_cast<uint32_t>(blockIdx.x);
     if (m_cnt == 0u || m_cnt > 8u || args.k_cols == 0u || (args.k_cols & 255u) != 0u || t32_g >= args.t32_end[3]) return;
@@ -476,25 +516,26 @@ __device__ __forceinline__ void fq4_gemv_a8_multi4_k32_impl(const Hix2Fq4Multi4A
         fq4_gemv_a8_k32_core<true>(
             args.packed_va[mi], args.scale_va[mi], args.offset_va[mi], args.out_va[mi],
             local_t32, row_stride, args.x_i8_va, args.x_sc_va, args.x_gsum_va,
-            m_cnt, args.k_cols, args.out_f32, args.out_mult);
+            m_cnt, args.k_cols, args.out_f32, args.out_mult, s_red);
         return;
     }
 #endif
     fq4_gemv_a8_k32_core<false>(
         args.packed_va[mi], args.scale_va[mi], args.offset_va[mi], args.out_va[mi],
         local_t32, row_stride, args.x_i8_va, args.x_sc_va, args.x_gsum_va,
-        m_cnt, args.k_cols, args.out_f32, args.out_mult);
+        m_cnt, args.k_cols, args.out_f32, args.out_mult, s_red);
 }
 
 __device__ __forceinline__ void fq4_gemv_a8_k32_impl(const Hix2Fq4GemvA8Args& args) {
+    __shared__ float s_red[8][8][32];
 #if defined(HIX2_RDNA3) || defined(HIX2_RDNA2)
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
-        fq4_gemv_a8_k32_run<true>(args);
+        fq4_gemv_a8_k32_run<true>(args, s_red);
     } else {
-        fq4_gemv_a8_k32_run<false>(args);
+        fq4_gemv_a8_k32_run<false>(args, s_red);
     }
 #else
-    fq4_gemv_a8_k32_run<false>(args);
+    fq4_gemv_a8_k32_run<false>(args, s_red);
 #endif
 }
 
