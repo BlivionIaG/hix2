@@ -1241,7 +1241,7 @@ pub const Qwen4Engine = struct {
         eng.setEosTokens(mc.eosTokenSlice());
         if (load_solospec) {
             const ss_path = eff_cfg.solospec_adapter_path orelse return error.MissingSoloSpecAdapter;
-            eng.solospec = try solospec_mod.SoloSpecRuntime.init(allocator, io, eng, ss_path, eff_cfg.solospec_mask_token_id);
+            eng.solospec = try solospec_mod.SoloSpecRuntime.init(allocator, io, eng, ss_path, eff_cfg.solospec_mask_token_id, eff_cfg.solospec_litetree, eff_cfg.solospec_block_mode);
         } else if (eff_cfg.speculator_mode == .dflash2) {
             const df_path = eff_cfg.dflash2_model_path orelse eff_cfg.mtp_model_path orelse return error.MissingDFlash2Weights;
             eng.dflash2 = try dflash2_mod.DFlash2Runtime.init(allocator, eng, df_path);

@@ -541,6 +541,7 @@ pub fn addSoloSpecVramEstimate(
     var r_est: u32 = 16;
     var block_cap_est: usize = solospec_adapter.MAX_SOLOSPEC_BLOCK;
     var lora_vram: usize = 4096;
+    var litetree_vram: usize = 0;
     var used_meta = false;
     if (adapter_spec) |dir| {
         if (solospec_adapter.loadAdapterMetaSummary(allocator, io, dir)) |meta_val| {
@@ -548,6 +549,9 @@ pub fn addSoloSpecVramEstimate(
             defer meta.deinit();
             r_est = meta.cfg.r;
             block_cap_est = @max(@as(usize, 2), @min(@as(usize, meta.cfg.block_size), solospec_adapter.MAX_SOLOSPEC_BLOCK));
+            if (meta.cfg.has_litetree) {
+                litetree_vram = solospec_adapter.computeSoloSpecLiteTreeVramBytes(meta.cfg.litetree, block_cap_est);
+            }
             const num_layers: u32 = mc.num_hidden_layers;
             for (meta.pairs) |p| {
                 if (p.layer_idx >= num_layers) continue;
@@ -587,7 +591,7 @@ pub fn addSoloSpecVramEstimate(
         abi.HIX2_QWEN4_VERIFY_BANKS,
     );
     est.weights_bytes += @intCast(lora_vram);
-    est.scratch_bytes += @intCast(runtime_scratch + desc_alloc_bytes);
+    est.scratch_bytes += @intCast(runtime_scratch + desc_alloc_bytes + litetree_vram);
 }
 
 pub fn resolveSoloSpecMaskTokenId(

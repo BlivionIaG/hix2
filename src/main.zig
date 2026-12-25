@@ -216,6 +216,8 @@ fn makeCommonServeOpts(
         .dflash2_model_spec = cli.dflash2_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
         .solospec_lossy_topk = cli.solospec_lossy_topk,
+        .solospec_litetree = cli.solospec_litetree,
+        .solospec_block = cli.solospec_block,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
         .run_test_server = cli.run_test_server,
