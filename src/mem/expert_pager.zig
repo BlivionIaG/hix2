@@ -568,18 +568,25 @@ pub fn ExpertPager(comptime Format: type) type {
             var dual_stage_cap: usize = 0;
             var perm_total_slots: usize = total_vram_slots;
             const can_dual_stage = (@hasDecl(Format, "supports_prefill_dual_stage") and Format.supports_prefill_dual_stage) and
-                use_shared and !non_inclusive and device != null and
+                use_shared and device != null and
                 cfg.layer_weights == null and cfg.vram_slots_per_layer == 0 and
                 !need_disk and disk_fd_opt == null and n_layers >= 4 and
                 total_vram_slots < n_layers * n_exp and total_vram_slots > 2 * n_exp;
             if (can_dual_stage) {
                 const perm_s = (total_vram_slots - 2 * n_exp) / (n_layers - 2);
                 const rem_s = (total_vram_slots - 2 * n_exp) % (n_layers - 2);
-                if (perm_s >= min_floor + 4 and perm_s < n_exp) {
+                const cand_perm_total = n_layers * perm_s + rem_s;
+                const cold_total = n_layers * n_exp - cand_perm_total;
+                const ram_ok = !non_inclusive or cfg.ram_budget_mb == 0 or
+                    (@as(u64, cfg.ram_budget_mb) * 1024 * 1024 >= @as(u64, cold_total) * max_pb);
+                if (perm_s >= min_floor + 4 and perm_s < n_exp and ram_ok) {
                     dual_stage_cap = n_exp - perm_s;
-                    perm_total_slots = n_layers * perm_s + rem_s;
+                    perm_total_slots = cand_perm_total;
                     for (0..n_layers) |l| {
                         vram_slots_per_layer[l] = perm_s + (if (l < rem_s) @as(usize, 1) else 0);
+                        if (non_inclusive) {
+                            ram_slots_per_layer[l] = n_exp - vram_slots_per_layer[l];
+                        }
                     }
                 }
             }
@@ -1171,7 +1178,7 @@ pub fn ExpertPager(comptime Format: type) type {
         }
 
         pub fn canUsePrefillDualStage(self: *const Self) bool {
-            return self.dual_stage_cap > 0 and self.device != null and self.disk_fd == null and !self.non_inclusive;
+            return self.dual_stage_cap > 0 and self.device != null and self.disk_fd == null;
         }
 
         pub fn drainAllPoolsAndUnpin(self: *Self) !void {
@@ -5425,4 +5432,61 @@ test "MoeExpertPager dual-bank prefill cold stage reuses VRAM with zero extra by
     }
     try std.testing.expect(cold_cnt > 0);
     try std.testing.expect(pager.snapshotStats().misses_h2d >= n_layers * cold_cnt);
+}
+
+test "MoeExpertPager dual-bank prefill cold stage works in non_inclusive mode with exact RAM split" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 4;
+    const n_exp: usize = 16;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x611);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x622);
+    defer allocator.free(w2);
+    const w13s = [_][]const u8{ w13, w13, w13, w13 };
+    const w2s = [_][]const u8{ w2, w2, w2, w2 };
+
+    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .pack = .{ .w13_blobs = &.{w13}, .w2_blobs = &.{w2} } }, 0, n_exp);
+    defer allocator.free(parsed.metas);
+
+    const total_slots_target: usize = 56;
+    const vram_mb = (total_slots_target * parsed.page_bytes + 1024 * 1024 - 1) / (1024 * 1024);
+
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = true };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const qc = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, dev, null, &w13s, &w2s, .{
+        .vram_budget_mb = vram_mb,
+        .min_slots_per_layer = 4,
+        .non_inclusive = true,
+        .shared_vram_slab = true,
+    });
+    defer pager.deinit();
+
+    try std.testing.expect(pager.canUsePrefillDualStage());
+    for (0..n_layers) |l| {
+        try std.testing.expectEqual(n_exp, pager.layerVramSlots(l) + pager.core.layers[l].pool.cfg.num_ram_slots);
+        try std.testing.expectEqual(@as(usize, 0), pager.core.layers[l].pool.vram_free_len);
+    }
+
+    var emu_w13: [n_layers][n_exp]abi.Hix2Hi2V5Desc = undefined;
+    var emu_w2: [n_layers][n_exp]abi.Hix2Hi2V5Desc = undefined;
+    const d13_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V5Desc), .host_pinned);
+    const d2_buf = try dev.allocMem(0, n_exp * @sizeOf(abi.Hix2Hi2V5Desc), .host_pinned);
+    for (0..n_layers) |l| {
+        pager.attachLayerDescTables(l, d13_buf, 0, d2_buf, 0);
+        pager.attachHostEmuDescs(l, &emu_w13[l], &emu_w2[l]);
+    }
+
+    try pager.drainAllPoolsAndUnpin();
+    try pager.beginPrefillColdStage(0);
+    for (0..n_layers) |l| {
+        if (l + 1 < n_layers) try pager.beginPrefillColdStage(l + 1);
+        try pager.waitPrefillColdStage(l, qc);
+        try pager.releasePrefillColdStage(l, qc);
+    }
+    try pager.drainPrefillColdStage(qc);
+    try std.testing.expectEqual(@as(usize, 0), pager.core.dual_stage_sigs_to_free.items.len);
+    try std.testing.expectEqual(@as(usize, 4), mock.sdma_calls);
 }
