@@ -1008,15 +1008,18 @@ void hix2_ds41_quant_i8_row(Hix2Ds41QuantI8RowArgs args) {
     const uint32_t lane = tid & 31u;
     const uint32_t K = args.k_cols;
     const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : K;
+    const uint32_t out_stride = (args.pad0 != 0u) ? args.pad0 : K;
+    if (out_stride < K) return;
 
     G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(row) * x_stride;
-    G_PTR(int8_t) out_q = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(row) * K;
+    G_PTR(int8_t) out_q = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(row) * out_stride;
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
 
     __shared__ float sMax[8];
     alignas(16) __shared__ uint32_t sRowH2[3072];
 
     const bool single_pass = (K <= 6144u) && ((K & 7u) == 0u) && ((x_stride & 7u) == 0u) &&
+                             ((out_stride & 7u) == 0u) &&
                              ((args.x_va & 15ull) == 0ull) && ((args.out_i8_va & 7ull) == 0ull);
     float lmax = 0.0f;
     if (single_pass) {
@@ -1074,6 +1077,9 @@ void hix2_ds41_quant_i8_row(Hix2Ds41QuantI8RowArgs args) {
                                 (static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f7 * inv_sc))) << 24);
             *reinterpret_cast<G_PTR(uint2)>(out_q + c) = uint2{lo, hi};
         }
+        for (uint32_t c = K + tid * 8u; c < out_stride; c += 256u * 8u) {
+            *reinterpret_cast<G_PTR(uint2)>(out_q + c) = uint2{0u, 0u};
+        }
     } else {
         for (uint32_t c = tid * 4u; c < K; c += 256u * 4u) {
             const uint2 p = *reinterpret_cast<G_CPTR(uint2)>(xp + c);
@@ -1085,6 +1091,9 @@ void hix2_ds41_quant_i8_row(Hix2Ds41QuantI8RowArgs args) {
             const uint32_t q2 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f2 * inv_sc)));
             const uint32_t q3 = static_cast<uint32_t>(static_cast<uint8_t>(f32_to_i8_rne(f3 * inv_sc)));
             *reinterpret_cast<G_PTR(uint32_t)>(out_q + c) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        for (uint32_t c = K + tid; c < out_stride; c += 256u) {
+            out_q[c] = 0;
         }
     }
 }

@@ -141,6 +141,7 @@ pub const I8BlkMatrixGpu = struct {
     rows: u32,
     cols: u32,
     blk_k: u32 = 64,
+    orig_cols: u32 = 0,
 };
 
 pub const Ds41Mat = union(enum) {
@@ -1530,7 +1531,7 @@ fn finalizeSlicedMxfpMat(
             .fp16_range_safe = if (sl.is_bf16) bf16BytesFitFp16(sl.q_bytes) else true,
         } };
     }
-    if (convert_i8_blk64 and !sl.is_fp4 and (sl.cols % 64) == 0 and sl.group_size > 0 and (64 % sl.group_size) == 0) {
+    if (convert_i8_blk64 and !sl.is_fp4 and (sl.cols % 32) == 0 and sl.group_size > 0 and (64 % sl.group_size) == 0 and (sl.cols % sl.group_size) == 0) {
         var conv = try trellismx_mod.convertMxfp8ToInt8Blk64(
             allocator,
             sl.q_bytes,
@@ -1549,6 +1550,7 @@ fn finalizeSlicedMxfpMat(
             .rows = conv.rows,
             .cols = conv.cols,
             .blk_k = 64,
+            .orig_cols = if (conv.cols != sl.cols) sl.cols else 0,
         } };
     }
     const q_slice = try arena.allocUpload(device, sl.q_bytes, 256);

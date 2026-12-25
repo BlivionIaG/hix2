@@ -91,8 +91,8 @@ pub const DenseInt8Blk64 = struct {
     }
 };
 
-/// Converts row-major MXFP8 (`rows x cols` E4M3 + UE8M0/K32 scales, `cols % 64 == 0`) to
-/// `w_i8[rows, cols]` + `blk_sc_f16[rows, cols / 64]` at load time for RDNA2 `sdot4` / RDNA3 `WMMA_IU8`.
+/// Converts row-major MXFP8 (`rows x cols` E4M3 + UE8M0/K32 scales, `cols % 32 == 0`, zero-padded to 64) to
+/// `w_i8[rows, cols_pad]` + `blk_sc_f16[rows, cols_pad / 64]` at load time for RDNA2 `sdot4` / RDNA3 `WMMA_IU8`.
 pub fn convertMxfp8ToInt8Blk64(
     allocator: std.mem.Allocator,
     q_bytes: []const u8,
@@ -102,20 +102,22 @@ pub fn convertMxfp8ToInt8Blk64(
     group_size: u32,
     scale_mode: u32,
 ) !DenseInt8Blk64 {
-    if ((cols % 64) != 0 or group_size == 0 or (64 % group_size) != 0) {
+    if ((cols % 32) != 0 or group_size == 0 or (64 % group_size) != 0 or (cols % group_size) != 0) {
         return error.UnsupportedQuantGroupSize;
     }
     const r_usize: usize = rows;
     const c_usize: usize = cols;
+    const cols_pad: u32 = std.mem.alignForward(u32, cols, 64);
+    const c_pad: usize = cols_pad;
     const n_grp: usize = c_usize / group_size;
-    const n_blk: usize = c_usize / 64;
+    const n_blk: usize = c_pad / 64;
     const grps_per_blk: usize = 64 / group_size;
     const sc_elem_b: usize = if (scale_mode == abi.HIX2_MXFP_SCALE_F16_GRP) 2 else 1;
     if (q_bytes.len != r_usize * c_usize or sc_bytes.len != r_usize * n_grp * sc_elem_b) {
         return error.InvalidWeightShape;
     }
 
-    const w_i8 = try allocator.alloc(i8, r_usize * c_usize);
+    const w_i8 = try allocator.alloc(i8, r_usize * c_pad);
     errdefer allocator.free(w_i8);
     const blk_sc_f16 = try allocator.alloc(u16, r_usize * n_blk);
     errdefer allocator.free(blk_sc_f16);
@@ -126,10 +128,12 @@ pub fn convertMxfp8ToInt8Blk64(
         const q_row = q_bytes[r * c_usize ..][0..c_usize];
         const sc_row = sc_bytes[r * n_grp * sc_elem_b ..][0 .. n_grp * sc_elem_b];
         for (0..n_blk) |b| {
-            var vals: [64]f32 = undefined;
+            var vals: [64]f32 = @splat(0.0);
             var amax: f32 = 0.0;
             for (0..grps_per_blk) |sg| {
-                const g_idx = b * grps_per_blk + sg;
+                const col_blk_start = b * 64 + sg * group_size;
+                if (col_blk_start >= c_usize) break;
+                const g_idx = col_blk_start / group_size;
                 const raw_sc: u16 = if (sc_elem_b == 2)
                     std.mem.readInt(u16, sc_row[g_idx * 2 ..][0..2], .little)
                 else
@@ -150,7 +154,7 @@ pub fn convertMxfp8ToInt8Blk64(
             blk_sc_f16[r * n_blk + b] = sc_bits;
             const sc_q: f32 = mxfp.f16BitsToF32(sc_bits);
             const inv_s: f32 = if (sc_q > 0.0) 1.0 / sc_q else 0.0;
-            const dst = w_i8[r * c_usize + b * 64 ..][0..64];
+            const dst = w_i8[r * c_pad + b * 64 ..][0..64];
             for (0..64) |i| {
                 const scaled = std.math.clamp(vals[i] * inv_s, -127.0, 127.0);
                 dst[i] = @intFromFloat(@round(scaled));
@@ -163,7 +167,7 @@ pub fn convertMxfp8ToInt8Blk64(
         .w_i8 = w_i8,
         .blk_sc_f16 = blk_sc_f16,
         .rows = rows,
-        .cols = cols,
+        .cols = cols_pad,
     };
 }
 
@@ -1097,6 +1101,49 @@ test "trellismx convertMxfp8ToInt8Blk64 preserves MXFP8 dot product precision" {
     const rel_l2 = @sqrt(err_sq / ref_sq);
     try std.testing.expect(rel_l2 < 0.025);
     try std.testing.expect(@abs(ref_dot - got_dot) / @max(@abs(ref_dot), 1e-6) < 0.025);
+}
+
+test "trellismx convertMxfp8ToInt8Blk64 pads cols%64==32 (288->320) with exact trailing zeros" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 4;
+    const cols: u32 = 288;
+    const n_grp: usize = cols / 32;
+    const q = try alloc.alloc(u8, rows * cols);
+    defer alloc.free(q);
+    const sc = try alloc.alloc(u8, rows * n_grp);
+    defer alloc.free(sc);
+
+    var prng = std.Random.DefaultPrng.init(1337);
+    const rng = prng.random();
+    for (0..rows) |r| {
+        for (0..n_grp) |g| sc[r * n_grp + g] = @intCast(124 + ((r + g) % 4));
+        for (0..cols) |c| {
+            q[r * cols + c] = mxfp.f32ToFp8E4m3((rng.float(f32) * 2.0 - 1.0) * 1.25);
+        }
+    }
+
+    var conv = try convertMxfp8ToInt8Blk64(alloc, q, sc, rows, cols, 32, abi.HIX2_MXFP_SCALE_UE8M0_32);
+    defer conv.deinit();
+
+    try std.testing.expectEqual(@as(u32, 320), conv.cols);
+    try std.testing.expectEqual(@as(usize, rows * 320), conv.w_i8.len);
+    try std.testing.expectEqual(@as(usize, rows * 5), conv.blk_sc_f16.len);
+
+    var err_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (0..rows) |r| {
+        for (cols..conv.cols) |c| {
+            try std.testing.expectEqual(@as(i8, 0), conv.w_i8[r * conv.cols + c]);
+        }
+        for (0..cols) |c| {
+            const r_val = mxfp.fp8E4m3ToF32(q[r * cols + c]) * mxfp.ue8m0OcpToF32(sc[r * n_grp + (c / 32)]);
+            const g_val = @as(f32, @floatFromInt(conv.w_i8[r * conv.cols + c])) * mxfp.f16BitsToF32(conv.blk_sc_f16[r * 5 + (c / 64)]);
+            const diff = r_val - g_val;
+            err_sq += diff * diff;
+            ref_sq += r_val * r_val;
+        }
+    }
+    try std.testing.expect(@sqrt(err_sq / ref_sq) < 0.025);
 }
 
 test "trellismx rateBits and rateTrellisSuffix support pure k2/k3/k4 and reject unsupported p25" {

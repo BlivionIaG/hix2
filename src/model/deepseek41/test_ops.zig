@@ -3671,6 +3671,50 @@ fn testTrellisMxRdnaParity(c: Ctx, hsaco_dir: []const u8, out: anytype) !void {
         }
         if (max_q_diff > 1) return error.VerificationFailed;
         try out.print("  [PASS] dsv41_trellismx_rdna_quant_i8_row max_q_diff={d}\n", .{max_q_diff});
+
+        // 1b. Padded dst_stride (pad0=320 for K=288, e.g. TP=8 shared_w2)
+        const pk: u32 = 288;
+        const pstr: u32 = 320;
+        const px_h = try allocator.alloc(u16, n_rows * pk);
+        defer allocator.free(px_h);
+        util.common.fillDetF16(px_h, 0x2468_1357, 0.25);
+        const px_d = try arena.allocUpload(device, std.mem.sliceAsBytes(px_h), 256);
+        const pout_d = try arena.alloc(n_rows * pstr, 256);
+        const psc_d = try arena.alloc(n_rows * 4, 256);
+        const sent = try allocator.alloc(u8, n_rows * pstr);
+        defer allocator.free(sent);
+        @memset(sent, 0x7F);
+        try arena.copyIn(device, pout_d, sent);
+        try launch(c, k_quant, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
+            .x_va = px_d.va,
+            .out_i8_va = pout_d.va,
+            .out_sc_va = psc_d.va,
+            .n_rows = n_rows,
+            .k_cols = pk,
+            .x_stride = 0,
+            .pad0 = pstr,
+        });
+        const got_pi8 = try allocator.alloc(i8, n_rows * pstr);
+        defer allocator.free(got_pi8);
+        const got_psc = try allocator.alloc(f32, n_rows);
+        defer allocator.free(got_psc);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_pi8), pout_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_psc), psc_d);
+        for (0..n_rows) |r| {
+            var amax: f32 = 0.0;
+            for (0..pk) |ki| amax = @max(amax, @abs(@as(f32, @floatCast(@as(f16, @bitCast(px_h[r * pk + ki]))))));
+            const sc: f32 = if (amax > 0.0) amax / 127.0 else 1.0;
+            if (@abs(got_psc[r] - sc) > 1e-6) return error.VerificationFailed;
+            for (0..pk) |ki| {
+                const vf: f32 = @floatCast(@as(f16, @bitCast(px_h[r * pk + ki])));
+                const q_ref: i32 = @intFromFloat(@max(@as(f32, -127.0), @min(@as(f32, 127.0), @round(vf * (127.0 / amax)))));
+                if (@abs(@as(i32, got_pi8[r * pstr + ki]) - q_ref) > 1) return error.VerificationFailed;
+            }
+            for (pk..pstr) |ki| {
+                if (got_pi8[r * pstr + ki] != 0) return error.VerificationFailed;
+            }
+        }
+        try out.print("  [PASS] dsv41_trellismx_rdna_quant_i8_row_padded 288->320\n", .{});
     }
 
     // 2. i8_blk64_gemv parity vs CPU f64 (m=1,4,6,8; use_slc=0,1)

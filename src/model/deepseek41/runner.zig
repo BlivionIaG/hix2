@@ -1344,7 +1344,7 @@ pub const Runner = struct {
         if (need_i8_act) {
             tot += m * x_i8_elems + 256; // x_i8
             tot += m * x_sc_slots * 4 + 256; // x_sc
-            tot += m * @max(mc.q_lora_rank, @max(inter_loc, sh_inter_loc)) + 256; // x_i8_alt
+            tot += m * @max(mc.q_lora_rank, @max(inter_loc, std.mem.alignForward(usize, sh_inter_loc, 64))) + 256; // x_i8_alt
             tot += m * 4 + 256; // x_sc_alt
         }
         if (is_metal or quant_mode == .hi2_v6) {
@@ -1581,7 +1581,7 @@ pub const Runner = struct {
                 2048 * nax_k;
             const x_i8_va: u64 = if (need_i8_act) (try arena.alloc(m * x_i8_elems, 256)).va else 0;
             const x_sc_va: u64 = if (need_i8_act) (try arena.alloc(m * x_sc_slots * 4, 256)).va else 0;
-            const x_i8_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * @max(mc.q_lora_rank, @max(inter_loc, sh_inter_loc)), 256)).va else 0;
+            const x_i8_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * @max(mc.q_lora_rank, @max(inter_loc, std.mem.alignForward(usize, sh_inter_loc, 64))), 256)).va else 0;
             const x_sc_alt_va: u64 = if (need_i8_act) (try arena.alloc(m * 4, 256)).va else 0;
             const w_i8_pf_va: u64 = if (is_metal or w_r.quant_mode == .hi2_v6) (try arena.alloc(w_i8_pf_bytes, 256)).va else 0;
             const use_w4a4_alloc = (!is_metal and need_i8_act and util.env.getW4A4Prefill());
@@ -2961,6 +2961,10 @@ pub const Runner = struct {
     }
 
     fn quantizeActStrided(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, x_stride: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
+        return self.quantizeActPadded(rk, src_va, n_rows, k_cols, x_stride, 0, dst_i8_va, dst_sc_va);
+    }
+
+    fn quantizeActPadded(self: *const Runner, rk: *const RankState, src_va: u64, n_rows: u32, k_cols: u32, x_stride: u32, dst_stride: u32, dst_i8_va: u64, dst_sc_va: u64) !void {
         if (self.is_metal and rk.w.quant_mode == .trellismx) return;
         if (rk.w.quant_mode == .trellismx) {
             try self.sub(rk, rk.k.trellis_quant_i8_row.?, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41QuantI8RowArgs{
@@ -2970,11 +2974,11 @@ pub const Runner = struct {
                 .n_rows = n_rows,
                 .k_cols = k_cols,
                 .x_stride = x_stride,
-                .pad0 = 0,
+                .pad0 = dst_stride,
             });
             return;
         }
-        std.debug.assert(x_stride == 0);
+        std.debug.assert(x_stride == 0 and dst_stride == 0);
         if (rk.w.quant_mode != .hi2_v6) return;
         const qa = abi.Hix2FwhtQuantI8Args{
             .x_va = src_va,
@@ -6899,7 +6903,11 @@ pub const Runner = struct {
                             .limit = mc.swiglu_limit,
                             .pad0 = 0,
                         });
-                        try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
+                            try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        } else {
+                            try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        }
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     } else if (!self.is_metal and rk.w.quant_mode == .hi2_v6 and rk.k.ds41_clamped_swiglu_fwht_i8 != null and (sh_inter_loc & 127) == 0 and rk.w.mc.hi2_rot_in <= 128) {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
@@ -6971,7 +6979,11 @@ pub const Runner = struct {
                             .limit = mc.swiglu_limit,
                             .pad0 = 0,
                         });
-                        try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        if (sw2 == .i8_blk and sw2.i8_blk.orig_cols != 0) {
+                            try self.quantizeActPadded(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, 0, sw2.i8_blk.cols, rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        } else {
+                            try self.quantizeActWithOff(rk, rk.gate_buf_va, m_tokens, sh_inter_loc, sw2.colOff(), rk.x_i8_alt_va, rk.x_sc_alt_va);
+                        }
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
                     }
                 }
