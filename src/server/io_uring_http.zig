@@ -295,6 +295,12 @@ pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_
     };
 }
 
+const CORS_HEADERS =
+    "Access-Control-Allow-Origin: *\r\n" ++
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id\r\n" ++
+    "Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id\r\n";
+
 fn formatHttpResponse(
     allocator: std.mem.Allocator,
     status_line: []const u8,
@@ -304,20 +310,14 @@ fn formatHttpResponse(
 ) ![]u8 {
     return try std.fmt.allocPrint(
         allocator,
-        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
-        .{ status_line, content_type, body.len, if (keep_alive) "keep-alive" else "close", body },
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\n{s}Content-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
+        .{ status_line, content_type, CORS_HEADERS, body.len, if (keep_alive) "keep-alive" else "close", body },
     );
 }
 
 fn formatHttpJsonResponse(allocator: std.mem.Allocator, status_line: []const u8, body: []const u8, keep_alive: bool) ![]u8 {
     return formatHttpResponse(allocator, status_line, "application/json", body, keep_alive);
 }
-
-const CORS_HEADERS =
-    "Access-Control-Allow-Origin: *\r\n" ++
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id\r\n" ++
-    "Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id\r\n";
 
 fn formatStencilHttpResponse(
     allocator: std.mem.Allocator,
@@ -342,7 +342,9 @@ fn formatStencilHttpResponse(
 }
 
 const HTTP_SSE_HEADER =
-    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n" ++
+    CORS_HEADERS ++
+    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
 
 fn appendHttpChunk(allocator: std.mem.Allocator, dst: *std.ArrayList(u8), payload: []const u8) !void {
     if (payload.len == 0) return;
@@ -4128,9 +4130,10 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
             defer c.stop_flag.store(true, .release);
             const pa = std.heap.page_allocator;
 
-            // 1. GET /v1/models exposes context_window, max_output_tokens, reasoning, tools, capabilities
+            // 1. GET /v1/models exposes context_window, max_output_tokens, reasoning, tools, capabilities + CORS
             const mr = tcpExchange(pa, c.port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "\"context_window\":262144") catch return;
             defer pa.free(mr);
+            if (std.mem.indexOf(u8, mr, "Access-Control-Allow-Origin: *") == null) return;
             if (std.mem.indexOf(u8, mr, "\"max_output_tokens\":16384") == null) return;
             if (std.mem.indexOf(u8, mr, "\"reasoning\":true") == null) return;
             if (std.mem.indexOf(u8, mr, "\"tools\":true") == null) return;
@@ -4142,6 +4145,7 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
             defer pa.free(req1);
             const r1 = tcpExchange(pa, c.port, req1, "data: [DONE]") catch return;
             defer pa.free(r1);
+            if (std.mem.indexOf(u8, r1, "Access-Control-Allow-Origin: *") == null) return;
             if (std.mem.indexOf(u8, r1, "\"reasoning_content\":\"check\"") == null) return;
             if (std.mem.indexOf(u8, r1, "\"content\":\"Run.\"") == null) return;
             if (std.mem.indexOf(u8, r1, "\"name\":\"bash\"") == null) return;
@@ -4156,6 +4160,7 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
             defer pa.free(req2);
             const r2 = tcpExchange(pa, c.port, req2, "event: message_stop") catch return;
             defer pa.free(r2);
+            if (std.mem.indexOf(u8, r2, "Access-Control-Allow-Origin: *") == null) return;
             if (std.mem.indexOf(u8, r2, "\"type\":\"thinking_delta\",\"thinking\":\"check\"") == null) return;
             if (std.mem.indexOf(u8, r2, "\"type\":\"text_delta\",\"text\":\"Run.\"") == null) return;
             if (std.mem.indexOf(u8, r2, "\"type\":\"tool_use\"") == null) return;
@@ -4168,6 +4173,7 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
             defer pa.free(req3);
             const r3 = tcpExchange(pa, c.port, req3, "\"stop_reason\":\"tool_use\"") catch return;
             defer pa.free(r3);
+            if (std.mem.indexOf(u8, r3, "Access-Control-Allow-Origin: *") == null) return;
             if (std.mem.indexOf(u8, r3, "\"type\":\"thinking\",\"thinking\":\"check\"") == null) return;
             if (std.mem.indexOf(u8, r3, "\"type\":\"text\",\"text\":\"Run.\"") == null) return;
             if (std.mem.indexOf(u8, r3, "\"command\":\"uname -a\"") == null) return;

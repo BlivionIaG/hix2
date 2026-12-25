@@ -439,6 +439,14 @@ pub fn appendToolsDeclaration(
             }
             try out.append(allocator, ']');
             try out.appendSlice(allocator, inkling_end_message);
+            if (tool_choice_hint) |hint| {
+                if (hint.len > 0) {
+                    try out.appendSlice(allocator, inkling_msg_system);
+                    try out.appendSlice(allocator, inkling_content_text);
+                    try out.appendSlice(allocator, hint);
+                    try out.appendSlice(allocator, inkling_end_message);
+                }
+            }
             return;
         },
     }
@@ -1956,6 +1964,11 @@ test "tool_calls: history formatting matches verified real templates across all 
     // Inkling-2: sorted keys + HTML-safe `<`/`>` escaping + `args` key.
     try appendToolsDeclaration(allocator, &out, .inkling2, tools_v, null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Run \\u003csh\\u003e\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<|content_text|>") == null);
+    // Inkling-2 appends tool_choice_hint as its own typed system block.
+    out.clearRetainingCapacity();
+    try appendToolsDeclaration(allocator, &out, .inkling2, tools_v, "You must call the tool \"bash\".");
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "<|message_system|><|content_text|>You must call the tool \"bash\".<|end_message|>"));
     out.clearRetainingCapacity();
     try appendToolCallHistory(allocator, &out, .inkling2, calls_v);
     try std.testing.expectEqualStrings("<|message_model|>bash<|content_invoke_tool_json|>{\"args\":{\"command\":\"ls -la\"},\"name\":\"bash\"}<|end_message|>", out.items);
