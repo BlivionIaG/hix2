@@ -382,7 +382,10 @@ pub fn estimateServingVramFromPackTpEx(
 }
 
 pub fn packHasMtp(allocator: std.mem.Allocator, pack_path: []const u8) !bool {
-    if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) return false;
+    if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) {
+        const info = try readPackVramInfo(allocator, pack_path, 1);
+        return info.has_mtp;
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     return stream.getEntry("mtp.fc_embedding") != null;
@@ -466,16 +469,23 @@ pub fn estimateServingVramFromPackTpWithSpec(
     want_mtp: bool,
 ) !types.Qwen4VramEstimate {
     var est = try estimateServingVramFromPackTp(allocator, pack_path, max_seq, max_chunk, moe_offload_vram_mb, kv_mode, tp_world);
-    if (want_mtp and !std.mem.endsWith(u8, pack_path, ".fitq") and !isFitq2Pack(pack_path)) {
-        var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
-        defer stream.deinit();
-        const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
-        defer allocator.free(cfg_bytes);
-        const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
-        est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 128 * 1024;
-        const extra = try computeMtpVramExtra(&mc, max_seq, max_chunk, kv_mode, tp_world);
-        est.per_slot_bytes += extra.per_slot_bytes;
-        est.scratch_bytes += extra.scratch_bytes;
+    if (want_mtp) {
+        if (std.mem.endsWith(u8, pack_path, ".fitq") or isFitq2Pack(pack_path)) {
+            const info = try readPackVramInfo(allocator, pack_path, tp_world);
+            const extra = try computeMtpVramExtra(&info.mc, max_seq, max_chunk, kv_mode, tp_world);
+            est.per_slot_bytes += extra.per_slot_bytes;
+            est.scratch_bytes += extra.scratch_bytes;
+        } else {
+            var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+            defer stream.deinit();
+            const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
+            defer allocator.free(cfg_bytes);
+            const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+            est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 128 * 1024;
+            const extra = try computeMtpVramExtra(&mc, max_seq, max_chunk, kv_mode, tp_world);
+            est.per_slot_bytes += extra.per_slot_bytes;
+            est.scratch_bytes += extra.scratch_bytes;
+        }
     }
     return est;
 }
@@ -1268,6 +1278,7 @@ pub const Qwen4Weights = struct {
     active_slice_ns: ?*u64 = null,
     ple_storage: ngram.PleStorageMode,
     ple_total_bytes: u64,
+    ple_fds: []util.Fd = &.{},
     weights_arena: arena_mod.VramArena,
     is_real_weights: bool,
     has_vision: bool = false,
@@ -3876,6 +3887,8 @@ pub const Qwen4Weights = struct {
             self.host_embed_buf = null;
         }
         self.weights_arena.deinit(self.device);
+        for (self.ple_fds) |pfd| util.closeFd(pfd);
+        if (self.ple_fds.len > 0) self.allocator.free(self.ple_fds);
         if (self.stream) |*s| s.deinit();
         if (self.owned_mmap) |mm| {
             hix2pack.Hix2PackStream.munmapReadOnly(mm);

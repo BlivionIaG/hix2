@@ -747,6 +747,7 @@ pub const Kind = enum {
 
 pub const PartRef = struct {
     name: []const u8,
+    shard_idx: usize = 0,
     offset: u64 = 0,
     nbytes: u64 = 0,
 };
@@ -1867,7 +1868,7 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
             const end: usize = @intCast(sf.header.data_offset + loc.entry.end);
             const bytes = sf.mapped[start..end];
             ent.part_slices[pi] = bytes;
-            ref.* = .{ .name = pb.logical, .offset = loc.entry.begin, .nbytes = loc.entry.end - loc.entry.begin };
+            ref.* = .{ .name = pb.logical, .shard_idx = loc.si, .offset = loc.entry.begin, .nbytes = loc.entry.end - loc.entry.begin };
             if (ent.record) |r| {
                 inline for (.{ "streams", "s_row", "out_signs", "u8", "scale", "data", "bits" }) |fnm| {
                     if (std.mem.eql(u8, pb.logical, fnm)) {

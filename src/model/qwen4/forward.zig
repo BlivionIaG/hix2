@@ -2047,9 +2047,28 @@ fn submitRoutedW2Unrot(
     H: u32,
     ep_bits: u32,
 ) !void {
-    if (lw.moe.w2.desc0.rot_out <= 1) return;
+    const has_fitq_rot = lw.moe.w2.isFitq() and (lw.moe.w2.fitq_has_out_rot or lw.moe.w2.fitq_desc0.rot_out > 1);
+    if (lw.moe.w2.desc0.rot_out <= 1 and !has_fitq_rot) return;
     const n_exp: u32 = rk.w.mc.n_routed_experts;
-    if (lw.moe.w2.isV6()) {
+    if (lw.moe.w2.isFitq()) {
+        const is_v2 = lw.moe.w2.isFitq2();
+        if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
+        const fitq_ep_mod: u32 = n_exp | (ep_bits << 8);
+        const ur_fitq = abi.Hix2FitqUnrotOutArgs{
+            .y_va = r_out_va,
+            .out_signs_va = 0,
+            .descs_va = lw.moe.w2.descs.va,
+            .eids_va = rids_va,
+            .n_rows = pairs,
+            .n_cols = H,
+            .rot_out = lw.moe.w2.fitq_desc0.rot_out,
+            .out_stride = H,
+            .expert_mod = fitq_ep_mod,
+            .is_f32 = 0,
+        };
+        const unrot_k = if (is_v2) rk.k.fitq2.unrot_out else rk.k.fitq.unrot_out;
+        try self.device.submitKernelEx(rk.q, unrot_k, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_fitq), null, q_pipe);
+    } else if (lw.moe.w2.isV6()) {
         const ur2_v6 = abi.Hix2V6MulRowScaleMoeArgs{
             .inout_va = r_out_va,
             .descs_va = lw.moe.w2.descs.va,
@@ -2080,6 +2099,10 @@ fn submitRoutedW2Unrot(
 /// full-pair unrot never double-unrotates earlier waves' outputs).
 fn shouldDeferWaveW2Unrot(rot_out: u32) bool {
     return rot_out > 1;
+}
+
+fn shouldDeferWaveW2UnrotHandle(w2: types.V5WeightHandle) bool {
+    return shouldDeferWaveW2Unrot(w2.desc0.rot_out) or (w2.isFitq() and w2.fitq_has_out_rot);
 }
 
 fn canDeferW2Unrot(
@@ -2332,7 +2355,7 @@ pub fn submitRoutedMoeWave(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
-        if (is_fitq_moe and lw.moe.w2.fitq_has_out_rot) {
+        if (!defer_w2_unrot and is_fitq_moe and lw.moe.w2.fitq_has_out_rot) {
             const ur_fitq = abi.Hix2FitqUnrotOutArgs{
                 .y_va = r_out_va,
                 .out_signs_va = 0,
@@ -5978,7 +6001,7 @@ fn submitQwen4ExpertWave(
     var ep_r = &(rk.w.expert_pager.?);
     try ep_r.prepareLayerExpertsEx(l, wave_eids, rk.q, true);
     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(wave_rids));
-    try submitRoutedMoeWave(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, active_pairs, @intCast(wave_eids.len), sh_state, use_early_fwht, shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out), false);
+    try submitRoutedMoeWave(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, active_pairs, @intCast(wave_eids.len), sh_state, use_early_fwht, shouldDeferWaveW2UnrotHandle(lw.moe.w2), false);
     if (wait_after) {
         try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
@@ -7242,7 +7265,7 @@ fn finishLayerMoePostRouter(
                     }
                     // Restore unmasked router IDs on EP ranks so moe_combine_ep and deferred W2 unrot see all local experts.
                     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
-                    if (shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out)) {
+                    if (shouldDeferWaveW2UnrotHandle(lw.moe.w2)) {
                         const ep_bits: u32 = (@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16);
                         try submitRoutedW2Unrot(self, rk, lw, rk.scratch.rids.va, rk.scratch.r_out.va, pairs, H, ep_bits);
                     }
@@ -7338,7 +7361,7 @@ fn finishLayerMoePostRouter(
                                 @intCast(w_end - w_start),
                                 if (wave_idx == 0) &state.sh_states[r] else null,
                                 (wave_idx == 0) and state.early_fwht_w13[r],
-                                shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out),
+                                shouldDeferWaveW2UnrotHandle(lw.moe.w2),
                                 false,
                             );
                             if (more_waves) {
@@ -7360,8 +7383,13 @@ fn finishLayerMoePostRouter(
                     for (0..w) |r| {
                         const rk = self.rankAt(r);
                         const lw = &rk.w.layers[l];
-                        if (shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out)) {
-                            if (lw.moe.w2.isV6() or use_batched_rids) {
+                        if (shouldDeferWaveW2UnrotHandle(lw.moe.w2)) {
+                            if (lw.moe.w2.isV6() or lw.moe.w2.isFitq() or use_batched_rids) {
+                                if (!use_batched_rids) {
+                                    // Unbatched waves reuse scratch.rids; wait for the last wave before restoring host_rids.
+                                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                                    try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                                }
                                 try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
                             }
                             try submitRoutedW2Unrot(self, rk, lw, rk.scratch.rids.va, rk.scratch.r_out.va, pairs, H, 0);

@@ -76,6 +76,17 @@ const Fitq1Source = struct {
         return self.metaFromRecord(rec);
     }
 
+    pub fn openPleShardFd(self: *const Fitq1Source, allocator: std.mem.Allocator, shard_idx: usize) !util.Fd {
+        _ = allocator;
+        if (shard_idx != 0) return error.InvalidShardIndex;
+        const path_z = try std.posix.toPosixPath(self.ff.path);
+        return try util.openFd(&path_z, .read, 0);
+    }
+
+    pub fn pleCacheDir(self: *const Fitq1Source) []const u8 {
+        return std.fs.path.dirname(self.ff.path) orelse "/tmp";
+    }
+
     pub fn decodeToF32Alloc(self: *const Fitq1Source, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
         const rec = try self.ff.requireRecord(name);
         return switch (rec.payload) {
@@ -154,6 +165,14 @@ const Fitq1Source = struct {
                         .scale_bytes = m.s_row_bytes,
                         .scale_is_f32 = false,
                     };
+                    m.disk_u8 = .{
+                        .shard_idx = 0,
+                        .u8_file_off = self.ff.payload0 + p8.u8_part.offset,
+                        .scale_shard_idx = 0,
+                        .scale_file_off = self.ff.payload0 + p8.s_row.offset,
+                        .scale_is_f32 = false,
+                        .xor_mask = 0x80,
+                    };
                 }
             },
             .int8row => |ir| {
@@ -161,6 +180,14 @@ const Fitq1Source = struct {
                     .u8_bytes = self.ff.partBytes(ir.u8_part),
                     .scale_bytes = self.ff.partBytes(ir.scale),
                     .scale_is_f32 = false,
+                };
+                m.disk_u8 = .{
+                    .shard_idx = 0,
+                    .u8_file_off = self.ff.payload0 + ir.u8_part.offset,
+                    .scale_shard_idx = 0,
+                    .scale_file_off = self.ff.payload0 + ir.scale.offset,
+                    .scale_is_f32 = false,
+                    .xor_mask = 0x80,
                 };
             },
             .signs => |sg| {

@@ -14,6 +14,7 @@ const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq.zig");
 const fitq2 = @import("../../loader/fitq2.zig");
 const types = @import("types.zig");
+const ngram = @import("ngram.zig");
 const util = @import("util").common;
 const weights = @import("weights.zig");
 const fitq_common = @import("fitq_common.zig");
@@ -109,6 +110,26 @@ fn headerRecordBytes(rec: *const fitq2.Record) u64 {
 pub const Fitq2Source = struct {
     head: *const fitq2.Head,
     c_opt: ?*const fitq2.Container = null,
+    dir_path: []const u8 = "",
+
+    pub fn openPleShardFd(self: *const Fitq2Source, allocator: std.mem.Allocator, shard_idx: usize) !util.Fd {
+        if (shard_idx >= self.head.shards.len) return error.InvalidShardIndex;
+        const sp = try std.fs.path.join(allocator, &.{ self.dir_path, self.head.shards[shard_idx].file });
+        defer allocator.free(sp);
+        const sp_z = try std.posix.toPosixPath(sp);
+        return try util.openFd(&sp_z, .read, 0);
+    }
+
+    pub fn pleCacheDir(self: *const Fitq2Source) []const u8 {
+        return if (self.dir_path.len > 0) self.dir_path else "/tmp";
+    }
+
+    fn findPartRef(refs: []const fitq2.PartRef, logical: []const u8) ?fitq2.PartRef {
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, logical)) return r;
+        }
+        return null;
+    }
 
     pub fn names(self: *const Fitq2Source) !fitq_common.ModelNames {
         const nm = self.head.meta.get("names") orelse return error.BadNames;
@@ -256,7 +277,7 @@ pub const Fitq2Source = struct {
                 m.rot_out = @intCast(rec.rot_out);
                 m.input_major = rec.input_major;
                 m.sign_in_name = rec.sign_in;
-                if (self.c_opt != null) {
+                if (self.c_opt) |c| {
                     m.streams_or_u8 = rec.parts.u8;
                     m.s_row_bytes = rec.parts.s_row;
                     m.out_signs_bytes = rec.parts.out_signs;
@@ -266,16 +287,41 @@ pub const Fitq2Source = struct {
                             .scale_bytes = rec.parts.s_row,
                             .scale_is_f32 = true,
                         };
+                        if (findPartRef(rec.refs, "u8")) |ru8| {
+                            if (findPartRef(rec.refs, "s_row")) |rsc| {
+                                m.disk_u8 = .{
+                                    .shard_idx = ru8.shard_idx,
+                                    .u8_file_off = c.shards[ru8.shard_idx].header.data_offset + ru8.offset,
+                                    .scale_shard_idx = rsc.shard_idx,
+                                    .scale_file_off = c.shards[rsc.shard_idx].header.data_offset + rsc.offset,
+                                    .scale_is_f32 = true,
+                                    .xor_mask = 0x80,
+                                };
+                            }
+                        }
                     }
                 }
             },
             .int8row => {
-                if (self.c_opt != null) {
+                if (self.c_opt) |c| {
+                    const scale_is_f32 = (rec.parts.scale.len == rec.shape[0] * 4);
                     m.direct_u8 = .{
                         .u8_bytes = rec.parts.u8,
                         .scale_bytes = rec.parts.scale,
-                        .scale_is_f32 = (rec.parts.scale.len == rec.shape[0] * 4),
+                        .scale_is_f32 = scale_is_f32,
                     };
+                    if (findPartRef(rec.refs, "u8")) |ru8| {
+                        if (findPartRef(rec.refs, "scale")) |rsc| {
+                            m.disk_u8 = .{
+                                .shard_idx = ru8.shard_idx,
+                                .u8_file_off = c.shards[ru8.shard_idx].header.data_offset + ru8.offset,
+                                .scale_shard_idx = rsc.shard_idx,
+                                .scale_file_off = c.shards[rsc.shard_idx].header.data_offset + rsc.offset,
+                                .scale_is_f32 = scale_is_f32,
+                                .xor_mask = 0x80,
+                            };
+                        }
+                    }
                 }
             },
             .signs => {
@@ -421,7 +467,7 @@ pub fn initFromFitq2ShardedEx(
     mc.quant_format = .fitq;
     mc.quant_version = 2;
 
-    const src = Fitq2Source{ .head = &c.head, .c_opt = &c };
+    const src = Fitq2Source{ .head = &c.head, .c_opt = &c, .dir_path = dir_path };
     return try fitq_common.loadQwen4WeightsFromSource(
         Fitq2Source,
         allocator,
@@ -455,7 +501,7 @@ fn writeCanonicalManifestAndShard(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
-    opts: struct { e1_sign_in_alt: bool = false },
+    opts: struct { e1_sign_in_alt: bool = false, with_ple_and_mtp: bool = false },
 ) !void {
     const H: usize = 128;
     const HC: usize = 4;
@@ -466,7 +512,7 @@ fn writeCanonicalManifestAndShard(
 
     const RecSpec = struct {
         name: []const u8,
-        kind: enum { exact_f16, exact_f32, plain8, pk, signs },
+        kind: enum { exact_f16, exact_f32, exact_i64, int8row_f16, plain8, pk, signs },
         layer: i32,
         role: []const u8,
         shape: [2]usize,
@@ -478,9 +524,10 @@ fn writeCanonicalManifestAndShard(
         unit: f32 = 0.0625,
         block: usize = 0,
         seed: u32 = 1,
+        i64_vals: []const i64 = &.{},
     };
 
-    const specs = [_]RecSpec{
+    const base_specs = [_]RecSpec{
         .{ .name = "model.language_model.embed_tokens.weight", .kind = .plain8, .layer = -1, .role = "embedding", .shape = .{ 128, H }, .rank = 2, .seed = 10 },
         .{ .name = "model.language_model.hyper_connection_mixer.hc_norm.weight", .kind = .exact_f16, .layer = -1, .role = "mixer_final", .shape = .{ H, 1 }, .rank = 1, .seed = 11 },
         .{ .name = "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", .kind = .exact_f16, .layer = -1, .role = "mixer_final", .shape = .{ R_hc, HCH }, .rank = 2, .seed = 12 },
@@ -528,10 +575,79 @@ fn writeCanonicalManifestAndShard(
         .{ .name = "model.language_model.layers.0.mlp.experts.3.down", .kind = .pk, .layer = 0, .role = "experts", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq1p5, .rot_in = 128, .sign_in = "signs.o", .unit = 0.125, .seed = 67 },
     };
 
+    var spec_list: std.ArrayList(RecSpec) = .empty;
+    defer spec_list.deinit(allocator);
+    try spec_list.appendSlice(allocator, &base_specs);
+
+    const ple_mults = [_]i64{ 17, 31 };
+    const ple_offs = [_]i64{ 0, 8 };
+    const ple_vszs = [_]i64{ 8, 8 };
+    if (opts.with_ple_and_mtp) {
+        const ple_specs = [_]RecSpec{
+            .{ .name = "model.language_model.layers.0.ple.conv1d.weight", .kind = .exact_f16, .layer = 0, .role = "ple", .shape = .{ HCH, 4 }, .rank = 2, .seed = 70 },
+            .{ .name = "model.language_model.layers.0.ple.key_proj.weight", .kind = .exact_f16, .layer = 0, .role = "ple", .shape = .{ HCH, H }, .rank = 2, .seed = 71 },
+            .{ .name = "model.language_model.layers.0.ple.norm_conv.weight", .kind = .exact_f16, .layer = 0, .role = "ple", .shape = .{ 128, 1 }, .rank = 1, .seed = 72 },
+            .{ .name = "model.language_model.layers.0.ple.norm_key.weight", .kind = .exact_f16, .layer = 0, .role = "ple", .shape = .{ 128, 1 }, .rank = 1, .seed = 73 },
+            .{ .name = "model.language_model.layers.0.ple.norm_query.weight", .kind = .exact_f16, .layer = 0, .role = "ple", .shape = .{ 128, 1 }, .rank = 1, .seed = 74 },
+            .{ .name = "model.language_model.layers.0.ple.ple_embedding.layer_multipliers", .kind = .exact_i64, .layer = 0, .role = "ple", .shape = .{ 2, 1 }, .rank = 1, .i64_vals = &ple_mults },
+            .{ .name = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight", .kind = .int8row_f16, .layer = 0, .role = "table", .shape = .{ 16, 128 }, .rank = 2, .seed = 75 },
+            .{ .name = "model.language_model.layers.0.ple.ple_embedding.ngram_heads_offsets", .kind = .exact_i64, .layer = 0, .role = "ple", .shape = .{ 2, 1 }, .rank = 1, .i64_vals = &ple_offs },
+            .{ .name = "model.language_model.layers.0.ple.ple_embedding.ngram_heads_vocab_sizes", .kind = .exact_i64, .layer = 0, .role = "ple", .shape = .{ 2, 1 }, .rank = 1, .i64_vals = &ple_vszs },
+            .{ .name = "model.language_model.layers.0.ple.value_proj.weight", .kind = .exact_f16, .layer = 0, .role = "ple", .shape = .{ H, 256 }, .rank = 2, .seed = 76 },
+        };
+        try spec_list.appendSlice(allocator, &ple_specs);
+
+        const qsa_q_rows: usize = 2 * 4 * 256;
+        const qsa_kv_rows: usize = 2 * 256;
+        const qsa_o_cols: usize = 4 * 256;
+        const mtp_specs = [_]RecSpec{
+            .{ .name = "mtp.pre_fc_norm_embedding.weight", .kind = .exact_f16, .layer = -1, .role = "mtp", .shape = .{ H, 1 }, .rank = 1, .seed = 80 },
+            .{ .name = "mtp.pre_fc_norm_hidden.weight", .kind = .exact_f16, .layer = -1, .role = "mtp", .shape = .{ HCH, 1 }, .rank = 1, .seed = 81 },
+            .{ .name = "mtp.fc_embedding.weight", .kind = .pk, .layer = -1, .role = "mtp", .shape = .{ H, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 82 },
+            .{ .name = "mtp.fc_hidden.weight", .kind = .pk, .layer = -1, .role = "mtp", .shape = .{ H, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 83 },
+            .{ .name = "mtp.hyper_connection_mixer.hc_norm.weight", .kind = .exact_f16, .layer = -1, .role = "mtp", .shape = .{ HCH, 1 }, .rank = 1, .seed = 84 },
+            .{ .name = "mtp.hyper_connection_mixer.input_mix_weight_down.weight", .kind = .exact_f16, .layer = -1, .role = "mtp", .shape = .{ R_hc, HCH }, .rank = 2, .seed = 85 },
+            .{ .name = "mtp.hyper_connection_mixer.input_mix_weight_up.weight", .kind = .exact_f16, .layer = -1, .role = "mtp", .shape = .{ HCH, R_hc }, .rank = 2, .seed = 86 },
+            .{ .name = "mtp.layers.0.attn_hyper_connection.hc_norm.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ HCH, 1 }, .rank = 1, .seed = 87 },
+            .{ .name = "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ R_hc, HCH }, .rank = 2, .seed = 88 },
+            .{ .name = "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ HCH, R_hc }, .rank = 2, .seed = 89 },
+            .{ .name = "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ HC, HCH }, .rank = 2, .seed = 90 },
+            .{ .name = "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ HCH, 1 }, .rank = 1, .seed = 91 },
+            .{ .name = "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ R_hc, HCH }, .rank = 2, .seed = 92 },
+            .{ .name = "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ HCH, R_hc }, .rank = 2, .seed = 93 },
+            .{ .name = "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ HC, HCH }, .rank = 2, .seed = 94 },
+            .{ .name = "mtp.layers.0.self_attn.q_proj.weight", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ qsa_q_rows, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 95 },
+            .{ .name = "mtp.layers.0.self_attn.k_proj.weight", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ qsa_kv_rows, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 96 },
+            .{ .name = "mtp.layers.0.self_attn.v_proj.weight", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ qsa_kv_rows, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 97 },
+            .{ .name = "mtp.layers.0.self_attn.o_proj.weight", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ H, qsa_o_cols }, .rank = 2, .code = .fq4, .rot_in = 1, .unit = 0.0625, .seed = 98 },
+            .{ .name = "mtp.layers.0.self_attn.q_norm.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ 256, 1 }, .rank = 1, .seed = 99 },
+            .{ .name = "mtp.layers.0.self_attn.k_norm.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ 256, 1 }, .rank = 1, .seed = 100 },
+            .{ .name = "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ 3 * 128, H }, .rank = 2, .seed = 101 },
+            .{ .name = "mtp.layers.0.self_attn.indexer.q_layernorm.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ 128, 1 }, .rank = 1, .seed = 102 },
+            .{ .name = "mtp.layers.0.self_attn.indexer.k_layernorm.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ 128, 1 }, .rank = 1, .seed = 103 },
+            .{ .name = "mtp.layers.0.mlp.gate.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ n_exp, H }, .rank = 2, .seed = 104 },
+            .{ .name = "mtp.layers.0.mlp.shared_expert_gate.weight", .kind = .exact_f16, .layer = 0, .role = "mtp", .shape = .{ H, 1 }, .rank = 1, .seed = 105 },
+            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ K_EXP, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 106 },
+            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ K_EXP, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 107 },
+            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq4, .rot_in = 128, .sign_in = "signs.o", .unit = 0.0625, .seed = 108 },
+            .{ .name = "mtp.layers.0.mlp.experts.0.gate_up", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 109 },
+            .{ .name = "mtp.layers.0.mlp.experts.0.down", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq4, .rot_in = 128, .sign_in = "signs.o", .unit = 0.0625, .seed = 110 },
+            .{ .name = "mtp.layers.0.mlp.experts.1.gate_up", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 111 },
+            .{ .name = "mtp.layers.0.mlp.experts.1.down", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq4, .rot_in = 128, .sign_in = "signs.o", .unit = 0.0625, .seed = 112 },
+            .{ .name = "mtp.layers.0.mlp.experts.2.gate_up", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 113 },
+            .{ .name = "mtp.layers.0.mlp.experts.2.down", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq4, .rot_in = 128, .sign_in = "signs.o", .unit = 0.0625, .seed = 114 },
+            .{ .name = "mtp.layers.0.mlp.experts.3.gate_up", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ 2 * K_EXP, H }, .rank = 2, .code = .fq4, .rot_in = H, .sign_in = "signs.h", .unit = 0.0625, .seed = 115 },
+            .{ .name = "mtp.layers.0.mlp.experts.3.down", .kind = .pk, .layer = 0, .role = "mtp", .shape = .{ H, K_EXP }, .rank = 2, .code = .fq4, .rot_in = 128, .sign_in = "signs.o", .unit = 0.0625, .seed = 116 },
+        };
+        try spec_list.appendSlice(allocator, &mtp_specs);
+    }
+    const specs = spec_list.items;
+
     // Sort indices by record name strictly ascending (required by FITQ 2.0).
-    var order: [specs.len]usize = undefined;
+    const order = try allocator.alloc(usize, specs.len);
+    defer allocator.free(order);
     for (0..specs.len) |i| order[i] = i;
-    std.sort.pdq(usize, &order, @as([]const RecSpec, &specs), struct {
+    std.sort.pdq(usize, order, specs, struct {
         fn lt(sp: []const RecSpec, a: usize, b: usize) bool {
             return std.mem.lessThan(u8, sp[a].name, sp[b].name);
         }
@@ -593,6 +709,34 @@ fn writeCanonicalManifestAndShard(
                 const stn = try std.fmt.allocPrint(allocator, "{s}::data", .{sp.name});
                 try parts_list.append(allocator, .{ .st_name = stn, .dtype_str = "F32", .shape = .{ sp.shape[0], 0, 0 }, .rank = 1, .data = buf });
                 try rw.print("{{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":{d},\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[{d}],\"shard\":0}}", .{ sp.layer, stn, sp.role, sp.shape[0] });
+            },
+            .exact_i64 => {
+                const buf = try allocator.alloc(u8, sp.i64_vals.len * 8);
+                for (sp.i64_vals, 0..) |iv, ei| {
+                    std.mem.writeInt(i64, buf[ei * 8 ..][0..8], iv, .little);
+                }
+                hasher.update(buf);
+                const stn = try std.fmt.allocPrint(allocator, "{s}::data", .{sp.name});
+                try parts_list.append(allocator, .{ .st_name = stn, .dtype_str = "I64", .shape = .{ sp.i64_vals.len, 0, 0 }, .rank = 1, .data = buf });
+                try rw.print("{{\"dtype\":\"I64\",\"kind\":\"exact\",\"layer\":{d},\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[{d}],\"shard\":0}}", .{ sp.layer, stn, sp.role, sp.i64_vals.len });
+            },
+            .int8row_f16 => {
+                const n = sp.shape[0];
+                const k = sp.shape[1];
+                const sc_buf = try allocator.alloc(u8, n * 2);
+                for (0..n) |r| {
+                    const sc: f16 = @floatCast(0.05 + @as(f32, @floatFromInt(r % 5)) * 0.01);
+                    std.mem.writeInt(u16, sc_buf[r * 2 ..][0..2], @bitCast(sc), .little);
+                }
+                hasher.update(sc_buf);
+                const u8_buf = try allocator.alloc(u8, n * k);
+                for (0..n * k) |idx| u8_buf[idx] = @truncate(synthXs32(&rng));
+                hasher.update(u8_buf);
+                const stn_sc = try std.fmt.allocPrint(allocator, "{s}::scale", .{sp.name});
+                const stn_u8 = try std.fmt.allocPrint(allocator, "{s}::u8", .{sp.name});
+                try parts_list.append(allocator, .{ .st_name = stn_sc, .dtype_str = "F16", .shape = .{ n, 0, 0 }, .rank = 1, .data = sc_buf });
+                try parts_list.append(allocator, .{ .st_name = stn_u8, .dtype_str = "U8", .shape = .{ n, k, 0 }, .rank = 2, .data = u8_buf });
+                try rw.print("{{\"kind\":\"int8row\",\"layer\":{d},\"parts\":{{\"scale\":\"{s}\",\"u8\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[{d},{d}],\"shard\":0}}", .{ sp.layer, stn_sc, stn_u8, sp.role, n, k });
             },
             .signs => {
                 const nw = (sp.shape[0] + 31) / 32;
@@ -867,9 +1011,52 @@ fn writeCanonicalManifestAndShard(
         \\  }
         \\}
     ;
+    const cfg_ple_json =
+        \\{
+        \\  "architectures": ["Qwen4MoeForConditionalGeneration"],
+        \\  "model_type": "qwen4_moe",
+        \\  "text_config": {
+        \\    "hidden_size": 128,
+        \\    "intermediate_size": 256,
+        \\    "moe_intermediate_size": 256,
+        \\    "shared_expert_intermediate_size": 256,
+        \\    "num_hidden_layers": 1,
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 256,
+        \\    "linear_num_key_heads": 2,
+        \\    "linear_key_head_dim": 128,
+        \\    "linear_num_value_heads": 4,
+        \\    "linear_value_head_dim": 128,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "indexer_budget": 2048,
+        \\    "indexer_compress_ratio": 4,
+        \\    "indexer_head_dim": 128,
+        \\    "indexer_kv_heads": 1,
+        \\    "indexer_n_heads": 2,
+        \\    "vocab_size": 128,
+        \\    "num_experts": 4,
+        \\    "num_experts_per_tok": 2,
+        \\    "hc_count": 4,
+        \\    "hc_lowrank": 64,
+        \\    "full_attention_interval": 4,
+        \\    "ple_embed_dim": 256,
+        \\    "ple_conv_kernel_size": 4,
+        \\    "ple_layer_ids": [1],
+        \\    "ngram_size": 2,
+        \\    "heads_per_ngram": 1,
+        \\    "split_ngram_parts": 1
+        \\  },
+        \\  "quantization_config": {
+        \\    "quant_method": "fitq",
+        \\    "manifest": "fitq_manifest.json",
+        \\    "tile_order": "input_major"
+        \\  }
+        \\}
+    ;
     const cfg_path = try std.fs.path.join(allocator, &.{ dir, "config.json" });
     defer allocator.free(cfg_path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = cfg_json });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = if (opts.with_ple_and_mtp) cfg_ple_json else cfg_json });
 
     const man_path = try std.fs.path.join(allocator, &.{ dir, fitq2.manifest_filename });
     defer allocator.free(man_path);
@@ -1088,5 +1275,167 @@ test "fitq2_loader VRAM info, TP sharding, input_major k_shard, and MoeExpertPag
             .moe_offload_vram_slots_per_layer = 2,
             .moe_offload_ram_slots_per_layer = 2,
         }, 1, 0));
+    }
+
+    // 4. Zero-copy Disk PLE + FITQ2 MTP wiring + bitwise parity vs RAM PLE.
+    {
+        var tmp_pm = std.testing.tmpDir(.{});
+        defer tmp_pm.cleanup();
+        const pm_dir = try tmp_pm.dir.realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(pm_dir);
+        try writeCanonicalManifestAndShard(allocator, io, pm_dir, .{ .with_ple_and_mtp = true });
+
+        const vinfo_pm = try readFitq2VramInfo(allocator, pm_dir, 1);
+        try std.testing.expect(vinfo_pm.has_mtp);
+
+        var mock_ram = MockHal{ .allocator = allocator };
+        defer mock_ram.deinit();
+        var qw_ram = try initFromFitq2ShardedEx(allocator, mock_ram.halInterface(), 0, .device_cached, pm_dir, .{
+            .ple_storage = .ram,
+            .speculator_mode = .mtp,
+        }, 1, 0);
+        defer qw_ram.deinit();
+        try std.testing.expectEqual(ngram.PleStorageMode.ram, qw_ram.ple_storage);
+        try std.testing.expectEqual(@as(usize, 0), qw_ram.ple_fds.len);
+        try std.testing.expect(qw_ram.mtp != null);
+        try std.testing.expect(qw_ram.mtp.?.lm_head_q4 == null);
+
+        var mock_disk = MockHal{ .allocator = allocator };
+        defer mock_disk.deinit();
+        var qw_disk = try initFromFitq2ShardedEx(allocator, mock_disk.halInterface(), 0, .device_cached, pm_dir, .{
+            .ple_storage = .disk,
+            .speculator_mode = .mtp,
+        }, 1, 0);
+        defer qw_disk.deinit();
+        try std.testing.expectEqual(ngram.PleStorageMode.disk, qw_disk.ple_storage);
+        try std.testing.expect(qw_disk.ple_fds.len > 0);
+        try std.testing.expect(qw_disk.mtp != null);
+
+        const ple_ram = qw_ram.layers[0].ple.?;
+        const ple_disk = qw_disk.layers[0].ple.?;
+        var reader = try ngram.DiskPleReader.init(allocator, qw_disk.ple_fds[0], ple_disk.ngram_spec.head_dim);
+        defer reader.deinit();
+        const rids = [_]u64{ 0, 5, 11, 15 };
+        var ram_out: [4 * 128]u16 = undefined;
+        var disk_out: [4 * 128]u16 = undefined;
+        try ngram.gatherInt8ShardsToF16(&rids, ple_ram.ngram_backing.ram.views, ple_ram.ngram_spec, &ram_out);
+        try reader.gatherToF16(&rids, ple_disk.ngram_backing.disk, ple_disk.ngram_spec, &disk_out);
+        try std.testing.expectEqualSlices(u16, &ram_out, &disk_out);
+    }
+}
+
+test "fitq_common TP=2 input_major k_shard & split_half_row_shard numerical parity" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_dir);
+    try writeCanonicalManifestAndShard(allocator, io, tmp_dir, .{});
+
+    var c = try fitq2.open(allocator, io, tmp_dir, .{ .check_config = true, .verify_payload = true });
+    defer c.close();
+    const src = Fitq2Source{ .head = &c.head, .c_opt = &c, .dir_path = tmp_dir };
+
+    // 1. split_half_row_shard on w13 expert 0 (fq4, rot_in=128, rot_out=64, input_major)
+    {
+        const rec = c.record("model.language_model.layers.0.mlp.experts.0.gate_up").?;
+        const meta = src.metaFromRecord(rec);
+        const full_f32 = try src.decodeToF32Alloc(allocator, rec.name);
+        defer allocator.free(full_f32);
+
+        const shard = fitq_common.QuantBlobShard{ .split_half_row_shard = .{ .half_rows = 256, .part_off = 128, .part_len = 128 } };
+        const plan = try fitq_common.ResolvedMatrixPlan.resolve(meta, shard, v2_codec_opts);
+        try std.testing.expect(!plan.needs_reencode_plain8);
+
+        const qbuf = try allocator.alloc(u8, plan.qdataLen());
+        defer allocator.free(qbuf);
+        try plan.copyQdataBytes(qbuf);
+        const sbuf = try allocator.alloc(u8, plan.effScaleLen());
+        defer allocator.free(sbuf);
+        try plan.fillEffScaleBytes(sbuf);
+        const obuf = try allocator.alloc(u8, plan.outSignsLen());
+        defer allocator.free(obuf);
+        try plan.copyOutSignsBytes(allocator, obuf);
+        const smeta = try src.lookupMeta(plan.sign_in_name.?);
+        const got = try allocator.alloc(f32, @as(usize, plan.r_out) * plan.k_out);
+        defer allocator.free(got);
+        const scr = try allocator.alloc(f64, got.len);
+        defer allocator.free(scr);
+        fitq2.decodeMatrixOriginal(rec.code2, qbuf, sbuf, smeta.signs_bits_bytes, obuf, plan.r_out, plan.k_out, plan.rot_in, plan.rot_out, plan.unit, got, scr);
+
+        for (0..128) |r| {
+            try std.testing.expectEqualSlices(f32, full_f32[(128 + r) * 128 ..][0..128], got[r * 128 ..][0..128]);
+            try std.testing.expectEqualSlices(f32, full_f32[(256 + 128 + r) * 128 ..][0..128], got[(128 + r) * 128 ..][0..128]);
+        }
+    }
+
+    // 2. k_shard on sh_down (fq2, rot_in=128 <= k_slice=128, input_major)
+    {
+        const rec = c.record("model.language_model.layers.0.mlp.shared_expert.down_proj.weight").?;
+        const meta = src.metaFromRecord(rec);
+        const full_f32 = try src.decodeToF32Alloc(allocator, rec.name);
+        defer allocator.free(full_f32);
+
+        const shard = fitq_common.QuantBlobShard{ .k_shard = .{ .k_lo = 128, .k_slice = 128 } };
+        const plan = try fitq_common.ResolvedMatrixPlan.resolve(meta, shard, v2_codec_opts);
+        try std.testing.expect(!plan.needs_reencode_plain8);
+
+        const qbuf = try allocator.alloc(u8, plan.qdataLen());
+        defer allocator.free(qbuf);
+        try plan.copyQdataBytes(qbuf);
+        const sbuf = try allocator.alloc(u8, plan.effScaleLen());
+        defer allocator.free(sbuf);
+        try plan.fillEffScaleBytes(sbuf);
+        const smeta = try src.lookupMeta(plan.sign_in_name.?);
+        const sig_slice = try fitq_common.sliceSignBitsBytes(allocator, smeta.signs_bits_bytes, &.{.{ .row_start = plan.k_lo, .row_count = plan.k_out }});
+        defer allocator.free(sig_slice);
+        const got = try allocator.alloc(f32, @as(usize, plan.r_out) * plan.k_out);
+        defer allocator.free(got);
+        const scr = try allocator.alloc(f64, got.len);
+        defer allocator.free(scr);
+        fitq2.decodeMatrixOriginal(rec.code2, qbuf, sbuf, std.mem.sliceAsBytes(sig_slice), &.{}, plan.r_out, plan.k_out, plan.rot_in, plan.rot_out, plan.unit, got, scr);
+
+        for (0..plan.r_out) |r| {
+            try std.testing.expectEqualSlices(f32, full_f32[r * 256 + 128 ..][0..128], got[r * 128 ..][0..128]);
+        }
+    }
+
+    // 3. k_shard with straddled rot_in (reencoded to v2_plain8) on out_proj (rot_in=256, k_slice=256? use k_lo=128, k_slice=128)
+    {
+        const rec = c.record("model.language_model.layers.0.linear_attn.out_proj.weight").?;
+        const meta = src.metaFromRecord(rec);
+        const full_f32 = try src.decodeToF32Alloc(allocator, rec.name);
+        defer allocator.free(full_f32);
+
+        const shard = fitq_common.QuantBlobShard{ .k_shard = .{ .k_lo = 128, .k_slice = 128 } };
+        const plan = try fitq_common.ResolvedMatrixPlan.resolve(meta, shard, v2_codec_opts);
+        try std.testing.expect(plan.needs_reencode_plain8);
+
+        const qbuf = try allocator.alloc(u8, plan.qdataLen());
+        defer allocator.free(qbuf);
+        const sbuf = try allocator.alloc(u8, plan.effScaleLen());
+        defer allocator.free(sbuf);
+        plan.encodeF32SliceToPlain8Buffers(full_f32, qbuf, sbuf);
+        const got = try allocator.alloc(f32, @as(usize, plan.r_out) * plan.k_out);
+        defer allocator.free(got);
+        const scr = try allocator.alloc(f64, got.len);
+        defer allocator.free(scr);
+        fitq2.decodeMatrixOriginal(null, qbuf, sbuf, &.{}, &.{}, plan.r_out, plan.k_out, plan.rot_in, plan.rot_out, 1.0, got, scr);
+
+        var dot: f64 = 0.0;
+        var na: f64 = 0.0;
+        var nb: f64 = 0.0;
+        for (0..plan.r_out) |r| {
+            for (0..128) |col| {
+                const a: f64 = full_f32[r * 512 + 128 + col];
+                const b: f64 = got[r * 128 + col];
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+        }
+        const cos = dot / (@sqrt(na) * @sqrt(nb));
+        try std.testing.expect(cos > 0.9999);
     }
 }

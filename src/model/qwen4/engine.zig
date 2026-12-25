@@ -913,7 +913,11 @@ pub const Qwen4Engine = struct {
                     max_hd = @max(max_hd, @as(usize, @intCast(p.ngram_spec.head_dim)));
                 }
             }
-            disk_ple_reader = try ngram.DiskPleReader.init(allocator, w_r0.stream.?.fd, max_hd);
+            const default_fd: util.Fd = if (w_r0.stream) |s| s.fd else blk_fd: {
+                if (w_r0.ple_fds.len == 0) return error.InvalidArgs;
+                break :blk_fd w_r0.ple_fds[0];
+            };
+            disk_ple_reader = try ngram.DiskPleReader.init(allocator, default_fd, max_hd);
         }
         errdefer if (disk_ple_reader) |*dr| dr.deinit();
 

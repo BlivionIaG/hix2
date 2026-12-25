@@ -47,6 +47,15 @@ pub const DirectU8View = struct {
     scale_is_f32: bool,
 };
 
+pub const DiskU8Loc = struct {
+    shard_idx: usize,
+    u8_file_off: u64,
+    scale_shard_idx: usize,
+    scale_file_off: u64,
+    scale_is_f32: bool,
+    xor_mask: u8,
+};
+
 pub const RecordMeta = struct {
     name: []const u8,
     kind: MatrixKind,
@@ -69,6 +78,7 @@ pub const RecordMeta = struct {
     out_signs_bytes: []const u8 = &.{},
     signs_bits_bytes: []const u8 = &.{},
     direct_u8: ?DirectU8View = null,
+    disk_u8: ?DiskU8Loc = null,
 };
 
 pub const CodecOptions = struct {
@@ -605,6 +615,10 @@ pub fn measurePageBytesPerLayer(
     return pb_per_layer;
 }
 
+pub fn hasMtpRecords(comptime SourceT: type, src: *const SourceT) bool {
+    return src.hasRecord("mtp.fc_embedding.weight") or src.hasRecord("mtp.fc_embedding");
+}
+
 pub fn estimateArenaBytes(
     comptime SourceT: type,
     src: *const SourceT,
@@ -647,7 +661,8 @@ pub fn estimateArenaBytes(
     const emb_extra = @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4;
     const sign_bytes: u64 = @as(u64, mc.hidden_size) / 4 * 256;
     const desc_bytes: u64 = (n_matrices + @as(u64, mc.num_hidden_layers) * @as(u64, mc.n_routed_experts) * 2 + 64) * 128;
-    return @max(base_tp + hc_bytes + emb_extra + sign_bytes + desc_bytes + 64 * 1024 * 1024, 64 * 1024 * 1024);
+    const mtp_bytes: u64 = if (hasMtpRecords(SourceT, src)) types.Qwen4MtpWeights.computeWeightVramBytes(mc, @max(@as(u32, 1), tp_world)) + 64 * 1024 else 0;
+    return @max(base_tp + hc_bytes + emb_extra + sign_bytes + desc_bytes + mtp_bytes + 64 * 1024 * 1024, 64 * 1024 * 1024);
 }
 
 pub fn readVramInfoFromSource(
@@ -686,7 +701,7 @@ pub fn readVramInfoFromSource(
         .embed_bytes = emb_est_bytes,
         .min_moe_pool_bytes = min_moe_pool_per_slot_bytes * min_moe_top_k,
         .min_moe_pool_per_slot_bytes = min_moe_pool_per_slot_bytes,
-        .has_mtp = false,
+        .has_mtp = hasMtpRecords(SourceT, src),
     };
 }
 
@@ -767,6 +782,104 @@ fn fillU8AndF16ScaleFromDirect(
     }
 }
 
+const PleDiskState = struct {
+    allocator: std.mem.Allocator,
+    fd_map: std.AutoHashMap(usize, util.Fd),
+    cache_fd: ?util.Fd = null,
+    cache_off: u64 = 0,
+
+    fn init(allocator: std.mem.Allocator) PleDiskState {
+        return .{
+            .allocator = allocator,
+            .fd_map = std.AutoHashMap(usize, util.Fd).init(allocator),
+        };
+    }
+
+    fn deinitCloseOnErr(self: *PleDiskState) void {
+        var it = self.fd_map.valueIterator();
+        while (it.next()) |fd| util.closeFd(fd.*);
+        self.fd_map.deinit();
+        if (self.cache_fd) |cfd| util.closeFd(cfd);
+    }
+
+    fn getOrOpenShardFd(self: *PleDiskState, comptime SourceT: type, src: *const SourceT, shard_idx: usize) !util.Fd {
+        if (self.fd_map.get(shard_idx)) |fd| return fd;
+        const fd = try src.openPleShardFd(self.allocator, shard_idx);
+        errdefer util.closeFd(fd);
+        try self.fd_map.put(shard_idx, fd);
+        return fd;
+    }
+
+    fn ensureCacheFd(self: *PleDiskState, dir_hint: []const u8) !util.Fd {
+        if (self.cache_fd) |cfd| return cfd;
+        var pbuf: [512]u8 = undefined;
+        const t_now: u64 = @truncate(@as(u128, @bitCast(util.nowNs())));
+        const base = if (dir_hint.len > 0 and dir_hint.len + 48 < pbuf.len) dir_hint else "/tmp";
+        const path = try std.fmt.bufPrint(&pbuf, "{s}/.hix2_fitq_ple_{d}.cache", .{ base, t_now });
+        const path_z = try std.posix.toPosixPath(path);
+        const fd = try util.openFd(&path_z, .rdwr_creat_trunc, 0o600);
+        util.unlinkZ(&path_z);
+        self.cache_fd = fd;
+        return fd;
+    }
+
+    fn appendFallbackRowCache(self: *PleDiskState, dir_hint: []const u8, i8_bytes: []const u8, sc_bytes: []const u8) !struct { fd: util.Fd, i8_off: u64, sc_off: u64 } {
+        const fd = try self.ensureCacheFd(dir_hint);
+        const i8_off = self.cache_off;
+        try util.writeAllFd(fd, i8_bytes);
+        const sc_off = i8_off + i8_bytes.len;
+        try util.writeAllFd(fd, sc_bytes);
+        self.cache_off = sc_off + sc_bytes.len;
+        return .{ .fd = fd, .i8_off = i8_off, .sc_off = sc_off };
+    }
+
+    fn takeOwnedFds(self: *PleDiskState) ![]util.Fd {
+        const n = self.fd_map.count() + @intFromBool(self.cache_fd != null);
+        if (n == 0) {
+            self.fd_map.deinit();
+            return &.{};
+        }
+        const out = try self.allocator.alloc(util.Fd, n);
+        var idx: usize = 0;
+        var it = self.fd_map.valueIterator();
+        while (it.next()) |fd| {
+            out[idx] = fd.*;
+            idx += 1;
+        }
+        if (self.cache_fd) |cfd| {
+            out[idx] = cfd;
+            self.cache_fd = null;
+        }
+        self.fd_map.deinit();
+        return out;
+    }
+};
+
+fn quantizeF32RowsSliceToMtpW8Buffers(
+    vals: []const f32,
+    total_cols: usize,
+    row_off: usize,
+    row_cnt: usize,
+    col_off: usize,
+    col_cnt: usize,
+    dst_u8: []u8,
+    dst_sc: []f32,
+) void {
+    for (0..row_cnt) |r_i| {
+        const row = vals[(row_off + r_i) * total_cols + col_off ..][0..col_cnt];
+        var amax: f32 = 0.0;
+        for (row) |v| amax = @max(amax, @abs(v));
+        const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+        dst_sc[r_i] = sc;
+        const dst_row = dst_u8[r_i * col_cnt ..][0..col_cnt];
+        for (row, 0..) |v, c_i| {
+            const qi: i32 = @intFromFloat(std.math.clamp(@round(v * inv), -127.0, 127.0));
+            dst_row[c_i] = @intCast(qi + 128);
+        }
+    }
+}
+
 pub fn loadQwen4WeightsFromSource(
     comptime SourceT: type,
     allocator: std.mem.Allocator,
@@ -789,8 +902,10 @@ pub fn loadQwen4WeightsFromSource(
     try mc.validateMoeTopkOverride();
 
     const offload_moe = cfg.moeOffloadEnabled();
-    if (cfg.ple_storage == .disk) return error.UnsupportedQuantMethod;
-    if (cfg.mtp_model_path != null or cfg.speculator_mode == .mtp) return error.UnsupportedQuantMethod;
+    if (cfg.mtp_model_path != null) return error.UnsupportedQuantMethod;
+    const has_mtp_in_src = hasMtpRecords(SourceT, src);
+    if (cfg.speculator_mode == .mtp and !has_mtp_in_src) return error.MissingMtpWeights;
+    const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and has_mtp_in_src;
     const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
     const allow_hc_shard = cfg.hc_sharded_opt orelse offload_moe;
     const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
@@ -848,12 +963,6 @@ pub fn loadQwen4WeightsFromSource(
         @as(u64, cfg.kv_offload_ram_mb) * 1024 * 1024 +
         (if (offload_moe and cfg.moe_offload_disk_path != null) @as(u64, 4) * 1024 * 1024 * 1024 else 0);
     const ple_mode_est = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes_est, ple_reserved_ram_bytes);
-    if (tp_rank == 0 and cfg.ple_storage == .auto and ple_total_bytes_est > 0 and ple_mode_est == .disk) {
-        std.log.warn(
-            "{s}_loader: ple_storage=auto resolved to disk (ple_mib={d} reserved_mib={d}), but disk PLE is not supported; keeping PLE in RAM",
-            .{ opts.tag, ple_total_bytes_est / (1024 * 1024), ple_reserved_ram_bytes / (1024 * 1024) },
-        );
-    }
 
     const emb_fitq_bytes: u64 = if (cfg.host_embed)
         @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4
@@ -1383,6 +1492,199 @@ pub fn loadQwen4WeightsFromSource(
             }
             return try self.uploadEmbedBytes(i8_buf, std.mem.sliceAsBytes(sc_buf));
         }
+
+        fn uploadMtpF16(self: *@This(), candidates: []const []const u8, expected_elems: usize) !arena_mod.VramSlice {
+            const name = try self.requireFirstRecord(candidates);
+            const f16_vals = try self.decodeToF16Alloc(name);
+            defer self.allocator.free(f16_vals);
+            if (f16_vals.len != expected_elems) return error.ShapeMismatch;
+            return try self.uploadSlice(std.mem.sliceAsBytes(f16_vals), 128);
+        }
+
+        fn uploadMtpW8Sliced(
+            self: *@This(),
+            candidates: []const []const u8,
+            total_rows: usize,
+            total_cols: usize,
+            row_off: usize,
+            row_cnt: usize,
+            col_off: usize,
+            col_cnt: usize,
+        ) !types.MtpW8Weight {
+            const name = try self.requireFirstRecord(candidates);
+            const f32_vals = try self.src.decodeToF32Alloc(self.allocator, name);
+            defer self.allocator.free(f32_vals);
+            if (f32_vals.len != total_rows * total_cols) return error.ShapeMismatch;
+            if (row_off + row_cnt > total_rows or col_off + col_cnt > total_cols) return error.ShapeMismatch;
+            const q_u8 = try self.allocator.alloc(u8, row_cnt * col_cnt);
+            defer self.allocator.free(q_u8);
+            const scales = try self.allocator.alloc(f32, row_cnt);
+            defer self.allocator.free(scales);
+            quantizeF32RowsSliceToMtpW8Buffers(f32_vals, total_cols, row_off, row_cnt, col_off, col_cnt, q_u8, scales);
+            return .{
+                .q_u8 = try self.uploadSlice(q_u8, 256),
+                .row_scale = try self.uploadSlice(std.mem.sliceAsBytes(scales), 256),
+                .rows = @intCast(row_cnt),
+                .cols = @intCast(col_cnt),
+            };
+        }
+
+        fn uploadMtpExpertsW13W8(
+            self: *@This(),
+            n_exp: usize,
+            inter: usize,
+            H_dim: usize,
+            part_off: usize,
+            inter_local: usize,
+        ) !types.MtpW8Weight {
+            const q_u8 = try self.allocator.alloc(u8, n_exp * 2 * inter_local * H_dim);
+            defer self.allocator.free(q_u8);
+            const scales = try self.allocator.alloc(f32, n_exp * 2 * inter_local);
+            defer self.allocator.free(scales);
+
+            var ebuf: [128]u8 = undefined;
+            const e0_a = try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.0.gate_up", .{});
+            var ebuf2: [128]u8 = undefined;
+            const e0_b = try std.fmt.bufPrint(&ebuf2, "mtp.layers.0.mlp.experts.0.gate_up.weight", .{});
+            if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
+                const use_weight_suffix = self.src.hasRecord(e0_b);
+                for (0..n_exp) |e| {
+                    const ename = if (use_weight_suffix)
+                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.gate_up.weight", .{e})
+                    else
+                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.gate_up", .{e});
+                    const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
+                    defer self.allocator.free(f32_vals);
+                    if (f32_vals.len != 2 * inter * H_dim) return error.ShapeMismatch;
+                    const dst_row0 = e * 2 * inter_local;
+                    quantizeF32RowsSliceToMtpW8Buffers(f32_vals, H_dim, part_off, inter_local, 0, H_dim, q_u8[dst_row0 * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0..][0..inter_local]);
+                    quantizeF32RowsSliceToMtpW8Buffers(f32_vals, H_dim, inter + part_off, inter_local, 0, H_dim, q_u8[(dst_row0 + inter_local) * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0 + inter_local ..][0..inter_local]);
+                }
+            } else {
+                const ename = try self.requireFirstRecord(&.{ "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13" });
+                const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
+                defer self.allocator.free(f32_vals);
+                if (f32_vals.len != n_exp * 2 * inter * H_dim) return error.ShapeMismatch;
+                for (0..n_exp) |e| {
+                    const src_e = f32_vals[e * 2 * inter * H_dim ..][0 .. 2 * inter * H_dim];
+                    const dst_row0 = e * 2 * inter_local;
+                    quantizeF32RowsSliceToMtpW8Buffers(src_e, H_dim, part_off, inter_local, 0, H_dim, q_u8[dst_row0 * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0..][0..inter_local]);
+                    quantizeF32RowsSliceToMtpW8Buffers(src_e, H_dim, inter + part_off, inter_local, 0, H_dim, q_u8[(dst_row0 + inter_local) * H_dim ..][0 .. inter_local * H_dim], scales[dst_row0 + inter_local ..][0..inter_local]);
+                }
+            }
+            return .{
+                .q_u8 = try self.uploadSlice(q_u8, 256),
+                .row_scale = try self.uploadSlice(std.mem.sliceAsBytes(scales), 256),
+                .rows = @intCast(n_exp * 2 * inter_local),
+                .cols = @intCast(H_dim),
+            };
+        }
+
+        fn uploadMtpExpertsW2W8(
+            self: *@This(),
+            n_exp: usize,
+            H_dim: usize,
+            inter: usize,
+            k_lo: usize,
+            inter_local: usize,
+        ) !types.MtpW8Weight {
+            const q_u8 = try self.allocator.alloc(u8, n_exp * H_dim * inter_local);
+            defer self.allocator.free(q_u8);
+            const scales = try self.allocator.alloc(f32, n_exp * H_dim);
+            defer self.allocator.free(scales);
+
+            var ebuf: [128]u8 = undefined;
+            const e0_a = try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.0.down", .{});
+            var ebuf2: [128]u8 = undefined;
+            const e0_b = try std.fmt.bufPrint(&ebuf2, "mtp.layers.0.mlp.experts.0.down.weight", .{});
+            if (self.src.hasRecord(e0_a) or self.src.hasRecord(e0_b)) {
+                const use_weight_suffix = self.src.hasRecord(e0_b);
+                for (0..n_exp) |e| {
+                    const ename = if (use_weight_suffix)
+                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.down.weight", .{e})
+                    else
+                        try std.fmt.bufPrint(&ebuf, "mtp.layers.0.mlp.experts.{d}.down", .{e});
+                    const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
+                    defer self.allocator.free(f32_vals);
+                    if (f32_vals.len != H_dim * inter) return error.ShapeMismatch;
+                    const dst_row0 = e * H_dim;
+                    quantizeF32RowsSliceToMtpW8Buffers(f32_vals, inter, 0, H_dim, k_lo, inter_local, q_u8[dst_row0 * inter_local ..][0 .. H_dim * inter_local], scales[dst_row0..][0..H_dim]);
+                }
+            } else {
+                const ename = try self.requireFirstRecord(&.{ "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2" });
+                const f32_vals = try self.src.decodeToF32Alloc(self.allocator, ename);
+                defer self.allocator.free(f32_vals);
+                if (f32_vals.len != n_exp * H_dim * inter) return error.ShapeMismatch;
+                for (0..n_exp) |e| {
+                    const src_e = f32_vals[e * H_dim * inter ..][0 .. H_dim * inter];
+                    const dst_row0 = e * H_dim;
+                    quantizeF32RowsSliceToMtpW8Buffers(src_e, inter, 0, H_dim, k_lo, inter_local, q_u8[dst_row0 * inter_local ..][0 .. H_dim * inter_local], scales[dst_row0..][0..H_dim]);
+                }
+            }
+            return .{
+                .q_u8 = try self.uploadSlice(q_u8, 256),
+                .row_scale = try self.uploadSlice(std.mem.sliceAsBytes(scales), 256),
+                .rows = @intCast(n_exp * H_dim),
+                .cols = @intCast(inter_local),
+            };
+        }
+
+        fn loadMtpWeights(self: *@This()) !types.Qwen4MtpWeights {
+            const H_m: usize = @intCast(self.mc.hidden_size);
+            const HC_m: usize = @intCast(self.mc.hc_count);
+            const HCH_m: usize = HC_m * H_m;
+            const R_hc_m: usize = @intCast(self.mc.hc_lowrank);
+            const h_q_m: usize = @intCast(self.mc.num_attention_heads);
+            const h_kv_m: usize = @intCast(self.mc.num_key_value_heads);
+            const D_m: usize = @intCast(self.mc.head_dim);
+            const i_h_m: usize = @intCast(self.mc.indexer_n_heads);
+            const i_d_m: usize = @intCast(self.mc.indexer_head_dim);
+            const n_exp_m: usize = @intCast(self.mc.n_routed_experts);
+            const inter_m: usize = @intCast(self.mc.intermediate_size);
+            const sh_inter_m: usize = @intCast(self.mc.shared_expert_intermediate_size);
+
+            return .{
+                .pre_fc_norm_embedding = try self.uploadMtpF16(&.{ "mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_embedding" }, H_m),
+                .pre_fc_norm_hidden = try self.uploadMtpF16(&.{ "mtp.pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_hidden" }, HCH_m),
+                .fc_embedding = try self.uploadMtpW8Sliced(&.{ "mtp.fc_embedding.weight", "mtp.fc_embedding" }, H_m, H_m, 0, H_m, 0, H_m),
+                .fc_hidden = try self.uploadMtpW8Sliced(&.{ "mtp.fc_hidden.weight", "mtp.fc_hidden" }, H_m, H_m, 0, H_m, 0, H_m),
+                .final_hc = .{
+                    .norm = try self.uploadMtpF16(&.{ "mtp.hyper_connection_mixer.hc_norm.weight", "mtp.final_hc.norm" }, HCH_m),
+                    .down = try self.uploadMtpF16(&.{ "mtp.hyper_connection_mixer.input_mix_weight_down.weight", "mtp.final_hc.down" }, R_hc_m * HCH_m),
+                    .up = try self.uploadMtpF16(&.{ "mtp.hyper_connection_mixer.input_mix_weight_up.weight", "mtp.final_hc.up" }, HCH_m * R_hc_m),
+                    .inj = .{ .va = 0, .offset = 0, .size = 0 },
+                },
+                .attn_hc = .{
+                    .norm = try self.uploadMtpF16(&.{ "mtp.layers.0.attn_hyper_connection.hc_norm.weight", "mtp.L0.attn_hc.norm" }, HCH_m),
+                    .down = try self.uploadMtpF16(&.{ "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", "mtp.L0.attn_hc.down" }, R_hc_m * HCH_m),
+                    .up = try self.uploadMtpF16(&.{ "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", "mtp.L0.attn_hc.up" }, HCH_m * R_hc_m),
+                    .inj = try self.uploadMtpF16(&.{ "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", "mtp.L0.attn_hc.inj" }, HC_m * HCH_m),
+                },
+                .mlp_hc = .{
+                    .norm = try self.uploadMtpF16(&.{ "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", "mtp.L0.mlp_hc.norm" }, HCH_m),
+                    .down = try self.uploadMtpF16(&.{ "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", "mtp.L0.mlp_hc.down" }, R_hc_m * HCH_m),
+                    .up = try self.uploadMtpF16(&.{ "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", "mtp.L0.mlp_hc.up" }, HCH_m * R_hc_m),
+                    .inj = try self.uploadMtpF16(&.{ "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", "mtp.L0.mlp_hc.inj" }, HC_m * HCH_m),
+                },
+                .q_proj = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.self_attn.q_proj.weight", "mtp.L0.qsa.q" }, 2 * h_q_m * D_m, H_m, self.sh.qsa_q_row_off, self.sh.qsa_q_rows_local, 0, H_m),
+                .k_proj = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.self_attn.k_proj.weight", "mtp.L0.qsa.k" }, h_kv_m * D_m, H_m, self.sh.qsa_kv_row_off, self.sh.qsa_kv_rows_local, 0, H_m),
+                .v_proj = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.self_attn.v_proj.weight", "mtp.L0.qsa.v" }, h_kv_m * D_m, H_m, self.sh.qsa_kv_row_off, self.sh.qsa_kv_rows_local, 0, H_m),
+                .o_proj = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.self_attn.o_proj.weight", "mtp.L0.qsa.o" }, H_m, h_q_m * D_m, 0, H_m, self.sh.qsa_o_k_lo, self.sh.qsa_o_k_slice),
+                .q_norm = try self.uploadMtpF16(&.{ "mtp.layers.0.self_attn.q_norm.weight", "mtp.L0.qsa.q_norm" }, D_m),
+                .k_norm = try self.uploadMtpF16(&.{ "mtp.layers.0.self_attn.k_norm.weight", "mtp.L0.qsa.k_norm" }, D_m),
+                .idx_qk = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", "mtp.L0.qsa.idx_qk" }, (i_h_m + 1) * i_d_m, H_m, 0, (i_h_m + 1) * i_d_m, 0, H_m),
+                .idx_q_ln = try self.uploadMtpF16(&.{ "mtp.layers.0.self_attn.indexer.q_layernorm.weight", "mtp.L0.qsa.idx_q_ln" }, i_d_m),
+                .idx_k_ln = try self.uploadMtpF16(&.{ "mtp.layers.0.self_attn.indexer.k_layernorm.weight", "mtp.L0.qsa.idx_k_ln" }, i_d_m),
+                .moe_gate = try self.uploadMtpF16(&.{ "mtp.layers.0.mlp.gate.weight", "mtp.L0.moe.gate" }, n_exp_m * H_m),
+                .sh_gate_w = try self.uploadMtpF16(&.{ "mtp.layers.0.mlp.shared_expert_gate.weight", "mtp.L0.moe.sh_gate_w" }, H_m),
+                .sh_gate = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.mlp.shared_expert.gate_proj.weight", "mtp.L0.moe.sh_gate" }, sh_inter_m, H_m, self.sh.moe_sh_off, self.sh.sh_inter_local, 0, H_m),
+                .sh_up = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.mlp.shared_expert.up_proj.weight", "mtp.L0.moe.sh_up" }, sh_inter_m, H_m, self.sh.moe_sh_off, self.sh.sh_inter_local, 0, H_m),
+                .sh_down = try self.uploadMtpW8Sliced(&.{ "mtp.layers.0.mlp.shared_expert.down_proj.weight", "mtp.L0.moe.sh_down" }, H_m, sh_inter_m, 0, H_m, self.sh.moe_sh_off, self.sh.sh_inter_local),
+                .experts_w13 = try self.uploadMtpExpertsW13W8(n_exp_m, inter_m, H_m, self.sh.tp_moe_off, self.sh.tp_inter_local),
+                .experts_w2 = try self.uploadMtpExpertsW2W8(n_exp_m, H_m, inter_m, self.sh.tp_moe_off, self.sh.tp_inter_local),
+                .lm_head_q4 = null,
+            };
+        }
     };
 
     const LayerCopyCtx = struct {
@@ -1458,6 +1760,10 @@ pub fn loadQwen4WeightsFromSource(
         .row_shard = .{ .row_lo = sh.lm_block_lo * 64, .row_count = sh.vocab_local },
     });
 
+    var ple_disk = PleDiskState.init(allocator);
+    var ple_fds_owned = false;
+    errdefer if (!ple_fds_owned) ple_disk.deinitCloseOnErr();
+
     var num_ple_layers: usize = 0;
     var ple_total_bytes: u64 = 0;
     var num_gdn_layers: usize = 0;
@@ -1498,51 +1804,106 @@ pub fn loadQwen4WeightsFromSource(
             const head_dim: u32 = if (mults.len > 0) mc.ple_embed_dim / @as(u32, @intCast(offs.len)) else 128;
             const spec = ngram.computeTableSpec(vszs, @intCast(n_parts), mc.make_ngram_vocab_size_divisible_by, head_dim);
 
-            var views = try allocator.alloc(ngram.ShardInt8View, if (tp_rank > 0) 0 else n_parts);
-            errdefer if (!ple_owned) allocator.free(views);
-            var i8_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
-            errdefer if (!ple_owned) allocator.free(i8_allocs);
-            var sc_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
-            errdefer if (!ple_owned) allocator.free(sc_allocs);
-
-            var loaded_sh: usize = 0;
-            errdefer if (!ple_owned) {
-                for (0..loaded_sh) |si| {
-                    allocator.free(i8_allocs[si]);
-                    allocator.free(sc_allocs[si]);
-                }
-            };
-            if (tp_rank == 0) {
-                for (0..n_parts) |s| {
-                    const sname = try std.fmt.bufPrint(&nbuf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ nm.layers, l, s });
-                    const smeta = try src.lookupMeta(sname);
-                    if (smeta.rank != 2 or smeta.shape[0] == 0 or smeta.shape[1] != head_dim) return error.InvalidFitqShape;
-                    const rows: usize = smeta.shape[0];
-                    const i8_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * head_dim);
-                    errdefer allocator.free(i8_buf);
-                    const sc_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * 2);
-                    errdefer allocator.free(sc_buf);
-
-                    const sc_u16 = @as([*]u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows];
-                    if (smeta.direct_u8) |du| {
-                        fillU8AndF16ScaleFromDirect(du, rows, head_dim, i8_buf, sc_u16);
-                    } else {
-                        const f32_rows = try src.decodeToF32Alloc(allocator, sname);
-                        defer allocator.free(f32_rows);
-                        for (0..rows) |r| {
-                            sc_u16[r] = quantizeRowI8WithF16Scale(f32_rows[r * head_dim ..][0..head_dim], i8_buf[r * head_dim ..][0..head_dim]);
+            var backing: @TypeOf(lw.ple.?.ngram_backing) = undefined;
+            if (ple_mode_est == .disk) {
+                const descs = try allocator.alloc(ngram.ShardDiskDesc, if (tp_rank > 0) 0 else n_parts);
+                errdefer if (!ple_owned) allocator.free(descs);
+                if (tp_rank == 0) {
+                    for (0..n_parts) |s| {
+                        const sname = try std.fmt.bufPrint(&nbuf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ nm.layers, l, s });
+                        const smeta = try src.lookupMeta(sname);
+                        if (smeta.rank != 2 or smeta.shape[0] == 0 or smeta.shape[1] != head_dim) return error.InvalidFitqShape;
+                        const rows: usize = smeta.shape[0];
+                        if (smeta.disk_u8) |dl| {
+                            const i8_fd = try ple_disk.getOrOpenShardFd(SourceT, src, dl.shard_idx);
+                            const sc_fd = try ple_disk.getOrOpenShardFd(SourceT, src, dl.scale_shard_idx);
+                            descs[s] = .{
+                                .rows = rows,
+                                .i8_file_off = dl.u8_file_off,
+                                .scale_file_off = dl.scale_file_off,
+                                .i8_fd = i8_fd,
+                                .scale_fd = sc_fd,
+                                .xor_mask = dl.xor_mask,
+                                .scale_is_f32 = dl.scale_is_f32,
+                            };
+                        } else {
+                            const i8_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * head_dim);
+                            defer allocator.free(i8_buf);
+                            const sc_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * 2);
+                            defer allocator.free(sc_buf);
+                            const sc_u16 = @as([*]u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows];
+                            if (smeta.direct_u8) |du| {
+                                fillU8AndF16ScaleFromDirect(du, rows, head_dim, i8_buf, sc_u16);
+                            } else {
+                                const f32_rows = try src.decodeToF32Alloc(allocator, sname);
+                                defer allocator.free(f32_rows);
+                                for (0..rows) |r| {
+                                    sc_u16[r] = quantizeRowI8WithF16Scale(f32_rows[r * head_dim ..][0..head_dim], i8_buf[r * head_dim ..][0..head_dim]);
+                                }
+                            }
+                            const app = try ple_disk.appendFallbackRowCache(src.pleCacheDir(), i8_buf, sc_buf);
+                            descs[s] = .{
+                                .rows = rows,
+                                .i8_file_off = app.i8_off,
+                                .scale_file_off = app.sc_off,
+                                .i8_fd = app.fd,
+                                .scale_fd = app.fd,
+                                .xor_mask = 0,
+                                .scale_is_f32 = false,
+                            };
                         }
+                        ple_total_bytes += rows * head_dim + rows * 2;
                     }
-                    i8_allocs[s] = i8_buf;
-                    sc_allocs[s] = sc_buf;
-                    loaded_sh = s + 1;
-                    ple_total_bytes += i8_buf.len + sc_buf.len;
-                    views[s] = .{
-                        .rows = rows,
-                        .row_i8 = @as([*]const i8, @ptrCast(i8_buf.ptr))[0..i8_buf.len],
-                        .row_scale_f16 = sc_u16,
-                    };
                 }
+                backing = .{ .disk = descs };
+            } else {
+                var views = try allocator.alloc(ngram.ShardInt8View, if (tp_rank > 0) 0 else n_parts);
+                errdefer if (!ple_owned) allocator.free(views);
+                var i8_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
+                errdefer if (!ple_owned) allocator.free(i8_allocs);
+                var sc_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
+                errdefer if (!ple_owned) allocator.free(sc_allocs);
+
+                var loaded_sh: usize = 0;
+                errdefer if (!ple_owned) {
+                    for (0..loaded_sh) |si| {
+                        allocator.free(i8_allocs[si]);
+                        allocator.free(sc_allocs[si]);
+                    }
+                };
+                if (tp_rank == 0) {
+                    for (0..n_parts) |s| {
+                        const sname = try std.fmt.bufPrint(&nbuf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ nm.layers, l, s });
+                        const smeta = try src.lookupMeta(sname);
+                        if (smeta.rank != 2 or smeta.shape[0] == 0 or smeta.shape[1] != head_dim) return error.InvalidFitqShape;
+                        const rows: usize = smeta.shape[0];
+                        const i8_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * head_dim);
+                        errdefer allocator.free(i8_buf);
+                        const sc_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * 2);
+                        errdefer allocator.free(sc_buf);
+
+                        const sc_u16 = @as([*]u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows];
+                        if (smeta.direct_u8) |du| {
+                            fillU8AndF16ScaleFromDirect(du, rows, head_dim, i8_buf, sc_u16);
+                        } else {
+                            const f32_rows = try src.decodeToF32Alloc(allocator, sname);
+                            defer allocator.free(f32_rows);
+                            for (0..rows) |r| {
+                                sc_u16[r] = quantizeRowI8WithF16Scale(f32_rows[r * head_dim ..][0..head_dim], i8_buf[r * head_dim ..][0..head_dim]);
+                            }
+                        }
+                        i8_allocs[s] = i8_buf;
+                        sc_allocs[s] = sc_buf;
+                        loaded_sh = s + 1;
+                        ple_total_bytes += i8_buf.len + sc_buf.len;
+                        views[s] = .{
+                            .rows = rows,
+                            .row_i8 = @as([*]const i8, @ptrCast(i8_buf.ptr))[0..i8_buf.len],
+                            .row_scale_f16 = sc_u16,
+                        };
+                    }
+                }
+                backing = .{ .ram = .{ .views = views, .i8_allocs = i8_allocs, .scale_allocs = sc_allocs } };
             }
 
             lw.ple = .{
@@ -1556,7 +1917,7 @@ pub fn loadQwen4WeightsFromSource(
                 .ngram_offsets = offs,
                 .ngram_vocab_sizes = vszs,
                 .ngram_spec = spec,
-                .ngram_backing = .{ .ram = .{ .views = views, .i8_allocs = i8_allocs, .scale_allocs = sc_allocs } },
+                .ngram_backing = backing,
             };
             ple_owned = true;
             lw.ple_idx = num_ple_layers;
@@ -1688,6 +2049,11 @@ pub fn loadQwen4WeightsFromSource(
         layer_committed = true;
     }
 
+    const mtp_weights: ?types.Qwen4MtpWeights = if (load_mtp) try ctx.loadMtpWeights() else null;
+    const ple_fds = try ple_disk.takeOwnedFds();
+    ple_fds_owned = true;
+    const eff_ple_storage: ngram.PleStorageMode = if (num_ple_layers > 0) ple_mode_est else .ram;
+
     const tot_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_total0));
     const open_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_open0));
     return .{
@@ -1708,14 +2074,15 @@ pub fn loadQwen4WeightsFromSource(
             .upload_ns = ctx.upload_ns,
             .rank_total_ns = tot_ns,
         },
-        .ple_storage = .ram,
+        .ple_storage = eff_ple_storage,
         .ple_total_bytes = ple_total_bytes,
+        .ple_fds = ple_fds,
         .weights_arena = weights_arena,
         .is_real_weights = num_layers >= 40,
         .has_vision = false,
         .host_embed = cfg.host_embed,
         .host_embed_buf = ctx.host_embed_buf,
-        .mtp = null,
+        .mtp = mtp_weights,
         .embed_row_i8 = emb.i8_sl,
         .embed_row_scale = emb.sc_sl,
         .final_hc_norm = final_hc_norm,
