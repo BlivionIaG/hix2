@@ -1340,10 +1340,8 @@ fn testFitq2SortedMoeBm64Case(
         .is_f32 = 0,
     };
     try device.submitKernelEx(q, fk.unrot_out, .{ (n_rows + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_args), null, .{ .release = .system });
-    if (sig.* != null) {
-        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
-        try device.waitSignal(q, sig, 5_000_000_000);
-    }
+    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+    try device.waitSignal(q, sig, 5_000_000_000);
 
     const got16 = try allocator.alloc(u16, @as(usize, pairs) * n_rows);
     defer allocator.free(got16);
@@ -1858,7 +1856,7 @@ fn runFitq2OffloadMoePass(
                 var pos = start_e;
                 while (pos < srt_len) : (pos += tile_bm) {
                     const cnt = @min(tile_bm, srt_len - pos);
-                    ctas[n_ctas] = .{ .eid = @intCast(eid), .start = pos, .count = cnt };
+                    ctas[n_ctas] = .{ .eid = @intCast(eid), .start = @intCast(pos), .count = @intCast(cnt) };
                     n_ctas += 1;
                 }
             }
