@@ -247,10 +247,14 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 break;
             }
             case kPhV6Dispatch: {
-                uint64_t v6_t0 = 0ull;
+                // Accumulate via mod-2^64 (-= t0 before, += t1 after) so no live
+                // 64-bit timestamp spans phase_v6_dispatch_site or the P2P sync.
                 if constexpr (EnableProfile) {
                     if (st->profile_va != 0ull && cta == 0u && tid == 0u) {
-                        v6_t0 = gpu_wall_clock64();
+                        const uint32_t s0 = hix2_uniform_u32<false>(lp.v6_site);
+                        if (s0 <= kSiteLmHead) {
+                            reinterpret_cast<G_PTR(uint64_t)>(st->profile_va)[9u + s0] -= gpu_wall_clock64();
+                        }
                     }
                 }
                 phase_v6_dispatch_site<IsTp, MaxM>(lp, smem);
@@ -261,8 +265,9 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 if constexpr (EnableProfile) {
                     if (did_wob_p2p && st_p->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
                         const uint64_t t_now = gpu_wall_clock64();
-                        reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va)[9u + site_p] += (t_now - v6_t0);
-                        v6_t0 = t_now;
+                        G_PTR(uint64_t) prof = reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va);
+                        prof[9u + site_p] += t_now;
+                        prof[20u] -= t_now;
                     }
                 }
                 if constexpr (IsTp) {
@@ -284,7 +289,7 @@ __device__ __forceinline__ void dsv41_megakernel_body(
                 if constexpr (EnableProfile) {
                     if (st_p->profile_va != 0ull && hix2_uniform_u32<false>(lp.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u && site_p <= kSiteLmHead) {
                         const uint32_t p_slot = did_wob_p2p ? 20u : (9u + site_p);
-                        reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va)[p_slot] += (gpu_wall_clock64() - v6_t0);
+                        reinterpret_cast<G_PTR(uint64_t)>(st_p->profile_va)[p_slot] += gpu_wall_clock64();
                     }
                 }
                 if (static_cast<uint32_t>(threadIdx.x) == 0u) {
