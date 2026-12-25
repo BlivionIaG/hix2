@@ -739,8 +739,8 @@ __device__ __forceinline__ float fitq2_gemv_a8_single_body(
 
     const uint32_t k_tiles = k_cols >> 4;
     const uint32_t k_blk = (k_cols + 127u) >> 7;
-    const uint4* __restrict__ xi_v4 =
-        reinterpret_cast<const uint4* __restrict__>(args.x_i8_va) + static_cast<uint64_t>(xrow) * k_tiles;
+    G_CPTR(uint4) __restrict__ xi_v4 =
+        reinterpret_cast<G_CPTR(uint4)>(args.x_i8_va) + static_cast<uint64_t>(xrow) * k_tiles;
 
     using M = Fitq2CodeMeta<CodeId>;
     float acc_f32 = 0.0f;
@@ -749,9 +749,9 @@ __device__ __forceinline__ float fitq2_gemv_a8_single_body(
         const uint32_t lane16 = lane & 15u;
         const uint32_t w_row_half = lane >> 4;
         const uint32_t row_base = rt * 64u + half * 32u + w_row_half * 16u;
-        const uint4* __restrict__ qdata_v4 = reinterpret_cast<const uint4* __restrict__>(qdata_va);
-        const float* __restrict__ xsc_row =
-            reinterpret_cast<const float* __restrict__>(args.x_sc_va) + static_cast<uint64_t>(xrow) * k_blk;
+        G_CPTR(uint4) __restrict__ qdata_v4 = reinterpret_cast<G_CPTR(uint4)>(qdata_va);
+        G_CPTR(float) __restrict__ xsc_row =
+            reinterpret_cast<G_CPTR(float)>(args.x_sc_va) + static_cast<uint64_t>(xrow) * k_blk;
         float my_f32[16] = {};
         for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
             const uint32_t kt0 = kb * 8u;
@@ -789,11 +789,11 @@ __device__ __forceinline__ float fitq2_gemv_a8_single_body(
             if (lane16 == rr) acc_f32 = s;
         }
     } else {
-        const uint32_t* __restrict__ qdata_u32 = reinterpret_cast<const uint32_t* __restrict__>(qdata_va);
-        const float* __restrict__ xsc_row =
-            reinterpret_cast<const float* __restrict__>(args.x_sc_va) + static_cast<uint64_t>(xrow) * k_blk;
-        const int32_t* __restrict__ xsum_row =
-            reinterpret_cast<const int32_t* __restrict__>(args.x_sum_va) + static_cast<uint64_t>(xrow) * k_blk;
+        G_CPTR(uint32_t) __restrict__ qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(qdata_va);
+        G_CPTR(float) __restrict__ xsc_row =
+            reinterpret_cast<G_CPTR(float)>(args.x_sc_va) + static_cast<uint64_t>(xrow) * k_blk;
+        G_CPTR(int32_t) __restrict__ xsum_row =
+            reinterpret_cast<G_CPTR(int32_t)>(args.x_sum_va) + static_cast<uint64_t>(xrow) * k_blk;
         const Fitq2LanePlan plan = fitq2_make_lane_plan<CodeId>(r, half_base);
         if (tile_valid) {
             for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
@@ -892,8 +892,8 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
 
     const uint32_t k_tiles = k_cols >> 4;
     const uint32_t k_blk = (k_cols + 127u) >> 7;
-    const uint32_t* __restrict__ qdata_u32 = reinterpret_cast<const uint32_t* __restrict__>(qdata_va);
-    const uint4* __restrict__ xi_base = reinterpret_cast<const uint4* __restrict__>(args.x_i8_va);
+    G_CPTR(uint32_t) __restrict__ qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(qdata_va);
+    G_CPTR(uint4) __restrict__ xi_base = reinterpret_cast<G_CPTR(uint4)>(args.x_i8_va);
     const Fitq2LanePlan plan = fitq2_make_lane_plan<CodeId>(r, half_base);
 
     for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
@@ -916,8 +916,8 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
                 __builtin_amdgcn_sched_barrier(0);
             }
         }
-        const float* __restrict__ xsc_base = reinterpret_cast<const float* __restrict__>(args.x_sc_va);
-        const int32_t* __restrict__ xsum_base = reinterpret_cast<const int32_t* __restrict__>(args.x_sum_va);
+        G_CPTR(float) __restrict__ xsc_base = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
+        G_CPTR(int32_t) __restrict__ xsum_base = reinterpret_cast<G_CPTR(int32_t)>(args.x_sum_va);
         #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) {
             if (m < m_cnt) {
