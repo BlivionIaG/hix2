@@ -502,6 +502,53 @@ pub fn validateGpuIndex(gpu_idx: u32, device_count: u32) !void {
     if (device_count == 0 or gpu_idx >= device_count) return error.InvalidGpu;
 }
 
+pub fn archSubdirForGfxTarget(gfx_target: u32) ?[]const u8 {
+    if (gfx_target >= 110000 and gfx_target < 120000) return "gfx1100";
+    if (gfx_target >= 100300 and gfx_target < 110000) return "gfx1030";
+    if (gfx_target >= 100100 and gfx_target < 100300) return "gfx1011";
+    return null;
+}
+
+pub fn defaultModuleCandidates(
+    is_metal: bool,
+    gfx_target: u32,
+    buf: *[128]u8,
+) struct { first: []const u8, fallback: ?[]const u8 } {
+    if (is_metal) {
+        return .{ .first = "zig-out/metallib/kv_o1_metal.metallib", .fallback = null };
+    }
+    const flat = "zig-out/hsaco/kv_o1_kir.hsaco";
+    if (archSubdirForGfxTarget(gfx_target)) |arch| {
+        const sub = std.fmt.bufPrint(buf, "zig-out/hsaco/{s}/kv_o1_kir.hsaco", .{arch}) catch {
+            return .{ .first = flat, .fallback = null };
+        };
+        return .{ .first = sub, .fallback = flat };
+    }
+    return .{ .first = flat, .fallback = null };
+}
+
+fn readDefaultOrExplicitModule(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    explicit_path: ?[]const u8,
+    is_metal: bool,
+    gfx_target: u32,
+) ![]u8 {
+    if (explicit_path) |p| {
+        return std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(64 * 1024 * 1024));
+    }
+    var path_buf: [128]u8 = undefined;
+    const cands = defaultModuleCandidates(is_metal, gfx_target, &path_buf);
+    return std.Io.Dir.cwd().readFileAlloc(io, cands.first, alloc, .limited(64 * 1024 * 1024)) catch |err| {
+        if (err == error.FileNotFound) {
+            if (cands.fallback) |fb| {
+                return std.Io.Dir.cwd().readFileAlloc(io, fb, alloc, .limited(64 * 1024 * 1024));
+            }
+        }
+        return err;
+    };
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const alloc = init.gpa;
     const io = init.io;
@@ -538,14 +585,6 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    const default_mod_path = if (use_metal)
-        "zig-out/metallib/kv_o1_metal.metallib"
-    else
-        "zig-out/hsaco/gfx1030/kv_o1_kir.hsaco";
-    const mod_path = opts.mod_path orelse default_mod_path;
-    const mod_bytes = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, alloc, .limited(64 * 1024 * 1024));
-    defer alloc.free(mod_bytes);
-
     var device: hal.DeviceHAL = undefined;
     var backend_name: []const u8 = "unknown";
     var dev_label: []const u8 = "unknown";
@@ -572,6 +611,8 @@ pub fn main(init: std.process.Init) !u8 {
     };
     try validateGpuIndex(0, topo.num_gpus);
     const dev_idx = topo.gpus[0].dev_idx;
+    const mod_bytes = try readDefaultOrExplicitModule(io, alloc, opts.mod_path, use_metal, topo.gpus[0].gfx_target);
+    defer alloc.free(mod_bytes);
     const mod = try device.loadHsaco(dev_idx, mod_bytes);
     const k_sal = try device.getKernel(mod, "hix2_kvo1_salience_score_f32");
     const k_delta = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_f16");
@@ -629,4 +670,27 @@ test "kv-o1-smoke CLI --gpu parsing and validation" {
     try validateGpuIndex(3, 4);
     try std.testing.expectError(error.InvalidGpu, validateGpuIndex(4, 4));
     try std.testing.expectError(error.InvalidGpu, validateGpuIndex(0, 0));
+}
+
+test "kv-o1-smoke default module resolution supports multi-arch and single-arch HSACO" {
+    var buf: [128]u8 = undefined;
+    const metal_c = defaultModuleCandidates(true, hal.METAL_GFX_TARGET, &buf);
+    try std.testing.expectEqualStrings("zig-out/metallib/kv_o1_metal.metallib", metal_c.first);
+    try std.testing.expectEqual(@as(?[]const u8, null), metal_c.fallback);
+
+    const r1_c = defaultModuleCandidates(false, 100101, &buf);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1011/kv_o1_kir.hsaco", r1_c.first);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r1_c.fallback.?);
+
+    const r2_c = defaultModuleCandidates(false, 100300, &buf);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1030/kv_o1_kir.hsaco", r2_c.first);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r2_c.fallback.?);
+
+    const r3_c = defaultModuleCandidates(false, 110000, &buf);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1100/kv_o1_kir.hsaco", r3_c.first);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r3_c.fallback.?);
+
+    const unk_c = defaultModuleCandidates(false, 0, &buf);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", unk_c.first);
+    try std.testing.expectEqual(@as(?[]const u8, null), unk_c.fallback);
 }
