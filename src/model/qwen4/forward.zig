@@ -2047,28 +2047,9 @@ fn submitRoutedW2Unrot(
     H: u32,
     ep_bits: u32,
 ) !void {
-    const has_fitq_rot = lw.moe.w2.isFitq() and (lw.moe.w2.fitq_has_out_rot or lw.moe.w2.fitq_desc0.rot_out > 1);
-    if (lw.moe.w2.desc0.rot_out <= 1 and !has_fitq_rot) return;
+    if (lw.moe.w2.desc0.rot_out <= 1) return;
     const n_exp: u32 = rk.w.mc.n_routed_experts;
-    if (lw.moe.w2.isFitq()) {
-        const is_v2 = lw.moe.w2.isFitq2();
-        if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
-        const fitq_ep_mod: u32 = n_exp | (ep_bits << 8);
-        const ur_fitq = abi.Hix2FitqUnrotOutArgs{
-            .y_va = r_out_va,
-            .out_signs_va = 0,
-            .descs_va = lw.moe.w2.descs.va,
-            .eids_va = rids_va,
-            .n_rows = pairs,
-            .n_cols = H,
-            .rot_out = lw.moe.w2.fitq_desc0.rot_out,
-            .out_stride = H,
-            .expert_mod = fitq_ep_mod,
-            .is_f32 = 0,
-        };
-        const unrot_k = if (is_v2) rk.k.fitq2.unrot_out else rk.k.fitq.unrot_out;
-        try self.device.submitKernelEx(rk.q, unrot_k, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_fitq), null, q_pipe);
-    } else if (lw.moe.w2.isV6()) {
+    if (lw.moe.w2.isV6()) {
         const ur2_v6 = abi.Hix2V6MulRowScaleMoeArgs{
             .inout_va = r_out_va,
             .descs_va = lw.moe.w2.descs.va,
@@ -2102,7 +2083,10 @@ fn shouldDeferWaveW2Unrot(rot_out: u32) bool {
 }
 
 fn shouldDeferWaveW2UnrotHandle(w2: types.V5WeightHandle) bool {
-    return shouldDeferWaveW2Unrot(w2.desc0.rot_out) or (w2.isFitq() and w2.fitq_has_out_rot);
+    // FITQ/FITQ2 stores per-expert out_signs_va inside evictable VRAM slots,
+    // so W2 unrotation must run per wave while that wave's slots remain pinned.
+    if (w2.isFitq()) return false;
+    return shouldDeferWaveW2Unrot(w2.desc0.rot_out);
 }
 
 fn canDeferW2Unrot(
@@ -7384,7 +7368,7 @@ fn finishLayerMoePostRouter(
                         const rk = self.rankAt(r);
                         const lw = &rk.w.layers[l];
                         if (shouldDeferWaveW2UnrotHandle(lw.moe.w2)) {
-                            if (lw.moe.w2.isV6() or lw.moe.w2.isFitq() or use_batched_rids) {
+                            if (lw.moe.w2.isV6() or use_batched_rids) {
                                 if (!use_batched_rids) {
                                     // Unbatched waves reuse scratch.rids; wait for the last wave before restoring host_rids.
                                     try self.device.submitBarrier(rk.q, &.{}, rk.sig);
@@ -10029,10 +10013,22 @@ test "computeV6GemvUseSlc streams cold >96 MiB weights and preserves L3-resident
     try std.testing.expectEqual(hi2_cache_hint.HI2V6_CACHE_HINT_DLC_BYPASS_MALL, computeV6GemvUseSlcQuantWithMode(gfx1030_target, 4, 248320, 4096, 64, .on));
 }
 
-test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1" {
+test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1 except FITQ" {
     try std.testing.expect(!shouldDeferWaveW2Unrot(0));
     try std.testing.expect(!shouldDeferWaveW2Unrot(1));
     try std.testing.expect(shouldDeferWaveW2Unrot(128));
+
+    var h_v5 = std.mem.zeroes(types.V5WeightHandle);
+    h_v5.desc0.rot_out = 128;
+    try std.testing.expect(shouldDeferWaveW2UnrotHandle(h_v5));
+
+    var h_fitq2 = std.mem.zeroes(types.V5WeightHandle);
+    h_fitq2.version = .fitq;
+    h_fitq2.desc0.rot_out = 128;
+    h_fitq2.fitq_desc0.rot_out = 128;
+    h_fitq2.fitq_desc0.flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_OUT_ROT;
+    h_fitq2.fitq_has_out_rot = true;
+    try std.testing.expect(!shouldDeferWaveW2UnrotHandle(h_fitq2));
 }
 
 test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RDNA3" {

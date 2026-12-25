@@ -1932,28 +1932,23 @@ fn runFitq2OffloadMoePass(
                 }
             }
         }
-        try device.submitBarrier(q, &.{}, sig);
+        const ur_args = abi.Hix2FitqUnrotOutArgs{
+            .y_va = r_out_dev.va,
+            .out_signs_va = 0,
+            .descs_va = w2_va,
+            .eids_va = rids_dev.va,
+            .n_rows = pairs,
+            .n_cols = H,
+            .rot_out = 128,
+            .out_stride = H,
+            .expert_mod = n_exp,
+            .is_f32 = 0,
+        };
+        try device.submitKernel(q, fk.unrot_out, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_args), null);
+        try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
         try device.waitSignal(q, sig, 5_000_000_000);
     }
-
-    if (use_paged) {
-        try device.copyH2D(arena.buf, rids_dev.offset, std.mem.sliceAsBytes(rids));
-    }
-    const ur_args = abi.Hix2FitqUnrotOutArgs{
-        .y_va = r_out_dev.va,
-        .out_signs_va = 0,
-        .descs_va = w2_va,
-        .eids_va = rids_dev.va,
-        .n_rows = pairs,
-        .n_cols = H,
-        .rot_out = 128,
-        .out_stride = H,
-        .expert_mod = n_exp,
-        .is_f32 = 0,
-    };
-    try device.submitKernelEx(q, fk.unrot_out, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_args), null, .{ .release = .system });
-    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
-    try device.waitSignal(q, sig, 5_000_000_000);
+    if (use_paged) pager.unpinLayer(0);
 
     try arena.copyOut(device, std.mem.sliceAsBytes(out_host), r_out_dev);
 }
