@@ -4655,7 +4655,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
 }
 
 template <int MAX_M, bool IS_GROUPED>
-__device__ __forceinline__ void v6_gemv_a8_multi_dot_body(
+__device__ __forceinline__ void v6_gemv_a8_multi_dot(
     G_CPTR(Hix2Hi2V6Desc) desc,
     uint32_t rt,
     uint32_t wave,
@@ -4737,16 +4737,26 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_body(
                     if (m_cnt > 1u) do_tok(1u, acc.a1);
                 }
                 if constexpr (MAX_M >= 3) {
-                    if (m_cnt > 2u) do_tok(2u, acc.a2);
+                    if (m_cnt > 2u) {
+                        // Fence x_i8 loads into 2-token pairs so LLVM cannot hoist all 6-8 uint4 loads live at once.
+                        asm volatile("" ::: "memory");
+                        do_tok(2u, acc.a2);
+                    }
                 }
                 if constexpr (MAX_M >= 4) {
                     if (m_cnt > 3u) do_tok(3u, acc.a3);
                 }
                 if constexpr (MAX_M > 4) {
-                    if (m_cnt > 4u) do_tok(4u, acc.a4);
+                    if (m_cnt > 4u) {
+                        asm volatile("" ::: "memory");
+                        do_tok(4u, acc.a4);
+                    }
                     if (m_cnt > 5u) do_tok(5u, acc.a5);
                     if constexpr (MAX_M > 6) {
-                        if (m_cnt > 6u) do_tok(6u, acc.a6);
+                        if (m_cnt > 6u) {
+                            asm volatile("" ::: "memory");
+                            do_tok(6u, acc.a6);
+                        }
                         if (m_cnt > 7u) do_tok(7u, acc.a7);
                     }
                 }
@@ -4765,59 +4775,6 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_body(
     }
 
     v6_gemv_a8_multi_reduce<MAX_M>(lane, m_cnt, acc, mv);
-}
-
-template <int MAX_M, bool IS_GROUPED>
-__device__ __forceinline__ void v6_gemv_a8_multi_dot(
-    G_CPTR(Hix2Hi2V6Desc) desc,
-    uint32_t rt,
-    uint32_t wave,
-    uint32_t lane,
-    uint32_t m_cnt,
-    uint32_t m_base,
-    uint32_t xr_lo,
-    uint32_t xr_hi,
-    uint64_t x_i8_va,
-    V6MultiRowVal& mv,
-    uint32_t use_slc = 0u,
-    uint32_t x_row_stride_in = 0u) {
-    if constexpr (MAX_M >= 6) {
-        // Straight-line two-pass split (3 tokens for m6/grouped, 4 for m8) trims live float4 acc
-        // from 24->15 (32->20) VGPRs without loop-carried SGPRs or multi_store inside a loop.
-        constexpr int kHalf = (MAX_M == 8) ? 4 : 3;
-        constexpr uint32_t kHalfU = static_cast<uint32_t>(kHalf);
-        const uint32_t m0 = (m_cnt < kHalfU) ? m_cnt : kHalfU;
-        V6MultiRowVal mv0 = {};
-        v6_gemv_a8_multi_dot_body<kHalf, IS_GROUPED>(
-            desc, rt, wave, lane, m0, m_base, xr_lo, 0u, x_i8_va, mv0, use_slc, x_row_stride_in);
-        mv.v0 = mv0.v0;
-        mv.v1 = mv0.v1;
-        mv.v2 = mv0.v2;
-        if constexpr (kHalf == 4) mv.v3 = mv0.v3;
-        asm volatile("" ::: "memory");
-        if (m_cnt > kHalfU) {
-            const uint32_t xr_c = IS_GROUPED
-                ? ((kHalf == 4) ? xr_hi : ((xr_lo >> 24) | (xr_hi << 8)))
-                : 0u;
-            const uint32_t mb_c = IS_GROUPED ? 0u : (m_base + kHalfU);
-            V6MultiRowVal mv1 = {};
-            v6_gemv_a8_multi_dot_body<kHalf, IS_GROUPED>(
-                desc, rt, wave, lane, m_cnt - kHalfU, mb_c, xr_c, 0u, x_i8_va, mv1, use_slc, x_row_stride_in);
-            if constexpr (kHalf == 3) {
-                mv.v3 = mv1.v0;
-                mv.v4 = mv1.v1;
-                mv.v5 = mv1.v2;
-            } else {
-                mv.v4 = mv1.v0;
-                mv.v5 = mv1.v1;
-                mv.v6 = mv1.v2;
-                mv.v7 = mv1.v3;
-            }
-        }
-    } else {
-        v6_gemv_a8_multi_dot_body<MAX_M, IS_GROUPED>(
-            desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, use_slc, x_row_stride_in);
-    }
 }
 
 template <int MAX_M, bool IS_GROUPED>
