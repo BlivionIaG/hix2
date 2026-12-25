@@ -331,6 +331,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                         kir_sched_group<kir_mma_sched_mask(), 2, 1>();
                     }
                 }
+                // Keep blk_scale loads out of the WMMA loop (prevents 8w/eu scheduler from hoisting them into acc_n).
+                asm volatile("" ::: "memory");
                 // Per-kt64 int32->float conversion is exact (|sum| <= 2^20 < 2^24) and bit-exact for blk_k==64.
                 const int col = n_base + wn * 32 + NI * 16 + hix2_wmma_col(lane);
                 const float bs = (col < N)
@@ -529,6 +531,8 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                         }
                     }
                 }
+                // Keep blk_scale global loads + addr temps strictly out of the sdot4 loop (avoids inflating VGPRs >96).
+                asm volatile("" ::: "memory");
                 const int col_base_h = n_base + wn * 32 + ln * 8 + (HALF << 2);
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
@@ -544,6 +548,7 @@ __device__ __forceinline__ void kir_v6_pf_dot4_64x128x64_impl(Hix2V6PfDot4Args a
                             asm volatile("" : "+v"(facc[r][kColOff + c]));
                         }
                     }
+                    if (c < 3) asm volatile("" ::: "memory");
                 }
             };
             run_half(KirPfHalfTag<0>{});
