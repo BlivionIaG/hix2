@@ -282,12 +282,15 @@ void hix2_glimmer_qk_prep_f16(Hix2GlimmerQkPrepArgs a) {
 // ---------------------------------------------------------------------------
 namespace {
 
-template <bool KvInt8>
-__device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs& a) {
+template <bool KvInt8, bool HasIntraMask = false>
+__device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs& a, uint64_t intra_mask_va = 0ull) {
     const uint32_t split = static_cast<uint32_t>(blockIdx.x);
     const uint32_t kvh = static_cast<uint32_t>(blockIdx.y);
     const uint32_t t = static_cast<uint32_t>(blockIdx.z);
     if (t >= a.m_tokens || kvh >= a.n_kv || split >= a.n_splits || a.head_dim != 128u) return;
+    if constexpr (HasIntraMask) {
+        if (a.m_tokens > 64u) return;
+    }
 
     const uint32_t G = a.n_q / a.n_kv;
     if (G == 0u || G > 16u) return;
@@ -304,11 +307,15 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
         : reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
 
     const uint32_t lo = (a.window != 0u && pos + 1u > a.window) ? (pos + 1u - a.window) : 0u;
-    const uint32_t len = pos + 1u - lo;
+    const uint32_t end_pos = HasIntraMask ? (a.start_pos + a.m_tokens) : (pos + 1u);
+    const uint32_t len = (end_pos > lo) ? (end_pos - lo) : 0u;
     uint32_t chunk = (len + a.n_splits - 1u) / a.n_splits;
     chunk = (chunk + 31u) & ~31u;
     const uint32_t c0 = lo + split * chunk;
-    const uint32_t c1 = min(pos + 1u, c0 + chunk);
+    const uint32_t c1 = min(end_pos, c0 + chunk);
+    const uint64_t row_mask = (HasIntraMask && intra_mask_va != 0ull)
+        ? reinterpret_cast<G_CPTR(uint64_t)>(intra_mask_va)[t]
+        : 0ull;
     const float scale_l2 = rsqrtf(128.0f) * HIX2_LOG2E;
 
     G_CPTR(uint16_t) q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
@@ -398,7 +405,10 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
             }
             __syncthreads();
 
-            const bool valid = (tile0 + lane) < c1;
+            const uint32_t kp = tile0 + lane;
+            const bool valid = HasIntraMask
+                ? ((kp < c1) && ((kp < a.start_pos) || (((row_mask >> (kp - a.start_pos)) & 1ull) != 0ull)))
+                : (kp < c1);
             #pragma unroll
             for (uint32_t p = 0u; p < 2u; ++p) {
                 if (p >= n_passes) break;
@@ -496,7 +506,10 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
             }
             __syncthreads();
 
-            const bool valid = (tile0 + lane) < c1;
+            const uint32_t kp = tile0 + lane;
+            const bool valid = HasIntraMask
+                ? ((kp < c1) && ((kp < a.start_pos) || (((row_mask >> (kp - a.start_pos)) & 1ull) != 0ull)))
+                : (kp < c1);
             #pragma unroll
             for (uint32_t p = 0u; p < 2u; ++p) {
                 if (p >= n_passes) break;
@@ -577,12 +590,22 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_split_f16(Hix2GlimmerAttnArgs a) {
-    glimmer_attn_split_run<false>(a);
+    glimmer_attn_split_run<false, false>(a, 0ull);
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_split_i8(Hix2GlimmerAttnArgs a) {
-    glimmer_attn_split_run<true>(a);
+    glimmer_attn_split_run<true, false>(a, 0ull);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_glimmer_attn_split_masked_f16(Hix2GlimmerAttnMaskedArgs a) {
+    glimmer_attn_split_run<false, true>(a.base, a.intra_mask_va);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_glimmer_attn_split_masked_i8(Hix2GlimmerAttnMaskedArgs a) {
+    glimmer_attn_split_run<true, true>(a.base, a.intra_mask_va);
 }
 
 // ---------------------------------------------------------------------------

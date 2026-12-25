@@ -80,6 +80,12 @@ struct Hix2GlimmerAttnArgs {
     uint32_t kv_ring_slots;  /* 0 = use window; >0 = ring capacity (>= window + max_chunk) */
 };
 
+struct Hix2GlimmerAttnMaskedArgs {
+    struct Hix2GlimmerAttnArgs base;
+    uint64_t intra_mask_va;  /* uint64_t[m_tokens] bit j=1 => row i attends to start_pos + j */
+    uint64_t pad;
+};
+
 struct Hix2GlimmerSwigluArgs {
     uint64_t gate_va;
     uint64_t up_va;
@@ -156,6 +162,7 @@ static_assert(sizeof(struct Hix2GlimmerRmsNormArgs) == 48, "Hix2GlimmerRmsNormAr
 static_assert(sizeof(struct Hix2GlimmerPostAddRmsNormArgs) == 56, "Hix2GlimmerPostAddRmsNormArgs size");
 static_assert(sizeof(struct Hix2GlimmerQkPrepArgs) == 128, "Hix2GlimmerQkPrepArgs size");
 static_assert(sizeof(struct Hix2GlimmerAttnArgs) == 104, "Hix2GlimmerAttnArgs size");
+static_assert(sizeof(struct Hix2GlimmerAttnMaskedArgs) == 120, "Hix2GlimmerAttnMaskedArgs size");
 static_assert(sizeof(struct Hix2GlimmerSwigluArgs) == 32, "Hix2GlimmerSwigluArgs size");
 static_assert(sizeof(struct Hix2GlimmerLogitScaleSoftcapArgs) == 24, "Hix2GlimmerLogitScaleSoftcapArgs size");
 static_assert(sizeof(struct Hix2GlimmerEmbedGatherArgs) == 40, "Hix2GlimmerEmbedGatherArgs size");
