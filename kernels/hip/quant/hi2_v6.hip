@@ -4733,9 +4733,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
                     acc_m.w += (r_sub == 3) ? f : 0.0f;
                 };
                 do_tok(0u, acc.a0);
-                if (m_cnt > 1u) do_tok(1u, acc.a1);
-                if (m_cnt > 2u) do_tok(2u, acc.a2);
-                if (m_cnt > 3u) do_tok(3u, acc.a3);
+                if constexpr (MAX_M >= 2) {
+                    if (m_cnt > 1u) do_tok(1u, acc.a1);
+                }
+                if constexpr (MAX_M >= 3) {
+                    if (m_cnt > 2u) do_tok(2u, acc.a2);
+                }
+                if constexpr (MAX_M >= 4) {
+                    if (m_cnt > 3u) do_tok(3u, acc.a3);
+                }
                 if constexpr (MAX_M > 4) {
                     if (m_cnt > 4u) do_tok(4u, acc.a4);
                     if (m_cnt > 5u) do_tok(5u, acc.a5);
@@ -4811,9 +4817,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_store(
         }
     };
     store_tok(get_xrow(0u), get_op(0u), mv.v0);
-    if (m_cnt > 1u) store_tok(get_xrow(1u), get_op(1u), mv.v1);
-    if (m_cnt > 2u) store_tok(get_xrow(2u), get_op(2u), mv.v2);
-    if (m_cnt > 3u) store_tok(get_xrow(3u), get_op(3u), mv.v3);
+    if constexpr (MAX_M >= 2) {
+        if (m_cnt > 1u) store_tok(get_xrow(1u), get_op(1u), mv.v1);
+    }
+    if constexpr (MAX_M >= 3) {
+        if (m_cnt > 2u) store_tok(get_xrow(2u), get_op(2u), mv.v2);
+    }
+    if constexpr (MAX_M >= 4) {
+        if (m_cnt > 3u) store_tok(get_xrow(3u), get_op(3u), mv.v3);
+    }
     if constexpr (MAX_M > 4) {
         if (m_cnt > 4u) store_tok(get_xrow(4u), get_op(4u), mv.v4);
         if (m_cnt > 5u) store_tok(get_xrow(5u), get_op(5u), mv.v5);
@@ -5764,7 +5776,31 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     } else if (IS_GROUPED && ucid == 2u && has_cb3 == 0u) {
         v6_gemv_a8_multi_dot_soa_cid<MAX_M, IS_GROUPED, 2, kAllowPrefetch>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
     } else {
-        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
+        if constexpr (MAX_M >= 6) {
+            // Split the rare generic SoA fallback into CHUNK_M passes (3 for m6/grouped, 4 for m8)
+            // so float4 acc[CHUNK_M] uses 12/16 VGPRs instead of 24/32 VGPRs with zero extra LDS.
+            constexpr uint32_t kDotChunk = (MAX_M == 8) ? 4u : 3u;
+            const uint64_t xr_all = static_cast<uint64_t>(xr_lo) | (static_cast<uint64_t>(xr_hi) << 32);
+            const uint64_t op_all = static_cast<uint64_t>(op_lo) | (static_cast<uint64_t>(op_hi) << 32);
+            #pragma nounroll
+            for (uint32_t m_off = 0u; m_off < m_cnt; m_off += kDotChunk) {
+                const uint32_t rem = m_cnt - m_off;
+                const uint32_t mc = (rem < kDotChunk) ? rem : kDotChunk;
+                const uint32_t sh = m_off * 8u;
+                const uint32_t xr_c = IS_GROUPED ? static_cast<uint32_t>(xr_all >> sh) : 0u;
+                const uint32_t op_c = IS_GROUPED ? static_cast<uint32_t>(op_all >> sh) : 0u;
+                const uint32_t mb_c = IS_GROUPED ? 0u : (m_base + m_off);
+                V6MultiRowVal mv_c = {};
+                v6_gemv_a8_multi_dot<static_cast<int>(kDotChunk), IS_GROUPED>(
+                    desc, rt, wave, lane, mc, mb_c, xr_c, 0u, x_i8_va, mv_c, slc_only, x_row_stride_in);
+                v6_gemv_a8_multi_store<static_cast<int>(kDotChunk), IS_GROUPED>(
+                    desc, rt, wave, lane, mc, mb_c, xr_c, 0u, op_c, 0u,
+                    x_sc_va, out_va, out_stride, out_f32, mv_c);
+            }
+            return;
+        } else {
+            v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only, x_row_stride_in);
+        }
     }
     v6_gemv_a8_multi_store<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, op_lo, op_hi, x_sc_va, out_va, out_stride, out_f32, mv);
 }
