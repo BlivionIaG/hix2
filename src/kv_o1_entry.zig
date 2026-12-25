@@ -6,4 +6,5 @@ pub const main = runner.main;
 
 test {
     _ = @import("mem/kv_o1.zig");
+    _ = @import("model/kv_o1_test.zig");
 }

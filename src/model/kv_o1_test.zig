@@ -470,6 +470,38 @@ fn runCpuLongContextChecks(alloc: std.mem.Allocator) !struct { flat_bytes: usize
     return .{ .flat_bytes = bytes_0, .norm_262k = norm };
 }
 
+pub const CliOptions = struct {
+    mod_path: ?[]const u8 = null,
+    gpu_idx: u32 = 0,
+    cpu_only: bool = false,
+};
+
+pub fn parseCliArgs(args: []const []const u8) !CliOptions {
+    var opts: CliOptions = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--module")) {
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return error.MissingModulePath;
+            opts.mod_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--gpu")) {
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return error.MissingGpuIndex;
+            opts.gpu_idx = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidGpuIndex;
+        } else if (std.mem.eql(u8, arg, "--cpu-only")) {
+            opts.cpu_only = true;
+        } else {
+            return error.UnknownArg;
+        }
+    }
+    return opts;
+}
+
+pub fn validateGpuIndex(gpu_idx: u32, device_count: u32) !void {
+    if (device_count == 0 or gpu_idx >= device_count) return error.InvalidGpu;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const alloc = init.gpa;
     const io = init.io;
@@ -479,22 +511,29 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout_w.interface;
     defer out.flush() catch {};
 
-    var mod_path_opt: ?[]const u8 = null;
-    var cpu_only = false;
+    var stderr_buf: [1024]u8 = undefined;
+    var stderr_w = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
+    const err_out = &stderr_w.interface;
+    defer err_out.flush() catch {};
+
+    var arg_list: std.ArrayList([]const u8) = .empty;
+    defer arg_list.deinit(alloc);
     var it = std.process.Args.iterate(init.minimal.args);
     _ = it.next();
-    while (it.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--module")) {
-            mod_path_opt = it.next() orelse return 2;
-        } else if (std.mem.eql(u8, arg, "--cpu-only")) {
-            cpu_only = true;
-        }
-    }
+    while (it.next()) |arg| try arg_list.append(alloc, arg);
+
+    const opts = parseCliArgs(arg_list.items) catch |err| {
+        try err_out.print(
+            "kv-o1-smoke: invalid arguments ({s})\nusage: kv-o1-smoke [--module <path>] [--gpu <idx>] [--cpu-only]\n",
+            .{@errorName(err)},
+        );
+        return 2;
+    };
 
     const cpu_stats = try runCpuLongContextChecks(alloc);
     try out.print("kv-o1-smoke CPU 262K: PASS flat_bytes={d} fw_norm={d:.4}\n", .{ cpu_stats.flat_bytes, cpu_stats.norm_262k });
 
-    if (cpu_only or (!use_metal and !use_kfd)) {
+    if (opts.cpu_only or (!use_metal and !use_kfd)) {
         try out.writeAll("kv-o1-smoke GPU: SKIPPED\n");
         return 0;
     }
@@ -503,7 +542,7 @@ pub fn main(init: std.process.Init) !u8 {
         "zig-out/metallib/kv_o1_metal.metallib"
     else
         "zig-out/hsaco/gfx1030/kv_o1_kir.hsaco";
-    const mod_path = mod_path_opt orelse default_mod_path;
+    const mod_path = opts.mod_path orelse default_mod_path;
     const mod_bytes = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, alloc, .limited(64 * 1024 * 1024));
     defer alloc.free(mod_bytes);
 
@@ -523,29 +562,38 @@ pub fn main(init: std.process.Init) !u8 {
     }
     defer device.deinit();
 
-    const gpus = [_]u32{0};
-    _ = try device.initDevices(&gpus);
-    const mod = try device.loadHsaco(0, mod_bytes);
+    const gpus = [_]u32{opts.gpu_idx};
+    const topo = device.initDevices(&gpus) catch |err| {
+        if (err == error.InvalidGpu) {
+            try err_out.print("kv-o1-smoke: invalid --gpu {d} (out of range or unavailable on {s})\n", .{ opts.gpu_idx, backend_name });
+            return 2;
+        }
+        return err;
+    };
+    try validateGpuIndex(0, topo.num_gpus);
+    const dev_idx = topo.gpus[0].dev_idx;
+    const mod = try device.loadHsaco(dev_idx, mod_bytes);
     const k_sal = try device.getKernel(mod, "hix2_kvo1_salience_score_f32");
     const k_delta = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_f16");
     const k_fuse = try device.getKernel(mod, "hix2_kvo1_fw_query_fuse_f16");
-    const q = try device.createQueue(0, .normal);
+    const q = try device.createQueue(dev_idx, .normal);
     defer device.destroyQueue(q);
-    var sig = try device.allocSignal(0);
-    defer device.freeSignal(0, sig);
+    var sig = try device.allocSignal(dev_idx);
+    defer device.freeSignal(dev_idx, sig);
 
-    const sal_err_1 = try runSalienceParity(alloc, device, 0, q, &sig, k_sal, 1, 4096, 4096, false, false, 11);
-    const sal_err_b = try runSalienceParity(alloc, device, 0, q, &sig, k_sal, 4, 517, 544, true, true, 22);
-    const fw_128 = try runFwParity(alloc, device, 0, q, &sig, k_delta, k_fuse, 12, 8, 2, 128, 128, 0.995, 0.6, 1.5, false, 33);
-    const fw_256 = try runFwParity(alloc, device, 0, q, &sig, k_delta, k_fuse, 4, 4, 2, 256, 256, 0.99, 0.8, 0.8, false, 44);
-    const fw_empty = try runFwParity(alloc, device, 0, q, &sig, k_delta, k_fuse, 1, 4, 2, 128, 128, 1.0, 1.0, 100.0, true, 55);
-    const fw_needle = try runFwParity(alloc, device, 0, q, &sig, k_delta, k_fuse, 1, 1, 1, 128, 128, 1.0, 1.0, 100.0, false, 66);
+    const sal_err_1 = try runSalienceParity(alloc, device, dev_idx, q, &sig, k_sal, 1, 4096, 4096, false, false, 11);
+    const sal_err_b = try runSalienceParity(alloc, device, dev_idx, q, &sig, k_sal, 4, 517, 544, true, true, 22);
+    const fw_128 = try runFwParity(alloc, device, dev_idx, q, &sig, k_delta, k_fuse, 12, 8, 2, 128, 128, 0.995, 0.6, 1.5, false, 33);
+    const fw_256 = try runFwParity(alloc, device, dev_idx, q, &sig, k_delta, k_fuse, 4, 4, 2, 256, 256, 0.99, 0.8, 0.8, false, 44);
+    const fw_empty = try runFwParity(alloc, device, dev_idx, q, &sig, k_delta, k_fuse, 1, 4, 2, 128, 128, 1.0, 1.0, 100.0, true, 55);
+    const fw_needle = try runFwParity(alloc, device, dev_idx, q, &sig, k_delta, k_fuse, 1, 1, 1, 128, 128, 1.0, 1.0, 100.0, false, 66);
 
     try out.print(
-        "kv-o1-smoke GPU ({s} / {s}): PASS sal1={e:.2} salB={e:.2} d128=({e:.2},{e:.2}) d256=({e:.2},{e:.2}) empty={e:.2} needle={e:.2}\n",
+        "kv-o1-smoke GPU ({s} / {s} / gpu={d}): PASS sal1={e:.2} salB={e:.2} d128=({e:.2},{e:.2}) d256=({e:.2},{e:.2}) empty={e:.2} needle={e:.2}\n",
         .{
             backend_name,
             dev_label,
+            opts.gpu_idx,
             sal_err_1,
             sal_err_b,
             fw_128.delta_err,
@@ -557,4 +605,28 @@ pub fn main(init: std.process.Init) !u8 {
         },
     );
     return 0;
+}
+
+test "kv-o1-smoke CLI --gpu parsing and validation" {
+    const ok_default = try parseCliArgs(&.{});
+    try std.testing.expectEqual(@as(u32, 0), ok_default.gpu_idx);
+    try std.testing.expectEqual(@as(?[]const u8, null), ok_default.mod_path);
+    try std.testing.expect(!ok_default.cpu_only);
+
+    const ok_explicit = try parseCliArgs(&.{ "--gpu", "3", "--module", "foo.hsaco", "--cpu-only" });
+    try std.testing.expectEqual(@as(u32, 3), ok_explicit.gpu_idx);
+    try std.testing.expectEqualStrings("foo.hsaco", ok_explicit.mod_path.?);
+    try std.testing.expect(ok_explicit.cpu_only);
+
+    try std.testing.expectError(error.MissingGpuIndex, parseCliArgs(&.{"--gpu"}));
+    try std.testing.expectError(error.MissingGpuIndex, parseCliArgs(&.{ "--gpu", "" }));
+    try std.testing.expectError(error.InvalidGpuIndex, parseCliArgs(&.{ "--gpu", "-1" }));
+    try std.testing.expectError(error.InvalidGpuIndex, parseCliArgs(&.{ "--gpu", "abc" }));
+    try std.testing.expectError(error.MissingModulePath, parseCliArgs(&.{"--module"}));
+    try std.testing.expectError(error.UnknownArg, parseCliArgs(&.{"extra"}));
+
+    try validateGpuIndex(0, 4);
+    try validateGpuIndex(3, 4);
+    try std.testing.expectError(error.InvalidGpu, validateGpuIndex(4, 4));
+    try std.testing.expectError(error.InvalidGpu, validateGpuIndex(0, 0));
 }
