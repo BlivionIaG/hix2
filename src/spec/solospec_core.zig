@@ -81,6 +81,11 @@ pub fn shouldRunSoloSpecStep(
         waiting_len == 0;
 }
 
+pub const OnePassWidths = struct {
+    verify_width: u32,
+    draft_width: u32,
+};
+
 /// Resolves the draft length `D` for a One-Pass packed `[V verify | D draft]` forward pass.
 /// Ensures `V_max + D <= max_packed` where `V_max = D + 1` (so `2*D + 1 <= max_packed`).
 pub fn resolveOnePassDraftLen(
@@ -93,6 +98,32 @@ pub fn resolveOnePassDraftLen(
     const raw_width: u32 = block_mode.explicitSize() orelse @max(@as(u32, 2), trained_width);
     const raw_draft: u32 = raw_width -| 1;
     return @max(@as(u32, 1), @min(raw_draft, max_draft));
+}
+
+/// Resolves asymmetric or symmetric `(V, D)` widths for One-Pass packed execution.
+/// In `.auto`, prefers adapter `recommended_width`/`recommended_draft_width` (e.g. `V=3, D=5, M=8`
+/// on `Muse-Glimmer-1.5-30B-SoloSpec-MLX`), otherwise falls back to symmetric `V=D+1`.
+pub fn resolveOnePassWidths(
+    block_mode: litetree.SoloSpecBlockMode,
+    trained_width: u32,
+    rec_width: ?u32,
+    rec_draft_width: ?u32,
+    max_packed: u32,
+) OnePassWidths {
+    const cap_packed: u32 = @max(@as(u32, 3), @min(max_packed, @as(u32, MAX_ONEPASS_BATCH)));
+    const eff_trained: u32 = @max(@as(u32, 2), trained_width);
+    if (block_mode.explicitSize()) |eb| {
+        const v: u32 = @max(@as(u32, 2), @min(eb, @min(eff_trained, (cap_packed + 1) / 2)));
+        const d: u32 = @max(@as(u32, 1), @min(v - 1, cap_packed - v));
+        return .{ .verify_width = v, .draft_width = d };
+    }
+    if (rec_width != null and rec_draft_width != null and rec_width.? > 0 and rec_draft_width.? > 0) {
+        const v: u32 = @max(@as(u32, 2), @min(rec_width.?, @min(eff_trained, cap_packed - 1)));
+        const d: u32 = @max(@as(u32, 1), @min(rec_draft_width.?, cap_packed - v));
+        return .{ .verify_width = v, .draft_width = d };
+    }
+    const d = resolveOnePassDraftLen(.auto, eff_trained, cap_packed);
+    return .{ .verify_width = d + 1, .draft_width = d };
 }
 
 /// Packed One-Pass SoloSpec batch layout `[0..V)` verify (causal, LoRA OFF) + `[V..V+D)` draft
@@ -116,6 +147,19 @@ pub const OnePassBatchLayout = struct {
         };
     }
 
+    /// Populates logical RoPE / SWA query positions for `drop_p_prime = true`:
+    /// verify rows `[0..V)` use `[start_pos .. start_pos + V - 1]`,
+    /// draft rows `[V..V+D)` use `[start_pos + 1 .. start_pos + D]`.
+    pub fn buildPackedPositions(self: OnePassBatchLayout, start_pos: u32, out_pos: []u32) !void {
+        if (out_pos.len < self.total_m) return error.BufferTooSmall;
+        for (0..self.verify_len) |i| {
+            out_pos[i] = start_pos + @as(u32, @intCast(i));
+        }
+        for (0..self.draft_len) |j| {
+            out_pos[self.verify_len + j] = start_pos + 1 + @as(u32, @intCast(j));
+        }
+    }
+
     /// Populates `out_masks[0..total_m]`, where bit `j` means query row `i` may attend
     /// to packed key `pos_start + j`. Keys `< pos_start` are always visible (subject to SWA window).
     pub fn buildIntraBlockMasks(self: OnePassBatchLayout, out_masks: []u64) !void {
@@ -132,18 +176,19 @@ pub const OnePassBatchLayout = struct {
         }
     }
 
-    /// Returns true if query row `q_row` can attend to key position `k_pos` given `start_pos`
-    /// and optional sliding `window` (`0` = global full causal).
+    /// Returns true if query row `q_row` can attend to physical key slot `k_pos` given `start_pos`,
+    /// optional logical query `positions` (`drop_p_prime` RoPE/SWA coords), and sliding `window` (`0` = global).
     pub fn allowsAttention(
         self: OnePassBatchLayout,
         masks: []const u64,
+        positions: ?[]const u32,
         start_pos: usize,
         q_row: usize,
         k_pos: usize,
         window: usize,
     ) bool {
         if (q_row >= self.total_m or k_pos >= start_pos + self.total_m) return false;
-        const q_pos = start_pos + q_row;
+        const q_pos: usize = if (positions) |ps| ps[q_row] else (start_pos + q_row);
         if (window != 0 and q_pos + 1 > window and k_pos < q_pos + 1 - window) return false;
         if (k_pos < start_pos) return true;
         const rel = k_pos - start_pos;
@@ -151,6 +196,53 @@ pub const OnePassBatchLayout = struct {
         return ((masks[q_row] >> @intCast(rel)) & 1) != 0;
     }
 };
+
+/// Result of verifying a fixed-width One-Pass chain `[c0, c1, ..., c_{V-1}]` (with `MASK` padding).
+/// Matches `mlx_muse15_solospec.py`: returns `kept` in `1..V` and `bonus = choices[kept - 1]`.
+pub const OnePassChainOutcome = struct {
+    kept: usize,
+    bonus: u32,
+};
+
+pub fn verifyOnePassChainGreedy(chain: []const u32, choices: []const u32, mask_token_id: u32) OnePassChainOutcome {
+    const v = chain.len;
+    std.debug.assert(v >= 1 and choices.len >= v);
+    var kept: usize = 1;
+    while (kept < v) : (kept += 1) {
+        if (chain[kept] == mask_token_id or choices[kept - 1] != chain[kept]) break;
+    }
+    return .{
+        .kept = kept,
+        .bonus = choices[kept - 1],
+    };
+}
+
+/// Matches `mlx_muse15_solospec.py::next_chain_from_dropped`:
+/// `out_chain[0] = bonus`; for `m in 1..verify_width`: `out_chain[m] = draft_ids[kept + m - 1]`
+/// while `kept + m - 1 < draft_ids.len`, else `mask_token_id`. Returns contiguous non-MASK tail count.
+pub fn buildNextChainFromDropped(
+    draft_ids: []const u32,
+    kept: usize,
+    bonus: u32,
+    mask_token_id: u32,
+    verify_width: usize,
+    out_chain: []u32,
+) usize {
+    std.debug.assert(verify_width >= 1 and out_chain.len >= verify_width);
+    std.debug.assert(kept >= 1);
+    out_chain[0] = bonus;
+    var live_tail: usize = 0;
+    for (1..verify_width) |m| {
+        const idx = kept + m - 1;
+        if (idx < draft_ids.len) {
+            out_chain[m] = draft_ids[idx];
+            live_tail += 1;
+        } else {
+            out_chain[m] = mask_token_id;
+        }
+    }
+    return live_tail;
+}
 
 /// Result of verifying `ver_tokens[0..V]` against greedy target predictions `ver_preds[0..V]`.
 pub const GreedyVerifyOutcome = struct {
@@ -268,14 +360,60 @@ test "OnePassBatchLayout masks verify causally and draft bidirectionally with SW
     try std.testing.expectEqual(@as(u64, 0b1111111), masks[6]);
 
     // Verify row 1 cannot see verify row 2 or draft rows; draft row 4 sees prefix, verify, and all draft rows.
-    try std.testing.expect(lay.allowsAttention(&masks, 10, 1, 5, 0));
-    try std.testing.expect(lay.allowsAttention(&masks, 10, 1, 11, 0));
-    try std.testing.expect(!lay.allowsAttention(&masks, 10, 1, 12, 0));
-    try std.testing.expect(!lay.allowsAttention(&masks, 10, 1, 14, 0));
-    try std.testing.expect(lay.allowsAttention(&masks, 10, 4, 16, 0));
+    try std.testing.expect(lay.allowsAttention(&masks, null, 10, 1, 5, 0));
+    try std.testing.expect(lay.allowsAttention(&masks, null, 10, 1, 11, 0));
+    try std.testing.expect(!lay.allowsAttention(&masks, null, 10, 1, 12, 0));
+    try std.testing.expect(!lay.allowsAttention(&masks, null, 10, 1, 14, 0));
+    try std.testing.expect(lay.allowsAttention(&masks, null, 10, 4, 16, 0));
     // Sliding window of 8 from query pos 10+4=14 excludes keys < 7.
-    try std.testing.expect(!lay.allowsAttention(&masks, 10, 4, 6, 8));
-    try std.testing.expect(lay.allowsAttention(&masks, 10, 4, 7, 8));
+    try std.testing.expect(!lay.allowsAttention(&masks, null, 10, 4, 6, 8));
+    try std.testing.expect(lay.allowsAttention(&masks, null, 10, 4, 7, 8));
+
+    // Exact Oneiron Muse-Glimmer-1.5 V=3, D=5, M=8 packed positions + SWA boundary + chain progression.
+    const w_rec = resolveOnePassWidths(.auto, 12, 3, 5, 32);
+    try std.testing.expectEqual(@as(u32, 3), w_rec.verify_width);
+    try std.testing.expectEqual(@as(u32, 5), w_rec.draft_width);
+    const w_sym = resolveOnePassWidths(.auto, 12, null, null, 32);
+    try std.testing.expectEqual(@as(u32, 12), w_sym.verify_width);
+    try std.testing.expectEqual(@as(u32, 11), w_sym.draft_width);
+    const w_b8 = resolveOnePassWidths(.b8, 12, 3, 5, 32);
+    try std.testing.expectEqual(@as(u32, 8), w_b8.verify_width);
+    try std.testing.expectEqual(@as(u32, 7), w_b8.draft_width);
+
+    const lay_m8 = try OnePassBatchLayout.init(3, 5, MAX_ONEPASS_BATCH);
+    var masks_m8: [8]u64 = undefined;
+    var pos_m8: [8]u32 = undefined;
+    try lay_m8.buildIntraBlockMasks(&masks_m8);
+    try lay_m8.buildPackedPositions(2048, &pos_m8);
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 2049, 2050, 2049, 2050, 2051, 2052, 2053 }, &pos_m8);
+    // At base=2048, window=2048: verify row 0 (pos=2048) excludes key 0; draft row 3 (pos=2049) excludes key 1.
+    try std.testing.expect(!lay_m8.allowsAttention(&masks_m8, &pos_m8, 2048, 0, 0, 2048));
+    try std.testing.expect(lay_m8.allowsAttention(&masks_m8, &pos_m8, 2048, 0, 1, 2048));
+    try std.testing.expect(!lay_m8.allowsAttention(&masks_m8, &pos_m8, 2048, 3, 1, 2048));
+    try std.testing.expect(lay_m8.allowsAttention(&masks_m8, &pos_m8, 2048, 3, 2, 2048));
+    try std.testing.expect(lay_m8.allowsAttention(&masks_m8, &pos_m8, 2048, 3, 2055, 2048));
+
+    // Cold step [first, MASK, MASK]: always kept=1, bonus=choices[0].
+    const mask_id = DEFAULT_GLIMMER_MASK_TOKEN_ID;
+    const cold_chain = [_]u32{ 42, mask_id, mask_id };
+    const cold_choices = [_]u32{ 100, 101, 102 };
+    const cold_out = verifyOnePassChainGreedy(&cold_chain, &cold_choices, mask_id);
+    try std.testing.expectEqual(@as(usize, 1), cold_out.kept);
+    try std.testing.expectEqual(@as(u32, 100), cold_out.bonus);
+
+    // Next chain from dropped D=[d0,d1,d2,d3,d4] for kept=1,2,3 (d0 is never read).
+    const drafts = [_]u32{ 999, 201, 202, 203, 204 };
+    var next_c: [3]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), buildNextChainFromDropped(&drafts, 1, 100, mask_id, 3, &next_c));
+    try std.testing.expectEqualSlices(u32, &.{ 100, 201, 202 }, &next_c);
+    try std.testing.expectEqual(@as(usize, 2), buildNextChainFromDropped(&drafts, 2, 101, mask_id, 3, &next_c));
+    try std.testing.expectEqualSlices(u32, &.{ 101, 202, 203 }, &next_c);
+    try std.testing.expectEqual(@as(usize, 2), buildNextChainFromDropped(&drafts, 3, 102, mask_id, 3, &next_c));
+    try std.testing.expectEqualSlices(u32, &.{ 102, 203, 204 }, &next_c);
+    // Partial verify with shorter draft tail pads missing slot with MASK.
+    const short_drafts = [_]u32{ 999, 301, 302 };
+    try std.testing.expectEqual(@as(usize, 1), buildNextChainFromDropped(&short_drafts, 2, 55, mask_id, 3, &next_c));
+    try std.testing.expectEqualSlices(u32, &.{ 55, 302, mask_id }, &next_c);
 
     // Width resolution preserves V_max + D <= 32 (for trained_width=16 -> D=15, V_max=16, total=31).
     try std.testing.expectEqual(@as(u32, 15), resolveOnePassDraftLen(.auto, 16, 32));

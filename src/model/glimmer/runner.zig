@@ -30,6 +30,7 @@ pub const OnePassOpts = struct {
     draft_len: u32,
     total_m: u32,
     intra_mask_va: u64,
+    rope_pos_va: u64,
     attn_partial_va: u64,
     logits_va: u64,
     argmax_part_val_va: u64,
@@ -1109,7 +1110,18 @@ pub const Runner = struct {
                 .q_scale = q_scale,
                 .kv_ring_slots = lw.kv_ring_slots,
             };
-            try self.submitKernel(self.k.qk_prep, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp, .{ .barrier = true });
+            if (is_onepass_masked) {
+                const op = onepass_opt.?;
+                const qkp_op = abi.Hix2GlimmerQkPrepOnePassArgs{
+                    .base = qkp,
+                    .rope_pos_va = op.rope_pos_va,
+                    .pad = 0,
+                };
+                const qk_k = self.k.qk_prep_onepass orelse return error.MissingGlimmerOnePassQkPrepKernel;
+                try self.submitKernel(qk_k, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp_op, .{ .barrier = true });
+            } else {
+                try self.submitKernel(self.k.qk_prep, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp, .{ .barrier = true });
+            }
             if (capturing and !is_batched) {
                 if (active_graph) |g| {
                     try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerQkPrepArgs, "pos_start"), .pos_u32);
@@ -1173,7 +1185,7 @@ pub const Runner = struct {
                 const ma = abi.Hix2GlimmerAttnMaskedArgs{
                     .base = aa,
                     .intra_mask_va = op.intra_mask_va,
-                    .pad = 0,
+                    .rope_pos_va = op.rope_pos_va,
                 };
                 const split_k = if (self.kv_mode == .int8_per32)
                     self.k.attn_split_masked_i8 orelse return error.MissingGlimmerMaskedAttnKernel

@@ -463,7 +463,7 @@ pub const GlimmerEngine = struct {
     fn solospecBlockLookahead(self: *const GlimmerEngine, sl: *const Slot) ?u32 {
         const ss = &(self.solospec orelse return null);
         const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
-        const max_span: usize = ss.draft_len + 1 + ss.draft_len;
+        const max_span: usize = ss.verify_width + ss.draft_len;
         if (rem_ctx >= 2) return @intCast(@min(max_span, rem_ctx));
         return null;
     }

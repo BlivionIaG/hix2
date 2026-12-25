@@ -22,6 +22,7 @@ const runner_mod = @import("runner.zig");
 const Arena = arena_mod.VramArena;
 
 comptime {
+    if (@sizeOf(abi.Hix2GlimmerQkPrepOnePassArgs) != 144) @compileError("Hix2GlimmerQkPrepOnePassArgs size mismatch");
     if (@sizeOf(abi.Hix2GlimmerAttnMaskedArgs) != 120) @compileError("Hix2GlimmerAttnMaskedArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecLoraDownArgs) != 48) @compileError("Hix2SoloSpecLoraDownArgs size mismatch");
     if (@sizeOf(abi.Hix2SoloSpecLoraUpAddArgs) != 56) @compileError("Hix2SoloSpecLoraUpAddArgs size mismatch");
@@ -94,6 +95,7 @@ pub fn estimateVramBytes(
     const scratch_bytes =
         m * r_est * 2 + 256 + // lora_mid
         m * 8 + 256 + // intra_mask_dev
+        m * 4 + 256 + // rope_pos_dev
         m * mc.num_attention_heads * types.max_attn_splits * (mc.head_dim + 2) * 4 + 256 + // attn_partial
         m * V * 4 + 256 + // logits
         m * 64 * 4 * 2 + 512 + // argmax partials
@@ -109,6 +111,7 @@ pub const GlimmerSoloSpecRuntime = struct {
     allocator: std.mem.Allocator,
     cfg: adapter_mod.AdapterConfig,
     mask_token_id: u32,
+    verify_width: usize,
     draft_len: usize,
     arena: Arena,
     layers: []LayerLora,
@@ -117,6 +120,7 @@ pub const GlimmerSoloSpecRuntime = struct {
 
     lora_mid: arena_mod.VramSlice,
     intra_mask_dev: arena_mod.VramSlice,
+    rope_pos_dev: arena_mod.VramSlice,
     attn_partial: arena_mod.VramSlice,
     logits: arena_mod.VramSlice,
     argmax_part_val: arena_mod.VramSlice,
@@ -147,6 +151,9 @@ pub const GlimmerSoloSpecRuntime = struct {
         if (!rn.k.solospec.loaded) {
             rn.k.solospec = try types.SoloSpecKernels.load(allocator, io, rn.device, rn.dev_idx, rn.hsaco_dir);
         }
+        if (rn.k.qk_prep_onepass == null) {
+            return error.MissingGlimmerOnePassQkPrepKernel;
+        }
         if (rn.k.attn_split_masked_f16 == null or rn.k.attn_split_masked_i8 == null) {
             return error.MissingGlimmerMaskedAttnKernel;
         }
@@ -156,7 +163,15 @@ pub const GlimmerSoloSpecRuntime = struct {
 
         const trained_width: u32 = bundle.cfg.trained_width orelse bundle.cfg.block_size;
         const max_packed: u32 = @intCast(@min(core.MAX_ONEPASS_BATCH, @max(@as(usize, 16), rn.max_chunk)));
-        const draft_len: usize = @intCast(core.resolveOnePassDraftLen(block_mode, trained_width, max_packed));
+        const widths = core.resolveOnePassWidths(
+            block_mode,
+            trained_width,
+            bundle.cfg.recommended_width,
+            bundle.cfg.recommended_draft_width,
+            max_packed,
+        );
+        const verify_width: usize = @intCast(widths.verify_width);
+        const draft_len: usize = @intCast(widths.draft_width);
         const mask_tok_id: u32 = bundle.cfg.mask_token_id orelse cli_mask_token_id orelse blk: {
             if (mc.vocab_size > core.DEFAULT_GLIMMER_MASK_TOKEN_ID) break :blk core.DEFAULT_GLIMMER_MASK_TOKEN_ID;
             return error.MissingSoloSpecMaskTokenId;
@@ -191,7 +206,7 @@ pub const GlimmerSoloSpecRuntime = struct {
 
         const total_arena_bytes = std.mem.alignForward(
             usize,
-            lora_bytes + sz_mid + sz_mask + sz_ap + sz_logits + 2 * sz_arg_p + 3 * sz_tok + 2 * sz_cpart + 2 * sz_cvec + 64 * 1024,
+            lora_bytes + sz_mid + sz_mask + sz_ap + sz_logits + 2 * sz_arg_p + 4 * sz_tok + 2 * sz_cpart + 2 * sz_cvec + 64 * 1024,
             4096,
         );
         var arena = try Arena.init(rn.device, rn.dev_idx, total_arena_bytes, mem_kind);
@@ -229,6 +244,7 @@ pub const GlimmerSoloSpecRuntime = struct {
 
         const lora_mid = try arena.alloc(sz_mid, 256);
         const intra_mask_dev = try arena.alloc(sz_mask, 256);
+        const rope_pos_dev = try arena.alloc(sz_tok, 256);
         const attn_partial = try arena.alloc(sz_ap, 256);
         const logits = try arena.alloc(sz_logits, 256);
         const argmax_part_val = try arena.alloc(sz_arg_p, 256);
@@ -247,12 +263,14 @@ pub const GlimmerSoloSpecRuntime = struct {
         for (slots) |*sl| sl.* = .{};
 
         std.debug.print(
-            "[glimmer-solospec] mode={s} r={d} scale={d:.3} draft_len={d} (block_mode={s}, trained_width={d}, pairs={d}, mask_id={d})\n",
+            "[glimmer-solospec] mode={s} r={d} scale={d:.3} verify_w={d} draft_w={d} packed={d} (block_mode={s}, trained_width={d}, pairs={d}, mask_id={d})\n",
             .{
                 @tagName(bundle.cfg.mode),
                 bundle.cfg.r,
                 bundle.cfg.scaling,
+                verify_width,
                 draft_len,
+                verify_width + draft_len,
                 spec.soloSpecBlockModeName(block_mode),
                 trained_width,
                 loaded_pairs,
@@ -264,12 +282,14 @@ pub const GlimmerSoloSpecRuntime = struct {
             .allocator = allocator,
             .cfg = bundle.cfg,
             .mask_token_id = mask_tok_id,
+            .verify_width = verify_width,
             .draft_len = draft_len,
             .arena = arena,
             .layers = layers,
             .slots = slots,
             .lora_mid = lora_mid,
             .intra_mask_dev = intra_mask_dev,
+            .rope_pos_dev = rope_pos_dev,
             .attn_partial = attn_partial,
             .logits = logits,
             .argmax_part_val = argmax_part_val,
@@ -392,7 +412,7 @@ pub const GlimmerSoloSpecRuntime = struct {
             self.prev_draft_logits_host = try self.allocator.alloc([]f32, self.slots.len);
             for (self.prev_draft_logits_host) |*p| p.* = &.{};
         }
-        const prev_need = self.draft_len * vocab_size;
+        const prev_need = @max(self.draft_len, self.verify_width -| 1) * vocab_size;
         for (self.prev_draft_logits_host) |*p| {
             if (p.len < prev_need) {
                 if (p.len > 0) self.allocator.free(p.*);
@@ -425,23 +445,27 @@ pub const GlimmerSoloSpecRuntime = struct {
         const vocab_size: usize = @intCast(rn.w.mc.vocab_size);
         if (is_stoch) try self.ensureStochasticBuffers(vocab_size);
 
-        const max_v_room = @min(max_room, @as(usize, rn.max_seq_len -| (pos_start + 1)));
-        const carry_v: usize = if (ss.pending_draft_len > 0) @min(ss.pending_draft_len, self.draft_len) else 0;
-        const ver_len: usize = @min(1 + carry_v, @max(@as(usize, 1), max_v_room));
-        const rem_for_draft: usize = @min(core.MAX_ONEPASS_BATCH -| ver_len, @as(usize, rn.max_seq_len -| (pos_start + @as(u32, @intCast(ver_len)) + 1)));
+        const kv_room: usize = @intCast(rn.max_seq_len -| pos_start);
+        const max_v_room: usize = @min(@max(@as(usize, 1), max_room), @max(@as(usize, 1), kv_room));
+        const ver_len: usize = @min(self.verify_width, max_v_room);
+        const rem_for_draft: usize = @min(core.MAX_ONEPASS_BATCH -| ver_len, kv_room -| ver_len);
         const draft_len: usize = @min(self.draft_len, rem_for_draft);
 
         const layout = try core.OnePassBatchLayout.init(ver_len, draft_len, core.MAX_ONEPASS_BATCH);
         var masks: [core.MAX_ONEPASS_BATCH]u64 = undefined;
+        var rope_pos: [core.MAX_ONEPASS_BATCH]u32 = undefined;
         try layout.buildIntraBlockMasks(masks[0..layout.total_m]);
+        try layout.buildPackedPositions(pos_start, rope_pos[0..layout.total_m]);
         try self.arena.copyIn(rn.device, self.intra_mask_dev, std.mem.sliceAsBytes(masks[0..layout.total_m]));
+        try self.arena.copyIn(rn.device, self.rope_pos_dev, std.mem.sliceAsBytes(rope_pos[0..layout.total_m]));
 
         var packed_toks: [core.MAX_ONEPASS_BATCH]u32 = undefined;
         packed_toks[0] = anchor_tok;
-        if (ver_len > 1) {
-            @memcpy(packed_toks[1..ver_len], ss.pending_drafts[0 .. ver_len - 1]);
+        @memset(packed_toks[1..layout.total_m], self.mask_token_id);
+        const live_in: usize = @min(ss.pending_draft_len, ver_len -| 1);
+        if (live_in > 0) {
+            @memcpy(packed_toks[1 .. 1 + live_in], ss.pending_drafts[0..live_in]);
         }
-        @memset(packed_toks[ver_len..layout.total_m], self.mask_token_id);
 
         try rn.forwardOnePassSoloSpec(
             slot_idx,
@@ -454,6 +478,7 @@ pub const GlimmerSoloSpecRuntime = struct {
                 .draft_len = @intCast(layout.draft_len),
                 .total_m = @intCast(layout.total_m),
                 .intra_mask_va = self.intra_mask_dev.va,
+                .rope_pos_va = self.rope_pos_dev.va,
                 .attn_partial_va = self.attn_partial.va,
                 .logits_va = self.logits.va,
                 .argmax_part_val_va = self.argmax_part_val.va,
@@ -470,10 +495,12 @@ pub const GlimmerSoloSpecRuntime = struct {
             },
         );
 
+        var k_live: usize = 0;
+        while (1 + k_live < ver_len and packed_toks[1 + k_live] != self.mask_token_id) : (k_live += 1) {}
+
         var n_acc: usize = 0;
         var bonus_or_fix: u32 = 0;
-        var full_accept = false;
-        const k_prev_draft = ver_len - 1;
+        var kept: usize = 1;
         if (!is_stoch) {
             var ver_preds: [core.MAX_ONEPASS_BATCH]u32 = undefined;
             try self.arena.copyOut(rn.device, std.mem.sliceAsBytes(ver_preds[0..ver_len]), .{
@@ -481,17 +508,17 @@ pub const GlimmerSoloSpecRuntime = struct {
                 .offset = self.out_tok.offset,
                 .size = ver_len * 4,
             });
-            const outcome = core.verifyGreedyVerifyRows(packed_toks[0..ver_len], ver_preds[0..ver_len]);
-            n_acc = outcome.n_accepted;
-            bonus_or_fix = outcome.bonus_or_fix_tok;
-            full_accept = outcome.full_accept;
+            const outcome = core.verifyOnePassChainGreedy(packed_toks[0..ver_len], ver_preds[0..ver_len], self.mask_token_id);
+            kept = outcome.kept;
+            n_acc = kept - 1;
+            bonus_or_fix = outcome.bonus;
         } else {
             try self.arena.copyOut(rn.device, std.mem.sliceAsBytes(self.cur_logits_host[0 .. layout.total_m * vocab_size]), .{
                 .va = self.logits.va,
                 .offset = self.logits.offset,
                 .size = layout.total_m * vocab_size * 4,
             });
-            if (k_prev_draft == 0) {
+            if (k_live == 0) {
                 bonus_or_fix = try core.sampleDraftRowExcludingMask(
                     rn.allocator,
                     &self.verify_scratch,
@@ -503,14 +530,15 @@ pub const GlimmerSoloSpecRuntime = struct {
                     self.mask_token_id,
                     prng_state,
                 );
-                full_accept = true;
+                kept = 1;
+                n_acc = 0;
             } else {
                 const vres = try core.verifyStochasticRows(
                     rn.allocator,
                     &self.verify_scratch,
-                    packed_toks[1..ver_len],
-                    self.prev_draft_logits_host[slot_idx][0 .. k_prev_draft * vocab_size],
-                    self.cur_logits_host[0 .. ver_len * vocab_size],
+                    packed_toks[1 .. 1 + k_live],
+                    self.prev_draft_logits_host[slot_idx][0 .. k_live * vocab_size],
+                    self.cur_logits_host[0 .. (k_live + 1) * vocab_size],
                     vocab_size,
                     0.0,
                     @floatCast(sampling.temperature),
@@ -520,46 +548,69 @@ pub const GlimmerSoloSpecRuntime = struct {
                     prng_state,
                 );
                 n_acc = vres.n_accepted;
+                kept = n_acc + 1;
                 bonus_or_fix = vres.bonus_or_fix_tok;
-                full_accept = (n_acc == k_prev_draft);
             }
         }
 
-        const commit_n = n_acc + 1;
         for (0..n_acc) |i| out_emitted[i] = packed_toks[1 + i];
         out_emitted[n_acc] = bonus_or_fix;
-        self.stats.recordStep(k_prev_draft, n_acc, full_accept);
+        const full_accept = (k_live > 0 and n_acc == k_live);
+        self.stats.recordStep(k_live, n_acc, full_accept);
 
-        if (full_accept and layout.draft_len > 0) {
+        if (layout.draft_len > 0) {
             if (!is_stoch) {
-                try self.arena.copyOut(rn.device, std.mem.sliceAsBytes(ss.pending_drafts[0..layout.draft_len]), .{
+                var draft_ids: [core.MAX_ONEPASS_BATCH]u32 = undefined;
+                try self.arena.copyOut(rn.device, std.mem.sliceAsBytes(draft_ids[0..layout.draft_len]), .{
                     .va = self.draft_ids_dev.va,
                     .offset = self.draft_ids_dev.offset,
                     .size = layout.draft_len * 4,
                 });
+                var next_chain: [core.MAX_ONEPASS_BATCH]u32 = undefined;
+                const live_tail = core.buildNextChainFromDropped(
+                    draft_ids[0..layout.draft_len],
+                    kept,
+                    bonus_or_fix,
+                    self.mask_token_id,
+                    self.verify_width,
+                    next_chain[0..self.verify_width],
+                );
+                if (self.verify_width > 1) {
+                    @memcpy(ss.pending_drafts[0 .. self.verify_width - 1], next_chain[1..self.verify_width]);
+                }
+                ss.pending_draft_len = live_tail;
+                if (live_tail > 0) self.stats.onepass_draft_hits += 1;
             } else {
                 const d_base = self.cur_logits_host[layout.verify_len * vocab_size .. layout.total_m * vocab_size];
-                @memcpy(self.prev_draft_logits_host[slot_idx][0 .. layout.draft_len * vocab_size], d_base);
-                for (0..layout.draft_len) |di| {
-                    ss.pending_drafts[di] = try core.sampleDraftRowExcludingMask(
-                        rn.allocator,
-                        &self.verify_scratch,
-                        d_base[di * vocab_size ..][0..vocab_size],
-                        0.0,
-                        @floatCast(sampling.temperature),
-                        sampling.top_k,
-                        @floatCast(sampling.top_p),
-                        self.mask_token_id,
-                        prng_state,
-                    );
+                var live_tail: usize = 0;
+                for (1..self.verify_width) |mi| {
+                    const idx = kept + mi - 1;
+                    if (idx < layout.draft_len) {
+                        const src_row = d_base[idx * vocab_size ..][0..vocab_size];
+                        @memcpy(self.prev_draft_logits_host[slot_idx][(mi - 1) * vocab_size ..][0..vocab_size], src_row);
+                        ss.pending_drafts[mi - 1] = try core.sampleDraftRowExcludingMask(
+                            rn.allocator,
+                            &self.verify_scratch,
+                            src_row,
+                            0.0,
+                            @floatCast(sampling.temperature),
+                            sampling.top_k,
+                            @floatCast(sampling.top_p),
+                            self.mask_token_id,
+                            prng_state,
+                        );
+                        live_tail += 1;
+                    } else {
+                        ss.pending_drafts[mi - 1] = self.mask_token_id;
+                    }
                 }
+                ss.pending_draft_len = live_tail;
+                if (live_tail > 0) self.stats.onepass_draft_hits += 1;
             }
-            ss.pending_draft_len = layout.draft_len;
-            self.stats.onepass_draft_hits += 1;
         } else {
             ss.pending_draft_len = 0;
         }
-        return commit_n;
+        return kept;
     }
 };
 

@@ -418,6 +418,9 @@ pub const AdapterConfig = struct {
     mode: SoloSpecMode = .two_pass,
     block_size: u32 = DEFAULT_SOLOSPEC_BLOCK,
     trained_width: ?u32 = null,
+    recommended_width: ?u32 = null,
+    recommended_draft_width: ?u32 = null,
+    drop_p_prime: bool = true,
     mask_token_id: ?u32 = null,
     carry_topk: u32 = DEFAULT_CARRY_TOPK,
     lora_off_at_seed: bool = false,
@@ -764,6 +767,36 @@ pub fn applySoloSpecConfigJson(allocator: std.mem.Allocator, cfg: *AdapterConfig
             try copyFixedPath(&cfg.litetree_depth31_path_buf, &cfg.litetree_depth31_path_len, p31.string);
         }
     }
+    if (obj.get("recommended_mlx_decode")) |rmd| {
+        if (rmd == .object) {
+            if (rmd.object.get("width")) |wv| {
+                if (jsonU32(wv)) |w| {
+                    if (w >= 2 and w <= MAX_SOLOSPEC_BLOCK) cfg.recommended_width = w;
+                }
+            }
+            if (rmd.object.get("draft_width")) |dwv| {
+                if (jsonU32(dwv)) |dw| {
+                    if (dw >= 1 and dw <= MAX_SOLOSPEC_BLOCK) cfg.recommended_draft_width = dw;
+                }
+            }
+            if (rmd.object.get("drop_p_prime")) |dp| {
+                if (dp == .bool) cfg.drop_p_prime = dp.bool;
+            }
+        }
+    }
+}
+
+fn isSoloSpecAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return false,
+    };
+    if (obj.get("model_type")) |mt| {
+        if (mt == .string and std.mem.indexOf(u8, mt.string, "solospec") != null) return true;
+    }
+    return obj.get("trained_width") != null or obj.get("recommended_mlx_decode") != null;
 }
 
 pub fn parseLiteTreeConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !LiteTreeConfig {
@@ -1155,11 +1188,27 @@ fn loadAdapterConfigs(
     defer allocator.free(ac_bytes);
     var cfg = try parseAdapterConfigJson(allocator, ac_bytes);
 
+    const sj_path = try std.fmt.allocPrint(allocator, "{s}/solospec.json", .{dir});
+    defer allocator.free(sj_path);
+    if (try readOptionalFile(allocator, io, sj_path, 4 * 1024 * 1024)) |sj_bytes| {
+        defer allocator.free(sj_bytes);
+        try applySoloSpecConfigJson(allocator, &cfg, sj_bytes);
+    }
+
     const sc_path = try std.fmt.allocPrint(allocator, "{s}/solospec_config.json", .{dir});
     defer allocator.free(sc_path);
     if (try readOptionalFile(allocator, io, sc_path, 4 * 1024 * 1024)) |sc_bytes| {
         defer allocator.free(sc_bytes);
         try applySoloSpecConfigJson(allocator, &cfg, sc_bytes);
+    }
+
+    const cj_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir});
+    defer allocator.free(cj_path);
+    if (try readOptionalFile(allocator, io, cj_path, 4 * 1024 * 1024)) |cj_bytes| {
+        defer allocator.free(cj_bytes);
+        if (isSoloSpecAdapterConfigJson(allocator, cj_bytes)) {
+            try applySoloSpecConfigJson(allocator, &cfg, cj_bytes);
+        }
     }
 
     if (try loadLiteTreeConfigForBlock(allocator, io, dir, &cfg, cfg.block_size)) |lt_cfg| {
@@ -2082,4 +2131,71 @@ test "MLX One-Pass Glimmer adapter config, lowercase keys, and transposed matrix
     try std.testing.expectApproxEqAbs(@as(f32, 40.0), @as(f32, @floatCast(@as(f16, @bitCast(p.b_f16[1])))), 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 30.0), @as(f32, @floatCast(@as(f16, @bitCast(p.b_f16[4])))), 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 60.0), @as(f32, @floatCast(@as(f16, @bitCast(p.b_f16[5])))), 1e-3);
+}
+
+test "oneiron Muse-Glimmer-1.5-30B-SoloSpec-MLX exact config bundle and PEFT F32 key layout" {
+    const alloc = std.testing.allocator;
+    var cfg = try parseAdapterConfigJson(alloc,
+        \\{"base_model_name_or_path":"meta-models/Muse-Glimmer-1.5-30B-INT4","bias":"none","inference_mode":true,"lora_alpha":128,"lora_dropout":0.0,"peft_type":"LORA","r":64,"target_modules":["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj"],"task_type":"CAUSAL_LM"}
+    );
+    try applySoloSpecConfigJson(alloc, &cfg,
+        \\{"mask_token_id":201818,"mode":"onepass","width":12}
+    );
+    const cj =
+        \\{"model_type":"muse_glimmer_solospec_adapter","mode":"onepass","dtype":"float32","runtime_dtype":"float16","r":64,"lora_alpha":128,"trained_width":12,"mask_token_id":201818,"recommended_mlx_decode":{"width":3,"draft_width":5,"packed_rows":8,"carry_k":0,"drop_p_prime":true,"compiled":true,"adaptive":true,"tau":1.5}}
+    ;
+    try std.testing.expect(isSoloSpecAdapterConfigJson(alloc, cj));
+    try std.testing.expect(!isSoloSpecAdapterConfigJson(alloc, "{\"model_type\":\"muse_glimmer_text\"}"));
+    try applySoloSpecConfigJson(alloc, &cfg, cj);
+
+    try std.testing.expectEqual(SoloSpecMode.onepass, cfg.mode);
+    try std.testing.expectEqual(@as(u32, 64), cfg.r);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), cfg.scaling, 1e-6);
+    try std.testing.expectEqual(@as(?u32, 12), cfg.trained_width);
+    try std.testing.expectEqual(@as(?u32, 201818), cfg.mask_token_id);
+    try std.testing.expectEqual(@as(?u32, 3), cfg.recommended_width);
+    try std.testing.expectEqual(@as(?u32, 5), cfg.recommended_draft_width);
+    try std.testing.expect(cfg.drop_p_prime);
+
+    // Exact PEFT key prefix and F32 matrix layout for all 4 self_attn projections.
+    const kq = parseLoraKey("base_model.model.model.language_model.layers.51.self_attn.q_proj.lora_A.weight").?;
+    try std.testing.expectEqual(@as(u32, 51), kq.layer_idx);
+    try std.testing.expectEqual(ProjectionKind.q_proj, kq.proj);
+    try std.testing.expect(!kq.is_lora_b);
+    try std.testing.expect(!kq.is_mlx_lower);
+    const kv = parseLoraKey("base_model.model.model.language_model.layers.0.self_attn.v_proj.lora_B.weight").?;
+    try std.testing.expectEqual(ProjectionKind.v_proj, kv.proj);
+    try std.testing.expect(kv.is_lora_b);
+    const ko = parseLoraKey("base_model.model.model.language_model.layers.17.self_attn.o_proj.lora_B.weight").?;
+    try std.testing.expectEqual(ProjectionKind.o_proj, ko.proj);
+    try std.testing.expect(ko.is_lora_b);
+
+    const a_f32 = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // [r=2, in=4]
+    const b_f32 = [_]f32{ 9, 10, 11, 12, 13, 14 }; // [out=3, r=2]
+    const hdr =
+        \\{"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]},"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight":{"dtype":"F32","shape":[3,2],"data_offsets":[32,56]}}
+    ;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var hdr_len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hdr_len_le, @intCast(hdr.len), .little);
+    try buf.appendSlice(alloc, &hdr_len_le);
+    try buf.appendSlice(alloc, hdr);
+    try buf.appendSlice(alloc, std.mem.sliceAsBytes(&a_f32));
+    try buf.appendSlice(alloc, std.mem.sliceAsBytes(&b_f32));
+
+    var bundle = try loadSafetensorsFromSlice(alloc, .{
+        .r = 2,
+        .lora_alpha = 4.0,
+        .scaling = 2.0,
+        .mode = .onepass,
+    }, &.{buf.items});
+    defer bundle.deinit();
+    try std.testing.expectEqual(@as(usize, 1), bundle.pairs.len);
+    try std.testing.expectEqual(@as(u32, 4), bundle.pairs[0].in_features);
+    try std.testing.expectEqual(@as(u32, 3), bundle.pairs[0].out_features);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].a_f16[0])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].a_f16[1])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].b_f16[0])))), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), @as(f32, @floatCast(@as(f16, @bitCast(bundle.pairs[0].b_f16[1])))), 1e-3);
 }

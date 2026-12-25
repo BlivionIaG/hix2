@@ -1542,17 +1542,21 @@ test "Muse-Glimmer-1.5 One-Pass SoloSpec VRAM budget and masked attention parity
     // r=64 q/k/v/o across 52L + 32-row packed scratch arena must fit well under 1.5 GiB.
     try std.testing.expect(ss_vram > 64 * 1024 * 1024 and ss_vram < 1536 * 1024 * 1024);
 
-    // Exact f64 reference check: One-Pass [V=4 causal | D=4 bidir] matches causal AR on rows 0..3,
-    // and draft rows 4..7 attend to prefix + verify + all draft positions.
+    // Exact f64 reference check: One-Pass V=3, D=5, M=8 (Muse-Glimmer-1.5-30B-SoloSpec-MLX)
+    // matches causal AR identically on verify rows 0..2, uses drop_p_prime logical RoPE/SWA
+    // positions [base..base+2, base+1..base+5], and respects SWA wrapping at base=2048, window=2048.
     const prefix_len: usize = 6;
-    const V: usize = 4;
-    const D: usize = 4;
+    const V: usize = 3;
+    const D: usize = 5;
     const M: usize = V + D;
     const total_len: usize = prefix_len + M;
     const hd: usize = 8;
     const layout = try spec.solospec_core.OnePassBatchLayout.init(V, D, spec.solospec_core.MAX_ONEPASS_BATCH);
     var masks: [M]u64 = undefined;
+    var positions: [M]u32 = undefined;
     try layout.buildIntraBlockMasks(&masks);
+    try layout.buildPackedPositions(prefix_len, &positions);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 7, 8, 7, 8, 9, 10, 11 }, &positions);
 
     var q_mat: [M * hd]f64 = undefined;
     var k_mat: [total_len * hd]f64 = undefined;
@@ -1574,7 +1578,7 @@ test "Muse-Glimmer-1.5 One-Pass SoloSpec VRAM budget and masked attention parity
             var dot: f64 = 0.0;
             for (0..hd) |d| dot += q_mat[qr * hd + d] * k_mat[kp * hd + d];
             dot *= scale;
-            if (layout.allowsAttention(&masks, prefix_len, qr, kp, 0)) {
+            if (layout.allowsAttention(&masks, &positions, prefix_len, qr, kp, 0)) {
                 s_mask[kp] = dot;
                 m_mask = @max(m_mask, dot);
             }
@@ -1603,6 +1607,15 @@ test "Muse-Glimmer-1.5 One-Pass SoloSpec VRAM budget and masked attention parity
     }
     // Draft rows V..M-1 strictly attend to the final draft token (kp = total_len - 1).
     for (V..M) |qr| {
-        try std.testing.expect(layout.allowsAttention(&masks, prefix_len, qr, total_len - 1, 0));
+        try std.testing.expect(layout.allowsAttention(&masks, &positions, prefix_len, qr, total_len - 1, 0));
     }
+    // SWA wrap check at prefix_len=2048, window=2048: logical draft pos[3]=2049 drops kp=1, keeps kp=2.
+    var swa_pos: [M]u32 = undefined;
+    try layout.buildPackedPositions(2048, &swa_pos);
+    try std.testing.expect(!layout.allowsAttention(&masks, &swa_pos, 2048, 0, 0, 2048));
+    try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 0, 1, 2048));
+    try std.testing.expect(!layout.allowsAttention(&masks, &swa_pos, 2048, 3, 1, 2048));
+    try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 3, 2, 2048));
+    try std.testing.expect(!layout.allowsAttention(&masks, &swa_pos, 2048, 7, 5, 2048));
+    try std.testing.expect(layout.allowsAttention(&masks, &swa_pos, 2048, 7, 6, 2048));
 }
