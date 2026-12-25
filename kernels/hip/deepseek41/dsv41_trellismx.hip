@@ -1450,9 +1450,8 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
     const uint32_t r = lane & 3u;
     const uint32_t n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
     const uint32_t row0_l = rt_load * 16u + n0;
-    const uint32_t row1_l = row0_l + 8u;
     const auto csf0 = valid_rt_load ? hix2_trellismx::csf_load_row_meta(desc, row0_l) : hix2_trellismx::CsfRowMeta{};
-    const auto csf1 = valid_rt_load ? hix2_trellismx::csf_load_row_meta(desc, row1_l) : hix2_trellismx::CsfRowMeta{};
+    const auto csf1 = valid_rt_load ? hix2_trellismx::csf_load_row_meta(desc, row0_l + 8u) : hix2_trellismx::CsfRowMeta{};
 
     const uint32_t r3pk = hix2_trellismx::ring3_lane_geom_pk(lane, desc.bits);
     const uint32_t ring_sz = desc.bits << 3;
@@ -1472,13 +1471,14 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
     uint32_t bp_w0 = 0u, bp_w1 = 0u;
 
     auto decode_pair_to_lds = [&](uint32_t buf, uint32_t col32_v, uint32_t tw0, uint32_t tw1) __attribute__((always_inline)) {
+        const uint32_t row1_l = row0_l + 8u;
         if ((col32_v & 31u) == 0u) {
             bp_w0 = hix2_trellismx::csf_load_bp_word(csf0, col32_v >> 5);
             bp_w1 = hix2_trellismx::csf_load_bp_word(csf1, col32_v >> 5);
         }
         const uint32_t sh0 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf0, row0_l, col32_v, bp_w0);
         const uint32_t sh1 = hix2_trellismx::csf_block_shift_meta_cached(desc, csf1, row1_l, col32_v, bp_w1);
-        #pragma unroll
+        #pragma unroll 1
         for (uint32_t sub = 0u; sub < 2u; ++sub) {
             const uint32_t tw = (sub == 0u) ? tw0 : tw1;
             uint32_t wins[8];
@@ -1487,13 +1487,13 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
                 base_trellis + static_cast<uint64_t>(col32_v * 2u + sub) * wpt,
                 r3pk, desc.bits, wins);
             uint16_t* dst0 = reinterpret_cast<uint16_t*>(&sW[buf][wave][n0][sub * 4u]);
-            uint16_t* dst1 = reinterpret_cast<uint16_t*>(&sW[buf][wave][n0 + 8u][sub * 4u]);
             dst0[r] = static_cast<uint16_t>(
                 static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[0]) << sh0)) |
                 (static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[1]) << sh0)) << 8));
             dst0[4u + r] = static_cast<uint16_t>(
                 static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[2]) << sh0)) |
                 (static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[3]) << sh0)) << 8));
+            uint16_t* dst1 = reinterpret_cast<uint16_t*>(&sW[buf][wave][n0 + 8u][sub * 4u]);
             dst1[r] = static_cast<uint16_t>(
                 static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[4]) << sh1)) |
                 (static_cast<uint32_t>(static_cast<uint8_t>(hix2_trellismx::npk_e2m1_x2(wins[5]) << sh1)) << 8));
@@ -1529,18 +1529,12 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
         const uint32_t nxt = cur ^ 1u;
         const bool has_nxt = (col32 + 1u < n_k32);
 
-        uint2 xv_nxt{0u, 0u};
         uint32_t tw0_nxt = 0u, tw1_nxt = 0u;
-        if (has_nxt) {
+        if (has_nxt && valid_rt_load) {
             const uint32_t c_nxt = col32 + 1u;
-            if (lm < m_cnt) {
-                xv_nxt = *reinterpret_cast<G_CPTR(uint2)>(x_i8 + static_cast<uint64_t>(sXrow[lm]) * K + c_nxt * 32u + lw2 * 8u);
-            }
-            if (valid_rt_load) {
-                G_CPTR(uint32_t) tp_nxt = base_trellis + static_cast<uint64_t>(c_nxt * 2u) * wpt;
-                tw0_nxt = hix2_trellismx::ring3_load_tw_nt(tp_nxt, lane, ring_sz, trellis_view, args.use_slc);
-                tw1_nxt = hix2_trellismx::ring3_load_tw_nt(tp_nxt + static_cast<uint64_t>(wpt), lane, ring_sz, trellis_view, args.use_slc);
-            }
+            G_CPTR(uint32_t) tp_nxt = base_trellis + static_cast<uint64_t>(c_nxt * 2u) * wpt;
+            tw0_nxt = hix2_trellismx::ring3_load_tw_nt(tp_nxt, lane, ring_sz, trellis_view, args.use_slc);
+            tw1_nxt = hix2_trellismx::ring3_load_tw_nt(tp_nxt + static_cast<uint64_t>(wpt), lane, ring_sz, trellis_view, args.use_slc);
         }
 
         if (active_m0 || active_m1) {
@@ -1584,6 +1578,7 @@ void hix2_ds41_trellismx_moe_gemm_i8(Hix2Ds41TrellisMoeGemmArgs args) {
 
         if (has_nxt) {
             if (lm < m_cnt) {
+                const uint2 xv_nxt = *reinterpret_cast<G_CPTR(uint2)>(x_i8 + static_cast<uint64_t>(sXrow[lm]) * K + (col32 + 1u) * 32u + lw2 * 8u);
                 sX[nxt][lm][lw2 * 2u + 0u] = xv_nxt.x;
                 sX[nxt][lm][lw2 * 2u + 1u] = xv_nxt.y;
             }
