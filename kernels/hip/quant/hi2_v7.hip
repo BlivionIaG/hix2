@@ -528,7 +528,9 @@ extern "C" __global__ __launch_bounds__(32) void hix2_v7_gemv_draft_u2(Hix2Hi2V7
             const uint32_t kt_a = kt_base + p;
             const uint32_t w_a = v7_load_tile_word<16u>(codes, view, is_soa, aligned_aos, use_slc, kt_a, rt, n_rt, lane);
             const uint32_t w_b = v7_load_tile_word<16u>(codes, view, is_soa, aligned_aos, use_slc, kt_a + 1u, rt, n_rt, lane);
-            const uint32_t w_row = (kh == 0u) ? v7_bpermute_u32(w_a, row_in) : v7_bpermute_u32(w_b, row_in);
+            const uint32_t w_a_row = v7_bpermute_u32(w_a, row_in);
+            const uint32_t w_b_row = v7_bpermute_u32(w_b, row_in);
+            const uint32_t w_row = (kh == 0u) ? w_a_row : w_b_row;
             const uint32_t x_col = (kt_a + kh) << 2;
             #pragma unroll
             for (uint32_t q = 0u; q < 4u; ++q) {

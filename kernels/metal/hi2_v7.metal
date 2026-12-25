@@ -382,9 +382,9 @@ kernel void hix2_v7_gemv_draft_u2(
             const uint32_t kt_a = kt_base + p;
             const uint32_t w_a = hix2_v7_load_word(codes, is_soa, 16u, kt_a, rt, n_rt, lane);
             const uint32_t w_b = hix2_v7_load_word(codes, is_soa, 16u, kt_a + 1u, rt, n_rt, lane);
-            const uint32_t w_row = (kh == 0u)
-                ? simd_shuffle(w_a, static_cast<ushort>(row_in))
-                : simd_shuffle(w_b, static_cast<ushort>(row_in));
+            const uint32_t w_a_row = simd_shuffle(w_a, static_cast<ushort>(row_in));
+            const uint32_t w_b_row = simd_shuffle(w_b, static_cast<ushort>(row_in));
+            const uint32_t w_row = (kh == 0u) ? w_a_row : w_b_row;
             const uint32_t x_col = (kt_a + kh) << 2;
             #pragma unroll
             for (uint32_t q = 0u; q < 4u; ++q) {
