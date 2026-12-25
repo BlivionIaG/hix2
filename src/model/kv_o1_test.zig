@@ -503,29 +503,84 @@ pub fn validateGpuIndex(gpu_idx: u32, device_count: u32) !void {
     if (device_count == 0 or gpu_idx >= device_count) return error.InvalidGpu;
 }
 
-pub fn archSubdirForGfxTarget(gfx_target: u32) ?[]const u8 {
-    if (gfx_target >= 110000 and gfx_target < 120000) return "gfx1100";
-    if (gfx_target >= 100300 and gfx_target < 110000) return "gfx1030";
-    if (gfx_target >= 100100 and gfx_target < 100300) return "gfx1011";
+pub fn stripGfxFeatureSuffix(raw: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, raw, ':')) |idx| return raw[0..idx];
+    return raw;
+}
+
+pub fn exactGfxArchName(gfx_target: u32, buf: *[16]u8) ?[]const u8 {
+    const major = gfx_target / 10000;
+    const minor = (gfx_target / 100) % 100;
+    const step = gfx_target % 100;
+    if ((major != 10 and major != 11) or minor >= 10 or step >= 10) return null;
+    return std.fmt.bufPrint(buf, "gfx{d}{d}{d}", .{ major, minor, step }) catch null;
+}
+
+pub fn baseArchForName(arch_name: []const u8) ?[]const u8 {
+    const clean = stripGfxFeatureSuffix(arch_name);
+    if (std.mem.startsWith(u8, clean, "gfx110")) return "gfx1100";
+    if (std.mem.startsWith(u8, clean, "gfx103")) return "gfx1030";
+    if (std.mem.startsWith(u8, clean, "gfx101")) return "gfx1011";
     return null;
+}
+
+pub const ModuleCandidates = struct {
+    paths: [3][]const u8 = .{ "", "", "" },
+    len: usize = 0,
+
+    pub fn slice(self: *const ModuleCandidates) []const []const u8 {
+        return self.paths[0..self.len];
+    }
+
+    fn push(self: *ModuleCandidates, p: []const u8) void {
+        if (self.len >= self.paths.len) return;
+        for (self.paths[0..self.len]) |existing| {
+            if (std.mem.eql(u8, existing, p)) return;
+        }
+        self.paths[self.len] = p;
+        self.len += 1;
+    }
+};
+
+pub fn defaultModuleCandidatesForArchName(
+    is_metal: bool,
+    exact_arch_raw: ?[]const u8,
+    exact_buf: *[128]u8,
+    base_buf: *[128]u8,
+) ModuleCandidates {
+    var out: ModuleCandidates = .{};
+    if (is_metal) {
+        out.push("zig-out/metallib/kv_o1_metal.metallib");
+        return out;
+    }
+    if (exact_arch_raw) |raw| {
+        const exact = stripGfxFeatureSuffix(raw);
+        if (exact.len > 0) {
+            if (std.fmt.bufPrint(exact_buf, "zig-out/hsaco/{s}/kv_o1_kir.hsaco", .{exact})) |p| {
+                out.push(p);
+            } else |_| {}
+            if (baseArchForName(exact)) |base| {
+                if (!std.mem.eql(u8, base, exact)) {
+                    if (std.fmt.bufPrint(base_buf, "zig-out/hsaco/{s}/kv_o1_kir.hsaco", .{base})) |p| {
+                        out.push(p);
+                    } else |_| {}
+                }
+            }
+        }
+    }
+    out.push("zig-out/hsaco/kv_o1_kir.hsaco");
+    return out;
 }
 
 pub fn defaultModuleCandidates(
     is_metal: bool,
     gfx_target: u32,
-    buf: *[128]u8,
-) struct { first: []const u8, fallback: ?[]const u8 } {
-    if (is_metal) {
-        return .{ .first = "zig-out/metallib/kv_o1_metal.metallib", .fallback = null };
-    }
-    const flat = "zig-out/hsaco/kv_o1_kir.hsaco";
-    if (archSubdirForGfxTarget(gfx_target)) |arch| {
-        const sub = std.fmt.bufPrint(buf, "zig-out/hsaco/{s}/kv_o1_kir.hsaco", .{arch}) catch {
-            return .{ .first = flat, .fallback = null };
-        };
-        return .{ .first = sub, .fallback = flat };
-    }
-    return .{ .first = flat, .fallback = null };
+    arch_buf: *[16]u8,
+    exact_buf: *[128]u8,
+    base_buf: *[128]u8,
+) ModuleCandidates {
+    const exact = if (is_metal) null else exactGfxArchName(gfx_target, arch_buf);
+    return defaultModuleCandidatesForArchName(is_metal, exact, exact_buf, base_buf);
 }
 
 fn readDefaultOrExplicitModule(
@@ -538,16 +593,21 @@ fn readDefaultOrExplicitModule(
     if (explicit_path) |p| {
         return std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(64 * 1024 * 1024));
     }
-    var path_buf: [128]u8 = undefined;
-    const cands = defaultModuleCandidates(is_metal, gfx_target, &path_buf);
-    return std.Io.Dir.cwd().readFileAlloc(io, cands.first, alloc, .limited(64 * 1024 * 1024)) catch |err| {
-        if (err == error.FileNotFound) {
-            if (cands.fallback) |fb| {
-                return std.Io.Dir.cwd().readFileAlloc(io, fb, alloc, .limited(64 * 1024 * 1024));
+    var arch_buf: [16]u8 = undefined;
+    var exact_buf: [128]u8 = undefined;
+    var base_buf: [128]u8 = undefined;
+    const cands = defaultModuleCandidates(is_metal, gfx_target, &arch_buf, &exact_buf, &base_buf);
+    var last_err: anyerror = error.FileNotFound;
+    for (cands.slice()) |cand| {
+        return std.Io.Dir.cwd().readFileAlloc(io, cand, alloc, .limited(64 * 1024 * 1024)) catch |err| {
+            if (err == error.FileNotFound) {
+                last_err = err;
+                continue;
             }
-        }
-        return err;
-    };
+            return err;
+        };
+    }
+    return last_err;
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -681,25 +741,46 @@ test "kv-o1-smoke CLI --gpu parsing and validation" {
     try std.testing.expectError(error.InvalidGpu, validateGpuIndex(0, 0));
 }
 
-test "kv-o1-smoke default module resolution supports multi-arch and single-arch HSACO" {
-    var buf: [128]u8 = undefined;
-    const metal_c = defaultModuleCandidates(true, hal.METAL_GFX_TARGET, &buf);
-    try std.testing.expectEqualStrings("zig-out/metallib/kv_o1_metal.metallib", metal_c.first);
-    try std.testing.expectEqual(@as(?[]const u8, null), metal_c.fallback);
+test "kv-o1-smoke default module resolution supports exact, base, and single-arch HSACO" {
+    var arch_buf: [16]u8 = undefined;
+    var exact_buf: [128]u8 = undefined;
+    var base_buf: [128]u8 = undefined;
 
-    const r1_c = defaultModuleCandidates(false, 100101, &buf);
-    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1011/kv_o1_kir.hsaco", r1_c.first);
-    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r1_c.fallback.?);
+    const metal_c = defaultModuleCandidates(true, hal.METAL_GFX_TARGET, &arch_buf, &exact_buf, &base_buf);
+    try std.testing.expectEqual(@as(usize, 1), metal_c.len);
+    try std.testing.expectEqualStrings("zig-out/metallib/kv_o1_metal.metallib", metal_c.slice()[0]);
 
-    const r2_c = defaultModuleCandidates(false, 100300, &buf);
-    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1030/kv_o1_kir.hsaco", r2_c.first);
-    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r2_c.fallback.?);
+    const r1_c = defaultModuleCandidates(false, 100101, &arch_buf, &exact_buf, &base_buf);
+    try std.testing.expectEqual(@as(usize, 2), r1_c.len);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1011/kv_o1_kir.hsaco", r1_c.slice()[0]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r1_c.slice()[1]);
 
-    const r3_c = defaultModuleCandidates(false, 110000, &buf);
-    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1100/kv_o1_kir.hsaco", r3_c.first);
-    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r3_c.fallback.?);
+    const r2_c = defaultModuleCandidates(false, 100300, &arch_buf, &exact_buf, &base_buf);
+    try std.testing.expectEqual(@as(usize, 2), r2_c.len);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1030/kv_o1_kir.hsaco", r2_c.slice()[0]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r2_c.slice()[1]);
 
-    const unk_c = defaultModuleCandidates(false, 0, &buf);
-    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", unk_c.first);
-    try std.testing.expectEqual(@as(?[]const u8, null), unk_c.fallback);
+    // Non-base targets try exact dir -> base arch dir -> flat single-arch fallback.
+    const r2_1031 = defaultModuleCandidates(false, 100301, &arch_buf, &exact_buf, &base_buf);
+    try std.testing.expectEqual(@as(usize, 3), r2_1031.len);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1031/kv_o1_kir.hsaco", r2_1031.slice()[0]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1030/kv_o1_kir.hsaco", r2_1031.slice()[1]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r2_1031.slice()[2]);
+
+    const r3_1101 = defaultModuleCandidates(false, 110001, &arch_buf, &exact_buf, &base_buf);
+    try std.testing.expectEqual(@as(usize, 3), r3_1101.len);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1101/kv_o1_kir.hsaco", r3_1101.slice()[0]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1100/kv_o1_kir.hsaco", r3_1101.slice()[1]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", r3_1101.slice()[2]);
+
+    // Feature suffixes (:xnack-, :sramecc-) are stripped cleanly before path lookup.
+    const suffixed = defaultModuleCandidatesForArchName(false, "gfx1031:sramecc-:xnack-", &exact_buf, &base_buf);
+    try std.testing.expectEqual(@as(usize, 3), suffixed.len);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1031/kv_o1_kir.hsaco", suffixed.slice()[0]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/gfx1030/kv_o1_kir.hsaco", suffixed.slice()[1]);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", suffixed.slice()[2]);
+
+    const unk_c = defaultModuleCandidates(false, 0, &arch_buf, &exact_buf, &base_buf);
+    try std.testing.expectEqual(@as(usize, 1), unk_c.len);
+    try std.testing.expectEqualStrings("zig-out/hsaco/kv_o1_kir.hsaco", unk_c.slice()[0]);
 }
