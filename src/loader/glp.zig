@@ -2728,3 +2728,54 @@ test "GLP v5 basis rank-2 parses and applies target/gate" {
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), x[0], 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 0.18877), x[1], 1e-4);
 }
+
+test "GLP v5 basis rank-3 parses three orthogonal axes and gates" {
+    const alloc = std.testing.allocator;
+    const kvs = [_]TestKvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 3 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+        .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+        .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        .{ .key = "glp.alpha_default", .val = .{ .f32_v = 0.0 } },
+    };
+    const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const q2 = [_]f32{ 0.0, 0.0, 1.0, 0.0 };
+    const pos = [_]f32{ 3.0, 1.0, 2.0 };
+    const neg = [_]f32{ 1.0, -1.0, 0.0 };
+    const mix = [_]f32{ 1.0, 1.0, 1.0 };
+    const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const gw2 = [_]f32{ 0.0, 0.0, 1.0, 0.0 };
+    const zero = [_]f32{ 0.0 };
+    const ten = [_]f32{ 10.0 };
+    const tensors = [_]TestTensor{
+        .{ .name = "basis.Q.0.0", .data = &q0 },
+        .{ .name = "basis.Q.0.1", .data = &q1 },
+        .{ .name = "basis.Q.0.2", .data = &q2 },
+        .{ .name = "basis.target.pos.0", .data = &pos },
+        .{ .name = "basis.target.neg.0", .data = &neg },
+        .{ .name = "basis.mix.0", .data = &mix },
+        .{ .name = "gate.w.0.0", .data = &gw0 },
+        .{ .name = "gate.b.0.0", .data = &ten },
+        .{ .name = "gate.w.0.1", .data = &gw1 },
+        .{ .name = "gate.b.0.1", .data = &zero },
+        .{ .name = "gate.w.0.2", .data = &gw2 },
+        .{ .name = "gate.b.0.2", .data = &zero },
+    };
+    const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+    var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4 });
+    defer plan.deinit();
+    try std.testing.expectEqual(Mode.basis, plan.mode);
+    try std.testing.expectEqual(@as(u32, 3), plan.rank);
+    try std.testing.expectEqual(Gate.linear, plan.gate);
+
+    var x = [_]f32{ 0.5, 0.5, 0.5, 0.0 };
+    applySteerHostStreams(&plan, 0, 0.0, 1, &x);
+    for (x) |v| try std.testing.expect(std.math.isFinite(v));
+    try std.testing.expect(@abs(x[0] - 0.5) > 1e-3);
+}

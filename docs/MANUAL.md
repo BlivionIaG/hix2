@@ -199,7 +199,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--profile <mode>` | `HIX2_PROF` | `off` | `off` \| `step` \| `phase` \| `full` | Opt-in zero-ROCm AQL/KFD/USDT profiler & `/debug/profile` (`0.00%` overhead when `off`) |
 | `--autotune <mode>` | `HIX2_AUTOTUNE` | `off` | `off` \| `calibrate` \| `bandit` | Opt-in pre-compiled kernel variant autotuner |
 | `--tune-cache-dir <dir>` | `HIX2_TUNE_CACHE_DIR` | `~/.cache/hix2` | directory path | Autotune SKU JSON cache directory |
-| `--steer-file <path.gguf>` | — | `null` | GGUF v3 file | Load weightle.ss GLP (`spec_version = 1–4`) steering directions (`qwen4_moe`, `mistral5`, `lfm3_omni`, `muse_glimmer`; zero overhead when unset) |
+| `--steer-file <path.gguf>` | — | `null` | GGUF v3 file | Load weightle.ss GLP (`spec_version = 1–5`) steering directions (`qwen4_moe`, `mistral5`, `lfm3_omni`, `muse_glimmer`; zero overhead when unset) |
 | `--steer-alpha <f32>` | — | `null` | finite float | Override GLP `glp.alpha_default` (`0.0` = no-op; default: file metadata or `1.0`) |
 | `--steer-layers <spec>` | — | `null` | e.g. `12-24` or `10,12,14` | Filter active steering layers |
 | `--steer-allow-hook-mismatch` | — | `false` | flag | Explicit opt-in to override `glp.hook_point` / `direction.0` conformance checks |
