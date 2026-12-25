@@ -143,15 +143,13 @@ __device__ __forceinline__ void dsv41_megakernel_body(
     __syncthreads();
 
     auto grid_sync = [&](bool inv_vec, bool inv_smem) __attribute__((always_inline)) {
+        (void)inv_smem;
         G_CPTR(Hix2Ds41MegaState) st_s = reinterpret_cast<G_CPTR(Hix2Ds41MegaState)>(hix2_uniform_u64<true>(lp.state_va));
-        if (inv_vec && inv_smem) {
+        // Always invalidate K$ (s_dcache) alongside GL0/GL1 so uniform scalar reads of
+        // per-layer overwritten buffers (x_sc_va, mhc_part_va, gates_va, mla_part_lse_va,
+        // router_ids_va, router_wts_va) never observe stale values across phases/layers.
+        if (inv_vec) {
             hix2_mega_barrier_sync<true, true, false, true>(
-                reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_ctr_va),
-                reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_gen_va),
-                hix2_uniform_u32<true>(lp.mega_ctas),
-                &lp.step_gen);
-        } else if (inv_vec) {
-            hix2_mega_barrier_sync<true, false, false, true>(
                 reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_ctr_va),
                 reinterpret_cast<G_PTR(uint32_t)>(st_s->barrier_gen_va),
                 hix2_uniform_u32<true>(lp.mega_ctas),

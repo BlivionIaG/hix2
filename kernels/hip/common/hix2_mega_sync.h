@@ -141,7 +141,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                         spins = 0u;
                     }
                 }
-                __builtin_amdgcn_s_sleep(0);
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
             }
         }
         *lds_gen = next_lds;
@@ -256,7 +256,7 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                     }
                     spins = 0u;
                 }
-                __builtin_amdgcn_s_sleep(0);
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
             }
         }
         if (inv_vec) {
@@ -345,8 +345,8 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_peers_bounded(
         while (hix2_p2p_before(
             __hip_atomic_load(const_cast<G_PTR(uint32_t)>(&myflags[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
             seq)) {
-            __builtin_amdgcn_s_sleep(1);
-            if ((++poll_iter & 255u) != 0u) continue;
+            if (++poll_iter > 8u) __builtin_amdgcn_s_sleep(1);
+            if ((poll_iter & 255u) != 0u) continue;
             const uint64_t now = gpu_wall_clock64();
             const uint64_t raw_wait = ps->wait_ticks;
             const uint64_t wait_ticks = (raw_wait != 0ull && raw_wait < timeout_ticks_override)
@@ -466,7 +466,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
                     }
                     spins = 0u;
                 }
-                __builtin_amdgcn_s_sleep(0);
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
             }
         }
         *lds_gen = next_lds;
@@ -498,8 +498,8 @@ __device__ __forceinline__ bool hix2_mega_p2p_wait_mask_bounded(
         while (hix2_p2p_before(
             __hip_atomic_load(const_cast<G_PTR(uint32_t)>(&myflags[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
             seq)) {
-            __builtin_amdgcn_s_sleep(1);
-            if ((++poll_iter & 255u) != 0u) continue;
+            if (++poll_iter > 8u) __builtin_amdgcn_s_sleep(1);
+            if ((poll_iter & 255u) != 0u) continue;
             const uint64_t now = gpu_wall_clock64();
             const uint64_t raw_wait = ps->wait_ticks;
             const uint64_t wait_ticks = (raw_wait != 0ull && raw_wait < timeout_ticks_override)
@@ -616,7 +616,7 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
                     }
                     spins = 0u;
                 }
-                __builtin_amdgcn_s_sleep(0);
+                if (spins > 8u) __builtin_amdgcn_s_sleep(0);
             }
         }
         *lds_gen = next_lds;

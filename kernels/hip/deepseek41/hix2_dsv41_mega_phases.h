@@ -356,8 +356,8 @@ __device__ __forceinline__ void phase_engram_wait_cta0(
                    const_cast<G_PTR(uint64_t)>(&sigs[lay->engram_slot]),
                    __ATOMIC_ACQUIRE,
                    __HIP_MEMORY_SCOPE_SYSTEM) < want) {
-            __builtin_amdgcn_s_sleep(1);
-            if ((++spins & 0xFFu) == 0u) {
+            if (++spins > 8u) __builtin_amdgcn_s_sleep(1);
+            if ((spins & 0xFFu) == 0u) {
                 if ((gpu_wall_clock64() - t0) > timeout_ticks) {
                     asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
                     hix2_store_u32_glc(
@@ -977,6 +977,17 @@ __device__ __forceinline__ void phase_rope_partial_row(
 // for all m=1..MaxM tokens, coalesced loads, ZERO 16x redundant decodes, ZERO 6x HBM re-reads!)
 // ---------------------------------------------------------------------------
 
+// NBIO-friendly P2P push order (matches #315 p2p_allreduce.hip kOff={1,3,2} for world==4).
+__device__ __forceinline__ uint32_t ds41_p2p_push_peer_idx(uint32_t rank, uint32_t world, uint32_t step) {
+    if (world == 4u) {
+        static constexpr uint32_t kOff[3] = { 1u, 3u, 2u };
+        return rank ^ kOff[step - 1u];
+    }
+    return ((world & (world - 1u)) == 0u)
+        ? (rank ^ step)
+        : ((rank + step < world) ? (rank + step) : (rank + step - world));
+}
+
 __device__ __forceinline__ uint32_t unpack_grp_u8(uint32_t lo, uint32_t hi, uint32_t idx) {
     const uint32_t w = (idx < 4u) ? lo : hi;
     return (w >> ((idx & 3u) * 8u)) & 0xFFu;
@@ -1151,7 +1162,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
     #pragma unroll
     for (uint32_t tm = 0u; tm < TileM; ++tm) {
         if (tm < m_cnt_sub) {
-            acc_out[tm] += hix2_shfl_xor_f32<1>(acc_out[tm]);
+            acc_out[tm] = hix2_dpp_add_step<1>(acc_out[tm]);
         }
     }
 }
@@ -1570,12 +1581,12 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                             const uint32_t m_abs = m_base_eff + tm;
                             const float v_me = acc[tm] * (x_sc_base[m_abs] * rs);
                             const uint32_t h_me = static_cast<uint32_t>(hix2_f2h_bits(v_me));
-                            const uint32_t h_nb = static_cast<uint32_t>(__shfl_xor(static_cast<int>(h_me), 2, kWaveSize));
+                            const uint32_t h_nb = hix2_shfl_xor_u32<2>(h_me);
                             const uint32_t p32 = ((ri_l & 1u) == 0u) ? (h_me | (h_nb << 16)) : 0u;
                             const uint32_t w0 = p32;
-                            const uint32_t w1 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(p32), 4, kWaveSize));
-                            const uint32_t w2 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(p32), 8, kWaveSize));
-                            const uint32_t w3 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(w1), 8, kWaveSize));
+                            const uint32_t w1 = hix2_shfl_xor_u32<4>(p32);
+                            const uint32_t w2 = hix2_shfl_xor_u32<8>(p32);
+                            const uint32_t w3 = hix2_shfl_xor_u32<8>(w1);
                             if ((lane_l == 0u || lane_l == 16u) && (row_e + 7u < h_e)) {
                                 const uint4 pk = make_uint4(w0, w1, w2, w3);
                                 const uint32_t u4_idx = (m_abs * h_e + row_e) >> 3;
@@ -1587,9 +1598,8 @@ __device__ __forceinline__ void phase_v6_dispatch_site(
                                         const uint32_t world = ps->world;
                                         const uint64_t max_u4 = ps->max_bytes >> 4;
                                         const uint64_t dst_off4 = (static_cast<uint64_t>(lp.p2p_seq_ar1 & 1u) * world + rank) * max_u4;
-                                        const bool p2 = (world & (world - 1u)) == 0u;
                                         for (uint32_t k = 1u; k < world; ++k) {
-                                            const uint32_t j = p2 ? (rank ^ k) : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                                            const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
                                             G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
                                             store_nt_u4(&peer4[u4_idx], pk);
                                         }
@@ -3000,7 +3010,6 @@ __device__ __forceinline__ void phase_moe_accum_nt_push(
     const bool do_push_1hop = (IsTp && ps != nullptr && ps->world > 1u);
     const uint32_t rank = do_push_1hop ? ps->rank : 0u;
     const uint32_t world = do_push_1hop ? ps->world : 1u;
-    const bool p2 = (world & (world - 1u)) == 0u;
     const uint32_t tot_elems = m_tokens * h;
     const uint32_t gid = cta * kThreads + tid;
     const uint32_t gstride = mega_ctas * kThreads;
@@ -3044,7 +3053,7 @@ __device__ __forceinline__ void phase_moe_accum_nt_push(
             if constexpr (IsTp) {
                 if (do_push_1hop) {
                     for (uint32_t k = 1u; k < world; ++k) {
-                        const uint32_t j = p2 ? (rank ^ k) : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                        const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
                         G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
                         store_nt_u4(&peer4[idx8], pk);
                     }
@@ -3072,7 +3081,7 @@ __device__ __forceinline__ void phase_moe_accum_nt_push(
         delta[idx] = hv;
         if (do_push_1hop) {
             for (uint32_t k = 1u; k < world; ++k) {
-                const uint32_t j = p2 ? (rank ^ k) : ((rank + k < world) ? (rank + k) : (rank + k - world));
+                const uint32_t j = ds41_p2p_push_peer_idx(rank, world, k);
                 G_PTR(uint16_t) peer = reinterpret_cast<G_PTR(uint16_t)>(ps->peer_stage_va[j]) + dst_off;
                 store_nt_u16_scalar(&peer[idx], hv);
             }
