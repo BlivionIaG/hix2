@@ -274,6 +274,13 @@ __device__ __forceinline__ Ring3LaneGeom ring3_lane_geom(uint32_t lane, uint32_t
     return g;
 }
 
+// Packed lane-only ring3 geometry (1 VGPR instead of 5 across inner K-loops):
+// bits 0..6: ia<<2, 7..13: im<<2, 14..20: ib<<2, 21..25: s2, 26..27: span.
+__device__ __forceinline__ uint32_t ring3_lane_geom_pk(uint32_t lane, uint32_t bits) {
+    const Ring3LaneGeom g = ring3_lane_geom(lane, bits);
+    return (g.ia << 2) | (g.im << 9) | (g.ib << 16) | (g.s2 << 21) | (g.span << 26);
+}
+
 __device__ __forceinline__ uint32_t ring3_load_tw_nt(
     G_CPTR(uint32_t) tile_u32,
     uint32_t lane,
@@ -284,6 +291,31 @@ __device__ __forceinline__ uint32_t ring3_load_tw_nt(
         return hix2_kir::kir_load_u32_nt_view(tile_u32 + lane, view, use_slc);
     }
     return 0u;
+}
+
+__device__ __forceinline__ void ring3_extract_from_tw_pk(
+    uint32_t tw,
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t r3pk,
+    uint32_t bits,
+    uint32_t wins[8]) {
+    const uint32_t ia_b = r3pk & 0x7Cu;
+    const uint32_t im_b = (r3pk >> 7) & 0x7Cu;
+    const uint32_t ib_b = (r3pk >> 14) & 0x7Cu;
+    const uint32_t s2 = (r3pk >> 21) & 31u;
+    const uint32_t span = r3pk >> 26;
+#if defined(HIX2_RDNA)
+    (void)tile_u32;
+    const uint32_t w_ia = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ia_b), static_cast<int>(tw)));
+    const uint32_t w_im = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(im_b), static_cast<int>(tw)));
+    const uint32_t w_ib = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(static_cast<int>(ib_b), static_cast<int>(tw)));
+#else
+    (void)tw;
+    const uint32_t w_ia = tile_u32[ia_b >> 2];
+    const uint32_t w_im = tile_u32[im_b >> 2];
+    const uint32_t w_ib = tile_u32[ib_b >> 2];
+#endif
+    ring3_extract_words_32(w_ia, w_im, w_ib, span, s2, bits, wins);
 }
 
 __device__ __forceinline__ void ring3_extract_from_tw(
@@ -304,6 +336,18 @@ __device__ __forceinline__ void ring3_extract_from_tw(
     const uint32_t w_ib = tile_u32[g.ib];
 #endif
     ring3_extract_words_32(w_ia, w_im, w_ib, g.span, g.s2, bits, wins);
+}
+
+__device__ __forceinline__ void ring3_extract_lane_nt_pk(
+    G_CPTR(uint32_t) tile_u32,
+    uint32_t lane,
+    uint32_t r3pk,
+    uint32_t bits,
+    uint32_t wins[8],
+    const hix2_kir::KirRawBufferView& view,
+    uint32_t use_slc) {
+    const uint32_t tw = ring3_load_tw_nt(tile_u32, lane, bits << 3, view, use_slc);
+    ring3_extract_from_tw_pk(tw, tile_u32, r3pk, bits, wins);
 }
 
 // Coalesced Wave32 tile load (1 uint32_t/lane for lanes 0..8*bits-1) + ds_bpermute broadcast.
