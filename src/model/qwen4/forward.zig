@@ -8915,6 +8915,7 @@ fn forwardBatchImpl(
     var split_plans: [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan = @splat(null);
     var split_any_hit = false;
     var split_any_cap = false;
+    var use_dual_stage = false;
     errdefer {
         for (0..w) |r| {
             if (tp_capturing[r]) {
@@ -8945,7 +8946,10 @@ fn forwardBatchImpl(
                 } else if (active_capture) {
                     self.rankGraphCache(r).invalidate(tp_entries[r]);
                 }
-                if (self.rankAt(r).w.expert_pager) |*ep| ep.unpinAllLayers();
+                if (self.rankAt(r).w.expert_pager) |*ep| {
+                    if (use_dual_stage) ep.drainPrefillColdStage(self.rankAt(r).q) catch {};
+                    ep.unpinAllLayers();
+                }
             }
         }
     }
@@ -9221,7 +9225,36 @@ fn forwardBatchImpl(
             }
         }
         const num_layers = self.w.layers.len;
+        use_dual_stage = (self.w.expert_pager != null) and !use_split_graph and !active_capture and
+            (verify_opt == null) and (m_tot >= 128) and !self.rankAt(0).w.sh.moe_ep;
+        if (use_dual_stage) {
+            for (0..w) |r| {
+                if (self.rankAt(r).w.expert_pager) |*ep_r| {
+                    if (!ep_r.canUsePrefillDualStage()) {
+                        use_dual_stage = false;
+                        break;
+                    }
+                } else {
+                    use_dual_stage = false;
+                    break;
+                }
+            }
+        }
+        if (use_dual_stage) {
+            can_async_commit = false;
+            for (0..w) |r| {
+                try self.rankAt(r).w.expert_pager.?.drainAllPoolsAndUnpin();
+            }
+            for (0..w) |r| {
+                try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(0);
+            }
+        }
         for (0..num_layers) |l| {
+            if (use_dual_stage and l + 1 < num_layers) {
+                for (0..w) |r| {
+                    try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(l + 1);
+                }
+            }
             const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 2 * l)));
             if (skip_pre) {
                 try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
@@ -9403,6 +9436,18 @@ fn forwardBatchImpl(
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
                 }
+            } else if (use_dual_stage) {
+                var pre_state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, null, true);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try rk.w.expert_pager.?.waitPrefillColdStage(l, rk.q);
+                }
+                next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, null, steer_ctx, io_slot, &pre_state, .all_resident);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try rk.w.expert_pager.?.releasePrefillColdStage(l, rk.q);
+                }
+                try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, null, steer_ctx, io_slot);
             } else {
                 next_hc_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
                 try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, emit_phase, if (active_capture) active_graphs[0] else null, steer_ctx, io_slot);
@@ -9461,6 +9506,7 @@ fn forwardBatchImpl(
                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
                 submitted_work[r] = false;
                 if (rk.w.expert_pager) |*ep| {
+                    if (use_dual_stage) try ep.drainPrefillColdStage(rk.q);
                     ep.unpinAllLayers();
                     try ep.maybeRebalance();
                 }
@@ -9537,6 +9583,14 @@ fn forwardBatchImpl(
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, io_slot, any_stochastic, &ple_async_active, &submitted_work);
+    if (use_dual_stage) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            if (rk.w.expert_pager) |*ep| {
+                try ep.drainPrefillColdStage(rk.q);
+            }
+        }
+    }
     prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
     if (prof_opt) |p| {
         const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
