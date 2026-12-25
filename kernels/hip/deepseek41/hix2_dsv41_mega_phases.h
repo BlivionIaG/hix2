@@ -1132,7 +1132,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
     for (uint32_t tm = 0u; tm < TileM; ++tm) acc_out[tm] = 0.0f;
     if constexpr (kExtraM > 0u) {
         if (m_cnt_all > TileM) {
-            #pragma unroll
+            #pragma unroll 1
             for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                 if (TileM + ex < m_cnt_all) smem.gemv.acc_hi[wave][ex][lane] = 0.0f;
             }
@@ -1191,7 +1191,7 @@ __device__ __forceinline__ void v6_eval_tile_m(
         }
         if constexpr (kExtraM > 0u) {
             if (m_cnt_all > TileM) {
-                #pragma unroll
+                #pragma unroll 1
                 for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                     if (TileM + ex < m_cnt_all) {
                         const uint32_t m_abs = m_base + TileM + ex;
@@ -3254,7 +3254,7 @@ __device__ __forceinline__ void phase_lm_head_dense_top1(
     }
     if constexpr (kExtraM > 0u) {
         if (n_out > kTileM && lane == 0u) {
-            #pragma unroll
+            #pragma unroll 1
             for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                 smem.lm.hi_bv[wave][ex] = -__builtin_huge_valf();
                 smem.lm.hi_bi[wave][ex] = kSkipEid;
@@ -3268,7 +3268,7 @@ __device__ __forceinline__ void phase_lm_head_dense_top1(
         for (uint32_t tm = 0u; tm < kTileM; ++tm) acc[tm] = 0.0f;
         if constexpr (kExtraM > 0u) {
             if (n_out > kTileM) {
-                #pragma unroll
+                #pragma unroll 1
                 for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                     if (kTileM + ex < n_out) smem.lm.acc_hi[wave][ex][lane] = 0.0f;
                 }
@@ -3299,7 +3299,7 @@ __device__ __forceinline__ void phase_lm_head_dense_top1(
             }
             if constexpr (kExtraM > 0u) {
                 if (n_out > kTileM) {
-                    #pragma unroll
+                    #pragma unroll 1
                     for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                         const uint32_t oi = kTileM + ex;
                         if (oi < n_out) {
@@ -3337,7 +3337,7 @@ __device__ __forceinline__ void phase_lm_head_dense_top1(
         }
         if constexpr (kExtraM > 0u) {
             if (n_out > kTileM) {
-                #pragma unroll
+                #pragma unroll 1
                 for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                     const uint32_t oi = kTileM + ex;
                     if (oi < n_out) {
@@ -3372,7 +3372,7 @@ __device__ __forceinline__ void phase_lm_head_dense_top1(
     }
     if constexpr (kExtraM > 0u) {
         if (n_out > kTileM) {
-            #pragma unroll
+            #pragma unroll 1
             for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
                 const uint32_t oi = hix2_uniform_u32<false>(kTileM + ex);
                 if (oi < n_out) {
