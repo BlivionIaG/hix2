@@ -1151,81 +1151,78 @@ __device__ __forceinline__ void v6_eval_tile_m(
 
     const uint32_t n_kt = desc->k_cols >> 4;
     if (k_off >= n_kt) return;
-    const uint32_t ri = lane >> 1;
-    const uint32_t half_u32 = (lane & 1u) * 2u;
-    const uint32_t row = rt * 16u + ri;
     const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
     const int u_cid = desc->uniform_cid;
     const uint32_t nw_soa = desc->n_words;
     const uint32_t tile_stride = is_soa ? n_kt : 1u;
-    const uint32_t blk_k = desc->blk_k;
-    const uint32_t n_blk = (blk_k > 0u) ? (desc->k_cols / blk_k) : 0u;
-    const bool has_bs = (desc->blk_scale_va != 0ull) && (blk_k > 0u) && (n_blk > 0u);
-    G_CPTR(uint16_t) bs_row = has_bs
-        ? (reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) + static_cast<uint64_t>(row) * n_blk)
-        : nullptr;
+    const bool has_bs = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u) && (desc->k_cols >= desc->blk_k);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-    G_CPTR(uint8_t) tile_cids = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-    G_CPTR(uint32_t) tile_offs = is_soa ? nullptr : reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
 
-    // Single-site 16-tile LDS metadata batch (0 extra live VGPRs/SGPRs across decode/dot).
-    for (uint32_t kt0 = k_off; kt0 < n_kt; kt0 += 16u * k_step) {
-        const uint32_t rem = (n_kt - kt0 + k_step - 1u) / k_step;
-        const uint32_t cnt16 = (rem < 16u) ? rem : 16u;
-        if (!is_soa) {
+    // Single-loop 16-tile LDS metadata batch; re-read cold descriptor fields inside
+    // rare branches (slot==0, has_bs) so verify_* keeps sgpr<=92 and 0v/0s on ROCm 7.14.
+    uint32_t slot = 0u;
+    for (uint32_t kt = k_off; kt < n_kt; kt += k_step) {
+        if (!is_soa && slot == 0u) {
             uint8_t raw_c = 0u;
             uint32_t raw_o = 0u;
-            if (lane < cnt16) {
-                const uint32_t tid_l = rt * n_kt + kt0 + lane * k_step;
-                raw_c = tile_cids[tid_l];
-                raw_o = tile_offs[tid_l];
+            if (lane < 16u) {
+                const uint32_t kt_l = kt + lane * k_step;
+                if (kt_l < n_kt) {
+                    const uint32_t tid_l = rt * n_kt + kt_l;
+                    raw_c = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va)[tid_l];
+                    raw_o = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va)[tid_l];
+                }
             }
-            if (lane < cnt16) {
+            if (lane < 16u) {
                 smem.gemv.m_cid[wave][lane] = raw_c;
                 smem.gemv.m_off[wave][lane] = raw_o;
             }
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         }
-        #pragma unroll 1
-        for (uint32_t u = 0u; u < cnt16; ++u) {
-            const uint32_t kt = kt0 + u * k_step;
-            const int cid = is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][u]);
-            G_CPTR(uint32_t) tp = is_soa
-                ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
-                : (codes + smem.gemv.m_off[wave][u]);
-            uint32_t q0 = 0u, q1 = 0u;
-            ds41_v6_decode_tile_w32(desc, has_cb3, is_soa, tp, cid, lane, tile_stride, q0, q1);
-            const float bs = has_bs ? hix2_h_bits2f(bs_row[(kt * 16u) / blk_k]) : 1.0f;
-            const uint32_t xk_off = kt * 4u + half_u32;
-            #pragma unroll
-            for (uint32_t tm = 0u; tm < TileM; ++tm) {
-                if (tm < m_cnt_lo) {
-                    const uint32_t m_abs = m_base + tm;
-                    const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
-                    const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
-                        x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
-                    int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
-                    d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-                    acc_out[tm] = has_bs ? fmaf(static_cast<float>(d), bs, acc_out[tm]) : (acc_out[tm] + static_cast<float>(d));
-                }
+        const int cid = is_soa ? u_cid : static_cast<int>(smem.gemv.m_cid[wave][slot]);
+        G_CPTR(uint32_t) tp = is_soa
+            ? (codes + (static_cast<uint64_t>(rt) * nw_soa) * n_kt + kt)
+            : (codes + smem.gemv.m_off[wave][slot]);
+        slot = (slot + 1u) & 15u;
+        uint32_t q0 = 0u, q1 = 0u;
+        ds41_v6_decode_tile_w32(desc, has_cb3, is_soa, tp, cid, lane, tile_stride, q0, q1);
+        float bs = 1.0f;
+        if (has_bs) {
+            const uint32_t blk_k_b = desc->blk_k;
+            const uint32_t n_blk_b = desc->k_cols / blk_k_b;
+            const uint32_t row_b = rt * 16u + (lane >> 1);
+            bs = hix2_h_bits2f(
+                reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va)[static_cast<uint64_t>(row_b) * n_blk_b + (kt * 16u) / blk_k_b]);
+        }
+        const uint32_t xk_off = kt * 4u + (lane & 1u) * 2u;
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < TileM; ++tm) {
+            if (tm < m_cnt_lo) {
+                const uint32_t m_abs = m_base + tm;
+                const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
+                    x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
+                int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                acc_out[tm] = has_bs ? fmaf(static_cast<float>(d), bs, acc_out[tm]) : (acc_out[tm] + static_cast<float>(d));
             }
-            if constexpr (kExtraM > 0u) {
-                if (m_cnt_all > TileM) {
-                    #pragma unroll 1
-                    for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
-                        if (TileM + ex < m_cnt_all) {
-                            const uint32_t m_abs = m_base + TileM + ex;
-                            const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
-                            const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
-                                x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
-                            int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
-                            d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
-                            const float cur = smem.gemv.acc_hi[wave][ex][lane];
-                            smem.gemv.acc_hi[wave][ex][lane] = has_bs
-                                ? fmaf(static_cast<float>(d), bs, cur)
-                                : (cur + static_cast<float>(d));
-                        }
+        }
+        if constexpr (kExtraM > 0u) {
+            if (m_cnt_all > TileM) {
+                #pragma unroll 1
+                for (uint32_t ex = 0u; ex < kExtraM; ++ex) {
+                    if (TileM + ex < m_cnt_all) {
+                        const uint32_t m_abs = m_base + TileM + ex;
+                        const uint32_t xr = is_grouped ? unpack_grp_u8(xr_lo, xr_hi, m_abs) : m_abs;
+                        const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(
+                            x_base_u32 + static_cast<uint64_t>(xr) * x_stride_u32 + xk_off);
+                        int32_t d = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(xv.x), 0);
+                        d = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(xv.y), d);
+                        const float cur = smem.gemv.acc_hi[wave][ex][lane];
+                        smem.gemv.acc_hi[wave][ex][lane] = has_bs
+                            ? fmaf(static_cast<float>(d), bs, cur)
+                            : (cur + static_cast<float>(d));
                     }
                 }
             }
