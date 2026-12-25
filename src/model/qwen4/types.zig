@@ -2123,6 +2123,27 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
 pub const qsa_max_splits: usize = 32;
 pub const v5_splitk_slots: usize = 3;
 
+pub const qsa_score_tile_rows: usize = 128;
+
+pub fn qsaScoresScratchBytes(max_m: usize, qsa_score_stride: usize) usize {
+    return @min(max_m, qsa_score_tile_rows) * qsa_score_stride * 4;
+}
+
+pub fn xI8ScratchBytes(
+    max_m: usize,
+    max_pairs: usize,
+    H: usize,
+    c_gdn: usize,
+    h_q: usize,
+    D: usize,
+    inter: usize,
+    sh_inter: usize,
+) usize {
+    const dense_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, sh_inter))));
+    const moe_cols = @max(H, inter);
+    return @max(max_pairs * moe_cols, max_m * dense_cols);
+}
+
 pub fn computeScratchSizesTp(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
@@ -2208,7 +2229,7 @@ pub fn computeScratchSizesTp(
         max_m * h_q * D * 2,
         max_m * (i_h + 1) * i_d * 2,
         max_m * i_h * i_d * 2,
-        max_m * qsa_score_stride * 4,
+        qsaScoresScratchBytes(max_m, qsa_score_stride),
         max_m * max_sel * 4,
         max_m * 4,
         max_m * h_q * D * 2,
@@ -2219,7 +2240,7 @@ pub fn computeScratchSizesTp(
         max_pairs * 4,
         cta_scratch_bytes,
         64,
-        max_pairs * x_i8_max_cols,
+        xI8ScratchBytes(max_m, max_pairs, H, c_gdn, h_q, D, inter, sh_inter),
         max_pairs * x_sc_cols * 4,
         max_m * H, // aux_x_i8_0
         max_m * H, // aux_x_i8_1

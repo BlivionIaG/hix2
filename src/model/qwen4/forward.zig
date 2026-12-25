@@ -5039,7 +5039,6 @@ pub fn submitLayerQsa(
     const eff_budget: u32 = self.effectiveIndexerBudget();
     const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
     const qsa_shared_topk = util.env.getQsaSharedTopkEnabled();
-    const qsa_score_stride: u64 = @as(u64, self.cfg.max_seq_len) / @as(u64, @max(@as(u32, 1), i_comp)) + 1;
     const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
     const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
     const cu_count: u32 = prefill_heuristics.cuCount(self.device, @intCast(rk.dev_idx));
@@ -5316,45 +5315,55 @@ pub fn submitLayerQsa(
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
             if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) {
-                const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
-                    .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
-                    .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
-                    .scores_scratch_va = rk.scratch.qsa_scores.va + toff * qsa_score_stride * 4,
-                    .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
-                    .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
-                    .m_tokens = len_i,
-                    .pos_start = it.pos_start,
-                    .seq_len_total = seq_len_total_i,
-                    .idx_n_heads = i_h,
-                    .idx_head_dim = i_d,
-                    .compress_ratio = i_comp,
-                    .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
-                    .idx_scale = idx_scale_qsa,
-                };
-                if (!self.solospec_draft_active and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8) {
-                    const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
-                    if (n_vis_max > max_sel) {
-                        const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
-                        const idx_bm: u32 = if (idx_rdna2) 64 else 32;
-                        const idx_bn: u32 = if (idx_rdna2) 128 else 64;
-                        try self.device.submitKernelEx(
-                            rk.q,
-                            rk.k.qsa_idx_score_gemm,
-                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (len_i + idx_bm - 1) / idx_bm, 1 },
-                            .{ prefill_threads, 1, 1 },
-                            0,
-                            std.mem.asBytes(&tka),
-                            null,
-                            q_par,
-                        );
-                    }
-                } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
-                    if (graph_cap) |gc| {
-                        try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
-                        try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
-                        if (verify_opt != null) {
-                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                const use_tiled_score_gemm = !self.solospec_draft_active and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
+                if (!use_tiled_score_gemm) {
+                    const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
+                    if (graph_cap == null and pad_len_i > q_tile_cap) {
+                        var q_off: u32 = 0;
+                        while (q_off < pad_len_i) : (q_off += q_tile_cap) {
+                            const tile_m: u32 = @min(q_tile_cap, pad_len_i - q_off);
+                            const tile_len: u32 = @min(q_tile_cap, len_i -| q_off);
+                            const t_row: u64 = toff + q_off;
+                            const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                                .q_idx_va = rk.scratch.qsa_idx_q.va + t_row * @as(u64, i_h * i_d) * 2,
+                                .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
+                                .scores_scratch_va = rk.scratch.qsa_scores.va,
+                                .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + t_row * @as(u64, max_sel) * 4,
+                                .sel_counts_va = rk.scratch.qsa_sel_counts.va + t_row * 4,
+                                .m_tokens = tile_len,
+                                .pos_start = it.pos_start + q_off,
+                                .seq_len_total = seq_len_total_i,
+                                .idx_n_heads = i_h,
+                                .idx_head_dim = i_d,
+                                .compress_ratio = i_comp,
+                                .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                                .idx_scale = idx_scale_qsa,
+                            };
+                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (q_off == 0) q_par else q_pipe);
+                        }
+                    } else {
+                        const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                            .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
+                            .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
+                            .scores_scratch_va = rk.scratch.qsa_scores.va,
+                            .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
+                            .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
+                            .m_tokens = len_i,
+                            .pos_start = it.pos_start,
+                            .seq_len_total = seq_len_total_i,
+                            .idx_n_heads = i_h,
+                            .idx_head_dim = i_d,
+                            .compress_ratio = i_comp,
+                            .max_sel_blocks = if (self.solospec_draft_active) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
+                            .idx_scale = idx_scale_qsa,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ pad_len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                        if (graph_cap) |gc| {
+                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
+                            try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                            if (verify_opt != null) {
+                                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "m_tokens"), .tok_len_u32);
+                            }
                         }
                     }
                 }
@@ -5362,39 +5371,60 @@ pub fn submitLayerQsa(
         }
 
         if (!self.solospec_draft_active and graph_cap == null and i_d == 128 and i_h <= 8) {
-            var first_topk_sel = true;
+            const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+            const idx_bm: u32 = if (idx_rdna2) 64 else 32;
+            const idx_bn: u32 = if (idx_rdna2) 128 else 64;
+            const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
             for (items, 0..) |it, bi| {
                 const toff: u64 = self.batch_tok_offs[bi];
                 const len_i: u32 = @intCast(it.tokens.len);
                 const seq_len_total_i: u32 = it.pos_start + len_i;
                 if (len_i <= 4 or !qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) continue;
                 const r_sl = &rk.slots[it.sl.slot_idx];
-                const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
-                    .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
-                    .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
-                    .scores_scratch_va = rk.scratch.qsa_scores.va + toff * qsa_score_stride * 4,
-                    .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
-                    .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
-                    .m_tokens = len_i,
-                    .pos_start = it.pos_start,
-                    .seq_len_total = seq_len_total_i,
-                    .idx_n_heads = i_h,
-                    .idx_head_dim = i_d,
-                    .compress_ratio = i_comp,
-                    .max_sel_blocks = max_sel,
-                    .idx_scale = idx_scale_qsa,
-                };
-                try self.device.submitKernelEx(
-                    rk.q,
-                    rk.k.qsa_idx_topk_select,
-                    .{ len_i, 1, 1 },
-                    .{ 256, 1, 1 },
-                    0,
-                    std.mem.asBytes(&tka),
-                    null,
-                    if (first_topk_sel) q_pipe else q_par,
-                );
-                first_topk_sel = false;
+                var q_off: u32 = 0;
+                while (q_off < len_i) : (q_off += q_tile_cap) {
+                    const tile_m: u32 = @min(q_tile_cap, len_i - q_off);
+                    const tile_pos: u32 = it.pos_start + q_off;
+                    const t_row: u64 = toff + q_off;
+                    const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                        .q_idx_va = rk.scratch.qsa_idx_q.va + t_row * @as(u64, i_h * i_d) * 2,
+                        .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
+                        .scores_scratch_va = rk.scratch.qsa_scores.va,
+                        .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + t_row * @as(u64, max_sel) * 4,
+                        .sel_counts_va = rk.scratch.qsa_sel_counts.va + t_row * 4,
+                        .m_tokens = tile_m,
+                        .pos_start = tile_pos,
+                        .seq_len_total = seq_len_total_i,
+                        .idx_n_heads = i_h,
+                        .idx_head_dim = i_d,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_sel,
+                        .idx_scale = idx_scale_qsa,
+                    };
+                    const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (tile_pos + tile_m) / i_comp);
+                    if (n_vis_max > max_sel) {
+                        try self.device.submitKernelEx(
+                            rk.q,
+                            rk.k.qsa_idx_score_gemm,
+                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 },
+                            .{ prefill_threads, 1, 1 },
+                            0,
+                            std.mem.asBytes(&tka),
+                            null,
+                            q_pipe,
+                        );
+                    }
+                    try self.device.submitKernelEx(
+                        rk.q,
+                        rk.k.qsa_idx_topk_select,
+                        .{ tile_m, 1, 1 },
+                        .{ 256, 1, 1 },
+                        0,
+                        std.mem.asBytes(&tka),
+                        null,
+                        if (n_vis_max > max_sel) q_pipe else q_par,
+                    );
+                }
             }
         }
 

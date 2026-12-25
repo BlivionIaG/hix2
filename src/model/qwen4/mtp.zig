@@ -1549,7 +1549,6 @@ pub const MtpRuntime = struct {
         const i_comp: u32 = mc.indexer_compress_ratio;
         const eff_budget: u32 = engine.effectiveIndexerBudget();
         const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
-        const qsa_score_stride: u64 = @as(u64, engine.cfg.max_seq_len) / @as(u64, @max(@as(u32, 1), i_comp)) + 1;
         const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
         const prep_opts = if (opts_idx == 0) q_pipe else q_par;
         const capturing = graph != null;
@@ -1636,32 +1635,77 @@ pub const MtpRuntime = struct {
             const topk_pos: u32 = if (tail_sample_only) (pos_start + m_tot - 1) else pos_start;
             const topk_len: u32 = if (tail_sample_only) 1 else len_i;
             const topk_grid_len: u32 = if (tail_sample_only) 1 else pad_len_i;
-            const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
-                .q_idx_va = rk.scratch.qsa_idx_q.va + topk_toff * @as(u64, i_h * i_d) * 2,
-                .k_comp_va = rr.idx_k_comp[sl_idx].va,
-                .scores_scratch_va = rk.scratch.qsa_scores.va + topk_toff * qsa_score_stride * 4,
-                .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + topk_toff * @as(u64, max_sel) * 4,
-                .sel_counts_va = rk.scratch.qsa_sel_counts.va + topk_toff * 4,
-                .m_tokens = topk_len,
-                .pos_start = topk_pos,
-                .seq_len_total = seq_len_total,
-                .idx_n_heads = i_h,
-                .idx_head_dim = i_d,
-                .compress_ratio = i_comp,
-                .max_sel_blocks = max_sel,
-                .idx_scale = idx_scale_qsa,
-            };
+            const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
             if (topk_len > 4 and !capturing and i_d == 128 and i_h <= 8) {
-                const n_vis_max: u32 = @min(seq_len_total / i_comp, (topk_pos + topk_len) / i_comp);
-                if (n_vis_max > max_sel) {
-                    const idx_rdna2 = engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
-                    const idx_bm: u32 = if (idx_rdna2) 64 else 32;
-                    const idx_bn: u32 = if (idx_rdna2) 128 else 64;
-                    const prefill_threads: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
-                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + idx_bn - 1) / idx_bn, (topk_len + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, prep_opts);
+                const idx_rdna2 = engine.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+                const idx_bm: u32 = if (idx_rdna2) 64 else 32;
+                const idx_bn: u32 = if (idx_rdna2) 128 else 64;
+                const prefill_threads: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
+                var q_off: u32 = 0;
+                while (q_off < topk_len) : (q_off += q_tile_cap) {
+                    const tile_m: u32 = @min(q_tile_cap, topk_len - q_off);
+                    const tile_pos: u32 = topk_pos + q_off;
+                    const t_row: u64 = topk_toff + q_off;
+                    const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                        .q_idx_va = rk.scratch.qsa_idx_q.va + t_row * @as(u64, i_h * i_d) * 2,
+                        .k_comp_va = rr.idx_k_comp[sl_idx].va,
+                        .scores_scratch_va = rk.scratch.qsa_scores.va,
+                        .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + t_row * @as(u64, max_sel) * 4,
+                        .sel_counts_va = rk.scratch.qsa_sel_counts.va + t_row * 4,
+                        .m_tokens = tile_m,
+                        .pos_start = tile_pos,
+                        .seq_len_total = seq_len_total,
+                        .idx_n_heads = i_h,
+                        .idx_head_dim = i_d,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_sel,
+                        .idx_scale = idx_scale_qsa,
+                    };
+                    const n_vis_max: u32 = @min(seq_len_total / i_comp, (tile_pos + tile_m) / i_comp);
+                    if (n_vis_max > max_sel) {
+                        try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_gemm, .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (q_off == 0) prep_opts else q_pipe);
+                    }
+                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else if (q_off == 0) q_par else q_pipe);
                 }
-                try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk_select, .{ topk_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (n_vis_max > max_sel) q_pipe else q_par);
+            } else if (!capturing and topk_grid_len > q_tile_cap) {
+                var q_off: u32 = 0;
+                while (q_off < topk_grid_len) : (q_off += q_tile_cap) {
+                    const tile_m: u32 = @min(q_tile_cap, topk_grid_len - q_off);
+                    const tile_len: u32 = @min(q_tile_cap, topk_len -| q_off);
+                    const t_row: u64 = topk_toff + q_off;
+                    const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                        .q_idx_va = rk.scratch.qsa_idx_q.va + t_row * @as(u64, i_h * i_d) * 2,
+                        .k_comp_va = rr.idx_k_comp[sl_idx].va,
+                        .scores_scratch_va = rk.scratch.qsa_scores.va,
+                        .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + t_row * @as(u64, max_sel) * 4,
+                        .sel_counts_va = rk.scratch.qsa_sel_counts.va + t_row * 4,
+                        .m_tokens = tile_len,
+                        .pos_start = topk_pos + q_off,
+                        .seq_len_total = seq_len_total,
+                        .idx_n_heads = i_h,
+                        .idx_head_dim = i_d,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_sel,
+                        .idx_scale = idx_scale_qsa,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ tile_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (q_off == 0) prep_opts else q_pipe);
+                }
             } else {
+                const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                    .q_idx_va = rk.scratch.qsa_idx_q.va + topk_toff * @as(u64, i_h * i_d) * 2,
+                    .k_comp_va = rr.idx_k_comp[sl_idx].va,
+                    .scores_scratch_va = rk.scratch.qsa_scores.va,
+                    .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + topk_toff * @as(u64, max_sel) * 4,
+                    .sel_counts_va = rk.scratch.qsa_sel_counts.va + topk_toff * 4,
+                    .m_tokens = topk_len,
+                    .pos_start = topk_pos,
+                    .seq_len_total = seq_len_total,
+                    .idx_n_heads = i_h,
+                    .idx_head_dim = i_d,
+                    .compress_ratio = i_comp,
+                    .max_sel_blocks = max_sel,
+                    .idx_scale = idx_scale_qsa,
+                };
                 try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ topk_grid_len, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, prep_opts);
                 if (graph) |gc| {
                     try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
