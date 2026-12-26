@@ -7434,7 +7434,7 @@ fn submitLayerMoePreRouter(
                 try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
                 if (sh_matches_w13) {
                     state.early_fwht_w13[r] = true;
-                } else if (!lw.moe.w13.needs_pair_quant) {
+                } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                     if (lw.moe.w13.isFitq()) {
                         try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
                     } else if (lw.moe.w13.isGgml()) {
@@ -7480,7 +7480,7 @@ fn submitLayerMoePreRouter(
             try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
             if (sh_matches_w13) {
                 state.early_fwht_w13[r] = true;
-            } else if (!lw.moe.w13.needs_pair_quant and !lw.moe.w13.isV7()) {
+            } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                 if (lw.moe.w13.isFitq()) {
                     try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
                 } else if (lw.moe.w13.isGgml()) {
@@ -7541,7 +7541,7 @@ fn submitLayerMoePreRouter(
             try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
             if (sh_matches_w13) {
                 state.early_fwht_w13[r] = true;
-            } else if (!lw.moe.w13.needs_pair_quant and !lw.moe.w13.isV7()) {
+            } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                 if (lw.moe.w13.isFitq()) {
                     try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
                 } else if (lw.moe.w13.isGgml()) {
@@ -7554,6 +7554,10 @@ fn submitLayerMoePreRouter(
         }
     }
     return state;
+}
+
+fn shouldRunPreRouterW13Quant(w13: types.V5WeightHandle) bool {
+    return !w13.needs_pair_quant and !w13.isV7();
 }
 
 fn shouldUseMoeLookahead(self: anytype, l: usize, m_tot: u32) bool {
@@ -10791,6 +10795,26 @@ test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1 except FI
     var mock_rk: Qwen4RankView = undefined;
     mock_rk.w = &mock_w;
     try std.testing.expect(!canDeferW2Unrot(2, false, mock_rk, &mock_lw, 2048, 8));
+}
+
+test "shouldRunPreRouterW13Quant skips V7 for both resident and paged handles" {
+    var h_v5 = std.mem.zeroes(types.V5WeightHandle);
+    h_v5.version = .v5;
+    h_v5.needs_pair_quant = false;
+    try std.testing.expect(shouldRunPreRouterW13Quant(h_v5));
+
+    h_v5.needs_pair_quant = true;
+    try std.testing.expect(!shouldRunPreRouterW13Quant(h_v5));
+
+    var h_v7_paged = std.mem.zeroes(types.V5WeightHandle);
+    h_v7_paged.version = .v7;
+    h_v7_paged.needs_pair_quant = false;
+    h_v7_paged.v7_mat0 = null;
+    try std.testing.expect(!shouldRunPreRouterW13Quant(h_v7_paged));
+
+    var h_v7_res = h_v7_paged;
+    h_v7_res.v7_mat0 = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+    try std.testing.expect(!shouldRunPreRouterW13Quant(h_v7_res));
 }
 
 test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RDNA3" {
