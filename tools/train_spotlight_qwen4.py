@@ -974,6 +974,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         epochs=args.epochs,
         lr=args.lr,
         weight_decay=args.weight_decay,
+        alpha=args.alpha,
         beta_rank=args.beta_rank,
         rank_temp=args.rank_temp,
         pos_weight_cap=args.pos_weight_cap,

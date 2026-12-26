@@ -299,6 +299,39 @@ class TestTrainSpotlightQwen4(unittest.TestCase):
             )
             self.assertAlmostEqual(gs[idx], (fp - fm) / (2.0 * eps), places=5)
 
+    def test_main_forwards_alpha_to_train_and_export(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_p = Path(td) / "cache.jsonl"
+            out_p = Path(td) / "head.safetensors"
+            ex = tq.make_synthetic_pooled_examples(num_examples=4, num_items=6, n_layers=2, n_heads=2, seed=3)
+            for pe in ex:
+                pe.soft_scores = [0.2] * pe.num_items
+            tq.save_pooled_cache(cache_p, ex)
+            with mock.patch.object(tq, "train_and_export", wraps=tq.train_and_export) as spy:
+                rc = tq.main(
+                    [
+                        "--cache-features",
+                        str(cache_p),
+                        "--out",
+                        str(out_p),
+                        "--n-layers",
+                        "2",
+                        "--n-heads",
+                        "2",
+                        "--mlp-hidden",
+                        "0",
+                        "--epochs",
+                        "1",
+                        "--alpha",
+                        "0.15",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(spy.call_count, 1)
+            self.assertAlmostEqual(spy.call_args.kwargs["alpha"], 0.15, places=8)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
