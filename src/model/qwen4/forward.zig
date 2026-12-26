@@ -2892,6 +2892,56 @@ pub fn computeQsaStageMode(
     return over_ring and (tot_rows *| sel_per_row +| 64 > qs.cfg.n_ring_slots);
 }
 
+pub const QsaSpotlightKvSource = struct {
+    kv_pool_va: u64,
+    kv_host_pool_va: u64,
+    kv_res_va: u64,
+    bt_va: u64,
+};
+
+pub fn resolveQsaSpotlightKvArgs(
+    is_ws_rank0: bool,
+    ws_ram_slot_va: u64,
+    is_stage_layer: bool,
+    stage_in_ring: bool,
+    stage_bt_va: u64,
+    stage_va: u64,
+    slot_bt_va: u64,
+    has_kvstream: bool,
+    ring_layer_va: u64,
+    host_layer_va: u64,
+    res_va: u64,
+    paged_kv_pool_va: u64,
+) QsaSpotlightKvSource {
+    if (is_ws_rank0) {
+        return .{ .kv_pool_va = ws_ram_slot_va, .kv_host_pool_va = 0, .kv_res_va = 0, .bt_va = 0 };
+    }
+    if (is_stage_layer) {
+        // buildAndUploadCompactedStage and tryBuildAndUploadInRingPrefill stage ALL blocks [0..n_lb)
+        // for every item in the batch (sparse + tail, FP16 + INT8_PER32), so kv_res_va stays 0.
+        return .{
+            .kv_pool_va = if (!stage_in_ring) stage_va else ring_layer_va,
+            .kv_host_pool_va = 0,
+            .kv_res_va = 0,
+            .bt_va = stage_bt_va,
+        };
+    }
+    if (has_kvstream) {
+        return .{
+            .kv_pool_va = ring_layer_va,
+            .kv_host_pool_va = host_layer_va,
+            .kv_res_va = res_va,
+            .bt_va = slot_bt_va,
+        };
+    }
+    return .{
+        .kv_pool_va = paged_kv_pool_va,
+        .kv_host_pool_va = 0,
+        .kv_res_va = 0,
+        .bt_va = slot_bt_va,
+    };
+}
+
 /// Exact context length ceiling where every query has `n_vis <= max_sel`, so
 /// dense causal QSA attention is bit-identical to top-k sparse block selection.
 pub fn qsaDenseExactLimit(eff_budget: u32, compress_ratio: u32) u32 {
@@ -5847,6 +5897,12 @@ pub fn submitLayerQsa(
             var toff_sp: u64 = 0;
             for (items, 0..) |it, bi| {
                 const len_i: u32 = @intCast(it.tokens.len);
+                if (sp.target_slot_idx) |tslot| {
+                    if (it.sl.slot_idx != tslot) {
+                        toff_sp += len_i;
+                        continue;
+                    }
+                }
                 const r_start = it.pos_start;
                 const r_end = it.pos_start + len_i;
                 const ov_start = @max(r_start, sp.query_start);
@@ -5855,33 +5911,35 @@ pub fn submitLayerQsa(
                     const q_m = ov_end - ov_start;
                     const q_off = toff_sp + (ov_start - r_start);
                     const q_va = rk.scratch.qsa_q.va + q_off * @as(u64, h_q * D) * 2;
-                    var kv_pool_va: u64 = 0;
-                    var kv_host_pool_va: u64 = 0;
-                    var kv_res_va: u64 = 0;
-                    var bt_va: u64 = 0;
-                    if (is_ws_rank0) {
+                    const ws_ram_va: u64 = if (is_ws_rank0) blk_ws_va: {
                         const ws = &(self.qsa_ws.?);
                         const base_slot = try ws.pool.ramBaseSlot(@intCast(it.sl.slot_idx), @intCast(lw.sub_idx));
-                        kv_pool_va = ws.pool.ramSlotVa(base_slot);
-                    } else {
+                        break :blk_ws_va ws.pool.ramSlotVa(base_slot);
+                    } else 0;
+                    const slot_bt_va: u64 = if (!is_ws_rank0) blk_bt: {
                         const kp = &(rk.kv_pager.*.?);
                         const max_blks = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                        if (is_stage_layer) {
-                            const qs = &(rk.qsa_kvstream.*.?);
-                            const stage_in_ring = qsa_stage_counts.?.in_ring;
-                            bt_va = qs.stageBtVa(lw.sub_idx, bi);
-                            kv_pool_va = if (!stage_in_ring) qs.stageVa() else qs.ringLayerVa(lw.sub_idx);
-                        } else {
-                            bt_va = kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
-                            if (rk.qsa_kvstream.*) |*qs| {
-                                kv_pool_va = qs.ringLayerVa(lw.sub_idx);
-                                kv_host_pool_va = qs.hostLayerVa(lw.sub_idx);
-                                kv_res_va = qs.resVa(lw.sub_idx);
-                            } else {
-                                kv_pool_va = kp.kv_pool_slices[lw.sub_idx].va;
-                            }
-                        }
-                    }
+                        break :blk_bt kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
+                    } else 0;
+                    const paged_kv_va: u64 = if (!is_ws_rank0) rk.kv_pager.*.?.kv_pool_slices[lw.sub_idx].va else 0;
+                    const kv_src = resolveQsaSpotlightKvArgs(
+                        is_ws_rank0,
+                        ws_ram_va,
+                        is_stage_layer,
+                        if (is_stage_layer) qsa_stage_counts.?.in_ring else false,
+                        if (is_stage_layer) rk.qsa_kvstream.*.?.stageBtVa(lw.sub_idx, bi) else 0,
+                        if (is_stage_layer) rk.qsa_kvstream.*.?.stageVa() else 0,
+                        slot_bt_va,
+                        !is_ws_rank0 and (rk.qsa_kvstream.* != null),
+                        if (!is_ws_rank0 and rk.qsa_kvstream.* != null) rk.qsa_kvstream.*.?.ringLayerVa(lw.sub_idx) else 0,
+                        if (!is_ws_rank0 and rk.qsa_kvstream.* != null) rk.qsa_kvstream.*.?.hostLayerVa(lw.sub_idx) else 0,
+                        if (!is_ws_rank0 and rk.qsa_kvstream.* != null) rk.qsa_kvstream.*.?.resVa(lw.sub_idx) else 0,
+                        paged_kv_va,
+                    );
+                    const kv_pool_va = kv_src.kv_pool_va;
+                    const kv_host_pool_va = kv_src.kv_host_pool_va;
+                    const kv_res_va = kv_src.kv_res_va;
+                    const bt_va = kv_src.bt_va;
                     const seq_len_total_i: u32 = it.pos_start + len_i;
                     const ws_num_blks_sp: u32 = (seq_len_total_i + 15) / 16;
                     const sp_ws_sparse: bool = is_ws_rank0 and blk_ws: {
@@ -5903,6 +5961,7 @@ pub fn submitLayerQsa(
                     else
                         0;
                     const hw_va = if (sp.per_head) 0 else sp.head_w_vas[active_idx];
+                    const it_va = if (active_idx < sp.head_inv_temp_vas.len) sp.head_inv_temp_vas[active_idx] else 0;
                     const out_va = if (sp.per_head)
                         sp.rank_out_va[r] + @as(u64, lw.sub_idx) * h_q * sp.ctx_len * 4
                     else
@@ -5915,6 +5974,7 @@ pub fn submitLayerQsa(
                         .block_table_va = bt_va,
                         .lse_l2_va = sp.rank_lse_va[r],
                         .head_weights_va = hw_va,
+                        .head_inv_temps_va = it_va,
                         .out_scores_va = out_va,
                         .sel_blocks_va = sp_sel_blocks_va,
                         .sel_counts_va = sp_sel_counts_va,
@@ -10043,4 +10103,34 @@ test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RD
     try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna2, true, 1, 1024, 2048, abi.HIX2_FITQ_CODE_FQ4, 256, true));
     try std.testing.expectEqual(@as(u32, 0), fitqUseSlc(rdna2, true, 4, 4096, 4096, abi.HIX2_FITQ_CODE_FQ2P5, 1, false));
     try std.testing.expectEqual(@as(u32, 1), fitqUseSlc(rdna3, true, 4, 248320, 4096, abi.HIX2_FITQ_CODE_FQ6, 1, false));
+}
+
+test "resolveQsaSpotlightKvArgs routes ws, compacted stage, in-ring stage, ring stream, and paged KV cleanly" {
+    const ws = resolveQsaSpotlightKvArgs(true, 0x1000, false, false, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x1000), ws.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), ws.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0), ws.bt_va);
+
+    const stg = resolveQsaSpotlightKvArgs(false, 0, true, false, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x3000), stg.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), stg.kv_host_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), stg.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x2000), stg.bt_va);
+
+    const inr = resolveQsaSpotlightKvArgs(false, 0, true, true, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x5000), inr.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), inr.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x2000), inr.bt_va);
+
+    const ring = resolveQsaSpotlightKvArgs(false, 0, false, false, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x5000), ring.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0x6000), ring.kv_host_pool_va);
+    try std.testing.expectEqual(@as(u64, 0x7000), ring.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x4000), ring.bt_va);
+
+    const paged = resolveQsaSpotlightKvArgs(false, 0, false, false, 0, 0, 0x4000, false, 0, 0, 0, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x8000), paged.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), paged.kv_host_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), paged.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x4000), paged.bt_va);
 }

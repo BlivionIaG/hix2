@@ -2,6 +2,7 @@ const std = @import("std");
 
 comptime {
     _ = @import("model/spotlight_types.zig");
+    _ = @import("model/spotlight_head.zig");
     _ = @import("server/spotlight.zig");
     _ = @import("loader/tokenizer.zig");
     _ = @import("model/lfm3/config.zig");

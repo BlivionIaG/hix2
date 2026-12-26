@@ -429,6 +429,7 @@ pub const IoUringHttpServer = struct {
     inbox: std.ArrayList(EngineCmd) = std.ArrayList(EngineCmd).empty,
     outbox: std.ArrayList(EngineEvent) = std.ArrayList(EngineEvent).empty,
     req_to_conn: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    conn_live_gen: []std.atomic.Value(u32),
     dirty_flags: []bool,
     dirty_conns: std.ArrayList(usize) = std.ArrayList(usize).empty,
     metrics_cache: api.EngineMetricsSnapshot = .{},
@@ -466,6 +467,9 @@ pub const IoUringHttpServer = struct {
         const conns = try allocator.alloc(ConnState, sc.max_conns);
         errdefer allocator.free(conns);
         @memset(conns, ConnState{});
+        const conn_live_gen = try allocator.alloc(std.atomic.Value(u32), sc.max_conns);
+        errdefer allocator.free(conn_live_gen);
+        for (conn_live_gen) |*lg| lg.* = .init(0);
         const dirty_flags = try allocator.alloc(bool, sc.max_conns);
         errdefer allocator.free(dirty_flags);
         @memset(dirty_flags, false);
@@ -572,6 +576,7 @@ pub const IoUringHttpServer = struct {
             .tok = tok,
             .wake_fd = wfd,
             .wake_write_fd = wfd_wr,
+            .conn_live_gen = conn_live_gen,
             .dirty_flags = dirty_flags,
             .metrics_cache = engine.snapshotMetrics(),
             .prof = if (engine.profSessionOpaque()) |op| @ptrCast(@alignCast(op)) else null,
@@ -639,6 +644,7 @@ pub const IoUringHttpServer = struct {
         }
         self.dirty_conns.deinit(self.allocator);
         self.allocator.free(self.dirty_flags);
+        self.allocator.free(self.conn_live_gen);
         self.req_to_conn.deinit(self.allocator);
         self.allocator.free(self.escaped_served_model_name);
         self.allocator.free(self.conns);
@@ -809,6 +815,7 @@ pub const IoUringHttpServer = struct {
     fn forceFreeConn(self: *IoUringHttpServer, idx: usize) void {
         var c = &self.conns[idx];
         if (!c.in_use) return;
+        self.conn_live_gen[idx].store(0, .release);
         self.cancelAndClearConnReq(c);
         c.enqueue_pending = false;
         if (c.fd >= 0) util.common.closeFd(c.fd);
@@ -834,6 +841,7 @@ pub const IoUringHttpServer = struct {
     fn beginCloseConn(self: *IoUringHttpServer, idx: usize) void {
         var c = &self.conns[idx];
         if (!c.in_use) return;
+        self.conn_live_gen[idx].store(0, .release);
         self.cancelAndClearConnReq(c);
         c.enqueue_pending = false;
         if (!c.closing) {
@@ -1455,7 +1463,7 @@ pub const IoUringHttpServer = struct {
                 };
                 defer decoded.deinit(self.allocator);
 
-                const max_items = @min(spotlight_mod.MAX_SPOTLIGHT_ITEMS, self.model_info.max_seq_len);
+                const max_items = self.model_info.max_seq_len;
                 var sp_req = spotlight_mod.parseSpotlightRequestWithMaxItems(
                     self.allocator,
                     decoded.slice,
@@ -2174,16 +2182,132 @@ pub const IoUringHttpServer = struct {
         }
     }
 
+    const EnqueueCmd = @FieldType(EngineCmd, "enqueue");
+    const SpotlightCmd = @FieldType(EngineCmd, "spotlight");
+
+    fn isConnLive(self: *const IoUringHttpServer, conn_idx: usize, conn_gen: u32) bool {
+        return conn_idx < self.conn_live_gen.len and self.conn_live_gen[conn_idx].load(.acquire) == conn_gen;
+    }
+
+    fn freeEnqueueCmd(self: *IoUringHttpServer, ec: *EnqueueCmd) void {
+        self.allocator.free(ec.prompt_ids);
+        for (ec.images) |*im| im.deinit();
+        if (ec.images.len > 0) self.allocator.free(ec.images);
+    }
+
+    fn runEnqueueCmd(
+        self: *IoUringHttpServer,
+        ec: EnqueueCmd,
+        local_events: *std.ArrayList(EngineEvent),
+    ) void {
+        defer self.allocator.free(ec.prompt_ids);
+        if (self.engine.enqueue(ec.prompt_ids, ec.images, ec.sampling, ec.eos_id)) |rid| {
+            local_events.append(self.allocator, .{ .enqueued = .{
+                .conn_idx = ec.conn_idx,
+                .conn_gen = ec.conn_gen,
+                .req_id = rid,
+            } }) catch {};
+        } else |err| {
+            for (ec.images) |*im| @constCast(im).deinit();
+            if (ec.images.len > 0) self.allocator.free(ec.images);
+            local_events.append(self.allocator, .{ .enqueue_err = .{
+                .conn_idx = ec.conn_idx,
+                .conn_gen = ec.conn_gen,
+                .err = err,
+            } }) catch {};
+        }
+    }
+
+    fn runSpotlightCmd(
+        self: *IoUringHttpServer,
+        sp: SpotlightCmd,
+        local_events: *std.ArrayList(EngineEvent),
+    ) enum { done, busy_retry, fatal } {
+        if (!self.isConnLive(sp.conn_idx, sp.conn_gen)) {
+            sp.pending.destroy();
+            return .done;
+        }
+        const sp_res_val = self.engine.spotlightScore(self.allocator, .{
+            .prefix_tokens = sp.pending.built.prefix_ids,
+            .ctx_tok_start = sp.pending.built.ctx_tok_start,
+            .ctx_tok_end = sp.pending.built.ctx_tok_end,
+            .queries = sp.pending.built.query_slices,
+            .heads = sp.pending.req.heads,
+            .thinking = sp.pending.req.thinking,
+            .per_head = sp.pending.req.per_head,
+            .num_lines = sp.pending.built.line_map.num_lines,
+            .line_entries = sp.pending.built.line_map.token_entries,
+            .line_weights = sp.pending.built.line_map.weights,
+        }) catch |err| {
+            if (err == error.EngineBusy and self.engine.hasActiveWork()) {
+                return .busy_retry;
+            }
+            defer sp.pending.destroy();
+            local_events.append(self.allocator, .{ .spotlight_err = .{
+                .conn_idx = sp.conn_idx,
+                .conn_gen = sp.conn_gen,
+                .err = err,
+                .req_id_str = sp.pending.req_id_str,
+                .req_id_len = sp.pending.req_id_len,
+            } }) catch |append_err| {
+                self.io_mu.lock();
+                self.worker_err = append_err;
+                self.io_mu.unlock();
+                self.notifyHttpLoop();
+                return .fatal;
+            };
+            return .done;
+        };
+
+        defer sp.pending.destroy();
+        var sp_res = sp_res_val;
+        defer sp_res.deinit(self.allocator);
+        if (spotlight_mod.formatSpotlightResponseJson(
+            self.allocator,
+            &sp.pending.req,
+            &sp.pending.built,
+            &sp_res,
+        )) |json_body| {
+            local_events.append(self.allocator, .{ .spotlight_done = .{
+                .conn_idx = sp.conn_idx,
+                .conn_gen = sp.conn_gen,
+                .json_body = json_body,
+                .keep_alive = sp.pending.keep_alive,
+                .req_id_str = sp.pending.req_id_str,
+                .req_id_len = sp.pending.req_id_len,
+            } }) catch |err| {
+                self.allocator.free(json_body);
+                self.io_mu.lock();
+                self.worker_err = err;
+                self.io_mu.unlock();
+                self.notifyHttpLoop();
+                return .fatal;
+            };
+        } else |err| {
+            local_events.append(self.allocator, .{ .spotlight_err = .{
+                .conn_idx = sp.conn_idx,
+                .conn_gen = sp.conn_gen,
+                .err = err,
+                .req_id_str = sp.pending.req_id_str,
+                .req_id_len = sp.pending.req_id_len,
+            } }) catch |append_err| {
+                self.io_mu.lock();
+                self.worker_err = append_err;
+                self.io_mu.unlock();
+                self.notifyHttpLoop();
+                return .fatal;
+            };
+        }
+        return .done;
+    }
+
     fn engineWorkerFn(self: *IoUringHttpServer, stop_flag: *std.atomic.Value(bool)) void {
         var local_cmds = std.ArrayList(EngineCmd).empty;
+        var local_cmds_cursor: usize = 0;
         defer {
-            for (local_cmds.items) |*cmd| {
+            for (local_cmds.items[local_cmds_cursor..]) |*cmd| {
                 switch (cmd.*) {
-                    .enqueue => |*ec| {
-                        self.allocator.free(ec.prompt_ids);
-                        for (ec.images) |*im| im.deinit();
-                        if (ec.images.len > 0) self.allocator.free(ec.images);
-                    },
+                    .enqueue => |*ec| self.freeEnqueueCmd(ec),
                     .decisions => |dc| self.allocator.free(dc.body),
                     .cancel => {},
                     .spotlight => |sp| sp.pending.destroy(),
@@ -2191,6 +2315,28 @@ pub const IoUringHttpServer = struct {
             }
             local_cmds.deinit(self.allocator);
         }
+        var deferred_spotlights = std.ArrayList(SpotlightCmd).empty;
+        var deferred_sp_head: usize = 0;
+        defer {
+            for (deferred_spotlights.items[deferred_sp_head..]) |sp| sp.pending.destroy();
+            deferred_spotlights.deinit(self.allocator);
+        }
+        var deferred_enqueues = std.ArrayList(EnqueueCmd).empty;
+        var deferred_eq_head: usize = 0;
+        defer {
+            for (deferred_enqueues.items[deferred_eq_head..]) |*ec| self.freeEnqueueCmd(ec);
+            deferred_enqueues.deinit(self.allocator);
+        }
+        var async_spotlights: std.AutoHashMapUnmanaged(u64, SpotlightCmd) = .empty;
+        defer {
+            var it = async_spotlights.iterator();
+            while (it.next()) |entry| {
+                _ = self.engine.cancelSpotlight(entry.key_ptr.*);
+                entry.value_ptr.pending.destroy();
+            }
+            async_spotlights.deinit(self.allocator);
+        }
+        const use_async_spotlight = self.engine.supportsAsyncSpotlight();
         var local_events = std.ArrayList(EngineEvent).empty;
         defer {
             for (local_events.items) |ev| switch (ev) {
@@ -2208,8 +2354,11 @@ pub const IoUringHttpServer = struct {
             self.io_mu.lock();
             std.mem.swap(std.ArrayList(EngineCmd), &local_cmds, &self.inbox);
             self.io_mu.unlock();
+            local_cmds_cursor = 0;
 
-            for (local_cmds.items) |cmd| {
+            while (local_cmds_cursor < local_cmds.items.len) {
+                const cmd = local_cmds.items[local_cmds_cursor];
+                local_cmds_cursor += 1;
                 switch (cmd) {
                     .cancel => |rid| {
                         _ = self.engine.cancelRequest(rid);
@@ -2233,44 +2382,194 @@ pub const IoUringHttpServer = struct {
                         }
                     },
                     .enqueue => |ec| {
-                        defer self.allocator.free(ec.prompt_ids);
-                        if (self.engine.enqueue(ec.prompt_ids, ec.images, ec.sampling, ec.eos_id)) |rid| {
-                            local_events.append(self.allocator, .{ .enqueued = .{
-                                .conn_idx = ec.conn_idx,
-                                .conn_gen = ec.conn_gen,
-                                .req_id = rid,
-                            } }) catch {};
-                        } else |err| {
-                            for (ec.images) |*im| @constCast(im).deinit();
-                            if (ec.images.len > 0) self.allocator.free(ec.images);
-                            local_events.append(self.allocator, .{ .enqueue_err = .{
-                                .conn_idx = ec.conn_idx,
-                                .conn_gen = ec.conn_gen,
-                                .err = err,
-                            } }) catch {};
+                        if (deferred_sp_head < deferred_spotlights.items.len) {
+                            var ec_mut = ec;
+                            deferred_enqueues.append(self.allocator, ec) catch |err| {
+                                self.freeEnqueueCmd(&ec_mut);
+                                self.io_mu.lock();
+                                self.worker_err = err;
+                                self.io_mu.unlock();
+                                self.notifyHttpLoop();
+                                return;
+                            };
+                        } else {
+                            self.runEnqueueCmd(ec, &local_events);
                         }
                     },
                     .spotlight => |sp| {
+                        if (!self.isConnLive(sp.conn_idx, sp.conn_gen)) {
+                            sp.pending.destroy();
+                            continue;
+                        }
+                        if (use_async_spotlight) {
+                            const jid = self.engine.enqueueSpotlight(.{
+                                .prefix_tokens = sp.pending.built.prefix_ids,
+                                .ctx_tok_start = sp.pending.built.ctx_tok_start,
+                                .ctx_tok_end = sp.pending.built.ctx_tok_end,
+                                .queries = sp.pending.built.query_slices,
+                                .heads = sp.pending.req.heads,
+                                .thinking = sp.pending.req.thinking,
+                                .per_head = sp.pending.req.per_head,
+                                .num_lines = sp.pending.built.line_map.num_lines,
+                                .line_entries = sp.pending.built.line_map.token_entries,
+                                .line_weights = sp.pending.built.line_map.weights,
+                            }) catch |err| {
+                                defer sp.pending.destroy();
+                                local_events.append(self.allocator, .{ .spotlight_err = .{
+                                    .conn_idx = sp.conn_idx,
+                                    .conn_gen = sp.conn_gen,
+                                    .err = err,
+                                    .req_id_str = sp.pending.req_id_str,
+                                    .req_id_len = sp.pending.req_id_len,
+                                } }) catch |append_err| {
+                                    self.io_mu.lock();
+                                    self.worker_err = append_err;
+                                    self.io_mu.unlock();
+                                    self.notifyHttpLoop();
+                                    return;
+                                };
+                                continue;
+                            };
+                            async_spotlights.put(self.allocator, jid, sp) catch |err| {
+                                _ = self.engine.cancelSpotlight(jid);
+                                sp.pending.destroy();
+                                self.io_mu.lock();
+                                self.worker_err = err;
+                                self.io_mu.unlock();
+                                self.notifyHttpLoop();
+                                return;
+                            };
+                        } else if (self.engine.hasActiveWork() or deferred_sp_head < deferred_spotlights.items.len) {
+                            deferred_spotlights.append(self.allocator, sp) catch |err| {
+                                sp.pending.destroy();
+                                self.io_mu.lock();
+                                self.worker_err = err;
+                                self.io_mu.unlock();
+                                self.notifyHttpLoop();
+                                return;
+                            };
+                        } else {
+                            switch (self.runSpotlightCmd(sp, &local_events)) {
+                                .done => {},
+                                .busy_retry => {
+                                    deferred_spotlights.append(self.allocator, sp) catch |err| {
+                                        sp.pending.destroy();
+                                        self.io_mu.lock();
+                                        self.worker_err = err;
+                                        self.io_mu.unlock();
+                                        self.notifyHttpLoop();
+                                        return;
+                                    };
+                                },
+                                .fatal => return,
+                            }
+                        }
+                    },
+                }
+            }
+            local_cmds.clearRetainingCapacity();
+            local_cmds_cursor = 0;
+
+            // Drain one deferred spotlight per iteration when idle (prioritized over deferred
+            // .enqueue requests so Spotlight is never starved and responses flush promptly).
+            if (!self.engine.hasActiveWork() and deferred_sp_head < deferred_spotlights.items.len) {
+                const sp = deferred_spotlights.items[deferred_sp_head];
+                deferred_sp_head += 1;
+                switch (self.runSpotlightCmd(sp, &local_events)) {
+                    .done => {
+                        if (deferred_sp_head == deferred_spotlights.items.len) {
+                            deferred_spotlights.clearRetainingCapacity();
+                            deferred_sp_head = 0;
+                        }
+                    },
+                    .busy_retry => {
+                        deferred_sp_head -= 1;
+                    },
+                    .fatal => return,
+                }
+            }
+
+            if (deferred_sp_head == deferred_spotlights.items.len and deferred_eq_head < deferred_enqueues.items.len) {
+                while (deferred_eq_head < deferred_enqueues.items.len) {
+                    const ec = deferred_enqueues.items[deferred_eq_head];
+                    deferred_eq_head += 1;
+                    self.runEnqueueCmd(ec, &local_events);
+                }
+                deferred_enqueues.clearRetainingCapacity();
+                deferred_eq_head = 0;
+            }
+
+            if (use_async_spotlight and async_spotlights.count() > 0) {
+                var dead_ids = std.ArrayList(u64).empty;
+                defer dead_ids.deinit(self.allocator);
+                var it_sp = async_spotlights.iterator();
+                while (it_sp.next()) |entry| {
+                    if (!self.isConnLive(entry.value_ptr.conn_idx, entry.value_ptr.conn_gen)) {
+                        dead_ids.append(self.allocator, entry.key_ptr.*) catch break;
+                    }
+                }
+                for (dead_ids.items) |jid| {
+                    if (async_spotlights.fetchRemove(jid)) |kv| {
+                        _ = self.engine.cancelSpotlight(jid);
+                        kv.value.pending.destroy();
+                    }
+                }
+            }
+
+            if (self.engine.hasActiveWork()) {
+                const stepped = self.engine.step() catch |err| {
+                    self.io_mu.lock();
+                    self.worker_err = err;
+                    self.io_mu.unlock();
+                    self.notifyHttpLoop();
+                    return;
+                };
+                if (stepped) {
+                    if (self.engine.takeDeltas(self.allocator)) |deltas| {
+                        defer self.allocator.free(deltas);
+                        for (deltas) |d| {
+                            local_events.append(self.allocator, .{ .delta = d }) catch {};
+                        }
+                    } else |err| {
+                        self.io_mu.lock();
+                        self.worker_err = err;
+                        self.io_mu.unlock();
+                        self.notifyHttpLoop();
+                        return;
+                    }
+                }
+            }
+
+            if (use_async_spotlight and async_spotlights.count() > 0) {
+                if (self.engine.takeSpotlightResults(self.allocator)) |comps| {
+                    defer self.allocator.free(comps);
+                    for (comps) |comp_val| {
+                        var comp = comp_val;
+                        defer if (comp.result) |*r| r.deinit(self.allocator);
+                        const kv = async_spotlights.fetchRemove(comp.job_id) orelse continue;
+                        const sp = kv.value;
                         defer sp.pending.destroy();
-                        if (self.engine.spotlightScore(self.allocator, .{
-                            .prefix_tokens = sp.pending.built.prefix_ids,
-                            .ctx_tok_start = sp.pending.built.ctx_tok_start,
-                            .ctx_tok_end = sp.pending.built.ctx_tok_end,
-                            .queries = sp.pending.built.query_slices,
-                            .heads = sp.pending.req.heads,
-                            .thinking = sp.pending.req.thinking,
-                            .per_head = sp.pending.req.per_head,
-                            .num_lines = sp.pending.built.line_map.num_lines,
-                            .line_entries = sp.pending.built.line_map.token_entries,
-                            .line_weights = sp.pending.built.line_map.weights,
-                        })) |sp_res_val| {
-                            var sp_res = sp_res_val;
-                            defer sp_res.deinit(self.allocator);
+                        if (!self.isConnLive(sp.conn_idx, sp.conn_gen)) continue;
+                        if (comp.err) |cerr| {
+                            local_events.append(self.allocator, .{ .spotlight_err = .{
+                                .conn_idx = sp.conn_idx,
+                                .conn_gen = sp.conn_gen,
+                                .err = cerr,
+                                .req_id_str = sp.pending.req_id_str,
+                                .req_id_len = sp.pending.req_id_len,
+                            } }) catch |append_err| {
+                                self.io_mu.lock();
+                                self.worker_err = append_err;
+                                self.io_mu.unlock();
+                                self.notifyHttpLoop();
+                                return;
+                            };
+                        } else if (comp.result) |*sp_res| {
                             if (spotlight_mod.formatSpotlightResponseJson(
                                 self.allocator,
                                 &sp.pending.req,
                                 &sp.pending.built,
-                                &sp_res,
+                                sp_res,
                             )) |json_body| {
                                 local_events.append(self.allocator, .{ .spotlight_done = .{
                                     .conn_idx = sp.conn_idx,
@@ -2302,47 +2601,14 @@ pub const IoUringHttpServer = struct {
                                     return;
                                 };
                             }
-                        } else |err| {
-                            local_events.append(self.allocator, .{ .spotlight_err = .{
-                                .conn_idx = sp.conn_idx,
-                                .conn_gen = sp.conn_gen,
-                                .err = err,
-                                .req_id_str = sp.pending.req_id_str,
-                                .req_id_len = sp.pending.req_id_len,
-                            } }) catch |append_err| {
-                                self.io_mu.lock();
-                                self.worker_err = append_err;
-                                self.io_mu.unlock();
-                                self.notifyHttpLoop();
-                                return;
-                            };
                         }
-                    },
-                }
-            }
-            local_cmds.clearRetainingCapacity();
-
-            if (self.engine.hasActiveWork()) {
-                const stepped = self.engine.step() catch |err| {
+                    }
+                } else |err| {
                     self.io_mu.lock();
                     self.worker_err = err;
                     self.io_mu.unlock();
                     self.notifyHttpLoop();
                     return;
-                };
-                if (stepped) {
-                    if (self.engine.takeDeltas(self.allocator)) |deltas| {
-                        defer self.allocator.free(deltas);
-                        for (deltas) |d| {
-                            local_events.append(self.allocator, .{ .delta = d }) catch {};
-                        }
-                    } else |err| {
-                        self.io_mu.lock();
-                        self.worker_err = err;
-                        self.io_mu.unlock();
-                        self.notifyHttpLoop();
-                        return;
-                    }
                 }
             }
 
@@ -2370,7 +2636,10 @@ pub const IoUringHttpServer = struct {
                 self.notifyHttpLoop();
             }
 
+            const has_deferred_sp = (deferred_sp_head < deferred_spotlights.items.len);
+            const has_deferred_eq = (deferred_eq_head < deferred_enqueues.items.len);
             if (!more_inbox and !self.engine.hasActiveWork() and
+                !has_deferred_sp and !has_deferred_eq and async_spotlights.count() == 0 and
                 !self.worker_stop.load(.acquire) and !stop_flag.load(.acquire))
             {
                 self.worker_event.wait(ev_seq);
@@ -2407,6 +2676,7 @@ pub const IoUringHttpServer = struct {
                     .fd = cfd,
                     .rx_buf = buf,
                 };
+                self.conn_live_gen[ci].store(gen, .release);
                 self.armRecv(ci) catch self.beginCloseConn(ci);
             } else {
                 util.common.closeFd(cfd);
@@ -3659,6 +3929,369 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
     try srv3.run(&stop3);
     thr3.join();
     try std.testing.expect(ctx3.ok.load(.acquire));
+}
+
+test "io_uring http server defers /v1/spotlight while chat is active without 503 EngineBusy" {
+    const allocator = std.testing.allocator;
+    const BusyMockEngine = struct {
+        next_rid: u64 = 1,
+        active_rid: u64 = 0,
+        steps_left: std.atomic.Value(u32) = .init(0),
+        pending_finish_rid: u64 = 0,
+        enqueued_count: std.atomic.Value(u32) = .init(0),
+        spotlight_calls: std.atomic.Value(u32) = .init(0),
+        spotlight_before_second_chat: std.atomic.Value(bool) = .init(false),
+
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            const rid = self.next_rid;
+            self.next_rid += 1;
+            self.active_rid = rid;
+            self.steps_left.store(6, .release);
+            _ = self.enqueued_count.fetchAdd(1, .release);
+            return rid;
+        }
+        pub fn cancelRequest(self: *@This(), rid: u64) bool {
+            if (self.active_rid == rid) {
+                self.active_rid = 0;
+                self.steps_left.store(0, .release);
+                return true;
+            }
+            return false;
+        }
+        pub fn step(self: *@This()) !bool {
+            const rem = self.steps_left.load(.acquire);
+            if (rem == 0) return false;
+            util.common.nanosleepNs(10_000_000);
+            const next = rem - 1;
+            self.steps_left.store(next, .release);
+            if (next == 0) {
+                self.pending_finish_rid = self.active_rid;
+                self.active_rid = 0;
+                return true;
+            }
+            return false;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            if (self.pending_finish_rid == 0) return alloc.alloc(backend_mod.TokenDelta, 0);
+            const rid = self.pending_finish_rid;
+            self.pending_finish_rid = 0;
+            const out = try alloc.alloc(backend_mod.TokenDelta, 1);
+            out[0] = .{
+                .req_id = rid,
+                .token_id = 42,
+                .finished = true,
+                .finish_reason = "stop",
+                .prompt_tokens = 1,
+                .completion_tokens = 1,
+            };
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.steps_left.load(.acquire) > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+        pub fn spotlightScore(self: *@This(), alloc: std.mem.Allocator, req: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            if (self.hasActiveWork()) return error.EngineBusy;
+            if (self.enqueued_count.load(.acquire) == 1) {
+                self.spotlight_before_second_chat.store(true, .release);
+            }
+            _ = self.spotlight_calls.fetchAdd(1, .release);
+            const n_ctx = req.ctx_tok_end - req.ctx_tok_start;
+            const q_scores = try alloc.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
+            for (req.queries, 0..) |_, qi| {
+                const s = try alloc.alloc(f32, n_ctx);
+                @memset(s, 0.25);
+                q_scores[qi] = .{ .token_scores = s };
+            }
+            return .{ .query_scores = q_scores };
+        }
+    };
+
+    var eng = BusyMockEngine{};
+    const backend = backend_mod.EngineBackend.from(BusyMockEngine, &eng);
+    var srv = (try initTestServerOrSkip(allocator, backend, .{
+        .served_model_name = "mock-busy",
+        .chat_template = .chatml,
+    })) orelse return;
+    defer srv.deinit();
+
+    const ReqCtx = struct {
+        port: u16,
+        req_bytes: []const u8,
+        marker: []const u8,
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            const resp = tcpExchange(alloc, c.port, c.req_bytes, c.marker) catch return;
+            defer alloc.free(resp);
+            if (std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") == null) return;
+            if (std.mem.indexOf(u8, resp, "503") != null) return;
+            if (std.mem.indexOf(u8, resp, "engine_busy") != null) return;
+            c.ok.store(true, .release);
+        }
+    };
+
+    const chat_body =
+        \\{"model":"mock-busy","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":false}
+    ;
+    const chat_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ chat_body.len, chat_body },
+    );
+    defer allocator.free(chat_req);
+
+    const sp_body =
+        \\{"model":"mock-busy","items":["alpha","beta needle"],"questions":{"q1":{"probe":"needle"}}}
+    ;
+    const sp_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ sp_body.len, sp_body },
+    );
+    defer allocator.free(sp_req);
+
+    const Coordinator = struct {
+        port: u16,
+        chat_req: []const u8,
+        sp_req: []const u8,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            var chat1 = ReqCtx{ .port = c.port, .req_bytes = c.chat_req, .marker = "\"chat.completion\"" };
+            var sp1 = ReqCtx{ .port = c.port, .req_bytes = c.sp_req, .marker = "\"answers\":{" };
+            var chat2 = ReqCtx{ .port = c.port, .req_bytes = c.chat_req, .marker = "\"chat.completion\"" };
+
+            const t1 = std.Thread.spawn(.{}, ReqCtx.run, .{&chat1}) catch return;
+            util.common.nanosleepNs(15_000_000);
+            const t2 = std.Thread.spawn(.{}, ReqCtx.run, .{&sp1}) catch {
+                t1.join();
+                return;
+            };
+            util.common.nanosleepNs(10_000_000);
+            const t3 = std.Thread.spawn(.{}, ReqCtx.run, .{&chat2}) catch {
+                t2.join();
+                t1.join();
+                return;
+            };
+            t1.join();
+            t2.join();
+            t3.join();
+            c.ok.store(chat1.ok.load(.acquire) and sp1.ok.load(.acquire) and chat2.ok.load(.acquire), .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var coord = Coordinator{
+        .port = srv.bound_port,
+        .chat_req = chat_req,
+        .sp_req = sp_req,
+        .stop_flag = &stop_flag,
+    };
+    const thr = try std.Thread.spawn(.{}, Coordinator.run, .{&coord});
+    try srv.run(&stop_flag);
+    thr.join();
+
+    try std.testing.expect(coord.ok.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), eng.spotlight_calls.load(.acquire));
+    try std.testing.expect(eng.spotlight_before_second_chat.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), eng.enqueued_count.load(.acquire));
+}
+
+test "io_uring http server interleaves async continuous-batching Spotlight + Chat without 503" {
+    const allocator = std.testing.allocator;
+    const AsyncMockEngine = struct {
+        alloc: std.mem.Allocator,
+        chat_rid: u64 = 0,
+        chat_steps_left: u32 = 0,
+        sp_job_id: u64 = 0,
+        sp_steps_left: u32 = 0,
+        sp_n_ctx: usize = 0,
+        sp_n_q: usize = 0,
+        pending_deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
+        pending_sp: std.ArrayList(backend_mod.SpotlightCompletion) = .empty,
+        interleaved_steps: std.atomic.Value(u32) = .init(0),
+        sync_spotlight_calls: std.atomic.Value(u32) = .init(0),
+        cancels: std.atomic.Value(u32) = .init(0),
+
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            self.chat_rid = 1;
+            self.chat_steps_left = 4;
+            return 1;
+        }
+        pub fn cancelRequest(self: *@This(), rid: u64) bool {
+            if (self.chat_rid == rid) {
+                self.chat_rid = 0;
+                self.chat_steps_left = 0;
+                return true;
+            }
+            return false;
+        }
+        pub fn supportsSpotlight(_: *const @This()) bool {
+            return true;
+        }
+        pub fn spotlightScore(self: *@This(), _: std.mem.Allocator, _: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            _ = self.sync_spotlight_calls.fetchAdd(1, .release);
+            return error.EngineBusy;
+        }
+        pub fn enqueueSpotlight(self: *@This(), req: backend_mod.SpotlightRequest) !u64 {
+            self.sp_job_id = 77;
+            self.sp_steps_left = 2;
+            self.sp_n_ctx = req.ctx_tok_end - req.ctx_tok_start;
+            self.sp_n_q = req.queries.len;
+            return 77;
+        }
+        pub fn cancelSpotlight(self: *@This(), jid: u64) bool {
+            if (self.sp_job_id == jid) {
+                self.sp_job_id = 0;
+                self.sp_steps_left = 0;
+                _ = self.cancels.fetchAdd(1, .release);
+                return true;
+            }
+            return false;
+        }
+        pub fn takeSpotlightResults(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.SpotlightCompletion {
+            const out = try alloc.alloc(backend_mod.SpotlightCompletion, self.pending_sp.items.len);
+            @memcpy(out, self.pending_sp.items);
+            self.pending_sp.clearRetainingCapacity();
+            return out;
+        }
+        pub fn step(self: *@This()) !bool {
+            if (self.chat_steps_left == 0 and self.sp_steps_left == 0) return false;
+            if (self.chat_steps_left > 0 and self.sp_steps_left > 0) {
+                _ = self.interleaved_steps.fetchAdd(1, .release);
+            }
+            util.common.nanosleepNs(8_000_000);
+            if (self.chat_steps_left > 0) {
+                self.chat_steps_left -= 1;
+                if (self.chat_steps_left == 0) {
+                    try self.pending_deltas.append(self.alloc, .{
+                        .req_id = self.chat_rid,
+                        .token_id = 10,
+                        .finished = true,
+                        .finish_reason = "stop",
+                        .prompt_tokens = 1,
+                        .completion_tokens = 1,
+                    });
+                    self.chat_rid = 0;
+                }
+            }
+            if (self.sp_steps_left > 0) {
+                self.sp_steps_left -= 1;
+                if (self.sp_steps_left == 0) {
+                    const qs = try self.alloc.alloc(backend_mod.SpotlightQueryScores, self.sp_n_q);
+                    for (qs) |*q| {
+                        const s = try self.alloc.alloc(f32, self.sp_n_ctx);
+                        @memset(s, 0.5);
+                        q.* = .{ .token_scores = s };
+                    }
+                    try self.pending_sp.append(self.alloc, .{
+                        .job_id = self.sp_job_id,
+                        .result = .{ .query_scores = qs },
+                    });
+                    self.sp_job_id = 0;
+                }
+            }
+            return true;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            const out = try alloc.alloc(backend_mod.TokenDelta, self.pending_deltas.items.len);
+            @memcpy(out, self.pending_deltas.items);
+            self.pending_deltas.clearRetainingCapacity();
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.chat_steps_left > 0 or self.sp_steps_left > 0 or
+                self.pending_deltas.items.len > 0 or self.pending_sp.items.len > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml, .max_seq_len = 524_288 };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    var eng = AsyncMockEngine{ .alloc = allocator };
+    defer eng.pending_deltas.deinit(allocator);
+    defer {
+        for (eng.pending_sp.items) |*c| {
+            if (c.result) |*r| r.deinit(allocator);
+        }
+        eng.pending_sp.deinit(allocator);
+    }
+    const backend = backend_mod.EngineBackend.from(AsyncMockEngine, &eng);
+    var srv = (try initTestServerOrSkip(allocator, backend, .{
+        .served_model_name = "mock-async",
+        .chat_template = .chatml,
+    })) orelse return;
+    defer srv.deinit();
+
+    const ReqCtx = struct {
+        port: u16,
+        req_bytes: []const u8,
+        marker: []const u8,
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            const resp = tcpExchange(alloc, c.port, c.req_bytes, c.marker) catch return;
+            defer alloc.free(resp);
+            if (std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") == null) return;
+            if (std.mem.indexOf(u8, resp, "503") != null) return;
+            c.ok.store(true, .release);
+        }
+    };
+
+    const chat_body =
+        \\{"model":"mock-async","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":false}
+    ;
+    const chat_req = try std.fmt.allocPrint(allocator, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ chat_body.len, chat_body });
+    defer allocator.free(chat_req);
+    const sp_body =
+        \\{"model":"mock-async","items":["alpha","beta needle"],"questions":{"q1":{"probe":"needle"}}}
+    ;
+    const sp_req = try std.fmt.allocPrint(allocator, "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sp_body.len, sp_body });
+    defer allocator.free(sp_req);
+
+    const Coord = struct {
+        port: u16,
+        chat_req: []const u8,
+        sp_req: []const u8,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            var r_chat = ReqCtx{ .port = c.port, .req_bytes = c.chat_req, .marker = "\"chat.completion\"" };
+            var r_sp = ReqCtx{ .port = c.port, .req_bytes = c.sp_req, .marker = "\"answers\":{" };
+            const t1 = std.Thread.spawn(.{}, ReqCtx.run, .{&r_chat}) catch return;
+            util.common.nanosleepNs(5_000_000);
+            const t2 = std.Thread.spawn(.{}, ReqCtx.run, .{&r_sp}) catch {
+                t1.join();
+                return;
+            };
+            t1.join();
+            t2.join();
+            c.ok.store(r_chat.ok.load(.acquire) and r_sp.ok.load(.acquire), .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var coord = Coord{ .port = srv.bound_port, .chat_req = chat_req, .sp_req = sp_req, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, Coord.run, .{&coord});
+    try srv.run(&stop_flag);
+    thr.join();
+
+    try std.testing.expect(coord.ok.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), eng.sync_spotlight_calls.load(.acquire));
+    try std.testing.expect(eng.interleaved_steps.load(.acquire) >= 1);
 }
 
 test "IoUringHttpServer serves GET/POST /v1/decisions and /decisions/v1/systemone" {

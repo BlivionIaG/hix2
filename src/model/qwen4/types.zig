@@ -64,7 +64,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4VitAttnArgs) != 48) @compileError("Hix2Qwen4VitAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4EmbedInjectArgs) != 32) @compileError("Hix2Qwen4EmbedInjectArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4SpotlightArgs) != 144) @compileError("Hix2Qwen4SpotlightArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4SpotlightArgs) != 152) @compileError("Hix2Qwen4SpotlightArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4RouterTopk8Args) != 56) @compileError("Hix2Qwen4RouterTopk8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MoeCombineArgs) != 64) @compileError("Hix2Qwen4MoeCombineArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 112) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
@@ -173,6 +173,7 @@ pub const Qwen4EngineConfig = struct {
     moe_cpu_promote_hits: u8 = 2,
     moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     no_vision: bool = false,
+    spotlight_head_path: ?[]const u8 = null,
     host_embed: bool = false,
     hc_sharded_opt: ?bool = null,
     enable_megakernel: bool = true,
@@ -2459,6 +2460,7 @@ pub const Qwen4VramEstimate = struct {
 pub const Qwen4SeqSlot = struct {
     slot_idx: usize = 0,
     in_use: bool = false,
+    is_spotlight: bool = false,
     pending_cancel: bool = false,
     req_id: u64 = 0,
     arrival_seq: u64 = 0,
@@ -2580,8 +2582,10 @@ pub const Qwen4SpotlightCapture = struct {
     rank_lse_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     rank_out_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     head_w_vas: []const u64,
+    head_inv_temp_vas: []const u64 = &.{},
     sub_active: []const bool,
     num_qsa_layers: usize,
+    target_slot_idx: ?usize = null,
 };
 
 pub const BatchSeqItem = struct {

@@ -1435,9 +1435,9 @@ pub const Lfm3Engine = struct {
         const use_sidecar = (self.spotlight_head != null and req.heads.len == 0);
         const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
         if (use_sidecar) {
-            try self.spotlight_head.?.validateContextLimit(ctx_len, req.num_lines);
+            try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, self.cfg.max_seq_len);
         }
-        const sidecar_needs_per_head = (use_sidecar and req.num_lines > 0 and ctx_len <= backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS);
+        const sidecar_needs_per_head = (use_sidecar and req.num_lines > 0 and ctx_len <= self.cfg.max_seq_len);
         const capture_per_head = req.per_head or sidecar_needs_per_head;
         if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
             return error.InvalidSpotlightRequest;

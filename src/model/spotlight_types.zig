@@ -90,6 +90,12 @@ pub const SpotlightResult = struct {
     }
 };
 
+pub const SpotlightCompletion = struct {
+    job_id: u64,
+    result: ?SpotlightResult = null,
+    err: ?anyerror = null,
+};
+
 /// Accumulates explicit per-head weights in f64 before normalizing by `sum(|w|)`
 /// so large finite f32 weights (e.g. multiple `2e38` entries) never overflow `f32`
 /// to `inf`/`NaN` during summation and division.

@@ -1125,7 +1125,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
             \\  --spotlight                       Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM)
-            \\  --spotlight-head <path>           Load trained Spotlight sidecar head (spotlight_head.safetensors) for POST /v1/spotlight
+            \\  --spotlight-head <path|dir>       Load trained Spotlight sidecar head (file or adapter dir with spotlight_head.safetensors) for LFM3/Qwen4 POST /v1/spotlight (auto-detected if sibling)
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)

@@ -498,7 +498,7 @@ pub fn parseSpotlightRequestWithMaxItems(
     const heads = try parseHeadsArray(allocator, root.get("heads"));
     errdefer allocator.free(heads);
 
-    const max_items = @min(MAX_SPOTLIGHT_ITEMS, max_items_limit);
+    const max_items = max_items_limit;
     const is_stencil = root.get("items") != null or root.get("questions") != null;
     if (is_stencil) {
         return parseStencilRequest(

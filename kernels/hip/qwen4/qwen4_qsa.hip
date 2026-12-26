@@ -766,7 +766,8 @@ __device__ __forceinline__ float hix2_qwen4_spotlight_eval_k(
     uint32_t kvh,
     bool is_fp16,
     uint4 q4,
-    uint32_t lane) {
+    uint32_t lane,
+    float eff_attn_scale) {
     const uint64_t rec = hix2_qsa_spotlight_rec_ptr(
         a.kv_pool_va,
         a.kv_host_pool_va,
@@ -780,12 +781,12 @@ __device__ __forceinline__ float hix2_qwen4_spotlight_eval_k(
     if (rec == 0ull) return -1.0e30f;
     if (is_fp16) {
         const uint4 k4 = reinterpret_cast<G_CPTR(uint4)>(rec)[lane];
-        return hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, k4, a.attn_scale);
+        return hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, k4, eff_attn_scale);
     }
     const uint2 k8 = reinterpret_cast<G_CPTR(uint2)>(rec)[lane];
     const uint32_t k_meta = *reinterpret_cast<G_CPTR(uint32_t)>(
         rec + 256ull + static_cast<uint64_t>(lane >> 2) * 4ull);
-    return hix2_qwen4_qsa_qk_i8_score_l2_w32(q4, k8, k_meta, a.attn_scale);
+    return hix2_qwen4_qsa_qk_i8_score_l2_w32(q4, k8, k_meta, eff_attn_scale);
 }
 
 __device__ __forceinline__ bool hix2_qwen4_spotlight_key_selected(
@@ -826,6 +827,10 @@ void hix2_qwen4_spotlight_lse_f16(Hix2Qwen4SpotlightArgs a) {
     const bool is_fp16 = (a.kv_mode == HIX2_KV_MODE_FP16);
     const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(
         a.q_va + (static_cast<uint64_t>(qi) * a.num_q_heads + h) * 512ull)[lane];
+    const float inv_temp = (a.head_inv_temps_va != 0ull)
+        ? reinterpret_cast<G_CPTR(float)>(a.head_inv_temps_va)[h]
+        : 1.0f;
+    const float eff_scale = a.attn_scale * inv_temp;
 
     float m_l2 = -1.0e30f;
     float l_i = 0.0f;
@@ -851,15 +856,15 @@ void hix2_qwen4_spotlight_lse_f16(Hix2Qwen4SpotlightArgs a) {
             if (b >= n_vis) continue;
             const uint32_t kp_base = b * r;
             for (uint32_t ri = 0u; ri < r; ++ri) {
-                push_score(hix2_qwen4_spotlight_eval_k(a, kp_base + ri, kvh, is_fp16, q4, lane));
+                push_score(hix2_qwen4_spotlight_eval_k(a, kp_base + ri, kvh, is_fp16, q4, lane, eff_scale));
             }
         }
         for (uint32_t kp = tail_start; kp < kv_len; ++kp) {
-            push_score(hix2_qwen4_spotlight_eval_k(a, kp, kvh, is_fp16, q4, lane));
+            push_score(hix2_qwen4_spotlight_eval_k(a, kp, kvh, is_fp16, q4, lane, eff_scale));
         }
     } else {
         for (uint32_t kp = 0u; kp < kv_len; ++kp) {
-            push_score(hix2_qwen4_spotlight_eval_k(a, kp, kvh, is_fp16, q4, lane));
+            push_score(hix2_qwen4_spotlight_eval_k(a, kp, kvh, is_fp16, q4, lane, eff_scale));
         }
     }
 
@@ -927,6 +932,10 @@ void hix2_qwen4_spotlight_accum_f16(Hix2Qwen4SpotlightArgs a) {
         for (uint32_t h = h0; h < h1; ++h) {
             const float w = weighted ? head_w[h] : 1.0f;
             if (w == 0.0f) continue;
+            const float inv_temp = (a.head_inv_temps_va != 0ull)
+                ? reinterpret_cast<G_CPTR(float)>(a.head_inv_temps_va)[h]
+                : 1.0f;
+            const float eff_scale = a.attn_scale * inv_temp;
 
             for (uint32_t qi = 0u; qi < a.q_m; ++qi) {
                 if (k_pos > (a.q_pos_start + qi)) continue;
@@ -936,9 +945,9 @@ void hix2_qwen4_spotlight_accum_f16(Hix2Qwen4SpotlightArgs a) {
                 const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(
                     a.q_va + (static_cast<uint64_t>(qi) * num_q + h) * 512ull)[lane];
                 const float score_l2 = is_fp16
-                    ? hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, kpack, a.attn_scale)
+                    ? hix2_qwen4_qsa_qk_fp16_score_l2_w32(q4, kpack, eff_scale)
                     : hix2_qwen4_qsa_qk_i8_score_l2_w32(
-                        q4, make_uint2(kpack.x, kpack.y), kpack.z, a.attn_scale);
+                        q4, make_uint2(kpack.x, kpack.y), kpack.z, eff_scale);
                 if (lane == 0u) {
                     const float lse_val = lse[static_cast<uint64_t>(qi) * num_q + h];
                     acc += hw_exp2_f32(score_l2 - lse_val) * w;
