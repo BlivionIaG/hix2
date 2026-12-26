@@ -188,7 +188,14 @@ pub const Runner = struct {
         kv_global_blocks: u32,
     ) !Runner {
         const info = try weights_mod.readVramInfo(allocator, io, spec_path);
-        const wmma_enabled = try cfgm.resolveWmmaEnabled(device.gfxTarget(dev_idx), ecfg.wmma_mode);
+        const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
+        if (is_metal and (ecfg.dflash2_model_spec != null or ecfg.solospec_adapter_spec != null)) {
+            return error.UnsupportedSpeculatorOnMetal;
+        }
+        const wmma_enabled = if (is_metal) blk_m: {
+            if (ecfg.wmma_mode == .on) return error.UnsupportedWmmaTarget;
+            break :blk_m false;
+        } else try cfgm.resolveWmmaEnabled(device.gfxTarget(dev_idx), ecfg.wmma_mode);
 
         const eff_host_embed = ecfg.host_embed orelse info.host_embed_recommended;
         const est_w = if (eff_host_embed) info.weights_host_embed_bytes else info.weights_dev_embed_bytes;
@@ -199,6 +206,9 @@ pub const Runner = struct {
 
         var w = try weights_mod.Weights.loadFromSpec(allocator, io, device, &arena_w, spec_path, ecfg.host_embed);
         errdefer if (!transferred_to_rn) w.deinit();
+        if (is_metal and (w.has_fq4 or w.has_fitq or w.has_ggml)) {
+            return error.UnsupportedFormatOnMetal;
+        }
 
         const scratch_bytes = types.estimateScratchVramBytes(&w.mc, ecfg.max_chunk);
         var arena_scratch = try Arena.init(device, dev_idx, @intCast(scratch_bytes), mem_kind);
@@ -450,6 +460,7 @@ pub const Runner = struct {
         const H = self.w.mc.hidden_size;
         switch (self.w.embed) {
             .fq4 => |d| {
+                if (self.k.is_metal) return error.UnsupportedFormatOnMetal;
                 const ea = abi.Hix2Fq4EmbedLookupArgs{
                     .packed_va = d.packed_va,
                     .scale_va = d.scale_va,
@@ -498,6 +509,7 @@ pub const Runner = struct {
     pub fn launchQuantForMatWithBufs(self: *Runner, mat: types.Mat, x_va: u64, m_tokens: u32, bufs: ActQuantBufs) !void {
         switch (mat) {
             .fq4 => |d| {
+                if (self.k.is_metal) return error.UnsupportedFormatOnMetal;
                 const qa = abi.Hix2Fq4QuantA8Args{
                     .x_va = x_va,
                     .out_i8_va = bufs.i8_va,
@@ -526,9 +538,10 @@ pub const Runner = struct {
                         .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
                         ._pad = 0,
                     };
-                    const lds_bytes = fitq_loader_common.quantDynLdsBytes(fm.desc.rot_in);
+                    const lds_bytes: u32 = if (self.k.is_metal) 0 else fitq_loader_common.quantDynLdsBytes(fm.desc.rot_in);
                     try self.device.submitKernelEx(self.q, self.k.fitq2.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, lds_bytes, std.mem.asBytes(&qa), null, .{ .barrier = true });
                 } else {
+                    if (self.k.is_metal) return error.UnsupportedFormatOnMetal;
                     const qa = abi.Hix2FitqQuantA8Args{
                         .x_va = x_va,
                         .sign_in_va = fm.desc.sign_in_va,
@@ -561,6 +574,7 @@ pub const Runner = struct {
                 );
             },
             .ggml => |gm| {
+                if (self.k.is_metal) return error.UnsupportedFormatOnMetal;
                 const qa = abi.Hix2GgmlQuantA8Args{
                     .x_va = x_va,
                     .out_i8_va = bufs.i8_va,
@@ -622,6 +636,7 @@ pub const Runner = struct {
         const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
         switch (mat) {
             .fq4 => |d| {
+                if (self.k.is_metal) return error.UnsupportedFormatOnMetal;
                 const fq4_bpw_x16: u32 = 64 + 512 / @max(@as(u32, 32), d.group_size);
                 const is_k32 = (d.layout == abi.HIX2_FQ4_LAYOUT_KTILE32 and (d.n_rows & 31) == 0 and (d.k_cols & 255) == 0);
                 if (m_tokens <= 8) {
@@ -701,6 +716,7 @@ pub const Runner = struct {
             .fitq => |fm| {
                 const fd = fm.desc;
                 const is_v2 = fm.isFitq2();
+                if (self.k.is_metal and !is_v2) return error.UnsupportedFormatOnMetal;
                 if (if (is_v2) !self.k.fitq2.loaded else !self.k.fitq.loaded) return error.MissingKernelModule;
                 const unrot_k = if (is_v2) self.k.fitq2.unrot_out else self.k.fitq.unrot_out;
                 const g_r = (fd.r_total + 63) / 64;
@@ -714,7 +730,7 @@ pub const Runner = struct {
                         const use_sk4 = !use_v2_multi and (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
                         const bpw_x16 = fitqBpwX16(true, fd.code);
                         const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
-                        const use_slc: u32 = if (arch.l3_infinity_cache_mb == 0)
+                        const use_slc: u32 = if (self.k.is_metal or arch.l3_infinity_cache_mb == 0)
                             0
                         else if (arch_spec.useSlcForMatrix(arch, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                             1
@@ -855,7 +871,7 @@ pub const Runner = struct {
             .hi2v7 => |v7| {
                 const kv7 = self.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
                 const tile_bm: u32 = if (m_tokens < 4) 4 else 16;
-                const use_slc = arch_spec.useSlcForMatrix(arch, m_tokens, tile_bm, v7.rows, v7.cols, 64, m_tokens > 1);
+                const use_slc = !self.k.is_metal and arch_spec.useSlcForMatrix(arch, m_tokens, tile_bm, v7.rows, v7.cols, 64, m_tokens > 1);
                 try hi2_v7_loader.launchMatmulWithScratch(
                     self.device,
                     self.q,
@@ -878,6 +894,7 @@ pub const Runner = struct {
                 );
             },
             .ggml => |gm| {
+                if (self.k.is_metal) return error.UnsupportedFormatOnMetal;
                 const gd = gm.desc;
                 const kk = self.k.ggml.forKind(gd.kind);
                 const g_r = (gd.r_total + 63) / 64;
@@ -1678,7 +1695,7 @@ pub const Runner = struct {
 
             if (fuse_fitq2_dual) {
                 const max_rot = @max(lw.mlp_down.fitq.desc.rot_in, @max(lw.mlp_gate.fitq.desc.rot_out, lw.mlp_up.fitq.desc.rot_out));
-                const sw_lds = fitq_loader_common.quantDynLdsBytes(max_rot);
+                const sw_lds: u32 = if (self.k.is_metal) 0 else fitq_loader_common.quantDynLdsBytes(max_rot);
                 const dual_args = abi.Hix2FitqSwigluDualQuantA8Args{
                     .gate_up_va = self.scratch.mlp_gu.va,
                     .gate_desc_va = lw.mlp_gate.fitq.desc_va,
@@ -2382,4 +2399,897 @@ test "Runner resolveKvO1ModeForStep gates off aux capture and disallowed specula
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.off, true, false));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.shadow_observe, Runner.resolveKvO1ModeForStep(.shadow_observe, true, false));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.active_fuse, Runner.resolveKvO1ModeForStep(.active_fuse, true, false));
+}
+
+fn metalTestDetF32(seed: u64, idx: usize, amp: f32) f32 {
+    var x = seed ^ (@as(u64, idx) *% 0x9e3779b97f4a7c15);
+    x ^= x >> 30;
+    x *%= 0xbf58476d1ce4e5b9;
+    x ^= x >> 27;
+    x *%= 0x94d049bb133111eb;
+    x ^= x >> 31;
+    const u: f32 = @floatFromInt(x & 0xFFFF);
+    return ((u / 32767.5) - 1.0) * amp;
+}
+
+fn metalTestF32ToH(v: f32) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+fn metalTestHToF64(b: u16) f64 {
+    return @floatCast(@as(f16, @bitCast(b)));
+}
+
+fn metalTestLaunch(
+    dev: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    kd: hal.KernelDesc,
+    grid: [3]u32,
+    block: [3]u32,
+    args: anytype,
+) !void {
+    try dev.submitKernel(q, kd, grid, block, 0, std.mem.asBytes(&args), sig);
+    try dev.waitSignal(q, sig, 10_000_000_000);
+}
+
+test "Metal GPU parity: Glimmer ops, HI2 v7 (cid 40/41/43), and FITQ 2.0" {
+    const builtin = @import("builtin");
+    const build_options = @import("build_options");
+    if (comptime !(builtin.os.tag == .macos and build_options.build_metal)) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const metallib_dir = "zig-out/metallib";
+    std.Io.Dir.cwd().access(io, metallib_dir ++ "/glimmer_ops.metallib", .{}) catch return error.SkipZigTest;
+
+    const a = std.testing.allocator;
+    const metal_hal = @import("../../hal/metal_hal.zig");
+    const hi2_v7 = @import("../../quant/hi2_v7.zig");
+    const mctx = try metal_hal.MetalHal.create(a);
+    const dev = mctx.halHandle();
+    defer dev.deinit();
+    _ = try dev.initDevices(&.{0});
+    const q = try dev.createQueue(0, .high);
+    defer dev.destroyQueue(q);
+    var sig = try dev.allocSignal(0);
+    defer dev.freeSignal(0, sig);
+
+    // Fail-closed guards for unsupported Metal modules
+    try std.testing.expectError(
+        error.UnsupportedFormatOnMetal,
+        types.loadKernelsFull(a, io, dev, 0, metallib_dir, true, false, false, false, false, false, false),
+    );
+    try std.testing.expectError(
+        error.UnsupportedFormatOnMetal,
+        types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, false, false, true, false, false, false),
+    );
+    try std.testing.expectError(
+        error.UnsupportedSpeculatorOnMetal,
+        types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, false, false, false, true, false, false),
+    );
+    try std.testing.expectError(
+        error.UnsupportedSpeculatorOnMetal,
+        types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, false, false, false, false, true, false),
+    );
+
+    // Load full Glimmer + FITQ 2.0 + HI2 v7 Metal kernel suite
+    const k = try types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, true, true, false, false, false, false);
+    try std.testing.expect(k.is_metal);
+    try std.testing.expect(k.fitq2.loaded);
+    try std.testing.expect(k.fitq2.has_v4_split);
+    try std.testing.expect(k.hi2_v7 != null);
+    try std.testing.expect(k.hi2_v7.?.is_metal);
+    try std.testing.expect(k.hi2_v7.?.unrot_out_128 != null);
+    try std.testing.expect(k.hi2_v7.?.f32_to_f16 != null);
+    try std.testing.expect(k.qk_prep_onepass != null);
+    try std.testing.expect(k.attn_split_masked_f16 != null);
+    try std.testing.expect(k.attn_split_masked_i8 != null);
+
+    var arena = try Arena.init(dev, 0, 64 * 1024 * 1024, .device_cached);
+    defer arena.deinit(dev);
+
+    // --- 1. Glimmer RMSNorm & PostAdd+RMSNorm ---
+    {
+        const M: u32 = 4;
+        const H: u32 = 256;
+        const x_h = try a.alloc(u16, M * H);
+        defer a.free(x_h);
+        const r_h = try a.alloc(u16, M * H);
+        defer a.free(r_h);
+        const wp_h = try a.alloc(f32, H);
+        defer a.free(wp_h);
+        const wn_h = try a.alloc(f32, H);
+        defer a.free(wn_h);
+        for (0..M * H) |i| {
+            x_h[i] = metalTestF32ToH(metalTestDetF32(0x111, i, 2.0));
+            r_h[i] = metalTestF32ToH(metalTestDetF32(0x222, i, 1.5));
+        }
+        for (0..H) |i| {
+            wp_h[i] = 1.0 + metalTestDetF32(0x333, i, 0.25);
+            wn_h[i] = 1.0 + metalTestDetF32(0x444, i, 0.25);
+        }
+        const x_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(x_h), 256);
+        const r_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(r_h), 256);
+        const wp_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(wp_h), 256);
+        const wn_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(wn_h), 256);
+        const out_sl = try arena.alloc(M * H * 2, 256);
+
+        try metalTestLaunch(dev, q, &sig, k.rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerRmsNormArgs{
+            .x_va = x_sl.va,
+            .w_va = wp_sl.va,
+            .resid_va = 0,
+            .out_va = out_sl.va,
+            .m_tokens = M,
+            .hidden = H,
+            .eps = 1.0e-5,
+            .pad = 0,
+        });
+        const got_rn = try a.alloc(u16, M * H);
+        defer a.free(got_rn);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_rn), arena.buf, out_sl.offset);
+        const ref_rn = try a.alloc(f64, M * H);
+        defer a.free(ref_rn);
+        for (0..M) |m| {
+            var sq: f64 = 0.0;
+            for (0..H) |d| {
+                const v = metalTestHToF64(x_h[m * H + d]);
+                sq += v * v;
+            }
+            const inv = 1.0 / @sqrt(sq / @as(f64, H) + 1.0e-5);
+            for (0..H) |d| ref_rn[m * H + d] = metalTestHToF64(x_h[m * H + d]) * inv * @as(f64, wp_h[d]);
+        }
+        try std.testing.expect(!util.common.compareF16VsF64(got_rn, ref_rn).exceedsRel(3.0e-3));
+
+        // PostAdd + RMSNorm
+        try metalTestLaunch(dev, q, &sig, k.post_add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerPostAddRmsNormArgs{
+            .x_va = x_sl.va,
+            .w_post_va = wp_sl.va,
+            .resid_va = r_sl.va,
+            .w_next_va = wn_sl.va,
+            .out_next_va = out_sl.va,
+            .m_tokens = M,
+            .hidden = H,
+            .eps_post = 1.0e-8,
+            .eps_next = 1.0e-5,
+        });
+        const got_rnew = try a.alloc(u16, M * H);
+        defer a.free(got_rnew);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_rnew), arena.buf, r_sl.offset);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_rn), arena.buf, out_sl.offset);
+        const ref_rnew = try a.alloc(f64, M * H);
+        defer a.free(ref_rnew);
+        for (0..M) |m| {
+            var sq1: f64 = 0.0;
+            for (0..H) |d| {
+                const v = metalTestHToF64(x_h[m * H + d]);
+                sq1 += v * v;
+            }
+            const inv1 = 1.0 / @sqrt(sq1 / @as(f64, H) + 1.0e-8);
+            var sq2: f64 = 0.0;
+            for (0..H) |d| {
+                const y = metalTestHToF64(x_h[m * H + d]) * inv1 * @as(f64, wp_h[d]) + metalTestHToF64(r_h[m * H + d]);
+                const yh: f64 = @floatCast(@as(f16, @floatCast(y)));
+                ref_rnew[m * H + d] = yh;
+                sq2 += yh * yh;
+            }
+            const inv2 = 1.0 / @sqrt(sq2 / @as(f64, H) + 1.0e-5);
+            for (0..H) |d| ref_rn[m * H + d] = ref_rnew[m * H + d] * inv2 * @as(f64, wn_h[d]);
+        }
+        try std.testing.expect(!util.common.compareF16VsF64(got_rnew, ref_rnew).exceedsRel(3.0e-3));
+        try std.testing.expect(!util.common.compareF16VsF64(got_rn, ref_rn).exceedsRel(3.0e-3));
+
+        // SwiGLU + Embed Gather + Logit Scale/Softcap + PackAux
+        const sg_out = try arena.alloc(M * H * 2, 256);
+        try metalTestLaunch(dev, q, &sig, k.swiglu, .{ (M * H + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerSwigluArgs{
+            .gate_va = x_sl.va,
+            .up_va = r_sl.va,
+            .out_va = sg_out.va,
+            .n = M * H,
+        });
+        try dev.copyD2H(std.mem.sliceAsBytes(got_rn), arena.buf, sg_out.offset);
+        for (0..M * H) |i| {
+            const gv = metalTestHToF64(x_h[i]);
+            const uv = metalTestHToF64(got_rnew[i]);
+            ref_rn[i] = (gv / (1.0 + @exp(-gv))) * uv;
+        }
+        try std.testing.expect(!util.common.compareF16VsF64(got_rn, ref_rn).exceedsRel(3.0e-3));
+
+        const ids = [_]u32{ 3, 0, 2, 1 };
+        const ids_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&ids), 256);
+        try metalTestLaunch(dev, q, &sig, k.embed_gather_f16, .{ M, H / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerEmbedGatherArgs{
+            .emb_va = x_sl.va,
+            .ids_va = ids_sl.va,
+            .out_va = sg_out.va,
+            .vocab_size = M,
+            .hidden = H,
+            .m_tokens = M,
+            .pad = 0,
+        });
+        try dev.copyD2H(std.mem.sliceAsBytes(got_rn), arena.buf, sg_out.offset);
+        for (0..M) |m| {
+            try std.testing.expectEqualSlices(u16, x_h[ids[m] * H ..][0..H], got_rn[m * H ..][0..H]);
+        }
+
+        const raw_l = try a.alloc(f32, 256);
+        defer a.free(raw_l);
+        const ref_l = try a.alloc(f64, 256);
+        defer a.free(ref_l);
+        const mult: f32 = 0.19611613513818404;
+        const cap: f32 = 20.0;
+        for (0..256) |i| {
+            raw_l[i] = metalTestDetF32(0x888, i, 250.0);
+            ref_l[i] = std.math.tanh(@as(f64, raw_l[i]) * @as(f64, mult) / @as(f64, cap)) * @as(f64, cap);
+        }
+        const l_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(raw_l), 256);
+        try metalTestLaunch(dev, q, &sig, k.logit_scale_softcap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerLogitScaleSoftcapArgs{
+            .logits_va = l_sl.va,
+            .n_elems = 256,
+            .output_multiplier = mult,
+            .softcap = cap,
+        });
+        try dev.copyD2H(std.mem.sliceAsBytes(raw_l), arena.buf, l_sl.offset);
+        try std.testing.expect(!util.common.compareF32VsF64(raw_l, ref_l).exceedsRel(1.0e-5));
+
+        const aux_dst = try arena.alloc(M * 2 * H * 2, 256);
+        var pack_args = abi.Hix2GlimmerPackAuxArgs{
+            .src_vas = @splat(0),
+            .dst_va = aux_dst.va,
+            .count = M,
+            .num_aux = 2,
+            .hidden = H,
+            .pad = 0,
+        };
+        pack_args.src_vas[0] = x_sl.va;
+        pack_args.src_vas[1] = r_sl.va;
+        try metalTestLaunch(dev, q, &sig, k.pack_aux_f16, .{ M, 2, 1 }, .{ 256, 1, 1 }, pack_args);
+        const aux_got = try a.alloc(u16, M * 2 * H);
+        defer a.free(aux_got);
+        try dev.copyD2H(std.mem.sliceAsBytes(aux_got), arena.buf, aux_dst.offset);
+        for (0..M) |m| {
+            try std.testing.expectEqualSlices(u16, x_h[m * H ..][0..H], aux_got[(m * 2 + 0) * H ..][0..H]);
+            try std.testing.expectEqualSlices(u16, got_rnew[m * H ..][0..H], aux_got[(m * 2 + 1) * H ..][0..H]);
+        }
+
+        // Fused RMSNorm+Quant, PostAdd+RMSNorm+Quant, SwiGLU+Quant smoke checks
+        const qi8 = try arena.alloc(M * H, 256);
+        const qsc = try arena.alloc(M * 4, 256);
+        const qgs = try arena.alloc(M * (H / 256) * 4, 256);
+        try metalTestLaunch(dev, q, &sig, k.rmsnorm_quant_fq4, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerRmsNormQuantArgs{
+            .x_va = x_sl.va,
+            .w_va = wp_sl.va,
+            .out_i8_va = qi8.va,
+            .out_sc_va = qsc.va,
+            .out_gsum_va = qgs.va,
+            .m_tokens = M,
+            .hidden = H,
+            .eps = 1.0e-5,
+            .pad = 0,
+        });
+        var sc_got: [M]f32 = undefined;
+        try dev.copyD2H(std.mem.sliceAsBytes(&sc_got), arena.buf, qsc.offset);
+        for (sc_got) |s| try std.testing.expect(s > 0.0 and std.math.isFinite(s));
+
+        try metalTestLaunch(dev, q, &sig, k.post_add_rmsnorm_quant_fq4, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerPostAddRmsNormQuantArgs{
+            .x_va = x_sl.va,
+            .w_post_va = wp_sl.va,
+            .resid_va = sg_out.va,
+            .w_next_va = wn_sl.va,
+            .out_i8_va = qi8.va,
+            .out_sc_va = qsc.va,
+            .out_gsum_va = qgs.va,
+            .m_tokens = M,
+            .hidden = H,
+            .eps_post = 1.0e-8,
+            .eps_next = 1.0e-5,
+        });
+        try dev.copyD2H(std.mem.sliceAsBytes(&sc_got), arena.buf, qsc.offset);
+        for (sc_got) |s| try std.testing.expect(s > 0.0 and std.math.isFinite(s));
+
+        try metalTestLaunch(dev, q, &sig, k.swiglu_quant_fq4, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerSwigluQuantArgs{
+            .gate_va = x_sl.va,
+            .up_va = r_sl.va,
+            .out_i8_va = qi8.va,
+            .out_sc_va = qsc.va,
+            .out_gsum_va = qgs.va,
+            .m_tokens = M,
+            .hidden = H,
+        });
+        try dev.copyD2H(std.mem.sliceAsBytes(&sc_got), arena.buf, qsc.offset);
+        for (sc_got) |s| try std.testing.expect(s > 0.0 and std.math.isFinite(s));
+    }
+
+    // --- 2. Glimmer QK-Prep (RoPE + q_scale + paged KV FP16 & INT8_PER32) + Split-K + Tiled Attention ---
+    {
+        const Q_H: u32 = 32;
+        const KV_H: u32 = 2;
+        const HD: u32 = 128;
+        const G: u32 = Q_H / KV_H;
+        const PAGE: u32 = 16;
+        const M: u32 = 24;
+        const n_blks: u32 = (M + PAGE - 1) / PAGE;
+        const kv_recs: usize = KV_H * PAGE;
+
+        const q_raw_h = try a.alloc(u16, M * Q_H * HD);
+        defer a.free(q_raw_h);
+        const k_raw_h = try a.alloc(u16, M * KV_H * HD);
+        defer a.free(k_raw_h);
+        const v_raw_h = try a.alloc(u16, M * KV_H * HD);
+        defer a.free(v_raw_h);
+        const gate_h = try a.alloc(u16, M * Q_H * HD);
+        defer a.free(gate_h);
+        const bt_h = try a.alloc(i32, n_blks);
+        defer a.free(bt_h);
+        for (0..n_blks) |bi| bt_h[bi] = @intCast(n_blks - 1 - bi); // reversed block table
+        for (0..q_raw_h.len) |i| q_raw_h[i] = metalTestF32ToH(metalTestDetF32(0x501, i, 0.8));
+        for (0..k_raw_h.len) |i| k_raw_h[i] = metalTestF32ToH(metalTestDetF32(0x502, i, 0.8));
+        for (0..v_raw_h.len) |i| v_raw_h[i] = metalTestF32ToH(metalTestDetF32(0x503, i, 0.8));
+        for (0..gate_h.len) |i| gate_h[i] = metalTestF32ToH(metalTestDetF32(0x504, i, 1.5));
+
+        const q_in_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(q_raw_h), 256);
+        const k_in_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(k_raw_h), 256);
+        const v_in_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(v_raw_h), 256);
+        const gate_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(gate_h), 256);
+        const bt_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(bt_h), 256);
+        const q_prep_sl = try arena.alloc(M * Q_H * HD * 2, 256);
+        const kv_f16_sl = try arena.alloc(n_blks * 2 * kv_recs * HD * 2, 256);
+        const kv_i8_sl = try arena.alloc(n_blks * 2 * kv_recs * 144, 256);
+        const out_sl = try arena.alloc(M * Q_H * HD * 2, 256);
+        const part_sl = try arena.alloc(4 * Q_H * M * (HD + 2) * 4, 256);
+
+        // QK-prep into FP16 paged KV pool
+        try metalTestLaunch(dev, q, &sig, k.qk_prep, .{ M, Q_H + KV_H, 1 }, .{ 64, 1, 1 }, abi.Hix2GlimmerQkPrepArgs{
+            .q_va = q_in_sl.va,
+            .k_va = k_in_sl.va,
+            .v_va = v_in_sl.va,
+            .q_norm_w_va = 0,
+            .k_norm_w_va = 0,
+            .q_out_va = q_prep_sl.va,
+            .kv_pool_va = kv_f16_sl.va,
+            .block_table_va = bt_sl.va,
+            .batch_bt_va = 0,
+            .batch_pos_va = 0,
+            .m_tokens = M,
+            .pos_start = 0,
+            .num_q_heads = Q_H,
+            .num_kv_heads = KV_H,
+            .head_dim = HD,
+            .window_size = 2048,
+            .block_size = PAGE,
+            .kv_mode = 0,
+            .rope_theta = 500_000.0,
+            .eps = 1.0e-5,
+            .q_scale = 3.87,
+            .kv_ring_slots = 0,
+        });
+        // QK-prep into INT8_PER32 paged KV pool
+        try metalTestLaunch(dev, q, &sig, k.qk_prep, .{ M, Q_H + KV_H, 1 }, .{ 64, 1, 1 }, abi.Hix2GlimmerQkPrepArgs{
+            .q_va = q_in_sl.va,
+            .k_va = k_in_sl.va,
+            .v_va = v_in_sl.va,
+            .q_norm_w_va = 0,
+            .k_norm_w_va = 0,
+            .q_out_va = q_prep_sl.va,
+            .kv_pool_va = kv_i8_sl.va,
+            .block_table_va = bt_sl.va,
+            .batch_bt_va = 0,
+            .batch_pos_va = 0,
+            .m_tokens = M,
+            .pos_start = 0,
+            .num_q_heads = Q_H,
+            .num_kv_heads = KV_H,
+            .head_dim = HD,
+            .window_size = 2048,
+            .block_size = PAGE,
+            .kv_mode = 1,
+            .rope_theta = 500_000.0,
+            .eps = 1.0e-5,
+            .q_scale = 3.87,
+            .kv_ring_slots = 0,
+        });
+
+        const q_prep_h = try a.alloc(u16, M * Q_H * HD);
+        defer a.free(q_prep_h);
+        const kv_f16_h = try a.alloc(u16, n_blks * 2 * kv_recs * HD);
+        defer a.free(kv_f16_h);
+        const kv_i8_h = try a.alloc(u8, n_blks * 2 * kv_recs * 144);
+        defer a.free(kv_i8_h);
+        try dev.copyD2H(std.mem.sliceAsBytes(q_prep_h), arena.buf, q_prep_sl.offset);
+        try dev.copyD2H(std.mem.sliceAsBytes(kv_f16_h), arena.buf, kv_f16_sl.offset);
+        try dev.copyD2H(std.mem.sliceAsBytes(kv_i8_h), arena.buf, kv_i8_sl.offset);
+
+        // Verify QK-prep NeoX RoPE & V store on token 1
+        var ref_q1: [HD]f64 = undefined;
+        {
+            var sq: f64 = 0.0;
+            for (0..HD) |d| {
+                const v = metalTestHToF64(q_raw_h[Q_H * HD + d]);
+                sq += v * v;
+            }
+            const inv = 1.0 / @sqrt(sq / @as(f64, HD) + 1.0e-5);
+            for (0..64) |tid| {
+                const r0 = metalTestHToF64(q_raw_h[Q_H * HD + tid]) * inv * 3.87;
+                const r1 = metalTestHToF64(q_raw_h[Q_H * HD + tid + 64]) * inv * 3.87;
+                const freq = std.math.pow(f64, 500_000.0, -2.0 * @as(f64, @floatFromInt(tid)) / 128.0);
+                ref_q1[tid] = r0 * @cos(freq) - r1 * @sin(freq);
+                ref_q1[tid + 64] = r1 * @cos(freq) + r0 * @sin(freq);
+            }
+        }
+        try std.testing.expect(!util.common.compareF16VsF64(q_prep_h[Q_H * HD ..][0..HD], &ref_q1).exceedsRel(3.0e-3));
+
+        // Build exact FP64 reference attention for FP16 KV pool
+        const ref_attn = try a.alloc(f64, M * Q_H * HD);
+        defer a.free(ref_attn);
+        const scores = try a.alloc(f64, M);
+        defer a.free(scores);
+        const inv_sd = 1.0 / @sqrt(@as(f64, HD));
+        for (0..M) |t| {
+            for (0..Q_H) |h| {
+                const kvh = h / G;
+                var mx: f64 = -std.math.inf(f64);
+                for (0..t + 1) |kp| {
+                    const blk: usize = @intCast(bt_h[kp / PAGE]);
+                    const sl = kp % PAGE;
+                    var dot: f64 = 0.0;
+                    for (0..HD) |d| dot += metalTestHToF64(q_prep_h[(t * Q_H + h) * HD + d]) * metalTestHToF64(kv_f16_h[(blk * 2 * kv_recs + kvh * PAGE + sl) * HD + d]);
+                    scores[kp] = dot * inv_sd;
+                    if (scores[kp] > mx) mx = scores[kp];
+                }
+                var ls: f64 = 0.0;
+                for (0..t + 1) |kp| {
+                    scores[kp] = @exp(scores[kp] - mx);
+                    ls += scores[kp];
+                }
+                for (0..HD) |d| {
+                    var acc: f64 = 0.0;
+                    for (0..t + 1) |kp| {
+                        const blk: usize = @intCast(bt_h[kp / PAGE]);
+                        const sl = kp % PAGE;
+                        acc += scores[kp] * metalTestHToF64(kv_f16_h[(blk * 2 * kv_recs + kv_recs + kvh * PAGE + sl) * HD + d]);
+                    }
+                    const sig_g = 1.0 / (1.0 + @exp(-metalTestHToF64(gate_h[(t * Q_H + h) * HD + d])));
+                    ref_attn[(t * Q_H + h) * HD + d] = (acc / ls) * sig_g;
+                }
+            }
+        }
+
+        // Check FP16 split-K + combine, tiled, tiled_split, tiled_bq8
+        const got_attn = try a.alloc(u16, M * Q_H * HD);
+        defer a.free(got_attn);
+        const attn_args = abi.Hix2GlimmerAttnArgs{
+            .q_va = q_prep_sl.va,
+            .kv_pool_va = kv_f16_sl.va,
+            .gate_va = gate_sl.va,
+            .out_va = out_sl.va,
+            .block_table_va = bt_sl.va,
+            .partial_va = part_sl.va,
+            .batch_bt_va = 0,
+            .batch_pos_va = 0,
+            .page_size = PAGE,
+            .start_pos = 0,
+            .n_q = Q_H,
+            .n_kv = KV_H,
+            .head_dim = HD,
+            .window = 2048,
+            .m_tokens = M,
+            .n_splits = 4,
+            .kv_mode = 0,
+            .kv_ring_slots = 0,
+        };
+        try metalTestLaunch(dev, q, &sig, k.attn_split_f16, .{ 4, KV_H, M }, .{ 256, 1, 1 }, attn_args);
+        try metalTestLaunch(dev, q, &sig, k.attn_combine, .{ M, Q_H, 1 }, .{ 32, 1, 1 }, attn_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+
+        const bq = 64 / G;
+        try metalTestLaunch(dev, q, &sig, k.attn_tiled_nowmma_f16, .{ (M + bq - 1) / bq, KV_H, 1 }, .{ 256, 1, 1 }, attn_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+
+        try metalTestLaunch(dev, q, &sig, k.attn_tiled_split_nowmma_f16, .{ (M + bq - 1) / bq, KV_H, 4 }, .{ 256, 1, 1 }, attn_args);
+        try metalTestLaunch(dev, q, &sig, k.attn_combine, .{ M, Q_H, 1 }, .{ 32, 1, 1 }, attn_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+
+        const bq8 = 128 / G;
+        try metalTestLaunch(dev, q, &sig, k.attn_tiled_bq8_f16, .{ (M + bq8 - 1) / bq8, KV_H, 1 }, .{ 256, 1, 1 }, attn_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+
+        // Masked one-pass attention with causal masks must match causal ref identically
+        var masks_h: [24]u64 = undefined;
+        for (0..M) |ti| masks_h[ti] = (@as(u64, 1) << @intCast(ti + 1)) - 1;
+        const masks_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&masks_h), 256);
+        try metalTestLaunch(dev, q, &sig, k.attn_split_masked_f16.?, .{ 4, KV_H, M }, .{ 256, 1, 1 }, abi.Hix2GlimmerAttnMaskedArgs{
+            .base = attn_args,
+            .intra_mask_va = masks_sl.va,
+            .rope_pos_va = 0,
+        });
+        try metalTestLaunch(dev, q, &sig, k.attn_combine, .{ M, Q_H, 1 }, .{ 32, 1, 1 }, attn_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+
+        // Check INT8_PER32 split-K & tiled attention against exact dequantized FP64 ref
+        const kv_i8_deq = try a.alloc(f64, n_blks * 2 * kv_recs * HD);
+        defer a.free(kv_i8_deq);
+        @memset(kv_i8_deq, 0.0);
+        for (0..n_blks * 2 * kv_recs) |ri| {
+            for (0..4) |grp| {
+                const meta = std.mem.readInt(u32, kv_i8_h[ri * 144 + 128 + grp * 4 ..][0..4], .little);
+                const sc = metalTestHToF64(@intCast(meta & 0xFFFF));
+                const zp = metalTestHToF64(@intCast(meta >> 16));
+                for (0..32) |j| {
+                    const qv: i8 = @bitCast(kv_i8_h[ri * 144 + grp * 32 + j]);
+                    kv_i8_deq[ri * HD + grp * 32 + j] = @as(f64, @floatFromInt(qv)) * sc + zp;
+                }
+            }
+        }
+        for (0..M) |t| {
+            for (0..Q_H) |h| {
+                const kvh = h / G;
+                var mx: f64 = -std.math.inf(f64);
+                for (0..t + 1) |kp| {
+                    const blk: usize = @intCast(bt_h[kp / PAGE]);
+                    const sl = kp % PAGE;
+                    var dot: f64 = 0.0;
+                    for (0..HD) |d| dot += metalTestHToF64(q_prep_h[(t * Q_H + h) * HD + d]) * kv_i8_deq[(blk * 2 * kv_recs + kvh * PAGE + sl) * HD + d];
+                    scores[kp] = dot * inv_sd;
+                    if (scores[kp] > mx) mx = scores[kp];
+                }
+                var ls: f64 = 0.0;
+                for (0..t + 1) |kp| {
+                    scores[kp] = @exp(scores[kp] - mx);
+                    ls += scores[kp];
+                }
+                for (0..HD) |d| {
+                    var acc: f64 = 0.0;
+                    for (0..t + 1) |kp| {
+                        const blk: usize = @intCast(bt_h[kp / PAGE]);
+                        const sl = kp % PAGE;
+                        acc += scores[kp] * kv_i8_deq[(blk * 2 * kv_recs + kv_recs + kvh * PAGE + sl) * HD + d];
+                    }
+                    const sig_g = 1.0 / (1.0 + @exp(-metalTestHToF64(gate_h[(t * Q_H + h) * HD + d])));
+                    ref_attn[(t * Q_H + h) * HD + d] = (acc / ls) * sig_g;
+                }
+            }
+        }
+        var i8_args = attn_args;
+        i8_args.kv_pool_va = kv_i8_sl.va;
+        i8_args.kv_mode = 1;
+        try metalTestLaunch(dev, q, &sig, k.attn_split_i8, .{ 4, KV_H, M }, .{ 256, 1, 1 }, i8_args);
+        try metalTestLaunch(dev, q, &sig, k.attn_combine, .{ M, Q_H, 1 }, .{ 32, 1, 1 }, i8_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+
+        try metalTestLaunch(dev, q, &sig, k.attn_tiled_nowmma_i8, .{ (M + bq - 1) / bq, KV_H, 1 }, .{ 256, 1, 1 }, i8_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+
+        try metalTestLaunch(dev, q, &sig, k.attn_tiled_split_nowmma_i8, .{ (M + bq - 1) / bq, KV_H, 4 }, .{ 256, 1, 1 }, i8_args);
+        try metalTestLaunch(dev, q, &sig, k.attn_combine, .{ M, Q_H, 1 }, .{ 32, 1, 1 }, i8_args);
+        try dev.copyD2H(std.mem.sliceAsBytes(got_attn), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF16VsF64(got_attn, ref_attn).exceedsRel(5.0e-3));
+    }
+
+    // --- 3. HI2 v7 (cid 40 w4nl_perm, cid 41 mxfp_e2m1_k2, cid 43 draft_u2) via hi2_v7_loader ---
+    {
+        const kv7 = k.hi2_v7.?;
+        const M: u32 = 8;
+        const R: u32 = 64;
+        const K: u32 = 128;
+        const x_h = try a.alloc(u16, M * K);
+        defer a.free(x_h);
+        const x_raw_f32 = try a.alloc(f32, M * K);
+        defer a.free(x_raw_f32);
+        for (0..M * K) |i| {
+            x_h[i] = metalTestF32ToH(metalTestDetF32(0x701, i, 1.2));
+            x_raw_f32[i] = @floatCast(@as(f16, @bitCast(x_h[i])));
+        }
+        const x_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(x_h), 256);
+        const xi8_sl = try arena.alloc(M * K, 256);
+        const xsc_sl = try arena.alloc(M * 4, 256);
+        const out_sl = try arena.alloc(M * R * 4, 256);
+        const scr_sl = try arena.alloc(M * R * 4, 256);
+
+        try hi2_v7_loader.launchFwhtQuantI8(dev, q, kv7, x_sl.va, 0, xi8_sl.va, xsc_sl.va, M, K, 128, hi2_v7.SEED_COL, .{ .barrier = true });
+        try dev.submitBarrier(q, &.{}, &sig);
+        try dev.waitSignal(q, &sig, 10_000_000_000);
+        const x_i8_h = try a.alloc(i8, M * K);
+        defer a.free(x_i8_h);
+        const x_sc_h = try a.alloc(f32, M);
+        defer a.free(x_sc_h);
+        try dev.copyD2H(std.mem.sliceAsBytes(x_i8_h), arena.buf, xi8_sl.offset);
+        try dev.copyD2H(std.mem.sliceAsBytes(x_sc_h), arena.buf, xsc_sl.offset);
+
+        const cids = [_]u8{
+            hi2_v7.V7_W4NL_PERM_CODE_ID,
+            hi2_v7.V7_MXFP_E2M1_K2_CODE_ID,
+            hi2_v7.V7_DRAFT_U2_CODE_ID,
+        };
+        for (cids) |cid| {
+            const spec = try hi2_v7.codeSpecV7(cid);
+            const n_rt: usize = R / 16;
+            const n_kt: usize = K / 16;
+            const codes = try a.alloc(u32, n_rt * n_kt * spec.n_words);
+            defer a.free(codes);
+            var rng: u32 = 0x12345678 ^ @as(u32, cid);
+            for (codes) |*w| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                w.* = rng;
+            }
+            var rs: [R]f32 = undefined;
+            var qm: [R]f32 = undefined;
+            for (0..R) |r| {
+                rs[r] = 0.02 + 0.001 * @as(f32, @floatFromInt(r));
+                qm[r] = 0.9 + 0.01 * @as(f32, @floatFromInt(r % 13));
+            }
+            const exp_len: usize = if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) R * (K / 32) / 2 else 0;
+            const exp_u4 = try a.alloc(u8, exp_len);
+            defer a.free(exp_u4);
+            for (exp_u4, 0..) |*e, i| e.* = @intCast((i & 3) | (((i + 1) & 3) << 4));
+            const out_idx = [_]u16{ 1, 17, 63, 124 };
+            var out_w: [R * 4]i8 = undefined;
+            var out_sc: [R]u16 = undefined;
+            for (0..R) |r| {
+                out_sc[r] = metalTestF32ToH(0.05);
+                for (0..4) |j| out_w[r * 4 + j] = @intCast(@as(i32, @intCast((r + j) % 7)) - 3);
+            }
+            var ds: [R]u16 = undefined;
+            var dz: [R]u16 = undefined;
+            for (0..R) |r| {
+                ds[r] = metalTestF32ToH(0.125 + 0.005 * @as(f32, @floatFromInt(r % 9)));
+                dz[r] = metalTestF32ToH(-0.2 + 0.01 * @as(f32, @floatFromInt(r % 7)));
+            }
+            const blob = try hi2_v7_loader.buildBlobBytes(a, .{
+                .rows = R,
+                .cols = K,
+                .uniform_cid = cid,
+                .is_soa = false,
+                .blk_k = if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) 32 else 0,
+                .codes = codes,
+                .row_scale = &rs,
+                .exp_u4 = exp_u4,
+                .out_idx = if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) &out_idx else &.{},
+                .out_w = if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) &out_w else &.{},
+                .out_scale = if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) &out_sc else &.{},
+            });
+            defer a.free(blob);
+            const mat = try hi2_v7_loader.uploadHi2V7Blob(dev, &arena, blob, .{
+                .qad_scale_mult = &qm,
+                .draft_scale = if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) &ds else null,
+                .draft_zp = if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) &dz else null,
+            }, R, K);
+
+            const m_cases = [_]u32{ 1, 8 };
+            for (m_cases) |mc| {
+                try hi2_v7_loader.launchMatmulWithScratch(
+                    dev,
+                    q,
+                    kv7,
+                    mat,
+                    xi8_sl.va,
+                    xsc_sl.va,
+                    x_sl.va,
+                    out_sl.va,
+                    scr_sl.va,
+                    scr_sl.size,
+                    mc,
+                    R,
+                    K,
+                    K,
+                    true,
+                    false,
+                    false,
+                    .{ .barrier = true },
+                );
+                try dev.submitBarrier(q, &.{}, &sig);
+                try dev.waitSignal(q, &sig, 10_000_000_000);
+                const got = try a.alloc(f32, mc * R);
+                defer a.free(got);
+                const ref = try a.alloc(f32, mc * R);
+                defer a.free(ref);
+                try dev.copyD2H(std.mem.sliceAsBytes(got), arena.buf, out_sl.offset);
+                try hi2_v7.refGemmI8(
+                    cid,
+                    false,
+                    codes,
+                    &rs,
+                    &qm,
+                    .{ .blk_k = if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) 32 else 0, .packed_u4 = exp_u4 },
+                    if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) .{ .k_out = 4, .idx = &out_idx, .w = &out_w, .scale = &out_sc } else .{ .k_out = 0, .idx = &.{}, .w = &.{}, .scale = &.{} },
+                    if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) &ds else null,
+                    if (cid == hi2_v7.V7_DRAFT_U2_CODE_ID) &dz else null,
+                    x_i8_h[0 .. mc * K],
+                    x_sc_h[0..mc],
+                    x_raw_f32[0 .. mc * K],
+                    mc,
+                    R,
+                    K,
+                    128,
+                    null,
+                    null,
+                    if (cid == hi2_v7.V7_W4NL_PERM_CODE_ID) hi2_v7.DEFAULT_W4NL_LUT else null,
+                    true,
+                    a,
+                    ref,
+                );
+                try std.testing.expect(!util.common.compareF32(got, ref).exceedsRel(2.0e-4));
+            }
+        }
+    }
+
+    // --- 4. FITQ 2.0 (`fitq2_metal.metallib`): quant_a8_blk128, plain8 GEMV/M4/BM16/BM64_BN128, swiglu dual ---
+    {
+        const M: u32 = 64;
+        const R: u32 = 128;
+        const K: u32 = 256;
+        const k_blk: u32 = K / 128;
+        const x_h = try a.alloc(u16, M * K);
+        defer a.free(x_h);
+        const w_u8 = try a.alloc(u8, R * K);
+        defer a.free(w_u8);
+        const w_sc = try a.alloc(f32, R);
+        defer a.free(w_sc);
+        for (0..M * K) |i| x_h[i] = metalTestF32ToH(metalTestDetF32(0x901, i, 1.0));
+        for (0..R * K) |i| {
+            const qi: i32 = @intCast(@as(i32, @intFromFloat(@mod(@as(f32, @floatFromInt(i * 7 + 3)), 201.0))) - 100);
+            w_u8[i] = @as(u8, @bitCast(@as(i8, @intCast(qi)))) ^ 0x80;
+        }
+        for (0..R) |r| w_sc[r] = 0.01 + 0.0005 * @as(f32, @floatFromInt(r));
+        var sign_words: [K / 32]u32 = @splat(0xA55A_3CC3);
+
+        const x_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(x_h), 256);
+        const w_sl = try arena.allocUpload(dev, w_u8, 256);
+        const wsc_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(w_sc), 256);
+        const sg_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(&sign_words), 256);
+        const xi8_sl = try arena.alloc(M * K, 256);
+        const xsc_sl = try arena.alloc(M * k_blk * 4, 256);
+        const xsum_sl = try arena.alloc(M * k_blk * 4, 256);
+        const out_sl = try arena.alloc(M * R * 4, 256);
+
+        const desc = abi.Hix2FitqDesc{
+            .qdata_va = w_sl.va,
+            .eff_scale_va = wsc_sl.va,
+            .sign_in_va = sg_sl.va,
+            .out_signs_va = 0,
+            .r_total = R,
+            .k_cols = K,
+            .code = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+            .rot_in = 128,
+            .rot_out = 1,
+            .flags = abi.HIX2_FITQ_FLAG_V2,
+            .pad = .{ 0, 0 },
+        };
+        const desc_sl = try arena.allocUpload(dev, std.mem.asBytes(&desc), 256);
+
+        // Quantize activations with FWHT rot_in=128
+        try metalTestLaunch(dev, q, &sig, k.fitq2.quant_a8_blk128, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_sl.va,
+            .sign_in_va = sg_sl.va,
+            .out_i8_va = xi8_sl.va,
+            .out_sc_va = xsc_sl.va,
+            .out_sum_va = xsum_sl.va,
+            .n_rows = M,
+            .k_cols = K,
+            .rot_in = 128,
+            .x_stride = 0,
+            .blk_size = 128,
+            ._pad = 0,
+        });
+        const xi8_h = try a.alloc(i8, M * K);
+        defer a.free(xi8_h);
+        const xsc_h = try a.alloc(f32, M * k_blk);
+        defer a.free(xsc_h);
+        try dev.copyD2H(std.mem.sliceAsBytes(xi8_h), arena.buf, xi8_sl.offset);
+        try dev.copyD2H(std.mem.sliceAsBytes(xsc_h), arena.buf, xsc_sl.offset);
+
+        const ref = try a.alloc(f32, M * R);
+        defer a.free(ref);
+        for (0..M) |m| {
+            for (0..R) |r| {
+                var acc: f32 = 0.0;
+                for (0..k_blk) |b| {
+                    var dot: i32 = 0;
+                    for (0..128) |ci| {
+                        const col = b * 128 + ci;
+                        const wq: i32 = @as(i32, w_u8[r * K + col]) - 128;
+                        dot += @as(i32, xi8_h[m * K + col]) * wq;
+                    }
+                    acc += @as(f32, @floatFromInt(dot)) * xsc_h[m * k_blk + b];
+                }
+                ref[m * R + r] = acc * w_sc[r];
+            }
+        }
+
+        const fk = k.fitq2.forCode(abi.HIX2_FITQ_CODE_V2_PLAIN8);
+        const got = try a.alloc(f32, M * R);
+        defer a.free(got);
+
+        // gemv_a8 (m=1), gemv_a8_cta_sk4 (m=1), gemv_a8_m4 (m=4)
+        const dv1 = abi.Hix2FitqGemvA8Args{
+            .x_i8_va = xi8_sl.va,
+            .x_sc_va = xsc_sl.va,
+            .x_sum_va = xsum_sl.va,
+            .desc_va = desc_sl.va,
+            .router_ids_va = 0,
+            .out_va = out_sl.va,
+            .m_tokens = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .x_src_div = 1,
+            .out_f32 = 1,
+            .use_slc = 0,
+        };
+        try metalTestLaunch(dev, q, &sig, fk.gemv_a8, .{ R / 64, 1, 1 }, .{ 64, 1, 1 }, dv1);
+        try dev.copyD2H(std.mem.sliceAsBytes(got[0..R]), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF32(got[0..R], ref[0..R]).exceedsRel(1.0e-4));
+
+        try metalTestLaunch(dev, q, &sig, fk.gemv_a8_cta_sk4, .{ R / 64, 1, 1 }, .{ 256, 1, 1 }, dv1);
+        try dev.copyD2H(std.mem.sliceAsBytes(got[0..R]), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF32(got[0..R], ref[0..R]).exceedsRel(1.0e-4));
+
+        var dv4 = dv1;
+        dv4.m_tokens = 4;
+        try metalTestLaunch(dev, q, &sig, fk.gemv_a8_m4, .{ R / 64, 1, 1 }, .{ 64, 1, 1 }, dv4);
+        try dev.copyD2H(std.mem.sliceAsBytes(got[0 .. 4 * R]), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF32(got[0 .. 4 * R], ref[0 .. 4 * R]).exceedsRel(1.0e-4));
+
+        // gemm_a8_bm16 (m=16) and gemm_a8_bm64_bn128 (m=64)
+        const mm16 = abi.Hix2FitqGemmA8Args{
+            .x_i8_va = xi8_sl.va,
+            .x_sc_va = xsc_sl.va,
+            .x_sum_va = xsum_sl.va,
+            .sorted_ids_va = 0,
+            .cta_info_va = 0,
+            .num_ctas_va = 0,
+            .descs_va = desc_sl.va,
+            .out_va = out_sl.va,
+            .pairs = 16,
+            .x_src_div = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .out_f32 = 1,
+            .split_k = 0,
+        };
+        try metalTestLaunch(dev, q, &sig, fk.gemm_a8_bm16, .{ 1, (R + 127) / 128, 1 }, .{ 128, 1, 1 }, mm16);
+        try dev.copyD2H(std.mem.sliceAsBytes(got[0 .. 16 * R]), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF32(got[0 .. 16 * R], ref[0 .. 16 * R]).exceedsRel(1.0e-4));
+
+        var mm64 = mm16;
+        mm64.pairs = M;
+        try metalTestLaunch(dev, q, &sig, fk.gemm_a8_bm64_bn128, .{ M / 64, R / 128, 1 }, .{ 256, 1, 1 }, mm64);
+        try dev.copyD2H(std.mem.sliceAsBytes(got), arena.buf, out_sl.offset);
+        try std.testing.expect(!util.common.compareF32(got, ref).exceedsRel(1.0e-4));
+
+        // swiglu_quant_a8_blk128_dual smoke (both rot_in=128 and rot_in=2048 w/ lds_bytes=0 on Metal)
+        const gu_h = try a.alloc(u16, 4 * 2 * 2048);
+        defer a.free(gu_h);
+        for (gu_h, 0..) |*v, i| v.* = metalTestF32ToH(metalTestDetF32(0x999, i, 1.0));
+        const gu_sl = try arena.allocUpload(dev, std.mem.sliceAsBytes(gu_h), 256);
+        const d_i8 = try arena.alloc(4 * 2048, 256);
+        const d_sc = try arena.alloc(4 * 16 * 4, 256);
+        const d_sm = try arena.alloc(4 * 16 * 4, 256);
+        var d2_desc = desc;
+        d2_desc.k_cols = 2048;
+        d2_desc.rot_in = 2048;
+        d2_desc.sign_in_va = 0;
+        const d2_sl = try arena.allocUpload(dev, std.mem.asBytes(&d2_desc), 256);
+        try metalTestLaunch(dev, q, &sig, k.fitq2.swiglu_quant_a8_blk128_dual, .{ 4, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqSwigluDualQuantA8Args{
+            .gate_up_va = gu_sl.va,
+            .gate_desc_va = 0,
+            .up_desc_va = 0,
+            .w2_desc_va = d2_sl.va,
+            .out_i8_va = d_i8.va,
+            .out_sc_va = d_sc.va,
+            .out_sum_va = d_sm.va,
+            .n_pairs = 4,
+            .k_cols = 2048,
+            .gate_up_stride = 4096,
+            ._pad = 0,
+        });
+        var d_sc_got: [4 * 16]f32 = undefined;
+        try dev.copyD2H(std.mem.sliceAsBytes(&d_sc_got), arena.buf, d_sc.offset);
+        for (d_sc_got) |s| try std.testing.expect(s > 0.0 and std.math.isFinite(s));
+    }
 }

@@ -2919,8 +2919,19 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     }
 
     const gpu0: u32 = if (c.gpu_ids.len > 0) c.gpu_ids[0] else 0;
+    const is_metal = (c.topo.backend == .metal) or (c.device.gfxTarget(gpu0) == hal.METAL_GFX_TARGET);
     const vinfo = try glimmer_weights.readVramInfo(c.allocator, c.io, pfp);
-    const wmma_on = try glimmer_cfg.resolveWmmaEnabled(c.device.gfxTarget(gpu0), c.wmma_mode);
+    if (is_metal and (vinfo.format == .fitq_file or vinfo.format == .gguf_file)) {
+        try out.print("Error: muse_glimmer on Metal supports FITQ 2.0, HI2BLOB7, and dense F16/BF16 safetensors only\n", .{});
+        return error.UnsupportedFormatOnMetal;
+    }
+    const wmma_on: bool = if (is_metal) blk_m: {
+        if (c.wmma_mode == .on) {
+            try out.print("Error: --wmma on is not supported on Metal\n", .{});
+            return error.UnsupportedWmmaTarget;
+        }
+        break :blk_m false;
+    } else try glimmer_cfg.resolveWmmaEnabled(c.device.gfxTarget(gpu0), c.wmma_mode);
 
     const want_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     if (c.speculator_mode == .solospec and c.solospec_adapter_spec == null) {
@@ -2934,12 +2945,16 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
             try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
             return error.InvalidArgs;
         },
-        .auto => if (want_solospec) null else c.dflash2_model_spec,
+        .auto => if (is_metal or want_solospec) null else c.dflash2_model_spec,
         else => {
             try out.print("Error: muse_glimmer supports --speculator auto|dflash2|solospec|none only\n", .{});
             return error.InvalidArgs;
         },
     };
+    if (is_metal and (df2_spec != null or ss_adapter != null)) {
+        try out.print("Error: muse_glimmer speculative drafters (dflash2/solospec) are not yet supported on Metal\n", .{});
+        return error.UnsupportedSpeculatorOnMetal;
+    }
 
     const steer_vram: u64 = if (c.steer_file) |sf|
         try glp_runtime.probeFileDeviceVramBytes(
