@@ -207,6 +207,7 @@ class PooledExample:
     # `[num_items, 4 * n_total_heads]` = concat([mean, max, sum, log1p(100*sum)])
     feats: list[list[float]]
     hard_labels: list[float]
+    soft_scores: list[float] | None = None
 
 
 def _post_spotlight_per_head(
@@ -304,6 +305,7 @@ def fetch_pooled_example_from_server(
         f_sum=f_sum,
         feats=feats,
         hard_labels=[float(y) for y in ex.hard_labels],
+        soft_scores=[float(s) for s in ex.soft_scores] if ex.soft_scores is not None else None,
     )
 
 
@@ -315,6 +317,7 @@ def save_pooled_cache(path: str | Path, pooled: Sequence[PooledExample]) -> None
             "f_sum": pe.f_sum,
             "feats": pe.feats,
             "hard_labels": pe.hard_labels,
+            "soft_scores": pe.soft_scores,
         }
         for pe in pooled
     ]
@@ -328,6 +331,7 @@ def load_pooled_cache(path: str | Path) -> list[PooledExample]:
         if not line:
             continue
         r = json.loads(line)
+        soft_raw = r.get("soft_scores")
         out.append(
             PooledExample(
                 source_id=r["source_id"],
@@ -336,6 +340,7 @@ def load_pooled_cache(path: str | Path) -> list[PooledExample]:
                 f_sum=r["f_sum"],
                 feats=r["feats"],
                 hard_labels=r["hard_labels"],
+                soft_scores=[float(s) for s in soft_raw] if soft_raw is not None else None,
             )
         )
     return out
@@ -350,37 +355,54 @@ def _compute_bce_and_listnet_grads(
     logits: list[float],
     labels: list[float],
     *,
+    soft_scores: list[float] | None = None,
+    alpha: float = 0.5,
     beta_rank: float,
     rank_temp: float,
     pos_weight_cap: float,
 ) -> tuple[float, list[float]]:
     n = len(logits)
+    if soft_scores is not None and len(soft_scores) != n:
+        raise ValueError(f"soft_scores length {len(soft_scores)} != logits length {n}")
     n_pos = max(1.0, sum(labels))
     n_neg = max(1.0, float(n) - sum(labels))
     pw = min(max(n_neg / n_pos, 1.0), pos_weight_cap)
 
     dlogits = [0.0] * n
-    bce_sum = 0.0
+    bce_hard_sum = 0.0
+    bce_soft_sum = 0.0
+    eff_alpha = alpha if soft_scores is not None else 1.0
     for i in range(n):
         z = logits[i]
         y = labels[i]
-        # Numerically stable weighted BCE: pw*y*log(1+e^-z) + (1-y)*log(1+e^z)
+        # Numerically stable BCE: y*log(1+e^-z) + (1-y)*log(1+e^z)
         if z >= 0.0:
             sp_pos = z + math.log1p(math.exp(-z))
             sp_neg = math.log1p(math.exp(-z))
         else:
             sp_pos = math.log1p(math.exp(z))
             sp_neg = -z + math.log1p(math.exp(z))
-        bce_sum += pw * y * sp_neg + (1.0 - y) * sp_pos
+        bce_hard_sum += pw * y * sp_neg + (1.0 - y) * sp_pos
         p = _sigmoid(z)
         # d/dz [pw*y*(-log p) + (1-y)*(-log(1-p))] = (pw*y + (1-y))*p - pw*y
         w_i = pw * y + (1.0 - y)
-        dlogits[i] = (w_i * p - pw * y) / float(n)
-    total_loss = bce_sum / float(n)
+        d_i = eff_alpha * (w_i * p - pw * y)
+        if soft_scores is not None:
+            sc = min(max(soft_scores[i], 1e-5), 1.0 - 1e-5)
+            sw = 1.0 + (pw - 1.0) * sc
+            bce_soft_sum += sw * (sc * sp_neg + (1.0 - sc) * sp_pos)
+            d_i += (1.0 - eff_alpha) * sw * (p - sc)
+        dlogits[i] = d_i / float(n)
+    total_loss = (eff_alpha * bce_hard_sum + (1.0 - eff_alpha) * bce_soft_sum) / float(n)
 
-    if beta_rank > 0.0 and n >= 2 and (max(labels) - min(labels)) > 1e-4:
-        t_max = max(y / 0.15 for y in labels)
-        t_exp = [math.exp(y / 0.15 - t_max) for y in labels]
+    target_for_rank = (
+        [eff_alpha * y + (1.0 - eff_alpha) * s for y, s in zip(labels, soft_scores)]
+        if soft_scores is not None
+        else labels
+    )
+    if beta_rank > 0.0 and n >= 2 and (max(target_for_rank) - min(target_for_rank)) > 1e-4:
+        t_max = max(y / 0.15 for y in target_for_rank)
+        t_exp = [math.exp(y / 0.15 - t_max) for y in target_for_rank]
         t_sum = sum(t_exp)
         p_t = [v / t_sum for v in t_exp]
 
@@ -494,6 +516,7 @@ class _PyHeadTrainer:
         *,
         lr: float,
         weight_decay: float,
+        alpha: float,
         beta_rank: float,
         rank_temp: float,
         pos_weight_cap: float,
@@ -511,7 +534,13 @@ class _PyHeadTrainer:
         for pe in examples:
             logits, lin_list, z1_list, h_list = self.forward(pe)
             loss, dlogits = _compute_bce_and_listnet_grads(
-                logits, pe.hard_labels, beta_rank=beta_rank, rank_temp=rank_temp, pos_weight_cap=pos_weight_cap
+                logits,
+                pe.hard_labels,
+                soft_scores=pe.soft_scores,
+                alpha=alpha,
+                beta_rank=beta_rank,
+                rank_temp=rank_temp,
+                pos_weight_cap=pos_weight_cap,
             )
             loss_sum += loss * inv_n_ex
             for i in range(pe.num_items):
@@ -647,6 +676,7 @@ class _NumpyHeadTrainer:
         *,
         lr: float,
         weight_decay: float,
+        alpha: float,
         beta_rank: float,
         rank_temp: float,
         pos_weight_cap: float,
@@ -675,6 +705,8 @@ class _NumpyHeadTrainer:
             loss, dlogits_list = _compute_bce_and_listnet_grads(
                 logits.astype(float).tolist(),
                 pe.hard_labels,
+                soft_scores=pe.soft_scores,
+                alpha=alpha,
                 beta_rank=beta_rank,
                 rank_temp=rank_temp,
                 pos_weight_cap=pos_weight_cap,
@@ -797,6 +829,7 @@ def train_and_export(
     epochs: int = 40,
     lr: float = 3e-2,
     weight_decay: float = 1e-3,
+    alpha: float = 0.5,
     beta_rank: float = 0.35,
     rank_temp: float = 0.5,
     pos_weight_cap: float = 4.0,
@@ -810,6 +843,7 @@ def train_and_export(
             train_examples,
             lr=lr,
             weight_decay=weight_decay,
+            alpha=alpha,
             beta_rank=beta_rank,
             rank_temp=rank_temp,
             pos_weight_cap=pos_weight_cap,
@@ -847,6 +881,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--lr", type=float, default=3e-2)
     ap.add_argument("--weight-decay", type=float, default=1e-3)
+    ap.add_argument("--alpha", type=float, default=0.5, help="Hard vs soft distillation BCE blend when soft_scores are present")
     ap.add_argument("--beta-rank", type=float, default=0.35)
     ap.add_argument("--rank-temp", type=float, default=0.5)
     ap.add_argument("--pos-weight-cap", type=float, default=4.0)
@@ -875,6 +910,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             epochs=args.epochs,
             lr=args.lr,
             weight_decay=args.weight_decay,
+            alpha=args.alpha,
             beta_rank=args.beta_rank,
             rank_temp=args.rank_temp,
             pos_weight_cap=args.pos_weight_cap,

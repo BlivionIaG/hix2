@@ -223,6 +223,82 @@ class TestTrainSpotlightQwen4(unittest.TestCase):
         self.assertTrue(any("old_val" in it and lbl == 1.0 for it, lbl in zip(rep_ex[0].items, rep_ex[0].hard_labels)))
         self.assertFalse(any("new_val" in it for it in rep_ex[0].items))
 
+    def test_soft_scores_preserved_through_pooling_cache_and_loss(self) -> None:
+        qsa_layers = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                head_scores = [
+                    {"layer": li, "head": hi, "results": [{"line": 1, "score": 0.1}, {"line": 2, "score": 0.8}]}
+                    for li in qsa_layers
+                    for hi in range(16)
+                ]
+                body = json.dumps({"object": "spotlight.score", "head_scores": head_scores}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1/spotlight"
+            ex = tq.SpotlightExample(
+                query="find bug",
+                items=["ctx", "bug"],
+                hard_labels=[0.0, 1.0],
+                soft_scores=[0.2, 0.75],
+                source_id="soft1",
+            )
+            pe = tq.fetch_pooled_example_from_server(url, ex, n_layers=10, n_heads=16)
+            self.assertEqual(pe.soft_scores, [0.2, 0.75])
+            with tempfile.TemporaryDirectory() as td:
+                cache_p = Path(td) / "cache.jsonl"
+                tq.save_pooled_cache(cache_p, [pe])
+                loaded = tq.load_pooled_cache(cache_p)
+                self.assertEqual(loaded[0].soft_scores, [0.2, 0.75])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=2.0)
+
+        logits = [-0.5, 0.5]
+        labels = [0.0, 1.0]
+        loss_hard, grad_hard = tq._compute_bce_and_listnet_grads(
+            logits, labels, soft_scores=None, alpha=0.5, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+        )
+        loss_soft, grad_soft = tq._compute_bce_and_listnet_grads(
+            logits, labels, soft_scores=[0.85, 0.15], alpha=0.5, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+        )
+        self.assertNotAlmostEqual(loss_hard, loss_soft, places=4)
+        self.assertGreater(abs(grad_hard[0] - grad_soft[0]), 1e-2)
+        self.assertGreater(abs(grad_hard[1] - grad_soft[1]), 1e-2)
+
+        # Finite-difference check on gradient wrt logits with soft_scores active
+        eps = 1e-6
+        for idx in range(2):
+            lp = list(logits)
+            lm = list(logits)
+            lp[idx] += eps
+            lm[idx] -= eps
+            fp, _ = tq._compute_bce_and_listnet_grads(
+                lp, labels, soft_scores=[0.2, 0.75], alpha=0.4, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+            )
+            fm, _ = tq._compute_bce_and_listnet_grads(
+                lm, labels, soft_scores=[0.2, 0.75], alpha=0.4, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+            )
+            _, gs = tq._compute_bce_and_listnet_grads(
+                logits, labels, soft_scores=[0.2, 0.75], alpha=0.4, beta_rank=0.35, rank_temp=0.5, pos_weight_cap=4.0
+            )
+            self.assertAlmostEqual(gs[idx], (fp - fm) / (2.0 * eps), places=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
