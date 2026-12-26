@@ -2229,16 +2229,111 @@ pub const KvO1Runtime = struct {
         }
     }
 
+    /// Interleaves per-row query fusion with its 1-token delta-rule update so
+    /// multi-row prefill fusion (`fuse_during_prefill = true`) advances Tier 1
+    /// state identically to token-by-token decoding, writing each row's residual
+    /// into its exact disjoint `(tile_idx, row_in_tile)` telemetry slot.
+    pub fn submitFusedDeltaRows(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        seq_idx: usize,
+        tracked_idx: usize,
+        q_va: u64,
+        k_va: u64,
+        v_va: u64,
+        exact_out_va: u64,
+        fused_out_va: u64,
+        m_tokens: u32,
+        n_q_heads: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (self.effectiveModeForSlot(seq_idx) != .active_fuse) return;
+        if (tracked_idx >= self.cfg.num_layers or m_tokens == 0 or n_q_heads == 0) return;
+        if ((n_q_heads % self.cfg.num_kv_heads) != 0) return error.InvalidConfig;
+        if (@as(u64, m_tokens) > self.maxDeltaTokensPerStep()) return error.DeltaTokensExceedTelemetryCap;
+
+        const q_row_bytes: u64 = @as(u64, n_q_heads) * self.cfg.head_dim_k * @sizeOf(u16);
+        const o_row_bytes: u64 = @as(u64, n_q_heads) * self.cfg.head_dim_v * @sizeOf(u16);
+        const k_tok_bytes: u64 = @as(u64, self.cfg.num_kv_heads) * self.cfg.head_dim_k * @sizeOf(u16);
+        const v_tok_bytes: u64 = @as(u64, self.cfg.num_kv_heads) * self.cfg.head_dim_v * @sizeOf(u16);
+        const err_row_bytes: u64 = @as(u64, self.cfg.num_kv_heads) * @sizeOf(f32);
+        const tile_cap: u32 = self.opts.max_delta_chunk;
+        const s_va = self.stateSVa(seq_idx, tracked_idx);
+        const z_va = self.normZVa(seq_idx, tracked_idx);
+
+        var r: u32 = 0;
+        while (r < m_tokens) : (r += 1) {
+            const q_args = FwQueryFuseArgs{
+                .q_va = q_va + @as(u64, r) * q_row_bytes,
+                .state_s_va = s_va,
+                .norm_z_va = z_va,
+                .exact_out_va = exact_out_va + @as(u64, r) * o_row_bytes,
+                .fused_out_va = fused_out_va + @as(u64, r) * o_row_bytes,
+                .gate_va = 0,
+                .n_q_heads = n_q_heads,
+                .n_kv_heads = @intCast(self.cfg.num_kv_heads),
+                .d_k = @intCast(self.cfg.head_dim_k),
+                .d_v = @intCast(self.cfg.head_dim_v),
+                .gate_logit = self.cfg.gate_logit,
+                .eps = self.cfg.eps,
+            };
+            try self.device.submitKernelEx(
+                q,
+                self.kernels.fw_query_fuse,
+                .{ n_q_heads, 1, 1 },
+                .{ 128, 1, 1 },
+                0,
+                std.mem.asBytes(&q_args),
+                null,
+                if (r == 0) opts else .{ .barrier = true },
+            );
+            self.total_query_fuses += 1;
+
+            const tile_idx: u32 = r / tile_cap;
+            const row_in_tile: u64 = r % tile_cap;
+            const d_args = FwDeltaArgs{
+                .k_va = k_va + @as(u64, r) * k_tok_bytes,
+                .v_va = v_va + @as(u64, r) * v_tok_bytes,
+                .state_s_va = s_va,
+                .norm_z_va = z_va,
+                .err_ratio_va = self.errRatioTileVa(tracked_idx, tile_idx) + row_in_tile * err_row_bytes,
+                .n_tokens = 1,
+                .n_kv_heads = @intCast(self.cfg.num_kv_heads),
+                .d_k = @intCast(self.cfg.head_dim_k),
+                .d_v = @intCast(self.cfg.head_dim_v),
+                .gamma = self.cfg.gamma,
+                .eta = self.cfg.eta,
+                .trust_max_norm = self.cfg.trust_max_norm,
+                .eps = self.cfg.eps,
+            };
+            try self.device.submitKernelEx(
+                q,
+                self.kernels.fw_delta_update,
+                .{ @intCast(self.cfg.num_kv_heads), 1, 1 },
+                .{ 128, 1, 1 },
+                0,
+                std.mem.asBytes(&d_args),
+                null,
+                .{ .barrier = true },
+            );
+            self.total_delta_updates += 1;
+        }
+    }
+
     /// Accounts for one cache-hit AQL graph replay whose kernels were captured
     /// earlier (so `total_*` telemetry reflects actual executions, not only captures).
     pub fn recordGraphReplay(self: *KvO1Runtime, mode: KvO1Mode, m_tokens: u32, has_logits: bool) void {
         if (mode == .off or m_tokens == 0) return;
         const layers: u64 = self.cfg.num_layers;
+        const interleaved = (mode == .active_fuse and self.opts.fuse_during_prefill and m_tokens > 1);
         if (mode == .active_fuse and (m_tokens == 1 or self.opts.fuse_during_prefill)) {
             self.total_query_fuses += layers * @as(u64, m_tokens);
         }
-        const tiles: u64 = std.math.divCeil(u32, m_tokens, self.opts.max_delta_chunk) catch 1;
-        self.total_delta_updates += layers * tiles;
+        const delta_launches: u64 = if (interleaved)
+            @as(u64, m_tokens)
+        else
+            (std.math.divCeil(u32, m_tokens, self.opts.max_delta_chunk) catch 1);
+        self.total_delta_updates += layers * delta_launches;
         if (has_logits) self.total_salience_scores += 1;
     }
 
@@ -3635,4 +3730,109 @@ test "KirKvO1 Phase 2 multi-tile delta preserves earlier high/NaN residual and c
     try std.testing.expectEqual(before.total_query_fuses + 4, rt.stats().total_query_fuses);
     try std.testing.expectEqual(before.total_delta_updates + 10, rt.stats().total_delta_updates);
     try std.testing.expectEqual(before.total_salience_scores + 2, rt.stats().total_salience_scores);
+
+    // Interleaved multi-row prefill fusion must match token-by-token decoding bit-for-bit
+    // and preserve each row's residual in its disjoint (tile_idx, row_in_tile) slot.
+    var pf_opts = base_opts;
+    pf_opts.fuse_during_prefill = true;
+    pf_opts.spill_min_consecutive_high_err = 99;
+    pf_opts.spill_err_ema_warmup = 99;
+    var rt_inter = try KvO1Runtime.initFromKernels(
+        alloc,
+        dev,
+        0,
+        MockKvO1Hal.dummyKernels(),
+        .device_cached,
+        4,
+        &tracked,
+        1,
+        32,
+        32,
+        2,
+        pf_opts,
+    );
+    defer rt_inter.deinit();
+
+    var q_rows: [5 * 32]u16 = undefined;
+    var k_rows: [5 * 32]u16 = undefined;
+    var v_rows: [5 * 32]u16 = undefined;
+    var exact_inter: [5 * 32]u16 = undefined;
+    var exact_seq: [5 * 32]u16 = undefined;
+    fillTestF16(&q_rows, 301, 1.0);
+    fillTestF16(&k_rows, 401, 1.0);
+    fillTestF16(&v_rows, 501, 0.75);
+    fillTestF16(&exact_inter, 601, 0.5);
+    exact_seq = exact_inter;
+
+    // Slot 0: single interleaved multi-row call.
+    mock.delta_tile_cursor = 0;
+    try rt_inter.submitFusedDeltaRows(
+        q,
+        0,
+        0,
+        @intFromPtr(&q_rows),
+        @intFromPtr(&k_rows),
+        @intFromPtr(&v_rows),
+        @intFromPtr(&exact_inter),
+        @intFromPtr(&exact_inter),
+        5,
+        1,
+        .{ .barrier = true },
+    );
+
+    // Slot 1: explicit token-by-token reference loop.
+    for (0..5) |r| {
+        try rt_inter.submitQueryFuseRows(
+            q,
+            1,
+            0,
+            @intFromPtr(&q_rows[r * 32]),
+            @intFromPtr(&exact_seq[r * 32]),
+            @intFromPtr(&exact_seq[r * 32]),
+            1,
+            1,
+            .{ .barrier = true },
+        );
+        try rt_inter.submitDeltaUpdateLayer(
+            q,
+            1,
+            0,
+            @intFromPtr(&k_rows[r * 32]),
+            @intFromPtr(&v_rows[r * 32]),
+            1,
+            .{ .barrier = true },
+        );
+    }
+    try std.testing.expectEqualSlices(u16, &exact_seq, &exact_inter);
+
+    // Replay accounting for interleaved active_fuse counts 1 delta launch per row per layer.
+    const st_pre = rt_inter.stats();
+    rt_inter.recordGraphReplay(.active_fuse, 5, true);
+    try std.testing.expectEqual(st_pre.total_query_fuses + 10, rt_inter.stats().total_query_fuses); // 2 layers * 5 rows
+    try std.testing.expectEqual(st_pre.total_delta_updates + 10, rt_inter.stats().total_delta_updates); // 2 layers * 5 interleaved deltas
+    try std.testing.expectEqual(st_pre.total_salience_scores + 1, rt_inter.stats().total_salience_scores);
+
+    // Verify high residual in row 0 (tile 0, row 0) still escalates when rows 1..4 are clean.
+    try rt_inter.resetSlot(0);
+    rt_inter.cfg.spill_min_consecutive_high_err = 1;
+    mock.delta_tile_cursor = 0;
+    mock.inject_delta_tile_idx = 0;
+    mock.inject_delta_tile_err = 0.96;
+    try rt_inter.submitFusedDeltaRows(
+        q,
+        0,
+        0,
+        @intFromPtr(&q_rows),
+        @intFromPtr(&k_rows),
+        @intFromPtr(&v_rows),
+        @intFromPtr(&exact_inter),
+        @intFromPtr(&exact_inter),
+        5,
+        1,
+        .{ .barrier = true },
+    );
+    mock.inject_delta_tile_idx = null;
+    const esc_inter = try rt_inter.syncStepTelemetry(0, &.{ 1, 2, 3, 4, 5 }, 5, 0);
+    try std.testing.expectEqual(EscalationDecision.spill_to_pager, esc_inter.decision);
+    try std.testing.expect(esc_inter.reason.high_residual_error);
 }

@@ -1431,28 +1431,44 @@ pub const Runner = struct {
             if (kvo1_mode != .off and !is_batched and onepass_opt == null) {
                 if (self.kv_o1) |*ko| {
                     if (ko.trackedIndexForLayer(li)) |ti| {
-                        if (kvo1_mode == .active_fuse and (m_tokens == 1 or ko.opts.fuse_during_prefill)) {
-                            try ko.submitQueryFuseRows(
+                        if (kvo1_mode == .active_fuse and ko.opts.fuse_during_prefill and m_tokens > 1) {
+                            try ko.submitFusedDeltaRows(
                                 self.q,
                                 seq_idx,
                                 ti,
                                 self.scratch.q_buf.va,
+                                self.scratch.k_buf.va,
+                                self.scratch.v_buf.va,
                                 self.scratch.attn_out.va,
                                 self.scratch.attn_out.va,
                                 m_tokens,
                                 Q_heads,
                                 .{ .barrier = true },
                             );
+                        } else {
+                            if (kvo1_mode == .active_fuse and m_tokens == 1) {
+                                try ko.submitQueryFuseRows(
+                                    self.q,
+                                    seq_idx,
+                                    ti,
+                                    self.scratch.q_buf.va,
+                                    self.scratch.attn_out.va,
+                                    self.scratch.attn_out.va,
+                                    1,
+                                    Q_heads,
+                                    .{ .barrier = true },
+                                );
+                            }
+                            try ko.submitDeltaUpdateLayer(
+                                self.q,
+                                seq_idx,
+                                ti,
+                                self.scratch.k_buf.va,
+                                self.scratch.v_buf.va,
+                                m_tokens,
+                                .{ .barrier = true },
+                            );
                         }
-                        try ko.submitDeltaUpdateLayer(
-                            self.q,
-                            seq_idx,
-                            ti,
-                            self.scratch.k_buf.va,
-                            self.scratch.v_buf.va,
-                            m_tokens,
-                            .{ .barrier = true },
-                        );
                     }
                 }
             }
