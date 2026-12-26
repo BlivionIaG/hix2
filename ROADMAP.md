@@ -54,7 +54,7 @@ Hardware scope: **RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1100`
 | **Glimmer-1.5** | Done (`#342`) | In progress (`feat/glimmer-metal-hi2v7-fitq2`) | Done (`#342`) | In progress (`feat/glimmer-metal-hi2v7-fitq2`) |
 | **LFM3** | Done (`#330`) | Done (`#330`) | Planned (post-`#338`) | Planned (post-`#338`) |
 | **Qwen4-35B-A3B** | Planned (post-`#338`) | Planned (post-`#338`) | Done (`#331`/`#336`; `#349` Wave 2) | Planned (post-`#338`) |
-| **Mistral-5** | — | — | Done (`#347`) | Follow-up |
+| **Mistral-5** | — | — | Partial (`#347` loader/dispatch; serve gate pending) | Follow-up |
 | **DeepSeek-V4.1** | — | — | Follow-up (post-`#324`) | Follow-up (post-`#324`) |
 
 Both quantizers (`HI2 v7` and `FITQ 2.0` `convert` + `--heal`) target native Apple Silicon execution in `BlivionIaG/hi2` (Metal 4 `hix2-kir-metal` + Accelerate IEEE FP64).
