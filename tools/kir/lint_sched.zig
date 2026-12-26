@@ -1249,6 +1249,19 @@ test "lint-sched wires live source-ceiling and occupancy-log ratchets" {
     try std.testing.expect(!occ_rep.passed());
     try std.testing.expectEqual(@as(usize, 1), occ_lint.errorCount(false));
     try std.testing.expectEqualStrings("occupancy_drop", occ_lint.findings.items[0].rule);
+
+    // 3. Empty / error-only occupancy log fails closed with no_metrics.
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty_err.log", .data = "[ISA-AUDIT FAIL] k: broken hsaco\n" });
+    const empty_log_path = try std.fmt.allocPrint(allocator, "{s}/empty_err.log", .{path_buf[0..tmp_len]});
+    defer allocator.free(empty_log_path);
+
+    var empty_lint = LintReport{};
+    defer empty_lint.deinit(allocator);
+    var empty_rep = try runOccupancyLogRatchet(allocator, io, empty_log_path, "gfx1030", &empty_lint);
+    defer empty_rep.deinit(allocator);
+    try std.testing.expect(!empty_rep.passed());
+    try std.testing.expectEqual(@as(usize, 1), empty_lint.errorCount(false));
+    try std.testing.expectEqualStrings("no_metrics", empty_lint.findings.items[0].rule);
 }
 
 test {

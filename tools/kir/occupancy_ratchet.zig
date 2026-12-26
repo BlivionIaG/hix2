@@ -517,6 +517,7 @@ pub const OccupancyViolationKind = enum {
     vgpr_spill,
     sgpr_spill,
     scratch_nonzero,
+    no_metrics,
 
     pub fn label(self: OccupancyViolationKind) []const u8 {
         return switch (self) {
@@ -524,6 +525,7 @@ pub const OccupancyViolationKind = enum {
             .vgpr_spill => "vgpr_spill",
             .sgpr_spill => "sgpr_spill",
             .scratch_nonzero => "scratch_nonzero",
+            .no_metrics => "no_metrics",
         };
     }
 };
@@ -822,6 +824,18 @@ pub fn checkIsaOutputAgainstBaselines(
         const baseline = findOccupancyBaseline(baselines, metrics.mcpu, metrics.kernel);
         try checkIsaMetricsAgainstBaseline(allocator, &report, metrics, baseline);
     }
+    if (report.checked == 0) {
+        try addOccupancyViolation(
+            allocator,
+            &report,
+            default_mcpu,
+            "<log>",
+            .no_metrics,
+            0,
+            1,
+            "no check-isa or .kd kernel metrics parsed from occupancy log (fail-closed)",
+        );
+    }
     return report;
 }
 
@@ -1071,6 +1085,27 @@ test "occupancy ratchet: parses check-isa JSON across gfx1011, gfx1030, gfx1100 
     try std.testing.expectEqualStrings("hix2_dense_gemv_f16_m8", rep.improvements.items[0].kernel);
     try std.testing.expectEqual(@as(u32, 16), rep.improvements.items[0].actual_waves);
     try std.testing.expectEqual(@as(u32, 12), rep.improvements.items[0].baseline_waves);
+}
+
+test "occupancy ratchet: fails closed on empty or error-only log output" {
+    const allocator = std.testing.allocator;
+    var empty_rep = try checkIsaOutputAgainstBaselines(allocator, "", "gfx1030", &GOLDEN_OCCUPANCY_BASELINES);
+    defer empty_rep.deinit(allocator);
+    try std.testing.expect(!empty_rep.passed());
+    try std.testing.expectEqual(@as(usize, 0), empty_rep.checked);
+    try std.testing.expectEqual(@as(usize, 1), empty_rep.violations.items.len);
+    try std.testing.expectEqual(OccupancyViolationKind.no_metrics, empty_rep.violations.items[0].kind);
+
+    const err_only =
+        \\[ISA-AUDIT FAIL] hix2_dense_gemv_f16: missing ELF section
+        \\error: FileNotFound
+    ;
+    var err_rep = try checkIsaOutputAgainstBaselines(allocator, err_only, "gfx1030", &GOLDEN_OCCUPANCY_BASELINES);
+    defer err_rep.deinit(allocator);
+    try std.testing.expect(!err_rep.passed());
+    try std.testing.expectEqual(@as(usize, 0), err_rep.checked);
+    try std.testing.expectEqual(@as(usize, 1), err_rep.violations.items.len);
+    try std.testing.expectEqual(OccupancyViolationKind.no_metrics, err_rep.violations.items[0].kind);
 }
 
 test "source ratchet: scans .cpp files under kernels/hip" {
