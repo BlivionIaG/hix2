@@ -1437,7 +1437,13 @@ pub const Lfm3Engine = struct {
         if (use_sidecar) {
             try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, self.cfg.max_seq_len);
         }
-        const sidecar_needs_per_head = (use_sidecar and req.num_lines > 0 and ctx_len <= self.cfg.max_seq_len);
+        const sidecar_needs_per_head = spotlightSidecarNeedsPerHead(
+            use_sidecar,
+            if (self.spotlight_head) |sh| sh.mlp_hidden else 0,
+            req.num_lines,
+            ctx_len,
+            self.cfg.max_seq_len,
+        );
         const capture_per_head = req.per_head or sidecar_needs_per_head;
         if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
             return error.InvalidSpotlightRequest;
@@ -1779,6 +1785,16 @@ pub const Lfm3Engine = struct {
         return try p.formatJsonAlloc(allocator);
     }
 
+    pub fn spotlightSidecarNeedsPerHead(
+        use_sidecar: bool,
+        mlp_hidden: usize,
+        num_lines: usize,
+        ctx_len: usize,
+        max_seq_len: usize,
+    ) bool {
+        return use_sidecar and mlp_hidden > 0 and num_lines > 0 and ctx_len <= max_seq_len;
+    }
+
     pub fn profSessionOpaque(self: *const Lfm3Engine) ?*anyopaque {
         return if (self.prof) |p| @ptrCast(p) else null;
     }
@@ -1817,4 +1833,12 @@ test "Lfm3 estimateVramBytes includes GLP steering VRAM budget outside arena" {
 test "Lfm3Engine spotlightScore vtable symbol compiles" {
     _ = &Lfm3Engine.spotlightScore;
     _ = &Lfm3Engine.backend;
+}
+
+test "Lfm3Engine linear-only spotlight sidecar stays on weighted capture path" {
+    try std.testing.expect(!Lfm3Engine.spotlightSidecarNeedsPerHead(true, 0, 128, 131_072, 262_144));
+    try std.testing.expect(Lfm3Engine.spotlightSidecarNeedsPerHead(true, 64, 128, 131_072, 262_144));
+    try std.testing.expect(!Lfm3Engine.spotlightSidecarNeedsPerHead(true, 64, 0, 131_072, 262_144));
+    try std.testing.expect(!Lfm3Engine.spotlightSidecarNeedsPerHead(false, 64, 128, 131_072, 262_144));
+    try std.testing.expect(!Lfm3Engine.spotlightSidecarNeedsPerHead(true, 64, 128, 300_000, 262_144));
 }
