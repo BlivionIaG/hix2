@@ -217,7 +217,7 @@ template <bool UseSlc, bool RuntimeSlc = false>
 __device__ __forceinline__ uint32_t fitq2_load_u32_slc_ex(
     G_CPTR(uint32_t) __restrict__ p, uint32_t use_slc_rt) {
     if constexpr (RuntimeSlc) {
-        if (__builtin_expect(use_slc_rt != 0u, 1)) {
+        if (__builtin_expect(use_slc_rt != 0u, 0)) {
             asm volatile("");
             uint32_t v = __builtin_nontemporal_load(p);
             asm volatile("" : "+v"(v));
@@ -235,7 +235,7 @@ template <bool UseSlc, bool RuntimeSlc = false>
 __device__ __forceinline__ uint2 fitq2_load_u2_slc_ex(
     G_CPTR(uint32_t) __restrict__ p, uint32_t use_slc_rt) {
     if constexpr (RuntimeSlc) {
-        if (__builtin_expect(use_slc_rt != 0u, 1)) {
+        if (__builtin_expect(use_slc_rt != 0u, 0)) {
             const fitq2_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(fitq2_u32x2)>(p));
             uint32_t x = v[0];
             uint32_t y = v[1];
@@ -1414,7 +1414,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_impl(const Hix2FitqGemvA8Args& arg
         1u, pid, 0u, 0u, tile_valid, col, sk_part, half, lane);
 }
 
-template <uint32_t CodeId, uint32_t MMax, bool UseSlc>
+template <uint32_t CodeId, uint32_t MMax, bool UseSlc, bool RuntimeSlc = false>
 __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     const Hix2FitqGemvA8Args& args,
     uint64_t qdata_va,
@@ -1427,7 +1427,8 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     uint32_t half,
     uint32_t lane,
     const Fitq2V4Dyn& dyn,
-    float (&acc_f32)[MMax]) {
+    float (&acc_f32)[MMax],
+    uint32_t use_slc_rt = 0u) {
     using M = Fitq2CodeMeta<CodeId>;
     const uint32_t half_base = lane & 16u;
     const uint32_t r = lane & 15u;
@@ -1455,11 +1456,11 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
         auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
             uint32_t q[4];
             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                fitq2_decode_tile_row_v4<CodeId, UseSlc>(
-                    qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q);
+                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc>(
+                    qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
             } else {
-                fitq2_decode_tile_row<CodeId, false, UseSlc>(
-                    qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q);
+                fitq2_decode_tile_row<CodeId, false, UseSlc, RuntimeSlc>(
+                    qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q, use_slc_rt);
             }
             #pragma unroll
             for (uint32_t m = 0u; m < MMax; ++m) {
@@ -1594,13 +1595,9 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
     } else {
         const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
         // Keep weights cached in L1/L2/MALL across multi-token rows (bit 1 opts in to non-temporal).
-        if ((use_slc & 2u) != 0u) {
-            fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax, true>(
-                args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, half, lane, dyn, acc_f32);
-        } else {
-            fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax, false>(
-                args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, half, lane, dyn, acc_f32);
-        }
+        // Single RuntimeSlc instantiation avoids duplicating the body and inflating VGPR/SGPR counts.
+        fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax, false, true>(
+            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, half, lane, dyn, acc_f32, use_slc & 2u);
     }
 
     fitq2_gemv_cta_epilogue<1u, MMax, true>(
@@ -1843,17 +1840,10 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
         float acc_f32[(CtaSk > 1u) ? 1u : MChunk] = {};
 
         // Keep grouped weights cached across active expert tokens / sub-waves (bit 1 opts in to non-temporal).
+        // Single RuntimeSlc instantiation keeps grouped kernels within <=64 VGPRs (16w/simd on RDNA1/2).
         const uint32_t eff_use_slc = use_slc & 2u;
-        if constexpr (CodeId == kFitq2V4HiId) {
-            fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk, false, true>(
-                args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32, eff_use_slc);
-        } else if (eff_use_slc != 0u) {
-            fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk, true, false>(
-                args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32);
-        } else {
-            fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk, false, false>(
-                args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32);
-        }
+        fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk, false, true>(
+            args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32, eff_use_slc);
 
         if constexpr (CtaSk > 1u) {
             __syncthreads();
