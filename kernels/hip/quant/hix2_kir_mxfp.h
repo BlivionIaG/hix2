@@ -671,7 +671,7 @@ struct MxfpTile32x64 {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             float t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
+            #pragma nounroll
             for (int kk = 0; kk < BK; kk += 4) {
                 const uint2 av = *reinterpret_cast<const uint2*>(&s_a16[ty * 4u + i][kk]);
                 #pragma unroll
