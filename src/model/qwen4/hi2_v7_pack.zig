@@ -330,6 +330,56 @@ fn measureRepackedExpertBytes(sf: *const st.SafetensorsFile, prefix: []const u8,
     return cursor;
 }
 
+fn validateSidecarMeta(tm: *const st.TensorMeta, want_dtype: st.DType, want_len: usize) !void {
+    if (tm.dtype != want_dtype) return error.InvalidHi2V7DType;
+    if (tm.shapeSlice().len != 1 or tm.numel() != want_len) return error.ShapeMismatch;
+}
+
+fn planExpertSidecars(
+    allocator: std.mem.Allocator,
+    specs: *std.ArrayList(model_pack.PlanSpec),
+    sf: *const st.SafetensorsFile,
+    prefix: []const u8,
+    rows: usize,
+    cols: usize,
+) !void {
+    var sbuf: [320]u8 = undefined;
+    const sm_name = try std.fmt.bufPrint(&sbuf, "{s}.hi2v7_scale_mult", .{prefix});
+    if (sf.getTensor(sm_name)) |tm| {
+        try validateSidecarMeta(tm, .f32, rows);
+        try model_pack.pushPlanSpec(allocator, specs, sm_name, .f32, &.{rows});
+    }
+    const ics_name = try std.fmt.bufPrint(&sbuf, "{s}.hi2v7_inv_col_scale", .{prefix});
+    if (sf.getTensor(ics_name)) |tm| {
+        try validateSidecarMeta(tm, .f16, cols);
+        try model_pack.pushPlanSpec(allocator, specs, ics_name, .f16, &.{cols});
+    }
+}
+
+fn writeExpertSidecars(
+    sw: *hix2pack.PackStreamWriter,
+    sf: *const st.SafetensorsFile,
+    prefix: []const u8,
+    rows: usize,
+    cols: usize,
+) !void {
+    var sbuf: [320]u8 = undefined;
+    const sm_name = try std.fmt.bufPrint(&sbuf, "{s}.hi2v7_scale_mult", .{prefix});
+    if (sf.getTensor(sm_name)) |tm| {
+        try validateSidecarMeta(tm, .f32, rows);
+        const raw = sf.tensorBytes(tm);
+        if (raw.len != rows * @sizeOf(f32)) return error.ShapeMismatch;
+        try sw.writeNextEntry(sm_name, raw);
+    }
+    const ics_name = try std.fmt.bufPrint(&sbuf, "{s}.hi2v7_inv_col_scale", .{prefix});
+    if (sf.getTensor(ics_name)) |tm| {
+        try validateSidecarMeta(tm, .f16, cols);
+        const raw = sf.tensorBytes(tm);
+        if (raw.len != cols * @sizeOf(u16)) return error.ShapeMismatch;
+        try sw.writeNextEntry(ics_name, raw);
+    }
+}
+
 fn defaultQwen4V7ConfigJson(allocator: std.mem.Allocator, num_layers: u32) ![]u8 {
     return try std.fmt.allocPrint(allocator,
         \\{{
@@ -527,9 +577,11 @@ pub fn packQadQwen4RunAtomic(
             const p13 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w13", .{ l, e });
             const b13 = try measureRepackedExpertBytes(&lsf, p13, @intCast(2 * inter));
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w13.hi2v7blob", .{ l, e }), .u8, &.{b13});
+            try planExpertSidecars(allocator, &specs, &lsf, p13, 2 * inter, H);
             const p2 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w2", .{ l, e });
             const b2 = try measureRepackedExpertBytes(&lsf, p2, @intCast(H));
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2.hi2v7blob", .{ l, e }), .u8, &.{b2});
+            try planExpertSidecars(allocator, &specs, &lsf, p2, H, inter);
         }
     }
 
@@ -657,11 +709,13 @@ pub fn packQadQwen4RunAtomic(
             const b13 = try repackHi2V7ExpertFieldsToBlob(allocator, &lsf, p13, @intCast(2 * inter), @intCast(H), false);
             defer allocator.free(b13);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w13.hi2v7blob", .{ l, e }), b13);
+            try writeExpertSidecars(&sw, &lsf, p13, 2 * inter, H);
 
             const p2 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w2", .{ l, e });
             const b2 = try repackHi2V7ExpertFieldsToBlob(allocator, &lsf, p2, @intCast(H), @intCast(inter), true);
             defer allocator.free(b2);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2.hi2v7blob", .{ l, e }), b2);
+            try writeExpertSidecars(&sw, &lsf, p2, H, inter);
         }
     }
 
@@ -801,4 +855,107 @@ test "hi2_v7_pack lossless codec inference, expert repack round-trip, and plain8
     try std.testing.expectEqual(@as(u16, 128), v2.hdr.rot_out);
     try std.testing.expectEqual(@as(u16, 0), v2.hdr.k_out);
     try std.testing.expect((v2.hdr.flags & hi2_v7.BLOB_FLAG_OUTER_SVH) != 0);
+}
+
+test "hi2_v7_pack preserves optional hi2v7_scale_mult and hi2v7_inv_col_scale sidecars and validates dtype/shape" {
+    const a = std.testing.allocator;
+    const rows: usize = 128;
+    const cols: usize = 128;
+    const sm_vals = try a.alloc(f32, rows);
+    defer a.free(sm_vals);
+    const ics_vals = try a.alloc(u16, cols);
+    defer a.free(ics_vals);
+    for (sm_vals, 0..) |*v, i| v.* = 1.0 + @as(f32, @floatFromInt(i)) * 0.01;
+    for (ics_vals, 0..) |*v, i| v.* = @bitCast(@as(f16, @floatCast(0.5 + @as(f32, @floatFromInt(i % 8)) * 0.125)));
+
+    const payload = try std.mem.concat(a, u8, &.{
+        std.mem.sliceAsBytes(sm_vals),
+        std.mem.sliceAsBytes(ics_vals),
+    });
+    defer a.free(payload);
+
+    const o0: usize = 0;
+    const o1: usize = sm_vals.len * 4;
+    const o2: usize = o1 + ics_vals.len * 2;
+    const hdr_json = try std.fmt.allocPrint(
+        a,
+        "{{\"L0.moe.e0.w13.hi2v7_scale_mult\":{{\"dtype\":\"F32\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"L0.moe.e0.w13.hi2v7_inv_col_scale\":{{\"dtype\":\"F16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}}}",
+        .{ rows, o0, o1, cols, o1, o2 },
+    );
+    defer a.free(hdr_json);
+    var st_buf = std.ArrayList(u8).empty;
+    defer st_buf.deinit(a);
+    var hlen_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hlen_le, hdr_json.len, .little);
+    try st_buf.appendSlice(a, &hlen_le);
+    try st_buf.appendSlice(a, hdr_json);
+    try st_buf.appendSlice(a, payload);
+
+    var sf = try st.SafetensorsFile.fromSlice(a, st_buf.items);
+    defer sf.deinit();
+
+    // Verify planning emits exact sibling entries matching loadHi2V7FromPack expectations.
+    var specs = std.ArrayList(model_pack.PlanSpec).empty;
+    defer model_pack.deinitPlanSpecs(a, &specs);
+    try planExpertSidecars(a, &specs, &sf, "L0.moe.e0.w13", rows, cols);
+    try std.testing.expectEqual(@as(usize, 2), specs.items.len);
+    try std.testing.expectEqualStrings("L0.moe.e0.w13.hi2v7_scale_mult", specs.items[0].name);
+    try std.testing.expectEqual(st.DType.f32, specs.items[0].dtype);
+    try std.testing.expectEqualStrings("L0.moe.e0.w13.hi2v7_inv_col_scale", specs.items[1].name);
+    try std.testing.expectEqual(st.DType.f16, specs.items[1].dtype);
+
+    // Round-trip write into a real .hix2pack and read back byte-exact.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_p = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir_p);
+    const pack_p = try std.fmt.allocPrint(a, "{s}/sidecars.hix2pack", .{dir_p});
+    defer a.free(pack_p);
+
+    const items = try model_pack.allocPlanItems(a, specs.items);
+    defer a.free(items);
+    var sw = try hix2pack.PackStreamWriter.beginExclusive(a, pack_p, .{
+        .tp_world = 1,
+        .tp_rank = 0,
+        .hidden_size = @intCast(cols),
+        .num_layers = 1,
+        .vocab_size = 128,
+        .n_experts = 1,
+        .intermediate_size = @intCast(rows / 2),
+        .flags = hix2pack.PACK_FLAG_ARCH_QWEN4,
+    }, items);
+    var sw_open = true;
+    defer if (sw_open) sw.deinit();
+    try writeExpertSidecars(&sw, &sf, "L0.moe.e0.w13", rows, cols);
+    _ = try sw.finish();
+    sw.deinit();
+    sw_open = false;
+
+    var stream = try hix2pack.Hix2PackStream.open(a, pack_p, false, false);
+    defer stream.deinit();
+    const got_sm = try stream.readEntryAlloc(a, "L0.moe.e0.w13.hi2v7_scale_mult");
+    defer a.free(got_sm);
+    const got_ics = try stream.readEntryAlloc(a, "L0.moe.e0.w13.hi2v7_inv_col_scale");
+    defer a.free(got_ics);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(sm_vals), got_sm);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ics_vals), got_ics);
+
+    // Reject incompatible dtype and wrong shape (fail closed).
+    const bad_dtype_hdr = try std.fmt.allocPrint(
+        a,
+        "{{\"L0.moe.e0.w13.hi2v7_scale_mult\":{{\"dtype\":\"F16\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ rows, rows * 2 },
+    );
+    defer a.free(bad_dtype_hdr);
+    var bad_buf = std.ArrayList(u8).empty;
+    defer bad_buf.deinit(a);
+    std.mem.writeInt(u64, &hlen_le, bad_dtype_hdr.len, .little);
+    try bad_buf.appendSlice(a, &hlen_le);
+    try bad_buf.appendSlice(a, bad_dtype_hdr);
+    try bad_buf.appendNTimes(a, 0, rows * 2);
+    var bad_sf = try st.SafetensorsFile.fromSlice(a, bad_buf.items);
+    defer bad_sf.deinit();
+    try std.testing.expectError(error.InvalidHi2V7DType, planExpertSidecars(a, &specs, &bad_sf, "L0.moe.e0.w13", rows, cols));
+    try std.testing.expectError(error.ShapeMismatch, planExpertSidecars(a, &specs, &sf, "L0.moe.e0.w13", rows + 16, cols));
 }
