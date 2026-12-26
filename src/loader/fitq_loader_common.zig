@@ -173,7 +173,7 @@ pub fn findPartRef(refs: []const fitq2.PartRef, logical: []const u8) ?fitq2.Part
 pub fn findFirstRecordName(idx: fitq2.Index, candidates: []const ?[]const u8) ![]const u8 {
     for (candidates) |cand_opt| {
         const cand = cand_opt orelse continue;
-        if (idx.find(cand) != null) return cand;
+        if (idx.find(cand)) |rec| return rec.name;
     }
     return error.MissingFitqTensor;
 }
@@ -970,7 +970,7 @@ pub const Fitq2Source = struct {
         return out;
     }
 
-    fn metaFromRecord(self: *const Fitq2Source, rec: *const fitq2.Record) RecordMeta {
+    pub fn metaFromRecord(self: *const Fitq2Source, rec: *const fitq2.Record) RecordMeta {
         const is_vision_or_table = std.mem.eql(u8, rec.role, "vision") or std.mem.eql(u8, rec.role, "table");
         const is_mtp = std.mem.eql(u8, rec.role, "mtp") or std.mem.eql(u8, rec.role, "drafter");
         var m: RecordMeta = .{
@@ -1448,11 +1448,18 @@ test "fitq_loader_common helpers: dir path, quantDynLdsBytes, v4 masks, selectGr
     try std.testing.expectEqual(@as(u32, 96), fitqBpwX16(true, abi.HIX2_FITQ_CODE_FQ6));
     try std.testing.expectEqual(@as(u32, 128), fitqBpwX16(true, abi.HIX2_FITQ_CODE_V2_PLAIN8));
 
+    const mkDesc = struct {
+        fn d(id: u64) hal.KernelDesc {
+            var kd = std.mem.zeroes(hal.KernelDesc);
+            kd.symbol_ptr = id;
+            return kd;
+        }
+    }.d;
     const ck: Fitq2CodeKernels = .{
-        .gemv_a8_grouped = .{ .symbol_ptr = 0x101 },
-        .gemv_a8_cta_sk4_grouped = .{ .symbol_ptr = 0x102 },
-        .gemv_a8_grouped_m4 = .{ .symbol_ptr = 0x201 },
-        .gemv_a8_cta_sk4_grouped_m4 = .{ .symbol_ptr = 0x202 },
+        .gemv_a8_grouped = mkDesc(0x101),
+        .gemv_a8_cta_sk4_grouped = mkDesc(0x102),
+        .gemv_a8_grouped_m4 = mkDesc(0x201),
+        .gemv_a8_cta_sk4_grouped_m4 = mkDesc(0x202),
         .has_m4_m8 = true,
     };
     try std.testing.expectEqual(@as(u64, 0x201), ck.selectGroupedKernel(true, false, 4).symbol_ptr);
