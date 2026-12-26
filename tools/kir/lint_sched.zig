@@ -1237,7 +1237,9 @@ test "lint-sched wires live source-ceiling and occupancy-log ratchets" {
         \\{"kernel":"hix2_dense_gemv_f16","mcpu":"gfx1011","vgpr":48,"kd_vgpr":48,"sgpr":32,"lds_bytes":0,"scratch_bytes":0,"vgpr_spill":0,"sgpr_spill":0,"vgpr_waves_per_simd":20,"lds_waves_per_simd":null,"effective_waves_per_simd":20}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "check_isa.log", .data = log_text });
-    const log_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/check_isa.log", .{tmp.sub_path});
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &path_buf);
+    const log_path = try std.fmt.allocPrint(allocator, "{s}/check_isa.log", .{path_buf[0..tmp_len]});
     defer allocator.free(log_path);
 
     var occ_lint = LintReport{};

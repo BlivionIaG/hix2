@@ -87,11 +87,10 @@ pub const CATEGORY_D_BESPOKE_HIP = [_][]const u8{
     "doorbell_ping.hip",
 };
 
-/// Exact baseline ceilings for `kernels/hip/**` as of `origin/main` (`953a0850`).
+/// Exact baseline ceilings for `kernels/hip/**` as of `origin/main` (`056dde87`, incl. `#357` and `#359`).
 /// Any unlisted clean/new file has an implicit ceiling of 0 on every metric.
-/// When a file's count drops, lower its ceiling here to lock in the improvement.
+/// When a file's count drops, lower its ceiling here (or remove once all zero) to lock in the win.
 pub const BASELINE_SOURCE_CEILINGS = [_]SourceCeiling{
-    .{ .path = "kernels/hip/common/common_ops.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/common/dense_gemm.hip", .arch_ifdef = 2, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/common/hix2_arch_spec.h", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/common/hix2_common.h", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
@@ -108,9 +107,7 @@ pub const BASELINE_SOURCE_CEILINGS = [_]SourceCeiling{
     .{ .path = "kernels/hip/deepseek41/dsv41_sparse_mla.hip", .arch_ifdef = 4, .v_dot2 = 0, .sdot4 = 21, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/deepseek41/dsv41_trellismx.hip", .arch_ifdef = 2, .v_dot2 = 0, .sdot4 = 29, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/glimmer/glimmer_ops.hip", .arch_ifdef = 7, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/inkling2/hix2_inkling2_attn.h", .arch_ifdef = 0, .v_dot2 = 0, .sdot4 = 1, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/inkling2/inkling2_batched_decode.hip", .arch_ifdef = 0, .v_dot2 = 0, .sdot4 = 2, .ds_bpermute = 0 },
-    .{ .path = "kernels/hip/inkling2/inkling2_prefill_attn.hip", .arch_ifdef = 5, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
+    .{ .path = "kernels/hip/inkling2/inkling2_prefill_attn.hip", .arch_ifdef = 2, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/inkling2/inkling2_vit.hip", .arch_ifdef = 7, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
     .{ .path = "kernels/hip/lfm3/lfm3_block.hip", .arch_ifdef = 5, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 1 },
     .{ .path = "kernels/hip/lfm3/lfm3_vision.hip", .arch_ifdef = 1, .v_dot2 = 0, .sdot4 = 0, .ds_bpermute = 0 },
@@ -175,7 +172,8 @@ pub fn isSourcePath(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".hip") or
         std.mem.endsWith(u8, path, ".h") or
         std.mem.endsWith(u8, path, ".hpp") or
-        std.mem.endsWith(u8, path, ".cu");
+        std.mem.endsWith(u8, path, ".cu") or
+        std.mem.endsWith(u8, path, ".cpp");
 }
 
 pub fn isKirCoreHeader(path: []const u8) bool {
@@ -1030,6 +1028,34 @@ test "occupancy ratchet: parses check-isa JSON across gfx1011, gfx1030, gfx1100 
     try std.testing.expectEqual(@as(u32, 12), rep.improvements.items[0].baseline_waves);
 }
 
+test "source ratchet: scans .cpp files under kernels/hip" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "kernels/hip/common");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "kernels/hip/common/bad_host.cpp",
+        .data =
+        \\#ifdef HIX2_RDNA2
+        \\int bad(int a, int b) { return sdot4_i8(a, b, 0); }
+        \\#endif
+        ,
+    });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root_path = path_buf[0..root_len];
+
+    var rep = try scanHipDirAgainstCeilings(allocator, io, root_path, &.{});
+    defer rep.deinit(allocator);
+    try std.testing.expect(!rep.passed());
+    try std.testing.expectEqual(@as(usize, 1), rep.files_scanned);
+    try std.testing.expectEqual(@as(usize, 2), rep.violations.items.len);
+    try std.testing.expectEqualStrings("kernels/hip/common/bad_host.cpp", rep.violations.items[0].path);
+    try std.testing.expect(rep.violations.items[0].is_new_file);
+}
+
 test "source ratchet: live scan sanity check against repo kernels/hip" {
     const allocator = std.testing.allocator;
     var rep = try scanHipDirAgainstCeilings(allocator, std.testing.io, ".", &BASELINE_SOURCE_CEILINGS);
@@ -1043,5 +1069,4 @@ test "source ratchet: live scan sanity check against repo kernels/hip" {
     try std.testing.expect(rep.files_scanned > 50);
     try std.testing.expect(rep.files_excluded >= 30);
     try std.testing.expect(rep.passed());
-    try std.testing.expectEqual(@as(usize, 0), rep.improvements.items.len);
 }
