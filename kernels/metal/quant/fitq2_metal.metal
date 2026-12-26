@@ -1600,17 +1600,21 @@ static inline void fitq2_gemv_a8_grouped_impl(
 
     device const Hix2MoeUniqueGroup* grp = reinterpret_cast<device const Hix2MoeUniqueGroup*>(args.groups_va) + g_idx;
     const uint32_t eid = grp->eid;
+    const uint32_t m_cnt_raw = grp->count;
+    const uint32_t m_cnt = (m_cnt_raw < 8u) ? m_cnt_raw : 8u;
+    if (int32_t(eid) < 0 || m_cnt == 0u) return;
     device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.desc_va) + eid;
     const uint32_t code = desc->code;
     if (!fitq2_matches_code<CodeId>(code)) return;
     if (rt >= ((desc->r_total + 63u) >> 6)) return;
     const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
 
-    const uint32_t m_cnt = (grp->count < MMax) ? grp->count : MMax;
-    const uint32_t op_lo = reinterpret_cast<device const uint32_t*>(grp->out_pid)[0];
-    const uint32_t op_hi = reinterpret_cast<device const uint32_t*>(grp->out_pid)[1];
-    const uint32_t xr_lo = (args.x_is_pid != 0u) ? op_lo : reinterpret_cast<device const uint32_t*>(grp->xrow)[0];
-    const uint32_t xr_hi = (args.x_is_pid != 0u) ? op_hi : reinterpret_cast<device const uint32_t*>(grp->xrow)[1];
+    constexpr uint32_t MChunk = MMax;
+    constexpr uint32_t kSecondShift = (MChunk == 4u) ? 0u : 16u;
+    const uint32_t op_w0 = reinterpret_cast<device const uint32_t*>(grp->out_pid)[0];
+    const uint32_t op_w1 = reinterpret_cast<device const uint32_t*>(grp->out_pid)[1];
+    const uint32_t xr_w0 = (args.x_is_pid != 0u) ? op_w0 : reinterpret_cast<device const uint32_t*>(grp->xrow)[0];
+    const uint32_t xr_w1 = (args.x_is_pid != 0u) ? op_w1 : reinterpret_cast<device const uint32_t*>(grp->xrow)[1];
 
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1635,78 +1639,91 @@ static inline void fitq2_gemv_a8_grouped_impl(
     const Fitq2LanePlan plan = fitq2_is_v4_template<CodeId>()
         ? fitq2_make_lane_plan_v4(r, half_base, dyn)
         : fitq2_make_lane_plan<CodeId>(r, half_base);
-    float acc_f32[MMax];
-    #pragma unroll
-    for (uint32_t m = 0u; m < MMax; ++m) acc_f32[m] = 0.0f;
-
-    if (tile_valid) {
-        for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
-            const uint32_t kt_begin = kb * 8u;
-            const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
-            int32_t blk_dot[MMax];
-            #pragma unroll
-            for (uint32_t m = 0u; m < MMax; ++m) blk_dot[m] = 0;
-            for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
-                uint32_t q[4];
-                if constexpr (fitq2_is_v4_template<CodeId>()) {
-                    fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
-                } else {
-                    fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
-                }
-                #pragma unroll
-                for (uint32_t m = 0u; m < MMax; ++m) {
-                    if (m < m_cnt) {
-                        const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                        blk_dot[m] += fitq2_dot16_u4(q, xi_base[uint64_t(xr) * k_tiles + kt]);
-                    }
-                }
-            }
-            #pragma unroll
-            for (uint32_t m = 0u; m < MMax; ++m) {
-                if (m < m_cnt) {
-                    const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                    const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
-                    acc_f32[m] += fitq2_blk_contrib<CodeId>(blk_dot[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
-                }
-            }
-        }
-    }
-
     const float s_row = (tile_valid && col < args.out_stride)
         ? reinterpret_cast<device const float*>(desc->eff_scale_va)[col]
         : 0.0f;
 
-    if constexpr (CtaSk > 1u) {
-        if (sk_part > 0u) {
-            #pragma unroll
-            for (uint32_t m = 0u; m < MMax; ++m) {
-                if (m < m_cnt) tg_red[((m * (CtaSk - 1u) + (sk_part - 1u)) * 2u + whalf) * 32u + lane] = acc_f32[m];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sk_part == 0u && tile_valid && col < args.out_stride) {
-            #pragma unroll
-            for (uint32_t m = 0u; m < MMax; ++m) {
-                if (m < m_cnt) {
-                    const uint32_t op = (((m < 4u) ? op_lo : op_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                    float tot = acc_f32[m];
-                    #pragma unroll
-                    for (uint32_t s = 0u; s < CtaSk - 1u; ++s) {
-                        tot += tg_red[((m * (CtaSk - 1u) + s) * 2u + whalf) * 32u + lane];
+    uint32_t m_off = 0u;
+    do {
+        const uint32_t rem = m_cnt - m_off;
+        const uint32_t c_cnt = (rem < MChunk) ? rem : MChunk;
+        const uint32_t xr_lo = (m_off == 0u) ? xr_w0 : (xr_w1 >> kSecondShift);
+        const uint32_t xr_hi = (MChunk > 4u && m_off == 0u) ? xr_w1 : 0u;
+        const uint32_t op_lo = (m_off == 0u) ? op_w0 : (op_w1 >> kSecondShift);
+        const uint32_t op_hi = (MChunk > 4u && m_off == 0u) ? op_w1 : 0u;
+
+        float acc_f32[MChunk];
+        #pragma unroll
+        for (uint32_t m = 0u; m < MChunk; ++m) acc_f32[m] = 0.0f;
+
+        if (tile_valid) {
+            for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+                const uint32_t kt_begin = kb * 8u;
+                const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
+                int32_t blk_dot[MChunk];
+                #pragma unroll
+                for (uint32_t m = 0u; m < MChunk; ++m) blk_dot[m] = 0;
+                for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                    uint32_t q[4];
+                    if constexpr (fitq2_is_v4_template<CodeId>()) {
+                        fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                    } else {
+                        fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
                     }
-                    fitq2_store_elem(args.out_va, uint64_t(op) * args.out_stride + col, args.out_f32, tot * s_row);
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < MChunk; ++m) {
+                        if (m < c_cnt) {
+                            const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                            blk_dot[m] += fitq2_dot16_u4(q, xi_base[uint64_t(xr) * k_tiles + kt]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint32_t m = 0u; m < MChunk; ++m) {
+                    if (m < c_cnt) {
+                        const uint32_t xr = (((m < 4u) ? xr_lo : xr_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                        const uint64_t blk_off = uint64_t(xr) * k_blk + kb;
+                        acc_f32[m] += fitq2_blk_contrib<CodeId>(blk_dot[m], unit, xsc_base[blk_off], xsum_base[blk_off], dyn.kShiftC);
+                    }
                 }
             }
         }
-    } else if (tile_valid && col < args.out_stride) {
-        #pragma unroll
-        for (uint32_t m = 0u; m < MMax; ++m) {
-            if (m < m_cnt) {
-                const uint32_t op = (((m < 4u) ? op_lo : op_hi) >> ((m & 3u) * 8u)) & 0xFFu;
-                fitq2_store_elem(args.out_va, uint64_t(op) * args.out_stride + col, args.out_f32, acc_f32[m] * s_row);
+
+        if constexpr (CtaSk > 1u) {
+            if (sk_part > 0u) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < MChunk; ++m) {
+                    if (m < c_cnt) tg_red[((m * (CtaSk - 1u) + (sk_part - 1u)) * 2u + whalf) * 32u + lane] = acc_f32[m];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sk_part == 0u && tile_valid && col < args.out_stride) {
+                #pragma unroll
+                for (uint32_t m = 0u; m < MChunk; ++m) {
+                    if (m < c_cnt) {
+                        const uint32_t op = (((m < 4u) ? op_lo : op_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                        float tot = acc_f32[m];
+                        #pragma unroll
+                        for (uint32_t s = 0u; s < CtaSk - 1u; ++s) {
+                            tot += tg_red[((m * (CtaSk - 1u) + s) * 2u + whalf) * 32u + lane];
+                        }
+                        fitq2_store_elem(args.out_va, uint64_t(op) * args.out_stride + col, args.out_f32, tot * s_row);
+                    }
+                }
+            }
+            if (m_off + MChunk < m_cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else if (tile_valid && col < args.out_stride) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < MChunk; ++m) {
+                if (m < c_cnt) {
+                    const uint32_t op = (((m < 4u) ? op_lo : op_hi) >> ((m & 3u) * 8u)) & 0xFFu;
+                    fitq2_store_elem(args.out_va, uint64_t(op) * args.out_stride + col, args.out_f32, acc_f32[m] * s_row);
+                }
             }
         }
-    }
+
+        m_off += MChunk;
+    } while (m_off < m_cnt);
 }
 
 template <uint32_t CodeId, bool SplitK, uint32_t BM>
