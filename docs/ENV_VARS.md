@@ -155,9 +155,9 @@ All entries below are registered in `HIX2_ENV_DOCS` and enabled by default (or v
 |---|---|---|---|---|
 | `HF_TOKEN` | `<token>` | `null` | `--hf-token` | Hugging Face Hub auth token (takes precedence over `HUGGING_FACE_HUB_TOKEN` and token files) |
 | `HUGGING_FACE_HUB_TOKEN` | `<token>` | `null` | `--hf-token` | Secondary Hugging Face Hub auth token fallback |
-| `HF_HOME` | `<dir>` | `~/.cache/huggingface` | `--cache-dir` | HF snapshot/token root (falls back cleanly if `/cache/huggingface` is unwritable) |
+| `HF_HOME` | `<dir>` | `/cache/huggingface` → `/cache` → `$HOME/.cache/huggingface` → `/tmp/hix2-cache` | `--cache-dir` | Explicit HF snapshot/token root (used directly, except unwritable `/cache/huggingface` falls through); when unset, `resolveCacheDir` probes writable `/cache/huggingface`, then `/cache`, then `$HOME/.cache/huggingface`, then `/tmp/hix2-cache` (`hf_hub.zig:185`) |
 | `HF_HUB_OFFLINE` | `1\|true` | `false` | `--offline` | Resolve cached snapshots only without network access |
 | `HF_ENDPOINT` | `<url>` | `https://huggingface.co` | — | Custom Hugging Face Hub base URL (trailing `/` trimmed) |
-| `HOME` | `<dir>` | unset | — | Fallback root for `~/.cache/huggingface`, `~/.cache/hix2`, and `init-config --write` |
+| `HOME` | `<dir>` | unset | — | Fallback root for `$HOME/.cache/huggingface` (after writable `/cache/huggingface` and `/cache`), `~/.cache/hix2`, and `init-config --write` |
 
 > *Note:* The embedded quantizer port (`src/quantizer/port/pipeline.zig`) additionally reads `HI2_LAZY_HF_REPO`, `HI2_LAZY_HF_REV`, and `HI2_NGRAM_MMAP` and records `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES` into job visibility metadata.
