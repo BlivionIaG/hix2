@@ -3126,7 +3126,23 @@ test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm,
         .ctx = @ptrCast(&fake),
         .vtable = &vt,
     };
-    const k = try loadQwen4KernelsForDev(std.testing.allocator, std.testing.io, dev, "zig-out/metallib", 0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const stubs = [_][]const u8{
+        "qwen4_ops.metallib",
+        "common_ops.metallib",
+        "dense_gemm.metallib",
+        "hi2_v6.metallib",
+        "hi2_v7.metallib",
+        "fitq2_metal.metallib",
+    };
+    for (stubs) |fname| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = fname, .data = "MTLB" });
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const k = try loadQwen4KernelsForDev(std.testing.allocator, std.testing.io, dev, dir_path, 0);
     try std.testing.expect(k.hi2_v7 != null);
     try std.testing.expect(k.hi2_v7.?.is_metal);
     try std.testing.expect(k.hi2_v7.?.unrot_out_128 != null);
