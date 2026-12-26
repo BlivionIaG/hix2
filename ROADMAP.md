@@ -24,12 +24,40 @@ Hardware scope: **RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1100`
 - **Write-once RDNA1/2/3 portability layer (`hix2#344`, `e0c2a2ed`):** Unified RDNA1/2/3 portability helpers in `hix2-kir` and fixed `gfx1102`/`gfx1103` target specs.
 - **Unified GLP v1–v5 & native Activation-Space Programming (`hix2#343`, `8c4e165d`):** Unified GLP v1–v5 and added native ASP kernels on HIP + Metal.
 - **`FITQ 2.0` inference parity with `HI2 v6` (`hix2#336`, `e0110577`):** Tight arena sizing, resident `w2.out_signs`, exact `slab_bytes` H2D + outlier pinning, `cta_sk4`, `grouped_m4`, `splitk_reduce_unrot`, `swiglu_quant_a8_blk128_dual`, static 4 KiB cross-wave FWHT (`rot_in >= 256`), `bm64_bn128`, `moe_unrot_reduce`, and dual-stage `expert_pager` trim — **3-rig Stage B `262K` PASS**.
+- **Wave F — `KirKvO1` Phase 2 live runtime (`hix2#345`, `44736fe7`):** Default-off `EngineConfig.kv_o1` live engine integration on `Muse-Glimmer-1.5` (`src/mem/kv_o1.zig`), disjoint telemetry, causal multi-row `submitFusedDeltaRows`, hybrid snapshots, graph-replay parity, and SoloSpec/DFlash-2 gating.
+- **Environment variable reference (`hix2#346`, `e04bcd52`):** Added `docs/ENV_VARS.md` covering all 97 verified env vars (`src/util/env.zig`, unregistered `src/` sites, HF/POSIX vars, and exact `resolveCacheDir` fallback order).
+- **Wave E — Shared FITQ loader & Mistral-5 `FITQ 2.0` (`hix2#347`, `32d4a2b4`):** Shared `src/loader/fitq_loader_common.zig`, native `Mistral-5` `FITQ 2.0` loading/dispatch/resident rotation check (`SharedExpertSignIn`), `Glimmer` `#336` win propagation, and `fitq_loader.zig:973` ASLR fix.
+- **Cross-model JSON tool-call recovery (`hix2#348`, `1a54aef4` / `29893f8d`):** Rebase-merged `@asrrin29`'s `#263` fix with preserved commit authorship and extracted shared engine-wide recovery across all 6 chat families.
 
 ## Active Draft PRs & Feature Branches
 
 - **`#324` (`pr/ds41-tp4-offload-20261225`, Draft):** DeepSeek-V4.1 `TP=4` host-RAM expert offload for `4× V620`.
-- **`#338` (Draft):** Trained Qwen4 Spotlight sidecar head serving integration.
-- **Wave E (`feat/fitq2-mistral5-loader-dedup`, Draft):** Shared `src/loader/fitq_loader_common.zig` across `qwen4`/`glimmer`/`mistral5`, native `Mistral-5` FITQ 2.0 loading & dispatch (`NemoChonk-Flash-422B-FITQ2`), and cross-model `#336` win propagation to `Muse-Glimmer-1.5` & `Mistral-5`.
+- **`#338` (`feat/qwen4-spotlight-head`, Draft):** All-in-One `Qwen4-35B-A3B` Vision + calibrated `SpotlightHead` + `qsa_kvstream` + continuous batching (`par1-cs25` `1× V620` + `rdna1` `TP=2` PASS, `234K` Spotlight NIAH + `253K` Chat NIAH + `6/6` burst).
+- **`#349` (`perf/fitq2-bm64-vgpr-wave2`, Draft):** `FITQ 2.0` Wave 2 (`bm64_bn128` VGPR redesign + decode/verify micro-wins across RDNA1/2/3).
+- **Endgoal RDNA + Metal tracks (in progress):**
+  - `Muse-Glimmer-1.5` Metal 4 backend (`feat/glimmer-metal-hi2v7-fitq2`, `HI2 v7` + `FITQ 2.0` on Metal).
+  - `BlivionIaG/hi2#167` (Draft): unified `HI2 v7` Full KFC + non-synthetic `Qwen4-35B-A3B` QAD (`3.9` / `3.5 bpw`) on M5U.
+  - Native `BlivionIaG/hi2` `FITQ 2.0` `convert` + `--heal` port (`feat/fitq2-metal-kir-quantizer`): Zig + Metal 4 (`hix2-kir-metal`) + Accelerate IEEE FP64 (zero ROCm/Python dependency).
+
+## Cross-Model Spotlight Support & Industrialized HuggingFace Adapter Heads
+
+- **GQA models (`Muse-Glimmer-1.5`, `Mistral-5`, `Inkling-2`):** ~200 LoC in `engine.zig`/`runner.zig` + 2 small `lse`/`accum` kernels shared via `hix2-kir` across all GQA models (~half a day per model).
+- **MLA models (`DeepSeek-V4.1`):** ~1 day — MLA `q_nope·c_kv + q_pe·k_pe` scoring kernel instead of plain `Q·K`, using DSA sparse selection (`O(q_m * n_sel)` like Qwen4).
+- **Runtime overhead target:** ~`0 MiB` extra VRAM during chat (adapter is ~80 KB; scoring runs 1 prefill pass + ~30–50 ms sparse accumulation, zero decode tokens).
+- **Calibrated per-base-model heads (quant-agnostic):** 1 tiny (~80 KB) calibrated head per base model family (not per quant: one head trained on `Qwen4-35B-A3B` works across `HI2 v6`, `HI2 v7`, `FITQ 2.0`, and `TP=1/2/4`, since retrieval-head specialization comes from the base weights).
+- **Industrialization & HuggingFace publishing:** Standardize calibration via `hi2/tools/spotlight/` on real multi-domain diff/code/prose datasets, tighten calibration & quality gates (`ECE`, `Hit@1`, `nDCG@10`, `tokens_saved@95%/99%`, full-context NIAH), and ship validated HF-ready bundles (`adapters/<model-slug>-spotlight-v1/`: `spotlight_head.safetensors`, `adapter_config.json`, `eval_report.json`, `README.md`).
+
+## `HI2 v7` + `FITQ 2.0` Across RDNA (1/2/3) & Metal (Endgoal Matrix)
+
+| Model | `HI2 v7` RDNA | `HI2 v7` Metal | `FITQ 2.0` RDNA | `FITQ 2.0` Metal |
+|---|---|---|---|---|
+| **Glimmer-1.5** | Done (`#342`) | In progress (`feat/glimmer-metal-hi2v7-fitq2`) | Done (`#342`) | In progress (`feat/glimmer-metal-hi2v7-fitq2`) |
+| **LFM3** | Done (`#330`) | Done (`#330`) | Planned (post-`#338`) | Planned (post-`#338`) |
+| **Qwen4-35B-A3B** | Planned (post-`#338`) | Planned (post-`#338`) | Done (`#331`/`#336`; `#349` Wave 2) | Planned (post-`#338`) |
+| **Mistral-5** | — | — | Partial (`#347` loader/dispatch; serve gate pending) | Follow-up |
+| **DeepSeek-V4.1** | — | — | Follow-up (post-`#324`) | Follow-up (post-`#324`) |
+
+Both quantizers (`HI2 v7` and `FITQ 2.0` `convert` + `--heal`) target native Apple Silicon execution in `BlivionIaG/hi2` (Metal 4 `hix2-kir-metal` + Accelerate IEEE FP64).
 
 ## Remaining Performance & Parity Targets
 
@@ -40,7 +68,8 @@ Hardware scope: **RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1100`
   - Add fused `clamped_relu2_fitq2_quant_a8_blk128` (Mistral-5 uses `clamped_relu2`, not SwiGLU).
   - Wire `split_k` + `splitk_reduce_unrot` on Mistral-5 & Muse-Glimmer-1.5 FITQ 2.0 dense projections.
   - Optional FITQ 2.0 MTP/vision loading for Mistral-5 and Stage A/B GPU validation on `NemoChonk-Flash-422B-FITQ2` & `Muse-Glimmer-1.5-30B-FITQ2-K6`.
-  - Fix pre-existing macOS ASLR address-order assertion flake in `src/model/qwen4/fitq_loader.zig:973` (`d2_tbl[eid].out_signs_va > d2_tbl[eid].sign_in_va`).
+- **Env-var pruning (queued behind `#324`):** Retire settled default-ON A/B toggles, collapse profiler flags into unified `HIX2_PROF`, replace chunk env vars with `--prefill-chunk`, and add a drift test syncing `HIX2_ENV_DOCS` with `docs/ENV_VARS.md`.
+- **Deferred / skipped:** `hix2#303` (sub-8-bit rotated 4/6-bit KV cache) is intentionally skipped.
 - **`dsv41_megakernel` beat-AQL & default-ON:** Close remaining `m=1` P2P and `m=6` `moe_w13+w2` gaps past `#328`, then flip default ON with `262K` receipts.
 - **HI2 v7 (Full KFC default, `BlivionIaG/hi2#167`):** Beat rate-matched `v6.2` at every bpw tier across `LFM3-1.7B`, `Qwen3.5-9B`, and `Muse-Glimmer-1.5-30B`.
 - **TrellisMX R5 (`1,187 → 1,800+ tok/s` prefill, `55 → 75+ tok/s` decode):** Remove remaining EP skew & `qkv+ffn_sh` floor, cut `m=5` DSpark verify ALU cost.
