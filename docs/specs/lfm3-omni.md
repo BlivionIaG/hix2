@@ -1,8 +1,8 @@
 # LFM3-Omni-2B Support & Design Spec
 
 - **Source checkpoint:** Stock `LiquidAI/LFM3-Omni-2B` BF16 safetensors (`665` tensors in `model.safetensors`, `203` in `audio_tokenizer/model.safetensors`; all BF16 except `decoder.istft.window` F32).
-- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized. HI4 v0 checkpoints are packed natively and dispatched to the `v_dot8_i32_i4` W4A4 kernels (see below).
-- **Companion specs:** [Audio Input Spec](lfm3/AUDIO_IN_SPEC.md) · [Speech Output Spec](lfm3/SPEECH_OUT_SPEC.md) · [Operator Manual](MANUAL.md)
+- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized. **HI4 v0** checkpoints dispatch to native `v_dot8_i32_i4` W4A4 kernels (see below), and **HI2 v7.0 (`HI2BLOB7`)** checkpoints are supported via `src/quant/hi2_v7_loader.zig` (`#330`), alongside the `SoloSpec` `conv_all` hook (`#342`).
+- **Companion specs:** [Audio Input Spec](lfm3-audio-in.md) · [Speech Output Spec](lfm3-speech-out.md) · [Operator Manual](../MANUAL.md)
 
 ## HI4 v0 Checkpoints (native W4A4)
 
@@ -135,9 +135,9 @@ out = embedding_norm(x) -> lm_head (tied to embed_tokens)
 
 ## Modalities Overview
 
-- **Audio input:** 16 kHz mono; `n_fft=400` (periodic Hann, `win=400`), `hop=160`, `center=False`, power spectrum, 128 Slaney mel (`0..8000 Hz`, Slaney norm), `log10` clamped at `-12.0`, then `(x + 4) / 4`. Frames `F = 1 + (pad_len - 400) / 160` with `pad_len = n + ((-(n - 400)) mod 160)`. LLM tokens per clip = `ceil(F / 8)` (`12.5/s`), wrapped as `<|vision_start|><|audio|>*N<|vision_end|>`. Downsampler uses `Conv2d(1->C,k3,s2,p1)+SiLU`, two `(depthwise k3 s2 p1 + pointwise 1x1)+SiLU` stages, channel-major flatten (`c*16+m`), and `Conv1d(16C->768, k1, bias)` with padded frames zeroed before each conv. See [AUDIO_IN_SPEC.md](lfm3/AUDIO_IN_SPEC.md).
+- **Audio input:** 16 kHz mono; `n_fft=400` (periodic Hann, `win=400`), `hop=160`, `center=False`, power spectrum, 128 Slaney mel (`0..8000 Hz`, Slaney norm), `log10` clamped at `-12.0`, then `(x + 4) / 4`. Frames `F = 1 + (pad_len - 400) / 160` with `pad_len = n + ((-(n - 400)) mod 160)`. LLM tokens per clip = `ceil(F / 8)` (`12.5/s`), wrapped as `<|vision_start|><|audio|>*N<|vision_end|>`. Downsampler uses `Conv2d(1->C,k3,s2,p1)+SiLU`, two `(depthwise k3 s2 p1 + pointwise 1x1)+SiLU` stages, channel-major flatten (`c*16+m`), and `Conv1d(16C->768, k1, bias)` with padded frames zeroed before each conv. See [lfm3-audio-in.md](lfm3-audio-in.md).
 - **Vision input:** Patch `16`, temporal patch `2`, `2x2` merge (`1` token per `32x32` px; `t*h*w/4` tokens). Video uses `2 fps`, `4..384` frames, max `768` video tokens, formatted per frame-pair group as `"<{t:.1f} seconds>" <|vision_start|> <|video|>*(h*w/4) <|vision_end|>`. Axial 2D RoPE uses `S = hd/2`, `inv_freq_j = theta^(-2j/S)`, `j < S/2` (height and width freqs concatenated and duplicated to `head_dim`). Conv layer applies `out_proj(C * dwconv3x3(B*V))` on each frame's `HxW` grid (un-merging `2x2` block order to raster and back). `UNVERIFIED:` pixel flatten order inside a merge block and resize rules (`shortest_edge 65536 / longest_edge 2097152`).
-- **Audio output:** Per frame, `h` is the post-`embedding_norm` backbone hidden state before the frame: `s = depth_linear(h).reshape(12, 1024)` and `z_k = s_k + (mask_emb if masked else Emb_k[c_k])` run through the 3-layer bidirectional trunk to produce `logits_k = RMSNorm_k(u_k) @ Emb_k^T` (tied). MaskGIT splits a random permutation of 12 codebooks as `[4, 4, 4]` (one depth forward per pass). Recommended sampling: audio temperature `0.4`, repetition penalty `1.2` over a 64-frame window; EOS frame = all codes `2016`; feedback `x = sum_k codebook_embedding[c_k + k*2017]`. Interleaved mode (`interleaved_n_text=6`, `interleaved_n_audio=12`) toggles text/audio by slot countdown until `<|text_end|>` / EOS. See [SPEECH_OUT_SPEC.md](lfm3/SPEECH_OUT_SPEC.md).
+- **Audio output:** Per frame, `h` is the post-`embedding_norm` backbone hidden state before the frame: `s = depth_linear(h).reshape(12, 1024)` and `z_k = s_k + (mask_emb if masked else Emb_k[c_k])` run through the 3-layer bidirectional trunk to produce `logits_k = RMSNorm_k(u_k) @ Emb_k^T` (tied). MaskGIT splits a random permutation of 12 codebooks as `[4, 4, 4]` (one depth forward per pass). Recommended sampling: audio temperature `0.4`, repetition penalty `1.2` over a 64-frame window; EOS frame = all codes `2016`; feedback `x = sum_k codebook_embedding[c_k + k*2017]`. Interleaved mode (`interleaved_n_text=6`, `interleaved_n_audio=12`) toggles text/audio by slot countdown until `<|text_end|>` / EOS. See [lfm3-speech-out.md](lfm3-speech-out.md).
 - **LiquidCodec decode:** Codes `(12, N)` -> FSQ digit `(idx // basis_d) % L_d`, `v = (digit - L//2) / (L//2)` -> `Linear 48->256` -> `Linear 256->512` -> nearest `x6` upsample -> 8L decoder LFM (`window=30`) -> `Linear 512->1282` (`641` log-mag + `641` angle) -> `irfft 1280 * Hann`, overlap-add `hop=320`, divide by sum of `Hann^2`, trim `480`/side (`1920` samples per frame). Codec encoder side is out of scope (voice-conditioning only).
 
 ---
@@ -168,9 +168,9 @@ Shared kernels include gated short-conv (causal depthwise prefill, ring-state de
 | Infinity Cache (`128 MiB`) | Backbone weights (`~1.7 GB` FP16) exceed cache; pin `~12 MB` hot conv/state and `~90 MB` depthformer weights (`slc=0`) across 3 MaskGIT passes/frame | Measurable target |
 | MEC queues | Q0 backbone, Q1 vision/audio encoders + codec decode, Q2 depthformer | Reuses existing queue split |
 | VCN 3.0 JPEG | Hardware JPEG/MJPEG image decode (`hal/vcn.zig`) | Reused |
-| Video containers | `hix2` supports MJPEG data URIs, `frames` arrays, and non-fragmented MP4/MOV (`MJPEG` or progressive `H.264` + `AAC-LC`); hardware H.264/HEVC VCN decode remains a separate HAL step | See [MANUAL.md](MANUAL.md) |
-| Ray accelerators | Not used (no BVH/ray-box workload; unusable for FP16/int dot products per [ARCHITECTURE.md](ARCHITECTURE.md)) | Not used |
-| SDMA | Banned on `par1-cs25` due to hangs | Not used |
+| Video containers | `hix2` supports MJPEG data URIs, `frames` arrays, and non-fragmented MP4/MOV (`MJPEG` or progressive `H.264` + `AAC-LC`); hardware H.264/HEVC VCN decode remains a separate HAL step | See [MANUAL.md](../MANUAL.md) |
+| Ray accelerators | Not used (no BVH/ray-box workload; unusable for FP16/int dot products per [ARCHITECTURE.md](../ARCHITECTURE.md)) | Not used |
+| SDMA | Opt-in only (`--sdma` / `HIX2_SDMA=1`, `off` by default; RDNA1 routes `<4 MiB` copies to compute blit) | Opt-in (`off` by default) |
 
 ### Stacked Implementation & Verification CLI
 
@@ -178,9 +178,9 @@ Shared kernels include gated short-conv (causal depthwise prefill, ring-state de
 2. **Vision:** Tower on `lfm_block` (`2D` conv + axial RoPE), `2x2` merge projector, VCN JPEG / `nv12_to_cells`, and timestamped video frame groups.
 3. **Audio in:** Mel front-end kernel, downsampler, 17-layer streaming-capable encoder (`window=32`), and projector.
 4. **Speech out:** Depthformer + MaskGIT (3 passes), 12-codebook feedback embedding, interleave state machine, LiquidCodec decoder (`iSTFT`), and `WAV`/`pcm16` API responses.
-5. **CLI validation & profiling** (see [MANUAL.md](MANUAL.md)):
+5. **CLI validation & profiling** (see [MANUAL.md](../MANUAL.md)):
    - `hix2 test lfm3 --gpus <N> [--model <spec>] [--golden-dir <dir>] [--vision-golden-dir <dir>] [--video-golden-dir <dir>] [--audio-golden-dir <dir>] [--speech-golden-dir <dir>]`
    - `hix2 bench lfm3 --model <spec> --gpus <N> [--prefill-len <n>] [--iters <n>] [--profile]`
    - `hix2 serve <model> --gpus <N>`
 
-Validation follows the local-edit -> remote rsync -> `par1-cs25` build/test workflow in [AGENTS.md](../AGENTS.md) and [CONTRIBUTING.md](../CONTRIBUTING.md), with explicit V620 `--gpus` selection (never HIP 0 or HIP 5 on `par1-cs25`) and a Draft PR opened before GPU qualification begins.
+Validation follows the local-edit -> remote rsync -> `par1-cs25` build/test workflow in [AGENTS.md](../../AGENTS.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md), with explicit V620 `--gpus` selection (never HIP 0 or HIP 5 on `par1-cs25`) and a Draft PR opened before GPU qualification begins.

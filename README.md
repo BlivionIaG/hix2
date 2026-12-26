@@ -1,14 +1,15 @@
 # hix2
 
-Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2/3 GPUs and Apple Silicon (`hix2-kir-metal`), with no ROCm runtime required on Linux.
-Serves text, vision, video, audio, speech, context-pruning, and decision models over OpenAI, Anthropic, Spotlight (`/v1/spotlight`), and Decision (`/v1/decisions`) HTTP/SSE APIs.
+Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2/3 GPUs (`gfx1011`, `gfx1030`, `gfx1100`), Apple Silicon Metal 4 / NAX (`hix2-kir-metal`), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`), with no ROCm runtime required on Linux.
+Serves text, vision, video, audio, speech, context-pruning, and decision models over OpenAI, Anthropic, Spotlight (`/v1/spotlight`), and System One Decision (`/v1/decisions`, `/v1/systemone`, `/alpha/decisions`) HTTP/SSE APIs with OMP (`19.8.12`) and FreeHand compatibility.
 
 ## Highlights
 
 - **No ROCm runtime:** Talks directly to Linux `/dev/kfd` and ships as a `17 MB` static binary or `28.9 MB` distroless image.
-- **Fast native execution:** Ahead-of-time Wave32 `HIX2-KIR` kernels, decode megakernels, AQL graphs, P2P `TP=1, 2, 4, 8`, and Metal 4 / NAX.
-- **Caching & hardware media:** RadixTree prefix caching, NVMe/RAM MoE offload, AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
-- **CPU SIMD & observability:** Built-in `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), opt-in `/debug/profile`, and zero-overhead eBPF KFD watchdog.
+- **Fast native execution:** Ahead-of-time Wave32 `HIX2-KIR` kernels, persistent decode megakernels, zero-eager AQL graphs, P2P `TP=1, 2, 4, 8`, and Metal 4 / NAX (`M4 Pro`, `M5 Ultra`).
+- **Quantization & speculation:** `HI2 v4.1/v5/v6/v7` (`HI2BLOB7`), `FITQ` / `FITQ 2.0`, `TrellisMX`, `EXLR8 v5` (runtime kernels & overlay validator), `GGUF`, `HI4 v0`, plus `MTP`, `DFlash-2`, `DSpark`, and `SoloSpec` + `LiteTree`.
+- **Caching, steering & hardware media:** RadixTree prefix caching, clean-room `O(1)` `KirKvO1` KV-cache, NVMe/RAM MoE offload, unified `GLP v1–v5` + native Activation-Space Programming (ASP), AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
+- **CPU SIMD, tooling & observability:** Built-in `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), `hix2 init-config <omp|freehand>`, `hix2 quality`, opt-in `--profile` / `/debug/profile`, and zero-overhead eBPF KFD watchdog.
 
 ## Architecture
 
@@ -21,12 +22,12 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 
 | Model | Modalities | GPU Serve | CPU |
 |---|---|---|---|
-| **DeepSeek-V4.1** (`HI2 v6.x`, native `MXFP4`/`MXFP8`, NVMe Engrams, DSpark) | Text | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | `pack` / tests |
-| **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2`, `MXFP4`, MTP, Pixtral) | Text, Image | `TP=1, 2, 4` P2P | — |
-| **Muse-Glimmer-1.5** (`30B`, `FITQ`, `DFlash-2`) | Text | 1 GPU (`gfx1030`, `gfx1100`) | — |
-| **Qwen4** (`HI2 v5/v6`, `FITQ`, `GGUF IQ4`, MTP / DFlash2) | Text, Image, MJPEG (`HI2`); Text (`GGUF`) | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
+| **DeepSeek-V4.1** (`HI2 v6.x`, `TrellisMX`, native `MXFP4`/`MXFP8`, NVMe Engrams, DSpark) | Text | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | `pack` / tests |
+| **Mistral-5-Nano** (`95B-A7B`, `HI2 v6.2`, `FITQ 2.0`, `MXFP4`, MTP, Pixtral) | Text, Image | `TP=1, 2, 4` P2P | — |
+| **Muse-Glimmer-1.5** (`30B`, `HI2 v7.0`, `FITQ` / `FITQ 2.0`, `DFlash-2`, `SoloSpec`, `KirKvO1`) | Text | 1 GPU (`gfx1030`, `gfx1100`) | — |
+| **Qwen4** (`HI2 v5/v6`, `FITQ` / `FITQ 2.0`, `GGUF IQ4`, MTP / `DFlash-2` / `SoloSpec` + `LiteTree`) | Text, Image, MJPEG (`HI2`); Text (`GGUF`) | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
 | **Inkling-2-Mini** (`HI2 v4.1`, DSpark) | Text, Image, MJPEG | `TP=1, 2, 4` (`RDNA1/2/3`) | — |
-| **LFM3-Omni / LFM3-2B** (`256K` SWA, Spotlight) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA1/2/3`, Metal) | `serve` / `test` |
+| **LFM3-Omni / LFM3-2B** (`256K` SWA, `HI2 v7.0`, `HI4 v0`, `SoloSpec`, Spotlight) | Text, Image, Video, Audio, Speech | 1 GPU (`RDNA1/2/3`, Metal) | `serve` / `test` |
 | **LiquidAI `d1-Omni-2B` / `d1-2B`** (`/v1/decisions`) | Text, Image, Video, Audio (`d1-Omni-2B`) | 1 GPU (`RDNA1/2/3`, Metal) | `serve` / `test` |
 | **`ctxprune-small`** (ModernBERT, `/v1/spotlight`) | Text | — (auto CPU SIMD) | `serve` / `test` |
 
@@ -34,6 +35,7 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 - **RDNA3 (`gfx1100`–`gfx1103`, qualified):** RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
 - **RDNA1 (`gfx1011`, experimental):** `4×` / `2×` V520/BC-160 — `Qwen4` (`TP=4`/`TP=2` `262K`), `Inkling-2-Mini` (`TP=4`/`TP=2` `262K`), `LFM3`, `d1`, plus `GGUF`/`FITQ` MoE offload.
 - **Apple Silicon & CPU:** Metal 4 / NAX (`M4 Pro`, `M5 Ultra`) with `VideoToolbox` / `ImageIO` / `IOSurface` vision; `--backend cpu` SIMD (`AVX-512` / `AVX2` / `NEON`) on Linux and macOS.
+- **Formats & runtime modules:** `EXLR8 v5` ships runtime HIP/Metal kernels, `qheal` overlay validation, and CPU oracle tests (`src/loader/exlr8.zig`, `kernels/{hip,metal}/quant/exlr8_*`); all 6 chat families support native tool calling & reasoning round-trips with unified JSON tool-call recovery.
 
 ## Quick Start
 
@@ -85,7 +87,7 @@ curl -s http://localhost:8000/v1/chat/completions -H "Content-Type: application/
   -d '{"model":"Qwen4-35B-A3B-hi2-v6-4bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
-Subcommands: `serve`, `pack`, `test`, `bench`, `quality`. See [docs/MANUAL.md](docs/MANUAL.md) for all flags and endpoints.
+Subcommands: `serve`, `pack`, `test`, `bench`, `quality`, `init-config`. See [docs/MANUAL.md](docs/MANUAL.md) and [docs/OMP_AND_FREEHAND.md](docs/OMP_AND_FREEHAND.md) for all flags, client setup, and endpoints.
 
 ## Headline Performance
 
@@ -111,14 +113,17 @@ Decode pairs report `c=1` `math512 / code512` where measured (`#315`/`#316`/`#30
 
 ## Docs
 
-- [MANUAL.md](docs/MANUAL.md) — CLI flags, env vars, API endpoints, and troubleshooting
-- [ROADMAP.md](ROADMAP.md) — Post-`v0.6.0` roadmap (RDNA1/2/3, Metal/NAX, CPU SIMD)
-- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — `/dev/kfd` AQL HAL, HI2 layout, megakernel, and P2P TP
-- [SPOTLIGHT_AND_DECISIONS.md](docs/SPOTLIGHT_AND_DECISIONS.md) · [spotlight_architecture.md](docs/spotlight_architecture.md) — `/v1/spotlight` and `/v1/decisions`
-- [KIR_SPEC.md](docs/KIR_SPEC.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR and GLP v1–v4 steering
-- [BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md) — Full receipts and benchmark standard
-- [DFLASH2_FEASIBILITY.md](docs/DFLASH2_FEASIBILITY.md) · [LFM3_OMNI.md](docs/LFM3_OMNI.md) — Speculative decoding and multimodal pipeline
-- ISA Quick Refs: [RDNA1](docs/RDNA1_ISA_QUICKREF.md) · [RDNA2](docs/RDNA2_ISA_QUICKREF.md) · [RDNA3](docs/RDNA3_ISA_QUICKREF.md) · [RDNA3.5](docs/RDNA35_ISA_QUICKREF.md)
+Full directory map: [docs/README.md](docs/README.md)
+
+- [MANUAL.md](docs/MANUAL.md) · [ENV_VARS.md](docs/ENV_VARS.md) — CLI flags, `HIX2_*` env vars, API endpoints, and troubleshooting
+- [OMP_AND_FREEHAND.md](docs/OMP_AND_FREEHAND.md) — OMP (`19.8.12`), FreeHand (`freehand-ai`), and 6-family tool/reasoning setup
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — `DeviceHAL` (`/dev/kfd` AQL, Metal 4/NAX, CPU SIMD), `hix2-kir`, `KirKvO1`, caches, and media
+- [ROADMAP.md](ROADMAP.md) — Post-`v0.6.0` roadmap (RDNA1/2/3, Metal 4/NAX, CPU SIMD)
+- [BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md) — Full receipts, post-`v0.6.0` milestones, and benchmark standard
+- [guides/spotlight-and-decisions.md](docs/guides/spotlight-and-decisions.md) · [architecture/spotlight.md](docs/architecture/spotlight.md) — `/v1/spotlight` and `/v1/decisions`
+- [specs/kir.md](docs/specs/kir.md) · [guides/kir-portability.md](docs/guides/kir-portability.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR, RDNA1/2/3 portability, and GLP v1–v5 / ASP
+- [specs/hi2-v6.md](docs/specs/hi2-v6.md) · [specs/lfm3-omni.md](docs/specs/lfm3-omni.md) — HI2 v6.x spec and LFM3-Omni multimodal pipeline
+- [ISA Quick Refs](docs/isa/README.md): [RDNA1](docs/isa/rdna1.md) · [RDNA2](docs/isa/rdna2.md) · [RDNA3](docs/isa/rdna3.md) · [RDNA3.5 (future ref)](docs/isa/rdna35.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
 
 ## Credits & License

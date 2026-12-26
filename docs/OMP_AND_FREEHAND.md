@@ -24,7 +24,14 @@ Notes:
 
 ## 2. OMP (`19.8.12`) Setup
 
-Start your `hix2` chat, Spotlight, and/or Decision server(s) on loopback (or your LAN host):
+You can generate the client configs automatically with `hix2 init-config`:
+
+```bash
+hix2 init-config omp --url http://127.0.0.1:8000 --model qwen4-35b-a3b \
+  --spotlight-url http://127.0.0.1:8001/v1/spotlight --write
+```
+
+Or configure manually by starting your `hix2` chat, Spotlight, and/or Decision server(s) on loopback (or your LAN host):
 
 ```bash
 # Chat + tools server (default port 8000)
@@ -87,6 +94,12 @@ curl -i http://127.0.0.1:8002/v1/systemone          # 204 No Content (also /alph
 ---
 
 ## 3. Microsoft FreeHand (`freehand-ai`) Setup
+
+You can generate `~/.freehand/config.json` automatically via:
+
+```bash
+hix2 init-config freehand --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
+```
 
 FreeHand talks to OpenAI-compatible servers via `--provider openai-chat`, using `stream: true`, `stream_options: {"include_usage": true}`, `delta.reasoning_content`, `delta.tool_calls` (for its single `bash` tool), `role: "tool"`, and `GET /v1/models` (`context_window` / `max_model_len`).
 

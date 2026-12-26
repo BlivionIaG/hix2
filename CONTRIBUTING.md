@@ -13,14 +13,16 @@ flowchart LR
   Abba --> Gate["PR Gate"]
 ```
 
-Open a Draft PR (`gh pr create --draft`) as soon as GPU qualification starts, and mark Ready (`gh pr ready`) once the full receipt passes. See [docs/MANUAL.md](docs/MANUAL.md) for full `hix2` CLI syntax.
+Open a Draft PR (`gh pr create --draft`) as soon as GPU qualification starts, and mark Ready (`gh pr ready`) once the full receipt passes. See [docs/MANUAL.md](docs/MANUAL.md) for full `hix2` CLI syntax and [docs/README.md](docs/README.md) for the documentation index.
+
+Hardware scope: **RDNA1 (`gfx1011`, experimental)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1100`)**, **Apple Silicon Metal 4 / NAX**, and **CPU SIMD (`AVX-512` / `AVX2` / `NEON`)**.
 
 ## Quick Hardware & Runtime Rules
 
 - **GPU selection:** Select V620s explicitly via `--backend kfd --gpus <N>` (or `--gpus <csv>` for TP). Verify idle GPUs before launching and avoid GPUs reserved for other workloads (on `par1-cs25`, never use HIP 0 or HIP 5 W7800s; see [AGENTS.md](AGENTS.md)).
 - **Zero-ROCm runtime:** `ldd ./zig-out/bin/hix2-smoke` (and `./zig-out/bin/hix2`) must link only `libc.so.6` / `linux-vdso.so.1` / `ld-linux-x86-64.so.2`; static `musl` `./zig-out/bin/hix2` must report `statically linked`, and runtime `/proc/self/maps` must report `zero_rocm_maps=true`.
 - **Zero KFD evictions:** Every benchmark and parity cell requires `kfd_evicted_ms_delta=0 ms`. Any non-zero eviction invalidates the measurement.
-- **Wave32 & zero scratch:** All offline `.hsaco` kernels must pass `kernels/check_isa.py` with `wave=32` and `scratch=0B` (`hix2_decode_megakernel` budget: `vgpr <= 128`, `>= 2` waves/SIMD).
+- **Wave32 & zero scratch:** All offline `.hsaco` kernels must pass `kernels/check_isa.py` (and `kir check-isa` / `kir verify-isa` where wired) with `wave=32` and `scratch=0B` (`hix2_decode_megakernel` budget: `vgpr <= 128`, `>= 2` waves/SIMD). Follow [docs/guides/kir-portability.md](docs/guides/kir-portability.md) when adding shared `hix2-kir` kernels across RDNA1/2/3.
 
 ## Required Checks by Change Class
 
@@ -38,6 +40,7 @@ Open a Draft PR (`gh pr create --draft`) as soon as GPU qualification starts, an
 ### 1. Offline Build, Linkage & Host Unit Gate
 
 ```bash
+zig build verify-graph
 zig build isa-audit
 zig build cpu-isa-audit
 zig build -Doptimize=ReleaseFast
@@ -45,7 +48,8 @@ zig build test --summary all
 ldd ./zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-- All host unit tests and offline ISA audits (`wave=32`, `scratch=0B`, zero `vgpr_spill_count` / `sgpr_spill_count`, zero `flat_load_` on audited prefill attention, L3 combine, L3 multi-query decode, P2P collective, and ViT cell-packing kernels) must pass.
+- All host unit tests, `hix2-kir` structural checks (`zig build verify-graph`, plus `emit --check` inside `zig build isa-audit`), and offline ISA audits (`wave=32`, `scratch=0B`, zero `vgpr_spill_count` / `sgpr_spill_count`, zero `flat_load_` on audited prefill attention, L3 combine, L3 multi-query decode, P2P collective, and ViT cell-packing kernels) must pass. `build.zig` runs `kir` internally (it does not install a standalone `kir` binary); for Tier-1 static CFG / `EXEC` / barrier / P2P happens-before verification on a specific artifact or disassembly, run:
+  `zig run tools/kir/main.zig -- verify-isa (--hsaco <path.hsaco> | --asm <path.s>) [--kernel <name>] [--mcpu <arch>] [--llvm-bin <dir>] [--check-p2p]`
 - **Compiler parity (`-Drocm-path` / `-Dllvm-bin`):** CI builds inside `ghcr.io/blivioniag/hix2-ci:rocm10.2.0-zig0.17.1` (from `rocm/dev-ubuntu-24.04:10.2.0-full`, `/opt/rocm/core-10.2`, LLVM 24). ROCm `7.14` (`/opt/rocm/core-7.14`, LLVM 23 on `par1-cs25`) is also allowed. `build.zig` automatically prefers an installed ROCm `10.2.x` toolchain (`/opt/rocm/core-10.2`, `/opt/rocm-10.2.0`, or `/opt/rocm` when its `.info/version` is `10.2.x`), then ROCm `7.14.x` (`/opt/rocm/core-7.14`, `/opt/rocm-7.14.0`, or `/opt/rocm` when `7.14.x`), before falling back to `/opt/rocm`. Pass `-Drocm-path=<root> -Dllvm-bin=<root>/llvm/bin` explicitly when overriding auto-detection.
 - Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3`) must produce a statically linked `hix2` binary and `hix2:distroless` container ([Dockerfile](Dockerfile), `gcr.io/distroless/static-debian13:nonroot`; published to GHCR on `v*` tags via [release.yml](.github/workflows/release.yml)) with zero ROCm libraries.
 - `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
@@ -85,4 +89,4 @@ Run ABBA comparisons (`python3 tools/pr_receipt.py --mode abba --gpu <N> --base-
 
 ## Reference Baselines
 
-Full `vllm-rdna` reference baselines and verified `hix2` single-GPU / multi-GPU (`TP=1, 2, 4`) benchmarks live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Full `vllm-rdna` reference baselines, post-`v0.6.0` verified milestone numbers, and `hix2` single-GPU / multi-GPU (`TP=1, 2, 4, 8`) benchmarks live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Follow [BENCHMARKING.md](BENCHMARKING.md) for the mandatory `64K–262K+` Stage A/B qualification protocol.

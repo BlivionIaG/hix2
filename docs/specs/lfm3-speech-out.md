@@ -3,7 +3,7 @@
 Verified against the HuggingFace reference (`2026-12-06`, snapshot `8a1db8d1217a2d50931d2b2e65038c9b362e2a83`): `modeling_lfm3_omni.py` (`_generate` lines `1457-1815`, `sample_audio_frame` `1063-1100`, `_sample` `1037-1061`, `Lfm3OmniDepthDecoder` `230-281`), `modeling_liquid_codec.py`, and `modeling_lfm3.py`.
 
 - **Goldens:** [tools/lfm3/golden_speech.py](../../tools/lfm3/golden_speech.py) (CPU FP32 eager, `transformers 5.26.0`, `torch 2.12`). Every check below was run, not inferred, unless marked `[INFERENCE]`.
-- **Related:** [LFM3-Omni Spec](../LFM3_OMNI.md) · [Audio Input Spec](AUDIO_IN_SPEC.md)
+- **Related:** [LFM3-Omni Spec](lfm3-omni.md) · [Audio Input Spec](lfm3-audio-in.md)
 
 ## Pipeline Overview
 
