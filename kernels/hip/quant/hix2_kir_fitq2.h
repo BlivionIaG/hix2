@@ -403,7 +403,7 @@ __device__ __forceinline__ uint32_t fitq2_v4_fine_f3(
     return fitq2_v4_fine_f3_t<3u>(wf_a, wf_b, wf_c, r_odd);
 }
 
-template <uint32_t CodeId>
+template <uint32_t CodeId, bool UseSlc = false, bool RuntimeSlc = false>
 __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     G_CPTR(uint32_t) qdata_u32,
     uint32_t tile_r,
@@ -420,11 +420,11 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     const uint32_t fb = dyn.fbits();
     G_CPTR(uint32_t) tile_ptr = qdata_u32 + (static_cast<uint64_t>(kt) * n_rt_16 + tile_r) * W;
 
-    const uint32_t wc0 = (r < Wc) ? fitq2_load_u32_slc_rt(tile_ptr + r, use_slc) : 0u;
+    const uint32_t wc0 = (r < Wc) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + r, use_slc) : 0u;
     uint32_t wc1 = 0u;
     if constexpr (CodeId != kFitq2V4HiId) {
         if (Wc > 16u && r < (Wc - 16u)) {
-            wc1 = fitq2_load_u32_slc_rt(tile_ptr + 16u + r, use_slc);
+            wc1 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + 16u + r, use_slc);
         }
     }
 
@@ -454,7 +454,7 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
 
     if constexpr (CodeId == kFitq2V4LoId) {
         if (fb == 1u) {
-            const uint32_t wf_self = (r < 8u) ? fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc) : 0u;
+            const uint32_t wf_self = (r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc) : 0u;
             const uint32_t wf_a = fitq_shfl(wf_self, half_base | (r >> 1));
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -462,7 +462,7 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
                 q[p] += 8u * ((wf_a >> sh) & 0x01010101u);
             }
         } else if (fb == 2u) {
-            const uint32_t wf_r = fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc);
+            const uint32_t wf_r = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 q[p] += 4u * ((wf_r >> (2 * p)) & 0x03030303u);
@@ -470,8 +470,8 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
         }
     } else {
         if (fb == 3u) {
-            const uint32_t wf0 = fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc);
-            const uint32_t wf1 = (r < 8u) ? fitq2_load_u32_slc_rt(tile_ptr + Wc + 16u + r, use_slc) : 0u;
+            const uint32_t wf0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+            const uint32_t wf1 = (r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 16u + r, use_slc) : 0u;
             const uint32_t g3 = 3u * (r >> 1);
             const uint32_t wf_a = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 0u);
             const uint32_t wf_b = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 1u);
@@ -482,7 +482,7 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
             q[2] = (4u * q[2] + 7u * fitq2_v4_fine_f3_t<2u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
             q[3] = (4u * q[3] + 7u * fitq2_v4_fine_f3_t<3u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
         } else {
-            const uint2 wf2 = fitq2_load_u2_slc_rt(tile_ptr + Wc + 2u * r, use_slc);
+            const uint2 wf2 = fitq2_load_u2_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 2u * r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t wsrc = (p < 2) ? wf2.x : wf2.y;
@@ -1335,7 +1335,7 @@ __device__ __forceinline__ float fitq2_gemv_a8_single_body(
                 auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
                     uint32_t q[4];
                     if constexpr (fitq2_is_v4_template<CodeId>()) {
-                        fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
+                        fitq2_decode_tile_row_v4<CodeId, UseSlc>(qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
                     } else {
                         fitq2_decode_tile_row<CodeId, false, UseSlc>(qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q);
                     }
@@ -1400,15 +1400,12 @@ __device__ __forceinline__ void fitq2_gemv_a8_impl(const Hix2FitqGemvA8Args& arg
     const bool tile_valid = (tile_r < (r_total >> 4));
 
     float acc_f32;
-    if constexpr (fitq2_is_v4_template<CodeId>()) {
-        acc_f32 = fitq2_gemv_a8_single_body<CodeId, false, CtaSk>(
-            args, qdata_va, r_total, k_cols, unit, rt, xrow, sk_part, half, lane, dyn, use_slc);
-    } else if (use_slc != 0u) {
+    if (use_slc != 0u) {
         acc_f32 = fitq2_gemv_a8_single_body<CodeId, true, CtaSk>(
-            args, qdata_va, r_total, k_cols, unit, rt, xrow, sk_part, half, lane);
+            args, qdata_va, r_total, k_cols, unit, rt, xrow, sk_part, half, lane, dyn);
     } else {
         acc_f32 = fitq2_gemv_a8_single_body<CodeId, false, CtaSk>(
-            args, qdata_va, r_total, k_cols, unit, rt, xrow, sk_part, half, lane);
+            args, qdata_va, r_total, k_cols, unit, rt, xrow, sk_part, half, lane, dyn);
     }
 
     const float acc_arr[1] = {acc_f32};
@@ -1417,7 +1414,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_impl(const Hix2FitqGemvA8Args& arg
         1u, pid, 0u, 0u, tile_valid, col, sk_part, half, lane);
 }
 
-template <uint32_t CodeId, uint32_t MMax>
+template <uint32_t CodeId, uint32_t MMax, bool UseSlc>
 __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     const Hix2FitqGemvA8Args& args,
     uint64_t qdata_va,
@@ -1430,7 +1427,6 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
     uint32_t half,
     uint32_t lane,
     const Fitq2V4Dyn& dyn,
-    uint32_t use_slc_rt,
     float (&acc_f32)[MMax]) {
     using M = Fitq2CodeMeta<CodeId>;
     const uint32_t half_base = lane & 16u;
@@ -1459,10 +1455,11 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
         auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
             uint32_t q[4];
             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
+                fitq2_decode_tile_row_v4<CodeId, UseSlc>(
+                    qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q);
             } else {
-                fitq2_decode_tile_row<CodeId, false, false, true>(
-                    qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q, use_slc_rt);
+                fitq2_decode_tile_row<CodeId, false, UseSlc>(
+                    qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q);
             }
             #pragma unroll
             for (uint32_t m = 0u; m < MMax; ++m) {
@@ -1559,7 +1556,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
                             const uint32_t kt = kt0 + kt_sub;
                             const uint4 wv = hix2_load_uint4_slc(
                                 qdata_v4 + static_cast<uint64_t>(r_cur) * k_tiles + kt,
-                                use_slc);
+                                use_slc & 2u);
                             const uint32_t qw[4] = {
                                 wv.x ^ 0x80808080u,
                                 wv.y ^ 0x80808080u,
@@ -1596,8 +1593,14 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
         }
     } else {
         const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
-        fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax>(
-            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, half, lane, dyn, use_slc, acc_f32);
+        // Keep weights cached in L1/L2/MALL across multi-token rows (bit 1 opts in to non-temporal).
+        if ((use_slc & 2u) != 0u) {
+            fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax, true>(
+                args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, half, lane, dyn, acc_f32);
+        } else {
+            fitq2_gemv_a8_multi_dense_packed_body<CodeId, MMax, false>(
+                args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, half, lane, dyn, acc_f32);
+        }
     }
 
     fitq2_gemv_cta_epilogue<1u, MMax, true>(
@@ -1605,7 +1608,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
         m_cnt, m_base, 0u, 0u, tile_valid, col, 0u, half, lane);
 }
 
-template <uint32_t CodeId, uint32_t CtaSk, uint32_t MChunk = 6u>
+template <uint32_t CodeId, uint32_t CtaSk, uint32_t MChunk, bool UseSlc, bool RuntimeSlc = false>
 __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
     const Hix2FitqGemvA8GroupedArgs& args,
     uint64_t qdata_va,
@@ -1620,9 +1623,9 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
     uint32_t half,
     uint32_t lane,
     const Fitq2V4Dyn& dyn,
-    uint32_t use_slc_rt,
     float* lds_acc,
-    float (&acc_f32)[(CtaSk > 1u) ? 1u : MChunk]) {
+    float (&acc_f32)[(CtaSk > 1u) ? 1u : MChunk],
+    uint32_t use_slc_rt = 0u) {
     const uint32_t half_base = lane & 16u;
     const uint32_t r = lane & 15u;
     const uint32_t tile_r = rt * 4u + half * 2u + (lane >> 4);
@@ -1653,7 +1656,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
                         const uint32_t kt = kt0 + kt_sub;
                         const uint4 wv = hix2_load_uint4_slc(
                             qdata_v4 + static_cast<uint64_t>(r_cur) * k_tiles + kt,
-                            use_slc_rt);
+                            RuntimeSlc ? use_slc_rt : (UseSlc ? 1u : 0u));
                         const uint32_t qw[4] = {
                             wv.x ^ 0x80808080u,
                             wv.y ^ 0x80808080u,
@@ -1709,9 +1712,10 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
         auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
             uint32_t q[4];
             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
+                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc>(
+                    qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
             } else {
-                fitq2_decode_tile_row<CodeId, false, false, true>(
+                fitq2_decode_tile_row<CodeId, false, UseSlc, RuntimeSlc>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q, use_slc_rt);
             }
             #pragma unroll
@@ -1721,7 +1725,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
                     const uint4 xv = xi_base[static_cast<uint64_t>(xr) * k_tiles + kt_cur];
                     blk_dot[m] += fitq_dot16_u4(q, xv);
                 }
-                __builtin_amdgcn_sched_barrier(0);
+                if ((m & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
             }
         };
         if constexpr (MChunk > 4u || fitq2_is_v4_template<CodeId>() || M::Wc > 16u) {
@@ -1838,8 +1842,18 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
         }
         float acc_f32[(CtaSk > 1u) ? 1u : MChunk] = {};
 
-        fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk>(
-            args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, use_slc, lds_acc_ptr, acc_f32);
+        // Keep grouped weights cached across active expert tokens / sub-waves (bit 1 opts in to non-temporal).
+        const uint32_t eff_use_slc = use_slc & 2u;
+        if constexpr (CodeId == kFitq2V4HiId) {
+            fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk, false, true>(
+                args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32, eff_use_slc);
+        } else if (eff_use_slc != 0u) {
+            fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk, true, false>(
+                args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32);
+        } else {
+            fitq2_gemv_a8_grouped_body<CodeId, CtaSk, MChunk, false, false>(
+                args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32);
+        }
 
         if constexpr (CtaSk > 1u) {
             __syncthreads();
