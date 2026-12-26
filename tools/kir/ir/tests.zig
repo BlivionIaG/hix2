@@ -379,6 +379,82 @@ test "HIP and Metal emitters bounds-guard dynamic and signed LDS accesses" {
     try std.testing.expect(std.mem.indexOf(u8, msl, "((uint(idx) < 8u) ? s_buf[uint(idx)] : 0.0f)") != null);
 }
 
+test "validator rejects barriers in divergent control flow and accepts uniform barriers" {
+    const allocator = std.testing.allocator;
+
+    // 1) Negative: barrier inside If(tid.x < n).
+    {
+        var b = ast.Builder.init(allocator, "bad_bar_if_tid", 32);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const bar = try b.barrier();
+        const ifs = try b.ifStmt(try b.bin(.lt, try b.tid(.x), try b.param(p_n)), &.{bar}, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentBarrier, k.validate());
+    }
+
+    // 2) Negative: barrier inside Loop with non-uniform start (tid.x).
+    {
+        var b = ast.Builder.init(allocator, "bad_bar_loop_tid", 32);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const iv = try b.addLoopIterVar("i", .u32);
+        const bar = try b.barrier();
+        const lp = try b.loop(iv, try b.tid(.x), try b.param(p_n), try b.constU32(32), &.{bar});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentBarrier, k.validate());
+    }
+
+    // 3) Negative: barrier guarded by local tainted inside a divergent branch.
+    {
+        var b = ast.Builder.init(allocator, "bad_bar_tainted_flag", 32);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const flag = try b.declVar("flag", .bool, true, try b.constBool(true));
+        const clr = try b.assign(flag.var_id, try b.constBool(false));
+        const taint_if = try b.ifStmt(try b.bin(.lt, try b.tid(.x), try b.param(p_n)), &.{clr}, &.{});
+        const bar = try b.barrier();
+        const use_if = try b.ifStmt(try b.varRef(flag.var_id), &.{bar}, &.{});
+        var k = try b.finish(&.{ flag.stmt_id, taint_if, use_if });
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentBarrier, k.validate());
+    }
+
+    // 4) Negative: loop-carried divergence taints barrier on subsequent iterations.
+    {
+        var b = ast.Builder.init(allocator, "bad_bar_loop_carried", 32);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const flag = try b.declVar("flag", .bool, true, try b.constBool(true));
+        const iv = try b.addLoopIterVar("i", .u32);
+        const bar = try b.barrier();
+        const bar_if = try b.ifStmt(try b.varRef(flag.var_id), &.{bar}, &.{});
+        const clr = try b.assign(flag.var_id, try b.constBool(false));
+        const taint_if = try b.ifStmt(try b.bin(.lt, try b.tid(.x), try b.constU32(1)), &.{clr}, &.{});
+        const lp = try b.loop(iv, try b.constU32(0), try b.param(p_n), try b.constU32(1), &.{ bar_if, taint_if });
+        var k = try b.finish(&.{ flag.stmt_id, lp });
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentBarrier, k.validate());
+    }
+
+    // 5) Positive: barrier inside uniform If(n > 0u) and uniform Loop.
+    {
+        var b = ast.Builder.init(allocator, "ok_bar_uniform", 32);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const bar1 = try b.barrier();
+        const iv = try b.addLoopIterVar("i", .u32);
+        const bar2 = try b.barrier();
+        const lp = try b.loop(iv, try b.constU32(0), try b.param(p_n), try b.constU32(1), &.{bar2});
+        const ifs = try b.ifStmt(try b.bin(.gt, try b.param(p_n), try b.constU32(0)), &.{ bar1, lp }, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try k.validate();
+    }
+}
+
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
     const allocator = std.testing.allocator;
     const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;

@@ -363,10 +363,12 @@ pub const Kernel = struct {
                 else => {},
             }
         }
-        // Scope-aware statement and expression type check.
+        // Scope-aware statement, expression type, and conservative CTA uniformity check.
         var defined = try std.DynamicBitSet.initEmpty(std.heap.page_allocator, self.vars.len);
         defer defined.deinit();
-        try self.validateStmts(self.body, &defined);
+        var uniform_vars = try std.DynamicBitSet.initEmpty(std.heap.page_allocator, self.vars.len);
+        defer uniform_vars.deinit();
+        try self.validateStmts(self.body, &defined, &uniform_vars, true);
     }
 
     pub fn exprType(self: *const Kernel, id: ExprId) ValidationError!DType {
@@ -501,14 +503,88 @@ pub const Kernel = struct {
         };
     }
 
-    fn validateStmts(self: *const Kernel, stmts: []const StmtId, defined: *std.DynamicBitSet) ValidationError!void {
+    fn isExprUniform(self: *const Kernel, id: ExprId, uniform_vars: *const std.DynamicBitSet) bool {
+        if (id >= self.exprs.len) return false;
+        return switch (self.exprs[id]) {
+            .param, .const_f32, .const_u32, .const_i32, .const_bool, .block_id => true,
+            .var_ref => |vid| vid < self.vars.len and uniform_vars.isSet(vid),
+            // Conservative: thread-varying built-ins, memory loads, and wave-only collectives
+            // are not guaranteed CTA-uniform across all waves in the workgroup.
+            .tid, .lane_id, .wave_id, .load_global, .load_lds, .wave_sum, .wave_max, .lane_shuffle_xor => false,
+            .fma => |f| self.isExprUniform(f.a, uniform_vars) and self.isExprUniform(f.b, uniform_vars) and self.isExprUniform(f.c, uniform_vars),
+            .rsqrt, .exp, .silu, .cos, .sin, .neg => |inner| self.isExprUniform(inner, uniform_vars),
+            .cast => |c| self.isExprUniform(c.value, uniform_vars),
+            .bin => |b| self.isExprUniform(b.lhs, uniform_vars) and self.isExprUniform(b.rhs, uniform_vars),
+        };
+    }
+
+    fn taintLoopUniformity(self: *const Kernel, stmts: []const StmtId, defined: *const std.DynamicBitSet, uniform_vars: *std.DynamicBitSet, cf_uniform: bool) bool {
+        var changed = false;
+        for (stmts) |sid| {
+            if (sid >= self.stmts.len) continue;
+            switch (self.stmts[sid]) {
+                .decl_var => |dv| {
+                    if (dv.var_id >= self.vars.len) continue;
+                    const is_u = cf_uniform and self.isExprUniform(dv.init, uniform_vars);
+                    if (is_u and !defined.isSet(dv.var_id)) {
+                        if (!uniform_vars.isSet(dv.var_id)) uniform_vars.set(dv.var_id);
+                    } else if (!is_u and uniform_vars.isSet(dv.var_id)) {
+                        uniform_vars.unset(dv.var_id);
+                        changed = true;
+                    }
+                },
+                .assign => |asg| {
+                    if (asg.var_id >= self.vars.len) continue;
+                    if (!(cf_uniform and self.isExprUniform(asg.value, uniform_vars))) {
+                        if (uniform_vars.isSet(asg.var_id)) {
+                            uniform_vars.unset(asg.var_id);
+                            changed = true;
+                        }
+                    }
+                },
+                .loop => |lp| {
+                    if (lp.iter_var >= self.vars.len) continue;
+                    const inner_u = cf_uniform and
+                        self.isExprUniform(lp.start, uniform_vars) and
+                        self.isExprUniform(lp.stop, uniform_vars) and
+                        self.isExprUniform(lp.step, uniform_vars);
+                    if (!inner_u and uniform_vars.isSet(lp.iter_var)) {
+                        uniform_vars.unset(lp.iter_var);
+                        changed = true;
+                    }
+                    if (self.taintLoopUniformity(lp.body, defined, uniform_vars, inner_u)) changed = true;
+                },
+                .if_stmt => |ifs| {
+                    const inner_u = cf_uniform and self.isExprUniform(ifs.cond, uniform_vars);
+                    if (self.taintLoopUniformity(ifs.then_body, defined, uniform_vars, inner_u)) changed = true;
+                    if (self.taintLoopUniformity(ifs.else_body, defined, uniform_vars, inner_u)) changed = true;
+                },
+                .store_global, .store_lds, .barrier => {},
+            }
+        }
+        return changed;
+    }
+
+    fn validateStmts(
+        self: *const Kernel,
+        stmts: []const StmtId,
+        defined: *std.DynamicBitSet,
+        uniform_vars: *std.DynamicBitSet,
+        cf_uniform: bool,
+    ) ValidationError!void {
         var added: [64]VarId = undefined;
         var added_len: usize = 0;
         var added_overflow: std.ArrayList(VarId) = .empty;
         defer added_overflow.deinit(std.heap.page_allocator);
         defer {
-            for (added[0..added_len]) |vid| defined.unset(vid);
-            for (added_overflow.items) |vid| defined.unset(vid);
+            for (added[0..added_len]) |vid| {
+                defined.unset(vid);
+                uniform_vars.unset(vid);
+            }
+            for (added_overflow.items) |vid| {
+                defined.unset(vid);
+                uniform_vars.unset(vid);
+            }
         }
 
         for (stmts) |sid| {
@@ -519,14 +595,18 @@ pub const Kernel = struct {
                     if (self.vars[dv.var_id].is_loop_iter) return error.InvalidLoopIter;
                     const init_ty = try self.validateExpr(dv.init, defined);
                     if (init_ty != self.vars[dv.var_id].dtype) return error.TypeMismatch;
+                    const init_u = cf_uniform and self.isExprUniform(dv.init, uniform_vars);
                     if (!defined.isSet(dv.var_id)) {
                         defined.set(dv.var_id);
+                        if (init_u) uniform_vars.set(dv.var_id) else uniform_vars.unset(dv.var_id);
                         if (added_len < added.len) {
                             added[added_len] = dv.var_id;
                             added_len += 1;
                         } else {
                             try added_overflow.append(std.heap.page_allocator, dv.var_id);
                         }
+                    } else if (!init_u) {
+                        uniform_vars.unset(dv.var_id);
                     }
                 },
                 .assign => |asg| {
@@ -535,6 +615,10 @@ pub const Kernel = struct {
                     if (!self.vars[asg.var_id].is_mut) return error.AssignToImmutable;
                     const val_ty = try self.validateExpr(asg.value, defined);
                     if (val_ty != self.vars[asg.var_id].dtype) return error.TypeMismatch;
+                    // Never clear-to-uniform inside a divergent branch or from a divergent value.
+                    if (!(cf_uniform and self.isExprUniform(asg.value, uniform_vars))) {
+                        uniform_vars.unset(asg.var_id);
+                    }
                 },
                 .store_global => |sg| {
                     if (sg.param >= self.params.len) return error.ParamOutOfBounds;
@@ -552,7 +636,9 @@ pub const Kernel = struct {
                     const val_ty = try self.validateExpr(sl.value, defined);
                     if (val_ty != self.lds[sl.lds].dtype.computeType()) return error.TypeMismatch;
                 },
-                .barrier => {},
+                .barrier => {
+                    if (!cf_uniform) return error.DivergentBarrier;
+                },
                 .loop => |lp| {
                     if (lp.iter_var >= self.vars.len) return error.VarOutOfBounds;
                     const iv = self.vars[lp.iter_var];
@@ -566,14 +652,36 @@ pub const Kernel = struct {
                         .i32 => |v| if (iv.dtype != .i32 or v <= 0) return error.InvalidLoopStep,
                     }
                     const was_set = defined.isSet(lp.iter_var);
+                    const prev_u = uniform_vars.isSet(lp.iter_var);
                     defined.set(lp.iter_var);
-                    defer if (!was_set) defined.unset(lp.iter_var);
-                    try self.validateStmts(lp.body, defined);
+                    defer if (!was_set) {
+                        defined.unset(lp.iter_var);
+                        uniform_vars.unset(lp.iter_var);
+                    } else if (prev_u) {
+                        uniform_vars.set(lp.iter_var);
+                    } else {
+                        uniform_vars.unset(lp.iter_var);
+                    };
+                    // Fixed-point taint pass catches loop-carried divergence before checking barriers.
+                    var loop_uniform = cf_uniform and
+                        self.isExprUniform(lp.start, uniform_vars) and
+                        self.isExprUniform(lp.stop, uniform_vars) and
+                        self.isExprUniform(lp.step, uniform_vars);
+                    if (loop_uniform) uniform_vars.set(lp.iter_var) else uniform_vars.unset(lp.iter_var);
+                    while (self.taintLoopUniformity(lp.body, defined, uniform_vars, loop_uniform)) {
+                        loop_uniform = cf_uniform and
+                            self.isExprUniform(lp.start, uniform_vars) and
+                            self.isExprUniform(lp.stop, uniform_vars) and
+                            self.isExprUniform(lp.step, uniform_vars);
+                        if (loop_uniform) uniform_vars.set(lp.iter_var) else uniform_vars.unset(lp.iter_var);
+                    }
+                    try self.validateStmts(lp.body, defined, uniform_vars, loop_uniform);
                 },
                 .if_stmt => |ifs| {
                     if ((try self.validateExpr(ifs.cond, defined)) != .bool) return error.ExpectedBoolCondition;
-                    try self.validateStmts(ifs.then_body, defined);
-                    try self.validateStmts(ifs.else_body, defined);
+                    const inner_u = cf_uniform and self.isExprUniform(ifs.cond, uniform_vars);
+                    try self.validateStmts(ifs.then_body, defined, uniform_vars, inner_u);
+                    try self.validateStmts(ifs.else_body, defined, uniform_vars, inner_u);
                 },
             }
         }
@@ -674,6 +782,7 @@ pub const ValidationError = error{
     InvalidShuffleMask,
     InvalidLoopIter,
     InvalidLoopStep,
+    DivergentBarrier,
     NonFiniteConstant,
     ExprOutOfBounds,
     StmtOutOfBounds,
