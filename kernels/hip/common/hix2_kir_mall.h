@@ -36,35 +36,51 @@ using kir_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
 // ---------------------------------------------------------------------------
 // Register-budget helpers derived from hix2_arch_spec.h (zero duplicated specs)
+//   hix2_arch_spec.h aliases __gfx1102__/__gfx1103__ to kArch_gfx1101 (1536/24),
+//   whereas tools/kir/targets.zig:vgprFileSpec models them as 1024/16. Override
+//   only the VGPR file fields here so C++ budgets match checkMallIsaContract().
 // ---------------------------------------------------------------------------
-inline constexpr int kKirArchVgprGran = kTargetArch.vgpr_granule;
-inline constexpr int kKirDefaultMinWavesPerSimd = (kTargetArch.vgprs_per_simd >= 1536) ? 10 : 8;
+constexpr ArchSpec kir_mall_vgpr_arch() {
+    ArchSpec spec = kTargetArch;
+#if defined(__HIPCC__) && (defined(__gfx1102__) || defined(__gfx1103__))
+    spec.vgprs_per_simd = kArch_gfx1030.vgprs_per_simd;
+    spec.vgpr_granule = kArch_gfx1030.vgpr_granule;
+#endif
+    return spec;
+}
 
-constexpr int kir_max_vgprs_for_waves(int waves_per_simd, const ArchSpec& arch = kTargetArch) {
+inline constexpr ArchSpec kKirVgprTargetArch = kir_mall_vgpr_arch();
+inline constexpr int kKirArchVgprGran = kKirVgprTargetArch.vgpr_granule;
+inline constexpr int kKirDefaultMinWavesPerSimd = (kKirVgprTargetArch.vgprs_per_simd >= 1536) ? 10 : 8;
+
+constexpr int kir_max_vgprs_for_waves(int waves_per_simd, const ArchSpec& arch = kKirVgprTargetArch) {
     if (waves_per_simd <= 0 || arch.vgpr_granule <= 0) return 0;
     const int raw = ((arch.vgprs_per_simd / waves_per_simd) / arch.vgpr_granule) * arch.vgpr_granule;
     return (raw > 256) ? 256 : raw;
 }
 
-constexpr int kir_align_vgprs(int vgprs, const ArchSpec& arch = kTargetArch) {
+constexpr int kir_align_vgprs(int vgprs, const ArchSpec& arch = kKirVgprTargetArch) {
     const int clamped = (vgprs < 1) ? 1 : vgprs;
     const int gran = arch.vgpr_granule;
     const int rounded = ((clamped + gran - 1) / gran) * gran;
     return (rounded < gran) ? gran : rounded;
 }
 
-constexpr int kir_waves_per_simd_for_vgprs(int vgprs, const ArchSpec& arch = kTargetArch) {
+constexpr int kir_waves_per_simd_for_vgprs(int vgprs, const ArchSpec& arch = kKirVgprTargetArch) {
     const int alloc = kir_align_vgprs(vgprs, arch);
     const int waves = arch.vgprs_per_simd / alloc;
     return (waves > arch.max_waves_per_simd) ? arch.max_waves_per_simd : waves;
 }
 
-inline constexpr int kKirArchMaxVgprs = kir_max_vgprs_for_waves(kKirDefaultMinWavesPerSimd, kTargetArch);
+inline constexpr int kKirArchMaxVgprs = kir_max_vgprs_for_waves(kKirDefaultMinWavesPerSimd, kKirVgprTargetArch);
 
-static_assert(kTargetArch.max_waves_per_simd == KIR_ARCH_MAX_WAVES_PER_SIMD, "KIR_ARCH_MAX_WAVES_PER_SIMD mismatch");
+static_assert(kKirVgprTargetArch.max_waves_per_simd == KIR_ARCH_MAX_WAVES_PER_SIMD, "KIR_ARCH_MAX_WAVES_PER_SIMD mismatch");
 static_assert(kArch_gfx1011.vgpr_granule == 16 && kir_max_vgprs_for_waves(8, kArch_gfx1011) == 128);
 static_assert(kArch_gfx1030.vgpr_granule == 16 && kir_max_vgprs_for_waves(8, kArch_gfx1030) == 128);
 static_assert(kArch_gfx1100.vgpr_granule == 24 && kir_max_vgprs_for_waves(10, kArch_gfx1100) == 144);
+#if defined(__HIPCC__) && (defined(__gfx1102__) || defined(__gfx1103__))
+static_assert(kKirArchVgprGran == 16 && kKirArchMaxVgprs == 128 && kKirDefaultMinWavesPerSimd == 8);
+#endif
 
 // ---------------------------------------------------------------------------
 // Non-temporal / streaming SLC loads (async issue-ahead; guarded for LLVM 23/24)
