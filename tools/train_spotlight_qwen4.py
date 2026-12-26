@@ -216,19 +216,23 @@ def _post_spotlight_per_head(
     items: Sequence[str],
     aggregation: str,
     *,
+    bypass_layer: int | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
-    payload = json.dumps(
-        {
-            "query": query,
-            "lines": list(items),
-            "per_head": True,
-            "aggregation": aggregation,
-            "top_k": 0,
-            "threshold": 0.0,
-            "return_lines": False,
-        }
-    ).encode("utf-8")
+    body: dict[str, Any] = {
+        "query": query,
+        "lines": list(items),
+        "per_head": True,
+        "aggregation": aggregation,
+        "top_k": 0,
+        "threshold": 0.0,
+        "return_lines": False,
+    }
+    if bypass_layer is not None:
+        # Setting a non-empty `heads` list disables any auto-detected sidecar on `hix2 serve`
+        # so returned per-head scores use unit head_temps (matching exported `head_temps = 1.0`).
+        body["heads"] = [{"layer": int(bypass_layer), "head": 0, "weight": 1.0}]
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -237,6 +241,15 @@ def _post_spotlight_per_head(
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def discover_attention_layer(url: str, *, timeout: float = 120.0) -> int:
+    """Probes `hix2 serve` once to find a valid global-attention layer index for sidecar bypass."""
+    probe = _post_spotlight_per_head(url, "q", ["a"], "sum", bypass_layer=None, timeout=timeout)
+    head_scores = probe.get("head_scores")
+    if not isinstance(head_scores, list) or not head_scores:
+        raise ValueError("Server probe missing legacy `head_scores` (ensure Spotlight is enabled)")
+    return min(int(h["layer"]) for h in head_scores)
 
 
 def _unpack_head_matrix(
@@ -274,17 +287,21 @@ def fetch_pooled_example_from_server(
     *,
     n_layers: int = DEFAULT_N_LAYERS,
     n_heads: int = DEFAULT_N_HEADS,
+    bypass_layer: int | None = None,
     timeout: float = 120.0,
 ) -> PooledExample:
     """Queries `hix2 serve` for `mean`, `max`, and `sum` per-head line aggregations.
 
     Matches `SpotlightHead.scoreTokensAndLines` 1:1 (`[mean, max, sum, log1p(100*sum)]`).
+    Always passes an explicit `heads` entry so any loaded sidecar's non-unit `head_temps`
+    are bypassed and collected features match the exported `head_temps = 1.0`.
     """
+    eff_layer = bypass_layer if bypass_layer is not None else discover_attention_layer(url, timeout=timeout)
     n_items = len(ex.items)
     n_total = n_layers * n_heads
-    resp_sum = _post_spotlight_per_head(url, ex.query, ex.items, "sum", timeout=timeout)
-    resp_mean = _post_spotlight_per_head(url, ex.query, ex.items, "mean", timeout=timeout)
-    resp_max = _post_spotlight_per_head(url, ex.query, ex.items, "max", timeout=timeout)
+    resp_sum = _post_spotlight_per_head(url, ex.query, ex.items, "sum", bypass_layer=eff_layer, timeout=timeout)
+    resp_mean = _post_spotlight_per_head(url, ex.query, ex.items, "mean", bypass_layer=eff_layer, timeout=timeout)
+    resp_max = _post_spotlight_per_head(url, ex.query, ex.items, "max", bypass_layer=eff_layer, timeout=timeout)
 
     f_sum = _unpack_head_matrix(resp_sum, n_items, n_layers, n_heads)
     f_mean = _unpack_head_matrix(resp_mean, n_items, n_layers, n_heads)
@@ -869,6 +886,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out", default="spotlight_head.safetensors", help="Output safetensors path")
     ap.add_argument("--n-layers", type=int, default=DEFAULT_N_LAYERS, help="Number of QSA layers (10 for Qwen4-35B-A3B)")
     ap.add_argument("--n-heads", type=int, default=DEFAULT_N_HEADS, help="Global query heads per QSA layer (16 for Qwen4-35B-A3B)")
+    ap.add_argument("--bypass-layer", type=int, default=None, help="Global-attention layer index sent in `heads` to bypass any loaded sidecar (auto-discovered if omitted)")
     ap.add_argument("--mlp-hidden", type=int, default=64, help="0 disables 2-layer MLP (linear-only head)")
     ap.add_argument("--from-git-repo", action="append", default=[], help="Extract unbiased SWE git-diff examples from repo (repeatable)")
     ap.add_argument("--commits", type=int, default=120, help="Max git commits to parse per repo")
@@ -942,6 +960,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Error: no examples loaded; pass --from-git-repo, --swe-jsonl, or --dry-run", file=sys.stderr)
             return 2
 
+        bypass_layer = args.bypass_layer if args.bypass_layer is not None else discover_attention_layer(args.server_url, timeout=args.timeout)
         pooled = []
         for idx, ex in enumerate(raw_examples):
             pe = fetch_pooled_example_from_server(
@@ -949,6 +968,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ex,
                 n_layers=args.n_layers,
                 n_heads=args.n_heads,
+                bypass_layer=bypass_layer,
                 timeout=args.timeout,
             )
             pooled.append(pe)

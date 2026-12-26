@@ -113,6 +113,7 @@ class TestTrainSpotlightQwen4(unittest.TestCase):
 
     def test_fetch_pooled_features_from_mock_hix2_server(self) -> None:
         seen_aggs: list[str] = []
+        seen_heads: list[object] = []
         qsa_layers = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
 
         class Handler(BaseHTTPRequestHandler):
@@ -123,11 +124,14 @@ class TestTrainSpotlightQwen4(unittest.TestCase):
                 assert req["top_k"] == 0
                 agg = req["aggregation"]
                 seen_aggs.append(agg)
+                seen_heads.append(req.get("heads"))
                 scale = {"sum": 0.4, "mean": 0.2, "max": 0.6}[agg]
                 head_scores = []
                 for li in qsa_layers:
                     for hi in range(16):
-                        val = scale if (li == 3 and hi == 0) else 0.0
+                        # Simulate a loaded sidecar whose non-unit head_temps distort responses when `heads` is omitted.
+                        base = scale if (li == 3 and hi == 0) else 0.0
+                        val = base if req.get("heads") else base * 3.0
                         head_scores.append(
                             {
                                 "layer": li,
@@ -155,7 +159,11 @@ class TestTrainSpotlightQwen4(unittest.TestCase):
             url = f"http://127.0.0.1:{srv.server_address[1]}/v1/spotlight"
             ex = tq.SpotlightExample(query="find bug", items=["ctx", "bug"], hard_labels=[0.0, 1.0], source_id="m1")
             pe = tq.fetch_pooled_example_from_server(url, ex, n_layers=10, n_heads=16)
-            self.assertEqual(seen_aggs, ["sum", "mean", "max"])
+            # First POST probes the valid attention layer; subsequent sum/mean/max POSTs pass `heads` to bypass sidecar temps.
+            self.assertEqual(seen_aggs, ["sum", "sum", "mean", "max"])
+            self.assertIsNone(seen_heads[0])
+            expected_heads = [{"layer": 3, "head": 0, "weight": 1.0}]
+            self.assertEqual(seen_heads[1:], [expected_heads, expected_heads, expected_heads])
             self.assertEqual(pe.num_items, 2)
             self.assertEqual(len(pe.feats[1]), 640)
             self.assertAlmostEqual(pe.feats[1][0], 0.2, places=6)  # mean
