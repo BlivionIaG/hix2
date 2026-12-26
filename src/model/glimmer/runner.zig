@@ -9,6 +9,7 @@ const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
+const kv_o1_mod = @import("../../mem/kv_o1.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq2 = @import("../../loader/fitq2.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
@@ -58,6 +59,7 @@ const GlimmerGraphKey = struct {
     want_draft_argmax: bool = false,
     wmma_enabled: bool,
     kv_mode: types.KvCacheMode,
+    kv_o1_mode: u2 = 0,
     steer_enabled: bool,
     want_logits: bool,
     sample_all_rows: bool,
@@ -161,6 +163,7 @@ pub const Runner = struct {
     graph_cache: GlimmerGraphCache = .{},
 
     host_embed_stage: []u16,
+    kv_o1: ?kv_o1_mod.KvO1Runtime = null,
     steer: ?types.GlimmerSteerRuntime = null,
     steer_sum_f32: ?arena_mod.VramSlice = null,
     arena_steer: ?Arena = null,
@@ -270,11 +273,38 @@ pub const Runner = struct {
         if (ecfg.steer_file) |sf| {
             try rn.attachSteer(io, sf, ecfg.steer_alpha, ecfg.steer_layers, ecfg.steer_allow_hook_mismatch);
         }
+        if (ecfg.kv_o1) |ko_opts| {
+            if (ko_opts.mode != .off) {
+                var global_layers: std.ArrayList(usize) = .empty;
+                defer global_layers.deinit(allocator);
+                for (rn.w.layers, 0..) |lw, li| {
+                    if (!lw.is_sliding) try global_layers.append(allocator, li);
+                }
+                if (global_layers.items.len > 0) {
+                    rn.kv_o1 = try kv_o1_mod.KvO1Runtime.init(
+                        allocator,
+                        io,
+                        device,
+                        dev_idx,
+                        hsaco_dir,
+                        mem_kind,
+                        rn.w.layers.len,
+                        global_layers.items,
+                        rn.w.mc.num_key_value_heads,
+                        rn.w.mc.head_dim,
+                        rn.w.mc.head_dim,
+                        ecfg.max_active_seqs,
+                        ko_opts,
+                    );
+                }
+            }
+        }
         return rn;
     }
 
     pub fn deinit(self: *Runner) void {
         self.graph_cache.deinit();
+        if (self.kv_o1) |*ko| ko.deinit();
         if (self.steer) |*sr| sr.deinit();
         if (self.arena_steer) |*as| as.deinit(self.device);
         self.allocator.free(self.host_embed_stage);
@@ -1116,6 +1146,7 @@ pub const Runner = struct {
         target_layers: []const u32,
         solospec_rt: ?*const @import("solospec.zig").GlimmerSoloSpecRuntime,
         onepass_opt: ?OnePassOpts,
+        kvo1_mode: kv_o1_mod.KvO1Mode,
     ) !void {
         const mc = &self.w.mc;
         const H = mc.hidden_size;
@@ -1396,6 +1427,36 @@ pub const Runner = struct {
                 try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
             }
 
+            // 4b) Optional KirKvO1 Tier 1 query fusion (strictly prior tokens) followed by post-fusion delta update
+            if (kvo1_mode != .off and !is_batched and onepass_opt == null) {
+                if (self.kv_o1) |*ko| {
+                    if (ko.trackedIndexForLayer(li)) |ti| {
+                        if (kvo1_mode == .active_fuse and (m_tokens == 1 or ko.opts.fuse_during_prefill)) {
+                            try ko.submitQueryFuseRows(
+                                self.q,
+                                seq_idx,
+                                ti,
+                                self.scratch.q_buf.va,
+                                self.scratch.attn_out.va,
+                                self.scratch.attn_out.va,
+                                m_tokens,
+                                Q_heads,
+                                .{ .barrier = true },
+                            );
+                        }
+                        try ko.submitDeltaUpdateLayer(
+                            self.q,
+                            seq_idx,
+                            ti,
+                            self.scratch.k_buf.va,
+                            self.scratch.v_buf.va,
+                            m_tokens,
+                            .{ .barrier = true },
+                        );
+                    }
+                }
+            }
+
             // 5) O proj -> optional SoloSpec LoRA -> optional attn_out_pre_residual GLP -> fused post_attn_norm + residual + pre_ffn_norm
             try self.launchMatMul(lw.o_proj, self.scratch.attn_out.va, self.scratch.ffn_out.va, m_tokens, false);
             if (solospec_rt) |ss| {
@@ -1573,6 +1634,12 @@ pub const Runner = struct {
             const ls_gx: u32 = @intCast(@min(@as(u64, 4096), (n_logit_elems + 255) / 256));
             try self.submitKernel(self.k.logit_scale_softcap, .{ ls_gx, 1, 1 }, .{ 256, 1, 1 }, &ls, .{ .barrier = true });
 
+            if (kvo1_mode != .off and !is_batched and onepass_opt == null) {
+                if (self.kv_o1) |*ko| {
+                    try ko.submitScoreSalience(self.q, seq_idx, dst_logits_va, n_rows, V, V, 0, 0, .{ .barrier = true });
+                }
+            }
+
             if (onepass_opt) |op| {
                 // Exclude mask_token_id on both verify and draft rows via batched SoloSpec carry kernels.
                 const v_cp = abi.Hix2SoloSpecCarryPartArgs{
@@ -1651,6 +1718,15 @@ pub const Runner = struct {
         }
     }
 
+    pub fn resolveKvO1ModeForStep(
+        slot_mode: kv_o1_mod.KvO1Mode,
+        allow_kvo1: bool,
+        has_aux_capture: bool,
+    ) kv_o1_mod.KvO1Mode {
+        if (!allow_kvo1 or has_aux_capture) return .off;
+        return slot_mode;
+    }
+
     pub fn forwardSingleSeq(
         self: *Runner,
         seq_idx: usize,
@@ -1663,6 +1739,35 @@ pub const Runner = struct {
         capture_aux_vas: ?[]const u64,
         target_layers: []const u32,
         out_toks: ?[]u32,
+    ) !void {
+        return self.forwardSingleSeqEx(
+            seq_idx,
+            toks,
+            pos_start,
+            want_logits,
+            sample_all_rows,
+            is_decode_step,
+            steer_alpha,
+            capture_aux_vas,
+            target_layers,
+            out_toks,
+            false,
+        );
+    }
+
+    pub fn forwardSingleSeqEx(
+        self: *Runner,
+        seq_idx: usize,
+        toks: []const u32,
+        pos_start: u32,
+        want_logits: bool,
+        sample_all_rows: bool,
+        is_decode_step: bool,
+        steer_alpha: ?f32,
+        capture_aux_vas: ?[]const u64,
+        target_layers: []const u32,
+        out_toks: ?[]u32,
+        allow_kvo1: bool,
     ) !void {
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0) return;
@@ -1681,6 +1786,10 @@ pub const Runner = struct {
             break :blk_st try sr.glp_rt.prepareStepUniform(m_tokens, eff_alpha, null);
         } else null;
 
+        const slot_kvo1_mode: kv_o1_mod.KvO1Mode = if (self.kv_o1) |*ko| ko.effectiveModeForSlot(seq_idx) else .off;
+        const eff_kvo1_mode = resolveKvO1ModeForStep(slot_kvo1_mode, allow_kvo1, capture_aux_vas != null);
+        const n_logit_rows: u32 = if (want_logits) (if (sample_all_rows) m_tokens else 1) else 0;
+
         const kv_len_hint: u32 = pos_start + m_tokens;
         const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, false);
         const can_graph = is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
@@ -1695,6 +1804,7 @@ pub const Runner = struct {
                     .is_batched = false,
                     .wmma_enabled = self.wmma_enabled,
                     .kv_mode = self.kv_mode,
+                    .kv_o1_mode = @backingInt(eff_kvo1_mode),
                     .steer_enabled = steer_ctx_opt != null,
                     .want_logits = want_logits,
                     .sample_all_rows = sample_all_rows,
@@ -1723,6 +1833,7 @@ pub const Runner = struct {
                         target_layers,
                         null,
                         null,
+                        eff_kvo1_mode,
                     );
                     try self.device.endGraphCapture(self.q);
                 }
@@ -1737,6 +1848,11 @@ pub const Runner = struct {
                 self.last_decode_mode = .aql_graph_replay;
                 try self.device.replayGraph(self.q, &ent.graph, self.sig);
                 try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+                if (eff_kvo1_mode != .off) {
+                    if (self.kv_o1) |*ko| {
+                        _ = try ko.syncStepTelemetry(seq_idx, toks, m_tokens, n_logit_rows);
+                    }
+                }
                 if (out_toks) |ot| {
                     const n_rows: usize = if (sample_all_rows) @as(usize, m_tokens) else 1;
                     try self.device.copyD2H(std.mem.sliceAsBytes(ot[0..n_rows]), self.arena_scratch.buf, self.scratch.out_tok.offset);
@@ -1762,8 +1878,14 @@ pub const Runner = struct {
             target_layers,
             null,
             null,
+            eff_kvo1_mode,
         );
         try self.syncQueue();
+        if (eff_kvo1_mode != .off) {
+            if (self.kv_o1) |*ko| {
+                _ = try ko.syncStepTelemetry(seq_idx, toks, m_tokens, n_logit_rows);
+            }
+        }
         if (out_toks) |ot| {
             const n_rows: usize = if (sample_all_rows) @as(usize, m_tokens) else 1;
             try self.device.copyD2H(std.mem.sliceAsBytes(ot[0..n_rows]), self.arena_scratch.buf, self.scratch.out_tok.offset);
@@ -1846,6 +1968,7 @@ pub const Runner = struct {
                 &.{},
                 null,
                 null,
+                .off,
             );
             try self.device.endGraphCapture(self.q);
         }
@@ -1934,6 +2057,7 @@ pub const Runner = struct {
                 &.{},
                 solospec_rt,
                 op,
+                .off,
             );
             try self.device.endGraphCapture(self.q);
         }
@@ -2067,4 +2191,12 @@ test "FITQ2 and HI2BLOB7 dispatch routing, BPW calculation, and activation quant
     try std.testing.expectEqual(Runner.MatDispatchRoute.hi2v7_gemv, Runner.selectMatDispatchRoute(m_v7_a, 1));
     try std.testing.expectEqual(Runner.MatDispatchRoute.hi2v7_gemm, Runner.selectMatDispatchRoute(m_v7_a, 4));
     try std.testing.expectEqual(Runner.MatDispatchRoute.hi2v7_gemv, Runner.selectMatDispatchRoute(m_v7_draft, 16));
+}
+
+test "Runner resolveKvO1ModeForStep gates off aux capture and disallowed speculative passes" {
+    try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.active_fuse, false, false));
+    try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.active_fuse, true, true));
+    try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.off, true, false));
+    try std.testing.expectEqual(kv_o1_mod.KvO1Mode.shadow_observe, Runner.resolveKvO1ModeForStep(.shadow_observe, true, false));
+    try std.testing.expectEqual(kv_o1_mod.KvO1Mode.active_fuse, Runner.resolveKvO1ModeForStep(.active_fuse, true, false));
 }

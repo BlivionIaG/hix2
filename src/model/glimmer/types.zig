@@ -5,6 +5,7 @@ const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
+const kv_o1_mod = @import("../../mem/kv_o1.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq.zig");
 const fitq2 = @import("../../loader/fitq2.zig");
@@ -657,6 +658,7 @@ pub const EngineConfig = struct {
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
+    kv_o1: ?kv_o1_mod.KvO1EngineOptions = null,
 };
 
 pub const VramEstimate = struct {
@@ -666,6 +668,7 @@ pub const VramEstimate = struct {
     kv_global_per_block_bytes: u64,
     kv_global_blocks: u32,
     kv_global_bytes: u64,
+    kv_o1_bytes: u64 = 0,
     dflash2_bytes: u64,
     steer_bytes: u64,
     total_bytes: u64,
@@ -809,8 +812,22 @@ pub fn estimateVramBreakdown(
         ecfg.steer_vram_bytes
     else
         glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
+    const kv_o1_bytes: u64 = if (ecfg.kv_o1) |ko| blk_o1: {
+        var n_global: usize = 0;
+        for (0..mc.num_hidden_layers) |l| {
+            if (!mc.isSlidingLayer(@intCast(l))) n_global += 1;
+        }
+        break :blk_o1 kv_o1_mod.estimateDeviceBytes(
+            ko,
+            n_global,
+            mc.num_key_value_heads,
+            mc.head_dim,
+            mc.head_dim,
+            ecfg.max_active_seqs,
+        ) catch 0;
+    } else 0;
 
-    const total = w_bytes + s_bytes + kv.swa_bytes + kv.global_bytes + df2_bytes + steer_bytes;
+    const total = w_bytes + s_bytes + kv.swa_bytes + kv.global_bytes + kv_o1_bytes + df2_bytes + steer_bytes;
     return .{
         .weights_bytes = w_bytes,
         .scratch_bytes = s_bytes,
@@ -818,6 +835,7 @@ pub fn estimateVramBreakdown(
         .kv_global_per_block_bytes = kv.global_per_block_bytes,
         .kv_global_blocks = kv.global_blocks,
         .kv_global_bytes = kv.global_bytes,
+        .kv_o1_bytes = kv_o1_bytes,
         .dflash2_bytes = df2_bytes,
         .steer_bytes = steer_bytes,
         .total_bytes = total,
@@ -980,4 +998,37 @@ test "FITQ2 and HI2BLOB7 Mat helpers, code routing, and VRAM estimates" {
     var mc_v2 = mc_v1;
     mc_v2.quant_version = 2;
     try std.testing.expect(estimateWeightsVramBytes(&mc_v2, true) > estimateWeightsVramBytes(&mc_v1, true));
+}
+
+test "estimateVramBreakdown prices KirKvO1 strictly on global layers and O(1) across 64K->262K" {
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    const off_est = estimateVramBreakdown(&mc, 0, true, 0, .{
+        .max_seq_len = 262_144,
+        .max_active_seqs = 2,
+    });
+    try std.testing.expectEqual(@as(u64, 0), off_est.kv_o1_bytes);
+
+    const ko_opts = kv_o1_mod.KvO1EngineOptions{
+        .mode = .active_fuse,
+        .sink_tokens = 4,
+        .recent_window = 64,
+        .salience_cap = 64,
+        .max_delta_chunk = 512,
+        .max_logit_rows = 16,
+    };
+    const est_64k = estimateVramBreakdown(&mc, 0, true, 0, .{
+        .max_seq_len = 65_536,
+        .max_active_seqs = 2,
+        .kv_o1 = ko_opts,
+    });
+    const est_262k = estimateVramBreakdown(&mc, 0, true, 0, .{
+        .max_seq_len = 262_144,
+        .max_active_seqs = 2,
+        .kv_o1 = ko_opts,
+    });
+    const expected_o1 = try kv_o1_mod.estimateDeviceBytes(ko_opts, 13, mc.num_key_value_heads, mc.head_dim, mc.head_dim, 2);
+    try std.testing.expectEqual(expected_o1, est_64k.kv_o1_bytes);
+    try std.testing.expectEqual(est_64k.kv_o1_bytes, est_262k.kv_o1_bytes);
+    try std.testing.expectEqual(est_262k.kv_o1_bytes, est_262k.total_bytes - off_est.total_bytes);
+    try std.testing.expect(est_262k.kv_o1_bytes < 8 * 1024 * 1024);
 }
