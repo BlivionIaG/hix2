@@ -206,7 +206,161 @@ fn recoverQuoteBareKeys(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
     if (!changed or in_str or esc) return null;
     return try out.toOwnedSlice(allocator);
 }
+fn isValidJsonEscape(s: []const u8, slash_pos: usize) bool {
+    if (slash_pos + 1 >= s.len) return false;
+    return switch (s[slash_pos + 1]) {
+        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => true,
+        'u' => blk: {
+            if (slash_pos + 6 > s.len) break :blk false;
+            for (s[slash_pos + 2 .. slash_pos + 6]) |h| {
+                const is_hex = (h >= '0' and h <= '9') or
+                    (h >= 'a' and h <= 'f') or
+                    (h >= 'A' and h <= 'F');
+                if (!is_hex) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
 
+/// Returns the index immediately after the digits of an unterminated quoted
+/// integer value (e.g. `": "15}` or `": "15,"tail":`), or null. Never triggers
+/// at EOF without a delimiter (so truncated max_tokens payloads stay rejected)
+/// and guards against valid strings like `"15}"` or `"123,456"`.
+fn matchUnterminatedDigitQuoteEnd(s: []const u8, quote_pos: usize) ?usize {
+    if (quote_pos >= s.len or s[quote_pos] != '"') return null;
+    var p = quote_pos;
+    while (p > 0 and isJsonWhitespace(s[p - 1])) p -= 1;
+    if (p == 0 or s[p - 1] != ':') return null;
+
+    var j = quote_pos + 1;
+    if (j >= s.len or s[j] < '0' or s[j] > '9') return null;
+    while (j < s.len and s[j] >= '0' and s[j] <= '9') : (j += 1) {}
+    const digit_end = j;
+    while (j < s.len and isJsonWhitespace(s[j])) : (j += 1) {}
+    if (j >= s.len) return null;
+
+    if (s[j] == '}') {
+        var after = j + 1;
+        while (after < s.len and (isJsonWhitespace(s[after]) or s[after] == '}' or s[after] == ']')) : (after += 1) {}
+        if (after == s.len or std.mem.startsWith(u8, s[after..], tool_call_marker)) {
+            return digit_end;
+        }
+        if (s[after] == ',') {
+            var k = after + 1;
+            while (k < s.len and isJsonWhitespace(s[k])) : (k += 1) {}
+            if (k < s.len and (s[k] == '{' or matchHalfQuotedKeyEnd(s, k) != null)) {
+                return digit_end;
+            }
+            if (k < s.len and s[k] == '"') {
+                var m = k + 1;
+                if (m < s.len and isBareKeyStart(s[m])) {
+                    while (m < s.len and isBareKeyChar(s[m])) : (m += 1) {}
+                    if (m < s.len and s[m] == '"') {
+                        var colon = m + 1;
+                        while (colon < s.len and isJsonWhitespace(s[colon])) : (colon += 1) {}
+                        if (colon < s.len and s[colon] == ':') return digit_end;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    if (s[j] == ',') {
+        var k = j + 1;
+        while (k < s.len and isJsonWhitespace(s[k])) : (k += 1) {}
+        if (k >= s.len) return null;
+        if (s[k] == '"') {
+            var m = k + 1;
+            if (m >= s.len or !isBareKeyStart(s[m])) return null;
+            while (m < s.len and isBareKeyChar(s[m])) : (m += 1) {}
+            if (m + 1 < s.len and s[m] == '"' and s[m + 1] == ':') return digit_end;
+            return null;
+        }
+        if (matchHalfQuotedKeyEnd(s, k) != null) return digit_end;
+    }
+    return null;
+}
+
+/// Repairs half-quoted bare keys (`ident":`), invalid backslash escapes inside
+/// strings (e.g. `\(` -> `\\(`), and unterminated quoted integer values
+/// (e.g. `"wait": "15}` -> `"wait": "15"}`). Returns null on truncated EOF.
+fn recoverSanitizeToolJson(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    var changed = false;
+    var in_str = false;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (in_str) {
+            if (ch == '\\') {
+                if (i + 1 < s.len and isValidJsonEscape(s, i)) {
+                    try out.append(allocator, '\\');
+                    try out.append(allocator, s[i + 1]);
+                    i += 1;
+                } else if (i + 1 < s.len) {
+                    try out.appendSlice(allocator, "\\\\");
+                    changed = true;
+                } else {
+                    return null;
+                }
+                continue;
+            }
+            if (ch == '\n') {
+                try out.appendSlice(allocator, "\\n");
+                changed = true;
+                continue;
+            }
+            if (ch == '\r') {
+                try out.appendSlice(allocator, "\\r");
+                changed = true;
+                continue;
+            }
+            if (ch == '\t') {
+                try out.appendSlice(allocator, "\\t");
+                changed = true;
+                continue;
+            }
+            if (ch < 0x20) return null;
+            try out.append(allocator, ch);
+            if (ch == '"') in_str = false;
+            continue;
+        }
+        if (ch == '"') {
+            if (matchUnterminatedDigitQuoteEnd(s, i)) |val_end| {
+                try out.appendSlice(allocator, s[i..val_end]);
+                try out.append(allocator, '"');
+                changed = true;
+                i = val_end - 1;
+                continue;
+            }
+            in_str = true;
+            try out.append(allocator, ch);
+            continue;
+        }
+        if (matchHalfQuotedKeyEnd(s, i)) |key_end| {
+            try out.append(allocator, '"');
+            try out.appendSlice(allocator, s[i .. key_end - 2]);
+            try out.appendSlice(allocator, "\":");
+            changed = true;
+            i = key_end - 1;
+            continue;
+        }
+        if (isBareKeyStart(ch)) {
+            var j = i + 1;
+            while (j < s.len and isBareKeyChar(s[j])) : (j += 1) {}
+            try out.appendSlice(allocator, s[i..j]);
+            i = j - 1;
+            continue;
+        }
+        try out.append(allocator, ch);
+    }
+    if (!changed or in_str) return null;
+    return try out.toOwnedSlice(allocator);
+}
 /// Conservatively removes trailing commas immediately before `}` or `]` outside
 /// JSON strings. Unlike permissive repair, this NEVER closes unterminated
 /// strings or unclosed `{`/`[` containers, and rejects mismatched or excess
@@ -279,6 +433,11 @@ fn recoverArgs(allocator: std.mem.Allocator, args: []const u8) !?[]u8 {
                 if (try recoverValidJson(allocator, quoted)) return try allocator.dupe(u8, quoted);
                 if (try recoverStripTrailingCommas(allocator, quoted)) |fixed| return fixed;
             }
+        }
+        if (try recoverSanitizeToolJson(allocator, trimmed)) |sanitized| {
+            defer allocator.free(sanitized);
+            if (try recoverValidJson(allocator, sanitized)) return try allocator.dupe(u8, sanitized);
+            if (try recoverStripTrailingCommas(allocator, sanitized)) |fixed| return fixed;
         }
         return null;
     }
@@ -599,7 +758,13 @@ fn jsonValueEndWithHalfQuotedKeys(bytes: []const u8) ?usize {
             continue;
         }
         switch (c) {
-            '"' => in_string = true,
+            '"' => {
+                if (matchUnterminatedDigitQuoteEnd(bytes, i)) |val_end| {
+                    i = val_end - 1;
+                } else {
+                    in_string = true;
+                }
+            },
             '{', '[' => depth += 1,
             '}', ']' => {
                 if (depth == 0) return null;
@@ -630,10 +795,10 @@ fn recoverSegmentEnd(raw: []const u8, start: usize) !usize {
             continue;
         }
         if (raw[scan] == '{' or raw[scan] == '[') {
-            if (jsonValueEnd(raw[scan..])) |len| return scan + len;
             if (raw[scan] == '{') {
                 if (jsonValueEndWithHalfQuotedKeys(raw[scan..])) |len| return scan + len;
             }
+            if (jsonValueEnd(raw[scan..])) |len| return scan + len;
             return error.InvalidToolCall;
         }
         if (raw[scan] == '"') {
@@ -1323,4 +1488,19 @@ test "Mistral5 recovery preserves quoted markers, tool names, array args, and re
         try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
         try std.testing.expectEqualStrings(trunc_half_quoted, parsed.content);
     }
+}
+
+test "Mistral5 recovers sanitized JSON tool arguments" {
+    const allocator = std.testing.allocator;
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash[ARGS]{\"command\":\"echo \\(foo)\"}", "bash", null, "{\"command\":\"echo \\\\(foo)\"}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash[ARGS]{\"wait\": \"15}", "bash", null, "{\"wait\": \"15\"}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash[ARGS]{\"wait\": \"15,\"tail\": \"x\"}", "bash", null, "{\"wait\": \"15\",\"tail\": \"x\"}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash[ARGS]{\"command\":\"15}\"}", "bash", null, "{\"command\":\"15}\"}");
+    try expectRecoveredCall(allocator, "[TOOL_CALLS]bash[ARGS]{\"command\":\"123,456\"}", "bash", null, "{\"command\":\"123,456\"}");
+
+    const truncated = "[TOOL_CALLS]bash[ARGS]{\"wait\": \"15";
+    var parsed = try parseOutput(allocator, 16, truncated);
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
+    try std.testing.expectEqualStrings(truncated, parsed.content);
 }
