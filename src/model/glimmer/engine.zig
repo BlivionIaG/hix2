@@ -342,13 +342,15 @@ pub const GlimmerEngine = struct {
         }
         if (cached_len >= RadixMod.BLOCK_SIZE and (cached_len % RadixMod.BLOCK_SIZE) == 0) {
             if (self.rn.kv_o1) |*ko| {
-                if (self.kv_o1_snapshots) |*store| {
-                    if (ko.isSlotActive(sl.slot_idx) and ko.slots[sl.slot_idx].tokens_seen == cached_len) {
-                        const ph = kv_o1_mod.computePrefixHash(sl.history.items[0..cached_len], sl.steer_cache_salt);
-                        if (ko.saveSlotSnapshot(self.allocator, sl.slot_idx, ph, cached_len)) |snap| {
-                            defer self.allocator.free(snap);
-                            store.put(ph, sl.steer_cache_salt, snap) catch {};
-                        } else |_| {}
+                if (ko.opts.mode == .shadow_observe or !self.has_swa) {
+                    if (self.kv_o1_snapshots) |*store| {
+                        if (ko.isSlotActive(sl.slot_idx) and ko.slots[sl.slot_idx].tokens_seen == cached_len) {
+                            const ph = kv_o1_mod.computePrefixHash(sl.history.items[0..cached_len], sl.steer_cache_salt);
+                            if (ko.saveSlotSnapshot(self.allocator, sl.slot_idx, ph, cached_len)) |snap| {
+                                defer self.allocator.free(snap);
+                                store.put(ph, sl.steer_cache_salt, snap) catch {};
+                            } else |_| {}
+                        }
                     }
                 }
             }
@@ -451,8 +453,9 @@ pub const GlimmerEngine = struct {
             const prefill_target: usize = if (wr.prior_generated > 0) wr.prompt_tokens.len - 1 else wr.prompt_tokens.len;
             const match_len: usize = if (wr.prior_generated > 0) prefill_target else prefill_target -| 1;
 
+            const is_kvo1_tier0: bool = (self.rn.kv_o1 != null and self.rn.kv_o1.?.opts.mode == .active_fuse);
             var kept_prefix: usize = 0;
-            if (!self.has_swa) {
+            if (!self.has_swa and !is_kvo1_tier0) {
                 if (self.radix) |*rt| {
                     const mr = rt.matchPrefixSalted(wr.prompt_tokens[0..match_len], salt);
                     kept_prefix = (mr.matched_tokens / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
@@ -469,15 +472,24 @@ pub const GlimmerEngine = struct {
             const remaining_ctx = self.cfg.max_seq_len -| wr.prompt_tokens.len;
             const rem_max_toks = wr.sampling.max_tokens -| wr.prior_generated;
             const gen_headroom: usize = @min(remaining_ctx, @min(rem_max_toks, 64) + 16);
-            const need_blks = std.math.divCeil(usize, uncached_toks + gen_headroom, types.KV_BLOCK_SIZE) catch 1;
+            const need_blks = if (is_kvo1_tier0)
+                self.rn.kv_o1.?.opts.perSeqTier0Blocks(self.cfg.max_chunk)
+            else
+                std.math.divCeil(usize, uncached_toks + gen_headroom, types.KV_BLOCK_SIZE) catch 1;
             var reserved_blks: usize = 0;
             for (self.slots) |*act| {
                 if (!act.in_use) continue;
-                const s_rem = @min(act.sampling.max_tokens -| act.generated_count, 64) + 16;
-                const s_target = @min(self.cfg.max_seq_len, @max(act.history.items.len, act.orig_prompt_len) + s_rem);
-                const s_need = std.math.divCeil(usize, s_target, types.KV_BLOCK_SIZE) catch 1;
-                const s_have = std.math.divCeil(usize, act.processed_pos, types.KV_BLOCK_SIZE) catch 0;
-                reserved_blks += (s_need -| s_have);
+                if (is_kvo1_tier0) {
+                    const per_seq = self.rn.kv_o1.?.opts.perSeqTier0Blocks(self.cfg.max_chunk);
+                    const s_have = self.slotOwnedBlocks(self.firstGlobalLayer(), act);
+                    reserved_blks += (per_seq -| s_have);
+                } else {
+                    const s_rem = @min(act.sampling.max_tokens -| act.generated_count, 64) + 16;
+                    const s_target = @min(self.cfg.max_seq_len, @max(act.history.items.len, act.orig_prompt_len) + s_rem);
+                    const s_need = std.math.divCeil(usize, s_target, types.KV_BLOCK_SIZE) catch 1;
+                    const s_have = std.math.divCeil(usize, act.processed_pos, types.KV_BLOCK_SIZE) catch 0;
+                    reserved_blks += (s_need -| s_have);
+                }
             }
             const total_need = need_blks + reserved_blks;
             const free_blks = self.freeGlobalBlocksCount();
@@ -517,7 +529,11 @@ pub const GlimmerEngine = struct {
             }
             if (self.rn.kv_o1) |*ko| {
                 try ko.resetSlot(sl.slot_idx);
-                if (!self.has_swa) {
+                if (ko.opts.mode == .active_fuse) {
+                    // Pure O(1) Tier-0 mode starts cleanly without restoring unbacked Tier-1 snapshots
+                    // (prevents double-counting recomputed prefix tokens into Tier 1).
+                    sl.kvo1_restored_pos = 0;
+                } else if (!self.has_swa) {
                     const restored_ok = if (kept_prefix > 0) blk_rs: {
                         const ph = kv_o1_mod.computePrefixHash(taken.prompt_tokens[0..kept_prefix], salt);
                         const store = if (self.kv_o1_snapshots) |*s| s else break :blk_rs false;
@@ -721,14 +737,16 @@ pub const GlimmerEngine = struct {
             }
         }
 
-        // Route active KirKvO1 slots through single-seq AQL graphs (zero cross-slot VA aliasing)
-        // while keeping non-O(1) / escalated slots on the standard batched decode graph.
-        if (self.rn.kv_o1 != null) {
+        // Route active KirKvO1 slots (and ALL slots when `.active_fuse` Tier-0 compaction is enabled,
+        // including escalated slots spilling into reserve) through single-seq AQL graphs so compacted
+        // block tables are never passed to batched linear-pos decode.
+        if (self.rn.kv_o1) |*ko| {
             var active_flags: [types.max_batch_slots]bool = @splat(false);
             var o1_slots: [types.max_batch_slots]*Slot = undefined;
             var batch_slots: [types.max_batch_slots]*Slot = undefined;
+            const force_tier0_single = (ko.opts.mode == .active_fuse);
             for (dec_slots, 0..) |sl, i| {
-                active_flags[i] = self.isKvO1ActiveForSlot(sl.slot_idx);
+                active_flags[i] = force_tier0_single or self.isKvO1ActiveForSlot(sl.slot_idx);
             }
             const part = partitionDecodeSlots(*Slot, dec_slots, active_flags[0..n], &o1_slots, &batch_slots);
             if (part.o1_len > 0) {
@@ -842,6 +860,7 @@ pub const GlimmerEngine = struct {
         }
 
         const gl_opt = self.firstGlobalLayer();
+        const is_kvo1_tier0: bool = (self.rn.kv_o1 != null and self.rn.kv_o1.?.opts.mode == .active_fuse);
         var slot_views: [types.max_batch_slots]TwoPassPlanner.StepSlotView = undefined;
         for (self.slots[0..n_slots], 0..) |*sl, idx| {
             const is_pf = sl.in_use and (sl.processed_pos < sl.prefill_len);
@@ -857,7 +876,10 @@ pub const GlimmerEngine = struct {
                 1;
             const owned_blocks = self.slotOwnedBlocks(gl_opt, sl);
             const seq_pos: u32 = if (sl.in_use)
-                @intCast(if (!is_pf) (sl.history.items.len -| 1) else sl.processed_pos)
+                (if (is_kvo1_tier0)
+                    self.rn.kv_o1.?.activeLogicalTokens(sl.slot_idx)
+                else
+                    @intCast(if (!is_pf) (sl.history.items.len -| 1) else sl.processed_pos))
             else
                 0;
             slot_views[idx] = .{
@@ -963,6 +985,10 @@ pub const GlimmerEngine = struct {
         } else if (pf_slot) |pf| {
             const pf_rem: u32 = @intCast(pf.prefill_len -| pf.processed_pos);
             const pf_owned = self.slotOwnedBlocks(gl_opt, pf);
+            const pf_seq_pos: u32 = if (is_kvo1_tier0)
+                self.rn.kv_o1.?.activeLogicalTokens(pf.slot_idx)
+            else
+                @intCast(pf.processed_pos);
             const avail_cap = GlimmerStepPlanner.prefillAvailChunkCap(
                 pf_rem,
                 self.cfg.max_chunk,
@@ -970,7 +996,7 @@ pub const GlimmerEngine = struct {
                 @intCast(self.freeGlobalBlocksCount()),
                 plan.reserved_dec_blocks,
                 pf_owned,
-                @intCast(pf.processed_pos),
+                pf_seq_pos,
             );
             try self.runPrefillChunk(pf, @max(@as(u32, 1), avail_cap));
             self.prefer_prefill = false;

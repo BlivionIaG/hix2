@@ -419,6 +419,143 @@ fn runFwParity(
     return .{ .delta_err = delta_err, .fuse_err = fuse_err };
 }
 
+fn runFwKvBlockParity(
+    alloc: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k_delta_kv: hal.KernelDesc,
+    block_idx: u32,
+    n_tokens: u32,
+    n_kv_heads: u32,
+    d_k: u32,
+    d_v: u32,
+    kv_mode: u32,
+    gamma: f32,
+    eta: f32,
+    trust_max: f32,
+    seed_val: u64,
+) !f32 {
+    var seed = seed_val;
+    const eps: f32 = 1e-6;
+    const block_size: u32 = kv_o1.KV_BLOCK_SIZE;
+    const n_blks: usize = @as(usize, block_idx) + 2;
+    const k_rec_bytes: usize = if (kv_mode == kv_o1.KV_MODE_FP16) d_k * 2 else d_k + (d_k / 32) * 4;
+    const v_rec_bytes: usize = if (kv_mode == kv_o1.KV_MODE_FP16) d_v * 2 else d_v + (d_v / 32) * 4;
+    const pool_recs: usize = @as(usize, n_kv_heads) * block_size;
+    const k_pool_bytes: usize = pool_recs * k_rec_bytes;
+    const blk_bytes: usize = k_pool_bytes + pool_recs * v_rec_bytes;
+
+    const kv_pool = try alloc.alloc(u8, n_blks * blk_bytes);
+    defer alloc.free(kv_pool);
+    @memset(kv_pool, 0x5A); // sentinel in neighboring blocks
+
+    const k_tmp = try alloc.alloc(u16, d_k);
+    defer alloc.free(k_tmp);
+    const v_tmp = try alloc.alloc(u16, d_v);
+    defer alloc.free(v_tmp);
+
+    const blk_base = @as(usize, block_idx) * blk_bytes;
+    for (0..n_kv_heads) |h| {
+        for (0..n_tokens) |t| {
+            for (k_tmp) |*x| x.* = f32ToF16Bits(randUniform(&seed, -2.0, 2.0));
+            for (v_tmp) |*x| x.* = f32ToF16Bits(randUniform(&seed, -1.5, 1.5));
+            const k_dst = kv_pool[blk_base + (h * block_size + t) * k_rec_bytes ..][0..k_rec_bytes];
+            const v_dst = kv_pool[blk_base + k_pool_bytes + (h * block_size + t) * v_rec_bytes ..][0..v_rec_bytes];
+            if (kv_mode == kv_o1.KV_MODE_FP16) {
+                @memcpy(k_dst, std.mem.sliceAsBytes(k_tmp));
+                @memcpy(v_dst, std.mem.sliceAsBytes(v_tmp));
+            } else {
+                kv_o1.quantizeInt8Per32AffineF16(k_tmp, k_dst);
+                kv_o1.quantizeInt8Per32AffineF16(v_tmp, v_dst);
+            }
+        }
+    }
+
+    const s_len = @as(usize, n_kv_heads) * d_k * d_v;
+    const z_len = @as(usize, n_kv_heads) * d_k;
+    const e_len = @as(usize, n_tokens) * n_kv_heads;
+    const s_cpu = try alloc.alloc(f32, s_len);
+    defer alloc.free(s_cpu);
+    const z_cpu = try alloc.alloc(f32, z_len);
+    defer alloc.free(z_cpu);
+    const er_cpu = try alloc.alloc(f32, e_len);
+    defer alloc.free(er_cpu);
+    @memset(s_cpu, 0.0);
+    @memset(z_cpu, 0.0);
+    @memset(er_cpu, 0.0);
+
+    kv_o1.fwDeltaUpdateKvBlockCpu(
+        kv_pool,
+        block_idx,
+        n_tokens,
+        block_size,
+        n_kv_heads,
+        d_k,
+        d_v,
+        kv_mode,
+        s_cpu,
+        z_cpu,
+        er_cpu,
+        gamma,
+        eta,
+        trust_max,
+        eps,
+    );
+
+    const b_pool = try allocAndUpload(device, dev_idx, kv_pool);
+    defer device.freeMem(b_pool);
+    const s_zero = try alloc.alloc(f32, s_len);
+    defer alloc.free(s_zero);
+    const z_zero = try alloc.alloc(f32, z_len);
+    defer alloc.free(z_zero);
+    @memset(s_zero, 0.0);
+    @memset(z_zero, 0.0);
+    const b_s = try allocAndUpload(device, dev_idx, std.mem.sliceAsBytes(s_zero));
+    defer device.freeMem(b_s);
+    const b_z = try allocAndUpload(device, dev_idx, std.mem.sliceAsBytes(z_zero));
+    defer device.freeMem(b_z);
+    const b_er = try device.allocMem(dev_idx, @max(e_len * 4, 64), .device_cached);
+    defer device.freeMem(b_er);
+
+    const args = kv_o1.FwDeltaKvBlockArgs{
+        .kv_pool_va = b_pool.va,
+        .state_s_va = b_s.va,
+        .norm_z_va = b_z.va,
+        .err_ratio_va = b_er.va,
+        .block_idx = block_idx,
+        .n_tokens = n_tokens,
+        .block_size = block_size,
+        .n_kv_heads = n_kv_heads,
+        .d_k = d_k,
+        .d_v = d_v,
+        .kv_mode = kv_mode,
+        .gamma = gamma,
+        .eta = eta,
+        .trust_max_norm = trust_max,
+        .eps = eps,
+        .flags = 0,
+    };
+    try device.submitKernel(q, k_delta_kv, .{ n_kv_heads, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+    try waitDispatch(device, q, sig);
+
+    const s_gpu = try alloc.alloc(f32, s_len);
+    defer alloc.free(s_gpu);
+    const z_gpu = try alloc.alloc(f32, z_len);
+    defer alloc.free(z_gpu);
+    const er_gpu = try alloc.alloc(f32, e_len);
+    defer alloc.free(er_gpu);
+    try device.copyD2H(std.mem.sliceAsBytes(s_gpu), b_s, 0);
+    try device.copyD2H(std.mem.sliceAsBytes(z_gpu), b_z, 0);
+    try device.copyD2H(std.mem.sliceAsBytes(er_gpu), b_er, 0);
+
+    var max_err = @max(maxAbsDiffSlice(s_cpu, s_gpu), maxAbsDiffSlice(z_cpu, z_gpu));
+    max_err = @max(max_err, maxAbsDiffSlice(er_cpu, er_gpu));
+    if (max_err > 1e-3) return error.FwDeltaKvBlockParityExceeded;
+    return max_err;
+}
+
 fn runCpuLongContextChecks(alloc: std.mem.Allocator) !struct { flat_bytes: usize, norm_262k: f64 } {
     const cfg = kv_o1.KvO1Config{
         .num_layers = 1,
@@ -682,6 +819,7 @@ pub fn main(init: std.process.Init) !u8 {
     const mod = try device.loadHsaco(dev_idx, mod_bytes);
     const k_sal = try device.getKernel(mod, "hix2_kvo1_salience_score_f32");
     const k_delta = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_f16");
+    const k_delta_kv = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_kv_block");
     const k_fuse = try device.getKernel(mod, "hix2_kvo1_fw_query_fuse_f16");
     const q = try device.createQueue(dev_idx, .normal);
     defer device.destroyQueue(q);
@@ -694,9 +832,12 @@ pub fn main(init: std.process.Init) !u8 {
     const fw_256 = try runFwParity(alloc, device, dev_idx, q, &sig, k_delta, k_fuse, 4, 4, 2, 256, 256, 0.99, 0.8, 0.8, false, 44);
     const fw_empty = try runFwParity(alloc, device, dev_idx, q, &sig, k_delta, k_fuse, 1, 4, 2, 128, 128, 1.0, 1.0, 100.0, true, 55);
     const fw_needle = try runFwParity(alloc, device, dev_idx, q, &sig, k_delta, k_fuse, 1, 1, 1, 128, 128, 1.0, 1.0, 100.0, false, 66);
+    const kvb_f16_128 = try runFwKvBlockParity(alloc, device, dev_idx, q, &sig, k_delta_kv, 2, 16, 2, 128, 128, kv_o1.KV_MODE_FP16, 0.995, 0.6, 1.5, 77);
+    const kvb_i8_128 = try runFwKvBlockParity(alloc, device, dev_idx, q, &sig, k_delta_kv, 2, 16, 2, 128, 128, kv_o1.KV_MODE_INT8_PER32, 0.995, 0.6, 1.5, 88);
+    const kvb_i8_256 = try runFwKvBlockParity(alloc, device, dev_idx, q, &sig, k_delta_kv, 1, 7, 2, 256, 256, kv_o1.KV_MODE_INT8_PER32, 0.99, 0.8, 0.8, 99);
 
     try out.print(
-        "kv-o1-smoke GPU ({s} / {s} / gpu={d}): PASS sal1={e:.2} salB={e:.2} d128=({e:.2},{e:.2}) d256=({e:.2},{e:.2}) empty={e:.2} needle={e:.2}\n",
+        "kv-o1-smoke GPU ({s} / {s} / gpu={d}): PASS sal1={e:.2} salB={e:.2} d128=({e:.2},{e:.2}) d256=({e:.2},{e:.2}) empty={e:.2} needle={e:.2} kvb_f16_128={e:.2} kvb_i8_128={e:.2} kvb_i8_256={e:.2}\n",
         .{
             backend_name,
             dev_label,
@@ -709,6 +850,9 @@ pub fn main(init: std.process.Init) !u8 {
             fw_256.fuse_err,
             fw_empty.fuse_err,
             fw_needle.fuse_err,
+            kvb_f16_128,
+            kvb_i8_128,
+            kvb_i8_256,
         },
     );
     return 0;

@@ -23,6 +23,13 @@ extern "C" {
 #define HIX2_KVO1_MAX_HEAD_DIM   256u
 #define HIX2_KVO1_SNAPSHOT_MAGIC 0x314F564B58494831ULL /* "1HIXKVO1" LE */
 
+#ifndef HIX2_KV_MODE_FP16
+#define HIX2_KV_MODE_FP16       0u
+#endif
+#ifndef HIX2_KV_MODE_INT8_PER32
+#define HIX2_KV_MODE_INT8_PER32 1u
+#endif
+
 #define HIX2_KVO1_SAL_FLAG_EXT_BOOST     (1u << 0)
 #define HIX2_KVO1_SAL_FLAG_READ_ONLY_EMA (1u << 1)
 
@@ -119,15 +126,44 @@ struct Hix2KvO1FwQueryFuseArgs {
     uint32_t pad0;
 };
 
+/*
+ * Trust-region fast-weight delta-rule update reading directly from a paged KV pool block.
+ * Supports both HIX2_KV_MODE_FP16 and HIX2_KV_MODE_INT8_PER32 (group-32 i8 + packed f16 scale/zero,
+ * matching glimmer_ops.hip/glimmer_ops.metal headRecordBytes layout, e.g. 144 B for d=128).
+ * Reads slots [0..n_tokens-1] of physical block `block_idx` for each KV head h and writes
+ * err_ratio[t, h] with zero host KV copy and zero extra scratch.
+ * Layout size is fixed at 80 bytes.
+ */
+struct Hix2KvO1FwDeltaKvBlockArgs {
+    uint64_t kv_pool_va;     /* paged KV pool base VA for this layer */
+    uint64_t state_s_va;     /* [n_kv_heads, d_k, d_v] f32 */
+    uint64_t norm_z_va;      /* [n_kv_heads, d_k] f32 */
+    uint64_t err_ratio_va;   /* optional [n_tokens, n_kv_heads] f32 */
+    uint32_t block_idx;      /* physical block index in kv_pool_va */
+    uint32_t n_tokens;       /* 1..block_size (typically 1..16) */
+    uint32_t block_size;     /* paged KV block size (16) */
+    uint32_t n_kv_heads;
+    uint32_t d_k;            /* 1..HIX2_KVO1_MAX_HEAD_DIM (mult of 32 for INT8_PER32) */
+    uint32_t d_v;            /* 1..HIX2_KVO1_MAX_HEAD_DIM (mult of 32 for INT8_PER32) */
+    uint32_t kv_mode;        /* HIX2_KV_MODE_FP16 (0) or HIX2_KV_MODE_INT8_PER32 (1) */
+    float    gamma;
+    float    eta;
+    float    trust_max_norm;
+    float    eps;
+    uint32_t flags;
+};
+
 #ifndef __METAL_VERSION__
 #ifdef __cplusplus
 static_assert(sizeof(struct Hix2KvO1SalienceArgs) == 104, "Hix2KvO1SalienceArgs must be 104 bytes");
 static_assert(sizeof(struct Hix2KvO1FwDeltaArgs) == 80, "Hix2KvO1FwDeltaArgs must be 80 bytes");
 static_assert(sizeof(struct Hix2KvO1FwQueryFuseArgs) == 80, "Hix2KvO1FwQueryFuseArgs must be 80 bytes");
+static_assert(sizeof(struct Hix2KvO1FwDeltaKvBlockArgs) == 80, "Hix2KvO1FwDeltaKvBlockArgs must be 80 bytes");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct Hix2KvO1SalienceArgs) == 104, "Hix2KvO1SalienceArgs must be 104 bytes");
 _Static_assert(sizeof(struct Hix2KvO1FwDeltaArgs) == 80, "Hix2KvO1FwDeltaArgs must be 80 bytes");
 _Static_assert(sizeof(struct Hix2KvO1FwQueryFuseArgs) == 80, "Hix2KvO1FwQueryFuseArgs must be 80 bytes");
+_Static_assert(sizeof(struct Hix2KvO1FwDeltaKvBlockArgs) == 80, "Hix2KvO1FwDeltaKvBlockArgs must be 80 bytes");
 #endif
 
 #ifdef __cplusplus

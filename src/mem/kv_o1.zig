@@ -21,6 +21,9 @@ pub const KV_BLOCK_SIZE: usize = kv_pager.BLOCK_SIZE;
 pub const SAL_FLAG_EXT_BOOST: u32 = 1 << 0;
 pub const SAL_FLAG_READ_ONLY_EMA: u32 = 1 << 1;
 
+pub const KV_MODE_FP16: u32 = @backingInt(kv_pager.KvCacheMode.fp16);
+pub const KV_MODE_INT8_PER32: u32 = @backingInt(kv_pager.KvCacheMode.int8_per32);
+
 /// Matches `struct Hix2KvO1SalienceArgs` in `abi/common/hix2_kv_o1_abi.h` (104 bytes).
 pub const SalienceArgs = extern struct {
     logits_va: u64 = 0,
@@ -80,10 +83,31 @@ pub const FwQueryFuseArgs = extern struct {
     pad0: u32 = 0,
 };
 
+/// Matches `struct Hix2KvO1FwDeltaKvBlockArgs` in `abi/common/hix2_kv_o1_abi.h` (80 bytes).
+pub const FwDeltaKvBlockArgs = extern struct {
+    kv_pool_va: u64 = 0,
+    state_s_va: u64 = 0,
+    norm_z_va: u64 = 0,
+    err_ratio_va: u64 = 0,
+    block_idx: u32 = 0,
+    n_tokens: u32 = 0,
+    block_size: u32 = KV_BLOCK_SIZE,
+    n_kv_heads: u32 = 0,
+    d_k: u32 = 0,
+    d_v: u32 = 0,
+    kv_mode: u32 = KV_MODE_INT8_PER32,
+    gamma: f32 = 0.999,
+    eta: f32 = 0.5,
+    trust_max_norm: f32 = 2.0,
+    eps: f32 = 1e-6,
+    flags: u32 = 0,
+};
+
 comptime {
     if (@sizeOf(SalienceArgs) != 104) @compileError("SalienceArgs must be 104 bytes");
     if (@sizeOf(FwDeltaArgs) != 80) @compileError("FwDeltaArgs must be 80 bytes");
     if (@sizeOf(FwQueryFuseArgs) != 80) @compileError("FwQueryFuseArgs must be 80 bytes");
+    if (@sizeOf(FwDeltaKvBlockArgs) != 80) @compileError("FwDeltaKvBlockArgs must be 80 bytes");
 }
 
 pub const EscalationDecision = enum(u8) {
@@ -360,6 +384,17 @@ pub const KvO1SpillGuard = struct {
         }
     }
 
+    pub fn recordEvictedSalientBlock(self: *KvO1SpillGuard, first_token_pos: u64, n_tokens: usize, cfg: KvO1Config) void {
+        if (n_tokens == 0) return;
+        self.evicted_salient_count += n_tokens;
+        self.reason.pinned_evicted = true;
+        const pressure = self.evictionPressure(cfg);
+        if (pressure >= cfg.spill_eviction_pressure_threshold) {
+            self.reason.eviction_pressure = true;
+            self.markEscalated(first_token_pos);
+        }
+    }
+
     pub fn recordFwErrorRatio(self: *KvO1SpillGuard, err_ratio: f32, token_pos: u64, cfg: KvO1Config) void {
         const clamped = if (std.math.isFinite(err_ratio) and err_ratio >= 0.0) err_ratio else 1.0e6;
         self.last_err_ratio = clamped;
@@ -491,6 +526,65 @@ pub fn dequantizeInt8Per32(src_bytes: []const u8, dst_f32: []f32) void {
         for (0..32) |i| {
             const q_i8: i8 = @bitCast(src_bytes[base + i]);
             dst_f32[base + i] = @as(f32, @floatFromInt(q_i8)) * scale;
+        }
+    }
+}
+
+/// Group-32 affine `(f16 scale, f16 zero)` quantization matching `hix2_kv_quant_group32_write`
+/// in `kernels/hip/common/hix2_common.h` and `glimmer_ops.hip/glimmer_ops.metal` (144 B for d=128).
+pub fn quantizeInt8Per32AffineF16(src_f16: []const u16, dst_bytes: []u8) void {
+    const dim = src_f16.len;
+    std.debug.assert((dim % 32) == 0);
+    const n_groups = dim / 32;
+    std.debug.assert(dst_bytes.len == dim + 4 * n_groups);
+    const meta_bytes = dst_bytes[dim..];
+    var g: usize = 0;
+    while (g < n_groups) : (g += 1) {
+        const base = g * 32;
+        var lo: f32 = @floatCast(@as(f16, @bitCast(src_f16[base])));
+        var hi: f32 = lo;
+        for (1..32) |i| {
+            const v: f32 = @floatCast(@as(f16, @bitCast(src_f16[base + i])));
+            lo = @min(lo, v);
+            hi = @max(hi, v);
+        }
+        const zero: f32 = 0.5 * (lo + hi);
+        const scale: f32 = @max((hi - lo) * (1.0 / 254.0), 1.0e-6);
+        const s_h: u16 = @bitCast(@as(f16, @floatCast(scale)));
+        const z_h: u16 = @bitCast(@as(f16, @floatCast(zero)));
+        const meta_word: u32 = @as(u32, s_h) | (@as(u32, z_h) << 16);
+        std.mem.writeInt(u32, meta_bytes[g * 4 ..][0..4], meta_word, .little);
+        const s_q: f32 = @floatCast(@as(f16, @bitCast(s_h)));
+        const z_q: f32 = @floatCast(@as(f16, @bitCast(z_h)));
+        for (0..32) |i| {
+            const v: f32 = @floatCast(@as(f16, @bitCast(src_f16[base + i])));
+            const qi_f = @round((v - z_q) / s_q);
+            const qi_c = std.math.clamp(qi_f, -127.0, 127.0);
+            const qi: i8 = @intFromFloat(qi_c);
+            dst_bytes[base + i] = @bitCast(qi);
+        }
+    }
+}
+
+/// Group-32 affine `(f16 scale, f16 zero)` dequantization matching `glimmer_dequant_kv_group32`
+/// and `kvo1_read_kv_elem_f32` (`val = q * sc + zp`).
+pub fn dequantizeInt8Per32AffineF16(src_bytes: []const u8, dst_f32: []f32) void {
+    const dim = dst_f32.len;
+    std.debug.assert((dim % 32) == 0);
+    const n_groups = dim / 32;
+    std.debug.assert(src_bytes.len == dim + 4 * n_groups);
+    const meta_bytes = src_bytes[dim..];
+    var g: usize = 0;
+    while (g < n_groups) : (g += 1) {
+        const base = g * 32;
+        const meta_word = std.mem.readInt(u32, meta_bytes[g * 4 ..][0..4], .little);
+        const s_h: u16 = @intCast(meta_word & 0xFFFF);
+        const z_h: u16 = @intCast(meta_word >> 16);
+        const sc: f32 = @floatCast(@as(f16, @bitCast(s_h)));
+        const zp: f32 = @floatCast(@as(f16, @bitCast(z_h)));
+        for (0..32) |i| {
+            const q_i8: i8 = @bitCast(src_bytes[base + i]);
+            dst_f32[base + i] = @as(f32, @floatFromInt(q_i8)) * sc + zp;
         }
     }
 }
@@ -629,6 +723,121 @@ pub fn fwDeltaUpdateSingleHeadCpu(
         norm_z[i] = gamma * norm_z[i] + z_delta * phi[i];
     }
     return err_norm / @max(v_norm, eps);
+}
+
+/// CPU reference matching `hix2_kvo1_fw_delta_update_kv_block` (FP16 & affine-f16 INT8_PER32).
+pub fn fwDeltaUpdateKvBlockCpu(
+    kv_pool_bytes: []const u8,
+    block_idx: u32,
+    n_tokens: u32,
+    block_size: u32,
+    n_kv_heads: u32,
+    d_k: u32,
+    d_v: u32,
+    kv_mode: u32,
+    state_s: []f32,
+    norm_z: []f32,
+    err_ratio_out: ?[]f32,
+    gamma: f32,
+    eta: f32,
+    trust_max_norm: f32,
+    eps_in: f32,
+) void {
+    if (n_tokens == 0 or block_size == 0 or n_tokens > block_size or n_kv_heads == 0) return;
+    if (d_k == 0 or d_k > MAX_HEAD_DIM or d_v == 0 or d_v > MAX_HEAD_DIM) return;
+    if (kv_mode != KV_MODE_FP16 and kv_mode != KV_MODE_INT8_PER32) return;
+    if (kv_mode == KV_MODE_INT8_PER32 and ((d_k & 31) != 0 or (d_v & 31) != 0)) return;
+
+    const eps = @max(eps_in, 1e-12);
+    const dk: usize = d_k;
+    const dv: usize = d_v;
+    const n_h: usize = n_kv_heads;
+    const bs: usize = block_size;
+    const k_rec_bytes: usize = if (kv_mode == KV_MODE_FP16) dk * 2 else dk + (dk / 32) * 4;
+    const v_rec_bytes: usize = if (kv_mode == KV_MODE_FP16) dv * 2 else dv + (dv / 32) * 4;
+    const pool_recs: usize = n_h * bs;
+    const k_pool_bytes: usize = pool_recs * k_rec_bytes;
+    const block_bytes: usize = k_pool_bytes + pool_recs * v_rec_bytes;
+    const blk_base: usize = @as(usize, block_idx) * block_bytes;
+
+    var k_f32: [MAX_HEAD_DIM]f32 = undefined;
+    var v_f32: [MAX_HEAD_DIM]f32 = undefined;
+    var phi: [MAX_HEAD_DIM]f32 = undefined;
+    var err_buf: [MAX_HEAD_DIM]f32 = undefined;
+
+    for (0..n_h) |h| {
+        const s_slice = state_s[h * dk * dv ..][0 .. dk * dv];
+        const z_slice = norm_z[h * dk ..][0..dk];
+        const k_head_base = blk_base + h * bs * k_rec_bytes;
+        const v_head_base = blk_base + k_pool_bytes + h * bs * v_rec_bytes;
+
+        for (0..n_tokens) |t| {
+            const k_rec = kv_pool_bytes[k_head_base + t * k_rec_bytes ..][0..k_rec_bytes];
+            const v_rec = kv_pool_bytes[v_head_base + t * v_rec_bytes ..][0..v_rec_bytes];
+            if (kv_mode == KV_MODE_FP16) {
+                for (0..dk) |i| {
+                    const bits = std.mem.readInt(u16, k_rec[i * 2 ..][0..2], .little);
+                    k_f32[i] = @floatCast(@as(f16, @bitCast(bits)));
+                }
+                for (0..dv) |j| {
+                    const bits = std.mem.readInt(u16, v_rec[j * 2 ..][0..2], .little);
+                    v_f32[j] = @floatCast(@as(f16, @bitCast(bits)));
+                }
+            } else {
+                dequantizeInt8Per32AffineF16(k_rec, k_f32[0..dk]);
+                dequantizeInt8Per32AffineF16(v_rec, v_f32[0..dv]);
+            }
+
+            var phi_sq: f32 = 0.0;
+            for (0..dk) |i| {
+                const p = phiPositive(k_f32[i]);
+                phi[i] = p;
+                phi_sq += p * p;
+            }
+            const inv_phi = 1.0 / @sqrt(phi_sq + eps);
+            var z_dot: f32 = 0.0;
+            for (0..dk) |i| {
+                phi[i] *= inv_phi;
+                z_dot += phi[i] * (gamma * z_slice[i]);
+            }
+
+            var err_sq: f32 = 0.0;
+            var v_sq: f32 = 0.0;
+            for (0..dv) |j| {
+                var pred: f32 = 0.0;
+                for (0..dk) |i| {
+                    pred += phi[i] * s_slice[i * dv + j];
+                }
+                const ej = v_f32[j] - gamma * pred;
+                err_buf[j] = ej;
+                err_sq += ej * ej;
+                v_sq += v_f32[j] * v_f32[j];
+            }
+
+            const err_norm = @sqrt(err_sq);
+            const v_norm = @sqrt(v_sq);
+            const eta_eff: f32 = if (trust_max_norm > 0.0 and eta * err_norm > trust_max_norm)
+                trust_max_norm / @max(err_norm, eps)
+            else
+                eta;
+            const eta_z = std.math.clamp(eta_eff, 0.0, 1.0);
+            if (err_ratio_out) |ep| {
+                ep[t * n_h + h] = err_norm / @max(v_norm, eps);
+            }
+
+            for (0..dk) |i| {
+                const row = s_slice[i * dv ..][0..dv];
+                const pi = phi[i];
+                for (0..dv) |j| {
+                    row[j] = gamma * row[j] + (eta_eff * err_buf[j]) * pi;
+                }
+            }
+            const z_delta = eta_z * (1.0 - z_dot);
+            for (0..dk) |i| {
+                z_slice[i] = gamma * z_slice[i] + z_delta * phi[i];
+            }
+        }
+    }
 }
 
 /// CPU reference matching `hix2_kvo1_fw_query_fuse_f16` for one query head.
@@ -1375,6 +1584,13 @@ pub const KvO1Mode = enum(u2) {
     active_fuse = 2,
 };
 
+pub const Tier0BlockSplit = struct {
+    total_blocks: u32,
+    sink_blocks: u32,
+    pinned_blocks: u32,
+    window_blocks: u32,
+};
+
 pub const KvO1EngineOptions = struct {
     mode: KvO1Mode = .off,
     sink_tokens: usize = 4,
@@ -1400,6 +1616,71 @@ pub const KvO1EngineOptions = struct {
     max_delta_tiles: u32 = 4,
     max_logit_rows: u32 = 16,
     fuse_during_prefill: bool = false,
+    tier0_budget_tokens: u32 = 4096,
+    tier0_reserve_blocks: u32 = 0,
+
+    pub const MIN_TIER0_BUDGET_TOKENS: u32 = 256;
+    pub const TIER0_STAGING_BLOCKS: u32 = 2;
+
+    /// Builds `KvO1EngineOptions` from a Tier-0 token budget rounded to 16-token blocks
+    /// (minimum 256 tokens), auto-splitting into `[sink | pinned (~25%) | recent_window]`.
+    pub fn fromBudget(mode: KvO1Mode, budget_tokens: u32) KvO1EngineOptions {
+        const clamped = @max(MIN_TIER0_BUDGET_TOKENS, budget_tokens);
+        const total_blks: u32 = std.math.divCeil(u32, clamped, KV_BLOCK_SIZE) catch (MIN_TIER0_BUDGET_TOKENS / KV_BLOCK_SIZE);
+        const sink_blks: u32 = @max(@as(u32, 1), @min(@as(u32, 4), total_blks / 4));
+        const pinned_blks: u32 = @max(@as(u32, 1), total_blks / 4);
+        const window_blks: u32 = total_blks - sink_blks - pinned_blks;
+        return .{
+            .mode = mode,
+            .sink_tokens = @as(usize, sink_blks) * KV_BLOCK_SIZE,
+            .salience_cap = @as(usize, pinned_blks) * KV_BLOCK_SIZE,
+            .recent_window = @as(usize, window_blks) * KV_BLOCK_SIZE,
+            .tier0_budget_tokens = total_blks * @as(u32, KV_BLOCK_SIZE),
+        };
+    }
+
+    pub fn tier0Blocks(self: KvO1EngineOptions) u32 {
+        const clamped = @max(MIN_TIER0_BUDGET_TOKENS, self.tier0_budget_tokens);
+        return std.math.divCeil(u32, clamped, KV_BLOCK_SIZE) catch (MIN_TIER0_BUDGET_TOKENS / KV_BLOCK_SIZE);
+    }
+
+    pub fn tier0BlockSplit(self: KvO1EngineOptions) Tier0BlockSplit {
+        const total_blks = self.tier0Blocks();
+        const bs: usize = KV_BLOCK_SIZE;
+        if (self.sink_tokens >= bs and
+            (self.sink_tokens % bs) == 0 and
+            (self.salience_cap % bs) == 0 and
+            (self.recent_window % bs) == 0 and
+            (self.sink_tokens + self.salience_cap + self.recent_window) == @as(usize, total_blks) * bs and
+            self.recent_window >= bs)
+        {
+            return .{
+                .total_blocks = total_blks,
+                .sink_blocks = @intCast(self.sink_tokens / bs),
+                .pinned_blocks = @intCast(self.salience_cap / bs),
+                .window_blocks = @intCast(self.recent_window / bs),
+            };
+        }
+        const sink_blks: u32 = @max(@as(u32, 1), @min(@as(u32, 4), total_blks / 4));
+        const pinned_blks: u32 = @max(@as(u32, 1), total_blks / 4);
+        const window_blks: u32 = total_blks - sink_blks - pinned_blks;
+        return .{
+            .total_blocks = total_blks,
+            .sink_blocks = sink_blks,
+            .pinned_blocks = pinned_blks,
+            .window_blocks = window_blks,
+        };
+    }
+
+    /// Total physical global blocks allocated per active sequence in true-O(1) `.active_fuse` mode:
+    /// `tier0_blocks + chunk_headroom + staging_blocks (+ optional tier2_reserve)`.
+    pub fn perSeqTier0Blocks(self: KvO1EngineOptions, max_chunk: u32) u32 {
+        const chunk_headroom: u32 = if (max_chunk == 0)
+            1
+        else
+            (std.math.divCeil(u32, max_chunk, KV_BLOCK_SIZE) catch 1);
+        return self.tier0Blocks() + chunk_headroom + TIER0_STAGING_BLOCKS + self.tier0_reserve_blocks;
+    }
 
     pub fn validate(self: KvO1EngineOptions) !void {
         if (self.mode == .off) return;
@@ -1456,12 +1737,14 @@ pub const KvO1EngineOptions = struct {
 pub const KvO1Kernels = struct {
     salience_score: hal.KernelDesc,
     fw_delta_update: hal.KernelDesc,
+    fw_delta_update_kv_block: hal.KernelDesc,
     fw_query_fuse: hal.KernelDesc,
 
     pub fn fromModule(device: hal.DeviceHAL, mod: hal.ModuleHandle) !KvO1Kernels {
         return .{
             .salience_score = try device.getKernel(mod, "hix2_kvo1_salience_score_f32"),
             .fw_delta_update = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_f16"),
+            .fw_delta_update_kv_block = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_kv_block"),
             .fw_query_fuse = try device.getKernel(mod, "hix2_kvo1_fw_query_fuse_f16"),
         };
     }
@@ -1482,6 +1765,311 @@ pub const KvO1Kernels = struct {
     }
 };
 
+/// Per-sequence bounded O(1) Tier-0 block tracker maintaining chronological logical layout
+/// `[sink_blocks | pinned_blocks | window_blocks]` (+ optional partial tail block).
+/// Pinned blocks use a binary min-salience heap (tie-broken by oldest `first_token_pos`) so
+/// high-salience needles survive across 262K+ streams while zero blocks are evicted while
+/// `completedBlocks() <= budget_blocks` (`z == 0` => exact passthrough).
+pub const KvO1Tier0Tracker = struct {
+    pub const BlockEntry = struct {
+        first_token_pos: u64 = 0,
+        max_salience: f32 = 0.0,
+        heap_pos: u32 = 0,
+    };
+
+    pub const EvictionPlan = struct {
+        victim_lb: u32,
+        victim_first_token_pos: u64,
+        victim_max_salience: f32,
+        displaced_pinned: bool,
+        salient_evicted: bool,
+        pinned_victim_idx: u32,
+    };
+
+    allocator: std.mem.Allocator,
+    split: Tier0BlockSplit,
+    sink_blocks: []BlockEntry,
+    sink_len: u32 = 0,
+    pinned_blocks: []BlockEntry,
+    pinned_heap: []u32,
+    pinned_len: u32 = 0,
+    window_blocks: []BlockEntry,
+    window_head: usize = 0,
+    window_len: u32 = 0,
+    tail_first_token_pos: u64 = 0,
+    tail_max_salience: f32 = 0.0,
+    tail_tokens: u32 = 0,
+    evicted_blocks: u64 = 0,
+    evicted_salient_blocks: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, split: Tier0BlockSplit, max_extra_blocks: u32) !KvO1Tier0Tracker {
+        if (split.total_blocks == 0 or split.sink_blocks + split.pinned_blocks + split.window_blocks != split.total_blocks) {
+            return error.InvalidConfig;
+        }
+        const sink = try allocator.alloc(BlockEntry, split.sink_blocks);
+        errdefer allocator.free(sink);
+        const pinned = try allocator.alloc(BlockEntry, split.pinned_blocks);
+        errdefer allocator.free(pinned);
+        const heap = try allocator.alloc(u32, split.pinned_blocks);
+        errdefer allocator.free(heap);
+        const win_cap: usize = @as(usize, split.window_blocks) + @as(usize, @max(max_extra_blocks, 1));
+        const window = try allocator.alloc(BlockEntry, win_cap);
+        errdefer allocator.free(window);
+        @memset(sink, .{});
+        @memset(pinned, .{});
+        @memset(heap, 0);
+        @memset(window, .{});
+        return .{
+            .allocator = allocator,
+            .split = split,
+            .sink_blocks = sink,
+            .pinned_blocks = pinned,
+            .pinned_heap = heap,
+            .window_blocks = window,
+        };
+    }
+
+    pub fn deinit(self: *KvO1Tier0Tracker) void {
+        self.allocator.free(self.window_blocks);
+        self.allocator.free(self.pinned_heap);
+        self.allocator.free(self.pinned_blocks);
+        self.allocator.free(self.sink_blocks);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *KvO1Tier0Tracker) void {
+        self.sink_len = 0;
+        self.pinned_len = 0;
+        self.window_head = 0;
+        self.window_len = 0;
+        self.tail_first_token_pos = 0;
+        self.tail_max_salience = 0.0;
+        self.tail_tokens = 0;
+        self.evicted_blocks = 0;
+        self.evicted_salient_blocks = 0;
+    }
+
+    pub fn completedBlocks(self: *const KvO1Tier0Tracker) u32 {
+        return self.sink_len + self.pinned_len + self.window_len;
+    }
+
+    pub fn tailTokens(self: *const KvO1Tier0Tracker) u32 {
+        return self.tail_tokens;
+    }
+
+    pub fn activeLogicalTokens(self: *const KvO1Tier0Tracker) u32 {
+        return self.completedBlocks() * @as(u32, KV_BLOCK_SIZE) + self.tail_tokens;
+    }
+
+    pub fn shouldEvict(self: *const KvO1Tier0Tracker) bool {
+        return self.completedBlocks() > self.split.total_blocks;
+    }
+
+    fn entryLess(a: BlockEntry, b: BlockEntry) bool {
+        if (a.max_salience != b.max_salience) return a.max_salience < b.max_salience;
+        return a.first_token_pos < b.first_token_pos;
+    }
+
+    fn heapSwap(self: *KvO1Tier0Tracker, hp_a: u32, hp_b: u32) void {
+        const ia = self.pinned_heap[hp_a];
+        const ib = self.pinned_heap[hp_b];
+        self.pinned_heap[hp_a] = ib;
+        self.pinned_heap[hp_b] = ia;
+        self.pinned_blocks[ia].heap_pos = hp_b;
+        self.pinned_blocks[ib].heap_pos = hp_a;
+    }
+
+    fn heapSiftUp(self: *KvO1Tier0Tracker, start: u32) void {
+        var cur = start;
+        while (cur > 0) {
+            const parent = (cur - 1) / 2;
+            if (entryLess(self.pinned_blocks[self.pinned_heap[cur]], self.pinned_blocks[self.pinned_heap[parent]])) {
+                self.heapSwap(cur, parent);
+                cur = parent;
+            } else break;
+        }
+    }
+
+    fn heapSiftDown(self: *KvO1Tier0Tracker, start: u32) void {
+        var cur = start;
+        while (true) {
+            const left = cur * 2 + 1;
+            if (left >= self.pinned_len) break;
+            const right = left + 1;
+            var best = left;
+            if (right < self.pinned_len and
+                entryLess(self.pinned_blocks[self.pinned_heap[right]], self.pinned_blocks[self.pinned_heap[left]]))
+            {
+                best = right;
+            }
+            if (entryLess(self.pinned_blocks[self.pinned_heap[best]], self.pinned_blocks[self.pinned_heap[cur]])) {
+                self.heapSwap(cur, best);
+                cur = best;
+            } else break;
+        }
+    }
+
+    fn windowAt(self: *const KvO1Tier0Tracker, idx: usize) BlockEntry {
+        return self.window_blocks[(self.window_head + idx) % self.window_blocks.len];
+    }
+
+    fn pushWindow(self: *KvO1Tier0Tracker, entry: BlockEntry) void {
+        std.debug.assert(self.window_len < self.window_blocks.len);
+        const dst = (self.window_head + self.window_len) % self.window_blocks.len;
+        self.window_blocks[dst] = entry;
+        self.window_len += 1;
+    }
+
+    fn popWindowFront(self: *KvO1Tier0Tracker) BlockEntry {
+        std.debug.assert(self.window_len > 0);
+        const e = self.window_blocks[self.window_head];
+        self.window_head = (self.window_head + 1) % self.window_blocks.len;
+        self.window_len -= 1;
+        return e;
+    }
+
+    fn pushPinned(self: *KvO1Tier0Tracker, entry_in: BlockEntry) void {
+        std.debug.assert(self.pinned_len < self.split.pinned_blocks);
+        const idx = self.pinned_len;
+        var entry = entry_in;
+        entry.heap_pos = idx;
+        self.pinned_blocks[idx] = entry;
+        self.pinned_heap[idx] = idx;
+        self.pinned_len += 1;
+        self.heapSiftUp(idx);
+    }
+
+    pub fn advanceToken(self: *KvO1Tier0Tracker, actual_pos: u64, salience: f32) void {
+        self.advanceTokenEx(actual_pos, salience, 0.0);
+    }
+
+    pub fn advanceTokenEx(self: *KvO1Tier0Tracker, actual_pos: u64, salience: f32, ext_boost: f32) void {
+        const s_raw = (if (std.math.isFinite(salience)) @max(0.0, salience) else 0.0) +
+            (if (std.math.isFinite(ext_boost)) @max(0.0, ext_boost) else 0.0);
+        if (self.tail_tokens == 0) {
+            self.tail_first_token_pos = actual_pos;
+            self.tail_max_salience = s_raw;
+        } else {
+            self.tail_max_salience = @max(self.tail_max_salience, s_raw);
+        }
+        self.tail_tokens += 1;
+        if (self.tail_tokens < KV_BLOCK_SIZE) return;
+
+        const completed = BlockEntry{
+            .first_token_pos = self.tail_first_token_pos,
+            .max_salience = self.tail_max_salience,
+        };
+        self.tail_tokens = 0;
+        self.tail_max_salience = 0.0;
+
+        if (self.sink_len < self.split.sink_blocks) {
+            self.sink_blocks[self.sink_len] = completed;
+            self.sink_len += 1;
+            return;
+        }
+
+        self.pushWindow(completed);
+        while (self.pinned_len < self.split.pinned_blocks and self.window_len > self.split.window_blocks) {
+            const aged = self.popWindowFront();
+            self.pushPinned(aged);
+        }
+    }
+
+    /// Selects the next victim block without mutating tracker state so GPU
+    /// `fw_delta_update_kv_block` can execute and pass telemetry checks first.
+    pub fn planEviction(self: *const KvO1Tier0Tracker, pin_threshold: f32) ?EvictionPlan {
+        if (!self.shouldEvict() or self.window_len == 0) return null;
+        const aged = self.windowAt(0);
+        if (self.split.pinned_blocks > 0 and self.pinned_len == self.split.pinned_blocks) {
+            const weakest_idx = self.pinned_heap[0];
+            const weakest = self.pinned_blocks[weakest_idx];
+            if (aged.max_salience > weakest.max_salience) {
+                return .{
+                    .victim_lb = self.split.sink_blocks + weakest_idx,
+                    .victim_first_token_pos = weakest.first_token_pos,
+                    .victim_max_salience = weakest.max_salience,
+                    .displaced_pinned = true,
+                    .salient_evicted = (weakest.max_salience >= pin_threshold),
+                    .pinned_victim_idx = weakest_idx,
+                };
+            }
+        }
+        return .{
+            .victim_lb = self.split.sink_blocks + self.pinned_len,
+            .victim_first_token_pos = aged.first_token_pos,
+            .victim_max_salience = aged.max_salience,
+            .displaced_pinned = false,
+            .salient_evicted = (aged.max_salience >= pin_threshold),
+            .pinned_victim_idx = 0,
+        };
+    }
+
+    /// Commits a previously planned eviction after GPU `fw_delta_update_kv_block` has completed
+    /// and passed fail-closed error checks. Keeps `[sink | pinned | window]` strictly chronological.
+    pub fn commitEviction(self: *KvO1Tier0Tracker, plan: EvictionPlan) void {
+        if (plan.displaced_pinned) {
+            const aged = self.popWindowFront();
+            const v_idx = plan.pinned_victim_idx;
+            std.debug.assert(v_idx < self.pinned_len);
+            const victim_hp = self.pinned_blocks[v_idx].heap_pos;
+            if (v_idx + 1 < self.pinned_len) {
+                std.mem.copyForwards(
+                    BlockEntry,
+                    self.pinned_blocks[v_idx .. self.pinned_len - 1],
+                    self.pinned_blocks[v_idx + 1 .. self.pinned_len],
+                );
+            }
+            const last_idx = self.pinned_len - 1;
+            self.pinned_blocks[last_idx] = aged;
+            for (0..self.pinned_len) |h| {
+                if (self.pinned_heap[h] > v_idx) self.pinned_heap[h] -= 1;
+            }
+            self.pinned_heap[victim_hp] = last_idx;
+            self.pinned_blocks[last_idx].heap_pos = victim_hp;
+            self.heapSiftUp(victim_hp);
+            self.heapSiftDown(victim_hp);
+        } else {
+            _ = self.popWindowFront();
+        }
+        self.evicted_blocks += 1;
+        if (plan.salient_evicted) self.evicted_salient_blocks += 1;
+    }
+
+    pub fn containsTokenPos(self: *const KvO1Tier0Tracker, token_pos: u64) bool {
+        const bs: u64 = KV_BLOCK_SIZE;
+        for (self.sink_blocks[0..self.sink_len]) |b| {
+            if (token_pos >= b.first_token_pos and token_pos < b.first_token_pos + bs) return true;
+        }
+        for (self.pinned_blocks[0..self.pinned_len]) |b| {
+            if (token_pos >= b.first_token_pos and token_pos < b.first_token_pos + bs) return true;
+        }
+        for (0..self.window_len) |i| {
+            const b = self.windowAt(i);
+            if (token_pos >= b.first_token_pos and token_pos < b.first_token_pos + bs) return true;
+        }
+        if (self.tail_tokens > 0 and
+            token_pos >= self.tail_first_token_pos and
+            token_pos < self.tail_first_token_pos + self.tail_tokens)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    pub fn verifyHeapInvariant(self: *const KvO1Tier0Tracker) bool {
+        for (0..self.pinned_len) |hp| {
+            const idx = self.pinned_heap[hp];
+            if (idx >= self.pinned_len) return false;
+            if (self.pinned_blocks[idx].heap_pos != hp) return false;
+            if (hp > 0) {
+                const parent = (hp - 1) / 2;
+                if (entryLess(self.pinned_blocks[idx], self.pinned_blocks[self.pinned_heap[parent]])) return false;
+            }
+        }
+        return true;
+    }
+};
+
 pub const DEVICE_ALIGN: usize = 256;
 
 pub const KvO1DeviceLayout = struct {
@@ -1499,6 +2087,8 @@ pub const KvO1DeviceLayout = struct {
     out_surp_off: usize,
     out_marg_off: usize,
     out_top1_off: usize,
+    rope_pos_off: usize,
+    rope_pos_cap: usize,
     total_bytes: usize,
 };
 
@@ -1560,6 +2150,13 @@ pub fn computeDeviceLayoutEx(
     const out_top1_off = off;
     off += std.mem.alignForward(usize, lr * @sizeOf(u32), DEVICE_ALIGN);
 
+    const rope_cap: usize = @max(
+        @as(usize, @max(max_delta_chunk, 1)) * @as(usize, @max(max_delta_tiles, 1)),
+        lr,
+    );
+    const rope_pos_off = off;
+    off += std.mem.alignForward(usize, rope_cap * @sizeOf(u32), DEVICE_ALIGN);
+
     return .{
         .state_s_off = state_s_off,
         .state_s_slot_bytes = s_slot_bytes,
@@ -1575,6 +2172,8 @@ pub fn computeDeviceLayoutEx(
         .out_surp_off = out_surp_off,
         .out_marg_off = out_marg_off,
         .out_top1_off = out_top1_off,
+        .rope_pos_off = rope_pos_off,
+        .rope_pos_cap = rope_cap,
         .total_bytes = @max(off, DEVICE_ALIGN),
     };
 }
@@ -1842,9 +2441,11 @@ pub const KvO1RuntimeStats = struct {
     total_escalations: u64,
     last_max_err_ratio: f32,
     last_salience: f32,
+    tier0_evicted_blocks: u64 = 0,
+    tier0_active_tokens: u32 = 0,
 };
 
-/// Live GPU/CPU runtime for `KirKvO1` Phase 2 reusing Phase 1's audited
+/// Live GPU/CPU runtime for `KirKvO1` Phase 2/3 reusing audited
 /// `kv_o1_kir.hsaco` (RDNA1/2/3 Wave32) and `kv_o1_metal.metallib` (Metal 4/3.2).
 /// Strictly O(1) VRAM across `4K -> 262K+` and 100% AQL-graph capturable (zero
 /// host syncs inside submit helpers; telemetry readback occurs post-waitSignal).
@@ -1852,6 +2453,7 @@ pub const KvO1Runtime = struct {
     const SlotState = struct {
         guard: KvO1SpillGuard = .{},
         ring_meta: []SlotMeta,
+        tier0: ?KvO1Tier0Tracker = null,
         escalated: bool = false,
         tokens_seen: u64 = 0,
         sink_filled: usize = 0,
@@ -1954,14 +2556,25 @@ pub const KvO1Runtime = struct {
         const slots = try allocator.alloc(SlotState, max_seqs);
         errdefer allocator.free(slots);
         const meta_len = cfg.tier0Slots();
+        const tier0_split = opts.tier0BlockSplit();
+        const max_extra_blks: u32 = (std.math.divCeil(u32, @as(u32, @intCast(opts.max_delta_chunk * opts.max_delta_tiles)), KV_BLOCK_SIZE) catch 1) +
+            KvO1EngineOptions.TIER0_STAGING_BLOCKS + opts.tier0_reserve_blocks;
         var inited_slots: usize = 0;
         errdefer {
-            for (0..inited_slots) |si| allocator.free(slots[si].ring_meta);
+            for (0..inited_slots) |si| {
+                if (slots[si].tier0) |*t0| t0.deinit();
+                allocator.free(slots[si].ring_meta);
+            }
         }
         for (slots) |*sl| {
             const meta = try allocator.alloc(SlotMeta, meta_len);
+            errdefer allocator.free(meta);
             @memset(meta, SlotMeta{});
-            sl.* = .{ .ring_meta = meta };
+            const t0: ?KvO1Tier0Tracker = if (opts.mode == .active_fuse)
+                try KvO1Tier0Tracker.init(allocator, tier0_split, max_extra_blks)
+            else
+                null;
+            sl.* = .{ .ring_meta = meta, .tier0 = t0 };
             inited_slots += 1;
         }
 
@@ -1996,7 +2609,10 @@ pub const KvO1Runtime = struct {
     pub fn deinit(self: *KvO1Runtime) void {
         self.allocator.free(self.host_zero_chunk);
         self.allocator.free(self.host_err_scratch);
-        for (self.slots) |*sl| self.allocator.free(sl.ring_meta);
+        for (self.slots) |*sl| {
+            if (sl.tier0) |*t0| t0.deinit();
+            self.allocator.free(sl.ring_meta);
+        }
         self.allocator.free(self.slots);
         self.allocator.free(self.tracked_layer_map);
         self.device.freeMem(self.dev_buf);
@@ -2073,11 +2689,33 @@ pub const KvO1Runtime = struct {
         return self.dev_buf.va + self.layout.out_top1_off;
     }
 
+    pub fn ropePosVa(self: *const KvO1Runtime) u64 {
+        return self.dev_buf.va + self.layout.rope_pos_off;
+    }
+
+    pub fn uploadRopePos(self: *KvO1Runtime, pos_start: u32, m_tokens: u32) !void {
+        if (m_tokens == 0) return;
+        if (m_tokens > self.layout.rope_pos_cap) return error.InvalidConfig;
+        var stack_buf: [64]u32 = undefined;
+        const heap_buf: ?[]u32 = if (m_tokens > stack_buf.len) try self.allocator.alloc(u32, m_tokens) else null;
+        defer if (heap_buf) |hb| self.allocator.free(hb);
+        const dst = if (heap_buf) |hb| hb else stack_buf[0..m_tokens];
+        for (dst, 0..) |*p, t| p.* = pos_start + @as(u32, @intCast(t));
+        try self.device.copyH2D(self.dev_buf, self.layout.rope_pos_off, std.mem.sliceAsBytes(dst));
+    }
+
+    pub fn activeLogicalTokens(self: *const KvO1Runtime, seq_idx: usize) u32 {
+        if (seq_idx >= self.max_seqs) return 0;
+        const t0 = if (self.slots[seq_idx].tier0) |*tr| tr else return 0;
+        return t0.activeLogicalTokens();
+    }
+
     /// Resets both device fast-weight state and host spill guard for `seq_idx`.
     pub fn resetSlot(self: *KvO1Runtime, seq_idx: usize) !void {
         if (seq_idx >= self.max_seqs) return error.InvalidSlot;
         const sl = &self.slots[seq_idx];
         @memset(sl.ring_meta, SlotMeta{});
+        if (sl.tier0) |*t0| t0.reset();
         sl.guard.reset();
         sl.escalated = false;
         sl.tokens_seen = 0;
@@ -2320,20 +2958,174 @@ pub const KvO1Runtime = struct {
         }
     }
 
+    /// Launches `hix2_kvo1_fw_delta_update_kv_block` reading post-RoPE `(K, V)` directly from
+    /// `kv_pool_va` at physical block `block_idx` with zero host KV copy and zero extra scratch.
+    pub fn submitDeltaUpdateKvBlock(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        seq_idx: usize,
+        tracked_idx: usize,
+        kv_pool_va: u64,
+        block_idx: u32,
+        n_tokens: u32,
+        block_size: u32,
+        kv_mode: u32,
+        tile_idx: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (!self.isSlotActive(seq_idx) or tracked_idx >= self.cfg.num_layers or n_tokens == 0) return;
+        if (n_tokens > block_size or block_size == 0) return error.InvalidConfig;
+        if (tile_idx >= self.opts.max_delta_tiles) return error.DeltaTokensExceedTelemetryCap;
+        if (n_tokens > self.opts.max_delta_chunk) return error.DeltaTokensExceedTelemetryCap;
+        const args = FwDeltaKvBlockArgs{
+            .kv_pool_va = kv_pool_va,
+            .state_s_va = self.stateSVa(seq_idx, tracked_idx),
+            .norm_z_va = self.normZVa(seq_idx, tracked_idx),
+            .err_ratio_va = self.errRatioTileVa(tracked_idx, tile_idx),
+            .block_idx = block_idx,
+            .n_tokens = n_tokens,
+            .block_size = block_size,
+            .n_kv_heads = @intCast(self.cfg.num_kv_heads),
+            .d_k = @intCast(self.cfg.head_dim_k),
+            .d_v = @intCast(self.cfg.head_dim_v),
+            .kv_mode = kv_mode,
+            .gamma = self.cfg.gamma,
+            .eta = self.cfg.eta,
+            .trust_max_norm = self.cfg.trust_max_norm,
+            .eps = self.cfg.eps,
+            .flags = 0,
+        };
+        try self.device.submitKernelEx(
+            q,
+            self.kernels.fw_delta_update_kv_block,
+            .{ @intCast(self.cfg.num_kv_heads), 1, 1 },
+            .{ 128, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
+        self.total_delta_updates += 1;
+    }
+
+    /// Post-`waitSignal` telemetry readback for salience-only steps (Phase 3 Tier-0 `.active_fuse`,
+    /// where `fw_delta_update_kv_block` runs only on block eviction rather than every token).
+    pub fn syncSalienceOnly(
+        self: *KvO1Runtime,
+        seq_idx: usize,
+        n_logit_rows: u32,
+    ) !f32 {
+        if (seq_idx >= self.max_seqs) return error.InvalidSlot;
+        const sl = &self.slots[seq_idx];
+        if (n_logit_rows == 0 or n_logit_rows > self.opts.max_logit_rows) return 0.0;
+        const last_idx = @as(usize, n_logit_rows) - 1;
+        var sal: [1]f32 = .{0.0};
+        var surp: [1]f32 = .{0.0};
+        var marg: [1]f32 = .{0.0};
+        var top1: [1]u32 = .{0};
+        try self.device.copyD2H(std.mem.sliceAsBytes(&sal), self.dev_buf, self.layout.out_sal_off + last_idx * @sizeOf(f32));
+        try self.device.copyD2H(std.mem.sliceAsBytes(&surp), self.dev_buf, self.layout.out_surp_off + last_idx * @sizeOf(f32));
+        try self.device.copyD2H(std.mem.sliceAsBytes(&marg), self.dev_buf, self.layout.out_marg_off + last_idx * @sizeOf(f32));
+        try self.device.copyD2H(std.mem.sliceAsBytes(&top1), self.dev_buf, self.layout.out_top1_off + last_idx * @sizeOf(u32));
+        sl.last_salience = if (std.math.isFinite(sal[0])) sal[0] else 0.0;
+        sl.last_surprisal = if (std.math.isFinite(surp[0])) surp[0] else 0.0;
+        sl.last_margin = if (std.math.isFinite(marg[0])) marg[0] else 0.0;
+        sl.last_top1_id = top1[0];
+        self.last_salience = sl.last_salience;
+        if (n_logit_rows == 1) {
+            var ema_v: [1]f32 = .{0.0};
+            try self.device.copyD2H(std.mem.sliceAsBytes(&ema_v), self.dev_buf, self.layout.h_ema_off + seq_idx * @sizeOf(f32));
+            if (std.math.isFinite(ema_v[0])) {
+                sl.h_ema_host = ema_v[0];
+            } else {
+                sl.guard.reason.high_residual_error = true;
+                self.escalateSlot(seq_idx, sl.tokens_seen);
+            }
+        }
+        return sl.last_salience;
+    }
+
+    /// Post-`waitSignal` error-ratio check for an evicted block (`submitDeltaUpdateKvBlock`).
+    /// On high residual or non-finite values, marks the slot escalated so callers leave the
+    /// victim block intact (spilling into reserve if available).
+    pub fn syncEvictionTelemetry(
+        self: *KvO1Runtime,
+        seq_idx: usize,
+        victim_first_token_pos: u64,
+        n_tokens: u32,
+        tile_idx: u32,
+    ) !EscalationStatus {
+        if (seq_idx >= self.max_seqs) return error.InvalidSlot;
+        if (tile_idx >= self.opts.max_delta_tiles or n_tokens > self.opts.max_delta_chunk) {
+            return error.DeltaTokensExceedTelemetryCap;
+        }
+        const sl = &self.slots[seq_idx];
+        var max_err: f32 = 0.0;
+        var saw_non_finite = false;
+        const count = @as(usize, n_tokens) * self.cfg.num_kv_heads;
+        if (count > 0) {
+            const dst = self.host_err_scratch[0..count];
+            for (0..self.cfg.num_layers) |ti| {
+                try self.device.copyD2H(
+                    std.mem.sliceAsBytes(dst),
+                    self.dev_buf,
+                    self.layout.err_ratio_off +
+                        ti * self.layout.err_ratio_layer_bytes +
+                        @as(usize, tile_idx) * self.layout.err_ratio_tile_bytes,
+                );
+                for (dst) |ev| {
+                    if (!std.math.isFinite(ev) or ev < 0.0) {
+                        max_err = 1.0e6;
+                        saw_non_finite = true;
+                    } else if (ev > max_err) {
+                        max_err = ev;
+                    }
+                }
+            }
+        }
+        sl.last_err_ratio = max_err;
+        self.last_max_err_ratio = max_err;
+        sl.guard.recordFwErrorRatio(max_err, victim_first_token_pos, self.cfg);
+        if (saw_non_finite) {
+            sl.guard.reason.high_residual_error = true;
+            sl.guard.markEscalated(victim_first_token_pos);
+        }
+        const status = sl.guard.evaluateEscalation(self.cfg, victim_first_token_pos);
+        if (status.decision == .spill_to_pager and !sl.escalated) {
+            sl.escalated = true;
+            self.total_escalations += 1;
+        }
+        return status;
+    }
+
     /// Accounts for one cache-hit AQL graph replay whose kernels were captured
     /// earlier (so `total_*` telemetry reflects actual executions, not only captures).
     pub fn recordGraphReplay(self: *KvO1Runtime, mode: KvO1Mode, m_tokens: u32, has_logits: bool) void {
+        self.recordGraphReplayEx(mode, m_tokens, has_logits, false);
+    }
+
+    /// Extended replay accounting: when `tier0_eviction_mode == true`, `.active_fuse`
+    /// graphs do NOT execute per-token `fw_delta_update` (deltas run only on eviction).
+    pub fn recordGraphReplayEx(
+        self: *KvO1Runtime,
+        mode: KvO1Mode,
+        m_tokens: u32,
+        has_logits: bool,
+        tier0_eviction_mode: bool,
+    ) void {
         if (mode == .off or m_tokens == 0) return;
         const layers: u64 = self.cfg.num_layers;
-        const interleaved = (mode == .active_fuse and self.opts.fuse_during_prefill and m_tokens > 1);
+        const interleaved = (mode == .active_fuse and !tier0_eviction_mode and self.opts.fuse_during_prefill and m_tokens > 1);
         if (mode == .active_fuse and (m_tokens == 1 or self.opts.fuse_during_prefill)) {
             self.total_query_fuses += layers * @as(u64, m_tokens);
         }
-        const delta_launches: u64 = if (interleaved)
-            @as(u64, m_tokens)
-        else
-            (std.math.divCeil(u32, m_tokens, self.opts.max_delta_chunk) catch 1);
-        self.total_delta_updates += layers * delta_launches;
+        if (!(tier0_eviction_mode and mode == .active_fuse)) {
+            const delta_launches: u64 = if (interleaved)
+                @as(u64, m_tokens)
+            else
+                (std.math.divCeil(u32, m_tokens, self.opts.max_delta_chunk) catch 1);
+            self.total_delta_updates += layers * delta_launches;
+        }
         if (has_logits) self.total_salience_scores += 1;
     }
 
@@ -2716,11 +3508,18 @@ pub const KvO1Runtime = struct {
     pub fn stats(self: *const KvO1Runtime) KvO1RuntimeStats {
         var active_o1: usize = 0;
         var escalated: usize = 0;
+        var evicted_blks: u64 = 0;
+        var max_active_toks: u32 = 0;
         for (self.slots) |sl| {
             if (sl.escalated) {
                 escalated += 1;
             } else {
                 active_o1 += 1;
+            }
+            if (sl.tier0) |t0| {
+                evicted_blks += t0.evicted_blocks;
+                const at = t0.activeLogicalTokens();
+                if (at > max_active_toks) max_active_toks = at;
             }
         }
         return .{
@@ -2737,6 +3536,8 @@ pub const KvO1Runtime = struct {
             .total_escalations = self.total_escalations,
             .last_max_err_ratio = self.last_max_err_ratio,
             .last_salience = self.last_salience,
+            .tier0_evicted_blocks = evicted_blks,
+            .tier0_active_tokens = max_active_toks,
         };
     }
 };
@@ -3182,6 +3983,7 @@ const MockKvO1Hal = struct {
             .salience_score = mk(1),
             .fw_delta_update = mk(2),
             .fw_query_fuse = mk(3),
+            .fw_delta_update_kv_block = mk(4),
         };
     }
 
@@ -3312,6 +4114,48 @@ const MockKvO1Hal = struct {
                         a.gate_logit,
                         a.eps,
                     );
+                }
+            }
+        } else if (k.symbol_ptr == 4) {
+            var a: FwDeltaKvBlockArgs = undefined;
+            @memcpy(std.mem.asBytes(&a), args);
+            self.delta_calls += 1;
+            if (self.execute_oracle) {
+                const k_rec_bytes: usize = if (a.kv_mode == KV_MODE_FP16) a.d_k * 2 else a.d_k + (a.d_k / 32) * 4;
+                const v_rec_bytes: usize = if (a.kv_mode == KV_MODE_FP16) a.d_v * 2 else a.d_v + (a.d_v / 32) * 4;
+                const pool_recs: usize = @as(usize, a.n_kv_heads) * a.block_size;
+                const blk_bytes: usize = pool_recs * (k_rec_bytes + v_rec_bytes);
+                const pool_len: usize = (@as(usize, a.block_idx) + 1) * blk_bytes;
+                const pool_p: [*]const u8 = @ptrFromInt(a.kv_pool_va);
+                const s_p: [*]f32 = @ptrFromInt(a.state_s_va);
+                const z_p: [*]f32 = @ptrFromInt(a.norm_z_va);
+                const s_len: usize = @as(usize, a.n_kv_heads) * a.d_k * a.d_v;
+                const z_len: usize = @as(usize, a.n_kv_heads) * a.d_k;
+                const e_len: usize = @as(usize, a.n_tokens) * a.n_kv_heads;
+                const e_opt: ?[]f32 = if (a.err_ratio_va != 0) @as([*]f32, @ptrFromInt(a.err_ratio_va))[0..e_len] else null;
+                fwDeltaUpdateKvBlockCpu(
+                    pool_p[0..pool_len],
+                    a.block_idx,
+                    a.n_tokens,
+                    a.block_size,
+                    a.n_kv_heads,
+                    a.d_k,
+                    a.d_v,
+                    a.kv_mode,
+                    s_p[0..s_len],
+                    z_p[0..z_len],
+                    e_opt,
+                    a.gamma,
+                    a.eta,
+                    a.trust_max_norm,
+                    a.eps,
+                );
+                if (e_opt) |ep| {
+                    if (self.inject_non_finite_err) {
+                        @memset(ep, std.math.nan(f32));
+                    } else if (self.inject_err_val > 0.0) {
+                        @memset(ep, self.inject_err_val);
+                    }
                 }
             }
         }
@@ -3835,4 +4679,171 @@ test "KirKvO1 Phase 2 multi-tile delta preserves earlier high/NaN residual and c
     const esc_inter = try rt_inter.syncStepTelemetry(0, &.{ 1, 2, 3, 4, 5 }, 5, 0);
     try std.testing.expectEqual(EscalationDecision.spill_to_pager, esc_inter.decision);
     try std.testing.expect(esc_inter.reason.high_residual_error);
+}
+
+test "KirKvO1 Phase 3 FwDeltaKvBlockArgs, affine INT8_PER32, fromBudget, and 262K Tier0 tracker" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(FwDeltaKvBlockArgs));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(FwDeltaKvBlockArgs, "kv_pool_va"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(FwDeltaKvBlockArgs, "block_idx"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(FwDeltaKvBlockArgs, "kv_mode"));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(FwDeltaKvBlockArgs, "flags"));
+
+    // fromBudget enforces min 256 tokens, rounds to 16-token blocks, and splits cleanly.
+    const ob_min = KvO1EngineOptions.fromBudget(.active_fuse, 64);
+    try std.testing.expectEqual(@as(u32, 256), ob_min.tier0_budget_tokens);
+    const sp_min = ob_min.tier0BlockSplit();
+    try std.testing.expectEqual(@as(u32, 16), sp_min.total_blocks);
+    try std.testing.expectEqual(@as(u32, 4), sp_min.sink_blocks);
+    try std.testing.expectEqual(@as(u32, 4), sp_min.pinned_blocks);
+    try std.testing.expectEqual(@as(u32, 8), sp_min.window_blocks);
+
+    const ob_round = KvO1EngineOptions.fromBudget(.active_fuse, 300);
+    try std.testing.expectEqual(@as(u32, 304), ob_round.tier0_budget_tokens);
+    const sp_4k = KvO1EngineOptions.fromBudget(.active_fuse, 4096).tier0BlockSplit();
+    try std.testing.expectEqual(@as(u32, 256), sp_4k.total_blocks);
+    try std.testing.expectEqual(@as(u32, 4), sp_4k.sink_blocks);
+    try std.testing.expectEqual(@as(u32, 64), sp_4k.pinned_blocks);
+    try std.testing.expectEqual(@as(u32, 188), sp_4k.window_blocks);
+
+    // Affine f16 scale+zero INT8_PER32 matches glimmer_ops layout (144 B for d=128).
+    var src128: [128]u16 = undefined;
+    fillTestF16(&src128, 888, 1.5);
+    var rec144: [144]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 144), kv_pager.headRecordBytes(.int8_per32, 128));
+    quantizeInt8Per32AffineF16(&src128, &rec144);
+    var deq128: [128]f32 = undefined;
+    dequantizeInt8Per32AffineF16(&rec144, &deq128);
+    for (0..128) |j| {
+        const ref: f32 = @floatCast(@as(f16, @bitCast(src128[j])));
+        try std.testing.expectApproxEqAbs(ref, deq128[j], 2e-2);
+    }
+
+    // KvO1Tier0Tracker: zero eviction before budget, min-heap invariant, needle retention over 262K.
+    var tracker = try KvO1Tier0Tracker.init(alloc, sp_min, 4);
+    defer tracker.deinit();
+    const needle_pos: u64 = 5000 * 16 + 7;
+    const late_needle_pos: u64 = 12000 * 16 + 3;
+    for (0..262_144) |pos| {
+        const sal: f32 = if (pos == needle_pos) 9.0 else if (pos == late_needle_pos) 12.0 else 0.2;
+        const ext: f32 = if (pos == needle_pos) 1.5 else 0.0;
+        tracker.advanceTokenEx(pos, sal, ext);
+        if (pos < 256) {
+            try std.testing.expect(!tracker.shouldEvict());
+            try std.testing.expectEqual(@as(u32, @intCast(pos + 1)), tracker.activeLogicalTokens());
+        }
+        while (tracker.planEviction(1.5)) |plan| {
+            try std.testing.expect(plan.victim_lb >= sp_min.sink_blocks);
+            tracker.commitEviction(plan);
+            try std.testing.expect(tracker.verifyHeapInvariant());
+        }
+        try std.testing.expect(tracker.activeLogicalTokens() < 256 + KV_BLOCK_SIZE);
+        if ((pos + 1) % KV_BLOCK_SIZE == 0) {
+            try std.testing.expect(tracker.activeLogicalTokens() <= 256);
+        }
+    }
+    try std.testing.expect(tracker.containsTokenPos(0)); // sink retained
+    try std.testing.expect(tracker.containsTokenPos(needle_pos)); // pinned needle retained
+    try std.testing.expect(tracker.containsTokenPos(late_needle_pos)); // later stronger needle retained
+    try std.testing.expect(tracker.containsTokenPos(262_143)); // recent window retained
+    try std.testing.expect(tracker.evicted_blocks == (262_144 / 16) - 16);
+
+    // Runtime submitDeltaUpdateKvBlock parity vs fwDeltaUpdateSingleHeadCpu (FP16) & fail-closed telemetry.
+    var mock = MockKvO1Hal{ .allocator = alloc };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockKvO1Hal.vtable };
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+    const opts = KvO1EngineOptions.fromBudget(.active_fuse, 256);
+    const tracked = [_]usize{3};
+    var rt = try KvO1Runtime.initFromKernels(alloc, dev, 0, MockKvO1Hal.dummyKernels(), .device_cached, 4, &tracked, 2, 128, 128, 1, opts);
+    defer rt.deinit();
+
+    const blk_bytes = kv_pager.bytesPerBlock(.fp16, 2, 128, KV_BLOCK_SIZE);
+    const pool = try alloc.alloc(u8, 2 * blk_bytes);
+    defer alloc.free(pool);
+    @memset(pool, 0);
+    const pool_recs: usize = 2 * KV_BLOCK_SIZE;
+    const k_stride: usize = pool_recs * 128 * 2;
+    var k_ref_all: [2 * 16 * 128]u16 = undefined;
+    var v_ref_all: [2 * 16 * 128]u16 = undefined;
+    for (0..2) |h| {
+        for (0..16) |t| {
+            const idx = (h * 16 + t) * 128;
+            fillTestF16(k_ref_all[idx..][0..128], 3000 + h * 100 + t, 1.0);
+            fillTestF16(v_ref_all[idx..][0..128], 4000 + h * 100 + t, 0.75);
+            const dst_k = blk_bytes + (h * 16 + t) * 128 * 2;
+            const dst_v = dst_k + k_stride;
+            @memcpy(pool[dst_k .. dst_k + 256], std.mem.sliceAsBytes(k_ref_all[idx..][0..128]));
+            @memcpy(pool[dst_v .. dst_v + 256], std.mem.sliceAsBytes(v_ref_all[idx..][0..128]));
+        }
+    }
+    var s_cpu = try alloc.alloc(f32, 2 * 128 * 128);
+    defer alloc.free(s_cpu);
+    var z_cpu = try alloc.alloc(f32, 2 * 128);
+    defer alloc.free(z_cpu);
+    @memset(s_cpu, 0.0);
+    @memset(z_cpu, 0.0);
+    for (0..2) |h| {
+        for (0..16) |t| {
+            const idx = (h * 16 + t) * 128;
+            _ = fwDeltaUpdateSingleHeadCpu(
+                k_ref_all[idx..][0..128],
+                v_ref_all[idx..][0..128],
+                s_cpu[h * 128 * 128 ..][0 .. 128 * 128],
+                z_cpu[h * 128 ..][0..128],
+                opts.gamma,
+                opts.eta,
+                opts.trust_max_norm,
+                opts.eps,
+            );
+        }
+    }
+
+    try rt.submitDeltaUpdateKvBlock(q, 0, 0, @intFromPtr(pool.ptr), 1, 16, KV_BLOCK_SIZE, KV_MODE_FP16, 0, .{ .barrier = true });
+    const s_gpu = try alloc.alloc(f32, 2 * 128 * 128);
+    defer alloc.free(s_gpu);
+    const z_gpu = try alloc.alloc(f32, 2 * 128);
+    defer alloc.free(z_gpu);
+    try dev.copyD2H(std.mem.sliceAsBytes(s_gpu), rt.dev_buf, rt.layout.state_s_off);
+    try dev.copyD2H(std.mem.sliceAsBytes(z_gpu), rt.dev_buf, rt.layout.norm_z_off);
+    for (s_cpu, s_gpu) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+    for (z_cpu, z_gpu) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+
+    const esc_ok = try rt.syncEvictionTelemetry(0, 0, 16, 0);
+    try std.testing.expectEqual(EscalationDecision.stay_o1, esc_ok.decision);
+    try std.testing.expect(rt.isSlotActive(0));
+
+    // Zero-double-counting exact parity for pos < tier0_budget:
+    // while completedBlocks() <= 16 (pos 0..270), zero blocks evict so S == 0, z == 0,
+    // and submitQueryFuseRows returns exact_out bit-for-bit identically.
+    try rt.resetSlot(0);
+    var q_test: [2 * 128]u16 = undefined;
+    var exact_test: [2 * 128]u16 = undefined;
+    fillTestF16(&q_test, 5111, 1.0);
+    fillTestF16(&exact_test, 5222, 0.5);
+    const exact_saved = exact_test;
+    const dc_zero = mock.delta_calls;
+    for (0..256) |p| {
+        rt.slots[0].tier0.?.advanceToken(p, 0.5);
+        try std.testing.expect(rt.slots[0].tier0.?.planEviction(rt.cfg.salience_pin_threshold) == null);
+    }
+    try rt.submitQueryFuseRows(q, 0, 0, @intFromPtr(&q_test), @intFromPtr(&exact_test), @intFromPtr(&exact_test), 1, 2, .{ .barrier = true });
+    try std.testing.expectEqualSlices(u16, &exact_saved, &exact_test);
+    try std.testing.expectEqual(dc_zero, mock.delta_calls);
+
+    // replay accounting with tier0_eviction_mode does NOT count per-token delta updates.
+    const st_before = rt.stats();
+    rt.recordGraphReplayEx(.active_fuse, 1, true, true);
+    try std.testing.expectEqual(st_before.total_query_fuses + 1, rt.stats().total_query_fuses);
+    try std.testing.expectEqual(st_before.total_delta_updates, rt.stats().total_delta_updates);
+    try std.testing.expectEqual(st_before.total_salience_scores + 1, rt.stats().total_salience_scores);
+
+    // Non-finite eviction telemetry escalates slot 0 cleanly.
+    mock.inject_non_finite_err = true;
+    try rt.submitDeltaUpdateKvBlock(q, 0, 0, @intFromPtr(pool.ptr), 1, 16, KV_BLOCK_SIZE, KV_MODE_FP16, 0, .{ .barrier = true });
+    mock.inject_non_finite_err = false;
+    const esc_bad = try rt.syncEvictionTelemetry(0, 64, 16, 0);
+    try std.testing.expectEqual(EscalationDecision.spill_to_pager, esc_bad.decision);
+    try std.testing.expect(esc_bad.reason.high_residual_error);
+    try std.testing.expect(!rt.isSlotActive(0));
 }
