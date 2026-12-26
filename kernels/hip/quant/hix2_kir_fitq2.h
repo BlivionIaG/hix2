@@ -2148,14 +2148,15 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         const uint32_t a_m_lane = m_base_wave + (lane & 7u);
         const uint32_t c_col_base = lane * kColsPerLane;
 
+        __shared__ __attribute__((aligned(16))) union {
+            struct {
+                uint32_t s_a[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 64u : 1u];
+                uint32_t lds_w[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 136u : 1u];
+            } pipe;
+            float unrot[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 132u : 1u];
+        } smem_bn128;
+
         if constexpr (BN == 128u) {
-            __shared__ __attribute__((aligned(16))) union {
-                struct {
-                    uint32_t s_a[32][64];
-                    uint32_t lds_w[32][136];
-                } pipe;
-                float unrot[32][132];
-            } smem_bn128;
             const Fitq2LanePlan dec_plan = (!M::isPlain8)
                 ? (fitq2_is_v4_template<CodeId>()
                     ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
