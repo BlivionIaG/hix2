@@ -963,14 +963,20 @@ test "fitq_loader readFitqVramInfo, estimateServingVramFromFitqTp, and initFromF
     var d2_tbl: [16]abi.Hix2FitqDesc = undefined;
     try dev.copyD2H(std.mem.sliceAsBytes(&d13_tbl), w.weights_arena.buf, w.layers[0].moe.w13.descs.offset);
     try dev.copyD2H(std.mem.sliceAsBytes(&d2_tbl), w.weights_arena.buf, w.layers[0].moe.w2.descs.offset);
+    const weights_base = w.weights_arena.buf.va;
+    const weights_end = weights_base + w.weights_arena.offset;
+    try std.testing.expect(w.layers[0].moe.w2.fitq_out_signs_resident);
     for (8..16) |eid| {
         try std.testing.expect(d13_tbl[eid].qdata_va != 0);
         try std.testing.expect(d13_tbl[eid].eff_scale_va > d13_tbl[eid].qdata_va);
         try std.testing.expectEqual(w.layers[0].moe.w13.fitq_desc0.sign_in_va, d13_tbl[eid].sign_in_va);
+        try std.testing.expect(d13_tbl[eid].sign_in_va >= weights_base and d13_tbl[eid].sign_in_va < weights_end);
         try std.testing.expect(d13_tbl[eid].out_signs_va > d13_tbl[eid].eff_scale_va);
         try std.testing.expect(d2_tbl[eid].qdata_va > d13_tbl[eid].out_signs_va);
         try std.testing.expect(d2_tbl[eid].sign_in_va > d2_tbl[eid].eff_scale_va);
-        try std.testing.expect(d2_tbl[eid].out_signs_va > d2_tbl[eid].sign_in_va);
+        try std.testing.expect(d2_tbl[eid].sign_in_va < weights_base or d2_tbl[eid].sign_in_va >= weights_end);
+        try std.testing.expect(d2_tbl[eid].out_signs_va >= weights_base and d2_tbl[eid].out_signs_va < weights_end);
+        try std.testing.expect(d2_tbl[eid].out_signs_va != d2_tbl[eid].sign_in_va);
     }
     const st = ep.snapshotStats();
     try std.testing.expect(st.bytes_disk_read > 0);
