@@ -91,10 +91,11 @@ pub const Weights = struct {
         spec_path: []const u8,
         host_embed_opt: ?bool,
     ) !Weights {
+        const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
         return switch (detectSpecFormatInIo(io, spec_path)) {
-            .fitq_file => try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt),
+            .fitq_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt),
             .fitq2_dir => try loadFromFitq2(allocator, io, device, arena, spec_path, host_embed_opt),
-            .gguf_file => try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt),
+            .gguf_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt),
             .safetensors_dir => try loadFromSafetensorsDir(allocator, io, device, arena, spec_path, host_embed_opt),
         };
     }
