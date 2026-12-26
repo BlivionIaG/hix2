@@ -1300,14 +1300,14 @@ pub const Runner = struct {
         }
     }
 
-    /// Evicts completed 16-token blocks above Tier-0 budget across all tracked global layers:
-    ///   1) Peek victim without mutating tracker
-    ///   2) Dispatch `hix2_kvo1_fw_delta_update_kv_block` directly on `kv_pool_va` (`.barrier = true`)
-    ///   3) `syncQueue()` — CRITICAL barrier guaranteeing GPU finished reading victim block
-    ///   4) Read `err_ratio` telemetry; on breach, escalate & leave victim intact for reserve spill
-    ///   5) Commit tracker update, compact `[sink | pinned | window]` in `KvPager`, return phys block
-    ///   6) Sync compacted block tables to device
-    fn evictKvO1OverflowBlocks(self: *Runner, seq_idx: usize, ko: *kv_o1_mod.KvO1Runtime) !void {
+    /// Drains completed 16-token blocks above Tier-0 budget across all tracked global layers:
+    ///   - Active slot: peek victim -> dispatch `hix2_kvo1_fw_delta_update_kv_block` (`.barrier = true`)
+    ///     -> `syncQueue()` -> check `err_ratio`; on pass commit, compact `[sink | pinned | window]`,
+    ///     and release physical block. On breach, escalate without committing the victim into Tier 1.
+    ///   - Escalated slot (`.spill_to_pager`): because pure O(1) mode has no `max_seq_len` backing
+    ///     pool, keep up to `tier0_reserve_blocks` with Tier 1 frozen, then drop oldest eligible
+    ///     blocks without Tier-1 fusion so `ensureSlot` never hits `OutOfMemory`.
+    fn drainKvO1OverflowBlocks(self: *Runner, seq_idx: usize, ko: *kv_o1_mod.KvO1Runtime) !void {
         const t0 = if (ko.slots[seq_idx].tier0) |*tr| tr else return;
         const kv_mode_u32: u32 = if (self.kv_mode == .int8_per32) kv_o1_mod.KV_MODE_INT8_PER32 else kv_o1_mod.KV_MODE_FP16;
         var evicted_any = false;
@@ -1349,7 +1349,8 @@ pub const Runner = struct {
             }
             evicted_any = true;
         }
-        if (evicted_any) {
+        const dropped = try ko.dropEscalatedOverflow(&self.kv_pager, seq_idx);
+        if (evicted_any or dropped > 0) {
             try self.kv_pager.syncTablesToDevice(self.device, &self.arena_kv);
         }
     }
@@ -2036,6 +2037,9 @@ pub const Runner = struct {
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0) return;
 
+        // In `.active_fuse` Tier-0 mode there is no `max_seq_len` backing pool, so escalated slots
+        // remain on bounded compact addressing: `drainKvO1OverflowBlocks` keeps up to
+        // `tier0_reserve_blocks` with Tier 1 frozen, then drops oldest eligible blocks without fusion.
         const use_tier0_pos: bool = (self.kv_o1 != null and self.kv_o1.?.opts.mode == .active_fuse and capture_aux_vas == null);
         const tier0_pos_start: u32 = if (use_tier0_pos) self.kv_o1.?.activeLogicalTokens(seq_idx) else pos_start;
         try self.ensureKvRangeForStep(seq_idx, pos_start, tier0_pos_start, m_tokens, use_tier0_pos);
@@ -2147,9 +2151,7 @@ pub const Runner = struct {
                         }
                         ko.slots[seq_idx].tokens_seen += m_tokens;
                         ko.total_tokens_observed += m_tokens;
-                        if (eff_kvo1_mode == .active_fuse) {
-                            try self.evictKvO1OverflowBlocks(seq_idx, ko);
-                        }
+                        try self.drainKvO1OverflowBlocks(seq_idx, ko);
                     }
                 } else if (eff_kvo1_mode != .off) {
                     if (self.kv_o1) |*ko| {
@@ -2200,9 +2202,7 @@ pub const Runner = struct {
                 }
                 ko.slots[seq_idx].tokens_seen += m_tokens;
                 ko.total_tokens_observed += m_tokens;
-                if (eff_kvo1_mode == .active_fuse) {
-                    try self.evictKvO1OverflowBlocks(seq_idx, ko);
-                }
+                try self.drainKvO1OverflowBlocks(seq_idx, ko);
             }
         } else if (eff_kvo1_mode != .off) {
             if (self.kv_o1) |*ko| {

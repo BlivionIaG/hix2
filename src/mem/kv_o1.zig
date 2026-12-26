@@ -1801,6 +1801,7 @@ pub const KvO1Tier0Tracker = struct {
     tail_tokens: u32 = 0,
     evicted_blocks: u64 = 0,
     evicted_salient_blocks: u64 = 0,
+    dropped_blocks: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, split: Tier0BlockSplit, max_extra_blocks: u32) !KvO1Tier0Tracker {
         if (split.total_blocks == 0 or split.sink_blocks + split.pinned_blocks + split.window_blocks != split.total_blocks) {
@@ -1847,6 +1848,7 @@ pub const KvO1Tier0Tracker = struct {
         self.tail_tokens = 0;
         self.evicted_blocks = 0;
         self.evicted_salient_blocks = 0;
+        self.dropped_blocks = 0;
     }
 
     pub fn completedBlocks(self: *const KvO1Tier0Tracker) u32 {
@@ -1863,6 +1865,19 @@ pub const KvO1Tier0Tracker = struct {
 
     pub fn shouldEvict(self: *const KvO1Tier0Tracker) bool {
         return self.completedBlocks() > self.split.total_blocks;
+    }
+
+    pub fn spillBlocksUsed(self: *const KvO1Tier0Tracker, reserve_blocks: u32) u32 {
+        if (reserve_blocks == 0) return 0;
+        return @min(self.completedBlocks() -| self.split.total_blocks, reserve_blocks);
+    }
+
+    pub fn spillBlocksRemaining(self: *const KvO1Tier0Tracker, reserve_blocks: u32) u32 {
+        return (self.split.total_blocks +| reserve_blocks) -| self.completedBlocks();
+    }
+
+    pub fn shouldDropEscalated(self: *const KvO1Tier0Tracker, reserve_blocks: u32) bool {
+        return self.completedBlocks() > (self.split.total_blocks +| reserve_blocks);
     }
 
     fn entryLess(a: BlockEntry, b: BlockEntry) bool {
@@ -1975,10 +1990,8 @@ pub const KvO1Tier0Tracker = struct {
         }
     }
 
-    /// Selects the next victim block without mutating tracker state so GPU
-    /// `fw_delta_update_kv_block` can execute and pass telemetry checks first.
-    pub fn planEviction(self: *const KvO1Tier0Tracker, pin_threshold: f32) ?EvictionPlan {
-        if (!self.shouldEvict() or self.window_len == 0) return null;
+    fn selectVictim(self: *const KvO1Tier0Tracker, pin_threshold: f32) ?EvictionPlan {
+        if (self.window_len == 0) return null;
         const aged = self.windowAt(0);
         if (self.split.pinned_blocks > 0 and self.pinned_len == self.split.pinned_blocks) {
             const weakest_idx = self.pinned_heap[0];
@@ -2004,9 +2017,7 @@ pub const KvO1Tier0Tracker = struct {
         };
     }
 
-    /// Commits a previously planned eviction after GPU `fw_delta_update_kv_block` has completed
-    /// and passed fail-closed error checks. Keeps `[sink | pinned | window]` strictly chronological.
-    pub fn commitEviction(self: *KvO1Tier0Tracker, plan: EvictionPlan) void {
+    fn applyVictimRemoval(self: *KvO1Tier0Tracker, plan: EvictionPlan) void {
         if (plan.displaced_pinned) {
             const aged = self.popWindowFront();
             const v_idx = plan.pinned_victim_idx;
@@ -2031,8 +2042,33 @@ pub const KvO1Tier0Tracker = struct {
         } else {
             _ = self.popWindowFront();
         }
+    }
+
+    /// Selects the next victim block without mutating tracker state so GPU
+    /// `fw_delta_update_kv_block` can execute and pass telemetry checks first.
+    pub fn planEviction(self: *const KvO1Tier0Tracker, pin_threshold: f32) ?EvictionPlan {
+        if (!self.shouldEvict()) return null;
+        return self.selectVictim(pin_threshold);
+    }
+
+    /// Selects a victim block to drop for an escalated slot once `tier0_reserve_blocks` is
+    /// exhausted (preserves sinks & high-salience pinned blocks; never fuses into frozen Tier 1).
+    pub fn planDropForEscalated(self: *const KvO1Tier0Tracker, pin_threshold: f32) ?EvictionPlan {
+        return self.selectVictim(pin_threshold);
+    }
+
+    /// Commits a previously planned eviction after GPU `fw_delta_update_kv_block` has completed
+    /// and passed fail-closed error checks. Keeps `[sink | pinned | window]` strictly chronological.
+    pub fn commitEviction(self: *KvO1Tier0Tracker, plan: EvictionPlan) void {
+        self.applyVictimRemoval(plan);
         self.evicted_blocks += 1;
         if (plan.salient_evicted) self.evicted_salient_blocks += 1;
+    }
+
+    /// Commits a post-escalation bounded drop without Tier-1 fusion or salient-eviction accounting.
+    pub fn commitDrop(self: *KvO1Tier0Tracker, plan: EvictionPlan) void {
+        self.applyVictimRemoval(plan);
+        self.dropped_blocks += 1;
     }
 
     pub fn containsTokenPos(self: *const KvO1Tier0Tracker, token_pos: u64) bool {
@@ -2443,6 +2479,8 @@ pub const KvO1RuntimeStats = struct {
     last_salience: f32,
     tier0_evicted_blocks: u64 = 0,
     tier0_active_tokens: u32 = 0,
+    tier0_spill_blocks_used: u64 = 0,
+    tier0_dropped_blocks: u64 = 0,
 };
 
 /// Live GPU/CPU runtime for `KirKvO1` Phase 2/3 reusing audited
@@ -3098,6 +3136,35 @@ pub const KvO1Runtime = struct {
         return status;
     }
 
+    /// Bounded crash-free Tier-2 fallback for an escalated slot in `.active_fuse` Tier-0 mode
+    /// (no `max_seq_len` backing pool exists): retains up to `tier0_reserve_blocks` beyond
+    /// `tier0_budget_tokens` with Tier 1 frozen, then drops oldest eligible blocks (preserving
+    /// sinks & high-salience pinned blocks) and compacts `pager` without fusing corrupted/stale
+    /// data into Tier 1 `(S, z)`.
+    ///
+    /// **CRITICAL GPU BARRIER CONTRACT:** Callers MUST wait for all prior GPU kernels reading
+    /// this sequence's global KV blocks (`waitSignal` / `syncQueue`) before calling this helper.
+    pub fn dropEscalatedOverflow(
+        self: *KvO1Runtime,
+        pager: *kv_pager.KvPager,
+        seq_idx: usize,
+    ) !u32 {
+        if (seq_idx >= self.max_seqs) return error.InvalidSlot;
+        if (self.isSlotActive(seq_idx)) return 0;
+        const t0 = if (self.slots[seq_idx].tier0) |*tr| tr else return 0;
+        var dropped: u32 = 0;
+        while (t0.shouldDropEscalated(self.opts.tier0_reserve_blocks)) {
+            const plan = t0.planDropForEscalated(self.cfg.salience_pin_threshold) orelse break;
+            t0.commitDrop(plan);
+            for (0..self.tracked_layer_map.len) |li| {
+                if (self.tracked_layer_map[li] < 0) continue;
+                _ = try pager.evictLogicalBlockAndCompact(li, seq_idx, plan.victim_lb);
+            }
+            dropped += 1;
+        }
+        return dropped;
+    }
+
     /// Accounts for one cache-hit AQL graph replay whose kernels were captured
     /// earlier (so `total_*` telemetry reflects actual executions, not only captures).
     pub fn recordGraphReplay(self: *KvO1Runtime, mode: KvO1Mode, m_tokens: u32, has_logits: bool) void {
@@ -3510,6 +3577,8 @@ pub const KvO1Runtime = struct {
         var escalated: usize = 0;
         var evicted_blks: u64 = 0;
         var max_active_toks: u32 = 0;
+        var spill_used: u64 = 0;
+        var dropped_blks: u64 = 0;
         for (self.slots) |sl| {
             if (sl.escalated) {
                 escalated += 1;
@@ -3518,6 +3587,8 @@ pub const KvO1Runtime = struct {
             }
             if (sl.tier0) |t0| {
                 evicted_blks += t0.evicted_blocks;
+                spill_used += t0.spillBlocksUsed(self.opts.tier0_reserve_blocks);
+                dropped_blks += t0.dropped_blocks;
                 const at = t0.activeLogicalTokens();
                 if (at > max_active_toks) max_active_toks = at;
             }
@@ -3538,6 +3609,8 @@ pub const KvO1Runtime = struct {
             .last_salience = self.last_salience,
             .tier0_evicted_blocks = evicted_blks,
             .tier0_active_tokens = max_active_toks,
+            .tier0_spill_blocks_used = spill_used,
+            .tier0_dropped_blocks = dropped_blks,
         };
     }
 };
@@ -4846,4 +4919,76 @@ test "KirKvO1 Phase 3 FwDeltaKvBlockArgs, affine INT8_PER32, fromBudget, and 262
     try std.testing.expectEqual(EscalationDecision.spill_to_pager, esc_bad.decision);
     try std.testing.expect(esc_bad.reason.high_residual_error);
     try std.testing.expect(!rt.isSlotActive(0));
+}
+
+test "KirKvO1 Phase 3 escalated slots spill into reserve then drop bounded without OutOfMemory" {
+    const alloc = std.testing.allocator;
+    const cases = [_]u32{ 0, 2 };
+    for (cases) |reserve_blks| {
+        var mock = MockKvO1Hal{ .allocator = alloc };
+        defer mock.deinit();
+        const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockKvO1Hal.vtable };
+        const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+        var opts = KvO1EngineOptions.fromBudget(.active_fuse, 256); // 16 blocks: sink=4, pinned=4, window=8
+        opts.tier0_reserve_blocks = reserve_blks;
+        const max_chunk: u32 = 32; // 2-block chunk headroom
+        const per_seq_blks: usize = opts.perSeqTier0Blocks(max_chunk); // 16 + 2 + 2 + reserve
+        const tracked = [_]usize{1};
+        const specs = [_]kv_pager.KvLayerSpec{ .{ .window = 2048 }, .{ .window = 0 } };
+        var pager = try kv_pager.KvPager.init(alloc, null, null, .fp16, &specs, 1, per_seq_blks, per_seq_blks * KV_BLOCK_SIZE, 2, 128);
+        defer pager.deinit();
+
+        var rt = try KvO1Runtime.initFromKernels(alloc, dev, 0, MockKvO1Hal.dummyKernels(), .device_cached, 2, &tracked, 2, 128, 128, 1, opts);
+        defer rt.deinit();
+
+        const blk_bytes = kv_pager.bytesPerBlock(.fp16, 2, 128, KV_BLOCK_SIZE);
+        const pool = try alloc.alloc(u8, blk_bytes);
+        defer alloc.free(pool);
+        @memset(pool, 0);
+
+        const needle_pos: usize = 5 * KV_BLOCK_SIZE + 3; // inside pinned block after fill
+        const total_stream_tokens: usize = (per_seq_blks + 16) * KV_BLOCK_SIZE; // far past budget + headroom + reserve
+        var escalated_at_tok: ?usize = null;
+        var delta_at_escalation: u64 = 0;
+
+        for (0..total_stream_tokens) |pos| {
+            const logical_pos = rt.activeLogicalTokens(0);
+            _ = try pager.ensureSlot(0, 1, logical_pos);
+            const sal: f32 = if (pos == needle_pos) 10.0 else 0.2;
+            rt.slots[0].tier0.?.advanceToken(pos, sal);
+
+            if (rt.isSlotActive(0)) {
+                if (rt.slots[0].tier0.?.planEviction(rt.cfg.salience_pin_threshold)) |plan| {
+                    // Inject non-finite residual on the very first eviction to trigger .spill_to_pager.
+                    mock.inject_non_finite_err = true;
+                    try rt.submitDeltaUpdateKvBlock(q, 0, 0, @intFromPtr(pool.ptr), 0, KV_BLOCK_SIZE, KV_BLOCK_SIZE, KV_MODE_FP16, 0, .{ .barrier = true });
+                    mock.inject_non_finite_err = false;
+                    const esc = try rt.syncEvictionTelemetry(0, plan.victim_first_token_pos, KV_BLOCK_SIZE, 0);
+                    try std.testing.expectEqual(EscalationDecision.spill_to_pager, esc.decision);
+                    escalated_at_tok = pos;
+                    delta_at_escalation = rt.stats().total_delta_updates;
+                }
+            }
+            // Post-escalation fallback must retain up to reserve_blks and then drop without fusing or OOM.
+            _ = try rt.dropEscalatedOverflow(&pager, 0);
+            try std.testing.expect(rt.slots[0].tier0.?.completedBlocks() <= 16 + reserve_blks);
+            try std.testing.expect(rt.slots[0].tier0.?.verifyHeapInvariant());
+        }
+
+        try std.testing.expect(escalated_at_tok != null);
+        const st = rt.stats();
+        // Tier 1 delta updates freeze immediately upon escalation (no corrupted fusion on drops).
+        try std.testing.expectEqual(delta_at_escalation, st.total_delta_updates);
+        try std.testing.expectEqual(@as(u64, 0), st.tier0_evicted_blocks);
+        try std.testing.expectEqual(@as(u64, reserve_blks), st.tier0_spill_blocks_used);
+        try std.testing.expectEqual(@as(u32, 0), rt.slots[0].tier0.?.spillBlocksRemaining(reserve_blks));
+        const expected_dropped: u64 = (total_stream_tokens / KV_BLOCK_SIZE) - (16 + @as(u64, reserve_blks));
+        try std.testing.expectEqual(expected_dropped, st.tier0_dropped_blocks);
+        try std.testing.expectEqual((16 + reserve_blks) * @as(u32, KV_BLOCK_SIZE), st.tier0_active_tokens);
+        // Sinks, pinned needle, and tail block remain intact throughout post-escalation streaming.
+        try std.testing.expect(rt.slots[0].tier0.?.containsTokenPos(0));
+        try std.testing.expect(rt.slots[0].tier0.?.containsTokenPos(needle_pos));
+        try std.testing.expect(rt.slots[0].tier0.?.containsTokenPos(total_stream_tokens - 1));
+    }
 }
