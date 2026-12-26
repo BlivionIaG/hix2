@@ -123,7 +123,7 @@ Full directory map: [docs/README.md](docs/README.md)
 - [guides/spotlight-and-decisions.md](docs/guides/spotlight-and-decisions.md) · [architecture/spotlight.md](docs/architecture/spotlight.md) — `/v1/spotlight` and `/v1/decisions`
 - [specs/kir.md](docs/specs/kir.md) · [guides/kir-portability.md](docs/guides/kir-portability.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR, RDNA1/2/3 portability, and GLP v1–v5 / ASP
 - [specs/hi2-v6.md](docs/specs/hi2-v6.md) · [specs/lfm3-omni.md](docs/specs/lfm3-omni.md) — HI2 v6.x spec and LFM3-Omni multimodal pipeline
-- ISA Quick Refs: [RDNA1](docs/isa/rdna1.md) · [RDNA2](docs/isa/rdna2.md) · [RDNA3](docs/isa/rdna3.md)
+- [ISA Quick Refs](docs/isa/README.md): [RDNA1](docs/isa/rdna1.md) · [RDNA2](docs/isa/rdna2.md) · [RDNA3](docs/isa/rdna3.md) · [RDNA3.5 (future ref)](docs/isa/rdna35.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
 
 ## Credits & License

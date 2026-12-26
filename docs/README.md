@@ -37,13 +37,12 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 | [specs/lfm3-audio-in.md](specs/lfm3-audio-in.md) | LFM3-Omni-2B log-mel, downsampler, 17-layer audio encoder, and projector specification |
 | [specs/lfm3-speech-out.md](specs/lfm3-speech-out.md) | LFM3-Omni-2B Depthformer/MaskGIT, feedback embeddings, and LiquidCodec vocoder specification |
 
-## ISA Quick References (`docs/isa/`)
+## ISA Quick References ([`docs/isa/`](isa/README.md))
 
-Generated from AMD machine-readable ISA XMLs via `tools/query_isa.py` (see [`specs/README.md`](../specs/README.md) for source URLs and SHA-256 digests).
+Generated from AMD machine-readable ISA XMLs via [`tools/query_isa.py`](../tools/query_isa.py) (see [`specs/README.md`](../specs/README.md) for source URLs and SHA-256 digests).
 
-- [isa/rdna1.md](isa/rdna1.md) — RDNA 1 (`gfx1011` V520/BC-160, experimental)
-- [isa/rdna2.md](isa/rdna2.md) — RDNA 2 (`gfx1030` V620)
-- [isa/rdna3.md](isa/rdna3.md) — RDNA 3 (`gfx1100` RX 7900 XTX)
+- **Active targets:** [isa/rdna1.md](isa/rdna1.md) (`gfx1011`, experimental) · [isa/rdna2.md](isa/rdna2.md) (`gfx1030`) · [isa/rdna3.md](isa/rdna3.md) (`gfx1100`)
+- **Future reference:** [isa/rdna35.md](isa/rdna35.md) (`gfx1150`/`gfx1151` — not yet in active CI or `-Dgpu-arch` builds)
 
 ## Assets (`docs/assets/`)
 
