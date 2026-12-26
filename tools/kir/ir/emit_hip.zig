@@ -79,6 +79,13 @@ pub fn emitPreamble(buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
         \\
         \\static_assert(hix2_kir::kTargetArch.wave_size == 32, "KIR micro-IR requires Wave32 targets");
         \\
+        \\__device__ __forceinline__ uint32_t kir_ir_linear_tid() {
+        \\    return static_cast<uint32_t>(threadIdx.x) +
+        \\           static_cast<uint32_t>(blockDim.x) *
+        \\               (static_cast<uint32_t>(threadIdx.y) +
+        \\                static_cast<uint32_t>(blockDim.y) * static_cast<uint32_t>(threadIdx.z));
+        \\}
+        \\
         \\template <typename T>
         \\__device__ __forceinline__ T kir_ir_load_global_cached(G_CPTR(T) p, uint32_t idx) {
         \\    return p[idx];
@@ -189,8 +196,8 @@ fn emitExpr(k: *const ast.Kernel, id: ast.ExprId, buf: *std.ArrayList(u8), alloc
         .const_bool => |v| try buf.appendSlice(allocator, if (v) "true" else "false"),
         .var_ref => |vid| try buf.appendSlice(allocator, k.vars[vid].name),
         .tid => |d| try appendFmt(buf, allocator, "static_cast<uint32_t>(threadIdx.{s})", .{d.suffix()}),
-        .lane_id => try buf.appendSlice(allocator, "(static_cast<uint32_t>(threadIdx.x) & 31u)"),
-        .wave_id => try buf.appendSlice(allocator, "(static_cast<uint32_t>(threadIdx.x) >> 5)"),
+        .lane_id => try buf.appendSlice(allocator, "(hix2_kir_ir::kir_ir_linear_tid() & 31u)"),
+        .wave_id => try buf.appendSlice(allocator, "(hix2_kir_ir::kir_ir_linear_tid() >> 5)"),
         .block_id => |d| try appendFmt(buf, allocator, "static_cast<uint32_t>(blockIdx.{s})", .{d.suffix()}),
         .load_global => |lg| try emitLoadGlobal(k, lg.param, lg.index, lg.cache_policy, buf, allocator),
         .load_lds => |ll| {
@@ -332,14 +339,27 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
             .loop => |lp| {
                 const iv = k.vars[lp.iter_var];
                 try appendIndent(buf, allocator, depth);
+                try appendFmt(buf, allocator, "const {s} kir_stop_{d} = ", .{ computeCppType(iv.dtype), sid });
+                try emitExpr(k, lp.stop, buf, allocator);
+                try buf.appendSlice(allocator, ";\n");
+                try appendIndent(buf, allocator, depth);
+                try appendFmt(buf, allocator, "const {s} kir_step_{d} = ", .{ computeCppType(iv.dtype), sid });
+                try emitExpr(k, lp.step, buf, allocator);
+                try buf.appendSlice(allocator, ";\n");
+                try appendIndent(buf, allocator, depth);
                 try appendFmt(buf, allocator, "for ({s} {s} = ", .{ computeCppType(iv.dtype), iv.name });
                 try emitExpr(k, lp.start, buf, allocator);
-                try appendFmt(buf, allocator, "; {s} < ", .{iv.name});
-                try emitExpr(k, lp.stop, buf, allocator);
-                try appendFmt(buf, allocator, "; {s} += ", .{iv.name});
-                try emitExpr(k, lp.step, buf, allocator);
-                try buf.appendSlice(allocator, ") {\n");
+                try appendFmt(buf, allocator, "; {s} < kir_stop_{d}; ) {{\n", .{ iv.name, sid });
                 try emitStmts(k, lp.body, depth + 1, buf, allocator);
+                try appendIndent(buf, allocator, depth + 1);
+                try appendFmt(
+                    buf,
+                    allocator,
+                    "if ((static_cast<uint32_t>(kir_stop_{d}) - static_cast<uint32_t>({s})) <= static_cast<uint32_t>(kir_step_{d})) {{ break; }}\n",
+                    .{ sid, iv.name, sid },
+                );
+                try appendIndent(buf, allocator, depth + 1);
+                try appendFmt(buf, allocator, "{s} += kir_step_{d};\n", .{ iv.name, sid });
                 try appendIndent(buf, allocator, depth);
                 try buf.appendSlice(allocator, "}\n");
             },

@@ -279,6 +279,74 @@ test "validator rejects non-progressing and non-constant loop steps" {
     }
 }
 
+test "HIP lane_id and wave_id flatten multidimensional block thread IDs" {
+    const allocator = std.testing.allocator;
+    var b = ast.Builder.init(allocator, "flat_tid_probe", 256);
+    defer b.deinit();
+
+    const p_out = try b.addParam("out", .ptr_mut, .u32);
+    const lane = try b.laneId();
+    const wave = try b.waveId();
+    const s0 = try b.storeGlobal(p_out, lane, wave, .cached);
+    var k = try b.finish(&.{s0});
+    defer k.deinit(allocator);
+
+    const hip = try emit_hip.emitModule(&.{k}, allocator);
+    defer allocator.free(hip);
+
+    try std.testing.expect(std.mem.indexOf(u8, hip, "kir_ir_linear_tid()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "static_cast<uint32_t>(blockDim.x)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "static_cast<uint32_t>(blockDim.y)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "(hix2_kir_ir::kir_ir_linear_tid() & 31u)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "(hix2_kir_ir::kir_ir_linear_tid() >> 5)") != null);
+}
+
+test "HIP and Metal emitters guard loop increments against overflow and UB" {
+    const allocator = std.testing.allocator;
+
+    // u32 loop near UINT32_MAX: 0..0xfffffff0 step 0x10000000.
+    {
+        var b = ast.Builder.init(allocator, "loop_u32_near_max", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("i", .u32);
+        const lp = try b.loop(iv, try b.constU32(0), try b.constU32(0xffff_fff0), try b.constU32(0x1000_0000), &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+
+        const hip = try emit_hip.emitModule(&.{k}, allocator);
+        defer allocator.free(hip);
+        const msl = try emit_metal.emitModule(&.{k}, allocator);
+        defer allocator.free(msl);
+
+        try std.testing.expect(std.mem.indexOf(u8, hip, "if ((static_cast<uint32_t>(kir_stop_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hip, "static_cast<uint32_t>(i)) <= static_cast<uint32_t>(kir_step_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hip, "{ break; }") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msl, "if ((uint(kir_stop_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msl, "uint(i)) <= uint(kir_step_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msl, "{ break; }") != null);
+    }
+
+    // i32 loop near INT32_MAX: (INT32_MAX - 10)..INT32_MAX step 16.
+    {
+        var b = ast.Builder.init(allocator, "loop_i32_near_max", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("j", .i32);
+        const lp = try b.loop(iv, try b.constI32(std.math.maxInt(i32) - 10), try b.constI32(std.math.maxInt(i32)), try b.constI32(16), &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+
+        const hip = try emit_hip.emitModule(&.{k}, allocator);
+        defer allocator.free(hip);
+        const msl = try emit_metal.emitModule(&.{k}, allocator);
+        defer allocator.free(msl);
+
+        try std.testing.expect(std.mem.indexOf(u8, hip, "for (int32_t j = (2147483637); j < kir_stop_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hip, "if ((static_cast<uint32_t>(kir_stop_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msl, "for (int j = (2147483637); j < kir_stop_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msl, "if ((uint(kir_stop_") != null);
+    }
+}
+
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
     const allocator = std.testing.allocator;
     const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;

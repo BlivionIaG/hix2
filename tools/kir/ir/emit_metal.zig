@@ -287,14 +287,27 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
             .loop => |lp| {
                 const iv = k.vars[lp.iter_var];
                 try appendIndent(buf, allocator, depth);
+                try appendFmt(buf, allocator, "const {s} kir_stop_{d} = ", .{ computeMslType(iv.dtype), sid });
+                try emitExpr(k, lp.stop, buf, allocator);
+                try buf.appendSlice(allocator, ";\n");
+                try appendIndent(buf, allocator, depth);
+                try appendFmt(buf, allocator, "const {s} kir_step_{d} = ", .{ computeMslType(iv.dtype), sid });
+                try emitExpr(k, lp.step, buf, allocator);
+                try buf.appendSlice(allocator, ";\n");
+                try appendIndent(buf, allocator, depth);
                 try appendFmt(buf, allocator, "for ({s} {s} = ", .{ computeMslType(iv.dtype), iv.name });
                 try emitExpr(k, lp.start, buf, allocator);
-                try appendFmt(buf, allocator, "; {s} < ", .{iv.name});
-                try emitExpr(k, lp.stop, buf, allocator);
-                try appendFmt(buf, allocator, "; {s} += ", .{iv.name});
-                try emitExpr(k, lp.step, buf, allocator);
-                try buf.appendSlice(allocator, ") {\n");
+                try appendFmt(buf, allocator, "; {s} < kir_stop_{d}; ) {{\n", .{ iv.name, sid });
                 try emitStmts(k, lp.body, depth + 1, buf, allocator);
+                try appendIndent(buf, allocator, depth + 1);
+                try appendFmt(
+                    buf,
+                    allocator,
+                    "if ((uint(kir_stop_{d}) - uint({s})) <= uint(kir_step_{d})) {{ break; }}\n",
+                    .{ sid, iv.name, sid },
+                );
+                try appendIndent(buf, allocator, depth + 1);
+                try appendFmt(buf, allocator, "{s} += kir_step_{d};\n", .{ iv.name, sid });
                 try appendIndent(buf, allocator, depth);
                 try buf.appendSlice(allocator, "}\n");
             },
