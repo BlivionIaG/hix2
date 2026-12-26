@@ -296,6 +296,7 @@ __device__ __forceinline__ void kvo1_fw_delta_update_body(const Hix2KvO1FwDeltaA
 
 __device__ __forceinline__ float kvo1_read_kv_elem_f32(
     G_CPTR(uint8_t) rec_bytes,
+    G_CPTR(uint16_t) planar_sc_row,
     uint32_t elem,
     uint32_t dim,
     uint32_t kv_mode) {
@@ -304,6 +305,11 @@ __device__ __forceinline__ float kvo1_read_kv_elem_f32(
         return f16_bits_to_f32(rec_f16[elem]);
     }
     const uint32_t grp = elem >> 5;
+    if (kv_mode == HIX2_KV_MODE_INT8_PLANAR_SYM) {
+        const float sc = f16_bits_to_f32(planar_sc_row[grp]);
+        const int32_t qv = static_cast<int8_t>(rec_bytes[elem]);
+        return static_cast<float>(qv) * sc;
+    }
     const uint32_t meta = *reinterpret_cast<G_CPTR(uint32_t)>(rec_bytes + static_cast<uint64_t>(dim) + static_cast<uint64_t>(grp) * 4u);
     const float sc = f16_bits_to_f32(static_cast<uint16_t>(meta & 0xFFFFu));
     const float zp = f16_bits_to_f32(static_cast<uint16_t>(meta >> 16));
@@ -321,10 +327,12 @@ __device__ __forceinline__ void kvo1_fw_delta_update_kv_block_body(const Hix2KvO
         args.state_s_va == 0ull || args.norm_z_va == 0ull) {
         return;
     }
-    if (args.kv_mode != HIX2_KV_MODE_FP16 && args.kv_mode != HIX2_KV_MODE_INT8_PER32) {
+    if (args.kv_mode != HIX2_KV_MODE_FP16 &&
+        args.kv_mode != HIX2_KV_MODE_INT8_PER32 &&
+        args.kv_mode != HIX2_KV_MODE_INT8_PLANAR_SYM) {
         return;
     }
-    if (args.kv_mode == HIX2_KV_MODE_INT8_PER32 &&
+    if (args.kv_mode != HIX2_KV_MODE_FP16 &&
         ((args.d_k & 31u) != 0u || (args.d_v & 31u) != 0u)) {
         return;
     }
@@ -333,19 +341,32 @@ __device__ __forceinline__ void kvo1_fw_delta_update_kv_block_body(const Hix2KvO
     const uint32_t d_k = args.d_k;
     const uint32_t d_v = args.d_v;
     const uint32_t kv_mode = args.kv_mode;
+    const bool is_planar_sym = (kv_mode == HIX2_KV_MODE_INT8_PLANAR_SYM);
     const uint64_t dk_dv = static_cast<uint64_t>(d_k) * static_cast<uint64_t>(d_v);
+    const uint64_t k_groups = static_cast<uint64_t>(d_k >> 5);
+    const uint64_t v_groups = static_cast<uint64_t>(d_v >> 5);
     const uint64_t k_rec_bytes = (kv_mode == HIX2_KV_MODE_FP16)
         ? (static_cast<uint64_t>(d_k) * 2ull)
-        : (static_cast<uint64_t>(d_k) + static_cast<uint64_t>(d_k >> 5) * 4ull);
+        : (is_planar_sym ? static_cast<uint64_t>(d_k) : (static_cast<uint64_t>(d_k) + k_groups * 4ull));
     const uint64_t v_rec_bytes = (kv_mode == HIX2_KV_MODE_FP16)
         ? (static_cast<uint64_t>(d_v) * 2ull)
-        : (static_cast<uint64_t>(d_v) + static_cast<uint64_t>(d_v >> 5) * 4ull);
+        : (is_planar_sym ? static_cast<uint64_t>(d_v) : (static_cast<uint64_t>(d_v) + v_groups * 4ull));
     const uint64_t pool_recs = static_cast<uint64_t>(args.n_kv_heads) * static_cast<uint64_t>(args.block_size);
-    const uint64_t k_pool_bytes = pool_recs * k_rec_bytes;
-    const uint64_t block_bytes = k_pool_bytes + pool_recs * v_rec_bytes;
-    const uint64_t blk_base = args.kv_pool_va + static_cast<uint64_t>(args.block_idx) * block_bytes;
-    const uint64_t k_head_base = blk_base + static_cast<uint64_t>(h) * static_cast<uint64_t>(args.block_size) * k_rec_bytes;
-    const uint64_t v_head_base = blk_base + k_pool_bytes + static_cast<uint64_t>(h) * static_cast<uint64_t>(args.block_size) * v_rec_bytes;
+    const uint64_t k_data_bytes = pool_recs * k_rec_bytes;
+    const uint64_t v_data_bytes = pool_recs * v_rec_bytes;
+    const uint64_t k_pool_bytes = is_planar_sym ? (k_data_bytes + pool_recs * k_groups * 2ull) : k_data_bytes;
+    const uint64_t v_pool_bytes = is_planar_sym ? (v_data_bytes + pool_recs * v_groups * 2ull) : v_data_bytes;
+    const uint64_t k_blk_base = (args.v_pool_va != 0ull)
+        ? (args.kv_pool_va + static_cast<uint64_t>(args.block_idx) * k_pool_bytes)
+        : (args.kv_pool_va + static_cast<uint64_t>(args.block_idx) * (k_pool_bytes + v_pool_bytes));
+    const uint64_t v_blk_base = (args.v_pool_va != 0ull)
+        ? (args.v_pool_va + static_cast<uint64_t>(args.block_idx) * v_pool_bytes)
+        : (k_blk_base + k_pool_bytes);
+    const uint64_t head_row_base = static_cast<uint64_t>(h) * static_cast<uint64_t>(args.block_size);
+    const uint64_t k_head_base = k_blk_base + head_row_base * k_rec_bytes;
+    const uint64_t v_head_base = v_blk_base + head_row_base * v_rec_bytes;
+    const uint64_t k_sc_base = k_blk_base + k_data_bytes + head_row_base * k_groups * 2ull;
+    const uint64_t v_sc_base = v_blk_base + v_data_bytes + head_row_base * v_groups * 2ull;
 
     const float eps = fmaxf(args.eps, 1e-12f);
     const float gamma = args.gamma;
@@ -364,10 +385,16 @@ __device__ __forceinline__ void kvo1_fw_delta_update_kv_block_body(const Hix2KvO
     for (uint32_t t = 0u; t < args.n_tokens; ++t) {
         G_CPTR(uint8_t) k_rec = reinterpret_cast<G_CPTR(uint8_t)>(k_head_base + static_cast<uint64_t>(t) * k_rec_bytes);
         G_CPTR(uint8_t) v_rec = reinterpret_cast<G_CPTR(uint8_t)>(v_head_base + static_cast<uint64_t>(t) * v_rec_bytes);
+        G_CPTR(uint16_t) k_sc_row = is_planar_sym
+            ? reinterpret_cast<G_CPTR(uint16_t)>(k_sc_base + static_cast<uint64_t>(t) * k_groups * 2ull)
+            : nullptr;
+        G_CPTR(uint16_t) v_sc_row = is_planar_sym
+            ? reinterpret_cast<G_CPTR(uint16_t)>(v_sc_base + static_cast<uint64_t>(t) * v_groups * 2ull)
+            : nullptr;
 
         float phi_sq = 0.0f;
         for (uint32_t i = tid; i < d_k; i += static_cast<uint32_t>(kKvO1FwThreads)) {
-            const float kv = kvo1_read_kv_elem_f32(k_rec, i, d_k, kv_mode);
+            const float kv = kvo1_read_kv_elem_f32(k_rec, k_sc_row, i, d_k, kv_mode);
             const float p = kvo1_phi_positive_f32(kv);
             s_phi[i] = p;
             phi_sq = fmaf(p, p, phi_sq);
@@ -393,7 +420,7 @@ __device__ __forceinline__ void kvo1_fw_delta_update_kv_block_body(const Hix2KvO
             for (uint32_t i = 0u; i < d_k; ++i) {
                 pred = fmaf(s_phi[i], S[static_cast<uint64_t>(i) * static_cast<uint64_t>(d_v) + j0], pred);
             }
-            const float vj = kvo1_read_kv_elem_f32(v_rec, j0, d_v, kv_mode);
+            const float vj = kvo1_read_kv_elem_f32(v_rec, v_sc_row, j0, d_v, kv_mode);
             e0 = vj - gamma * pred;
             err_sq_part = fmaf(e0, e0, err_sq_part);
             v_sq_part = fmaf(vj, vj, v_sq_part);
@@ -405,7 +432,7 @@ __device__ __forceinline__ void kvo1_fw_delta_update_kv_block_body(const Hix2KvO
             for (uint32_t i = 0u; i < d_k; ++i) {
                 pred = fmaf(s_phi[i], S[static_cast<uint64_t>(i) * static_cast<uint64_t>(d_v) + j1], pred);
             }
-            const float vj = kvo1_read_kv_elem_f32(v_rec, j1, d_v, kv_mode);
+            const float vj = kvo1_read_kv_elem_f32(v_rec, v_sc_row, j1, d_v, kv_mode);
             e1 = vj - gamma * pred;
             err_sq_part = fmaf(e1, e1, err_sq_part);
             v_sq_part = fmaf(vj, vj, v_sq_part);

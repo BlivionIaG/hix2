@@ -23,6 +23,9 @@ pub const SAL_FLAG_READ_ONLY_EMA: u32 = 1 << 1;
 
 pub const KV_MODE_FP16: u32 = @backingInt(kv_pager.KvCacheMode.fp16);
 pub const KV_MODE_INT8_PER32: u32 = @backingInt(kv_pager.KvCacheMode.int8_per32);
+/// Planar symmetric group-32 INT8 with f16 scales (zero-point=0), matching Mistral-5 DSA KV pool
+/// (`int8[pool_recs][dim]` followed by `f16[pool_recs][dim/32]`, e.g. `17*d` bytes/block for `block_size=16`).
+pub const KV_MODE_INT8_PLANAR_SYM: u32 = 2;
 
 /// Matches `struct Hix2KvO1SalienceArgs` in `abi/common/hix2_kv_o1_abi.h` (104 bytes).
 pub const SalienceArgs = extern struct {
@@ -83,12 +86,13 @@ pub const FwQueryFuseArgs = extern struct {
     pad0: u32 = 0,
 };
 
-/// Matches `struct Hix2KvO1FwDeltaKvBlockArgs` in `abi/common/hix2_kv_o1_abi.h` (80 bytes).
+/// Matches `struct Hix2KvO1FwDeltaKvBlockArgs` in `abi/common/hix2_kv_o1_abi.h` (88 bytes).
 pub const FwDeltaKvBlockArgs = extern struct {
     kv_pool_va: u64 = 0,
     state_s_va: u64 = 0,
     norm_z_va: u64 = 0,
     err_ratio_va: u64 = 0,
+    v_pool_va: u64 = 0,
     block_idx: u32 = 0,
     n_tokens: u32 = 0,
     block_size: u32 = KV_BLOCK_SIZE,
@@ -107,7 +111,7 @@ comptime {
     if (@sizeOf(SalienceArgs) != 104) @compileError("SalienceArgs must be 104 bytes");
     if (@sizeOf(FwDeltaArgs) != 80) @compileError("FwDeltaArgs must be 80 bytes");
     if (@sizeOf(FwQueryFuseArgs) != 80) @compileError("FwQueryFuseArgs must be 80 bytes");
-    if (@sizeOf(FwDeltaKvBlockArgs) != 80) @compileError("FwDeltaKvBlockArgs must be 80 bytes");
+    if (@sizeOf(FwDeltaKvBlockArgs) != 88) @compileError("FwDeltaKvBlockArgs must be 88 bytes");
 }
 
 pub const EscalationDecision = enum(u8) {
@@ -725,7 +729,52 @@ pub fn fwDeltaUpdateSingleHeadCpu(
     return err_norm / @max(v_norm, eps);
 }
 
-/// CPU reference matching `hix2_kvo1_fw_delta_update_kv_block` (FP16 & affine-f16 INT8_PER32).
+/// Quantizes one row of `src_f16` into planar symmetric group-32 INT8 + f16 scales
+/// matching `mistral5_ops.hip:1132-1158` (`dst_q`: `[dim] i8`, `dst_sc`: `[dim/32] u16` f16 bits).
+pub fn quantizeInt8PlanarSymF16(src_f16: []const u16, dst_q: []u8, dst_sc: []u8) void {
+    const dim = src_f16.len;
+    std.debug.assert((dim & 31) == 0);
+    const n_grp = dim / 32;
+    std.debug.assert(dst_q.len == dim and dst_sc.len == n_grp * 2);
+    for (0..n_grp) |g| {
+        const base = g * 32;
+        var amax: f32 = 0.0;
+        for (0..32) |i| {
+            const v: f32 = @floatCast(@as(f16, @bitCast(src_f16[base + i])));
+            amax = @max(amax, @abs(v));
+        }
+        const sc_h: f16 = @floatCast(amax * (1.0 / 127.0));
+        const sc_f: f32 = @floatCast(sc_h);
+        const inv: f32 = if (sc_f > 0.0) (1.0 / sc_f) else 0.0;
+        for (0..32) |i| {
+            const v: f32 = @floatCast(@as(f16, @bitCast(src_f16[base + i])));
+            const q_f = @round(v * inv);
+            const q_i: i32 = std.math.clamp(@as(i32, @intFromFloat(q_f)), -127, 127);
+            dst_q[base + i] = @bitCast(@as(i8, @intCast(q_i)));
+        }
+        std.mem.writeInt(u16, dst_sc[g * 2 ..][0..2], @bitCast(sc_h), .little);
+    }
+}
+
+/// Dequantizes one row of planar symmetric group-32 INT8 + f16 scales matching `mistral5_ops.hip`.
+pub fn dequantizeInt8PlanarSymF16(src_q: []const u8, src_sc: []const u8, dst_f32: []f32) void {
+    const dim = dst_f32.len;
+    std.debug.assert((dim & 31) == 0);
+    const n_grp = dim / 32;
+    std.debug.assert(src_q.len == dim and src_sc.len == n_grp * 2);
+    for (0..n_grp) |g| {
+        const sc_bits = std.mem.readInt(u16, src_sc[g * 2 ..][0..2], .little);
+        const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
+        const base = g * 32;
+        for (0..32) |i| {
+            const qv: i8 = @bitCast(src_q[base + i]);
+            dst_f32[base + i] = @as(f32, @floatFromInt(qv)) * sc;
+        }
+    }
+}
+
+/// CPU reference matching `hix2_kvo1_fw_delta_update_kv_block` (FP16, affine INT8_PER32,
+/// and planar symmetric INT8_PLANAR_SYM; interleaved or separate K/V pools).
 pub fn fwDeltaUpdateKvBlockCpu(
     kv_pool_bytes: []const u8,
     block_idx: u32,
@@ -743,22 +792,74 @@ pub fn fwDeltaUpdateKvBlockCpu(
     trust_max_norm: f32,
     eps_in: f32,
 ) void {
+    fwDeltaUpdateKvBlockExCpu(
+        kv_pool_bytes,
+        null,
+        block_idx,
+        n_tokens,
+        block_size,
+        n_kv_heads,
+        d_k,
+        d_v,
+        kv_mode,
+        state_s,
+        norm_z,
+        err_ratio_out,
+        gamma,
+        eta,
+        trust_max_norm,
+        eps_in,
+    );
+}
+
+/// Extended CPU reference supporting optional separate `v_pool_bytes` and `KV_MODE_INT8_PLANAR_SYM`.
+pub fn fwDeltaUpdateKvBlockExCpu(
+    kv_pool_bytes: []const u8,
+    v_pool_bytes_opt: ?[]const u8,
+    block_idx: u32,
+    n_tokens: u32,
+    block_size: u32,
+    n_kv_heads: u32,
+    d_k: u32,
+    d_v: u32,
+    kv_mode: u32,
+    state_s: []f32,
+    norm_z: []f32,
+    err_ratio_out: ?[]f32,
+    gamma: f32,
+    eta: f32,
+    trust_max_norm: f32,
+    eps_in: f32,
+) void {
     if (n_tokens == 0 or block_size == 0 or n_tokens > block_size or n_kv_heads == 0) return;
     if (d_k == 0 or d_k > MAX_HEAD_DIM or d_v == 0 or d_v > MAX_HEAD_DIM) return;
-    if (kv_mode != KV_MODE_FP16 and kv_mode != KV_MODE_INT8_PER32) return;
-    if (kv_mode == KV_MODE_INT8_PER32 and ((d_k & 31) != 0 or (d_v & 31) != 0)) return;
+    if (kv_mode != KV_MODE_FP16 and kv_mode != KV_MODE_INT8_PER32 and kv_mode != KV_MODE_INT8_PLANAR_SYM) return;
+    if (kv_mode != KV_MODE_FP16 and ((d_k & 31) != 0 or (d_v & 31) != 0)) return;
 
     const eps = @max(eps_in, 1e-12);
     const dk: usize = d_k;
     const dv: usize = d_v;
     const n_h: usize = n_kv_heads;
     const bs: usize = block_size;
-    const k_rec_bytes: usize = if (kv_mode == KV_MODE_FP16) dk * 2 else dk + (dk / 32) * 4;
-    const v_rec_bytes: usize = if (kv_mode == KV_MODE_FP16) dv * 2 else dv + (dv / 32) * 4;
+    const is_planar_sym = (kv_mode == KV_MODE_INT8_PLANAR_SYM);
+    const k_groups: usize = dk / 32;
+    const v_groups: usize = dv / 32;
+    const k_rec_bytes: usize = if (kv_mode == KV_MODE_FP16) dk * 2 else if (is_planar_sym) dk else dk + k_groups * 4;
+    const v_rec_bytes: usize = if (kv_mode == KV_MODE_FP16) dv * 2 else if (is_planar_sym) dv else dv + v_groups * 4;
     const pool_recs: usize = n_h * bs;
-    const k_pool_bytes: usize = pool_recs * k_rec_bytes;
-    const block_bytes: usize = k_pool_bytes + pool_recs * v_rec_bytes;
-    const blk_base: usize = @as(usize, block_idx) * block_bytes;
+    const k_data_bytes: usize = pool_recs * k_rec_bytes;
+    const v_data_bytes: usize = pool_recs * v_rec_bytes;
+    const k_pool_bytes: usize = if (is_planar_sym) k_data_bytes + pool_recs * k_groups * 2 else k_data_bytes;
+    const v_pool_bytes_blk: usize = if (is_planar_sym) v_data_bytes + pool_recs * v_groups * 2 else v_data_bytes;
+    const v_src: []const u8 = v_pool_bytes_opt orelse kv_pool_bytes;
+    const k_blk_base: usize = if (v_pool_bytes_opt != null)
+        @as(usize, block_idx) * k_pool_bytes
+    else
+        @as(usize, block_idx) * (k_pool_bytes + v_pool_bytes_blk);
+    const v_blk_base: usize = if (v_pool_bytes_opt != null)
+        @as(usize, block_idx) * v_pool_bytes_blk
+    else
+        k_blk_base + k_pool_bytes;
 
     var k_f32: [MAX_HEAD_DIM]f32 = undefined;
     var v_f32: [MAX_HEAD_DIM]f32 = undefined;
@@ -768,12 +869,15 @@ pub fn fwDeltaUpdateKvBlockCpu(
     for (0..n_h) |h| {
         const s_slice = state_s[h * dk * dv ..][0 .. dk * dv];
         const z_slice = norm_z[h * dk ..][0..dk];
-        const k_head_base = blk_base + h * bs * k_rec_bytes;
-        const v_head_base = blk_base + k_pool_bytes + h * bs * v_rec_bytes;
+        const head_row_base = h * bs;
+        const k_head_base = k_blk_base + head_row_base * k_rec_bytes;
+        const v_head_base = v_blk_base + head_row_base * v_rec_bytes;
+        const k_sc_base = k_blk_base + k_data_bytes + head_row_base * k_groups * 2;
+        const v_sc_base = v_blk_base + v_data_bytes + head_row_base * v_groups * 2;
 
         for (0..n_tokens) |t| {
             const k_rec = kv_pool_bytes[k_head_base + t * k_rec_bytes ..][0..k_rec_bytes];
-            const v_rec = kv_pool_bytes[v_head_base + t * v_rec_bytes ..][0..v_rec_bytes];
+            const v_rec = v_src[v_head_base + t * v_rec_bytes ..][0..v_rec_bytes];
             if (kv_mode == KV_MODE_FP16) {
                 for (0..dk) |i| {
                     const bits = std.mem.readInt(u16, k_rec[i * 2 ..][0..2], .little);
@@ -783,6 +887,11 @@ pub fn fwDeltaUpdateKvBlockCpu(
                     const bits = std.mem.readInt(u16, v_rec[j * 2 ..][0..2], .little);
                     v_f32[j] = @floatCast(@as(f16, @bitCast(bits)));
                 }
+            } else if (is_planar_sym) {
+                const k_sc = kv_pool_bytes[k_sc_base + t * k_groups * 2 ..][0 .. k_groups * 2];
+                const v_sc = v_src[v_sc_base + t * v_groups * 2 ..][0 .. v_groups * 2];
+                dequantizeInt8PlanarSymF16(k_rec, k_sc, k_f32[0..dk]);
+                dequantizeInt8PlanarSymF16(v_rec, v_sc, v_f32[0..dv]);
             } else {
                 dequantizeInt8Per32AffineF16(k_rec, k_f32[0..dk]);
                 dequantizeInt8Per32AffineF16(v_rec, v_f32[0..dv]);
@@ -3011,6 +3120,37 @@ pub const KvO1Runtime = struct {
         tile_idx: u32,
         opts: hal.DispatchOpts,
     ) !void {
+        return self.submitDeltaUpdateKvBlockEx(
+            q,
+            seq_idx,
+            tracked_idx,
+            kv_pool_va,
+            0,
+            block_idx,
+            n_tokens,
+            block_size,
+            kv_mode,
+            tile_idx,
+            opts,
+        );
+    }
+
+    /// Extended paged KV block delta update supporting optional separate `v_pool_va`
+    /// (`0` => interleaved `[K | V]` in `kv_pool_va`) and `KV_MODE_INT8_PLANAR_SYM`.
+    pub fn submitDeltaUpdateKvBlockEx(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        seq_idx: usize,
+        tracked_idx: usize,
+        kv_pool_va: u64,
+        v_pool_va: u64,
+        block_idx: u32,
+        n_tokens: u32,
+        block_size: u32,
+        kv_mode: u32,
+        tile_idx: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
         if (!self.isSlotActive(seq_idx) or tracked_idx >= self.cfg.num_layers or n_tokens == 0) return;
         if (n_tokens > block_size or block_size == 0) return error.InvalidConfig;
         if (tile_idx >= self.opts.max_delta_tiles) return error.DeltaTokensExceedTelemetryCap;
@@ -3020,6 +3160,7 @@ pub const KvO1Runtime = struct {
             .state_s_va = self.stateSVa(seq_idx, tracked_idx),
             .norm_z_va = self.normZVa(seq_idx, tracked_idx),
             .err_ratio_va = self.errRatioTileVa(tracked_idx, tile_idx),
+            .v_pool_va = v_pool_va,
             .block_idx = block_idx,
             .n_tokens = n_tokens,
             .block_size = block_size,
@@ -4756,11 +4897,12 @@ test "KirKvO1 Phase 2 multi-tile delta preserves earlier high/NaN residual and c
 
 test "KirKvO1 Phase 3 FwDeltaKvBlockArgs, affine INT8_PER32, fromBudget, and 262K Tier0 tracker" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(FwDeltaKvBlockArgs));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(FwDeltaKvBlockArgs));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(FwDeltaKvBlockArgs, "kv_pool_va"));
-    try std.testing.expectEqual(@as(usize, 32), @offsetOf(FwDeltaKvBlockArgs, "block_idx"));
-    try std.testing.expectEqual(@as(usize, 56), @offsetOf(FwDeltaKvBlockArgs, "kv_mode"));
-    try std.testing.expectEqual(@as(usize, 76), @offsetOf(FwDeltaKvBlockArgs, "flags"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(FwDeltaKvBlockArgs, "v_pool_va"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(FwDeltaKvBlockArgs, "block_idx"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(FwDeltaKvBlockArgs, "kv_mode"));
+    try std.testing.expectEqual(@as(usize, 84), @offsetOf(FwDeltaKvBlockArgs, "flags"));
 
     // fromBudget enforces min 256 tokens, rounds to 16-token blocks, and splits cleanly.
     const ob_min = KvO1EngineOptions.fromBudget(.active_fuse, 64);
@@ -4991,4 +5133,98 @@ test "KirKvO1 Phase 3 escalated slots spill into reserve then drop bounded witho
         try std.testing.expect(rt.slots[0].tier0.?.containsTokenPos(needle_pos));
         try std.testing.expect(rt.slots[0].tier0.?.containsTokenPos(total_stream_tokens - 1));
     }
+}
+
+test "KirKvO1 planar symmetric INT8 and separate v_pool_va match Mistral-5 DSA layout byte-for-byte" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(FwDeltaKvBlockArgs));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(FwDeltaKvBlockArgs, "v_pool_va"));
+
+    const d: usize = 256;
+    const bs: usize = KV_BLOCK_SIZE; // 16
+    const n_grp: usize = d / 32; // 8
+    const data_bytes: usize = bs * d; // 4096
+    const sc_bytes: usize = bs * n_grp * 2; // 256
+    const blk_stride: usize = data_bytes + sc_bytes; // 4352 == 256 * 17 == m5_kv_i8_blk_stride(256)
+    try std.testing.expectEqual(@as(usize, d * 17), blk_stride);
+
+    const n_blks: usize = 3;
+    const blk_idx: u32 = 1;
+    const k_sep = try alloc.alloc(u8, n_blks * blk_stride);
+    defer alloc.free(k_sep);
+    const v_sep = try alloc.alloc(u8, n_blks * blk_stride);
+    defer alloc.free(v_sep);
+    const kv_interleaved = try alloc.alloc(u8, n_blks * blk_stride * 2);
+    defer alloc.free(kv_interleaved);
+    @memset(k_sep, 0xA5);
+    @memset(v_sep, 0x5A);
+    @memset(kv_interleaved, 0x3C);
+
+    var prng = std.Random.DefaultPrng.init(0xC0DE_5151_ABCD_1234);
+    const rand = prng.random();
+    var k_f16: [d]u16 = undefined;
+    var v_f16: [d]u16 = undefined;
+    const n_tok: usize = 11;
+
+    // Populate block `blk_idx` identically in separate K/V pools (non-streaming) and interleaved [K|V] (streaming).
+    const k_base = @as(usize, blk_idx) * blk_stride;
+    const v_base = @as(usize, blk_idx) * blk_stride;
+    const kv_base = @as(usize, blk_idx) * blk_stride * 2;
+    for (0..n_tok) |t| {
+        for (&k_f16) |*x| x.* = @bitCast(@as(f16, @floatCast(rand.float(f32) * 4.0 - 2.0)));
+        for (&v_f16) |*x| x.* = @bitCast(@as(f16, @floatCast(rand.float(f32) * 3.0 - 1.5)));
+        quantizeInt8PlanarSymF16(
+            &k_f16,
+            k_sep[k_base + t * d ..][0..d],
+            k_sep[k_base + data_bytes + t * n_grp * 2 ..][0 .. n_grp * 2],
+        );
+        quantizeInt8PlanarSymF16(
+            &v_f16,
+            v_sep[v_base + t * d ..][0..d],
+            v_sep[v_base + data_bytes + t * n_grp * 2 ..][0 .. n_grp * 2],
+        );
+    }
+    // Verify byte-exact copy matches mistral5_ops.hip:1132-1158 offsets directly.
+    @memcpy(kv_interleaved[kv_base..][0..blk_stride], k_sep[k_base..][0..blk_stride]);
+    @memcpy(kv_interleaved[kv_base + blk_stride ..][0..blk_stride], v_sep[v_base..][0..blk_stride]);
+
+    // Check dequantization matches inline mistral5_ops.hip formula (`int8(q) * f16(sc)`).
+    var k_deq: [d]f32 = undefined;
+    dequantizeInt8PlanarSymF16(
+        k_sep[k_base..][0..d],
+        k_sep[k_base + data_bytes ..][0 .. n_grp * 2],
+        &k_deq,
+    );
+    for (0..d) |i| {
+        const qv: i8 = @bitCast(k_sep[k_base + i]);
+        const sc_u16 = std.mem.readInt(u16, k_sep[k_base + data_bytes + (i >> 5) * 2 ..][0..2], .little);
+        const expected: f32 = @as(f32, @floatFromInt(qv)) * @as(f32, @floatCast(@as(f16, @bitCast(sc_u16))));
+        try std.testing.expectEqual(expected, k_deq[i]);
+    }
+
+    const s_sep = try alloc.alloc(f32, d * d);
+    defer alloc.free(s_sep);
+    const z_sep = try alloc.alloc(f32, d);
+    defer alloc.free(z_sep);
+    const er_sep = try alloc.alloc(f32, n_tok);
+    defer alloc.free(er_sep);
+    const s_int = try alloc.alloc(f32, d * d);
+    defer alloc.free(s_int);
+    const z_int = try alloc.alloc(f32, d);
+    defer alloc.free(z_int);
+    const er_int = try alloc.alloc(f32, n_tok);
+    defer alloc.free(er_int);
+    @memset(s_sep, 0.0);
+    @memset(z_sep, 0.0);
+    @memset(er_sep, 0.0);
+    @memset(s_int, 0.0);
+    @memset(z_int, 0.0);
+    @memset(er_int, 0.0);
+
+    fwDeltaUpdateKvBlockExCpu(k_sep, v_sep, blk_idx, @intCast(n_tok), KV_BLOCK_SIZE, 1, d, d, KV_MODE_INT8_PLANAR_SYM, s_sep, z_sep, er_sep, 0.995, 0.6, 1.5, 1e-6);
+    fwDeltaUpdateKvBlockExCpu(kv_interleaved, null, blk_idx, @intCast(n_tok), KV_BLOCK_SIZE, 1, d, d, KV_MODE_INT8_PLANAR_SYM, s_int, z_int, er_int, 0.995, 0.6, 1.5, 1e-6);
+
+    try std.testing.expectEqualSlices(f32, s_sep, s_int);
+    try std.testing.expectEqualSlices(f32, z_sep, z_int);
+    try std.testing.expectEqualSlices(f32, er_sep, er_int);
 }

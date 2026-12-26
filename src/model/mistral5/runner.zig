@@ -11,6 +11,7 @@ const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
+const kv_o1_mod = @import("../../mem/kv_o1.zig");
 const radix_tree = @import("../../mem/radix_tree.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -291,6 +292,7 @@ pub const RankState = struct {
     kv_pool_v: []u64,
     kv_pool_idx_k: []u64,
     dsa_kv_stream: ?dsa_kvstream.DsaKvStream = null,
+    kv_o1: ?kv_o1_mod.KvO1Runtime = null,
     is_rdna2: bool,
     cu_count: u32,
 };
@@ -1167,6 +1169,7 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             self.device.freeSignal(rk.dev_idx, self.router_sigs[ri]);
             self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
+            if (rk.kv_o1) |*ko| ko.deinit();
             if (rk.dsa_kv_stream) |*ds| ds.deinit();
             self.allocator.free(rk.kv_pool_k);
             self.allocator.free(rk.kv_pool_v);
@@ -1218,6 +1221,189 @@ pub const Runner = struct {
             mem_kind,
             self.max_m,
         );
+    }
+
+    /// Attaches per-rank `KirKvO1` runtime tracking all DSA (plus optional MTP) layers.
+    /// Mistral-5 DSA is MQA (`n_kv_heads = 1`, NoPE), so each TP rank maintains identical
+    /// per-KV-head fast-weight state `(S, z)` and fuses locally before `wo`.
+    pub fn attachKvO1(
+        self: *Runner,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        opts_in: kv_o1_mod.KvO1EngineOptions,
+        max_seqs: usize,
+        mem_kind: hal.MemKind,
+    ) !void {
+        if (opts_in.mode == .off) return;
+        const mc0 = &self.ranks[0].w.mc;
+        const n_dsa_all: usize = @as(usize, self.ranks[0].w.n_dsa) + @as(usize, if (self.ranks[0].w.mtp != null) 1 else 0);
+        if (n_dsa_all == 0) return;
+
+        const tracked = try self.allocator.alloc(usize, n_dsa_all);
+        defer self.allocator.free(tracked);
+        for (tracked, 0..) |*t, i| t.* = i;
+
+        const opts = opts_in.withMinDeltaTokens(self.max_m);
+        errdefer for (self.ranks) |*rk| {
+            if (rk.kv_o1) |*ko| {
+                ko.deinit();
+                rk.kv_o1 = null;
+            }
+        };
+        for (self.ranks) |*rk| {
+            rk.kv_o1 = try kv_o1_mod.KvO1Runtime.init(
+                self.allocator,
+                io,
+                self.device,
+                rk.dev_idx,
+                hsaco_dir,
+                mem_kind,
+                n_dsa_all,
+                tracked,
+                1, // Mistral-5 DSA is MQA (n_kv_heads = 1)
+                mc0.head_dim,
+                mc0.head_dim,
+                max_seqs,
+                opts,
+            );
+        }
+    }
+
+    pub fn isKvO1Tier0Active(self: *const Runner) bool {
+        if (self.ranks.len == 0) return false;
+        const ko = if (self.ranks[0].kv_o1) |*k| k else return false;
+        return ko.opts.mode == .active_fuse;
+    }
+
+    pub fn rankLogicalPos(rk: *const RankState, sl: *const types.SeqSlot) u32 {
+        if (rk.kv_o1) |*ko| {
+            if (ko.opts.mode == .active_fuse) return ko.activeLogicalTokens(sl.slot_idx);
+        }
+        return sl.pos;
+    }
+
+    pub fn resetKvO1Slot(self: *Runner, slot_idx: usize) !void {
+        for (self.ranks) |*rk| {
+            if (rk.kv_o1) |*ko| try ko.resetSlot(slot_idx);
+        }
+    }
+
+    fn allRanksKvO1Active(self: *const Runner, slot_idx: usize) bool {
+        for (self.ranks) |*rk| {
+            const ko = if (rk.kv_o1) |*k| k else return false;
+            if (!ko.isSlotActive(slot_idx)) return false;
+        }
+        return true;
+    }
+
+    /// Evicts completed Tier-0 overflow blocks into Tier-1 fast weights `(S, z)` across all
+    /// TP ranks and all DSA/MTP layers, supporting both non-streaming (`v_pool_va != 0`) and
+    /// streaming (`hostLayerVa`, `v_pool_va == 0`). On escalation on any rank, freezes Tier 1
+    /// on all ranks and applies bounded reserve + drop-without-fusion compaction so Tier-0
+    /// pool capacity is never exceeded.
+    pub fn drainKvO1OverflowBlocks(self: *Runner, sl: *types.SeqSlot) !void {
+        if (self.ranks.len == 0) return;
+        const ko0 = if (self.ranks[0].kv_o1) |*k| k else return;
+        if (ko0.opts.mode != .active_fuse) return;
+        const t0_0 = if (ko0.slots[sl.slot_idx].tier0) |*tr| tr else return;
+        const n_dsa_all: usize = @as(usize, self.ranks[0].w.n_dsa) + @as(usize, if (self.ranks[0].w.mtp != null) 1 else 0);
+        const kv_mode_u32 = types.kvO1BlockMode(self.kv_mode);
+        var compacted = false;
+
+        while (self.allRanksKvO1Active(sl.slot_idx)) {
+            const plan = t0_0.planEviction(ko0.cfg.salience_pin_threshold) orelse break;
+            if (plan.victim_lb >= sl.blocks.items.len) break;
+            const phys_blk = sl.blocks.items[plan.victim_lb];
+
+            for (self.ranks) |*rk| {
+                const ko = &rk.kv_o1.?;
+                const ds_opt: ?*const dsa_kvstream.DsaKvStream = if (rk.dsa_kv_stream) |*ds| ds else null;
+                const evict_opts: hal.DispatchOpts = if (ds_opt != null) q_sys else .{ .barrier = true };
+                for (0..n_dsa_all) |pool_idx| {
+                    const kv_pool_va = if (ds_opt) |ds| ds.hostLayerVa(pool_idx) else rk.kv_pool_k[pool_idx];
+                    const v_pool_va: u64 = if (ds_opt != null) 0 else rk.kv_pool_v[pool_idx];
+                    try ko.submitDeltaUpdateKvBlockEx(
+                        rk.q,
+                        sl.slot_idx,
+                        pool_idx,
+                        kv_pool_va,
+                        v_pool_va,
+                        phys_blk,
+                        kv_o1_mod.KV_BLOCK_SIZE,
+                        kv_o1_mod.KV_BLOCK_SIZE,
+                        kv_mode_u32,
+                        0,
+                        evict_opts,
+                    );
+                }
+            }
+            try self.syncAll();
+
+            var any_escalated = false;
+            for (self.ranks) |*rk| {
+                const esc = try rk.kv_o1.?.syncEvictionTelemetry(
+                    sl.slot_idx,
+                    plan.victim_first_token_pos,
+                    kv_o1_mod.KV_BLOCK_SIZE,
+                    0,
+                );
+                if (esc.decision == .spill_to_pager) any_escalated = true;
+            }
+            if (any_escalated) {
+                for (self.ranks) |*rk| {
+                    rk.kv_o1.?.escalateSlot(sl.slot_idx, plan.victim_first_token_pos);
+                }
+                break;
+            }
+
+            var post_escalated = false;
+            for (self.ranks) |*rk| {
+                const ko = &rk.kv_o1.?;
+                ko.slots[sl.slot_idx].tier0.?.commitEviction(plan);
+                if (plan.salient_evicted) {
+                    ko.slots[sl.slot_idx].guard.recordEvictedSalientBlock(
+                        plan.victim_first_token_pos,
+                        kv_o1_mod.KV_BLOCK_SIZE,
+                        ko.cfg,
+                    );
+                    const post_esc = ko.slots[sl.slot_idx].guard.evaluateEscalation(ko.cfg, plan.victim_first_token_pos);
+                    if (post_esc.decision == .spill_to_pager) post_escalated = true;
+                }
+            }
+            if (post_escalated) {
+                for (self.ranks) |*rk| {
+                    rk.kv_o1.?.escalateSlot(sl.slot_idx, plan.victim_first_token_pos);
+                }
+            }
+            const removed = sl.blocks.orderedRemove(plan.victim_lb);
+            self.releaseBlock(removed);
+            compacted = true;
+        }
+
+        if (!self.allRanksKvO1Active(sl.slot_idx)) {
+            while (t0_0.shouldDropEscalated(ko0.opts.tier0_reserve_blocks)) {
+                const plan = t0_0.planDropForEscalated(ko0.cfg.salience_pin_threshold) orelse break;
+                if (plan.victim_lb >= sl.blocks.items.len) break;
+                for (self.ranks) |*rk| {
+                    rk.kv_o1.?.slots[sl.slot_idx].tier0.?.commitDrop(plan);
+                }
+                const removed = sl.blocks.orderedRemove(plan.victim_lb);
+                self.releaseBlock(removed);
+                compacted = true;
+            }
+        }
+
+        if (compacted) {
+            sl.uploaded_blocks = 0;
+            if (sl.blocks.items.len > 0) {
+                const slice_bytes = std.mem.sliceAsBytes(sl.blocks.items);
+                for (self.ranks, 0..) |*rk, ri| {
+                    const st = &sl.ranks[ri];
+                    try self.device.copyH2D(rk.arena_kv.buf, st.block_table_offset, slice_bytes);
+                }
+                sl.uploaded_blocks = @intCast(sl.blocks.items.len);
+            }
+        }
     }
 
     fn submitSteerSite(
@@ -1452,7 +1638,8 @@ pub const Runner = struct {
         var t_off: u32 = 0;
         for (seqs, toks_per_seq, 0..) |sl, ts, si| {
             const sm: u32 = @intCast(ts.len);
-            const eff_end = sl.pos + sm;
+            const eff_pos = rankLogicalPos(rk, sl);
+            const eff_end = eff_pos + sm;
             const need_sparse = (eff_end > mc0.dsa_topk);
             const topk_va: u64 = if (need_sparse)
                 (rk.scratch.dsa_topk_ids.va + @as(u64, t_off) * mc0.dsa_topk * 4)
@@ -1462,7 +1649,7 @@ pub const Runner = struct {
                 .block_table_va = sl.ranks[rk.rank].block_table_va,
                 .topk_ids_va = topk_va,
                 .pos_ptr_va = if (is_decode) sl.ranks[rk.rank].pos_gpu_va else 0,
-                .pos_start = sl.pos,
+                .pos_start = eff_pos,
                 .m_tokens = sm,
                 .topk = mc0.dsa_topk,
                 .pad0 = 0,
@@ -1872,6 +2059,7 @@ pub const Runner = struct {
         var tok_cursor: u32 = 0;
         for (seqs, toks_per_seq, 0..) |sl, ts, si| {
             const sm: u32 = @intCast(ts.len);
+            const eff_pos = rankLogicalPos(rk, sl);
             if (si < tok_offs.len) tok_offs[si] = tok_cursor;
             const st = &sl.ranks[rk.rank];
 
@@ -1891,11 +2079,11 @@ pub const Runner = struct {
                 .idx_dim = idx_hd,
                 .max_seq_len = self.max_seq_len,
                 .kv_mode = kv_mode_u32,
-                .pos_imm = sl.pos,
+                .pos_imm = eff_pos,
             };
             try self.device.submitKernelEx(rk.q, k_commit, .{ sm, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvc), null, commit_opts);
 
-            const eff_end = sl.pos + sm;
+            const eff_end = eff_pos + sm;
             const need_sparse = (eff_end > mc.dsa_topk);
             const topk_va: u64 = if (need_sparse) (rk.scratch.dsa_topk_ids.va + @as(u64, tok_cursor) * mc.dsa_topk * 4) else 0;
             if (need_sparse) {
@@ -1916,7 +2104,7 @@ pub const Runner = struct {
                         .head_dim = idx_hd,
                         .scores_stride = stride,
                         .scale = idx_scale,
-                        .q_start_imm = sl.pos + off,
+                        .q_start_imm = eff_pos + off,
                         .kv_mode = kv_mode_u32,
                     };
                     try self.submitKernel(rk, k_scores, .{ (stride + 63) / 64, (bm + 31) / 32, 1 }, .{ 256, 1, 1 }, &sc_a);
@@ -1928,7 +2116,7 @@ pub const Runner = struct {
                         .m_tokens = bm,
                         .scores_stride = stride,
                         .topk = mc.dsa_topk,
-                        .q_start_imm = sl.pos + off,
+                        .q_start_imm = eff_pos + off,
                     };
                     try self.submitKernel(rk, rk.k.dsa_idx_topk, .{ bm, 1, 1 }, .{ 256, 1, 1 }, &tk_a);
                     off += bm;
@@ -1971,18 +2159,21 @@ pub const Runner = struct {
         for (seqs, toks_per_seq, 0..) |sl, ts, si| {
             const st = &sl.ranks[rk.rank];
             const sm: u32 = @intCast(ts.len);
+            const eff_pos = rankLogicalPos(rk, sl);
             const seq_tok_off: u32 = tok_offs[si];
-            const eff_end = sl.pos + sm;
+            const eff_end = eff_pos + sm;
             const topk_va: u64 = if (eff_end > mc.dsa_topk)
                 (rk.scratch.dsa_topk_ids.va + @as(u64, seq_tok_off) * mc.dsa_topk * 4)
             else
                 0;
+            const seq_q_va = rk.scratch.dsa_q.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2;
+            const seq_out_va = rk.scratch.dsa_attn_out.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2;
 
             if (is_decode and sm <= MAX_DECODE_M) {
                 const can_4h = self.m5_dsa_4head and (sm <= 2) and (hd == 256);
                 const splits: u32 = if (can_4h) (if (sm == 1) @as(u32, 64) else 32) else 16;
                 const dec_a = abi.Hix2Mistral5DsaMqaDecodeArgs{
-                    .q_va = rk.scratch.dsa_q.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
+                    .q_va = seq_q_va,
                     .k_cache_va = mqa_k_va,
                     .v_cache_va = mqa_v_va,
                     .topk_ids_va = topk_va,
@@ -1998,7 +2189,7 @@ pub const Runner = struct {
                     .num_splits = splits,
                     .topk = mc.dsa_topk,
                     .scale = attn_scale,
-                    .pos_imm = sl.pos,
+                    .pos_imm = eff_pos,
                     .kv_mode = kv_mode_u32,
                 };
                 if (can_4h) {
@@ -2010,7 +2201,7 @@ pub const Runner = struct {
                 const red_a = abi.Hix2Mistral5DsaMqaReduceArgs{
                     .partial_va = rk.scratch.dsa_partial.va,
                     .lse_va = rk.scratch.dsa_lse.va,
-                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
+                    .out_va = seq_out_va,
                     .m_tokens = sm,
                     .n_q_heads = dsa.n_q_local,
                     .head_dim = hd,
@@ -2019,16 +2210,16 @@ pub const Runner = struct {
                 try self.submitKernel(rk, rk.k.dsa_mqa_reduce, .{ dsa.n_q_local, sm, 1 }, .{ 256, 1, 1 }, &red_a);
             } else {
                 const pf_a = abi.Hix2Mistral5DsaMqaPrefillArgs{
-                    .q_va = rk.scratch.dsa_q.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
+                    .q_va = seq_q_va,
                     .k_cache_va = mqa_k_va,
                     .v_cache_va = mqa_v_va,
                     .topk_ids_va = topk_va,
-                    .out_va = rk.scratch.dsa_attn_out.va + @as(u64, seq_tok_off) * dsa.n_q_local * hd * 2,
+                    .out_va = seq_out_va,
                     .block_table_va = st.block_table_va,
                     .host_kv_va = mqa_host_va,
                     .res_va = mqa_res_va,
                     .m_tokens = sm,
-                    .q_start_pos = sl.pos,
+                    .q_start_pos = eff_pos,
                     .n_q_heads = dsa.n_q_local,
                     .head_dim = hd,
                     .topk = mc.dsa_topk,
@@ -2036,6 +2227,24 @@ pub const Runner = struct {
                     .kv_mode = kv_mode_u32,
                 };
                 try self.device.submitKernelEx(rk.q, k_mqa_pf, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pf_a), null, commit_opts);
+            }
+            if (rk.kv_o1) |*ko| {
+                if (ko.effectiveModeForSlot(sl.slot_idx) == .active_fuse) {
+                    const has_tier1 = if (ko.slots[sl.slot_idx].tier0) |*tr| tr.evicted_blocks > 0 else false;
+                    if (has_tier1) {
+                        try ko.submitQueryFuseRows(
+                            rk.q,
+                            sl.slot_idx,
+                            pool_idx,
+                            seq_q_va,
+                            seq_out_va,
+                            seq_out_va,
+                            sm,
+                            dsa.n_q_local,
+                            pipe_opts,
+                        );
+                    }
+                }
             }
         }
         try self.submitMat(rk, dsa.wo, rk.scratch.dsa_attn_out.va, out_va, m_tokens, dsa.wo_col_off, false);
@@ -3259,9 +3468,11 @@ pub const Runner = struct {
             cursor += ts.len;
         }
 
+        const kvo1_tier0_on = self.isKvO1Tier0Active();
         // Ensure paged blocks are allocated & uploaded before graph capture/replay
         for (seqs, toks_per_seq) |sl, ts| {
-            try self.ensureSeqBlocks(sl, sl.pos + @as(u32, @intCast(ts.len)));
+            const eff_pos = rankLogicalPos(&self.ranks[0], sl);
+            try self.ensureSeqBlocks(sl, eff_pos + @as(u32, @intCast(ts.len)));
         }
 
         // Upload tokens, optional vision overrides, pos_gpu, and streaming resolve items before graph capture/replay
@@ -3280,7 +3491,8 @@ pub const Runner = struct {
             }
             for (seqs) |sl| {
                 const st = &sl.ranks[rk.rank];
-                try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&sl.pos));
+                const eff_pos = rankLogicalPos(rk, sl);
+                try self.device.copyH2D(rk.arena_kv.buf, st.pos_gpu_va - rk.arena_kv.buf.va, std.mem.asBytes(&eff_pos));
             }
             try writeResolveItemsForRank(rk, seqs, toks_per_seq, is_decode);
         }
@@ -3310,11 +3522,12 @@ pub const Runner = struct {
             max_seq_m = @max(max_seq_m, sm_u);
         }
         const use_banked_gdp = is_decode and any_speculative;
-        const use_split_graph = (capture_sink != null and is_decode and seqs.len >= 1 and self.ranks[0].w.expert_pager != null);
+        const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on) null else capture_sink;
+        const use_split_graph = (eff_capture_sink != null and is_decode and seqs.len >= 1 and self.ranks[0].w.expert_pager != null);
         const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
         var base_gkey: ?GraphKey = null;
         var seg_replayed: bool = false;
-        if (capture_sink != null and is_decode and seqs.len >= 1) {
+        if (eff_capture_sink != null and is_decode and seqs.len >= 1) {
             var max_pos: u32 = 0;
             for (seqs, toks_per_seq) |sl, ts| {
                 max_pos = @max(max_pos, sl.pos + @as(u32, @intCast(ts.len)));
@@ -3339,7 +3552,7 @@ pub const Runner = struct {
             active_graph_ent = try self.prepareGraphOrReplay(
                 base_gkey.?,
                 if (use_split_graph) KA_BYTES_SPLIT else KA_BYTES_MAIN,
-                capture_sink.?,
+                eff_capture_sink.?,
                 opt_steer,
                 &seg_replayed,
             );
@@ -4144,12 +4357,62 @@ pub const Runner = struct {
         }
 
         if (active_graph_ent) |ent| {
-            try self.finishAndReplayGraph(ent, capture_sink.?, opt_steer);
+            try self.finishAndReplayGraph(ent, eff_capture_sink.?, opt_steer);
             active_graph_ent = null;
         }
         if (!use_split_graph and !want_logits and self.ranks[0].w.expert_pager != null) {
             try self.syncAll();
             try self.unpinAndRebalancePagedExperts();
+        }
+        if (kvo1_tier0_on) {
+            // Advance Tier-0 trackers after forward step; score salience on full vocab (TP=1)
+            // when logits were computed, then drain overflow blocks across all ranks & layers.
+            var sal_last: [16]f32 = @splat(0.0);
+            if (want_logits and w == 1) {
+                const rk0 = &self.ranks[0];
+                const ko0 = &rk0.kv_o1.?;
+                const vocab_u32 = mc0.vocab_size;
+                var row_cursor: u32 = 0;
+                for (seqs, toks_per_seq, 0..) |sl, ts, si| {
+                    if (si < sal_last.len and ko0.isSlotActive(sl.slot_idx)) {
+                        const row_idx: u32 = if (is_decode) row_cursor else 0;
+                        if (is_decode or si + 1 == seqs.len) {
+                            const row_va = rk0.scratch.logits.va + @as(u64, row_idx) * vocab_u32 * @sizeOf(f32);
+                            try ko0.submitScoreSalience(rk0.q, sl.slot_idx, row_va, 1, vocab_u32, vocab_u32, 0, 0, .{ .barrier = true });
+                            try self.device.waitSignal(rk0.q, &self.sigs[0], hal.DEFAULT_WAIT_TIMEOUT_NS);
+                            sal_last[si] = try ko0.syncSalienceOnly(sl.slot_idx, 1);
+                        }
+                    }
+                    row_cursor += @intCast(ts.len);
+                }
+            } else {
+                try self.syncAll();
+            }
+            for (seqs, toks_per_seq, 0..) |sl, ts, si| {
+                const sm: u32 = @intCast(ts.len);
+                const sal_v: f32 = if (si < sal_last.len) sal_last[si] else 0.0;
+                for (self.ranks) |*rk| {
+                    const ko = &rk.kv_o1.?;
+                    if (ko.slots[sl.slot_idx].tier0) |*t0| {
+                        for (0..sm) |ti| {
+                            const sal_t: f32 = if (want_logits and ti + 1 == sm) sal_v else 0.0;
+                            t0.advanceToken(@as(u64, sl.pos) + ti, sal_t);
+                        }
+                    }
+                    ko.slots[sl.slot_idx].tokens_seen += sm;
+                    ko.total_tokens_observed += sm;
+                }
+                try self.drainKvO1OverflowBlocks(sl);
+            }
+        } else if (self.ranks[0].kv_o1 != null and self.ranks[0].kv_o1.?.opts.mode == .shadow_observe) {
+            for (seqs, toks_per_seq) |sl, ts| {
+                const sm: u32 = @intCast(ts.len);
+                for (self.ranks) |*rk| {
+                    const ko = &rk.kv_o1.?;
+                    ko.slots[sl.slot_idx].tokens_seen += sm;
+                    ko.total_tokens_observed += sm;
+                }
+            }
         }
     }
 

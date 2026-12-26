@@ -2737,6 +2737,7 @@ fn rejectNonQwen4MoeServeOpts(
 pub const Mistral5ServeOpts = struct {
     common: CommonServeOpts,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
+    kv_o1_opts: ?kv_o1_mod.KvO1EngineOptions = null,
     mtp_swap_order: bool = true,
 };
 
@@ -3402,10 +3403,14 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         return error.UnsupportedSpeculator;
     }
     const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
-    const want_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
+    const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    const want_mtp: bool = !kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries\n", .{});
         return error.MissingMtpWeights;
+    }
+    if (kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp) {
+        try out.print("[hix2-serve] mistral5 --kv-o1 on disables MTP rollback to keep compacted Tier-0 block tables coherent\n", .{});
     }
     const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info.mc.max_position_embeddings));
     const m5_chunk_env = std.c.getenv("HIX2_M5_CHUNK");
@@ -3417,7 +3422,10 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     else
         opts.mtp_swap_order;
     const m5_types = @import("../model/mistral5/types.zig");
-    const min_pool_blocks: u32 = std.math.divCeil(u32, m5_max_seq, m5_types.KV_BLOCK_SIZE) catch unreachable;
+    const min_pool_blocks: u32 = if (kvo1_tier0_on)
+        opts.kv_o1_opts.?.perSeqTier0Blocks(m5_chunk)
+    else
+        std.math.divCeil(u32, m5_max_seq, m5_types.KV_BLOCK_SIZE) catch unreachable;
     const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
     var kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
     const req_host_blocks: u32 = if (c.kv_host_tokens > 0)
@@ -3454,6 +3462,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .steer_vram_bytes = steer_vram_b,
         .kv_pool_blocks = req_host_blocks,
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
+        .kv_o1 = opts.kv_o1_opts,
         .use_mtp = want_mtp,
         .mtp_steps = c.mtp_steps,
         .no_vision = c.no_vision,
@@ -3744,6 +3753,20 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
                         @as(u64, est.kv_ring_slots) * @import("../model/mistral5/types.zig").KV_BLOCK_SIZE,
                         est.kv_stream_vram_bytes / (1024 * 1024),
                     });
+                }
+                if (mc.kv_o1) |ko| {
+                    if (ko.mode != .off) {
+                        const ko_mode_s: []const u8 = switch (ko.mode) {
+                            .off => "off",
+                            .shadow_observe => "shadow",
+                            .active_fuse => "on",
+                        };
+                        try w.print(" kv_o1={s} kv_o1_budget={d} kv_o1_state_mib={d}", .{
+                            ko_mode_s,
+                            ko.tier0_budget_tokens,
+                            est.kv_o1_bytes / (1024 * 1024),
+                        });
+                    }
                 }
                 if (mc.moe_offload_vram_mb > 0) {
                     try w.print(" moe_offload_vram_mb={d}", .{mc.moe_offload_vram_mb});

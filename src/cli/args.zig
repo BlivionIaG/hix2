@@ -1198,7 +1198,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --moe-offload-pct <0..100>        Percentage of routed MoE experts to offload from VRAM (default: auto)
             \\  --kv-resident <tokens>            VRAM KV ring tokens/layer for Qwen4 QSA / Mistral-5 DSA (0=all-VRAM, host-authoritative streaming when >0)
             \\  --kv-host-tokens <tokens>         Host pinned KV mirror token capacity for Qwen4 QSA / Mistral-5 DSA (0=auto, default: 0)
-            \\  --kv-o1 <off|shadow|on>           KirKvO1 O(1) global KV tiering (Muse-Glimmer, default: off)
+            \\  --kv-o1 <off|shadow|on>           KirKvO1 O(1) global KV tiering (Muse-Glimmer/Mistral-5, default: off)
             \\  --kv-o1-budget <tokens>           Tier-0 exact VRAM KV token budget per seq when --kv-o1 != off (min: 256, default: 4096)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --moe-ssd-cache <dir>             NVMe/SSD cold MoE expert cache dir (auto-enables 4KiB O_DIRECT + io_uring + P2PDMA probe; default: off)
