@@ -1314,7 +1314,9 @@ kernel void hix2_fitq2_moe_unrot_reduce(
 
     const uint32_t y_stride = (args.y_stride != 0u) ? args.y_stride : args.n_cols;
     const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : args.n_cols;
-    device const int32_t* sids = reinterpret_cast<device const int32_t*>(args.sorted_ids_va);
+    device const int32_t* sids = (args.sorted_ids_va != 0ull)
+        ? reinterpret_cast<device const int32_t*>(args.sorted_ids_va)
+        : nullptr;
     device const int32_t* eids = reinterpret_cast<device const int32_t*>(args.eids_va);
     device const float* wts = reinterpret_cast<device const float*>(args.weights_va);
     device const Hix2FitqDesc* descs = reinterpret_cast<device const Hix2FitqDesc*>(args.descs_va);
@@ -1322,12 +1324,11 @@ kernel void hix2_fitq2_moe_unrot_reduce(
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint64_t t_base = uint64_t(tok) * args.top_k;
     for (uint32_t k = 0u; k < args.top_k; ++k) {
-        const int32_t pid = sids[t_base + k];
-        const int32_t eid_raw = eids[t_base + k];
-        if (pid < 0 || eid_raw < 0) continue;
+        const int32_t pid = (sids != nullptr) ? sids[t_base + k] : static_cast<int32_t>(t_base + k);
+        const int32_t eid = fitq2_resolve_local_eid(eids[t_base + k], args.expert_mod);
+        if (pid < 0 || eid < 0) continue;
         const float wt = wts[t_base + k];
-        const uint32_t eid = (args.expert_mod > 0u) ? (uint32_t(eid_raw) % args.expert_mod) : uint32_t(eid_raw);
-        const Hix2FitqDesc desc = descs[eid];
+        const Hix2FitqDesc desc = descs[static_cast<uint32_t>(eid)];
         const uint64_t p_off = uint64_t(pid) * y_stride + col;
 
         float v[4];
