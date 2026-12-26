@@ -82,6 +82,19 @@ pub fn estimatePlanDeviceVramBytes(
     has_biases: bool,
     has_taus: bool,
 ) usize {
+    return estimatePlanDeviceVramBytesEx(num_layers, hidden_size, rank, has_probes, has_biases, has_taus, false, false);
+}
+
+pub fn estimatePlanDeviceVramBytesEx(
+    num_layers: u32,
+    hidden_size: u32,
+    rank: u32,
+    has_probes: bool,
+    has_biases: bool,
+    has_taus: bool,
+    is_v5: bool,
+    has_linear_gate: bool,
+) usize {
     const nl: usize = @intCast(num_layers);
     const r: usize = @intCast(rank);
     const d_len: usize = @intCast(hidden_size);
@@ -91,13 +104,33 @@ pub fn estimatePlanDeviceVramBytes(
     if (has_probes) total += dirs_raw;
     if (has_biases) total += meta_raw;
     if (has_taus) total += meta_raw;
+    if (is_v5) {
+        total += 3 * meta_raw; // targets_pos_buf + targets_neg_buf + mix_buf
+        if (has_linear_gate) {
+            total += dirs_raw + meta_raw; // gate_w_buf + gate_b_buf
+        }
+    }
     return total;
+}
+
+pub fn estimateSteeringPlanVramBytes(plan: *const glp.SteeringPlan) usize {
+    const is_v5 = plan.mode.isV5();
+    return estimatePlanDeviceVramBytesEx(
+        plan.num_layers,
+        plan.hidden_size,
+        plan.rank,
+        plan.has_probes,
+        plan.has_biases,
+        plan.has_taus,
+        is_v5,
+        is_v5 and plan.gate == .linear,
+    );
 }
 
 pub fn estimateMaxDeviceVramBytes(num_layers: u32, hidden_size: u32, hc_count: u32) usize {
     const eff_hc: u64 = @max(@as(u64, 1), hc_count);
     const max_d: u32 = @intCast(@max(@as(u64, hidden_size) * eff_hc, hidden_size));
-    return estimatePlanDeviceVramBytes(num_layers, max_d, glp.MAX_RANK, true, true, true);
+    return estimatePlanDeviceVramBytesEx(num_layers, max_d, glp.MAX_RANK, true, true, true, true, true);
 }
 
 pub fn probeFileDeviceVramBytes(
@@ -122,14 +155,7 @@ pub fn probeFileDeviceVramBytes(
     );
     defer plan.deinit();
     try table.validatePlan(&plan);
-    return estimatePlanDeviceVramBytes(
-        plan.num_layers,
-        plan.hidden_size,
-        plan.rank,
-        plan.has_probes,
-        plan.has_biases,
-        plan.has_taus,
-    );
+    return estimateSteeringPlanVramBytes(&plan);
 }
 
 pub const TensorDtype = enum(u32) {
@@ -1209,6 +1235,69 @@ test "estimatePlanDeviceVramBytes accounts for dirs, probes, and metadata" {
     try std.testing.expect(vmax >= v4);
     const vmax_hc = estimateMaxDeviceVramBytes(24, 2048, 3);
     try std.testing.expect(vmax_hc >= vmax * 2);
+
+    // v5 target/mix and linear gate buffers match GlpRuntime.initEx allocations
+    const dirs_raw = std.mem.alignForward(usize, @max(@as(usize, 24) * 16 * 2048 * @sizeOf(f32), 64), 4096);
+    const meta_raw = std.mem.alignForward(usize, @max(@as(usize, 24) * 16 * @sizeOf(f32), 64), 4096);
+    const v5_no_gate = estimatePlanDeviceVramBytesEx(24, 2048, 16, false, false, false, true, false);
+    const v5_linear = estimatePlanDeviceVramBytesEx(24, 2048, 16, false, false, false, true, true);
+    try std.testing.expectEqual(v1 + 3 * meta_raw, v5_no_gate);
+    try std.testing.expectEqual(v1 + 4 * meta_raw + dirs_raw, v5_linear);
+    try std.testing.expect(vmax >= v5_linear);
+}
+
+test "probeFileDeviceVramBytes includes v5 target, mix, and linear gate buffers" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const kvs = [_]glp.test_helpers.KvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 2 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+        .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+        .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+    };
+    const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const pos = [_]f32{ 2.0, 1.0 };
+    const neg = [_]f32{ 0.0, -1.0 };
+    const mix = [_]f32{ 1.0, 1.0 };
+    const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const zero = [_]f32{0.0};
+    const tensors = [_]glp.test_helpers.Tensor{
+        .{ .name = "basis.Q.0.0", .data = &q0 },
+        .{ .name = "basis.Q.0.1", .data = &q1 },
+        .{ .name = "basis.target.pos.0", .data = &pos },
+        .{ .name = "basis.target.neg.0", .data = &neg },
+        .{ .name = "basis.mix.0", .data = &mix },
+        .{ .name = "gate.w.0.0", .data = &gw0 },
+        .{ .name = "gate.b.0.0", .data = &zero },
+        .{ .name = "gate.w.0.1", .data = &gw1 },
+        .{ .name = "gate.b.0.1", .data = &zero },
+    };
+    const raw = try glp.test_helpers.buildGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+    try tmp.dir.writeFile(io, .{ .sub_path = "v5_linear.gguf", .data = raw });
+
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/v5_linear.gguf", .{tmp.sub_path});
+    defer alloc.free(path);
+    const table = GlpHookTable{
+        .model_name = "test_v5",
+        .supported_hooks_mask = glp.HookPoint.residual_stream_post_layer.bit(),
+        .default_hook = .residual_stream_post_layer,
+        .hidden_size = 4,
+    };
+    const probed = try probeFileDeviceVramBytes(alloc, io, path, table, 1, false, null);
+    const legacy = estimatePlanDeviceVramBytes(1, 4, 2, false, false, false);
+    // write_dirs + scales (2 pages) + targets_pos + targets_neg + mix + gate_w + gate_b (5 pages) = 7 * 4096
+    try std.testing.expectEqual(@as(usize, 2 * 4096), legacy);
+    try std.testing.expectEqual(@as(usize, 7 * 4096), probed);
+    try std.testing.expect(estimateMaxDeviceVramBytes(1, 4, 1) >= probed);
 }
 
 test "ActProg ABI mirrors match C header sizes and offsets" {
