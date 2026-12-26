@@ -47,6 +47,7 @@ const Slot = struct {
     processed_pos: usize = 0,
     generated_count: usize = 0,
     cached_prompt_tokens: usize = 0,
+    kvo1_restored_pos: usize = 0,
     pending_first_tok: ?u32 = null,
     steer_cache_salt: u128 = 0,
     prng_state: u64 = 0x517cc1b727220a95,
@@ -228,6 +229,43 @@ pub const GlimmerEngine = struct {
         return !kvo1_slot_active;
     }
 
+    pub const KvO1AdmissionPlan = struct {
+        kept_prefix: usize,
+        kvo1_restored_pos: usize,
+        escalate: bool,
+    };
+
+    /// Plans `KirKvO1` admission cleanly for both full-global (`has_swa == false`, Radix-backed)
+    /// and default hybrid Glimmer (`has_swa == true`, SWA-2048 recomputed without double-counting Tier 1).
+    pub fn planKvO1Admission(
+        has_swa: bool,
+        radix_kept_prefix: usize,
+        snapshot_prefix_len: ?usize,
+        restore_ok: bool,
+    ) KvO1AdmissionPlan {
+        if (has_swa) {
+            if (restore_ok) {
+                return .{
+                    .kept_prefix = 0,
+                    .kvo1_restored_pos = snapshot_prefix_len orelse 0,
+                    .escalate = false,
+                };
+            }
+            return .{ .kept_prefix = 0, .kvo1_restored_pos = 0, .escalate = false };
+        }
+        if (radix_kept_prefix == 0) {
+            return .{ .kept_prefix = 0, .kvo1_restored_pos = 0, .escalate = false };
+        }
+        if (restore_ok) {
+            return .{ .kept_prefix = radix_kept_prefix, .kvo1_restored_pos = radix_kept_prefix, .escalate = false };
+        }
+        return .{ .kept_prefix = radix_kept_prefix, .kvo1_restored_pos = 0, .escalate = true };
+    }
+
+    pub fn shouldSkipKvO1DuringPrefill(start: usize, kvo1_restored_pos: usize) bool {
+        return start < kvo1_restored_pos;
+    }
+
     pub fn partitionDecodeSlots(
         comptime SlotPtr: type,
         slots_in: []const SlotPtr,
@@ -286,24 +324,23 @@ pub const GlimmerEngine = struct {
     }
 
     fn commitPrefixAndReleaseSlot(self: *GlimmerEngine, sl: *Slot) void {
+        const cached_len = @min(sl.processed_pos, sl.history.items.len);
         if (!self.has_swa) {
             if (self.radix) |*rt| {
-                const cached_len = @min(sl.processed_pos, sl.history.items.len);
                 if (cached_len >= RadixMod.BLOCK_SIZE) {
                     _ = rt.insertFromSeqSalted(&self.rn.kv_pager, sl.slot_idx, sl.history.items[0..cached_len], null, sl.steer_cache_salt) catch {};
-                    if (self.rn.kv_o1) |*ko| {
-                        if (self.kv_o1_snapshots) |*store| {
-                            if (ko.isSlotActive(sl.slot_idx) and
-                                (cached_len % RadixMod.BLOCK_SIZE) == 0 and
-                                ko.slots[sl.slot_idx].tokens_seen == cached_len)
-                            {
-                                const ph = kv_o1_mod.computePrefixHash(sl.history.items[0..cached_len], sl.steer_cache_salt);
-                                if (ko.saveSlotSnapshot(self.allocator, sl.slot_idx, ph, cached_len)) |snap| {
-                                    defer self.allocator.free(snap);
-                                    store.put(ph, sl.steer_cache_salt, snap) catch {};
-                                } else |_| {}
-                            }
-                        }
+                }
+            }
+        }
+        if (cached_len >= RadixMod.BLOCK_SIZE and (cached_len % RadixMod.BLOCK_SIZE) == 0) {
+            if (self.rn.kv_o1) |*ko| {
+                if (self.kv_o1_snapshots) |*store| {
+                    if (ko.isSlotActive(sl.slot_idx) and ko.slots[sl.slot_idx].tokens_seen == cached_len) {
+                        const ph = kv_o1_mod.computePrefixHash(sl.history.items[0..cached_len], sl.steer_cache_salt);
+                        if (ko.saveSlotSnapshot(self.allocator, sl.slot_idx, ph, cached_len)) |snap| {
+                            defer self.allocator.free(snap);
+                            store.put(ph, sl.steer_cache_salt, snap) catch {};
+                        } else |_| {}
                     }
                 }
             }
@@ -313,6 +350,7 @@ pub const GlimmerEngine = struct {
         if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
         if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
         sl.in_use = false;
+        sl.kvo1_restored_pos = 0;
         sl.pending_first_tok = null;
     }
 
@@ -380,6 +418,7 @@ pub const GlimmerEngine = struct {
                 if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
                 if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
                 sl.in_use = false;
+                sl.kvo1_restored_pos = 0;
                 sl.pending_first_tok = null;
                 self.total_requests_cancelled += 1;
                 return true;
@@ -456,6 +495,7 @@ pub const GlimmerEngine = struct {
             sl.processed_pos = kept_prefix;
             sl.generated_count = taken.prior_generated;
             sl.cached_prompt_tokens = @min(kept_prefix, taken.orig_prompt_len);
+            sl.kvo1_restored_pos = 0;
             sl.pending_first_tok = null;
             sl.steer_cache_salt = salt;
             sl.prng_state = taken.prng_state orelse if (taken.sampling.seed != 0)
@@ -469,15 +509,31 @@ pub const GlimmerEngine = struct {
             }
             if (self.rn.kv_o1) |*ko| {
                 try ko.resetSlot(sl.slot_idx);
-                if (kept_prefix > 0) {
-                    const ph = kv_o1_mod.computePrefixHash(taken.prompt_tokens[0..kept_prefix], salt);
-                    const restored_ok = if (self.kv_o1_snapshots) |*store| blk_rs: {
+                if (!self.has_swa) {
+                    const restored_ok = if (kept_prefix > 0) blk_rs: {
+                        const ph = kv_o1_mod.computePrefixHash(taken.prompt_tokens[0..kept_prefix], salt);
+                        const store = if (self.kv_o1_snapshots) |*s| s else break :blk_rs false;
                         const snap = store.get(ph, salt) orelse break :blk_rs false;
                         _ = ko.restoreSlotSnapshot(self.allocator, sl.slot_idx, snap, ph, kept_prefix) catch break :blk_rs false;
                         break :blk_rs true;
                     } else false;
-                    // Fail closed to exact KvPager attention if reused prefix lacks an exact KirKvO1 snapshot.
-                    if (!restored_ok) ko.escalateSlot(sl.slot_idx, kept_prefix);
+                    const plan = planKvO1Admission(false, kept_prefix, if (kept_prefix > 0) kept_prefix else null, restored_ok);
+                    sl.kvo1_restored_pos = plan.kvo1_restored_pos;
+                    if (plan.escalate) ko.escalateSlot(sl.slot_idx, kept_prefix);
+                } else {
+                    var matched_len: ?usize = null;
+                    var restored_ok = false;
+                    if (self.kv_o1_snapshots) |*store| {
+                        if (store.findLongestAligned(taken.prompt_tokens, match_len, salt)) |hit| {
+                            if (ko.restoreSlotSnapshot(self.allocator, sl.slot_idx, hit.bytes, hit.prefix_hash, hit.prefix_len)) |_| {
+                                matched_len = hit.prefix_len;
+                                restored_ok = true;
+                            } else |_| {}
+                        }
+                    }
+                    const plan = planKvO1Admission(true, 0, matched_len, restored_ok);
+                    sl.kvo1_restored_pos = plan.kvo1_restored_pos;
+                    if (plan.escalate) ko.escalateSlot(sl.slot_idx, 0);
                 }
             }
         }
@@ -486,7 +542,9 @@ pub const GlimmerEngine = struct {
     fn runPrefillChunk(self: *GlimmerEngine, sl: *Slot, chunk_cap: u32) !void {
         const start = sl.processed_pos;
         const rem = sl.prefill_len - start;
-        const chunk: usize = @min(rem, chunk_cap);
+        const skip_kvo1 = shouldSkipKvO1DuringPrefill(start, sl.kvo1_restored_pos);
+        const span_cap: usize = if (skip_kvo1) @min(rem, sl.kvo1_restored_pos - start) else rem;
+        const chunk: usize = @min(span_cap, chunk_cap);
         if (chunk == 0) return;
 
         const is_last = (start + chunk == sl.prefill_len);
@@ -509,7 +567,7 @@ pub const GlimmerEngine = struct {
             if (need_df_aux) self.df2.?.auxStageVas() else null,
             if (need_df_aux) self.df2.?.cfg.target_layer_ids[0..self.df2.?.cfg.num_target_layers] else &.{},
             if (emit_first_tok) &pred_buf else null,
-            !need_df_aux,
+            !need_df_aux and !skip_kvo1,
         );
         if (need_df_aux) {
             try self.df2.?.precomputeContextKv(&self.rn, sl.slot_idx, @intCast(start), chunk);
@@ -856,6 +914,7 @@ pub const GlimmerEngine = struct {
                     if (self.df2) |*d| d.kv_p.freeSequence(victim.slot_idx);
                     if (self.solospec) |*ss| ss.resetSlot(victim.slot_idx);
                     victim.in_use = false;
+                    victim.kvo1_restored_pos = 0;
                     victim.pending_first_tok = null;
                 } else {
                     try self.deltas.append(self.allocator, .{
@@ -1066,4 +1125,29 @@ test "glimmer KirKvO1 cache salt isolation, spec gating, and decode slot partiti
     try std.testing.expectEqual(@as(usize, 2), o1_out[1].*);
     try std.testing.expectEqual(@as(usize, 1), batch_out[0].*);
     try std.testing.expectEqual(@as(usize, 3), batch_out[1].*);
+
+    // Hybrid Glimmer (has_swa == true) keeps kept_prefix=0 so SWA KV recomputes cleanly,
+    // while resuming KirKvO1 Tier 1 at kvo1_restored_pos without double-counting prefix tokens.
+    const hyb_hit = GlimmerEngine.planKvO1Admission(true, 0, 32, true);
+    try std.testing.expectEqual(@as(usize, 0), hyb_hit.kept_prefix);
+    try std.testing.expectEqual(@as(usize, 32), hyb_hit.kvo1_restored_pos);
+    try std.testing.expect(!hyb_hit.escalate);
+    try std.testing.expect(GlimmerEngine.shouldSkipKvO1DuringPrefill(0, hyb_hit.kvo1_restored_pos));
+    try std.testing.expect(GlimmerEngine.shouldSkipKvO1DuringPrefill(31, hyb_hit.kvo1_restored_pos));
+    try std.testing.expect(!GlimmerEngine.shouldSkipKvO1DuringPrefill(32, hyb_hit.kvo1_restored_pos));
+
+    const hyb_miss = GlimmerEngine.planKvO1Admission(true, 0, null, false);
+    try std.testing.expectEqual(@as(usize, 0), hyb_miss.kept_prefix);
+    try std.testing.expectEqual(@as(usize, 0), hyb_miss.kvo1_restored_pos);
+    try std.testing.expect(!hyb_miss.escalate);
+
+    // Non-hybrid (Radix-backed) restores on hit and fails closed on miss.
+    const rad_hit = GlimmerEngine.planKvO1Admission(false, 32, 32, true);
+    try std.testing.expectEqual(@as(usize, 32), rad_hit.kept_prefix);
+    try std.testing.expect(!rad_hit.escalate);
+    const rad_miss = GlimmerEngine.planKvO1Admission(false, 32, 32, false);
+    try std.testing.expectEqual(@as(usize, 32), rad_miss.kept_prefix);
+    try std.testing.expect(rad_miss.escalate);
+    const rad_fresh = GlimmerEngine.planKvO1Admission(false, 0, null, false);
+    try std.testing.expect(!rad_fresh.escalate);
 }

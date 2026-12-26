@@ -1397,12 +1397,23 @@ pub const KvO1EngineOptions = struct {
     spill_err_ema_warmup: u64 = 16,
     max_snapshot_entries: usize = 32,
     max_delta_chunk: u32 = 512,
+    max_delta_tiles: u32 = 4,
     max_logit_rows: u32 = 16,
     fuse_during_prefill: bool = false,
 
     pub fn validate(self: KvO1EngineOptions) !void {
         if (self.mode == .off) return;
-        if (self.max_delta_chunk == 0 or self.max_logit_rows == 0) return error.InvalidConfig;
+        if (self.max_delta_chunk == 0 or self.max_delta_tiles == 0 or self.max_logit_rows == 0) return error.InvalidConfig;
+    }
+
+    /// Returns a copy whose `max_delta_tiles` covers `max_tokens_per_step` with
+    /// disjoint `err_ratio` telemetry slices per tile (zero overwrite).
+    pub fn withMinDeltaTokens(self: KvO1EngineOptions, max_tokens_per_step: u32) KvO1EngineOptions {
+        var out = self;
+        if (self.mode == .off or self.max_delta_chunk == 0 or max_tokens_per_step == 0) return out;
+        const need_tiles = std.math.divCeil(u32, max_tokens_per_step, self.max_delta_chunk) catch std.math.maxInt(u32);
+        if (need_tiles > out.max_delta_tiles) out.max_delta_tiles = need_tiles;
+        return out;
     }
 
     pub fn toConfig(
@@ -1481,6 +1492,7 @@ pub const KvO1DeviceLayout = struct {
     norm_z_slot_bytes: usize,
     norm_z_layer_bytes: usize,
     err_ratio_off: usize,
+    err_ratio_tile_bytes: usize,
     err_ratio_layer_bytes: usize,
     h_ema_off: usize,
     out_sal_off: usize,
@@ -1496,16 +1508,27 @@ pub fn computeDeviceLayout(
     max_delta_chunk: u32,
     max_logit_rows: u32,
 ) KvO1DeviceLayout {
+    return computeDeviceLayoutEx(cfg, max_seqs, max_delta_chunk, 1, max_logit_rows);
+}
+
+pub fn computeDeviceLayoutEx(
+    cfg: KvO1Config,
+    max_seqs: usize,
+    max_delta_chunk: u32,
+    max_delta_tiles: u32,
+    max_logit_rows: u32,
+) KvO1DeviceLayout {
     const dk_dv = cfg.head_dim_k * cfg.head_dim_v;
     const s_layer_bytes = cfg.num_kv_heads * dk_dv * @sizeOf(f32);
     const s_slot_bytes = std.mem.alignForward(usize, cfg.num_layers * s_layer_bytes, DEVICE_ALIGN);
     const z_layer_bytes = cfg.num_kv_heads * cfg.head_dim_k * @sizeOf(f32);
     const z_slot_bytes = std.mem.alignForward(usize, cfg.num_layers * z_layer_bytes, DEVICE_ALIGN);
-    const err_layer_bytes = std.mem.alignForward(
+    const err_tile_bytes = std.mem.alignForward(
         usize,
         @as(usize, @max(max_delta_chunk, 1)) * cfg.num_kv_heads * @sizeOf(f32),
         DEVICE_ALIGN,
     );
+    const err_layer_bytes = @as(usize, @max(max_delta_tiles, 1)) * err_tile_bytes;
     const lr = @as(usize, @max(max_logit_rows, 1));
     const n_seqs = @max(max_seqs, 1);
 
@@ -1545,6 +1568,7 @@ pub fn computeDeviceLayout(
         .norm_z_slot_bytes = z_slot_bytes,
         .norm_z_layer_bytes = z_layer_bytes,
         .err_ratio_off = err_ratio_off,
+        .err_ratio_tile_bytes = err_tile_bytes,
         .err_ratio_layer_bytes = err_layer_bytes,
         .h_ema_off = h_ema_off,
         .out_sal_off = out_sal_off,
@@ -1566,7 +1590,7 @@ pub fn estimateDeviceBytes(
 ) !u64 {
     if (opts.mode == .off or num_tracked_layers == 0) return 0;
     const cfg = try opts.toConfig(num_tracked_layers, num_kv_heads, head_dim_k, head_dim_v);
-    return @intCast(computeDeviceLayout(cfg, max_seqs, opts.max_delta_chunk, opts.max_logit_rows).total_bytes);
+    return @intCast(computeDeviceLayoutEx(cfg, max_seqs, opts.max_delta_chunk, opts.max_delta_tiles, opts.max_logit_rows).total_bytes);
 }
 
 /// Domain-separated RadixTree cache salt ensuring `.off`, `.shadow_observe`,
@@ -1763,6 +1787,45 @@ pub const KvO1SnapshotStore = struct {
         self.misses += 1;
         return null;
     }
+
+    pub const PrefixMatch = struct {
+        prefix_hash: u64,
+        prefix_len: usize,
+        bytes: []const u8,
+    };
+
+    /// Probes block-aligned prefix lengths from `max_len` down to `KV_BLOCK_SIZE`,
+    /// recording at most one hit or miss against store counters.
+    pub fn findLongestAligned(
+        self: *KvO1SnapshotStore,
+        tokens: []const u32,
+        max_len: usize,
+        salt: u128,
+    ) ?PrefixMatch {
+        if (self.entries.items.len == 0) {
+            if (max_len >= KV_BLOCK_SIZE) self.misses += 1;
+            return null;
+        }
+        const capped = @min(tokens.len, max_len);
+        var len = (capped / KV_BLOCK_SIZE) * KV_BLOCK_SIZE;
+        while (len >= KV_BLOCK_SIZE) : (len -= KV_BLOCK_SIZE) {
+            const ph = computePrefixHash(tokens[0..len], salt);
+            for (self.entries.items) |*ent| {
+                if (ent.key.prefix_hash == ph and ent.key.salt == salt) {
+                    ent.last_tick = self.tick;
+                    self.tick += 1;
+                    self.hits += 1;
+                    return .{
+                        .prefix_hash = ph,
+                        .prefix_len = len,
+                        .bytes = ent.bytes,
+                    };
+                }
+            }
+        }
+        self.misses += 1;
+        return null;
+    }
 };
 
 pub const KvO1RuntimeStats = struct {
@@ -1874,7 +1937,7 @@ pub const KvO1Runtime = struct {
     ) !KvO1Runtime {
         if (opts.mode == .off or tracked_layers.len == 0 or max_seqs == 0) return error.InvalidConfig;
         const cfg = try opts.toConfig(tracked_layers.len, num_kv_heads, head_dim_k, head_dim_v);
-        const layout = computeDeviceLayout(cfg, max_seqs, opts.max_delta_chunk, opts.max_logit_rows);
+        const layout = computeDeviceLayoutEx(cfg, max_seqs, opts.max_delta_chunk, opts.max_delta_tiles, opts.max_logit_rows);
 
         const dev_buf = try device.allocMem(dev_idx, layout.total_bytes, mem_kind);
         errdefer device.freeMem(dev_buf);
@@ -1902,7 +1965,7 @@ pub const KvO1Runtime = struct {
             inited_slots += 1;
         }
 
-        const err_len = cfg.num_layers * @as(usize, opts.max_delta_chunk) * cfg.num_kv_heads;
+        const err_len = @as(usize, opts.max_delta_chunk) * cfg.num_kv_heads;
         const host_err_scratch = try allocator.alloc(f32, err_len);
         errdefer allocator.free(host_err_scratch);
         @memset(host_err_scratch, 0.0);
@@ -1976,9 +2039,18 @@ pub const KvO1Runtime = struct {
             tracked_idx * self.layout.norm_z_layer_bytes;
     }
 
-    pub fn errRatioVa(self: *const KvO1Runtime, tracked_idx: usize) u64 {
+    pub fn maxDeltaTokensPerStep(self: *const KvO1Runtime) u64 {
+        return @as(u64, self.opts.max_delta_chunk) * @as(u64, self.opts.max_delta_tiles);
+    }
+
+    pub fn errRatioTileVa(self: *const KvO1Runtime, tracked_idx: usize, tile_idx: u32) u64 {
         return self.dev_buf.va + self.layout.err_ratio_off +
-            tracked_idx * self.layout.err_ratio_layer_bytes;
+            tracked_idx * self.layout.err_ratio_layer_bytes +
+            @as(usize, tile_idx) * self.layout.err_ratio_tile_bytes;
+    }
+
+    pub fn errRatioVa(self: *const KvO1Runtime, tracked_idx: usize) u64 {
+        return self.errRatioTileVa(tracked_idx, 0);
     }
 
     pub fn hEmaVa(self: *const KvO1Runtime, seq_idx: usize) u64 {
@@ -2101,7 +2173,9 @@ pub const KvO1Runtime = struct {
     }
 
     /// Launches `hix2_kvo1_fw_delta_update_f16` on newly finalized K/V tokens.
-    /// Automatically tiles `n_tokens` by `opts.max_delta_chunk` to avoid `err_ratio` overflow.
+    /// Tiles `n_tokens` by `opts.max_delta_chunk` into disjoint `err_ratio` slices
+    /// so every tile's residual is preserved for `syncStepTelemetry` (fails closed
+    /// if `n_tokens > max_delta_chunk * max_delta_tiles`).
     pub fn submitDeltaUpdateLayer(
         self: *KvO1Runtime,
         q: hal.QueueHandle,
@@ -2113,23 +2187,24 @@ pub const KvO1Runtime = struct {
         opts: hal.DispatchOpts,
     ) !void {
         if (!self.isSlotActive(seq_idx) or tracked_idx >= self.cfg.num_layers or n_tokens == 0) return;
+        if (@as(u64, n_tokens) > self.maxDeltaTokensPerStep()) return error.DeltaTokensExceedTelemetryCap;
 
         const k_tok_bytes: u64 = @as(u64, self.cfg.num_kv_heads) * self.cfg.head_dim_k * @sizeOf(u16);
         const v_tok_bytes: u64 = @as(u64, self.cfg.num_kv_heads) * self.cfg.head_dim_v * @sizeOf(u16);
         const s_va = self.stateSVa(seq_idx, tracked_idx);
         const z_va = self.normZVa(seq_idx, tracked_idx);
-        const err_va = self.errRatioVa(tracked_idx);
         const tile_cap = self.opts.max_delta_chunk;
 
         var start: u32 = 0;
-        while (start < n_tokens) {
+        var tile_idx: u32 = 0;
+        while (start < n_tokens) : (tile_idx += 1) {
             const tile = @min(tile_cap, n_tokens - start);
             const args = FwDeltaArgs{
                 .k_va = k_va + @as(u64, start) * k_tok_bytes,
                 .v_va = v_va + @as(u64, start) * v_tok_bytes,
                 .state_s_va = s_va,
                 .norm_z_va = z_va,
-                .err_ratio_va = err_va,
+                .err_ratio_va = self.errRatioTileVa(tracked_idx, tile_idx),
                 .n_tokens = tile,
                 .n_kv_heads = @intCast(self.cfg.num_kv_heads),
                 .d_k = @intCast(self.cfg.head_dim_k),
@@ -2152,6 +2227,19 @@ pub const KvO1Runtime = struct {
             self.total_delta_updates += 1;
             start += tile;
         }
+    }
+
+    /// Accounts for one cache-hit AQL graph replay whose kernels were captured
+    /// earlier (so `total_*` telemetry reflects actual executions, not only captures).
+    pub fn recordGraphReplay(self: *KvO1Runtime, mode: KvO1Mode, m_tokens: u32, has_logits: bool) void {
+        if (mode == .off or m_tokens == 0) return;
+        const layers: u64 = self.cfg.num_layers;
+        if (mode == .active_fuse and (m_tokens == 1 or self.opts.fuse_during_prefill)) {
+            self.total_query_fuses += layers * @as(u64, m_tokens);
+        }
+        const tiles: u64 = std.math.divCeil(u32, m_tokens, self.opts.max_delta_chunk) catch 1;
+        self.total_delta_updates += layers * tiles;
+        if (has_logits) self.total_salience_scores += 1;
     }
 
     /// Launches `hix2_kvo1_salience_score_f32` on post-softcap logits.
@@ -2322,27 +2410,37 @@ pub const KvO1Runtime = struct {
         n_logit_rows: u32,
     ) !EscalationStatus {
         if (seq_idx >= self.max_seqs) return error.InvalidSlot;
+        if (@as(u64, n_delta_tokens) > self.maxDeltaTokensPerStep()) return error.DeltaTokensExceedTelemetryCap;
         const sl = &self.slots[seq_idx];
-        const eff_rows: usize = @min(@as(usize, n_delta_tokens), self.opts.max_delta_chunk);
-        const errs_per_layer = eff_rows * self.cfg.num_kv_heads;
+        const tile_cap: usize = self.opts.max_delta_chunk;
 
         var max_err: f32 = 0.0;
         var saw_non_finite = false;
-        if (errs_per_layer > 0) {
+        const any_delta = n_delta_tokens > 0 and self.cfg.num_kv_heads > 0;
+        if (any_delta) {
             for (0..self.cfg.num_layers) |ti| {
-                const dst = self.host_err_scratch[ti * errs_per_layer ..][0..errs_per_layer];
-                try self.device.copyD2H(
-                    std.mem.sliceAsBytes(dst),
-                    self.dev_buf,
-                    self.layout.err_ratio_off + ti * self.layout.err_ratio_layer_bytes,
-                );
-                for (dst) |ev| {
-                    if (!std.math.isFinite(ev) or ev < 0.0) {
-                        max_err = 1.0e6;
-                        saw_non_finite = true;
-                    } else if (ev > max_err) {
-                        max_err = ev;
+                var rem: usize = n_delta_tokens;
+                var tile_idx: usize = 0;
+                while (rem > 0) : (tile_idx += 1) {
+                    const tile_rows = @min(tile_cap, rem);
+                    const count = tile_rows * self.cfg.num_kv_heads;
+                    const dst = self.host_err_scratch[0..count];
+                    try self.device.copyD2H(
+                        std.mem.sliceAsBytes(dst),
+                        self.dev_buf,
+                        self.layout.err_ratio_off +
+                            ti * self.layout.err_ratio_layer_bytes +
+                            tile_idx * self.layout.err_ratio_tile_bytes,
+                    );
+                    for (dst) |ev| {
+                        if (!std.math.isFinite(ev) or ev < 0.0) {
+                            max_err = 1.0e6;
+                            saw_non_finite = true;
+                        } else if (ev > max_err) {
+                            max_err = ev;
+                        }
                     }
+                    rem -= tile_rows;
                 }
             }
         }
@@ -2384,7 +2482,7 @@ pub const KvO1Runtime = struct {
         self.total_tokens_observed += toks.len;
 
         const cur_pos: u64 = if (sl.tokens_seen > 0) sl.tokens_seen - 1 else 0;
-        if (errs_per_layer > 0 or saw_non_finite) {
+        if (any_delta or saw_non_finite) {
             sl.guard.recordFwErrorRatio(max_err, cur_pos, self.cfg);
         }
         if (saw_non_finite) {
@@ -2960,6 +3058,9 @@ const MockKvO1Hal = struct {
     last_sal_args: SalienceArgs = .{},
     inject_non_finite_err: bool = false,
     inject_err_val: f32 = 0.0,
+    inject_delta_tile_idx: ?usize = null,
+    inject_delta_tile_err: f32 = 0.0,
+    delta_tile_cursor: usize = 0,
     execute_oracle: bool = true,
     next_sig: usize = 0,
     sig_vals: [8]u64 = @splat(0),
@@ -3076,7 +3177,14 @@ const MockKvO1Hal = struct {
                             a.trust_max_norm,
                             a.eps,
                         );
-                        if (self.inject_non_finite_err) {
+                        const cur_tile = self.delta_tile_cursor;
+                        if (self.inject_delta_tile_idx) |target_tile| {
+                            if (cur_tile == target_tile) {
+                                er = self.inject_delta_tile_err;
+                            } else {
+                                er = 0.1;
+                            }
+                        } else if (self.inject_non_finite_err) {
                             er = std.math.nan(f32);
                         } else if (self.inject_err_val > 0.0) {
                             er = self.inject_err_val;
@@ -3084,6 +3192,7 @@ const MockKvO1Hal = struct {
                         if (e_p) |ep| ep[th] = er;
                     }
                 }
+                self.delta_tile_cursor += 1;
             }
         } else if (k.symbol_ptr == 3) {
             var a: FwQueryFuseArgs = undefined;
@@ -3418,4 +3527,112 @@ test "KirKvO1 Phase 2 snapshot store LRU, salt isolation, cross-restore, and QSA
     var bad_opts = opts;
     bad_opts.max_delta_chunk = 0;
     try std.testing.expectError(error.InvalidConfig, bad_opts.validate());
+    var bad_tiles = opts;
+    bad_tiles.max_delta_tiles = 0;
+    try std.testing.expectError(error.InvalidConfig, bad_tiles.validate());
+
+    // findLongestAligned probes downward to exact block boundary with single hit/miss accounting.
+    var align_store = KvO1SnapshotStore.init(alloc, 4);
+    defer align_store.deinit();
+    var p48: [48]u32 = undefined;
+    for (&p48, 0..) |*t, i| t.* = @intCast(i + 100);
+    const ph32 = computePrefixHash(p48[0..32], salt);
+    const snap32 = try rt.saveSlotSnapshot(alloc, 0, ph32, 32);
+    defer alloc.free(snap32);
+    try align_store.put(ph32, salt, snap32);
+    const hit = align_store.findLongestAligned(&p48, 47, salt) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 32), hit.prefix_len);
+    try std.testing.expectEqual(ph32, hit.prefix_hash);
+    try std.testing.expectEqual(@as(u64, 1), align_store.hits);
+    try std.testing.expectEqual(@as(u64, 0), align_store.misses);
+    try std.testing.expect(align_store.findLongestAligned(&p48, 15, salt) == null);
+    try std.testing.expectEqual(@as(u64, 1), align_store.misses);
+}
+
+test "KirKvO1 Phase 2 multi-tile delta preserves earlier high/NaN residual and counts graph replays" {
+    const alloc = std.testing.allocator;
+    var mock = MockKvO1Hal{ .allocator = alloc };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockKvO1Hal.vtable };
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    const base_opts = KvO1EngineOptions{
+        .mode = .active_fuse,
+        .sink_tokens = 2,
+        .recent_window = 4,
+        .salience_cap = 2,
+        .max_delta_chunk = 2,
+        .max_delta_tiles = 3,
+        .spill_err_ratio_threshold = 0.85,
+        .spill_min_consecutive_high_err = 1,
+    };
+    const bumped = base_opts.withMinDeltaTokens(9);
+    try std.testing.expectEqual(@as(u32, 5), bumped.max_delta_tiles);
+
+    const tracked = [_]usize{ 1, 3 };
+    var rt = try KvO1Runtime.initFromKernels(
+        alloc,
+        dev,
+        0,
+        MockKvO1Hal.dummyKernels(),
+        .device_cached,
+        4,
+        &tracked,
+        1,
+        32,
+        32,
+        2,
+        base_opts,
+    );
+    defer rt.deinit();
+
+    // Exceeding max_delta_chunk * max_delta_tiles (2 * 3 = 6) fails closed instead of overwriting.
+    var k7: [7 * 32]u16 = undefined;
+    var v7: [7 * 32]u16 = undefined;
+    fillTestF16(&k7, 111, 1.0);
+    fillTestF16(&v7, 222, 0.5);
+    try std.testing.expectError(error.DeltaTokensExceedTelemetryCap, rt.submitDeltaUpdateLayer(q, 0, 0, @intFromPtr(&k7), @intFromPtr(&v7), 7, .{ .barrier = true }));
+    try std.testing.expectError(error.DeltaTokensExceedTelemetryCap, rt.syncStepTelemetry(0, &.{ 1, 2, 3, 4, 5, 6, 7 }, 7, 0));
+
+    // High residual in tile 0 (0.95) must still escalate even when tiles 1 and 2 are clean (0.10).
+    mock.delta_tile_cursor = 0;
+    mock.inject_delta_tile_idx = 0;
+    mock.inject_delta_tile_err = 0.95;
+    try rt.submitDeltaUpdateLayer(q, 0, 0, @intFromPtr(&k7), @intFromPtr(&v7), 5, .{ .barrier = true });
+    mock.inject_delta_tile_idx = null;
+    const esc_hi = try rt.syncStepTelemetry(0, &.{ 1, 2, 3, 4, 5 }, 5, 0);
+    try std.testing.expectEqual(EscalationDecision.spill_to_pager, esc_hi.decision);
+    try std.testing.expect(esc_hi.reason.high_residual_error);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.95), rt.last_max_err_ratio, 1e-5);
+    try std.testing.expect(!rt.isSlotActive(0));
+
+    // NaN in tile 0 must still escalate slot 1 even when tiles 1 and 2 are clean (0.10).
+    mock.delta_tile_cursor = 0;
+    mock.inject_delta_tile_idx = 0;
+    mock.inject_delta_tile_err = std.math.nan(f32);
+    try rt.submitDeltaUpdateLayer(q, 1, 0, @intFromPtr(&k7), @intFromPtr(&v7), 5, .{ .barrier = true });
+    mock.inject_delta_tile_idx = null;
+    const esc_nan = try rt.syncStepTelemetry(1, &.{ 1, 2, 3, 4, 5 }, 5, 0);
+    try std.testing.expectEqual(EscalationDecision.spill_to_pager, esc_nan.decision);
+    try std.testing.expect(esc_nan.reason.high_residual_error);
+    try std.testing.expect(!rt.isSlotActive(1));
+
+    // Graph replay accounting increments fuse/delta/salience counters accurately per mode.
+    try rt.resetSlot(0);
+    const before = rt.stats();
+    rt.recordGraphReplay(.off, 1, true);
+    try std.testing.expectEqual(before.total_query_fuses, rt.stats().total_query_fuses);
+    try std.testing.expectEqual(before.total_delta_updates, rt.stats().total_delta_updates);
+    try std.testing.expectEqual(before.total_salience_scores, rt.stats().total_salience_scores);
+
+    rt.recordGraphReplay(.active_fuse, 1, true);
+    rt.recordGraphReplay(.active_fuse, 1, true);
+    try std.testing.expectEqual(before.total_query_fuses + 4, rt.stats().total_query_fuses); // 2 layers * 1 row * 2 replays
+    try std.testing.expectEqual(before.total_delta_updates + 4, rt.stats().total_delta_updates); // 2 layers * 1 tile * 2 replays
+    try std.testing.expectEqual(before.total_salience_scores + 2, rt.stats().total_salience_scores);
+
+    rt.recordGraphReplay(.shadow_observe, 5, false); // 3 delta tiles * 2 layers, zero fuses (no prefill fuse)
+    try std.testing.expectEqual(before.total_query_fuses + 4, rt.stats().total_query_fuses);
+    try std.testing.expectEqual(before.total_delta_updates + 10, rt.stats().total_delta_updates);
+    try std.testing.expectEqual(before.total_salience_scores + 2, rt.stats().total_salience_scores);
 }

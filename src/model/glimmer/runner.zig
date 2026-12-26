@@ -294,7 +294,7 @@ pub const Runner = struct {
                         rn.w.mc.head_dim,
                         rn.w.mc.head_dim,
                         ecfg.max_active_seqs,
-                        ko_opts,
+                        ko_opts.withMinDeltaTokens(ecfg.max_chunk),
                     );
                 }
             }
@@ -1848,6 +1848,11 @@ pub const Runner = struct {
                 self.last_decode_mode = .aql_graph_replay;
                 try self.device.replayGraph(self.q, &ent.graph, self.sig);
                 try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+                if (is_hit and eff_kvo1_mode != .off) {
+                    if (self.kv_o1) |*ko| {
+                        ko.recordGraphReplay(eff_kvo1_mode, m_tokens, want_logits);
+                    }
+                }
                 if (eff_kvo1_mode != .off) {
                     if (self.kv_o1) |*ko| {
                         _ = try ko.syncStepTelemetry(seq_idx, toks, m_tokens, n_logit_rows);

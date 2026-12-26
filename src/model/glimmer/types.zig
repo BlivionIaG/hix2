@@ -818,7 +818,7 @@ pub fn estimateVramBreakdown(
             if (!mc.isSlidingLayer(@intCast(l))) n_global += 1;
         }
         break :blk_o1 kv_o1_mod.estimateDeviceBytes(
-            ko,
+            ko.withMinDeltaTokens(ecfg.max_chunk),
             n_global,
             mc.num_key_value_heads,
             mc.head_dim,
