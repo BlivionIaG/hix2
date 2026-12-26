@@ -789,7 +789,69 @@ pub fn loadQwen4KernelsForDev(
     return loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, false, false);
 }
 
+fn loadQwen4KernelsMetal(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+) !Qwen4Kernels {
+    const q4m_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_ops.hsaco");
+    const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
+    const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
+    const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
+    var k = std.mem.zeroes(Qwen4Kernels);
+    k.hc_expand = try device.getKernel(q4m_mod, "hix2_qwen4_hc_expand_f16");
+    k.hc_norm = try device.getKernel(q4m_mod, "hix2_qwen4_hc_norm_f16");
+    k.hc_silu_div = try device.getKernel(q4m_mod, "hix2_qwen4_hc_silu_div_f16");
+    k.hc_gate_mix = try device.getKernel(q4m_mod, "hix2_qwen4_hc_gate_mix_f16");
+    k.hc_combine = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_f16");
+    k.hc_combine_norm = try device.getKernel(q4m_mod, "hix2_qwen4_hc_combine_norm_f16");
+    k.ple_gate = try device.getKernel(q4m_mod, "hix2_qwen4_ple_gate_f16");
+    k.ple_conv_add = try device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_f16");
+    k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
+    k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
+    k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
+    k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
+    k.qsa_attn = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_f16");
+    k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
+    k.moe_combine = try device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_f16");
+    k.embed_int8 = try device.getKernel(q4m_mod, "hix2_qwen4_embed_int8_f16");
+    k.mtp_swiglu = try device.getKernel(q4m_mod, "hix2_qwen4_mtp_swiglu_f16");
+    k.dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16");
+    k.dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8");
+    k.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
+    k.softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32");
+    k.softcap_argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32");
+    k.softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32");
+    k.softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32");
+    k.sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32");
+    k.copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32");
+    k.batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32");
+    k.v5_fwht_quant = try device.getKernel(v6_mod, "hix2_v5_fwht_quant_i8");
+    k.v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128");
+    k.fitq2 = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
+    k.hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir);
+    return k;
+}
+
 pub fn loadQwen4KernelsForDevEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+    load_steer: bool,
+    load_solospec: bool,
+) !Qwen4Kernels {
+    // Keep Metal's compact loader out of the large ROCm Debug stack frame (macOS 8 MiB stack).
+    if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET) {
+        return loadQwen4KernelsMetal(allocator, io, device, hsaco_dir, dev_idx);
+    }
+    return loadQwen4KernelsRocm(allocator, io, device, hsaco_dir, dev_idx, load_steer, load_solospec);
+}
+
+fn loadQwen4KernelsRocm(
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
@@ -3004,4 +3066,77 @@ test "FitqCodeKernels.selectGroupedKernel keeps FITQ1 on resolved grouped kernel
     try std.testing.expectEqual(@as(u64, 0x201), fitq2.selectGroupedKernel(true, false, 4).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0x202), fitq2.selectGroupedKernel(true, true, 4).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0x101), fitq2.selectGroupedKernel(true, false, 5).symbol_ptr);
+}
+
+test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm, hi2_v6, and hi2_v7" {
+    const FakeCtx = struct {
+        loaded_count: usize = 0,
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return hal.METAL_GFX_TARGET;
+        }
+        fn loadHsaco(ctx: *anyopaque, _: u32, bytes: []const u8) hal.Error!hal.ModuleHandle {
+            if (bytes.len == 0) return error.InvalidElf;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.loaded_count;
+            self.loaded_count += 1;
+            return .{ .dev_idx = 0, .idx = idx };
+        }
+        fn getKernel(_: *anyopaque, mod: hal.ModuleHandle, name: [:0]const u8) hal.Error!hal.KernelDesc {
+            return .{
+                .module_idx = mod.idx,
+                .symbol_ptr = @intFromPtr(name.ptr),
+                .kernarg_size = 64,
+                .group_segment_size = 0,
+                .private_segment_size = 0,
+                .hidden_offset = null,
+            };
+        }
+    };
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = FakeCtx.loadHsaco,
+        .getKernel = FakeCtx.getKernel,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = FakeCtx.gfxTarget,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+    };
+    var fake = FakeCtx{};
+    const dev = hal.DeviceHAL{
+        .ctx = @ptrCast(&fake),
+        .vtable = &vt,
+    };
+    const k = try loadQwen4KernelsForDev(std.testing.allocator, std.testing.io, dev, "zig-out/metallib", 0);
+    try std.testing.expect(k.hi2_v7 != null);
+    try std.testing.expect(k.hi2_v7.?.is_metal);
+    try std.testing.expect(k.hi2_v7.?.unrot_out_128 != null);
+    try std.testing.expect(k.hc_norm.symbol_ptr != 0);
+    try std.testing.expect(k.ple_gate.symbol_ptr != 0);
+    try std.testing.expect(k.gdn_step.symbol_ptr != 0);
+    try std.testing.expect(k.qsa_prep.symbol_ptr != 0);
+    try std.testing.expect(k.qsa_attn.symbol_ptr != 0);
+    try std.testing.expect(k.router_topk8.symbol_ptr != 0);
+    try std.testing.expect(k.moe_combine.symbol_ptr != 0);
+    try std.testing.expect(k.embed_int8.symbol_ptr != 0);
+    try std.testing.expect(k.mtp_swiglu.symbol_ptr != 0);
 }
