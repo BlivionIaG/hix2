@@ -17,6 +17,7 @@ const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const engram_mod = @import("engram.zig");
+const ds41_cfg = @import("config.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
@@ -91,6 +92,7 @@ pub const DeepSeek41Engine = struct {
     w: *ds41_weights.DeepSeek41Weights,
     rn: ds41_runner.Runner,
     mtp_rt: ?mtp_mod.MtpRuntime = null,
+    prompt_tail: ?ds41_cfg.PromptTailPlan = null,
     logits_host: []f32,
     draft_logits_host: []f32 = &.{},
     verify_logits_host: []f32 = &.{},
@@ -205,7 +207,7 @@ pub const DeepSeek41Engine = struct {
         // TP>1 on GPU backends: load every rank concurrently. Each rank touches only its own
         // device (per-device staging/SDMA), shared transfer queues are created up front, and the
         // per-rank safetensors reads overlap, so wall-clock load drops from sum(ranks) to
-        // max(rank). Per-rank logs are buffered and replayed in rank order.
+        // max(rank). Per-rank load logs go straight to stderr (std.debug.print locks).
         // HIX2_DS41_SERIAL_LOAD=1 restores the sequential loop.
         const parallel_load = tp_world > 1 and backend_kind != .metal and backend_kind != .cpu and
             !(if (util.env.getSlice("HIX2_DS41_SERIAL_LOAD")) |v| std.mem.eql(u8, v, "1") else false);
@@ -238,7 +240,7 @@ pub const DeepSeek41Engine = struct {
                 rank: u32,
                 ocfg: ?expert_pager.MoeOffloadConfig,
                 opts: ds41_weights.LoadOptions,
-                log: std.Io.Writer.Allocating,
+                log: LockedStderrLog = .{},
                 result: ?ds41_weights.DeepSeek41Weights = null,
                 err: ?anyerror = null,
 
@@ -255,7 +257,7 @@ pub const DeepSeek41Engine = struct {
                         self.rank,
                         self.ocfg,
                         self.opts,
-                        &self.log.writer,
+                        self.log,
                     ) catch |e| blk: {
                         self.err = e;
                         break :blk null;
@@ -277,7 +279,6 @@ pub const DeepSeek41Engine = struct {
                     .rank = @intCast(ri),
                     .ocfg = rank_ocfgs[ri],
                     .opts = load_opts,
-                    .log = std.Io.Writer.Allocating.init(allocator),
                 };
             }
             for (0..tp_world) |ri| {
@@ -289,8 +290,6 @@ pub const DeepSeek41Engine = struct {
             for (0..tp_world) |ri| if (threads[ri]) |t| t.join();
             var first_err: ?anyerror = null;
             for (0..tp_world) |ri| {
-                out_log.writeAll(jobs[ri].log.written()) catch {};
-                jobs[ri].log.deinit();
                 if (jobs[ri].err) |e| {
                     if (first_err == null) first_err = e;
                 }
@@ -473,6 +472,18 @@ pub const DeepSeek41Engine = struct {
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
             false;
+        var prompt_tail: ?ds41_cfg.PromptTailPlan = null;
+        if (util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_prompt_tail) orelse "0")) {
+            if (backend_kind == .kfd_aql and w_ranks[0].quant_mode == .hi2_v6) {
+                const draft_block = if (mtp_rt_opt) |mr| mr.mw.block_size else 0;
+                prompt_tail = ds41_cfg.PromptTailPlan.forModel(&w_ranks[0].mc, draft_block);
+            }
+            if (prompt_tail) |plan| {
+                try out_log.print("[dsv41-prefill] prompt-tail enabled: prefix layers={d}, full tail >= {d} tokens\n", .{ plan.prefix_layers, plan.full_tail_rows });
+            } else {
+                try out_log.print("[dsv41-prefill] prompt-tail unavailable for this model or backend\n", .{});
+            }
+        }
         eng.* = .{
             .allocator = allocator,
             .device = device,
@@ -481,6 +492,7 @@ pub const DeepSeek41Engine = struct {
             .w = &w_ranks[0],
             .rn = rn,
             .mtp_rt = mtp_rt_opt,
+            .prompt_tail = prompt_tail,
             .logits_host = logits_host,
             .draft_logits_host = draft_logits_host,
             .verify_logits_host = verify_logits_host,
@@ -1055,8 +1067,15 @@ pub const DeepSeek41Engine = struct {
                     .ngram_opt = &sl.ngram,
                 };
             } else null;
-            const greedy = try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
-            if (self.mtp_rt) |*mr| {
+            const prefix_layers = if (self.prompt_tail) |plan|
+                if (plan.canShorten(rem - chunk, sl.cached_prompt_tokens)) plan.prefix_layers else null
+            else
+                null;
+            const greedy: ?u32 = if (prefix_layers) |layers| blk: {
+                try self.rn.forwardPromptPrefix(&sl.kv, toks, @intCast(start_pos), &sl.ngram, next_hint, layers);
+                break :blk null;
+            } else try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
+            if (greedy != null) if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
                     var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
                     const n_ep_peers = mr.peers.len;
@@ -1065,8 +1084,8 @@ pub const DeepSeek41Engine = struct {
                     }
                     try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(chunk), @intCast(start_pos));
                 }
-            }
-            sl.processed_pos += chunk;
+            };
+            sl.processed_pos = next_pos;
             self.total_prefill_tokens_computed += chunk;
             self.pf_cursor = (idx + 1) % n;
 
@@ -1075,7 +1094,7 @@ pub const DeepSeek41Engine = struct {
                     sl.generated_count = 0;
                     try self.finishSlot(sl, null, "length");
                 } else {
-                    const tok = try self.pickNextToken(sl, greedy);
+                    const tok = try self.pickNextToken(sl, greedy.?);
                     sl.generated_count = 0;
                     _ = try self.emitSlotToken(sl, tok, sl.processed_pos);
                 }
@@ -1185,6 +1204,7 @@ test "deepseek41 finishSlot emits zero-token completion when tok is null" {
     var eng: DeepSeek41Engine = undefined;
     eng.allocator = allocator;
     eng.tick = 1;
+    eng.spec_prior = .{};
     eng.total_requests_completed = 0;
     eng.deltas = .empty;
     defer eng.deltas.deinit(allocator);
@@ -1309,3 +1329,11 @@ test "deepseek41 nextBatchCursor preserves skipped ready MTP slot before wrappin
     // No skipped ready slots: advance past the last batched slot.
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.nextBatchCursor(3, null, 2));
 }
+
+/// Thread-safe progress log for the parallel TP rank loader: forwards to locked stderr.
+const LockedStderrLog = struct {
+    pub fn print(_: LockedStderrLog, comptime fmt: []const u8, args: anytype) !void {
+        std.debug.print(fmt, args);
+    }
+    pub fn flush(_: LockedStderrLog) !void {}
+};

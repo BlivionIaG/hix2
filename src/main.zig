@@ -277,6 +277,9 @@ fn makeModernBertServeOpts(
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
+    if (util_mod.env.getSlice("HIX2_DS41_LOADBENCH")) |mp| {
+        return @import("model/deepseek41/weights.zig").runLoadBenchCpu(allocator, io, mp);
+    }
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
@@ -1392,6 +1395,7 @@ test {
     _ = @import("model/deepseek41/trellismx.zig");
     _ = @import("model/deepseek41/weights.zig");
     _ = @import("model/deepseek41/runner.zig");
+    _ = @import("model/deepseek41/prefill_ring.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
     _ = @import("model/deepseek41/test_w4a4_prefill.zig");

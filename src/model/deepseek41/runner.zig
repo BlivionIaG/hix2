@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const abi = @import("abi");
+var g_stage_stats_every: ?u64 = null;
+var g_stage_stats_step: u64 = 0;
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
@@ -22,6 +24,7 @@ pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const weights_mod = @import("weights.zig");
+const prefill_ring = @import("prefill_ring.zig");
 const trellismx_mod = @import("trellismx.zig");
 const test_ops = @import("test_ops.zig");
 
@@ -728,6 +731,10 @@ pub const Ds41Kernels = struct {
     mhc_collapse: hal.KernelDesc,
     rope_partial: hal.KernelDesc,
     kv_window_store: hal.KernelDesc,
+    decode_stage_setup: ?hal.KernelDesc = null,
+    decode_stage_copy: ?hal.KernelDesc = null,
+    ecache_setup: ?hal.KernelDesc = null,
+    ecache_copy: ?hal.KernelDesc = null,
     compress_pool: hal.KernelDesc,
     indexer_score: hal.KernelDesc,
     indexer_score_b8: hal.KernelDesc,
@@ -929,6 +936,10 @@ pub const Ds41Kernels = struct {
             .router_p1 = try device.getKernel(moe_mod, "hix2_ds41_router_p1"),
             .router_p2 = try device.getKernel(moe_mod, "hix2_ds41_router_p2"),
             .router_gemm_bf16 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_bf16") catch null else null,
+            .decode_stage_setup = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_decode_stage_setup") catch null else null,
+            .decode_stage_copy = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_decode_stage_copy") catch null else null,
+            .ecache_setup = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_ecache_setup") catch null else null,
+            .ecache_copy = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_ecache_copy") catch null else null,
             .router_gemm_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_gemm_i8") catch null else null,
             .router_quant_x_i8 = if (!is_metal) device.getKernel(moe_mod, "hix2_ds41_router_quant_x_i8") catch null else null,
             .clamped_swiglu = try device.getKernel(moe_mod, "hix2_ds41_clamped_swiglu"),
@@ -1261,6 +1272,9 @@ pub const Runner = struct {
     dspark_taps_va: u64 = 0,
     rank_dspark_taps_va: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     verify_logits_cap: usize = 1,
+    /// HIX2_DS41_PREFILL_RING: per-rank layer-ahead staging of GTT-cold experts (off by default).
+    prefill_rings: []?prefill_ring.RankRing = &.{},
+    prefill_ring_tried: bool = false,
 
     // Kept for rank-0 scratch accounting compatibility
     scratch_arena: VramArena,
@@ -1972,6 +1986,12 @@ pub const Runner = struct {
 
     pub fn deinit(self: *Runner) void {
         self.cancelPrefetchEngram();
+        if (self.prefill_rings.len > 0) {
+            for (self.prefill_rings, 0..) |*pr, ri| {
+                if (pr.*) |*r| r.deinit(self.ranks[ri].q);
+            }
+            self.allocator.free(self.prefill_rings);
+        }
         for (&self.engram_async_slots) |*st| st.deinit();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
         for (&self.verify_graphs) |*gs| gs.deinit(self.allocator);
@@ -4133,6 +4153,47 @@ pub const Runner = struct {
                         .pad = 2,
                     };
                     try self.sub(rk, rk.k.qwen4_moe_group_small_m.?, .{ 1, 1, 1 }, .{ 64, 1, 1 }, ga);
+                    if (eb.ecache_slots > 0 and eb.stage_list_va != 0 and rk.k.ecache_setup != null and rk.k.ecache_copy != null) {
+                        // Persistent expert cache (HIX2_DS41_EXPERT_CACHE): routed cold experts stay in
+                        // this layer's cache slots; only overflow uses the scratch ring.
+                        const ca = abi.Hix2Ds41ExpertCacheArgs{
+                            .groups_va = rk.moe_groups_va,
+                            .num_uniq_va = rk.moe_num_uniq_va,
+                            .descs_va = eb.w1_descs_va,
+                            .backup_va = eb.stage_backup_va,
+                            .cold_va = eb.stage_cold_va,
+                            .list_va = eb.stage_list_va,
+                            .scratch_va = eb.stage_scratch_va,
+                            .cache_va = eb.ecache_va,
+                            .cstate_va = eb.ecache_state_va,
+                            .copy_va = eb.ecache_copy_va,
+                            .one_tbl = eb.stage_one_tbl,
+                            .n_experts = eb.n_experts_local,
+                            .n_scratch = eb.stage_slots,
+                            .slot_stride = eb.stage_slot_stride,
+                            .n_cache = eb.ecache_slots,
+                            ._pad = 0,
+                        };
+                        try self.sub(rk, rk.k.ecache_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, ca);
+                        try self.sub(rk, rk.k.ecache_copy.?, .{ eb.ecache_slots + eb.stage_slots, 16, 1 }, .{ 256, 1, 1 }, ca);
+                    } else if (eb.stage_list_va != 0 and rk.k.decode_stage_setup != null and rk.k.decode_stage_copy != null) {
+                        // Stage this step's routed cold (GTT) experts into the VRAM scratch ring.
+                        const sa = abi.Hix2Ds41DecodeStageArgs{
+                            .groups_va = rk.moe_groups_va,
+                            .num_uniq_va = rk.moe_num_uniq_va,
+                            .descs_va = eb.w1_descs_va,
+                            .backup_va = eb.stage_backup_va,
+                            .cold_va = eb.stage_cold_va,
+                            .list_va = eb.stage_list_va,
+                            .scratch_va = eb.stage_scratch_va,
+                            .one_tbl = eb.stage_one_tbl,
+                            .n_experts = eb.n_experts_local,
+                            .n_scratch = eb.stage_slots,
+                            .slot_stride = eb.stage_slot_stride,
+                        };
+                        try self.sub(rk, rk.k.decode_stage_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa);
+                        try self.sub(rk, rk.k.decode_stage_copy.?, .{ eb.stage_slots, 16, 1 }, .{ 256, 1, 1 }, sa);
+                    }
                     const k_fast_grp_mask: u64 = (@as(u64, 1) << 1) | (@as(u64, 1) << 2) | (@as(u64, 1) << 5) |
                         (@as(u64, 1) << 6) | (@as(u64, 1) << 17) | (@as(u64, 1) << 33);
                     const k_skip_fast_shard_bit: u32 = 1 << 4;
@@ -4320,6 +4381,22 @@ pub const Runner = struct {
                         .expert_mod = n_exp_arg,
                         .tile_bm = tile_bm,
                     };
+                    if (eb.stage_list_va != 0 and rk.k.decode_stage_setup != null) {
+                        // Point any descriptors still staged by the last decode step back at GTT.
+                        try self.sub(rk, rk.k.decode_stage_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DecodeStageArgs{
+                            .groups_va = 0,
+                            .num_uniq_va = 0,
+                            .descs_va = eb.w1_descs_va,
+                            .backup_va = eb.stage_backup_va,
+                            .cold_va = eb.stage_cold_va,
+                            .list_va = eb.stage_list_va,
+                            .scratch_va = eb.stage_scratch_va,
+                            .one_tbl = eb.stage_one_tbl,
+                            .n_experts = eb.n_experts_local,
+                            .n_scratch = eb.stage_slots,
+                            .slot_stride = eb.stage_slot_stride,
+                        });
+                    }
                     try self.sub(rk, rk.k.qwen4_moe_sort_tiles_1cta.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, sa);
 
                     const max_ctas: u32 = @min(pairs, n_exp_arg) + (pairs + tile_bm - 1) / tile_bm;
@@ -5517,6 +5594,52 @@ pub const Runner = struct {
         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
     }
 
+    /// Builds the per-rank prefill rings on first use, then arms them for this step.
+    fn prefillRingBegin(self: *Runner, m_tokens: u32, in_graph: bool, layer_count: usize) !void {
+        if (!self.prefill_ring_tried) {
+            const cfg = prefill_ring.configFromEnv() orelse {
+                self.prefill_ring_tried = true;
+                return;
+            };
+            if (self.is_metal or self.rcfg.max_chunk < cfg.min_rows) {
+                self.prefill_ring_tried = true;
+                return;
+            }
+            // Build the ring only on a step that will use it, never inside a graph capture.
+            if (in_graph or m_tokens < cfg.min_rows) return;
+            self.prefill_ring_tried = true;
+            // First use allocates the ring (VRAM + pinned tables) and may create the second
+            // SDMA queue. Do that with every rank's queue idle: creating a KFD queue while
+            // this step's kernels are in flight was the only first-request-only difference
+            // when the first 8K answer came out wrong (2026-12-24, arm D2).
+            try self.syncAll();
+            const rings = try self.allocator.alloc(?prefill_ring.RankRing, self.ranks.len);
+            @memset(rings, null);
+            self.prefill_rings = rings;
+            var log_buf: [256]u8 = undefined;
+            for (self.ranks, 0..) |*rk, ri| {
+                const pg = rk.w.expert_pager orelse continue;
+                rings[ri] = prefill_ring.RankRing.init(self.allocator, self.device, pg, cfg) catch |err| blk: {
+                    const msg = std.fmt.bufPrint(&log_buf, "[dsv41-prefill-ring] rank={d} disabled: {s}\n", .{ ri, @errorName(err) }) catch "";
+                    std.debug.print("{s}", .{msg});
+                    break :blk null;
+                };
+                if (rings[ri]) |*r| {
+                    // Open both SDMA queues now, while idle, instead of on the first copy.
+                    const bulk_ok = self.device.sdmaSupported(r.dev_idx, .bulk);
+                    const pf_ok = r.cfg.lanes < 2 or self.device.sdmaSupported(r.dev_idx, .prefetch);
+                    std.debug.print("[dsv41-prefill-ring] rank={d} positions={d} lead={d} slot={d} MiB min_rows={d} lanes={d} sdma_bulk={} sdma_prefetch={}\n", .{
+                        ri, r.n_pos, r.cfg.lead, r.slot_bytes >> 20, r.cfg.min_rows, r.cfg.lanes, bulk_ok, pf_ok,
+                    });
+                }
+            }
+        }
+        if (self.prefill_rings.len == 0) return;
+        for (self.prefill_rings, 0..) |*pr, ri| {
+            if (pr.*) |*r| try r.beginStep(self.ranks[ri].q, if (in_graph) 0 else m_tokens, layer_count);
+        }
+    }
+
     fn runForwardImpl(
         self: *Runner,
         kv: *KvState,
@@ -5530,6 +5653,7 @@ pub const Runner = struct {
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
+        prefix_layers: ?usize,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -5618,14 +5742,16 @@ pub const Runner = struct {
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
         var engram_wkv_prelaunched_li: ?usize = null;
-        for (0..mc.num_hidden_layers) |li| {
+        const layer_count = prefix_layers orelse mc.num_hidden_layers;
+        try self.prefillRingBegin(m_tokens, parity_graph != null, layer_count);
+        for (0..layer_count) |li| {
             const l_u32: u32 = @intCast(li);
             // Non-blocking pre-launch of upcoming Engram dequant + sharded wkv once NVMe pread finishes.
             // Keeps allGatherRowsF16Async and engram_gate_k strictly at the Engram layer itself.
             if (engram_wkv_prelaunched_li == null and allow_engram_prelaunch and !self.is_metal and !self.rcfg.allow_no_engram and self.ranks[0].w.layers[li].engram == null) {
                 prelaunch: {
                     var cand_opt: ?usize = null;
-                    for (li + 1..mc.num_hidden_layers) |cli| {
+                    for (li + 1..layer_count) |cli| {
                         if (self.ranks[0].w.layers[cli].engram != null) {
                             cand_opt = cli;
                             break;
@@ -7737,7 +7863,7 @@ pub const Runner = struct {
                     },
                 }
             } else if (!need_wave_host) {
-                for (self.ranks) |*rk| {
+                for (self.ranks, 0..) |*rk, ri| {
                     const lay = &rk.w.layers[li];
                     const n_exp_arg: u32 = switch (lay.experts) {
                         .hi2v6 => |eb| eb.n_experts_local,
@@ -7773,7 +7899,44 @@ pub const Runner = struct {
                         });
                         rids_va = rk.wave_eids_va;
                     }
-                    try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs);
+                    // Prefill ring: same kernels, cold experts read from a VRAM copy.
+                    var ring_ref: ?*prefill_ring.RankRing = null;
+                    var lay_ring: weights_mod.LayerWeights = undefined;
+                    var lay_use = lay;
+                    if (ri < self.prefill_rings.len and lay.experts == .hi2v6) {
+                        if (self.prefill_rings[ri]) |*pr| {
+                            if (try pr.enterLayer(rk.q, li)) |d| {
+                                lay_ring = lay.*;
+                                lay_ring.experts.hi2v6.w1_descs_va = d.w1;
+                                lay_ring.experts.hi2v6.w3_descs_va = d.w3;
+                                lay_ring.experts.hi2v6.w2_descs_va = d.w2;
+                                // Decode stage (HIX2_DS41_DECODE_STAGE) keeps its own staged-descriptor list
+                                // for the pager's table. Restore that table here, on the pager's own VAs, and
+                                // keep the dispatch from running the restore on the ring table instead.
+                                const eb0 = lay.experts.hi2v6;
+                                if (eb0.stage_list_va != 0 and rk.k.decode_stage_setup != null) {
+                                    try self.sub(rk, rk.k.decode_stage_setup.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DecodeStageArgs{
+                                        .groups_va = 0,
+                                        .num_uniq_va = 0,
+                                        .descs_va = eb0.w1_descs_va,
+                                        .backup_va = eb0.stage_backup_va,
+                                        .cold_va = eb0.stage_cold_va,
+                                        .list_va = eb0.stage_list_va,
+                                        .scratch_va = eb0.stage_scratch_va,
+                                        .one_tbl = eb0.stage_one_tbl,
+                                        .n_experts = eb0.n_experts_local,
+                                        .n_scratch = eb0.stage_slots,
+                                        .slot_stride = eb0.stage_slot_stride,
+                                    });
+                                }
+                                lay_ring.experts.hi2v6.stage_list_va = 0;
+                                lay_use = &lay_ring;
+                                ring_ref = pr;
+                            }
+                        }
+                    }
+                    try self.submitRdnaRoutedMoeDispatch(rk, lay_use, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs);
+                    if (ring_ref) |pr| try pr.leaveLayer(rk.q, li);
                 }
             } else {
                 // Offloaded or EP wave-partitioned dispatch across ranks.
@@ -7953,6 +8116,8 @@ pub const Runner = struct {
             }
             has_prev = true;
         }
+
+        if (prefix_layers != null) return;
 
         // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
         const rk0 = &self.ranks[0];
@@ -8140,7 +8305,7 @@ pub const Runner = struct {
     ) ?megakernel.Hix2Ds41MegaState {
         out_ext_engram.* = false;
         if (self.is_metal or kv.kv_ring_active) return null;
-        if (rk.w.quant_mode != .hi2_v6 or rk.w.has_offloaded_moe or rk.w.expert_pager != null) return null;
+        if (rk.w.quant_mode != .hi2_v6 or rk.w.has_offloaded_moe or (rk.w.expert_pager != null and !rk.w.expert_pager.?.isStaticResident())) return null;
         if (kv.n_owners > megakernel.MEGA_MAX_COMPRESS_LEVELS) return null;
         if (rk.mega_argmax_val_va == 0 or rk.mega_argmax_idx_va == 0) return null;
         if (out_layers.len != rk.w.layers.len or rk.w.layers.len == 0) return null;
@@ -8710,6 +8875,18 @@ pub const Runner = struct {
         return true;
     }
 
+    /// HIX2_DSV41_PROF_TOGGLE=<path>: phase profiling follows the existence of <path>,
+    /// checked once per step, so one loaded server can be measured with and without
+    /// profiling (profiling forces the eager path).
+    fn refreshProfToggle(self: *Runner) void {
+        const raw = std.c.getenv("HIX2_DSV41_PROF_TOGGLE") orelse return;
+        const on = std.c.access(raw, 0) == 0;
+        if (on != self.prof_phases) {
+            self.prof_phases = on;
+            std.debug.print("[dsv41-prof] phase profiling {s}\n", .{if (on) "ON" else "OFF"});
+        }
+    }
+
     pub fn forwardStep(
         self: *Runner,
         kv: *KvState,
@@ -8730,11 +8907,67 @@ pub const Runner = struct {
         capture_dspark_taps: bool,
         next_prefetch: ?EngramPrefetchHint,
     ) !u32 {
+        return (try self.forwardStepImpl(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, null)).?;
+    }
+
+    pub fn forwardPromptPrefix(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        next_prefetch: ?EngramPrefetchHint,
+        prefix_layers: usize,
+    ) !void {
+        const mc = &self.ranks[0].w.mc;
+        if (prefix_layers == 0 or prefix_layers >= mc.num_hidden_layers) return error.InvalidArgs;
+        if (start_pos == 0) {
+            // The first full-depth chunk can read these windows while rebuilding them.
+            const layer_bytes = @as(usize, kv.window_cap) * mc.head_dim * @sizeOf(u16);
+            const size = (mc.num_hidden_layers - prefix_layers) * layer_bytes;
+            for (kv.ranks[0..kv.n_ranks]) |*rkv| {
+                const va = rkv.window_va + prefix_layers * layer_bytes;
+                try rkv.arena.zeroSlice(self.allocator, self.device, .{
+                    .va = va,
+                    .offset = @intCast(va - rkv.arena.buf.va),
+                    .size = size,
+                });
+            }
+        }
+        _ = try self.forwardStepImpl(kv, tokens, start_pos, ngram_opt, false, next_prefetch, prefix_layers);
+    }
+
+    /// HIX2_DS41_STAGE_STATS=N: every N forward/verify steps, print rank 0's decode-stage and
+    /// expert-cache hit counters (static hit rate with the cache off, effective with it on).
+    fn maybeLogExpertStats(self: *Runner) void {
+        if (g_stage_stats_every == null) {
+            g_stage_stats_every = if (util.env.getSlice("HIX2_DS41_STAGE_STATS")) |v| (std.fmt.parseInt(u64, v, 10) catch 0) else 0;
+        }
+        const every = g_stage_stats_every.?;
+        if (every == 0) return;
+        g_stage_stats_step += 1;
+        if (g_stage_stats_step % every != 0) return;
+        if (self.ranks.len == 0) return;
+        if (self.ranks[0].w.expert_pager) |ep| ep.logDecodeStats(g_stage_stats_step);
+    }
+
+    fn forwardStepImpl(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        capture_dspark_taps: bool,
+        next_prefetch: ?EngramPrefetchHint,
+        prefix_layers: ?usize,
+    ) !?u32 {
+        self.refreshProfToggle();
+        self.maybeLogExpertStats();
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
-        const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1);
+        const allow_graph = !self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null or rk0.w.expert_pager.?.isStaticResident()) and (!self.is_metal or self.ranks.len == 1);
         const graph_taps = (self.dspark_taps_va != 0);
-        const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
+        const use_graph = (prefix_layers == null and allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
         var active_buf: u1 = 0;
         var has_async = false;
@@ -8764,7 +8997,7 @@ pub const Runner = struct {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
 
-        if (tokens.len == 1 and self.isMegaEnabled(kv)) {
+        if (prefix_layers == null and tokens.len == 1 and self.isMegaEnabled(kv)) {
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8793,7 +9026,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, null);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -8824,10 +9057,10 @@ pub const Runner = struct {
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
         } else {
-            if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
+            if (prefix_layers == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null);
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, prefix_layers);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -8846,6 +9079,8 @@ pub const Runner = struct {
             }
         }
 
+        if (prefix_layers != null) return null;
+
         var next_tok: u32 = 0;
         try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&next_tok), .{
             .va = rk0.next_tok_s.va,
@@ -8862,6 +9097,7 @@ pub const Runner = struct {
         out_greedy: []u32,
         capture_dspark_taps: bool,
     ) !void {
+        self.refreshProfToggle();
         if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
             slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
         {
@@ -8889,7 +9125,7 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots);
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, null);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -8915,6 +9151,8 @@ pub const Runner = struct {
         out_logits_rows: ?[]f32,
         out_argmax: []u32,
     ) !void {
+        self.refreshProfToggle();
+        self.maybeLogExpertStats();
         const rk0 = &self.ranks[0];
         if (tokens.len == 0 or tokens.len > self.verify_logits_cap or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         if (out_argmax.len != tokens.len) return error.LengthMismatch;
@@ -8922,7 +9160,7 @@ pub const Runner = struct {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null or rk0.w.expert_pager.?.isStaticResident()) and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
@@ -8998,7 +9236,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, null);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -9032,7 +9270,7 @@ pub const Runner = struct {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, null);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
