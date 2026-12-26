@@ -3172,6 +3172,120 @@ pub const KvO1Runtime = struct {
         }
     }
 
+    /// Launches `hix2_kvo1_fw_delta_update_f16` for one sequence inside a batched shadow step,
+    /// writing `err_ratio` into the caller's disjoint `[err_row_offset .. err_row_offset + n_tokens)`
+    /// slice of tile 0 so concurrent slots never overwrite one another's residual telemetry.
+    pub fn submitDeltaUpdateLayerSlice(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        seq_idx: usize,
+        tracked_idx: usize,
+        k_va: u64,
+        v_va: u64,
+        n_tokens: u32,
+        err_row_offset: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        if (!self.isSlotActive(seq_idx) or tracked_idx >= self.cfg.num_layers or n_tokens == 0) return;
+        if (@as(u64, err_row_offset) + @as(u64, n_tokens) > self.opts.max_delta_chunk) {
+            return error.DeltaTokensExceedTelemetryCap;
+        }
+        const err_byte_off: u64 = @as(u64, err_row_offset) * self.cfg.num_kv_heads * @sizeOf(f32);
+        const args = FwDeltaArgs{
+            .k_va = k_va,
+            .v_va = v_va,
+            .state_s_va = self.stateSVa(seq_idx, tracked_idx),
+            .norm_z_va = self.normZVa(seq_idx, tracked_idx),
+            .err_ratio_va = self.errRatioTileVa(tracked_idx, 0) + err_byte_off,
+            .n_tokens = n_tokens,
+            .n_kv_heads = @intCast(self.cfg.num_kv_heads),
+            .d_k = @intCast(self.cfg.head_dim_k),
+            .d_v = @intCast(self.cfg.head_dim_v),
+            .gamma = self.cfg.gamma,
+            .eta = self.cfg.eta,
+            .trust_max_norm = self.cfg.trust_max_norm,
+            .eps = self.cfg.eps,
+            .flags = 0,
+        };
+        try self.device.submitKernelEx(
+            q,
+            self.kernels.fw_delta_update,
+            .{ @intCast(self.cfg.num_kv_heads), 1, 1 },
+            .{ 128, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
+        self.total_delta_updates += 1;
+    }
+
+    /// Post-`waitSignal` telemetry sync for one slot inside a batched shadow step.
+    /// Reads disjoint `err_ratio[err_row_offset .. err_row_offset + n_delta_tokens)` across all
+    /// tracked layers, records token metadata using the slot's already-aggregated `last_salience`
+    /// when `has_salience` is true, and evaluates escalation independently per slot.
+    pub fn syncErrRatioSlice(
+        self: *KvO1Runtime,
+        seq_idx: usize,
+        toks: []const u32,
+        err_row_offset: u32,
+        n_delta_tokens: u32,
+        has_salience: bool,
+    ) !EscalationStatus {
+        if (seq_idx >= self.max_seqs) return error.InvalidSlot;
+        if (@as(u64, err_row_offset) + @as(u64, n_delta_tokens) > self.opts.max_delta_chunk) {
+            return error.DeltaTokensExceedTelemetryCap;
+        }
+        const sl = &self.slots[seq_idx];
+        var max_err: f32 = 0.0;
+        var saw_non_finite = false;
+        const any_delta = n_delta_tokens > 0 and self.cfg.num_kv_heads > 0;
+        if (any_delta) {
+            const count = @as(usize, n_delta_tokens) * self.cfg.num_kv_heads;
+            const err_byte_off: usize = @as(usize, err_row_offset) * self.cfg.num_kv_heads * @sizeOf(f32);
+            const dst = self.host_err_scratch[0..count];
+            for (0..self.cfg.num_layers) |ti| {
+                try self.device.copyD2H(
+                    std.mem.sliceAsBytes(dst),
+                    self.dev_buf,
+                    self.layout.err_ratio_off + ti * self.layout.err_ratio_layer_bytes + err_byte_off,
+                );
+                for (dst) |ev| {
+                    if (!std.math.isFinite(ev) or ev < 0.0) {
+                        max_err = 1.0e6;
+                        saw_non_finite = true;
+                    } else if (ev > max_err) {
+                        max_err = ev;
+                    }
+                }
+            }
+        }
+        sl.last_err_ratio = max_err;
+        self.last_max_err_ratio = max_err;
+
+        const token_sal_last: f32 = if (has_salience) sl.last_salience else 0.0;
+        for (toks, 0..) |tok, i| {
+            const sal_t: f32 = if (i + 1 == toks.len) token_sal_last else 0.0;
+            recordSlotTokenMeta(sl, self.cfg, tok, sal_t);
+        }
+        self.total_tokens_observed += toks.len;
+
+        const cur_pos: u64 = if (sl.tokens_seen > 0) sl.tokens_seen - 1 else 0;
+        if (any_delta or saw_non_finite) {
+            sl.guard.recordFwErrorRatio(max_err, cur_pos, self.cfg);
+        }
+        if (saw_non_finite) {
+            sl.guard.reason.high_residual_error = true;
+            sl.guard.markEscalated(cur_pos);
+        }
+        const status = sl.guard.evaluateEscalation(self.cfg, cur_pos);
+        if (status.decision == .spill_to_pager and !sl.escalated) {
+            sl.escalated = true;
+            self.total_escalations += 1;
+        }
+        return status;
+    }
+
     /// Launches `hix2_kvo1_fw_delta_update_kv_block` reading post-RoPE `(K, V)` directly from
     /// `kv_pool_va` at physical block `block_idx` with zero host KV copy and zero extra scratch.
     pub fn submitDeltaUpdateKvBlock(
@@ -5248,6 +5362,46 @@ test "KirKvO1 Phase 3 escalated slots spill into reserve then drop bounded witho
         try std.testing.expect(rt.slots[0].tier0.?.containsTokenPos(needle_pos));
         try std.testing.expect(rt.slots[0].tier0.?.containsTokenPos(total_stream_tokens - 1));
     }
+}
+
+test "KirKvO1 batched shadow disjoint err_ratio slices isolate concurrent slot escalation" {
+    const alloc = std.testing.allocator;
+    var mock = MockKvO1Hal{ .allocator = alloc };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockKvO1Hal.vtable };
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    const tracked = [_]usize{0};
+    var opts = KvO1EngineOptions.fromBudget(.shadow_observe, 256);
+    opts.max_delta_chunk = 8;
+    var rt = try KvO1Runtime.initFromKernels(alloc, dev, 0, MockKvO1Hal.dummyKernels(), .device_cached, 1, &tracked, 1, 128, 128, 2, opts);
+    defer rt.deinit();
+
+    var kv_dummy: [128]u16 = @splat(0);
+    try rt.submitDeltaUpdateLayerSlice(q, 0, 0, @intFromPtr(&kv_dummy), @intFromPtr(&kv_dummy), 1, 0, .{ .barrier = true });
+    try rt.submitDeltaUpdateLayerSlice(q, 1, 0, @intFromPtr(&kv_dummy), @intFromPtr(&kv_dummy), 1, 1, .{ .barrier = true });
+    try std.testing.expectEqual(@as(u64, 2), rt.stats().total_delta_updates);
+    try std.testing.expectError(
+        error.DeltaTokensExceedTelemetryCap,
+        rt.submitDeltaUpdateLayerSlice(q, 1, 0, @intFromPtr(&kv_dummy), @intFromPtr(&kv_dummy), 2, 7, .{ .barrier = true }),
+    );
+
+    // Inject a bad err_ratio strictly into slot 1's slice (offset 1); slot 0 (offset 0) stays healthy.
+    const bad_err: [1]f32 = .{std.math.nan(f32)};
+    const err_off_1 = rt.layout.err_ratio_off + @sizeOf(f32);
+    try dev.copyH2D(rt.dev_buf, err_off_1, std.mem.sliceAsBytes(&bad_err));
+
+    try rt.applyAggregatedSalience(0, 1.2, 0.8, 0.4, 7, 0.5);
+    try rt.applyAggregatedSalience(1, 0.3, 0.2, 1.1, 9, 0.4);
+    const t0 = [_]u32{42};
+    const t1 = [_]u32{99};
+    const s0 = try rt.syncErrRatioSlice(0, &t0, 0, 1, true);
+    const s1 = try rt.syncErrRatioSlice(1, &t1, 1, 1, true);
+    try std.testing.expectEqual(EscalationDecision.stay_o1, s0.decision);
+    try std.testing.expect(rt.isSlotActive(0));
+    try std.testing.expectEqual(EscalationDecision.spill_to_pager, s1.decision);
+    try std.testing.expect(!rt.isSlotActive(1));
+    try std.testing.expectEqual(@as(u64, 2), rt.stats().total_tokens_observed);
 }
 
 test "KirKvO1 planar symmetric INT8 and separate v_pool_va match Mistral-5 DSA layout byte-for-byte" {
