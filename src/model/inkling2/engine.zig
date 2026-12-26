@@ -482,8 +482,6 @@ pub const ContinuousBatchEngine = struct {
     spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
     // Lazily loaded shared Wave32 GQA Spotlight kernels (`spotlight_gqa_kir.hsaco`).
     spotlight_k: [abi.HIX2_TP_MAX_WORLD]?SpotlightGqaKernels = @splat(null),
-    // Honest fail-closed gate: remains false until `prefill.zig` wires the per-visit Q capture hook.
-    spotlight_capture_hook_ready: bool = false,
 
     fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
         slots: []ActiveRequest,
@@ -1212,19 +1210,9 @@ pub const ContinuousBatchEngine = struct {
     }
 
     pub fn supportsSpotlight(self: *const ContinuousBatchEngine) bool {
-        if (!self.spotlight_capture_hook_ready) return false;
-        if (self.spotlight_k[0] == null) return false;
-        validateSpotlightKvMode(self.kv_mode) catch return false;
-        if (self.tp) |*tp| {
-            const w: usize = @intCast(tp.world);
-            for (1..w) |r| {
-                if (self.spotlight_k[r] == null) return false;
-            }
-        }
-        if (self.spotlight_head) |*sh| {
-            validateSpotlightHeadShape(sh) catch return false;
-        }
-        return true;
+        _ = self;
+        // Follow-up `prefill.zig` PR wires `spotlightScore()` via `scoreQueryVisitQ` and enables this.
+        return false;
     }
 
     pub fn validateSpotlightRequest(self: *const ContinuousBatchEngine, req: backend_mod.SpotlightRequest) !void {
@@ -1318,10 +1306,7 @@ pub const ContinuousBatchEngine = struct {
     ) anyerror!backend_mod.SpotlightResult {
         _ = allocator;
         try self.validateSpotlightRequest(req);
-        if (!self.spotlight_capture_hook_ready or self.spotlight_k[0] == null) {
-            // Fail-closed: `prefill.zig` per-visit Q capture hook is tracked as a follow-up.
-            return error.SpotlightNotSupported;
-        }
+        // Fail-closed until the follow-up `prefill.zig` PR wires the per-visit Q capture hook.
         return error.SpotlightNotSupported;
     }
 
@@ -3710,9 +3695,13 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     defer good_sh.deinit();
     try validateSpotlightHeadShape(&good_sh);
 
-    // Compile-check EngineBackend vtable exports.
+    // Compile-check EngineBackend vtable exports and confirm fail-closed reporting.
     _ = &ContinuousBatchEngine.supportsSpotlight;
     _ = &ContinuousBatchEngine.spotlightScore;
     _ = &ContinuousBatchEngine.loadSpotlightKernels;
     _ = &ContinuousBatchEngine.scoreQueryVisitQ;
+    var dummy_eng: ContinuousBatchEngine = undefined;
+    dummy_eng.spotlight_k = @splat(null);
+    dummy_eng.spotlight_head = null;
+    try std.testing.expect(!dummy_eng.supportsSpotlight());
 }
