@@ -560,6 +560,8 @@ pub const Kernel = struct {
                     if ((try self.validateExpr(lp.start, defined)) != iv.dtype) return error.TypeMismatch;
                     if ((try self.validateExpr(lp.stop, defined)) != iv.dtype) return error.TypeMismatch;
                     if ((try self.validateExpr(lp.step, defined)) != iv.dtype) return error.TypeMismatch;
+                    const step_val = self.evalConstInt(lp.step, 0) orelse return error.InvalidLoopStep;
+                    if (step_val <= 0) return error.InvalidLoopStep;
                     const was_set = defined.isSet(lp.iter_var);
                     defined.set(lp.iter_var);
                     defer if (!was_set) defined.unset(lp.iter_var);
@@ -572,6 +574,40 @@ pub const Kernel = struct {
                 },
             }
         }
+    }
+    fn evalConstInt(self: *const Kernel, id: ExprId, depth: u8) ?i64 {
+        if (depth > 16 or id >= self.exprs.len) return null;
+        return switch (self.exprs[id]) {
+            .const_u32 => |v| @as(i64, v),
+            .const_i32 => |v| @as(i64, v),
+            .neg => |inner| blk: {
+                const v = self.evalConstInt(inner, depth + 1) orelse return null;
+                break :blk std.math.negate(v) catch null;
+            },
+            .cast => |c| blk: {
+                const v = self.evalConstInt(c.value, depth + 1) orelse return null;
+                break :blk switch (c.dtype) {
+                    .i32 => @as(i64, @as(i32, @truncate(v))),
+                    .u32 => @as(i64, @as(u32, @truncate(@as(u64, @bitCast(v))))),
+                    else => null,
+                };
+            },
+            .bin => |b| blk: {
+                const l = self.evalConstInt(b.lhs, depth + 1) orelse return null;
+                const r = self.evalConstInt(b.rhs, depth + 1) orelse return null;
+                break :blk switch (b.op) {
+                    .add => std.math.add(i64, l, r) catch null,
+                    .sub => std.math.sub(i64, l, r) catch null,
+                    .mul => std.math.mul(i64, l, r) catch null,
+                    .div => if (r == 0) null else std.math.divTrunc(i64, l, r) catch null,
+                    .mod => if (r == 0) null else std.math.rem(i64, l, r) catch null,
+                    .shl => if (r < 0 or r >= 63) null else std.math.shlExact(i64, l, @intCast(r)) catch null,
+                    .shr => if (r < 0 or r >= 63) null else (l >> @intCast(r)),
+                    else => null,
+                };
+            },
+            else => null,
+        };
     }
 };
 
@@ -588,6 +624,7 @@ pub const ValidationError = error{
     InvalidVarType,
     InvalidShuffleMask,
     InvalidLoopIter,
+    InvalidLoopStep,
     NonFiniteConstant,
     ExprOutOfBounds,
     StmtOutOfBounds,

@@ -194,6 +194,55 @@ test "validator rejects invalid block sizes, shuffle masks, read-only stores and
     }
 }
 
+test "validator rejects non-progressing and non-constant loop steps" {
+    const allocator = std.testing.allocator;
+
+    // 1) step == 0 (u32) with start < stop.
+    {
+        var b = ast.Builder.init(allocator, "bad_loop_zero", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("i", .u32);
+        const lp = try b.loop(iv, try b.constU32(0), try b.constU32(32), try b.constU32(0), &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLoopStep, k.validate());
+    }
+
+    // 2) step < 0 (i32) with start < stop.
+    {
+        var b = ast.Builder.init(allocator, "bad_loop_neg", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("i", .i32);
+        const lp = try b.loop(iv, try b.constI32(0), try b.constI32(32), try b.constI32(-1), &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLoopStep, k.validate());
+    }
+
+    // 3) constant-folded negative step (neg(1)) with start < stop.
+    {
+        var b = ast.Builder.init(allocator, "bad_loop_neg_expr", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("i", .i32);
+        const lp = try b.loop(iv, try b.constI32(0), try b.constI32(32), try b.neg(try b.constI32(1)), &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLoopStep, k.validate());
+    }
+
+    // 4) non-constant dynamic step.
+    {
+        var b = ast.Builder.init(allocator, "bad_loop_dyn", 32);
+        defer b.deinit();
+        const p_step = try b.addParam("step", .scalar, .u32);
+        const iv = try b.addLoopIterVar("i", .u32);
+        const lp = try b.loop(iv, try b.constU32(0), try b.constU32(32), try b.param(p_step), &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLoopStep, k.validate());
+    }
+}
+
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
     const allocator = std.testing.allocator;
     const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;
