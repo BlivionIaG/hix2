@@ -914,7 +914,7 @@ pub fn parseAndValidate(
         if (spec_version < 5) return error.GlpFeatureRequiresSpecV5;
         if (mode == .set and rank != 1) return error.GlpV5SetRequiresRank1;
         if (clamp_opt != null or layer_biases_opt != null or probe_sha_opt != null or
-            stream_conv_opt != null or dir_scales_opt != null or layer_scales_opt != null)
+            dir_scales_opt != null or layer_scales_opt != null)
         {
             return error.GlpV5UnsupportedOption;
         }
@@ -1006,6 +1006,17 @@ pub fn parseAndValidate(
     var plan_hidden_size: u32 = opts.hidden_size;
     var resolved_stream_conv: StreamConvention = explicit_stream_conv orelse
         if (site_hc > 1) .mean else .single;
+    if (mode.isV5()) {
+        if (explicit_stream_conv) |sc| {
+            if (sc == .concat and !site_is_stream and eff_hc > 1) return error.GlpUnsupportedStreamConvention;
+            const expected_w: u64 = switch (sc) {
+                .concat => if (site_is_stream) @as(u64, opts.hidden_size) * @as(u64, site_hc) else @as(u64, opts.hidden_size),
+                .single, .mean, .per_stream => @as(u64, opts.hidden_size),
+            };
+            plan_hidden_size = @intCast(expected_w);
+            resolved_stream_conv = sc;
+        }
+    }
     var any_probe = false;
     var t_i: usize = 0;
     while (t_i < tensor_count) : (t_i += 1) {
@@ -1015,8 +1026,6 @@ pub fn parseAndValidate(
         if (n_dims != 1) return error.GlpInvalidTensorRank;
         const d0 = try rd.readInt(u64);
         if (mode.isV5()) {
-            plan_hidden_size = opts.hidden_size;
-            resolved_stream_conv = if (site_hc > 1) .mean else .single;
             switch (parsed.kind) {
                 .direction, .probe => {},
                 .target_pos, .target_neg => if (mode != .set) return error.GlpV5UnsupportedOption,
@@ -1024,7 +1033,7 @@ pub fn parseAndValidate(
                 .gate_w, .gate_b => if (gate != .linear) return error.GlpV5UnexpectedGate,
             }
             const expected_width: u64 = switch (parsed.kind) {
-                .direction, .probe, .gate_w => opts.hidden_size,
+                .direction, .probe, .gate_w => plan_hidden_size,
                 .basis_target_pos, .basis_target_neg, .basis_mix => rank,
                 .target_pos, .target_neg, .gate_b => 1,
             };
@@ -3635,6 +3644,149 @@ test "GLP v5 rank-1 set and basis reject non-unit axis vector" {
         try std.testing.expectError(error.GlpNonOrthonormalBasis, parseAndValidate(alloc, raw, .{
             .num_layers = 1,
             .hidden_size = 4,
+        }));
+    }
+}
+
+test "GLP v5 set and basis accept explicit stream_convention per_stream and concat" {
+    const alloc = std.testing.allocator;
+    const init_hc = [_]f32{
+        0.2, 0.0, 1.0, 0.0,
+        0.4, 0.5, 2.0, 0.0,
+        0.6, 1.0, 3.0, 0.0,
+        0.8, 0.5, 4.0, 0.0,
+    };
+
+    // 1. basis + per_stream (width H=4)
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "per_stream" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 2 } },
+            .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+            .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+            .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        };
+        const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+        const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+        const pos = [_]f32{ 3.0, 1.0 };
+        const neg = [_]f32{ 1.0, -1.0 };
+        const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+        const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+        const ten = [_]f32{10.0};
+        const zero = [_]f32{0.0};
+        const tensors = [_]TestTensor{
+            .{ .name = "basis.Q.0.0", .data = &q0 },
+            .{ .name = "basis.Q.0.1", .data = &q1 },
+            .{ .name = "basis.target.pos.0", .data = &pos },
+            .{ .name = "basis.target.neg.0", .data = &neg },
+            .{ .name = "gate.w.0.0", .data = &gw0 },
+            .{ .name = "gate.b.0.0", .data = &ten },
+            .{ .name = "gate.w.0.1", .data = &gw1 },
+            .{ .name = "gate.b.0.1", .data = &zero },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4, .hc_count = 4, .is_hc_model = true });
+        defer plan.deinit();
+        try std.testing.expectEqual(StreamConvention.per_stream, plan.stream_conv);
+        try std.testing.expectEqual(@as(u32, 4), plan.hidden_size);
+
+        var x_ref = init_hc;
+        var x_asp = init_hc;
+        applySteerHostStreams(&plan, 0, 0.0, 4, &x_ref);
+        var prog = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+        defer prog.deinit();
+        try applyActProgHostStreams(&prog, 0.0, &x_asp, null);
+        for (x_ref, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+        for (0..4) |c| try std.testing.expectApproxEqAbs(@as(f32, 2.0), x_ref[c * 4 + 0], 1e-3);
+    }
+
+    // 2. set + concat (width S*H=16, including gate.w width S*H=16)
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "set" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "concat" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+            .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+            .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        };
+        var q_cat: [16]f32 = @splat(0.0);
+        q_cat[12] = 1.0; // acts on stream 3, dim 0
+        var gw_cat: [16]f32 = @splat(0.0);
+        const gb = [_]f32{10.0};
+        const pos = [_]f32{5.0};
+        const neg = [_]f32{1.0};
+        const tensors = [_]TestTensor{
+            .{ .name = "direction.0", .data = &q_cat },
+            .{ .name = "target.pos.0", .data = &pos },
+            .{ .name = "target.neg.0", .data = &neg },
+            .{ .name = "gate.w.0.0", .data = &gw_cat },
+            .{ .name = "gate.b.0.0", .data = &gb },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4, .hc_count = 4, .is_hc_model = true });
+        defer plan.deinit();
+        try std.testing.expectEqual(StreamConvention.concat, plan.stream_conv);
+        try std.testing.expectEqual(@as(u32, 16), plan.hidden_size);
+
+        var x_ref = init_hc;
+        var x_asp = init_hc;
+        applySteerHostStreams(&plan, 0, 0.0, 4, &x_ref);
+        var prog = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+        defer prog.deinit();
+        try applyActProgHostStreams(&prog, 0.0, &x_asp, null);
+        for (x_ref, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 3.0), x_ref[12], 1e-3);
+        try std.testing.expectEqual(init_hc[0], x_ref[0]);
+
+        // Reject concat on non-stream site with hc_count > 1
+        const bad_kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "set" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "attn_out_pre_residual" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "concat" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+        };
+        const bad_raw = try buildTestGguf(alloc, &bad_kvs, &tensors, false);
+        defer alloc.free(bad_raw);
+        try std.testing.expectError(error.GlpUnsupportedStreamConvention, parseAndValidate(alloc, bad_raw, .{
+            .num_layers = 1,
+            .hidden_size = 4,
+            .hc_count = 4,
+            .is_hc_model = true,
+        }));
+    }
+
+    // 3. basis + concat rejects H-wide tensor (must be S*H=16)
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "concat" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+        };
+        const bad_q = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+        const pos = [_]f32{2.0};
+        const neg = [_]f32{0.0};
+        const tensors = [_]TestTensor{
+            .{ .name = "basis.Q.0.0", .data = &bad_q },
+            .{ .name = "basis.target.pos.0", .data = &pos },
+            .{ .name = "basis.target.neg.0", .data = &neg },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        try std.testing.expectError(error.GlpHiddenSizeMismatch, parseAndValidate(alloc, raw, .{
+            .num_layers = 1,
+            .hidden_size = 4,
+            .hc_count = 4,
+            .is_hc_model = true,
         }));
     }
 }
