@@ -137,6 +137,7 @@ pub const StructLayout = struct {
 
 pub const SpecError = error{
     InvalidIdentifier,
+    ReservedIdentifier,
     EmptyStruct,
     ZeroArrayLength,
     DuplicateField,
@@ -161,6 +162,67 @@ pub fn isValidIdent(name: []const u8) bool {
     return true;
 }
 
+/// Keywords reserved across Zig, C11/C++17/HIP, and Metal MSL targets.
+/// Rejecting these up front ensures every emitted target parses cleanly.
+const RESERVED_KEYWORDS = [_][]const u8{
+    // Zig keywords and builtin primitives that shadow or fail to parse.
+    "addrspace", "align", "allowzero", "and", "anyerror", "anyframe", "anyopaque", "anytype",
+    "asm", "async", "await", "bool", "break", "callconv", "catch", "comptime", "const",
+    "continue", "defer", "else", "enum", "errdefer", "error", "export", "extern", "false",
+    "fn", "for", "if", "inline", "linksection", "noalias", "noinline", "noreturn", "nosuspend",
+    "null", "opaque", "or", "orelse", "packed", "pub", "resume", "return", "struct", "suspend",
+    "switch", "test", "threadlocal", "true", "try", "type", "undefined", "union", "unreachable",
+    "usingnamespace", "var", "volatile", "while",
+    // C11 / C++17 / HIP keywords (excluding duplicates already listed above).
+    "alignas", "alignof", "and_eq", "auto", "bitand", "bitor", "case", "char", "class",
+    "co_await", "co_return", "co_yield", "compl", "concept", "const_cast", "consteval",
+    "constexpr", "constinit", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+    "explicit", "float", "friend", "goto", "int", "long", "mutable", "namespace", "new",
+    "noexcept", "not", "not_eq", "nullptr", "operator", "or_eq", "private", "protected",
+    "public", "register", "reinterpret_cast", "requires", "restrict", "short", "signed",
+    "sizeof", "static", "static_assert", "static_cast", "template", "this", "thread_local",
+    "throw", "typedef", "typeid", "typename", "unsigned", "using", "virtual", "void",
+    "wchar_t", "xor", "xor_eq",
+    // Metal MSL keywords / address-space & entry qualifiers.
+    "bfloat", "buffer", "constant", "device", "fragment", "half", "kernel", "mesh", "metal",
+    "object", "object_data", "ray_data", "sampler", "texture", "thread", "threadgroup",
+    "threadgroup_imageblock", "vertex", "visible",
+};
+
+pub fn isReservedKeyword(name: []const u8) bool {
+    for (RESERVED_KEYWORDS) |kw| {
+        if (std.mem.eql(u8, name, kw)) return true;
+    }
+    return false;
+}
+
+pub fn validateIdent(name: []const u8) SpecError!void {
+    if (!isValidIdent(name)) return error.InvalidIdentifier;
+    if (isReservedKeyword(name)) return error.ReservedIdentifier;
+}
+
+/// Returns true iff `a` and `b` normalize to the same PascalCase identifier
+/// under `writeSnakeToPascal` (e.g. `"foo"` vs `"Foo"`, `"foo_bar"` vs `"fooBar"`).
+pub fn pascalNamesEqual(a: []const u8, b: []const u8) bool {
+    var ia: usize = 0;
+    var ib: usize = 0;
+    var cap_a = true;
+    var cap_b = true;
+    while (true) {
+        while (ia < a.len and a[ia] == '_') : (ia += 1) cap_a = true;
+        while (ib < b.len and b[ib] == '_') : (ib += 1) cap_b = true;
+        if (ia == a.len and ib == b.len) return true;
+        if (ia == a.len or ib == b.len) return false;
+        const ca = if (cap_a) std.ascii.toUpper(a[ia]) else a[ia];
+        const cb = if (cap_b) std.ascii.toUpper(b[ib]) else b[ib];
+        if (ca != cb) return false;
+        cap_a = false;
+        cap_b = false;
+        ia += 1;
+        ib += 1;
+    }
+}
+
 pub fn alignUp(val: usize, alignment: usize) usize {
     return (val + alignment - 1) & ~(alignment - 1);
 }
@@ -173,14 +235,14 @@ fn isPowerOfTwo(v: usize) bool {
 /// layout geometry. Fails on invalid identifiers, duplicate fields, invalid
 /// alignment overrides, or `total_size != spec.expected_size`.
 pub fn computeStructLayout(spec: StructSpec) SpecError!StructLayout {
-    if (!isValidIdent(spec.name)) return error.InvalidIdentifier;
+    try validateIdent(spec.name);
     if (spec.fields.len == 0) return error.EmptyStruct;
 
     var offset: usize = 0;
     var natural_align: usize = 1;
 
     for (spec.fields, 0..) |f, i| {
-        if (!isValidIdent(f.name)) return error.InvalidIdentifier;
+        try validateIdent(f.name);
         if (f.array_len == 0) return error.ZeroArrayLength;
         for (spec.fields[0..i]) |prev| {
             if (std.mem.eql(u8, prev.name, f.name)) return error.DuplicateField;
@@ -233,12 +295,12 @@ pub fn computeFieldLayouts(spec: StructSpec, out: []FieldLayout) SpecError!Struc
 }
 
 pub fn validateBundle(bundle: BundleSpec) SpecError!void {
-    if (!isValidIdent(bundle.module)) return error.InvalidIdentifier;
+    try validateIdent(bundle.module);
     if (bundle.kernels.len == 0) return error.EmptyBundle;
 
     for (bundle.kernels, 0..) |k, i| {
-        if (!isValidIdent(k.field_name)) return error.InvalidIdentifier;
-        if (!isValidIdent(k.symbol)) return error.InvalidIdentifier;
+        try validateIdent(k.field_name);
+        try validateIdent(k.symbol);
         for (bundle.kernels[0..i]) |prev| {
             if (std.mem.eql(u8, prev.field_name, k.field_name)) return error.DuplicateKernelField;
             if (std.mem.eql(u8, prev.symbol, k.symbol)) return error.DuplicateKernelSymbol;
@@ -247,8 +309,8 @@ pub fn validateBundle(bundle: BundleSpec) SpecError!void {
 }
 
 pub fn validatePackage(pkg: AbiPackageSpec) SpecError!void {
-    if (!isValidIdent(pkg.name)) return error.InvalidIdentifier;
-    if (!isValidIdent(pkg.include_guard)) return error.InvalidIdentifier;
+    try validateIdent(pkg.name);
+    try validateIdent(pkg.include_guard);
 
     for (pkg.structs, 0..) |s, i| {
         _ = try computeStructLayout(s);
@@ -260,7 +322,9 @@ pub fn validatePackage(pkg: AbiPackageSpec) SpecError!void {
     for (pkg.bundles, 0..) |b, i| {
         try validateBundle(b);
         for (pkg.bundles[0..i]) |prev| {
-            if (std.mem.eql(u8, prev.module, b.module)) return error.DuplicateBundleModule;
+            if (std.mem.eql(u8, prev.module, b.module) or pascalNamesEqual(prev.module, b.module)) {
+                return error.DuplicateBundleModule;
+            }
         }
         for (b.structs) |sname| {
             var found = false;

@@ -817,6 +817,56 @@ test "spec validation rejects invalid layouts and malformed bundles" {
     }));
 }
 
+test "spec validation rejects reserved target keywords and normalized bundle collisions" {
+    // Reserved identifiers across Zig, C/C++/HIP, and Metal MSL.
+    for ([_][]const u8{
+        "type",       "align",       "fn",     "var",      "const",
+        "struct",     "register",    "sizeof", "typedef",  "namespace",
+        "device",     "threadgroup", "kernel", "constant", "half",
+        "comptime",   "bool",
+    }) |kw| {
+        try std.testing.expectError(error.ReservedIdentifier, spec.computeStructLayout(.{
+            .name = "OkName",
+            .expected_size = 4,
+            .fields = &.{.{ .name = kw, .ty = .u32 }},
+        }));
+    }
+    try std.testing.expectError(error.ReservedIdentifier, spec.computeStructLayout(.{
+        .name = "register",
+        .expected_size = 4,
+        .fields = &.{.{ .name = "val", .ty = .u32 }},
+    }));
+    try std.testing.expectError(error.ReservedIdentifier, spec.validateBundle(.{
+        .module = "kernel",
+        .kernels = &.{.{ .field_name = "run", .symbol = "hix2_run" }},
+    }));
+
+    // PascalCase normalization collisions for emitted `<Name>Bundle` constants.
+    try std.testing.expect(spec.pascalNamesEqual("foo", "Foo"));
+    try std.testing.expect(spec.pascalNamesEqual("foo_bar", "fooBar"));
+    try std.testing.expect(spec.pascalNamesEqual("foo__bar", "foo_bar"));
+    try std.testing.expect(!spec.pascalNamesEqual("foo_bar", "foobar"));
+
+    try std.testing.expectError(error.DuplicateBundleModule, spec.validatePackage(.{
+        .name = "collide_case",
+        .include_guard = "HIX2_COLLIDE_CASE_H",
+        .structs = &.{},
+        .bundles = &.{
+            .{ .module = "foo", .kernels = &.{.{ .field_name = "a", .symbol = "sym_a" }} },
+            .{ .module = "Foo", .kernels = &.{.{ .field_name = "b", .symbol = "sym_b" }} },
+        },
+    }));
+    try std.testing.expectError(error.DuplicateBundleModule, spec.validatePackage(.{
+        .name = "collide_snake",
+        .include_guard = "HIX2_COLLIDE_SNAKE_H",
+        .structs = &.{},
+        .bundles = &.{
+            .{ .module = "foo_bar", .kernels = &.{.{ .field_name = "a", .symbol = "sym_a" }} },
+            .{ .module = "fooBar", .kernels = &.{.{ .field_name = "b", .symbol = "sym_b" }} },
+        },
+    }));
+}
+
 test "emitMetalHeader rejects unsupported f64 fields" {
     const allocator = std.testing.allocator;
     const f64_pkg = spec.AbiPackageSpec{
