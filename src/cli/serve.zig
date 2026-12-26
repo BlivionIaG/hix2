@@ -10,6 +10,7 @@ const model_config = @import("../loader/model_config.zig");
 const moe_adaptive_skip = @import("../model/moe_adaptive_skip.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
+const kv_o1_mod = @import("../mem/kv_o1.zig");
 const expert_pager = @import("../mem/expert_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
@@ -2743,6 +2744,7 @@ pub const GlimmerServeOpts = struct {
     common: CommonServeOpts,
     sig: *hal.Signal,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
+    kv_o1_opts: ?kv_o1_mod.KvO1EngineOptions = null,
 };
 
 const GlimmerBudget = struct {
@@ -2759,8 +2761,8 @@ const GlimmerPlacement = struct {
 };
 
 fn glimmerMinNeed(br: glimmer_types.VramEstimate) u64 {
-    return br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
-        br.kv_global_per_block_bytes * 64;
+    return br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.kv_o1_bytes + br.dflash2_bytes + br.steer_bytes +
+        br.kv_global_per_block_bytes * @min(@as(u64, 64), br.kv_global_blocks);
 }
 
 fn resolveGlimmerBudget(
@@ -2778,7 +2780,7 @@ fn resolveGlimmerBudget(
     var br = glimmer_types.estimateVramBreakdown(mc, w_est_override, host_embed, df2_est_bytes, ecfg);
     var min_need = glimmerMinNeed(br);
 
-    if (!explicit_max_seq) {
+    if (!explicit_max_seq and !glimmer_types.isKvO1Tier0Active(ecfg.kv_o1)) {
         const min_contract_seq: u32 = @intCast(@min(@as(u32, 131_072), mc.max_position_embeddings));
         while (max_seq > min_contract_seq and br.total_bytes > avail_util) {
             max_seq = @max(min_contract_seq, max_seq / 2);
@@ -2798,7 +2800,10 @@ fn resolveGlimmerBudget(
         @intCast(@max(@as(u64, 64), headroom_budget / br.kv_global_per_block_bytes))
     else
         br.kv_global_blocks;
-    const kv_global_blocks: u32 = @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks + 2048));
+    const kv_global_blocks: u32 = if (glimmer_types.isKvO1Tier0Active(ecfg.kv_o1))
+        br.kv_global_blocks
+    else
+        @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks + 2048));
     return .{
         .max_seq = max_seq,
         .br = br,
@@ -2996,6 +3001,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .max_active_seqs = max_active,
         .served_model_name = c.served_model_name,
         .kv_mode = kv_mode,
+        .kv_o1 = opts.kv_o1_opts,
         .host_embed = eff_host_embed,
         .wmma_mode = c.wmma_mode,
         .dflash2_model_spec = df2_spec,
@@ -3054,8 +3060,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                     0;
                 const w_est_override = if (ctx.eff_host_embed) ctx.vinfo.weights_host_embed_bytes else ctx.vinfo.weights_dev_embed_bytes;
                 const budget_probe = glimmer_types.estimateVramBreakdown(&ctx.vinfo.mc, w_est_override, ctx.eff_host_embed, df2_est_bytes, cfg_try);
-                const probe_min_need_init = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
-                    budget_probe.dflash2_bytes + budget_probe.steer_bytes + budget_probe.kv_global_per_block_bytes * 64;
+                const probe_min_need_init = glimmerMinNeed(budget_probe);
                 const probe_min_need = if (ctx.c.host_embed_opt == null and !ctx.eff_host_embed) blk_pmn: {
                     var host_ecfg = cfg_try;
                     host_ecfg.host_embed = true;
@@ -3130,8 +3135,13 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *glimmer_engine.GlimmerEngine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else "off";
+                const ko_mode_s: []const u8 = if (eng_ptr.cfg.kv_o1) |ko| switch (ko.mode) {
+                    .off => "off",
+                    .shadow_observe => "shadow",
+                    .active_fuse => "on",
+                } else "off";
                 try w.print(
-                    "[hix2-serve] arch=muse_glimmer model={s} format={s} quant={s} wmma={} host_embed={} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} dflash2={} steer={s}",
+                    "[hix2-serve] arch=muse_glimmer model={s} format={s} quant={s} wmma={} host_embed={} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} kv_o1={s} dflash2={} steer={s}",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.rn.w.format),
@@ -3143,10 +3153,31 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                         eng_ptr.cfg.max_chunk,
                         eng_ptr.slots.len,
                         @tagName(eng_ptr.cfg.kv_mode),
+                        ko_mode_s,
                         eng_ptr.df2 != null,
                         steer_mode_s,
                     },
                 );
+                if (eng_ptr.cfg.kv_o1) |ko| {
+                    if (ko.mode != .off) {
+                        const full_kv = glimmer_types.estimateKvBytes(&eng_ptr.rn.w.mc, eng_ptr.cfg.kv_mode, eng_ptr.cfg.max_seq_len, eng_ptr.slots.len);
+                        const est_br = glimmer_types.estimateVramBreakdown(&eng_ptr.rn.w.mc, 0, true, 0, eng_ptr.cfg);
+                        const save_mib: i64 = if (ko.mode == .active_fuse)
+                            @divTrunc(@as(i64, @intCast(full_kv.global_bytes)) - @as(i64, @intCast(est_br.kv_global_bytes + est_br.kv_o1_bytes)), 1024 * 1024)
+                        else
+                            -@divTrunc(@as(i64, @intCast(est_br.kv_o1_bytes)), 1024 * 1024);
+                        try w.print(
+                            " kv_o1_budget={d} kv_o1_tier0_mib={d} kv_o1_state_mib={d} kv_o1_full_mib={d} kv_o1_save_mib={d}",
+                            .{
+                                ko.tier0_budget_tokens,
+                                est_br.kv_global_bytes / (1024 * 1024),
+                                est_br.kv_o1_bytes / (1024 * 1024),
+                                full_kv.global_bytes / (1024 * 1024),
+                                save_mib,
+                            },
+                        );
+                    }
+                }
                 try writeAutotuneBannerInfo(at, w);
                 try w.writeAll("\n");
             }
