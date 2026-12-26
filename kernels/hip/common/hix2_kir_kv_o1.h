@@ -800,8 +800,9 @@ __device__ __forceinline__ void kvo1_landmark_score_i8_body(const Hix2KvO1Landma
 
 __device__ __forceinline__ void kvo1_landmark_topk_select_body(const Hix2KvO1LandmarkTopkArgs& args) {
     if (blockIdx.x != 0u) return;
-    if (args.scores_va == 0ull || args.out_indices_va == 0ull ||
-        args.n_blocks == 0u || args.k_select == 0u || args.k_select > HIX2_KVO1_MAX_TOPK) {
+    if (args.out_indices_va == 0ull ||
+        (args.n_blocks > 0u && args.scores_va == 0ull) ||
+        args.k_select == 0u || args.k_select > HIX2_KVO1_MAX_TOPK) {
         return;
     }
     const uint32_t tid = threadIdx.x;
@@ -818,10 +819,11 @@ __device__ __forceinline__ void kvo1_landmark_topk_select_body(const Hix2KvO1Lan
     bool has_prev = false;
     float prev_val = INFINITY;
     uint32_t prev_idx = 0u;
+    uint32_t out_k = 0u;
 
     for (uint32_t r = 0u; r < k_lim; ++r) {
         float best_val = -INFINITY;
-        uint32_t best_idx = 0xFFFFFFFFu;
+        uint32_t best_idx = HIX2_KVO1_TOPK_INVALID;
         for (uint32_t i = tid; i < args.n_blocks; i += static_cast<uint32_t>(kKvO1LmTopkThreads)) {
             const float s = scores[i];
             if (isnan(s) || s < args.min_score) continue;
@@ -835,16 +837,25 @@ __device__ __forceinline__ void kvo1_landmark_topk_select_body(const Hix2KvO1Lan
             }
         }
         block_argmax<kKvO1LmTopkThreads>(best_val, best_idx, tid, s_val, s_idx);
-        if (best_idx == 0xFFFFFFFFu) {
+        if (best_idx == HIX2_KVO1_TOPK_INVALID) {
             break;
         }
         if (tid == 0u) {
             out_idx[r] = best_idx;
             if (out_sc != nullptr) out_sc[r] = best_val;
         }
+        out_k = r + 1u;
         has_prev = true;
         prev_val = best_val;
         prev_idx = best_idx;
+    }
+
+    // Explicitly sentinel-fill any unused trailing slots so callers never read stale data.
+    if (tid == 0u) {
+        for (uint32_t slot = out_k; slot < args.k_select; ++slot) {
+            out_idx[slot] = HIX2_KVO1_TOPK_INVALID;
+            if (out_sc != nullptr) out_sc[slot] = -INFINITY;
+        }
     }
 }
 

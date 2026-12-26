@@ -895,6 +895,35 @@ test "KirKvO1 Tier-1 262K synthetic random-nonce needle achieves 100% top-64 rec
     try runTier1Needle262kRecallCheck(std.testing.allocator);
 }
 
+test "KirKvO1 Tier-1 selectTopK sentinel-fills unused trailing slots" {
+    // Regression for PRRT_kwDOWFp85c7JL4AO: when fewer than k_select scores meet min_score
+    // (or scores.len < k_select), trailing output slots must receive explicit sentinels.
+    const scores = [_]f32{ 0.5, 3.0, std.math.nan(f32), 2.5, -1.0 };
+    var out_idx: [6]u32 = @splat(0x1234_5678);
+    var out_sc: [6]f32 = @splat(99.0);
+    const got = kv_o1.Tier1LandmarkTable.selectTopK(&scores, 6, 2.0, &out_idx, &out_sc);
+    try std.testing.expectEqual(@as(usize, 2), got);
+    try std.testing.expectEqualSlices(u32, &[_]u32{
+        1,
+        3,
+        kv_o1.TOPK_INVALID_IDX,
+        kv_o1.TOPK_INVALID_IDX,
+        kv_o1.TOPK_INVALID_IDX,
+        kv_o1.TOPK_INVALID_IDX,
+    }, &out_idx);
+    try std.testing.expectEqual(@as(f32, 3.0), out_sc[0]);
+    try std.testing.expectEqual(@as(f32, 2.5), out_sc[1]);
+    for (out_sc[2..]) |s| try std.testing.expectEqual(-std.math.inf(f32), s);
+
+    // Also verify empty scores fills all requested slots with sentinels.
+    @memset(&out_idx, 0xAAAA_BBBB);
+    @memset(&out_sc, 42.0);
+    const got_empty = kv_o1.Tier1LandmarkTable.selectTopK(&.{}, 4, -std.math.inf(f32), out_idx[0..4], out_sc[0..4]);
+    try std.testing.expectEqual(@as(usize, 0), got_empty);
+    for (out_idx[0..4]) |idx| try std.testing.expectEqual(kv_o1.TOPK_INVALID_IDX, idx);
+    for (out_sc[0..4]) |s| try std.testing.expectEqual(-std.math.inf(f32), s);
+}
+
 pub const CliOptions = struct {
     mod_path: ?[]const u8 = null,
     gpu_idx: ?u32 = null,

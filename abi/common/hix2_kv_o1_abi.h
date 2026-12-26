@@ -22,6 +22,7 @@ extern "C" {
 #define HIX2_KVO1_BLOOM_BYTES    128u
 #define HIX2_KVO1_MAX_HEAD_DIM   256u
 #define HIX2_KVO1_MAX_TOPK       64u
+#define HIX2_KVO1_TOPK_INVALID   0xFFFFFFFFu /* unused slot sentinel in out_indices_va */
 #define HIX2_KVO1_SNAPSHOT_MAGIC 0x314F564B58494831ULL /* "1HIXKVO1" LE */
 
 #define HIX2_KVO1_LM_MODE_FULL_INT8    0u
@@ -219,12 +220,15 @@ struct Hix2KvO1LandmarkScoreArgs {
 
 /*
  * Tier-1 Deterministic Top-K Selection arguments (score desc, index asc).
+ * Unused trailing slots (when fewer than k_select blocks pass min_score or
+ * n_blocks < k_select) are filled with HIX2_KVO1_TOPK_INVALID (0xFFFFFFFFu)
+ * and -INFINITY in out_scores_va (when non-null).
  * Layout size is fixed at 40 bytes.
  */
 struct Hix2KvO1LandmarkTopkArgs {
     uint64_t scores_va;         /* [n_blocks] f32 input scores */
-    uint64_t out_indices_va;    /* [k_select] u32 selected block indices */
-    uint64_t out_scores_va;     /* optional [k_select] f32 selected scores */
+    uint64_t out_indices_va;    /* [k_select] u32 selected block indices (0xFFFFFFFFu = unused) */
+    uint64_t out_scores_va;     /* optional [k_select] f32 selected scores (-INFINITY = unused) */
     uint32_t n_blocks;
     uint32_t k_select;          /* 1..HIX2_KVO1_MAX_TOPK */
     uint32_t flags;

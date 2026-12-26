@@ -21,6 +21,7 @@ pub const BLOOM_BYTES: usize = 128;
 pub const BLOOM_BITS: usize = BLOOM_BYTES * 8;
 pub const MAX_HEAD_DIM: usize = 256;
 pub const MAX_TOPK: usize = 64;
+pub const TOPK_INVALID_IDX: u32 = 0xFFFF_FFFF;
 pub const SNAPSHOT_MAGIC: u64 = 0x314F_564B_5849_4831; // "1HIXKVO1" LE
 pub const KV_BLOCK_SIZE: usize = kv_pager.BLOCK_SIZE;
 
@@ -6002,6 +6003,8 @@ pub const Tier1LandmarkTable = struct {
     }
 
     /// Deterministic top-K matching `hix2_kvo1_landmark_topk_select` (score desc, index asc).
+    /// Any unused trailing slots (up to `min(k_select, MAX_TOPK, out_indices.len)`) are
+    /// filled with `TOPK_INVALID_IDX` (`0xFFFFFFFF`) and `-inf` in `out_scores`.
     pub fn selectTopK(
         scores: []const f32,
         k_select: usize,
@@ -6009,8 +6012,9 @@ pub const Tier1LandmarkTable = struct {
         out_indices: []u32,
         out_scores: ?[]f32,
     ) usize {
-        if (scores.len == 0 or k_select == 0 or out_indices.len == 0) return 0;
-        const k_lim = @min(@min(k_select, MAX_TOPK), @min(scores.len, out_indices.len));
+        if (k_select == 0 or out_indices.len == 0) return 0;
+        const out_lim = @min(@min(k_select, MAX_TOPK), out_indices.len);
+        const k_lim = @min(out_lim, scores.len);
         var has_prev = false;
         var prev_val: f32 = std.math.inf(f32);
         var prev_idx: u32 = 0;
@@ -6018,7 +6022,7 @@ pub const Tier1LandmarkTable = struct {
 
         while (selected < k_lim) : (selected += 1) {
             var best_val: f32 = -std.math.inf(f32);
-            var best_idx: u32 = std.math.maxInt(u32);
+            var best_idx: u32 = TOPK_INVALID_IDX;
             for (scores, 0..) |s, i_usize| {
                 if (std.math.isNan(s) or s < min_score) continue;
                 const i: u32 = @intCast(i_usize);
@@ -6031,12 +6035,22 @@ pub const Tier1LandmarkTable = struct {
                     best_idx = i;
                 }
             }
-            if (best_idx == std.math.maxInt(u32)) break;
+            if (best_idx == TOPK_INVALID_IDX) break;
             out_indices[selected] = best_idx;
-            if (out_scores) |os| os[selected] = best_val;
+            if (out_scores) |os| {
+                if (selected < os.len) os[selected] = best_val;
+            }
             has_prev = true;
             prev_val = best_val;
             prev_idx = best_idx;
+        }
+
+        // Fill unused trailing slots with invalid-index and -inf sentinels.
+        for (selected..out_lim) |slot| {
+            out_indices[slot] = TOPK_INVALID_IDX;
+            if (out_scores) |os| {
+                if (slot < os.len) os[slot] = -std.math.inf(f32);
+            }
         }
         return selected;
     }
