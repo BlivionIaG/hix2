@@ -4538,10 +4538,7 @@ pub const Runner = struct {
                 for (self.ranks) |*rk| {
                     const ko = &rk.kv_o1.?;
                     if (ko.slots[sl.slot_idx].tier0) |*t0| {
-                        for (0..sm) |ti| {
-                            const sal_t: f32 = if (want_logits and ti + 1 == sm) sal_v else 0.0;
-                            t0.advanceToken(@as(u64, sl.pos) + ti, sal_t);
-                        }
+                        t0.advanceChunkWithPromptSalience(@as(u64, sl.pos), ts, if (want_logits) sal_v else 0.0);
                     }
                     ko.slots[sl.slot_idx].tokens_seen += sm;
                     ko.total_tokens_observed += sm;
@@ -5989,4 +5986,39 @@ test "mistral5 aggregateShardSalience matches full-vocab salience across TP=2 sh
     try std.testing.expectApproxEqAbs(ref.margin, agg.margin, 1e-5);
     try std.testing.expectApproxEqAbs(ref.salience, agg.salience, 1e-5);
     try std.testing.expectApproxEqAbs(h_ema_full, h_ema_tp, 1e-5);
+}
+
+test "mistral5 KirKvO1 multi-chunk prefill pins rare needle block over repeated filler" {
+    const alloc = std.testing.allocator;
+    const opts = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 256); // 16 blocks: sink=4, pinned=4, window=8
+    var t0 = try kv_o1_mod.KvO1Tier0Tracker.init(alloc, opts.tier0BlockSplit(), 4);
+    defer t0.deinit();
+
+    const filler_period: u32 = 32;
+    const total_chunks: usize = 12; // 768 tokens (48 blocks)
+    const chunk_len: usize = 64;
+    const needle_chunk: usize = 5;
+    const needle_pos: u64 = needle_chunk * chunk_len + 16;
+    var chunk_buf: [chunk_len]u32 = undefined;
+
+    for (0..total_chunks) |ci| {
+        for (0..chunk_len) |ti| {
+            const pos = ci * chunk_len + ti;
+            if (ci == needle_chunk and ti >= 16 and ti < 32) {
+                chunk_buf[ti] = @intCast(70_000 + ti);
+            } else {
+                chunk_buf[ti] = @intCast(200 + (pos % filler_period));
+            }
+        }
+        const last_sal: f32 = if (ci + 1 == total_chunks) 0.5 else 0.0;
+        t0.advanceChunkWithPromptSalience(@intCast(ci * chunk_len), &chunk_buf, last_sal);
+        while (t0.planEviction(1.5)) |plan| {
+            try std.testing.expect(!plan.salient_evicted);
+            t0.commitEviction(plan);
+        }
+    }
+    try std.testing.expect(t0.containsTokenPos(0));
+    try std.testing.expect(t0.containsTokenPos(needle_pos));
+    try std.testing.expect(t0.containsTokenPos(total_chunks * chunk_len - 1));
+    try std.testing.expect(t0.verifyHeapInvariant());
 }

@@ -2169,10 +2169,7 @@ pub const Runner = struct {
                         else
                             0.0;
                         if (ko.slots[seq_idx].tier0) |*t0| {
-                            for (0..m_tokens) |ti| {
-                                const sal_t: f32 = if (n_logit_rows > 0 and ti + 1 == m_tokens) sal_last else 0.0;
-                                t0.advanceToken(@as(u64, pos_start) + ti, sal_t);
-                            }
+                            t0.advanceChunkWithPromptSalience(@as(u64, pos_start), toks, if (n_logit_rows > 0) sal_last else 0.0);
                         }
                         ko.slots[seq_idx].tokens_seen += m_tokens;
                         ko.total_tokens_observed += m_tokens;
@@ -2220,10 +2217,7 @@ pub const Runner = struct {
                 else
                     0.0;
                 if (ko.slots[seq_idx].tier0) |*t0| {
-                    for (0..m_tokens) |ti| {
-                        const sal_t: f32 = if (n_logit_rows > 0 and ti + 1 == m_tokens) sal_last else 0.0;
-                        t0.advanceToken(@as(u64, pos_start) + ti, sal_t);
-                    }
+                    t0.advanceChunkWithPromptSalience(@as(u64, pos_start), toks, if (n_logit_rows > 0) sal_last else 0.0);
                 }
                 ko.slots[seq_idx].tokens_seen += m_tokens;
                 ko.total_tokens_observed += m_tokens;
@@ -2607,6 +2601,42 @@ test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors
     try std.testing.expectEqual(@as(u32, 320), floored_2);
     // Larger Tier-0 pools are not shrunk.
     try std.testing.expectEqual(@as(u32, 400), Runner.resolvePagerPoolBlocks(specs, 1, 400));
+}
+
+test "glimmer KirKvO1 multi-chunk prefill pins rare needle block over repeated filler" {
+    const alloc = std.testing.allocator;
+    const opts = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 256); // 16 blocks: sink=4, pinned=4, window=8
+    var t0 = try kv_o1_mod.KvO1Tier0Tracker.init(alloc, opts.tier0BlockSplit(), 4);
+    defer t0.deinit();
+
+    const filler_period: u32 = 32;
+    const total_chunks: usize = 12; // 12 * 64 = 768 tokens (48 blocks > 16 Tier-0 blocks)
+    const chunk_len: usize = 64;
+    const needle_chunk: usize = 5;
+    const needle_pos: u64 = needle_chunk * chunk_len + 16; // middle block of chunk 5 (no logits)
+    var chunk_buf: [chunk_len]u32 = undefined;
+
+    for (0..total_chunks) |ci| {
+        for (0..chunk_len) |ti| {
+            const pos = ci * chunk_len + ti;
+            if (ci == needle_chunk and ti >= 16 and ti < 32) {
+                chunk_buf[ti] = @intCast(50_000 + ti); // rare unique needle tokens
+            } else {
+                chunk_buf[ti] = @intCast(100 + (pos % filler_period));
+            }
+        }
+        // Only the final chunk receives logit salience (0.0 on all earlier chunks).
+        const last_sal: f32 = if (ci + 1 == total_chunks) 0.5 else 0.0;
+        t0.advanceChunkWithPromptSalience(@intCast(ci * chunk_len), &chunk_buf, last_sal);
+        while (t0.planEviction(1.5)) |plan| {
+            try std.testing.expect(!plan.salient_evicted);
+            t0.commitEviction(plan);
+        }
+    }
+    try std.testing.expect(t0.containsTokenPos(0));
+    try std.testing.expect(t0.containsTokenPos(needle_pos));
+    try std.testing.expect(t0.containsTokenPos(total_chunks * chunk_len - 1));
+    try std.testing.expect(t0.verifyHeapInvariant());
 }
 
 fn metalTestDetF32(seed: u64, idx: usize, amp: f32) f32 {

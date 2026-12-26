@@ -1895,6 +1895,9 @@ pub const KvO1Tier0Tracker = struct {
         pinned_victim_idx: u32,
     };
 
+    pub const PROMPT_SKETCH_LEN: usize = 1024;
+    pub const MAX_PROMPT_NOVELTY_SALIENCE: f32 = 0.95;
+
     allocator: std.mem.Allocator,
     split: Tier0BlockSplit,
     sink_blocks: []BlockEntry,
@@ -1908,6 +1911,11 @@ pub const KvO1Tier0Tracker = struct {
     tail_first_token_pos: u64 = 0,
     tail_max_salience: f32 = 0.0,
     tail_tokens: u32 = 0,
+    tail_prompt_novelty_sum: f32 = 0.0,
+    tail_prompt_novelty_count: u32 = 0,
+    prompt_prev_tok: u32 = 0,
+    prompt_has_prev_tok: bool = false,
+    prompt_sketch: [PROMPT_SKETCH_LEN]u16 = @splat(0),
     evicted_blocks: u64 = 0,
     evicted_salient_blocks: u64 = 0,
     dropped_blocks: u64 = 0,
@@ -1955,6 +1963,11 @@ pub const KvO1Tier0Tracker = struct {
         self.tail_first_token_pos = 0;
         self.tail_max_salience = 0.0;
         self.tail_tokens = 0;
+        self.tail_prompt_novelty_sum = 0.0;
+        self.tail_prompt_novelty_count = 0;
+        self.prompt_prev_tok = 0;
+        self.prompt_has_prev_tok = false;
+        @memset(&self.prompt_sketch, 0);
         self.evicted_blocks = 0;
         self.evicted_salient_blocks = 0;
         self.dropped_blocks = 0;
@@ -2061,6 +2074,60 @@ pub const KvO1Tier0Tracker = struct {
         self.pinned_heap[idx] = idx;
         self.pinned_len += 1;
         self.heapSiftUp(idx);
+    }
+
+    fn observeSketchKey(self: *KvO1Tier0Tracker, key: u64) f32 {
+        const h1: usize = @intCast(BloomSummary128.splitmix64(key ^ 0x9E37_79B9_7F4A_7C15) & (PROMPT_SKETCH_LEN - 1));
+        const h2: usize = @intCast(BloomSummary128.splitmix64(key ^ 0xBF58_476D_1CE4_E5B9) & (PROMPT_SKETCH_LEN - 1));
+        const c1 = self.prompt_sketch[h1];
+        const c2 = self.prompt_sketch[h2];
+        const count = @min(c1, c2);
+        if (c1 < std.math.maxInt(u16)) self.prompt_sketch[h1] = c1 + 1;
+        if (c2 < std.math.maxInt(u16)) self.prompt_sketch[h2] = c2 + 1;
+        return 1.0 / @as(f32, @floatFromInt(1 + @as(u32, count)));
+    }
+
+    /// O(1)-memory unigram+bigram Count-Min Sketch novelty score in `[0.0, 1.0]`
+    /// so multi-chunk prefill blocks are ranked before Tier-0 eviction without extra
+    /// full-vocab `lm_head` matmuls.
+    pub fn observePromptNovelty(self: *KvO1Tier0Tracker, tok: u32) f32 {
+        const uni_key: u64 = 0x517C_C1B7_2722_0A95 ^ @as(u64, tok);
+        const uni_nov = self.observeSketchKey(uni_key);
+        const bi_nov: f32 = if (self.prompt_has_prev_tok) blk_bi: {
+            const bi_key: u64 = (@as(u64, self.prompt_prev_tok) << 32) | @as(u64, tok);
+            break :blk_bi self.observeSketchKey(bi_key);
+        } else uni_nov;
+        self.prompt_prev_tok = tok;
+        self.prompt_has_prev_tok = true;
+        return 0.5 * (uni_nov + bi_nov);
+    }
+
+    /// Advances a token chunk while scoring prompt blocks via `observePromptNovelty`
+    /// (capped at `MAX_PROMPT_NOVELTY_SALIENCE < default salience_pin_threshold = 1.5`
+    /// so ordinary prose novelty never triggers false-positive escalation, while rare
+    /// needle blocks stay pinned over repeated filler). Optional `last_logit_sal` applies
+    /// to the final token of the chunk when logits were computed.
+    pub fn advanceChunkWithPromptSalience(
+        self: *KvO1Tier0Tracker,
+        pos_start: u64,
+        toks: []const u32,
+        last_logit_sal: f32,
+    ) void {
+        for (toks, 0..) |tok, ti| {
+            const nov = self.observePromptNovelty(tok);
+            self.tail_prompt_novelty_sum += nov;
+            self.tail_prompt_novelty_count += 1;
+            const logit_sal: f32 = if (ti + 1 == toks.len) last_logit_sal else 0.0;
+            var eff_sal: f32 = logit_sal;
+            if (self.tail_tokens + 1 == KV_BLOCK_SIZE and self.tail_prompt_novelty_count > 0) {
+                const mean_nov = self.tail_prompt_novelty_sum / @as(f32, @floatFromInt(self.tail_prompt_novelty_count));
+                const prompt_sal = @min(MAX_PROMPT_NOVELTY_SALIENCE, mean_nov);
+                eff_sal = @max(eff_sal, prompt_sal);
+                self.tail_prompt_novelty_sum = 0.0;
+                self.tail_prompt_novelty_count = 0;
+            }
+            self.advanceToken(pos_start + ti, eff_sal);
+        }
     }
 
     pub fn advanceToken(self: *KvO1Tier0Tracker, actual_pos: u64, salience: f32) void {
