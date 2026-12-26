@@ -219,16 +219,18 @@ Full normative contract: **[docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md
 ## 8. Quick Verification Commands
 
 ```bash
-# 1. Check generated KIR artifacts for drift, structural zero-eager graph contract, and host KIR tests
-zig build && ./zig-out/bin/kir emit --check
+# 1. Check generated KIR artifacts for drift, structural zero-eager graph contract, and host tests
+zig run tools/kir/main.zig -- emit --check
 zig build verify-graph
 zig build test
 
-# 2. Build all Wave32 .hsaco kernels & run ISA audit (0v/0s spills, scratch=0B, HB checks)
+# 2. Build all Wave32 .hsaco kernels & run ISA audit (also runs emit --check and verify-graph)
 zig build -Doptimize=ReleaseFast isa-audit
 
 # 3. Run Tier-1 happens-before verifier or Pareto solver directly via pure-Zig KIR CLI
-./zig-out/bin/kir pareto --arch gfx1030 --m 2048 --n 2560 --k 2560 --top-k 5
+#    (build.zig runs kir internally and does not install a standalone kir binary)
+zig run tools/kir/main.zig -- verify-isa --hsaco <path.hsaco> [--kernel <name>] [--mcpu <arch>] [--llvm-bin <dir>] [--check-p2p]
+zig run tools/kir/main.zig -- pareto --arch gfx1030 --m 2048 --n 2560 --k 2560 --top-k 5
 
 # 4. Verify all Lean 4 proofs offline (zero sorry/admit/custom axioms)
 (cd formal/lean && lake build)
