@@ -65,6 +65,14 @@ fn computeCppType(dtype: ast.DType) []const u8 {
     };
 }
 
+fn isConstInBounds(k: *const ast.Kernel, idx: ast.ExprId, count: u32) bool {
+    return switch (k.exprs[idx]) {
+        .const_u32 => |v| v < count,
+        .const_i32 => |v| v >= 0 and @as(u32, @intCast(v)) < count,
+        else => false,
+    };
+}
+
 pub fn emitPreamble(buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
     try buf.appendSlice(allocator,
         \\#pragma once
@@ -84,6 +92,11 @@ pub fn emitPreamble(buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
         \\           static_cast<uint32_t>(blockDim.x) *
         \\               (static_cast<uint32_t>(threadIdx.y) +
         \\                static_cast<uint32_t>(blockDim.y) * static_cast<uint32_t>(threadIdx.z));
+        \\}
+        \\
+        \\template <typename T, uint32_t N>
+        \\__device__ __forceinline__ T kir_ir_load_lds(const T (&arr)[N], uint32_t idx, T zero_val) {
+        \\    return (idx < N) ? arr[idx] : zero_val;
         \\}
         \\
         \\template <typename T>
@@ -202,10 +215,30 @@ fn emitExpr(k: *const ast.Kernel, id: ast.ExprId, buf: *std.ArrayList(u8), alloc
         .load_global => |lg| try emitLoadGlobal(k, lg.param, lg.index, lg.cache_policy, buf, allocator),
         .load_lds => |ll| {
             const d = k.lds[ll.lds];
+            const safe = !isConstInBounds(k, ll.index, d.count);
             if (d.dtype == .f16) {
-                try appendFmt(buf, allocator, "hix2_kir::f16_bits_to_f32({s}[static_cast<uint32_t>(", .{d.name});
+                try buf.appendSlice(allocator, "hix2_kir::f16_bits_to_f32(");
+                if (safe) {
+                    try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_load_lds({s}, static_cast<uint32_t>(", .{d.name});
+                    try emitExpr(k, ll.index, buf, allocator);
+                    try buf.appendSlice(allocator, "), static_cast<uint16_t>(0u))");
+                } else {
+                    try appendFmt(buf, allocator, "{s}[static_cast<uint32_t>(", .{d.name});
+                    try emitExpr(k, ll.index, buf, allocator);
+                    try buf.appendSlice(allocator, ")]");
+                }
+                try buf.append(allocator, ')');
+            } else if (safe) {
+                const zero = switch (d.dtype.computeType()) {
+                    .f32 => "0.0f",
+                    .u32 => "0u",
+                    .i32 => "0",
+                    .bool => "false",
+                    .f16 => unreachable,
+                };
+                try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_load_lds({s}, static_cast<uint32_t>(", .{d.name});
                 try emitExpr(k, ll.index, buf, allocator);
-                try buf.appendSlice(allocator, ")])");
+                try appendFmt(buf, allocator, "), {s})", .{zero});
             } else {
                 try appendFmt(buf, allocator, "{s}[static_cast<uint32_t>(", .{d.name});
                 try emitExpr(k, ll.index, buf, allocator);
@@ -319,18 +352,31 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
             },
             .store_lds => |sl| {
                 const d = k.lds[sl.lds];
+                const safe = !isConstInBounds(k, sl.index, d.count);
                 try appendIndent(buf, allocator, depth);
-                try appendFmt(buf, allocator, "{s}[static_cast<uint32_t>(", .{d.name});
-                try emitExpr(k, sl.index, buf, allocator);
-                try buf.appendSlice(allocator, ")] = ");
+                if (safe) {
+                    try appendFmt(buf, allocator, "const uint32_t kir_lds_idx_{d} = static_cast<uint32_t>(", .{sid});
+                    try emitExpr(k, sl.index, buf, allocator);
+                    try buf.appendSlice(allocator, ");\n");
+                    try appendIndent(buf, allocator, depth);
+                    try appendFmt(buf, allocator, "if (kir_lds_idx_{d} < {d}u) {{ {s}[kir_lds_idx_{d}] = ", .{ sid, d.count, d.name, sid });
+                } else {
+                    try appendFmt(buf, allocator, "{s}[static_cast<uint32_t>(", .{d.name});
+                    try emitExpr(k, sl.index, buf, allocator);
+                    try buf.appendSlice(allocator, ")] = ");
+                }
                 if (d.dtype == .f16) {
                     try buf.appendSlice(allocator, "hix2_kir::f32_to_f16_bits_rn(");
                     try emitExpr(k, sl.value, buf, allocator);
-                    try buf.appendSlice(allocator, ");\n");
+                    try buf.appendSlice(allocator, ");");
                 } else {
                     try emitExpr(k, sl.value, buf, allocator);
-                    try buf.appendSlice(allocator, ";\n");
+                    try buf.appendSlice(allocator, ";");
                 }
+                if (safe) {
+                    try buf.appendSlice(allocator, " }");
+                }
+                try buf.append(allocator, '\n');
             },
             .barrier => {
                 try appendIndent(buf, allocator, depth);

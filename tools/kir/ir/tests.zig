@@ -347,6 +347,38 @@ test "HIP and Metal emitters guard loop increments against overflow and UB" {
     }
 }
 
+test "HIP and Metal emitters bounds-guard dynamic and signed LDS accesses" {
+    const allocator = std.testing.allocator;
+    var b = ast.Builder.init(allocator, "lds_bounds_probe", 32);
+    defer b.deinit();
+
+    const p_idx = try b.addParam("idx", .scalar, .i32);
+    const p_out = try b.addParam("out", .ptr_mut, .f32);
+    const s_buf = try b.addLds("s_buf", .f32, 8);
+    const st_dyn = try b.storeLds(s_buf, try b.param(p_idx), try b.constF32(1.0));
+    const bar = try b.barrier();
+    const ld_dyn = try b.declVar("v", .f32, false, try b.loadLds(s_buf, try b.param(p_idx)));
+    const st_out = try b.storeGlobal(p_out, try b.laneId(), try b.varRef(ld_dyn.var_id), .cached);
+    var k = try b.finish(&.{ st_dyn, bar, ld_dyn.stmt_id, st_out });
+    defer k.deinit(allocator);
+
+    try k.validate();
+    const hip = try emit_hip.emitModule(&.{k}, allocator);
+    defer allocator.free(hip);
+    const msl = try emit_metal.emitModule(&.{k}, allocator);
+    defer allocator.free(msl);
+
+    // HIP: unsigned-cast < count bounds guard on both store and load (catches negative i32 too).
+    try std.testing.expect(std.mem.indexOf(u8, hip, "const uint32_t kir_lds_idx_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "static_cast<uint32_t>(idx)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "< 8u) { s_buf[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "hix2_kir_ir::kir_ir_load_lds(s_buf, static_cast<uint32_t>(idx), 0.0f)") != null);
+
+    // Metal: unsigned uint(idx) < count bounds guard catches negative i32 too.
+    try std.testing.expect(std.mem.indexOf(u8, msl, "if (uint(idx) < 8u) { s_buf[uint(idx)] = 1.0f; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "((uint(idx) < 8u) ? s_buf[uint(idx)] : 0.0f)") != null);
+}
+
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
     const allocator = std.testing.allocator;
     const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;
