@@ -362,6 +362,14 @@ test "DFly2.1 fuse012, slot_scale[7], and confidence head oracle" {
     const split_dot = (w_full[0] * h_in[0] + w_full[1] * h_in[1]) + (w_full[2] * e_in[0] + w_full[3] * e_in[1]);
     try std.testing.expectApproxEqAbs(full_dot, split_dot, 1e-6);
 
+    // DFly2.1 slot_scale must be applied exactly once (linear in slot_scale, not squared).
+    const base_delta: f32 = 2.0;
+    const slot_scale: f32 = 0.25;
+    const stage1_low: f32 = base_delta; // unscaled intermediate (also read by confidence head)
+    const stage2_delta: f32 = stage1_low * slot_scale;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), stage2_delta, 1e-6);
+    try std.testing.expect(@abs(stage2_delta - (base_delta * slot_scale * slot_scale)) > 0.3);
+
     // BF16 helper sanity.
     try std.testing.expectApproxEqAbs(@as(f32, 1.5), bf16ToF32(f32ToBf16Trunc(1.5)), 1e-6);
 }

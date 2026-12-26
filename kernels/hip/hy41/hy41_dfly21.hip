@@ -95,7 +95,8 @@ void hix2_hy41_dfly_fuse012(Hix2Hy41DflyFuseArgs a) {
     }
 }
 
-// DFly2.1 logit_correction stage 1: computes silu(gate_proj(h::e)) * up_proj(h::e) (or down_proj * slot_scale).
+// DFly2.1 logit_correction stage 1: computes unscaled silu(gate_proj(h::e)) * up_proj(h::e)
+// into `low_va` (slot_scale[slot_id] is applied exactly once in stage 2 so `confidence` reads unscaled `low`).
 // Caller invokes for gate/up packed INT4 [in_dim = 2*half_dim -> out_dim = 3072], splitting h_va / e_va cleanly.
 // Grid: ((out_dim + 3) / 4, batch_size, 1), Block: (128, 1, 1)
 extern "C" __global__ __launch_bounds__(128)
@@ -126,10 +127,7 @@ void hix2_hy41_dfly_lc_swiglu_i4(Hix2Hy41DflyLcArgs a) {
         sg + up_off_s + static_cast<uint64_t>(n) * n_groups,
         h_row, e_row, half_dim, lane);
     if (lane == 0u) {
-        float y = hix2_kir::silu_f32(g) * u;
-        if (a.slot_scale_va != 0ull) {
-            y *= hix2_bf16_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.slot_scale_va)[a.slot_id]);
-        }
+        const float y = hix2_kir::silu_f32(g) * u;
         reinterpret_cast<G_PTR(uint16_t)>(a.low_va)[static_cast<uint64_t>(b) * a.out_dim + n] =
             hix2_kir::f32_to_f16_bits_rn(y);
     }
