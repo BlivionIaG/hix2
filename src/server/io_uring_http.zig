@@ -1517,6 +1517,7 @@ pub const IoUringHttpServer = struct {
                         return err;
                     };
                     self.io_mu.unlock();
+                    self.armDisconnectPoll(idx) catch {};
                     free_sp_req = false;
                     free_built = false;
                     self.worker_event.notify();
@@ -2162,6 +2163,7 @@ pub const IoUringHttpServer = struct {
                         var c = &self.conns[sd.conn_idx];
                         if (c.in_use and !c.closing and c.gen == sd.conn_gen) {
                             c.enqueue_pending = false;
+                            self.cancelDisconnectPoll(sd.conn_idx);
                             const req_id = sd.req_id_str[0..sd.req_id_len];
                             const resp = try formatStencilHttpResponse(self.allocator, "200 OK", sd.json_body, sd.keep_alive, req_id, true);
                             defer self.allocator.free(resp);
@@ -2176,6 +2178,7 @@ pub const IoUringHttpServer = struct {
                         var c = &self.conns[se.conn_idx];
                         if (c.in_use and !c.closing and c.gen == se.conn_gen) {
                             c.enqueue_pending = false;
+                            self.cancelDisconnectPoll(se.conn_idx);
                             self.handleSpotlightError(se.conn_idx, se.err, se.req_id_str[0..se.req_id_len]);
                         }
                     }
@@ -4289,6 +4292,127 @@ test "io_uring http server skips deferred enqueue for disconnected client withou
     try std.testing.expect(coord.ok.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), eng.spotlight_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), eng.enqueued_count.load(.acquire));
+}
+
+test "io_uring http server cancels async spotlight when client disconnects" {
+    const allocator = std.testing.allocator;
+    const CancelMockEngine = struct {
+        sp_active: std.atomic.Value(bool) = .init(false),
+        enqueued: std.atomic.Value(u32) = .init(0),
+        canceled: std.atomic.Value(u32) = .init(0),
+        steps_left: u32 = 0,
+
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return error.UnsupportedOperation;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn supportsSpotlight(_: *const @This()) bool {
+            return true;
+        }
+        pub fn spotlightScore(_: *@This(), _: std.mem.Allocator, _: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            return error.EngineBusy;
+        }
+        pub fn enqueueSpotlight(self: *@This(), _: backend_mod.SpotlightRequest) !u64 {
+            self.sp_active.store(true, .release);
+            self.steps_left = 200;
+            _ = self.enqueued.fetchAdd(1, .release);
+            return 99;
+        }
+        pub fn cancelSpotlight(self: *@This(), jid: u64) bool {
+            if (jid == 99 and self.sp_active.swap(false, .acq_rel)) {
+                self.steps_left = 0;
+                _ = self.canceled.fetchAdd(1, .release);
+                return true;
+            }
+            return false;
+        }
+        pub fn takeSpotlightResults(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.SpotlightCompletion {
+            return alloc.alloc(backend_mod.SpotlightCompletion, 0);
+        }
+        pub fn step(self: *@This()) !bool {
+            if (!self.sp_active.load(.acquire) or self.steps_left == 0) return false;
+            util.common.nanosleepNs(5_000_000);
+            self.steps_left -= 1;
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.sp_active.load(.acquire) and self.steps_left > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml, .max_seq_len = 524_288 };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    var eng = CancelMockEngine{};
+    const backend = backend_mod.EngineBackend.from(CancelMockEngine, &eng);
+    var srv = (try initTestServerOrSkip(allocator, backend, .{
+        .served_model_name = "mock-sp-cancel",
+        .chat_template = .chatml,
+    })) orelse return;
+    defer srv.deinit();
+
+    const sp_body =
+        \\{"model":"mock-sp-cancel","items":["alpha","beta needle"],"questions":{"q1":{"probe":"needle"}}}
+    ;
+    const sp_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ sp_body.len, sp_body },
+    );
+    defer allocator.free(sp_req);
+
+    const Coord = struct {
+        port: u16,
+        req_bytes: []const u8,
+        eng: *CancelMockEngine,
+        stop_flag: *std.atomic.Value(bool),
+        canceled_before_stop: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const fd = connectLoopback(c.port) catch return;
+            writeAllFd(fd, c.req_bytes) catch {
+                util.common.closeFd(fd);
+                return;
+            };
+            // Wait until the worker has queued the async Spotlight job.
+            var waited: usize = 0;
+            while (c.eng.enqueued.load(.acquire) == 0 and waited < 100) : (waited += 1) {
+                util.common.nanosleepNs(5_000_000);
+            }
+            util.common.closeFd(fd);
+
+            // Assert disconnect polling triggers cancelSpotlight before server shutdown.
+            waited = 0;
+            while (c.eng.canceled.load(.acquire) == 0 and waited < 200) : (waited += 1) {
+                util.common.nanosleepNs(5_000_000);
+            }
+            c.canceled_before_stop.store(c.eng.canceled.load(.acquire) == 1, .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var coord = Coord{
+        .port = srv.bound_port,
+        .req_bytes = sp_req,
+        .eng = &eng,
+        .stop_flag = &stop_flag,
+    };
+    const thr = try std.Thread.spawn(.{}, Coord.run, .{&coord});
+    try srv.run(&stop_flag);
+    thr.join();
+
+    try std.testing.expectEqual(@as(u32, 1), eng.enqueued.load(.acquire));
+    try std.testing.expect(coord.canceled_before_stop.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), eng.canceled.load(.acquire));
 }
 
 test "io_uring http server interleaves async continuous-batching Spotlight + Chat without 503" {
