@@ -228,10 +228,11 @@ pub fn emitMetalHeader(allocator: std.mem.Allocator, pkg: spec.AbiPackageSpec) !
             try w.print("struct {s} {{\n", .{s.name});
         }
         for (s.fields) |f| {
+            const msl_ty = try f.ty.mslType();
             if (f.array_len > 1) {
-                try w.print("    {s} {s}[{d}];", .{ f.ty.mslType(), f.name, f.array_len });
+                try w.print("    {s} {s}[{d}];", .{ msl_ty, f.name, f.array_len });
             } else {
-                try w.print("    {s} {s};", .{ f.ty.mslType(), f.name });
+                try w.print("    {s} {s};", .{ msl_ty, f.name });
             }
             if (f.doc.len > 0) {
                 try w.print(" // {s}", .{f.doc});
@@ -814,6 +815,35 @@ test "spec validation rejects invalid layouts and malformed bundles" {
             .{ .field_name = "k2", .symbol = "same_sym", .required = false },
         },
     }));
+}
+
+test "emitMetalHeader rejects unsupported f64 fields" {
+    const allocator = std.testing.allocator;
+    const f64_pkg = spec.AbiPackageSpec{
+        .name = "f64_abi",
+        .include_guard = "HIX2_F64_ABI_H",
+        .structs = &.{.{
+            .name = "HasF64",
+            .expected_size = 16,
+            .fields = &.{
+                .{ .name = "value", .ty = .f64 },
+                .{ .name = "tag", .ty = .u32 },
+                .{ .name = "pad", .ty = .u32 },
+            },
+        }},
+        .bundles = &.{},
+    };
+    try std.testing.expectError(error.UnsupportedMetalFieldType, spec.FieldType.f64.mslType());
+    try std.testing.expectError(error.UnsupportedMetalFieldType, emitMetalHeader(allocator, f64_pkg));
+
+    // C and Zig targets continue to support f64.
+    const c_src = try emitCHeader(allocator, f64_pkg);
+    defer allocator.free(c_src);
+    try std.testing.expect(std.mem.indexOf(u8, c_src, "double value;") != null);
+
+    const z_src = try emitZigSource(allocator, f64_pkg);
+    defer allocator.free(z_src);
+    try std.testing.expect(std.mem.indexOf(u8, z_src, "value: f64 = 0.0,") != null);
 }
 
 test "emitters are deterministic and handle explicit over-alignment with mixed padding" {

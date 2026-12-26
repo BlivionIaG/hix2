@@ -52,8 +52,11 @@ pub const FieldType = enum {
         };
     }
 
-    pub fn mslType(self: FieldType) []const u8 {
-        return self.cType();
+    pub fn mslType(self: FieldType) error{UnsupportedMetalFieldType}![]const u8 {
+        return switch (self) {
+            .f64 => error.UnsupportedMetalFieldType,
+            else => self.cType(),
+        };
     }
 
     pub fn zigType(self: FieldType) []const u8 {
