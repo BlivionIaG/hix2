@@ -470,7 +470,7 @@ pub fn main(init: std.process.Init) !void {
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
         if (!isFitq2ServeSupported(active_model_cfg.arch, cli.backend_kind)) {
-            try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving is only wired for qwen4_moe and muse_glimmer on GPU/Metal backends\n", .{});
+            try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving is only wired for qwen4_moe, muse_glimmer, and lfm3/lfm3_omni/lfm3_vl on GPU/Metal backends\n", .{});
             return error.UnsupportedPackFormat;
         }
     }
@@ -1410,7 +1410,7 @@ test {
 }
 
 fn isFitq2ServeSupported(arch: model_config.ModelArch, backend_kind: hal.BackendKind) bool {
-    const supported_arch = (arch == .qwen4_moe or arch == .muse_glimmer);
+    const supported_arch = (arch == .qwen4_moe or arch == .muse_glimmer or arch == .lfm3 or arch == .lfm3_omni or arch == .lfm3_vl);
     const supported_backend = switch (backend_kind) {
         .kfd_aql, .metal => true,
         else => false,
@@ -1418,15 +1418,22 @@ fn isFitq2ServeSupported(arch: model_config.ModelArch, backend_kind: hal.Backend
     return supported_arch and supported_backend;
 }
 
-test "isFitq2ServeSupported permits qwen4_moe and muse_glimmer on GPU/Metal only" {
+test "isFitq2ServeSupported permits qwen4_moe, muse_glimmer, and lfm3 family on GPU/Metal only" {
     try std.testing.expect(isFitq2ServeSupported(.qwen4_moe, .kfd_aql));
     try std.testing.expect(isFitq2ServeSupported(.qwen4_moe, .metal));
     try std.testing.expect(isFitq2ServeSupported(.muse_glimmer, .kfd_aql));
     try std.testing.expect(isFitq2ServeSupported(.muse_glimmer, .metal));
+    try std.testing.expect(isFitq2ServeSupported(.lfm3, .kfd_aql));
+    try std.testing.expect(isFitq2ServeSupported(.lfm3, .metal));
+    try std.testing.expect(isFitq2ServeSupported(.lfm3_omni, .kfd_aql));
+    try std.testing.expect(isFitq2ServeSupported(.lfm3_omni, .metal));
+    try std.testing.expect(isFitq2ServeSupported(.lfm3_vl, .kfd_aql));
+    try std.testing.expect(isFitq2ServeSupported(.lfm3_vl, .metal));
     try std.testing.expect(!isFitq2ServeSupported(.muse_glimmer, .cpu));
     try std.testing.expect(!isFitq2ServeSupported(.muse_glimmer, .hip_thin));
+    try std.testing.expect(!isFitq2ServeSupported(.lfm3, .cpu));
+    try std.testing.expect(!isFitq2ServeSupported(.lfm3, .hip_thin));
     try std.testing.expect(!isFitq2ServeSupported(.deepseek41, .kfd_aql));
-    try std.testing.expect(!isFitq2ServeSupported(.lfm3, .metal));
 }
 
 test "allowDeepSeek41OnBackend permits Metal and RDNA serve/bench while rejecting CPU" {
