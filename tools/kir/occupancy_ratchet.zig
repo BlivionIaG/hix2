@@ -73,18 +73,18 @@ pub const SourceCeiling = struct {
 /// Category D ("Keep Bespoke") HIP files from `docs/architecture/kir-migration-audit.md`.
 /// Persistent megakernels, Lean-verified sync/P2P headers, hardware probes, and tiny DMA/doorbell ops.
 pub const CATEGORY_D_BESPOKE_HIP = [_][]const u8{
-    "qwen4_megakernel.hip",
-    "hix2_dsv41_mega_phases.h",
-    "inkling2_megakernel.hip",
-    "qwen4_mtp_megakernel.hip",
-    "qwen4_verify_moe.hip",
-    "dsv41_megakernel.hip",
-    "hix2_p2p_common.h",
-    "hix2_mega_sync.h",
-    "kir_hw_probes.hip",
-    "qwen4_verify_megakernel.hip",
-    "blit_copy.hip",
-    "doorbell_ping.hip",
+    "kernels/hip/common/blit_copy.hip",
+    "kernels/hip/common/doorbell_ping.hip",
+    "kernels/hip/common/hix2_mega_sync.h",
+    "kernels/hip/common/hix2_p2p_common.h",
+    "kernels/hip/common/kir_hw_probes.hip",
+    "kernels/hip/deepseek41/dsv41_megakernel.hip",
+    "kernels/hip/deepseek41/hix2_dsv41_mega_phases.h",
+    "kernels/hip/inkling2/inkling2_megakernel.hip",
+    "kernels/hip/qwen4/qwen4_megakernel.hip",
+    "kernels/hip/qwen4/qwen4_mtp_megakernel.hip",
+    "kernels/hip/qwen4/qwen4_verify_megakernel.hip",
+    "kernels/hip/qwen4/qwen4_verify_moe.hip",
 };
 
 /// Exact baseline ceilings for `kernels/hip/**` as of `origin/main` (`056dde87`, incl. `#357` and `#359`).
@@ -181,10 +181,27 @@ pub fn isKirCoreHeader(path: []const u8) bool {
     return std.mem.startsWith(u8, base, "hix2_kir_") and std.mem.endsWith(u8, base, ".h");
 }
 
+fn normalizeRepoRelPath(raw: []const u8, buf: []u8) []const u8 {
+    var s = raw;
+    while (std.mem.startsWith(u8, s, "./") or std.mem.startsWith(u8, s, ".\\")) {
+        s = s[2..];
+    }
+    var n: usize = 0;
+    for (s) |ch| {
+        if (n >= buf.len) break;
+        const c: u8 = if (ch == '\\') '/' else ch;
+        if (c == '/' and n > 0 and buf[n - 1] == '/') continue;
+        buf[n] = c;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
 pub fn isCategoryDBespoke(path: []const u8) bool {
-    const base = basename(path);
+    var buf: [512]u8 = undefined;
+    const norm = if (path.len <= buf.len) normalizeRepoRelPath(path, &buf) else path;
     for (CATEGORY_D_BESPOKE_HIP) |entry| {
-        if (std.mem.eql(u8, base, entry)) return true;
+        if (std.mem.eql(u8, norm, entry)) return true;
     }
     return false;
 }
@@ -942,6 +959,34 @@ test "source ratchet: excludes Category D bespoke files and hix2_kir_* headers" 
     try std.testing.expect(rep.passed());
     try std.testing.expectEqual(@as(usize, 0), rep.files_scanned);
     try std.testing.expectEqual(@as(usize, 6), rep.files_excluded);
+}
+
+test "source ratchet: bespoke exclusion matches exact normalized repo-relative paths only" {
+    const allocator = std.testing.allocator;
+    const dirty =
+        \\#ifdef HIX2_RDNA2
+        \\int x = sdot4_i8(a, b, 0);
+        \\#endif
+    ;
+    // Exact audited path (with optional leading ./) is excluded.
+    var excl_rep = SourceRatchetReport{};
+    defer excl_rep.deinit(allocator);
+    try checkSourceTextAgainstCeilings(allocator, &excl_rep, "./kernels/hip/common/doorbell_ping.hip", dirty, &.{});
+    try checkSourceTextAgainstCeilings(allocator, &excl_rep, "kernels/hip/common/blit_copy.hip", dirty, &.{});
+    try std.testing.expect(excl_rep.passed());
+    try std.testing.expectEqual(@as(usize, 2), excl_rep.files_excluded);
+
+    // Same basename placed in another subdir MUST NOT be excluded.
+    var bad_rep = SourceRatchetReport{};
+    defer bad_rep.deinit(allocator);
+    try checkSourceTextAgainstCeilings(allocator, &bad_rep, "kernels/hip/experimental/doorbell_ping.hip", dirty, &.{});
+    try checkSourceTextAgainstCeilings(allocator, &bad_rep, "kernels/hip/experimental/blit_copy.hip", dirty, &.{});
+    try std.testing.expect(!bad_rep.passed());
+    try std.testing.expectEqual(@as(usize, 2), bad_rep.files_scanned);
+    try std.testing.expectEqual(@as(usize, 0), bad_rep.files_excluded);
+    try std.testing.expectEqual(@as(usize, 4), bad_rep.violations.items.len);
+    try std.testing.expectEqualStrings("kernels/hip/experimental/doorbell_ping.hip", bad_rep.violations.items[0].path);
+    try std.testing.expect(bad_rep.violations.items[0].is_new_file);
 }
 
 test "source ratchet: ignores comments and avoids false positives on symbol names" {
