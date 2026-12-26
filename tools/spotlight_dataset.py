@@ -44,6 +44,7 @@ def parse_unified_diff_to_items(
     cur_file: str | None = None
     cur_lines: list[tuple[str, float]] = []
     in_hunk = False
+    prev_was_del = False
 
     for raw_line in diff_text.splitlines():
         if raw_line.startswith("diff --git "):
@@ -52,6 +53,7 @@ def parse_unified_diff_to_items(
             cur_file = raw_line.split(" b/")[-1].strip()
             cur_lines = []
             in_hunk = False
+            prev_was_del = False
             continue
         if raw_line.startswith("--- ") or raw_line.startswith("+++ "):
             if raw_line.startswith("+++ b/"):
@@ -62,6 +64,7 @@ def parse_unified_diff_to_items(
         m = _HUNK_HDR_RE.match(raw_line)
         if m:
             in_hunk = True
+            prev_was_del = False
             hdr_ctx = m.group(5).strip()
             if hdr_ctx:
                 cur_lines.append((f"// {cur_file or 'file'}: {hdr_ctx}", 0.25 if graded_neighbor_score > 0 else 0.0))
@@ -70,13 +73,18 @@ def parse_unified_diff_to_items(
             continue
         if raw_line.startswith("-") and not raw_line.startswith("---"):
             cur_lines.append((f"{cur_file or 'file'} | {raw_line[1:]}", 1.0))
+            prev_was_del = True
         elif raw_line.startswith(" "):
             cur_lines.append((f"{cur_file or 'file'} | {raw_line[1:]}", 0.0))
+            prev_was_del = False
         elif raw_line.startswith("+") and not raw_line.startswith("+++"):
-            # Mark preceding/anchor position as relevant if no '-' line preceded it
-            if cur_lines and cur_lines[-1][1] == 0.0:
-                txt, _ = cur_lines[-1]
-                cur_lines[-1] = (txt, 1.0)
+            if not prev_was_del:
+                # Mark preceding context as an anchor and include the added line itself
+                # so pure-addition hunks (e.g., new files or start-of-file inserts) are retained.
+                if cur_lines and cur_lines[-1][1] == 0.0:
+                    txt, _ = cur_lines[-1]
+                    cur_lines[-1] = (txt, 1.0)
+                cur_lines.append((f"{cur_file or 'file'} | {raw_line[1:]}", 1.0))
         if len(cur_lines) >= max_items:
             in_hunk = False
 

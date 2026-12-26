@@ -176,6 +176,53 @@ class TestTrainSpotlightQwen4(unittest.TestCase):
             self.assertEqual(len(ex.items), len(ex.hard_labels))
             self.assertGreaterEqual(max(ex.hard_labels), 0.5)
 
+    def test_parse_unified_diff_retains_pure_additions(self) -> None:
+        import spotlight_dataset as sd
+
+        new_file_diff = (
+            "diff --git a/src/new_helper.py b/src/new_helper.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/src/new_helper.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def compute_score(x):\n"
+            "+    return x * 2\n"
+        )
+        examples = sd.parse_unified_diff_to_items(new_file_diff, query="Add compute_score helper", source_id="new1")
+        self.assertEqual(len(examples), 1)
+        ex = examples[0]
+        self.assertTrue(any("compute_score" in it and lbl == 1.0 for it, lbl in zip(ex.items, ex.hard_labels)))
+        self.assertTrue(any("return x * 2" in it and lbl == 1.0 for it, lbl in zip(ex.items, ex.hard_labels)))
+
+        start_of_file_diff = (
+            "diff --git a/src/top.py b/src/top.py\n"
+            "--- a/src/top.py\n"
+            "+++ b/src/top.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            "+import math\n"
+            " def existing():\n"
+            "     return 1\n"
+        )
+        top_ex = sd.parse_unified_diff_to_items(start_of_file_diff, query="Import math at top", source_id="top1")
+        self.assertEqual(len(top_ex), 1)
+        self.assertTrue(any("import math" in it and lbl == 1.0 for it, lbl in zip(top_ex[0].items, top_ex[0].hard_labels)))
+        self.assertTrue(any("def existing():" in it and lbl == 0.0 for it, lbl in zip(top_ex[0].items, top_ex[0].hard_labels)))
+
+        replace_diff = (
+            "diff --git a/src/rep.py b/src/rep.py\n"
+            "--- a/src/rep.py\n"
+            "+++ b/src/rep.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def f():\n"
+            "-    return old_val\n"
+            "+    return new_val\n"
+            " pass\n"
+        )
+        rep_ex = sd.parse_unified_diff_to_items(replace_diff, query="Switch return value", source_id="rep1")
+        self.assertEqual(len(rep_ex), 1)
+        self.assertTrue(any("old_val" in it and lbl == 1.0 for it, lbl in zip(rep_ex[0].items, rep_ex[0].hard_labels)))
+        self.assertFalse(any("new_val" in it for it in rep_ex[0].items))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
