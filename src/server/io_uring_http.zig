@@ -2311,6 +2311,21 @@ pub const IoUringHttpServer = struct {
         return .done;
     }
 
+    const DeferredSyncPick = enum { spotlight, enqueue };
+
+    fn pickNextDeferredSyncDispatch(
+        has_active_work: bool,
+        has_deferred_sp: bool,
+        has_deferred_eq: bool,
+        prefer_deferred_enqueue: bool,
+    ) ?DeferredSyncPick {
+        if (has_active_work) return null;
+        if (!has_deferred_sp and !has_deferred_eq) return null;
+        if (!has_deferred_sp) return .enqueue;
+        if (!has_deferred_eq) return .spotlight;
+        return if (prefer_deferred_enqueue) .enqueue else .spotlight;
+    }
+
     fn engineWorkerFn(self: *IoUringHttpServer, stop_flag: *std.atomic.Value(bool)) void {
         var local_cmds = std.ArrayList(EngineCmd).empty;
         var local_cmds_cursor: usize = 0;
@@ -2333,6 +2348,7 @@ pub const IoUringHttpServer = struct {
         }
         var deferred_enqueues = std.ArrayList(EnqueueCmd).empty;
         var deferred_eq_head: usize = 0;
+        var prefer_deferred_enqueue = false;
         defer {
             for (deferred_enqueues.items[deferred_eq_head..]) |*ec| self.freeEnqueueCmd(ec);
             deferred_enqueues.deinit(self.allocator);
@@ -2392,7 +2408,7 @@ pub const IoUringHttpServer = struct {
                         }
                     },
                     .enqueue => |ec| {
-                        if (deferred_sp_head < deferred_spotlights.items.len) {
+                        if (deferred_sp_head < deferred_spotlights.items.len or deferred_eq_head < deferred_enqueues.items.len) {
                             var ec_mut = ec;
                             deferred_enqueues.append(self.allocator, ec) catch |err| {
                                 self.freeEnqueueCmd(&ec_mut);
@@ -2449,7 +2465,7 @@ pub const IoUringHttpServer = struct {
                                 self.notifyHttpLoop();
                                 return;
                             };
-                        } else if (self.engine.hasActiveWork() or deferred_sp_head < deferred_spotlights.items.len) {
+                        } else if (self.engine.hasActiveWork() or deferred_sp_head < deferred_spotlights.items.len or deferred_eq_head < deferred_enqueues.items.len) {
                             deferred_spotlights.append(self.allocator, sp) catch |err| {
                                 sp.pending.destroy();
                                 self.io_mu.lock();
@@ -2480,34 +2496,52 @@ pub const IoUringHttpServer = struct {
             local_cmds.clearRetainingCapacity();
             local_cmds_cursor = 0;
 
-            // Drain one deferred spotlight per iteration when idle (prioritized over deferred
-            // .enqueue requests so Spotlight is never starved and responses flush promptly).
-            if (!self.engine.hasActiveWork() and deferred_sp_head < deferred_spotlights.items.len) {
-                const sp = deferred_spotlights.items[deferred_sp_head];
-                deferred_sp_head += 1;
-                switch (self.runSpotlightCmd(sp, &local_events)) {
-                    .done => {
-                        if (deferred_sp_head == deferred_spotlights.items.len) {
-                            deferred_spotlights.clearRetainingCapacity();
-                            deferred_sp_head = 0;
+            // Alternate deferred Spotlight and deferred .enqueue dispatch when idle so
+            // neither sustained Spotlight traffic nor sustained chat traffic can starve the other.
+            if (pickNextDeferredSyncDispatch(
+                self.engine.hasActiveWork(),
+                deferred_sp_head < deferred_spotlights.items.len,
+                deferred_eq_head < deferred_enqueues.items.len,
+                prefer_deferred_enqueue,
+            )) |pick| switch (pick) {
+                .spotlight => {
+                    const had_eq = deferred_eq_head < deferred_enqueues.items.len;
+                    const sp = deferred_spotlights.items[deferred_sp_head];
+                    deferred_sp_head += 1;
+                    switch (self.runSpotlightCmd(sp, &local_events)) {
+                        .done => {
+                            if (deferred_sp_head == deferred_spotlights.items.len) {
+                                deferred_spotlights.clearRetainingCapacity();
+                                deferred_sp_head = 0;
+                            }
+                            if (had_eq) prefer_deferred_enqueue = true;
+                        },
+                        .busy_retry => {
+                            deferred_sp_head -= 1;
+                        },
+                        .fatal => return,
+                    }
+                },
+                .enqueue => {
+                    const had_sp = deferred_sp_head < deferred_spotlights.items.len;
+                    if (had_sp) {
+                        const ec = deferred_enqueues.items[deferred_eq_head];
+                        deferred_eq_head += 1;
+                        self.runEnqueueCmd(ec, &local_events);
+                        prefer_deferred_enqueue = false;
+                    } else {
+                        while (deferred_eq_head < deferred_enqueues.items.len) {
+                            const ec = deferred_enqueues.items[deferred_eq_head];
+                            deferred_eq_head += 1;
+                            self.runEnqueueCmd(ec, &local_events);
                         }
-                    },
-                    .busy_retry => {
-                        deferred_sp_head -= 1;
-                    },
-                    .fatal => return,
-                }
-            }
-
-            if (deferred_sp_head == deferred_spotlights.items.len and deferred_eq_head < deferred_enqueues.items.len) {
-                while (deferred_eq_head < deferred_enqueues.items.len) {
-                    const ec = deferred_enqueues.items[deferred_eq_head];
-                    deferred_eq_head += 1;
-                    self.runEnqueueCmd(ec, &local_events);
-                }
-                deferred_enqueues.clearRetainingCapacity();
-                deferred_eq_head = 0;
-            }
+                    }
+                    if (deferred_eq_head == deferred_enqueues.items.len) {
+                        deferred_enqueues.clearRetainingCapacity();
+                        deferred_eq_head = 0;
+                    }
+                },
+            };
 
             if (use_async_spotlight and async_spotlights.count() > 0) {
                 var dead_ids = std.ArrayList(u64).empty;
@@ -4292,6 +4326,32 @@ test "io_uring http server skips deferred enqueue for disconnected client withou
     try std.testing.expect(coord.ok.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), eng.spotlight_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), eng.enqueued_count.load(.acquire));
+}
+
+test "io_uring http server alternates deferred sync Spotlight and chat dispatch" {
+    const Pick = IoUringHttpServer.DeferredSyncPick;
+    try std.testing.expectEqual(@as(?Pick, null), IoUringHttpServer.pickNextDeferredSyncDispatch(true, true, true, false));
+    try std.testing.expectEqual(@as(?Pick, null), IoUringHttpServer.pickNextDeferredSyncDispatch(false, false, false, true));
+    try std.testing.expectEqual(@as(?Pick, .spotlight), IoUringHttpServer.pickNextDeferredSyncDispatch(false, true, false, true));
+    try std.testing.expectEqual(@as(?Pick, .enqueue), IoUringHttpServer.pickNextDeferredSyncDispatch(false, false, true, false));
+
+    // Under sustained Spotlight arrivals with a deferred chat waiting, Spotlight runs first
+    // (prefer_deferred_enqueue=false), then flips so the deferred chat makes progress next.
+    var prefer_eq = false;
+    var sp_q: usize = 3;
+    var eq_q: usize = 1;
+    const p1 = IoUringHttpServer.pickNextDeferredSyncDispatch(false, sp_q > 0, eq_q > 0, prefer_eq).?;
+    try std.testing.expectEqual(Pick.spotlight, p1);
+    sp_q -= 1;
+    prefer_eq = true;
+    // New Spotlight arrives before the next idle turn; chat must still go next.
+    sp_q += 1;
+    const p2 = IoUringHttpServer.pickNextDeferredSyncDispatch(false, sp_q > 0, eq_q > 0, prefer_eq).?;
+    try std.testing.expectEqual(Pick.enqueue, p2);
+    eq_q -= 1;
+    prefer_eq = false;
+    try std.testing.expectEqual(@as(usize, 0), eq_q);
+    try std.testing.expectEqual(@as(?Pick, .spotlight), IoUringHttpServer.pickNextDeferredSyncDispatch(false, sp_q > 0, eq_q > 0, prefer_eq));
 }
 
 test "io_uring http server cancels async spotlight when client disconnects" {
