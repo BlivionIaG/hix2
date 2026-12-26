@@ -2447,7 +2447,15 @@ pub const Qwen4Weights = struct {
         if (blob_bytes.len >= @sizeOf(hi2_v7.Hi2V7BlobHeader) and
             std.mem.eql(u8, blob_bytes[0..8], &hi2_v7.HI2_V7_BLOB_MAGIC))
         {
-            const mat = try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, blob_bytes, .{}, 0, 0);
+            const view = try hi2_v7.parseBlob(blob_bytes);
+            const mat = try hi2_v7_loader.uploadHi2V7Blob(
+                self.device,
+                &self.weights_arena,
+                blob_bytes,
+                .{},
+                view.hdr.r_slice,
+                view.hdr.k_pad,
+            );
             const d7 = abi.Hix2Hi2V7Desc{
                 .codes_va = mat.codes_va,
                 .row_scale_va = mat.row_scale_va,
@@ -5387,4 +5395,126 @@ pub fn initRankResources(
         .zero_descs_per_slot = zero_descs_per_slot,
         .max_split_toks = @intCast(max_split_toks),
     };
+}
+
+test "sliceQuantBlob(.full) uploads dense HI2BLOB7 with parsed blob dimensions" {
+    const a = std.testing.allocator;
+    const rows: u32 = 16;
+    const cols: u32 = 128;
+    const codes = try a.alloc(u32, (rows / 16) * (cols / 16) * 64);
+    defer a.free(codes);
+    @memset(codes, 0);
+    var row_scale: [16]f32 = @splat(0.125);
+    const blob = try hi2_v7_loader.buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 23, // plain8
+        .is_soa = false,
+        .outer_svh = false,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .codes = codes,
+        .row_scale = &row_scale,
+    });
+    defer a.free(blob);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_p = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir_p);
+    const pack_p = try std.fmt.allocPrint(a, "{s}/dense_v7.hix2pack", .{dir_p});
+    defer a.free(pack_p);
+
+    var specs = std.ArrayList(@import("../pack.zig").PlanSpec).empty;
+    defer @import("../pack.zig").deinitPlanSpecs(a, &specs);
+    try @import("../pack.zig").pushPlanSpec(a, &specs, "lm_head.hi2v7blob", .u8, &.{blob.len});
+    const items = try @import("../pack.zig").allocPlanItems(a, specs.items);
+    defer a.free(items);
+    var sw = try hix2pack.PackStreamWriter.beginExclusive(a, pack_p, .{
+        .tp_world = 1,
+        .tp_rank = 0,
+        .hidden_size = cols,
+        .num_layers = 1,
+        .vocab_size = rows,
+        .n_experts = 0,
+        .intermediate_size = 0,
+        .flags = hix2pack.PACK_FLAG_ARCH_QWEN4,
+    }, items);
+    var sw_open = true;
+    defer if (sw_open) sw.deinit();
+    try sw.writeNextEntry("lm_head.hi2v7blob", blob);
+    _ = try sw.finish();
+    sw.deinit();
+    sw_open = false;
+
+    const stream = try hix2pack.Hix2PackStream.open(a, pack_p, false, false);
+
+    const FakeCtx = struct {
+        mem: []u8,
+        fn copyH2D(ctx: *anyopaque, _: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            @memcpy(self.mem[off..][0..src.len], src);
+        }
+    };
+    var backing: [64 * 1024]u8 align(256) = @splat(0);
+    var fake = FakeCtx{ .mem = &backing };
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = undefined,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = FakeCtx.copyH2D,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+    };
+    const dev = hal.DeviceHAL{ .ctx = @ptrCast(&fake), .vtable = &vt };
+
+    var qw: Qwen4Weights = undefined;
+    qw.allocator = a;
+    qw.device = dev;
+    qw.tp_world = 1;
+    qw.stream = stream;
+    defer qw.stream.?.deinit();
+    qw.mapped_pack = null;
+    qw.active_read_ns = null;
+    qw.active_slice_ns = null;
+    qw.weights_arena = arena_mod.VramArena.initFromBuf(.{
+        .va = 0x2000_0000,
+        .size = backing.len,
+        .handle = 0,
+        .host_ptr = null,
+        .kind = .device_cached,
+        .dev_idx = 0,
+    });
+
+    const vh = try qw.sliceQuantBlob("lm_head.hi2v7blob", .full);
+    try std.testing.expectEqual(types.QuantVersion.v7, vh.version);
+    try std.testing.expectEqual(@as(u32, 1), vh.num_slices);
+    try std.testing.expectEqual(rows, vh.rTotal());
+    try std.testing.expectEqual(cols, vh.kCols());
+    try std.testing.expectEqual(@as(u8, 23), vh.v7_desc0.uniform_cid);
+    try std.testing.expect(vh.v7_mat0 != null);
+    try std.testing.expectEqual(rows, vh.v7_mat0.?.rows);
+    try std.testing.expectEqual(cols, vh.v7_mat0.?.cols);
 }
