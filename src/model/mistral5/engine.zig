@@ -210,6 +210,10 @@ pub fn estimateScratchBytes(
     const vocab_loc: u64 = mc.vocab_size / tp_world;
     const max_i8_k: u64 = @max(H, @max(d_dense_loc, @max(dsa_qh * hd, @max(mc.shared_expert_intermediate_size / tp_world, @max(gdp_h * 64, l_lat)))));
     const moe_i8_k: u64 = @max(l_lat, e_hid_loc);
+    const dense_k_blk: u64 = @max(@as(u64, 1), (max_i8_k + 127) / 128);
+    const moe_k_blk: u64 = @max(@as(u64, 1), (moe_i8_k + 127) / 128);
+    const x_sc_elems: u64 = @max(m * top_k, @max(m * dense_k_blk, m * top_k * moe_k_blk));
+    const moe_in_k_blk: u64 = @max(@as(u64, 1), (l_lat + 127) / 128);
     const max_logits: u64 = 16;
     const dsa_dec_m: u64 = @min(m, 16);
 
@@ -222,7 +226,7 @@ pub fn estimateScratchBytes(
         m * H * 2 +
         m * @max(d_dense_loc, mc.shared_expert_intermediate_size / tp_world) * 2 +
         @max(m * max_i8_k, m * top_k * moe_i8_k) +
-        m * top_k * 4 +
+        x_sc_elems * 8 + // x_sc (f32) + x_sum (i32) for FITQ 2.0 blk128 quant
         m * H * 2 +
         m * (H + l_lat) * 2 +
         max_logits * (H * 2 + vocab_loc * 4 + 64 * 8 + 16) +
@@ -242,7 +246,7 @@ pub fn estimateScratchBytes(
         4096;
     const moe_raw: u64 =
         m * (n_exp * 2 + top_k * 4 + top_k * 4 + top_k * e_hid_loc * 2 + top_k * l_lat * 2 + l_lat * 2 +
-            l_lat + 4 + runner_mod.MAX_BATCHED_MOE_WAVES * top_k * 4) +
+            l_lat + moe_in_k_blk * 8 + runner_mod.MAX_BATCHED_MOE_WAVES * top_k * 4) +
         (m * top_k + n_exp * 32 + 64) * 16 +
         4096;
     const steer_raw: u64 = m * H * 4 + 4096;
@@ -251,7 +255,7 @@ pub fn estimateScratchBytes(
 }
 
 pub fn effectiveWeightsBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
-    const pager_active = (cfg.moe_offload_vram_mb > 0 and info.quant_mode == .hi2_v6 and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0);
+    const pager_active = (cfg.moe_offload_vram_mb > 0 and (info.quant_mode == .hi2_v6 or info.quant_mode == .fitq2) and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0);
     var base: u64 = if (pager_active)
         info.non_moe_weights_bytes_per_rank + @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024
     else
@@ -310,7 +314,7 @@ pub fn estimateVramBreakdown(
     }
     const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
     const wb = effectiveWeightsBytes(info, cfg);
-    const pager_pool_b: u64 = if (cfg.moe_offload_vram_mb > 0 and info.quant_mode == .hi2_v6 and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0)
+    const pager_pool_b: u64 = if (cfg.moe_offload_vram_mb > 0 and (info.quant_mode == .hi2_v6 or info.quant_mode == .fitq2) and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0)
         @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024
     else
         0;
@@ -546,7 +550,7 @@ pub const Mistral5Engine = struct {
             @fromBackingInt(@intCast(@min(cfg.mtp_max_k, types.MAX_MTP_K)))
         else
             .auto;
-        const offload_cfg_opt: ?expert_pager.MoeOffloadConfig = if (cfg.moe_offload_vram_mb > 0 and info.quant_mode == .hi2_v6 and info.n_moe > 0) .{
+        const offload_cfg_opt: ?expert_pager.MoeOffloadConfig = if (cfg.moe_offload_vram_mb > 0 and (info.quant_mode == .hi2_v6 or info.quant_mode == .fitq2) and info.n_moe > 0) .{
             .dev_idx = dev_indices[0],
             .vram_kind = mem_kind,
             .vram_budget_mb = cfg.moe_offload_vram_mb,

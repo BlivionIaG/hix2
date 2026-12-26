@@ -9,6 +9,7 @@ const kv_o1_mod = @import("../../mem/kv_o1.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq.zig");
 const fitq2 = @import("../../loader/fitq2.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const dense_gemm = @import("../dense_gemm.zig");
@@ -187,56 +188,8 @@ pub const FitqKernels = struct {
     }
 };
 
-pub const Fitq2Kernels = struct {
-    loaded: bool = false,
-    quant_a8_blk128: hal.KernelDesc = undefined,
-    unrot_out: hal.KernelDesc = undefined,
-    codecs: [16]FitqCodecKernels = undefined,
-
-    pub fn load(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        device: hal.DeviceHAL,
-        dev_idx: u32,
-        hsaco_dir: []const u8,
-    ) !Fitq2Kernels {
-        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET)
-            "fitq2_metal.metallib"
-        else
-            "fitq2_quant.hsaco";
-        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
-        var out: Fitq2Kernels = .{
-            .loaded = true,
-            .quant_a8_blk128 = try device.getKernel(mod, "hix2_fitq2_quant_a8_blk128"),
-            .unrot_out = try device.getKernel(mod, "hix2_fitq2_unrot_out"),
-            .codecs = undefined,
-        };
-        const names = [_][:0]const u8{
-            "fq0p5", "fq0p75", "fq1", "fq1p25",
-            "fq1p5", "fq1p75", "fq2", "fq2p5",
-            "fq3",   "fq3p5",  "fq4", "fq4p5",
-            "fq5",   "fq5p5",  "fq6", "v2_plain8",
-        };
-        inline for (names, 0..) |nm, idx| {
-            out.codecs[idx] = .{
-                .gemv_a8 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemv_a8"),
-                .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemv_a8_cta_sk4"),
-                .gemm_a8 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemm_a8"),
-                .gemm_a8_bm16 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemm_a8_bm16"),
-                .gemm_a8_bm64 = try device.getKernel(mod, "hix2_fitq2_" ++ nm ++ "_gemm_a8_bm64"),
-            };
-        }
-        return out;
-    }
-
-    pub fn forCode(self: *const Fitq2Kernels, code: u32) FitqCodecKernels {
-        const idx = if (code >= abi.HIX2_FITQ_CODE_V2_BASE)
-            @min(@as(usize, code - abi.HIX2_FITQ_CODE_V2_BASE), self.codecs.len - 1)
-        else
-            0;
-        return self.codecs[idx];
-    }
-};
+pub const Fitq2CodeKernels = fitq_loader_common.Fitq2CodeKernels;
+pub const Fitq2Kernels = fitq_loader_common.Fitq2Kernels;
 
 pub const GgmlKindKernels = struct {
     gemv_a8: hal.KernelDesc = undefined,
@@ -984,8 +937,8 @@ test "FITQ2 and HI2BLOB7 Mat helpers, code routing, and VRAM estimates" {
 
     var fk2: Fitq2Kernels = .{ .loaded = true };
     for (0..16) |i| {
-        fk2.codecs[i].gemv_a8 = std.mem.zeroes(hal.KernelDesc);
-        fk2.codecs[i].gemv_a8.symbol_ptr = @intCast(100 + i);
+        fk2.by_code[i].gemv_a8 = std.mem.zeroes(hal.KernelDesc);
+        fk2.by_code[i].gemv_a8.symbol_ptr = @intCast(100 + i);
     }
     try std.testing.expectEqual(@as(u64, 114), fk2.forCode(abi.HIX2_FITQ_CODE_FQ6).gemv_a8.symbol_ptr);
     try std.testing.expectEqual(@as(u64, 115), fk2.forCode(abi.HIX2_FITQ_CODE_V2_PLAIN8).gemv_a8.symbol_ptr);
