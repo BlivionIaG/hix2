@@ -818,12 +818,16 @@ test "spec validation rejects invalid layouts and malformed bundles" {
 }
 
 test "spec validation rejects reserved target keywords and normalized bundle collisions" {
-    // Reserved identifiers across Zig, C/C++/HIP, and Metal MSL.
+    // Reserved identifiers across Zig, C11/C23/C++20/HIP, and Metal MSL.
     for ([_][]const u8{
-        "type",       "align",       "fn",     "var",      "const",
-        "struct",     "register",    "sizeof", "typedef",  "namespace",
-        "device",     "threadgroup", "kernel", "constant", "half",
-        "comptime",   "bool",
+        "type",           "align",          "fn",         "var",         "const",
+        "struct",         "register",       "sizeof",     "typedef",     "namespace",
+        "device",         "threadgroup",    "kernel",     "constant",    "half",
+        "comptime",       "bool",           "_Atomic",    "_Thread_local", "_Static_assert",
+        "_Alignas",       "_Alignof",       "_Generic",   "_Bool",       "_Complex",
+        "_Imaginary",     "_Noreturn",      "_BitInt",    "_Decimal32",  "_Decimal64",
+        "_Decimal128",    "char8_t",        "char16_t",   "char32_t",    "typeof",
+        "typeof_unqual",
     }) |kw| {
         try std.testing.expectError(error.ReservedIdentifier, spec.computeStructLayout(.{
             .name = "OkName",
