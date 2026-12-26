@@ -3,7 +3,7 @@
 Verified against the HuggingFace reference (`2026-12-06`): `feature_extraction_lfm3_omni.py`, `modeling_lfm3_omni.py` (`Lfm3OmniDownsampler`, `Encoder`, `Projector`, `get_audio_features`, `forward`), `processing_lfm3_omni.py`, `chat_template.jinja`, and `transformers 5.26.0` `models/lfm2/modeling_lfm2.py` (the encoder trunk is the stock `Lfm2Model`, `text_config.model_type = "lfm2"`).
 
 - **Goldens:** [tools/lfm3/golden_audio.py](../../tools/lfm3/golden_audio.py) (all `.npy` arrays `f32` unless noted).
-- **Related:** [LFM3-Omni Spec](../LFM3_OMNI.md) · [Speech Output Spec](SPEECH_OUT_SPEC.md)
+- **Related:** [LFM3-Omni Spec](lfm3-omni.md) · [Speech Output Spec](lfm3-speech-out.md)
 
 ## Pipeline Order
 

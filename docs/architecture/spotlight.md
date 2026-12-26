@@ -88,13 +88,13 @@ Because `EngineBackend.spotlightScore`, `Lfm3Engine.spotlightScore`, and `runner
 
 ## Option B: Native `ctxprune-small` (`ModernBertForTokenClassification`) Encoder Tier
 
-Implemented in [`src/model/modernbert/`](../src/model/modernbert/) and wired into `hix2 serve` (`--backend cpu` auto-selected on Linux & macOS, zero GPU required). Runs multi-threaded CPU SIMD bidirectional attention (`8,192`-token sliding windows with `1,024`-token overlap, keeping header + active query inside every chunk for >8K inputs) and exposes the exact same `/v1/spotlight` Stencil contract. See [docs/SPOTLIGHT_AND_DECISIONS.md](SPOTLIGHT_AND_DECISIONS.md) for API usage.
+Implemented in [`src/model/modernbert/`](../../src/model/modernbert/) and wired into `hix2 serve` (`--backend cpu` auto-selected on Linux & macOS, zero GPU required). Runs multi-threaded CPU SIMD bidirectional attention (`8,192`-token sliding windows with `1,024`-token overlap, keeping header + active query inside every chunk for >8K inputs) and exposes the exact same `/v1/spotlight` Stencil contract. See [docs/guides/spotlight-and-decisions.md](../guides/spotlight-and-decisions.md) for API usage.
 
 ---
 
 ## Option C: `LFM3-Omni-2B` Spotlight Head & SWE Distillation Sidecar
 
-Implemented via [`src/model/lfm3/spotlight_head.zig`](../src/model/lfm3/spotlight_head.zig), [`src/model/lfm3/loader.zig`](../src/model/lfm3/loader.zig), and [`tools/train_spotlight_lfm3.py`](../tools/train_spotlight_lfm3.py):
+Implemented via [`src/model/lfm3/spotlight_head.zig`](../../src/model/lfm3/spotlight_head.zig), [`src/model/lfm3/loader.zig`](../../src/model/lfm3/loader.zig), and [`tools/train_spotlight_lfm3.py`](../../tools/train_spotlight_lfm3.py):
 
 1. **Architecture**:
    - Loads `LFM3-Omni-2B`'s 24-layer text backbone (`model.language_model.*`, skipping vision/audio/speech under `--spotlight`) alongside `LFM3-1.7B`/`2B` (`model.*`).

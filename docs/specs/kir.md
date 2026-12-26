@@ -4,7 +4,7 @@
 
 HIX2-KIR is the hardware-aware Kernel Micro-IR, build-time planner/verifier, header-only HIP template library, and native Zig runtime scheduling architecture for `hix2` across AMD **RDNA2 (`gfx103x`)**, **RDNA3 / RDNA3.5 (`gfx110x`–`gfx115x`)**, and **RDNA4 (`gfx12xx`)**.
 
-Companion notes: [docs/kir_architecture.md](kir_architecture.md) · [docs/kir_formal_verification.md](kir_formal_verification.md) · [docs/KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md)
+Companion notes: [docs/guides/kir-portability.md](../guides/kir-portability.md) · [docs/kir_formal_verification.md](../kir_formal_verification.md) · [docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md)
 
 ---
 
@@ -51,7 +51,7 @@ flowchart TD
 
 ## 2. Layer 1 — Target Hardware Specification
 
-Single source of truth: [`tools/kir/targets.zig`](../tools/kir/targets.zig), emitted via `kir emit` into C++ (`kernels/hip/common/hix2_arch_spec.h`) and Zig (`src/gpu/arch_spec.zig`).
+Single source of truth: [`tools/kir/targets.zig`](../../tools/kir/targets.zig), emitted via `kir emit` into C++ (`kernels/hip/common/hix2_arch_spec.h`) and Zig (`src/gpu/arch_spec.zig`).
 
 | Arch | Family | Default CUs | Wave | VGPRs/SIMD (Granule) | Max Waves/SIMD | LDS / CU | L0 / L1 / L2 / L3 Infinity Cache | `dot4` / `dot2` | `wmma` (`mnk`) |
 | --- | --- | ---: | ---: | --- | ---: | ---: | --- | --- | --- |
@@ -70,7 +70,7 @@ Single source of truth: [`tools/kir/targets.zig`](../tools/kir/targets.zig), emi
 
 ## 3. Layer 2 — Micro-IR Schema & Analytical Solver
 
-Defined in [`tools/kir/targets.zig`](../tools/kir/targets.zig), [`tools/kir/planner.zig`](../tools/kir/planner.zig), and [`tools/kir/emit.zig`](../tools/kir/emit.zig):
+Defined in [`tools/kir/targets.zig`](../../tools/kir/targets.zig), [`tools/kir/planner.zig`](../../tools/kir/planner.zig), and [`tools/kir/emit.zig`](../../tools/kir/emit.zig):
 
 ### 3.1 Core IR Types
 
@@ -122,16 +122,38 @@ All generated artifacts and HIP headers use bare `#include "..."` directives (`#
 
 ## 5. Layer 4 — Header-Only HIP Templates & `dense_gemm` Reference Slice
 
-Located under [`kernels/hip/common/`](../kernels/hip/common/):
+Located under [`kernels/hip/common/`](../../kernels/hip/common/):
 
-- [`hix2_kir_sched.h`](../kernels/hip/common/hix2_kir_sched.h): `KirTileSchedule`, `kir_rasterize_tile`, `kir_split_k_range`, `kir_make_buffer_rsrc`, `kir_buffer_load_b128`, `kir_load_tile_ab`, `kir_store_tile_ab_lds`, `kir_run_k_loop`
-- [`hix2_kir_mma.h`](../kernels/hip/common/hix2_kir_mma.h): `KirMmaTile` unifying RDNA2 (`v_dot2_f32_f16`) and RDNA3+ (`v_wmma_f32_16x16x16_f16`) behind `zero`, `compute_stage`, `for_each_elem`, `for_each_with`
-- [`hix2_kir_epilogue.h`](../kernels/hip/common/hix2_kir_epilogue.h): `KirDenseStoreEpilogue`, `KirVitEpilogue`, `kir_gelu_erf`, `kir_silu_round_f16`
-- [`hix2_kir_gemm.h`](../kernels/hip/common/hix2_kir_gemm.h): `kir_dense_gemm_run`, `kir_dense_gemm_dispatch`, `kir_dense_gemm_sk_reduce_run`
+- [`hix2_kir_sched.h`](../../kernels/hip/common/hix2_kir_sched.h): `KirTileSchedule`, `kir_rasterize_tile`, `kir_split_k_range`, `kir_make_buffer_rsrc`, `kir_buffer_load_b128`, `kir_load_tile_ab`, `kir_store_tile_ab_lds`, `kir_run_k_loop`
+- [`hix2_kir_mma.h`](../../kernels/hip/common/hix2_kir_mma.h): `KirMmaTile` unifying RDNA2 (`v_dot2_f32_f16`) and RDNA3+ (`v_wmma_f32_16x16x16_f16`) behind `zero`, `compute_stage`, `for_each_elem`, `for_each_with`
+- [`hix2_kir_epilogue.h`](../../kernels/hip/common/hix2_kir_epilogue.h): `KirDenseStoreEpilogue`, `KirVitEpilogue`, `kir_gelu_erf`, `kir_silu_round_f16`
+- [`hix2_kir_gemm.h`](../../kernels/hip/common/hix2_kir_gemm.h): `kir_dense_gemm_run`, `kir_dense_gemm_dispatch`, `kir_dense_gemm_sk_reduce_run`
 
 **Reference Slice Results (`dense_gemm`):**
-- Reduced `dense_gemm.hip` + `hix2_dense_gemm.h` from **1,025 LOC → 200 LOC (-80.5%)** while preserving 100% of ABI kernel symbols (`abi/hix2_abi.h`).
-- Audited on ROCm LLVM for both `gfx1030` (`v_dot2c_f32_f16`) and `gfx1100` (`v_wmma_f32_16x16x16_f16`) with **`spill=0v/0s`, `scratch=0B`**, zero `flat_*` / `v_movrel` / `s_atomic_*` / `buffer_wbinvl1` instructions. See [docs/kir_architecture.md](kir_architecture.md) for per-kernel VGPR/LDS tables and the migration roadmap for `hi2_v5`, `hi2_v6`, `qwen4_hc`, `lfm3_block`, and `qwen4_megakernel`.
+- Reduced `dense_gemm.hip` (`178 -> 63` LOC, generated via `kir emit`) + `hix2_dense_gemm.h` (`847 -> 137` LOC) from **1,025 LOC → 200 LOC (-80.5%)** while preserving 100% of ABI kernel symbols (`abi/hix2_abi.h`). Shared KIR infrastructure (`tools/kir/*`, `hix2_arch_spec.h`, `hix2_kir_*.h`, `src/gpu/arch_spec.zig`) initially added 2,415 LOC reusable across all prefill/decode/MoE kernels.
+- Audited on ROCm `7.14` LLVM for both `gfx1030` (`v_dot2c_f32_f16`) and `gfx1100` (`v_wmma_f32_16x16x16_f16`) with **`spill=0v/0s`, `scratch=0B`**, zero `flat_*` / `v_movrel` / `s_atomic_*` / `buffer_wbinvl1` instructions:
+
+| Kernel | `gfx1030` (`v_dot2c_f32_f16`) | `gfx1100` (`v_wmma_f32_16x16x16_f16`) |
+| --- | --- | --- |
+| `hix2_dense_gemm_128x128` | `vgpr=238/256 kd=240 4w/simd sgpr=42 spill=0v/0s lds=32768B scratch=0B` | `vgpr=256/256 kd=256 5w/simd sgpr=42 spill=0v/0s lds=32768B scratch=0B` |
+| `hix2_dense_gemm_64x128` | `vgpr=197/256 kd=200 4w/simd sgpr=42 spill=0v/0s lds=49152B scratch=0B` | `vgpr=215/256 kd=248 5w/simd sgpr=42 spill=0v/0s lds=49152B scratch=0B` |
+| `hix2_dense_gemm_64x64` | `vgpr=140/256 kd=200 4w/simd sgpr=40 spill=0v/0s lds=32768B scratch=0B` | `vgpr=128/256 kd=248 5w/simd sgpr=38 spill=0v/0s lds=32768B scratch=0B` |
+| `hix2_dense_gemm_32x64` | `vgpr=90/256 kd=168 5w/simd sgpr=36 spill=0v/0s lds=24576B scratch=0B` | `vgpr=86/256 kd=248 5w/simd sgpr=36 spill=0v/0s lds=24576B scratch=0B` |
+| `hix2_dense_gemm_64x128_sk` | `vgpr=212/256 kd=216 4w/simd sgpr=36 spill=0v/0s lds=24576B scratch=0B` | `vgpr=196/256 kd=248 5w/simd sgpr=34 spill=0v/0s lds=24576B scratch=0B` |
+| `hix2_dense_gemm_64x64_sk` | `vgpr=140/256 kd=200 4w/simd sgpr=37 spill=0v/0s lds=32768B scratch=0B` | `vgpr=128/256 kd=248 5w/simd sgpr=38 spill=0v/0s lds=32768B scratch=0B` |
+| `hix2_dense_gemm_32x64_sk` | `vgpr=90/256 kd=168 5w/simd sgpr=36 spill=0v/0s lds=24576B scratch=0B` | `vgpr=86/256 kd=248 5w/simd sgpr=36 spill=0v/0s lds=24576B scratch=0B` |
+| `hix2_dense_gemm_sk_reduce` | `vgpr=30/48 kd=32 16w/simd sgpr=22 spill=0v/0s lds=0B scratch=0B` | `vgpr=30/48 kd=32 16w/simd sgpr=22 spill=0v/0s lds=0B scratch=0B` |
+
+**Kernel Family Migration Map (consolidated from legacy `kir_architecture.md`):**
+
+| Target File | Pre-Migration Baseline LOC | Duplicated Patterns to Extract | KIR Extension |
+| --- | ---: | --- | --- |
+| `kernels/hip/quant/hi2_v5.hip` | 1,617 | `sdot4_i8` / `v_perm_b32` 2/3/4/8-bit unpack, Split-K LDS reduction (`s_red`), GEMV vs BM16/BM64 loops | `KirQuantDecoder<hi2_v5>` + `KirSplitKReduce` in `hix2_kir_quant.h` |
+| `kernels/hip/quant/hi2_v6.hip` | 1,210 | `bm16`/`m4`/`cta_sk4`/`grouped` dispatch loops, row-scale epilogue, RDNA2/RDNA3 `__launch_bounds__` | `KirQuantDecoder<hi2_v6>` (`QuantDecoderSpec`) + planner bounds |
+| `kernels/hip/qwen4/qwen4_hc.hip` | 922 | Norm/SiLU/combine row-reduce boilerplate (GEMM already delegates to `hix2_dense_gemm.h`) | `hix2_kir_epilogue.h` + `hix2_kir_reduce.h` |
+| `kernels/hip/lfm3/lfm3_block.hip` | 2,842 | `hix2_lfm3_mlp_swiglu_gemm_64x64` dual-weight `(W1, W3)` tile loop | `kir_dual_weight_gemm_run<P>` in `hix2_kir_gemm.h` |
+| `kernels/hip/qwen4/qwen4_megakernel.hip` | 3,771 | Hand-maintained LDS union sizing, per-arch VGPR caps (`<= 128`), GDN/QSA/MoE inner dot loops | Planner-driven LDS/VGPR checks + `KirMmaTile` / `sdot4_i8` helpers |
+| `kernels/hip/common/glp_common.hip` *(migrated)* | 256 (old `qwen4_steer.hip`) | Previously Qwen4-only `Hix2Qwen4SteerArgs` (v1–v3, 48-VGPR cap) | Promoted to `hix2_kir_glp.h` + `abi/common/hix2_glp_abi.h` + `glp_common.metal` (GLP v1–v5 + ASP) |
 
 ---
 
@@ -185,7 +207,7 @@ Pinned to **`leanprover/lean4:v4.36.0`** with **zero Mathlib**, zero `sorry`/`ad
 
 ## 7. Native GLP v3/v4 Steering (`HIX2-KIR` & `HIX2-KIR-Metal`)
 
-Full normative contract: **[docs/KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md)** (weightle.ss `glp.spec_version = 1..4` by Matt Suiche `@msuiche` and Duncan Ogilvie `@mrexodia`).
+Full normative contract: **[docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md)** (weightle.ss `glp.spec_version = 1–5` and native ASP; v1–v4 by Matt Suiche `@msuiche` and Duncan Ogilvie `@mrexodia`).
 
 - **Model-Agnostic KIR Op Family & ABI:** Promotes GLP steering from `qwen4_steer.hip` / `Hix2Qwen4SteerArgs` to `kir.glp_project`, `kir.glp_hc_fold_project`, `kir.glp_attn_writer_project`, and `kir.glp_add`, backed by a shared `GlpHookTable` and `abi/common/hix2_glp_abi.h` (`Hix2GlpArgs`, `Hix2GlpSlotControl`) across Qwen4, Mistral-5, DeepSeek-V4.1, LFM3, Inkling-2, and future models.
 - **v3/v4 Math & Fail-Closed Container Rules:** Covers rank-$k$ orthonormal bases, `hc_fold_pre_engram` mean-projection + atomic companion attention-writer pairing, v4 `glp.clamp` (`none` / `relu`), `glp.stream_convention` (`single` / `mean` / `per_stream` / `concat`), oblique `probe.*` + `glp.layer_biases` with biorthogonality gate $\max|W V^T - I_k| \le 10^{-3}$, grouped `glp.content_sha256`, and full `SteerCacheSalt` radix prefix-cache salting.

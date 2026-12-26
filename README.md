@@ -114,11 +114,11 @@ Decode pairs report `c=1` `math512 / code512` where measured (`#315`/`#316`/`#30
 - [MANUAL.md](docs/MANUAL.md) — CLI flags, env vars, API endpoints, and troubleshooting
 - [ROADMAP.md](ROADMAP.md) — Post-`v0.6.0` roadmap (RDNA1/2/3, Metal/NAX, CPU SIMD)
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — `/dev/kfd` AQL HAL, HI2 layout, megakernel, and P2P TP
-- [SPOTLIGHT_AND_DECISIONS.md](docs/SPOTLIGHT_AND_DECISIONS.md) · [spotlight_architecture.md](docs/spotlight_architecture.md) — `/v1/spotlight` and `/v1/decisions`
-- [KIR_SPEC.md](docs/KIR_SPEC.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR and GLP v1–v4 steering
+- [SPOTLIGHT_AND_DECISIONS.md](docs/guides/spotlight-and-decisions.md) · [spotlight.md](docs/architecture/spotlight.md) — `/v1/spotlight` and `/v1/decisions`
+- [kir.md](docs/specs/kir.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR and GLP v1–v5 steering
 - [BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md) — Full receipts and benchmark standard
-- [DFLASH2_FEASIBILITY.md](docs/DFLASH2_FEASIBILITY.md) · [LFM3_OMNI.md](docs/LFM3_OMNI.md) — Speculative decoding and multimodal pipeline
-- ISA Quick Refs: [RDNA1](docs/RDNA1_ISA_QUICKREF.md) · [RDNA2](docs/RDNA2_ISA_QUICKREF.md) · [RDNA3](docs/RDNA3_ISA_QUICKREF.md) · [RDNA3.5](docs/RDNA35_ISA_QUICKREF.md)
+- [lfm3-omni.md](docs/specs/lfm3-omni.md) — LFM3-Omni multimodal and speech pipeline
+- ISA Quick Refs: [RDNA1](docs/isa/rdna1.md) · [RDNA2](docs/isa/rdna2.md) · [RDNA3](docs/isa/rdna3.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
 
 ## Credits & License

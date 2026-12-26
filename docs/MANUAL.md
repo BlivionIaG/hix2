@@ -234,7 +234,7 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 
 ### Spotlight (`/v1/spotlight`) & Decision (`/v1/decisions`) APIs
 
-Full request/response schemas, error codes, and backend matrices are documented in [docs/SPOTLIGHT_AND_DECISIONS.md](SPOTLIGHT_AND_DECISIONS.md).
+Full request/response schemas, error codes, and backend matrices are documented in [docs/guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md).
 
 - **Spotlight (`GET/POST /v1/spotlight`):** Zero-decode Stencil line/item scorer (`application/json`, `identity`/`zstd`/`gzip`, `32 MiB` limit, returns `Stencil-Cost-Usd: 0` and `X-Request-Id: sp-<hex>`). Runs `darioooooo0o/ctxprune-small` (`ModernBertForTokenClassification`) on CPU SIMD (Linux & macOS, no GPU needed), `LFM3` / `LFM3-Omni-2B` on Linux RDNA & macOS Metal (`--spotlight`, `--spotlight-head`), and `Qwen4` on Linux RDNA.
 - **Decision (`GET/POST /v1/decisions`, alias `/decisions/v1/systemone`):** Single-forward-pass System One evaluation (`output_tokens: 0`) for `LiquidAI/d1-Omni-2B` (text, image/video via native VCN, audio + spoken `instructions`) and `LiquidAI/d1-2B` (text, image/video via native VCN) across CPU (`AVX-512` / `AVX2` / ARM64 `NEON`), Apple Silicon Metal (`hix2-kir-metal`), and RDNA1/2/3 (`gfx1011`, `gfx1030`, `gfx1100`). Supported question types: `noul`, `choice` (single + `multiple`), `score`, `text`, `number` (pointer `Read` or 128-point `range` `Estimate`), `date`, `box`, and `boxes` (`text`, `number` `Read`, and `date` return JSON/text pointer `"span"` + optional `"path"`).
@@ -311,7 +311,7 @@ flowchart LR
   - `phase`: Adds non-stalling per-phase GPU durations (`embed_hc`, `hc_in`, `gdn`, `qsa`, `moe`, `lm_head`) via direct `CompletionSignal`s and interior `AqlGraph` signal patching (`replayGraphPhases`, zero extra barriers).
   - `full`: Enables all timelines, phase timestamps, `io_uring` flush ring entries, and full JSON snapshots via `GET /debug/profile` plus shutdown summary on `SIGINT`/`SIGTERM`.
   - `HIX2_QWEN4_MEGA_PROFILE=1`: Selects the profiled Qwen4 megakernel variant (`[MEGA-PROFILE]` per-block GPU cycle breakdown).
-- **Kernel eBPF Probes (`zig build ebpf` -> `zig-out/ebpf/kfd_watch.bpf.o`):** Non-BTF tracepoints/kprobes (`vmscan`, `compaction`, `amdgpu_bo_*`, `io_uring_*`, `evict_process_queues_cpsch`, `ttm_bo_evict`) verified at compile/test time (`test ebpf`), with zero `libbpf` or ROCm runtime dependencies in `hix2`. Unprivileged userspace mode works with `CapEff=0`; attaching kernel eBPF programs externally (`bpftrace`/`bpftool`) requires `CAP_BPF` + `CAP_PERFMON` (or `CAP_SYS_ADMIN`). See [`docs/EBPF_PROFILER_STUDY.md`](EBPF_PROFILER_STUDY.md).
+- **Kernel eBPF Probes (`zig build ebpf` -> `zig-out/ebpf/kfd_watch.bpf.o`):** Non-BTF tracepoints/kprobes (`vmscan`, `compaction`, `amdgpu_bo_*`, `io_uring_*`, `evict_process_queues_cpsch`, `ttm_bo_evict`) verified at compile/test time (`test ebpf`), with zero `libbpf` or ROCm runtime dependencies in `hix2`. Unprivileged userspace mode works with `CapEff=0`; attaching kernel eBPF programs externally (`bpftrace`/`bpftool`) requires `CAP_BPF` + `CAP_PERFMON` (or `CAP_SYS_ADMIN`). See [`ebpf/kfd_watch.bpf.c`](../ebpf/kfd_watch.bpf.c) and [`src/sched/prof.zig`](../src/sched/prof.zig).
 
 ---
 

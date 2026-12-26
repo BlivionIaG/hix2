@@ -1,6 +1,6 @@
 # Spotlight (`/v1/spotlight`) & Decision (`/v1/decisions`) API Reference
 
-`hix2` exposes a unified HTTP server ([`src/server/io_uring_http.zig`](../src/server/io_uring_http.zig), [`src/server/openai_anthropic.zig`](../src/server/openai_anthropic.zig)) covering token generation, zero-decode Spotlight relevance scoring, and single-forward-pass System One Decisions in one process.
+`hix2` exposes a unified HTTP server ([`src/server/io_uring_http.zig`](../../src/server/io_uring_http.zig), [`src/server/openai_anthropic.zig`](../../src/server/openai_anthropic.zig)) covering token generation, zero-decode Spotlight relevance scoring, and single-forward-pass System One Decisions in one process.
 
 ## 1. Unified HTTP API Surface
 
@@ -22,7 +22,7 @@
 
 ## 2. Spotlight (`/v1/spotlight`)
 
-Spotlight scores candidate lines or items in `[0.0, 1.0]` with **zero decode tokens** using the Stencil wire protocol ([`src/server/spotlight.zig`](../src/server/spotlight.zig)).
+Spotlight scores candidate lines or items in `[0.0, 1.0]` with **zero decode tokens** using the Stencil wire protocol ([`src/server/spotlight.zig`](../../src/server/spotlight.zig)).
 
 ### Models, Modes & Hardware
 
@@ -83,13 +83,13 @@ Legacy responses return `{"object":"spotlight.score","model":...,"prompt_tokens"
 
 Non-200 errors use `{"error":"<code>","message":"<msg>"}`: `400` (`invalid_request`, `invalid_compression`), `413` (`payload_too_large`), `415` (`unsupported_media_type`, `unsupported_encoding`), `501` (`spotlight_not_supported`), `503` (`engine_busy`), `500` (`internal_error`).
 
-See [docs/spotlight_architecture.md](spotlight_architecture.md) for kernel details and sidecar head training (`tools/train_spotlight_lfm3.py`, `tools/calibrate_spotlight_heads.py`).
+See [docs/architecture/spotlight.md](../architecture/spotlight.md) for kernel details and sidecar head training (`tools/train_spotlight_lfm3.py`, `tools/calibrate_spotlight_heads.py`).
 
 ---
 
 ## 3. Decision (`/v1/decisions`)
 
-Serves Liquid AI System One decision models ([`src/server/systemone_api.zig`](../src/server/systemone_api.zig), [`src/model/d1/`](../src/model/d1/)) on top of the shared `LFM3` backbone in a single shared-prefix forward pass (`output_tokens: 0`). Both `/v1/decisions` and `/decisions/v1/systemone` route to the same handler.
+Serves Liquid AI System One decision models ([`src/server/systemone_api.zig`](../../src/server/systemone_api.zig), [`src/model/d1/`](../../src/model/d1/)) on top of the shared `LFM3` backbone in a single shared-prefix forward pass (`output_tokens: 0`). Both `/v1/decisions` and `/decisions/v1/systemone` route to the same handler.
 
 ### Models, Modalities & Hardware
 

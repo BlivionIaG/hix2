@@ -415,7 +415,7 @@ Measured in quiet-window `2×2` `BENCHMARKING.md` ABBA (`A1, B1, B2, A2`) on `gp
 - **Live `hix2 serve` (`128` tokens × 2 prompts, `kfd_evicted_ms_delta=0 ms`):**
   - `HI2 v6`: `--speculator none` `53.20 / 53.49 tok/s` → `--speculator auto` **`66.21 (+24.5%) / 68.36 tok/s (+27.8%)`** (`alpha=0.939`).
   - `HI2 v5`: `--speculator none` `82.80 / 82.87 tok/s` → `--speculator mtp` **`88.04 (+6.3%) / 87.90 tok/s (+6.1%)`** (`alpha=0.938`).
-- Architecture & future DFlash2 integration notes: [docs/DFLASH2_FEASIBILITY.md](DFLASH2_FEASIBILITY.md).
+- DFlash-2 runtime implementations: [`src/model/qwen4/dflash2.zig`](../src/model/qwen4/dflash2.zig), [`src/model/glimmer/dflash2.zig`](../src/model/glimmer/dflash2.zig), and [`kernels/hip/qwen4/dflash2.hip`](../kernels/hip/qwen4/dflash2.hip).
 
 ### SoloSpec Phase 1 (`S<=32`, Sparse QSA, Tiled/WMMA LoRA, `PR #236`, `40463e45`)
 

@@ -6,7 +6,7 @@
 | **Targets** | `HIX2-KIR` (AMD RDNA2/3/3.5/4 Wave32 `/dev/kfd` AQL) · `HIX2-KIR-Metal` (Apple Silicon SIMD32 Metal) |
 | **GLP Contract Covered** | `glp.spec_version` `1`, `2`, `3`, `4` (GGUF v3 container) |
 | **Upstream Attribution** | [weightle.ss GLP Specification](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) by Matthieu Suiche ([@msuiche](https://github.com/msuiche)) — v1–v3; Duncan Ogilvie ([@mrexodia](https://github.com/mrexodia)) — v4 RFC & merged revision ([PR #38](https://github.com/msuiche/weightless/pull/38)); and weightle.ss contributors |
-| **Companion Docs** | [docs/KIR_SPEC.md](KIR_SPEC.md) · [docs/kir_architecture.md](kir_architecture.md) · [docs/kir_formal_verification.md](kir_formal_verification.md) |
+| **Companion Docs** | [docs/specs/kir.md](specs/kir.md) · [docs/kir_formal_verification.md](kir_formal_verification.md) |
 
 > **Design Invariant:** **Zero Python at runtime, zero per-request graph recompilation, fail-closed container validation, and silicon-audited Wave32/SIMD32 execution.** GLP v1–v4 steering is promoted from a Qwen4-only sidecar (`qwen4_steer.hip` / `Hix2Qwen4SteerArgs`) to a first-class, model-agnostic `HIX2-KIR` and `HIX2-KIR-Metal` op family shared across Qwen4, Mistral-5, DeepSeek-V4.1, LFM3, Inkling-2, and all future architectures.
 
@@ -312,7 +312,7 @@ How each model family in `hix2` maps onto `GlpHookTable`:
 
 ## 4. Zero-Eager Graph Contract (ROCm `AqlGraphCache` & Metal Replay/ICB)
 
-Per `docs/KIR_SPEC.md` and `tools/kir/graph_contract.zig`, `serve` runs in `.strict_zero_eager` mode (`error.EagerDecodeForbidden` if decode falls back to ungoverned eager dispatch). GLP steering **must** preserve zero-eager execution **without graph cache thrashing**.
+Per `docs/specs/kir.md` and `tools/kir/graph_contract.zig`, `serve` runs in `.strict_zero_eager` mode (`error.EagerDecodeForbidden` if decode falls back to ungoverned eager dispatch). GLP steering **must** preserve zero-eager execution **without graph cache thrashing**.
 
 ### 4.1 Double-Buffered GPU-Resident Control & Zero-Recompilation Invariant
 
