@@ -2843,6 +2843,35 @@ pub fn canUseForwardGraph(
     return true;
 }
 
+pub fn isForwardGraphRequired(
+    has_qsa_ws: bool,
+    qsa_stage_active: bool,
+    items: []const types.BatchSeqItem,
+    verify_opt: ?VerifyBatchOpts,
+    compress_ratio: u32,
+) bool {
+    if (canUseForwardGraph(true, has_qsa_ws, qsa_stage_active, items, verify_opt, compress_ratio)) return true;
+    var has_decode_item = false;
+    for (items) |it| {
+        if (it.is_decode) {
+            has_decode_item = true;
+            break;
+        }
+    }
+    if (!has_decode_item and verify_opt == null) return false;
+    // Structural exceptions where static AQL graph capture is physically impossible:
+    // 1) dynamic qsa_kvstream host-to-VRAM staging active for this step,
+    // 2) Vision embedding injection or Vision mRoPE tail (pos_start < mropeTableEndPos),
+    // 3) mixed prefill+decode chunk where a prefill item exceeds graph token bound.
+    if (qsa_stage_active) return false;
+    const max_item_toks: usize = if (verify_opt != null) abi.HIX2_SOLOSPEC_MAX_BLOCK else 8;
+    for (items) |it| {
+        if (itemUsesMropeTable(it, compress_ratio) or itemHasVisInject(it)) return false;
+        if (!it.is_decode and it.tokens.len > max_item_toks) return false;
+    }
+    return true;
+}
+
 pub fn computeQsaNumSplits(
     device: hal.DeviceHAL,
     dev_idx: u32,
@@ -8986,14 +9015,7 @@ fn forwardBatchImpl(
 
     const can_use_graph = (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
-    var has_decode_item = false;
-    for (items) |it| {
-        if (it.is_decode) {
-            has_decode_item = true;
-            break;
-        }
-    }
-    const graph_eligible = (self.spotlight == null) and (canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item or (verify_opt != null));
+    const graph_eligible = (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else
@@ -9691,7 +9713,7 @@ fn forwardBatchImpl(
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, active_graphs[0], steer_ctx, io_slot);
                     try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .none, false);
                 } else {
-                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
+                    if (sink_mode == .strict_zero_eager and paged_res != .need_sub_batches) return error.EagerDecodeForbidden;
                     for (0..w) |r| submitted_work[r] = true;
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
@@ -10009,6 +10031,87 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     var k_d = k_c;
     k_d.verify_num_banks = 8;
     try std.testing.expect(!std.meta.eql(k_c, k_d));
+}
+
+test "isForwardGraphRequired exempts vision tail, mixed large prefill, vision inject, and qsa stage while keeping decode strict" {
+    var mrope_85: [85 * 3]u32 = @splat(1); // mropeTableEndPos(255, 4) == 88
+    var vis_dst_buf = [_]u32{ 1, 2 };
+    const sl_text = types.Qwen4SeqSlot{
+        .slot_idx = 0,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    const sl_slot256 = types.Qwen4SeqSlot{
+        .slot_idx = 256,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    const sl_mm_85 = types.Qwen4SeqSlot{
+        .slot_idx = 1,
+        .prompt_len = 85,
+        .processed_pos = 85,
+        .rope_delta = -3,
+        .mrope_pos = &mrope_85,
+        .vis_dst_pos = &vis_dst_buf,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    const tok1 = [_]u32{42};
+    const tok19: [19]u32 = @splat(7);
+
+    // Normal text decode & verify remain required (so enable_graphs=false still fails strict_zero_eager).
+    const text_dec = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true }};
+    try std.testing.expect(isForwardGraphRequired(false, false, &text_dec, null, 4));
+    const vo_full = VerifyBatchOpts{
+        .final_h_vas = @splat(0),
+        .logits_vas = @splat(0),
+        .preds_vas = @splat(0),
+        .argmax_part_val_vas = @splat(0),
+        .argmax_part_idx_vas = @splat(0),
+        .tp_val_vas = @splat(0),
+        .tp_idx_vas = @splat(0),
+        .need_full_logits = true,
+        .base_bank = 2,
+        .num_banks = 8,
+    };
+    try std.testing.expect(isForwardGraphRequired(false, false, &text_dec, vo_full, 4));
+
+    // Vision decode in mRoPE tail (85..87 < 88) is exempt; pos_start >= 88 requires graph again.
+    for ([_]u32{ 85, 86, 87 }) |pos| {
+        const mm_tail = [_]types.BatchSeqItem{.{ .sl = &sl_mm_85, .tokens = &tok1, .pos_start = pos, .do_sample = true, .is_decode = true }};
+        try std.testing.expect(!isForwardGraphRequired(false, false, &mm_tail, null, 4));
+    }
+    const mm_past = [_]types.BatchSeqItem{.{ .sl = &sl_mm_85, .tokens = &tok1, .pos_start = 88, .do_sample = true, .is_decode = true }};
+    try std.testing.expect(isForwardGraphRequired(false, false, &mm_past, null, 4));
+
+    // Mixed prefill (tokens.len=19) + decode (tokens.len=1), and Vision inject + decode, are exempt.
+    const mixed_big_pf = [_]types.BatchSeqItem{
+        .{ .sl = &sl_text, .tokens = &tok19, .pos_start = 0, .do_sample = false, .is_decode = false },
+        .{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true },
+    };
+    try std.testing.expect(!isForwardGraphRequired(false, false, &mixed_big_pf, null, 4));
+    const vis_inject_and_dec = [_]types.BatchSeqItem{
+        .{ .sl = &sl_mm_85, .tokens = &tok1, .pos_start = 1, .do_sample = false, .is_decode = false },
+        .{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true },
+    };
+    try std.testing.expect(!isForwardGraphRequired(false, false, &vis_inject_and_dec, null, 4));
+
+    // qsa_stage_active == true with a decode item is exempt.
+    try std.testing.expect(!isForwardGraphRequired(false, true, &text_dec, null, 4));
+
+    // Pure decode with has_qsa_ws == true or slot_idx >= 256 remains required.
+    try std.testing.expect(isForwardGraphRequired(true, false, &text_dec, null, 4));
+    const high_slot_dec = [_]types.BatchSeqItem{.{ .sl = &sl_slot256, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true }};
+    try std.testing.expect(isForwardGraphRequired(false, false, &high_slot_dec, null, 4));
 }
 
 test "computeQsaStageMode stages multi-row tails that exceed a shrunk non-spec ring" {
