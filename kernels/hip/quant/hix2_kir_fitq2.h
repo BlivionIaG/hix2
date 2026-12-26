@@ -601,7 +601,6 @@ __device__ __forceinline__ void fitq2_decode_tile_row(
             fitq2_v4_extract_coarse_general<(M::Wc > 16u)>(wc0, wc1, plan, raw_arr);
         }
 
-        const bool r_odd = ((r & 1u) != 0u);
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const uint32_t x = (M::L == 24u) ? (raw_arr[p] & 0x00FFFFFFu) : raw_arr[p];
@@ -622,7 +621,7 @@ __device__ __forceinline__ void fitq2_decode_tile_row(
             } else if constexpr (M::fBits == 2u) {
                 f = (wf_r >> (2 * p)) & 0x03030303u;
             } else if constexpr (M::fBits == 3u) {
-                f = fitq2_v4_fine_f3_t<static_cast<uint32_t>(p)>(wf_a, wf_b, wf_c, r_odd);
+                f = fitq2_v4_fine_f3(wf_a, wf_b, wf_c, r, static_cast<uint32_t>(p));
             } else if constexpr (M::fBits == 4u) {
                 const uint32_t wsrc = (p < 2) ? wf_a : wf_b;
                 f = (p & 1) ? ((wsrc >> 4) & 0x0F0F0F0Fu) : (wsrc & 0x0F0F0F0Fu);
