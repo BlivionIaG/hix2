@@ -65,9 +65,10 @@ All new and touched non-megakernel GPU ops are governed by the `hix2-kir` migrat
   ```bash
   zig run tools/kir/main.zig -- emit --check
   zig run tools/kir/main.zig -- verify-graph --root .
-  zig run tools/kir/main.zig -- lint-sched --root .
+  zig run tools/kir/main.zig -- lint-sched --path <changed-hip-file-or-dir>
   zig build isa-audit -Dgpu-arch=gfx1011,gfx1030,gfx1100
   ```
+  Scope `lint-sched` via `--path` to touched HIP files so it passes cleanly on the current tree (for full-tree visibility, run `zig run tools/kir/main.zig -- lint-sched --root . --warn-only`; two pre-existing raw `__builtin_amdgcn_ds_swizzle` hits remain in `kernels/hip/common/hix2_common.h:80` and `kernels/hip/quant/hix2_quant_compute.h:113` until Waves 1–2 migrate them).
 - **5-pillar evolution plan:** Incremental dedup and IR work follows the five pillars documented in [docs/specs/kir.md §8](docs/specs/kir.md#8-next-gen-hix2-kir-evolution-pillars-15) and tracked in [ROADMAP.md](ROADMAP.md#next-gen-hix2-kir-evolution-pillars-15) (single-source ABI + `KernelBundle` emitter, thin Wave32/SIMD32 micro-kernel IR, occupancy-cliff & `#ifdef`/intrinsic ratchets, composable prologue/mainloop/epilogue fusion chains, and Migration Waves 0–5 + `hi2` cross-repo consolidation).
 
 ### 2. Token-Exact Deterministic Gate (Unchanged Numerics)

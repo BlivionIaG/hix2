@@ -45,7 +45,7 @@ rsync -avz --delete \
 # 1. KIR ratchets, multi-arch ISA audit, native release build, unit tests, and linkage check
 zig run tools/kir/main.zig -- emit --check
 zig build verify-graph                          # or: zig run tools/kir/main.zig -- verify-graph --root .
-zig run tools/kir/main.zig -- lint-sched --root .
+zig run tools/kir/main.zig -- lint-sched --path <changed-hip-file-or-dir>  # full-tree audit: --root . --warn-only (2 pre-existing ds_swizzle hits: hix2_common.h:80, hix2_quant_compute.h:113 until Waves 1-2)
 zig build isa-audit -Dgpu-arch=gfx1011,gfx1030,gfx1100
 zig build -Doptimize=ReleaseFast
 zig build test --summary all

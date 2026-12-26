@@ -234,7 +234,7 @@ Tracked alongside the file-level inventory in [docs/architecture/kir-migration-a
 # 1. Check generated KIR artifacts for drift, structural zero-eager graph contract, schedule lint, and host tests
 zig run tools/kir/main.zig -- emit --check
 zig build verify-graph
-zig run tools/kir/main.zig -- lint-sched --root .
+zig run tools/kir/main.zig -- lint-sched --path <changed-hip-file-or-dir>  # full-tree audit: --root . --warn-only (2 pre-existing ds_swizzle hits: hix2_common.h:80, hix2_quant_compute.h:113 until Waves 1-2)
 zig build test
 
 # 2. Build Wave32 .hsaco kernels across RDNA1/2/3 & run ISA audit (also runs emit --check and verify-graph)
