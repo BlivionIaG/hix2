@@ -16,25 +16,33 @@ Hardware scope: **RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1100`
 - **Native FITQ 2.0 runtime & Qwen4 serving (`hix2#331`, `2524806e`):** `fitq2_quant.hsaco` Wave32 RDNA1/2/3 + `fitq2_metal.metallib` Metal 4/NAX + `hix2 test fitq2` + Qwen4 `fitq2_loader.zig`, `MoeExpertPager` offload, `unrot_out` / MTP wiring, and `vpage.zig` RDNA1 `<4 MiB` H2D split.
 - **Clean-room `O(1)` three-tier `KirKvO1` KV-cache (`hix2#332`, `b4047b83`):** Apache-2.0 Track 6 Phase 1 implementation inspired conceptually by open CLS / fast-weight / salience literature (zero code/prose/weights copied from `MITNC-1.0` sources), paired with `GDN`/`GDP` state, sparse indexers, and `kv_pager`/`radix_tree` escalation.
 - **OMP `19.8.12`, FreeHand & 6-family tool/reasoning (`hix2#335`, `55b4b03f`):** CORS preflight/response headers on Spotlight/Decisions/API routes, `/v1/systemone` & `/alpha/decisions` aliases, `/v1/models` capability metadata, and native tool/reasoning round-trips across all 6 chat families on `/v1/chat/completions` & `/v1/messages` (`docs/OMP_AND_FREEHAND.md`).
+- **ROCm `10.2.0` / `7.14` toolchain alignment (`hix2#337`, `63fe4c29`):** Aligned toolchain defaults across `CONTRIBUTING.md`, `build.zig`, `check_isa.py`, and `verify_isa.zig` (records LLVM version in `check_isa`, closes `#314`).
+- **Wave A — RDNA1 `--sdma` `<4 MiB` blit split & `hix2 init-config` (`hix2#340`, `7252a2ec`):** Routed `<4 MiB` staged H2D/D2H transfers on RDNA1 (`gfx101x`) onto fast compute blit while keeping `>=4 MiB` bulk transfers on SDMA, added `hix2 init-config <omp|freehand>`, and refreshed `ROADMAP.md`.
+- **Wave B — `hix2-kir` MALL cache-policy & Wave32 VGPR-budget primitives (`hix2#339`, `aea34b15`):** Exposed explicit non-temporal/SLC/DLC load hints and register-budget controls in `hix2-kir` with ISA lint/contract checks (`0v/0s` spills).
+- **Wave C — `HI2BLOB7` + `FITQ 2.0` Glimmer & `LFM3` SoloSpec (`hix2#342`, `537a5e35`):** Added `HI2BLOB7` and FITQ 2.0 loaders/dispatch for `Muse-Glimmer-1.5` and wired the `LFM3` SoloSpec `conv_all` hook.
+- **Wave D — EXLR8 v5 runtime kernels (`hix2#341`, `a4640288`):** Added EXLR8 v5 runtime HIP/Metal kernels, `qheal` overlay validation, and CPU oracle tests.
+- **Write-once RDNA1/2/3 portability layer (`hix2#344`, `e0c2a2ed`):** Unified RDNA1/2/3 portability helpers in `hix2-kir` and fixed `gfx1102`/`gfx1103` target specs.
+- **Unified GLP v1–v5 & native Activation-Space Programming (`hix2#343`, `8c4e165d`):** Unified GLP v1–v5 and added native ASP kernels on HIP + Metal.
+- **`FITQ 2.0` inference parity with `HI2 v6` (`hix2#336`, `e0110577`):** Tight arena sizing, resident `w2.out_signs`, exact `slab_bytes` H2D + outlier pinning, `cta_sk4`, `grouped_m4`, `splitk_reduce_unrot`, `swiglu_quant_a8_blk128_dual`, static 4 KiB cross-wave FWHT (`rot_in >= 256`), `bm64_bn128`, `moe_unrot_reduce`, and dual-stage `expert_pager` trim — **3-rig Stage B `262K` PASS**.
 
 ## Active Draft PRs & Feature Branches
 
-- **`#336` (`perf/fitq2-parity-with-hi2v6`, Draft):** FITQ 2.0 serving parity with HI2 v6 across RDNA1/2/3 & Metal (tight arena sizing, resident `w2.out_signs`, exact `slab_bytes` H2D + outlier pinning, `moe_unrot_reduce` fusion).
-- **`#337` (`fix/align-ci-rocm-toolchain-314`, Draft):** Align ROCm `10.2.0` / `7.14` toolchain defaults across `CONTRIBUTING.md`, `build.zig`, `check_isa.py`, and `verify_isa.zig` (closes `#314`).
 - **`#324` (`pr/ds41-tp4-offload-20261225`, Draft):** DeepSeek-V4.1 `TP=4` host-RAM expert offload for `4× V620`.
-- **`feat/qwen4-spotlight-head`:** Trained Qwen4 Spotlight sidecar head serving integration.
-
-## Active Roadmap Waves (A–D)
-
-- **Wave A — RDNA1 `--sdma` `<4 MiB` blit split, `hix2 init-config` & Roadmap (`feat/roadmap-sdma-split-init-config`):** Route `<4 MiB` staged H2D/D2H transfers on RDNA1 (`gfx101x`) onto fast compute blit while keeping `>=4 MiB` bulk transfers on SDMA (leaving `gfx1030`/`gfx1100` policy intact), add `hix2 init-config <omp|freehand>` atomic config generator, and refresh `ROADMAP.md`.
-- **Wave B — `hix2-kir` MALL cache-policy & register primitives (`feat/kir-mall-cache-register-primitives`):** Expose explicit non-temporal/SLC/DLC load hints and register-budget controls in `hix2-kir` so Wave32 kernels across RDNA1/2/3 preserve Infinity Cache residency and `0v/0s` spills without per-kernel inline asm.
-- **Wave C — EXLR8 v5 runtime kernels (`feat/exlr8-v5-runtime-kernels`):** Advance `#256` manifest/codebook loading to full v5 runtime kernels and `qheal` overlay validation.
-- **Wave D — Format & SoloSpec expansion (`feat/glimmer-hi2v7-fitq2-lfm3-solospec`):** Expand `HI2BLOB7` (`hix2#330`) and FITQ 2.0 Phase 2 (`Muse-Glimmer-1.5-30B-FITQ2-K6`, `NemoChonk-Flash-422B-FITQ2`) beyond `LFM3`/`Qwen4`, and wire `LFM3` `conv_all` SoloSpec hook.
+- **`#338` (Draft):** Trained Qwen4 Spotlight sidecar head serving integration.
+- **Wave E (`feat/fitq2-mistral5-loader-dedup`, Draft):** Shared `src/loader/fitq_loader_common.zig` across `qwen4`/`glimmer`/`mistral5`, native `Mistral-5` FITQ 2.0 loading & dispatch (`NemoChonk-Flash-422B-FITQ2`), and cross-model `#336` win propagation to `Muse-Glimmer-1.5` & `Mistral-5`.
 
 ## Remaining Performance & Parity Targets
 
+- **`FITQ 2.0` persistent decode/verify megakernel:** Fuse Q/K/V/GDN/MoE dispatch sequences across decode and MTP verify to cut host launch overhead and close remaining gap to `HI2 v6`.
+- **`FITQ 2.0` `bm64_bn128` accumulator redesign:** Lower Wave32 VGPR pressure in `bm64_bn128` prefill tiles to lift occupancy across RDNA1/2/3 (and verify spill-free `0v/0s` ISA).
+- **Wave E follow-ups:**
+  - Enable `.fitq2` in `src/cli/serve.zig` `runMistral5Serve` `can_offload_moe` gate after `#324`/`#338` land.
+  - Add fused `clamped_relu2_fitq2_quant_a8_blk128` (Mistral-5 uses `clamped_relu2`, not SwiGLU).
+  - Wire `split_k` + `splitk_reduce_unrot` on Mistral-5 & Muse-Glimmer-1.5 FITQ 2.0 dense projections.
+  - Optional FITQ 2.0 MTP/vision loading for Mistral-5 and Stage A/B GPU validation on `NemoChonk-Flash-422B-FITQ2` & `Muse-Glimmer-1.5-30B-FITQ2-K6`.
+  - Fix pre-existing macOS ASLR address-order assertion flake in `src/model/qwen4/fitq_loader.zig:973` (`d2_tbl[eid].out_signs_va > d2_tbl[eid].sign_in_va`).
 - **`dsv41_megakernel` beat-AQL & default-ON:** Close remaining `m=1` P2P and `m=6` `moe_w13+w2` gaps past `#328`, then flip default ON with `262K` receipts.
 - **HI2 v7 (Full KFC default, `BlivionIaG/hi2#167`):** Beat rate-matched `v6.2` at every bpw tier across `LFM3-1.7B`, `Qwen3.5-9B`, and `Muse-Glimmer-1.5-30B`.
 - **TrellisMX R5 (`1,187 → 1,800+ tok/s` prefill, `55 → 75+ tok/s` decode):** Remove remaining EP skew & `qkv+ffn_sh` floor, cut `m=5` DSpark verify ALU cost.
-- **`hix2-kir` Kernel & Loader Deduplication:** Consolidate remaining shared cores (`fitq_loader`+`fitq2_loader`, `hix2_kir_{persistent,collectives,tiles,quant}.h`, `hix2_metal_{common,nax,tiles}.h`).
+- **`hix2-kir` Kernel & Loader Deduplication:** Consolidate remaining shared cores (`hix2_kir_{persistent,collectives,tiles,quant}.h`, `hix2_metal_{common,nax,tiles}.h`).
 - **Metal / NAX & CPU SIMD parity:** Propagate verified RDNA1/2/3 kernel, caching, and speculation wins to Apple Silicon (`M4 Pro` / `M5 Ultra` Metal 4 / NAX) and `--backend cpu` (`AVX-512` / `AVX2` / `NEON`).
