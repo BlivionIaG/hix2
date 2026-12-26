@@ -865,6 +865,61 @@ test "spec validation rejects reserved target keywords and normalized bundle col
             .{ .module = "fooBar", .kernels = &.{.{ .field_name = "b", .symbol = "sym_b" }} },
         },
     }));
+
+    // Collisions between ABI structs, generated <Pascal>Bundle constants, and metadata names.
+    for (spec.EMITTED_ZIG_METADATA_NAMES) |meta_name| {
+        try std.testing.expectError(error.DuplicateZigDeclaration, spec.validatePackage(.{
+            .name = "collide_meta",
+            .include_guard = "HIX2_COLLIDE_META_H",
+            .structs = &.{.{
+                .name = meta_name,
+                .expected_size = 4,
+                .fields = &.{.{ .name = "v", .ty = .u32 }},
+            }},
+            .bundles = &.{},
+        }));
+    }
+    try std.testing.expect(spec.bundleConstMatchesName("foo", "FooBundle"));
+    try std.testing.expect(spec.bundleConstMatchesName("foo_bar", "FooBarBundle"));
+    try std.testing.expect(!spec.bundleConstMatchesName("foo_bar", "FooBundle"));
+
+    try std.testing.expectError(error.DuplicateZigDeclaration, spec.validatePackage(.{
+        .name = "collide_struct_bundle",
+        .include_guard = "HIX2_COLLIDE_STRUCT_BUNDLE_H",
+        .structs = &.{.{
+            .name = "FooBundle",
+            .expected_size = 4,
+            .fields = &.{.{ .name = "v", .ty = .u32 }},
+        }},
+        .bundles = &.{
+            .{ .module = "foo", .kernels = &.{.{ .field_name = "run", .symbol = "hix2_foo" }} },
+        },
+    }));
+    try std.testing.expectError(error.DuplicateZigDeclaration, spec.validatePackage(.{
+        .name = "collide_struct_snake_bundle",
+        .include_guard = "HIX2_COLLIDE_STRUCT_SNAKE_BUNDLE_H",
+        .structs = &.{.{
+            .name = "FooBarBundle",
+            .expected_size = 4,
+            .fields = &.{.{ .name = "v", .ty = .u32 }},
+        }},
+        .bundles = &.{
+            .{ .module = "foo_bar", .kernels = &.{.{ .field_name = "run", .symbol = "hix2_foo_bar" }} },
+        },
+    }));
+    // Non-colliding struct/bundle pair remains valid.
+    try spec.validatePackage(.{
+        .name = "no_collide_bundle",
+        .include_guard = "HIX2_NO_COLLIDE_BUNDLE_H",
+        .structs = &.{.{
+            .name = "FooBundle",
+            .expected_size = 4,
+            .fields = &.{.{ .name = "v", .ty = .u32 }},
+        }},
+        .bundles = &.{
+            .{ .module = "bar", .kernels = &.{.{ .field_name = "run", .symbol = "hix2_bar" }} },
+        },
+    });
 }
 
 test "emitMetalHeader rejects unsupported f64 fields" {

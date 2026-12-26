@@ -149,6 +149,7 @@ pub const SpecError = error{
     DuplicateKernelSymbol,
     DuplicateStructName,
     DuplicateBundleModule,
+    DuplicateZigDeclaration,
     UnknownBundleStruct,
     OutOfMemory,
 };
@@ -221,6 +222,28 @@ pub fn pascalNamesEqual(a: []const u8, b: []const u8) bool {
         ia += 1;
         ib += 1;
     }
+}
+
+/// Top-level declarations unconditionally emitted by `abi_emit.emitZigSource`.
+pub const EMITTED_ZIG_METADATA_NAMES = [_][]const u8{
+    "KernelEntryMeta",
+    "BundleMeta",
+    "ALL_BUNDLES",
+};
+
+pub fn isEmittedZigMetadataName(name: []const u8) bool {
+    for (EMITTED_ZIG_METADATA_NAMES) |reserved| {
+        if (std.mem.eql(u8, name, reserved)) return true;
+    }
+    return false;
+}
+
+/// Returns true iff `ident` equals the emitted Zig bundle constant name `<Pascal(module)>Bundle`.
+pub fn bundleConstMatchesName(module: []const u8, ident: []const u8) bool {
+    const suffix = "Bundle";
+    if (ident.len < suffix.len) return false;
+    if (!std.mem.endsWith(u8, ident, suffix)) return false;
+    return pascalNamesEqual(module, ident[0 .. ident.len - suffix.len]);
 }
 
 pub fn alignUp(val: usize, alignment: usize) usize {
@@ -314,6 +337,7 @@ pub fn validatePackage(pkg: AbiPackageSpec) SpecError!void {
 
     for (pkg.structs, 0..) |s, i| {
         _ = try computeStructLayout(s);
+        if (isEmittedZigMetadataName(s.name)) return error.DuplicateZigDeclaration;
         for (pkg.structs[0..i]) |prev| {
             if (std.mem.eql(u8, prev.name, s.name)) return error.DuplicateStructName;
         }
@@ -321,6 +345,12 @@ pub fn validatePackage(pkg: AbiPackageSpec) SpecError!void {
 
     for (pkg.bundles, 0..) |b, i| {
         try validateBundle(b);
+        for (EMITTED_ZIG_METADATA_NAMES) |meta_name| {
+            if (bundleConstMatchesName(b.module, meta_name)) return error.DuplicateZigDeclaration;
+        }
+        for (pkg.structs) |s| {
+            if (bundleConstMatchesName(b.module, s.name)) return error.DuplicateZigDeclaration;
+        }
         for (pkg.bundles[0..i]) |prev| {
             if (std.mem.eql(u8, prev.module, b.module) or pascalNamesEqual(prev.module, b.module)) {
                 return error.DuplicateBundleModule;
