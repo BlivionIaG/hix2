@@ -229,6 +229,10 @@ pub const GlimmerEngine = struct {
         return !kvo1_slot_active;
     }
 
+    pub fn shouldRunSoloSpecForSlot(allow_solospec: bool, kvo1_slot_active: bool) bool {
+        return allow_solospec and canSpeculateWithKvO1(kvo1_slot_active);
+    }
+
     pub const KvO1AdmissionPlan = struct {
         kept_prefix: usize,
         kvo1_restored_pos: usize,
@@ -646,8 +650,9 @@ pub const GlimmerEngine = struct {
         const n = dec_slots.len;
         if (n == 0) return;
 
-        // One-Pass SoloSpec runs strictly when c=1 with zero concurrent/waiting work.
-        if (n == 1 and allow_solospec) {
+        // One-Pass SoloSpec runs strictly when c=1 with zero concurrent/waiting work
+        // and KirKvO1 is inactive/escalated (so Tier 1 state never goes stale across accepted tokens).
+        if (n == 1 and shouldRunSoloSpecForSlot(allow_solospec, self.isKvO1ActiveForSlot(dec_slots[0].slot_idx))) {
             if (self.solospec) |*ss| {
                 const sl = dec_slots[0];
                 const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
@@ -683,7 +688,7 @@ pub const GlimmerEngine = struct {
 
         // When DFlash-2 is attached, c=1 decode is running, and enough KV blocks are available,
         // execute speculative block verification.
-        if (n == 1 and allow_dflash) {
+        if (n == 1 and allow_dflash and canSpeculateWithKvO1(self.isKvO1ActiveForSlot(dec_slots[0].slot_idx))) {
             if (self.df2) |*df| {
                 const sl = dec_slots[0];
                 if (self.dflashBlockLookahead(sl) != null) {
@@ -1109,6 +1114,10 @@ test "glimmer KirKvO1 cache salt isolation, spec gating, and decode slot partiti
 
     try std.testing.expect(!GlimmerEngine.canSpeculateWithKvO1(true));
     try std.testing.expect(GlimmerEngine.canSpeculateWithKvO1(false));
+    try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(true, true));
+    try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(false, true));
+    try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(false, false));
+    try std.testing.expect(GlimmerEngine.shouldRunSoloSpecForSlot(true, false));
 
     var s0: usize = 0;
     var s1: usize = 1;
