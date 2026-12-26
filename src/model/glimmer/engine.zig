@@ -563,6 +563,11 @@ pub const GlimmerEngine = struct {
         }
     }
 
+    fn isKvO1Tier0Mode(self: *const GlimmerEngine) bool {
+        const ko = if (self.rn.kv_o1) |*k| k else return false;
+        return ko.opts.mode == .active_fuse;
+    }
+
     fn runPrefillChunk(self: *GlimmerEngine, sl: *Slot, chunk_cap: u32) !void {
         const start = sl.processed_pos;
         const rem = sl.prefill_len - start;
@@ -574,7 +579,7 @@ pub const GlimmerEngine = struct {
         const is_last = (start + chunk == sl.prefill_len);
         const emit_first_tok = is_last and (sl.generated_count == 0);
         const kvo1_active = self.isKvO1ActiveForSlot(sl.slot_idx);
-        const need_df_aux: bool = if (canSpeculateWithKvO1(kvo1_active)) (if (self.df2) |*d|
+        const need_df_aux: bool = if (canSpeculateWithKvO1(kvo1_active or self.isKvO1Tier0Mode())) (if (self.df2) |*d|
             (start + chunk > sl.prefill_len -| d.cfg.sliding_window)
         else
             false) else false;
@@ -618,7 +623,7 @@ pub const GlimmerEngine = struct {
     }
 
     fn dflashBlockLookahead(self: *const GlimmerEngine, sl: *const Slot) ?u32 {
-        if (!canSpeculateWithKvO1(self.isKvO1ActiveForSlot(sl.slot_idx))) return null;
+        if (!canSpeculateWithKvO1(self.isKvO1ActiveForSlot(sl.slot_idx) or self.isKvO1Tier0Mode())) return null;
         const df = &(self.df2 orelse return null);
         const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
         const df_synced_ok = sl.history.items.len <= df.slots[sl.slot_idx].synced_pos + 1;

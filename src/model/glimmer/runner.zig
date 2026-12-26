@@ -221,7 +221,11 @@ pub const Runner = struct {
         const specs = types.buildKvLayerSpecs(&w.mc, &specs_buf);
         const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
         const kv_est = types.estimateKvBytesWithO1(&w.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
-        const eff_global_blocks: u32 = if (is_kvo1_tier0) kv_est.global_blocks else @max(kv_est.global_blocks, kv_global_blocks);
+        const eff_global_blocks: u32 = resolvePagerPoolBlocks(
+            specs,
+            ecfg.max_active_seqs,
+            if (is_kvo1_tier0) kv_est.global_blocks else @max(kv_est.global_blocks, kv_global_blocks),
+        );
         const pager_max_seq_len: usize = if (is_kvo1_tier0)
             @as(usize, kv_est.per_seq_global_blocks) * types.KV_BLOCK_SIZE
         else
@@ -1983,6 +1987,26 @@ pub const Runner = struct {
         }
     }
 
+    pub fn resolvePagerPoolBlocks(
+        specs: []const kv_pager.KvLayerSpec,
+        max_active_seqs: usize,
+        global_blocks: u32,
+    ) u32 {
+        var min_swa_blocks: u64 = 0;
+        const seqs: u64 = @max(max_active_seqs, 1);
+        for (specs) |sp| {
+            if (sp.window > 0) {
+                const max_l = std.math.divCeil(u64, sp.window, types.KV_BLOCK_SIZE) catch 1;
+                min_swa_blocks = @max(min_swa_blocks, seqs * max_l);
+            }
+        }
+        return @max(global_blocks, @as(u32, @intCast(min_swa_blocks)));
+    }
+
+    pub fn shouldUseTier0Pos(configured_mode: kv_o1_mod.KvO1Mode) bool {
+        return configured_mode == .active_fuse;
+    }
+
     pub fn resolveKvO1ModeForStep(
         slot_mode: kv_o1_mod.KvO1Mode,
         allow_kvo1: bool,
@@ -2037,10 +2061,11 @@ pub const Runner = struct {
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0) return;
 
-        // In `.active_fuse` Tier-0 mode there is no `max_seq_len` backing pool, so escalated slots
-        // remain on bounded compact addressing: `drainKvO1OverflowBlocks` keeps up to
-        // `tier0_reserve_blocks` with Tier 1 frozen, then drops oldest eligible blocks without fusion.
-        const use_tier0_pos: bool = (self.kv_o1 != null and self.kv_o1.?.opts.mode == .active_fuse and capture_aux_vas == null);
+        // In `.active_fuse` Tier-0 mode there is no `max_seq_len` backing pool, so EVERY step
+        // (including escalated slots and any `capture_aux_vas` DFlash capture) MUST stay on
+        // bounded compact addressing: `drainKvO1OverflowBlocks` keeps up to `tier0_reserve_blocks`
+        // with Tier 1 frozen, then drops oldest eligible blocks without fusion.
+        const use_tier0_pos: bool = shouldUseTier0Pos(if (self.kv_o1) |*ko| ko.opts.mode else .off);
         const tier0_pos_start: u32 = if (use_tier0_pos) self.kv_o1.?.activeLogicalTokens(seq_idx) else pos_start;
         try self.ensureKvRangeForStep(seq_idx, pos_start, tier0_pos_start, m_tokens, use_tier0_pos);
         try self.kv_pager.syncTablesToDevice(self.device, &self.arena_kv);
@@ -2542,6 +2567,31 @@ test "Runner resolveKvO1ModeForStep gates off aux capture and disallowed specula
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.off, true, false));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.shadow_observe, Runner.resolveKvO1ModeForStep(.shadow_observe, true, false));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.active_fuse, Runner.resolveKvO1ModeForStep(.active_fuse, true, false));
+}
+
+test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors pager pool to SWA ring" {
+    // Regression for PRRT_kwDOWFp85c7JG9r4: active_fuse keeps compact Tier-0 addressing
+    // regardless of whether capture_aux_vas is populated (e.g. DFlash verify after escalation).
+    try std.testing.expect(Runner.shouldUseTier0Pos(.active_fuse));
+    try std.testing.expect(!Runner.shouldUseTier0Pos(.shadow_observe));
+    try std.testing.expect(!Runner.shouldUseTier0Pos(.off));
+    try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.active_fuse, true, true));
+
+    // Regression for PRRT_kwDOWFp85c7JHPTh: --kv-o1-budget 256 with max_active_seqs=1 and
+    // chunk=512 yields only 50 Tier-0 global blocks, while Glimmer SWA-2048 (+512 margin)
+    // requires 160 ring blocks/seq. Floor shared KvPager pool size to the SWA requirement.
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
+    const specs = types.buildKvLayerSpecs(&mc, &specs_buf);
+    const ko_256 = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 256);
+    const kv_est = types.estimateKvBytesWithO1(&mc, .int8_per32, 262_144, 1, ko_256, 512);
+    try std.testing.expectEqual(@as(u32, 50), kv_est.global_blocks);
+    const floored_1 = Runner.resolvePagerPoolBlocks(specs, 1, kv_est.global_blocks);
+    try std.testing.expectEqual(@as(u32, 160), floored_1);
+    const floored_2 = Runner.resolvePagerPoolBlocks(specs, 2, kv_est.global_blocks);
+    try std.testing.expectEqual(@as(u32, 320), floored_2);
+    // Larger Tier-0 pools are not shrunk.
+    try std.testing.expectEqual(@as(u32, 400), Runner.resolvePagerPoolBlocks(specs, 1, 400));
 }
 
 fn metalTestDetF32(seed: u64, idx: usize, amp: f32) f32 {

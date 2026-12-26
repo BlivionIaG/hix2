@@ -1275,6 +1275,18 @@ pub const Runner = struct {
         return ko.opts.mode == .active_fuse;
     }
 
+    pub fn shouldObserveShadowStep(
+        configured_mode: kv_o1_mod.KvO1Mode,
+        n_seqs: usize,
+        m_tokens: u32,
+        max_delta_tokens: u64,
+    ) bool {
+        return configured_mode == .shadow_observe and
+            n_seqs == 1 and
+            m_tokens > 0 and
+            @as(u64, m_tokens) <= max_delta_tokens;
+    }
+
     pub fn rankLogicalPos(rk: *const RankState, sl: *const types.SeqSlot) u32 {
         if (rk.kv_o1) |*ko| {
             if (ko.opts.mode == .active_fuse) return ko.activeLogicalTokens(sl.slot_idx);
@@ -2229,7 +2241,18 @@ pub const Runner = struct {
                 try self.device.submitKernelEx(rk.q, k_mqa_pf, .{ (dsa.n_q_local + 3) / 4, sm, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pf_a), null, commit_opts);
             }
             if (rk.kv_o1) |*ko| {
-                if (ko.effectiveModeForSlot(sl.slot_idx) == .active_fuse) {
+                const slot_mode = ko.effectiveModeForSlot(sl.slot_idx);
+                if (slot_mode == .shadow_observe and shouldObserveShadowStep(ko.opts.mode, seqs.len, sm, ko.maxDeltaTokensPerStep())) {
+                    try ko.submitDeltaUpdateLayer(
+                        rk.q,
+                        sl.slot_idx,
+                        pool_idx,
+                        rk.scratch.dsa_k.va + @as(u64, seq_tok_off) * hd * 2,
+                        rk.scratch.dsa_v.va + @as(u64, seq_tok_off) * hd * 2,
+                        sm,
+                        pipe_opts,
+                    );
+                } else if (slot_mode == .active_fuse) {
                     const has_tier1 = if (ko.slots[sl.slot_idx].tier0) |*tr| tr.evicted_blocks > 0 else false;
                     if (has_tier1) {
                         try ko.submitQueryFuseRows(
@@ -3527,6 +3550,7 @@ pub const Runner = struct {
         const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
         var base_gkey: ?GraphKey = null;
         var seg_replayed: bool = false;
+        var kvo1_shadow_replayed: bool = false;
         if (eff_capture_sink != null and is_decode and seqs.len >= 1) {
             var max_pos: u32 = 0;
             for (seqs, toks_per_seq) |sl, ts| {
@@ -3556,7 +3580,15 @@ pub const Runner = struct {
                 opt_steer,
                 &seg_replayed,
             );
-            if (seg_replayed and !use_split_graph) return;
+            kvo1_shadow_replayed = seg_replayed;
+            if (seg_replayed and !use_split_graph) {
+                if (self.ranks[0].kv_o1) |*ko0| {
+                    if (ko0.opts.mode == .shadow_observe) {
+                        try self.finishKvO1ShadowStep(seqs, toks_per_seq, want_logits, true);
+                    }
+                }
+                return;
+            }
         }
 
         // 1) Initialize wide residual streams from (optionally vocab-sharded) tok_embeddings
@@ -4405,13 +4437,64 @@ pub const Runner = struct {
                 try self.drainKvO1OverflowBlocks(sl);
             }
         } else if (self.ranks[0].kv_o1 != null and self.ranks[0].kv_o1.?.opts.mode == .shadow_observe) {
-            for (seqs, toks_per_seq) |sl, ts| {
-                const sm: u32 = @intCast(ts.len);
-                for (self.ranks) |*rk| {
-                    const ko = &rk.kv_o1.?;
-                    ko.slots[sl.slot_idx].tokens_seen += sm;
-                    ko.total_tokens_observed += sm;
+            try self.finishKvO1ShadowStep(seqs, toks_per_seq, want_logits, kvo1_shadow_replayed);
+        }
+    }
+
+    fn finishKvO1ShadowStep(
+        self: *Runner,
+        seqs: []const *types.SeqSlot,
+        toks_per_seq: []const []const u32,
+        want_logits: bool,
+        replayed: bool,
+    ) !void {
+        const w = self.ranks.len;
+        const vocab_u32 = self.ranks[0].w.mc.vocab_size;
+        const ko0_ref = &self.ranks[0].kv_o1.?;
+        const observe_single = shouldObserveShadowStep(
+            ko0_ref.opts.mode,
+            seqs.len,
+            if (seqs.len == 1) @intCast(toks_per_seq[0].len) else 0,
+            ko0_ref.maxDeltaTokensPerStep(),
+        );
+        if (observe_single) {
+            const sl0 = seqs[0];
+            const ts0 = toks_per_seq[0];
+            const sm0: u32 = @intCast(ts0.len);
+            const score_sal = want_logits and w == 1;
+            const n_logit_rows: u32 = if (score_sal) 1 else 0;
+            if (score_sal and self.ranks[0].kv_o1.?.isSlotActive(sl0.slot_idx)) {
+                const rk0 = &self.ranks[0];
+                try rk0.kv_o1.?.submitScoreSalience(
+                    rk0.q,
+                    sl0.slot_idx,
+                    rk0.scratch.logits.va,
+                    1,
+                    vocab_u32,
+                    vocab_u32,
+                    0,
+                    0,
+                    .{ .barrier = true },
+                );
+            }
+            try self.syncAll();
+            for (self.ranks) |*rk| {
+                const ko = &rk.kv_o1.?;
+                if (replayed) {
+                    // `submitScoreSalience` already incremented `total_salience_scores` when run outside the graph.
+                    ko.recordGraphReplayEx(.shadow_observe, sm0, false, false);
                 }
+                const rk_logit_rows: u32 = if (rk.rank == 0) n_logit_rows else 0;
+                _ = try ko.syncStepTelemetry(sl0.slot_idx, ts0, sm0, rk_logit_rows);
+            }
+            return;
+        }
+        for (seqs, toks_per_seq) |sl, ts| {
+            const sm: u32 = @intCast(ts.len);
+            for (self.ranks) |*rk| {
+                const ko = &rk.kv_o1.?;
+                ko.slots[sl.slot_idx].tokens_seen += sm;
+                ko.total_tokens_observed += sm;
             }
         }
     }
@@ -5743,4 +5826,14 @@ test "mistral5 selectV6DenseBn128Kernel handles generic non-SoA, cid9, and blk_k
     var d_cid12 = d0;
     d_cid12.uniform_cid = 12;
     try std.testing.expectEqual(@as(?Mistral5Bn128Sel, null), selectV6DenseBn128Kernel(&k, &d_cid12, 24, false));
+}
+
+test "mistral5 shouldObserveShadowStep gates real shadow telemetry cleanly" {
+    try std.testing.expect(Runner.shouldObserveShadowStep(.shadow_observe, 1, 1, 512));
+    try std.testing.expect(Runner.shouldObserveShadowStep(.shadow_observe, 1, 512, 512));
+    try std.testing.expect(!Runner.shouldObserveShadowStep(.shadow_observe, 1, 0, 512));
+    try std.testing.expect(!Runner.shouldObserveShadowStep(.shadow_observe, 1, 513, 512));
+    try std.testing.expect(!Runner.shouldObserveShadowStep(.shadow_observe, 2, 2, 512));
+    try std.testing.expect(!Runner.shouldObserveShadowStep(.active_fuse, 1, 1, 512));
+    try std.testing.expect(!Runner.shouldObserveShadowStep(.off, 1, 1, 512));
 }
