@@ -2459,6 +2459,8 @@ fn testFitq2V4AnyMixedMoeSuite(
         for ([_]struct { kern: hal.KernelDesc, kern_hi: hal.KernelDesc, nt: u32 }{
             .{ .kern = fk.v4_lo.gemv_a8_grouped, .kern_hi = fk.v4_hi.gemv_a8_grouped, .nt = 64 },
             .{ .kern = fk.v4_lo.gemv_a8_cta_sk4_grouped, .kern_hi = fk.v4_hi.gemv_a8_cta_sk4_grouped, .nt = 256 },
+            .{ .kern = fk.v4_lo.gemv_a8_grouped_m4, .kern_hi = fk.v4_hi.gemv_a8_grouped_m4, .nt = 64 },
+            .{ .kern = fk.v4_lo.gemv_a8_cta_sk4_grouped_m4, .kern_hi = fk.v4_hi.gemv_a8_cta_sk4_grouped_m4, .nt = 256 },
         }) |gk| {
             try device.submitKernel(q, gk.kern, .{ (n_rows + 63) / 64, n_uniq, 1 }, .{ gk.nt, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
             try device.submitKernel(q, gk.kern_hi, .{ (n_rows + 63) / 64, n_uniq, 1 }, .{ gk.nt, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
@@ -2554,6 +2556,8 @@ fn testFitq2V4AnyMixedMoeSuite(
         for ([_]struct { kern: hal.KernelDesc, kern_hi: hal.KernelDesc, nt: u32 }{
             .{ .kern = fk.v4_lo.gemv_a8_grouped, .kern_hi = fk.v4_hi.gemv_a8_grouped, .nt = 64 },
             .{ .kern = fk.v4_lo.gemv_a8_cta_sk4_grouped, .kern_hi = fk.v4_hi.gemv_a8_cta_sk4_grouped, .nt = 256 },
+            .{ .kern = fk.v4_lo.gemv_a8_grouped_m4, .kern_hi = fk.v4_hi.gemv_a8_grouped_m4, .nt = 64 },
+            .{ .kern = fk.v4_lo.gemv_a8_cta_sk4_grouped_m4, .kern_hi = fk.v4_hi.gemv_a8_cta_sk4_grouped_m4, .nt = 256 },
         }) |gk| {
             try device.submitKernel(q, gk.kern, .{ (n_rows + 63) / 64, 2, 1 }, .{ gk.nt, 1, 1 }, 0, std.mem.asBytes(&g8_args), null);
             try device.submitKernel(q, gk.kern_hi, .{ (n_rows + 63) / 64, 2, 1 }, .{ gk.nt, 1, 1 }, 0, std.mem.asBytes(&g8_args), null);

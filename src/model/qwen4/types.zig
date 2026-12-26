@@ -502,6 +502,16 @@ pub const FitqCodeKernels = struct {
     gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     has_m4_m8: bool = false,
     has_bm64_bn128: bool = false,
+
+    /// Selects the grouped GEMV kernel for FITQ1/FITQ2 without ever returning
+    /// an unresolved FITQ2-only `_m4` variant on FITQ1 (`has_m4_m8 == false`).
+    pub fn selectGroupedKernel(self: FitqCodeKernels, is_fitq2: bool, use_sk4: bool, m_tokens: u32) hal.KernelDesc {
+        const use_m4 = is_fitq2 and self.has_m4_m8 and m_tokens <= 4;
+        if (use_m4) {
+            return if (use_sk4) self.gemv_a8_cta_sk4_grouped_m4 else self.gemv_a8_grouped_m4;
+        }
+        return if (use_sk4) self.gemv_a8_cta_sk4_grouped else self.gemv_a8_grouped;
+    }
 };
 
 pub const FitqKernels = struct {
@@ -2937,4 +2947,31 @@ test "verifyBucketLen uses <= 4 buckets and keeps Qwen4GraphKey bounded" {
 
 test {
     _ = dense_gemm;
+}
+
+test "FitqCodeKernels.selectGroupedKernel keeps FITQ1 on resolved grouped kernels" {
+    const k_g = hal.KernelDesc{ .module_idx = 0, .symbol_ptr = 0x101, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+    const k_sk = hal.KernelDesc{ .module_idx = 0, .symbol_ptr = 0x102, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+    const k_g_m4 = hal.KernelDesc{ .module_idx = 0, .symbol_ptr = 0x201, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+    const k_sk_m4 = hal.KernelDesc{ .module_idx = 0, .symbol_ptr = 0x202, .kernarg_size = 64, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+
+    const fitq1 = FitqCodeKernels{
+        .gemv_a8_grouped = k_g,
+        .gemv_a8_cta_sk4_grouped = k_sk,
+    };
+    try std.testing.expectEqual(@as(u64, 0x101), fitq1.selectGroupedKernel(false, false, 1).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x102), fitq1.selectGroupedKernel(false, true, 4).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x102), fitq1.selectGroupedKernel(true, true, 4).symbol_ptr);
+
+    const fitq2 = FitqCodeKernels{
+        .gemv_a8_grouped = k_g,
+        .gemv_a8_cta_sk4_grouped = k_sk,
+        .gemv_a8_grouped_m4 = k_g_m4,
+        .gemv_a8_cta_sk4_grouped_m4 = k_sk_m4,
+        .has_m4_m8 = true,
+    };
+    try std.testing.expectEqual(@as(u64, 0x102), fitq2.selectGroupedKernel(false, true, 4).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x201), fitq2.selectGroupedKernel(true, false, 4).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x202), fitq2.selectGroupedKernel(true, true, 4).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x101), fitq2.selectGroupedKernel(true, false, 5).symbol_ptr);
 }

@@ -1773,7 +1773,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
     G_CPTR(Hix2MoeUniqueGroup) grp = reinterpret_cast<G_CPTR(Hix2MoeUniqueGroup)>(args.groups_va) + g_idx;
     const uint32_t eid = hix2_readfirst_u32(grp->eid);
     const uint32_t m_cnt_raw = hix2_readfirst_u32(grp->count);
-    const uint32_t m_cnt = (m_cnt_raw < MMax) ? m_cnt_raw : MMax;
+    const uint32_t m_cnt = (m_cnt_raw < 8u) ? m_cnt_raw : 8u;
     if (static_cast<int32_t>(eid) < 0 || m_cnt == 0u) return;
 
     G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va) + eid;
@@ -1800,7 +1800,9 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
     __shared__ float lds_acc_buf[(CtaSk > 1u) ? (CtaSk * 2u * MChunk * 32u) : 1u];
     float* lds_acc_ptr = (CtaSk > 1u) ? lds_acc_buf : nullptr;
 
+    constexpr uint32_t kSecondShift = (MChunk == 4u) ? 0u : 16u;
     uint32_t m_off = 0u;
+    #pragma unroll 1
     do {
         const uint32_t rem = m_cnt - m_off;
         const uint32_t c_cnt = (rem < MChunk) ? rem : MChunk;
@@ -1820,7 +1822,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
             const uint32_t raw_hi = (args.x_is_pid != 0u)
                 ? hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[1])
                 : hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->xrow)[1]);
-            xr_lo = raw_hi >> 16;
+            xr_lo = raw_hi >> kSecondShift;
         }
         if constexpr (MChunk > 4u) {
             asm volatile("" : "+v"(xr_lo), "+v"(xr_hi));
@@ -1844,7 +1846,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
             if (sk_part == 0u && tile_valid && col < args.out_stride) {
                 const uint32_t op_lo = (m_off == 0u)
                     ? hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[0])
-                    : (hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[1]) >> 16);
+                    : (hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[1]) >> kSecondShift);
                 const uint32_t op_hi = (MChunk > 4u && m_off == 0u)
                     ? hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[1])
                     : 0u;
@@ -1866,7 +1868,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
         } else {
             const uint32_t op_lo = (m_off == 0u)
                 ? hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[0])
-                : (hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[1]) >> 16);
+                : (hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[1]) >> kSecondShift);
             const uint32_t op_hi = (MChunk > 4u && m_off == 0u)
                 ? hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[1])
                 : 0u;
@@ -1875,11 +1877,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
                 c_cnt, 0u, op_lo, op_hi, tile_valid, col, sk_part, half, lane);
         }
 
-        if constexpr (MMax <= MChunk) {
-            break;
-        } else {
-            m_off += MChunk;
-        }
+        m_off += MChunk;
     } while (m_off < m_cnt);
 }
 
@@ -2272,12 +2270,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         } smem_bn128;
 
         if constexpr (BN == 128u) {
-            const Fitq2LanePlan dec_plan = (!M::isPlain8)
-                ? (fitq2_is_v4_template<CodeId>()
-                    ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
-                    : fitq2_make_lane_plan<CodeId>(dec_r, dec_half))
-                : Fitq2LanePlan{0u, 0u};
-
             auto stage_stage = [&](uint32_t st_idx, uint32_t kt_base, uint32_t kb_kt_end) __attribute__((always_inline)) {
                 const uint32_t n_kt = ((kb_kt_end - kt_base) < 4u) ? (kb_kt_end - kt_base) : 4u;
                 const uint32_t n_kw = n_kt * 4u;
@@ -2292,6 +2284,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 smem_bn128.pipe.s_a[st_idx][x_kw4 + 1u][x_tm] = xv.y;
                 smem_bn128.pipe.s_a[st_idx][x_kw4 + 2u][x_tm] = xv.z;
                 smem_bn128.pipe.s_a[st_idx][x_kw4 + 3u][x_tm] = xv.w;
+                __builtin_amdgcn_sched_barrier(0);
 
                 if constexpr (M::isPlain8) {
                     #pragma unroll 1
@@ -2309,8 +2302,12 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         smem_bn128.pipe.lds_w[st_idx][p8_kw4 + 1u][p8_rr] = wv.y ^ 0x80808080u;
                         smem_bn128.pipe.lds_w[st_idx][p8_kw4 + 2u][p8_rr] = wv.z ^ 0x80808080u;
                         smem_bn128.pipe.lds_w[st_idx][p8_kw4 + 3u][p8_rr] = wv.w ^ 0x80808080u;
+                        __builtin_amdgcn_sched_barrier(0);
                     }
                 } else {
+                    const Fitq2LanePlan dec_plan = fitq2_is_v4_template<CodeId>()
+                        ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
+                        : fitq2_make_lane_plan<CodeId>(dec_r, dec_half);
                     #pragma unroll 1
                     for (uint32_t pass = 0u; pass < 2u; ++pass) {
                         const uint32_t tile_loc = pass * 4u + hw_tile_loc;
@@ -2330,6 +2327,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         smem_bn128.pipe.lds_w[st_idx][dec_kw0 + 1u][dec_col_lds] = q[1];
                         smem_bn128.pipe.lds_w[st_idx][dec_kw0 + 2u][dec_col_lds] = q[2];
                         smem_bn128.pipe.lds_w[st_idx][dec_kw0 + 3u][dec_col_lds] = q[3];
+                        __builtin_amdgcn_sched_barrier(0);
                     }
                 }
             };
@@ -2347,7 +2345,8 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
             for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
                 const uint32_t kt_b = kb * 8u;
                 const uint32_t kt_e = ((kt_b + 8u) < k_tiles) ? (kt_b + 8u) : k_tiles;
-                const bool has_next_kb = (kb + 1u) < kb_end;
+                const uint32_t nkb_b = (kb + 1u) * 8u;
+                const bool has_next_kb = ((kb + 1u) < kb_end) && (nkb_b < k_tiles);
                 int32_t acc[8][4] = {};
 
                 #pragma unroll 1
@@ -2356,19 +2355,16 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     const uint32_t n_kw_step = n_kt_step * 4u;
                     const uint32_t next_kt0 = kt0 + 4u;
                     const uint32_t next_st = st ^ 1u;
-                    bool staged_next = false;
-                    if (next_kt0 < kt_e) {
-                        stage_stage(next_st, next_kt0, kt_e);
-                        staged_next = true;
-                    } else if (has_next_kb) {
-                        const uint32_t nkb_b = (kb + 1u) * 8u;
+                    const bool has_next_in_kb = (next_kt0 < kt_e);
+                    const bool staged_next = has_next_in_kb || has_next_kb;
+                    if (staged_next) {
+                        const uint32_t s_kt0 = has_next_in_kb ? next_kt0 : nkb_b;
                         const uint32_t nkb_e = ((nkb_b + 8u) < k_tiles) ? (nkb_b + 8u) : k_tiles;
-                        if (nkb_b < nkb_e) {
-                            stage_stage(next_st, nkb_b, nkb_e);
-                            staged_next = true;
-                        }
+                        const uint32_t s_kt_end = has_next_in_kb ? kt_e : nkb_e;
+                        __builtin_amdgcn_sched_barrier(0);
+                        stage_stage(next_st, s_kt0, s_kt_end);
+                        __builtin_amdgcn_sched_barrier(0);
                     }
-                    if (staged_next) __builtin_amdgcn_sched_barrier(0);
 
                     if (n_kw_step == 16u) {
                         #pragma unroll 1
@@ -2392,7 +2388,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                             __builtin_amdgcn_sched_barrier(0);
                         }
                     }
-                    if (next_kt0 >= kt_e) {
+                    if (!has_next_in_kb) {
                         #pragma unroll
                         for (uint32_t mi = 0u; mi < 8u; ++mi) {
                             const uint32_t m_loc = m_base_wave + mi;

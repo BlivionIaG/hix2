@@ -833,10 +833,8 @@ fn submitFitqMoeMatmul(
                     .use_slc = fitq_slc,
                     .x_is_pid = if (x_src_div == 1) 1 else 0,
                 };
-                const gk = if (m_tokens <= 4)
-                    (if (use_sk4) fk.gemv_a8_cta_sk4_grouped_m4 else fk.gemv_a8_grouped_m4)
-                else
-                    (if (use_sk4) fk.gemv_a8_cta_sk4_grouped else fk.gemv_a8_grouped);
+                const gk = fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
+                std.debug.assert(gk.symbol_ptr != 0);
                 try self.device.submitKernelEx(
                     rk.q,
                     gk,
