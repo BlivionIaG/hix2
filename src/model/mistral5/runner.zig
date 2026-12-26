@@ -1275,6 +1275,123 @@ pub const Runner = struct {
         return ko.opts.mode == .active_fuse;
     }
 
+    pub const ShardSalienceStats = struct {
+        m1: f32,
+        m2: f32,
+        lse: f32,
+        global_top1_id: u32,
+    };
+
+    pub const AggregatedSalience = struct {
+        salience: f32,
+        surprisal: f32,
+        margin: f32,
+        top1_id: u32,
+    };
+
+    /// Exactly merges per-shard `(m1, m2, lse, top1_id)` statistics into full-vocab
+    /// KirKvO1 salience matching `hix2_kvo1_salience_score_f32` (with `target_ids_va = 0`).
+    pub fn aggregateShardSalience(
+        shards: []const ShardSalienceStats,
+        h_ema: *f32,
+        cfg: kv_o1_mod.KvO1Config,
+    ) AggregatedSalience {
+        if (shards.len == 0) return .{ .salience = 0.0, .surprisal = 0.0, .margin = 0.0, .top1_id = 0 };
+        const eps = @max(cfg.eps, 1e-12);
+        var g_m1: f32 = -std.math.inf(f32);
+        var g_m2: f32 = -std.math.inf(f32);
+        var g_top1: u32 = 0;
+        var max_lse: f32 = -std.math.inf(f32);
+        var valid_count: usize = 0;
+
+        for (shards) |sh| {
+            if (!std.math.isFinite(sh.m1) or !std.math.isFinite(sh.lse)) continue;
+            valid_count += 1;
+            if (sh.m1 > g_m1) {
+                g_m2 = @max(g_m1, sh.m2);
+                g_m1 = sh.m1;
+                g_top1 = sh.global_top1_id;
+            } else {
+                g_m2 = @max(g_m2, sh.m1);
+            }
+            max_lse = @max(max_lse, sh.lse);
+        }
+        if (valid_count == 0) return .{ .salience = 0.0, .surprisal = 0.0, .margin = 0.0, .top1_id = 0 };
+
+        var sum_exp: f32 = 0.0;
+        for (shards) |sh| {
+            if (!std.math.isFinite(sh.m1) or !std.math.isFinite(sh.lse)) continue;
+            sum_exp += @exp(sh.lse - max_lse);
+        }
+        const log_z = max_lse + @log(@max(sum_exp, eps));
+        const surprisal = @max(0.0, log_z - g_m1);
+        const h_prev = if (std.math.isFinite(h_ema.*)) h_ema.* else 0.0;
+        const excess_surprisal = @max(0.0, surprisal - h_prev);
+        const margin: f32 = if (std.math.isFinite(g_m2)) @max(0.0, g_m1 - g_m2) else 0.0;
+        const salience = cfg.w_surprisal * excess_surprisal + cfg.w_fork * (1.0 / (1.0 + margin));
+        h_ema.* = (1.0 - cfg.ema_alpha) * h_prev + cfg.ema_alpha * surprisal;
+        return .{
+            .salience = salience,
+            .surprisal = surprisal,
+            .margin = margin,
+            .top1_id = g_top1,
+        };
+    }
+
+    fn scoreAndSyncSalienceRow(
+        self: *Runner,
+        slot_idx: usize,
+        row_idx: u32,
+    ) !f32 {
+        const w = self.ranks.len;
+        const mc0 = &self.ranks[0].w.mc;
+        if (w == 1) {
+            const rk0 = &self.ranks[0];
+            const ko0 = &rk0.kv_o1.?;
+            const vocab_u32 = mc0.vocab_size;
+            const row_va = rk0.scratch.logits.va + @as(u64, row_idx) * vocab_u32 * @sizeOf(f32);
+            try ko0.submitScoreSalience(rk0.q, slot_idx, row_va, 1, vocab_u32, vocab_u32, 0, 0, .{ .barrier = true });
+            try self.device.waitSignal(rk0.q, &self.sigs[0], hal.DEFAULT_WAIT_TIMEOUT_NS);
+            return try ko0.syncSalienceOnly(slot_idx, 1);
+        }
+
+        // Vocab-sharded TP>1 path: compute exact per-shard (m1, m2, lse, top1_id) on GPU,
+        // aggregate to full-vocab salience on host (16 B D2H/rank), and broadcast to all ranks.
+        var shards: [abi.HIX2_TP_MAX_WORLD]ShardSalienceStats = undefined;
+        var vocab_off: u32 = 0;
+        var vocab_locals: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+        for (self.ranks, 0..) |*rk, ri| {
+            const ko = &rk.kv_o1.?;
+            const v_loc: u32 = if (rk.w.vocab_lm_head) |vh| vh.vocab_local else mc0.vocab_size / @as(u32, @intCast(w));
+            vocab_locals[ri] = v_loc;
+            const row_va = rk.scratch.logits.va + @as(u64, row_idx) * v_loc * @sizeOf(f32);
+            try ko.submitScoreSalience(rk.q, slot_idx, row_va, 1, v_loc, v_loc, 0, 0, .{ .barrier = true });
+        }
+        try self.syncAll();
+        for (self.ranks, 0..) |*rk, ri| {
+            const v_loc = vocab_locals[ri];
+            const raw = try rk.kv_o1.?.readShardSalienceRaw();
+            const local_id = @min(raw.top1_local_id, v_loc -| 1);
+            var m1_val: [1]f32 = .{0.0};
+            const elem_off = (@as(usize, row_idx) * v_loc + local_id) * @sizeOf(f32);
+            try self.device.copyD2H(std.mem.sliceAsBytes(&m1_val), rk.arena_scratch.buf, rk.scratch.logits.offset + elem_off);
+            const m1 = m1_val[0];
+            shards[ri] = .{
+                .m1 = m1,
+                .m2 = if (v_loc >= 2 and std.math.isFinite(raw.margin)) m1 - raw.margin else -std.math.inf(f32),
+                .lse = m1 + raw.surprisal,
+                .global_top1_id = vocab_off + local_id,
+            };
+            vocab_off += v_loc;
+        }
+        var h_ema = self.ranks[0].kv_o1.?.slots[slot_idx].h_ema_host;
+        const agg = aggregateShardSalience(shards[0..w], &h_ema, self.ranks[0].kv_o1.?.cfg);
+        for (self.ranks) |*rk| {
+            try rk.kv_o1.?.applyAggregatedSalience(slot_idx, agg.salience, agg.surprisal, agg.margin, agg.top1_id, h_ema);
+        }
+        return agg.salience;
+    }
+
     pub fn shouldObserveShadowStep(
         configured_mode: kv_o1_mod.KvO1Mode,
         n_seqs: usize,
@@ -4400,19 +4517,14 @@ pub const Runner = struct {
             // Advance Tier-0 trackers after forward step; score salience on full vocab (TP=1)
             // when logits were computed, then drain overflow blocks across all ranks & layers.
             var sal_last: [16]f32 = @splat(0.0);
-            if (want_logits and w == 1) {
-                const rk0 = &self.ranks[0];
-                const ko0 = &rk0.kv_o1.?;
-                const vocab_u32 = mc0.vocab_size;
+            if (want_logits) {
+                const ko0 = &self.ranks[0].kv_o1.?;
                 var row_cursor: u32 = 0;
                 for (seqs, toks_per_seq, 0..) |sl, ts, si| {
                     if (si < sal_last.len and ko0.isSlotActive(sl.slot_idx)) {
                         const row_idx: u32 = if (is_decode) row_cursor else 0;
                         if (is_decode or si + 1 == seqs.len) {
-                            const row_va = rk0.scratch.logits.va + @as(u64, row_idx) * vocab_u32 * @sizeOf(f32);
-                            try ko0.submitScoreSalience(rk0.q, sl.slot_idx, row_va, 1, vocab_u32, vocab_u32, 0, 0, .{ .barrier = true });
-                            try self.device.waitSignal(rk0.q, &self.sigs[0], hal.DEFAULT_WAIT_TIMEOUT_NS);
-                            sal_last[si] = try ko0.syncSalienceOnly(sl.slot_idx, 1);
+                            sal_last[si] = try self.scoreAndSyncSalienceRow(sl.slot_idx, row_idx);
                         }
                     }
                     row_cursor += @intCast(ts.len);
@@ -5836,4 +5948,45 @@ test "mistral5 shouldObserveShadowStep gates real shadow telemetry cleanly" {
     try std.testing.expect(!Runner.shouldObserveShadowStep(.shadow_observe, 2, 2, 512));
     try std.testing.expect(!Runner.shouldObserveShadowStep(.active_fuse, 1, 1, 512));
     try std.testing.expect(!Runner.shouldObserveShadowStep(.off, 1, 1, 512));
+}
+
+test "mistral5 aggregateShardSalience matches full-vocab salience across TP=2 shards" {
+    const cfg = kv_o1_mod.KvO1Config{
+        .num_layers = 9,
+        .num_kv_heads = 1,
+        .head_dim_k = 256,
+        .head_dim_v = 256,
+        .w_surprisal = 1.0,
+        .w_fork = 0.7,
+        .w_ext = 0.9,
+        .ema_alpha = 0.1,
+        .eps = 1e-6,
+    };
+    // Full vocab split across 2 TP shards with a tight top-1/top-2 fork straddling the shard boundary.
+    const logits = [_]f32{ -1.2, 6.45, 0.3, -2.5, 6.5, 2.1, -0.8, 0.4 };
+    var h_ema_full: f32 = 1.2;
+    const ref = kv_o1_mod.salienceScoreCpu(&logits, null, &h_ema_full, 0.0, cfg.w_surprisal, cfg.w_fork, cfg.w_ext, cfg.ema_alpha, cfg.eps, false);
+
+    // Compute per-shard (m1, m2, lse, top1_id) exactly as submitScoreSalience + logits readback do.
+    var h_ema_tp: f32 = 1.2;
+    var shards: [2]Runner.ShardSalienceStats = undefined;
+    for (0..2) |r| {
+        const s = logits[r * 4 ..][0..4];
+        var dummy_ema: f32 = 0.0;
+        const sr = kv_o1_mod.salienceScoreCpu(s, null, &dummy_ema, 0.0, cfg.w_surprisal, cfg.w_fork, cfg.w_ext, cfg.ema_alpha, cfg.eps, true);
+        const m1 = s[sr.top1_id];
+        shards[r] = .{
+            .m1 = m1,
+            .m2 = m1 - sr.margin,
+            .lse = m1 + sr.surprisal,
+            .global_top1_id = @intCast(r * 4 + sr.top1_id),
+        };
+    }
+    const agg = Runner.aggregateShardSalience(&shards, &h_ema_tp, cfg);
+    try std.testing.expectEqual(ref.top1_id, agg.top1_id);
+    try std.testing.expect(agg.salience > 0.0);
+    try std.testing.expectApproxEqAbs(ref.surprisal, agg.surprisal, 1e-5);
+    try std.testing.expectApproxEqAbs(ref.margin, agg.margin, 1e-5);
+    try std.testing.expectApproxEqAbs(ref.salience, agg.salience, 1e-5);
+    try std.testing.expectApproxEqAbs(h_ema_full, h_ema_tp, 1e-5);
 }

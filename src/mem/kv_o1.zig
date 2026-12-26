@@ -3187,6 +3187,54 @@ pub const KvO1Runtime = struct {
         self.total_delta_updates += 1;
     }
 
+    /// Updates host + device salience state after cross-rank TP shard aggregation.
+    pub fn applyAggregatedSalience(
+        self: *KvO1Runtime,
+        seq_idx: usize,
+        salience: f32,
+        surprisal: f32,
+        margin: f32,
+        top1_id: u32,
+        new_h_ema: f32,
+    ) !void {
+        if (seq_idx >= self.max_seqs) return error.InvalidSlot;
+        const sl = &self.slots[seq_idx];
+        sl.last_salience = if (std.math.isFinite(salience)) salience else 0.0;
+        sl.last_surprisal = if (std.math.isFinite(surprisal)) surprisal else 0.0;
+        sl.last_margin = if (std.math.isFinite(margin)) margin else 0.0;
+        sl.last_top1_id = top1_id;
+        self.last_salience = sl.last_salience;
+        if (std.math.isFinite(new_h_ema)) {
+            sl.h_ema_host = new_h_ema;
+            const ema_v: [1]f32 = .{new_h_ema};
+            try self.device.copyH2D(
+                self.dev_buf,
+                self.layout.h_ema_off + seq_idx * @sizeOf(f32),
+                std.mem.sliceAsBytes(&ema_v),
+            );
+        }
+    }
+
+    /// Reads raw shard salience stats (m1_logit, surprisal=lse-m1, margin=m1-m2, top1_local_id)
+    /// for cross-rank TP aggregation.
+    pub fn readShardSalienceRaw(self: *KvO1Runtime) !struct {
+        surprisal: f32,
+        margin: f32,
+        top1_local_id: u32,
+    } {
+        var surp: [1]f32 = .{0.0};
+        var marg: [1]f32 = .{0.0};
+        var top1: [1]u32 = .{0};
+        try self.device.copyD2H(std.mem.sliceAsBytes(&surp), self.dev_buf, self.layout.out_surp_off);
+        try self.device.copyD2H(std.mem.sliceAsBytes(&marg), self.dev_buf, self.layout.out_marg_off);
+        try self.device.copyD2H(std.mem.sliceAsBytes(&top1), self.dev_buf, self.layout.out_top1_off);
+        return .{
+            .surprisal = surp[0],
+            .margin = marg[0],
+            .top1_local_id = top1[0],
+        };
+    }
+
     /// Post-`waitSignal` telemetry readback for salience-only steps (Phase 3 Tier-0 `.active_fuse`,
     /// where `fw_delta_update_kv_block` runs only on block eviction rather than every token).
     pub fn syncSalienceOnly(
