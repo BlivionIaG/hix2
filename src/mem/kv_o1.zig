@@ -10,6 +10,11 @@
 const std = @import("std");
 const kv_pager = @import("kv_pager.zig");
 const hal = @import("../hal/hal.zig");
+pub const vram_arbiter = @import("vram_arbiter.zig");
+
+test {
+    _ = vram_arbiter;
+}
 
 pub const VERSION: u32 = 1;
 pub const BLOOM_BYTES: usize = 128;
