@@ -81,6 +81,28 @@ pub fn emitCHeader(allocator: std.mem.Allocator, pkg: spec.AbiPackageSpec) ![]u8
     try w.writeAll("#ifndef __METAL_VERSION__\n#include <stddef.h>\n#include <stdint.h>\n#endif\n\n");
     try w.writeAll("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
 
+    var has_over_aligned = false;
+    for (pkg.structs) |s| {
+        const layout = try spec.computeStructLayout(s);
+        if (layout.effective_align > layout.natural_align) {
+            has_over_aligned = true;
+            break;
+        }
+    }
+    if (has_over_aligned) {
+        try w.writeAll(
+            \\#if defined(__cplusplus)
+            \\#define HIX2_ABI_ALIGNAS(n) alignas(n)
+            \\#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+            \\#define HIX2_ABI_ALIGNAS(n) _Alignas(n)
+            \\#else
+            \\#define HIX2_ABI_ALIGNAS(n) __attribute__((aligned(n)))
+            \\#endif
+            \\
+            \\
+        );
+    }
+
     for (pkg.structs) |s| {
         const fields_buf = try allocator.alloc(spec.FieldLayout, s.fields.len);
         defer allocator.free(fields_buf);
@@ -98,23 +120,28 @@ pub fn emitCHeader(allocator: std.mem.Allocator, pkg: spec.AbiPackageSpec) ![]u8
             try w.writeAll(" */\n");
         }
 
-        if (layout.effective_align > layout.natural_align) {
-            try w.print("struct alignas({d}) {s} {{\n", .{ layout.effective_align, s.name });
-        } else {
-            try w.print("struct {s} {{\n", .{s.name});
-        }
-        for (s.fields) |f| {
+        const is_over_aligned = layout.effective_align > layout.natural_align;
+        try w.print("typedef struct {s} {{\n", .{s.name});
+        for (s.fields, 0..) |f, fi| {
+            try w.writeAll("    ");
+            if (fi == 0 and is_over_aligned) {
+                try w.print("HIX2_ABI_ALIGNAS({d}) ", .{layout.effective_align});
+            }
             if (f.array_len > 1) {
-                try w.print("    {s} {s}[{d}];", .{ f.ty.cType(), f.name, f.array_len });
+                try w.print("{s} {s}[{d}];", .{ f.ty.cType(), f.name, f.array_len });
             } else {
-                try w.print("    {s} {s};", .{ f.ty.cType(), f.name });
+                try w.print("{s} {s};", .{ f.ty.cType(), f.name });
             }
             if (f.doc.len > 0) {
                 try w.print(" /* {s} */", .{f.doc});
             }
             try w.writeByte('\n');
         }
-        try w.print("}}; /* {d} bytes, align {d} */\n\n", .{ layout.total_size, layout.effective_align });
+        try w.print("}} {s}; /* {d} bytes, align {d} */\n\n", .{ s.name, layout.total_size, layout.effective_align });
+    }
+
+    if (has_over_aligned) {
+        try w.writeAll("#undef HIX2_ABI_ALIGNAS\n\n");
     }
 
     try w.writeAll("#ifdef __cplusplus\n}\n#endif\n\n");
@@ -833,11 +860,16 @@ test "emitters are deterministic and handle explicit over-alignment with mixed p
     };
     const cc = try emitCHeader(allocator, custom_pkg);
     defer allocator.free(cc);
-    try std.testing.expect(std.mem.indexOf(u8, cc, "struct alignas(16) AlignedTest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cc, "typedef struct AlignedTest {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cc, "HIX2_ABI_ALIGNAS(16) uint8_t tag;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cc, "} AlignedTest;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cc, "#define HIX2_ABI_ALIGNAS(n) _Alignas(n)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cc, "#undef HIX2_ABI_ALIGNAS") != null);
     try std.testing.expect(std.mem.indexOf(u8, cc, "offsetof(struct AlignedTest, count) == 4") != null);
     try std.testing.expect(std.mem.indexOf(u8, cc, "offsetof(struct AlignedTest, ptr) == 8") != null);
     try std.testing.expect(std.mem.indexOf(u8, cc, "offsetof(struct AlignedTest, weights) == 16") != null);
     try std.testing.expect(std.mem.indexOf(u8, cc, "sizeof(struct AlignedTest) == 32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cc, "_Alignof(struct AlignedTest) == 16") != null);
 
     const cz = try emitZigSource(allocator, custom_pkg);
     defer allocator.free(cz);
@@ -939,47 +971,159 @@ test "emitted C header passes C++17 static_assert syntax check and Metal 4.0 MSL
     defer allocator.free(drifts);
 
     // Compile-check headers via thin #include stubs so `#pragma once` is exercised in real header position.
-    try tmp.dir.writeFile(io, .{ .sub_path = "check.cpp", .data = "#include \"pilot_abi.h\"\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "check.c",
+        .data =
+        \\#include "pilot_abi.h"
+        \\Hix2BlitDesc g_blit_desc;
+        \\Hix2BlitBatchArgs g_blit_batch;
+        \\Hix2MetalVisionPrepArgs g_vision;
+        \\struct Hix2BlitDesc g_blit_desc_tag;
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "check.cpp",
+        .data =
+        \\#include "pilot_abi.h"
+        \\Hix2BlitDesc g_blit_desc;
+        \\Hix2BlitBatchArgs g_blit_batch;
+        \\Hix2MetalVisionPrepArgs g_vision;
+        \\
+        ,
+    });
     try tmp.dir.writeFile(io, .{ .sub_path = "check.metal", .data = "#include \"pilot_abi_metal.h\"\n" });
 
+    // Also emit an over-aligned mixed-padding package and validate it in C11, C++17, and Metal 4.0.
+    const aligned_pkg = spec.AbiPackageSpec{
+        .name = "aligned_abi",
+        .include_guard = "HIX2_ALIGNED_ABI_H",
+        .structs = &.{.{
+            .name = "AlignedTest",
+            .align_bytes = 16,
+            .expected_size = 32,
+            .fields = &.{
+                .{ .name = "tag", .ty = .u8 },
+                .{ .name = "count", .ty = .u32 },
+                .{ .name = "ptr", .ty = .u64 },
+                .{ .name = "weights", .ty = .f32, .array_len = 2 },
+            },
+        }},
+        .bundles = &.{.{
+            .module = "aligned_test",
+            .structs = &.{"AlignedTest"},
+            .kernels = &.{.{ .field_name = "run", .symbol = "hix2_aligned_run", .required = true }},
+        }},
+    };
+    const a_drifts = try writeOrCheck(allocator, io, aligned_pkg, .{
+        .out_dir = out_dir,
+        .target = .all,
+        .check_only = false,
+    });
+    defer allocator.free(a_drifts);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "check_aligned.c",
+        .data =
+        \\#include "aligned_abi.h"
+        \\AlignedTest g_aligned;
+        \\struct AlignedTest g_aligned_tag;
+        \\_Static_assert(_Alignof(AlignedTest) == 16, "typedef align");
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "check_aligned.cpp",
+        .data =
+        \\#include "aligned_abi.h"
+        \\AlignedTest g_aligned;
+        \\static_assert(alignof(AlignedTest) == 16, "typedef align");
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "check_aligned.metal", .data = "#include \"aligned_abi_metal.h\"\n" });
+
+    const c11_stub = try std.fmt.allocPrint(allocator, "{s}/check.c", .{out_dir});
+    defer allocator.free(c11_stub);
     const c_stub = try std.fmt.allocPrint(allocator, "{s}/check.cpp", .{out_dir});
     defer allocator.free(c_stub);
     const m_stub = try std.fmt.allocPrint(allocator, "{s}/check.metal", .{out_dir});
     defer allocator.free(m_stub);
+    const ca11_stub = try std.fmt.allocPrint(allocator, "{s}/check_aligned.c", .{out_dir});
+    defer allocator.free(ca11_stub);
+    const ca_stub = try std.fmt.allocPrint(allocator, "{s}/check_aligned.cpp", .{out_dir});
+    defer allocator.free(ca_stub);
+    const ma_stub = try std.fmt.allocPrint(allocator, "{s}/check_aligned.metal", .{out_dir});
+    defer allocator.free(ma_stub);
     const z_path = try std.fmt.allocPrint(allocator, "{s}/pilot_abi.zig", .{out_dir});
     defer allocator.free(z_path);
     const inc_flag = try std.fmt.allocPrint(allocator, "-I{s}", .{out_dir});
     defer allocator.free(inc_flag);
 
-    // Check C++17 syntax + sizeof/alignof/offsetof static_asserts when clang++ exists.
+    // Check C11 syntax + bare typedefs + _Alignas/_Static_asserts when clang exists.
     if (std.process.run(allocator, io, .{
-        .argv = &.{ "clang++", "-std=c++17", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", inc_flag, c_stub },
+        .argv = &.{ "clang", "-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", inc_flag, c11_stub },
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(256 * 1024),
     })) |res| {
         defer allocator.free(res.stdout);
         defer allocator.free(res.stderr);
         if (!res.term.success()) {
-            std.debug.print("clang++ failed: {s}\n", .{res.stderr});
-            return error.CppSyntaxCheckFailed;
+            std.debug.print("clang C11 failed: {s}\n", .{res.stderr});
+            return error.C11SyntaxCheckFailed;
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    if (std.process.run(allocator, io, .{
+        .argv = &.{ "clang", "-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", inc_flag, ca11_stub },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    })) |res| {
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        if (!res.term.success()) {
+            std.debug.print("clang C11 aligned failed: {s}\n", .{res.stderr});
+            return error.C11AlignedSyntaxCheckFailed;
         }
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }
 
-    // Check Metal 4.0 MSL syntax + sizeof/alignof/__builtin_offsetof static_asserts on macOS.
-    if (@import("builtin").os.tag == .macos) {
-        const res = try std.process.run(allocator, io, .{
-            .argv = &.{ "xcrun", "-sdk", "macosx", "metal", "-std=metal4.0", "-fsyntax-only", "-Wall", "-Werror", inc_flag, m_stub },
+    // Check C++17 syntax + sizeof/alignof/offsetof static_asserts when clang++ exists.
+    for ([_][]const u8{ c_stub, ca_stub }) |stub| {
+        if (std.process.run(allocator, io, .{
+            .argv = &.{ "clang++", "-std=c++17", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", inc_flag, stub },
             .stdout_limit = .limited(256 * 1024),
             .stderr_limit = .limited(256 * 1024),
-        });
-        defer allocator.free(res.stdout);
-        defer allocator.free(res.stderr);
-        if (!res.term.success()) {
-            std.debug.print("metal 4.0 check failed: {s}\n", .{res.stderr});
-            return error.MetalSyntaxCheckFailed;
+        })) |res| {
+            defer allocator.free(res.stdout);
+            defer allocator.free(res.stderr);
+            if (!res.term.success()) {
+                std.debug.print("clang++ failed ({s}): {s}\n", .{ stub, res.stderr });
+                return error.CppSyntaxCheckFailed;
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+    }
+
+    // Check Metal 4.0 MSL syntax + sizeof/alignof/__builtin_offsetof static_asserts on macOS.
+    if (@import("builtin").os.tag == .macos) {
+        for ([_][]const u8{ m_stub, ma_stub }) |stub| {
+            const res = try std.process.run(allocator, io, .{
+                .argv = &.{ "xcrun", "-sdk", "macosx", "metal", "-std=metal4.0", "-fsyntax-only", "-Wall", "-Werror", inc_flag, stub },
+                .stdout_limit = .limited(256 * 1024),
+                .stderr_limit = .limited(256 * 1024),
+            });
+            defer allocator.free(res.stdout);
+            defer allocator.free(res.stderr);
+            if (!res.term.success()) {
+                std.debug.print("metal 4.0 check failed ({s}): {s}\n", .{ stub, res.stderr });
+                return error.MetalSyntaxCheckFailed;
+            }
         }
     }
 
