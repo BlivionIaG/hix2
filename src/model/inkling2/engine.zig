@@ -1210,8 +1210,10 @@ pub const ContinuousBatchEngine = struct {
     }
 
     pub fn supportsSpotlight(self: *const ContinuousBatchEngine) bool {
-        if (self.tp != null) return false;
-        return self.spotlight_k[0] != null;
+        if (self.tp != null or self.spotlight_k[0] == null) return false;
+        return self.m.num_heads == SPOTLIGHT_NUM_Q_HEADS and
+            self.m.num_kv_heads != 0 and
+            (self.m.num_heads % self.m.num_kv_heads) == 0;
     }
 
     pub fn spotlightSidecarNeedsPerHead(
@@ -1221,8 +1223,7 @@ pub const ContinuousBatchEngine = struct {
         ctx_len: usize,
         max_seq_len: usize,
     ) bool {
-        return use_sidecar and mlp_hidden > 0 and num_lines > 0 and ctx_len <= max_seq_len and
-            ctx_len <= backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS;
+        return use_sidecar and mlp_hidden > 0 and num_lines > 0 and ctx_len <= max_seq_len;
     }
 
     pub const SpotlightProbeSlice = struct {
@@ -1470,8 +1471,11 @@ pub const ContinuousBatchEngine = struct {
         defer if (gpu_idle) self.device.freeMem(lse_buf);
         cap.lse_va = lse_buf.va;
 
-        const out_elems = if (capture_per_head) SPOTLIGHT_NUM_FULL_VISITS * SPOTLIGHT_NUM_Q_HEADS * ctx_len else ctx_len;
-        const out_bytes = out_elems * @sizeOf(f32);
+        const out_elems = if (capture_per_head)
+            std.math.mul(usize, SPOTLIGHT_NUM_FULL_VISITS * SPOTLIGHT_NUM_Q_HEADS, ctx_len) catch return error.InvalidSpotlightRequest
+        else
+            ctx_len;
+        const out_bytes = std.math.mul(usize, out_elems, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
         const out_buf = try self.device.allocMem(self.q.dev_idx, out_bytes, .host_pinned);
         defer if (gpu_idle) self.device.freeMem(out_buf);
         const out_host_bytes = out_buf.host_ptr orelse return error.OutOfMemory;
@@ -1525,10 +1529,30 @@ pub const ContinuousBatchEngine = struct {
             self.m.pager.freeSequence(0);
         };
         errdefer {
-            self.device.submitBarrier(self.q, &.{}, &self.sig) catch {};
-            self.device.waitSignal(self.q, &self.sig, 60_000_000_000) catch {
+            if (self.device.submitBarrier(self.q, &.{}, &self.sig)) |_| {
+                self.device.waitSignal(self.q, &self.sig, 60_000_000_000) catch {
+                    gpu_idle = false;
+                };
+            } else |_| {
                 gpu_idle = false;
-            };
+            }
+        }
+
+        // Evict idle cached radix blocks if needed so sequence 0 has room for prefix + query.
+        var max_q_len: usize = 0;
+        for (req.queries) |qr| max_q_len = @max(max_q_len, qr.tokens.len);
+        const total_blks_needed = std.math.divCeil(usize, prefix_len + max_q_len + 2, PagerMod.BLOCK_SIZE) catch return error.InvalidSpotlightRequest;
+        var free_now = self.m.pager.freeBlocksRemaining(PagerMod.FULL_VISIT_INDICES[0]);
+        for (PagerMod.FULL_VISIT_INDICES[1..]) |fv| {
+            free_now = @min(free_now, self.m.pager.freeBlocksRemaining(fv));
+        }
+        while (free_now < total_blks_needed) {
+            const evicted = self.evictRadixLruAllRanks(total_blks_needed - free_now);
+            if (evicted == 0) break;
+            free_now = self.m.pager.freeBlocksRemaining(PagerMod.FULL_VISIT_INDICES[0]);
+            for (PagerMod.FULL_VISIT_INDICES[1..]) |fv| {
+                free_now = @min(free_now, self.m.pager.freeBlocksRemaining(fv));
+            }
         }
 
         // Phase 1: Prefill the shared context prefix once (hook disabled).
@@ -1610,6 +1634,7 @@ pub const ContinuousBatchEngine = struct {
                             null,
                         );
                         rpos += ch;
+                        self.total_prefill_tokens_computed += ch;
                     }
                 }
             }
@@ -4117,6 +4142,9 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     dummy_eng.tp = null;
     dummy_eng.spotlight_k = @splat(null);
     dummy_eng.spotlight_head = null;
+    dummy_eng.m = undefined;
+    dummy_eng.m.num_heads = SPOTLIGHT_NUM_Q_HEADS;
+    dummy_eng.m.num_kv_heads = 8;
     try std.testing.expect(!dummy_eng.supportsSpotlight());
     const dummy_sk = SpotlightGqaKernels{
         .lse_f16 = std.mem.zeroes(hal.KernelDesc),
@@ -4128,6 +4156,15 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     // Sidecar head presence keeps supportsSpotlight() true.
     dummy_eng.spotlight_head = good_sh;
     try std.testing.expect(dummy_eng.supportsSpotlight());
+    // Mismatched head geometry fails closed.
+    dummy_eng.m.num_heads = 16;
+    try std.testing.expect(!dummy_eng.supportsSpotlight());
+    dummy_eng.m.num_heads = SPOTLIGHT_NUM_Q_HEADS;
+    dummy_eng.m.num_kv_heads = 0;
+    try std.testing.expect(!dummy_eng.supportsSpotlight());
+    dummy_eng.m.num_kv_heads = 7;
+    try std.testing.expect(!dummy_eng.supportsSpotlight());
+    dummy_eng.m.num_kv_heads = 8;
     // Fail-closed for TP > 1 until cross-rank Spotlight merge is wired.
     dummy_eng.tp = @as(TpRuntime, undefined);
     try std.testing.expect(!dummy_eng.supportsSpotlight());
@@ -4225,9 +4262,11 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     try std.testing.expectEqual(@as(u64, 0x6000), mock_hal.last_args[0].head_weights_va);
     try std.testing.expectEqual(@as(u64, 0x5000), mock_hal.last_args[0].out_scores_va);
 
-    // 4) Sidecar per-head decision helper.
+    // 4) Sidecar per-head decision helper (matches lfm3/qwen4: no MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS cap).
     try std.testing.expect(!ContinuousBatchEngine.spotlightSidecarNeedsPerHead(true, 0, 128, 64, 4096));
     try std.testing.expect(ContinuousBatchEngine.spotlightSidecarNeedsPerHead(true, 64, 128, 64, 4096));
+    try std.testing.expect(ContinuousBatchEngine.spotlightSidecarNeedsPerHead(true, 64, 128, 131_072, 262_144));
+    try std.testing.expect(!ContinuousBatchEngine.spotlightSidecarNeedsPerHead(true, 64, 128, 300_000, 262_144));
     try std.testing.expect(!ContinuousBatchEngine.spotlightSidecarNeedsPerHead(false, 64, 128, 64, 4096));
     try std.testing.expect(!ContinuousBatchEngine.spotlightSidecarNeedsPerHead(true, 64, 0, 64, 4096));
 }
