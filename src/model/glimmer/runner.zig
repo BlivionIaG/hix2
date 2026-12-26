@@ -2346,6 +2346,9 @@ pub const Runner = struct {
     ) !void {
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0 or m_tokens != op.total_m) return error.InvalidOnePassLayout;
+        if (shouldUseTier0Pos(if (self.kv_o1) |*ko| ko.opts.mode else .off)) {
+            return error.UnsupportedSpeculatorWithKvO1Tier0;
+        }
 
         try self.kv_pager.ensureRangeAllLayers(seq_idx, pos_start, m_tokens);
         try self.kv_pager.syncTablesToDevice(self.device, &self.arena_kv);
@@ -2577,18 +2580,30 @@ test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors
     try std.testing.expect(!Runner.shouldUseTier0Pos(.off));
     try std.testing.expectEqual(kv_o1_mod.KvO1Mode.off, Runner.resolveKvO1ModeForStep(.active_fuse, true, true));
 
-    // Regression for PRRT_kwDOWFp85c7JHPTh: --kv-o1-budget 256 with max_active_seqs=1 and
-    // chunk=512 yields only 50 Tier-0 global blocks, while Glimmer SWA-2048 (+512 margin)
-    // requires 160 ring blocks/seq. Floor shared KvPager pool size to the SWA requirement.
+    // Regression for PRRT_kwDOWFp85c7JHPTh and PRRT_kwDOWFp85c7JHrfq: --kv-o1-budget 256 with
+    // max_active_seqs=1 and chunk=512 yields only 50 compact Tier-0 global blocks per seq, while
+    // Glimmer SWA-2048 (+512 margin) requires 160 ring blocks/seq. Both the preflight estimator
+    // (`estimateKvBytesWithO1` / `estimateVramBreakdown`) and `resolvePagerPoolBlocks` floor the
+    // shared pool size to the SWA requirement while keeping `per_seq_global_blocks` compact (50).
     const mc = model_config.defaultsForArch(.muse_glimmer);
     var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
     const specs = types.buildKvLayerSpecs(&mc, &specs_buf);
     const ko_256 = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 256);
     const kv_est = types.estimateKvBytesWithO1(&mc, .int8_per32, 262_144, 1, ko_256, 512);
-    try std.testing.expectEqual(@as(u32, 50), kv_est.global_blocks);
-    const floored_1 = Runner.resolvePagerPoolBlocks(specs, 1, kv_est.global_blocks);
+    try std.testing.expectEqual(@as(u32, 50), kv_est.per_seq_global_blocks);
+    try std.testing.expectEqual(@as(u32, 160), kv_est.global_blocks);
+    const br_256 = types.estimateVramBreakdown(&mc, 0, true, 0, .{
+        .max_seq_len = 262_144,
+        .max_chunk = 512,
+        .max_active_seqs = 1,
+        .kv_mode = .int8_per32,
+        .kv_o1 = ko_256,
+    });
+    try std.testing.expectEqual(@as(u32, 160), br_256.kv_global_blocks);
+    try std.testing.expectEqual(kv_est.global_bytes, br_256.kv_global_bytes);
+    const floored_1 = Runner.resolvePagerPoolBlocks(specs, 1, kv_est.per_seq_global_blocks);
     try std.testing.expectEqual(@as(u32, 160), floored_1);
-    const floored_2 = Runner.resolvePagerPoolBlocks(specs, 2, kv_est.global_blocks);
+    const floored_2 = Runner.resolvePagerPoolBlocks(specs, 2, kv_est.per_seq_global_blocks);
     try std.testing.expectEqual(@as(u32, 320), floored_2);
     // Larger Tier-0 pools are not shrunk.
     try std.testing.expectEqual(@as(u32, 400), Runner.resolvePagerPoolBlocks(specs, 1, 400));

@@ -237,6 +237,10 @@ pub const GlimmerEngine = struct {
         return allow_solospec and canSpeculateWithKvO1(kvo1_slot_active);
     }
 
+    pub fn shouldBlockSpeculationForKvO1(kvo1_slot_active: bool, kvo1_tier0_mode: bool) bool {
+        return kvo1_slot_active or kvo1_tier0_mode;
+    }
+
     pub const KvO1AdmissionPlan = struct {
         kept_prefix: usize,
         kvo1_restored_pos: usize,
@@ -632,7 +636,7 @@ pub const GlimmerEngine = struct {
     }
 
     fn solospecBlockLookahead(self: *const GlimmerEngine, sl: *const Slot) ?u32 {
-        if (!canSpeculateWithKvO1(self.isKvO1ActiveForSlot(sl.slot_idx))) return null;
+        if (!canSpeculateWithKvO1(shouldBlockSpeculationForKvO1(self.isKvO1ActiveForSlot(sl.slot_idx), self.isKvO1Tier0Mode()))) return null;
         const ss = &(self.solospec orelse return null);
         const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
         const max_span: usize = ss.verify_width + ss.draft_len;
@@ -677,7 +681,7 @@ pub const GlimmerEngine = struct {
 
         // One-Pass SoloSpec runs strictly when c=1 with zero concurrent/waiting work
         // and KirKvO1 is inactive/escalated (so Tier 1 state never goes stale across accepted tokens).
-        if (n == 1 and shouldRunSoloSpecForSlot(allow_solospec, self.isKvO1ActiveForSlot(dec_slots[0].slot_idx))) {
+        if (n == 1 and shouldRunSoloSpecForSlot(allow_solospec, shouldBlockSpeculationForKvO1(self.isKvO1ActiveForSlot(dec_slots[0].slot_idx), self.isKvO1Tier0Mode()))) {
             if (self.solospec) |*ss| {
                 const sl = dec_slots[0];
                 const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
@@ -713,7 +717,7 @@ pub const GlimmerEngine = struct {
 
         // When DFlash-2 is attached, c=1 decode is running, and enough KV blocks are available,
         // execute speculative block verification.
-        if (n == 1 and allow_dflash and canSpeculateWithKvO1(self.isKvO1ActiveForSlot(dec_slots[0].slot_idx))) {
+        if (n == 1 and allow_dflash and canSpeculateWithKvO1(shouldBlockSpeculationForKvO1(self.isKvO1ActiveForSlot(dec_slots[0].slot_idx), self.isKvO1Tier0Mode()))) {
             if (self.df2) |*df| {
                 const sl = dec_slots[0];
                 if (self.dflashBlockLookahead(sl) != null) {
@@ -1153,6 +1157,12 @@ test "glimmer KirKvO1 cache salt isolation, spec gating, and decode slot partiti
     try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(false, true));
     try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(false, false));
     try std.testing.expect(GlimmerEngine.shouldRunSoloSpecForSlot(true, false));
+    // Escalated .active_fuse Tier-0 slots still run on compact block tables, so both SoloSpec and DFlash2 stay blocked.
+    try std.testing.expect(GlimmerEngine.shouldBlockSpeculationForKvO1(true, false));
+    try std.testing.expect(GlimmerEngine.shouldBlockSpeculationForKvO1(false, true));
+    try std.testing.expect(GlimmerEngine.shouldBlockSpeculationForKvO1(true, true));
+    try std.testing.expect(!GlimmerEngine.shouldBlockSpeculationForKvO1(false, false));
+    try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(true, GlimmerEngine.shouldBlockSpeculationForKvO1(false, true)));
 
     var s0: usize = 0;
     var s1: usize = 1;
