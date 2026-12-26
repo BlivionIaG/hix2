@@ -3002,9 +3002,25 @@ fn benchFitq2StageAHotKernels(
     defer arena.reset(saved);
     arena.reset(0);
 
-    const n_slabs: usize = 16;
-    const slab_bytes: usize = 9 * 1024 * 1024; // 16 * 9 MiB = 144 MiB (> 96 MiB MALL on gfx1100)
-    const w_pool = try arena.alloc(n_slabs * slab_bytes, 256);
+    const target_working_bytes: usize = 160 * 1024 * 1024; // > 96 MiB gfx1100 MALL & > 128 MiB gfx1030 IC
+    const w_pool_bytes: usize = 224 * 1024 * 1024; // fits inside the 256 MiB arena alongside ~15 MiB activations/outputs
+    const max_descs: usize = 192;
+    const w_pool = try arena.alloc(w_pool_bytes, 256);
+
+    const slabBytesFor = struct {
+        fn calc(code_opt: ?fitq2.Code, n_rows: u32, k_cols: u32) usize {
+            const tile_words: usize = if (code_opt) |c| c.spec().W else 64;
+            const raw = (@as(usize, n_rows) / 16) * (@as(usize, k_cols) / 16) * tile_words * 4;
+            return std.mem.alignForward(usize, raw, 256);
+        }
+    }.calc;
+    const slabsFor = struct {
+        fn calc(slab_bytes: usize, target_bytes: usize, pool_bytes: usize, max_count: usize) usize {
+            const needed = (target_bytes + slab_bytes - 1) / slab_bytes;
+            const fit = pool_bytes / slab_bytes;
+            return @min(@min(max_count, fit), @max(@as(usize, 16), needed));
+        }
+    }.calc;
 
     const max_m: u32 = 768;
     const max_n: u32 = 4096;
@@ -3071,7 +3087,7 @@ fn benchFitq2StageAHotKernels(
     try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
     try device.waitSignal(q, sig, 5_000_000_000);
 
-    try out.print("--- [BENCH] FITQ2 Stage A Gate 1 Microbench (144 MiB rotating slabs) ---\n", .{});
+    try out.print("--- [BENCH] FITQ2 Stage A Gate 1 Microbench (>=160 MiB encoded working set in 224 MiB pool) ---\n", .{});
 
     // 1. Prefill bm64_bn128 (M=768, N=2048, K=2048) dense + fused unrot=128 + splitk=2 + sorted MoE.
     {
@@ -3098,14 +3114,16 @@ fn benchFitq2StageAHotKernels(
         const k_pf: u32 = 2048;
         const d_mark = arena.mark();
         defer arena.reset(d_mark);
-        const descs_pf = try arena.alloc(n_slabs * @sizeOf(abi.Hix2FitqDesc), 64);
+        const descs_pf = try arena.alloc(max_descs * @sizeOf(abi.Hix2FitqDesc), 64);
 
         for (prefill_cases) |pc| {
-            var host_descs: [n_slabs]abi.Hix2FitqDesc = undefined;
+            const slab_bytes = slabBytesFor(pc.code, n_pf, k_pf);
+            const n_slabs = slabsFor(slab_bytes, target_working_bytes, w_pool_bytes, max_descs);
+            var host_descs: [max_descs]abi.Hix2FitqDesc = undefined;
             for (0..n_slabs) |si| {
                 host_descs[si] = fillDesc(w_pool.va + si * slab_bytes, eff_dev.va, sign_in_dev.va, out_signs_dev.va, n_pf, k_pf, pc.code, pc.rot_out);
             }
-            try arena.copyIn(device, descs_pf, std.mem.sliceAsBytes(&host_descs));
+            try arena.copyIn(device, .{ .va = descs_pf.va, .offset = descs_pf.offset, .size = n_slabs * @sizeOf(abi.Hix2FitqDesc) }, std.mem.sliceAsBytes(host_descs[0..n_slabs]));
 
             const ck = if (pc.use_v4)
                 (if (@backingInt(pc.code.?) >= @backingInt(fitq2.Code.fq5)) fk.v4_hi else fk.v4_lo)
@@ -3158,32 +3176,38 @@ fn benchFitq2StageAHotKernels(
         }
 
         // MoE sorted bm64_bn128: 16 experts * 48 tokens = 768 pairs, N=1024, K=2048.
+        // Rotate 12 sets of 16 experts (180 MiB distinct encoded weights > 128 MiB IC / 96 MiB MALL).
         const n_exp: u32 = 16;
         const m_per_exp: u32 = 48;
         const n_moe: u32 = 1024;
         const k_moe: u32 = 2048;
-        var host_descs: [n_slabs]abi.Hix2FitqDesc = undefined;
+        const moe_slab_bytes = slabBytesFor(.fq4p5, n_moe, k_moe);
+        const moe_sets = slabsFor(moe_slab_bytes * n_exp, target_working_bytes, w_pool_bytes, max_descs / n_exp);
+        const moe_descs = moe_sets * n_exp;
+        var host_descs: [max_descs]abi.Hix2FitqDesc = undefined;
         var srt: [768]u32 = undefined;
         var ctas: [n_exp]abi.Hix2MoeCtaInfo = undefined;
-        for (0..n_slabs) |si| {
+        for (0..n_exp) |ei| {
+            ctas[ei] = .{ .eid = @intCast(ei), .start = @intCast(ei * m_per_exp), .count = m_per_exp };
+            for (0..m_per_exp) |ti| {
+                srt[ei * m_per_exp + ti] = @intCast(ei * m_per_exp + ti);
+            }
+        }
+        for (0..moe_descs) |si| {
             const c_opt: ?fitq2.Code = switch (si % 4) {
                 0 => .fq3,
                 1 => .fq3p5,
                 2 => .fq4,
                 else => .fq4p5,
             };
-            host_descs[si] = fillDesc(w_pool.va + si * slab_bytes, eff_dev.va, sign_in_dev.va, out_signs_dev.va, n_moe, k_moe, c_opt, 1);
-            ctas[si] = .{ .eid = @intCast(si), .start = @intCast(si * m_per_exp), .count = m_per_exp };
-            for (0..m_per_exp) |ti| {
-                srt[si * m_per_exp + ti] = @intCast(si * m_per_exp + ti);
-            }
+            host_descs[si] = fillDesc(w_pool.va + si * moe_slab_bytes, eff_dev.va, sign_in_dev.va, out_signs_dev.va, n_moe, k_moe, c_opt, 1);
         }
-        try arena.copyIn(device, descs_pf, std.mem.sliceAsBytes(&host_descs));
+        try arena.copyIn(device, .{ .va = descs_pf.va, .offset = descs_pf.offset, .size = moe_descs * @sizeOf(abi.Hix2FitqDesc) }, std.mem.sliceAsBytes(host_descs[0..moe_descs]));
         const srt_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&srt), 64);
         const cta_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&ctas), 64);
         const ncta_arr = [_]u32{n_exp};
         const ncta_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&ncta_arr), 64);
-        const moe_args = abi.Hix2FitqGemmA8Args{
+        var moe_args = abi.Hix2FitqGemmA8Args{
             .x_i8_va = x_i8_dev.va,
             .x_sc_va = x_sc_dev.va,
             .x_sum_va = x_sum_dev.va,
@@ -3201,6 +3225,7 @@ fn benchFitq2StageAHotKernels(
         };
         const gy_moe: u32 = (n_moe + 127) / 128;
         for (0..4) |wi| {
+            moe_args.descs_va = descs_pf.va + (wi % moe_sets) * n_exp * @sizeOf(abi.Hix2FitqDesc);
             try device.submitKernel(q, fk.v4_lo.gemm_a8_bm64_bn128, .{ n_exp, gy_moe, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&moe_args), if (wi == 3) sig else null);
         }
         try device.waitSignal(q, sig, 5_000_000_000);
@@ -3209,6 +3234,7 @@ fn benchFitq2StageAHotKernels(
         for (0..3) |ri| {
             const t0 = util.common.nowNs();
             for (0..batch_moe) |bi| {
+                moe_args.descs_va = descs_pf.va + ((ri * batch_moe + bi) % moe_sets) * n_exp * @sizeOf(abi.Hix2FitqDesc);
                 try device.submitKernel(q, fk.v4_lo.gemm_a8_bm64_bn128, .{ n_exp, gy_moe, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&moe_args), if (bi + 1 == batch_moe) sig else null);
             }
             try device.waitSignal(q, sig, 5_000_000_000);
@@ -3227,13 +3253,15 @@ fn benchFitq2StageAHotKernels(
         };
         const d_mark = arena.mark();
         defer arena.reset(d_mark);
-        const descs = try arena.alloc(n_slabs * @sizeOf(abi.Hix2FitqDesc), 64);
+        const descs = try arena.alloc(max_descs * @sizeOf(abi.Hix2FitqDesc), 64);
         for (bm16_cases) |bc| {
-            var host_descs: [n_slabs]abi.Hix2FitqDesc = undefined;
+            const slab_bytes = slabBytesFor(bc.code, max_n, max_k);
+            const n_slabs = slabsFor(slab_bytes, target_working_bytes, w_pool_bytes, max_descs);
+            var host_descs: [max_descs]abi.Hix2FitqDesc = undefined;
             for (0..n_slabs) |si| {
                 host_descs[si] = fillDesc(w_pool.va + si * slab_bytes, eff_dev.va, sign_in_dev.va, 0, max_n, max_k, bc.code, 1);
             }
-            try arena.copyIn(device, descs, std.mem.sliceAsBytes(&host_descs));
+            try arena.copyIn(device, .{ .va = descs.va, .offset = descs.offset, .size = n_slabs * @sizeOf(abi.Hix2FitqDesc) }, std.mem.sliceAsBytes(host_descs[0..n_slabs]));
             const ck = fk.forCode(fitq2.abiCodeFor(bc.code));
             var ma = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = x_i8_dev.va,
@@ -3274,11 +3302,11 @@ fn benchFitq2StageAHotKernels(
         }
     }
 
-    // 3. Decode GEMV (M=1,4,8, N=4096, K=2048) with use_slc=0 vs use_slc=1 across rotating 144 MiB slabs.
+    // 3. Decode GEMV (M=1,4,8, N=4096, K=2048) comparing cached vs non-temporal across >=160 MiB actual encoded slabs.
     {
         const d_mark = arena.mark();
         defer arena.reset(d_mark);
-        const descs = try arena.alloc(n_slabs * @sizeOf(abi.Hix2FitqDesc), 64);
+        const descs = try arena.alloc(max_descs * @sizeOf(abi.Hix2FitqDesc), 64);
         const gemv_cases = [_]struct { label: []const u8, code: ?fitq2.Code, use_v4: bool, m: u32, mode: u8 }{
             .{ .label = "fq5p5_cta_sk4_M1", .code = .fq5p5, .use_v4 = false, .m = 1, .mode = 0 },
             .{ .label = "fq6_cta_sk4_M1", .code = .fq6, .use_v4 = false, .m = 1, .mode = 0 },
@@ -3291,11 +3319,13 @@ fn benchFitq2StageAHotKernels(
         };
         const gx: u32 = (max_n + 63) / 64;
         for (gemv_cases) |gc| {
-            var host_descs: [n_slabs]abi.Hix2FitqDesc = undefined;
+            const slab_bytes = slabBytesFor(gc.code, max_n, max_k);
+            const n_slabs = slabsFor(slab_bytes, target_working_bytes, w_pool_bytes, max_descs);
+            var host_descs: [max_descs]abi.Hix2FitqDesc = undefined;
             for (0..n_slabs) |si| {
                 host_descs[si] = fillDesc(w_pool.va + si * slab_bytes, eff_dev.va, sign_in_dev.va, 0, max_n, max_k, gc.code, 1);
             }
-            try arena.copyIn(device, descs, std.mem.sliceAsBytes(&host_descs));
+            try arena.copyIn(device, .{ .va = descs.va, .offset = descs.offset, .size = n_slabs * @sizeOf(abi.Hix2FitqDesc) }, std.mem.sliceAsBytes(host_descs[0..n_slabs]));
             const ck = if (gc.use_v4) fk.v4_lo else fk.forCode(fitq2.abiCodeFor(gc.code));
             const kern = switch (gc.mode) {
                 0 => ck.gemv_a8_cta_sk4,
@@ -3303,7 +3333,9 @@ fn benchFitq2StageAHotKernels(
                 else => ck.gemv_a8_m8,
             };
             const nt: u32 = if (gc.mode == 0) 256 else 64;
-            for ([_]u32{ 0, 1 }) |slc| {
+            // Single-token GEMV consumes bit 0 (`use_slc != 0`); multi-token GEMV consumes bit 1 (`use_slc & 2`).
+            const slc_arms: [2]u32 = if (gc.mode == 0) .{ 0, 1 } else .{ 0, 2 };
+            for (slc_arms) |slc| {
                 var da = abi.Hix2FitqGemvA8Args{
                     .x_i8_va = x_i8_dev.va,
                     .x_sc_va = x_sc_dev.va,
@@ -3341,17 +3373,14 @@ fn benchFitq2StageAHotKernels(
         }
     }
 
-    // 4. Grouped MoE decode/verify (G=16, N=1024, K=2048) rotating 4x16=64 slabs (>96 MiB MALL).
+    // 4. Grouped MoE decode/verify (G=16, N=1024, K=2048) rotating >=160 MiB actual encoded sets (>128 MiB IC / 96 MiB MALL).
     {
         const d_mark = arena.mark();
         defer arena.reset(d_mark);
         const n_grp: u32 = 16;
-        const n_sets: usize = 4;
-        const n_descs: usize = n_sets * n_grp;
-        const grp_slab_bytes: usize = 2 * 1024 * 1024; // 64 * 2 MiB = 128 MiB inside 144 MiB w_pool
-        const descs = try arena.alloc(n_descs * @sizeOf(abi.Hix2FitqDesc), 64);
+        const descs = try arena.alloc(max_descs * @sizeOf(abi.Hix2FitqDesc), 64);
         const n_moe: u32 = 1024;
-        const grps_dev = try arena.alloc(n_sets * n_grp * @sizeOf(abi.Hix2MoeUniqueGroup), 256);
+        const grps_dev = try arena.alloc(max_descs * @sizeOf(abi.Hix2MoeUniqueGroup), 256);
         const nu_arr = [_]u32{n_grp};
         const nu_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&nu_arr), 64);
         const gx: u32 = (n_moe + 63) / 64;
@@ -3363,8 +3392,15 @@ fn benchFitq2StageAHotKernels(
             .{ .label = "fq6_cta_sk4_grouped_G16M6", .code = .fq6, .use_v4 = false, .cnt = 6, .m4 = false },
         };
         for (grp_cases) |gc| {
-            var host_descs: [n_descs]abi.Hix2FitqDesc = undefined;
-            var groups_all: [n_sets * n_grp]abi.Hix2MoeUniqueGroup = undefined;
+            const avg_code: fitq2.Code = if (gc.use_v4) .fq3 else gc.code;
+            const grp_slab_bytes = slabBytesFor(if (gc.use_v4) .fq4p5 else gc.code, n_moe, max_k);
+            const set_actual_bytes = slabBytesFor(avg_code, n_moe, max_k) * n_grp;
+            const n_sets_needed = (target_working_bytes + set_actual_bytes - 1) / set_actual_bytes;
+            const n_sets_fit = (w_pool_bytes / (grp_slab_bytes * n_grp));
+            const n_sets = @min(@min(max_descs / n_grp, n_sets_fit), @max(@as(usize, 4), n_sets_needed));
+            const n_descs = n_sets * n_grp;
+            var host_descs: [max_descs]abi.Hix2FitqDesc = undefined;
+            var groups_all: [max_descs]abi.Hix2MoeUniqueGroup = undefined;
             for (0..n_descs) |si| {
                 const c_use: fitq2.Code = if (gc.use_v4) switch (si % 4) {
                     0 => .fq3,
@@ -3379,11 +3415,12 @@ fn benchFitq2StageAHotKernels(
                     groups_all[si].out_pid[mi] = @intCast((si % n_grp) * gc.cnt + mi);
                 }
             }
-            try arena.copyIn(device, descs, std.mem.sliceAsBytes(&host_descs));
-            try arena.copyIn(device, grps_dev, std.mem.sliceAsBytes(&groups_all));
+            try arena.copyIn(device, .{ .va = descs.va, .offset = descs.offset, .size = n_descs * @sizeOf(abi.Hix2FitqDesc) }, std.mem.sliceAsBytes(host_descs[0..n_descs]));
+            try arena.copyIn(device, .{ .va = grps_dev.va, .offset = grps_dev.offset, .size = n_descs * @sizeOf(abi.Hix2MoeUniqueGroup) }, std.mem.sliceAsBytes(groups_all[0..n_descs]));
             const ck = if (gc.use_v4) fk.v4_lo else fk.forCode(fitq2.abiCodeFor(gc.code));
             const kern = if (gc.m4) ck.gemv_a8_cta_sk4_grouped_m4 else ck.gemv_a8_cta_sk4_grouped;
-            for ([_]u32{ 0, 1 }) |slc| {
+            // Grouped GEMV consumes bit 1 (`use_slc & 2`) to opt in to non-temporal loads.
+            for ([_]u32{ 0, 2 }) |slc| {
                 var ga = abi.Hix2FitqGemvA8GroupedArgs{
                     .x_i8_va = x_i8_dev.va,
                     .x_sc_va = x_sc_dev.va,
