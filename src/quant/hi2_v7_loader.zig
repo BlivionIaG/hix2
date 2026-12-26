@@ -42,8 +42,18 @@ comptime {
 }
 
 /// Returns true for codec IDs implemented directly in `hi2_v7.hsaco` / `hi2_v7.metallib`.
+/// Covers the 4 new HI2 v7 codecs (`40..43`) plus the 8 v7 lattice/plain8 codecs used
+/// by `qad-qwen4` (`u24_tri`: `{5,6,9,10}`, `u24_p3sum`: `{17,18,38}`, `plain8`: `{23}`).
 pub fn isGpuDirectCodec(cid: u8) bool {
     return switch (cid) {
+        5,
+        6,
+        9,
+        10,
+        17,
+        18,
+        abi.HIX2_HI2V7_CID_PLAIN8,
+        38,
         hi2_v7.V7_W4NL_PERM_CODE_ID,
         hi2_v7.V7_MXFP_E2M1_K2_CODE_ID,
         hi2_v7.V7_MXFP_E2M1_K3_CODE_ID,
@@ -59,9 +69,15 @@ pub const Hi2V7Kernels = struct {
     gemv_mxfp_e2m1_k2: hal.KernelDesc,
     gemv_mxfp_e2m1_k3: hal.KernelDesc,
     gemv_draft_u2: hal.KernelDesc,
+    gemv_v6_tri: hal.KernelDesc,
+    gemv_v6_p3sum: hal.KernelDesc,
+    gemv_plain8: hal.KernelDesc,
     gemm_w4nl_perm: hal.KernelDesc,
     gemm_mxfp_e2m1_k2: hal.KernelDesc,
     gemm_mxfp_e2m1_k3: hal.KernelDesc,
+    gemm_v6_tri: hal.KernelDesc,
+    gemm_v6_p3sum: hal.KernelDesc,
+    gemm_plain8: hal.KernelDesc,
     apply_epilogue: hal.KernelDesc,
     fwht_quant_i8: hal.KernelDesc,
     unrot_out_128: ?hal.KernelDesc = null,
@@ -96,9 +112,15 @@ pub const Hi2V7Kernels = struct {
             .gemv_mxfp_e2m1_k2 = try device.getKernel(v7_mod, "hix2_v7_gemv_mxfp_e2m1_k2"),
             .gemv_mxfp_e2m1_k3 = try device.getKernel(v7_mod, "hix2_v7_gemv_mxfp_e2m1_k3"),
             .gemv_draft_u2 = try device.getKernel(v7_mod, "hix2_v7_gemv_draft_u2"),
+            .gemv_v6_tri = try device.getKernel(v7_mod, "hix2_v7_gemv_v6_tri"),
+            .gemv_v6_p3sum = try device.getKernel(v7_mod, "hix2_v7_gemv_v6_p3sum"),
+            .gemv_plain8 = try device.getKernel(v7_mod, "hix2_v7_gemv_plain8"),
             .gemm_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemm_w4nl_perm"),
             .gemm_mxfp_e2m1_k2 = try device.getKernel(v7_mod, "hix2_v7_gemm_mxfp_e2m1_k2"),
             .gemm_mxfp_e2m1_k3 = try device.getKernel(v7_mod, "hix2_v7_gemm_mxfp_e2m1_k3"),
+            .gemm_v6_tri = try device.getKernel(v7_mod, "hix2_v7_gemm_v6_tri"),
+            .gemm_v6_p3sum = try device.getKernel(v7_mod, "hix2_v7_gemm_v6_p3sum"),
+            .gemm_plain8 = try device.getKernel(v7_mod, "hix2_v7_gemm_plain8"),
             .apply_epilogue = try device.getKernel(v7_mod, "hix2_v7_apply_epilogue"),
             .fwht_quant_i8 = fwht_quant_i8,
             .unrot_out_128 = unrot_out_128,
@@ -714,6 +736,11 @@ pub fn launchMatmulWithScratch(
 ) !void {
     if (m_tokens == 0) return;
     if (!isGpuDirectCodec(mat.uniform_cid)) return error.UnsupportedHi2V7Codec;
+    if ((mat.uniform_cid == 17 or mat.uniform_cid == 18 or mat.uniform_cid == 38) and
+        (mat.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0)
+    {
+        return error.UnsupportedHi2V7Cb3;
+    }
     const outer_svh = (mat.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0;
     try validateRotOut(mat.rot_out, mat.rows, mat.k_out, outer_svh, mat.uniform_cid);
     if (mat.rot_out == 128 and outer_svh and mat.post_unrot_scale_va == 0) {
@@ -765,12 +792,18 @@ pub fn launchMatmulWithScratch(
 
         const use_gemv = (mc < 4 or mat.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
         const kd: hal.KernelDesc = if (use_gemv) switch (mat.uniform_cid) {
+            5, 6, 9, 10 => k.gemv_v6_tri,
+            17, 18, 38 => k.gemv_v6_p3sum,
+            abi.HIX2_HI2V7_CID_PLAIN8 => k.gemv_plain8,
             hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemv_w4nl_perm,
             hi2_v7.V7_MXFP_E2M1_K2_CODE_ID => k.gemv_mxfp_e2m1_k2,
             hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemv_mxfp_e2m1_k3,
             hi2_v7.V7_DRAFT_U2_CODE_ID => k.gemv_draft_u2,
             else => return error.UnsupportedHi2V7Codec,
         } else switch (mat.uniform_cid) {
+            5, 6, 9, 10 => k.gemm_v6_tri,
+            17, 18, 38 => k.gemm_v6_p3sum,
+            abi.HIX2_HI2V7_CID_PLAIN8 => k.gemm_plain8,
             hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemm_w4nl_perm,
             hi2_v7.V7_MXFP_E2M1_K2_CODE_ID => k.gemm_mxfp_e2m1_k2,
             hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemm_mxfp_e2m1_k3,
@@ -1125,7 +1158,46 @@ test "loadHi2V7FromSafetensors handles unaligned blob + draft_u2 siblings and gu
     // Reject missing draft_scale/draft_zp for cid=43.
     try std.testing.expectError(error.MissingDraftU2Params, uploadHi2V7Blob(fake.device(), &arena, blob, .{}, rows, cols));
 
-    // Confirm non-direct codec (plain8 = 23) is rejected explicitly at GPU dispatch.
+    // Confirm non-direct codec (u24_tri_k2 = 1) is rejected explicitly while plain8 (23) and
+    // the v7 lattice codecs {5,6,9,10,17,18,38} are GPU-direct.
+    try std.testing.expect(isGpuDirectCodec(abi.HIX2_HI2V7_CID_PLAIN8));
+    for ([_]u8{ 5, 6, 9, 10, 17, 18, 23, 38, 40, 41, 42, 43 }) |cid| {
+        try std.testing.expect(isGpuDirectCodec(cid));
+    }
+    try std.testing.expect(!isGpuDirectCodec(1));
+    var t2_codes: [(cols / 16) * 16]u32 = @splat(0);
+    const t2_blob = try buildBlobBytes(a, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 1,
+        .codes = &t2_codes,
+        .row_scale = &row_scale,
+    });
+    defer a.free(t2_blob);
+    const t2_mat = try uploadHi2V7Blob(fake.device(), &arena, t2_blob, .{}, rows, cols);
+    const dummy_k = Hi2V7Kernels{
+        .decode_to_i8 = undefined,
+        .gemv_w4nl_perm = undefined,
+        .gemv_mxfp_e2m1_k2 = undefined,
+        .gemv_mxfp_e2m1_k3 = undefined,
+        .gemv_draft_u2 = undefined,
+        .gemv_v6_tri = undefined,
+        .gemv_v6_p3sum = undefined,
+        .gemv_plain8 = undefined,
+        .gemm_w4nl_perm = undefined,
+        .gemm_mxfp_e2m1_k2 = undefined,
+        .gemm_mxfp_e2m1_k3 = undefined,
+        .gemm_v6_tri = undefined,
+        .gemm_v6_p3sum = undefined,
+        .gemm_plain8 = undefined,
+        .apply_epilogue = undefined,
+        .fwht_quant_i8 = undefined,
+        .is_metal = false,
+    };
+    try std.testing.expectError(
+        error.UnsupportedHi2V7Codec,
+        launchMatmul(fake.device(), undefined, dummy_k, t2_mat, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{}),
+    );
     var p8_codes: [(cols / 16) * 64]u32 = @splat(0);
     const p8_blob = try buildBlobBytes(a, .{
         .rows = rows,
@@ -1135,22 +1207,11 @@ test "loadHi2V7FromSafetensors handles unaligned blob + draft_u2 siblings and gu
         .row_scale = &row_scale,
     });
     defer a.free(p8_blob);
-    const p8_mat = try uploadHi2V7Blob(fake.device(), &arena, p8_blob, .{}, rows, cols);
-    const dummy_k = Hi2V7Kernels{
-        .decode_to_i8 = undefined,
-        .gemv_w4nl_perm = undefined,
-        .gemv_mxfp_e2m1_k2 = undefined,
-        .gemv_mxfp_e2m1_k3 = undefined,
-        .gemv_draft_u2 = undefined,
-        .gemm_w4nl_perm = undefined,
-        .gemm_mxfp_e2m1_k2 = undefined,
-        .gemm_mxfp_e2m1_k3 = undefined,
-        .apply_epilogue = undefined,
-        .fwht_quant_i8 = undefined,
-        .is_metal = false,
-    };
+    var p8_mat = try uploadHi2V7Blob(fake.device(), &arena, p8_blob, .{}, rows, cols);
+    p8_mat.uniform_cid = 17;
+    p8_mat.flags |= abi.HIX2_HI2V7_FLAG_HAS_CB3;
     try std.testing.expectError(
-        error.UnsupportedHi2V7Codec,
+        error.UnsupportedHi2V7Cb3,
         launchMatmul(fake.device(), undefined, dummy_k, p8_mat, 0, 0, 0, 0, 1, rows, cols, cols, false, false, true, .{}),
     );
 }
@@ -1216,9 +1277,15 @@ test "uploadHi2V7Blob and launchMatmul apply OUTER_SVH row scales after unrot_ou
         .gemv_mxfp_e2m1_k2 = dummy_kd,
         .gemv_mxfp_e2m1_k3 = dummy_kd,
         .gemv_draft_u2 = dummy_kd,
+        .gemv_v6_tri = dummy_kd,
+        .gemv_v6_p3sum = dummy_kd,
+        .gemv_plain8 = dummy_kd,
         .gemm_w4nl_perm = dummy_kd,
         .gemm_mxfp_e2m1_k2 = dummy_kd,
         .gemm_mxfp_e2m1_k3 = dummy_kd,
+        .gemm_v6_tri = dummy_kd,
+        .gemm_v6_p3sum = dummy_kd,
+        .gemm_plain8 = dummy_kd,
         .apply_epilogue = dummy_kd,
         .fwht_quant_i8 = dummy_kd,
         .unrot_out_128 = dummy_kd,
