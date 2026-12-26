@@ -428,24 +428,6 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
         }
     }
 
-    // Issue fine VMEM loads alongside coarse wc0/wc1 before ds_bpermute waits on wc0.
-    uint32_t wf0 = 0u, wf1 = 0u;
-    uint2 wf2 = make_uint2(0u, 0u);
-    if constexpr (CodeId == kFitq2V4LoId) {
-        if (fb == 1u) {
-            wf0 = (r < 8u) ? fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc) : 0u;
-        } else if (fb == 2u) {
-            wf0 = fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc);
-        }
-    } else {
-        if (fb == 3u) {
-            wf0 = fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc);
-            wf1 = (r < 8u) ? fitq2_load_u32_slc_rt(tile_ptr + Wc + 16u + r, use_slc) : 0u;
-        } else {
-            wf2 = fitq2_load_u2_slc_rt(tile_ptr + Wc + 2u * r, use_slc);
-        }
-    }
-
     uint32_t raw_arr[4];
     if (dyn.is_aligned16()) {
         fitq2_v4_extract_coarse_aligned16(wc0, plan, raw_arr);
@@ -472,20 +454,24 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
 
     if constexpr (CodeId == kFitq2V4LoId) {
         if (fb == 1u) {
-            const uint32_t wf_a = fitq_shfl(wf0, half_base | (r >> 1));
+            const uint32_t wf_self = (r < 8u) ? fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc) : 0u;
+            const uint32_t wf_a = fitq_shfl(wf_self, half_base | (r >> 1));
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t sh = ((r & 1u) << 2) | static_cast<uint32_t>(p);
                 q[p] += 8u * ((wf_a >> sh) & 0x01010101u);
             }
         } else if (fb == 2u) {
+            const uint32_t wf_r = fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                q[p] += 4u * ((wf0 >> (2 * p)) & 0x03030303u);
+                q[p] += 4u * ((wf_r >> (2 * p)) & 0x03030303u);
             }
         }
     } else {
         if (fb == 3u) {
+            const uint32_t wf0 = fitq2_load_u32_slc_rt(tile_ptr + Wc + r, use_slc);
+            const uint32_t wf1 = (r < 8u) ? fitq2_load_u32_slc_rt(tile_ptr + Wc + 16u + r, use_slc) : 0u;
             const uint32_t g3 = 3u * (r >> 1);
             const uint32_t wf_a = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 0u);
             const uint32_t wf_b = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 1u);
@@ -496,6 +482,7 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
             q[2] = (4u * q[2] + 7u * fitq2_v4_fine_f3_t<2u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
             q[3] = (4u * q[3] + 7u * fitq2_v4_fine_f3_t<3u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
         } else {
+            const uint2 wf2 = fitq2_load_u2_slc_rt(tile_ptr + Wc + 2u * r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t wsrc = (p < 2) ? wf2.x : wf2.y;
@@ -1355,22 +1342,6 @@ __device__ __forceinline__ float fitq2_gemv_a8_single_body(
                     for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
                         step_kt(kt);
                     }
-                } else if (kt_begin + 8u <= k_tiles) {
-                    if constexpr (M::fBits <= 2u) {
-                        #pragma unroll 2
-                        for (uint32_t p = 0u; p < 4u; ++p) {
-                            const uint32_t kt = kt_begin + p * 2u;
-                            step_kt(kt);
-                            step_kt(kt + 1u);
-                        }
-                    } else {
-                        #pragma unroll 1
-                        for (uint32_t p = 0u; p < 4u; ++p) {
-                            const uint32_t kt = kt_begin + p * 2u;
-                            step_kt(kt);
-                            step_kt(kt + 1u);
-                        }
-                    }
                 } else {
                     uint32_t kt = kt_begin;
                     for (; kt + 1u < kt_end; kt += 2u) {
@@ -1746,8 +1717,8 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
                     const uint4 xv = xi_base[static_cast<uint64_t>(xr) * k_tiles + kt_cur];
                     blk_dot[m] += fitq_dot16_u4(q, xv);
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
-            if constexpr (MChunk > 4u) __builtin_amdgcn_sched_barrier(0);
         };
         if constexpr (MChunk > 4u || fitq2_is_v4_template<CodeId>() || M::Wc > 16u) {
             #pragma unroll 1
