@@ -1463,7 +1463,7 @@ pub const IoUringHttpServer = struct {
                 };
                 defer decoded.deinit(self.allocator);
 
-                const max_items = self.model_info.max_seq_len;
+                const max_items = @min(self.model_info.max_seq_len, spotlight_mod.MAX_SPOTLIGHT_ITEMS);
                 var sp_req = spotlight_mod.parseSpotlightRequestWithMaxItems(
                     self.allocator,
                     decoded.slice,

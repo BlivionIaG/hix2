@@ -4,7 +4,7 @@ const tokenizer_mod = @import("../loader/tokenizer.zig");
 
 pub const MAX_SPOTLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SPOTLIGHT_QUESTIONS: usize = 32;
-pub const MAX_SPOTLIGHT_ITEMS: usize = 262_144;
+pub const MAX_SPOTLIGHT_ITEMS: usize = 32_768;
 pub const MAX_SPOTLIGHT_HEADS: usize = backend.MAX_SPOTLIGHT_HEADS;
 pub const MAX_SPOTLIGHT_JSON_ARENA_BYTES: usize = 96 * 1024 * 1024;
 
@@ -1813,4 +1813,21 @@ test "aggregateItemMeanScores preserves calibrated per-item probability independ
     const sc = parsed.value.object.get("answers").?.object.get("q0").?.object.get("scores").?.array.items;
     try std.testing.expectApproxEqAbs(@as(f32, 0.92), jsonFloat(sc[0]).?, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 0.05), jsonFloat(sc[1]).?, 1e-4);
+}
+
+test "parseSpotlightRequest rejects more than MAX_SPOTLIGHT_ITEMS even under 262K max_seq_len" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 32_768), MAX_SPOTLIGHT_ITEMS);
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "{\"items\":[");
+    for (0..MAX_SPOTLIGHT_ITEMS + 1) |i| {
+        if (i > 0) try body.append(a, ',');
+        try body.appendSlice(a, "\"x\"");
+    }
+    try body.appendSlice(a, "],\"questions\":{\"q\":{\"probe\":\"x\"}}}");
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequestWithMaxItems(a, body.items, "qwen4", @min(@as(usize, 262_144), MAX_SPOTLIGHT_ITEMS)),
+    );
 }
