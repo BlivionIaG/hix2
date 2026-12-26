@@ -534,10 +534,16 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
     uint32_t c0,
     uint32_t chunk,
     float* lds_buf,
-    uint32_t tid) {
+    uint32_t tid,
+    G_CPTR(uint32_t) up_osig_ovr = nullptr,
+    uint32_t up_rot_out_ovr = 0u,
+    bool up_separate = false) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t n_tiles = (chunk + 127u) >> 7;
+    const uint32_t eff_up_rot_out = up_separate ? up_rot_out_ovr : w13_rot_out;
+    G_CPTR(uint32_t) eff_up_osig = up_separate ? up_osig_ovr : w13_osig;
+    const uint32_t up_bit_off = up_separate ? 0u : k_cols;
     for (uint32_t tile = wave; tile < n_tiles; tile += 8u) {
         const uint32_t loc = tile * 128u + lane * 4u;
         const uint32_t col = c0 + loc;
@@ -553,14 +559,22 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
         }
         if (w13_rot_out > 1u) {
             fitq_fwht_block_wave32_regs(g, lane, w13_rot_out);
-            fitq_fwht_block_wave32_regs(u, lane, w13_rot_out);
             if (w13_osig != nullptr && loc < chunk && col < k_cols) {
                 const uint32_t gs = w13_osig[col >> 5];
-                const uint32_t us = w13_osig[(k_cols + col) >> 5];
                 #pragma unroll
                 for (uint32_t i = 0u; i < 4u; ++i) {
                     g[i] = fitq_apply_sign_word(g[i], gs, col + i);
-                    u[i] = fitq_apply_sign_word(u[i], us, k_cols + col + i);
+                }
+            }
+        }
+        if (eff_up_rot_out > 1u) {
+            fitq_fwht_block_wave32_regs(u, lane, eff_up_rot_out);
+            if (eff_up_osig != nullptr && loc < chunk && col < k_cols) {
+                const uint32_t ucol = up_bit_off + col;
+                const uint32_t us = eff_up_osig[ucol >> 5];
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    u[i] = fitq_apply_sign_word(u[i], us, ucol + i);
                 }
             }
         }

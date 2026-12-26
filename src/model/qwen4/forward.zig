@@ -746,7 +746,10 @@ fn submitFitqMoeMatmul(
     if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
     const fd0 = vh.fitq_desc0;
     const g_r = (fd0.r_total + 63) / 64;
-    const use_sk4 = canUseGgmlCtaSk4(pairs, fd0.r_total, fd0.k_cols);
+    const use_sk4 = if (mode == .grouped_gemv)
+        (fd0.k_cols >= 512 and fd0.r_total <= 16384 and g_r >= 4)
+    else
+        canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
     const gemv_m_tok = if (rids_va != 0) pairs / @max(@as(u32, 1), x_src_div) else pairs;
     const routed_expert_mod = if (rk.w.sh.moe_ep and rk.w.sh.moe_ep_world > 1)
@@ -896,6 +899,7 @@ pub const V5DenseMatmulOp = struct {
     out_va: u64,
     out_stride: u32,
     out_f32: bool = false,
+    apply_unrot: bool = false,
 };
 
 fn makeV5GemvArgs(
@@ -1049,12 +1053,24 @@ pub fn submitV5DenseMatmulGroup(
     ops: []const V5DenseMatmulOp,
     first_opts: hal.DispatchOpts,
 ) !void {
+    _ = try submitV5DenseMatmulGroupUnrot(self, rk, m_tokens, ops, first_opts);
+}
+
+pub fn submitV5DenseMatmulGroupUnrot(
+    self: anytype,
+    rk: Qwen4RankView,
+    m_tokens: u32,
+    ops: []const V5DenseMatmulOp,
+    first_opts: hal.DispatchOpts,
+) ![types.v5_splitk_slots]bool {
     std.debug.assert(ops.len <= types.v5_splitk_slots);
     var sks: [types.v5_splitk_slots]u32 = @splat(1);
     var sk_is_v6: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_ggml: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_fitq: [types.v5_splitk_slots]bool = @splat(false);
     var sk_is_fitq2: [types.v5_splitk_slots]bool = @splat(false);
+    var sk_apply_unrot: [types.v5_splitk_slots]bool = @splat(false);
+    var fused_unrot: [types.v5_splitk_slots]bool = @splat(false);
     var any_splitk = false;
     var tp_plans: [types.v5_splitk_slots]?hi2_v6_twopass.TwoPassPlan = @splat(null);
     var any_twopass = false;
@@ -1237,6 +1253,11 @@ pub fn submitV5DenseMatmulGroup(
                 sks[i] = sk;
                 sk_is_fitq[i] = true;
                 sk_is_fitq2[i] = is_v2;
+                const can_fuse_fitq2_unrot = op.apply_unrot and is_v2 and
+                    fd0.rot_out == 128 and (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0;
+                sk_apply_unrot[i] = can_fuse_fitq2_unrot;
+                const fuse_bm64_bn128_unrot = (sk == 1) and !is_bm16 and use_bn128 and can_fuse_fitq2_unrot;
+                if (fuse_bm64_bn128_unrot) fused_unrot[i] = true;
                 if (sk > 1) any_splitk = true;
                 const gx: u32 = (m_tokens + bm - 1) / bm;
                 const gy: u32 = if (is_bm16 or use_bn128) (fd0.r_total + 127) / 128 else g_r;
@@ -1263,7 +1284,7 @@ pub fn submitV5DenseMatmulGroup(
                     .out_stride = if (sk > 1) fd0.r_total else op.out_stride,
                     .expert_mod = 1,
                     .out_f32 = if (sk > 1) 1 else @intFromBool(op.out_f32),
-                    .split_k = if (sk > 1) sk else 0,
+                    .split_k = if (sk > 1) sk else if (fuse_bm64_bn128_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -1462,11 +1483,39 @@ pub fn submitV5DenseMatmulGroup(
         }
     }
 
-    if (!any_splitk) return;
+    if (!any_splitk) return fused_unrot;
     var first_red = true;
     for (ops, 0..) |op, i| {
         const sk = sks[i];
         if (sk <= 1) continue;
+        if (sk_is_fitq2[i] and sk_apply_unrot[i]) {
+            const fd0 = op.vh.fitq_desc0;
+            const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                .partial_va = rk.scratch.v5_splitk_partials[i].va,
+                .eff_scale_va = fd0.eff_scale_va,
+                .out_signs_va = fd0.out_signs_va,
+                .out_va = op.out_va,
+                .m_tokens = m_tokens,
+                .r_total = fd0.r_total,
+                .out_stride = op.out_stride,
+                .split_k = sk,
+                .rot_out = fd0.rot_out,
+                .out_f32 = @intFromBool(op.out_f32),
+            };
+            try self.device.submitKernelEx(
+                rk.q,
+                rk.k.fitq2.splitk_reduce_unrot,
+                .{ (fd0.r_total + 511) / 512, m_tokens, 1 },
+                .{ 128, 1, 1 },
+                0,
+                std.mem.asBytes(&ur_args),
+                null,
+                if (first_red) q_pipe else q_par,
+            );
+            fused_unrot[i] = true;
+            first_red = false;
+            continue;
+        }
         const d0 = op.vh.desc0;
         const red_args = makeV5SplitKReduceArgs(
             rk.scratch.v5_splitk_partials[i].va,
@@ -1501,6 +1550,7 @@ pub fn submitV5DenseMatmulGroup(
         );
         first_red = false;
     }
+    return fused_unrot;
 }
 
 pub fn submitV5DenseMatmul(
@@ -1523,6 +1573,32 @@ pub fn submitV5DenseMatmul(
         .out_stride = out_stride,
         .out_f32 = out_f32,
     }}, opts);
+}
+
+fn submitFitqDenseMatmulUnrot(
+    self: anytype,
+    rk: Qwen4RankView,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    vh: types.V5WeightHandle,
+    out_va: u64,
+    m_tokens: u32,
+    out_stride: u32,
+    out_f32: bool,
+    opts: hal.DispatchOpts,
+) !bool {
+    const fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tokens, &.{.{
+        .x_i8_va = x_i8_va,
+        .x_sc_va = x_sc_va,
+        .x_sum_va = x_sum_va,
+        .vh = vh,
+        .out_va = out_va,
+        .out_stride = out_stride,
+        .out_f32 = out_f32,
+        .apply_unrot = true,
+    }}, opts);
+    return fused[0];
 }
 
 pub fn submitV5Unrot(
@@ -1648,16 +1724,8 @@ pub fn submitV5Dense(
     if (vh.isFitq()) {
         const k_cols = vh.kCols();
         try submitFitqQuantA8(self, rk, x_va, vh, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tokens, k_cols, k_cols, q_pipe);
-        try submitV5DenseMatmulGroup(self, rk, m_tokens, &.{.{
-            .x_i8_va = rk.scratch.x_i8.va,
-            .x_sc_va = rk.scratch.x_sc.va,
-            .x_sum_va = rk.scratch.x_sum.va,
-            .vh = vh,
-            .out_va = out_va,
-            .out_stride = out_stride,
-            .out_f32 = out_f32,
-        }}, q_pipe);
-        try submitV5Unrot(self, rk, vh, out_va, m_tokens, out_stride, out_f32, q_pipe);
+        const fused = try submitFitqDenseMatmulUnrot(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, vh, out_va, m_tokens, out_stride, out_f32, q_pipe);
+        if (!fused) try submitV5Unrot(self, rk, vh, out_va, m_tokens, out_stride, out_f32, q_pipe);
         return;
     }
     if (vh.isGgml()) {
@@ -1899,6 +1967,13 @@ fn advanceSharedExpertEx(
     const sh_up_out_va = rk.scratch.sh_gu.va + @as(u64, sh_inter) * 2;
     const is_ggml = moe.sh_gate.isGgml();
     const is_fitq = moe.sh_gate.isFitq();
+    const fuse_sh_gu_unrot = is_fitq and moe.sh_down.isFitq2() and
+        moe.sh_gate.isFitq() and moe.sh_up.isFitq() and
+        moe.sh_gate.fitq_desc0.rot_out <= 128 and moe.sh_up.fitq_desc0.rot_out <= 128 and
+        (sh_inter & 3) == 0 and
+        (moe.sh_gate.desc0.rot_out <= 1 or (sh_inter & (moe.sh_gate.desc0.rot_out - 1)) == 0) and
+        (moe.sh_up.desc0.rot_out <= 1 or (sh_inter & (moe.sh_up.desc0.rot_out - 1)) == 0) and
+        (moe.sh_gate.desc0.rot_out > 1 or moe.sh_up.desc0.rot_out > 1);
 
     switch (state.*) {
         .fwht_in => {
@@ -1935,7 +2010,7 @@ fn advanceSharedExpertEx(
                 .{ .x_i8_va = g_i8_va, .x_sc_va = g_sc_va, .x_sum_va = g_sum_va, .vh = moe.sh_gate, .out_va = rk.scratch.sh_gu.va, .out_stride = 2 * sh_inter },
                 .{ .x_i8_va = up_i8_va, .x_sc_va = up_sc_va, .x_sum_va = up_sum_va, .vh = moe.sh_up, .out_va = sh_up_out_va, .out_stride = 2 * sh_inter },
             }, opts);
-            state.* = if (moe.sh_gate.desc0.rot_out > 1 or moe.sh_up.desc0.rot_out > 1) .gate_up_unrot else .fwht_down;
+            state.* = if (!fuse_sh_gu_unrot and (moe.sh_gate.desc0.rot_out > 1 or moe.sh_up.desc0.rot_out > 1)) .gate_up_unrot else .fwht_down;
         },
         .gate_up_unrot => {
             var used_first = false;
@@ -1952,22 +2027,39 @@ fn advanceSharedExpertEx(
             if (moe.sh_down.isFitq()) {
                 const is_v2 = moe.sh_down.isFitq2();
                 if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
-                const sw_args = abi.Hix2FitqSwigluQuantA8Args{
-                    .gate_up_va = rk.scratch.sh_gu.va,
-                    .w13_descs_va = 0,
-                    .w2_descs_va = moe.sh_down.descs.va,
-                    .sorted_ids_va = 0,
-                    .out_i8_va = rk.scratch.sh_x_i8.va,
-                    .out_sc_va = rk.scratch.sh_x_sc.va,
-                    .out_sum_va = rk.scratch.sh_x_sum.va,
-                    .n_pairs = m,
-                    .k_cols = sh_inter,
-                    .expert_mod = 1,
-                    .gate_up_stride = 2 * sh_inter,
-                };
-                const sw_k = if (is_v2) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
                 const sw_lds: u32 = if (is_v2 and moe.sh_down.fitq_desc0.rot_in > 128) 16384 else 0;
-                try self.device.submitKernelEx(rk.q, sw_k, .{ m, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, opts);
+                if (fuse_sh_gu_unrot) {
+                    const dual_args = abi.Hix2FitqSwigluDualQuantA8Args{
+                        .gate_up_va = rk.scratch.sh_gu.va,
+                        .gate_desc_va = moe.sh_gate.descs.va,
+                        .up_desc_va = moe.sh_up.descs.va,
+                        .w2_desc_va = moe.sh_down.descs.va,
+                        .out_i8_va = rk.scratch.sh_x_i8.va,
+                        .out_sc_va = rk.scratch.sh_x_sc.va,
+                        .out_sum_va = rk.scratch.sh_x_sum.va,
+                        .n_pairs = m,
+                        .k_cols = sh_inter,
+                        .gate_up_stride = 2 * sh_inter,
+                        ._pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.fitq2.swiglu_quant_a8_blk128_dual, .{ m, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&dual_args), null, opts);
+                } else {
+                    const sw_args = abi.Hix2FitqSwigluQuantA8Args{
+                        .gate_up_va = rk.scratch.sh_gu.va,
+                        .w13_descs_va = 0,
+                        .w2_descs_va = moe.sh_down.descs.va,
+                        .sorted_ids_va = 0,
+                        .out_i8_va = rk.scratch.sh_x_i8.va,
+                        .out_sc_va = rk.scratch.sh_x_sc.va,
+                        .out_sum_va = rk.scratch.sh_x_sum.va,
+                        .n_pairs = m,
+                        .k_cols = sh_inter,
+                        .expert_mod = 1,
+                        .gate_up_stride = 2 * sh_inter,
+                    };
+                    const sw_k = if (is_v2) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
+                    try self.device.submitKernelEx(rk.q, sw_k, .{ m, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, opts);
+                }
             } else if (moe.sh_down.isGgml()) {
                 try submitGgmlQuantA8(self, rk, rk.scratch.sh_gu.va, rk.scratch.sh_x_i8.va, rk.scratch.sh_x_sc.va, rk.scratch.sh_x_sum.va, m, sh_inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * sh_inter, opts);
             } else {
@@ -1994,7 +2086,7 @@ fn advanceSharedExpertEx(
             state.* = .down_mm;
         },
         .down_mm => {
-            try submitV5DenseMatmulGroup(self, rk, m, &.{.{
+            const down_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m, &.{.{
                 .x_i8_va = rk.scratch.sh_x_i8.va,
                 .x_sc_va = rk.scratch.sh_x_sc.va,
                 .x_sum_va = rk.scratch.sh_x_sum.va,
@@ -2002,8 +2094,9 @@ fn advanceSharedExpertEx(
                 .out_va = rk.scratch.sh_out.va,
                 .out_stride = H,
                 .out_f32 = false,
+                .apply_unrot = true,
             }}, opts);
-            state.* = if (moe.sh_down.desc0.rot_out > 1) .down_unrot else .done;
+            state.* = if (!down_fused[0] and moe.sh_down.desc0.rot_out > 1) .down_unrot else .done;
         },
         .down_unrot => {
             try submitV5Unrot(self, rk, moe.sh_down, rk.scratch.sh_out.va, m, H, false, opts);
@@ -4773,16 +4866,17 @@ pub fn submitLayerGdn(
         const use_m8_conv = (m_tot > 4 and conv_vb == null and items.len == 1);
         const conv_kern = if (use_m8_conv) rk.k.v5_gemv_a8_cta_sk4_conv_silu_m8 else rk.k.v5_gemv_a8_cta_sk4_conv_silu;
         const g_r_qkv = (gw.qkv.desc0.r_total + 63) / 64;
+        var z_fused = false;
         if (z_sk) {
-            try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+            z_fused = try submitFitqDenseMatmulUnrot(self, rk, z_i8_va, z_sc_va, z_sum_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
             try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_par);
             if (conv_vb) |vb| if (graph_cap) |gc| try gc.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
         } else {
             try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_pipe);
             if (conv_vb) |vb| if (graph_cap) |gc| try gc.recordBankVaPatch(@offsetOf(abi.Hix2V5GemvA8ConvSiluArgs, "conv_state_vas"), @intCast(m_tot), vb.num_banks, conv_bank_vas);
-            try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
+            z_fused = try submitFitqDenseMatmulUnrot(self, rk, z_i8_va, z_sc_va, z_sum_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
         }
-        if (gw.z.desc0.rot_out > 1) {
+        if (!z_fused and gw.z.desc0.rot_out > 1) {
             try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
         }
         if (ss_opt) |ss| {
@@ -4791,13 +4885,13 @@ pub fn submitLayerGdn(
             _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_z, rk.scratch.blk_in.va, H, rk.scratch.gdn_z.va, vdim, m_tot, self.device, q_pipe);
         }
     } else {
-        try submitV5DenseMatmulGroup(self, rk, m_tot, &.{
-            .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = gw.qkv, .out_va = qkv_proj_va, .out_stride = c_gdn },
-            .{ .x_i8_va = z_i8_va, .x_sc_va = z_sc_va, .x_sum_va = z_sum_va, .vh = gw.z, .out_va = rk.scratch.gdn_z.va, .out_stride = vdim },
+        const gdn_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tot, &.{
+            .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = gw.qkv, .out_va = qkv_proj_va, .out_stride = c_gdn, .apply_unrot = gw.qkv.isFitq() },
+            .{ .x_i8_va = z_i8_va, .x_sc_va = z_sc_va, .x_sum_va = z_sum_va, .vh = gw.z, .out_va = rk.scratch.gdn_z.va, .out_stride = vdim, .apply_unrot = true },
         }, q_pipe);
 
-        const qkv_rot = gw.qkv.desc0.rot_out > 1;
-        const z_rot = gw.z.desc0.rot_out > 1;
+        const qkv_rot = gw.qkv.desc0.rot_out > 1 and !gdn_fused[0];
+        const z_rot = gw.z.desc0.rot_out > 1 and !gdn_fused[1];
         if (qkv_rot) {
             try submitGdnQkvUnrot(self, rk, gw.*, qkv_proj_va, m_tot, q_pipe);
             if (z_rot) try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
@@ -4937,7 +5031,7 @@ pub fn submitLayerGdn(
                     }
                 }
             }
-            try submitV5DenseMatmulGroup(self, rk, m_tot, &.{.{
+            const gdn_out_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tot, &.{.{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
                 .x_sum_va = if (is_fitq2_gdn) rk.scratch.x_sum.va else 0,
@@ -4945,8 +5039,9 @@ pub fn submitLayerGdn(
                 .out_va = rk.scratch.sub_out.va,
                 .out_stride = H,
                 .out_f32 = false,
+                .apply_unrot = true,
             }}, q_pipe);
-            try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+            if (!gdn_out_fused[0]) try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
             return;
         }
         var state_vas: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u64 = @splat(0);
@@ -4987,7 +5082,7 @@ pub fn submitLayerGdn(
             .out_sum_va = if (is_fitq2_gdn) rk.scratch.x_sum.va else 0,
         };
         try self.device.submitKernelEx(rk.q, if (gdn_nt_state) rk.k.gdn_rec_norm_gate_fwht_nt else rk.k.gdn_rec_norm_gate_fwht, .{ h_v, 4, @intCast(items.len) }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa), null, q_pipe);
-        try submitV5DenseMatmulGroup(self, rk, m_tot, &.{.{
+        const gdn_out_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tot, &.{.{
             .x_i8_va = rk.scratch.x_i8.va,
             .x_sc_va = rk.scratch.x_sc.va,
             .x_sum_va = if (is_fitq2_gdn) rk.scratch.x_sum.va else 0,
@@ -4995,8 +5090,9 @@ pub fn submitLayerGdn(
             .out_va = rk.scratch.sub_out.va,
             .out_stride = H,
             .out_f32 = false,
+            .apply_unrot = true,
         }}, q_pipe);
-        try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+        if (!gdn_out_fused[0]) try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
         return;
     }
 
@@ -5298,7 +5394,7 @@ pub fn submitLayerGdn(
             .out_sum_va = if (is_fitq2_gdn) rk.scratch.x_sum.va else 0,
         };
         try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate_fwht, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null, q_pipe);
-        try submitV5DenseMatmulGroup(self, rk, m_tot, &.{.{
+        const gdn_out_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tot, &.{.{
             .x_i8_va = rk.scratch.x_i8.va,
             .x_sc_va = rk.scratch.x_sc.va,
             .x_sum_va = if (is_fitq2_gdn) rk.scratch.x_sum.va else 0,
@@ -5306,8 +5402,9 @@ pub fn submitLayerGdn(
             .out_va = rk.scratch.sub_out.va,
             .out_stride = H,
             .out_f32 = false,
+            .apply_unrot = true,
         }}, q_pipe);
-        try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+        if (!gdn_out_fused[0]) try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
     } else {
         const gna = abi.Hix2Qwen4GdnNormGateArgs{
             .y_raw_va = rk.scratch.gdn_y_raw.va,
@@ -5396,10 +5493,10 @@ pub fn submitLayerQsa(
     }
     try submitDenseEx(self, rk, rk.scratch.blk_in.va, qw.idx_qk.va, rk.scratch.qsa_idx_qk.va, m_tot, (i_h + 1) * i_d, H, q_par);
 
-    try submitV5DenseMatmulGroup(self, rk, m_tot, &.{
-        .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = qw.q, .out_va = rk.scratch.qsa_q_gate.va, .out_stride = h_q * 2 * D },
-        .{ .x_i8_va = k_i8_va, .x_sc_va = k_sc_va, .x_sum_va = k_sum_va, .vh = qw.k, .out_va = rk.scratch.qsa_k.va, .out_stride = h_kv * D },
-        .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D },
+    const qsa_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tot, &.{
+        .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = qw.q, .out_va = rk.scratch.qsa_q_gate.va, .out_stride = h_q * 2 * D, .apply_unrot = true },
+        .{ .x_i8_va = k_i8_va, .x_sc_va = k_sc_va, .x_sum_va = k_sum_va, .vh = qw.k, .out_va = rk.scratch.qsa_k.va, .out_stride = h_kv * D, .apply_unrot = true },
+        .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D, .apply_unrot = true },
     }, q_pipe);
 
     const can_qsa_ring_banked = (items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
@@ -5456,15 +5553,15 @@ pub fn submitLayerQsa(
 
     var q3_first = true;
     const solospec_lora_qsa: ?*const @import("solospec.zig").SoloSpecRuntime = if (self.solospec_draft_active and self.solospec != null) &(self.solospec.?) else null;
-    if (qw.q.desc0.rot_out > 1) {
+    if (qw.q.desc0.rot_out > 1 and !qsa_fused[0]) {
         try submitV5Unrot(self, rk, qw.q, rk.scratch.qsa_q_gate.va, m_tot, h_q * 2 * D, false, q_pipe);
         q3_first = false;
     }
-    if (qw.k.desc0.rot_out > 1) {
+    if (qw.k.desc0.rot_out > 1 and !qsa_fused[1]) {
         try submitV5Unrot(self, rk, qw.k, rk.scratch.qsa_k.va, m_tot, h_kv * D, false, if (q3_first) q_pipe else q_par);
         q3_first = false;
     }
-    if (qw.v.desc0.rot_out > 1) {
+    if (qw.v.desc0.rot_out > 1 and !qsa_fused[2]) {
         try submitV5Unrot(self, rk, qw.v, rk.scratch.qsa_v.va, m_tot, h_kv * D, false, if (q3_first) q_pipe else q_par);
         q3_first = false;
     }

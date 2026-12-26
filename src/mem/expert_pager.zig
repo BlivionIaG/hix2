@@ -501,6 +501,28 @@ pub fn ExpertPager(comptime Format: type) type {
                 vram_budget_rem_mb * 1024 * 1024
             else
                 std.math.maxInt(usize);
+            if (cfg.shared_vram_slab and cfg.vram_slots_per_layer == 0 and cfg.vram_slots_total == 0 and cfg.vram_budget_mb > 0 and min_pb != max_pb and total_vram_slots * max_pb > budget_limit) {
+                var max_norm_exp: usize = 0;
+                for (normal_exp) |nl| max_norm_exp = @max(max_norm_exp, nl);
+                const max_shared_slots = budget_limit / max_pb;
+                if (max_shared_slots >= 2 * max_norm_exp + n_layers * (min_floor + 4)) {
+                    while (total_vram_slots > max_shared_slots) {
+                        var trim_l: ?usize = null;
+                        var best_excess: usize = 0;
+                        for (0..n_layers) |l| {
+                            const floor_l = @min(normal_exp[l], min_floor);
+                            const excess = vram_slots_per_layer[l] -| floor_l;
+                            if (excess > best_excess) {
+                                best_excess = excess;
+                                trim_l = l;
+                            }
+                        }
+                        const tl = trim_l orelse break;
+                        vram_slots_per_layer[tl] -= 1;
+                        total_vram_slots -= 1;
+                    }
+                }
+            }
             const use_shared = cfg.shared_vram_slab and cfg.vram_slots_per_layer == 0 and
                 (min_pb == max_pb or total_vram_slots * max_pb <= budget_limit);
 
@@ -6008,4 +6030,30 @@ test "MoeExpertPager copies exact slab_bytes per expert and isolates outlier exp
     const st = pager.snapshotStats();
     try std.testing.expect(st.dual_stage_staged > 0);
     try std.testing.expect(st.dual_stage_bytes_h2d < st.dual_stage_staged * pager.core.layers[0].pool.cfg.page_bytes);
+}
+
+test "planStagedLayout trims heterogeneous normal pool to enable shared slab and dual_stage" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 40;
+    const n_exp: usize = 256;
+    const eff_pb = try allocator.alloc(usize, n_layers);
+    defer allocator.free(eff_pb);
+    for (0..n_layers) |l| {
+        eff_pb[l] = if (l == 0) 698_624 else 796_928;
+    }
+    // 3680 MiB budget leaves avg_pb slots (4914) * max_pb (796928) > budget_limit (3,858,759,680 B),
+    // but trimming ~70 slots to budget_limit / max_pb (4842) keeps well above 2*256 + 40*20 = 1312.
+    const cfg = MoeOffloadConfig{
+        .vram_budget_mb = 3680,
+        .min_slots_per_layer = 16,
+        .shared_vram_slab = true,
+        .non_inclusive = false,
+    };
+    const plan = try ExpertPager(Qwen4Format).planStagedLayout(allocator, n_layers, n_exp, eff_pb, cfg);
+    defer plan.deinit(allocator);
+    try std.testing.expect(plan.use_shared);
+    try std.testing.expect(plan.total_vram_slots * plan.max_pb <= cfg.vram_budget_mb * 1024 * 1024);
+    var sum_slots: usize = 0;
+    for (plan.vram_slots_per_layer) |s| sum_slots += s;
+    try std.testing.expectEqual(plan.total_vram_slots, sum_slots);
 }

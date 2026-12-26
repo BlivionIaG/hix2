@@ -108,6 +108,8 @@ comptime {
     if (@sizeOf(abi.Hix2FitqGemvA8Args) != 72) @compileError("Hix2FitqGemvA8Args size mismatch");
     if (@sizeOf(abi.Hix2FitqGemvA8GroupedArgs) != 72) @compileError("Hix2FitqGemvA8GroupedArgs size mismatch");
     if (@sizeOf(abi.Hix2FitqGemmA8Args) != 88) @compileError("Hix2FitqGemmA8Args size mismatch");
+    if (@sizeOf(abi.Hix2FitqSplitKReduceUnrotArgs) != 56) @compileError("Hix2FitqSplitKReduceUnrotArgs size mismatch");
+    if (@sizeOf(abi.Hix2FitqSwigluDualQuantA8Args) != 72) @compileError("Hix2FitqSwigluDualQuantA8Args size mismatch");
 }
 
 pub const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
@@ -556,9 +558,11 @@ pub const Fitq2Kernels = struct {
     has_v4_split: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    swiglu_quant_a8_blk128_dual: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     unrot_out: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_unrot_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    splitk_reduce_unrot: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     v4_lo: FitqCodeKernels = .{},
     v4_hi: FitqCodeKernels = .{},
     by_code: [16]FitqCodeKernels = std.mem.zeroes([16]FitqCodeKernels),
@@ -629,9 +633,11 @@ pub const Fitq2Kernels = struct {
             .loaded = true,
             .quant_a8_blk128 = try device.getKernel(fitq2_mod, "hix2_fitq2_quant_a8_blk128"),
             .swiglu_quant_a8_blk128 = try device.getKernel(fitq2_mod, "hix2_fitq2_swiglu_quant_a8_blk128"),
+            .swiglu_quant_a8_blk128_dual = try device.getKernel(fitq2_mod, "hix2_fitq2_swiglu_quant_a8_blk128_dual"),
             .unrot_out = try device.getKernel(fitq2_mod, "hix2_fitq2_unrot_out"),
             .moe_unrot_reduce = try device.getKernel(fitq2_mod, "hix2_fitq2_moe_unrot_reduce"),
             .splitk_reduce = try device.getKernel(fitq2_mod, "hix2_fitq2_splitk_reduce"),
+            .splitk_reduce_unrot = try device.getKernel(fitq2_mod, "hix2_fitq2_splitk_reduce_unrot"),
             .by_code = undefined,
         };
         const code_names = [_][:0]const u8{

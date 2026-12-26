@@ -18,6 +18,11 @@ void hix2_fitq2_swiglu_quant_a8_blk128(Hix2FitqSwigluQuantA8Args args) {
     hix2_kir::fitq2_swiglu_quant_a8_blk128_impl(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq2_swiglu_quant_a8_blk128_dual(Hix2FitqSwigluDualQuantA8Args args) {
+    hix2_kir::fitq2_swiglu_quant_a8_blk128_dual_impl(args);
+}
+
 extern "C" __global__ __launch_bounds__(128, 4)
 void hix2_fitq2_unrot_out(Hix2FitqUnrotOutArgs args) {
     hix2_kir::fitq_unrot_out_impl(args);
@@ -31,6 +36,11 @@ void hix2_fitq2_moe_unrot_reduce(Hix2FitqMoeUnrotReduceArgs args) {
 extern "C" __global__ __launch_bounds__(256, 4)
 void hix2_fitq2_splitk_reduce(Hix2V5SplitKReduceArgs args) {
     hix2_kir::kir_splitk_reduce_impl<Hix2V5SplitKReduceArgs, false, true, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_fitq2_splitk_reduce_unrot(Hix2FitqSplitKReduceUnrotArgs args) {
+    hix2_kir::fitq2_splitk_reduce_unrot_impl(args);
 }
 
 #define HIX2_FITQ2_DEFINE_CODE_KERNELS(NAME, CODE_ID) \
