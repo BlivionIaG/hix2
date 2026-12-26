@@ -455,6 +455,117 @@ test "validator rejects barriers in divergent control flow and accepts uniform b
     }
 }
 
+test "validator rejects wave collectives in lane-divergent control flow and accepts wave-uniform ones" {
+    const allocator = std.testing.allocator;
+
+    // 1) Negative: WaveSum inside If(lane_id < 16u).
+    {
+        var b = ast.Builder.init(allocator, "bad_wsum_lane", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const st = try b.storeGlobal(p_out, try b.laneId(), try b.waveSum(try b.constF32(1.0)), .cached);
+        const ifs = try b.ifStmt(try b.bin(.lt, try b.laneId(), try b.constU32(16)), &.{st}, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 2) Negative: WaveMax inside If(tid.x < n).
+    {
+        var b = ast.Builder.init(allocator, "bad_wmax_tid", 32);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const st = try b.storeGlobal(p_out, try b.laneId(), try b.waveMax(try b.constF32(1.0)), .cached);
+        const ifs = try b.ifStmt(try b.bin(.lt, try b.tid(.x), try b.param(p_n)), &.{st}, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 3) Negative: LaneShuffleXor inside If(lane_id < 16u).
+    {
+        var b = ast.Builder.init(allocator, "bad_shfl_lane", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const sh = try b.laneShuffleXor(try b.constF32(1.0), 1);
+        const st = try b.storeGlobal(p_out, try b.laneId(), sh, .cached);
+        const ifs = try b.ifStmt(try b.bin(.lt, try b.laneId(), try b.constU32(16)), &.{st}, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 4) Negative: WaveSum inside Loop with divergent bound (tid.x).
+    {
+        var b = ast.Builder.init(allocator, "bad_wsum_loop_tid", 32);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const iv = try b.addLoopIterVar("i", .u32);
+        const st = try b.storeGlobal(p_out, try b.laneId(), try b.waveSum(try b.constF32(1.0)), .cached);
+        const lp = try b.loop(iv, try b.tid(.x), try b.param(p_n), try b.constU32(32), &.{st});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 5) Negative: WaveSum hidden inside short-circuiting && rhs.
+    {
+        var b = ast.Builder.init(allocator, "bad_wsum_short_circuit", 32);
+        defer b.deinit();
+        const cond = try b.bin(
+            .logical_and,
+            try b.bin(.lt, try b.laneId(), try b.constU32(16)),
+            try b.bin(.gt, try b.waveSum(try b.constF32(1.0)), try b.constF32(0.0)),
+        );
+        const ifs = try b.ifStmt(cond, &.{}, &.{});
+        var k = try b.finish(&.{ifs});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 6) Positive: WaveSum inside If(wave_id == 0u) and inside uniform If(n > 0u),
+    //    and WaveMax guarded by a WaveSum result (wave-uniform broadcast).
+    {
+        var b = ast.Builder.init(allocator, "ok_wave_uniform_collectives", 64);
+        defer b.deinit();
+        const p_n = try b.addParam("n", .scalar, .u32);
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const s_d = try b.declVar("s", .f32, false, try b.waveSum(try b.constF32(1.0)));
+        const m_st = try b.storeGlobal(p_out, try b.laneId(), try b.waveMax(try b.constF32(2.0)), .cached);
+        const if_s = try b.ifStmt(try b.bin(.gt, try b.varRef(s_d.var_id), try b.constF32(0.0)), &.{m_st}, &.{});
+        const if_w = try b.ifStmt(try b.bin(.eq, try b.waveId(), try b.constU32(0)), &.{ s_d.stmt_id, if_s }, &.{});
+        const if_u = try b.ifStmt(try b.bin(.gt, try b.param(p_n), try b.constU32(0)), &.{if_w}, &.{});
+        var k = try b.finish(&.{if_u});
+        defer k.deinit(allocator);
+        try k.validate();
+    }
+
+    // 7) Negative: LaneShuffleXor result is NOT wave-uniform, and WaveSum result is NOT CTA-uniform.
+    {
+        var b = ast.Builder.init(allocator, "bad_shfl_cond", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const sh_d = try b.declVar("sh", .f32, false, try b.laneShuffleXor(try b.constF32(1.0), 1));
+        const st = try b.storeGlobal(p_out, try b.laneId(), try b.waveSum(try b.constF32(1.0)), .cached);
+        const ifs = try b.ifStmt(try b.bin(.gt, try b.varRef(sh_d.var_id), try b.constF32(0.0)), &.{st}, &.{});
+        var k = try b.finish(&.{ sh_d.stmt_id, ifs });
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_bar_after_wsum", 64);
+        defer b.deinit();
+        const s_d = try b.declVar("s", .f32, false, try b.waveSum(try b.constF32(1.0)));
+        const bar = try b.barrier();
+        const ifs = try b.ifStmt(try b.bin(.gt, try b.varRef(s_d.var_id), try b.constF32(0.0)), &.{bar}, &.{});
+        var k = try b.finish(&.{ s_d.stmt_id, ifs });
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentBarrier, k.validate());
+    }
+}
+
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
     const allocator = std.testing.allocator;
     const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;

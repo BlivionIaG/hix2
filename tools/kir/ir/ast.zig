@@ -363,12 +363,14 @@ pub const Kernel = struct {
                 else => {},
             }
         }
-        // Scope-aware statement, expression type, and conservative CTA uniformity check.
+        // Scope-aware statement, expression type, and conservative CTA/wave uniformity check.
         var defined = try std.DynamicBitSet.initEmpty(std.heap.page_allocator, self.vars.len);
         defer defined.deinit();
         var uniform_vars = try std.DynamicBitSet.initEmpty(std.heap.page_allocator, self.vars.len);
         defer uniform_vars.deinit();
-        try self.validateStmts(self.body, &defined, &uniform_vars, true);
+        var wave_uniform_vars = try std.DynamicBitSet.initEmpty(std.heap.page_allocator, self.vars.len);
+        defer wave_uniform_vars.deinit();
+        try self.validateStmts(self.body, &defined, &uniform_vars, &wave_uniform_vars, true, true);
     }
 
     pub fn exprType(self: *const Kernel, id: ExprId) ValidationError!DType {
@@ -408,7 +410,13 @@ pub const Kernel = struct {
         };
     }
 
-    fn validateExpr(self: *const Kernel, id: ExprId, defined: *const std.DynamicBitSet) ValidationError!DType {
+    fn validateExpr(
+        self: *const Kernel,
+        id: ExprId,
+        defined: *const std.DynamicBitSet,
+        wave_uniform_vars: *const std.DynamicBitSet,
+        cf_wave_uniform: bool,
+    ) ValidationError!DType {
         if (id >= self.exprs.len) return error.ExprOutOfBounds;
         const e = self.exprs[id];
         return switch (e) {
@@ -433,52 +441,60 @@ pub const Kernel = struct {
             .load_global => |lg| blk: {
                 if (lg.param >= self.params.len) return error.ParamOutOfBounds;
                 if (self.params[lg.param].kind == .scalar) return error.ExpectedPointerParam;
-                const idx_ty = try self.validateExpr(lg.index, defined);
+                const idx_ty = try self.validateExpr(lg.index, defined, wave_uniform_vars, cf_wave_uniform);
                 if (!idx_ty.isInt()) return error.ExpectedIntIndex;
                 break :blk self.params[lg.param].dtype.computeType();
             },
             .load_lds => |ll| blk: {
                 if (ll.lds >= self.lds.len) return error.LdsOutOfBounds;
-                const idx_ty = try self.validateExpr(ll.index, defined);
+                const idx_ty = try self.validateExpr(ll.index, defined, wave_uniform_vars, cf_wave_uniform);
                 if (!idx_ty.isInt()) return error.ExpectedIntIndex;
                 break :blk self.lds[ll.lds].dtype.computeType();
             },
             .wave_sum => |inner| blk: {
-                if ((try self.validateExpr(inner, defined)) != .f32) return error.TypeMismatch;
+                if (!cf_wave_uniform) return error.DivergentWaveCollective;
+                if ((try self.validateExpr(inner, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
                 break :blk .f32;
             },
             .wave_max => |inner| blk: {
-                if ((try self.validateExpr(inner, defined)) != .f32) return error.TypeMismatch;
+                if (!cf_wave_uniform) return error.DivergentWaveCollective;
+                if ((try self.validateExpr(inner, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
                 break :blk .f32;
             },
             .lane_shuffle_xor => |sh| blk: {
+                if (!cf_wave_uniform) return error.DivergentWaveCollective;
                 if (!isValidXorMask(sh.mask)) return error.InvalidShuffleMask;
-                const ty = try self.validateExpr(sh.value, defined);
+                const ty = try self.validateExpr(sh.value, defined, wave_uniform_vars, cf_wave_uniform);
                 if (!ty.isNumeric()) return error.TypeMismatch;
                 break :blk ty;
             },
             .fma => |f| blk: {
-                if ((try self.validateExpr(f.a, defined)) != .f32) return error.TypeMismatch;
-                if ((try self.validateExpr(f.b, defined)) != .f32) return error.TypeMismatch;
-                if ((try self.validateExpr(f.c, defined)) != .f32) return error.TypeMismatch;
+                if ((try self.validateExpr(f.a, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
+                if ((try self.validateExpr(f.b, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
+                if ((try self.validateExpr(f.c, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
                 break :blk .f32;
             },
             .rsqrt, .exp, .silu, .cos, .sin => |inner| blk: {
-                if ((try self.validateExpr(inner, defined)) != .f32) return error.TypeMismatch;
+                if ((try self.validateExpr(inner, defined, wave_uniform_vars, cf_wave_uniform)) != .f32) return error.TypeMismatch;
                 break :blk .f32;
             },
             .neg => |inner| blk: {
-                const ty = try self.validateExpr(inner, defined);
+                const ty = try self.validateExpr(inner, defined, wave_uniform_vars, cf_wave_uniform);
                 if (ty != .f32 and ty != .i32) return error.TypeMismatch;
                 break :blk ty;
             },
             .cast => |c| blk: {
-                _ = try self.validateExpr(c.value, defined);
+                _ = try self.validateExpr(c.value, defined, wave_uniform_vars, cf_wave_uniform);
                 break :blk c.dtype.computeType();
             },
             .bin => |b| blk: {
-                const lt = try self.validateExpr(b.lhs, defined);
-                const rt = try self.validateExpr(b.rhs, defined);
+                const lt = try self.validateExpr(b.lhs, defined, wave_uniform_vars, cf_wave_uniform);
+                // Short-circuiting && / || execute rhs conditionally on lanes where lhs holds.
+                const rhs_wave_u = switch (b.op) {
+                    .logical_and, .logical_or => cf_wave_uniform and self.isExprWaveUniform(b.lhs, wave_uniform_vars),
+                    else => cf_wave_uniform,
+                };
+                const rt = try self.validateExpr(b.rhs, defined, wave_uniform_vars, rhs_wave_u);
                 if (lt != rt) return error.TypeMismatch;
                 switch (b.op) {
                     .add, .sub, .mul, .div => {
@@ -518,7 +534,30 @@ pub const Kernel = struct {
         };
     }
 
-    fn taintLoopUniformity(self: *const Kernel, stmts: []const StmtId, defined: *const std.DynamicBitSet, uniform_vars: *std.DynamicBitSet, cf_uniform: bool) bool {
+    fn isExprWaveUniform(self: *const Kernel, id: ExprId, wave_uniform_vars: *const std.DynamicBitSet) bool {
+        if (id >= self.exprs.len) return false;
+        return switch (self.exprs[id]) {
+            // Full-wave reductions broadcast one value to all 32 lanes; wave_id is constant per wave.
+            .param, .const_f32, .const_u32, .const_i32, .const_bool, .block_id, .wave_id, .wave_sum, .wave_max => true,
+            .var_ref => |vid| vid < self.vars.len and wave_uniform_vars.isSet(vid),
+            // Lane-varying built-ins, memory loads, and lane_shuffle_xor can differ across lanes.
+            .tid, .lane_id, .load_global, .load_lds, .lane_shuffle_xor => false,
+            .fma => |f| self.isExprWaveUniform(f.a, wave_uniform_vars) and self.isExprWaveUniform(f.b, wave_uniform_vars) and self.isExprWaveUniform(f.c, wave_uniform_vars),
+            .rsqrt, .exp, .silu, .cos, .sin, .neg => |inner| self.isExprWaveUniform(inner, wave_uniform_vars),
+            .cast => |c| self.isExprWaveUniform(c.value, wave_uniform_vars),
+            .bin => |b| self.isExprWaveUniform(b.lhs, wave_uniform_vars) and self.isExprWaveUniform(b.rhs, wave_uniform_vars),
+        };
+    }
+
+    fn taintLoopUniformity(
+        self: *const Kernel,
+        stmts: []const StmtId,
+        defined: *const std.DynamicBitSet,
+        uniform_vars: *std.DynamicBitSet,
+        wave_uniform_vars: *std.DynamicBitSet,
+        cf_uniform: bool,
+        cf_wave_uniform: bool,
+    ) bool {
         var changed = false;
         for (stmts) |sid| {
             if (sid >= self.stmts.len) continue;
@@ -532,12 +571,25 @@ pub const Kernel = struct {
                         uniform_vars.unset(dv.var_id);
                         changed = true;
                     }
+                    const is_wu = cf_wave_uniform and self.isExprWaveUniform(dv.init, wave_uniform_vars);
+                    if (is_wu and !defined.isSet(dv.var_id)) {
+                        if (!wave_uniform_vars.isSet(dv.var_id)) wave_uniform_vars.set(dv.var_id);
+                    } else if (!is_wu and wave_uniform_vars.isSet(dv.var_id)) {
+                        wave_uniform_vars.unset(dv.var_id);
+                        changed = true;
+                    }
                 },
                 .assign => |asg| {
                     if (asg.var_id >= self.vars.len) continue;
                     if (!(cf_uniform and self.isExprUniform(asg.value, uniform_vars))) {
                         if (uniform_vars.isSet(asg.var_id)) {
                             uniform_vars.unset(asg.var_id);
+                            changed = true;
+                        }
+                    }
+                    if (!(cf_wave_uniform and self.isExprWaveUniform(asg.value, wave_uniform_vars))) {
+                        if (wave_uniform_vars.isSet(asg.var_id)) {
+                            wave_uniform_vars.unset(asg.var_id);
                             changed = true;
                         }
                     }
@@ -548,16 +600,25 @@ pub const Kernel = struct {
                         self.isExprUniform(lp.start, uniform_vars) and
                         self.isExprUniform(lp.stop, uniform_vars) and
                         self.isExprUniform(lp.step, uniform_vars);
+                    const inner_wu = cf_wave_uniform and
+                        self.isExprWaveUniform(lp.start, wave_uniform_vars) and
+                        self.isExprWaveUniform(lp.stop, wave_uniform_vars) and
+                        self.isExprWaveUniform(lp.step, wave_uniform_vars);
                     if (!inner_u and uniform_vars.isSet(lp.iter_var)) {
                         uniform_vars.unset(lp.iter_var);
                         changed = true;
                     }
-                    if (self.taintLoopUniformity(lp.body, defined, uniform_vars, inner_u)) changed = true;
+                    if (!inner_wu and wave_uniform_vars.isSet(lp.iter_var)) {
+                        wave_uniform_vars.unset(lp.iter_var);
+                        changed = true;
+                    }
+                    if (self.taintLoopUniformity(lp.body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu)) changed = true;
                 },
                 .if_stmt => |ifs| {
                     const inner_u = cf_uniform and self.isExprUniform(ifs.cond, uniform_vars);
-                    if (self.taintLoopUniformity(ifs.then_body, defined, uniform_vars, inner_u)) changed = true;
-                    if (self.taintLoopUniformity(ifs.else_body, defined, uniform_vars, inner_u)) changed = true;
+                    const inner_wu = cf_wave_uniform and self.isExprWaveUniform(ifs.cond, wave_uniform_vars);
+                    if (self.taintLoopUniformity(ifs.then_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu)) changed = true;
+                    if (self.taintLoopUniformity(ifs.else_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu)) changed = true;
                 },
                 .store_global, .store_lds, .barrier => {},
             }
@@ -570,7 +631,9 @@ pub const Kernel = struct {
         stmts: []const StmtId,
         defined: *std.DynamicBitSet,
         uniform_vars: *std.DynamicBitSet,
+        wave_uniform_vars: *std.DynamicBitSet,
         cf_uniform: bool,
+        cf_wave_uniform: bool,
     ) ValidationError!void {
         var added: [64]VarId = undefined;
         var added_len: usize = 0;
@@ -580,10 +643,12 @@ pub const Kernel = struct {
             for (added[0..added_len]) |vid| {
                 defined.unset(vid);
                 uniform_vars.unset(vid);
+                wave_uniform_vars.unset(vid);
             }
             for (added_overflow.items) |vid| {
                 defined.unset(vid);
                 uniform_vars.unset(vid);
+                wave_uniform_vars.unset(vid);
             }
         }
 
@@ -593,47 +658,53 @@ pub const Kernel = struct {
                 .decl_var => |dv| {
                     if (dv.var_id >= self.vars.len) return error.VarOutOfBounds;
                     if (self.vars[dv.var_id].is_loop_iter) return error.InvalidLoopIter;
-                    const init_ty = try self.validateExpr(dv.init, defined);
+                    const init_ty = try self.validateExpr(dv.init, defined, wave_uniform_vars, cf_wave_uniform);
                     if (init_ty != self.vars[dv.var_id].dtype) return error.TypeMismatch;
                     const init_u = cf_uniform and self.isExprUniform(dv.init, uniform_vars);
+                    const init_wu = cf_wave_uniform and self.isExprWaveUniform(dv.init, wave_uniform_vars);
                     if (!defined.isSet(dv.var_id)) {
                         defined.set(dv.var_id);
                         if (init_u) uniform_vars.set(dv.var_id) else uniform_vars.unset(dv.var_id);
+                        if (init_wu) wave_uniform_vars.set(dv.var_id) else wave_uniform_vars.unset(dv.var_id);
                         if (added_len < added.len) {
                             added[added_len] = dv.var_id;
                             added_len += 1;
                         } else {
                             try added_overflow.append(std.heap.page_allocator, dv.var_id);
                         }
-                    } else if (!init_u) {
-                        uniform_vars.unset(dv.var_id);
+                    } else {
+                        if (!init_u) uniform_vars.unset(dv.var_id);
+                        if (!init_wu) wave_uniform_vars.unset(dv.var_id);
                     }
                 },
                 .assign => |asg| {
                     if (asg.var_id >= self.vars.len) return error.VarOutOfBounds;
                     if (!defined.isSet(asg.var_id)) return error.UseBeforeDef;
                     if (!self.vars[asg.var_id].is_mut) return error.AssignToImmutable;
-                    const val_ty = try self.validateExpr(asg.value, defined);
+                    const val_ty = try self.validateExpr(asg.value, defined, wave_uniform_vars, cf_wave_uniform);
                     if (val_ty != self.vars[asg.var_id].dtype) return error.TypeMismatch;
-                    // Never clear-to-uniform inside a divergent branch or from a divergent value.
+                    // Never restore uniformity inside a divergent branch or from a divergent value.
                     if (!(cf_uniform and self.isExprUniform(asg.value, uniform_vars))) {
                         uniform_vars.unset(asg.var_id);
+                    }
+                    if (!(cf_wave_uniform and self.isExprWaveUniform(asg.value, wave_uniform_vars))) {
+                        wave_uniform_vars.unset(asg.var_id);
                     }
                 },
                 .store_global => |sg| {
                     if (sg.param >= self.params.len) return error.ParamOutOfBounds;
                     const p = self.params[sg.param];
                     if (p.kind != .ptr_mut) return error.StoreToReadOnlyParam;
-                    const idx_ty = try self.validateExpr(sg.index, defined);
+                    const idx_ty = try self.validateExpr(sg.index, defined, wave_uniform_vars, cf_wave_uniform);
                     if (!idx_ty.isInt()) return error.ExpectedIntIndex;
-                    const val_ty = try self.validateExpr(sg.value, defined);
+                    const val_ty = try self.validateExpr(sg.value, defined, wave_uniform_vars, cf_wave_uniform);
                     if (val_ty != p.dtype.computeType()) return error.TypeMismatch;
                 },
                 .store_lds => |sl| {
                     if (sl.lds >= self.lds.len) return error.LdsOutOfBounds;
-                    const idx_ty = try self.validateExpr(sl.index, defined);
+                    const idx_ty = try self.validateExpr(sl.index, defined, wave_uniform_vars, cf_wave_uniform);
                     if (!idx_ty.isInt()) return error.ExpectedIntIndex;
-                    const val_ty = try self.validateExpr(sl.value, defined);
+                    const val_ty = try self.validateExpr(sl.value, defined, wave_uniform_vars, cf_wave_uniform);
                     if (val_ty != self.lds[sl.lds].dtype.computeType()) return error.TypeMismatch;
                 },
                 .barrier => {
@@ -643,9 +714,9 @@ pub const Kernel = struct {
                     if (lp.iter_var >= self.vars.len) return error.VarOutOfBounds;
                     const iv = self.vars[lp.iter_var];
                     if (!iv.is_loop_iter or iv.is_mut or !iv.dtype.isInt()) return error.InvalidLoopIter;
-                    if ((try self.validateExpr(lp.start, defined)) != iv.dtype) return error.TypeMismatch;
-                    if ((try self.validateExpr(lp.stop, defined)) != iv.dtype) return error.TypeMismatch;
-                    if ((try self.validateExpr(lp.step, defined)) != iv.dtype) return error.TypeMismatch;
+                    if ((try self.validateExpr(lp.start, defined, wave_uniform_vars, cf_wave_uniform)) != iv.dtype) return error.TypeMismatch;
+                    if ((try self.validateExpr(lp.stop, defined, wave_uniform_vars, cf_wave_uniform)) != iv.dtype) return error.TypeMismatch;
+                    if ((try self.validateExpr(lp.step, defined, wave_uniform_vars, cf_wave_uniform)) != iv.dtype) return error.TypeMismatch;
                     const step_val = self.evalConstInt(lp.step, 0) orelse return error.InvalidLoopStep;
                     switch (step_val) {
                         .u32 => |v| if (iv.dtype != .u32 or v == 0) return error.InvalidLoopStep,
@@ -653,35 +724,47 @@ pub const Kernel = struct {
                     }
                     const was_set = defined.isSet(lp.iter_var);
                     const prev_u = uniform_vars.isSet(lp.iter_var);
+                    const prev_wu = wave_uniform_vars.isSet(lp.iter_var);
                     defined.set(lp.iter_var);
                     defer if (!was_set) {
                         defined.unset(lp.iter_var);
                         uniform_vars.unset(lp.iter_var);
-                    } else if (prev_u) {
-                        uniform_vars.set(lp.iter_var);
+                        wave_uniform_vars.unset(lp.iter_var);
                     } else {
-                        uniform_vars.unset(lp.iter_var);
+                        if (prev_u) uniform_vars.set(lp.iter_var) else uniform_vars.unset(lp.iter_var);
+                        if (prev_wu) wave_uniform_vars.set(lp.iter_var) else wave_uniform_vars.unset(lp.iter_var);
                     };
-                    // Fixed-point taint pass catches loop-carried divergence before checking barriers.
+                    // Fixed-point taint pass catches loop-carried CTA and wave divergence.
                     var loop_uniform = cf_uniform and
                         self.isExprUniform(lp.start, uniform_vars) and
                         self.isExprUniform(lp.stop, uniform_vars) and
                         self.isExprUniform(lp.step, uniform_vars);
+                    var loop_wave_uniform = cf_wave_uniform and
+                        self.isExprWaveUniform(lp.start, wave_uniform_vars) and
+                        self.isExprWaveUniform(lp.stop, wave_uniform_vars) and
+                        self.isExprWaveUniform(lp.step, wave_uniform_vars);
                     if (loop_uniform) uniform_vars.set(lp.iter_var) else uniform_vars.unset(lp.iter_var);
-                    while (self.taintLoopUniformity(lp.body, defined, uniform_vars, loop_uniform)) {
+                    if (loop_wave_uniform) wave_uniform_vars.set(lp.iter_var) else wave_uniform_vars.unset(lp.iter_var);
+                    while (self.taintLoopUniformity(lp.body, defined, uniform_vars, wave_uniform_vars, loop_uniform, loop_wave_uniform)) {
                         loop_uniform = cf_uniform and
                             self.isExprUniform(lp.start, uniform_vars) and
                             self.isExprUniform(lp.stop, uniform_vars) and
                             self.isExprUniform(lp.step, uniform_vars);
+                        loop_wave_uniform = cf_wave_uniform and
+                            self.isExprWaveUniform(lp.start, wave_uniform_vars) and
+                            self.isExprWaveUniform(lp.stop, wave_uniform_vars) and
+                            self.isExprWaveUniform(lp.step, wave_uniform_vars);
                         if (loop_uniform) uniform_vars.set(lp.iter_var) else uniform_vars.unset(lp.iter_var);
+                        if (loop_wave_uniform) wave_uniform_vars.set(lp.iter_var) else wave_uniform_vars.unset(lp.iter_var);
                     }
-                    try self.validateStmts(lp.body, defined, uniform_vars, loop_uniform);
+                    try self.validateStmts(lp.body, defined, uniform_vars, wave_uniform_vars, loop_uniform, loop_wave_uniform);
                 },
                 .if_stmt => |ifs| {
-                    if ((try self.validateExpr(ifs.cond, defined)) != .bool) return error.ExpectedBoolCondition;
+                    if ((try self.validateExpr(ifs.cond, defined, wave_uniform_vars, cf_wave_uniform)) != .bool) return error.ExpectedBoolCondition;
                     const inner_u = cf_uniform and self.isExprUniform(ifs.cond, uniform_vars);
-                    try self.validateStmts(ifs.then_body, defined, uniform_vars, inner_u);
-                    try self.validateStmts(ifs.else_body, defined, uniform_vars, inner_u);
+                    const inner_wu = cf_wave_uniform and self.isExprWaveUniform(ifs.cond, wave_uniform_vars);
+                    try self.validateStmts(ifs.then_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu);
+                    try self.validateStmts(ifs.else_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu);
                 },
             }
         }
@@ -783,6 +866,7 @@ pub const ValidationError = error{
     InvalidLoopIter,
     InvalidLoopStep,
     DivergentBarrier,
+    DivergentWaveCollective,
     NonFiniteConstant,
     ExprOutOfBounds,
     StmtOutOfBounds,
