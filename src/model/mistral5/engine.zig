@@ -271,6 +271,10 @@ pub fn estimateScratchBytes(
     return std.mem.alignForward(u64, raw, 4096);
 }
 
+inline fn effectiveHasMtp(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) bool {
+    return info.has_mtp and cfg.use_mtp and !types.isKvO1Tier0Active(cfg.kv_o1);
+}
+
 pub fn effectiveWeightsBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
     const pager_active = (cfg.moe_offload_vram_mb > 0 and (info.quant_mode == .hi2_v6 or info.quant_mode == .fitq2) and info.n_moe > 0 and info.non_moe_weights_bytes_per_rank > 0);
     var base: u64 = if (pager_active)
@@ -280,7 +284,7 @@ pub fn effectiveWeightsBytes(info: *const weights_mod.PackVramInfo, cfg: EngineC
     if (cfg.no_vision and info.has_vision) {
         base -|= info.vis_weights_bytes;
     }
-    if (!cfg.use_mtp and info.has_mtp) {
+    if (!effectiveHasMtp(info, cfg) and info.has_mtp) {
         base -|= info.mtp_weights_bytes_per_rank;
     }
     return base;
@@ -304,22 +308,23 @@ pub fn estimateVramBreakdown(
     cfg: EngineConfig,
     tp_world: u32,
 ) VramBreakdown {
-    const n_banks = effectiveGdpBanks(cfg, &info.mc, info.has_mtp);
-    const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world, n_banks);
+    const has_mtp_eff = effectiveHasMtp(info, cfg);
+    const n_banks = effectiveGdpBanks(cfg, &info.mc, has_mtp_eff);
+    const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, has_mtp_eff, cfg.max_seq_len, tp_world, n_banks);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const vis_sc = estimateVisionScratchBytes(info, cfg);
     const pool_blks = effectivePoolBlocksWithO1(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks, cfg.kv_o1, cfg.max_chunk);
-    const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp and cfg.use_mtp) 1 else 0);
+    const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (has_mtp_eff) 1 else 0);
     var pool_bytes: u64 = 0;
     var stream_vram: u64 = 0;
     var host_bytes: u64 = 0;
     var ring_slots: u32 = 0;
     const stream_active = (cfg.kv_resident_tokens > 0);
     if (!stream_active) {
-        const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp and cfg.use_mtp, cfg.kv_mode);
+        const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, has_mtp_eff, cfg.kv_mode);
         pool_bytes = std.mem.alignForward(u64, @as(u64, pool_blks) * blk_b + 65_536, 4096);
     } else {
-        const idx_b = kvIdxPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp and cfg.use_mtp, cfg.kv_mode);
+        const idx_b = kvIdxPoolBlockBytesTotal(&info.mc, info.n_dsa, has_mtp_eff, cfg.kv_mode);
         const idx_pool_bytes = std.mem.alignForward(u64, @as(u64, pool_blks) * idx_b + 65_536, 4096);
         const min_safe = dsa_kvstream.computeMinSafeRingSlots(cfg.max_active_seqs, info.mc.dsa_topk, pool_blks);
         const n_ring = dsa_kvstream.computeEffectiveRingSlots(cfg.kv_resident_tokens, pool_blks, min_safe, cfg.enforce_min_safe_ring);
@@ -376,18 +381,19 @@ pub fn computePoolBlocksForBudget(
     tp_world: u32,
     budget_bytes: u64,
 ) u32 {
-    const n_banks = effectiveGdpBanks(cfg, &info.mc, info.has_mtp);
-    const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world, n_banks);
+    const has_mtp_eff = effectiveHasMtp(info, cfg);
+    const n_banks = effectiveGdpBanks(cfg, &info.mc, has_mtp_eff);
+    const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, has_mtp_eff, cfg.max_seq_len, tp_world, n_banks);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const vis_sc = estimateVisionScratchBytes(info, cfg);
     const wb = effectiveWeightsBytes(info, cfg);
     const sb = steerVramBytes(info, cfg);
-    const n_dsa_all_o1: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp and cfg.use_mtp) 1 else 0);
+    const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (has_mtp_eff) 1 else 0);
     const kv_o1_b: u64 = if (cfg.kv_o1) |ko|
-        (if (ko.mode != .off and n_dsa_all_o1 > 0)
+        (if (ko.mode != .off and n_dsa_all > 0)
             kv_o1_mod.estimateDeviceBytes(
                 ko.withMinDeltaTokens(cfg.max_chunk),
-                n_dsa_all_o1,
+                n_dsa_all,
                 1,
                 info.mc.head_dim,
                 info.mc.head_dim,
@@ -407,19 +413,18 @@ pub fn computePoolBlocksForBudget(
         std.math.divCeil(u32, cfg.max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
     const max_useful: u64 = min_blks * @as(u64, @max(@as(usize, 1), cfg.max_active_seqs));
     if (cfg.kv_resident_tokens == 0) {
-        const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+        const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, has_mtp_eff, cfg.kv_mode);
         if (blk_b == 0) return 0;
         const fit: u64 = (rem_pool_aligned - 65_536) / blk_b;
         return @intCast(@min(fit, max_useful));
     }
 
-    const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp) 1 else 0);
     const min_safe = dsa_kvstream.computeMinSafeRingSlots(cfg.max_active_seqs, info.mc.dsa_topk, @intCast(max_useful));
     const n_ring = dsa_kvstream.computeEffectiveRingSlots(cfg.kv_resident_tokens, @intCast(max_useful), min_safe, cfg.enforce_min_safe_ring);
     const ring_plan = dsa_kvstream.planFromParams(info.mc.head_dim, n_dsa_all, cfg.kv_mode, 1, n_ring);
     const stream_fixed = 65_536 + ring_plan.vram_total_bytes + 4096;
     if (rem_pool_aligned <= stream_fixed) return 0;
-    const idx_blk_b = kvIdxPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
+    const idx_blk_b = kvIdxPoolBlockBytesTotal(&info.mc, info.n_dsa, has_mtp_eff, cfg.kv_mode);
     const map_per_blk: u64 = @as(u64, n_dsa_all) * @sizeOf(i32);
     const per_blk_vram = idx_blk_b + map_per_blk;
     if (per_blk_vram == 0) return 0;
@@ -3234,6 +3239,34 @@ test "Mistral5 KirKvO1 Tier-0 VRAM sizing is O(1) across 64K and 262K for FP16/I
             try std.testing.expect(on_262k.kv_pool_bytes + on_262k.kv_o1_bytes < off_262k.kv_pool_bytes);
             try std.testing.expectEqual(off_262k.kv_pool_blocks, sh_262k.kv_pool_blocks);
             try std.testing.expectEqual(off_262k.kv_pool_bytes, sh_262k.kv_pool_bytes);
+
+            // Regression for PRRT_kwDOWFp85c7JIUQf: with --kv-o1 on, computePoolBlocksForBudget
+            // and estimateVramBreakdown must exclude MTP pools even when info.has_mtp && cfg.use_mtp.
+            var info_with_mtp_w = info;
+            info_with_mtp_w.mtp_weights_bytes_per_rank = 512 * 1024 * 1024;
+            var info_no_mtp = info;
+            info_no_mtp.has_mtp = false;
+            info_no_mtp.weights_bytes_per_rank -= info_with_mtp_w.mtp_weights_bytes_per_rank;
+            info_no_mtp.mtp_weights_bytes_per_rank = 0;
+            const cfg_o1_mtp_flag = EngineConfig{
+                .max_seq_len = 262_144,
+                .max_chunk = 512,
+                .max_active_seqs = 2,
+                .kv_mode = kv_mode,
+                .kv_resident_tokens = res_toks,
+                .kv_o1 = ko_on,
+                .use_mtp = true,
+            };
+            const br_o1_with_flag = estimateVramBreakdown(&info_with_mtp_w, cfg_o1_mtp_flag, 4);
+            const br_o1_no_mtp = estimateVramBreakdown(&info_no_mtp, cfg_o1_mtp_flag, 4);
+            try std.testing.expectEqual(br_o1_no_mtp.total_bytes, br_o1_with_flag.total_bytes);
+            try std.testing.expectEqual(br_o1_no_mtp.kv_pool_bytes, br_o1_with_flag.kv_pool_bytes);
+            const tight_budget = br_o1_no_mtp.total_bytes + 16 * 1024;
+            try std.testing.expectEqual(
+                computePoolBlocksForBudget(&info_no_mtp, cfg_o1_mtp_flag, 4, tight_budget),
+                computePoolBlocksForBudget(&info_with_mtp_w, cfg_o1_mtp_flag, 4, tight_budget),
+            );
+            try std.testing.expect(computePoolBlocksForBudget(&info_with_mtp_w, cfg_o1_mtp_flag, 4, tight_budget) >= expected_blks);
         }
     }
 }
