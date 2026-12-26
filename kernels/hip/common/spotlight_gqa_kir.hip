@@ -334,6 +334,23 @@ __device__ __forceinline__ void spotlight_gqa_lse_body(const Hix2SpotlightGqaArg
         }
     }
 
+    if (a.sinks_va != 0ull) {
+        // Match Inkling-2's attention denominator (kernels/hip/inkling2/inkling2_prefill_attn.hip:651-657):
+        // fold per-(query, head) sink logit into the base-2 online softmax LSE.
+        const float sink_raw = reinterpret_cast<G_CPTR(float)>(a.sinks_va)[
+            static_cast<uint64_t>(qi) * a.num_q_heads + h];
+        if (sink_raw > -1.0e29f) {
+            const float sink_l2 = sink_raw * inv_temp * kLog2e;
+            if (sink_l2 > m_l2) {
+                const float alpha = (m_l2 > -1.0e29f) ? hw_exp2_f32(m_l2 - sink_l2) : 0.0f;
+                l_i = l_i * alpha + 1.0f;
+                m_l2 = sink_l2;
+            } else if (m_l2 > -1.0e29f) {
+                l_i += hw_exp2_f32(sink_l2 - m_l2);
+            }
+        }
+    }
+
     if (lane == 0u) {
         const float out_lse = (l_i > 0.0f && m_l2 > -1.0e29f)
             ? (m_l2 + log2f(fmaxf(l_i, 1.0e-30f)))

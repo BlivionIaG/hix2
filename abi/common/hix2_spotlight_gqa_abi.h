@@ -25,7 +25,7 @@ extern "C" {
 
 #define HIX2_SPOTLIGHT_GQA_INVALID_BLOCK 0xFFFFFFFFu
 
-/* Shared Wave32 GQA Spotlight arguments (152 bytes, 8-byte aligned).
+/* Shared Wave32 GQA Spotlight arguments (160 bytes, 8-byte aligned).
  *
  * Used by:
  *   - hix2_spotlight_gqa_lse_f16:   grid=(q_m, num_q_heads, 1), block=(32, 1, 1)
@@ -47,6 +47,7 @@ struct Hix2SpotlightGqaArgs {
     uint64_t lse_l2_va;         /* [q_m, num_q_heads] FP32 base-2 log-sum-exp */
     uint64_t head_weights_va;   /* optional [num_q_heads] FP32 (0 = per-head output) */
     uint64_t head_inv_temps_va; /* optional [num_q_heads] FP32 inv softmax temps (0 = 1.0) */
+    uint64_t sinks_va;          /* optional [q_m, num_q_heads] FP32 attention sink logits (0 = none) */
     uint64_t out_scores_va;     /* [ctx_len] if weighted else [num_q_heads, ctx_len] FP32 (+=) */
     uint32_t num_q_heads;
     uint32_t num_kv_heads;
@@ -71,7 +72,7 @@ struct Hix2SpotlightGqaArgs {
 #ifdef __cplusplus
 }
 
-static_assert(sizeof(struct Hix2SpotlightGqaArgs) == 152, "Hix2SpotlightGqaArgs size mismatch");
+static_assert(sizeof(struct Hix2SpotlightGqaArgs) == 160, "Hix2SpotlightGqaArgs size mismatch");
 #endif
 
 #endif /* HIX2_SPOTLIGHT_GQA_ABI_H */

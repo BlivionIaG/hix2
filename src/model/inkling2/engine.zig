@@ -39,7 +39,7 @@ pub const SPOTLIGHT_NUM_FULL_VISITS: usize = PagerMod.FULL_VISIT_INDICES.len;
 pub const SPOTLIGHT_NUM_Q_HEADS: usize = cfg.num_attention_heads;
 
 comptime {
-    if (@sizeOf(abi.Hix2SpotlightGqaArgs) != 152) {
+    if (@sizeOf(abi.Hix2SpotlightGqaArgs) != 160) {
         @compileError("Hix2SpotlightGqaArgs size mismatch with abi/common/hix2_spotlight_gqa_abi.h");
     }
 }
@@ -61,6 +61,7 @@ pub const SpotlightGqaLayerParams = struct {
     lse_l2_va: u64,
     head_weights_va: u64 = 0,
     head_inv_temps_va: u64 = 0,
+    sinks_va: u64 = 0,
     out_scores_va: u64,
     num_q_heads: u32,
     num_kv_heads: u32,
@@ -127,6 +128,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .lse_l2_va = p.lse_l2_va,
         .head_weights_va = p.head_weights_va,
         .head_inv_temps_va = p.head_inv_temps_va,
+        .sinks_va = p.sinks_va,
         .out_scores_va = p.out_scores_va,
         .num_q_heads = p.num_q_heads,
         .num_kv_heads = p.num_kv_heads,
@@ -1273,6 +1275,7 @@ pub const ContinuousBatchEngine = struct {
         lse_l2_va: u64,
         head_weights_va: u64,
         head_inv_temps_va: u64,
+        sinks_va: u64,
         out_scores_va: u64,
         inv_q_total: f32,
         opts: hal.DispatchOpts,
@@ -1294,6 +1297,7 @@ pub const ContinuousBatchEngine = struct {
             .lse_l2_va = lse_l2_va,
             .head_weights_va = head_weights_va,
             .head_inv_temps_va = head_inv_temps_va,
+            .sinks_va = sinks_va,
             .out_scores_va = out_scores_va,
             .num_q_heads = m_ptr.num_heads,
             .num_kv_heads = m_ptr.num_kv_heads,
@@ -3632,7 +3636,7 @@ test "Inkling2 clamps KV ensure lookahead at block-aligned max_seq_len and check
 
 test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 152), @sizeOf(abi.Hix2SpotlightGqaArgs));
+    try std.testing.expectEqual(@as(usize, 160), @sizeOf(abi.Hix2SpotlightGqaArgs));
     try std.testing.expectEqual(@as(usize, 8), SPOTLIGHT_NUM_FULL_VISITS);
     try std.testing.expectEqual(@as(usize, 24), SPOTLIGHT_NUM_Q_HEADS);
 
@@ -3649,6 +3653,7 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
         .kv_pool_va = 0x2000,
         .block_table_va = 0x3000,
         .lse_l2_va = 0x4000,
+        .sinks_va = 0x4800,
         .out_scores_va = 0x5000,
         .num_q_heads = 24,
         .num_kv_heads = 8,
@@ -3667,6 +3672,7 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
         .kv_pool_va = 0x2000,
         .block_table_va = 0x3000,
         .lse_l2_va = 0x4000,
+        .sinks_va = 0x4800,
         .out_scores_va = 0x5000,
         .num_q_heads = 24,
         .num_kv_heads = 8,
@@ -3679,6 +3685,7 @@ test "Inkling2 Spotlight GQA wiring, ABI layout, and fail-closed validation" {
     });
     try std.testing.expectEqual(abi.HIX2_SPOTLIGHT_GQA_KV_TOKEN_MAJOR, args.kv_layout);
     try std.testing.expectEqual(abi.HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32, args.kv_mode);
+    try std.testing.expectEqual(@as(u64, 0x4800), args.sinks_va);
     try std.testing.expectEqual(cfg.head_dim, args.head_dim);
     try std.testing.expectEqual(@as(u32, 0), args.window);
     try std.testing.expectApproxEqAbs(cfg.log_scaling_alpha, args.q_log_alpha, 1e-6);

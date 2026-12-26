@@ -38,6 +38,7 @@ const OracleParams = struct {
     block_table: ?[]const u32 = null,
     head_weights: ?[]const f32 = null, // [num_q_heads]
     head_inv_temps: ?[]const f32 = null, // [num_q_heads]
+    sinks: ?[]const f32 = null, // [q_m, num_q_heads] optional attention sink logits
     num_q_heads: u32,
     num_kv_heads: u32,
     head_dim: u32,
@@ -238,6 +239,19 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
                     m_l2 = score_l2;
                 } else if (m_l2 > -1.0e29) {
                     l_i += std.math.exp2(score_l2 - m_l2);
+                }
+            }
+            if (p.sinks) |sk| {
+                const sink_raw: f64 = @as(f64, sk[qi_u * p.num_q_heads + h_u]);
+                if (sink_raw > -1.0e29) {
+                    const sink_l2 = sink_raw * @as(f64, inv_t) * LOG2E;
+                    if (sink_l2 > m_l2) {
+                        const alpha = if (m_l2 > -1.0e29) std.math.exp2(m_l2 - sink_l2) else 0.0;
+                        l_i = l_i * alpha + 1.0;
+                        m_l2 = sink_l2;
+                    } else if (m_l2 > -1.0e29) {
+                        l_i += std.math.exp2(sink_l2 - m_l2);
+                    }
                 }
             }
             lse_l2[qi_u * p.num_q_heads + h_u] = if (l_i > 0.0 and m_l2 > -1.0e29)
@@ -523,5 +537,78 @@ test "spotlight_gqa oracle: online softmax LSE numerical stability, windowing, t
     defer a.free(r_bad.out_scores);
     for (0..num_q) |h| {
         try std.testing.expectEqual(@as(f32, 0.0), r_bad.out_scores[h]);
+    }
+}
+
+test "spotlight_gqa oracle: sink-inclusive LSE reduces context mass proportionally and matches absent when -inf" {
+    const a = std.testing.allocator;
+    const hd: u32 = 128;
+    const num_q: u32 = 4;
+    const num_kv: u32 = 2;
+    const blk_sz: u32 = 4;
+    const ctx_len: u32 = 8;
+    const rec_b = oracleRecBytes(.fp16, hd);
+    const bt = [_]u32{ 0, 1 };
+
+    const q_f16 = try a.alloc(f16, num_q * hd);
+    defer a.free(q_f16);
+    @memset(q_f16, @as(f16, 0.0)); // all Q*K logits = 0.0 => sum_k exp(0) = ctx_len = 8
+
+    const pool = try a.alloc(u8, bt.len * blk_sz * num_kv * 2 * rec_b);
+    defer a.free(pool);
+    @memset(pool, 0);
+
+    const p_no_sink = OracleParams{
+        .q_f16 = q_f16,
+        .kv_pool = pool,
+        .block_table = &bt,
+        .num_q_heads = num_q,
+        .num_kv_heads = num_kv,
+        .head_dim = hd,
+        .block_size = blk_sz,
+        .kv_mode = .fp16,
+        .kv_layout = .token_major,
+        .q_m = 1,
+        .q_pos_start = ctx_len - 1,
+        .ctx_start = 0,
+        .ctx_len = ctx_len,
+        .inv_q_total = 1.0,
+    };
+
+    const r_none = try oracleRunLseAndAccum(a, p_no_sink);
+    defer a.free(r_none.lse_l2);
+    defer a.free(r_none.out_scores);
+
+    // -inf sinks match sinks_va == 0 identically.
+    const sinks_inf = [_]f32{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+    var p_inf = p_no_sink;
+    p_inf.sinks = &sinks_inf;
+    const r_inf = try oracleRunLseAndAccum(a, p_inf);
+    defer a.free(r_inf.lse_l2);
+    defer a.free(r_inf.out_scores);
+    for (0..num_q) |h| {
+        try std.testing.expectApproxEqAbs(r_none.lse_l2[h], r_inf.lse_l2[h], 1e-6);
+        for (0..ctx_len) |kp| {
+            try std.testing.expectApproxEqAbs(r_none.out_scores[h * ctx_len + kp], r_inf.out_scores[h * ctx_len + kp], 1e-6);
+        }
+    }
+
+    // With all Q*K = 0 (exp sum = 8):
+    //   head 0: sink = log(8) => exp(sink) = 8 => context mass = 8 / (8 + 8) = 0.5
+    //   head 1: sink = log(24) => exp(sink) = 24 => context mass = 8 / (8 + 24) = 0.25
+    //   head 2: sink = -inf => context mass = 1.0
+    //   head 3: sink = 0.0 => exp(sink) = 1 => context mass = 8 / (8 + 1) = 8/9
+    const sinks_mixed = [_]f32{ @log(@as(f32, 8.0)), @log(@as(f32, 24.0)), -std.math.inf(f32), 0.0 };
+    var p_sink = p_no_sink;
+    p_sink.sinks = &sinks_mixed;
+    const r_sink = try oracleRunLseAndAccum(a, p_sink);
+    defer a.free(r_sink.lse_l2);
+    defer a.free(r_sink.out_scores);
+
+    const expected_mass = [_]f64{ 0.5, 0.25, 1.0, 8.0 / 9.0 };
+    for (0..num_q) |h| {
+        var mass: f64 = 0.0;
+        for (0..ctx_len) |kp| mass += r_sink.out_scores[h * ctx_len + kp];
+        try std.testing.expectApproxEqAbs(expected_mass[h], mass, 1e-5);
     }
 }
