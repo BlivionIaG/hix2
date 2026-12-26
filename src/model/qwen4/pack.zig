@@ -10,6 +10,11 @@ const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const qwen4_ngram = @import("ngram.zig");
 const types = @import("types.zig");
 const model_pack = @import("../pack.zig");
+pub const hi2_v7_pack = @import("hi2_v7_pack.zig");
+
+comptime {
+    _ = hi2_v7_pack;
+}
 
 const readExactFd = util.common.readExactFd;
 
@@ -335,6 +340,9 @@ pub fn packQwen4CheckpointAtomicOpts(
     validate_prod_dims: bool,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
+    if (hi2_v7_pack.isQadQwen4RunDir(allocator, model_dir)) {
+        return hi2_v7_pack.packQadQwen4RunAtomic(allocator, model_dir, out_pack_path, out);
+    }
     var cfgs = try model_pack.loadModelConfigs(allocator, model_dir, true);
     defer cfgs.deinit(allocator);
     const cfg_json_bytes = cfgs.cfg_json.?;

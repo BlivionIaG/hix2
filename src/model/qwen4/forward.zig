@@ -4,6 +4,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const solospec_adapter = @import("../../loader/solospec_adapter.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
@@ -53,6 +54,11 @@ comptime {
 
 fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
     if (a.version != b.version) return false;
+    if (a.isV7()) {
+        return a.v7_desc0.k_cols == b.v7_desc0.k_cols and
+            a.v7_desc0.rot_in == b.v7_desc0.rot_in and
+            a.v7_desc0.col_seed == b.v7_desc0.col_seed;
+    }
     if (a.isGgml()) return a.kCols() == b.kCols();
     if (a.isFitq()) {
         return a.isFitq2() == b.isFitq2() and
@@ -69,6 +75,9 @@ fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
 
 fn canUseGdnFwhtOut(out_vh: types.V5WeightHandle, lora_out: bool, vdim: u32, d_v: u32) bool {
     if (lora_out or vdim > 4096 or d_v != 128) return false;
+    if (out_vh.isV7()) {
+        return out_vh.v7_desc0.rot_in == 128 and out_vh.v7_desc0.k_cols == vdim;
+    }
     if (out_vh.isFitq2()) {
         return out_vh.fitq_desc0.rot_in == 128 and out_vh.fitq_desc0.k_cols == vdim;
     }
@@ -396,6 +405,25 @@ pub fn submitV5FwhtQuant(
     m_tokens: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    if (vh.isV7()) {
+        const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+        const m7 = vh.v7_mat0 orelse return error.MissingHi2V7Mat;
+        try hi2_v7_loader.launchFwhtQuantI8(
+            self.device,
+            rk.q,
+            kv7,
+            x_va,
+            m7.inv_col_scale_va,
+            out_i8_va,
+            out_sc_va,
+            m_tokens,
+            m7.cols,
+            m7.rot_in,
+            m7.col_seed,
+            opts,
+        );
+        return;
+    }
     const d0 = vh.desc0;
     const fq_args = abi.Hix2FwhtQuantI8Args{
         .x_va = x_va,
@@ -893,6 +921,7 @@ pub const V5DenseMatmulOp = struct {
     x_i8_va: u64,
     x_sc_va: u64,
     x_sum_va: u64 = 0,
+    x_raw_va: u64 = 0,
     vh: types.V5WeightHandle,
     out_va: u64,
     out_stride: u32,
@@ -1109,6 +1138,33 @@ pub fn submitV5DenseMatmulGroupUnrot(
         const d0 = op.vh.desc0;
         const g_r = (d0.r_total + 63) / 64;
         const opts = if (i == 0) first_opts else q_par;
+        if (op.vh.isV7()) {
+            const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            const m7 = op.vh.v7_mat0 orelse return error.MissingHi2V7Mat;
+            const f32_sc = rk.scratch.v5_splitk_partials[i];
+            try hi2_v7_loader.launchMatmulWithScratch(
+                self.device,
+                rk.q,
+                kv7,
+                m7,
+                op.x_i8_va,
+                op.x_sc_va,
+                op.x_raw_va,
+                op.out_va,
+                f32_sc.va,
+                f32_sc.size,
+                m_tokens,
+                op.out_stride,
+                m7.cols,
+                m7.cols,
+                op.out_f32,
+                false,
+                true,
+                opts,
+            );
+            if (m7.rot_out == 128) fused_unrot[i] = true;
+            continue;
+        }
         if (op.vh.isGgml()) {
             if (!rk.k.ggml.loaded) return error.MissingKernelModule;
             const gd0 = op.vh.ggml_desc0;
@@ -1609,6 +1665,8 @@ pub fn submitV5Unrot(
     out_f32: bool,
     opts: hal.DispatchOpts,
 ) !void {
+    // HI2 v7 `launchMatmulWithScratch` already fuses `unrot_out_128` (+ OUTER_SVH scaling).
+    if (vh.isV7()) return;
     const d0 = vh.desc0;
     if (d0.rot_out <= 1) return;
     if (vh.isFitq()) {
@@ -1737,6 +1795,20 @@ pub fn submitV5Dense(
             .out_va = out_va,
             .out_stride = out_stride,
             .out_f32 = out_f32,
+        }}, q_pipe);
+        return;
+    }
+    if (vh.isV7()) {
+        try submitV5FwhtQuant(self, rk, x_va, vh, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tokens, q_pipe);
+        try submitV5DenseMatmulGroup(self, rk, m_tokens, &.{.{
+            .x_i8_va = rk.scratch.x_i8.va,
+            .x_sc_va = rk.scratch.x_sc.va,
+            .x_raw_va = x_va,
+            .vh = vh,
+            .out_va = out_va,
+            .out_stride = out_stride,
+            .out_f32 = out_f32,
+            .apply_unrot = true,
         }}, q_pipe);
         return;
     }
@@ -2400,6 +2472,129 @@ fn mcExpertCountOrFallback(rk: Qwen4RankView) u32 {
     return if (rk.w.sh.moe_ep) rk.w.sh.n_routed_experts_local else rk.w.mc.n_routed_experts;
 }
 
+fn submitRoutedMoeHi2V7(
+    self: anytype,
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    blk_in_va: u64,
+    rids_va: u64,
+    r_out_va: u64,
+    pairs: u32,
+    top_k: u32,
+    H: u32,
+    inter: u32,
+) !void {
+    const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+    const e13_list = lw.moe.v7_w13 orelse return error.MissingHi2V7Mat;
+    const e2_list = lw.moe.v7_w2 orelse return error.MissingHi2V7Mat;
+    if (pairs == 0) return;
+
+    // Drain queued router write before reading active expert IDs back to host.
+    try self.device.submitBarrier(rk.q, &.{}, rk.drain_sig);
+    try self.device.waitSignal(rk.q, rk.drain_sig, 10_000_000_000);
+
+    var rids_stack: [128]u32 = undefined;
+    const rids_host: []u32 = if (pairs <= rids_stack.len)
+        rids_stack[0..pairs]
+    else
+        try self.allocator.alloc(u32, pairs);
+    defer if (pairs > rids_stack.len) self.allocator.free(rids_host);
+
+    const rids_off: usize = @intCast(rids_va - rk.scratch_arena.buf.va);
+    try self.device.copyD2H(std.mem.sliceAsBytes(rids_host), rk.scratch_arena.buf, rids_off);
+
+    const f32_sc = rk.scratch.v5_splitk_partials[0];
+    const sw_vec_ok = ((inter & 3) == 0) and ((rk.scratch.gu.va & 7) == 0);
+    const sw_threads: u32 = if (sw_vec_ok) (inter >> 2) else inter;
+    const sw_args = abi.Hix2Qwen4MtpSwigluArgs{
+        .gate_va = rk.scratch.gu.va,
+        .up_va = rk.scratch.gu.va + @as(u64, inter) * 2,
+        .out_va = rk.scratch.gu.va,
+        .n_elems = inter,
+        .pad = 0,
+    };
+
+    for (0..pairs) |p| {
+        const t: u32 = @intCast(p / top_k);
+        const eid: usize = @intCast(rids_host[p]);
+        if (eid >= e13_list.len or eid >= e2_list.len) return error.InvalidExpertId;
+        const e13 = e13_list[eid];
+        const e2 = e2_list[eid];
+        const x_raw_va = blk_in_va + @as(u64, t) * @as(u64, H) * 2;
+        const out_p_va = r_out_va + @as(u64, p) * @as(u64, H) * 2;
+
+        try hi2_v7_loader.launchFwhtQuantI8(
+            self.device,
+            rk.q,
+            kv7,
+            x_raw_va,
+            e13.inv_col_scale_va,
+            rk.scratch.x_i8.va,
+            rk.scratch.x_sc.va,
+            1,
+            H,
+            e13.rot_in,
+            e13.col_seed,
+            q_pipe,
+        );
+        try hi2_v7_loader.launchMatmulWithScratch(
+            self.device,
+            rk.q,
+            kv7,
+            e13,
+            rk.scratch.x_i8.va,
+            rk.scratch.x_sc.va,
+            x_raw_va,
+            rk.scratch.gu.va,
+            f32_sc.va,
+            f32_sc.size,
+            1,
+            2 * inter,
+            H,
+            H,
+            false,
+            false,
+            true,
+            q_pipe,
+        );
+        try self.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+        try hi2_v7_loader.launchFwhtQuantI8(
+            self.device,
+            rk.q,
+            kv7,
+            rk.scratch.gu.va,
+            e2.inv_col_scale_va,
+            rk.scratch.x_i8.va,
+            rk.scratch.x_sc.va,
+            1,
+            inter,
+            e2.rot_in,
+            e2.col_seed,
+            q_pipe,
+        );
+        try hi2_v7_loader.launchMatmulWithScratch(
+            self.device,
+            rk.q,
+            kv7,
+            e2,
+            rk.scratch.x_i8.va,
+            rk.scratch.x_sc.va,
+            rk.scratch.gu.va,
+            out_p_va,
+            f32_sc.va,
+            f32_sc.size,
+            1,
+            H,
+            inter,
+            inter,
+            false,
+            false,
+            true,
+            q_pipe,
+        );
+    }
+}
+
 pub fn submitRoutedMoeWave(
     self: anytype,
     rk: Qwen4RankView,
@@ -2421,6 +2616,10 @@ pub fn submitRoutedMoeWave(
     const top_k: u32 = mc.activeMoeTopk();
     const n_exp: u32 = mc.n_routed_experts;
     const inter: u32 = lw.moe.inter_local;
+    if (lw.moe.v7_w13 != null and lw.moe.v7_w2 != null) {
+        try submitRoutedMoeHi2V7(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
+        return;
+    }
     const gr13: u32 = (2 * inter + 63) / 64;
     const gr2: u32 = (H + 63) / 64;
     const pair_q = lw.moe.w13.needs_pair_quant;

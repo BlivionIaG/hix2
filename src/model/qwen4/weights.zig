@@ -15,6 +15,8 @@ const solospec_adapter = @import("../../loader/solospec_adapter.zig");
 const spec_mod = @import("../../spec/spec.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const hi2_v7 = @import("../../quant/hi2_v7.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
@@ -115,7 +117,10 @@ pub fn readPackVramInfoEx(
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
     defer allocator.free(cfg_bytes);
     const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
-    try validateQwen4LoadInvariants(&mc);
+    const has_v7_pack = (stream.getEntry("lm_head.hi2v7blob") != null);
+    if (!has_v7_pack) {
+        try validateQwen4LoadInvariants(&mc);
+    }
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const vis_bytes = visionVramBytes(&mc, !no_vision and stream.getEntry("vis.patch_w") != null);
@@ -368,7 +373,10 @@ pub fn estimateServingVramFromPackTpEx(
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
     defer allocator.free(cfg_bytes);
     const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
-    try validateQwen4LoadInvariants(&mc);
+    const has_v7_pack = (stream.getEntry("lm_head.hi2v7blob") != null);
+    if (!has_v7_pack) {
+        try validateQwen4LoadInvariants(&mc);
+    }
 
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
@@ -1282,6 +1290,7 @@ pub const Qwen4Weights = struct {
     ple_fds: []util.Fd = &.{},
     weights_arena: arena_mod.VramArena,
     is_real_weights: bool,
+    has_hi2v7: bool = false,
     has_vision: bool = false,
     host_embed: bool = false,
     host_embed_buf: ?hal.GpuBuf = null,
@@ -2184,6 +2193,16 @@ pub const Qwen4Weights = struct {
         return d5;
     }
 
+    fn v5MirrorFromV7Desc(d7: abi.Hix2Hi2V7Desc) abi.Hix2Hi2V5Desc {
+        var d5 = std.mem.zeroes(abi.Hix2Hi2V5Desc);
+        d5.row_scale_va = d7.row_scale_va;
+        d5.r_total = d7.r_total;
+        d5.k_cols = d7.k_cols;
+        d5.rot_in = d7.rot_in;
+        d5.rot_out = d7.rot_out;
+        return d5;
+    }
+
     fn v5MirrorFromGgmlDesc(dg: abi.Hix2GgmlDesc) abi.Hix2Hi2V5Desc {
         var d5 = std.mem.zeroes(abi.Hix2Hi2V5Desc);
         d5.r_total = dg.r_total;
@@ -2425,6 +2444,46 @@ pub const Qwen4Weights = struct {
                 .needs_pair_quant = false,
             };
         }
+        if (blob_bytes.len >= @sizeOf(hi2_v7.Hi2V7BlobHeader) and
+            std.mem.eql(u8, blob_bytes[0..8], &hi2_v7.HI2_V7_BLOB_MAGIC))
+        {
+            const mat = try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, blob_bytes, .{}, 0, 0);
+            const d7 = abi.Hix2Hi2V7Desc{
+                .codes_va = mat.codes_va,
+                .row_scale_va = mat.row_scale_va,
+                .qad_scale_mult_va = mat.qad_scale_mult_va,
+                .exp_u4_va = mat.exp_u4_va,
+                .out_idx_va = mat.out_idx_va,
+                .out_w_va = mat.out_w_va,
+                .out_scale_va = mat.out_scale_va,
+                .draft_scale_va = mat.draft_scale_va,
+                .draft_zp_va = mat.draft_zp_va,
+                .w4nl_lut_words = hi2_v7.packLut16Words(hi2_v7.DEFAULT_W4NL_LUT),
+                .r_total = mat.rows,
+                .k_cols = mat.cols,
+                .n_words = mat.n_words,
+                .flags = mat.flags,
+                .blk_k = mat.blk_k,
+                .rot_in = mat.rot_in,
+                .rot_out = mat.rot_out,
+                .k_out = mat.k_out,
+                .uniform_cid = mat.uniform_cid,
+                .tile_order = 0,
+                .col_seed = mat.col_seed,
+                .row_seed = mat.row_seed,
+                ._pad0 = 0,
+            };
+            return .{
+                .version = .v7,
+                .blob = .{ .va = mat.codes_va, .offset = 0, .size = blob_bytes.len },
+                .descs = .{ .va = mat.desc_va, .offset = 0, .size = @sizeOf(abi.Hix2Hi2V7Desc) },
+                .desc0 = v5MirrorFromV7Desc(d7),
+                .v7_desc0 = d7,
+                .v7_mat0 = mat,
+                .num_slices = 1,
+                .needs_pair_quant = false,
+            };
+        }
         if (blob_bytes.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and
             std.mem.eql(u8, blob_bytes[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC))
         {
@@ -2502,6 +2561,9 @@ pub const Qwen4Weights = struct {
         defer v.deinit(self.allocator);
         const raw = v.bytes;
         const ts0 = util.nowNs();
+        if (std.mem.endsWith(u8, name, ".hi2v7blob")) {
+            return error.UnsupportedHi2V7TpSharding;
+        }
         if (self.mc.quant_format.isGgml()) {
             const sliced = try sliceGgmlBlob(self.allocator, raw, shard);
             if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
@@ -2572,7 +2634,10 @@ pub const Qwen4Weights = struct {
             defer if (self.active_slice_ns) |acc| {
                 acc.* += elapsedNsSince(ts0);
             };
-            if (self.mc.quant_format.isGgml()) {
+            if (std.mem.endsWith(u8, name, ".hi2v7blob")) {
+            return error.UnsupportedHi2V7TpSharding;
+        }
+        if (self.mc.quant_format.isGgml()) {
                 const sliced = try sliceGgmlBlob(self.allocator, raw, switch (shard_kind) {
                     .none => unreachable,
                     .w13 => .{ .split_half_row_shard = .{ .half_rows = self.mc.intermediate_size, .part_off = shard_off, .part_len = shard_len } },
@@ -3104,7 +3169,8 @@ pub const Qwen4Weights = struct {
         const has_v6_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V6) != 0;
         const has_v6_1_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V6_1) != 0;
         const has_ggml_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_GGML) != 0;
-        if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or (!has_v5_flag and !has_v6_flag and !has_ggml_flag)) {
+        const has_v7_pack = (stream.getEntry("lm_head.hi2v7blob") != null);
+        if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or (!has_v5_flag and !has_v6_flag and !has_v7_pack and !has_ggml_flag)) {
             return error.UnsupportedPackFormat;
         }
 
@@ -3115,18 +3181,23 @@ pub const Qwen4Weights = struct {
             defer allocator.free(gb);
             mc.applyGenerationConfigJson(allocator, gb);
         }
-        try validateQwen4LoadInvariants(&mc);
+        if (!has_v7_pack) {
+            try validateQwen4LoadInvariants(&mc);
+        }
         mc.moe_topk_override = cfg.moe_topk_override;
         mc.moe_token_alpha = cfg.moe_token_alpha;
         try mc.validateMoeTopkOverride();
-        if ((mc.quant_format == .hi2_v6_1 and (!has_v6_flag or !has_v6_1_flag)) or
-            (mc.quant_format == .hi2_v6_0 and !has_v6_flag) or
-            (mc.quant_format == .hi2_v5_0 and !has_v5_flag) or
-            (mc.quant_format.isGgml() and !has_ggml_flag))
+        if (!has_v7_pack and
+            ((mc.quant_format == .hi2_v6_1 and (!has_v6_flag or !has_v6_1_flag)) or
+                (mc.quant_format == .hi2_v6_0 and !has_v6_flag) or
+                (mc.quant_format == .hi2_v5_0 and !has_v5_flag) or
+                (mc.quant_format.isGgml() and !has_ggml_flag)))
         {
             return error.UnsupportedPackFormat;
         }
-        const blob_ext: []const u8 = if (mc.quant_format.isGgml())
+        const blob_ext: []const u8 = if (has_v7_pack)
+            "hi2v7blob"
+        else if (mc.quant_format.isGgml())
             "ggmlblob"
         else if (mc.quant_format.isHi2V6())
             "hi2v6blob"
@@ -3134,6 +3205,9 @@ pub const Qwen4Weights = struct {
             "hi2v5blob";
 
         const offload_moe = cfg.moeOffloadEnabled();
+        if (has_v7_pack and offload_moe) {
+            return error.UnsupportedHi2V7Offload;
+        }
         const gfx_tgt = device.gfxTarget(dev_idx);
         const is_rdna1 = (gfx_tgt >= 100100 and gfx_tgt < 100300);
         const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
@@ -3640,7 +3714,70 @@ pub const Qwen4Weights = struct {
             const moe_sh = sh.moeShardForLayer(&mc, l);
             const sh_sh = sh.shShardForLayer(&mc, l);
 
-            const w13_res: V5DescsOnlyRes = if (self.expert_pager != null)
+            const has_v7_experts = has_v7_pack and
+                (self.stream.?.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.e0.w13.hi2v7blob", .{l})) != null);
+            var v7_w13_opt: ?[]hi2_v7_loader.Hi2V7Mat = null;
+            var v7_w2_opt: ?[]hi2_v7_loader.Hi2V7Mat = null;
+            errdefer {
+                if (v7_w13_opt) |sl| allocator.free(sl);
+                if (v7_w2_opt) |sl| allocator.free(sl);
+            }
+
+            const w13_res: V5DescsOnlyRes = if (has_v7_experts) blk_v7_13: {
+                if (tp_world > 1) return error.UnsupportedHi2V7TpSharding;
+                const n_e: usize = @intCast(mc.n_routed_experts);
+                const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
+                for (0..n_e) |e| {
+                    const base = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w13", .{ l, e });
+                    list[e] = (try hi2_v7_loader.loadHi2V7FromPack(
+                        allocator,
+                        self.device,
+                        &self.weights_arena,
+                        &(self.stream.?),
+                        base,
+                        2 * mc.intermediate_size,
+                        mc.hidden_size,
+                    )) orelse return error.MissingPackEntry;
+                }
+                v7_w13_opt = list;
+                const m0 = list[0];
+                break :blk_v7_13 .{
+                    .handle = .{
+                        .version = .v7,
+                        .blob = .{ .va = m0.codes_va, .offset = 0, .size = 0 },
+                        .descs = .{ .va = m0.desc_va, .offset = 0, .size = @sizeOf(abi.Hix2Hi2V7Desc) },
+                        .desc0 = v5MirrorFromV7Desc(.{
+                            .codes_va = m0.codes_va,
+                            .row_scale_va = m0.row_scale_va,
+                            .qad_scale_mult_va = m0.qad_scale_mult_va,
+                            .exp_u4_va = m0.exp_u4_va,
+                            .out_idx_va = m0.out_idx_va,
+                            .out_w_va = m0.out_w_va,
+                            .out_scale_va = m0.out_scale_va,
+                            .draft_scale_va = m0.draft_scale_va,
+                            .draft_zp_va = m0.draft_zp_va,
+                            .w4nl_lut_words = hi2_v7.packLut16Words(hi2_v7.DEFAULT_W4NL_LUT),
+                            .r_total = m0.rows,
+                            .k_cols = m0.cols,
+                            .n_words = m0.n_words,
+                            .flags = m0.flags,
+                            .blk_k = m0.blk_k,
+                            .rot_in = m0.rot_in,
+                            .rot_out = m0.rot_out,
+                            .k_out = m0.k_out,
+                            .uniform_cid = m0.uniform_cid,
+                            .tile_order = 0,
+                            .col_seed = m0.col_seed,
+                            .row_seed = m0.row_seed,
+                            ._pad0 = 0,
+                        }),
+                        .v7_mat0 = m0,
+                        .num_slices = @intCast(n_e),
+                        .needs_pair_quant = false,
+                    },
+                    .blob_bytes = &.{},
+                };
+            } else if (self.expert_pager != null)
                 try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13, moe_sh.off, moe_sh.len)
             else if (offload_moe) blk: {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13, moe_sh.off, moe_sh.len);
@@ -3661,7 +3798,60 @@ pub const Qwen4Weights = struct {
             };
             defer if (moe_w13_blobs == null and w13_res.blob_bytes.len > 0) allocator.free(w13_res.blob_bytes);
 
-            const w2_res: V5DescsOnlyRes = if (self.expert_pager != null)
+            const w2_res: V5DescsOnlyRes = if (has_v7_experts) blk_v7_2: {
+                const n_e: usize = @intCast(mc.n_routed_experts);
+                const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
+                for (0..n_e) |e| {
+                    const base = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2", .{ l, e });
+                    list[e] = (try hi2_v7_loader.loadHi2V7FromPack(
+                        allocator,
+                        self.device,
+                        &self.weights_arena,
+                        &(self.stream.?),
+                        base,
+                        mc.hidden_size,
+                        mc.intermediate_size,
+                    )) orelse return error.MissingPackEntry;
+                }
+                v7_w2_opt = list;
+                const m0 = list[0];
+                break :blk_v7_2 .{
+                    .handle = .{
+                        .version = .v7,
+                        .blob = .{ .va = m0.codes_va, .offset = 0, .size = 0 },
+                        .descs = .{ .va = m0.desc_va, .offset = 0, .size = @sizeOf(abi.Hix2Hi2V7Desc) },
+                        .desc0 = v5MirrorFromV7Desc(.{
+                            .codes_va = m0.codes_va,
+                            .row_scale_va = m0.row_scale_va,
+                            .qad_scale_mult_va = m0.qad_scale_mult_va,
+                            .exp_u4_va = m0.exp_u4_va,
+                            .out_idx_va = m0.out_idx_va,
+                            .out_w_va = m0.out_w_va,
+                            .out_scale_va = m0.out_scale_va,
+                            .draft_scale_va = m0.draft_scale_va,
+                            .draft_zp_va = m0.draft_zp_va,
+                            .w4nl_lut_words = hi2_v7.packLut16Words(hi2_v7.DEFAULT_W4NL_LUT),
+                            .r_total = m0.rows,
+                            .k_cols = m0.cols,
+                            .n_words = m0.n_words,
+                            .flags = m0.flags,
+                            .blk_k = m0.blk_k,
+                            .rot_in = m0.rot_in,
+                            .rot_out = m0.rot_out,
+                            .k_out = m0.k_out,
+                            .uniform_cid = m0.uniform_cid,
+                            .tile_order = 0,
+                            .col_seed = m0.col_seed,
+                            .row_seed = m0.row_seed,
+                            ._pad0 = 0,
+                        }),
+                        .v7_mat0 = m0,
+                        .num_slices = @intCast(n_e),
+                        .needs_pair_quant = false,
+                    },
+                    .blob_bytes = &.{},
+                };
+            } else if (self.expert_pager != null)
                 try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2, moe_sh.off, moe_sh.len)
             else if (offload_moe) blk: {
                 const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2, moe_sh.off, moe_sh.len);
@@ -3693,11 +3883,14 @@ pub const Qwen4Weights = struct {
                 );
             }
 
+            if (has_v7_pack) self.has_hi2v7 = true;
             lw.moe = .{
                 .gate = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l})),
                 .sh_gate_w = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l})),
                 .w13 = w13_res.handle,
                 .w2 = w2_res.handle,
+                .v7_w13 = v7_w13_opt,
+                .v7_w2 = v7_w2_opt,
                 .sh_gate = try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }),
                     .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } },
@@ -3875,6 +4068,8 @@ pub const Qwen4Weights = struct {
             self.q_copy = null;
         }
         for (self.layers) |*lw| {
+            if (lw.moe.v7_w13) |sl| self.allocator.free(sl);
+            if (lw.moe.v7_w2) |sl| self.allocator.free(sl);
             if (lw.ple) |*p| {
                 self.allocator.free(p.layer_multipliers);
                 self.allocator.free(p.ngram_offsets);

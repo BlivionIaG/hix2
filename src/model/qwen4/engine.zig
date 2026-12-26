@@ -317,6 +317,7 @@ pub const Qwen4Engine = struct {
         const lm_head_mega_ok = !self.w.useVocabHead(&self.k) and
             (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback);
         return self.cfg.enable_megakernel and
+            !self.w.has_hi2v7 and
             lm_head_mega_ok and
             (self.tp_world == 1 or (MEGA_SUPPORTS_TP and self.tp_group != null)) and
             supportsQuantForMegakernel(&self.w.mc) and

@@ -8,6 +8,8 @@ const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const hi2_v7 = @import("../../quant/hi2_v7.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const vocab_head = @import("../../loader/vocab_head.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -481,6 +483,8 @@ pub const Qwen4Kernels = struct {
     fitq2: Fitq2Kernels,
     // Vocab-weighted variable-bitwidth LM head kernels (vocab_head.hsaco)
     vocab_head: VocabHeadKernels,
+    // HI2 v7.0 (`HI2BLOB7`) kernels (`hi2_v7.hsaco` / `hi2_v7.metallib`, optional)
+    hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     moe_adaptive_skip: ?hal.KernelDesc = null,
 };
 
@@ -1190,6 +1194,7 @@ pub fn loadQwen4KernelsForDevEx(
         .fitq = fitq_kernels,
         .fitq2 = fitq2_kernels,
         .vocab_head = vocab_head_kernels,
+        .hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir),
         .moe_adaptive_skip = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "moe_adaptive_kir.hsaco")) |am|
             (device.getKernel(am, "hix2_moe_adaptive_skip_f32") catch null)
         else |_|
@@ -1323,7 +1328,7 @@ pub const Qwen4SteerRuntime = struct {
     }
 };
 
-pub const QuantVersion = enum { v5, v6, ggml, fitq };
+pub const QuantVersion = enum { v5, v6, v7, ggml, fitq };
 
 pub const V5WeightHandle = struct {
     version: QuantVersion = .v5,
@@ -1331,6 +1336,8 @@ pub const V5WeightHandle = struct {
     descs: arena_mod.VramSlice,
     desc0: abi.Hix2Hi2V5Desc,
     v6_desc0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
+    v7_desc0: abi.Hix2Hi2V7Desc = std.mem.zeroes(abi.Hix2Hi2V7Desc),
+    v7_mat0: ?hi2_v7_loader.Hi2V7Mat = null,
     ggml_desc0: abi.Hix2GgmlDesc = std.mem.zeroes(abi.Hix2GgmlDesc),
     fitq_desc0: abi.Hix2FitqDesc = std.mem.zeroes(abi.Hix2FitqDesc),
     fitq_code_mask: u32 = 0,
@@ -1342,6 +1349,10 @@ pub const V5WeightHandle = struct {
 
     pub fn isV6(self: V5WeightHandle) bool {
         return self.version == .v6;
+    }
+
+    pub fn isV7(self: V5WeightHandle) bool {
+        return self.version == .v7;
     }
 
     pub fn isGgml(self: V5WeightHandle) bool {
@@ -1358,6 +1369,7 @@ pub const V5WeightHandle = struct {
 
     pub fn rTotal(self: V5WeightHandle) u32 {
         return switch (self.version) {
+            .v7 => self.v7_desc0.r_total,
             .ggml => self.ggml_desc0.r_total,
             .fitq => self.fitq_desc0.r_total,
             else => self.desc0.r_total,
@@ -1366,6 +1378,7 @@ pub const V5WeightHandle = struct {
 
     pub fn kCols(self: V5WeightHandle) u32 {
         return switch (self.version) {
+            .v7 => self.v7_desc0.k_cols,
             .ggml => self.ggml_desc0.k_cols,
             .fitq => self.fitq_desc0.k_cols,
             else => self.desc0.k_cols,
@@ -1447,6 +1460,10 @@ pub const LayerMoeWeights = struct {
     sh_gate_w: arena_mod.VramSlice,
     w13: V5WeightHandle,
     w2: V5WeightHandle,
+    /// Per-expert canonical `HI2BLOB7` mats when loaded from a `qad_qwen4_run_v1` pack.
+    /// Null for v5/v6/ggml/fitq checkpoints.
+    v7_w13: ?[]hi2_v7_loader.Hi2V7Mat = null,
+    v7_w2: ?[]hi2_v7_loader.Hi2V7Mat = null,
     sh_gate: V5WeightHandle,
     sh_up: V5WeightHandle,
     sh_down: V5WeightHandle,
@@ -2040,12 +2057,12 @@ pub const Qwen4ShardingPlan = struct {
 };
 
 fn endsWithQuantBlob(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".hi2v5blob") or std.mem.endsWith(u8, name, ".hi2v6blob") or std.mem.endsWith(u8, name, ".vocab_v6blob") or std.mem.endsWith(u8, name, ".ggmlblob");
+    return std.mem.endsWith(u8, name, ".hi2v5blob") or std.mem.endsWith(u8, name, ".hi2v6blob") or std.mem.endsWith(u8, name, ".hi2v7blob") or std.mem.endsWith(u8, name, ".vocab_v6blob") or std.mem.endsWith(u8, name, ".ggmlblob");
 }
 
 fn matchQuantBlobName(name: []const u8, stem: []const u8) bool {
     if (!std.mem.startsWith(u8, name, stem)) return false;
-    return std.mem.eql(u8, name[stem.len..], ".hi2v5blob") or std.mem.eql(u8, name[stem.len..], ".hi2v6blob") or std.mem.eql(u8, name[stem.len..], ".vocab_v6blob") or std.mem.eql(u8, name[stem.len..], ".ggmlblob");
+    return std.mem.eql(u8, name[stem.len..], ".hi2v5blob") or std.mem.eql(u8, name[stem.len..], ".hi2v6blob") or std.mem.eql(u8, name[stem.len..], ".hi2v7blob") or std.mem.eql(u8, name[stem.len..], ".vocab_v6blob") or std.mem.eql(u8, name[stem.len..], ".ggmlblob");
 }
 
 fn endsWithQuantBlobSub(name: []const u8, sub: []const u8) bool {
@@ -2053,12 +2070,19 @@ fn endsWithQuantBlobSub(name: []const u8, sub: []const u8) bool {
         ".hi2v5blob"
     else if (std.mem.endsWith(u8, name, ".hi2v6blob"))
         ".hi2v6blob"
+    else if (std.mem.endsWith(u8, name, ".hi2v7blob"))
+        ".hi2v7blob"
     else if (std.mem.endsWith(u8, name, ".ggmlblob"))
         ".ggmlblob"
     else
         return false;
     const prefix = name[0 .. name.len - ext.len];
     return std.mem.endsWith(u8, prefix, sub);
+}
+
+fn isV7ExpertBlobEntry(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, ".moe.e") != null and
+        (std.mem.endsWith(u8, name, ".w13.hi2v7blob") or std.mem.endsWith(u8, name, ".w2.hi2v7blob"));
 }
 
 fn isHcDownUpEntry(name: []const u8) bool {
@@ -2142,7 +2166,7 @@ pub fn computeWeightVramBytesTpEx(
             continue;
         }
         const is_routed_moe = offload_moe and
-            (endsWithQuantBlobSub(ent.name, ".moe.w13") or endsWithQuantBlobSub(ent.name, ".moe.w2"));
+            (endsWithQuantBlobSub(ent.name, ".moe.w13") or endsWithQuantBlobSub(ent.name, ".moe.w2") or isV7ExpertBlobEntry(ent.name));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
             const eff_len: usize = if (w > 1 and isEntryShardedForTpEx(ent.name, shard_qsa_kv, hc_sharded)) blk: {
@@ -2180,13 +2204,15 @@ pub fn computeWeightVramBytesTpEx(
                     (32 * 1024 * 1024) / w + 1024 * 1024;
                 vram_bytes += std.mem.alignForward(usize, desc_stage_bytes, 128) + 256;
             } else {
-                const desc_sz: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
+                const desc_sz: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v7blob"))
+                    @sizeOf(abi.Hix2Hi2V7Desc)
+                else if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
                     @sizeOf(abi.Hix2Hi2V6Desc)
                 else if (std.mem.endsWith(u8, ent.name, ".ggmlblob"))
                     @sizeOf(abi.Hix2GgmlDesc)
                 else
                     @sizeOf(abi.Hix2Hi2V5Desc);
-                const desc_bytes = @as(usize, n_routed_experts) * desc_sz;
+                const desc_bytes = (if (isV7ExpertBlobEntry(ent.name)) @as(usize, 1) else @as(usize, n_routed_experts)) * desc_sz;
                 vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
             }
         }
