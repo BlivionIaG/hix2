@@ -9,6 +9,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const model_config = @import("../../loader/model_config.zig");
 const tok_mod = @import("../../loader/tokenizer.zig");
 const backend_mod = @import("../backend.zig");
@@ -256,12 +257,28 @@ pub const Lfm3Engine = struct {
             .target_mixed_itl_ms = 15.0,
         });
 
-        const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
+        var k = try runner.loadKernels(allocator, io, device, hsaco_dir);
+        const is_fitq2 = loader_mod.isFitq2Path(io, pack_path);
+        if (is_fitq2 and !k.fitq2.loaded) {
+            k.fitq2 = try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir);
+        }
         eng.arena = try arena_mod.VramArena.init(device, 0, estimateArenaVramBytes(cfg), mem_kind);
         errdefer eng.arena.deinit(device);
         var rn_ready = false;
         errdefer if (rn_ready) eng.rn.deinit();
-        {
+        if (is_fitq2) {
+            const dir_path = fitq_loader_common.fitq2DirPath(pack_path);
+            if (model_config.loadFromDir(allocator, io, dir_path)) |mc_opt| {
+                if (mc_opt) |mc| eng.model_cfg = mc;
+            } else |_| {}
+            const w = try loader_mod.loadBackboneWeightsFromFitq2(allocator, io, device, &eng.arena, pack_path);
+            eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
+            rn_ready = true;
+            eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
+            if (cfg.steer_file) |sf| {
+                try eng.rn.attachSteer(io, hsaco_dir, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);
+            }
+        } else {
             var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer pack.deinit();
             if (pack.readVerifiedEntryAlloc(allocator, "meta.config_json")) |cfg_bytes| {
@@ -287,7 +304,7 @@ pub const Lfm3Engine = struct {
         errdefer if (eng.calibration) |*cal| cal.deinit();
         eng.vision = null;
         eng.audio = null;
-        if (cfg.vision or cfg.audio) {
+        if (!is_fitq2 and (cfg.vision or cfg.audio)) {
             var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer pack.deinit();
             if (cfg.vision and pack.getEntry("model.vision_tower.patchifier.weight") != null) {
@@ -298,7 +315,7 @@ pub const Lfm3Engine = struct {
             }
         }
         eng.speech = null;
-        if (cfg.speech) {
+        if (!is_fitq2 and cfg.speech) {
             var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer pack.deinit();
             if (pack.getEntry("model.depth_decoder.depth_linear.weight") != null and pack.getEntry("audio_tokenizer.decoder.lin.weight") != null) {
@@ -1862,4 +1879,514 @@ test "Lfm3Engine linear-only spotlight sidecar stays on weighted capture path" {
     try std.testing.expect(!Lfm3Engine.spotlightSidecarNeedsPerHead(true, 64, 0, 131_072, 262_144));
     try std.testing.expect(!Lfm3Engine.spotlightSidecarNeedsPerHead(false, 64, 128, 131_072, 262_144));
     try std.testing.expect(!Lfm3Engine.spotlightSidecarNeedsPerHead(true, 64, 128, 300_000, 262_144));
+}
+
+test "LFM3 FITQ 2.0 loader detects prefixes, sizes records, deduplicates sign_in, and uploads matrices" {
+    const fitq2 = @import("../../loader/fitq2.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const MockHal = struct {
+        allocs: std.ArrayList([]align(4096) u8) = .empty,
+        allocator: std.mem.Allocator,
+
+        fn gpuInfo(_: *anyopaque, _: u32) hal.GpuInfo {
+            return std.mem.zeroes(hal.GpuInfo);
+        }
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn deinitFn(_: *anyopaque) void {}
+        fn allocMem(ctx_p: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx_p));
+            const buf = self.allocator.alignedAlloc(u8, .fromByteUnits(4096), @max(bytes, 4096)) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            self.allocs.append(self.allocator, buf) catch return error.OutOfMemory;
+            return .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .dev_idx = dev, .kind = kind, .handle = 1, .host_ptr = buf.ptr };
+        }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn enablePeerAccess(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            unreachable;
+        }
+        fn canAccessPeer(_: *anyopaque, _: u32, _: u32) bool {
+            return false;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn createQueue(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            unreachable;
+        }
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            unreachable;
+        }
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn copyH2D(_: *anyopaque, dst: hal.GpuBuf, dst_off: usize, src: []const u8) hal.Error!void {
+            @memcpy(dst.host_ptr.?[dst_off..][0..src.len], src);
+        }
+        fn copyD2H(_: *anyopaque, dst: []u8, src: hal.GpuBuf, src_off: usize) hal.Error!void {
+            @memcpy(dst, src.host_ptr.?[src_off..][0..dst.len]);
+        }
+        fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 0;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 0;
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+            unreachable;
+        }
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            unreachable;
+        }
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn deinitAll(self: *@This()) void {
+            for (self.allocs.items) |b| self.allocator.free(b);
+            self.allocs.deinit(self.allocator);
+        }
+        const vtable: hal.DeviceHAL.VTable = .{
+            .gpuInfo = gpuInfo,
+            .initDevices = initDevices,
+            .deinit = deinitFn,
+            .allocMem = allocMem,
+            .importDmabuf = importDmabuf,
+            .freeMem = freeMem,
+            .enablePeerAccess = enablePeerAccess,
+            .canAccessPeer = canAccessPeer,
+            .loadHsaco = loadHsaco,
+            .getKernel = getKernel,
+            .createQueue = createQueue,
+            .destroyQueue = destroyQueue,
+            .submitKernel = submitKernel,
+            .submitKernelEx = submitKernelEx,
+            .flushQueue = flushQueue,
+            .submitBarrier = submitBarrier,
+            .waitSignal = waitSignal,
+            .pollSignal = pollSignal,
+            .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .allocSignal = allocSignal,
+            .freeSignal = freeSignal,
+            .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
+            .beginGraphCapture = beginGraphCapture,
+            .endGraphCapture = endGraphCapture,
+            .replayGraph = replayGraph,
+        };
+    };
+
+    const PartBuild = struct {
+        st_name: []const u8,
+        dtype_str: []const u8,
+        shape: [3]usize,
+        rank: u8,
+        data: []const u8,
+    };
+    const RecBuild = struct {
+        name: []const u8,
+        rec_json: []const u8,
+        sha_hex: [64]u8,
+    };
+    const Builder = struct {
+        al: std.mem.Allocator,
+        parts: std.ArrayList(PartBuild) = .empty,
+        recs: std.ArrayList(RecBuild) = .empty,
+        owned: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.owned.items) |s| self.al.free(s);
+            self.owned.deinit(self.al);
+            for (self.recs.items) |r| self.al.free(r.rec_json);
+            self.recs.deinit(self.al);
+            self.parts.deinit(self.al);
+        }
+        fn keep(self: *@This(), s: []u8) ![]u8 {
+            try self.owned.append(self.al, s);
+            return s;
+        }
+        fn addRec(self: *@This(), name: []const u8, rec_json: []u8, sha: [32]u8) !void {
+            try self.recs.append(self.al, .{ .name = name, .rec_json = rec_json, .sha_hex = std.fmt.bytesToHex(sha, .lower) });
+        }
+        fn addSigns(self: *@This(), name: []const u8, k: usize) !void {
+            const nw = (k + 31) / 32;
+            const buf = try self.keep(try self.al.alloc(u8, nw * 4));
+            for (0..nw) |i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], 0x5A5A3C3C, .little);
+            const pk = try self.keep(try std.fmt.allocPrint(self.al, "{s}::bits", .{name}));
+            try self.parts.append(self.al, .{ .st_name = pk, .dtype_str = "U32", .shape = .{ nw, 0, 0 }, .rank = 1, .data = buf });
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(buf);
+            const rj = try std.fmt.allocPrint(self.al, "{{\"block\":{d},\"kind\":\"signs\",\"layer\":-1,\"n\":{d},\"parts\":{{\"bits\":\"{s}\"}},\"role\":\"signs\",\"shape\":[{d}],\"shard\":0}}", .{ k, k, pk, k });
+            try self.addRec(name, rj, h.finalResult());
+        }
+        fn addExactBf16(self: *@This(), name: []const u8, role: []const u8, rank: u8, s0: usize, s1: usize, s2: usize, val: f32) !void {
+            const elems = s0 * (if (rank >= 2) s1 else 1) * (if (rank >= 3) s2 else 1);
+            const buf = try self.keep(try self.al.alloc(u8, elems * 2));
+            const bits: u32 = @bitCast(val);
+            const bf: u16 = @intCast(bits >> 16);
+            for (0..elems) |i| std.mem.writeInt(u16, buf[i * 2 ..][0..2], bf, .little);
+            const pk = try self.keep(try std.fmt.allocPrint(self.al, "{s}::data", .{name}));
+            try self.parts.append(self.al, .{ .st_name = pk, .dtype_str = "BF16", .shape = .{ s0, s1, s2 }, .rank = rank, .data = buf });
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(buf);
+            var rj: std.Io.Writer.Allocating = .init(self.al);
+            try rj.writer.print("{{\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":0,\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":", .{ pk, role });
+            if (rank == 1)
+                try rj.writer.print("[{d}]", .{s0})
+            else if (rank == 2)
+                try rj.writer.print("[{d},{d}]", .{ s0, s1 })
+            else
+                try rj.writer.print("[{d},{d},{d}]", .{ s0, s1, s2 });
+            try rj.writer.print(",\"shard\":0}}", .{});
+            try self.addRec(name, try rj.toOwnedSlice(), h.finalResult());
+        }
+        fn addInt8Row(self: *@This(), name: []const u8, role: []const u8, rows: usize, cols: usize) !void {
+            const sc = try self.keep(try self.al.alloc(u8, rows * 4));
+            for (0..rows) |r| std.mem.writeInt(u32, sc[r * 4 ..][0..4], @bitCast(@as(f32, 0.25)), .little);
+            const q = try self.keep(try self.al.alloc(u8, rows * cols));
+            @memset(q, 132); // q = 132 - 128 = 4 => 4 * 0.25 = 1.0
+            const sc_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::scale", .{name}));
+            const u8_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::u8", .{name}));
+            try self.parts.append(self.al, .{ .st_name = sc_k, .dtype_str = "F32", .shape = .{ rows, 0, 0 }, .rank = 1, .data = sc });
+            try self.parts.append(self.al, .{ .st_name = u8_k, .dtype_str = "U8", .shape = .{ rows, cols, 0 }, .rank = 2, .data = q });
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(sc);
+            h.update(q);
+            const rj = try std.fmt.allocPrint(self.al, "{{\"kind\":\"int8row\",\"layer\":-1,\"parts\":{{\"scale\":\"{s}\",\"u8\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[{d},{d}],\"shard\":0}}", .{ sc_k, u8_k, role, rows, cols });
+            try self.addRec(name, rj, h.finalResult());
+        }
+        fn addPacked(self: *@This(), name: []const u8, code: fitq2.Code, rows: usize, cols: usize, rot_in: usize, rot_out: usize, sign_in: ?[]const u8) !void {
+            const W = code.spec().W;
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            var rj: std.Io.Writer.Allocating = .init(self.al);
+            const sr_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::s_row", .{name}));
+            const st_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::streams", .{name}));
+            var os_k: []const u8 = "";
+            if (rot_out > 1) {
+                const nw = (rows + 31) / 32;
+                const os = try self.keep(try self.al.alloc(u8, nw * 4));
+                for (0..nw) |i| {
+                    var word: u32 = 0xAAAAAAAA;
+                    if (i + 1 == nw and (rows & 31) != 0) {
+                        word &= (@as(u32, 1) << @intCast(rows & 31)) - 1;
+                    }
+                    std.mem.writeInt(u32, os[i * 4 ..][0..4], word, .little);
+                }
+                os_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::out_signs", .{name}));
+                try self.parts.append(self.al, .{ .st_name = os_k, .dtype_str = "U32", .shape = .{ nw, 0, 0 }, .rank = 1, .data = os });
+                h.update(os);
+            }
+            const sr = try self.keep(try self.al.alloc(u8, rows * 4));
+            for (0..rows) |r| std.mem.writeInt(u32, sr[r * 4 ..][0..4], @bitCast(@as(f32, 0.05)), .little);
+            const st_bytes = try self.keep(try self.al.alloc(u8, (cols / 16) * (rows / 16) * W * 4));
+            @memset(st_bytes, 0x33);
+            try self.parts.append(self.al, .{ .st_name = sr_k, .dtype_str = "F32", .shape = .{ rows, 0, 0 }, .rank = 1, .data = sr });
+            try self.parts.append(self.al, .{ .st_name = st_k, .dtype_str = "U32", .shape = .{ cols / 16, rows / 16, W }, .rank = 3, .data = st_bytes });
+            h.update(sr);
+            h.update(st_bytes);
+            if (rot_out > 1) {
+                try rj.writer.print("{{\"code\":\"{s}\",\"kind\":\"packed\",\"layer\":2,\"parts\":{{\"out_signs\":\"{s}\",\"s_row\":\"{s}\",\"streams\":\"{s}\"}},\"role\":\"layers\",\"rot_in\":{d},\"rot_out\":{d},\"shape\":[{d},{d}],\"shard\":0", .{ code.name(), os_k, sr_k, st_k, rot_in, rot_out, rows, cols });
+            } else {
+                try rj.writer.print("{{\"code\":\"{s}\",\"kind\":\"packed\",\"layer\":2,\"parts\":{{\"s_row\":\"{s}\",\"streams\":\"{s}\"}},\"role\":\"layers\",\"rot_in\":{d},\"rot_out\":{d},\"shape\":[{d},{d}],\"shard\":0", .{ code.name(), sr_k, st_k, rot_in, rot_out, rows, cols });
+            }
+            if (sign_in) |sn| try rj.writer.print(",\"sign_in\":\"{s}\"", .{sn});
+            try rj.writer.print(",\"unit\":{d}}}", .{@as(f32, 0.0625)});
+            try self.addRec(name, try rj.toOwnedSlice(), h.finalResult());
+        }
+        fn addPlain8(self: *@This(), name: []const u8, rows: usize, cols: usize, rot_in: usize, rot_out: usize, sign_in: ?[]const u8) !void {
+            const sr = try self.keep(try self.al.alloc(u8, rows * 4));
+            for (0..rows) |r| std.mem.writeInt(u32, sr[r * 4 ..][0..4], @bitCast(@as(f32, 0.02)), .little);
+            const u8_b = try self.keep(try self.al.alloc(u8, rows * cols));
+            @memset(u8_b, 129);
+            const sr_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::s_row", .{name}));
+            const u8_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::u8", .{name}));
+            try self.parts.append(self.al, .{ .st_name = sr_k, .dtype_str = "F32", .shape = .{ rows, 0, 0 }, .rank = 1, .data = sr });
+            try self.parts.append(self.al, .{ .st_name = u8_k, .dtype_str = "U8", .shape = .{ rows, cols, 0 }, .rank = 2, .data = u8_b });
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(sr);
+            h.update(u8_b);
+            var rj: std.Io.Writer.Allocating = .init(self.al);
+            try rj.writer.print("{{\"kind\":\"plain8\",\"layer\":2,\"parts\":{{\"s_row\":\"{s}\",\"u8\":\"{s}\"}},\"role\":\"layers\",\"rot_in\":{d},\"rot_out\":{d},\"shape\":[{d},{d}],\"shard\":0", .{ sr_k, u8_k, rot_in, rot_out, rows, cols });
+            if (sign_in) |sn| try rj.writer.print(",\"sign_in\":\"{s}\"", .{sn});
+            try rj.writer.writeByte('}');
+            try self.addRec(name, try rj.toOwnedSlice(), h.finalResult());
+        }
+        fn finish(self: *@This(), io_arg: std.Io, out_dir: []const u8, cfg_bytes: []const u8) !void {
+            std.sort.pdq(RecBuild, self.recs.items, {}, struct {
+                fn lt(_: void, lhs: RecBuild, rhs: RecBuild) bool {
+                    return std.mem.lessThan(u8, lhs.name, rhs.name);
+                }
+            }.lt);
+            var st_hdr: std.Io.Writer.Allocating = .init(self.al);
+            defer st_hdr.deinit();
+            try st_hdr.writer.writeByte('{');
+            var off: u64 = 0;
+            for (self.parts.items, 0..) |p, pi| {
+                if (pi > 0) try st_hdr.writer.writeByte(',');
+                try st_hdr.writer.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":", .{ p.st_name, p.dtype_str });
+                if (p.rank == 1)
+                    try st_hdr.writer.print("[{d}]", .{p.shape[0]})
+                else if (p.rank == 2)
+                    try st_hdr.writer.print("[{d},{d}]", .{ p.shape[0], p.shape[1] })
+                else
+                    try st_hdr.writer.print("[{d},{d},{d}]", .{ p.shape[0], p.shape[1], p.shape[2] });
+                try st_hdr.writer.print(",\"data_offsets\":[{d},{d}]}}", .{ off, off + p.data.len });
+                off += p.data.len;
+            }
+            try st_hdr.writer.writeByte('}');
+            while ((st_hdr.written().len % 8) != 0) try st_hdr.writer.writeByte(' ');
+
+            const shard_name = "model-00001-of-00001.safetensors";
+            const shard_path = try std.fs.path.join(self.al, &.{ out_dir, shard_name });
+            defer self.al.free(shard_path);
+            const sf = try std.Io.Dir.cwd().createFile(io_arg, shard_path, .{});
+            defer sf.close(io_arg);
+            var sh_hash = std.crypto.hash.sha2.Sha256.init(.{});
+            var len_le: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len_le, st_hdr.written().len, .little);
+            try sf.writeStreamingAll(io_arg, &len_le);
+            sh_hash.update(&len_le);
+            try sf.writeStreamingAll(io_arg, st_hdr.written());
+            sh_hash.update(st_hdr.written());
+            for (self.parts.items) |p| {
+                try sf.writeStreamingAll(io_arg, p.data);
+                sh_hash.update(p.data);
+            }
+            const shard_bytes = 8 + st_hdr.written().len + off;
+            const shard_doff = 8 + st_hdr.written().len;
+            const shard_sha = std.fmt.bytesToHex(sh_hash.finalResult(), .lower);
+
+            var ts_buf: std.Io.Writer.Allocating = .init(self.al);
+            defer ts_buf.deinit();
+            var t_buf: std.Io.Writer.Allocating = .init(self.al);
+            defer t_buf.deinit();
+            try ts_buf.writer.writeByte('{');
+            try t_buf.writer.writeByte('{');
+            for (self.recs.items, 0..) |rb, ri| {
+                if (ri > 0) {
+                    try ts_buf.writer.writeByte(',');
+                    try t_buf.writer.writeByte(',');
+                }
+                try ts_buf.writer.print("\"{s}\":\"{s}\"", .{ rb.name, &rb.sha_hex });
+                try t_buf.writer.print("\"{s}\":{s}", .{ rb.name, rb.rec_json });
+            }
+            try ts_buf.writer.writeByte('}');
+            try t_buf.writer.writeByte('}');
+
+            const w_placeholder = "0000000000000000000000000000000000000000000000000000000000000000";
+            const names_json = "{\"embedding\":\"model.language_model.embed_tokens.weight\",\"experts\":\"experts\",\"head\":\"model.language_model.embed_tokens.weight\",\"layers\":\"model.language_model.layers.\"}";
+            var man_aw: std.Io.Writer.Allocating = .init(self.al);
+            defer man_aw.deinit();
+            try man_aw.writer.print(
+                "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{s},\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"{s}\",\"group\":\"model\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{s},\"tile_order\":\"input_major\",\"version\":2}}",
+                .{ names_json, shard_bytes, shard_doff, shard_name, &shard_sha, w_placeholder, ts_buf.written(), w_placeholder, t_buf.written() },
+            );
+            const man_bytes = man_aw.written();
+
+            const parsed = try std.json.parseFromSlice(std.json.Value, self.al, t_buf.written(), .{});
+            defer parsed.deinit();
+            var wh = std.crypto.hash.sha2.Sha256.init(.{});
+            wh.update("{\"tensor_sha256\":");
+            wh.update(ts_buf.written());
+            wh.update(",\"tensors\":{");
+            for (self.recs.items, 0..) |rb, ri| {
+                if (ri > 0) wh.update(",");
+                const kh = try std.fmt.allocPrint(self.al, "\"{s}\":{{", .{rb.name});
+                defer self.al.free(kh);
+                wh.update(kh);
+                const obj = parsed.value.object.get(rb.name).?.object;
+                var okeys: std.ArrayList([]const u8) = .empty;
+                defer okeys.deinit(self.al);
+                var it = obj.iterator();
+                while (it.next()) |e| {
+                    if (std.mem.eql(u8, e.key_ptr.*, "parts") or std.mem.eql(u8, e.key_ptr.*, "shard")) continue;
+                    try okeys.append(self.al, e.key_ptr.*);
+                }
+                std.sort.pdq([]const u8, okeys.items, {}, struct {
+                    fn lt(_: void, lhs: []const u8, rhs: []const u8) bool {
+                        return std.mem.lessThan(u8, lhs, rhs);
+                    }
+                }.lt);
+                for (okeys.items, 0..) |k, ki| {
+                    if (ki > 0) wh.update(",");
+                    const v = obj.get(k).?;
+                    if (std.mem.eql(u8, k, "unit")) {
+                        const fv: f64 = switch (v) {
+                            .float => v.float,
+                            .integer => @floatFromInt(v.integer),
+                            else => unreachable,
+                        };
+                        var ub: [17]u8 = undefined;
+                        wh.update(std.fmt.bufPrint(&ub, "\"unit\":\"{x:0>8}\"", .{@as(u32, @bitCast(@as(f32, @floatCast(fv))))}) catch unreachable);
+                    } else {
+                        const vj = try std.json.Stringify.valueAlloc(self.al, v, .{ .whitespace = .minified });
+                        defer self.al.free(vj);
+                        const kvs = try std.fmt.allocPrint(self.al, "\"{s}\":{s}", .{ k, vj });
+                        defer self.al.free(kvs);
+                        wh.update(kvs);
+                    }
+                }
+                wh.update("}");
+            }
+            wh.update("}}");
+            const w_hex_real = std.fmt.bytesToHex(wh.finalResult(), .lower);
+            const w_idx = std.mem.indexOf(u8, man_bytes, "\"weights_sha256\":\"").? + "\"weights_sha256\":\"".len;
+            @memcpy(man_bytes[w_idx..][0..64], &w_hex_real);
+
+            var sh = std.crypto.hash.sha2.Sha256.init(.{});
+            sh.update(man_bytes);
+            const sig_hex = std.fmt.bytesToHex(sh.finalResult(), .lower);
+            const sig_idx = std.mem.indexOf(u8, man_bytes, "\"signature\":\"").? + "\"signature\":\"".len;
+            @memcpy(man_bytes[sig_idx..][0..64], &sig_hex);
+
+            const cfg_p = try std.fs.path.join(self.al, &.{ out_dir, "config.json" });
+            defer self.al.free(cfg_p);
+            try std.Io.Dir.cwd().writeFile(io_arg, .{ .sub_path = cfg_p, .data = cfg_bytes });
+            const man_p = try std.fs.path.join(self.al, &.{ out_dir, fitq2.manifest_filename });
+            defer self.al.free(man_p);
+            try std.Io.Dir.cwd().writeFile(io_arg, .{ .sub_path = man_p, .data = man_bytes });
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    const cfg_json =
+        \\{
+        \\  "architectures": ["Lfm3OmniForConditionalGeneration"],
+        \\  "model_type": "lfm3_omni",
+        \\  "quantization_config": {
+        \\    "quant_method": "fitq",
+        \\    "manifest": "fitq_manifest.json",
+        \\    "tile_order": "input_major",
+        \\    "version": "2.0"
+        \\  },
+        \\  "text_config": {
+        \\    "hidden_size": 2048, "intermediate_size": 7680, "head_dim": 128,
+        \\    "num_attention_heads": 16, "num_key_value_heads": 4, "num_hidden_layers": 24,
+        \\    "vocab_size": 128000,
+        \\    "layer_types": [
+        \\      "conv","conv","full_attention","conv","sliding_attention","conv",
+        \\      "full_attention","conv","sliding_attention","conv","full_attention","conv",
+        \\      "sliding_attention","conv","full_attention","conv","sliding_attention","conv",
+        \\      "full_attention","conv","sliding_attention","conv","full_attention","conv"
+        \\    ]
+        \\  }
+        \\}
+    ;
+
+    var b: Builder = .{ .al = allocator };
+    defer b.deinit();
+    try b.addSigns("sig.in128", 128);
+    try b.addExactBf16("model.language_model.embed_tokens.weight", "embedding", 2, 16, 128, 0, 1.5);
+    try b.addExactBf16("model.language_model.layers.0.operator_norm.weight", "layers", 1, 128, 0, 0, 0.5);
+    try b.addExactBf16("model.language_model.layers.0.conv.conv.weight", "layers", 3, 128, 1, 7, 0.25);
+    try b.addPacked("model.language_model.layers.2.self_attn.q_proj.weight", .fq4, 128, 128, 128, 128, "sig.in128");
+    try b.addPacked("model.language_model.layers.2.self_attn.k_proj.weight", .fq2p5, 64, 128, 128, 1, "sig.in128");
+    try b.addPacked("model.language_model.layers.2.self_attn.gate_proj.weight", .fq4, 16, 128, 128, 16, "sig.in128");
+    try b.addPlain8("model.language_model.layers.2.self_attn.v_proj.weight", 64, 128, 1, 1, null);
+    try b.addInt8Row("model.language_model.layers.2.self_attn.o_proj.weight", "layers", 16, 128);
+    try b.finish(io, dir_path, cfg_json);
+
+    try std.testing.expect(loader_mod.isFitq2Path(io, dir_path));
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, dir_path, null, true);
+    defer opened.c.close();
+    try cfgm.checkAgainst(&opened.mc);
+    try std.testing.expectEqual(model_config.QuantFormat.fitq, opened.mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 2), opened.mc.quant_version);
+
+    const idx = opened.c.index();
+    try std.testing.expectEqual(loader_mod.TextPrefix.model_language_model, try loader_mod.detectTextPrefixInFitq2(idx, "model.language_model.embed_tokens.weight"));
+
+    const src = fitq_loader_common.Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+    const q_rec = try idx.lookup("model.language_model.layers.2.self_attn.q_proj.weight", null);
+    const norm_rec = try idx.lookup("model.language_model.layers.0.operator_norm.weight", null);
+    const i8_rec = try idx.lookup("model.language_model.layers.2.self_attn.o_proj.weight", null);
+    try std.testing.expectEqual(@as(u64, 128 * 2 + 256), loader_mod.estimateFitq2RecordVramBytes(norm_rec));
+    try std.testing.expectEqual(@as(u64, 16 * 128 * 2 + 256), loader_mod.estimateFitq2RecordVramBytes(i8_rec));
+    try std.testing.expectEqual(fitq_loader_common.headerRecordBytes(q_rec) + 512, loader_mod.estimateFitq2RecordVramBytes(q_rec));
+
+    var mock = MockHal{ .allocator = allocator };
+    defer mock.deinitAll();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockHal.vtable };
+    var arena = try arena_mod.VramArena.init(dev, 0, 8 * 1024 * 1024, .host_pinned);
+    defer arena.deinit(dev);
+    var sign_cache = fitq_loader_common.SignCache.init(allocator);
+    defer sign_cache.deinit();
+
+    // Exact BF16 norm and rank-3 conv weight decode to FP16 on device.
+    const norm_sl = try loader_mod.uploadFitq2F16Tensor(allocator, dev, &arena, &src, "model.language_model.layers.0.operator_norm.weight", 128);
+    var norm_got: [128]u16 = undefined;
+    try arena.copyOut(dev, std.mem.sliceAsBytes(&norm_got), norm_sl);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.5))), norm_got[0]);
+    const conv_sl = try loader_mod.uploadFitq2F16Tensor(allocator, dev, &arena, &src, "model.language_model.layers.0.conv.conv.weight", 128 * 7);
+    var conv_got: [128 * 7]u16 = undefined;
+    try arena.copyOut(dev, std.mem.sliceAsBytes(&conv_got), conv_sl);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.25))), conv_got[0]);
+
+    // Packed FITQ 2.0 matrices deduplicate sign_in and preserve flags/rotations.
+    const qm = (try loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.q_proj.weight", 128, 128)).fitq2.?;
+    const km = (try loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.k_proj.weight", 64, 128)).fitq2.?;
+    const gm = (try loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.gate_proj.weight", 16, 128)).fitq2.?;
+    const vm = (try loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.v_proj.weight", 64, 128)).fitq2.?;
+    const om = try loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.o_proj.weight", 16, 128);
+
+    try std.testing.expect(qm.isFitq2());
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ4, qm.desc.code);
+    try std.testing.expect((qm.desc.flags & abi.HIX2_FITQ_FLAG_OUT_ROT) != 0);
+    try std.testing.expect((qm.desc.flags & abi.HIX2_FITQ_FLAG_INPUT_MAJOR) != 0);
+    try std.testing.expect(qm.desc.sign_in_va != 0);
+    try std.testing.expectEqual(qm.desc.sign_in_va, km.desc.sign_in_va);
+    try std.testing.expectEqual(qm.desc.sign_in_va, gm.desc.sign_in_va);
+    try std.testing.expectEqual(@as(u32, 16), gm.desc.rot_out);
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_V2_PLAIN8, vm.desc.code);
+    try std.testing.expectEqual(@as(u64, 0), vm.desc.sign_in_va);
+    try std.testing.expect(om.f16 != 0 and om.fitq2 == null);
+
+    // Shape and rotation-limit guards fail closed.
+    try std.testing.expectError(
+        error.InvalidFitqShape,
+        loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.q_proj.weight", 64, 128),
+    );
+    const saved_rot_out = @constCast(q_rec).rot_out;
+    @constCast(q_rec).rot_out = 256;
+    defer @constCast(q_rec).rot_out = saved_rot_out;
+    try std.testing.expectError(
+        error.UnsupportedFitqRotation,
+        loader_mod.uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "model.language_model.layers.2.self_attn.q_proj.weight", 128, 128),
+    );
 }

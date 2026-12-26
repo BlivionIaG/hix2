@@ -2532,7 +2532,13 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     var lfm3_has_audio = c.active_model_cfg.arch != .lfm3 and c.active_model_cfg.arch != .lfm3_vl;
     var lfm3_has_speech = c.active_model_cfg.arch != .lfm3 and c.active_model_cfg.arch != .lfm3_vl;
     var lfm3_weights_bytes: usize = 0;
-    if (hix2pack.Hix2PackStream.open(c.allocator, pfp, false, false)) |pf_val| {
+    if (lfm3_loader.isFitq2Path(c.io, pfp)) {
+        lfm3_has_vision = false;
+        lfm3_has_audio = false;
+        lfm3_has_speech = false;
+        const est = try lfm3_loader.estimateFitq2TextBackboneVram(c.allocator, c.io, pfp);
+        lfm3_weights_bytes = est.weights_bytes;
+    } else if (hix2pack.Hix2PackStream.open(c.allocator, pfp, false, false)) |pf_val| {
         var pf = pf_val;
         defer pf.deinit();
         lfm3_has_vision = pf.getEntry("model.vision_tower.patchifier.weight") != null;

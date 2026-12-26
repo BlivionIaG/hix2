@@ -18,6 +18,7 @@ const cfgm = @import("config.zig");
 const a8_sim = @import("a8_sim.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 
 const C = cfgm.Lfm3Config;
@@ -56,10 +57,20 @@ pub const Hi4Mat = struct {
     n_esc_cols: u32 = 0,
 };
 
+pub const FitqMat = struct {
+    desc: abi.Hix2FitqDesc,
+    desc_va: u64,
+
+    pub fn isFitq2(self: FitqMat) bool {
+        return (self.desc.flags & abi.HIX2_FITQ_FLAG_V2) != 0;
+    }
+};
+
 pub const Mat = struct {
     f16: u64 = 0,
     hi4: ?Hi4Mat = null,
     hi2v7: ?hi2_v7_loader.Hi2V7Mat = null,
+    fitq2: ?FitqMat = null,
 };
 
 pub const hi4_max_k: u32 = @max(C.hidden, @max(C.inter, @max(C.n_q * C.head_dim, C.n_kv * C.head_dim)));
@@ -68,6 +79,19 @@ pub const hi4_max_esc_cols: u32 = 2048;
 fn hi4ScratchBytes(max_m: u32) usize {
     const m: usize = max_m;
     return m * (hi4_max_k / 8) * 4 + 2 * m * (hi4_max_k / hi4_max_group) * 4 + m * hi4_max_esc_cols * 2 + 3 * 256;
+}
+
+pub fn fitq2ScratchBytes(max_m: u32) usize {
+    const m: usize = max_m;
+    const k_blk: usize = (hi4_max_k + 127) / 128;
+    return std.mem.alignForward(usize, m * hi4_max_k, 256) +
+        std.mem.alignForward(usize, m * k_blk * 4, 256) +
+        std.mem.alignForward(usize, m * k_blk * 4, 256) +
+        256;
+}
+
+pub fn quantScratchBytes(max_m: u32) usize {
+    return @max(hi4ScratchBytes(max_m), fitq2ScratchBytes(max_m));
 }
 
 pub const Kernels = struct {
@@ -99,6 +123,7 @@ pub const Kernels = struct {
     hi4_act_quant: ?hal.KernelDesc = null,
     hi4_esc_rows_gemm: ?hal.KernelDesc = null,
     hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
+    fitq2: fitq_loader_common.Fitq2Kernels = .{},
     argmax_rows: hal.KernelDesc,
     sample: hal.KernelDesc,
     gemm: dense_gemm.Kernels,
@@ -169,6 +194,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .hi4_act_quant = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_act_quant") else null,
         .hi4_esc_rows_gemm = if (hi4) |m| try loadOptionalGpuKernel(device, m, "hix2_hi4_esc_rows_gemm") else null,
         .hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir),
+        .fitq2 = fitq_loader_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir) catch .{},
         .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
         .sample = try device.getKernel(common, "hix2_sample_logits_f32"),
         .gemm = try dense_gemm.Kernels.load(device, gemm),
@@ -324,8 +350,10 @@ pub const Weights = struct {
     layers: [C.layers]LayerW,
     embed: arena_mod.VramSlice,
     embed_norm: u64,
+    lm_head: ?Mat = null,
     has_hi4: bool = false,
     has_hi2v7: bool = false,
+    has_fitq2: bool = false,
 };
 
 pub fn upload(
@@ -448,8 +476,10 @@ pub fn loadWeights(
 ) !Weights {
     const H: usize = C.hidden;
     var w: Weights = undefined;
+    w.lm_head = null;
     w.has_hi4 = false;
     w.has_hi2v7 = false;
+    w.has_fitq2 = false;
     const prefix: []const u8 = if (pack.getEntry("model.language_model.embed_tokens.weight") != null)
         "model.language_model."
     else
@@ -830,6 +860,10 @@ pub const Runner = struct {
     hi2v7_enabled: bool,
     hi2v7_x_i8: u64,
     hi2v7_x_sc: u64,
+    fitq2_enabled: bool,
+    fitq2_x_i8: u64,
+    fitq2_x_sc: u64,
+    fitq2_x_sum: u64,
     /// Arena bytes `init` consumes for chunks of up to `max_m` tokens.
     pub fn bytes(max_m: u32, max_batch: u32) usize {
         const per_tok: usize = 2 * (C.hidden * 6 + 3 * C.hidden + 2 * C.n_kv * C.head_dim + C.n_q + 3 * C.inter) + 4;
@@ -839,7 +873,7 @@ pub const Runner = struct {
             4096 +
             @as(usize, mega_max_ctas) * @max(@as(usize, 1), max_batch) * 8 +
             4096;
-        return per_tok * max_m + megaAttnPartialBytes(max_batch) + @as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc) + @as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4 + 24 * 256 + mega_bytes + hi4ScratchBytes(max_m);
+        return per_tok * max_m + megaAttnPartialBytes(max_batch) + @as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc) + @as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4 + 24 * 256 + mega_bytes + quantScratchBytes(max_m);
     }
 
     pub fn init(
@@ -853,6 +887,7 @@ pub const Runner = struct {
         max_m: u32,
         max_batch: u32,
     ) !Runner {
+        if (w.has_fitq2 and !k.fitq2.loaded) return error.MissingKernelModule;
         const H: usize = C.hidden;
         const M: usize = max_m;
         var r: Runner = undefined;
@@ -898,8 +933,11 @@ pub const Runner = struct {
         r.gate = (try arena.alloc(M * C.n_q * 2, 256)).va;
         r.qo = (try arena.alloc(M * H * 2, 256)).va;
         r.ao = (try arena.alloc(M * H * 2, 256)).va;
-        r.ma = (try arena.alloc(M * C.inter * 2, 256)).va;
-        r.mb = (try arena.alloc(M * C.inter * 2, 256)).va;
+        // Allocate gate+up contiguously ([M, 2*inter] f16; inter*2 is 256-byte aligned)
+        // so FITQ 2.0 `swiglu_quant_a8_blk128_dual` can consume strided projections with zero extra VRAM.
+        const mgu = try arena.alloc(M * 2 * C.inter * 2, 256);
+        r.ma = mgu.va;
+        r.mb = mgu.va + M * C.inter * 2;
         r.ms = (try arena.alloc(M * C.inter * 2, 256)).va;
         r.ids = (try arena.alloc(M * 4, 256)).va;
         r.buf = arena.buf;
@@ -907,7 +945,7 @@ pub const Runner = struct {
         r.logits = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4, 256)).va;
         r.out_tok = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * 4 + 256, 256)).va;
         r.hi4_enabled = w.has_hi4;
-        const q_base = (try arena.alloc(hi4ScratchBytes(max_m), 256)).va;
+        const q_base = (try arena.alloc(quantScratchBytes(max_m), 256)).va;
         const hi4_aq_sz = std.mem.alignForward(usize, M * (hi4_max_k / 8) * 4, 256);
         const hi4_sa_sz = std.mem.alignForward(usize, M * (hi4_max_k / hi4_max_group) * 4, 256);
         const hi4_zp_sz = std.mem.alignForward(usize, M * (hi4_max_k / hi4_max_group) * 4, 256);
@@ -915,12 +953,19 @@ pub const Runner = struct {
         r.hi4_sa = q_base + hi4_aq_sz;
         r.hi4_zp = r.hi4_sa + hi4_sa_sz;
         r.hi4_esc_x = r.hi4_zp + hi4_zp_sz;
-        // HI2 v7 and HI4 never execute concurrently in `proj()`, so reuse the reserved scratch budget.
+        // HI2 v7, FITQ 2.0, and HI4 never execute concurrently in `proj()`, so reuse the reserved scratch budget.
         r.hi2v7_enabled = w.has_hi2v7;
         r.hi2v7_x_i8 = q_base;
         r.hi2v7_x_sc = q_base + std.mem.alignForward(usize, M * hi4_max_k, 256);
+        const fitq2_k_blk: usize = (hi4_max_k + 127) / 128;
+        const fitq2_i8_sz = std.mem.alignForward(usize, M * hi4_max_k, 256);
+        const fitq2_sc_sz = std.mem.alignForward(usize, M * fitq2_k_blk * 4, 256);
+        r.fitq2_enabled = w.has_fitq2;
+        r.fitq2_x_i8 = q_base;
+        r.fitq2_x_sc = q_base + fitq2_i8_sz;
+        r.fitq2_x_sum = r.fitq2_x_sc + fitq2_sc_sz;
 
-        if (!w.has_hi4 and !w.has_hi2v7 and device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
+        if (!w.has_hi4 and !w.has_hi2v7 and !w.has_fitq2 and device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
             k.decode_mega_b1 != null and k.decode_mega_b4 != null and k.decode_mega_batch != null and !a8SimEnabled())
         {
             const gpu = device.gpuInfo(q.dev_idx);
@@ -1094,32 +1139,38 @@ pub const Runner = struct {
     }
 
     /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols] (f16 out):
-    /// partitions mixed HI2 v7 / HI4 / f16 projection groups so each representation runs through
-    /// its matching path while preserving FWHT sharing among compatible HI2 v7 projections.
+    /// partitions mixed FITQ 2.0 / HI2 v7 / HI4 / f16 projection groups so each representation runs
+    /// through its matching path while preserving FWHT sharing among compatible projections.
     fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
         if (ps.len == 0) return;
         if (a8SimEnabled()) try self.a8SimAct(x, m, k_cols);
         const max_segs: usize = @max(@as(usize, abi.HIX2_BATCHED_DENSE_MAX_SEGS), @as(usize, abi.HIX2_PREFILL_MAX_GEMM_SEG));
         if (ps.len > max_segs) return error.TooManyProjections;
+        var fitq2_ps: [max_segs]Proj = undefined;
         var hi2v7_ps: [max_segs]Proj = undefined;
         var hi4_ps: [max_segs]Proj = undefined;
         var f16_ps: [max_segs]Proj = undefined;
-        const parts = partitionProjs(ps, &hi2v7_ps, &hi4_ps, &f16_ps);
+        const parts = partitionProjs(ps, &fitq2_ps, &hi2v7_ps, &hi4_ps, &f16_ps);
+        if (parts.n_fitq2 > 0) try self.projFitq2(x, m, k_cols, fitq2_ps[0..parts.n_fitq2]);
         if (parts.n_hi2v7 > 0) try self.projHi2V7(x, m, k_cols, hi2v7_ps[0..parts.n_hi2v7]);
         if (parts.n_hi4 > 0) try self.projHi4(x, m, k_cols, hi4_ps[0..parts.n_hi4]);
         if (parts.n_f16 > 0) try self.projF16(x, m, k_cols, f16_ps[0..parts.n_f16]);
     }
 
     const ProjCounts = struct {
+        n_fitq2: usize = 0,
         n_hi2v7: usize = 0,
         n_hi4: usize = 0,
         n_f16: usize = 0,
     };
 
-    fn partitionProjs(ps: []const Proj, hi2v7_out: []Proj, hi4_out: []Proj, f16_out: []Proj) ProjCounts {
+    fn partitionProjs(ps: []const Proj, fitq2_out: []Proj, hi2v7_out: []Proj, hi4_out: []Proj, f16_out: []Proj) ProjCounts {
         var c: ProjCounts = .{};
         for (ps) |p| {
-            if (p.w.hi2v7 != null) {
+            if (p.w.fitq2 != null) {
+                fitq2_out[c.n_fitq2] = p;
+                c.n_fitq2 += 1;
+            } else if (p.w.hi2v7 != null) {
                 hi2v7_out[c.n_hi2v7] = p;
                 c.n_hi2v7 += 1;
             } else if (p.w.hi4 != null) {
@@ -1131,6 +1182,212 @@ pub const Runner = struct {
             }
         }
         return c;
+    }
+
+    pub const fitqBpwX16 = fitq_loader_common.fitqBpwX16;
+
+    pub fn fitq2SupportsBm64Bn128(code: u32) bool {
+        if (code >= abi.HIX2_FITQ_CODE_FQ2P5 and code <= abi.HIX2_FITQ_CODE_V2_PLAIN8) return true;
+        if (code < 32) {
+            const bit = @as(u32, 1) << @intCast(code);
+            return ((fitq_loader_common.FITQ2_V4_LO_CODE_MASK | fitq_loader_common.FITQ2_V4_HI_CODE_MASK) & bit) != 0;
+        }
+        return false;
+    }
+
+    pub fn canShareFitq2ActQuant(a: FitqMat, b: FitqMat) bool {
+        return a.isFitq2() == b.isFitq2() and
+            a.desc.k_cols == b.desc.k_cols and
+            a.desc.rot_in == b.desc.rot_in and
+            a.desc.sign_in_va == b.desc.sign_in_va;
+    }
+
+    pub fn canFuseFitq2SwigluDual(w1: Mat, w3: Mat, w2: Mat, inter_size: u32) bool {
+        const g = w1.fitq2 orelse return false;
+        const u = w3.fitq2 orelse return false;
+        const d = w2.fitq2 orelse return false;
+        return g.isFitq2() and u.isFitq2() and d.isFitq2() and
+            canShareFitq2ActQuant(g, u) and
+            g.desc.r_total == inter_size and
+            u.desc.r_total == inter_size and
+            d.desc.k_cols == inter_size and
+            g.desc.rot_out <= 128 and
+            u.desc.rot_out <= 128 and
+            d.desc.rot_in <= fitq_loader_common.v2_codec_opts.max_rot_in and
+            (inter_size & 127) == 0;
+    }
+
+    pub const Fitq2DispatchRoute = enum {
+        gemv_sk4,
+        gemv,
+        gemv_m4,
+        gemv_m8,
+        gemm_bm16,
+        gemm_bm32,
+        gemm_bm64,
+        gemm_bm64_bn128,
+    };
+
+    pub fn selectFitq2DispatchRoute(fm: FitqMat, m_tokens: u32, cu_count: u32, has_m4_m8: bool, has_bm64_bn128: bool) Fitq2DispatchRoute {
+        const fd = fm.desc;
+        const g_r = (fd.r_total + 63) / 64;
+        const use_v2_multi = has_m4_m8 and cu_count > 0 and m_tokens > 1 and m_tokens <= 8 and (g_r >= cu_count * 4);
+        if (m_tokens <= 4 or use_v2_multi) {
+            if (use_v2_multi) return if (m_tokens <= 4) .gemv_m4 else .gemv_m8;
+            const use_sk4 = (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
+            return if (use_sk4) .gemv_sk4 else .gemv;
+        }
+        if (m_tokens <= 16) return .gemm_bm16;
+        if (m_tokens <= 32) return .gemm_bm32;
+        if (has_bm64_bn128 and fitq2SupportsBm64Bn128(fd.code) and fd.r_total >= 128 and (fd.r_total & 127) == 0) {
+            return .gemm_bm64_bn128;
+        }
+        return .gemm_bm64;
+    }
+
+    fn launchFitq2Quant(self: *Runner, x_va: u64, m_tokens: u32, k_cols: u32, fm: FitqMat) !void {
+        if (!self.k.fitq2.loaded) return error.MissingKernelModule;
+        if (!fm.isFitq2()) return error.UnsupportedFitqVersion;
+        if (fm.desc.k_cols != k_cols) return error.InvalidFitqShape;
+        const is_metal = (self.device.gfxTarget(self.q.dev_idx) == hal.METAL_GFX_TARGET);
+        const qa = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_va,
+            .sign_in_va = fm.desc.sign_in_va,
+            .out_i8_va = self.fitq2_x_i8,
+            .out_sc_va = self.fitq2_x_sc,
+            .out_sum_va = self.fitq2_x_sum,
+            .n_rows = m_tokens,
+            .k_cols = fm.desc.k_cols,
+            .rot_in = fm.desc.rot_in,
+            .x_stride = 0,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        };
+        const lds_bytes: u32 = if (is_metal) 0 else fitq_loader_common.quantDynLdsBytes(fm.desc.rot_in);
+        try self.device.submitKernelEx(self.q, self.k.fitq2.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, lds_bytes, std.mem.asBytes(&qa), null, lfm3_pipe);
+    }
+
+    fn launchFitq2MatPreQuanted(
+        self: *Runner,
+        fm: FitqMat,
+        out_va: u64,
+        m_tokens: u32,
+        out_f32: bool,
+        out_stride_override: u32,
+        skip_unrot: bool,
+    ) !void {
+        if (!self.k.fitq2.loaded) return error.MissingKernelModule;
+        if (!fm.isFitq2()) return error.UnsupportedFitqVersion;
+        const fd = fm.desc;
+        const g_r = (fd.r_total + 63) / 64;
+        const out_stride: u32 = if (out_stride_override != 0) out_stride_override else fd.r_total;
+        const dev_idx = self.q.dev_idx;
+        const gfx_tgt = self.device.gfxTarget(dev_idx);
+        const is_metal = (gfx_tgt == hal.METAL_GFX_TARGET);
+        const arch = arch_spec.specForGfxTarget(gfx_tgt);
+        const cu_count = prefill_heuristics.cuCount(self.device, dev_idx);
+        const fk = self.k.fitq2.forCode(fd.code);
+        const bn_fk = self.k.fitq2.forCodeBm64Bn128(fd.code);
+        const route = selectFitq2DispatchRoute(fm, m_tokens, cu_count, fk.has_m4_m8, bn_fk.has_bm64_bn128);
+        var fused_unrot = false;
+
+        switch (route) {
+            .gemv_sk4, .gemv, .gemv_m4, .gemv_m8 => {
+                const use_v2_multi = (route == .gemv_m4 or route == .gemv_m8);
+                const use_sk4 = (route == .gemv_sk4);
+                const bpw_x16 = fitqBpwX16(true, fd.code);
+                const eff_tile_bm: u32 = if (route == .gemv_m8) 8 else 4;
+                const use_slc: u32 = if (is_metal or arch.l3_infinity_cache_mb == 0)
+                    0
+                else if (arch_spec.useSlcForMatrix(arch, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
+                    1
+                else
+                    0;
+                const dv = abi.Hix2FitqGemvA8Args{
+                    .x_i8_va = self.fitq2_x_i8,
+                    .x_sc_va = self.fitq2_x_sc,
+                    .x_sum_va = self.fitq2_x_sum,
+                    .desc_va = fm.desc_va,
+                    .router_ids_va = 0,
+                    .out_va = out_va,
+                    .m_tokens = m_tokens,
+                    .out_stride = out_stride,
+                    .expert_mod = 1,
+                    .x_src_div = 1,
+                    .out_f32 = @intFromBool(out_f32),
+                    .use_slc = use_slc,
+                };
+                const dv_kern = switch (route) {
+                    .gemv_m4 => fk.gemv_a8_m4,
+                    .gemv_m8 => fk.gemv_a8_m8,
+                    .gemv_sk4 => fk.gemv_a8_cta_sk4,
+                    .gemv => fk.gemv_a8,
+                    else => unreachable,
+                };
+                const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
+                try self.submit(dv_kern, .{ g_r, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, &dv);
+            },
+            .gemm_bm16, .gemm_bm32, .gemm_bm64, .gemm_bm64_bn128 => {
+                fused_unrot = !skip_unrot and route == .gemm_bm64_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
+                const mm = abi.Hix2FitqGemmA8Args{
+                    .x_i8_va = self.fitq2_x_i8,
+                    .x_sc_va = self.fitq2_x_sc,
+                    .x_sum_va = self.fitq2_x_sum,
+                    .sorted_ids_va = 0,
+                    .cta_info_va = 0,
+                    .num_ctas_va = 0,
+                    .descs_va = fm.desc_va,
+                    .out_va = out_va,
+                    .pairs = m_tokens,
+                    .x_src_div = 1,
+                    .out_stride = out_stride,
+                    .expert_mod = 1,
+                    .out_f32 = @intFromBool(out_f32),
+                    .split_k = if (fused_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                };
+                switch (route) {
+                    .gemm_bm16 => try self.submit(fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm),
+                    .gemm_bm64_bn128 => try self.submit(bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, &mm),
+                    .gemm_bm64 => try self.submit(fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm),
+                    .gemm_bm32 => try self.submit(fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm),
+                    else => unreachable,
+                }
+            },
+        }
+        if (!skip_unrot and !fused_unrot and fd.rot_out > 1) {
+            const ua = abi.Hix2FitqUnrotOutArgs{
+                .y_va = out_va,
+                .out_signs_va = fd.out_signs_va,
+                .descs_va = fm.desc_va,
+                .eids_va = 0,
+                .n_rows = m_tokens,
+                .n_cols = fd.r_total,
+                .rot_out = fd.rot_out,
+                .out_stride = out_stride,
+                .expert_mod = 1,
+                .is_f32 = @intFromBool(out_f32),
+            };
+            try self.submit(self.k.fitq2.unrot_out, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ua);
+        }
+    }
+
+    fn projFitq2(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
+        const max_segs: usize = @max(@as(usize, abi.HIX2_BATCHED_DENSE_MAX_SEGS), @as(usize, abi.HIX2_PREFILL_MAX_GEMM_SEG));
+        var done: [max_segs]bool = @splat(false);
+        for (ps, 0..) |first_p, i| {
+            if (done[i]) continue;
+            const first = first_p.w.fitq2.?;
+            if (first.desc.k_cols != k_cols or first.desc.r_total != first_p.n) return error.InvalidFitqShape;
+            try self.launchFitq2Quant(x, m, k_cols, first);
+            for (ps[i..], i..) |p, j| {
+                if (done[j]) continue;
+                const fm = p.w.fitq2.?;
+                if (!canShareFitq2ActQuant(first, fm)) continue;
+                if (fm.desc.k_cols != k_cols or fm.desc.r_total != p.n) return error.InvalidFitqShape;
+                try self.launchFitq2MatPreQuanted(fm, p.out, m, false, 0, false);
+                done[j] = true;
+            }
+        }
     }
 
     fn projF16(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
@@ -1770,7 +2027,32 @@ pub const Runner = struct {
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
         const gfx_tgt = self.device.gfxTarget(self.q.dev_idx);
         const is_rdna1 = gfx_tgt >= 100100 and gfx_tgt < 100300;
-        if (!self.w.has_hi4 and !self.w.has_hi2v7 and !is_rdna1 and gfx_tgt != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
+        const fuse_fitq2_dual = self.k.fitq2.loaded and canFuseFitq2SwigluDual(l.w1, l.w3, l.w2, C.inter) and !a8SimEnabled();
+        if (fuse_fitq2_dual) {
+            const g_fm = l.w1.fitq2.?;
+            const u_fm = l.w3.fitq2.?;
+            const d_fm = l.w2.fitq2.?;
+            try self.launchFitq2Quant(self.n, m, C.hidden, g_fm);
+            try self.launchFitq2MatPreQuanted(g_fm, self.ma, m, false, 2 * C.inter, true);
+            try self.launchFitq2MatPreQuanted(u_fm, self.ma + @as(u64, C.inter) * 2, m, false, 2 * C.inter, true);
+            const max_rot = @max(d_fm.desc.rot_in, @max(g_fm.desc.rot_out, u_fm.desc.rot_out));
+            const sw_lds: u32 = if (gfx_tgt == hal.METAL_GFX_TARGET) 0 else fitq_loader_common.quantDynLdsBytes(max_rot);
+            const dual_args = abi.Hix2FitqSwigluDualQuantA8Args{
+                .gate_up_va = self.ma,
+                .gate_desc_va = g_fm.desc_va,
+                .up_desc_va = u_fm.desc_va,
+                .w2_desc_va = d_fm.desc_va,
+                .out_i8_va = self.fitq2_x_i8,
+                .out_sc_va = self.fitq2_x_sc,
+                .out_sum_va = self.fitq2_x_sum,
+                .n_pairs = m,
+                .k_cols = C.inter,
+                .gate_up_stride = 2 * C.inter,
+                ._pad = 0,
+            };
+            try self.device.submitKernelEx(self.q, self.k.fitq2.swiglu_quant_a8_blk128_dual, .{ m, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&dual_args), null, lfm3_pipe);
+            try self.launchFitq2MatPreQuanted(d_fm, self.t1, m, false, 0, false);
+        } else if (!self.w.has_hi4 and !self.w.has_hi2v7 and !self.w.has_fitq2 and !is_rdna1 and gfx_tgt != hal.METAL_GFX_TARGET and self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512 and !a8SimEnabled()) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
@@ -1784,6 +2066,7 @@ pub const Runner = struct {
                 .pad = 0,
             };
             try self.submit(self.k.mlp_swiglu_gemm.?, .{ ntm * ntn, 1, 1 }, .{ 128, 1, 1 }, &ga);
+            try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
         } else {
             try self.proj(self.n, m, C.hidden, &.{
                 .{ .w = l.w1, .out = self.ma, .n = C.inter },
@@ -1792,8 +2075,8 @@ pub const Runner = struct {
             const total: u64 = @as(u64, m) * C.inter;
             const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
             try self.submit(self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, &sa);
+            try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
         }
-        try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
         try self.submitSteerSite(.ffn_out_pre_residual, li, m, self.t1);
         if (next_norm != 0) {
             try self.postAddRms(self.t1, l.post_ffn_norm, h, next_norm, self.n, m);
@@ -2310,10 +2593,23 @@ pub const Runner = struct {
         try self.sync();
     }
 
-    /// Final norm + tied head for `n` rows starting at `rows_va`: f32 logits [n, vocab] into `out_f32_va` (queued).
+    /// Final norm + tied or untied head for `n` rows starting at `rows_va`: f32 logits [n, vocab] into `out_f32_va` (queued).
     fn rowsLogits(self: *Runner, rows_va: u64, n: u32, out_f32_va: u64) !void {
         try self.rms(rows_va, self.w.embed_norm, 0, self.n, n);
         if (a8SimEnabled()) try self.a8SimAct(self.n, n, C.hidden);
+        if (self.w.lm_head) |head| {
+            if (head.fitq2) |fm| {
+                try self.launchFitq2Quant(self.n, n, C.hidden, fm);
+                try self.launchFitq2MatPreQuanted(fm, out_f32_va, n, true, C.vocab_size, false);
+                return;
+            }
+            if (head.hi2v7 != null or head.hi4 != null) return error.UnsupportedLmHead;
+            if (head.f16 != 0) {
+                const seg = [_]abi.Hix2BatchedDenseSeg{.{ .x_va = self.n, .w_va = head.f16, .w_scale_va = 0, .out_va = out_f32_va, .n_rows = C.vocab_size, .ldx = C.hidden, .ldo = C.vocab_size, .out_f32 = 1 }};
+                try self.multi(n, C.hidden, &seg);
+                return;
+            }
+        }
         const seg = [_]abi.Hix2BatchedDenseSeg{.{ .x_va = self.n, .w_va = self.w.embed.va, .w_scale_va = 0, .out_va = out_f32_va, .n_rows = C.vocab_size, .ldx = C.hidden, .ldo = C.vocab_size, .out_f32 = 1 }};
         try self.multi(n, C.hidden, &seg);
     }
@@ -2563,7 +2859,23 @@ test "Lfm3 SWA chunking preserves prior sliding window across ring boundaries" {
     }
 }
 
-test "Lfm3 partitionProjs splits mixed HI2 v7, HI4, and f16 groups cleanly" {
+test "Lfm3 partitionProjs splits mixed FITQ 2.0, HI2 v7, HI4, and f16 groups cleanly" {
+    const dummy_fitq2 = FitqMat{
+        .desc = .{
+            .qdata_va = 1,
+            .eff_scale_va = 2,
+            .sign_in_va = 3,
+            .out_signs_va = 0,
+            .r_total = 128,
+            .k_cols = 128,
+            .code = abi.HIX2_FITQ_CODE_FQ4,
+            .rot_in = 128,
+            .rot_out = 1,
+            .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_INPUT_MAJOR,
+            .pad = .{ 0, 0 },
+        },
+        .desc_va = 4,
+    };
     const dummy_v7 = hi2_v7_loader.Hi2V7Mat{
         .desc_va = 1,
         .codes_va = 2,
@@ -2582,22 +2894,94 @@ test "Lfm3 partitionProjs splits mixed HI2 v7, HI4, and f16 groups cleanly" {
     };
     const dummy_hi4 = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 0, .rows = 128, .k = 128, .group = 16 };
     const ps = [_]Runner.Proj{
+        .{ .w = .{ .fitq2 = dummy_fitq2 }, .out = 5, .n = 128 },
         .{ .w = .{ .hi2v7 = dummy_v7 }, .out = 10, .n = 128 },
         .{ .w = .{ .f16 = 20 }, .out = 20, .n = 128 },
         .{ .w = .{ .hi2v7 = dummy_v7 }, .out = 30, .n = 128 },
         .{ .w = .{ .hi4 = dummy_hi4 }, .out = 40, .n = 128 },
+        .{ .w = .{ .fitq2 = dummy_fitq2 }, .out = 50, .n = 128 },
     };
+    var fq2_buf: [8]Runner.Proj = undefined;
     var v7_buf: [8]Runner.Proj = undefined;
     var hi4_buf: [8]Runner.Proj = undefined;
     var f16_buf: [8]Runner.Proj = undefined;
-    const parts = Runner.partitionProjs(&ps, &v7_buf, &hi4_buf, &f16_buf);
+    const parts = Runner.partitionProjs(&ps, &fq2_buf, &v7_buf, &hi4_buf, &f16_buf);
+    try std.testing.expectEqual(@as(usize, 2), parts.n_fitq2);
     try std.testing.expectEqual(@as(usize, 2), parts.n_hi2v7);
     try std.testing.expectEqual(@as(usize, 1), parts.n_hi4);
     try std.testing.expectEqual(@as(usize, 1), parts.n_f16);
+    try std.testing.expectEqual(@as(u64, 5), fq2_buf[0].out);
+    try std.testing.expectEqual(@as(u64, 50), fq2_buf[1].out);
     try std.testing.expectEqual(@as(u64, 10), v7_buf[0].out);
     try std.testing.expectEqual(@as(u64, 30), v7_buf[1].out);
     try std.testing.expectEqual(@as(u64, 40), hi4_buf[0].out);
     try std.testing.expectEqual(@as(u64, 20), f16_buf[0].out);
+}
+
+test "Lfm3 FITQ 2.0 dispatch routing, sharing, dual-SwiGLU eligibility, and scratch sizing" {
+    const mkFitq2 = struct {
+        fn f(r_total: u32, k_cols: u32, code: u32, rot_in: u32, rot_out: u32, sign_in_va: u64, desc_va: u64) FitqMat {
+            return .{
+                .desc = .{
+                    .qdata_va = 1,
+                    .eff_scale_va = 2,
+                    .sign_in_va = sign_in_va,
+                    .out_signs_va = if (rot_out > 1) 9 else 0,
+                    .r_total = r_total,
+                    .k_cols = k_cols,
+                    .code = code,
+                    .rot_in = rot_in,
+                    .rot_out = rot_out,
+                    .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_INPUT_MAJOR |
+                        (if (rot_out > 1) abi.HIX2_FITQ_FLAG_OUT_ROT else 0),
+                    .pad = .{ 0, 0 },
+                },
+                .desc_va = desc_va,
+            };
+        }
+    }.f;
+
+    const gate_proj = mkFitq2(16, 2048, abi.HIX2_FITQ_CODE_FQ4, 128, 16, 0x100, 1);
+    const q_proj = mkFitq2(2048, 2048, abi.HIX2_FITQ_CODE_FQ4, 128, 128, 0x100, 2);
+    const k_proj_diff_sig = mkFitq2(512, 2048, abi.HIX2_FITQ_CODE_FQ4, 128, 128, 0x200, 3);
+    const lm_head = mkFitq2(C.vocab_size, C.hidden, abi.HIX2_FITQ_CODE_V2_PLAIN8, 1, 1, 0, 4);
+    const fq2_w = mkFitq2(C.inter, C.hidden, abi.HIX2_FITQ_CODE_FQ2, 128, 128, 0x300, 5);
+    const w1 = mkFitq2(C.inter, C.hidden, abi.HIX2_FITQ_CODE_FQ4, 128, 128, 0x300, 6);
+    const w3 = mkFitq2(C.inter, C.hidden, abi.HIX2_FITQ_CODE_FQ2P5, 128, 128, 0x300, 7);
+    const w2 = mkFitq2(C.hidden, C.inter, abi.HIX2_FITQ_CODE_FQ4, 128, 128, 0x400, 8);
+
+    // Non-multiple-of-64 gate_proj (16x2048) avoids sk4 and bm64_bn128.
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv, Runner.selectFitq2DispatchRoute(gate_proj, 1, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRoute(gate_proj, 16, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm64, Runner.selectFitq2DispatchRoute(gate_proj, 64, 36, true, true));
+
+    // Standard hidden projection hits sk4 / bm16 / bm32 / bm64_bn128.
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_sk4, Runner.selectFitq2DispatchRoute(q_proj, 1, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRoute(q_proj, 12, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm32, Runner.selectFitq2DispatchRoute(q_proj, 24, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm64_bn128, Runner.selectFitq2DispatchRoute(q_proj, 64, 36, true, true));
+
+    // Large lm_head (128000x2048) avoids sk4 at m=1 and uses m4/m8 for multi-token verify.
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv, Runner.selectFitq2DispatchRoute(lm_head, 1, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_m4, Runner.selectFitq2DispatchRoute(lm_head, 4, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_m8, Runner.selectFitq2DispatchRoute(lm_head, 8, 36, true, true));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm64_bn128, Runner.selectFitq2DispatchRoute(lm_head, 64, 36, true, true));
+
+    // Codes with bm64_bn128 support (fq2p5..v2_plain8 + v4_lo/v4_hi).
+    try std.testing.expect(Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_FQ4));
+    try std.testing.expect(Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_FQ2));
+    try std.testing.expect(Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_V2_PLAIN8));
+    try std.testing.expect(!Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_FQ1));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm64, Runner.selectFitq2DispatchRoute(fq2_w, 64, 36, true, false));
+
+    // Activation quant sharing and dual SwiGLU fusion eligibility.
+    try std.testing.expect(Runner.canShareFitq2ActQuant(gate_proj, q_proj));
+    try std.testing.expect(!Runner.canShareFitq2ActQuant(q_proj, k_proj_diff_sig));
+    try std.testing.expect(Runner.canFuseFitq2SwigluDual(.{ .fitq2 = w1 }, .{ .fitq2 = w3 }, .{ .fitq2 = w2 }, C.inter));
+    try std.testing.expect(!Runner.canFuseFitq2SwigluDual(.{ .fitq2 = w1 }, .{ .fitq2 = k_proj_diff_sig }, .{ .fitq2 = w2 }, C.inter));
+    try std.testing.expect(!Runner.canFuseFitq2SwigluDual(.{ .f16 = 1 }, .{ .fitq2 = w3 }, .{ .fitq2 = w2 }, C.inter));
+    try std.testing.expect(quantScratchBytes(64) >= fitq2ScratchBytes(64));
+    try std.testing.expect(quantScratchBytes(64) >= hi4ScratchBytes(64));
 }
 
 test "Lfm3 SoloSpec conv_all hook indexing, stage sizing, and update_state=2 commit args" {
@@ -2631,6 +3015,314 @@ test "Lfm3 SoloSpec conv_all hook indexing, stage sizing, and update_state=2 com
     try std.testing.expectEqual(@as(?abi.Hix2Lfm3ShortConvArgs, null), Runner.makeCommitConvArgs(0x1000_0000, 8, 0x2000_0000, 0, 0));
     try std.testing.expectEqual(@as(?abi.Hix2Lfm3ShortConvArgs, null), Runner.makeCommitConvArgs(0x1000_0000, 8, 0x2000_0000, 0, 9));
     try std.testing.expectEqual(@as(?u64, null), SeqState.convLayerBcxVa(0, 8, 0));
+}
+
+test "Lfm3 Metal 4 FITQ 2.0 kernel loading, rot_in/rot_out, gate_proj 16x2048, and dual SwiGLU parity" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    const metallib_dir = "zig-out/metallib";
+    std.Io.Dir.cwd().access(io, metallib_dir ++ "/fitq2_metal.metallib", .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, metallib_dir ++ "/lfm3_block.metallib", .{}) catch return error.SkipZigTest;
+
+    const a = std.testing.allocator;
+    const metal_hal = @import("../../hal/metal_hal.zig");
+    const hi2_v6 = @import("../../loader/hi2_v6.zig");
+    const mctx = try metal_hal.MetalHal.create(a);
+    const dev = mctx.halHandle();
+    defer dev.deinit();
+    _ = try dev.initDevices(&.{0});
+    const q = try dev.createQueue(0, .high);
+    defer dev.destroyQueue(q);
+    var sig = try dev.allocSignal(0);
+    defer dev.freeSignal(0, sig);
+
+    const k = try loadKernels(a, io, dev, metallib_dir);
+    try std.testing.expect(k.fitq2.loaded);
+    try std.testing.expect(k.fitq2.has_v4_split);
+    const fk = k.fitq2.forCode(abi.HIX2_FITQ_CODE_V2_PLAIN8);
+    const bn_fk = k.fitq2.forCodeBm64Bn128(abi.HIX2_FITQ_CODE_V2_PLAIN8);
+
+    var arena = try arena_mod.VramArena.init(dev, 0, 32 * 1024 * 1024, .device_cached);
+    defer arena.deinit(dev);
+
+    const launchM = struct {
+        fn go(d: hal.DeviceHAL, qh: hal.QueueHandle, s: *hal.Signal, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
+            try d.submitKernelEx(qh, kd, grid, block, 0, std.mem.asBytes(&args), s, .{});
+            try d.waitSignal(qh, s, 5_000_000_000);
+        }
+    }.go;
+
+    // 1. plain8 rot_in=128 + rot_out=128 (m=1 sk4 + unrot, m=64 bm64_bn128 fused unrot, out_f32=1)
+    {
+        const M: u32 = 64;
+        const R: u32 = 128;
+        const K: u32 = 256;
+        const k_blk: u32 = K / 128;
+        const x_h = try a.alloc(u16, M * K);
+        defer a.free(x_h);
+        const w_u8 = try a.alloc(u8, R * K);
+        defer a.free(w_u8);
+        const w_sc = try a.alloc(f32, R);
+        defer a.free(w_sc);
+        util.common.fillDetF16(x_h, 0xA101, 0.04);
+        for (0..R * K) |i| w_u8[i] = @as(u8, @bitCast(@as(i8, @intCast(@as(i32, @intCast((i * 11 + 5) % 199)) - 99)))) ^ 0x80;
+        for (0..R) |r| w_sc[r] = 0.01 + 0.0003 * @as(f32, @floatFromInt(r));
+        var isig: [K / 32]u32 = @splat(0xA55A_3CC3);
+        var osig: [R / 32]u32 = @splat(0x33CC_55AA);
+
+        const x_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try arena.allocUpload(dev, w_u8, 256);
+        const wsc_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(w_sc), 256);
+        const isig_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(&isig), 256);
+        const osig_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(&osig), 256);
+        const xi8_d = try arena.alloc(M * K, 256);
+        const xsc_d = try arena.alloc(M * k_blk * 4, 256);
+        const xsum_d = try arena.alloc(M * k_blk * 4, 256);
+        const out_d = try arena.alloc(M * R * 4, 256);
+        const desc = abi.Hix2FitqDesc{
+            .qdata_va = w_d.va,
+            .eff_scale_va = wsc_d.va,
+            .sign_in_va = isig_d.va,
+            .out_signs_va = osig_d.va,
+            .r_total = R,
+            .k_cols = K,
+            .code = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+            .rot_in = 128,
+            .rot_out = 128,
+            .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_OUT_ROT,
+            .pad = .{ 0, 0 },
+        };
+        const desc_d = try arena.allocUpload(dev, std.mem.asBytes(&desc), 64);
+
+        try launchM(dev, q, &sig, k.fitq2.quant_a8_blk128, .{ M, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_d.va,
+            .sign_in_va = isig_d.va,
+            .out_i8_va = xi8_d.va,
+            .out_sc_va = xsc_d.va,
+            .out_sum_va = xsum_d.va,
+            .n_rows = M,
+            .k_cols = K,
+            .rot_in = 128,
+            .x_stride = 0,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        });
+        const xi8_h = try a.alloc(i8, M * K);
+        defer a.free(xi8_h);
+        const xsc_h = try a.alloc(f32, M * k_blk);
+        defer a.free(xsc_h);
+        try arena.copyOut(dev, std.mem.sliceAsBytes(xi8_h), xi8_d);
+        try arena.copyOut(dev, std.mem.sliceAsBytes(xsc_h), xsc_d);
+
+        const ref_f32 = try a.alloc(f32, M * R);
+        defer a.free(ref_f32);
+        var tile_r: [128]f64 = undefined;
+        for (0..M) |m| {
+            for (0..R) |r| {
+                var acc: f64 = 0.0;
+                for (0..k_blk) |b| {
+                    var dot: i64 = 0;
+                    for (0..128) |ci| {
+                        const col = b * 128 + ci;
+                        dot += @as(i64, xi8_h[m * K + col]) * (@as(i64, w_u8[r * K + col]) - 128);
+                    }
+                    acc += @as(f64, @floatFromInt(dot)) * @as(f64, xsc_h[m * k_blk + b]);
+                }
+                tile_r[r] = acc * @as(f64, w_sc[r]);
+            }
+            hi2_v6.fwhtTileInplaceF64(&tile_r, 128);
+            for (0..R) |r| {
+                const bit = (osig[r >> 5] >> @intCast(r & 31)) & 1;
+                ref_f32[m * R + r] = @floatCast(if (bit != 0) -tile_r[r] else tile_r[r]);
+            }
+        }
+
+        const got_f32 = try a.alloc(f32, M * R);
+        defer a.free(got_f32);
+        try launchM(dev, q, &sig, fk.gemv_a8_cta_sk4, .{ R / 64, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqGemvA8Args{
+            .x_i8_va = xi8_d.va,
+            .x_sc_va = xsc_d.va,
+            .x_sum_va = xsum_d.va,
+            .desc_va = desc_d.va,
+            .router_ids_va = 0,
+            .out_va = out_d.va,
+            .m_tokens = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .x_src_div = 1,
+            .out_f32 = 1,
+            .use_slc = 0,
+        });
+        try launchM(dev, q, &sig, k.fitq2.unrot_out, .{ 1, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqUnrotOutArgs{
+            .y_va = out_d.va,
+            .out_signs_va = osig_d.va,
+            .descs_va = desc_d.va,
+            .eids_va = 0,
+            .n_rows = 1,
+            .n_cols = R,
+            .rot_out = 128,
+            .out_stride = R,
+            .expert_mod = 1,
+            .is_f32 = 1,
+        });
+        try arena.copyOut(dev, std.mem.sliceAsBytes(got_f32[0..R]), out_d);
+        try std.testing.expect(!util.common.compareF32(got_f32[0..R], ref_f32[0..R]).exceedsRel(1.0e-3));
+
+        try launchM(dev, q, &sig, bn_fk.gemm_a8_bm64_bn128, .{ M / 64, R / 128, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqGemmA8Args{
+            .x_i8_va = xi8_d.va,
+            .x_sc_va = xsc_d.va,
+            .x_sum_va = xsum_d.va,
+            .sorted_ids_va = 0,
+            .cta_info_va = 0,
+            .num_ctas_va = 0,
+            .descs_va = desc_d.va,
+            .out_va = out_d.va,
+            .pairs = M,
+            .x_src_div = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .out_f32 = 1,
+            .split_k = abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT,
+        });
+        try arena.copyOut(dev, std.mem.sliceAsBytes(got_f32), out_d);
+        try std.testing.expect(!util.common.compareF32(got_f32, ref_f32).exceedsRel(1.0e-3));
+
+        // 2. Dual SwiGLU quant at LFM3 inter_size = 7680 with rot_out=128 and w2.rot_in=128.
+        const gu_h = try a.alloc(u16, 2 * 2 * C.inter);
+        defer a.free(gu_h);
+        util.common.fillDetF16(gu_h, 0xB202, 0.05);
+        const gu_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(gu_h), 256);
+        const d_i8 = try arena.alloc(2 * C.inter, 256);
+        const d_sc = try arena.alloc(2 * (C.inter / 128) * 4, 256);
+        const d_sm = try arena.alloc(2 * (C.inter / 128) * 4, 256);
+        var w2_desc = desc;
+        w2_desc.k_cols = C.inter;
+        w2_desc.rot_in = 128;
+        w2_desc.sign_in_va = 0;
+        const w2_desc_d = try arena.allocUpload(dev, std.mem.asBytes(&w2_desc), 64);
+        try launchM(dev, q, &sig, k.fitq2.swiglu_quant_a8_blk128_dual, .{ 2, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqSwigluDualQuantA8Args{
+            .gate_up_va = gu_d.va,
+            .gate_desc_va = desc_d.va,
+            .up_desc_va = desc_d.va,
+            .w2_desc_va = w2_desc_d.va,
+            .out_i8_va = d_i8.va,
+            .out_sc_va = d_sc.va,
+            .out_sum_va = d_sm.va,
+            .n_pairs = 2,
+            .k_cols = C.inter,
+            .gate_up_stride = 2 * C.inter,
+            ._pad = 0,
+        });
+        var sc_chk: [C.inter / 128]f32 = undefined;
+        try arena.copyOut(dev, std.mem.sliceAsBytes(&sc_chk), d_sc);
+        for (sc_chk) |sv| try std.testing.expect(std.math.isFinite(sv) and sv >= 0.0);
+    }
+
+    // 3. gate_proj (16x2048) with rot_out=16.
+    {
+        const R: u32 = 16;
+        const K: u32 = C.hidden;
+        const k_blk: u32 = K / 128;
+        const x_h = try a.alloc(u16, K);
+        defer a.free(x_h);
+        const w_u8 = try a.alloc(u8, R * K);
+        defer a.free(w_u8);
+        const w_sc = try a.alloc(f32, R);
+        defer a.free(w_sc);
+        util.common.fillDetF16(x_h, 0xC303, 0.03);
+        for (0..R * K) |i| w_u8[i] = @as(u8, @bitCast(@as(i8, @intCast(@as(i32, @intCast((i * 7 + 3) % 127)) - 63)))) ^ 0x80;
+        for (0..R) |r| w_sc[r] = 0.02 + 0.001 * @as(f32, @floatFromInt(r));
+        var osig: [1]u32 = .{0x5A3C};
+        const x_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try arena.allocUpload(dev, w_u8, 256);
+        const wsc_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(w_sc), 256);
+        const osig_d = try arena.allocUpload(dev, std.mem.sliceAsBytes(&osig), 256);
+        const xi8_d = try arena.alloc(K, 256);
+        const xsc_d = try arena.alloc(k_blk * 4, 256);
+        const xsum_d = try arena.alloc(k_blk * 4, 256);
+        const out_d = try arena.alloc(R * 4, 256);
+        const desc = abi.Hix2FitqDesc{
+            .qdata_va = w_d.va,
+            .eff_scale_va = wsc_d.va,
+            .sign_in_va = 0,
+            .out_signs_va = osig_d.va,
+            .r_total = R,
+            .k_cols = K,
+            .code = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+            .rot_in = 1,
+            .rot_out = 16,
+            .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_OUT_ROT,
+            .pad = .{ 0, 0 },
+        };
+        const desc_d = try arena.allocUpload(dev, std.mem.asBytes(&desc), 64);
+        try launchM(dev, q, &sig, k.fitq2.quant_a8_blk128, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_d.va,
+            .sign_in_va = 0,
+            .out_i8_va = xi8_d.va,
+            .out_sc_va = xsc_d.va,
+            .out_sum_va = xsum_d.va,
+            .n_rows = 1,
+            .k_cols = K,
+            .rot_in = 1,
+            .x_stride = 0,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        });
+        try launchM(dev, q, &sig, fk.gemv_a8, .{ 1, 1, 1 }, .{ 64, 1, 1 }, abi.Hix2FitqGemvA8Args{
+            .x_i8_va = xi8_d.va,
+            .x_sc_va = xsc_d.va,
+            .x_sum_va = xsum_d.va,
+            .desc_va = desc_d.va,
+            .router_ids_va = 0,
+            .out_va = out_d.va,
+            .m_tokens = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .x_src_div = 1,
+            .out_f32 = 1,
+            .use_slc = 0,
+        });
+        try launchM(dev, q, &sig, k.fitq2.unrot_out, .{ 1, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqUnrotOutArgs{
+            .y_va = out_d.va,
+            .out_signs_va = osig_d.va,
+            .descs_va = desc_d.va,
+            .eids_va = 0,
+            .n_rows = 1,
+            .n_cols = R,
+            .rot_out = 16,
+            .out_stride = R,
+            .expert_mod = 1,
+            .is_f32 = 1,
+        });
+        const xi8_h = try a.alloc(i8, K);
+        defer a.free(xi8_h);
+        const xsc_h = try a.alloc(f32, k_blk);
+        defer a.free(xsc_h);
+        try arena.copyOut(dev, std.mem.sliceAsBytes(xi8_h), xi8_d);
+        try arena.copyOut(dev, std.mem.sliceAsBytes(xsc_h), xsc_d);
+        var tile16: [16]f64 = undefined;
+        for (0..R) |r| {
+            var acc: f64 = 0.0;
+            for (0..k_blk) |b| {
+                var dot: i64 = 0;
+                for (0..128) |ci| {
+                    const col = b * 128 + ci;
+                    dot += @as(i64, xi8_h[col]) * (@as(i64, w_u8[r * K + col]) - 128);
+                }
+                acc += @as(f64, @floatFromInt(dot)) * @as(f64, xsc_h[b]);
+            }
+            tile16[r] = acc * @as(f64, w_sc[r]);
+        }
+        hi2_v6.fwhtTileInplaceF64(&tile16, 16);
+        var ref16: [16]f32 = undefined;
+        for (0..R) |r| {
+            const bit = (osig[0] >> @intCast(r)) & 1;
+            ref16[r] = @floatCast(if (bit != 0) -tile16[r] else tile16[r]);
+        }
+        var got16: [16]f32 = undefined;
+        try arena.copyOut(dev, std.mem.sliceAsBytes(&got16), out_d);
+        try std.testing.expect(!util.common.compareF32(&got16, &ref16).exceedsRel(1.0e-3));
+    }
 }
 
 test {

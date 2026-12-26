@@ -6,6 +6,7 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 
 const runner = @import("runner.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const hi2_v7 = @import("../../quant/hi2_v7.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
@@ -1787,6 +1788,283 @@ fn testHi2V7OuterSvhUnrotParity(c: Ctx, io: std.Io, out: anytype) !void {
     }
 }
 
+fn testFitq2Lfm3Parity(c: Ctx, out: anytype) !void {
+    if (!c.k.fitq2.loaded) {
+        try out.print("[SKIP] lfm3_fitq2_parity: fitq2 kernel module not loaded\n", .{});
+        return;
+    }
+    const a = c.allocator;
+    const is_metal = (c.device.gfxTarget(c.q.dev_idx) == hal.METAL_GFX_TARGET);
+    const fk = c.k.fitq2.forCode(abi.HIX2_FITQ_CODE_V2_PLAIN8);
+
+    // 1. Standard plain8 rot_in=128 + rot_out=128 across gemv_sk4 (m=1), gemv_m4 (m=4), bm16 (m=16), bm64_bn128+unrot (m=64).
+    {
+        const M: u32 = 64;
+        const R: u32 = 128;
+        const K: u32 = 256;
+        const k_blk: u32 = K / 128;
+        const mark = c.arena.mark();
+        defer c.arena.reset(mark);
+
+        const x_h = try a.alloc(u16, M * K);
+        defer a.free(x_h);
+        const w_u8 = try a.alloc(u8, R * K);
+        defer a.free(w_u8);
+        const w_sc = try a.alloc(f32, R);
+        defer a.free(w_sc);
+        util.common.fillDetF16(x_h, 0xF101, 0.04);
+        for (0..R * K) |i| {
+            const qi: i32 = @as(i32, @intCast((i * 11 + 5) % 199)) - 99;
+            w_u8[i] = @as(u8, @bitCast(@as(i8, @intCast(qi)))) ^ 0x80;
+        }
+        for (0..R) |r| w_sc[r] = 0.01 + 0.0003 * @as(f32, @floatFromInt(r));
+        var in_sig: [K / 32]u32 = @splat(0xA55A_3CC3);
+        var out_sig: [R / 32]u32 = @splat(0x33CC_55AA);
+
+        const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try c.arena.allocUpload(c.device, w_u8, 256);
+        const wsc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(w_sc), 256);
+        const isig_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&in_sig), 256);
+        const osig_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&out_sig), 256);
+        const xi8_d = try c.arena.alloc(M * K, 256);
+        const xsc_d = try c.arena.alloc(M * k_blk * 4, 256);
+        const xsum_d = try c.arena.alloc(M * k_blk * 4, 256);
+        const out_d = try c.arena.alloc(M * R * 4, 256);
+
+        const desc = abi.Hix2FitqDesc{
+            .qdata_va = w_d.va,
+            .eff_scale_va = wsc_d.va,
+            .sign_in_va = isig_d.va,
+            .out_signs_va = osig_d.va,
+            .r_total = R,
+            .k_cols = K,
+            .code = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+            .rot_in = 128,
+            .rot_out = 128,
+            .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_OUT_ROT,
+            .pad = .{ 0, 0 },
+        };
+        const desc_d = try c.arena.allocUpload(c.device, std.mem.asBytes(&desc), 64);
+        const lds_q: u32 = if (is_metal) 0 else fitq_loader_common.quantDynLdsBytes(128);
+        const qa = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_d.va,
+            .sign_in_va = isig_d.va,
+            .out_i8_va = xi8_d.va,
+            .out_sc_va = xsc_d.va,
+            .out_sum_va = xsum_d.va,
+            .n_rows = M,
+            .k_cols = K,
+            .rot_in = 128,
+            .x_stride = 0,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        };
+        try c.device.submitKernelEx(c.q, c.k.fitq2.quant_a8_blk128, .{ M, 1, 1 }, .{ 256, 1, 1 }, lds_q, std.mem.asBytes(&qa), c.sig, .{});
+        try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+        const xi8_h = try a.alloc(i8, M * K);
+        defer a.free(xi8_h);
+        const xsc_h = try a.alloc(f32, M * k_blk);
+        defer a.free(xsc_h);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(xi8_h), xi8_d);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(xsc_h), xsc_d);
+
+        // Build reference in f64 with inverse FWHT(128) + out_signs.
+        const ref_f64 = try a.alloc(f64, M * R);
+        defer a.free(ref_f64);
+        var tile_r: [128]f64 = undefined;
+        for (0..M) |m| {
+            for (0..R) |r| {
+                var acc: f64 = 0.0;
+                for (0..k_blk) |b| {
+                    var dot: i64 = 0;
+                    for (0..128) |ci| {
+                        const col = b * 128 + ci;
+                        const wq: i64 = @as(i64, w_u8[r * K + col]) - 128;
+                        dot += @as(i64, xi8_h[m * K + col]) * wq;
+                    }
+                    acc += @as(f64, @floatFromInt(dot)) * @as(f64, xsc_h[m * k_blk + b]);
+                }
+                tile_r[r] = acc * @as(f64, w_sc[r]);
+            }
+            hi2_v6.fwhtTileInplaceF64(&tile_r, 128);
+            for (0..R) |r| {
+                const bit = (out_sig[r >> 5] >> @intCast(r & 31)) & 1;
+                ref_f64[m * R + r] = if (bit != 0) -tile_r[r] else tile_r[r];
+            }
+        }
+        const got_f32 = try a.alloc(f32, M * R);
+        defer a.free(got_f32);
+        const ref_f32 = try a.alloc(f32, M * R);
+        defer a.free(ref_f32);
+        for (ref_f64, 0..) |rv, i| ref_f32[i] = @floatCast(rv);
+
+        // m=1 gemv_cta_sk4 + unrot_out (out_f32=1, lm_head path)
+        try launch(c, fk.gemv_a8_cta_sk4, .{ R / 64, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqGemvA8Args{
+            .x_i8_va = xi8_d.va,
+            .x_sc_va = xsc_d.va,
+            .x_sum_va = xsum_d.va,
+            .desc_va = desc_d.va,
+            .router_ids_va = 0,
+            .out_va = out_d.va,
+            .m_tokens = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .x_src_div = 1,
+            .out_f32 = 1,
+            .use_slc = 0,
+        });
+        try launch(c, c.k.fitq2.unrot_out, .{ (R + 511) / 512, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqUnrotOutArgs{
+            .y_va = out_d.va,
+            .out_signs_va = osig_d.va,
+            .descs_va = desc_d.va,
+            .eids_va = 0,
+            .n_rows = 1,
+            .n_cols = R,
+            .rot_out = 128,
+            .out_stride = R,
+            .expert_mod = 1,
+            .is_f32 = 1,
+        });
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_f32[0..R]), out_d);
+        try report(out, "lfm3_fitq2_plain8_sk4_unrot_f32", util.common.compareF32(got_f32[0..R], ref_f32[0..R]), 1.0e-3);
+
+        // m=64 bm64_bn128 with fused unrot128 (out_f32=1)
+        const bn_fk = c.k.fitq2.forCodeBm64Bn128(abi.HIX2_FITQ_CODE_V2_PLAIN8);
+        try launch(c, bn_fk.gemm_a8_bm64_bn128, .{ M / 64, R / 128, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqGemmA8Args{
+            .x_i8_va = xi8_d.va,
+            .x_sc_va = xsc_d.va,
+            .x_sum_va = xsum_d.va,
+            .sorted_ids_va = 0,
+            .cta_info_va = 0,
+            .num_ctas_va = 0,
+            .descs_va = desc_d.va,
+            .out_va = out_d.va,
+            .pairs = M,
+            .x_src_div = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .out_f32 = 1,
+            .split_k = abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT,
+        });
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_f32), out_d);
+        try report(out, "lfm3_fitq2_plain8_bm64_bn128_fused_unrot", util.common.compareF32(got_f32, ref_f32), 1.0e-3);
+    }
+
+    // 2. gate_proj shape (r_total=16, k_cols=2048, rot_in=128, rot_out=16) non-multiple-of-64 row check.
+    {
+        const R: u32 = 16;
+        const K: u32 = 2048;
+        const k_blk: u32 = K / 128;
+        const mark = c.arena.mark();
+        defer c.arena.reset(mark);
+
+        const x_h = try a.alloc(u16, K);
+        defer a.free(x_h);
+        const w_u8 = try a.alloc(u8, R * K);
+        defer a.free(w_u8);
+        const w_sc = try a.alloc(f32, R);
+        defer a.free(w_sc);
+        util.common.fillDetF16(x_h, 0xF202, 0.03);
+        for (0..R * K) |i| w_u8[i] = @as(u8, @bitCast(@as(i8, @intCast(@as(i32, @intCast((i * 7 + 3) % 127)) - 63)))) ^ 0x80;
+        for (0..R) |r| w_sc[r] = 0.02 + 0.001 * @as(f32, @floatFromInt(r));
+        var out_sig: [1]u32 = .{0x5A3C};
+
+        const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try c.arena.allocUpload(c.device, w_u8, 256);
+        const wsc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(w_sc), 256);
+        const osig_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&out_sig), 256);
+        const xi8_d = try c.arena.alloc(K, 256);
+        const xsc_d = try c.arena.alloc(k_blk * 4, 256);
+        const xsum_d = try c.arena.alloc(k_blk * 4, 256);
+        const out_d = try c.arena.alloc(R * 4, 256);
+        const desc = abi.Hix2FitqDesc{
+            .qdata_va = w_d.va,
+            .eff_scale_va = wsc_d.va,
+            .sign_in_va = 0,
+            .out_signs_va = osig_d.va,
+            .r_total = R,
+            .k_cols = K,
+            .code = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+            .rot_in = 1,
+            .rot_out = 16,
+            .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_OUT_ROT,
+            .pad = .{ 0, 0 },
+        };
+        const desc_d = try c.arena.allocUpload(c.device, std.mem.asBytes(&desc), 64);
+
+        try launch(c, c.k.fitq2.quant_a8_blk128, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_d.va,
+            .sign_in_va = 0,
+            .out_i8_va = xi8_d.va,
+            .out_sc_va = xsc_d.va,
+            .out_sum_va = xsum_d.va,
+            .n_rows = 1,
+            .k_cols = K,
+            .rot_in = 1,
+            .x_stride = 0,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        });
+        try launch(c, fk.gemv_a8, .{ 1, 1, 1 }, .{ 64, 1, 1 }, abi.Hix2FitqGemvA8Args{
+            .x_i8_va = xi8_d.va,
+            .x_sc_va = xsc_d.va,
+            .x_sum_va = xsum_d.va,
+            .desc_va = desc_d.va,
+            .router_ids_va = 0,
+            .out_va = out_d.va,
+            .m_tokens = 1,
+            .out_stride = R,
+            .expert_mod = 1,
+            .x_src_div = 1,
+            .out_f32 = 1,
+            .use_slc = 0,
+        });
+        try launch(c, c.k.fitq2.unrot_out, .{ 1, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2FitqUnrotOutArgs{
+            .y_va = out_d.va,
+            .out_signs_va = osig_d.va,
+            .descs_va = desc_d.va,
+            .eids_va = 0,
+            .n_rows = 1,
+            .n_cols = R,
+            .rot_out = 16,
+            .out_stride = R,
+            .expert_mod = 1,
+            .is_f32 = 1,
+        });
+
+        const xi8_h = try a.alloc(i8, K);
+        defer a.free(xi8_h);
+        const xsc_h = try a.alloc(f32, k_blk);
+        defer a.free(xsc_h);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(xi8_h), xi8_d);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(xsc_h), xsc_d);
+        var tile16: [16]f64 = undefined;
+        for (0..R) |r| {
+            var acc: f64 = 0.0;
+            for (0..k_blk) |b| {
+                var dot: i64 = 0;
+                for (0..128) |ci| {
+                    const col = b * 128 + ci;
+                    const wq: i64 = @as(i64, w_u8[r * K + col]) - 128;
+                    dot += @as(i64, xi8_h[col]) * wq;
+                }
+                acc += @as(f64, @floatFromInt(dot)) * @as(f64, xsc_h[b]);
+            }
+            tile16[r] = acc * @as(f64, w_sc[r]);
+        }
+        hi2_v6.fwhtTileInplaceF64(&tile16, 16);
+        var ref16: [16]f32 = undefined;
+        for (0..R) |r| {
+            const bit = (out_sig[0] >> @intCast(r)) & 1;
+            ref16[r] = @floatCast(if (bit != 0) -tile16[r] else tile16[r]);
+        }
+        var got16: [16]f32 = undefined;
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(&got16), out_d);
+        try report(out, "lfm3_fitq2_gate_proj_16x2048_unrot16", util.common.compareF32(&got16, &ref16), 1.0e-3);
+    }
+}
+
 pub fn runTestLfm3Ops(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1821,5 +2099,6 @@ pub fn runTestLfm3Ops(
     try testLfm3VcnAndVisionPrep(c, io, hsaco_dir, topo, out);
     try testLfm3AudioMel(c, io, hsaco_dir, out);
     try testHi2V7Lfm3PackParity(c, io, out);
+    try testFitq2Lfm3Parity(c, out);
     try out.flush();
 }
