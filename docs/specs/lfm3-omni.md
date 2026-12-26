@@ -1,7 +1,7 @@
 # LFM3-Omni-2B Support & Design Spec
 
 - **Source checkpoint:** Stock `LiquidAI/LFM3-Omni-2B` BF16 safetensors (`665` tensors in `model.safetensors`, `203` in `audio_tokenizer/model.safetensors`; all BF16 except `decoder.istft.window` F32).
-- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized. HI4 v0 checkpoints are packed natively and dispatched to the `v_dot8_i32_i4` W4A4 kernels (see below).
+- **Runtime precision:** Convert BF16 to FP16 at `.hix2pack` pack time for `gfx1030` FP16 execution. Stock checkpoints are unquantized. **HI4 v0** checkpoints dispatch to native `v_dot8_i32_i4` W4A4 kernels (see below), and **HI2 v7.0 (`HI2BLOB7`)** checkpoints are supported via `src/quant/hi2_v7_loader.zig` (`#330`), alongside the `SoloSpec` `conv_all` hook (`#342`).
 - **Companion specs:** [Audio Input Spec](lfm3-audio-in.md) · [Speech Output Spec](lfm3-speech-out.md) · [Operator Manual](../MANUAL.md)
 
 ## HI4 v0 Checkpoints (native W4A4)
@@ -170,7 +170,7 @@ Shared kernels include gated short-conv (causal depthwise prefill, ring-state de
 | VCN 3.0 JPEG | Hardware JPEG/MJPEG image decode (`hal/vcn.zig`) | Reused |
 | Video containers | `hix2` supports MJPEG data URIs, `frames` arrays, and non-fragmented MP4/MOV (`MJPEG` or progressive `H.264` + `AAC-LC`); hardware H.264/HEVC VCN decode remains a separate HAL step | See [MANUAL.md](../MANUAL.md) |
 | Ray accelerators | Not used (no BVH/ray-box workload; unusable for FP16/int dot products per [ARCHITECTURE.md](../ARCHITECTURE.md)) | Not used |
-| SDMA | Banned on `par1-cs25` due to hangs | Not used |
+| SDMA | Opt-in only (`--sdma` / `HIX2_SDMA=1`, `off` by default; RDNA1 routes `<4 MiB` copies to compute blit) | Opt-in (`off` by default) |
 
 ### Stacked Implementation & Verification CLI
 

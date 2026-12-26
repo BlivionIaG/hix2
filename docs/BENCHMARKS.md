@@ -36,7 +36,25 @@ flowchart LR
 
 ---
 
-## 1A. DeepSeek-V4.1 (`HI2 v6.2 2.8bpw`, `M5 Ultra` Metal & `8× V620` RDNA2)
+## 1A. Post-`v0.6.0` Verified Milestones (from `ROADMAP.md` / `origin/main`)
+
+Exact numbers recorded in [`ROADMAP.md`](../ROADMAP.md) for merged PRs through `32d4a2b4` (see [`ROADMAP.md`](../ROADMAP.md) for full scope and pending follow-ups):
+
+| Milestone / PR | Scope | Verified Result |
+|---|---|---|
+| **TrellisMX RDNA2 R3 (`#319`, `50c54c76`)** | DeepSeek-V4.1 `8× V620` | `COLD_64K=1,102.68 tok/s`, `DEC_math512=49.85 tok/s`, `5/5` needles |
+| **HI2 v7.0 runtime (`#320`, `ec1617d4`)** | `HI2BLOB7` + 9 HIP + 9 Metal kernels | `0v/0s`, `0B` LDS; `9/9` PASS on M5U & `par1-cs25` |
+| **Qwen4 RDNA1 `TP=2` offload (`#321`, `28b2cb3e`)** | `2× V520` (`gfx1011`) | `2.51–2.69×` PF default / `2.93–3.28×` `--sdma` (`2,497–3,011 tok/s`), `DEC_math512=97.32` (`+28.4%`), `DEC_code512=87.59` (`+37.0%`), `c4_4k +45.2% agg / -50.8% p95`, `15/15` needles, `ev=0` |
+| **Qwen4 SoloSpec + LiteTree (`#325`, `52a630bf`)** | Phase 1/2 (`64K–262K`) | `solospec_kir 11/11`, `4/4` `64K..262K` needles, `litetree=on`, banked `block_w=8`, `C4_4K` bypass |
+| **Wave 5B: `dsv41_megakernel` + TrellisMX R4 (`#327`, `abb5d235`)** | DeepSeek-V4.1 `8× V620` | `dsv41_megakernel` `m=1`/`m=6` `6/6` parity; TrellisMX R4: `COLD_64K=1,187.14` (`+7.66%`), `COLD_256K=1,165.55` (`+7.17%`), `DEC_math512=55.07` (`+10.5%`), `C4_4K=21.82` (`+4.5%`), `MIXED=1,040.28/20.07`, `10/10` needles, `ev=0` |
+| **HI2 v7.0 `LFM3` loader (`#330`, `b27d6653`)** | `par1-cs25` | `36/36` PASS, `ev=0` (spec/eval `BlivionIaG/hi2#166`: `LFM3-1.7B` PPL `37.25` vs `v6.2` `38.58`) |
+| **FITQ 2.0 parity w/ HI2 v6 (`#336`, `e0110577`)** | RDNA1/2/3 & Metal | 3-rig Stage B `262K` PASS |
+
+*Also landed with unit/parity/ISA checks (no new headline serving table yet): `#328` (`dsv41_megakernel` 1-hop flat AR push), `#329` (SoloSpec One-Pass Glimmer Metal/NAX), `#331` (native FITQ 2.0 runtime & Qwen4 serving), `#332` (`KirKvO1` Phase 1), `#335` (OMP `19.8.12`, FreeHand & 6-family tool/reasoning), `#337` (ROCm `10.2.0`/`7.14` alignment), `#339` (`hix2-kir` MALL/VGPR primitives), `#340` (RDNA1 `<4 MiB` blit split & `init-config`), `#341` (EXLR8 v5 runtime kernels & oracle tests), `#342` (`HI2BLOB7` + FITQ 2.0 Glimmer & LFM3 SoloSpec `conv_all`), `#343` (unified GLP v1–v5 & native ASP), `#344` (write-once RDNA1/2/3 portability), `#345` (`KirKvO1` Phase 2 Glimmer), `#347` (Wave E shared FITQ loader, Mistral-5 FITQ 2.0, `#336` win propagation).*
+
+---
+
+## 1B. DeepSeek-V4.1 (`HI2 v6.2 2.8bpw`, `M5 Ultra` Metal & `8× V620` RDNA2)
 
 ### `M5 Ultra` Metal Wave 5 (`PR #226`)
 
@@ -128,7 +146,7 @@ Measured on `par1-cs25` (`8× Radeon PRO V620 gfx1030`, `backend=kfd_aql`, `p2p_
 
 ---
 
-## 1B. Mistral-5-Nano (`95B-A7B`, `HI2 v6.2 3.9bpw` + QAD + Vision + MTP)
+## 1C. Mistral-5-Nano (`95B-A7B`, `HI2 v6.2 3.9bpw` + QAD + Vision + MTP)
 
 Measured in quiet-window `BENCHMARKING.md` suites on **`par1-cs25`** (`hix2 --gpus` enumerates `/dev/kfd` `8× Radeon PRO V620` [`0x73a1` / `gfx1030`, zero W7800s present in KFD topology]; Lane B `--gpus 4,5,6,7` for `PR #190` ABBA and Lane A `--gpus 0,1,2,3` for `PRs #184/#185/#189`, loopback `127.0.0.1`, `env -u HIX2_PROF -u HIX2_MTP_PROF`, `--max-seq-len 262144`, `kfd_evicted_ms_delta = 0.0`, `during_pf_stalls = 0`, `zero_rocm_maps = true`).
 

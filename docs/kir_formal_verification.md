@@ -2,7 +2,7 @@
 
 > **Design invariant:** Zero Python, zero Lean runtime, and zero verification overhead in production inference. All verification and compiler/schedule search run **strictly offline at build/CI time** over `tools/kir/` and compiled `.hsaco` binaries, preserving `hix2`'s native Zig runtime (`src/gpu/arch_spec.zig`, `src/gpu/live_autotune.zig`).
 
-This blueprint adapts three external lines of work to HIX2-KIR on AMD RDNA2 (`gfx1030`/`gfx1031`), RDNA3/3.5 (`gfx1100`–`gfx1151`), and RDNA4 (`gfx1200`/`gfx1201`):
+This blueprint adapts three external lines of work to HIX2-KIR across `hix2`'s active AMD targets (**RDNA1 `gfx1011`, RDNA2 `gfx1030`, RDNA3 `gfx1100`**; RDNA4 instruction mnemonics appear below solely as theoretical mapping notes from `tools/kir/targets.zig` — path pinned by `formal/lean/Hix2Formal/Wave32Model.lean`):
 
 1. **`facebookresearch/lean_kernel_verify` (LKV) & TensorLean:** Mechanical translation of compiler-emitted assembly (PTX in LKV/TensorLean; AMDGCN `.s`/`.hsaco` in `hix2`) into a lightweight Kernel IR capturing control flow, masking, address bounds, and happens-before synchronization, discharging safety proofs via Lean 4 `native_decide` / SMT.
 2. **NVIDIA CompileIQ:** Two-layer offline search over kernel schedule parameters and backend compiler controls (`nvcc`/`ptxas` flags in CompileIQ; LLVM `clang`/MIR knobs in `hix2`), gating candidates through ISA/correctness checks and locking winners into static artifacts (analogous to CompileIQ ACFs).

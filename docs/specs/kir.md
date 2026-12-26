@@ -2,7 +2,7 @@
 
 > **Design Invariant:** **Zero Python at runtime, zero Lean runtime, zero JIT overhead in production.** Every hardware-schedule calculation, ISA audit, static happens-before verification, and Lean 4 formal proof executes ahead of time at build/CI time. Production inference runs in native Zig over pre-compiled, audited AMDGCN Wave32 `.hsaco` binaries talking directly to Linux `/dev/kfd`.
 
-HIX2-KIR is the hardware-aware Kernel Micro-IR, build-time planner/verifier, header-only HIP template library, and native Zig runtime scheduling architecture for `hix2` across AMD **RDNA2 (`gfx103x`)**, **RDNA3 / RDNA3.5 (`gfx110x`–`gfx115x`)**, and **RDNA4 (`gfx12xx`)**.
+HIX2-KIR is the hardware-aware Kernel Micro-IR, build-time planner/verifier, header-only HIP template library, and native Zig runtime scheduling architecture for `hix2`. Active `build.zig` compilation scope is **AMD RDNA1 (`gfx1011`, experimental)**, **RDNA2 (`gfx1030`)**, and **RDNA3 (`gfx1100`)** (plus `hix2-kir-metal` on Apple Silicon Metal 4/NAX); `tools/kir/targets.zig` additionally stores target metadata entries offline.
 
 Companion notes: [docs/guides/kir-portability.md](../guides/kir-portability.md) · [docs/kir_formal_verification.md](../kir_formal_verification.md) · [docs/KIR_GLP_V3_V4_SPEC.md](../KIR_GLP_V3_V4_SPEC.md)
 
@@ -144,7 +144,7 @@ Located under [`kernels/hip/common/`](../../kernels/hip/common/):
 | `hix2_dense_gemm_32x64_sk` | `vgpr=90/256 kd=168 5w/simd sgpr=36 spill=0v/0s lds=24576B scratch=0B` | `vgpr=86/256 kd=248 5w/simd sgpr=36 spill=0v/0s lds=24576B scratch=0B` |
 | `hix2_dense_gemm_sk_reduce` | `vgpr=30/48 kd=32 16w/simd sgpr=22 spill=0v/0s lds=0B scratch=0B` | `vgpr=30/48 kd=32 16w/simd sgpr=22 spill=0v/0s lds=0B scratch=0B` |
 
-**Kernel Family Migration Map (consolidated from legacy `kir_architecture.md`):**
+**Kernel Family Migration Map:**
 
 | Target File | Pre-Migration Baseline LOC | Duplicated Patterns to Extract | KIR Extension |
 | --- | ---: | --- | --- |

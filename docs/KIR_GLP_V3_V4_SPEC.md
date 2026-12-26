@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| **Document Status** | Normative specification (architecture, ABI, lowering, verification, conformance) |
-| **Targets** | `HIX2-KIR` (AMD RDNA2/3/3.5/4 Wave32 `/dev/kfd` AQL) · `HIX2-KIR-Metal` (Apple Silicon SIMD32 Metal) |
-| **GLP Contract Covered** | `glp.spec_version` `1`, `2`, `3`, `4` (GGUF v3 container) |
+| **Document Status** | Normative specification (GLP v1–v4 core; §7 documents shipped GLP v5 `set`/`basis` + native Activation-Space Programming; path pinned by `formal/lean/Hix2Formal/GlpVerifyProof.lean`) |
+| **Targets** | `HIX2-KIR` (AMD RDNA1/2/3 Wave32 `/dev/kfd` AQL) · `HIX2-KIR-Metal` (Apple Silicon SIMD32 Metal 4/NAX) |
+| **GLP Contract Covered** | `glp.spec_version` `1`, `2`, `3`, `4` (plus shipped `5` & ASP in §7; GGUF v3 container) |
 | **Upstream Attribution** | [weightle.ss GLP Specification](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) by Matthieu Suiche ([@msuiche](https://github.com/msuiche)) — v1–v3; Duncan Ogilvie ([@mrexodia](https://github.com/mrexodia)) — v4 RFC & merged revision ([PR #38](https://github.com/msuiche/weightless/pull/38)); and weightle.ss contributors |
 | **Companion Docs** | [docs/specs/kir.md](specs/kir.md) · [docs/kir_formal_verification.md](kir_formal_verification.md) |
 
@@ -338,7 +338,7 @@ Per `docs/specs/kir.md` and `tools/kir/graph_contract.zig`, `serve` runs in `.st
 
 ## 5. Target Lowering & Silicon Verification Gates
 
-### 5.1 `HIX2-KIR` (AMDGPU RDNA2 / RDNA3 / RDNA3.5 / RDNA4 Wave32)
+### 5.1 `HIX2-KIR` (AMDGPU RDNA1 / RDNA2 / RDNA3 Wave32)
 
 New shared HIP header `kernels/hip/common/hix2_kir_glp.h` and emitted module `kernels/hip/common/glp_common.hip` -> `glp_common.hsaco`:
 

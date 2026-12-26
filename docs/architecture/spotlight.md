@@ -20,47 +20,8 @@ We adopt a three-tier cascade (**Option A -> Option B -> Option C**), with **`Qw
 
 `hix2` implements the Stencil Spotlight wire contract (`src/server/io_uring_http.zig`, `src/server/spotlight.zig`):
 
-- **Access Probe**: `GET /v1/spotlight` returns `204 No Content` with zero body so `oh-my-pi` / `STENCIL_SPOTLIGHT_URL` immediately detects availability.
-- **Transport & Compression**:
-  - `POST /v1/spotlight` accepts `Content-Type: application/json`.
-  - Supports `Content-Encoding: zstd` (used automatically by `oh-my-pi` for payloads `>= 16 KiB`), `gzip`, and `identity`.
-  - Enforces `MAX_SPOTLIGHT_BODY_BYTES = 32 MiB` on both the wire `Content-Length` and the bounded decompression stream, returning HTTP `413` with `{"error":"payload_too_large","message":"..."}`.
-  - Non-200 errors strictly use Stencil format: `{"error":"<code>","message":"<msg>"}`.
-- **Canonical Stencil Request Payload**:
-  ```json
-  {
-    "model": "whiskers-1.0.0",
-    "state": {
-      "task": "...",
-      "commands": ["..."],
-      "said": "...",
-      "intent": "..."
-    },
-    "source": "...",
-    "items": ["item 0 text", "item 1 text", "..."],
-    "questions": {
-      "<qid>": { "probe": "..." }
-    },
-    "thinking": "low"
-  }
-  ```
-  - `questions` accepts `1..32` keyed probes (`<qid> -> {"probe": "..."}`).
-  - `thinking` (`"low" | "med" | "high" | "max"`) modulates layer/head breadth when explicit `heads` are omitted (`low` = top ~1/3 full-attention layers, `med` = upper half, `high`/`max` = all full-attention layers).
-  - Fallback support for legacy single-query `{query, text | lines, top_k, threshold, return_lines, heads, per_head}` requests is preserved via the same shared scorer.
-- **Canonical Stencil Response (`200 OK`)**:
-  - Headers: `Content-Type: application/json`, `Stencil-Cost-Usd: 0`, `X-Request-Id: sp-<hex>`.
-  - Body:
-    ```json
-    {
-      "answers": {
-        "<qid>": { "scores": [0.91, 0.04, ...] }
-      },
-      "usage": {
-        "input_tokens": 12345
-      }
-    }
-    ```
-  - **Strict invariants**: every `<qid>` from `request.questions` appears in `answers`, `scores.length == request.items.length`, and every score is finite in `[0.0, 1.0]`.
+- **Access Probe, Transport, Compression & Canonical Stencil Request/Response Schema**: See [guides/spotlight-and-decisions.md](../guides/spotlight-and-decisions.md) for the authoritative wire protocol (`GET /v1/spotlight` `204`, `zstd`/`gzip`/`identity`, `32 MiB` limit, request fields, `thinking` breadth, response JSON, and error codes).
+- **Strict invariants**: every `<qid>` from `request.questions` appears in `answers`, `scores.length == request.items.length`, and every score is finite in `[0.0, 1.0]`.
 
 ### 2. Zero-Overhead Engine Integration & Shared Prefix Prefill
 
