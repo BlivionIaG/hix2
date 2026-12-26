@@ -415,3 +415,57 @@ test "Hy41 batched TP vocab-slice out_stride indexing and zero fallback" {
     try std.testing.expectEqual(global_vocab, lc_eff_tp);
     try std.testing.expectEqual(@as(u64, 2 * @as(u64, global_vocab) + 30_211), @as(u64, 2) * lc_eff_tp + (lc_tp.out_row_offset + 3));
 }
+
+test "Hy41Config.validate rejects non-4 compress_ratio and FP8 Engram embeddings" {
+    var cfg = hy_cfg.Hy41Config.initDefault();
+    try cfg.validate();
+
+    for ([_]u32{ 0, 2, 8, 16 }) |bad_ratio| {
+        var bad = cfg;
+        bad.compress_ratio = bad_ratio;
+        bad.candidate_topk = bad.group_topk * bad_ratio;
+        try std.testing.expectError(error.InvalidCompressRatio, bad.validate());
+    }
+
+    var bad_engram = cfg;
+    bad_engram.engram_fp8_embedding = true;
+    try std.testing.expectError(error.InvalidEngramDtype, bad_engram.validate());
+}
+
+test "Hy41Manifest rejects F8_E4M3 Engram table dtype" {
+    try hy_loader.validateEngramDtype(.bf16);
+    try std.testing.expectError(error.InvalidEngramDtype, hy_loader.validateEngramDtype(.f8_e4m3));
+    try std.testing.expectError(error.InvalidEngramDtype, hy_loader.validateEngramDtype(.f16));
+    try std.testing.expectError(error.InvalidEngramDtype, hy_loader.validateEngramDtype(.f32));
+}
+
+test "Hy41 MLA SWA ring mapping handles pre-wrap and wrapped ring_start without OOB" {
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(hy_abi.Hix2Hy41MlaArgs));
+    const mapRing = struct {
+        fn phys(k_len: u32, ring_start: u32, ki: u32) u32 {
+            const base = if (ring_start < k_len) ring_start else (ring_start % k_len);
+            const off = base + ki;
+            return if (off >= k_len) (off - k_len) else off;
+        }
+    }.phys;
+
+    const a_pre = hy_abi.Hix2Hy41MlaArgs{ .k_len = 8, .is_ring = 1, .ring_start = 0 };
+    for (0..a_pre.k_len) |i| {
+        const ki: u32 = @intCast(i);
+        try std.testing.expectEqual(ki, mapRing(a_pre.k_len, a_pre.ring_start, ki));
+    }
+
+    const a_wrap = hy_abi.Hix2Hy41MlaArgs{ .k_len = 8, .is_ring = 1, .ring_start = 5 };
+    const expected_wrap = [_]u32{ 5, 6, 7, 0, 1, 2, 3, 4 };
+    for (expected_wrap, 0..) |exp, i| {
+        const p = mapRing(a_wrap.k_len, a_wrap.ring_start, @intCast(i));
+        try std.testing.expectEqual(exp, p);
+        try std.testing.expect(p < a_wrap.k_len);
+    }
+
+    const a_mod = hy_abi.Hix2Hy41MlaArgs{ .k_len = 8, .is_ring = 1, .ring_start = 11 };
+    const expected_mod = [_]u32{ 3, 4, 5, 6, 7, 0, 1, 2 };
+    for (expected_mod, 0..) |exp, i| {
+        try std.testing.expectEqual(exp, mapRing(a_mod.k_len, a_mod.ring_start, @intCast(i)));
+    }
+}

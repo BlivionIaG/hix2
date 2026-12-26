@@ -151,7 +151,7 @@ pub const Hy41Manifest = struct {
             const expected_dim = self.config.engramHeadDim();
             if (info.ref.ndim != 2 or info.ref.shape[1] != expected_dim) return error.InvalidEngramShape;
             if (spec.total_rows != 0 and info.ref.shape[0] != spec.total_rows) return error.InvalidEngramRowCount;
-            if (info.ref.dtype != .BF16 and info.ref.dtype != .F8_E4M3) return error.InvalidEngramDtype;
+            try validateEngramDtype(info.ref.dtype);
             self.engram_shards[slot_idx] = .{
                 .slot = @intCast(slot_idx),
                 .backbone_layer_idx = spec.backbone_layer_idx,
@@ -212,6 +212,11 @@ pub fn int4ScaleBytes(rows: u64, cols: u64, group_size: u64) u64 {
 /// Compute exact BF16 block-scale shape/bytes for FP8 `E4M3FN` `block_m x block_k`.
 pub fn fp8BlockScaleBytes(rows: u64, cols: u64, block_m: u64, block_k: u64) u64 {
     return ((rows + block_m - 1) / block_m) * ((cols + block_k - 1) / block_k) * @sizeOf(u16);
+}
+
+/// Validate Engram embedding table dtype (official Hy4.1-flash-INT4 tables are strictly BF16).
+pub fn validateEngramDtype(dtype: st.DType) !void {
+    if (dtype != .bf16) return error.InvalidEngramDtype;
 }
 
 /// Validate FP8 E4M3FN tensor + BF16 block-128x128 scale metadata pair.

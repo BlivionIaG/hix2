@@ -652,7 +652,7 @@ pub const HY41_STRUCTS = [_]StructSpec{
         .name = "Hix2Hy41MlaArgs",
         .expected_size = 112,
         .source_header = "abi/hy41/hix2_hy41_abi.h",
-        .doc = "Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring.",
+        .doc = "Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1).",
         .fields = &.{
             .{ .name = "q_abs_va", .ty = .u64 },
             .{ .name = "q_nope_va", .ty = .u64 },
@@ -672,7 +672,7 @@ pub const HY41_STRUCTS = [_]StructSpec{
             .{ .name = "v_dim", .ty = .u32 },
             .{ .name = "scale", .ty = .f32 },
             .{ .name = "is_ring", .ty = .u32 },
-            .{ .name = "pad0", .ty = .u32 },
+            .{ .name = "ring_start", .ty = .u32 },
         },
     },
     .{

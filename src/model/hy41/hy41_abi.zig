@@ -162,7 +162,7 @@ comptime {
     if (@offsetOf(Hix2Hy41MropeArgs, "sec_w") != 44) @compileError("Hix2Hy41MropeArgs.sec_w offset mismatch");
 }
 
-/// Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring.
+/// Gated MLA absorbed Q/V, learnable sink LSE, sparse top-k or SWA-512 ring (ring_start = physical slot of logical key 0 when is_ring=1).
 /// Source: `abi/hy41/hix2_hy41_abi.h`
 pub const Hix2Hy41MlaArgs = extern struct {
     q_abs_va: u64 = 0,
@@ -183,7 +183,7 @@ pub const Hix2Hy41MlaArgs = extern struct {
     v_dim: u32 = 0,
     scale: f32 = 0.0,
     is_ring: u32 = 0,
-    pad0: u32 = 0,
+    ring_start: u32 = 0,
 };
 
 comptime {
@@ -207,7 +207,7 @@ comptime {
     if (@offsetOf(Hix2Hy41MlaArgs, "v_dim") != 96) @compileError("Hix2Hy41MlaArgs.v_dim offset mismatch");
     if (@offsetOf(Hix2Hy41MlaArgs, "scale") != 100) @compileError("Hix2Hy41MlaArgs.scale offset mismatch");
     if (@offsetOf(Hix2Hy41MlaArgs, "is_ring") != 104) @compileError("Hix2Hy41MlaArgs.is_ring offset mismatch");
-    if (@offsetOf(Hix2Hy41MlaArgs, "pad0") != 108) @compileError("Hix2Hy41MlaArgs.pad0 offset mismatch");
+    if (@offsetOf(Hix2Hy41MlaArgs, "ring_start") != 108) @compileError("Hix2Hy41MlaArgs.ring_start offset mismatch");
 }
 
 /// Configurable-eps FP32-accum RMSNorm (1e-5 backbone / FLT_EPSILON Engram).

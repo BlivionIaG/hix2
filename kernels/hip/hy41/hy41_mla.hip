@@ -117,11 +117,20 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
     const uint32_t d0 = tid;
     const uint32_t d1 = tid + 256u;
 
+    // When is_ring=1 and indices_i32_va==0, map logical ki through circular SWA ring
+    // starting at ring_start (physical slot of logical key 0; exact for pre-wrap and full wrapped rings).
+    const uint32_t ring_base = (idx_row == nullptr && a.is_ring != 0u && a.k_len > 0u)
+        ? ((a.ring_start < a.k_len) ? a.ring_start : (a.ring_start % a.k_len))
+        : 0u;
+
     for (uint32_t ki = 0u; ki < a.k_len; ++ki) {
         int32_t phys = static_cast<int32_t>(ki);
         if (idx_row != nullptr) {
             phys = idx_row[ki];
             if (phys < 0) continue;
+        } else if (a.is_ring != 0u && a.k_len > 0u) {
+            const uint32_t off = ring_base + ki;
+            phys = static_cast<int32_t>((off >= a.k_len) ? (off - a.k_len) : off);
         }
         G_CPTR(uint16_t) kv_row = kv_cache + static_cast<uint64_t>(static_cast<uint32_t>(phys)) * kv_stride;
 

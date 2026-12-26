@@ -11,7 +11,7 @@
 //   values[r] = W_val @ token_k[r], gates[r] = W_gate @ token_k[r] + intra_group_ape[r]
 //   pooled = sum_r (values[r] * softmax_r(gates[r]))
 //   out = key_norm(pooled)
-// Grid: (n_groups, 1, 1), Block: (128, 1, 1) (1 thread per head_dim channel, max ratio=16)
+// Grid: (n_groups, 1, 1), Block: (128, 1, 1) (1 thread per head_dim channel, fixed ratio=4)
 extern "C" __global__ __launch_bounds__(128)
 void hix2_hy41_indexer_pool_gated(Hix2Hy41IndexerArgs a) {
     const uint32_t g = static_cast<uint32_t>(blockIdx.x);
@@ -21,7 +21,7 @@ void hix2_hy41_indexer_pool_gated(Hix2Hy41IndexerArgs a) {
     const uint32_t lane = d & 31u;
     const uint32_t D = a.head_dim;
     const uint32_t R = a.compress_ratio;
-    if (d >= D) return;
+    if (R == 0u || R > 4u || d >= D) return;
 
     __shared__ float s_tk[4][129];
     __shared__ float s_red[4];

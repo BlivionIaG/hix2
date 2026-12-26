@@ -245,9 +245,10 @@ pub const Hy41Config = struct {
         if (self.num_hidden_layers == 0 or self.num_hidden_layers > MAX_LAYERS) return error.InvalidLayerCount;
         if (self.hidden_size == 0 or self.vocab_size == 0) return error.InvalidModelDims;
         if (self.qk_rope_head_dim != 64) return error.UnsupportedRopeDim;
-        if (self.compress_ratio != 2 and self.compress_ratio != 4 and self.compress_ratio != 8 and self.compress_ratio != 16) {
+        if (self.compress_ratio != 4) {
             return error.InvalidCompressRatio;
         }
+        if (self.engram_fp8_embedding) return error.InvalidEngramDtype;
         if (self.group_topk < 2 or self.candidate_topk != self.group_topk * self.compress_ratio) {
             return error.InvalidIndexerTopk;
         }
