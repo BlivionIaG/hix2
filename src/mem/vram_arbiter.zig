@@ -8,6 +8,11 @@
 //!   - `hal.SdmaLane.bulk`     (cold KV demand fetch & paging — 25% / floor 16 MiB reserved)
 //!   - `hal.SdmaLane.prefetch` (background MoE expert prefetch — `yield_on_gate = true`)
 //! with deterministic priority + bounded anti-starvation fairness.
+//!
+//! Status: standalone, unit-tested primitive landing ahead of the follow-up serving
+//! integration PR (which wires `KvPager.initEx`, `MoeExpertPager`, and `hal.SdmaLane`
+//! callers across all models under full GPU qualification). Keeping this PR standalone
+//! preserves default-off behavior with zero serving-path risk.
 const std = @import("std");
 const hal = @import("../hal/hal.zig");
 
