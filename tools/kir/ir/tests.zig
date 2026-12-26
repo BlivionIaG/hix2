@@ -1,0 +1,217 @@
+//! Unit tests for `tools/kir/ir/`:
+//!   - AST validation (positive & negative cases)
+//!   - Deterministic Wave32 HIP & Metal 4 MSL lowering
+//!   - Zero raw arch `#ifdef`s, zero `flat_load_`/`flat_store_`, zero `v_movrel`
+//!   - Full primitive coverage (`WaveMax`, `LaneShuffleXor`, `LoadLds`, `StoreLds`, `Barrier`, etc.)
+//!   - Exact single-source emission helper for external Metal/HIP compile & parity tests.
+
+const std = @import("std");
+const ast = @import("ast.zig");
+const emit_hip = @import("emit_hip.zig");
+const emit_metal = @import("emit_metal.zig");
+const ops = @import("ops.zig");
+
+fn containsAny(haystack: []const u8, needles: []const []const u8) ?[]const u8 {
+    for (needles) |n| {
+        if (std.mem.indexOf(u8, haystack, n) != null) return n;
+    }
+    return null;
+}
+
+test "shared ops validate cleanly" {
+    const allocator = std.testing.allocator;
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    for (&kernels) |*k| {
+        try k.validate();
+        try std.testing.expectEqual(@as(u32, 256), k.block_threads);
+    }
+    try std.testing.expectEqual(@as(u32, 32), kernels[0].ldsBytes());
+    try std.testing.expectEqual(@as(u32, 0), kernels[1].ldsBytes());
+    try std.testing.expectEqual(@as(u32, 0), kernels[2].ldsBytes());
+}
+
+test "HIP lowering is deterministic and free of forbidden constructs" {
+    const allocator = std.testing.allocator;
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    const hip_a = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip_a);
+    const hip_b = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip_b);
+
+    try std.testing.expectEqualStrings(hip_a, hip_b);
+
+    // Must include all four canonical KIR headers + kTargetArch.
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "#include \"hix2_kir_math.h\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "#include \"hix2_kir_reduce.h\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "#include \"hix2_kir_norm.h\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "#include \"hix2_kir_sched.h\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::kTargetArch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::wave_sum_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::silu_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "hix2_kir::store_nt_u16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "kir_ir_load_global_nt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "G_CPTR(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_a, "G_PTR(") != null);
+
+    // Must contain zero raw arch #ifdefs, flat loads/stores, or v_movrel.
+    const forbidden = [_][]const u8{
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(hip_a, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "Metal 4 MSL lowering is deterministic and uses SIMD32 primitives" {
+    const allocator = std.testing.allocator;
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    const msl_a = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl_a);
+    const msl_b = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl_b);
+
+    try std.testing.expectEqualStrings(msl_a, msl_b);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "simd_sum(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "threadgroup_barrier(mem_flags::mem_threadgroup)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "kir_silu_f32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "half(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "float(") != null);
+    // Safe LDS bounds guard emitted for dynamic index access.
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "< 8u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "rms_norm_f16(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "silu_mul_f16(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_a, "rope_f16(") != null);
+}
+
+test "WaveMax, LaneShuffleXor and DLC load lower on both targets" {
+    const allocator = std.testing.allocator;
+    var b = ast.Builder.init(allocator, "wave_reduce_probe", 32);
+    defer b.deinit();
+
+    const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+    const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+    const lane = try b.laneId();
+    const x_d = try b.declVar("x", .f32, false, try b.loadGlobal(p_in, lane, .dlc));
+    const peer_d = try b.declVar("peer", .f32, false, try b.laneShuffleXor(try b.varRef(x_d.var_id), 16));
+    const m_d = try b.declVar("m", .f32, false, try b.waveMax(try b.bin(.add, try b.varRef(x_d.var_id), try b.varRef(peer_d.var_id))));
+    const st = try b.storeGlobal(p_out, lane, try b.varRef(m_d.var_id), .cached);
+    var k = try b.finish(&.{ x_d.stmt_id, peer_d.stmt_id, m_d.stmt_id, st });
+    defer k.deinit(allocator);
+
+    try k.validate();
+    const hip = try emit_hip.emitModule(&.{k}, allocator);
+    defer allocator.free(hip);
+    const msl = try emit_metal.emitModule(&.{k}, allocator);
+    defer allocator.free(msl);
+
+    try std.testing.expect(std.mem.indexOf(u8, hip, "kir_ir_load_global_dlc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "hix2_kir::shfl_xor_f32<16>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip, "hix2_kir::wave_max_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "simd_shuffle_xor(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "ushort(16u)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "simd_max(") != null);
+}
+
+test "validator rejects invalid block sizes, shuffle masks, read-only stores and type mismatches" {
+    const allocator = std.testing.allocator;
+
+    // 1) Block threads not a multiple of Wave32.
+    {
+        var b = ast.Builder.init(allocator, "bad_threads", 48);
+        defer b.deinit();
+        var k = try b.finish(&.{});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidBlockThreads, k.validate());
+    }
+
+    // 2) Invalid shuffle xor mask (non-pow2).
+    {
+        var b = ast.Builder.init(allocator, "bad_mask", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const s = try b.storeGlobal(p_out, try b.laneId(), try b.laneShuffleXor(try b.constF32(1.0), 3), .cached);
+        var k = try b.finish(&.{s});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidShuffleMask, k.validate());
+    }
+
+    // 3) Store to read-only pointer param.
+    {
+        var b = ast.Builder.init(allocator, "bad_ro_store", 32);
+        defer b.deinit();
+        const p_in = try b.addParam("in_ro", .ptr_const, .f16);
+        const s = try b.storeGlobal(p_in, try b.tid(.x), try b.constF32(0.0), .cached);
+        var k = try b.finish(&.{s});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.StoreToReadOnlyParam, k.validate());
+    }
+
+    // 4) Non-finite constant.
+    {
+        var b = ast.Builder.init(allocator, "bad_nan", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const s = try b.storeGlobal(p_out, try b.tid(.x), try b.constF32(std.math.nan(f32)), .cached);
+        var k = try b.finish(&.{s});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.NonFiniteConstant, k.validate());
+    }
+
+    // 5) Assigning to immutable variable.
+    {
+        var b = ast.Builder.init(allocator, "bad_assign", 32);
+        defer b.deinit();
+        const v = try b.declVar("x", .f32, false, try b.constF32(1.0));
+        const a = try b.assign(v.var_id, try b.constF32(2.0));
+        var k = try b.finish(&.{ v.stmt_id, a });
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.AssignToImmutable, k.validate());
+    }
+
+    // 6) Type mismatch in binary op.
+    {
+        var b = ast.Builder.init(allocator, "bad_bin", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const s = try b.storeGlobal(p_out, try b.tid(.x), try b.bin(.add, try b.constF32(1.0), try b.constU32(1)), .cached);
+        var k = try b.finish(&.{s});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.TypeMismatch, k.validate());
+    }
+}
+
+test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
+    const allocator = std.testing.allocator;
+    const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;
+    const dir_path = std.mem.span(dump_dir);
+
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    const hip = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip);
+    const msl = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl);
+
+    var io = std.Io.Threaded.init(allocator, .{});
+    defer io.deinit();
+    const dir = try std.Io.Dir.openDirAbsolute(io.io(), dir_path, .{});
+    defer dir.close(io.io());
+
+    try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.hip.h", .data = hip });
+    try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.metal", .data = msl });
+}
