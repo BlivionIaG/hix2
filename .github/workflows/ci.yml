@@ -40,7 +40,7 @@ jobs:
           changed="$(git -c core.quotepath=false diff --name-only --no-renames "${base}...${head}")"
           echo "Changed files:"
           printf '%s\n' "$changed"
-          if printf '%s\n' "$changed" | grep -qE '^(kernels/|abi/|build\.zig$|build\.zig\.zon$|\.github/workflows/ci\.yml$|tools/kir/emit\.zig$|tools/kir/abi_emit\.zig$|tools/kir/abi_spec\.zig$|tools/kir/targets\.zig$|tools/kir/planner\.zig$|tools/kir/verify_isa\.zig$|tools/kir/ir/emit_[^/]+\.zig$)'; then
+          if printf '%s\n' "$changed" | grep -qE '^(kernels/|abi/|build\.zig$|build\.zig\.zon$|\.github/workflows/ci\.yml$|tools/kir/main\.zig$|tools/kir/emit\.zig$|tools/kir/abi_emit\.zig$|tools/kir/abi_spec\.zig$|tools/kir/targets\.zig$|tools/kir/planner\.zig$|tools/kir/verify_isa\.zig$|tools/kir/ir/(ast|ops)\.zig$|tools/kir/ir/emit_[^/]+\.zig$)'; then
             echo "kernels=true" >> "$GITHUB_OUTPUT"
           else
             echo "kernels=false" >> "$GITHUB_OUTPUT"
