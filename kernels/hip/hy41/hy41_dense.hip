@@ -23,14 +23,15 @@ void hix2_hy41_bf16_gemv(Hix2Hy41DenseArgs a) {
     const bool out_f32 = (a.flags & 1u) != 0u;
     const bool x_bf16 = (a.flags & 2u) != 0u;
     const bool has_bias = (a.flags & 4u) != 0u && a.bias_va != 0ull;
+    const bool x_f32 = (a.flags & 8u) != 0u;
 
     G_CPTR(uint16_t) w_row = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va) + static_cast<uint64_t>(n) * a.k_in;
     G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * a.k_in;
+    G_CPTR(float) x_row_f32 = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * a.k_in;
 
     float acc = 0.0f;
     for (uint32_t k = lane; k < a.k_in; k += 32u) {
-        const uint16_t xb = x_row[k];
-        const float xv = x_bf16 ? hix2_bf16_bits2f(xb) : hix2_kir::f16_bits_to_f32(xb);
+        const float xv = x_f32 ? x_row_f32[k] : (x_bf16 ? hix2_bf16_bits2f(x_row[k]) : hix2_kir::f16_bits_to_f32(x_row[k]));
         const float wv = hix2_bf16_bits2f(w_row[k]);
         acc = fmaf(xv, wv, acc);
     }
@@ -241,5 +242,24 @@ void hix2_hy41_argmax_f32(Hix2Hy41ArgmaxArgs a) {
         }
         reinterpret_cast<G_PTR(float)>(a.out_val_va)[m] = (gi == 0xffffffffu) ? -__builtin_inff() : gv;
         reinterpret_cast<G_PTR(uint32_t)>(a.out_idx_va)[m] = (gi == 0xffffffffu) ? 0xffffffffu : (a.row_offset + gi);
+    }
+}
+
+// Split contiguous [m_tokens * aux_u32, n_out + k_in] FP16 tensor into head/tail parts:
+//   out_va = [rows, n_out], aux_va = [rows, k_in].
+// Used for Q [M*H, 192+64] -> (q_nope, q_rope) and KV_a [M, 512+64] -> (kv_lat, k_rope).
+// Grid: ((n_out + k_in + 255) / 256, m_tokens * aux_u32, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_split_pair_f16(Hix2Hy41DenseArgs a) {
+    const uint32_t d = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t row = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t n_rows = a.m_tokens * ((a.aux_u32 > 0u) ? a.aux_u32 : 1u);
+    const uint32_t total_d = a.n_out + a.k_in;
+    if (d >= total_d || row >= n_rows) return;
+    const uint16_t val = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va)[static_cast<uint64_t>(row) * total_d + d];
+    if (d < a.n_out) {
+        reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[static_cast<uint64_t>(row) * a.n_out + d] = val;
+    } else {
+        reinterpret_cast<G_PTR(uint16_t)>(a.aux_va)[static_cast<uint64_t>(row) * a.k_in + (d - a.n_out)] = val;
     }
 }

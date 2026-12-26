@@ -29,6 +29,8 @@ const glimmer_cfg = @import("../model/glimmer/config.zig");
 const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
+const hy41_engine = @import("../model/hy41/engine.zig");
+const hy41_runner = @import("../model/hy41/runner.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
 const ds41_mtp = @import("../model/deepseek41/mtp.zig");
 const ds41_weights = @import("../model/deepseek41/weights.zig");
@@ -2053,6 +2055,76 @@ pub fn resolveDs41HostRamCheck(
         .usable_ram_bytes = eff_usable,
         .per_rank_ram_mb = per_rank_mb,
     };
+}
+
+pub fn runHy41Serve(opts: CommonServeOpts, out: anytype) !void {
+    const pfp = opts.pack_file_path orelse {
+        try out.print("Error: hy41 serving requires --model <dir>\n", .{});
+        return error.InvalidArgs;
+    };
+    const tp_world: u32 = @intCast(opts.tp_world);
+    if (tp_world != 1 and tp_world != 2 and tp_world != 4 and tp_world != 8) {
+        try out.print("Error: hy41 supports TP=1, 2, 4, or 8 via --gpus (got {d})\n", .{tp_world});
+        return error.InvalidArgs;
+    }
+    if (opts.topo.num_gpus < tp_world or opts.gpu_ids.len < tp_world) {
+        try out.print("Error: hy41 --gpus count {d} requires {d} initialized GPUs\n", .{ tp_world, tp_world });
+        return error.InvalidArgs;
+    }
+
+    const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
+    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 64));
+    const kv_i8 = false;
+    const load_dfly = (opts.speculator_mode != .none);
+
+    const rt = try hy41_runner.Hy41Runtime.init(
+        opts.allocator,
+        opts.io,
+        opts.device,
+        opts.hsaco_dir,
+        opts.topo,
+        opts.mem_kind,
+        opts.gpu_ids[0..tp_world],
+        pfp,
+        max_seq,
+        max_chunk,
+        kv_i8,
+        load_dfly,
+        65_536,
+        out,
+    );
+    var eng = try hy41_engine.Hy41Engine.init(
+        opts.allocator,
+        .{
+            .max_seq_len = max_seq,
+            .max_chunk = max_chunk,
+            .max_active_seqs = @max(@as(usize, 1), opts.max_active_seqs),
+            .tp_world = tp_world,
+            .ep_world = tp_world,
+            .kv_i8 = kv_i8,
+            .speculator_mode = opts.speculator_mode,
+            .served_model_name = opts.served_model_name,
+        },
+        rt.cfg,
+        0,
+        0,
+    );
+    eng.runtime = rt;
+    eng.owns_runtime = true;
+    defer eng.deinit();
+
+    const tok_path = opts.tokenizer_path orelse try std.fmt.allocPrint(opts.allocator, "{s}/tokenizer.json", .{pfp});
+    defer if (opts.tokenizer_path == null) opts.allocator.free(tok_path);
+    var tok = try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tok_path);
+    defer tok.deinit();
+
+    try out.print(
+        "[hy41-serve] ready tp=ep={d} max_seq={d} chunk={d} kv_i8={} dfly21={} http={s}:{d}\n",
+        .{ tp_world, max_seq, max_chunk, kv_i8, load_dfly, opts.serve_host, opts.serve_port },
+    );
+
+    const srv_cfg = makeServerConfig(opts, rt.cfg.image_token_id);
+    try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.asBackend(), &tok, srv_cfg, out);
 }
 
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {

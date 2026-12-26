@@ -154,7 +154,7 @@ test "DFly2.1 KV-Share key list, lossless greedy verify, bonus token, and --spec
 }
 
 test "Hy41KernelSet count and layer dispatch plan" {
-    try std.testing.expectEqual(@as(usize, 30), hy_runner.Hy41KernelSet.kernelCount());
+    try std.testing.expectEqual(@as(usize, 31), hy_runner.Hy41KernelSet.kernelCount());
     const cfg = makeHy41Config();
     var steps: [20]hy_runner.LayerStep = undefined;
 
@@ -193,6 +193,7 @@ test "Hy41Engine backend vtable, --speculator none, telemetry JSON, and model_co
 
     const be = eng.asBackend();
     try std.testing.expectEqual(model_config.ModelArch.hy41, be.modelInfo().arch);
+    try std.testing.expect(!be.modelInfo().is_real_weights);
     const id = try be.enqueue(&.{ 1, 2, 3 }, &.{}, .{ .max_tokens = 8 }, null);
     try std.testing.expect(be.hasActiveWork());
     try std.testing.expect(try be.step());
@@ -231,8 +232,11 @@ test "Hy41Engine backend vtable, --speculator none, telemetry JSON, and model_co
 test "PR B review fixes: runner semantic analysis, dense out_stride, broadcast LE/overflow/trailing, weights guards, dfly bounds, kvBytesPerSeq" {
     const allocator = std.testing.allocator;
 
-    // P1 #2: force full semantic analysis of Hy41KernelSet.load against real DeviceHAL API.
+    // P1 #2: force full semantic analysis of Hy41KernelSet.load & Hy41Runtime.init/forwardGreedy.
     _ = &hy_runner.Hy41KernelSet.load;
+    _ = &hy_runner.Hy41Runtime.forwardGreedy;
+    _ = &hy_weights.Hy41Weights.loadFromManifest;
+    _ = &hy_loader.Hy41Manifest.open;
 
     // P1 #1: Hix2Hy41DenseArgs out_stride explicit + zero fallback (72 B).
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41DenseArgs));
