@@ -3133,14 +3133,14 @@ fn benchFitq2StageAHotKernels(
                 .out_f32 = @intFromBool(is_sk),
                 .split_k = pc.split_k,
             };
-            for (0..4) |wi| {
+            for (0..16) |wi| {
                 args_pf.descs_va = descs_pf.va + (wi % n_slabs) * @sizeOf(abi.Hix2FitqDesc);
-                try device.submitKernel(q, kern, .{ gx, gy, gz }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args_pf), if (wi == 3) sig else null);
+                try device.submitKernel(q, kern, .{ gx, gy, gz }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args_pf), if (wi == 15) sig else null);
             }
             try device.waitSignal(q, sig, 5_000_000_000);
 
             var lats: [3]i64 = undefined;
-            const batch: usize = 8;
+            const batch: usize = 64;
             for (0..3) |ri| {
                 const t0 = util.common.nowNs();
                 for (0..batch) |bi| {
@@ -3205,7 +3205,7 @@ fn benchFitq2StageAHotKernels(
         }
         try device.waitSignal(q, sig, 5_000_000_000);
         var lats_moe: [3]i64 = undefined;
-        const batch_moe: usize = 8;
+        const batch_moe: usize = 64;
         for (0..3) |ri| {
             const t0 = util.common.nowNs();
             for (0..batch_moe) |bi| {
@@ -3258,7 +3258,7 @@ fn benchFitq2StageAHotKernels(
             }
             try device.waitSignal(q, sig, 5_000_000_000);
             var lats: [3]i64 = undefined;
-            const batch: usize = 16;
+            const batch: usize = 64;
             for (0..3) |ri| {
                 const t0 = util.common.nowNs();
                 for (0..batch) |bi| {
@@ -3324,7 +3324,7 @@ fn benchFitq2StageAHotKernels(
                 }
                 try device.waitSignal(q, sig, 5_000_000_000);
                 var lats: [3]i64 = undefined;
-                const batch: usize = 16;
+                const batch: usize = 64;
                 for (0..3) |ri| {
                     const t0 = util.common.nowNs();
                     for (0..batch) |bi| {
@@ -3403,7 +3403,7 @@ fn benchFitq2StageAHotKernels(
                 }
                 try device.waitSignal(q, sig, 5_000_000_000);
                 var lats: [3]i64 = undefined;
-                const batch: usize = 16;
+                const batch: usize = 64;
                 for (0..3) |ri| {
                     const t0 = util.common.nowNs();
                     for (0..batch) |bi| {
@@ -3451,14 +3451,14 @@ fn benchFitq2StageAHotKernels(
             var lats_q: [3]i64 = undefined;
             for (0..3) |ri| {
                 const t0 = util.common.nowNs();
-                for (0..16) |bi| {
-                    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qa), if (bi == 15) sig else null);
+                for (0..64) |bi| {
+                    try device.submitKernel(q, fk.quant_a8_blk128, .{ m_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qa), if (bi == 63) sig else null);
                 }
                 try device.waitSignal(q, sig, 5_000_000_000);
                 lats_q[ri] = @intCast(util.common.nowNs() - t0);
             }
             std.mem.sort(i64, &lats_q, {}, std.sort.asc(i64));
-            try out.print("[BENCH] fitq2 quant_a8_blk128_M{d}: us/call={d:.2}\n", .{ m_q, @as(f64, @floatFromInt(lats_q[1])) / 16000.0 });
+            try out.print("[BENCH] fitq2 quant_a8_blk128_M{d}: us/call={d:.2}\n", .{ m_q, @as(f64, @floatFromInt(lats_q[1])) / 64000.0 });
 
             const sa_dual = abi.Hix2FitqSwigluDualQuantA8Args{
                 .gate_up_va = x_f16_dev.va,
@@ -3480,14 +3480,14 @@ fn benchFitq2StageAHotKernels(
             var lats_sd: [3]i64 = undefined;
             for (0..3) |ri| {
                 const t0 = util.common.nowNs();
-                for (0..16) |bi| {
-                    try device.submitKernel(q, fk.swiglu_quant_a8_blk128_dual, .{ m_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa_dual), if (bi == 15) sig else null);
+                for (0..64) |bi| {
+                    try device.submitKernel(q, fk.swiglu_quant_a8_blk128_dual, .{ m_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa_dual), if (bi == 63) sig else null);
                 }
                 try device.waitSignal(q, sig, 5_000_000_000);
                 lats_sd[ri] = @intCast(util.common.nowNs() - t0);
             }
             std.mem.sort(i64, &lats_sd, {}, std.sort.asc(i64));
-            try out.print("[BENCH] fitq2 swiglu_dual_rot128_M{d}: us/call={d:.2}\n", .{ m_q, @as(f64, @floatFromInt(lats_sd[1])) / 16000.0 });
+            try out.print("[BENCH] fitq2 swiglu_dual_rot128_M{d}: us/call={d:.2}\n", .{ m_q, @as(f64, @floatFromInt(lats_sd[1])) / 64000.0 });
         }
     }
 }
