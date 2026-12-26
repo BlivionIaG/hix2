@@ -1423,8 +1423,8 @@ pub fn parseAndValidate(
             }
         }
 
-        // Validate orthonormality on rank > 1 and unit norm on rank-1 project in f64
-        if (n_r > 1 or mode == .project) {
+        // Validate orthonormality on rank > 1 and unit norm on rank-1 project/set/basis in f64
+        if (n_r > 1 or mode == .project or mode.isV5()) {
             for (0..n_r) |i| {
                 const di = dirs_f32[(l * n_r + i) * n_h .. (l * n_r + i + 1) * n_h];
                 for (i..n_r) |j| {
@@ -3608,4 +3608,33 @@ test "GLP v5 basis honors hc_count=4 mean, per_stream, and single conventions" {
     for (x_s, x_s_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), x_s[0], 1e-3);
     for (4..16) |idx| try std.testing.expectEqual(init_hc[idx], x_s[idx]);
+}
+
+test "GLP v5 rank-1 set and basis reject non-unit axis vector" {
+    const alloc = std.testing.allocator;
+    const bad_q = [_]f32{ 2.0, 0.0, 0.0, 0.0 };
+    const pos = [_]f32{3.0};
+    const neg = [_]f32{1.0};
+    inline for (.{
+        .{ .mode = "set", .q_name = "direction.0", .pos_name = "target.pos.0", .neg_name = "target.neg.0" },
+        .{ .mode = "basis", .q_name = "basis.Q.0.0", .pos_name = "basis.target.pos.0", .neg_name = "basis.target.neg.0" },
+    }) |cfg| {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+            .{ .key = "glp.mode", .val = .{ .str = cfg.mode } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+        };
+        const tensors = [_]TestTensor{
+            .{ .name = cfg.q_name, .data = &bad_q },
+            .{ .name = cfg.pos_name, .data = &pos },
+            .{ .name = cfg.neg_name, .data = &neg },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+        defer alloc.free(raw);
+        try std.testing.expectError(error.GlpNonOrthonormalBasis, parseAndValidate(alloc, raw, .{
+            .num_layers = 1,
+            .hidden_size = 4,
+        }));
+    }
 }

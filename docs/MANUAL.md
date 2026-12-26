@@ -223,7 +223,7 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `GET /metrics`: Exports Prometheus gauges and counters (`text/plain; version=0.0.4`).
 - `GET /debug/profile`: Opt-in JSON telemetry (per-request timelines, concurrency/async overlap, non-stalling AQL phase GPU durations, live/peak subsystem memory & radix context attribution, KFD SMI events, `io_uring` & TP skew). Returns `404 Not Found` unless started with `--profile <step|phase|full>` or `HIX2_PROF=step|phase|full`.
 - `GET /v1/models`: Returns the active served model ID in OpenAI list format.
-- `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>` per-request override (`0.0` disables GLP steering for that request).
+- `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>` per-request override (`0.0` disables GLP steering for `spec_version = 1–4` only; for v5 `set`/`basis`, `0.0` selects the midpoint of the positive and negative targets and still steers).
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio). Accepts optional `"steer_alpha": <float|null>`.
 - `POST /v1/messages`: Anthropic Messages API (`system`, text, base64 `image` blocks, `stream: false | true` SSE). Accepts optional `"steer_alpha": <float|null>`.
 - `GET /v1/spotlight`: Capability probe (`204 No Content` when Spotlight is supported by the loaded engine, `501 Not Implemented` otherwise).
