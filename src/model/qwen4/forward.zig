@@ -6025,8 +6025,9 @@ pub fn submitLayerQsa(
                         .pad = 0,
                     };
                     try self.device.submitKernelEx(rk.q, lse_k, .{ q_m, h_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
-                    const gy: u32 = if (hw_va != 0) 1 else h_q;
-                    try self.device.submitKernelEx(rk.q, accum_k, .{ sp.ctx_len, gy, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
+                    const accum_gx: u32 = if (sp_use_sparse != 0) q_m else sp.ctx_len;
+                    const accum_gy: u32 = if (sp_use_sparse != 0 or hw_va == 0) h_q else 1;
+                    try self.device.submitKernelEx(rk.q, accum_k, .{ accum_gx, accum_gy, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
                 }
                 toff_sp += len_i;
             }
