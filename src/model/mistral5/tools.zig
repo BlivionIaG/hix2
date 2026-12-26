@@ -6,6 +6,7 @@
 //! can emit a control token or the same bytes as ordinary text tokens.
 
 const std = @import("std");
+const recovery = @import("../../server/tool_json_recovery.zig");
 
 pub const available_tools_marker = "[AVAILABLE_TOOLS]";
 pub const available_tools_end_marker = "[/AVAILABLE_TOOLS]";
@@ -13,471 +14,31 @@ pub const tool_call_marker = "[TOOL_CALLS]";
 pub const call_id_marker = "[CALL_ID]";
 pub const args_marker = "[ARGS]";
 
+const tool_call_markers = [_][]const u8{tool_call_marker};
+
 fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    try out.append(allocator, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            0x08 => try out.appendSlice(allocator, "\\b"),
-            0x0c => try out.appendSlice(allocator, "\\f"),
-            // Added-token matching is byte-based, even inside JSON strings.
-            // Escape the two possible control-token introducers while keeping
-            // the JSON value semantically identical.
-            '[' => try out.appendSlice(allocator, "\\u005B"),
-            '<' => try out.appendSlice(allocator, "\\u003C"),
-            else => {
-                if (c < 0x20) {
-                    var buf: [6]u8 = undefined;
-                    const esc = try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c});
-                    try out.appendSlice(allocator, esc);
-                } else {
-                    try out.append(allocator, c);
-                }
-            },
-        }
-    }
-    try out.append(allocator, '"');
+    return recovery.appendJsonStringMode(allocator, out, s, .control_introducers);
 }
 
 /// Append a `std.json.Value` without depending on a particular Zig std.json
 /// serialization API version. Object iteration order is retained.
-pub fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: std.json.Value) !void {
-    switch (value) {
-        .null => try out.appendSlice(allocator, "null"),
-        .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |i| {
-            var buf: [64]u8 = undefined;
-            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{i}));
-        },
-        .float => |f| {
-            var buf: [128]u8 = undefined;
-            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{f}));
-        },
-        .number_string => |s| try out.appendSlice(allocator, s),
-        .string => |s| try appendJsonString(allocator, out, s),
-        .array => |arr| {
-            try out.append(allocator, '[');
-            for (arr.items, 0..) |item, i| {
-                if (i != 0) try out.append(allocator, ',');
-                try appendJsonValue(allocator, out, item);
-            }
-            try out.append(allocator, ']');
-        },
-        .object => |obj| {
-            try out.append(allocator, '{');
-            var it = obj.iterator();
-            var i: usize = 0;
-            while (it.next()) |entry| : (i += 1) {
-                if (i != 0) try out.append(allocator, ',');
-                try appendJsonString(allocator, out, entry.key_ptr.*);
-                try out.append(allocator, ':');
-                try appendJsonValue(allocator, out, entry.value_ptr.*);
-            }
-            try out.append(allocator, '}');
-        },
-    }
-}
+pub const appendJsonValue = recovery.appendJsonValue;
 
-fn isJsonWhitespace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
-}
+const isJsonWhitespace = recovery.isJsonWhitespace;
 
 fn isValidFunctionName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |c| {
-        const alpha_numeric = (c >= 'a' and c <= 'z') or
-            (c >= 'A' and c <= 'Z') or
-            (c >= '0' and c <= '9');
-        if (!alpha_numeric and c != '_' and c != '-') return false;
-    }
-    return true;
+    return recovery.isValidToolName(name) and std.mem.indexOfScalar(u8, name, '.') == null;
 }
 
-/// Return the end of one JSON object/array, respecting nested values and
-/// strings. The returned index is relative to `bytes` and includes the closing
-/// bracket. Tool arguments are objects in the OpenAI API, but accepting arrays
-/// here also makes the parser tolerant of custom function schemas.
-fn jsonValueEnd(bytes: []const u8) ?usize {
-    var start: usize = 0;
-    while (start < bytes.len and isJsonWhitespace(bytes[start])) start += 1;
-    if (start >= bytes.len) return null;
-    if (bytes[start] != '{' and bytes[start] != '[') return null;
-
-    var depth: usize = 0;
-    var in_string = false;
-    var escaped = false;
-    var i = start;
-    while (i < bytes.len) : (i += 1) {
-        const c = bytes[i];
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        switch (c) {
-            '"' => in_string = true,
-            '{', '[' => depth += 1,
-            '}', ']' => {
-                if (depth == 0) return null;
-                depth -= 1;
-                if (depth == 0) return i + 1;
-            },
-            else => {},
-        }
-    }
-    return null;
-}
+const jsonValueEnd = recovery.jsonValueEnd;
 
 const MAX_RECOVERED_CALL_ID_LEN: usize = 40;
 
-fn recoverValidJson(allocator: std.mem.Allocator, s: []const u8) !bool {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), s, .{ .parse_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    return parsed.value == .object or parsed.value == .array;
-}
-
-fn isBareKeyStart(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
-}
-
-fn isBareKeyChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
-}
-
-/// Returns the index immediately after `ident":` if `s[pos..]` starts with a
-/// half-quoted bare JSON key (missing opening quote, e.g. `limit":`), else null.
-fn matchHalfQuotedKeyEnd(s: []const u8, pos: usize) ?usize {
-    if (pos >= s.len or !isBareKeyStart(s[pos])) return null;
-    var j = pos + 1;
-    while (j < s.len and isBareKeyChar(s[j])) : (j += 1) {}
-    if (j + 1 < s.len and s[j] == '"' and s[j + 1] == ':') return j + 2;
-    return null;
-}
-
-fn recoverQuoteBareKeys(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
-    var changed = false;
-    var in_str = false;
-    var esc = false;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        const ch = s[i];
-        if (in_str) {
-            try out.append(allocator, ch);
-            if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') in_str = false;
-            continue;
-        }
-        if (ch == '"') {
-            in_str = true;
-            try out.append(allocator, ch);
-            continue;
-        }
-        if (matchHalfQuotedKeyEnd(s, i)) |key_end| {
-            try out.append(allocator, '"');
-            try out.appendSlice(allocator, s[i .. key_end - 2]);
-            try out.appendSlice(allocator, "\":");
-            changed = true;
-            i = key_end - 1;
-            continue;
-        }
-        if (isBareKeyStart(ch)) {
-            var j = i + 1;
-            while (j < s.len and isBareKeyChar(s[j])) : (j += 1) {}
-            try out.appendSlice(allocator, s[i..j]);
-            i = j - 1;
-            continue;
-        }
-        try out.append(allocator, ch);
-    }
-    if (!changed or in_str or esc) return null;
-    return try out.toOwnedSlice(allocator);
-}
-fn isValidJsonEscape(s: []const u8, slash_pos: usize) bool {
-    if (slash_pos + 1 >= s.len) return false;
-    return switch (s[slash_pos + 1]) {
-        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => true,
-        'u' => blk: {
-            if (slash_pos + 6 > s.len) break :blk false;
-            for (s[slash_pos + 2 .. slash_pos + 6]) |h| {
-                const is_hex = (h >= '0' and h <= '9') or
-                    (h >= 'a' and h <= 'f') or
-                    (h >= 'A' and h <= 'F');
-                if (!is_hex) break :blk false;
-            }
-            break :blk true;
-        },
-        else => false,
-    };
-}
-
-/// Returns the index immediately after the digits of an unterminated quoted
-/// integer value (e.g. `": "15}` or `": "15,"tail":`), or null. Never triggers
-/// at EOF without a delimiter (so truncated max_tokens payloads stay rejected)
-/// and guards against valid strings like `"15}"` or `"123,456"`.
-fn matchUnterminatedDigitQuoteEnd(s: []const u8, quote_pos: usize) ?usize {
-    if (quote_pos >= s.len or s[quote_pos] != '"') return null;
-    var p = quote_pos;
-    while (p > 0 and isJsonWhitespace(s[p - 1])) p -= 1;
-    if (p == 0 or s[p - 1] != ':') return null;
-
-    var j = quote_pos + 1;
-    if (j >= s.len or s[j] < '0' or s[j] > '9') return null;
-    while (j < s.len and s[j] >= '0' and s[j] <= '9') : (j += 1) {}
-    const digit_end = j;
-    while (j < s.len and isJsonWhitespace(s[j])) : (j += 1) {}
-    if (j >= s.len) return null;
-
-    if (s[j] == '}') {
-        var after = j + 1;
-        while (after < s.len and (isJsonWhitespace(s[after]) or s[after] == '}' or s[after] == ']')) : (after += 1) {}
-        if (after == s.len or std.mem.startsWith(u8, s[after..], tool_call_marker)) {
-            return digit_end;
-        }
-        if (s[after] == ',') {
-            var k = after + 1;
-            while (k < s.len and isJsonWhitespace(s[k])) : (k += 1) {}
-            if (k < s.len and (s[k] == '{' or matchHalfQuotedKeyEnd(s, k) != null)) {
-                return digit_end;
-            }
-            if (k < s.len and s[k] == '"') {
-                var m = k + 1;
-                if (m < s.len and isBareKeyStart(s[m])) {
-                    while (m < s.len and isBareKeyChar(s[m])) : (m += 1) {}
-                    if (m < s.len and s[m] == '"') {
-                        var colon = m + 1;
-                        while (colon < s.len and isJsonWhitespace(s[colon])) : (colon += 1) {}
-                        if (colon < s.len and s[colon] == ':') return digit_end;
-                    }
-                }
-            }
-        }
-        return null;
-    }
-
-    if (s[j] == ',') {
-        var k = j + 1;
-        while (k < s.len and isJsonWhitespace(s[k])) : (k += 1) {}
-        if (k >= s.len) return null;
-        if (s[k] == '"') {
-            var m = k + 1;
-            if (m >= s.len or !isBareKeyStart(s[m])) return null;
-            while (m < s.len and isBareKeyChar(s[m])) : (m += 1) {}
-            if (m + 1 < s.len and s[m] == '"' and s[m + 1] == ':') return digit_end;
-            return null;
-        }
-        if (matchHalfQuotedKeyEnd(s, k) != null) return digit_end;
-    }
-    return null;
-}
-
-/// Repairs half-quoted bare keys (`ident":`), invalid backslash escapes inside
-/// strings (e.g. `\(` -> `\\(`), and unterminated quoted integer values
-/// (e.g. `"wait": "15}` -> `"wait": "15"}`). Returns null on truncated EOF.
-fn recoverSanitizeToolJson(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
-    var changed = false;
-    var in_str = false;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        const ch = s[i];
-        if (in_str) {
-            if (ch == '\\') {
-                if (i + 1 < s.len and isValidJsonEscape(s, i)) {
-                    try out.append(allocator, '\\');
-                    try out.append(allocator, s[i + 1]);
-                    i += 1;
-                } else if (i + 1 < s.len) {
-                    try out.appendSlice(allocator, "\\\\");
-                    changed = true;
-                } else {
-                    return null;
-                }
-                continue;
-            }
-            if (ch == '\n') {
-                try out.appendSlice(allocator, "\\n");
-                changed = true;
-                continue;
-            }
-            if (ch == '\r') {
-                try out.appendSlice(allocator, "\\r");
-                changed = true;
-                continue;
-            }
-            if (ch == '\t') {
-                try out.appendSlice(allocator, "\\t");
-                changed = true;
-                continue;
-            }
-            if (ch < 0x20) return null;
-            try out.append(allocator, ch);
-            if (ch == '"') in_str = false;
-            continue;
-        }
-        if (ch == '"') {
-            if (matchUnterminatedDigitQuoteEnd(s, i)) |val_end| {
-                try out.appendSlice(allocator, s[i..val_end]);
-                try out.append(allocator, '"');
-                changed = true;
-                i = val_end - 1;
-                continue;
-            }
-            in_str = true;
-            try out.append(allocator, ch);
-            continue;
-        }
-        if (matchHalfQuotedKeyEnd(s, i)) |key_end| {
-            try out.append(allocator, '"');
-            try out.appendSlice(allocator, s[i .. key_end - 2]);
-            try out.appendSlice(allocator, "\":");
-            changed = true;
-            i = key_end - 1;
-            continue;
-        }
-        if (isBareKeyStart(ch)) {
-            var j = i + 1;
-            while (j < s.len and isBareKeyChar(s[j])) : (j += 1) {}
-            try out.appendSlice(allocator, s[i..j]);
-            i = j - 1;
-            continue;
-        }
-        try out.append(allocator, ch);
-    }
-    if (!changed or in_str) return null;
-    return try out.toOwnedSlice(allocator);
-}
-/// Conservatively removes trailing commas immediately before `}` or `]` outside
-/// JSON strings. Unlike permissive repair, this NEVER closes unterminated
-/// strings or unclosed `{`/`[` containers, and rejects mismatched or excess
-/// closing delimiters so truncated `max_tokens` payloads fall back to raw text.
-fn recoverStripTrailingCommas(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
-    var stack: [64]u8 = undefined;
-    var n: usize = 0;
-    var in_str = false;
-    var esc = false;
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        const ch = s[i];
-        if (in_str) {
-            try out.append(allocator, ch);
-            if (esc) {
-                esc = false;
-            } else if (ch == '\\') {
-                esc = true;
-            } else if (ch == '"') {
-                in_str = false;
-            }
-            continue;
-        }
-        switch (ch) {
-            '"' => {
-                in_str = true;
-                try out.append(allocator, ch);
-            },
-            '{', '[' => {
-                if (n >= stack.len) return null;
-                stack[n] = ch;
-                n += 1;
-                try out.append(allocator, ch);
-            },
-            '}', ']' => {
-                if (n == 0) return null;
-                const top = stack[n - 1];
-                if ((top == '{') != (ch == '}')) return null;
-                n -= 1;
-                try out.append(allocator, ch);
-            },
-            ',' => {
-                var j = i + 1;
-                while (j < s.len and isJsonWhitespace(s[j])) : (j += 1) {}
-                if (j < s.len and (s[j] == '}' or s[j] == ']')) continue;
-                try out.append(allocator, ch);
-            },
-            else => try out.append(allocator, ch),
-        }
-    }
-    if (esc or in_str or n != 0) return null;
-    const candidate = try out.toOwnedSlice(allocator);
-    errdefer allocator.free(candidate);
-    if (try recoverValidJson(allocator, candidate)) return candidate;
-    allocator.free(candidate);
-    return null;
-}
+const recoverValidJson = recovery.recoverValidJson;
+const matchHalfQuotedKeyEnd = recovery.matchHalfQuotedKeyEnd;
 
 fn recoverArgs(allocator: std.mem.Allocator, args: []const u8) !?[]u8 {
-    const trimmed = std.mem.trim(u8, args, " \n\r\t");
-    if (trimmed.len == 0) return null;
-    if (trimmed[0] == '{' or trimmed[0] == '[') {
-        if (try recoverValidJson(allocator, trimmed)) return try allocator.dupe(u8, trimmed);
-        if (try recoverStripTrailingCommas(allocator, trimmed)) |fixed| return fixed;
-        if (trimmed[0] == '{') {
-            if (try recoverQuoteBareKeys(allocator, trimmed)) |quoted| {
-                defer allocator.free(quoted);
-                if (try recoverValidJson(allocator, quoted)) return try allocator.dupe(u8, quoted);
-                if (try recoverStripTrailingCommas(allocator, quoted)) |fixed| return fixed;
-            }
-        }
-        if (try recoverSanitizeToolJson(allocator, trimmed)) |sanitized| {
-            defer allocator.free(sanitized);
-            if (try recoverValidJson(allocator, sanitized)) return try allocator.dupe(u8, sanitized);
-            if (try recoverStripTrailingCommas(allocator, sanitized)) |fixed| return fixed;
-        }
-        return null;
-    }
-
-    // Missing opening `{` only (must still end with `}`; never fabricate a
-    // missing closing brace on truncated output and never strip arbitrary
-    // prose before `{`).
-    if (trimmed[trimmed.len - 1] != '}') return null;
-
-    const prefixes = [_][]const u8{ "{", "{\"" };
-    for (prefixes) |prefix| {
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, prefix);
-        try out.appendSlice(allocator, trimmed);
-        const candidate = try out.toOwnedSlice(allocator);
-        errdefer allocator.free(candidate);
-        if (try recoverValidJson(allocator, candidate)) return candidate;
-        if (try recoverStripTrailingCommas(allocator, candidate)) |fixed| {
-            allocator.free(candidate);
-            return fixed;
-        }
-        allocator.free(candidate);
-    }
-    if (try recoverQuoteBareKeys(allocator, trimmed)) |quoted| {
-        defer allocator.free(quoted);
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
-        try out.append(allocator, '{');
-        try out.appendSlice(allocator, quoted);
-        const candidate = try out.toOwnedSlice(allocator);
-        errdefer allocator.free(candidate);
-        if (try recoverValidJson(allocator, candidate)) return candidate;
-        if (try recoverStripTrailingCommas(allocator, candidate)) |fixed| {
-            allocator.free(candidate);
-            return fixed;
-        }
-        allocator.free(candidate);
-    }
-    return null;
+    return recovery.recoverArgs(allocator, args, &tool_call_markers);
 }
 
 fn isCallIdChars(id: []const u8) bool {
@@ -728,55 +289,6 @@ fn scanBareSegmentEnd(raw: []const u8, start: usize) !usize {
     return raw.len;
 }
 
-/// Like `jsonValueEnd`, but recognizes half-quoted bare object keys (`ident":`)
-/// anywhere inside a `{...}` payload so recovery can locate the true closing
-/// brace before `recoverQuoteBareKeys` repairs the keys. Still rejects
-/// unterminated strings and unbalanced containers (truncated payloads).
-fn jsonValueEndWithHalfQuotedKeys(bytes: []const u8) ?usize {
-    var start: usize = 0;
-    while (start < bytes.len and isJsonWhitespace(bytes[start])) start += 1;
-    if (start >= bytes.len or bytes[start] != '{') return null;
-
-    var depth: usize = 0;
-    var in_string = false;
-    var escaped = false;
-    var i = start;
-    while (i < bytes.len) : (i += 1) {
-        const c = bytes[i];
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        if (matchHalfQuotedKeyEnd(bytes, i)) |key_end| {
-            i = key_end - 1;
-            continue;
-        }
-        switch (c) {
-            '"' => {
-                if (matchUnterminatedDigitQuoteEnd(bytes, i)) |val_end| {
-                    i = val_end - 1;
-                } else {
-                    in_string = true;
-                }
-            },
-            '{', '[' => depth += 1,
-            '}', ']' => {
-                if (depth == 0) return null;
-                depth -= 1;
-                if (depth == 0) return i + 1;
-            },
-            else => {},
-        }
-    }
-    return null;
-}
-
 /// Finds the end of one call segment starting at `start` (right after
 /// `[TOOL_CALLS]`), respecting JSON string literals so `[TOOL_CALLS]` inside a
 /// quoted argument never splits a call or injects a second call.
@@ -795,10 +307,7 @@ fn recoverSegmentEnd(raw: []const u8, start: usize) !usize {
             continue;
         }
         if (raw[scan] == '{' or raw[scan] == '[') {
-            if (raw[scan] == '{') {
-                if (jsonValueEndWithHalfQuotedKeys(raw[scan..])) |len| return scan + len;
-            }
-            if (jsonValueEnd(raw[scan..])) |len| return scan + len;
+            if (recovery.findToolJsonEnd(raw[scan..], &tool_call_markers)) |len| return scan + len;
             return error.InvalidToolCall;
         }
         if (raw[scan] == '"') {
@@ -842,20 +351,7 @@ fn recoverParseOutput(allocator: std.mem.Allocator, req_id: u64, raw: []const u8
 }
 
 fn makeToolCallId(allocator: std.mem.Allocator, req_id: u64, index: usize) ![]u8 {
-    // Mistral tool-call IDs are nine alphanumeric characters. Keep them
-    // deterministic for reproducible responses and tests.
-    const hex = "0123456789abcdef";
-    var value = req_id *% 16 +% @as(u64, @intCast(index));
-    var buf: [9]u8 = undefined;
-    buf[0] = 'm';
-    buf[1] = '5';
-    var i: usize = buf.len;
-    while (i > 2) {
-        i -= 1;
-        buf[i] = hex[@intCast(value & 0xf)];
-        value >>= 4;
-    }
-    return allocator.dupe(u8, &buf);
+    return recovery.makeToolCallId(allocator, req_id, index, .mistral9);
 }
 
 pub const ToolCall = struct {
@@ -1503,4 +999,17 @@ test "Mistral5 recovers sanitized JSON tool arguments" {
     defer parsed.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), parsed.calls.len);
     try std.testing.expectEqualStrings(truncated, parsed.content);
+
+    // Regression: a valid string containing `15}[TOOL_CALLS]` must not be
+    // truncated when a sibling malformed call forces recovery mode.
+    const valid_plus_malformed = "[TOOL_CALLS]bash[ARGS]{\"cmd\":\"15}[TOOL_CALLS]\"}[TOOL_CALLS]bash[ARGS]{\"x\":1,}";
+    var parsed_pair = try parseOutput(allocator, 17, valid_plus_malformed);
+    defer parsed_pair.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), parsed_pair.calls.len);
+    try std.testing.expectEqualStrings("{\"cmd\":\"15}[TOOL_CALLS]\"}", parsed_pair.calls[0].arguments);
+    try std.testing.expectEqualStrings("{\"x\":1}", parsed_pair.calls[1].arguments);
+}
+
+test {
+    std.testing.refAllDecls(recovery);
 }

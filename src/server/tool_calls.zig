@@ -22,11 +22,12 @@ const std = @import("std");
 const model_config = @import("../loader/model_config.zig");
 const mistral5_tools = @import("../model/mistral5/tools.zig");
 const reasoning = @import("reasoning.zig");
+const recovery = @import("tool_json_recovery.zig");
 
 pub const ChatTemplate = model_config.ChatTemplateKind;
 pub const ToolCall = mistral5_tools.ToolCall;
 pub const ParsedOutput = mistral5_tools.ParsedOutput;
-pub const appendJsonValue = mistral5_tools.appendJsonValue;
+pub const appendJsonValue = recovery.appendJsonValue;
 
 pub const Protocol = enum {
     mistral5,
@@ -122,24 +123,11 @@ pub fn isSpecialTokenAllowed(tpl: ChatTemplate, raw: []const u8) bool {
 }
 
 pub fn makeToolCallId(allocator: std.mem.Allocator, req_id: u64, index: usize) ![]u8 {
-    return std.fmt.allocPrint(allocator, "call_{x}_{d}", .{ req_id, index });
+    return recovery.makeToolCallId(allocator, req_id, index, .generic);
 }
 
-fn isWs(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
-}
-
-fn isValidToolName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |c| {
-        const ok = (c >= 'a' and c <= 'z') or
-            (c >= 'A' and c <= 'Z') or
-            (c >= '0' and c <= '9') or
-            c == '_' or c == '-' or c == '.';
-        if (!ok) return false;
-    }
-    return true;
-}
+const isWs = recovery.isJsonWhitespace;
+const isValidToolName = recovery.isValidToolName;
 
 /// Normalized tool definition parsed from either OpenAI (`{type, function:{name, description, parameters}}`)
 /// or Anthropic (`{name, description, input_schema}`).
@@ -179,33 +167,7 @@ pub fn extractToolDef(tool: std.json.Value) !ToolDef {
 }
 
 /// JSON string serializer with optional HTML-safe escaping matching Inkling-2's `chat_template.jinja`.
-fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8, html_safe: bool) !void {
-    try out.append(allocator, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            0x08 => try out.appendSlice(allocator, "\\b"),
-            0x0c => try out.appendSlice(allocator, "\\f"),
-            '&' => if (html_safe) try out.appendSlice(allocator, "\\u0026") else try out.append(allocator, c),
-            '<' => if (html_safe) try out.appendSlice(allocator, "\\u003c") else try out.append(allocator, c),
-            '>' => if (html_safe) try out.appendSlice(allocator, "\\u003e") else try out.append(allocator, c),
-            '\'' => if (html_safe) try out.appendSlice(allocator, "\\u0027") else try out.append(allocator, c),
-            else => {
-                if (c < 0x20) {
-                    var buf: [6]u8 = undefined;
-                    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}));
-                } else {
-                    try out.append(allocator, c);
-                }
-            },
-        }
-    }
-    try out.append(allocator, '"');
-}
+const appendJsonString = recovery.appendJsonString;
 
 fn appendJsonValueSorted(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: std.json.Value, html_safe: bool) !void {
     switch (value) {
@@ -305,9 +267,9 @@ pub fn appendMistralAvailableToolsAny(allocator: std.mem.Allocator, out: *std.Ar
         if (i != 0) try out.append(allocator, ',');
         const def = try extractToolDef(t);
         try out.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
-        try appendJsonString(allocator, out, def.name, false);
+        try recovery.appendJsonStringMode(allocator, out, def.name, .control_introducers);
         try out.appendSlice(allocator, ",\"description\":");
-        try appendJsonString(allocator, out, def.description, false);
+        try recovery.appendJsonStringMode(allocator, out, def.description, .control_introducers);
         try out.appendSlice(allocator, ",\"parameters\":");
         if (def.parameters) |p| try appendJsonValue(allocator, out, p) else try out.appendSlice(allocator, "{}");
         try out.appendSlice(allocator, "}}");
@@ -702,8 +664,45 @@ fn trimWrappingNewlines(v: []const u8) []const u8 {
     return s;
 }
 
+/// Extract a tool-call arguments JSON object/array from a parsed envelope object.
+/// Supports `"object"`/`"array"` values (preserving raw token formatting when
+/// possible) and stringified JSON objects/arrays (recovered conservatively).
+fn dupEnvelopeArgsJson(
+    allocator: std.mem.Allocator,
+    raw_envelope: []const u8,
+    obj: std.json.ObjectMap,
+    primary_key: []const u8,
+    fallback_key: ?[]const u8,
+) !?[]u8 {
+    const key = if (obj.contains(primary_key))
+        primary_key
+    else if (fallback_key) |fk|
+        (if (obj.contains(fk)) fk else return try allocator.dupe(u8, "{}"))
+    else
+        return try allocator.dupe(u8, "{}");
+
+    const args_v = obj.get(key).?;
+    return switch (args_v) {
+        .object, .array => blk: {
+            if (extractJsonMemberRaw(raw_envelope, key)) |raw_args| {
+                break :blk try allocator.dupe(u8, raw_args);
+            }
+            var buf = std.ArrayList(u8).empty;
+            errdefer buf.deinit(allocator);
+            try recovery.appendJsonValueMode(allocator, &buf, args_v, .plain);
+            break :blk try buf.toOwnedSlice(allocator);
+        },
+        .string => |s| blk: {
+            if (s.len == 0) break :blk try allocator.dupe(u8, "{}");
+            break :blk try recovery.recoverArgs(allocator, s, &.{});
+        },
+        else => null,
+    };
+}
+
 /// Parse Qwen3/Qwen4 & LFM3 XML tool calls:
 /// `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>\n</tool_call>`
+/// with conservative JSON-inside-`<tool_call>{"name":...,"arguments":...}</tool_call>` fallback.
 fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
     const first = std.mem.indexOf(u8, raw, qwen_tool_open) orelse return emptyParsedOutput(allocator, raw);
     var content_buf = std.ArrayList(u8).empty;
@@ -713,6 +712,7 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
     var calls = std.ArrayList(ToolCall).empty;
     errdefer freeCalls(allocator, &calls);
 
+    const qwen_markers = [_][]const u8{qwen_tool_close};
     var cursor = first;
     while (cursor < raw.len) {
         while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
@@ -720,60 +720,88 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
         if (!std.mem.startsWith(u8, raw[cursor..], qwen_tool_open)) return error.InvalidToolCall;
         cursor += qwen_tool_open.len;
         while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
-        if (!std.mem.startsWith(u8, raw[cursor..], qwen_func_prefix)) return error.InvalidToolCall;
-        cursor += qwen_func_prefix.len;
-        const name_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse return error.InvalidToolCall;
-        const fn_name = std.mem.trim(u8, raw[cursor..name_end], " \t\r\n");
-        if (!isValidToolName(fn_name)) return error.InvalidToolCall;
-        cursor = name_end + 1;
+        if (cursor >= raw.len) return error.InvalidToolCall;
 
-        var args_json = std.ArrayList(u8).empty;
-        errdefer args_json.deinit(allocator);
-        try args_json.append(allocator, '{');
-        var first_param = true;
-        var saw_func_close = false;
+        var owned_name: []u8 = undefined;
+        var owned_args: []u8 = undefined;
+        if (std.mem.startsWith(u8, raw[cursor..], qwen_func_prefix)) {
+            cursor += qwen_func_prefix.len;
+            const name_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse return error.InvalidToolCall;
+            const fn_name = std.mem.trim(u8, raw[cursor..name_end], " \t\r\n");
+            if (!isValidToolName(fn_name)) return error.InvalidToolCall;
+            cursor = name_end + 1;
 
-        while (cursor < raw.len) {
-            while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
-            if (std.mem.startsWith(u8, raw[cursor..], qwen_func_close)) {
-                cursor += qwen_func_close.len;
-                saw_func_close = true;
-                break;
+            var args_json = std.ArrayList(u8).empty;
+            errdefer args_json.deinit(allocator);
+            try args_json.append(allocator, '{');
+            var first_param = true;
+            var saw_func_close = false;
+
+            while (cursor < raw.len) {
+                while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
+                if (std.mem.startsWith(u8, raw[cursor..], qwen_func_close)) {
+                    cursor += qwen_func_close.len;
+                    saw_func_close = true;
+                    break;
+                }
+                if (!std.mem.startsWith(u8, raw[cursor..], qwen_param_prefix)) return error.InvalidToolCall;
+                cursor += qwen_param_prefix.len;
+                const p_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse return error.InvalidToolCall;
+                const p_name = std.mem.trim(u8, raw[cursor..p_end], " \t\r\n");
+                if (p_name.len == 0) return error.InvalidToolCall;
+                cursor = p_end + 1;
+
+                const close_idx = std.mem.indexOfPos(u8, raw, cursor, qwen_param_close);
+                const next_p_idx = std.mem.indexOfPos(u8, raw, cursor, qwen_param_prefix);
+                const val_end = if (close_idx) |ci|
+                    (if (next_p_idx) |ni| @min(ci, ni) else ci)
+                else
+                    return error.InvalidToolCall;
+                const val = trimWrappingNewlines(raw[cursor..val_end]);
+                cursor = if (close_idx != null and val_end == close_idx.?) val_end + qwen_param_close.len else val_end;
+
+                if (!first_param) try args_json.append(allocator, ',');
+                first_param = false;
+                try appendJsonString(allocator, &args_json, p_name, false);
+                try args_json.append(allocator, ':');
+                try appendJsonString(allocator, &args_json, val, false);
             }
-            if (!std.mem.startsWith(u8, raw[cursor..], qwen_param_prefix)) return error.InvalidToolCall;
-            cursor += qwen_param_prefix.len;
-            const p_end = std.mem.indexOfScalarPos(u8, raw, cursor, '>') orelse return error.InvalidToolCall;
-            const p_name = std.mem.trim(u8, raw[cursor..p_end], " \t\r\n");
-            if (p_name.len == 0) return error.InvalidToolCall;
-            cursor = p_end + 1;
-
-            const close_idx = std.mem.indexOfPos(u8, raw, cursor, qwen_param_close);
-            const next_p_idx = std.mem.indexOfPos(u8, raw, cursor, qwen_param_prefix);
-            const val_end = if (close_idx) |ci|
-                (if (next_p_idx) |ni| @min(ci, ni) else ci)
-            else
+            if (!saw_func_close) return error.InvalidToolCall;
+            try args_json.append(allocator, '}');
+            owned_name = try allocator.dupe(u8, fn_name);
+            errdefer allocator.free(owned_name);
+            owned_args = try args_json.toOwnedSlice(allocator);
+        } else if (raw[cursor] == '{') {
+            const rel_end = recovery.findToolJsonEnd(raw[cursor..], &qwen_markers) orelse
                 return error.InvalidToolCall;
-            const val = trimWrappingNewlines(raw[cursor..val_end]);
-            cursor = if (close_idx != null and val_end == close_idx.?) val_end + qwen_param_close.len else val_end;
-
-            if (!first_param) try args_json.append(allocator, ',');
-            first_param = false;
-            try appendJsonString(allocator, &args_json, p_name, false);
-            try args_json.append(allocator, ':');
-            try appendJsonString(allocator, &args_json, val, false);
+            const raw_obj = raw[cursor .. cursor + rel_end];
+            cursor += rel_end;
+            const repaired = (try recovery.recoverArgs(allocator, raw_obj, &qwen_markers)) orelse return error.InvalidToolCall;
+            defer allocator.free(repaired);
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), repaired, .{ .parse_numbers = false }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidToolCall,
+            };
+            if (parsed.value != .object) return error.InvalidToolCall;
+            const name_v = parsed.value.object.get("name") orelse return error.InvalidToolCall;
+            if (name_v != .string or !isValidToolName(name_v.string)) return error.InvalidToolCall;
+            owned_args = (try dupEnvelopeArgsJson(allocator, repaired, parsed.value.object, "arguments", "parameters")) orelse return error.InvalidToolCall;
+            errdefer allocator.free(owned_args);
+            owned_name = try allocator.dupe(u8, name_v.string);
+        } else {
+            return error.InvalidToolCall;
         }
-        if (!saw_func_close) return error.InvalidToolCall;
-        try args_json.append(allocator, '}');
+        errdefer allocator.free(owned_name);
+        errdefer allocator.free(owned_args);
+
         while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
         if (!std.mem.startsWith(u8, raw[cursor..], qwen_tool_close)) return error.InvalidToolCall;
         cursor += qwen_tool_close.len;
 
         const id = try makeToolCallId(allocator, req_id, calls.items.len);
         errdefer allocator.free(id);
-        const owned_name = try allocator.dupe(u8, fn_name);
-        errdefer allocator.free(owned_name);
-        const owned_args = try args_json.toOwnedSlice(allocator);
-        errdefer allocator.free(owned_args);
         try calls.append(allocator, .{ .id = id, .name = owned_name, .arguments = owned_args });
     }
 
@@ -785,7 +813,9 @@ fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const 
 }
 
 /// Append a DSML / ATEM parameter value as JSON:
-/// if `force_string` is true, always quote as string; otherwise try JSON parse and fall back to string.
+/// if `force_string` is true, always quote as string; otherwise try strict JSON
+/// parse, then conservative recovery for structured `{...}`/`[...]` values, and
+/// fall back to quoting as a string. Plain scalar strings are never altered.
 fn appendTypedJsonParam(allocator: std.mem.Allocator, out: *std.ArrayList(u8), val: []const u8, force_string: bool) !void {
     if (force_string) {
         try appendJsonString(allocator, out, val, false);
@@ -802,6 +832,13 @@ fn appendTypedJsonParam(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
+        }
+        if (trimmed[0] == '{' or trimmed[0] == '[') {
+            if (try recovery.recoverArgs(allocator, trimmed, &.{})) |repaired| {
+                defer allocator.free(repaired);
+                try out.appendSlice(allocator, repaired);
+                return;
+            }
         }
     }
     try appendJsonString(allocator, out, val, false);
@@ -1042,6 +1079,39 @@ fn extractJsonMemberRaw(raw: []const u8, member_name: []const u8) ?[]const u8 {
     return null;
 }
 
+const inkling_end_markers = [_][]const u8{ inkling_end_message, inkling_end_sampling };
+
+fn parseInklingToolJson(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    index: usize,
+    payload: []const u8,
+) !?ToolCall {
+    const trimmed = std.mem.trim(u8, payload, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return null;
+    const end_pos = recovery.findToolJsonEnd(trimmed, &inkling_end_markers) orelse
+        return null;
+    const json_slice = trimmed[0..end_pos];
+    const repaired = (try recovery.recoverArgs(allocator, json_slice, &inkling_end_markers)) orelse return null;
+    defer allocator.free(repaired);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), repaired, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (parsed.value != .object) return null;
+    const name_v = parsed.value.object.get("name") orelse return null;
+    if (name_v != .string or !isValidToolName(name_v.string)) return null;
+    const owned_args = (try dupEnvelopeArgsJson(allocator, repaired, parsed.value.object, "args", "arguments")) orelse return null;
+    errdefer allocator.free(owned_args);
+    const id = try makeToolCallId(allocator, req_id, index);
+    errdefer allocator.free(id);
+    const owned_name = try allocator.dupe(u8, name_v.string);
+    errdefer allocator.free(owned_name);
+    return .{ .id = id, .name = owned_name, .arguments = owned_args };
+}
+
 fn skipJsonValue(raw: []const u8, start: usize) ?usize {
     if (start >= raw.len) return null;
     var i = start;
@@ -1058,32 +1128,8 @@ fn skipJsonValue(raw: []const u8, start: usize) ?usize {
             return null;
         },
         '{', '[' => {
-            var depth: usize = 0;
-            var in_str = false;
-            var esc = false;
-            while (i < raw.len) : (i += 1) {
-                const c = raw[i];
-                if (in_str) {
-                    if (esc) {
-                        esc = false;
-                    } else if (c == '\\') {
-                        esc = true;
-                    } else if (c == '"') {
-                        in_str = false;
-                    }
-                    continue;
-                }
-                if (c == '"') {
-                    in_str = true;
-                } else if (c == '{' or c == '[') {
-                    depth += 1;
-                } else if (c == '}' or c == ']') {
-                    if (depth == 0) return null;
-                    depth -= 1;
-                    if (depth == 0) return i + 1;
-                }
-            }
-            return null;
+            const rel_end = recovery.jsonValueEnd(raw[i..]) orelse return null;
+            return i + rel_end;
         },
         else => {
             while (i < raw.len and !isWs(raw[i]) and raw[i] != ',' and raw[i] != '}' and raw[i] != ']') i += 1;
@@ -1119,26 +1165,12 @@ pub fn parseOutputForTemplate(allocator: std.mem.Allocator, tpl: ChatTemplate, r
             errdefer allocator.free(content);
             var calls = std.ArrayList(ToolCall).empty;
             errdefer freeCalls(allocator, &calls);
-            const payload = std.mem.trim(u8, raw[first + inkling_content_invoke_json.len ..], " \t\r\n");
-            const end_pos = skipJsonValue(payload, 0) orelse break :blk try emptyParsedOutput(allocator, raw);
-            const json_slice = payload[0..end_pos];
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            defer arena.deinit();
-            const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), json_slice, .{ .parse_numbers = false }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => break :blk try emptyParsedOutput(allocator, raw),
+            const call = (try parseInklingToolJson(allocator, req_id, 0, raw[first + inkling_content_invoke_json.len ..])) orelse {
+                allocator.free(content);
+                calls.deinit(allocator);
+                break :blk try emptyParsedOutput(allocator, raw);
             };
-            if (parsed.value != .object) break :blk try emptyParsedOutput(allocator, raw);
-            const name_v = parsed.value.object.get("name") orelse break :blk try emptyParsedOutput(allocator, raw);
-            if (name_v != .string or !isValidToolName(name_v.string)) break :blk try emptyParsedOutput(allocator, raw);
-            const raw_args = extractJsonMemberRaw(json_slice, "args") orelse "{}";
-            const id = try makeToolCallId(allocator, req_id, 0);
-            errdefer allocator.free(id);
-            const owned_name = try allocator.dupe(u8, name_v.string);
-            errdefer allocator.free(owned_name);
-            const owned_args = try allocator.dupe(u8, raw_args);
-            errdefer allocator.free(owned_args);
-            try calls.append(allocator, .{ .id = id, .name = owned_name, .arguments = owned_args });
+            try calls.append(allocator, call);
             break :blk .{ .content = content, .calls = try calls.toOwnedSlice(allocator) };
         },
     };
@@ -1503,40 +1535,12 @@ pub const NativeStream = struct {
             try pushSeg(allocator, out, .content, payload);
             return;
         }
-        const json_end = skipJsonValue(trimmed, 0) orelse {
+        var call = (try parseInklingToolJson(allocator, req_id, self.inkling_calls.items.len, payload)) orelse {
             try pushSeg(allocator, out, .content, payload);
             return;
         };
-        const json_slice = trimmed[0..json_end];
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), json_slice, .{ .parse_numbers = false }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try pushSeg(allocator, out, .content, payload);
-                return;
-            },
-        };
-        if (parsed.value != .object) {
-            try pushSeg(allocator, out, .content, payload);
-            return;
-        }
-        const name_v = parsed.value.object.get("name") orelse {
-            try pushSeg(allocator, out, .content, payload);
-            return;
-        };
-        if (name_v != .string or !isValidToolName(name_v.string)) {
-            try pushSeg(allocator, out, .content, payload);
-            return;
-        }
-        const raw_args = extractJsonMemberRaw(json_slice, "args") orelse "{}";
-        const id = try makeToolCallId(allocator, req_id, self.inkling_calls.items.len);
-        errdefer allocator.free(id);
-        const owned_name = try allocator.dupe(u8, name_v.string);
-        errdefer allocator.free(owned_name);
-        const owned_args = try allocator.dupe(u8, raw_args);
-        errdefer allocator.free(owned_args);
-        try self.inkling_calls.append(allocator, .{ .id = id, .name = owned_name, .arguments = owned_args });
+        errdefer call.deinit(allocator);
+        try self.inkling_calls.append(allocator, call);
     }
 
     fn pushInkling(self: *NativeStream, allocator: std.mem.Allocator, piece: []const u8, final: bool, req_id: u64) !StreamSegments {
@@ -1570,9 +1574,11 @@ pub const NativeStream = struct {
                     break :blk k;
                 };
                 if (trim_start < rem.len and rem[trim_start] == '{') {
-                    if (skipJsonValue(rem, trim_start)) |json_end| {
+                    const rel_end = recovery.findToolJsonEnd(rem[trim_start..], &inkling_end_markers);
+                    if (rel_end) |rlen| {
+                        const json_end = trim_start + rlen;
                         const after = rem[json_end..];
-                        const close_hit = findAny(after, 0, &.{ inkling_end_message, inkling_end_sampling });
+                        const close_hit = findAny(after, 0, &inkling_end_markers);
                         if (close_hit) |ch| {
                             try self.flushInklingTool(allocator, req_id, rem[trim_start..json_end], &out);
                             consumed += json_end + ch.index + ch.len;
@@ -1987,4 +1993,150 @@ test "tool_calls: history formatting matches verified real templates across all 
     out.clearRetainingCapacity();
     try appendToolCallHistory(allocator, &out, .lfm3, calls_v);
     try std.testing.expectEqualStrings("<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>", out.items);
+}
+
+test "tool_calls: unified JSON recovery across mistral5, qwen4/lfm3, inkling2, dsml, and muse_atem" {
+    const allocator = std.testing.allocator;
+
+    // 1. Mistral-5: invalid escape, half-quoted key, trailing comma, unterminated digit quote, valid strings, truncated EOF.
+    {
+        const cases = [_]struct { raw: []const u8, args: []const u8 }{
+            .{ .raw = "[TOOL_CALLS]bash[ARGS]{\"command\":\"echo \\(foo)\"}", .args = "{\"command\":\"echo \\\\(foo)\"}" },
+            .{ .raw = "[TOOL_CALLS]read[ARGS]{\"limit\":60,path\":\"/tmp/a\",}", .args = "{\"limit\":60,\"path\":\"/tmp/a\"}" },
+            .{ .raw = "[TOOL_CALLS]bash[ARGS]{\"wait\": \"15}", .args = "{\"wait\": \"15\"}" },
+            .{ .raw = "[TOOL_CALLS]bash[ARGS]{\"a\":\"15}\",\"b\":\"123,456\"}", .args = "{\"a\":\"15}\",\"b\":\"123,456\"}" },
+        };
+        for (cases) |tc| {
+            var p = try parseOutputForTemplate(allocator, .mistral5, 1, tc.raw);
+            defer p.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 1), p.calls.len);
+            try std.testing.expectEqualStrings(tc.args, p.calls[0].arguments);
+        }
+        var trunc = try parseOutputForTemplate(allocator, .mistral5, 2, "[TOOL_CALLS]bash[ARGS]{\"wait\": \"15");
+        defer trunc.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), trunc.calls.len);
+    }
+
+    // 2. Qwen4 (chatml) & LFM3: JSON-inside-<tool_call> fallback + valid marker string + truncated EOF rejection.
+    for ([_]ChatTemplate{ .chatml, .lfm3 }) |tpl| {
+        const cases = [_]struct { raw: []const u8, args: []const u8 }{
+            .{ .raw = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>", .args = "{\"command\":\"ls\"}" },
+            .{ .raw = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"echo \\(x)\"}}</tool_call>", .args = "{\"command\":\"echo \\\\(x)\"}" },
+            .{ .raw = "<tool_call>{\"name\":\"read\",arguments\":{limit\":20,\"path\":\"a\",}}</tool_call>", .args = "{\"limit\":20,\"path\":\"a\"}" },
+            .{ .raw = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"wait\":\"15}}</tool_call>", .args = "{\"wait\":\"15\"}" },
+            .{ .raw = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"wait\":\"15,\"tail\":\"x\"}}</tool_call>", .args = "{\"wait\":\"15\",\"tail\":\"x\"}" },
+            .{ .raw = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"a\":\"15}\",\"b\":\"123,456\"}}</tool_call>", .args = "{\"a\":\"15}\",\"b\":\"123,456\"}" },
+            .{ .raw = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"cmd\":\"15}</tool_call>\"}}</tool_call>", .args = "{\"cmd\":\"15}</tool_call>\"}" },
+            .{ .raw = "<tool_call>{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\",}\"}</tool_call>", .args = "{\"command\":\"ls\"}" },
+        };
+        for (cases) |tc| {
+            var p = try parseOutputForTemplate(allocator, tpl, 3, tc.raw);
+            defer p.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 1), p.calls.len);
+            try std.testing.expectEqualStrings(tc.args, p.calls[0].arguments);
+        }
+
+        const truncated = [_][]const u8{
+            "<tool_call>{\"name\":\"bash\",\"arguments\":{\"wait\":\"15",
+            "<tool_call>{\"name\":\"bash\",\"arguments\":{\"wait\":\"15}</tool_call>",
+            "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}",
+            "<tool_call>{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\"}</tool_call>",
+        };
+        for (truncated) |bad| {
+            var p = try parseOutputForTemplate(allocator, tpl, 4, bad);
+            defer p.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 0), p.calls.len);
+            try std.testing.expectEqualStrings(bad, p.content);
+        }
+    }
+
+    // 3. Inkling-2: args/arguments aliases, invalid escape, half-quoted key, trailing comma, unterminated digit quote, valid strings, streaming & EOF rejection.
+    {
+        const cases = [_]struct { raw: []const u8, args: []const u8 }{
+            .{ .raw = "bash<|content_invoke_tool_json|>{\"args\":{\"command\":\"echo \\(hi)\"},\"name\":\"bash\"}<|end_message|>", .args = "{\"command\":\"echo \\\\(hi)\"}" },
+            .{ .raw = "bash<|content_invoke_tool_json|>{args\":{limit\":5,\"path\":\"x\",},\"name\":\"bash\"}<|end_message|>", .args = "{\"limit\":5,\"path\":\"x\"}" },
+            .{ .raw = "bash<|content_invoke_tool_json|>{\"args\":{\"wait\":\"15},\"name\":\"bash\"}<|end_message|>", .args = "{\"wait\":\"15\"}" },
+            .{ .raw = "bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"arguments\":{\"wait\":\"15}}<|end_message|>", .args = "{\"wait\":\"15\"}" },
+            .{ .raw = "bash<|content_invoke_tool_json|>{\"args\":{\"a\":\"15}\",\"b\":\"123,456\"},\"name\":\"bash\"}<|end_message|>", .args = "{\"a\":\"15}\",\"b\":\"123,456\"}" },
+        };
+        for (cases) |tc| {
+            var p = try parseOutputForTemplate(allocator, .inkling2, 5, tc.raw);
+            defer p.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 1), p.calls.len);
+            try std.testing.expectEqualStrings(tc.args, p.calls[0].arguments);
+
+            const sr = try runChunked(allocator, .inkling2, true, "<|message_model|>", tc.raw, 3);
+            defer freeChunked(allocator, sr);
+            try std.testing.expectEqual(@as(usize, 1), sr.calls.len);
+            try std.testing.expectEqualStrings(tc.args, sr.calls[0].arguments);
+        }
+
+        const truncated = [_][]const u8{
+            "bash<|content_invoke_tool_json|>{\"args\":{\"wait\":\"15",
+            "bash<|content_invoke_tool_json|>{\"args\":{\"wait\":\"15}<|end_message|>",
+            "bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"wait\":\"15}<|end_message|>",
+        };
+        for (truncated) |bad| {
+            var p = try parseOutputForTemplate(allocator, .inkling2, 6, bad);
+            defer p.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 0), p.calls.len);
+            try std.testing.expectEqualStrings(bad, p.content);
+
+            const sr = try runChunked(allocator, .inkling2, true, "<|message_model|>", bad, 2);
+            defer freeChunked(allocator, sr);
+            try std.testing.expectEqual(@as(usize, 0), sr.calls.len);
+        }
+
+        // Valid string containing `15}<|end_message|>` streams intact without premature close.
+        const valid_with_marker = "bash<|content_invoke_tool_json|>{\"args\":{\"cmd\":\"15}<|end_message|>\"},\"name\":\"bash\"}<|end_message|>";
+        const sr_valid = try runChunked(allocator, .inkling2, true, "<|message_model|>", valid_with_marker, 5);
+        defer freeChunked(allocator, sr_valid);
+        try std.testing.expectEqual(@as(usize, 1), sr_valid.calls.len);
+        try std.testing.expectEqualStrings("{\"cmd\":\"15}<|end_message|>\"}", sr_valid.calls[0].arguments);
+    }
+
+    // 4. DeepSeek-V4.1 (DSML): structured param recovery when string="false"; string="true" and truncated EOF remain strings.
+    {
+        const raw =
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"tool\">" ++
+            "<｜DSML｜ parameter name=\"esc\" string=\"false\">{\"command\":\"echo \\(x)\"}</｜DSML｜ parameter>" ++
+            "<｜DSML｜ parameter name=\"half\" string=\"false\">{limit\":10,}</｜DSML｜ parameter>" ++
+            "<｜DSML｜ parameter name=\"digit\" string=\"false\">{\"wait\":\"15}</｜DSML｜ parameter>" ++
+            "<｜DSML｜ parameter name=\"kept\" string=\"false\">{\"a\":\"15}\",\"b\":\"123,456\"}</｜DSML｜ parameter>" ++
+            "<｜DSML｜ parameter name=\"forced\" string=\"true\">{\"a\":1,}</｜DSML｜ parameter>" ++
+            "<｜DSML｜ parameter name=\"plain\" string=\"false\">123,456</｜DSML｜ parameter>" ++
+            "<｜DSML｜ parameter name=\"trunc\" string=\"false\">{\"wait\":\"15</｜DSML｜ parameter>" ++
+            "</｜DSML｜ invoke></｜DSML｜ calls>";
+        var p = try parseOutputForTemplate(allocator, .deepseek41, 7, raw);
+        defer p.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), p.calls.len);
+        try std.testing.expectEqualStrings(
+            "{\"esc\":{\"command\":\"echo \\\\(x)\"},\"half\":{\"limit\":10},\"digit\":{\"wait\":\"15\"},\"kept\":{\"a\":\"15}\",\"b\":\"123,456\"},\"forced\":\"{\\\"a\\\":1,}\",\"plain\":\"123,456\",\"trunc\":\"{\\\"wait\\\":\\\"15\"}",
+            p.calls[0].arguments,
+        );
+    }
+
+    // 5. Muse Glimmer (ATEM): structured param recovery; plain strings and truncated EOF remain strings.
+    {
+        const raw =
+            "<atem:function_calls><atem:invoke name=\"tool\">" ++
+            "<atem:parameter name=\"esc\">{\"command\":\"echo \\(x)\"}</atem:parameter>" ++
+            "<atem:parameter name=\"half\">{limit\":10,}</atem:parameter>" ++
+            "<atem:parameter name=\"digit\">{\"wait\":\"15}</atem:parameter>" ++
+            "<atem:parameter name=\"kept\">{\"a\":\"15}\",\"b\":\"123,456\"}</atem:parameter>" ++
+            "<atem:parameter name=\"plain\">123,456</atem:parameter>" ++
+            "<atem:parameter name=\"trunc\">{\"wait\":\"15</atem:parameter>" ++
+            "</atem:invoke></atem:function_calls>";
+        var p = try parseOutputForTemplate(allocator, .muse_glimmer, 8, raw);
+        defer p.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), p.calls.len);
+        try std.testing.expectEqualStrings(
+            "{\"esc\":{\"command\":\"echo \\\\(x)\"},\"half\":{\"limit\":10},\"digit\":{\"wait\":\"15\"},\"kept\":{\"a\":\"15}\",\"b\":\"123,456\"},\"plain\":\"123,456\",\"trunc\":\"{\\\"wait\\\":\\\"15\"}",
+            p.calls[0].arguments,
+        );
+    }
+}
+
+test {
+    std.testing.refAllDecls(recovery);
 }
