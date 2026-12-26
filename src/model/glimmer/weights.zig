@@ -22,6 +22,7 @@ const fitq2 = @import("../../loader/fitq2.zig");
 const gguf = @import("../../loader/gguf.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const fq4_layout = @import("../../loader/fq4_layout.zig");
+const hi2_v7 = @import("../../quant/hi2_v7.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const types = @import("types.zig");
 
@@ -1267,7 +1268,16 @@ fn estimateFitq2RecordVram(rec: *const fitq2.Record) u64 {
         .exact => blk: {
             var elems: u64 = 1;
             for (rec.shapeSlice()) |d| elems *= @intCast(d);
-            const bsz: u64 = if (rec.dtype) |dt| dt.byteSize() else 0;
+            // Match uploaded runtime representation: 2D exact matrices (including F8_E4M3/F8_E5M2)
+            // expand to F16 in uploadFitq2Mat; 1D exact norm vectors expand to F32 in uploadFitq2NormF32.
+            const bsz: u64 = if (rec.rank == 2)
+                2
+            else if (rec.rank == 1)
+                4
+            else if (rec.dtype) |dt|
+                dt.byteSize()
+            else
+                0;
             break :blk elems * bsz + 256;
         },
         .signs => ((@as(u64, rec.shape[0]) + 31) / 32) * 4 + 128,
@@ -1938,11 +1948,34 @@ fn estimateSafetensorsMatBytes(
     const v7_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7blob", .{prefix});
     if (stHasPrefixKey(sd, v7_key)) {
         has_hi2v7.* = true;
-        if (sd.getTensor(v7_key) catch null) |res| {
-            // Blob + desc (128B) + row_scale/post_unrot_scale headroom + alignment.
-            return res.bytes.len + rows * 4 + 4096;
+        var extra_bytes: u64 = 0;
+        const sm_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_scale_mult", .{prefix});
+        if (stHasPrefixKey(sd, sm_key)) extra_bytes += rows * 4 + 256;
+        const ics_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_inv_col_scale", .{prefix});
+        if (stHasPrefixKey(sd, ics_key)) extra_bytes += cols * 2 + 256;
+        const ds_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_draft_scale", .{prefix});
+        var has_draft_overlay = stHasPrefixKey(sd, ds_key);
+        if (!has_draft_overlay) {
+            const dz_key = try std.fmt.bufPrint(&buf, "{s}.hi2v7_draft_zp", .{prefix});
+            has_draft_overlay = stHasPrefixKey(sd, dz_key);
         }
-        return (rows * cols * 9) / 16 + rows * 8 + 4096;
+        const draft_groups = std.math.divCeil(u64, cols, hi2_v7.DRAFT_U2_GROUP_SIZE) catch 0;
+        const draft_pair_bytes = 2 * rows * draft_groups * 2 + 512;
+        const v7_lookup = try std.fmt.bufPrint(&buf, "{s}.hi2v7blob", .{prefix});
+        if (sd.getTensor(v7_lookup) catch null) |res| {
+            if (!has_draft_overlay and res.bytes.len >= @sizeOf(hi2_v7.Hi2V7BlobHeader)) {
+                var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+                @memcpy(std.mem.asBytes(&hdr), res.bytes[0..@sizeOf(hi2_v7.Hi2V7BlobHeader)]);
+                if (hi2_v7.validateBlobHeader(&hdr)) |_| {
+                    has_draft_overlay = (hdr.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
+                } else |_| {}
+            }
+            if (has_draft_overlay) extra_bytes += draft_pair_bytes;
+            // Blob + desc (128B) + row_scale/post_unrot_scale headroom + overlays + alignment.
+            return res.bytes.len + rows * 4 + extra_bytes + 4096;
+        }
+        if (has_draft_overlay) extra_bytes += draft_pair_bytes;
+        return (rows * cols * 9) / 16 + rows * 8 + extra_bytes + 4096;
     }
     const pk_key = try std.fmt.bufPrint(&buf, "{s}.weight_packed", .{prefix});
     if (stHasPrefixKey(sd, pk_key)) {
@@ -2212,10 +2245,124 @@ fn writeTestSafetensors(
     return data_offset;
 }
 
+test "estimateFitq2RecordVram prices exact tensors by uploaded runtime dtype" {
+    const f8e4m3_mat: fitq2.Record = .{
+        .name = "m_fp8",
+        .kind = .exact,
+        .layer = 0,
+        .role = "mlp",
+        .rank = 2,
+        .shape = .{ 128, 256, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F8_E4M3,
+    };
+    const f8e5m2_mat: fitq2.Record = .{
+        .name = "m_fp8e5",
+        .kind = .exact,
+        .layer = 0,
+        .role = "mlp",
+        .rank = 2,
+        .shape = .{ 64, 128, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F8_E5M2,
+    };
+    const f32_mat: fitq2.Record = .{
+        .name = "m_f32",
+        .kind = .exact,
+        .layer = 0,
+        .role = "attn",
+        .rank = 2,
+        .shape = .{ 64, 128, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F32,
+    };
+    const f16_norm: fitq2.Record = .{
+        .name = "n_f16",
+        .kind = .exact,
+        .layer = 0,
+        .role = "norms",
+        .rank = 1,
+        .shape = .{ 256, 1, 1, 1, 1, 1, 1, 1 },
+        .dtype = .F16,
+    };
+    try std.testing.expectEqual(@as(u64, 128 * 256 * 2 + 256), estimateFitq2RecordVram(&f8e4m3_mat));
+    try std.testing.expectEqual(@as(u64, 64 * 128 * 2 + 256), estimateFitq2RecordVram(&f8e5m2_mat));
+    try std.testing.expectEqual(@as(u64, 64 * 128 * 2 + 256), estimateFitq2RecordVram(&f32_mat));
+    try std.testing.expectEqual(@as(u64, 256 * 4 + 256), estimateFitq2RecordVram(&f16_norm));
+}
+
+test "estimateSafetensorsMatBytes includes HI2BLOB7 draft_scale and draft_zp overlays" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const rows: u32 = 128;
+    const cols: u32 = 512;
+    const code_spec = try hi2_v7.codeSpecV7(hi2_v7.V7_DRAFT_U2_CODE_ID);
+    const n_words_total: usize = (rows / hi2_v7.TILE_H_V7) * (cols / hi2_v7.TILE_W_V7) * @as(usize, code_spec.n_words);
+    const codes = try alloc.alloc(u32, n_words_total);
+    defer alloc.free(codes);
+    @memset(codes, 0);
+    const row_sc = try alloc.alloc(f32, rows);
+    defer alloc.free(row_sc);
+    @memset(row_sc, 0.25);
+    const blob = try hi2_v7_loader.buildBlobBytes(alloc, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = hi2_v7.V7_DRAFT_U2_CODE_ID,
+        .codes = codes,
+        .row_scale = row_sc,
+        .rot_in = 128,
+        .rot_out = 1,
+    });
+    defer alloc.free(blob);
+
+    const n_grp = cols / hi2_v7.DRAFT_U2_GROUP_SIZE;
+    const draft_ov = try alloc.alloc(u16, @as(usize, rows) * n_grp);
+    defer alloc.free(draft_ov);
+    @memset(draft_ov, @bitCast(@as(f16, 1.0)));
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir_path, "model.safetensors" });
+    defer alloc.free(st_path);
+    const entries = [_]TestStEntry{
+        .{ .name = "p.hi2v7blob", .dtype = "U8", .shape = &.{blob.len}, .data = blob },
+        .{ .name = "p.hi2v7_draft_scale", .dtype = "F16", .shape = &.{ rows, n_grp }, .data = std.mem.sliceAsBytes(draft_ov) },
+        .{ .name = "p.hi2v7_draft_zp", .dtype = "F16", .shape = &.{ rows, n_grp }, .data = std.mem.sliceAsBytes(draft_ov) },
+    };
+    _ = try writeTestSafetensors(alloc, io, st_path, &entries);
+
+    var sd = try SafetensorsDir.open(alloc, dir_path);
+    defer sd.deinit();
+    var has_fq4 = false;
+    var has_hi2v7 = false;
+    const est = try estimateSafetensorsMatBytes(&sd, "p", rows, cols, 64, &has_fq4, &has_hi2v7);
+    const want_draft_bytes: u64 = 2 * @as(u64, rows) * n_grp * 2;
+    try std.testing.expect(has_hi2v7);
+    try std.testing.expect(est >= blob.len + @as(u64, rows) * 4 + want_draft_bytes + 4096);
+
+    // Also verify draft_u2 blob header alone accounts for draft_scale + draft_zp even if sibling keys are absent.
+    var tmp_no_ov = std.testing.tmpDir(.{});
+    defer tmp_no_ov.cleanup();
+    const dir_no_ov = try tmp_no_ov.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_no_ov);
+    const st_no_ov = try std.fs.path.join(alloc, &.{ dir_no_ov, "model.safetensors" });
+    defer alloc.free(st_no_ov);
+    const entries_no_ov = [_]TestStEntry{
+        .{ .name = "p.hi2v7blob", .dtype = "U8", .shape = &.{blob.len}, .data = blob },
+    };
+    _ = try writeTestSafetensors(alloc, io, st_no_ov, &entries_no_ov);
+    var sd_no_ov = try SafetensorsDir.open(alloc, dir_no_ov);
+    defer sd_no_ov.deinit();
+    has_hi2v7 = false;
+    const est_no_ov = try estimateSafetensorsMatBytes(&sd_no_ov, "p", rows, cols, 64, &has_fq4, &has_hi2v7);
+    try std.testing.expect(has_hi2v7);
+    try std.testing.expect(est_no_ov >= blob.len + @as(u64, rows) * 4 + want_draft_bytes + 4096);
+}
+
 test "glimmer format detection, HI2BLOB7 SafetensorsDir load, and FITQ2 directory load" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const hi2_v7 = @import("../../quant/hi2_v7.zig");
 
     try std.testing.expectEqual(SpecFormat.fitq2_dir, detectSpecFormat("fitq_manifest.json"));
     try std.testing.expectEqual(SpecFormat.fitq2_dir, detectSpecFormat("/models/Muse-Glimmer-1.5-30B-FITQ2-K6/fitq_manifest.json"));
