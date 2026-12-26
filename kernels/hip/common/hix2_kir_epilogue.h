@@ -297,13 +297,7 @@ struct KirStreamPolicy {
 
     __device__ __forceinline__ static kir_u32x4 load_u32x4(G_CPTR(kir_u32x4) __restrict__ p) {
         if constexpr (kUseDlc) {
-            G_CPTR(uint32_t) q = reinterpret_cast<G_CPTR(uint32_t)>(p);
-            return kir_u32x4{
-                kir_load_u32_dlc(q),
-                kir_load_u32_dlc(q + 1),
-                kir_load_u32_dlc(q + 2),
-                kir_load_u32_dlc(q + 3),
-            };
+            return kir_load_u4_dlc(p);
         } else if constexpr (kUseSlc) {
             return kir_load_u32x4_slc(p);
         } else {
@@ -330,13 +324,17 @@ struct KirEpiQuantPack {
     float inv_scale = 1.0f;
 
     __device__ __forceinline__ static int8_t quantize_sym_i8(float v, float inv_sc) {
+        if (!isfinite(v) || !isfinite(inv_sc)) return static_cast<int8_t>(0);
         const float q = rintf(v * inv_sc);
+        if (!isfinite(q)) return static_cast<int8_t>(0);
         const float clamped = (q < -127.0f) ? -127.0f : ((q > 127.0f) ? 127.0f : q);
         return static_cast<int8_t>(static_cast<int32_t>(clamped));
     }
 
     __device__ __forceinline__ static int8_t quantize_nonneg_i8(float v, float inv_sc) {
+        if (!isfinite(v) || !isfinite(inv_sc)) return static_cast<int8_t>(0);
         const float q = rintf(v * inv_sc);
+        if (!isfinite(q)) return static_cast<int8_t>(0);
         const float clamped = (q < 0.0f) ? 0.0f : ((q > 127.0f) ? 127.0f : q);
         return static_cast<int8_t>(static_cast<int32_t>(clamped));
     }
@@ -381,8 +379,12 @@ struct KirEpiBlockLandmarkAccum {
     }
 
     __device__ __forceinline__ static uint16_t compute_sym_scale_f16_bits(float amax, float eps_val) {
-        if (!(amax > 0.0f)) return 0u;
-        const float sc = fmaxf(amax / 127.0f, fmaxf(eps_val * (1.0f / 127.0f), 1e-12f));
+        constexpr float kMinPosF16 = 5.9604644775390625e-8f; // 2^-24 (0x0001)
+        constexpr float kMaxPosF16 = 65504.0f;                // 0x7BFF
+        if (isnan(amax) || !(amax > 0.0f)) return 0u;
+        if (!isfinite(amax)) return f32_to_f16_bits_rn(kMaxPosF16);
+        const float floor_sc = fmaxf(eps_val * (1.0f / 127.0f), kMinPosF16);
+        const float sc = fminf(fmaxf(amax / 127.0f, floor_sc), kMaxPosF16);
         return f32_to_f16_bits_rn(sc);
     }
 

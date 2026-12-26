@@ -577,6 +577,10 @@ __device__ __forceinline__ void kvo1_landmark_update_kv_block_body(const Hix2KvO
         ((args.d_k & 31u) != 0u || (args.d_v & 31u) != 0u)) {
         return;
     }
+    if (args.lm_mode != HIX2_KVO1_LM_MODE_FULL_INT8 &&
+        args.lm_mode != HIX2_KVO1_LM_MODE_SKETCH_CALIB) {
+        return;
+    }
     const bool use_proj = (args.lm_mode == HIX2_KVO1_LM_MODE_SKETCH_CALIB);
     if (use_proj && args.proj_va == 0ull) return;
     if (!use_proj && args.d_lm != args.d_k) return;
@@ -795,6 +799,7 @@ __device__ __forceinline__ void kvo1_landmark_score_i8_body(const Hix2KvO1Landma
 }
 
 __device__ __forceinline__ void kvo1_landmark_topk_select_body(const Hix2KvO1LandmarkTopkArgs& args) {
+    if (blockIdx.x != 0u) return;
     if (args.scores_va == 0ull || args.out_indices_va == 0ull ||
         args.n_blocks == 0u || args.k_select == 0u || args.k_select > HIX2_KVO1_MAX_TOPK) {
         return;
@@ -862,30 +867,42 @@ __device__ __forceinline__ void kvo1_landmark_merge_attn_f16_body(const Hix2KvO1
     const bool ok0 = isfinite(lse0);
     const bool ok1 = isfinite(lse1);
 
-    float w0 = 1.0f;
-    float w1 = 0.0f;
-    float out_lse = lse0;
     if (ok0 && ok1) {
         const float eps = fmaxf(args.eps, 1e-12f);
         const float m = fmaxf(lse0, lse1);
         const float e0 = kvo1_exp_f32(lse0 - m);
         const float e1 = kvo1_exp_f32(lse1 - m);
         const float denom = fmaxf(e0 + e1, eps);
-        w0 = e0 / denom;
-        w1 = e1 / denom;
-        out_lse = m + logf(denom);
-    } else if (!ok0 && ok1) {
-        w0 = 0.0f;
-        w1 = 1.0f;
-        out_lse = lse1;
-    }
-
-    if (tid == 0u && args.out_lse_va != 0ull) {
-        reinterpret_cast<G_PTR(float)>(args.out_lse_va)[q_h] = out_lse;
-    }
-    for (uint32_t j = tid; j < args.d_v; j += static_cast<uint32_t>(kKvO1LmMergeThreads)) {
-        const float v = w0 * f16_bits_to_f32(o0[j]) + w1 * f16_bits_to_f32(o1[j]);
-        out_o[j] = f32_to_f16_bits_rn(v);
+        const float w0 = e0 / denom;
+        const float w1 = e1 / denom;
+        if (tid == 0u && args.out_lse_va != 0ull) {
+            reinterpret_cast<G_PTR(float)>(args.out_lse_va)[q_h] = m + logf(denom);
+        }
+        for (uint32_t j = tid; j < args.d_v; j += static_cast<uint32_t>(kKvO1LmMergeThreads)) {
+            const float v = w0 * f16_bits_to_f32(o0[j]) + w1 * f16_bits_to_f32(o1[j]);
+            out_o[j] = f32_to_f16_bits_rn(v);
+        }
+    } else if (ok0) {
+        if (tid == 0u && args.out_lse_va != 0ull) {
+            reinterpret_cast<G_PTR(float)>(args.out_lse_va)[q_h] = lse0;
+        }
+        for (uint32_t j = tid; j < args.d_v; j += static_cast<uint32_t>(kKvO1LmMergeThreads)) {
+            out_o[j] = o0[j];
+        }
+    } else if (ok1) {
+        if (tid == 0u && args.out_lse_va != 0ull) {
+            reinterpret_cast<G_PTR(float)>(args.out_lse_va)[q_h] = lse1;
+        }
+        for (uint32_t j = tid; j < args.d_v; j += static_cast<uint32_t>(kKvO1LmMergeThreads)) {
+            out_o[j] = o1[j];
+        }
+    } else {
+        if (tid == 0u && args.out_lse_va != 0ull) {
+            reinterpret_cast<G_PTR(float)>(args.out_lse_va)[q_h] = -INFINITY;
+        }
+        for (uint32_t j = tid; j < args.d_v; j += static_cast<uint32_t>(kKvO1LmMergeThreads)) {
+            out_o[j] = 0u;
+        }
     }
 }
 

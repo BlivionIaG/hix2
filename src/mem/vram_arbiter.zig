@@ -238,7 +238,13 @@ pub const SharedStagingRing = struct {
 
     pub fn tryAcquire(self: *SharedStagingRing, lane: hal.SdmaLane, bytes: u64) bool {
         if (bytes == 0) return true;
-        const total_after = std.math.add(u64, self.inFlightTotal(), bytes) catch return false;
+        const total_after = std.math.add(u64, self.inFlightTotal(), bytes) catch {
+            switch (lane) {
+                .bulk => self.bulk_rejected += 1,
+                .prefetch => self.prefetch_rejected += 1,
+            }
+            return false;
+        };
         if (total_after > self.capacity_bytes) {
             switch (lane) {
                 .bulk => self.bulk_rejected += 1,
@@ -316,12 +322,12 @@ pub const SdmaPriorityArbiter = struct {
 
     pub fn nextDispatch(self: *SdmaPriorityArbiter) ?hal.SdmaCopyOpts {
         if (self.pending_bulk == 0 and self.pending_prefetch == 0) return null;
+        const max_bulk: u32 = @max(self.max_consecutive_bulk, 1);
 
-        // Anti-starvation: after `max_consecutive_bulk` bulk grants, yield once to a waiting prefetch.
+        // Anti-starvation: after `max_bulk` consecutive bulk grants, yield once to a waiting prefetch.
         if (self.pending_prefetch > 0 and
             self.pending_bulk > 0 and
-            self.max_consecutive_bulk > 0 and
-            self.consecutive_bulk >= self.max_consecutive_bulk)
+            self.consecutive_bulk >= max_bulk)
         {
             self.pending_prefetch -= 1;
             self.consecutive_bulk = 0;
@@ -464,4 +470,21 @@ test "SdmaPriorityArbiter prioritizes bulk KV fetches without starving prefetch"
     try std.testing.expectEqual(@as(u64, 10), q.dispatched_bulk);
     try std.testing.expectEqual(@as(u64, 3), q.dispatched_prefetch);
     try std.testing.expectEqual(@as(u64, 2), q.anti_starvation_grants);
+
+    // Overflowing tryAcquire increments the lane rejection counter instead of silently returning false.
+    var ring = try SharedStagingRing.init(32 * 1024 * 1024);
+    try std.testing.expect(!ring.tryAcquire(.bulk, std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(u64, 1), ring.bulk_rejected);
+    try std.testing.expect(!ring.tryAcquire(.prefetch, std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(u64, 1), ring.prefetch_rejected);
+
+    // max_consecutive_bulk == 0 clamps cleanly to 1 so waiting prefetch still never starves.
+    var q0 = SdmaPriorityArbiter{ .max_consecutive_bulk = 0 };
+    q0.enqueue(.bulk);
+    q0.enqueue(.bulk);
+    q0.enqueue(.prefetch);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, q0.nextDispatch().?.lane);
+    try std.testing.expectEqual(hal.SdmaLane.prefetch, q0.nextDispatch().?.lane);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, q0.nextDispatch().?.lane);
+    try std.testing.expectEqual(@as(u64, 1), q0.anti_starvation_grants);
 }

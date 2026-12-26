@@ -5587,20 +5587,28 @@ pub const Tier1LandmarkMode = enum(u32) {
 };
 
 fn quantizeSymI8Scalar(v: f32, inv_sc: f32) i8 {
+    if (!std.math.isFinite(v) or !std.math.isFinite(inv_sc)) return 0;
     const q = @round(v * inv_sc);
+    if (!std.math.isFinite(q)) return 0;
     const clamped = std.math.clamp(q, -127.0, 127.0);
     return @intFromFloat(clamped);
 }
 
 fn quantizeNonNegI8Scalar(v: f32, inv_sc: f32) i8 {
+    if (!std.math.isFinite(v) or !std.math.isFinite(inv_sc)) return 0;
     const q = @round(v * inv_sc);
+    if (!std.math.isFinite(q)) return 0;
     const clamped = std.math.clamp(q, 0.0, 127.0);
     return @intFromFloat(clamped);
 }
 
 fn computeSymScaleF16Bits(amax: f32, eps: f32) u16 {
-    if (!(amax > 0.0)) return 0;
-    const sc = @max(amax / 127.0, @max(eps * (1.0 / 127.0), 1e-12));
+    const min_pos_f16: f32 = 5.9604644775390625e-8; // 2^-24 (0x0001)
+    const max_pos_f16: f32 = 65504.0; // 0x7BFF
+    if (std.math.isNan(amax) or !(amax > 0.0)) return 0;
+    if (!std.math.isFinite(amax)) return @bitCast(@as(f16, max_pos_f16));
+    const floor_sc = @max(eps * (1.0 / 127.0), min_pos_f16);
+    const sc = @min(@max(amax / 127.0, floor_sc), max_pos_f16);
     return @bitCast(@as(f16, @floatCast(sc)));
 }
 
@@ -5833,30 +5841,41 @@ pub const Tier1LandmarkTable = struct {
         if (kv_mode != KV_MODE_FP16 and kv_mode != KV_MODE_INT8_PER32 and kv_mode != KV_MODE_INT8_PLANAR_SYM) {
             return error.InvalidKvMode;
         }
+        if (kv_mode != KV_MODE_FP16 and ((self.d_k & 31) != 0 or (d_v & 31) != 0)) {
+            return error.UnalignedInt8HeadDim;
+        }
         const is_planar = (kv_mode == KV_MODE_INT8_PLANAR_SYM);
         const k_groups = self.d_k >> 5;
         const v_groups = d_v >> 5;
         const k_rec_bytes: usize = if (kv_mode == KV_MODE_FP16)
-            self.d_k * 2
+            try std.math.mul(usize, self.d_k, 2)
         else if (is_planar)
             self.d_k
         else
-            self.d_k + k_groups * 4;
+            try std.math.add(usize, self.d_k, try std.math.mul(usize, k_groups, 4));
         const v_rec_bytes: usize = if (kv_mode == KV_MODE_FP16)
-            d_v * 2
+            try std.math.mul(usize, d_v, 2)
         else if (is_planar)
             d_v
         else
-            d_v + v_groups * 4;
-        const pool_recs = self.n_kv_heads * block_size;
-        const k_data_bytes = pool_recs * k_rec_bytes;
-        const k_pool_blk_bytes = if (is_planar) k_data_bytes + pool_recs * k_groups * 2 else k_data_bytes;
-        const v_pool_blk_bytes: usize = if (d_v > 0)
-            (if (is_planar) pool_recs * v_rec_bytes + pool_recs * v_groups * 2 else pool_recs * v_rec_bytes)
+            try std.math.add(usize, d_v, try std.math.mul(usize, v_groups, 4));
+        const pool_recs = try std.math.mul(usize, self.n_kv_heads, block_size);
+        const k_data_bytes = try std.math.mul(usize, pool_recs, k_rec_bytes);
+        const k_pool_blk_bytes = if (is_planar)
+            try std.math.add(usize, k_data_bytes, try std.math.mul(usize, pool_recs, try std.math.mul(usize, k_groups, 2)))
         else
-            0;
-        const k_blk_base = block_idx * (k_pool_blk_bytes + v_pool_blk_bytes);
-        if (k_blk_base + k_pool_blk_bytes > k_pool_bytes.len) return error.BufferTooSmall;
+            k_data_bytes;
+        const v_pool_blk_bytes: usize = if (d_v > 0) blk_v: {
+            const v_data_bytes = try std.math.mul(usize, pool_recs, v_rec_bytes);
+            break :blk_v if (is_planar)
+                try std.math.add(usize, v_data_bytes, try std.math.mul(usize, pool_recs, try std.math.mul(usize, v_groups, 2)))
+            else
+                v_data_bytes;
+        } else 0;
+        const total_blk_bytes = try std.math.add(usize, k_pool_blk_bytes, v_pool_blk_bytes);
+        const k_blk_base = try std.math.mul(usize, block_idx, total_blk_bytes);
+        const k_blk_end = try std.math.add(usize, k_blk_base, k_pool_blk_bytes);
+        if (k_blk_end > k_pool_bytes.len) return error.BufferTooSmall;
 
         const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(n_tokens));
         var mean_k: [MAX_HEAD_DIM]f32 = undefined;
@@ -6034,29 +6053,31 @@ pub const Tier1LandmarkTable = struct {
         std.debug.assert(o0.len == o1.len and o0.len == out_o.len);
         const ok0 = std.math.isFinite(lse0);
         const ok1 = std.math.isFinite(lse1);
-        var w0: f32 = 1.0;
-        var w1: f32 = 0.0;
-        var out_lse: f32 = lse0;
         if (ok0 and ok1) {
             const safe_eps = @max(eps, 1e-12);
             const m = @max(lse0, lse1);
             const e0 = @exp(lse0 - m);
             const e1 = @exp(lse1 - m);
             const denom = @max(e0 + e1, safe_eps);
-            w0 = e0 / denom;
-            w1 = e1 / denom;
-            out_lse = m + @log(denom);
-        } else if (!ok0 and ok1) {
-            w0 = 0.0;
-            w1 = 1.0;
-            out_lse = lse1;
+            const w0 = e0 / denom;
+            const w1 = e1 / denom;
+            for (o0, o1, out_o) |a_bits, b_bits, *dst| {
+                const a: f32 = @floatCast(@as(f16, @bitCast(a_bits)));
+                const b: f32 = @floatCast(@as(f16, @bitCast(b_bits)));
+                dst.* = @bitCast(@as(f16, @floatCast(w0 * a + w1 * b)));
+            }
+            return m + @log(denom);
         }
-        for (o0, o1, out_o) |a_bits, b_bits, *dst| {
-            const a: f32 = @floatCast(@as(f16, @bitCast(a_bits)));
-            const b: f32 = @floatCast(@as(f16, @bitCast(b_bits)));
-            dst.* = @bitCast(@as(f16, @floatCast(w0 * a + w1 * b)));
+        if (ok0) {
+            @memcpy(out_o, o0);
+            return lse0;
         }
-        return out_lse;
+        if (ok1) {
+            @memcpy(out_o, o1);
+            return lse1;
+        }
+        @memset(out_o, 0);
+        return -std.math.inf(f32);
     }
 };
 
@@ -6134,4 +6155,63 @@ test "Tier1LandmarkTable ABI sizes, FULL_INT8/SKETCH_CALIB update/score/topk/mer
     const lse_pass = Tier1LandmarkTable.mergeAttentionF16(&o0, 1.5, &o1, -std.math.inf(f32), &om, 1e-6);
     try std.testing.expectEqual(@as(f32, 1.5), lse_pass);
     try std.testing.expectEqualSlices(u16, &o0, &om);
+}
+
+test "Tier1LandmarkTable edge-case hardening: NaN/Inf quantize, f16 scale clamp, masked merge, align/overflow" {
+    // 1. NaN and +/-Inf return 0 in symmetric and non-negative INT8 quantizers.
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        try std.testing.expectEqual(@as(i8, 0), quantizeSymI8Scalar(bad, 1.0));
+        try std.testing.expectEqual(@as(i8, 0), quantizeNonNegI8Scalar(bad, 1.0));
+    }
+    try std.testing.expectEqual(@as(i8, 0), quantizeSymI8Scalar(1.0, std.math.inf(f32)));
+    try std.testing.expectEqual(@as(i8, 0), quantizeNonNegI8Scalar(1.0, std.math.nan(f32)));
+
+    // 2. FP16 landmark scale guards NaN, +Inf, overflow > 65504*127, and subnormal underflow < 3e-6.
+    try std.testing.expectEqual(@as(u16, 0), computeSymScaleF16Bits(0.0, 1e-6));
+    try std.testing.expectEqual(@as(u16, 0), computeSymScaleF16Bits(std.math.nan(f32), 1e-6));
+    try std.testing.expectEqual(@as(u16, 0x7BFF), computeSymScaleF16Bits(std.math.inf(f32), 1e-6));
+    try std.testing.expectEqual(@as(u16, 0x7BFF), computeSymScaleF16Bits(1.0e8, 1e-6)); // > 65504 * 127
+    const tiny_bits = computeSymScaleF16Bits(1.0e-7, 1e-6); // 0 < amax < 3e-6
+    try std.testing.expectEqual(@as(u16, 0x0001), tiny_bits);
+    const tiny_f32: f32 = @floatCast(@as(f16, @bitCast(tiny_bits)));
+    try std.testing.expect(tiny_f32 > 0.0 and std.math.isFinite(tiny_f32));
+
+    // 3. Masked-out tier containing NaN/Inf must NEVER poison active tier output.
+    const nan_h: u16 = 0x7E00;
+    const inf_h: u16 = 0x7C00;
+    const poisoned = [_]u16{ nan_h, inf_h };
+    const clean = [_]u16{ @bitCast(@as(f16, 2.5)), @bitCast(@as(f16, -1.25)) };
+    var out_o: [2]u16 = undefined;
+
+    const l0 = Tier1LandmarkTable.mergeAttentionF16(&clean, 3.0, &poisoned, -std.math.inf(f32), &out_o, 1e-6);
+    try std.testing.expectEqual(@as(f32, 3.0), l0);
+    try std.testing.expectEqualSlices(u16, &clean, &out_o);
+
+    const l1 = Tier1LandmarkTable.mergeAttentionF16(&poisoned, std.math.nan(f32), &clean, -0.5, &out_o, 1e-6);
+    try std.testing.expectEqual(@as(f32, -0.5), l1);
+    try std.testing.expectEqualSlices(u16, &clean, &out_o);
+
+    const l_none = Tier1LandmarkTable.mergeAttentionF16(&poisoned, -std.math.inf(f32), &poisoned, std.math.nan(f32), &out_o, 1e-6);
+    try std.testing.expectEqual(-std.math.inf(f32), l_none);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 0, 0 }, &out_o);
+
+    // 4. INT8 alignment check and checked block_idx multiplication overflow.
+    const alloc = std.testing.allocator;
+    var unaligned_tbl = try Tier1LandmarkTable.init(alloc, .full_int8, 1, 1, 36, 36, false);
+    defer unaligned_tbl.deinit();
+    var dummy: [256]u8 = @splat(0);
+    try std.testing.expectError(
+        error.UnalignedInt8HeadDim,
+        unaligned_tbl.updateFromKvBlockBytes(0, &dummy, 0, 1, 16, 0, KV_MODE_INT8_PER32),
+    );
+    var aligned_tbl = try Tier1LandmarkTable.init(alloc, .full_int8, 1, 1, 32, 32, false);
+    defer aligned_tbl.deinit();
+    try std.testing.expectError(
+        error.UnalignedInt8HeadDim,
+        aligned_tbl.updateFromKvBlockBytes(0, &dummy, 0, 1, 16, 12, KV_MODE_INT8_PLANAR_SYM),
+    );
+    try std.testing.expectError(
+        error.Overflow,
+        aligned_tbl.updateFromKvBlockBytes(0, &dummy, std.math.maxInt(usize), 1, 16, 0, KV_MODE_FP16),
+    );
 }
