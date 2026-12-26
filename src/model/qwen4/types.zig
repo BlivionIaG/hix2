@@ -486,6 +486,9 @@ pub const Qwen4Kernels = struct {
     // HI2 v7.0 (`HI2BLOB7`) kernels (`hi2_v7.hsaco` / `hi2_v7.metallib`, optional)
     hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     moe_adaptive_skip: ?hal.KernelDesc = null,
+    /// True when loaded via `loadQwen4KernelsMetal` (subset of kernels populated;
+    /// full PLE/GDN/QSA/MoE forward fails closed until remaining Metal kernels land).
+    is_metal: bool = false,
 };
 
 pub const FitqCodeKernels = struct {
@@ -832,6 +835,7 @@ fn loadQwen4KernelsMetal(
     k.v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128");
     k.fitq2 = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
     k.hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir);
+    k.is_metal = true;
     return k;
 }
 
@@ -3143,6 +3147,7 @@ test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm,
     defer std.testing.allocator.free(dir_path);
 
     const k = try loadQwen4KernelsForDev(std.testing.allocator, std.testing.io, dev, dir_path, 0);
+    try std.testing.expect(k.is_metal);
     try std.testing.expect(k.hi2_v7 != null);
     try std.testing.expect(k.hi2_v7.?.is_metal);
     try std.testing.expect(k.hi2_v7.?.unrot_out_128 != null);

@@ -27,6 +27,12 @@
 #ifndef HIX2_QWEN4_ROUTER_ALPHA_K_MASK
 #define HIX2_QWEN4_ROUTER_ALPHA_K_MASK 0x00FFFF00u
 #endif
+#ifndef HIX2_QSA_ATTN_SPARSE_BIT
+#define HIX2_QSA_ATTN_SPARSE_BIT (1u << 0)
+#endif
+#ifndef HIX2_QSA_ATTN_BIDIR_BIT
+#define HIX2_QSA_ATTN_BIDIR_BIT (1u << 1)
+#endif
 
 // Exact ABI mirrors of abi/qwen4/hix2_qwen4_abi.h (guarded against unguarded <stdint.h> in Metal).
 struct Hix2Qwen4EmbedInt8Args {
@@ -912,11 +918,30 @@ kernel void hix2_qwen4_qsa_attn_f16(
     threadgroup float s_red[8];
     const uint t = bg.x;
     const uint kh = bg.y;
-    if (t >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u || args.kv_mode != HIX2_KV_MODE_FP16) return;
+    if (t >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
+        args.num_kv_heads == 0u || args.block_size == 0u || args.kv_mode != HIX2_KV_MODE_FP16) return;
+
+    const bool is_bidir = (args.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+    const uint p = (is_bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
+    const uint causal_end = min(p + 1u, args.seq_len_total);
+    const bool is_sp = (args.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u;
+    const uint R = args.compress_ratio;
+    if (is_sp && (R == 0u || args.sel_blocks_va == 0ull || args.sel_counts_va == 0ull)) return;
+
+    const uint n_sel = is_sp ? reinterpret_cast<const device uint32_t*>(args.sel_counts_va)[t] : 0u;
+    const device uint32_t* sb = is_sp
+        ? (reinterpret_cast<const device uint32_t*>(args.sel_blocks_va) + uint64_t(t) * args.max_sel_blocks)
+        : nullptr;
+    const uint sel_items = is_sp ? (n_sel * R) : 0u;
+    const uint tail_start = is_sp ? (((p + 1u) / R) * R) : 0u;
+    const uint tail_len = (is_sp && causal_end > tail_start) ? (causal_end - tail_start) : 0u;
+    const uint total_items = is_sp ? (sel_items + tail_len) : causal_end;
+
     const uint gqa = args.num_q_heads / args.num_kv_heads;
-    const uint pos = args.pos_start + t;
-    const uint seq_lim = min(pos + 1u, args.seq_len_total);
     const device uint32_t* bt = reinterpret_cast<const device uint32_t*>(args.block_table_va);
+    const device int32_t* kv_res = (args.kv_res_va != 0ull)
+        ? reinterpret_cast<const device int32_t*>(args.kv_res_va)
+        : nullptr;
     const uint64_t pool_stride = uint64_t(args.num_kv_heads) * args.block_size * 256u;
 
     for (uint qg = 0u; qg < gqa; ++qg) {
@@ -926,18 +951,33 @@ kernel void hix2_qwen4_qsa_attn_f16(
         float m_cur = -1.0e30f;
         float l_cur = 0.0f;
         float o_cur = 0.0f;
-        for (uint kp = 0u; kp < seq_lim; ++kp) {
-            const uint32_t blk = bt[kp / args.block_size];
+        for (uint idx = 0u; idx < total_items; ++idx) {
+            uint kp = idx;
+            if (is_sp) {
+                if (idx < sel_items) {
+                    const uint s_i = idx / R;
+                    const uint u = idx - s_i * R;
+                    kp = sb[s_i] * R + u;
+                    if (kp > p || kp >= args.seq_len_total) continue;
+                } else {
+                    kp = tail_start + (idx - sel_items);
+                }
+            }
+            uint32_t blk = bt[kp / args.block_size];
+            if (kv_res != nullptr) {
+                const int32_t mapped = kv_res[blk];
+                blk = (mapped >= 0) ? uint32_t(mapped) : 0u;
+            }
             const uint32_t slot = kp % args.block_size;
             const uint64_t kv_off = uint64_t(blk) * 2u * pool_stride + (uint64_t(kh) * args.block_size + slot) * 256u;
             const device uint16_t* k_row = reinterpret_cast<const device uint16_t*>(args.kv_pool_va) + kv_off;
             const device uint16_t* v_row = k_row + pool_stride;
             const float dot_qk = q4_block_sum_256(qv * hix2_h_bits2f(k_row[tid]), tid, s_red) * args.attn_scale;
             const float m_new = max(m_cur, dot_qk);
-            const float alpha = exp(m_cur - m_new);
-            const float p = exp(dot_qk - m_new);
-            l_cur = l_cur * alpha + p;
-            o_cur = o_cur * alpha + p * hix2_h_bits2f(v_row[tid]);
+            const float alpha = (m_cur > -1.0e29f) ? exp(m_cur - m_new) : 0.0f;
+            const float p_w = exp(dot_qk - m_new);
+            l_cur = l_cur * alpha + p_w;
+            o_cur = o_cur * alpha + p_w * hix2_h_bits2f(v_row[tid]);
             m_cur = m_new;
         }
         const float gate_v = 1.0f / (1.0f + exp(-hix2_h_bits2f(reinterpret_cast<const device uint16_t*>(args.gate_va)[q_off + tid])));

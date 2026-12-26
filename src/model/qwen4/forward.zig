@@ -4795,6 +4795,7 @@ pub fn submitLayerPle(
     verify_opt: ?VerifyBatchOpts,
     ple_pre_staged: bool,
 ) !void {
+    if (rk.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     const pw = &(lw.ple orelse return);
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
@@ -4995,6 +4996,7 @@ pub fn submitLayerGdn(
     graph_cap: ?*aql_graph.AqlGraph,
     verify_opt: ?VerifyBatchOpts,
 ) !void {
+    if (rk.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     const mc = &self.w.mc;
     const sh = rk.w.sh;
     const H: u32 = mc.hidden_size;
@@ -5715,6 +5717,7 @@ pub fn submitLayerQsa(
     verify_opt: ?VerifyBatchOpts,
     qsa_stage_counts: ?qsa_kvstream_mod.QsaKvStream.StageCounts,
 ) !void {
+    if (rk.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     const mc = &self.w.mc;
     const sh = rk.w.sh;
     const H: u32 = mc.hidden_size;
@@ -8159,6 +8162,7 @@ pub fn submitLayerMoe(
     io_slot: u8,
     is_verify: bool,
 ) !NextHcReady {
+    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     var state = try submitLayerMoePreRouter(self, l, m_tot, w, emit_phase, graph0, false);
     const paged_res: PagedExpertsResult = if (self.w.expert_pager != null)
         try preparePagedLayerExperts(self, l, m_tot, w, is_verify, &state)
@@ -9037,6 +9041,7 @@ pub fn forwardBatchSubmitAsync(
     items: []const types.BatchSeqItem,
     out_tokens: []u32,
 ) !BatchSubmitOut {
+    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     var out = BatchSubmitOut{};
     try forwardBatchImpl(self, items, out_tokens, null, &out);
     return out;
@@ -9132,6 +9137,7 @@ pub fn forwardBatch(
     items: []const types.BatchSeqItem,
     out_tokens: []u32,
 ) !void {
+    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     return forwardBatchImpl(self, items, out_tokens, null, null);
 }
 
@@ -9140,6 +9146,7 @@ pub fn forwardBatchVerify(
     items: []const types.BatchSeqItem,
     verify: VerifyBatchOpts,
 ) !void {
+    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     return forwardBatchImpl(self, items, &.{}, verify, null);
 }
 
