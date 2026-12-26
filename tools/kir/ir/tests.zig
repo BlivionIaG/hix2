@@ -241,6 +241,42 @@ test "validator rejects non-progressing and non-constant loop steps" {
         defer k.deinit(allocator);
         try std.testing.expectError(error.InvalidLoopStep, k.validate());
     }
+
+    // 5) u32 wrapping step (0xffffffffu + 1u == 0u).
+    {
+        var b = ast.Builder.init(allocator, "bad_loop_u32_wrap", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("i", .u32);
+        const step = try b.bin(.add, try b.constU32(0xffff_ffff), try b.constU32(1));
+        const lp = try b.loop(iv, try b.constU32(0), try b.constU32(32), step, &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLoopStep, k.validate());
+    }
+
+    // 6) i32 overflowing step (INT32_MAX + 1).
+    {
+        var b = ast.Builder.init(allocator, "bad_loop_i32_overflow", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("i", .i32);
+        const step = try b.bin(.add, try b.constI32(std.math.maxInt(i32)), try b.constI32(1));
+        const lp = try b.loop(iv, try b.constI32(0), try b.constI32(32), step, &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLoopStep, k.validate());
+    }
+
+    // 7) u32 shift wrapping to 0 (0x80000000u << 1u == 0u).
+    {
+        var b = ast.Builder.init(allocator, "bad_loop_u32_shl_wrap", 32);
+        defer b.deinit();
+        const iv = try b.addLoopIterVar("i", .u32);
+        const step = try b.bin(.shl, try b.constU32(0x8000_0000), try b.constU32(1));
+        const lp = try b.loop(iv, try b.constU32(0), try b.constU32(32), step, &.{});
+        var k = try b.finish(&.{lp});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidLoopStep, k.validate());
+    }
 }
 
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {

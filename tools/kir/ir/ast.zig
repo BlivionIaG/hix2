@@ -561,7 +561,10 @@ pub const Kernel = struct {
                     if ((try self.validateExpr(lp.stop, defined)) != iv.dtype) return error.TypeMismatch;
                     if ((try self.validateExpr(lp.step, defined)) != iv.dtype) return error.TypeMismatch;
                     const step_val = self.evalConstInt(lp.step, 0) orelse return error.InvalidLoopStep;
-                    if (step_val <= 0) return error.InvalidLoopStep;
+                    switch (step_val) {
+                        .u32 => |v| if (iv.dtype != .u32 or v == 0) return error.InvalidLoopStep,
+                        .i32 => |v| if (iv.dtype != .i32 or v <= 0) return error.InvalidLoopStep,
+                    }
                     const was_set = defined.isSet(lp.iter_var);
                     defined.set(lp.iter_var);
                     defer if (!was_set) defined.unset(lp.iter_var);
@@ -575,36 +578,82 @@ pub const Kernel = struct {
             }
         }
     }
-    fn evalConstInt(self: *const Kernel, id: ExprId, depth: u8) ?i64 {
+    const ConstInt = union(enum) {
+        u32: u32,
+        i32: i32,
+    };
+
+    fn evalConstInt(self: *const Kernel, id: ExprId, depth: u8) ?ConstInt {
         if (depth > 16 or id >= self.exprs.len) return null;
         return switch (self.exprs[id]) {
-            .const_u32 => |v| @as(i64, v),
-            .const_i32 => |v| @as(i64, v),
+            .const_u32 => |v| .{ .u32 = v },
+            .const_i32 => |v| .{ .i32 = v },
             .neg => |inner| blk: {
                 const v = self.evalConstInt(inner, depth + 1) orelse return null;
-                break :blk std.math.negate(v) catch null;
+                break :blk switch (v) {
+                    .i32 => |iv| .{ .i32 = std.math.negate(iv) catch return null },
+                    .u32 => null,
+                };
             },
             .cast => |c| blk: {
                 const v = self.evalConstInt(c.value, depth + 1) orelse return null;
                 break :blk switch (c.dtype) {
-                    .i32 => @as(i64, @as(i32, @truncate(v))),
-                    .u32 => @as(i64, @as(u32, @truncate(@as(u64, @bitCast(v))))),
+                    .i32 => .{ .i32 = switch (v) {
+                        .i32 => |iv| iv,
+                        .u32 => |uv| @bitCast(uv),
+                    } },
+                    .u32 => .{ .u32 = switch (v) {
+                        .u32 => |uv| uv,
+                        .i32 => |iv| @bitCast(iv),
+                    } },
                     else => null,
                 };
             },
             .bin => |b| blk: {
                 const l = self.evalConstInt(b.lhs, depth + 1) orelse return null;
                 const r = self.evalConstInt(b.rhs, depth + 1) orelse return null;
-                break :blk switch (b.op) {
-                    .add => std.math.add(i64, l, r) catch null,
-                    .sub => std.math.sub(i64, l, r) catch null,
-                    .mul => std.math.mul(i64, l, r) catch null,
-                    .div => if (r == 0) null else std.math.divTrunc(i64, l, r) catch null,
-                    .mod => if (r == 0) null else std.math.rem(i64, l, r) catch null,
-                    .shl => if (r < 0 or r >= 63) null else std.math.shlExact(i64, l, @intCast(r)) catch null,
-                    .shr => if (r < 0 or r >= 63) null else (l >> @intCast(r)),
-                    else => null,
-                };
+                switch (l) {
+                    .u32 => |lv| {
+                        const rv = switch (r) {
+                            .u32 => |x| x,
+                            .i32 => return null,
+                        };
+                        const res: u32 = switch (b.op) {
+                            .add => lv +% rv,
+                            .sub => lv -% rv,
+                            .mul => lv *% rv,
+                            .div => if (rv == 0) return null else lv / rv,
+                            .mod => if (rv == 0) return null else lv % rv,
+                            .bit_and => lv & rv,
+                            .bit_or => lv | rv,
+                            .bit_xor => lv ^ rv,
+                            .shl => if (rv >= 32) return null else lv << @intCast(rv),
+                            .shr => if (rv >= 32) return null else lv >> @intCast(rv),
+                            else => return null,
+                        };
+                        break :blk .{ .u32 = res };
+                    },
+                    .i32 => |lv| {
+                        const rv = switch (r) {
+                            .i32 => |x| x,
+                            .u32 => return null,
+                        };
+                        const res: i32 = switch (b.op) {
+                            .add => std.math.add(i32, lv, rv) catch return null,
+                            .sub => std.math.sub(i32, lv, rv) catch return null,
+                            .mul => std.math.mul(i32, lv, rv) catch return null,
+                            .div => if (rv == 0) return null else std.math.divTrunc(i32, lv, rv) catch return null,
+                            .mod => if (rv == 0 or (lv == std.math.minInt(i32) and rv == -1)) return null else std.math.rem(i32, lv, rv) catch return null,
+                            .bit_and => lv & rv,
+                            .bit_or => lv | rv,
+                            .bit_xor => lv ^ rv,
+                            .shl => if (lv < 0 or rv < 0 or rv >= 32) return null else std.math.shlExact(i32, lv, @intCast(rv)) catch return null,
+                            .shr => if (lv < 0 or rv < 0 or rv >= 32) return null else lv >> @intCast(rv),
+                            else => return null,
+                        };
+                        break :blk .{ .i32 = res };
+                    },
+                }
             },
             else => null,
         };
