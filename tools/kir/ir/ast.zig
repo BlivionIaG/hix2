@@ -1,0 +1,798 @@
+//! Compact typed Wave32 / SIMD32 Micro-Kernel IR AST and validator.
+//!
+//! Zero runtime dependencies: this module is build/test-time only and lowers a
+//! single kernel definition deterministically to both AMD Wave32 HIP C++
+//! (`emit_hip.zig`) and Apple Metal 4 SIMD32 MSL (`emit_metal.zig`).
+
+const std = @import("std");
+
+pub const wave_size: u32 = 32;
+
+pub const DType = enum {
+    f16,
+    f32,
+    i32,
+    u32,
+    bool,
+
+    /// Compute dtype produced when loading from storage of this dtype.
+    /// FP16 buffers widen to FP32 on load and round-to-nearest-even on store.
+    pub fn computeType(self: DType) DType {
+        return switch (self) {
+            .f16 => .f32,
+            else => self,
+        };
+    }
+
+    pub fn isInt(self: DType) bool {
+        return self == .i32 or self == .u32;
+    }
+
+    pub fn isNumeric(self: DType) bool {
+        return self == .f32 or self == .i32 or self == .u32;
+    }
+};
+
+pub const CachePolicy = enum {
+    cached,
+    nontemporal,
+    dlc,
+};
+
+pub const ParamKind = enum {
+    scalar,
+    ptr_const,
+    ptr_mut,
+};
+
+pub const Dim = enum {
+    x,
+    y,
+    z,
+
+    pub fn suffix(self: Dim) []const u8 {
+        return switch (self) {
+            .x => "x",
+            .y => "y",
+            .z => "z",
+        };
+    }
+};
+
+pub const BinOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    mod,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    shr,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    logical_and,
+    logical_or,
+
+    pub fn symbol(self: BinOp) []const u8 {
+        return switch (self) {
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .mod => "%",
+            .bit_and => "&",
+            .bit_or => "|",
+            .bit_xor => "^",
+            .shl => "<<",
+            .shr => ">>",
+            .eq => "==",
+            .ne => "!=",
+            .lt => "<",
+            .le => "<=",
+            .gt => ">",
+            .ge => ">=",
+            .logical_and => "&&",
+            .logical_or => "||",
+        };
+    }
+};
+
+pub const ExprId = u32;
+pub const StmtId = u32;
+pub const VarId = u32;
+pub const ParamId = u32;
+pub const LdsId = u32;
+
+pub const Param = struct {
+    name: []const u8,
+    kind: ParamKind,
+    dtype: DType,
+};
+
+pub const LdsDecl = struct {
+    name: []const u8,
+    dtype: DType,
+    count: u32,
+};
+
+pub const VarDecl = struct {
+    name: []const u8,
+    dtype: DType,
+    is_mut: bool,
+    is_loop_iter: bool = false,
+};
+
+pub const Expr = union(enum) {
+    param: ParamId,
+    const_f32: f32,
+    const_u32: u32,
+    const_i32: i32,
+    const_bool: bool,
+    var_ref: VarId,
+    tid: Dim,
+    lane_id: void,
+    wave_id: void,
+    block_id: Dim,
+    load_global: struct {
+        param: ParamId,
+        index: ExprId,
+        cache_policy: CachePolicy,
+    },
+    load_lds: struct {
+        lds: LdsId,
+        index: ExprId,
+    },
+    wave_sum: ExprId,
+    wave_max: ExprId,
+    lane_shuffle_xor: struct {
+        value: ExprId,
+        mask: u32,
+    },
+    fma: struct {
+        a: ExprId,
+        b: ExprId,
+        c: ExprId,
+    },
+    rsqrt: ExprId,
+    exp: ExprId,
+    silu: ExprId,
+    cos: ExprId,
+    sin: ExprId,
+    neg: ExprId,
+    cast: struct {
+        dtype: DType,
+        value: ExprId,
+    },
+    bin: struct {
+        op: BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+};
+
+pub const Stmt = union(enum) {
+    decl_var: struct {
+        var_id: VarId,
+        init: ExprId,
+    },
+    assign: struct {
+        var_id: VarId,
+        value: ExprId,
+    },
+    store_global: struct {
+        param: ParamId,
+        index: ExprId,
+        value: ExprId,
+        cache_policy: CachePolicy,
+    },
+    store_lds: struct {
+        lds: LdsId,
+        index: ExprId,
+        value: ExprId,
+    },
+    barrier: void,
+    loop: struct {
+        iter_var: VarId,
+        start: ExprId,
+        stop: ExprId,
+        step: ExprId,
+        body: []const StmtId,
+    },
+    if_stmt: struct {
+        cond: ExprId,
+        then_body: []const StmtId,
+        else_body: []const StmtId,
+    },
+};
+
+pub const Usage = struct {
+    tid: bool = false,
+    block_id: bool = false,
+    lane_id: bool = false,
+    wave_id: bool = false,
+    silu: bool = false,
+    exp: bool = false,
+    rsqrt: bool = false,
+    cos_sin: bool = false,
+    wave_sum: bool = false,
+    wave_max: bool = false,
+    lane_shuffle_xor: bool = false,
+    barrier: bool = false,
+    lds: bool = false,
+    nontemporal_load: bool = false,
+    dlc_load: bool = false,
+};
+
+pub const Kernel = struct {
+    name: []const u8,
+    block_threads: u32,
+    params: []const Param,
+    lds: []const LdsDecl,
+    vars: []const VarDecl,
+    exprs: []const Expr,
+    stmts: []const Stmt,
+    body: []const StmtId,
+
+    pub fn deinit(self: *Kernel, allocator: std.mem.Allocator) void {
+        for (self.stmts) |st| {
+            switch (st) {
+                .loop => |lp| allocator.free(lp.body),
+                .if_stmt => |ifs| {
+                    allocator.free(ifs.then_body);
+                    allocator.free(ifs.else_body);
+                },
+                else => {},
+            }
+        }
+        allocator.free(self.body);
+        allocator.free(self.stmts);
+        allocator.free(self.exprs);
+        allocator.free(self.vars);
+        allocator.free(self.lds);
+        allocator.free(self.params);
+        self.* = undefined;
+    }
+
+    pub fn ldsBytes(self: *const Kernel) u32 {
+        var total: u32 = 0;
+        for (self.lds) |d| {
+            const elem_bytes: u32 = switch (d.dtype) {
+                .f16 => 2,
+                .f32, .i32, .u32 => 4,
+                .bool => 1,
+            };
+            total += elem_bytes * d.count;
+        }
+        return total;
+    }
+
+    pub fn computeUsage(self: *const Kernel) Usage {
+        var u = Usage{};
+        for (self.exprs) |e| {
+            switch (e) {
+                .tid => u.tid = true,
+                .block_id => u.block_id = true,
+                .lane_id => u.lane_id = true,
+                .wave_id => u.wave_id = true,
+                .silu => u.silu = true,
+                .exp => u.exp = true,
+                .rsqrt => u.rsqrt = true,
+                .cos, .sin => u.cos_sin = true,
+                .wave_sum => u.wave_sum = true,
+                .wave_max => u.wave_max = true,
+                .lane_shuffle_xor => u.lane_shuffle_xor = true,
+                .load_lds => u.lds = true,
+                .load_global => |lg| switch (lg.cache_policy) {
+                    .nontemporal => u.nontemporal_load = true,
+                    .dlc => u.dlc_load = true,
+                    .cached => {},
+                },
+                else => {},
+            }
+        }
+        for (self.stmts) |st| {
+            switch (st) {
+                .barrier => u.barrier = true,
+                .store_lds => u.lds = true,
+                else => {},
+            }
+        }
+        return u;
+    }
+
+    pub fn isParamUsed(self: *const Kernel, param_id: ParamId) bool {
+        for (self.exprs) |e| {
+            switch (e) {
+                .param => |pid| if (pid == param_id) return true,
+                .load_global => |lg| if (lg.param == param_id) return true,
+                else => {},
+            }
+        }
+        for (self.stmts) |st| {
+            switch (st) {
+                .store_global => |sg| if (sg.param == param_id) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    pub fn isValidIdentifier(name: []const u8) bool {
+        if (name.len == 0) return false;
+        const c0 = name[0];
+        if (!((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z') or c0 == '_')) return false;
+        for (name[1..]) |c| {
+            if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn validate(self: *const Kernel) ValidationError!void {
+        if (!isValidIdentifier(self.name)) return error.InvalidIdentifier;
+        if (self.block_threads < wave_size or self.block_threads > 1024 or (self.block_threads % wave_size) != 0) {
+            return error.InvalidBlockThreads;
+        }
+        for (self.params) |p| {
+            if (!isValidIdentifier(p.name)) return error.InvalidIdentifier;
+            if (p.kind != .scalar and p.dtype == .bool) return error.InvalidParamType;
+        }
+        for (self.lds) |d| {
+            if (!isValidIdentifier(d.name)) return error.InvalidIdentifier;
+            if (d.count == 0) return error.InvalidLdsCount;
+            if (d.dtype == .bool) return error.InvalidLdsType;
+        }
+        for (self.vars) |v| {
+            if (!isValidIdentifier(v.name)) return error.InvalidIdentifier;
+            if (v.dtype == .f16) return error.InvalidVarType;
+        }
+        // Validate non-finite float constants early.
+        for (self.exprs) |e| {
+            switch (e) {
+                .const_f32 => |v| if (!std.math.isFinite(v)) return error.NonFiniteConstant,
+                .lane_shuffle_xor => |sh| {
+                    if (!isValidXorMask(sh.mask)) return error.InvalidShuffleMask;
+                },
+                else => {},
+            }
+        }
+        // Scope-aware statement and expression type check.
+        var defined = try std.DynamicBitSet.initEmpty(std.heap.page_allocator, self.vars.len);
+        defer defined.deinit();
+        try self.validateStmts(self.body, &defined);
+    }
+
+    pub fn exprType(self: *const Kernel, id: ExprId) ValidationError!DType {
+        if (id >= self.exprs.len) return error.ExprOutOfBounds;
+        return switch (self.exprs[id]) {
+            .param => |pid| blk: {
+                if (pid >= self.params.len) return error.ParamOutOfBounds;
+                if (self.params[pid].kind != .scalar) return error.ExpectedScalarParam;
+                break :blk self.params[pid].dtype.computeType();
+            },
+            .const_f32 => .f32,
+            .const_u32 => .u32,
+            .const_i32 => .i32,
+            .const_bool => .bool,
+            .var_ref => |vid| blk: {
+                if (vid >= self.vars.len) return error.VarOutOfBounds;
+                break :blk self.vars[vid].dtype;
+            },
+            .tid, .lane_id, .wave_id, .block_id => .u32,
+            .load_global => |lg| blk: {
+                if (lg.param >= self.params.len) return error.ParamOutOfBounds;
+                if (self.params[lg.param].kind == .scalar) return error.ExpectedPointerParam;
+                break :blk self.params[lg.param].dtype.computeType();
+            },
+            .load_lds => |ll| blk: {
+                if (ll.lds >= self.lds.len) return error.LdsOutOfBounds;
+                break :blk self.lds[ll.lds].dtype.computeType();
+            },
+            .wave_sum, .wave_max, .fma, .rsqrt, .exp, .silu, .cos, .sin => .f32,
+            .lane_shuffle_xor => |sh| try self.exprType(sh.value),
+            .neg => |inner| try self.exprType(inner),
+            .cast => |c| c.dtype.computeType(),
+            .bin => |b| switch (b.op) {
+                .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => .bool,
+                else => try self.exprType(b.lhs),
+            },
+        };
+    }
+
+    fn validateExpr(self: *const Kernel, id: ExprId, defined: *const std.DynamicBitSet) ValidationError!DType {
+        if (id >= self.exprs.len) return error.ExprOutOfBounds;
+        const e = self.exprs[id];
+        return switch (e) {
+            .param => |pid| blk: {
+                if (pid >= self.params.len) return error.ParamOutOfBounds;
+                if (self.params[pid].kind != .scalar) return error.ExpectedScalarParam;
+                break :blk self.params[pid].dtype.computeType();
+            },
+            .const_f32 => |v| blk: {
+                if (!std.math.isFinite(v)) return error.NonFiniteConstant;
+                break :blk .f32;
+            },
+            .const_u32 => .u32,
+            .const_i32 => .i32,
+            .const_bool => .bool,
+            .var_ref => |vid| blk: {
+                if (vid >= self.vars.len) return error.VarOutOfBounds;
+                if (!defined.isSet(vid)) return error.UseBeforeDef;
+                break :blk self.vars[vid].dtype;
+            },
+            .tid, .lane_id, .wave_id, .block_id => .u32,
+            .load_global => |lg| blk: {
+                if (lg.param >= self.params.len) return error.ParamOutOfBounds;
+                if (self.params[lg.param].kind == .scalar) return error.ExpectedPointerParam;
+                const idx_ty = try self.validateExpr(lg.index, defined);
+                if (!idx_ty.isInt()) return error.ExpectedIntIndex;
+                break :blk self.params[lg.param].dtype.computeType();
+            },
+            .load_lds => |ll| blk: {
+                if (ll.lds >= self.lds.len) return error.LdsOutOfBounds;
+                const idx_ty = try self.validateExpr(ll.index, defined);
+                if (!idx_ty.isInt()) return error.ExpectedIntIndex;
+                break :blk self.lds[ll.lds].dtype.computeType();
+            },
+            .wave_sum => |inner| blk: {
+                if ((try self.validateExpr(inner, defined)) != .f32) return error.TypeMismatch;
+                break :blk .f32;
+            },
+            .wave_max => |inner| blk: {
+                if ((try self.validateExpr(inner, defined)) != .f32) return error.TypeMismatch;
+                break :blk .f32;
+            },
+            .lane_shuffle_xor => |sh| blk: {
+                if (!isValidXorMask(sh.mask)) return error.InvalidShuffleMask;
+                const ty = try self.validateExpr(sh.value, defined);
+                if (!ty.isNumeric()) return error.TypeMismatch;
+                break :blk ty;
+            },
+            .fma => |f| blk: {
+                if ((try self.validateExpr(f.a, defined)) != .f32) return error.TypeMismatch;
+                if ((try self.validateExpr(f.b, defined)) != .f32) return error.TypeMismatch;
+                if ((try self.validateExpr(f.c, defined)) != .f32) return error.TypeMismatch;
+                break :blk .f32;
+            },
+            .rsqrt, .exp, .silu, .cos, .sin => |inner| blk: {
+                if ((try self.validateExpr(inner, defined)) != .f32) return error.TypeMismatch;
+                break :blk .f32;
+            },
+            .neg => |inner| blk: {
+                const ty = try self.validateExpr(inner, defined);
+                if (ty != .f32 and ty != .i32) return error.TypeMismatch;
+                break :blk ty;
+            },
+            .cast => |c| blk: {
+                _ = try self.validateExpr(c.value, defined);
+                break :blk c.dtype.computeType();
+            },
+            .bin => |b| blk: {
+                const lt = try self.validateExpr(b.lhs, defined);
+                const rt = try self.validateExpr(b.rhs, defined);
+                if (lt != rt) return error.TypeMismatch;
+                switch (b.op) {
+                    .add, .sub, .mul, .div => {
+                        if (!lt.isNumeric()) return error.TypeMismatch;
+                        break :blk lt;
+                    },
+                    .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
+                        if (!lt.isInt()) return error.TypeMismatch;
+                        break :blk lt;
+                    },
+                    .eq, .ne => break :blk .bool,
+                    .lt, .le, .gt, .ge => {
+                        if (!lt.isNumeric()) return error.TypeMismatch;
+                        break :blk .bool;
+                    },
+                    .logical_and, .logical_or => {
+                        if (lt != .bool) return error.TypeMismatch;
+                        break :blk .bool;
+                    },
+                }
+            },
+        };
+    }
+
+    fn validateStmts(self: *const Kernel, stmts: []const StmtId, defined: *std.DynamicBitSet) ValidationError!void {
+        var added: [64]VarId = undefined;
+        var added_len: usize = 0;
+        var added_overflow: std.ArrayList(VarId) = .empty;
+        defer added_overflow.deinit(std.heap.page_allocator);
+        defer {
+            for (added[0..added_len]) |vid| defined.unset(vid);
+            for (added_overflow.items) |vid| defined.unset(vid);
+        }
+
+        for (stmts) |sid| {
+            if (sid >= self.stmts.len) return error.StmtOutOfBounds;
+            switch (self.stmts[sid]) {
+                .decl_var => |dv| {
+                    if (dv.var_id >= self.vars.len) return error.VarOutOfBounds;
+                    if (self.vars[dv.var_id].is_loop_iter) return error.InvalidLoopIter;
+                    const init_ty = try self.validateExpr(dv.init, defined);
+                    if (init_ty != self.vars[dv.var_id].dtype) return error.TypeMismatch;
+                    if (!defined.isSet(dv.var_id)) {
+                        defined.set(dv.var_id);
+                        if (added_len < added.len) {
+                            added[added_len] = dv.var_id;
+                            added_len += 1;
+                        } else {
+                            try added_overflow.append(std.heap.page_allocator, dv.var_id);
+                        }
+                    }
+                },
+                .assign => |asg| {
+                    if (asg.var_id >= self.vars.len) return error.VarOutOfBounds;
+                    if (!defined.isSet(asg.var_id)) return error.UseBeforeDef;
+                    if (!self.vars[asg.var_id].is_mut) return error.AssignToImmutable;
+                    const val_ty = try self.validateExpr(asg.value, defined);
+                    if (val_ty != self.vars[asg.var_id].dtype) return error.TypeMismatch;
+                },
+                .store_global => |sg| {
+                    if (sg.param >= self.params.len) return error.ParamOutOfBounds;
+                    const p = self.params[sg.param];
+                    if (p.kind != .ptr_mut) return error.StoreToReadOnlyParam;
+                    const idx_ty = try self.validateExpr(sg.index, defined);
+                    if (!idx_ty.isInt()) return error.ExpectedIntIndex;
+                    const val_ty = try self.validateExpr(sg.value, defined);
+                    if (val_ty != p.dtype.computeType()) return error.TypeMismatch;
+                },
+                .store_lds => |sl| {
+                    if (sl.lds >= self.lds.len) return error.LdsOutOfBounds;
+                    const idx_ty = try self.validateExpr(sl.index, defined);
+                    if (!idx_ty.isInt()) return error.ExpectedIntIndex;
+                    const val_ty = try self.validateExpr(sl.value, defined);
+                    if (val_ty != self.lds[sl.lds].dtype.computeType()) return error.TypeMismatch;
+                },
+                .barrier => {},
+                .loop => |lp| {
+                    if (lp.iter_var >= self.vars.len) return error.VarOutOfBounds;
+                    const iv = self.vars[lp.iter_var];
+                    if (!iv.is_loop_iter or iv.is_mut or !iv.dtype.isInt()) return error.InvalidLoopIter;
+                    if ((try self.validateExpr(lp.start, defined)) != iv.dtype) return error.TypeMismatch;
+                    if ((try self.validateExpr(lp.stop, defined)) != iv.dtype) return error.TypeMismatch;
+                    if ((try self.validateExpr(lp.step, defined)) != iv.dtype) return error.TypeMismatch;
+                    const was_set = defined.isSet(lp.iter_var);
+                    defined.set(lp.iter_var);
+                    defer if (!was_set) defined.unset(lp.iter_var);
+                    try self.validateStmts(lp.body, defined);
+                },
+                .if_stmt => |ifs| {
+                    if ((try self.validateExpr(ifs.cond, defined)) != .bool) return error.ExpectedBoolCondition;
+                    try self.validateStmts(ifs.then_body, defined);
+                    try self.validateStmts(ifs.else_body, defined);
+                },
+            }
+        }
+    }
+};
+
+pub fn isValidXorMask(mask: u32) bool {
+    return mask >= 1 and mask < wave_size and (mask & (mask - 1)) == 0;
+}
+
+pub const ValidationError = error{
+    InvalidIdentifier,
+    InvalidBlockThreads,
+    InvalidParamType,
+    InvalidLdsCount,
+    InvalidLdsType,
+    InvalidVarType,
+    InvalidShuffleMask,
+    InvalidLoopIter,
+    NonFiniteConstant,
+    ExprOutOfBounds,
+    StmtOutOfBounds,
+    ParamOutOfBounds,
+    LdsOutOfBounds,
+    VarOutOfBounds,
+    ExpectedScalarParam,
+    ExpectedPointerParam,
+    ExpectedIntIndex,
+    ExpectedBoolCondition,
+    StoreToReadOnlyParam,
+    AssignToImmutable,
+    UseBeforeDef,
+    TypeMismatch,
+    OutOfMemory,
+};
+
+/// Ergonomic builder for constructing compact IR `Kernel`s in Zig.
+pub const Builder = struct {
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    block_threads: u32,
+    params: std.ArrayList(Param) = .empty,
+    lds: std.ArrayList(LdsDecl) = .empty,
+    vars: std.ArrayList(VarDecl) = .empty,
+    exprs: std.ArrayList(Expr) = .empty,
+    stmts: std.ArrayList(Stmt) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, name: []const u8, block_threads: u32) Builder {
+        return .{
+            .allocator = allocator,
+            .name = name,
+            .block_threads = block_threads,
+        };
+    }
+
+    pub fn deinit(self: *Builder) void {
+        for (self.stmts.items) |st| {
+            switch (st) {
+                .loop => |lp| self.allocator.free(lp.body),
+                .if_stmt => |ifs| {
+                    self.allocator.free(ifs.then_body);
+                    self.allocator.free(ifs.else_body);
+                },
+                else => {},
+            }
+        }
+        self.stmts.deinit(self.allocator);
+        self.exprs.deinit(self.allocator);
+        self.vars.deinit(self.allocator);
+        self.lds.deinit(self.allocator);
+        self.params.deinit(self.allocator);
+    }
+
+    pub fn addParam(self: *Builder, name: []const u8, kind: ParamKind, dtype: DType) !ParamId {
+        const id: ParamId = @intCast(self.params.items.len);
+        try self.params.append(self.allocator, .{ .name = name, .kind = kind, .dtype = dtype });
+        return id;
+    }
+
+    pub fn addLds(self: *Builder, name: []const u8, dtype: DType, count: u32) !LdsId {
+        const id: LdsId = @intCast(self.lds.items.len);
+        try self.lds.append(self.allocator, .{ .name = name, .dtype = dtype, .count = count });
+        return id;
+    }
+
+    pub fn addExpr(self: *Builder, e: Expr) !ExprId {
+        const id: ExprId = @intCast(self.exprs.items.len);
+        try self.exprs.append(self.allocator, e);
+        return id;
+    }
+
+    pub fn addStmt(self: *Builder, s: Stmt) !StmtId {
+        const id: StmtId = @intCast(self.stmts.items.len);
+        try self.stmts.append(self.allocator, s);
+        return id;
+    }
+
+    pub fn param(self: *Builder, pid: ParamId) !ExprId {
+        return self.addExpr(.{ .param = pid });
+    }
+    pub fn constF32(self: *Builder, v: f32) !ExprId {
+        return self.addExpr(.{ .const_f32 = v });
+    }
+    pub fn constU32(self: *Builder, v: u32) !ExprId {
+        return self.addExpr(.{ .const_u32 = v });
+    }
+    pub fn constI32(self: *Builder, v: i32) !ExprId {
+        return self.addExpr(.{ .const_i32 = v });
+    }
+    pub fn constBool(self: *Builder, v: bool) !ExprId {
+        return self.addExpr(.{ .const_bool = v });
+    }
+    pub fn varRef(self: *Builder, vid: VarId) !ExprId {
+        return self.addExpr(.{ .var_ref = vid });
+    }
+    pub fn tid(self: *Builder, dim: Dim) !ExprId {
+        return self.addExpr(.{ .tid = dim });
+    }
+    pub fn laneId(self: *Builder) !ExprId {
+        return self.addExpr(.{ .lane_id = {} });
+    }
+    pub fn waveId(self: *Builder) !ExprId {
+        return self.addExpr(.{ .wave_id = {} });
+    }
+    pub fn blockId(self: *Builder, dim: Dim) !ExprId {
+        return self.addExpr(.{ .block_id = dim });
+    }
+    pub fn loadGlobal(self: *Builder, pid: ParamId, index: ExprId, cache_policy: CachePolicy) !ExprId {
+        return self.addExpr(.{ .load_global = .{ .param = pid, .index = index, .cache_policy = cache_policy } });
+    }
+    pub fn loadLds(self: *Builder, lds_id: LdsId, index: ExprId) !ExprId {
+        return self.addExpr(.{ .load_lds = .{ .lds = lds_id, .index = index } });
+    }
+    pub fn waveSum(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .wave_sum = value });
+    }
+    pub fn waveMax(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .wave_max = value });
+    }
+    pub fn laneShuffleXor(self: *Builder, value: ExprId, mask: u32) !ExprId {
+        return self.addExpr(.{ .lane_shuffle_xor = .{ .value = value, .mask = mask } });
+    }
+    pub fn fma(self: *Builder, a: ExprId, b: ExprId, c: ExprId) !ExprId {
+        return self.addExpr(.{ .fma = .{ .a = a, .b = b, .c = c } });
+    }
+    pub fn rsqrt(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .rsqrt = value });
+    }
+    pub fn exp(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .exp = value });
+    }
+    pub fn silu(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .silu = value });
+    }
+    pub fn cos(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .cos = value });
+    }
+    pub fn sin(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .sin = value });
+    }
+    pub fn neg(self: *Builder, value: ExprId) !ExprId {
+        return self.addExpr(.{ .neg = value });
+    }
+    pub fn cast(self: *Builder, dtype: DType, value: ExprId) !ExprId {
+        return self.addExpr(.{ .cast = .{ .dtype = dtype, .value = value } });
+    }
+    pub fn bin(self: *Builder, op: BinOp, lhs: ExprId, rhs: ExprId) !ExprId {
+        return self.addExpr(.{ .bin = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+    }
+
+    pub fn declVar(self: *Builder, name: []const u8, dtype: DType, is_mut: bool, init_expr: ExprId) !struct { var_id: VarId, stmt_id: StmtId } {
+        const vid: VarId = @intCast(self.vars.items.len);
+        try self.vars.append(self.allocator, .{ .name = name, .dtype = dtype, .is_mut = is_mut });
+        const sid = try self.addStmt(.{ .decl_var = .{ .var_id = vid, .init = init_expr } });
+        return .{ .var_id = vid, .stmt_id = sid };
+    }
+
+    pub fn addLoopIterVar(self: *Builder, name: []const u8, dtype: DType) !VarId {
+        const vid: VarId = @intCast(self.vars.items.len);
+        try self.vars.append(self.allocator, .{ .name = name, .dtype = dtype, .is_mut = false, .is_loop_iter = true });
+        return vid;
+    }
+
+    pub fn assign(self: *Builder, vid: VarId, value: ExprId) !StmtId {
+        return self.addStmt(.{ .assign = .{ .var_id = vid, .value = value } });
+    }
+
+    pub fn storeGlobal(self: *Builder, pid: ParamId, index: ExprId, value: ExprId, cache_policy: CachePolicy) !StmtId {
+        return self.addStmt(.{ .store_global = .{ .param = pid, .index = index, .value = value, .cache_policy = cache_policy } });
+    }
+
+    pub fn storeLds(self: *Builder, lds_id: LdsId, index: ExprId, value: ExprId) !StmtId {
+        return self.addStmt(.{ .store_lds = .{ .lds = lds_id, .index = index, .value = value } });
+    }
+
+    pub fn barrier(self: *Builder) !StmtId {
+        return self.addStmt(.{ .barrier = {} });
+    }
+
+    pub fn loop(self: *Builder, iter_var: VarId, start: ExprId, stop: ExprId, step: ExprId, body: []const StmtId) !StmtId {
+        const dup = try self.allocator.dupe(StmtId, body);
+        return self.addStmt(.{ .loop = .{ .iter_var = iter_var, .start = start, .stop = stop, .step = step, .body = dup } });
+    }
+
+    pub fn ifStmt(self: *Builder, cond: ExprId, then_body: []const StmtId, else_body: []const StmtId) !StmtId {
+        const t = try self.allocator.dupe(StmtId, then_body);
+        errdefer self.allocator.free(t);
+        const e = try self.allocator.dupe(StmtId, else_body);
+        return self.addStmt(.{ .if_stmt = .{ .cond = cond, .then_body = t, .else_body = e } });
+    }
+
+    pub fn finish(self: *Builder, body: []const StmtId) !Kernel {
+        const body_dup = try self.allocator.dupe(StmtId, body);
+        errdefer self.allocator.free(body_dup);
+        const k = Kernel{
+            .name = self.name,
+            .block_threads = self.block_threads,
+            .params = try self.params.toOwnedSlice(self.allocator),
+            .lds = try self.lds.toOwnedSlice(self.allocator),
+            .vars = try self.vars.toOwnedSlice(self.allocator),
+            .exprs = try self.exprs.toOwnedSlice(self.allocator),
+            .stmts = try self.stmts.toOwnedSlice(self.allocator),
+            .body = body_dup,
+        };
+        return k;
+    }
+};
