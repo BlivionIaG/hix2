@@ -1611,6 +1611,7 @@ pub const IoUringHttpServer = struct {
                         return err;
                     };
                     self.io_mu.unlock();
+                    self.armDisconnectPoll(idx) catch {};
                     self.worker_event.notify();
                 } else {
                     defer self.allocator.free(prompt_ids);
@@ -2127,6 +2128,7 @@ pub const IoUringHttpServer = struct {
                         var c = &self.conns[ee.conn_idx];
                         if (c.in_use and !c.closing and c.gen == ee.conn_gen) {
                             c.enqueue_pending = false;
+                            self.cancelDisconnectPoll(ee.conn_idx);
                             self.handleApiError(ee.conn_idx, ee.err);
                         }
                     }
@@ -2200,6 +2202,11 @@ pub const IoUringHttpServer = struct {
         ec: EnqueueCmd,
         local_events: *std.ArrayList(EngineEvent),
     ) void {
+        if (!self.isConnLive(ec.conn_idx, ec.conn_gen)) {
+            var ec_mut = ec;
+            self.freeEnqueueCmd(&ec_mut);
+            return;
+        }
         defer self.allocator.free(ec.prompt_ids);
         if (self.engine.enqueue(ec.prompt_ids, ec.images, ec.sampling, ec.eos_id)) |rid| {
             local_events.append(self.allocator, .{ .enqueued = .{
@@ -4103,6 +4110,185 @@ test "io_uring http server defers /v1/spotlight while chat is active without 503
     try std.testing.expectEqual(@as(u32, 1), eng.spotlight_calls.load(.acquire));
     try std.testing.expect(eng.spotlight_before_second_chat.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), eng.enqueued_count.load(.acquire));
+}
+
+test "io_uring http server skips deferred enqueue for disconnected client without ghost generation" {
+    const allocator = std.testing.allocator;
+    const GhostMockEngine = struct {
+        next_rid: u64 = 1,
+        active_rid: u64 = 0,
+        steps_left: std.atomic.Value(u32) = .init(0),
+        pending_finish_rid: u64 = 0,
+        enqueued_count: std.atomic.Value(u32) = .init(0),
+        spotlight_calls: std.atomic.Value(u32) = .init(0),
+
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            const rid = self.next_rid;
+            self.next_rid += 1;
+            self.active_rid = rid;
+            self.steps_left.store(8, .release);
+            _ = self.enqueued_count.fetchAdd(1, .release);
+            return rid;
+        }
+        pub fn cancelRequest(self: *@This(), rid: u64) bool {
+            if (self.active_rid == rid) {
+                self.active_rid = 0;
+                self.steps_left.store(0, .release);
+                return true;
+            }
+            return false;
+        }
+        pub fn step(self: *@This()) !bool {
+            const rem = self.steps_left.load(.acquire);
+            if (rem == 0) return false;
+            util.common.nanosleepNs(10_000_000);
+            const next = rem - 1;
+            self.steps_left.store(next, .release);
+            if (next == 0) {
+                self.pending_finish_rid = self.active_rid;
+                self.active_rid = 0;
+                return true;
+            }
+            return false;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            if (self.pending_finish_rid == 0) return alloc.alloc(backend_mod.TokenDelta, 0);
+            const rid = self.pending_finish_rid;
+            self.pending_finish_rid = 0;
+            const out = try alloc.alloc(backend_mod.TokenDelta, 1);
+            out[0] = .{
+                .req_id = rid,
+                .token_id = 42,
+                .finished = true,
+                .finish_reason = "stop",
+                .prompt_tokens = 1,
+                .completion_tokens = 1,
+            };
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.steps_left.load(.acquire) > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+        pub fn spotlightScore(self: *@This(), alloc: std.mem.Allocator, req: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            if (self.hasActiveWork()) return error.EngineBusy;
+            // Hold briefly so the deferred chat client's FIN is processed before queue drain.
+            util.common.nanosleepNs(40_000_000);
+            _ = self.spotlight_calls.fetchAdd(1, .release);
+            const n_ctx = req.ctx_tok_end - req.ctx_tok_start;
+            const q_scores = try alloc.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
+            for (req.queries, 0..) |_, qi| {
+                const s = try alloc.alloc(f32, n_ctx);
+                @memset(s, 0.25);
+                q_scores[qi] = .{ .token_scores = s };
+            }
+            return .{ .query_scores = q_scores };
+        }
+    };
+
+    var eng = GhostMockEngine{};
+    const backend = backend_mod.EngineBackend.from(GhostMockEngine, &eng);
+    var srv = (try initTestServerOrSkip(allocator, backend, .{
+        .served_model_name = "mock-ghost",
+        .chat_template = .chatml,
+    })) orelse return;
+    defer srv.deinit();
+
+    const chat_body =
+        \\{"model":"mock-ghost","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":false}
+    ;
+    const chat_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ chat_body.len, chat_body },
+    );
+    defer allocator.free(chat_req);
+
+    const sp_body =
+        \\{"model":"mock-ghost","items":["alpha","beta needle"],"questions":{"q1":{"probe":"needle"}}}
+    ;
+    const sp_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ sp_body.len, sp_body },
+    );
+    defer allocator.free(sp_req);
+
+    const ReqCtx = struct {
+        port: u16,
+        req_bytes: []const u8,
+        marker: []const u8,
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            const resp = tcpExchange(alloc, c.port, c.req_bytes, c.marker) catch return;
+            defer alloc.free(resp);
+            if (std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") == null) return;
+            c.ok.store(true, .release);
+        }
+    };
+
+    const Coord = struct {
+        port: u16,
+        chat_req: []const u8,
+        sp_req: []const u8,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            var chat1 = ReqCtx{ .port = c.port, .req_bytes = c.chat_req, .marker = "\"chat.completion\"" };
+            var sp1 = ReqCtx{ .port = c.port, .req_bytes = c.sp_req, .marker = "\"answers\":{" };
+            const t1 = std.Thread.spawn(.{}, ReqCtx.run, .{&chat1}) catch return;
+            util.common.nanosleepNs(15_000_000);
+            const t2 = std.Thread.spawn(.{}, ReqCtx.run, .{&sp1}) catch {
+                t1.join();
+                return;
+            };
+            util.common.nanosleepNs(10_000_000);
+
+            // Send deferred chat2, wait briefly for worker to defer it, then disconnect before drain.
+            const fd = connectLoopback(c.port) catch {
+                t2.join();
+                t1.join();
+                return;
+            };
+            writeAllFd(fd, c.chat_req) catch {
+                util.common.closeFd(fd);
+                t2.join();
+                t1.join();
+                return;
+            };
+            util.common.nanosleepNs(10_000_000);
+            util.common.closeFd(fd);
+
+            t1.join();
+            t2.join();
+            // Give the worker one brief turn to drain any deferred queue entries before shutdown.
+            util.common.nanosleepNs(20_000_000);
+            c.ok.store(chat1.ok.load(.acquire) and sp1.ok.load(.acquire), .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var coord = Coord{
+        .port = srv.bound_port,
+        .chat_req = chat_req,
+        .sp_req = sp_req,
+        .stop_flag = &stop_flag,
+    };
+    const thr = try std.Thread.spawn(.{}, Coord.run, .{&coord});
+    try srv.run(&stop_flag);
+    thr.join();
+
+    try std.testing.expect(coord.ok.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), eng.spotlight_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), eng.enqueued_count.load(.acquire));
 }
 
 test "io_uring http server interleaves async continuous-batching Spotlight + Chat without 503" {
