@@ -152,6 +152,7 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 
 - **Deployment:** `HIX2_MODEL`, `HIX2_HOST`, `HIX2_PORT`, `HIX2_GPUS`, `HIX2_HSACO_DIR`
 - **HuggingFace Hub:** `HF_HOME`, `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_ENDPOINT`, `HF_HUB_OFFLINE` (`1` or `true`)
+- **Full Reference:** See [ENV_VARS.md](./ENV_VARS.md) for all registered, unregistered, profiling, override, legacy, and external environment variables.
 
 ### `hix2 serve [<model>]` Options
 
