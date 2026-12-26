@@ -186,6 +186,7 @@ pub const Qwen4Engine = struct {
     active_spotlights: std.ArrayList(*ActiveSpotlightJob) = .empty,
     spotlight_results: std.ArrayList(backend_mod.SpotlightCompletion) = .empty,
     next_spotlight_job_id: u64 = 1,
+    prefer_spotlight_admit: bool = false,
     radix: ?RadixMod.RadixTree = null,
     kv_q_copy: ?hal.QueueHandle = null,
     owns_kv_q_copy: bool = false,
@@ -3114,11 +3115,65 @@ pub const Qwen4Engine = struct {
         return .{ .index = chosen.index, .need_blocks = chosen.need_blocks };
     }
 
-    fn admitWaiting(self: *Qwen4Engine) !void {
+    pub const AdmissionPick = enum { chat, spotlight };
+
+    pub fn pickNextAdmission(
+        waiting_len: usize,
+        pending_spotlight_len: usize,
+        prefer_spotlight_admit: bool,
+    ) ?AdmissionPick {
+        if (waiting_len == 0 and pending_spotlight_len == 0) return null;
+        if (waiting_len == 0) return .spotlight;
+        if (pending_spotlight_len == 0) return .chat;
+        return if (prefer_spotlight_admit) .spotlight else .chat;
+    }
+
+    fn hasFreeUnpinnedSlot(self: *const Qwen4Engine) bool {
+        for (self.slots) |*sl| {
+            if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) return true;
+        }
+        return false;
+    }
+
+    fn admitQueuedFairly(self: *Qwen4Engine) !void {
         if (self.step_pipeline.inflight) |inf| {
             if (inf.mode == .megakernel) return;
         }
-        while (self.waiting.items.len > 0) {
+        while (self.hasFreeUnpinnedSlot()) {
+            const pick = pickNextAdmission(
+                self.waiting.items.len,
+                self.pending_spotlights.items.len,
+                self.prefer_spotlight_admit,
+            ) orelse break;
+            switch (pick) {
+                .spotlight => {
+                    const had_waiting = self.waiting.items.len > 0;
+                    const admitted = try self.admitOneSpotlight();
+                    if (had_waiting) self.prefer_spotlight_admit = false;
+                    if (!admitted) break;
+                },
+                .chat => {
+                    const had_sp = self.pending_spotlights.items.len > 0;
+                    const admitted = try self.admitOneWaiting();
+                    if (had_sp) self.prefer_spotlight_admit = true;
+                    if (!admitted) {
+                        if (had_sp and try self.admitOneSpotlight()) {
+                            self.prefer_spotlight_admit = false;
+                            continue;
+                        }
+                        break;
+                    }
+                },
+            }
+        }
+    }
+
+    fn admitOneWaiting(self: *Qwen4Engine) !bool {
+        if (self.step_pipeline.inflight) |inf| {
+            if (inf.mode == .megakernel) return false;
+        }
+        if (self.waiting.items.len == 0) return false;
+        {
             var free_slot: ?*types.Qwen4SeqSlot = null;
             for (self.slots) |*sl| {
                 if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) {
@@ -3126,9 +3181,9 @@ pub const Qwen4Engine = struct {
                     break;
                 }
             }
-            const sl = free_slot orelse break;
+            const sl = free_slot orelse return false;
 
-            var pick = self.selectWaitingCandidate(null) orelse break;
+            var pick = self.selectWaitingCandidate(null) orelse return false;
             if (self.kv_pager) |*kp| {
                 var free_now = kp.freeBlocksRemaining(0);
                 if (free_now < pick.need_blocks) {
@@ -3136,7 +3191,7 @@ pub const Qwen4Engine = struct {
                     free_now = kp.freeBlocksRemaining(0);
                 }
                 if (free_now < pick.need_blocks and self.activeSlotCount() > 0) {
-                    pick = self.selectWaitingCandidate(free_now) orelse break;
+                    pick = self.selectWaitingCandidate(free_now) orelse return false;
                 }
             }
             const pick_idx = pick.index;
@@ -3205,7 +3260,7 @@ pub const Qwen4Engine = struct {
                 sl.cached_prefix_len = sw.cached_prefix_len;
                 sl.cached_prompt_tokens = sw.cached_prompt_tokens;
                 self.total_seq_swaps_in += 1;
-                continue;
+                return true;
             }
 
             var start_pos: usize = 0;
@@ -3297,6 +3352,7 @@ pub const Qwen4Engine = struct {
             wr.rope_delta = 0;
             prof_mod.usdtProbe2("hix2", "req_admit", sl.req_id, sl.cached_prompt_tokens);
             if (self.prof) |p| p.onAdmit(sl.req_id, sl.cached_prompt_tokens);
+            return true;
         }
     }
 
@@ -3549,8 +3605,8 @@ pub const Qwen4Engine = struct {
         var retired_any = false;
         if (self.step_pipeline.hasInflight()) {
             const inf = self.step_pipeline.inflight.?;
-            if (inf.mode != .megakernel and self.waiting.items.len > 0) {
-                try self.admitWaiting();
+            if (inf.mode != .megakernel and (self.waiting.items.len > 0 or self.pending_spotlights.items.len > 0)) {
+                try self.admitQueuedFairly();
             }
             if (inf.mode == .megakernel or
                 inf.n_decode > 0 or
@@ -3566,8 +3622,7 @@ pub const Qwen4Engine = struct {
             }
         }
 
-        try self.admitWaiting();
-        try self.admitSpotlights();
+        try self.admitQueuedFairly();
         try self.advanceReadySpotlightPhases();
 
         var budget: usize = @intCast(self.cfg.max_chunk);
@@ -4535,11 +4590,12 @@ pub const Qwen4Engine = struct {
         return out;
     }
 
-    fn admitSpotlights(self: *Qwen4Engine) !void {
+    fn admitOneSpotlight(self: *Qwen4Engine) !bool {
         if (self.step_pipeline.inflight) |inf| {
-            if (inf.mode == .megakernel) return;
+            if (inf.mode == .megakernel) return false;
         }
-        while (self.pending_spotlights.items.len > 0) {
+        if (self.pending_spotlights.items.len == 0) return false;
+        {
             var free_slot: ?*types.Qwen4SeqSlot = null;
             for (self.slots) |*sl| {
                 if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) {
@@ -4547,12 +4603,12 @@ pub const Qwen4Engine = struct {
                     break;
                 }
             }
-            const sl = free_slot orelse break;
+            const sl = free_slot orelse return false;
             const pj = self.pending_spotlights.orderedRemove(0);
             const aj = self.allocator.create(ActiveSpotlightJob) catch |err| {
                 self.spotlight_results.append(self.allocator, .{ .job_id = pj.job_id, .err = err }) catch {};
                 self.freePendingSpotlightJob(pj);
-                continue;
+                return true;
             };
             const req_id = self.next_req_id;
             self.next_req_id +%= 1;
@@ -4582,14 +4638,14 @@ pub const Qwen4Engine = struct {
             self.zeroSlotState(sl) catch |err| {
                 self.spotlight_results.append(self.allocator, .{ .job_id = aj.job_id, .err = err }) catch {};
                 self.freeActiveSpotlightJob(aj, true);
-                continue;
+                return true;
             };
             sl.history.clearRetainingCapacity();
             sl.history.appendSlice(self.allocator, aj.prefix_tokens) catch |err| {
                 self.freeSequenceAllRanks(sl.slot_idx);
                 self.spotlight_results.append(self.allocator, .{ .job_id = aj.job_id, .err = err }) catch {};
                 self.freeActiveSpotlightJob(aj, true);
-                continue;
+                return true;
             };
             sl.mrope_pos = &.{};
             sl.vis_emb = &.{};
@@ -4609,8 +4665,9 @@ pub const Qwen4Engine = struct {
                 sl.is_spotlight = false;
                 self.spotlight_results.append(self.allocator, .{ .job_id = aj.job_id, .err = err }) catch {};
                 self.freeActiveSpotlightJob(aj, true);
-                continue;
+                return true;
             };
+            return true;
         }
     }
 
@@ -5772,4 +5829,37 @@ test "Qwen4Engine truncateSequenceAllRanks and cancelSpotlight clean up qsa_kvst
     eng.pending_spotlights.deinit(a);
     eng.active_spotlights.deinit(a);
     eng.spotlight_results.deinit(a);
+}
+
+test "Qwen4Engine pickNextAdmission prevents starvation under sustained chat or spotlight backlog" {
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, null), Qwen4Engine.pickNextAdmission(0, 0, false));
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, null), Qwen4Engine.pickNextAdmission(0, 0, true));
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, .chat), Qwen4Engine.pickNextAdmission(4, 0, true));
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, .spotlight), Qwen4Engine.pickNextAdmission(0, 3, false));
+
+    // Sustained chat backlog cannot starve a pending Spotlight job.
+    var prefer_sp = false;
+    var waiting_chats: usize = 10;
+    var pending_sp: usize = 1;
+    const p1 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.chat, p1);
+    waiting_chats -= 1;
+    prefer_sp = true;
+    const p2 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.spotlight, p2);
+    pending_sp -= 1;
+    try std.testing.expectEqual(@as(usize, 0), pending_sp);
+
+    // Sustained Spotlight backlog cannot starve a waiting chat request.
+    prefer_sp = true;
+    waiting_chats = 1;
+    pending_sp = 10;
+    const p3 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.spotlight, p3);
+    pending_sp -= 1;
+    prefer_sp = false;
+    const p4 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.chat, p4);
+    waiting_chats -= 1;
+    try std.testing.expectEqual(@as(usize, 0), waiting_chats);
 }
