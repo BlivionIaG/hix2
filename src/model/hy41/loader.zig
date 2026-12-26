@@ -93,23 +93,19 @@ pub const Hy41Manifest = struct {
         self.dir.deinit();
     }
 
-    fn inspectHeaderRef(self: *const Hy41Manifest, name: []const u8) !?struct { ref: TensorRef, path: []const u8 } {
-        var loc = (try self.dir.getTensorLocation(self.allocator, name)) orelse return null;
-        defer loc.deinit(self.allocator);
+    fn inspectHeaderRef(self: *const Hy41Manifest, name: []const u8) !?struct { ref: TensorRef, path: []u8 } {
+        const loc = (try self.dir.getTensorLocation(self.allocator, name)) orelse return null;
 
-        var sf = try st.SafetensorsFile.openHeaderOnly(self.allocator, loc.shard_path);
-        defer sf.deinit();
-
-        const tm = sf.getTensor(name) orelse return error.TensorMissingInShard;
         var ref = TensorRef{
-            .shard_idx = loc.shard_idx,
-            .offset_in_file = sf.data_offset + tm.data_start,
-            .byte_len = tm.data_end - tm.data_start,
-            .dtype = tm.dtype,
-            .ndim = @intCast(@min(tm.ndim, 4)),
+            // TensorLocation tracks `shard_path` directly rather than a shard index.
+            .shard_idx = 0,
+            .offset_in_file = loc.file_offset,
+            .byte_len = loc.byte_len,
+            .dtype = loc.dtype,
+            .ndim = @intCast(@min(loc.ndim, 4)),
         };
-        for (0..ref.ndim) |i| ref.shape[i] = tm.shape[i];
-        return .{ .ref = ref, .path = try self.allocator.dupe(u8, loc.shard_path) };
+        for (0..ref.ndim) |i| ref.shape[i] = loc.shape[i];
+        return .{ .ref = ref, .path = loc.shard_path };
     }
 
     fn scanAndValidate(self: *Hy41Manifest) !void {
@@ -125,7 +121,7 @@ pub const Hy41Manifest = struct {
             const gu = (try self.inspectHeaderRef("model.layers.1.mlp.experts.gate_up_proj_packed")) orelse return error.MissingMoeExperts;
             defer self.allocator.free(gu.path);
             const expected_k_packed = self.config.routed_expert_hidden_size / 8;
-            if (gu.ref.dtype != .I32 or gu.ref.ndim != 3 or
+            if (gu.ref.dtype != .i32 or gu.ref.ndim != 3 or
                 gu.ref.shape[0] != self.config.n_routed_experts or
                 gu.ref.shape[1] != 2 * self.config.moe_intermediate_size or
                 gu.ref.shape[2] != expected_k_packed)
@@ -134,7 +130,7 @@ pub const Hy41Manifest = struct {
             }
             const gusc = (try self.inspectHeaderRef("model.layers.1.mlp.experts.gate_up_proj_scale")) orelse return error.MissingMoeScales;
             defer self.allocator.free(gusc.path);
-            if (gusc.ref.dtype != .BF16 or gusc.ref.ndim != 3 or
+            if (gusc.ref.dtype != .bf16 or gusc.ref.ndim != 3 or
                 gusc.ref.shape[2] != self.config.routed_expert_hidden_size / self.config.moe_int4_group_size)
             {
                 return error.InvalidMoeScaleShape;
@@ -147,7 +143,8 @@ pub const Hy41Manifest = struct {
             const spec = self.config.engram_layers[slot_idx];
             const emb_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.engram_layer.multi_head_embedding.embedding.weight", .{spec.backbone_layer_idx});
             const info = (try self.inspectHeaderRef(emb_name)) orelse return error.MissingEngramTable;
-            errdefer self.allocator.free(info.path);
+            var path_owned = true;
+            errdefer if (path_owned) self.allocator.free(info.path);
             const expected_dim = self.config.engramHeadDim();
             if (info.ref.ndim != 2 or info.ref.shape[1] != expected_dim) return error.InvalidEngramShape;
             if (spec.total_rows != 0 and info.ref.shape[0] != spec.total_rows) return error.InvalidEngramRowCount;
@@ -163,13 +160,14 @@ pub const Hy41Manifest = struct {
                 .row_bytes = info.ref.shape[1] * info.ref.dtype.byteSize(),
                 .dtype = info.ref.dtype,
             };
+            path_owned = false;
             self.num_engram_shards += 1;
 
             if (!self.has_lookup_table) {
                 const lt_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.engram_layer.lookup_table", .{spec.backbone_layer_idx});
                 if (try self.inspectHeaderRef(lt_name)) |lt| {
                     defer self.allocator.free(lt.path);
-                    if (lt.ref.dtype != .I32 or lt.ref.ndim != 1 or lt.ref.shape[0] > self.config.vocab_size) {
+                    if (lt.ref.dtype != .i32 or lt.ref.ndim != 1 or lt.ref.shape[0] > self.config.vocab_size) {
                         return error.InvalidLookupTable;
                     }
                     self.has_lookup_table = true;
@@ -178,14 +176,17 @@ pub const Hy41Manifest = struct {
             }
         }
 
-        // Check DFly2.1 presence (header-only).
+        // Check DFly2.1 presence (header-only): validate both weight and matching BF16 block scale.
         if (try self.inspectHeaderRef("model.dfly_layers.lm_head.weight")) |df| {
             defer self.allocator.free(df.path);
-            if (df.ref.dtype != .F8_E4M3 or df.ref.ndim != 2 or
+            if (df.ref.dtype != .f8_e4m3 or df.ref.ndim != 2 or
                 df.ref.shape[0] != self.config.vocab_size or df.ref.shape[1] != self.config.hidden_size)
             {
                 return error.InvalidDflyLmHead;
             }
+            const df_sc = (try self.inspectHeaderRef("model.dfly_layers.lm_head.weight_scale")) orelse return error.MissingDflyLmHeadScale;
+            defer self.allocator.free(df_sc.path);
+            try validateFp8B128Pair(df.ref, df_sc.ref, self.config.fp8_block_m, self.config.fp8_block_k);
             self.has_dfly21 = true;
         }
     }
@@ -221,8 +222,8 @@ pub fn validateEngramDtype(dtype: st.DType) !void {
 
 /// Validate FP8 E4M3FN tensor + BF16 block-128x128 scale metadata pair.
 pub fn validateFp8B128Pair(w: TensorRef, sc: TensorRef, block_m: u64, block_k: u64) !void {
-    if (w.dtype != .F8_E4M3 or w.ndim != 2) return error.InvalidFp8Weight;
-    if (sc.dtype != .BF16 or sc.ndim != 2) return error.InvalidFp8Scale;
+    if (w.dtype != .f8_e4m3 or w.ndim != 2) return error.InvalidFp8Weight;
+    if (sc.dtype != .bf16 or sc.ndim != 2) return error.InvalidFp8Scale;
     const exp_m = (w.shape[0] + block_m - 1) / block_m;
     const exp_k = (w.shape[1] + block_k - 1) / block_k;
     if (sc.shape[0] != exp_m or sc.shape[1] != exp_k) return error.Fp8ScaleShapeMismatch;

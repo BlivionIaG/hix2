@@ -447,6 +447,66 @@ test "Hy41Manifest rejects F8_E4M3 Engram table dtype" {
     try std.testing.expectError(error.InvalidEngramDtype, hy_loader.validateEngramDtype(.f32));
 }
 
+test "Hy41 validateFp8B128Pair accepts matching DFly LM-head scale and rejects bad dtype/shape" {
+    const w = hy_loader.TensorRef{
+        .shard_idx = 0,
+        .offset_in_file = 0,
+        .byte_len = 120_832 * 3072,
+        .dtype = .f8_e4m3,
+        .shape = .{ 120_832, 3072, 0, 0 },
+        .ndim = 2,
+    };
+    const sc_ok = hy_loader.TensorRef{
+        .shard_idx = 0,
+        .offset_in_file = 0,
+        .byte_len = 944 * 24 * 2,
+        .dtype = .bf16,
+        .shape = .{ 944, 24, 0, 0 },
+        .ndim = 2,
+    };
+    try hy_loader.validateFp8B128Pair(w, sc_ok, 128, 128);
+
+    var sc_bad_dtype = sc_ok;
+    sc_bad_dtype.dtype = .f16;
+    try std.testing.expectError(error.InvalidFp8Scale, hy_loader.validateFp8B128Pair(w, sc_bad_dtype, 128, 128));
+
+    var sc_bad_shape = sc_ok;
+    sc_bad_shape.shape[0] = 943;
+    try std.testing.expectError(error.Fp8ScaleShapeMismatch, hy_loader.validateFp8B128Pair(w, sc_bad_shape, 128, 128));
+
+    var w_bad_dtype = w;
+    w_bad_dtype.dtype = .bf16;
+    try std.testing.expectError(error.InvalidFp8Weight, hy_loader.validateFp8B128Pair(w_bad_dtype, sc_ok, 128, 128));
+}
+
+test "Hy41 Engram shard path ownership transfers without double-free on lookup-table error" {
+    const a = std.testing.allocator;
+    const p = try a.dupe(u8, "/tmp/engram.safetensors");
+    var shard: ?hy_loader.EngramDiskShard = null;
+    var path_owned = true;
+    errdefer if (path_owned) a.free(p);
+    errdefer if (shard) |*s| s.deinit(a);
+
+    shard = .{
+        .slot = 0,
+        .backbone_layer_idx = 1,
+        .layer_id_1based = 2,
+        .shard_path = p,
+        .data_offset = 0,
+        .total_rows = 16,
+        .head_dim = 4,
+        .row_bytes = 8,
+        .dtype = .bf16,
+    };
+    path_owned = false;
+
+    // Simulate cleanup after a subsequent lookup-table validation failure: testing.allocator
+    // catches both leaks and double-frees.
+    if (path_owned) a.free(p);
+    if (shard) |*s| s.deinit(a);
+    shard = null;
+}
+
 test "Hy41 MLA SWA ring mapping handles pre-wrap and wrapped ring_start without OOB" {
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(hy_abi.Hix2Hy41MlaArgs));
     const mapRing = struct {
