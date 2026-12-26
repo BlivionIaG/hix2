@@ -722,7 +722,7 @@ theorem actProg_inst_in_bounds (pc n_insts : Nat) (hp : pc < n_insts) (hn : n_in
 
 theorem hix2_glp_args_bytes : 8 * 8 + 10 * 4 = 104 := by decide
 theorem hix2_glp_slot_control_bytes : 4 + 4 + 64 * 4 + 64 * 2 * 8 = 1288 := by decide
-theorem hix2_glp_v5_args_bytes : 9 * 8 + 9 * 4 + 4 = 112 := by decide
+theorem hix2_glp_v5_args_bytes : 9 * 8 + 11 * 4 + 4 = 120 := by decide
 theorem hix2_act_prog_inst_bytes : 4 * 1 + 2 * 2 + 2 * 4 + 4 = 20 := by decide
 theorem hix2_act_prog_args_bytes : 6 * 8 + 9 * 4 + 4 = 88 := by decide
 

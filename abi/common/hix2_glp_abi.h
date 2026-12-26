@@ -129,7 +129,8 @@ struct Hix2GlpArgs {
  * GLP v5 basis/set step arguments. One CTA per token; rank <= 64.
  * target_* and gate_b are [rank]; gate_w is [rank, D] or 0.
  * mix is [rank] or 0 (default 1).
- * Layout size is fixed at 112 bytes.
+ * hc_count == 0 defaults to 1; stream_conv selects SINGLE/MEAN/PER_STREAM/CONCAT.
+ * Layout size is fixed at 120 bytes (4 B trailing alignment padding).
  */
 struct Hix2GlpV5Args {
     uint64_t x_io_va;
@@ -144,6 +145,8 @@ struct Hix2GlpV5Args {
     float    alpha;
     uint32_t m_tokens;
     uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t stream_conv;
     uint32_t rank;
     uint32_t gate_activation;
     uint32_t gate_mode;
@@ -195,13 +198,13 @@ struct Hix2ActProgArgs {
 #ifdef __cplusplus
 static_assert(sizeof(struct Hix2GlpSlotControl) == 1288, "Hix2GlpSlotControl must be 1288 bytes");
 static_assert(sizeof(struct Hix2GlpArgs) == 104, "Hix2GlpArgs must be 104 bytes");
-static_assert(sizeof(struct Hix2GlpV5Args) == 112, "Hix2GlpV5Args must be 112 bytes");
+static_assert(sizeof(struct Hix2GlpV5Args) == 120, "Hix2GlpV5Args must be 120 bytes");
 static_assert(sizeof(struct Hix2ActProgInst) == 20, "Hix2ActProgInst must be 20 bytes");
 static_assert(sizeof(struct Hix2ActProgArgs) == 88, "Hix2ActProgArgs must be 88 bytes");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct Hix2GlpSlotControl) == 1288, "Hix2GlpSlotControl must be 1288 bytes");
 _Static_assert(sizeof(struct Hix2GlpArgs) == 104, "Hix2GlpArgs must be 104 bytes");
-_Static_assert(sizeof(struct Hix2GlpV5Args) == 112, "Hix2GlpV5Args must be 112 bytes");
+_Static_assert(sizeof(struct Hix2GlpV5Args) == 120, "Hix2GlpV5Args must be 120 bytes");
 _Static_assert(sizeof(struct Hix2ActProgInst) == 20, "Hix2ActProgInst must be 20 bytes");
 _Static_assert(sizeof(struct Hix2ActProgArgs) == 88, "Hix2ActProgArgs must be 88 bytes");
 #endif

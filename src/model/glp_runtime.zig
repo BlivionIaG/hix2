@@ -34,8 +34,8 @@ comptime {
     if (@sizeOf(abi.Hix2GlpArgs) != 104) {
         @compileError("Hix2GlpArgs ABI size mismatch (expected 104 B)");
     }
-    if (@sizeOf(abi.Hix2GlpV5Args) != 112) {
-        @compileError("Hix2GlpV5Args ABI size mismatch (expected 112 B)");
+    if (@sizeOf(abi.Hix2GlpV5Args) != 120) {
+        @compileError("Hix2GlpV5Args ABI size mismatch (expected 120 B)");
     }
     if (@sizeOf(abi.Hix2GlpSlotControl) != 1288) {
         @compileError("Hix2GlpSlotControl ABI size mismatch (expected 1288 B)");
@@ -858,6 +858,8 @@ pub const GlpRuntime = struct {
                 .alpha = self.alpha_default,
                 .m_tokens = m_tokens,
                 .hidden_size = self.hidden_size,
+                .hc_count = eff_hc,
+                .stream_conv = @backingInt(eff_stream_conv),
                 .rank = self.rank,
                 .gate_activation = @backingInt(self.gate_activation),
                 .gate_mode = @backingInt(self.gate),
@@ -1212,7 +1214,7 @@ test "estimatePlanDeviceVramBytes accounts for dirs, probes, and metadata" {
 test "ActProg ABI mirrors match C header sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(ActProgInst));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(ActProgArgs));
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.Hix2GlpV5Args));
+    try std.testing.expectEqual(@as(usize, 120), @sizeOf(abi.Hix2GlpV5Args));
     try std.testing.expectEqual(@offsetOf(abi.Hix2ActProgInst, "param0"), @offsetOf(ActProgInst, "param0"));
     try std.testing.expectEqual(@offsetOf(abi.Hix2ActProgArgs, "n_insts"), @offsetOf(ActProgArgs, "n_insts"));
     try std.testing.expectEqual(@offsetOf(abi.Hix2ActProgArgs, "flags"), @offsetOf(ActProgArgs, "flags"));

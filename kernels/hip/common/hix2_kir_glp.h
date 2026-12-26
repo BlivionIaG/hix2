@@ -431,8 +431,13 @@ __device__ __forceinline__ void hix2_kir_glp_basis_impl(const Hix2GlpV5Args& arg
     const uint32_t tid = threadIdx.x;
     const uint32_t D = hix2_glp_uniform_u32(args.hidden_size);
     const uint32_t k = hix2_glp_uniform_u32(args.rank);
+    const uint32_t conv = hix2_glp_uniform_u32(args.stream_conv);
+    const uint32_t eff_hc = (args.hc_count > 0u) ? hix2_glp_uniform_u32(args.hc_count) : 1u;
+    const uint32_t n_passes = (conv == HIX2_GLP_STREAM_PER_STREAM) ? eff_hc : 1u;
+    const uint32_t tok_rows = (conv == HIX2_GLP_STREAM_CONCAT) ? 1u : eff_hc;
+    const uint32_t n_mean_rows = (conv == HIX2_GLP_STREAM_MEAN) ? eff_hc : 1u;
+    const float inv_hc = (conv == HIX2_GLP_STREAM_MEAN) ? (1.0f / static_cast<float>(eff_hc)) : 1.0f;
     const uint32_t elem_bytes = (DTYPE == HIX2_GLP_DTYPE_F32) ? 4u : 2u;
-    const uint64_t x_row = hix2_glp_uniform_u64(args.x_io_va + static_cast<uint64_t>(tok) * D * elem_bytes);
     G_CPTR(float) dirs = reinterpret_cast<G_CPTR(float)>(hix2_glp_uniform_u64(args.dirs_va));
     G_CPTR(float) target_pos = reinterpret_cast<G_CPTR(float)>(hix2_glp_uniform_u64(args.target_pos_va));
     G_CPTR(float) target_neg = reinterpret_cast<G_CPTR(float)>(hix2_glp_uniform_u64(args.target_neg_va));
@@ -441,55 +446,64 @@ __device__ __forceinline__ void hix2_kir_glp_basis_impl(const Hix2GlpV5Args& arg
     G_CPTR(float) gate_b = (args.gate_b_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(hix2_glp_uniform_u64(args.gate_b_va)) : nullptr;
     const bool use_linear_gate = (hix2_glp_uniform_u32(args.gate_mode) == HIX2_GLP_GATE_LINEAR);
 
-    for (uint32_t j = 0u; j < k; ++j) {
-        float q_acc = 0.0f;
-        float g_acc = 0.0f;
-        const uint64_t j_row = static_cast<uint64_t>(j) * D;
-        for (uint32_t d = tid; d < D; d += 256u) {
-            const float xv = hix2_glp_load_elem_f32<DTYPE>(x_row, d);
-            q_acc += xv * dirs[j_row + d];
-            if (use_linear_gate && gate_w != nullptr) {
-                g_acc += xv * gate_w[j_row + d];
-            }
-        }
-        hix2_glp_block_sum_256_f32_to_s0(q_acc, s_red);
-        const float q = (tid == 0u) ? s_red[0] : 0.0f;
-        float g_raw = 0.0f;
-        if (use_linear_gate) {
-            hix2_glp_block_sum_256_f32_to_s0(g_acc, s_red);
-            g_raw = (tid == 0u) ? s_red[0] : 0.0f;
-        }
-        if (tid == 0u) {
-            const float m = (mix != nullptr) ? mix[j] : 1.0f;
-            const float pos = target_pos[j];
-            const float neg = target_neg[j];
-            const float target = ((1.0f + alpha_t) * 0.5f) * pos + ((1.0f - alpha_t) * 0.5f) * neg;
-            float g = 1.0f;
-            if (use_linear_gate && gate_b != nullptr) {
-                const float z = g_raw + gate_b[j];
-                if (args.gate_activation == HIX2_GLP_GATE_SIGMOID) {
-                    g = hix2_glp_sigmoid_f32(z);
-                } else if (args.gate_activation == HIX2_GLP_GATE_RELU) {
-                    g = fmaxf(z, 0.0f);
-                } else {
-                    g = z;
-                }
-                g = hix2_glp_clamp01_f32(g);
-            }
-            const float wanted = (1.0f - m) * q + m * target;
-            s_coeff[j] = g * (wanted - q);
-        }
-    }
-    __syncthreads();
+    for (uint32_t pass = 0u; pass < n_passes; ++pass) {
+        const uint64_t tok_elem_off = (static_cast<uint64_t>(tok) * tok_rows +
+            ((conv == HIX2_GLP_STREAM_PER_STREAM) ? pass : 0u)) * D;
+        const uint64_t x_row_base = hix2_glp_uniform_u64(args.x_io_va + tok_elem_off * elem_bytes);
 
-    for (uint32_t d = tid; d < D; d += 256u) {
-        float delta = 0.0f;
         for (uint32_t j = 0u; j < k; ++j) {
-            const float c = s_coeff[j];
-            if (c != 0.0f) delta += c * dirs[static_cast<uint64_t>(j) * D + d];
+            float q_acc = 0.0f;
+            float g_acc = 0.0f;
+            const uint64_t j_row = static_cast<uint64_t>(j) * D;
+            for (uint32_t d = tid; d < D; d += 256u) {
+                const float xv = hix2_glp_stream_read_f32<DTYPE>(x_row_base, d, D, n_mean_rows, inv_hc);
+                q_acc += xv * dirs[j_row + d];
+                if (use_linear_gate && gate_w != nullptr) {
+                    g_acc += xv * gate_w[j_row + d];
+                }
+            }
+            hix2_glp_block_sum_256_f32_to_s0(q_acc, s_red);
+            const float q = (tid == 0u) ? s_red[0] : 0.0f;
+            float g_raw = 0.0f;
+            if (use_linear_gate) {
+                hix2_glp_block_sum_256_f32_to_s0(g_acc, s_red);
+                g_raw = (tid == 0u) ? s_red[0] : 0.0f;
+            }
+            if (tid == 0u) {
+                const float m = (mix != nullptr) ? mix[j] : 1.0f;
+                const float pos = target_pos[j];
+                const float neg = target_neg[j];
+                const float target = ((1.0f + alpha_t) * 0.5f) * pos + ((1.0f - alpha_t) * 0.5f) * neg;
+                float g = 1.0f;
+                if (use_linear_gate && gate_b != nullptr) {
+                    const float z = g_raw + gate_b[j];
+                    if (args.gate_activation == HIX2_GLP_GATE_SIGMOID) {
+                        g = hix2_glp_sigmoid_f32(z);
+                    } else if (args.gate_activation == HIX2_GLP_GATE_RELU) {
+                        g = fmaxf(z, 0.0f);
+                    } else {
+                        g = z;
+                    }
+                    g = hix2_glp_clamp01_f32(g);
+                }
+                const float wanted = (1.0f - m) * q + m * target;
+                s_coeff[j] = g * (wanted - q);
+            }
         }
-        if (delta != 0.0f) {
-            hix2_glp_store_elem_f32<DTYPE>(x_row, d, hix2_glp_load_elem_f32<DTYPE>(x_row, d) + delta);
+        __syncthreads();
+
+        for (uint32_t d = tid; d < D; d += 256u) {
+            float delta = 0.0f;
+            for (uint32_t j = 0u; j < k; ++j) {
+                const float c = s_coeff[j];
+                if (c != 0.0f) delta += c * dirs[static_cast<uint64_t>(j) * D + d];
+            }
+            if (delta != 0.0f) {
+                hix2_glp_stream_add_f32<DTYPE>(x_row_base, d, D, n_mean_rows, delta);
+            }
+        }
+        if (pass + 1u < n_passes) {
+            __syncthreads();
         }
     }
 }

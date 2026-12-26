@@ -441,7 +441,7 @@ Every new model family added to `hix2` (both ROCm `HIX2-KIR` and Apple Silicon `
 - **Tensors:** `basis.Q.<L>.<j>` (or `direction.<L>.<j>`), `target.{pos,neg}.<L>` (`set`, width 1) or `basis.target.{pos,neg}.<L>` (`basis`, width `rank`), optional `basis.mix.<L>` (default `1.0`, clamped `[0, 1]`), and `gate.w.<L>.<j>` / `gate.b.<L>.<j>` when `glp.gate = "linear"`.
 - **Update Equation:** For each axis $j \in [0, k)$ with $q_j = h \cdot Q_j$, $t_j = \frac{1 + \alpha}{2}\,\text{pos}_j + \frac{1 - \alpha}{2}\,\text{neg}_j$, $g_j = \text{clamp}(\sigma(w_j \cdot h + b_j), 0, 1)$ (`1.0` when `gate = none`), and $w^{\star}_j = (1 - m_j) q_j + m_j t_j$:
   $$h \leftarrow h + \sum_{j=0}^{k-1} g_j (w^{\star}_j - q_j) Q_j$$
-- **ABI & Kernels:** `Hix2GlpV5Args` (`112 B`), kernels `hix2_kir_glp_basis_{f16,f32,bf16}` in both `glp_common.hip` and `glp_common.metal`. `alpha = 0` is **not** a no-op in v5 (it selects the midpoint `0.5 * (pos + neg)`); `glp.enabled = false` or `g_j = 0` produces zero change.
+- **ABI & Kernels:** `Hix2GlpV5Args` (`120 B`, including `hc_count` and `stream_conv` across `single`, `mean`, `per_stream`, and `concat`), kernels `hix2_kir_glp_basis_{f16,f32,bf16}` in both `glp_common.hip` and `glp_common.metal`. `alpha = 0` is **not** a no-op in v5 (it selects the midpoint `0.5 * (pos + neg)`); `glp.enabled = false` or `g_j = 0` produces zero change.
 
 ### 7.2 Native Activation-Space Programming (`hix2_kir_act_prog_{f16,f32,bf16}`)
 

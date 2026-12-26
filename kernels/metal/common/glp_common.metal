@@ -441,6 +441,12 @@ static inline void hix2_kir_glp_basis_impl(
 
     const uint32_t D = args.hidden_size;
     const uint32_t k = args.rank;
+    const uint32_t conv = args.stream_conv;
+    const uint32_t eff_hc = (args.hc_count > 0u) ? args.hc_count : 1u;
+    const uint32_t n_passes = (conv == HIX2_GLP_STREAM_PER_STREAM) ? eff_hc : 1u;
+    const uint32_t tok_rows = (conv == HIX2_GLP_STREAM_CONCAT) ? 1u : eff_hc;
+    const uint32_t n_mean_rows = (conv == HIX2_GLP_STREAM_MEAN) ? eff_hc : 1u;
+    const float inv_hc = (conv == HIX2_GLP_STREAM_MEAN) ? (1.0f / static_cast<float>(eff_hc)) : 1.0f;
     device const float* dirs = reinterpret_cast<device const float*>(args.dirs_va);
     device const float* target_pos = reinterpret_cast<device const float*>(args.target_pos_va);
     device const float* target_neg = reinterpret_cast<device const float*>(args.target_neg_va);
@@ -453,57 +459,62 @@ static inline void hix2_kir_glp_basis_impl(
     device const float* gate_b = (args.gate_b_va != 0ull)
         ? reinterpret_cast<device const float*>(args.gate_b_va)
         : nullptr;
-    const uint64_t x_base = static_cast<uint64_t>(tok) * D;
     const bool use_linear_gate = (args.gate_mode == HIX2_GLP_GATE_LINEAR);
 
-    for (uint32_t j = 0u; j < k; ++j) {
-        float q_acc = 0.0f;
-        float g_acc = 0.0f;
-        const uint64_t j_base = static_cast<uint64_t>(j) * D;
-        for (uint32_t d = tid; d < D; d += 256u) {
-            const float xv = hix2_glp_load_elem_f32(args.x_io_va, x_base + d, DTYPE);
-            q_acc += xv * dirs[j_base + d];
-            if (use_linear_gate && gate_w != nullptr) {
-                g_acc += xv * gate_w[j_base + d];
-            }
-        }
-        const float q = hix2_glp_block_sum_256_f32(q_acc, s_red, tid, lane, sg);
-        const float g_raw = use_linear_gate
-            ? hix2_glp_block_sum_256_f32(g_acc, s_red, tid, lane, sg)
-            : 0.0f;
-        if (tid == 0u) {
-            const float m = (mix != nullptr) ? mix[j] : 1.0f;
-            const float pos = target_pos[j];
-            const float neg = target_neg[j];
-            const float t = ((1.0f + alpha_t) * 0.5f) * pos + ((1.0f - alpha_t) * 0.5f) * neg;
-            float g = 1.0f;
-            if (use_linear_gate && gate_b != nullptr) {
-                const float z = g_raw + gate_b[j];
-                if (args.gate_activation == HIX2_GLP_GATE_SIGMOID) {
-                    g = hix2_glp_sigmoid_f32(z);
-                } else if (args.gate_activation == HIX2_GLP_GATE_RELU) {
-                    g = max(z, 0.0f);
-                } else {
-                    g = z;
-                }
-                g = clamp(g, 0.0f, 1.0f);
-            }
-            const float q_target = (1.0f - m) * q + m * t;
-            s_coeff[j] = g * (q_target - q);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint32_t pass = 0u; pass < n_passes; ++pass) {
+        const uint64_t row_base = static_cast<uint64_t>(tok) * tok_rows +
+            ((conv == HIX2_GLP_STREAM_PER_STREAM) ? pass : 0u);
 
-    for (uint32_t d = tid; d < D; d += 256u) {
-        float delta = 0.0f;
         for (uint32_t j = 0u; j < k; ++j) {
-            const float c = s_coeff[j];
-            if (c != 0.0f) delta += c * dirs[static_cast<uint64_t>(j) * D + d];
+            float q_acc = 0.0f;
+            float g_acc = 0.0f;
+            const uint64_t j_base = static_cast<uint64_t>(j) * D;
+            for (uint32_t d = tid; d < D; d += 256u) {
+                const float xv = hix2_glp_stream_read_f32<DTYPE>(args.x_io_va, row_base, d, D, n_mean_rows, inv_hc);
+                q_acc += xv * dirs[j_base + d];
+                if (use_linear_gate && gate_w != nullptr) {
+                    g_acc += xv * gate_w[j_base + d];
+                }
+            }
+            const float q = hix2_glp_block_sum_256_f32(q_acc, s_red, tid, lane, sg);
+            const float g_raw = use_linear_gate
+                ? hix2_glp_block_sum_256_f32(g_acc, s_red, tid, lane, sg)
+                : 0.0f;
+            if (tid == 0u) {
+                const float m = (mix != nullptr) ? mix[j] : 1.0f;
+                const float pos = target_pos[j];
+                const float neg = target_neg[j];
+                const float t = ((1.0f + alpha_t) * 0.5f) * pos + ((1.0f - alpha_t) * 0.5f) * neg;
+                float g = 1.0f;
+                if (use_linear_gate && gate_b != nullptr) {
+                    const float z = g_raw + gate_b[j];
+                    if (args.gate_activation == HIX2_GLP_GATE_SIGMOID) {
+                        g = hix2_glp_sigmoid_f32(z);
+                    } else if (args.gate_activation == HIX2_GLP_GATE_RELU) {
+                        g = max(z, 0.0f);
+                    } else {
+                        g = z;
+                    }
+                    g = clamp(g, 0.0f, 1.0f);
+                }
+                const float q_target = (1.0f - m) * q + m * t;
+                s_coeff[j] = g * (q_target - q);
+            }
         }
-        if (delta != 0.0f) {
-            const uint64_t idx = x_base + d;
-            const float xv = hix2_glp_load_elem_f32(args.x_io_va, idx, DTYPE);
-            hix2_glp_store_elem_f32(args.x_io_va, idx, xv + delta, DTYPE);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint32_t d = tid; d < D; d += 256u) {
+            float delta = 0.0f;
+            for (uint32_t j = 0u; j < k; ++j) {
+                const float c = s_coeff[j];
+                if (c != 0.0f) delta += c * dirs[static_cast<uint64_t>(j) * D + d];
+            }
+            if (delta != 0.0f) {
+                hix2_glp_stream_add_f32<DTYPE>(args.x_io_va, row_base, d, D, n_mean_rows, delta);
+            }
+        }
+        if (pass + 1u < n_passes) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

@@ -1706,51 +1706,57 @@ pub fn applySteerHostStreams(
             }
         },
         .set, .basis => {
-            const inv_hc = 1.0 / @as(f64, @floatFromInt(hc));
+            const n_passes: usize = if (plan.stream_conv == .per_stream) hc else 1;
+            const n_mean_rows: usize = if (plan.stream_conv == .mean) hc else 1;
+            const inv_hc: f64 = if (plan.stream_conv == .mean) 1.0 / @as(f64, @floatFromInt(hc)) else 1.0;
             const slot = l_idx * r;
-            var coeffs: [MAX_RANK]f64 = undefined;
-            for (0..r) |j| {
-                const d = dirs[j * d_len .. (j + 1) * d_len];
-                var q: f64 = 0.0;
-                var g_raw: f64 = 0.0;
-                for (0..d_len) |hi| {
-                    var mean: f64 = 0.0;
-                    for (0..hc) |c| mean += @as(f64, vec[c * d_len + hi]);
-                    mean *= inv_hc;
-                    q += mean * @as(f64, d[hi]);
-                    if (plan.gate == .linear) {
-                        const gw = plan.gate_w[(slot + j) * d_len + hi];
-                        g_raw += mean * @as(f64, gw);
-                    }
-                }
-                var g: f64 = 1.0;
-                if (plan.gate == .linear) {
-                    const z = g_raw + @as(f64, plan.gate_b[slot + j]);
-                    g = switch (plan.gate_activation) {
-                        .identity => z,
-                        .sigmoid => 1.0 / (1.0 + @exp(-z)),
-                        .relu => @max(0.0, z),
-                    };
-                    g = std.math.clamp(g, 0.0, 1.0);
-                }
-                const m = @as(f64, plan.basis_mix[slot + j]);
-                const pos = @as(f64, plan.targets_pos[slot + j]);
-                const neg = @as(f64, plan.targets_neg[slot + j]);
-                const target = ((1.0 + @as(f64, alpha_eff)) * 0.5) * pos +
-                    ((1.0 - @as(f64, alpha_eff)) * 0.5) * neg;
-                const wanted = (1.0 - m) * q + m * target;
-                coeffs[j] = g * (wanted - q);
-            }
-            for (0..d_len) |hi| {
-                var delta: f64 = 0.0;
+            for (0..n_passes) |pass| {
+                const row_start: usize = if (plan.stream_conv == .per_stream) pass * d_len else 0;
+                var coeffs: [MAX_RANK]f64 = undefined;
                 for (0..r) |j| {
-                    if (coeffs[j] == 0.0) continue;
                     const d = dirs[j * d_len .. (j + 1) * d_len];
-                    delta += coeffs[j] * @as(f64, d[hi]);
+                    var q: f64 = 0.0;
+                    var g_raw: f64 = 0.0;
+                    for (0..d_len) |hi| {
+                        var s: f64 = 0.0;
+                        for (0..n_mean_rows) |c| s += @as(f64, vec[row_start + c * d_len + hi]);
+                        const xv = s * inv_hc;
+                        q += xv * @as(f64, d[hi]);
+                        if (plan.gate == .linear) {
+                            const gw = plan.gate_w[(slot + j) * d_len + hi];
+                            g_raw += xv * @as(f64, gw);
+                        }
+                    }
+                    var g: f64 = 1.0;
+                    if (plan.gate == .linear) {
+                        const z = g_raw + @as(f64, plan.gate_b[slot + j]);
+                        g = switch (plan.gate_activation) {
+                            .identity => z,
+                            .sigmoid => 1.0 / (1.0 + @exp(-z)),
+                            .relu => @max(0.0, z),
+                        };
+                        g = std.math.clamp(g, 0.0, 1.0);
+                    }
+                    const m = @as(f64, plan.basis_mix[slot + j]);
+                    const pos = @as(f64, plan.targets_pos[slot + j]);
+                    const neg = @as(f64, plan.targets_neg[slot + j]);
+                    const target = ((1.0 + @as(f64, alpha_eff)) * 0.5) * pos +
+                        ((1.0 - @as(f64, alpha_eff)) * 0.5) * neg;
+                    const wanted = (1.0 - m) * q + m * target;
+                    coeffs[j] = g * (wanted - q);
                 }
-                if (delta == 0.0) continue;
-                for (0..hc) |c| {
-                    vec[c * d_len + hi] += @floatCast(delta);
+                for (0..d_len) |hi| {
+                    var delta: f64 = 0.0;
+                    for (0..r) |j| {
+                        if (coeffs[j] == 0.0) continue;
+                        const d = dirs[j * d_len .. (j + 1) * d_len];
+                        delta += coeffs[j] * @as(f64, d[hi]);
+                    }
+                    if (delta == 0.0) continue;
+                    for (0..n_mean_rows) |c| {
+                        const idx = row_start + c * d_len + hi;
+                        vec[idx] = @floatCast(@as(f64, vec[idx]) + delta);
+                    }
                 }
             }
         },
@@ -3517,4 +3523,89 @@ test "GLP v4 oblique relu lowers to ASP with exact parity" {
     applySteerHostStreams(&plan, 0, 1.35, 2, &x_ref);
     try applyActProgHostStreams(&prog, 1.35, &x_asp, null);
     for (x_ref, x_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+}
+
+test "GLP v5 basis honors hc_count=4 mean, per_stream, and single conventions" {
+    const alloc = std.testing.allocator;
+    const kvs = [_]TestKvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 2 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+        .{ .key = "glp.gate", .val = .{ .str = "linear" } },
+        .{ .key = "glp.gate.activation", .val = .{ .str = "sigmoid" } },
+        .{ .key = "glp.alpha_default", .val = .{ .f32_v = 0.0 } },
+    };
+    const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const q1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const pos = [_]f32{ 3.0, 1.0 };
+    const neg = [_]f32{ 1.0, -1.0 };
+    const mix = [_]f32{ 1.0, 1.0 };
+    const gw0 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const gw1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const zero = [_]f32{0.0};
+    const ten = [_]f32{10.0};
+    const tensors = [_]TestTensor{
+        .{ .name = "basis.Q.0.0", .data = &q0 },
+        .{ .name = "basis.Q.0.1", .data = &q1 },
+        .{ .name = "basis.target.pos.0", .data = &pos },
+        .{ .name = "basis.target.neg.0", .data = &neg },
+        .{ .name = "basis.mix.0", .data = &mix },
+        .{ .name = "gate.w.0.0", .data = &gw0 },
+        .{ .name = "gate.b.0.0", .data = &ten },
+        .{ .name = "gate.w.0.1", .data = &gw1 },
+        .{ .name = "gate.b.0.1", .data = &zero },
+    };
+    const raw = try buildTestGguf(alloc, &kvs, &tensors, false);
+    defer alloc.free(raw);
+    var plan = try parseAndValidate(alloc, raw, .{ .num_layers = 1, .hidden_size = 4, .hc_count = 4, .is_hc_model = true });
+    defer plan.deinit();
+    try std.testing.expectEqual(StreamConvention.mean, plan.stream_conv);
+
+    const init_hc = [_]f32{
+        0.2, 0.0, 1.0, 0.0,
+        0.4, 0.5, 2.0, 0.0,
+        0.6, 1.0, 3.0, 0.0,
+        0.8, 0.5, 4.0, 0.0,
+    };
+
+    // mean: updates all 4 HC rows by the same delta from the mean [0.5, 0.5, 2.5, 0.0]
+    var x_mean = init_hc;
+    var x_mean_asp = init_hc;
+    applySteerHostStreams(&plan, 0, 0.0, 4, &x_mean);
+    var prog_mean = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+    defer prog_mean.deinit();
+    try applyActProgHostStreams(&prog_mean, 0.0, &x_mean_asp, null);
+    for (x_mean, x_mean_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+    for (0..4) |c| {
+        try std.testing.expectApproxEqAbs(x_mean[c * 4 + 0] - init_hc[c * 4 + 0], 1.5, 1e-3);
+        try std.testing.expectApproxEqAbs(x_mean[c * 4 + 1] - init_hc[c * 4 + 1], -0.31123, 1e-4);
+        try std.testing.expectEqual(init_hc[c * 4 + 2], x_mean[c * 4 + 2]);
+    }
+
+    // per_stream: each HC row updated independently
+    plan.stream_conv = .per_stream;
+    var x_ps = init_hc;
+    var x_ps_asp = init_hc;
+    applySteerHostStreams(&plan, 0, 0.0, 4, &x_ps);
+    var prog_ps = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+    defer prog_ps.deinit();
+    try applyActProgHostStreams(&prog_ps, 0.0, &x_ps_asp, null);
+    for (x_ps, x_ps_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+    for (0..4) |c| {
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), x_ps[c * 4 + 0], 1e-3);
+    }
+
+    // single: updates only stream 0; streams 1..3 untouched
+    plan.stream_conv = .single;
+    var x_s = init_hc;
+    var x_s_asp = init_hc;
+    applySteerHostStreams(&plan, 0, 0.0, 4, &x_s);
+    var prog_s = try lowerGlpPlanToActProg(alloc, &plan, 0, 0.0);
+    defer prog_s.deinit();
+    try applyActProgHostStreams(&prog_s, 0.0, &x_s_asp, null);
+    for (x_s, x_s_asp) |a, b_v| try std.testing.expectApproxEqAbs(a, b_v, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), x_s[0], 1e-3);
+    for (4..16) |idx| try std.testing.expectEqual(init_hc[idx], x_s[idx]);
 }
