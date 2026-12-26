@@ -24,6 +24,7 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 | Document | Purpose |
 | --- | --- |
 | [architecture/spotlight.md](architecture/spotlight.md) | 3-tier Spotlight design: retrieval-head kernels (RDNA & Metal), ModernBERT `ctxprune-small` CPU tier, and trained `LFM3` sidecar head |
+| [architecture/kir-migration-audit.md](architecture/kir-migration-audit.md) | `hix2-kir` migration & cross-repo dedup audit (`190` `hix2/kernels/` files + `hi2/zig/kernels/` overlap, Waves 0–5, and opportunistic dedup policy) |
 
 ## Specifications (`docs/specs/` & Pinned Specs)
 
