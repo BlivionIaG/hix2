@@ -7,6 +7,8 @@ const hy_cfg = @import("config.zig");
 const hy_weights = @import("weights.zig");
 const hy_dfly = @import("dfly21.zig");
 const hy_runner = @import("runner.zig");
+const hy_abi = @import("hy41_abi.zig");
+const hy_loader = @import("loader.zig");
 const hy_engine = @import("engine.zig");
 
 fn makeHy41Config() hy_cfg.Hy41Config {
@@ -224,4 +226,128 @@ test "Hy41Engine backend vtable, --speculator none, telemetry JSON, and model_co
     try std.testing.expectEqual(@as(u32, 120_832), lc_args.out_stride);
     try std.testing.expectEqual(@as(u32, 60_416), lc_args.out_row_offset);
     try std.testing.expectEqual(@as(u32, 3), lc_args.slot_id);
+}
+
+test "PR B review fixes: runner semantic analysis, dense out_stride, broadcast LE/overflow/trailing, weights guards, dfly bounds, kvBytesPerSeq" {
+    const allocator = std.testing.allocator;
+
+    // P1 #2: force full semantic analysis of Hy41KernelSet.load against real DeviceHAL API.
+    _ = &hy_runner.Hy41KernelSet.load;
+
+    // P1 #1: Hix2Hy41DenseArgs out_stride explicit + zero fallback (72 B).
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41DenseArgs));
+    const dn_default = hy_abi.Hix2Hy41DenseArgs{ .m_tokens = 3, .n_out = 64, .k_in = 128, .out_row_offset = 0, .out_stride = 0 };
+    const dn_eff_def: u32 = if (dn_default.out_stride != 0) dn_default.out_stride else dn_default.n_out;
+    try std.testing.expectEqual(@as(u32, 64), dn_eff_def);
+    const dn_tp = hy_abi.Hix2Hy41DenseArgs{ .m_tokens = 2, .n_out = 30_208, .k_in = 3072, .out_row_offset = 60_416, .out_stride = 120_832 };
+    const dn_eff_tp: u32 = if (dn_tp.out_stride != 0) dn_tp.out_stride else dn_tp.n_out;
+    try std.testing.expectEqual(@as(u64, 120_832 + 60_421), @as(u64, 1) * dn_eff_tp + (dn_tp.out_row_offset + 5));
+
+    // P1 #3 + P2 #6: EngramBroadcastHeader LE roundtrip, overflow rejection, trailing-byte rejection.
+    const big_hdr = hy_engine.EngramBroadcastHeader{
+        .num_tokens = std.math.maxInt(u32),
+        .num_layers = 4,
+        .cols_per_layer = std.math.maxInt(u32),
+        .row_bytes = 192,
+    };
+    try std.testing.expectError(error.Overflow, big_hdr.payloadBytes());
+    try std.testing.expectError(
+        error.Overflow,
+        hy_engine.packEngramBroadcastFrame(allocator, std.math.maxInt(u32), 4, std.math.maxInt(u32), 192, &.{ &.{}, &.{}, &.{}, &.{} }),
+    );
+    var hdr_buf: [hy_engine.EngramBroadcastHeader.WIRE_BYTES]u8 = undefined;
+    const good_hdr = hy_engine.EngramBroadcastHeader{ .num_tokens = 1, .num_layers = 1, .cols_per_layer = 2, .row_bytes = 4 };
+    try good_hdr.writeTo(&hdr_buf);
+    try std.testing.expectEqual(@as(u32, hy_engine.EngramBroadcastHeader.MAGIC), std.mem.readInt(u32, hdr_buf[0..4], .little));
+    const parsed_hdr = try hy_engine.EngramBroadcastHeader.readFrom(&hdr_buf);
+    try std.testing.expectEqual(good_hdr.num_tokens, parsed_hdr.num_tokens);
+    try std.testing.expectEqual(good_hdr.row_bytes, parsed_hdr.row_bytes);
+
+    const frame = try hy_engine.packEngramBroadcastFrame(allocator, 1, 1, 2, 4, &.{"ABCDEFGH"});
+    defer allocator.free(frame);
+    const trailing = try allocator.alloc(u8, frame.len + 1);
+    defer allocator.free(trailing);
+    @memcpy(trailing[0..frame.len], frame);
+    trailing[frame.len] = 0;
+    try std.testing.expectError(error.BroadcastFrameTrailingBytes, hy_engine.unpackEngramLayerSlice(trailing, 0));
+
+    // P2 #7: vtStep must not mutate prefill_tokens/decode_tokens/generated when step_hook errors.
+    const cfg = makeHy41Config();
+    const eng_err = try hy_engine.Hy41Engine.init(allocator, .{ .speculator_mode = .none }, cfg, 0, 0);
+    defer eng_err.deinit();
+    const FailHook = struct {
+        fn run(_: *hy_engine.Hy41Engine, _: *hy_engine.PendingReq) anyerror!u32 {
+            return error.SimulatedGpuFailure;
+        }
+    };
+    eng_err.step_hook = FailHook.run;
+    const be_err = eng_err.asBackend();
+    _ = try be_err.enqueue(&.{ 1, 2, 3, 4 }, &.{}, .{ .max_tokens = 4 }, null);
+    try std.testing.expectError(error.SimulatedGpuFailure, be_err.step());
+    try std.testing.expectEqual(@as(u64, 0), eng_err.telemetry.prefill_tokens);
+    try std.testing.expectEqual(@as(u64, 0), eng_err.telemetry.decode_tokens);
+    try std.testing.expectEqual(@as(usize, 0), eng_err.queue.items[0].generated);
+    try std.testing.expectEqual(@as(u64, 0), eng_err.dfly.telemetry.disabled_steps);
+
+    // P2 #8: estimateRankVramBudget guards (first_k_dense_replace > layers, engram_max_ngram_size == 0)
+    // and attachDiskEngramTables re-attach does not leak or double-count.
+    var weird_cfg = cfg;
+    weird_cfg.first_k_dense_replace = weird_cfg.num_hidden_layers + 5;
+    weird_cfg.engram_max_ngram_size = 0;
+    const plan = try hy_weights.TpEpShardPlan.init(&cfg, 4, 0, 4, 0);
+    const wb = hy_weights.estimateRankVramBudget(&weird_cfg, &plan, 32 * 1024 * 1024 * 1024, 65_536, 1, 2, 2, true);
+    try std.testing.expectEqual(@as(u64, 0), wb.routed_moe_bytes);
+
+    // P2 #9: vocab alignment check rejects unaligned TP>1 shard when dfly.has_own_lm_head=true.
+    var unaligned_cfg = cfg;
+    unaligned_cfg.vocab_size = 120_836; // /4 = 30209, not 128-aligned
+    try std.testing.expectError(error.VocabShardNotFp8BlockAligned, hy_weights.TpEpShardPlan.init(&unaligned_cfg, 4, 0, 4, 0));
+
+    // P2 #9: INT8 KV budget accounts for 2B/row FP16 scales and matches Hy41Engine.kvBytesPerSeq().
+    const eng_i8 = try hy_engine.Hy41Engine.init(allocator, .{ .max_seq_len = 262_144, .kv_i8 = true }, cfg, 0, 0);
+    defer eng_i8.deinit();
+    const b_i8 = hy_weights.estimateRankVramBudget(&cfg, &plan, 32 * 1024 * 1024 * 1024, 262_144, 1, 1, 1, true);
+    try std.testing.expectEqual(b_i8.kv_cache_bytes, eng_i8.kvBytesPerSeq());
+
+    // P2 #8: re-attaching disk Engram tables replaces slot cleanly without double-counting.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw: [4 * 16]u8 = @splat(0x5A);
+    try tmp.dir.writeFile(io, .{ .sub_path = "e.bin", .data = &raw });
+    const abs_path = try tmp.dir.realPathFileAlloc(io, "e.bin", allocator);
+    defer allocator.free(abs_path);
+    var manifest = hy_loader.Hy41Manifest{
+        .allocator = allocator,
+        .config = cfg,
+        .dir = undefined,
+    };
+    const shard_path = try allocator.dupe(u8, abs_path);
+    defer allocator.free(shard_path);
+    manifest.num_engram_shards = 1;
+    manifest.engram_shards[0] = .{
+        .slot = 0,
+        .layer_id_1based = 2,
+        .backbone_layer_idx = 1,
+        .shard_path = shard_path,
+        .data_offset = 0,
+        .total_rows = 4,
+        .head_dim = 8,
+        .row_bytes = 16,
+        .dtype = .bf16,
+    };
+    var weights = try hy_weights.Hy41Weights.initSkeleton(allocator, cfg, plan);
+    defer weights.deinit();
+    try weights.attachDiskEngramTables(&manifest, 4);
+    try std.testing.expectEqual(@as(u32, 1), weights.num_engram_tables);
+    try weights.attachDiskEngramTables(&manifest, 4);
+    try std.testing.expectEqual(@as(u32, 1), weights.num_engram_tables);
+
+    // P3 #11: DFly2.1 buildKeyList slot bounds & verifyGreedy specTokensPerStep bound.
+    var dfly = hy_dfly.Dfly21State.init(cfg.dfly, true);
+    dfly.cfg.logit_correction_num_slots = 4;
+    var kl: [2176]i32 = undefined;
+    try std.testing.expectError(error.InvalidDraftSlot, dfly.buildKeyList(&.{}, 10, 8, &kl));
+    try std.testing.expectError(error.PositionOverflow, dfly.buildKeyList(&.{}, std.math.maxInt(u32), 1, &kl));
+    try std.testing.expectError(error.TooManyDraftTokens, dfly.verifyGreedy(0, &.{ 1, 2, 3, 4, 5 }, &.{ 1, 2, 3, 4, 5, 6 }));
 }

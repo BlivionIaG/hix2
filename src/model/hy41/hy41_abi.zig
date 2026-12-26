@@ -408,10 +408,12 @@ pub const Hix2Hy41DenseArgs = extern struct {
     out_row_offset: u32 = 0,
     flags: u32 = 0,
     aux_u32: u32 = 0,
+    out_stride: u32 = 0,
+    pad: u32 = 0,
 };
 
 comptime {
-    if (@sizeOf(Hix2Hy41DenseArgs) != 64) @compileError("Hix2Hy41DenseArgs size mismatch");
+    if (@sizeOf(Hix2Hy41DenseArgs) != 72) @compileError("Hix2Hy41DenseArgs size mismatch");
     if (@alignOf(Hix2Hy41DenseArgs) != 8) @compileError("Hix2Hy41DenseArgs align mismatch");
     if (@offsetOf(Hix2Hy41DenseArgs, "x_va") != 0) @compileError("Hix2Hy41DenseArgs.x_va offset mismatch");
     if (@offsetOf(Hix2Hy41DenseArgs, "w_va") != 8) @compileError("Hix2Hy41DenseArgs.w_va offset mismatch");
@@ -424,6 +426,8 @@ comptime {
     if (@offsetOf(Hix2Hy41DenseArgs, "out_row_offset") != 52) @compileError("Hix2Hy41DenseArgs.out_row_offset offset mismatch");
     if (@offsetOf(Hix2Hy41DenseArgs, "flags") != 56) @compileError("Hix2Hy41DenseArgs.flags offset mismatch");
     if (@offsetOf(Hix2Hy41DenseArgs, "aux_u32") != 60) @compileError("Hix2Hy41DenseArgs.aux_u32 offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "out_stride") != 64) @compileError("Hix2Hy41DenseArgs.out_stride offset mismatch");
+    if (@offsetOf(Hix2Hy41DenseArgs, "pad") != 68) @compileError("Hix2Hy41DenseArgs.pad offset mismatch");
 }
 
 /// Store latent KV [kv_lora + qk_rope] into linear or SWA ring (FP16 or INT8).

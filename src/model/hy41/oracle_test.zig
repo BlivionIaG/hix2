@@ -92,7 +92,7 @@ test "Hy41 ABI package emits valid layouts and KernelBundle metadata" {
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(hy_abi.Hix2Hy41EngramArgs));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41DflyFuseArgs));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(hy_abi.Hix2Hy41DflyLcArgs));
-    try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41DenseArgs));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41DenseArgs));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(hy_abi.Hix2Hy41KvStoreArgs));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(hy_abi.Hix2Hy41ArgmaxArgs));
 }

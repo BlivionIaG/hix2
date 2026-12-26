@@ -1,6 +1,6 @@
 //! Hy4.1-Flash-INT4 + DFly2.1 `hix2-kir` KernelBundle binder & forward dispatch plan.
 //!
-//! Binds all 8 Wave32 `hix2-kir` `.hsaco` modules (28 kernels) via compile-time
+//! Binds all 8 Wave32 `hix2-kir` `.hsaco` modules (30 kernels) via compile-time
 //! checked `src/hal/kernel_bundle.zig`.
 
 const std = @import("std");
@@ -73,15 +73,21 @@ pub const Hy41KernelSet = struct {
     dfly: Dfly21Kernels,
     dense: DenseKernels,
 
-    pub fn load(device: hal.DeviceHAL, hsaco_dir: []const u8) !Hy41KernelSet {
-        const m_fp8 = try device.loadModuleFromDir(hsaco_dir, "hy41_fp8_b128.hsaco");
-        const m_i4 = try device.loadModuleFromDir(hsaco_dir, "hy41_i4_g128.hsaco");
-        const m_ihc = try device.loadModuleFromDir(hsaco_dir, "hy41_ihc.hsaco");
-        const m_mla = try device.loadModuleFromDir(hsaco_dir, "hy41_mla.hsaco");
-        const m_idx = try device.loadModuleFromDir(hsaco_dir, "hy41_indexer.hsaco");
-        const m_eng = try device.loadModuleFromDir(hsaco_dir, "hy41_engram.hsaco");
-        const m_df = try device.loadModuleFromDir(hsaco_dir, "hy41_dfly21.hsaco");
-        const m_dn = try device.loadModuleFromDir(hsaco_dir, "hy41_dense.hsaco");
+    pub fn load(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dev: u32,
+        device: hal.DeviceHAL,
+        hsaco_dir: []const u8,
+    ) !Hy41KernelSet {
+        const m_fp8 = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_fp8_b128.hsaco");
+        const m_i4 = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_i4_g128.hsaco");
+        const m_ihc = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_ihc.hsaco");
+        const m_mla = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_mla.hsaco");
+        const m_idx = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_indexer.hsaco");
+        const m_eng = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_engram.hsaco");
+        const m_df = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_dfly21.hsaco");
+        const m_dn = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "hy41_dense.hsaco");
 
         return .{
             .fp8 = try kb.loadRequired(Fp8B128Kernels, device, m_fp8, .{

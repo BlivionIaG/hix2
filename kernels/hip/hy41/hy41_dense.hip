@@ -39,7 +39,8 @@ void hix2_hy41_bf16_gemv(Hix2Hy41DenseArgs a) {
         if (has_bias) {
             acc += hix2_bf16_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.bias_va)[n]);
         }
-        const uint64_t idx = static_cast<uint64_t>(m) * a.n_out + (a.out_row_offset + n);
+        const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.n_out;
+        const uint64_t idx = static_cast<uint64_t>(m) * out_stride + (a.out_row_offset + n);
         if (out_f32) {
             reinterpret_cast<G_PTR(float)>(a.out_va)[idx] = acc;
         } else {
@@ -107,6 +108,8 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_hy41_kv_store(Hix2Hy41KvStoreArgs a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.x);
     if (m >= a.m_tokens) return;
+    // Avoid multi-CTA races on the same SWA ring slot when a prefill chunk exceeds ring_cap.
+    if (a.ring_cap > 0u && (static_cast<uint64_t>(m) + a.ring_cap) < static_cast<uint64_t>(a.m_tokens)) return;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t stride = a.kv_lora + a.qk_rope;
     const uint32_t raw_slot = a.slot_base + m;
@@ -121,6 +124,7 @@ void hix2_hy41_kv_store(Hix2Hy41KvStoreArgs a) {
         for (uint32_t d = tid; d < a.qk_rope; d += 256u) dst[a.kv_lora + d] = kr_in[d];
         return;
     }
+    if (a.scale_va == 0ull) return;
 
     __shared__ float s_max[8];
     __shared__ float s_inv;
@@ -130,7 +134,8 @@ void hix2_hy41_kv_store(Hix2Hy41KvStoreArgs a) {
     float amax = 0.0f;
     for (uint32_t d = tid; d < stride; d += 256u) {
         const uint16_t b = (d < a.kv_lora) ? kv_in[d] : kr_in[d - a.kv_lora];
-        amax = fmaxf(amax, fabsf(hix2_kir::f16_bits_to_f32(b)));
+        const float v = hix2_kir::f16_bits_to_f32(b);
+        if (__builtin_isfinite(v)) amax = fmaxf(amax, fabsf(v));
     }
     const float w_max = hix2_kir::wave_max_f32(amax);
     if (lane == 0u) s_max[wave] = w_max;
@@ -138,10 +143,20 @@ void hix2_hy41_kv_store(Hix2Hy41KvStoreArgs a) {
     if (tid == 0u) {
         float gmax = 0.0f;
         #pragma unroll
-        for (uint32_t w = 0u; w < 8u; ++w) gmax = fmaxf(gmax, s_max[w]);
-        const float sc = (gmax > 1.0e-8f) ? (gmax / 127.0f) : 1.0f;
-        reinterpret_cast<G_PTR(uint16_t)>(a.scale_va)[slot] = hix2_kir::f32_to_f16_bits_rn(sc);
-        s_inv = 1.0f / sc;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (__builtin_isfinite(s_max[w])) gmax = fmaxf(gmax, s_max[w]);
+        }
+        constexpr float kFp16MinSub = 5.9604644775390625e-8f; // 2^-24
+        constexpr float kFp16Max = 65504.0f;
+        float sc = kFp16MinSub;
+        if (gmax > 0.0f && __builtin_isfinite(gmax)) {
+            const float raw_sc = gmax * (1.0f / 127.0f);
+            sc = (raw_sc > kFp16MinSub) ? fminf(raw_sc, kFp16Max) : kFp16MinSub;
+        }
+        const uint16_t sc_h = hix2_kir::f32_to_f16_bits_rn(sc);
+        reinterpret_cast<G_PTR(uint16_t)>(a.scale_va)[slot] = sc_h;
+        const float sc_q = hix2_kir::f16_bits_to_f32(sc_h);
+        s_inv = (gmax > 0.0f && sc_q > 0.0f && __builtin_isfinite(sc_q)) ? (1.0f / sc_q) : 0.0f;
     }
     __syncthreads();
 
@@ -149,9 +164,20 @@ void hix2_hy41_kv_store(Hix2Hy41KvStoreArgs a) {
     G_PTR(int8_t) dst = reinterpret_cast<G_PTR(int8_t)>(a.cache_va) + static_cast<uint64_t>(slot) * stride;
     for (uint32_t d = tid; d < stride; d += 256u) {
         const uint16_t b = (d < a.kv_lora) ? kv_in[d] : kr_in[d - a.kv_lora];
-        const float qf = rintf(hix2_kir::f16_bits_to_f32(b) * inv);
-        const float qc = fminf(fmaxf(qf, -127.0f), 127.0f);
-        dst[d] = static_cast<int8_t>(static_cast<int32_t>(qc));
+        const float v = hix2_kir::f16_bits_to_f32(b);
+        int8_t q = 0;
+        if (__builtin_isnan(v)) {
+            q = 0;
+        } else if (__builtin_isinf(v)) {
+            q = (v > 0.0f) ? static_cast<int8_t>(127) : static_cast<int8_t>(-127);
+        } else if (inv > 0.0f) {
+            const float qf = rintf(v * inv);
+            const float qc = __builtin_isfinite(qf)
+                ? fminf(fmaxf(qf, -127.0f), 127.0f)
+                : ((v > 0.0f) ? 127.0f : -127.0f);
+            q = static_cast<int8_t>(static_cast<int32_t>(qc));
+        }
+        dst[d] = q;
     }
 }
 
@@ -162,32 +188,45 @@ void hix2_hy41_argmax_f32(Hix2Hy41ArgmaxArgs a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.x);
     if (m >= a.m_tokens) return;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    if (a.n_vocab == 0u) {
+        if (tid == 0u) {
+            reinterpret_cast<G_PTR(float)>(a.out_val_va)[m] = -__builtin_inff();
+            reinterpret_cast<G_PTR(uint32_t)>(a.out_idx_va)[m] = 0xffffffffu;
+        }
+        return;
+    }
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
     __shared__ float s_val[8];
     __shared__ uint32_t s_idx[8];
 
+    auto is_better = [](float cand_v, uint32_t cand_i, float cur_v, uint32_t cur_i) -> bool {
+        if (cand_i == 0xffffffffu || __builtin_isnan(cand_v)) return false;
+        if (cur_i == 0xffffffffu) return true;
+        return (cand_v > cur_v) || (cand_v == cur_v && cand_i < cur_i);
+    };
+
     G_CPTR(float) row = reinterpret_cast<G_CPTR(float)>(a.logits_va) + static_cast<uint64_t>(m) * a.n_vocab;
-    float best_v = -3.402823466e+38f;
-    uint32_t best_i = 0u;
+    float best_v = -__builtin_inff();
+    uint32_t best_i = 0xffffffffu;
     for (uint32_t i = tid; i < a.n_vocab; i += 256u) {
         const float v = row[i];
-        if (v > best_v || (v == best_v && i < best_i)) {
+        if (is_better(v, i, best_v, best_i)) {
             best_v = v;
             best_i = i;
         }
     }
     float ov16 = hix2_shfl_xor_f32<16>(best_v); uint32_t oi16 = hix2_shfl_xor_u32<16>(best_i);
-    if (ov16 > best_v || (ov16 == best_v && oi16 < best_i)) { best_v = ov16; best_i = oi16; }
+    if (is_better(ov16, oi16, best_v, best_i)) { best_v = ov16; best_i = oi16; }
     float ov8 = hix2_shfl_xor_f32<8>(best_v); uint32_t oi8 = hix2_shfl_xor_u32<8>(best_i);
-    if (ov8 > best_v || (ov8 == best_v && oi8 < best_i)) { best_v = ov8; best_i = oi8; }
+    if (is_better(ov8, oi8, best_v, best_i)) { best_v = ov8; best_i = oi8; }
     float ov4 = hix2_shfl_xor_f32<4>(best_v); uint32_t oi4 = hix2_shfl_xor_u32<4>(best_i);
-    if (ov4 > best_v || (ov4 == best_v && oi4 < best_i)) { best_v = ov4; best_i = oi4; }
+    if (is_better(ov4, oi4, best_v, best_i)) { best_v = ov4; best_i = oi4; }
     float ov2 = hix2_shfl_xor_f32<2>(best_v); uint32_t oi2 = hix2_shfl_xor_u32<2>(best_i);
-    if (ov2 > best_v || (ov2 == best_v && oi2 < best_i)) { best_v = ov2; best_i = oi2; }
+    if (is_better(ov2, oi2, best_v, best_i)) { best_v = ov2; best_i = oi2; }
     float ov1 = hix2_shfl_xor_f32<1>(best_v); uint32_t oi1 = hix2_shfl_xor_u32<1>(best_i);
-    if (ov1 > best_v || (ov1 == best_v && oi1 < best_i)) { best_v = ov1; best_i = oi1; }
+    if (is_better(ov1, oi1, best_v, best_i)) { best_v = ov1; best_i = oi1; }
     if (lane == 0u) { s_val[wave] = best_v; s_idx[wave] = best_i; }
     __syncthreads();
     if (tid == 0u) {
@@ -195,12 +234,12 @@ void hix2_hy41_argmax_f32(Hix2Hy41ArgmaxArgs a) {
         uint32_t gi = s_idx[0];
         #pragma unroll
         for (uint32_t w = 1u; w < 8u; ++w) {
-            if (s_val[w] > gv || (s_val[w] == gv && s_idx[w] < gi)) {
+            if (is_better(s_val[w], s_idx[w], gv, gi)) {
                 gv = s_val[w];
                 gi = s_idx[w];
             }
         }
-        reinterpret_cast<G_PTR(float)>(a.out_val_va)[m] = gv;
-        reinterpret_cast<G_PTR(uint32_t)>(a.out_idx_va)[m] = a.row_offset + gi;
+        reinterpret_cast<G_PTR(float)>(a.out_val_va)[m] = (gi == 0xffffffffu) ? -__builtin_inff() : gv;
+        reinterpret_cast<G_PTR(uint32_t)>(a.out_idx_va)[m] = (gi == 0xffffffffu) ? 0xffffffffu : (a.row_offset + gi);
     }
 }

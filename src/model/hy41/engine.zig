@@ -82,17 +82,48 @@ pub const Hy41Telemetry = struct {
 };
 
 /// Wire header for rank-0 disk-Engram -> ranks 1..3 P2P broadcast (`12 KiB/tok` payload follows).
+/// Always serialized in explicit little-endian wire order (24 bytes).
 pub const EngramBroadcastHeader = extern struct {
-    magic: u32 = 0x4859_454E, // "HYEN"
+    pub const MAGIC: u32 = 0x4859_454E; // "HYEN"
+    pub const WIRE_BYTES: usize = 24;
+
+    magic: u32 = MAGIC,
     num_tokens: u32,
     num_layers: u32,
     cols_per_layer: u32,
     row_bytes: u32,
     pad0: u32 = 0,
 
-    pub fn payloadBytes(self: EngramBroadcastHeader) usize {
-        return @as(usize, self.num_tokens) * @as(usize, self.num_layers) *
-            @as(usize, self.cols_per_layer) * @as(usize, self.row_bytes);
+    pub fn layerBytes(self: EngramBroadcastHeader) !usize {
+        const a = try std.math.mul(usize, self.num_tokens, self.cols_per_layer);
+        return std.math.mul(usize, a, self.row_bytes);
+    }
+
+    pub fn payloadBytes(self: EngramBroadcastHeader) !usize {
+        const lb = try self.layerBytes();
+        return std.math.mul(usize, lb, self.num_layers);
+    }
+
+    pub fn writeTo(self: EngramBroadcastHeader, dst: []u8) !void {
+        if (dst.len < WIRE_BYTES) return error.BroadcastHeaderBufferTooSmall;
+        std.mem.writeInt(u32, dst[0..4], self.magic, .little);
+        std.mem.writeInt(u32, dst[4..8], self.num_tokens, .little);
+        std.mem.writeInt(u32, dst[8..12], self.num_layers, .little);
+        std.mem.writeInt(u32, dst[12..16], self.cols_per_layer, .little);
+        std.mem.writeInt(u32, dst[16..20], self.row_bytes, .little);
+        std.mem.writeInt(u32, dst[20..24], self.pad0, .little);
+    }
+
+    pub fn readFrom(src: []const u8) !EngramBroadcastHeader {
+        if (src.len < WIRE_BYTES) return error.TruncatedBroadcastFrame;
+        return .{
+            .magic = std.mem.readInt(u32, src[0..4], .little),
+            .num_tokens = std.mem.readInt(u32, src[4..8], .little),
+            .num_layers = std.mem.readInt(u32, src[8..12], .little),
+            .cols_per_layer = std.mem.readInt(u32, src[12..16], .little),
+            .row_bytes = std.mem.readInt(u32, src[16..20], .little),
+            .pad0 = std.mem.readInt(u32, src[20..24], .little),
+        };
     }
 };
 
@@ -112,10 +143,13 @@ pub fn packEngramBroadcastFrame(
         .cols_per_layer = cols_per_layer,
         .row_bytes = row_bytes,
     };
-    const layer_bytes = @as(usize, num_tokens) * @as(usize, cols_per_layer) * @as(usize, row_bytes);
-    const out = try allocator.alloc(u8, @sizeOf(EngramBroadcastHeader) + hdr.payloadBytes());
-    @memcpy(out[0..@sizeOf(EngramBroadcastHeader)], std.mem.asBytes(&hdr));
-    var off: usize = @sizeOf(EngramBroadcastHeader);
+    const layer_bytes = try hdr.layerBytes();
+    const payload_bytes = try std.math.mul(usize, layer_bytes, num_layers);
+    const total_bytes = try std.math.add(usize, EngramBroadcastHeader.WIRE_BYTES, payload_bytes);
+    const out = try allocator.alloc(u8, total_bytes);
+    errdefer allocator.free(out);
+    try hdr.writeTo(out[0..EngramBroadcastHeader.WIRE_BYTES]);
+    var off: usize = EngramBroadcastHeader.WIRE_BYTES;
     for (per_layer_rows) |rows| {
         if (rows.len != layer_bytes) return error.LayerPayloadSizeMismatch;
         @memcpy(out[off .. off + layer_bytes], rows);
@@ -126,16 +160,18 @@ pub fn packEngramBroadcastFrame(
 
 /// Unpack a rank-0 Engram broadcast frame and return header + slice for `layer_slot`.
 pub fn unpackEngramLayerSlice(frame: []const u8, layer_slot: usize) !struct { hdr: EngramBroadcastHeader, rows: []const u8 } {
-    if (frame.len < @sizeOf(EngramBroadcastHeader)) return error.TruncatedBroadcastFrame;
-    var hdr: EngramBroadcastHeader = undefined;
-    @memcpy(std.mem.asBytes(&hdr), frame[0..@sizeOf(EngramBroadcastHeader)]);
-    if (hdr.magic != 0x4859_454E) return error.BadBroadcastMagic;
+    const hdr = try EngramBroadcastHeader.readFrom(frame);
+    if (hdr.magic != EngramBroadcastHeader.MAGIC) return error.BadBroadcastMagic;
     if (layer_slot >= hdr.num_layers) return error.InvalidLayerSlot;
-    const expected = @sizeOf(EngramBroadcastHeader) + hdr.payloadBytes();
+    const layer_bytes = try hdr.layerBytes();
+    const payload_bytes = try std.math.mul(usize, layer_bytes, hdr.num_layers);
+    const expected = try std.math.add(usize, EngramBroadcastHeader.WIRE_BYTES, payload_bytes);
     if (frame.len < expected) return error.TruncatedBroadcastFrame;
-    const layer_bytes = @as(usize, hdr.num_tokens) * @as(usize, hdr.cols_per_layer) * @as(usize, hdr.row_bytes);
-    const start = @sizeOf(EngramBroadcastHeader) + layer_slot * layer_bytes;
-    return .{ .hdr = hdr, .rows = frame[start .. start + layer_bytes] };
+    if (frame.len != expected) return error.BroadcastFrameTrailingBytes;
+    const layer_off = try std.math.mul(usize, layer_slot, layer_bytes);
+    const start = try std.math.add(usize, EngramBroadcastHeader.WIRE_BYTES, layer_off);
+    const end = try std.math.add(usize, start, layer_bytes);
+    return .{ .hdr = hdr, .rows = frame[start..end] };
 }
 
 pub const PendingReq = struct {
@@ -193,8 +229,14 @@ pub const Hy41Engine = struct {
 
     pub fn kvBytesPerSeq(self: *const Hy41Engine) u64 {
         const kv_elem: u64 = if (self.cfg.kv_i8) 1 else 2;
-        return @as(u64, self.cfg.max_seq_len) * self.model_cfg.kvBytesPerToken(kv_elem, 2) +
-            self.model_cfg.swaRingBytes(kv_elem);
+        const idx_elem: u64 = if (self.cfg.kv_i8) 1 else 2;
+        const scale_per_row: u64 = if (self.cfg.kv_i8) 2 else 0;
+        const sparse_n: u64 = self.model_cfg.sparseLayerCount();
+        const swa_n: u64 = if (self.model_cfg.num_hidden_layers > sparse_n) self.model_cfg.num_hidden_layers - sparse_n else 0;
+        const scale_bytes = (sparse_n * @as(u64, self.cfg.max_seq_len) + swa_n * @as(u64, self.model_cfg.sliding_window)) * scale_per_row;
+        return @as(u64, self.cfg.max_seq_len) * self.model_cfg.kvBytesPerToken(kv_elem, idx_elem) +
+            self.model_cfg.swaRingBytes(kv_elem) +
+            scale_bytes;
     }
 
     pub fn snapshotTelemetry(self: *const Hy41Engine) Hy41Telemetry {
@@ -245,22 +287,24 @@ pub const Hy41Engine = struct {
             return self.queue.items.len > 0;
         }
         if (self.step_hook == null) return error.GpuBackendNotAttached;
-        if (req.generated == 0) self.telemetry.prefill_tokens += req.prompt_tokens.len;
+        const was_prefill = (req.generated == 0);
         const tok = try self.step_hook.?(self, req);
-        if (!self.dfly.enabled) self.dfly.recordDisabledStep();
-        req.generated += 1;
-        self.telemetry.decode_tokens += 1;
+        const next_generated = req.generated + 1;
         const hit_eos = (req.eos_token_id != null and tok == req.eos_token_id.?) or tok == self.model_cfg.eos_token_id;
         const max_toks = if (req.sampling.max_tokens > 0) req.sampling.max_tokens else 1;
-        const done = hit_eos or req.generated >= max_toks;
+        const done = hit_eos or next_generated >= max_toks;
         try self.ready_deltas.append(self.allocator, .{
             .req_id = req.req_id,
             .token_id = tok,
             .finished = done,
             .finish_reason = if (hit_eos) "stop" else if (done) "length" else "",
             .prompt_tokens = req.prompt_tokens.len,
-            .completion_tokens = req.generated,
+            .completion_tokens = next_generated,
         });
+        if (was_prefill) self.telemetry.prefill_tokens += req.prompt_tokens.len;
+        if (!self.dfly.enabled) self.dfly.recordDisabledStep();
+        req.generated = next_generated;
+        self.telemetry.decode_tokens += 1;
         if (done) {
             self.allocator.free(req.prompt_tokens);
             _ = self.queue.orderedRemove(0);

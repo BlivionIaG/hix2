@@ -211,7 +211,9 @@ typedef struct Hix2Hy41DenseArgs {
     uint32_t out_row_offset;
     uint32_t flags;
     uint32_t aux_u32;
-} Hix2Hy41DenseArgs; /* 64 bytes, align 8 */
+    uint32_t out_stride;
+    uint32_t pad;
+} Hix2Hy41DenseArgs; /* 72 bytes, align 8 */
 
 /* Store latent KV [kv_lora + qk_rope] into linear or SWA ring (FP16 or INT8). — source: abi/hy41/hix2_hy41_abi.h */
 typedef struct Hix2Hy41KvStoreArgs {
@@ -407,7 +409,7 @@ static_assert(offsetof(struct Hix2Hy41DflyLcArgs, slot_id) == 72, "Hix2Hy41DflyL
 static_assert(offsetof(struct Hix2Hy41DflyLcArgs, out_row_offset) == 76, "Hix2Hy41DflyLcArgs.out_row_offset offset mismatch");
 static_assert(offsetof(struct Hix2Hy41DflyLcArgs, out_stride) == 80, "Hix2Hy41DflyLcArgs.out_stride offset mismatch");
 static_assert(offsetof(struct Hix2Hy41DflyLcArgs, pad) == 84, "Hix2Hy41DflyLcArgs.pad offset mismatch");
-static_assert(sizeof(struct Hix2Hy41DenseArgs) == 64, "Hix2Hy41DenseArgs size mismatch");
+static_assert(sizeof(struct Hix2Hy41DenseArgs) == 72, "Hix2Hy41DenseArgs size mismatch");
 static_assert(alignof(struct Hix2Hy41DenseArgs) == 8, "Hix2Hy41DenseArgs align mismatch");
 static_assert(offsetof(struct Hix2Hy41DenseArgs, x_va) == 0, "Hix2Hy41DenseArgs.x_va offset mismatch");
 static_assert(offsetof(struct Hix2Hy41DenseArgs, w_va) == 8, "Hix2Hy41DenseArgs.w_va offset mismatch");
@@ -420,6 +422,8 @@ static_assert(offsetof(struct Hix2Hy41DenseArgs, k_in) == 48, "Hix2Hy41DenseArgs
 static_assert(offsetof(struct Hix2Hy41DenseArgs, out_row_offset) == 52, "Hix2Hy41DenseArgs.out_row_offset offset mismatch");
 static_assert(offsetof(struct Hix2Hy41DenseArgs, flags) == 56, "Hix2Hy41DenseArgs.flags offset mismatch");
 static_assert(offsetof(struct Hix2Hy41DenseArgs, aux_u32) == 60, "Hix2Hy41DenseArgs.aux_u32 offset mismatch");
+static_assert(offsetof(struct Hix2Hy41DenseArgs, out_stride) == 64, "Hix2Hy41DenseArgs.out_stride offset mismatch");
+static_assert(offsetof(struct Hix2Hy41DenseArgs, pad) == 68, "Hix2Hy41DenseArgs.pad offset mismatch");
 static_assert(sizeof(struct Hix2Hy41KvStoreArgs) == 56, "Hix2Hy41KvStoreArgs size mismatch");
 static_assert(alignof(struct Hix2Hy41KvStoreArgs) == 8, "Hix2Hy41KvStoreArgs align mismatch");
 static_assert(offsetof(struct Hix2Hy41KvStoreArgs, kv_in_va) == 0, "Hix2Hy41KvStoreArgs.kv_in_va offset mismatch");
@@ -606,7 +610,7 @@ _Static_assert(offsetof(struct Hix2Hy41DflyLcArgs, slot_id) == 72, "Hix2Hy41Dfly
 _Static_assert(offsetof(struct Hix2Hy41DflyLcArgs, out_row_offset) == 76, "Hix2Hy41DflyLcArgs.out_row_offset offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41DflyLcArgs, out_stride) == 80, "Hix2Hy41DflyLcArgs.out_stride offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41DflyLcArgs, pad) == 84, "Hix2Hy41DflyLcArgs.pad offset mismatch");
-_Static_assert(sizeof(struct Hix2Hy41DenseArgs) == 64, "Hix2Hy41DenseArgs size mismatch");
+_Static_assert(sizeof(struct Hix2Hy41DenseArgs) == 72, "Hix2Hy41DenseArgs size mismatch");
 _Static_assert(_Alignof(struct Hix2Hy41DenseArgs) == 8, "Hix2Hy41DenseArgs align mismatch");
 _Static_assert(offsetof(struct Hix2Hy41DenseArgs, x_va) == 0, "Hix2Hy41DenseArgs.x_va offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41DenseArgs, w_va) == 8, "Hix2Hy41DenseArgs.w_va offset mismatch");
@@ -619,6 +623,8 @@ _Static_assert(offsetof(struct Hix2Hy41DenseArgs, k_in) == 48, "Hix2Hy41DenseArg
 _Static_assert(offsetof(struct Hix2Hy41DenseArgs, out_row_offset) == 52, "Hix2Hy41DenseArgs.out_row_offset offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41DenseArgs, flags) == 56, "Hix2Hy41DenseArgs.flags offset mismatch");
 _Static_assert(offsetof(struct Hix2Hy41DenseArgs, aux_u32) == 60, "Hix2Hy41DenseArgs.aux_u32 offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41DenseArgs, out_stride) == 64, "Hix2Hy41DenseArgs.out_stride offset mismatch");
+_Static_assert(offsetof(struct Hix2Hy41DenseArgs, pad) == 68, "Hix2Hy41DenseArgs.pad offset mismatch");
 _Static_assert(sizeof(struct Hix2Hy41KvStoreArgs) == 56, "Hix2Hy41KvStoreArgs size mismatch");
 _Static_assert(_Alignof(struct Hix2Hy41KvStoreArgs) == 8, "Hix2Hy41KvStoreArgs align mismatch");
 _Static_assert(offsetof(struct Hix2Hy41KvStoreArgs, kv_in_va) == 0, "Hix2Hy41KvStoreArgs.kv_in_va offset mismatch");

@@ -784,7 +784,7 @@ pub const HY41_STRUCTS = [_]StructSpec{
     },
     .{
         .name = "Hix2Hy41DenseArgs",
-        .expected_size = 64,
+        .expected_size = 72,
         .source_header = "abi/hy41/hix2_hy41_abi.h",
         .doc = "Unquantized BF16 GEMV (optional bias), embed gather, plain SwiGLU, residual add.",
         .fields = &.{
@@ -799,6 +799,8 @@ pub const HY41_STRUCTS = [_]StructSpec{
             .{ .name = "out_row_offset", .ty = .u32 },
             .{ .name = "flags", .ty = .u32 },
             .{ .name = "aux_u32", .ty = .u32 },
+            .{ .name = "out_stride", .ty = .u32 },
+            .{ .name = "pad", .ty = .u32 },
         },
     },
     .{

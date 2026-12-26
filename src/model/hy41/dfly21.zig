@@ -75,6 +75,7 @@ pub const Dfly21State = struct {
         slot: u32,
         out_indices: []i32,
     ) !usize {
+        if (slot >= self.cfg.block_size) return error.InvalidDraftSlot;
         const cap = self.cfg.keyListCapacity();
         if (out_indices.len < cap) return error.KeyListBufferTooSmall;
         const n_ctx = @min(target_topk.len, @as(usize, self.cfg.target_index_topk));
@@ -83,10 +84,12 @@ pub const Dfly21State = struct {
             out_indices[w] = target_topk[i];
             w += 1;
         }
-        const block_len = @min(slot + 1, self.cfg.block_size);
+        const block_len = slot + 1;
         for (0..block_len) |b| {
             if (w >= cap) break;
-            out_indices[w] = @intCast(anchor_pos + @as(u32, @intCast(b)));
+            const b_u32 = std.math.cast(u32, b) orelse return error.PositionOverflow;
+            const pos_u32 = try std.math.add(u32, anchor_pos, b_u32);
+            out_indices[w] = std.math.cast(i32, pos_u32) orelse return error.PositionOverflow;
             w += 1;
         }
         while (w < cap) : (w += 1) out_indices[w] = -1;
@@ -107,7 +110,9 @@ pub const Dfly21State = struct {
         draft_tokens: []const u32,
         target_argmax: []const u32,
     ) !VerifyOutcome {
-        if (draft_tokens.len > MAX_SPEC_TOKENS) return error.TooManyDraftTokens;
+        if (draft_tokens.len > self.cfg.specTokensPerStep() or draft_tokens.len > MAX_SPEC_TOKENS) {
+            return error.TooManyDraftTokens;
+        }
         if (target_argmax.len < draft_tokens.len + 1) return error.TargetArgmaxTooShort;
 
         var outcome = VerifyOutcome{

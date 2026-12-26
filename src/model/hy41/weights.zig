@@ -44,6 +44,11 @@ pub const TpEpShardPlan = struct {
         const rem_v = cfg.vocab_size % tp_world;
         const v_start = tp_rank * base_v + @min(tp_rank, rem_v);
         const v_count = base_v + @as(u32, if (tp_rank < rem_v) 1 else 0);
+        if (tp_world > 1 and cfg.dfly.has_own_lm_head and cfg.fp8_block_m > 0) {
+            if (v_start % cfg.fp8_block_m != 0 or v_count % cfg.fp8_block_m != 0) {
+                return error.VocabShardNotFp8BlockAligned;
+            }
+        }
         const exp_per_rank = cfg.n_routed_experts / ep_world;
 
         return .{
@@ -106,8 +111,8 @@ pub fn estimateRankVramBudget(
     const H: u64 = cfg.hidden_size;
     const V: u64 = cfg.vocab_size;
     const sparse_n: u64 = cfg.sparseLayerCount();
-    const swa_n: u64 = cfg.num_hidden_layers - sparse_n;
-    const moe_n: u64 = cfg.num_hidden_layers - cfg.first_k_dense_replace;
+    const swa_n: u64 = if (cfg.num_hidden_layers > sparse_n) cfg.num_hidden_layers - sparse_n else 0;
+    const moe_n: u64 = if (cfg.num_hidden_layers > cfg.first_k_dense_replace) cfg.num_hidden_layers - cfg.first_k_dense_replace else 0;
     const tp: u64 = plan.tp_world;
 
     // 1. Routed MoE INT4 experts (EP-sharded: 128/512 experts per rank at EP=4).
@@ -147,23 +152,33 @@ pub fn estimateRankVramBudget(
     const idx_n: u64 = cfg.index_n_heads;
     const indexer = sparse_n * ((@as(u64, cfg.q_lora_rank) * idx_n * idx_d + H * idx_d + H * idx_n) * 2 +
         (2 * idx_d * idx_d + cfg.compress_ratio * idx_d + idx_d) * 4);
-    const engram_d: u64 = @as(u64, cfg.engram_max_ngram_size - 1) * cfg.engram_n_embed_per_ngram;
+    const engram_d: u64 = if (cfg.engram_max_ngram_size > 1)
+        @as(u64, cfg.engram_max_ngram_size - 1) * cfg.engram_n_embed_per_ngram
+    else
+        0;
     const engram_projs = @as(u64, cfg.num_engram_layers) * ((cfg.hc_mult + 1) * H * engram_d * 2 +
         (cfg.hc_mult + 1) * H * 2 + (cfg.hc_mult * 2 + 1 + cfg.hc_mult) * H * 2);
     const ihc = @as(u64, cfg.num_hidden_layers) * 2 * (2 * cfg.hc_mult * cfg.hc_mult * H + 2 * cfg.hc_mult + 2) * 4 +
         (cfg.hc_mult * cfg.hc_mult * H + cfg.hc_mult + 1) * 4;
     const replicated_bytes = qa_kva + latent_projs + router + indexer + engram_projs + ihc;
 
-    // 4. TP-sharded embed_tokens + target lm_head (BF16).
-    const embed_lm_head_bytes = 2 * @as(u64, plan.local_vocab_count) * H * 2;
+    // 4. TP-sharded embed_tokens (BF16) + target lm_head (FP32 when enabled, else BF16).
+    const lm_head_elem_bytes: u64 = if (cfg.enable_lm_head_fp32) 4 else 2;
+    const embed_lm_head_bytes = @as(u64, plan.local_vocab_count) * H * (2 + lm_head_elem_bytes);
 
-    // 5. DFly2.1 (5 layers FP8/BF16 + FP8 private lm_head + INT4 logit_correction).
+    // 5. DFly2.1 (5 layers FP8/BF16 + block scales + FP8 private lm_head + INT4 logit_correction).
     var dfly21_bytes: u64 = 0;
     if (dfly_enabled) {
         const dl: u64 = cfg.dfly.num_hidden_layers;
         const di: u64 = cfg.dfly.intermediate_size;
+        const dfly_layer_scales =
+            hy_loader.fp8BlockScaleBytes(sp_h * qk_d, cfg.q_lora_rank, cfg.fp8_block_m, cfg.fp8_block_k) +
+            hy_loader.fp8BlockScaleBytes(sp_h * v_d, H, cfg.fp8_block_m, cfg.fp8_block_k) +
+            hy_loader.fp8BlockScaleBytes(H, sp_h * v_d, cfg.fp8_block_m, cfg.fp8_block_k) +
+            2 * hy_loader.fp8BlockScaleBytes(di, H, cfg.fp8_block_m, cfg.fp8_block_k) +
+            hy_loader.fp8BlockScaleBytes(H, di, cfg.fp8_block_m, cfg.fp8_block_k);
         const dfly_tp = dl * ((sp_h * qk_d * cfg.q_lora_rank + H * sp_h * v_d + sp_h * v_d * H) +
-            cfg.kv_lora_rank * sp_h * (cfg.qk_nope_head_dim + v_d) * 2 + 3 * H * di) +
+            cfg.kv_lora_rank * sp_h * (cfg.qk_nope_head_dim + v_d) * 2 + 3 * H * di + dfly_layer_scales) +
             V * H + hy_loader.fp8BlockScaleBytes(V, H, 128, 128) +
             hy_loader.int4PackedBytes(V, cfg.dfly.logit_correction_rank) +
             hy_loader.int4ScaleBytes(V, cfg.dfly.logit_correction_rank, 128);
@@ -177,8 +192,11 @@ pub fn estimateRankVramBudget(
     }
 
     // 6. KV cache (replicated MLA latent shared across all heads; DFly2.1 = 0 extra!).
+    //    INT8 KV stores one 2-byte FP16 scale per cached row (sparse + SWA ring).
+    const kv_scale_per_row: u64 = if (kv_elem_bytes == 1) 2 else 0;
+    const kv_scale_bytes = max_active_seqs * (sparse_n * max_seq_len + swa_n * cfg.sliding_window) * kv_scale_per_row;
     const kv_cache_bytes = max_active_seqs * (max_seq_len * cfg.kvBytesPerToken(kv_elem_bytes, idx_elem_bytes) +
-        cfg.swaRingBytes(kv_elem_bytes));
+        cfg.swaRingBytes(kv_elem_bytes)) + kv_scale_bytes;
 
     const total_resident = routed_moe_bytes + tp_sharded_attn_dense_bytes + replicated_bytes + embed_lm_head_bytes + dfly21_bytes;
     const total_with_kv = total_resident + kv_cache_bytes;
@@ -345,6 +363,10 @@ pub const Hy41Weights = struct {
         if (!self.plan.isEngramGatherRank()) return;
         for (0..manifest.num_engram_shards) |i| {
             const desc = manifest.engram_shards[i] orelse continue;
+            if (self.engram_tables[i]) |*existing| {
+                existing.deinit();
+                self.engram_tables[i] = null;
+            }
             self.engram_tables[i] = try hy_engram.DiskEngramTable.init(
                 self.allocator,
                 desc.shard_path,
@@ -353,7 +375,11 @@ pub const Hy41Weights = struct {
                 @intCast(desc.row_bytes),
                 cache_rows_per_layer,
             );
-            self.num_engram_tables += 1;
         }
+        var count: u32 = 0;
+        for (&self.engram_tables) |*slot| {
+            if (slot.* != null) count += 1;
+        }
+        self.num_engram_tables = count;
     }
 };
