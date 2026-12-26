@@ -13,10 +13,12 @@ pub const Hix2Hy41Fp8B128Args = extern struct {
     out_row_offset: u32 = 0,
     out_is_f32: u32 = 0,
     x_is_bf16: u32 = 0,
+    out_stride: u32 = 0,
+    pad: u32 = 0,
 };
 
 comptime {
-    if (@sizeOf(Hix2Hy41Fp8B128Args) != 56) @compileError("Hix2Hy41Fp8B128Args size mismatch");
+    if (@sizeOf(Hix2Hy41Fp8B128Args) != 64) @compileError("Hix2Hy41Fp8B128Args size mismatch");
     if (@alignOf(Hix2Hy41Fp8B128Args) != 8) @compileError("Hix2Hy41Fp8B128Args align mismatch");
     if (@offsetOf(Hix2Hy41Fp8B128Args, "w_e4m3_va") != 0) @compileError("Hix2Hy41Fp8B128Args.w_e4m3_va offset mismatch");
     if (@offsetOf(Hix2Hy41Fp8B128Args, "w_scale_bf16_va") != 8) @compileError("Hix2Hy41Fp8B128Args.w_scale_bf16_va offset mismatch");
@@ -28,6 +30,8 @@ comptime {
     if (@offsetOf(Hix2Hy41Fp8B128Args, "out_row_offset") != 44) @compileError("Hix2Hy41Fp8B128Args.out_row_offset offset mismatch");
     if (@offsetOf(Hix2Hy41Fp8B128Args, "out_is_f32") != 48) @compileError("Hix2Hy41Fp8B128Args.out_is_f32 offset mismatch");
     if (@offsetOf(Hix2Hy41Fp8B128Args, "x_is_bf16") != 52) @compileError("Hix2Hy41Fp8B128Args.x_is_bf16 offset mismatch");
+    if (@offsetOf(Hix2Hy41Fp8B128Args, "out_stride") != 56) @compileError("Hix2Hy41Fp8B128Args.out_stride offset mismatch");
+    if (@offsetOf(Hix2Hy41Fp8B128Args, "pad") != 60) @compileError("Hix2Hy41Fp8B128Args.pad offset mismatch");
 }
 
 /// compressed-tensors pack-quantized INT4 group-128 (sym zp=8) GEMV/MoE/LC args.
@@ -366,10 +370,12 @@ pub const Hix2Hy41DflyLcArgs = extern struct {
     rank: u32 = 0,
     slot_id: u32 = 0,
     out_row_offset: u32 = 0,
+    out_stride: u32 = 0,
+    pad: u32 = 0,
 };
 
 comptime {
-    if (@sizeOf(Hix2Hy41DflyLcArgs) != 80) @compileError("Hix2Hy41DflyLcArgs size mismatch");
+    if (@sizeOf(Hix2Hy41DflyLcArgs) != 88) @compileError("Hix2Hy41DflyLcArgs size mismatch");
     if (@alignOf(Hix2Hy41DflyLcArgs) != 8) @compileError("Hix2Hy41DflyLcArgs align mismatch");
     if (@offsetOf(Hix2Hy41DflyLcArgs, "h_va") != 0) @compileError("Hix2Hy41DflyLcArgs.h_va offset mismatch");
     if (@offsetOf(Hix2Hy41DflyLcArgs, "e_va") != 8) @compileError("Hix2Hy41DflyLcArgs.e_va offset mismatch");
@@ -384,6 +390,8 @@ comptime {
     if (@offsetOf(Hix2Hy41DflyLcArgs, "rank") != 68) @compileError("Hix2Hy41DflyLcArgs.rank offset mismatch");
     if (@offsetOf(Hix2Hy41DflyLcArgs, "slot_id") != 72) @compileError("Hix2Hy41DflyLcArgs.slot_id offset mismatch");
     if (@offsetOf(Hix2Hy41DflyLcArgs, "out_row_offset") != 76) @compileError("Hix2Hy41DflyLcArgs.out_row_offset offset mismatch");
+    if (@offsetOf(Hix2Hy41DflyLcArgs, "out_stride") != 80) @compileError("Hix2Hy41DflyLcArgs.out_stride offset mismatch");
+    if (@offsetOf(Hix2Hy41DflyLcArgs, "pad") != 84) @compileError("Hix2Hy41DflyLcArgs.pad offset mismatch");
 }
 
 pub const KernelEntryMeta = struct {

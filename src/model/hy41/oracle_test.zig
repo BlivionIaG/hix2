@@ -81,7 +81,7 @@ fn rmsNormF32(x: []const f32, w: ?[]const f32, out: []f32, eps: f32) void {
 
 test "Hy41 ABI package emits valid layouts and KernelBundle metadata" {
     try std.testing.expectEqual(@as(usize, 7), hy_abi.ALL_BUNDLES.len);
-    try std.testing.expectEqual(@as(usize, 56), @sizeOf(hy_abi.Hix2Hy41Fp8B128Args));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41Fp8B128Args));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41I4G128Args));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41MoeRouterArgs));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41IhcArgs));
@@ -91,7 +91,7 @@ test "Hy41 ABI package emits valid layouts and KernelBundle metadata" {
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(hy_abi.Hix2Hy41IndexerArgs));
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(hy_abi.Hix2Hy41EngramArgs));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41DflyFuseArgs));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(hy_abi.Hix2Hy41DflyLcArgs));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(hy_abi.Hix2Hy41DflyLcArgs));
 }
 
 test "Hy41 config parser matches tencent/Hy4.1-flash-INT4 layout and KV math" {
@@ -364,4 +364,54 @@ test "DFly2.1 fuse012, slot_scale[7], and confidence head oracle" {
 
     // BF16 helper sanity.
     try std.testing.expectApproxEqAbs(@as(f32, 1.5), bf16ToF32(f32ToBf16Trunc(1.5)), 1e-6);
+}
+
+test "Hy41 batched TP vocab-slice out_stride indexing and zero fallback" {
+    const fp8_default = hy_abi.Hix2Hy41Fp8B128Args{
+        .m_tokens = 3,
+        .n_out = 64,
+        .k_in = 128,
+        .out_row_offset = 0,
+        .out_stride = 0,
+    };
+    const fp8_eff_default: u32 = if (fp8_default.out_stride != 0) fp8_default.out_stride else fp8_default.n_out;
+    try std.testing.expectEqual(@as(u32, 64), fp8_eff_default);
+    try std.testing.expectEqual(@as(u64, 2 * 64 + 5), @as(u64, 2) * fp8_eff_default + (fp8_default.out_row_offset + 5));
+
+    const global_vocab: u32 = 120_832;
+    const fp8_tp = hy_abi.Hix2Hy41Fp8B128Args{
+        .m_tokens = 4,
+        .n_out = 30_208,
+        .k_in = 3072,
+        .out_row_offset = 60_416,
+        .out_stride = global_vocab,
+    };
+    const fp8_eff_tp: u32 = if (fp8_tp.out_stride != 0) fp8_tp.out_stride else fp8_tp.n_out;
+    try std.testing.expectEqual(global_vocab, fp8_eff_tp);
+    // Token 1 rank-2 column 7 must land at row 1, col 60423 — never colliding with token 0 or rank 0/1.
+    const t0_r2_last = @as(u64, 0) * fp8_eff_tp + (fp8_tp.out_row_offset + fp8_tp.n_out - 1);
+    const t1_r2_col7 = @as(u64, 1) * fp8_eff_tp + (fp8_tp.out_row_offset + 7);
+    try std.testing.expectEqual(@as(u64, 90_623), t0_r2_last);
+    try std.testing.expectEqual(@as(u64, global_vocab + 60_423), t1_r2_col7);
+    try std.testing.expect(t1_r2_col7 > global_vocab);
+
+    // Same contract for Hix2Hy41DflyLcArgs (uses out_dim fallback when out_stride == 0).
+    const lc_default = hy_abi.Hix2Hy41DflyLcArgs{
+        .batch_size = 2,
+        .out_dim = 64,
+        .out_row_offset = 0,
+        .out_stride = 0,
+    };
+    const lc_eff_default: u32 = if (lc_default.out_stride != 0) lc_default.out_stride else lc_default.out_dim;
+    try std.testing.expectEqual(@as(u32, 64), lc_eff_default);
+
+    const lc_tp = hy_abi.Hix2Hy41DflyLcArgs{
+        .batch_size = 3,
+        .out_dim = 30_208,
+        .out_row_offset = 30_208,
+        .out_stride = global_vocab,
+    };
+    const lc_eff_tp: u32 = if (lc_tp.out_stride != 0) lc_tp.out_stride else lc_tp.out_dim;
+    try std.testing.expectEqual(global_vocab, lc_eff_tp);
+    try std.testing.expectEqual(@as(u64, 2 * @as(u64, global_vocab) + 30_211), @as(u64, 2) * lc_eff_tp + (lc_tp.out_row_offset + 3));
 }

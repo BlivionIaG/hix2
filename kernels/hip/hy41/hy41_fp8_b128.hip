@@ -110,7 +110,8 @@ void hix2_hy41_fp8_b128_gemv(Hix2Hy41Fp8B128Args a) {
 
     const float val = hy41_fp8_b128_row_dot_wave(w_row, sc_row, x_row, a.k_in, lane, a.x_is_bf16 != 0u);
     if (lane == 0u) {
-        const uint64_t out_idx = static_cast<uint64_t>(m) * a.n_out + (a.out_row_offset + n);
+        const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.n_out;
+        const uint64_t out_idx = static_cast<uint64_t>(m) * out_stride + (a.out_row_offset + n);
         hy41_store_out(
             reinterpret_cast<G_PTR(uint16_t)>(a.out_va),
             reinterpret_cast<G_PTR(float)>(a.out_va),
@@ -194,10 +195,11 @@ void hix2_hy41_fp8_b128_gemm(Hix2Hy41Fp8B128Args a) {
             G_PTR(uint16_t) o16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
             G_PTR(float) o32 = reinterpret_cast<G_PTR(float)>(a.out_va);
             const bool f32_out = (a.out_is_f32 != 0u);
-            if (m0 + 0u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 0u) * a.n_out + (a.out_row_offset + n), acc0, f32_out, x_bf16);
-            if (m0 + 1u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 1u) * a.n_out + (a.out_row_offset + n), acc1, f32_out, x_bf16);
-            if (m0 + 2u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 2u) * a.n_out + (a.out_row_offset + n), acc2, f32_out, x_bf16);
-            if (m0 + 3u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 3u) * a.n_out + (a.out_row_offset + n), acc3, f32_out, x_bf16);
+            const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.n_out;
+            if (m0 + 0u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 0u) * out_stride + (a.out_row_offset + n), acc0, f32_out, x_bf16);
+            if (m0 + 1u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 1u) * out_stride + (a.out_row_offset + n), acc1, f32_out, x_bf16);
+            if (m0 + 2u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 2u) * out_stride + (a.out_row_offset + n), acc2, f32_out, x_bf16);
+            if (m0 + 3u < a.m_tokens) hy41_store_out(o16, o32, static_cast<uint64_t>(m0 + 3u) * out_stride + (a.out_row_offset + n), acc3, f32_out, x_bf16);
         }
     }
 }
@@ -227,7 +229,8 @@ void hix2_hy41_fp8_b128_lmhead(Hix2Hy41Fp8B128Args a) {
     if (lane == 0u) {
         G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(a.out_va);
         G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
-        const uint64_t idx = static_cast<uint64_t>(m) * a.n_out + row_global;
+        const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.n_out;
+        const uint64_t idx = static_cast<uint64_t>(m) * out_stride + row_global;
         hy41_store_out(out16, out32, idx, val, a.out_is_f32 != 0u, a.x_is_bf16 != 0u);
     }
 }

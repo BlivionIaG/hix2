@@ -170,7 +170,8 @@ void hix2_hy41_dfly_lc_add_logits_i4(Hix2Hy41DflyLcArgs a) {
             ? hix2_bf16_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.slot_scale_va)[a.slot_id])
             : 1.0f;
         G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(a.logits_va);
-        const uint64_t idx = static_cast<uint64_t>(b) * a.out_dim + (a.out_row_offset + n);
+        const uint32_t out_stride = (a.out_stride != 0u) ? a.out_stride : a.out_dim;
+        const uint64_t idx = static_cast<uint64_t>(b) * out_stride + (a.out_row_offset + n);
         logits[idx] = fmaf(delta, s_mult, logits[idx]);
     }
 }

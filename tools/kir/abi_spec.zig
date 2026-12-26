@@ -554,7 +554,7 @@ pub const PILOT_PACKAGE = AbiPackageSpec{
 pub const HY41_STRUCTS = [_]StructSpec{
     .{
         .name = "Hix2Hy41Fp8B128Args",
-        .expected_size = 56,
+        .expected_size = 64,
         .source_header = "abi/hy41/hix2_hy41_abi.h",
         .doc = "FP8 E4M3FN 128x128 block-scaled GEMV/GEMM and DFly2.1 private LM head.",
         .fields = &.{
@@ -568,6 +568,8 @@ pub const HY41_STRUCTS = [_]StructSpec{
             .{ .name = "out_row_offset", .ty = .u32 },
             .{ .name = "out_is_f32", .ty = .u32 },
             .{ .name = "x_is_bf16", .ty = .u32 },
+            .{ .name = "out_stride", .ty = .u32 },
+            .{ .name = "pad", .ty = .u32 },
         },
     },
     .{
@@ -759,7 +761,7 @@ pub const HY41_STRUCTS = [_]StructSpec{
     },
     .{
         .name = "Hix2Hy41DflyLcArgs",
-        .expected_size = 80,
+        .expected_size = 88,
         .source_header = "abi/hy41/hix2_hy41_abi.h",
         .doc = "DFly2.1 INT4 g128 logit_correction (split hidden/embed, slot_scale[7], vocab delta).",
         .fields = &.{
@@ -776,6 +778,8 @@ pub const HY41_STRUCTS = [_]StructSpec{
             .{ .name = "rank", .ty = .u32 },
             .{ .name = "slot_id", .ty = .u32 },
             .{ .name = "out_row_offset", .ty = .u32 },
+            .{ .name = "out_stride", .ty = .u32 },
+            .{ .name = "pad", .ty = .u32 },
         },
     },
 };
