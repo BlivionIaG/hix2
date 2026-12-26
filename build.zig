@@ -2668,6 +2668,7 @@ fn buildMetalModule(
         "abi/lfm3/hix2_lfm3_abi.h",
         "abi/deepseek41/hix2_deepseek41_abi.h",
         "kernels/metal/common/hix2_metal_common.h",
+        "kernels/metal/common/hix2_metal_epilogue.h",
         "kernels/metal/common/hix2_metal_nax.h",
         "kernels/metal/common/hix2_metal_reduce.h",
         "kernels/metal/common/hix2_metal_tiles.h",
