@@ -2961,8 +2961,9 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
         return error.InvalidArgs;
     }
-    const ss_adapter: ?[]const u8 = if (want_solospec) c.solospec_adapter_spec else null;
-    const df2_spec: ?[]const u8 = switch (c.speculator_mode) {
+    const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
+    const ss_adapter_raw: ?[]const u8 = if (want_solospec) c.solospec_adapter_spec else null;
+    const df2_spec_raw: ?[]const u8 = switch (c.speculator_mode) {
         .none, .solospec => null,
         .dflash2 => c.dflash2_model_spec orelse c.mtp_model_spec orelse {
             try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
@@ -2974,6 +2975,11 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
             return error.InvalidArgs;
         },
     };
+    const ss_adapter: ?[]const u8 = if (kvo1_tier0_on) null else ss_adapter_raw;
+    const df2_spec: ?[]const u8 = if (kvo1_tier0_on) null else df2_spec_raw;
+    if (kvo1_tier0_on and (ss_adapter_raw != null or df2_spec_raw != null)) {
+        try out.print("[hix2-serve] muse_glimmer --kv-o1 on skips loading DFlash2/SoloSpec drafters to keep Tier-0 block tables coherent\n", .{});
+    }
     if (is_metal and (df2_spec != null or ss_adapter != null)) {
         try out.print("Error: muse_glimmer speculative drafters (dflash2/solospec) are not yet supported on Metal\n", .{});
         return error.UnsupportedSpeculatorOnMetal;

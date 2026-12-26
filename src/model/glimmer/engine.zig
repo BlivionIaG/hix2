@@ -80,6 +80,15 @@ pub const GlimmerEngine = struct {
     total_radix_evictions: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
 
+    pub fn normalizeConfigForKvO1(cfg_in: types.EngineConfig) types.EngineConfig {
+        var cfg = cfg_in;
+        if (types.isKvO1Tier0Active(cfg.kv_o1)) {
+            cfg.dflash2_model_spec = null;
+            cfg.solospec_adapter_spec = null;
+        }
+        return cfg;
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -90,9 +99,10 @@ pub const GlimmerEngine = struct {
         hsaco_dir: []const u8,
         mem_kind: hal.MemKind,
         spec_path: []const u8,
-        cfg: types.EngineConfig,
+        cfg_in: types.EngineConfig,
         kv_global_blocks: u32,
     ) !*GlimmerEngine {
+        const cfg = normalizeConfigForKvO1(cfg_in);
         const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
         if (is_metal and (cfg.dflash2_model_spec != null or cfg.solospec_adapter_spec != null)) {
             return error.UnsupportedSpeculatorOnMetal;
@@ -1163,6 +1173,28 @@ test "glimmer KirKvO1 cache salt isolation, spec gating, and decode slot partiti
     try std.testing.expect(GlimmerEngine.shouldBlockSpeculationForKvO1(true, true));
     try std.testing.expect(!GlimmerEngine.shouldBlockSpeculationForKvO1(false, false));
     try std.testing.expect(!GlimmerEngine.shouldRunSoloSpecForSlot(true, GlimmerEngine.shouldBlockSpeculationForKvO1(false, true)));
+
+    // Regression for PRRT_kwDOWFp85c7JJddg: .active_fuse clears both speculator configs
+    // before preflight/engine initialization so drafters are never priced or allocated.
+    const base_spec_cfg = types.EngineConfig{
+        .dflash2_model_spec = "/tmp/dflash2",
+        .solospec_adapter_spec = "/tmp/solospec",
+    };
+    const off_norm = GlimmerEngine.normalizeConfigForKvO1(base_spec_cfg);
+    try std.testing.expect(off_norm.dflash2_model_spec != null);
+    try std.testing.expect(off_norm.solospec_adapter_spec != null);
+
+    var sh_cfg = base_spec_cfg;
+    sh_cfg.kv_o1 = kv_o1_mod.KvO1EngineOptions.fromBudget(.shadow_observe, 4096);
+    const sh_norm = GlimmerEngine.normalizeConfigForKvO1(sh_cfg);
+    try std.testing.expect(sh_norm.dflash2_model_spec != null);
+    try std.testing.expect(sh_norm.solospec_adapter_spec != null);
+
+    var on_cfg = base_spec_cfg;
+    on_cfg.kv_o1 = kv_o1_mod.KvO1EngineOptions.fromBudget(.active_fuse, 4096);
+    const on_norm = GlimmerEngine.normalizeConfigForKvO1(on_cfg);
+    try std.testing.expectEqual(@as(?[]const u8, null), on_norm.dflash2_model_spec);
+    try std.testing.expectEqual(@as(?[]const u8, null), on_norm.solospec_adapter_spec);
 
     var s0: usize = 0;
     var s1: usize = 1;
