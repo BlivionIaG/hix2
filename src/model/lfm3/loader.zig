@@ -12,6 +12,7 @@ const st = @import("../../loader/safetensors.zig");
 const cfgm = @import("config.zig");
 const runner = @import("runner.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const spotlight_head_mod = @import("../spotlight_head.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -247,39 +248,11 @@ pub fn loadBackboneWeights(
     return w;
 }
 
-/// Formats the sibling candidate path `<dirname>/spotlight_head.safetensors` (using `.` when
-/// `pack_or_dir_path` is a bare filename such as `model.hix2pack`).
-pub fn formatSiblingSpotlightHeadPath(allocator: std.mem.Allocator, pack_or_dir_path: []const u8) ![]u8 {
-    const trimmed = std.mem.trimEnd(u8, pack_or_dir_path, "/");
-    const dir = std.fs.path.dirname(trimmed) orelse ".";
-    return std.fmt.allocPrint(allocator, "{s}/spotlight_head.safetensors", .{dir});
-}
+/// Formats the sibling candidate path `<dirname>/spotlight_head.safetensors` (re-export of shared helper).
+pub const formatSiblingSpotlightHeadPath = spotlight_head_mod.formatSiblingSpotlightHeadPath;
 
-/// Auto-detects `spotlight_head.safetensors` next to `model_dir` or `pack_path` if present.
-pub fn autoDetectSpotlightHeadPath(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    pack_or_dir_path: []const u8,
-) !?[]u8 {
-    const trimmed = std.mem.trimEnd(u8, pack_or_dir_path, "/");
-    if (trimmed.len > 0) {
-        // 1. If `pack_or_dir_path` is a directory, check `<dir>/spotlight_head.safetensors`.
-        const direct = try std.fmt.allocPrint(allocator, "{s}/spotlight_head.safetensors", .{trimmed});
-        if (std.Io.Dir.cwd().access(io, direct, .{})) |_| {
-            return direct;
-        } else |_| {
-            allocator.free(direct);
-        }
-    }
-    // 2. If `pack_or_dir_path` is a file (including a bare filename in cwd), check `<dirname>/spotlight_head.safetensors`.
-    const sibling = try formatSiblingSpotlightHeadPath(allocator, pack_or_dir_path);
-    if (std.Io.Dir.cwd().access(io, sibling, .{})) |_| {
-        return sibling;
-    } else |_| {
-        allocator.free(sibling);
-    }
-    return null;
-}
+/// Auto-detects `spotlight_head.safetensors` next to `model_dir` or `pack_path` if present (re-export of shared helper).
+pub const autoDetectSpotlightHeadPath = spotlight_head_mod.autoDetectSpotlightHeadPath;
 
 // ---------------------------------------------------------------------------
 // Tests

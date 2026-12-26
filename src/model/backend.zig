@@ -71,6 +71,7 @@ pub const SpotlightRequest = spotlight_types.SpotlightRequest;
 pub const SpotlightHeadScores = spotlight_types.SpotlightHeadScores;
 pub const SpotlightQueryScores = spotlight_types.SpotlightQueryScores;
 pub const SpotlightResult = spotlight_types.SpotlightResult;
+pub const SpotlightCompletion = spotlight_types.SpotlightCompletion;
 
 pub const EngineBackend = struct {
     ptr: *anyopaque,
@@ -99,6 +100,15 @@ pub const EngineBackend = struct {
             allocator: std.mem.Allocator,
             req: SpotlightRequest,
         ) anyerror!SpotlightResult = null,
+        enqueueSpotlight: ?*const fn (
+            ptr: *anyopaque,
+            req: SpotlightRequest,
+        ) anyerror!u64 = null,
+        cancelSpotlight: ?*const fn (ptr: *anyopaque, job_id: u64) bool = null,
+        takeSpotlightResults: ?*const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+        ) anyerror![]SpotlightCompletion = null,
         runDecisions: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, tok: ?*const anyopaque, body: []const u8) anyerror![]u8 = null,
     };
 
@@ -164,6 +174,28 @@ pub const EngineBackend = struct {
         return f(self.ptr, allocator, req);
     }
 
+    pub fn supportsAsyncSpotlight(self: EngineBackend) bool {
+        return self.supportsSpotlight() and
+            self.vtable.enqueueSpotlight != null and
+            self.vtable.cancelSpotlight != null and
+            self.vtable.takeSpotlightResults != null;
+    }
+
+    pub fn enqueueSpotlight(self: EngineBackend, req: SpotlightRequest) !u64 {
+        const f = self.vtable.enqueueSpotlight orelse return error.SpotlightNotSupported;
+        return f(self.ptr, req);
+    }
+
+    pub fn cancelSpotlight(self: EngineBackend, job_id: u64) bool {
+        const f = self.vtable.cancelSpotlight orelse return false;
+        return f(self.ptr, job_id);
+    }
+
+    pub fn takeSpotlightResults(self: EngineBackend, allocator: std.mem.Allocator) ![]SpotlightCompletion {
+        const f = self.vtable.takeSpotlightResults orelse return allocator.alloc(SpotlightCompletion, 0);
+        return f(self.ptr, allocator);
+    }
+
     pub fn runDecisions(self: EngineBackend, allocator: std.mem.Allocator, tok: ?*const anyopaque, body: []const u8) ![]u8 {
         const f = self.vtable.runDecisions orelse return error.UnsupportedOperation;
         return f(self.ptr, allocator, tok, body);
@@ -216,6 +248,15 @@ pub const EngineBackend = struct {
             fn sSpotlightScore(p: *anyopaque, allocator: std.mem.Allocator, req: SpotlightRequest) anyerror!SpotlightResult {
                 return @as(*T, @ptrCast(@alignCast(p))).spotlightScore(allocator, req);
             }
+            fn sEnqueueSpotlight(p: *anyopaque, req: SpotlightRequest) anyerror!u64 {
+                return @as(*T, @ptrCast(@alignCast(p))).enqueueSpotlight(req);
+            }
+            fn sCancelSpotlight(p: *anyopaque, job_id: u64) bool {
+                return @as(*T, @ptrCast(@alignCast(p))).cancelSpotlight(job_id);
+            }
+            fn sTakeSpotlightResults(p: *anyopaque, allocator: std.mem.Allocator) anyerror![]SpotlightCompletion {
+                return @as(*T, @ptrCast(@alignCast(p))).takeSpotlightResults(allocator);
+            }
             fn sRunDecisions(p: *anyopaque, allocator: std.mem.Allocator, tok: ?*const anyopaque, body: []const u8) anyerror![]u8 {
                 if (comptime @hasDecl(T, "runDecisions")) {
                     return @as(*T, @ptrCast(@alignCast(p))).runDecisions(allocator, tok, body);
@@ -235,6 +276,9 @@ pub const EngineBackend = struct {
                 .profSessionOpaque = sProfSessionOpaque,
                 .supportsSpotlight = if (@hasDecl(T, "supportsSpotlight")) sSupportsSpotlight else null,
                 .spotlightScore = if (@hasDecl(T, "spotlightScore")) sSpotlightScore else null,
+                .enqueueSpotlight = if (@hasDecl(T, "enqueueSpotlight")) sEnqueueSpotlight else null,
+                .cancelSpotlight = if (@hasDecl(T, "cancelSpotlight")) sCancelSpotlight else null,
+                .takeSpotlightResults = if (@hasDecl(T, "takeSpotlightResults")) sTakeSpotlightResults else null,
                 .runDecisions = sRunDecisions,
             };
         };
@@ -310,6 +354,15 @@ pub const EngineBackend = struct {
             }
             fn sSpotlightScore(p: *anyopaque, allocator: std.mem.Allocator, req: SpotlightRequest) anyerror!SpotlightResult {
                 return @as(*T, @ptrCast(@alignCast(p))).spotlightScore(allocator, req);
+            }
+            fn sEnqueueSpotlight(p: *anyopaque, req: SpotlightRequest) anyerror!u64 {
+                return @as(*T, @ptrCast(@alignCast(p))).enqueueSpotlight(req);
+            }
+            fn sCancelSpotlight(p: *anyopaque, job_id: u64) bool {
+                return @as(*T, @ptrCast(@alignCast(p))).cancelSpotlight(job_id);
+            }
+            fn sTakeSpotlightResults(p: *anyopaque, allocator: std.mem.Allocator) anyerror![]SpotlightCompletion {
+                return @as(*T, @ptrCast(@alignCast(p))).takeSpotlightResults(allocator);
             }
             const vtable = VTable{
                 .enqueue = sEnqueue,

@@ -10,6 +10,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const backend_mod = @import("../backend.zig");
+const spotlight_head_mod = @import("../spotlight_head.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const vcn = @import("../../hal/vcn.zig");
@@ -180,6 +181,12 @@ pub const Qwen4Engine = struct {
     qsa_kvstream: ?qsa_kvstream_mod.QsaKvStream = null,
     qsa_ws: ?qsa_ws.QsaWsRuntime = null,
     spotlight: ?*const types.Qwen4SpotlightCapture = null,
+    spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
+    pending_spotlights: std.ArrayList(*PendingSpotlightJob) = .empty,
+    active_spotlights: std.ArrayList(*ActiveSpotlightJob) = .empty,
+    spotlight_results: std.ArrayList(backend_mod.SpotlightCompletion) = .empty,
+    next_spotlight_job_id: u64 = 1,
+    prefer_spotlight_admit: bool = false,
     radix: ?RadixMod.RadixTree = null,
     kv_q_copy: ?hal.QueueHandle = null,
     owns_kv_q_copy: bool = false,
@@ -1260,6 +1267,29 @@ pub const Qwen4Engine = struct {
             );
         }
         errdefer if (eng.vision) |*v| v.deinit();
+        if (eff_cfg.spotlight_head_path) |sh_path| {
+            if (eng.w.num_qsa_layers == 0 or eng.w.mc.num_attention_heads == 0) {
+                return error.SpotlightNotSupported;
+            }
+            eng.spotlight_head = try spotlight_head_mod.SpotlightHead.loadFromFileForShape(
+                allocator,
+                io,
+                sh_path,
+                eng.w.num_qsa_layers,
+                eng.w.mc.num_attention_heads,
+            );
+            std.log.info(
+                "qwen4 spotlight head loaded: {s} ({d}x{d}, mlp_hidden={d}, nonunit_temps={})",
+                .{
+                    sh_path,
+                    eng.w.num_qsa_layers,
+                    eng.w.mc.num_attention_heads,
+                    eng.spotlight_head.?.mlp_hidden,
+                    eng.spotlight_head.?.has_nonunit_temps,
+                },
+            );
+        }
+        errdefer if (eng.spotlight_head) |*sh| sh.deinit();
         eng.setEosTokens(mc.eosTokenSlice());
         if (load_solospec) {
             const ss_path = eff_cfg.solospec_adapter_path orelse return error.MissingSoloSpecAdapter;
@@ -2120,6 +2150,18 @@ pub const Qwen4Engine = struct {
             ws.deinit(self.allocator, self.device);
             self.qsa_ws = null;
         }
+        if (self.spotlight_head) |*sh| {
+            sh.deinit();
+            self.spotlight_head = null;
+        }
+        for (self.pending_spotlights.items) |pj| self.freePendingSpotlightJob(pj);
+        self.pending_spotlights.deinit(self.allocator);
+        for (self.active_spotlights.items) |aj| self.freeActiveSpotlightJob(aj, gpu_idle);
+        self.active_spotlights.deinit(self.allocator);
+        for (self.spotlight_results.items) |*sr| {
+            if (sr.result) |*res| res.deinit(self.allocator);
+        }
+        self.spotlight_results.deinit(self.allocator);
         if (gpu_idle) {
             if (self.solospec) |*ss| {
                 ss.deinit(self.device);
@@ -2481,6 +2523,13 @@ pub const Qwen4Engine = struct {
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.kv_pager.*) |*kp| kp.truncateSequence(slot_idx, pos);
+            if (rk.qsa_kvstream.*) |*qs| {
+                if (qs.in_ring_prefill_slot) |s| {
+                    if (s == slot_idx and pos < qs.in_ring_prefill_end_pos) {
+                        qs.clearInRingPrefill();
+                    }
+                }
+            }
         }
     }
 
@@ -2995,7 +3044,7 @@ pub const Qwen4Engine = struct {
             }
         }
         for (self.slots) |*sl| {
-            if (sl.in_use and sl.req_id == req_id) {
+            if (sl.in_use and !sl.is_spotlight and sl.req_id == req_id) {
                 if (self.step_pipeline.requestDeferredCancel(sl.slot_idx, req_id)) {
                     sl.pending_cancel = true;
                     return true;
@@ -3066,11 +3115,79 @@ pub const Qwen4Engine = struct {
         return .{ .index = chosen.index, .need_blocks = chosen.need_blocks };
     }
 
-    fn admitWaiting(self: *Qwen4Engine) !void {
+    pub const MAX_AGGREGATE_SPOTLIGHT_PINNED_BYTES: usize = 512 * 1024 * 1024;
+
+    pub fn canAdmitSpotlightPinnedBytes(
+        active_count: usize,
+        active_bytes: usize,
+        req_bytes: usize,
+        budget_bytes: usize,
+    ) bool {
+        return active_count == 0 or (active_bytes +| req_bytes <= budget_bytes);
+    }
+
+    pub const AdmissionPick = enum { chat, spotlight };
+
+    pub fn pickNextAdmission(
+        waiting_len: usize,
+        pending_spotlight_len: usize,
+        prefer_spotlight_admit: bool,
+    ) ?AdmissionPick {
+        if (waiting_len == 0 and pending_spotlight_len == 0) return null;
+        if (waiting_len == 0) return .spotlight;
+        if (pending_spotlight_len == 0) return .chat;
+        return if (prefer_spotlight_admit) .spotlight else .chat;
+    }
+
+    fn hasFreeUnpinnedSlot(self: *const Qwen4Engine) bool {
+        for (self.slots) |*sl| {
+            if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) return true;
+        }
+        return false;
+    }
+
+    fn admitQueuedFairly(self: *Qwen4Engine) !void {
         if (self.step_pipeline.inflight) |inf| {
             if (inf.mode == .megakernel) return;
         }
-        while (self.waiting.items.len > 0) {
+        while (self.hasFreeUnpinnedSlot()) {
+            const pick = pickNextAdmission(
+                self.waiting.items.len,
+                self.pending_spotlights.items.len,
+                self.prefer_spotlight_admit,
+            ) orelse break;
+            switch (pick) {
+                .spotlight => {
+                    const had_waiting = self.waiting.items.len > 0;
+                    const admitted = try self.admitOneSpotlight();
+                    if (!admitted) {
+                        if (had_waiting and try self.admitOneWaiting()) continue;
+                        break;
+                    }
+                    if (had_waiting) self.prefer_spotlight_admit = false;
+                },
+                .chat => {
+                    const had_sp = self.pending_spotlights.items.len > 0;
+                    const admitted = try self.admitOneWaiting();
+                    if (had_sp) self.prefer_spotlight_admit = true;
+                    if (!admitted) {
+                        if (had_sp and try self.admitOneSpotlight()) {
+                            self.prefer_spotlight_admit = false;
+                            continue;
+                        }
+                        break;
+                    }
+                },
+            }
+        }
+    }
+
+    fn admitOneWaiting(self: *Qwen4Engine) !bool {
+        if (self.step_pipeline.inflight) |inf| {
+            if (inf.mode == .megakernel) return false;
+        }
+        if (self.waiting.items.len == 0) return false;
+        {
             var free_slot: ?*types.Qwen4SeqSlot = null;
             for (self.slots) |*sl| {
                 if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) {
@@ -3078,9 +3195,9 @@ pub const Qwen4Engine = struct {
                     break;
                 }
             }
-            const sl = free_slot orelse break;
+            const sl = free_slot orelse return false;
 
-            var pick = self.selectWaitingCandidate(null) orelse break;
+            var pick = self.selectWaitingCandidate(null) orelse return false;
             if (self.kv_pager) |*kp| {
                 var free_now = kp.freeBlocksRemaining(0);
                 if (free_now < pick.need_blocks) {
@@ -3088,7 +3205,7 @@ pub const Qwen4Engine = struct {
                     free_now = kp.freeBlocksRemaining(0);
                 }
                 if (free_now < pick.need_blocks and self.activeSlotCount() > 0) {
-                    pick = self.selectWaitingCandidate(free_now) orelse break;
+                    pick = self.selectWaitingCandidate(free_now) orelse return false;
                 }
             }
             const pick_idx = pick.index;
@@ -3157,7 +3274,7 @@ pub const Qwen4Engine = struct {
                 sl.cached_prefix_len = sw.cached_prefix_len;
                 sl.cached_prompt_tokens = sw.cached_prompt_tokens;
                 self.total_seq_swaps_in += 1;
-                continue;
+                return true;
             }
 
             var start_pos: usize = 0;
@@ -3249,6 +3366,7 @@ pub const Qwen4Engine = struct {
             wr.rope_delta = 0;
             prof_mod.usdtProbe2("hix2", "req_admit", sl.req_id, sl.cached_prompt_tokens);
             if (self.prof) |p| p.onAdmit(sl.req_id, sl.cached_prompt_tokens);
+            return true;
         }
     }
 
@@ -3342,6 +3460,13 @@ pub const Qwen4Engine = struct {
                 continue;
             }
             if (!sl.in_use or sl.req_id != c.req_id) continue;
+            if (sl.is_spotlight) {
+                if (!c.is_decode) {
+                    sl.processed_pos += c.len;
+                    self.total_prefill_tokens_computed += c.len;
+                }
+                continue;
+            }
             sl.processed_pos += c.len;
             if (!c.is_decode) {
                 self.total_prefill_tokens_computed += c.len;
@@ -3494,8 +3619,8 @@ pub const Qwen4Engine = struct {
         var retired_any = false;
         if (self.step_pipeline.hasInflight()) {
             const inf = self.step_pipeline.inflight.?;
-            if (inf.mode != .megakernel and self.waiting.items.len > 0) {
-                try self.admitWaiting();
+            if (inf.mode != .megakernel and (self.waiting.items.len > 0 or self.pending_spotlights.items.len > 0)) {
+                try self.admitQueuedFairly();
             }
             if (inf.mode == .megakernel or
                 inf.n_decode > 0 or
@@ -3511,7 +3636,8 @@ pub const Qwen4Engine = struct {
             }
         }
 
-        try self.admitWaiting();
+        try self.admitQueuedFairly();
+        try self.advanceReadySpotlightPhases();
 
         var budget: usize = @intCast(self.cfg.max_chunk);
         var n_cand: usize = 0;
@@ -3525,7 +3651,7 @@ pub const Qwen4Engine = struct {
         for (0..n_slots) |off| {
             const scan_idx = if (n_slots > 0) (start_cursor + off) % n_slots else 0;
             const sl = &self.slots[scan_idx];
-            if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos < sl.prompt_len) continue;
+            if (!sl.in_use or sl.is_spotlight or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos < sl.prompt_len) continue;
             if (self.cfg.enforce_zero_eager_decode and n_cand >= types.GRAPH_MAX_BATCH) break;
             if (budget < 1) break;
             self.batch_cands[n_cand] = .{
@@ -3548,7 +3674,7 @@ pub const Qwen4Engine = struct {
             var has_long_pf = false;
             if (self.w.expert_pager != null) {
                 for (self.slots) |*sl| {
-                    if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos >= sl.prompt_len) continue;
+                    if (!sl.in_use or sl.is_spotlight or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos >= sl.prompt_len) continue;
                     if (sl.prompt_len <= 512) has_short_pf = true else has_long_pf = true;
                 }
             }
@@ -3568,7 +3694,7 @@ pub const Qwen4Engine = struct {
         var pf_blks_est: usize = 0;
         const stream_stage_cap: usize = if (self.qsa_kvstream) |*qs| qs.cfg.stage_cap_blocks else std.math.maxInt(usize);
         for (self.slots) |*sl| {
-            if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos >= sl.prompt_len) continue;
+            if (!sl.in_use or sl.is_spotlight or sl.pending_cancel or self.step_pipeline.isSlotPinned(sl.slot_idx) or sl.processed_pos >= sl.prompt_len) continue;
             if (sl.mrope_pos.len > 0 and has_mm_prefill) continue;
             if (budget == 0) break;
             if (sl.mrope_pos.len > 0) has_mm_prefill = true;
@@ -3602,6 +3728,80 @@ pub const Qwen4Engine = struct {
             n_cand += 1;
             budget -= chunk_len;
             pf_toks_this_step += chunk_len;
+        }
+
+        // Schedule at most one continuous-batching Spotlight chunk sharing the mixed prefill budget.
+        var scheduled_sp_job: ?*ActiveSpotlightJob = null;
+        var scheduled_sp_scoring = false;
+        if (budget > 0 and self.active_spotlights.items.len > 0) {
+            var chosen_sp: ?*ActiveSpotlightJob = null;
+            for (self.active_spotlights.items) |aj| {
+                const sl = &self.slots[aj.slot_idx];
+                if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(aj.slot_idx)) continue;
+                if (aj.phase == .score_queries) {
+                    chosen_sp = aj;
+                    break;
+                }
+            }
+            if (chosen_sp == null) {
+                for (self.active_spotlights.items) |aj| {
+                    const sl = &self.slots[aj.slot_idx];
+                    if (!sl.in_use or sl.pending_cancel or self.step_pipeline.isSlotPinned(aj.slot_idx)) continue;
+                    if (aj.phase == .prefill_prefix and sl.processed_pos < aj.prefix_tokens.len) {
+                        chosen_sp = aj;
+                        break;
+                    }
+                }
+            }
+            if (chosen_sp) |aj| {
+                const sl = &self.slots[aj.slot_idx];
+                if (aj.phase == .score_queries) {
+                    const q_item = aj.queries[aj.query_idx];
+                    const pos_now = aj.prefix_tokens.len + aj.query_pos;
+                    const rem_q = q_item.tokens.len - aj.query_pos;
+                    const chunk_len = @min(budget, rem_q);
+                    const cand_blks = (pos_now + chunk_len + 15) / 16;
+                    if (chunk_len > 0 and (pf_toks_this_step == 0 or pf_blks_est + cand_blks <= stream_stage_cap)) {
+                        self.batch_cands[n_cand] = .{
+                            .slot_idx = aj.slot_idx,
+                            .req_id = aj.req_id,
+                            .pos_start = @intCast(pos_now),
+                            .len = @intCast(chunk_len),
+                            .is_decode = false,
+                            .is_last = false,
+                            .do_sample = false,
+                            .sampling = .{},
+                        };
+                        n_cand += 1;
+                        budget -= chunk_len;
+                        pf_toks_this_step += chunk_len;
+                        pf_blks_est += cand_blks;
+                        scheduled_sp_job = aj;
+                        scheduled_sp_scoring = true;
+                    }
+                } else {
+                    const rem_p = aj.prefix_tokens.len - sl.processed_pos;
+                    const chunk_len = @min(budget, rem_p);
+                    const cand_blks = (sl.processed_pos + chunk_len + 15) / 16;
+                    if (chunk_len > 0 and (pf_toks_this_step == 0 or pf_blks_est + cand_blks <= stream_stage_cap)) {
+                        self.batch_cands[n_cand] = .{
+                            .slot_idx = aj.slot_idx,
+                            .req_id = aj.req_id,
+                            .pos_start = @intCast(sl.processed_pos),
+                            .len = @intCast(chunk_len),
+                            .is_decode = false,
+                            .is_last = false,
+                            .do_sample = false,
+                            .sampling = .{},
+                        };
+                        n_cand += 1;
+                        budget -= chunk_len;
+                        pf_toks_this_step += chunk_len;
+                        pf_blks_est += cand_blks;
+                        scheduled_sp_job = aj;
+                    }
+                }
+            }
         }
 
         if (n_cand == 0) {
@@ -3689,11 +3889,28 @@ pub const Qwen4Engine = struct {
             }
         }
 
+        var active_sp_scoring_job: ?*ActiveSpotlightJob = null;
+        var active_sp_scoring_chunk: usize = 0;
         var kv_ok_count: usize = 0;
         var dec_reserved_count: usize = 0;
         for (self.batch_cands[0..n_cand]) |c| {
             const sl = &self.slots[c.slot_idx];
             if (!sl.in_use or sl.pending_cancel or sl.req_id != c.req_id) continue;
+            if (scheduled_sp_scoring) {
+                if (scheduled_sp_job) |aj| {
+                    if (c.slot_idx == aj.slot_idx and c.req_id == aj.req_id) {
+                        if (self.step_pipeline.hasInflight()) {
+                            _ = try self.retireInflightStep();
+                        }
+                        self.prepareActiveSpotlightQueryChunk(aj) catch |err| {
+                            self.completeActiveSpotlightWithError(aj, err);
+                            continue;
+                        };
+                        active_sp_scoring_job = aj;
+                        active_sp_scoring_chunk = c.len;
+                    }
+                }
+            }
             if (self.kv_pager) |_| {
                 const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
                 const end_blks = (sl.processed_pos + c.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
@@ -3703,7 +3920,15 @@ pub const Qwen4Engine = struct {
                         try self.ensureKvBudgetForSlot(need, sl.slot_idx)
                     else
                         try self.ensureKvBudgetExcludingPrefix(need, sl.slot_idx, self.batch_cands[0..dec_reserved_count]);
-                    if (!ok) continue;
+                    if (!ok) {
+                        if (active_sp_scoring_job) |aj| {
+                            if (c.slot_idx == aj.slot_idx and c.req_id == aj.req_id) {
+                                active_sp_scoring_job = null;
+                                active_sp_scoring_chunk = 0;
+                            }
+                        }
+                        continue;
+                    }
                     if (!sl.in_use or sl.pending_cancel or sl.req_id != c.req_id) continue;
                     try self.ensureRangeAllRanks(sl.slot_idx, sl.processed_pos, c.len);
                 }
@@ -3787,7 +4012,7 @@ pub const Qwen4Engine = struct {
         defer self.prefill_mtp_handoff = false;
         defer self.dflash2_capture_active = false;
 
-        if (self.step_pipeline.shouldPipelineBatch(n_decode, pf_toks_this_step)) {
+        if (active_sp_scoring_job == null and self.step_pipeline.shouldPipelineBatch(n_decode, pf_toks_this_step)) {
             const sub = try forward.forwardBatchSubmitAsync(self, self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
             self.mtp_capture_sync = false;
             self.prefill_mtp_handoff = false;
@@ -3817,7 +4042,15 @@ pub const Qwen4Engine = struct {
             return true;
         }
 
+        if (active_sp_scoring_job) |aj| {
+            self.spotlight = &(aj.capture.?);
+        }
+        defer self.spotlight = null;
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+        if (active_sp_scoring_job != null) {
+            try self.drainInflightPrefill();
+            self.spotlight = null;
+        }
         self.mtp_capture_sync = false;
         self.prefill_mtp_handoff = false;
         self.dflash2_capture_active = false;
@@ -3834,6 +4067,9 @@ pub const Qwen4Engine = struct {
             .{},
         );
         try self.commitRetiredBatch(&sync_meta, self.host_batch_out_toks[0..n_batch], step_ns);
+        if (active_sp_scoring_job) |aj| {
+            self.finishActiveSpotlightQueryChunk(aj, active_sp_scoring_chunk);
+        }
         return true;
     }
 
@@ -4022,6 +4258,7 @@ pub const Qwen4Engine = struct {
     pub fn hasActiveWork(self: *const Qwen4Engine) bool {
         if (self.step_pipeline.hasInflight()) return true;
         if (self.waiting.items.len > 0 or self.deltas.items.len > 0) return true;
+        if (self.pending_spotlights.items.len > 0 or self.active_spotlights.items.len > 0 or self.spotlight_results.items.len > 0) return true;
         for (self.slots) |sl| {
             if (sl.in_use) return true;
         }
@@ -4121,12 +4358,119 @@ pub const Qwen4Engine = struct {
         return false;
     }
 
-    pub fn spotlightScore(
-        self: *Qwen4Engine,
-        allocator: std.mem.Allocator,
-        req: backend_mod.SpotlightRequest,
-    ) anyerror!backend_mod.SpotlightResult {
-        if (self.hasActiveWork()) return error.EngineBusy;
+    const OwnedSpotlightQuery = struct {
+        tokens: []u32,
+        probe_start: usize,
+        probe_end: usize,
+
+        fn resolvedEnd(self: @This()) usize {
+            return if (self.probe_end == 0) self.tokens.len else self.probe_end;
+        }
+    };
+
+    const PendingSpotlightJob = struct {
+        job_id: u64,
+        prefix_tokens: []u32,
+        ctx_tok_start: usize,
+        ctx_tok_end: usize,
+        queries: []OwnedSpotlightQuery,
+        heads: []backend_mod.SpotlightHeadWeight,
+        thinking: backend_mod.SpotlightThinking,
+        per_head: bool,
+        num_lines: usize,
+        line_entries: []backend_mod.SpotlightTokenLineEntry,
+        line_weights: []backend_mod.SpotlightTokenLineWeight,
+    };
+
+    const ActiveSpotlightJob = struct {
+        job_id: u64,
+        slot_idx: usize,
+        req_id: u64,
+        phase: enum { prefill_prefix, score_queries } = .prefill_prefix,
+        prefix_tokens: []u32,
+        ctx_tok_start: usize,
+        ctx_tok_end: usize,
+        queries: []OwnedSpotlightQuery,
+        heads: []backend_mod.SpotlightHeadWeight,
+        thinking: backend_mod.SpotlightThinking,
+        per_head: bool,
+        use_sidecar: bool = false,
+        capture_per_head: bool = false,
+        num_lines: usize,
+        line_entries: []backend_mod.SpotlightTokenLineEntry,
+        line_weights: []backend_mod.SpotlightTokenLineWeight,
+        query_idx: usize = 0,
+        query_pos: usize = 0,
+        snaps_saved: bool = false,
+        num_qsa: usize = 0,
+        h_q_global: usize = 0,
+        h_q_local: usize = 0,
+        qsa_layer_indices: []u32 = &.{},
+        head_wts: []f32 = &.{},
+        sub_active: []bool = &.{},
+        head_w_vas: []u64 = &.{},
+        head_inv_temp_vas: []u64 = &.{},
+        rank_lse_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+        rank_out_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+        rank_hw_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+        rank_it_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+        rank_snaps: [abi.HIX2_TP_MAX_WORLD]?weights.Qwen4PrefixSnapshot = @splat(null),
+        per_head_gathered: []f32 = &.{},
+        out_bytes_rank: usize = 0,
+        est_pinned_bytes: usize = 0,
+        q_scores: []backend_mod.SpotlightQueryScores = &.{},
+        q_done: usize = 0,
+        capture: ?types.Qwen4SpotlightCapture = null,
+    };
+
+    fn freePendingSpotlightJob(self: *Qwen4Engine, pj: *PendingSpotlightJob) void {
+        self.allocator.free(pj.prefix_tokens);
+        for (pj.queries) |q| self.allocator.free(q.tokens);
+        self.allocator.free(pj.queries);
+        if (pj.heads.len > 0) self.allocator.free(pj.heads);
+        if (pj.line_entries.len > 0) self.allocator.free(pj.line_entries);
+        if (pj.line_weights.len > 0) self.allocator.free(pj.line_weights);
+        self.allocator.destroy(pj);
+    }
+
+    fn freeActiveSpotlightJob(self: *Qwen4Engine, aj: *ActiveSpotlightJob, gpu_idle: bool) void {
+        const w: usize = @intCast(self.tp_world);
+        if (gpu_idle) {
+            for (0..w) |r| {
+                if (aj.rank_lse_bufs[r]) |b| self.device.freeMem(b);
+                if (aj.rank_out_bufs[r]) |b| self.device.freeMem(b);
+                if (aj.rank_hw_bufs[r]) |b| self.device.freeMem(b);
+                if (aj.rank_it_bufs[r]) |b| self.device.freeMem(b);
+            }
+        }
+        for (0..w) |r| {
+            if (aj.rank_snaps[r]) |*sn| sn.deinit(self.allocator);
+        }
+        if (aj.per_head_gathered.len > 0) self.allocator.free(aj.per_head_gathered);
+        if (aj.qsa_layer_indices.len > 0) self.allocator.free(aj.qsa_layer_indices);
+        if (aj.head_wts.len > 0) self.allocator.free(aj.head_wts);
+        if (aj.sub_active.len > 0) self.allocator.free(aj.sub_active);
+        if (aj.head_w_vas.len > 0) self.allocator.free(aj.head_w_vas);
+        if (aj.head_inv_temp_vas.len > 0) self.allocator.free(aj.head_inv_temp_vas);
+        if (aj.q_scores.len > 0) {
+            for (aj.q_scores[0..aj.q_done]) |qs| {
+                self.allocator.free(qs.token_scores);
+                if (qs.line_scores.len > 0) self.allocator.free(qs.line_scores);
+                for (qs.head_scores) |hs| self.allocator.free(hs.token_scores);
+                if (qs.head_scores.len > 0) self.allocator.free(qs.head_scores);
+            }
+            self.allocator.free(aj.q_scores);
+        }
+        self.allocator.free(aj.prefix_tokens);
+        for (aj.queries) |q| self.allocator.free(q.tokens);
+        self.allocator.free(aj.queries);
+        if (aj.heads.len > 0) self.allocator.free(aj.heads);
+        if (aj.line_entries.len > 0) self.allocator.free(aj.line_entries);
+        if (aj.line_weights.len > 0) self.allocator.free(aj.line_weights);
+        self.allocator.destroy(aj);
+    }
+
+    fn validateSpotlightRequest(self: *const Qwen4Engine, req: backend_mod.SpotlightRequest) !void {
         if (self.k.qsa_spotlight_lse == null or self.k.qsa_spotlight_accum == null) {
             return error.SpotlightNotSupported;
         }
@@ -4142,6 +4486,701 @@ pub const Qwen4Engine = struct {
                 return error.InvalidSpotlightRequest;
             }
         }
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (self.spotlight_head != null and req.heads.len == 0) {
+            try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, self.cfg.max_seq_len);
+        }
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
+    }
+
+    fn checkedSpotlightOutBytes(num_qsa: usize, h_q_local: usize, ctx_len: usize, capture_per_head: bool) !usize {
+        const elems = if (capture_per_head) blk: {
+            const lh = std.math.mul(usize, num_qsa, h_q_local) catch return error.InvalidSpotlightRequest;
+            break :blk std.math.mul(usize, lh, ctx_len) catch return error.InvalidSpotlightRequest;
+        } else ctx_len;
+        return std.math.mul(usize, elems, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
+    }
+
+    pub fn enqueueSpotlight(self: *Qwen4Engine, req: backend_mod.SpotlightRequest) anyerror!u64 {
+        try self.validateSpotlightRequest(req);
+        if (self.w.sh.h_q_local == 0) return error.SpotlightNotSupported;
+
+        const prefix_copy = try self.allocator.dupe(u32, req.prefix_tokens);
+        errdefer self.allocator.free(prefix_copy);
+
+        const queries_copy = try self.allocator.alloc(OwnedSpotlightQuery, req.queries.len);
+        var q_copied: usize = 0;
+        errdefer {
+            for (queries_copy[0..q_copied]) |q| self.allocator.free(q.tokens);
+            self.allocator.free(queries_copy);
+        }
+        for (req.queries, 0..) |q, i| {
+            queries_copy[i] = .{
+                .tokens = try self.allocator.dupe(u32, q.tokens),
+                .probe_start = q.probe_start,
+                .probe_end = q.probe_end,
+            };
+            q_copied += 1;
+        }
+
+        const heads_copy: []backend_mod.SpotlightHeadWeight = if (req.heads.len > 0) try self.allocator.dupe(backend_mod.SpotlightHeadWeight, req.heads) else &.{};
+        errdefer if (heads_copy.len > 0) self.allocator.free(heads_copy);
+        const le_copy: []backend_mod.SpotlightTokenLineEntry = if (req.line_entries.len > 0) try self.allocator.dupe(backend_mod.SpotlightTokenLineEntry, req.line_entries) else &.{};
+        errdefer if (le_copy.len > 0) self.allocator.free(le_copy);
+        const lw_copy: []backend_mod.SpotlightTokenLineWeight = if (req.line_weights.len > 0) try self.allocator.dupe(backend_mod.SpotlightTokenLineWeight, req.line_weights) else &.{};
+        errdefer if (lw_copy.len > 0) self.allocator.free(lw_copy);
+
+        const pj = try self.allocator.create(PendingSpotlightJob);
+        errdefer self.allocator.destroy(pj);
+        const job_id = self.next_spotlight_job_id;
+        self.next_spotlight_job_id +%= 1;
+        if (self.next_spotlight_job_id == 0) self.next_spotlight_job_id = 1;
+        pj.* = .{
+            .job_id = job_id,
+            .prefix_tokens = prefix_copy,
+            .ctx_tok_start = req.ctx_tok_start,
+            .ctx_tok_end = req.ctx_tok_end,
+            .queries = queries_copy,
+            .heads = heads_copy,
+            .thinking = req.thinking,
+            .per_head = req.per_head,
+            .num_lines = req.num_lines,
+            .line_entries = le_copy,
+            .line_weights = lw_copy,
+        };
+        try self.pending_spotlights.append(self.allocator, pj);
+        return job_id;
+    }
+
+    pub fn cancelSpotlight(self: *Qwen4Engine, job_id: u64) bool {
+        for (self.pending_spotlights.items, 0..) |pj, i| {
+            if (pj.job_id == job_id) {
+                self.freePendingSpotlightJob(pj);
+                _ = self.pending_spotlights.orderedRemove(i);
+                return true;
+            }
+        }
+        for (self.active_spotlights.items, 0..) |aj, i| {
+            if (aj.job_id == job_id) {
+                var gpu_idle = true;
+                if (self.step_pipeline.isSlotPinned(aj.slot_idx)) {
+                    _ = self.retireInflightStep() catch {
+                        gpu_idle = false;
+                    };
+                }
+                self.drainInflightPrefill() catch {
+                    gpu_idle = false;
+                };
+                if (gpu_idle) {
+                    self.freeSequenceAllRanks(aj.slot_idx);
+                }
+                const sl = &self.slots[aj.slot_idx];
+                sl.in_use = false;
+                sl.is_spotlight = false;
+                sl.pending_cancel = false;
+                sl.prompt_len = 0;
+                sl.processed_pos = 0;
+                sl.generated_count = 0;
+                self.freeActiveSpotlightJob(aj, gpu_idle);
+                _ = self.active_spotlights.orderedRemove(i);
+                return true;
+            }
+        }
+        for (self.spotlight_results.items, 0..) |*sr, i| {
+            if (sr.job_id == job_id) {
+                if (sr.result) |*res| res.deinit(self.allocator);
+                _ = self.spotlight_results.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn takeSpotlightResults(self: *Qwen4Engine, allocator: std.mem.Allocator) anyerror![]backend_mod.SpotlightCompletion {
+        const out = try allocator.alloc(backend_mod.SpotlightCompletion, self.spotlight_results.items.len);
+        @memcpy(out, self.spotlight_results.items);
+        self.spotlight_results.clearRetainingCapacity();
+        return out;
+    }
+
+    fn countQsaLayers(self: *const Qwen4Engine) usize {
+        var max_sub: usize = 0;
+        var any = false;
+        for (self.w.layers) |lw| {
+            if (lw.attn == .qsa) {
+                any = true;
+                if (lw.sub_idx + 1 > max_sub) max_sub = lw.sub_idx + 1;
+            }
+        }
+        return if (any) max_sub else 0;
+    }
+
+    fn estimateSpotlightPinnedBytes(
+        self: *const Qwen4Engine,
+        ctx_len: usize,
+        capture_per_head: bool,
+    ) usize {
+        const w: usize = @intCast(self.tp_world);
+        const out_bytes_rank = checkedSpotlightOutBytes(
+            self.countQsaLayers(),
+            self.w.sh.h_q_local,
+            ctx_len,
+            capture_per_head,
+        ) catch return std.math.maxInt(usize);
+        return std.math.mul(usize, out_bytes_rank, w) catch std.math.maxInt(usize);
+    }
+
+    fn activeSpotlightPinnedBytes(self: *const Qwen4Engine) usize {
+        var total: usize = 0;
+        for (self.active_spotlights.items) |aj| {
+            total +|= aj.est_pinned_bytes;
+        }
+        return total;
+    }
+
+    fn admitOneSpotlight(self: *Qwen4Engine) !bool {
+        if (self.step_pipeline.inflight) |inf| {
+            if (inf.mode == .megakernel) return false;
+        }
+        if (self.pending_spotlights.items.len == 0) return false;
+        {
+            var free_slot: ?*types.Qwen4SeqSlot = null;
+            for (self.slots) |*sl| {
+                if (!sl.in_use and !self.step_pipeline.isSlotPinned(sl.slot_idx)) {
+                    free_slot = sl;
+                    break;
+                }
+            }
+            const sl = free_slot orelse return false;
+            const head_pj = self.pending_spotlights.items[0];
+            const use_sidecar = (self.spotlight_head != null and head_pj.heads.len == 0);
+            const sidecar_needs_per_head = (use_sidecar and self.spotlight_head.?.mlp_hidden > 0 and head_pj.num_lines > 0);
+            const capture_per_head = head_pj.per_head or sidecar_needs_per_head;
+            const ctx_len = head_pj.ctx_tok_end -| head_pj.ctx_tok_start;
+            const est_pinned_bytes = self.estimateSpotlightPinnedBytes(ctx_len, capture_per_head);
+            if (!canAdmitSpotlightPinnedBytes(
+                self.active_spotlights.items.len,
+                self.activeSpotlightPinnedBytes(),
+                est_pinned_bytes,
+                MAX_AGGREGATE_SPOTLIGHT_PINNED_BYTES,
+            )) {
+                return false;
+            }
+            const pj = self.pending_spotlights.orderedRemove(0);
+            const aj = self.allocator.create(ActiveSpotlightJob) catch |err| {
+                self.spotlight_results.append(self.allocator, .{ .job_id = pj.job_id, .err = err }) catch {};
+                self.freePendingSpotlightJob(pj);
+                return true;
+            };
+            const req_id = self.next_req_id;
+            self.next_req_id +%= 1;
+            if (self.next_req_id == 0) self.next_req_id = 1;
+            aj.* = .{
+                .job_id = pj.job_id,
+                .slot_idx = sl.slot_idx,
+                .req_id = req_id,
+                .phase = .prefill_prefix,
+                .prefix_tokens = pj.prefix_tokens,
+                .ctx_tok_start = pj.ctx_tok_start,
+                .ctx_tok_end = pj.ctx_tok_end,
+                .queries = pj.queries,
+                .heads = pj.heads,
+                .thinking = pj.thinking,
+                .per_head = pj.per_head,
+                .use_sidecar = use_sidecar,
+                .capture_per_head = capture_per_head,
+                .num_lines = pj.num_lines,
+                .line_entries = pj.line_entries,
+                .line_weights = pj.line_weights,
+                .est_pinned_bytes = est_pinned_bytes,
+            };
+            self.allocator.destroy(pj);
+
+            self.zeroSlotState(sl) catch |err| {
+                self.spotlight_results.append(self.allocator, .{ .job_id = aj.job_id, .err = err }) catch {};
+                self.freeActiveSpotlightJob(aj, true);
+                return true;
+            };
+            sl.history.clearRetainingCapacity();
+            sl.history.appendSlice(self.allocator, aj.prefix_tokens) catch |err| {
+                self.freeSequenceAllRanks(sl.slot_idx);
+                self.spotlight_results.append(self.allocator, .{ .job_id = aj.job_id, .err = err }) catch {};
+                self.freeActiveSpotlightJob(aj, true);
+                return true;
+            };
+            sl.mrope_pos = &.{};
+            sl.vis_emb = &.{};
+            sl.vis_dst_pos = &.{};
+            sl.rope_delta = 0;
+            sl.in_use = true;
+            sl.is_spotlight = true;
+            sl.pending_cancel = false;
+            sl.req_id = req_id;
+            sl.sampling = .{};
+            sl.prompt_len = aj.prefix_tokens.len;
+            sl.processed_pos = 0;
+            sl.generated_count = 0;
+            self.active_spotlights.append(self.allocator, aj) catch |err| {
+                self.freeSequenceAllRanks(sl.slot_idx);
+                sl.in_use = false;
+                sl.is_spotlight = false;
+                self.spotlight_results.append(self.allocator, .{ .job_id = aj.job_id, .err = err }) catch {};
+                self.freeActiveSpotlightJob(aj, true);
+                return true;
+            };
+            return true;
+        }
+    }
+
+    fn initActiveSpotlightScoringState(self: *Qwen4Engine, aj: *ActiveSpotlightJob) !void {
+        if (aj.capture != null) return;
+        const w: usize = @intCast(self.tp_world);
+        const h_q_global: usize = self.w.mc.num_attention_heads;
+        const h_q_local: usize = self.w.sh.h_q_local;
+        if (h_q_local == 0) return error.SpotlightNotSupported;
+
+        var qsa_layer_indices = std.ArrayList(u32).empty;
+        errdefer qsa_layer_indices.deinit(self.allocator);
+        for (self.w.layers, 0..) |lw, li| {
+            if (lw.attn == .qsa) {
+                if (lw.sub_idx >= qsa_layer_indices.items.len) {
+                    try qsa_layer_indices.resize(self.allocator, lw.sub_idx + 1);
+                }
+                qsa_layer_indices.items[lw.sub_idx] = @intCast(li);
+            }
+        }
+        const num_qsa: usize = qsa_layer_indices.items.len;
+        if (num_qsa == 0) return error.SpotlightNotSupported;
+
+        const head_wts = try self.allocator.alloc(f32, num_qsa * h_q_global);
+        errdefer self.allocator.free(head_wts);
+        @memset(head_wts, 0.0);
+
+        if (aj.heads.len > 0) {
+            const sub_by_layer = try self.allocator.alloc(?usize, self.w.layers.len);
+            defer self.allocator.free(sub_by_layer);
+            @memset(sub_by_layer, null);
+            for (self.w.layers, 0..) |lw, li| {
+                if (lw.attn == .qsa) sub_by_layer[li] = lw.sub_idx;
+            }
+            try backend_mod.normalizeSpotlightHeadWeights(self.allocator, aj.heads, sub_by_layer, num_qsa, h_q_global, head_wts);
+        } else if (aj.use_sidecar) {
+            const sh = &self.spotlight_head.?;
+            const n_copy = @min(sh.head_weights.len, head_wts.len);
+            @memcpy(head_wts[0..n_copy], sh.head_weights[0..n_copy]);
+        } else {
+            const first_si: usize = switch (aj.thinking) {
+                .low => num_qsa - @max(@as(usize, 1), num_qsa / 3),
+                .med => num_qsa / 2,
+                .high, .max => 0,
+            };
+            const active_layers = num_qsa - first_si;
+            const uniform_w: f32 = 1.0 / @as(f32, @floatFromInt(active_layers * h_q_global));
+            @memset(head_wts[first_si * h_q_global ..], uniform_w);
+        }
+
+        const sub_active = try self.allocator.alloc(bool, w * num_qsa);
+        errdefer self.allocator.free(sub_active);
+        @memset(sub_active, false);
+
+        const head_w_vas = try self.allocator.alloc(u64, w * num_qsa);
+        errdefer self.allocator.free(head_w_vas);
+        @memset(head_w_vas, 0);
+
+        const head_inv_temp_vas = try self.allocator.alloc(u64, w * num_qsa);
+        errdefer self.allocator.free(head_inv_temp_vas);
+        @memset(head_inv_temp_vas, 0);
+
+        const ctx_len = aj.ctx_tok_end - aj.ctx_tok_start;
+        const lse_bytes = @as(usize, self.cfg.max_chunk) * h_q_local * @sizeOf(f32);
+        const out_bytes_rank = try checkedSpotlightOutBytes(num_qsa, h_q_local, ctx_len, aj.capture_per_head);
+        const hw_bytes_rank = num_qsa * h_q_local * @sizeOf(f32);
+
+        var rank_lse_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var rank_out_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var rank_hw_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var rank_it_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        errdefer {
+            for (0..w) |r| {
+                if (rank_lse_bufs[r]) |b| self.device.freeMem(b);
+                if (rank_out_bufs[r]) |b| self.device.freeMem(b);
+                if (rank_hw_bufs[r]) |b| self.device.freeMem(b);
+                if (rank_it_bufs[r]) |b| self.device.freeMem(b);
+            }
+        }
+
+        var cap = types.Qwen4SpotlightCapture{
+            .ctx_start = @intCast(aj.ctx_tok_start),
+            .ctx_len = @intCast(ctx_len),
+            .query_start = 0,
+            .query_end = 0,
+            .inv_q_total = 1.0,
+            .per_head = aj.capture_per_head,
+            .head_w_vas = head_w_vas,
+            .head_inv_temp_vas = head_inv_temp_vas,
+            .sub_active = sub_active,
+            .num_qsa_layers = num_qsa,
+            .target_slot_idx = aj.slot_idx,
+        };
+
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            const lb = try self.device.allocMem(rk.dev_idx, lse_bytes, .host_pinned);
+            rank_lse_bufs[r] = lb;
+            cap.rank_lse_va[r] = lb.va;
+
+            const ob = try self.device.allocMem(rk.dev_idx, out_bytes_rank, .host_pinned);
+            rank_out_bufs[r] = ob;
+            cap.rank_out_va[r] = ob.va;
+
+            const head_base = r * h_q_local;
+            if (!aj.capture_per_head) {
+                const hb = try self.device.allocMem(rk.dev_idx, hw_bytes_rank, .host_pinned);
+                rank_hw_bufs[r] = hb;
+                const hb_ptr = hb.host_ptr orelse return error.OutOfMemory;
+                const hb_f32: [*]f32 = @ptrCast(@alignCast(hb_ptr));
+                for (0..num_qsa) |si| {
+                    var active = false;
+                    const dst_off = si * h_q_local;
+                    for (0..h_q_local) |lh| {
+                        const val = if (head_base + lh < h_q_global) head_wts[si * h_q_global + head_base + lh] else 0.0;
+                        hb_f32[dst_off + lh] = val;
+                        if (val != 0.0) active = true;
+                    }
+                    sub_active[r * num_qsa + si] = active;
+                    head_w_vas[r * num_qsa + si] = hb.va + dst_off * @sizeOf(f32);
+                }
+            } else {
+                for (0..num_qsa) |si| sub_active[r * num_qsa + si] = true;
+            }
+            if (aj.use_sidecar and self.spotlight_head.?.has_nonunit_temps) {
+                const sh = &self.spotlight_head.?;
+                const ib = try self.device.allocMem(rk.dev_idx, hw_bytes_rank, .host_pinned);
+                rank_it_bufs[r] = ib;
+                const ib_ptr = ib.host_ptr orelse return error.OutOfMemory;
+                const ib_f32: [*]f32 = @ptrCast(@alignCast(ib_ptr));
+                for (0..num_qsa) |si| {
+                    const dst_off = si * h_q_local;
+                    const src_it = sh.layerInvTemps(si);
+                    for (0..h_q_local) |lh| {
+                        ib_f32[dst_off + lh] = if (head_base + lh < src_it.len) src_it[head_base + lh] else 1.0;
+                    }
+                    head_inv_temp_vas[r * num_qsa + si] = ib.va + dst_off * @sizeOf(f32);
+                }
+            }
+        }
+
+        const q_scores = try self.allocator.alloc(backend_mod.SpotlightQueryScores, aj.queries.len);
+        errdefer self.allocator.free(q_scores);
+
+        var per_head_gathered: []f32 = &.{};
+        errdefer if (per_head_gathered.len > 0) self.allocator.free(per_head_gathered);
+        if (aj.capture_per_head and aj.use_sidecar and aj.num_lines > 0 and (w > 1 or h_q_local != h_q_global)) {
+            const lh = std.math.mul(usize, num_qsa, h_q_global) catch return error.InvalidSpotlightRequest;
+            const elems = std.math.mul(usize, lh, ctx_len) catch return error.InvalidSpotlightRequest;
+            per_head_gathered = try self.allocator.alloc(f32, elems);
+        }
+
+        aj.num_qsa = num_qsa;
+        aj.h_q_global = h_q_global;
+        aj.h_q_local = h_q_local;
+        aj.qsa_layer_indices = try qsa_layer_indices.toOwnedSlice(self.allocator);
+        aj.head_wts = head_wts;
+        aj.sub_active = sub_active;
+        aj.head_w_vas = head_w_vas;
+        aj.head_inv_temp_vas = head_inv_temp_vas;
+        aj.rank_lse_bufs = rank_lse_bufs;
+        aj.rank_out_bufs = rank_out_bufs;
+        aj.rank_hw_bufs = rank_hw_bufs;
+        aj.rank_it_bufs = rank_it_bufs;
+        aj.per_head_gathered = per_head_gathered;
+        aj.out_bytes_rank = out_bytes_rank;
+        aj.est_pinned_bytes = std.math.mul(usize, out_bytes_rank, w) catch std.math.maxInt(usize);
+        aj.q_scores = q_scores;
+        aj.capture = cap;
+    }
+
+    fn advanceReadySpotlightPhases(self: *Qwen4Engine) !void {
+        var any_scoring = false;
+        for (self.active_spotlights.items) |aj| {
+            if (aj.phase == .score_queries) {
+                any_scoring = true;
+                break;
+            }
+        }
+        if (any_scoring) return;
+        var i: usize = 0;
+        while (i < self.active_spotlights.items.len) {
+            const aj = self.active_spotlights.items[i];
+            const sl = &self.slots[aj.slot_idx];
+            if (aj.phase == .prefill_prefix and sl.processed_pos >= aj.prefix_tokens.len and !self.step_pipeline.isSlotPinned(aj.slot_idx)) {
+                self.initActiveSpotlightScoringState(aj) catch |err| {
+                    self.completeActiveSpotlightWithError(aj, err);
+                    continue;
+                };
+                aj.phase = .score_queries;
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    fn prepareActiveSpotlightQueryChunk(self: *Qwen4Engine, aj: *ActiveSpotlightJob) !void {
+        const w: usize = @intCast(self.tp_world);
+        const sl = &self.slots[aj.slot_idx];
+        const prefix_len = aj.prefix_tokens.len;
+        if (aj.query_idx == 0 and aj.query_pos == 0 and aj.queries.len > 1 and !aj.snaps_saved) {
+            try self.drainInflightPrefill();
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                aj.rank_snaps[r] = try weights.Qwen4PrefixSnapshot.saveFromArenaSlot(
+                    self.allocator,
+                    self.device,
+                    &self.w.mc,
+                    rk.state_arena,
+                    &rk.slots[sl.slot_idx],
+                    prefix_len,
+                );
+            }
+            aj.snaps_saved = true;
+        }
+        if (aj.query_pos == 0) {
+            if (aj.query_idx > 0) {
+                try self.drainInflightPrefill();
+                self.truncateSequenceAllRanks(sl.slot_idx, prefix_len);
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try aj.rank_snaps[r].?.restoreToArenaSlot(self.device, rk.state_arena, &rk.slots[sl.slot_idx]);
+                }
+                sl.processed_pos = prefix_len;
+            }
+            const q_item = aj.queries[aj.query_idx];
+            sl.history.items.len = prefix_len;
+            try sl.history.appendSlice(self.allocator, q_item.tokens);
+            sl.prompt_len = prefix_len + q_item.tokens.len;
+            for (0..w) |r| {
+                const ob_ptr = aj.rank_out_bufs[r].?.host_ptr orelse return error.OutOfMemory;
+                @memset(ob_ptr[0..aj.out_bytes_rank], 0);
+            }
+            const q_end = q_item.resolvedEnd();
+            aj.capture.?.query_start = @intCast(prefix_len + q_item.probe_start);
+            aj.capture.?.query_end = @intCast(prefix_len + q_end);
+            aj.capture.?.inv_q_total = 1.0 / @as(f32, @floatFromInt(q_end - q_item.probe_start));
+            aj.capture.?.target_slot_idx = aj.slot_idx;
+        }
+    }
+
+    fn completeActiveSpotlightWithError(self: *Qwen4Engine, aj: *ActiveSpotlightJob, err: anyerror) void {
+        self.spotlight_results.append(self.allocator, .{ .job_id = aj.job_id, .err = err }) catch {};
+        self.freeSequenceAllRanks(aj.slot_idx);
+        const sl = &self.slots[aj.slot_idx];
+        sl.in_use = false;
+        sl.is_spotlight = false;
+        sl.pending_cancel = false;
+        sl.prompt_len = 0;
+        sl.processed_pos = 0;
+        sl.generated_count = 0;
+        for (self.active_spotlights.items, 0..) |cur, i| {
+            if (cur == aj) {
+                _ = self.active_spotlights.orderedRemove(i);
+                break;
+            }
+        }
+        self.freeActiveSpotlightJob(aj, true);
+    }
+
+    fn finishActiveSpotlightQueryChunk(self: *Qwen4Engine, aj: *ActiveSpotlightJob, chunk_len: usize) void {
+        aj.query_pos += chunk_len;
+        const q_item = aj.queries[aj.query_idx];
+        if (aj.query_pos < q_item.tokens.len) return;
+
+        const w: usize = @intCast(self.tp_world);
+        const ctx_len = aj.ctx_tok_end - aj.ctx_tok_start;
+        const qs = self.scoreSpotlightQueryBuffers(
+            self.allocator,
+            aj.use_sidecar,
+            aj.capture_per_head,
+            aj.per_head,
+            aj.num_qsa,
+            aj.h_q_global,
+            aj.h_q_local,
+            w,
+            ctx_len,
+            aj.num_lines,
+            aj.line_entries,
+            aj.line_weights,
+            aj.qsa_layer_indices,
+            aj.head_wts,
+            &aj.rank_out_bufs,
+            aj.per_head_gathered,
+        ) catch |err| {
+            self.completeActiveSpotlightWithError(aj, err);
+            return;
+        };
+        aj.q_scores[aj.query_idx] = qs;
+        aj.q_done += 1;
+        aj.query_idx += 1;
+        aj.query_pos = 0;
+
+        if (aj.query_idx >= aj.queries.len) {
+            const owned_scores = aj.q_scores;
+            aj.q_scores = &.{};
+            aj.q_done = 0;
+            self.spotlight_results.append(self.allocator, .{
+                .job_id = aj.job_id,
+                .result = .{ .query_scores = owned_scores },
+            }) catch {
+                var tmp = backend_mod.SpotlightResult{ .query_scores = owned_scores };
+                tmp.deinit(self.allocator);
+            };
+            self.freeSequenceAllRanks(aj.slot_idx);
+            const sl = &self.slots[aj.slot_idx];
+            sl.in_use = false;
+            sl.is_spotlight = false;
+            sl.pending_cancel = false;
+            sl.prompt_len = 0;
+            sl.processed_pos = 0;
+            sl.generated_count = 0;
+            for (self.active_spotlights.items, 0..) |cur, i| {
+                if (cur == aj) {
+                    _ = self.active_spotlights.orderedRemove(i);
+                    break;
+                }
+            }
+            self.freeActiveSpotlightJob(aj, true);
+        }
+    }
+
+    fn scoreSpotlightQueryBuffers(
+        self: *const Qwen4Engine,
+        allocator: std.mem.Allocator,
+        use_sidecar: bool,
+        capture_per_head: bool,
+        req_per_head: bool,
+        num_qsa: usize,
+        h_q_global: usize,
+        h_q_local: usize,
+        w: usize,
+        ctx_len: usize,
+        num_lines: usize,
+        line_entries: []const backend_mod.SpotlightTokenLineEntry,
+        line_weights: []const backend_mod.SpotlightTokenLineWeight,
+        qsa_layer_indices: []const u32,
+        head_wts: []const f32,
+        rank_out_bufs: *const [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf,
+        per_head_gathered: []f32,
+    ) !backend_mod.SpotlightQueryScores {
+        if (capture_per_head and !req_per_head and use_sidecar) {
+            const sh = &self.spotlight_head.?;
+            const gathered: []const f32 = if (per_head_gathered.len > 0) blk: {
+                @memset(per_head_gathered, 0.0);
+                for (0..num_qsa) |si| {
+                    for (0..w) |r| {
+                        const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[r].?.host_ptr.?));
+                        const head_base = r * h_q_local;
+                        const n_copy_h = if (head_base < h_q_global) @min(h_q_local, h_q_global - head_base) else 0;
+                        if (n_copy_h > 0) {
+                            const src_off = si * h_q_local * ctx_len;
+                            const dst_off = (si * h_q_global + head_base) * ctx_len;
+                            @memcpy(per_head_gathered[dst_off .. dst_off + n_copy_h * ctx_len], ob_f32[src_off .. src_off + n_copy_h * ctx_len]);
+                        }
+                    }
+                }
+                break :blk per_head_gathered;
+            } else blk: {
+                const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[0].?.host_ptr.?));
+                break :blk ob_f32[0 .. num_qsa * h_q_global * ctx_len];
+            };
+            const scored = try sh.scoreTokensAndLines(allocator, gathered, ctx_len, num_lines, line_entries, line_weights);
+            return .{ .token_scores = scored.token_scores, .line_scores = scored.line_scores };
+        }
+        if (req_per_head) {
+            const token_scores = try allocator.alloc(f32, ctx_len);
+            errdefer allocator.free(token_scores);
+            @memset(token_scores, 0.0);
+            const n_emit = num_qsa * @min(w * h_q_local, h_q_global);
+            const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_emit);
+            var h_done: usize = 0;
+            errdefer {
+                for (head_scores[0..h_done]) |hs| allocator.free(hs.token_scores);
+                allocator.free(head_scores);
+            }
+            for (0..num_qsa) |si| {
+                const layer_idx = qsa_layer_indices[si];
+                for (0..w) |r| {
+                    const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[r].?.host_ptr.?));
+                    const head_base = r * h_q_local;
+                    for (0..h_q_local) |lh| {
+                        const global_h = head_base + lh;
+                        if (global_h >= h_q_global) continue;
+                        const src_off = (si * h_q_local + lh) * ctx_len;
+                        const h_buf = try allocator.alloc(f32, ctx_len);
+                        @memcpy(h_buf, ob_f32[src_off .. src_off + ctx_len]);
+                        if (per_head_gathered.len > 0) {
+                            const dst_off = (si * h_q_global + global_h) * ctx_len;
+                            @memcpy(per_head_gathered[dst_off .. dst_off + ctx_len], h_buf);
+                        }
+                        const wt = head_wts[si * h_q_global + global_h];
+                        if (wt != 0.0) {
+                            for (0..ctx_len) |ti| {
+                                token_scores[ti] += h_buf[ti] * wt;
+                            }
+                        }
+                        head_scores[h_done] = .{
+                            .layer = layer_idx,
+                            .head = @intCast(global_h),
+                            .token_scores = h_buf,
+                        };
+                        h_done += 1;
+                    }
+                }
+            }
+            var line_scores: []f32 = &.{};
+            if (use_sidecar and num_lines > 0) {
+                const sh = &self.spotlight_head.?;
+                if (sh.mlp_hidden > 0) {
+                    const gathered: []const f32 = if (per_head_gathered.len > 0)
+                        per_head_gathered
+                    else blk: {
+                        const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[0].?.host_ptr.?));
+                        break :blk ob_f32[0 .. num_qsa * h_q_global * ctx_len];
+                    };
+                    const scored = try sh.scoreTokensAndLines(allocator, gathered, ctx_len, num_lines, line_entries, line_weights);
+                    allocator.free(scored.token_scores);
+                    line_scores = scored.line_scores;
+                } else {
+                    line_scores = try sh.calibrateWeightedLines(allocator, token_scores, num_lines, line_entries, line_weights);
+                }
+            }
+            return .{ .token_scores = token_scores, .line_scores = line_scores, .head_scores = head_scores[0..h_done] };
+        }
+        const token_scores = try allocator.alloc(f32, ctx_len);
+        errdefer allocator.free(token_scores);
+        @memset(token_scores, 0.0);
+        for (0..w) |r| {
+            const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[r].?.host_ptr.?));
+            for (0..ctx_len) |ti| {
+                token_scores[ti] += ob_f32[ti];
+            }
+        }
+        var line_scores: []f32 = &.{};
+        if (use_sidecar and num_lines > 0) {
+            const sh = &self.spotlight_head.?;
+            line_scores = try sh.calibrateWeightedLines(allocator, token_scores, num_lines, line_entries, line_weights);
+        }
+        return .{ .token_scores = token_scores, .line_scores = line_scores };
+    }
+
+    pub fn spotlightScore(
+        self: *Qwen4Engine,
+        allocator: std.mem.Allocator,
+        req: backend_mod.SpotlightRequest,
+    ) anyerror!backend_mod.SpotlightResult {
+        if (self.hasActiveWork()) return error.EngineBusy;
+        try self.validateSpotlightRequest(req);
+        const prefix_len = req.prefix_tokens.len;
 
         const w: usize = @intCast(self.tp_world);
         const h_q_global: usize = self.w.mc.num_attention_heads;
@@ -4162,6 +5201,13 @@ pub const Qwen4Engine = struct {
         const num_qsa: usize = qsa_layer_indices.items.len;
         if (num_qsa == 0) return error.SpotlightNotSupported;
 
+        const use_sidecar = (self.spotlight_head != null and req.heads.len == 0);
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        const sidecar_needs_per_head = (use_sidecar and
+            self.spotlight_head.?.mlp_hidden > 0 and
+            req.num_lines > 0);
+        const capture_per_head = req.per_head or sidecar_needs_per_head;
+
         const head_wts = try allocator.alloc(f32, num_qsa * h_q_global);
         defer allocator.free(head_wts);
         @memset(head_wts, 0.0);
@@ -4174,6 +5220,10 @@ pub const Qwen4Engine = struct {
                 if (lw.attn == .qsa) sub_by_layer[li] = lw.sub_idx;
             }
             try backend_mod.normalizeSpotlightHeadWeights(allocator, req.heads, sub_by_layer, num_qsa, h_q_global, head_wts);
+        } else if (use_sidecar) {
+            const sh = &self.spotlight_head.?;
+            const n_copy = @min(sh.head_weights.len, head_wts.len);
+            @memcpy(head_wts[0..n_copy], sh.head_weights[0..n_copy]);
         } else {
             const first_si: usize = switch (req.thinking) {
                 .low => num_qsa - @max(@as(usize, 1), num_qsa / 3),
@@ -4193,36 +5243,38 @@ pub const Qwen4Engine = struct {
         defer allocator.free(head_w_vas);
         @memset(head_w_vas, 0);
 
-        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
-        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
-            return error.InvalidSpotlightRequest;
-        }
+        const head_inv_temp_vas = try allocator.alloc(u64, w * num_qsa);
+        defer allocator.free(head_inv_temp_vas);
+        @memset(head_inv_temp_vas, 0);
+
         var capture = types.Qwen4SpotlightCapture{
             .ctx_start = @intCast(req.ctx_tok_start),
             .ctx_len = @intCast(ctx_len),
             .query_start = 0,
             .query_end = 0,
             .inv_q_total = 1.0,
-            .per_head = req.per_head,
+            .per_head = capture_per_head,
             .head_w_vas = head_w_vas,
+            .head_inv_temp_vas = head_inv_temp_vas,
             .sub_active = sub_active,
             .num_qsa_layers = num_qsa,
         };
 
         const lse_bytes = @as(usize, self.cfg.max_chunk) * h_q_local * @sizeOf(f32);
-        const out_elems_rank = if (req.per_head) num_qsa * h_q_local * ctx_len else ctx_len;
-        const out_bytes_rank = out_elems_rank * @sizeOf(f32);
+        const out_bytes_rank = try checkedSpotlightOutBytes(num_qsa, h_q_local, ctx_len, capture_per_head);
         const hw_bytes_rank = num_qsa * h_q_local * @sizeOf(f32);
 
         var gpu_drained = true;
         var rank_lse_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         var rank_out_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         var rank_hw_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var rank_it_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         defer if (gpu_drained) {
             for (0..w) |r| {
                 if (rank_lse_bufs[r]) |b| self.device.freeMem(b);
                 if (rank_out_bufs[r]) |b| self.device.freeMem(b);
                 if (rank_hw_bufs[r]) |b| self.device.freeMem(b);
+                if (rank_it_bufs[r]) |b| self.device.freeMem(b);
             }
         };
 
@@ -4237,7 +5289,7 @@ pub const Qwen4Engine = struct {
             capture.rank_out_va[r] = ob.va;
 
             const head_base = r * h_q_local;
-            if (!req.per_head) {
+            if (!capture_per_head) {
                 const hb = try self.device.allocMem(rk.dev_idx, hw_bytes_rank, .host_pinned);
                 rank_hw_bufs[r] = hb;
                 const hb_ptr = hb.host_ptr orelse return error.OutOfMemory;
@@ -4246,7 +5298,7 @@ pub const Qwen4Engine = struct {
                     var active = false;
                     const dst_off = si * h_q_local;
                     for (0..h_q_local) |lh| {
-                        const val = head_wts[si * h_q_global + head_base + lh];
+                        const val = if (head_base + lh < h_q_global) head_wts[si * h_q_global + head_base + lh] else 0.0;
                         hb_f32[dst_off + lh] = val;
                         if (val != 0.0) active = true;
                     }
@@ -4256,6 +5308,21 @@ pub const Qwen4Engine = struct {
             } else {
                 for (0..num_qsa) |si| {
                     sub_active[r * num_qsa + si] = true;
+                }
+            }
+            if (use_sidecar and self.spotlight_head.?.has_nonunit_temps) {
+                const sh = &self.spotlight_head.?;
+                const ib = try self.device.allocMem(rk.dev_idx, hw_bytes_rank, .host_pinned);
+                rank_it_bufs[r] = ib;
+                const ib_ptr = ib.host_ptr orelse return error.OutOfMemory;
+                const ib_f32: [*]f32 = @ptrCast(@alignCast(ib_ptr));
+                for (0..num_qsa) |si| {
+                    const dst_off = si * h_q_local;
+                    const src_it = sh.layerInvTemps(si);
+                    for (0..h_q_local) |lh| {
+                        ib_f32[dst_off + lh] = if (head_base + lh < src_it.len) src_it[head_base + lh] else 1.0;
+                    }
+                    head_inv_temp_vas[r * num_qsa + si] = ib.va + dst_off * @sizeOf(f32);
                 }
             }
         }
@@ -4269,6 +5336,7 @@ pub const Qwen4Engine = struct {
             }
         }
         const sl = free_slot orelse return error.EngineBusy;
+        capture.target_slot_idx = sl.slot_idx;
         try self.drainInflightPrefill();
         try self.zeroSlotState(sl);
         defer if (gpu_drained) self.freeSequenceAllRanks(sl.slot_idx);
@@ -4347,10 +5415,17 @@ pub const Qwen4Engine = struct {
         errdefer {
             for (q_scores[0..q_done]) |qs| {
                 allocator.free(qs.token_scores);
+                if (qs.line_scores.len > 0) allocator.free(qs.line_scores);
                 for (qs.head_scores) |hs| allocator.free(hs.token_scores);
                 if (qs.head_scores.len > 0) allocator.free(qs.head_scores);
             }
             allocator.free(q_scores);
+        }
+
+        var per_head_gathered: []f32 = &.{};
+        defer if (per_head_gathered.len > 0) allocator.free(per_head_gathered);
+        if (capture_per_head and use_sidecar and req.num_lines > 0 and (w > 1 or h_q_local != h_q_global)) {
+            per_head_gathered = try allocator.alloc(f32, num_qsa * h_q_global * ctx_len);
         }
 
         // Phase 2: Evaluate each question against the shared prefix KV state (0 decode tokens).
@@ -4405,12 +5480,41 @@ pub const Qwen4Engine = struct {
             }
             try self.drainInflightPrefill();
 
-            const token_scores = try allocator.alloc(f32, ctx_len);
-            errdefer allocator.free(token_scores);
-            @memset(token_scores, 0.0);
-
-            if (req.per_head) {
-                const n_emit = num_qsa * h_q_global;
+            if (capture_per_head and !req.per_head and use_sidecar) {
+                const sh = &self.spotlight_head.?;
+                const gathered: []const f32 = if (per_head_gathered.len > 0) blk: {
+                    @memset(per_head_gathered, 0.0);
+                    for (0..num_qsa) |si| {
+                        for (0..w) |r| {
+                            const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[r].?.host_ptr.?));
+                            const head_base = r * h_q_local;
+                            const n_copy_h = if (head_base < h_q_global) @min(h_q_local, h_q_global - head_base) else 0;
+                            if (n_copy_h > 0) {
+                                const src_off = si * h_q_local * ctx_len;
+                                const dst_off = (si * h_q_global + head_base) * ctx_len;
+                                @memcpy(per_head_gathered[dst_off .. dst_off + n_copy_h * ctx_len], ob_f32[src_off .. src_off + n_copy_h * ctx_len]);
+                            }
+                        }
+                    }
+                    break :blk per_head_gathered;
+                } else blk: {
+                    const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[0].?.host_ptr.?));
+                    break :blk ob_f32[0 .. num_qsa * h_q_global * ctx_len];
+                };
+                const scored = try sh.scoreTokensAndLines(
+                    allocator,
+                    gathered,
+                    ctx_len,
+                    req.num_lines,
+                    req.line_entries,
+                    req.line_weights,
+                );
+                q_scores[qi] = .{ .token_scores = scored.token_scores, .line_scores = scored.line_scores };
+            } else if (req.per_head) {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
+                @memset(token_scores, 0.0);
+                const n_emit = num_qsa * @min(w * h_q_local, h_q_global);
                 const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_emit);
                 var h_done: usize = 0;
                 errdefer {
@@ -4424,9 +5528,14 @@ pub const Qwen4Engine = struct {
                         const head_base = r * h_q_local;
                         for (0..h_q_local) |lh| {
                             const global_h = head_base + lh;
+                            if (global_h >= h_q_global) continue;
                             const src_off = (si * h_q_local + lh) * ctx_len;
                             const h_buf = try allocator.alloc(f32, ctx_len);
                             @memcpy(h_buf, ob_f32[src_off .. src_off + ctx_len]);
+                            if (per_head_gathered.len > 0) {
+                                const dst_off = (si * h_q_global + global_h) * ctx_len;
+                                @memcpy(per_head_gathered[dst_off .. dst_off + ctx_len], h_buf);
+                            }
                             const wt = head_wts[si * h_q_global + global_h];
                             if (wt != 0.0) {
                                 for (0..ctx_len) |ti| {
@@ -4442,15 +5551,59 @@ pub const Qwen4Engine = struct {
                         }
                     }
                 }
-                q_scores[qi] = .{ .token_scores = token_scores, .head_scores = head_scores };
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    if (sh.mlp_hidden > 0) {
+                        const gathered: []const f32 = if (per_head_gathered.len > 0)
+                            per_head_gathered
+                        else blk: {
+                            const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[0].?.host_ptr.?));
+                            break :blk ob_f32[0 .. num_qsa * h_q_global * ctx_len];
+                        };
+                        const scored = try sh.scoreTokensAndLines(
+                            allocator,
+                            gathered,
+                            ctx_len,
+                            req.num_lines,
+                            req.line_entries,
+                            req.line_weights,
+                        );
+                        allocator.free(scored.token_scores);
+                        line_scores = scored.line_scores;
+                    } else {
+                        line_scores = try sh.calibrateWeightedLines(
+                            allocator,
+                            token_scores,
+                            req.num_lines,
+                            req.line_entries,
+                            req.line_weights,
+                        );
+                    }
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores, .head_scores = head_scores[0..h_done] };
             } else {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
+                @memset(token_scores, 0.0);
                 for (0..w) |r| {
                     const ob_f32: [*]const f32 = @ptrCast(@alignCast(rank_out_bufs[r].?.host_ptr.?));
                     for (0..ctx_len) |ti| {
                         token_scores[ti] += ob_f32[ti];
                     }
                 }
-                q_scores[qi] = .{ .token_scores = token_scores };
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    line_scores = try sh.calibrateWeightedLines(
+                        allocator,
+                        token_scores,
+                        req.num_lines,
+                        req.line_entries,
+                        req.line_weights,
+                    );
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores };
             }
             q_done += 1;
         }
@@ -4627,5 +5780,170 @@ test "mixed prefill budget clamps strict alternating prefill <=16 while keeping 
 
 test "Qwen4Engine spotlightScore vtable symbol compiles" {
     _ = &Qwen4Engine.spotlightScore;
+    _ = &Qwen4Engine.enqueueSpotlight;
+    _ = &Qwen4Engine.cancelSpotlight;
+    _ = &Qwen4Engine.takeSpotlightResults;
     _ = &Qwen4Engine.backend;
+}
+
+test "Qwen4Engine truncateSequenceAllRanks and cancelSpotlight clean up qsa_kvstream and slots" {
+    const a = std.testing.allocator;
+    const kv_stream_mod = @import("qsa_kvstream.zig");
+    var eng: Qwen4Engine = undefined;
+    eng.allocator = a;
+    eng.tp_world = 1;
+    eng.peer_ranks = &.{};
+    eng.pending_spotlights = .empty;
+    eng.active_spotlights = .empty;
+    eng.spotlight_results = .empty;
+    eng.next_spotlight_job_id = 1;
+    eng.step_pipeline = .{};
+    eng.solospec = null;
+    eng.dflash2 = null;
+    eng.mtp = null;
+    eng.qsa_ws = null;
+
+    var sl = types.Qwen4SeqSlot{
+        .slot_idx = 0,
+        .in_use = true,
+        .is_spotlight = true,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    defer sl.history.deinit(a);
+    var slots_arr = [_]types.Qwen4SeqSlot{sl};
+    eng.slots = &slots_arr;
+
+    var kp = try KvPagerMod.KvPager.init(a, null, null, .int8_per32, &.{.{}}, 1, 16, 256, 2, 256);
+    defer kp.deinit();
+    try kp.ensureRangeAllLayers(0, 0, 64);
+    try std.testing.expectEqual(@as(usize, 12), kp.freeBlocksRemaining(0));
+    eng.kv_pager = kp;
+
+    var qs = try kv_stream_mod.QsaKvStream.init(a, null, null, .{
+        .num_qsa_layers = 1,
+        .n_host_blocks = 16,
+        .n_ring_slots = 8,
+        .stage_cap_blocks = 8,
+        .block_bytes = 288 * 2 * 2 * 16,
+        .max_items = 4,
+    });
+    defer qs.deinit();
+    qs.in_ring_prefill_slot = 0;
+    qs.in_ring_prefill_end_pos = 64;
+    eng.qsa_kvstream = qs;
+
+    // Truncating below in_ring_prefill_end_pos must clear stale in-ring metadata.
+    eng.truncateSequenceAllRanks(0, 32);
+    try std.testing.expect(eng.qsa_kvstream.?.in_ring_prefill_slot == null);
+    try std.testing.expectEqual(@as(u32, 0), eng.qsa_kvstream.?.in_ring_prefill_end_pos);
+    try std.testing.expectEqual(@as(usize, 14), eng.kv_pager.?.freeBlocksRemaining(0));
+
+    // Pending spotlight cancel releases all owned host buffers.
+    const pj = try a.create(Qwen4Engine.PendingSpotlightJob);
+    const qs_arr = try a.alloc(Qwen4Engine.OwnedSpotlightQuery, 1);
+    qs_arr[0] = .{ .tokens = try a.dupe(u32, &.{ 1, 2 }), .probe_start = 0, .probe_end = 2 };
+    pj.* = .{
+        .job_id = 10,
+        .prefix_tokens = try a.dupe(u32, &.{ 10, 20, 30 }),
+        .ctx_tok_start = 0,
+        .ctx_tok_end = 3,
+        .queries = qs_arr,
+        .heads = &.{},
+        .thinking = .high,
+        .per_head = false,
+        .num_lines = 0,
+        .line_entries = &.{},
+        .line_weights = &.{},
+    };
+    try eng.pending_spotlights.append(a, pj);
+    try std.testing.expect(eng.cancelSpotlight(10));
+    try std.testing.expectEqual(@as(usize, 0), eng.pending_spotlights.items.len);
+
+    // Active spotlight cancel frees KV blocks, clears qsa_kvstream slot state, and releases slot.
+    eng.qsa_kvstream.?.in_ring_prefill_slot = 0;
+    eng.qsa_kvstream.?.in_ring_prefill_end_pos = 32;
+    const aj = try a.create(Qwen4Engine.ActiveSpotlightJob);
+    const aq_arr = try a.alloc(Qwen4Engine.OwnedSpotlightQuery, 1);
+    aq_arr[0] = .{ .tokens = try a.dupe(u32, &.{ 3, 4 }), .probe_start = 0, .probe_end = 2 };
+    aj.* = .{
+        .job_id = 11,
+        .slot_idx = 0,
+        .req_id = 99,
+        .prefix_tokens = try a.dupe(u32, &.{ 5, 6 }),
+        .ctx_tok_start = 0,
+        .ctx_tok_end = 2,
+        .queries = aq_arr,
+        .heads = &.{},
+        .thinking = .high,
+        .per_head = false,
+        .num_lines = 0,
+        .line_entries = &.{},
+        .line_weights = &.{},
+    };
+    try eng.active_spotlights.append(a, aj);
+    try std.testing.expect(eng.cancelSpotlight(11));
+    try std.testing.expect(!eng.slots[0].in_use);
+    try std.testing.expect(!eng.slots[0].is_spotlight);
+    try std.testing.expect(eng.qsa_kvstream.?.in_ring_prefill_slot == null);
+    try std.testing.expectEqual(@as(usize, 16), eng.kv_pager.?.freeBlocksRemaining(0));
+    eng.pending_spotlights.deinit(a);
+    eng.active_spotlights.deinit(a);
+    eng.spotlight_results.deinit(a);
+}
+
+test "Qwen4Engine pickNextAdmission prevents starvation under sustained chat or spotlight backlog" {
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, null), Qwen4Engine.pickNextAdmission(0, 0, false));
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, null), Qwen4Engine.pickNextAdmission(0, 0, true));
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, .chat), Qwen4Engine.pickNextAdmission(4, 0, true));
+    try std.testing.expectEqual(@as(?Qwen4Engine.AdmissionPick, .spotlight), Qwen4Engine.pickNextAdmission(0, 3, false));
+
+    // Sustained chat backlog cannot starve a pending Spotlight job.
+    var prefer_sp = false;
+    var waiting_chats: usize = 10;
+    var pending_sp: usize = 1;
+    const p1 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.chat, p1);
+    waiting_chats -= 1;
+    prefer_sp = true;
+    const p2 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.spotlight, p2);
+    pending_sp -= 1;
+    try std.testing.expectEqual(@as(usize, 0), pending_sp);
+
+    // Sustained Spotlight backlog cannot starve a waiting chat request.
+    prefer_sp = true;
+    waiting_chats = 1;
+    pending_sp = 10;
+    const p3 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.spotlight, p3);
+    pending_sp -= 1;
+    prefer_sp = false;
+    const p4 = Qwen4Engine.pickNextAdmission(waiting_chats, pending_sp, prefer_sp).?;
+    try std.testing.expectEqual(Qwen4Engine.AdmissionPick.chat, p4);
+    waiting_chats -= 1;
+    try std.testing.expectEqual(@as(usize, 0), waiting_chats);
+}
+
+test "Qwen4Engine bounds aggregate spotlight pinned bytes while permitting solo long-context jobs" {
+    const budget = Qwen4Engine.MAX_AGGREGATE_SPOTLIGHT_PINNED_BYTES;
+    try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), budget);
+
+    const bytes_262k: usize = 10 * 16 * 262_144 * @sizeOf(f32); // 160 MiB
+    const bytes_1m: usize = 10 * 16 * 1_048_576 * @sizeOf(f32); // 640 MiB
+
+    // Up to 3 concurrent 262K MLP captures fit inside 512 MiB (480 MiB <= 512 MiB); 4th defers.
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(0, 0, bytes_262k, budget));
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_262k, bytes_262k, budget));
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(2, 2 * bytes_262k, bytes_262k, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(3, 3 * bytes_262k, bytes_262k, budget));
+
+    // A single 1M-token MLP capture (640 MiB) runs solo, while a 2nd concurrent one defers.
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(0, 0, bytes_1m, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_1m, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_262k, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_262k, std.math.maxInt(usize), budget));
 }

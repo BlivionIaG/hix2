@@ -21,6 +21,7 @@ const lfm3_engine = @import("../model/lfm3/engine.zig");
 const lfm3_runner = @import("../model/lfm3/runner.zig");
 const lfm3_cfg = @import("../model/lfm3/config.zig");
 const lfm3_loader = @import("../model/lfm3/loader.zig");
+const spotlight_head_mod = @import("../model/spotlight_head.zig");
 const mistral5_engine = @import("../model/mistral5/engine.zig");
 const mistral5_weights = @import("../model/mistral5/weights.zig");
 const glimmer_cfg = @import("../model/glimmer/config.zig");
@@ -948,19 +949,28 @@ pub fn computeQwen4MaxSlotsEx(
     const kv_blk_bytes = qwen4_runner.weights.computeKvBytesPerBlockTp(mc, kv_mode, tp_world, want_mtp);
     const full_kv_per_slot: u64 = @as(u64, num_blocks_per_seq) * kv_blk_bytes;
     const non_kv_per_slot: u64 = est_per_slot_bytes -| full_kv_per_slot;
-    const fitting_slots: usize = if (computeQwen4StreamSizingEx(mc, max_seq, kv_mode, tp_world, want_mtp, has_spec_verify, kv_resident_tokens, kv_host_tokens, user_max_active_seqs)) |ss| blk: {
-        if (non_kv_per_slot > 0 and avail_state_vram >= ss.vram_bytes) {
-            const fit_u: usize = @intCast((avail_state_vram -| ss.vram_bytes) / non_kv_per_slot);
-            break :blk @max(@as(usize, 1), fit_u);
+    const max_req = @max(@as(usize, 1), @min(user_max_active_seqs, q4_max_slots_cap));
+    const fitting_slots: usize = if (kv_resident_tokens > 0) blk_stream: {
+        // Step down from max_req so stream ring/stage VRAM shrinks with slot count instead of
+        // clamping a tight 1x24/32GiB card to 1 slot when 2 slots actually fit.
+        var s: usize = max_req;
+        while (s >= 1) : (s -= 1) {
+            if (computeQwen4StreamSizingEx(mc, max_seq, kv_mode, tp_world, want_mtp, has_spec_verify, kv_resident_tokens, kv_host_tokens, s)) |ss| {
+                if (non_kv_per_slot > 0 and avail_state_vram >= ss.vram_bytes +| (@as(u64, s) * non_kv_per_slot)) {
+                    break :blk_stream s;
+                }
+            } else {
+                break;
+            }
         }
-        break :blk @as(usize, 1);
+        break :blk_stream 1;
     } else if (est_per_slot_bytes > 0) blk: {
         if (tp_world >= 2 and non_kv_per_slot > 0 and avail_state_vram >= full_kv_per_slot) {
             break :blk @intCast((avail_state_vram -| full_kv_per_slot) / non_kv_per_slot);
         }
         break :blk @intCast(avail_state_vram / est_per_slot_bytes);
     } else q4_max_slots_cap;
-    return @max(@as(usize, 1), @min(@min(user_max_active_seqs, q4_max_slots_cap), fitting_slots));
+    return @max(@as(usize, 1), @min(max_req, fitting_slots));
 }
 
 pub fn resolveQwen4AutoMaxSeq(
@@ -1873,6 +1883,12 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             q4_est_full.snapshot_slot_bytes,
             16,
         );
+    const q4_auto_sh_path = if (c.spotlight_head_path == null)
+        try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)
+    else
+        null;
+    defer if (q4_auto_sh_path) |p| c.allocator.free(p);
+    const q4_resolved_sh_path = c.spotlight_head_path orelse q4_auto_sh_path;
     var q4_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, .{
         .max_seq_len = q4_max_seq,
         .max_chunk = q4_chunk,
@@ -1898,6 +1914,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
         .no_vision = c.no_vision,
+        .spotlight_head_path = q4_resolved_sh_path,
         .host_embed = placement.host_embed,
         .hc_sharded_opt = placement.hc_sharded_opt,
         .enable_graphs = true,
@@ -5443,6 +5460,68 @@ test "computeQwen4StreamSizingEx shares MTP stage buffer and shrinks ring when s
     const per_slot = num_blks * kv_blk + non_kv_per_slot;
     const avail_tight = ss_df2.vram_bytes + non_kv_per_slot;
     try std.testing.expectEqual(@as(usize, 1), computeQwen4MaxSlotsEx(&mc, per_slot, avail_tight, 262_144, .int8_per32, 2, false, true, 16_384, 0, 4));
+}
+
+test "TP=1 24GiB and 32GiB with Vision ON + 262K + qsa_kvstream keep max_active_seqs >= 2 and scale vram_snaps" {
+    const mc = model_config.ModelConfig{
+        .arch = .qwen4_moe,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .full_attn_layer_mask = 0x88_8888_8888,
+        .ple_layer_id = 2,
+        .ple_embed_dim = 2048,
+        .ple_conv_kernel_size = 4,
+        .ngram_size = 3,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .n_routed_experts = 256,
+        .num_experts_per_tok = 8,
+        .intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .vocab_size = 248320,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+        .max_position_embeddings = 1_048_576,
+    };
+    const giB: u64 = 1024 * 1024 * 1024;
+    // Representative Qwen4-35B-A3B TP=1 weights WITH vision tower (~20.5 GiB).
+    const w_vision_on: u64 = 20_500_000_000;
+    const est_262k = try qwen4_runner.weights.estimateServingVramFromConfig(&mc, w_vision_on, 262_144, 1024, .int8_per32, 1, false);
+    const kv_blk = qwen4_runner.weights.computeKvBytesPerBlockTp(&mc, .int8_per32, 1, false);
+    const full_kv = ((@as(u64, 262_144) + 15) / 16 + 2) * kv_blk;
+    const non_kv = est_262k.per_slot_bytes -| full_kv;
+
+    // 1x 32 GiB @ 0.94 util with Vision ON + 262K + qsa_kvstream (16K ring) easily fits >= 2 slots.
+    const avail_32: u64 = @intFromFloat(@as(f64, @floatFromInt(32 * giB)) * 0.94);
+    const state_32 = avail_32 -| (est_262k.weights_bytes +| est_262k.scratch_bytes);
+    const slots_32 = computeQwen4MaxSlotsEx(&mc, est_262k.per_slot_bytes, state_32, 262_144, .int8_per32, 1, false, false, 16_384, 262_144, 8);
+    try std.testing.expect(slots_32 >= 2);
+    const ss_32 = computeQwen4StreamSizingEx(&mc, 262_144, .int8_per32, 1, false, false, 16_384, 262_144, slots_32).?;
+    const used_32 = est_262k.weights_bytes +| est_262k.scratch_bytes +| ss_32.vram_bytes +| (@as(u64, slots_32) * non_kv);
+    const snaps_32 = computeQwen4VramSnapshots(avail_32, used_32, est_262k.snapshot_slot_bytes, 16);
+    try std.testing.expect(snaps_32 <= 16);
+
+    // 1x 24 GiB @ 0.94 util with Vision ON + 262K + qsa_kvstream (16K ring) scales vram_snaps down while keeping >= 2 slots.
+    const avail_24: u64 = @intFromFloat(@as(f64, @floatFromInt(24 * giB)) * 0.94);
+    const state_24 = avail_24 -| (est_262k.weights_bytes +| est_262k.scratch_bytes);
+    const slots_24 = computeQwen4MaxSlotsEx(&mc, est_262k.per_slot_bytes, state_24, 262_144, .int8_per32, 1, false, false, 16_384, 262_144, 8);
+    try std.testing.expect(slots_24 >= 2);
+    const ss_24 = computeQwen4StreamSizingEx(&mc, 262_144, .int8_per32, 1, false, false, 16_384, 262_144, slots_24).?;
+    const used_24 = est_262k.weights_bytes +| est_262k.scratch_bytes +| ss_24.vram_bytes +| (@as(u64, slots_24) * non_kv);
+    try std.testing.expect(used_24 <= avail_24);
+    const snaps_24 = computeQwen4VramSnapshots(avail_24, used_24, est_262k.snapshot_slot_bytes, 16);
+    try std.testing.expect(snaps_24 <= snaps_32);
 }
 
 test "resolveGlimmerBudget keeps omitted context >= 128K or fails preflight" {

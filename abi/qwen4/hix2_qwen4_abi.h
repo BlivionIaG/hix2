@@ -2016,6 +2016,7 @@ struct Hix2Qwen4SpotlightArgs {
     uint64_t block_table_va;
     uint64_t lse_l2_va;
     uint64_t head_weights_va;
+    uint64_t head_inv_temps_va;
     uint64_t out_scores_va;
     uint64_t sel_blocks_va;
     uint64_t sel_counts_va;
@@ -2152,7 +2153,7 @@ static_assert(sizeof(struct Hix2Qwen4CpuTailMergeArgs) == 64, "Hix2Qwen4CpuTailM
 static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackQuantArgs) == 64, "Hix2Qwen4CpuTailFallbackQuantArgs size");
 static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackSwigluArgs) == 72, "Hix2Qwen4CpuTailFallbackSwigluArgs size");
 static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackPostArgs) == 40, "Hix2Qwen4CpuTailFallbackPostArgs size");
-static_assert(sizeof(struct Hix2Qwen4SpotlightArgs) == 144, "Hix2Qwen4SpotlightArgs size");
+static_assert(sizeof(struct Hix2Qwen4SpotlightArgs) == 152, "Hix2Qwen4SpotlightArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

@@ -3106,6 +3106,35 @@ pub fn canUseForwardGraph(
     return true;
 }
 
+pub fn isForwardGraphRequired(
+    has_qsa_ws: bool,
+    qsa_stage_active: bool,
+    items: []const types.BatchSeqItem,
+    verify_opt: ?VerifyBatchOpts,
+    compress_ratio: u32,
+) bool {
+    if (canUseForwardGraph(true, has_qsa_ws, qsa_stage_active, items, verify_opt, compress_ratio)) return true;
+    var has_decode_item = false;
+    for (items) |it| {
+        if (it.is_decode) {
+            has_decode_item = true;
+            break;
+        }
+    }
+    if (!has_decode_item and verify_opt == null) return false;
+    // Structural exceptions where static AQL graph capture is physically impossible:
+    // 1) dynamic qsa_kvstream host-to-VRAM staging active for this step,
+    // 2) Vision embedding injection or Vision mRoPE tail (pos_start < mropeTableEndPos),
+    // 3) mixed prefill+decode chunk where a prefill item exceeds graph token bound.
+    if (qsa_stage_active) return false;
+    const max_item_toks: usize = if (verify_opt != null) abi.HIX2_SOLOSPEC_MAX_BLOCK else 8;
+    for (items) |it| {
+        if (itemUsesMropeTable(it, compress_ratio) or itemHasVisInject(it)) return false;
+        if (!it.is_decode and it.tokens.len > max_item_toks) return false;
+    }
+    return true;
+}
+
 pub fn computeQsaNumSplits(
     device: hal.DeviceHAL,
     dev_idx: u32,
@@ -3153,6 +3182,56 @@ pub fn computeQsaStageMode(
     if (over_ring and max_m > 8) return true;
     const sel_per_row: usize = @as(usize, qs.cfg.max_sel_blocks) + 4;
     return over_ring and (tot_rows *| sel_per_row +| 64 > qs.cfg.n_ring_slots);
+}
+
+pub const QsaSpotlightKvSource = struct {
+    kv_pool_va: u64,
+    kv_host_pool_va: u64,
+    kv_res_va: u64,
+    bt_va: u64,
+};
+
+pub fn resolveQsaSpotlightKvArgs(
+    is_ws_rank0: bool,
+    ws_ram_slot_va: u64,
+    is_stage_layer: bool,
+    stage_in_ring: bool,
+    stage_bt_va: u64,
+    stage_va: u64,
+    slot_bt_va: u64,
+    has_kvstream: bool,
+    ring_layer_va: u64,
+    host_layer_va: u64,
+    res_va: u64,
+    paged_kv_pool_va: u64,
+) QsaSpotlightKvSource {
+    if (is_ws_rank0) {
+        return .{ .kv_pool_va = ws_ram_slot_va, .kv_host_pool_va = 0, .kv_res_va = 0, .bt_va = 0 };
+    }
+    if (is_stage_layer) {
+        // buildAndUploadCompactedStage and tryBuildAndUploadInRingPrefill stage ALL blocks [0..n_lb)
+        // for every item in the batch (sparse + tail, FP16 + INT8_PER32), so kv_res_va stays 0.
+        return .{
+            .kv_pool_va = if (!stage_in_ring) stage_va else ring_layer_va,
+            .kv_host_pool_va = 0,
+            .kv_res_va = 0,
+            .bt_va = stage_bt_va,
+        };
+    }
+    if (has_kvstream) {
+        return .{
+            .kv_pool_va = ring_layer_va,
+            .kv_host_pool_va = host_layer_va,
+            .kv_res_va = res_va,
+            .bt_va = slot_bt_va,
+        };
+    }
+    return .{
+        .kv_pool_va = paged_kv_pool_va,
+        .kv_host_pool_va = 0,
+        .kv_res_va = 0,
+        .bt_va = slot_bt_va,
+    };
 }
 
 /// Exact context length ceiling where every query has `n_vis <= max_sel`, so
@@ -6145,6 +6224,12 @@ pub fn submitLayerQsa(
             var toff_sp: u64 = 0;
             for (items, 0..) |it, bi| {
                 const len_i: u32 = @intCast(it.tokens.len);
+                if (sp.target_slot_idx) |tslot| {
+                    if (it.sl.slot_idx != tslot) {
+                        toff_sp += len_i;
+                        continue;
+                    }
+                }
                 const r_start = it.pos_start;
                 const r_end = it.pos_start + len_i;
                 const ov_start = @max(r_start, sp.query_start);
@@ -6153,33 +6238,35 @@ pub fn submitLayerQsa(
                     const q_m = ov_end - ov_start;
                     const q_off = toff_sp + (ov_start - r_start);
                     const q_va = rk.scratch.qsa_q.va + q_off * @as(u64, h_q * D) * 2;
-                    var kv_pool_va: u64 = 0;
-                    var kv_host_pool_va: u64 = 0;
-                    var kv_res_va: u64 = 0;
-                    var bt_va: u64 = 0;
-                    if (is_ws_rank0) {
+                    const ws_ram_va: u64 = if (is_ws_rank0) blk_ws_va: {
                         const ws = &(self.qsa_ws.?);
                         const base_slot = try ws.pool.ramBaseSlot(@intCast(it.sl.slot_idx), @intCast(lw.sub_idx));
-                        kv_pool_va = ws.pool.ramSlotVa(base_slot);
-                    } else {
+                        break :blk_ws_va ws.pool.ramSlotVa(base_slot);
+                    } else 0;
+                    const slot_bt_va: u64 = if (!is_ws_rank0) blk_bt: {
                         const kp = &(rk.kv_pager.*.?);
                         const max_blks = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                        if (is_stage_layer) {
-                            const qs = &(rk.qsa_kvstream.*.?);
-                            const stage_in_ring = qsa_stage_counts.?.in_ring;
-                            bt_va = qs.stageBtVa(lw.sub_idx, bi);
-                            kv_pool_va = if (!stage_in_ring) qs.stageVa() else qs.ringLayerVa(lw.sub_idx);
-                        } else {
-                            bt_va = kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
-                            if (rk.qsa_kvstream.*) |*qs| {
-                                kv_pool_va = qs.ringLayerVa(lw.sub_idx);
-                                kv_host_pool_va = qs.hostLayerVa(lw.sub_idx);
-                                kv_res_va = qs.resVa(lw.sub_idx);
-                            } else {
-                                kv_pool_va = kp.kv_pool_slices[lw.sub_idx].va;
-                            }
-                        }
-                    }
+                        break :blk_bt kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
+                    } else 0;
+                    const paged_kv_va: u64 = if (!is_ws_rank0) rk.kv_pager.*.?.kv_pool_slices[lw.sub_idx].va else 0;
+                    const kv_src = resolveQsaSpotlightKvArgs(
+                        is_ws_rank0,
+                        ws_ram_va,
+                        is_stage_layer,
+                        if (is_stage_layer) qsa_stage_counts.?.in_ring else false,
+                        if (is_stage_layer) rk.qsa_kvstream.*.?.stageBtVa(lw.sub_idx, bi) else 0,
+                        if (is_stage_layer) rk.qsa_kvstream.*.?.stageVa() else 0,
+                        slot_bt_va,
+                        !is_ws_rank0 and (rk.qsa_kvstream.* != null),
+                        if (!is_ws_rank0 and rk.qsa_kvstream.* != null) rk.qsa_kvstream.*.?.ringLayerVa(lw.sub_idx) else 0,
+                        if (!is_ws_rank0 and rk.qsa_kvstream.* != null) rk.qsa_kvstream.*.?.hostLayerVa(lw.sub_idx) else 0,
+                        if (!is_ws_rank0 and rk.qsa_kvstream.* != null) rk.qsa_kvstream.*.?.resVa(lw.sub_idx) else 0,
+                        paged_kv_va,
+                    );
+                    const kv_pool_va = kv_src.kv_pool_va;
+                    const kv_host_pool_va = kv_src.kv_host_pool_va;
+                    const kv_res_va = kv_src.kv_res_va;
+                    const bt_va = kv_src.bt_va;
                     const seq_len_total_i: u32 = it.pos_start + len_i;
                     const ws_num_blks_sp: u32 = (seq_len_total_i + 15) / 16;
                     const sp_ws_sparse: bool = is_ws_rank0 and blk_ws: {
@@ -6201,6 +6288,7 @@ pub fn submitLayerQsa(
                     else
                         0;
                     const hw_va = if (sp.per_head) 0 else sp.head_w_vas[active_idx];
+                    const it_va = if (active_idx < sp.head_inv_temp_vas.len) sp.head_inv_temp_vas[active_idx] else 0;
                     const out_va = if (sp.per_head)
                         sp.rank_out_va[r] + @as(u64, lw.sub_idx) * h_q * sp.ctx_len * 4
                     else
@@ -6213,6 +6301,7 @@ pub fn submitLayerQsa(
                         .block_table_va = bt_va,
                         .lse_l2_va = sp.rank_lse_va[r],
                         .head_weights_va = hw_va,
+                        .head_inv_temps_va = it_va,
                         .out_scores_va = out_va,
                         .sel_blocks_va = sp_sel_blocks_va,
                         .sel_counts_va = sp_sel_counts_va,
@@ -6234,8 +6323,9 @@ pub fn submitLayerQsa(
                         .pad = 0,
                     };
                     try self.device.submitKernelEx(rk.q, lse_k, .{ q_m, h_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
-                    const gy: u32 = if (hw_va != 0) 1 else h_q;
-                    try self.device.submitKernelEx(rk.q, accum_k, .{ sp.ctx_len, gy, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
+                    const accum_gx: u32 = if (sp_use_sparse != 0) q_m else sp.ctx_len;
+                    const accum_gy: u32 = if (sp_use_sparse != 0 or hw_va == 0) h_q else 1;
+                    try self.device.submitKernelEx(rk.q, accum_k, .{ accum_gx, accum_gy, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
                 }
                 toff_sp += len_i;
             }
@@ -9243,14 +9333,7 @@ fn forwardBatchImpl(
 
     const can_use_graph = (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
-    var has_decode_item = false;
-    for (items) |it| {
-        if (it.is_decode) {
-            has_decode_item = true;
-            break;
-        }
-    }
-    const graph_eligible = (self.spotlight == null) and (canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item or (verify_opt != null));
+    const graph_eligible = (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else
@@ -9960,7 +10043,7 @@ fn forwardBatchImpl(
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, active_graphs[0], steer_ctx, io_slot);
                     try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .none, false);
                 } else {
-                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
+                    if (sink_mode == .strict_zero_eager and paged_res != .need_sub_batches) return error.EagerDecodeForbidden;
                     for (0..w) |r| submitted_work[r] = true;
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
@@ -10280,6 +10363,87 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     try std.testing.expect(!std.meta.eql(k_c, k_d));
 }
 
+test "isForwardGraphRequired exempts vision tail, mixed large prefill, vision inject, and qsa stage while keeping decode strict" {
+    var mrope_85: [85 * 3]u32 = @splat(1); // mropeTableEndPos(255, 4) == 88
+    var vis_dst_buf = [_]u32{ 1, 2 };
+    const sl_text = types.Qwen4SeqSlot{
+        .slot_idx = 0,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    const sl_slot256 = types.Qwen4SeqSlot{
+        .slot_idx = 256,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    const sl_mm_85 = types.Qwen4SeqSlot{
+        .slot_idx = 1,
+        .prompt_len = 85,
+        .processed_pos = 85,
+        .rope_delta = -3,
+        .mrope_pos = &mrope_85,
+        .vis_dst_pos = &vis_dst_buf,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    const tok1 = [_]u32{42};
+    const tok19: [19]u32 = @splat(7);
+
+    // Normal text decode & verify remain required (so enable_graphs=false still fails strict_zero_eager).
+    const text_dec = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true }};
+    try std.testing.expect(isForwardGraphRequired(false, false, &text_dec, null, 4));
+    const vo_full = VerifyBatchOpts{
+        .final_h_vas = @splat(0),
+        .logits_vas = @splat(0),
+        .preds_vas = @splat(0),
+        .argmax_part_val_vas = @splat(0),
+        .argmax_part_idx_vas = @splat(0),
+        .tp_val_vas = @splat(0),
+        .tp_idx_vas = @splat(0),
+        .need_full_logits = true,
+        .base_bank = 2,
+        .num_banks = 8,
+    };
+    try std.testing.expect(isForwardGraphRequired(false, false, &text_dec, vo_full, 4));
+
+    // Vision decode in mRoPE tail (85..87 < 88) is exempt; pos_start >= 88 requires graph again.
+    for ([_]u32{ 85, 86, 87 }) |pos| {
+        const mm_tail = [_]types.BatchSeqItem{.{ .sl = &sl_mm_85, .tokens = &tok1, .pos_start = pos, .do_sample = true, .is_decode = true }};
+        try std.testing.expect(!isForwardGraphRequired(false, false, &mm_tail, null, 4));
+    }
+    const mm_past = [_]types.BatchSeqItem{.{ .sl = &sl_mm_85, .tokens = &tok1, .pos_start = 88, .do_sample = true, .is_decode = true }};
+    try std.testing.expect(isForwardGraphRequired(false, false, &mm_past, null, 4));
+
+    // Mixed prefill (tokens.len=19) + decode (tokens.len=1), and Vision inject + decode, are exempt.
+    const mixed_big_pf = [_]types.BatchSeqItem{
+        .{ .sl = &sl_text, .tokens = &tok19, .pos_start = 0, .do_sample = false, .is_decode = false },
+        .{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true },
+    };
+    try std.testing.expect(!isForwardGraphRequired(false, false, &mixed_big_pf, null, 4));
+    const vis_inject_and_dec = [_]types.BatchSeqItem{
+        .{ .sl = &sl_mm_85, .tokens = &tok1, .pos_start = 1, .do_sample = false, .is_decode = false },
+        .{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true },
+    };
+    try std.testing.expect(!isForwardGraphRequired(false, false, &vis_inject_and_dec, null, 4));
+
+    // qsa_stage_active == true with a decode item is exempt.
+    try std.testing.expect(!isForwardGraphRequired(false, true, &text_dec, null, 4));
+
+    // Pure decode with has_qsa_ws == true or slot_idx >= 256 remains required.
+    try std.testing.expect(isForwardGraphRequired(true, false, &text_dec, null, 4));
+    const high_slot_dec = [_]types.BatchSeqItem{.{ .sl = &sl_slot256, .tokens = &tok1, .pos_start = 10, .do_sample = true, .is_decode = true }};
+    try std.testing.expect(isForwardGraphRequired(false, false, &high_slot_dec, null, 4));
+}
+
 test "computeQsaStageMode stages multi-row tails that exceed a shrunk non-spec ring" {
     var qs_small: qsa_kvstream_mod.QsaKvStream = undefined;
     qs_small.cfg = .{
@@ -10410,4 +10574,34 @@ test "canUseGdnFwhtOut enables FITQ2 blk128 fusion while keeping FITQ1 disabled"
     var h_fitq1 = h_fitq2;
     h_fitq1.fitq_desc0.flags = 0;
     try std.testing.expect(!canUseGdnFwhtOut(h_fitq1, false, 2048, 128));
+}
+
+test "resolveQsaSpotlightKvArgs routes ws, compacted stage, in-ring stage, ring stream, and paged KV cleanly" {
+    const ws = resolveQsaSpotlightKvArgs(true, 0x1000, false, false, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x1000), ws.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), ws.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0), ws.bt_va);
+
+    const stg = resolveQsaSpotlightKvArgs(false, 0, true, false, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x3000), stg.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), stg.kv_host_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), stg.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x2000), stg.bt_va);
+
+    const inr = resolveQsaSpotlightKvArgs(false, 0, true, true, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x5000), inr.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), inr.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x2000), inr.bt_va);
+
+    const ring = resolveQsaSpotlightKvArgs(false, 0, false, false, 0x2000, 0x3000, 0x4000, true, 0x5000, 0x6000, 0x7000, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x5000), ring.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0x6000), ring.kv_host_pool_va);
+    try std.testing.expectEqual(@as(u64, 0x7000), ring.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x4000), ring.bt_va);
+
+    const paged = resolveQsaSpotlightKvArgs(false, 0, false, false, 0, 0, 0x4000, false, 0, 0, 0, 0x8000);
+    try std.testing.expectEqual(@as(u64, 0x8000), paged.kv_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), paged.kv_host_pool_va);
+    try std.testing.expectEqual(@as(u64, 0), paged.kv_res_va);
+    try std.testing.expectEqual(@as(u64, 0x4000), paged.bt_va);
 }
