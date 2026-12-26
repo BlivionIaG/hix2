@@ -1493,20 +1493,66 @@ fn loadFitq2Experts(
     var b1: [256]u8 = undefined;
     var b2: [256]u8 = undefined;
 
+    const SharedExpertSignIn = struct {
+        has_first: bool = false,
+        rot_in: u32 = 0,
+        k_lo: u32 = 0,
+        k_out: u32 = 0,
+        sign_in_va: u64 = 0,
+        sign_in_name: ?[]const u8 = null,
+        sign_in_bytes: []const u8 = &.{},
+
+        fn checkOrRecord(
+            self: *@This(),
+            src_arg: *const fitq_loader_common.Fitq2Source,
+            plan: *const fitq_loader_common.ResolvedMatrixPlan,
+        ) !?fitq_loader_common.RecordMeta {
+            if (!self.has_first) {
+                self.has_first = true;
+                self.rot_in = plan.rot_in;
+                self.k_lo = plan.k_lo;
+                self.k_out = plan.k_out;
+            } else if (plan.rot_in != self.rot_in or plan.k_lo != self.k_lo or plan.k_out != self.k_out) {
+                return error.UnsupportedFitqRotationBlock;
+            }
+            if (plan.rot_in <= 1) return null;
+            const sname = plan.sign_in_name orelse return error.MissingFitqSignIn;
+            const smeta = try src_arg.lookupMeta(sname);
+            if (smeta.kind != .signs) return error.InvalidFitqSignIn;
+            if (self.sign_in_name) |first_name| {
+                const same_bits = std.mem.eql(u8, smeta.name, first_name) or std.mem.eql(u8, smeta.signs_bits_bytes, self.sign_in_bytes);
+                if (!same_bits) return error.UnsupportedFitqRotationBlock;
+            } else {
+                self.sign_in_name = smeta.name;
+                self.sign_in_bytes = smeta.signs_bits_bytes;
+            }
+            return smeta;
+        }
+
+        fn resolveUpload(
+            self: *@This(),
+            al: std.mem.Allocator,
+            dev: hal.DeviceHAL,
+            ar: *Arena,
+            src_arg: *const fitq_loader_common.Fitq2Source,
+            sc: *fitq_loader_common.SignCache,
+            plan: *const fitq_loader_common.ResolvedMatrixPlan,
+        ) !u64 {
+            const smeta = (try self.checkOrRecord(src_arg, plan)) orelse return 0;
+            if (self.sign_in_va == 0) {
+                self.sign_in_va = try sc.uploadSignIn(fitq_loader_common.Fitq2Source, al, dev, ar, src_arg, smeta.name, plan.k_lo, plan.k_out, plan.rot_in, null);
+            }
+            return self.sign_in_va;
+        }
+    };
+
+    var w1_sign_guard: SharedExpertSignIn = .{};
+    var w2_sign_guard: SharedExpertSignIn = .{};
+
     if (pager_opt) |ep| {
         const layouts = try allocator.alloc(expert_pager.FitqExpertLayout, n_exp);
         defer allocator.free(layouts);
 
-        var shared_w1_sign_in_va: u64 = 0;
-        var shared_w1_sign_in_name: ?[]const u8 = null;
-        var shared_w1_sign_in_bytes: []const u8 = &.{};
-        var shared_w1_k_lo: u32 = 0;
-        var shared_w1_k_out: u32 = 0;
-        var shared_w2_sign_in_va: u64 = 0;
-        var shared_w2_sign_in_name: ?[]const u8 = null;
-        var shared_w2_sign_in_bytes: []const u8 = &.{};
-        var shared_w2_k_lo: u32 = 0;
-        var shared_w2_k_out: u32 = 0;
         const os_bytes_per_exp: usize = ((latent_dim + 31) / 32) * 4;
         const os_stride: usize = std.mem.alignForward(usize, os_bytes_per_exp, 64);
         const w2_os_host = try allocator.alloc(u8, n_exp * os_stride);
@@ -1518,24 +1564,7 @@ fn loadFitq2Experts(
             const w1_meta = try src.lookupMeta(w1_name);
             if (w1_meta.rank != 2 or w1_meta.shape[0] != e_hid or w1_meta.shape[1] != latent_dim) return error.InvalidFitqShape;
             const w1_plan = try fitq_loader_common.ResolvedMatrixPlan.resolve(w1_meta, w1_shard, fitq_loader_common.v2_codec_opts);
-            if (e > 0 and w1_plan.rot_in != d1_arr[0].rot_in) return error.UnsupportedFitqRotationBlock;
-            const sign_in_va: u64 = if (w1_plan.rot_in > 1) blk_si: {
-                const sname = w1_plan.sign_in_name orelse return error.MissingFitqSignIn;
-                const smeta = try src.lookupMeta(sname);
-                if (smeta.kind != .signs) return error.InvalidFitqSignIn;
-                if (shared_w1_sign_in_va == 0) {
-                    shared_w1_sign_in_va = try sign_cache.uploadSignIn(fitq_loader_common.Fitq2Source, allocator, device, arena, src, sname, w1_plan.k_lo, w1_plan.k_out, w1_plan.rot_in, null);
-                    shared_w1_sign_in_name = smeta.name;
-                    shared_w1_sign_in_bytes = smeta.signs_bits_bytes;
-                    shared_w1_k_lo = w1_plan.k_lo;
-                    shared_w1_k_out = w1_plan.k_out;
-                } else {
-                    const same_slice = (w1_plan.k_lo == shared_w1_k_lo and w1_plan.k_out == shared_w1_k_out);
-                    const same_bits = same_slice and (std.mem.eql(u8, smeta.name, shared_w1_sign_in_name.?) or std.mem.eql(u8, smeta.signs_bits_bytes, shared_w1_sign_in_bytes));
-                    if (!same_bits) return error.UnsupportedFitqRotationBlock;
-                }
-                break :blk_si shared_w1_sign_in_va;
-            } else 0;
+            const sign_in_va = try w1_sign_guard.resolveUpload(allocator, device, arena, src, sign_cache, &w1_plan);
             if (w1_plan.rot_out > 1) w1_has_out_rot = true;
             d1_arr[e] = .{
                 .qdata_va = 0,
@@ -1557,24 +1586,7 @@ fn loadFitq2Experts(
             const w2_meta = try src.lookupMeta(w2_name);
             if (w2_meta.rank != 2 or w2_meta.shape[0] != latent_dim or w2_meta.shape[1] != e_hid) return error.InvalidFitqShape;
             const w2_plan = try fitq_loader_common.ResolvedMatrixPlan.resolve(w2_meta, w2_shard, fitq_loader_common.v2_codec_opts);
-            if (e > 0 and w2_plan.rot_in != d2_arr[0].rot_in) return error.UnsupportedFitqRotationBlock;
-            const w2_sign_in_va: u64 = if (w2_plan.rot_in > 1) blk_si2: {
-                const sname = w2_plan.sign_in_name orelse return error.MissingFitqSignIn;
-                const smeta = try src.lookupMeta(sname);
-                if (smeta.kind != .signs) return error.InvalidFitqSignIn;
-                if (shared_w2_sign_in_va == 0) {
-                    shared_w2_sign_in_va = try sign_cache.uploadSignIn(fitq_loader_common.Fitq2Source, allocator, device, arena, src, sname, w2_plan.k_lo, w2_plan.k_out, w2_plan.rot_in, null);
-                    shared_w2_sign_in_name = smeta.name;
-                    shared_w2_sign_in_bytes = smeta.signs_bits_bytes;
-                    shared_w2_k_lo = w2_plan.k_lo;
-                    shared_w2_k_out = w2_plan.k_out;
-                } else {
-                    const same_slice = (w2_plan.k_lo == shared_w2_k_lo and w2_plan.k_out == shared_w2_k_out);
-                    const same_bits = same_slice and (std.mem.eql(u8, smeta.name, shared_w2_sign_in_name.?) or std.mem.eql(u8, smeta.signs_bits_bytes, shared_w2_sign_in_bytes));
-                    if (!same_bits) return error.UnsupportedFitqRotationBlock;
-                }
-                break :blk_si2 shared_w2_sign_in_va;
-            } else 0;
+            const w2_sign_in_va = try w2_sign_guard.resolveUpload(allocator, device, arena, src, sign_cache, &w2_plan);
             if (w2_plan.rot_out > 1) {
                 w2_has_out_rot = true;
                 try w2_plan.copyOutSignsBytes(allocator, w2_os_host[e * os_stride ..][0..os_bytes_per_exp]);
@@ -1696,6 +1708,8 @@ fn loadFitq2Experts(
         const w1_name = try findM5ExpertRecName(idx, &b1, &b2, nm, bm, e, "w1");
         const w1_meta = try src.lookupMeta(w1_name);
         if (w1_meta.rank != 2 or w1_meta.shape[0] != e_hid or w1_meta.shape[1] != latent_dim) return error.InvalidFitqShape;
+        const w1_plan = try fitq_loader_common.ResolvedMatrixPlan.resolve(w1_meta, w1_shard, fitq_loader_common.v2_codec_opts);
+        _ = try w1_sign_guard.checkOrRecord(src, &w1_plan);
         d1_arr[e] = try fitq_loader_common.buildSingleMatrixDesc(fitq_loader_common.Fitq2Source, allocator, device, arena, src, sign_cache, fitq_loader_common.v2_codec_opts, w1_meta, w1_shard, null);
         w1_code_mask |= @as(u32, 1) << @intCast(d1_arr[e].code);
         if (d1_arr[e].rot_out > 1) w1_has_out_rot = true;
@@ -1703,6 +1717,8 @@ fn loadFitq2Experts(
         const w2_name = try findM5ExpertRecName(idx, &b1, &b2, nm, bm, e, "w2");
         const w2_meta = try src.lookupMeta(w2_name);
         if (w2_meta.rank != 2 or w2_meta.shape[0] != latent_dim or w2_meta.shape[1] != e_hid) return error.InvalidFitqShape;
+        const w2_plan = try fitq_loader_common.ResolvedMatrixPlan.resolve(w2_meta, w2_shard, fitq_loader_common.v2_codec_opts);
+        _ = try w2_sign_guard.checkOrRecord(src, &w2_plan);
         d2_arr[e] = try fitq_loader_common.buildSingleMatrixDesc(fitq_loader_common.Fitq2Source, allocator, device, arena, src, sign_cache, fitq_loader_common.v2_codec_opts, w2_meta, w2_shard, null);
         w2_code_mask |= @as(u32, 1) << @intCast(d2_arr[e].code);
         if (d2_arr[e].rot_out > 1) w2_has_out_rot = true;
@@ -2882,5 +2898,91 @@ test "Mistral-5 FITQ 2.0 directory readPackVramInfo, resident TP=1/TP=2, sign_in
         try std.testing.expect(w.blocks[2].moe.?.experts.fitq2.w1_desc0.sign_in_va != 0);
         try std.testing.expect(w.blocks[2].moe.?.experts.fitq2.w2_desc0.sign_in_va != 0);
         try std.testing.expect(w.blocks[2].moe.?.experts.fitq2.w2_desc0.out_signs_va != 0);
+    }
+
+    // Resident mode negative tests: reject mismatched per-expert sign_in and rot_in.
+    for ([_]enum { w1_sign_alt, w2_rot_mismatch }{ .w1_sign_alt, .w2_rot_mismatch }) |case_kind| {
+        var tmp_bad = std.testing.tmpDir(.{});
+        defer tmp_bad.cleanup();
+        const bad_dir = try tmp_bad.dir.realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(bad_dir);
+        const bad_cfg =
+            \\{
+            \\  "model_type": "mistral5_nano",
+            \\  "dim": 256,
+            \\  "n_layers": 1,
+            \\  "head_dim": 64,
+            \\  "hidden_dim": 256,
+            \\  "n_heads": 4,
+            \\  "n_kv_heads": 1,
+            \\  "vocab_size": 64,
+            \\  "hybrid_layer_pattern": "*E",
+            \\  "squared_relu_tanh_clamp_scale": 16.0,
+            \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+            \\  "dsa": {"topk": 16, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
+            \\  "moe": {"num_experts": 2, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": 256, "expert_latent_dim": 128, "shared_expert_hidden_dim": 256},
+            \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+            \\  "quantization_config": {"quant_method": "fitq", "manifest": "fitq_manifest.json", "tile_order": "input_major", "version": "2.0"}
+            \\}
+        ;
+        var bb = Builder{ .al = allocator };
+        defer bb.deinit();
+        try bb.addSigns("signs.256.a", 256, 256, 0x1111);
+        try bb.addSigns("signs.256.b128", 256, 128, 0x3333);
+        try bb.addSigns("signs.128.a", 128, 128, 0x2222);
+        try bb.addSigns("signs.128.alt", 128, 128, 0x9999);
+        try bb.addInt8Row("tok_embeddings.weight", "embed", 64, 256);
+        try bb.addExactF32("wide_residual_readout.read_logit", -1, "norm", &.{3}, 0.1);
+        try bb.addExactF32("norm.weight", -1, "norm", &.{256}, 1.0);
+        try bb.addPacked("output.weight", -1, "head", .fq4, 64, 256, 256, 1, "signs.256.a");
+        try bb.addExactF32("layers.0.attention_norm.weight", 0, "norm", &.{256}, 1.0);
+        try bb.addExactF32("layers.0.attention_connection.reader.read_logit", 0, "norm", &.{3}, 0.0);
+        try bb.addExactF32("layers.0.attention_connection.writer.discount.retention_logit", 0, "norm", &.{3}, 0.0);
+        try bb.addExactF32("layers.0.attention_connection.writer.write_logit", 0, "norm", &.{3}, 0.0);
+        try bb.addPacked("layers.0.attention.wq.weight", 0, "linear", .fq4, 256, 256, 256, 1, "signs.256.a");
+        try bb.addPacked("layers.0.attention.wk.weight", 0, "linear", .fq4, 64, 256, 256, 1, "signs.256.a");
+        try bb.addPacked("layers.0.attention.wv.weight", 0, "linear", .fq4, 64, 256, 256, 1, "signs.256.a");
+        try bb.addPacked("layers.0.attention.wo.weight", 0, "linear", .fq4, 256, 256, 128, 1, "signs.256.b128");
+        try bb.addPacked("layers.0.attention.indexer.wq_b.weight", 0, "linear", .fq4, 64, 256, 256, 1, "signs.256.a");
+        try bb.addPacked("layers.0.attention.indexer.wk.weight", 0, "linear", .fq4, 32, 256, 256, 1, "signs.256.a");
+        try bb.addExactF32("layers.0.attention.indexer.q_input_norm.weight", 0, "norm", &.{256}, 1.0);
+        try bb.addExactF32("layers.0.attention.indexer.q_input_norm.bias", 0, "norm", &.{256}, 0.0);
+        try bb.addExactF32("layers.0.attention.indexer.k_norm.weight", 0, "norm", &.{32}, 1.0);
+        try bb.addExactF32("layers.0.attention.indexer.k_norm.bias", 0, "norm", &.{32}, 0.0);
+        try bb.addExactF32("layers.0.attention.indexer.weights_proj.weight", 0, "linear", &.{ 2, 256 }, 0.1);
+        try bb.addExactF32("layers.0.ffn_norm.weight", 0, "norm", &.{256}, 1.0);
+        try bb.addExactF32("layers.0.ffn_connection.reader.read_logit", 0, "norm", &.{3}, 0.0);
+        try bb.addExactF32("layers.0.ffn_connection.writer.discount.retention_logit", 0, "norm", &.{3}, 0.0);
+        try bb.addExactF32("layers.0.ffn_connection.writer.write_logit", 0, "norm", &.{3}, 0.0);
+        try bb.addExactF32("layers.0.shortcut_moe_reader.read_logit", 0, "norm", &.{3}, 0.0);
+        try bb.addExactF32("layers.0.shortcut_moe_pre_norm.weight", 0, "norm", &.{256}, 1.0);
+        try bb.addExactF32("layers.0.gate.weight", 0, "linear", &.{ 2, 256 }, 0.1);
+        try bb.addExactF32("layers.0.router_biases", 0, "norm", &.{2}, 0.0);
+        try bb.addPacked("layers.0.shared_experts.w1.weight", 0, "linear", .fq4, 256, 256, 256, 1, "signs.256.a");
+        try bb.addPacked("layers.0.shared_experts.w2.weight", 0, "linear", .fq4, 256, 256, 128, 1, "signs.256.b128");
+        try bb.addPacked("layers.0.routed_expert_down_proj.weight", 0, "linear", .fq4, 128, 256, 256, 1, "signs.256.a");
+        try bb.addExactF32("layers.0.routed_expert_norm.weight", 0, "norm", &.{128}, 1.0);
+        try bb.addPacked("layers.0.routed_expert_up_proj.weight", 0, "linear", .fq4, 256, 128, 128, 1, "signs.128.a");
+        try bb.addPacked("layers.0.experts.0.w1.weight", 0, "experts", .fq4, 256, 128, 128, 1, "signs.128.a");
+        try bb.addPacked("layers.0.experts.0.w2.weight", 0, "experts", .fq4, 128, 256, 128, 128, "signs.256.b128");
+        if (case_kind == .w1_sign_alt) {
+            try bb.addPacked("layers.0.experts.1.w1.weight", 0, "experts", .fq4, 256, 128, 128, 1, "signs.128.alt");
+            try bb.addPacked("layers.0.experts.1.w2.weight", 0, "experts", .fq4, 128, 256, 128, 128, "signs.256.b128");
+        } else {
+            try bb.addPacked("layers.0.experts.1.w1.weight", 0, "experts", .fq4, 256, 128, 128, 1, "signs.128.a");
+            try bb.addPlain8("layers.0.experts.1.w2.weight", 0, "experts", 128, 256, 1, 1, null);
+        }
+        try bb.finish(io, bad_dir, bad_cfg);
+
+        const vb = try readPackVramInfoEx(allocator, io, bad_dir, 1);
+        var mock = MockHal{ .allocator = allocator };
+        defer mock.deinit();
+        const dev = mock.halInterface();
+        var arena = try Arena.init(dev, 0, @intCast(vb.weights_bytes_per_rank), .device_cached);
+        defer arena.deinit(dev);
+        try std.testing.expectError(
+            error.UnsupportedFitqRotationBlock,
+            loadWeightsFromFitq2Ex(allocator, io, dev, &arena, bad_dir, 1, 0, null, null),
+        );
     }
 }
