@@ -3115,6 +3115,17 @@ pub const Qwen4Engine = struct {
         return .{ .index = chosen.index, .need_blocks = chosen.need_blocks };
     }
 
+    pub const MAX_AGGREGATE_SPOTLIGHT_PINNED_BYTES: usize = 512 * 1024 * 1024;
+
+    pub fn canAdmitSpotlightPinnedBytes(
+        active_count: usize,
+        active_bytes: usize,
+        req_bytes: usize,
+        budget_bytes: usize,
+    ) bool {
+        return active_count == 0 or (active_bytes +| req_bytes <= budget_bytes);
+    }
+
     pub const AdmissionPick = enum { chat, spotlight };
 
     pub fn pickNextAdmission(
@@ -3149,8 +3160,11 @@ pub const Qwen4Engine = struct {
                 .spotlight => {
                     const had_waiting = self.waiting.items.len > 0;
                     const admitted = try self.admitOneSpotlight();
+                    if (!admitted) {
+                        if (had_waiting and try self.admitOneWaiting()) continue;
+                        break;
+                    }
                     if (had_waiting) self.prefer_spotlight_admit = false;
-                    if (!admitted) break;
                 },
                 .chat => {
                     const had_sp = self.pending_spotlights.items.len > 0;
@@ -4403,6 +4417,7 @@ pub const Qwen4Engine = struct {
         rank_snaps: [abi.HIX2_TP_MAX_WORLD]?weights.Qwen4PrefixSnapshot = @splat(null),
         per_head_gathered: []f32 = &.{},
         out_bytes_rank: usize = 0,
+        est_pinned_bytes: usize = 0,
         q_scores: []backend_mod.SpotlightQueryScores = &.{},
         q_done: usize = 0,
         capture: ?types.Qwen4SpotlightCapture = null,
@@ -4590,6 +4605,41 @@ pub const Qwen4Engine = struct {
         return out;
     }
 
+    fn countQsaLayers(self: *const Qwen4Engine) usize {
+        var max_sub: usize = 0;
+        var any = false;
+        for (self.w.layers) |lw| {
+            if (lw.attn == .qsa) {
+                any = true;
+                if (lw.sub_idx + 1 > max_sub) max_sub = lw.sub_idx + 1;
+            }
+        }
+        return if (any) max_sub else 0;
+    }
+
+    fn estimateSpotlightPinnedBytes(
+        self: *const Qwen4Engine,
+        ctx_len: usize,
+        capture_per_head: bool,
+    ) usize {
+        const w: usize = @intCast(self.tp_world);
+        const out_bytes_rank = checkedSpotlightOutBytes(
+            self.countQsaLayers(),
+            self.w.sh.h_q_local,
+            ctx_len,
+            capture_per_head,
+        ) catch return std.math.maxInt(usize);
+        return std.math.mul(usize, out_bytes_rank, w) catch std.math.maxInt(usize);
+    }
+
+    fn activeSpotlightPinnedBytes(self: *const Qwen4Engine) usize {
+        var total: usize = 0;
+        for (self.active_spotlights.items) |aj| {
+            total +|= aj.est_pinned_bytes;
+        }
+        return total;
+    }
+
     fn admitOneSpotlight(self: *Qwen4Engine) !bool {
         if (self.step_pipeline.inflight) |inf| {
             if (inf.mode == .megakernel) return false;
@@ -4604,6 +4654,20 @@ pub const Qwen4Engine = struct {
                 }
             }
             const sl = free_slot orelse return false;
+            const head_pj = self.pending_spotlights.items[0];
+            const use_sidecar = (self.spotlight_head != null and head_pj.heads.len == 0);
+            const sidecar_needs_per_head = (use_sidecar and self.spotlight_head.?.mlp_hidden > 0 and head_pj.num_lines > 0);
+            const capture_per_head = head_pj.per_head or sidecar_needs_per_head;
+            const ctx_len = head_pj.ctx_tok_end -| head_pj.ctx_tok_start;
+            const est_pinned_bytes = self.estimateSpotlightPinnedBytes(ctx_len, capture_per_head);
+            if (!canAdmitSpotlightPinnedBytes(
+                self.active_spotlights.items.len,
+                self.activeSpotlightPinnedBytes(),
+                est_pinned_bytes,
+                MAX_AGGREGATE_SPOTLIGHT_PINNED_BYTES,
+            )) {
+                return false;
+            }
             const pj = self.pending_spotlights.orderedRemove(0);
             const aj = self.allocator.create(ActiveSpotlightJob) catch |err| {
                 self.spotlight_results.append(self.allocator, .{ .job_id = pj.job_id, .err = err }) catch {};
@@ -4613,8 +4677,6 @@ pub const Qwen4Engine = struct {
             const req_id = self.next_req_id;
             self.next_req_id +%= 1;
             if (self.next_req_id == 0) self.next_req_id = 1;
-            const use_sidecar = (self.spotlight_head != null and pj.heads.len == 0);
-            const sidecar_needs_per_head = (use_sidecar and self.spotlight_head.?.mlp_hidden > 0 and pj.num_lines > 0);
             aj.* = .{
                 .job_id = pj.job_id,
                 .slot_idx = sl.slot_idx,
@@ -4628,10 +4690,11 @@ pub const Qwen4Engine = struct {
                 .thinking = pj.thinking,
                 .per_head = pj.per_head,
                 .use_sidecar = use_sidecar,
-                .capture_per_head = pj.per_head or sidecar_needs_per_head,
+                .capture_per_head = capture_per_head,
                 .num_lines = pj.num_lines,
                 .line_entries = pj.line_entries,
                 .line_weights = pj.line_weights,
+                .est_pinned_bytes = est_pinned_bytes,
             };
             self.allocator.destroy(pj);
 
@@ -4834,6 +4897,7 @@ pub const Qwen4Engine = struct {
         aj.rank_it_bufs = rank_it_bufs;
         aj.per_head_gathered = per_head_gathered;
         aj.out_bytes_rank = out_bytes_rank;
+        aj.est_pinned_bytes = std.math.mul(usize, out_bytes_rank, w) catch std.math.maxInt(usize);
         aj.q_scores = q_scores;
         aj.capture = cap;
     }
@@ -5862,4 +5926,24 @@ test "Qwen4Engine pickNextAdmission prevents starvation under sustained chat or 
     try std.testing.expectEqual(Qwen4Engine.AdmissionPick.chat, p4);
     waiting_chats -= 1;
     try std.testing.expectEqual(@as(usize, 0), waiting_chats);
+}
+
+test "Qwen4Engine bounds aggregate spotlight pinned bytes while permitting solo long-context jobs" {
+    const budget = Qwen4Engine.MAX_AGGREGATE_SPOTLIGHT_PINNED_BYTES;
+    try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), budget);
+
+    const bytes_262k: usize = 10 * 16 * 262_144 * @sizeOf(f32); // 160 MiB
+    const bytes_1m: usize = 10 * 16 * 1_048_576 * @sizeOf(f32); // 640 MiB
+
+    // Up to 3 concurrent 262K MLP captures fit inside 512 MiB (480 MiB <= 512 MiB); 4th defers.
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(0, 0, bytes_262k, budget));
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_262k, bytes_262k, budget));
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(2, 2 * bytes_262k, bytes_262k, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(3, 3 * bytes_262k, bytes_262k, budget));
+
+    // A single 1M-token MLP capture (640 MiB) runs solo, while a 2nd concurrent one defers.
+    try std.testing.expect(Qwen4Engine.canAdmitSpotlightPinnedBytes(0, 0, bytes_1m, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_1m, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_262k, budget));
+    try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_262k, std.math.maxInt(usize), budget));
 }
