@@ -704,7 +704,7 @@ pub fn submitFitqQuantA8(
             .x_stride = x_stride,
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         };
-        const q_lds: u32 = if (vh.fitq_desc0.rot_in > 128) 16384 else 0;
+        const q_lds: u32 = if (vh.fitq_desc0.rot_in > 1024) 16384 else 0;
         try self.device.submitKernelEx(rk.q, rk.k.fitq2.quant_a8_blk128, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, q_lds, std.mem.asBytes(&args), null, opts);
         return;
     }
@@ -2027,7 +2027,7 @@ fn advanceSharedExpertEx(
             if (moe.sh_down.isFitq()) {
                 const is_v2 = moe.sh_down.isFitq2();
                 if (if (is_v2) !rk.k.fitq2.loaded else !rk.k.fitq.loaded) return error.MissingKernelModule;
-                const sw_lds: u32 = if (is_v2 and moe.sh_down.fitq_desc0.rot_in > 128) 16384 else 0;
+                const sw_lds: u32 = if (is_v2 and (moe.sh_down.fitq_desc0.rot_in > 1024 or moe.sh_gate.desc0.rot_out > 128 or moe.sh_up.desc0.rot_out > 128)) 16384 else 0;
                 if (fuse_sh_gu_unrot) {
                     const dual_args = abi.Hix2FitqSwigluDualQuantA8Args{
                         .gate_up_va = rk.scratch.sh_gu.va,
@@ -2507,7 +2507,7 @@ pub fn submitRoutedMoeWave(
                     .gate_up_stride = 2 * inter,
                 };
                 const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
-                const sw_lds: u32 = if (is_fitq2_moe and lw.moe.w2.fitq_desc0.rot_in > 128) 16384 else 0;
+                const sw_lds: u32 = if (is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, 0, q_pipe);
@@ -2591,7 +2591,7 @@ pub fn submitRoutedMoeWave(
                     .gate_up_stride = 2 * inter,
                 };
                 const sw_k = if (is_fitq2_moe) rk.k.fitq2.swiglu_quant_a8_blk128 else rk.k.fitq.swiglu_quant_a8;
-                const sw_lds: u32 = if (is_fitq2_moe and lw.moe.w2.fitq_desc0.rot_in > 128) 16384 else 0;
+                const sw_lds: u32 = if (is_fitq2_moe and (lw.moe.w2.fitq_desc0.rot_in > 1024 or lw.moe.w13.desc0.rot_out > 128)) 16384 else 0;
                 try self.device.submitKernelEx(rk.q, sw_k, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, sw_lds, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitFitqMoeMatmul(self, rk, lw.moe.w2, sorted_mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, m_tokens, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);

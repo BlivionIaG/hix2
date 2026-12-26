@@ -997,7 +997,7 @@ fn testFitq2CodePipelineCaseEx(
         .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         ._pad = 0,
     };
-    const q_lds: u32 = if (q_args.rot_in > 128) 16384 else 0;
+    const q_lds: u32 = if (q_args.rot_in > 1024) 16384 else 0;
     try device.submitKernel(q, fk.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, q_lds, std.mem.asBytes(&q_args), null);
 
     const elem_bytes: usize = if (out_f32) @sizeOf(f32) else @sizeOf(u16);
@@ -2207,8 +2207,11 @@ pub fn runTestFitq2(
         try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, code, 65, 256, 512, 256, 128, true, .gemm_bm64_splitk, sbase + 8, out);
     }
 
-    // Exercise rot_in = 16384 Kronecker FWHT activation quantizer + GEMV path.
+    // Exercise rot_in = 1024 Wave32+cross_lds and rot_in = 16384 Kronecker FWHT quantizer + GEMV + M=5 BM16_SPLITK.
+    try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, .fq4, 1, 128, 2048, 1024, 128, false, .gemv, 0x7900, out);
     try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, .fq4, 1, 128, 16384, 16384, 128, false, .gemv, 0x7901, out);
+    try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, .fq4, 5, 256, 512, 128, 128, false, .gemm_bm16_splitk, 0x7902, out);
+    try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, .fq6, 5, 256, 512, 128, 128, false, .gemm_bm16_splitk, 0x7903, out);
 
     // Exercise M=45 (TINY prompt boundary) with rot_in=128/rot_out=128 across fq4, fq5, and v2_plain8.
     try testFitq2CodePipelineCase(allocator, device, q, sig, fk, &arena, .fq4, 45, 256, 512, 128, 128, false, .gemm_bm16, 0x7A01, out);
@@ -2764,7 +2767,7 @@ fn testFitq2SwigluDualUnrotCase(
     out: anytype,
 ) !void {
     const n_pairs: u32 = 2;
-    const inter: u32 = 256;
+    const inter: u32 = 1024;
     const k_blk: u32 = inter / 128;
     const gu_f16 = try allocator.alloc(u16, @as(usize, n_pairs) * 2 * inter);
     defer allocator.free(gu_f16);
@@ -2805,7 +2808,7 @@ fn testFitq2SwigluDualUnrotCase(
     const out_sc_dev = try arena.alloc(@as(usize, n_pairs) * k_blk * @sizeOf(f32), 64);
     const out_sum_dev = try arena.alloc(@as(usize, n_pairs) * k_blk * @sizeOf(i32), 64);
 
-    for ([_]u32{ 128, 256 }) |w2_rot_in| {
+    for ([_]u32{ 128, 256, 512, 1024 }) |w2_rot_in| {
         var w2_desc = std.mem.zeroes(abi.Hix2FitqDesc);
         w2_desc.r_total = 256;
         w2_desc.k_cols = inter;
@@ -2827,7 +2830,7 @@ fn testFitq2SwigluDualUnrotCase(
             .gate_up_stride = 2 * inter,
             ._pad = 0,
         };
-        const lds_bytes: u32 = if (w2_rot_in > 128) 16384 else 0;
+        const lds_bytes: u32 = if (w2_rot_in > 1024) 16384 else 0;
         try device.submitKernel(q, fk.swiglu_quant_a8_blk128_dual, .{ n_pairs, 1, 1 }, .{ 256, 1, 1 }, lds_bytes, std.mem.asBytes(&dual_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
 
@@ -2887,7 +2890,7 @@ fn testFitq2SwigluDualUnrotCase(
             }
         }
     }
-    try out.print("[PASS] fitq2 swiglu_quant_a8_blk128_dual (rot_in=128 & rot_in=256)\n", .{});
+    try out.print("[PASS] fitq2 swiglu_quant_a8_blk128_dual (rot_in=128/256/512/1024)\n", .{});
 }
 
 fn testFitq2Bm64Bn128FusedUnrotCase(

@@ -820,6 +820,95 @@ static inline float fitq2_load_x_elem(
     return v;
 }
 
+static inline void fitq2_load_unpacked_signed4(
+    device const uint16_t* xp,
+    device const uint32_t* sig,
+    uint32_t col,
+    uint32_t k_cols,
+    bool apply_sign,
+    thread float (&v)[4]) {
+    if (col + 3u < k_cols) {
+        const uint2 xv = fitq2_load_h4_bits(xp + col);
+        hix2_unpack_h2_word(xv.x, v[0], v[1]);
+        hix2_unpack_h2_word(xv.y, v[2], v[3]);
+        if (apply_sign && sig != nullptr) {
+            const uint32_t sw = sig[col >> 5];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) v[i] = fitq2_apply_sign_word(v[i], sw, col + i);
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] = 0.0f;
+    }
+}
+
+template <typename Load4Fn>
+static inline void fitq2_fwht_quant_blk128_simd_cross(
+    Load4Fn load4_fn,
+    threadgroup float* tg_buf,
+    device uint32_t* out_w,
+    device float* out_sc_row,
+    device int32_t* out_sum_row,
+    uint32_t k_cols,
+    uint32_t k_blk,
+    uint32_t rot_in,
+    uint32_t tid) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_w = rot_in >> 7;
+    const uint32_t g_base = wave & ~(n_w - 1u);
+    const uint32_t w_in_g = wave & (n_w - 1u);
+
+    for (uint32_t c0 = 0u; c0 < k_cols; c0 += 1024u) {
+        const uint32_t kb = (c0 >> 7) + wave;
+        const bool w_active = (kb < k_blk);
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (w_active) {
+            load4_fn(c0 + wave * 128u, lane, v);
+            fitq2_fwht_block_simd_regs(v, lane, 128u);
+            const uint32_t base_loc = wave * 128u + lane * 4u;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) tg_buf[base_loc + i] = v[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (w_active) {
+            if (rot_in == 256u) {
+                const uint32_t p_loc = (wave ^ 1u) * 128u + lane * 4u;
+                const float inv_s2 = 0.7071067811865475f;
+                const bool is_hi = (w_in_g != 0u);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const float pv = tg_buf[p_loc + i];
+                    v[i] = (is_hi ? (pv - v[i]) : (v[i] + pv)) * inv_s2;
+                }
+            } else {
+                float res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const uint32_t j_lim = (rot_in == 512u) ? 4u : 8u;
+                const float scale = (rot_in == 512u) ? 0.5f : 0.3535533905932738f;
+                for (uint32_t j = 0u; j < j_lim; ++j) {
+                    const uint32_t q_loc = (g_base | j) * 128u + lane * 4u;
+                    const float sgn = ((popcount(w_in_g & j) & 1u) != 0u) ? -1.0f : 1.0f;
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) res[i] += sgn * tg_buf[q_loc + i];
+                }
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) v[i] = res[i] * scale;
+            }
+            fitq2_quantize_blk128_simd(v, out_w, out_sc_row, out_sum_row, kb, kb * 128u + lane * 4u, k_cols, lane);
+        }
+        if (c0 + 1024u < k_cols) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+struct Fitq2MetalQuantLoad4 {
+    device const uint16_t* xp;
+    device const uint32_t* sig;
+    uint32_t k_cols;
+    inline void operator()(uint32_t col_base, uint32_t lane, thread float (&out4)[4]) const {
+        fitq2_load_unpacked_signed4(xp, sig, col_base + lane * 4u, k_cols, true, out4);
+    }
+};
+
 kernel void hix2_fitq2_quant_a8_blk128(
     constant Hix2FitqQuantA8Blk128Args& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
@@ -844,22 +933,20 @@ kernel void hix2_fitq2_quant_a8_blk128(
     if (rot_in <= 128u) {
         for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
             const uint32_t col = kb * 128u + lane * 4u;
-            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (rot_in == 1u && sig == nullptr && col + 3u < k_cols) {
-                const uint2 xv = fitq2_load_h4_bits(xp + col);
-                hix2_unpack_h2_word(xv.x, v[0], v[1]);
-                hix2_unpack_h2_word(xv.y, v[2], v[3]);
-            } else {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) v[i] = fitq2_load_x_elem(xp, sig, col + i, k_cols);
-                fitq2_fwht_block_simd_regs(v, lane, rot_in);
-            }
+            float v[4];
+            fitq2_load_unpacked_signed4(xp, sig, col, k_cols, rot_in > 1u, v);
+            fitq2_fwht_block_simd_regs(v, lane, rot_in);
             fitq2_quantize_blk128_simd(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
         }
         return;
     }
 
     threadgroup float tg_buf[4096];
+    if ((rot_in == 256u || rot_in == 512u || rot_in == 1024u) && (k_cols & (rot_in - 1u)) == 0u) {
+        Fitq2MetalQuantLoad4 ld{xp, sig, k_cols};
+        fitq2_fwht_quant_blk128_simd_cross(ld, tg_buf, out_w, out_sc_row, out_sum_row, k_cols, k_blk, rot_in, tid);
+        return;
+    }
     if (rot_in <= 4096u) {
         for (uint32_t c0 = 0u; c0 < k_cols; c0 += 4096u) {
             const uint32_t rem = k_cols - c0;
@@ -951,6 +1038,24 @@ static inline void fitq2_swiglu_load_unrot128_group(
     }
 }
 
+struct Fitq2MetalSwigluLoad4 {
+    device const uint16_t* gp;
+    device const uint16_t* up;
+    device const uint32_t* gate_osig;
+    uint32_t gate_rot_out;
+    device const uint32_t* up_osig;
+    uint32_t up_osig_bit_off;
+    uint32_t up_rot_out;
+    device const uint32_t* w2_isig;
+    uint32_t w2_rot_in;
+    uint32_t k_cols;
+    inline void operator()(uint32_t col_base, uint32_t lane, thread float (&out4)[4]) const {
+        fitq2_swiglu_load_unrot128_group(
+            gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
+            w2_isig, w2_rot_in, k_cols, col_base, lane, out4);
+    }
+};
+
 static inline void fitq2_swiglu_quant_a8_blk128_core(
     uint64_t gate_up_va,
     uint64_t out_i8_va,
@@ -987,6 +1092,17 @@ static inline void fitq2_swiglu_quant_a8_blk128_core(
             fitq2_fwht_block_simd_regs(v, lane, w2_rot_in);
             fitq2_quantize_blk128_simd(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
         }
+        return;
+    }
+
+    if (gate_rot_out <= 128u && up_rot_out <= 128u &&
+        (w2_rot_in == 256u || w2_rot_in == 512u || w2_rot_in == 1024u) &&
+        (k_cols & (w2_rot_in - 1u)) == 0u) {
+        Fitq2MetalSwigluLoad4 ld{
+            gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
+            w2_isig, w2_rot_in, k_cols,
+        };
+        fitq2_fwht_quant_blk128_simd_cross(ld, tg_buf, out_w, out_sc_row, out_sum_row, k_cols, k_blk, w2_rot_in, tid);
         return;
     }
 
