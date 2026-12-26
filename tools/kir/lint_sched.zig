@@ -9,6 +9,7 @@
 //!   6. `v_dual_*` VOPD dual-issue VALU ratio report (with optional `--min-vopd-pct`)
 
 const std = @import("std");
+pub const occupancy_ratchet = @import("occupancy_ratchet.zig");
 
 pub const Severity = enum {
     warn,
@@ -1123,4 +1124,9 @@ test "lint-sched flags raw nontemporal builtins outside hix2_kir_*.h and counts 
     try std.testing.expectEqual(@as(usize, 2), asm_rep.mall.load_dlc);
     try std.testing.expectEqual(@as(usize, 1), asm_rep.mall.load_glc);
     try std.testing.expectEqual(@as(usize, 1), asm_rep.mall.store_slc);
+}
+
+test {
+    _ = occupancy_ratchet;
+    std.testing.refAllDecls(occupancy_ratchet);
 }
