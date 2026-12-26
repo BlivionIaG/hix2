@@ -1259,7 +1259,7 @@ static inline void q4_moe_1cta_scan(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    if (tid == 0u) {
+    if (tid == 0u && num_ctas_ptr != nullptr) {
         num_ctas_ptr[0] = run_t;
         num_ctas_ptr[1] = pairs;
     }
@@ -1364,13 +1364,13 @@ kernel void hix2_qwen4_moe_group_small_m(
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup Hix2MoeUniqueGroup s_groups[128];
     threadgroup uint32_t s_keys[128];
-    threadgroup uint32_t s_n_uniq = 0u;
     if (bg.x != 0u) return;
 
     const uint32_t lane = tid & 31u;
     const uint32_t pairs = (args.pairs <= 128u) ? args.pairs : 128u;
     const uint32_t top_k = args.top_k;
     const uint32_t emod = args.expert_mod;
+    if (emod == 0u) return;
     const uint32_t mode = args.pad & 0xFFu;
     const uint32_t ep_w = (args.pad >> 8) & 0xFFu;
     const uint32_t ep_r = (args.pad >> 16) & 0xFFu;
@@ -1481,12 +1481,11 @@ kernel void hix2_qwen4_moe_group_small_m(
         }
 
         if (lane == 0u) {
-            s_n_uniq = n_uniq;
             *reinterpret_cast<device uint32_t*>(args.num_uniq_va) = n_uniq;
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint32_t nu = s_n_uniq;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    const uint32_t nu = *reinterpret_cast<device const uint32_t*>(args.num_uniq_va);
     const uint32_t step = tg_size.x;
     for (uint32_t g = tid; g < nu; g += step) {
         reinterpret_cast<device Hix2MoeUniqueGroup*>(args.groups_va)[g] = s_groups[g];

@@ -2805,6 +2805,7 @@ pub fn submitRoutedMoeWave(
             const cu_count: u32 = deviceCuCount(self.device, rk.dev_idx);
             const g_sort: u32 = @min(pairs_ctas, @min(cu_count, max_g_mem));
             if (rk.k.is_metal and n_exp > 512) return error.UnsupportedMetalQwen4MoeExperts;
+            if (rk.k.is_metal and is_ep_q) return error.UnsupportedMetalQwen4Ep;
             if (!rk.k.is_metal and n_exp <= 512 and (g_sort > 1 or is_ep_q)) {
                 const g_sort_par: u32 = @max(@as(u32, 1), g_sort);
                 const spa = abi.Hix2Qwen4MoeSortParArgs{
