@@ -19,6 +19,7 @@ const st = @import("../../loader/safetensors.zig");
 const SafetensorsDir = @import("../../loader/safetensors_dir.zig").SafetensorsDir;
 const fitq = @import("../../loader/fitq.zig");
 const fitq2 = @import("../../loader/fitq2.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const gguf = @import("../../loader/gguf.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const fq4_layout = @import("../../loader/fq4_layout.zig");
@@ -100,13 +101,7 @@ pub const Weights = struct {
 };
 
 /// Extracts the checkpoint folder from either `<dir>` or `<dir>/fitq_manifest.json`.
-pub fn fitq2DirPath(path: []const u8) []const u8 {
-    if (std.mem.eql(u8, path, fitq2.manifest_filename)) return ".";
-    if (std.mem.endsWith(u8, path, "/" ++ fitq2.manifest_filename)) {
-        return std.fs.path.dirname(path) orelse ".";
-    }
-    return path;
-}
+pub const fitq2DirPath = fitq_loader_common.fitq2DirPath;
 
 pub fn detectSpecFormat(spec_path: []const u8) SpecFormat {
     if (std.mem.endsWith(u8, spec_path, ".fitq")) return .fitq_file;
@@ -749,17 +744,7 @@ fn loadFromSafetensorsDir(
     };
 }
 
-fn fitqCodeToAbi(code: fitq.CodeType) u32 {
-    return switch (code) {
-        .t2 => abi.HIX2_FITQ_CODE_T2,
-        .t2p5 => abi.HIX2_FITQ_CODE_T2P5,
-        .t3 => abi.HIX2_FITQ_CODE_T3,
-        .t3p5 => abi.HIX2_FITQ_CODE_T3P5,
-        .t4 => abi.HIX2_FITQ_CODE_T4,
-        .t5 => abi.HIX2_FITQ_CODE_T5,
-        .t6 => abi.HIX2_FITQ_CODE_T6,
-    };
-}
+const fitqCodeToAbi = fitq_loader_common.fitq1CodeToAbiId;
 
 fn uploadFitqNormF32(
     allocator: std.mem.Allocator,
@@ -887,12 +872,7 @@ fn uploadFitqMat(
     }
 }
 
-fn findFitqRecordName(ff: *const fitq.FitqFile, candidates: []const []const u8) ![]const u8 {
-    for (candidates) |c| {
-        if (ff.getRecord(c) != null) return c;
-    }
-    return error.MissingFitqTensor;
-}
+const findFitqRecordName = fitq_loader_common.findFirstFitq1RecordName;
 
 fn loadFromFitq(
     allocator: std.mem.Allocator,
@@ -1128,40 +1108,8 @@ pub fn resolveFitq2ModelConfig(
     return mc;
 }
 
-fn findFitq2RecordName(idx: fitq2.Index, candidates: []const ?[]const u8) ![]const u8 {
-    for (candidates) |cand_opt| {
-        const cand = cand_opt orelse continue;
-        if (idx.find(cand) != null) return cand;
-    }
-    return error.MissingFitqTensor;
-}
-
-fn decodeFitq2ExactToF32(allocator: std.mem.Allocator, dtype: fitq.ExactDType, data: []const u8, elems: usize) ![]f32 {
-    const bsz = dtype.byteSize();
-    if (data.len < elems * bsz) return error.ShapeMismatch;
-    const out = try allocator.alloc(f32, elems);
-    errdefer allocator.free(out);
-    for (0..elems) |i| {
-        const p = data[i * bsz ..];
-        out[i] = switch (dtype) {
-            .BOOL, .U8 => @floatFromInt(p[0]),
-            .I8 => @floatFromInt(@as(i8, @bitCast(p[0]))),
-            .F8_E4M3 => fitq.f8E4M3ToF32(p[0]),
-            .F8_E5M2 => fitq.f8E5M2ToF32(p[0]),
-            .U16 => @floatFromInt(std.mem.readInt(u16, p[0..2], .little)),
-            .I16 => @floatFromInt(std.mem.readInt(i16, p[0..2], .little)),
-            .F16 => fitq.f16ToF32(std.mem.readInt(u16, p[0..2], .little)),
-            .BF16 => fitq.bf16ToF32(std.mem.readInt(u16, p[0..2], .little)),
-            .U32 => @floatFromInt(std.mem.readInt(u32, p[0..4], .little)),
-            .I32 => @floatFromInt(std.mem.readInt(i32, p[0..4], .little)),
-            .F32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
-            .U64 => @floatFromInt(std.mem.readInt(u64, p[0..8], .little)),
-            .I64 => @floatFromInt(std.mem.readInt(i64, p[0..8], .little)),
-            .F64 => @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, p[0..8], .little)))),
-        };
-    }
-    return out;
-}
+const findFitq2RecordName = fitq_loader_common.findFirstRecordName;
+const decodeFitq2ExactToF32 = fitq_loader_common.decodeExactDataToF32Alloc;
 
 fn uploadFitq2NormF32(
     allocator: std.mem.Allocator,
@@ -1188,43 +1136,37 @@ fn uploadFitq2Mat(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     arena: *Arena,
-    idx: fitq2.Index,
-    sign_in_cache: *std.StringHashMap(u64),
+    src: *const fitq_loader_common.Fitq2Source,
+    sign_in_cache: *fitq_loader_common.SignCache,
     name: []const u8,
     exp_rows: u32,
     exp_cols: u32,
 ) !types.Mat {
+    const idx = src.c_opt.?.index();
     const rec = try idx.lookup(name, null);
     if (rec.rank != 2 or rec.shape[0] != exp_rows or rec.shape[1] != exp_cols) {
         return error.InvalidFitqShape;
     }
     switch (rec.kind) {
         .@"packed", .plain8 => {
-            if (rec.rot_in > 16384 or rec.rot_out > 128) return error.UnsupportedFitqRotation;
-            const q_bytes = if (rec.kind == .@"packed") rec.parts.streams else rec.parts.u8;
-            if (rec.parts.s_row.len != @as(usize, exp_rows) * 4) return error.InvalidFitqShape;
-            const q_sl = try arena.allocUpload(device, q_bytes, 64);
-            const s_sl = try arena.allocUpload(device, rec.parts.s_row, 64);
-            var sign_in_va: u64 = 0;
-            if (rec.rot_in > 1) {
-                const sign_name = rec.sign_in orelse return error.MissingFitqSigns;
-                if (sign_in_cache.get(sign_name)) |cached| {
-                    sign_in_va = cached;
-                } else {
-                    const sg_rec = try idx.lookup(sign_name, null);
-                    if (sg_rec.kind != .signs) return error.InvalidFitqSigns;
-                    const sl = try arena.allocUpload(device, sg_rec.parts.bits, 64);
-                    sign_in_va = sl.va;
-                    try sign_in_cache.put(sign_name, sign_in_va);
-                }
+            if (rec.rot_in > fitq_loader_common.v2_codec_opts.max_rot_in or
+                rec.rot_out > fitq_loader_common.v2_codec_opts.max_rot_out)
+            {
+                return error.UnsupportedFitqRotation;
             }
-            var out_signs_va: u64 = 0;
-            if (rec.rot_out > 1) {
-                if (rec.parts.out_signs.len == 0) return error.MissingFitqOutSigns;
-                const sl = try arena.allocUpload(device, rec.parts.out_signs, 64);
-                out_signs_va = sl.va;
-            }
-            const desc = try rec.makeDesc(q_sl.va, s_sl.va, sign_in_va, out_signs_va);
+            const meta = try src.lookupMeta(name);
+            const desc = try fitq_loader_common.buildSingleMatrixDesc(
+                fitq_loader_common.Fitq2Source,
+                allocator,
+                device,
+                arena,
+                src,
+                sign_in_cache,
+                fitq_loader_common.v2_codec_opts,
+                meta,
+                .full,
+                null,
+            );
             const d_sl = try arena.allocUpload(device, std.mem.asBytes(&desc), 64);
             return .{ .fitq = .{ .desc = desc, .desc_va = d_sl.va } };
         },
@@ -1245,26 +1187,8 @@ fn uploadFitq2Mat(
 
 fn estimateFitq2RecordVram(rec: *const fitq2.Record) u64 {
     return switch (rec.kind) {
-        .@"packed" => blk: {
-            const c2 = rec.code2 orelse return 0;
-            const n: u64 = rec.shape[0];
-            const k: u64 = rec.shape[1];
-            const qbytes = (n / 16) * (k / 16) * @as(u64, c2.spec().W) * 4;
-            const sbytes = n * 4;
-            const osbytes: u64 = if (rec.rot_out > 1) ((n + 31) / 32) * 4 else 0;
-            break :blk qbytes + sbytes + osbytes + 512;
-        },
-        .plain8 => blk: {
-            const n: u64 = rec.shape[0];
-            const k: u64 = rec.shape[1];
-            const osbytes: u64 = if (rec.rot_out > 1) ((n + 31) / 32) * 4 else 0;
-            break :blk n * k + n * 4 + osbytes + 512;
-        },
-        .int8row => blk: {
-            const n: u64 = rec.shape[0];
-            const k: u64 = rec.shape[1];
-            break :blk n * k + n * 4 + 512;
-        },
+        .@"packed", .plain8 => fitq_loader_common.headerRecordBytes(rec) + 512,
+        .int8row => @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) + @as(u64, rec.shape[0]) * 4 + 512,
         .exact => blk: {
             var elems: u64 = 1;
             for (rec.shapeSlice()) |d| elems *= @intCast(d);
@@ -1280,7 +1204,7 @@ fn estimateFitq2RecordVram(rec: *const fitq2.Record) u64 {
                 0;
             break :blk elems * bsz + 256;
         },
-        .signs => ((@as(u64, rec.shape[0]) + 31) / 32) * 4 + 128,
+        .signs => fitq_loader_common.headerRecordBytes(rec) + 128,
         else => 0,
     };
 }
@@ -1351,21 +1275,20 @@ fn loadFromFitq2(
     fitq2_path: []const u8,
     host_embed_opt: ?bool,
 ) !Weights {
-    const dir_path = fitq2DirPath(fitq2_path);
-    const mc = try resolveFitq2ModelConfig(allocator, io, dir_path);
-    var c = try fitq2.open(allocator, io, dir_path, .{
-        .check_config = true,
-        .verify_payload = true,
-    });
+    const opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, fitq2_path, .muse_glimmer, !fitq_loader_common.skipVerifySha256Env());
+    var c = opened.c;
+    const mc = opened.mc;
+    const dir_path = opened.dir_path;
     var transferred_fc = false;
     errdefer if (!transferred_fc) c.close();
     var keep_fc_in_backing = false;
 
     const idx = c.index();
+    const src = fitq_loader_common.Fitq2Source{ .head = &c.head, .c_opt = &c, .dir_path = dir_path };
     var backing = HostBacking{};
     errdefer backing.deinit(allocator);
 
-    var sign_in_cache = std.StringHashMap(u64).init(allocator);
+    var sign_in_cache = fitq_loader_common.SignCache.init(allocator);
     defer sign_in_cache.deinit();
 
     const H = mc.hidden_size;
@@ -1506,7 +1429,7 @@ fn loadFromFitq2(
         "model.language_model.lm_head.weight",
         emb_name,
     });
-    const lm_head = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, head_name, V, H);
+    const lm_head = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, head_name, V, H);
 
     const fn_name = try findFitq2RecordName(idx, &.{
         "model.language_model.norm.weight",
@@ -1547,14 +1470,14 @@ fn loadFromFitq2(
         else
             0;
 
-        const q_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.q_proj.weight", .{ layer_prefix, li }), Q_rows, H);
-        const k_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.k_proj.weight", .{ layer_prefix, li }), KV_rows, H);
-        const v_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.v_proj.weight", .{ layer_prefix, li }), KV_rows, H);
-        const gate_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.gate_proj.weight", .{ layer_prefix, li }), Q_rows, H);
-        const o_proj = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.o_proj.weight", .{ layer_prefix, li }), H, Q_rows);
-        const mlp_gate = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.gate_proj.weight", .{ layer_prefix, li }), I, H);
-        const mlp_up = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.up_proj.weight", .{ layer_prefix, li }), I, H);
-        const mlp_down = try uploadFitq2Mat(allocator, device, arena, idx, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.down_proj.weight", .{ layer_prefix, li }), H, I);
+        const q_proj = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.q_proj.weight", .{ layer_prefix, li }), Q_rows, H);
+        const k_proj = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.k_proj.weight", .{ layer_prefix, li }), KV_rows, H);
+        const v_proj = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.v_proj.weight", .{ layer_prefix, li }), KV_rows, H);
+        const gate_proj = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.gate_proj.weight", .{ layer_prefix, li }), Q_rows, H);
+        const o_proj = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.o_proj.weight", .{ layer_prefix, li }), H, Q_rows);
+        const mlp_gate = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.gate_proj.weight", .{ layer_prefix, li }), I, H);
+        const mlp_up = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.up_proj.weight", .{ layer_prefix, li }), I, H);
+        const mlp_down = try uploadFitq2Mat(allocator, device, arena, &src, &sign_in_cache, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.down_proj.weight", .{ layer_prefix, li }), H, I);
 
         for ([_]types.Mat{ q_proj, k_proj, v_proj, gate_proj, o_proj, mlp_gate, mlp_up, mlp_down }) |m| {
             if (m.isFitq2()) has_fitq2 = true;

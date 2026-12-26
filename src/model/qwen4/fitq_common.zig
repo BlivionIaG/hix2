@@ -14,123 +14,25 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const types = @import("types.zig");
 const ngram = @import("ngram.zig");
 const util = @import("util").common;
 const weights = @import("weights.zig");
 
-pub const TILE_HW: u32 = 16;
-
-pub const QuantBlobShard = union(enum) {
-    full,
-    row_shard: struct { row_lo: u32, row_count: u32 },
-    row_ranges: []const RowRange,
-    k_shard: struct { k_lo: u32, k_slice: u32 },
-    split_half_row_shard: struct { half_rows: u32, part_off: u32, part_len: u32 },
-    expert_shard: struct { ep_world: u32, ep_rank: u32 },
-
-    pub const RowRange = struct { row_start: u32, row_count: u32 };
-};
-
-pub const ModelNames = struct {
-    layers: []const u8,
-    experts: []const u8,
-    embedding: []const u8,
-    head: []const u8,
-};
-
-pub const MatrixKind = enum { exact, @"packed", plain8, signs, other };
-
-pub const DirectU8View = struct {
-    u8_bytes: []const u8,
-    scale_bytes: []const u8,
-    scale_is_f32: bool,
-};
-
-pub const DiskU8Loc = struct {
-    shard_idx: usize,
-    u8_file_off: u64,
-    scale_shard_idx: usize,
-    scale_file_off: u64,
-    scale_is_f32: bool,
-    xor_mask: u8,
-};
-
-pub const RecordMeta = struct {
-    name: []const u8,
-    kind: MatrixKind,
-    role: []const u8,
-    rank: u8,
-    shape: [8]usize,
-    skip_in_arena: bool = false,
-    is_vision_or_table: bool = false,
-    is_expert_role: bool = false,
-    code_id: u32 = 0,
-    w_words: usize = 0,
-    unit: f32 = 1.0,
-    rot_in: u32 = 1,
-    rot_out: u32 = 1,
-    input_major: bool = false,
-    sign_in_name: ?[]const u8 = null,
-    payload_bytes: u64 = 0,
-    streams_or_u8: []const u8 = &.{},
-    s_row_bytes: []const u8 = &.{},
-    out_signs_bytes: []const u8 = &.{},
-    signs_bits_bytes: []const u8 = &.{},
-    direct_u8: ?DirectU8View = null,
-    disk_u8: ?DiskU8Loc = null,
-};
-
-pub const CodecOptions = struct {
-    plain8_code_id: u32,
-    max_rot_in: u32,
-    max_rot_out: u32 = 128,
-    flag_base: u32 = 0,
-    scale_is_f32: bool = false,
-    pad_unit_in_desc: bool = false,
-    tag: []const u8 = "fitq",
-};
-
-pub fn sliceSignBits(allocator: std.mem.Allocator, src_words: []const u32, ranges: []const QuantBlobShard.RowRange) ![]u32 {
-    var total_bits: usize = 0;
-    for (ranges) |rg| total_bits += rg.row_count;
-    const out_words = (total_bits + 31) / 32;
-    const out = try allocator.alloc(u32, out_words);
-    @memset(out, 0);
-    var dst_bit: usize = 0;
-    for (ranges) |rg| {
-        if ((dst_bit & 31) == 0 and (rg.row_start & 31) == 0) {
-            const w_src = rg.row_start >> 5;
-            const w_dst = dst_bit >> 5;
-            const full_w = rg.row_count >> 5;
-            @memcpy(out[w_dst..][0..full_w], src_words[w_src..][0..full_w]);
-            const tail = rg.row_count & 31;
-            if (tail != 0) {
-                const mask: u32 = (@as(u32, 1) << @intCast(tail)) - 1;
-                out[w_dst + full_w] = src_words[w_src + full_w] & mask;
-            }
-            dst_bit += rg.row_count;
-        } else {
-            for (0..rg.row_count) |i| {
-                const sb = rg.row_start + i;
-                const bit = (src_words[sb >> 5] >> @intCast(sb & 31)) & 1;
-                out[dst_bit >> 5] |= bit << @intCast(dst_bit & 31);
-                dst_bit += 1;
-            }
-        }
-    }
-    return out;
-}
-
-pub fn sliceSignBitsBytes(allocator: std.mem.Allocator, src_bytes: []const u8, ranges: []const QuantBlobShard.RowRange) ![]u32 {
-    const n_words = src_bytes.len / 4;
-    const words = try allocator.alloc(u32, n_words);
-    defer allocator.free(words);
-    for (0..n_words) |wi| {
-        words[wi] = std.mem.readInt(u32, src_bytes[wi * 4 ..][0..4], .little);
-    }
-    return try sliceSignBits(allocator, words, ranges);
-}
+pub const TILE_HW: u32 = fitq_loader_common.TILE_HW;
+pub const QuantBlobShard = fitq_loader_common.QuantBlobShard;
+pub const ModelNames = fitq_loader_common.ModelNames;
+pub const MatrixKind = fitq_loader_common.MatrixKind;
+pub const DirectU8View = fitq_loader_common.DirectU8View;
+pub const DiskU8Loc = fitq_loader_common.DiskU8Loc;
+pub const RecordMeta = fitq_loader_common.RecordMeta;
+pub const CodecOptions = fitq_loader_common.CodecOptions;
+pub const sliceSignBits = fitq_loader_common.sliceSignBits;
+pub const sliceSignBitsBytes = fitq_loader_common.sliceSignBitsBytes;
+pub const quantizeRowI8WithF16Scale = fitq_loader_common.quantizeRowI8WithF16Scale;
+pub const ResolvedMatrixPlan = fitq_loader_common.ResolvedMatrixPlan;
+const fillU8AndF16ScaleFromDirect = fitq_loader_common.fillU8AndF16ScaleFromDirect;
 
 pub fn v5MirrorFromFitqDesc(df: abi.Hix2FitqDesc) abi.Hix2Hi2V5Desc {
     var d5 = std.mem.zeroes(abi.Hix2Hi2V5Desc);
@@ -195,374 +97,6 @@ pub fn buildFitqMoeOffloadConfig(
         .lookahead_stage_disk = false,
     };
 }
-
-pub fn quantizeRowI8WithF16Scale(row: []const f32, i8_dst: []u8) u16 {
-    var amax: f32 = 0.0;
-    for (row) |v| amax = @max(amax, @abs(v));
-    const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
-    const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-    for (row, 0..) |v, col| {
-        const qi: i32 = @intFromFloat(@round(v * inv));
-        const cl: i8 = @intCast(std.math.clamp(qi, -127, 127));
-        i8_dst[col] = @bitCast(cl);
-    }
-    return @bitCast(@as(f16, @floatCast(sc)));
-}
-
-pub const ResolvedMatrixPlan = struct {
-    n_full: u32,
-    k_full: u32,
-    row_ranges_buf: [8]QuantBlobShard.RowRange,
-    row_ranges_len: usize,
-    r_out: u32,
-    k_lo: u32,
-    k_out: u32,
-    needs_reencode_plain8: bool,
-    plain8_code_id: u32,
-    scale_is_f32: bool,
-    input_major: bool,
-    code_id: u32,
-    w_words: usize,
-    unit: f32,
-    unit_bits: u32,
-    rot_in: u32,
-    rot_out: u32,
-    flags: u32,
-    sign_in_name: ?[]const u8,
-    s_row_bytes: []const u8,
-    out_signs_bytes: []const u8,
-    qdata_src_bytes: []const u8,
-
-    pub fn rowRanges(self: *const ResolvedMatrixPlan) []const QuantBlobShard.RowRange {
-        return self.row_ranges_buf[0..self.row_ranges_len];
-    }
-
-    pub fn qdataLen(self: *const ResolvedMatrixPlan) usize {
-        if (self.code_id == self.plain8_code_id) {
-            return @as(usize, self.r_out) * self.k_out;
-        }
-        return (@as(usize, self.r_out) / 16) * (@as(usize, self.k_out) / 16) * self.w_words * 4;
-    }
-
-    pub fn effScaleLen(self: *const ResolvedMatrixPlan) usize {
-        return @as(usize, self.r_out) * 4;
-    }
-
-    pub fn signInLen(self: *const ResolvedMatrixPlan) usize {
-        return if (self.rot_in > 1) ((@as(usize, self.k_out) + 31) / 32) * 4 else 0;
-    }
-
-    pub fn outSignsLen(self: *const ResolvedMatrixPlan) usize {
-        return if (self.rot_out > 1) ((@as(usize, self.r_out) + 31) / 32) * 4 else 0;
-    }
-
-    pub fn toPagerLayout(
-        self: *const ResolvedMatrixPlan,
-        fixed_sign_in_va: u64,
-        fixed_out_signs_va: u64,
-        omit_slab_sign_in: bool,
-    ) expert_pager.FitqSliceLayout {
-        return .{
-            .r_total = self.r_out,
-            .k_cols = self.k_out,
-            .code = self.code_id,
-            .rot_in = self.rot_in,
-            .rot_out = self.rot_out,
-            .flags = self.flags,
-            .unit_bits = self.unit_bits,
-            .fixed_sign_in_va = fixed_sign_in_va,
-            .fixed_out_signs_va = fixed_out_signs_va,
-            .qdata_len = self.qdataLen(),
-            .eff_scale_len = self.effScaleLen(),
-            .sign_in_len = if (omit_slab_sign_in) 0 else self.signInLen(),
-            .out_signs_len = if (fixed_out_signs_va != 0) 0 else self.outSignsLen(),
-        };
-    }
-
-    pub fn resolve(meta: RecordMeta, shard: QuantBlobShard, opts: CodecOptions) !ResolvedMatrixPlan {
-        if (meta.rank != 2) return error.InvalidFitqShape;
-        const n_full: u32 = @intCast(meta.shape[0]);
-        const k_full: u32 = @intCast(meta.shape[1]);
-
-        var row_ranges_buf: [8]QuantBlobShard.RowRange = undefined;
-        var row_ranges_len: usize = 0;
-        var r_out: u32 = n_full;
-        var k_lo: u32 = 0;
-        var k_out: u32 = k_full;
-
-        switch (shard) {
-            .full, .expert_shard => {
-                row_ranges_buf[0] = .{ .row_start = 0, .row_count = n_full };
-                row_ranges_len = 1;
-            },
-            .row_shard => |rs| {
-                if ((rs.row_lo % TILE_HW) != 0 or (rs.row_count % TILE_HW) != 0 or rs.row_lo + rs.row_count > n_full) {
-                    return error.InvalidRowSlice;
-                }
-                row_ranges_buf[0] = .{ .row_start = rs.row_lo, .row_count = rs.row_count };
-                row_ranges_len = 1;
-                r_out = rs.row_count;
-            },
-            .row_ranges => |rrs| {
-                if (rrs.len == 0 or rrs.len > 8) return error.InvalidRowSlice;
-                var sum_r: u32 = 0;
-                for (rrs, 0..) |rg, idx| {
-                    if ((rg.row_start % TILE_HW) != 0 or (rg.row_count % TILE_HW) != 0 or rg.row_start + rg.row_count > n_full) {
-                        return error.InvalidRowSlice;
-                    }
-                    row_ranges_buf[idx] = rg;
-                    sum_r += rg.row_count;
-                }
-                row_ranges_len = rrs.len;
-                r_out = sum_r;
-            },
-            .split_half_row_shard => |shrs| {
-                if ((shrs.half_rows * 2 != n_full) or (shrs.part_off % TILE_HW) != 0 or (shrs.part_len % TILE_HW) != 0 or shrs.part_off + shrs.part_len > shrs.half_rows) {
-                    return error.InvalidRowSlice;
-                }
-                if (shrs.part_off == 0 and shrs.part_len == shrs.half_rows) {
-                    row_ranges_buf[0] = .{ .row_start = 0, .row_count = n_full };
-                    row_ranges_len = 1;
-                } else {
-                    row_ranges_buf[0] = .{ .row_start = shrs.part_off, .row_count = shrs.part_len };
-                    row_ranges_buf[1] = .{ .row_start = shrs.half_rows + shrs.part_off, .row_count = shrs.part_len };
-                    row_ranges_len = 2;
-                }
-                r_out = shrs.part_len * 2;
-            },
-            .k_shard => |ks| {
-                if ((ks.k_lo % TILE_HW) != 0 or (ks.k_slice % TILE_HW) != 0 or ks.k_lo + ks.k_slice > k_full) {
-                    return error.InvalidKSlice;
-                }
-                row_ranges_buf[0] = .{ .row_start = 0, .row_count = n_full };
-                row_ranges_len = 1;
-                k_lo = ks.k_lo;
-                k_out = ks.k_slice;
-            },
-        }
-
-        if ((r_out % TILE_HW) != 0 or (k_out % TILE_HW) != 0) return error.InvalidFitqShape;
-
-        const row_ranges = row_ranges_buf[0..row_ranges_len];
-        var code_id: u32 = opts.plain8_code_id;
-        var w_words: usize = 0;
-        var unit: f32 = 1.0;
-        var unit_bits: u32 = 0;
-        var rot_in: u32 = 1;
-        var rot_out: u32 = 1;
-        var input_major: bool = false;
-        var sign_in_name: ?[]const u8 = null;
-        var needs_reencode = false;
-
-        switch (meta.kind) {
-            .exact => needs_reencode = true,
-            .@"packed" => {
-                code_id = meta.code_id;
-                w_words = meta.w_words;
-                unit = meta.unit;
-                unit_bits = if (opts.pad_unit_in_desc) @bitCast(unit) else 0;
-                rot_in = meta.rot_in;
-                rot_out = meta.rot_out;
-                input_major = meta.input_major;
-                sign_in_name = meta.sign_in_name;
-            },
-            .plain8 => {
-                code_id = opts.plain8_code_id;
-                rot_in = meta.rot_in;
-                rot_out = meta.rot_out;
-                sign_in_name = meta.sign_in_name;
-            },
-            else => return error.UnsupportedFitqMatrixKind,
-        }
-
-        if (!needs_reencode) {
-            const out_rot_straddle = rot_out > 1 and blk_or: {
-                for (row_ranges) |rg| {
-                    if ((rg.row_start % rot_out) != 0 or (rg.row_count % rot_out) != 0) break :blk_or true;
-                }
-                break :blk_or false;
-            };
-            const in_rot_straddle = rot_in > 1 and ((k_lo % rot_in) != 0 or (k_out % rot_in) != 0);
-            if (rot_in > opts.max_rot_in or rot_out > opts.max_rot_out or in_rot_straddle or out_rot_straddle) {
-                needs_reencode = true;
-                code_id = opts.plain8_code_id;
-                w_words = 0;
-                unit = 1.0;
-                unit_bits = 0;
-                rot_in = 1;
-                rot_out = 1;
-                input_major = false;
-                sign_in_name = null;
-            }
-        }
-
-        var flags: u32 = opts.flag_base;
-        if (input_major and code_id != opts.plain8_code_id) flags |= abi.HIX2_FITQ_FLAG_INPUT_MAJOR;
-        if (rot_out > 1) flags |= abi.HIX2_FITQ_FLAG_OUT_ROT;
-
-        return .{
-            .n_full = n_full,
-            .k_full = k_full,
-            .row_ranges_buf = row_ranges_buf,
-            .row_ranges_len = row_ranges_len,
-            .r_out = r_out,
-            .k_lo = k_lo,
-            .k_out = k_out,
-            .needs_reencode_plain8 = needs_reencode,
-            .plain8_code_id = opts.plain8_code_id,
-            .scale_is_f32 = opts.scale_is_f32,
-            .input_major = input_major,
-            .code_id = code_id,
-            .w_words = w_words,
-            .unit = unit,
-            .unit_bits = unit_bits,
-            .rot_in = rot_in,
-            .rot_out = rot_out,
-            .flags = flags,
-            .sign_in_name = sign_in_name,
-            .s_row_bytes = meta.s_row_bytes,
-            .out_signs_bytes = if (needs_reencode) &.{} else meta.out_signs_bytes,
-            .qdata_src_bytes = meta.streams_or_u8,
-        };
-    }
-
-    pub fn encodeF32SliceToPlain8Buffers(
-        self: *const ResolvedMatrixPlan,
-        full_f32: []const f32,
-        q_u8_dst: []u8,
-        eff_sc_dst: []u8,
-    ) void {
-        var row_dst: usize = 0;
-        for (self.rowRanges()) |rg| {
-            for (0..rg.row_count) |ri| {
-                const r_src = rg.row_start + ri;
-                const src_row = full_f32[@as(usize, r_src) * self.k_full + self.k_lo ..][0..self.k_out];
-                var amax: f32 = 0.0;
-                for (src_row) |v| amax = @max(amax, @abs(v));
-                const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
-                const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-                std.mem.writeInt(u32, eff_sc_dst[row_dst * 4 ..][0..4], @bitCast(sc), .little);
-                const dst_row = q_u8_dst[row_dst * self.k_out ..][0..self.k_out];
-                for (src_row, 0..) |v, col| {
-                    const q_i = @as(i32, @intFromFloat(@round(v * inv)));
-                    const clamped: i8 = @intCast(std.math.clamp(q_i, -127, 127));
-                    dst_row[col] = @as(u8, @bitCast(clamped)) ^ 0x80;
-                }
-                row_dst += 1;
-            }
-        }
-    }
-
-    pub fn fillEffScaleBytes(self: *const ResolvedMatrixPlan, eff_sc_dst: []u8) !void {
-        if (self.scale_is_f32) {
-            if (self.s_row_bytes.len < @as(usize, self.n_full) * 4 or eff_sc_dst.len != self.effScaleLen()) {
-                return error.InvalidFitqShape;
-            }
-            var off_dst: usize = 0;
-            for (self.rowRanges()) |rg| {
-                const byte_len = @as(usize, rg.row_count) * 4;
-                @memcpy(eff_sc_dst[off_dst..][0..byte_len], self.s_row_bytes[@as(usize, rg.row_start) * 4 ..][0..byte_len]);
-                off_dst += byte_len;
-            }
-            return;
-        }
-        if (self.s_row_bytes.len < @as(usize, self.n_full) * 2 or eff_sc_dst.len != self.effScaleLen()) {
-            return error.InvalidFitqShape;
-        }
-        var rd: usize = 0;
-        for (self.rowRanges()) |rg| {
-            for (0..rg.row_count) |ri| {
-                const raw_h = std.mem.readInt(u16, self.s_row_bytes[@as(usize, rg.row_start + ri) * 2 ..][0..2], .little);
-                const sc: f32 = self.unit * fitq.f16ToF32(raw_h);
-                std.mem.writeInt(u32, eff_sc_dst[rd * 4 ..][0..4], @bitCast(sc), .little);
-                rd += 1;
-            }
-        }
-    }
-
-    pub fn copyOutSignsBytes(self: *const ResolvedMatrixPlan, allocator: std.mem.Allocator, out_signs_dst: []u8) !void {
-        if (self.rot_out <= 1 or out_signs_dst.len == 0) return;
-        const sliced = try sliceSignBitsBytes(allocator, self.out_signs_bytes, self.rowRanges());
-        defer allocator.free(sliced);
-        const bytes = std.mem.sliceAsBytes(sliced);
-        if (bytes.len != out_signs_dst.len) return error.InvalidFitqSigns;
-        @memcpy(out_signs_dst, bytes);
-    }
-
-    pub fn copyQdataBytes(self: *const ResolvedMatrixPlan, qdata_dst: []u8) !void {
-        const src = self.qdata_src_bytes;
-        const row_ranges = self.rowRanges();
-        if (self.code_id == self.plain8_code_id) {
-            if (self.k_lo == 0 and self.k_out == self.k_full and row_ranges.len == 1 and row_ranges[0].row_start == 0 and row_ranges[0].row_count == self.n_full) {
-                if (src.len != qdata_dst.len) return error.InvalidFitqShape;
-                @memcpy(qdata_dst, src);
-                return;
-            }
-            var row_dst: usize = 0;
-            for (row_ranges) |rg| {
-                for (0..rg.row_count) |ri| {
-                    const r_src = rg.row_start + ri;
-                    @memcpy(qdata_dst[row_dst * self.k_out ..][0..self.k_out], src[@as(usize, r_src) * self.k_full + self.k_lo ..][0..self.k_out]);
-                    row_dst += 1;
-                }
-            }
-            return;
-        }
-
-        const tile_bytes = self.w_words * 4;
-        const k_tiles_full: usize = self.k_full / 16;
-        const k_tiles_out: usize = self.k_out / 16;
-        const kt_lo: usize = self.k_lo / 16;
-        const n_rt_full: usize = self.n_full / 16;
-        const n_rt_out: usize = self.r_out / 16;
-
-        if (self.k_lo == 0 and self.k_out == self.k_full and row_ranges.len == 1 and row_ranges[0].row_start == 0 and row_ranges[0].row_count == self.n_full) {
-            if (src.len != qdata_dst.len) return error.InvalidFitqShape;
-            @memcpy(qdata_dst, src);
-            return;
-        }
-
-        if (self.input_major) {
-            if (row_ranges.len == 1 and row_ranges[0].row_start == 0 and row_ranges[0].row_count == self.n_full) {
-                const k_slab_bytes = n_rt_full * tile_bytes;
-                @memcpy(qdata_dst, src[kt_lo * k_slab_bytes ..][0 .. k_tiles_out * k_slab_bytes]);
-                return;
-            }
-            for (0..k_tiles_out) |kt_idx| {
-                const kt_src = kt_lo + kt_idx;
-                var rt_dst: usize = 0;
-                for (row_ranges) |rg| {
-                    const rt0 = rg.row_start / 16;
-                    const rt_cnt = rg.row_count / 16;
-                    const src_off = (kt_src * n_rt_full + rt0) * tile_bytes;
-                    const dst_off = (kt_idx * n_rt_out + rt_dst) * tile_bytes;
-                    @memcpy(qdata_dst[dst_off..][0 .. rt_cnt * tile_bytes], src[src_off..][0 .. rt_cnt * tile_bytes]);
-                    rt_dst += rt_cnt;
-                }
-            }
-            return;
-        }
-
-        var rt_dst: usize = 0;
-        for (row_ranges) |rg| {
-            const rt0 = rg.row_start / 16;
-            const rt_cnt = rg.row_count / 16;
-            if (self.k_lo == 0 and self.k_out == self.k_full) {
-                const row_tile_bytes = k_tiles_full * tile_bytes;
-                @memcpy(qdata_dst[rt_dst * row_tile_bytes ..][0 .. rt_cnt * row_tile_bytes], src[rt0 * row_tile_bytes ..][0 .. rt_cnt * row_tile_bytes]);
-                rt_dst += rt_cnt;
-            } else {
-                const copy_bytes = k_tiles_out * tile_bytes;
-                for (0..rt_cnt) |tri| {
-                    const src_off = ((rt0 + tri) * k_tiles_full + kt_lo) * tile_bytes;
-                    const dst_off = rt_dst * k_tiles_out * tile_bytes;
-                    @memcpy(qdata_dst[dst_off..][0..copy_bytes], src[src_off..][0..copy_bytes]);
-                    rt_dst += 1;
-                }
-            }
-        }
-    }
-};
 
 pub fn isRoutedExpertRecord(names: *const ModelNames, rec: RecordMeta) bool {
     if (rec.is_expert_role) return true;
@@ -1022,24 +556,6 @@ pub fn estimateServingVramFromSourceTp(
     return try weights.estimateServingVramFromConfig(mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
 
-fn fillU8AndF16ScaleFromDirect(
-    view: DirectU8View,
-    rows: usize,
-    cols: usize,
-    i8_dst: []u8,
-    sc_u16_dst: []u16,
-) void {
-    for (view.u8_bytes[0 .. rows * cols], 0..) |b, idx| i8_dst[idx] = b ^ 0x80;
-    if (view.scale_is_f32) {
-        for (0..rows) |r| {
-            const sr: f32 = @bitCast(std.mem.readInt(u32, view.scale_bytes[r * 4 ..][0..4], .little));
-            sc_u16_dst[r] = @bitCast(@as(f16, @floatCast(sr)));
-        }
-    } else {
-        @memcpy(std.mem.sliceAsBytes(sc_u16_dst), view.scale_bytes[0 .. rows * 2]);
-    }
-}
-
 const PleDiskState = struct {
     allocator: std.mem.Allocator,
     fd_map: std.AutoHashMap(usize, util.Fd),
@@ -1275,7 +791,7 @@ pub fn loadQwen4WeightsFromSource(
         nm: ModelNames,
         opts: CodecOptions,
         arena: *arena_mod.VramArena,
-        sign_cache: std.StringHashMap(arena_mod.VramSlice),
+        sign_cache: fitq_loader_common.SignCache,
         upload_ns: u64 = 0,
         host_embed: bool = false,
         host_embed_buf: ?hal.GpuBuf = null,
@@ -1331,21 +847,7 @@ pub fn loadQwen4WeightsFromSource(
         }
 
         fn uploadSignIn(self: *@This(), sign_name: ?[]const u8, k_lo: u32, k_slice: u32, rot_in: u32) !u64 {
-            if (rot_in <= 1) return 0;
-            const sname = sign_name orelse return error.MissingFitqSignIn;
-            const smeta = try self.src.lookupMeta(sname);
-            if (smeta.kind != .signs) return error.InvalidFitqSignIn;
-            const k_full: u32 = @intCast(smeta.shape[0]);
-            if (k_lo == 0 and k_slice == k_full) {
-                if (self.sign_cache.get(smeta.name)) |sl| return sl.va;
-                const sl = try self.uploadSlice(smeta.signs_bits_bytes, 64);
-                try self.sign_cache.put(smeta.name, sl);
-                return sl.va;
-            }
-            const sliced = try sliceSignBitsBytes(self.allocator, smeta.signs_bits_bytes, &.{.{ .row_start = k_lo, .row_count = k_slice }});
-            defer self.allocator.free(sliced);
-            const sl = try self.uploadSlice(std.mem.sliceAsBytes(sliced), 64);
-            return sl.va;
+            return self.sign_cache.uploadSignIn(SourceT, self.allocator, self.device, self.arena, self.src, sign_name, k_lo, k_slice, rot_in, &self.upload_ns);
         }
 
         fn copySignInInto(self: *const @This(), plan: *const ResolvedMatrixPlan, sign_in_dst: []u8) !void {
@@ -1464,64 +966,7 @@ pub fn loadQwen4WeightsFromSource(
         }
 
         fn buildSingleMatrixDesc(self: *@This(), meta: RecordMeta, shard: QuantBlobShard) !abi.Hix2FitqDesc {
-            const plan = try ResolvedMatrixPlan.resolve(meta, shard, self.opts);
-            if (plan.needs_reencode_plain8) {
-                const full_f32 = try self.src.decodeToF32Alloc(self.allocator, meta.name);
-                defer self.allocator.free(full_f32);
-                const q_u8 = try self.allocator.alloc(u8, plan.qdataLen());
-                defer self.allocator.free(q_u8);
-                const eff_bytes = try self.allocator.alloc(u8, plan.effScaleLen());
-                defer self.allocator.free(eff_bytes);
-                plan.encodeF32SliceToPlain8Buffers(full_f32, q_u8, eff_bytes);
-                const q_sl = try self.uploadSlice(q_u8, 64);
-                const eff_sl = try self.uploadSlice(eff_bytes, 64);
-                return .{
-                    .qdata_va = q_sl.va,
-                    .eff_scale_va = eff_sl.va,
-                    .sign_in_va = 0,
-                    .out_signs_va = 0,
-                    .r_total = plan.r_out,
-                    .k_cols = plan.k_out,
-                    .code = self.opts.plain8_code_id,
-                    .rot_in = 1,
-                    .rot_out = 1,
-                    .flags = self.opts.flag_base,
-                    .pad = .{ 0, 0 },
-                };
-            }
-
-            const q_buf = try self.allocator.alloc(u8, plan.qdataLen());
-            defer self.allocator.free(q_buf);
-            try plan.copyQdataBytes(q_buf);
-            const q_sl = try self.uploadSlice(q_buf, 64);
-
-            const eff_buf = try self.allocator.alloc(u8, plan.effScaleLen());
-            defer self.allocator.free(eff_buf);
-            try plan.fillEffScaleBytes(eff_buf);
-            const eff_sl = try self.uploadSlice(eff_buf, 64);
-
-            const sign_in_va = try self.uploadSignIn(plan.sign_in_name, plan.k_lo, plan.k_out, plan.rot_in);
-            const out_signs_va: u64 = if (plan.rot_out > 1) blk_os: {
-                const os_buf = try self.allocator.alloc(u8, plan.outSignsLen());
-                defer self.allocator.free(os_buf);
-                try plan.copyOutSignsBytes(self.allocator, os_buf);
-                const os_sl = try self.uploadSlice(os_buf, 64);
-                break :blk_os os_sl.va;
-            } else 0;
-
-            return .{
-                .qdata_va = q_sl.va,
-                .eff_scale_va = eff_sl.va,
-                .sign_in_va = sign_in_va,
-                .out_signs_va = out_signs_va,
-                .r_total = plan.r_out,
-                .k_cols = plan.k_out,
-                .code = plan.code_id,
-                .rot_in = plan.rot_in,
-                .rot_out = plan.rot_out,
-                .flags = plan.flags,
-                .pad = .{ plan.unit_bits, 0 },
-            };
+            return fitq_loader_common.buildSingleMatrixDesc(SourceT, self.allocator, self.device, self.arena, self.src, &self.sign_cache, self.opts, meta, shard, &self.upload_ns);
         }
 
         fn uploadMatrix(
@@ -2019,7 +1464,7 @@ pub fn loadQwen4WeightsFromSource(
         .nm = nm,
         .opts = opts,
         .arena = &weights_arena,
-        .sign_cache = std.StringHashMap(arena_mod.VramSlice).init(allocator),
+        .sign_cache = fitq_loader_common.SignCache.init(allocator),
         .host_embed = cfg.host_embed,
     };
     defer ctx.sign_cache.deinit();

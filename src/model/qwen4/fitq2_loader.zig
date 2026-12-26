@@ -17,336 +17,21 @@ const types = @import("types.zig");
 const ngram = @import("ngram.zig");
 const util = @import("util").common;
 const weights = @import("weights.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq_common = @import("fitq_common.zig");
 
 pub const QuantBlobShard = fitq_common.QuantBlobShard;
-
-const v2_codec_opts: fitq_common.CodecOptions = .{
-    .plain8_code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8,
-    .max_rot_in = 16384,
-    .max_rot_out = 128,
-    .flag_base = abi.HIX2_FITQ_FLAG_V2,
-    .scale_is_f32 = true,
-    .pad_unit_in_desc = true,
-    .tag = "fitq2",
-};
-
-/// Extracts the checkpoint folder from either `<dir>` or `<dir>/fitq_manifest.json`.
-pub fn fitq2DirPath(path: []const u8) []const u8 {
-    if (std.mem.eql(u8, path, fitq2.manifest_filename)) return ".";
-    if (std.mem.endsWith(u8, path, "/" ++ fitq2.manifest_filename)) {
-        return std.fs.path.dirname(path) orelse ".";
-    }
-    return path;
-}
-
-/// Returns true when `path` points to a FITQ 2.0 directory or `fitq_manifest.json`.
-pub fn isFitq2Path(io: std.Io, path: []const u8) bool {
-    if (std.mem.endsWith(u8, path, ".fitq")) return false;
-    return fitq2.isDir(io, fitq2DirPath(path)) catch false;
-}
-
-fn decodeExactDataToF32Alloc(allocator: std.mem.Allocator, dtype: fitq.ExactDType, data: []const u8, elems: usize) ![]f32 {
-    const bsz = dtype.byteSize();
-    if (data.len < elems * bsz) return error.InvalidFitqShape;
-    const out = try allocator.alloc(f32, elems);
-    errdefer allocator.free(out);
-    for (0..elems) |i| {
-        const p = data[i * bsz ..];
-        out[i] = switch (dtype) {
-            .BOOL, .U8 => @floatFromInt(p[0]),
-            .I8 => @floatFromInt(@as(i8, @bitCast(p[0]))),
-            .F8_E4M3 => fitq.f8E4M3ToF32(p[0]),
-            .F8_E5M2 => fitq.f8E5M2ToF32(p[0]),
-            .U16 => @floatFromInt(std.mem.readInt(u16, p[0..2], .little)),
-            .I16 => @floatFromInt(std.mem.readInt(i16, p[0..2], .little)),
-            .F16 => fitq.f16ToF32(std.mem.readInt(u16, p[0..2], .little)),
-            .BF16 => fitq.bf16ToF32(std.mem.readInt(u16, p[0..2], .little)),
-            .U32 => @floatFromInt(std.mem.readInt(u32, p[0..4], .little)),
-            .I32 => @floatFromInt(std.mem.readInt(i32, p[0..4], .little)),
-            .F32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
-            .U64 => @floatFromInt(std.mem.readInt(u64, p[0..8], .little)),
-            .I64 => @floatFromInt(std.mem.readInt(i64, p[0..8], .little)),
-            .F64 => @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, p[0..8], .little)))),
-        };
-    }
-    return out;
-}
-
-fn headerRecordBytes(rec: *const fitq2.Record) u64 {
-    return switch (rec.kind) {
-        .@"packed" => blk: {
-            const c2 = rec.code2 orelse return 0;
-            const n: u64 = rec.shape[0];
-            const k: u64 = rec.shape[1];
-            const qbytes = (n / 16) * (k / 16) * @as(u64, c2.spec().W) * 4;
-            const sbytes = n * 4;
-            const osbytes: u64 = if (rec.rot_out > 1) ((n + 31) / 32) * 4 else 0;
-            break :blk qbytes + sbytes + osbytes;
-        },
-        .plain8 => blk: {
-            const n: u64 = rec.shape[0];
-            const k: u64 = rec.shape[1];
-            const osbytes: u64 = if (rec.rot_out > 1) ((n + 31) / 32) * 4 else 0;
-            break :blk n * k + n * 4 + osbytes;
-        },
-        .int8row => blk: {
-            const n: u64 = rec.shape[0];
-            const k: u64 = rec.shape[1];
-            const sc_bytes: u64 = if (rec.parts.scale.len > 0) @intCast(rec.parts.scale.len) else n * 2;
-            break :blk n * k + sc_bytes;
-        },
-        .exact => blk: {
-            var elems: u64 = 1;
-            for (rec.shapeSlice()) |d| elems *= @intCast(d);
-            const bsz: u64 = if (rec.dtype) |dt| dt.byteSize() else 0;
-            break :blk elems * bsz;
-        },
-        .signs => ((@as(u64, rec.shape[0]) + 31) / 32) * 4,
-        else => 0,
-    };
-}
-
-pub const Fitq2Source = struct {
-    head: *const fitq2.Head,
-    c_opt: ?*const fitq2.Container = null,
-    dir_path: []const u8 = "",
-
-    pub fn openPleShardFd(self: *const Fitq2Source, allocator: std.mem.Allocator, shard_idx: usize) !util.Fd {
-        if (shard_idx >= self.head.shards.len) return error.InvalidShardIndex;
-        const sp = try std.fs.path.join(allocator, &.{ self.dir_path, self.head.shards[shard_idx].file });
-        defer allocator.free(sp);
-        const sp_z = try std.posix.toPosixPath(sp);
-        return try util.openFd(&sp_z, .read, 0);
-    }
-
-    pub fn pleCacheDir(self: *const Fitq2Source) []const u8 {
-        return if (self.dir_path.len > 0) self.dir_path else "/tmp";
-    }
-
-    fn findPartRef(refs: []const fitq2.PartRef, logical: []const u8) ?fitq2.PartRef {
-        for (refs) |r| {
-            if (std.mem.eql(u8, r.name, logical)) return r;
-        }
-        return null;
-    }
-
-    pub fn names(self: *const Fitq2Source) !fitq_common.ModelNames {
-        const nm = self.head.meta.get("names") orelse return error.BadNames;
-        return .{
-            .layers = (nm.get("layers") orelse return error.BadNames).string() orelse return error.BadNames,
-            .experts = (nm.get("experts") orelse return error.BadNames).string() orelse return error.BadNames,
-            .embedding = (nm.get("embedding") orelse return error.BadNames).string() orelse return error.BadNames,
-            .head = (nm.get("head") orelse return error.BadNames).string() orelse return error.BadNames,
-        };
-    }
-
-    pub fn recordCount(self: *const Fitq2Source) usize {
-        return self.head.records.len;
-    }
-
-    pub fn recordMetaAt(self: *const Fitq2Source, idx: usize) fitq_common.RecordMeta {
-        return self.metaFromRecord(&self.head.records[idx]);
-    }
-
-    pub fn hasRecord(self: *const Fitq2Source, name: []const u8) bool {
-        return self.head.index().find(name) != null;
-    }
-
-    pub fn lookupMeta(self: *const Fitq2Source, name: []const u8) !fitq_common.RecordMeta {
-        const rec = try self.head.index().lookup(name, null);
-        return self.metaFromRecord(rec);
-    }
-
-    pub fn decodeToF32Alloc(self: *const Fitq2Source, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
-        const c = self.c_opt orelse return error.InvalidFitqShape;
-        const rec = try c.index().lookup(name, null);
-        if (rec.kind == .exact) {
-            var elems: usize = 1;
-            for (rec.shapeSlice()) |d| elems *= d;
-            return try decodeExactDataToF32Alloc(allocator, rec.dtype orelse return error.BadDType, rec.parts.data, elems);
-        }
-        if (rec.kind == .int8row) {
-            if (rec.rank != 2) return error.InvalidFitqShape;
-            const n = rec.shape[0];
-            const k = rec.shape[1];
-            if (rec.parts.u8.len != n * k) return error.InvalidFitqShape;
-            const scale_is_f32 = if (rec.parts.scale.len == n * 4)
-                true
-            else if (rec.parts.scale.len == n * 2)
-                false
-            else
-                return error.InvalidFitqShape;
-            const out_nk = try allocator.alloc(f32, n * k);
-            for (0..n) |r| {
-                const sc: f32 = if (scale_is_f32)
-                    @bitCast(std.mem.readInt(u32, rec.parts.scale[r * 4 ..][0..4], .little))
-                else
-                    fitq.f16ToF32(std.mem.readInt(u16, rec.parts.scale[r * 2 ..][0..2], .little));
-                for (0..k) |col| {
-                    const q_i: i32 = @as(i32, rec.parts.u8[r * k + col]) - 128;
-                    out_nk[r * k + col] = @as(f32, @floatFromInt(q_i)) * sc;
-                }
-            }
-            return out_nk;
-        }
-        if (rec.kind != .@"packed" and rec.kind != .plain8) return error.UnsupportedFitqMatrixKind;
-        if (rec.rank != 2) return error.InvalidFitqShape;
-        const n = rec.shape[0];
-        const k = rec.shape[1];
-        const sign_in_bits: []const u8 = if (rec.rot_in > 1) blk: {
-            const sname = rec.sign_in orelse return error.MissingFitqSignIn;
-            const srec = try c.index().lookup(sname, null);
-            if (srec.kind != .signs) return error.InvalidFitqSignIn;
-            break :blk srec.parts.bits;
-        } else &.{};
-        const out_nk = try allocator.alloc(f32, n * k);
-        errdefer allocator.free(out_nk);
-        const scratch_f64 = try allocator.alloc(f64, n * k);
-        defer allocator.free(scratch_f64);
-        const streams_or_u8 = if (rec.kind == .@"packed") rec.parts.streams else rec.parts.u8;
-        fitq2.decodeMatrixOriginal(
-            if (rec.kind == .@"packed") rec.code2 else null,
-            streams_or_u8,
-            rec.parts.s_row,
-            sign_in_bits,
-            rec.parts.out_signs,
-            n,
-            k,
-            rec.rot_in,
-            rec.rot_out,
-            rec.unit32(),
-            out_nk,
-            scratch_f64,
-        );
-        return out_nk;
-    }
-
-    pub fn decodeExactI64Alloc(self: *const Fitq2Source, allocator: std.mem.Allocator, name: []const u8) ![]i64 {
-        const c = self.c_opt orelse return error.InvalidFitqShape;
-        const rec = try c.index().lookup(name, null);
-        if (rec.kind != .exact) return error.UnexpectedFitqKind;
-        if ((rec.dtype orelse return error.BadDType) != .I64) return error.UnexpectedFitqDtype;
-        const bytes = rec.parts.data;
-        const n = bytes.len / 8;
-        const out = try allocator.alloc(i64, n);
-        for (0..n) |i| {
-            out[i] = std.mem.readInt(i64, bytes[i * 8 ..][0..8], .little);
-        }
-        return out;
-    }
-
-    fn metaFromRecord(self: *const Fitq2Source, rec: *const fitq2.Record) fitq_common.RecordMeta {
-        const is_vision_or_table = std.mem.eql(u8, rec.role, "vision") or std.mem.eql(u8, rec.role, "table");
-        const is_mtp = std.mem.eql(u8, rec.role, "mtp") or std.mem.eql(u8, rec.role, "drafter");
-        var m: fitq_common.RecordMeta = .{
-            .name = rec.name,
-            .kind = switch (rec.kind) {
-                .exact => .exact,
-                .@"packed" => .@"packed",
-                .plain8 => .plain8,
-                .signs => .signs,
-                else => .other,
-            },
-            .role = rec.role,
-            .rank = rec.rank,
-            .shape = rec.shape,
-            .skip_in_arena = is_mtp,
-            .is_vision_or_table = is_vision_or_table,
-            .is_expert_role = std.mem.eql(u8, rec.role, "experts"),
-            .payload_bytes = headerRecordBytes(rec),
-        };
-        switch (rec.kind) {
-            .@"packed" => {
-                m.code_id = fitq2.abiCodeFor(rec.code2);
-                m.w_words = if (rec.code2) |c2| c2.spec().W else 0;
-                m.unit = rec.unit32();
-                m.rot_in = @intCast(rec.rot_in);
-                m.rot_out = @intCast(rec.rot_out);
-                m.input_major = rec.input_major;
-                m.sign_in_name = rec.sign_in;
-                if (self.c_opt != null) {
-                    m.streams_or_u8 = rec.parts.streams;
-                    m.s_row_bytes = rec.parts.s_row;
-                    m.out_signs_bytes = rec.parts.out_signs;
-                }
-            },
-            .plain8 => {
-                m.code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8;
-                m.rot_in = @intCast(rec.rot_in);
-                m.rot_out = @intCast(rec.rot_out);
-                m.input_major = rec.input_major;
-                m.sign_in_name = rec.sign_in;
-                if (self.c_opt) |c| {
-                    m.streams_or_u8 = rec.parts.u8;
-                    m.s_row_bytes = rec.parts.s_row;
-                    m.out_signs_bytes = rec.parts.out_signs;
-                    if (rec.rot_in == 1 and rec.rot_out == 1) {
-                        m.direct_u8 = .{
-                            .u8_bytes = rec.parts.u8,
-                            .scale_bytes = rec.parts.s_row,
-                            .scale_is_f32 = true,
-                        };
-                        if (findPartRef(rec.refs, "u8")) |ru8| {
-                            if (findPartRef(rec.refs, "s_row")) |rsc| {
-                                m.disk_u8 = .{
-                                    .shard_idx = ru8.shard_idx,
-                                    .u8_file_off = c.shards[ru8.shard_idx].header.data_offset + ru8.offset,
-                                    .scale_shard_idx = rsc.shard_idx,
-                                    .scale_file_off = c.shards[rsc.shard_idx].header.data_offset + rsc.offset,
-                                    .scale_is_f32 = true,
-                                    .xor_mask = 0x80,
-                                };
-                            }
-                        }
-                    }
-                }
-            },
-            .int8row => {
-                if (self.c_opt) |c| {
-                    const scale_is_f32 = (rec.parts.scale.len == rec.shape[0] * 4);
-                    m.direct_u8 = .{
-                        .u8_bytes = rec.parts.u8,
-                        .scale_bytes = rec.parts.scale,
-                        .scale_is_f32 = scale_is_f32,
-                    };
-                    if (findPartRef(rec.refs, "u8")) |ru8| {
-                        if (findPartRef(rec.refs, "scale")) |rsc| {
-                            m.disk_u8 = .{
-                                .shard_idx = ru8.shard_idx,
-                                .u8_file_off = c.shards[ru8.shard_idx].header.data_offset + ru8.offset,
-                                .scale_shard_idx = rsc.shard_idx,
-                                .scale_file_off = c.shards[rsc.shard_idx].header.data_offset + rsc.offset,
-                                .scale_is_f32 = scale_is_f32,
-                                .xor_mask = 0x80,
-                            };
-                        }
-                    }
-                }
-            },
-            .signs => {
-                if (self.c_opt != null) m.signs_bits_bytes = rec.parts.bits;
-            },
-            else => {},
-        }
-        return m;
-    }
-};
+pub const fitq2DirPath = fitq_loader_common.fitq2DirPath;
+pub const isFitq2Path = fitq_loader_common.isFitq2Path;
+pub const Fitq2Source = fitq_loader_common.Fitq2Source;
+const v2_codec_opts = fitq_loader_common.v2_codec_opts;
 
 fn openFitq2HeaderAndConfig(
     allocator: std.mem.Allocator,
     fitq2_path: []const u8,
-) !struct { hdr: fitq2.Header, mc: model_config.ModelConfig } {
+) !fitq_loader_common.OpenedFitq2Header {
     var threaded = std.Io.Threaded.init_single_threaded;
-    const io = threaded.io();
-    const dir_path = fitq2DirPath(fitq2_path);
-    var hdr = try fitq2.readHeader(allocator, io, dir_path, null);
-    errdefer hdr.deinit();
-
-    var mc = (try model_config.loadFromDir(allocator, io, dir_path)) orelse return error.MissingConfigJson;
-    mc.quant_format = .fitq;
-    mc.quant_version = 2;
-    return .{ .hdr = hdr, .mc = mc };
+    return try fitq_loader_common.openFitq2HeaderAndConfig(allocator, threaded.io(), fitq2_path, null);
 }
 
 pub fn measureFitq2PageBytesPerLayer(
@@ -452,22 +137,10 @@ pub fn initFromFitq2ShardedEx(
     const t_open0 = util.nowNs();
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
-    const dir_path = fitq2DirPath(fitq2_path);
-    const skip_tsha = if (std.c.getenv("HIX2_FITQ_VERIFY_SHA256")) |v|
-        std.mem.eql(u8, std.mem.sliceTo(v, 0), "0")
-    else
-        false;
-    var c = try fitq2.open(allocator, io, dir_path, .{
-        .check_config = true,
-        .verify_payload = (tp_rank == 0) and !skip_tsha,
-    });
-    defer c.close();
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, fitq2_path, null, (tp_rank == 0) and !fitq_loader_common.skipVerifySha256Env());
+    defer opened.c.close();
 
-    var mc = (try model_config.loadFromDir(allocator, io, dir_path)) orelse return error.MissingConfigJson;
-    mc.quant_format = .fitq;
-    mc.quant_version = 2;
-
-    const src = Fitq2Source{ .head = &c.head, .c_opt = &c, .dir_path = dir_path };
+    const src = Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
     return try fitq_common.loadQwen4WeightsFromSource(
         Fitq2Source,
         allocator,
@@ -475,7 +148,7 @@ pub fn initFromFitq2ShardedEx(
         dev_idx,
         mem_kind,
         &src,
-        mc,
+        opened.mc,
         cfg,
         tp_world,
         tp_rank,
