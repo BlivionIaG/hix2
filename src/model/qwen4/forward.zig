@@ -2164,7 +2164,27 @@ fn advanceSharedExpertEx(
             } else if (moe.sh_down.isV7()) {
                 const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
                 const m7 = moe.sh_down.v7_mat0 orelse return error.MissingHi2V7Mat;
-                if (m7.k_out == 0) {
+                if (rk.k.is_metal) {
+                    const fw_sh_v7 = abi.Hix2FwhtQuantI8Args{
+                        .x_va = rk.scratch.sh_gu.va,
+                        .inv_col_scale_va = m7.inv_col_scale_va,
+                        .experts_desc_va = 0,
+                        .router_ids_va = 0,
+                        .out_i8_va = rk.scratch.sh_x_i8.va,
+                        .out_sc_va = rk.scratch.sh_x_sc.va,
+                        .n_rows = m,
+                        .x_src_div = 1,
+                        .expert_mod = 1,
+                        .k_cols = sh_inter,
+                        .rot_in = m7.rot_in,
+                        .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
+                        .gate_cap = 0.0,
+                        .up_cap = 0.0,
+                        .col_off = m7.col_off,
+                        .seed = m7.col_seed,
+                    };
+                    try self.device.submitKernelEx(rk.q, kv7.fwht_quant_i8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw_sh_v7), null, opts);
+                } else if (m7.k_out == 0) {
                     const fw_sh = abi.Hix2FwhtQuantI8Args{
                         .x_va = rk.scratch.sh_gu.va,
                         .inv_col_scale_va = m7.inv_col_scale_va,

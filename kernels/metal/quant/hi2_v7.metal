@@ -1317,6 +1317,61 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
     const uint32_t tiles = k_cols >> 7;
     const float fwht128_norm = 1.0f / sqrt(128.0f);
 
+    // Fast path: single-pass in-register FWHT-128 for rot_in <= 128 && k_cols <= 6144.
+    if (rot_in <= 128u && tiles <= 48u) {
+        float4 rot_cache[6];
+        float local_am = 0.0f;
+        uint32_t ti = 0u;
+        for (uint32_t t = wave; t < tiles; t += 8u) {
+            const uint32_t col0 = t * 128u + lane * 4u;
+            float f0, f1, f2, f3;
+            if (args.swiglu_mode == 0u && ics == nullptr) {
+                const uint2 x_pk = *reinterpret_cast<device const uint2*>(x_gl.at(0u, 0u, xrow, col0));
+                hix2_unpack_h2_word(x_pk.x, f0, f1);
+                hix2_unpack_h2_word(x_pk.y, f2, f3);
+            } else if (args.swiglu_mode != 0u && ics == nullptr) {
+                const uint2 g_pk = *reinterpret_cast<device const uint2*>(x_gl.at(0u, 0u, xrow, col0));
+                const uint2 u_pk = *reinterpret_cast<device const uint2*>(x_gl.at(0u, 0u, xrow, k_cols + col0));
+                float g0, g1, g2, g3, u0, u1, u2, u3;
+                hix2_unpack_h2_word(g_pk.x, g0, g1);
+                hix2_unpack_h2_word(g_pk.y, g2, g3);
+                hix2_unpack_h2_word(u_pk.x, u0, u1);
+                hix2_unpack_h2_word(u_pk.y, u2, u3);
+                const hix2_metal::KirMetalSiluExact silu_epi{};
+                f0 = hix2_round_f16_f(silu_epi.apply(g0, int(xrow), int(col0 + 0u)) * u0);
+                f1 = hix2_round_f16_f(silu_epi.apply(g1, int(xrow), int(col0 + 1u)) * u1);
+                f2 = hix2_round_f16_f(silu_epi.apply(g2, int(xrow), int(col0 + 2u)) * u2);
+                f3 = hix2_round_f16_f(silu_epi.apply(g3, int(xrow), int(col0 + 3u)) * u3);
+            } else {
+                f0 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 0u, k_cols, args.swiglu_mode, ics);
+                f1 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 1u, k_cols, args.swiglu_mode, ics);
+                f2 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 2u, k_cols, args.swiglu_mode, ics);
+                f3 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 3u, k_cols, args.swiglu_mode, ics);
+            }
+            f0 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 0u, seed);
+            f1 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 1u, seed);
+            f2 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 2u, seed);
+            f3 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 3u, seed);
+            hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+            const float4 rv = float4(f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm);
+            rot_cache[ti++] = rv;
+            local_am = fmax(local_am, fmax(fmax(fabs(rv.x), fabs(rv.y)), fmax(fabs(rv.z), fabs(rv.w))));
+        }
+
+        const float tok_am = hix2_metal::kir_metal_block_max_f32<256>(local_am, tid, s_red);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+        if (tid == 0u) out_sc[pid] = tok_am * (1.0f / 127.0f);
+
+        ti = 0u;
+        for (uint32_t t = wave; t < tiles; t += 8u) {
+            const uint32_t col0 = t * 128u + lane * 4u;
+            const float4 rv = rot_cache[ti++];
+            *reinterpret_cast<device uint32_t*>(out_i8 + col0) = hix2_metal::kir_metal_pack_i8x4(
+                rv.x, rv.y, rv.z, rv.w, inv);
+        }
+        return;
+    }
+
     float local_am = 0.0f;
     if (rot_in <= 128u) {
         for (uint32_t t = wave; t < tiles; t += 8u) {
