@@ -1955,6 +1955,63 @@ __device__ __forceinline__ float qwen4_fitq2_gemv_half_accum(
     return acc_f32;
 }
 
+__device__ __forceinline__ float qwen4_fitq2_plain8_gemv_half_accum(
+    bool allow_lds,
+    G_CPTR(Hix2FitqDesc) desc,
+    uint32_t rt,
+    uint32_t half,
+    uint32_t sk_part,
+    uint32_t s_splits,
+    uint64_t x_i8_va,
+    uint64_t x_sc_va,
+    uint32_t x_row,
+    L_CPTR(int32_t) lds_x_i8,
+    L_CPTR(float) lds_tiles,
+    uint32_t lane) {
+    const uint32_t col = rt * 64u + half * 32u + lane;
+    if (col >= desc->r_total) return 0.0f;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_tiles = k_cols >> 4;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    G_CPTR(uint4) qdata_v4 = reinterpret_cast<G_CPTR(uint4)>(desc->qdata_va) + static_cast<uint64_t>(col) * k_tiles;
+    G_CPTR(uint4) xi_v4 = allow_lds ? nullptr : (reinterpret_cast<G_CPTR(uint4)>(x_i8_va) + static_cast<uint64_t>(x_row) * k_tiles);
+    G_CPTR(float) xsc_row = allow_lds ? nullptr : (reinterpret_cast<G_CPTR(float)>(x_sc_va) + static_cast<uint64_t>(x_row) * (2u * k_blk));
+    L_CPTR(float) lds_sc = allow_lds ? lds_tiles : nullptr;
+
+    float acc_f32 = 0.0f;
+    for (uint32_t kb = sk_part; kb < k_blk; kb += s_splits) {
+        const uint32_t kt_begin = kb * 8u;
+        const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
+        int32_t blk_dot = 0;
+        #pragma nounroll
+        for (uint32_t kt_cur = kt_begin; kt_cur < kt_end; ++kt_cur) {
+            const uint4 wv = qdata_v4[kt_cur];
+            const uint32_t qw[4] = {
+                wv.x ^ 0x80808080u,
+                wv.y ^ 0x80808080u,
+                wv.z ^ 0x80808080u,
+                wv.w ^ 0x80808080u,
+            };
+            uint4 xv;
+            if (allow_lds) {
+                xv = *reinterpret_cast<L_CPTR(uint4)>(lds_x_i8 + kt_cur * 4u);
+                asm volatile("" : "+v"(xv.x));
+            } else {
+                xv = xi_v4[kt_cur];
+            }
+            blk_dot += hix2_kir::fitq_dot16_u4(qw, xv);
+        }
+        float xsc;
+        if (allow_lds) {
+            xsc = lds_sc[kb];
+        } else {
+            xsc = xsc_row[kb];
+        }
+        acc_f32 += static_cast<float>(blk_dot) * xsc;
+    }
+    return acc_f32;
+}
+
 template <typename Fn>
 __device__ __forceinline__ void qwen4_fitq2_gemv_sk_dispatch(
     uint32_t f_flags,
@@ -1995,7 +2052,11 @@ __device__ __forceinline__ void qwen4_fitq2_gemv_sk_dispatch(
             const uint32_t code = desc->code;
             col = rt_idx * 64u + half * 32u + lane;
             row_valid = (col < r_total);
-            if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
+            if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
+                acc_f32 = qwen4_fitq2_plain8_gemv_half_accum(
+                    allow_lds, desc, rt_idx, half, sk_part, s_splits,
+                    x_i8_va, x_sc_va, x_row, lds_x_i8, lds_tiles, lane);
+            } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
                 acc_f32 = qwen4_fitq2_gemv_half_accum<hix2_kir::kFitq2V4LoId>(
                     allow_lds, desc, code, rt_idx, half, sk_part, s_splits,
                     x_i8_va, x_sc_va, x_row, lds_x_i8, lds_tiles, lane);

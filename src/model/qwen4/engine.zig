@@ -308,7 +308,8 @@ pub const Qwen4Engine = struct {
 
     const FITQ2_MEGA_V4_MASK: u32 =
         (((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75) |
-        (((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5);
+        (((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5) |
+        (@as(u32, 1) << abi.HIX2_FITQ_CODE_V2_PLAIN8);
 
     pub fn supportsQuantForMegakernel(mc: *const model_config.ModelConfig) bool {
         if (mc.quant_format == .hi2_v5_0) return true;
