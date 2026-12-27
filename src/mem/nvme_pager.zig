@@ -861,7 +861,7 @@ pub fn planSequentialScan(base_offset: u64, total_bytes: usize, chunk_bytes: usi
     if ((base_offset & (DISK_ALIGN - 1)) != 0) return error.UnalignedOffset;
     if ((total_bytes & (DISK_ALIGN - 1)) != 0) return error.UnalignedLength;
     if (total_bytes == 0) return 0;
-    const clamped = std.mem.clamp(
+    const clamped = std.math.clamp(
         vpage.alignDiskSize(chunk_bytes),
         SCAN_CHUNK_BYTES_MIN,
         SCAN_CHUNK_BYTES_MAX,
@@ -1039,7 +1039,7 @@ fn writeTestFile(allocator: std.mem.Allocator, prefix: []const u8, payload: []co
 } {
     const dir = try util.common.createPrivateTmpDir(allocator, prefix);
     errdefer {
-        const dz = allocator.dupeZ(u8, dir) catch null;
+        const dz = allocator.dupeSentinel(u8, dir, 0) catch null;
         if (dz) |z| {
             defer allocator.free(z);
             util.common.rmdirZ(z.ptr);
@@ -1061,7 +1061,7 @@ fn cleanupTestFile(allocator: std.mem.Allocator, dir: []u8, path_z: [:0]u8, fd: 
     util.common.closeFd(fd);
     util.common.unlinkZ(path_z.ptr);
     allocator.free(path_z);
-    if (allocator.dupeZ(u8, dir)) |dz| {
+    if (allocator.dupeSentinel(u8, dir, 0)) |dz| {
         defer allocator.free(dz);
         util.common.rmdirZ(dz.ptr);
     } else |_| {}
@@ -1148,13 +1148,13 @@ test "AlignedBouncePool enforces LRU eviction, pin protection, and zero scan pol
     try std.testing.expect(h0.hit);
     try std.testing.expectEqual(a0.slot_idx, h0.slot_idx);
 
-    // Pinning both slots causes clean AllSlotsPinned error.
-    const h1 = try pool.acquireForRead(k1, false);
+    // Pin k1 with is_scan=true so pinning works without bumping k1's LRU tick above k0.
+    const h1 = try pool.acquireForRead(k1, true);
     try std.testing.expect(h1.hit);
     try std.testing.expectError(error.AllSlotsPinned, pool.acquireForRead(k2, false));
     try std.testing.expectEqual(@as(u64, 1), pool.stats.pinned_rejections);
 
-    // Unpin both; k2 must evict k1 (oldest LRU tick).
+    // Unpin both; k2 must evict k1 (oldest LRU tick — scan touch did not pollute LRU).
     try pool.unpin(h0.slot_idx);
     try pool.unpin(h1.slot_idx);
     const a2 = try pool.acquireForRead(k2, false);
