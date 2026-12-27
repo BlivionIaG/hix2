@@ -20,7 +20,7 @@ pub const CODEC_PREFIX = "audio_tokenizer.";
 /// Largest finite FP16 magnitude. A BF16 weight above this would become +/-inf.
 const F16_MAX: f32 = 65504.0;
 
-const ItemKind = enum { tensor, sumq };
+const ItemKind = enum { tensor, sumq, hi4_v2_meta };
 
 const Item = struct {
     dir: *st_dir.SafetensorsDir,
@@ -33,7 +33,36 @@ const Item = struct {
     cols: usize = 0,
     group: usize = 0,
     escape_sumq: bool = false,
+    meta_v2: [4]u32 = .{ 0, 0, 0, 0 },
 };
+
+fn isAllowedHi4Group(quant_version: u32, group: usize) bool {
+    return if (quant_version == 2) (group == 32 or group == 128) else (group == 16 or group == 32);
+}
+
+fn inferHi4Group(
+    allocator: std.mem.Allocator,
+    dir: *st_dir.SafetensorsDir,
+    base: []const u8,
+    rows: usize,
+    cols: usize,
+    default_group: usize,
+    quant_version: u32,
+) !usize {
+    const gs_key = try std.fmt.allocPrint(allocator, "{s}.hi4_group_scale", .{base});
+    defer allocator.free(gs_key);
+    if (try dir.getTensor(gs_key)) |gs| {
+        const gshape = gs.meta.shapeSlice();
+        if (gshape.len != 2 or gshape[0] != rows or gshape[1] == 0 or (cols % gshape[1]) != 0) {
+            return error.InvalidHi4Tensor;
+        }
+        const g = cols / gshape[1];
+        if (!isAllowedHi4Group(quant_version, g)) return error.InvalidHi4Tensor;
+        return g;
+    }
+    if (!isAllowedHi4Group(quant_version, default_group)) return error.InvalidHi4Tensor;
+    return default_group;
+}
 
 fn itemName(allocator: std.mem.Allocator, prefix: []const u8, key: []const u8) ![]const u8 {
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, key });
@@ -63,10 +92,11 @@ fn addDirItems(
                 const base = k[0 .. k.len - ".hi4_weight".len];
                 const res = (try dir.getTensor(k)) orelse return error.MissingTensor;
                 const shape = res.meta.shapeSlice();
-                const group = mc.hi4_group_size;
-                if (group != 16 and group != 32) return error.InvalidHi4Tensor;
+                if (shape.len != 2 or shape[1] == 0) return error.InvalidHi4Tensor;
+                const cols = shape[1] * 8;
+                const group = try inferHi4Group(allocator, dir, base, shape[0], cols, mc.hi4_group_size, mc.quant_version);
                 const group_words = group / 8;
-                if (shape.len != 2 or shape[1] == 0 or shape[1] % group_words != 0) return error.InvalidHi4Tensor;
+                if (shape[1] % group_words != 0) return error.InvalidHi4Tensor;
                 try list.append(allocator, .{
                     .dir = dir,
                     .prefix = prefix,
@@ -74,9 +104,22 @@ fn addDirItems(
                     .name = try std.fmt.allocPrint(allocator, "{s}{s}.hi4_sumq", .{ prefix, base }),
                     .kind = .sumq,
                     .rows = shape[0],
-                    .cols = shape[1] * 8,
-                    .group = mc.hi4_group_size,
+                    .cols = cols,
+                    .group = group,
                 });
+                if (mc.quant_version == 2) {
+                    const flags: u32 = (if (mc.hi4_midrise16) @as(u32, 1) else 0) |
+                        (if (mc.hi4_use_asym_zp) @as(u32, 2) else 0);
+                    try list.append(allocator, .{
+                        .dir = dir,
+                        .prefix = prefix,
+                        .key = base,
+                        .name = try std.fmt.allocPrint(allocator, "{s}{s}.hi4_v2_meta", .{ prefix, base }),
+                        .kind = .hi4_v2_meta,
+                        .group = group,
+                        .meta_v2 = .{ 2, flags, mc.hi4_had_block, @intCast(group) },
+                    });
+                }
             } else if (std.mem.endsWith(u8, k, ".hi4_esc_rows")) {
                 const base = k[0 .. k.len - ".hi4_esc_rows".len];
                 const er = (try dir.getTensor(k)) orelse return error.MissingTensor;
@@ -229,6 +272,7 @@ fn validateHi4Items(
     for (items) |item| {
         switch (item.kind) {
             .sumq => stats.sumq_entries += 1,
+            .hi4_v2_meta => {},
             .tensor => {
                 if (std.mem.indexOf(u8, item.key, ".hi4_") == null) {
                     stats.copied_tensors += 1;
@@ -245,15 +289,15 @@ fn validateHi4Items(
                     stats.weight_fields += 1;
                     if (res.meta.ndim != 2 or res.meta.dtype != .i32) return error.InvalidHi4Tensor;
                     const shape = res.meta.shapeSlice();
-                    const group = mc.hi4_group_size;
-                    if (group != 16 and group != 32) return error.InvalidHi4Tensor;
-                    const group_words = group / 8;
-                    if (shape[0] == 0 or shape[1] == 0 or shape[1] % group_words != 0) {
-                        return error.InvalidHi4Tensor;
-                    }
+                    if (shape[0] == 0 or shape[1] == 0) return error.InvalidHi4Tensor;
                     const cols = try std.math.mul(usize, shape[1], 8);
+                    const group = try inferHi4Group(allocator, item.dir, base, shape[0], cols, mc.hi4_group_size, mc.quant_version);
+                    const group_words = group / 8;
+                    if (shape[1] % group_words != 0) return error.InvalidHi4Tensor;
                     if (cols % 128 != 0) return error.InvalidHi4Tensor;
-                    if (mc.hi4_rotation and cols % 128 != 0) return error.InvalidHi4Tensor;
+                    const had_block: usize = if (mc.quant_version == 2) mc.hi4_had_block else 128;
+                    if (had_block != 32 and had_block != 64 and had_block != 128) return error.InvalidHi4Tensor;
+                    if (mc.hi4_rotation and cols % had_block != 0) return error.InvalidHi4Tensor;
 
                     const weight_name = try std.fmt.allocPrint(allocator, "{s}.weight", .{base});
                     if ((try item.dir.getTensor(weight_name)) != null) return error.DuplicateHi4WeightTensor;
@@ -269,8 +313,8 @@ fn validateHi4Items(
 
                     if (mc.hi4_rotation) {
                         const signs_shape = try allocator.alloc(usize, 2);
-                        signs_shape[0] = cols / 128;
-                        signs_shape[1] = 128;
+                        signs_shape[0] = cols / had_block;
+                        signs_shape[1] = had_block;
                         try requireHi4Tensor(allocator, item.dir, base, "hi4_rot_signs", .i8, signs_shape);
                     }
 
@@ -370,6 +414,11 @@ pub fn packLfm3CheckpointAtomicEx(
                 shape = try arena.dupe(usize, &.{ item.rows, item.cols / item.group });
                 byte_len = item.rows * (item.cols / item.group) * 4;
             },
+            .hi4_v2_meta => {
+                dt = .u32;
+                shape = try arena.dupe(usize, &.{4});
+                byte_len = 16;
+            },
         }
         try plan.append(arena, .{ .name = item.name, .dtype = dt, .shape = shape, .byte_len = byte_len });
         id_hasher.update(item.name);
@@ -441,6 +490,13 @@ pub fn packLfm3CheckpointAtomicEx(
                 const buf = try computeSumq(allocator, item);
                 defer allocator.free(buf);
                 try sw.writeNextEntry(item.name, buf);
+            },
+            .hi4_v2_meta => {
+                var buf: [16]u8 = undefined;
+                inline for (0..4) |i| {
+                    std.mem.writeInt(u32, buf[i * 4 ..][0..4], item.meta_v2[i], .little);
+                }
+                try sw.writeNextEntry(item.name, &buf);
             },
         }
     }

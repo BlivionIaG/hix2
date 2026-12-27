@@ -464,6 +464,46 @@ fn uploadEntry(
     return (try arena.allocUpload(device, buf, 256)).va;
 }
 
+pub fn parseHi4V2MetaBytes(raw: []const u8, group: u32, rot_signs_dim1: ?usize, out: *Hi4Mat) !void {
+    if (raw.len != 16) return error.InvalidHi4V2Meta;
+    const ver = std.mem.readInt(u32, raw[0..4], .little);
+    const flags = std.mem.readInt(u32, raw[4..8], .little);
+    const had_block = std.mem.readInt(u32, raw[8..12], .little);
+    const meta_group = std.mem.readInt(u32, raw[12..16], .little);
+    if (ver != 2) return error.UnsupportedHi4Version;
+    if (had_block != 32 and had_block != 64 and had_block != 128) return error.InvalidHi4HadBlock;
+    if (group != 32 and group != 128) return error.UnsupportedHi4Group;
+    if (meta_group != group) return error.InvalidHi4V2Meta;
+    if (rot_signs_dim1) |d1| {
+        if (d1 != had_block) return error.InvalidHi4RotSignsShape;
+    }
+    out.is_v2 = true;
+    out.midrise16 = (flags & HI4V2_FLAG_MIDRISE16) != 0;
+    out.use_asym_zp = (flags & HI4V2_FLAG_ASYM_ZP) != 0;
+    out.had_block = had_block;
+}
+
+pub fn loadHi4V2Meta(
+    allocator: std.mem.Allocator,
+    pack: *const hix2pack.Hix2PackStream,
+    base: []const u8,
+    out: *Hi4Mat,
+) !void {
+    var mbuf: [320]u8 = undefined;
+    const mname = try std.fmt.bufPrint(&mbuf, "{s}.hi4_v2_meta", .{base});
+    const me = pack.getEntry(mname) orelse return;
+    if (me.dtype != .u32 or me.numel() != 4) return error.InvalidHi4V2Meta;
+    const raw = try pack.readEntryAlloc(allocator, mname);
+    defer allocator.free(raw);
+    var signs_buf: [320]u8 = undefined;
+    const sname = try std.fmt.bufPrint(&signs_buf, "{s}.hi4_rot_signs", .{base});
+    const rot_d1: ?usize = if (pack.getEntry(sname)) |se| blk: {
+        const ss = se.shapeSlice();
+        break :blk if (ss.len == 2) ss[1] else return error.InvalidHi4RotSignsShape;
+    } else null;
+    try parseHi4V2MetaBytes(raw, out.group, rot_d1, out);
+}
+
 fn loadHi4Mat(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -536,6 +576,7 @@ fn loadHi4Mat(
         out.esc_scale = try uploadEntry(allocator, device, arena, pack, ecs);
         if (out.n_esc_cols > hi4_max_esc_cols) return error.TooManyHi4EscCols;
     }
+    try loadHi4V2Meta(allocator, pack, base, &out);
     return out;
 }
 
@@ -3566,6 +3607,65 @@ test "lfm3 hi4-v2 fused dispatch selects exact kernel and geometry and gates leg
     try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 64, 384, true));
     h.n_esc_rows = 1;
     try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 64, 512, true));
+}
+
+test "loadHi4V2Meta parses hi4_v2_meta sidecar and gates v2 vs legacy dispatch" {
+    var k: Kernels = undefined;
+    k = std.mem.zeroes(Kernels);
+    k.hi4_v2_act_prep = .{ .handle = null, .name = "act" };
+    k.hi4_v2_gemm_g128 = .{ .handle = null, .name = "g128" };
+    k.hi4_v2_gemm_g128_asym = .{ .handle = null, .name = "g128_asym" };
+    k.hi4_v2_gemm_g128_128x128 = .{ .handle = null, .name = "g128_128x128" };
+    k.hi4_v2_gemm_g32 = .{ .handle = null, .name = "g32" };
+    k.hi4_v2_gemm_g32_asym = .{ .handle = null, .name = "g32_asym" };
+
+    // Build a minimal in-memory Hix2Pack with one hi4-v2 matrix (meta present) and one legacy matrix (meta absent).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pack_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(pack_path);
+    const full_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/hi4_v2_meta.hix2pack", .{pack_path});
+    defer std.testing.allocator.free(full_path);
+
+    var meta_v2_bytes: [16]u8 = undefined;
+    std.mem.writeInt(u32, meta_v2_bytes[0..4], 2, .little);
+    std.mem.writeInt(u32, meta_v2_bytes[4..8], HI4V2_FLAG_MIDRISE16 | HI4V2_FLAG_ASYM_ZP, .little);
+    std.mem.writeInt(u32, meta_v2_bytes[8..12], 64, .little);
+    std.mem.writeInt(u32, meta_v2_bytes[12..16], 128, .little);
+    const signs_bytes: [256]u8 = @splat(1);
+    const items = [_]hix2pack.PackWriteItem{
+        .{ .name = "v2.hi4_rot_signs", .dtype = .i8, .shape = &.{ 4, 64 }, .bytes = &signs_bytes },
+        .{ .name = "v2.hi4_v2_meta", .dtype = .u32, .shape = &.{4}, .bytes = &meta_v2_bytes },
+        .{ .name = "legacy.hi4_rot_signs", .dtype = .i8, .shape = &.{ 2, 128 }, .bytes = &signs_bytes },
+    };
+    _ = try hix2pack.writePackFile(std.testing.allocator, full_path, .{ .hidden_size = 256, .num_layers = 1, .vocab_size = 32 }, &items);
+
+    var pack = try hix2pack.Hix2PackStream.open(std.testing.allocator, full_path);
+    defer pack.deinit();
+
+    var h_v2 = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 128 };
+    try loadHi4V2Meta(std.testing.allocator, &pack, "v2", &h_v2);
+    try std.testing.expect(h_v2.is_v2);
+    try std.testing.expect(h_v2.midrise16);
+    try std.testing.expect(h_v2.use_asym_zp);
+    try std.testing.expectEqual(@as(u32, 64), h_v2.had_block);
+    try std.testing.expect(Runner.canUseHi4V2Fused(&k, h_v2, 64, 256, true));
+    try std.testing.expectEqualStrings("g128_asym", Runner.selectHi4V2GemmKernel(&k, h_v2, 64, true).?.kern.name);
+
+    // Absent sidecar keeps legacy defaults (v0/v1 path untouched).
+    var h_leg = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 32 };
+    try loadHi4V2Meta(std.testing.allocator, &pack, "legacy", &h_leg);
+    try std.testing.expect(!h_leg.is_v2);
+    try std.testing.expect(!h_leg.midrise16);
+    try std.testing.expect(!h_leg.use_asym_zp);
+    try std.testing.expectEqual(@as(u32, 128), h_leg.had_block);
+    try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h_leg, 64, 256, true));
+
+    // Reject mismatched group / invalid had_block / mismatched rot_signs dim.
+    var bad_out = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 32 };
+    try std.testing.expectError(error.InvalidHi4V2Meta, parseHi4V2MetaBytes(&meta_v2_bytes, 32, 64, &bad_out));
+    bad_out.group = 128;
+    try std.testing.expectError(error.InvalidHi4RotSignsShape, parseHi4V2MetaBytes(&meta_v2_bytes, 128, 128, &bad_out));
 }
 
 test {

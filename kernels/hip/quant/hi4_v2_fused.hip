@@ -259,7 +259,7 @@ struct Hi4V2GemmTile {
         G_CPTR(uint32_t) aq = reinterpret_cast<G_CPTR(uint32_t)>(p.aq_va);
         G_CPTR(uint8_t) s2_g = reinterpret_cast<G_CPTR(uint8_t)>(p.s2_va);
         G_CPTR(uint32_t) ss_g = reinterpret_cast<G_CPTR(uint32_t)>(p.sa_sum_va);
-        G_CPTR(int16_t) sumq_g = reinterpret_cast<G_CPTR(int16_t)>(p.sumq_va);
+        G_CPTR(int32_t) sumq_g = reinterpret_cast<G_CPTR(int32_t)>(p.sumq_va);
         G_CPTR(uint16_t) zp_g = reinterpret_cast<G_CPTR(uint16_t)>(p.zp_va);
 
         for (uint32_t idx = tid; idx < BN * CH; idx += 256u) {
@@ -487,7 +487,7 @@ struct Hi4V2GemmTile<BM, BN, G, ASYM, true> {
         ScaleBuf& sc) {
         G_CPTR(uint8_t) s2_g = reinterpret_cast<G_CPTR(uint8_t)>(p.s2_va);
         G_CPTR(uint32_t) ss_g = reinterpret_cast<G_CPTR(uint32_t)>(p.sa_sum_va);
-        G_CPTR(int16_t) sumq_g = reinterpret_cast<G_CPTR(int16_t)>(p.sumq_va);
+        G_CPTR(int32_t) sumq_g = reinterpret_cast<G_CPTR(int32_t)>(p.sumq_va);
         G_CPTR(uint16_t) zp_g = reinterpret_cast<G_CPTR(uint16_t)>(p.zp_va);
         const uint32_t g0 = (G == 128u) ? (k0 >> 4) : (k0 >> 2);
 

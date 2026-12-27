@@ -167,6 +167,7 @@ fn loadHi4Mat(
         out.esc_scale = try uploadEntry(allocator, device, arena, pack, ecs);
         if (out.n_esc_cols > runner.hi4_max_esc_cols) return error.TooManyHi4EscCols;
     }
+    try runner.loadHi4V2Meta(allocator, pack, base, &out);
     return out;
 }
 

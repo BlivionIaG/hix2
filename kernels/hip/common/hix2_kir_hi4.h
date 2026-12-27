@@ -48,7 +48,7 @@ struct Hix2Hi4V2GemmArgs {
     uint64_t wq_va;         // const uint32_t[N, K/8] (16B aligned)
     uint64_t s1_va;         // const __half[N] per-row fp16 scale
     uint64_t s2_va;         // const uint8_t[N, K/G] per-(row, g) E4M3FN scale
-    uint64_t sumq_va;       // const int16_t[N, K/G] sum of signed int4 codes (for ASYM_ZP)
+    uint64_t sumq_va;       // const int32_t[N, K/G] sum of signed int4 codes (for ASYM_ZP)
     uint64_t x_out_va;      // const __half[M, K_out] pre-FWHT outliers (or 0)
     uint64_t esc_cw8_va;    // const int8_t[N, K_out] outlier weights (or 0)
     uint64_t esc_cs_va;     // const __half[K_out] outlier scales (or 0)
