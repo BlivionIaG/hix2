@@ -21,6 +21,7 @@ const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const hi4_dequant = @import("../../loader/hi4_dequant.zig");
 
 const C = cfgm.Lfm3Config;
 const lfm3_pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -502,6 +503,16 @@ pub fn loadHi4V2Meta(
         break :blk if (ss.len == 2) ss[1] else return error.InvalidHi4RotSignsShape;
     } else null;
     try parseHi4V2MetaBytes(raw, out.group, rot_d1, out);
+    // Validate hi4_esc_cols strictly ascending and in [0, k) for hi4-v2's wave-range shortcut.
+    if (out.n_esc_cols > 0) {
+        var ecbuf: [320]u8 = undefined;
+        const ecname = try std.fmt.bufPrint(&ecbuf, "{s}.hi4_esc_cols", .{base});
+        const ec_entry = pack.getEntry(ecname) orelse return error.InvalidHi4EscCols;
+        if (ec_entry.dtype != .i32) return error.InvalidHi4EscCols;
+        const ec_raw = try pack.readEntryAlloc(allocator, ecname);
+        defer allocator.free(ec_raw);
+        try hi4_dequant.validateEscColsBytes(ec_raw, out.k);
+    }
 }
 
 fn loadHi4Mat(
@@ -3693,6 +3704,27 @@ test "loadHi4V2Meta parses hi4_v2_meta sidecar and gates v2 vs legacy dispatch" 
     var bad_out = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 32 };
     try std.testing.expectError(error.InvalidHi4V2Meta, parseHi4V2MetaBytes(&meta_v2_bytes, 32, 64, &bad_out));
     bad_out.group = 128;
+    // Reject unsorted/duplicate/out-of-bounds hi4_esc_cols on load (v2 wave-range shortcut requires ascending).
+    bad_out.group = 128;
+    var ok_cols: [8]u8 = undefined;
+    std.mem.writeInt(i32, ok_cols[0..4], 4, .little);
+    std.mem.writeInt(i32, ok_cols[4..8], 300, .little);
+    try hi4_dequant.validateEscColsBytes(&ok_cols, 512);
+    var unsorted_cols: [8]u8 = undefined;
+    std.mem.writeInt(i32, unsorted_cols[0..4], 300, .little);
+    std.mem.writeInt(i32, unsorted_cols[4..8], 4, .little);
+    try std.testing.expectError(error.UnsortedHi4EscCols, hi4_dequant.validateEscColsBytes(&unsorted_cols, 512));
+    var dup_cols: [8]u8 = undefined;
+    std.mem.writeInt(i32, dup_cols[0..4], 4, .little);
+    std.mem.writeInt(i32, dup_cols[4..8], 4, .little);
+    try std.testing.expectError(error.UnsortedHi4EscCols, hi4_dequant.validateEscColsBytes(&dup_cols, 512));
+    var oob_cols: [8]u8 = undefined;
+    std.mem.writeInt(i32, oob_cols[0..4], 4, .little);
+    std.mem.writeInt(i32, oob_cols[4..8], 512, .little);
+    try std.testing.expectError(error.InvalidHi4EscCols, hi4_dequant.validateEscColsBytes(&oob_cols, 512));
+    var neg_cols: [4]u8 = undefined;
+    std.mem.writeInt(i32, neg_cols[0..4], -1, .little);
+    try std.testing.expectError(error.InvalidHi4EscCols, hi4_dequant.validateEscColsBytes(&neg_cols, 512));
     try std.testing.expectError(error.InvalidHi4RotSignsShape, parseHi4V2MetaBytes(&meta_v2_bytes, 128, 128, &bad_out));
 }
 

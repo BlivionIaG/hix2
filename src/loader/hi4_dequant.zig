@@ -72,6 +72,20 @@ fn i32At(bytes: []const u8, idx: usize) i32 {
     return std.mem.readInt(i32, bytes[idx * 4 ..][0..4], .little);
 }
 
+/// Validates that `hi4_esc_cols` (`int32[k_out]`) is strictly ascending and in `[0, cols)`.
+/// Required by `hi4.md` §2.3 and relied on by the wave-range shortcut in `hi4_v2_fused.hip`.
+pub fn validateEscColsBytes(raw: []const u8, cols: usize) !void {
+    if (raw.len % 4 != 0) return error.InvalidHi4EscCols;
+    const n = raw.len / 4;
+    var prev: i32 = -1;
+    for (0..n) |i| {
+        const c = i32At(raw, i);
+        if (c < 0 or @as(usize, @intCast(c)) >= cols) return error.InvalidHi4EscCols;
+        if (i > 0 and c <= prev) return error.UnsortedHi4EscCols;
+        prev = c;
+    }
+}
+
 /// E4M3FN: 1 sign, 4 exponent, 3 mantissa; bias 7, the only NaN is 0x7F/0xFF.
 pub fn e4m3ToF32(b: u8) f32 {
     const neg = (b & 0x80) != 0;

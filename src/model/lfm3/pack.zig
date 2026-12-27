@@ -318,6 +318,12 @@ fn validateHi4Items(
                         try requireHi4Tensor(allocator, item.dir, base, "hi4_rot_signs", .i8, signs_shape);
                     }
 
+                    const esc_cols_name = try std.fmt.allocPrint(allocator, "{s}.hi4_esc_cols", .{base});
+                    if (try item.dir.getTensor(esc_cols_name)) |ec| {
+                        if (ec.meta.dtype != .i32 or ec.meta.ndim != 1) return error.InvalidHi4EscCols;
+                        try hi4_dequant.validateEscColsBytes(ec.bytes, cols);
+                    }
+
                     stats.quantized_layers += 1;
                     stats.weights = try std.math.add(
                         u64,
