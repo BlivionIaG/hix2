@@ -466,14 +466,16 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
                     const uint32_t lr = idx >> 2;
                     const uint32_t cg = idx & 3u;
                     const uint32_t row = row0 + lr;
-                    const uint4 v = (row < p.ns && kv0 + cg < k_v4) ? wq4[static_cast<uint64_t>(row) * k_v4 + kv0 + cg] : make_uint4(0u, 0u, 0u, 0u);
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (row < p.ns && kv0 + cg < k_v4) v = wq4[static_cast<uint64_t>(row) * k_v4 + kv0 + cg];
                     *reinterpret_cast<uint4*>(&sw[lr * WPAD + cg * 4u]) = v;
                 }
                 {
                     const uint32_t lt = tid >> 2;
                     const uint32_t cg = tid & 3u;
                     const uint32_t tok = tok0 + lt;
-                    const uint4 v = (tok < p.M && kv0 + cg < k_v4) ? aq4[static_cast<uint64_t>(tok) * k_v4 + kv0 + cg] : make_uint4(0u, 0u, 0u, 0u);
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (tok < p.M && kv0 + cg < k_v4) v = aq4[static_cast<uint64_t>(tok) * k_v4 + kv0 + cg];
                     *reinterpret_cast<uint4*>(&sa[lt * APAD + cg * 4u]) = v;
                 }
             } else {
