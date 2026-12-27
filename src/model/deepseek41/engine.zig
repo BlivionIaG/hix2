@@ -1692,14 +1692,19 @@ pub const DeepSeek41Engine = struct {
         self.rn.spotlight = null;
         defer self.rn.spotlight = null;
         defer if (gpu_idle) {
+            var reset_ok = true;
             for (0..n_ranks) |ri| {
                 if (sl.kv.ranks[ri].kv_stream) |*ks| {
-                    ks.resetAll() catch {};
+                    ks.resetAll() catch {
+                        reset_ok = false;
+                    };
                 }
             }
-            sl.processed_pos = 0;
-            sl.ngram.reset();
-            sl.history.clearRetainingCapacity();
+            if (reset_ok) {
+                sl.processed_pos = 0;
+                sl.ngram.reset();
+                sl.history.clearRetainingCapacity();
+            }
         };
         errdefer {
             if (n_ranks > 1) {
@@ -1907,8 +1912,12 @@ pub const DeepSeek41Engine = struct {
                         req.line_entries,
                         req.line_weights,
                     );
-                    allocator.free(token_scores);
-                    token_scores = scored.token_scores;
+                    if (sidecar_mlp) {
+                        allocator.free(token_scores);
+                        token_scores = scored.token_scores;
+                    } else {
+                        allocator.free(scored.token_scores);
+                    }
                     line_scores = scored.line_scores;
                 }
                 q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores, .head_scores = head_scores };
