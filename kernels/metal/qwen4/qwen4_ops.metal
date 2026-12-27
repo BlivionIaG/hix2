@@ -1190,6 +1190,173 @@ kernel void hix2_qwen4_qsa_idx_topk_f16(
 // 6. MoE Router & Combine
 // -----------------------------------------------------------------------------
 
+static inline float q4_dot_f16_u4_or_scalar(
+    const device uint16_t* x_row,
+    const device uint16_t* w_row,
+    uint H,
+    uint lane) {
+    float acc = 0.0f;
+    if ((H & 7u) == 0u && (((uint64_t(x_row) | uint64_t(w_row)) & 15ull) == 0ull)) {
+        const uint nv4 = H >> 3;
+        const device uint4* x4 = reinterpret_cast<const device uint4*>(x_row);
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+        for (uint i = lane; i < nv4; i += 32u) {
+            acc = hix2_dot_u4_f16(x4[i], w4[i], acc);
+        }
+        return simd_sum(acc);
+    }
+    for (uint i = lane; i < H; i += 32u) {
+        acc = fma(hix2_h_bits2f(x_row[i]), hix2_h_bits2f(w_row[i]), acc);
+    }
+    return simd_sum(acc);
+}
+
+static inline void q4_router_select_wave32(
+    const device float* logits_row,
+    device uint32_t* oids,
+    device float* owts,
+    uint ne,
+    uint top_k,
+    uint norm_topk_prob,
+    uint lane) {
+    // Up to 512 experts -> max 16 floats/lane in registers (zero TG mem, zero barriers!).
+    float vals[16];
+    float mx = -1.0e30f;
+    #pragma unroll
+    for (uint j = 0u; j < 16u; ++j) {
+        const uint e = j * 32u + lane;
+        const float v = (e < ne) ? logits_row[e] : -1.0e30f;
+        vals[j] = v;
+        mx = max(mx, v);
+    }
+    mx = simd_max(mx);
+    float sum_e = 0.0f;
+    #pragma unroll
+    for (uint j = 0u; j < 16u; ++j) {
+        const uint e = j * 32u + lane;
+        const float p = (e < ne) ? exp(vals[j] - mx) : 0.0f;
+        vals[j] = p;
+        sum_e += p;
+    }
+    const float inv_s = 1.0f / max(simd_sum(sum_e), 1.0e-30f);
+    #pragma unroll
+    for (uint j = 0u; j < 16u; ++j) {
+        vals[j] *= inv_s;
+    }
+
+    float sel_sum = 0.0f;
+    for (uint k = 0u; k < top_k; ++k) {
+        float best_v = -1.0f;
+        uint best_i = 0xFFFFFFFFu;
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint e = j * 32u + lane;
+            if (e < ne && (vals[j] > best_v || (vals[j] == best_v && e < best_i))) {
+                best_v = vals[j];
+                best_i = e;
+            }
+        }
+        const float g_max = simd_max(best_v);
+        const uint cand_i = (best_v == g_max) ? best_i : 0xFFFFFFFFu;
+        const uint win_i = simd_min(cand_i);
+        if (lane == 0u) {
+            oids[k] = win_i;
+            owts[k] = g_max;
+        }
+        sel_sum += g_max;
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) {
+            if (j * 32u + lane == win_i) vals[j] = -2.0f;
+        }
+    }
+    if ((norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u && sel_sum > 0.0f && lane == 0u) {
+        const float inv_sel = 1.0f / sel_sum;
+        for (uint k = 0u; k < top_k; ++k) owts[k] *= inv_sel;
+    }
+}
+
+kernel void hix2_qwen4_router_logits_f32(
+    constant Hix2Qwen4RouterLogitsArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint e = bg.x * 8u + wave;
+    const uint m_base = bg.y * 4u;
+    if (e >= args.num_experts || m_base >= args.m_tokens) return;
+    const uint rem_m = min(4u, args.m_tokens - m_base);
+    const uint H = args.hidden_size;
+    const device uint16_t* gw = reinterpret_cast<const device uint16_t*>(args.gate_w_va) + uint64_t(e) * H;
+    const device uint16_t* x_base = reinterpret_cast<const device uint16_t*>(args.x_va) + uint64_t(m_base) * H;
+    device float* out = reinterpret_cast<device float*>(args.out_logits_va);
+
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if ((H & 7u) == 0u && (((uint64_t(x_base) | uint64_t(gw)) & 15ull) == 0ull)) {
+        const uint nv4 = H >> 3;
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(gw);
+        if (rem_m == 1u) {
+            const device uint4* x4 = reinterpret_cast<const device uint4*>(x_base);
+            float a0 = 0.0f, a1 = 0.0f;
+            uint i = lane;
+            for (; i + 32u < nv4; i += 64u) {
+                a0 = hix2_dot_u4_f16(x4[i], w4[i], a0);
+                a1 = hix2_dot_u4_f16(x4[i + 32u], w4[i + 32u], a1);
+            }
+            for (; i < nv4; i += 32u) {
+                a0 = hix2_dot_u4_f16(x4[i], w4[i], a0);
+            }
+            acc[0] = a0 + a1;
+        } else {
+            for (uint i = lane; i < nv4; i += 32u) {
+                const uint4 wv = w4[i];
+                for (uint mm = 0u; mm < rem_m; ++mm) {
+                    const device uint4* xm = reinterpret_cast<const device uint4*>(x_base + uint64_t(mm) * H);
+                    acc[mm] = hix2_dot_u4_f16(xm[i], wv, acc[mm]);
+                }
+            }
+        }
+    } else {
+        for (uint i = lane; i < H; i += 32u) {
+            const float wv = hix2_h_bits2f(gw[i]);
+            for (uint mm = 0u; mm < rem_m; ++mm) {
+                acc[mm] = fma(hix2_h_bits2f(x_base[uint64_t(mm) * H + i]), wv, acc[mm]);
+            }
+        }
+    }
+    for (uint mm = 0u; mm < rem_m; ++mm) {
+        const float tot = simd_sum(acc[mm]);
+        if (lane == 0u) out[uint64_t(m_base + mm) * args.num_experts + e] = tot;
+    }
+}
+
+kernel void hix2_qwen4_router_select_f32(
+    constant Hix2Qwen4RouterSelectArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = bg.x;
+    if (t >= args.m_tokens || args.num_experts == 0u || args.num_experts > 512u ||
+        args.top_k == 0u || args.top_k > args.num_experts) return;
+    const device float* lrow = reinterpret_cast<const device float*>(args.logits_va) + uint64_t(t) * args.num_experts;
+    device uint32_t* oids = reinterpret_cast<device uint32_t*>(args.out_ids_va) + uint64_t(t) * args.top_k;
+    device float* owts = reinterpret_cast<device float*>(args.out_weights_va) + uint64_t(t) * args.top_k;
+    q4_router_select_wave32(lrow, oids, owts, args.num_experts, args.top_k, args.norm_topk_prob, tid & 31u);
+}
+
+kernel void hix2_qwen4_router_select_batch_f32(
+    constant Hix2Qwen4RouterSelectArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint t = bg.x * 4u + wave;
+    if (t >= args.m_tokens || args.num_experts == 0u || args.num_experts > 512u ||
+        args.top_k == 0u || args.top_k > args.num_experts) return;
+    const device float* lrow = reinterpret_cast<const device float*>(args.logits_va) + uint64_t(t) * args.num_experts;
+    device uint32_t* oids = reinterpret_cast<device uint32_t*>(args.out_ids_va) + uint64_t(t) * args.top_k;
+    device float* owts = reinterpret_cast<device float*>(args.out_weights_va) + uint64_t(t) * args.top_k;
+    q4_router_select_wave32(lrow, oids, owts, args.num_experts, args.top_k, args.norm_topk_prob, lane);
+}
+
 kernel void hix2_qwen4_router_topk8_f32(
     constant Hix2Qwen4RouterTopk8Args& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
@@ -1204,44 +1371,60 @@ kernel void hix2_qwen4_router_topk8_f32(
     const device uint16_t* x_row = reinterpret_cast<const device uint16_t*>(args.x_va) + uint64_t(t) * H;
     const device uint16_t* gw_base = reinterpret_cast<const device uint16_t*>(args.gate_w_va);
     for (uint e = wave; e < ne; e += 8u) {
-        const device uint16_t* gw = gw_base + uint64_t(e) * H;
-        float acc = 0.0f;
-        for (uint i = lane; i < H; i += 32u) {
-            acc += hix2_h_bits2f(x_row[i]) * hix2_h_bits2f(gw[i]);
-        }
-        acc = simd_sum(acc);
+        const float acc = q4_dot_f16_u4_or_scalar(x_row, gw_base + uint64_t(e) * H, H, lane);
         if (lane == 0u) s_logits[e] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
+    if (wave == 0u) {
+        float vals[16];
         float mx = -1.0e30f;
-        for (uint e = 0u; e < ne; ++e) mx = max(mx, s_logits[e]);
-        float sum_e = 0.0f;
-        for (uint e = 0u; e < ne; ++e) {
-            s_logits[e] = exp(s_logits[e] - mx);
-            sum_e += s_logits[e];
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint e = j * 32u + lane;
+            const float v = (e < ne) ? s_logits[e] : -1.0e30f;
+            vals[j] = v;
+            mx = max(mx, v);
         }
-        const float inv_s = 1.0f / max(sum_e, 1.0e-30f);
-        for (uint e = 0u; e < ne; ++e) s_logits[e] *= inv_s;
+        mx = simd_max(mx);
+        float sum_e = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint e = j * 32u + lane;
+            const float p = (e < ne) ? exp(vals[j] - mx) : 0.0f;
+            vals[j] = p;
+            sum_e += p;
+        }
+        const float inv_s = 1.0f / max(simd_sum(sum_e), 1.0e-30f);
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) vals[j] *= inv_s;
 
         device uint32_t* oids = reinterpret_cast<device uint32_t*>(args.out_ids_va) + uint64_t(t) * args.top_k;
         device float* owts = reinterpret_cast<device float*>(args.out_weights_va) + uint64_t(t) * args.top_k;
         float sel_sum = 0.0f;
         for (uint k = 0u; k < args.top_k; ++k) {
-            uint best_i = 0u;
             float best_v = -1.0f;
-            for (uint e = 0u; e < ne; ++e) {
-                if (s_logits[e] > best_v) {
-                    best_v = s_logits[e];
+            uint best_i = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint j = 0u; j < 16u; ++j) {
+                const uint e = j * 32u + lane;
+                if (e < ne && (vals[j] > best_v || (vals[j] == best_v && e < best_i))) {
+                    best_v = vals[j];
                     best_i = e;
                 }
             }
-            oids[k] = best_i;
-            owts[k] = best_v;
-            sel_sum += best_v;
-            s_logits[best_i] = -2.0f;
+            const float g_max = simd_max(best_v);
+            const uint win_i = simd_min((best_v == g_max) ? best_i : 0xFFFFFFFFu);
+            if (lane == 0u) {
+                oids[k] = win_i;
+                owts[k] = g_max;
+            }
+            sel_sum += g_max;
+            #pragma unroll
+            for (uint j = 0u; j < 16u; ++j) {
+                if (j * 32u + lane == win_i) vals[j] = -2.0f;
+            }
         }
-        if ((args.norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u && sel_sum > 0.0f) {
+        if ((args.norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u && sel_sum > 0.0f && lane == 0u) {
             const float inv_sel = 1.0f / sel_sum;
             for (uint k = 0u; k < args.top_k; ++k) owts[k] *= inv_sel;
         }
@@ -1259,16 +1442,62 @@ kernel void hix2_qwen4_moe_combine_f16(
     const uint K = args.top_k;
     const device uint16_t* x_row = reinterpret_cast<const device uint16_t*>(args.x_va) + uint64_t(t) * H;
     const device uint16_t* sg_w = reinterpret_cast<const device uint16_t*>(args.shared_gate_w_va);
-    float dot_sg = 0.0f;
-    for (uint i = tid; i < H; i += 256u) {
-        dot_sg += hix2_h_bits2f(x_row[i]) * hix2_h_bits2f(sg_w[i]);
-    }
-    const float sg = 1.0f / (1.0f + exp(-hix2_metal::kir_metal_block_sum_f32<256>(dot_sg, tid, s_red)));
     const device uint16_t* routed = reinterpret_cast<const device uint16_t*>(args.routed_outs_va) + uint64_t(t) * K * H;
     const device uint16_t* shared = reinterpret_cast<const device uint16_t*>(args.shared_out_va) + uint64_t(t) * H;
     const bool has_rw = (args.router_wts_va != 0ull);
     const device float* rw = has_rw ? (reinterpret_cast<const device float*>(args.router_wts_va) + uint64_t(t) * K) : nullptr;
     device uint16_t* out = reinterpret_cast<device uint16_t*>(args.out_va) + uint64_t(t) * H;
+
+    const bool vec_ok = ((H & 7u) == 0u) &&
+        (((uint64_t(x_row) | uint64_t(sg_w) | uint64_t(routed) | uint64_t(shared) | uint64_t(out)) & 15ull) == 0ull);
+    if (vec_ok) {
+        const uint nv4 = H >> 3;
+        const device uint4* x4 = reinterpret_cast<const device uint4*>(x_row);
+        const device uint4* sgw4 = reinterpret_cast<const device uint4*>(sg_w);
+        float dot_sg = 0.0f;
+        for (uint i = tid; i < nv4; i += 256u) {
+            dot_sg = hix2_dot_u4_f16(x4[i], sgw4[i], dot_sg);
+        }
+        const float sg = 1.0f / (1.0f + exp(-hix2_metal::kir_metal_block_sum_f32<256>(dot_sg, tid, s_red)));
+        const device uint4* sh4 = reinterpret_cast<const device uint4*>(shared);
+        const device uint4* rt4 = reinterpret_cast<const device uint4*>(routed);
+        device uint4* out4 = reinterpret_cast<device uint4*>(out);
+        for (uint i = tid; i < nv4; i += 256u) {
+            const uint4 sv = sh4[i];
+            float a0, a1, a2, a3, a4, a5, a6, a7;
+            hix2_unpack_h2_word(sv.x, a0, a1);
+            hix2_unpack_h2_word(sv.y, a2, a3);
+            hix2_unpack_h2_word(sv.z, a4, a5);
+            hix2_unpack_h2_word(sv.w, a6, a7);
+            a0 *= sg; a1 *= sg; a2 *= sg; a3 *= sg;
+            a4 *= sg; a5 *= sg; a6 *= sg; a7 *= sg;
+            for (uint k = 0u; k < K; ++k) {
+                const float w = has_rw ? rw[k] : 1.0f;
+                const uint4 rv = rt4[uint64_t(k) * nv4 + i];
+                float r0, r1, r2, r3, r4, r5, r6, r7;
+                hix2_unpack_h2_word(rv.x, r0, r1);
+                hix2_unpack_h2_word(rv.y, r2, r3);
+                hix2_unpack_h2_word(rv.z, r4, r5);
+                hix2_unpack_h2_word(rv.w, r6, r7);
+                a0 = fma(w, r0, a0); a1 = fma(w, r1, a1);
+                a2 = fma(w, r2, a2); a3 = fma(w, r3, a3);
+                a4 = fma(w, r4, a4); a5 = fma(w, r5, a5);
+                a6 = fma(w, r6, a6); a7 = fma(w, r7, a7);
+            }
+            out4[i] = uint4(
+                hix2_pack_h2_bits(a0, a1),
+                hix2_pack_h2_bits(a2, a3),
+                hix2_pack_h2_bits(a4, a5),
+                hix2_pack_h2_bits(a6, a7));
+        }
+        return;
+    }
+
+    float dot_sg = 0.0f;
+    for (uint i = tid; i < H; i += 256u) {
+        dot_sg += hix2_h_bits2f(x_row[i]) * hix2_h_bits2f(sg_w[i]);
+    }
+    const float sg = 1.0f / (1.0f + exp(-hix2_metal::kir_metal_block_sum_f32<256>(dot_sg, tid, s_red)));
     for (uint i = tid; i < H; i += 256u) {
         float acc = sg * hix2_h_bits2f(shared[i]);
         for (uint k = 0u; k < K; ++k) {
