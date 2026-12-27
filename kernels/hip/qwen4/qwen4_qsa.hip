@@ -604,9 +604,14 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
 
     using br1_f32x8 = float __attribute__((ext_vector_type(8)));
     using br1_f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+    using br1_i32x4 = int32_t __attribute__((ext_vector_type(4)));
+    using br1_i32x8 = int32_t __attribute__((ext_vector_type(8)));
     using br1_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
     auto br1_wmma = [](br1_f16x16 a, br1_f16x16 b, br1_f32x8 c) -> br1_f32x8 {
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    };
+    auto br1_wmma_i8 = [](br1_i32x4 a, br1_i32x4 b, br1_i32x8 c) -> br1_i32x8 {
+        return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
     };
     auto br1_pack16 = [](br1_u32x4 lo, br1_u32x4 hi) -> br1_f16x16 {
         uint32_t tmp[8] = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
@@ -632,11 +637,13 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
         };
     };
 
-    __shared__ uint16_t sQ[8][256];     // 4 KiB
+    __shared__ uint16_t sQ[8][272];     // 4.25 KiB (272=16B-aligned, 4-bank shift)
+    __shared__ int8_t   sQi8[8][272];   // 2.13 KiB (exact per-32 symmetric i8 Q for WMMA_i8 KQ)
+    __shared__ float    sQsc[8][8];     // 256 B
     __shared__ float    sQsum[8][8];    // 256 B
-    __shared__ uint8_t  sK8[16][256];   // 4 KiB
+    __shared__ uint8_t  sK8[16][272];   // 4.25 KiB (+16B pad eliminates 16-way LDS bank conflicts)
     __shared__ uint32_t sKmeta[16][8];  // 512 B
-    __shared__ uint8_t  sV8[16][256];   // 4 KiB
+    __shared__ uint8_t  sV8[16][272];   // 4.25 KiB (+16B pad eliminates 16-way LDS bank conflicts)
     __shared__ uint32_t sVmeta[16][8];  // 512 B
     __shared__ uint16_t sP[8][16];      // 256 B
     __shared__ float    sSc[4][8][16];  // 2 KiB
@@ -656,12 +663,24 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
     if (tid < 64u) {
         const uint32_t g = tid >> 3;
         const uint32_t grp = tid & 7u;
-        float qs = 0.0f;
+        float qs = 0.0f, mx = 0.0f;
         #pragma unroll
         for (uint32_t d = 0u; d < 32u; ++d) {
-            qs += __half2float(*reinterpret_cast<const __half*>(&sQ[g][grp * 32u + d]));
+            const float qv = __half2float(*reinterpret_cast<const __half*>(&sQ[g][grp * 32u + d]));
+            qs += qv;
+            mx = fmaxf(mx, fabsf(qv));
         }
         sQsum[g][grp] = qs;
+        const float scq = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+        const float inv = __builtin_amdgcn_rcpf(scq);
+        sQsc[g][grp] = scq;
+        #pragma unroll
+        for (uint32_t d = 0u; d < 32u; ++d) {
+            const float qv = __half2float(*reinterpret_cast<const __half*>(&sQ[g][grp * 32u + d]));
+            int qi = __float2int_rn(qv * inv);
+            qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
+            sQi8[g][grp * 32u + d] = static_cast<int8_t>(qi);
+        }
     }
     __syncthreads();
 
@@ -744,15 +763,13 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
         #pragma unroll
         for (int grp = 0; grp < 2; ++grp) {
             const uint32_t d0 = d_base + static_cast<uint32_t>(grp) * 32u;
-            br1_f32x8 a = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            br1_i32x8 a = {0,0,0,0,0,0,0,0};
             #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const uint32_t dk = d0 + static_cast<uint32_t>(kk) * 16u;
-                const uint2 k_lo = *reinterpret_cast<const uint2*>(&sK8[col][dk]);
-                const uint2 k_hi = *reinterpret_cast<const uint2*>(&sK8[col][dk + 8u]);
-                const br1_f16x16 kf = br1_pack16(br1_i8x8_to_f16x8(k_lo), br1_i8x8_to_f16x8(k_hi));
-                const br1_f16x16 qf = *reinterpret_cast<const br1_f16x16*>(&sQ[q_row][dk]);
-                a = br1_wmma(qf, kf, a);
+                const br1_i32x4 qv = *reinterpret_cast<const br1_i32x4*>(&sQi8[q_row][dk]);
+                const br1_i32x4 kv = *reinterpret_cast<const br1_i32x4*>(&sK8[col][dk]);
+                a = br1_wmma_i8(qv, kv, a);
             }
             const uint32_t meta = sKmeta[col][wave * 2u + static_cast<uint32_t>(grp)];
             const uint16_t ksc_h = static_cast<uint16_t>(meta & 0xffffu);
@@ -762,7 +779,10 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const uint32_t gr = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
-                if (gr < 8u) s_part[e] += a[e] * ksc + sQsum[gr][wave * 2u + static_cast<uint32_t>(grp)] * kzp;
+                if (gr < 8u) {
+                    const uint32_t g_idx = wave * 2u + static_cast<uint32_t>(grp);
+                    s_part[e] += static_cast<float>(a[e]) * (sQsc[gr][g_idx] * ksc) + sQsum[gr][g_idx] * kzp;
+                }
             }
         }
         #pragma unroll
