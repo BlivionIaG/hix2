@@ -583,7 +583,12 @@ pub fn main(init: std.process.Init) !void {
                     0 => " ecc=off",
                     else => "",
                 };
-                try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}{s}\n", .{
+                const vcn_suffix: []const u8 = switch (telemetry.queryDrmVcnEnabled(topo.gpus[0].drm_render_minor) orelse 2) {
+                    1 => " vcn=on",
+                    0 => " vcn=off",
+                    else => "",
+                };
+                try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}{s}{s}\n", .{
                     @tagName(cli.backend_kind),
                     active_arch,
                     cli.gpu_idx,
@@ -591,16 +596,23 @@ pub fn main(init: std.process.Init) !void {
                     topo.gpus[0].drm_render_minor,
                     topo.gpus[0].simd_count,
                     ecc_suffix,
+                    vcn_suffix,
                 });
             }
         } else {
             try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
             var ecc_known: usize = 0;
             var ecc_on: usize = 0;
+            var vcn_known: usize = 0;
+            var vcn_on: usize = 0;
             for (0..topo.num_gpus) |r| {
                 if (telemetry.queryDrmEccEnabled(topo.gpus[r].drm_render_minor)) |e| {
                     ecc_known += 1;
                     if (e != 0) ecc_on += 1;
+                }
+                if (telemetry.queryDrmVcnEnabled(topo.gpus[r].drm_render_minor)) |v| {
+                    vcn_known += 1;
+                    if (v != 0) vcn_on += 1;
                 }
                 try out.print("{d}(id={d},bus=0x{x}){s}", .{
                     gpu_list[r],
@@ -616,6 +628,15 @@ pub fn main(init: std.process.Init) !void {
                     try out.print(" ecc=off", .{});
                 } else {
                     try out.print(" ecc={d}/{d}", .{ ecc_on, ecc_known });
+                }
+            }
+            if (vcn_known > 0) {
+                if (vcn_on == vcn_known) {
+                    try out.print(" vcn=on", .{});
+                } else if (vcn_on == 0) {
+                    try out.print(" vcn=off", .{});
+                } else {
+                    try out.print(" vcn={d}/{d}", .{ vcn_on, vcn_known });
                 }
             }
             try out.print("\n", .{});

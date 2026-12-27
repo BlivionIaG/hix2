@@ -1598,6 +1598,7 @@ fn appendGpuTelemetryPrometheus(
     try appendScalarGpuGauge(allocator, out, "hix2_gpu_pcie_link_width", gpus, "pcie_link_width", "{d}");
     try appendScalarGpuGauge(allocator, out, "hix2_gpu_ecc_enabled", gpus, "ecc_enabled", "{d}");
     try appendScalarGpuGauge(allocator, out, "hix2_gpu_ecc_bad_pages", gpus, "ecc_bad_pages", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_vcn_enabled", gpus, "vcn_enabled", "{d}");
 
     var any_umc_err = false;
     for (gpus) |g| {
@@ -2915,6 +2916,7 @@ test "formatPrometheusMetrics emits GPU telemetry gauges and omits null attribut
         .ecc_umc_ue = 0,
         .ecc_umc_de = 1,
         .ecc_bad_pages = 0,
+        .vcn_enabled = 1,
     };
     gt.gpus[1] = .{
         .valid = true,
@@ -2923,6 +2925,7 @@ test "formatPrometheusMetrics emits GPU telemetry gauges and omits null attribut
         .temp_edge_c = 40.0,
         .fan_rpm = 1234,
         .ecc_enabled = 0,
+        .vcn_enabled = 0,
     };
 
     const prom = try formatPrometheusMetrics(allocator, .{
@@ -2956,6 +2959,8 @@ test "formatPrometheusMetrics emits GPU telemetry gauges and omits null attribut
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_ecc_enabled{gpu=\"0\",render=\"renderD128\"} 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_ecc_enabled{gpu=\"1\",render=\"renderD129\"} 0") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_ecc_bad_pages{gpu=\"0\",render=\"renderD128\"} 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_vcn_enabled{gpu=\"0\",render=\"renderD128\"} 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_vcn_enabled{gpu=\"1\",render=\"renderD129\"} 0") != null);
     const first_ecc_hdr = std.mem.indexOf(u8, prom, "# TYPE hix2_gpu_ecc_umc_errors counter") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOfPos(u8, prom, first_ecc_hdr + 1, "# TYPE hix2_gpu_ecc_umc_errors counter") == null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_ecc_umc_errors{gpu=\"0\",render=\"renderD128\",type=\"ce\"} 3") != null);

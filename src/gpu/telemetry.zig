@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
+const vcn = @import("../hal/vcn.zig");
 
 /// Maximum GPUs tracked in a fixed-size telemetry snapshot (matches `abi.HIX2_TP_MAX_WORLD`).
 pub const MAX_GPUS: usize = 8;
@@ -46,6 +47,7 @@ pub const GpuTelemetrySample = struct {
     ecc_umc_ue: ?u64 = null,
     ecc_umc_de: ?u64 = null,
     ecc_bad_pages: ?u64 = null,
+    vcn_enabled: ?u8 = null,
 };
 
 pub const TelemetrySnapshot = struct {
@@ -204,9 +206,7 @@ pub const UmcErrCount = struct {
     de: ?u64 = null,
 };
 
-/// Parses amdgpu `ras/features` (e.g. `"feature mask: 0x101\n"` or `"0x0\n"`).
-/// Bit 0 (`AMDGPU_RAS_BLOCK__UMC`) indicates UMC VRAM ECC is enabled.
-pub fn parseRasFeaturesEccEnabled(raw: []const u8) ?u8 {
+fn parseFirstHexMask(raw: []const u8) ?u64 {
     var i: usize = 0;
     while (i + 2 < raw.len) : (i += 1) {
         if (raw[i] == '0' and (raw[i + 1] == 'x' or raw[i + 1] == 'X')) {
@@ -214,11 +214,23 @@ pub fn parseRasFeaturesEccEnabled(raw: []const u8) ?u8 {
             var end = start;
             while (end < raw.len and std.ascii.isHex(raw[end])) : (end += 1) {}
             if (end == start) continue;
-            const mask = std.fmt.parseInt(u64, raw[start..end], 16) catch return null;
-            return if ((mask & 1) != 0) 1 else 0;
+            return std.fmt.parseInt(u64, raw[start..end], 16) catch return null;
         }
     }
     return null;
+}
+
+/// Parses amdgpu `ras/features` (e.g. `"feature mask: 0x101\n"` or `"0x0\n"`).
+/// Bit 0 (`AMDGPU_RAS_BLOCK__UMC`) indicates UMC VRAM ECC is enabled.
+pub fn parseRasFeaturesEccEnabled(raw: []const u8) ?u8 {
+    const mask = parseFirstHexMask(raw) orelse return null;
+    return if ((mask & 1) != 0) 1 else 0;
+}
+
+/// Parses amdgpu `fw_version/vcn_fw_version` (e.g. `"0x0412100e\n"` -> `1`, `"0x0\n"` -> `0`).
+pub fn parseVcnFwVersionEnabled(raw: []const u8) ?u8 {
+    const ver = parseFirstHexMask(raw) orelse return null;
+    return if (ver != 0) 1 else 0;
 }
 
 /// Parses amdgpu `ras/umc_err_count` (`ue: <N>`, `ce: <N>`, `de: <N>`).
@@ -286,10 +298,12 @@ fn readRasBadPagesCount(dev_path: []const u8) ?u64 {
     return count;
 }
 
-/// Queries whether UMC VRAM ECC is enabled on a DRM render device at `sysfs_drm_root`.
-/// Returns `1` if enabled, `0` if disabled (including devices without `ras/features`),
-/// or `null` on non-Linux, missing device, or parse/permission error.
-pub fn queryDrmEccEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u8) ?u8 {
+fn queryDrmFlagAttrAtRoot(
+    drm_render_minor: u32,
+    sysfs_drm_root: []const u8,
+    rel_attr: []const u8,
+    parser: fn ([]const u8) ?u8,
+) ?u8 {
     if (comptime builtin.os.tag != .linux) return null;
     if (drm_render_minor == 0) return null;
 
@@ -298,19 +312,19 @@ pub fn queryDrmEccEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u
     if (dev_path.len >= dev_buf.len) return null;
     dev_buf[dev_path.len] = 0;
 
-    var feat_buf: [512:0]u8 = undefined;
-    const feat_path = std.fmt.bufPrint(feat_buf[0..feat_buf.len], "{s}/ras/features", .{dev_path}) catch return null;
-    if (feat_path.len >= feat_buf.len) return null;
-    feat_buf[feat_path.len] = 0;
+    var attr_buf: [512:0]u8 = undefined;
+    const attr_path = std.fmt.bufPrint(attr_buf[0..attr_buf.len], "{s}/{s}", .{ dev_path, rel_attr }) catch return null;
+    if (attr_path.len >= attr_buf.len) return null;
+    attr_buf[attr_path.len] = 0;
 
-    const rc = linux.open(@ptrCast(feat_buf[0..feat_path.len :0]), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const rc = linux.open(@ptrCast(attr_buf[0..attr_path.len :0]), .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     const err = linux.errno(rc);
     if (err == .SUCCESS) {
         var fd_opt: ?Fd = @intCast(rc);
         defer closeFdOpt(&fd_opt);
         var raw_buf: [256]u8 = undefined;
         const raw = preadSmall(fd_opt.?, &raw_buf) orelse return null;
-        return parseRasFeaturesEccEnabled(raw);
+        return parser(raw);
     }
     if (err == .NOENT or err == .NOTDIR) {
         const dev_rc = linux.access(@ptrCast(dev_buf[0..dev_path.len :0]), 0);
@@ -319,8 +333,32 @@ pub fn queryDrmEccEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u
     return null;
 }
 
+/// Queries whether UMC VRAM ECC is enabled on a DRM render device at `sysfs_drm_root`.
+/// Returns `1` if enabled, `0` if disabled (including devices without `ras/features`),
+/// or `null` on non-Linux, missing device, or parse/permission error.
+pub fn queryDrmEccEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u8) ?u8 {
+    return queryDrmFlagAttrAtRoot(drm_render_minor, sysfs_drm_root, "ras/features", parseRasFeaturesEccEnabled);
+}
+
 pub fn queryDrmEccEnabled(drm_render_minor: u32) ?u8 {
     return queryDrmEccEnabledAtRoot(drm_render_minor, DEFAULT_SYSFS_DRM_ROOT);
+}
+
+/// Queries whether any VCN hardware media/JPEG ring is enabled on a DRM render device.
+/// On the default sysfs root, probes live `AMDGPU_INFO_HW_IP_INFO` rings first and falls
+/// back to `fw_version/vcn_fw_version` if the render node cannot be probed.
+pub fn queryDrmVcnEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u8) ?u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (drm_render_minor == 0) return null;
+    if (std.mem.eql(u8, sysfs_drm_root, DEFAULT_SYSFS_DRM_ROOT)) {
+        const probe = vcn.VcnContext.probeRenderMinorNoAlloc(drm_render_minor);
+        if (probe.probe_ok) return if (probe.hasAnyVcnRing()) 1 else 0;
+    }
+    return queryDrmFlagAttrAtRoot(drm_render_minor, sysfs_drm_root, "fw_version/vcn_fw_version", parseVcnFwVersionEnabled);
+}
+
+pub fn queryDrmVcnEnabled(drm_render_minor: u32) ?u8 {
+    return queryDrmVcnEnabledAtRoot(drm_render_minor, DEFAULT_SYSFS_DRM_ROOT);
 }
 
 const GpuFdReader = struct {
@@ -353,9 +391,10 @@ const GpuFdReader = struct {
     pp_dpm_mclk_fd: ?Fd = null,
     ras_umc_err_fd: ?Fd = null,
 
-    // static RAS metadata (read once in openForGpu)
+    // static RAS/VCN metadata (read once in openForGpu)
     ecc_enabled: ?u8 = null,
     ecc_bad_pages: ?u64 = null,
+    vcn_enabled: ?u8 = null,
 
     fn openAttrZ(dir_path: []const u8, attr_name: []const u8) ?Fd {
         var path_buf: [512:0]u8 = undefined;
@@ -413,6 +452,7 @@ const GpuFdReader = struct {
         r.ecc_enabled = queryDrmEccEnabledAtRoot(target.drm_render_minor, sysfs_drm_root);
         r.ecc_bad_pages = readRasBadPagesCount(dev_path);
         r.ras_umc_err_fd = openAttrZ(dev_path, "ras/umc_err_count");
+        r.vcn_enabled = queryDrmVcnEnabledAtRoot(target.drm_render_minor, sysfs_drm_root);
 
         var hwmon_buf: [512]u8 = undefined;
         if (resolveHwmonDir(dev_path, &hwmon_buf)) |hwmon_path| {
@@ -590,6 +630,7 @@ const GpuFdReader = struct {
             .ecc_umc_ue = umc_err.ue,
             .ecc_umc_de = umc_err.de,
             .ecc_bad_pages = self.ecc_bad_pages,
+            .vcn_enabled = self.vcn_enabled,
         };
     }
 };
@@ -806,6 +847,12 @@ test "RAS/ECC sysfs parsing" {
     try std.testing.expectEqual(@as(?u8, null), parseRasFeaturesEccEnabled("0x\n"));
     try std.testing.expectEqual(@as(?u8, null), parseRasFeaturesEccEnabled(""));
 
+    try std.testing.expectEqual(@as(?u8, 1), parseVcnFwVersionEnabled("0x0412100e\n"));
+    try std.testing.expectEqual(@as(?u8, 0), parseVcnFwVersionEnabled("0x00000000\n"));
+    try std.testing.expectEqual(@as(?u8, 0), parseVcnFwVersionEnabled("0x0\n"));
+    try std.testing.expectEqual(@as(?u8, null), parseVcnFwVersionEnabled("n/a\n"));
+    try std.testing.expectEqual(@as(?u8, null), parseVcnFwVersionEnabled(""));
+
     const umc_full = parseRasUmcErrCount("ue: 2\nce: 5\nde: 1\n");
     try std.testing.expectEqual(@as(?u64, 2), umc_full.ue);
     try std.testing.expectEqual(@as(?u64, 5), umc_full.ce);
@@ -859,6 +906,9 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     const ras0 = try std.fmt.allocPrint(allocator, "{s}/ras", .{dev0});
     defer allocator.free(ras0);
     try std.Io.Dir.cwd().createDirPath(io, ras0);
+    const fw0 = try std.fmt.allocPrint(allocator, "{s}/fw_version", .{dev0});
+    defer allocator.free(fw0);
+    try std.Io.Dir.cwd().createDirPath(io, fw0);
 
     const files0 = [_]struct { dir: []const u8, name: []const u8, body: []const u8 }{
         .{ .dir = hw0, .name = "temp1_label", .body = "junction\n" },
@@ -887,6 +937,7 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
         .{ .dir = ras0, .name = "features", .body = "feature mask: 0x101\n" },
         .{ .dir = ras0, .name = "umc_err_count", .body = "ue: 0\nce: 3\nde: 1\n" },
         .{ .dir = ras0, .name = "gpu_vram_bad_pages", .body = "" },
+        .{ .dir = fw0, .name = "vcn_fw_version", .body = "0x0412100e\n" },
     };
     for (files0) |f| {
         const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ f.dir, f.name });
@@ -950,6 +1001,7 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     try std.testing.expectEqual(@as(?u64, 3), g0.ecc_umc_ce);
     try std.testing.expectEqual(@as(?u64, 1), g0.ecc_umc_de);
     try std.testing.expectEqual(@as(?u64, 0), g0.ecc_bad_pages);
+    try std.testing.expectEqual(@as(?u8, 1), g0.vcn_enabled);
 
     const g1 = s0.gpus[1];
     try std.testing.expect(g1.valid);
@@ -962,6 +1014,7 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     try std.testing.expectEqual(@as(?u8, 0), g1.ecc_enabled);
     try std.testing.expectEqual(@as(?u64, null), g1.ecc_umc_ce);
     try std.testing.expectEqual(@as(?u64, null), g1.ecc_bad_pages);
+    try std.testing.expectEqual(@as(?u8, 0), g1.vcn_enabled);
 
     try std.testing.expect(!s0.gpus[2].valid);
 
