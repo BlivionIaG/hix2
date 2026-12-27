@@ -200,6 +200,8 @@ pub const Hi2V7Mat = struct {
     uniform_cid: u8,
     col_seed: u32,
     row_seed: u32,
+    col_off: u32 = 0,
+    row_off: u32 = 0,
 };
 
 pub const BlobBuildSpec = struct {
@@ -534,6 +536,8 @@ pub fn uploadHi2V7Blob(
         .uniform_cid = view.hdr.uniform_cid,
         .col_seed = view.hdr.col_seed,
         .row_seed = view.hdr.row_seed,
+        .col_off = view.hdr.col_off,
+        .row_off = view.hdr.row_off,
     };
 }
 
@@ -675,6 +679,24 @@ pub fn launchFwhtQuantI8(
     col_seed: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    return launchFwhtQuantI8WithColOff(device, q, k, x_va, inv_col_scale_va, out_i8_va, out_sc_va, m_tokens, k_cols, rot_in, 0, col_seed, opts);
+}
+
+pub fn launchFwhtQuantI8WithColOff(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    x_va: u64,
+    inv_col_scale_va: u64,
+    out_i8_va: u64,
+    out_sc_va: u64,
+    m_tokens: u32,
+    k_cols: u32,
+    rot_in: u16,
+    col_off: u32,
+    col_seed: u32,
+    opts: hal.DispatchOpts,
+) !void {
     if (m_tokens == 0) return;
     if (k_cols == 0 or (k_cols % rot_in) != 0) return error.InvalidHi2V7Shape;
     const args = abi.Hix2FwhtQuantI8Args{
@@ -692,7 +714,7 @@ pub fn launchFwhtQuantI8(
         .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
         .gate_cap = 0.0,
         .up_cap = 0.0,
-        .col_off = 0,
+        .col_off = col_off,
         .seed = col_seed,
     };
     try device.submitKernelEx(q, k.fwht_quant_i8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
@@ -896,7 +918,7 @@ pub fn launchMatmulWithScratch(
                 .row_scale_va = mat.post_unrot_scale_va,
                 .m_tokens = mc,
                 .n_cols = mat.rows,
-                .row_off = 0,
+                .row_off = mat.row_off,
                 .seed = mat.row_seed,
                 .is_f32 = if (eff_out_f32) 1 else 0,
                 .out_stride = mm_out_stride,
@@ -1124,7 +1146,7 @@ pub fn launchW4a4Prefill(
                 .row_scale_va = mat.post_unrot_scale_va,
                 .m_tokens = mc,
                 .n_cols = mat.rows,
-                .row_off = 0,
+                .row_off = mat.row_off,
                 .seed = mat.row_seed,
                 .is_f32 = if (eff_out_f32) 1 else 0,
                 .out_stride = mm_out_stride,

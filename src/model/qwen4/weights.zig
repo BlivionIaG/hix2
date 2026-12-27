@@ -2594,7 +2594,27 @@ pub const Qwen4Weights = struct {
         const raw = v.bytes;
         const ts0 = util.nowNs();
         if (std.mem.endsWith(u8, name, ".hi2v7blob")) {
-            return error.UnsupportedHi2V7TpSharding;
+            const sliced: []align(64) u8 = switch (shard) {
+                .full => unreachable,
+                .row_shard => |s| try hi2_v7.sliceHi2V7BlobRowSharded(self.allocator, raw, s.row_lo, s.row_count),
+                .row_ranges => |ranges| blk_rr: {
+                    var v7_ranges: [8]hi2_v7.RowRange = undefined;
+                    if (ranges.len > v7_ranges.len) return error.InvalidRowSlice;
+                    for (ranges, 0..) |rg, idx| {
+                        v7_ranges[idx] = .{
+                            .row_start = rg.row_start,
+                            .row_count = rg.row_count,
+                        };
+                    }
+                    break :blk_rr try hi2_v7.sliceHi2V7BlobRowRanges(self.allocator, raw, v7_ranges[0..ranges.len]);
+                },
+                .k_shard => |s| try hi2_v7.sliceHi2V7BlobKShard(self.allocator, raw, s.k_lo, s.k_slice),
+                .split_half_row_shard => |s| try hi2_v7.sliceHi2V7BlobSplitHalfRowSharded(self.allocator, raw, s.half_rows, s.part_off, s.part_len),
+                .expert_shard => |s| try hi2_v7.sliceHi2V7BlobExpertShard(self.allocator, raw, s.ep_world, s.ep_rank),
+            };
+            if (self.active_slice_ns) |acc| acc.* += elapsedNsSince(ts0);
+            defer self.allocator.free(sliced);
+            return self.fillV5OrV6BlobDescs(sliced, true);
         }
         if (self.mc.quant_format.isGgml()) {
             const sliced = try sliceGgmlBlob(self.allocator, raw, shard);
@@ -2667,8 +2687,12 @@ pub const Qwen4Weights = struct {
                 acc.* += elapsedNsSince(ts0);
             };
             if (std.mem.endsWith(u8, name, ".hi2v7blob")) {
-            return error.UnsupportedHi2V7TpSharding;
-        }
+                break :blk switch (shard_kind) {
+                    .none => unreachable,
+                    .w13 => try hi2_v7.sliceHi2V7BlobSplitHalfRowSharded(self.allocator, raw, self.mc.intermediate_size, shard_off, shard_len),
+                    .w2 => try hi2_v7.sliceHi2V7BlobKShard(self.allocator, raw, shard_off, shard_len),
+                };
+            }
         if (self.mc.quant_format.isGgml()) {
                 const sliced = try sliceGgmlBlob(self.allocator, raw, switch (shard_kind) {
                     .none => unreachable,
@@ -4102,20 +4126,34 @@ pub const Qwen4Weights = struct {
             const w13_res: V5DescsOnlyRes = if (v7_paged_w13) |r|
                 r
             else if (has_v7_experts) blk_v7_13: {
-                if (tp_world > 1) return error.UnsupportedHi2V7TpSharding;
                 const n_e: usize = @intCast(mc.n_routed_experts);
                 const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
+                @memset(list, std.mem.zeroes(hi2_v7_loader.Hi2V7Mat));
+                var first_mat: ?hi2_v7_loader.Hi2V7Mat = null;
                 for (0..n_e) |e| {
+                    if (sh.moe_ep and ((@as(u32, @intCast(e)) % sh.moe_ep_world) != sh.moe_ep_rank)) {
+                        continue;
+                    }
                     const base = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w13", .{ l, e });
-                    list[e] = (try hi2_v7_loader.loadHi2V7FromPack(
-                        allocator,
-                        self.device,
-                        &self.weights_arena,
-                        &(self.stream.?),
-                        base,
-                        2 * mc.intermediate_size,
-                        mc.hidden_size,
-                    )) orelse return error.MissingPackEntry;
+                    list[e] = if (self.tp_world == 1 or sh.moe_ep)
+                        (try hi2_v7_loader.loadHi2V7FromPack(
+                            allocator,
+                            self.device,
+                            &self.weights_arena,
+                            &(self.stream.?),
+                            base,
+                            2 * mc.intermediate_size,
+                            mc.hidden_size,
+                        )) orelse return error.MissingPackEntry
+                    else blk_tp13: {
+                        const blob_name = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w13.hi2v7blob", .{ l, e });
+                        const v = try self.readPackView(blob_name);
+                        defer v.deinit(allocator);
+                        const sliced = try hi2_v7.sliceHi2V7BlobSplitHalfRowSharded(allocator, v.bytes, mc.intermediate_size, moe_sh.off, moe_sh.len);
+                        defer allocator.free(sliced);
+                        break :blk_tp13 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{}, 2 * moe_sh.len, mc.hidden_size);
+                    };
+                    if (first_mat == null) first_mat = list[e];
                 }
                 v7_w13_opt = list;
                 const tbl = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
@@ -4129,7 +4167,7 @@ pub const Qwen4Weights = struct {
                     };
                 }
                 v7_w13_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
-                const m0 = list[0];
+                const m0 = first_mat orelse return error.MissingPackEntry;
                 break :blk_v7_13 .{
                     .handle = .{
                         .version = .v7,
@@ -4192,17 +4230,32 @@ pub const Qwen4Weights = struct {
             else if (has_v7_experts) blk_v7_2: {
                 const n_e: usize = @intCast(mc.n_routed_experts);
                 const list = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_e);
+                @memset(list, std.mem.zeroes(hi2_v7_loader.Hi2V7Mat));
+                var first_mat: ?hi2_v7_loader.Hi2V7Mat = null;
                 for (0..n_e) |e| {
+                    if (sh.moe_ep and ((@as(u32, @intCast(e)) % sh.moe_ep_world) != sh.moe_ep_rank)) {
+                        continue;
+                    }
                     const base = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2", .{ l, e });
-                    list[e] = (try hi2_v7_loader.loadHi2V7FromPack(
-                        allocator,
-                        self.device,
-                        &self.weights_arena,
-                        &(self.stream.?),
-                        base,
-                        mc.hidden_size,
-                        mc.intermediate_size,
-                    )) orelse return error.MissingPackEntry;
+                    list[e] = if (self.tp_world == 1 or sh.moe_ep)
+                        (try hi2_v7_loader.loadHi2V7FromPack(
+                            allocator,
+                            self.device,
+                            &self.weights_arena,
+                            &(self.stream.?),
+                            base,
+                            mc.hidden_size,
+                            mc.intermediate_size,
+                        )) orelse return error.MissingPackEntry
+                    else blk_tp2: {
+                        const blob_name = try std.fmt.bufPrint(&nbuf, "L{d}.moe.e{d}.w2.hi2v7blob", .{ l, e });
+                        const v = try self.readPackView(blob_name);
+                        defer v.deinit(allocator);
+                        const sliced = try hi2_v7.sliceHi2V7BlobKShard(allocator, v.bytes, moe_sh.off, moe_sh.len);
+                        defer allocator.free(sliced);
+                        break :blk_tp2 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{}, mc.hidden_size, moe_sh.len);
+                    };
+                    if (first_mat == null) first_mat = list[e];
                 }
                 v7_w2_opt = list;
                 const tbl = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
@@ -4216,7 +4269,7 @@ pub const Qwen4Weights = struct {
                     };
                 }
                 v7_w2_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
-                const m0 = list[0];
+                const m0 = first_mat orelse return error.MissingPackEntry;
                 break :blk_v7_2 .{
                     .handle = .{
                         .version = .v7,
