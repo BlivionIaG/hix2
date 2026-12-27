@@ -2764,7 +2764,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 .x_stride = H,
                 .x_raw_stride = H,
                 .expert_mod = n_exp,
-                .flags = 0,
+                .flags = ep_bits,
                 .r_total = 2 * inter,
             };
             try self.device.submitKernelEx(rk.q, kv7.moe_gemm_sorted_sdot4_bm32.?, .{ (2 * inter) / 128, moe_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_mm), null, q_pipe);
@@ -2799,7 +2799,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 .x_stride = inter,
                 .x_raw_stride = 0,
                 .expert_mod = n_exp,
-                .flags = 0,
+                .flags = ep_bits,
                 .r_total = H,
             };
             try self.device.submitKernelEx(rk.q, kv7.moe_gemm_sorted_sdot4_bm32_unrot128.?, .{ H / 128, moe_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, q_pipe);
