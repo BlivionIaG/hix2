@@ -33,7 +33,7 @@ pub const Inkling2ExpertFormat = enum {
 
 /// Returns true when the packed `.hix2pack` contains native `HI2BLOB7` routed experts.
 pub fn hasHi2V7Experts(stream: *const hix2pack.Hix2PackStream) bool {
-    return (stream.meta.flags & hix2pack.PACK_FLAG_HI2_V7) != 0 or
+    return (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V7) != 0 or
         stream.getEntry("L0.moe.e0.w13.hi2v7blob") != null;
 }
 
