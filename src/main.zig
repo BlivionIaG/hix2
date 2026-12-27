@@ -622,19 +622,23 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
             if (ecc_known > 0) {
-                if (ecc_on == ecc_known) {
+                if (ecc_known == topo.num_gpus and ecc_on == ecc_known) {
                     try out.print(" ecc=on", .{});
-                } else if (ecc_on == 0) {
+                } else if (ecc_known == topo.num_gpus and ecc_on == 0) {
                     try out.print(" ecc=off", .{});
+                } else if (ecc_known < topo.num_gpus) {
+                    try out.print(" ecc={d}/{d}({d}?)", .{ ecc_on, ecc_known, topo.num_gpus - ecc_known });
                 } else {
                     try out.print(" ecc={d}/{d}", .{ ecc_on, ecc_known });
                 }
             }
             if (vcn_known > 0) {
-                if (vcn_on == vcn_known) {
+                if (vcn_known == topo.num_gpus and vcn_on == vcn_known) {
                     try out.print(" vcn=on", .{});
-                } else if (vcn_on == 0) {
+                } else if (vcn_known == topo.num_gpus and vcn_on == 0) {
                     try out.print(" vcn=off", .{});
+                } else if (vcn_known < topo.num_gpus) {
+                    try out.print(" vcn={d}/{d}({d}?)", .{ vcn_on, vcn_known, topo.num_gpus - vcn_known });
                 } else {
                     try out.print(" vcn={d}/{d}", .{ vcn_on, vcn_known });
                 }
