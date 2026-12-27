@@ -14,6 +14,7 @@ const hip_thin = @import("hal/hip_thin.zig");
 const metal_hal = @import("hal/metal_hal.zig");
 const metal_media = @import("hal/metal_media.zig");
 const metal_arch = @import("gpu/metal_arch.zig");
+const telemetry = @import("gpu/telemetry.zig");
 const lean_attn_sched = @import("gpu/lean_attn_sched.zig");
 const cpu_hal = @import("hal/cpu_hal.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
@@ -577,25 +578,47 @@ pub fn main(init: std.process.Init) !void {
                     @as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
                 });
             } else {
-                try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
+                const ecc_suffix: []const u8 = switch (telemetry.queryDrmEccEnabled(topo.gpus[0].drm_render_minor) orelse 2) {
+                    1 => " ecc=on",
+                    0 => " ecc=off",
+                    else => "",
+                };
+                try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}{s}\n", .{
                     @tagName(cli.backend_kind),
                     active_arch,
                     cli.gpu_idx,
                     topo.gpus[0].gpu_id,
                     topo.gpus[0].drm_render_minor,
                     topo.gpus[0].simd_count,
+                    ecc_suffix,
                 });
             }
         } else {
             try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
+            var ecc_known: usize = 0;
+            var ecc_on: usize = 0;
             for (0..topo.num_gpus) |r| {
+                if (telemetry.queryDrmEccEnabled(topo.gpus[r].drm_render_minor)) |e| {
+                    ecc_known += 1;
+                    if (e != 0) ecc_on += 1;
+                }
                 try out.print("{d}(id={d},bus=0x{x}){s}", .{
                     gpu_list[r],
                     topo.gpus[r].gpu_id,
                     (topo.gpus[r].location_id >> 8) & 0xFF,
-                    if (r + 1 < topo.num_gpus) "," else "\n",
+                    if (r + 1 < topo.num_gpus) "," else "",
                 });
             }
+            if (ecc_known > 0) {
+                if (ecc_on == ecc_known) {
+                    try out.print(" ecc=on", .{});
+                } else if (ecc_on == 0) {
+                    try out.print(" ecc=off", .{});
+                } else {
+                    try out.print(" ecc={d}/{d}", .{ ecc_on, ecc_known });
+                }
+            }
+            try out.print("\n", .{});
         }
     }
 
