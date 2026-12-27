@@ -2062,8 +2062,34 @@ pub const Hy41ServeOpts = struct {
     kv_cache_mode: ?kv_conv_pager.KvCacheMode = null,
 };
 
+/// Resolve automatic KV mode (`null`) for Hy4.1 using estimated per-rank VRAM headroom.
+pub fn resolveHy41KvMode(
+    hy_cfg: *const @import("../model/hy41/config.zig").Hy41Config,
+    tp_world: u32,
+    device_vram_bytes: u64,
+    max_seq: u32,
+    dfly_enabled: bool,
+    requested: ?kv_conv_pager.KvCacheMode,
+) !kv_conv_pager.KvCacheMode {
+    if (requested) |m| return m;
+    if (device_vram_bytes == 0) return .int8_per32;
+    const hy_w = @import("../model/hy41/weights.zig");
+    const plan = try hy_w.TpEpShardPlan.init(hy_cfg, tp_world, 0, tp_world, 0);
+    const fp16_budget = hy_w.estimateRankVramBudget(hy_cfg, &plan, device_vram_bytes, max_seq, 1, 2, 2, dfly_enabled);
+    // Reserve >= 2 GiB headroom for scratch/driver allocations before selecting FP16 KV.
+    return if (fp16_budget.headroom_bytes >= 2 * 1024 * 1024 * 1024) .fp16 else .int8_per32;
+}
+
 pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
+    if (opts.backend_kind == .hip_thin) {
+        try out.print("Error: hy41 production serving does not support --backend hip (HipThin is profiler/debug only)\n", .{});
+        return error.UnsupportedBackend;
+    }
+    if (opts.speculator_mode != .none and opts.speculator_mode != .auto) {
+        try out.print("Error: hy41 supports only --speculator auto (DFly2.1) or none (got {s})\n", .{@tagName(opts.speculator_mode)});
+        return error.InvalidArgs;
+    }
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: hy41 serving requires --model <dir>\n", .{});
         return error.InvalidArgs;
@@ -2080,9 +2106,23 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
 
     const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
     const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 64));
-    const kv_mode = opts_in.kv_cache_mode orelse .fp16;
+    const load_dfly = (opts.speculator_mode == .auto);
+    const hy_cfg_mod = @import("../model/hy41/config.zig");
+    var probe_cfg = hy_cfg_mod.Hy41Config.initDefault();
+    if (@import("../model/hy41/loader.zig").Hy41Manifest.open(opts.allocator, pfp)) |m_val| {
+        var m = m_val;
+        probe_cfg = m.config;
+        m.deinit();
+    } else |_| {}
+    const usable_vram: u64 = if (opts.topo.gpus[0].vram_bytes > 0)
+        @intFromFloat(@as(f64, @floatFromInt(opts.topo.gpus[0].vram_bytes)) * @min(@max(opts.gpu_mem_util, 0.5), 0.99))
+    else
+        0;
+    const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, load_dfly, opts_in.kv_cache_mode);
     const kv_i8 = (kv_mode == .int8_per32);
-    const load_dfly = (opts.speculator_mode != .none);
+    if (opts.max_active_seqs > 1) {
+        try out.print("[hy41-serve] note: single-slot KV runtime caps active decode concurrency to 1 (queued={d})\n", .{opts.max_active_seqs});
+    }
 
     const rt = try hy41_runner.Hy41Runtime.init(
         opts.allocator,
@@ -2105,7 +2145,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         .{
             .max_seq_len = max_seq,
             .max_chunk = max_chunk,
-            .max_active_seqs = @max(@as(usize, 1), opts.max_active_seqs),
+            .max_active_seqs = 1,
             .tp_world = tp_world,
             .ep_world = tp_world,
             .kv_i8 = kv_i8,

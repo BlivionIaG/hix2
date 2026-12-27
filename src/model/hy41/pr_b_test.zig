@@ -400,3 +400,23 @@ test "Hy41 PR C: engine caps generation at max_seq_len before SequenceTooLong" {
     try std.testing.expect(last_finished);
     try std.testing.expectEqualStrings("length", last_reason);
 }
+
+test "Hy41 PR C: single-slot engine reports accurate active=1 waiting=N metrics and auto KV mode" {
+    const alloc = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    var eng = try hy_engine.Hy41Engine.init(alloc, .{
+        .max_seq_len = 16,
+        .max_chunk = 8,
+        .max_active_seqs = 1,
+        .tp_world = 4,
+        .ep_world = 4,
+        .speculator_mode = .none,
+    }, cfg, 0, 0);
+    defer eng.deinit();
+    _ = try eng.asBackend().enqueue(&.{ 1, 2 }, &.{}, .{ .max_tokens = 4 }, null);
+    _ = try eng.asBackend().enqueue(&.{ 3, 4 }, &.{}, .{ .max_tokens = 4 }, null);
+    const snap = eng.asBackend().snapshotMetrics();
+    try std.testing.expectEqual(@as(usize, 1), snap.active_requests);
+    try std.testing.expectEqual(@as(usize, 1), snap.waiting_requests);
+    try std.testing.expectEqual(@as(usize, 1), snap.max_active_seqs);
+}

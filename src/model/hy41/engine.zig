@@ -445,10 +445,11 @@ pub const Hy41Engine = struct {
 
     fn vtSnapshotMetrics(ptr: *const anyopaque) api.EngineMetricsSnapshot {
         const self: *const Hy41Engine = @ptrCast(@alignCast(ptr));
+        const eff_active_cap: usize = if (self.runtime != null and self.step_hook == null) 1 else self.cfg.max_active_seqs;
         return .{
-            .active_requests = @min(self.queue.items.len, self.cfg.max_active_seqs),
-            .waiting_requests = if (self.queue.items.len > self.cfg.max_active_seqs) self.queue.items.len - self.cfg.max_active_seqs else 0,
-            .max_active_seqs = self.cfg.max_active_seqs,
+            .active_requests = @min(self.queue.items.len, eff_active_cap),
+            .waiting_requests = if (self.queue.items.len > eff_active_cap) self.queue.items.len - eff_active_cap else 0,
+            .max_active_seqs = eff_active_cap,
             .tp_world = self.plan.tp_world,
             .total_prefill_tokens_computed = self.telemetry.prefill_tokens,
             .total_decode_steps = self.telemetry.decode_tokens,
