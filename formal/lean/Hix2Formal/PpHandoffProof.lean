@@ -15,6 +15,9 @@ sharding invariants in `hix2` (`abi/common/hix2_pp_abi.h`,
 4. Arbitrary non-power-of-2 `TP=N` (`world ≥ 1`, including `TP=3`) balanced
    remainder sharding (`shardCount`, `shardStart`): exact sum `= total`,
    `±1` balance, pairwise disjointness, and complete coverage of `[0, total)`.
+   Scope note: models the unrotated, unit-1 base partition (`unit_align = 1`,
+   `rotate_shift = 0`); `src/sched/tp_policy.zig`'s `computeBalancedShard`
+   layer-rotated / multi-unit alignment parameters are outside this theorem.
 -/
 
 namespace Hix2Formal.PpHandoff
