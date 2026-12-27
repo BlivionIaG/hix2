@@ -68,7 +68,7 @@ RUN ln -s clang-24 /opt/rocm/core-10.2/lib/llvm/bin/clang \
     'done' \
     'if [ "$is_bpf" = 1 ]; then' \
     '  export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-/tmp/zig-cache}"' \
-    '  exec /usr/local/bin/zig cc "$@"' \
+    '  exec /usr/local/bin/zig cc -idirafter /usr/include "$@"' \
     'fi' \
     'exec /opt/rocm/core-10.2/lib/llvm/bin/clang-24 "$@"' \
     > /usr/bin/clang \
