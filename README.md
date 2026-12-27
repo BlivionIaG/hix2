@@ -25,7 +25,7 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 |---|---|---|---|
 | **DeepSeek-V4.1** | `HI2 v6.x`, `TrellisMX`, native `MXFP4` / `MXFP8` | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | Text, NVMe Engrams, `DSpark`; CPU `pack`/tests |
 | **Hy4.1-Flash-INT4** | `INT4` g128 + `FP8` E4M3 (`compressed-tensors`) | RDNA2 (`TP=4` / `EP=4`) | Text, disk-Engram (`0 GiB` VRAM), `DFly2.1` |
-| **Mistral-5-Nano** (`95B-A7B`) | `HI2 v6.2`, `FITQ 2.0`, `MXFP4` | RDNA1/2/3 (`TP=1, 2, 4`) | Text, Image (Pixtral), `MTP`, Spotlight |
+| **Mistral-5-Nano** (`95B-A7B`) | `HI2 v6.2`, `FITQ 2.0`, `MXFP4` | RDNA2/3 (`TP=1, 2, 4`) | Text, Image (Pixtral), `MTP`, Spotlight |
 | **Muse-Glimmer-1.5** (`30B`) | `HI2 v7.0`, `FITQ` / `FITQ 2.0` | RDNA2/3 (1 GPU) | Text, `DFlash-2`, `SoloSpec`, `KirKvO1`, Spotlight |
 | **Qwen4** | `HI2 v5/v6/v7`, `FITQ` / `FITQ 2.0`, `GGUF IQ4` | RDNA1/2/3 (`TP=1, 2, 4`), Metal (`M5 Ultra`) | Text, Image, MJPEG (`HI2`); `MTP` / `DFlash-2` / `SoloSpec` + `LiteTree`, Spotlight |
 | **Inkling-2-Mini** | `HI2 v4.1` | RDNA1/2/3 (`TP=1, 2, 4`) | Text, Image, MJPEG, `DSpark`, Spotlight |
