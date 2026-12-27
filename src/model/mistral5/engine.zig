@@ -749,7 +749,12 @@ pub const Mistral5Engine = struct {
             if (self.vcn_ctx) |*vc| vc.deinit();
             self.vcn_ctx = null;
         }
-        self.vcn_pool = try vcn_pool_mod.VcnVisionPool.init(self.device, self.rn.ranks[0].dev_idx);
+        var pool = try vcn_pool_mod.VcnVisionPool.init(self.device, self.rn.ranks[0].dev_idx);
+        pool.setMaxSlotDstBytes(vcn_pool_mod.VcnVisionPool.maxSlotDstBytesForBudget(
+            vision_mod.MAX_STAGE_DIM,
+            vision_mod.MAX_STAGE_PIXELS,
+        ));
+        self.vcn_pool = pool;
     }
 
     pub fn deinit(self: *Mistral5Engine) void {
