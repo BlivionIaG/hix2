@@ -1490,13 +1490,15 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_hy41_mrope_interleaved_tail64", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_mla_absorb_q", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_mla_sparse_attn", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_sparse_attn_split", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_sparse_attn_reduce", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_mla_proj_gate", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_rmsnorm", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_indexer.hip", "hy41_indexer", isa_audit_step, &.{
         .{ .name = "hix2_hy41_indexer_pool_gated", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_hy41_indexer_score_16h", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_indexer_score_16h", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_hy41_indexer_select_groups", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
