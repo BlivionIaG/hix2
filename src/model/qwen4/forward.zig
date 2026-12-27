@@ -2937,7 +2937,7 @@ fn submitRoutedMoeHi2V7Grouped(
         .flags = 0,
         .pad0 = 0,
     };
-    try self.device.submitKernelEx(rk.q, k_gemv_ur, .{ H / 128, pairs, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, k_gemv_ur, .{ H / 128, pairs, 1 }, .{ 1024, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
 }
 
 fn submitRoutedMoeHi2V7(

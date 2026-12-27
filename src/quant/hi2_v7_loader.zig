@@ -980,7 +980,6 @@ pub fn launchMatmulWithScratch(
         };
 
         const use_gemv = (mc < 4 or mat.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
-<<<<<<< HEAD
         const is_soa = (mat.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0;
         const p8_fast_ok = !k.is_metal and
             mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and
@@ -1095,7 +1094,7 @@ pub fn launchMatmulWithScratch(
             if (use_gemv) {
                 grid = .{ mat.rows / 16, mc, 1 };
                 block = if (k.is_metal and mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8)
-                    .{ 256, 1, 1 }
+                    .{ if (mat.rows >= 65536) 64 else 256, 1, 1 }
                 else
                     .{ 32, 1, 1 };
             } else if (use_nax_p8) {
