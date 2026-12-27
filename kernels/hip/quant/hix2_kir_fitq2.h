@@ -1392,7 +1392,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
                 __builtin_amdgcn_sched_barrier(0);
             }
         };
-        kir_wave32_kt_loop<!(MChunk > 4u || fitq2_is_v4_template<CodeId>() || M::Wc > 16u)>(
+        kir_wave32_kt_loop<!(MChunk > 4u || CtaSk > 1u || fitq2_is_v4_template<CodeId>() || M::Wc > 16u)>(
             kt_begin, kt_end, 1u, step_kt);
         G_CPTR(float) __restrict__ xsc_base = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
         G_CPTR(int32_t) __restrict__ xsum_base = reinterpret_cast<G_CPTR(int32_t)>(args.x_sum_va);

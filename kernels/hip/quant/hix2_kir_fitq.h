@@ -731,11 +731,19 @@ __device__ __forceinline__ void fitq_gemv_a8_single_body(
     } else {
         const FitqLanePlan plan = fitq_make_lane_plan<CodeId>(r, half_base);
         if (tile_valid) {
-            kir_wave32_kt_loop<true>(sk_part, k_tiles, CtaSk, [&](uint32_t kt_cur) {
+            uint32_t kt = sk_part;
+            for (; kt + CtaSk < k_tiles; kt += 2u * CtaSk) {
+                uint32_t q0[4], q1[4];
+                fitq_decode_tile_row<CodeId, false, UseSlc>(qdata_u32, tile_r, kt, k_tiles, k_cols, r, half_base, plan, q0);
+                fitq_decode_tile_row<CodeId, false, UseSlc>(qdata_u32, tile_r, kt + CtaSk, k_tiles, k_cols, r, half_base, plan, q1);
+                acc += fitq_dot16_u4(q0, xi_v4[kt]);
+                acc += fitq_dot16_u4(q1, xi_v4[kt + CtaSk]);
+            }
+            if (kt < k_tiles) {
                 uint32_t q[4];
-                fitq_decode_tile_row<CodeId, false, UseSlc>(qdata_u32, tile_r, kt_cur, k_tiles, k_cols, r, half_base, plan, q);
-                acc += fitq_dot16_u4(q, xi_v4[kt_cur]);
-            });
+                fitq_decode_tile_row<CodeId, false, UseSlc>(qdata_u32, tile_r, kt, k_tiles, k_cols, r, half_base, plan, q);
+                acc += fitq_dot16_u4(q, xi_v4[kt]);
+            }
         }
     }
 
