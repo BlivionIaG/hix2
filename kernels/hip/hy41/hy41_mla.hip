@@ -83,12 +83,12 @@ void hix2_hy41_mla_absorb_q(Hix2Hy41MlaArgs a) {
                 }
             }
         }
-        G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+        G_PTR(uint16_t) qabs_base = reinterpret_cast<G_PTR(uint16_t)>(a.q_abs_va);
         #pragma unroll
         for (uint32_t rm = 0u; rm < 8u; ++rm) {
             if (rm < n_m) {
                 const uint32_t mh = (m0 + rm) * a.n_heads + h;
-                out_base[static_cast<uint64_t>(mh) * a.kv_lora + col] = hix2_kir::f32_to_f16_bits_rn(acc[rm]);
+                qabs_base[static_cast<uint64_t>(mh) * a.kv_lora + col] = hix2_kir::f32_to_f16_bits_rn(acc[rm]);
             }
         }
     }
