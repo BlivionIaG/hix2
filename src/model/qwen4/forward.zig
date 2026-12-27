@@ -5558,26 +5558,65 @@ pub fn submitLayerGdn(
         if (mc.linear_conv_kernel_dim != 4) return error.UnsupportedMetalQwen4GdnConv;
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
-            const gsa = abi.Hix2Qwen4GdnStepArgs{
-                .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
-                .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
-                .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
-                .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
-                .a_log_va = gw.a_log.va,
-                .dt_bias_va = gw.dt_bias.va,
-                .norm_w_va = gw.norm.va,
-                .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
-                .out_va = rk.scratch.gdn_out.va + toff * @as(u64, vdim) * 2,
-                .m_tokens = @intCast(it.tokens.len),
-                .num_k_heads = h_k,
-                .num_v_heads = h_v,
-                .head_dim = d_v,
-                .update_state = 1,
-                .output_gate_type = @backingInt(mc.output_gate_type),
-                .eps = mc.rms_norm_eps,
-                .q_scale = q_scale_gdn,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.gdn_step, .{ h_v, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gsa), null, if (bi == 0) q_pipe else q_par);
+            const m_i: u32 = @intCast(it.tokens.len);
+            const use_rec_reg = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
+                (d_v == 128) and
+                (rk.scratch.gdn_y_raw.size >= @as(usize, m_i) * @as(usize, vdim) * 4);
+            if (use_rec_reg) {
+                const y_off_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4;
+                const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                    .y_raw_va = y_off_va,
+                    .m_tokens = m_i,
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .update_state = 1,
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_reg, .{ h_v, 16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
+                const gna = abi.Hix2Qwen4GdnNormGateArgs{
+                    .y_raw_va = y_off_va,
+                    .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
+                    .norm_w_va = gw.norm.va,
+                    .out_va = rk.scratch.gdn_out.va + toff * @as(u64, vdim) * 2,
+                    .m_tokens = m_i,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .output_gate_type = @backingInt(mc.output_gate_type),
+                    .eps = mc.rms_norm_eps,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ m_i, h_v, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
+            } else {
+                const gsa = abi.Hix2Qwen4GdnStepArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                    .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
+                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .norm_w_va = gw.norm.va,
+                    .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                    .out_va = rk.scratch.gdn_out.va + toff * @as(u64, vdim) * 2,
+                    .m_tokens = m_i,
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .update_state = 1,
+                    .output_gate_type = @backingInt(mc.output_gate_type),
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_step, .{ h_v, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gsa), null, if (bi == 0) q_pipe else q_par);
+            }
         }
         try submitV5Dense(self, rk, rk.scratch.gdn_out.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false);
         return;

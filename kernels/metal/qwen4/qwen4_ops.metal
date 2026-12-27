@@ -489,6 +489,13 @@ kernel void hix2_qwen4_hc_expand_f16(
     const uint H = args.hidden_size;
     const device uint16_t* src = reinterpret_cast<const device uint16_t*>(args.x_va) + uint64_t(t) * H;
     device uint16_t* dst = reinterpret_cast<device uint16_t*>(args.out_va) + (uint64_t(t) * args.hc_count + c) * H;
+    if ((H & 7u) == 0u && (((uint64_t(src) | uint64_t(dst)) & 15ull) == 0ull)) {
+        const uint nv4 = H >> 3;
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(src);
+        device uint4* d4 = reinterpret_cast<device uint4*>(dst);
+        for (uint i = tid; i < nv4; i += 256u) d4[i] = s4[i];
+        return;
+    }
     for (uint i = tid; i < H; i += 256u) dst[i] = src[i];
 }
 
@@ -506,6 +513,40 @@ kernel void hix2_qwen4_hc_norm_f16(
     const device uint16_t* x = reinterpret_cast<const device uint16_t*>(args.x_va) + stream_off;
     const device uint16_t* w = reinterpret_cast<const device uint16_t*>(args.weight_va) + w_off;
     device uint16_t* out = reinterpret_cast<device uint16_t*>(args.out_va) + stream_off;
+    if ((H & 7u) == 0u && H <= 4096u && (((uint64_t(x) | uint64_t(w) | uint64_t(out)) & 15ull) == 0ull)) {
+        const uint nv4 = H >> 3;
+        const device uint4* x4 = reinterpret_cast<const device uint4*>(x);
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(w);
+        device uint4* o4 = reinterpret_cast<device uint4*>(out);
+        uint4 rx[2];
+        float sq = 0.0f;
+        uint k = 0u;
+        for (uint i = tid; i < nv4; i += 256u) {
+            const uint4 xv = x4[i];
+            rx[k++] = xv;
+            const half2 h0 = as_type<half2>(xv.x), h1 = as_type<half2>(xv.y);
+            const half2 h2 = as_type<half2>(xv.z), h3 = as_type<half2>(xv.w);
+            const float f0 = float(h0.x), f1 = float(h0.y), f2 = float(h1.x), f3 = float(h1.y);
+            const float f4 = float(h2.x), f5 = float(h2.y), f6 = float(h3.x), f7 = float(h3.y);
+            sq = fma(f0, f0, fma(f1, f1, fma(f2, f2, fma(f3, f3, fma(f4, f4, fma(f5, f5, fma(f6, f6, fma(f7, f7, sq))))))));
+        }
+        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<256>(sq, tid, s_red) / float(H) + args.eps);
+        k = 0u;
+        for (uint i = tid; i < nv4; i += 256u) {
+            const uint4 xv = rx[k++];
+            const uint4 wv = w4[i];
+            const half2 x0 = as_type<half2>(xv.x), x1 = as_type<half2>(xv.y);
+            const half2 x2 = as_type<half2>(xv.z), x3 = as_type<half2>(xv.w);
+            const half2 u0 = as_type<half2>(wv.x), u1 = as_type<half2>(wv.y);
+            const half2 u2 = as_type<half2>(wv.z), u3 = as_type<half2>(wv.w);
+            o4[i] = uint4(
+                hix2_pack_h2_bits((float(x0.x) * inv_rms) * (1.0f + float(u0.x)), (float(x0.y) * inv_rms) * (1.0f + float(u0.y))),
+                hix2_pack_h2_bits((float(x1.x) * inv_rms) * (1.0f + float(u1.x)), (float(x1.y) * inv_rms) * (1.0f + float(u1.y))),
+                hix2_pack_h2_bits((float(x2.x) * inv_rms) * (1.0f + float(u2.x)), (float(x2.y) * inv_rms) * (1.0f + float(u2.y))),
+                hix2_pack_h2_bits((float(x3.x) * inv_rms) * (1.0f + float(u3.x)), (float(x3.y) * inv_rms) * (1.0f + float(u3.y))));
+        }
+        return;
+    }
     float sq = 0.0f;
     for (uint i = tid; i < H; i += 256u) {
         const float v = hix2_h_bits2f(x[i]);
@@ -563,6 +604,25 @@ kernel void hix2_qwen4_hc_combine_f16(
     const float alpha = 2.0f / (1.0f + exp(-inj_v));
     device uint16_t* s_io = reinterpret_cast<device uint16_t*>(args.s_io_va) + (uint64_t(t) * HC + c) * H;
     const device uint16_t* sub = reinterpret_cast<const device uint16_t*>(args.sublayer_out_va) + uint64_t(t) * H;
+    if ((H & 7u) == 0u && (((uint64_t(s_io) | uint64_t(sub)) & 15ull) == 0ull)) {
+        const uint nv4 = H >> 3;
+        device uint4* s4 = reinterpret_cast<device uint4*>(s_io);
+        const device uint4* b4 = reinterpret_cast<const device uint4*>(sub);
+        for (uint i = tid; i < nv4; i += 256u) {
+            const uint4 sv = s4[i];
+            const uint4 bv = b4[i];
+            const half2 a0 = as_type<half2>(sv.x), a1 = as_type<half2>(sv.y);
+            const half2 a2 = as_type<half2>(sv.z), a3 = as_type<half2>(sv.w);
+            const half2 u0 = as_type<half2>(bv.x), u1 = as_type<half2>(bv.y);
+            const half2 u2 = as_type<half2>(bv.z), u3 = as_type<half2>(bv.w);
+            s4[i] = uint4(
+                hix2_pack_h2_bits(fma(alpha, float(u0.x), float(a0.x)), fma(alpha, float(u0.y), float(a0.y))),
+                hix2_pack_h2_bits(fma(alpha, float(u1.x), float(a1.x)), fma(alpha, float(u1.y), float(a1.y))),
+                hix2_pack_h2_bits(fma(alpha, float(u2.x), float(a2.x)), fma(alpha, float(u2.y), float(a2.y))),
+                hix2_pack_h2_bits(fma(alpha, float(u3.x), float(a3.x)), fma(alpha, float(u3.y), float(a3.y))));
+        }
+        return;
+    }
     for (uint i = tid; i < H; i += 256u) {
         s_io[i] = hix2_f2h_bits(hix2_h_bits2f(s_io[i]) + alpha * hix2_h_bits2f(sub[i]));
     }
@@ -584,6 +644,52 @@ kernel void hix2_qwen4_hc_combine_norm_f16(
     const device uint16_t* sub = reinterpret_cast<const device uint16_t*>(args.sublayer_out_va) + uint64_t(t) * H;
     const device uint16_t* nw = reinterpret_cast<const device uint16_t*>(args.norm_w_va) + uint64_t(c) * H;
     device uint16_t* s_hat = reinterpret_cast<device uint16_t*>(args.s_hat_out_va) + (uint64_t(t) * HC + c) * H;
+    if ((H & 7u) == 0u && H <= 4096u && (((uint64_t(s_io) | uint64_t(sub) | uint64_t(nw) | uint64_t(s_hat)) & 15ull) == 0ull)) {
+        const uint nv4 = H >> 3;
+        device uint4* s4 = reinterpret_cast<device uint4*>(s_io);
+        const device uint4* b4 = reinterpret_cast<const device uint4*>(sub);
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(nw);
+        device uint4* o4 = reinterpret_cast<device uint4*>(s_hat);
+        uint4 r_nv[2];
+        float sq = 0.0f;
+        uint k = 0u;
+        for (uint i = tid; i < nv4; i += 256u) {
+            const uint4 sv = s4[i];
+            const uint4 bv = b4[i];
+            const half2 a0 = as_type<half2>(sv.x), a1 = as_type<half2>(sv.y);
+            const half2 a2 = as_type<half2>(sv.z), a3 = as_type<half2>(sv.w);
+            const half2 u0 = as_type<half2>(bv.x), u1 = as_type<half2>(bv.y);
+            const half2 u2 = as_type<half2>(bv.z), u3 = as_type<half2>(bv.w);
+            const uint4 nv4_pk = uint4(
+                hix2_pack_h2_bits(fma(alpha, float(u0.x), float(a0.x)), fma(alpha, float(u0.y), float(a0.y))),
+                hix2_pack_h2_bits(fma(alpha, float(u1.x), float(a1.x)), fma(alpha, float(u1.y), float(a1.y))),
+                hix2_pack_h2_bits(fma(alpha, float(u2.x), float(a2.x)), fma(alpha, float(u2.y), float(a2.y))),
+                hix2_pack_h2_bits(fma(alpha, float(u3.x), float(a3.x)), fma(alpha, float(u3.y), float(a3.y))));
+            s4[i] = nv4_pk;
+            r_nv[k++] = nv4_pk;
+            const half2 n0 = as_type<half2>(nv4_pk.x), n1 = as_type<half2>(nv4_pk.y);
+            const half2 n2 = as_type<half2>(nv4_pk.z), n3 = as_type<half2>(nv4_pk.w);
+            const float f0 = float(n0.x), f1 = float(n0.y), f2 = float(n1.x), f3 = float(n1.y);
+            const float f4 = float(n2.x), f5 = float(n2.y), f6 = float(n3.x), f7 = float(n3.y);
+            sq = fma(f0, f0, fma(f1, f1, fma(f2, f2, fma(f3, f3, fma(f4, f4, fma(f5, f5, fma(f6, f6, fma(f7, f7, sq))))))));
+        }
+        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<256>(sq, tid, s_red) / float(H) + args.eps);
+        k = 0u;
+        for (uint i = tid; i < nv4; i += 256u) {
+            const uint4 nv4_pk = r_nv[k++];
+            const uint4 wv = w4[i];
+            const half2 n0 = as_type<half2>(nv4_pk.x), n1 = as_type<half2>(nv4_pk.y);
+            const half2 n2 = as_type<half2>(nv4_pk.z), n3 = as_type<half2>(nv4_pk.w);
+            const half2 v0 = as_type<half2>(wv.x), v1 = as_type<half2>(wv.y);
+            const half2 v2 = as_type<half2>(wv.z), v3 = as_type<half2>(wv.w);
+            o4[i] = uint4(
+                hix2_pack_h2_bits((float(n0.x) * inv_rms) * (1.0f + float(v0.x)), (float(n0.y) * inv_rms) * (1.0f + float(v0.y))),
+                hix2_pack_h2_bits((float(n1.x) * inv_rms) * (1.0f + float(v1.x)), (float(n1.y) * inv_rms) * (1.0f + float(v1.y))),
+                hix2_pack_h2_bits((float(n2.x) * inv_rms) * (1.0f + float(v2.x)), (float(n2.y) * inv_rms) * (1.0f + float(v2.y))),
+                hix2_pack_h2_bits((float(n3.x) * inv_rms) * (1.0f + float(v3.x)), (float(n3.y) * inv_rms) * (1.0f + float(v3.y))));
+        }
+        return;
+    }
     float sq = 0.0f;
     for (uint i = tid; i < H; i += 256u) {
         const float nv = hix2_round_f16_f(hix2_h_bits2f(s_io[i]) + alpha * hix2_h_bits2f(sub[i]));
@@ -796,6 +902,7 @@ kernel void hix2_qwen4_gdn_step_f32(
 
         const float4 k4 = *reinterpret_cast<const threadgroup float4*>(&s_k[lane * 4u]);
         const float4 q4 = *reinterpret_cast<const threadgroup float4*>(&s_q[lane * 4u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const device uint16_t* v_row = qkv_row + v_off + hv * 128u;
         for (uint j = wave; j < 128u; j += 4u) {
             device float4* s_ptr = reinterpret_cast<device float4*>(state_base + uint64_t(j) * 128u) + lane;
@@ -815,6 +922,102 @@ kernel void hix2_qwen4_gdn_step_f32(
         const float sig_z = 1.0f / (1.0f + exp(-zv));
         const float gate = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU) ? (zv * sig_z) : sig_z;
         out_base[uint64_t(t) * z_stride + hv * 128u + tid] = hix2_f2h_bits((yv * inv_rms_y) * nw * gate);
+    }
+}
+
+// Register-resident split-J GDN recurrence (grid = (num_v_heads, n_jblk, 1), block = (128, 1, 1)).
+// Each wave holds its assigned state[j, 0..127] rows as float4 in registers across the entire
+// token loop (eliminating M-1 DRAM state round-trips during prefill and saturating all 64 M5U cores).
+// Supported n_jblk: 8 (4 rows/wave), 16 (2 rows/wave), 32 (1 row/wave).
+kernel void hix2_qwen4_gdn_rec_reg_f32(
+    constant Hix2Qwen4GdnRecurrenceArgs& args [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_red[8];
+
+    const uint hv = bg.x;
+    const uint j_blk = bg.y;
+    const uint n_jblk = grid_dim.y;
+    if (hv >= args.num_v_heads || args.head_dim != 128u || n_jblk == 0u) return;
+
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint hk = hv / (args.num_v_heads / args.num_k_heads);
+    const uint k_off = args.num_k_heads * 128u;
+    const uint v_off = 2u * k_off;
+    const uint qkv_stride = v_off + args.num_v_heads * 128u;
+    const uint y_stride = args.num_v_heads * 128u;
+
+    const device uint16_t* qkv_base = reinterpret_cast<const device uint16_t*>(args.qkv_va);
+    const device uint16_t* a_base = reinterpret_cast<const device uint16_t*>(args.a_va);
+    const device uint16_t* b_base = reinterpret_cast<const device uint16_t*>(args.b_va);
+    const device float* a_log_p = reinterpret_cast<const device float*>(args.a_log_va);
+    const device uint16_t* dt_bias_p = reinterpret_cast<const device uint16_t*>(args.dt_bias_va);
+    device float* state_base = reinterpret_cast<device float*>(args.state_io_va) + uint64_t(hv) * 128u * 128u;
+    device float* y_raw_base = reinterpret_cast<device float*>(args.y_raw_va);
+
+    const float neg_exp_a_log = -exp(a_log_p[hv]);
+    const float dt_b = hix2_h_bits2f(dt_bias_p[hv]);
+
+    // Each wave owns `rows_per_wave = 128 / (n_jblk * 4)` state rows (up to 4).
+    const uint total_waves = n_jblk * 4u;
+    const uint j_base = j_blk * 4u + wave;
+    float4 s_reg[4];
+    uint n_owned = 0u;
+    for (uint j = j_base; j < 128u && n_owned < 4u; j += total_waves) {
+        s_reg[n_owned++] = *(reinterpret_cast<device const float4*>(state_base + uint64_t(j) * 128u) + lane);
+    }
+
+    for (uint t = 0u; t < args.m_tokens; ++t) {
+        const device uint16_t* qkv_row = qkv_base + uint64_t(t) * qkv_stride;
+        const float qf = hix2_h_bits2f(qkv_row[hk * 128u + tid]);
+        const float kf = hix2_h_bits2f(qkv_row[k_off + hk * 128u + tid]);
+        const float qw = simd_sum(qf * qf);
+        const float kw = simd_sum(kf * kf);
+        if (lane == 0u) {
+            s_red[wave] = qw;
+            s_red[4u + wave] = kw;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_q = rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + args.eps) * args.q_scale;
+        const float inv_k = rsqrt((s_red[4] + s_red[5] + s_red[6] + s_red[7]) + args.eps);
+        s_q[tid] = qf * inv_q;
+        s_k[tid] = kf * inv_k;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float av = hix2_h_bits2f(a_base[uint64_t(t) * args.num_v_heads + hv]);
+        const float bv = hix2_h_bits2f(b_base[uint64_t(t) * args.num_v_heads + hv]);
+        const float x_dt = av + dt_b;
+        const float sp = (x_dt > 20.0f) ? x_dt : log(1.0f + exp(x_dt));
+        const float decay = exp(neg_exp_a_log * sp);
+        const float beta = 1.0f / (1.0f + exp(-bv));
+
+        const float4 k4 = *reinterpret_cast<const threadgroup float4*>(&s_k[lane * 4u]);
+        const float4 q4 = *reinterpret_cast<const threadgroup float4*>(&s_q[lane * 4u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device uint16_t* v_row = qkv_row + v_off + hv * 128u;
+        device float* y_row = y_raw_base + uint64_t(t) * y_stride + hv * 128u;
+
+        for (uint r = 0u; r < n_owned; ++r) {
+            const uint j = j_base + r * total_waves;
+            float4 s4 = s_reg[r] * decay;
+            const float v_pred = simd_sum(dot(s4, k4));
+            const float delta = beta * (hix2_h_bits2f(v_row[j]) - v_pred);
+            s4 = fma(float4(delta), k4, s4);
+            s_reg[r] = s4;
+            const float yj = simd_sum(dot(s4, q4));
+            if (lane == 0u) y_row[j] = yj;
+        }
+    }
+
+    if (args.update_state != 0u) {
+        for (uint r = 0u; r < n_owned; ++r) {
+            const uint j = j_base + r * total_waves;
+            *(reinterpret_cast<device float4*>(state_base + uint64_t(j) * 128u) + lane) = s_reg[r];
+        }
     }
 }
 
