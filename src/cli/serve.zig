@@ -2080,6 +2080,18 @@ pub fn resolveHy41KvMode(
     return if (fp16_budget.headroom_bytes >= 2 * 1024 * 1024 * 1024) .fp16 else .int8_per32;
 }
 
+/// Return the smallest non-zero VRAM capacity across the first `tp_world` initialized GPUs.
+pub fn minSelectedGpuVram(topo: hal.TopologyInfo, tp_world: usize) u64 {
+    const active = @min(tp_world, @min(@as(usize, topo.num_gpus), topo.gpus.len));
+    var min_vram: u64 = 0;
+    for (topo.gpus[0..active]) |g| {
+        if (g.vram_bytes > 0 and (min_vram == 0 or g.vram_bytes < min_vram)) {
+            min_vram = g.vram_bytes;
+        }
+    }
+    return min_vram;
+}
+
 /// Compute usable per-rank VRAM budget using the full `[0.10, 0.98]` utilization range
 /// consistent with other serve paths.
 pub fn computeHy41UsableVram(vram_bytes: u64, gpu_mem_util: f64) u64 {
@@ -2125,7 +2137,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         probe_cfg = m.config;
         m.deinit();
     } else |_| {}
-    const usable_vram: u64 = computeHy41UsableVram(opts.topo.gpus[0].vram_bytes, opts.gpu_mem_util);
+    const usable_vram: u64 = computeHy41UsableVram(minSelectedGpuVram(opts.topo, tp_world), opts.gpu_mem_util);
     const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, load_dfly, opts_in.kv_cache_mode);
     const kv_i8 = (kv_mode == .int8_per32);
     if (opts.max_active_seqs > 1) {
@@ -5632,6 +5644,24 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     // With 0.50 utilization of 64 GiB (32 GiB), 262K TP=4 picks FP16; with 0.20 (12.8 GiB), picks INT8.
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, usable_50, 262_144, false, null));
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, usable_20, 262_144, false, null));
+
+    // Heterogeneous TP topology: smallest selected GPU drives auto KV mode (unselected GPUs ignored).
+    var hetero_topo = std.mem.zeroes(hal.TopologyInfo);
+    hetero_topo.num_gpus = 3;
+    const vram_32g: u64 = 32 * 1024 * 1024 * 1024;
+    const vram_16g: u64 = 16 * 1024 * 1024 * 1024;
+    hetero_topo.gpus[0].vram_bytes = vram_64g;
+    hetero_topo.gpus[1].vram_bytes = vram_32g;
+    hetero_topo.gpus[2].vram_bytes = vram_16g;
+    try std.testing.expectEqual(vram_32g, minSelectedGpuVram(hetero_topo, 2));
+    try std.testing.expectEqual(vram_16g, minSelectedGpuVram(hetero_topo, 3));
+    try std.testing.expectEqual(vram_64g, minSelectedGpuVram(hetero_topo, 1));
+    // At 0.50 util of 2-GPU heterogeneous pair (64G+32G), min usable is 16 GiB (INT8), not 32 GiB (FP16).
+    const hetero_usable = computeHy41UsableVram(minSelectedGpuVram(hetero_topo, 2), 0.50);
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, hetero_usable, 262_144, false, null));
+    // All-zero VRAM falls back to 0 (-> conservative INT8).
+    const zero_topo = std.mem.zeroes(hal.TopologyInfo);
+    try std.testing.expectEqual(@as(u64, 0), minSelectedGpuVram(zero_topo, 4));
 
     const base_common = CommonServeOpts{
         .allocator = std.testing.allocator,
