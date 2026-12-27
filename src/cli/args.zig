@@ -117,6 +117,7 @@ pub const CliConfig = struct {
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
+    lm_head_i8: bool = false,
     spotlight: bool = false,
     spotlight_head_path: ?[]const u8 = null,
     allow_no_engram: bool = false,
@@ -351,7 +352,7 @@ fn isKnownOption(s: []const u8) bool {
         "--kv-o1-budget",      "--gpu-memory-utilization",
         "--ram-budget-mb",     "--moe-offload-pct",           "--spill-dir",
         "--moe-ssd-cache",     "--speculator",                "--spec-suffix",
-        "--mtp-steps",         "--no-vision",                 "--spotlight",
+        "--mtp-steps",         "--no-vision",                 "--lm-head-i8",                "--spotlight",
         "--spotlight-head",    "--allow-no-engram",           "--mtp-model",
         "--dflash2-model",     "--solospec-adapter",          "--solospec-lossy-topk",
         "--solospec-litetree", "--solospec-block",            "--prune-safetensors",
@@ -783,6 +784,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--no-vision")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.no_vision = true;
+    } else if (std.mem.eql(u8, sp.flag, "--lm-head-i8")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.lm_head_i8 = true;
     } else if (std.mem.eql(u8, sp.flag, "--spotlight")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.spotlight = true;
@@ -1248,6 +1252,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spec-suffix <auto|on|off>       Zero-VRAM suffix automaton + token recycling cascade (default: off; serve wiring pending)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
+            \\  --lm-head-i8                      Use load-time per-row symmetric INT8 lm_head shadow copy in LFM3 HI4 v2 decode megakernel
             \\  --spotlight                       Spotlight-only mode on LFM3-Omni (skips vision/audio/speech towers for minimal VRAM)
             \\  --spotlight-head <path|dir>       Load trained Spotlight sidecar head (file or adapter dir with spotlight_head.safetensors) for LFM3/Qwen4 POST /v1/spotlight (auto-detected if sibling)
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
