@@ -170,6 +170,7 @@ pub const Runner = struct {
 
     host_embed_stage: []u16,
     kv_o1: ?kv_o1_mod.KvO1Runtime = null,
+    vram_arbiter: ?kv_o1_mod.vram_arbiter.VramBudgetArbiter = null,
     steer: ?types.GlimmerSteerRuntime = null,
     steer_sum_f32: ?arena_mod.VramSlice = null,
     arena_steer: ?Arena = null,
@@ -202,26 +203,14 @@ pub const Runner = struct {
         const eff_host_embed = ecfg.host_embed orelse info.host_embed_recommended;
         const est_w = if (eff_host_embed) info.weights_host_embed_bytes else info.weights_dev_embed_bytes;
         const w_budget: usize = @intCast(std.mem.alignForward(u64, @max(est_w, 256 * 1024 * 1024) + 32 * 1024 * 1024, 4096));
-        var transferred_to_rn = false;
-        var arena_w = try Arena.init(device, dev_idx, w_budget, mem_kind);
-        errdefer if (!transferred_to_rn) arena_w.deinit(device);
 
-        var w = try weights_mod.Weights.loadFromSpec(allocator, io, device, &arena_w, spec_path, ecfg.host_embed);
-        errdefer if (!transferred_to_rn) w.deinit();
-        if (is_metal and (w.has_fq4 or w.has_fitq or w.has_ggml)) {
-            return error.UnsupportedFormatOnMetal;
-        }
-
-        const scratch_bytes = types.estimateScratchVramBytes(&w.mc, ecfg.max_chunk);
-        var arena_scratch = try Arena.init(device, dev_idx, @intCast(scratch_bytes), mem_kind);
-        errdefer if (!transferred_to_rn) arena_scratch.deinit(device);
-
-        const scratch = try Scratch.alloc(&arena_scratch, &w.mc, ecfg.max_chunk);
-
+        // Precompute scratch, KV, and KirKvO1 budgets and enforce the hard KFD safety
+        // watermark via VramBudgetArbiter BEFORE allocating any GPU arenas.
+        const pre_scratch_bytes = types.estimateScratchVramBytes(&info.mc, ecfg.max_chunk);
         var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
-        const specs = types.buildKvLayerSpecs(&w.mc, &specs_buf);
+        const specs = types.buildKvLayerSpecs(&info.mc, &specs_buf);
         const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
-        const kv_est = types.estimateKvBytesWithO1(&w.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+        const kv_est = types.estimateKvBytesWithO1(&info.mc, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
         const eff_global_blocks: u32 = if (is_kvo1_tier0)
             kv_est.global_blocks
         else
@@ -241,9 +230,54 @@ pub const Runner = struct {
             ecfg.max_active_seqs,
             pool_sizes,
             pager_max_seq_len,
-            w.mc.num_key_value_heads,
-            w.mc.head_dim,
+            info.mc.num_key_value_heads,
+            info.mc.head_dim,
         ) + 8 * 1024 * 1024;
+        var n_global_pre: usize = 0;
+        for (specs) |sp| {
+            if (sp.window == 0) n_global_pre += 1;
+        }
+        const pre_kv_o1_bytes: u64 = if (ecfg.kv_o1) |ko_opts|
+            if (ko_opts.mode != .off and n_global_pre > 0)
+                try kv_o1_mod.estimateDeviceBytes(
+                    ko_opts.withMinDeltaTokens(ecfg.max_chunk),
+                    n_global_pre,
+                    info.mc.num_key_value_heads,
+                    info.mc.head_dim,
+                    info.mc.head_dim,
+                    ecfg.max_active_seqs,
+                )
+            else
+                0
+        else
+            0;
+        const vram_arbiter_opt: ?kv_o1_mod.vram_arbiter.VramBudgetArbiter = if (ecfg.vram_budget_bytes > 0)
+            try validateGlimmerVramBudget(
+                ecfg.vram_budget_bytes,
+                ecfg.kfd_safety_reserve_bytes,
+                w_budget,
+                eff_kv_bytes,
+                pre_kv_o1_bytes,
+                pre_scratch_bytes,
+            )
+        else
+            null;
+
+        var transferred_to_rn = false;
+        var arena_w = try Arena.init(device, dev_idx, w_budget, mem_kind);
+        errdefer if (!transferred_to_rn) arena_w.deinit(device);
+
+        var w = try weights_mod.Weights.loadFromSpec(allocator, io, device, &arena_w, spec_path, ecfg.host_embed);
+        errdefer if (!transferred_to_rn) w.deinit();
+        if (is_metal and (w.has_fq4 or w.has_fitq or w.has_ggml)) {
+            return error.UnsupportedFormatOnMetal;
+        }
+
+        const scratch_bytes = types.estimateScratchVramBytes(&w.mc, ecfg.max_chunk);
+        var arena_scratch = try Arena.init(device, dev_idx, @intCast(scratch_bytes), mem_kind);
+        errdefer if (!transferred_to_rn) arena_scratch.deinit(device);
+
+        const scratch = try Scratch.alloc(&arena_scratch, &w.mc, ecfg.max_chunk);
         var arena_kv = try Arena.init(device, dev_idx, @intCast(eff_kv_bytes), mem_kind);
         errdefer if (!transferred_to_rn) arena_kv.deinit(device);
 
@@ -307,6 +341,7 @@ pub const Runner = struct {
             .kv_pager = pager,
             .scratch = scratch,
             .host_embed_stage = host_embed_stage,
+            .vram_arbiter = vram_arbiter_opt,
         };
         transferred_to_rn = true;
         errdefer rn.deinit();

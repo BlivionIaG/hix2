@@ -620,6 +620,10 @@ pub const EngineConfig = struct {
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
     kv_o1: ?kv_o1_mod.KvO1EngineOptions = null,
+    /// Optional hard VRAM budget (total bytes incl. KFD safety reserve) enforced fail-closed
+    /// via `VramBudgetArbiter` before Glimmer `Runner.init` allocates arenas (`0` => disabled).
+    vram_budget_bytes: u64 = 0,
+    kfd_safety_reserve_bytes: u64 = 512 * 1024 * 1024,
 };
 
 pub const VramEstimate = struct {

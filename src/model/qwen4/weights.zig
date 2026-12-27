@@ -1329,6 +1329,8 @@ pub const Qwen4Weights = struct {
     num_qsa_layers: usize,
     q_copy: ?hal.QueueHandle = null,
     expert_pager: ?expert_pager.MoeExpertPager = null,
+    vram_arbiter: ?vram_arbiter.VramBudgetArbiter = null,
+    kv_staging_ring: ?vram_arbiter.SharedStagingRing = null,
 
     pub fn useVocabHead(self: *const Qwen4Weights, k: *const types.Qwen4Kernels) bool {
         return self.vocab_lm_head != null and k.vocab_head.loaded and @import("util").env.getVocabHeadEnabled();
@@ -3629,6 +3631,29 @@ pub const Qwen4Weights = struct {
         self.has_vision = (self.stream.?.getEntry("vis.patch_w") != null);
 
         if (streamed_pb_per_layer) |pb_per_layer| {
+            var max_page_bytes: u64 = 0;
+            for (pb_per_layer) |pb| max_page_bytes = @max(max_page_bytes, @as(u64, @intCast(pb)));
+            const staging_cap = @max(
+                vram_arbiter.MIN_KV_STAGING_RESERVE_BYTES * 2,
+                std.mem.alignForward(u64, max_page_bytes * 4, 1024 * 1024),
+            );
+            const reserve_bytes: u64 = 512 * 1024 * 1024;
+            const pager_vram_bytes: u64 = @as(u64, pager_cfg_plan.vram_budget_mb) * 1024 * 1024;
+            const weights_bytes: u64 = @intCast(self.weights_arena.buf.size);
+            const total_budget_bytes = weights_bytes +| pager_vram_bytes +| reserve_bytes;
+            const plan = try planQwen4KvArbiterBudget(
+                total_budget_bytes,
+                reserve_bytes,
+                weights_bytes,
+                0,
+                0,
+                0,
+                0,
+                staging_cap,
+            );
+            self.vram_arbiter = plan.arbiter;
+            self.kv_staging_ring = plan.kv_staging_ring;
+
             const qc = try device.createQueue(dev_idx, .normal);
             self.q_copy = qc;
             self.expert_pager = try expert_pager.MoeExpertPager.initStaged(
@@ -4405,6 +4430,8 @@ pub const Qwen4Weights = struct {
             ep.deinit();
             self.expert_pager = null;
         }
+        self.vram_arbiter = null;
+        self.kv_staging_ring = null;
         if (self.q_copy) |qc| {
             self.device.destroyQueue(qc);
             self.q_copy = null;
@@ -5995,12 +6022,14 @@ test "HI2BLOB7 pack measurement, copy round-trip, and computeWeightVramBytesTpEx
 
 pub const Qwen4ArbiterPlan = struct {
     arbiter: vram_arbiter.VramBudgetArbiter,
-    staging_kv_reserved_bytes: u64,
+    kv_staging_ring: vram_arbiter.SharedStagingRing,
     expert_expansion_bytes: u64,
 };
 
 /// Single-source VRAM & staging plan for Qwen4 when `MoeExpertPager` shares VRAM
 /// and pinned staging with QSA paged / `KirKvO1` KV caches (zero hardcoded sizes).
+/// Retains the `SharedStagingRing` inside the returned plan so callers enforce the
+/// `SdmaLane.bulk` reservation across the lifetime of the runtime.
 pub fn planQwen4KvArbiterBudget(
     total_vram_bytes: u64,
     kfd_safety_reserve_bytes: u64,
@@ -6019,7 +6048,7 @@ pub fn planQwen4KvArbiterBudget(
     const ring = try vram_arbiter.SharedStagingRing.init(staging_ring_capacity_bytes);
     return .{
         .arbiter = arb,
-        .staging_kv_reserved_bytes = ring.kv_reserved_bytes,
+        .kv_staging_ring = ring,
         .expert_expansion_bytes = arb.expertExpansionFromKvSavings(full_kv_baseline_bytes),
     };
 }
@@ -6038,7 +6067,7 @@ test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reser
         128 * MiB,
     );
     try std.testing.expect(plan.arbiter.invariantHolds());
-    try std.testing.expectEqual(32 * MiB, plan.staging_kv_reserved_bytes);
+    try std.testing.expectEqual(32 * MiB, plan.kv_staging_ring.kv_reserved_bytes);
     try std.testing.expectEqual(2880 * MiB - 82 * MiB, plan.expert_expansion_bytes);
     try std.testing.expectError(
         error.VramWatermarkExceeded,
