@@ -85,6 +85,7 @@ pub const Hi2V7Kernels = struct {
     gemm_v6_tri: hal.KernelDesc,
     gemm_v6_p3sum: hal.KernelDesc,
     gemm_plain8: hal.KernelDesc,
+    gemm_plain8_nax_32x64: ?hal.KernelDesc = null,
     apply_epilogue: hal.KernelDesc,
     fwht_quant_i8: hal.KernelDesc,
     unrot_out_128: ?hal.KernelDesc = null,
@@ -129,6 +130,7 @@ pub const Hi2V7Kernels = struct {
         const moe_fwht_i8 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null else null;
         const moe_gemv_pair = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair") catch null else null;
         const moe_gemv_pair_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128") catch null else null;
+        const gemm_plain8_nax_32x64 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_nax_32x64") catch null else null;
         return .{
             .decode_to_i8 = try device.getKernel(v7_mod, "hix2_v7_decode_to_i8"),
             .gemv_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemv_w4nl_perm"),
@@ -144,6 +146,7 @@ pub const Hi2V7Kernels = struct {
             .gemm_v6_tri = try device.getKernel(v7_mod, "hix2_v7_gemm_v6_tri"),
             .gemm_v6_p3sum = try device.getKernel(v7_mod, "hix2_v7_gemm_v6_p3sum"),
             .gemm_plain8 = try device.getKernel(v7_mod, "hix2_v7_gemm_plain8"),
+            .gemm_plain8_nax_32x64 = gemm_plain8_nax_32x64,
             .apply_epilogue = try device.getKernel(v7_mod, "hix2_v7_apply_epilogue"),
             .fwht_quant_i8 = fwht_quant_i8,
             .unrot_out_128 = unrot_out_128,
@@ -858,6 +861,14 @@ pub fn launchMatmulWithScratch(
         };
 
         const use_gemv = (mc < 4 or mat.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
+        const use_nax_p8 = !use_gemv and k.is_metal and
+            mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and
+            k.gemm_plain8_nax_32x64 != null and
+            (mat.flags & abi.HIX2_HI2V7_FLAG_SOA) == 0 and
+            mat.blk_k == 0 and
+            (mat.rows & 63) == 0 and (mat.cols & 63) == 0 and
+            (x_stride & 15) == 0 and
+            (args.x_i8_va & 15) == 0 and (mat.codes_va & 15) == 0;
         const kd: hal.KernelDesc = if (use_gemv) switch (mat.uniform_cid) {
             5, 6, 9, 10 => k.gemv_v6_tri,
             17, 18, 38 => k.gemv_v6_p3sum,
@@ -867,7 +878,9 @@ pub fn launchMatmulWithScratch(
             hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemv_mxfp_e2m1_k3,
             hi2_v7.V7_DRAFT_U2_CODE_ID => k.gemv_draft_u2,
             else => return error.UnsupportedHi2V7Codec,
-        } else switch (mat.uniform_cid) {
+        } else if (use_nax_p8)
+            k.gemm_plain8_nax_32x64.?
+        else switch (mat.uniform_cid) {
             5, 6, 9, 10 => k.gemm_v6_tri,
             17, 18, 38 => k.gemm_v6_p3sum,
             abi.HIX2_HI2V7_CID_PLAIN8 => k.gemm_plain8,
@@ -882,6 +895,8 @@ pub fn launchMatmulWithScratch(
                 .{ .{ mat.rows / 16, mc, 1 }, .{ 256, 1, 1 } }
             else
                 .{ .{ mat.rows / 16, mc, 1 }, .{ 32, 1, 1 } }
+        else if (use_nax_p8)
+            .{ .{ (mat.rows + 63) / 64, (mc + 31) / 32, 1 }, .{ 128, 1, 1 } }
         else if (k.is_metal)
             .{ .{ (mat.rows + 31) / 32, (mc + 15) / 16, 1 }, .{ 128, 1, 1 } }
         else
