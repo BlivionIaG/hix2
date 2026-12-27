@@ -16,6 +16,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_hi4_codec.h"
+#include "hix2_kir_mall.h"
 #include "hix2_kir_mma.h"
 #include "hix2_wmma.h"
 
@@ -206,28 +207,29 @@ struct W4a4Tile64x128<true> {
         uint32_t,
         const uint32_t (&sw)[128 * WPAD],
         const uint32_t (&sa)[64 * APAD],
-        const float (&sws)[128 * CG],
-        const int16_t (&ssq)[128 * CG],
-        const float (&sas)[64 * CG],
-        const float (&szp)[64 * CG]) {
+        const float (&sws)[CG][128],
+        const float (&swsq)[CG][128],
+        const float (&sas)[CG][64],
+        const float (&szp)[CG][64]) {
         const hix2_i32x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
         const uint32_t l16 = lane & 15u;
         const uint32_t row_hi = lane >> 4u;
+        const uint32_t lr0 = wn * 32u + l16;
+        const uint32_t lr1 = lr0 + 16u;
+        #pragma unroll 2
         for (uint32_t gl = 0u; gl < ng; ++gl) {
             const uint32_t aw = gl * 4u;
-            const uint4 bv0 = *reinterpret_cast<const uint4*>(&sw[(wn * 32u + l16) * WPAD + aw]);
-            const uint4 bv1 = *reinterpret_cast<const uint4*>(&sw[(wn * 32u + 16u + l16) * WPAD + aw]);
+            const uint4 bv0 = *reinterpret_cast<const uint4*>(&sw[lr0 * WPAD + aw]);
+            const uint4 bv1 = *reinterpret_cast<const uint4*>(&sw[lr1 * WPAD + aw]);
             const hix2_i32x2 b00 = { static_cast<int>(bv0.x), static_cast<int>(bv0.y) };
             const hix2_i32x2 b01 = { static_cast<int>(bv0.z), static_cast<int>(bv0.w) };
             const hix2_i32x2 b10 = { static_cast<int>(bv1.x), static_cast<int>(bv1.y) };
             const hix2_i32x2 b11 = { static_cast<int>(bv1.z), static_cast<int>(bv1.w) };
 
-            const uint32_t lr0 = wn * 32u + l16;
-            const uint32_t lr1 = lr0 + 16u;
-            const float ws0 = sws[lr0 * CG + gl];
-            const float ws1 = sws[lr1 * CG + gl];
-            const float wsq0 = ws0 * static_cast<float>(ssq[lr0 * CG + gl]);
-            const float wsq1 = ws1 * static_cast<float>(ssq[lr1 * CG + gl]);
+            const float ws0 = sws[gl][lr0];
+            const float ws1 = sws[gl][lr1];
+            const float wsq0 = swsq[gl][lr0];
+            const float wsq1 = swsq[gl][lr1];
 
             #pragma unroll
             for (uint32_t tm = 0u; tm < 2u; ++tm) {
@@ -242,11 +244,12 @@ struct W4a4Tile64x128<true> {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const uint32_t lm = wm * 32u + tm * 16u + (static_cast<uint32_t>(i) << 1) + row_hi;
-                    const float as = sas[lm * CG + gl];
-                    const float az = szp[lm * CG + gl];
+                    const float as = sas[gl][lm];
+                    const float az = szp[gl][lm];
                     acc[tm][0][i] = fmaf(ws0 * as, static_cast<float>(d0[i]), fmaf(wsq0, az, acc[tm][0][i]));
                     acc[tm][1][i] = fmaf(ws1 * as, static_cast<float>(d1[i]), fmaf(wsq1, az, acc[tm][1][i]));
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
         }
     }
@@ -402,6 +405,7 @@ void hix2_w4a4_pack_w_mxfp4_to_i4(Hix2W4a4PackWArgs a) {
 // Opt-in W4A4 tiled GEMM: BM=64 x BN=128, CH=16 words (4 g32 groups = 128 K/tile).
 // Grid: (ceil(ns / 128), ceil(M / 64), 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
+__attribute__((amdgpu_waves_per_eu(::hix2_kir::kKirDefaultMinWavesPerSimd, 16)))
 void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
     constexpr uint32_t BM = 64u;
     constexpr uint32_t BN = 128u;
@@ -412,10 +416,19 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
 
     __shared__ __attribute__((aligned(16))) uint32_t sw[BN * WPAD];
     __shared__ __attribute__((aligned(16))) uint32_t sa[BM * APAD];
+#if defined(HIX2_RDNA3)
+    // Group-major layout eliminates 4-way LDS bank conflicts across lanes 0..15;
+    // swsq stores precomputed ws * sumq to save ds_load + cvt + mul inside the K loop.
+    __shared__ float sws[CG][BN];
+    __shared__ float swsq[CG][BN];
+    __shared__ float sas[CG][BM];
+    __shared__ float szp[CG][BM];
+#else
     __shared__ float sws[BN * CG];
     __shared__ int16_t ssq[BN * CG];
     __shared__ float sas[BM * CG];
     __shared__ float szp[BM * CG];
+#endif
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t lane = tid & 31u;
@@ -495,6 +508,41 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
                 sa[lt * APAD + cw] = (tok < p.M && k0 + cw < k_words) ? aq[static_cast<uint64_t>(tok) * k_words + k0 + cw] : 0u;
             }
         }
+#if defined(HIX2_RDNA3)
+        for (uint32_t idx = tid; idx < BN * CG; idx += 256u) {
+            const uint32_t lr = idx >> 2;
+            const uint32_t gg = idx & 3u;
+            const uint32_t row = row0 + lr;
+            const uint32_t g = (k0 >> 2) + gg;
+            float ws = 0.0f;
+            float wsq = 0.0f;
+            if (row < p.ns && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
+                ws = hix2_h_bits2f(ws_g[gi]);
+                wsq = ws * static_cast<float>(sumq_g[gi]);
+            }
+            sws[gg][lr] = ws;
+            swsq[gg][lr] = wsq;
+        }
+        {
+            const uint32_t lt = tid >> 2;
+            const uint32_t gg = tid & 3u;
+            const uint32_t tok = tok0 + lt;
+            const uint32_t g = (k0 >> 2) + gg;
+            float as = 0.0f, az = 0.0f;
+            if (tok < p.M && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
+                as = sa_g[gi];
+                az = zp_g[gi];
+            }
+            sas[gg][lt] = as;
+            szp[gg][lt] = az;
+        }
+        __syncthreads();
+
+        const uint32_t ng = (k_words - k0 >= CH) ? CG : ((k_words - k0) >> 2);
+        tile.compute(ng, wave, lane, row0, p.ns, sw, sa, sws, swsq, sas, szp);
+#else
         for (uint32_t idx = tid; idx < BN * CG; idx += 256u) {
             const uint32_t lr = idx >> 2;
             const uint32_t gg = idx & 3u;
@@ -528,6 +576,7 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
 
         const uint32_t ng = (k_words - k0 >= CH) ? CG : ((k_words - k0) >> 2);
         tile.compute(ng, wave, lane, row0, p.ns, sw, sa, sws, ssq, sas, szp);
+#endif
         __syncthreads();
     }
 
