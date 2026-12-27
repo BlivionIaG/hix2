@@ -136,7 +136,7 @@ __device__ __forceinline__ void hi4_act_prep_impl(const hix2_kir::Hix2Hi4ActPrep
         hix2_kir::hi4_fwht8_wave32(v, a.had_block);
     }
 
-    const bool use_asym = (a.flags & hix2_kir::HIX2_HI4_FLAG_ASYM_ZP) != 0u;
+    const bool use_asym = (a.flags & HIX2_HI4_FLAG_ASYM_ZP) != 0u;
     const uint32_t G = a.group_size;
 
     float sa_f = 0.0f;
@@ -359,7 +359,7 @@ struct Hi4GemmTile {
         G_CPTR(uint16_t) x_out_g = reinterpret_cast<G_CPTR(uint16_t)>(p.x_out_va);
         G_CPTR(int8_t) esc_cw_g = reinterpret_cast<G_CPTR(int8_t)>(p.esc_cw8_va);
         G_CPTR(uint16_t) esc_cs_g = reinterpret_cast<G_CPTR(uint16_t)>(p.esc_cs_va);
-        const bool out_f32 = (p.flags & hix2_kir::HIX2_HI4_FLAG_OUT_F32) != 0u;
+        const bool out_f32 = (p.flags & HIX2_HI4_FLAG_OUT_F32) != 0u;
         const bool has_out = (p.k_out > 0u && x_out_g != nullptr && esc_cw_g != nullptr && esc_cs_g != nullptr);
 
         #pragma unroll
@@ -747,7 +747,7 @@ struct Hi4GemmTile<BM, BN, G, ASYM, true> {
         G_CPTR(uint16_t) x_out_g = reinterpret_cast<G_CPTR(uint16_t)>(p.x_out_va);
         G_CPTR(int8_t) esc_cw_g = reinterpret_cast<G_CPTR(int8_t)>(p.esc_cw8_va);
         G_CPTR(uint16_t) esc_cs_g = reinterpret_cast<G_CPTR(uint16_t)>(p.esc_cs_va);
-        const bool out_f32 = (p.flags & hix2_kir::HIX2_HI4_FLAG_OUT_F32) != 0u;
+        const bool out_f32 = (p.flags & HIX2_HI4_FLAG_OUT_F32) != 0u;
         const bool has_out = (p.k_out > 0u && p.k_out <= 16u && x_out_g != nullptr && esc_cw_g != nullptr && esc_cs_g != nullptr);
 
         // Stage x_out[BM, k_out] and esc_cs[k_out] once into reused LDS (0 extra VGPRs, zero redundant DRAM loads!)

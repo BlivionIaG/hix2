@@ -13,10 +13,6 @@
 
 namespace hix2_kir {
 
-static constexpr uint32_t HIX2_HI4_FLAG_MIDRISE16 = (1u << 0);
-static constexpr uint32_t HIX2_HI4_FLAG_ASYM_ZP   = (1u << 1);
-static constexpr uint32_t HIX2_HI4_FLAG_OUT_F32   = (1u << 2);
-
 struct Hix2Hi4ActPrepArgs {
     uint64_t x_va;          // const __half[M, K] (16B aligned)
     uint64_t rot_signs_va;  // const int8_t[K] (+/-1), or 0 => no sign flip
