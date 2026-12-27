@@ -3684,6 +3684,15 @@ pub fn build(b: *std.Build) void {
     });
     pp_plan_tests.use_llvm = true;
     test_step.dependOn(&b.addRunArtifact(pp_plan_tests).step);
+    const inkling2_router_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/model/inkling2/router_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    inkling2_router_tests.use_llvm = true;
+    test_step.dependOn(&b.addRunArtifact(inkling2_router_tests).step);
     const main_test_step = b.step("main-test", "Run host main unit tests");
     main_test_step.dependOn(&b.addRunArtifact(main_tests).step);
     if (target.result.os.tag == .linux) {
