@@ -2483,13 +2483,14 @@ pub fn xI8ScratchBytes(
     return @max(max_pairs * moe_cols, max_m * dense_cols);
 }
 
-pub fn computeScratchSizesTp(
+pub fn computeScratchSizesTpForPle(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
     qsa_ws_enabled: bool,
+    num_ple_layers_override: ?usize,
 ) [69 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
         .allow_hc_shard = true,
@@ -2534,7 +2535,7 @@ pub fn computeScratchSizesTp(
     const x_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), x_i8_max_cols / 32) else if (is_fitq2) @max(@as(usize, 1), (x_i8_max_cols + 127) / 128) else 1;
     const h_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), H / 32) else if (is_fitq2) @max(@as(usize, 1), (H + 127) / 128) else 1;
     const sh_sc_cols: usize = if (is_ggml) @max(@as(usize, 1), @max(H, sh_inter) / 32) else if (is_fitq2) @max(@as(usize, 1), (@max(H, sh_inter) + 127) / 128) else 1;
-    const num_ple = @max(@as(usize, 1), countPleLayers(mc));
+    const num_ple = @max(@as(usize, 1), num_ple_layers_override orelse countPleLayers(mc));
     const max_mrope: usize = @min(max_seq, @as(usize, 65536));
 
     return .{
@@ -2613,6 +2614,32 @@ pub fn computeScratchSizesTp(
     };
 }
 
+pub fn computeScratchSizesTp(
+    mc: *const model_config.ModelConfig,
+    max_seq: usize,
+    max_m: usize,
+    max_active_seqs: usize,
+    tp_world: u32,
+    qsa_ws_enabled: bool,
+) [69 + v5_splitk_slots]usize {
+    return computeScratchSizesTpForPle(mc, max_seq, max_m, max_active_seqs, tp_world, qsa_ws_enabled, null);
+}
+
+pub fn computeScratchVramBytesTpForPle(
+    mc: *const model_config.ModelConfig,
+    max_seq: usize,
+    max_m: usize,
+    max_active_seqs: usize,
+    tp_world: u32,
+    qsa_ws_enabled: bool,
+    num_ple_layers_override: ?usize,
+) usize {
+    const scratch_sizes = computeScratchSizesTpForPle(mc, max_seq, max_m, max_active_seqs, tp_world, qsa_ws_enabled, num_ple_layers_override);
+    var scratch_bytes: usize = 64 * 1024;
+    for (scratch_sizes) |sz| scratch_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
+    return scratch_bytes;
+}
+
 pub fn computeScratchVramBytesTp(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
@@ -2621,10 +2648,7 @@ pub fn computeScratchVramBytesTp(
     tp_world: u32,
     qsa_ws_enabled: bool,
 ) usize {
-    const scratch_sizes = computeScratchSizesTp(mc, max_seq, max_m, max_active_seqs, tp_world, qsa_ws_enabled);
-    var scratch_bytes: usize = 64 * 1024;
-    for (scratch_sizes) |sz| scratch_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
-    return scratch_bytes;
+    return computeScratchVramBytesTpForPle(mc, max_seq, max_m, max_active_seqs, tp_world, qsa_ws_enabled, null);
 }
 
 pub const Qwen4VramEstimate = struct {
@@ -3061,6 +3085,51 @@ test "qsaScoresScratchBytes preserves full capacity when qsa_ws is enabled" {
     const aligned_diff = computeScratchVramBytesTp(&mc, aligned_seq, max_m, 4, 1, true) -
         computeScratchVramBytesTp(&mc, aligned_seq, max_m, 4, 1, false);
     try std.testing.expectEqual((max_m - qsa_score_tile_rows) * stride * 4, aligned_diff);
+}
+
+test "computeScratchSizesTpForPle sizes ple_e from stage-local PLE layer count" {
+    const mc = model_config.ModelConfig{
+        .arch = .qwen4_moe,
+        .quant_format = .hi2_v6_1,
+        .num_hidden_layers = 8,
+        .ple_layer_id = 2,
+        .ple_embed_dim = 2048,
+        .hidden_size = 2048,
+        .intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .n_routed_experts = 256,
+        .num_experts_per_tok = 8,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+        .linear_num_key_heads = 16,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 32,
+        .linear_value_head_dim = 128,
+    };
+    const full_ple = countPleLayers(&mc);
+    try std.testing.expectEqual(@as(usize, 1), full_ple);
+
+    const full_sz = computeScratchSizesTp(&mc, 8192, 64, 4, 1, false);
+    const ovr3_sz = computeScratchSizesTpForPle(&mc, 8192, 64, 4, 1, false, 3);
+    const zero_sz = computeScratchSizesTpForPle(&mc, 8192, 64, 4, 1, false, 0);
+    const ple_emb_dim: usize = @max(@as(usize, @intCast(mc.hidden_size)), @as(usize, @intCast(mc.ple_embed_dim)));
+    const stride = pleEStrideBytes(64, ple_emb_dim);
+
+    try std.testing.expectEqual(stride, full_sz[13]);
+    try std.testing.expectEqual(3 * stride, ovr3_sz[13]);
+    try std.testing.expectEqual(stride, zero_sz[13]);
+    try std.testing.expectEqual(
+        2 * stride,
+        computeScratchVramBytesTpForPle(&mc, 8192, 64, 4, 1, false, 3) -
+            computeScratchVramBytesTp(&mc, 8192, 64, 4, 1, false),
+    );
 }
 
 test "verifyBucketLen uses <= 4 buckets and keeps Qwen4GraphKey bounded" {

@@ -8321,6 +8321,37 @@ inline fn recordPpHandoffPatches(g: *aql_graph.AqlGraph, is_out: bool, is_wait: 
     try g.recordPatch(dir_idx, flag_off, .pp_flag_va_u64);
 }
 
+inline fn hasPeerMappedPpOut0(self: anytype) bool {
+    if (comptime !@hasField(@TypeOf(self.*), "pp_out")) return false;
+    if (self.pp_out[0]) |pp_ret| return pp_ret.peer_mapped;
+    return false;
+}
+
+fn submitPpTokenWritebackIfConfigured(
+    self: anytype,
+    rk0_q: hal.QueueHandle,
+    out_tok_base_va: u64,
+    n_sample: u32,
+    opts: hal.DispatchOpts,
+    active_capture: bool,
+    active_graph0: ?*aql_graph.AqlGraph,
+) !bool {
+    if (comptime !@hasField(@TypeOf(self.*), "pp_out")) return false;
+    if (self.pp_out[0]) |pp_ret| {
+        if (!pp_ret.peer_mapped) return false;
+        const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
+            (if (self.pp_seq == 0) 1 else self.pp_seq)
+        else
+            1;
+        try pp_ret.submitTokenWriteback(rk0_q, pp_seq_wb, out_tok_base_va, n_sample, opts);
+        if (active_capture) {
+            if (active_graph0) |g| try recordPpHandoffPatches(g, true, false);
+        }
+        return true;
+    }
+    return false;
+}
+
 inline fn splitPreSegIndex(l: usize, layer_start: usize) usize {
     return 2 * (l - layer_start);
 }
@@ -8816,20 +8847,7 @@ fn submitFinalLmHeadAndSample(
                 first_s2 = false;
             }
         }
-        if (w == 1 and (comptime @hasField(@TypeOf(self.*), "pp_out"))) {
-            if (self.pp_out[0]) |pp_ret| {
-                const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
-                    (if (self.pp_seq == 0) 1 else self.pp_seq)
-                else
-                    1;
-                if (pp_ret.peer_mapped) {
-                    try pp_ret.submitTokenWriteback(rk.q, pp_seq_wb, out_tok_base_va, @intCast(n_sample), q_pipe);
-                    if (active_capture.*) {
-                        if (active_graphs[0]) |g| try recordPpHandoffPatches(g, true, false);
-                    }
-                }
-            }
-        }
+        _ = try submitPpTokenWritebackIfConfigured(self, rk.q, out_tok_base_va, n_sample, q_pipe, active_capture.*, active_graphs[0]);
         if (active_capture.*) {
             try finishCapturedGraphsWithSigs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, sig_arr, !use_split_head);
         } else {
@@ -8886,7 +8904,14 @@ fn submitFinalLmHeadAndSample(
         }
         if (active_capture.*) {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], null);
+            _ = try submitPpTokenWritebackIfConfigured(self, self.rankAt(0).q, out_tok_vas[0], n_sample, q_pipe, true, active_graphs[0]);
             try finishCapturedGraphsWithSigs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, sig_arr, !use_split_head);
+        } else if (hasPeerMappedPpOut0(self)) {
+            try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], null);
+            _ = try submitPpTokenWritebackIfConfigured(self, self.rankAt(0).q, out_tok_vas[0], n_sample, q_pipe, false, null);
+            for (0..w) |r| {
+                try self.device.submitBarrier(self.rankAt(r).q, &.{}, sig_arr[r]);
+            }
         } else {
             var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
             for (0..w) |r| tp_sigs_val[r] = sig_arr[r].*;
@@ -10652,7 +10677,7 @@ fn forwardBatchImpl(
             for (0..w) |r| sync_sig_arr[r] = self.rankAt(r).sig;
             const head_sigs = if (can_async_commit) &async_sig_arr else &sync_sig_arr;
             try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, io_slot, head_sigs, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
-            if (pp_has_out and w == 1) pp_seq_used = true;
+            if (pp_has_out and (w == 1 or !any_stochastic)) pp_seq_used = true;
         }
         if (use_split_graph) {
             try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
@@ -11309,4 +11334,52 @@ test "validatePpStageChannels requires pp_in on non-embed and pp_out on non-head
     d.pp_out = @splat(null);
     const last_ok = try validatePpStageChannels(&d, 2, last);
     try std.testing.expect(last_ok.has_in and !last_ok.has_out);
+}
+
+test "submitPpTokenWritebackIfConfigured writes back on pp_out[0] for TP>1 head stage" {
+    const FakeOut = struct {
+        peer_mapped: bool,
+        called: bool = false,
+        last_seq: u32 = 0,
+        last_va: u64 = 0,
+        last_n: u32 = 0,
+        fn submitTokenWriteback(
+            self: *@This(),
+            _: hal.QueueHandle,
+            seq: u32,
+            va: u64,
+            n: u32,
+            _: hal.DispatchOpts,
+        ) !void {
+            self.called = true;
+            self.last_seq = seq;
+            self.last_va = va;
+            self.last_n = n;
+        }
+    };
+    const Dummy = struct {
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*FakeOut = @splat(null),
+        pp_seq: u32 = 9,
+    };
+    var out = FakeOut{ .peer_mapped = true };
+    var d = Dummy{};
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+    const opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+
+    try std.testing.expect(!hasPeerMappedPpOut0(&d));
+    try std.testing.expect(!(try submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null)));
+
+    d.pp_out[0] = &out;
+    out.peer_mapped = false;
+    try std.testing.expect(!hasPeerMappedPpOut0(&d));
+    try std.testing.expect(!(try submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null)));
+    try std.testing.expect(!out.called);
+
+    out.peer_mapped = true;
+    try std.testing.expect(hasPeerMappedPpOut0(&d));
+    try std.testing.expect(try submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null));
+    try std.testing.expect(out.called);
+    try std.testing.expectEqual(@as(u32, 9), out.last_seq);
+    try std.testing.expectEqual(@as(u64, 0x5000_0000), out.last_va);
+    try std.testing.expectEqual(@as(u32, 2), out.last_n);
 }
