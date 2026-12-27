@@ -970,9 +970,12 @@ pub const BpeTokenizer = struct {
         while (pos < text.len) {
             // Check lstrip added tokens (e.g. `<mask>`) at the start of a whitespace run so
             // preceding whitespace including `\n` is absorbed before non-lstrip tokens like `\n`.
-            if (self.has_lstrip_added and std.ascii.isWhitespace(text[pos])) {
-                var ws_end = pos + 1;
-                while (ws_end < text.len and std.ascii.isWhitespace(text[ws_end])) : (ws_end += 1) {}
+            if (self.has_lstrip_added and whitespaceLenAt(text, pos) != null) {
+                var ws_end = pos;
+                while (ws_end < text.len) {
+                    const wl = whitespaceLenAt(text, ws_end) orelse break;
+                    ws_end += wl;
+                }
                 if (ws_end < text.len) {
                     if (self.matchAddedAt(text, ws_end)) |ltok| {
                         if (ltok.lstrip) {
@@ -981,7 +984,10 @@ pub const BpeTokenizer = struct {
                             }
                             var tok_end = ws_end + ltok.content.len;
                             if (ltok.rstrip) {
-                                while (tok_end < text.len and std.ascii.isWhitespace(text[tok_end])) : (tok_end += 1) {}
+                                while (tok_end < text.len) {
+                                    const wl = whitespaceLenAt(text, tok_end) orelse break;
+                                    tok_end += wl;
+                                }
                             }
                             try emitChunkTok(allocator, out, out_spans, ltok.id, pos, tok_end);
                             pos = tok_end;
@@ -994,8 +1000,8 @@ pub const BpeTokenizer = struct {
             if (self.matchAddedAt(text, pos)) |tok| {
                 var eff_pos = pos;
                 if (tok.lstrip) {
-                    while (eff_pos > span_start and std.ascii.isWhitespace(text[eff_pos - 1])) {
-                        eff_pos -= 1;
+                    while (prevWhitespaceStart(text, span_start, eff_pos)) |ws_start| {
+                        eff_pos = ws_start;
                     }
                 }
                 if (eff_pos > span_start) {
@@ -1003,7 +1009,10 @@ pub const BpeTokenizer = struct {
                 }
                 var tok_end = pos + tok.content.len;
                 if (tok.rstrip) {
-                    while (tok_end < text.len and std.ascii.isWhitespace(text[tok_end])) : (tok_end += 1) {}
+                    while (tok_end < text.len) {
+                        const wl = whitespaceLenAt(text, tok_end) orelse break;
+                        tok_end += wl;
+                    }
                 }
                 try emitChunkTok(allocator, out, out_spans, tok.id, eff_pos, tok_end);
                 pos = tok_end;
@@ -2712,6 +2721,22 @@ fn isUnicodePunctOrSym(cp: u21) bool {
     return false;
 }
 
+fn whitespaceLenAt(text: []const u8, pos: usize) ?usize {
+    if (pos >= text.len) return null;
+    if (text[pos] < 0x80) return if (std.ascii.isWhitespace(text[pos])) 1 else null;
+    const len = utf8SeqLen(text[pos..]);
+    const cp = decodeUtf8Safe(text[pos..][0..len]);
+    return if (isWhitespace(cp)) len else null;
+}
+
+fn prevWhitespaceStart(text: []const u8, min_pos: usize, end_pos: usize) ?usize {
+    if (end_pos <= min_pos) return null;
+    const start = prevUtf8Start(text, end_pos);
+    if (start < min_pos) return null;
+    const wl = whitespaceLenAt(text, start) orelse return null;
+    return if (start + wl == end_pos) start else null;
+}
+
 fn isWhitespace(cp: u21) bool {
     return switch (cp) {
         0x0009...0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
@@ -3229,6 +3254,10 @@ test "BpeTokenizer loads native tiktoken.model with special tokens, roundtrips, 
     defer tok_f.deinit();
     try std.testing.expectEqual(@as(?u32, 1000), tok_f.bos_id);
     try std.testing.expect(tok_f.isEos(1002));
+    // lstrip absorbs preceding Unicode whitespace (U+2003 em space) with <|tok|>.
+    const ls_ids = try tok_f.encode(allocator, "a\xE2\x80\x83<|tok|>b", false);
+    defer allocator.free(ls_ids);
+    try std.testing.expectEqualSlices(u32, &.{ 'a', 1004, 'b' }, ls_ids);
     const missing_path = try std.fs.path.join(allocator, &.{ dir_path, "missing.tiktoken" });
     defer allocator.free(missing_path);
     const missing_err = if (comptime builtin.os.tag == .linux) error.OpenFailed else error.FileNotFound;
