@@ -14,6 +14,7 @@ const expert_pager = @import("../../mem/expert_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const spec = @import("../../spec/spec.zig");
 const backend_mod = @import("../backend.zig");
+const spotlight_head_mod = @import("../spotlight_head.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const engram_mod = @import("engram.zig");
@@ -52,7 +53,45 @@ pub const EngineConfig = struct {
     kv_resident_tokens: u32 = 0,
     kv_i8: bool = false,
     enforce_zero_eager_decode: bool = false,
+    spotlight_head_path: ?[]const u8 = null,
 };
+
+pub const SpotlightMlaKernels = struct {
+    lse_f16: hal.KernelDesc,
+    accum_f16: hal.KernelDesc,
+};
+
+comptime {
+    if (@sizeOf(abi.Hix2Ds41SpotlightMlaArgs) != 160) {
+        @compileError("Hix2Ds41SpotlightMlaArgs size mismatch with abi/deepseek41/hix2_dsv41_spotlight_mla_abi.h");
+    }
+}
+
+pub fn loadSpotlightMlaKernelsForDev(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+) !SpotlightMlaKernels {
+    const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_spotlight_mla.hsaco");
+    return .{
+        .lse_f16 = try device.getKernel(mod, "hix2_ds41_spotlight_mla_lse_f16"),
+        .accum_f16 = try device.getKernel(mod, "hix2_ds41_spotlight_mla_accum_f16"),
+    };
+}
+
+pub fn validateSpotlightHeadShape(
+    sh: *const spotlight_head_mod.SpotlightHead,
+    expected_layers: usize,
+    expected_heads: usize,
+) !void {
+    if (expected_layers == 0 or expected_heads == 0 or
+        sh.n_global_layers != expected_layers or sh.n_q_heads != expected_heads)
+    {
+        return error.InvalidSpotlightHeadShape;
+    }
+}
 
 const WaitingReq = struct {
     req_id: u64,
@@ -108,6 +147,8 @@ pub const DeepSeek41Engine = struct {
     last_step_was_prefill: bool = false,
     mtp_prof: bool = false,
     eos: backend_mod.EosSet = .{},
+    spotlight_k: [abi.HIX2_TP_MAX_WORLD]?SpotlightMlaKernels = @splat(null),
+    spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
 
     total_radix_hits: u64 = 0,
     total_prefill_tokens_saved: u64 = 0,
@@ -490,6 +531,21 @@ pub const DeepSeek41Engine = struct {
             .disk_paths = disk_paths,
             .slots = slots,
         };
+        if (backend_kind != .metal and backend_kind != .cpu) {
+            eng.loadSpotlightKernels(io, hsaco_dir) catch {
+                eng.spotlight_k = @splat(null);
+            };
+        }
+        if (cfg.spotlight_head_path) |sh_path| {
+            eng.spotlight_head = try spotlight_head_mod.SpotlightHead.loadFromFileForShape(
+                allocator,
+                io,
+                sh_path,
+                eng.numMlaLayers(),
+                eng.numQHeads(),
+            );
+        }
+        errdefer if (eng.spotlight_head) |*sh| sh.deinit();
         for (0..tp_world) |ri| {
             eng.rn.ranks[ri].w = &eng.w_ranks[ri];
         }
@@ -507,6 +563,7 @@ pub const DeepSeek41Engine = struct {
     }
 
     pub fn deinit(self: *DeepSeek41Engine) void {
+        if (self.spotlight_head) |*sh| sh.deinit();
         for (self.waiting.items) |wr| self.allocator.free(wr.prompt_tokens);
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
@@ -1178,6 +1235,561 @@ pub const DeepSeek41Engine = struct {
             }
         }
     }
+
+    pub fn numMlaLayers(self: *const DeepSeek41Engine) usize {
+        if (self.rn.ranks.len == 0) return 0;
+        return self.w.layers.len;
+    }
+
+    pub fn numQHeads(self: *const DeepSeek41Engine) usize {
+        return self.w.mc.num_attention_heads;
+    }
+
+    pub fn loadSpotlightKernels(self: *DeepSeek41Engine, io: std.Io, hsaco_dir: []const u8) !void {
+        if (self.rn.is_metal or self.rn.ranks.len == 0) return error.SpotlightNotSupported;
+        var loaded: [abi.HIX2_TP_MAX_WORLD]?SpotlightMlaKernels = @splat(null);
+        for (self.rn.ranks, 0..) |rk, ri| {
+            loaded[ri] = try loadSpotlightMlaKernelsForDev(
+                self.allocator,
+                io,
+                self.device,
+                hsaco_dir,
+                rk.dev_idx,
+            );
+        }
+        self.spotlight_k = loaded;
+    }
+
+    pub fn setSpotlightHead(self: *DeepSeek41Engine, sh: spotlight_head_mod.SpotlightHead) !void {
+        try validateSpotlightHeadShape(&sh, self.numMlaLayers(), self.numQHeads());
+        if (self.spotlight_head) |*old| old.deinit();
+        self.spotlight_head = sh;
+    }
+
+    pub fn loadSpotlightHead(self: *DeepSeek41Engine, io: std.Io, path: []const u8) !void {
+        const sh = try spotlight_head_mod.SpotlightHead.loadFromFileForShape(
+            self.allocator,
+            io,
+            path,
+            self.numMlaLayers(),
+            self.numQHeads(),
+        );
+        errdefer {
+            var tmp = sh;
+            tmp.deinit();
+        }
+        try self.setSpotlightHead(sh);
+    }
+
+    pub fn loadSpotlightHeadFromSlice(self: *DeepSeek41Engine, data: []const u8) !void {
+        const sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(
+            self.allocator,
+            data,
+            self.numMlaLayers(),
+            self.numQHeads(),
+        );
+        errdefer {
+            var tmp = sh;
+            tmp.deinit();
+        }
+        try self.setSpotlightHead(sh);
+    }
+
+    pub fn supportsSpotlight(self: *const DeepSeek41Engine) bool {
+        if (self.rn.is_metal or self.rn.ranks.len == 0) return false;
+        const n_layers = self.numMlaLayers();
+        const n_q = self.numQHeads();
+        if (n_layers == 0 or n_q == 0) return false;
+        const hd = self.w.mc.head_dim;
+        if (hd == 0 or hd > 512 or (hd & 3) != 0) return false;
+        if (self.w.mc.qk_rope_head_dim > hd) return false;
+        if (self.slots.len > 0 and self.slots[0].kv.main_kv_is_i8 and (hd & 31) != 0) return false;
+        for (0..self.rn.ranks.len) |ri| {
+            if (self.spotlight_k[ri] == null) return false;
+        }
+        return true;
+    }
+
+    pub fn spotlightSidecarNeedsPerHead(
+        use_sidecar: bool,
+        mlp_hidden: usize,
+        num_lines: usize,
+        ctx_len: usize,
+        max_seq_len: usize,
+    ) bool {
+        return use_sidecar and mlp_hidden > 0 and num_lines > 0 and ctx_len <= max_seq_len;
+    }
+
+    pub fn validateSpotlightRequest(self: *const DeepSeek41Engine, req: backend_mod.SpotlightRequest) !void {
+        if (self.spotlight_head) |*sh| {
+            try validateSpotlightHeadShape(sh, self.numMlaLayers(), self.numQHeads());
+        }
+        const prefix_len = req.prefix_tokens.len;
+        if (prefix_len == 0 or req.queries.len == 0 or
+            req.ctx_tok_end <= req.ctx_tok_start or
+            req.ctx_tok_end > prefix_len or
+            req.heads.len > backend_mod.MAX_SPOTLIGHT_HEADS)
+        {
+            return error.InvalidSpotlightRequest;
+        }
+        const max_seq = self.cfg.max_seq_len;
+        for (req.queries) |qr| {
+            const q_end = qr.resolvedEnd();
+            if (qr.tokens.len == 0 or qr.probe_start >= q_end or q_end > qr.tokens.len or
+                prefix_len + qr.tokens.len > max_seq)
+            {
+                return error.InvalidSpotlightRequest;
+            }
+        }
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (self.spotlight_head != null and req.heads.len == 0) {
+            try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, max_seq);
+        }
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
+    }
+
+    const SpotlightCaptureCtx = struct {
+        eng: *DeepSeek41Engine,
+        ctx_start: u32,
+        ctx_len: u32,
+        inv_q_total: f32,
+        per_head: bool,
+        n_q_heads: usize,
+        n_heads_loc: usize,
+        lse_vas: []const u64,
+        out_vas: []const u64,
+        hw_vas: []const u64,
+        inv_temp_vas: []const u64,
+        layer_active: []const bool,
+
+        fn onMla(ctx_ptr: *anyopaque, q_handle: hal.QueueHandle, args: ds41_runner.SpotlightMlaArgs) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (args.layer_idx >= self.layer_active.len or !self.layer_active[args.layer_idx]) return;
+            const sk = self.eng.spotlight_k[args.rank] orelse return error.SpotlightNotSupported;
+            if (args.n_heads_loc == 0 or args.q_m == 0) return;
+
+            const head_off_elems: u64 = @as(u64, args.layer_idx) * self.n_q_heads +
+                @as(u64, args.rank) * self.n_heads_loc;
+            const head_w_va: u64 = if (!self.per_head and self.hw_vas[args.rank] != 0)
+                self.hw_vas[args.rank] + head_off_elems * @sizeOf(f32)
+            else
+                0;
+            const inv_t_va: u64 = if (self.inv_temp_vas[args.rank] != 0)
+                self.inv_temp_vas[args.rank] + head_off_elems * @sizeOf(f32)
+            else
+                0;
+
+            const out_layer_off_elems: u64 = if (self.per_head)
+                @as(u64, args.layer_idx) * self.n_heads_loc * self.ctx_len
+            else
+                0;
+            const out_scores_va: u64 = self.out_vas[args.rank] + out_layer_off_elems * @sizeOf(f32);
+
+            const mla_args = abi.Hix2Ds41SpotlightMlaArgs{
+                .q_va = args.q_va,
+                .window_va = args.window_va,
+                .recent_kv_va = args.recent_kv_va,
+                .main_kv_va = args.main_kv_va,
+                .selected_va = args.selected_va,
+                .res_va = args.res_va,
+                .sink_va = args.sink_va,
+                .lse_l2_va = self.lse_vas[args.rank],
+                .head_weights_va = head_w_va,
+                .head_inv_temps_va = inv_t_va,
+                .out_scores_va = out_scores_va,
+                .n_heads = args.n_heads_loc,
+                .head_dim = args.head_dim,
+                .rope_dim = args.rope_dim,
+                .window_cap = args.window_cap,
+                .ratio = args.ratio,
+                .selected_k = args.selected_k,
+                .selected_stride = args.selected_stride,
+                .n_rows = args.n_rows,
+                .n_slots = args.n_slots,
+                .kv_mode = if (args.main_kv_is_i8)
+                    abi.HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32
+                else
+                    abi.HIX2_DS41_SPOTLIGHT_MLA_KV_FP16,
+                .q_m = args.q_m,
+                .q_pos_start = args.q_pos_start,
+                .recent_pos_start = args.recent_pos_start,
+                .ctx_start = self.ctx_start,
+                .ctx_len = self.ctx_len,
+                .attn_scale = 0.0,
+                .inv_q_total = self.inv_q_total,
+                .pad0 = 0,
+            };
+
+            const ka = std.mem.asBytes(&mla_args);
+            try self.eng.device.submitKernelEx(
+                q_handle,
+                sk.lse_f16,
+                .{ args.q_m, args.n_heads_loc, 1 },
+                .{ 32, 1, 1 },
+                0,
+                ka,
+                null,
+                .{ .barrier = true, .flush_doorbell = false },
+            );
+            try self.eng.device.submitKernelEx(
+                q_handle,
+                sk.accum_f16,
+                .{ self.ctx_len, if (head_w_va != 0) 1 else args.n_heads_loc, 1 },
+                .{ 32, 1, 1 },
+                0,
+                ka,
+                null,
+                .{ .barrier = true, .flush_doorbell = false },
+            );
+        }
+    };
+
+    pub fn spotlightScore(
+        self: *DeepSeek41Engine,
+        allocator: std.mem.Allocator,
+        req: backend_mod.SpotlightRequest,
+    ) anyerror!backend_mod.SpotlightResult {
+        if (self.hasActiveWork()) return error.EngineBusy;
+        if (!self.supportsSpotlight()) return error.SpotlightNotSupported;
+        try self.validateSpotlightRequest(req);
+
+        const n_ranks = self.rn.ranks.len;
+        const n_layers = self.numMlaLayers();
+        const n_q = self.numQHeads();
+        const n_heads_loc: usize = self.w.tp_plan.n_heads_local;
+        const n_total_heads = n_layers * n_q;
+        const prefix_len = req.prefix_tokens.len;
+        const ctx_start: u32 = @intCast(req.ctx_tok_start);
+        const ctx_len: u32 = @intCast(req.ctx_tok_end - req.ctx_tok_start);
+        const use_sidecar = (self.spotlight_head != null and req.heads.len == 0);
+        const sidecar_mlp = if (use_sidecar)
+            spotlightSidecarNeedsPerHead(true, self.spotlight_head.?.mlp_hidden, req.num_lines, ctx_len, self.cfg.max_seq_len)
+        else
+            false;
+        const capture_per_head = req.per_head or sidecar_mlp;
+
+        const layer_active = try allocator.alloc(bool, n_layers);
+        defer allocator.free(layer_active);
+        @memset(layer_active, false);
+
+        const flat_weights = try allocator.alloc(f32, n_total_heads);
+        defer allocator.free(flat_weights);
+        @memset(flat_weights, 0.0);
+
+        if (req.heads.len > 0) {
+            const sub_by_layer = try allocator.alloc(?usize, n_layers);
+            defer allocator.free(sub_by_layer);
+            for (0..n_layers) |li| sub_by_layer[li] = li;
+            try backend_mod.normalizeSpotlightHeadWeights(
+                allocator,
+                req.heads,
+                sub_by_layer,
+                n_layers,
+                n_q,
+                flat_weights,
+            );
+            for (0..n_layers) |li| {
+                const src = flat_weights[li * n_q ..][0..n_q];
+                var active = capture_per_head;
+                for (src) |w| {
+                    if (w != 0.0) active = true;
+                }
+                layer_active[li] = active;
+            }
+        } else if (use_sidecar) {
+            const sh = self.spotlight_head.?;
+            @memcpy(flat_weights, sh.head_weights[0..n_total_heads]);
+            @memset(layer_active, true);
+        } else {
+            const first_li: usize = switch (req.thinking) {
+                .low => n_layers - @max(@as(usize, 1), n_layers / 3),
+                .med => n_layers / 2,
+                .high, .max => 0,
+            };
+            const active_layers = n_layers - first_li;
+            const uniform_w: f32 = 1.0 / @as(f32, @floatFromInt(active_layers * n_q));
+            for (first_li..n_layers) |li| {
+                @memset(flat_weights[li * n_q ..][0..n_q], uniform_w);
+                layer_active[li] = true;
+            }
+            if (capture_per_head) @memset(layer_active, true);
+        }
+
+        const out_elems_per_rank = if (capture_per_head)
+            std.math.mul(usize, n_layers * n_heads_loc, ctx_len) catch return error.InvalidSpotlightRequest
+        else
+            ctx_len;
+        const out_bytes_per_rank = std.math.mul(usize, out_elems_per_rank, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
+        const lse_bytes_per_rank = std.math.mul(usize, @as(usize, self.cfg.max_chunk) * n_heads_loc, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
+
+        var gpu_idle = true;
+        var lse_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var out_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var hw_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var inv_t_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var lse_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var hw_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var inv_temp_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var out_ptrs: [abi.HIX2_TP_MAX_WORLD][*]f32 = undefined;
+        var out_raw_ptrs: [abi.HIX2_TP_MAX_WORLD][]u8 = undefined;
+
+        defer if (gpu_idle) {
+            for (0..n_ranks) |ri| {
+                if (lse_bufs[ri]) |b| self.device.freeMem(b);
+                if (out_bufs[ri]) |b| self.device.freeMem(b);
+                if (hw_bufs[ri]) |b| self.device.freeMem(b);
+                if (inv_t_bufs[ri]) |b| self.device.freeMem(b);
+            }
+        };
+
+        const want_inv_temps = use_sidecar and self.spotlight_head.?.has_nonunit_temps;
+        for (self.rn.ranks, 0..) |rk, ri| {
+            const lb = try self.device.allocMem(rk.dev_idx, lse_bytes_per_rank, .host_pinned);
+            lse_bufs[ri] = lb;
+            lse_vas[ri] = lb.va;
+
+            const ob = try self.device.allocMem(rk.dev_idx, out_bytes_per_rank, .host_pinned);
+            out_bufs[ri] = ob;
+            out_vas[ri] = ob.va;
+            const oh = ob.host_ptr orelse return error.OutOfMemory;
+            out_raw_ptrs[ri] = oh[0..out_bytes_per_rank];
+            out_ptrs[ri] = @ptrCast(@alignCast(oh));
+
+            if (!capture_per_head) {
+                const hb = try self.device.allocMem(rk.dev_idx, n_total_heads * @sizeOf(f32), .host_pinned);
+                hw_bufs[ri] = hb;
+                hw_vas[ri] = hb.va;
+                const hh = hb.host_ptr orelse return error.OutOfMemory;
+                const hf: [*]f32 = @ptrCast(@alignCast(hh));
+                @memcpy(hf[0..n_total_heads], flat_weights);
+            }
+            if (want_inv_temps) {
+                const ib = try self.device.allocMem(rk.dev_idx, n_total_heads * @sizeOf(f32), .host_pinned);
+                inv_t_bufs[ri] = ib;
+                inv_temp_vas[ri] = ib.va;
+                const ih = ib.host_ptr orelse return error.OutOfMemory;
+                const itf: [*]f32 = @ptrCast(@alignCast(ih));
+                @memcpy(itf[0..n_total_heads], self.spotlight_head.?.head_inv_temps[0..n_total_heads]);
+            }
+        }
+
+        const sl = &self.slots[0];
+        self.rn.spotlight = null;
+        defer self.rn.spotlight = null;
+        defer if (gpu_idle) {
+            sl.processed_pos = 0;
+            sl.ngram.reset();
+            sl.history.clearRetainingCapacity();
+        };
+        errdefer {
+            if (n_ranks > 1) {
+                self.rn.syncAll() catch {
+                    gpu_idle = false;
+                };
+            } else {
+                const rk0 = &self.rn.ranks[0];
+                if (self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr)) |_| {
+                    self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000) catch {
+                        gpu_idle = false;
+                    };
+                } else |_| {
+                    gpu_idle = false;
+                }
+            }
+        }
+
+        var cap = SpotlightCaptureCtx{
+            .eng = self,
+            .ctx_start = ctx_start,
+            .ctx_len = ctx_len,
+            .inv_q_total = 1.0,
+            .per_head = capture_per_head,
+            .n_q_heads = n_q,
+            .n_heads_loc = n_heads_loc,
+            .lse_vas = lse_vas[0..n_ranks],
+            .out_vas = out_vas[0..n_ranks],
+            .hw_vas = hw_vas[0..n_ranks],
+            .inv_temp_vas = inv_temp_vas[0..n_ranks],
+            .layer_active = layer_active,
+        };
+
+        const q_scores = try allocator.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
+        var q_done: usize = 0;
+        errdefer {
+            for (q_scores[0..q_done]) |qs| {
+                allocator.free(qs.token_scores);
+                if (qs.line_scores.len > 0) allocator.free(qs.line_scores);
+                for (qs.head_scores) |hs| allocator.free(hs.token_scores);
+                if (qs.head_scores.len > 0) allocator.free(qs.head_scores);
+            }
+            allocator.free(q_scores);
+        }
+
+        // Scratch for stitching TP-sharded per-head buffers into `[n_layers * n_q, ctx_len]`.
+        const stitched_per_head: []f32 = if (capture_per_head and !req.per_head and use_sidecar)
+            try allocator.alloc(f32, std.math.mul(usize, n_total_heads, ctx_len) catch return error.InvalidSpotlightRequest)
+        else
+            &.{};
+        defer if (stitched_per_head.len > 0) allocator.free(stitched_per_head);
+
+        for (req.queries, 0..) |q_item, qi| {
+            self.rn.spotlight = null;
+            sl.processed_pos = 0;
+            sl.ngram.reset();
+            for (0..n_ranks) |ri| {
+                if (sl.kv.ranks[ri].kv_stream) |*ks| {
+                    try ks.resetAll();
+                }
+            }
+
+            var ppos: usize = 0;
+            while (ppos < prefix_len) {
+                const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - ppos);
+                _ = try self.rn.forwardStep(
+                    &sl.kv,
+                    req.prefix_tokens[ppos .. ppos + chunk],
+                    @intCast(ppos),
+                    &sl.ngram,
+                    false,
+                );
+                ppos += chunk;
+                self.total_prefill_tokens_computed += chunk;
+            }
+
+            for (0..n_ranks) |ri| @memset(out_raw_ptrs[ri], 0);
+            const q_end = q_item.resolvedEnd();
+            cap.inv_q_total = 1.0 / @as(f32, @floatFromInt(q_end - q_item.probe_start));
+            self.rn.spotlight = .{
+                .ctx = &cap,
+                .query_start = @intCast(prefix_len + q_item.probe_start),
+                .query_end = @intCast(prefix_len + q_end),
+                .onMla = SpotlightCaptureCtx.onMla,
+            };
+
+            var q_off: usize = 0;
+            while (q_off < q_item.tokens.len) {
+                const chunk = @min(@as(usize, self.cfg.max_chunk), q_item.tokens.len - q_off);
+                _ = try self.rn.forwardStep(
+                    &sl.kv,
+                    q_item.tokens[q_off .. q_off + chunk],
+                    @intCast(prefix_len + q_off),
+                    &sl.ngram,
+                    false,
+                );
+                q_off += chunk;
+                self.total_prefill_tokens_computed += chunk;
+            }
+            self.rn.spotlight = null;
+
+            if (capture_per_head and !req.per_head and use_sidecar) {
+                for (0..n_layers) |li| {
+                    for (0..n_ranks) |ri| {
+                        for (0..n_heads_loc) |hl| {
+                            const h_glob = ri * n_heads_loc + hl;
+                            const src_off = (li * n_heads_loc + hl) * ctx_len;
+                            const dst_off = (li * n_q + h_glob) * ctx_len;
+                            @memcpy(
+                                stitched_per_head[dst_off .. dst_off + ctx_len],
+                                out_ptrs[ri][src_off .. src_off + ctx_len],
+                            );
+                        }
+                    }
+                }
+                const sh = &self.spotlight_head.?;
+                const scored = try sh.scoreTokensAndLines(
+                    allocator,
+                    stitched_per_head,
+                    ctx_len,
+                    req.num_lines,
+                    req.line_entries,
+                    req.line_weights,
+                );
+                q_scores[qi] = .{ .token_scores = scored.token_scores, .line_scores = scored.line_scores };
+            } else if (req.per_head) {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
+                @memset(token_scores, 0.0);
+                const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_total_heads);
+                var h_done: usize = 0;
+                errdefer {
+                    for (head_scores[0..h_done]) |hs| allocator.free(hs.token_scores);
+                    allocator.free(head_scores);
+                }
+                const full_tmp: []f32 = if (use_sidecar and req.num_lines > 0)
+                    try allocator.alloc(f32, std.math.mul(usize, n_total_heads, ctx_len) catch return error.InvalidSpotlightRequest)
+                else
+                    &.{};
+                defer if (full_tmp.len > 0) allocator.free(full_tmp);
+
+                for (0..n_layers) |li| {
+                    for (0..n_ranks) |ri| {
+                        for (0..n_heads_loc) |hl| {
+                            const h_glob = ri * n_heads_loc + hl;
+                            const src_off = (li * n_heads_loc + hl) * ctx_len;
+                            const h_buf = try allocator.alloc(f32, ctx_len);
+                            @memcpy(h_buf, out_ptrs[ri][src_off .. src_off + ctx_len]);
+                            if (full_tmp.len > 0) {
+                                const dst_off = (li * n_q + h_glob) * ctx_len;
+                                @memcpy(full_tmp[dst_off .. dst_off + ctx_len], h_buf);
+                            }
+                            const w = flat_weights[li * n_q + h_glob];
+                            if (w != 0.0) {
+                                for (0..ctx_len) |ti| token_scores[ti] += h_buf[ti] * w;
+                            }
+                            head_scores[h_done] = .{
+                                .layer = @intCast(li),
+                                .head = @intCast(h_glob),
+                                .token_scores = h_buf,
+                            };
+                            h_done += 1;
+                        }
+                    }
+                }
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    const scored = try sh.scoreTokensAndLines(
+                        allocator,
+                        full_tmp,
+                        ctx_len,
+                        req.num_lines,
+                        req.line_entries,
+                        req.line_weights,
+                    );
+                    allocator.free(scored.token_scores);
+                    line_scores = scored.line_scores;
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores, .head_scores = head_scores };
+            } else {
+                const token_scores = try allocator.alloc(f32, ctx_len);
+                errdefer allocator.free(token_scores);
+                @memcpy(token_scores, out_ptrs[0][0..ctx_len]);
+                for (1..n_ranks) |ri| {
+                    for (0..ctx_len) |ti| {
+                        token_scores[ti] += out_ptrs[ri][ti];
+                    }
+                }
+                var line_scores: []f32 = &.{};
+                if (use_sidecar and req.num_lines > 0) {
+                    const sh = &self.spotlight_head.?;
+                    line_scores = try sh.calibrateWeightedLines(
+                        allocator,
+                        token_scores,
+                        req.num_lines,
+                        req.line_entries,
+                        req.line_weights,
+                    );
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores };
+            }
+            q_done += 1;
+        }
+
+        return .{ .query_scores = q_scores };
+    }
 };
 
 test "deepseek41 finishSlot emits zero-token completion when tok is null" {
@@ -1309,4 +1921,35 @@ test "deepseek41 nextBatchCursor preserves skipped ready MTP slot before wrappin
     try std.testing.expectEqual(@as(usize, 1), DeepSeek41Engine.nextBatchCursor(3, 1, 2));
     // No skipped ready slots: advance past the last batched slot.
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.nextBatchCursor(3, null, 2));
+}
+
+test "deepseek41 spotlightScore vtable, head shape validation, and per-head sidecar gate" {
+    const a = std.testing.allocator;
+    _ = &DeepSeek41Engine.spotlightScore;
+    try std.testing.expectEqual(@as(usize, 160), @sizeOf(abi.Hix2Ds41SpotlightMlaArgs));
+
+    // Sidecar MLP needs per-head capture only when num_lines > 0 and ctx_len <= max_seq_len.
+    try std.testing.expect(DeepSeek41Engine.spotlightSidecarNeedsPerHead(true, 32, 4, 2048, 262_144));
+    try std.testing.expect(!DeepSeek41Engine.spotlightSidecarNeedsPerHead(true, 0, 4, 2048, 262_144));
+    try std.testing.expect(!DeepSeek41Engine.spotlightSidecarNeedsPerHead(false, 32, 4, 2048, 262_144));
+    try std.testing.expect(!DeepSeek41Engine.spotlightSidecarNeedsPerHead(true, 32, 0, 2048, 262_144));
+    try std.testing.expect(!DeepSeek41Engine.spotlightSidecarNeedsPerHead(true, 32, 4, 300_000, 262_144));
+
+    const bad_hw: [6 * 16]f32 = @splat(1.0);
+    const bad_st = try spotlight_head_mod.appendTestSafetensors(a, &.{
+        .{ .name = "head_weights", .shape = &.{ 6, 16 }, .vals = &bad_hw },
+    });
+    defer a.free(bad_st);
+    var bad_sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(a, bad_st, 6, 16);
+    defer bad_sh.deinit();
+    try std.testing.expectError(error.InvalidSpotlightHeadShape, validateSpotlightHeadShape(&bad_sh, 50, 64));
+
+    const ok_hw: [4 * 8]f32 = @splat(1.0 / (4.0 * 8.0));
+    const ok_st = try spotlight_head_mod.appendTestSafetensors(a, &.{
+        .{ .name = "head_weights", .shape = &.{ 4, 8 }, .vals = &ok_hw },
+    });
+    defer a.free(ok_st);
+    var ok_sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(a, ok_st, 4, 8);
+    defer ok_sh.deinit();
+    try validateSpotlightHeadShape(&ok_sh, 4, 8);
 }
