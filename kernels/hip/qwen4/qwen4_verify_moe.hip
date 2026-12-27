@@ -7,6 +7,9 @@
 #define HIX2_V6_GENERIC_LANE_NOUNROLL 1
 #include "hix2_qwen4_verify_helpers.h"
 #include "hix2_qwen4_phase_hc.h"
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+#include "hix2_qwen4_fitq2_helpers.h"
+#endif
 
 namespace {
 
@@ -639,7 +642,7 @@ __device__ __forceinline__ void moe_verify_hc_combine_norm(
         cta, tid, mega_ctas);
 }
 
-template <uint32_t MaxM, bool IS_M2>
+template <uint32_t MaxM, bool IS_M2, bool IS_FITQ2 = false>
 __device__ __forceinline__ bool moe_run_gemv_phase() {
     auto& s_meta = moe_meta_ref<MaxM>();
     #pragma nounroll
@@ -654,27 +657,29 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
             const uint32_t lane = tid & 31u;
             const uint32_t n_ctas = hix2_uniform_u32<false>(static_cast<uint32_t>(gridDim.x));
             const uint32_t H = hix2_uniform_u32<false>(st->hidden_size);
-            const uint32_t inter = hix2_uniform_u32<false>(qdesc_r_total<true>(lay->moe_w13_descs_va) >> 1);
-            const uint32_t sh_inter = hix2_uniform_u32<false>(qdesc_r_total<true>(lay->moe_sh_gate_descs_va));
+            const uint32_t inter = hix2_uniform_u32<false>(qdesc_r_total<true, IS_FITQ2>(lay->moe_w13_descs_va) >> 1);
+            const uint32_t sh_inter = hix2_uniform_u32<false>(qdesc_r_total<true, IS_FITQ2>(lay->moe_sh_gate_descs_va));
             const bool pair_q = (hix2_uniform_u32<false>(lay->w13_needs_pair_quant) != 0u);
-            const bool sh_up_matched = qquant_matches<true>(lay->moe_sh_gate_descs_va, lay->moe_sh_up_descs_va);
+            const bool sh_up_matched = qquant_matches<true, IS_FITQ2>(lay->moe_sh_gate_descs_va, lay->moe_sh_up_descs_va);
             const uint64_t sh_up_i8_va = sh_up_matched ? st->sh_x_i8_va : st->aux_x_i8_0_va;
             const uint64_t sh_up_sc_va = sh_up_matched ? st->sh_x_sc_va : st->aux_x_sc_0_va;
-            const bool sh_p8 = IS_M2
+            const bool sh_p8 = IS_FITQ2 ? false : (IS_M2
                 ? (qdesc_v6_is_plain8_soa(lay->moe_sh_gate_descs_va) && qdesc_v6_is_plain8_soa(lay->moe_sh_up_descs_va))
-                : qdesc_v6_is_plain8_soa(lay->moe_sh_down_descs_va);
+                : qdesc_v6_is_plain8_soa(lay->moe_sh_down_descs_va));
             const uint32_t ps_raw = hix2_uniform_u32<false>(s_meta.gemv_pass);
-            if (ps_raw == 0u && sh_p8) {
-                moe_verify_plain8_dense<MaxM>(
-                    IS_M2 ? lay->moe_sh_gate_descs_va : lay->moe_sh_down_descs_va,
-                    IS_M2 ? lay->moe_sh_up_descs_va : 0ull,
-                    st->sh_x_i8_va, st->sh_x_sc_va,
-                    IS_M2 ? sh_up_i8_va : 0ull, IS_M2 ? sh_up_sc_va : 0ull,
-                    IS_M2 ? st->sh_gu_va : st->sh_out_va,
-                    IS_M2 ? sh_inter : 0ull,
-                    IS_M2 ? (2u * sh_inter) : H,
-                    m_tokens, cta, n_ctas, wave, lane);
-                __syncthreads();
+            if constexpr (!IS_FITQ2) {
+                if (ps_raw == 0u && sh_p8) {
+                    moe_verify_plain8_dense<MaxM>(
+                        IS_M2 ? lay->moe_sh_gate_descs_va : lay->moe_sh_down_descs_va,
+                        IS_M2 ? lay->moe_sh_up_descs_va : 0ull,
+                        st->sh_x_i8_va, st->sh_x_sc_va,
+                        IS_M2 ? sh_up_i8_va : 0ull, IS_M2 ? sh_up_sc_va : 0ull,
+                        IS_M2 ? st->sh_gu_va : st->sh_out_va,
+                        IS_M2 ? sh_inter : 0ull,
+                        IS_M2 ? (2u * sh_inter) : H,
+                        m_tokens, cta, n_ctas, wave, lane);
+                    __syncthreads();
+                }
             }
             const uint32_t n_uniq_u = hix2_uniform_u32<false>(s_meta.n_uniq);
             const bool cta_split = (!sh_p8) && (n_ctas >= 16u) && (n_uniq_u > 0u);
@@ -756,7 +761,59 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
             const uint32_t wave = hix2_uniform_u32<false>(tid >> 5);
             const uint32_t lane = tid & 31u;
             const uint32_t sub_n_ctas = hix2_uniform_u32<false>(s_meta.p_sub_n_ctas);
-            moe_verify_non_soa_gemv<MaxM>(m_tokens, sub_cta, sub_n_ctas, tid, wave, lane);
+            if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                const uint32_t pflags = hix2_uniform_u32<true>(s_meta.p_pass_flags);
+                const bool is_grouped = (pflags & 1u) != 0u;
+                const bool is_m2_f = (pflags & 2u) != 0u;
+                const bool pair_q_f = (pflags & 4u) != 0u;
+                const uint32_t n_u = is_grouped ? hix2_uniform_u32<false>(s_meta.n_uniq) : 1u;
+                if (n_u > 0u) {
+                    G_CPTR(Hix2FitqDesc) desc0 = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(hix2_uniform_u64<true>(s_meta.p_desc_va));
+                    const uint32_t n_rt = (hix2_uniform_u32<false>(desc0->r_total) + 63u) >> 6;
+                    const uint32_t tot_tasks = n_u * n_rt;
+                    constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
+                    qwen4_fitq2_gemm_wave_m_dispatch<MaxM, false>(
+                        tot_tasks, sub_cta, sub_n_ctas, wave, lane,
+                        [&](uint32_t unit, uint64_t& d_va, uint64_t& xi8, uint64_t& xsc,
+                            uint64_t& ova, uint32_t& ostride, uint64_t& ooff, bool& f32,
+                            uint32_t& blk, uint32_t& m_act, uint64_t& xrp, uint64_t& orp) __attribute__((always_inline)) {
+                            const uint32_t u = is_grouped ? (unit / n_rt) : 0u;
+                            blk = unit - u * n_rt;
+                            if (is_grouped) {
+                                const uint32_t eid = s_meta.uniq_eids[u];
+                                d_va = qdesc_at<true, true>(s_meta.p_desc_va, eid);
+                                uint32_t m_rem = s_meta.uniq_masks[u];
+                                uint32_t cnt = 0u;
+                                uint64_t xrk = 0ull, ork = 0ull;
+                                while (m_rem != 0u && cnt < MaxM) {
+                                    const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
+                                    m_rem &= (m_rem - 1u);
+                                    const uint32_t pid = static_cast<uint32_t>(s_meta.uniq_pairs[u * MaxM + tk]);
+                                    const uint32_t xr = moe_resolve_x_row(true, is_m2_f, pair_q_f, tk, pid);
+                                    xrk |= static_cast<uint64_t>(xr) << (cnt * kPackBits);
+                                    ork |= static_cast<uint64_t>(pid) << (cnt * kPackBits);
+                                    ++cnt;
+                                }
+                                m_act = cnt; xrp = xrk; orp = ork;
+                            } else {
+                                d_va = s_meta.p_desc_va;
+                                uint64_t seq_p = 0ull;
+                                for (uint32_t t = 0u; t < m_tokens && t < MaxM; ++t) seq_p |= static_cast<uint64_t>(t) << (t * kPackBits);
+                                m_act = m_tokens; xrp = seq_p; orp = seq_p;
+                            }
+                            xi8 = s_meta.p_xi8_va;
+                            xsc = s_meta.p_xsc_va;
+                            ova = s_meta.p_out_va;
+                            ooff = s_meta.p_ooff;
+                            ostride = s_meta.p_ostride;
+                            f32 = false;
+                        });
+                }
+#endif
+            } else {
+                moe_verify_non_soa_gemv<MaxM>(m_tokens, sub_cta, sub_n_ctas, tid, wave, lane);
+            }
         }
         if ((hix2_uniform_u32<true>(s_meta.p_pass_flags) & 8u) != 0u) {
             if (hix2_phase_u32(static_cast<uint32_t>(threadIdx.x)) == 0u) {
@@ -778,7 +835,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
     }
 }
 
-template <uint32_t MaxM, bool IS_TP, bool EnableProfile = false>
+template <uint32_t MaxM, bool IS_TP, bool EnableProfile = false, bool IS_FITQ2 = false>
 __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArgs args) {
     auto& s_meta = moe_meta_ref<MaxM>();
     auto& s_moe = moe_smem_ref<MaxM>();
@@ -864,7 +921,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
         __syncthreads();
     }
 
-    if (!moe_run_gemv_phase<MaxM, true>()) return;
+    if (!moe_run_gemv_phase<MaxM, true, IS_FITQ2>()) return;
 
     {
         // Phase M3+M4 (unrot w13/sh + SwiGLU + FWHT-128 + INT8 quant)
@@ -881,8 +938,8 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             const uint32_t global_wave = hix2_uniform_u32<false>(cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave);
             const uint32_t top_k = hix2_uniform_u32<false>(st->top_k);
             const uint32_t n_exp = hix2_uniform_u32<false>(st->n_routed_experts);
-            const uint32_t inter = hix2_uniform_u32<false>(qdesc_r_total<true>(lay->moe_w13_descs_va) >> 1);
-            const uint32_t sh_inter = hix2_uniform_u32<false>(qdesc_r_total<true>(lay->moe_sh_gate_descs_va));
+            const uint32_t inter = hix2_uniform_u32<false>(qdesc_r_total<true, IS_FITQ2>(lay->moe_w13_descs_va) >> 1);
+            const uint32_t sh_inter = hix2_uniform_u32<false>(qdesc_r_total<true, IS_FITQ2>(lay->moe_sh_gate_descs_va));
             const uint32_t pairs = hix2_uniform_u32<false>(m_tokens * top_k);
             const bool is_moe_ep = IS_TP && ((hix2_uniform_u32<false>(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
             const uint32_t ep_w = is_moe_ep ? hix2_uniform_u32<false>(st->tp_world) : 1u;
@@ -891,17 +948,17 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(hix2_uniform_u64<false>(st->barrier_ctr_va) + kHix2Qwen4VerifyMoeBarrierOff);
             G_PTR(uint32_t) b_gen = reinterpret_cast<G_PTR(uint32_t)>(hix2_uniform_u64<false>(st->barrier_gen_va) + kHix2Qwen4VerifyMoeBarrierOff);
 
-            const bool rw13 = (qdesc_rot_out<true>(lay->moe_w13_descs_va) > 1u);
-            const bool rshg = (qdesc_rot_out<true>(lay->moe_sh_gate_descs_va) > 1u);
-            const bool rshu = (qdesc_rot_out<true>(lay->moe_sh_up_descs_va) > 1u);
-            const bool fuse_m3_m4 = ((inter & 127u) == 0u) && (inter <= 4096u) &&
+            const bool rw13 = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_w13_descs_va) > 1u);
+            const bool rshg = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_sh_gate_descs_va) > 1u);
+            const bool rshu = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_sh_up_descs_va) > 1u);
+            const bool fuse_m3_m4 = IS_FITQ2 ? false : (((inter & 127u) == 0u) && (inter <= 4096u) &&
                 (qdesc_rot_in<true>(lay->moe_w2_descs_va) == 128u) &&
                 ((sh_inter & 127u) == 0u) && (sh_inter <= 4096u) &&
-                (qdesc_rot_in<true>(lay->moe_sh_down_descs_va) == 128u);
+                (qdesc_rot_in<true>(lay->moe_sh_down_descs_va) == 128u));
 
             if (!fuse_m3_m4 && (rw13 || rshg || rshu)) {
                 if (rw13) {
-                    const uint32_t tiles_p = inter >> 7;
+                    const uint32_t tiles_p = (IS_FITQ2 ? (2u * inter) : inter) >> 7;
                     const uint32_t tot_t = pairs * tiles_p;
                     for (uint32_t wt = global_wave; wt < tot_t; wt += total_waves) {
                         const uint32_t p = wt / tiles_p;
@@ -910,46 +967,70 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         const uint32_t geid = s_meta.router_ids[p] % n_exp;
                         if (is_moe_ep && ((geid % ep_w) != ep_r)) continue;
                         const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
-                        const uint64_t de_va = qdesc_at<true>(lay->moe_w13_descs_va, eid);
-                        const uint32_t r_seed = qdesc_row_seed<true>(de_va);
-                        const uint32_t base_off = IS_TP
-                            ? ((tile_col >= inter) ? (st->global_intermediate_size + lay->moe_w13_part_off - inter) : lay->moe_w13_part_off)
-                            : qdesc_row_off<true>(de_va);
-                        G_CPTR(float) prs = qdesc_needs_post_rs<true>(de_va)
-                            ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de_va))
-                            : nullptr;
-                        const uint64_t off = static_cast<uint64_t>(p) * (2u * inter) + tile_col;
-                        const uint2 iv = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(st->gu_va) + off);
-                        const uint16_t* ih = reinterpret_cast<const uint16_t*>(&iv);
-                        float a[4];
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) a[i] = hix2_h_bits2f(ih[i]);
-                        hix2_fwht128_wave32_regs(a, lane);
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            float u = a[i] * hix2_rademacher_sign(r_seed, base_off + tile_col + static_cast<uint32_t>(i));
-                            if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
-                            a[i] = u;
+                        const uint64_t de_va = qdesc_at<true, IS_FITQ2>(lay->moe_w13_descs_va, eid);
+                        if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                            G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de_va);
+                            if (df->rot_out > 1u) {
+                                G_CPTR(uint32_t) osig = (df->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(df->out_signs_va) : nullptr;
+                                const uint64_t off = static_cast<uint64_t>(p) * (2u * inter) + tile_col;
+                                hix2_kir::kir_unrot_out_128_tile<false, hix2_kir::KirSignMode::SignWordPtr>(
+                                    st->gu_va, st->gu_va, nullptr, off, tile_col, 0u, 0u, 0u, lane, df->rot_out, osig, tile_col + 3u < 2u * inter);
+                            }
+#endif
+                        } else {
+                            const uint32_t r_seed = qdesc_row_seed<true>(de_va);
+                            const uint32_t base_off = IS_TP
+                                ? ((tile_col >= inter) ? (st->global_intermediate_size + lay->moe_w13_part_off - inter) : lay->moe_w13_part_off)
+                                : qdesc_row_off<true>(de_va);
+                            G_CPTR(float) prs = qdesc_needs_post_rs<true>(de_va)
+                                ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de_va))
+                                : nullptr;
+                            const uint64_t off = static_cast<uint64_t>(p) * (2u * inter) + tile_col;
+                            const uint2 iv = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(st->gu_va) + off);
+                            const uint16_t* ih = reinterpret_cast<const uint16_t*>(&iv);
+                            float a[4];
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) a[i] = hix2_h_bits2f(ih[i]);
+                            hix2_fwht128_wave32_regs(a, lane);
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                float u = a[i] * hix2_rademacher_sign(r_seed, base_off + tile_col + static_cast<uint32_t>(i));
+                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                a[i] = u;
+                            }
+                            *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(st->gu_va) + off) =
+                                make_uint2(hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]));
                         }
-                        *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(st->gu_va) + off) =
-                            make_uint2(hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]));
                     }
                 }
                 if (rshg) {
-                    qwen4_unrot128_rows(
-                        st->sh_gu_va, m_tokens, sh_inter, 2u * sh_inter,
-                        qdesc_row_off<true>(lay->moe_sh_gate_descs_va),
-                        qdesc_row_seed<true>(lay->moe_sh_gate_descs_va),
-                        qdesc_needs_post_rs<true>(lay->moe_sh_gate_descs_va) ? qdesc_row_scale_va<true>(lay->moe_sh_gate_descs_va) : 0ull,
-                        0u, false, global_wave, total_waves, lane);
+                    if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                        qwen4_fitq2_unrot_rows_desc(st->sh_gu_va, m_tokens, sh_inter, 2u * sh_inter, lay->moe_sh_gate_descs_va, false, global_wave, total_waves, lane);
+#endif
+                    } else {
+                        qwen4_unrot128_rows(
+                            st->sh_gu_va, m_tokens, sh_inter, 2u * sh_inter,
+                            qdesc_row_off<true>(lay->moe_sh_gate_descs_va),
+                            qdesc_row_seed<true>(lay->moe_sh_gate_descs_va),
+                            qdesc_needs_post_rs<true>(lay->moe_sh_gate_descs_va) ? qdesc_row_scale_va<true>(lay->moe_sh_gate_descs_va) : 0ull,
+                            0u, false, global_wave, total_waves, lane);
+                    }
                 }
                 if (rshu) {
-                    qwen4_unrot128_rows(
-                        sh_up_out_va, m_tokens, sh_inter, 2u * sh_inter,
-                        qdesc_row_off<true>(lay->moe_sh_up_descs_va),
-                        qdesc_row_seed<true>(lay->moe_sh_up_descs_va),
-                        qdesc_needs_post_rs<true>(lay->moe_sh_up_descs_va) ? qdesc_row_scale_va<true>(lay->moe_sh_up_descs_va) : 0ull,
-                        0u, false, global_wave, total_waves, lane);
+                    if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                        qwen4_fitq2_unrot_rows_desc(sh_up_out_va, m_tokens, sh_inter, 2u * sh_inter, lay->moe_sh_up_descs_va, false, global_wave, total_waves, lane);
+#endif
+                    } else {
+                        qwen4_unrot128_rows(
+                            sh_up_out_va, m_tokens, sh_inter, 2u * sh_inter,
+                            qdesc_row_off<true>(lay->moe_sh_up_descs_va),
+                            qdesc_row_seed<true>(lay->moe_sh_up_descs_va),
+                            qdesc_needs_post_rs<true>(lay->moe_sh_up_descs_va) ? qdesc_row_scale_va<true>(lay->moe_sh_up_descs_va) : 0ull,
+                            0u, false, global_wave, total_waves, lane);
+                    }
                 }
                 hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
                 if (hix2_mega_sync_aborted(s_meta.step_gen)) {
@@ -969,7 +1050,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                     const uint32_t geid = s_meta.router_ids[tk] % n_exp;
                     if (!is_moe_ep || ((geid % ep_w) == ep_r)) {
                         const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
-                        de_va = qdesc_at<true>(lay->moe_w2_descs_va, eid);
+                        de_va = qdesc_at<true, IS_FITQ2>(lay->moe_w2_descs_va, eid);
                         row_in_va = st->gu_va;
                         row_in_stride = 2u * inter;
                         row_idx = tk;
@@ -1015,7 +1096,37 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                     }
                 }
                 if (do_row) {
-                    if (fuse_m3_m4) {
+                    if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                        G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de_va);
+                        if (fuse_m3_m4) {
+                            uint32_t g_rot_f = 1u, u_rot_f = 1u;
+                            uint64_t g_osig_f = 0ull, u_osig_f = 0ull;
+                            if (tk < pairs) {
+                                const uint32_t geid_f = s_meta.router_ids[tk] % n_exp;
+                                const uint32_t eid_f = is_moe_ep ? (geid_f / ep_w) : geid_f;
+                                G_CPTR(Hix2FitqDesc) df13 = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(qdesc_at<true, true>(lay->moe_w13_descs_va, eid_f));
+                                g_rot_f = df13->rot_out;
+                                u_rot_f = df13->rot_out;
+                                g_osig_f = df13->out_signs_va;
+                                u_osig_f = df13->out_signs_va;
+                            } else {
+                                G_CPTR(Hix2FitqDesc) dfg = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(lay->moe_sh_gate_descs_va);
+                                G_CPTR(Hix2FitqDesc) dfu = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(lay->moe_sh_up_descs_va);
+                                g_rot_f = dfg->rot_out; g_osig_f = dfg->out_signs_va;
+                                u_rot_f = dfu->rot_out; u_osig_f = dfu->out_signs_va;
+                            }
+                            qwen4_fitq2_fused_m3_m4_row(
+                                row_in_va, row_in_stride, row_idx,
+                                g_rot_f, g_osig_f, u_rot_f, u_osig_f,
+                                df->sign_in_va, out_i8_va, out_sc_va, row_k, df->rot_in);
+                        } else {
+                            qwen4_fitq2_quant_blk128_packed_row(
+                                row_in_va, row_in_stride, row_idx, row_idx, df->sign_in_va,
+                                out_i8_va, out_sc_va, row_k, df->rot_in, HIX2_ACT_SWIGLU_PLAIN);
+                        }
+#endif
+                    } else if (fuse_m3_m4) {
                         qwen4_verify_moe_fused_m3_m4_row<true, IS_TP>(
                             row_in_va, row_in_stride, row_idx,
                             g_rot, g_roff, g_rseed, g_prs_va,
@@ -1039,7 +1150,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 13u, cta, tid);
     }
 
-    if (!moe_run_gemv_phase<MaxM, false>()) return;
+    if (!moe_run_gemv_phase<MaxM, false, IS_FITQ2>()) return;
 
     {
             // Phase M6+M7 (unrot w2/sh_down + sh_gate + moe_comb + P2P AR + HC combine/norm)
@@ -1064,11 +1175,11 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(hix2_uniform_u64<false>(st->barrier_ctr_va) + kHix2Qwen4VerifyMoeBarrierOff);
             G_PTR(uint32_t) b_gen = reinterpret_cast<G_PTR(uint32_t)>(hix2_uniform_u64<false>(st->barrier_gen_va) + kHix2Qwen4VerifyMoeBarrierOff);
 
-            const bool rw2 = (qdesc_rot_out<true>(lay->moe_w2_descs_va) > 1u);
-            const bool rshd = (qdesc_rot_out<true>(lay->moe_sh_down_descs_va) > 1u);
-            const bool fuse_m6_m7 = (rw2 || rshd) && ((H & 127u) == 0u) &&
+            const bool rw2 = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_w2_descs_va) > 1u);
+            const bool rshd = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_sh_down_descs_va) > 1u);
+            const bool fuse_m6_m7 = IS_FITQ2 ? false : ((rw2 || rshd) && ((H & 127u) == 0u) &&
                 (top_k <= 16u) && (m_tokens <= kMoeMaxM) &&
-                (((st->sh_out_va | st->r_out_va | st->sub_out_va) & 15ull) == 0ull);
+                (((st->sh_out_va | st->r_out_va | st->sub_out_va) & 15ull) == 0ull));
             if (!fuse_m6_m7 && (rw2 || rshd)) {
                 const uint32_t tiles_p = H >> 7;
                 const uint32_t n_act_p = rw2 ? (is_moe_ep ? hix2_uniform_u32<false>(s_meta.ep_cnt) : pairs) : 0u;
@@ -1084,7 +1195,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         const uint32_t p = is_moe_ep ? static_cast<uint32_t>(s_meta.ep_pids[idx]) : idx;
                         const uint32_t geid = s_meta.router_ids[p] % n_exp;
                         const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
-                        de_va = qdesc_at<true>(lay->moe_w2_descs_va, eid);
+                        de_va = qdesc_at<true, IS_FITQ2>(lay->moe_w2_descs_va, eid);
                         row_va = st->r_out_va;
                         row_idx = p;
                     } else {
@@ -1095,26 +1206,38 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         row_va = st->sh_out_va;
                     }
                     const uint32_t tile_col = t * 128u + lane * 4u;
-                    const uint32_t r_off = qdesc_row_off<true>(de_va);
-                    const uint32_t r_seed = qdesc_row_seed<true>(de_va);
-                    G_CPTR(float) prs = qdesc_needs_post_rs<true>(de_va)
-                        ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de_va))
-                        : nullptr;
-                    const uint64_t off = static_cast<uint64_t>(row_idx) * H + tile_col;
-                    const uint2 iv = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(row_va) + off);
-                    const uint16_t* ih = reinterpret_cast<const uint16_t*>(&iv);
-                    float a[4];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) a[i] = hix2_h_bits2f(ih[i]);
-                    hix2_fwht128_wave32_regs(a, lane);
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                        if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
-                        a[i] = u;
+                    if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                        G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de_va);
+                        if (df->rot_out > 1u) {
+                            G_CPTR(uint32_t) osig = (df->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(df->out_signs_va) : nullptr;
+                            const uint64_t off = static_cast<uint64_t>(row_idx) * H + tile_col;
+                            hix2_kir::kir_unrot_out_128_tile<false, hix2_kir::KirSignMode::SignWordPtr>(
+                                row_va, row_va, nullptr, off, tile_col, 0u, 0u, 0u, lane, df->rot_out, osig, tile_col + 3u < H);
+                        }
+#endif
+                    } else {
+                        const uint32_t r_off = qdesc_row_off<true>(de_va);
+                        const uint32_t r_seed = qdesc_row_seed<true>(de_va);
+                        G_CPTR(float) prs = qdesc_needs_post_rs<true>(de_va)
+                            ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de_va))
+                            : nullptr;
+                        const uint64_t off = static_cast<uint64_t>(row_idx) * H + tile_col;
+                        const uint2 iv = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(row_va) + off);
+                        const uint16_t* ih = reinterpret_cast<const uint16_t*>(&iv);
+                        float a[4];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) a[i] = hix2_h_bits2f(ih[i]);
+                        hix2_fwht128_wave32_regs(a, lane);
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
+                            if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                            a[i] = u;
+                        }
+                        *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(row_va) + off) =
+                            make_uint2(hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]));
                     }
-                    *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(row_va) + off) =
-                        make_uint2(hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]));
                 }
                 hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
                 if (hix2_mega_sync_aborted(s_meta.step_gen)) {
@@ -1238,18 +1361,31 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                     hix2_unpack_h2_word(sv.x, a[0], a[1]);
                     hix2_unpack_h2_word(sv.y, a[2], a[3]);
                     if (rshd) {
-                        const uint64_t de = lay->moe_sh_down_descs_va;
-                        const uint32_t r_off = qdesc_row_off<true>(de);
-                        const uint32_t r_seed = qdesc_row_seed<true>(de);
-                        G_CPTR(float) prs = qdesc_needs_post_rs<true>(de)
-                            ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de))
-                            : nullptr;
                         hix2_fwht128_wave32_regs(a, lane);
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                            if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
-                            a[i] = hix2_round_f16_f(u);
+                        if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                            G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(lay->moe_sh_down_descs_va);
+                            G_CPTR(uint32_t) osig = (df->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(df->out_signs_va) : nullptr;
+                            const uint32_t sw = (osig != nullptr) ? osig[tile_col >> 5] : 0u;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                float u = (osig != nullptr) ? hix2_apply_sign_word(a[i], sw, tile_col + static_cast<uint32_t>(i)) : a[i];
+                                a[i] = hix2_round_f16_f(u);
+                            }
+#endif
+                        } else {
+                            const uint64_t de = lay->moe_sh_down_descs_va;
+                            const uint32_t r_off = qdesc_row_off<true>(de);
+                            const uint32_t r_seed = qdesc_row_seed<true>(de);
+                            G_CPTR(float) prs = qdesc_needs_post_rs<true>(de)
+                                ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de))
+                                : nullptr;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
+                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                a[i] = hix2_round_f16_f(u);
+                            }
                         }
                     }
                     float acc0 = sg * a[0], acc1 = sg * a[1], acc2 = sg * a[2], acc3 = sg * a[3];
@@ -1264,18 +1400,31 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         hix2_unpack_h2_word(rv.x, r[0], r[1]);
                         hix2_unpack_h2_word(rv.y, r[2], r[3]);
                         if (rw2) {
-                            const uint64_t de = qdesc_at<true>(lay->moe_w2_descs_va, eid);
-                            const uint32_t r_off = qdesc_row_off<true>(de);
-                            const uint32_t r_seed = qdesc_row_seed<true>(de);
-                            G_CPTR(float) prs = qdesc_needs_post_rs<true>(de)
-                                ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de))
-                                : nullptr;
+                            const uint64_t de = qdesc_at<true, IS_FITQ2>(lay->moe_w2_descs_va, eid);
                             hix2_fwht128_wave32_regs(r, lane);
-                            #pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                float u = r[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
-                                r[i] = hix2_round_f16_f(u);
+                            if constexpr (IS_FITQ2) {
+#ifdef HIX2_QWEN4_FITQ2_VERIFY_MOE
+                                G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de);
+                                G_CPTR(uint32_t) osig = (df->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(df->out_signs_va) : nullptr;
+                                const uint32_t sw = (osig != nullptr) ? osig[tile_col >> 5] : 0u;
+                                #pragma unroll
+                                for (int i = 0; i < 4; ++i) {
+                                    float u = (osig != nullptr) ? hix2_apply_sign_word(r[i], sw, tile_col + static_cast<uint32_t>(i)) : r[i];
+                                    r[i] = hix2_round_f16_f(u);
+                                }
+#endif
+                            } else {
+                                const uint32_t r_off = qdesc_row_off<true>(de);
+                                const uint32_t r_seed = qdesc_row_seed<true>(de);
+                                G_CPTR(float) prs = qdesc_needs_post_rs<true>(de)
+                                    ? reinterpret_cast<G_CPTR(float)>(qdesc_row_scale_va<true>(de))
+                                    : nullptr;
+                                #pragma unroll
+                                for (int i = 0; i < 4; ++i) {
+                                    float u = r[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
+                                    if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                    r[i] = hix2_round_f16_f(u);
+                                }
                             }
                         }
                         const float w = s_meta.router_wts[p];
@@ -1425,6 +1574,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
 
 } // namespace
 
+#ifndef HIX2_QWEN4_FITQ2_VERIFY_MOE
 HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<6u, false>(args);
 }
@@ -1456,4 +1606,21 @@ HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6_prof_m8, Hix2Qwen4Ve
 HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_v6_tp_prof_m8, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<8u, true, true>(args);
 }
+#else
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_fitq2, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<6u, false, false, true>(args);
+}
+
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_fitq2_tp, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<6u, true, false, true>(args);
+}
+
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_fitq2_m8, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<8u, false, false, true>(args);
+}
+
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_fitq2_tp_m8, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<8u, true, false, true>(args);
+}
+#endif
 

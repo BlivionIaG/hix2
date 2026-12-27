@@ -3,7 +3,7 @@
 #include "hix2_qwen4_phase_quant.h"
 #include "hix2_mega_sample.h"
 #include "hix2_qsa_kvstream.h"
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
 #include "../quant/hix2_kir_fitq2.h"
 #endif
 
@@ -1749,59 +1749,8 @@ __device__ __forceinline__ void qwen4_v6_gemv_sk_dispatch(
 // ---------------------------------------------------------------------------
 // FITQ 2.0 Wave32 Persistent Decode Helpers (reusing hix2_kir_fitq2.h)
 // ---------------------------------------------------------------------------
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
-__device__ __forceinline__ void qwen4_fitq2_quant_blk128_packed_row(
-    uint64_t x_va,
-    uint32_t x_stride_elems,
-    uint32_t pid_in,
-    uint32_t pid_out,
-    uint64_t sign_in_va,
-    uint64_t out_i8_va,
-    uint64_t out_sc_va,
-    uint32_t k_cols,
-    uint32_t rot_in,
-    uint32_t sw_mode) {
-    const uint32_t tid = phase_u32(static_cast<uint32_t>(threadIdx.x));
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t k_blk = (k_cols + 127u) >> 7;
-    G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(pid_in) * x_stride_elems;
-    G_CPTR(uint16_t) up = (sw_mode == HIX2_ACT_SWIGLU_PLAIN) ? (gp + k_cols) : nullptr;
-    G_CPTR(uint32_t) sig = (rot_in > 1u && sign_in_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(sign_in_va) : nullptr;
-    G_PTR(uint32_t) out_w = reinterpret_cast<G_PTR(uint32_t)>(out_i8_va) + (static_cast<uint64_t>(pid_out) * k_cols >> 2);
-    G_PTR(float) out_sc_row = reinterpret_cast<G_PTR(float)>(out_sc_va) + static_cast<uint64_t>(pid_out) * (2u * k_blk);
-    G_PTR(int32_t) out_sum_row = reinterpret_cast<G_PTR(int32_t)>(out_sc_row + k_blk);
-    const uint32_t eff_rot = (rot_in > 1u) ? rot_in : 1u;
-
-    for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
-        const uint32_t col = kb * 128u + lane * 4u;
-        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (col + 3u < k_cols) {
-            const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(gp + col);
-            hix2_unpack_h2_word(gv.x, v[0], v[1]);
-            hix2_unpack_h2_word(gv.y, v[2], v[3]);
-            if (up != nullptr) {
-                float u[4];
-                const uint2 uv = *reinterpret_cast<G_CPTR(uint2)>(up + col);
-                hix2_unpack_h2_word(uv.x, u[0], u[1]);
-                hix2_unpack_h2_word(uv.y, u[2], u[3]);
-                #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    v[i] = (v[i] / (1.0f + expf(-v[i]))) * u[i];
-                }
-            }
-            if (sig != nullptr) {
-                const uint32_t sw = sig[col >> 5];
-                #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_apply_sign_word(v[i], sw, col + i);
-            }
-        }
-        if (eff_rot > 1u) {
-            hix2_fwht_block_wave32_regs(v, lane, eff_rot);
-        }
-        hix2_kir::kir_quantize_blk128_wave32(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
-    }
-}
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
+#include "hix2_qwen4_fitq2_helpers.h"
 
 __device__ __forceinline__ void qwen4_fitq2_quant_to_lds(
     uint64_t x_va,
@@ -1855,35 +1804,6 @@ __device__ __forceinline__ void qwen4_fitq2_quant_to_lds(
         }
     }
     __syncthreads();
-}
-
-__device__ __forceinline__ void qwen4_fitq2_unrot_rows_desc(
-    uint64_t va,
-    uint32_t m_rows,
-    uint32_t n_cols,
-    uint32_t row_stride_elems,
-    uint64_t desc_va,
-    bool is_f32,
-    uint32_t global_wave,
-    uint32_t total_waves,
-    uint32_t lane) {
-    G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va);
-    const uint32_t rot_out = desc->rot_out;
-    if (rot_out <= 1u) return;
-    G_CPTR(uint32_t) osig = (desc->out_signs_va != 0ull)
-        ? reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va)
-        : nullptr;
-    const uint32_t tiles = n_cols >> 7;
-    const uint32_t tot_tiles = m_rows * tiles;
-    for (uint32_t tr = global_wave; tr < tot_tiles; tr += total_waves) {
-        const uint32_t t_row = tr / tiles;
-        const uint32_t t = tr - t_row * tiles;
-        const uint32_t col = t * 128u + lane * 4u;
-        const uint64_t elem_off = static_cast<uint64_t>(t_row) * row_stride_elems + col;
-        const bool valid = (col + 3u < n_cols);
-        hix2_kir::kir_unrot_out_128_tile<false, hix2_kir::KirSignMode::SignWordPtr>(
-            va, va, nullptr, elem_off, col, 0u, 0u, is_f32 ? 1u : 0u, lane, rot_out, osig, valid);
-    }
 }
 
 template <uint32_t CodeId>
@@ -5488,7 +5408,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     if constexpr (!IsVerify) {
                         auto run_gdn_q1_quant = [&](uint64_t dva, uint64_t oi8, uint64_t osc) {
                             if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                 G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(dva);
                                 qwen4_fitq2_quant_blk128_packed_row(
                                     st->blk_in_va, H, 0u, 0u, df->sign_in_va, oi8, osc,
@@ -5578,6 +5498,14 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             const uint64_t fwht_desc_va = (grp == 0u) ? lay->gdn_qkv_descs_va : lay->gdn_z_descs_va;
                             const uint64_t fwht_i8_va = (grp == 0u) ? st->x_i8_va : st->aux_x_i8_0_va;
                             const uint64_t fwht_sc_va = (grp == 0u) ? st->x_sc_va : st->aux_x_sc_0_va;
+                            if constexpr (IS_FITQ2) {
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
+                                G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(fwht_desc_va);
+                                qwen4_fitq2_quant_blk128_packed_row(
+                                    st->blk_in_va, H, t, t, df->sign_in_va, fwht_i8_va, fwht_sc_va,
+                                    H, df->rot_in, HIX2_ACT_SWIGLU_NONE);
+#endif
+                            } else {
                             qwen4_fwht_quant_row_offset<IS_V6>(
                                 st->blk_in_va, H, t, t,
                                 qdesc_inv_col_scale_va<IS_V6, IS_FITQ2>(fwht_desc_va),
@@ -5585,6 +5513,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 qdesc_rot_in<IS_V6, IS_FITQ2>(fwht_desc_va), HIX2_ACT_SWIGLU_NONE,
                                 qdesc_col_off<IS_V6, IS_FITQ2>(fwht_desc_va), qdesc_col_seed<IS_V6, IS_FITQ2>(fwht_desc_va),
                                 smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles);
+                            }
                             if (f + mega_ctas < n_fwht) __syncthreads();
                         }
                         const bool overlap = (mega_ctas > n_fwht);
@@ -5731,7 +5660,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     if (rot_qkv || rot_z) {
                         if (rot_qkv) {
                             if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                 qwen4_fitq2_unrot_rows_desc(st->gdn_qkv_va, m_tokens, c_gdn, c_gdn, lay->gdn_qkv_descs_va, false, global_wave, total_waves, lane);
 #endif
                             } else {
@@ -5770,7 +5699,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         }
                         if (rot_z) {
                             if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                 qwen4_fitq2_unrot_rows_desc(st->gdn_z_va, m_tokens, vdim, vdim, lay->gdn_z_descs_va, false, global_wave, total_waves, lane);
 #endif
                             } else {
@@ -6146,7 +6075,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             xsc = st->aux_x_sc_1_va;
                         }
                         if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                             G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                             qwen4_fitq2_quant_blk128_packed_row(
                                 st->blk_in_va, H, t, t, df->sign_in_va, xi8, xsc,
@@ -6234,7 +6163,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         const bool sv_ns = IS_V6 ? qdesc_v6_is_non_soa(lay->qsa_v_descs_va) : false;
                         const bool all_ns1 = IS_V6 && sq_ns && sk_ns && sv_ns;
                         bool use_lds = false;
-                        if constexpr (IsVerify) {
+                        if constexpr (IsVerify && !IS_FITQ2) {
                             if (k_match_q && v_match_q) {
                                 const uint32_t H = uniform_u32(st->hidden_size);
                                 const uint64_t x_i8_bytes = static_cast<uint64_t>(m_tokens) * H;
@@ -6332,7 +6261,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
 
                     if (qdesc_rot_out<IS_V6, IS_FITQ2>(lay->qsa_q_descs_va) > 1u) {
                         if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                             qwen4_fitq2_unrot_rows_desc(st->qsa_q_gate_va, m_tokens, q_rows, q_rows, lay->qsa_q_descs_va, false, global_wave, total_waves, lane);
 #endif
                         } else {
@@ -6347,7 +6276,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     }
                     if (qdesc_rot_out<IS_V6, IS_FITQ2>(lay->qsa_k_descs_va) > 1u) {
                         if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                             qwen4_fitq2_unrot_rows_desc(st->qsa_k_va, m_tokens, kv_rows, kv_rows, lay->qsa_k_descs_va, false, global_wave, total_waves, lane);
 #endif
                         } else {
@@ -6362,7 +6291,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     }
                     if (qdesc_rot_out<IS_V6, IS_FITQ2>(lay->qsa_v_descs_va) > 1u) {
                         if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                             qwen4_fitq2_unrot_rows_desc(st->qsa_v_va, m_tokens, kv_rows, kv_rows, lay->qsa_v_descs_va, false, global_wave, total_waves, lane);
 #endif
                         } else {
@@ -7149,7 +7078,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             const uint32_t k_cols = qdesc_k_cols<IS_V6, IS_FITQ2>(d_va);
                             if (((IS_FITQ2 && rot_in <= 128u) || (rot_in == 128u)) && (k_cols <= 4096u) && ((in_va & 7ull) == 0ull)) {
                                 if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                     qwen4_fitq2_quant_to_lds(in_va, d_va, smem.fwht.lds_tiles, smem.fwht.s_xi8);
 #endif
                                 } else {
@@ -7173,6 +7102,14 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             const uint32_t k_cols = qdesc_k_cols<IS_V6, IS_FITQ2>(d_va);
                             const uint32_t mega_ctas = uniform_u32(st->mega_ctas);
                             for (uint32_t t = cta; t < m_tokens; t += mega_ctas) {
+                                if constexpr (IS_FITQ2) {
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
+                                    G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
+                                    qwen4_fitq2_quant_blk128_packed_row(
+                                        in_va, k_cols, t, t, df->sign_in_va, st->x_i8_va, st->x_sc_va,
+                                        k_cols, df->rot_in, HIX2_ACT_SWIGLU_NONE);
+#endif
+                                } else {
                                 qwen4_fwht_quant_row_offset<IS_V6>(
                                     in_va, k_cols, t, t,
                                     qdesc_inv_col_scale_va<IS_V6, IS_FITQ2>(d_va),
@@ -7180,6 +7117,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     qdesc_rot_in<IS_V6, IS_FITQ2>(d_va), HIX2_ACT_SWIGLU_NONE,
                                     qdesc_col_off<IS_V6, IS_FITQ2>(d_va), qdesc_col_seed<IS_V6, IS_FITQ2>(d_va),
                                     smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles);
+                                }
                                 if (t + mega_ctas < m_tokens) __syncthreads();
                             }
                             mega_grid_sync<true, true, false, true, IS_TP>(state_va, &s_loop.step_gen);
@@ -7205,7 +7143,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         } else if (run_lds == 0u) {
                             if (cta == 0u) {
                                 if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                     G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                                     qwen4_fitq2_quant_blk128_packed_row(
                                         in_va, df->k_cols, 0u, 0u, df->sign_in_va, st->x_i8_va, st->x_sc_va,
@@ -7268,7 +7206,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     if constexpr (IS_V6 || IsVerify || IS_FITQ2) {
                         if (qdesc_rot_out<IS_V6, IS_FITQ2>(d_va) > 1u) {
                             if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                 qwen4_fitq2_unrot_rows_desc(st->sub_out_va, m_tokens, H, H, d_va, false, global_wave, total_waves, lane);
 #endif
                             } else {
@@ -7347,7 +7285,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             xsc = st->x_sc_va;
                         }
                         if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                             G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                             qwen4_fitq2_quant_blk128_packed_row(
                                 st->blk_in_va, H, t, t, df->sign_in_va, xi8, xsc,
@@ -7756,7 +7694,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         const uint32_t x_src_row = IsVerify ? (pid / top_k) : 0u;
                         const uint64_t de_va = qdesc_at<IS_V6, IS_FITQ2>(lay->moe_w13_descs_va, eid);
                         if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                             G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de_va);
                             qwen4_fitq2_quant_blk128_packed_row(
                                 st->blk_in_va, H, x_src_row, pid, df->sign_in_va, st->x_i8_va, st->x_sc_va,
@@ -7943,7 +7881,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
                                 const uint64_t de_va = qdesc_at<IS_V6, IS_FITQ2>(lay->moe_w13_descs_va, eid);
                                 if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                     G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de_va);
                                     if (df->rot_out > 1u) {
                                         G_CPTR(uint32_t) osig = (df->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(df->out_signs_va) : nullptr;
@@ -7982,7 +7920,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         }
                         if (rshg) {
                             if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                 qwen4_fitq2_unrot_rows_desc(st->sh_gu_va, m_tokens, sh_inter, 2u * sh_inter, lay->moe_sh_gate_descs_va, false, global_wave, total_waves, lane);
 #endif
                             } else {
@@ -7996,7 +7934,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         }
                         if (rshu) {
                             if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                 qwen4_fitq2_unrot_rows_desc(st->sh_gu_va + static_cast<uint64_t>(sh_inter) * 2ull, m_tokens, sh_inter, 2u * sh_inter, lay->moe_sh_up_descs_va, false, global_wave, total_waves, lane);
 #endif
                             } else {
@@ -8196,7 +8134,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     (void)g_rot; (void)g_roff; (void)g_rseed; (void)g_prs_va;
                                     (void)u_rot; (void)u_roff; (void)u_rseed; (void)u_prs_va;
                                     if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                         G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de_va);
                                         qwen4_fitq2_quant_blk128_packed_row(
                                             row_in_va, row_in_stride, row_idx, row_idx, df->sign_in_va,
@@ -8393,7 +8331,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             }
                             const uint32_t tile_col = t * 128u + lane * 4u;
                             if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                                 G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(de_va);
                                 if (df->rot_out > 1u) {
                                     G_CPTR(uint32_t) osig = (df->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(df->out_signs_va) : nullptr;
@@ -8814,7 +8752,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
             const uint64_t logits_va = Traits::logits_va(st);
             for (uint32_t t = cta; t < m_tokens; t += mega_ctas) {
                 if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                     G_CPTR(Hix2FitqDesc) df = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(st->lm_head_descs_va);
                     qwen4_fitq2_quant_blk128_packed_row(
                         st->final_h_va, H, t, t, df->sign_in_va, st->x_i8_va, st->x_sc_va,
@@ -9072,7 +9010,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
 
             if (rot_out > 1u) {
                 if constexpr (IS_FITQ2) {
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                     qwen4_fitq2_unrot_rows_desc(logits_va, m_tokens, vocab_local, vocab_local, st->lm_head_descs_va, true, global_wave, total_waves, lane);
 #endif
                 } else {
@@ -9349,7 +9287,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     constexpr uint32_t kMoEPackBits = (kBodyMaxM > 6u) ? 8u : 10u;
                     const bool allow_lds = ((uniform_u32(s_loop.v6.flags) & 2u) != 0u);
                     uint64_t m_u_rcp = 0ull;
-                    if constexpr (IS_V6 && !SplitSlice) {
+                    if constexpr ((IS_V6 || IS_FITQ2) && !SplitSlice) {
                         const uint32_t site_u = uniform_u32(s_loop.v6.site);
                         if (site_u == 3u || site_u == 4u) {
                             const uint32_t u_blk_g = uniform_u32(s_loop.v6.u0);
@@ -9378,7 +9316,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     ork |= static_cast<uint64_t>(pid) << (cnt * kMoEPackBits);
                                     ++cnt;
                                 }
-                                u_tab[tid].d_va = qdesc_at<true>(is_m2_u ? lay_u->moe_w13_descs_va : lay_u->moe_w2_descs_va, eid);
+                                u_tab[tid].d_va = qdesc_at<IS_V6, IS_FITQ2>(is_m2_u ? lay_u->moe_w13_descs_va : lay_u->moe_w2_descs_va, eid);
                                 u_tab[tid].xrp = xrk;
                                 u_tab[tid].orp = ork;
                                 u_tab[tid].m_act = cnt;
@@ -9410,7 +9348,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 } else {
                                     d_va = lay->gdn_z_descs_va; xi8 = uniform_u64(s_loop.v6.va0); xsc = uniform_u64(s_loop.v6.va1);
                                     ova = st->gdn_z_va; ostride = uniform_u32(s_loop.v6.u2); blk = unit - u0;
-                                    if (allow_lds && ((uniform_u32(s_loop.v6.flags) & 8u) == 0u)) {
+                                    if (!IS_FITQ2 && allow_lds && ((uniform_u32(s_loop.v6.flags) & 8u) == 0u)) {
                                         xrp = uniform_u64(s_loop.v6.va2);
                                         xsc -= static_cast<uint64_t>(m_tokens) * sizeof(float);
                                     }
@@ -9506,7 +9444,12 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             }
                         }
                     };
-                    if constexpr (IS_V6) {
+                    if constexpr (IS_FITQ2) {
+#if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
+                        qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, SplitSlice>(
+                            tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+#endif
+                    } else if constexpr (IS_V6) {
                         const uint32_t g_flags = uniform_u32(s_loop.v6.flags);
                         const bool split_sr = ((g_flags & 128u) != 0u);
                         const uint32_t split_u = split_sr
