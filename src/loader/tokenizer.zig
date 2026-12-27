@@ -159,6 +159,7 @@ pub const BpeTokenizer = struct {
         var seen_ranks = std.AutoHashMap(u32, void).init(allocator);
         defer seen_ranks.deinit();
 
+        const max_tiktoken_id: u32 = 1_048_576;
         const decoder = std.base64.standard.Decoder;
         var max_id: u32 = 0;
         var lines = std.mem.splitScalar(u8, tiktoken_bytes, '\n');
@@ -171,6 +172,7 @@ pub const BpeTokenizer = struct {
             const rank_str = line[sp + 1 ..];
             if (b64.len == 0 or rank_str.len == 0) return error.InvalidTiktokenModel;
             const rank_u = std.fmt.parseInt(u32, rank_str, 10) catch return error.InvalidTiktokenModel;
+            if (rank_u > max_tiktoken_id) return error.InvalidTiktokenModel;
             if ((try seen_ranks.fetchPut(rank_u, {})) != null) return error.InvalidTiktokenModel;
             const dec_len = decoder.calcSizeForSlice(b64) catch return error.InvalidTiktokenModel;
             const raw_buf = try aa.alloc(u8, dec_len);
@@ -225,12 +227,16 @@ pub const BpeTokenizer = struct {
                             .lstrip = lstrip,
                             .rstrip = rstrip,
                         });
+                        if (id_u > max_tiktoken_id) return error.InvalidTiktokenModel;
+                        if (seen_ranks.contains(id_u)) return error.InvalidTiktokenModel;
                         if (id_u > max_id) max_id = id_u;
                     }
                 }
             }
         }
 
+        const max_sparse_ids: usize = @max(entries.items.len + specials.items.len + 1024, 4096);
+        if (@as(usize, max_id) > max_sparse_ids * 4) return error.InvalidTiktokenModel;
         const total_ids: usize = @as(usize, max_id) + 1;
         self.id_to_token = try aa.alloc([]const u8, total_ids);
         @memset(self.id_to_token, "");
@@ -249,6 +255,10 @@ pub const BpeTokenizer = struct {
             if (ent.raw.len == 1 and self.byte_to_id[ent.raw[0]] == null) {
                 self.byte_to_id[ent.raw[0]] = ent.rank;
             }
+        }
+
+        for (self.byte_to_id) |bid| {
+            if (bid == null) return error.InvalidTiktokenModel;
         }
 
         for (specials.items) |sp_ent| {
@@ -1325,9 +1335,10 @@ pub const BpeTokenizer = struct {
             if (root.get(k)) |val| {
                 if (val == .string) {
                     const p = val.string;
+                    const cl100k_pat = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
                     if (std.mem.eql(u8, p, "cl100k_base") or
                         std.mem.eql(u8, p, "llama3") or
-                        std.mem.indexOf(u8, p, "(?i:'s|'t|'re|'ve|'m|'ll|'d)") != null)
+                        std.mem.eql(u8, p, cl100k_pat))
                     {
                         return true;
                     }
@@ -2743,5 +2754,27 @@ test "BpeTokenizer tiktoken cl100k_base pre-tokenizer splits contractions and le
     try std.testing.expectError(
         error.UnsupportedTiktokenPattern,
         BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, "{\"encoding_name\":\"o200k_base\"}", null),
+    );
+    // Partial/modified cl100k pattern must fail closed.
+    try std.testing.expectError(
+        error.UnsupportedTiktokenPattern,
+        BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, "{\"tiktoken_pattern\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|\\\\p{N}{1,2}\"}", null),
+    );
+    // Out-of-range rank, sparse rank, incomplete byte vocab, and colliding special ID must fail closed.
+    try std.testing.expectError(
+        error.InvalidTiktokenModel,
+        BpeTokenizer.loadFromTiktokenSlice(allocator, "YQ== 4294967295\n", null, null),
+    );
+    try std.testing.expectError(
+        error.InvalidTiktokenModel,
+        BpeTokenizer.loadFromTiktokenSlice(allocator, "YQ== 0\n", null, null),
+    );
+    try std.testing.expectError(
+        error.InvalidTiktokenModel,
+        BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, "{\"added_tokens_decoder\":{\"256\":{\"content\":\"<|x|>\",\"special\":true}}}", null),
+    );
+    try std.testing.expectError(
+        error.InvalidTiktokenModel,
+        BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, "{\"added_tokens_decoder\":{\"4294967295\":{\"content\":\"<|x|>\",\"special\":true}}}", null),
     );
 }
