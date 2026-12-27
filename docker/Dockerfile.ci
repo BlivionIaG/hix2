@@ -1,6 +1,6 @@
 # Slim offline CI toolchain image for BlivionIaG/hix2:
 # ROCm 10.2.0 LLVM/HIP device compiler + RDNA bitcode + headers, eBPF via Zig cc, and Zig 0.17.1.
-# Skips gigabytes of rocBLAS/Tensile/MIOpen/HIP runtime libraries, duplicate Ubuntu clang, and unused CDNA/opencl bitcode.
+# Skips gigabytes of rocBLAS/Tensile/MIOpen/HIP runtime libraries, duplicate Ubuntu clang, and CDNA-only bitcode.
 FROM rocm/dev-ubuntu-24.04:10.2.0-full AS rocm
 
 FROM ubuntu:24.04
@@ -80,9 +80,7 @@ RUN ln -s clang-24 /opt/rocm/core-10.2/lib/llvm/bin/clang \
  && ln -s libclang-cpp.so.24.0git /opt/rocm/core-10.2/lib/llvm/lib/libclang-cpp.so \
  && ln -s librocm_sysdeps_z.so.1.3.2 /opt/rocm/core-10.2/lib/rocm_sysdeps/lib/librocm_sysdeps_z.so.1 \
  && ln -s librocm_sysdeps_zstd.so.1.5.7 /opt/rocm/core-10.2/lib/rocm_sysdeps/lib/librocm_sysdeps_zstd.so.1 \
- && rm -f /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/asanrtl.bc \
-          /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/opencl.bc \
-          /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/oclc_isa_version_9*.bc \
+ && rm -f /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/oclc_isa_version_9*.bc \
  && ln -s lib/llvm /opt/rocm/core-10.2/llvm \
  && ln -s lib/llvm/amdgcn /opt/rocm/core-10.2/amdgcn \
  && ln -s /opt/rocm/core-10.2/lib/llvm /opt/rocm/llvm \
