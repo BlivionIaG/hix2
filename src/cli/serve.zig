@@ -4860,7 +4860,8 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     const avail_q4_24: u64 = @intFromFloat(@as(f64, @floatFromInt(24 * giB_q4)) * 0.90);
     const avail_q4_32: u64 = @intFromFloat(@as(f64, @floatFromInt(32 * giB_q4)) * 0.90);
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_24, 768, 8, null, 0, 1, true, 0, 0, 0));
-    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 8, null, 0, 1, true, 0, 0, 0));
+    // On 32 GiB with user_max_active_seqs=8, the shared KV pool fits fp16 cleanly across all 8 slots.
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 8, null, 0, 1, true, 0, 0, 0));
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 768, 2, 8192, 16384, 1, true, 0, 0, 0));
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, resolveQwen4AutoKvMode(&mc_q4, w_q4_base, avail_q4_32, 256, 2, 8192, 0, 1, true, 0, 0, 0));
 

@@ -3335,7 +3335,7 @@ test "Qwen4 Metal 4 kernel loader initializes qwen4_ops, common_ops, dense_gemm,
     try std.testing.expect(k.hi2_v7.?.moe_fwht_i8 != null);
     try std.testing.expect(k.hi2_v7.?.moe_gemv_pair != null);
     try std.testing.expect(k.hi2_v7.?.moe_gemv_pair_unrot128 != null);
-    try std.testing.expectEqual(@as(usize, 3), hi2v7_moe_abi.Hi2V7Bundle.kernels.len);
+    try std.testing.expectEqual(@as(usize, 10), hi2v7_moe_abi.Hi2V7Bundle.kernels.len);
     try std.testing.expect(k.hc_norm.symbol_ptr != 0);
     try std.testing.expect(k.ple_gate.symbol_ptr != 0);
     try std.testing.expect(k.gdn_step.symbol_ptr != 0);

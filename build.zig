@@ -1236,7 +1236,7 @@ fn buildAllHipModulesForArch(
         .{
             .name = "hix2_v7_gemv_plain8_sk4_m8",
             .max_vgprs = "48",
-            .max_sgprs = "64",
+            .max_sgprs = "80",
             .require_insns = &.{DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
