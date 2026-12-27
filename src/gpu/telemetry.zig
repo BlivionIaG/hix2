@@ -344,7 +344,7 @@ pub fn queryDrmVcnEnabledAtRoot(drm_render_minor: u32, sysfs_drm_root: []const u
     if (comptime builtin.os.tag != .linux) return null;
     if (drm_render_minor == 0) return null;
     if (std.mem.eql(u8, sysfs_drm_root, DEFAULT_SYSFS_DRM_ROOT)) {
-        const probe = vcn.VcnContext.probeRenderMinorNoAlloc(drm_render_minor);
+        const probe = vcn.VcnContext.probeRenderMinorReadOnlyNoAlloc(drm_render_minor);
         if (probe.probe_ok) return if (probe.hasAnyVcnRing()) 1 else 0;
     }
     return queryDrmFlagAttrAtRoot(drm_render_minor, sysfs_drm_root, "fw_version/vcn_fw_version", parseVcnFwVersionEnabled);

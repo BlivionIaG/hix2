@@ -684,7 +684,17 @@ pub const VcnContext = struct {
         };
     }
 
+    /// Opens `/dev/dri/renderD<N>` read-write so capability gating matches `openForRenderMinor`.
     pub fn probeRenderMinorNoAlloc(drm_render_minor: u32) VcnProbeInfo {
+        return probeRenderMinorWithMode(drm_render_minor, false);
+    }
+
+    /// Read-only probe for telemetry queries (falls back to `RDWR` if `RDONLY` fails).
+    pub fn probeRenderMinorReadOnlyNoAlloc(drm_render_minor: u32) VcnProbeInfo {
+        return probeRenderMinorWithMode(drm_render_minor, true);
+    }
+
+    fn probeRenderMinorWithMode(drm_render_minor: u32, read_only_first: bool) VcnProbeInfo {
         if (comptime builtin.os.tag != .linux) return .{};
         if (drm_render_minor == 0) return .{};
         var path_buf: [64:0]u8 = undefined;
@@ -694,8 +704,11 @@ pub const VcnContext = struct {
         path_buf[path.len] = 0;
         const path_z: [*:0]const u8 = @ptrCast(path_buf[0..path.len :0]);
 
-        var open_rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) {
+        var open_rc = if (read_only_first)
+            linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)
+        else
+            linux.open(path_z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        if (read_only_first and linux.errno(open_rc) != .SUCCESS) {
             open_rc = linux.open(path_z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         }
         if (linux.errno(open_rc) != .SUCCESS) {
