@@ -2097,8 +2097,11 @@ __device__ __forceinline__ void lfm3_mega_batch_gemv(
                     const uint4 wv0 = lfm3_mega_load_u4_slc(&w4[p]);
                     const uint4 wv1 = lfm3_mega_load_u4_slc(&w4[p + 32u]);
 #pragma unroll
-                    for (uint32_t b = 0u; b < 4u; ++b) {
-                        if (b < B) {
+                    for (uint32_t b = 0u; b < 4u; b += 2u) {
+                        if (b + 1u < B) {
+                            hix2_dot_u4_pair_f16(s_xb[b * 256u + p], wv0, acc[b], s_xb[(b + 1u) * 256u + p], wv0, acc[b + 1u]);
+                            hix2_dot_u4_pair_f16(s_xb[b * 256u + p + 32u], wv1, acc[b], s_xb[(b + 1u) * 256u + p + 32u], wv1, acc[b + 1u]);
+                        } else if (b < B) {
                             acc[b] = lfm3_mega_dot_u4(s_xb[b * 256u + p], wv0, acc[b]);
                             acc[b] = lfm3_mega_dot_u4(s_xb[b * 256u + p + 32u], wv1, acc[b]);
                         }
@@ -2107,8 +2110,12 @@ __device__ __forceinline__ void lfm3_mega_batch_gemv(
                 for (; p < n_v4; p += 32u) {
                     const uint4 wv = lfm3_mega_load_u4_slc(&w4[p]);
 #pragma unroll
-                    for (uint32_t b = 0u; b < 4u; ++b) {
-                        if (b < B) acc[b] = lfm3_mega_dot_u4(s_xb[b * 256u + p], wv, acc[b]);
+                    for (uint32_t b = 0u; b < 4u; b += 2u) {
+                        if (b + 1u < B) {
+                            hix2_dot_u4_pair_f16(s_xb[b * 256u + p], wv, acc[b], s_xb[(b + 1u) * 256u + p], wv, acc[b + 1u]);
+                        } else if (b < B) {
+                            acc[b] = lfm3_mega_dot_u4(s_xb[b * 256u + p], wv, acc[b]);
+                        }
                     }
                 }
 #pragma unroll
@@ -2472,8 +2479,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                             for (uint32_t b = 0u; b < 4u; ++b) {
                                 if (b < B) {
                                     const uint4 xv = s_xb[b * 256u + p];
-                                    a_acc[b] = lfm3_mega_dot_u4(xv, wv1, a_acc[b]);
-                                    b_acc[b] = lfm3_mega_dot_u4(xv, wv3, b_acc[b]);
+                                    hix2_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
                                 }
                             }
                         }
@@ -2519,8 +2525,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                                     for (uint32_t b = 0u; b < 8u; ++b) {
                                         if (b < bc) {
                                             const uint4 xv = s_xb[b * 128u + j + lane];
-                                            a_acc[b] = lfm3_mega_dot_u4(xv, wv1, a_acc[b]);
-                                            b_acc[b] = lfm3_mega_dot_u4(xv, wv3, b_acc[b]);
+                                            hix2_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
                                         }
                                     }
                                 }
