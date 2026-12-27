@@ -213,6 +213,43 @@ struct Hix2Qwen4GdnConvStateCommitArgs {
     uint32_t dilation;
 };
 
+struct Hix2Qwen4GdnChunkPrepArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t w_out_va;
+    uint64_t uv_out_va;
+    uint64_t kend_out_va;
+    uint64_t qeff_out_va;
+    uint64_t ointra_out_va;
+    uint64_t decay_out_va;
+    uint32_t m_tokens;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    float eps;
+    float q_scale;
+};
+static_assert(sizeof(Hix2Qwen4GdnChunkPrepArgs) == 112, "Hix2Qwen4GdnChunkPrepArgs size");
+
+struct Hix2Qwen4GdnChunkScanArgs {
+    uint64_t w_va;
+    uint64_t uv_va;
+    uint64_t kend_va;
+    uint64_t qeff_va;
+    uint64_t ointra_va;
+    uint64_t decay_va;
+    uint64_t state_io_va;
+    uint64_t y_raw_va;
+    uint32_t m_tokens;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t update_state;
+};
+static_assert(sizeof(Hix2Qwen4GdnChunkScanArgs) == 80, "Hix2Qwen4GdnChunkScanArgs size");
+
 struct Hix2Qwen4GdnStepArgs {
     uint64_t qkv_va;
     uint64_t z_va;
@@ -1335,6 +1372,472 @@ kernel void hix2_qwen4_gdn_rec_reg_f32(
         for (uint r = 0u; r < n_owned; ++r) {
             const uint j = j_base + r * total_waves;
             *(reinterpret_cast<device float4*>(state_base + uint64_t(j) * 128u) + lane) = s_reg[r];
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3b. Metal 4 NAX Chunkwise WY GDN Prefill (BT=32, D=128)
+//     Reuses Hix2Qwen4GdnChunkPrepArgs / Hix2Qwen4GdnChunkScanArgs and
+//     carveGdnChunkScratch (zero new ABI structs, zero extra allocations).
+//     Compact layout inside carveGdnChunkScratch elem_bytes = h_v * M * 128 * 4:
+//       w_out_va      : half  [h_v, M, 128]
+//       uv_out_va     : float [h_v, M, 128]
+//       kend_out_va   : half  [h_v, M, 128]
+//       qeff_out_va   : half  [h_v, M, 128]
+//       ointra_out_va : half  [h_v, num_chunks, 32, 32] (P_causal)
+//       decay_out_va  : float [h_v, num_chunks]         (decay_end)
+// -----------------------------------------------------------------------------
+
+// Grid: (num_v_heads, num_chunks, 1), Threadgroup: (256, 1, 1)
+kernel void hix2_qwen4_gdn_chunk_prep_nax_32_f32(
+    constant Hix2Qwen4GdnChunkPrepArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint hv = bg.x;
+    const uint c_idx = bg.y;
+    const uint M = args.m_tokens;
+    const uint c_start = c_idx * 32u;
+    if (hv >= args.num_v_heads || c_start >= M || args.head_dim != 128u || args.num_k_heads == 0u) return;
+
+    const uint c_len = min(32u, M - c_start);
+    const uint num_chunks = (M + 31u) >> 5;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint hk = hv / (args.num_v_heads / args.num_k_heads);
+    const uint k_off = args.num_k_heads * 128u;
+    const uint v_off = 2u * k_off;
+    const uint qkv_stride = v_off + args.num_v_heads * 128u;
+
+    const device uint16_t* qkv_base = reinterpret_cast<const device uint16_t*>(args.qkv_va) + uint64_t(c_start) * qkv_stride;
+    const device uint16_t* a_base = reinterpret_cast<const device uint16_t*>(args.a_va) + uint64_t(c_start) * args.num_v_heads;
+    const device uint16_t* b_base = reinterpret_cast<const device uint16_t*>(args.b_va) + uint64_t(c_start) * args.num_v_heads;
+    const float neg_exp_a_log = -exp(reinterpret_cast<const device float*>(args.a_log_va)[hv]);
+    const float dt_b = hix2_h_bits2f(reinterpret_cast<const device uint16_t*>(args.dt_bias_va)[hv]);
+
+    const uint64_t head_tok_off = uint64_t(hv) * M + c_start;
+    device half* w_out = reinterpret_cast<device half*>(args.w_out_va) + head_tok_off * 128u;
+    device float* uv_out = reinterpret_cast<device float*>(args.uv_out_va) + head_tok_off * 128u;
+    device half* kend_out = reinterpret_cast<device half*>(args.kend_out_va) + head_tok_off * 128u;
+    device half* qeff_out = reinterpret_cast<device half*>(args.qeff_out_va) + head_tok_off * 128u;
+    device half* p_out = reinterpret_cast<device half*>(args.ointra_out_va) + (uint64_t(hv) * num_chunks + c_idx) * 1024u;
+    device float* decay_out = reinterpret_cast<device float*>(args.decay_out_va) + uint64_t(hv) * num_chunks;
+
+    threadgroup half tg_q[32 * 128];   // 8 KiB
+    threadgroup half tg_k[32 * 128];   // 8 KiB
+    threadgroup float tg_m[32 * 32];   // 4 KiB
+    threadgroup float tg_t[32 * 32];   // 4 KiB
+    threadgroup half tg_p[32 * 32];    // 2 KiB
+    threadgroup float tg_g[32];
+    threadgroup float tg_beta[32];
+    threadgroup float tg_expg[32];
+
+    // 1. Load & L2-normalize Q and K into tg_q / tg_k (half).
+    for (uint t = wave; t < 32u; t += 8u) {
+        const uint d0 = lane * 4u;
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+        if (t < c_len) {
+            const device uint16_t* row = qkv_base + uint64_t(t) * qkv_stride;
+            const uint2 qu = *reinterpret_cast<const device uint2*>(row + hk * 128u + d0);
+            const uint2 ku = *reinterpret_cast<const device uint2*>(row + k_off + hk * 128u + d0);
+            hix2_unpack_h2_word(qu.x, q0, q1); hix2_unpack_h2_word(qu.y, q2, q3);
+            hix2_unpack_h2_word(ku.x, k0, k1); hix2_unpack_h2_word(ku.y, k2, k3);
+            const float inv_q = rsqrt(simd_sum(q0*q0 + q1*q1 + q2*q2 + q3*q3) + args.eps) * args.q_scale;
+            const float inv_k = rsqrt(simd_sum(k0*k0 + k1*k1 + k2*k2 + k3*k3) + args.eps);
+            q0 *= inv_q; q1 *= inv_q; q2 *= inv_q; q3 *= inv_q;
+            k0 *= inv_k; k1 *= inv_k; k2 *= inv_k; k3 *= inv_k;
+        }
+        tg_q[t * 128u + d0 + 0u] = half(q0); tg_q[t * 128u + d0 + 1u] = half(q1);
+        tg_q[t * 128u + d0 + 2u] = half(q2); tg_q[t * 128u + d0 + 3u] = half(q3);
+        tg_k[t * 128u + d0 + 0u] = half(k0); tg_k[t * 128u + d0 + 1u] = half(k1);
+        tg_k[t * 128u + d0 + 2u] = half(k2); tg_k[t * 128u + d0 + 3u] = half(k3);
+    }
+
+    // 2. Compute g[t] and beta[t].
+    if (tid < 32u) {
+        if (tid < c_len) {
+            const float av = hix2_h_bits2f(a_base[uint64_t(tid) * args.num_v_heads + hv]);
+            const float bv = hix2_h_bits2f(b_base[uint64_t(tid) * args.num_v_heads + hv]);
+            const float x_dt = av + dt_b;
+            const float sp = (x_dt > 20.0f) ? x_dt : log(1.0f + exp(x_dt));
+            tg_g[tid] = neg_exp_a_log * sp;
+            tg_beta[tid] = 1.0f / (1.0f + exp(-bv));
+        } else {
+            tg_g[tid] = 0.0f;
+            tg_beta[tid] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Prefix sum of G[0..31] on wave 0.
+    if (tid < 32u) {
+        float g_val = tg_g[tid];
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float up = simd_shuffle_up(g_val, ushort(off));
+            if (tid >= uint(off)) g_val += up;
+        }
+        tg_g[tid] = g_val;
+        tg_expg[tid] = exp(min(g_val, 0.0f));
+        if (tid == c_len - 1u) decay_out[c_idx] = exp(min(g_val, 0.0f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float g_end = tg_g[c_len - 1u];
+
+    // 3. Write Q_eff = exp(G) * Q and K_end = exp(g_end - G) * K (half).
+    for (uint t = wave; t < c_len; t += 8u) {
+        const float q_mult = tg_expg[t];
+        const float k_mult = exp(min(g_end - tg_g[t], 0.0f));
+        const uint d0 = lane * 4u;
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            qeff_out[uint64_t(t) * 128u + d0 + e] = half(float(tg_q[t * 128u + d0 + e]) * q_mult);
+            kend_out[uint64_t(t) * 128u + d0 + e] = half(float(tg_k[t * 128u + d0 + e]) * k_mult);
+        }
+    }
+
+#if HIX2_METAL_HAS_NAX
+    using Spec64 = hix2_metal::KirMetalNaxTileSpec<32, 32, 64, 8, half, half, float, false, true, true, 1, 0>;
+    using Spec32 = hix2_metal::KirMetalNaxTileSpec<32, 32, 32, 8, half, half, float, false, false, false, 1, 0>;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    Spec64::op_type op64;
+    Spec32::op_type op32;
+    auto c64 = op64.get_destination_cooperative_tensor<Spec64::tg_tensor_a, Spec64::tg_tensor_b, float>();
+    auto c32 = op32.get_destination_cooperative_tensor<Spec32::tg_tensor_a, Spec32::tg_tensor_b, float>();
+
+    // 4a. P_causal = causal(exp(G[i] - G[j]) * (Q @ K^T))
+    Spec64::zero_coop_tensor(c64);
+    #pragma unroll
+    for (uint ks = 0u; ks < 2u; ++ks) {
+        TgMat tQ(tg_q + ks * 64u, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 128});
+        TgMat tK(tg_k + ks * 64u, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 128});
+        op64.run(tQ, tK, c64);
+    }
+    Spec64::store_tg(c64, tg_m);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        const uint r = idx >> 5, c = idx & 31u;
+        const float val = (r >= c && r < c_len && c < c_len)
+            ? (tg_m[idx] * exp(min(tg_g[r] - tg_g[c], 0.0f)))
+            : 0.0f;
+        p_out[idx] = half(val);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4b. KK = K @ K^T
+    Spec64::zero_coop_tensor(c64);
+    #pragma unroll
+    for (uint ks = 0u; ks < 2u; ++ks) {
+        TgMat tK(tg_k + ks * 64u, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 128});
+        op64.run(tK, tK, c64);
+    }
+    Spec64::store_tg(c64, tg_m);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        const uint r = idx >> 5, c = idx & 31u;
+        float pq = 0.0f, kk = 0.0f;
+        if (r < c_len && c < c_len) {
+            if (r >= c) {
+                for (uint d = 0u; d < 128u; ++d) pq = fma(float(tg_q[r * 128u + d]), float(tg_k[c * 128u + d]), pq);
+                pq *= exp(min(tg_g[r] - tg_g[c], 0.0f));
+            }
+            if (r > c) {
+                for (uint d = 0u; d < 128u; ++d) kk = fma(float(tg_k[r * 128u + d]), float(tg_k[c * 128u + d]), kk);
+            }
+        }
+        p_out[idx] = half(pq);
+        tg_m[idx] = kk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+
+    // 5. Form strictly lower triangular A in tg_m, initialize T = I in tg_t.
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        const uint r = idx >> 5, c = idx & 31u;
+        tg_m[idx] = (r > c && r < c_len && c < c_len)
+            ? (tg_beta[r] * exp(min(tg_g[r] - tg_g[c], 0.0f)) * tg_m[idx])
+            : 0.0f;
+        tg_t[idx] = (r == c && r < c_len) ? 1.0f : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 6. Exact forward substitution: T = (I + A)^{-1}.
+    for (uint i = 1u; i < c_len; ++i) {
+        if (tid < i) {
+            float s = tg_m[i * 32u + tid];
+            for (uint m = tid + 1u; m < i; ++m) {
+                s = fma(tg_m[i * 32u + m], tg_t[m * 32u + tid], s);
+            }
+            tg_t[i * 32u + tid] = -s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 7. Scale tg_k in-place by beta * exp(G) and write W = T @ K_beta_g (half).
+    for (uint t = wave; t < 32u; t += 8u) {
+        const float s = (t < c_len) ? (tg_beta[t] * tg_expg[t]) : 0.0f;
+        const uint d0 = lane * 4u;
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) tg_k[t * 128u + d0 + e] = half(float(tg_k[t * 128u + d0 + e]) * s);
+    }
+    for (uint idx = tid; idx < 1024u; idx += 256u) tg_p[idx] = half(tg_t[idx]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if HIX2_METAL_HAS_NAX
+    {
+        TgMat tT(tg_p, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+        #pragma unroll
+        for (uint cs = 0u; cs < 4u; ++cs) {
+            TgMat tKb(tg_k + cs * 32u, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 128});
+            op32.run(tT, tKb, c32);
+            Spec32::store_tg(c32, tg_m);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tid; idx < 1024u; idx += 256u) {
+                const uint r = idx >> 5, c = idx & 31u;
+                if (r < c_len) w_out[uint64_t(r) * 128u + cs * 32u + c] = half(tg_m[idx]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+#else
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        const uint r = idx >> 5, c_base = (idx & 31u) * 4u;
+        if (r < c_len) {
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint d = c_base + e;
+                float s = 0.0f;
+                for (uint j = 0u; j <= r; ++j) s = fma(tg_t[r * 32u + j], float(tg_k[j * 128u + d]), s);
+                w_out[uint64_t(r) * 128u + d] = half(s);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+
+    // 8. Load beta * V into tg_k (half) and write U = T @ V_beta (float).
+    for (uint t = wave; t < 32u; t += 8u) {
+        const uint d0 = lane * 4u;
+        const float b_t = (t < c_len) ? tg_beta[t] : 0.0f;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        if (t < c_len) {
+            const device uint2* vp = reinterpret_cast<const device uint2*>(qkv_base + uint64_t(t) * qkv_stride + v_off + hv * 128u + d0);
+            const uint2 vu = vp[0];
+            hix2_unpack_h2_word(vu.x, v0, v1); hix2_unpack_h2_word(vu.y, v2, v3);
+            v0 *= b_t; v1 *= b_t; v2 *= b_t; v3 *= b_t;
+        }
+        tg_k[t * 128u + d0 + 0u] = half(v0); tg_k[t * 128u + d0 + 1u] = half(v1);
+        tg_k[t * 128u + d0 + 2u] = half(v2); tg_k[t * 128u + d0 + 3u] = half(v3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if HIX2_METAL_HAS_NAX
+    {
+        TgMat tT(tg_p, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+        #pragma unroll
+        for (uint cs = 0u; cs < 4u; ++cs) {
+            TgMat tVb(tg_k + cs * 32u, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 128});
+            op32.run(tT, tVb, c32);
+            Spec32::store_tg(c32, tg_m);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tid; idx < 1024u; idx += 256u) {
+                const uint r = idx >> 5, c = idx & 31u;
+                if (r < c_len) uv_out[uint64_t(r) * 128u + cs * 32u + c] = tg_m[idx];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+#else
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        const uint r = idx >> 5, c_base = (idx & 31u) * 4u;
+        if (r < c_len) {
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint d = c_base + e;
+                float s = 0.0f;
+                for (uint j = 0u; j <= r; ++j) s = fma(tg_t[r * 32u + j], float(tg_k[j * 128u + d]), s);
+                uv_out[uint64_t(r) * 128u + d] = s;
+            }
+        }
+    }
+#endif
+}
+
+// Grid: (num_v_heads, 4, 1), Threadgroup: (256, 1, 1)
+// Keeps state S[v0..v0+31, 0..127] resident in 16 KiB threadgroup memory across all chunks.
+// Peak TG: tg_s(16K) + tg_a(4K) + tg_sh(4K) + tg_vn(2K) + tg_c(4K) = 30 KiB <= 32 KiB.
+kernel void hix2_qwen4_gdn_chunk_scan_nax_32_f32(
+    constant Hix2Qwen4GdnChunkScanArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint hv = bg.x;
+    const uint v_tile = bg.y;
+    const uint M = args.m_tokens;
+    if (hv >= args.num_v_heads || v_tile >= 4u || args.head_dim != 128u || M == 0u) return;
+
+    const uint v0 = v_tile * 32u;
+    const uint num_chunks = (M + 31u) >> 5;
+    device float* state_base = reinterpret_cast<device float*>(args.state_io_va) + (uint64_t(hv) * 128u + v0) * 128u;
+    const device half* w_head = reinterpret_cast<const device half*>(args.w_va) + uint64_t(hv) * M * 128u;
+    const device float* uv_head = reinterpret_cast<const device float*>(args.uv_va) + uint64_t(hv) * M * 128u;
+    const device half* kend_head = reinterpret_cast<const device half*>(args.kend_va) + uint64_t(hv) * M * 128u;
+    const device half* qeff_head = reinterpret_cast<const device half*>(args.qeff_va) + uint64_t(hv) * M * 128u;
+    const device half* p_head = reinterpret_cast<const device half*>(args.ointra_va) + uint64_t(hv) * num_chunks * 1024u;
+    const device float* decay_head = reinterpret_cast<const device float*>(args.decay_va) + uint64_t(hv) * num_chunks;
+    device float* y_raw_base = reinterpret_cast<device float*>(args.y_raw_va);
+    const uint y_stride = args.num_v_heads * 128u;
+
+    threadgroup float tg_s[32 * 128];   // 16 KiB (state S[v0..v0+31, 0..127] in FP32)
+    threadgroup half tg_vn[32 * 32];    // 2 KiB  (v_new)
+#if HIX2_METAL_HAS_NAX
+    threadgroup half tg_a[32 * 64];     // 4 KiB  (W / Q_eff / K_end / P_causal)
+    threadgroup half tg_sh[32 * 64];    // 4 KiB  (half(S_slice))
+    threadgroup float tg_c[32 * 32];    // 4 KiB  (matmul2d output)
+#endif
+
+    // Load initial state S[32, 128] into TG (4096 floats = 1024 float4).
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        const uint r = idx >> 5, c4 = idx & 31u;
+        *reinterpret_cast<threadgroup float4*>(&tg_s[r * 128u + c4 * 4u]) =
+            *reinterpret_cast<const device float4*>(state_base + uint64_t(r) * 128u + c4 * 4u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if HIX2_METAL_HAS_NAX
+    using SpecK64 = hix2_metal::KirMetalNaxTileSpec<32, 32, 64, 8, half, half, float, false, true, true, 1, 0>;
+    using SpecP32 = hix2_metal::KirMetalNaxTileSpec<32, 32, 32, 8, half, half, float, false, false, true, 1, 0>;
+    using SpecUpd = hix2_metal::KirMetalNaxTileSpec<32, 32, 32, 8, half, half, float, true, false, false, 1, 0>;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    SpecK64::op_type op_k64;
+    SpecP32::op_type op_p32;
+    SpecUpd::op_type op_upd;
+    auto c_acc = op_k64.get_destination_cooperative_tensor<SpecK64::tg_tensor_a, SpecK64::tg_tensor_b, float>();
+    auto c_upd = op_upd.get_destination_cooperative_tensor<SpecUpd::tg_tensor_a, SpecUpd::tg_tensor_b, float>();
+#endif
+
+    for (uint c_idx = 0u; c_idx < num_chunks; ++c_idx) {
+        const uint c_start = c_idx * 32u;
+        const uint c_len = min(32u, M - c_start);
+        const float decay_end = decay_head[c_idx];
+
+#if HIX2_METAL_HAS_NAX
+        // 1. v_new[32, 32] = U[32, v0..v0+31] - W[32, 128] @ S[32, 128]^T
+        //    (Single live coop_tensor avoids register spilling: 8.3x faster than keeping c_ws+c_qs live!)
+        SpecK64::zero_coop_tensor(c_acc);
+        #pragma unroll
+        for (uint ks = 0u; ks < 2u; ++ks) {
+            const uint r_l = tid >> 3, c_l = (tid & 7u) * 8u;
+            reinterpret_cast<threadgroup uint4*>(tg_a)[tid] = (r_l < c_len)
+                ? *reinterpret_cast<const device uint4*>(w_head + uint64_t(c_start + r_l) * 128u + ks * 64u + c_l)
+                : uint4(0u);
+            #pragma unroll
+            for (uint e = 0u; e < 8u; ++e) tg_sh[r_l * 64u + c_l + e] = half(tg_s[r_l * 128u + ks * 64u + c_l + e]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            TgMat tW(tg_a, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 64});
+            TgMat tS(tg_sh, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 64});
+            op_k64.run(tW, tS, c_acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        SpecK64::store_tg(c_acc, tg_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 1024u; idx += 256u) {
+            const uint r = idx >> 5, c = idx & 31u;
+            tg_vn[idx] = (r < c_len)
+                ? half(uv_head[uint64_t(c_start + r) * 128u + v0 + c] - tg_c[idx])
+                : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. Y[32, 32] = Q_eff[32, 128] @ S[32, 128]^T + P_causal[32, 32] @ v_new[32, 32]
+        SpecK64::zero_coop_tensor(c_acc);
+        #pragma unroll
+        for (uint ks = 0u; ks < 2u; ++ks) {
+            const uint r_l = tid >> 3, c_l = (tid & 7u) * 8u;
+            reinterpret_cast<threadgroup uint4*>(tg_a)[tid] = (r_l < c_len)
+                ? *reinterpret_cast<const device uint4*>(qeff_head + uint64_t(c_start + r_l) * 128u + ks * 64u + c_l)
+                : uint4(0u);
+            #pragma unroll
+            for (uint e = 0u; e < 8u; ++e) tg_sh[r_l * 64u + c_l + e] = half(tg_s[r_l * 128u + ks * 64u + c_l + e]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            TgMat tQ(tg_a, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 64});
+            TgMat tS(tg_sh, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 64});
+            op_k64.run(tQ, tS, c_acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint idx = tid; idx < 1024u; idx += 256u) tg_a[idx] = p_head[uint64_t(c_idx) * 1024u + idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            TgMat tP(tg_a, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+            TgMat tVn(tg_vn, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+            op_p32.run(tP, tVn, c_acc);
+        }
+        SpecK64::store_tg(c_acc, tg_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 1024u; idx += 256u) {
+            const uint r = idx >> 5, c = idx & 31u;
+            if (r < c_len) y_raw_base[uint64_t(c_start + r) * y_stride + hv * 128u + v0 + c] = tg_c[idx];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. S[32, 128] = decay_end * S[32, 128] + v_new^T @ K_end[32, 128] (4x 32x32 NAX updates).
+        TgMat tVnT(tg_vn, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+        #pragma unroll
+        for (uint ks = 0u; ks < 4u; ++ks) {
+            for (uint idx = tid; idx < 1024u; idx += 256u) {
+                const uint r = idx >> 5, c = idx & 31u;
+                tg_a[idx] = (r < c_len)
+                    ? kend_head[uint64_t(c_start + r) * 128u + ks * 32u + c]
+                    : half(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            TgMat tKe(tg_a, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+            op_upd.run(tVnT, tKe, c_upd);
+            SpecUpd::store_tg(c_upd, tg_c);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tid; idx < 1024u; idx += 256u) {
+                const uint r = idx >> 5, c = idx & 31u;
+                tg_s[r * 128u + ks * 32u + c] = fma(tg_s[r * 128u + ks * 32u + c], decay_end, tg_c[idx]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+#else
+        // Metal 3.2 exact fallback (same buffer layout).
+        for (uint idx = tid; idx < 1024u; idx += 256u) {
+            const uint r = idx >> 5, c = idx & 31u;
+            float vn = 0.0f;
+            if (r < c_len) {
+                float ws = 0.0f;
+                for (uint k = 0u; k < 128u; ++k) ws = fma(float(w_head[uint64_t(c_start + r) * 128u + k]), tg_s[c * 128u + k], ws);
+                vn = uv_head[uint64_t(c_start + r) * 128u + v0 + c] - ws;
+            }
+            tg_vn[idx] = half(vn);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 1024u; idx += 256u) {
+            const uint r = idx >> 5, c = idx & 31u;
+            if (r < c_len) {
+                float yv = 0.0f;
+                for (uint k = 0u; k < 128u; ++k) yv = fma(float(qeff_head[uint64_t(c_start + r) * 128u + k]), tg_s[c * 128u + k], yv);
+                for (uint j = 0u; j <= r; ++j) yv = fma(float(p_head[uint64_t(c_idx) * 1024u + r * 32u + j]), float(tg_vn[j * 32u + c]), yv);
+                y_raw_base[uint64_t(c_start + r) * y_stride + hv * 128u + v0 + c] = yv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 4096u; idx += 256u) {
+            const uint r = idx >> 7, k = idx & 127u;
+            float upd = 0.0f;
+            for (uint j = 0u; j < c_len; ++j) upd = fma(float(tg_vn[j * 32u + r]), float(kend_head[uint64_t(c_start + j) * 128u + k]), upd);
+            tg_s[idx] = fma(tg_s[idx], decay_end, upd);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+    }
+
+    if (args.update_state != 0u) {
+        for (uint idx = tid; idx < 1024u; idx += 256u) {
+            const uint r = idx >> 5, c4 = idx & 31u;
+            *reinterpret_cast<device float4*>(state_base + uint64_t(r) * 128u + c4 * 4u) =
+                *reinterpret_cast<threadgroup const float4*>(&tg_s[r * 128u + c4 * 4u]);
         }
     }
 }

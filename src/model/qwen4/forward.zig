@@ -5973,26 +5973,74 @@ pub fn submitLayerGdn(
             const use_rec_reg = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
                 (d_v == 128) and
                 (rk.scratch.gdn_y_raw.size >= @as(usize, m_i) * @as(usize, vdim) * 4);
-            if (use_rec_reg) {
+            const use_chunk_nax = (m_i >= 64) and (d_k == 128 and d_v == 128) and
+                (rk.k.gdn_chunk_prep_32.symbol_ptr != 0 and rk.k.gdn_chunk_scan_32.symbol_ptr != 0) and
+                (rk.scratch.gdn_y_raw.size >= @as(usize, m_i) * @as(usize, vdim) * 4);
+            var ran_chunk_nax = false;
+            if (use_chunk_nax) {
+                const n_chunks: u32 = (m_i + 31) / 32;
+                if (carveGdnChunkScratch(rk, m_i, vdim, h_v, @max(@as(u32, 1), n_chunks))) |cs| {
+                    const y_off_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4;
+                    const cpa = abi.Hix2Qwen4GdnChunkPrepArgs{
+                        .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                        .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                        .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                        .a_log_va = gw.a_log.va,
+                        .dt_bias_va = gw.dt_bias.va,
+                        .w_out_va = cs.w_va,
+                        .uv_out_va = cs.uv_va,
+                        .kend_out_va = cs.kend_va,
+                        .qeff_out_va = cs.qeff_va,
+                        .ointra_out_va = cs.ointra_va,
+                        .decay_out_va = cs.decay_va,
+                        .m_tokens = m_i,
+                        .num_k_heads = h_k,
+                        .num_v_heads = h_v,
+                        .head_dim = d_v,
+                        .eps = mc.rms_norm_eps,
+                        .q_scale = q_scale_gdn,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_chunk_prep_32, .{ h_v, n_chunks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cpa), null, q_pipe);
+                    const csa = abi.Hix2Qwen4GdnChunkScanArgs{
+                        .w_va = cs.w_va,
+                        .uv_va = cs.uv_va,
+                        .kend_va = cs.kend_va,
+                        .qeff_va = cs.qeff_va,
+                        .ointra_va = cs.ointra_va,
+                        .decay_va = cs.decay_va,
+                        .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                        .y_raw_va = y_off_va,
+                        .m_tokens = m_i,
+                        .num_v_heads = h_v,
+                        .head_dim = d_v,
+                        .update_state = 1,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_chunk_scan_32, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&csa), null, q_pipe);
+                    ran_chunk_nax = true;
+                }
+            }
+            if (ran_chunk_nax or use_rec_reg) {
                 const y_off_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4;
-                const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
-                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
-                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
-                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
-                    .a_log_va = gw.a_log.va,
-                    .dt_bias_va = gw.dt_bias.va,
-                    .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
-                    .y_raw_va = y_off_va,
-                    .m_tokens = m_i,
-                    .num_k_heads = h_k,
-                    .num_v_heads = h_v,
-                    .head_dim = d_v,
-                    .update_state = 1,
-                    .eps = mc.rms_norm_eps,
-                    .q_scale = q_scale_gdn,
-                    .pad = 0,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_reg, .{ h_v, 16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
+                if (!ran_chunk_nax) {
+                    const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
+                        .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                        .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                        .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                        .a_log_va = gw.a_log.va,
+                        .dt_bias_va = gw.dt_bias.va,
+                        .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                        .y_raw_va = y_off_va,
+                        .m_tokens = m_i,
+                        .num_k_heads = h_k,
+                        .num_v_heads = h_v,
+                        .head_dim = d_v,
+                        .update_state = 1,
+                        .eps = mc.rms_norm_eps,
+                        .q_scale = q_scale_gdn,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_reg, .{ h_v, 16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
+                }
                 if (!can_metal_gdn_fwht) {
                     const gna = abi.Hix2Qwen4GdnNormGateArgs{
                         .y_raw_va = y_off_va,

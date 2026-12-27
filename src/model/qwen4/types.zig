@@ -722,6 +722,8 @@ fn loadQwen4KernelsMetal(
     k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
     k.gdn_rec_reg = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_chunk_prep_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_prep_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_chunk_scan_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_scan_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
     k.gdn_norm_gate_fwht = device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
