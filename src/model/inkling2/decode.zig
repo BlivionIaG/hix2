@@ -9,6 +9,8 @@ const cfg = @import("config.zig").Inkling2Config;
 const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const inkling2_expert_pager = @import("expert_pager.zig");
 const tp_policy = @import("../../sched/tp_policy.zig");
 pub const sharding = @import("sharding.zig");
@@ -337,6 +339,8 @@ pub const MegaModel = struct {
     is_real_weights: bool = false,
     has_host_weights: bool = true,
     has_split_w13: bool = false,
+    expert_format: hi2_v7_pack.Inkling2ExpertFormat = .hi2blob1_legacy,
+    hi2_v7_k: ?hi2_v7_loader.Hi2V7Kernels = null,
     moe_prefill_fp16: bool = false,
     vocab_size: u32 = VOCAB_SIZE,
     padded_vocab_size: u32 = VOCAB_SIZE,
@@ -1368,6 +1372,10 @@ pub const MegaModel = struct {
                     const eff_len = if (strip_legacy_i8) (raw_len * 9) / 16 else raw_len;
                     const scaled = (eff_len * @as(usize, tp_k_pad)) / inter_glob + 256 * 1024;
                     static_bytes += std.mem.alignForward(usize, scaled, 64);
+                }
+            } else if (std.mem.endsWith(u8, e.name, ".hi2v7blob")) {
+                if (!offload_moe) {
+                    static_bytes += std.mem.alignForward(usize, raw_len + 256, 256);
                 }
             } else if (is_sharded_dense or std.mem.endsWith(u8, e.name, ".q_scale") or std.mem.endsWith(u8, e.name, ".rel_scale") or std.mem.endsWith(u8, e.name, ".k_conv_w") or std.mem.endsWith(u8, e.name, ".v_conv_w")) {
                 static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world + 8192, 64);
