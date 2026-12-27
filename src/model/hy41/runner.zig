@@ -12,6 +12,7 @@ const hal = @import("../../hal/hal.zig");
 const kb = @import("../../hal/kernel_bundle.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
+const ebpf_monitor = @import("../../sched/ebpf_monitor.zig");
 const hy_abi = @import("hy41_abi.zig");
 const hy_cfg = @import("config.zig");
 const hy_weights = @import("weights.zig");
@@ -244,7 +245,8 @@ pub const RankCtx = struct {
     kv_va: [hy_cfg.MAX_LAYERS]u64 = @splat(0),
     kv_scale_va: [hy_cfg.MAX_LAYERS]u64 = @splat(0),
     kv_ring_cap: [hy_cfg.MAX_LAYERS]u32 = @splat(0),
-    idx_k_va: [hy_cfg.MAX_LAYERS]u64 = @splat(0),
+    idx_k: [hy_cfg.MAX_LAYERS]arena_mod.VramSlice = undefined,
+    idx_recent: [hy_cfg.MAX_LAYERS]arena_mod.VramSlice = undefined,
 
     // Shared scratch buffers sized for `max_batch`.
     tok_ids: arena_mod.VramSlice = undefined,
@@ -294,7 +296,26 @@ pub const RankCtx = struct {
     eng_proj: arena_mod.VramSlice = undefined,
     idx_q: arena_mod.VramSlice = undefined,
     idx_tk: arena_mod.VramSlice = undefined,
+    idx_head_w: arena_mod.VramSlice = undefined,
     idx_scores: arena_mod.VramSlice = undefined,
+    idx_grp_pos3d: arena_mod.VramSlice = undefined,
+    last_prenorm_h: arena_mod.VramSlice = undefined,
+    dfly_target_topk: [hy_cfg.MAX_DFLY_LAYERS]arena_mod.VramSlice = undefined,
+    dfly_blocks: arena_mod.VramSlice = undefined,
+    dfly_eh_in: arena_mod.VramSlice = undefined,
+    dfly_fused: arena_mod.VramSlice = undefined,
+    dfly_indices_i32: arena_mod.VramSlice = undefined,
+    dfly_prev_tok: arena_mod.VramSlice = undefined,
+    dfly_prev_emb: arena_mod.VramSlice = undefined,
+    dfly_lc_h: arena_mod.VramSlice = undefined,
+    dfly_lc_e: arena_mod.VramSlice = undefined,
+    dfly_lc_mid: arena_mod.VramSlice = undefined,
+    dfly_lc_low: arena_mod.VramSlice = undefined,
+    dfly_mlp_g: arena_mod.VramSlice = undefined,
+    dfly_mlp_u: arena_mod.VramSlice = undefined,
+    dfly_mlp_act: arena_mod.VramSlice = undefined,
+    dfly_argmax_v: arena_mod.VramSlice = undefined,
+    dfly_argmax_i: arena_mod.VramSlice = undefined,
 };
 
 fn buildInvFreq(allocator: std.mem.Allocator, rope_dim: u32, theta: f32) ![]f32 {
@@ -319,11 +340,18 @@ pub const Hy41Runtime = struct {
     ranks: []RankCtx,
     stats: RuntimeStats = .{},
     kfd_evicted_start_ms: u64 = 0,
-    // Host staging buffers for disk-Engram gather, index list, and argmax.
+    // Host staging buffers for disk-Engram gather, index list, indexer tails, and DFly2.1.
     eng_buckets_host: []i32,
     eng_rows_host: []u8,
     idx_host: []i32,
     pos3d_host: []i32,
+    idx_tail_host: [hy_cfg.MAX_LAYERS][]u8,
+    idx_grp_pos3d_host: []i32,
+    dfly_idx_host: []i32,
+    dfly_topk_row_host: []i32,
+    last_target_k_len: [hy_cfg.MAX_DFLY_LAYERS]u32 = @splat(0),
+    last_target_idx_stride: [hy_cfg.MAX_DFLY_LAYERS]u32 = @splat(0),
+    last_target_row: u32 = 0,
     ar_in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     ar_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     ar_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
@@ -382,18 +410,19 @@ pub const Hy41Runtime = struct {
         const inv_sw = try buildInvFreq(allocator, cfg.qk_rope_head_dim, cfg.swa_rope_theta);
         defer allocator.free(inv_sw);
 
+        const swa_ring_cap: u32 = cfg.sliding_window + max_batch;
         const kv_elem: usize = if (kv_i8) 1 else 2;
         const kv_stride: usize = cfg.kvCacheDim();
         const sparse_n: usize = cfg.sparseLayerCount();
         const swa_n: usize = cfg.num_hidden_layers - sparse_n;
         const kv_scale_bytes_total: usize = if (kv_i8)
-            (sparse_n * @as(usize, max_seq_len) + swa_n * @as(usize, cfg.sliding_window)) * 2
+            (sparse_n * @as(usize, max_seq_len) + swa_n * @as(usize, swa_ring_cap)) * 2
         else
             0;
         const kv_total_bytes: usize =
             sparse_n * @as(usize, max_seq_len) * kv_stride * kv_elem +
-            swa_n * @as(usize, cfg.sliding_window) * kv_stride * kv_elem +
-            sparse_n * ((@as(usize, max_seq_len) + cfg.compress_ratio - 1) / cfg.compress_ratio) * cfg.index_head_dim * 4 +
+            swa_n * @as(usize, swa_ring_cap) * kv_stride * kv_elem +
+            sparse_n * ((@as(usize, max_seq_len) + cfg.compress_ratio - 1) / cfg.compress_ratio) * cfg.index_head_dim * 2 +
             kv_scale_bytes_total +
             64 * 1024 * 1024;
 
@@ -402,10 +431,11 @@ pub const Hy41Runtime = struct {
         const H: usize = cfg.hidden_size;
         const eng_cols: usize = @as(usize, cfg.engram_max_ngram_size - 1) * cfg.engram_n_head_per_ngram;
         const eng_row_b: usize = @intCast(cfg.engramRowBytes());
+        const dfly_key_cap: usize = cfg.dfly.keyListCapacity();
         const scratch_bytes: usize =
             mb * 64 * 1024 + // ids/pos/misc
             mb * cfg.hc_mult * H * 4 + // streams + alt
-            mb * H * 32 + // h/norm/proj/moe/shared
+            mb * H * 36 + // h/norm/proj/moe/shared/last_prenorm_h
             mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
             mb * cfg.dense_intermediate_size / tp_world * 8 +
             mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
@@ -413,8 +443,11 @@ pub const Hy41Runtime = struct {
             mb * cfg.vocab_size * 4 + // logits_f32 (full vocab stride for TP slice)
             mb * eng_cols * eng_row_b * 8 +
             mb * cfg.index_n_heads * cfg.index_head_dim * 4 +
+            sparse_n * (mb + cfg.compress_ratio) * cfg.index_head_dim * 2 +
             mb * ((max_seq_len + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4 +
-            64 * 1024 * 1024;
+            hy_cfg.MAX_DFLY_LAYERS * mb * cfg.candidate_topk * 4 +
+            hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4 +
+            96 * 1024 * 1024;
 
         for (0..tp_world) |ri| {
             const dev_i: u32 = @intCast(ri);
@@ -461,15 +494,15 @@ pub const Hy41Runtime = struct {
             // Allocate KV caches per layer (0 extra for DFly2.1!).
             for (0..cfg.num_hidden_layers) |li| {
                 const is_sp = cfg.isSparseLayer(li);
-                const cap: u32 = if (is_sp) max_seq_len else cfg.sliding_window;
-                rc.kv_ring_cap[li] = if (is_sp) 0 else cfg.sliding_window;
+                const cap: u32 = if (is_sp) max_seq_len else swa_ring_cap;
+                rc.kv_ring_cap[li] = if (is_sp) 0 else swa_ring_cap;
                 rc.kv_va[li] = (try rc.kv_arena.alloc(@as(usize, cap) * kv_stride * kv_elem, 256)).va;
                 if (kv_i8) {
                     rc.kv_scale_va[li] = (try rc.kv_arena.alloc(@as(usize, cap) * 2, 256)).va;
                 }
                 if (is_sp) {
                     const n_grp: usize = (@as(usize, max_seq_len) + cfg.compress_ratio - 1) / cfg.compress_ratio;
-                    rc.idx_k_va[li] = (try rc.kv_arena.alloc(n_grp * cfg.index_head_dim * 4, 256)).va;
+                    rc.idx_k[li] = try rc.kv_arena.alloc(n_grp * cfg.index_head_dim * 2, 256);
                 }
             }
 
@@ -523,13 +556,49 @@ pub const Hy41Runtime = struct {
             rc.eng_proj = try rc.scratch_arena.alloc(mb * (cfg.hc_mult + 1) * H * 2, 256);
             rc.idx_q = try rc.scratch_arena.alloc(mb * cfg.index_n_heads * cfg.index_head_dim * 2, 256);
             rc.idx_tk = try rc.scratch_arena.alloc(mb * cfg.index_head_dim * 2, 256);
+            rc.idx_head_w = try rc.scratch_arena.alloc(mb * cfg.index_n_heads * 2, 256);
             rc.idx_scores = try rc.scratch_arena.alloc(mb * ((@as(usize, max_seq_len) + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4, 256);
+            rc.idx_grp_pos3d = try rc.scratch_arena.alloc(3 * ((mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1) * 4, 256);
+            for (0..cfg.num_hidden_layers) |li| {
+                if (cfg.isSparseLayer(li)) {
+                    rc.idx_recent[li] = try rc.scratch_arena.alloc((mb + cfg.compress_ratio) * cfg.index_head_dim * 2, 256);
+                }
+            }
+            rc.last_prenorm_h = try rc.scratch_arena.alloc(mb * H * 2, 256);
+            for (0..cfg.dfly.num_hidden_layers) |dl| {
+                rc.dfly_target_topk[dl] = try rc.scratch_arena.alloc(mb * cfg.candidate_topk * 4, 256);
+            }
+            rc.dfly_blocks = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * H * 2, 256);
+            rc.dfly_eh_in = try rc.scratch_arena.alloc(2 * H * 2, 256);
+            rc.dfly_fused = try rc.scratch_arena.alloc(H * 2, 256);
+            rc.dfly_indices_i32 = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4, 256);
+            rc.dfly_prev_tok = try rc.scratch_arena.alloc(4, 256);
+            rc.dfly_prev_emb = try rc.scratch_arena.alloc(H * 2, 256);
+            rc.dfly_lc_h = try rc.scratch_arena.alloc(H * 2, 256);
+            rc.dfly_lc_e = try rc.scratch_arena.alloc(H * 2, 256);
+            rc.dfly_lc_mid = try rc.scratch_arena.alloc(cfg.dfly.logit_correction_intermediate_size * 2, 256);
+            rc.dfly_lc_low = try rc.scratch_arena.alloc(cfg.dfly.logit_correction_rank * 2, 256);
+            rc.dfly_mlp_g = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * plan.local_dfly_inter * 2, 256);
+            rc.dfly_mlp_u = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * plan.local_dfly_inter * 2, 256);
+            rc.dfly_mlp_act = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * plan.local_dfly_inter * 2, 256);
+            rc.dfly_argmax_v = try rc.scratch_arena.alloc(4, 256);
+            rc.dfly_argmax_i = try rc.scratch_arena.alloc(4, 256);
 
             ranks[ri] = rc;
             init_count += 1;
         }
 
         const rt = try allocator.create(Hy41Runtime);
+        var idx_tail_host: [hy_cfg.MAX_LAYERS][]u8 = undefined;
+        for (0..hy_cfg.MAX_LAYERS) |li| {
+            if (li < cfg.num_hidden_layers and cfg.isSparseLayer(li)) {
+                idx_tail_host[li] = try allocator.alloc(u8, cfg.compress_ratio * cfg.index_head_dim * 2);
+                @memset(idx_tail_host[li], 0);
+            } else {
+                idx_tail_host[li] = &.{};
+            }
+        }
+        const max_new_grps = (mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1;
         rt.* = .{
             .allocator = allocator,
             .io = io,
@@ -540,10 +609,15 @@ pub const Hy41Runtime = struct {
             .max_batch = max_batch,
             .kv_i8 = kv_i8,
             .ranks = ranks,
+            .kfd_evicted_start_ms = ebpf_monitor.readEvictedMsSelf(io, allocator),
             .eng_buckets_host = try allocator.alloc(i32, mb * eng_cols),
             .eng_rows_host = try allocator.alloc(u8, mb * eng_cols * eng_row_b),
             .idx_host = try allocator.alloc(i32, mb * cfg.candidate_topk),
             .pos3d_host = try allocator.alloc(i32, 3 * mb),
+            .idx_tail_host = idx_tail_host,
+            .idx_grp_pos3d_host = try allocator.alloc(i32, 3 * max_new_grps),
+            .dfly_idx_host = try allocator.alloc(i32, hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap),
+            .dfly_topk_row_host = try allocator.alloc(i32, cfg.candidate_topk),
         };
         for (ranks, 0..) |*rc, ri| {
             rt.ar_queues[ri] = rc.q;
@@ -553,6 +627,12 @@ pub const Hy41Runtime = struct {
     }
 
     pub fn deinit(self: *Hy41Runtime) void {
+        self.allocator.free(self.dfly_topk_row_host);
+        self.allocator.free(self.dfly_idx_host);
+        self.allocator.free(self.idx_grp_pos3d_host);
+        for (&self.idx_tail_host) |sl| {
+            if (sl.len > 0) self.allocator.free(sl);
+        }
         self.allocator.free(self.pos3d_host);
         self.allocator.free(self.idx_host);
         self.allocator.free(self.eng_rows_host);
@@ -619,6 +699,28 @@ pub const Hy41Runtime = struct {
     }
     fn getShOutVa(rc: *const RankCtx) u64 {
         return rc.sh_out.va;
+    }
+    fn getDflyBlocksVa(rc: *const RankCtx) u64 {
+        return rc.dfly_blocks.va;
+    }
+    fn getDflyPrevEmbVa(rc: *const RankCtx) u64 {
+        return rc.dfly_prev_emb.va;
+    }
+
+    pub fn hasDfly21(self: *const Hy41Runtime) bool {
+        return self.ranks.len > 0 and self.ranks[0].weights.dfly.loaded;
+    }
+
+    pub fn updateKfdEvictedDelta(self: *Hy41Runtime) void {
+        const cur = ebpf_monitor.readEvictedMsSelf(self.io, self.allocator);
+        self.stats.kfd_evicted_ms_delta = cur -| self.kfd_evicted_start_ms;
+    }
+
+    fn dflySlotForTargetLayer(self: *const Hy41Runtime, li: usize) ?usize {
+        for (0..self.cfg.dfly.num_hidden_layers) |dl| {
+            if (self.cfg.dfly.target_kv_layers[dl] == li) return dl;
+        }
+        return null;
     }
 
     fn launchBf16Gemv(
@@ -730,7 +832,15 @@ pub const Hy41Runtime = struct {
         if (dt_ns > 0) self.stats.engram_stall_ns += @intCast(dt_ns);
     }
 
-    fn buildAndUploadIndices(self: *Hy41Runtime, rc: *RankCtx, is_sparse: bool, m: u32, pos_base: u32, k_len: u32) !void {
+    fn buildAndUploadIndicesTo(
+        self: *Hy41Runtime,
+        rc: *RankCtx,
+        dst_slice: arena_mod.VramSlice,
+        is_sparse: bool,
+        m: u32,
+        pos_base: u32,
+        k_len: u32,
+    ) !void {
         const cap: usize = @min(@as(usize, k_len), @as(usize, self.cfg.candidate_topk));
         for (0..m) |mi| {
             const cur_pos: u32 = pos_base + @as(u32, @intCast(mi));
@@ -742,21 +852,193 @@ pub const Hy41Runtime = struct {
                 for (avail..cap) |k| row[k] = -1;
             } else {
                 const win = self.cfg.sliding_window;
+                const ring_cap = self.cfg.sliding_window + self.max_batch;
                 const avail: u32 = @min(cur_pos + 1, @min(win, k_len));
                 const start: u32 = (cur_pos + 1) - avail;
-                for (0..avail) |k| row[k] = @intCast((start + @as(u32, @intCast(k))) % win);
+                for (0..avail) |k| row[k] = @intCast((start + @as(u32, @intCast(k))) % ring_cap);
                 for (avail..cap) |k| row[k] = -1;
             }
         }
-        try self.device.copyH2D(rc.scratch_arena.buf, rc.indices_i32.offset, std.mem.sliceAsBytes(self.idx_host[0 .. @as(usize, m) * cap]));
+        try self.device.copyH2D(rc.scratch_arena.buf, dst_slice.offset, std.mem.sliceAsBytes(self.idx_host[0 .. @as(usize, m) * cap]));
+    }
+
+    /// Save the trailing `(pos_base + token_count) % R` token keys of sparse layer `li`
+    /// from rank 0 AFTER all ranks have queued their `pool_gated` read of the previous tail.
+    fn saveIndexerTail(self: *Hy41Runtime, li: usize, pos_base: u32, token_count: u32) !void {
+        const R: u32 = self.cfg.compress_ratio;
+        const D: u32 = self.cfg.index_head_dim;
+        const rem_post: u32 = (pos_base + token_count) % R;
+        if (rem_post == 0) return;
+        const r0 = &self.ranks[0];
+        const total_tok: u32 = (pos_base % R) + token_count;
+        try self.device.submitBarrier(r0.q, &.{}, &r0.sig);
+        try self.device.waitSignal(r0.q, &r0.sig, 60 * 1_000_000_000);
+        const start_row: usize = total_tok - rem_post;
+        const byte_off: usize = r0.idx_recent[li].offset + start_row * D * 2;
+        const byte_len: usize = @as(usize, rem_post) * D * 2;
+        try self.device.copyD2H(self.idx_tail_host[li][0..byte_len], r0.scratch_arena.buf, byte_off);
+    }
+
+    /// Launch `pool_gated` + `mrope_tail64` on newly completed groups for sparse layer `li`.
+    fn poolCompletedIndexerGroups(
+        self: *Hy41Runtime,
+        rc: *RankCtx,
+        li: usize,
+        pos_base: u32,
+        token_count: u32,
+    ) !void {
+        const lv = &rc.weights.layers[li];
+        const R: u32 = self.cfg.compress_ratio;
+        const D: u32 = self.cfg.index_head_dim;
+        const rem_pre: u32 = pos_base % R;
+        const total_tok: u32 = rem_pre + token_count;
+        const n_new_grps: u32 = total_tok / R;
+        if (n_new_grps > 0) {
+            const first_grp: u32 = pos_base / R;
+            const grp_va = rc.idx_k[li].va + @as(u64, first_grp) * D * 2;
+            const pa = hy_abi.Hix2Hy41IndexerArgs{
+                .token_k_va = rc.idx_recent[li].va,
+                .val_proj_f32_va = lv.idx_val_proj_f32,
+                .gate_proj_f32_va = lv.idx_gate_proj_f32,
+                .ape_f32_va = lv.idx_ape_f32,
+                .key_norm_f32_va = lv.idx_key_norm_f32,
+                .k_grp_va = grp_va,
+                .n_groups = n_new_grps,
+                .head_dim = D,
+                .compress_ratio = R,
+                .eps = self.cfg.rms_norm_eps,
+            };
+            try self.device.submitKernel(rc.q, rc.kernels.indexer.pool_gated, .{ n_new_grps, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pa), null);
+            const ng: usize = n_new_grps;
+            for (0..ng) |g| {
+                const gp: i32 = @intCast((first_grp + @as(u32, @intCast(g))) * R);
+                self.idx_grp_pos3d_host[0 * ng + g] = gp;
+                self.idx_grp_pos3d_host[1 * ng + g] = gp;
+                self.idx_grp_pos3d_host[2 * ng + g] = gp;
+            }
+            try self.device.copyH2D(rc.scratch_arena.buf, rc.idx_grp_pos3d.offset, std.mem.sliceAsBytes(self.idx_grp_pos3d_host[0 .. 3 * ng]));
+            const mk = hy_abi.Hix2Hy41MropeArgs{
+                .x_va = grp_va,
+                .pos3d_i32_va = rc.idx_grp_pos3d.va,
+                .inv_freq_f32_va = rc.inv_freq_sparse.va,
+                .m_tokens = n_new_grps,
+                .n_heads = 1,
+                .head_dim = D,
+                .rope_dim = self.cfg.qk_rope_head_dim,
+                .sec_h = self.cfg.mrope_section[1],
+                .sec_w = self.cfg.mrope_section[2],
+            };
+            try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ n_new_grps, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mk), null);
+        }
+    }
+
+    /// Commit exact compressed-indexer group pool + tail after speculative verify accepts `emit_count` tokens.
+    pub fn commitSpecTail(self: *Hy41Runtime, pos_base: u32, emit_count: u32) !void {
+        if (emit_count == 0) return;
+        for (0..self.cfg.num_hidden_layers) |li| {
+            if (!self.cfg.isSparseLayer(li)) continue;
+            for (self.ranks) |*rc| {
+                try self.poolCompletedIndexerGroups(rc, li, pos_base, emit_count);
+            }
+            try self.saveIndexerTail(li, pos_base, emit_count);
+        }
+    }
+
+    /// Run compressed indexer (`pool_gated` -> `mrope_tail64` -> `score_16h` -> `select_groups`)
+    /// for sparse layer `li`. When `pos_base + m <= candidate_topk`, uses exact causal window
+    /// after pooling completed groups into `idx_k`.
+    fn runCompressedIndexer(
+        self: *Hy41Runtime,
+        rc: *RankCtx,
+        li: usize,
+        out_idx_slice: arena_mod.VramSlice,
+        m: u32,
+        pos_base: u32,
+        k_len: u32,
+    ) !void {
+        const lv = &rc.weights.layers[li];
+        const H: u32 = self.cfg.hidden_size;
+        const R: u32 = self.cfg.compress_ratio;
+        const D: u32 = self.cfg.index_head_dim;
+        const nh: u32 = self.cfg.index_n_heads;
+        const rem_pre: u32 = pos_base % R;
+
+        if (rem_pre > 0) {
+            try self.device.copyH2D(
+                rc.scratch_arena.buf,
+                rc.idx_recent[li].offset,
+                self.idx_tail_host[li][0 .. @as(usize, rem_pre) * D * 2],
+            );
+        }
+        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.idx_tk_proj, 0, rc.idx_tk.va, m, D, H, 0, 0, 0);
+        try self.launchRmsNorm(rc, rc.idx_tk.va, lv.idx_tk_norm, rc.idx_recent[li].va + @as(u64, rem_pre) * D * 2, m, D, self.cfg.rms_norm_eps);
+        try self.poolCompletedIndexerGroups(rc, li, pos_base, m);
+
+        if (pos_base + m <= self.cfg.candidate_topk) {
+            try self.buildAndUploadIndicesTo(rc, out_idx_slice, true, m, pos_base, k_len);
+            return;
+        }
+
+        // Long context (> 2048): 16-head ReLU-weighted compressed group scoring + causal top-511 + own group.
+        const n_groups: u32 = (pos_base + m) / R;
+        try self.launchBf16Gemv(rc, rc.q_lora_norm.va, lv.idx_q_proj, 0, rc.idx_q.va, m, nh * D, self.cfg.q_lora_rank, 0, 0, 0);
+        const mq = hy_abi.Hix2Hy41MropeArgs{
+            .x_va = rc.idx_q.va,
+            .pos3d_i32_va = rc.pos3d.va,
+            .inv_freq_f32_va = rc.inv_freq_sparse.va,
+            .m_tokens = m,
+            .n_heads = nh,
+            .head_dim = D,
+            .rope_dim = self.cfg.qk_rope_head_dim,
+            .sec_h = self.cfg.mrope_section[1],
+            .sec_w = self.cfg.mrope_section[2],
+        };
+        try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ m * nh, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mq), null);
+        try self.launchBf16Gemv(rc, rc.h_norm.va, lv.idx_head_w_proj, 0, rc.idx_head_w.va, m, nh, H, 0, 0, 0);
+
+        const sc_a = hy_abi.Hix2Hy41IndexerArgs{
+            .q_idx_va = rc.idx_q.va,
+            .head_w_va = rc.idx_head_w.va,
+            .k_grp_va = rc.idx_k[li].va,
+            .scores_f32_va = rc.idx_scores.va,
+            .out_idx_i32_va = out_idx_slice.va,
+            .m_tokens = m,
+            .n_groups = n_groups,
+            .n_heads = nh,
+            .head_dim = D,
+            .compress_ratio = R,
+            .group_topk = self.cfg.group_topk,
+            .query_pos_base = pos_base,
+            .eps = self.cfg.rms_norm_eps,
+        };
+        try self.device.submitKernel(rc.q, rc.kernels.indexer.score_16h, .{ (n_groups + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sc_a), null);
+        try self.device.submitKernel(rc.q, rc.kernels.indexer.select_groups, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_a), null);
     }
 
     /// Forward `tokens` (`1 <= tokens.len <= max_batch`) starting at `pos_base`, returning the
     /// exact global greedy argmax token for the last token in `tokens`.
     pub fn forwardGreedy(self: *Hy41Runtime, tokens: []const u32, history: []const u32, pos_base: u32) !u32 {
+        var out: [1]u32 = .{0};
+        try self.forwardGreedyAll(tokens, history, pos_base, &out, false, true);
+        return out[0];
+    }
+
+    /// Forward `tokens` (`1 <= tokens.len <= max_batch`) starting at `pos_base`.
+    /// When `out_argmax.len == tokens.len`, computes exact TP-global argmax for EVERY row
+    /// (used by DFly2.1 speculative verification); when `out_argmax.len == 1`, computes last row only.
+    pub fn forwardGreedyAll(
+        self: *Hy41Runtime,
+        tokens: []const u32,
+        history: []const u32,
+        pos_base: u32,
+        out_argmax: []u32,
+        save_prenorm_last: bool,
+        save_tail: bool,
+    ) !void {
         const m: u32 = @intCast(tokens.len);
         if (m == 0 or m > self.max_batch) return error.InvalidBatchSize;
         if (pos_base + m > self.max_seq_len) return error.SequenceTooLong;
+        if (out_argmax.len != 1 and out_argmax.len != tokens.len) return error.InvalidArgmaxOutputLen;
 
         const H: u32 = self.cfg.hidden_size;
         const m_usize: usize = tokens.len;
@@ -948,8 +1230,18 @@ pub const Hy41Runtime = struct {
                 };
                 try self.device.submitKernel(rc.q, rc.kernels.dense.kv_store, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvs_a), null);
 
-                // Upload causal / SWA-ring indices.
-                try self.buildAndUploadIndices(rc, is_sp, m, pos_base, k_len);
+                // Compressed Indexer (sparse) or SWA-512 ring indices (SWA).
+                const dfly_dl = self.dflySlotForTargetLayer(li);
+                const idx_slice = if (dfly_dl) |dl| rc.dfly_target_topk[dl] else rc.indices_i32;
+                if (is_sp) {
+                    try self.runCompressedIndexer(rc, li, idx_slice, m, pos_base, k_len);
+                    if (dfly_dl) |dl| {
+                        self.last_target_k_len[dl] = k_len;
+                        self.last_target_idx_stride[dl] = @min(k_len, self.cfg.candidate_topk);
+                    }
+                } else {
+                    try self.buildAndUploadIndicesTo(rc, idx_slice, false, m, pos_base, k_len);
+                }
 
                 // Absorbed Q, Sparse/SWA MLA attention with learnable sink, absorbed V + sigmoid gate.
                 const mla_a = hy_abi.Hix2Hy41MlaArgs{
@@ -958,7 +1250,7 @@ pub const Hy41Runtime = struct {
                     .q_rope_va = rc.q_rope.va,
                     .kv_cache_va = rc.kv_va[li],
                     .kv_b_va = lv.kv_b_proj,
-                    .indices_i32_va = rc.indices_i32.va,
+                    .indices_i32_va = idx_slice.va,
                     .sink_f32_va = lv.learnable_sink_f32,
                     .gate_va = rc.attn_gate.va,
                     .out_va = rc.attn_read.va,
@@ -989,6 +1281,9 @@ pub const Hy41Runtime = struct {
                 }
             }
             try self.allReduceF16(getProjOutVa, m_usize * H);
+            if (is_sp and save_tail) {
+                try self.saveIndexerTail(li, pos_base, m);
+            }
 
             for (self.ranks) |*rc| {
                 const lv = &rc.weights.layers[li];
@@ -1118,15 +1413,15 @@ pub const Hy41Runtime = struct {
         }
 
         // 4. Final hc_head collapse -> prenorm_h (also DFly2.1 fuse012 tap) -> model.norm -> TP lm_head -> argmax.
-        var best_v: f32 = -std.math.inf(f32);
-        var best_i: u32 = 0;
+        const n_out_rows: u32 = @intCast(out_argmax.len);
         for (self.ranks) |*rc| {
+            const tap_va = if (save_prenorm_last) rc.last_prenorm_h.va else rc.prenorm_h.va;
             const hc_a = hy_abi.Hix2Hy41IhcArgs{
                 .streams_va = rc.streams.va,
                 .fn_f32_va = rc.weights.hc_head_fn_va,
                 .base_f32_va = rc.weights.hc_head_base_va,
                 .scale_f32_va = rc.weights.hc_head_scale_va,
-                .out_va = rc.prenorm_h.va,
+                .out_va = tap_va,
                 .m_tokens = m,
                 .hidden = H,
                 .hc_mult = self.cfg.hc_mult,
@@ -1135,35 +1430,395 @@ pub const Hy41Runtime = struct {
                 .hc_magnitude = self.cfg.hc_magnitude,
             };
             try self.device.submitKernel(rc.q, rc.kernels.ihc.head_collapse, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hc_a), null);
-            try self.launchRmsNorm(rc, rc.prenorm_h.va, rc.weights.final_norm_va, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
-            // Run lm_head on the last token row only (for greedy next-token decode!).
-            const last_h_va = rc.h_norm.va + @as(u64, m - 1) * H * 2;
+            try self.launchRmsNorm(rc, tap_va, rc.weights.final_norm_va, rc.h_norm.va, m, H, self.cfg.rms_norm_eps);
+            const lm_in_va = if (n_out_rows == 1) rc.h_norm.va + @as(u64, m - 1) * H * 2 else rc.h_norm.va;
             const lv_count = rc.weights.plan.local_vocab_count;
             const lv_start = rc.weights.plan.local_vocab_start;
-            try self.launchBf16Gemv(rc, last_h_va, rc.weights.lm_head_va, 0, rc.logits_f32.va, 1, lv_count, H, 0, lv_count, 1);
+            try self.launchBf16Gemv(rc, lm_in_va, rc.weights.lm_head_va, 0, rc.logits_f32.va, n_out_rows, lv_count, H, 0, lv_count, 1);
             const am_a = hy_abi.Hix2Hy41ArgmaxArgs{
                 .logits_va = rc.logits_f32.va,
                 .out_val_va = rc.argmax_v.va,
                 .out_idx_va = rc.argmax_i.va,
-                .m_tokens = 1,
+                .m_tokens = n_out_rows,
                 .n_vocab = lv_count,
                 .row_offset = lv_start,
             };
-            try self.device.submitKernel(rc.q, rc.kernels.dense.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_a), null);
+            try self.device.submitKernel(rc.q, rc.kernels.dense.argmax_f32, .{ n_out_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_a), null);
         }
         try self.syncAll();
 
+        var best_vs: [hy_dfly.MAX_BLOCK_SIZE]f32 = @splat(-std.math.inf(f32));
+        var best_is: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
+        var host_vs: [hy_dfly.MAX_BLOCK_SIZE]f32 = @splat(-std.math.inf(f32));
+        var host_is: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0xffffffff);
+        const use_stack = (n_out_rows <= hy_dfly.MAX_BLOCK_SIZE);
+        if (!use_stack) return error.InvalidArgmaxOutputLen;
         for (self.ranks) |*rc| {
-            var rv: f32 = -std.math.inf(f32);
-            var ri: u32 = 0xffffffff;
-            try self.device.copyD2H(std.mem.asBytes(&rv), rc.scratch_arena.buf, rc.argmax_v.offset);
-            try self.device.copyD2H(std.mem.asBytes(&ri), rc.scratch_arena.buf, rc.argmax_i.offset);
-            if (!std.math.isNan(rv) and ri != 0xffffffff and (rv > best_v or (rv == best_v and ri < best_i))) {
-                best_v = rv;
-                best_i = ri;
+            try self.device.copyD2H(std.mem.sliceAsBytes(host_vs[0..n_out_rows]), rc.scratch_arena.buf, rc.argmax_v.offset);
+            try self.device.copyD2H(std.mem.sliceAsBytes(host_is[0..n_out_rows]), rc.scratch_arena.buf, rc.argmax_i.offset);
+            for (0..n_out_rows) |r| {
+                const rv = host_vs[r];
+                const ri = host_is[r];
+                if (!std.math.isNan(rv) and ri != 0xffffffff and (rv > best_vs[r] or (rv == best_vs[r] and ri < best_is[r]))) {
+                    best_vs[r] = rv;
+                    best_is[r] = ri;
+                }
             }
         }
-        if (!std.math.isFinite(best_v)) return error.NonFiniteLogits;
-        return best_i;
+        for (0..n_out_rows) |r| {
+            if (!std.math.isFinite(best_vs[r])) return error.NonFiniteLogits;
+            out_argmax[r] = best_is[r];
+        }
+        self.last_target_row = m - 1;
+        self.updateKfdEvictedDelta();
+    }
+
+    /// DFly2.1 5-layer KV-Share + Index-Share speculative draft step (`sample_from_anchor=true`, 0 extra KV).
+    /// Returns number of drafted tokens written into `out_draft` (`<= 7`).
+    pub fn draftDfly21(
+        self: *Hy41Runtime,
+        anchor_tok: u32,
+        anchor_pos: u32,
+        accepted_slot: u32,
+        out_draft: []u32,
+    ) !usize {
+        if (!self.hasDfly21()) return 0;
+        const max_spec = @min(out_draft.len, self.cfg.dfly.specTokensPerStep());
+        if (anchor_pos >= self.max_seq_len) return 0;
+        const n_spec: u32 = @intCast(@min(max_spec, self.max_seq_len - anchor_pos));
+        if (n_spec == 0) return 0;
+
+        const H: u32 = self.cfg.hidden_size;
+        const V: u32 = self.cfg.vocab_size;
+        const qk_dim = self.cfg.qkHeadDim();
+        const kv_stride = self.cfg.kvCacheDim();
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(qk_dim)));
+        const n_spec_usize: usize = n_spec;
+
+        var block_ids: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(self.cfg.dfly.mask_token_id);
+        block_ids[0] = anchor_tok;
+        for (0..n_spec_usize) |mi| {
+            const p: i32 = @intCast(anchor_pos + @as(u32, @intCast(mi)));
+            self.pos3d_host[0 * n_spec_usize + mi] = p;
+            self.pos3d_host[1 * n_spec_usize + mi] = p;
+            self.pos3d_host[2 * n_spec_usize + mi] = p;
+        }
+
+        // 1. Embed [anchor, mask, ...] with hc_mult=1 + TP all-reduce, then fuse012 into slots 0..2.
+        for (self.ranks) |*rc| {
+            try self.device.copyH2D(rc.scratch_arena.buf, rc.tok_ids.offset, std.mem.sliceAsBytes(block_ids[0..n_spec_usize]));
+            try self.device.copyH2D(rc.scratch_arena.buf, rc.pos3d.offset, std.mem.sliceAsBytes(self.pos3d_host[0 .. 3 * n_spec_usize]));
+            const ea = hy_abi.Hix2Hy41DenseArgs{
+                .w_va = rc.weights.embed_tokens_va,
+                .out_va = rc.dfly_blocks.va,
+                .aux_va = rc.tok_ids.va,
+                .m_tokens = n_spec,
+                .n_out = rc.weights.plan.local_vocab_count,
+                .k_in = H,
+                .out_row_offset = rc.weights.plan.local_vocab_start,
+                .aux_u32 = 1,
+            };
+            try self.device.submitKernel(rc.q, rc.kernels.dense.embed_gather_bf16, .{ (H + 255) / 256, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ea), null);
+        }
+        try self.allReduceF16(getDflyBlocksVa, n_spec_usize * H);
+
+        for (self.ranks) |*rc| {
+            const df = &rc.weights.dfly;
+            const pre_va = rc.last_prenorm_h.va + @as(u64, accepted_slot) * H * 2;
+            try self.launchRmsNorm(rc, rc.dfly_blocks.va, df.enorm, rc.dfly_eh_in.va, 1, H, self.cfg.dfly.rms_norm_eps);
+            try self.launchRmsNorm(rc, pre_va, df.hnorm, rc.dfly_eh_in.va + @as(u64, H) * 2, 1, H, self.cfg.dfly.rms_norm_eps);
+            try self.launchBf16Gemv(rc, rc.dfly_eh_in.va, df.eh_proj, 0, rc.dfly_fused.va, 1, H, 2 * H, 0, 0, 0);
+            const fa = hy_abi.Hix2Hy41DflyFuseArgs{
+                .blocks_va = rc.dfly_blocks.va,
+                .fused_va = rc.dfly_fused.va,
+                .gate0_va = df.gate0,
+                .gate1_va = df.gate1,
+                .gate2_va = df.gate2,
+                .batch_size = 1,
+                .block_size = n_spec,
+                .hidden = H,
+            };
+            try self.device.submitKernel(rc.q, rc.kernels.dfly.fuse012, .{ (H + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fa), null);
+        }
+
+        // 2. Five dense FP8 layers aliasing target sparse KV + top-k indices (0 extra KV!).
+        for (0..self.cfg.dfly.num_hidden_layers) |dl| {
+            const tl: usize = self.cfg.dfly.target_kv_layers[dl];
+            const tgt_klen: u32 = self.last_target_k_len[dl];
+            const k_len_dfly: u32 = @min(tgt_klen + n_spec, @as(u32, @intCast(self.cfg.dfly.keyListCapacity())));
+            const n_ctx: usize = @min(@as(usize, tgt_klen), @as(usize, self.cfg.dfly.target_index_topk));
+
+            // Snapshot rank-0 target top-k row (replicated across ranks) and append causal draft positions.
+            if (n_ctx > 0) {
+                const r0 = &self.ranks[0];
+                try self.device.submitBarrier(r0.q, &.{}, &r0.sig);
+                try self.device.waitSignal(r0.q, &r0.sig, 60 * 1_000_000_000);
+                const stride_i32: usize = if (self.last_target_idx_stride[dl] > 0) self.last_target_idx_stride[dl] else self.cfg.candidate_topk;
+                const row_off: usize = r0.dfly_target_topk[dl].offset + @as(usize, self.last_target_row) * stride_i32 * 4;
+                try self.device.copyD2H(std.mem.sliceAsBytes(self.dfly_topk_row_host[0..n_ctx]), r0.scratch_arena.buf, row_off);
+            }
+            for (0..n_spec_usize) |s| {
+                const dst = self.dfly_idx_host[s * k_len_dfly .. (s + 1) * k_len_dfly];
+                var w: usize = 0;
+                for (0..n_ctx) |ci| {
+                    if (w >= k_len_dfly) break;
+                    dst[w] = self.dfly_topk_row_host[ci];
+                    w += 1;
+                }
+                for (0..s + 1) |b| {
+                    if (w >= k_len_dfly) break;
+                    dst[w] = @intCast(anchor_pos + @as(u32, @intCast(b)));
+                    w += 1;
+                }
+                while (w < k_len_dfly) : (w += 1) dst[w] = -1;
+            }
+
+            for (self.ranks) |*rc| {
+                const dv = &rc.weights.dfly.layers[dl];
+                const local_h: u32 = rc.weights.plan.local_dfly_heads;
+                try self.device.copyH2D(rc.scratch_arena.buf, rc.dfly_indices_i32.offset, std.mem.sliceAsBytes(self.dfly_idx_host[0 .. n_spec_usize * k_len_dfly]));
+
+                try self.launchRmsNorm(rc, rc.dfly_blocks.va, dv.input_ln, rc.h_norm.va, n_spec, H, self.cfg.dfly.rms_norm_eps);
+                try self.launchBf16Gemv(rc, rc.h_norm.va, dv.q_a_proj, 0, rc.q_lora.va, n_spec, self.cfg.q_lora_rank, H, 0, 0, 0);
+                try self.launchRmsNorm(rc, rc.q_lora.va, dv.q_a_ln, rc.q_lora_norm.va, n_spec, self.cfg.q_lora_rank, self.cfg.dfly.rms_norm_eps);
+                try self.launchFp8Gemv(rc, dv.q_b_proj, dv.q_b_scale, rc.q_lora_norm.va, rc.q_full.va, n_spec, local_h * qk_dim, self.cfg.q_lora_rank);
+                try self.launchFp8Gemv(rc, dv.linear_gate, dv.linear_gate_scale, rc.h_norm.va, rc.attn_gate.va, n_spec, local_h * self.cfg.v_head_dim, H);
+                try self.launchBf16Gemv(rc, rc.h_norm.va, dv.kv_a_proj, 0, rc.kv_a_raw.va, n_spec, kv_stride, H, 0, 0, 0);
+
+                const sp_kv = hy_abi.Hix2Hy41DenseArgs{
+                    .x_va = rc.kv_a_raw.va,
+                    .out_va = rc.kv_lat.va,
+                    .aux_va = rc.k_rope.va,
+                    .m_tokens = n_spec,
+                    .n_out = self.cfg.kv_lora_rank,
+                    .k_in = self.cfg.qk_rope_head_dim,
+                    .aux_u32 = 1,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.split_pair_f16, .{ (kv_stride + 255) / 256, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_kv), null);
+                try self.launchRmsNorm(rc, rc.kv_lat.va, dv.kv_a_ln, rc.kv_lat.va, n_spec, self.cfg.kv_lora_rank, self.cfg.dfly.rms_norm_eps);
+
+                const mq = hy_abi.Hix2Hy41MropeArgs{
+                    .x_va = rc.q_full.va,
+                    .pos3d_i32_va = rc.pos3d.va,
+                    .inv_freq_f32_va = rc.inv_freq_sparse.va,
+                    .m_tokens = n_spec,
+                    .n_heads = local_h,
+                    .head_dim = qk_dim,
+                    .rope_dim = self.cfg.qk_rope_head_dim,
+                    .sec_h = self.cfg.mrope_section[1],
+                    .sec_w = self.cfg.mrope_section[2],
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ n_spec * local_h, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mq), null);
+                const mk = hy_abi.Hix2Hy41MropeArgs{
+                    .x_va = rc.k_rope.va,
+                    .pos3d_i32_va = rc.pos3d.va,
+                    .inv_freq_f32_va = rc.inv_freq_sparse.va,
+                    .m_tokens = n_spec,
+                    .n_heads = 1,
+                    .head_dim = self.cfg.qk_rope_head_dim,
+                    .rope_dim = self.cfg.qk_rope_head_dim,
+                    .sec_h = self.cfg.mrope_section[1],
+                    .sec_w = self.cfg.mrope_section[2],
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.mla.mrope_tail64, .{ n_spec, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&mk), null);
+
+                const sp_q = hy_abi.Hix2Hy41DenseArgs{
+                    .x_va = rc.q_full.va,
+                    .out_va = rc.q_nope.va,
+                    .aux_va = rc.q_rope.va,
+                    .m_tokens = n_spec,
+                    .n_out = self.cfg.qk_nope_head_dim,
+                    .k_in = self.cfg.qk_rope_head_dim,
+                    .aux_u32 = local_h,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.split_pair_f16, .{ (qk_dim + 255) / 256, n_spec * local_h, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_q), null);
+
+                // Write temporary draft KV into uncommitted slots [anchor_pos .. anchor_pos + n_spec) of target sparse layer.
+                const kvs_a = hy_abi.Hix2Hy41KvStoreArgs{
+                    .kv_in_va = rc.kv_lat.va,
+                    .k_rope_va = rc.k_rope.va,
+                    .cache_va = rc.kv_va[tl],
+                    .scale_va = rc.kv_scale_va[tl],
+                    .m_tokens = n_spec,
+                    .slot_base = anchor_pos,
+                    .kv_lora = self.cfg.kv_lora_rank,
+                    .qk_rope = self.cfg.qk_rope_head_dim,
+                    .ring_cap = 0,
+                    .is_int8 = @intFromBool(self.kv_i8),
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.kv_store, .{ n_spec, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kvs_a), null);
+
+                const mla_a = hy_abi.Hix2Hy41MlaArgs{
+                    .q_abs_va = rc.q_abs.va,
+                    .q_nope_va = rc.q_nope.va,
+                    .q_rope_va = rc.q_rope.va,
+                    .kv_cache_va = rc.kv_va[tl],
+                    .kv_b_va = dv.kv_b_proj,
+                    .indices_i32_va = rc.dfly_indices_i32.va,
+                    .sink_f32_va = dv.learnable_sink_f32,
+                    .gate_va = rc.attn_gate.va,
+                    .out_va = rc.attn_read.va,
+                    .kv_scale_va = rc.kv_scale_va[tl],
+                    .m_tokens = n_spec,
+                    .n_heads = local_h,
+                    .k_len = k_len_dfly,
+                    .kv_lora = self.cfg.kv_lora_rank,
+                    .qk_nope = self.cfg.qk_nope_head_dim,
+                    .qk_rope = self.cfg.qk_rope_head_dim,
+                    .v_dim = self.cfg.v_head_dim,
+                    .scale = attn_scale,
+                    .is_ring = 0,
+                    .kv_is_int8 = @intFromBool(self.kv_i8),
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ (self.cfg.kv_lora_rank + 3) / 4, n_spec * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                var pg_a = mla_a;
+                pg_a.q_abs_va = rc.attn_read.va;
+                pg_a.out_va = rc.attn_out.va;
+                try self.device.submitKernel(rc.q, rc.kernels.mla.proj_gate, .{ (self.cfg.v_head_dim + 3) / 4, n_spec * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pg_a), null);
+                try self.launchFp8Gemv(rc, dv.o_proj, dv.o_proj_scale, rc.attn_out.va, rc.proj_out.va, n_spec, H, local_h * self.cfg.v_head_dim);
+            }
+            try self.allReduceF16(getProjOutVa, n_spec_usize * H);
+
+            for (self.ranks) |*rc| {
+                const dv = &rc.weights.dfly.layers[dl];
+                try self.launchRmsNorm(rc, rc.proj_out.va, dv.post_proj_norm, rc.proj_norm.va, n_spec, H, self.cfg.dfly.rms_norm_eps);
+                const add_a = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.dfly_blocks.va, .w_va = rc.proj_norm.va, .out_va = rc.dfly_blocks.va, .m_tokens = n_spec, .n_out = H };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.add_f16, .{ (H + 255) / 256, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&add_a), null);
+
+                try self.launchRmsNorm(rc, rc.dfly_blocks.va, dv.post_attn_ln, rc.h_norm.va, n_spec, H, self.cfg.dfly.rms_norm_eps);
+                const di = rc.weights.plan.local_dfly_inter;
+                try self.launchFp8Gemv(rc, dv.mlp_gate, dv.mlp_gate_scale, rc.h_norm.va, rc.dfly_mlp_g.va, n_spec, di, H);
+                try self.launchFp8Gemv(rc, dv.mlp_up, dv.mlp_up_scale, rc.h_norm.va, rc.dfly_mlp_u.va, n_spec, di, H);
+                const sw_a = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.dfly_mlp_g.va, .w_va = rc.dfly_mlp_u.va, .out_va = rc.dfly_mlp_act.va, .m_tokens = n_spec, .n_out = di };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.swiglu_plain, .{ (di + 255) / 256, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_a), null);
+                try self.launchFp8Gemv(rc, dv.mlp_down, dv.mlp_down_scale, rc.dfly_mlp_act.va, rc.proj_out.va, n_spec, H, di);
+            }
+            try self.allReduceF16(getProjOutVa, n_spec_usize * H);
+
+            for (self.ranks) |*rc| {
+                const add_m = hy_abi.Hix2Hy41DenseArgs{ .x_va = rc.dfly_blocks.va, .w_va = rc.proj_out.va, .out_va = rc.dfly_blocks.va, .m_tokens = n_spec, .n_out = H };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.add_f16, .{ (H + 255) / 256, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&add_m), null);
+            }
+        }
+
+        // 3. Final norm + batched FP8 private lm_head across all draft slots (out_stride = full vocab).
+        for (self.ranks) |*rc| {
+            const df = &rc.weights.dfly;
+            try self.launchRmsNorm(rc, rc.dfly_blocks.va, df.final_norm, rc.dfly_blocks.va, n_spec, H, self.cfg.dfly.rms_norm_eps);
+            const lh_a = hy_dfly.makeDflyLmHeadArgs(
+                df.lm_head_fp8,
+                df.lm_head_scale,
+                rc.dfly_blocks.va,
+                rc.logits_f32.va,
+                n_spec,
+                rc.weights.plan.local_vocab_count,
+                H,
+                rc.weights.plan.local_vocab_start,
+                V,
+                true,
+                false,
+            );
+            try self.device.submitKernel(rc.q, rc.kernels.fp8.lmhead, .{ (rc.weights.plan.local_vocab_count + 7) / 8, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&lh_a), null);
+        }
+
+        // 4. Sequential INT4 logit_correction + slot_scale[s] + global TP argmax for slots 0..n_spec-1.
+        var previous: u32 = anchor_tok;
+        const lc_inter = self.cfg.dfly.logit_correction_intermediate_size;
+        const lc_rank = self.cfg.dfly.logit_correction_rank;
+        for (0..n_spec_usize) |s| {
+            const prev_arr: [1]u32 = .{previous};
+            for (self.ranks) |*rc| {
+                try self.device.copyH2D(rc.scratch_arena.buf, rc.dfly_prev_tok.offset, std.mem.sliceAsBytes(&prev_arr));
+                const ea = hy_abi.Hix2Hy41DenseArgs{
+                    .w_va = rc.weights.embed_tokens_va,
+                    .out_va = rc.dfly_prev_emb.va,
+                    .aux_va = rc.dfly_prev_tok.va,
+                    .m_tokens = 1,
+                    .n_out = rc.weights.plan.local_vocab_count,
+                    .k_in = H,
+                    .out_row_offset = rc.weights.plan.local_vocab_start,
+                    .aux_u32 = 1,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.embed_gather_bf16, .{ (H + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ea), null);
+            }
+            try self.allReduceF16(getDflyPrevEmbVa, H);
+
+            for (self.ranks) |*rc| {
+                const df = &rc.weights.dfly;
+                const slot_h_va = rc.dfly_blocks.va + @as(u64, s) * H * 2;
+                const slot_logits_va = rc.logits_f32.va + @as(u64, s) * V * 4;
+                try self.launchRmsNorm(rc, slot_h_va, df.lc_hidden_norm, rc.dfly_lc_h.va, 1, H, self.cfg.dfly.rms_norm_eps);
+                try self.launchRmsNorm(rc, rc.dfly_prev_emb.va, df.lc_embed_norm, rc.dfly_lc_e.va, 1, H, self.cfg.dfly.rms_norm_eps);
+                const gu_a = hy_abi.Hix2Hy41DflyLcArgs{
+                    .w_packed_va = df.lc_gate_up_packed,
+                    .w_scale_bf16_va = df.lc_gate_up_scale,
+                    .h_va = rc.dfly_lc_h.va,
+                    .e_va = rc.dfly_lc_e.va,
+                    .low_va = rc.dfly_lc_mid.va,
+                    .batch_size = 1,
+                    .in_dim = 2 * H,
+                    .out_dim = lc_inter,
+                    .rank = lc_rank,
+                    .slot_id = @intCast(s),
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dfly.lc_swiglu_i4, .{ (lc_inter + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_a), null);
+                const dn_a = hy_abi.Hix2Hy41I4G128Args{
+                    .w_packed_va = df.lc_down_packed,
+                    .w_scale_bf16_va = df.lc_down_scale,
+                    .x_va = rc.dfly_lc_mid.va,
+                    .out_va = rc.dfly_lc_low.va,
+                    .m_tokens = 1,
+                    .n_out = lc_rank,
+                    .k_in = lc_inter,
+                    .top_k = 1,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.i4.gemv, .{ (lc_rank + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
+                const lv_count = rc.weights.plan.local_vocab_count;
+                const lv_start = rc.weights.plan.local_vocab_start;
+                const out_a = hy_abi.Hix2Hy41DflyLcArgs{
+                    .w_packed_va = df.lc_out_packed,
+                    .w_scale_bf16_va = df.lc_out_scale,
+                    .low_va = rc.dfly_lc_low.va,
+                    .logits_va = slot_logits_va,
+                    .slot_scale_va = df.lc_slot_scale,
+                    .batch_size = 1,
+                    .in_dim = lc_rank,
+                    .out_dim = lv_count,
+                    .rank = lc_rank,
+                    .out_row_offset = lv_start,
+                    .slot_id = @intCast(s),
+                    .out_stride = V,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dfly.lc_add_logits_i4, .{ (lv_count + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&out_a), null);
+                const am_a = hy_abi.Hix2Hy41ArgmaxArgs{
+                    .logits_va = slot_logits_va + @as(u64, lv_start) * 4,
+                    .out_val_va = rc.dfly_argmax_v.va,
+                    .out_idx_va = rc.dfly_argmax_i.va,
+                    .m_tokens = 1,
+                    .n_vocab = lv_count,
+                    .row_offset = lv_start,
+                };
+                try self.device.submitKernel(rc.q, rc.kernels.dense.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_a), null);
+            }
+            try self.syncAll();
+
+            var best_v: f32 = -std.math.inf(f32);
+            var best_i: u32 = 0;
+            for (self.ranks) |*rc| {
+                var rv: f32 = -std.math.inf(f32);
+                var ri: u32 = 0xffffffff;
+                try self.device.copyD2H(std.mem.asBytes(&rv), rc.scratch_arena.buf, rc.dfly_argmax_v.offset);
+                try self.device.copyD2H(std.mem.asBytes(&ri), rc.scratch_arena.buf, rc.dfly_argmax_i.offset);
+                if (!std.math.isNan(rv) and ri != 0xffffffff and (rv > best_v or (rv == best_v and ri < best_i))) {
+                    best_v = rv;
+                    best_i = ri;
+                }
+            }
+            if (!std.math.isFinite(best_v)) return error.NonFiniteLogits;
+            out_draft[s] = best_i;
+            previous = best_i;
+        }
+        return n_spec_usize;
     }
 };

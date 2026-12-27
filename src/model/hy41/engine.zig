@@ -183,6 +183,7 @@ pub const PendingReq = struct {
     eos_token_id: ?u32,
     generated: usize = 0,
     processed: usize = 0,
+    last_accepted_slot: u32 = 0,
     cancelled: bool = false,
 };
 
@@ -272,6 +273,11 @@ pub const Hy41Engine = struct {
         eos_token_id: ?u32,
     ) anyerror!u64 {
         const self: *Hy41Engine = @ptrCast(@alignCast(ptr));
+        if (self.runtime != null and self.step_hook == null) {
+            if (sampling.temperature > 0.0 or sampling.top_p < 1.0 or sampling.top_k > 0) {
+                return error.UnsupportedNonGreedySampling;
+            }
+        }
         const copy = try self.allocator.dupe(u32, prompt_tokens);
         errdefer self.allocator.free(copy);
         const id = self.next_req_id;
@@ -307,31 +313,86 @@ pub const Hy41Engine = struct {
             return self.queue.items.len > 0;
         }
         const was_prefill = (req.generated == 0);
+        const max_toks = if (req.sampling.max_tokens > 0) req.sampling.max_tokens else 1;
+        if (self.step_hook == null and self.runtime != null) {
+            const rt = self.runtime.?;
+            if (!was_prefill and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
+                const last_in = req.history.items[req.history.items.len - 1];
+                const anchor_pos: u32 = @intCast(req.processed);
+                var draft_buf: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(0);
+                const n_draft = try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, &draft_buf);
+                if (n_draft > 0) {
+                    var verify_in: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
+                    verify_in[0] = last_in;
+                    @memcpy(verify_in[1 .. 1 + n_draft], draft_buf[0..n_draft]);
+                    var target_argmax: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
+                    try rt.forwardGreedyAll(
+                        verify_in[0 .. n_draft + 1],
+                        req.history.items[0 .. req.history.items.len - 1],
+                        anchor_pos,
+                        target_argmax[0 .. n_draft + 1],
+                        true,
+                        false,
+                    );
+                    const outcome = try self.dfly.verifyGreedy(anchor_pos, draft_buf[0..n_draft], target_argmax[0 .. n_draft + 1]);
+                    try rt.commitSpecTail(anchor_pos, outcome.emit_count);
+                    req.last_accepted_slot = outcome.accepted_count;
+                    var done = false;
+                    for (0..outcome.emit_count) |ei| {
+                        const tok = outcome.emit_tokens[ei];
+                        const next_generated = req.generated + 1;
+                        const hit_eos = (req.eos_token_id != null and tok == req.eos_token_id.?) or tok == self.model_cfg.eos_token_id;
+                        done = hit_eos or next_generated >= max_toks;
+                        try self.ready_deltas.append(self.allocator, .{
+                            .req_id = req.req_id,
+                            .token_id = tok,
+                            .finished = done,
+                            .finish_reason = if (hit_eos) "stop" else if (done) "length" else "",
+                            .prompt_tokens = req.prompt_tokens.len,
+                            .completion_tokens = next_generated,
+                        });
+                        try req.history.append(self.allocator, tok);
+                        req.generated = next_generated;
+                        req.processed += 1;
+                        self.telemetry.decode_tokens += 1;
+                        if (done) break;
+                    }
+                    if (done) {
+                        req.history.deinit(self.allocator);
+                        self.allocator.free(req.prompt_tokens);
+                        _ = self.queue.orderedRemove(0);
+                    }
+                    return true;
+                }
+            }
+        }
         const tok: u32 = if (self.step_hook) |hook| blk: {
             break :blk try hook(self, req);
         } else if (self.runtime) |rt| blk: {
             if (req.generated == 0) {
                 var pos: usize = 0;
-                var last_tok: u32 = 0;
+                var last_tok: [1]u32 = .{0};
                 while (pos < req.prompt_tokens.len) {
                     const chunk_len = @min(req.prompt_tokens.len - pos, @as(usize, rt.max_batch));
                     const chunk = req.prompt_tokens[pos .. pos + chunk_len];
-                    last_tok = try rt.forwardGreedy(chunk, req.history.items, @intCast(pos));
+                    try rt.forwardGreedyAll(chunk, req.history.items, @intCast(pos), &last_tok, pos + chunk_len == req.prompt_tokens.len, true);
                     try req.history.appendSlice(self.allocator, chunk);
                     pos += chunk_len;
                 }
                 req.processed = req.prompt_tokens.len;
-                break :blk last_tok;
+                req.last_accepted_slot = rt.last_target_row;
+                break :blk last_tok[0];
             } else {
                 const last_in = req.history.items[req.history.items.len - 1];
-                const next_tok = try rt.forwardGreedy(&.{last_in}, req.history.items[0 .. req.history.items.len - 1], @intCast(req.processed));
+                var next_tok: [1]u32 = .{0};
+                try rt.forwardGreedyAll(&.{last_in}, req.history.items[0 .. req.history.items.len - 1], @intCast(req.processed), &next_tok, true, true);
                 req.processed += 1;
-                break :blk next_tok;
+                req.last_accepted_slot = 0;
+                break :blk next_tok[0];
             }
         } else return error.GpuBackendNotAttached;
         const next_generated = req.generated + 1;
         const hit_eos = (req.eos_token_id != null and tok == req.eos_token_id.?) or tok == self.model_cfg.eos_token_id;
-        const max_toks = if (req.sampling.max_tokens > 0) req.sampling.max_tokens else 1;
         const done = hit_eos or next_generated >= max_toks;
         try self.ready_deltas.append(self.allocator, .{
             .req_id = req.req_id,

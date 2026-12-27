@@ -311,10 +311,8 @@ pub const Hy41DflyVAs = struct {
     gate2: u64 = 0,
     lc_hidden_norm: u64 = 0,
     lc_embed_norm: u64 = 0,
-    lc_gate_packed: u64 = 0,
-    lc_gate_scale: u64 = 0,
-    lc_up_packed: u64 = 0,
-    lc_up_scale: u64 = 0,
+    lc_gate_up_packed: u64 = 0,
+    lc_gate_up_scale: u64 = 0,
     lc_down_packed: u64 = 0,
     lc_down_scale: u64 = 0,
     lc_out_packed: u64 = 0,
@@ -496,6 +494,32 @@ const ShardReader = struct {
             try self.device.copyH2D(self.arena.buf, out_off, self.staging[0..@intCast(batch_rows * dst_row_bytes)]);
             if (batch_rows > 1) r += batch_rows - 1;
         }
+        return sl.va;
+    }
+
+    /// Contiguous dim-0 slice uploaded as F32 (converting BF16->F32 when needed, e.g. DFly sinks).
+    fn uploadDim0SliceAsF32(self: *ShardReader, name: []const u8, start: u64, count: u64) !u64 {
+        if (isExcludedFromVram(name)) return error.AttemptedEngramOrVitVramUpload;
+        const t = try self.openTensor(name);
+        if (t.dtype == .f32) return self.uploadDim0Slice(name, start, count);
+        if (t.dtype != .bf16) return error.ExpectedBf16OrF32Tensor;
+        const dim0: u64 = t.shape[0];
+        if (start + count > dim0) return error.TensorSliceOutOfBounds;
+        const n_elems: usize = @intCast(count);
+        const src_buf = try self.allocator.alloc(u16, n_elems);
+        defer self.allocator.free(src_buf);
+        const dst_buf = try self.allocator.alloc(f32, n_elems);
+        defer self.allocator.free(dst_buf);
+        try hy_engram.DiskEngramTable.preadExact(
+            t.fd,
+            std.mem.sliceAsBytes(src_buf),
+            t.data_off + start * @sizeOf(u16),
+        );
+        for (src_buf, 0..) |b, i| {
+            dst_buf[i] = @bitCast(@as(u32, b) << 16);
+        }
+        const sl = try self.arena.alloc(n_elems * @sizeOf(f32), 256);
+        try self.device.copyH2D(self.arena.buf, sl.offset, std.mem.sliceAsBytes(dst_buf));
         return sl.va;
     }
 
@@ -784,7 +808,7 @@ pub const Hy41Weights = struct {
                 dv.linear_gate_scale = try sr.uploadDim0Slice(try TensorNames.dflyLayerKey(&kb, dl, "self_attn.linear_gate.weight_scale"), (head_start * v_rows_per_h) / cfg.fp8_block_m, (local_h * v_rows_per_h) / cfg.fp8_block_m);
                 dv.o_proj = try sr.uploadColSlice2D(try TensorNames.dflyLayerKey(&kb, dl, "self_attn.o_proj.weight"), head_start * v_rows_per_h, local_h * v_rows_per_h);
                 dv.o_proj_scale = try sr.uploadColSlice2D(try TensorNames.dflyLayerKey(&kb, dl, "self_attn.o_proj.weight_scale"), (head_start * v_rows_per_h) / cfg.fp8_block_m, (local_h * v_rows_per_h) / cfg.fp8_block_m);
-                dv.learnable_sink_f32 = try sr.uploadDim0Slice(try TensorNames.dflyLayerKey(&kb, dl, "self_attn.learnable_sink_param"), head_start, local_h);
+                dv.learnable_sink_f32 = try sr.uploadDim0SliceAsF32(try TensorNames.dflyLayerKey(&kb, dl, "self_attn.learnable_sink_param"), head_start, local_h);
                 dv.mlp_gate = try sr.uploadDim0Slice(try TensorNames.dflyLayerKey(&kb, dl, "mlp.gate_proj.weight"), df_i_s, df_i_n);
                 dv.mlp_gate_scale = try sr.uploadDim0Slice(try TensorNames.dflyLayerKey(&kb, dl, "mlp.gate_proj.weight_scale"), df_blk_s, df_blk_n);
                 dv.mlp_up = try sr.uploadDim0Slice(try TensorNames.dflyLayerKey(&kb, dl, "mlp.up_proj.weight"), df_i_s, df_i_n);
@@ -803,10 +827,14 @@ pub const Hy41Weights = struct {
             self.dfly.gate2 = try sr.uploadFull(TensorNames.dfly_mtp_gate2);
             self.dfly.lc_hidden_norm = try sr.uploadFull("model.dfly_layers.logit_correction.hidden_norm.weight");
             self.dfly.lc_embed_norm = try sr.uploadFull("model.dfly_layers.logit_correction.embed_norm.weight");
-            self.dfly.lc_gate_packed = try sr.uploadFull("model.dfly_layers.logit_correction.gate_proj.weight_packed");
-            self.dfly.lc_gate_scale = try sr.uploadFull("model.dfly_layers.logit_correction.gate_proj.weight_scale");
-            self.dfly.lc_up_packed = try sr.uploadFull("model.dfly_layers.logit_correction.up_proj.weight_packed");
-            self.dfly.lc_up_scale = try sr.uploadFull("model.dfly_layers.logit_correction.up_proj.weight_scale");
+            self.dfly.lc_gate_up_packed = try sr.uploadConcatFull(&.{
+                "model.dfly_layers.logit_correction.gate_proj.weight_packed",
+                "model.dfly_layers.logit_correction.up_proj.weight_packed",
+            });
+            self.dfly.lc_gate_up_scale = try sr.uploadConcatFull(&.{
+                "model.dfly_layers.logit_correction.gate_proj.weight_scale",
+                "model.dfly_layers.logit_correction.up_proj.weight_scale",
+            });
             self.dfly.lc_down_packed = try sr.uploadFull("model.dfly_layers.logit_correction.down_proj.weight_packed");
             self.dfly.lc_down_scale = try sr.uploadFull("model.dfly_layers.logit_correction.down_proj.weight_scale");
             self.dfly.lc_out_packed = try sr.uploadDim0Slice("model.dfly_layers.logit_correction.out_proj.weight_packed", plan.local_vocab_start, plan.local_vocab_count);

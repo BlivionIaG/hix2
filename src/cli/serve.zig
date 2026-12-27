@@ -2057,7 +2057,13 @@ pub fn resolveDs41HostRamCheck(
     };
 }
 
-pub fn runHy41Serve(opts: CommonServeOpts, out: anytype) !void {
+pub const Hy41ServeOpts = struct {
+    common: CommonServeOpts,
+    kv_cache_mode: ?kv_conv_pager.KvCacheMode = null,
+};
+
+pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
+    const opts = opts_in.common;
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: hy41 serving requires --model <dir>\n", .{});
         return error.InvalidArgs;
@@ -2074,7 +2080,8 @@ pub fn runHy41Serve(opts: CommonServeOpts, out: anytype) !void {
 
     const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
     const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 64));
-    const kv_i8 = false;
+    const kv_mode = opts_in.kv_cache_mode orelse .fp16;
+    const kv_i8 = (kv_mode == .int8_per32);
     const load_dfly = (opts.speculator_mode != .none);
 
     const rt = try hy41_runner.Hy41Runtime.init(

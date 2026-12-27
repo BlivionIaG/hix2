@@ -1025,10 +1025,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_hy41_serve) {
-        try cli_serve.runHy41Serve(
-            makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
-            out,
-        );
+        try cli_serve.runHy41Serve(.{
+            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
+            .kv_cache_mode = cli.kv_cache_mode_opt,
+        }, out);
     }
 
     if (is_modernbert_serve) {

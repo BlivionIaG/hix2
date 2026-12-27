@@ -235,6 +235,9 @@ test "PR B review fixes: runner semantic analysis, dense out_stride, broadcast L
     // P1 #2: force full semantic analysis of Hy41KernelSet.load & Hy41Runtime.init/forwardGreedy.
     _ = &hy_runner.Hy41KernelSet.load;
     _ = &hy_runner.Hy41Runtime.forwardGreedy;
+    _ = &hy_runner.Hy41Runtime.forwardGreedyAll;
+    _ = &hy_runner.Hy41Runtime.draftDfly21;
+    _ = &hy_runner.Hy41Runtime.commitSpecTail;
     _ = &hy_weights.Hy41Weights.loadFromManifest;
     _ = &hy_loader.Hy41Manifest.open;
 
