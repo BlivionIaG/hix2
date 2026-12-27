@@ -1150,7 +1150,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
         auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
             uint32_t q[4];
             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc>(
+                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc, (MMax <= 4u)>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
             } else {
                 fitq2_decode_tile_row<CodeId, false, UseSlc, RuntimeSlc>(
@@ -1403,7 +1403,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_body(
         auto step_kt = [&](uint32_t kt_cur) __attribute__((always_inline)) {
             uint32_t q[4];
             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc>(
+                fitq2_decode_tile_row_v4<CodeId, UseSlc, RuntimeSlc, !(CtaSk > 1u && MChunk == 4u)>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, use_slc_rt, q);
             } else {
                 fitq2_decode_tile_row<CodeId, false, UseSlc, RuntimeSlc>(
