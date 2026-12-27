@@ -420,3 +420,38 @@ test "Hy41 PR C: single-slot engine reports accurate active=1 waiting=N metrics 
     try std.testing.expectEqual(@as(usize, 1), snap.waiting_requests);
     try std.testing.expectEqual(@as(usize, 1), snap.max_active_seqs);
 }
+
+test "Hy41 PR C: DFly2.1 partial acceptance selects accepted row and confidence gating shortens/stops drafting" {
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    var dfly = hy_dfly.Dfly21State.init(cfg.dfly, true);
+
+    // Partial acceptance: verify ran m=8 rows (last_target_row=7), accepted 2 drafts -> row 2 (not 7).
+    const outcome = try dfly.verifyGreedy(
+        10,
+        &.{ 101, 102, 103, 104, 105, 106, 107 },
+        &.{ 101, 102, 999, 104, 105, 106, 107, 108 },
+    );
+    try std.testing.expectEqual(@as(u32, 2), outcome.accepted_count);
+    try std.testing.expectEqual(@as(u32, 3), outcome.emit_count);
+    try std.testing.expectEqual(@as(u32, 2), hy_runner.Hy41Runtime.selectDflyTargetRow(outcome.accepted_count, 7));
+    // commitSpecTail updates last_target_row = min(emit_count - 1, last_target_row).
+    try std.testing.expectEqual(@as(u32, 2), hy_runner.Hy41Runtime.selectDflyTargetRow(outcome.emit_count - 1, 7));
+    // Bounds clamp when accepted_slot exceeds last populated row (e.g., plain decode m=1 -> 0).
+    try std.testing.expectEqual(@as(u32, 0), hy_runner.Hy41Runtime.selectDflyTargetRow(3, 0));
+    // Full acceptance keeps final proposed row.
+    try std.testing.expectEqual(@as(u32, 7), hy_runner.Hy41Runtime.selectDflyTargetRow(7, 7));
+
+    // Confidence gating activation requires config enabled, weights loaded (va != 0), and dfly state present.
+    try std.testing.expect(hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0x1000, &dfly));
+    try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(false, 0x1000, &dfly));
+    try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0, &dfly));
+    try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0x1000, null));
+
+    // Default threshold = 0.25 => logit = ln(0.25 / 0.75) = -ln(3) ~= -1.0986.
+    try std.testing.expect(!hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, 0.0)); // sigmoid=0.5 >= 0.25
+    try std.testing.expect(!hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, -1.0)); // sigmoid~=0.2689 >= 0.25
+    try std.testing.expect(hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, -1.2)); // sigmoid~=0.2315 < 0.25
+    try std.testing.expect(hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(&dfly, std.math.nan(f32))); // fail-closed
+    // Clean fallback when dfly_state is null (confidence gating disabled/absent).
+    try std.testing.expect(!hy_runner.Hy41Runtime.shouldStopDraftOnConfidence(null, -10.0));
+}

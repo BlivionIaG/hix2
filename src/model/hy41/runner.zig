@@ -316,6 +316,7 @@ pub const RankCtx = struct {
     dfly_mlp_act: arena_mod.VramSlice = undefined,
     dfly_argmax_v: arena_mod.VramSlice = undefined,
     dfly_argmax_i: arena_mod.VramSlice = undefined,
+    dfly_conf_logit: arena_mod.VramSlice = undefined,
 };
 
 fn buildInvFreq(allocator: std.mem.Allocator, rope_dim: u32, theta: f32) ![]f32 {
@@ -583,6 +584,7 @@ pub const Hy41Runtime = struct {
             rc.dfly_mlp_act = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * plan.local_dfly_inter * 2, 256);
             rc.dfly_argmax_v = try rc.scratch_arena.alloc(4, 256);
             rc.dfly_argmax_i = try rc.scratch_arena.alloc(4, 256);
+            rc.dfly_conf_logit = try rc.scratch_arena.alloc(4, 256);
 
             ranks[ri] = rc;
             init_count += 1;
@@ -932,9 +934,34 @@ pub const Hy41Runtime = struct {
         }
     }
 
+    /// Select the committed target top-k row matching `accepted_slot`, clamped to the
+    /// last row populated by `forwardGreedyAll` so rejected draft slots are skipped.
+    pub fn selectDflyTargetRow(accepted_slot: u32, last_target_row: u32) u32 {
+        return @min(accepted_slot, last_target_row);
+    }
+
+    /// Whether DFly2.1 confidence-head gating is active for a draft step.
+    pub fn isDflyConfidenceGatingActive(
+        enable_confidence_head: bool,
+        conf_w_va: u64,
+        dfly_state: ?*const hy_dfly.Dfly21State,
+    ) bool {
+        return enable_confidence_head and conf_w_va != 0 and dfly_state != null;
+    }
+
+    /// Return `true` when `Dfly21State.shouldAcceptConfidence` rejects `confidence_logit`.
+    pub fn shouldStopDraftOnConfidence(
+        dfly_state: ?*const hy_dfly.Dfly21State,
+        confidence_logit: f32,
+    ) bool {
+        const st = dfly_state orelse return false;
+        return !st.shouldAcceptConfidence(confidence_logit);
+    }
+
     /// Commit exact compressed-indexer group pool + tail after speculative verify accepts `emit_count` tokens.
     pub fn commitSpecTail(self: *Hy41Runtime, pos_base: u32, emit_count: u32) !void {
         if (emit_count == 0) return;
+        self.last_target_row = selectDflyTargetRow(emit_count - 1, self.last_target_row);
         for (0..self.cfg.num_hidden_layers) |li| {
             if (!self.cfg.isSparseLayer(li)) continue;
             for (self.ranks) |*rc| {
@@ -1474,12 +1501,15 @@ pub const Hy41Runtime = struct {
     }
 
     /// DFly2.1 5-layer KV-Share + Index-Share speculative draft step (`sample_from_anchor=true`, 0 extra KV).
+    /// When `dfly_state` is provided and confidence-head weights are loaded/enabled, evaluates the
+    /// confidence head per slot and stops before emitting low-confidence draft tokens.
     /// Returns number of drafted tokens written into `out_draft` (`<= 7`).
     pub fn draftDfly21(
         self: *Hy41Runtime,
         anchor_tok: u32,
         anchor_pos: u32,
         accepted_slot: u32,
+        dfly_state: ?*const hy_dfly.Dfly21State,
         out_draft: []u32,
     ) !usize {
         if (!self.hasDfly21()) return 0;
@@ -1487,6 +1517,12 @@ pub const Hy41Runtime = struct {
         if (anchor_pos >= self.max_seq_len) return 0;
         const n_spec: u32 = @intCast(@min(max_spec, self.max_seq_len - anchor_pos));
         if (n_spec == 0) return 0;
+        const target_row = selectDflyTargetRow(accepted_slot, self.last_target_row);
+        const use_conf = isDflyConfidenceGatingActive(
+            self.cfg.dfly.enable_confidence_head,
+            self.ranks[0].weights.dfly.conf_w,
+            dfly_state,
+        );
 
         const H: u32 = self.cfg.hidden_size;
         const V: u32 = self.cfg.vocab_size;
@@ -1524,7 +1560,7 @@ pub const Hy41Runtime = struct {
 
         for (self.ranks) |*rc| {
             const df = &rc.weights.dfly;
-            const pre_va = rc.last_prenorm_h.va + @as(u64, accepted_slot) * H * 2;
+            const pre_va = rc.last_prenorm_h.va + @as(u64, target_row) * H * 2;
             try self.launchRmsNorm(rc, rc.dfly_blocks.va, df.enorm, rc.dfly_eh_in.va, 1, H, self.cfg.dfly.rms_norm_eps);
             try self.launchRmsNorm(rc, pre_va, df.hnorm, rc.dfly_eh_in.va + @as(u64, H) * 2, 1, H, self.cfg.dfly.rms_norm_eps);
             try self.launchBf16Gemv(rc, rc.dfly_eh_in.va, df.eh_proj, 0, rc.dfly_fused.va, 1, H, 2 * H, 0, 0, 0);
@@ -1554,7 +1590,7 @@ pub const Hy41Runtime = struct {
                 try self.device.submitBarrier(r0.q, &.{}, &r0.sig);
                 try self.device.waitSignal(r0.q, &r0.sig, 60 * 1_000_000_000);
                 const stride_i32: usize = if (self.last_target_idx_stride[dl] > 0) self.last_target_idx_stride[dl] else self.cfg.candidate_topk;
-                const row_off: usize = r0.dfly_target_topk[dl].offset + @as(usize, self.last_target_row) * stride_i32 * 4;
+                const row_off: usize = r0.dfly_target_topk[dl].offset + @as(usize, target_row) * stride_i32 * 4;
                 try self.device.copyD2H(std.mem.sliceAsBytes(self.dfly_topk_row_host[0..n_ctx]), r0.scratch_arena.buf, row_off);
             }
             for (0..n_spec_usize) |s| {
@@ -1801,6 +1837,21 @@ pub const Hy41Runtime = struct {
                 };
                 try self.device.submitKernel(rc.q, rc.kernels.dense.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_a), null);
             }
+            if (use_conf) {
+                const r0 = &self.ranks[0];
+                const use_lc = self.cfg.dfly.confidence_head_with_lc;
+                const conf_a = hy_abi.Hix2Hy41DflyFuseArgs{
+                    .blocks_va = r0.dfly_blocks.va + @as(u64, s) * H * 2,
+                    .fused_va = if (use_lc) r0.dfly_lc_low.va else 0,
+                    .gate0_va = r0.weights.dfly.conf_w,
+                    .out_va = r0.dfly_conf_logit.va,
+                    .batch_size = 1,
+                    .block_size = if (use_lc) lc_rank else 0,
+                    .hidden = H,
+                    .bias_f32 = r0.weights.dfly.conf_bias_f32,
+                };
+                try self.device.submitKernel(r0.q, r0.kernels.dfly.confidence, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&conf_a), null);
+            }
             try self.syncAll();
 
             var best_v: f32 = -std.math.inf(f32);
@@ -1816,6 +1867,14 @@ pub const Hy41Runtime = struct {
                 }
             }
             if (!std.math.isFinite(best_v)) return error.NonFiniteLogits;
+            if (use_conf) {
+                const r0 = &self.ranks[0];
+                var conf_logit: f32 = std.math.nan(f32);
+                try self.device.copyD2H(std.mem.asBytes(&conf_logit), r0.scratch_arena.buf, r0.dfly_conf_logit.offset);
+                if (shouldStopDraftOnConfidence(dfly_state, conf_logit)) {
+                    return s;
+                }
+            }
             out_draft[s] = best_i;
             previous = best_i;
         }

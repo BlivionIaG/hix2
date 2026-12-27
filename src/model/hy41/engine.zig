@@ -333,7 +333,7 @@ pub const Hy41Engine = struct {
                 const anchor_pos: u32 = @intCast(req.processed);
                 var draft_buf: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(0);
                 const max_verify_draft = @min(hy_dfly.MAX_SPEC_TOKENS, (self.cfg.max_seq_len - req.processed) -| 1);
-                const n_draft = if (max_verify_draft > 0) try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, draft_buf[0..max_verify_draft]) else 0;
+                const n_draft = if (max_verify_draft > 0) try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, &self.dfly, draft_buf[0..max_verify_draft]) else 0;
                 if (n_draft > 0) {
                     var verify_in: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
                     verify_in[0] = last_in;

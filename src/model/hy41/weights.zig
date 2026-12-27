@@ -320,6 +320,7 @@ pub const Hy41DflyVAs = struct {
     lc_slot_scale: u64 = 0,
     conf_w: u64 = 0,
     conf_b: u64 = 0,
+    conf_bias_f32: f32 = 0.0,
 };
 
 /// Device VA table for one backbone layer (populated during GPU load in PR C / serve).
@@ -554,6 +555,33 @@ const ShardReader = struct {
         errdefer self.allocator.free(out);
         try hy_engram.DiskEngramTable.preadExact(t.fd, std.mem.sliceAsBytes(out), t.data_off);
         return out;
+    }
+
+    fn readHostScalarF32(self: *ShardReader, name: []const u8) !f32 {
+        const t = try self.openTensor(name);
+        return switch (t.dtype) {
+            .f32 => blk: {
+                if (t.byte_len < @sizeOf(f32)) return error.InvalidScalarTensor;
+                var raw: [4]u8 = undefined;
+                try hy_engram.DiskEngramTable.preadExact(t.fd, &raw, t.data_off);
+                break :blk @bitCast(std.mem.readInt(u32, &raw, .little));
+            },
+            .bf16 => blk: {
+                if (t.byte_len < @sizeOf(u16)) return error.InvalidScalarTensor;
+                var raw: [2]u8 = undefined;
+                try hy_engram.DiskEngramTable.preadExact(t.fd, &raw, t.data_off);
+                const b = std.mem.readInt(u16, &raw, .little);
+                break :blk @bitCast(@as(u32, b) << 16);
+            },
+            .f16 => blk: {
+                if (t.byte_len < @sizeOf(u16)) return error.InvalidScalarTensor;
+                var raw: [2]u8 = undefined;
+                try hy_engram.DiskEngramTable.preadExact(t.fd, &raw, t.data_off);
+                const h: f16 = @bitCast(std.mem.readInt(u16, &raw, .little));
+                break :blk @floatCast(h);
+            },
+            else => error.ExpectedFloatScalarTensor,
+        };
     }
 };
 
@@ -842,6 +870,7 @@ pub const Hy41Weights = struct {
             self.dfly.lc_slot_scale = try sr.uploadFull(TensorNames.dfly_lc_slot_scale);
             self.dfly.conf_w = try sr.uploadFull(TensorNames.dfly_conf_w);
             self.dfly.conf_b = try sr.uploadFull(TensorNames.dfly_conf_b);
+            self.dfly.conf_bias_f32 = try sr.readHostScalarF32(TensorNames.dfly_conf_b);
             self.dfly.loaded = true;
         }
 
