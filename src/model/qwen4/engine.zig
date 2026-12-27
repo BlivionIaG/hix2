@@ -174,8 +174,8 @@ pub const Qwen4Engine = struct {
     tp_group: ?p2p_tp.TpGroup = null,
     owns_tp_group: bool = false,
     pp_stage: ?pp_plan.StageSlice = null,
-    pp_in: ?*p2p_pp.StageChannel = null,
-    pp_out: ?*p2p_pp.StageChannel = null,
+    pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
+    pp_out: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
     pp_seq: u32 = 1,
     peer_ranks: []weights.Qwen4PeerRank = &.{},
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
@@ -317,6 +317,12 @@ pub const Qwen4Engine = struct {
 
     pub fn verifyMegaWorkerAt(self: *Qwen4Engine, r: usize) *megakernel.Qwen4VerifyMegaWorker {
         return if (r == 0) &(self.verify_mega_worker.?) else &(self.peer_verify_mega_workers[r - 1].?);
+    }
+
+    pub fn shouldLoadVisionForStage(no_vision: bool, has_vision: bool, stage_opt: ?pp_plan.StageSlice) bool {
+        if (no_vision or !has_vision) return false;
+        if (stage_opt) |st| return st.has_embed;
+        return true;
     }
 
     pub fn advancePpSeq(self: *Qwen4Engine) u32 {
@@ -1268,7 +1274,7 @@ pub const Qwen4Engine = struct {
         };
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
-        if (!eff_cfg.no_vision and eng.w.has_vision and !isFitqAnyPath(pack_path)) {
+        if (shouldLoadVisionForStage(eff_cfg.no_vision, eng.w.has_vision, eff_cfg.stage) and !isFitqAnyPath(pack_path)) {
             var vis_stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer vis_stream.deinit();
             eng.vision = try vision_mod.Qwen4Vision.initFromPack(
@@ -5684,6 +5690,7 @@ test "Qwen4Engine capability gates respect comptime TP and HI2 v6 ABI flags" {
     eng.cfg = .{ .enable_megakernel = true, .max_chunk = 256, .qsa_ws_indexer_budget_override = 0 };
     eng.tp_world = 1;
     eng.tp_group = null;
+    eng.pp_stage = null;
     eng.w = undefined;
     eng.w.mc = mc_v6;
     eng.w.mc.moe_topk_override = 16;
@@ -6007,4 +6014,15 @@ test "Qwen4Engine disables full-model megakernel for partial PP stages" {
         eng.pp_stage = st;
         try std.testing.expect(!eng.supportsMegakernelModel());
     }
+}
+
+test "Qwen4Engine skips vision loading on non-embedding PP stages" {
+    try std.testing.expect(Qwen4Engine.shouldLoadVisionForStage(false, true, null));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(true, true, null));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, false, null));
+
+    const plan = try pp_plan.planStages(40, 1, 3, 3, .{}, null);
+    try std.testing.expect(Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[0]));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[1]));
+    try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[2]));
 }

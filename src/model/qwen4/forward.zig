@@ -8299,10 +8299,10 @@ pub const CapturePatchData = struct {
     glp_masks_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     pp_seq: u32 = 0,
     pp_slot: u32 = 0,
-    pp_in_stage_va: u64 = 0,
-    pp_in_flag_va: u64 = 0,
-    pp_out_stage_va: u64 = 0,
-    pp_out_flag_va: u64 = 0,
+    pp_in_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_in_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_out_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_out_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
 };
 
 inline fn recordPpHandoffPatches(g: *aql_graph.AqlGraph, is_out: bool, is_wait: bool) !void {
@@ -8342,10 +8342,10 @@ fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.Pa
         .glp_masks_va = pd.glp_masks_vas[r],
         .pp_seq = pd.pp_seq,
         .pp_slot = pd.pp_slot,
-        .pp_in_stage_va = pd.pp_in_stage_va,
-        .pp_in_flag_va = pd.pp_in_flag_va,
-        .pp_out_stage_va = pd.pp_out_stage_va,
-        .pp_out_flag_va = pd.pp_out_flag_va,
+        .pp_in_stage_va = pd.pp_in_stage_vas[r],
+        .pp_in_flag_va = pd.pp_in_flag_vas[r],
+        .pp_out_stage_va = pd.pp_out_stage_vas[r],
+        .pp_out_flag_va = pd.pp_out_flag_vas[r],
     };
 }
 
@@ -8758,7 +8758,7 @@ fn submitFinalLmHeadAndSample(
             }
         }
         if (w == 1 and (comptime @hasField(@TypeOf(self.*), "pp_out"))) {
-            if (self.pp_out) |pp_ret| {
+            if (self.pp_out[0]) |pp_ret| {
                 const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
                     (if (self.pp_seq == 0) 1 else self.pp_seq)
                 else
@@ -9885,8 +9885,32 @@ fn forwardBatchImpl(
         (self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len)))
     else
         pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
-    const pp_has_in = (comptime @hasField(@TypeOf(self.*), "pp_in")) and self.pp_in != null;
-    const pp_has_out = (comptime @hasField(@TypeOf(self.*), "pp_out")) and self.pp_out != null;
+    const pp_has_in = blk_pin: {
+        if (comptime !@hasField(@TypeOf(self.*), "pp_in")) break :blk_pin false;
+        var any = false;
+        for (0..w) |r| {
+            if (self.pp_in[r] != null) any = true;
+        }
+        if (any and !pp_stage.has_embed) {
+            for (0..w) |r| {
+                if (self.pp_in[r] == null) return error.InvalidTpWorld;
+            }
+        }
+        break :blk_pin any;
+    };
+    const pp_has_out = blk_pout: {
+        if (comptime !@hasField(@TypeOf(self.*), "pp_out")) break :blk_pout false;
+        var any = false;
+        for (0..w) |r| {
+            if (self.pp_out[r] != null) any = true;
+        }
+        if (any and !pp_stage.has_head) {
+            for (0..w) |r| {
+                if (self.pp_out[r] == null) return error.InvalidTpWorld;
+            }
+        }
+        break :blk_pout any;
+    };
     const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
         (if (self.pp_seq == 0) 1 else self.pp_seq)
     else
@@ -9897,16 +9921,27 @@ fn forwardBatchImpl(
             _ = self.advancePpSeq();
         }
     };
-    const pp_in_stage_va: u64 = if (pp_has_in) self.pp_in.?.stageSlotVaLocal(pp_seq_cur) else 0;
-    const pp_in_flag_va: u64 = if (pp_has_in) self.pp_in.?.flagVaLocal(pp_seq_cur) else 0;
-    const pp_out_stage_va: u64 = if (pp_has_out) self.pp_out.?.stageSlotVaRemote(pp_seq_cur) else 0;
-    const pp_out_flag_va: u64 = if (pp_has_out) self.pp_out.?.flagVaRemote(pp_seq_cur) else 0;
-    const pp_slot_cur: u32 = if (pp_has_in)
-        self.pp_in.?.slotIndex(pp_seq_cur)
-    else if (pp_has_out)
-        self.pp_out.?.slotIndex(pp_seq_cur)
-    else
-        pp_seq_cur % abi.HIX2_PP_MAX_SLOTS;
+    var pp_in_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var pp_in_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var pp_out_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var pp_out_flag_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    if (comptime @hasField(@TypeOf(self.*), "pp_in")) {
+        for (0..w) |r| {
+            if (self.pp_in[r]) |ch| {
+                pp_in_stage_vas[r] = ch.stageSlotVaLocal(pp_seq_cur);
+                pp_in_flag_vas[r] = ch.flagVaLocal(pp_seq_cur);
+            }
+        }
+    }
+    if (comptime @hasField(@TypeOf(self.*), "pp_out")) {
+        for (0..w) |r| {
+            if (self.pp_out[r]) |ch| {
+                pp_out_stage_vas[r] = ch.stageSlotVaRemote(pp_seq_cur);
+                pp_out_flag_vas[r] = ch.flagVaRemote(pp_seq_cur);
+            }
+        }
+    }
+    const pp_slot_cur: u32 = pp_seq_cur % abi.HIX2_PP_MAX_SLOTS;
 
     const patch_len: usize = if (can_use_graph) items.len else 0;
     const patch_data = CapturePatchData{
@@ -9917,10 +9952,10 @@ fn forwardBatchImpl(
         .top_p = top_p_arr[0..patch_len],
         .pp_seq = if (pp_has_in or pp_has_out) pp_seq_cur else 0,
         .pp_slot = pp_slot_cur,
-        .pp_in_stage_va = pp_in_stage_va,
-        .pp_in_flag_va = pp_in_flag_va,
-        .pp_out_stage_va = pp_out_stage_va,
-        .pp_out_flag_va = pp_out_flag_va,
+        .pp_in_stage_vas = pp_in_stage_vas,
+        .pp_in_flag_vas = pp_in_flag_vas,
+        .pp_out_stage_vas = pp_out_stage_vas,
+        .pp_out_flag_vas = pp_out_flag_vas,
         .top_k = top_k_arr[0..patch_len],
         .rope_delta = rope_delta_arr[0..patch_len],
         .ple_async_active = ple_async_active,
@@ -10112,10 +10147,12 @@ fn forwardBatchImpl(
                 const rk = self.rankAt(r);
                 if (!pp_stage.has_embed) {
                     if (pp_has_in) {
-                        try self.pp_in.?.submitWaitRecv(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
-                        pp_seq_used = true;
-                        if (active_capture) {
-                            if (active_graphs[r]) |g| try recordPpHandoffPatches(g, false, true);
+                        if (self.pp_in[r]) |ch_in| {
+                            try ch_in.submitWaitRecv(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                            pp_seq_used = true;
+                            if (active_capture) {
+                                if (active_graphs[r]) |g| try recordPpHandoffPatches(g, false, true);
+                            }
                         }
                     }
                     continue;
@@ -10447,10 +10484,12 @@ fn forwardBatchImpl(
             if (pp_has_out) {
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
-                    try self.pp_out.?.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
-                    pp_seq_used = true;
-                    if (active_capture) {
-                        if (active_graphs[r]) |g| try recordPpHandoffPatches(g, true, false);
+                    if (self.pp_out[r]) |ch_out| {
+                        try ch_out.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                        pp_seq_used = true;
+                        if (active_capture) {
+                            if (active_graphs[r]) |g| try recordPpHandoffPatches(g, true, false);
+                        }
                     }
                 }
             }
@@ -11082,4 +11121,46 @@ test "splitPreSegIndex maps each PP stage's first layer to segment 0 so seg0_spl
             expect_pre += 2;
         }
     }
+}
+
+test "buildRankPatchCtx isolates per-rank PP channel VAs across TP ranks" {
+    var pd = CapturePatchData{
+        .pos = &.{},
+        .tok_len = &.{},
+        .rand = &.{},
+        .temp = &.{},
+        .top_p = &.{},
+        .top_k = &.{},
+        .rope_delta = &.{},
+        .ple_async_active = false,
+        .ple_buf_used = 0,
+        .ple_e_stride = 0,
+        .pp_seq = 5,
+        .pp_slot = 1,
+    };
+    pd.pp_in_stage_vas[0] = 0x1000_0000;
+    pd.pp_in_stage_vas[1] = 0x1100_0000;
+    pd.pp_in_flag_vas[0] = 0x2000_0040;
+    pd.pp_in_flag_vas[1] = 0x2100_0040;
+    pd.pp_out_stage_vas[0] = 0x3000_0000;
+    pd.pp_out_stage_vas[1] = 0x3100_0000;
+    pd.pp_out_flag_vas[0] = 0x4000_0040;
+    pd.pp_out_flag_vas[1] = 0x4100_0040;
+
+    const Dummy = struct {
+        ple_worker: struct { ple_stage_vas: [abi.HIX2_TP_MAX_WORLD][2]u64 = @splat(@splat(0)) } = .{},
+    };
+    var dummy = Dummy{};
+    const ctx0 = buildRankPatchCtx(&dummy, 0, pd);
+    const ctx1 = buildRankPatchCtx(&dummy, 1, pd);
+    try std.testing.expectEqual(@as(u64, 0x1000_0000), ctx0.pp_in_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x1100_0000), ctx1.pp_in_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x2000_0040), ctx0.pp_in_flag_va);
+    try std.testing.expectEqual(@as(u64, 0x2100_0040), ctx1.pp_in_flag_va);
+    try std.testing.expectEqual(@as(u64, 0x3000_0000), ctx0.pp_out_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x3100_0000), ctx1.pp_out_stage_va);
+    try std.testing.expectEqual(@as(u64, 0x4000_0040), ctx0.pp_out_flag_va);
+    try std.testing.expectEqual(@as(u64, 0x4100_0040), ctx1.pp_out_flag_va);
+    try std.testing.expect(ctx0.pp_out_stage_va != ctx1.pp_out_stage_va);
+    try std.testing.expect(ctx0.pp_out_flag_va != ctx1.pp_out_flag_va);
 }

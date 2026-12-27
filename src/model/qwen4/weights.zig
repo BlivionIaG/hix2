@@ -275,6 +275,10 @@ pub fn computePackColdRamNoSpillBytes(
 }
 
 fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan) usize {
+    return computeHcI8OverheadForLayers(mc, sh, @intCast(mc.num_hidden_layers));
+}
+
+pub fn computeHcI8OverheadForLayers(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan, layer_count: usize) usize {
     const H_loc: usize = if (sh.hc_sharded) @intCast(sh.hc_h_local) else @intCast(mc.hidden_size);
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
@@ -287,7 +291,7 @@ fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4Shard
     const up_sc_b = std.mem.alignForward(usize, @max(up_rows * 4, 64), 128) + 256;
     const down_i8_b = std.mem.alignForward(usize, @max(down_rows * HCH, 64), 128) + 256;
     const down_sc_b = std.mem.alignForward(usize, @max(down_rows * 4, 64), 128) + 256;
-    return 2 * @as(usize, @intCast(mc.num_hidden_layers)) * (up_i8_b + up_sc_b + down_i8_b + down_sc_b);
+    return 2 * layer_count * (up_i8_b + up_sc_b + down_i8_b + down_sc_b);
 }
 
 pub fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
@@ -3565,7 +3569,7 @@ pub const Qwen4Weights = struct {
 
         const embed_vram_bytes: usize = if (stage.has_embed and cfg.host_embed) @intCast(types.computeEmbedVramBytes(stream.entries)) else 0;
         const base_vram_bytes = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded, cfg.stage) +
-            computeHcI8Overhead(&mc, sh) +
+            computeHcI8OverheadForLayers(&mc, sh, @intCast(stage.layerCount())) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
         const vram_bytes = base_vram_bytes -| embed_vram_bytes;
 
@@ -3630,7 +3634,7 @@ pub const Qwen4Weights = struct {
             }
         }
         self.profile.open_mmap_ns = elapsedNsSince(t_open0);
-        self.has_vision = (self.stream.?.getEntry("vis.patch_w") != null);
+        self.has_vision = stage.has_embed and (self.stream.?.getEntry("vis.patch_w") != null);
 
         if (streamed_pb_per_layer) |pb_per_layer| {
             const qc = try device.createQueue(dev_idx, .normal);
@@ -6110,4 +6114,18 @@ test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reser
         error.VramWatermarkExceeded,
         planQwen4KvArbiterBudget(16 * GiB, 1 * GiB, 15 * GiB, 50 * MiB, 0, 0, 2880 * MiB, 64 * MiB),
     );
+}
+
+test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
+    const mc = @import("config.zig").defaultModelConfig();
+    const sh = try types.Qwen4ShardingPlan.init(&mc, 1, 0);
+    const full = computeHcI8Overhead(&mc, sh);
+    const plan = try pp_plan.planStages(mc.num_hidden_layers, 1, 3, 3, .{}, null);
+    var sum: usize = 0;
+    for (plan.slice()) |st| {
+        const sb = computeHcI8OverheadForLayers(&mc, sh, st.layerCount());
+        try std.testing.expect(sb > 0 and sb < full);
+        sum += sb;
+    }
+    try std.testing.expectEqual(full, sum);
 }
