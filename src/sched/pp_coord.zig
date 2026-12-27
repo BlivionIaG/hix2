@@ -632,6 +632,11 @@ pub const CoordConfig = struct {
 /// Implements `backend_mod.EngineBackend` directly so `serveHttpWithModel` serves any
 /// PP-capable model with overlapped micro-batch prefill (`MicroBatchScheduler`), double-buffer
 /// backpressure (`HIX2_PP_MAX_SLOTS`), and fail-fast error propagation across all stage workers.
+const WorkerCtx = struct {
+    coord: *PpCoordinator,
+    stage_idx: u32,
+};
+
 pub const PpCoordinator = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -671,11 +676,6 @@ pub const PpCoordinator = struct {
     eos: backend_mod.EosSet = .{},
     total_prefill_tokens: u64 = 0,
     total_decode_steps: u64 = 0,
-
-    const WorkerCtx = struct {
-        coord: *PpCoordinator,
-        stage_idx: u32,
-    };
     worker_ctxs: [pp_plan.MAX_PP_WORLD]WorkerCtx = undefined,
 
     pub fn init(
@@ -1338,7 +1338,7 @@ test "PpCoordinator propagates stage failure cleanly without hanging workers" {
         });
         defer coord.deinit();
 
-        const prompt = [_]u32{1} ** 768; // 3 chunks -> seq 1, 2, 3
+        const prompt: [768]u32 = @splat(1); // 3 chunks -> seq 1, 2, 3
         _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 2 }, null);
         try t.expectError(error.SimulatedStageFailure, coord.step());
         try t.expectError(error.SimulatedStageFailure, coord.checkError());
