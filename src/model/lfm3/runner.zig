@@ -1547,13 +1547,19 @@ pub const Runner = struct {
     pub const Hi4Selection = struct {
         kern: hal.KernelDesc,
         bm: u32,
+        bn: u32 = 128,
         threads: u32,
+        tag: []const u8 = "gemm",
+
+        pub fn grid(self: Hi4Selection, n_rows: u32, m: u32) [3]u32 {
+            return .{ (n_rows + self.bn - 1) / self.bn, (m + self.bm - 1) / self.bm, 1 };
+        }
     };
 
     pub fn selectHi4GemmKernel(k: *const Kernels, h: Hi4Mat, m: u32, is_rdna3: bool) ?Hi4Selection {
         if (h.group == 32) {
             const kern = (if (h.use_asym_zp) k.hi4_gemm_g32_asym else k.hi4_gemm_g32) orelse return null;
-            return .{ .kern = kern, .bm = 64, .threads = 256 };
+            return .{ .kern = kern, .bm = 64, .bn = 128, .threads = 256, .tag = "g32_64x128" };
         }
         if (h.group == 128) {
             const bm: u32 = if (is_rdna3) 128 else 64;
@@ -1564,7 +1570,7 @@ pub const Runner = struct {
                 k.hi4_gemm_g128_128x128 orelse k.hi4_gemm_g128
             else
                 k.hi4_gemm_g128) orelse return null;
-            return .{ .kern = kern, .bm = bm, .threads = threads };
+            return .{ .kern = kern, .bm = bm, .bn = 128, .threads = threads, .tag = if (is_rdna3) "g128_128x128" else "g128_64x128" };
         }
         return null;
     }
@@ -1628,7 +1634,7 @@ pub const Runner = struct {
             .k_out = h.n_esc_cols,
             .flags = flags,
         };
-        try self.submit(sel.kern, .{ (n_rows + 127) / 128, (m + sel.bm - 1) / sel.bm, 1 }, .{ sel.threads, 1, 1 }, &args);
+        try self.submit(sel.kern, sel.grid(n_rows, m), .{ sel.threads, 1, 1 }, &args);
     }
 
     fn projHi4(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {

@@ -65,6 +65,7 @@ const lfm3_vision_test = @import("model/lfm3/vision_test.zig");
 const lfm3_audio_test = @import("model/lfm3/audio_test.zig");
 const lfm3_speech_test = @import("model/lfm3/speech_test.zig");
 const lfm3_bench = @import("model/lfm3/bench.zig");
+const hi4_bench = @import("model/lfm3/bench_hi4.zig");
 const lfm3_engine = @import("model/lfm3/engine.zig");
 const mistral5_test = @import("model/mistral5/test_ops.zig");
 const mistral5_vision_test = @import("model/mistral5/vision_test.zig");
@@ -1224,6 +1225,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_lfm3) {
         try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
     }
+    if (cli.run_bench_hi4) {
+        try hi4_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+    }
     if (cli.command == .quality) {
         _ = try cli_quality.run(
             allocator,
@@ -1421,6 +1425,7 @@ test {
     _ = lfm3_speech_test;
     _ = @import("model/lfm3/codec.zig");
     _ = lfm3_bench;
+    _ = hi4_bench;
     _ = lfm3_engine;
     _ = mistral5_test;
     _ = mistral5_vision_test;

@@ -191,6 +191,7 @@ pub const CliConfig = struct {
     run_bench_sched: bool = false,
     run_bench_16k1k: bool = false,
     run_bench_lfm3: bool = false,
+    run_bench_hi4: bool = false,
     run_bench_qwen4_kernels: bool = false,
     run_bench_mistral5_kernels: bool = false,
     run_bench_glimmer_kernels: bool = false,
@@ -240,7 +241,7 @@ pub const CliConfig = struct {
 
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
         return self.run_bench_attn or self.run_bench_decode_l3 or
-            self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3 or
+            self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3 or self.run_bench_hi4 or
             self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels or self.run_bench_deepseek41 or self.run_bench_deepseek41_kernels or self.run_bench_deepseek41_mega or self.run_bench_metal_media;
     }
 
@@ -555,6 +556,8 @@ fn applyBenchSuite(c: *CliConfig, name: []const u8) bool {
         c.run_bench_16k1k = true;
     } else if (std.mem.eql(u8, name, "lfm3")) {
         c.run_bench_lfm3 = true;
+    } else if (std.mem.eql(u8, name, "hi4") or std.mem.eql(u8, name, "hi4-v2")) {
+        c.run_bench_hi4 = true;
     } else if (std.mem.eql(u8, name, "qwen4-kernels")) {
         c.run_bench_qwen4_kernels = true;
     } else if (std.mem.eql(u8, name, "mistral5-kernels")) {
