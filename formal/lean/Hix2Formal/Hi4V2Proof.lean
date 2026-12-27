@@ -513,12 +513,17 @@ theorem swzOffXor_col_distinct_within_4rows {r1 r2 cg : Nat}
     decide
   exact hCancel ⟨cg, hCg⟩ ⟨r1, hR1⟩ ⟨r2, hR2⟩ hXorEq
 
-/-- Double-buffered LDS footprint fits inside 64 KiB LDS for both `64×128` and `128×128` tiles. -/
+/-- Double-buffered LDS footprint (tile buffers + `sc[2]` `ScaleBuf` for `CG = 1`, `ASYM = true`)
+    fits inside 64 KiB LDS for both `64×128` (`33792 B`) and `128×128` (`45056 B`) tiles. -/
 theorem hi4v2_tile_lds_footprints :
     2 * (64 * 20 + 128 * 20) * 4 = 30720 ∧
-    30720 ≤ 32768 ∧
+    2 * (128 * 4 + 128 * 4 + 64 * 4 + 64 * 4) = 3072 ∧
+    30720 + 3072 = 33792 ∧
+    33792 ≤ 65536 ∧
     2 * (128 * 20 + 128 * 20) * 4 = 40960 ∧
-    40960 ≤ 65536 ∧
+    2 * (128 * 4 + 128 * 4 + 128 * 4 + 128 * 4) = 4096 ∧
+    40960 + 4096 = 45056 ∧
+    45056 ≤ 65536 ∧
     2 * (128 * 16 + 128 * 16) * 4 = 32768 := by
   decide
 
