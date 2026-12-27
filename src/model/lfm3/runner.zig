@@ -39,6 +39,51 @@ const Hi4ActQuantArgs = abi.Hix2Hi4ActQuantArgs;
 const Hi4GemvArgs = abi.Hix2Hi4GemvArgs;
 const Hi4EscRowsGemmArgs = abi.Hix2Hi4EscRowsGemmArgs;
 
+pub const HI4V2_FLAG_MIDRISE16: u32 = 1 << 0;
+pub const HI4V2_FLAG_ASYM_ZP: u32 = 1 << 1;
+pub const HI4V2_FLAG_OUT_F32: u32 = 1 << 2;
+
+pub const Hi4V2ActPrepArgs = extern struct {
+    x_va: u64,
+    rot_signs_va: u64,
+    esc_cols_va: u64,
+    aq_va: u64,
+    sa_sum_va: u64,
+    zp_va: u64,
+    x_out_va: u64,
+    M: u32,
+    K: u32,
+    had_block: u32,
+    group_size: u32,
+    k_out: u32,
+    flags: u32,
+};
+
+pub const Hi4V2GemmArgs = extern struct {
+    aq_va: u64,
+    sa_sum_va: u64,
+    zp_va: u64,
+    wq_va: u64,
+    s1_va: u64,
+    s2_va: u64,
+    sumq_va: u64,
+    x_out_va: u64,
+    esc_cw8_va: u64,
+    esc_cs_va: u64,
+    out_va: u64,
+    M: u32,
+    N: u32,
+    K: u32,
+    out_stride: u32,
+    k_out: u32,
+    flags: u32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Hi4V2ActPrepArgs) == 80);
+    std.debug.assert(@sizeOf(Hi4V2GemmArgs) == 112);
+}
+
 pub const Hi4Mat = struct {
     wq: u64,
     s1: u64,
@@ -56,6 +101,10 @@ pub const Hi4Mat = struct {
     esc_scale: u64 = 0,
     n_esc_rows: u32 = 0,
     n_esc_cols: u32 = 0,
+    is_v2: bool = false,
+    midrise16: bool = false,
+    use_asym_zp: bool = false,
+    had_block: u32 = 128,
 };
 
 pub const FitqMat = struct {
@@ -123,6 +172,12 @@ pub const Kernels = struct {
     hi4_gemm_kir: ?hal.KernelDesc = null,
     hi4_act_quant: ?hal.KernelDesc = null,
     hi4_esc_rows_gemm: ?hal.KernelDesc = null,
+    hi4_v2_act_prep: ?hal.KernelDesc = null,
+    hi4_v2_gemm_g32: ?hal.KernelDesc = null,
+    hi4_v2_gemm_g32_asym: ?hal.KernelDesc = null,
+    hi4_v2_gemm_g128: ?hal.KernelDesc = null,
+    hi4_v2_gemm_g128_asym: ?hal.KernelDesc = null,
+    hi4_v2_gemm_g128_128x128: ?hal.KernelDesc = null,
     hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     argmax_rows: hal.KernelDesc,
@@ -157,6 +212,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     const common = try loadModule(allocator, io, device, hsaco_dir, "common_ops");
     const gemm = try loadModule(allocator, io, device, hsaco_dir, "dense_gemm");
     const hi4 = loadOptionalModule(allocator, io, device, hsaco_dir, "hi4_gemm");
+    const hi4_v2 = loadOptionalModule(allocator, io, device, hsaco_dir, "hi4_v2_fused");
     const tgt = device.gfxTarget(0);
     const load_fast_attn = device.vtable.gpuInfo != null and tgt != hal.METAL_GFX_TARGET and tgt != hal.CPU_GFX_TARGET and tgt < 110000;
     var k: Kernels = undefined;
@@ -201,6 +257,14 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .hi4_gemm_kir = "hix2_hi4_gemm_kir",
         .hi4_act_quant = "hix2_hi4_act_quant",
         .hi4_esc_rows_gemm = "hix2_hi4_esc_rows_gemm",
+    }, .require_on_rocm);
+    try kernel_bundle.loadOptionalInto(&k, device, hi4_v2, .{
+        .hi4_v2_act_prep = "hix2_hi4_v2_fused_act_prep",
+        .hi4_v2_gemm_g32 = "hix2_hi4_v2_gemm_g32_fused_epilogue",
+        .hi4_v2_gemm_g32_asym = "hix2_hi4_v2_gemm_g32_asym_fused_epilogue",
+        .hi4_v2_gemm_g128 = "hix2_hi4_v2_gemm_g128_fused_epilogue",
+        .hi4_v2_gemm_g128_asym = "hix2_hi4_v2_gemm_g128_asym_fused_epilogue",
+        .hi4_v2_gemm_g128_128x128 = "hix2_hi4_v2_gemm_g128_128x128_fused_epilogue",
     }, .require_on_rocm);
     k.hi2_v7 = hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir);
     k.fitq2 = fitq_loader_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir) catch .{};
@@ -431,7 +495,7 @@ fn loadHi4Mat(
     const gshape = ge.shapeSlice();
     if (gshape.len != 2 or gshape[0] != rows or gshape[1] == 0) return error.InvalidHi4Shape;
     const group: u32 = @intCast(cols / gshape[1]);
-    if (group != 16 and group != 32) return error.UnsupportedHi4Group;
+    if (group != 16 and group != 32 and group != 128) return error.UnsupportedHi4Group;
     out.group = group;
     out.s2 = try uploadEntry(allocator, device, arena, pack, gsname);
 
@@ -1472,13 +1536,118 @@ pub const Runner = struct {
         }
     }
 
+    pub const Hi4V2Selection = struct {
+        kern: hal.KernelDesc,
+        bm: u32,
+        threads: u32,
+    };
+
+    pub fn selectHi4V2GemmKernel(k: *const Kernels, h: Hi4Mat, m: u32, is_rdna3: bool) ?Hi4V2Selection {
+        if (h.group == 32) {
+            const kern = (if (h.use_asym_zp) k.hi4_v2_gemm_g32_asym else k.hi4_v2_gemm_g32) orelse return null;
+            return .{ .kern = kern, .bm = 64, .threads = 256 };
+        }
+        if (h.group == 128) {
+            const bm: u32 = if (is_rdna3) 128 else 64;
+            const threads: u32 = if (is_rdna3) 512 else 256;
+            const kern = (if (h.use_asym_zp)
+                k.hi4_v2_gemm_g128_asym
+            else if (is_rdna3 and m >= 128)
+                k.hi4_v2_gemm_g128_128x128 orelse k.hi4_v2_gemm_g128
+            else
+                k.hi4_v2_gemm_g128) orelse return null;
+            return .{ .kern = kern, .bm = bm, .threads = threads };
+        }
+        return null;
+    }
+
+    pub fn canUseHi4V2Fused(k: *const Kernels, h: Hi4Mat, m: u32, k_cols: u32, is_rdna3: bool) bool {
+        if (!h.is_v2 or m == 0 or k_cols == 0 or (k_cols % 256) != 0) return false;
+        if (h.had_block != 32 and h.had_block != 64 and h.had_block != 128) return false;
+        if (h.n_esc_rows != 0 or h.n_esc_cols > 16) return false;
+        if (k.hi4_v2_act_prep == null) return false;
+        return selectHi4V2GemmKernel(k, h, m, is_rdna3) != null;
+    }
+
+    fn hi4V2IsRdna3(self: *const Runner) bool {
+        const tgt = self.device.gfxTarget(0);
+        return tgt != hal.METAL_GFX_TARGET and tgt != hal.CPU_GFX_TARGET and tgt >= 110000;
+    }
+
+    fn hi4V2ActPrep(self: *Runner, x: u64, m: u32, k_cols: u32, h: Hi4Mat, esc_x: u64) !void {
+        const act = self.k.hi4_v2_act_prep orelse return error.MissingHi4Kernels;
+        if (m == 0 or k_cols == 0 or (k_cols % 256) != 0 or h.k != k_cols) return error.InvalidHi4Shape;
+        if (h.n_esc_cols != 0 and esc_x == 0) return error.InvalidHi4Shape;
+        const flags: u32 = (if (h.midrise16) HI4V2_FLAG_MIDRISE16 else 0) |
+            (if (h.use_asym_zp) HI4V2_FLAG_ASYM_ZP else 0);
+        const args = Hi4V2ActPrepArgs{
+            .x_va = x,
+            .rot_signs_va = h.signs,
+            .esc_cols_va = if (h.n_esc_cols != 0) h.esc_cols else 0,
+            .aq_va = self.hi4_aq,
+            .sa_sum_va = self.hi4_sa,
+            .zp_va = if (h.use_asym_zp) self.hi4_zp else 0,
+            .x_out_va = esc_x,
+            .M = m,
+            .K = k_cols,
+            .had_block = h.had_block,
+            .group_size = h.group,
+            .k_out = h.n_esc_cols,
+            .flags = flags,
+        };
+        try self.submit(act, .{ (k_cols + 2047) / 2048, m, 1 }, .{ 256, 1, 1 }, &args);
+    }
+
+    fn hi4V2Gemm(self: *Runner, h: Hi4Mat, out: u64, m: u32, n_rows: u32, k_cols: u32, esc_x: u64, is_rdna3: bool) !void {
+        const sel = selectHi4V2GemmKernel(&self.k, h, m, is_rdna3) orelse return error.MissingHi4Kernels;
+        if (h.rows != n_rows or h.k != k_cols) return error.InvalidHi4Shape;
+        const flags: u32 = (if (h.midrise16) HI4V2_FLAG_MIDRISE16 else 0) |
+            (if (h.use_asym_zp) HI4V2_FLAG_ASYM_ZP else 0);
+        const args = Hi4V2GemmArgs{
+            .aq_va = self.hi4_aq,
+            .sa_sum_va = self.hi4_sa,
+            .zp_va = if (h.use_asym_zp) self.hi4_zp else 0,
+            .wq_va = h.wq,
+            .s1_va = h.s1,
+            .s2_va = h.s2,
+            .sumq_va = if (h.use_asym_zp) h.sumq else 0,
+            .x_out_va = esc_x,
+            .esc_cw8_va = if (h.n_esc_cols != 0) h.esc_col_w8 else 0,
+            .esc_cs_va = if (h.n_esc_cols != 0) h.esc_scale else 0,
+            .out_va = out,
+            .M = m,
+            .N = n_rows,
+            .K = k_cols,
+            .out_stride = n_rows,
+            .k_out = h.n_esc_cols,
+            .flags = flags,
+        };
+        try self.submit(sel.kern, .{ (n_rows + 127) / 128, (m + sel.bm - 1) / sel.bm, 1 }, .{ sel.threads, 1, 1 }, &args);
+    }
+
     fn projHi4(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
         const first = ps[0].w.hi4.?;
+        const is_rdna3 = self.hi4V2IsRdna3();
         var shared = first.n_esc_cols == 0 and first.n_esc_rows == 0;
+        var shared_v2 = shared and canUseHi4V2Fused(&self.k, first, m, k_cols, is_rdna3);
         for (ps) |p| {
             const h = p.w.hi4.?;
             if (h.k != k_cols or h.k != first.k or h.group != first.group or h.signs != first.signs or
-                h.n_esc_cols != 0 or h.n_esc_rows != 0) shared = false;
+                h.n_esc_cols != 0 or h.n_esc_rows != 0)
+            {
+                shared = false;
+                shared_v2 = false;
+            } else if (shared_v2 and (h.is_v2 != first.is_v2 or h.midrise16 != first.midrise16 or
+                h.use_asym_zp != first.use_asym_zp or h.had_block != first.had_block or
+                !canUseHi4V2Fused(&self.k, h, m, k_cols, is_rdna3)))
+            {
+                shared_v2 = false;
+            }
+        }
+        if (shared_v2) {
+            try self.hi4V2ActPrep(x, m, k_cols, first, 0);
+            for (ps) |p| try self.hi4V2Gemm(p.w.hi4.?, p.out, m, p.n, k_cols, 0, is_rdna3);
+            return;
         }
         if (shared) {
             try self.hi4ActQuant(x, m, k_cols, first, 0);
@@ -1489,9 +1658,14 @@ pub const Runner = struct {
             const h = p.w.hi4.?;
             if (h.k != k_cols or h.rows != p.n) return error.InvalidHi4Shape;
             const esc_x = if (h.n_esc_cols != 0) self.hi4_esc_x else 0;
-            try self.hi4ActQuant(x, m, k_cols, h, esc_x);
-            try self.hi4Matmul(h, p.out, m, p.n, k_cols, esc_x);
-            if (h.n_esc_rows != 0) try self.hi4EscRows(h, p.out, m, p.n, k_cols);
+            if (canUseHi4V2Fused(&self.k, h, m, k_cols, is_rdna3)) {
+                try self.hi4V2ActPrep(x, m, k_cols, h, esc_x);
+                try self.hi4V2Gemm(h, p.out, m, p.n, k_cols, esc_x, is_rdna3);
+            } else {
+                try self.hi4ActQuant(x, m, k_cols, h, esc_x);
+                try self.hi4Matmul(h, p.out, m, p.n, k_cols, esc_x);
+                if (h.n_esc_rows != 0) try self.hi4EscRows(h, p.out, m, p.n, k_cols);
+            }
         }
     }
 
@@ -3330,6 +3504,68 @@ test "Lfm3 Metal 4 FITQ 2.0 kernel loading, rot_in/rot_out, gate_proj 16x2048, a
         try arena.copyOut(dev, std.mem.sliceAsBytes(&got16), out_d);
         try std.testing.expect(!util.common.compareF32(&got16, &ref16).exceedsRel(1.0e-3));
     }
+}
+
+test "lfm3 hi4-v2 fused dispatch selects exact kernel and geometry and gates legacy v0/v1" {
+    var k: Kernels = undefined;
+    k = std.mem.zeroes(Kernels);
+    const dummy = hal.KernelDesc{ .handle = null, .name = "dummy" };
+    k.hi4_v2_act_prep = dummy;
+    k.hi4_v2_gemm_g32 = .{ .handle = null, .name = "g32" };
+    k.hi4_v2_gemm_g32_asym = .{ .handle = null, .name = "g32_asym" };
+    k.hi4_v2_gemm_g128 = .{ .handle = null, .name = "g128" };
+    k.hi4_v2_gemm_g128_asym = .{ .handle = null, .name = "g128_asym" };
+    k.hi4_v2_gemm_g128_128x128 = .{ .handle = null, .name = "g128_128x128" };
+
+    var h = Hi4Mat{
+        .wq = 1,
+        .s1 = 2,
+        .s2 = 3,
+        .sumq = 4,
+        .signs = 5,
+        .rows = 128,
+        .k = 512,
+        .group = 128,
+        .is_v2 = false,
+        .midrise16 = true,
+        .had_block = 128,
+    };
+    // Legacy v0/v1 stays on the existing path.
+    try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 128, 512, true));
+
+    h.is_v2 = true;
+    try std.testing.expect(Runner.canUseHi4V2Fused(&k, h, 128, 512, true));
+    const sel_r3 = Runner.selectHi4V2GemmKernel(&k, h, 128, true).?;
+    try std.testing.expectEqual(@as(u32, 128), sel_r3.bm);
+    try std.testing.expectEqual(@as(u32, 512), sel_r3.threads);
+    try std.testing.expectEqualStrings("g128_128x128", sel_r3.kern.name);
+
+    const sel_r2 = Runner.selectHi4V2GemmKernel(&k, h, 128, false).?;
+    try std.testing.expectEqual(@as(u32, 64), sel_r2.bm);
+    try std.testing.expectEqual(@as(u32, 256), sel_r2.threads);
+    try std.testing.expectEqualStrings("g128", sel_r2.kern.name);
+
+    h.use_asym_zp = true;
+    try std.testing.expectEqualStrings("g128_asym", Runner.selectHi4V2GemmKernel(&k, h, 128, true).?.kern.name);
+
+    h.group = 32;
+    h.use_asym_zp = false;
+    const sel_g32 = Runner.selectHi4V2GemmKernel(&k, h, 64, true).?;
+    try std.testing.expectEqual(@as(u32, 64), sel_g32.bm);
+    try std.testing.expectEqual(@as(u32, 256), sel_g32.threads);
+    try std.testing.expectEqualStrings("g32", sel_g32.kern.name);
+
+    h.use_asym_zp = true;
+    try std.testing.expectEqualStrings("g32_asym", Runner.selectHi4V2GemmKernel(&k, h, 64, true).?.kern.name);
+
+    // Unsupported K_out > 16 or K % 256 != 0 or escaped rows fall back cleanly.
+    h.n_esc_cols = 17;
+    try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 64, 512, true));
+    h.n_esc_cols = 16;
+    try std.testing.expect(Runner.canUseHi4V2Fused(&k, h, 64, 512, true));
+    try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 64, 384, true));
+    h.n_esc_rows = 1;
+    try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 64, 512, true));
 }
 
 test {

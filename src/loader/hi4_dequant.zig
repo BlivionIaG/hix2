@@ -107,6 +107,7 @@ fn fwhtBlockF32(v: []f32) void {
     for (v) |*x| x.* *= scale;
 }
 
+// Self-inverse block FWHT + SignRot unrotation (FWHT domain -> raw input basis).
 fn applyRotationBlock(row: []f32, rot_signs: []const u8, had_block: usize) void {
     std.debug.assert(row.len % had_block == 0);
     std.debug.assert(had_block <= 128);
