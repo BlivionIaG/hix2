@@ -574,6 +574,298 @@ void hix2_qwen4_qsa_idx_topk_select(Hix2Qwen4QsaIdxTopkArgs args) {
     hix2_qsa_idx_topk_select_impl(args);
 }
 
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
+#if defined(HIX2_RDNA3)
+    const uint32_t t = blockIdx.x;
+    const uint32_t kh = blockIdx.y;
+    if (t >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
+        args.kv_mode != 1u || args.compress_ratio != 4u || args.num_kv_heads == 0u ||
+        args.num_q_heads != args.num_kv_heads * 8u) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;   // 0..3
+    const uint32_t lane = tid & 31u;
+    const uint32_t col = lane & 15u;
+    const uint32_t q_pos = args.pos_start + t;
+    const uint32_t hi_pos = (q_pos + 1u < args.seq_len_total) ? (q_pos + 1u) : args.seq_len_total;
+    const uint32_t n_vis_t = hi_pos >> 2;
+    const uint32_t n_sel = reinterpret_cast<G_CPTR(uint32_t)>(args.sel_counts_va)[t];
+    G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(args.sel_blocks_va) +
+                          static_cast<uint64_t>(t) * args.max_sel_blocks;
+    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
+    const uint32_t block_size = args.block_size;
+    const bool bs16 = (block_size == 16u);
+    const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * block_size;
+    G_CPTR(uint8_t) kv_pool = reinterpret_cast<G_CPTR(uint8_t)>(args.kv_pool_va);
+    G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.q_va);
+    const float scale_l2 = args.attn_scale * HIX2_LOG2E;
+    const uint32_t h_q = args.num_q_heads;
+
+    using br1_f32x8 = float __attribute__((ext_vector_type(8)));
+    using br1_f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+    using br1_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    auto br1_wmma = [](br1_f16x16 a, br1_f16x16 b, br1_f32x8 c) -> br1_f32x8 {
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    };
+    auto br1_pack16 = [](br1_u32x4 lo, br1_u32x4 hi) -> br1_f16x16 {
+        uint32_t tmp[8] = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
+        return *reinterpret_cast<const br1_f16x16*>(tmp);
+    };
+    auto br1_i8x8_to_f16x8 = [](uint2 v) -> br1_u32x4 {
+        const __half2 bias = __float2half2_rn(-1152.0f);
+        const uint32_t x0 = v.x ^ 0x80808080u;
+        const uint32_t x1 = v.y ^ 0x80808080u;
+        const uint32_t a = ((x0 & 0x000000ffu) | ((x0 & 0x0000ff00u) << 8)) | 0x64006400u;
+        const uint32_t b = (((x0 >> 16) & 0x000000ffu) | ((x0 >> 8) & 0x00ff0000u)) | 0x64006400u;
+        const uint32_t c = ((x1 & 0x000000ffu) | ((x1 & 0x0000ff00u) << 8)) | 0x64006400u;
+        const uint32_t d = (((x1 >> 16) & 0x000000ffu) | ((x1 >> 8) & 0x00ff0000u)) | 0x64006400u;
+        const __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&a), bias);
+        const __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&b), bias);
+        const __half2 h2 = __hadd2(*reinterpret_cast<const __half2*>(&c), bias);
+        const __half2 h3 = __hadd2(*reinterpret_cast<const __half2*>(&d), bias);
+        return br1_u32x4{
+            *reinterpret_cast<const uint32_t*>(&h0),
+            *reinterpret_cast<const uint32_t*>(&h1),
+            *reinterpret_cast<const uint32_t*>(&h2),
+            *reinterpret_cast<const uint32_t*>(&h3)
+        };
+    };
+
+    __shared__ uint16_t sQ[8][256];     // 4 KiB
+    __shared__ float    sQsum[8][8];    // 256 B
+    __shared__ uint8_t  sK8[16][256];   // 4 KiB
+    __shared__ uint32_t sKmeta[16][8];  // 512 B
+    __shared__ uint8_t  sV8[16][256];   // 4 KiB
+    __shared__ uint32_t sVmeta[16][8];  // 512 B
+    __shared__ uint16_t sP[8][16];      // 256 B
+    __shared__ float    sSc[4][8][16];  // 2 KiB
+    __shared__ uint32_t sRec[16];
+    __shared__ uint8_t  sValid[16];
+    __shared__ float    sCorr[8], sMrun[8], sLrun[8];
+
+    for (uint32_t idx = tid; idx < 8u * 32u; idx += 128u) {
+        const uint32_t g = idx >> 5;
+        const uint32_t c = idx & 31u;
+        *reinterpret_cast<uint4*>(&sQ[g][c * 8u]) =
+            *reinterpret_cast<G_CPTR(uint4)>(q_ptr + (static_cast<uint64_t>(t) * h_q + kh * 8u + g) * 256ull + c * 8u);
+    }
+    if (tid < 8u) { sMrun[tid] = -INFINITY; sLrun[tid] = 0.0f; }
+    __syncthreads();
+
+    if (tid < 64u) {
+        const uint32_t g = tid >> 3;
+        const uint32_t grp = tid & 7u;
+        float qs = 0.0f;
+        #pragma unroll
+        for (uint32_t d = 0u; d < 32u; ++d) {
+            qs += __half2float(*reinterpret_cast<const __half*>(&sQ[g][grp * 32u + d]));
+        }
+        sQsum[g][grp] = qs;
+    }
+    __syncthreads();
+
+    br1_f32x8 o0 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    br1_f32x8 o1 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    br1_f32x8 o2 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    br1_f32x8 o3 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    const uint32_t q_row = (col < 8u) ? col : 0u;
+    const uint32_t d_base = wave * 64u;
+    const uint32_t n_sel_tiles = (n_sel + 3u) >> 2;
+    const uint32_t tail_lo = n_vis_t << 2;
+    const uint32_t tail_cnt = (hi_pos > tail_lo) ? (hi_pos - tail_lo) : 0u;
+    const uint32_t tot_tiles = n_sel_tiles + (tail_cnt > 0u ? 1u : 0u);
+
+    for (uint32_t tile = 0u; tile < tot_tiles; ++tile) {
+        if (tid < 16u) {
+            const uint32_t ki = tid;
+            bool v = false;
+            uint32_t kp = 0u;
+            if (tile < n_sel_tiles) {
+                const uint32_t s_idx = (tile << 2) + (ki >> 2);
+                if (s_idx < n_sel) {
+                    const uint32_t b = sb[s_idx];
+                    if (b < n_vis_t) {
+                        kp = (b << 2) + (ki & 3u);
+                        v = (kp < hi_pos);
+                    }
+                }
+            } else {
+                if (ki < tail_cnt) {
+                    kp = tail_lo + ki;
+                    v = (kp < hi_pos);
+                }
+            }
+            uint32_t rec = 0u;
+            if (v) {
+                const uint32_t pb = bs16 ? blk_tbl[kp >> 4] : blk_tbl[kp / block_size];
+                const uint32_t ps = bs16 ? (kp & 15u) : (kp % block_size);
+                rec = static_cast<uint32_t>(
+                    static_cast<uint64_t>(pb) * 2ull * pool_recs +
+                    static_cast<uint64_t>(kh) * block_size + ps);
+            }
+            sRec[ki] = rec;
+            sValid[ki] = v ? 1u : 0u;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t it = 0u; it < 2u; ++it) {
+            const uint32_t idx = tid + it * 128u;
+            const uint32_t ki = idx >> 4;
+            const uint32_t u = idx & 15u;
+            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+            if (sValid[ki]) {
+                const uint64_t kr = static_cast<uint64_t>(sRec[ki]);
+                const uint64_t vr = kr + pool_recs;
+                kv = *reinterpret_cast<G_CPTR(uint4)>(kv_pool + kr * 288ull + u * 16u);
+                vv = *reinterpret_cast<G_CPTR(uint4)>(kv_pool + vr * 288ull + u * 16u);
+            }
+            *reinterpret_cast<uint4*>(&sK8[ki][u * 16u]) = kv;
+            *reinterpret_cast<uint4*>(&sV8[ki][u * 16u]) = vv;
+        }
+        {
+            const uint32_t ki = tid >> 3;
+            const uint32_t g = tid & 7u;
+            uint32_t km = 0u, vm = 0u;
+            if (sValid[ki]) {
+                const uint64_t kr = static_cast<uint64_t>(sRec[ki]);
+                const uint64_t vr = kr + pool_recs;
+                km = *reinterpret_cast<G_CPTR(uint32_t)>(kv_pool + kr * 288ull + 256u + g * 4u);
+                vm = *reinterpret_cast<G_CPTR(uint32_t)>(kv_pool + vr * 288ull + 256u + g * 4u);
+            }
+            sKmeta[ki][g] = km;
+            sVmeta[ki][g] = vm;
+        }
+        __syncthreads();
+
+        float s_part[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int grp = 0; grp < 2; ++grp) {
+            const uint32_t d0 = d_base + static_cast<uint32_t>(grp) * 32u;
+            br1_f32x8 a = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            #pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const uint32_t dk = d0 + static_cast<uint32_t>(kk) * 16u;
+                const uint2 k_lo = *reinterpret_cast<const uint2*>(&sK8[col][dk]);
+                const uint2 k_hi = *reinterpret_cast<const uint2*>(&sK8[col][dk + 8u]);
+                const br1_f16x16 kf = br1_pack16(br1_i8x8_to_f16x8(k_lo), br1_i8x8_to_f16x8(k_hi));
+                const br1_f16x16 qf = *reinterpret_cast<const br1_f16x16*>(&sQ[q_row][dk]);
+                a = br1_wmma(qf, kf, a);
+            }
+            const uint32_t meta = sKmeta[col][wave * 2u + static_cast<uint32_t>(grp)];
+            const uint16_t ksc_h = static_cast<uint16_t>(meta & 0xffffu);
+            const uint16_t kzp_h = static_cast<uint16_t>(meta >> 16);
+            const float ksc = __half2float(*reinterpret_cast<const __half*>(&ksc_h));
+            const float kzp = __half2float(*reinterpret_cast<const __half*>(&kzp_h));
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t gr = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+                if (gr < 8u) s_part[e] += a[e] * ksc + sQsum[gr][wave * 2u + static_cast<uint32_t>(grp)] * kzp;
+            }
+        }
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t gr = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+            if (gr < 8u) sSc[wave][gr][col] = s_part[e];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const uint32_t g = wave * 2u + static_cast<uint32_t>(hh);
+            float score = -INFINITY;
+            if (lane < 16u && sValid[lane]) {
+                score = (sSc[0][g][lane] + sSc[1][g][lane] + sSc[2][g][lane] + sSc[3][g][lane]) * scale_l2;
+            }
+            float m_blk = score;
+            m_blk = fmaxf(m_blk, __shfl_xor(m_blk, 1, 32));
+            m_blk = fmaxf(m_blk, __shfl_xor(m_blk, 2, 32));
+            m_blk = fmaxf(m_blk, __shfl_xor(m_blk, 4, 32));
+            m_blk = fmaxf(m_blk, __shfl_xor(m_blk, 8, 32));
+            const float m_old = sMrun[g];
+            const float m_new = fmaxf(m_old, m_blk);
+            const float corr = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+            const float p = (lane < 16u && sValid[lane]) ? exp2f(score - m_new) : 0.0f;
+            float l_blk = p;
+            l_blk += __shfl_xor(l_blk, 1, 32);
+            l_blk += __shfl_xor(l_blk, 2, 32);
+            l_blk += __shfl_xor(l_blk, 4, 32);
+            l_blk += __shfl_xor(l_blk, 8, 32);
+            if (lane == 0u) {
+                sCorr[g] = corr;
+                sMrun[g] = m_new;
+                sLrun[g] = sLrun[g] * corr + l_blk;
+            }
+            if (lane < 16u) {
+                const __half ph = __float2half(p);
+                sP[g][lane] = *reinterpret_cast<const uint16_t*>(&ph);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t g = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+            if (g < 8u) {
+                const float c = sCorr[g];
+                o0[e] *= c; o1[e] *= c; o2[e] *= c; o3[e] *= c;
+            }
+        }
+        const br1_f16x16 pf = *reinterpret_cast<const br1_f16x16*>(&sP[q_row][0]);
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const uint32_t d = d_base + static_cast<uint32_t>(sub) * 16u + col;
+            const uint32_t grp = (d_base + static_cast<uint32_t>(sub) * 16u) >> 5;
+            uint16_t vh[16];
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const uint32_t vm = sVmeta[k][grp];
+                const uint16_t vsc_h = static_cast<uint16_t>(vm & 0xffffu);
+                const uint16_t vzp_h = static_cast<uint16_t>(vm >> 16);
+                const float vsc = __half2float(*reinterpret_cast<const __half*>(&vsc_h));
+                const float vzp = __half2float(*reinterpret_cast<const __half*>(&vzp_h));
+                const __half hv = __float2half(static_cast<float>(static_cast<int8_t>(sV8[k][d])) * vsc + vzp);
+                vh[k] = *reinterpret_cast<const uint16_t*>(&hv);
+            }
+            const br1_f16x16 vf = *reinterpret_cast<const br1_f16x16*>(vh);
+            if (sub == 0) o0 = br1_wmma(pf, vf, o0);
+            else if (sub == 1) o1 = br1_wmma(pf, vf, o1);
+            else if (sub == 2) o2 = br1_wmma(pf, vf, o2);
+            else o3 = br1_wmma(pf, vf, o3);
+        }
+        __syncthreads();
+    }
+
+    G_CPTR(uint16_t) gate_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.gate_va);
+    G_PTR(uint16_t) out_ptr = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    #pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        const br1_f32x8& ov = (sub == 0) ? o0 : ((sub == 1) ? o1 : ((sub == 2) ? o2 : o3));
+        const uint32_t d = d_base + static_cast<uint32_t>(sub) * 16u + col;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t g = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+            if (g < 8u) {
+                const uint64_t off = (static_cast<uint64_t>(t) * h_q + kh * 8u + g) * 256ull + d;
+                const float inv_l = (sLrun[g] > 0.0f) ? __builtin_amdgcn_rcpf(sLrun[g]) : 0.0f;
+                float val = ov[e] * inv_l;
+                if (gate_ptr != nullptr) {
+                    const uint16_t gh = gate_ptr[off];
+                    const float gf = __half2float(*reinterpret_cast<const __half*>(&gh));
+                    val *= __builtin_amdgcn_rcpf(1.0f + exp2f(-gf * HIX2_LOG2E));
+                }
+                const __half oh = __float2half(val);
+                out_ptr[off] = *reinterpret_cast<const uint16_t*>(&oh);
+            }
+        }
+    }
+#else
+    (void)args;
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2)
 void hix2_qwen4_qsa_attn_prefill_f16(Hix2Qwen4QsaAttnArgs args) {
     uint32_t t_tile = 0u, kh = 0u, sp = 0u;
