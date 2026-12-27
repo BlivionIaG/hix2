@@ -29,6 +29,9 @@ __device__ __forceinline__ void pp_copy_bytes_vec(
     if (n_bytes == 0u || src_va == 0ull || dst_va == 0ull) {
         return;
     }
+    if (((src_va | dst_va | n_bytes) & 3ull) != 0ull) {
+        return;
+    }
 
     const uint64_t align_mask = (src_va | dst_va) & 15ull;
     const auto src_rsrc = kir_uniform_srsrc(src_va, n_bytes);
@@ -50,28 +53,21 @@ __device__ __forceinline__ void pp_copy_bytes_vec(
             }
         }
         done = n_vec << 4;
-    } else if (((src_va | dst_va) & 3ull) == 0ull && n_bytes >= 4u) {
-        const uint32_t n_u32 = n_bytes >> 2;
+    }
+    if (done < n_bytes) {
+        const uint32_t rem_u32 = (n_bytes - done) >> 2;
         if (stream_nt) {
-            for (uint32_t i = gid; i < n_u32; i += gstride) {
-                const uint32_t voff = i << 2;
+            for (uint32_t i = gid; i < rem_u32; i += gstride) {
+                const uint32_t voff = done + (i << 2);
                 const uint32_t v = kir_raw_buffer_load_b32<KirCoherency::CACHE_ALL>(src_rsrc, voff);
                 kir_raw_buffer_store_b32<KirCoherency::NON_TEMPORAL>(v, dst_rsrc, voff);
             }
         } else {
-            for (uint32_t i = gid; i < n_u32; i += gstride) {
-                const uint32_t voff = i << 2;
+            for (uint32_t i = gid; i < rem_u32; i += gstride) {
+                const uint32_t voff = done + (i << 2);
                 const uint32_t v = kir_raw_buffer_load_b32<KirCoherency::CACHE_ALL>(src_rsrc, voff);
                 kir_raw_buffer_store_b32<KirCoherency::CACHE_ALL>(v, dst_rsrc, voff);
             }
-        }
-        done = n_u32 << 2;
-    }
-    if (done < n_bytes) {
-        G_CPTR(uint8_t) src_b = reinterpret_cast<G_CPTR(uint8_t)>(src_va);
-        G_PTR(uint8_t) dst_b = reinterpret_cast<G_PTR(uint8_t)>(dst_va);
-        for (uint32_t i = done + gid; i < n_bytes; i += gstride) {
-            dst_b[i] = src_b[i];
         }
     }
 }

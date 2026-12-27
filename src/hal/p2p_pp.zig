@@ -238,6 +238,7 @@ pub const StageChannel = struct {
         if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
         const slot = self.slotIndex(seq);
         const dst_va = self.stageSlotVaRemote(seq);
+        if ((n_bytes & 3) != 0 or ((src_va | dst_va) & 3) != 0) return error.InvalidArgs;
         const n_blocks = pickBlocks(n_bytes);
         var flags: u32 = if (self.transport == .host_pinned) abi.HIX2_PP_FLAG_HOST_FALLBACK else abi.HIX2_PP_FLAG_NONE;
         if (self.transport == .p2p_bar and ((src_va | dst_va) & 15) == 0 and n_bytes >= 4096) {
@@ -262,6 +263,8 @@ pub const StageChannel = struct {
 
     pub fn buildWaitArgs(self: *const StageChannel, seq: u32, dst_va: u64, n_bytes: u32) !abi.Hix2PpHandoffArgs {
         if (dst_va != 0 and n_bytes > self.slot_bytes) return error.BufferTooSmall;
+        const src_va = self.stageSlotVaLocal(seq);
+        if (dst_va != 0 and ((n_bytes & 3) != 0 or ((src_va | dst_va) & 3) != 0)) return error.InvalidArgs;
         const slot = self.slotIndex(seq);
         const n_blocks: u32 = if (dst_va == 0) 1 else pickBlocks(n_bytes);
         const flags: u32 = if (self.transport == .host_pinned) abi.HIX2_PP_FLAG_HOST_FALLBACK else abi.HIX2_PP_FLAG_NONE;
@@ -774,6 +777,11 @@ test "StageChannel uses P2P BAR when available and auto-falls back to host-pinne
         try t.expect((mock.last_flags & abi.HIX2_PP_FLAG_HOST_FALLBACK) == 0);
         try ch.submitWaitRecv(q, 1, 0x3000_0000, 16384, opts);
         try t.expectEqual(@as(u64, 22), mock.last_kernel_sym);
+        try t.expectError(error.InvalidArgs, ch.submitPushAct(q, 1, 0x2000_0000, 18, opts));
+        try t.expectError(error.InvalidArgs, ch.submitPushAct(q, 1, 0x2000_0002, 16, opts));
+        try t.expectError(error.InvalidArgs, ch.submitWaitRecv(q, 1, 0x3000_0000, 18, opts));
+        try t.expectError(error.InvalidArgs, ch.submitWaitRecv(q, 1, 0x3000_0002, 16, opts));
+        try ch.submitWaitRecv(q, 1, 0, 0, opts);
         try ch.submitTokenWriteback(q, 1, 0x4000_0000, 8, opts);
         try t.expectEqual(@as(u64, 33), mock.last_kernel_sym);
         try t.expectEqual(@as(u32, 32), mock.last_block_x);

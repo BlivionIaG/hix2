@@ -8325,6 +8325,22 @@ inline fn splitPreSegIndex(l: usize, layer_start: usize) usize {
     return 2 * (l - layer_start);
 }
 
+fn checkPpRecvTimeouts(
+    self: anytype,
+    w: usize,
+    pp_stage: pp_plan.StageSlice,
+    pp_has_in: bool,
+    pp_seq_cur: u32,
+) !void {
+    if (comptime !@hasField(@TypeOf(self.*), "pp_in")) return;
+    if (pp_stage.has_embed or !pp_has_in) return;
+    for (0..w) |r| {
+        if (self.pp_in[r]) |ch_in| {
+            try ch_in.checkWaitTimeout(pp_seq_cur);
+        }
+    }
+}
+
 fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.PatchContext {
     const ple_base: u64 = if (pd.ple_async_active) self.ple_worker.ple_stage_vas[r][pd.ple_buf_used] else 0;
     return .{
@@ -10085,7 +10101,7 @@ fn forwardBatchImpl(
     steer_ctx.active_graphs_ptr = &active_graphs;
     steer_ctx.capturing_ptr = &active_capture;
 
-    var can_async_commit = want_async_submit;
+    var can_async_commit = want_async_submit and (pp_stage.has_embed or !pp_has_in);
     if (!graph_replayed) {
         var mrope_src: ?[]const u32 = null;
         var vis_cnt: usize = 0;
@@ -10557,6 +10573,7 @@ fn forwardBatchImpl(
             );
         } else if (n_sample == 0) {
             const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync or self.prefill_mtp_handoff) and (!self.dflash2_capture_active) and
+                (pp_stage.has_embed or !pp_has_in) and
                 (prof_opt == null or !prof_opt.?.wantPhases()) and
                 (self.w.expert_pager == null) and
                 (self.cpu_tail == null) and
@@ -10596,6 +10613,7 @@ fn forwardBatchImpl(
                     try ep.maybeRebalance();
                 }
             }
+            try checkPpRecvTimeouts(self, w, pp_stage, pp_has_in, pp_seq_cur);
             self.chunk_inflight = .{ false, false };
             const ple_ns_chunk = try waitPleTimed(self, &ple_async_active);
             if (use_split_graph) {
@@ -10629,6 +10647,7 @@ fn forwardBatchImpl(
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
             submitted_work[r] = false;
         }
+        try checkPpRecvTimeouts(self, w, pp_stage, pp_has_in, pp_seq_cur);
         self.chunk_inflight = .{ false, false };
         if (ple_async_active) {
             ple_async_active = false;
@@ -10669,6 +10688,7 @@ fn forwardBatchImpl(
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, io_slot, any_stochastic, &ple_async_active, &submitted_work);
+    try checkPpRecvTimeouts(self, w, pp_stage, pp_has_in, pp_seq_cur);
     if (use_dual_stage) {
         for (0..w) |r| {
             const rk = self.rankAt(r);
@@ -11182,4 +11202,46 @@ test "buildRankPatchCtx isolates per-rank PP channel VAs across TP ranks" {
     try std.testing.expectEqual(@as(u64, 0x4100_0040), ctx1.pp_out_flag_va);
     try std.testing.expect(ctx0.pp_out_stage_va != ctx1.pp_out_stage_va);
     try std.testing.expect(ctx0.pp_out_flag_va != ctx1.pp_out_flag_va);
+}
+
+test "checkPpRecvTimeouts checks final head stage and skips embed stage" {
+    const FakeChan = struct {
+        fail_seq: u32,
+        checked: bool = false,
+        fn checkWaitTimeout(self: *@This(), seq: u32) !void {
+            self.checked = true;
+            if (seq == self.fail_seq) return error.Timeout;
+        }
+    };
+    const Dummy = struct {
+        pp_in: [abi.HIX2_TP_MAX_WORLD]?*FakeChan = @splat(null),
+    };
+    var ch = FakeChan{ .fail_seq = 7 };
+    var dummy = Dummy{};
+    dummy.pp_in[0] = &ch;
+
+    const embed_stage = pp_plan.StageSlice{
+        .stage_idx = 0,
+        .pp_world = 2,
+        .layer_start = 0,
+        .layer_end = 1,
+        .has_embed = true,
+        .has_head = false,
+    };
+    const head_stage = pp_plan.StageSlice{
+        .stage_idx = 1,
+        .pp_world = 2,
+        .layer_start = 1,
+        .layer_end = 2,
+        .has_embed = false,
+        .has_head = true,
+    };
+
+    try checkPpRecvTimeouts(&dummy, 1, embed_stage, true, 7);
+    try std.testing.expect(!ch.checked);
+    try checkPpRecvTimeouts(&dummy, 1, head_stage, false, 7);
+    try std.testing.expect(!ch.checked);
+    try checkPpRecvTimeouts(&dummy, 1, head_stage, true, 6);
+    try std.testing.expect(ch.checked);
+    try std.testing.expectError(error.Timeout, checkPpRecvTimeouts(&dummy, 1, head_stage, true, 7));
 }
