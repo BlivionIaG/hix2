@@ -43,6 +43,7 @@ pub const BpeTokenizer = struct {
     image_token_id: ?u32 = null,
     single_digit_numbers: bool = false,
     is_tekken: bool = false,
+    tiktoken_cl100k: bool = false,
     tekken_num_special: u32 = 0,
     max_non_ws_tok_bytes: u32 = 1,
     max_ws_tok_bytes: u32 = 1,
@@ -278,6 +279,9 @@ pub const BpeTokenizer = struct {
         }
 
         if (tc_root) |root| {
+            if (try parseTiktokenPretokOpt(root)) |use_cl100k| {
+                self.tiktoken_cl100k = use_cl100k;
+            }
             if (extractJsonTokenString(root, "bos_token")) |tok_s| {
                 if (self.bos_id == null) self.bos_id = self.vocab.get(tok_s);
             }
@@ -309,6 +313,9 @@ pub const BpeTokenizer = struct {
             if (self.pad_id == null) self.pad_id = jsonTokenId(tc_cfg, "pad_token_id") orelse jsonTokenId(cfg_root, "pad_token_id");
             if (self.unk_id == null) self.unk_id = jsonTokenId(tc_cfg, "unk_token_id") orelse jsonTokenId(cfg_root, "unk_token_id");
             if (self.image_token_id == null) self.image_token_id = jsonTokenId(tc_cfg, "image_token_id") orelse jsonTokenId(cfg_root, "image_token_id");
+            if (try parseTiktokenPretokOpt(tc_cfg) orelse try parseTiktokenPretokOpt(cfg_root)) |use_cl100k| {
+                self.tiktoken_cl100k = use_cl100k;
+            }
             self.addConfigEosIds(tc_cfg);
             self.addConfigEosIds(cfg_root);
         }
@@ -986,7 +993,11 @@ pub const BpeTokenizer = struct {
         out_spans: ?*SpanSink,
     ) !void {
         if (self.is_tekken) {
-            try self.pretokTekken(allocator, span, base_offset, out, out_spans);
+            if (self.tiktoken_cl100k) {
+                try self.pretokCl100k(allocator, span, base_offset, out, out_spans);
+            } else {
+                try self.pretokTekken(allocator, span, base_offset, out, out_spans);
+            }
             return;
         }
         if (self.is_metaspace) {
@@ -1306,6 +1317,165 @@ pub const BpeTokenizer = struct {
             i += l;
         }
         return i;
+    }
+
+    fn parseTiktokenPretokOpt(root: std.json.ObjectMap) !?bool {
+        const keys = [_][]const u8{ "tiktoken_pattern", "encoding_name", "pre_tokenizer" };
+        for (keys) |k| {
+            if (root.get(k)) |val| {
+                if (val == .string) {
+                    const p = val.string;
+                    if (std.mem.eql(u8, p, "cl100k_base") or
+                        std.mem.eql(u8, p, "llama3") or
+                        std.mem.indexOf(u8, p, "(?i:'s|'t|'re|'ve|'m|'ll|'d)") != null)
+                    {
+                        return true;
+                    }
+                    if (std.mem.eql(u8, p, "tekken") or std.mem.eql(u8, p, "tekken_v15")) {
+                        return false;
+                    }
+                    return error.UnsupportedTiktokenPattern;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn matchCl100kContraction(text: []const u8, i: usize) ?usize {
+        if (i + 1 >= text.len or text[i] != '\'') return null;
+        const rem = text[i + 1 ..];
+        if (rem.len >= 2) {
+            const c1 = std.ascii.toLower(rem[0]);
+            const c2 = std.ascii.toLower(rem[1]);
+            if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) {
+                return 3;
+            }
+        }
+        const c1 = std.ascii.toLower(rem[0]);
+        if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return 2;
+        return null;
+    }
+
+    /// `cl100k_base` / Llama-3 regex pretokenizer over raw UTF-8 bytes:
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    fn pretokCl100k(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        base_offset: usize,
+        out: ?*std.ArrayList(u32),
+        out_spans: ?*SpanSink,
+    ) !void {
+        var i: usize = 0;
+        while (i < text.len) {
+            const start = i;
+            if (matchCl100kContraction(text, i)) |clen| {
+                i += clen;
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+                continue;
+            }
+
+            const c0 = text[i];
+            const cp0_len = utf8SeqLen(text[i..]);
+            const cp0 = decodeUtf8Safe(text[i..][0..cp0_len]);
+
+            // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
+            if (isLetterOrMark(cp0)) {
+                i += cp0_len;
+                while (i < text.len) {
+                    const l = utf8SeqLen(text[i..]);
+                    const cp = decodeUtf8Safe(text[i..][0..l]);
+                    if (!isLetterOrMark(cp)) break;
+                    i += l;
+                }
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+                continue;
+            }
+            if (c0 != '\r' and c0 != '\n' and !isUnicodeNumber(cp0) and i + cp0_len < text.len) {
+                const l1 = utf8SeqLen(text[i + cp0_len ..]);
+                const cp1 = decodeUtf8Safe(text[i + cp0_len ..][0..l1]);
+                if (isLetterOrMark(cp1)) {
+                    i += cp0_len + l1;
+                    while (i < text.len) {
+                        const l = utf8SeqLen(text[i..]);
+                        const cp = decodeUtf8Safe(text[i..][0..l]);
+                        if (!isLetterOrMark(cp)) break;
+                        i += l;
+                    }
+                    try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+                    continue;
+                }
+            }
+
+            // Branch 3: \p{N}{1,3} (left-aligned)
+            if (isUnicodeNumber(cp0)) {
+                var dig_count: usize = 0;
+                while (i < text.len and dig_count < 3) {
+                    const dl = utf8SeqLen(text[i..]);
+                    const dcp = decodeUtf8Safe(text[i..][0..dl]);
+                    if (!isUnicodeNumber(dcp)) break;
+                    i += dl;
+                    dig_count += 1;
+                }
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+                continue;
+            }
+
+            // Branch 4: " ?[^\s\p{L}\p{N}]+[\r\n]*"
+            if (!isWhitespace(cp0) and !isLetterOrMark(cp0) and !isUnicodeNumber(cp0)) {
+                i += cp0_len;
+                while (i < text.len) {
+                    const l = utf8SeqLen(text[i..]);
+                    const cp = decodeUtf8Safe(text[i..][0..l]);
+                    if (isWhitespace(cp) or isLetterOrMark(cp) or isUnicodeNumber(cp)) break;
+                    i += l;
+                }
+                while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+                continue;
+            }
+            if (c0 == ' ' and i + 1 < text.len) {
+                const l1 = utf8SeqLen(text[i + 1 ..]);
+                const cp1 = decodeUtf8Safe(text[i + 1 ..][0..l1]);
+                if (!isWhitespace(cp1) and !isLetterOrMark(cp1) and !isUnicodeNumber(cp1)) {
+                    i += 1 + l1;
+                    while (i < text.len) {
+                        const l = utf8SeqLen(text[i..]);
+                        const cp = decodeUtf8Safe(text[i..][0..l]);
+                        if (isWhitespace(cp) or isLetterOrMark(cp) or isUnicodeNumber(cp)) break;
+                        i += l;
+                    }
+                    while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
+                    try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+                    continue;
+                }
+            }
+
+            // Branches 5, 6, 7: "\s*[\r\n]+|\s+(?!\S)|\s+"
+            if (isWhitespace(cp0)) {
+                var ws_end = i;
+                var last_nl_end: ?usize = null;
+                while (ws_end < text.len) {
+                    const l = utf8SeqLen(text[ws_end..]);
+                    const cp = decodeUtf8Safe(text[ws_end..][0..l]);
+                    if (!isWhitespace(cp)) break;
+                    ws_end += l;
+                    if (cp == '\r' or cp == '\n') last_nl_end = ws_end;
+                }
+                if (last_nl_end) |nle| {
+                    i = nle;
+                } else if (ws_end < text.len and ws_end - start > cp0_len) {
+                    i = prevUtf8Start(text, ws_end);
+                } else {
+                    i = ws_end;
+                }
+                try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+                continue;
+            }
+
+            i += cp0_len;
+            try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
+        }
     }
 
     /// Tekken v15 regex pretokenizer:
@@ -2528,4 +2698,50 @@ test "BpeTokenizer loads native tiktoken.model with special tokens, roundtrips, 
     defer allocator.free(missing_path);
     const missing_err = if (comptime builtin.os.tag == .linux) error.OpenFailed else error.FileNotFound;
     try std.testing.expectError(missing_err, BpeTokenizer.loadFromFile(allocator, missing_path));
+}
+
+test "BpeTokenizer tiktoken cl100k_base pre-tokenizer splits contractions and left-aligned digits" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    const enc = std.base64.standard.Encoder;
+    for (0..256) |b| {
+        var raw = [1]u8{@intCast(b)};
+        var b64_buf: [8]u8 = undefined;
+        const b64 = enc.encode(&b64_buf, &raw);
+        var line_buf: [32]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ b64, b });
+        try buf.appendSlice(allocator, line);
+    }
+    const merges = [_]struct { rank: u32, raw: []const u8 }{
+        .{ .rank = 256, .raw = "'m" },
+        .{ .rank = 257, .raw = "'s" },
+        .{ .rank = 258, .raw = "123" },
+        .{ .rank = 259, .raw = " foo" },
+        .{ .rank = 260, .raw = "bar" },
+    };
+    for (merges) |m| {
+        var b64_buf: [32]u8 = undefined;
+        const b64 = enc.encode(&b64_buf, m.raw);
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ b64, m.rank });
+        try buf.appendSlice(allocator, line);
+    }
+
+    var tok = try BpeTokenizer.loadFromTiktokenSlice(
+        allocator,
+        buf.items,
+        "{\"encoding_name\":\"cl100k_base\"}",
+        null,
+    );
+    defer tok.deinit();
+
+    const ids = try tok.encode(allocator, "I'm foo'sbar 1234", false);
+    defer allocator.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 'I', 256, 259, 257, 260, ' ', 258, '4' }, ids);
+
+    try std.testing.expectError(
+        error.UnsupportedTiktokenPattern,
+        BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, "{\"encoding_name\":\"o200k_base\"}", null),
+    );
 }
