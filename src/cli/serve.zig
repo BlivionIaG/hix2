@@ -2062,12 +2062,14 @@ pub const Hy41ServeOpts = struct {
     kv_cache_mode: ?kv_conv_pager.KvCacheMode = null,
 };
 
-/// Resolve automatic KV mode (`null`) for Hy4.1 using estimated per-rank VRAM headroom.
+/// Resolve automatic KV mode (`null`) for Hy4.1 using estimated per-rank VRAM headroom
+/// including chunk-scaled scratch buffers from `Hy41Runtime.estimateScratchBytes`.
 pub fn resolveHy41KvMode(
     hy_cfg: *const @import("../model/hy41/config.zig").Hy41Config,
     tp_world: u32,
     device_vram_bytes: u64,
     max_seq: u32,
+    max_chunk: u32,
     dfly_enabled: bool,
     requested: ?kv_conv_pager.KvCacheMode,
 ) !kv_conv_pager.KvCacheMode {
@@ -2076,8 +2078,12 @@ pub fn resolveHy41KvMode(
     const hy_w = @import("../model/hy41/weights.zig");
     const plan = try hy_w.TpEpShardPlan.init(hy_cfg, tp_world, 0, tp_world, 0);
     const fp16_budget = hy_w.estimateRankVramBudget(hy_cfg, &plan, device_vram_bytes, max_seq, 1, 2, 2, dfly_enabled);
-    // Reserve >= 2 GiB headroom for scratch/driver allocations before selecting FP16 KV.
-    return if (fp16_budget.headroom_bytes >= 2 * 1024 * 1024 * 1024) .fp16 else .int8_per32;
+    const scratch_need: u64 = @intCast(hy41_runner.Hy41Runtime.estimateScratchBytes(hy_cfg, tp_world, max_seq, max_chunk));
+    const min_headroom: u64 = @max(
+        hy41_runner.Hy41Runtime.BASE_HEADROOM_RESERVE_BYTES,
+        scratch_need + hy41_runner.Hy41Runtime.KV_ARENA_SLACK_BYTES + hy41_runner.Hy41Runtime.WEIGHT_ARENA_SLACK_BYTES,
+    );
+    return if (fp16_budget.headroom_bytes >= min_headroom) .fp16 else .int8_per32;
 }
 
 /// Return the smallest non-zero VRAM capacity across the first `tp_world` initialized GPUs.
@@ -2138,7 +2144,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         m.deinit();
     } else |_| {}
     const usable_vram: u64 = computeHy41UsableVram(minSelectedGpuVram(opts.topo, tp_world), opts.gpu_mem_util);
-    const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, load_dfly, opts_in.kv_cache_mode);
+    const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, max_chunk, load_dfly, opts_in.kv_cache_mode);
     const kv_i8 = (kv_mode == .int8_per32);
     if (opts.max_active_seqs > 1) {
         try out.print("[hy41-serve] note: single-slot KV runtime caps active decode concurrency to 1 (queued={d})\n", .{opts.max_active_seqs});
@@ -5642,8 +5648,20 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     try std.testing.expectEqual(@as(u64, @intFromFloat(@as(f64, @floatFromInt(vram_64g)) * 0.98)), computeHy41UsableVram(vram_64g, 0.99));
     try std.testing.expectEqual(@as(u64, 0), computeHy41UsableVram(0, 0.90));
     // With 0.50 utilization of 64 GiB (32 GiB), 262K TP=4 picks FP16; with 0.20 (12.8 GiB), picks INT8.
-    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, usable_50, 262_144, false, null));
-    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, usable_20, 262_144, false, null));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, usable_50, 262_144, 64, false, null));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, usable_20, 262_144, 64, false, null));
+
+    // Chunk-scaled scratch headroom: at prefill_chunk=4096, budget barely covering weights + FP16 KV + 2 GiB
+    // must select int8_per32 rather than fp16; adding the exact scratch + arena slack allows fp16.
+    const hy_w = @import("../model/hy41/weights.zig");
+    const plan_tp4 = try hy_w.TpEpShardPlan.init(&hy_cfg, 4, 0, 4, 0);
+    const fp16_base = hy_w.estimateRankVramBudget(&hy_cfg, &plan_tp4, vram_64g, 262_144, 1, 2, 2, false);
+    const bare_2g_vram = fp16_base.total_with_kv_bytes + hy41_runner.Hy41Runtime.BASE_HEADROOM_RESERVE_BYTES;
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, bare_2g_vram, 262_144, 64, false, null));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, bare_2g_vram, 262_144, 4096, false, null));
+    const chunk_4096_scratch: u64 = @intCast(hy41_runner.Hy41Runtime.estimateScratchBytes(&hy_cfg, 4, 262_144, 4096));
+    const fit_4096_vram = fp16_base.total_with_kv_bytes + chunk_4096_scratch + hy41_runner.Hy41Runtime.KV_ARENA_SLACK_BYTES + hy41_runner.Hy41Runtime.WEIGHT_ARENA_SLACK_BYTES;
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, try resolveHy41KvMode(&hy_cfg, 4, fit_4096_vram, 262_144, 4096, false, null));
 
     // Heterogeneous TP topology: smallest selected GPU drives auto KV mode (unselected GPUs ignored).
     var hetero_topo = std.mem.zeroes(hal.TopologyInfo);
@@ -5658,7 +5676,7 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     try std.testing.expectEqual(vram_64g, minSelectedGpuVram(hetero_topo, 1));
     // At 0.50 util of 2-GPU heterogeneous pair (64G+32G), min usable is 16 GiB (INT8), not 32 GiB (FP16).
     const hetero_usable = computeHy41UsableVram(minSelectedGpuVram(hetero_topo, 2), 0.50);
-    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, hetero_usable, 262_144, false, null));
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.int8_per32, try resolveHy41KvMode(&hy_cfg, 4, hetero_usable, 262_144, 64, false, null));
     // All-zero VRAM falls back to 0 (-> conservative INT8).
     const zero_topo = std.mem.zeroes(hal.TopologyInfo);
     try std.testing.expectEqual(@as(u64, 0), minSelectedGpuVram(zero_topo, 4));

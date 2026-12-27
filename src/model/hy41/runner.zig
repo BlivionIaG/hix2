@@ -358,6 +358,41 @@ pub const Hy41Runtime = struct {
     ar_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     ar_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
 
+    pub const KV_ARENA_SLACK_BYTES: usize = 64 * 1024 * 1024;
+    pub const WEIGHT_ARENA_SLACK_BYTES: usize = 256 * 1024 * 1024;
+    pub const BASE_HEADROOM_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+    /// Exact per-rank scratch arena sizing used by `Hy41Runtime.init`.
+    pub fn estimateScratchBytes(
+        cfg: *const hy_cfg.Hy41Config,
+        tp_world: u32,
+        max_seq_len: u32,
+        max_batch: u32,
+    ) usize {
+        const sparse_n: usize = cfg.sparseLayerCount();
+        const max_h_local: usize = cfg.swa_num_heads / tp_world;
+        const mb: usize = max_batch;
+        const H: usize = cfg.hidden_size;
+        const eng_cols: usize = @as(usize, cfg.engram_max_ngram_size - 1) * cfg.engram_n_head_per_ngram;
+        const eng_row_b: usize = @intCast(cfg.engramRowBytes());
+        const dfly_key_cap: usize = cfg.dfly.keyListCapacity();
+        return mb * 64 * 1024 + // ids/pos/misc
+            mb * cfg.hc_mult * H * 4 + // streams + alt
+            mb * H * 36 + // h/norm/proj/moe/shared/last_prenorm_h
+            mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
+            mb * cfg.dense_intermediate_size / tp_world * 8 +
+            mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
+            mb * cfg.candidate_topk * 4 +
+            mb * cfg.vocab_size * 4 + // logits_f32 (full vocab stride for TP slice)
+            mb * eng_cols * eng_row_b * 8 +
+            mb * cfg.index_n_heads * cfg.index_head_dim * 4 +
+            sparse_n * (mb + cfg.compress_ratio) * cfg.index_head_dim * 2 +
+            mb * ((max_seq_len + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4 +
+            hy_cfg.MAX_DFLY_LAYERS * mb * cfg.candidate_topk * 4 +
+            hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4 +
+            96 * 1024 * 1024;
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -425,7 +460,7 @@ pub const Hy41Runtime = struct {
             swa_n * @as(usize, swa_ring_cap) * kv_stride * kv_elem +
             sparse_n * ((@as(usize, max_seq_len) + cfg.compress_ratio - 1) / cfg.compress_ratio) * cfg.index_head_dim * 2 +
             kv_scale_bytes_total +
-            64 * 1024 * 1024;
+            KV_ARENA_SLACK_BYTES;
 
         const max_h_local: usize = cfg.swa_num_heads / tp_world;
         const mb: usize = max_batch;
@@ -433,22 +468,7 @@ pub const Hy41Runtime = struct {
         const eng_cols: usize = @as(usize, cfg.engram_max_ngram_size - 1) * cfg.engram_n_head_per_ngram;
         const eng_row_b: usize = @intCast(cfg.engramRowBytes());
         const dfly_key_cap: usize = cfg.dfly.keyListCapacity();
-        const scratch_bytes: usize =
-            mb * 64 * 1024 + // ids/pos/misc
-            mb * cfg.hc_mult * H * 4 + // streams + alt
-            mb * H * 36 + // h/norm/proj/moe/shared/last_prenorm_h
-            mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
-            mb * cfg.dense_intermediate_size / tp_world * 8 +
-            mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
-            mb * cfg.candidate_topk * 4 +
-            mb * cfg.vocab_size * 4 + // logits_f32 (full vocab stride for TP slice)
-            mb * eng_cols * eng_row_b * 8 +
-            mb * cfg.index_n_heads * cfg.index_head_dim * 4 +
-            sparse_n * (mb + cfg.compress_ratio) * cfg.index_head_dim * 2 +
-            mb * ((max_seq_len + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4 +
-            hy_cfg.MAX_DFLY_LAYERS * mb * cfg.candidate_topk * 4 +
-            hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4 +
-            96 * 1024 * 1024;
+        const scratch_bytes: usize = estimateScratchBytes(&cfg, tp_world, max_seq_len, max_batch);
 
         for (0..tp_world) |ri| {
             const dev_i: u32 = @intCast(ri);
