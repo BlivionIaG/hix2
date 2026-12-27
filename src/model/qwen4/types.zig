@@ -268,6 +268,7 @@ pub const Qwen4Kernels = struct {
     gdn_conv_silu_2d: hal.KernelDesc,
     gdn_conv_state_commit: hal.KernelDesc,
     gdn_step: hal.KernelDesc,
+    gdn_rec_reg: hal.KernelDesc,
     gdn_recurrence: hal.KernelDesc,
     gdn_recurrence_nt: hal.KernelDesc,
     gdn_recurrence_batched: hal.KernelDesc,
@@ -718,6 +719,7 @@ fn loadQwen4KernelsMetal(
     k.ple_conv_add = try device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_f16");
     k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
+    k.gdn_rec_reg = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
     const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
