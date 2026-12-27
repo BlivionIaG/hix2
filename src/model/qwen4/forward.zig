@@ -7008,6 +7008,37 @@ pub fn submitLayerQsa(
 
             const use_sparse_eff_pf: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
                 (if (isSoloSpecBidirActive(self)) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
+            if (rk.k.is_metal and use_sparse_i == 0 and !isSoloSpecBidirActive(self) and
+                len_i >= 8 and graph_cap == null and h_kv > 0 and h_q == h_kv * 8 and D == 256 and
+                self.cfg.kv_mode == .fp16 and rk.k.qsa_attn_prefill.symbol_ptr != 0)
+            {
+                const qpa_pf = abi.Hix2Qwen4QsaAttnArgs{
+                    .q_va = rk.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
+                    .gate_va = rk.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
+                    .kv_pool_va = qsa_kv_va,
+                    .block_table_va = attn_bt_va,
+                    .sel_blocks_va = 0,
+                    .sel_counts_va = 0,
+                    .out_va = rk.scratch.qsa_attn_out.va + toff * @as(u64, h_q * D) * 2,
+                    .m_tokens = len_i,
+                    .pos_start = it.pos_start,
+                    .seq_len_total = seq_len_total_i,
+                    .num_q_heads = h_q,
+                    .num_kv_heads = h_kv,
+                    .head_dim = D,
+                    .block_size = 16,
+                    .compress_ratio = i_comp,
+                    .max_sel_blocks = max_sel,
+                    .use_sparse = 0,
+                    .attn_scale = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D)))),
+                    .kv_mode = @backingInt(self.cfg.kv_mode),
+                    .kv_res_va = attn_res_va,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_prefill, .{ (len_i + 3) / 4, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qpa_pf), null, if (first_attn) q_pipe else q_par);
+                first_attn = false;
+                if (bi < split_cnts.len) split_cnts[bi] = 0;
+                continue;
+            }
             if (!rk.k.is_metal and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;

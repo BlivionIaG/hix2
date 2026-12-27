@@ -731,6 +731,7 @@ fn loadQwen4KernelsMetal(
     k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_attn = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_f16");
     k.qsa_attn_split = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_split_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.qsa_attn_prefill = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_prefill_nax_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_attn_reduce = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_reduce_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
     k.router_logits = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_f32") catch std.mem.zeroes(hal.KernelDesc);
