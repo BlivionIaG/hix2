@@ -4767,7 +4767,13 @@ fn submitHcDownPhase(
                 .inv_hc = inv_hc,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+            if ((HCH & 7) == 0 and ((s_hat_va | down_slice_va | inj_va) & 15) == 0) {
+                const n_dn_tgs: u32 = (R_loc + 1) / 2;
+                const n_inj_tgs: u32 = if (inj_va != 0) (HC + 1) / 2 else 0;
+                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ n_dn_tgs + n_inj_tgs, m, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+            } else {
+                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+            }
             return;
         }
         try submitDenseExWithMode(self, rk, s_hat_va, down_slice_va, u_out_va, m, R_loc, HCH, true, q_pipe);
