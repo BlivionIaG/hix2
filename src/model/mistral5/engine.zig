@@ -294,11 +294,11 @@ fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo, cfg: Engine
     if (cfg.no_vision or !info.has_vision) return 0;
     const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
     const resize_tmp_max_b: u64 = @as(u64, vision_mod.MAX_STAGE_DIM) * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32);
-    // Reserve CPU RGB staging (MAX_STAGE_PIXELS * 3 = 192 MiB) plus dynamic VCN NV12 slots
-    // sized from actual max image dimensions + 64 MiB headroom (avoiding 1 GiB worst-case 16K
-    // upfront reservation on 8 GiB GPUs).
+    // Reserve CPU RGB staging (MAX_STAGE_PIXELS * 3 = 192 MiB) plus VCN NV12 slots sized to the
+    // worst-case JPEG surface accepted by validateStageDims(MAX_STAGE_DIM, MAX_STAGE_PIXELS)
+    // (~205 MiB for 2 slots vs the old 832 MiB hardcoded delta) plus 64 MiB command/BSD headroom.
     const vcn_slots_b: u64 = if (cfg.has_vcn_jpeg)
-        vcn_pool_mod.VcnVisionPool.estimatedSlotsBytes(vc.max_image_size, vc.max_image_size) + 64 * 1024 * 1024
+        vcn_pool_mod.VcnVisionPool.estimatedSlotsBytesForBudget(vision_mod.MAX_STAGE_DIM, vision_mod.MAX_STAGE_PIXELS) + 64 * 1024 * 1024
     else
         0;
     const staging_b: u64 = vision_mod.MAX_STAGE_PIXELS * 3 + resize_tmp_max_b + vcn_slots_b;
@@ -3157,7 +3157,13 @@ test "Mistral5 Vision ON 262K fits 7624 MiB per rank when has_vcn_jpeg is false"
     no_vcn_cfg.has_vcn_jpeg = false;
     const br_no_vcn = estimateVramBreakdown(&info, no_vcn_cfg, 4);
 
-    try std.testing.expect(br_vcn.vision_scratch_bytes >= br_no_vcn.vision_scratch_bytes + 832 * 1024 * 1024);
+    const expected_vcn_delta: u64 = vcn_pool_mod.VcnVisionPool.estimatedSlotsBytesForBudget(
+        vision_mod.MAX_STAGE_DIM,
+        vision_mod.MAX_STAGE_PIXELS,
+    ) + 64 * 1024 * 1024;
+    try std.testing.expectEqual(br_no_vcn.vision_scratch_bytes + expected_vcn_delta, br_vcn.vision_scratch_bytes);
+    try std.testing.expect(br_vcn.vision_scratch_bytes >= br_no_vcn.vision_scratch_bytes + vcn_pool_mod.VcnVisionPool.estimatedSlotsBytes(16_000, 4_000));
+    try std.testing.expect(br_vcn.vision_scratch_bytes >= br_no_vcn.vision_scratch_bytes + vcn_pool_mod.VcnVisionPool.estimatedSlotsBytes(4_096, 16_384));
     try std.testing.expect(br_no_vcn.total_bytes < budget);
 
     // Accepted large CPU image (e.g. 16000x4000 JPEG <= 64M pixels) must fit within budgeted scratch,
@@ -3277,7 +3283,7 @@ test "Mistral5 KirKvO1 Tier-0 VRAM sizing is O(1) across 64K and 262K for FP16/I
     }
 }
 
-test "Mistral5 estimateVisionScratchBytes bounds VCN staging from actual image dims" {
+test "Mistral5 estimateVisionScratchBytes bounds VCN staging from accepted source dimensions" {
     var mc = model_config.defaultsForArch(.mistral5);
     mc.vis_image_size = 1540;
     const info = weights_mod.PackVramInfo{
@@ -3292,12 +3298,16 @@ test "Mistral5 estimateVisionScratchBytes bounds VCN staging from actual image d
         .mtp_weights_bytes_per_rank = 0,
         .non_moe_weights_bytes_per_rank = 1024 * 1024,
         .max_moe_page_bytes = 512 * 1024,
+        .vis_weights_bytes = 0,
     };
     const no_vcn = estimateVisionScratchBytes(&info, .{ .no_vision = false, .has_vcn_jpeg = false });
     const with_vcn = estimateVisionScratchBytes(&info, .{ .no_vision = false, .has_vcn_jpeg = true });
-    // Dynamic 2x 4 MiB NV12 slots + 64 MiB headroom = 72 MiB delta (vs old 832 MiB delta / 1.28 GiB total).
-    try std.testing.expectEqual(@as(u64, 72 * 1024 * 1024), with_vcn - no_vcn);
-    try std.testing.expect(with_vcn > no_vcn);
+    const expected_delta: u64 = vcn_pool_mod.VcnVisionPool.estimatedSlotsBytesForBudget(
+        vision_mod.MAX_STAGE_DIM,
+        vision_mod.MAX_STAGE_PIXELS,
+    ) + 64 * 1024 * 1024;
+    try std.testing.expectEqual(expected_delta, with_vcn - no_vcn);
+    try std.testing.expect(expected_delta < 300 * 1024 * 1024);
 }
 
 test "Mistral5 engine and runner semantic closure" {

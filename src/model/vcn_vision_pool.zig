@@ -70,13 +70,25 @@ pub const VcnVisionPool = struct {
     pub const MAX_SLOT_BYTES: u64 = 256 * 1024 * 1024;
 
     /// Conservative VRAM reservation for `VcnVisionPool` NV12 decode slots given a model's
-    /// maximum target image dimensions. Each `VcnSlot.dst_bo` allocates on demand starting at
+    /// maximum image dimensions. Each `VcnSlot.dst_bo` allocates on demand starting at
     /// `INITIAL_SLOT_BYTES` (4 MiB), aligns Y pitch to 256 B and height to 16 px, and is capped
     /// at `MAX_SLOT_BYTES` (256 MiB/slot) matching `vcn.JpegSurfaceLayout`.
     pub fn estimatedSlotsBytes(max_w: u32, max_h: u32) u64 {
         const y_pitch: u64 = std.mem.alignForward(u64, @max(@as(u64, max_w), 1), 256);
         const aligned_h: u64 = std.mem.alignForward(u64, @max(@as(u64, max_h), 1), 16);
         const nv12_bytes: u64 = y_pitch * aligned_h + y_pitch * (aligned_h / 2);
+        const per_slot: u64 = @min(@max(std.mem.alignForward(u64, nv12_bytes, 4096), INITIAL_SLOT_BYTES), MAX_SLOT_BYTES);
+        return @as(u64, NUM_SLOTS) * per_slot;
+    }
+
+    /// Worst-case VRAM reservation for `VcnVisionPool` NV12 decode slots given an image stage
+    /// bound `(max_dim, max_pixels)`. Because VCN decodes the original JPEG before resizing,
+    /// each slot must hold any accepted `w <= max_dim`, `h <= max_dim`, `w * h <= max_pixels`
+    /// surface after 256 B pitch and 16 px height alignment.
+    pub fn estimatedSlotsBytesForBudget(max_dim: u32, max_pixels: u64) u64 {
+        const d: u64 = @max(@as(u64, max_dim), 1);
+        const worst_y: u64 = max_pixels + 255 * d + 15 * d + 255 * 15;
+        const nv12_bytes: u64 = (worst_y * 3 + 1) / 2;
         const per_slot: u64 = @min(@max(std.mem.alignForward(u64, nv12_bytes, 4096), INITIAL_SLOT_BYTES), MAX_SLOT_BYTES);
         return @as(u64, NUM_SLOTS) * per_slot;
     }
@@ -220,6 +232,11 @@ test "estimatedSlotsBytes scales dynamically from image dimensions" {
     try std.testing.expectEqual(@as(u64, 2 * uhd_per_slot), VcnVisionPool.estimatedSlotsBytes(3840, 2160));
     // Clamped at MAX_SLOT_BYTES (256 MiB/slot) for oversized dimensions
     try std.testing.expectEqual(@as(u64, 2 * VcnVisionPool.MAX_SLOT_BYTES), VcnVisionPool.estimatedSlotsBytes(16384, 16384));
+    // Stage-bounded 16384 max dim / 64M pixels covers 16000x4000 and 4096x16384 without reserving 2x256 MiB.
+    const budgeted = VcnVisionPool.estimatedSlotsBytesForBudget(16_384, 64 * 1024 * 1024);
+    try std.testing.expect(budgeted >= VcnVisionPool.estimatedSlotsBytes(16_000, 4_000));
+    try std.testing.expect(budgeted >= VcnVisionPool.estimatedSlotsBytes(4_096, 16_384));
+    try std.testing.expect(budgeted < 2 * VcnVisionPool.MAX_SLOT_BYTES);
 }
 
 test "decodeJpegWithCpuFallback falls back cleanly when VCN unavailable" {
