@@ -932,7 +932,7 @@ pub fn resolveAndPrepareModel(
                 }
             }
             if (opts.tokenizer_override == null) {
-                for ([_][]const u8{ "tokenizer.json", "tekken.json", "tiktoken.model" }) |tf| {
+                for ([_][]const u8{ "tokenizer.json", "tekken.json", "tiktoken.model", "tokenizer_config.json" }) |tf| {
                     if (meta.findFile(tf) != null) {
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
                     }
