@@ -52,6 +52,7 @@ pub const StageChannel = struct {
     slot_bytes: usize,
     n_slots: u32 = abi.HIX2_PP_MAX_SLOTS,
     transport: TransportKind,
+    peer_mapped: bool,
     stage_buf: hal.GpuBuf,
     dst_stage_va: u64,
     flag_buf: hal.GpuBuf,
@@ -87,6 +88,7 @@ pub const StageChannel = struct {
         const total_stage_bytes = slot_bytes * @as(usize, abi.HIX2_PP_MAX_SLOTS);
 
         var transport: TransportKind = .host_pinned;
+        var peer_mapped = false;
         var stage_buf: hal.GpuBuf = undefined;
         var flag_buf: hal.GpuBuf = undefined;
         var dst_stage_va: u64 = 0;
@@ -103,6 +105,7 @@ pub const StageChannel = struct {
                         dst_stage_va = sb.va;
                         dst_flag_va = fb.va;
                         transport = .p2p_bar;
+                        peer_mapped = true;
                         alloced_stage_and_flag = true;
                     } else if (device.enablePeerAccess(dst_dev, src_dev, sb)) |s_va| {
                         if (device.enablePeerAccess(dst_dev, src_dev, fb)) |f_va| {
@@ -111,6 +114,7 @@ pub const StageChannel = struct {
                             dst_stage_va = s_va;
                             dst_flag_va = f_va;
                             transport = .p2p_bar;
+                            peer_mapped = true;
                             alloced_stage_and_flag = true;
                         } else |_| {
                             device.freeMem(fb);
@@ -131,9 +135,27 @@ pub const StageChannel = struct {
             errdefer device.freeMem(stage_buf);
             flag_buf = try device.allocMem(dst_dev, FLAG_PAGE_BYTES, .host_pinned);
             errdefer device.freeMem(flag_buf);
-            dst_stage_va = stage_buf.va;
-            dst_flag_va = flag_buf.va;
             transport = .host_pinned;
+            if (src_dev == dst_dev) {
+                dst_stage_va = stage_buf.va;
+                dst_flag_va = flag_buf.va;
+                peer_mapped = true;
+            } else if (device.enablePeerAccess(dst_dev, src_dev, stage_buf)) |s_va| {
+                if (device.enablePeerAccess(dst_dev, src_dev, flag_buf)) |f_va| {
+                    dst_stage_va = s_va;
+                    dst_flag_va = f_va;
+                    peer_mapped = true;
+                } else |_| {
+                    // Truly isolated address space: keep VAs zero so producer GPU never writes a foreign VA.
+                    dst_stage_va = 0;
+                    dst_flag_va = 0;
+                    peer_mapped = false;
+                }
+            } else |_| {
+                dst_stage_va = 0;
+                dst_flag_va = 0;
+                peer_mapped = false;
+            }
         }
         errdefer {
             device.freeMem(flag_buf);
@@ -158,6 +180,7 @@ pub const StageChannel = struct {
             .next_stage_idx = next_stage_idx,
             .slot_bytes = slot_bytes,
             .transport = transport,
+            .peer_mapped = peer_mapped,
             .stage_buf = stage_buf,
             .dst_stage_va = dst_stage_va,
             .flag_buf = flag_buf,
@@ -191,6 +214,7 @@ pub const StageChannel = struct {
     }
 
     pub fn stageSlotVaRemote(self: *const StageChannel, seq: u32) u64 {
+        if (!self.peer_mapped or self.dst_stage_va == 0) return 0;
         return self.dst_stage_va + self.slotOffset(seq);
     }
 
@@ -199,6 +223,7 @@ pub const StageChannel = struct {
     }
 
     pub fn buildPushArgs(self: *const StageChannel, seq: u32, src_va: u64, n_bytes: u32) !abi.Hix2PpHandoffArgs {
+        if (!self.peer_mapped or self.dst_stage_va == 0 or self.dst_flag_va == 0) return error.Unsupported;
         if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
         const slot = self.slotIndex(seq);
         const dst_va = self.stageSlotVaRemote(seq);
@@ -247,6 +272,7 @@ pub const StageChannel = struct {
     }
 
     pub fn buildTokenWritebackArgs(self: *const StageChannel, seq: u32, src_tok_va: u64, n_tokens: u32) !abi.Hix2PpHandoffArgs {
+        if (!self.peer_mapped or self.dst_stage_va == 0 or self.dst_flag_va == 0) return error.Unsupported;
         const n_bytes = std.math.mul(u32, n_tokens, @sizeOf(u32)) catch return error.BufferTooSmall;
         if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
         const slot = self.slotIndex(seq);
@@ -318,8 +344,29 @@ pub const StageChannel = struct {
         n_bytes: usize,
         sig: ?*hal.Signal,
     ) !void {
+        if (!self.peer_mapped or self.dst_stage_va == 0) return error.Unsupported;
         if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
         try self.device.submitCopyAsync(q, self.stageSlotVaRemote(seq), src_va, n_bytes, sig);
+    }
+
+    /// Host-bounce copy path used when the producer GPU cannot map destination memory
+    /// at all (`!peer_mapped`). Copies from `src_buf` into coherent host-pinned staging
+    /// on the destination side via D2H and releases the doorbell word from the CPU.
+    pub fn copyViaHostStaging(
+        self: *const StageChannel,
+        seq: u32,
+        src_buf: hal.GpuBuf,
+        src_offset: usize,
+        n_bytes: usize,
+    ) !void {
+        if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
+        const stage_hp = self.stage_buf.host_ptr orelse return error.Unsupported;
+        const flag_hp = self.flag_buf.host_ptr orelse return error.Unsupported;
+        const off = self.slotOffset(seq);
+        try self.device.copyD2H(stage_hp[off .. off + n_bytes], src_buf, src_offset);
+        const foff: usize = @intCast(self.flagOffset(seq));
+        const flag_ptr: *u32 = @ptrCast(@alignCast(flag_hp + foff));
+        @atomicStore(u32, flag_ptr, seq, .release);
     }
 };
 
@@ -542,16 +589,21 @@ test "MicroBatchScheduler enforces stage overlap ordering and exact token conser
 
 const MockPpHalCtx = struct {
     allow_p2p: bool = true,
-    fail_enable_peer: bool = false,
+    fail_enable_peer_bar: bool = false,
+    fail_enable_peer_host: bool = false,
     next_va: u64 = 0x1000_0000,
     alloc_count: usize = 0,
     free_count: usize = 0,
     kernel_submits: usize = 0,
     copy_submits: usize = 0,
+    d2h_copies: usize = 0,
     last_kernel_sym: u64 = 0,
     last_flags: u32 = 0,
+    last_dst_stage_va: u64 = 0,
     last_grid_x: u32 = 0,
     last_block_x: u32 = 0,
+    host_stage_mem: [128 * 1024]u8 align(16) = @splat(0),
+    host_flag_mem: [FLAG_PAGE_BYTES]u8 align(16) = @splat(0),
 
     fn asHal(self: *MockPpHalCtx) hal.DeviceHAL {
         return .{ .ctx = self, .vtable = &vtable };
@@ -601,7 +653,11 @@ const MockPpHalCtx = struct {
         const va = self.next_va;
         self.next_va += std.mem.alignForward(usize, bytes, 4096);
         self.alloc_count += 1;
-        return .{ .va = va, .size = bytes, .handle = va, .host_ptr = null, .kind = kind, .dev_idx = dev };
+        const hp: ?[*]u8 = if (kind == .host_pinned)
+            (if (bytes == FLAG_PAGE_BYTES) &self.host_flag_mem else if (bytes <= self.host_stage_mem.len) &self.host_stage_mem else null)
+        else
+            null;
+        return .{ .va = va, .size = bytes, .handle = va, .host_ptr = hp, .kind = kind, .dev_idx = dev };
     }
     fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
         return error.Unsupported;
@@ -610,7 +666,12 @@ const MockPpHalCtx = struct {
         selfOf(ctx).free_count += 1;
     }
     fn enablePeerAccess(ctx: *anyopaque, _: u32, _: u32, buf: hal.GpuBuf) hal.Error!u64 {
-        if (selfOf(ctx).fail_enable_peer) return error.Unsupported;
+        const self = selfOf(ctx);
+        if (buf.kind == .host_pinned) {
+            if (self.fail_enable_peer_host) return error.Unsupported;
+        } else {
+            if (self.fail_enable_peer_bar) return error.Unsupported;
+        }
         return buf.va + 0x100_0000;
     }
     fn canAccessPeer(ctx: *anyopaque, _: u32, _: u32) bool {
@@ -636,6 +697,7 @@ const MockPpHalCtx = struct {
         if (ka.len == @sizeOf(abi.Hix2PpHandoffArgs)) {
             const args = std.mem.bytesToValue(abi.Hix2PpHandoffArgs, ka[0..@sizeOf(abi.Hix2PpHandoffArgs)]);
             self.last_flags = args.flags;
+            self.last_dst_stage_va = args.dst_stage_va;
         }
     }
     fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
@@ -648,7 +710,10 @@ const MockPpHalCtx = struct {
     }
     fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
     fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
-    fn copyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+    fn copyD2H(ctx: *anyopaque, dst: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {
+        selfOf(ctx).d2h_copies += 1;
+        @memset(dst, 0x5A);
+    }
     fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
         return .{ .handle_va = 1, .host_ptr = null };
     }
@@ -694,25 +759,54 @@ test "StageChannel uses P2P BAR when available and auto-falls back to host-pinne
         try t.expectEqual(mock.alloc_count, mock.free_count);
     }
 
-    // 2. Automatic host-pinned fallback when canAccessPeer() == false.
+    // 2. Host-pinned peer-mapped fallback when canAccessPeer() == false:
+    //    producer writes to peer-mapped host VA (never raw foreign dst VA).
     {
         var mock = MockPpHalCtx{ .allow_p2p = false };
         var ch = try StageChannel.init(mock.asHal(), 0, 1, 0, 1, 65536, .device_uncached, ks, false);
         try t.expectEqual(TransportKind.host_pinned, ch.transport);
+        try t.expect(ch.peer_mapped);
         try t.expectEqual(hal.MemKind.host_pinned, ch.stage_buf.kind);
+        try t.expectEqual(ch.stage_buf.va + 0x100_0000, ch.dst_stage_va);
         try ch.submitPushAct(q, 2, 0x2000_0000, 8192, opts);
         try t.expect((mock.last_flags & abi.HIX2_PP_FLAG_HOST_FALLBACK) != 0);
+        try t.expectEqual(ch.stageSlotVaRemote(2), mock.last_dst_stage_va);
+        try t.expect(mock.last_dst_stage_va != ch.stageSlotVaLocal(2));
         try ch.submitSdmaFallbackCopy(q, 2, 0x2000_0000, 8192, null);
         try t.expectEqual(@as(usize, 1), mock.copy_submits);
         ch.deinit();
         try t.expectEqual(mock.alloc_count, mock.free_count);
     }
 
-    // 3. Automatic host-pinned fallback when enablePeerAccess() fails dynamically.
+    // 3. Host-pinned peer-mapped fallback when BAR enablePeerAccess() fails dynamically.
     {
-        var mock = MockPpHalCtx{ .allow_p2p = true, .fail_enable_peer = true };
+        var mock = MockPpHalCtx{ .allow_p2p = true, .fail_enable_peer_bar = true };
         var ch = try StageChannel.init(mock.asHal(), 0, 1, 0, 1, 65536, .device_uncached, ks, false);
         try t.expectEqual(TransportKind.host_pinned, ch.transport);
+        try t.expect(ch.peer_mapped);
+        try t.expectEqual(ch.stage_buf.va + 0x100_0000, ch.dst_stage_va);
+        ch.deinit();
+        try t.expectEqual(mock.alloc_count, mock.free_count);
+    }
+
+    // 4. Isolated address space (both BAR and host-pinned peer mapping fail):
+    //    never exposes a foreign dst VA to the producer GPU; must bounce through host RAM.
+    {
+        var mock = MockPpHalCtx{ .allow_p2p = false, .fail_enable_peer_bar = true, .fail_enable_peer_host = true };
+        var ch = try StageChannel.init(mock.asHal(), 0, 1, 0, 1, 65536, .device_uncached, ks, false);
+        try t.expectEqual(TransportKind.host_pinned, ch.transport);
+        try t.expect(!ch.peer_mapped);
+        try t.expectEqual(@as(u64, 0), ch.dst_stage_va);
+        try t.expectEqual(@as(u64, 0), ch.dst_flag_va);
+        try t.expectError(error.Unsupported, ch.submitPushAct(q, 3, 0x2000_0000, 8192, opts));
+        try t.expectError(error.Unsupported, ch.submitTokenWriteback(q, 3, 0x4000_0000, 4, opts));
+        try t.expectError(error.Unsupported, ch.submitSdmaFallbackCopy(q, 3, 0x2000_0000, 8192, null));
+        const src_buf = hal.GpuBuf{ .va = 0x2000_0000, .size = 8192, .handle = 99, .host_ptr = null, .kind = .device_cached, .dev_idx = 0 };
+        try ch.copyViaHostStaging(3, src_buf, 0, 128);
+        try t.expectEqual(@as(usize, 1), mock.d2h_copies);
+        try t.expectEqual(@as(u8, 0x5A), mock.host_stage_mem[ch.slotOffset(3)]);
+        const fptr: *const u32 = @ptrCast(@alignCast(&mock.host_flag_mem[ch.flagOffset(3)]));
+        try t.expectEqual(@as(u32, 3), fptr.*);
         ch.deinit();
         try t.expectEqual(mock.alloc_count, mock.free_count);
     }
