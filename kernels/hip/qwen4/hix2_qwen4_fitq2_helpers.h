@@ -139,7 +139,7 @@ __device__ __forceinline__ void qwen4_fitq2_fused_m3_m4_row(
             if (u_rot > 1u) {
                 hix2_fwht_block_wave32_regs(uf, lane, u_rot);
                 if (u_osig != nullptr) {
-                    const uint32_t sw = u_osig[(col + (g_osig_va == u_osig_va ? k_cols : 0u)) >> 5];
+                    const uint32_t sw = u_osig[col >> 5];
                     #pragma unroll
                     for (uint32_t i = 0u; i < 4u; ++i) uf[i] = hix2_round_f16_f(hix2_apply_sign_word(uf[i], sw, col + i));
                 } else {
@@ -181,7 +181,11 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
     bool out_f32,
     uint32_t lane,
     const uint4* __restrict__ lds_xi = nullptr,
-    uint32_t lds_row_u4 = 0u) {
+    uint32_t lds_row_u4 = 0u,
+    uint32_t sk_part = 0u,
+    uint32_t s_splits = 1u,
+    float* out_acc = nullptr,
+    const uint8_t* __restrict__ lds_row_map = nullptr) {
     constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
     constexpr uint64_t kPackMask = (1ull << kPackBits) - 1ull;
     const uint32_t r_total = desc->r_total;
@@ -220,7 +224,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
     for (uint32_t m = 0u; m < MaxM; ++m) acc_f32[m] = 0.0f;
 
     #pragma unroll 1
-    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
+    for (uint32_t kb = sk_part; kb < k_blk; kb += s_splits) {
         const uint32_t kt_begin = kb * 8u;
         const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
         int32_t blk_dot[MaxM];
@@ -240,13 +244,21 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
             #pragma unroll
             for (uint32_t m0 = 0u; m0 < MaxM; m0 += kBatch) {
                 uint4 xv[kBatch];
-                if (lds_xi != nullptr) {
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < kBatch; ++j) {
-                        const uint32_t m = m0 + j;
-                        if (m < MaxM && m < m_act) xv[j] = lds_xi[m * lds_row_u4 + kt_cur];
+            if (lds_xi != nullptr) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < kBatch; ++j) {
+                    const uint32_t m = m0 + j;
+                    if (m < MaxM && m < m_act) {
+                        const uint32_t xr = IdentityRows
+                            ? m
+                            : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                        const uint32_t lr = (!IdentityRows && lds_row_map != nullptr)
+                            ? static_cast<uint32_t>(lds_row_map[xr])
+                            : xr;
+                        xv[j] = lds_xi[lr * lds_row_u4 + kt_cur];
                     }
-                } else if constexpr (IdentityRows) {
+                }
+            } else if constexpr (IdentityRows) {
                     const uint4* __restrict__ xi_p = reinterpret_cast<const uint4* __restrict__>(xi_base + kt_cur);
                     #pragma unroll
                     for (uint32_t j = 0u; j < kBatch; ++j) {
@@ -288,21 +300,26 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
         }
     }
 
-    const float s_row = eff_scale_p[col];
-    uint32_t out_stride_v = out_stride;
-    asm volatile("" : "+v"(out_stride_v));
-    #pragma unroll
-    for (uint32_t m = 0u; m < MaxM; ++m) {
-        if (m < m_act) {
-            const uint32_t orow = IdentityRows
-                ? m
-                : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
-            const uint64_t dst_i = static_cast<uint64_t>(orow) * out_stride_v + out_off + col;
-            const float prod = acc_f32[m] * s_row;
-            if (out_f32) {
-                reinterpret_cast<G_PTR(float)>(out_va)[dst_i] = prod;
-            } else {
-                reinterpret_cast<G_PTR(uint16_t)>(out_va)[dst_i] = hix2_f2h_bits(prod);
+    if (s_splits > 1u && out_acc != nullptr) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < MaxM; ++m) out_acc[m] = acc_f32[m];
+    } else {
+        const float s_row = eff_scale_p[col];
+        uint32_t out_stride_v = out_stride;
+        asm volatile("" : "+v"(out_stride_v));
+        #pragma unroll
+        for (uint32_t m = 0u; m < MaxM; ++m) {
+            if (m < m_act) {
+                const uint32_t orow = IdentityRows
+                    ? m
+                    : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
+                const uint64_t dst_i = static_cast<uint64_t>(orow) * out_stride_v + out_off + col;
+                const float prod = acc_f32[m] * s_row;
+                if (out_f32) {
+                    reinterpret_cast<G_PTR(float)>(out_va)[dst_i] = prod;
+                } else {
+                    reinterpret_cast<G_PTR(uint16_t)>(out_va)[dst_i] = hix2_f2h_bits(prod);
+                }
             }
         }
     }
