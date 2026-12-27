@@ -439,7 +439,7 @@ pub const MicroBatchScheduler = struct {
         else blk: {
             if (total_tokens >= pp_world * DEFAULT_MICRO_CHUNK) break :blk DEFAULT_MICRO_CHUNK;
             if (total_tokens >= pp_world) {
-                const target = (total_tokens + pp_world - 1) / pp_world;
+                const target = total_tokens / pp_world;
                 break :blk @max(@as(u32, 1), @min(DEFAULT_MICRO_CHUNK, target));
             }
             break :blk total_tokens;
@@ -531,6 +531,7 @@ test "MicroBatchScheduler enforces stage overlap ordering and exact token conser
         .{ .total = 1000, .pp = 3, .req_chunk = 512 },
         .{ .total = 1000, .pp = 3, .req_chunk = 0 }, // auto ensures K >= PP
         .{ .total = 4096, .pp = 4, .req_chunk = 0 },
+        .{ .total = 10, .pp = 6, .req_chunk = 0 }, // floor ensures num_chunks >= pp_world
         .{ .total = 2, .pp = 3, .req_chunk = 0 }, // prompt shorter than PP
     };
 
