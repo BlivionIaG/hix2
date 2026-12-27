@@ -1691,6 +1691,18 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_qwen4_decode_megakernel_fitq2",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_decode_megakernel_fitq2_tp",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_verify_megakernel.hip", "qwen4_verify_megakernel", isa_audit_step, &.{
         .{

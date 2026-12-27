@@ -304,11 +304,62 @@ pub const Qwen4Engine = struct {
         @hasField(megakernel.BuildConfig, "quant_format") or
         @hasField(megakernel.BuildConfig, "is_v6") or
         @hasField(megakernel.LayerBuildInput, "is_v6");
+    pub const MEGA_SUPPORTS_FITQ2: bool = @hasDecl(megakernel, "SUPPORTS_FITQ2");
+
+    const FITQ2_MEGA_V4_MASK: u32 =
+        (((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75) |
+        (((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5);
 
     pub fn supportsQuantForMegakernel(mc: *const model_config.ModelConfig) bool {
         if (mc.quant_format == .hi2_v5_0) return true;
         if (MEGA_SUPPORTS_HI2_V6 and mc.quant_format.isHi2V6()) return true;
+        if (MEGA_SUPPORTS_FITQ2 and mc.quant_format == .fitq) return true;
         return false;
+    }
+
+    fn fitq2HandleMegaEligible(vh: *const types.V5WeightHandle) bool {
+        if (!vh.isFitq2()) return false;
+        const d = vh.fitq_desc0;
+        if (d.rot_in > 128 or d.rot_out > 128) return false;
+        if ((d.k_cols & 127) != 0 or (d.r_total & 15) != 0) return false;
+        if (d.k_cols == 0 or d.r_total == 0) return false;
+        const mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(d.code));
+        if ((mask & ~FITQ2_MEGA_V4_MASK) != 0) return false;
+        return true;
+    }
+
+    fn supportsFitq2Megakernel(self: *const Qwen4Engine) bool {
+        if (!MEGA_SUPPORTS_FITQ2 or self.w.mc.quant_format != .fitq) return true;
+        if (!fitq2HandleMegaEligible(&self.w.lm_head)) return false;
+        const max_k_blk: u64 = (@as(u64, @max(self.w.mc.hidden_size, @max(self.w.mc.intermediate_size, self.w.mc.shared_expert_intermediate_size))) + 127) / 128;
+        const h_blk: u64 = (@as(u64, self.w.mc.hidden_size) + 127) / 128;
+        const top_k: u64 = @max(@as(u64, 1), @as(u64, self.w.mc.activeMoeTopk()));
+        const rk0 = self.scratch;
+        if (rk0.x_sc.size < top_k * 2 * max_k_blk * 4) return false;
+        if (rk0.aux_x_sc_0.size < 2 * h_blk * 4) return false;
+        if (rk0.aux_x_sc_1.size < 2 * h_blk * 4) return false;
+        if (rk0.sh_x_sc.size < 2 * max_k_blk * 4) return false;
+        for (self.w.layers) |*lw| {
+            switch (lw.attn) {
+                .gdn => |*gw| {
+                    if (!fitq2HandleMegaEligible(&gw.qkv)) return false;
+                    if (!fitq2HandleMegaEligible(&gw.z)) return false;
+                    if (!fitq2HandleMegaEligible(&gw.out)) return false;
+                },
+                .qsa => |*qw| {
+                    if (!fitq2HandleMegaEligible(&qw.q)) return false;
+                    if (!fitq2HandleMegaEligible(&qw.k)) return false;
+                    if (!fitq2HandleMegaEligible(&qw.v)) return false;
+                    if (!fitq2HandleMegaEligible(&qw.o)) return false;
+                },
+            }
+            if (!fitq2HandleMegaEligible(&lw.moe.w13)) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.w2)) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.sh_gate)) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.sh_up)) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.sh_down)) return false;
+        }
+        return true;
     }
 
     pub fn megaWorkerAt(self: *Qwen4Engine, r: usize) *megakernel.Qwen4MegaWorker {
@@ -344,6 +395,7 @@ pub const Qwen4Engine = struct {
             lm_head_mega_ok and
             (self.tp_world == 1 or (MEGA_SUPPORTS_TP and self.tp_group != null)) and
             supportsQuantForMegakernel(&self.w.mc) and
+            self.supportsFitq2Megakernel() and
             self.w.mc.activeMoeTopk() <= top_k_cap and
             self.w.expert_pager == null and
             self.qsa_ws == null and
@@ -442,6 +494,7 @@ pub const Qwen4Engine = struct {
             break :blk_m8 true;
         };
         return self.verify_mega_worker != null and
+            !self.w.lm_head.isFitq2() and
             self.supportsMegakernelModel() and
             self.cfg.max_chunk >= m_tokens and
             m_tokens <= max_m and
@@ -1430,7 +1483,8 @@ pub const Qwen4Engine = struct {
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;
-        const is_v6 = mc.quant_format.isHi2V6();
+        const is_fitq2 = self.w.lm_head.isFitq2();
+        const is_v6 = (!is_fitq2) and mc.quant_format.isHi2V6();
         const is_tp = (self.tp_world > 1);
         errdefer self.deinitMegaWorkers(true);
 
@@ -1570,7 +1624,9 @@ pub const Qwen4Engine = struct {
                 .{ 0, 0 };
             const p2p_va: u64 = if (self.tp_group) |*tg| tg.state_vas[r] else 0;
 
-            const mega_k = if (is_tp)
+            const mega_k = if (is_fitq2)
+                (if (is_tp) rk.k.decode_megakernel_fitq2_tp else rk.k.decode_megakernel_fitq2)
+            else if (is_tp)
                 (if (is_v6)
                     (if (mega_prof) rk.k.decode_megakernel_v6_tp_prof else rk.k.decode_megakernel_v6_tp)
                 else
@@ -1659,6 +1715,7 @@ pub const Qwen4Engine = struct {
                     .slot_layer_states = sls_in,
                     .scratch = scratch_in,
                     .is_v6 = is_v6,
+                    .is_fitq2 = is_fitq2,
                     .moe_ep = sh.moe_ep,
                     .tp_world = self.tp_world,
                     .tp_rank = @intCast(r),
@@ -1693,7 +1750,7 @@ pub const Qwen4Engine = struct {
                 if (self.mtp) |*mt| (mt.max_draft_cap > 5) else false;
             const req_verify_m: usize = if (primary_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
-            if (has_verify_spec and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6)) {
+            if (!is_fitq2 and has_verify_spec and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6)) {
                 var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
                 bank_sls[0] = sls_in;
                 var bank_alloced: usize = 1;
