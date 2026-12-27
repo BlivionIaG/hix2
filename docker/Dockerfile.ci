@@ -74,6 +74,7 @@ RUN ln -s clang-24 /opt/rocm/core-10.2/lib/llvm/bin/clang \
     'exec /opt/rocm/core-10.2/lib/llvm/bin/clang-24 "$@"' \
     > /usr/bin/clang \
  && chmod 0755 /usr/bin/clang \
+ && ln -s /opt/rocm/core-10.2/lib/llvm/bin/clang++ /usr/bin/clang++ \
  && ln -s lld /opt/rocm/core-10.2/lib/llvm/bin/ld.lld \
  && ln -s llvm-readobj /opt/rocm/core-10.2/lib/llvm/bin/llvm-readelf \
  && ln -s libLLVM.so.24.0git /opt/rocm/core-10.2/lib/llvm/lib/libLLVM.so \
