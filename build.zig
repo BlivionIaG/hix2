@@ -1198,6 +1198,48 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{ "v_perm_b32", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_qwen4_hi2v7_moe_gemv_pair_sk4",
+            .max_vgprs = "72",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_plain8_u4_m1",
+            .max_vgprs = "32",
+            .max_sgprs = "64",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_plain8_sk4_m1",
+            .max_vgprs = "32",
+            .max_sgprs = "64",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_plain8_sk8_m1",
+            .max_vgprs = "32",
+            .max_sgprs = "64",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_plain8_sk4_m4",
+            .max_vgprs = "40",
+            .max_sgprs = "64",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_plain8_sk4_m8",
+            .max_vgprs = "48",
+            .max_sgprs = "64",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/vocab_head.hip", "vocab_head", isa_audit_step, &.{
         .{
