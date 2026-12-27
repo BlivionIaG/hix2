@@ -1468,14 +1468,7 @@ void hix2_qwen4_hc_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
                 const uint4 v1 = w1[p];
                 const uint4 v2 = w2[p];
                 const uint4 v3 = w3[p];
-                d0 = hix2_dot2_u32(xv.x, v0.x, d0); d0 = hix2_dot2_u32(xv.y, v0.y, d0);
-                d0 = hix2_dot2_u32(xv.z, v0.z, d0); d0 = hix2_dot2_u32(xv.w, v0.w, d0);
-                d1 = hix2_dot2_u32(xv.x, v1.x, d1); d1 = hix2_dot2_u32(xv.y, v1.y, d1);
-                d1 = hix2_dot2_u32(xv.z, v1.z, d1); d1 = hix2_dot2_u32(xv.w, v1.w, d1);
-                d2 = hix2_dot2_u32(xv.x, v2.x, d2); d2 = hix2_dot2_u32(xv.y, v2.y, d2);
-                d2 = hix2_dot2_u32(xv.z, v2.z, d2); d2 = hix2_dot2_u32(xv.w, v2.w, d2);
-                d3 = hix2_dot2_u32(xv.x, v3.x, d3); d3 = hix2_dot2_u32(xv.y, v3.y, d3);
-                d3 = hix2_dot2_u32(xv.z, v3.z, d3); d3 = hix2_dot2_u32(xv.w, v3.w, d3);
+                hix2_dot_u4_quad_f16(xv, v0, v1, v2, v3, d0, d1, d2, d3);
             }
             hix2_wave_sum4_f32(d0, d1, d2, d3);
             if (lane == 0u) {
@@ -3166,15 +3159,23 @@ void hix2_qwen4_hc_inj_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     G_CPTR(uint16_t) w_base = reinterpret_cast<G_CPTR(uint16_t)>(args.inj_w_va);
     G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(args.hc_inj_out_va);
 
+    auto unpack_i8x8 = [](const uint4& av, uint4& lo, uint4& hi) __attribute__((always_inline)) {
+        lo = make_uint4(
+            qwen4_i8x2_to_h2(av.x),
+            qwen4_i8x2_to_h2(av.x >> 16),
+            qwen4_i8x2_to_h2(av.y),
+            qwen4_i8x2_to_h2(av.y >> 16));
+        hi = make_uint4(
+            qwen4_i8x2_to_h2(av.z),
+            qwen4_i8x2_to_h2(av.z >> 16),
+            qwen4_i8x2_to_h2(av.w),
+            qwen4_i8x2_to_h2(av.w >> 16));
+    };
     auto dot_av_w = [&](const uint4& av, const uint4& w0, const uint4& w1, float& a) __attribute__((always_inline)) {
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.x), w0.x, a);
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.x >> 16), w0.y, a);
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.y), w0.z, a);
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.y >> 16), w0.w, a);
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.z), w1.x, a);
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.z >> 16), w1.y, a);
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.w), w1.z, a);
-        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.w >> 16), w1.w, a);
+        uint4 a0, a1;
+        unpack_i8x8(av, a0, a1);
+        a = hix2_dot_u4_split_f16(a0, w0, a);
+        a = hix2_dot_u4_split_f16(a1, w1, a);
     };
 
     if (two_rows && vec16) {
@@ -3192,13 +3193,21 @@ void hix2_qwen4_hc_inj_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
         for (uint32_t i = lane; i < nk16; i += 32u) {
             const uint4 av0 = a0[i];
             const uint4 av1 = has1 ? a1[i] : av0;
+            uint4 a0_lo, a0_hi, a1_lo, a1_hi;
+            unpack_i8x8(av0, a0_lo, a0_hi);
+            if (has1) unpack_i8x8(av1, a1_lo, a1_hi);
             #pragma unroll
             for (uint32_t c = 0u; c < 4u; ++c) {
                 if (c < HC) {
                     const uint4 w0 = w16[static_cast<uint64_t>(c) * w_stride16 + i * 2u + 0u];
                     const uint4 w1 = w16[static_cast<uint64_t>(c) * w_stride16 + i * 2u + 1u];
-                    dot_av_w(av0, w0, w1, acc0[c]);
-                    if (has1) dot_av_w(av1, w0, w1, acc1[c]);
+                    if (has1) {
+                        hix2_dot_u4_pair_f16(a0_lo, w0, acc0[c], a1_lo, w0, acc1[c]);
+                        hix2_dot_u4_pair_f16(a0_hi, w1, acc0[c], a1_hi, w1, acc1[c]);
+                    } else {
+                        acc0[c] = hix2_dot_u4_split_f16(a0_lo, w0, acc0[c]);
+                        acc0[c] = hix2_dot_u4_split_f16(a0_hi, w1, acc0[c]);
+                    }
                 }
             }
         }

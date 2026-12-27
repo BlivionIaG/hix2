@@ -441,22 +441,12 @@ __device__ __forceinline__ void dense_gemv_f16_lds(
                 const uint4 xv1 = xs4[p + lane + 32u];
                 const uint4 wv0 = hix2_load_u4_slc(&w4[p + lane]);
                 const uint4 wv1 = hix2_load_u4_slc(&w4[p + lane + 32u]);
-                s0 = hix2_dot2_u32(xv0.x, wv0.x, s0);
-                s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
-                s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
-                s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
-                s1 = hix2_dot2_u32(xv1.x, wv1.x, s1);
-                s1 = hix2_dot2_u32(xv1.y, wv1.y, s1);
-                s1 = hix2_dot2_u32(xv1.z, wv1.z, s1);
-                s1 = hix2_dot2_u32(xv1.w, wv1.w, s1);
+                hix2_dot_u4_pair_f16(xv0, wv0, s0, xv1, wv1, s1);
             }
             for (; p + lane < n_v4; p += 32u) {
                 const uint4 xv = xs4[p + lane];
                 const uint4 wv = hix2_load_u4_slc(&w4[p + lane]);
-                s0 = hix2_dot2_u32(xv.x, wv.x, s0);
-                s0 = hix2_dot2_u32(xv.y, wv.y, s0);
-                s0 = hix2_dot2_u32(xv.z, wv.z, s0);
-                s0 = hix2_dot2_u32(xv.w, wv.w, s0);
+                s0 = hix2_dot_u4_split_f16(xv, wv, s0);
             }
             const float acc = hix2_wave_sum_f32(s0 + s1);
             if (lane == 0u) out_p[r] = hix2_f2h_bits(acc);
@@ -690,22 +680,12 @@ __device__ __forceinline__ void dense_gemm_f16_lds_m(
                     const uint4 xv1 = xs4[p + lane + 32u];
                     const uint4 wv0 = hix2_load_u4_slc(&w4[p + lane]);
                     const uint4 wv1 = hix2_load_u4_slc(&w4[p + lane + 32u]);
-                    s0 = hix2_dot2_u32(xv0.x, wv0.x, s0);
-                    s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
-                    s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
-                    s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
-                    s1 = hix2_dot2_u32(xv1.x, wv1.x, s1);
-                    s1 = hix2_dot2_u32(xv1.y, wv1.y, s1);
-                    s1 = hix2_dot2_u32(xv1.z, wv1.z, s1);
-                    s1 = hix2_dot2_u32(xv1.w, wv1.w, s1);
+                    hix2_dot_u4_pair_f16(xv0, wv0, s0, xv1, wv1, s1);
                 }
                 if (p + lane < n_v4) {
                     const uint4 xv = xs4[p + lane];
                     const uint4 wv = hix2_load_u4_slc(&w4[p + lane]);
-                    s0 = hix2_dot2_u32(xv.x, wv.x, s0);
-                    s0 = hix2_dot2_u32(xv.y, wv.y, s0);
-                    s0 = hix2_dot2_u32(xv.z, wv.z, s0);
-                    s0 = hix2_dot2_u32(xv.w, wv.w, s0);
+                    s0 = hix2_dot_u4_split_f16(xv, wv, s0);
                 }
                 const float acc = hix2_wave_sum_f32(s0 + s1);
                 if (lane == 0u) out_p[static_cast<uint64_t>(t) * r_stride + r_tok_off + r] = hix2_f2h_bits(acc);
