@@ -1210,8 +1210,8 @@ pub const Qwen4VerifyMegaWorker = struct {
         const qsa_m8_k = if (profile_enabled and cfg.qsa_slice_prof_m8_k.symbol_ptr != 0) cfg.qsa_slice_prof_m8_k else cfg.qsa_slice_m8_k;
         const lm_m8_k = if (profile_enabled and cfg.lm_slice_prof_m8_k.symbol_ptr != 0) cfg.lm_slice_prof_m8_k else cfg.lm_slice_m8_k;
         const moe_m8_k = if (profile_enabled and cfg.moe_layer_prof_m8_k.symbol_ptr != 0) cfg.moe_layer_prof_m8_k else cfg.moe_layer_m8_k;
-        const has_m8_dual = (cfg.verify_m8_k.symbol_ptr != 0);
-        const has_specialized_m8 = has_m8_dual and gdn_m8_k.symbol_ptr != 0 and qsa_m8_k.symbol_ptr != 0 and lm_m8_k.symbol_ptr != 0;
+        const has_specialized_m8 = gdn_m8_k.symbol_ptr != 0 and qsa_m8_k.symbol_ptr != 0 and lm_m8_k.symbol_ptr != 0;
+        const has_m8_dual = (cfg.verify_m8_k.symbol_ptr != 0) or (split_verify and use_specialized and has_specialized_m8 and moe_m8_k.symbol_ptr != 0);
         const split_verify_m8 = split_verify and has_m8_dual and
             ((use_specialized and has_specialized_m8) or (!use_specialized and cfg.attn_slice_m8_k.symbol_ptr != 0)) and
             moe_m8_k.symbol_ptr != 0;
@@ -1726,7 +1726,11 @@ pub const Qwen4VerifyMegaWorker = struct {
             const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.done_seq))), .acquire);
             if (cur >= seq) break;
             if ((spin_i & 255) == 0 and (nowNs() - t0) > 10_000_000_000) {
-                if (self.readBarrierAbort()) return error.BarrierAborted;
+                const ab = self.readBarrierAbort();
+                std.log.err("verify_mega waitStep timeout: dev={d} seq={d} done_seq={d} cmd={d} status={d} m={d} slot={d} pos={d} abort={}", .{
+                    self.dev_idx, seq, cur, pkt.cmd, pkt.status, pkt.m_tokens, pkt.slot_idx, pkt.pos_start, ab,
+                });
+                if (ab) return error.BarrierAborted;
                 return error.Timeout;
             }
             spin_i +%= 1;
