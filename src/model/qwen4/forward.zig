@@ -410,7 +410,7 @@ pub fn submitV5FwhtQuant(
     if (vh.isV7()) {
         const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
         const m7 = vh.v7_mat0 orelse return error.MissingHi2V7Mat;
-        try hi2_v7_loader.launchFwhtQuantI8(
+        try hi2_v7_loader.launchFwhtQuantI8WithColOff(
             self.device,
             rk.q,
             kv7,
@@ -421,6 +421,7 @@ pub fn submitV5FwhtQuant(
             m_tokens,
             m7.cols,
             m7.rot_in,
+            m7.col_off,
             m7.col_seed,
             opts,
         );
@@ -2175,7 +2176,7 @@ fn advanceSharedExpertEx(
                     };
                     try self.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
                 }
-                try hi2_v7_loader.launchFwhtQuantI8(
+                try hi2_v7_loader.launchFwhtQuantI8WithColOff(
                     self.device,
                     rk.q,
                     kv7,
@@ -2186,6 +2187,7 @@ fn advanceSharedExpertEx(
                     m,
                     sh_inter,
                     m7.rot_in,
+                    m7.col_off,
                     m7.col_seed,
                     opts,
                 );
@@ -2597,12 +2599,14 @@ pub fn canUseGroupedHi2V7Moe(
     if (p_usize * @as(usize, H) * @sizeOf(u16) > rk.scratch.r_out.size) return false;
 
     for (e13_list) |m13| {
+        if (m13.desc_va == 0) continue; // non-local EP expert
         if (!hi2_v7_loader.isGpuDirectCodec(m13.uniform_cid)) return false;
         if ((m13.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) return false;
         if (m13.rot_out != 1) return false;
         if (!validGroupedHi2V7RotIn(m13)) return false;
     }
     for (e2_list) |m2| {
+        if (m2.desc_va == 0) continue; // non-local EP expert
         if (!hi2_v7_loader.isGpuDirectCodec(m2.uniform_cid)) return false;
         if ((m2.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) return false;
         if (m2.k_out != 0) return false;
@@ -2754,6 +2758,7 @@ fn submitRoutedMoeHi2V7(
         const mats = try resolveHi2V7ExpertMats(rk, lw, raw_eid);
         const e13 = mats.e13;
         const e2 = mats.e2;
+        if (e13.desc_va == 0 or e2.desc_va == 0) continue; // non-local EP expert
         const x_raw_va = blk_in_va + @as(u64, t) * @as(u64, H) * 2;
         const out_p_va = r_out_va + @as(u64, p) * @as(u64, H) * 2;
 

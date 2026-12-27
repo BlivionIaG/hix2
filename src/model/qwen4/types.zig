@@ -1984,7 +1984,7 @@ pub const Qwen4ShardingPlan = struct {
 
     pub fn resolveAllowMoeEp(mc: *const model_config.ModelConfig, tp_world: u32) bool {
         if (tp_world <= 1) return false;
-        if (!mc.quant_format.isHi2V6() and !mc.quant_format.isFitq()) return false;
+        if (!mc.quant_format.isHi2V6() and !mc.quant_format.isHi2V7() and !mc.quant_format.isFitq()) return false;
         if (mc.n_routed_experts == 0 or (mc.n_routed_experts % tp_world) != 0) return false;
         if (std.c.getenv("HIX2_QWEN4_MOE_EP")) |raw| {
             if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) return false;
@@ -2061,7 +2061,7 @@ pub const Qwen4ShardingPlan = struct {
         }
 
         const moe_ep = opts.allow_moe_ep and (tp_world > 1) and
-            (mc.quant_format.isHi2V6() or mc.quant_format.isFitq()) and
+            (mc.quant_format.isHi2V6() or mc.quant_format.isHi2V7() or mc.quant_format.isFitq()) and
             (mc.n_routed_experts > 0) and ((mc.n_routed_experts % tp_world) == 0);
         const moe_ep_world: u32 = if (moe_ep) tp_world else 1;
         const moe_ep_rank: u32 = if (moe_ep) tp_rank else 0;
