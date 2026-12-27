@@ -2,7 +2,8 @@
 # Pipeline-Parallel Handoff, Stage-DAG & Balanced `TP=N` Sharding Proofs
 
 Formalizes and proves the multi-GPU pipeline-parallel handoff and tensor-parallel
-sharding invariants in `hix2`:
+sharding invariants in `hix2` (`abi/common/hix2_pp_abi.h`,
+`kernels/hip/common/p2p_pp_handoff.hip`, `src/hal/p2p_pp.zig`, `src/sched/pp_plan.zig`):
 1. Monotone 32-bit wraparound sequence ordering `ppSeqBefore` (`BitVec 32`),
    non-zero initial sequence `ppSeqInit = 1`, and double-buffered slot non-aliasing
    (`ppSlot seq = seq % 2`, including across `0xFFFFFFFF -> 0x00000000` wraparound).

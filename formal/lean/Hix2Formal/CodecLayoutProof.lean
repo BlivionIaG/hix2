@@ -669,7 +669,7 @@ theorem wpad17_tiled_idx_injective {tile1 tile2 row1 row2 word1 word2 : Nat}
     tile1 = tile2 ∧ row1 = row2 ∧ word1 = word2 :=
   w4a4_lds_tiled_idx_injective hRow1 hRow2 hWord1 hWord2 hEq
 
-/-! ### 4b. Upcoming RDNA3 `WPAD = 20` 16B-Aligned Layout (`#388`) -/
+/-! ### 4b. Active RDNA3 `WPAD = 20` 16B-Aligned Layout (`#388`, `ds_load_b128`) -/
 
 /-- Padded row stride in `uint32_t` words (`16` payload words + `4` padding words = `80 B`). -/
 def wpad20 : Nat := 20
@@ -769,7 +769,7 @@ theorem wpad17_staging_constants :
     w4a4LdsTileBytes w4a4BM wpad17 + w4a4LdsTileBytes w4a4BN wpad17 ≤ lds32KiBBytes := by
   decide
 
-/-- Upcoming RDNA3 `WPAD = 20` staging sizes for `hix2_w4a4_gemm_64x128` (`BM=64`, `BN=128`). -/
+/-- Active RDNA3 `WPAD = 20` staging sizes for `hix2_w4a4_gemm_64x128` (`BM=64`, `BN=128`). -/
 theorem wpad20_staging_constants :
     w4a4LdsTileWords w4a4BM wpad20 = 1280 ∧
     w4a4LdsTileBytes w4a4BM wpad20 = 5120 ∧

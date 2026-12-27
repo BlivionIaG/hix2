@@ -44,6 +44,6 @@ Zero-runtime, zero-Mathlib Lean 4 (`v4.36.0`) formal verification suite for `hix
   `VramBudgetArbiter` per-class `VramLedger` grant/release/`grantWithReclaim` conservation invariants
 - `Hix2Formal.CodecLayout`: `HI2 v7` / `FITQ 2.0` `input_major` AoS & uniform SoA bijections,
   Tier-1 `K_out` strictly ascending index uniqueness, signed `int4` 8-nibble `BitVec 32`
-  pack/unpack bijection, and parameterized `W4A4` LDS tile addressing (active `WPAD=17`
-  bank-conflict-free + upcoming RDNA3 `WPAD=20` 16B-aligned)
+  pack/unpack bijection, and parameterized `W4A4` LDS tile addressing (`WPAD=17`
+  bank-conflict-free + RDNA3 `WPAD=20` 16B-aligned, `BM=64`/`BN=128` staging)
 -/
