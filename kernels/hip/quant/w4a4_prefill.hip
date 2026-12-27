@@ -105,6 +105,50 @@ struct W4a4Tile64x128 {
     };
     float acc[8][4];
 
+    __device__ __forceinline__ static void load_scales(
+        ScaleSmem& sc,
+        uint32_t tid,
+        uint32_t row0,
+        uint32_t tok0,
+        uint32_t k0,
+        uint32_t M,
+        uint32_t ns,
+        uint32_t groups,
+        G_CPTR(uint16_t) ws_g,
+        G_CPTR(int16_t) sumq_g,
+        G_CPTR(float) sa_g,
+        G_CPTR(float) zp_g) {
+        for (uint32_t idx = tid; idx < 128u * CG; idx += 256u) {
+            const uint32_t lr = idx >> 2;
+            const uint32_t gg = idx & 3u;
+            const uint32_t row = row0 + lr;
+            const uint32_t g = (k0 >> 2) + gg;
+            float ws = 0.0f;
+            int16_t sq = 0;
+            if (row < ns && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
+                ws = hix2_h_bits2f(ws_g[gi]);
+                sq = sumq_g[gi];
+            }
+            sc.ws[lr * CG + gg] = ws;
+            sc.sq[lr * CG + gg] = sq;
+        }
+        for (uint32_t idx = tid; idx < 64u * CG; idx += 256u) {
+            const uint32_t lt = idx >> 2;
+            const uint32_t gg = idx & 3u;
+            const uint32_t tok = tok0 + lt;
+            const uint32_t g = (k0 >> 2) + gg;
+            float as = 0.0f, az = 0.0f;
+            if (tok < M && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
+                as = sa_g[gi];
+                az = zp_g[gi];
+            }
+            sc.as[lt * CG + gg] = as;
+            sc.zp[lt * CG + gg] = az;
+        }
+    }
+
     __device__ __forceinline__ void init(uint32_t, uint32_t) {
         #pragma unroll
         for (uint32_t t = 0u; t < 8u; ++t)
@@ -200,6 +244,50 @@ struct W4a4Tile64x128<true> {
     uint32_t wm;
     uint32_t wn;
     float acc[2][2][8];
+
+    __device__ __forceinline__ static void load_scales(
+        ScaleSmem& sc,
+        uint32_t tid,
+        uint32_t row0,
+        uint32_t tok0,
+        uint32_t k0,
+        uint32_t M,
+        uint32_t ns,
+        uint32_t groups,
+        G_CPTR(uint16_t) ws_g,
+        G_CPTR(int16_t) sumq_g,
+        G_CPTR(float) sa_g,
+        G_CPTR(float) zp_g) {
+        for (uint32_t idx = tid; idx < 128u * CG; idx += 256u) {
+            const uint32_t lr = idx >> 2;
+            const uint32_t gg = idx & 3u;
+            const uint32_t row = row0 + lr;
+            const uint32_t g = (k0 >> 2) + gg;
+            float ws = 0.0f;
+            float wsq = 0.0f;
+            if (row < ns && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
+                ws = hix2_h_bits2f(ws_g[gi]);
+                wsq = ws * static_cast<float>(sumq_g[gi]);
+            }
+            sc.ws[gg][lr] = ws;
+            sc.wsq[gg][lr] = wsq;
+        }
+        {
+            const uint32_t lt = tid >> 2;
+            const uint32_t gg = tid & 3u;
+            const uint32_t tok = tok0 + lt;
+            const uint32_t g = (k0 >> 2) + gg;
+            float as = 0.0f, az = 0.0f;
+            if (tok < M && g < groups) {
+                const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
+                as = sa_g[gi];
+                az = zp_g[gi];
+            }
+            sc.as[gg][lt] = as;
+            sc.zp[gg][lt] = az;
+        }
+    }
 
     __device__ __forceinline__ void init(uint32_t wave, uint32_t) {
         wm = wave >> 2;
@@ -506,67 +594,7 @@ void hix2_w4a4_gemm_64x128(Hix2W4a4GemmArgs p) {
                 sa[lt * APAD + cw] = (tok < p.M && k0 + cw < k_words) ? aq[static_cast<uint64_t>(tok) * k_words + k0 + cw] : 0u;
             }
         }
-        if constexpr (W4a4Tile64x128<>::kGroupMajorScales) {
-            for (uint32_t idx = tid; idx < BN * CG; idx += 256u) {
-                const uint32_t lr = idx >> 2;
-                const uint32_t gg = idx & 3u;
-                const uint32_t row = row0 + lr;
-                const uint32_t g = (k0 >> 2) + gg;
-                float ws = 0.0f;
-                float wsq = 0.0f;
-                if (row < p.ns && g < groups) {
-                    const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
-                    ws = hix2_h_bits2f(ws_g[gi]);
-                    wsq = ws * static_cast<float>(sumq_g[gi]);
-                }
-                sc_smem.ws[gg][lr] = ws;
-                sc_smem.wsq[gg][lr] = wsq;
-            }
-            {
-                const uint32_t lt = tid >> 2;
-                const uint32_t gg = tid & 3u;
-                const uint32_t tok = tok0 + lt;
-                const uint32_t g = (k0 >> 2) + gg;
-                float as = 0.0f, az = 0.0f;
-                if (tok < p.M && g < groups) {
-                    const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
-                    as = sa_g[gi];
-                    az = zp_g[gi];
-                }
-                sc_smem.as[gg][lt] = as;
-                sc_smem.zp[gg][lt] = az;
-            }
-        } else {
-            for (uint32_t idx = tid; idx < BN * CG; idx += 256u) {
-                const uint32_t lr = idx >> 2;
-                const uint32_t gg = idx & 3u;
-                const uint32_t row = row0 + lr;
-                const uint32_t g = (k0 >> 2) + gg;
-                float ws = 0.0f;
-                int16_t sq = 0;
-                if (row < p.ns && g < groups) {
-                    const uint64_t gi = static_cast<uint64_t>(row) * groups + g;
-                    ws = hix2_h_bits2f(ws_g[gi]);
-                    sq = sumq_g[gi];
-                }
-                sc_smem.ws[lr * CG + gg] = ws;
-                sc_smem.sq[lr * CG + gg] = sq;
-            }
-            for (uint32_t idx = tid; idx < BM * CG; idx += 256u) {
-                const uint32_t lt = idx >> 2;
-                const uint32_t gg = idx & 3u;
-                const uint32_t tok = tok0 + lt;
-                const uint32_t g = (k0 >> 2) + gg;
-                float as = 0.0f, az = 0.0f;
-                if (tok < p.M && g < groups) {
-                    const uint64_t gi = static_cast<uint64_t>(tok) * groups + g;
-                    as = sa_g[gi];
-                    az = zp_g[gi];
-                }
-                sc_smem.as[lt * CG + gg] = as;
-                sc_smem.zp[lt * CG + gg] = az;
-            }
-        }
+        W4a4Tile64x128<>::load_scales(sc_smem, tid, row0, tok0, k0, p.M, p.ns, groups, ws_g, sumq_g, sa_g, zp_g);
         __syncthreads();
 
         const uint32_t ng = (k_words - k0 >= CH) ? CG : ((k_words - k0) >> 2);
