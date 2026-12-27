@@ -7,7 +7,8 @@ Serves text, vision, video, audio, speech, context-pruning, and decision models 
 
 - **No ROCm runtime:** Talks directly to Linux `/dev/kfd` and ships as a `17 MB` static binary or `28.9 MB` distroless image.
 - **Fast native execution:** Ahead-of-time Wave32 `HIX2-KIR` kernels, persistent decode megakernels, zero-eager AQL graphs, P2P `TP=1, 2, 4, 8`, and Metal 4 / NAX (`M4 Pro`, `M5 Ultra`).
-- **Quantization & speculation:** `HI2 v4.1/v5/v6/v7` (`HI2BLOB7`), `FITQ` / `FITQ 2.0`, `TrellisMX`, `EXLR8 v5` (runtime kernels & overlay validator), `GGUF`, `HI4 v0`, plus `MTP`, `DFlash-2`, `DSpark`, and `SoloSpec` + `LiteTree`.
+- **Quantization:** `HI2 v4.1/v5/v6/v7` (`HI2BLOB7`), `FITQ` / `FITQ 2.0`, `TrellisMX`, `EXLR8 v5` (runtime kernels & overlay validator), `GGUF`, and `HI4 v0`.
+- **Speculation:** `MTP`, `DFlash-2`, `DSpark`, and `SoloSpec` + `LiteTree`.
 - **Caching, steering & hardware media:** RadixTree prefix caching, clean-room `O(1)` `KirKvO1` KV-cache, NVMe/RAM MoE offload, unified `GLP v1–v5` + native Activation-Space Programming (ASP), AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
 - **CPU SIMD, tooling & observability:** Built-in `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), `hix2 init-config <omp|freehand>`, `hix2 quality`, opt-in `--profile` / `/debug/profile`, and zero-overhead eBPF KFD watchdog.
 
