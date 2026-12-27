@@ -634,7 +634,15 @@ theorem hi2v7_split_half_row_shard_count_sum (halfRows world : Nat) (hW : 0 < wo
       omega
   rw [hScale, shardCount_sum_eq_total halfRows world hW]
 
-/-! ### 4c. `expert_shard` (strided round-robin `ep_rank + oi * ep_world`) -/
+/-! ### 4c. `expert_shard` (strided round-robin `ep_rank + oi * ep_world` spec)
+
+These theorems prove the general algebraic round-robin `ep_rank + oi * ep_world`
+partition specification (with exact divisibility covered by
+`hi2v7_expert_shard_exact_div`). Note that on this branch
+`Qwen4Weights.sliceQuantBlob` still returns `UnsupportedHi2V7TpSharding` for
+HI2BLOB7 TP sharding, and the v5/v6 `expert_shard` runtime paths require
+`total % ep_world = 0`; the unbalanced `TP=3` example below is a spec witness
+for the general formula, not a claim of current runtime HI2BLOB7 TP=3 support. -/
 
 /-- Strided expert index owned by rank `epRank` at local index `oi`
     (`src/model/qwen4/weights.zig:2314`: `es.ep_rank + oi * es.ep_world`). -/
@@ -726,8 +734,10 @@ theorem hi2v7_expert_shard_exact_div {epRank total epWorld : Nat} (hDiv : total 
   rw [hDiv]
   simp
 
-/-- Concrete non-power-of-2 `TP=3` witness for `row_shard`, `split_half_row_shard`,
-    and strided `expert_shard` with `10` items / `halfRows = 10` (`20` total fused rows). -/
+/-- Concrete non-power-of-2 `TP=3` specification witness for `row_shard`,
+    `split_half_row_shard`, and strided `expert_shard` with `10` items /
+    `halfRows = 10` (`20` total fused rows). Does not claim current runtime
+    HI2BLOB7 TP=3 support (`sliceQuantBlob` currently rejects it). -/
 theorem hi2v7_tp3_all_modes_example :
     -- row_shard(10, TP=3) -> [0,4), [4,7), [7,10)
     shardCount 0 10 3 = 4 ∧ shardCount 1 10 3 = 3 ∧ shardCount 2 10 3 = 3 ∧
