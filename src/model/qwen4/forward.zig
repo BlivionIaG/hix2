@@ -2649,6 +2649,7 @@ fn submitRoutedMoeHi2V7Grouped(
     blk_in_va: u64,
     rids_va: u64,
     r_out_va: u64,
+    m_tokens: u32,
     pairs: u32,
     top_k: u32,
     H: u32,
@@ -2658,7 +2659,153 @@ fn submitRoutedMoeHi2V7Grouped(
     const k_fwht = kv7.moe_fwht_i8 orelse return error.MissingHi2V7Kernels;
     const k_gemv = kv7.moe_gemv_pair orelse return error.MissingHi2V7Kernels;
     const k_gemv_ur = kv7.moe_gemv_pair_unrot128 orelse return error.MissingHi2V7Kernels;
-    const n_exp: u32 = @intCast(lw.moe.v7_w13.?.len);
+    const e13_list = lw.moe.v7_w13.?;
+    const e2_list = lw.moe.v7_w2.?;
+    const n_exp: u32 = @intCast(e13_list.len);
+
+    // Token-sorted grouped sdot4 Wave32 prefill (gfx1030/gfx1100) for M>=16 batches.
+    // Reuses Hix2Qwen4Hi2V7MoeGemmArgs & qwen4_moe sort_hist/sort_scatter cleanly.
+    const want_sorted_sdot4 = !kv7.is_metal and
+        m_tokens >= 16 and pairs >= 64 and
+        n_exp <= 512 and
+        ((2 * inter) % 128) == 0 and (H % 128) == 0 and
+        kv7.moe_gemm_sorted_sdot4_bm32 != null and
+        kv7.moe_gemm_sorted_sdot4_bm32_unrot128 != null;
+    if (want_sorted_sdot4) {
+        var sorted_ok = true;
+        var uniform_w13_fwht = true;
+        var ref_rot_in: u16 = 0;
+        var ref_col_seed: u32 = 0;
+        var has_ref = false;
+        for (e13_list) |m13| {
+            if (m13.desc_va == 0) continue;
+            if (m13.blk_k != 0 and m13.exp_u4_va != 0) {
+                sorted_ok = false;
+                break;
+            }
+            if (m13.inv_col_scale_va != 0) {
+                uniform_w13_fwht = false;
+            } else if (!has_ref) {
+                ref_rot_in = m13.rot_in;
+                ref_col_seed = m13.col_seed;
+                has_ref = true;
+            } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed) {
+                uniform_w13_fwht = false;
+            }
+        }
+        if (sorted_ok) {
+            for (e2_list) |m2| {
+                if (m2.desc_va == 0) continue;
+                if (m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) {
+                    sorted_ok = false;
+                    break;
+                }
+            }
+        }
+        if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0) {
+            const tile_bm: u32 = 32;
+            const is_ep = rk.w.sh.moe_ep;
+            const ep_bits: u32 = if (is_ep)
+                ((@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16))
+            else
+                0;
+            const max_g_mem: u32 = if (n_exp > 0)
+                @intCast(@min(@as(usize, 32), rk.scratch.gu.size / (@as(usize, n_exp) * 4)))
+            else
+                0;
+            const pairs_ctas: u32 = (pairs + 255) / 256;
+            const cu_count: u32 = deviceCuCount(self.device, rk.dev_idx);
+            const g_sort_par: u32 = @max(@as(u32, 1), @min(pairs_ctas, @min(cu_count, max_g_mem)));
+            const spa = abi.Hix2Qwen4MoeSortParArgs{
+                .router_ids_va = rids_va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .cta_hist_va = rk.scratch.gu.va,
+                .m_tokens = m_tokens,
+                .top_k = top_k,
+                .expert_mod = n_exp,
+                .tile_bm = tile_bm,
+                .num_ctas_sort = g_sort_par,
+                .pad = ep_bits,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
+
+            try hi2_v7_loader.launchFwhtQuantI8(
+                self.device,
+                rk.q,
+                kv7,
+                blk_in_va,
+                0,
+                rk.scratch.x_i8.va,
+                rk.scratch.x_sc.va,
+                m_tokens,
+                H,
+                ref_rot_in,
+                ref_col_seed,
+                q_par,
+            );
+
+            const eff_exp: u32 = if (is_ep) rk.w.sh.n_routed_experts_local else n_exp;
+            const moe_grid_y: u32 = types.moeMaxCtas(pairs, eff_exp, tile_bm);
+            const w13_mm = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .x_raw_va = blk_in_va,
+                .expert_tbl_va = lw.moe.v7_w13_tbl.va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .out_va = rk.scratch.gu.va,
+                .pairs = pairs,
+                .x_src_div = top_k,
+                .out_stride = 2 * inter,
+                .x_stride = H,
+                .x_raw_stride = H,
+                .expert_mod = n_exp,
+                .flags = 0,
+                .r_total = 2 * inter,
+            };
+            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_sorted_sdot4_bm32.?, .{ (2 * inter) / 128, moe_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_mm), null, q_pipe);
+
+            const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                .x_va = rk.scratch.gu.va,
+                .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+                .router_ids_va = rids_va,
+                .out_i8_va = rk.scratch.x_i8.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .pairs = pairs,
+                .x_src_div = 1,
+                .x_stride = 2 * inter,
+                .k_cols = inter,
+                .expert_mod = n_exp,
+                .swiglu_mode = 1,
+            };
+            try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
+
+            const w2_mm = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .x_raw_va = 0,
+                .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .out_va = r_out_va,
+                .pairs = pairs,
+                .x_src_div = 1,
+                .out_stride = H,
+                .x_stride = inter,
+                .x_raw_stride = 0,
+                .expert_mod = n_exp,
+                .flags = 0,
+                .r_total = H,
+            };
+            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_sorted_sdot4_bm32_unrot128.?, .{ H / 128, moe_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, q_pipe);
+            return;
+        }
+    }
 
     // 1. Batched w13 FWHT + int8 quantization across all active pairs (zero host sync).
     const fw13_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
@@ -2889,7 +3036,7 @@ pub fn submitRoutedMoeWave(
             }
         }
         if (canUseGroupedHi2V7Moe(rk, lw, pairs, H, inter)) {
-            try submitRoutedMoeHi2V7Grouped(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
+            try submitRoutedMoeHi2V7Grouped(self, rk, lw, blk_in_va, rids_va, r_out_va, m_tokens, pairs, top_k, H, inter);
         } else {
             try submitRoutedMoeHi2V7(self, rk, lw, blk_in_va, rids_va, r_out_va, pairs, top_k, H, inter);
         }
