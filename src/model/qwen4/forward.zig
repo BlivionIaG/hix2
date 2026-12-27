@@ -59,6 +59,8 @@ fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
     if (a.isV7()) {
         return a.v7_desc0.k_cols == b.v7_desc0.k_cols and
             a.v7_desc0.rot_in == b.v7_desc0.rot_in and
+            a.desc0.col_off == b.desc0.col_off and
+            a.desc0.inv_col_scale_va == b.desc0.inv_col_scale_va and
             a.v7_desc0.col_seed == b.v7_desc0.col_seed;
     }
     if (a.isGgml()) return a.kCols() == b.kCols();
@@ -275,7 +277,7 @@ fn chooseDenseGemmConfig(
 }
 
 fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHandle, m_tokens: u32) bool {
-    if (vh.isV6() or vh.isGgml() or vh.isFitq()) return false;
+    if (vh.isV6() or vh.isV7() or vh.isGgml() or vh.isFitq()) return false;
     const d0 = vh.desc0;
     if (canUseV5CtaSk4(device, dev_idx, m_tokens, d0.r_total, d0.k_cols)) return false;
     if (m_tokens <= 4) {
@@ -5355,6 +5357,7 @@ pub fn submitLayerGdn(
         !qkv_sk and
         !lora_qkv and
         !gw.qkv.isV6() and
+        !gw.qkv.isV7() and
         !gw.qkv.isGgml() and
         !gw.qkv.isFitq() and
         (gw.qkv.desc0.rot_out <= 1) and
@@ -5606,7 +5609,7 @@ pub fn submitLayerGdn(
                     .head_dim = d_v,
                     .output_gate_type = @backingInt(mc.output_gate_type),
                     .col_off = if (is_fitq2_gdn) 0 else gw.out.desc0.col_off,
-                    .seed = if (is_fitq2_gdn) 0 else if (gw.out.isV6()) gw.out.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+                    .seed = if (is_fitq2_gdn) 0 else if (gw.out.isV6()) gw.out.v6_desc0.col_seed else if (gw.out.isV7()) gw.out.v7_desc0.col_seed else abi.HIX2_SEED_COL,
                     .eps = mc.rms_norm_eps,
                     .q_scale = q_scale_gdn,
                     .pad = if (verify_opt != null) pad_m else gdn_pad_flag,
@@ -5667,7 +5670,7 @@ pub fn submitLayerGdn(
             .update_state = gdn_update_flags,
             .output_gate_type = @backingInt(mc.output_gate_type),
             .col_off = if (is_fitq2_gdn) 0 else gw.out.desc0.col_off,
-            .seed = if (is_fitq2_gdn) 0 else if (gw.out.isV6()) gw.out.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+            .seed = if (is_fitq2_gdn) 0 else if (gw.out.isV6()) gw.out.v6_desc0.col_seed else if (gw.out.isV7()) gw.out.v7_desc0.col_seed else abi.HIX2_SEED_COL,
             .eps = mc.rms_norm_eps,
             .q_scale = q_scale_gdn,
             .fitq_sign_in_va = if (is_fitq2_gdn) gw.out.fitq_desc0.sign_in_va else 0,
@@ -5979,7 +5982,7 @@ pub fn submitLayerGdn(
             .head_dim = d_v,
             .output_gate_type = @backingInt(mc.output_gate_type),
             .col_off = if (is_fitq2_gdn) 0 else gw.out.desc0.col_off,
-            .seed = if (is_fitq2_gdn) 0 else if (gw.out.isV6()) gw.out.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+            .seed = if (is_fitq2_gdn) 0 else if (gw.out.isV6()) gw.out.v6_desc0.col_seed else if (gw.out.isV7()) gw.out.v7_desc0.col_seed else abi.HIX2_SEED_COL,
             .eps = mc.rms_norm_eps,
             .pad = 0,
             .fitq_sign_in_va = if (is_fitq2_gdn) gw.out.fitq_desc0.sign_in_va else 0,
