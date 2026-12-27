@@ -12,6 +12,7 @@
 
 #include "hix2_metal_common.h"
 #include "hix2_metal_epilogue.h"
+#include "hix2_metal_fwht.h"
 #include "hix2_metal_moe_sort.h"
 #include "hix2_metal_reduce.h"
 #include "qwen4_qsa_idx_abi_metal.h"
@@ -261,6 +262,26 @@ struct Hix2Qwen4GdnNormGateArgs {
     float eps;
     uint32_t pad;
 };
+
+struct Hix2Qwen4GdnNormGateFwhtArgs {
+    uint64_t y_raw_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t inv_col_scale_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t m_tokens;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t output_gate_type;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+    uint32_t pad;
+    uint64_t fitq_sign_in_va;
+    uint64_t out_sum_va;
+};
+static_assert(sizeof(Hix2Qwen4GdnNormGateFwhtArgs) == 96, "Hix2Qwen4GdnNormGateFwhtArgs size");
 
 struct Hix2Qwen4QsaPrepArgs {
     uint64_t q_gate_va;
@@ -1280,6 +1301,86 @@ kernel void hix2_qwen4_gdn_norm_gate_f16(
     const float sig_z = 1.0f / (1.0f + exp(-zv));
     const float gate = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU) ? (zv * sig_z) : sig_z;
     reinterpret_cast<device uint16_t*>(args.out_va)[off] = hix2_f2h_bits((yv * inv_rms) * nw * gate);
+}
+
+// Fused GDN RMSNorm(128) + gate(z) + pw_sign + FWHT-128 + int8 row quantization.
+// Single-pass register-cached (rot_cache[4] covers num_v_heads <= 32 across 8 waves).
+// Eliminates gdn_out DRAM round-trip and standalone v5_fwht_quant_i8 launch per GDN layer.
+// Grid: (m_tokens, 1, 1), Threadgroup: (256, 1, 1)
+kernel void hix2_qwen4_gdn_norm_gate_fwht_i8(
+    constant Hix2Qwen4GdnNormGateFwhtArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = bg.x;
+    if (t >= args.m_tokens || args.head_dim != 128u || args.num_v_heads == 0u || args.num_v_heads > 32u) return;
+    threadgroup float s_red[8];
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint h_v = args.num_v_heads;
+    const uint64_t tok_off = uint64_t(t) * h_v * 128u;
+    const device float* y_raw_t = reinterpret_cast<const device float*>(args.y_raw_va) + tok_off;
+    const device uint16_t* z_t = reinterpret_cast<const device uint16_t*>(args.z_va) + tok_off;
+    const device uint16_t* nw_p = reinterpret_cast<const device uint16_t*>(args.norm_w_va);
+    const device uint16_t* ics = reinterpret_cast<const device uint16_t*>(args.inv_col_scale_va);
+    device int8_t* out_i8_t = reinterpret_cast<device int8_t*>(args.out_i8_va) + tok_off;
+    device float* out_sc = reinterpret_cast<device float*>(args.out_sc_va);
+
+    const uint2 nw_u2 = *reinterpret_cast<const device uint2*>(nw_p + lane * 4u);
+    float nw0, nw1, nw2, nw3;
+    hix2_unpack_h2_word(nw_u2.x, nw0, nw1);
+    hix2_unpack_h2_word(nw_u2.y, nw2, nw3);
+    const float fwht128_norm = 1.0f / sqrt(128.0f);
+
+    float4 rot_cache[4];
+    float local_am = 0.0f;
+    uint hi = 0u;
+    for (uint hv = wave; hv < h_v; hv += 8u) {
+        const uint col0 = hv * 128u + lane * 4u;
+        const float4 y4 = *reinterpret_cast<const device float4*>(y_raw_t + col0);
+        const float sq = simd_sum(fma(y4.x, y4.x, fma(y4.y, y4.y, fma(y4.z, y4.z, y4.w * y4.w))));
+        const float inv_rms = rsqrt(sq / 128.0f + args.eps);
+        const uint2 z_u2 = *reinterpret_cast<const device uint2*>(z_t + col0);
+        float z0, z1, z2, z3;
+        hix2_unpack_h2_word(z_u2.x, z0, z1);
+        hix2_unpack_h2_word(z_u2.y, z2, z3);
+        const float s0 = 1.0f / (1.0f + exp(-z0));
+        const float s1 = 1.0f / (1.0f + exp(-z1));
+        const float s2 = 1.0f / (1.0f + exp(-z2));
+        const float s3 = 1.0f / (1.0f + exp(-z3));
+        const bool use_silu = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU);
+        float f0 = hix2_round_f16_f((y4.x * inv_rms) * nw0 * (use_silu ? (z0 * s0) : s0));
+        float f1 = hix2_round_f16_f((y4.y * inv_rms) * nw1 * (use_silu ? (z1 * s1) : s1));
+        float f2 = hix2_round_f16_f((y4.z * inv_rms) * nw2 * (use_silu ? (z2 * s2) : s2));
+        float f3 = hix2_round_f16_f((y4.w * inv_rms) * nw3 * (use_silu ? (z3 * s3) : s3));
+        if (ics != nullptr) {
+            const uint2 ic_u2 = *reinterpret_cast<const device uint2*>(ics + col0);
+            float i0, i1, i2, i3;
+            hix2_unpack_h2_word(ic_u2.x, i0, i1);
+            hix2_unpack_h2_word(ic_u2.y, i2, i3);
+            f0 *= i0; f1 *= i1; f2 *= i2; f3 *= i3;
+        }
+        const uint cbase = args.col_off + col0;
+        f0 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 0u, args.seed);
+        f1 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 1u, args.seed);
+        f2 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 2u, args.seed);
+        f3 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 3u, args.seed);
+        hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+        const float4 rv = float4(f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm);
+        rot_cache[hi++] = rv;
+        local_am = fmax(local_am, fmax(fmax(fabs(rv.x), fabs(rv.y)), fmax(fabs(rv.z), fabs(rv.w))));
+    }
+
+    const float tok_am = hix2_metal::kir_metal_block_max_f32<256>(local_am, tid, s_red);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
+
+    hi = 0u;
+    for (uint hv = wave; hv < h_v; hv += 8u) {
+        const uint col0 = hv * 128u + lane * 4u;
+        const float4 rv = rot_cache[hi++];
+        *reinterpret_cast<device uint32_t*>(out_i8_t + col0) = hix2_metal::kir_metal_pack_i8x4(
+            rv.x, rv.y, rv.z, rv.w, inv);
+    }
 }
 
 // -----------------------------------------------------------------------------

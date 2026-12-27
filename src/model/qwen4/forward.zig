@@ -5941,6 +5941,13 @@ pub fn submitLayerGdn(
 
     if (rk.k.is_metal) {
         if (mc.linear_conv_kernel_dim != 4) return error.UnsupportedMetalQwen4GdnConv;
+        const can_metal_gdn_fwht = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
+            (rk.k.gdn_norm_gate_fwht.symbol_ptr != 0) and
+            (d_v == 128 and h_v > 0 and h_v <= 32) and
+            (rk.scratch.gdn_y_raw.size >= @as(usize, m_tot) * @as(usize, vdim) * 4) and
+            gw.out.isV7() and gw.out.v7_mat0 != null and
+            gw.out.v7_mat0.?.rot_in == 128 and
+            gw.out.v7_mat0.?.k_out == 0;
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
             const m_i: u32 = @intCast(it.tokens.len);
@@ -5967,19 +5974,21 @@ pub fn submitLayerGdn(
                     .pad = 0,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_reg, .{ h_v, 16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
-                const gna = abi.Hix2Qwen4GdnNormGateArgs{
-                    .y_raw_va = y_off_va,
-                    .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
-                    .norm_w_va = gw.norm.va,
-                    .out_va = rk.scratch.gdn_out.va + toff * @as(u64, vdim) * 2,
-                    .m_tokens = m_i,
-                    .num_v_heads = h_v,
-                    .head_dim = d_v,
-                    .output_gate_type = @backingInt(mc.output_gate_type),
-                    .eps = mc.rms_norm_eps,
-                    .pad = 0,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ m_i, h_v, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
+                if (!can_metal_gdn_fwht) {
+                    const gna = abi.Hix2Qwen4GdnNormGateArgs{
+                        .y_raw_va = y_off_va,
+                        .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
+                        .norm_w_va = gw.norm.va,
+                        .out_va = rk.scratch.gdn_out.va + toff * @as(u64, vdim) * 2,
+                        .m_tokens = m_i,
+                        .num_v_heads = h_v,
+                        .head_dim = d_v,
+                        .output_gate_type = @backingInt(mc.output_gate_type),
+                        .eps = mc.rms_norm_eps,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ m_i, h_v, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
+                }
             } else {
                 const gsa = abi.Hix2Qwen4GdnStepArgs{
                     .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
@@ -6002,6 +6011,39 @@ pub fn submitLayerGdn(
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_step, .{ h_v, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gsa), null, if (bi == 0) q_pipe else q_par);
             }
+        }
+        if (can_metal_gdn_fwht) {
+            const m7 = gw.out.v7_mat0.?;
+            const gnfa = abi.Hix2Qwen4GdnNormGateFwhtArgs{
+                .y_raw_va = rk.scratch.gdn_y_raw.va,
+                .z_va = rk.scratch.gdn_z.va,
+                .norm_w_va = gw.norm.va,
+                .inv_col_scale_va = m7.inv_col_scale_va,
+                .out_i8_va = rk.scratch.x_i8.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .m_tokens = m_tot,
+                .num_v_heads = h_v,
+                .head_dim = d_v,
+                .output_gate_type = @backingInt(mc.output_gate_type),
+                .col_off = 0,
+                .seed = m7.col_seed,
+                .eps = mc.rms_norm_eps,
+                .pad = 0,
+                .fitq_sign_in_va = 0,
+                .out_sum_va = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate_fwht, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null, q_pipe);
+            try submitV5DenseMatmulGroup(self, rk, m_tot, &.{.{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .x_raw_va = 0,
+                .vh = gw.out,
+                .out_va = rk.scratch.sub_out.va,
+                .out_stride = H,
+                .out_f32 = false,
+                .apply_unrot = true,
+            }}, q_pipe);
+            return;
         }
         try submitV5Dense(self, rk, rk.scratch.gdn_out.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false);
         return;
