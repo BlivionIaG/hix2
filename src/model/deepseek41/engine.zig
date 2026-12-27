@@ -1719,7 +1719,7 @@ pub const DeepSeek41Engine = struct {
                 );
                 q_scores[qi] = .{ .token_scores = scored.token_scores, .line_scores = scored.line_scores };
             } else if (req.per_head) {
-                const token_scores = try allocator.alloc(f32, ctx_len);
+                var token_scores = try allocator.alloc(f32, ctx_len);
                 errdefer allocator.free(token_scores);
                 @memset(token_scores, 0.0);
                 const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_total_heads);
