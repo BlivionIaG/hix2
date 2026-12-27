@@ -1345,15 +1345,27 @@ pub const DeepSeek41Engine = struct {
         if (self.spotlight_head != null and req.heads.len == 0) {
             try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, max_seq);
         }
-        if (req.per_head) {
+        const sidecar_mlp = if (self.spotlight_head) |*sh|
+            spotlightSidecarNeedsPerHead(req.heads.len == 0, sh.mlp_hidden, req.num_lines, ctx_len, max_seq)
+        else
+            false;
+        if (req.per_head or sidecar_mlp) {
             const n_layers = self.numMlaLayers();
             const n_heads_loc: usize = self.w.tp_plan.n_heads_local;
             const per_rank_elems = std.math.mul(usize, n_layers * n_heads_loc, ctx_len) catch return error.InvalidSpotlightRequest;
             const per_rank_bytes = std.math.mul(usize, per_rank_elems, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
-            if (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or
-                per_rank_bytes > spotlight_head_mod.MAX_SPOTLIGHT_PER_HEAD_BYTES or
-                req.queries.len > 1)
-            {
+            if (per_rank_bytes > spotlight_head_mod.MAX_SPOTLIGHT_PER_HEAD_BYTES) {
+                return error.InvalidSpotlightRequest;
+            }
+            if (sidecar_mlp and !req.per_head) {
+                const n_q = self.numQHeads();
+                const stitched_elems = std.math.mul(usize, n_layers * n_q, ctx_len) catch return error.InvalidSpotlightRequest;
+                const stitched_bytes = std.math.mul(usize, stitched_elems, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
+                if (stitched_bytes > spotlight_head_mod.MAX_SPOTLIGHT_PER_HEAD_BYTES) {
+                    return error.InvalidSpotlightRequest;
+                }
+            }
+            if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
                 return error.InvalidSpotlightRequest;
             }
         }
