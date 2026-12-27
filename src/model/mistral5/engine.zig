@@ -860,6 +860,15 @@ pub const Mistral5Engine = struct {
             .mtp_max_k = if (rn.ranks[0].w.mtp != null) mtp_max_k else 0,
             .mtp_k_mode = mtp_k_mode,
         };
+        if (eng.rn.ranks.len == 1 and
+            !eng.rn.isKvO1Tier0Active() and
+            eng.device.gfxTarget(eng.rn.ranks[0].dev_idx) != hal.METAL_GFX_TARGET)
+        {
+            eng.loadSpotlightKernels(io, hsaco_dir) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
         if (!cfg.no_vision) {
             if (rn.ranks[0].w.vision) |*vw| {
                 eng.vision = try vision_mod.Mistral5Vision.initFromWeights(

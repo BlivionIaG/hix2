@@ -351,6 +351,13 @@ pub const GlimmerEngine = struct {
             tmp[cur] = eid;
             eng.eos.set(tmp[0 .. cur + 1]);
         }
+        const kvo1_active = if (eng.rn.kv_o1) |*ko| ko.opts.mode == .active_fuse else false;
+        if (!is_metal and !kvo1_active) {
+            eng.loadSpotlightKernels(io, hsaco_dir) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
 
         const prof_mode = prof_mod.parseProfModeEnv();
         if (prof_mode != .off) {
