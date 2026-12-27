@@ -105,25 +105,35 @@ pub const Hi2V7Kernels = struct {
         device: hal.DeviceHAL,
         hsaco_dir: []const u8,
     ) !Hi2V7Kernels {
-        const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
-        const v7_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v7.hsaco");
+        return loadOnDevice(allocator, io, device, 0, hsaco_dir);
+    }
+
+    pub fn loadOnDevice(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+    ) !Hi2V7Kernels {
+        const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
+        const v7_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v7.hsaco");
         const fwht_quant_i8, const unrot_out_128 = if (is_metal) blk: {
-            const v6_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v6.hsaco");
+            const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
             const fq = try device.getKernel(v6_mod, "hix2_v5_fwht_quant_i8");
             const un = device.getKernel(v6_mod, "hix2_v6_unrot_out_128") catch null;
             break :blk .{ fq, un };
         } else blk: {
-            const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
+            const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
             const fq = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8");
-            const v6_mod = device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v6.hsaco") catch null;
+            const v6_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco") catch null;
             const un = if (v6_mod) |m| device.getKernel(m, "hix2_v6_unrot_out_128") catch null else null;
             break :blk .{ fq, un };
         };
-        const cvt_mod = device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco") catch null;
+        const cvt_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_engram_mtp.hsaco") catch null;
         const f32_to_f16 = if (cvt_mod) |m| device.getKernel(m, "hix2_ds41_safe_scale_f32_to_f16") catch null else null;
         const decode_to_i4_g32 = if (!is_metal) device.getKernel(v7_mod, "hix2_hi2_v7_decode_to_i4_g32") catch null else null;
         const strip_outliers = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_strip_outliers") catch null else null;
-        const w4_mod = if (!is_metal) device.loadHsacoFile(allocator, io, 0, hsaco_dir, "w4a4_prefill.hsaco") catch null else null;
+        const w4_mod = if (!is_metal) device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "w4a4_prefill.hsaco") catch null else null;
         const w4a4_pack_act = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_pack_act_i8_to_i4") catch null else null;
         const w4a4_gemm_64x128 = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_gemm_64x128") catch null else null;
         const moe_fwht_i8 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null;
@@ -155,6 +165,7 @@ pub const Hi2V7Kernels = struct {
             .moe_fwht_i8 = moe_fwht_i8,
             .moe_gemv_pair = moe_gemv_pair,
             .moe_gemv_pair_unrot128 = moe_gemv_pair_unrot128,
+            .dev_idx = dev_idx,
             .is_metal = is_metal,
         };
     }
@@ -167,6 +178,16 @@ pub fn loadOptionalKernels(
     hsaco_dir: []const u8,
 ) ?Hi2V7Kernels {
     return Hi2V7Kernels.load(allocator, io, device, hsaco_dir) catch null;
+}
+
+pub fn loadOptionalKernelsOnDevice(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    hsaco_dir: []const u8,
+) ?Hi2V7Kernels {
+    return Hi2V7Kernels.loadOnDevice(allocator, io, device, dev_idx, hsaco_dir) catch null;
 }
 
 pub const Hi2V7Extra = struct {

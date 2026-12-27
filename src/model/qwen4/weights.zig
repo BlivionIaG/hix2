@@ -3469,6 +3469,9 @@ pub const Qwen4Weights = struct {
         }
         if (!has_v7_pack) {
             try validateQwen4LoadInvariants(&mc);
+        } else if (!mc.quant_format.isHi2V7()) {
+            // Packs created before PR #414 stripped format_version="7.0" from meta.config_json.
+            mc.quant_format = .hi2_v7_0;
         }
         mc.moe_topk_override = cfg.moe_topk_override;
         mc.moe_token_alpha = cfg.moe_token_alpha;
