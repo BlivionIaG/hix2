@@ -8,6 +8,7 @@ const expert_pager = @import("../../mem/expert_pager.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
+const vram_arbiter = @import("../../mem/vram_arbiter.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const safetensors = @import("../../loader/safetensors.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
@@ -5990,4 +5991,57 @@ test "HI2BLOB7 pack measurement, copy round-trip, and computeWeightVramBytesTpEx
     const post_off: usize = @intCast(m1.w2.v7.?.post_unrot_scale_rel);
     const got_post: f32 = @bitCast(std.mem.readInt(u32, slot1_ptr[post_off..][0..4], .little));
     try std.testing.expectApproxEqAbs(@as(f32, 0.25 * 1.5), got_post, 1e-6);
+}
+
+pub const Qwen4ArbiterPlan = struct {
+    arbiter: vram_arbiter.VramBudgetArbiter,
+    staging_kv_reserved_bytes: u64,
+    expert_expansion_bytes: u64,
+};
+
+/// Single-source VRAM & staging plan for Qwen4 when `MoeExpertPager` shares VRAM
+/// and pinned staging with QSA paged / `KirKvO1` KV caches (zero hardcoded sizes).
+pub fn planQwen4KvArbiterBudget(
+    total_vram_bytes: u64,
+    kfd_safety_reserve_bytes: u64,
+    weights_bytes: u64,
+    kv_tier0_bytes: u64,
+    kv_landmark_bytes: u64,
+    kv_scratch_bytes: u64,
+    full_kv_baseline_bytes: u64,
+    staging_ring_capacity_bytes: u64,
+) !Qwen4ArbiterPlan {
+    var arb = try vram_arbiter.VramBudgetArbiter.init(total_vram_bytes, kfd_safety_reserve_bytes);
+    try arb.grant(.weights, weights_bytes);
+    try arb.grant(.kv_tier0, kv_tier0_bytes);
+    try arb.grant(.kv_landmark, kv_landmark_bytes);
+    try arb.grant(.kv_scratch, kv_scratch_bytes);
+    const ring = try vram_arbiter.SharedStagingRing.init(staging_ring_capacity_bytes);
+    return .{
+        .arbiter = arb,
+        .staging_kv_reserved_bytes = ring.kv_reserved_bytes,
+        .expert_expansion_bytes = arb.expertExpansionFromKvSavings(full_kv_baseline_bytes),
+    };
+}
+
+test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reserves bulk staging" {
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const MiB: u64 = 1024 * 1024;
+    const plan = try planQwen4KvArbiterBudget(
+        32 * GiB,
+        1 * GiB,
+        22 * GiB,
+        50 * MiB,
+        20 * MiB,
+        12 * MiB,
+        2880 * MiB, // 262K INT8 Qwen4 full QSA KV baseline
+        128 * MiB,
+    );
+    try std.testing.expect(plan.arbiter.invariantHolds());
+    try std.testing.expectEqual(32 * MiB, plan.staging_kv_reserved_bytes);
+    try std.testing.expectEqual(2880 * MiB - 82 * MiB, plan.expert_expansion_bytes);
+    try std.testing.expectError(
+        error.VramWatermarkExceeded,
+        planQwen4KvArbiterBudget(16 * GiB, 1 * GiB, 15 * GiB, 50 * MiB, 0, 0, 2880 * MiB, 64 * MiB),
+    );
 }

@@ -1923,11 +1923,30 @@ pub const KvO1EngineOptions = struct {
     }
 };
 
+pub const Tier1Kernels = struct {
+    landmark_update_kv_block: hal.KernelDesc,
+    landmark_score_i8: hal.KernelDesc,
+    landmark_topk_select: hal.KernelDesc,
+    landmark_merge_attn_f16: hal.KernelDesc,
+
+    /// Loads the 4 Tier-1 landmark recall kernels when present in `mod`.
+    /// Returns `null` gracefully for older `.hsaco`s or Metal modules without Tier-1.
+    pub fn tryFromModule(device: hal.DeviceHAL, mod: hal.ModuleHandle) ?Tier1Kernels {
+        return .{
+            .landmark_update_kv_block = device.getKernel(mod, "hix2_kvo1_landmark_update_kv_block") catch return null,
+            .landmark_score_i8 = device.getKernel(mod, "hix2_kvo1_landmark_score_i8") catch return null,
+            .landmark_topk_select = device.getKernel(mod, "hix2_kvo1_landmark_topk_select") catch return null,
+            .landmark_merge_attn_f16 = device.getKernel(mod, "hix2_kvo1_landmark_merge_attn_f16") catch return null,
+        };
+    }
+};
+
 pub const KvO1Kernels = struct {
     salience_score: hal.KernelDesc,
     fw_delta_update: hal.KernelDesc,
     fw_delta_update_kv_block: hal.KernelDesc,
     fw_query_fuse: hal.KernelDesc,
+    tier1: ?Tier1Kernels = null,
 
     pub fn fromModule(device: hal.DeviceHAL, mod: hal.ModuleHandle) !KvO1Kernels {
         return .{
@@ -1935,6 +1954,7 @@ pub const KvO1Kernels = struct {
             .fw_delta_update = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_f16"),
             .fw_delta_update_kv_block = try device.getKernel(mod, "hix2_kvo1_fw_delta_update_kv_block"),
             .fw_query_fuse = try device.getKernel(mod, "hix2_kvo1_fw_query_fuse_f16"),
+            .tier1 = Tier1Kernels.tryFromModule(device, mod),
         };
     }
 
@@ -2737,6 +2757,9 @@ pub const KvO1RuntimeStats = struct {
     tier0_active_tokens: u32 = 0,
     tier0_spill_blocks_used: u64 = 0,
     tier0_dropped_blocks: u64 = 0,
+    tier1_kernels_loaded: bool = false,
+    arbiter_bound: bool = false,
+    landmark_dispatches: u64 = 0,
 };
 
 /// Live GPU/CPU runtime for `KirKvO1` Phase 2/3 reusing audited
@@ -2782,8 +2805,14 @@ pub const KvO1Runtime = struct {
     total_salience_scores: u64 = 0,
     total_tokens_observed: u64 = 0,
     total_escalations: u64 = 0,
+    landmark_dispatches: u64 = 0,
     last_max_err_ratio: f32 = 0.0,
     last_salience: f32 = 0.0,
+    arbiter: ?*vram_arbiter.VramBudgetArbiter = null,
+    staging_ring: ?*vram_arbiter.SharedStagingRing = null,
+    sdma_arbiter: ?*vram_arbiter.SdmaPriorityArbiter = null,
+    arbiter_kv_tier0_bytes: u64 = 0,
+    arbiter_kv_landmark_bytes: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2901,6 +2930,7 @@ pub const KvO1Runtime = struct {
     }
 
     pub fn deinit(self: *KvO1Runtime) void {
+        self.releaseArbiter();
         self.allocator.free(self.host_zero_chunk);
         self.allocator.free(self.host_err_scratch);
         for (self.slots) |*sl| {
@@ -2910,6 +2940,145 @@ pub const KvO1Runtime = struct {
         self.allocator.free(self.slots);
         self.allocator.free(self.tracked_layer_map);
         self.device.freeMem(self.dev_buf);
+    }
+
+    pub fn hasTier1Kernels(self: *const KvO1Runtime) bool {
+        return self.kernels.tier1 != null;
+    }
+
+    /// Registers this runtime's Tier-0 KV + optional Tier-1 landmark VRAM bytes with a
+    /// shared `VramBudgetArbiter`, failing closed (with full rollback) on watermark violation.
+    pub fn bindArbiter(
+        self: *KvO1Runtime,
+        arbiter: *vram_arbiter.VramBudgetArbiter,
+        staging_ring: ?*vram_arbiter.SharedStagingRing,
+        sdma_arbiter: ?*vram_arbiter.SdmaPriorityArbiter,
+        landmark_bytes: u64,
+    ) !void {
+        if (self.arbiter != null) self.releaseArbiter();
+        const tier0_bytes: u64 = @intCast(self.layout.total_bytes);
+        try arbiter.grant(.kv_tier0, tier0_bytes);
+        errdefer arbiter.release(.kv_tier0, tier0_bytes);
+        if (landmark_bytes > 0) {
+            try arbiter.grant(.kv_landmark, landmark_bytes);
+        }
+        self.arbiter = arbiter;
+        self.staging_ring = staging_ring;
+        self.sdma_arbiter = sdma_arbiter;
+        self.arbiter_kv_tier0_bytes = tier0_bytes;
+        self.arbiter_kv_landmark_bytes = landmark_bytes;
+    }
+
+    pub fn releaseArbiter(self: *KvO1Runtime) void {
+        if (self.arbiter) |arb| {
+            if (self.arbiter_kv_tier0_bytes > 0) arb.release(.kv_tier0, self.arbiter_kv_tier0_bytes);
+            if (self.arbiter_kv_landmark_bytes > 0) arb.release(.kv_landmark, self.arbiter_kv_landmark_bytes);
+        }
+        self.arbiter = null;
+        self.staging_ring = null;
+        self.sdma_arbiter = null;
+        self.arbiter_kv_tier0_bytes = 0;
+        self.arbiter_kv_landmark_bytes = 0;
+    }
+
+    /// Reserves pinned staging capacity on `hal.SdmaLane.bulk` for cold KV demand fetch.
+    pub fn acquireKvFetchStaging(self: *KvO1Runtime, bytes: u64) bool {
+        if (self.staging_ring) |ring| {
+            if (!ring.tryAcquire(.bulk, bytes)) return false;
+        }
+        if (self.sdma_arbiter) |sdma| sdma.enqueue(.bulk);
+        return true;
+    }
+
+    pub fn releaseKvFetchStaging(self: *KvO1Runtime, bytes: u64) !void {
+        if (self.staging_ring) |ring| {
+            try ring.releaseChecked(.bulk, bytes);
+        }
+    }
+
+    pub fn submitLandmarkUpdateKvBlock(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        args: LandmarkUpdateArgs,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const t1 = self.kernels.tier1 orelse return error.Tier1KernelsUnavailable;
+        if (args.n_kv_heads == 0) return error.InvalidConfig;
+        try self.device.submitKernelEx(
+            q,
+            t1.landmark_update_kv_block,
+            .{ args.n_kv_heads, 1, 1 },
+            .{ 128, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
+        self.landmark_dispatches += 1;
+    }
+
+    pub fn submitLandmarkScoreI8(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        args: LandmarkScoreArgs,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const t1 = self.kernels.tier1 orelse return error.Tier1KernelsUnavailable;
+        if (args.n_blocks == 0) return error.InvalidConfig;
+        const grid_x = std.math.divCeil(u32, args.n_blocks, 256) catch return error.InvalidConfig;
+        try self.device.submitKernelEx(
+            q,
+            t1.landmark_score_i8,
+            .{ grid_x, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
+        self.landmark_dispatches += 1;
+    }
+
+    pub fn submitLandmarkTopkSelect(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        args: LandmarkTopkArgs,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const t1 = self.kernels.tier1 orelse return error.Tier1KernelsUnavailable;
+        if (args.k_select == 0 or args.k_select > MAX_TOPK) return error.InvalidConfig;
+        try self.device.submitKernelEx(
+            q,
+            t1.landmark_topk_select,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
+        self.landmark_dispatches += 1;
+    }
+
+    pub fn submitLandmarkMergeAttnF16(
+        self: *KvO1Runtime,
+        q: hal.QueueHandle,
+        args: LandmarkMergeArgs,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const t1 = self.kernels.tier1 orelse return error.Tier1KernelsUnavailable;
+        if (args.n_q_heads == 0) return error.InvalidConfig;
+        try self.device.submitKernelEx(
+            q,
+            t1.landmark_merge_attn_f16,
+            .{ args.n_q_heads, 1, 1 },
+            .{ 128, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
+        self.landmark_dispatches += 1;
     }
 
     fn zeroDeviceRange(self: *KvO1Runtime, off: usize, len: usize) !void {
@@ -4061,6 +4230,9 @@ pub const KvO1Runtime = struct {
             .tier0_active_tokens = max_active_toks,
             .tier0_spill_blocks_used = spill_used,
             .tier0_dropped_blocks = dropped_blks,
+            .tier1_kernels_loaded = self.kernels.tier1 != null,
+            .arbiter_bound = self.arbiter != null,
+            .landmark_dispatches = self.landmark_dispatches,
         };
     }
 };
@@ -6228,4 +6400,85 @@ test "Tier1LandmarkTable edge-case hardening: NaN/Inf quantize, f16 scale clamp,
         error.Overflow,
         aligned_tbl.updateFromKvBlockBytes(0, &dummy, std.math.maxInt(usize), 1, 16, 0, KV_MODE_FP16),
     );
+}
+
+test "KvO1Runtime wires Tier-1 kernel dispatch and VramBudgetArbiter lifecycle" {
+    const alloc = std.testing.allocator;
+    var mock = MockKvO1Hal{ .allocator = alloc };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockKvO1Hal.vtable };
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    const tracked = [_]usize{0};
+    const opts = KvO1EngineOptions.fromBudget(.active_fuse, 256);
+
+    // Without Tier-1 kernels loaded, submitLandmark* fails closed cleanly.
+    {
+        var rt_no_t1 = try KvO1Runtime.initFromKernels(alloc, dev, 0, MockKvO1Hal.dummyKernels(), .device_cached, 1, &tracked, 2, 128, 128, 1, opts);
+        defer rt_no_t1.deinit();
+        try std.testing.expect(!rt_no_t1.hasTier1Kernels());
+        try std.testing.expectError(
+            error.Tier1KernelsUnavailable,
+            rt_no_t1.submitLandmarkScoreI8(q, .{ .n_blocks = 16 }, .{}),
+        );
+    }
+
+    // With Tier-1 kernels + VramBudgetArbiter + SharedStagingRing + SdmaPriorityArbiter bound.
+    var kernels = MockKvO1Hal.dummyKernels();
+    const mk = struct {
+        fn k(sym: u64) hal.KernelDesc {
+            return .{
+                .module_idx = 0,
+                .symbol_ptr = sym,
+                .kernarg_size = 0,
+                .group_segment_size = 0,
+                .private_segment_size = 0,
+                .hidden_offset = null,
+            };
+        }
+    }.k;
+    kernels.tier1 = .{
+        .landmark_update_kv_block = mk(10),
+        .landmark_score_i8 = mk(11),
+        .landmark_topk_select = mk(12),
+        .landmark_merge_attn_f16 = mk(13),
+    };
+
+    var rt = try KvO1Runtime.initFromKernels(alloc, dev, 0, kernels, .device_cached, 1, &tracked, 2, 128, 128, 1, opts);
+    try std.testing.expect(rt.hasTier1Kernels());
+
+    var arb = try vram_arbiter.VramBudgetArbiter.init(256 * 1024 * 1024, 16 * 1024 * 1024);
+    var ring = try vram_arbiter.SharedStagingRing.init(64 * 1024 * 1024);
+    var sdma = vram_arbiter.SdmaPriorityArbiter{};
+
+    // Atomic rollback if landmark grant exceeds watermark.
+    try std.testing.expectError(
+        error.VramWatermarkExceeded,
+        rt.bindArbiter(&arb, &ring, &sdma, 250 * 1024 * 1024),
+    );
+    try std.testing.expectEqual(@as(u64, 0), arb.totalAllocated());
+    try std.testing.expect(!rt.stats().arbiter_bound);
+
+    // Valid bind tracks exact bytes and releases cleanly on deinit.
+    try rt.bindArbiter(&arb, &ring, &sdma, 4 * 1024 * 1024);
+    try std.testing.expect(rt.stats().arbiter_bound);
+    try std.testing.expectEqual(@as(u64, @intCast(rt.layout.total_bytes)), arb.classBytes(.kv_tier0));
+    try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024), arb.classBytes(.kv_landmark));
+
+    // Bulk staging acquire/release routes through SharedStagingRing + SdmaPriorityArbiter.
+    try std.testing.expect(rt.acquireKvFetchStaging(8 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), ring.in_flight_bulk_bytes);
+    try std.testing.expectEqual(hal.SdmaLane.bulk, sdma.nextDispatch().?.lane);
+    try rt.releaseKvFetchStaging(8 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u64, 0), ring.in_flight_bulk_bytes);
+
+    // All 4 Tier-1 dispatch helpers validate bounds and increment landmark_dispatches.
+    try rt.submitLandmarkUpdateKvBlock(q, .{ .n_kv_heads = 2 }, .{});
+    try rt.submitLandmarkScoreI8(q, .{ .n_blocks = 513 }, .{});
+    try rt.submitLandmarkTopkSelect(q, .{ .n_blocks = 513, .k_select = 64 }, .{});
+    try rt.submitLandmarkMergeAttnF16(q, .{ .n_q_heads = 8 }, .{});
+    try std.testing.expectEqual(@as(u64, 4), rt.stats().landmark_dispatches);
+
+    rt.deinit();
+    try std.testing.expectEqual(@as(u64, 0), arb.totalAllocated());
 }
