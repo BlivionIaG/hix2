@@ -263,6 +263,12 @@ fn requireHi4Tensor(
     if (!std.mem.eql(usize, res.meta.shapeSlice(), want_shape)) return error.InvalidHi4FieldShape;
 }
 
+pub fn validateHi4WeightAlignment(quant_version: u32, cols: usize) !void {
+    if (cols == 0 or (cols % 128) != 0) return error.InvalidHi4Tensor;
+    // HI4-v2 fused act_prep requires K % 256 == 0 (matches Runner.canUseHi4V2Fused).
+    if (quant_version == 2 and (cols % 256) != 0) return error.InvalidHi4Tensor;
+}
+
 fn validateHi4Items(
     allocator: std.mem.Allocator,
     items: []const Item,
@@ -294,7 +300,7 @@ fn validateHi4Items(
                     const group = try inferHi4Group(allocator, item.dir, base, shape[0], cols, mc.hi4_group_size, mc.quant_version);
                     const group_words = group / 8;
                     if (shape[1] % group_words != 0) return error.InvalidHi4Tensor;
-                    if (cols % 128 != 0) return error.InvalidHi4Tensor;
+                    try validateHi4WeightAlignment(mc.quant_version, cols);
                     const had_block: usize = if (mc.quant_version == 2) mc.hi4_had_block else 128;
                     if (had_block != 32 and had_block != 64 and had_block != 128) return error.InvalidHi4Tensor;
                     if (mc.hi4_rotation and cols % had_block != 0) return error.InvalidHi4Tensor;
@@ -522,4 +528,15 @@ pub fn packLfm3CheckpointAtomicEx(
     });
     try out.flush();
     return hdr;
+}
+
+test "validateHi4WeightAlignment rejects K % 256 != 0 for hi4-v2" {
+    try validateHi4WeightAlignment(2, 256);
+    try validateHi4WeightAlignment(2, 512);
+    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(2, 384));
+    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(2, 128));
+    // Legacy v0/v1 continue accepting K % 128 == 0.
+    try validateHi4WeightAlignment(0, 384);
+    try validateHi4WeightAlignment(1, 384);
+    try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(1, 192));
 }

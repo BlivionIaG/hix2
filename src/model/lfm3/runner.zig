@@ -493,7 +493,7 @@ pub fn loadHi4V2Meta(
     var mbuf: [320]u8 = undefined;
     const mname = try std.fmt.bufPrint(&mbuf, "{s}.hi4_v2_meta", .{base});
     const me = pack.getEntry(mname) orelse return;
-    if (me.dtype != .u32 or me.numel() != 4) return error.InvalidHi4V2Meta;
+    if (me.dtype != .u32 or me.byte_len != 16) return error.InvalidHi4V2Meta;
     const raw = try pack.readEntryAlloc(allocator, mname);
     defer allocator.free(raw);
     var signs_buf: [320]u8 = undefined;
@@ -3571,16 +3571,26 @@ test "Lfm3 Metal 4 FITQ 2.0 kernel loading, rot_in/rot_out, gate_proj 16x2048, a
     }
 }
 
+fn testKernelDesc(sym: u64) hal.KernelDesc {
+    return .{
+        .module_idx = 0,
+        .symbol_ptr = sym,
+        .kernarg_size = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = null,
+    };
+}
+
 test "lfm3 hi4-v2 fused dispatch selects exact kernel and geometry and gates legacy v0/v1" {
     var k: Kernels = undefined;
     k = std.mem.zeroes(Kernels);
-    const dummy = hal.KernelDesc{ .handle = null, .name = "dummy" };
-    k.hi4_v2_act_prep = dummy;
-    k.hi4_v2_gemm_g32 = .{ .handle = null, .name = "g32" };
-    k.hi4_v2_gemm_g32_asym = .{ .handle = null, .name = "g32_asym" };
-    k.hi4_v2_gemm_g128 = .{ .handle = null, .name = "g128" };
-    k.hi4_v2_gemm_g128_asym = .{ .handle = null, .name = "g128_asym" };
-    k.hi4_v2_gemm_g128_128x128 = .{ .handle = null, .name = "g128_128x128" };
+    k.hi4_v2_act_prep = testKernelDesc(1);
+    k.hi4_v2_gemm_g32 = testKernelDesc(2);
+    k.hi4_v2_gemm_g32_asym = testKernelDesc(3);
+    k.hi4_v2_gemm_g128 = testKernelDesc(4);
+    k.hi4_v2_gemm_g128_asym = testKernelDesc(5);
+    k.hi4_v2_gemm_g128_128x128 = testKernelDesc(6);
 
     var h = Hi4Mat{
         .wq = 1,
@@ -3603,25 +3613,25 @@ test "lfm3 hi4-v2 fused dispatch selects exact kernel and geometry and gates leg
     const sel_r3 = Runner.selectHi4V2GemmKernel(&k, h, 128, true).?;
     try std.testing.expectEqual(@as(u32, 128), sel_r3.bm);
     try std.testing.expectEqual(@as(u32, 512), sel_r3.threads);
-    try std.testing.expectEqualStrings("g128_128x128", sel_r3.kern.name);
+    try std.testing.expectEqual(@as(u64, 6), sel_r3.kern.symbol_ptr);
 
     const sel_r2 = Runner.selectHi4V2GemmKernel(&k, h, 128, false).?;
     try std.testing.expectEqual(@as(u32, 64), sel_r2.bm);
     try std.testing.expectEqual(@as(u32, 256), sel_r2.threads);
-    try std.testing.expectEqualStrings("g128", sel_r2.kern.name);
+    try std.testing.expectEqual(@as(u64, 4), sel_r2.kern.symbol_ptr);
 
     h.use_asym_zp = true;
-    try std.testing.expectEqualStrings("g128_asym", Runner.selectHi4V2GemmKernel(&k, h, 128, true).?.kern.name);
+    try std.testing.expectEqual(@as(u64, 5), Runner.selectHi4V2GemmKernel(&k, h, 128, true).?.kern.symbol_ptr);
 
     h.group = 32;
     h.use_asym_zp = false;
     const sel_g32 = Runner.selectHi4V2GemmKernel(&k, h, 64, true).?;
     try std.testing.expectEqual(@as(u32, 64), sel_g32.bm);
     try std.testing.expectEqual(@as(u32, 256), sel_g32.threads);
-    try std.testing.expectEqualStrings("g32", sel_g32.kern.name);
+    try std.testing.expectEqual(@as(u64, 2), sel_g32.kern.symbol_ptr);
 
     h.use_asym_zp = true;
-    try std.testing.expectEqualStrings("g32_asym", Runner.selectHi4V2GemmKernel(&k, h, 64, true).?.kern.name);
+    try std.testing.expectEqual(@as(u64, 3), Runner.selectHi4V2GemmKernel(&k, h, 64, true).?.kern.symbol_ptr);
 
     // Unsupported K_out > 16 or K % 256 != 0 or escaped rows fall back cleanly.
     h.n_esc_cols = 17;
@@ -3651,20 +3661,17 @@ test "lfm3 hi4-v2 fused dispatch selects exact kernel and geometry and gates leg
 test "loadHi4V2Meta parses hi4_v2_meta sidecar and gates v2 vs legacy dispatch" {
     var k: Kernels = undefined;
     k = std.mem.zeroes(Kernels);
-    k.hi4_v2_act_prep = .{ .handle = null, .name = "act" };
-    k.hi4_v2_gemm_g128 = .{ .handle = null, .name = "g128" };
-    k.hi4_v2_gemm_g128_asym = .{ .handle = null, .name = "g128_asym" };
-    k.hi4_v2_gemm_g128_128x128 = .{ .handle = null, .name = "g128_128x128" };
-    k.hi4_v2_gemm_g32 = .{ .handle = null, .name = "g32" };
-    k.hi4_v2_gemm_g32_asym = .{ .handle = null, .name = "g32_asym" };
+    k.hi4_v2_act_prep = testKernelDesc(1);
+    k.hi4_v2_gemm_g128 = testKernelDesc(4);
+    k.hi4_v2_gemm_g128_asym = testKernelDesc(5);
+    k.hi4_v2_gemm_g128_128x128 = testKernelDesc(6);
+    k.hi4_v2_gemm_g32 = testKernelDesc(2);
+    k.hi4_v2_gemm_g32_asym = testKernelDesc(3);
 
-    // Build a minimal in-memory Hix2Pack with one hi4-v2 matrix (meta present) and one legacy matrix (meta absent).
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const pack_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(pack_path);
-    const full_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/hi4_v2_meta.hix2pack", .{pack_path});
+    // Build a minimal Hix2Pack with one hi4-v2 matrix (meta present) and one legacy matrix (meta absent).
+    const full_path = try std.fmt.allocPrint(std.testing.allocator, "/tmp/hix2_lfm3_hi4_v2_meta_{d}.hix2pack", .{util.common.getPid()});
     defer std.testing.allocator.free(full_path);
+    defer hix2pack.unlinkPath(std.testing.allocator, full_path);
 
     var meta_v2_bytes: [16]u8 = undefined;
     std.mem.writeInt(u32, meta_v2_bytes[0..4], 2, .little);
@@ -3673,13 +3680,13 @@ test "loadHi4V2Meta parses hi4_v2_meta sidecar and gates v2 vs legacy dispatch" 
     std.mem.writeInt(u32, meta_v2_bytes[12..16], 128, .little);
     const signs_bytes: [256]u8 = @splat(1);
     const items = [_]hix2pack.PackWriteItem{
-        .{ .name = "v2.hi4_rot_signs", .dtype = .i8, .shape = &.{ 4, 64 }, .bytes = &signs_bytes },
-        .{ .name = "v2.hi4_v2_meta", .dtype = .u32, .shape = &.{4}, .bytes = &meta_v2_bytes },
-        .{ .name = "legacy.hi4_rot_signs", .dtype = .i8, .shape = &.{ 2, 128 }, .bytes = &signs_bytes },
+        .{ .name = "v2.hi4_rot_signs", .dtype = .i8, .shape = &.{ 4, 64 }, .data = &signs_bytes },
+        .{ .name = "v2.hi4_v2_meta", .dtype = .u32, .shape = &.{4}, .data = &meta_v2_bytes },
+        .{ .name = "legacy.hi4_rot_signs", .dtype = .i8, .shape = &.{ 2, 128 }, .data = &signs_bytes },
     };
     _ = try hix2pack.writePackFile(std.testing.allocator, full_path, .{ .hidden_size = 256, .num_layers = 1, .vocab_size = 32 }, &items);
 
-    var pack = try hix2pack.Hix2PackStream.open(std.testing.allocator, full_path);
+    var pack = try hix2pack.Hix2PackStream.open(std.testing.allocator, full_path, false, true);
     defer pack.deinit();
 
     var h_v2 = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 128 };
@@ -3689,7 +3696,7 @@ test "loadHi4V2Meta parses hi4_v2_meta sidecar and gates v2 vs legacy dispatch" 
     try std.testing.expect(h_v2.use_asym_zp);
     try std.testing.expectEqual(@as(u32, 64), h_v2.had_block);
     try std.testing.expect(Runner.canUseHi4V2Fused(&k, h_v2, 64, 256, true));
-    try std.testing.expectEqualStrings("g128_asym", Runner.selectHi4V2GemmKernel(&k, h_v2, 64, true).?.kern.name);
+    try std.testing.expectEqual(@as(u64, 5), Runner.selectHi4V2GemmKernel(&k, h_v2, 64, true).?.kern.symbol_ptr);
 
     // Absent sidecar keeps legacy defaults (v0/v1 path untouched).
     var h_leg = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 32 };
