@@ -2862,22 +2862,35 @@ fn submitRoutedMoeHi2V7Grouped(
             return;
         }
     }
+    // Deduplicate w13 FWHT+int8 quant (8x less work & DRAM traffic!) on Metal when all routed
+    // experts share the same col_seed and rot_in with no inv_col_scale.
+    const can_dedup_w13: bool = blk: {
+        if (!rk.k.is_metal or top_k <= 1 or pairs % top_k != 0 or n_exp == 0) break :blk false;
+        const seed0 = e13_list[0].col_seed;
+        const rot0 = e13_list[0].rot_in;
+        for (e13_list) |m13| {
+            if (m13.col_seed != seed0 or m13.rot_in != rot0 or m13.inv_col_scale_va != 0) break :blk false;
+        }
+        break :blk true;
+    };
+    const w13_dedup_flag: u32 = if (can_dedup_w13) abi.HIX2_HI2V7_X_DEDUP_BIT else 0;
 
-    // 1. Batched w13 FWHT + int8 quantization across all active pairs (zero host sync).
+    // 1. Batched w13 FWHT + int8 quantization across unique tokens (dedup) or active pairs.
+    const fw13_rows: u32 = if (can_dedup_w13) (pairs / top_k) else pairs;
     const fw13_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
         .x_va = blk_in_va,
         .expert_tbl_va = lw.moe.v7_w13_tbl.va,
         .router_ids_va = rids_va,
         .out_i8_va = rk.scratch.x_i8.va,
         .out_sc_va = rk.scratch.x_sc.va,
-        .pairs = pairs,
-        .x_src_div = top_k,
+        .pairs = fw13_rows,
+        .x_src_div = if (can_dedup_w13) 1 else top_k,
         .x_stride = H,
         .k_cols = H,
         .expert_mod = n_exp,
-        .swiglu_mode = 0,
+        .swiglu_mode = if (can_dedup_w13) 2 else 0,
     };
-    try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, k_fwht, .{ fw13_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, q_pipe);
 
     const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, 16);
     const can_nax_prefill: bool = blk: {
@@ -2922,7 +2935,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 .x_stride = H,
                 .x_raw_stride = H,
                 .expert_mod = n_exp,
-                .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+                .flags = abi.HIX2_HI2V7_USE_SLC_BIT | w13_dedup_flag,
                 .pad0 = 0,
             };
             try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13.?, .{ (2 * inter) / 32, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
@@ -2982,7 +2995,7 @@ fn submitRoutedMoeHi2V7Grouped(
         .x_stride = H,
         .x_raw_stride = H,
         .expert_mod = n_exp,
-        .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+        .flags = abi.HIX2_HI2V7_USE_SLC_BIT | w13_dedup_flag,
         .pad0 = 0,
     };
     if (rk.k.is_metal) {
