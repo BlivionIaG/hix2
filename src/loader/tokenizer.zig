@@ -101,14 +101,27 @@ pub const BpeTokenizer = struct {
 
     fn readOptionalSiblingAlloc(allocator: std.mem.Allocator, tok_path: []const u8, name: []const u8, max_bytes: usize) !?[]u8 {
         const dir = std.fs.path.dirname(tok_path) orelse ".";
-        const joined = try std.fs.path.join(allocator, &.{ dir, name });
-        defer allocator.free(joined);
         var threaded = std.Io.Threaded.init(allocator, .{});
         defer threaded.deinit();
-        return std.Io.Dir.cwd().readFileAlloc(threaded.io(), joined, allocator, .limited(max_bytes)) catch |err| switch (err) {
-            error.FileNotFound => return null,
+        const joined = try std.fs.path.join(allocator, &.{ dir, name });
+        defer allocator.free(joined);
+        if (std.Io.Dir.cwd().readFileAlloc(threaded.io(), joined, allocator, .limited(max_bytes))) |bytes| {
+            return bytes;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
             else => return err,
-        };
+        }
+        // For nested `tiktoken/tokenizer.model` layouts, fall back to snapshot root configs.
+        if (std.mem.eql(u8, std.fs.path.basename(dir), "tiktoken")) {
+            const parent = std.fs.path.dirname(dir) orelse ".";
+            const root_joined = try std.fs.path.join(allocator, &.{ parent, name });
+            defer allocator.free(root_joined);
+            return std.Io.Dir.cwd().readFileAlloc(threaded.io(), root_joined, allocator, .limited(max_bytes)) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+        }
+        return null;
     }
 
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
