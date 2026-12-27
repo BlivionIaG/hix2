@@ -66,6 +66,20 @@ pub const VcnJob = struct {
 
 pub const VcnVisionPool = struct {
     pub const NUM_SLOTS: usize = 2;
+    pub const INITIAL_SLOT_BYTES: u64 = 4 * 1024 * 1024;
+    pub const MAX_SLOT_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Conservative VRAM reservation for `VcnVisionPool` NV12 decode slots given a model's
+    /// maximum target image dimensions. Each `VcnSlot.dst_bo` allocates on demand starting at
+    /// `INITIAL_SLOT_BYTES` (4 MiB), aligns Y pitch to 256 B and height to 16 px, and is capped
+    /// at `MAX_SLOT_BYTES` (256 MiB/slot) matching `vcn.JpegSurfaceLayout`.
+    pub fn estimatedSlotsBytes(max_w: u32, max_h: u32) u64 {
+        const y_pitch: u64 = std.mem.alignForward(u64, @max(@as(u64, max_w), 1), 256);
+        const aligned_h: u64 = std.mem.alignForward(u64, @max(@as(u64, max_h), 1), 16);
+        const nv12_bytes: u64 = y_pitch * aligned_h + y_pitch * (aligned_h / 2);
+        const per_slot: u64 = @min(@max(std.mem.alignForward(u64, nv12_bytes, 4096), INITIAL_SLOT_BYTES), MAX_SLOT_BYTES);
+        return @as(u64, NUM_SLOTS) * per_slot;
+    }
 
     device: hal.DeviceHAL,
     dev_idx: u32,
@@ -197,6 +211,16 @@ pub const VcnVisionPool = struct {
         self.q1_pending[slot_idx] = true;
     }
 };
+
+test "estimatedSlotsBytes scales dynamically from image dimensions" {
+    // 1540x1540 NV12 = 1792 * 1552 * 1.5 = 4,171,776 B -> 4 MiB/slot * 2 = 8 MiB
+    try std.testing.expectEqual(@as(u64, 2 * 4 * 1024 * 1024), VcnVisionPool.estimatedSlotsBytes(1540, 1540));
+    // 3840x2160 NV12 = 3840 * 2160 * 1.5 = 12,441,600 B -> aligned 4 KiB * 2 slots
+    const uhd_per_slot = std.mem.alignForward(u64, 3840 * 2160 + 3840 * 1080, 4096);
+    try std.testing.expectEqual(@as(u64, 2 * uhd_per_slot), VcnVisionPool.estimatedSlotsBytes(3840, 2160));
+    // Clamped at MAX_SLOT_BYTES (256 MiB/slot) for oversized dimensions
+    try std.testing.expectEqual(@as(u64, 2 * VcnVisionPool.MAX_SLOT_BYTES), VcnVisionPool.estimatedSlotsBytes(16384, 16384));
+}
 
 test "decodeJpegWithCpuFallback falls back cleanly when VCN unavailable" {
     var dec = try decodeJpegWithCpuFallback(std.testing.allocator, null, null, null, 0, &vcn.TEST_JPEG_64X64);

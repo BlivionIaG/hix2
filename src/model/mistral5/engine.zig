@@ -294,12 +294,14 @@ fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo, cfg: Engine
     if (cfg.no_vision or !info.has_vision) return 0;
     const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
     const resize_tmp_max_b: u64 = @as(u64, vision_mod.MAX_STAGE_DIM) * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32);
-    // CPU decode enforces <= MAX_STAGE_PIXELS (192 MiB RGB) and <= MAX_STAGE_DIM height (resize_tmp).
-    // VCN adds <= 512 MiB RGB/NV12 headroom + 2 * 256 MiB VCN JPEG slots.
-    const staging_b: u64 = if (cfg.has_vcn_jpeg)
-        512 * 1024 * 1024 + resize_tmp_max_b + 512 * 1024 * 1024
+    // Reserve CPU RGB staging (MAX_STAGE_PIXELS * 3 = 192 MiB) plus dynamic VCN NV12 slots
+    // sized from actual max image dimensions + 64 MiB headroom (avoiding 1 GiB worst-case 16K
+    // upfront reservation on 8 GiB GPUs).
+    const vcn_slots_b: u64 = if (cfg.has_vcn_jpeg)
+        vcn_pool_mod.VcnVisionPool.estimatedSlotsBytes(vc.max_image_size, vc.max_image_size) + 64 * 1024 * 1024
     else
-        vision_mod.MAX_STAGE_PIXELS * 3 + resize_tmp_max_b;
+        0;
+    const staging_b: u64 = vision_mod.MAX_STAGE_PIXELS * 3 + resize_tmp_max_b + vcn_slots_b;
     return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + staging_b, 4096);
 }
 
@@ -565,6 +567,7 @@ pub const Mistral5Engine = struct {
     total_mtp_accepted: u64 = 0,
     total_radix_hits: u64 = 0,
     total_radix_evictions: u64 = 0,
+    total_vcn_decodes: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
 
     pub fn initFromPack(
@@ -1946,6 +1949,7 @@ pub const Mistral5Engine = struct {
                                 .is_gray = frame.is_gray,
                             } }, frame.width, frame.height, grid);
                             try pool_opt.?.markSlotGpuBusy(rk0_q, slot_id);
+                            self.total_vcn_decodes += 1;
                         },
                         .rgb => |rgb_img| {
                             _ = try vis.encodeImage(.{ .rgb_u8 = rgb_img.rgb }, rgb_img.width, rgb_img.height, grid);
@@ -2333,6 +2337,7 @@ pub const Mistral5Engine = struct {
             .total_requests_cancelled = self.total_requests_cancelled,
             .total_radix_hits = self.total_radix_hits,
             .total_radix_evictions = self.total_radix_evictions,
+            .total_vcn_decodes = self.total_vcn_decodes,
             .moe_offload_vram_mb = self.cfg.moe_offload_vram_mb,
             .moe_offload_hits = moe_hits,
             .moe_offload_demand_misses = moe_demand_misses,
@@ -3270,6 +3275,29 @@ test "Mistral5 KirKvO1 Tier-0 VRAM sizing is O(1) across 64K and 262K for FP16/I
             try std.testing.expect(computePoolBlocksForBudget(&info_with_mtp_w, cfg_o1_mtp_flag, 4, tight_budget) >= expected_blks);
         }
     }
+}
+
+test "Mistral5 estimateVisionScratchBytes bounds VCN staging from actual image dims" {
+    var mc = model_config.defaultsForArch(.mistral5);
+    mc.vis_image_size = 1540;
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .hi2_v6,
+        .has_vision = true,
+        .has_mtp = true,
+        .n_gdp = 1,
+        .n_dsa = 1,
+        .n_moe = 1,
+        .weights_bytes_per_rank = 1024 * 1024,
+        .mtp_weights_bytes_per_rank = 0,
+        .non_moe_weights_bytes_per_rank = 1024 * 1024,
+        .max_moe_page_bytes = 512 * 1024,
+    };
+    const no_vcn = estimateVisionScratchBytes(&info, .{ .no_vision = false, .has_vcn_jpeg = false });
+    const with_vcn = estimateVisionScratchBytes(&info, .{ .no_vision = false, .has_vcn_jpeg = true });
+    // Dynamic 2x 4 MiB NV12 slots + 64 MiB headroom = 72 MiB delta (vs old 832 MiB delta / 1.28 GiB total).
+    try std.testing.expectEqual(@as(u64, 72 * 1024 * 1024), with_vcn - no_vcn);
+    try std.testing.expect(with_vcn > no_vcn);
 }
 
 test "Mistral5 engine and runner semantic closure" {

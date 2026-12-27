@@ -136,7 +136,7 @@ void hix2_v6_gemv_a8_m8(Hix2V5GemvA8Args args) {
     v6_gemv_a8_multi_dense_impl<8>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12)))
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(10, 12)))
 void hix2_v6_gemv_a8_grouped(Hix2V5GemvA8GroupedArgs args) {
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);
