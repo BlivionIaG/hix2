@@ -2879,7 +2879,7 @@ fn submitRoutedMoeHi2V7Grouped(
     };
     try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, q_pipe);
 
-    const max_tiles: u32 = @min(pairs, pairs / 16 + n_exp);
+    const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, 16);
     const can_nax_prefill: bool = blk: {
         if (pairs < 64 or n_exp > 512 or top_k == 0) break :blk false;
         if (kv7.moe_gemm_nax_w13 == null or kv7.moe_gemm_nax_w2_unrot128 == null) break :blk false;
