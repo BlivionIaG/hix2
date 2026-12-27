@@ -164,7 +164,9 @@ pub const StageChannel = struct {
 
         const arrive_buf = try device.allocMem(src_dev, FLAG_PAGE_BYTES, .device_cached);
         errdefer device.freeMem(arrive_buf);
-        const wait_wake_buf = try device.allocMem(dst_dev, FLAG_PAGE_BYTES, .device_cached);
+        // Host-pinned so the host can observe timeout/abort word `32 + slot` directly
+        // even when `p2p_state_va == 0`.
+        const wait_wake_buf = try device.allocMem(dst_dev, FLAG_PAGE_BYTES, .host_pinned);
         errdefer device.freeMem(wait_wake_buf);
 
         const zeros: [FLAG_PAGE_BYTES]u8 = @splat(0);
@@ -356,6 +358,18 @@ pub const StageChannel = struct {
         if (!self.peer_mapped or self.dst_stage_va == 0) return error.Unsupported;
         if (n_bytes > self.slot_bytes) return error.BufferTooSmall;
         try self.device.submitCopyAsync(q, self.stageSlotVaRemote(seq), src_va, n_bytes, sig);
+    }
+
+    /// Checks whether `hix2_pp_wait_recv` recorded a timeout/abort for `seq`
+    /// in coherent `wait_wake_buf[32 + slot]`.
+    pub fn checkWaitTimeout(self: *const StageChannel, seq: u32) hal.Error!void {
+        const wake_hp = self.wait_wake_buf.host_ptr orelse return;
+        const idx: usize = 32 + @as(usize, self.slotIndex(seq));
+        const word_ptr: *const u32 = @ptrCast(@alignCast(wake_hp + idx * @sizeOf(u32)));
+        const got = @atomicLoad(u32, word_ptr, .acquire);
+        if (got != 0 and @as(i32, @bitCast(got -% seq)) >= 0) {
+            return error.Timeout;
+        }
     }
 
     /// Host-bounce copy path used when the producer GPU cannot map destination memory
@@ -816,6 +830,12 @@ test "StageChannel uses P2P BAR when available and auto-falls back to host-pinne
         try t.expectEqual(@as(u8, 0x5A), mock.host_stage_mem[ch.slotOffset(3)]);
         const fptr: *const u32 = @ptrCast(@alignCast(&mock.host_flag_mem[ch.flagOffset(3)]));
         try t.expectEqual(@as(u32, 3), fptr.*);
+        // Clean wait_wake_buf reports no timeout; abort sentinel seq triggers error.Timeout.
+        try ch.checkWaitTimeout(3);
+        const abort_ptr: *u32 = @ptrCast(@alignCast(&mock.host_flag_mem[(32 + ch.slotIndex(3)) * @sizeOf(u32)]));
+        abort_ptr.* = 3;
+        try t.expectError(error.Timeout, ch.checkWaitTimeout(3));
+        abort_ptr.* = 0;
         ch.deinit();
         try t.expectEqual(mock.alloc_count, mock.free_count);
     }

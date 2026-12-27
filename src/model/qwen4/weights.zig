@@ -3491,6 +3491,11 @@ pub const Qwen4Weights = struct {
         }
 
         const num_layers: usize = @intCast(mc.num_hidden_layers);
+        const stage = cfg.stage orelse pp_plan.StageSlice.fullModel(@intCast(num_layers));
+        try stage.validate(@intCast(num_layers));
+        if (offload_moe and !stage.isFullModel(@intCast(num_layers))) {
+            return error.Unsupported;
+        }
         const has_v7_experts_pack = has_v7_pack and mc.n_routed_experts > 0 and
             (stream.getEntry("L0.moe.e0.w13.hi2v7blob") != null);
         const stream_moe = offload_moe and tp_world == 1 and (has_v7_experts_pack or mc.quant_format == .hi2_v5_0);
@@ -3556,9 +3561,6 @@ pub const Qwen4Weights = struct {
             @as(u64, cfg.kv_offload_ram_mb) * 1024 * 1024 +
             (if (offload_moe and cfg.moe_offload_disk_path != null) @as(u64, 4) * 1024 * 1024 * 1024 else 0);
         const ple_mode = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes, ple_reserved_ram_bytes);
-
-        const stage = cfg.stage orelse pp_plan.StageSlice.fullModel(@intCast(num_layers));
-        try stage.validate(@intCast(num_layers));
 
         const has_mtp_pack = (stream.getEntry("mtp.fc_embedding") != null);
         if (stage.has_head and cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
@@ -6116,6 +6118,10 @@ test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reser
     );
 }
 
+pub fn sliceStagePageBytes(pb_full: []const usize, stage: pp_plan.StageSlice) []const usize {
+    return pb_full[stage.layer_start..stage.layer_end];
+}
+
 test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
     const mc = @import("config.zig").defaultModelConfig();
     const sh = try types.Qwen4ShardingPlan.init(&mc, 1, 0);
@@ -6128,4 +6134,11 @@ test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
         sum += sb;
     }
     try std.testing.expectEqual(full, sum);
+
+    var pb_full: [40]usize = undefined;
+    for (&pb_full, 0..) |*v, i| v.* = (i + 1) * 1024;
+    const s1 = sliceStagePageBytes(&pb_full, plan.stages[1]);
+    try std.testing.expectEqual(@as(usize, plan.stages[1].layerCount()), s1.len);
+    try std.testing.expectEqual(pb_full[plan.stages[1].layer_start], s1[0]);
+    try std.testing.expectEqual(pb_full[plan.stages[1].layer_end - 1], s1[s1.len - 1]);
 }

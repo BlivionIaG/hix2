@@ -157,6 +157,9 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
             const bool aborted = (args.local_flag_va != 0ull)
                 ? pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks)
                 : false;
+            if (aborted && args.local_arrive_va != 0ull) {
+                hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
+            }
             s_abort = aborted ? 1u : 0u;
         }
         __syncthreads();
@@ -166,7 +169,9 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
             if (bid == 0u) {
                 if (args.local_flag_va != 0ull && pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks)) {
                     ab = 1u;
-                    __hip_atomic_store(&wake_p[32u + p], args.seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    if (args.local_arrive_va != 0ull) {
+                        hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
+                    }
                 }
                 __hip_atomic_store(&wake_p[16u + p], args.seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             } else {
@@ -179,7 +184,7 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
                 }
             }
             if (ab == 0u && args.dst_stage_va != 0ull) {
-                __hip_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
             }
             s_abort = ab;
         }

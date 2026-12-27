@@ -8763,9 +8763,11 @@ fn submitFinalLmHeadAndSample(
                     (if (self.pp_seq == 0) 1 else self.pp_seq)
                 else
                     1;
-                try pp_ret.submitTokenWriteback(rk.q, pp_seq_wb, out_tok_base_va, @intCast(n_sample), q_pipe);
-                if (active_capture.*) {
-                    if (active_graphs[0]) |g| try recordPpHandoffPatches(g, true, false);
+                if (pp_ret.peer_mapped) {
+                    try pp_ret.submitTokenWriteback(rk.q, pp_seq_wb, out_tok_base_va, @intCast(n_sample), q_pipe);
+                    if (active_capture.*) {
+                        if (active_graphs[0]) |g| try recordPpHandoffPatches(g, true, false);
+                    }
                 }
             }
         }
@@ -10481,14 +10483,19 @@ fn forwardBatchImpl(
         }
 
         if (!pp_stage.has_head) {
+            var any_host_bounce = false;
             if (pp_has_out) {
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     if (self.pp_out[r]) |ch_out| {
-                        try ch_out.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
                         pp_seq_used = true;
-                        if (active_capture) {
-                            if (active_graphs[r]) |g| try recordPpHandoffPatches(g, true, false);
+                        if (ch_out.peer_mapped) {
+                            try ch_out.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                            if (active_capture) {
+                                if (active_graphs[r]) |g| try recordPpHandoffPatches(g, true, false);
+                            }
+                        } else {
+                            any_host_bounce = true;
                         }
                     }
                 }
@@ -10507,6 +10514,18 @@ fn forwardBatchImpl(
                 const rk = self.rankAt(r);
                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
                 submitted_work[r] = false;
+                if (!pp_stage.has_embed and pp_has_in) {
+                    if (self.pp_in[r]) |ch_in| {
+                        try ch_in.checkWaitTimeout(pp_seq_cur);
+                    }
+                }
+                if (any_host_bounce) {
+                    if (self.pp_out[r]) |ch_out| {
+                        if (!ch_out.peer_mapped) {
+                            try ch_out.copyViaHostStaging(pp_seq_cur, rk.scratch_arena.buf, rk.scratch.s.offset, act_bytes);
+                        }
+                    }
+                }
                 if (rk.w.expert_pager) |*ep| {
                     if (use_dual_stage) try ep.drainPrefillColdStage(rk.q);
                     ep.unpinAllLayers();
