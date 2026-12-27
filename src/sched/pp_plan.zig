@@ -274,9 +274,13 @@ pub fn planStages(
         pref[l + 1] = pref[l] + profile.layerWeight(l);
     }
 
+    // Two-pass exact DP:
+    //   Pass 1: minimize bottleneck `max_stage_cost` (exact optimal substructure).
+    //   Pass 2: minimize additive `sum_of_squares` subject to `stage_cost <= opt_max + eps`
+    //           (exact optimal substructure; avoids dropping prefixes whose slightly higher
+    //            intermediate max is dominated by a larger endpoint head/embed cost).
     const inf = std.math.inf(f64);
     const eps = 1e-9;
-    // DP state: stages 0..s covering layers [0, i).
     var dp_max: [MAX_PP_WORLD][MAX_AUTO_LAYERS + 1]f64 = undefined;
     var dp_sq: [MAX_PP_WORLD][MAX_AUTO_LAYERS + 1]f64 = undefined;
     var parent: [MAX_PP_WORLD][MAX_AUTO_LAYERS + 1]u16 = undefined;
@@ -289,38 +293,51 @@ pub fn planStages(
         }
     }
 
-    // Base case: stage 0 covers [0, i) for i >= 1.
+    // Pass 1: exact minimax bottleneck.
     for (1..L + 1) |i| {
         if (L - i < P - 1) break;
-        const c = profile.embed_cost + pref[i];
-        dp_max[0][i] = c;
-        dp_sq[0][i] = c * c;
+        dp_max[0][i] = profile.embed_cost + pref[i];
     }
-
     for (1..P) |s| {
         const is_last = (s + 1 == P);
         const min_end = s + 1;
         const max_end = L - (P - 1 - s);
         const extra = if (is_last) profile.head_cost else 0.0;
         for (min_end..max_end + 1) |i| {
-            // Try split point k in [s, i - 1]. Iterating ascending means on exact ties
-            // we keep the earlier k when maximizing earlier stage size if desired, or
-            // replace on `>=` to maximize earlier stage size (e.g. 14/13/13 over 13/13/14).
             for (s..i) |k| {
                 const prev_max = dp_max[s - 1][k];
                 if (!std.math.isFinite(prev_max)) continue;
-                const seg = (pref[i] - pref[k]) + extra;
-                const cand_max = @max(prev_max, seg);
-                const cand_sq = dp_sq[s - 1][k] + seg * seg;
-                const cur_max = dp_max[s][i];
-                const cur_sq = dp_sq[s][i];
-                const better_max = cand_max < cur_max - eps;
-                const tie_max = @abs(cand_max - cur_max) <= eps;
-                const better_sq = cand_sq < cur_sq - eps;
-                const tie_sq = @abs(cand_sq - cur_sq) <= eps;
-                // On exact (max, sq) tie, larger split point k assigns more layers to earlier stages.
-                if (better_max or (tie_max and (better_sq or tie_sq))) {
+                const cand_max = @max(prev_max, (pref[i] - pref[k]) + extra);
+                if (cand_max < dp_max[s][i]) {
                     dp_max[s][i] = cand_max;
+                }
+            }
+        }
+    }
+    const opt_max = dp_max[P - 1][L];
+
+    // Pass 2: exact minimum sum-of-squares among all partitions with every stage <= opt_max + eps.
+    for (1..L + 1) |i| {
+        if (L - i < P - 1) break;
+        const c = profile.embed_cost + pref[i];
+        if (c <= opt_max + eps) {
+            dp_sq[0][i] = c * c;
+        }
+    }
+    for (1..P) |s| {
+        const is_last = (s + 1 == P);
+        const min_end = s + 1;
+        const max_end = L - (P - 1 - s);
+        const extra = if (is_last) profile.head_cost else 0.0;
+        for (min_end..max_end + 1) |i| {
+            for (s..i) |k| {
+                const prev_sq = dp_sq[s - 1][k];
+                if (!std.math.isFinite(prev_sq)) continue;
+                const seg = (pref[i] - pref[k]) + extra;
+                if (seg > opt_max + eps) continue;
+                const cand_sq = prev_sq + seg * seg;
+                // On exact sq tie, larger split point k assigns more layers to earlier stages.
+                if (cand_sq <= dp_sq[s][i] + eps) {
                     dp_sq[s][i] = cand_sq;
                     parent[s][i] = @intCast(k);
                 }
@@ -428,6 +445,45 @@ test "pp_plan VRAM/compute-weighted balancing accounts for embed, head/spec, and
     try t.expectEqual(@as(u32, 15), weighted_asym.stages[1].layerCount());
     try t.expectEqual(@as(u32, 12), weighted_asym.stages[2].layerCount());
     try t.expectApproxEqAbs(@as(f64, 15.0), weighted_asym.maxStageCost(), 1e-9);
+
+    // Regression: single-pass (max, sq) DP could drop a prefix with slightly higher intermediate
+    // max but strictly lower sum-of-squares when a large head_cost dominates the final bottleneck.
+    // Exhaustive oracle check on P=5, L=8 with large head_cost=10 verifies exact global optimum.
+    const tricky_layers = [_]f64{ 7.0, 2.0, 3.0, 1.0, 3.0, 2.0, 2.0, 1.0 };
+    const tricky_profile = LayerCostProfile{
+        .embed_cost = 0.0,
+        .head_cost = 10.0,
+        .per_layer_costs = &tricky_layers,
+    };
+    const got = try planStages(8, 1, 5, 5, tricky_profile, null);
+    var brute_best_max: f64 = std.math.inf(f64);
+    var brute_best_sq: f64 = std.math.inf(f64);
+    const L_t: usize = tricky_layers.len;
+    for (1..L_t) |c1| {
+        for (c1 + 1..L_t) |c2| {
+            for (c2 + 1..L_t) |c3| {
+                for (c3 + 1..L_t) |c4| {
+                    const cuts = [_]usize{ 0, c1, c2, c3, c4, L_t };
+                    var mx: f64 = 0.0;
+                    var sq: f64 = 0.0;
+                    for (0..5) |si| {
+                        var sc: f64 = if (si == 4) tricky_profile.head_cost else 0.0;
+                        for (cuts[si]..cuts[si + 1]) |li| sc += tricky_layers[li];
+                        mx = @max(mx, sc);
+                        sq += sc * sc;
+                    }
+                    if (mx < brute_best_max - 1e-9 or (@abs(mx - brute_best_max) <= 1e-9 and sq < brute_best_sq - 1e-9)) {
+                        brute_best_max = mx;
+                        brute_best_sq = sq;
+                    }
+                }
+            }
+        }
+    }
+    var got_sq: f64 = 0.0;
+    for (got.costs()) |c| got_sq += c * c;
+    try t.expectApproxEqAbs(brute_best_max, got.maxStageCost(), 1e-9);
+    try t.expectApproxEqAbs(brute_best_sq, got_sq, 1e-9);
 
     // Equal embed=1.0 and head=1.0 on 40 layers / PP=3 -> 13/14/13 (all stages cost 14.0!).
     const sym_w = try planStages(40, 1, 3, 3, .{

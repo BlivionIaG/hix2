@@ -176,7 +176,7 @@ pub const Qwen4Engine = struct {
     pp_stage: ?pp_plan.StageSlice = null,
     pp_in: ?*p2p_pp.StageChannel = null,
     pp_out: ?*p2p_pp.StageChannel = null,
-    pp_seq: u32 = 0,
+    pp_seq: u32 = 1,
     peer_ranks: []weights.Qwen4PeerRank = &.{},
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     host_tp_logits: []f32 = &.{},
@@ -317,6 +317,14 @@ pub const Qwen4Engine = struct {
 
     pub fn verifyMegaWorkerAt(self: *Qwen4Engine, r: usize) *megakernel.Qwen4VerifyMegaWorker {
         return if (r == 0) &(self.verify_mega_worker.?) else &(self.peer_verify_mega_workers[r - 1].?);
+    }
+
+    pub fn advancePpSeq(self: *Qwen4Engine) u32 {
+        const cur = if (self.pp_seq == 0) 1 else self.pp_seq;
+        var next = cur +% 1;
+        if (next == 0) next = 1;
+        self.pp_seq = next;
+        return cur;
     }
 
     pub fn supportsMegakernelModel(self: *const Qwen4Engine) bool {
@@ -5958,4 +5966,18 @@ test "Qwen4Engine bounds aggregate spotlight pinned bytes while permitting solo 
     try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_1m, budget));
     try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_1m, bytes_262k, budget));
     try std.testing.expect(!Qwen4Engine.canAdmitSpotlightPinnedBytes(1, bytes_262k, std.math.maxInt(usize), budget));
+}
+
+test "Qwen4Engine PP doorbell sequence starts at 1 and skips 0 on wrap" {
+    var eng: Qwen4Engine = undefined;
+    eng.pp_seq = 1;
+    try std.testing.expectEqual(@as(u32, 1), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 2), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 3), eng.pp_seq);
+    eng.pp_seq = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 1), eng.pp_seq);
+    eng.pp_seq = 0;
+    try std.testing.expectEqual(@as(u32, 1), eng.advancePpSeq());
+    try std.testing.expectEqual(@as(u32, 2), eng.pp_seq);
 }

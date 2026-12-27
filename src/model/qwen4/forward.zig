@@ -8727,7 +8727,10 @@ fn submitFinalLmHeadAndSample(
         }
         if (w == 1 and (comptime @hasField(@TypeOf(self.*), "pp_out"))) {
             if (self.pp_out) |pp_ret| {
-                const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq")) self.pp_seq else 0;
+                const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
+                    (if (self.pp_seq == 0) 1 else self.pp_seq)
+                else
+                    1;
                 try pp_ret.submitTokenWriteback(rk.q, pp_seq_wb, out_tok_base_va, @intCast(n_sample), q_pipe);
             }
         }
@@ -10038,7 +10041,15 @@ fn forwardBatchImpl(
             pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
         const pp_has_in = (comptime @hasField(@TypeOf(self.*), "pp_in")) and self.pp_in != null;
         const pp_has_out = (comptime @hasField(@TypeOf(self.*), "pp_out")) and self.pp_out != null;
-        const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq")) self.pp_seq else 0;
+        const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
+            (if (self.pp_seq == 0) 1 else self.pp_seq)
+        else
+            1;
+        defer if (pp_has_in or pp_has_out) {
+            if (comptime @hasField(@TypeOf(self.*), "pp_seq")) {
+                _ = self.advancePpSeq();
+            }
+        };
         const act_bytes: u32 = @intCast(@as(usize, m_tot) * @as(usize, HC * H) * 2);
 
         if (!seg0_split_hit) {

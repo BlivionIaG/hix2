@@ -299,6 +299,7 @@ pub fn main(init: std.process.Init) !void {
         try cli_args.printUsage(cli.command, out);
         return;
     }
+    try rejectUnwiredPp(cli.pp_world, cli.pp_splits_csv, cli.run_test_server or cli.isServe() or cli.command == .@"test" or cli.command == .bench or cli.command == .quality, out);
 
     if (cli.command == .@"init-config") {
         try cli_init_config.run(allocator, io, em.get("HOME"), .{
@@ -469,7 +470,6 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
     }
-    try rejectUnwiredPp(cli.pp_world, cli.pp_splits_csv, cli.run_test_server or cli.isServe() or cli.command == .@"test" or cli.command == .bench or cli.command == .quality, out);
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
         if (!isFitq2ServeSupported(active_model_cfg.arch, cli.backend_kind)) {
