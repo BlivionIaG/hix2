@@ -1329,8 +1329,6 @@ pub const Qwen4Weights = struct {
     num_qsa_layers: usize,
     q_copy: ?hal.QueueHandle = null,
     expert_pager: ?expert_pager.MoeExpertPager = null,
-    vram_arbiter: ?vram_arbiter.VramBudgetArbiter = null,
-    kv_staging_ring: ?vram_arbiter.SharedStagingRing = null,
 
     pub fn useVocabHead(self: *const Qwen4Weights, k: *const types.Qwen4Kernels) bool {
         return self.vocab_lm_head != null and k.vocab_head.loaded and @import("util").env.getVocabHeadEnabled();
@@ -3631,29 +3629,6 @@ pub const Qwen4Weights = struct {
         self.has_vision = (self.stream.?.getEntry("vis.patch_w") != null);
 
         if (streamed_pb_per_layer) |pb_per_layer| {
-            var max_page_bytes: u64 = 0;
-            for (pb_per_layer) |pb| max_page_bytes = @max(max_page_bytes, @as(u64, @intCast(pb)));
-            const staging_cap = @max(
-                vram_arbiter.MIN_KV_STAGING_RESERVE_BYTES * 2,
-                std.mem.alignForward(u64, max_page_bytes * 4, 1024 * 1024),
-            );
-            const reserve_bytes: u64 = 512 * 1024 * 1024;
-            const pager_vram_bytes: u64 = @as(u64, pager_cfg_plan.vram_budget_mb) * 1024 * 1024;
-            const weights_bytes: u64 = @intCast(self.weights_arena.buf.size);
-            const total_budget_bytes = weights_bytes +| pager_vram_bytes +| reserve_bytes;
-            const plan = try planQwen4KvArbiterBudget(
-                total_budget_bytes,
-                reserve_bytes,
-                weights_bytes,
-                0,
-                0,
-                0,
-                0,
-                staging_cap,
-            );
-            self.vram_arbiter = plan.arbiter;
-            self.kv_staging_ring = plan.kv_staging_ring;
-
             const qc = try device.createQueue(dev_idx, .normal);
             self.q_copy = qc;
             self.expert_pager = try expert_pager.MoeExpertPager.initStaged(
@@ -4430,8 +4405,6 @@ pub const Qwen4Weights = struct {
             ep.deinit();
             self.expert_pager = null;
         }
-        self.vram_arbiter = null;
-        self.kv_staging_ring = null;
         if (self.q_copy) |qc| {
             self.device.destroyQueue(qc);
             self.q_copy = null;
@@ -5380,8 +5353,10 @@ pub const RankResources = struct {
     zero_descs_buf: hal.GpuBuf,
     zero_descs_per_slot: usize,
     max_split_toks: u32,
+    arbiter_plan: ?Qwen4ArbiterPlan = null,
 
     pub fn deinitAll(self: *RankResources, allocator: std.mem.Allocator, device: hal.DeviceHAL) void {
+        self.arbiter_plan = null;
         if (self.tp_logits_stage) |b| device.freeMem(b);
         if (self.vram_snap) |*vs| vs.deinit(device);
         if (self.radix) |*rt| rt.deinit();
@@ -5739,6 +5714,34 @@ pub fn initRankResources(
     };
     try scratch_arena.zeroSlice(allocator, device, scratch.gdn_arrive_ctr);
 
+    const arbiter_plan: ?Qwen4ArbiterPlan = if (weights.expert_pager != null) blk_arb: {
+        const w_bytes: u64 = @intCast(weights.weights_arena.buf.size);
+        const kv_actual_bytes: u64 = @intCast(kv_arena_bytes);
+        const kv_scratch_bytes: u64 = @intCast(scratch_bytes);
+        const full_kv_baseline_bytes: u64 = @as(u64, cfg.max_active_seqs) *
+            @as(u64, num_blocks) *
+            @as(u64, weights.num_qsa_layers) *
+            @as(u64, blk_bytes);
+        const reserve_bytes: u64 = 512 * 1024 * 1024;
+        const pager_vram_bytes: u64 = @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024;
+        const total_budget_bytes = w_bytes +| kv_actual_bytes +| kv_scratch_bytes +| pager_vram_bytes +| reserve_bytes;
+        const qsa_stage_bytes = @as(u64, @max(weights.num_qsa_layers, 1)) * @as(u64, blk_bytes) * 4;
+        const staging_cap = @max(
+            vram_arbiter.MIN_KV_STAGING_RESERVE_BYTES * 2,
+            std.mem.alignForward(u64, qsa_stage_bytes, 1024 * 1024),
+        );
+        break :blk_arb try planQwen4KvArbiterBudget(
+            total_budget_bytes,
+            reserve_bytes,
+            w_bytes,
+            kv_actual_bytes,
+            0,
+            kv_scratch_bytes,
+            full_kv_baseline_bytes,
+            staging_cap,
+        );
+    } else null;
+
     return .{
         .state_arena = state_arena,
         .scratch_arena = scratch_arena,
@@ -5755,6 +5758,7 @@ pub fn initRankResources(
         .zero_descs_buf = zero_descs_buf,
         .zero_descs_per_slot = zero_descs_per_slot,
         .max_split_toks = @intCast(max_split_toks),
+        .arbiter_plan = arbiter_plan,
     };
 }
 
