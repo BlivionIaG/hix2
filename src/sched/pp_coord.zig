@@ -919,7 +919,7 @@ pub const PpCoordinator = struct {
         const max_toks: usize = if (sl.sampling.max_tokens > 0) sl.sampling.max_tokens else 1;
         const is_eos = self.eos.contains(sl.eos_override, tok);
         const finished = (force_finish_reason != null) or is_eos or sl.generated >= max_toks or
-            (sl.pos >= self.modelInfo().max_seq_len);
+            (sl.pos +| 1 >= self.modelInfo().max_seq_len);
         const reason: []const u8 = if (force_finish_reason) |r|
             r
         else if (is_eos)
