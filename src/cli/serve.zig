@@ -6667,19 +6667,21 @@ pub fn computeQwen4PpStageKvBlocks(
     const fixed = stage_weights_bytes +| stage_scratch_bytes +| (@as(u64, max_active_seqs) *| stage_non_kv_per_slot);
     if (fixed >= stage_avail_vram) return error.OutOfMemory;
     const fit_blocks: usize = @intCast((stage_avail_vram - fixed) / stage_kv_blk_bytes);
-    if (fit_blocks < num_blocks_per_seq) return error.OutOfMemory;
-    return @min(max_active_seqs * num_blocks_per_seq, fit_blocks);
+    const desired = max_active_seqs * num_blocks_per_seq;
+    // Fail closed rather than admitting more concurrent slots than the stage's KV pool can hold.
+    if (fit_blocks < desired) return error.OutOfMemory;
+    return desired;
 }
 
-test "computeQwen4PpStageKvBlocks caps to per-stage VRAM and fails closed below 1 seq" {
+test "computeQwen4PpStageKvBlocks fails closed when stage VRAM cannot hold full active slots" {
     const t = std.testing;
     // Stage without QSA layers returns 0.
     try t.expectEqual(@as(usize, 0), try computeQwen4PpStageKvBlocks(1000, 100, 100, 10, 0, 4, 16));
     // Plenty of VRAM keeps full desired pool (4 * 16 = 64 blocks).
     try t.expectEqual(@as(usize, 64), try computeQwen4PpStageKvBlocks(2000, 100, 100, 50, 10, 4, 16));
-    // Tight VRAM caps cleanly between 1 seq (16) and desired (64): (500 - 200) / 10 = 30.
-    try t.expectEqual(@as(usize, 30), try computeQwen4PpStageKvBlocks(500, 100, 50, 12, 10, 4, 16));
-    // Cannot fit 1 sequence at max_seq_len (16 * 10 = 160 needed, only 150 free) -> OutOfMemory.
+    // Partial pool (30 blocks < 4 * 16 = 64 needed) fails closed to avoid mid-run OOM.
+    try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(500, 100, 50, 12, 10, 4, 16));
+    // Cannot fit 1 sequence at max_seq_len -> OutOfMemory.
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(350, 100, 50, 12, 10, 4, 16));
     // Fixed overhead exceeds VRAM -> OutOfMemory.
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 10, 1, 16));
