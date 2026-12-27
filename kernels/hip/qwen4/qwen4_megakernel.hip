@@ -1942,7 +1942,7 @@ __device__ __forceinline__ float qwen4_fitq2_gemv_half_accum(
             }
             uint32_t q[4];
             if constexpr (hix2_kir::fitq2_is_v4_template<CodeId>()) {
-                hix2_kir::fitq2_decode_tile_row_v4<CodeId, false>(
+                hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, true>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q);
             } else {
                 hix2_kir::fitq2_decode_tile_row<CodeId, false, false>(
