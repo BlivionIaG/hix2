@@ -215,29 +215,12 @@ struct W4a4Tile64x128<true> {
         const uint32_t row_hi = lane >> 4u;
         for (uint32_t gl = 0u; gl < ng; ++gl) {
             const uint32_t aw = gl * 4u;
-            const uint4 av0 = *reinterpret_cast<const uint4*>(&sa[(wm * 32u + l16) * APAD + aw]);
-            const uint4 av1 = *reinterpret_cast<const uint4*>(&sa[(wm * 32u + 16u + l16) * APAD + aw]);
             const uint4 bv0 = *reinterpret_cast<const uint4*>(&sw[(wn * 32u + l16) * WPAD + aw]);
             const uint4 bv1 = *reinterpret_cast<const uint4*>(&sw[(wn * 32u + 16u + l16) * WPAD + aw]);
-
-            const hix2_i32x2 a00 = { static_cast<int>(av0.x), static_cast<int>(av0.y) };
-            const hix2_i32x2 a01 = { static_cast<int>(av0.z), static_cast<int>(av0.w) };
-            const hix2_i32x2 a10 = { static_cast<int>(av1.x), static_cast<int>(av1.y) };
-            const hix2_i32x2 a11 = { static_cast<int>(av1.z), static_cast<int>(av1.w) };
             const hix2_i32x2 b00 = { static_cast<int>(bv0.x), static_cast<int>(bv0.y) };
             const hix2_i32x2 b01 = { static_cast<int>(bv0.z), static_cast<int>(bv0.w) };
             const hix2_i32x2 b10 = { static_cast<int>(bv1.x), static_cast<int>(bv1.y) };
             const hix2_i32x2 b11 = { static_cast<int>(bv1.z), static_cast<int>(bv1.w) };
-
-            // Issue all 8 INT4 WMMAs back-to-back before FP32 scale/zeropoint accumulation.
-            hix2_i32x8 d00 = hix2_wmma_i32_s4(a00, b00, z8);
-            hix2_i32x8 d01 = hix2_wmma_i32_s4(a00, b10, z8);
-            hix2_i32x8 d10 = hix2_wmma_i32_s4(a10, b00, z8);
-            hix2_i32x8 d11 = hix2_wmma_i32_s4(a10, b10, z8);
-            d00 = hix2_wmma_i32_s4(a01, b01, d00);
-            d01 = hix2_wmma_i32_s4(a01, b11, d01);
-            d10 = hix2_wmma_i32_s4(a11, b01, d10);
-            d11 = hix2_wmma_i32_s4(a11, b11, d11);
 
             const uint32_t lr0 = wn * 32u + l16;
             const uint32_t lr1 = lr0 + 16u;
@@ -247,17 +230,23 @@ struct W4a4Tile64x128<true> {
             const float wsq1 = ws1 * static_cast<float>(ssq[lr1 * CG + gl]);
 
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t lm0 = wm * 32u + (static_cast<uint32_t>(i) << 1) + row_hi;
-                const uint32_t lm1 = lm0 + 16u;
-                const float as0 = sas[lm0 * CG + gl];
-                const float az0 = szp[lm0 * CG + gl];
-                const float as1 = sas[lm1 * CG + gl];
-                const float az1 = szp[lm1 * CG + gl];
-                acc[0][0][i] = fmaf(ws0 * as0, static_cast<float>(d00[i]), fmaf(wsq0, az0, acc[0][0][i]));
-                acc[0][1][i] = fmaf(ws1 * as0, static_cast<float>(d01[i]), fmaf(wsq1, az0, acc[0][1][i]));
-                acc[1][0][i] = fmaf(ws0 * as1, static_cast<float>(d10[i]), fmaf(wsq0, az1, acc[1][0][i]));
-                acc[1][1][i] = fmaf(ws1 * as1, static_cast<float>(d11[i]), fmaf(wsq1, az1, acc[1][1][i]));
+            for (uint32_t tm = 0u; tm < 2u; ++tm) {
+                const uint4 av = *reinterpret_cast<const uint4*>(&sa[(wm * 32u + tm * 16u + l16) * APAD + aw]);
+                const hix2_i32x2 a0 = { static_cast<int>(av.x), static_cast<int>(av.y) };
+                const hix2_i32x2 a1 = { static_cast<int>(av.z), static_cast<int>(av.w) };
+                // Batch all 4 WMMAs for this M-tile back-to-back before FP32 epilogue.
+                hix2_i32x8 d0 = hix2_wmma_i32_s4(a0, b00, z8);
+                hix2_i32x8 d1 = hix2_wmma_i32_s4(a0, b10, z8);
+                d0 = hix2_wmma_i32_s4(a1, b01, d0);
+                d1 = hix2_wmma_i32_s4(a1, b11, d1);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t lm = wm * 32u + tm * 16u + (static_cast<uint32_t>(i) << 1) + row_hi;
+                    const float as = sas[lm * CG + gl];
+                    const float az = szp[lm * CG + gl];
+                    acc[tm][0][i] = fmaf(ws0 * as, static_cast<float>(d0[i]), fmaf(wsq0, az, acc[tm][0][i]));
+                    acc[tm][1][i] = fmaf(ws1 * as, static_cast<float>(d1[i]), fmaf(wsq1, az, acc[tm][1][i]));
+                }
             }
         }
     }
