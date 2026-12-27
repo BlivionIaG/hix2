@@ -707,7 +707,12 @@ pub fn loadQwen4WeightsFromSource(
     if (cfg.speculator_mode == .mtp and !has_mtp_in_src) return error.MissingMtpWeights;
     const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and has_mtp_in_src;
     const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
-    const allow_hc_shard = cfg.hc_sharded_opt orelse offload_moe;
+    const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
+        !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+    else if (cfg.hc_sharded_opt) |hs|
+        hs
+    else
+        offload_moe;
     const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
         .allow_hc_shard = allow_hc_shard,
         .allow_moe_ep = allow_moe_ep,
