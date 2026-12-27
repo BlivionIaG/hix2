@@ -4,6 +4,7 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_tiles.h"
 #include "hix2_p2p_common.h"
 
 static constexpr uint32_t kPpThreads = 256u;
@@ -11,42 +12,67 @@ static constexpr uint64_t kPpDefaultTicksPerMs = 100000ull;
 static constexpr uint64_t kPpDefaultWaitTicks = HIX2_AR_WAIT_MS * kPpDefaultTicksPerMs;
 
 __device__ __forceinline__ void pp_copy_bytes_vec(
-    G_CPTR(uint8_t) src_b,
-    G_PTR(uint8_t) dst_b,
+    uint64_t src_va,
+    uint64_t dst_va,
     uint32_t n_bytes,
     uint32_t gid,
     uint32_t gstride,
     bool stream_nt) {
-    const uint64_t align_mask = (reinterpret_cast<uint64_t>(src_b) | reinterpret_cast<uint64_t>(dst_b)) & 15ull;
+    using hix2_kir::KirCoherency;
+    using hix2_kir::kir_raw_buffer_load_b128;
+    using hix2_kir::kir_raw_buffer_load_b32;
+    using hix2_kir::kir_raw_buffer_store_b128;
+    using hix2_kir::kir_raw_buffer_store_b32;
+    using hix2_kir::kir_u32x4;
+    using hix2_kir::kir_uniform_srsrc;
+
+    if (n_bytes == 0u || src_va == 0ull || dst_va == 0ull) {
+        return;
+    }
+
+    const uint64_t align_mask = (src_va | dst_va) & 15ull;
+    const auto src_rsrc = kir_uniform_srsrc(src_va, n_bytes);
+    const auto dst_rsrc = kir_uniform_srsrc(dst_va, n_bytes);
     uint32_t done = 0u;
     if (align_mask == 0ull && n_bytes >= 16u) {
         const uint32_t n_vec = n_bytes >> 4;
-        G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(src_b);
-        G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(dst_b);
         if (stream_nt) {
-            G_PTR(v4u32) dst4_nt = reinterpret_cast<G_PTR(v4u32)>(dst_b);
             for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
-                const uint4 v = src4[vi];
-                __builtin_nontemporal_store(v4u32{v.x, v.y, v.z, v.w}, dst4_nt + vi);
+                const uint32_t voff = vi << 4;
+                const kir_u32x4 v = kir_raw_buffer_load_b128<KirCoherency::CACHE_ALL>(src_rsrc, voff);
+                kir_raw_buffer_store_b128<KirCoherency::NON_TEMPORAL>(v, dst_rsrc, voff);
             }
         } else {
             for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
-                dst4[vi] = src4[vi];
+                const uint32_t voff = vi << 4;
+                const kir_u32x4 v = kir_raw_buffer_load_b128<KirCoherency::CACHE_ALL>(src_rsrc, voff);
+                kir_raw_buffer_store_b128<KirCoherency::CACHE_ALL>(v, dst_rsrc, voff);
             }
         }
         done = n_vec << 4;
-    } else if (((reinterpret_cast<uint64_t>(src_b) | reinterpret_cast<uint64_t>(dst_b)) & 3ull) == 0ull &&
-               n_bytes >= 4u) {
+    } else if (((src_va | dst_va) & 3ull) == 0ull && n_bytes >= 4u) {
         const uint32_t n_u32 = n_bytes >> 2;
-        G_CPTR(uint32_t) src_u32 = reinterpret_cast<G_CPTR(uint32_t)>(src_b);
-        G_PTR(uint32_t) dst_u32 = reinterpret_cast<G_PTR(uint32_t)>(dst_b);
-        for (uint32_t i = gid; i < n_u32; i += gstride) {
-            dst_u32[i] = src_u32[i];
+        if (stream_nt) {
+            for (uint32_t i = gid; i < n_u32; i += gstride) {
+                const uint32_t voff = i << 2;
+                const uint32_t v = kir_raw_buffer_load_b32<KirCoherency::CACHE_ALL>(src_rsrc, voff);
+                kir_raw_buffer_store_b32<KirCoherency::NON_TEMPORAL>(v, dst_rsrc, voff);
+            }
+        } else {
+            for (uint32_t i = gid; i < n_u32; i += gstride) {
+                const uint32_t voff = i << 2;
+                const uint32_t v = kir_raw_buffer_load_b32<KirCoherency::CACHE_ALL>(src_rsrc, voff);
+                kir_raw_buffer_store_b32<KirCoherency::CACHE_ALL>(v, dst_rsrc, voff);
+            }
         }
         done = n_u32 << 2;
     }
-    for (uint32_t i = done + gid; i < n_bytes; i += gstride) {
-        dst_b[i] = src_b[i];
+    if (done < n_bytes) {
+        G_CPTR(uint8_t) src_b = reinterpret_cast<G_CPTR(uint8_t)>(src_va);
+        G_PTR(uint8_t) dst_b = reinterpret_cast<G_PTR(uint8_t)>(dst_va);
+        for (uint32_t i = done + gid; i < n_bytes; i += gstride) {
+            dst_b[i] = src_b[i];
+        }
     }
 }
 
@@ -105,11 +131,9 @@ void hix2_pp_push_act(Hix2PpHandoffArgs args) {
     const uint32_t gid = bid * kPpThreads + tid;
     const uint32_t gstride = n_blocks * kPpThreads;
 
-    G_CPTR(uint8_t) src_b = reinterpret_cast<G_CPTR(uint8_t)>(args.src_va);
-    G_PTR(uint8_t) dst_b = reinterpret_cast<G_PTR(uint8_t)>(args.dst_stage_va);
     const bool stream_nt = (args.flags & HIX2_PP_FLAG_STREAM_NT) != 0u;
 
-    pp_copy_bytes_vec(src_b, dst_b, args.n_bytes, gid, gstride, stream_nt);
+    pp_copy_bytes_vec(args.src_va, args.dst_stage_va, args.n_bytes, gid, gstride, stream_nt);
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 
     if (n_blocks == 1u) {
@@ -195,21 +219,28 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
         return;
     }
 
-    G_CPTR(uint8_t) src_b = reinterpret_cast<G_CPTR(uint8_t)>(args.src_va);
-    G_PTR(uint8_t) dst_b = reinterpret_cast<G_PTR(uint8_t)>(args.dst_stage_va);
-    pp_copy_bytes_vec(src_b, dst_b, args.n_bytes, gid, gstride, false);
+    pp_copy_bytes_vec(args.src_va, args.dst_stage_va, args.n_bytes, gid, gstride, false);
 }
 
 // Single-wave last-stage token-ID writeback to Stage 0 over P2P BAR (or host-pinned fallback).
 extern "C" __global__ __launch_bounds__(32)
 void hix2_pp_token_writeback(Hix2PpHandoffArgs args) {
+    using hix2_kir::KirCoherency;
+    using hix2_kir::kir_raw_buffer_load_b32;
+    using hix2_kir::kir_raw_buffer_store_b32;
+    using hix2_kir::kir_uniform_srsrc;
+
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
     const uint32_t n_toks = args.n_bytes >> 2;
-    G_CPTR(uint32_t) src_tok = reinterpret_cast<G_CPTR(uint32_t)>(args.src_va);
-    G_PTR(uint32_t) dst_tok = reinterpret_cast<G_PTR(uint32_t)>(args.dst_stage_va);
-
-    for (uint32_t i = lane; i < n_toks; i += 32u) {
-        dst_tok[i] = src_tok[i];
+    const uint32_t wb_bytes = n_toks << 2;
+    if (wb_bytes != 0u && args.src_va != 0ull && args.dst_stage_va != 0ull) {
+        const auto src_rsrc = kir_uniform_srsrc(args.src_va, wb_bytes);
+        const auto dst_rsrc = kir_uniform_srsrc(args.dst_stage_va, wb_bytes);
+        for (uint32_t i = lane; i < n_toks; i += 32u) {
+            const uint32_t voff = i << 2;
+            const uint32_t tok = kir_raw_buffer_load_b32<KirCoherency::CACHE_ALL>(src_rsrc, voff);
+            kir_raw_buffer_store_b32<KirCoherency::CACHE_ALL>(tok, dst_rsrc, voff);
+        }
     }
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();

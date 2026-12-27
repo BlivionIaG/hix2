@@ -2608,9 +2608,9 @@ fn buildAllHipModulesForArch(
 
     // Pipeline Parallel (PP=N) Wave32 P2P Stage Handoff Module
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/p2p_pp_handoff.hip", "p2p_pp_handoff", isa_audit_step, &.{
-        .{ .name = "hix2_pp_push_act", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
+        .{ .name = "hix2_pp_push_act", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "buffer_store_dwordx4|buffer_store_b128" }, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
         .{ .name = "hix2_pp_wait_recv", .max_vgprs = "64", .require_insns = &.{"s_sleep"}, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
-        .{ .name = "hix2_pp_token_writeback", .max_vgprs = "32", .require_insns = &.{"s_waitcnt_vscnt"}, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
+        .{ .name = "hix2_pp_token_writeback", .max_vgprs = "32", .require_insns = &.{ "s_waitcnt_vscnt", "buffer_store_dword|buffer_store_b32" }, .forbid_insns = &.{"flat_load_|flat_store_|v_movrel"} },
     });
 
     // DeepSeek-V4.1 RDNA kernels
