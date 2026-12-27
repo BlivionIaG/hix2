@@ -265,6 +265,15 @@ pub const Hy41Engine = struct {
         return t;
     }
 
+    /// Effective max generated tokens bounded by both `requested` and `max_seq_len`
+    /// so decode never calls `forwardGreedyAll` past position `max_seq_len - 1`.
+    pub fn effectiveMaxTokens(self: *const Hy41Engine, prompt_len: usize, requested: u32) usize {
+        const req_max: usize = if (requested > 0) requested else 1;
+        const ctx_cap: usize = self.cfg.max_seq_len;
+        if (prompt_len >= ctx_cap) return 1;
+        return @min(req_max, (ctx_cap - prompt_len) + 1);
+    }
+
     fn vtEnqueue(
         ptr: *anyopaque,
         prompt_tokens: []const u32,
@@ -273,6 +282,9 @@ pub const Hy41Engine = struct {
         eos_token_id: ?u32,
     ) anyerror!u64 {
         const self: *Hy41Engine = @ptrCast(@alignCast(ptr));
+        if (prompt_tokens.len == 0 or prompt_tokens.len > self.cfg.max_seq_len) {
+            return error.PromptExceedsMaxSeqLen;
+        }
         if (self.runtime != null and self.step_hook == null) {
             if (sampling.temperature > 0.0 or sampling.top_p < 1.0 or sampling.top_k > 0) {
                 return error.UnsupportedNonGreedySampling;
@@ -313,14 +325,15 @@ pub const Hy41Engine = struct {
             return self.queue.items.len > 0;
         }
         const was_prefill = (req.generated == 0);
-        const max_toks = if (req.sampling.max_tokens > 0) req.sampling.max_tokens else 1;
+        const max_toks = self.effectiveMaxTokens(req.prompt_tokens.len, req.sampling.max_tokens);
         if (self.step_hook == null and self.runtime != null) {
             const rt = self.runtime.?;
-            if (!was_prefill and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
+            if (!was_prefill and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
                 const last_in = req.history.items[req.history.items.len - 1];
                 const anchor_pos: u32 = @intCast(req.processed);
                 var draft_buf: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(0);
-                const n_draft = try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, &draft_buf);
+                const max_verify_draft = @min(hy_dfly.MAX_SPEC_TOKENS, (self.cfg.max_seq_len - req.processed) -| 1);
+                const n_draft = if (max_verify_draft > 0) try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, draft_buf[0..max_verify_draft]) else 0;
                 if (n_draft > 0) {
                     var verify_in: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
                     verify_in[0] = last_in;

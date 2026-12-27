@@ -358,3 +358,45 @@ test "PR B review fixes: runner semantic analysis, dense out_stride, broadcast L
     try std.testing.expectError(error.PositionOverflow, dfly.buildKeyList(&.{}, std.math.maxInt(u32), 1, &kl));
     try std.testing.expectError(error.TooManyDraftTokens, dfly.verifyGreedy(0, &.{ 1, 2, 3, 4, 5 }, &.{ 1, 2, 3, 4, 5, 6 }));
 }
+
+test "Hy41 PR C: engine caps generation at max_seq_len before SequenceTooLong" {
+    const alloc = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    var eng = try hy_engine.Hy41Engine.init(alloc, .{
+        .max_seq_len = 8,
+        .max_chunk = 8,
+        .tp_world = 4,
+        .ep_world = 4,
+        .speculator_mode = .none,
+    }, cfg, 0, 0);
+    defer eng.deinit();
+
+    const Mock = struct {
+        fn step(_: *hy_engine.Hy41Engine, _: *hy_engine.PendingReq) anyerror!u32 {
+            return 42; // never EOS
+        }
+    };
+    eng.step_hook = Mock.step;
+
+    try std.testing.expectEqual(@as(usize, 3), eng.effectiveMaxTokens(6, 100));
+    try std.testing.expectEqual(@as(usize, 1), eng.effectiveMaxTokens(8, 100));
+    try std.testing.expectError(error.PromptExceedsMaxSeqLen, eng.asBackend().enqueue(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, &.{}, .{ .max_tokens = 4 }, null));
+
+    const req_id = try eng.asBackend().enqueue(&.{ 1, 2, 3, 4, 5, 6 }, &.{}, .{ .max_tokens = 100 }, null);
+    var total: usize = 0;
+    var last_finished = false;
+    var last_reason: []const u8 = "";
+    while (try eng.asBackend().step()) {
+        const deltas = try eng.asBackend().takeDeltas(alloc);
+        defer alloc.free(deltas);
+        for (deltas) |d| {
+            try std.testing.expectEqual(req_id, d.req_id);
+            total += 1;
+            last_finished = d.finished;
+            last_reason = d.finish_reason;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), total);
+    try std.testing.expect(last_finished);
+    try std.testing.expectEqualStrings("length", last_reason);
+}
