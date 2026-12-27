@@ -2069,6 +2069,25 @@ struct Hix2Qwen4Hi2V7MoeGemvArgs {
     uint32_t pad0;
 };
 
+struct Hix2Qwen4Hi2V7MoeGemmArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t x_raw_va;
+    uint64_t expert_tbl_va;
+    uint64_t sorted_ids_va;
+    uint64_t cta_info_va;
+    uint64_t num_ctas_va;
+    uint64_t out_va;
+    uint32_t pairs;
+    uint32_t x_src_div;
+    uint32_t out_stride;
+    uint32_t x_stride;
+    uint32_t x_raw_stride;
+    uint32_t expert_mod;
+    uint32_t flags;
+    uint32_t r_total;
+};
+
 #ifdef __cplusplus
 }
 
@@ -2187,6 +2206,7 @@ static_assert(sizeof(struct Hix2Qwen4CpuTailFallbackPostArgs) == 40, "Hix2Qwen4C
 static_assert(sizeof(struct Hix2Qwen4SpotlightArgs) == 152, "Hix2Qwen4SpotlightArgs size");
 static_assert(sizeof(struct Hix2Qwen4Hi2V7MoeFwhtArgs) == 64, "Hix2Qwen4Hi2V7MoeFwhtArgs size");
 static_assert(sizeof(struct Hix2Qwen4Hi2V7MoeGemvArgs) == 80, "Hix2Qwen4Hi2V7MoeGemvArgs size");
+static_assert(sizeof(struct Hix2Qwen4Hi2V7MoeGemmArgs) == 96, "Hix2Qwen4Hi2V7MoeGemmArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

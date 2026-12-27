@@ -1188,7 +1188,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 m7.cols,
                 op.out_f32,
                 false,
-                true,
+                (m_tokens < 16) and (@as(u64, m7.rows) * @as(u64, m7.cols) >= 2 * 1024 * 1024),
                 opts,
             );
             if (m7.rot_out == 128) fused_unrot[i] = true;
@@ -2164,35 +2164,57 @@ fn advanceSharedExpertEx(
             } else if (moe.sh_down.isV7()) {
                 const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
                 const m7 = moe.sh_down.v7_mat0 orelse return error.MissingHi2V7Mat;
-                const sw_vec_ok = ((sh_inter & 3) == 0) and ((rk.scratch.sh_gu.va & 7) == 0);
-                const sw_threads: u32 = if (sw_vec_ok) (sh_inter >> 2) else sh_inter;
-                for (0..m) |ti| {
-                    const row_va = rk.scratch.sh_gu.va + @as(u64, ti) * @as(u64, 2 * sh_inter) * 2;
-                    const dst_va = rk.scratch.sh_gu.va + @as(u64, ti) * @as(u64, sh_inter) * 2;
-                    const sw_args = abi.Hix2Qwen4MtpSwigluArgs{
-                        .gate_va = row_va,
-                        .up_va = row_va + @as(u64, sh_inter) * 2,
-                        .out_va = dst_va,
-                        .n_elems = sh_inter,
-                        .pad = 0,
+                if (m7.k_out == 0) {
+                    const fw_sh = abi.Hix2FwhtQuantI8Args{
+                        .x_va = rk.scratch.sh_gu.va,
+                        .inv_col_scale_va = m7.inv_col_scale_va,
+                        .experts_desc_va = 0,
+                        .router_ids_va = 0,
+                        .out_i8_va = rk.scratch.sh_x_i8.va,
+                        .out_sc_va = rk.scratch.sh_x_sc.va,
+                        .n_rows = m,
+                        .x_src_div = 1,
+                        .expert_mod = 1,
+                        .k_cols = sh_inter,
+                        .rot_in = m7.rot_in,
+                        .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
+                        .gate_cap = 0.0,
+                        .up_cap = 0.0,
+                        .col_off = m7.col_off,
+                        .seed = m7.col_seed,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
+                    try submitV5FwhtQuantArgs(self, rk, fw_sh, opts);
+                } else {
+                    const sw_vec_ok = ((sh_inter & 3) == 0) and ((rk.scratch.sh_gu.va & 7) == 0);
+                    const sw_threads: u32 = if (sw_vec_ok) (sh_inter >> 2) else sh_inter;
+                    for (0..m) |ti| {
+                        const row_va = rk.scratch.sh_gu.va + @as(u64, ti) * @as(u64, 2 * sh_inter) * 2;
+                        const dst_va = rk.scratch.sh_gu.va + @as(u64, ti) * @as(u64, sh_inter) * 2;
+                        const sw_args = abi.Hix2Qwen4MtpSwigluArgs{
+                            .gate_va = row_va,
+                            .up_va = row_va + @as(u64, sh_inter) * 2,
+                            .out_va = dst_va,
+                            .n_elems = sh_inter,
+                            .pad = 0,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, opts);
+                    }
+                    try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+                        self.device,
+                        rk.q,
+                        kv7,
+                        rk.scratch.sh_gu.va,
+                        m7.inv_col_scale_va,
+                        rk.scratch.sh_x_i8.va,
+                        rk.scratch.sh_x_sc.va,
+                        m,
+                        sh_inter,
+                        m7.rot_in,
+                        m7.col_off,
+                        m7.col_seed,
+                        opts,
+                    );
                 }
-                try hi2_v7_loader.launchFwhtQuantI8WithColOff(
-                    self.device,
-                    rk.q,
-                    kv7,
-                    rk.scratch.sh_gu.va,
-                    m7.inv_col_scale_va,
-                    rk.scratch.sh_x_i8.va,
-                    rk.scratch.sh_x_sc.va,
-                    m,
-                    sh_inter,
-                    m7.rot_in,
-                    m7.col_off,
-                    m7.col_seed,
-                    opts,
-                );
             } else {
                 const fw_sh = abi.Hix2FwhtQuantI8Args{
                     .x_va = rk.scratch.sh_gu.va,
@@ -2671,7 +2693,11 @@ fn submitRoutedMoeHi2V7Grouped(
         .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
         .pad0 = 0,
     };
-    try self.device.submitKernelEx(rk.q, k_gemv, .{ (2 * inter) / 64, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+    if (kv7.moe_gemv_pair_sk4) |k_sk4| {
+        try self.device.submitKernelEx(rk.q, k_sk4, .{ (2 * inter) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+    } else {
+        try self.device.submitKernelEx(rk.q, k_gemv, .{ (2 * inter) / 64, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+    }
 
     // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization (no separate mtp_swiglu launch).
     const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
@@ -2703,7 +2729,7 @@ fn submitRoutedMoeHi2V7Grouped(
         .x_stride = inter,
         .x_raw_stride = 0,
         .expert_mod = n_exp,
-        .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+        .flags = 0,
         .pad0 = 0,
     };
     try self.device.submitKernelEx(rk.q, k_gemv_ur, .{ H / 128, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
@@ -4931,6 +4957,7 @@ fn carveGdnChunkScratch(
         rk.scratch.x_i8,
         rk.scratch.r_out,
         rk.scratch.gu,
+        rk.scratch.qsa_q_gate,
         rk.scratch.qsa_attn_out,
         rk.scratch.qsa_q,
         rk.scratch.qsa_gate,
@@ -5698,6 +5725,11 @@ pub fn submitLayerGdn(
 
     if (chunk_scratch_opt) |cs| {
         var phase1_first = true;
+        if (use_conv2d) {
+            // Commit conv state from qsa_q_gate before gdn_chunk_prep reuses qsa_q_gate.
+            try submitGdnConvStateCommits(self, rk, lw.sub_idx, items, qkv_proj_va, c_gdn, mc.linear_conv_kernel_dim, &phase1_first);
+            phase1_first = true;
+        }
         var chunk_off: u32 = 0;
 
         for (items, 0..) |it, bi| {
@@ -5732,10 +5764,6 @@ pub fn submitLayerGdn(
                 phase1_first = false;
                 chunk_off += n_chunks;
             }
-        }
-
-        if (use_conv2d) {
-            try submitGdnConvStateCommits(self, rk, lw.sub_idx, items, qkv_proj_va, c_gdn, mc.linear_conv_kernel_dim, &phase1_first);
         }
 
         var small_pos: usize = 0;
@@ -10060,9 +10088,9 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = (!self.k.is_metal) and (!self.w.has_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const can_use_graph = (!self.k.is_metal) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
-    const graph_eligible = (!self.k.is_metal) and (!self.w.has_hi2v7) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const graph_eligible = (!self.k.is_metal) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else
