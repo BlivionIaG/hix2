@@ -8337,6 +8337,7 @@ fn checkMetalMoeGuards(self: anytype, w: usize) !void {
     if (w != 1 or self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
     if (self.w.expert_pager != null) return error.UnsupportedMetalQwen4ExpertPager;
     if (self.w.mc.n_routed_experts > 512) return error.UnsupportedMetalQwen4MoeExperts;
+    if (self.w.mc.moeRouterAlphaTrainedTopk() != null) return error.UnsupportedMetalQwen4RouterAlphaK;
 }
 
 pub fn submitLayerMoe(
@@ -11585,6 +11586,10 @@ test "Metal Qwen4 forward fail-closed guards reject unsupported TP, async, verif
             expert_pager: ?u8 = null,
             mc: struct {
                 n_routed_experts: u32 = 256,
+                alpha_k: ?u32 = null,
+                pub fn moeRouterAlphaTrainedTopk(mc: *const @This()) ?u32 {
+                    return mc.alpha_k;
+                }
             } = .{},
         } = .{},
         cpu_tail: ?u8 = null,
@@ -11621,6 +11626,9 @@ test "Metal Qwen4 forward fail-closed guards reject unsupported TP, async, verif
     s.w.mc.n_routed_experts = 513;
     try std.testing.expectError(error.UnsupportedMetalQwen4MoeExperts, checkMetalMoeGuards(&s, 1));
     s.w.mc.n_routed_experts = 256;
+    s.w.mc.alpha_k = 8;
+    try std.testing.expectError(error.UnsupportedMetalQwen4RouterAlphaK, checkMetalMoeGuards(&s, 1));
+    s.w.mc.alpha_k = null;
     try checkMetalMoeGuards(&s, 1);
 
     s.cfg.kv_mode = .int8_per32;
