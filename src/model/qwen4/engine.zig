@@ -4402,6 +4402,13 @@ pub const Qwen4Engine = struct {
         if (pos_start == 0) {
             try self.zeroSlotState(sl);
             sl.generated_count = 0;
+            sl.history.clearRetainingCapacity();
+        }
+        if (self.w.num_ple_layers > 0) {
+            if (sl.history.items.len > pos_start) {
+                sl.history.items.len = pos_start;
+            }
+            try sl.history.appendSlice(self.allocator, tokens);
         }
         sl.in_use = true;
         sl.processed_pos = pos_start;
