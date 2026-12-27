@@ -222,6 +222,15 @@ pub const StageChannel = struct {
         return @as(u64, self.slotIndex(seq)) * 64;
     }
 
+    pub fn flagVaLocal(self: *const StageChannel, seq: u32) u64 {
+        return self.flag_buf.va + self.flagOffset(seq);
+    }
+
+    pub fn flagVaRemote(self: *const StageChannel, seq: u32) u64 {
+        if (!self.peer_mapped or self.dst_flag_va == 0) return 0;
+        return self.dst_flag_va + self.flagOffset(seq);
+    }
+
     pub fn buildPushArgs(self: *const StageChannel, seq: u32, src_va: u64, n_bytes: u32) !abi.Hix2PpHandoffArgs {
         if (!self.peer_mapped or self.dst_stage_va == 0 or self.dst_flag_va == 0) return error.Unsupported;
         if (n_bytes > self.slot_bytes) return error.BufferTooSmall;

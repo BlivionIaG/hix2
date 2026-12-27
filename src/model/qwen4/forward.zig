@@ -8297,7 +8297,33 @@ pub const CapturePatchData = struct {
     base_bank: u32 = 0,
     glp_alphas_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     glp_masks_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    pp_seq: u32 = 0,
+    pp_slot: u32 = 0,
+    pp_in_stage_va: u64 = 0,
+    pp_in_flag_va: u64 = 0,
+    pp_out_stage_va: u64 = 0,
+    pp_out_flag_va: u64 = 0,
 };
+
+inline fn recordPpHandoffPatches(g: *aql_graph.AqlGraph, is_out: bool, is_wait: bool) !void {
+    const dir_idx: u16 = if (is_out) 1 else 0;
+    try g.recordPatch(0, @offsetOf(abi.Hix2PpHandoffArgs, "seq"), .pp_seq_u32);
+    try g.recordPatch(0, @offsetOf(abi.Hix2PpHandoffArgs, "slot"), .pp_slot_u32);
+    const stage_off: usize = if (is_wait)
+        @offsetOf(abi.Hix2PpHandoffArgs, "src_va")
+    else
+        @offsetOf(abi.Hix2PpHandoffArgs, "dst_stage_va");
+    const flag_off: usize = if (is_wait)
+        @offsetOf(abi.Hix2PpHandoffArgs, "local_flag_va")
+    else
+        @offsetOf(abi.Hix2PpHandoffArgs, "dst_flag_va");
+    try g.recordPatch(dir_idx, stage_off, .pp_stage_va_u64);
+    try g.recordPatch(dir_idx, flag_off, .pp_flag_va_u64);
+}
+
+inline fn splitPreSegIndex(l: usize, layer_start: usize) usize {
+    return 2 * (l - layer_start);
+}
 
 fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.PatchContext {
     const ple_base: u64 = if (pd.ple_async_active) self.ple_worker.ple_stage_vas[r][pd.ple_buf_used] else 0;
@@ -8314,6 +8340,12 @@ fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.Pa
         .base_bank = pd.base_bank,
         .glp_alphas_va = pd.glp_alphas_vas[r],
         .glp_masks_va = pd.glp_masks_vas[r],
+        .pp_seq = pd.pp_seq,
+        .pp_slot = pd.pp_slot,
+        .pp_in_stage_va = pd.pp_in_stage_va,
+        .pp_in_flag_va = pd.pp_in_flag_va,
+        .pp_out_stage_va = pd.pp_out_stage_va,
+        .pp_out_flag_va = pd.pp_out_flag_va,
     };
 }
 
@@ -8732,6 +8764,9 @@ fn submitFinalLmHeadAndSample(
                 else
                     1;
                 try pp_ret.submitTokenWriteback(rk.q, pp_seq_wb, out_tok_base_va, @intCast(n_sample), q_pipe);
+                if (active_capture.*) {
+                    if (active_graphs[0]) |g| try recordPpHandoffPatches(g, true, false);
+                }
             }
         }
         if (active_capture.*) {
@@ -9846,6 +9881,33 @@ fn forwardBatchImpl(
         }
     }
 
+    const pp_stage: pp_plan.StageSlice = if (comptime @hasField(@TypeOf(self.*), "pp_stage"))
+        (self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len)))
+    else
+        pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
+    const pp_has_in = (comptime @hasField(@TypeOf(self.*), "pp_in")) and self.pp_in != null;
+    const pp_has_out = (comptime @hasField(@TypeOf(self.*), "pp_out")) and self.pp_out != null;
+    const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
+        (if (self.pp_seq == 0) 1 else self.pp_seq)
+    else
+        1;
+    var pp_seq_used = false;
+    defer if (pp_seq_used) {
+        if (comptime @hasField(@TypeOf(self.*), "pp_seq")) {
+            _ = self.advancePpSeq();
+        }
+    };
+    const pp_in_stage_va: u64 = if (pp_has_in) self.pp_in.?.stageSlotVaLocal(pp_seq_cur) else 0;
+    const pp_in_flag_va: u64 = if (pp_has_in) self.pp_in.?.flagVaLocal(pp_seq_cur) else 0;
+    const pp_out_stage_va: u64 = if (pp_has_out) self.pp_out.?.stageSlotVaRemote(pp_seq_cur) else 0;
+    const pp_out_flag_va: u64 = if (pp_has_out) self.pp_out.?.flagVaRemote(pp_seq_cur) else 0;
+    const pp_slot_cur: u32 = if (pp_has_in)
+        self.pp_in.?.slotIndex(pp_seq_cur)
+    else if (pp_has_out)
+        self.pp_out.?.slotIndex(pp_seq_cur)
+    else
+        pp_seq_cur % abi.HIX2_PP_MAX_SLOTS;
+
     const patch_len: usize = if (can_use_graph) items.len else 0;
     const patch_data = CapturePatchData{
         .pos = pos_arr[0..patch_len],
@@ -9853,6 +9915,12 @@ fn forwardBatchImpl(
         .rand = rand_arr[0..patch_len],
         .temp = temp_arr[0..patch_len],
         .top_p = top_p_arr[0..patch_len],
+        .pp_seq = if (pp_has_in or pp_has_out) pp_seq_cur else 0,
+        .pp_slot = pp_slot_cur,
+        .pp_in_stage_va = pp_in_stage_va,
+        .pp_in_flag_va = pp_in_flag_va,
+        .pp_out_stage_va = pp_out_stage_va,
+        .pp_out_flag_va = pp_out_flag_va,
         .top_k = top_k_arr[0..patch_len],
         .rope_delta = rope_delta_arr[0..patch_len],
         .ple_async_active = ple_async_active,
@@ -9958,6 +10026,7 @@ fn forwardBatchImpl(
                 }
                 self.graph_hits += 1;
                 graph_replayed = true;
+                if (pp_has_in or pp_has_out) pp_seq_used = true;
                 if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&mrc.entries[0].graph, false);
             } else {
                 const use_chain_for_m = util.env.getAqlChainEnabled() and m_tot >= 1 and m_tot <= hal.MAX_AQL_CHAIN_M;
@@ -10035,21 +10104,6 @@ fn forwardBatchImpl(
             try beginSplitSegmentCapture(self, w, &split_plans, 0, &active_capture, &tp_capturing, &active_graphs);
             split_any_cap = true;
         }
-        const pp_stage: pp_plan.StageSlice = if (comptime @hasField(@TypeOf(self.*), "pp_stage"))
-            (self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len)))
-        else
-            pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
-        const pp_has_in = (comptime @hasField(@TypeOf(self.*), "pp_in")) and self.pp_in != null;
-        const pp_has_out = (comptime @hasField(@TypeOf(self.*), "pp_out")) and self.pp_out != null;
-        const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
-            (if (self.pp_seq == 0) 1 else self.pp_seq)
-        else
-            1;
-        defer if (pp_has_in or pp_has_out) {
-            if (comptime @hasField(@TypeOf(self.*), "pp_seq")) {
-                _ = self.advancePpSeq();
-            }
-        };
         const act_bytes: u32 = @intCast(@as(usize, m_tot) * @as(usize, HC * H) * 2);
 
         if (!seg0_split_hit) {
@@ -10059,6 +10113,10 @@ fn forwardBatchImpl(
                 if (!pp_stage.has_embed) {
                     if (pp_has_in) {
                         try self.pp_in.?.submitWaitRecv(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                        pp_seq_used = true;
+                        if (active_capture) {
+                            if (active_graphs[r]) |g| try recordPpHandoffPatches(g, false, true);
+                        }
                     }
                     continue;
                 }
@@ -10184,13 +10242,15 @@ fn forwardBatchImpl(
                     try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(l + 1);
                 }
             }
-            const skip_pre = use_split_graph and ((l == layer_start and seg0_split_hit) or (l > layer_start and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 2 * l)));
+            const seg_pre = splitPreSegIndex(l, layer_start);
+            const skip_pre = use_split_graph and ((l == layer_start and seg0_split_hit) or (l > layer_start and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_pre)));
             if (skip_pre) {
-                try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
+                try replaySplitSegment(self, w, &split_plans, seg_pre, patch_data, .drain_sig, &submitted_work);
+                if (l == layer_start and pp_has_in) pp_seq_used = true;
                 split_any_hit = true;
             } else {
                 if (use_split_graph and l > layer_start) {
-                    try beginSplitSegmentCapture(self, w, &split_plans, 2 * l, &active_capture, &tp_capturing, &active_graphs);
+                    try beginSplitSegmentCapture(self, w, &split_plans, seg_pre, &active_capture, &tp_capturing, &active_graphs);
                     split_any_cap = true;
                 }
                 if (!active_capture) {
@@ -10348,7 +10408,7 @@ fn forwardBatchImpl(
                 }
                 var post_state = MoePreRouterState{};
                 const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, verify_opt != null, &post_state);
-                const seg_post = 2 * l + 1;
+                const seg_post = splitPreSegIndex(l, layer_start) + 1;
                 if (paged_res == .all_resident and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
                     try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none, &submitted_work);
                     split_any_hit = true;
@@ -10388,6 +10448,10 @@ fn forwardBatchImpl(
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     try self.pp_out.?.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                    pp_seq_used = true;
+                    if (active_capture) {
+                        if (active_graphs[r]) |g| try recordPpHandoffPatches(g, true, false);
+                    }
                 }
             }
             if (active_capture) {
@@ -10492,6 +10556,7 @@ fn forwardBatchImpl(
             for (0..w) |r| sync_sig_arr[r] = self.rankAt(r).sig;
             const head_sigs = if (can_async_commit) &async_sig_arr else &sync_sig_arr;
             try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, io_slot, head_sigs, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
+            if (pp_has_out and w == 1) pp_seq_used = true;
         }
         if (use_split_graph) {
             try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
@@ -11002,4 +11067,19 @@ test "resolveQsaSpotlightKvArgs routes ws, compacted stage, in-ring stage, ring 
     try std.testing.expectEqual(@as(u64, 0), paged.kv_host_pool_va);
     try std.testing.expectEqual(@as(u64, 0), paged.kv_res_va);
     try std.testing.expectEqual(@as(u64, 0x4000), paged.bt_va);
+}
+
+test "splitPreSegIndex maps each PP stage's first layer to segment 0 so seg0_split_hit replays PP receive" {
+    const plan = try pp_plan.planStages(40, 1, 3, 3, .{}, null);
+    for (plan.slice()) |st| {
+        try std.testing.expectEqual(@as(usize, 0), splitPreSegIndex(st.layer_start, st.layer_start));
+        var l: usize = st.layer_start;
+        var expect_pre: usize = 0;
+        while (l < st.layer_end) : (l += 1) {
+            const pre = splitPreSegIndex(l, st.layer_start);
+            try std.testing.expectEqual(expect_pre, pre);
+            try std.testing.expectEqual(expect_pre + 1, pre + 1);
+            expect_pre += 2;
+        }
+    }
 }

@@ -328,6 +328,8 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn supportsMegakernelModel(self: *const Qwen4Engine) bool {
+        const is_full_pp_stage = if (self.pp_stage) |st| st.isFullModel(@intCast(self.w.layers.len)) else true;
+        if (!is_full_pp_stage) return false;
         const top_k_cap: u32 = if (MEGA_SUPPORTS_HI2_V6) 16 else 8;
         const lm_head_mega_ok = !self.w.useVocabHead(&self.k) and
             (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback);
@@ -5980,4 +5982,29 @@ test "Qwen4Engine PP doorbell sequence starts at 1 and skips 0 on wrap" {
     eng.pp_seq = 0;
     try std.testing.expectEqual(@as(u32, 1), eng.advancePpSeq());
     try std.testing.expectEqual(@as(u32, 2), eng.pp_seq);
+}
+
+test "Qwen4Engine disables full-model megakernel for partial PP stages" {
+    var dummy_layers: [40]types.LayerWeights = undefined;
+    var eng: Qwen4Engine = undefined;
+    eng.cfg = .{ .enable_megakernel = true };
+    eng.w.layers = &dummy_layers;
+    eng.w.has_hi2v7 = false;
+    eng.w.vocab_lm_head = null;
+    eng.w.expert_pager = null;
+    eng.w.mc = qwen4_cfg.defaultModelConfig();
+    eng.w.mc.quant_format = .hi2_v5_0;
+    eng.tp_world = 1;
+    eng.tp_group = null;
+    eng.qsa_ws = null;
+    eng.steer = null;
+    eng.k.vocab_head.loaded = false;
+    eng.pp_stage = pp_plan.StageSlice.fullModel(40);
+    try std.testing.expect(eng.supportsMegakernelModel());
+
+    const plan = try pp_plan.planStages(40, 1, 3, 3, .{}, null);
+    for (plan.slice()) |st| {
+        eng.pp_stage = st;
+        try std.testing.expect(!eng.supportsMegakernelModel());
+    }
 }
