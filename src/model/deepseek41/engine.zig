@@ -1692,6 +1692,11 @@ pub const DeepSeek41Engine = struct {
         self.rn.spotlight = null;
         defer self.rn.spotlight = null;
         defer if (gpu_idle) {
+            for (0..n_ranks) |ri| {
+                if (sl.kv.ranks[ri].kv_stream) |*ks| {
+                    ks.resetAll() catch {};
+                }
+            }
             sl.processed_pos = 0;
             sl.ngram.reset();
             sl.history.clearRetainingCapacity();
