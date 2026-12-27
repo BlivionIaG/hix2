@@ -4643,7 +4643,7 @@ fn submitHcDownPhase(
 
     if (rk.k.is_metal) {
         if (sharded) return error.UnsupportedMetalQwen4Tp;
-        try submitDenseExWithMode(self, rk, s_hat_va, down_slice_va, u_out_va, m, R_loc, HCH, false, q_pipe);
+        try submitDenseExWithMode(self, rk, s_hat_va, down_slice_va, u_out_va, m, R_loc, HCH, true, q_pipe);
         const sda = abi.Hix2Qwen4HcSiluDivArgs{
             .x_io_va = u_out_va,
             .m_tokens = m,
@@ -4882,7 +4882,7 @@ fn submitHcUpPhase(
 
     if (rk.k.is_metal) {
         if (sharded) return error.UnsupportedMetalQwen4Tp;
-        try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, false, q_pipe);
+        try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, true, q_pipe);
         const gma = abi.Hix2Qwen4HcGateMixArgs{
             .s_hat_va = s_hat_va,
             .g_logits_va = rk.scratch.ple_key.va,

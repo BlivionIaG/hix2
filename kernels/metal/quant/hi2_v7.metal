@@ -878,6 +878,146 @@ kernel void hix2_v7_gemm_plain8(
     hix2_v7_gemm_impl<HIX2_HI2V7_CID_PLAIN8>(args, tg_id.x, tg_id.y, tid, tg_a, tg_b, tg_c);
 }
 
+#if HIX2_METAL_HAS_NAX
+template <uint32_t BM, uint32_t BN, uint32_t BK, int ExecSg>
+static inline void hix2_v7_gemm_plain8_nax_impl(
+    constant Hix2Hi2V7MatmulArgs& args,
+    uint32_t tg_n,
+    uint32_t tg_m,
+    uint32_t tid,
+    threadgroup int8_t* tg_a,
+    threadgroup int8_t* tg_b,
+    threadgroup int32_t* tg_c) {
+    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(args.desc_va);
+    const uint32_t r_total = desc->r_total;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t n_rt = r_total >> 4;
+    const uint32_t m0 = tg_m * BM;
+    const uint32_t r0 = tg_n * BN;
+    if (m0 >= args.m_tokens || r0 >= r_total) return;
+
+    const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
+    constexpr uint32_t n_threads = uint32_t(ExecSg) * 32u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(args.x_i8_va);
+
+    using GemmI8 = hix2_metal::KirMetalNaxGemmI8<int(BM), int(BN), int(BK), ExecSg, 1>;
+    typename GemmI8::op_type op;
+    auto cT = op.template get_destination_cooperative_tensor<
+        typename GemmI8::tg_tensor_a,
+        typename GemmI8::tg_tensor_b,
+        int32_t>();
+    GemmI8::zero_coop_tensor(cT);
+
+    constexpr uint32_t a_u4_per_row = BK / 16u;
+    constexpr uint32_t a_total_u4 = BM * a_u4_per_row;
+    constexpr uint32_t b_tiles_n = BN / 16u;
+    constexpr uint32_t b_tiles_k = BK / 16u;
+    constexpr uint32_t b_total_u4 = b_tiles_n * b_tiles_k * 16u; // 16 rows/tile, 1 uint4/row
+    const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
+    const uint32_t n_chunks = k_cols / BK;
+
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        const uint32_t k0 = ch * BK;
+        const uint32_t kt0 = ch * b_tiles_k;
+
+        // Cooperative 16-byte coalesced load of A[BM, BK].
+        for (uint32_t i = tid; i < a_total_u4; i += n_threads) {
+            const uint32_t ar = i / a_u4_per_row;
+            const uint32_t ac = (i - ar * a_u4_per_row) * 16u;
+            const uint32_t gm = m0 + ar;
+            uint4 v = uint4(0u);
+            if (gm < args.m_tokens) {
+                v = *reinterpret_cast<device const uint4*>(x_i8 + uint64_t(gm) * x_stride + k0 + ac);
+            }
+            *reinterpret_cast<threadgroup uint4*>(tg_a + ar * BK + ac) = v;
+        }
+
+        // Cooperative 16-byte coalesced load of AoS plain8 B[BN, BK].
+        for (uint32_t i = tid; i < b_total_u4; i += n_threads) {
+            const uint32_t tile_idx = i >> 4;
+            const uint32_t row_in = i & 15u;
+            const uint32_t kt_local = tile_idx % b_tiles_k;
+            const uint32_t rt_local = tile_idx / b_tiles_k;
+            const uint32_t rt = (r0 >> 4) + rt_local;
+            uint4 v = uint4(0u);
+            if (rt < n_rt) {
+                v = *reinterpret_cast<device const uint4*>(
+                    codes + uint64_t(kt0 + kt_local) * kt_stride_words + uint64_t(rt) * 64u + uint64_t(row_in) * 4u);
+            }
+            const uint32_t br = (rt_local << 4) + row_in;
+            const uint32_t bc = kt_local << 4;
+            *reinterpret_cast<threadgroup uint4*>(tg_b + br * BK + bc) = v;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GemmI8::run_tg(op, tg_a, tg_b, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Single store_tg AFTER the entire K-loop (zero per-chunk epilogue round-trip!).
+    GemmI8::store_tg(cT, tg_c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
+    constexpr uint32_t total_out = BM * BN;
+    for (uint32_t idx = tid; idx < total_out; idx += n_threads) {
+        const uint32_t lm = idx / BN;
+        const uint32_t ln = idx - lm * BN;
+        const uint32_t gm = m0 + lm;
+        const uint32_t gr = r0 + ln;
+        if (gm < args.m_tokens && gr < r_total) {
+            const float rscale = ((row_sc != nullptr) ? row_sc[gr] : 1.0f) * hix2_v7_qad_scale_mult(desc, gr);
+            float val = float(tg_c[idx]) * x_sc[gm] * rscale;
+            val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, gm, gr, x_raw_stride, x_raw_f32);
+            hix2_v7_store_out_elem(args.out_va, uint64_t(gm) * out_stride + gr, val, out_f32);
+        }
+    }
+}
+#endif
+
+// Grid: (ceil(r_total/64), ceil(m_tokens/32), 1), Threadgroup: (128, 1, 1)
+kernel void hix2_v7_gemm_plain8_nax_32x64(
+    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+#if HIX2_METAL_HAS_NAX
+    threadgroup int8_t tg_a[32 * 64];
+    threadgroup int8_t tg_b[64 * 64];
+    threadgroup int32_t tg_c[32 * 64]; // 8 KiB, total 14 KiB
+    hix2_v7_gemm_plain8_nax_impl<32, 64, 64, 4>(args, tg_id.x, tg_id.y, tid, tg_a, tg_b, tg_c);
+#else
+    threadgroup int8_t tg_a[16 * 32];
+    threadgroup int8_t tg_b[32 * 32];
+    threadgroup int32_t tg_c[16 * 32];
+    hix2_v7_gemm_impl<HIX2_HI2V7_CID_PLAIN8>(args, tg_id.x, tg_id.y, tid, tg_a, tg_b, tg_c);
+#endif
+}
+
+// Grid: (ceil(r_total/64), ceil(m_tokens/64), 1), Threadgroup: (128, 1, 1)
+kernel void hix2_v7_gemm_plain8_nax_64x64(
+    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+#if HIX2_METAL_HAS_NAX
+    threadgroup int8_t tg_a[64 * 64];
+    threadgroup int8_t tg_b[64 * 64];
+    threadgroup int32_t tg_c[64 * 64]; // 16 KiB, total 24 KiB (<= 32 KiB)
+    hix2_v7_gemm_plain8_nax_impl<64, 64, 64, 4>(args, tg_id.x, tg_id.y, tid, tg_a, tg_b, tg_c);
+#else
+    threadgroup int8_t tg_a[16 * 32];
+    threadgroup int8_t tg_b[32 * 32];
+    threadgroup int32_t tg_c[16 * 32];
+    hix2_v7_gemm_impl<HIX2_HI2V7_CID_PLAIN8>(args, tg_id.x, tg_id.y, tid, tg_a, tg_b, tg_c);
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // 4. Standalone Fused OutlierStrip + QadDeltaOverlay Epilogue
 //    Grid: (ceil(r_total / 32), m_tokens, 1), Threadgroup: (32, 1, 1)
