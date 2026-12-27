@@ -1193,16 +1193,11 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                 const uint32_t kw = p * 4u;
                 const uint4 kj = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[j][kw ^ sw_j]);
                 const uint4 qi = *reinterpret_cast<const uint4*>(&smem.qk.s_qh2[i][kw ^ sw_i]);
-                dot_qk = hix2_dot2_u32(qi.x, kj.x, dot_qk);
-                dot_qk = hix2_dot2_u32(qi.y, kj.y, dot_qk);
-                dot_qk = hix2_dot2_u32(qi.z, kj.z, dot_qk);
-                dot_qk = hix2_dot2_u32(qi.w, kj.w, dot_qk);
                 if (j < i) {
                     const uint4 ki = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[i][kw ^ sw_i]);
-                    dot_kk = hix2_dot2_u32(ki.x, kj.x, dot_kk);
-                    dot_kk = hix2_dot2_u32(ki.y, kj.y, dot_kk);
-                    dot_kk = hix2_dot2_u32(ki.z, kj.z, dot_kk);
-                    dot_kk = hix2_dot2_u32(ki.w, kj.w, dot_kk);
+                    hix2_dot_u4_pair_f16(qi, kj, dot_qk, ki, kj, dot_kk);
+                } else {
+                    dot_qk = hix2_dot_u4_split_f16(qi, kj, dot_qk);
                 }
             }
             const float dec = expf(fminf(s_g[i] - s_g[j], 0.0f));
@@ -1232,25 +1227,14 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     const uint32_t sw_i = (i & 7u) * 4u;
                     const uint4 qi0 = *reinterpret_cast<const uint4*>(&smem.qk.s_qh2[i][kw0 ^ sw_i]);
                     const uint4 qi1 = *reinterpret_cast<const uint4*>(&smem.qk.s_qh2[i][kw1 ^ sw_i]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.x, kj0.x, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.y, kj0.y, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.z, kj0.z, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.w, kj0.w, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.x, kj1.x, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.y, kj1.y, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.z, kj1.z, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.w, kj1.w, dot_qk[r]);
                     if (j < i) {
                         const uint4 ki0 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[i][kw0 ^ sw_i]);
                         const uint4 ki1 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[i][kw1 ^ sw_i]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.x, kj0.x, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.y, kj0.y, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.z, kj0.z, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.w, kj0.w, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.x, kj1.x, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.y, kj1.y, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.z, kj1.z, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.w, kj1.w, dot_kk[r]);
+                        hix2_dot_u4_pair_f16(qi0, kj0, dot_qk[r], ki0, kj0, dot_kk[r]);
+                        hix2_dot_u4_pair_f16(qi1, kj1, dot_qk[r], ki1, kj1, dot_kk[r]);
+                    } else {
+                        dot_qk[r] = hix2_dot_u4_split_f16(qi0, kj0, dot_qk[r]);
+                        dot_qk[r] = hix2_dot_u4_split_f16(qi1, kj1, dot_qk[r]);
                     }
                 }
             }
@@ -2215,60 +2199,17 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
                     uint4 m0 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t0][kw]);
                     uint4 m1 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t1][kw]);
                     __builtin_amdgcn_sched_barrier(0);
-                    // Compute m0 (t0 W) -> prefetch q0 while computing m1 (t1 W) -> prefetch q1 -> compute q0, q1
-                    accW0[0] = hix2_dot2_u32(m0.x, sr0.x, accW0[0]);
-                    accW0[1] = hix2_dot2_u32(m0.x, sr1.x, accW0[1]);
-                    accW0[2] = hix2_dot2_u32(m0.x, sr2.x, accW0[2]);
-                    accW0[0] = hix2_dot2_u32(m0.y, sr0.y, accW0[0]);
-                    accW0[1] = hix2_dot2_u32(m0.y, sr1.y, accW0[1]);
-                    accW0[2] = hix2_dot2_u32(m0.y, sr2.y, accW0[2]);
-                    accW0[0] = hix2_dot2_u32(m0.z, sr0.z, accW0[0]);
-                    accW0[1] = hix2_dot2_u32(m0.z, sr1.z, accW0[1]);
-                    accW0[2] = hix2_dot2_u32(m0.z, sr2.z, accW0[2]);
-                    accW0[0] = hix2_dot2_u32(m0.w, sr0.w, accW0[0]);
-                    accW0[1] = hix2_dot2_u32(m0.w, sr1.w, accW0[1]);
-                    accW0[2] = hix2_dot2_u32(m0.w, sr2.w, accW0[2]);
+                    // Checkerboard-paired W (t0/t1) and Q_eff (t0/t1) across shared sr0..sr2 for RDNA3 VOPD.
+                    hix2_dot_u4_pair_f16(m0, sr0, accW0[0], m1, sr0, accW1[0]);
+                    hix2_dot_u4_pair_f16(m0, sr1, accW0[1], m1, sr1, accW1[1]);
+                    hix2_dot_u4_pair_f16(m0, sr2, accW0[2], m1, sr2, accW1[2]);
                     __builtin_amdgcn_sched_barrier(0);
                     m0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
-                    accW1[0] = hix2_dot2_u32(m1.x, sr0.x, accW1[0]);
-                    accW1[1] = hix2_dot2_u32(m1.x, sr1.x, accW1[1]);
-                    accW1[2] = hix2_dot2_u32(m1.x, sr2.x, accW1[2]);
-                    accW1[0] = hix2_dot2_u32(m1.y, sr0.y, accW1[0]);
-                    accW1[1] = hix2_dot2_u32(m1.y, sr1.y, accW1[1]);
-                    accW1[2] = hix2_dot2_u32(m1.y, sr2.y, accW1[2]);
-                    accW1[0] = hix2_dot2_u32(m1.z, sr0.z, accW1[0]);
-                    accW1[1] = hix2_dot2_u32(m1.z, sr1.z, accW1[1]);
-                    accW1[2] = hix2_dot2_u32(m1.z, sr2.z, accW1[2]);
-                    accW1[0] = hix2_dot2_u32(m1.w, sr0.w, accW1[0]);
-                    accW1[1] = hix2_dot2_u32(m1.w, sr1.w, accW1[1]);
-                    accW1[2] = hix2_dot2_u32(m1.w, sr2.w, accW1[2]);
-                    __builtin_amdgcn_sched_barrier(0);
                     m1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
-                    accQ0[0] = hix2_dot2_u32(m0.x, sr0.x, accQ0[0]);
-                    accQ0[1] = hix2_dot2_u32(m0.x, sr1.x, accQ0[1]);
-                    accQ0[2] = hix2_dot2_u32(m0.x, sr2.x, accQ0[2]);
-                    accQ0[0] = hix2_dot2_u32(m0.y, sr0.y, accQ0[0]);
-                    accQ0[1] = hix2_dot2_u32(m0.y, sr1.y, accQ0[1]);
-                    accQ0[2] = hix2_dot2_u32(m0.y, sr2.y, accQ0[2]);
-                    accQ0[0] = hix2_dot2_u32(m0.z, sr0.z, accQ0[0]);
-                    accQ0[1] = hix2_dot2_u32(m0.z, sr1.z, accQ0[1]);
-                    accQ0[2] = hix2_dot2_u32(m0.z, sr2.z, accQ0[2]);
-                    accQ0[0] = hix2_dot2_u32(m0.w, sr0.w, accQ0[0]);
-                    accQ0[1] = hix2_dot2_u32(m0.w, sr1.w, accQ0[1]);
-                    accQ0[2] = hix2_dot2_u32(m0.w, sr2.w, accQ0[2]);
                     __builtin_amdgcn_sched_barrier(0);
-                    accQ1[0] = hix2_dot2_u32(m1.x, sr0.x, accQ1[0]);
-                    accQ1[1] = hix2_dot2_u32(m1.x, sr1.x, accQ1[1]);
-                    accQ1[2] = hix2_dot2_u32(m1.x, sr2.x, accQ1[2]);
-                    accQ1[0] = hix2_dot2_u32(m1.y, sr0.y, accQ1[0]);
-                    accQ1[1] = hix2_dot2_u32(m1.y, sr1.y, accQ1[1]);
-                    accQ1[2] = hix2_dot2_u32(m1.y, sr2.y, accQ1[2]);
-                    accQ1[0] = hix2_dot2_u32(m1.z, sr0.z, accQ1[0]);
-                    accQ1[1] = hix2_dot2_u32(m1.z, sr1.z, accQ1[1]);
-                    accQ1[2] = hix2_dot2_u32(m1.z, sr2.z, accQ1[2]);
-                    accQ1[0] = hix2_dot2_u32(m1.w, sr0.w, accQ1[0]);
-                    accQ1[1] = hix2_dot2_u32(m1.w, sr1.w, accQ1[1]);
-                    accQ1[2] = hix2_dot2_u32(m1.w, sr2.w, accQ1[2]);
+                    hix2_dot_u4_pair_f16(m0, sr0, accQ0[0], m1, sr0, accQ1[0]);
+                    hix2_dot_u4_pair_f16(m0, sr1, accQ0[1], m1, sr1, accQ1[1]);
+                    hix2_dot_u4_pair_f16(m0, sr2, accQ0[2], m1, sr2, accQ1[2]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
                 #pragma unroll
