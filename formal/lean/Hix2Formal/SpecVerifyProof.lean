@@ -127,14 +127,80 @@ theorem residual_eq_rejected_draft_mass {α : Type} (p q : α → Nat) (xs : Lis
   omega
 
 /--
-Exact scaled marginal recovery: multiplying both accepted and residual branches by the
-residual mass denominator `R = sumResidual p q xs` yields `R * p(x)` exactly (no division).
+Exact normalized rejection-sampling marginal identity matching `src/spec/verify_core.zig:527-558`:
+for target `p(x) / Z`, draft `q(x) / Z`, and nonzero total rejection probability `R / Z`
+(`R = sumResidual p q xs > 0`), the algorithm accepts with unconditional mass `min(p(x), q(x)) / Z`
+and, conditional on rejecting (event probability `R / Z`), resamples with probability
+`residual(x) / R`. The `R` cancels identically to recover `p(x) / Z`.
+(The accepted branch is NOT multiplied by `R`.)
 -/
-theorem scaled_marginal_eq_target (p q : α → Nat) (xs : List α) (x : α) :
-    sumResidual p q xs * acceptMass (p x) (q x) +
-      sumResidual p q xs * residualMass (p x) (q x) =
-    sumResidual p q xs * p x := by
-  rw [← Nat.mul_add, accept_add_residual_eq]
+theorem normalized_marginal_eq_target {α : Type} (p q : α → Nat) (xs : List α) (x : α)
+    (Z : Nat) (hR : 0 < sumResidual p q xs) :
+    let R := sumResidual p q xs
+    let pAcc : Rat := (acceptMass (p x) (q x) : Rat) / (Z : Rat)
+    let pRej : Rat := (R : Rat) / (Z : Rat)
+    let pCond : Rat := (residualMass (p x) (q x) : Rat) / (R : Rat)
+    pAcc + pRej * pCond = (p x : Rat) / (Z : Rat) := by
+  dsimp only
+  have hRne : (sumResidual p q xs : Rat) ≠ 0 := by
+    exact_mod_cast Nat.ne_of_gt hR
+  have hCancel :
+      ((sumResidual p q xs : Rat) / (Z : Rat)) *
+        ((residualMass (p x) (q x) : Rat) / (sumResidual p q xs : Rat)) =
+      (residualMass (p x) (q x) : Rat) / (Z : Rat) := by
+    rw [Rat.div_def, Rat.div_def, Rat.div_def]
+    calc
+      ((sumResidual p q xs : Rat) * (Z : Rat)⁻¹) *
+          ((residualMass (p x) (q x) : Rat) * (sumResidual p q xs : Rat)⁻¹)
+        = (Z : Rat)⁻¹ * ((sumResidual p q xs : Rat) *
+            ((residualMass (p x) (q x) : Rat) * (sumResidual p q xs : Rat)⁻¹)) := by
+            rw [Rat.mul_comm (sumResidual p q xs : Rat) (Z : Rat)⁻¹, Rat.mul_assoc]
+      _ = (Z : Rat)⁻¹ * (((sumResidual p q xs : Rat) * (sumResidual p q xs : Rat)⁻¹) *
+            (residualMass (p x) (q x) : Rat)) := by
+            rw [Rat.mul_comm (residualMass (p x) (q x) : Rat), Rat.mul_assoc]
+      _ = (Z : Rat)⁻¹ * (1 * (residualMass (p x) (q x) : Rat)) := by
+            rw [Rat.mul_inv_cancel _ hRne]
+      _ = (residualMass (p x) (q x) : Rat) * (Z : Rat)⁻¹ := by
+            rw [Rat.one_mul, Rat.mul_comm]
+  rw [hCancel, Rat.div_def, Rat.div_def, Rat.div_def, ← Rat.add_mul]
+  have hNat : acceptMass (p x) (q x) + residualMass (p x) (q x) = p x :=
+    accept_add_residual_eq (p x) (q x)
+  rw [← Rat.natCast_add, hNat]
+
+/--
+Same normalized marginal identity written directly in terms of integer-scaled `accept` and
+conditional rejection `R * residual`: when `R = sumResidual p q xs > 0`, dividing out `R`
+gives `min(p(x), q(x)) + (R * residual(x)) / R = p(x)`.
+-/
+theorem scaled_conditional_marginal_eq_target {α : Type} (p q : α → Nat) (xs : List α) (x : α)
+    (hR : 0 < sumResidual p q xs) :
+    acceptMass (p x) (q x) + (sumResidual p q xs * residualMass (p x) (q x)) / sumResidual p q xs = p x := by
+  rw [Nat.mul_div_cancel_left _ hR, accept_add_residual_eq]
+
+/--
+When total rejection mass is zero (`sumResidual p q xs = 0`), every token in the support
+has `acceptMass (p x) (q x) = p x`, so the accept-only normalized marginal equals `p(x) / Z`.
+-/
+theorem normalized_marginal_zero_reject {α : Type} (p q : α → Nat) (xs : List α) (x : α)
+    (Z : Nat) (hx : x ∈ xs) (hR0 : sumResidual p q xs = 0) :
+    (acceptMass (p x) (q x) : Rat) / (Z : Rat) = (p x : Rat) / (Z : Rat) := by
+  have hResZero : ∀ ys : List α, x ∈ ys → sumResidual p q ys = 0 → residualMass (p x) (q x) = 0 := by
+    intro ys
+    induction ys with
+    | nil => intro h; simp at h
+    | cons y rest ih =>
+      intro hMem hSum
+      simp only [sumResidual] at hSum
+      have hY : residualMass (p y) (q y) = 0 := by omega
+      have hRest : sumResidual p q rest = 0 := by omega
+      cases hMem with
+      | head => exact hY
+      | tail _ hIn => exact ih hIn hRest
+  have hRx : residualMass (p x) (q x) = 0 := hResZero xs hx hR0
+  have hAccEq : acceptMass (p x) (q x) = p x := by
+    have h := accept_add_residual_eq (p x) (q x)
+    omega
+  rw [hAccEq]
 
 /-! ## 2. Speculative Prefix Verification & Rollback Invariants -/
 

@@ -23,7 +23,12 @@ on:
       - 'kernels/hip/quant/w4a4_prefill.hip'
       - 'abi/common/hix2_hi2_v7_abi.h'
       - 'src/quant/hi2_v7*.zig'
-      - 'src/quant/fitq2*.zig'
+      - 'kernels/hip/quant/hix2_kir_fitq2.h'
+      - 'kernels/hip/quant/fitq2_quant.hip'
+      - 'kernels/hip/quant/fitq2_quant_emit.hip'
+      - 'src/loader/fitq2.zig'
+      - 'src/model/qwen4/fitq2_loader.zig'
+      - 'src/spec/verify_core.zig'
       - 'kernels/hip/deepseek41/dsv41_megakernel.hip'
       - 'src/model/deepseek41/megakernel*.zig'
       - '.github/workflows/lean4-verify.yml'
@@ -49,7 +54,12 @@ on:
       - 'kernels/hip/quant/w4a4_prefill.hip'
       - 'abi/common/hix2_hi2_v7_abi.h'
       - 'src/quant/hi2_v7*.zig'
-      - 'src/quant/fitq2*.zig'
+      - 'kernels/hip/quant/hix2_kir_fitq2.h'
+      - 'kernels/hip/quant/fitq2_quant.hip'
+      - 'kernels/hip/quant/fitq2_quant_emit.hip'
+      - 'src/loader/fitq2.zig'
+      - 'src/model/qwen4/fitq2_loader.zig'
+      - 'src/spec/verify_core.zig'
       - 'kernels/hip/deepseek41/dsv41_megakernel.hip'
       - 'src/model/deepseek41/megakernel*.zig'
       - '.github/workflows/lean4-verify.yml'
@@ -213,7 +223,9 @@ jobs:
           #print axioms Hix2Formal.SpecVerify.sumResidual_eq_sub
           #print axioms Hix2Formal.SpecVerify.zero_rejection_support
           #print axioms Hix2Formal.SpecVerify.residual_eq_rejected_draft_mass
-          #print axioms Hix2Formal.SpecVerify.scaled_marginal_eq_target
+          #print axioms Hix2Formal.SpecVerify.normalized_marginal_eq_target
+          #print axioms Hix2Formal.SpecVerify.scaled_conditional_marginal_eq_target
+          #print axioms Hix2Formal.SpecVerify.normalized_marginal_zero_reject
           #print axioms Hix2Formal.SpecVerify.verify_accepted_bounds
           #print axioms Hix2Formal.SpecVerify.last_target_row_safe
           #print axioms Hix2Formal.SpecVerify.no_rejected_draft_slot_selected
