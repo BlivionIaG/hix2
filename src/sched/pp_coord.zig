@@ -1412,6 +1412,9 @@ test "StageChannel *On dispatches remap stage-local queue and buffer via StageDe
         fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
             return error.Unsupported;
         }
+        fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
         fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
         fn enablePeerAccess(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
             return error.Unsupported;
@@ -1462,10 +1465,11 @@ test "StageChannel *On dispatches remap stage-local queue and buffer via StageDe
         fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
         fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
     };
-    const vt = hal.VTable{
+    const vt = hal.DeviceHAL.VTable{
         .initDevices = Mock.initDevices,
         .deinit = Mock.deinit,
         .allocMem = Mock.allocMem,
+        .importDmabuf = Mock.importDmabuf,
         .freeMem = Mock.freeMem,
         .enablePeerAccess = Mock.enablePeerAccess,
         .canAccessPeer = Mock.canAccessPeer,
