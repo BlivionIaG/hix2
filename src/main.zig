@@ -1501,6 +1501,7 @@ test {
     _ = @import("model/d1/pointer.zig");
     _ = @import("model/d1/prompt.zig");
     _ = @import("model/d1/engine.zig");
+    _ = @import("model/dit/mod.zig");
     _ = @import("server/systemone_api.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
