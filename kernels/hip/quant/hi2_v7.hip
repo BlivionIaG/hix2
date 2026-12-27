@@ -2110,7 +2110,10 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     if (ci.count <= 0 || ci.eid < 0) return;
     const uint32_t ci_start = hix2_readfirst_u32(static_cast<uint32_t>(ci.start));
     const uint32_t ci_count = hix2_readfirst_u32(static_cast<uint32_t>(ci.count));
-    const uint32_t eid = hix2_readfirst_u32(static_cast<uint32_t>(ci.eid)) % args.expert_mod;
+    const uint32_t ep_w = (args.flags >> 8) & 0xFFu;
+    const uint32_t ep_r = (args.flags >> 16) & 0xFFu;
+    const uint32_t local_eid = hix2_readfirst_u32(static_cast<uint32_t>(ci.eid));
+    const uint32_t eid = ((ep_w > 1u) ? (local_eid * ep_w + ep_r) : local_eid) % args.expert_mod;
 
     G_CPTR(Hix2Hi2V7MoeExpertEntry) entry =
         &reinterpret_cast<G_CPTR(Hix2Hi2V7MoeExpertEntry)>(args.expert_tbl_va)[eid];
