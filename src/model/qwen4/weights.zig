@@ -2505,11 +2505,15 @@ pub const Qwen4Weights = struct {
                 .row_seed = mat.row_seed,
                 ._pad0 = 0,
             };
+            var d5 = v5MirrorFromV7Desc(d7);
+            d5.inv_col_scale_va = mat.inv_col_scale_va;
+            d5.col_off = mat.col_off;
+            d5.row_off = mat.row_off;
             return .{
                 .version = .v7,
                 .blob = .{ .va = mat.codes_va, .offset = 0, .size = blob_bytes.len },
                 .descs = .{ .va = mat.desc_va, .offset = 0, .size = @sizeOf(abi.Hix2Hi2V7Desc) },
-                .desc0 = v5MirrorFromV7Desc(d7),
+                .desc0 = d5,
                 .v7_desc0 = d7,
                 .v7_mat0 = mat,
                 .num_slices = 1,
