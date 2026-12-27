@@ -124,6 +124,10 @@ pub const Kernels = struct {
     dense_multi: hal.KernelDesc,
     gemv_f16_multi: hal.KernelDesc,
     hi4_act_prep: ?hal.KernelDesc = null,
+    hi4_gemv_g32: ?hal.KernelDesc = null,
+    hi4_gemv_g32_asym: ?hal.KernelDesc = null,
+    hi4_gemv_g128: ?hal.KernelDesc = null,
+    hi4_gemv_g128_asym: ?hal.KernelDesc = null,
     hi4_gemm_g32: ?hal.KernelDesc = null,
     hi4_gemm_g32_asym: ?hal.KernelDesc = null,
     hi4_gemm_g128: ?hal.KernelDesc = null,
@@ -202,6 +206,10 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     });
     try kernel_bundle.loadOptionalInto(&k, device, hi4, .{
         .hi4_act_prep = "hix2_hi4_fused_act_prep",
+        .hi4_gemv_g32 = "hix2_hi4_gemv_g32_fused_epilogue",
+        .hi4_gemv_g32_asym = "hix2_hi4_gemv_g32_asym_fused_epilogue",
+        .hi4_gemv_g128 = "hix2_hi4_gemv_g128_fused_epilogue",
+        .hi4_gemv_g128_asym = "hix2_hi4_gemv_g128_asym_fused_epilogue",
         .hi4_gemm_g32 = "hix2_hi4_gemm_g32_fused_epilogue",
         .hi4_gemm_g32_asym = "hix2_hi4_gemm_g32_asym_fused_epilogue",
         .hi4_gemm_g128 = "hix2_hi4_gemm_g128_fused_epilogue",
@@ -1556,7 +1564,20 @@ pub const Runner = struct {
         }
     };
 
+    pub const hi4_gemv_max_m: u32 = 8;
+
     pub fn selectHi4GemmKernel(k: *const Kernels, h: Hi4Mat, m: u32, is_rdna3: bool) ?Hi4Selection {
+        if (m <= hi4_gemv_max_m) {
+            if (h.group == 32) {
+                if (if (h.use_asym_zp) k.hi4_gemv_g32_asym else k.hi4_gemv_g32) |gk| {
+                    return .{ .kern = gk, .bm = 4, .bn = 4, .threads = 128, .tag = if (h.use_asym_zp) "gemv_g32_asym" else "gemv_g32" };
+                }
+            } else if (h.group == 128) {
+                if (if (h.use_asym_zp) k.hi4_gemv_g128_asym else k.hi4_gemv_g128) |gk| {
+                    return .{ .kern = gk, .bm = 4, .bn = 4, .threads = 128, .tag = if (h.use_asym_zp) "gemv_g128_asym" else "gemv_g128" };
+                }
+            }
+        }
         if (h.group == 32) {
             const kern = (if (h.use_asym_zp) k.hi4_gemm_g32_asym else k.hi4_gemm_g32) orelse return null;
             return .{ .kern = kern, .bm = 64, .bn = 128, .threads = 256, .tag = "g32_64x128" };
@@ -3398,6 +3419,24 @@ test "lfm3 unified hi4 fused dispatch selects exact kernel and geometry" {
 
     h.use_asym_zp = true;
     try std.testing.expectEqual(@as(u64, 3), Runner.selectHi4GemmKernel(&k, h, 64, true).?.kern.symbol_ptr);
+
+    k.hi4_gemv_g32 = testKernelDesc(12);
+    k.hi4_gemv_g32_asym = testKernelDesc(13);
+    k.hi4_gemv_g128 = testKernelDesc(14);
+    k.hi4_gemv_g128_asym = testKernelDesc(15);
+    h.use_asym_zp = false;
+    const sel_gemv_g32 = Runner.selectHi4GemmKernel(&k, h, 4, true).?;
+    try std.testing.expectEqual(@as(u32, 4), sel_gemv_g32.bm);
+    try std.testing.expectEqual(@as(u32, 4), sel_gemv_g32.bn);
+    try std.testing.expectEqual(@as(u32, 128), sel_gemv_g32.threads);
+    try std.testing.expectEqual(@as(u64, 12), sel_gemv_g32.kern.symbol_ptr);
+    h.use_asym_zp = true;
+    try std.testing.expectEqual(@as(u64, 13), Runner.selectHi4GemmKernel(&k, h, 1, true).?.kern.symbol_ptr);
+    h.group = 128;
+    try std.testing.expectEqual(@as(u64, 15), Runner.selectHi4GemmKernel(&k, h, 8, true).?.kern.symbol_ptr);
+    h.use_asym_zp = false;
+    try std.testing.expectEqual(@as(u64, 14), Runner.selectHi4GemmKernel(&k, h, 1, false).?.kern.symbol_ptr);
+    h.group = 32;
 
     // Unsupported K_out > 16, K % 256 != 0, group=16, or missing kernels fail closed.
     h.n_esc_cols = 17;
