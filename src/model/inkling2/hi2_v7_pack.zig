@@ -530,7 +530,7 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
     try std.testing.expect((hdr.meta.flags & 1) != 0); // vision
     try std.testing.expect((hdr.meta.flags & 2) != 0); // mtp
 
-    var stream = try hix2pack.Hix2PackStream.open(alloc, pack_out);
+    var stream = try hix2pack.Hix2PackStream.open(alloc, pack_out, false, false);
     defer stream.deinit();
     try std.testing.expectEqual(Inkling2ExpertFormat.hi2blob7_v7, detectExpertFormat(&stream));
     try std.testing.expect(stream.getEntry("vis.proj_out.weight") != null);
