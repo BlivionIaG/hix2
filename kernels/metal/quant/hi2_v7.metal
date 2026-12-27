@@ -1361,8 +1361,9 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
     device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
 
     // Fast specialized AoS path with hoisted schedules, TG LUTs, and coalesced uint2 x loads.
+    // Note: CID=6 stays on hix2_v7_gemv_dot_loop<6u> (M5U microbench showed 0.62x/0.60x regression on aos_fast).
     if (s_lut != nullptr && !is_soa && desc->blk_k == 0u && rt < n_rt &&
-        (cid_rt == 6u || cid_rt == 9u || cid_rt == 17u || cid_rt == 18u || cid_rt == 38u) &&
+        (cid_rt == 9u || cid_rt == 17u || cid_rt == 18u || cid_rt == 38u) &&
         ((reinterpret_cast<uint64_t>(x_u32) & 7ull) == 0ull)) {
         if (cid_rt == 17u || cid_rt == 38u) {
             hix2_v7_init_cid_lut_tg<17u>(tid, s_lut);
@@ -1377,7 +1378,6 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
         const uint32_t r = (rt << 4) + row_in;
         float acc = 0.0f;
         switch (cid_rt) {
-            case 6u:  acc = hix2_v7_gemv_dot_aos_fast<6u>(codes, x_u32, s_lut, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
             case 9u:  acc = hix2_v7_gemv_dot_aos_fast<9u>(codes, x_u32, s_lut, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
             case 17u: acc = hix2_v7_gemv_dot_aos_fast<17u>(codes, x_u32, s_lut, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
             case 18u: acc = hix2_v7_gemv_dot_aos_fast<18u>(codes, x_u32, s_lut, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;

@@ -2941,8 +2941,8 @@ fn submitRoutedMoeHi2V7Grouped(
                 .expert_mod = n_exp,
                 .swiglu_mode = 1,
             };
-            const fw2_blk: u32 = if (inter == 512) 128 else 256;
-            try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ fw2_blk, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
+            // Restore block=256 (M5U microbench showed block=128 regressed 0.94x on K=512).
+            try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
 
             // 4. Sorted NAX w2 GEMM + fused in-register FWHT-128 unrotation.
             const w2_nax = hi2_v7_loader.Hix2Qwen4Hi2V7MoeSortedArgs{
@@ -3007,8 +3007,8 @@ fn submitRoutedMoeHi2V7Grouped(
         .expert_mod = n_exp,
         .swiglu_mode = 1,
     };
-    const fw2_blk: u32 = if (inter == 512) 128 else 256;
-    try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ fw2_blk, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
+    // Restore block=256 (M5U microbench showed block=128 regressed 0.94x on K=512).
+    try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
 
     // 4. Batched w2 GEMV + fused in-register FWHT-128 unrotation + OUTER_SVH post_unrot_scale.
     const w2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{

@@ -2117,56 +2117,7 @@ kernel void hix2_qwen4_qsa_idx_topk_f16(
 
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-#if HIX2_METAL_HAS_NAX
-    if (args.idx_n_heads == 4u && n_vis >= 32u) {
-        // Metal 4 NAX indexer scoring: matmul2d(8, 32, 64) x 2 (K=128) over 32-key tiles.
-        threadgroup half tg_q[8 * 128];   // 2 KiB (4 Q heads + 4 zero rows)
-        threadgroup half tg_k[32 * 128];  // 8 KiB
-        threadgroup float tg_s[8 * 32];   // 1 KiB
-        const device uint4* q_u4 = reinterpret_cast<const device uint4*>(q_idx);
-        for (uint32_t i = tid; i < 64u; i += 256u) {
-            reinterpret_cast<threadgroup uint4*>(tg_q)[i] = q_u4[i];
-        }
-        for (uint32_t i = tid; i < 64u; i += 256u) {
-            reinterpret_cast<threadgroup uint4*>(tg_q)[64u + i] = uint4(0u);
-        }
-        using IdxSpec = hix2_metal::KirMetalNaxTileSpec<8, 32, 64, 8, half, half, float, false, true, true, 1, 0>;
-        using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-        IdxSpec::op_type idx_op;
-        auto idx_cT = idx_op.get_destination_cooperative_tensor<IdxSpec::tg_tensor_a, IdxSpec::tg_tensor_b, float>();
-        const device uint4* k_u4 = reinterpret_cast<const device uint4*>(k_comp);
-        for (uint32_t b0 = 0u; b0 < n_vis; b0 += 32u) {
-            const uint32_t b_len = min(32u, n_vis - b0);
-            #pragma unroll
-            for (uint32_t j = 0u; j < 2u; ++j) {
-                const uint32_t idx = tid + j * 256u; // 512 uint4 = 32 * 16 uint4
-                const uint32_t br = idx >> 4;
-                const uint32_t bc = idx & 15u;
-                reinterpret_cast<threadgroup uint4*>(tg_k)[idx] =
-                    (br < b_len) ? k_u4[uint64_t(b0 + br) * 16u + bc] : uint4(0u);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            IdxSpec::zero_coop_tensor(idx_cT);
-            #pragma unroll
-            for (uint32_t ks = 0u; ks < 2u; ++ks) {
-                TgMat tQ(tg_q + ks * 64u, metal::dextents<int32_t, 2>(64, 8), metal::array<int32_t, 2>{1, 128});
-                TgMat tK(tg_k + ks * 64u, metal::dextents<int32_t, 2>(64, 32), metal::array<int32_t, 2>{1, 128});
-                idx_op.run(tQ, tK, idx_cT);
-            }
-            IdxSpec::store_tg(idx_cT, tg_s);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < b_len) {
-                const float sum_relu =
-                    max(tg_s[0u * 32u + tid], 0.0f) +
-                    max(tg_s[1u * 32u + tid], 0.0f) +
-                    max(tg_s[2u * 32u + tid], 0.0f) +
-                    max(tg_s[3u * 32u + tid], 0.0f);
-                scores_u32[b0 + tid] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else
-#endif
+    // Note: Wave 2 register-cached uint2 loop beats NAX BM=8 matmul2d (1.32x faster on M5U).
     if (args.idx_n_heads == 4u) {
         // Cache all 4 query heads (4 halfs/lane = uint2) in registers; vectorized uint2 key loads.
         float q0[4], q1[4], q2[4], q3[4];
