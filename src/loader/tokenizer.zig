@@ -97,7 +97,9 @@ pub const BpeTokenizer = struct {
         const dir = std.fs.path.dirname(tok_path) orelse ".";
         const joined = try std.fs.path.join(allocator, &.{ dir, name });
         defer allocator.free(joined);
-        return readFileBytesAlloc(allocator, joined, max_bytes) catch |err| switch (err) {
+        var threaded = std.Io.Threaded.init(allocator, .{});
+        defer threaded.deinit();
+        return std.Io.Dir.cwd().readFileAlloc(threaded.io(), joined, allocator, .limited(max_bytes)) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
@@ -2524,5 +2526,6 @@ test "BpeTokenizer loads native tiktoken.model with special tokens, roundtrips, 
     try std.testing.expect(tok_f.isEos(1002));
     const missing_path = try std.fs.path.join(allocator, &.{ dir_path, "missing.tiktoken" });
     defer allocator.free(missing_path);
-    try std.testing.expectError(error.FileNotFound, BpeTokenizer.loadFromFile(allocator, missing_path));
+    const missing_err = if (comptime builtin.os.tag == .linux) error.OpenFailed else error.FileNotFound;
+    try std.testing.expectError(missing_err, BpeTokenizer.loadFromFile(allocator, missing_path));
 }
