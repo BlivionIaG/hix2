@@ -8399,6 +8399,18 @@ fn validatePpStageChannels(
     return .{ .has_in = has_in, .has_out = has_out };
 }
 
+fn validatePpTokenReturnMode(
+    self: anytype,
+    w: usize,
+    pp_stage: pp_plan.StageSlice,
+    n_sample: u32,
+    any_stochastic: bool,
+) !void {
+    if (pp_stage.has_head and w > 1 and n_sample > 0 and any_stochastic and hasPeerMappedPpOut0(self)) {
+        return error.Unsupported;
+    }
+}
+
 fn checkPpRecvTimeouts(
     self: anytype,
     w: usize,
@@ -8918,6 +8930,7 @@ fn submitFinalLmHeadAndSample(
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], tp_sigs_val[0..w]);
         }
     } else {
+        if (hasPeerMappedPpOut0(self)) return error.Unsupported;
         if (all_staged) {
             for (0..w) |r| {
                 const rk = self.rankAt(r);
@@ -9972,6 +9985,7 @@ fn forwardBatchImpl(
     else
         pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
     const pp_ch = try validatePpStageChannels(self, w, pp_stage);
+    try validatePpTokenReturnMode(self, w, pp_stage, n_sample, any_stochastic);
     const pp_has_in = pp_ch.has_in;
     const pp_has_out = pp_ch.has_out;
     const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
@@ -11382,4 +11396,39 @@ test "submitPpTokenWritebackIfConfigured writes back on pp_out[0] for TP>1 head 
     try std.testing.expectEqual(@as(u32, 9), out.last_seq);
     try std.testing.expectEqual(@as(u64, 0x5000_0000), out.last_va);
     try std.testing.expectEqual(@as(u32, 2), out.last_n);
+}
+
+test "validatePpTokenReturnMode rejects TP>1 stochastic sampling with peer-mapped pp_out[0]" {
+    const FakeOut = struct { peer_mapped: bool };
+    const Dummy = struct {
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*FakeOut = @splat(null),
+    };
+    var out = FakeOut{ .peer_mapped = true };
+    var d = Dummy{};
+    const head_stage = pp_plan.StageSlice{
+        .stage_idx = 1,
+        .pp_world = 2,
+        .layer_start = 4,
+        .layer_end = 8,
+        .has_embed = false,
+        .has_head = true,
+    };
+    const mid_stage = pp_plan.StageSlice{
+        .stage_idx = 1,
+        .pp_world = 3,
+        .layer_start = 4,
+        .layer_end = 8,
+        .has_embed = false,
+        .has_head = false,
+    };
+
+    try validatePpTokenReturnMode(&d, 2, head_stage, 1, true);
+    d.pp_out[0] = &out;
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 2, head_stage, 1, true));
+    try validatePpTokenReturnMode(&d, 2, head_stage, 1, false);
+    try validatePpTokenReturnMode(&d, 2, head_stage, 0, true);
+    try validatePpTokenReturnMode(&d, 1, head_stage, 1, true);
+    try validatePpTokenReturnMode(&d, 2, mid_stage, 1, true);
+    out.peer_mapped = false;
+    try validatePpTokenReturnMode(&d, 2, head_stage, 1, true);
 }
