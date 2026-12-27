@@ -1267,6 +1267,15 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
+    if (c.kv_resident_tokens > 0 or c.kv_host_tokens > 0) {
+        try out.print("Error: --kv-resident / --kv-host-tokens streaming is not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode == .auto) {
+        try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under PP={d}\n", .{pp_w});
+        try out.flush();
+    }
 
     var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, tp_w, c.no_vision);
     pack_info.mc.moe_topk_override = c.moe_topk;
