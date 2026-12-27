@@ -1395,3 +1395,142 @@ test "StageChannelMesh.abortAll wakes p2p_bar channels via host-pinned wait_wake
     const slot0_ptr: *const u32 = @ptrCast(@alignCast(&wake_mem[32 * @sizeOf(u32)]));
     try t.expect(slot0_ptr.* != 0);
 }
+
+test "StageChannel *On dispatches remap stage-local queue and buffer via StageDeviceView" {
+    const t = std.testing;
+    const Mock = struct {
+        last_q_dev: u32 = 99,
+        last_k_sym: u64 = 0,
+        last_d2h_dev: u32 = 99,
+        fn selfOf(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return error.Unsupported;
+        }
+        fn deinit(_: *anyopaque) void {}
+        fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn enablePeerAccess(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return error.Unsupported;
+        }
+        fn canAccessPeer(_: *anyopaque, _: u32, _: u32) bool {
+            return false;
+        }
+        fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.Unsupported;
+        }
+        fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.Unsupported;
+        }
+        fn createQueue(_: *anyopaque, dev: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return .{ .dev_idx = dev, .idx = 7 };
+        }
+        fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn submitKernelEx(ctx: *anyopaque, q: hal.QueueHandle, k: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            const s = selfOf(ctx);
+            s.last_q_dev = q.dev_idx;
+            s.last_k_sym = k.symbol_ptr;
+        }
+        fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn copyD2H(ctx: *anyopaque, dst: []u8, buf: hal.GpuBuf, _: usize) hal.Error!void {
+            selfOf(ctx).last_d2h_dev = buf.dev_idx;
+            @memset(dst, 0x3C);
+        }
+        fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return .{ .handle_va = 1, .host_ptr = null };
+        }
+        fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 144;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+    const vt = hal.VTable{
+        .initDevices = Mock.initDevices,
+        .deinit = Mock.deinit,
+        .allocMem = Mock.allocMem,
+        .freeMem = Mock.freeMem,
+        .enablePeerAccess = Mock.enablePeerAccess,
+        .canAccessPeer = Mock.canAccessPeer,
+        .loadHsaco = Mock.loadHsaco,
+        .getKernel = Mock.getKernel,
+        .createQueue = Mock.createQueue,
+        .destroyQueue = Mock.destroyQueue,
+        .submitKernel = Mock.submitKernel,
+        .submitKernelEx = Mock.submitKernelEx,
+        .flushQueue = Mock.flushQueue,
+        .submitBarrier = Mock.submitBarrier,
+        .waitSignal = Mock.waitSignal,
+        .pollSignal = Mock.pollSignal,
+        .submitCopyAsync = Mock.submitCopyAsync,
+        .submitCopyBatchAsync = Mock.submitCopyBatchAsync,
+        .copyH2D = Mock.copyH2D,
+        .copyD2H = Mock.copyD2H,
+        .allocSignal = Mock.allocSignal,
+        .freeSignal = Mock.freeSignal,
+        .simdCount = Mock.simdCount,
+        .gfxTarget = Mock.gfxTarget,
+        .beginGraphCapture = Mock.beginGraphCapture,
+        .endGraphCapture = Mock.endGraphCapture,
+        .replayGraph = Mock.replayGraph,
+    };
+    var mock = Mock{};
+    const parent = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
+    var view = try StageDeviceView.init(parent, 1, 1);
+    const sdev = view.asHal();
+    const local_q = try sdev.createQueue(0, .normal);
+    try t.expectEqual(@as(u32, 0), local_q.dev_idx);
+
+    var stage_mem: [8192]u8 align(16) = @splat(0);
+    var flag_mem: [p2p_pp.FLAG_PAGE_BYTES]u8 align(16) = @splat(0);
+    const ch = p2p_pp.StageChannel{
+        .device = parent,
+        .src_dev = 1,
+        .dst_dev = 2,
+        .stage_idx = 1,
+        .next_stage_idx = 2,
+        .slot_bytes = 4096,
+        .transport = .p2p_bar,
+        .peer_mapped = true,
+        .stage_buf = .{ .va = 0x1000, .size = 8192, .dev_idx = 2, .kind = .device_cached, .handle = 1, .host_ptr = &stage_mem },
+        .dst_stage_va = 0x2000,
+        .flag_buf = .{ .va = 0x4000, .size = p2p_pp.FLAG_PAGE_BYTES, .dev_idx = 2, .kind = .device_cached, .handle = 2, .host_ptr = &flag_mem },
+        .dst_flag_va = 0x5000,
+        .arrive_buf = .{ .va = 0x6000, .size = p2p_pp.FLAG_PAGE_BYTES, .dev_idx = 1, .kind = .device_cached, .handle = 3, .host_ptr = null },
+        .wait_wake_buf = .{ .va = 0x7000, .size = p2p_pp.FLAG_PAGE_BYTES, .dev_idx = 2, .kind = .host_pinned, .handle = 4, .host_ptr = null },
+        .push_kernel = .{ .module_idx = 1, .symbol_ptr = 101, .kernarg_size = 80, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null },
+        .wait_kernel = .{ .module_idx = 1, .symbol_ptr = 202, .kernarg_size = 80, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null },
+        .tok_wb_kernel = .{ .module_idx = 1, .symbol_ptr = 303, .kernarg_size = 80, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null },
+    };
+    const opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+    try ch.submitWaitRecvOn(sdev, local_q, 1, 0x3000, 128, opts);
+    try t.expectEqual(@as(u32, 1), mock.last_q_dev);
+    try t.expectEqual(@as(u64, 202), mock.last_k_sym);
+
+    mock.last_q_dev = 99;
+    try ch.submitPushActOn(sdev, local_q, 1, 0x3000, 128, opts);
+    try t.expectEqual(@as(u32, 1), mock.last_q_dev);
+    try t.expectEqual(@as(u64, 101), mock.last_k_sym);
+
+    const local_buf = hal.GpuBuf{ .va = 0x3000, .size = 4096, .dev_idx = 0, .kind = .device_cached, .handle = 9, .host_ptr = null };
+    try ch.copyViaHostStagingOn(sdev, 1, local_buf, 0, 64);
+    try t.expectEqual(@as(u32, 1), mock.last_d2h_dev);
+    try t.expectEqual(@as(u8, 0x3C), stage_mem[ch.slotOffset(1)]);
+}
