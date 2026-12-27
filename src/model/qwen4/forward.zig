@@ -2666,7 +2666,7 @@ fn submitRoutedMoeHi2V7Grouped(
         .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
         .pad0 = 0,
     };
-    try self.device.submitKernelEx(rk.q, k_gemv, .{ (2 * inter) / 64, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, k_gemv, .{ (2 * inter) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
 
     // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization (no separate mtp_swiglu launch).
     const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
@@ -2701,7 +2701,7 @@ fn submitRoutedMoeHi2V7Grouped(
         .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
         .pad0 = 0,
     };
-    try self.device.submitKernelEx(rk.q, k_gemv_ur, .{ H / 128, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, k_gemv_ur, .{ H / 128, pairs, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
 }
 
 fn submitRoutedMoeHi2V7(

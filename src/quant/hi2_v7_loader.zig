@@ -878,7 +878,10 @@ pub fn launchMatmulWithScratch(
         };
 
         const grid: [3]u32, const block: [3]u32 = if (use_gemv)
-            .{ .{ mat.rows / 16, mc, 1 }, .{ 32, 1, 1 } }
+            if (k.is_metal and mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8)
+                .{ .{ mat.rows / 16, mc, 1 }, .{ 256, 1, 1 } }
+            else
+                .{ .{ mat.rows / 16, mc, 1 }, .{ 32, 1, 1 } }
         else if (k.is_metal)
             .{ .{ (mat.rows + 31) / 32, (mc + 15) / 16, 1 }, .{ 128, 1, 1 } }
         else
