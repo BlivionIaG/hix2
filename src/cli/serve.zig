@@ -1329,14 +1329,64 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         }
     }
 
-    // Pass 0 so each stage's `initFromPackTp` sizes KV blocks via its own VRAM / stream plan.
-    const q4_kv_blocks_per_layer: usize = 0;
+    const q4_kv_blk_sz: usize = 16;
+    const q4_num_blocks_per_seq: usize = (q4_max_seq + q4_kv_blk_sz - 1) / q4_kv_blk_sz;
     const q4_hc_shard_opt: ?bool = if (qwen4HcShardOverride()) |ov| ov else false;
+    const total_layers_u64: u64 = @max(@as(u64, 1), pack_info.mc.num_hidden_layers);
 
     for (plan.slice(), 0..) |st, si| {
         const dev_base: u32 = @intCast(si * tp_w);
         const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
         const sub_gpus = try plan.stageGpus(c.gpu_ids, @intCast(si));
+
+        // Count layer kinds owned by this stage and cap/validate its KV pool against its VRAM budget.
+        var st_ple: usize = 0;
+        var st_gdn: usize = 0;
+        var st_qsa: usize = 0;
+        for (st.layer_start..st.layer_end) |l_idx| {
+            if (pack_info.mc.isPleLayer(@intCast(l_idx))) st_ple += 1;
+            if (pack_info.mc.isFullAttnLayer(@intCast(l_idx))) st_qsa += 1 else st_gdn += 1;
+        }
+        const st_non_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, st_ple, st_gdn, 0, @intCast(q4_max_seq), eff_kv_mode, tp_w);
+        const st_full_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, 0, 0, st_qsa, @intCast(q4_max_seq), eff_kv_mode, tp_w);
+        const st_kv_blk_bytes: u64 = if (q4_num_blocks_per_seq > 0) st_full_kv_per_slot / q4_num_blocks_per_seq else 0;
+        const st_weights_est: u64 = (pack_info.full_weights_bytes *| @as(u64, st.layerCount())) / total_layers_u64 +|
+            (if (st.has_embed and !q4_host_embed) pack_info.embed_bytes else 0);
+        const st_scratch = qwen4_types.computeScratchVramBytesTp(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), 1, tp_w, false);
+        const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
+        const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
+            st_avail,
+            st_weights_est,
+            st_scratch,
+            st_non_kv_per_slot,
+            st_kv_blk_bytes,
+            q4_max_seqs,
+            q4_num_blocks_per_seq,
+        ) catch |err| {
+            try out.print(
+                "Error: insufficient VRAM for Qwen4 PP stage {d} (layers {d}..{d}): avail={d}MiB weights_est={d}MiB scratch={d}MiB non_kv={d}MiB kv_per_seq={d}MiB; pass smaller --max-seq-len or --max-active-seqs\n",
+                .{
+                    si,
+                    st.layer_start,
+                    st.layer_end,
+                    st_avail / (1024 * 1024),
+                    st_weights_est / (1024 * 1024),
+                    st_scratch / (1024 * 1024),
+                    (@as(u64, q4_max_seqs) *| st_non_kv_per_slot) / (1024 * 1024),
+                    st_full_kv_per_slot / (1024 * 1024),
+                },
+            );
+            try out.flush();
+            return err;
+        };
+        if (st_kv_blk_bytes > 0 and q4_kv_blocks_per_layer < q4_max_seqs * q4_num_blocks_per_seq) {
+            try out.print(
+                "[hix2-pp] stage {d} capped kv_blocks_per_layer={d}/{d} to fit {d}MiB stage VRAM budget\n",
+                .{ si, q4_kv_blocks_per_layer, q4_max_seqs * q4_num_blocks_per_seq, st_avail / (1024 * 1024) },
+            );
+            try out.flush();
+        }
+
         stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, dev_base, tp_w);
         const sdev = stage_devs[si].asHal();
         const sq = try sdev.createQueue(0, .normal);
@@ -6602,6 +6652,37 @@ test "requiresTokenizerForServe rejects missing tokenizer for real weights and .
     try std.testing.expect(requiresTokenizerForServe(false, "/models/model.fitq"));
     try std.testing.expect(!requiresTokenizerForServe(false, null));
     try std.testing.expect(!requiresTokenizerForServe(false, "/tmp/synthetic.hix2pack"));
+}
+
+pub fn computeQwen4PpStageKvBlocks(
+    stage_avail_vram: u64,
+    stage_weights_bytes: u64,
+    stage_scratch_bytes: u64,
+    stage_non_kv_per_slot: u64,
+    stage_kv_blk_bytes: u64,
+    max_active_seqs: usize,
+    num_blocks_per_seq: usize,
+) error{OutOfMemory}!usize {
+    if (stage_kv_blk_bytes == 0 or num_blocks_per_seq == 0) return 0;
+    const fixed = stage_weights_bytes +| stage_scratch_bytes +| (@as(u64, max_active_seqs) *| stage_non_kv_per_slot);
+    if (fixed >= stage_avail_vram) return error.OutOfMemory;
+    const fit_blocks: usize = @intCast((stage_avail_vram - fixed) / stage_kv_blk_bytes);
+    if (fit_blocks < num_blocks_per_seq) return error.OutOfMemory;
+    return @min(max_active_seqs * num_blocks_per_seq, fit_blocks);
+}
+
+test "computeQwen4PpStageKvBlocks caps to per-stage VRAM and fails closed below 1 seq" {
+    const t = std.testing;
+    // Stage without QSA layers returns 0.
+    try t.expectEqual(@as(usize, 0), try computeQwen4PpStageKvBlocks(1000, 100, 100, 10, 0, 4, 16));
+    // Plenty of VRAM keeps full desired pool (4 * 16 = 64 blocks).
+    try t.expectEqual(@as(usize, 64), try computeQwen4PpStageKvBlocks(2000, 100, 100, 50, 10, 4, 16));
+    // Tight VRAM caps cleanly between 1 seq (16) and desired (64): (500 - 200) / 10 = 30.
+    try t.expectEqual(@as(usize, 30), try computeQwen4PpStageKvBlocks(500, 100, 50, 12, 10, 4, 16));
+    // Cannot fit 1 sequence at max_seq_len (16 * 10 = 160 needed, only 150 free) -> OutOfMemory.
+    try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(350, 100, 50, 12, 10, 4, 16));
+    // Fixed overhead exceeds VRAM -> OutOfMemory.
+    try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 10, 1, 16));
 }
 
 test {
