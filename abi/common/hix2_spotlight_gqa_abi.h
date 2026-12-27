@@ -8,8 +8,9 @@ extern "C" {
 #endif
 
 /* KV quantization modes matching Hix2KvMode / KvPager.KvCacheMode. */
-#define HIX2_SPOTLIGHT_GQA_KV_MODE_FP16       0u
-#define HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32 1u
+#define HIX2_SPOTLIGHT_GQA_KV_MODE_FP16           0u
+#define HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32     1u
+#define HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM 2u
 
 /* Cross-model paged KV pool layouts for GQA Spotlight scoring:
  *   TOKEN_MAJOR:      ((phys_blk * block_size + slot) * num_kv_heads + kvh) * 2 + 0
@@ -18,10 +19,14 @@ extern "C" {
  *                     (Qwen4 QSA, Muse-Glimmer-1.5)
  *   FLAT_SLOT_K:      (phys_blk * block_size + slot) * num_kv_heads + kvh
  *                     (LFM3 K-only paged cache)
+ *   PLANAR_SPLIT:     Split K/V planes with planar per-block storage
+ *                     (Mistral-5 DSA MQA FP16 / INT8_PLANAR_SYM; when kv_res_va != 0,
+ *                     interleaved [K, V] block pairs in VRAM ring or host pool).
  */
 #define HIX2_SPOTLIGHT_GQA_KV_TOKEN_MAJOR      0u
 #define HIX2_SPOTLIGHT_GQA_KV_BLOCK_HEAD_MAJOR 1u
 #define HIX2_SPOTLIGHT_GQA_KV_FLAT_SLOT_K      2u
+#define HIX2_SPOTLIGHT_GQA_KV_PLANAR_SPLIT     3u
 
 #define HIX2_SPOTLIGHT_GQA_INVALID_BLOCK 0xFFFFFFFFu
 
@@ -32,10 +37,11 @@ extern "C" {
  *   - hix2_spotlight_gqa_accum_f16: grid=(ctx_len, head_weights_va != 0 ? 1 : num_q_heads, 1), block=(32, 1, 1)
  *
  * Supports head_dim in {64, 128, 256}, arbitrary G = num_q_heads / num_kv_heads,
- * FP16 and INT8_PER32 KV, optional sliding window ring, optional host-offload
- * residency indirection, optional per-head temperature scaling, and optional
- * Inkling-2-style Q scale / L2 clip / log-length scaling (all zero/null for
- * standard GQA models such as Muse-Glimmer-1.5, Mistral-5, and LFM3).
+ * FP16, INT8_PER32, and INT8_PLANAR_SYM (with PLANAR_SPLIT) KV, optional
+ * sliding window ring, optional host-offload residency indirection, optional
+ * per-head temperature scaling, and optional Inkling-2-style Q scale / L2 clip
+ * / log-length scaling (all zero/null for standard GQA models such as
+ * Muse-Glimmer-1.5, Mistral-5, and LFM3).
  */
 struct Hix2SpotlightGqaArgs {
     uint64_t q_va;              /* [q_m, num_q_heads, head_dim] FP16 */

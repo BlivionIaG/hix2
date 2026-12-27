@@ -24,8 +24,10 @@ static_assert(kTargetArch.wave_size == 32, "spotlight_gqa_kir requires Wave32 ta
 __device__ __forceinline__ bool spotlight_gqa_valid_common(const Hix2SpotlightGqaArgs& a) {
     if (a.q_m == 0u || a.num_q_heads == 0u || a.num_kv_heads == 0u || a.block_size == 0u) return false;
     if ((a.num_q_heads % a.num_kv_heads) != 0u) return false;
-    if (a.kv_mode > HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32) return false;
-    if (a.kv_layout > HIX2_SPOTLIGHT_GQA_KV_FLAT_SLOT_K) return false;
+    if (a.kv_mode > HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM) return false;
+    if (a.kv_layout > HIX2_SPOTLIGHT_GQA_KV_PLANAR_SPLIT) return false;
+    if (a.kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM &&
+        a.kv_layout != HIX2_SPOTLIGHT_GQA_KV_PLANAR_SPLIT) return false;
     if (a.q_va == 0ull || a.kv_pool_va == 0ull || a.lse_l2_va == 0ull) return false;
     if (a.head_dim != 64u && a.head_dim != 128u && a.head_dim != 256u) return false;
     return true;
@@ -105,6 +107,62 @@ __device__ __forceinline__ uint64_t spotlight_gqa_k_rec_va(
 }
 
 template <uint32_t HeadDim>
+__device__ __forceinline__ bool spotlight_gqa_resolve_planar_split(
+    const Hix2SpotlightGqaArgs& a,
+    uint32_t kp,
+    uint32_t kvh,
+    uint32_t lane,
+    uint32_t kv_mode,
+    uint64_t& k_data_va,
+    uint64_t& k_scale_va) {
+    const uint32_t eff_pos = spotlight_gqa_eff_pos(kp, a.window);
+    uint32_t pb = eff_pos / a.block_size;
+    const uint32_t slot = eff_pos - pb * a.block_size;
+    if (a.block_table_va != 0ull) {
+        pb = reinterpret_cast<G_CPTR(uint32_t)>(a.block_table_va)[pb];
+        if (pb == HIX2_SPOTLIGHT_GQA_INVALID_BLOCK) return false;
+    }
+
+    const bool is_fp16 = (kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_FP16);
+    const uint64_t data_bytes = static_cast<uint64_t>(a.block_size) * HeadDim;
+    const uint64_t groups_per_tok = static_cast<uint64_t>(HeadDim >> 5);
+    const uint64_t blk_bytes = is_fp16
+        ? (data_bytes * 2ull)
+        : (data_bytes + static_cast<uint64_t>(a.block_size) * groups_per_tok * 2ull);
+
+    uint64_t k_blk_va = 0ull;
+    if (a.kv_res_va == 0ull) {
+        k_blk_va = a.kv_pool_va +
+            (static_cast<uint64_t>(pb) * a.num_kv_heads + kvh) * blk_bytes;
+    } else {
+        int32_t mapped = -1;
+        if (a.kv_res_count == 0u || pb < a.kv_res_count) {
+            mapped = reinterpret_cast<G_CPTR(int32_t)>(a.kv_res_va)[pb];
+        }
+        if (mapped >= 0) {
+            k_blk_va = a.kv_pool_va +
+                (static_cast<uint64_t>(mapped) * a.num_kv_heads + kvh) * (blk_bytes * 2ull);
+        } else if (a.kv_host_pool_va != 0ull) {
+            k_blk_va = a.kv_host_pool_va +
+                (static_cast<uint64_t>(pb) * a.num_kv_heads + kvh) * (blk_bytes * 2ull);
+        } else {
+            return false;
+        }
+    }
+
+    if (is_fp16) {
+        k_data_va = k_blk_va + static_cast<uint64_t>(slot) * HeadDim * 2ull;
+        k_scale_va = 0ull;
+    } else {
+        const uint64_t grp = static_cast<uint64_t>(lane >> ((HeadDim == 64u) ? 4u : ((HeadDim == 128u) ? 3u : 2u)));
+        k_data_va = k_blk_va + static_cast<uint64_t>(slot) * HeadDim;
+        k_scale_va = k_blk_va + data_bytes +
+            (static_cast<uint64_t>(slot) * groups_per_tok + grp) * 2ull;
+    }
+    return true;
+}
+
+template <uint32_t HeadDim>
 struct SpotlightGqaTraits {
     static constexpr uint32_t kElemsPerLane = HeadDim / 32u;       // 2, 4, 8
     static constexpr uint32_t kPairsPerLane = kElemsPerLane / 2u;  // 1, 2, 4
@@ -128,9 +186,11 @@ __device__ __forceinline__ SpotlightQRegs<HeadDim> load_spotlight_q(
     uint32_t qi,
     uint32_t h,
     uint32_t lane,
-    bool is_fp16) {
+    uint32_t kv_mode) {
     constexpr uint32_t kE = SpotlightGqaTraits<HeadDim>::kElemsPerLane;
     constexpr uint32_t kP = SpotlightGqaTraits<HeadDim>::kPairsPerLane;
+    const bool is_fp16 = (kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_FP16);
+    const bool is_asym_i8 = (kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PER32);
     SpotlightQRegs<HeadDim> qr;
     qr.q_sum_lane = 0.0f;
 
@@ -183,7 +243,7 @@ __device__ __forceinline__ SpotlightQRegs<HeadDim> load_spotlight_q(
             for (uint32_t i = 0u; i < kP; ++i) {
                 qr.q_p[i] = pack_h2_bits_rn(qr.q_f[2u * i], qr.q_f[2u * i + 1u]);
             }
-        } else {
+        } else if (is_asym_i8) {
             float s = 0.0f;
             #pragma unroll
             for (uint32_t i = 0u; i < kE; ++i) s += qr.q_f[i];
@@ -207,18 +267,29 @@ __device__ __forceinline__ SpotlightKRegs<HeadDim> load_spotlight_k(
     uint32_t kp,
     uint32_t kvh,
     uint32_t lane,
-    bool is_fp16) {
+    uint32_t kv_mode) {
     using T = SpotlightGqaTraits<HeadDim>;
+    const bool is_fp16 = (kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_FP16);
+    const bool is_planar_sym = (kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM);
     SpotlightKRegs<HeadDim> kr;
     kr.meta = 0u;
     #pragma unroll
     for (uint32_t i = 0u; i < T::kPairsPerLane; ++i) kr.w[i] = 0u;
 
-    const uint64_t rec_bytes = is_fp16 ? T::kFp16RecBytes : T::kI8RecBytes;
-    const uint64_t rec = spotlight_gqa_k_rec_va(a, kp, kvh, rec_bytes);
-    if (rec == 0ull) {
-        kr.valid = false;
-        return kr;
+    uint64_t rec = 0ull;
+    uint64_t scale_va = 0ull;
+    if (a.kv_layout == HIX2_SPOTLIGHT_GQA_KV_PLANAR_SPLIT) {
+        if (!spotlight_gqa_resolve_planar_split<HeadDim>(a, kp, kvh, lane, kv_mode, rec, scale_va)) {
+            kr.valid = false;
+            return kr;
+        }
+    } else {
+        const uint64_t rec_bytes = is_fp16 ? T::kFp16RecBytes : T::kI8RecBytes;
+        rec = spotlight_gqa_k_rec_va(a, kp, kvh, rec_bytes);
+        if (rec == 0ull) {
+            kr.valid = false;
+            return kr;
+        }
     }
     kr.valid = true;
     if (is_fp16) {
@@ -246,8 +317,12 @@ __device__ __forceinline__ SpotlightKRegs<HeadDim> load_spotlight_k(
             kr.w[0] = v.x;
             kr.w[1] = v.y;
         }
-        kr.meta = *reinterpret_cast<G_CPTR(uint32_t)>(
-            rec + static_cast<uint64_t>(HeadDim) + static_cast<uint64_t>(lane >> T::kGrpShift) * 4ull);
+        if (is_planar_sym) {
+            kr.meta = static_cast<uint32_t>(*reinterpret_cast<G_CPTR(uint16_t)>(scale_va));
+        } else {
+            kr.meta = *reinterpret_cast<G_CPTR(uint32_t)>(
+                rec + static_cast<uint64_t>(HeadDim) + static_cast<uint64_t>(lane >> T::kGrpShift) * 4ull);
+        }
     }
     return kr;
 }
@@ -256,9 +331,11 @@ template <uint32_t HeadDim>
 __device__ __forceinline__ float dot_spotlight_qk_l2(
     const SpotlightQRegs<HeadDim>& qr,
     const SpotlightKRegs<HeadDim>& kr,
-    bool is_fp16,
+    uint32_t kv_mode,
     float eff_scale_l2) {
     constexpr uint32_t kP = SpotlightGqaTraits<HeadDim>::kPairsPerLane;
+    const bool is_fp16 = (kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_FP16);
+    const bool is_planar_sym = (kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM);
     float acc = 0.0f;
     if (is_fp16) {
         #pragma unroll
@@ -292,7 +369,7 @@ __device__ __forceinline__ float dot_spotlight_qk_l2(
                 }
             }
         }
-        acc = fmaf(k_sc, qk_i, k_zp * qr.q_sum_lane);
+        acc = is_planar_sym ? (k_sc * qk_i) : fmaf(k_sc, qk_i, k_zp * qr.q_sum_lane);
     }
     return wave_sum_f32_dpp(acc) * eff_scale_l2;
 }
@@ -304,7 +381,7 @@ __device__ __forceinline__ void spotlight_gqa_lse_body(const Hix2SpotlightGqaArg
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
     if (qi >= a.q_m || h >= a.num_q_heads) return;
 
-    const bool is_fp16 = (a.kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_FP16);
+    const uint32_t kv_mode = a.kv_mode;
     const uint32_t g_ratio = a.num_q_heads / a.num_kv_heads;
     const uint32_t kvh = h / g_ratio;
     const uint32_t q_pos = a.q_pos_start + qi;
@@ -317,14 +394,14 @@ __device__ __forceinline__ void spotlight_gqa_lse_body(const Hix2SpotlightGqaArg
     const float tau = spotlight_gqa_query_tau(q_pos, a.q_log_alpha, a.q_log_n_floor);
     const float eff_scale_l2 = spotlight_gqa_attn_scale(a) * inv_temp * tau * kLog2e;
 
-    const SpotlightQRegs<HeadDim> qr = load_spotlight_q<HeadDim>(a, qi, h, lane, is_fp16);
+    const SpotlightQRegs<HeadDim> qr = load_spotlight_q<HeadDim>(a, qi, h, lane, kv_mode);
 
     float m_l2 = -1.0e30f;
     float l_i = 0.0f;
     for (uint32_t kp = kv_lo; kp < kv_hi; ++kp) {
-        const SpotlightKRegs<HeadDim> kr = load_spotlight_k<HeadDim>(a, kp, kvh, lane, is_fp16);
+        const SpotlightKRegs<HeadDim> kr = load_spotlight_k<HeadDim>(a, kp, kvh, lane, kv_mode);
         if (!kr.valid) continue;
-        const float score_l2 = dot_spotlight_qk_l2<HeadDim>(qr, kr, is_fp16, eff_scale_l2);
+        const float score_l2 = dot_spotlight_qk_l2<HeadDim>(qr, kr, kv_mode, eff_scale_l2);
         if (score_l2 > m_l2) {
             const float alpha = (m_l2 > -1.0e29f) ? hw_exp2_f32(m_l2 - score_l2) : 0.0f;
             l_i = l_i * alpha + 1.0f;
@@ -367,7 +444,7 @@ __device__ __forceinline__ void spotlight_gqa_accum_body(const Hix2SpotlightGqaA
     if (kp >= a.ctx_len) return;
 
     const bool weighted = (a.head_weights_va != 0ull);
-    const bool is_fp16 = (a.kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_FP16);
+    const uint32_t kv_mode = a.kv_mode;
     const uint32_t num_q = a.num_q_heads;
     const uint32_t num_kv = a.num_kv_heads;
     const uint32_t g_ratio = num_q / num_kv;
@@ -385,7 +462,7 @@ __device__ __forceinline__ void spotlight_gqa_accum_body(const Hix2SpotlightGqaA
 
     float acc = 0.0f;
     for (uint32_t kvh = kvh0; kvh < kvh1; ++kvh) {
-        const SpotlightKRegs<HeadDim> kr = load_spotlight_k<HeadDim>(a, k_pos, kvh, lane, is_fp16);
+        const SpotlightKRegs<HeadDim> kr = load_spotlight_k<HeadDim>(a, k_pos, kvh, lane, kv_mode);
         if (!kr.valid) continue;
 
         const uint32_t h0 = weighted ? (kvh * g_ratio) : h_single;
@@ -405,8 +482,8 @@ __device__ __forceinline__ void spotlight_gqa_accum_body(const Hix2SpotlightGqaA
                 if (lse_val <= -1.0e29f) continue;
 
                 const float tau = spotlight_gqa_query_tau(q_pos, a.q_log_alpha, a.q_log_n_floor);
-                const SpotlightQRegs<HeadDim> qr = load_spotlight_q<HeadDim>(a, qi, h, lane, is_fp16);
-                const float score_l2 = dot_spotlight_qk_l2<HeadDim>(qr, kr, is_fp16, head_scale_l2 * tau);
+                const SpotlightQRegs<HeadDim> qr = load_spotlight_q<HeadDim>(a, qi, h, lane, kv_mode);
+                const float score_l2 = dot_spotlight_qk_l2<HeadDim>(qr, kr, kv_mode, head_scale_l2 * tau);
                 if (lane == 0u) {
                     acc = fmaf(hw_exp2_f32(score_l2 - lse_val), w, acc);
                 }
