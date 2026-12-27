@@ -276,7 +276,7 @@ pub const Inkling2StagePlan = struct {
         if (std.mem.startsWith(u8, name, "mtp.")) return st.has_head;
         if (std.mem.eql(u8, name, "msg_queries")) {
             for (cfg.loop_start..cfg.loop_end) |l| {
-                if (try self.stageUsesPhysicalLayer(stage_idx, l)) return true;
+                if (try self.stageUsesPhysicalLayer(stage_idx, @intCast(l))) return true;
             }
             return false;
         }
