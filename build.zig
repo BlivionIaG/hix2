@@ -1178,6 +1178,26 @@ fn buildAllHipModulesForArch(
             .max_sgprs = "64",
             .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_qwen4_hi2v7_moe_fwht_i8",
+            .max_vgprs = if (is_rdna3) "72" else "64",
+            .max_sgprs = "96",
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_hi2v7_moe_gemv_pair",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .max_sgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/vocab_head.hip", "vocab_head", isa_audit_step, &.{
         .{

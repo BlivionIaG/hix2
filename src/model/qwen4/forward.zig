@@ -2582,7 +2582,6 @@ pub fn canUseGroupedHi2V7Moe(
     H: u32,
     inter: u32,
 ) bool {
-    if (!rk.k.is_metal) return false;
     const kv7 = rk.k.hi2_v7 orelse return false;
     if (kv7.moe_fwht_i8 == null or kv7.moe_gemv_pair == null or kv7.moe_gemv_pair_unrot128 == null) return false;
     const e13_list = lw.moe.v7_w13 orelse return false;
@@ -11906,9 +11905,9 @@ test "canUseGroupedHi2V7Moe gates shapes, descriptors, tables, and fallback clea
 
     try std.testing.expect(canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
 
-    // Non-Metal falls back cleanly.
+    // Non-Metal (HIP/RDNA) also uses the grouped path when all 3 kernels are loaded.
     qk.is_metal = false;
-    try std.testing.expect(!canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
+    try std.testing.expect(canUseGroupedHi2V7Moe(base_rk, &lw, 8, 2048, 512));
     qk.is_metal = true;
 
     // Missing optional grouped kernel falls back cleanly.
