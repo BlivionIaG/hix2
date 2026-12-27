@@ -2082,8 +2082,8 @@ pub fn resolveHy41KvMode(
 
 pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
-    if (opts.backend_kind == .hip_thin) {
-        try out.print("Error: hy41 production serving does not support --backend hip (HipThin is profiler/debug only)\n", .{});
+    if (opts.backend_kind != .kfd_aql) {
+        try out.print("Error: hy41 production serving supports only KFD/AQL backend (got {s})\n", .{@tagName(opts.backend_kind)});
         return error.UnsupportedBackend;
     }
     if (opts.speculator_mode != .none and opts.speculator_mode != .auto) {
