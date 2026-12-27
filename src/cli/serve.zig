@@ -1369,7 +1369,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         const st_weights_est: u64 = (pack_info.full_weights_bytes *| @as(u64, st.layerCount())) / total_layers_u64 +|
             (if (st.has_embed and !q4_host_embed) pack_info.embed_bytes else 0) +|
             st_head_est;
-        const st_scratch = qwen4_types.computeScratchVramBytesTp(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), 1, tp_w, false);
+        const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple);
         const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
         const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
             st_avail,
