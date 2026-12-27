@@ -1666,13 +1666,23 @@ pub const Runner = struct {
         try self.submit(sel.kern, .{ (n_rows + 127) / 128, (m + sel.bm - 1) / sel.bm, 1 }, .{ sel.threads, 1, 1 }, &args);
     }
 
+    pub const Hi4DispatchRoute = enum { legacy, v2_fused };
+
+    pub fn selectHi4DispatchRoute(k: *const Kernels, h: Hi4Mat, m: u32, k_cols: u32, is_rdna3: bool) !Hi4DispatchRoute {
+        if (canUseHi4V2Fused(k, h, m, k_cols, is_rdna3)) return .v2_fused;
+        if (h.is_v2) return error.UnsupportedHi4V2Config;
+        return .legacy;
+    }
+
     fn projHi4(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
         const first = ps[0].w.hi4.?;
         const is_rdna3 = self.hi4V2IsRdna3();
+        var any_v2 = first.is_v2;
         var shared = first.n_esc_cols == 0 and first.n_esc_rows == 0;
         var shared_v2 = shared and canUseHi4V2Fused(&self.k, first, m, k_cols, is_rdna3);
         for (ps) |p| {
             const h = p.w.hi4.?;
+            if (h.is_v2) any_v2 = true;
             if (h.k != k_cols or h.k != first.k or h.group != first.group or h.signs != first.signs or
                 h.n_esc_cols != 0 or h.n_esc_rows != 0)
             {
@@ -1690,7 +1700,7 @@ pub const Runner = struct {
             for (ps) |p| try self.hi4V2Gemm(p.w.hi4.?, p.out, m, p.n, k_cols, 0, is_rdna3);
             return;
         }
-        if (shared) {
+        if (shared and !any_v2) {
             try self.hi4ActQuant(x, m, k_cols, first, 0);
             for (ps) |p| try self.hi4Matmul(p.w.hi4.?, p.out, m, p.n, k_cols, 0);
             return;
@@ -1699,13 +1709,16 @@ pub const Runner = struct {
             const h = p.w.hi4.?;
             if (h.k != k_cols or h.rows != p.n) return error.InvalidHi4Shape;
             const esc_x = if (h.n_esc_cols != 0) self.hi4_esc_x else 0;
-            if (canUseHi4V2Fused(&self.k, h, m, k_cols, is_rdna3)) {
-                try self.hi4V2ActPrep(x, m, k_cols, h, esc_x);
-                try self.hi4V2Gemm(h, p.out, m, p.n, k_cols, esc_x, is_rdna3);
-            } else {
-                try self.hi4ActQuant(x, m, k_cols, h, esc_x);
-                try self.hi4Matmul(h, p.out, m, p.n, k_cols, esc_x);
-                if (h.n_esc_rows != 0) try self.hi4EscRows(h, p.out, m, p.n, k_cols);
+            switch (try selectHi4DispatchRoute(&self.k, h, m, k_cols, is_rdna3)) {
+                .v2_fused => {
+                    try self.hi4V2ActPrep(x, m, k_cols, h, esc_x);
+                    try self.hi4V2Gemm(h, p.out, m, p.n, k_cols, esc_x, is_rdna3);
+                },
+                .legacy => {
+                    try self.hi4ActQuant(x, m, k_cols, h, esc_x);
+                    try self.hi4Matmul(h, p.out, m, p.n, k_cols, esc_x);
+                    if (h.n_esc_rows != 0) try self.hi4EscRows(h, p.out, m, p.n, k_cols);
+                },
             }
         }
     }
@@ -3607,6 +3620,21 @@ test "lfm3 hi4-v2 fused dispatch selects exact kernel and geometry and gates leg
     try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 64, 384, true));
     h.n_esc_rows = 1;
     try std.testing.expect(!Runner.canUseHi4V2Fused(&k, h, 64, 512, true));
+    // Fail closed: is_v2 matrices must never silently fall back to legacy HI4 kernels.
+    try std.testing.expectError(error.UnsupportedHi4V2Config, Runner.selectHi4DispatchRoute(&k, h, 64, 512, true));
+    h.n_esc_rows = 0;
+    h.n_esc_cols = 17;
+    try std.testing.expectError(error.UnsupportedHi4V2Config, Runner.selectHi4DispatchRoute(&k, h, 64, 512, true));
+    h.n_esc_cols = 8;
+    try std.testing.expectError(error.UnsupportedHi4V2Config, Runner.selectHi4DispatchRoute(&k, h, 64, 384, true));
+    var k_no_v2 = std.mem.zeroes(Kernels);
+    try std.testing.expectError(error.UnsupportedHi4V2Config, Runner.selectHi4DispatchRoute(&k_no_v2, h, 64, 512, true));
+    // Legacy v0/v1 (is_v2 == false) continues routing to .legacy cleanly.
+    h.is_v2 = false;
+    try std.testing.expectEqual(Runner.Hi4DispatchRoute.legacy, try Runner.selectHi4DispatchRoute(&k_no_v2, h, 64, 512, true));
+    // Eligible v2 routes to .v2_fused.
+    h.is_v2 = true;
+    try std.testing.expectEqual(Runner.Hi4DispatchRoute.v2_fused, try Runner.selectHi4DispatchRoute(&k, h, 64, 512, true));
 }
 
 test "loadHi4V2Meta parses hi4_v2_meta sidecar and gates v2 vs legacy dispatch" {

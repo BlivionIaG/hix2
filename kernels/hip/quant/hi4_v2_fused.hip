@@ -121,7 +121,9 @@ __device__ __forceinline__ void hi4v2_act_prep_impl(const hix2_kir::Hix2Hi4V2Act
         }
     }
 
-    // Apply SignRot (+/-1 int8_t) via a single coalesced uint2 load.
+    // Apply SignRot (+/-1 int8_t) + zero-LDS Wave32 orthonormal Sylvester FWHT (H_32 / H_64 / H_128).
+    // When rotation == "none" (rot_signs_va == 0), skip both SignRot and FWHT while keeping
+    // pre-FWHT K_out outlier gather/zero and activation quantization intact.
     if (a.rot_signs_va != 0ull) {
         const uint2 sb = reinterpret_cast<G_CPTR(uint2)>(a.rot_signs_va)[c_base >> 3];
         #pragma unroll
@@ -131,10 +133,8 @@ __device__ __forceinline__ void hi4v2_act_prep_impl(const hix2_kir::Hix2Hi4V2Act
             v[i] *= static_cast<float>(s0);
             v[i + 4] *= static_cast<float>(s1);
         }
+        hix2_kir::hi4_v2_fwht8_wave32(v, a.had_block);
     }
-
-    // Zero-LDS Wave32 orthonormal Sylvester FWHT (H_32 / H_64 / H_128).
-    hix2_kir::hi4_v2_fwht8_wave32(v, a.had_block);
 
     const bool midrise16 = (a.flags & hix2_kir::HIX2_HI4V2_FLAG_MIDRISE16) != 0u;
     const bool use_asym = (a.flags & hix2_kir::HIX2_HI4V2_FLAG_ASYM_ZP) != 0u;
