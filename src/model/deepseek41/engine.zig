@@ -1360,7 +1360,7 @@ pub const DeepSeek41Engine = struct {
             if (per_rank_bytes > spotlight_head_mod.MAX_SPOTLIGHT_PER_HEAD_BYTES) {
                 return error.InvalidSpotlightRequest;
             }
-            if (sidecar_mlp and !req.per_head) {
+            if (sidecar_mlp or (req.per_head and self.spotlight_head != null and req.heads.len == 0 and req.num_lines > 0)) {
                 const n_q = self.numQHeads();
                 const stitched_elems = std.math.mul(usize, n_layers * n_q, ctx_len) catch return error.InvalidSpotlightRequest;
                 const stitched_bytes = std.math.mul(usize, stitched_elems, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
