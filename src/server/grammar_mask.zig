@@ -136,6 +136,9 @@ pub const NodeKind = enum(u8) {
     boolean,
     null_val,
     enum_str,
+    const_true,
+    const_false,
+    const_num,
 };
 
 pub const Property = struct {
@@ -227,6 +230,75 @@ pub const CompiledSchema = struct {
         if (cs.nodes.items.len >= MAX_SCHEMA_NODES) return error.SchemaTooComplex;
         if (val != .object) return error.InvalidSchema;
         const obj = val.object;
+
+        if (obj.get("const")) |cv| {
+            try validateKeywords(obj, &.{ "const", "type" });
+            const type_opt: ?[]const u8 = if (obj.get("type")) |tv|
+                (if (tv == .string) tv.string else return error.InvalidSchema)
+            else
+                null;
+            switch (cv) {
+                .string => |sv| {
+                    if (type_opt) |ts| {
+                        if (!std.mem.eql(u8, ts, "string")) return error.InvalidSchema;
+                    }
+                    const start: u16 = @intCast(cs.enums.items.len);
+                    try cs.enums.append(allocator, try dupeStr(arena, sv));
+                    const idx: u16 = @intCast(cs.nodes.items.len);
+                    try cs.nodes.append(allocator, .{ .kind = .enum_str, .enum_start = start, .enum_count = 1 });
+                    return idx;
+                },
+                .bool => |bv| {
+                    if (type_opt) |ts| {
+                        if (!std.mem.eql(u8, ts, "boolean")) return error.InvalidSchema;
+                    }
+                    const idx: u16 = @intCast(cs.nodes.items.len);
+                    try cs.nodes.append(allocator, .{ .kind = if (bv) .const_true else .const_false });
+                    return idx;
+                },
+                .null => {
+                    if (type_opt) |ts| {
+                        if (!std.mem.eql(u8, ts, "null")) return error.InvalidSchema;
+                    }
+                    const idx: u16 = @intCast(cs.nodes.items.len);
+                    try cs.nodes.append(allocator, .{ .kind = .null_val });
+                    return idx;
+                },
+                .integer => |iv| {
+                    if (type_opt) |ts| {
+                        if (!std.mem.eql(u8, ts, "integer") and !std.mem.eql(u8, ts, "number")) return error.InvalidSchema;
+                    }
+                    const txt = try std.fmt.allocPrint(arena, "{d}", .{iv});
+                    const start: u16 = @intCast(cs.enums.items.len);
+                    try cs.enums.append(allocator, txt);
+                    const idx: u16 = @intCast(cs.nodes.items.len);
+                    try cs.nodes.append(allocator, .{ .kind = .const_num, .enum_start = start, .enum_count = 1 });
+                    return idx;
+                },
+                .float => |fv| {
+                    if (type_opt) |ts| {
+                        if (!std.mem.eql(u8, ts, "number")) return error.InvalidSchema;
+                    }
+                    const txt = try std.fmt.allocPrint(arena, "{d}", .{fv});
+                    const start: u16 = @intCast(cs.enums.items.len);
+                    try cs.enums.append(allocator, txt);
+                    const idx: u16 = @intCast(cs.nodes.items.len);
+                    try cs.nodes.append(allocator, .{ .kind = .const_num, .enum_start = start, .enum_count = 1 });
+                    return idx;
+                },
+                .number_string => |ns| {
+                    if (type_opt) |ts| {
+                        if (!std.mem.eql(u8, ts, "number") and !std.mem.eql(u8, ts, "integer")) return error.InvalidSchema;
+                    }
+                    const start: u16 = @intCast(cs.enums.items.len);
+                    try cs.enums.append(allocator, try dupeStr(arena, ns));
+                    const idx: u16 = @intCast(cs.nodes.items.len);
+                    try cs.nodes.append(allocator, .{ .kind = .const_num, .enum_start = start, .enum_count = 1 });
+                    return idx;
+                },
+                else => return error.InvalidSchema,
+            }
+        }
 
         if (obj.get("enum")) |ev| {
             try validateKeywords(obj, &.{ "enum", "type" });
@@ -449,6 +521,7 @@ const ValueMode = enum(u8) {
     in_string,
     in_key,
     in_number,
+    in_const_num,
     in_literal, // "true", "false", "null"
     complete,
 };
@@ -533,8 +606,14 @@ pub const JsonMatcher = struct {
     }
 
     pub fn isComplete(self: *const JsonMatcher) bool {
-        return self.state.mode == .complete or
-            (self.state.mode == .in_number and self.state.depth == 0 and numCanTerminate(self.state.num_phase));
+        if (self.state.mode == .complete) return true;
+        if (self.state.mode == .in_number and self.state.depth == 0 and numCanTerminate(self.state.num_phase)) return true;
+        if (self.state.mode == .in_const_num and self.state.depth == 0) {
+            const node = getNode(self.schema, self.state.active_node);
+            const target = self.schema.enums.items[node.enum_start];
+            return self.state.str_match_pos == target.len;
+        }
+        return false;
     }
 
     fn finishValue(s: *JsonState, schema: *const CompiledSchema) void {
@@ -660,6 +739,32 @@ pub const JsonMatcher = struct {
                     return true;
                 }
                 return false;
+            },
+            .const_true => {
+                if (b == 't') {
+                    s.mode = .in_literal;
+                    s.lit_kind = .lit_true;
+                    s.lit_pos = 1;
+                    return true;
+                }
+                return false;
+            },
+            .const_false => {
+                if (b == 'f') {
+                    s.mode = .in_literal;
+                    s.lit_kind = .lit_false;
+                    s.lit_pos = 1;
+                    return true;
+                }
+                return false;
+            },
+            .const_num => {
+                const target = schema.enums.items[node.enum_start];
+                if (target.len == 0 or b != target[0]) return false;
+                s.mode = .in_const_num;
+                s.active_node = node_idx;
+                s.str_match_pos = 1;
+                return true;
             },
             .any_json => {
                 if (b == '{') {
@@ -1069,6 +1174,17 @@ pub const JsonMatcher = struct {
                 };
                 if (ok) return true;
                 if (!numCanTerminate(s.num_phase)) return false;
+                finishValue(s, schema);
+                return stepStateByte(s, schema, b);
+            },
+            .in_const_num => {
+                const node = getNode(schema, s.active_node);
+                const target = schema.enums.items[node.enum_start];
+                if (s.str_match_pos < target.len) {
+                    if (b != target[s.str_match_pos]) return false;
+                    s.str_match_pos += 1;
+                    return true;
+                }
                 finishValue(s, schema);
                 return stepStateByte(s, schema, b);
             },
@@ -1515,6 +1631,309 @@ pub const VocabTable = struct {
 };
 
 // ---------------------------------------------------------------------------
+// Host Logit Bitmask Application Helpers (bit-exact parity w/ hix2_kir_grammar_mask.h)
+// ---------------------------------------------------------------------------
+pub const F32_NEG_INF_BITS: u32 = 0xFF80_0000;
+pub const F16_NEG_INF_BITS: u16 = 0xFC00;
+
+/// Applies a packed `u32` token bitmask to a single row of FP32 logits in-place,
+/// setting disallowed entries to `-inf` (`0xFF800000`). Zero allocation.
+pub fn applyBitmaskF32(logits: []f32, bitmask: []const u32, vocab_size: u32) !void {
+    if (vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
+    const n_words = maskWords(vocab_size);
+    if (bitmask.len < n_words) return error.BitmaskBufferTooSmall;
+    if (logits.len < vocab_size) return error.LogitsBufferTooSmall;
+    const neg_inf: f32 = @bitCast(F32_NEG_INF_BITS);
+    for (0..n_words) |wi| {
+        var word = bitmask[wi];
+        const base = wi * 32;
+        const limit = @min(@as(usize, 32), @as(usize, vocab_size) - base);
+        if (word == 0xFFFF_FFFF) continue;
+        if (word == 0) {
+            @memset(logits[base .. base + limit], neg_inf);
+            continue;
+        }
+        for (0..limit) |bit| {
+            if ((word & 1) == 0) logits[base + bit] = neg_inf;
+            word >>= 1;
+        }
+    }
+}
+
+/// Applies a packed `u32` token bitmask to a single row of IEEE-754 FP16 logits (as `u16` bits)
+/// in-place, setting disallowed entries to `-inf` (`0xFC00`). Zero allocation.
+pub fn applyBitmaskF16(logits_bits: []u16, bitmask: []const u32, vocab_size: u32) !void {
+    if (vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
+    const n_words = maskWords(vocab_size);
+    if (bitmask.len < n_words) return error.BitmaskBufferTooSmall;
+    if (logits_bits.len < vocab_size) return error.LogitsBufferTooSmall;
+    for (0..n_words) |wi| {
+        var word = bitmask[wi];
+        const base = wi * 32;
+        const limit = @min(@as(usize, 32), @as(usize, vocab_size) - base);
+        if (word == 0xFFFF_FFFF) continue;
+        if (word == 0) {
+            @memset(logits_bits[base .. base + limit], F16_NEG_INF_BITS);
+            continue;
+        }
+        for (0..limit) |bit| {
+            if ((word & 1) == 0) logits_bits[base + bit] = F16_NEG_INF_BITS;
+            word >>= 1;
+        }
+    }
+}
+
+/// Batched FP32 logit mask matching `Hix2GrammarMaskArgs` stride semantics.
+/// When `enabled == false`, returns immediately with zero work.
+pub fn applyBitmaskBatchF32(
+    logits: []f32,
+    logits_stride: usize,
+    bitmask: []const u32,
+    mask_stride_u32: usize,
+    m_rows: usize,
+    vocab_size: u32,
+    enabled: bool,
+) !void {
+    if (!enabled or m_rows == 0 or vocab_size == 0) return;
+    if (vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
+    const n_words = maskWords(vocab_size);
+    if (logits_stride < vocab_size) return error.LogitsBufferTooSmall;
+    if (mask_stride_u32 < n_words) return error.BitmaskBufferTooSmall;
+    const need_logits = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, logits_stride), vocab_size);
+    const need_mask = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, mask_stride_u32), n_words);
+    if (logits.len < need_logits) return error.LogitsBufferTooSmall;
+    if (bitmask.len < need_mask) return error.BitmaskBufferTooSmall;
+    for (0..m_rows) |row| {
+        try applyBitmaskF32(
+            logits[row * logits_stride .. row * logits_stride + vocab_size],
+            bitmask[row * mask_stride_u32 .. row * mask_stride_u32 + n_words],
+            vocab_size,
+        );
+    }
+}
+
+/// Batched FP16 logit mask matching `Hix2GrammarMaskArgs` stride semantics.
+/// When `enabled == false`, returns immediately with zero work.
+pub fn applyBitmaskBatchF16(
+    logits_bits: []u16,
+    logits_stride: usize,
+    bitmask: []const u32,
+    mask_stride_u32: usize,
+    m_rows: usize,
+    vocab_size: u32,
+    enabled: bool,
+) !void {
+    if (!enabled or m_rows == 0 or vocab_size == 0) return;
+    if (vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
+    const n_words = maskWords(vocab_size);
+    if (logits_stride < vocab_size) return error.LogitsBufferTooSmall;
+    if (mask_stride_u32 < n_words) return error.BitmaskBufferTooSmall;
+    const need_logits = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, logits_stride), vocab_size);
+    const need_mask = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, mask_stride_u32), n_words);
+    if (logits_bits.len < need_logits) return error.LogitsBufferTooSmall;
+    if (bitmask.len < need_mask) return error.BitmaskBufferTooSmall;
+    for (0..m_rows) |row| {
+        try applyBitmaskF16(
+            logits_bits[row * logits_stride .. row * logits_stride + vocab_size],
+            bitmask[row * mask_stride_u32 .. row * mask_stride_u32 + n_words],
+            vocab_size,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc State-Keyed Bitmask Cache (exact state verification)
+// ---------------------------------------------------------------------------
+fn hashMixByte(h: u64, b: u8) u64 {
+    return (h ^ @as(u64, b)) *% 0x0000_0100_0000_01B3;
+}
+
+fn hashMixInt(h_in: u64, comptime T: type, v: T) u64 {
+    const bytes: [@sizeOf(T)]u8 = @bitCast(v);
+    var h = h_in;
+    for (bytes) |b| h = hashMixByte(h, b);
+    return h;
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over the semantic portion of `JsonState`.
+/// Unused stack frames `frames[depth..]` and mode-irrelevant fields are ignored so
+/// equivalent grammar states reached through different prefixes/whitespace share entries.
+pub fn hashJsonState(s: *const JsonState) u64 {
+    var h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = hashMixByte(h, @intFromEnum(s.mode));
+    h = hashMixByte(h, s.depth);
+    for (s.frames[0..s.depth]) |f| {
+        h = hashMixByte(h, @intFromEnum(f.kind));
+        h = hashMixByte(h, @intFromEnum(f.phase));
+        h = hashMixInt(h, u16, f.node_idx);
+        h = hashMixInt(h, u16, f.active_prop);
+        h = hashMixByte(h, @intFromBool(f.is_additional_val));
+        h = hashMixInt(h, u64, f.seen_mask);
+    }
+    switch (s.mode) {
+        .complete => {},
+        .expect_value => {
+            h = hashMixInt(h, u16, s.active_node);
+        },
+        .in_string, .in_key => {
+            h = hashMixInt(h, u16, s.active_node);
+            h = hashMixByte(h, @intFromBool(s.str_escape));
+            h = hashMixByte(h, s.u_hex_rem);
+            h = hashMixByte(h, @intFromBool(s.str_match_active));
+            if (s.str_match_active) {
+                h = hashMixInt(h, u16, s.str_match_pos);
+                h = hashMixInt(h, u64, s.str_match_mask);
+                h = hashMixByte(h, @intFromBool(s.str_allow_unknown_key));
+                h = hashMixByte(h, @intFromBool(s.str_is_enum));
+                h = hashMixInt(h, u16, s.key_exact_prop);
+            }
+            h = hashMixByte(h, s.utf8_cont_rem);
+            if (s.utf8_cont_rem > 0) {
+                h = hashMixByte(h, s.utf8_next_min);
+                h = hashMixByte(h, s.utf8_next_max);
+            }
+        },
+        .in_number => {
+            h = hashMixByte(h, @intFromBool(s.num_int_only));
+            h = hashMixByte(h, @intFromEnum(s.num_phase));
+        },
+        .in_const_num => {
+            h = hashMixInt(h, u16, s.active_node);
+            h = hashMixInt(h, u16, s.str_match_pos);
+        },
+        .in_literal => {
+            h = hashMixByte(h, @intFromEnum(s.lit_kind));
+            h = hashMixByte(h, s.lit_pos);
+        },
+    }
+    return h;
+}
+
+/// Exact semantic equality for `JsonState`, paired with `hashJsonState` so hash
+/// collisions can never return a wrong cached bitmask.
+pub fn jsonStateEql(a: *const JsonState, b: *const JsonState) bool {
+    if (a.mode != b.mode or a.depth != b.depth) return false;
+    for (a.frames[0..a.depth], b.frames[0..b.depth]) |fa, fb| {
+        if (fa.kind != fb.kind or
+            fa.phase != fb.phase or
+            fa.node_idx != fb.node_idx or
+            fa.active_prop != fb.active_prop or
+            fa.is_additional_val != fb.is_additional_val or
+            fa.seen_mask != fb.seen_mask) return false;
+    }
+    return switch (a.mode) {
+        .complete => true,
+        .expect_value => a.active_node == b.active_node,
+        .in_string, .in_key => {
+            if (a.active_node != b.active_node or
+                a.str_escape != b.str_escape or
+                a.u_hex_rem != b.u_hex_rem or
+                a.str_match_active != b.str_match_active or
+                a.utf8_cont_rem != b.utf8_cont_rem) return false;
+            if (a.utf8_cont_rem > 0 and (a.utf8_next_min != b.utf8_next_min or a.utf8_next_max != b.utf8_next_max)) return false;
+            if (a.str_match_active) {
+                return a.str_match_pos == b.str_match_pos and
+                    a.str_match_mask == b.str_match_mask and
+                    a.str_allow_unknown_key == b.str_allow_unknown_key and
+                    a.str_is_enum == b.str_is_enum and
+                    a.key_exact_prop == b.key_exact_prop;
+            }
+            return true;
+        },
+        .in_number => a.num_int_only == b.num_int_only and a.num_phase == b.num_phase,
+        .in_const_num => a.active_node == b.active_node and a.str_match_pos == b.str_match_pos,
+        .in_literal => a.lit_kind == b.lit_kind and a.lit_pos == b.lit_pos,
+    };
+}
+
+/// Fixed-capacity zero-allocation-after-init bitmask cache keyed by exact `JsonState`.
+/// Uses direct-mapped indexing with full state verification to prevent aliasing.
+pub const BitmaskCache = struct {
+    const Slot = struct {
+        valid: bool = false,
+        hash: u64 = 0,
+        state: JsonState = .{},
+        allowed_count: u32 = 0,
+    };
+
+    slots: []Slot,
+    bitmasks: []u32,
+    words_per_slot: usize,
+    vocab_size: u32,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, num_slots: usize, vocab_size: u32) !BitmaskCache {
+        if (num_slots == 0) return error.InvalidCacheSize;
+        if (vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
+        const wps = maskWords(vocab_size);
+        const total_words = try std.math.mul(usize, num_slots, wps);
+        const slots = try allocator.alloc(Slot, num_slots);
+        errdefer allocator.free(slots);
+        @memset(slots, .{});
+        const bitmasks = try allocator.alloc(u32, total_words);
+        @memset(bitmasks, 0);
+        return .{
+            .slots = slots,
+            .bitmasks = bitmasks,
+            .words_per_slot = wps,
+            .vocab_size = vocab_size,
+        };
+    }
+
+    pub fn deinit(self: *BitmaskCache, allocator: std.mem.Allocator) void {
+        allocator.free(self.slots);
+        allocator.free(self.bitmasks);
+        self.* = .{ .slots = &.{}, .bitmasks = &.{}, .words_per_slot = 0, .vocab_size = 0 };
+    }
+
+    pub fn invalidate(self: *BitmaskCache) void {
+        for (self.slots) |*sl| sl.valid = false;
+    }
+
+    pub const LookupResult = struct {
+        allowed_count: u32,
+        hit: bool,
+    };
+
+    /// Looks up `matcher.state` in the cache, filling `out_words` on hit or
+    /// computing + storing it via `matcher.fillBitmask` on miss. Zero allocation.
+    pub fn lookupOrFill(
+        self: *BitmaskCache,
+        matcher: *const JsonMatcher,
+        vocab: VocabTable,
+        out_words: []u32,
+    ) !LookupResult {
+        if (vocab.vocab_size != self.vocab_size) return error.VocabSizeMismatch;
+        if (out_words.len < self.words_per_slot) return error.BitmaskBufferTooSmall;
+        const h = hashJsonState(&matcher.state);
+        const idx = @as(usize, @intCast(h % self.slots.len));
+        const sl = &self.slots[idx];
+        const slot_off = idx * self.words_per_slot;
+        const slot_mask = self.bitmasks[slot_off .. slot_off + self.words_per_slot];
+
+        if (sl.valid and sl.hash == h and jsonStateEql(&sl.state, &matcher.state)) {
+            @memcpy(out_words[0..self.words_per_slot], slot_mask);
+            self.hits += 1;
+            return .{ .allowed_count = sl.allowed_count, .hit = true };
+        }
+
+        const allowed = try matcher.fillBitmask(vocab, slot_mask);
+        if (sl.valid) self.evictions += 1;
+        sl.* = .{
+            .valid = true,
+            .hash = h,
+            .state = matcher.state,
+            .allowed_count = allowed,
+        };
+        @memcpy(out_words[0..self.words_per_slot], slot_mask);
+        self.misses += 1;
+        return .{ .allowed_count = allowed, .hit = false };
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Host Unit Tests (leak-free std.testing.allocator + zero-alloc proof)
 // ---------------------------------------------------------------------------
 test "ABI sizes, buffer sizing, and native zero-env auto-activation" {
@@ -1646,7 +2065,6 @@ test "JSON schema object, array, enum, number, escape, and strict rejection tran
         "{\"type\":\"object\",\"minProperties\":1}",
         "{\"enum\":[\"a\",\"b\"],\"maxLength\":1}",
         "{\"minLength\":2}",
-        "{\"const\":\"fixed\"}",
         "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}",
     };
     for (unsupported_schemas) |bad_schema| {
@@ -1888,4 +2306,164 @@ test "regex NFA supports tool-call identifiers, digits, alternation, classes, an
         try std.testing.expect(nm.advanceBytes(tc[0]));
         try std.testing.expectEqual(tc[1], nm.isComplete());
     }
+}
+
+test "applyBitmaskF32/F16 and batched masks enforce -inf bit parity and ragged bounds" {
+    const vocab_size: u32 = 35; // ragged: 2 u32 words, 3 bits active in second word
+    var mask = [_]u32{ 0x0000_0005, 0x0000_0004 }; // allow tokens 0, 2, 34
+    var logits_f32: [35]f32 = undefined;
+    var logits_f16: [35]u16 = undefined;
+    for (0..35) |i| {
+        logits_f32[i] = @as(f32, @floatFromInt(i)) + 0.5;
+        logits_f16[i] = @intCast(0x3C00 + i);
+    }
+
+    try applyBitmaskF32(&logits_f32, &mask, vocab_size);
+    try applyBitmaskF16(&logits_f16, &mask, vocab_size);
+    for (0..35) |i| {
+        const allow = (i == 0 or i == 2 or i == 34);
+        if (allow) {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(i)) + 0.5, logits_f32[i]);
+            try std.testing.expectEqual(@as(u16, @intCast(0x3C00 + i)), logits_f16[i]);
+        } else {
+            try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits_f32[i])));
+            try std.testing.expectEqual(F16_NEG_INF_BITS, logits_f16[i]);
+        }
+    }
+
+    // Batched disabled path is a strict zero-work no-op.
+    var row_buf = [_]f32{ 1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0 };
+    var batch_mask = [_]u32{ 0b0001, 0b1010 };
+    try applyBitmaskBatchF32(&row_buf, 4, &batch_mask, 1, 2, 4, false);
+    try std.testing.expectEqual(@as(f32, 2.0), row_buf[1]);
+    try std.testing.expectEqual(@as(f32, 10.0), row_buf[4]);
+
+    // Batched enabled path respects independent row strides.
+    try applyBitmaskBatchF32(&row_buf, 4, &batch_mask, 1, 2, 4, true);
+    try std.testing.expectEqual(@as(f32, 1.0), row_buf[0]);
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(row_buf[1])));
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(row_buf[4])));
+    try std.testing.expectEqual(@as(f32, 20.0), row_buf[5]);
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(row_buf[6])));
+    try std.testing.expectEqual(@as(f32, 40.0), row_buf[7]);
+
+    var row_f16 = [_]u16{ 0x3C00, 0x4000, 0x4200, 0x4400 };
+    const m_all_zero = [_]u32{0};
+    try applyBitmaskBatchF16(&row_f16, 4, &m_all_zero, 1, 1, 4, true);
+    for (row_f16) |v| try std.testing.expectEqual(F16_NEG_INF_BITS, v);
+
+    // Bounds validation.
+    try std.testing.expectError(error.BitmaskBufferTooSmall, applyBitmaskF32(&logits_f32, mask[0..1], 35));
+    try std.testing.expectError(error.LogitsBufferTooSmall, applyBitmaskF16(logits_f16[0..10], &mask, 35));
+    try std.testing.expectError(error.VocabTooLarge, applyBitmaskF32(&logits_f32, &mask, MAX_SUPPORTED_VOCAB + 1));
+}
+
+test "JSON schema const supports string, bool, null, integer, and float with strict type checks" {
+    const schema_txt =
+        \\{
+        \\  "type": "object",
+        \\  "additionalProperties": false,
+        \\  "required": ["kind", "ok", "nope", "empty", "ver", "ratio"],
+        \\  "properties": {
+        \\    "kind": { "const": "tool_call", "type": "string" },
+        \\    "ok": { "const": true, "type": "boolean" },
+        \\    "nope": { "const": false },
+        \\    "empty": { "const": null },
+        \\    "ver": { "const": 42, "type": "integer" },
+        \\    "ratio": { "const": 3.5, "type": "number" }
+        \\  }
+        \\}
+    ;
+    var cs = try CompiledSchema.compileFromJson(std.testing.allocator, schema_txt);
+    defer cs.deinit(std.testing.allocator);
+
+    var m_ok = JsonMatcher.init(&cs);
+    try std.testing.expect(m_ok.advanceBytes("{\"kind\":\"tool_call\",\"ok\":true,\"nope\":false,\"empty\":null,\"ver\":42,\"ratio\":3.5}"));
+    try std.testing.expect(m_ok.isComplete());
+
+    // Wrong constant values must be rejected immediately.
+    inline for (.{
+        "{\"kind\":\"other\"",
+        "{\"ok\":false",
+        "{\"nope\":true",
+        "{\"empty\":0",
+        "{\"ver\":43",
+        "{\"ver\":420",
+        "{\"ratio\":3.6",
+    }) |bad| {
+        var mb = JsonMatcher.init(&cs);
+        try std.testing.expect(!mb.advanceBytes(bad));
+    }
+
+    // Type/const mismatches fail schema compilation.
+    try std.testing.expectError(
+        error.InvalidSchema,
+        CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"string\",\"const\":42}"),
+    );
+    try std.testing.expectError(
+        error.InvalidSchema,
+        CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"integer\",\"const\":3.5}"),
+    );
+
+    // Root scalar const completeness.
+    var root_num = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":7}");
+    defer root_num.deinit(std.testing.allocator);
+    var rm = JsonMatcher.init(&root_num);
+    try std.testing.expect(rm.advanceBytes("7"));
+    try std.testing.expect(rm.isComplete());
+    try std.testing.expect(!rm.advanceBytes("0"));
+}
+
+test "BitmaskCache hits identical states across whitespace, evicts cleanly, and is zero-alloc" {
+    var cs = try CompiledSchema.compileFromJson(
+        std.testing.allocator,
+        "{\"type\":\"object\",\"required\":[\"a\"],\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"integer\"}}}",
+    );
+    defer cs.deinit(std.testing.allocator);
+
+    const toks = [_][]const u8{ "{", "}", "\"a\"", ":", "1", "2", " ", "<eos>" };
+    const vocab = VocabTable{ .tokens = &toks, .vocab_size = toks.len, .eos_token_id = 7 };
+
+    var cache = try BitmaskCache.init(std.testing.allocator, 2, vocab.vocab_size);
+    defer cache.deinit(std.testing.allocator);
+    var out_a: [1]u32 = @splat(0);
+    var out_b: [1]u32 = @splat(0);
+
+    var m1 = JsonMatcher.init(&cs);
+    var m2 = JsonMatcher.init(&cs);
+    try std.testing.expect(m2.advanceBytes("  \n"));
+
+    // Equal semantic state hashes identically despite different leading whitespace.
+    try std.testing.expectEqual(hashJsonState(&m1.state), hashJsonState(&m2.state));
+    try std.testing.expect(jsonStateEql(&m1.state, &m2.state));
+
+    const r1 = try cache.lookupOrFill(&m1, vocab, &out_a);
+    try std.testing.expect(!r1.hit);
+    const r2 = try cache.lookupOrFill(&m2, vocab, &out_b);
+    try std.testing.expect(r2.hit);
+    try std.testing.expectEqual(r1.allowed_count, r2.allowed_count);
+    try std.testing.expectEqual(out_a[0], out_b[0]);
+
+    // End-to-end mask -> applyBitmaskF32 verification.
+    var logits = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+    try applyBitmaskF32(&logits, &out_a, vocab.vocab_size);
+    try std.testing.expectEqual(@as(f32, 1.0), logits[0]); // "{"
+    try std.testing.expectEqual(@as(f32, 7.0), logits[6]); // " "
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits[1]))); // "}" disallowed
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits[7]))); // EOS disallowed
+
+    // Advance through several states to force miss + eviction and confirm invalidate().
+    try std.testing.expect(m1.advanceBytes("{"));
+    _ = try cache.lookupOrFill(&m1, vocab, &out_a);
+    try std.testing.expect(m1.advanceBytes("\"a\""));
+    _ = try cache.lookupOrFill(&m1, vocab, &out_a);
+    try std.testing.expect(m1.advanceBytes(":"));
+    _ = try cache.lookupOrFill(&m1, vocab, &out_a);
+    try std.testing.expect(cache.misses >= 4);
+    try std.testing.expect(cache.evictions >= 1);
+
+    cache.invalidate();
+    const r_after = try cache.lookupOrFill(&m1, vocab, &out_b);
+    try std.testing.expect(!r_after.hit);
+    try std.testing.expectEqual(out_a[0], out_b[0]);
 }
