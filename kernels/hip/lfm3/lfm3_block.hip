@@ -1467,10 +1467,10 @@ __device__ __forceinline__ void lfm3_mega_attn_split_wave(
         const uint2 k1_u2 = reinterpret_cast<G_CPTR(uint2)>(k_cache + b1)[lane];
         const uint2 v1_u2 = reinterpret_cast<G_CPTR(uint2)>(v_cache + b1)[lane];
 
-        float s0 = hix2_dot2_u32(q_u2.x, k0_u2.x, 0.0f);
-        float s1 = hix2_dot2_u32(q_u2.y, k1_u2.y, 0.0f);
-        s0 = hix2_dot2_u32(q_u2.y, k0_u2.y, s0);
-        s1 = hix2_dot2_u32(q_u2.x, k1_u2.x, s1);
+        float s0 = hix2_kir::kir_dot2_f16(q_u2.x, k0_u2.x, 0.0f);
+        float s1 = hix2_kir::kir_dot2_f16(q_u2.y, k1_u2.y, 0.0f);
+        s0 = hix2_kir::kir_dot2_f16(q_u2.y, k0_u2.y, s0);
+        s1 = hix2_kir::kir_dot2_f16(q_u2.x, k1_u2.x, s1);
         hix2_wave_sum2_f32(s0, s1);
         s0 *= scale_l2;
         s1 *= scale_l2;
