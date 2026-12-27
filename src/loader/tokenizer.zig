@@ -80,16 +80,293 @@ pub const BpeTokenizer = struct {
         return false;
     }
 
-    pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
-        const data = if (comptime builtin.os.tag == .linux)
-            try util.common.readFileMalloc(allocator, path, 128 * 1024 * 1024)
-        else blk: {
-            var threaded = std.Io.Threaded.init(allocator, .{});
-            defer threaded.deinit();
-            break :blk try std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .limited(128 * 1024 * 1024));
+    pub fn isTiktokenModelPath(path: []const u8) bool {
+        return std.mem.endsWith(u8, path, "tiktoken.model") or std.mem.endsWith(u8, path, ".tiktoken");
+    }
+
+    fn readFileBytesAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+        if (comptime builtin.os.tag == .linux) {
+            return util.common.readFileMalloc(allocator, path, max_bytes);
+        }
+        var threaded = std.Io.Threaded.init(allocator, .{});
+        defer threaded.deinit();
+        return std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .limited(max_bytes));
+    }
+
+    fn readOptionalSiblingAlloc(allocator: std.mem.Allocator, tok_path: []const u8, name: []const u8, max_bytes: usize) !?[]u8 {
+        const dir = std.fs.path.dirname(tok_path) orelse ".";
+        const joined = try std.fs.path.join(allocator, &.{ dir, name });
+        defer allocator.free(joined);
+        return readFileBytesAlloc(allocator, joined, max_bytes) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
         };
+    }
+
+    pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
+        const data = try readFileBytesAlloc(allocator, path, 128 * 1024 * 1024);
         defer allocator.free(data);
+        if (isTiktokenModelPath(path)) {
+            const tc_bytes = try readOptionalSiblingAlloc(allocator, path, "tokenizer_config.json", 16 * 1024 * 1024);
+            defer if (tc_bytes) |b| allocator.free(b);
+            const cfg_bytes = try readOptionalSiblingAlloc(allocator, path, "config.json", 16 * 1024 * 1024);
+            defer if (cfg_bytes) |b| allocator.free(b);
+            return loadFromTiktokenSlice(allocator, data, tc_bytes, cfg_bytes);
+        }
         return loadFromSlice(allocator, data);
+    }
+
+    pub fn loadFromTiktokenSlice(
+        allocator: std.mem.Allocator,
+        tiktoken_bytes: []const u8,
+        tokenizer_config_json: ?[]const u8,
+        config_json: ?[]const u8,
+    ) !BpeTokenizer {
+        var self = BpeTokenizer{
+            .allocator = allocator,
+            .arena = std.heap.ArenaAllocator.init(allocator),
+            .vocab = undefined,
+            .id_to_token = &.{},
+            .id_to_bytes = &.{},
+            .id_is_special = &.{},
+            .merges = std.AutoHashMap(u64, MergeInfo).init(allocator),
+            .added_buckets = @splat(std.ArrayList(AddedToken).empty),
+            .byte_to_id = @splat(null),
+            .bos_id = null,
+            .eos_id = null,
+            .image_token_id = null,
+            .byte_to_utf8 = undefined,
+            .byte_to_utf8_len = undefined,
+            .cp_to_byte = @splat(-1),
+        };
+        errdefer self.deinit();
+
+        self.initByteLevelTables();
+        self.is_tekken = true;
+        self.tekken_num_special = 0;
+        const aa = self.arena.allocator();
+        self.vocab = std.StringHashMap(u32).init(allocator);
+
+        const Entry = struct {
+            rank: u32,
+            raw: []const u8,
+        };
+        var entries = std.ArrayList(Entry).empty;
+        defer entries.deinit(allocator);
+        var seen_ranks = std.AutoHashMap(u32, void).init(allocator);
+        defer seen_ranks.deinit();
+
+        const decoder = std.base64.standard.Decoder;
+        var max_id: u32 = 0;
+        var lines = std.mem.splitScalar(u8, tiktoken_bytes, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) continue;
+            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.InvalidTiktokenModel;
+            if (std.mem.indexOfScalarPos(u8, line, sp + 1, ' ') != null) return error.InvalidTiktokenModel;
+            const b64 = line[0..sp];
+            const rank_str = line[sp + 1 ..];
+            if (b64.len == 0 or rank_str.len == 0) return error.InvalidTiktokenModel;
+            const rank_u = std.fmt.parseInt(u32, rank_str, 10) catch return error.InvalidTiktokenModel;
+            if ((try seen_ranks.fetchPut(rank_u, {})) != null) return error.InvalidTiktokenModel;
+            const dec_len = decoder.calcSizeForSlice(b64) catch return error.InvalidTiktokenModel;
+            const raw_buf = try aa.alloc(u8, dec_len);
+            decoder.decode(raw_buf, b64) catch return error.InvalidTiktokenModel;
+            try entries.append(allocator, .{ .rank = rank_u, .raw = raw_buf });
+            if (rank_u > max_id) max_id = rank_u;
+        }
+        if (entries.items.len == 0) return error.InvalidTiktokenModel;
+
+        const SpecialEntry = struct {
+            id: u32,
+            content: []const u8,
+            special: bool,
+            lstrip: bool,
+            rstrip: bool,
+        };
+        var specials = std.ArrayList(SpecialEntry).empty;
+        defer specials.deinit(allocator);
+
+        var parse_arena = std.heap.ArenaAllocator.init(allocator);
+        defer parse_arena.deinit();
+        var tc_root: ?std.json.ObjectMap = null;
+        if (tokenizer_config_json) |tc_bytes| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), tc_bytes, .{});
+            tc_root = switch (parsed.value) {
+                .object => |o| o,
+                else => return error.InvalidTokenizerJson,
+            };
+            if (tc_root.?.get("added_tokens_decoder")) |dec_val| {
+                if (dec_val == .object) {
+                    var dit = dec_val.object.iterator();
+                    while (dit.next()) |e| {
+                        const id_u = std.fmt.parseInt(u32, e.key_ptr.*, 10) catch continue;
+                        const obj = switch (e.value_ptr.*) {
+                            .object => |o| o,
+                            else => continue,
+                        };
+                        const c_val = obj.get("content") orelse continue;
+                        const content = switch (c_val) {
+                            .string => |s| s,
+                            else => continue,
+                        };
+                        if (content.len == 0) continue;
+                        const special = if (obj.get("special")) |sv| (if (sv == .bool) sv.bool else true) else true;
+                        const lstrip = if (obj.get("lstrip")) |lv| (if (lv == .bool) lv.bool else false) else false;
+                        const rstrip = if (obj.get("rstrip")) |rv| (if (rv == .bool) rv.bool else false) else false;
+                        const c_dup = try aa.dupe(u8, content);
+                        try specials.append(allocator, .{
+                            .id = id_u,
+                            .content = c_dup,
+                            .special = special,
+                            .lstrip = lstrip,
+                            .rstrip = rstrip,
+                        });
+                        if (id_u > max_id) max_id = id_u;
+                    }
+                }
+            }
+        }
+
+        const total_ids: usize = @as(usize, max_id) + 1;
+        self.id_to_token = try aa.alloc([]const u8, total_ids);
+        @memset(self.id_to_token, "");
+        self.id_to_bytes = try aa.alloc([]const u8, total_ids);
+        @memset(self.id_to_bytes, "");
+        self.id_is_special = try aa.alloc(bool, total_ids);
+        @memset(self.id_is_special, false);
+
+        try self.vocab.ensureTotalCapacity(@intCast(entries.items.len + specials.items.len + 256));
+        for (entries.items) |ent| {
+            self.id_to_token[ent.rank] = ent.raw;
+            self.id_to_bytes[ent.rank] = ent.raw;
+            if (!self.vocab.contains(ent.raw)) {
+                try self.vocab.put(ent.raw, ent.rank);
+            }
+            if (ent.raw.len == 1 and self.byte_to_id[ent.raw[0]] == null) {
+                self.byte_to_id[ent.raw[0]] = ent.rank;
+            }
+        }
+
+        for (specials.items) |sp_ent| {
+            self.id_to_token[sp_ent.id] = sp_ent.content;
+            self.id_to_bytes[sp_ent.id] = sp_ent.content;
+            self.id_is_special[sp_ent.id] = sp_ent.special;
+            if (!self.vocab.contains(sp_ent.content)) {
+                try self.vocab.put(sp_ent.content, sp_ent.id);
+            }
+            if (sp_ent.lstrip) self.has_lstrip_added = true;
+            try self.added_buckets[sp_ent.content[0]].append(allocator, .{
+                .id = sp_ent.id,
+                .content = sp_ent.content,
+                .special = sp_ent.special,
+                .lstrip = sp_ent.lstrip,
+                .rstrip = sp_ent.rstrip,
+            });
+            self.registerSpecialTokenMeta(sp_ent.content, sp_ent.id);
+        }
+        for (&self.added_buckets) |*b| {
+            if (b.items.len > 1) {
+                std.mem.sort(AddedToken, b.items, {}, struct {
+                    fn lessThan(_: void, x: AddedToken, y: AddedToken) bool {
+                        return x.content.len > y.content.len;
+                    }
+                }.lessThan);
+            }
+        }
+
+        if (tc_root) |root| {
+            if (extractJsonTokenString(root, "bos_token")) |tok_s| {
+                if (self.bos_id == null) self.bos_id = self.vocab.get(tok_s);
+            }
+            if (extractJsonTokenString(root, "eos_token")) |tok_s| {
+                if (self.vocab.get(tok_s)) |eid| self.addEosId(eid);
+            }
+            if (extractJsonTokenString(root, "pad_token")) |tok_s| {
+                if (self.pad_id == null) self.pad_id = self.vocab.get(tok_s);
+            }
+            if (extractJsonTokenString(root, "unk_token")) |tok_s| {
+                if (self.unk_id == null) self.unk_id = self.vocab.get(tok_s);
+            }
+            if (extractJsonTokenString(root, "mask_token")) |tok_s| {
+                if (self.mask_id == null) self.mask_id = self.vocab.get(tok_s);
+            }
+        }
+
+        if (config_json) |cfg_bytes| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), cfg_bytes, .{});
+            const cfg_root = switch (parsed.value) {
+                .object => |o| o,
+                else => return error.InvalidTokenizerJson,
+            };
+            const tc_cfg: std.json.ObjectMap = if (cfg_root.get("text_config")) |tv|
+                (if (tv == .object) tv.object else cfg_root)
+            else
+                cfg_root;
+            if (self.bos_id == null) self.bos_id = jsonTokenId(tc_cfg, "bos_token_id") orelse jsonTokenId(cfg_root, "bos_token_id");
+            if (self.pad_id == null) self.pad_id = jsonTokenId(tc_cfg, "pad_token_id") orelse jsonTokenId(cfg_root, "pad_token_id");
+            if (self.unk_id == null) self.unk_id = jsonTokenId(tc_cfg, "unk_token_id") orelse jsonTokenId(cfg_root, "unk_token_id");
+            if (self.image_token_id == null) self.image_token_id = jsonTokenId(tc_cfg, "image_token_id") orelse jsonTokenId(cfg_root, "image_token_id");
+            self.addConfigEosIds(tc_cfg);
+            self.addConfigEosIds(cfg_root);
+        }
+
+        self.computeMaxTokenBytes();
+        return self;
+    }
+
+    fn addConfigEosIds(self: *BpeTokenizer, obj: std.json.ObjectMap) void {
+        const val = obj.get("eos_token_id") orelse return;
+        switch (val) {
+            .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) self.addEosId(@intCast(i)),
+            .array => |arr| for (arr.items) |it| {
+                if (it == .integer and it.integer >= 0 and it.integer <= std.math.maxInt(u32)) {
+                    self.addEosId(@intCast(it.integer));
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn registerSpecialTokenMeta(self: *BpeTokenizer, c_dup: []const u8, id_u: u32) void {
+        if (std.mem.eql(u8, c_dup, "<｜hy_start:opensource｜>") or
+            std.mem.eql(u8, c_dup, "<|begin_of_text|>") or
+            std.mem.eql(u8, c_dup, "<s>") or
+            std.mem.eql(u8, c_dup, "<bos>"))
+        {
+            if (self.bos_id == null) self.bos_id = id_u;
+        }
+        if (std.mem.eql(u8, c_dup, "<｜hy_pad:opensource｜>") or
+            std.mem.eql(u8, c_dup, "<|end_of_text|>") or
+            std.mem.eql(u8, c_dup, "<|endoftext|>") or
+            std.mem.eql(u8, c_dup, "<|im_end|>") or
+            std.mem.eql(u8, c_dup, "<|eot_id|>") or
+            std.mem.eql(u8, c_dup, "</s>") or
+            std.mem.eql(u8, c_dup, "<eos>"))
+        {
+            self.addEosId(id_u);
+        }
+        if (std.mem.eql(u8, c_dup, "<pad>") or std.mem.eql(u8, c_dup, "[PAD]")) {
+            if (self.pad_id == null) self.pad_id = id_u;
+        }
+        if (std.mem.eql(u8, c_dup, "<mask>") or std.mem.eql(u8, c_dup, "[MASK]")) {
+            if (self.mask_id == null) self.mask_id = id_u;
+        }
+        if (std.mem.eql(u8, c_dup, "<unk>") or std.mem.eql(u8, c_dup, "[UNK]")) {
+            if (self.unk_id == null) self.unk_id = id_u;
+        }
+        if (std.mem.eql(u8, c_dup, "[CLS]") or std.mem.eql(u8, c_dup, "<cls>")) {
+            if (self.cls_id == null) self.cls_id = id_u;
+        }
+        if (std.mem.eql(u8, c_dup, "[SEP]") or std.mem.eql(u8, c_dup, "<sep>")) {
+            if (self.sep_id == null) self.sep_id = id_u;
+        }
+        if (std.mem.eql(u8, c_dup, "<|content_image|>") or
+            std.mem.eql(u8, c_dup, "<image>") or
+            std.mem.eql(u8, c_dup, "<|image_pad|>"))
+        {
+            if (self.image_token_id == null) self.image_token_id = id_u;
+        }
     }
 
     pub fn loadFromSlice(allocator: std.mem.Allocator, json_bytes: []const u8) !BpeTokenizer {
@@ -223,43 +500,7 @@ pub const BpeTokenizer = struct {
                     .lstrip = lstrip,
                     .rstrip = rstrip,
                 });
-                if (std.mem.eql(u8, c_dup, "<｜hy_start:opensource｜>") or
-                    std.mem.eql(u8, c_dup, "<|begin_of_text|>") or
-                    std.mem.eql(u8, c_dup, "<s>") or
-                    std.mem.eql(u8, c_dup, "<bos>"))
-                {
-                    if (self.bos_id == null) self.bos_id = id_u;
-                }
-                if (std.mem.eql(u8, c_dup, "<｜hy_pad:opensource｜>") or
-                    std.mem.eql(u8, c_dup, "<|end_of_text|>") or
-                    std.mem.eql(u8, c_dup, "<|endoftext|>") or
-                    std.mem.eql(u8, c_dup, "<|im_end|>") or
-                    std.mem.eql(u8, c_dup, "</s>") or
-                    std.mem.eql(u8, c_dup, "<eos>"))
-                {
-                    self.addEosId(id_u);
-                }
-                if (std.mem.eql(u8, c_dup, "<pad>") or std.mem.eql(u8, c_dup, "[PAD]")) {
-                    if (self.pad_id == null) self.pad_id = id_u;
-                }
-                if (std.mem.eql(u8, c_dup, "<mask>") or std.mem.eql(u8, c_dup, "[MASK]")) {
-                    if (self.mask_id == null) self.mask_id = id_u;
-                }
-                if (std.mem.eql(u8, c_dup, "<unk>") or std.mem.eql(u8, c_dup, "[UNK]")) {
-                    if (self.unk_id == null) self.unk_id = id_u;
-                }
-                if (std.mem.eql(u8, c_dup, "[CLS]") or std.mem.eql(u8, c_dup, "<cls>")) {
-                    if (self.cls_id == null) self.cls_id = id_u;
-                }
-                if (std.mem.eql(u8, c_dup, "[SEP]") or std.mem.eql(u8, c_dup, "<sep>")) {
-                    if (self.sep_id == null) self.sep_id = id_u;
-                }
-                if (std.mem.eql(u8, c_dup, "<|content_image|>") or
-                    std.mem.eql(u8, c_dup, "<image>") or
-                    std.mem.eql(u8, c_dup, "<|image_pad|>"))
-                {
-                    if (self.image_token_id == null) self.image_token_id = id_u;
-                }
+                self.registerSpecialTokenMeta(c_dup, id_u);
             }
             for (&self.added_buckets) |*b| {
                 if (b.items.len > 1) {
@@ -1203,8 +1444,10 @@ pub const BpeTokenizer = struct {
         if (chunk.len == 0) return;
         if (chunk.len <= 128) {
             if (self.vocab.get(chunk)) |direct_id| {
-                try emitChunkTok(allocator, out, out_spans, direct_id, chunk_base_offset, chunk_base_offset + chunk.len);
-                return;
+                if (direct_id >= self.tekken_num_special and direct_id < self.id_is_special.len and !self.id_is_special[direct_id]) {
+                    try emitChunkTok(allocator, out, out_spans, direct_id, chunk_base_offset, chunk_base_offset + chunk.len);
+                    return;
+                }
             }
         }
         if (chunk.len == 1) {
@@ -1259,7 +1502,7 @@ pub const BpeTokenizer = struct {
             if (next[idx] >= 0) {
                 const nx: usize = @intCast(next[idx]);
                 if (self.vocab.get(chunk[t_start[idx]..t_end[nx]])) |mid| {
-                    if (mid >= self.tekken_num_special) {
+                    if (mid >= self.tekken_num_special and mid < self.id_is_special.len and !self.id_is_special[mid]) {
                         pair_rank[idx] = mid - self.tekken_num_special;
                         pair_merged[idx] = mid;
                         continue;
@@ -1306,7 +1549,7 @@ pub const BpeTokenizer = struct {
                     if (nnx >= 0) {
                         const nnxu: usize = @intCast(nnx);
                         if (self.vocab.get(chunk[t_start[c]..t_end[nnxu]])) |mid| {
-                            if (mid >= self.tekken_num_special) {
+                            if (mid >= self.tekken_num_special and mid < self.id_is_special.len and !self.id_is_special[mid]) {
                                 pair_rank[c] = mid - self.tekken_num_special;
                                 pair_merged[c] = mid;
                             }
@@ -1317,7 +1560,7 @@ pub const BpeTokenizer = struct {
                         const pc: usize = @intCast(prev[c]);
                         pair_rank[pc] = std.math.maxInt(u32);
                         if (self.vocab.get(chunk[t_start[pc]..t_end[c]])) |mid| {
-                            if (mid >= self.tekken_num_special) {
+                            if (mid >= self.tekken_num_special and mid < self.id_is_special.len and !self.id_is_special[mid]) {
                                 pair_rank[pc] = mid - self.tekken_num_special;
                                 pair_merged[pc] = mid;
                             }
@@ -1600,6 +1843,26 @@ pub const BpeTokenizer = struct {
         }
     };
 };
+
+fn extractJsonTokenString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| if (s.len > 0) s else null,
+        .object => |o| blk: {
+            const cv = o.get("content") orelse break :blk null;
+            break :blk if (cv == .string and cv.string.len > 0) cv.string else null;
+        },
+        else => null,
+    };
+}
+
+fn jsonTokenId(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @intCast(i) else null,
+        else => null,
+    };
+}
 
 const MetaspacePretokInfo = struct {
     is_metaspace: bool = false,
@@ -2127,4 +2390,139 @@ test "BpeTokenizer Metaspace Gemma2 handles prepend_scheme, ByteFallback, lstrip
     try std.testing.expectEqual(@as(u32, 16), r_spans[1].id);
     try std.testing.expectEqualStrings("<rmask> \t\r\n", r_mask[r_spans[1].start..r_spans[1].end]);
     try std.testing.expectEqual(@as(u32, 15), r_spans[2].id);
+}
+
+test "BpeTokenizer loads native tiktoken.model with special tokens, roundtrips, and rejects malformed inputs" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    const enc = std.base64.standard.Encoder;
+    for (0..256) |b| {
+        var raw = [1]u8{@intCast(b)};
+        var b64_buf: [8]u8 = undefined;
+        const b64 = enc.encode(&b64_buf, &raw);
+        var line_buf: [32]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ b64, b });
+        try buf.appendSlice(allocator, line);
+    }
+    const merges = [_]struct { rank: u32, raw: []const u8 }{
+        .{ .rank = 256, .raw = "hi" },
+        .{ .rank = 257, .raw = " hi" },
+        .{ .rank = 258, .raw = "234" },
+    };
+    for (merges) |m| {
+        var b64_buf: [32]u8 = undefined;
+        const b64 = enc.encode(&b64_buf, m.raw);
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\r\n", .{ b64, m.rank });
+        try buf.appendSlice(allocator, line);
+    }
+    // Add an entry whose bytes would match a special token if not guarded.
+    {
+        var b64_buf: [32]u8 = undefined;
+        const b64 = enc.encode(&b64_buf, "<|tok|>");
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{s} 259\n", .{b64});
+        try buf.appendSlice(allocator, line);
+    }
+
+    const tc_json =
+        \\{
+        \\  "bos_token": "<|begin_of_text|>",
+        \\  "eos_token": {"content": "<|end_of_text|>"},
+        \\  "pad_token": "<|pad|>",
+        \\  "added_tokens_decoder": {
+        \\    "1000": {"content": "<|begin_of_text|>", "special": true},
+        \\    "1001": {"content": "<|end_of_text|>", "special": true},
+        \\    "1002": {"content": "<|eot_id|>", "special": true},
+        \\    "1003": {"content": "<|pad|>", "special": true},
+        \\    "1004": {"content": "<|tok|>", "special": true, "lstrip": true}
+        \\  }
+        \\}
+    ;
+    const cfg_json =
+        \\{
+        \\  "bos_token_id": 1000,
+        \\  "eos_token_id": [1001, 1002],
+        \\  "image_token_id": 1005
+        \\}
+    ;
+
+    var tok = try BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, tc_json, cfg_json);
+    defer tok.deinit();
+
+    try std.testing.expectEqual(@as(?u32, 1000), tok.bos_id);
+    try std.testing.expect(tok.isEos(1001));
+    try std.testing.expect(tok.isEos(1002));
+    try std.testing.expect(!tok.isEos(256));
+    try std.testing.expectEqual(@as(?u32, 1003), tok.pad_id);
+    try std.testing.expectEqual(@as(?u32, 1005), tok.image_token_id);
+
+    const text = "hi hi 1234 <|tok|>hello";
+    const ids = try tok.encode(allocator, text, true);
+    defer allocator.free(ids);
+    // BOS(1000), "hi"(256), " hi"(257), " "(' '=32), "1"('1'=49), "234"(258), " <|tok|>"(1004 via lstrip), h,e,l,l,o
+    try std.testing.expectEqualSlices(u32, &.{ 1000, 256, 257, 32, 49, 258, 1004, 'h', 'e', 'l', 'l', 'o' }, ids);
+
+    const dec_keep = try tok.decode(allocator, ids, false);
+    defer allocator.free(dec_keep);
+    try std.testing.expectEqualStrings("<|begin_of_text|>hi hi 1234<|tok|>hello", dec_keep);
+
+    const spans = try tok.encodeWithSpans(allocator, text, true);
+    defer allocator.free(spans);
+    try std.testing.expectEqualStrings(" <|tok|>", text[spans[6].start..spans[6].end]);
+
+    const dec_skip = try tok.decode(allocator, ids, true);
+    defer allocator.free(dec_skip);
+    try std.testing.expectEqualStrings("hi hi 1234hello", dec_skip);
+
+    // Multi-byte UTF-8 round-trip ("café 🚀")
+    const utf8_text = "caf\xC3\xA9 \xF0\x9F\x9A\x80";
+    const utf8_ids = try tok.encode(allocator, utf8_text, false);
+    defer allocator.free(utf8_ids);
+    const utf8_dec = try tok.decode(allocator, utf8_ids, false);
+    defer allocator.free(utf8_dec);
+    try std.testing.expectEqualStrings(utf8_text, utf8_dec);
+
+    // StreamDecoder round-trip over split UTF-8 bytes
+    var sd = BpeTokenizer.StreamDecoder.init(&tok, allocator, false);
+    var sd_out = std.ArrayList(u8).empty;
+    defer sd_out.deinit(allocator);
+    for (utf8_ids) |id| {
+        const piece = try sd.pushToken(id);
+        defer allocator.free(piece);
+        try sd_out.appendSlice(allocator, piece);
+    }
+    const tail = try sd.flush();
+    defer allocator.free(tail);
+    try sd_out.appendSlice(allocator, tail);
+    try std.testing.expectEqualStrings(utf8_text, sd_out.items);
+
+    // Malformed / empty tiktoken inputs fail closed
+    try std.testing.expectError(error.InvalidTiktokenModel, BpeTokenizer.loadFromTiktokenSlice(allocator, "", null, null));
+    try std.testing.expectError(error.InvalidTiktokenModel, BpeTokenizer.loadFromTiktokenSlice(allocator, "YQ==\n", null, null));
+    try std.testing.expectError(error.InvalidTiktokenModel, BpeTokenizer.loadFromTiktokenSlice(allocator, "YQ== -1\n", null, null));
+    try std.testing.expectError(error.InvalidTiktokenModel, BpeTokenizer.loadFromTiktokenSlice(allocator, "!!! 0\n", null, null));
+    try std.testing.expectError(error.InvalidTiktokenModel, BpeTokenizer.loadFromTiktokenSlice(allocator, "YQ== 0\nYg== 0\n", null, null));
+    try std.testing.expectError(error.InvalidTiktokenModel, BpeTokenizer.loadFromTiktokenSlice(allocator, "YQ== 0 extra\n", null, null));
+
+    // loadFromFile picks up sibling tokenizer_config.json + config.json and rejects missing files.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = buf.items });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = tc_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    const file_path = try std.fs.path.join(allocator, &.{ dir_path, "tiktoken.model" });
+    defer allocator.free(file_path);
+    try std.testing.expect(BpeTokenizer.isTiktokenModelPath(file_path));
+    var tok_f = try BpeTokenizer.loadFromFile(allocator, file_path);
+    defer tok_f.deinit();
+    try std.testing.expectEqual(@as(?u32, 1000), tok_f.bos_id);
+    try std.testing.expect(tok_f.isEos(1002));
+    const missing_path = try std.fs.path.join(allocator, &.{ dir_path, "missing.tiktoken" });
+    defer allocator.free(missing_path);
+    try std.testing.expectError(error.FileNotFound, BpeTokenizer.loadFromFile(allocator, missing_path));
 }
