@@ -3127,10 +3127,11 @@ pub const Mistral5Engine = struct {
         if (slot_idx >= self.slots.len) return error.InvalidSlot;
         const sl = &self.slots[slot_idx];
         if (pos_start == 0) {
+            self.rn.releaseSeqBlocks(&sl.seq) catch {};
             try runner_mod.resetSeqSlot(self.allocator, self.device, self.rn.ranks, &sl.seq);
             sl.seq.pos = 0;
             sl.processed_pos = 0;
-            sl.generated = 0;
+            sl.generated_count = 0;
             sl.in_use = true;
             sl.sampling = sampling;
         }
@@ -3146,7 +3147,7 @@ pub const Mistral5Engine = struct {
         sl.processed_pos = pos_start + tokens.len;
         if (do_sample) {
             const tok = try self.sampleSingleRow(sl, 0);
-            sl.generated += 1;
+            sl.generated_count += 1;
             sl.pending_tok = tok;
             return tok;
         }
@@ -3157,10 +3158,11 @@ pub const Mistral5Engine = struct {
         const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
         if (slot_idx >= self.slots.len) return;
         const sl = &self.slots[slot_idx];
+        self.rn.releaseSeqBlocks(&sl.seq) catch {};
         sl.in_use = false;
         sl.seq.pos = 0;
         sl.processed_pos = 0;
-        sl.generated = 0;
+        sl.generated_count = 0;
     }
 
     fn ppStageSnapshotMetrics(ptr: *anyopaque) api.EngineMetricsSnapshot {
