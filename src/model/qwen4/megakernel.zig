@@ -1183,7 +1183,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         const qsa_slice_k = if (profile_enabled and cfg.qsa_slice_prof_k.symbol_ptr != 0) cfg.qsa_slice_prof_k else cfg.qsa_slice_k;
         const lm_slice_k = if (profile_enabled and cfg.lm_slice_prof_k.symbol_ptr != 0) cfg.lm_slice_prof_k else cfg.lm_slice_k;
         const moe_layer_k = if (profile_enabled and cfg.moe_layer_prof_k.symbol_ptr != 0) cfg.moe_layer_prof_k else cfg.moe_layer_k;
-        const is_v6_flag = resolveIsV6(cfg.mc, cfg.is_v6, cfg.moe_ep and cfg.tp_world > 1) != 0;
+        const is_v6_flag = resolveIsV6(cfg.mc, cfg.is_v6, cfg.is_fitq2, cfg.moe_ep and cfg.tp_world > 1) != 0;
         const has_specialized_slices = gdn_slice_k.symbol_ptr != 0 and qsa_slice_k.symbol_ptr != 0 and lm_slice_k.symbol_ptr != 0;
         const specialized_layout_ok = cfg.layers.len > 0 and cfg.layers[0].attn == .gdn and blk: {
             for (cfg.layers) |lin| {
