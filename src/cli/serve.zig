@@ -955,7 +955,7 @@ pub fn computeQwen4MaxSlotsEx(
 ) usize {
     const q4_max_slots_cap: usize = if (kv_resident_tokens > 0)
         @max(@as(usize, 1), user_max_active_seqs)
-    else if (tp_world >= 2)
+    else if (tp_world >= 2 or user_max_active_seqs > 4)
         8
     else
         4;
@@ -979,7 +979,7 @@ pub fn computeQwen4MaxSlotsEx(
         }
         break :blk_stream 1;
     } else if (est_per_slot_bytes > 0) blk: {
-        if (tp_world >= 2 and non_kv_per_slot > 0 and avail_state_vram >= full_kv_per_slot) {
+        if ((tp_world >= 2 or user_max_active_seqs > 4) and non_kv_per_slot > 0 and avail_state_vram >= full_kv_per_slot) {
             break :blk @intCast((avail_state_vram -| full_kv_per_slot) / non_kv_per_slot);
         }
         break :blk @intCast(avail_state_vram / est_per_slot_bytes);
@@ -1842,9 +1842,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         c.kv_host_tokens,
         q4_max_seqs,
     );
+    const q4_use_shared_kv_pool: bool = (c.tp_world >= 2 or c.max_active_seqs > 4);
     const q4_min_state_est: u64 = if (q4_stream_sizing) |ss|
         (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| ss.vram_bytes
-    else if (c.tp_world >= 2)
+    else if (q4_use_shared_kv_pool)
         (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_full_kv_per_slot
     else
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
@@ -1863,7 +1864,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
     const q4_kv_blocks_per_layer: usize = if (q4_stream_sizing) |ss|
         ss.main.n_host_blocks
-    else if (c.tp_world >= 2 and q4_kv_blk_bytes > 0) blk: {
+    else if (q4_use_shared_kv_pool and q4_kv_blk_bytes > 0) blk: {
         const kv_budget = q4_avail_vram -| (q4_weights_active +| q4_actual_scratch +| (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_snap_reserve);
         const fit_blocks: usize = @intCast(kv_budget / q4_kv_blk_bytes);
         break :blk @max(q4_num_blocks_per_seq, @min(q4_max_seqs * q4_num_blocks_per_seq, fit_blocks));

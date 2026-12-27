@@ -99,14 +99,30 @@ pub const Hi2V7Kernels = struct {
     gemv_plain8_sk4_m8: ?hal.KernelDesc = null,
     gemv_plain8_u4_m1: ?hal.KernelDesc = null,
     gemm_plain8_sdot4_bm64_bn64: ?hal.KernelDesc = null,
+    gemm_w4nl_perm_wmma: ?hal.KernelDesc = null,
+    gemm_mxfp_e2m1_k2_wmma: ?hal.KernelDesc = null,
+    gemm_mxfp_e2m1_k3_wmma: ?hal.KernelDesc = null,
+    gemm_v6_tri_wmma: ?hal.KernelDesc = null,
+    gemm_v6_p3sum_wmma: ?hal.KernelDesc = null,
+    gemm_plain8_wmma: ?hal.KernelDesc = null,
+    gemm_plain8_wmma_128x128: ?hal.KernelDesc = null,
+    gemv_plain8_wmma_m16_sk4: ?hal.KernelDesc = null,
+    gemv_plain8_wmma_m16_sk8: ?hal.KernelDesc = null,
     moe_fwht_i8: ?hal.KernelDesc = null,
     moe_gemv_pair: ?hal.KernelDesc = null,
     moe_gemv_pair_sk4: ?hal.KernelDesc = null,
     moe_gemv_pair_unrot128: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32_unrot128: ?hal.KernelDesc = null,
+    moe_gemm_sorted_wmma_bm32: ?hal.KernelDesc = null,
+    moe_gemm_sorted_wmma_bm64: ?hal.KernelDesc = null,
+    moe_gemm_sorted_wmma_bm32_unrot128: ?hal.KernelDesc = null,
+    moe_gemm_sorted_wmma_bm64_unrot128: ?hal.KernelDesc = null,
+    moe_gemm_sorted_wmma_bm128: ?hal.KernelDesc = null,
+    moe_gemm_sorted_wmma_bm128_unrot128: ?hal.KernelDesc = null,
     dev_idx: u32 = 0,
     is_metal: bool,
+    is_rdna3: bool = false,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -124,7 +140,9 @@ pub const Hi2V7Kernels = struct {
         dev_idx: u32,
         hsaco_dir: []const u8,
     ) !Hi2V7Kernels {
-        const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
+        const gfx_target = device.gfxTarget(dev_idx);
+        const is_metal = (gfx_target == hal.METAL_GFX_TARGET);
+        const is_rdna3 = (!is_metal and gfx_target >= 110000);
         const v7_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v7.hsaco");
         const fwht_quant_i8, const unrot_out_128 = if (is_metal) blk: {
             const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
@@ -157,6 +175,21 @@ pub const Hi2V7Kernels = struct {
         const moe_gemv_pair_unrot128 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128") catch null;
         const moe_gemm_sorted_sdot4_bm32 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32") catch null else null;
         const moe_gemm_sorted_sdot4_bm32_unrot128 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128") catch null else null;
+        const gemm_w4nl_perm_wmma = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemm_w4nl_perm_wmma") catch null else null;
+        const gemm_mxfp_e2m1_k2_wmma = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemm_mxfp_e2m1_k2_wmma") catch null else null;
+        const gemm_mxfp_e2m1_k3_wmma = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemm_mxfp_e2m1_k3_wmma") catch null else null;
+        const gemm_v6_tri_wmma = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemm_v6_tri_wmma") catch null else null;
+        const gemm_v6_p3sum_wmma = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemm_v6_p3sum_wmma") catch null else null;
+        const gemm_plain8_wmma = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_wmma") catch null else null;
+        const gemm_plain8_wmma_128x128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_wmma_128x128") catch null else null;
+        const gemv_plain8_wmma_m16_sk4 = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_wmma_m16_sk4") catch null else null;
+        const gemv_plain8_wmma_m16_sk8 = if (is_rdna3) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_wmma_m16_sk8") catch null else null;
+        const moe_gemm_sorted_wmma_bm32 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm32") catch null else null;
+        const moe_gemm_sorted_wmma_bm64 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm64") catch null else null;
+        const moe_gemm_sorted_wmma_bm32_unrot128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm32_unrot128") catch null else null;
+        const moe_gemm_sorted_wmma_bm64_unrot128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm64_unrot128") catch null else null;
+        const moe_gemm_sorted_wmma_bm128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128") catch null else null;
+        const moe_gemm_sorted_wmma_bm128_unrot128 = if (is_rdna3) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128") catch null else null;
         return .{
             .decode_to_i8 = try device.getKernel(v7_mod, "hix2_v7_decode_to_i8"),
             .gemv_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemv_w4nl_perm"),
@@ -192,8 +225,24 @@ pub const Hi2V7Kernels = struct {
             .moe_gemv_pair_unrot128 = moe_gemv_pair_unrot128,
             .moe_gemm_sorted_sdot4_bm32 = moe_gemm_sorted_sdot4_bm32,
             .moe_gemm_sorted_sdot4_bm32_unrot128 = moe_gemm_sorted_sdot4_bm32_unrot128,
+            .gemm_w4nl_perm_wmma = gemm_w4nl_perm_wmma,
+            .gemm_mxfp_e2m1_k2_wmma = gemm_mxfp_e2m1_k2_wmma,
+            .gemm_mxfp_e2m1_k3_wmma = gemm_mxfp_e2m1_k3_wmma,
+            .gemm_v6_tri_wmma = gemm_v6_tri_wmma,
+            .gemm_v6_p3sum_wmma = gemm_v6_p3sum_wmma,
+            .gemm_plain8_wmma = gemm_plain8_wmma,
+            .gemm_plain8_wmma_128x128 = gemm_plain8_wmma_128x128,
+            .gemv_plain8_wmma_m16_sk4 = gemv_plain8_wmma_m16_sk4,
+            .gemv_plain8_wmma_m16_sk8 = gemv_plain8_wmma_m16_sk8,
+            .moe_gemm_sorted_wmma_bm32 = moe_gemm_sorted_wmma_bm32,
+            .moe_gemm_sorted_wmma_bm64 = moe_gemm_sorted_wmma_bm64,
+            .moe_gemm_sorted_wmma_bm32_unrot128 = moe_gemm_sorted_wmma_bm32_unrot128,
+            .moe_gemm_sorted_wmma_bm64_unrot128 = moe_gemm_sorted_wmma_bm64_unrot128,
+            .moe_gemm_sorted_wmma_bm128 = moe_gemm_sorted_wmma_bm128,
+            .moe_gemm_sorted_wmma_bm128_unrot128 = moe_gemm_sorted_wmma_bm128_unrot128,
             .dev_idx = dev_idx,
             .is_metal = is_metal,
+            .is_rdna3 = is_rdna3,
         };
     }
 };
@@ -937,10 +986,30 @@ pub fn launchMatmulWithScratch(
             (mat.rows % 16) == 0 and
             (mat.cols % 16) == 0 and
             x_stride == mat.cols;
+        const use_p8_128x128 = (k.is_rdna3 and p8_fast_ok and mc >= 128 and mat.rows >= 128 and (mat.cols & 63) == 0 and k.gemm_plain8_wmma_128x128 != null);
+        const wmma_kd: ?hal.KernelDesc = if (k.is_rdna3 and mc >= 16 and mat.uniform_cid != hi2_v7.V7_DRAFT_U2_CODE_ID) switch (mat.uniform_cid) {
+            5, 6, 9, 10 => k.gemm_v6_tri_wmma,
+            17, 18, 38 => k.gemm_v6_p3sum_wmma,
+            abi.HIX2_HI2V7_CID_PLAIN8 => if (use_p8_128x128) k.gemm_plain8_wmma_128x128 else k.gemm_plain8_wmma,
+            hi2_v7.V7_W4NL_PERM_CODE_ID => k.gemm_w4nl_perm_wmma,
+            hi2_v7.V7_MXFP_E2M1_K2_CODE_ID => k.gemm_mxfp_e2m1_k2_wmma,
+            hi2_v7.V7_MXFP_E2M1_K3_CODE_ID => k.gemm_mxfp_e2m1_k3_wmma,
+            else => null,
+        } else null;
+
         var kd: hal.KernelDesc = undefined;
         var grid: [3]u32 = undefined;
         var block: [3]u32 = undefined;
-        if (p8_fast_ok and mc >= 16 and (mat.rows % 64) == 0 and (mat.cols % 64) == 0 and k.gemm_plain8_sdot4_bm64_bn64 != null) {
+        if (wmma_kd) |wk| {
+            kd = wk;
+            if (use_p8_128x128) {
+                grid = .{ (mat.rows + 127) / 128, (mc + 127) / 128, 1 };
+                block = .{ 512, 1, 1 };
+            } else {
+                grid = .{ (mat.rows + 127) / 128, (mc + 63) / 64, 1 };
+                block = .{ 256, 1, 1 };
+            }
+        } else if (p8_fast_ok and mc >= 16 and (mat.rows % 64) == 0 and (mat.cols % 64) == 0 and k.gemm_plain8_sdot4_bm64_bn64 != null) {
             kd = k.gemm_plain8_sdot4_bm64_bn64.?;
             grid = .{ (mat.rows + 63) / 64, (mc + 63) / 64, 1 };
             block = .{ 256, 1, 1 };
@@ -959,6 +1028,16 @@ pub fn launchMatmulWithScratch(
                 block = .{ 32, 1, 1 };
             }
             grid = .{ mat.rows / 16, 1, 1 };
+        } else if (k.is_rdna3 and p8_fast_ok and mc >= 2 and mc <= 16 and (k.gemv_plain8_wmma_m16_sk8 != null or k.gemv_plain8_wmma_m16_sk4 != null)) {
+            if (k.gemv_plain8_wmma_m16_sk8) |sk8| {
+                kd = sk8;
+                grid = .{ mat.rows / 16, (mc + 15) / 16, 1 };
+                block = .{ 256, 1, 1 };
+            } else {
+                kd = k.gemv_plain8_wmma_m16_sk4.?;
+                grid = .{ mat.rows / 16, (mc + 15) / 16, 1 };
+                block = .{ 128, 1, 1 };
+            }
         } else if (p8_fast_ok and mc >= 2 and mc <= 15 and (k.gemv_plain8_sk4_m4 != null or k.gemv_plain8_sk4_m8 != null)) {
             if (mc <= 4 and k.gemv_plain8_sk4_m4 != null) {
                 kd = k.gemv_plain8_sk4_m4.?;

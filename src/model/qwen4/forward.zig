@@ -2663,15 +2663,23 @@ fn submitRoutedMoeHi2V7Grouped(
     const e2_list = lw.moe.v7_w2.?;
     const n_exp: u32 = @intCast(e13_list.len);
 
-    // Token-sorted grouped sdot4 Wave32 prefill (gfx1030/gfx1100) for M>=16 batches.
+    // Token-sorted grouped prefill: RDNA3 uses WMMA_i8 (BM=32/64/128), RDNA2 uses Wave32 sdot4 (BM=32).
     // Reuses Hix2Qwen4Hi2V7MoeGemmArgs & qwen4_moe sort_hist/sort_scatter cleanly.
+    const want_sorted_wmma = kv7.is_rdna3 and
+        m_tokens >= 16 and pairs >= 64 and
+        n_exp <= 512 and
+        ((2 * inter) % 128) == 0 and (H % 128) == 0 and
+        kv7.moe_gemm_sorted_wmma_bm32 != null and
+        kv7.moe_gemm_sorted_wmma_bm64 != null and
+        kv7.moe_gemm_sorted_wmma_bm32_unrot128 != null and
+        kv7.moe_gemm_sorted_wmma_bm64_unrot128 != null;
     const want_sorted_sdot4 = !kv7.is_metal and
         m_tokens >= 16 and pairs >= 64 and
         n_exp <= 512 and
         ((2 * inter) % 128) == 0 and (H % 128) == 0 and
         kv7.moe_gemm_sorted_sdot4_bm32 != null and
         kv7.moe_gemm_sorted_sdot4_bm32_unrot128 != null;
-    if (want_sorted_sdot4) {
+    if (want_sorted_wmma or want_sorted_sdot4) {
         var sorted_ok = true;
         var uniform_w13_fwht = true;
         var ref_rot_in: u16 = 0;
@@ -2703,7 +2711,11 @@ fn submitRoutedMoeHi2V7Grouped(
             }
         }
         if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0) {
-            const tile_bm: u32 = 32;
+            const can_bm128 = (want_sorted_wmma and pairs >= 24576 and kv7.moe_gemm_sorted_wmma_bm128 != null and kv7.moe_gemm_sorted_wmma_bm128_unrot128 != null);
+            const tile_bm: u32 = if (want_sorted_wmma)
+                (if (can_bm128) 128 else if (pairs >= 12288) 64 else 32)
+            else
+                32;
             const is_ep = rk.w.sh.moe_ep;
             const ep_bits: u32 = if (is_ep)
                 ((@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16))
@@ -2749,6 +2761,12 @@ fn submitRoutedMoeHi2V7Grouped(
 
             const eff_exp: u32 = if (is_ep) rk.w.sh.n_routed_experts_local else n_exp;
             const moe_grid_y: u32 = types.moeMaxCtas(pairs, eff_exp, tile_bm);
+            const k_w13_sorted = if (want_sorted_wmma)
+                (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64.? else kv7.moe_gemm_sorted_wmma_bm32.?)
+            else
+                kv7.moe_gemm_sorted_sdot4_bm32.?;
+            const moe_block_t_w13: u32 = if (want_sorted_wmma and tile_bm >= 64) 512 else 256;
+            const moe_block_t_w2: u32 = if (want_sorted_wmma and tile_bm == 128) 512 else 256;
             const w13_mm = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -2767,7 +2785,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 .flags = ep_bits,
                 .r_total = 2 * inter,
             };
-            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_sorted_sdot4_bm32.?, .{ (2 * inter) / 128, moe_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_mm), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, k_w13_sorted, .{ (2 * inter) / 128, moe_grid_y, 1 }, .{ moe_block_t_w13, 1, 1 }, 0, std.mem.asBytes(&w13_mm), null, q_pipe);
 
             const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
                 .x_va = rk.scratch.gu.va,
@@ -2802,7 +2820,11 @@ fn submitRoutedMoeHi2V7Grouped(
                 .flags = ep_bits,
                 .r_total = H,
             };
-            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_sorted_sdot4_bm32_unrot128.?, .{ H / 128, moe_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, q_pipe);
+            const k_w2_sorted = if (want_sorted_wmma)
+                (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128_unrot128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64_unrot128.? else kv7.moe_gemm_sorted_wmma_bm32_unrot128.?)
+            else
+                kv7.moe_gemm_sorted_sdot4_bm32_unrot128.?;
+            try self.device.submitKernelEx(rk.q, k_w2_sorted, .{ H / 128, moe_grid_y, 1 }, .{ moe_block_t_w2, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, q_pipe);
             return;
         }
     }
@@ -4348,8 +4370,50 @@ pub fn submitQsaAttnPrefillRes(
     const D: u32 = mc.head_dim;
     const i_comp: u32 = mc.indexer_compress_ratio;
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
-    const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0);
+    const is_rdna3_sparse_i8: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000 and
+        (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) != 0 and
+        self.cfg.kv_mode == .int8_per32);
     const gqa: u32 = if (h_kv > 0) h_q / h_kv else 0;
+    // On RDNA3 sparse int8_per32 (gqa=8, D=256, R=4, non-split, non-bidir, resident),
+    // br1_wmma (tile_q=1) eliminates 4-row random top-512 union waste (1.42x faster than br4, 3.92x faster than bm16).
+    if (is_rdna3_sparse_i8 and
+        n_splits == 1 and
+        kv_res_va == 0 and
+        gqa == 8 and
+        D == 256 and
+        i_comp == 4 and
+        (use_sparse_i & abi.HIX2_QSA_ATTN_BIDIR_BIT) == 0 and
+        rk.k.qsa_attn_prefill_br1_wmma != null)
+    {
+        const qaa = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = rk.scratch.qsa_q.va + tok_off * @as(u64, h_q * D) * 2,
+            .gate_va = rk.scratch.qsa_gate.va + tok_off * @as(u64, h_q * D) * 2,
+            .kv_pool_va = kv_pool_va,
+            .block_table_va = block_table_va,
+            .sel_blocks_va = sel_blocks_va,
+            .sel_counts_va = sel_counts_va,
+            .out_va = rk.scratch.qsa_attn_out.va + tok_off * @as(u64, h_q * D) * 2,
+            .m_tokens = m_tokens,
+            .pos_start = pos_start,
+            .seq_len_total = seq_len_total,
+            .num_q_heads = h_q,
+            .num_kv_heads = h_kv,
+            .head_dim = D,
+            .block_size = 16,
+            .compress_ratio = i_comp,
+            .max_sel_blocks = max_sel,
+            .use_sparse = use_sparse_i,
+            .attn_scale = attn_scale_qsa,
+            .kv_mode = @backingInt(self.cfg.kv_mode),
+            .kv_res_va = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_prefill_br1_wmma.?, .{ m_tokens, h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+        return;
+    }
+
+    // On RDNA3 sparse int8_per32, bm16 (tile_q=16) unions 16 queries' random top-512 blocks
+    // (2.76x slower than br4 tile_q=4 at seq=34K; contig is within 6%).
+    const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0) and !is_rdna3_sparse_i8;
     const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 8);
     const p1_chunk_br: u32 = if (gqa <= 4) 8 else 32 / gqa;
     const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else if (is_rdna2_p1) p1_chunk_br else 8) else 4;

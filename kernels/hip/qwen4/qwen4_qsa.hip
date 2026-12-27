@@ -574,9 +574,12 @@ void hix2_qwen4_qsa_idx_topk_select(Hix2Qwen4QsaIdxTopkArgs args) {
     hix2_qsa_idx_topk_select_impl(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 2)
-void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
-#if defined(HIX2_RDNA3)
+template <bool HasWmma>
+__device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwen4QsaAttnArgs args) {
+    if constexpr (!HasWmma) {
+        (void)args;
+        return;
+    } else {
     const uint32_t t = blockIdx.x;
     const uint32_t kh = blockIdx.y;
     if (t >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
@@ -608,10 +611,19 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
     using br1_i32x8 = int32_t __attribute__((ext_vector_type(8)));
     using br1_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
     auto br1_wmma = [](br1_f16x16 a, br1_f16x16 b, br1_f32x8 c) -> br1_f32x8 {
-        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (HasWmma) return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+        (void)a; (void)b;
+        return c;
     };
+    auto br1_wmma_row = [](int lane_i, int i) -> int { return (i << 1) | (lane_i >> 4); };
     auto br1_wmma_i8 = [](br1_i32x4 a, br1_i32x4 b, br1_i32x8 c) -> br1_i32x8 {
-        return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (HasWmma) return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#endif
+        (void)a; (void)b;
+        return c;
     };
     auto br1_pack16 = [](br1_u32x4 lo, br1_u32x4 hi) -> br1_f16x16 {
         uint32_t tmp[8] = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
@@ -778,7 +790,7 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
             const float kzp = __half2float(*reinterpret_cast<const __half*>(&kzp_h));
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const uint32_t gr = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+                const uint32_t gr = static_cast<uint32_t>(br1_wmma_row(static_cast<int>(lane), e));
                 if (gr < 8u) {
                     const uint32_t g_idx = wave * 2u + static_cast<uint32_t>(grp);
                     s_part[e] += static_cast<float>(a[e]) * (sQsc[gr][g_idx] * ksc) + sQsum[gr][g_idx] * kzp;
@@ -787,7 +799,7 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
         }
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            const uint32_t gr = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+            const uint32_t gr = static_cast<uint32_t>(br1_wmma_row(static_cast<int>(lane), e));
             if (gr < 8u) sSc[wave][gr][col] = s_part[e];
         }
         __syncthreads();
@@ -827,7 +839,7 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
 
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            const uint32_t g = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+            const uint32_t g = static_cast<uint32_t>(br1_wmma_row(static_cast<int>(lane), e));
             if (g < 8u) {
                 const float c = sCorr[g];
                 o0[e] *= c; o1[e] *= c; o2[e] *= c; o3[e] *= c;
@@ -866,7 +878,7 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
         const uint32_t d = d_base + static_cast<uint32_t>(sub) * 16u + col;
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            const uint32_t g = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), e));
+            const uint32_t g = static_cast<uint32_t>(br1_wmma_row(static_cast<int>(lane), e));
             if (g < 8u) {
                 const uint64_t off = (static_cast<uint64_t>(t) * h_q + kh * 8u + g) * 256ull + d;
                 const float inv_l = (sLrun[g] > 0.0f) ? __builtin_amdgcn_rcpf(sLrun[g]) : 0.0f;
@@ -881,9 +893,13 @@ void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
             }
         }
     }
-#else
-    (void)args;
-#endif
+    } // if constexpr (HasWmma)
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_qwen4_qsa_attn_prefill_br1_wmma_f16(Hix2Qwen4QsaAttnArgs args) {
+    qwen4_qsa_attn_prefill_br1_wmma_f16_impl<
+        hix2_kir::kTargetArch.has_wmma_i8 && hix2_kir::kTargetArch.has_wmma_f16>(args);
 }
 
 extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2)
