@@ -313,6 +313,12 @@ jobs:
           #print axioms Hix2Formal.CodecLayout.wpad20_row_aligned16
           #print axioms Hix2Formal.CodecLayout.wpad20_tiled_idx_in_bounds
           #print axioms Hix2Formal.CodecLayout.wpad20_tiled_idx_injective
+          #print axioms Hix2Formal.CodecLayout.w4a4_staging_range_safe
+          #print axioms Hix2Formal.CodecLayout.w4a4_staging_range_injective
+          #print axioms Hix2Formal.CodecLayout.wpad17_staging_constants
+          #print axioms Hix2Formal.CodecLayout.wpad20_staging_constants
+          #print axioms Hix2Formal.CodecLayout.wpad17_bm64_bn128_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad20_bm64_bn128_bounds
           EOF
           python3 - <<'PY'
           import re, sys

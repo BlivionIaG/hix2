@@ -734,4 +734,68 @@ theorem wpad20_tiled_idx_injective {tile1 tile2 row1 row2 word1 word2 : Nat}
     tile1 = tile2 ∧ row1 = row2 ∧ word1 = word2 :=
   w4a4_lds_tiled_idx_injective hRow1 hRow2 hWord1 hWord2 hEq
 
+/-! ### 4c. `hix2_w4a4_gemm_64x128` Staging Address Ranges (`BM=64` `sa`, `BN=128` `sw`) -/
+
+/-- Activation staging row count `BM = 64` (`sa[BM * APAD]` in `hix2_w4a4_gemm_64x128`). -/
+def w4a4BM : Nat := 64
+
+/-- Weight staging row count `BN = 128` (`sw[BN * WPAD]` in `hix2_w4a4_gemm_64x128`). -/
+def w4a4BN : Nat := 128
+
+/-- Parameterized staging bounds and injectivity for any `nRows × wpad` array (`sa` or `sw`). -/
+theorem w4a4_staging_range_safe {nRows wpad row word : Nat}
+    (hRow : row < nRows) (hWord : word < wpad) :
+    w4a4LdsIdx wpad row word < w4a4LdsTileWords nRows wpad ∧
+    w4a4LdsIdx wpad row word * 4 < w4a4LdsTileBytes nRows wpad := by
+  have hW : w4a4LdsIdx wpad row word < w4a4LdsTileWords nRows wpad :=
+    w4a4_lds_idx_in_bounds hRow hWord
+  unfold w4a4LdsTileWords at hW
+  unfold w4a4LdsTileWords w4a4LdsTileBytes
+  exact ⟨hW, by omega⟩
+
+theorem w4a4_staging_range_injective {wpad row1 row2 word1 word2 : Nat}
+    (hWord1 : word1 < wpad) (hWord2 : word2 < wpad)
+    (hEq : w4a4LdsIdx wpad row1 word1 = w4a4LdsIdx wpad row2 word2) :
+    row1 = row2 ∧ word1 = word2 :=
+  w4a4_lds_idx_injective hWord1 hWord2 hEq
+
+/-- Active `WPAD = 17` staging sizes for `hix2_w4a4_gemm_64x128` (`BM=64`, `BN=128`). -/
+theorem wpad17_staging_constants :
+    w4a4LdsTileWords w4a4BM wpad17 = 1088 ∧
+    w4a4LdsTileBytes w4a4BM wpad17 = 4352 ∧
+    w4a4LdsTileWords w4a4BN wpad17 = 2176 ∧
+    w4a4LdsTileBytes w4a4BN wpad17 = 8704 ∧
+    w4a4LdsTileBytes w4a4BM wpad17 + w4a4LdsTileBytes w4a4BN wpad17 = 13056 ∧
+    w4a4LdsTileBytes w4a4BM wpad17 + w4a4LdsTileBytes w4a4BN wpad17 ≤ lds32KiBBytes := by
+  decide
+
+/-- Upcoming RDNA3 `WPAD = 20` staging sizes for `hix2_w4a4_gemm_64x128` (`BM=64`, `BN=128`). -/
+theorem wpad20_staging_constants :
+    w4a4LdsTileWords w4a4BM wpad20 = 1280 ∧
+    w4a4LdsTileBytes w4a4BM wpad20 = 5120 ∧
+    w4a4LdsTileWords w4a4BN wpad20 = 2560 ∧
+    w4a4LdsTileBytes w4a4BN wpad20 = 10240 ∧
+    w4a4LdsTileBytes w4a4BM wpad20 + w4a4LdsTileBytes w4a4BN wpad20 = 15360 ∧
+    w4a4LdsTileBytes w4a4BM wpad20 + w4a4LdsTileBytes w4a4BN wpad20 ≤ lds32KiBBytes := by
+  decide
+
+/-- Bounds and injectivity for `sa[BM * WPAD]` and `sw[BN * WPAD]` across both `WPAD = 17` and `WPAD = 20`. -/
+theorem wpad17_bm64_bn128_bounds {rowA wordA rowB wordB : Nat}
+    (hrA : rowA < w4a4BM) (hwA : wordA < wpad17)
+    (hrB : rowB < w4a4BN) (hwB : wordB < wpad17) :
+    wpad17Idx rowA wordA < 1088 ∧ wpad17Idx rowA wordA * 4 < 4352 ∧
+    wpad17Idx rowB wordB < 2176 ∧ wpad17Idx rowB wordB * 4 < 8704 := by
+  have ⟨hA1, hA2⟩ := w4a4_staging_range_safe hrA hwA
+  have ⟨hB1, hB2⟩ := w4a4_staging_range_safe hrB hwB
+  exact ⟨hA1, hA2, hB1, hB2⟩
+
+theorem wpad20_bm64_bn128_bounds {rowA wordA rowB wordB : Nat}
+    (hrA : rowA < w4a4BM) (hwA : wordA < wpad20)
+    (hrB : rowB < w4a4BN) (hwB : wordB < wpad20) :
+    wpad20Idx rowA wordA < 1280 ∧ wpad20Idx rowA wordA * 4 < 5120 ∧
+    wpad20Idx rowB wordB < 2560 ∧ wpad20Idx rowB wordB * 4 < 10240 := by
+  have ⟨hA1, hA2⟩ := w4a4_staging_range_safe hrA hwA
+  have ⟨hB1, hB2⟩ := w4a4_staging_range_safe hrB hwB
+  exact ⟨hA1, hA2, hB1, hB2⟩
+
 end Hix2Formal.CodecLayout
