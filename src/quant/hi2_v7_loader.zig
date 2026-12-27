@@ -39,6 +39,12 @@ comptime {
     if (@sizeOf(abi.Hix2Hi2V7Desc) != 128) {
         @compileError("Hix2Hi2V7Desc must be 128 bytes");
     }
+    if (@sizeOf(abi.Hix2Hi2V7DecodeI4Args) != 48) {
+        @compileError("Hix2Hi2V7DecodeI4Args must be 48 bytes");
+    }
+    if (@sizeOf(abi.Hix2Hi2V7StripOutliersArgs) != 48) {
+        @compileError("Hix2Hi2V7StripOutliersArgs must be 48 bytes");
+    }
 }
 
 /// Returns true for codec IDs implemented directly in `hi2_v7.hsaco` / `hi2_v7.metallib`.
@@ -82,6 +88,10 @@ pub const Hi2V7Kernels = struct {
     fwht_quant_i8: hal.KernelDesc,
     unrot_out_128: ?hal.KernelDesc = null,
     f32_to_f16: ?hal.KernelDesc = null,
+    decode_to_i4_g32: ?hal.KernelDesc = null,
+    strip_outliers: ?hal.KernelDesc = null,
+    w4a4_pack_act: ?hal.KernelDesc = null,
+    w4a4_gemm_64x128: ?hal.KernelDesc = null,
     is_metal: bool,
 
     pub fn load(
@@ -106,6 +116,11 @@ pub const Hi2V7Kernels = struct {
         };
         const cvt_mod = device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco") catch null;
         const f32_to_f16 = if (cvt_mod) |m| device.getKernel(m, "hix2_ds41_safe_scale_f32_to_f16") catch null else null;
+        const decode_to_i4_g32 = if (!is_metal) device.getKernel(v7_mod, "hix2_hi2_v7_decode_to_i4_g32") catch null else null;
+        const strip_outliers = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_strip_outliers") catch null else null;
+        const w4_mod = if (!is_metal) device.loadHsacoFile(allocator, io, 0, hsaco_dir, "w4a4_prefill.hsaco") catch null else null;
+        const w4a4_pack_act = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_pack_act_i8_to_i4") catch null else null;
+        const w4a4_gemm_64x128 = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_gemm_64x128") catch null else null;
         return .{
             .decode_to_i8 = try device.getKernel(v7_mod, "hix2_v7_decode_to_i8"),
             .gemv_w4nl_perm = try device.getKernel(v7_mod, "hix2_v7_gemv_w4nl_perm"),
@@ -125,6 +140,10 @@ pub const Hi2V7Kernels = struct {
             .fwht_quant_i8 = fwht_quant_i8,
             .unrot_out_128 = unrot_out_128,
             .f32_to_f16 = f32_to_f16,
+            .decode_to_i4_g32 = decode_to_i4_g32,
+            .strip_outliers = strip_outliers,
+            .w4a4_pack_act = w4a4_pack_act,
+            .w4a4_gemm_64x128 = w4a4_gemm_64x128,
             .is_metal = is_metal,
         };
     }
@@ -852,6 +871,231 @@ pub fn launchMatmulWithScratch(
     }
 }
 
+/// Scratch device buffers for opt-in two-pass `HI2 v7 -> decode_to_i4_g32 -> w4a4_prefill`
+/// (strictly gated on `HIX2_W4A4_PREFILL=1`, default OFF).
+pub const W4a4Scratch = struct {
+    wq_va: u64,              // uint32[rows, cols / 8] (16B-aligned)
+    ws_va: u64,              // uint16[rows, cols / 32]
+    sumq_va: u64,            // int16[rows, cols / 32]
+    aq_va: u64,              // uint32[m_tokens, cols / 8]
+    sa_va: u64,              // float[m_tokens, cols / 32]
+    zp_va: u64,              // float[m_tokens, cols / 32]
+    x_i8_va: u64,            // int8[m_tokens, cols]
+    x_sc_va: u64,            // float[m_tokens]
+    x_clean_va: u64 = 0,     // f16[m_tokens, cols] required when mat.k_out > 0 (must != x_raw_va)
+    f32_scratch_va: u64 = 0, // optional for OUTER_SVH + rot_out==128 + !out_f32
+    f32_scratch_bytes: usize = 0,
+};
+
+/// Returns true iff opt-in `HIX2_W4A4_PREFILL=1` is enabled and `mat` satisfies W4A4 constraints.
+/// A8 (`sdot4`/`wmma_iu8`) remains the default when `w4a4_enabled == false`.
+pub fn shouldUseW4a4Prefill(mat: Hi2V7Mat, m_tokens: u32, w4a4_enabled: bool) bool {
+    if (!w4a4_enabled) return false;
+    if (m_tokens < 4) return false;
+    if (!isGpuDirectCodec(mat.uniform_cid)) return false;
+    if ((mat.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) return false;
+    if (mat.rows == 0 or (mat.rows % 16) != 0) return false;
+    if (mat.cols == 0 or (mat.cols % 64) != 0) return false;
+    return true;
+}
+
+/// Opt-in two-pass `HI2 v7 -> decode_to_i4_g32 -> w4a4_prefill` dispatch (`K_out`-protected).
+/// Strictly default OFF — callers must gate on `util.env.getW4A4Prefill()`.
+/// When `mat.k_out > 0`, zeroes Tier-1 `out_idx` columns into `scratch.x_clean_va` before FWHT +
+/// `pack_act_i8_to_i4`, then restores `sum_j x_raw[m, out_idx[j]] * out_w[r, j] * out_scale[r]`
+/// via `hix2_v7_apply_epilogue` (which also applies `qad_scale_mult` when non-OUTER_SVH).
+pub fn launchW4a4Prefill(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    mat: Hi2V7Mat,
+    x_raw_va: u64,
+    out_va: u64,
+    scratch: W4a4Scratch,
+    m_tokens: u32,
+    out_stride: u32,
+    x_raw_stride: u32,
+    out_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    if (m_tokens == 0) return;
+    if (k.is_metal) return error.UnsupportedW4a4Backend;
+    if (!isGpuDirectCodec(mat.uniform_cid)) return error.UnsupportedHi2V7Codec;
+    if ((mat.uniform_cid == 17 or mat.uniform_cid == 18 or mat.uniform_cid == 38) and
+        (mat.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0)
+    {
+        return error.UnsupportedHi2V7Cb3;
+    }
+    if (mat.rows == 0 or (mat.rows % 16) != 0 or mat.cols == 0 or (mat.cols % 64) != 0) {
+        return error.InvalidHi2V7Shape;
+    }
+    if (x_raw_stride != mat.cols) return error.UnsupportedHi2V7Stride;
+    if ((scratch.wq_va & 15) != 0) return error.UnalignedW4a4Buffer;
+
+    const outer_svh = (mat.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0;
+    try validateRotOut(mat.rot_out, mat.rows, mat.k_out, outer_svh, mat.uniform_cid);
+    const outer_svh_post_unrot = (mat.rot_out == 128 and outer_svh);
+    if (outer_svh_post_unrot and mat.post_unrot_scale_va == 0) {
+        return error.MissingOuterSvhRowScale;
+    }
+
+    const decode_i4_k = k.decode_to_i4_g32 orelse return error.MissingHi2V7Kernels;
+    const pack_act_k = k.w4a4_pack_act orelse return error.MissingW4a4Kernels;
+    const gemm_k = k.w4a4_gemm_64x128 orelse return error.MissingW4a4Kernels;
+    const strip_k_opt: ?hal.KernelDesc = if (mat.k_out > 0) blk: {
+        if (scratch.x_clean_va == 0 or scratch.x_clean_va == x_raw_va) return error.MissingHi2V7CleanScratch;
+        break :blk k.strip_outliers orelse return error.MissingHi2V7Kernels;
+    } else null;
+
+    const use_f32_scratch = (outer_svh_post_unrot and !out_f32);
+    const unrot_k_opt: ?hal.KernelDesc = if (mat.rot_out == 128)
+        k.unrot_out_128 orelse return error.MissingHi2V7Kernels
+    else
+        null;
+    const cvt_k_opt: ?hal.KernelDesc = if (use_f32_scratch) blk: {
+        if (out_stride != mat.rows) return error.UnsupportedHi2V7Stride;
+        const min_bytes = @as(usize, mat.rows) * @sizeOf(f32);
+        if (scratch.f32_scratch_va == 0 or scratch.f32_scratch_bytes < min_bytes) return error.MissingHi2V7F32Scratch;
+        break :blk k.f32_to_f16 orelse return error.MissingHi2V7Kernels;
+    } else null;
+
+    const groups: u32 = mat.cols >> 5;
+    const k_words: u32 = mat.cols >> 3;
+
+    // Decode weights once across all token chunks.
+    const dec_args = abi.Hix2Hi2V7DecodeI4Args{
+        .desc_va = mat.desc_va,
+        .wq_va = scratch.wq_va,
+        .ws_va = scratch.ws_va,
+        .sumq_va = scratch.sumq_va,
+        .r0 = 0,
+        .ns = mat.rows,
+        .flags = if (use_slc) abi.HIX2_HI2V7_USE_SLC_BIT else 0,
+        ._pad0 = 0,
+    };
+    try device.submitKernelEx(q, decode_i4_k, .{ mat.rows / 16, groups, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, opts);
+
+    const eff_out_f32 = out_f32 or use_f32_scratch;
+    const out_elem_bytes: u64 = if (out_f32) 4 else 2;
+    const max_chunk: u32 = if (use_f32_scratch)
+        @intCast(@min(@as(usize, m_tokens), scratch.f32_scratch_bytes / (@as(usize, mat.rows) * @sizeOf(f32))))
+    else
+        m_tokens;
+
+    // For draft_u2, row_scale is unused; for OUTER_SVH+rot_out=128, row_scale applies post-unrot.
+    const gemm_rs_va: u64 = if (!outer_svh_post_unrot and mat.uniform_cid != hi2_v7.V7_DRAFT_U2_CODE_ID)
+        mat.row_scale_va
+    else
+        0;
+    var gemm_flags: u32 = 0;
+    if (gemm_rs_va != 0) gemm_flags |= abi.HIX2_W4A4_FLAG_APPLY_RS;
+    if (eff_out_f32) gemm_flags |= abi.HIX2_W4A4_FLAG_OUT_F32;
+
+    const need_epilogue = (!outer_svh_post_unrot) and (mat.qad_scale_mult_va != 0 or mat.k_out > 0);
+
+    var m0: u32 = 0;
+    while (m0 < m_tokens) : (m0 += max_chunk) {
+        const mc: u32 = @min(max_chunk, m_tokens - m0);
+        const x_raw_chunk = x_raw_va + @as(u64, m0) * x_raw_stride * @sizeOf(u16);
+        const x_clean_chunk = if (mat.k_out > 0) scratch.x_clean_va + @as(u64, m0) * mat.cols * @sizeOf(u16) else 0;
+        const x_i8_chunk = scratch.x_i8_va + @as(u64, m0) * mat.cols;
+        const x_sc_chunk = scratch.x_sc_va + @as(u64, m0) * @sizeOf(f32);
+        const aq_chunk = scratch.aq_va + @as(u64, m0) * k_words * @sizeOf(u32);
+        const sa_chunk = scratch.sa_va + @as(u64, m0) * groups * @sizeOf(f32);
+        const zp_chunk = scratch.zp_va + @as(u64, m0) * groups * @sizeOf(f32);
+        const mm_out_va = if (use_f32_scratch) scratch.f32_scratch_va else out_va + @as(u64, m0) * out_stride * out_elem_bytes;
+        const mm_out_stride = if (use_f32_scratch) mat.rows else out_stride;
+
+        if (strip_k_opt) |strip_k| {
+            const strip_args = abi.Hix2Hi2V7StripOutliersArgs{
+                .x_raw_va = x_raw_chunk,
+                .x_clean_va = x_clean_chunk,
+                .out_vals_va = 0,
+                .desc_va = mat.desc_va,
+                .m_tokens = mc,
+                .x_raw_stride = x_raw_stride,
+                .flags = 0,
+                ._pad0 = 0,
+            };
+            try device.submitKernelEx(q, strip_k, .{ (mat.cols + 255) / 256, mc, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&strip_args), null, opts);
+        }
+
+        const fwht_src = if (mat.k_out > 0) x_clean_chunk else x_raw_chunk;
+        try launchFwhtQuantI8(device, q, k, fwht_src, mat.inv_col_scale_va, x_i8_chunk, x_sc_chunk, mc, mat.cols, mat.rot_in, mat.col_seed, opts);
+
+        const pack_args = abi.Hix2W4a4PackActArgs{
+            .x_i8_va = x_i8_chunk,
+            .x_sc_va = x_sc_chunk,
+            .aq_va = aq_chunk,
+            .sa_va = sa_chunk,
+            .zp_va = zp_chunk,
+            .m_tokens = mc,
+            .k_cols = mat.cols,
+        };
+        try device.submitKernelEx(q, pack_act_k, .{ mc, (mat.cols + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pack_args), null, opts);
+
+        const gemm_args = abi.Hix2W4a4GemmArgs{
+            .aq_va = aq_chunk,
+            .sa_va = sa_chunk,
+            .zp_va = zp_chunk,
+            .wq_va = scratch.wq_va,
+            .ws_va = scratch.ws_va,
+            .sumq_va = scratch.sumq_va,
+            .row_scale_va = gemm_rs_va,
+            .out_va = mm_out_va,
+            .M = mc,
+            .ns = mat.rows,
+            .K = mat.cols,
+            .out_stride = mm_out_stride,
+            .flags = gemm_flags,
+            .pad0 = 0,
+        };
+        try device.submitKernelEx(q, gemm_k, .{ (mat.rows + 127) / 128, (mc + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm_args), null, opts);
+
+        if (need_epilogue) {
+            const ep_args = abi.Hix2Hi2V7EpilogueArgs{
+                .x_raw_va = x_raw_va + @as(u64, m0) * x_raw_stride * @sizeOf(u16),
+                .desc_va = mat.desc_va,
+                .inout_va = mm_out_va,
+                .m_tokens = mc,
+                .out_stride = mm_out_stride,
+                .x_raw_stride = x_raw_stride,
+                .flags = if (eff_out_f32) abi.HIX2_HI2V7_OUT_F32_BIT else 0,
+            };
+            try device.submitKernelEx(q, k.apply_epilogue, .{ (mat.rows + 31) / 32, mc, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&ep_args), null, opts);
+        }
+
+        if (unrot_k_opt) |unrot_k| {
+            const tiles_out = mc * (mat.rows >> 7);
+            const u_args = Hix2V6UnrotOut128Args{
+                .in_va = mm_out_va,
+                .out_va = mm_out_va,
+                .row_scale_va = mat.post_unrot_scale_va,
+                .m_tokens = mc,
+                .n_cols = mat.rows,
+                .row_off = 0,
+                .seed = mat.row_seed,
+                .is_f32 = if (eff_out_f32) 1 else 0,
+                .out_stride = mm_out_stride,
+            };
+            try device.submitKernelEx(q, unrot_k, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null, opts);
+        }
+
+        if (cvt_k_opt) |cvt_k| {
+            const cvt_args = abi.Hix2Ds41SafeScaleF32ToF16Args{
+                .src_va = scratch.f32_scratch_va,
+                .dst_va = out_va + @as(u64, m0) * out_stride * @sizeOf(u16),
+                .m_tokens = mc,
+                .row_elems = mat.rows,
+                .max_abs_target = std.math.inf(f32),
+                .pad0 = 0,
+            };
+            try device.submitKernelEx(q, cvt_k, .{ mc, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cvt_args), null, opts);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host unit tests
 // ---------------------------------------------------------------------------
@@ -862,6 +1106,12 @@ const TestFakeHal = struct {
     last_matmul_args: ?abi.Hix2Hi2V7MatmulArgs = null,
     last_unrot_args: ?Hix2V6UnrotOut128Args = null,
     last_cvt_args: ?abi.Hix2Ds41SafeScaleF32ToF16Args = null,
+    last_decode_i4_args: ?abi.Hix2Hi2V7DecodeI4Args = null,
+    last_strip_args: ?abi.Hix2Hi2V7StripOutliersArgs = null,
+    last_w4a4_gemm_args: ?abi.Hix2W4a4GemmArgs = null,
+    last_epilogue_args: ?abi.Hix2Hi2V7EpilogueArgs = null,
+    order_log: [16]u8 = @splat(0),
+    order_len: usize = 0,
 
     fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
         const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
@@ -901,14 +1151,34 @@ const TestFakeHal = struct {
     fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
         unreachable;
     }
-    fn submitKernelEx(ctx: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, kernarg_bytes: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+    fn submitKernelEx(ctx: *anyopaque, _: hal.QueueHandle, kd: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, kernarg_bytes: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
         const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
         self.submit_count += 1;
+        if (self.order_len < self.order_log.len) {
+            self.order_log[self.order_len] = @truncate(kd.symbol_ptr);
+            self.order_len += 1;
+        }
         if (kernarg_bytes.len == @sizeOf(abi.Hix2Hi2V7MatmulArgs)) {
             var a: abi.Hix2Hi2V7MatmulArgs = undefined;
             @memcpy(std.mem.asBytes(&a), kernarg_bytes);
             self.last_matmul_args = a;
-        } else if (kernarg_bytes.len == @sizeOf(Hix2V6UnrotOut128Args)) {
+        } else if (kernarg_bytes.len == @sizeOf(abi.Hix2Hi2V7DecodeI4Args) and kd.symbol_ptr == 11) {
+            var d: abi.Hix2Hi2V7DecodeI4Args = undefined;
+            @memcpy(std.mem.asBytes(&d), kernarg_bytes);
+            self.last_decode_i4_args = d;
+        } else if (kernarg_bytes.len == @sizeOf(abi.Hix2Hi2V7StripOutliersArgs) and kd.symbol_ptr == 12) {
+            var s: abi.Hix2Hi2V7StripOutliersArgs = undefined;
+            @memcpy(std.mem.asBytes(&s), kernarg_bytes);
+            self.last_strip_args = s;
+        } else if (kernarg_bytes.len == @sizeOf(abi.Hix2W4a4GemmArgs)) {
+            var g: abi.Hix2W4a4GemmArgs = undefined;
+            @memcpy(std.mem.asBytes(&g), kernarg_bytes);
+            self.last_w4a4_gemm_args = g;
+        } else if (kernarg_bytes.len == @sizeOf(abi.Hix2Hi2V7EpilogueArgs)) {
+            var e: abi.Hix2Hi2V7EpilogueArgs = undefined;
+            @memcpy(std.mem.asBytes(&e), kernarg_bytes);
+            self.last_epilogue_args = e;
+        } else if (kernarg_bytes.len == @sizeOf(Hix2V6UnrotOut128Args) and kd.symbol_ptr != 13 and kd.symbol_ptr != 15) {
             var u: Hix2V6UnrotOut128Args = undefined;
             @memcpy(std.mem.asBytes(&u), kernarg_bytes);
             self.last_unrot_args = u;
@@ -1372,4 +1642,116 @@ test "uploadHi2V7Blob and launchMatmul apply OUTER_SVH row scales after unrot_ou
         error.UnsupportedHi2V7Rotation,
         uploadHi2V7Blob(fake.device(), &arena, bad_draft, .{ .draft_scale = &ds, .draft_zp = &dz }, rows, cols),
     );
+}
+
+test "launchW4a4Prefill dispatches K_out strip, decode_i4, w4a4_gemm, epilogue, and draft_u2/OUTER_SVH scale guards" {
+    const a = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 128;
+
+    const mkKd = struct {
+        fn make(id: u64) hal.KernelDesc {
+            return .{ .module_idx = 0, .symbol_ptr = id, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+        }
+    }.make;
+
+    const k = Hi2V7Kernels{
+        .decode_to_i8 = mkKd(1),
+        .gemv_w4nl_perm = mkKd(2),
+        .gemv_mxfp_e2m1_k2 = mkKd(3),
+        .gemv_mxfp_e2m1_k3 = mkKd(4),
+        .gemv_draft_u2 = mkKd(5),
+        .gemv_v6_tri = mkKd(6),
+        .gemv_v6_p3sum = mkKd(7),
+        .gemv_plain8 = mkKd(8),
+        .gemm_w4nl_perm = mkKd(9),
+        .gemm_mxfp_e2m1_k2 = mkKd(10),
+        .gemm_mxfp_e2m1_k3 = mkKd(10),
+        .gemm_v6_tri = mkKd(10),
+        .gemm_v6_p3sum = mkKd(10),
+        .gemm_plain8 = mkKd(10),
+        .apply_epilogue = mkKd(16),
+        .fwht_quant_i8 = mkKd(13),
+        .unrot_out_128 = mkKd(17),
+        .f32_to_f16 = mkKd(18),
+        .decode_to_i4_g32 = mkKd(11),
+        .strip_outliers = mkKd(12),
+        .w4a4_pack_act = mkKd(14),
+        .w4a4_gemm_64x128 = mkKd(15),
+        .is_metal = false,
+    };
+
+    var backing: [16 * 1024]u8 align(256) = @splat(0);
+    var fake = TestFakeHal{ .mem = &backing };
+    const scratch = W4a4Scratch{
+        .wq_va = 0x1000_0000,
+        .ws_va = 0x1001_0000,
+        .sumq_va = 0x1002_0000,
+        .aq_va = 0x1003_0000,
+        .sa_va = 0x1004_0000,
+        .zp_va = 0x1005_0000,
+        .x_i8_va = 0x1006_0000,
+        .x_sc_va = 0x1007_0000,
+        .x_clean_va = 0x1008_0000,
+        .f32_scratch_va = 0x1009_0000,
+        .f32_scratch_bytes = rows * @sizeOf(f32),
+    };
+
+    const mat = Hi2V7Mat{
+        .desc_va = 0x2000_0000,
+        .codes_va = 0x2001_0000,
+        .row_scale_va = 0x2002_0000,
+        .qad_scale_mult_va = 0x2003_0000,
+        .rows = rows,
+        .cols = cols,
+        .n_words = 32,
+        .flags = abi.HIX2_HI2V7_FLAG_HAS_OUTLIER_STRIP | abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 4,
+        .uniform_cid = hi2_v7.V7_W4NL_PERM_CODE_ID,
+        .col_seed = hi2_v7.SEED_COL,
+        .row_seed = hi2_v7.SEED_ROW_V6,
+    };
+
+    // 1. K_out > 0 requires separate x_clean_va.
+    var bad_sc = scratch;
+    bad_sc.x_clean_va = 0;
+    try std.testing.expectError(
+        error.MissingHi2V7CleanScratch,
+        launchW4a4Prefill(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, bad_sc, 8, rows, cols, false, true, .{}),
+    );
+
+    // 2. Full K_out-protected sequence: decode_i4(11), strip(12), fwht(13), pack_act(14), gemm(15), epilogue(16).
+    fake.submit_count = 0;
+    fake.order_len = 0;
+    try launchW4a4Prefill(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, scratch, 8, rows, cols, false, true, .{});
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 11, 12, 13, 14, 15, 16 }, fake.order_log[0..fake.order_len]);
+    try std.testing.expectEqual(mat.row_scale_va, fake.last_w4a4_gemm_args.?.row_scale_va);
+    try std.testing.expectEqual(abi.HIX2_W4A4_FLAG_APPLY_RS, fake.last_w4a4_gemm_args.?.flags);
+    try std.testing.expectEqual(@as(u64, 0x3000_0000), fake.last_epilogue_args.?.x_raw_va);
+
+    // 3. draft_u2 must NOT apply row_scale in w4a4_gemm.
+    fake.order_len = 0;
+    var mat_draft = mat;
+    mat_draft.uniform_cid = hi2_v7.V7_DRAFT_U2_CODE_ID;
+    mat_draft.k_out = 0;
+    try launchW4a4Prefill(fake.device(), undefined, k, mat_draft, 0x3000_0000, 0x4000_0000, scratch, 8, rows, cols, true, true, .{});
+    try std.testing.expectEqual(@as(u64, 0), fake.last_w4a4_gemm_args.?.row_scale_va);
+    try std.testing.expectEqual(abi.HIX2_W4A4_FLAG_OUT_F32, fake.last_w4a4_gemm_args.?.flags);
+
+    // 4. OUTER_SVH + rot_out=128 + !out_f32: decode once, zero row_scale in gemm, chunked unrot+cvt.
+    fake.order_len = 0;
+    var mat_outer = mat;
+    mat_outer.k_out = 0;
+    mat_outer.rot_out = 128;
+    mat_outer.flags = abi.HIX2_HI2V7_FLAG_OUTER_SVH;
+    mat_outer.qad_scale_mult_va = 0;
+    mat_outer.post_unrot_scale_va = 0x5000_0000;
+    try launchW4a4Prefill(fake.device(), undefined, k, mat_outer, 0x3000_0000, 0x4000_0000, scratch, 2, rows, cols, false, true, .{});
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 11, 13, 14, 15, 17, 18, 13, 14, 15, 17, 18 }, fake.order_log[0..fake.order_len]);
+    try std.testing.expectEqual(@as(u64, 0), fake.last_w4a4_gemm_args.?.row_scale_va);
+    try std.testing.expectEqual(mat_outer.post_unrot_scale_va, fake.last_unrot_args.?.row_scale_va);
+    _ = a;
 }
