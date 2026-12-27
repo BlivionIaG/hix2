@@ -316,13 +316,13 @@ pub const RankCtx = struct {
     idx_tk: arena_mod.VramSlice = undefined,
     idx_head_w: arena_mod.VramSlice = undefined,
     idx_scores: arena_mod.VramSlice = undefined,
-    idx_grp_pos3d: arena_mod.VramSlice = undefined,
+    idx_grp_pos3d: [hy_cfg.MAX_LAYERS]arena_mod.VramSlice = undefined,
     last_prenorm_h: arena_mod.VramSlice = undefined,
     dfly_target_topk: [hy_cfg.MAX_DFLY_LAYERS]arena_mod.VramSlice = undefined,
     dfly_blocks: arena_mod.VramSlice = undefined,
     dfly_eh_in: arena_mod.VramSlice = undefined,
     dfly_fused: arena_mod.VramSlice = undefined,
-    dfly_indices_i32: arena_mod.VramSlice = undefined,
+    dfly_indices_i32: [hy_cfg.MAX_DFLY_LAYERS]arena_mod.VramSlice = undefined,
     dfly_prev_tok: arena_mod.VramSlice = undefined,
     dfly_prev_emb: arena_mod.VramSlice = undefined,
     dfly_lc_h: arena_mod.VramSlice = undefined,
@@ -422,8 +422,9 @@ pub const Hy41Runtime = struct {
             mb * cfg.index_n_heads * cfg.index_head_dim * 4 +
             sparse_n * (mb + cfg.compress_ratio) * cfg.index_head_dim * 2 +
             mb * ((max_seq_len + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4 +
+            sparse_n * 3 * ((mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1) * 4 +
             hy_cfg.MAX_DFLY_LAYERS * mb * cfg.candidate_topk * 4 +
-            hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4 +
+            hy_cfg.MAX_DFLY_LAYERS * hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4 +
             96 * 1024 * 1024;
     }
 
@@ -616,9 +617,9 @@ pub const Hy41Runtime = struct {
             rc.idx_tk = try rc.scratch_arena.alloc(mb * cfg.index_head_dim * 2, 256);
             rc.idx_head_w = try rc.scratch_arena.alloc(mb * cfg.index_n_heads * 2, 256);
             rc.idx_scores = try rc.scratch_arena.alloc(mb * ((@as(usize, max_seq_len) + cfg.compress_ratio - 1) / cfg.compress_ratio) * 4, 256);
-            rc.idx_grp_pos3d = try rc.scratch_arena.alloc(3 * ((mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1) * 4, 256);
             for (0..cfg.num_hidden_layers) |li| {
                 if (cfg.isSparseLayer(li)) {
+                    rc.idx_grp_pos3d[li] = try rc.scratch_arena.alloc(3 * ((mb + cfg.compress_ratio - 1) / cfg.compress_ratio + 1) * 4, 256);
                     rc.idx_recent[li] = try rc.scratch_arena.alloc((mb + cfg.compress_ratio) * cfg.index_head_dim * 2, 256);
                     rc.idx_tail[li] = try rc.scratch_arena.alloc(cfg.compress_ratio * cfg.index_head_dim * 2, 256);
                 }
@@ -630,7 +631,9 @@ pub const Hy41Runtime = struct {
             rc.dfly_blocks = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * H * 2, 256);
             rc.dfly_eh_in = try rc.scratch_arena.alloc(2 * H * 2, 256);
             rc.dfly_fused = try rc.scratch_arena.alloc(H * 2, 256);
-            rc.dfly_indices_i32 = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4, 256);
+            for (0..cfg.dfly.num_hidden_layers) |dl| {
+                rc.dfly_indices_i32[dl] = try rc.scratch_arena.alloc(hy_dfly.MAX_SPEC_TOKENS * dfly_key_cap * 4, 256);
+            }
             rc.dfly_prev_tok = try rc.scratch_arena.alloc(4, 256);
             rc.dfly_prev_emb = try rc.scratch_arena.alloc(H * 2, 256);
             rc.dfly_lc_h = try rc.scratch_arena.alloc(H * 2, 256);
@@ -731,12 +734,11 @@ pub const Hy41Runtime = struct {
             self.ar_in_vas[ri] = va;
             self.ar_out_vas[ri] = va;
         }
-        try self.tp_group.allReduceF16(
+        try self.tp_group.allReduceF16Async(
             self.ar_in_vas[0..self.ranks.len],
             self.ar_out_vas[0..self.ranks.len],
             n_elems,
             self.ar_queues[0..self.ranks.len],
-            self.ar_sigs[0..self.ranks.len],
         );
     }
 
@@ -747,12 +749,11 @@ pub const Hy41Runtime = struct {
             self.ar_in_vas[ri] = va;
             self.ar_out_vas[ri] = va;
         }
-        try self.tp_group.allReduceF32(
+        try self.tp_group.allReduceF32Async(
             self.ar_in_vas[0..self.ranks.len],
             self.ar_out_vas[0..self.ranks.len],
             n_elems,
             self.ar_queues[0..self.ranks.len],
-            self.ar_sigs[0..self.ranks.len],
         );
     }
 
@@ -1082,10 +1083,10 @@ pub const Hy41Runtime = struct {
                 self.idx_grp_pos3d_host[1 * ng + g] = gp;
                 self.idx_grp_pos3d_host[2 * ng + g] = gp;
             }
-            try self.device.copyH2D(rc.scratch_arena.buf, rc.idx_grp_pos3d.offset, std.mem.sliceAsBytes(self.idx_grp_pos3d_host[0 .. 3 * ng]));
+            try self.device.copyH2D(rc.scratch_arena.buf, rc.idx_grp_pos3d[li].offset, std.mem.sliceAsBytes(self.idx_grp_pos3d_host[0 .. 3 * ng]));
             const mk = hy_abi.Hix2Hy41MropeArgs{
                 .x_va = grp_va,
-                .pos3d_i32_va = rc.idx_grp_pos3d.va,
+                .pos3d_i32_va = rc.idx_grp_pos3d[li].va,
                 .inv_freq_f32_va = rc.inv_freq_sparse.va,
                 .m_tokens = n_new_grps,
                 .n_heads = 1,
@@ -1442,18 +1443,17 @@ pub const Hy41Runtime = struct {
                         self.last_target_k_len[dl] = k_len;
                         self.last_target_idx_stride[dl] = @min(k_len, self.cfg.candidate_topk);
                     }
-                } else {
-                    try self.buildAndUploadIndicesTo(rc, idx_slice, false, m, pos_base, k_len);
                 }
 
                 // Absorbed Q, Sparse/SWA MLA attention with learnable sink, absorbed V + sigmoid gate.
+                // SWA uses zero-upload causal ring addressing on GPU (pad0=ring_cap, ring_start=pos_base).
                 const mla_a = hy_abi.Hix2Hy41MlaArgs{
                     .q_abs_va = rc.q_abs.va,
                     .q_nope_va = rc.q_nope.va,
                     .q_rope_va = rc.q_rope.va,
                     .kv_cache_va = rc.kv_va[li],
                     .kv_b_va = lv.kv_b_proj,
-                    .indices_i32_va = idx_slice.va,
+                    .indices_i32_va = if (is_sp) idx_slice.va else 0,
                     .sink_f32_va = lv.learnable_sink_f32,
                     .gate_va = rc.attn_gate.va,
                     .out_va = rc.attn_read.va,
@@ -1467,7 +1467,9 @@ pub const Hy41Runtime = struct {
                     .v_dim = self.cfg.v_head_dim,
                     .scale = attn_scale,
                     .is_ring = @intFromBool(!is_sp),
+                    .ring_start = if (is_sp) 0 else pos_base,
                     .kv_is_int8 = @intFromBool(self.kv_i8),
+                    .pad0 = if (is_sp) 0 else rc.kv_ring_cap[li],
                 };
                 const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
                 try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
@@ -1843,7 +1845,7 @@ pub const Hy41Runtime = struct {
             for (self.ranks) |*rc| {
                 const dv = &rc.weights.dfly.layers[dl];
                 const local_h: u32 = rc.weights.plan.local_dfly_heads;
-                try self.device.copyH2D(rc.scratch_arena.buf, rc.dfly_indices_i32.offset, std.mem.sliceAsBytes(self.dfly_idx_host[0 .. n_spec_usize * k_len_dfly]));
+                try self.device.copyH2D(rc.scratch_arena.buf, rc.dfly_indices_i32[dl].offset, std.mem.sliceAsBytes(self.dfly_idx_host[0 .. n_spec_usize * k_len_dfly]));
 
                 try self.launchRmsNorm(rc, rc.dfly_blocks.va, dv.input_ln, rc.h_norm.va, n_spec, H, self.cfg.dfly.rms_norm_eps);
                 try self.launchBf16Gemv(rc, rc.h_norm.va, dv.q_a_proj, 0, rc.q_lora.va, n_spec, self.cfg.q_lora_rank, H, 0, 0, 0);
@@ -1921,7 +1923,7 @@ pub const Hy41Runtime = struct {
                     .q_rope_va = rc.q_rope.va,
                     .kv_cache_va = rc.kv_va[tl],
                     .kv_b_va = dv.kv_b_proj,
-                    .indices_i32_va = rc.dfly_indices_i32.va,
+                    .indices_i32_va = rc.dfly_indices_i32[dl].va,
                     .sink_f32_va = dv.learnable_sink_f32,
                     .gate_va = rc.attn_gate.va,
                     .out_va = rc.attn_read.va,

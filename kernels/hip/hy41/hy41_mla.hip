@@ -122,7 +122,14 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
         ? (reinterpret_cast<G_CPTR(int32_t)>(a.indices_i32_va) + static_cast<uint64_t>(m) * a.k_len)
         : nullptr;
 
-    const uint32_t ring_base = (idx_row == nullptr && a.is_ring != 0u && a.k_len > 0u)
+    const bool causal_ring_auto = (idx_row == nullptr && a.is_ring != 0u && a.pad0 > 0u);
+    const uint32_t ring_cap = causal_ring_auto ? a.pad0 : a.k_len;
+    const uint32_t ring_cur_pos = causal_ring_auto ? (a.ring_start + m) : 0u;
+    const uint32_t ring_avail = causal_ring_auto
+        ? (((ring_cur_pos + 1u) < a.k_len) ? (ring_cur_pos + 1u) : a.k_len)
+        : a.k_len;
+    const uint32_t ring_start_pos = causal_ring_auto ? ((ring_cur_pos + 1u) - ring_avail) : 0u;
+    const uint32_t ring_base = (!causal_ring_auto && idx_row == nullptr && a.is_ring != 0u && a.k_len > 0u)
         ? ((a.ring_start < a.k_len) ? a.ring_start : (a.ring_start % a.k_len))
         : 0u;
 
@@ -151,11 +158,13 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
         const uint32_t r0 = lane * 2u;
         const uint32_t qrope_h2 = static_cast<uint32_t>(q_rope[r0]) | (static_cast<uint32_t>(q_rope[r0 + 1u]) << 16);
 
-        for (uint32_t ki = wave; ki < a.k_len; ki += 8u) {
+        for (uint32_t ki = wave; ki < ring_avail; ki += 8u) {
             int32_t phys = static_cast<int32_t>(ki);
             if (idx_row != nullptr) {
                 phys = idx_row[ki];
                 if (phys < 0) continue;
+            } else if (causal_ring_auto) {
+                phys = static_cast<int32_t>((ring_start_pos + ki) % ring_cap);
             } else if (a.is_ring != 0u && a.k_len > 0u) {
                 const uint32_t off = ring_base + ki;
                 phys = static_cast<int32_t>((off >= a.k_len) ? (off - a.k_len) : off);
@@ -213,11 +222,13 @@ void hix2_hy41_mla_sparse_attn(Hix2Hy41MlaArgs a) {
             qrope1 = (r0 + 1u < a.qk_rope) ? hix2_kir::f16_bits_to_f32(q_rope[r0 + 1u]) : 0.0f;
         }
 
-        for (uint32_t ki = wave; ki < a.k_len; ki += 8u) {
+        for (uint32_t ki = wave; ki < ring_avail; ki += 8u) {
             int32_t phys = static_cast<int32_t>(ki);
             if (idx_row != nullptr) {
                 phys = idx_row[ki];
                 if (phys < 0) continue;
+            } else if (causal_ring_auto) {
+                phys = static_cast<int32_t>((ring_start_pos + ki) % ring_cap);
             } else if (a.is_ring != 0u && a.k_len > 0u) {
                 const uint32_t off = ring_base + ki;
                 phys = static_cast<int32_t>((off >= a.k_len) ? (off - a.k_len) : off);
