@@ -23,6 +23,9 @@ const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
 const ds41_runner = @import("runner.zig");
 
+const SPOTLIGHT_MLA_KV_FP16: u32 = 0;
+const SPOTLIGHT_MLA_KV_INT8_G32: u32 = 1;
+
 pub const max_batch_slots: usize = 64;
 
 pub fn maxBatchSlotsFor(
@@ -1417,12 +1420,12 @@ pub const DeepSeek41Engine = struct {
             for (ranks, 0..) |rk, ri| {
                 const rkv = &kv.ranks[ri];
                 if (self.win_bytes > 0 and rkv.window_va != 0) {
-                    const wb = try device.allocMem(rk.dev_idx, self.win_bytes, .vram);
+                    const wb = try device.allocMem(rk.dev_idx, self.win_bytes, .device_cached);
                     self.win_bufs[ri] = wb;
                     try device.submitCopyAsync(rk.q, wb.va, rkv.window_va, self.win_bytes, null);
                 }
                 if (total_partial_bytes > 0) {
-                    const pb = try device.allocMem(rk.dev_idx, total_partial_bytes, .vram);
+                    const pb = try device.allocMem(rk.dev_idx, total_partial_bytes, .device_cached);
                     self.partial_bufs[ri] = pb;
                     for (0..self.n_partial_owners) |pi| {
                         const oi: usize = self.partial_owners[pi];
@@ -1516,9 +1519,9 @@ pub const DeepSeek41Engine = struct {
                 .n_rows = args.n_rows,
                 .n_slots = args.n_slots,
                 .kv_mode = if (args.main_kv_is_i8)
-                    abi.HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32
+                    SPOTLIGHT_MLA_KV_INT8_G32
                 else
-                    abi.HIX2_DS41_SPOTLIGHT_MLA_KV_FP16,
+                    SPOTLIGHT_MLA_KV_FP16,
                 .q_m = args.q_m,
                 .q_pos_start = args.q_pos_start,
                 .recent_pos_start = args.recent_pos_start,
@@ -2138,37 +2141,10 @@ test "deepseek41 PrefixKvSnapshot captures once and restores exact prefix KV acr
         }
     };
     var mock: Mock = .{ .alloc = a };
-    const vt: hal.DeviceHAL.VTable = .{
-        .deviceCount = undefined,
-        .totalVram = undefined,
-        .allocMem = Mock.allocMem,
-        .freeMem = Mock.freeMem,
-        .loadHsaco = undefined,
-        .loadHsacoFile = undefined,
-        .getKernel = undefined,
-        .createQueue = undefined,
-        .destroyQueue = undefined,
-        .submitKernel = undefined,
-        .submitKernelEx = undefined,
-        .flushQueue = undefined,
-        .submitBarrier = undefined,
-        .waitSignal = undefined,
-        .pollSignal = undefined,
-        .submitCopyAsync = Mock.submitCopyAsync,
-        .submitCopyBatchAsync = undefined,
-        .copyH2D = undefined,
-        .copyD2H = undefined,
-        .allocSignal = undefined,
-        .freeSignal = undefined,
-        .simdCount = undefined,
-        .gfxTarget = undefined,
-        .beginGraphCapture = undefined,
-        .endGraphCapture = undefined,
-        .isCapturingQueue = undefined,
-        .replayGraph = undefined,
-        .sdmaSupported = undefined,
-        .submitSdmaCopyList = undefined,
-    };
+    var vt: hal.DeviceHAL.VTable = undefined;
+    vt.allocMem = Mock.allocMem;
+    vt.freeMem = Mock.freeMem;
+    vt.submitCopyAsync = Mock.submitCopyAsync;
     const dev: hal.DeviceHAL = .{ .ctx = &mock, .vtable = &vt };
 
     const n_layers: u32 = 2;
@@ -2177,17 +2153,17 @@ test "deepseek41 PrefixKvSnapshot captures once and restores exact prefix KV acr
     const win_bytes: usize = @as(usize, n_layers) * win_cap * hd * 2;
     const part_bytes: usize = @as(usize, 2) * hd * 2;
 
-    var win_r0 = try a.alloc(u8, win_bytes);
+    const win_r0 = try a.alloc(u8, win_bytes);
     defer a.free(win_r0);
-    var win_r1 = try a.alloc(u8, win_bytes);
+    const win_r1 = try a.alloc(u8, win_bytes);
     defer a.free(win_r1);
-    var pkv_r0 = try a.alloc(u8, part_bytes);
+    const pkv_r0 = try a.alloc(u8, part_bytes);
     defer a.free(pkv_r0);
-    var pg_r0 = try a.alloc(u8, part_bytes);
+    const pg_r0 = try a.alloc(u8, part_bytes);
     defer a.free(pg_r0);
-    var pkv_r1 = try a.alloc(u8, part_bytes);
+    const pkv_r1 = try a.alloc(u8, part_bytes);
     defer a.free(pkv_r1);
-    var pg_r1 = try a.alloc(u8, part_bytes);
+    const pg_r1 = try a.alloc(u8, part_bytes);
     defer a.free(pg_r1);
 
     // Distinct post-prefix state per rank and buffer.
@@ -2213,9 +2189,9 @@ test "deepseek41 PrefixKvSnapshot captures once and restores exact prefix KV acr
 
     var ranks: [2]ds41_runner.RankState = undefined;
     ranks[0].dev_idx = 0;
-    ranks[0].q = .{ .dev_idx = 0, .handle = 1 };
+    ranks[0].q = .{ .dev_idx = 0, .idx = 1 };
     ranks[1].dev_idx = 1;
-    ranks[1].q = .{ .dev_idx = 1, .handle = 2 };
+    ranks[1].q = .{ .dev_idx = 1, .idx = 2 };
 
     var kv: ds41_runner.KvState = undefined;
     kv.n_ranks = 2;

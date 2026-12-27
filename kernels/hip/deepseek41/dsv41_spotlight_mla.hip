@@ -19,6 +19,10 @@
 
 namespace hix2_kir {
 
+/* Compressed main KV quantization modes matching DeepSeek-V4.1 runtime. */
+static constexpr uint32_t HIX2_DS41_SPOTLIGHT_MLA_KV_FP16 = 0u;
+static constexpr uint32_t HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32 = 1u;
+
 template <typename T>
 __device__ __forceinline__ T dsv41_spot_ka_load(size_t off) {
     const auto* __restrict__ p =
