@@ -76,7 +76,8 @@ __device__ __forceinline__ bool pp_wait_doorbell(
     G_CPTR(uint32_t) flag_p,
     uint32_t seq,
     G_CPTR(Hix2P2pState) ps,
-    uint64_t wait_ticks_override) {
+    uint64_t wait_ticks_override,
+    G_CPTR(uint32_t) abort_p) {
     const uint64_t wait_ticks = (ps != nullptr)
         ? hix2_p2p_effective_wait_ticks(ps, wait_ticks_override)
         : ((wait_ticks_override != 0ull) ? wait_ticks_override : kPpDefaultWaitTicks);
@@ -88,6 +89,12 @@ __device__ __forceinline__ bool pp_wait_doorbell(
     while (hix2_p2p_before(hix2_g_atomic_load_sys_u32(flag_p), seq)) {
         __builtin_amdgcn_s_sleep(1);
         if ((++poll_iter & 255u) != 0u) continue;
+        if (abort_p != nullptr && !hix2_p2p_before(hix2_g_atomic_load_sys_u32(abort_p), seq)) {
+            if (!hix2_p2p_before(hix2_g_atomic_load_sys_u32(flag_p), seq)) {
+                break;
+            }
+            return true;
+        }
         const uint64_t now = gpu_wall_clock64();
         if (t0 == 0ull) t0 = now;
         const uint64_t dt = now - t0;
@@ -171,13 +178,14 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
     G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
     G_CPTR(uint32_t) flag_p = reinterpret_cast<G_CPTR(uint32_t)>(args.local_flag_va);
     G_PTR(uint32_t) wake_p = reinterpret_cast<G_PTR(uint32_t)>(args.local_arrive_va);
+    G_CPTR(uint32_t) abort_p = (args.local_arrive_va != 0ull) ? &wake_p[32u + p] : nullptr;
 
     if (n_blocks == 1u) {
         if (tid == 0u) {
             const bool aborted = (args.local_flag_va != 0ull)
-                ? pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks)
+                ? pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks, abort_p)
                 : false;
-            if (aborted && args.local_arrive_va != 0ull) {
+            if (aborted && args.local_arrive_va != 0ull && hix2_p2p_before(hix2_g_atomic_load_sys_u32(&wake_p[32u + p]), args.seq)) {
                 hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
             }
             s_abort = aborted ? 1u : 0u;
@@ -187,9 +195,9 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
         if (tid == 0u) {
             uint32_t ab = 0u;
             if (bid == 0u) {
-                if (args.local_flag_va != 0ull && pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks)) {
+                if (args.local_flag_va != 0ull && pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks, abort_p)) {
                     ab = 1u;
-                    if (args.local_arrive_va != 0ull) {
+                    if (args.local_arrive_va != 0ull && hix2_p2p_before(hix2_g_atomic_load_sys_u32(&wake_p[32u + p]), args.seq)) {
                         hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
                     }
                 }

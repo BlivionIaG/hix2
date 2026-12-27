@@ -462,18 +462,20 @@ pub const StageChannelMesh = struct {
         return out;
     }
 
-    /// Best-effort abort wake for all host-pinned wait_recv doorbells so no peer GPU
-    /// spins until hardware timeout during error propagation or shutdown.
+    /// Best-effort abort wake for all wait_recv channels so no peer GPU spins until
+    /// hardware timeout during error propagation or shutdown. Writes a host-pinned
+    /// wake word polled directly by `hix2_pp_wait_recv` (works on both `.p2p_bar`
+    /// where `flag_buf` is device-only and `.host_pinned` fallback paths).
     pub fn abortAll(self: *StageChannelMesh, seq_hint: u32) void {
-        const wake_val: u32 = if (seq_hint == 0) 0x4000_0000 else seq_hint;
+        const raw_wake: u32 = if (seq_hint == 0) 0x4000_0000 else seq_hint +% 0x4000_0000;
+        const wake_val: u32 = if (raw_wake == 0) 1 else raw_wake;
         for (self.channels) |*ch| {
             if (ch.wait_wake_buf.host_ptr) |wake_hp| {
                 for (0..abi.HIX2_PP_MAX_SLOTS) |slot| {
                     const abort_ptr: *u32 = @ptrCast(@alignCast(wake_hp + (32 + slot) * @sizeOf(u32)));
                     @atomicStore(u32, abort_ptr, wake_val, .release);
                 }
-            }
-            if (ch.flag_buf.host_ptr) |flag_hp| {
+            } else if (ch.flag_buf.host_ptr) |flag_hp| {
                 for (0..abi.HIX2_PP_MAX_SLOTS) |slot| {
                     const fptr: *u32 = @ptrCast(@alignCast(flag_hp + slot * 64));
                     @atomicStore(u32, fptr, wake_val, .release);
@@ -1346,4 +1348,50 @@ test "PpCoordinator propagates stage failure cleanly without hanging workers" {
         try t.expectError(error.SimulatedStageFailure, coord.step());
         try t.expectError(error.SimulatedStageFailure, coord.checkError());
     }
+}
+
+test "StageChannelMesh.abortAll wakes p2p_bar channels via host-pinned wait_wake_buf" {
+    const t = std.testing;
+    var wake_mem: [p2p_pp.FLAG_PAGE_BYTES]u8 align(16) = @splat(0);
+    var ch = p2p_pp.StageChannel{
+        .device = undefined,
+        .src_dev = 0,
+        .dst_dev = 1,
+        .stage_idx = 0,
+        .next_stage_idx = 1,
+        .slot_bytes = 4096,
+        .transport = .p2p_bar,
+        .peer_mapped = true,
+        .stage_buf = .{ .va = 0x1000, .bytes = 8192, .dev_idx = 1, .kind = .device_cached, .handle = 1, .host_ptr = null },
+        .dst_stage_va = 0x1000,
+        .flag_buf = .{ .va = 0x4000, .bytes = p2p_pp.FLAG_PAGE_BYTES, .dev_idx = 1, .kind = .device_cached, .handle = 2, .host_ptr = null },
+        .dst_flag_va = 0x4000,
+        .arrive_buf = .{ .va = 0x5000, .bytes = p2p_pp.FLAG_PAGE_BYTES, .dev_idx = 0, .kind = .device_cached, .handle = 3, .host_ptr = null },
+        .wait_wake_buf = .{ .va = 0x6000, .bytes = p2p_pp.FLAG_PAGE_BYTES, .dev_idx = 1, .kind = .host_pinned, .handle = 4, .host_ptr = &wake_mem },
+        .push_kernel = undefined,
+        .wait_kernel = undefined,
+        .tok_wb_kernel = undefined,
+    };
+    var mesh = StageChannelMesh{
+        .allocator = t.allocator,
+        .pp_world = 2,
+        .tp_world = 1,
+        .channels = (&ch)[0..1],
+        .transport = .p2p_bar,
+        .peer_mapped_all = true,
+    };
+
+    try ch.checkWaitTimeout(1);
+    mesh.abortAll(1);
+    try t.expectError(error.Timeout, ch.checkWaitTimeout(1));
+    try t.expectError(error.Timeout, ch.checkWaitTimeout(2));
+
+    // Zero-hint and 0xC000_0000 boundary (must never write sentinel 0).
+    wake_mem = @splat(0);
+    mesh.abortAll(0);
+    try t.expectError(error.Timeout, ch.checkWaitTimeout(1));
+    wake_mem = @splat(0);
+    mesh.abortAll(0xC000_0000);
+    const slot0_ptr: *const u32 = @ptrCast(@alignCast(&wake_mem[32 * @sizeOf(u32)]));
+    try t.expect(slot0_ptr.* != 0);
 }
