@@ -3122,6 +3122,9 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     br = budget.br;
     min_need = budget.min_need;
     const kv_global_blocks = budget.kv_global_blocks;
+    if (ecfg.dflash2_vram_bytes == 0 and ecfg.dflash2_model_spec != null) {
+        ecfg.dflash2_vram_bytes = br.dflash2_bytes;
+    }
     if (ecfg.vram_budget_bytes == 0) {
         for (c.topo.gpus[0..c.topo.num_gpus]) |g| {
             if (g.dev_idx == gpu0 and g.vram_bytes > ecfg.kfd_safety_reserve_bytes) {

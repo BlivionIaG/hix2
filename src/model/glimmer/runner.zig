@@ -251,6 +251,7 @@ pub const Runner = struct {
                 0
         else
             0;
+        const pre_aux_bytes = estimateAuxiliaryVramBytes(&info.mc, ecfg);
         const vram_arbiter_opt: ?kv_o1_mod.vram_arbiter.VramBudgetArbiter = if (ecfg.vram_budget_bytes > 0)
             try validateGlimmerVramBudget(
                 ecfg.vram_budget_bytes,
@@ -259,6 +260,7 @@ pub const Runner = struct {
                 eff_kv_bytes,
                 pre_kv_o1_bytes,
                 pre_scratch_bytes,
+                pre_aux_bytes,
             )
         else
             null;
@@ -2234,8 +2236,28 @@ pub const Runner = struct {
         return @max(global_blocks, @as(u32, @intCast(min_swa_blocks)));
     }
 
-    /// Validates Glimmer VRAM allocations against the hard KFD safety watermark via
-    /// the shared `VramBudgetArbiter` (single source of truth).
+    /// Computes auxiliary Glimmer VRAM arenas allocated after `Runner.init`
+    /// (`attachSteer` summary + model buffers, and optional `dflash2` drafter).
+    pub fn estimateAuxiliaryVramBytes(
+        mc: *const model_config.ModelConfig,
+        ecfg: types.EngineConfig,
+    ) u64 {
+        const steer_sum_bytes: u64 = if (ecfg.steer_file != null)
+            std.mem.alignForward(u64, @as(u64, ecfg.max_chunk) * mc.hidden_size * 4 + 4096, 4096)
+        else
+            0;
+        const steer_rt_bytes: u64 = if (ecfg.steer_file == null)
+            0
+        else if (ecfg.steer_vram_bytes > 0)
+            ecfg.steer_vram_bytes
+        else
+            glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
+        const df2_bytes: u64 = if (ecfg.dflash2_model_spec != null) ecfg.dflash2_vram_bytes else 0;
+        return steer_sum_bytes +| steer_rt_bytes +| df2_bytes;
+    }
+
+    /// Validates Glimmer VRAM allocations (including auxiliary steer/DFlash2 arenas)
+    /// against the hard KFD safety watermark via the shared `VramBudgetArbiter`.
     pub fn validateGlimmerVramBudget(
         total_vram_bytes: u64,
         kfd_safety_reserve_bytes: u64,
@@ -2243,12 +2265,14 @@ pub const Runner = struct {
         kv_tier0_bytes: u64,
         kv_landmark_bytes: u64,
         kv_scratch_bytes: u64,
+        aux_workspace_bytes: u64,
     ) !kv_o1_mod.vram_arbiter.VramBudgetArbiter {
         var arb = try kv_o1_mod.vram_arbiter.VramBudgetArbiter.init(total_vram_bytes, kfd_safety_reserve_bytes);
         try arb.grant(.weights, weights_bytes);
         try arb.grant(.kv_tier0, kv_tier0_bytes);
         try arb.grant(.kv_landmark, kv_landmark_bytes);
         try arb.grant(.kv_scratch, kv_scratch_bytes);
+        try arb.grant(.workspace, aux_workspace_bytes);
         return arb;
     }
 
@@ -2948,6 +2972,7 @@ test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors
         br_256.kv_global_bytes + br_256.kv_swa_bytes,
         4 * 1024 * 1024,
         br_256.scratch_bytes,
+        0,
     );
     try std.testing.expect(arb_ok.invariantHolds());
     try std.testing.expectError(
@@ -2959,8 +2984,58 @@ test "glimmer KirKvO1 keeps compact Tier-0 positions for aux captures and floors
             br_256.kv_global_bytes + br_256.kv_swa_bytes,
             4 * 1024 * 1024,
             br_256.scratch_bytes,
+            0,
         ),
     );
+
+    // Regression for PRRT_kwDOWFp85c7JOLYA: auxiliary DFlash2 + steer arenas are
+    // granted into `.workspace` so startup fails closed near the KFD safety reserve.
+    const df2_sz: u64 = 512 * 1024 * 1024;
+    const aux_none = Runner.estimateAuxiliaryVramBytes(&mc, .{ .max_chunk = 512 });
+    try std.testing.expectEqual(@as(u64, 0), aux_none);
+    const aux_both = Runner.estimateAuxiliaryVramBytes(&mc, .{
+        .max_chunk = 512,
+        .steer_file = "steer.gguf",
+        .dflash2_model_spec = "dflash2.hix2",
+        .dflash2_vram_bytes = df2_sz,
+    });
+    const expected_sum = std.mem.alignForward(u64, @as(u64, 512) * mc.hidden_size * 4 + 4096, 4096);
+    const expected_steer = glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, 1);
+    try std.testing.expectEqual(expected_sum + expected_steer + df2_sz, aux_both);
+    const base_used = 24 * 1024 * 1024 * 1024 + br_256.kv_global_bytes + br_256.kv_swa_bytes + 4 * 1024 * 1024 + br_256.scratch_bytes;
+    const reserve: u64 = 1024 * 1024 * 1024;
+    // Fits without aux arenas, fails closed when aux arenas push past the reserve.
+    _ = try Runner.validateGlimmerVramBudget(
+        base_used + reserve + 1024,
+        reserve,
+        24 * 1024 * 1024 * 1024,
+        br_256.kv_global_bytes + br_256.kv_swa_bytes,
+        4 * 1024 * 1024,
+        br_256.scratch_bytes,
+        0,
+    );
+    try std.testing.expectError(
+        error.VramWatermarkExceeded,
+        Runner.validateGlimmerVramBudget(
+            base_used + reserve + 1024,
+            reserve,
+            24 * 1024 * 1024 * 1024,
+            br_256.kv_global_bytes + br_256.kv_swa_bytes,
+            4 * 1024 * 1024,
+            br_256.scratch_bytes,
+            aux_both,
+        ),
+    );
+    const arb_aux = try Runner.validateGlimmerVramBudget(
+        base_used + reserve + aux_both,
+        reserve,
+        24 * 1024 * 1024 * 1024,
+        br_256.kv_global_bytes + br_256.kv_swa_bytes,
+        4 * 1024 * 1024,
+        br_256.scratch_bytes,
+        aux_both,
+    );
+    try std.testing.expectEqual(aux_both, arb_aux.classBytes(.workspace));
 }
 
 test "glimmer KirKvO1 multi-chunk prefill pins rare needle block over repeated filler" {

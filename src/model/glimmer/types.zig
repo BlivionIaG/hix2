@@ -619,6 +619,7 @@ pub const EngineConfig = struct {
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
+    dflash2_vram_bytes: u64 = 0,
     kv_o1: ?kv_o1_mod.KvO1EngineOptions = null,
     /// Optional hard VRAM budget (total bytes incl. KFD safety reserve) enforced fail-closed
     /// via `VramBudgetArbiter` before Glimmer `Runner.init` allocates arenas (`0` => disabled).
