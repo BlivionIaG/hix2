@@ -6144,9 +6144,7 @@ test "planQwen4KvArbiterBudget routes saved KV bytes to MoeExpertPager and reser
     );
 }
 
-pub fn sliceStagePageBytes(pb_full: []const usize, stage: pp_plan.StageSlice) []const usize {
-    return pb_full[stage.layer_start..stage.layer_end];
-}
+pub const sliceStagePageBytes = pp_plan.sliceStagePageBytes;
 
 test "computeHcI8OverheadForLayers scales strictly with PP stage layer count" {
     const mc = @import("config.zig").defaultModelConfig();

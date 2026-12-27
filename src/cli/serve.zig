@@ -49,6 +49,8 @@ const continuous_batch = @import("../model/inkling2/engine.zig");
 const inkling2_engine_bench = @import("../model/inkling2/engine_bench.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
 const chunk_policy = @import("../sched/chunk_policy.zig");
+const pp_plan = @import("../sched/pp_plan.zig");
+const pp_coord = @import("../sched/pp_coord.zig");
 const telemetry = @import("../gpu/telemetry.zig");
 const arch_spec = @import("../gpu/arch_spec.zig");
 const live_autotune = @import("../gpu/live_autotune.zig");
@@ -691,6 +693,8 @@ pub const CommonServeOpts = struct {
     active_model_cfg: model_config.ModelConfig,
     default_eos_id: ?u32,
     tp_world: u32,
+    pp_world: u32 = 1,
+    pp_splits_csv: ?[]const u8 = null,
     gpu_ids: []const u32 = &.{0},
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
@@ -1239,6 +1243,203 @@ pub fn resolveQwen4TestKvMode(
     );
 }
 
+fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !void {
+    const c = opts.common;
+    const pp_w = c.pp_world;
+    const tp_w = c.tp_world;
+    if (tp_w == 0 or tp_w > abi.HIX2_TP_MAX_WORLD) {
+        try out.print("Error: qwen4_moe supports TP=1..{d} per PP stage (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, tp_w });
+        return error.InvalidArgs;
+    }
+    if (c.topo.num_gpus < tp_w * pp_w or c.gpu_ids.len < tp_w * pp_w) {
+        try out.print("Error: TP={d} x PP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            tp_w,
+            pp_w,
+            tp_w * pp_w,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
+        });
+        return error.InvalidArgs;
+    }
+
+    var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, tp_w, c.no_vision);
+    pack_info.mc.moe_topk_override = c.moe_topk;
+    pack_info.mc.moe_token_alpha = c.moe_token_alpha;
+    try pack_info.mc.validateMoeTopkOverride();
+
+    const plan = try pp_coord.validateAndPlan(
+        pack_info.mc.num_hidden_layers,
+        tp_w,
+        pp_w,
+        c.gpu_ids,
+        .{},
+        c.pp_splits_csv,
+    );
+
+    const eff_kv_mode: kv_conv_pager.KvCacheMode = if (opts.auto_kv_mode) .int8_per32 else opts.kv_cache_mode;
+    const q4_max_seq: u32 = if (c.max_seq_len_opt) |ms| @intCast(ms) else @min(@as(u32, 262_144), pack_info.mc.max_position_embeddings);
+    const q4_chunk: u32 = if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 64, 4096))
+    else
+        512;
+    const q4_max_seqs: usize = @max(@as(usize, 1), c.max_active_seqs);
+    const q4_host_embed: bool = c.host_embed_opt orelse true;
+    const hc_count: usize = @max(@as(usize, 1), pack_info.mc.hc_count);
+    const act_slot_bytes: usize = @as(usize, q4_chunk) * hc_count * @as(usize, pack_info.mc.hidden_size) * 2;
+
+    const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
+    var mesh_owned_by_coord = false;
+    errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
+    mesh.* = try pp_coord.StageChannelMesh.init(
+        c.allocator,
+        c.io,
+        c.device,
+        c.hsaco_dir,
+        pp_w,
+        tp_w,
+        act_slot_bytes,
+        .device_uncached,
+        false,
+    );
+    errdefer if (!mesh_owned_by_coord) mesh.deinit();
+
+    try out.print(
+        "[hix2-pp] qwen4_moe topology TP={d}xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} splits=",
+        .{ tp_w, pp_w, @tagName(mesh.transport_summary), mesh.peer_mapped_all, q4_chunk, act_slot_bytes },
+    );
+    for (plan.slice(), 0..) |st, si| {
+        if (si > 0) try out.writeAll(",");
+        try out.print("{d}", .{st.layerCount()});
+    }
+    try out.writeAll("\n");
+    try out.flush();
+
+    var stage_devs: [pp_plan.MAX_PP_WORLD]pp_coord.StageDeviceView = undefined;
+    var stage_qs: [pp_plan.MAX_PP_WORLD]hal.QueueHandle = undefined;
+    var stage_sigs: [pp_plan.MAX_PP_WORLD]hal.Signal = undefined;
+    var stage_handles: [pp_plan.MAX_PP_WORLD]pp_coord.StageHandle = undefined;
+    var stage_inited: usize = 0;
+    var coord_owns_stages = false;
+    defer {
+        for (0..stage_inited) |si| {
+            if (!coord_owns_stages) stage_handles[si].deinit();
+            const dev_base: u32 = @intCast(si * tp_w);
+            c.device.freeSignal(dev_base, stage_sigs[si]);
+            c.device.destroyQueue(stage_qs[si]);
+        }
+    }
+
+    const q4_kv_blk_sz: usize = 16;
+    const q4_num_blocks_per_seq: usize = (q4_max_seq + q4_kv_blk_sz - 1) / q4_kv_blk_sz;
+    const q4_kv_blocks_per_layer: usize = q4_max_seqs * q4_num_blocks_per_seq;
+    const q4_hc_shard_opt: ?bool = if (qwen4HcShardOverride()) |ov| ov else false;
+
+    for (plan.slice(), 0..) |st, si| {
+        const dev_base: u32 = @intCast(si * tp_w);
+        const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+        const sub_gpus = try plan.stageGpus(c.gpu_ids, @intCast(si));
+        stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, dev_base, tp_w);
+        const sdev = stage_devs[si].asHal();
+        const sq = try sdev.createQueue(0, .normal);
+        errdefer sdev.destroyQueue(sq);
+        const ssig = try sdev.allocSignal(0);
+        errdefer sdev.freeSignal(0, ssig);
+
+        stage_qs[si] = sq;
+        stage_sigs[si] = ssig;
+
+        var s_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(
+            c.allocator,
+            c.io,
+            sdev,
+            sq,
+            &stage_sigs[si],
+            c.hsaco_dir,
+            c.mem_kind,
+            pfp,
+            .{
+                .max_seq_len = q4_max_seq,
+                .max_chunk = q4_chunk,
+                .max_active_seqs = q4_max_seqs,
+                .kv_blocks_per_layer = q4_kv_blocks_per_layer,
+                .max_vram_snapshots = 0,
+                .served_model_name = c.served_model_name,
+                .ple_storage = .auto,
+                .kv_mode = eff_kv_mode,
+                .no_vision = true,
+                .host_embed = q4_host_embed,
+                .hc_sharded_opt = q4_hc_shard_opt,
+                .enable_graphs = true,
+                .enforce_zero_eager_decode = true,
+                .enable_megakernel = false,
+                .speculator_mode = .none,
+                .moe_topk_override = c.moe_topk,
+                .moe_token_alpha = c.moe_token_alpha,
+                .moe_adaptive_skip = c.moe_adaptive_skip,
+                .stage = st,
+            },
+            tp_w,
+            sub_topo,
+            sub_gpus,
+            null,
+        );
+        s_eng.setPpChannels(mesh.stageInChannels(@intCast(si)), mesh.stageOutChannels(@intCast(si)));
+        stage_handles[si] = s_eng.asPpStage();
+        stage_inited += 1;
+    }
+
+    var coord = try pp_coord.PpCoordinator.init(
+        c.allocator,
+        c.io,
+        plan,
+        stage_handles[0..pp_w],
+        mesh,
+        .{
+            .max_chunk = q4_chunk,
+            .micro_chunk = q4_chunk,
+            .max_active_seqs = q4_max_seqs,
+            .owns_stages = true,
+            .owns_mesh = true,
+        },
+    );
+    coord_owns_stages = true;
+    mesh_owned_by_coord = true;
+    defer coord.deinit();
+
+    try serveHttpWithModel(
+        c,
+        coord,
+        null,
+        coord.modelInfo().image_token_id,
+        qwen4_e2e_test.runQwen4ServerLoopbackCheck,
+        struct {
+            fn log(cmn: CommonServeOpts, cp: *pp_coord.PpCoordinator, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
+                try w.print(
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} pp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} transport={s} speculator=none memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
+                    .{
+                        cmn.served_model_name,
+                        cmn.tp_world,
+                        cmn.pp_world,
+                        cp.plan.total_layers,
+                        cp.modelInfo().max_seq_len,
+                        cp.cfg.max_chunk,
+                        cp.slots.len,
+                        if (cp.mesh) |m| @tagName(m.transport_summary) else "none",
+                        integ.memlock_unlimited,
+                        integ.compact_unevictable_allowed,
+                        vm_t.evicted_ms,
+                    },
+                );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
@@ -1246,6 +1447,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try out.print("Error: qwen4_moe serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
     };
+    if (c.pp_world > 1) {
+        return runQwen4PipelineServe(opts, pfp, out);
+    }
     if (c.tp_world == 0 or c.tp_world > abi.HIX2_TP_MAX_WORLD) {
         try out.print("Error: qwen4_moe supports TP=1..{d} via --gpus/--tp (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, c.tp_world });
         return error.InvalidArgs;
