@@ -498,11 +498,19 @@ pub fn loadHi4V2Meta(
     defer allocator.free(raw);
     var signs_buf: [320]u8 = undefined;
     const sname = try std.fmt.bufPrint(&signs_buf, "{s}.hi4_rot_signs", .{base});
-    const rot_d1: ?usize = if (pack.getEntry(sname)) |se| blk: {
+    const rot_entry = pack.getEntry(sname);
+    const rot_d1: ?usize = if (rot_entry) |se| blk: {
         const ss = se.shapeSlice();
         break :blk if (ss.len == 2) ss[1] else return error.InvalidHi4RotSignsShape;
     } else null;
     try parseHi4V2MetaBytes(raw, out.group, rot_d1, out);
+    // Match Runner.canUseHi4V2Fused invariants eagerly at load time.
+    if (out.k == 0 or (out.k % 256) != 0) return error.InvalidHi4Shape;
+    if (out.n_esc_rows != 0) return error.UnsupportedHi4EscRows;
+    if (rot_entry) |se| {
+        const ss = se.shapeSlice();
+        if (ss[0] != out.k / out.had_block) return error.InvalidHi4RotSignsShape;
+    }
     // Validate hi4_esc_cols strictly ascending and in [0, k) for hi4-v2's wave-range shortcut.
     if (out.n_esc_cols > 0) {
         var ecbuf: [320]u8 = undefined;
@@ -3738,6 +3746,12 @@ test "loadHi4V2Meta parses hi4_v2_meta sidecar and gates v2 vs legacy dispatch" 
     }
     try std.testing.expectError(error.TooManyHi4EscCols, hi4_dequant.validateEscColsBytes(&too_many_cols, 512, hi4_dequant.max_v2_esc_cols));
     try std.testing.expectError(error.InvalidHi4RotSignsShape, parseHi4V2MetaBytes(&meta_v2_bytes, 128, 128, &bad_out));
+
+    // Reject v2 matrices with n_esc_rows != 0 or K % 256 != 0 eagerly at load time.
+    var bad_esc_rows = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 256, .group = 128, .n_esc_rows = 1 };
+    try std.testing.expectError(error.UnsupportedHi4EscRows, loadHi4V2Meta(std.testing.allocator, &pack, "v2", &bad_esc_rows));
+    var bad_k = Hi4Mat{ .wq = 1, .s1 = 2, .s2 = 3, .sumq = 4, .signs = 5, .rows = 128, .k = 384, .group = 128 };
+    try std.testing.expectError(error.InvalidHi4Shape, loadHi4V2Meta(std.testing.allocator, &pack, "v2", &bad_k));
 }
 
 test {

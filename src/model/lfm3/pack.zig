@@ -121,6 +121,7 @@ fn addDirItems(
                     });
                 }
             } else if (std.mem.endsWith(u8, k, ".hi4_esc_rows")) {
+                if (mc.quant_version == 2) return error.UnsupportedHi4EscRows;
                 const base = k[0 .. k.len - ".hi4_esc_rows".len];
                 const er = (try dir.getTensor(k)) orelse return error.MissingTensor;
                 const ek = try std.fmt.allocPrint(allocator, "{s}.hi4_esc_weight8", .{base});
@@ -274,6 +275,17 @@ pub fn validateHi4EscColsForVersion(quant_version: u32, raw: []const u8, cols: u
     try hi4_dequant.validateEscColsBytes(raw, cols, max_esc);
 }
 
+pub fn validateHi4FieldForVersion(quant_version: u32, suffix: []const u8) !void {
+    // HI4-v2 fused pipeline does not support escaped rows (matches Runner.canUseHi4V2Fused).
+    if (quant_version == 2 and
+        (std.mem.eql(u8, suffix, "esc_rows") or
+            std.mem.eql(u8, suffix, "esc_weight8") or
+            std.mem.eql(u8, suffix, "esc_sumq")))
+    {
+        return error.UnsupportedHi4EscRows;
+    }
+}
+
 fn validateHi4Items(
     allocator: std.mem.Allocator,
     items: []const Item,
@@ -296,6 +308,7 @@ fn validateHi4Items(
                 const pos = std.mem.lastIndexOf(u8, item.key, ".hi4_") orelse return error.InvalidHi4Tensor;
                 const base = item.key[0..pos];
                 const suffix = item.key[pos + ".hi4_".len ..];
+                try validateHi4FieldForVersion(mc.quant_version, suffix);
                 if (std.mem.eql(u8, suffix, "weight")) {
                     stats.weight_fields += 1;
                     if (res.meta.ndim != 2 or res.meta.dtype != .i32) return error.InvalidHi4Tensor;
@@ -333,6 +346,16 @@ fn validateHi4Items(
                     if (try item.dir.getTensor(esc_cols_name)) |ec| {
                         if (ec.meta.dtype != .i32 or ec.meta.ndim != 1) return error.InvalidHi4EscCols;
                         try validateHi4EscColsForVersion(mc.quant_version, ec.bytes, cols);
+                        const n_ec = ec.meta.numel();
+                        if (n_ec > 0) {
+                            const ecw_shape = try allocator.alloc(usize, 2);
+                            ecw_shape[0] = shape[0];
+                            ecw_shape[1] = n_ec;
+                            try requireHi4Tensor(allocator, item.dir, base, "hi4_esc_col_weight8", .i8, ecw_shape);
+                            const ecs_shape = try allocator.alloc(usize, 1);
+                            ecs_shape[0] = n_ec;
+                            try requireHi4Tensor(allocator, item.dir, base, "hi4_esc_col_scale", .f16, ecs_shape);
+                        }
                     }
 
                     stats.quantized_layers += 1;
@@ -556,4 +579,14 @@ test "validateHi4EscColsForVersion enforces max_v2_esc_cols for hi4-v2 only" {
     // Legacy v0/v1 are not capped at 16 escaped columns.
     try validateHi4EscColsForVersion(0, &raw17, 512);
     try validateHi4EscColsForVersion(1, &raw17, 512);
+}
+
+test "validateHi4FieldForVersion rejects esc_rows tensors for hi4-v2 only" {
+    inline for (.{ "esc_rows", "esc_weight8", "esc_sumq" }) |suffix| {
+        try std.testing.expectError(error.UnsupportedHi4EscRows, validateHi4FieldForVersion(2, suffix));
+        try validateHi4FieldForVersion(0, suffix);
+        try validateHi4FieldForVersion(1, suffix);
+    }
+    try validateHi4FieldForVersion(2, "weight");
+    try validateHi4FieldForVersion(2, "esc_cols");
 }
