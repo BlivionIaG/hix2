@@ -1267,6 +1267,7 @@ test {
     _ = vektor1_test;
     _ = hal;
     _ = hal.aql_graph;
+    _ = @import("hal/p2p_pp.zig");
     _ = hip_thin;
     _ = metal_hal;
     _ = metal_media;
@@ -1316,6 +1317,7 @@ test {
     _ = continuous_batch;
     _ = continuous_batch_bench;
     _ = p2p_tp;
+    _ = @import("sched/pp_plan.zig");
     _ = ebpf_monitor;
     _ = vision;
     _ = vision_test;

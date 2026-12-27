@@ -23,6 +23,7 @@ const ngram = @import("ngram.zig");
 const moe_routing = @import("moe_routing.zig");
 const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
 const tp_policy = @import("../../sched/tp_policy.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 
 pub const packQwen4RouterNormFlags = moe_routing.packRouterNormFlags;
 
@@ -212,6 +213,8 @@ pub const Qwen4EngineConfig = struct {
     // Test-time MoE Top-k Scaling + Token-Alpha Norm Rescaling (Ebing & Glavas, arXiv:2612.13386)
     moe_topk_override: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
+    // Optional Pipeline Parallel stage slice (null = full model, PP=1).
+    stage: ?pp_plan.StageSlice = null,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -2199,6 +2202,20 @@ pub fn computeWeightVramBytesTp(
     return computeWeightVramBytesTpEx(entries, n_routed_experts, offload_moe, tp_world, shard_qsa_kv, true);
 }
 
+pub fn entryBelongsToStage(name: []const u8, stage: pp_plan.StageSlice) bool {
+    if (std.mem.startsWith(u8, name, "embed.")) return stage.has_embed;
+    if (std.mem.startsWith(u8, name, "final_hc.") or std.mem.startsWith(u8, name, "lm_head.")) return stage.has_head;
+    if (name.len > 2 and name[0] == 'L' and name[1] >= '0' and name[1] <= '9') {
+        var idx_end: usize = 1;
+        while (idx_end < name.len and name[idx_end] >= '0' and name[idx_end] <= '9') : (idx_end += 1) {}
+        if (idx_end < name.len and name[idx_end] == '.') {
+            const l_idx = std.fmt.parseInt(u32, name[1..idx_end], 10) catch return true;
+            return stage.containsLayer(l_idx);
+        }
+    }
+    return true;
+}
+
 pub fn computeWeightVramBytesTpEx(
     entries: []const hix2pack.Hix2PackEntry,
     n_routed_experts: u32,
@@ -2207,10 +2224,25 @@ pub fn computeWeightVramBytesTpEx(
     shard_qsa_kv: bool,
     hc_sharded: bool,
 ) usize {
+    return computeWeightVramBytesTpExStage(entries, n_routed_experts, offload_moe, tp_world, shard_qsa_kv, hc_sharded, null);
+}
+
+pub fn computeWeightVramBytesTpExStage(
+    entries: []const hix2pack.Hix2PackEntry,
+    n_routed_experts: u32,
+    offload_moe: bool,
+    tp_world: u32,
+    shard_qsa_kv: bool,
+    hc_sharded: bool,
+    stage_opt: ?pp_plan.StageSlice,
+) usize {
     const w: usize = @max(@as(usize, 1), @as(usize, tp_world));
     var vram_bytes: usize = 64 * 1024;
     for (entries) |ent| {
         if (std.mem.startsWith(u8, ent.name, "meta.") or std.mem.startsWith(u8, ent.name, "vis.") or std.mem.startsWith(u8, ent.name, "mtp.")) continue;
+        if (stage_opt) |st| {
+            if (!entryBelongsToStage(ent.name, st)) continue;
+        }
         if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) continue;
         if (std.mem.endsWith(u8, ent.name, ".ple.layer_multipliers") or
             std.mem.endsWith(u8, ent.name, ".ple.ngram_offsets") or
@@ -2889,6 +2921,52 @@ test "computeEmbedVramBytes matches embed contribution in computeWeightVramBytes
     const no_emb_b = computeWeightVramBytesTpEx(&entries_no_emb, 256, false, 4, true, false);
     try std.testing.expect(emb_b > 480 * 1024 * 1024);
     try std.testing.expectEqual(no_emb_b + emb_b, full_b);
+}
+
+test "entryBelongsToStage and computeWeightVramBytesTpExStage partition PP=3 cleanly" {
+    const t = std.testing;
+    const plan = try pp_plan.planStages(40, 1, 3, 3, .{}, null);
+    const s0 = plan.stages[0];
+    const s1 = plan.stages[1];
+    const s2 = plan.stages[2];
+
+    try t.expect(entryBelongsToStage("embed.row_i8", s0));
+    try t.expect(!entryBelongsToStage("embed.row_i8", s1));
+    try t.expect(!entryBelongsToStage("embed.row_i8", s2));
+
+    try t.expect(entryBelongsToStage("L0.attn_hc.norm", s0));
+    try t.expect(entryBelongsToStage("L13.moe.gate", s0));
+    try t.expect(!entryBelongsToStage("L14.attn_hc.norm", s0));
+    try t.expect(entryBelongsToStage("L14.attn_hc.norm", s1));
+    try t.expect(entryBelongsToStage("L26.moe.gate", s1));
+    try t.expect(!entryBelongsToStage("L27.attn_hc.norm", s1));
+    try t.expect(entryBelongsToStage("L27.attn_hc.norm", s2));
+    try t.expect(entryBelongsToStage("L39.moe.gate", s2));
+
+    try t.expect(!entryBelongsToStage("final_hc.norm", s0));
+    try t.expect(!entryBelongsToStage("lm_head.hi2v6blob", s1));
+    try t.expect(entryBelongsToStage("final_hc.norm", s2));
+    try t.expect(entryBelongsToStage("lm_head.hi2v6blob", s2));
+
+    var n_emb = "embed.row_i8".*;
+    var n_l0 = "L0.attn_hc.norm".*;
+    var n_l14 = "L14.attn_hc.norm".*;
+    var n_l27 = "L27.attn_hc.norm".*;
+    var n_head = "lm_head.hi2v6blob".*;
+    const entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_emb, .dtype = .i8, .ndim = 2, .shape = .{ 1024, 2048, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 2 * 1024 * 1024 },
+        .{ .name = &n_l0, .dtype = .f16, .ndim = 1, .shape = .{ 2048, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 1024 * 1024 },
+        .{ .name = &n_l14, .dtype = .f16, .ndim = 1, .shape = .{ 2048, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 1024 * 1024 },
+        .{ .name = &n_l27, .dtype = .f16, .ndim = 1, .shape = .{ 2048, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 1024 * 1024 },
+        .{ .name = &n_head, .dtype = .u8, .ndim = 1, .shape = .{ 3 * 1024 * 1024, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 3 * 1024 * 1024 },
+    };
+    const overhead: usize = 64 * 1024;
+    const full = computeWeightVramBytesTpEx(&entries, 256, false, 1, false, false);
+    const b0 = computeWeightVramBytesTpExStage(&entries, 256, false, 1, false, false, s0);
+    const b1 = computeWeightVramBytesTpExStage(&entries, 256, false, 1, false, false, s1);
+    const b2 = computeWeightVramBytesTpExStage(&entries, 256, false, 1, false, false, s2);
+    try t.expectEqual(full - overhead, (b0 - overhead) + (b1 - overhead) + (b2 - overhead));
+    try t.expect(b0 < full and b1 < full and b2 < full);
 }
 
 test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {

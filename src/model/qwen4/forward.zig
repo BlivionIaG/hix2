@@ -24,6 +24,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
 const cpu_tail = @import("../../cpu/cpu_tail.zig");
 const step_pipeline = @import("../../sched/step_pipeline.zig");
+const pp_plan = @import("../../sched/pp_plan.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
 const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
@@ -8724,6 +8725,12 @@ fn submitFinalLmHeadAndSample(
                 first_s2 = false;
             }
         }
+        if (w == 1 and (comptime @hasField(@TypeOf(self.*), "pp_out"))) {
+            if (self.pp_out) |pp_ret| {
+                const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq")) self.pp_seq else 0;
+                try pp_ret.submitTokenWriteback(rk.q, pp_seq_wb, out_tok_base_va, @intCast(n_sample), q_pipe);
+            }
+        }
         if (active_capture.*) {
             try finishCapturedGraphsWithSigs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, sig_arr, !use_split_head);
         } else {
@@ -10025,10 +10032,25 @@ fn forwardBatchImpl(
             try beginSplitSegmentCapture(self, w, &split_plans, 0, &active_capture, &tp_capturing, &active_graphs);
             split_any_cap = true;
         }
+        const pp_stage: pp_plan.StageSlice = if (comptime @hasField(@TypeOf(self.*), "pp_stage"))
+            (self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len)))
+        else
+            pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
+        const pp_has_in = (comptime @hasField(@TypeOf(self.*), "pp_in")) and self.pp_in != null;
+        const pp_has_out = (comptime @hasField(@TypeOf(self.*), "pp_out")) and self.pp_out != null;
+        const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq")) self.pp_seq else 0;
+        const act_bytes: u32 = @intCast(@as(usize, m_tot) * @as(usize, HC * H) * 2);
+
         if (!seg0_split_hit) {
             for (0..w) |r| {
                 if (!tp_capturing[r]) submitted_work[r] = true;
                 const rk = self.rankAt(r);
+                if (!pp_stage.has_embed) {
+                    if (pp_has_in) {
+                        try self.pp_in.?.submitWaitRecv(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                    }
+                    continue;
+                }
                 if (mrope_src) |mp| {
                     const bytes = std.mem.sliceAsBytes(mp);
                     if (bytes.len > rk.scratch.mrope_pos.size) return error.InvalidPromptLength;
@@ -10106,7 +10128,9 @@ fn forwardBatchImpl(
                 try active_graphs[0].?.markPhase(@backingInt(prof_mod.PhaseId.embed_hc));
             }
         }
-        const num_layers = self.w.layers.len;
+        const layer_start: usize = @intCast(pp_stage.layer_start);
+        const layer_end: usize = @intCast(pp_stage.layer_end);
+        const num_layers = layer_end;
         use_dual_stage = (self.w.expert_pager != null) and !use_split_graph and !active_capture and
             (verify_opt == null) and (m_tot >= 128) and !self.rankAt(0).w.sh.moe_ep;
         if (use_dual_stage) {
@@ -10128,7 +10152,7 @@ fn forwardBatchImpl(
                 try self.rankAt(r).w.expert_pager.?.drainAllPoolsAndUnpin();
             }
             for (0..w) |r| {
-                try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(0);
+                try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(layer_start);
             }
         }
         if (m_tot >= 128 and self.w.expert_pager != null) {
@@ -10143,25 +10167,25 @@ fn forwardBatchImpl(
                 });
             }
         }
-        for (0..num_layers) |l| {
+        for (layer_start..layer_end) |l| {
             if (use_dual_stage and l + 1 < num_layers) {
                 for (0..w) |r| {
                     try self.rankAt(r).w.expert_pager.?.beginPrefillColdStage(l + 1);
                 }
             }
-            const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 2 * l)));
+            const skip_pre = use_split_graph and ((l == layer_start and seg0_split_hit) or (l > layer_start and types.Qwen4SplitGraphCache.allHavePackets(split_plans[0..w], 2 * l)));
             if (skip_pre) {
                 try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
                 split_any_hit = true;
             } else {
-                if (use_split_graph and l > 0) {
+                if (use_split_graph and l > layer_start) {
                     try beginSplitSegmentCapture(self, w, &split_plans, 2 * l, &active_capture, &tp_capturing, &active_graphs);
                     split_any_cap = true;
                 }
                 if (!active_capture) {
                     for (0..w) |r| submitted_work[r] = true;
                 }
-                if (l > 0 and steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
+                if (l > layer_start and steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
                     try submitSteerSite(self, steer_ctx, l - 1, m_tot, w, false, io_slot);
                 }
                 const no_ple = (self.w.layers[l].ple == null);
@@ -10302,7 +10326,7 @@ fn forwardBatchImpl(
                 0
             else if (!is_last_layer and !next_has_ple)
                 self.rankAt(0).w.layers[l + 1].attn_hc.norm.va
-            else if (is_last_layer and verify_opt != null and w == 1)
+            else if (is_last_layer and pp_stage.has_head and verify_opt != null and w == 1)
                 self.rankAt(0).w.final_hc_norm.va
             else
                 0;
@@ -10348,6 +10372,40 @@ fn forwardBatchImpl(
             }
         }
 
+        if (!pp_stage.has_head) {
+            if (pp_has_out) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.pp_out.?.submitPushAct(rk.q, pp_seq_cur, rk.scratch.s.va, act_bytes, q_pipe);
+                }
+            }
+            if (active_capture) {
+                try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .step_sig, true);
+                if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&tp_entries[0].graph, true);
+            } else {
+                for (0..w) |r| {
+                    submitted_work[r] = true;
+                    const rk = self.rankAt(r);
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+            }
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                submitted_work[r] = false;
+                if (rk.w.expert_pager) |*ep| {
+                    if (use_dual_stage) try ep.drainPrefillColdStage(rk.q);
+                    ep.unpinAllLayers();
+                    try ep.maybeRebalance();
+                }
+            }
+            self.chunk_inflight = .{ false, false };
+            _ = try waitPleTimed(self, &ple_async_active);
+            if (use_split_graph) {
+                try finishSplitGraphStep(self, split_plans[0], &graph_sink_opt, split_any_cap, split_any_hit, &graph_replayed);
+            }
+            return;
+        }
         if (verify_opt) |vo| {
             try submitVerifyHeadAndFinish(
                 self,
