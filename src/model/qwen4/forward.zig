@@ -4751,6 +4751,23 @@ fn submitHcDownPhase(
 
     if (rk.k.is_metal) {
         if (sharded) return error.UnsupportedMetalQwen4Tp;
+        if (m <= 32 and rk.k.hc_down_silu_inj.symbol_ptr != 0) {
+            const dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
+                .s_hat_va = s_hat_va,
+                .down_w_va = down_slice_va,
+                .inj_w_va = inj_va,
+                .hc_u_out_va = u_out_va,
+                .hc_inj_out_va = if (inj_va != 0) rk.scratch.hc_inj.va else 0,
+                .m_tokens = m,
+                .r_hc = R_loc,
+                .hc_count = HC,
+                .hch_cols = HCH,
+                .inv_hc = inv_hc,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+            return;
+        }
         try submitDenseExWithMode(self, rk, s_hat_va, down_slice_va, u_out_va, m, R_loc, HCH, true, q_pipe);
         const sda = abi.Hix2Qwen4HcSiluDivArgs{
             .x_io_va = u_out_va,
@@ -4761,7 +4778,7 @@ fn submitHcDownPhase(
         };
         try self.device.submitKernelEx(rk.q, rk.k.hc_silu_div, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sda), null, q_pipe);
         if (inj_va != 0) {
-            try submitDenseExWithMode(self, rk, s_hat_va, inj_va, rk.scratch.hc_inj.va, m, HC, HCH, false, q_par);
+            try submitDenseExWithMode(self, rk, s_hat_va, inj_va, rk.scratch.hc_inj.va, m, HC, HCH, m > 32, q_par);
         }
         return;
     }
@@ -4990,6 +5007,22 @@ fn submitHcUpPhase(
 
     if (rk.k.is_metal) {
         if (sharded) return error.UnsupportedMetalQwen4Tp;
+        if (m <= 32 and rk.k.hc_up_gate_mix.symbol_ptr != 0) {
+            const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
+                .s_hat_va = s_hat_va,
+                .hc_u_va = rk.scratch.hc_u.va,
+                .up_w_va = up_va,
+                .out_va = out_va,
+                .m_tokens = m,
+                .hidden_size = H,
+                .hc_count = HC,
+                .r_hc = R_hc,
+                .inv_hc = inv_hc,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+            return;
+        }
         try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, true, q_pipe);
         const gma = abi.Hix2Qwen4HcGateMixArgs{
             .s_hat_va = s_hat_va,
@@ -5000,7 +5033,8 @@ fn submitHcUpPhase(
             .hc_count = HC,
             .inv_hc = inv_hc,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.hc_gate_mix, .{ m, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null, q_pipe);
+        const gm_gx: u32 = if ((H & 7) == 0) (((H >> 3) + 255) / 256) else ((H + 255) / 256);
+        try self.device.submitKernelEx(rk.q, rk.k.hc_gate_mix, .{ m, gm_gx, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null, q_pipe);
         return;
     }
 
