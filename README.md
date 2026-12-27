@@ -33,7 +33,7 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 | **LiquidAI `d1-Omni-2B` / `d1-2B`** | `FP16` | RDNA1/2/3, Metal (1 GPU) | Text, Image, Video, Audio (`d1-Omni-2B`); `/v1/decisions`; CPU `serve`/test |
 | **`ctxprune-small`** (ModernBERT) | Unquantized | CPU SIMD (auto) | Text; `/v1/spotlight`; CPU `serve`/test |
 
-- **RDNA2 (`gfx1030`–`gfx1036`, qualified):** Radeon PRO V620 (`TP=1, 2, 4, 8`, VCN 3.0).
+- **RDNA2 (`gfx1030`–`gfx1036`, qualified):** Radeon PRO V620 (`TP=1, 2, 4, 8`, L3 RAST, VCN 3.0).
 - **RDNA3 (`gfx1100`–`gfx1103`, qualified):** RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
 - **RDNA1 (`gfx1011`, experimental):** `4×` / `2×` V520/BC-160 — `Qwen4` (`TP=4`/`TP=2` `262K`), `Inkling-2-Mini` (`TP=4`/`TP=2` `262K`), `LFM3`, `d1`, plus `GGUF`/`FITQ` MoE offload.
 - **Apple Silicon & CPU:** Metal 4 / NAX (`M4 Pro`, `M5 Ultra`) with `VideoToolbox` / `ImageIO` / `IOSurface` vision; `--backend cpu` SIMD (`AVX-512` / `AVX2` / `NEON`) on Linux and macOS.
