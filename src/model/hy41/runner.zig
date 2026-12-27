@@ -297,7 +297,7 @@ pub const RankCtx = struct {
     topk_w: arena_mod.VramSlice = undefined,
     moe_gu: arena_mod.VramSlice = undefined,
     moe_group_meta: arena_mod.VramSlice = undefined,
-    moe_down_slot_f16: arena_mod.VramSlice = undefined,
+    moe_down_slot_f32: arena_mod.VramSlice = undefined,
     moe_down_f32: arena_mod.VramSlice = undefined,
     moe_out: arena_mod.VramSlice = undefined,
     sh_g: arena_mod.VramSlice = undefined,
@@ -414,7 +414,7 @@ pub const Hy41Runtime = struct {
             mb * cfg.dense_intermediate_size / tp_world * 8 +
             mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
             (2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4 +
-            mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 2 +
+            mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 4 +
             mb * cfg.n_routed_experts * 4 +
             mb * cfg.candidate_topk * 4 +
             @min(mb, hy_dfly.MAX_BLOCK_SIZE) * cfg.vocab_size * 4 + // logits_f32 (only decode/verify block rows)
@@ -595,7 +595,7 @@ pub const Hy41Runtime = struct {
             rc.topk_w = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * 4, 256);
             rc.moe_gu = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 2, 256);
             rc.moe_group_meta = try rc.scratch_arena.alloc((2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4, 256);
-            rc.moe_down_slot_f16 = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 2, 256);
+            rc.moe_down_slot_f32 = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.routed_expert_hidden_size * 4, 256);
             rc.moe_down_f32 = try rc.scratch_arena.alloc(mb * cfg.routed_expert_hidden_size * 4, 256);
             rc.moe_out = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.sh_g = try rc.scratch_arena.alloc(mb * plan.local_shared_inter * 2, 256);
@@ -1574,7 +1574,7 @@ pub const Hy41Runtime = struct {
                             .w_packed_va = lv.mlp_down_packed,
                             .w_scale_bf16_va = lv.mlp_down_scale,
                             .x_va = rc.moe_gu.va,
-                            .out_va = rc.moe_down_slot_f16.va,
+                            .out_va = rc.moe_down_slot_f32.va,
                             .topk_idx_va = rc.topk_idx.va,
                             .topk_weight_va = rc.moe_group_meta.va,
                             .m_tokens = m,
@@ -1586,7 +1586,7 @@ pub const Hy41Runtime = struct {
                         };
                         try self.device.submitKernel(rc.q, rc.kernels.i4.moe_down_grouped, .{ (rdim + 127) / 128, e_cnt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_a), null);
                         const rd_a = hy_abi.Hix2Hy41I4G128Args{
-                            .x_va = rc.moe_down_slot_f16.va,
+                            .x_va = rc.moe_down_slot_f32.va,
                             .out_va = rc.moe_down_f32.va,
                             .topk_idx_va = rc.topk_idx.va,
                             .topk_weight_va = rc.topk_w.va,

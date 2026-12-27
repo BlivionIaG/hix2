@@ -438,7 +438,8 @@ void hix2_hy41_i4_g128_moe_gate_up_grouped(Hix2Hy41I4G128Args a) {
     }
 }
 
-// Grouped active-expert down_proj writing FP16 per-slot output [m*top_k, n_out], TM=16 x BN=128.
+// Grouped active-expert down_proj writing FP32 per-slot output [m*top_k, n_out], TM=16 x BN=128.
+// Preserves full FP32 precision into moe_down_reduce (matches moe_down_accum).
 // Reads group_meta from topk_weight_va.
 // Grid: ((n_out + 127) / 128, ep_expert_count, 1), Block: (128, 1, 1)
 extern "C" __global__ __launch_bounds__(128)
@@ -463,7 +464,7 @@ void hix2_hy41_i4_g128_moe_down_grouped(Hix2Hy41I4G128Args a) {
     G_CPTR(uint16_t) s_e = reinterpret_cast<G_CPTR(uint16_t)>(a.w_scale_bf16_va) +
         static_cast<uint64_t>(e_local) * a.n_out * n_groups;
     G_CPTR(uint16_t) x_base = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va);
-    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    G_PTR(float) out = reinterpret_cast<G_PTR(float)>(a.out_va);
 
     __shared__ uint32_t s_slot[16];
     __shared__ uint32_t s_x_h2[16][17];
@@ -484,14 +485,14 @@ void hix2_hy41_i4_g128_moe_down_grouped(Hix2Hy41I4G128Args a) {
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
                 const uint32_t gn = n0 + tc * 4u + j;
-                if (gn < a.n_out) out[row_o + gn] = hix2_kir::f32_to_f16_bits_rn(acc[i][j]);
+                if (gn < a.n_out) out[row_o + gn] = acc[i][j];
             }
         }
         __syncthreads();
     }
 }
 
-// Deterministic ascending-k weighted reduction of local per-slot FP16 down outputs into FP32 [m, n_out].
+// Deterministic ascending-k weighted reduction of local per-slot FP32 down outputs into FP32 [m, n_out].
 // Grid: ((n_out + 255) / 256, m_tokens, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_hy41_i4_g128_moe_down_reduce(Hix2Hy41I4G128Args a) {
@@ -499,7 +500,7 @@ void hix2_hy41_i4_g128_moe_down_reduce(Hix2Hy41I4G128Args a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.y);
     if (n >= a.n_out || m >= a.m_tokens) return;
 
-    G_CPTR(uint16_t) x_slot = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va);
+    G_CPTR(float) x_slot = reinterpret_cast<G_CPTR(float)>(a.x_va);
     G_CPTR(uint32_t) idx = reinterpret_cast<G_CPTR(uint32_t)>(a.topk_idx_va);
     G_CPTR(float) wt = reinterpret_cast<G_CPTR(float)>(a.topk_weight_va);
 
@@ -509,8 +510,7 @@ void hix2_hy41_i4_g128_moe_down_reduce(Hix2Hy41I4G128Args a) {
         const uint32_t slot = base_slot + k;
         const uint32_t eg = idx[slot];
         if (eg >= a.ep_expert_start && eg < a.ep_expert_start + a.ep_expert_count) {
-            const float v = hix2_kir::f16_bits_to_f32(x_slot[static_cast<uint64_t>(slot) * a.n_out + n]);
-            accum = fmaf(v, wt[slot], accum);
+            accum = fmaf(x_slot[static_cast<uint64_t>(slot) * a.n_out + n], wt[slot], accum);
         }
     }
     reinterpret_cast<G_PTR(float)>(a.out_va)[static_cast<uint64_t>(m) * a.n_out + n] = accum;
