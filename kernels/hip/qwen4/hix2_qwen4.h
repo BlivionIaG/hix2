@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hix2_common.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_moe_router.h"
 #include "hix2_wmma.h"
 
@@ -412,7 +413,7 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                         scores[ti] = -1.0e30f;
                         if (ti < tile_n && s_valid[ti] != 0u) {
                             const v4u32 k_f = hix2_qwen4_i8x8_to_fp16x8(s_kv.i8.k_i8[ti][lane]);
-                            const float qk_raw = hix2_dot_u4_split_f16(q4, hix2_v4u32_to_uint4(k_f), 0.0f);
+                            const float qk_raw = hix2_kir::kir_dot_u4_split_f16(q4, hix2_v4u32_to_uint4(k_f), 0.0f);
                             float k_sc = 0.0f, k_zp = 0.0f;
                             hix2_unpack_h2_word(s_kv.i8.k_meta[ti][grp], k_sc, k_zp);
                             const float sc = (hix2_wave_sum_f32(fmaf(k_sc, qk_raw, k_zp * q_sum)) * attn_scale) * HIX2_LOG2E;
@@ -635,7 +636,7 @@ __device__ __forceinline__ void hix2_qwen4_idx_score_blocks_256(
             float sum_relu = 0.0f;
             for (uint32_t h = 0u; h < idx_n_heads; ++h) {
                 const uint4 qv = s_q[h * 16u + slane];
-                float dot = hix2_dot_u4_split_f16(qv, kv, 0.0f);
+                float dot = hix2_kir::kir_dot_u4_split_f16(qv, kv, 0.0f);
                 dot += hix2_shfl_xor_f32<8>(dot);
                 dot += hix2_shfl_xor_f32<4>(dot);
                 dot += hix2_shfl_xor_f32<2>(dot);
@@ -657,7 +658,7 @@ __device__ __forceinline__ void hix2_qwen4_idx_score_blocks_256(
                 for (uint32_t d = 0u; d < 16u; ++d) {
                     const uint4 qv = qh4[d];
                     const uint4 kv = kb4[d];
-                    dot = hix2_dot_u4_split_f16(qv, kv, dot);
+                    dot = hix2_kir::kir_dot_u4_split_f16(qv, kv, dot);
                 }
                 if (dot > 0.0f) sum_relu += dot;
             }
@@ -1890,8 +1891,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_core_impl(
                     const uint4 k1 = *reinterpret_cast<const uint4*>(&sKV.sK_half[(kg + 16u) * kKHalfStride + dch * 8u]);
                     const uint4 q0 = *reinterpret_cast<const uint4*>(&sQ[(2u * rg) * kQKStride + d_half * 128u + dch * 8u]);
                     const uint4 q1 = *reinterpret_cast<const uint4*>(&sQ[(2u * rg + 1u) * kQKStride + d_half * 128u + dch * 8u]);
-                    hix2_dot_u4_pair_f16(q0, k0, sacc[0][0], q1, k1, sacc[1][1]);
-                    hix2_dot_u4_pair_f16(q0, k1, sacc[0][1], q1, k0, sacc[1][0]);
+                    hix2_kir::kir_dot_u4_pair_f16(q0, k0, sacc[0][0], q1, k1, sacc[1][1]);
+                    hix2_kir::kir_dot_u4_pair_f16(q0, k1, sacc[0][1], q1, k0, sacc[1][0]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
                 __syncthreads();

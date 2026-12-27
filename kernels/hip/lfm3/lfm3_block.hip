@@ -2,6 +2,7 @@
 // depthformer, vision tower, codec decoder). FP16 activations, FP32 accumulation.
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_mma.h"
 #include "hix2_kir_norm.h"
 #include "hix2_wmma.h"
 #include "hix2_dense_gemm.h"
@@ -818,7 +819,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
             const lfm3_u32x4 k1 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 4u) * kQKStride + c * 8u]);
             const lfm3_u32x4 k2 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 8u) * kQKStride + c * 8u]);
             const lfm3_u32x4 k3 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 12u) * kQKStride + c * 8u]);
-            hix2_dot_u4_quad_f16(
+            hix2_kir::kir_dot_u4_quad_f16(
                 qv4,
                 make_uint4(k0[0], k0[1], k0[2], k0[3]),
                 make_uint4(k1[0], k1[1], k1[2], k1[3]),
@@ -829,7 +830,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
             const lfm3_u32x4 k5 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 20u) * kQKStride + c * 8u]);
             const lfm3_u32x4 k6 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 24u) * kQKStride + c * 8u]);
             const lfm3_u32x4 k7 = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 28u) * kQKStride + c * 8u]);
-            hix2_dot_u4_quad_f16(
+            hix2_kir::kir_dot_u4_quad_f16(
                 qv4,
                 make_uint4(k4[0], k4[1], k4[2], k4[3]),
                 make_uint4(k5[0], k5[1], k5[2], k5[3]),
@@ -1054,7 +1055,7 @@ void hix2_lfm3_attn_tiled_fast_f16(Hix2Lfm3AttnArgs a) {
                 const uint32_t q1 = lfm3_shfl16_u32(q_reg[ri][1], c);
                 const uint32_t q2 = lfm3_shfl16_u32(q_reg[ri][2], c);
                 const uint32_t q3 = lfm3_shfl16_u32(q_reg[ri][3], c);
-                hix2_dot_u4_quad_f16(
+                hix2_kir::kir_dot_u4_quad_f16(
                     make_uint4(q0, q1, q2, q3),
                     make_uint4(k0[0], k0[1], k0[2], k0[3]),
                     make_uint4(k1[0], k1[1], k1[2], k1[3]),
@@ -2472,7 +2473,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                             for (uint32_t b = 0u; b < 4u; ++b) {
                                 if (b < B) {
                                     const uint4 xv = s_xb[b * 256u + p];
-                                    hix2_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
+                                    hix2_kir::kir_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
                                 }
                             }
                         }
@@ -2518,7 +2519,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                                     for (uint32_t b = 0u; b < 8u; ++b) {
                                         if (b < bc) {
                                             const uint4 xv = s_xb[b * 128u + j + lane];
-                                            hix2_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
+                                            hix2_kir::kir_dot_u4_pair_f16(xv, wv1, a_acc[b], xv, wv3, b_acc[b]);
                                         }
                                     }
                                 }

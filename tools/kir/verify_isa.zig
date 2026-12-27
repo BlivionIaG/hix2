@@ -693,7 +693,7 @@ pub const VopdReport = struct {
 };
 
 fn extractDisasmMnemonic(raw_seg: []const u8) ?[]const u8 {
-    var s = std.mem.trimStart(u8, raw_seg, " \t");
+    const s = std.mem.trimStart(u8, raw_seg, " \t");
     if (s.len == 0) return null;
     if (std.mem.endsWith(u8, s, ":")) return null;
     var end: usize = 0;
