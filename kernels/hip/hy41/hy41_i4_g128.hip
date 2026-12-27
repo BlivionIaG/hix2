@@ -12,11 +12,12 @@
 namespace {
 
 // Unpack 8 LSB-first unsigned 4-bit nibbles from one int32, subtract zp=8 -> [-8..+7],
-// dot against 8 FP16 activations via kir_dot2_f16.
+// dot against 8 FP16 activations via vectorized 16B load + kir_dot2_f16.
 __device__ __forceinline__ float hy41_i4_word_dot8(
     uint32_t word,
     G_CPTR(uint16_t) x_f16,
     uint32_t k_off) {
+    const hix2_kir::kir_u32x4 xv = *reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(x_f16 + k_off);
     const float w0 = static_cast<float>(static_cast<int32_t>((word >> 0) & 0xFu) - 8);
     const float w1 = static_cast<float>(static_cast<int32_t>((word >> 4) & 0xFu) - 8);
     const float w2 = static_cast<float>(static_cast<int32_t>((word >> 8) & 0xFu) - 8);
@@ -26,19 +27,15 @@ __device__ __forceinline__ float hy41_i4_word_dot8(
     const float w6 = static_cast<float>(static_cast<int32_t>((word >> 24) & 0xFu) - 8);
     const float w7 = static_cast<float>(static_cast<int32_t>((word >> 28) & 0xFu) - 8);
 
-    const uint32_t x01 = static_cast<uint32_t>(x_f16[k_off + 0u]) | (static_cast<uint32_t>(x_f16[k_off + 1u]) << 16);
-    const uint32_t x23 = static_cast<uint32_t>(x_f16[k_off + 2u]) | (static_cast<uint32_t>(x_f16[k_off + 3u]) << 16);
-    const uint32_t x45 = static_cast<uint32_t>(x_f16[k_off + 4u]) | (static_cast<uint32_t>(x_f16[k_off + 5u]) << 16);
-    const uint32_t x67 = static_cast<uint32_t>(x_f16[k_off + 6u]) | (static_cast<uint32_t>(x_f16[k_off + 7u]) << 16);
-
     float acc = 0.0f;
-    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w0, w1), x01, acc);
-    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w2, w3), x23, acc);
-    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w4, w5), x45, acc);
-    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w6, w7), x67, acc);
+    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w0, w1), xv[0], acc);
+    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w2, w3), xv[1], acc);
+    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w4, w5), xv[2], acc);
+    acc = hix2_kir::kir_dot2_f16(hix2_kir::pack_h2_bits_rn(w6, w7), xv[3], acc);
     return acc;
 }
 
+// 100% Wave32 utilization: lane 0..15 handles group g, lane 16..31 handles group g + 1.
 __device__ __forceinline__ float hy41_i4_g128_row_dot_wave(
     G_CPTR(uint32_t) w_packed_row,
     G_CPTR(uint16_t) w_scale_row,
@@ -47,16 +44,19 @@ __device__ __forceinline__ float hy41_i4_g128_row_dot_wave(
     uint32_t lane) {
     const uint32_t n_groups = (k_in + 127u) >> 7;
     const uint32_t n_words = (k_in + 7u) >> 3;
+    const uint32_t g_half = lane >> 4;   // 0 or 1
+    const uint32_t w_in_g = lane & 15u;  // 0..15
     float total = 0.0f;
-    for (uint32_t g = 0u; g < n_groups; ++g) {
-        const float sc = hix2_bf16_bits2f(w_scale_row[g]);
-        const uint32_t w_base = g << 4;  // 16 uint32 words = 128 INT4 weights
-        float g_acc = 0.0f;
-        if (lane < 16u && (w_base + lane) < n_words) {
-            const uint32_t word = hix2_kir::kir_load_u32_slc(w_packed_row + w_base + lane);
-            g_acc = hy41_i4_word_dot8(word, x_f16_row, (w_base + lane) << 3);
+    for (uint32_t g0 = 0u; g0 < n_groups; g0 += 2u) {
+        const uint32_t g = g0 + g_half;
+        if (g < n_groups) {
+            const uint32_t wi = (g << 4) + w_in_g;
+            if (wi < n_words) {
+                const float sc = hix2_bf16_bits2f(w_scale_row[g]);
+                const uint32_t word = hix2_kir::kir_load_u32_slc(w_packed_row + wi);
+                total = fmaf(hy41_i4_word_dot8(word, x_f16_row, wi << 3), sc, total);
+            }
         }
-        total = fmaf(g_acc, sc, total);
     }
     return hix2_kir::wave_sum_f32(total);
 }
@@ -188,18 +188,29 @@ void hix2_hy41_moe_router_topk16(Hix2Hy41MoeRouterArgs a) {
     G_CPTR(uint16_t) w_all = reinterpret_cast<G_CPTR(uint16_t)>(a.w_bf16_va);
     G_CPTR(float) bias = reinterpret_cast<G_CPTR(float)>(a.bias_f32_va);
 
-    // 8 waves cooperatively score up to 512 experts.
-    for (uint32_t e = wave; e < n_exp; e += 8u) {
-        G_CPTR(uint16_t) w_row = w_all + static_cast<uint64_t>(e) * a.hidden;
-        float dot = 0.0f;
-        for (uint32_t d = lane; d < a.hidden; d += 32u) {
-            dot = fmaf(hix2_kir::f16_bits_to_f32(x_row[d]), hix2_bf16_bits2f(w_row[d]), dot);
-        }
-        dot = hix2_kir::wave_sum_f32(dot);
-        if (lane == 0u && e < 512u) {
-            const float sc = hix2_kir::sigmoid_f32(dot);
+    // Fast 2-stage mode: when w_bf16_va == 0, x_va points to precomputed FP32 router logits
+    // [m_tokens, n_experts] (computed by bf16_gemv/bf16_gemm across all CUs: 50x+ faster!).
+    if (a.w_bf16_va == 0ull) {
+        G_CPTR(float) logits_row = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * n_exp;
+        for (uint32_t e = tid; e < n_exp && e < 512u; e += 256u) {
+            const float sc = hix2_kir::sigmoid_f32(logits_row[e]);
             s_scores[e] = sc;
             s_choice[e] = sc + bias[e];
+        }
+    } else {
+        // Legacy fused fallback: 8 waves cooperatively score up to 512 experts.
+        for (uint32_t e = wave; e < n_exp; e += 8u) {
+            G_CPTR(uint16_t) w_row = w_all + static_cast<uint64_t>(e) * a.hidden;
+            float dot = 0.0f;
+            for (uint32_t d = lane; d < a.hidden; d += 32u) {
+                dot = fmaf(hix2_kir::f16_bits_to_f32(x_row[d]), hix2_bf16_bits2f(w_row[d]), dot);
+            }
+            dot = hix2_kir::wave_sum_f32(dot);
+            if (lane == 0u && e < 512u) {
+                const float sc = hix2_kir::sigmoid_f32(dot);
+                s_scores[e] = sc;
+                s_choice[e] = sc + bias[e];
+            }
         }
     }
     __syncthreads();

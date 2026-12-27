@@ -280,6 +280,7 @@ pub const RankCtx = struct {
     dense_u: arena_mod.VramSlice = undefined,
     dense_act: arena_mod.VramSlice = undefined,
     moe_lat: arena_mod.VramSlice = undefined,
+    router_logits_f32: arena_mod.VramSlice = undefined,
     topk_idx: arena_mod.VramSlice = undefined,
     topk_w: arena_mod.VramSlice = undefined,
     moe_gu: arena_mod.VramSlice = undefined,
@@ -398,6 +399,7 @@ pub const Hy41Runtime = struct {
             mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
             mb * cfg.dense_intermediate_size / tp_world * 8 +
             mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
+            mb * cfg.n_routed_experts * 4 +
             mb * cfg.candidate_topk * 4 +
             mb * cfg.vocab_size * 4 + // logits_f32 (full vocab stride for TP slice)
             mb * eng_cols * eng_row_b * 8 +
@@ -572,6 +574,7 @@ pub const Hy41Runtime = struct {
             rc.dense_u = try rc.scratch_arena.alloc(mb * plan.local_dense_inter * 2, 256);
             rc.dense_act = try rc.scratch_arena.alloc(mb * plan.local_dense_inter * 2, 256);
             rc.moe_lat = try rc.scratch_arena.alloc(mb * cfg.routed_expert_hidden_size * 2, 256);
+            rc.router_logits_f32 = try rc.scratch_arena.alloc(mb * cfg.n_routed_experts * 4, 256);
             rc.topk_idx = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * 4, 256);
             rc.topk_w = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * 4, 256);
             rc.moe_gu = try rc.scratch_arena.alloc(mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 2, 256);
@@ -1444,7 +1447,8 @@ pub const Hy41Runtime = struct {
                     .is_ring = @intFromBool(!is_sp),
                     .kv_is_int8 = @intFromBool(self.kv_i8),
                 };
-                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ (self.cfg.kv_lora_rank + 3) / 4, m * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
+                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (m + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 var pg_a = mla_a;
                 pg_a.q_abs_va = rc.attn_read.va;
@@ -1503,9 +1507,10 @@ pub const Hy41Runtime = struct {
                     const mid = self.cfg.moe_intermediate_size;
                     const tk = self.cfg.num_experts_per_tok;
                     try self.launchBf16Gemv(rc, rc.h_norm.va, lv.routed_down_proj, 0, rc.moe_lat.va, m, rdim, H, 0, 0, 0);
+                    try self.launchBf16Gemv(rc, rc.h_norm.va, lv.router_w, 0, rc.router_logits_f32.va, m, self.cfg.n_routed_experts, H, 0, 0, 1);
                     const r_a = hy_abi.Hix2Hy41MoeRouterArgs{
-                        .x_va = rc.h_norm.va,
-                        .w_bf16_va = lv.router_w,
+                        .x_va = rc.router_logits_f32.va,
+                        .w_bf16_va = 0,
                         .bias_f32_va = lv.router_bias_f32,
                         .out_idx_va = rc.topk_idx.va,
                         .out_w_va = rc.topk_w.va,
@@ -1854,7 +1859,8 @@ pub const Hy41Runtime = struct {
                     .is_ring = 0,
                     .kv_is_int8 = @intFromBool(self.kv_i8),
                 };
-                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ (self.cfg.kv_lora_rank + 3) / 4, n_spec * local_h, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
+                const kv_splits: u32 = (self.cfg.kv_lora_rank + 127) / 128;
+                try self.device.submitKernel(rc.q, rc.kernels.mla.absorb_q, .{ local_h * kv_splits, (n_spec + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 try self.device.submitKernel(rc.q, rc.kernels.mla.sparse_attn, .{ local_h, n_spec, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mla_a), null);
                 var pg_a = mla_a;
                 pg_a.q_abs_va = rc.attn_read.va;
