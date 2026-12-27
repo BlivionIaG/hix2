@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     libbpf-dev \
+    libstdc++-13-dev \
     linux-libc-dev \
     python3 \
     xz-utils \
