@@ -72,11 +72,18 @@ fn i32At(bytes: []const u8, idx: usize) i32 {
     return std.mem.readInt(i32, bytes[idx * 4 ..][0..4], .little);
 }
 
-/// Validates that `hi4_esc_cols` (`int32[k_out]`) is strictly ascending and in `[0, cols)`.
+/// Maximum number of `hi4_esc_cols` supported by the fused HI4-v2 pipeline.
+pub const max_v2_esc_cols: usize = 16;
+
+/// Validates that `hi4_esc_cols` (`int32[k_out]`) is strictly ascending and in `[0, cols)`,
+/// and (when `max_esc_cols` is set) does not exceed the format limit.
 /// Required by `hi4.md` §2.3 and relied on by the wave-range shortcut in `hi4_v2_fused.hip`.
-pub fn validateEscColsBytes(raw: []const u8, cols: usize) !void {
+pub fn validateEscColsBytes(raw: []const u8, cols: usize, max_esc_cols: ?usize) !void {
     if (raw.len % 4 != 0) return error.InvalidHi4EscCols;
     const n = raw.len / 4;
+    if (max_esc_cols) |limit| {
+        if (n > limit) return error.TooManyHi4EscCols;
+    }
     var prev: i32 = -1;
     for (0..n) |i| {
         const c = i32At(raw, i);

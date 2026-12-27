@@ -269,6 +269,11 @@ pub fn validateHi4WeightAlignment(quant_version: u32, cols: usize) !void {
     if (quant_version == 2 and (cols % 256) != 0) return error.InvalidHi4Tensor;
 }
 
+pub fn validateHi4EscColsForVersion(quant_version: u32, raw: []const u8, cols: usize) !void {
+    const max_esc: ?usize = if (quant_version == 2) hi4_dequant.max_v2_esc_cols else null;
+    try hi4_dequant.validateEscColsBytes(raw, cols, max_esc);
+}
+
 fn validateHi4Items(
     allocator: std.mem.Allocator,
     items: []const Item,
@@ -327,7 +332,7 @@ fn validateHi4Items(
                     const esc_cols_name = try std.fmt.allocPrint(allocator, "{s}.hi4_esc_cols", .{base});
                     if (try item.dir.getTensor(esc_cols_name)) |ec| {
                         if (ec.meta.dtype != .i32 or ec.meta.ndim != 1) return error.InvalidHi4EscCols;
-                        try hi4_dequant.validateEscColsBytes(ec.bytes, cols);
+                        try validateHi4EscColsForVersion(mc.quant_version, ec.bytes, cols);
                     }
 
                     stats.quantized_layers += 1;
@@ -539,4 +544,16 @@ test "validateHi4WeightAlignment rejects K % 256 != 0 for hi4-v2" {
     try validateHi4WeightAlignment(0, 384);
     try validateHi4WeightAlignment(1, 384);
     try std.testing.expectError(error.InvalidHi4Tensor, validateHi4WeightAlignment(1, 192));
+}
+
+test "validateHi4EscColsForVersion enforces max_v2_esc_cols for hi4-v2 only" {
+    var raw17: [17 * 4]u8 = undefined;
+    for (0..17) |i| {
+        std.mem.writeInt(i32, raw17[i * 4 ..][0..4], @intCast(i * 4), .little);
+    }
+    try validateHi4EscColsForVersion(2, raw17[0 .. 16 * 4], 512);
+    try std.testing.expectError(error.TooManyHi4EscCols, validateHi4EscColsForVersion(2, &raw17, 512));
+    // Legacy v0/v1 are not capped at 16 escaped columns.
+    try validateHi4EscColsForVersion(0, &raw17, 512);
+    try validateHi4EscColsForVersion(1, &raw17, 512);
 }
