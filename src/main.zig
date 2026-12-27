@@ -1506,6 +1506,7 @@ test {
     _ = @import("server/systemone_api.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
+    _ = @import("media/hw_encode.zig");
     _ = @import("media/mp4.zig");
     _ = @import("server/video_container.zig");
     _ = @import("server/video_group.zig");
