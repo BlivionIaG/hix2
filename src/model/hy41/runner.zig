@@ -461,6 +461,8 @@ pub const Hy41Runtime = struct {
 
         const max_p2p_bytes = @as(usize, max_batch) * cfg.hc_mult * cfg.hidden_size * 4;
         var tp_group = try p2p_tp.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_ids, max_p2p_bytes);
+        // Keep Hy4.1 FP16 async collectives strictly on exact lossless paths (no legacy 6-bit TI8).
+        tp_group.use_ti8 = false;
         errdefer tp_group.deinit();
 
         const ranks = try allocator.alloc(RankCtx, tp_world);
