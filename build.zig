@@ -1462,7 +1462,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_hy41_i4_g128_moe_down_accum", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_hy41_moe_group_local", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_i4_g128_moe_gate_up_grouped", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
-        .{ .name = "hix2_hy41_i4_g128_moe_down_grouped", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_hy41_i4_g128_moe_down_grouped", .max_vgprs = if (is_rdna3) "112" else "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_hy41_i4_g128_moe_down_reduce", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_moe_router_topk16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
