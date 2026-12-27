@@ -2206,11 +2206,20 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128(
     GemmI8::op_type op;
     if (has_exp) {
         auto cT = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+        float acc_e[4][4];
+        #pragma unroll
         for (uint32_t sub = 0u; sub < 4u; ++sub) {
-            float acc_e[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
-                hix2_v7_moe_stage_a_16x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid);
-                hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + sub * 32u, n_rt, ch << 1, wave, lane, tg_b);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) acc_e[sub][i] = 0.0f;
+        }
+        // Single pass over K: stage tg_a[16,32] ONCE and reuse across all 4 x (16x32) sub-tiles
+        // (eliminates 4x redundant DRAM activation staging vs sub-outer loop).
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            hix2_v7_moe_stage_a_16x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid);
+            const uint32_t kt0 = ch << 1;
+            #pragma unroll
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + sub * 32u, n_rt, kt0, wave, lane, tg_b);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 GemmI8::zero_coop_tensor(cT);
                 GemmI8::run_tg(op, tg_a, tg_b, cT);
@@ -2220,11 +2229,14 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128(
                 for (uint32_t i = 0u; i < 4u; ++i) {
                     const uint32_t out_idx = tid + i * 128u;
                     const uint32_t gr = col0 + sub * 32u + (out_idx & 31u);
-                    const float p2 = (gr < r_total) ? hix2_v7_micro_exp_pow2_f32(exp_u4, gr, k_cols, blk_k, ch << 1) : 1.0f;
-                    acc_e[i] += float(tg_c[out_idx]) * p2;
+                    const float p2 = (gr < r_total) ? hix2_v7_micro_exp_pow2_f32(exp_u4, gr, k_cols, blk_k, kt0) : 1.0f;
+                    acc_e[sub][i] += float(tg_c[out_idx]) * p2;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+        }
+        #pragma unroll
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
             #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
                 const uint32_t out_idx = tid + i * 128u;
@@ -2234,15 +2246,15 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128(
                 if (lm < count && s_pid[lm] >= 0) {
                     const uint32_t pid = uint32_t(s_pid[lm]);
                     const uint32_t c = col0 + sub * 32u + ln;
-                    val = acc_e[i] * x_sc[pid];
+                    val = acc_e[sub][i] * x_sc[pid];
                     if (!outer_svh || desc->rot_out != 128u) {
                         val *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * hix2_v7_qad_scale_mult(desc, c);
                     }
                 }
                 tg_u[lm * 128u + sub * 32u + ln] = val;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         auto cT0 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
         auto cT1 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
