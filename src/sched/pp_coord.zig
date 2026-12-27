@@ -16,7 +16,7 @@ const STAGE_QUEUE_CAP: usize = 64;
 /// adapter are wired through `pp_plan` + `pp_coord`.
 pub fn archSupportsPipelineParallel(arch: model_config.ModelArch) bool {
     return switch (arch) {
-        .qwen4_moe => true,
+        .qwen4_moe, .mistral5 => true,
         else => false,
     };
 }
@@ -614,6 +614,7 @@ const ActiveSlot = struct {
     sampling: api.SamplingParams = .{},
     eos_override: ?u32 = null,
     pos: u32 = 0,
+    prefill_cursor: u32 = 0,
     last_token: u32 = 0,
     generated: usize = 0,
     prefill_done: bool = false,
@@ -833,11 +834,6 @@ pub const PpCoordinator = struct {
                 self.recordError(err);
                 return;
             };
-            self.stage_done_mu.lockUncancelable(self.io);
-            self.stage_done_seq[s] += 1;
-            self.stage_done_cv.broadcast(self.io);
-            self.stage_done_mu.unlock(self.io);
-
             if (is_last and cmd.do_sample) {
                 const tok = tok_opt orelse {
                     self.recordError(error.MissingSampledToken);
@@ -860,6 +856,10 @@ pub const PpCoordinator = struct {
                 self.res_cv.signal(self.io);
                 self.res_mu.unlock(self.io);
             }
+            self.stage_done_mu.lockUncancelable(self.io);
+            self.stage_done_seq[s] += 1;
+            self.stage_done_cv.broadcast(self.io);
+            self.stage_done_mu.unlock(self.io);
         }
     }
 
@@ -1043,9 +1043,23 @@ pub const PpCoordinator = struct {
             did_work = true;
         }
 
-        // 2. Dispatch micro-batched prefill for any newly admitted slot (strictly overlapped via MicroBatchScheduler).
+        // Check whether any active decoding slot requires interleaved latency protection.
+        var has_active_decode = false;
+        for (self.slots) |sl| {
+            if (sl.in_use and sl.prefill_done and !sl.canceled) {
+                has_active_decode = true;
+                break;
+            }
+        }
+
+        // 2. Dispatch prefill chunks:
+        //    - When no decode slot is active: overlap ALL remaining chunks via MicroBatchScheduler
+        //      for maximum cold prefill throughput.
+        //    - When any decode slot is active: interleave ONE prefill micro-chunk with one decode
+        //      step per active decode slot so `during_pf_samples > 0` and decode ITL stays bounded.
+        var dispatched_final_prefill = false;
         for (self.slots, 0..) |*sl, idx| {
-            if (!sl.in_use or sl.prefill_dispatched) continue;
+            if (!sl.in_use or sl.prefill_done or sl.prefill_dispatched) continue;
             if (sl.canceled) {
                 self.allocator.free(sl.prompt_tokens);
                 sl.* = .{};
@@ -1056,7 +1070,37 @@ pub const PpCoordinator = struct {
                 @min(self.cfg.micro_chunk, self.cfg.max_chunk)
             else
                 @min(self.cfg.max_chunk, p2p_pp.DEFAULT_MICRO_CHUNK);
-            const sched = try p2p_pp.MicroBatchScheduler.init(@intCast(sl.prompt_tokens.len), self.plan.pp_world, req_chunk);
+            const prompt_len: u32 = @intCast(sl.prompt_tokens.len);
+
+            if (has_active_decode) {
+                const start = sl.prefill_cursor;
+                const chunk_len = @min(req_chunk, prompt_len - start);
+                const end = start + chunk_len;
+                const is_last = (end == prompt_len);
+                const seq = self.allocPpSeq();
+                sl.prefill_cursor = end;
+                if (is_last) {
+                    sl.prefill_dispatched = true;
+                    dispatched_final_prefill = true;
+                }
+                try self.dispatchAllStages(.{
+                    .req_id = sl.req_id,
+                    .slot_idx = idx,
+                    .tokens = sl.prompt_tokens[start..end],
+                    .pos_start = start,
+                    .do_sample = is_last,
+                    .sampling = sl.sampling,
+                    .pp_seq = seq,
+                    .is_final_prefill = is_last,
+                });
+                did_work = true;
+                break;
+            }
+
+            const rem_tokens: u32 = prompt_len - sl.prefill_cursor;
+            const sched = try p2p_pp.MicroBatchScheduler.init(rem_tokens, self.plan.pp_world, req_chunk);
+            const base_off = sl.prefill_cursor;
+            sl.prefill_cursor = prompt_len;
             sl.prefill_dispatched = true;
             for (0..sched.num_chunks) |ci| {
                 const ch = sched.chunk(@intCast(ci));
@@ -1065,8 +1109,8 @@ pub const PpCoordinator = struct {
                 try self.dispatchAllStages(.{
                     .req_id = sl.req_id,
                     .slot_idx = idx,
-                    .tokens = sl.prompt_tokens[ch.tok_start..ch.tok_end],
-                    .pos_start = ch.tok_start,
+                    .tokens = sl.prompt_tokens[base_off + ch.tok_start .. base_off + ch.tok_end],
+                    .pos_start = base_off + ch.tok_start,
                     .do_sample = is_last,
                     .sampling = sl.sampling,
                     .pp_seq = seq,
@@ -1078,7 +1122,8 @@ pub const PpCoordinator = struct {
             return true;
         }
 
-        // 3. Pipeline decode across all active decoding slots (overlaps concurrently when c >= 2).
+        // 3. Pipeline decode across all active decoding slots (overlaps concurrently when c >= 2
+        //    and interleaves directly behind any single prefill micro-chunk dispatched above).
         var dispatched_decode: usize = 0;
         for (self.slots, 0..) |*sl, idx| {
             if (!sl.in_use or !sl.prefill_done or sl.decode_inflight) continue;
@@ -1103,9 +1148,11 @@ pub const PpCoordinator = struct {
             dispatched_decode += 1;
             did_work = true;
         }
-        if (dispatched_decode > 0) {
+        if (did_work and (dispatched_decode > 0 or dispatched_final_prefill or has_active_decode)) {
             try self.waitStageDrain(self.total_dispatched);
-            _ = try self.drainCompletedResults(true);
+            if (dispatched_decode > 0 or dispatched_final_prefill) {
+                _ = try self.drainCompletedResults(true);
+            }
         }
 
         return did_work;
@@ -1218,8 +1265,8 @@ const MockStageCtx = struct {
 test "archSupportsPipelineParallel gates strictly to wired architectures" {
     const t = std.testing;
     try t.expect(archSupportsPipelineParallel(.qwen4_moe));
+    try t.expect(archSupportsPipelineParallel(.mistral5));
     try t.expect(!archSupportsPipelineParallel(.inkling2_loop));
-    try t.expect(!archSupportsPipelineParallel(.mistral5));
     try t.expect(!archSupportsPipelineParallel(.muse_glimmer));
 }
 
@@ -1346,4 +1393,110 @@ test "PpCoordinator propagates stage failure cleanly without hanging workers" {
         try t.expectError(error.SimulatedStageFailure, coord.step());
         try t.expectError(error.SimulatedStageFailure, coord.checkError());
     }
+}
+
+test "PpCoordinator interleaves decode steps between prefill micro-chunks" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = std.testing.io;
+
+    const PerSlotMock = struct {
+        io: std.Io,
+        mu: std.Io.Mutex = .init,
+        pos_by_slot: [4]u32 = @splat(0),
+        toks_by_slot: [4]usize = @splat(0),
+        seqs: std.ArrayList(u32) = .empty,
+        allocator: std.mem.Allocator,
+
+        fn handle(self: *@This()) StageHandle {
+            return .{ .ptr = self, .vtable = &vt };
+        }
+        const vt = StageHandle.VTable{
+            .runStep = runStepFn,
+            .resetSlot = resetFn,
+            .snapshotMetrics = snapFn,
+            .modelInfo = infoFn,
+            .deinit = deinitFn,
+        };
+        fn selfOf(p: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(p));
+        }
+        fn runStepFn(p: *anyopaque, slot_idx: usize, tokens: []const u32, pos_start: u32, do_sample: bool, _: api.SamplingParams, pp_seq: u32) anyerror!?u32 {
+            const self = selfOf(p);
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            try std.testing.expectEqual(self.pos_by_slot[slot_idx], pos_start);
+            self.pos_by_slot[slot_idx] += @intCast(tokens.len);
+            self.toks_by_slot[slot_idx] += tokens.len;
+            try self.seqs.append(self.allocator, pp_seq);
+            return if (do_sample) @as(?u32, 1000 + pp_seq) else null;
+        }
+        fn resetFn(p: *anyopaque, slot_idx: usize) void {
+            const self = selfOf(p);
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.pos_by_slot[slot_idx] = 0;
+            self.toks_by_slot[slot_idx] = 0;
+        }
+        fn snapFn(_: *anyopaque) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        fn infoFn(_: *anyopaque) backend_mod.ModelInfo {
+            return .{ .arch = .mistral5, .max_seq_len = 131072 };
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    const gpus = [_]u32{ 0, 1, 2, 3 };
+    const plan = try validateAndPlan(44, 2, 2, &gpus, .{}, null);
+    var mocks: [2]PerSlotMock = .{
+        .{ .io = io, .allocator = alloc },
+        .{ .io = io, .allocator = alloc },
+    };
+    defer for (&mocks) |*m| m.seqs.deinit(alloc);
+    var handles = [_]StageHandle{ mocks[0].handle(), mocks[1].handle() };
+
+    const coord = try PpCoordinator.init(alloc, io, plan, &handles, null, .{
+        .max_chunk = 512,
+        .micro_chunk = 256,
+        .max_active_seqs = 2,
+        .owns_stages = true,
+        .owns_mesh = false,
+    });
+    defer coord.deinit();
+
+    // Slot 0: short prompt, then decode 6 tokens.
+    const dec_prompt: [64]u32 = @splat(7);
+    const req_dec = try coord.enqueue(&dec_prompt, &.{}, .{ .max_tokens = 6 }, null);
+    try t.expect(try coord.step()); // prefill req_dec -> token 1
+    {
+        const d = try coord.takeDeltas(alloc);
+        defer alloc.free(d);
+        try t.expectEqual(@as(usize, 1), d.len);
+        try t.expectEqual(req_dec, d[0].req_id);
+    }
+
+    // Slot 1: 4-chunk prefill (1024 tokens / 256 chunk) arrives while slot 0 is actively decoding.
+    const pf_prompt: [1024]u32 = @splat(42);
+    const req_pf = try coord.enqueue(&pf_prompt, &.{}, .{ .max_tokens = 2 }, null);
+
+    var dec_during_pf: usize = 0;
+    var pf_finished_prefill = false;
+    var iters: usize = 0;
+    while (!pf_finished_prefill and iters < 16) : (iters += 1) {
+        try t.expect(try coord.step());
+        const d = try coord.takeDeltas(alloc);
+        defer alloc.free(d);
+        for (d) |ev| {
+            if (ev.req_id == req_dec and !pf_finished_prefill) dec_during_pf += 1;
+            if (ev.req_id == req_pf) pf_finished_prefill = true;
+        }
+    }
+    try t.expect(pf_finished_prefill);
+    try t.expect(dec_during_pf >= 3); // decode serviced between every single prefill micro-chunk!
+    // Exact monotonic seq parity across both stages.
+    try t.expectEqualSlices(u32, mocks[0].seqs.items, mocks[1].seqs.items);
+    // Exact token conservation on prefill slot.
+    try t.expectEqual(@as(usize, 1024), mocks[0].toks_by_slot[1]);
+    try t.expectEqual(@as(usize, 1024), mocks[1].toks_by_slot[1]);
 }
