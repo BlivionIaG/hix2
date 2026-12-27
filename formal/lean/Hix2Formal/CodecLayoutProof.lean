@@ -472,36 +472,228 @@ theorem pack8_unpack8_int_roundtrip (q0 q1 q2 q3 q4 q5 q6 q7 : Int)
          decode_encode_i4 q4 h4.1 h4.2, decode_encode_i4 q5 h5.1 h5.2,
          decode_encode_i4 q6 h6.1 h6.2, decode_encode_i4 q7 h7.1 h7.2⟩
 
-/-! ## 4. RDNA3 `W4A4` `WPAD=20` 16B-Aligned LDS Tile Addressing -/
+/-! ## 4. Parameterized `W4A4` LDS Tile Addressing (`WPAD=17` Active & `WPAD=20` Aligned) -/
+
+/-- Conservative 32 KiB LDS budget check. -/
+def lds32KiBBytes : Nat := 32768
+
+/-- Number of rows per `16×16` WMMA LDS tile. -/
+def w4a4TileRows : Nat := 16
+
+/-- Number of tiles in the 16-tile staging budget comparison. -/
+def w4a4NumTiles : Nat := 16
+
+/-- Parameterized linear word offset inside one `rows × wpad` LDS tile: `row * wpad + word`. -/
+def w4a4LdsIdx (wpad row word : Nat) : Nat :=
+  row * wpad + word
+
+/-- Words per `rows × wpad` LDS tile. -/
+def w4a4LdsTileWords (rows wpad : Nat) : Nat :=
+  rows * wpad
+
+/-- Bytes per `rows × wpad` LDS tile (`uint32_t`). -/
+def w4a4LdsTileBytes (rows wpad : Nat) : Nat :=
+  rows * wpad * 4
+
+/-- Parameterized multi-tile word offset across tiles of `rows × wpad` words. -/
+def w4a4LdsTiledIdx (rows wpad tile row word : Nat) : Nat :=
+  tile * (rows * wpad) + w4a4LdsIdx wpad row word
+
+theorem w4a4_lds_idx_in_bounds {rows wpad row word : Nat}
+    (hRow : row < rows) (hWord : word < wpad) :
+    w4a4LdsIdx wpad row word < w4a4LdsTileWords rows wpad := by
+  unfold w4a4LdsIdx w4a4LdsTileWords
+  have hStep : (row + 1) * wpad ≤ rows * wpad := Nat.mul_le_mul_right wpad hRow
+  rw [Nat.add_mul, Nat.one_mul] at hStep
+  omega
+
+theorem w4a4_lds_idx_injective {wpad row1 row2 word1 word2 : Nat}
+    (hWord1 : word1 < wpad) (hWord2 : word2 < wpad)
+    (hEq : w4a4LdsIdx wpad row1 word1 = w4a4LdsIdx wpad row2 word2) :
+    row1 = row2 ∧ word1 = word2 := by
+  unfold w4a4LdsIdx at hEq
+  have hWord : word1 = word2 := by
+    have hm := congrArg (· % wpad) hEq
+    simpa [Nat.add_mod, Nat.mul_mod_left, Nat.mod_eq_of_lt hWord1, Nat.mod_eq_of_lt hWord2] using hm
+  subst hWord
+  have hPos : 0 < wpad := Nat.lt_of_le_of_lt (Nat.zero_le _) hWord1
+  have hRow : row1 = row2 :=
+    Nat.eq_of_mul_eq_mul_right hPos (Nat.add_right_cancel hEq)
+  exact ⟨hRow, rfl⟩
+
+theorem w4a4_lds_tiled_idx_in_bounds {numTiles rows wpad tile row word : Nat}
+    (hTile : tile < numTiles) (hRow : row < rows) (hWord : word < wpad) :
+    w4a4LdsTiledIdx rows wpad tile row word < numTiles * w4a4LdsTileWords rows wpad ∧
+    w4a4LdsTiledIdx rows wpad tile row word * 4 < numTiles * w4a4LdsTileBytes rows wpad := by
+  unfold w4a4LdsTiledIdx w4a4LdsTileBytes
+  have hIn : w4a4LdsIdx wpad row word < rows * wpad := w4a4_lds_idx_in_bounds hRow hWord
+  unfold w4a4LdsTileWords
+  have hStep : (tile + 1) * (rows * wpad) ≤ numTiles * (rows * wpad) :=
+    Nat.mul_le_mul_right (rows * wpad) hTile
+  rw [Nat.add_mul, Nat.one_mul] at hStep
+  have hWordLt : tile * (rows * wpad) + w4a4LdsIdx wpad row word < numTiles * (rows * wpad) := by
+    omega
+  have hByteLt : (tile * (rows * wpad) + w4a4LdsIdx wpad row word) * 4 <
+      numTiles * (rows * wpad * 4) := by
+    rw [← Nat.mul_assoc numTiles (rows * wpad) 4]
+    omega
+  exact ⟨hWordLt, hByteLt⟩
+
+theorem w4a4_lds_tiled_idx_injective {rows wpad tile1 tile2 row1 row2 word1 word2 : Nat}
+    (hRow1 : row1 < rows) (hRow2 : row2 < rows)
+    (hWord1 : word1 < wpad) (hWord2 : word2 < wpad)
+    (hEq : w4a4LdsTiledIdx rows wpad tile1 row1 word1 = w4a4LdsTiledIdx rows wpad tile2 row2 word2) :
+    tile1 = tile2 ∧ row1 = row2 ∧ word1 = word2 := by
+  have hIn1 : w4a4LdsIdx wpad row1 word1 < rows * wpad := w4a4_lds_idx_in_bounds hRow1 hWord1
+  have hIn2 : w4a4LdsIdx wpad row2 word2 < rows * wpad := w4a4_lds_idx_in_bounds hRow2 hWord2
+  unfold w4a4LdsTiledIdx at hEq
+  have hIdxEq : w4a4LdsIdx wpad row1 word1 = w4a4LdsIdx wpad row2 word2 := by
+    have hm := congrArg (· % (rows * wpad)) hEq
+    simpa [Nat.add_mod, Nat.mul_mod_left, Nat.mod_eq_of_lt hIn1, Nat.mod_eq_of_lt hIn2] using hm
+  have hTilePos : 0 < rows * wpad := Nat.lt_of_le_of_lt (Nat.zero_le _) hIn1
+  have hTileEq : tile1 = tile2 :=
+    Nat.eq_of_mul_eq_mul_right hTilePos (Nat.add_right_cancel (hIdxEq ▸ hEq))
+  have ⟨hRowEq, hWordEq⟩ := w4a4_lds_idx_injective hWord1 hWord2 hIdxEq
+  exact ⟨hTileEq, hRowEq, hWordEq⟩
+
+/-- Any odd LDS row stride (`wpad % 2 = 1`) is 32-bank conflict-free across distinct rows `< 32`. -/
+theorem w4a4_lds_odd_stride_bank_conflict_free {wpad row1 row2 col : Nat}
+    (hOdd : wpad % 2 = 1)
+    (hr1 : row1 < 32) (hr2 : row2 < 32) (hNe : row1 ≠ row2) :
+    w4a4LdsIdx wpad row1 col % 32 ≠ w4a4LdsIdx wpad row2 col % 32 := by
+  unfold w4a4LdsIdx
+  intro hEq
+  have hHelper : ∀ a b : Nat, a < b → b - a < 32 →
+      (a * wpad + col) % 32 = (b * wpad + col) % 32 → False := by
+    intro a b hLt hDiff hMod
+    have hDvd : 32 ∣ (b - a) * wpad := by
+      have hSub : b * wpad + col - (a * wpad + col) = (b - a) * wpad := by
+        rw [Nat.sub_mul]
+        omega
+      have hModEq : (b * wpad + col) % 32 = (a * wpad + col) % 32 := hMod.symm
+      have hDivA := Nat.div_add_mod (a * wpad + col) 32
+      have hDivB := Nat.div_add_mod (b * wpad + col) 32
+      refine ⟨(b * wpad + col) / 32 - (a * wpad + col) / 32, ?_⟩
+      rw [Nat.mul_sub_left_distrib]
+      omega
+    have hTwoPow : ∀ (k d : Nat), (2 ^ k) ∣ d * wpad → (2 ^ k) ∣ d := by
+      intro k
+      induction k with
+      | zero => intro d _; exact Nat.one_dvd d
+      | succ k ih =>
+        intro d hd
+        have hEvenProd : 2 ∣ d * wpad :=
+          Nat.dvd_trans ⟨2 ^ k, by rw [Nat.pow_succ, Nat.mul_comm]⟩ hd
+        have hEvenD : 2 ∣ d := by
+          have := congrArg (· % 2) (Classical.choose_spec hEvenProd)
+          have hdMod : d % 2 = 0 := by
+            rw [Nat.mul_mod, hOdd, Nat.mul_one, Nat.mod_mod] at this
+            omega
+          exact Nat.dvd_of_mod_eq_zero hdMod
+        obtain ⟨d', rfl⟩ := hEvenD
+        have hd' : (2 ^ k) ∣ d' * wpad := by
+          obtain ⟨q, hq⟩ := hd
+          refine ⟨q, ?_⟩
+          have : 2 * (d' * wpad) = 2 * (2 ^ k * q) := by
+            have h1 : (2 * d') * wpad = 2 * (d' * wpad) := Nat.mul_assoc 2 d' wpad
+            have h2 : 2 ^ (k + 1) * q = 2 * (2 ^ k * q) := by
+              rw [Nat.pow_succ, Nat.mul_comm (2 ^ k) 2, Nat.mul_assoc]
+            rw [← h1, ← h2]
+            exact hq
+          exact Nat.eq_of_mul_eq_mul_left (by decide) this
+        obtain ⟨r, hr⟩ := ih d' hd'
+        exact ⟨r, by rw [hr, Nat.pow_succ, Nat.mul_comm (2 ^ k) 2, Nat.mul_assoc]⟩
+    have hDvdDiff : 32 ∣ (b - a) := by
+      have h5 : 2 ^ 5 = 32 := by decide
+      rw [← h5] at hDvd ⊢
+      exact hTwoPow 5 (b - a) hDvd
+    have hLe : 32 ≤ b - a := Nat.le_of_dvd (by omega) hDvdDiff
+    omega
+  rcases Nat.lt_trichotomy row1 row2 with hLt | hE | hGt
+  · exact hHelper row1 row2 hLt (by omega) hEq
+  · exact hNe hE
+  · exact hHelper row2 row1 hGt (by omega) hEq.symm
+
+/-- Whenever `wpad` is a multiple of 4 words, every row byte offset is 16-byte aligned. -/
+theorem w4a4_lds_mult4_row_aligned16 {wpad : Nat} (hMul4 : wpad % 4 = 0) (row : Nat) :
+    (row * (wpad * 4)) % 16 = 0 := by
+  have h16 : (wpad * 4) % 16 = 0 := by omega
+  rw [Nat.mul_mod, h16, Nat.mul_zero, Nat.zero_mod]
+
+/-! ### 4a. Active `WPAD = 17` Layout (`kernels/hip/quant/w4a4_prefill.hip` on `origin/main`) -/
+
+/-- Active padded row stride in `uint32_t` words (`16` payload words + `1` padding word = `68 B`). -/
+def wpad17 : Nat := 17
+
+def wpad17TileWords : Nat := w4a4LdsTileWords w4a4TileRows wpad17
+def wpad17TileBytes : Nat := w4a4LdsTileBytes w4a4TileRows wpad17
+def wpad17TotalBytes : Nat := w4a4NumTiles * wpad17TileBytes
+def wpad17Idx (row word : Nat) : Nat := w4a4LdsIdx wpad17 row word
+def wpad17TiledIdx (tile row word : Nat) : Nat := w4a4LdsTiledIdx w4a4TileRows wpad17 tile row word
+
+theorem wpad17_tile_constants :
+    wpad17TileWords = 272 ∧
+    wpad17TileBytes = 1088 ∧
+    wpad17TotalBytes = 17408 ∧
+    wpad17TotalBytes ≤ lds32KiBBytes := by
+  decide
+
+theorem wpad17_idx_in_bounds {row word : Nat}
+    (hRow : row < w4a4TileRows) (hWord : word < wpad17) :
+    wpad17Idx row word < wpad17TileWords :=
+  w4a4_lds_idx_in_bounds hRow hWord
+
+theorem wpad17_idx_injective {row1 row2 word1 word2 : Nat}
+    (hWord1 : word1 < wpad17) (hWord2 : word2 < wpad17)
+    (hEq : wpad17Idx row1 word1 = wpad17Idx row2 word2) :
+    row1 = row2 ∧ word1 = word2 :=
+  w4a4_lds_idx_injective hWord1 hWord2 hEq
+
+/-- Active `WPAD = 17` odd stride is 32-bank conflict-free across all 16 rows of a tile. -/
+theorem wpad17_bank_conflict_free {row1 row2 col : Nat}
+    (hr1 : row1 < w4a4TileRows) (hr2 : row2 < w4a4TileRows) (hNe : row1 ≠ row2) :
+    wpad17Idx row1 col % 32 ≠ wpad17Idx row2 col % 32 :=
+  w4a4_lds_odd_stride_bank_conflict_free (by decide) (by unfold w4a4TileRows at hr1; omega)
+    (by unfold w4a4TileRows at hr2; omega) hNe
+
+theorem wpad17_tiled_idx_in_bounds {tile row word : Nat}
+    (hTile : tile < w4a4NumTiles) (hRow : row < w4a4TileRows) (hWord : word < wpad17) :
+    wpad17TiledIdx tile row word < w4a4NumTiles * wpad17TileWords ∧
+    wpad17TiledIdx tile row word * 4 < wpad17TotalBytes :=
+  w4a4_lds_tiled_idx_in_bounds hTile hRow hWord
+
+theorem wpad17_tiled_idx_injective {tile1 tile2 row1 row2 word1 word2 : Nat}
+    (hRow1 : row1 < w4a4TileRows) (hRow2 : row2 < w4a4TileRows)
+    (hWord1 : word1 < wpad17) (hWord2 : word2 < wpad17)
+    (hEq : wpad17TiledIdx tile1 row1 word1 = wpad17TiledIdx tile2 row2 word2) :
+    tile1 = tile2 ∧ row1 = row2 ∧ word1 = word2 :=
+  w4a4_lds_tiled_idx_injective hRow1 hRow2 hWord1 hWord2 hEq
+
+/-! ### 4b. Upcoming RDNA3 `WPAD = 20` 16B-Aligned Layout (`#388`) -/
 
 /-- Padded row stride in `uint32_t` words (`16` payload words + `4` padding words = `80 B`). -/
 def wpad20 : Nat := 20
 
 /-- Rows per `16×16` WMMA LDS tile. -/
-def wpad20TileRows : Nat := 16
+def wpad20TileRows : Nat := w4a4TileRows
 
 /-- Words per LDS tile: `16 * 20 = 320` (`uint32_t`). -/
-def wpad20TileWords : Nat := wpad20TileRows * wpad20
+def wpad20TileWords : Nat := w4a4LdsTileWords w4a4TileRows wpad20
 
 /-- Bytes per LDS tile: `320 * 4 = 1,280 B`. -/
-def wpad20TileBytes : Nat := wpad20TileWords * 4
+def wpad20TileBytes : Nat := w4a4LdsTileBytes w4a4TileRows wpad20
 
 /-- Number of tiles resident in the `20,480 B` staging layout. -/
-def wpad20NumTiles : Nat := 16
+def wpad20NumTiles : Nat := w4a4NumTiles
 
 /-- Total bytes for 16 tiles: `16 * 1,280 = 20,480 B`. -/
-def wpad20TotalBytes : Nat := wpad20NumTiles * wpad20TileBytes
-
-/-- Conservative 32 KiB LDS budget check (`20,480 ≤ 32,768`). -/
-def lds32KiBBytes : Nat := 32768
+def wpad20TotalBytes : Nat := w4a4NumTiles * wpad20TileBytes
 
 /-- Linear word offset inside one `16×20` padded LDS tile: `row * 20 + word`. -/
-def wpad20Idx (row word : Nat) : Nat :=
-  row * wpad20 + word
+def wpad20Idx (row word : Nat) : Nat := w4a4LdsIdx wpad20 row word
 
 /-- Multi-tile word offset across 16 tiles. -/
-def wpad20TiledIdx (tile row word : Nat) : Nat :=
-  tile * wpad20TileWords + wpad20Idx row word
+def wpad20TiledIdx (tile row word : Nat) : Nat := w4a4LdsTiledIdx w4a4TileRows wpad20 tile row word
 
 theorem wpad20_tile_constants :
     wpad20TileWords = 320 ∧
@@ -512,22 +704,19 @@ theorem wpad20_tile_constants :
 
 theorem wpad20_idx_in_bounds {row word : Nat}
     (hRow : row < wpad20TileRows) (hWord : word < wpad20) :
-    wpad20Idx row word < wpad20TileWords := by
-  unfold wpad20Idx wpad20TileWords wpad20TileRows wpad20 at *
-  omega
+    wpad20Idx row word < wpad20TileWords :=
+  w4a4_lds_idx_in_bounds hRow hWord
 
 theorem wpad20_idx_injective {row1 row2 word1 word2 : Nat}
     (hWord1 : word1 < wpad20) (hWord2 : word2 < wpad20)
     (hEq : wpad20Idx row1 word1 = wpad20Idx row2 word2) :
-    row1 = row2 ∧ word1 = word2 := by
-  unfold wpad20Idx wpad20 at *
-  omega
+    row1 = row2 ∧ word1 = word2 :=
+  w4a4_lds_idx_injective hWord1 hWord2 hEq
 
 /-- Every padded row starts on a 16-byte boundary: `(row * 80) % 16 = 0`. -/
 theorem wpad20_row_aligned16 (row : Nat) :
-    (row * (wpad20 * 4)) % 16 = 0 := by
-  unfold wpad20
-  omega
+    (row * (wpad20 * 4)) % 16 = 0 :=
+  w4a4_lds_mult4_row_aligned16 (by decide) row
 
 /-- Every multi-tile address `(tile, row, word)` is bounded `< 5,120` words (`20,480 B`) and injective. -/
 theorem wpad20_tiled_idx_in_bounds {tile row word : Nat}
@@ -535,20 +724,14 @@ theorem wpad20_tiled_idx_in_bounds {tile row word : Nat}
     (hRow : row < wpad20TileRows)
     (hWord : word < wpad20) :
     wpad20TiledIdx tile row word < wpad20NumTiles * wpad20TileWords ∧
-    wpad20TiledIdx tile row word * 4 < wpad20TotalBytes := by
-  unfold wpad20TiledIdx wpad20TotalBytes wpad20TileBytes
-  have hIn := wpad20_idx_in_bounds hRow hWord
-  unfold wpad20TileWords wpad20TileRows wpad20NumTiles wpad20 at *
-  omega
+    wpad20TiledIdx tile row word * 4 < wpad20TotalBytes :=
+  w4a4_lds_tiled_idx_in_bounds hTile hRow hWord
 
 theorem wpad20_tiled_idx_injective {tile1 tile2 row1 row2 word1 word2 : Nat}
     (hRow1 : row1 < wpad20TileRows) (hRow2 : row2 < wpad20TileRows)
     (hWord1 : word1 < wpad20) (hWord2 : word2 < wpad20)
     (hEq : wpad20TiledIdx tile1 row1 word1 = wpad20TiledIdx tile2 row2 word2) :
-    tile1 = tile2 ∧ row1 = row2 ∧ word1 = word2 := by
-  have h1 := wpad20_idx_in_bounds hRow1 hWord1
-  have h2 := wpad20_idx_in_bounds hRow2 hWord2
-  unfold wpad20TiledIdx wpad20Idx wpad20TileWords wpad20TileRows wpad20 at *
-  omega
+    tile1 = tile2 ∧ row1 = row2 ∧ word1 = word2 :=
+  w4a4_lds_tiled_idx_injective hRow1 hRow2 hWord1 hWord2 hEq
 
 end Hix2Formal.CodecLayout

@@ -41,8 +41,9 @@ Zero-runtime, zero-Mathlib Lean 4 (`v4.36.0`) formal verification suite for `hix
   contiguous layer partitioning soundness, and balanced `TP=N` remainder sharding
 - `Hix2Formal.KvRingArbiter`: SWA speculative ring anti-aliasing (`C ≥ W + D`) with explicit
   `C = W` collision counterexample, `KirKvO1` ring & Tier-0/Tier-1 disjointness, and
-  `VramBudgetArbiter` grant/release conservation invariants across arbitrary traces
+  `VramBudgetArbiter` per-class `VramLedger` grant/release/`grantWithReclaim` conservation invariants
 - `Hix2Formal.CodecLayout`: `HI2 v7` / `FITQ 2.0` `input_major` AoS & uniform SoA bijections,
   Tier-1 `K_out` strictly ascending index uniqueness, signed `int4` 8-nibble `BitVec 32`
-  pack/unpack bijection, and RDNA3 `W4A4` `WPAD=20` 16B-aligned LDS tile addressing
+  pack/unpack bijection, and parameterized `W4A4` LDS tile addressing (active `WPAD=17`
+  bank-conflict-free + upcoming RDNA3 `WPAD=20` 16B-aligned)
 -/

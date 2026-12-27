@@ -183,206 +183,410 @@ theorem kirKvO1_tier0_active_addrs_disjoint
     Nat.eq_of_mul_eq_mul_right hPos (Nat.add_right_cancel hMulEq)
   exact hNe (kirKvO1_window_non_aliasing cap start len p1 p2 hLen hp1 hp2 hSlotEq)
 
-/-! ## 3. `VramBudgetArbiter` Grant / Release Conservation Invariant -/
+/-! ## 3. `VramBudgetArbiter` Per-Class `VramLedger` & Reclaim Conservation Invariant -/
 
-/-- Sum of all active grant sizes. -/
-def sumGrants : List Nat → Nat
-  | [] => 0
-  | g :: gs => g + sumGrants gs
+/-- Exact mirror of `BudgetClass` in `src/mem/vram_arbiter.zig`. -/
+inductive BudgetClass where
+  | weights
+  | kvTier0
+  | kvLandmark
+  | kvScratch
+  | stagingVram
+  | expertPager
+  | workspace
+  deriving DecidableEq, Repr
+
+/-- Exact mirror of `VramLedger` in `src/mem/vram_arbiter.zig`. -/
+structure VramLedger where
+  weights : Nat := 0
+  kvTier0 : Nat := 0
+  kvLandmark : Nat := 0
+  kvScratch : Nat := 0
+  stagingVram : Nat := 0
+  expertPager : Nat := 0
+  workspace : Nat := 0
+  deriving DecidableEq, Repr
+
+/-- Total allocated bytes across all 7 budget classes (`VramLedger.total`). -/
+def VramLedger.total (l : VramLedger) : Nat :=
+  l.weights + l.kvTier0 + l.kvLandmark + l.kvScratch +
+  l.stagingVram + l.expertPager + l.workspace
+
+/-- Total KV-attributed bytes (`VramLedger.kvTotal`). -/
+def VramLedger.kvTotal (l : VramLedger) : Nat :=
+  l.kvTier0 + l.kvLandmark + l.kvScratch
+
+/-- Read one class slot (`VramLedger.slotVal`). -/
+def VramLedger.get (l : VramLedger) : BudgetClass → Nat
+  | .weights => l.weights
+  | .kvTier0 => l.kvTier0
+  | .kvLandmark => l.kvLandmark
+  | .kvScratch => l.kvScratch
+  | .stagingVram => l.stagingVram
+  | .expertPager => l.expertPager
+  | .workspace => l.workspace
+
+/-- Write one class slot. -/
+def VramLedger.set (l : VramLedger) (c : BudgetClass) (v : Nat) : VramLedger :=
+  match c with
+  | .weights => { l with weights := v }
+  | .kvTier0 => { l with kvTier0 := v }
+  | .kvLandmark => { l with kvLandmark := v }
+  | .kvScratch => { l with kvScratch := v }
+  | .stagingVram => { l with stagingVram := v }
+  | .expertPager => { l with expertPager := v }
+  | .workspace => { l with workspace := v }
+
+theorem VramLedger.get_set_same (l : VramLedger) (c : BudgetClass) (v : Nat) :
+    (l.set c v).get c = v := by
+  cases c <;> rfl
+
+theorem VramLedger.get_set_other (l : VramLedger) {c1 c2 : BudgetClass} (v : Nat)
+    (hNe : c1 ≠ c2) :
+    (l.set c1 v).get c2 = l.get c2 := by
+  cases c1 <;> cases c2 <;> simp [VramLedger.set, VramLedger.get] at hNe ⊢
+
+theorem VramLedger.total_set_add (l : VramLedger) (c : BudgetClass) (delta : Nat) :
+    (l.set c (l.get c + delta)).total = l.total + delta := by
+  cases c <;> simp only [VramLedger.set, VramLedger.get, VramLedger.total] <;> omega
+
+theorem VramLedger.total_set_sub (l : VramLedger) (c : BudgetClass) (delta : Nat)
+    (hLe : delta ≤ l.get c) :
+    (l.set c (l.get c - delta)).total = l.total - delta := by
+  cases c <;> simp only [VramLedger.set, VramLedger.get, VramLedger.total] at hLe ⊢ <;> omega
+
+theorem VramLedger.get_le_total (l : VramLedger) (c : BudgetClass) :
+    l.get c ≤ l.total := by
+  cases c <;> simp only [VramLedger.get, VramLedger.total] <;> omega
 
 /--
-State of `VramBudgetArbiter`:
-- `budget = totalVram - kfdSafetyReserve`
-- `used` tracks total allocated bytes across all classes (including auxiliary arenas)
-- `auxUsed` tracks bytes allocated inside a growth-capped auxiliary arena (`auxUsed ≤ auxCap`)
-- `activeGrants` records the multiset of outstanding grant sizes
+Exact mirror of `VramBudgetArbiter` in `src/mem/vram_arbiter.zig`:
+- `usableBytes = totalVram - kfdReserve`
+- `ledger` tracks per-class allocations across all 7 `BudgetClass` slots
+- `reclaimedFromExperts` accumulates bytes reclaimed from `expertPager`
+- hard invariant: `ledger.total ≤ totalVram - kfdReserve`
 -/
 structure ArbiterState where
   totalVram : Nat
   kfdReserve : Nat
-  auxCap : Nat
-  used : Nat
-  auxUsed : Nat
-  activeGrants : List Nat
+  ledger : VramLedger
+  reclaimedFromExperts : Nat
   hReserve : kfdReserve ≤ totalVram
-  hUsedLe : used ≤ totalVram - kfdReserve
-  hSumEq : used = sumGrants activeGrants
-  hAuxLe : auxUsed ≤ auxCap
-  hAuxInUsed : auxUsed ≤ used
+  hUsedLe : ledger.total ≤ totalVram - kfdReserve
 
-/-- Usable VRAM headroom above the hard KFD safety reserve watermark. -/
-def ArbiterState.budget (s : ArbiterState) : Nat :=
+def ArbiterState.usableBytes (s : ArbiterState) : Nat :=
   s.totalVram - s.kfdReserve
 
-/-- Construct an empty arbiter state with zero allocations. -/
-def ArbiterState.init (totalVram kfdReserve auxCap : Nat) (hRes : kfdReserve ≤ totalVram) :
+def ArbiterState.totalAllocated (s : ArbiterState) : Nat :=
+  s.ledger.total
+
+def ArbiterState.freeBytes (s : ArbiterState) : Nat :=
+  s.usableBytes - s.totalAllocated
+
+/-- Construct an empty arbiter state with zero allocations across all classes. -/
+def ArbiterState.init (totalVram kfdReserve : Nat) (hRes : kfdReserve ≤ totalVram) :
     ArbiterState where
   totalVram := totalVram
   kfdReserve := kfdReserve
-  auxCap := auxCap
-  used := 0
-  auxUsed := 0
-  activeGrants := []
+  ledger := {}
+  reclaimedFromExperts := 0
   hReserve := hRes
   hUsedLe := Nat.zero_le _
-  hSumEq := rfl
-  hAuxLe := Nat.zero_le _
-  hAuxInUsed := Nat.zero_le _
 
-/-- Guarded `grant`: succeeds iff `used + req ≤ budget`. -/
-def tryGrant (s : ArbiterState) (req : Nat) : Option ArbiterState :=
-  if h : s.used + req ≤ s.budget then
+/-- Guarded per-class `grant`: fails closed if `totalAllocated + bytes > usableBytes`. -/
+def tryGrant (s : ArbiterState) (c : BudgetClass) (bytes : Nat) : Option ArbiterState :=
+  if bytes = 0 then
+    some s
+  else if h : s.ledger.total + bytes ≤ s.usableBytes then
     some {
       s with
-      used := s.used + req
-      activeGrants := req :: s.activeGrants
-      hUsedLe := h
-      hSumEq := by simp [sumGrants, s.hSumEq]; omega
-      hAuxInUsed := Nat.le_trans s.hAuxInUsed (Nat.le_add_right s.used req)
+      ledger := s.ledger.set c (s.ledger.get c + bytes)
+      hUsedLe := by
+        rw [VramLedger.total_set_add]
+        exact h
     }
   else
     none
 
-/-- Guarded growth-capped auxiliary arena grant: enforces both `auxUsed + req ≤ auxCap` and `used + req ≤ budget`. -/
-def tryGrantAux (s : ArbiterState) (req : Nat) : Option ArbiterState :=
-  if h : s.used + req ≤ s.budget ∧ s.auxUsed + req ≤ s.auxCap then
+/-- Guarded per-class `releaseChecked`: fails closed if `bytes > ledger.get c`. -/
+def tryReleaseChecked (s : ArbiterState) (c : BudgetClass) (bytes : Nat) : Option ArbiterState :=
+  if h : bytes ≤ s.ledger.get c then
     some {
       s with
-      used := s.used + req
-      auxUsed := s.auxUsed + req
-      activeGrants := req :: s.activeGrants
-      hUsedLe := h.1
-      hSumEq := by simp [sumGrants, s.hSumEq]; omega
-      hAuxLe := h.2
-      hAuxInUsed := Nat.add_le_add_right s.hAuxInUsed req
+      ledger := s.ledger.set c (s.ledger.get c - bytes)
+      hUsedLe := by
+        rw [VramLedger.total_set_sub s.ledger c bytes h]
+        exact Nat.le_trans (Nat.sub_le _ _) s.hUsedLe
     }
   else
     none
 
-/-- Exact `sumGrants` lemma for removing a present grant element. -/
-theorem sumGrants_erase_of_mem {gs : List Nat} {req : Nat} (hMem : req ∈ gs) :
-    req ≤ sumGrants gs ∧ sumGrants (gs.erase req) = sumGrants gs - req := by
-  induction gs with
-  | nil => simp at hMem
-  | cons g rest ih =>
-    simp only [List.erase_cons]
-    by_cases hEq : (g == req) = true
-    · have hGR : g = req := eq_of_beq hEq
-      subst hGR
-      simp [sumGrants]
-    · have hNe : g ≠ req := fun h => hEq (beq_iff_eq.mpr h)
-      have hRest : req ∈ rest := by
-        simp [hNe.symm] at hMem
-        exact hMem
-      have ⟨hLe, hEr⟩ := ih hRest
-      simp only [hEq, Bool.false_eq_true, ↓reduceIte, sumGrants, hEr]
-      omega
+/-- Saturating per-class `release` (`slot.* -|= bytes`). -/
+def releaseSaturating (s : ArbiterState) (c : BudgetClass) (bytes : Nat) : ArbiterState :=
+  let nextVal := s.ledger.get c - bytes
+  have hDec : nextVal ≤ s.ledger.get c := Nat.sub_le _ _
+  have hSub : (s.ledger.get c - nextVal) ≤ s.ledger.get c := Nat.sub_le _ _
+  {
+    s with
+    ledger := s.ledger.set c nextVal
+    hUsedLe := by
+      have hEq : s.ledger.get c - (s.ledger.get c - nextVal) = nextVal := by omega
+      rw [← hEq, VramLedger.total_set_sub s.ledger c _ hSub]
+      exact Nat.le_trans (Nat.sub_le _ _) s.hUsedLe
+  }
 
-/-- Guarded `release` of an active grant `req`: succeeds iff `req ∈ activeGrants` and `req ≤ used`. -/
-def tryRelease (s : ArbiterState) (req : Nat) : Option ArbiterState :=
-  if h : req ∈ s.activeGrants ∧ req ≤ s.used ∧ req + s.auxUsed ≤ s.used then
-    some {
+/--
+Exact mirror of `VramBudgetArbiter.grantWithReclaim`:
+- if `bytes = 0`, returns `some (s, 0)`
+- if `bytes ≤ freeBytes`, delegates to `tryGrant` and returns reclaimed `0`
+- if `c == .expertPager`, fails closed (`none`)
+- otherwise computes `deficit = bytes - freeBytes`, checks `reclaimable = expertPager - minExpertFloor`,
+  fails closed if `reclaimable < deficit`, else reclaims `deficit` from `expertPager` and grants `bytes` to `c`.
+-/
+def tryGrantWithReclaim (s : ArbiterState) (c : BudgetClass) (bytes minExpertFloor : Nat) :
+    Option (ArbiterState × Nat) :=
+  if bytes = 0 then
+    some (s, 0)
+  else if hFree : bytes ≤ s.freeBytes then
+    some ({
       s with
-      used := s.used - req
-      activeGrants := s.activeGrants.erase req
-      hUsedLe := Nat.le_trans (Nat.sub_le s.used req) s.hUsedLe
-      hSumEq := by
-        have ⟨_, hEr⟩ := sumGrants_erase_of_mem h.1
-        rw [hEr, ← s.hSumEq]
-      hAuxInUsed := by omega
-    }
-  else
-    none
-
-/-- Guarded `release` from the auxiliary arena. -/
-def tryReleaseAux (s : ArbiterState) (req : Nat) : Option ArbiterState :=
-  if h : req ∈ s.activeGrants ∧ req ≤ s.auxUsed then
-    some {
-      s with
-      used := s.used - req
-      auxUsed := s.auxUsed - req
-      activeGrants := s.activeGrants.erase req
-      hUsedLe := Nat.le_trans (Nat.sub_le s.used req) s.hUsedLe
-      hSumEq := by
-        have ⟨_, hEr⟩ := sumGrants_erase_of_mem h.1
-        rw [hEr, ← s.hSumEq]
-      hAuxLe := Nat.le_trans (Nat.sub_le s.auxUsed req) s.hAuxLe
-      hAuxInUsed := by
-        have := s.hAuxInUsed
+      ledger := s.ledger.set c (s.ledger.get c + bytes)
+      hUsedLe := by
+        rw [VramLedger.total_set_add]
+        have hLe := s.hUsedLe
+        unfold ArbiterState.freeBytes ArbiterState.totalAllocated ArbiterState.usableBytes at hFree
         omega
-    }
+    }, 0)
+  else if hNotExp : c ≠ .expertPager then
+    let deficit := bytes - s.freeBytes
+    let reclaimable := s.ledger.expertPager - minExpertFloor
+    if hRec : deficit ≤ reclaimable then
+      let reclaimedLedger := { s.ledger with expertPager := s.ledger.expertPager - deficit }
+      let nextLedger := reclaimedLedger.set c (reclaimedLedger.get c + bytes)
+      some ({
+        s with
+        ledger := nextLedger
+        reclaimedFromExperts := s.reclaimedFromExperts + deficit
+        hUsedLe := by
+          have hDefLeExp : deficit ≤ s.ledger.expertPager := by omega
+          have hAfterRec : reclaimedLedger.total = s.ledger.total - deficit := by
+            simp only [reclaimedLedger, VramLedger.total]
+            have hExpLe : s.ledger.expertPager ≤ s.ledger.total :=
+              s.ledger.get_le_total .expertPager
+            simp only [VramLedger.total] at hExpLe
+            omega
+          have hNext : nextLedger.total = reclaimedLedger.total + bytes :=
+            VramLedger.total_set_add reclaimedLedger c bytes
+          have hLe := s.hUsedLe
+          have hFreeEq : s.freeBytes = s.totalVram - s.kfdReserve - s.ledger.total := rfl
+          have hDefEq : deficit = bytes - (s.totalVram - s.kfdReserve - s.ledger.total) := rfl
+          have hExpLeTotal : s.ledger.expertPager ≤ s.ledger.total := s.ledger.get_le_total .expertPager
+          omega
+      }, deficit)
+    else
+      none
   else
     none
 
-/-- Arbiters' core safety predicate: reserve protected, exact sum conservation, aux bound. -/
+/-- Exact mirror of `VramBudgetArbiter.expertExpansionFromKvSavings`. -/
+def expertExpansionFromKvSavings (s : ArbiterState) (fullKvBaseline : Nat) : Nat :=
+  min (fullKvBaseline - s.ledger.kvTotal) s.freeBytes
+
+/-- Arbiter safety predicate: reserve protected and `totalAllocated` equals exact 7-class sum. -/
 def arbiterInv (s : ArbiterState) : Prop :=
-  s.used ≤ s.budget ∧
-  s.kfdReserve ≤ s.totalVram - s.used ∧
-  s.used = sumGrants s.activeGrants ∧
-  s.auxUsed ≤ s.auxCap
+  s.totalAllocated ≤ s.usableBytes ∧
+  s.kfdReserve ≤ s.totalVram - s.totalAllocated ∧
+  s.totalAllocated =
+    s.ledger.weights + s.ledger.kvTier0 + s.ledger.kvLandmark +
+    s.ledger.kvScratch + s.ledger.stagingVram + s.ledger.expertPager +
+    s.ledger.workspace
 
 theorem arbiterState_satisfies_inv (s : ArbiterState) : arbiterInv s := by
   have hRes := s.hReserve
   have hUsed := s.hUsedLe
-  refine ⟨hUsed, ?_, s.hSumEq, s.hAuxLe⟩
-  unfold ArbiterState.budget at *
+  refine ⟨hUsed, ?_, rfl⟩
+  unfold ArbiterState.totalAllocated
   omega
 
-theorem tryGrant_rejects_over_budget (s : ArbiterState) (req : Nat)
-    (hOver : s.budget < s.used + req) :
-    tryGrant s req = none := by
+theorem tryGrant_rejects_over_budget (s : ArbiterState) (c : BudgetClass) (bytes : Nat)
+    (hPos : 0 < bytes) (hOver : s.usableBytes < s.ledger.total + bytes) :
+    tryGrant s c bytes = none := by
   unfold tryGrant
-  have hNot : ¬ (s.used + req ≤ s.budget) := by omega
+  have hNe : bytes ≠ 0 := Nat.ne_of_gt hPos
+  have hNot : ¬ (s.ledger.total + bytes ≤ s.usableBytes) := by omega
+  simp [hNe, hNot]
+
+theorem tryGrant_updates_exact_class (s s' : ArbiterState) (c : BudgetClass) (bytes : Nat)
+    (hOk : tryGrant s c bytes = some s') :
+    s'.ledger.get c = s.ledger.get c + bytes ∧
+    s'.totalAllocated = s.totalAllocated + bytes ∧
+    ∀ c2, c2 ≠ c → s'.ledger.get c2 = s.ledger.get c2 := by
+  unfold tryGrant at hOk
+  split at hOk
+  · rename_i hZero
+    cases hOk
+    simp [hZero]
+  · split at hOk
+    · cases hOk
+      refine ⟨VramLedger.get_set_same _ _ _, ?_, fun c2 hNe => VramLedger.get_set_other _ _ hNe.symm⟩
+      exact VramLedger.total_set_add s.ledger c bytes
+    · contradiction
+
+theorem tryReleaseChecked_rejects_underflow (s : ArbiterState) (c : BudgetClass) (bytes : Nat)
+    (hUnder : s.ledger.get c < bytes) :
+    tryReleaseChecked s c bytes = none := by
+  unfold tryReleaseChecked
+  have hNot : ¬ (bytes ≤ s.ledger.get c) := by omega
   simp [hNot]
 
-theorem tryGrantAux_rejects_over_cap (s : ArbiterState) (req : Nat)
-    (hOver : s.auxCap < s.auxUsed + req) :
-    tryGrantAux s req = none := by
-  unfold tryGrantAux
-  have hNot : ¬ (s.used + req ≤ s.budget ∧ s.auxUsed + req ≤ s.auxCap) := by omega
-  simp [hNot]
+theorem tryReleaseChecked_updates_exact_class (s s' : ArbiterState) (c : BudgetClass) (bytes : Nat)
+    (hOk : tryReleaseChecked s c bytes = some s') :
+    s'.ledger.get c = s.ledger.get c - bytes ∧
+    s'.totalAllocated = s.totalAllocated - bytes ∧
+    ∀ c2, c2 ≠ c → s'.ledger.get c2 = s.ledger.get c2 := by
+  unfold tryReleaseChecked at hOk
+  split at hOk
+  · rename_i hLe
+    cases hOk
+    refine ⟨VramLedger.get_set_same _ _ _, ?_, fun c2 hNe => VramLedger.get_set_other _ _ hNe.symm⟩
+    exact VramLedger.total_set_sub s.ledger c bytes hLe
+  · contradiction
 
-/-- Operations on `VramBudgetArbiter`. -/
+theorem tryGrantWithReclaim_rejects_expert_pager_when_no_free
+    (s : ArbiterState) (bytes minFloor : Nat)
+    (hPos : 0 < bytes) (hNoFree : s.freeBytes < bytes) :
+    tryGrantWithReclaim s .expertPager bytes minFloor = none := by
+  unfold tryGrantWithReclaim
+  have hNe : bytes ≠ 0 := Nat.ne_of_gt hPos
+  have hNotFree : ¬ (bytes ≤ s.freeBytes) := by omega
+  simp [hNe, hNotFree]
+
+theorem tryGrantWithReclaim_rejects_insufficient_reclaim
+    (s : ArbiterState) (c : BudgetClass) (bytes minFloor : Nat)
+    (hNoFree : s.freeBytes < bytes)
+    (hShort : s.ledger.expertPager - minFloor < bytes - s.freeBytes) :
+    tryGrantWithReclaim s c bytes minFloor = none := by
+  unfold tryGrantWithReclaim
+  have hNe : bytes ≠ 0 := by omega
+  have hNotFree : ¬ (bytes ≤ s.freeBytes) := by omega
+  by_cases hNotExp : c ≠ .expertPager
+  · have hNotRec : ¬ (bytes - s.freeBytes ≤ s.ledger.expertPager - minFloor) := by omega
+    simp [hNe, hNotFree, hNotExp, hNotRec]
+  · simp [hNe, hNotFree, hNotExp]
+
+/--
+Reclaim safety & conservation: whenever `tryGrantWithReclaim` succeeds:
+- `arbiterInv s'` holds (KFD safety reserve never breached)
+- `expertPager` never drops below `minExpertFloor` (when `minExpertFloor ≤ s.ledger.expertPager`)
+- `reclaimedFromExperts` increases by the exact `reclaimed` amount deducted from `expertPager`
+- target class `c` receives the exact `bytes` grant
+-/
+theorem tryGrantWithReclaim_conserves
+    (s s' : ArbiterState) (c : BudgetClass) (bytes minFloor reclaimed : Nat)
+    (hFloor : minFloor ≤ s.ledger.expertPager)
+    (hOk : tryGrantWithReclaim s c bytes minFloor = some (s', reclaimed)) :
+    arbiterInv s' ∧
+    s'.ledger.get c = s.ledger.get c + bytes ∧
+    s'.ledger.expertPager =
+      (if c = .expertPager then s.ledger.expertPager + bytes else s.ledger.expertPager - reclaimed) ∧
+    minFloor ≤ s'.ledger.expertPager ∧
+    s'.reclaimedFromExperts = s.reclaimedFromExperts + reclaimed := by
+  unfold tryGrantWithReclaim at hOk
+  by_cases hZero : bytes = 0
+  · simp [hZero] at hOk
+    obtain ⟨rfl, rfl⟩ := hOk
+    exact ⟨arbiterState_satisfies_inv s, by simp [hZero],
+           by cases c <;> simp [hZero], hFloor, by simp⟩
+  · simp [hZero] at hOk
+    by_cases hFree : bytes ≤ s.freeBytes
+    · simp [hFree] at hOk
+      obtain ⟨rfl, rfl⟩ := hOk
+      exact ⟨arbiterState_satisfies_inv _, VramLedger.get_set_same _ _ _,
+             by cases c <;> simp [VramLedger.set, VramLedger.get],
+             by cases c <;> simp [VramLedger.set, VramLedger.get] <;> omega,
+             by simp⟩
+    · simp [hFree] at hOk
+      by_cases hNotExp : c ≠ .expertPager
+      · simp [hNotExp] at hOk
+        rcases hOk with ⟨⟨hRec, hS'⟩, hR'⟩
+        rw [← hS', ← hR']
+        have hOtherExp : ({ s.ledger with expertPager := s.ledger.expertPager - (bytes - s.freeBytes) }.set c
+            ({ s.ledger with expertPager := s.ledger.expertPager - (bytes - s.freeBytes) }.get c + bytes)).expertPager =
+            s.ledger.expertPager - (bytes - s.freeBytes) := by
+          cases c <;> simp [VramLedger.set, VramLedger.get] at hNotExp ⊢
+        have hGetC : ({ s.ledger with expertPager := s.ledger.expertPager - (bytes - s.freeBytes) }.set c
+            ({ s.ledger with expertPager := s.ledger.expertPager - (bytes - s.freeBytes) }.get c + bytes)).get c =
+            s.ledger.get c + bytes := by
+          rw [VramLedger.get_set_same]
+          cases c <;> simp [VramLedger.get] at hNotExp ⊢
+        refine ⟨arbiterState_satisfies_inv _, hGetC, ?_, ?_, rfl⟩
+        · simp [hNotExp, hOtherExp]
+        · rw [hOtherExp]
+          omega
+      · simp [hNotExp] at hOk
+
+theorem expertExpansion_safe (s : ArbiterState) (fullKvBaseline : Nat) :
+    s.totalAllocated + expertExpansionFromKvSavings s fullKvBaseline ≤ s.usableBytes := by
+  unfold expertExpansionFromKvSavings ArbiterState.freeBytes ArbiterState.totalAllocated ArbiterState.usableBytes
+  have hLe := s.hUsedLe
+  omega
+
+/-- Exact operation surface of `VramBudgetArbiter`. -/
 inductive ArbiterOp where
-  | grant (req : Nat)
-  | grantAux (req : Nat)
-  | release (req : Nat)
-  | releaseAux (req : Nat)
+  | grant (c : BudgetClass) (bytes : Nat)
+  | releaseChecked (c : BudgetClass) (bytes : Nat)
+  | releaseSaturating (c : BudgetClass) (bytes : Nat)
+  | grantWithReclaim (c : BudgetClass) (bytes : Nat) (minExpertFloor : Nat)
   deriving DecidableEq, Repr
 
 /-- Apply a single operation; rejected ops leave state unchanged (fail-closed). -/
 def applyOp (s : ArbiterState) (op : ArbiterOp) : ArbiterState :=
-  let next := match op with
-    | .grant req => tryGrant s req
-    | .grantAux req => tryGrantAux s req
-    | .release req => tryRelease s req
-    | .releaseAux req => tryReleaseAux s req
-  next.getD s
+  match op with
+  | .grant c bytes => (tryGrant s c bytes).getD s
+  | .releaseChecked c bytes => (tryReleaseChecked s c bytes).getD s
+  | .releaseSaturating c bytes => releaseSaturating s c bytes
+  | .grantWithReclaim c bytes minFloor => ((tryGrantWithReclaim s c bytes minFloor).map Prod.fst).getD s
 
-/-- Apply an arbitrary sequence of grant/release operations. -/
+/-- Apply an arbitrary sequence of per-class grant, release, and reclaim operations. -/
 def applyTrace (s : ArbiterState) : List ArbiterOp → ArbiterState
   | [] => s
   | op :: ops => applyTrace (applyOp s op) ops
 
-/-- Conservation theorem: every arbitrary grant/release trace preserves all arbiter invariants. -/
+/-- Conservation theorem: every arbitrary trace preserves all arbiter invariants. -/
 theorem applyTrace_preserves_inv (s : ArbiterState) (ops : List ArbiterOp) :
     arbiterInv (applyTrace s ops) :=
   arbiterState_satisfies_inv (applyTrace s ops)
 
-/-- Trace never alters `totalVram`, `kfdReserve`, or `auxCap`. -/
+/-- Trace never alters `totalVram` or `kfdReserve`. -/
 theorem applyTrace_preserves_limits (s : ArbiterState) (ops : List ArbiterOp) :
     (applyTrace s ops).totalVram = s.totalVram ∧
-    (applyTrace s ops).kfdReserve = s.kfdReserve ∧
-    (applyTrace s ops).auxCap = s.auxCap := by
+    (applyTrace s ops).kfdReserve = s.kfdReserve := by
   induction ops generalizing s with
-  | nil => exact ⟨rfl, rfl, rfl⟩
+  | nil => exact ⟨rfl, rfl⟩
   | cons op ops ih =>
     have hStep : (applyOp s op).totalVram = s.totalVram ∧
-                 (applyOp s op).kfdReserve = s.kfdReserve ∧
-                 (applyOp s op).auxCap = s.auxCap := by
-      cases op <;> simp only [applyOp, tryGrant, tryGrantAux, tryRelease, tryReleaseAux] <;>
-        split <;> exact ⟨rfl, rfl, rfl⟩
-    have ⟨h1, h2, h3⟩ := ih (applyOp s op)
-    exact ⟨h1.trans hStep.1, h2.trans hStep.2.1, h3.trans hStep.2.2⟩
+                 (applyOp s op).kfdReserve = s.kfdReserve := by
+      cases op with
+      | grant c bytes =>
+        simp only [applyOp, tryGrant]
+        split
+        · exact ⟨rfl, rfl⟩
+        · split <;> exact ⟨rfl, rfl⟩
+      | releaseChecked c bytes =>
+        simp only [applyOp, tryReleaseChecked]
+        split <;> exact ⟨rfl, rfl⟩
+      | releaseSaturating c bytes =>
+        exact ⟨rfl, rfl⟩
+      | grantWithReclaim c bytes minFloor =>
+        simp only [applyOp, tryGrantWithReclaim]
+        split
+        · exact ⟨rfl, rfl⟩
+        · split
+          · exact ⟨rfl, rfl⟩
+          · split
+            · split <;> exact ⟨rfl, rfl⟩
+            · exact ⟨rfl, rfl⟩
+    have ⟨h1, h2⟩ := ih (applyOp s op)
+    exact ⟨h1.trans hStep.1, h2.trans hStep.2⟩
 
 end Hix2Formal.KvRingArbiter

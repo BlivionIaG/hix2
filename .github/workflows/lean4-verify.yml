@@ -247,9 +247,17 @@ jobs:
           #print axioms Hix2Formal.KvRingArbiter.kirKvO1_window_non_aliasing
           #print axioms Hix2Formal.KvRingArbiter.tier0_tier1_ranges_disjoint
           #print axioms Hix2Formal.KvRingArbiter.kirKvO1_tier0_active_addrs_disjoint
+          #print axioms Hix2Formal.KvRingArbiter.VramLedger.total_set_add
+          #print axioms Hix2Formal.KvRingArbiter.VramLedger.total_set_sub
           #print axioms Hix2Formal.KvRingArbiter.arbiterState_satisfies_inv
           #print axioms Hix2Formal.KvRingArbiter.tryGrant_rejects_over_budget
-          #print axioms Hix2Formal.KvRingArbiter.tryGrantAux_rejects_over_cap
+          #print axioms Hix2Formal.KvRingArbiter.tryGrant_updates_exact_class
+          #print axioms Hix2Formal.KvRingArbiter.tryReleaseChecked_rejects_underflow
+          #print axioms Hix2Formal.KvRingArbiter.tryReleaseChecked_updates_exact_class
+          #print axioms Hix2Formal.KvRingArbiter.tryGrantWithReclaim_rejects_expert_pager_when_no_free
+          #print axioms Hix2Formal.KvRingArbiter.tryGrantWithReclaim_rejects_insufficient_reclaim
+          #print axioms Hix2Formal.KvRingArbiter.tryGrantWithReclaim_conserves
+          #print axioms Hix2Formal.KvRingArbiter.expertExpansion_safe
           #print axioms Hix2Formal.KvRingArbiter.applyTrace_preserves_inv
           #print axioms Hix2Formal.KvRingArbiter.applyTrace_preserves_limits
           #print axioms Hix2Formal.CodecLayout.aosTileIdx_lt_total
@@ -275,6 +283,18 @@ jobs:
           #print axioms Hix2Formal.CodecLayout.pack8_unpack8_roundtrip
           #print axioms Hix2Formal.CodecLayout.unpack8_pack8_roundtrip
           #print axioms Hix2Formal.CodecLayout.pack8_unpack8_int_roundtrip
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_idx_injective
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_tiled_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_tiled_idx_injective
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_odd_stride_bank_conflict_free
+          #print axioms Hix2Formal.CodecLayout.w4a4_lds_mult4_row_aligned16
+          #print axioms Hix2Formal.CodecLayout.wpad17_tile_constants
+          #print axioms Hix2Formal.CodecLayout.wpad17_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad17_idx_injective
+          #print axioms Hix2Formal.CodecLayout.wpad17_bank_conflict_free
+          #print axioms Hix2Formal.CodecLayout.wpad17_tiled_idx_in_bounds
+          #print axioms Hix2Formal.CodecLayout.wpad17_tiled_idx_injective
           #print axioms Hix2Formal.CodecLayout.wpad20_tile_constants
           #print axioms Hix2Formal.CodecLayout.wpad20_idx_in_bounds
           #print axioms Hix2Formal.CodecLayout.wpad20_idx_injective
