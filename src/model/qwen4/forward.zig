@@ -8325,6 +8325,49 @@ inline fn splitPreSegIndex(l: usize, layer_start: usize) usize {
     return 2 * (l - layer_start);
 }
 
+const PpChannelPresence = struct {
+    has_in: bool,
+    has_out: bool,
+};
+
+fn validatePpStageChannels(
+    self: anytype,
+    w: usize,
+    pp_stage: pp_plan.StageSlice,
+) !PpChannelPresence {
+    var has_in = false;
+    if (comptime @hasField(@TypeOf(self.*), "pp_in")) {
+        for (0..w) |r| {
+            if (self.pp_in[r] != null) has_in = true;
+        }
+        if (!pp_stage.has_embed) {
+            for (0..w) |r| {
+                if (self.pp_in[r] == null) return error.InvalidTpWorld;
+            }
+            has_in = w > 0;
+        }
+    } else if (!pp_stage.has_embed) {
+        return error.InvalidTpWorld;
+    }
+
+    var has_out = false;
+    if (comptime @hasField(@TypeOf(self.*), "pp_out")) {
+        for (0..w) |r| {
+            if (self.pp_out[r] != null) has_out = true;
+        }
+        if (!pp_stage.has_head) {
+            for (0..w) |r| {
+                if (self.pp_out[r] == null) return error.InvalidTpWorld;
+            }
+            has_out = w > 0;
+        }
+    } else if (!pp_stage.has_head) {
+        return error.InvalidTpWorld;
+    }
+
+    return .{ .has_in = has_in, .has_out = has_out };
+}
+
 fn checkPpRecvTimeouts(
     self: anytype,
     w: usize,
@@ -9903,32 +9946,9 @@ fn forwardBatchImpl(
         (self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len)))
     else
         pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
-    const pp_has_in = blk_pin: {
-        if (comptime !@hasField(@TypeOf(self.*), "pp_in")) break :blk_pin false;
-        var any = false;
-        for (0..w) |r| {
-            if (self.pp_in[r] != null) any = true;
-        }
-        if (any and !pp_stage.has_embed) {
-            for (0..w) |r| {
-                if (self.pp_in[r] == null) return error.InvalidTpWorld;
-            }
-        }
-        break :blk_pin any;
-    };
-    const pp_has_out = blk_pout: {
-        if (comptime !@hasField(@TypeOf(self.*), "pp_out")) break :blk_pout false;
-        var any = false;
-        for (0..w) |r| {
-            if (self.pp_out[r] != null) any = true;
-        }
-        if (any and !pp_stage.has_head) {
-            for (0..w) |r| {
-                if (self.pp_out[r] == null) return error.InvalidTpWorld;
-            }
-        }
-        break :blk_pout any;
-    };
+    const pp_ch = try validatePpStageChannels(self, w, pp_stage);
+    const pp_has_in = pp_ch.has_in;
+    const pp_has_out = pp_ch.has_out;
     const pp_seq_cur: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
         (if (self.pp_seq == 0) 1 else self.pp_seq)
     else
@@ -11244,4 +11264,49 @@ test "checkPpRecvTimeouts checks final head stage and skips embed stage" {
     try checkPpRecvTimeouts(&dummy, 1, head_stage, true, 6);
     try std.testing.expect(ch.checked);
     try std.testing.expectError(error.Timeout, checkPpRecvTimeouts(&dummy, 1, head_stage, true, 7));
+}
+
+test "validatePpStageChannels requires pp_in on non-embed and pp_out on non-head stages" {
+    const FakeChan = struct {};
+    const Dummy = struct {
+        pp_in: [abi.HIX2_TP_MAX_WORLD]?*FakeChan = @splat(null),
+        pp_out: [abi.HIX2_TP_MAX_WORLD]?*FakeChan = @splat(null),
+    };
+    var ch = FakeChan{};
+
+    const full = pp_plan.StageSlice.fullModel(4);
+    const stage0 = pp_plan.StageSlice{ .stage_idx = 0, .pp_world = 3, .layer_start = 0, .layer_end = 1, .has_embed = true, .has_head = false };
+    const mid = pp_plan.StageSlice{ .stage_idx = 1, .pp_world = 3, .layer_start = 1, .layer_end = 2, .has_embed = false, .has_head = false };
+    const last = pp_plan.StageSlice{ .stage_idx = 2, .pp_world = 3, .layer_start = 2, .layer_end = 4, .has_embed = false, .has_head = true };
+
+    var d = Dummy{};
+    const full_res = try validatePpStageChannels(&d, 2, full);
+    try std.testing.expect(!full_res.has_in and !full_res.has_out);
+
+    // All-null must fail closed for partial stages.
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 1, stage0));
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 1, mid));
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 1, last));
+
+    // Stage 0 with only rank 0 wired fails closed when TP=2.
+    d.pp_out[0] = &ch;
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 2, stage0));
+    const s0_ok = try validatePpStageChannels(&d, 1, stage0);
+    try std.testing.expect(!s0_ok.has_in and s0_ok.has_out);
+
+    // Middle stage needs both pp_in and pp_out across all TP ranks.
+    d.pp_in[0] = &ch;
+    const mid_ok = try validatePpStageChannels(&d, 1, mid);
+    try std.testing.expect(mid_ok.has_in and mid_ok.has_out);
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 2, mid));
+    d.pp_in[1] = &ch;
+    try std.testing.expectError(error.InvalidTpWorld, validatePpStageChannels(&d, 2, mid));
+    d.pp_out[1] = &ch;
+    const mid_tp2_ok = try validatePpStageChannels(&d, 2, mid);
+    try std.testing.expect(mid_tp2_ok.has_in and mid_tp2_ok.has_out);
+
+    // Last stage requires pp_in across all TP ranks, pp_out optional.
+    d.pp_out = @splat(null);
+    const last_ok = try validatePpStageChannels(&d, 2, last);
+    try std.testing.expect(last_ok.has_in and !last_ok.has_out);
 }
