@@ -1771,7 +1771,11 @@ pub const DeepSeek41Engine = struct {
         }
 
         const reuse_prefix = (req.queries.len > 1 and prefix_len > 0);
-        const prefix_ngram = if (reuse_prefix) sl.ngram else undefined;
+        const prefix_ngram_hist: []i32 = if (reuse_prefix)
+            try allocator.dupe(i32, sl.ngram.history.items)
+        else
+            &.{};
+        defer if (prefix_ngram_hist.len > 0) allocator.free(prefix_ngram_hist);
         if (reuse_prefix) {
             try prefix_snap.capture(self.device, self.rn.ranks, &sl.kv);
             try self.rn.syncAll();
@@ -1780,10 +1784,9 @@ pub const DeepSeek41Engine = struct {
         for (req.queries, 0..) |q_item, qi| {
             self.rn.spotlight = null;
             if (qi > 0) {
-                if (reuse_prefix) {
-                    sl.ngram = prefix_ngram;
-                } else {
-                    sl.ngram.reset();
+                sl.ngram.reset();
+                if (reuse_prefix and prefix_ngram_hist.len > 0) {
+                    try sl.ngram.history.appendSlice(sl.ngram.allocator, prefix_ngram_hist);
                 }
                 for (0..n_ranks) |ri| {
                     if (sl.kv.ranks[ri].kv_stream) |*ks| {
