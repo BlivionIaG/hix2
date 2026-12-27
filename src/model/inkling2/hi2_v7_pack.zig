@@ -418,7 +418,7 @@ fn writeTestSafetensors(
     const pz = try allocator.allocSentinel(u8, path.len, 0);
     defer allocator.free(pz);
     @memcpy(pz, path);
-    const fd = try util.common.openFd(pz.ptr, .write_create_trunc, 0o644);
+    const fd = try util.common.openFd(pz.ptr, .write_trunc, 0o644);
     defer util.common.closeFd(fd);
     var lb: [8]u8 = undefined;
     std.mem.writeInt(u64, &lb, hdr.items.len, .little);
@@ -431,7 +431,7 @@ fn writeTestFile(allocator: std.mem.Allocator, path: []const u8, body: []const u
     const pz = try allocator.allocSentinel(u8, path.len, 0);
     defer allocator.free(pz);
     @memcpy(pz, path);
-    const fd = try util.common.openFd(pz.ptr, .write_create_trunc, 0o644);
+    const fd = try util.common.openFd(pz.ptr, .write_trunc, 0o644);
     defer util.common.closeFd(fd);
     try util.common.writeAllFd(fd, body);
 }
