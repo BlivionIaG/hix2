@@ -1950,7 +1950,12 @@ __device__ __forceinline__ float qwen4_fitq2_gemv_half_accum(
             }
             blk_dot += hix2_kir::fitq_dot16_u4(q, xv);
         };
-        hix2_kir::kir_wave32_kt_loop<!hix2_kir::fitq2_is_v4_template<CodeId>()>(
+#if defined(HIX2_RDNA3)
+        constexpr bool kUnrollV4 = false;
+#else
+        constexpr bool kUnrollV4 = true;
+#endif
+        hix2_kir::kir_wave32_kt_loop<!hix2_kir::fitq2_is_v4_template<CodeId>() || kUnrollV4>(
             kt_begin, kt_end, 1u, step_kt);
         float xsc;
         int32_t xsum;
