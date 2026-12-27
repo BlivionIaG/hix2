@@ -400,7 +400,7 @@ pub const StageChannelMesh = struct {
             for (0..tp_world) |r| {
                 const src_dev: u32 = @intCast(s * tp_world + r);
                 const dst_dev: u32 = @intCast((s + 1) * tp_world + r);
-                const ch = try p2p_pp.StageChannel.init(
+                var ch = try p2p_pp.StageChannel.init(
                     device,
                     src_dev,
                     dst_dev,
@@ -411,6 +411,9 @@ pub const StageChannelMesh = struct {
                     kernels_by_dev[src_dev],
                     force_host_fallback,
                 );
+                // `wait_recv` executes on the consumer stage GPU (`dst_dev`), so it must
+                // use the module loaded on `dst_dev` rather than `src_dev`.
+                ch.wait_kernel = kernels_by_dev[dst_dev].wait_recv;
                 if (ch.transport != .p2p_bar) any_host = true;
                 if (!ch.peer_mapped) all_peer_mapped = false;
                 channels[inited] = ch;
