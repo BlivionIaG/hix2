@@ -553,6 +553,8 @@ pub const SpotlightGqaLayerParams = struct {
     head_weights_va: u64 = 0,
     head_inv_temps_va: u64 = 0,
     out_scores_va: u64,
+    topk_ids_va: u64 = 0,
+    topk: u32 = 0,
     num_q_heads: u32,
     num_kv_heads: u32 = 1,
     head_dim: u32,
@@ -633,6 +635,9 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
     if (p.kv_res_va != 0 and p.kv_host_pool_va == 0) {
         return error.InvalidSpotlightRequest;
     }
+    if (p.topk_ids_va != 0 and p.topk == 0) {
+        return error.InvalidSpotlightRequest;
+    }
     if (!std.math.isFinite(p.inv_q_total) or p.inv_q_total <= 0.0) {
         return error.InvalidSpotlightRequest;
     }
@@ -648,6 +653,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .head_inv_temps_va = p.head_inv_temps_va,
         .sinks_va = 0,
         .out_scores_va = p.out_scores_va,
+        .topk_ids_va = p.topk_ids_va,
         .num_q_heads = p.num_q_heads,
         .num_kv_heads = p.num_kv_heads,
         .head_dim = p.head_dim,
@@ -668,7 +674,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .q_log_alpha = 0.0,
         .q_log_n_floor = 0.0,
         .inv_q_total = p.inv_q_total,
-        .pad = 0,
+        .topk = p.topk,
     };
 }
 
@@ -2707,6 +2713,8 @@ pub const Mistral5Engine = struct {
         head_weights_va: u64,
         head_inv_temps_va: u64,
         out_scores_va: u64,
+        topk_ids_va: u64,
+        topk: u32,
         inv_q_total: f32,
     ) !void {
         const sk = self.spotlight_k orelse return error.SpotlightNotSupported;
@@ -2723,6 +2731,8 @@ pub const Mistral5Engine = struct {
             .head_weights_va = head_weights_va,
             .head_inv_temps_va = head_inv_temps_va,
             .out_scores_va = out_scores_va,
+            .topk_ids_va = topk_ids_va,
+            .topk = topk,
             .num_q_heads = args_in.n_q_heads,
             .num_kv_heads = 1,
             .head_dim = hd,
@@ -2765,6 +2775,10 @@ pub const Mistral5Engine = struct {
                 self.out_scores_va + @as(u64, sub_i) * nh * self.ctx_len * @sizeOf(f32)
             else
                 self.out_scores_va;
+            const topk_va: u64 = if (args.topk_ids_va != 0 and args.topk > 0)
+                args.topk_ids_va + @as(u64, sl.q_off) * args.topk * @sizeOf(i32)
+            else
+                0;
             try self.eng.scoreQueryDsaQ(
                 q_handle,
                 args,
@@ -2777,6 +2791,8 @@ pub const Mistral5Engine = struct {
                 if (self.per_head) 0 else self.layer_head_w_va[sub_i],
                 self.layer_head_inv_temp_va[sub_i],
                 out_va,
+                topk_va,
+                args.topk,
                 self.inv_q_total,
             );
         }
@@ -4023,6 +4039,47 @@ test "Mistral5 Spotlight GQA ABI builder covers split-KV planar-sym and validati
     try std.testing.expectEqual(@as(u64, 0x6000), a_i8.kv_host_pool_va);
     try std.testing.expectEqual(@as(u64, 0x7000), a_i8.kv_res_va);
     try std.testing.expectEqual(@as(u32, 32), a_i8.kv_res_count);
+
+    const a_tk = try buildSpotlightGqaArgs(.{
+        .q_va = 0x1000,
+        .kv_pool_va = 0x2000,
+        .block_table_va = 0x3000,
+        .lse_l2_va = 0x4000,
+        .out_scores_va = 0x5000,
+        .topk_ids_va = 0x8000,
+        .topk = 2048,
+        .num_q_heads = 16,
+        .num_kv_heads = 1,
+        .head_dim = 256,
+        .kv_mode = .fp16,
+        .q_m = 4,
+        .q_pos_start = 4096,
+        .ctx_start = 0,
+        .ctx_len = 4096,
+        .inv_q_total = 0.25,
+    });
+    try std.testing.expectEqual(@as(u64, 0x8000), a_tk.topk_ids_va);
+    try std.testing.expectEqual(@as(u32, 2048), a_tk.topk);
+
+    // Fail-closed: non-zero topk_ids_va requires topk > 0.
+    try std.testing.expectError(error.InvalidSpotlightRequest, buildSpotlightGqaArgs(.{
+        .q_va = 0x1000,
+        .kv_pool_va = 0x2000,
+        .block_table_va = 0x3000,
+        .lse_l2_va = 0x4000,
+        .out_scores_va = 0x5000,
+        .topk_ids_va = 0x8000,
+        .topk = 0,
+        .num_q_heads = 16,
+        .num_kv_heads = 1,
+        .head_dim = 256,
+        .kv_mode = .fp16,
+        .q_m = 4,
+        .q_pos_start = 4096,
+        .ctx_start = 0,
+        .ctx_len = 4096,
+        .inv_q_total = 0.25,
+    }));
 
     // Fail-closed: streaming residency table requires a backing host pool VA.
     try std.testing.expectError(error.InvalidSpotlightRequest, buildSpotlightGqaArgs(.{

@@ -30,7 +30,7 @@ extern "C" {
 
 #define HIX2_SPOTLIGHT_GQA_INVALID_BLOCK 0xFFFFFFFFu
 
-/* Shared Wave32 GQA Spotlight arguments (160 bytes, 8-byte aligned).
+/* Shared Wave32 GQA Spotlight arguments (168 bytes, 8-byte aligned).
  *
  * Used by:
  *   - hix2_spotlight_gqa_lse_f16:   grid=(q_m, num_q_heads, 1), block=(32, 1, 1)
@@ -55,6 +55,7 @@ struct Hix2SpotlightGqaArgs {
     uint64_t head_inv_temps_va; /* optional [num_q_heads] FP32 inv softmax temps (0 = 1.0) */
     uint64_t sinks_va;          /* optional [q_m, num_q_heads] FP32 attention sink logits (0 = none) */
     uint64_t out_scores_va;     /* [ctx_len] if weighted else [num_q_heads, ctx_len] FP32 (+=) */
+    uint64_t topk_ids_va;       /* optional [q_m, topk] int32_t sparse selected key positions (0 = dense) */
     uint32_t num_q_heads;
     uint32_t num_kv_heads;
     uint32_t head_dim;          /* 64, 128, or 256 */
@@ -72,13 +73,13 @@ struct Hix2SpotlightGqaArgs {
     float    q_log_alpha;       /* 0.0f => disabled; > 0 => log-length Q scaling */
     float    q_log_n_floor;     /* floor position for log-length scaling */
     float    inv_q_total;       /* 1.0f / total_probe_tokens */
-    uint32_t pad;
+    uint32_t topk;              /* int32_t entries per query row when topk_ids_va != 0 */
 };
 
 #ifdef __cplusplus
 }
 
-static_assert(sizeof(struct Hix2SpotlightGqaArgs) == 160, "Hix2SpotlightGqaArgs size mismatch");
+static_assert(sizeof(struct Hix2SpotlightGqaArgs) == 168, "Hix2SpotlightGqaArgs size mismatch");
 #endif
 
 #endif /* HIX2_SPOTLIGHT_GQA_ABI_H */

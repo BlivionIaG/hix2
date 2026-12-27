@@ -41,6 +41,8 @@ const OracleParams = struct {
     head_weights: ?[]const f32 = null, // [num_q_heads]
     head_inv_temps: ?[]const f32 = null, // [num_q_heads]
     sinks: ?[]const f32 = null, // [q_m, num_q_heads] optional attention sink logits
+    topk_ids: ?[]const i32 = null, // [q_m, topk] optional sparse selected key positions
+    topk: u32 = 0,
     num_q_heads: u32,
     num_kv_heads: u32,
     head_dim: u32,
@@ -347,10 +349,20 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
             const eff_scale_l2: f64 = @as(f64, attn_scale) * inv_t * tau * LOG2E;
             oracleLoadQ(p, qi, h, q_buf);
 
+            const use_topk = (p.topk_ids != null and p.topk > 0 and kv_hi > p.topk);
+            const iter_n: u32 = if (use_topk) p.topk else (kv_hi - kv_lo);
+
             var m_l2: f64 = -1.0e30;
             var l_i: f64 = 0.0;
-            var kp: u32 = kv_lo;
-            while (kp < kv_hi) : (kp += 1) {
+            var idx: u32 = 0;
+            while (idx < iter_n) : (idx += 1) {
+                var kp: u32 = kv_lo + idx;
+                if (use_topk) {
+                    const kp_i = p.topk_ids.?[qi_u * p.topk + idx];
+                    if (kp_i < 0) continue;
+                    kp = @intCast(kp_i);
+                    if (kp < kv_lo or kp >= kv_hi) continue;
+                }
                 if (!oracleLoadK(p, kp, kvh, k_buf)) continue;
                 var dot: f64 = 0.0;
                 for (0..hd) |d| dot += @as(f64, q_buf[d]) * @as(f64, k_buf[d]);
@@ -408,6 +420,18 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
                         const qi: u32 = @intCast(qi_u);
                         const q_pos = p.q_pos_start + qi;
                         if (k_pos > q_pos or k_pos < oracleWindowLo(q_pos, p.window)) continue;
+                        if (p.topk_ids) |tk| {
+                            if (p.topk > 0 and (q_pos + 1) > p.topk) {
+                                var selected = false;
+                                for (0..p.topk) |idx| {
+                                    if (tk[qi_u * p.topk + idx] == @as(i32, @intCast(k_pos))) {
+                                        selected = true;
+                                        break;
+                                    }
+                                }
+                                if (!selected) continue;
+                            }
+                        }
                         const lse_val = lse_l2[qi_u * p.num_q_heads + h];
                         if (lse_val <= -1.0e29) continue;
                         const tau = oracleQueryTau(q_pos, p.q_log_alpha, p.q_log_n_floor);
@@ -432,6 +456,18 @@ fn oracleRunLseAndAccum(allocator: std.mem.Allocator, p: OracleParams) !struct {
                     const qi: u32 = @intCast(qi_u);
                     const q_pos = p.q_pos_start + qi;
                     if (k_pos > q_pos or k_pos < oracleWindowLo(q_pos, p.window)) continue;
+                    if (p.topk_ids) |tk| {
+                        if (p.topk > 0 and (q_pos + 1) > p.topk) {
+                            var selected = false;
+                            for (0..p.topk) |idx| {
+                                if (tk[qi_u * p.topk + idx] == @as(i32, @intCast(k_pos))) {
+                                    selected = true;
+                                    break;
+                                }
+                            }
+                            if (!selected) continue;
+                        }
+                    }
                     const lse_val = lse_l2[qi_u * p.num_q_heads + h_u];
                     if (lse_val <= -1.0e29) continue;
                     const tau = oracleQueryTau(q_pos, p.q_log_alpha, p.q_log_n_floor);
@@ -975,4 +1011,65 @@ test "spotlight_gqa oracle: Muse-Glimmer-1.5 BLOCK_HEAD_MAJOR 32Q:2KV (G=16) FP1
     var max_diff: f32 = 0.0;
     for (0..ctx_len) |kp| max_diff = @max(max_diff, @abs(res_f16[kp] - res_i8[kp]));
     try std.testing.expect(max_diff < 5e-3);
+}
+
+test "spotlight_gqa oracle: sparse DSA top-k mask excludes unselected tokens and renormalizes selected mass" {
+    const a = std.testing.allocator;
+    const hd: u32 = 64;
+    const bs: u32 = 16;
+    const num_q: u32 = 4;
+    const num_kv: u32 = 1;
+    const total_toks: u32 = 18;
+    const ctx_len: u32 = 16;
+    const q_m: u32 = 2;
+    const q_pos_start: u32 = 16;
+    const topk: u32 = 4;
+
+    const q_f16 = try a.alloc(f16, @as(usize, q_m) * num_q * hd);
+    defer a.free(q_f16);
+    @memset(q_f16, @as(f16, 0.0));
+
+    const blk_bytes = oraclePlanarBlkBytes(.fp16, hd, bs);
+    const pool = try a.alloc(u8, 2 * blk_bytes);
+    defer a.free(pool);
+    @memset(pool, 0);
+
+    // Query 0 selects {1, 3, 7, 11}; query 1 selects {2, 3, 10, -1} (with invalid sentinel).
+    const topk_ids = [_]i32{ 1, 3, 7, 11, 2, 3, 10, -1 };
+    const head_w = [_]f32{ 0.25, 0.25, 0.25, 0.25 };
+
+    const r = try oracleRunLseAndAccum(a, .{
+        .q_f16 = q_f16,
+        .kv_pool = pool,
+        .head_weights = &head_w,
+        .topk_ids = &topk_ids,
+        .topk = topk,
+        .num_q_heads = num_q,
+        .num_kv_heads = num_kv,
+        .head_dim = hd,
+        .block_size = bs,
+        .kv_mode = .fp16,
+        .kv_layout = .planar_split,
+        .q_m = q_m,
+        .q_pos_start = q_pos_start,
+        .ctx_start = 0,
+        .ctx_len = ctx_len,
+        .inv_q_total = 0.5,
+    });
+    defer a.free(r.lse_l2);
+    defer a.free(r.out_scores);
+
+    _ = total_toks;
+    var mass: f64 = 0.0;
+    for (0..ctx_len) |kp| mass += r.out_scores[kp];
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), mass, 1e-5);
+    // Query 0 contributes 0.5/4 each to {1,3,7,11}; query 1 contributes 0.5/3 each to {2,3,10}.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r.out_scores[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.out_scores[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / 3.0), r.out_scores[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125 + 0.5 / 3.0), r.out_scores[3], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r.out_scores[4], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.out_scores[7], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / 3.0), r.out_scores[10], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), r.out_scores[11], 1e-5);
 }

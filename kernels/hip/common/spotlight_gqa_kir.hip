@@ -29,6 +29,7 @@ __device__ __forceinline__ bool spotlight_gqa_valid_common(const Hix2SpotlightGq
     if (a.kv_mode == HIX2_SPOTLIGHT_GQA_KV_MODE_INT8_PLANAR_SYM &&
         a.kv_layout != HIX2_SPOTLIGHT_GQA_KV_PLANAR_SPLIT) return false;
     if (a.q_va == 0ull || a.kv_pool_va == 0ull || a.lse_l2_va == 0ull) return false;
+    if (a.topk_ids_va != 0ull && a.topk == 0u) return false;
     if (a.head_dim != 64u && a.head_dim != 128u && a.head_dim != 256u) return false;
     return true;
 }
@@ -396,9 +397,22 @@ __device__ __forceinline__ void spotlight_gqa_lse_body(const Hix2SpotlightGqaArg
 
     const SpotlightQRegs<HeadDim> qr = load_spotlight_q<HeadDim>(a, qi, h, lane, kv_mode);
 
+    const bool use_topk = (a.topk_ids_va != 0ull && kv_hi > a.topk);
+    G_CPTR(int32_t) tk_ids = use_topk
+        ? (reinterpret_cast<G_CPTR(int32_t)>(a.topk_ids_va) + static_cast<uint64_t>(qi) * a.topk)
+        : nullptr;
+    const uint32_t iter_n = use_topk ? a.topk : (kv_hi - kv_lo);
+
     float m_l2 = -1.0e30f;
     float l_i = 0.0f;
-    for (uint32_t kp = kv_lo; kp < kv_hi; ++kp) {
+    for (uint32_t idx = 0u; idx < iter_n; ++idx) {
+        uint32_t kp = kv_lo + idx;
+        if (use_topk) {
+            const int32_t kp_i = tk_ids[idx];
+            if (kp_i < 0) continue;
+            kp = static_cast<uint32_t>(kp_i);
+            if (kp < kv_lo || kp >= kv_hi) continue;
+        }
         const SpotlightKRegs<HeadDim> kr = load_spotlight_k<HeadDim>(a, kp, kvh, lane, kv_mode);
         if (!kr.valid) continue;
         const float score_l2 = dot_spotlight_qk_l2<HeadDim>(qr, kr, kv_mode, eff_scale_l2);
@@ -478,6 +492,18 @@ __device__ __forceinline__ void spotlight_gqa_accum_body(const Hix2SpotlightGqaA
                 if (k_pos > q_pos) continue;
                 const uint32_t kv_lo = spotlight_gqa_window_lo(q_pos, a.window);
                 if (k_pos < kv_lo) continue;
+                if (a.topk_ids_va != 0ull && (q_pos + 1u) > a.topk) {
+                    G_CPTR(int32_t) tk_ids = reinterpret_cast<G_CPTR(int32_t)>(a.topk_ids_va) +
+                                             static_cast<uint64_t>(qi) * a.topk;
+                    bool selected = false;
+                    for (uint32_t idx = 0u; idx < a.topk; ++idx) {
+                        if (tk_ids[idx] == static_cast<int32_t>(k_pos)) {
+                            selected = true;
+                            break;
+                        }
+                    }
+                    if (!selected) continue;
+                }
                 const float lse_val = lse[static_cast<uint64_t>(qi) * num_q + h];
                 if (lse_val <= -1.0e29f) continue;
 

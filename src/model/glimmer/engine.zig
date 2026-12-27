@@ -131,6 +131,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .head_inv_temps_va = p.head_inv_temps_va,
         .sinks_va = 0,
         .out_scores_va = p.out_scores_va,
+        .topk_ids_va = 0,
         .num_q_heads = p.num_q_heads,
         .num_kv_heads = p.num_kv_heads,
         .head_dim = p.head_dim,
@@ -151,7 +152,7 @@ pub fn buildSpotlightGqaArgs(p: SpotlightGqaLayerParams) !abi.Hix2SpotlightGqaAr
         .q_log_alpha = 0.0,
         .q_log_n_floor = 0.0,
         .inv_q_total = p.inv_q_total,
-        .pad = 0,
+        .topk = 0,
     };
 }
 

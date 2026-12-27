@@ -705,6 +705,8 @@ pub const SpotlightDsaArgs = struct {
     res_va: u64,
     res_count: u32,
     block_table_va: u64,
+    topk_ids_va: u64 = 0,
+    topk: u32 = 0,
     dispatch_opts: hal.DispatchOpts,
 };
 
@@ -2413,6 +2415,8 @@ pub const Runner = struct {
                         .res_va = mqa_res_va,
                         .res_count = if (ds_opt) |ds| @intCast(ds.cfg.n_host_blocks) else 0,
                         .block_table_va = st.block_table_va,
+                        .topk_ids_va = topk_va,
+                        .topk = mc.dsa_topk,
                         .dispatch_opts = commit_opts,
                     });
                 }
