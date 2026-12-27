@@ -726,6 +726,9 @@ fn loadQwen4KernelsMetal(
     k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_attn = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_f16");
     k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
+    k.router_logits = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.router_select = device.getKernel(q4m_mod, "hix2_qwen4_router_select_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.router_select_batch = device.getKernel(q4m_mod, "hix2_qwen4_router_select_batch_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.moe_combine = try device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_f16");
     k.moe_group_small_m = try device.getKernel(q4m_mod, "hix2_qwen4_moe_group_small_m");
     k.moe_sort_tiles_1cta = try device.getKernel(q4m_mod, "hix2_qwen4_moe_sort_tiles_1cta");

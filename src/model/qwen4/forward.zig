@@ -7989,7 +7989,7 @@ fn submitLayerMoePreRouter(
                 }
                 self.device.flushQueue(rk.q);
             }
-        } else if (!rk.k.is_metal and n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
+        } else if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0) and (!rk.k.is_metal or rk.k.router_logits.symbol_ptr != 0)) {
             if (m_tot <= 32 or (H & 7) != 0) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
                     .x_va = rk.scratch.blk_in.va,
