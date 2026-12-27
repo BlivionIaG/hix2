@@ -8338,7 +8338,7 @@ fn submitPpTokenWritebackIfConfigured(
 ) !bool {
     if (comptime !@hasField(@TypeOf(self.*), "pp_out")) return false;
     if (self.pp_out[0]) |pp_ret| {
-        if (!pp_ret.peer_mapped) return false;
+        if (!pp_ret.peer_mapped) return error.Unsupported;
         const pp_seq_wb: u32 = if (comptime @hasField(@TypeOf(self.*), "pp_seq"))
             (if (self.pp_seq == 0) 1 else self.pp_seq)
         else
@@ -8406,8 +8406,11 @@ fn validatePpTokenReturnMode(
     n_sample: u32,
     any_stochastic: bool,
 ) !void {
-    if (pp_stage.has_head and w > 1 and n_sample > 0 and any_stochastic and hasPeerMappedPpOut0(self)) {
-        return error.Unsupported;
+    if (comptime !@hasField(@TypeOf(self.*), "pp_out")) return;
+    if (!pp_stage.has_head) return;
+    if (self.pp_out[0]) |pp_ret| {
+        if (!pp_ret.peer_mapped) return error.Unsupported;
+        if (w > 1 and n_sample > 0 and any_stochastic) return error.Unsupported;
     }
 }
 
@@ -11386,7 +11389,7 @@ test "submitPpTokenWritebackIfConfigured writes back on pp_out[0] for TP>1 head 
     d.pp_out[0] = &out;
     out.peer_mapped = false;
     try std.testing.expect(!hasPeerMappedPpOut0(&d));
-    try std.testing.expect(!(try submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null)));
+    try std.testing.expectError(error.Unsupported, submitPpTokenWritebackIfConfigured(&d, q, 0x5000_0000, 2, opts, false, null));
     try std.testing.expect(!out.called);
 
     out.peer_mapped = true;
@@ -11430,5 +11433,9 @@ test "validatePpTokenReturnMode rejects TP>1 stochastic sampling with peer-mappe
     try validatePpTokenReturnMode(&d, 1, head_stage, 1, true);
     try validatePpTokenReturnMode(&d, 2, mid_stage, 1, true);
     out.peer_mapped = false;
-    try validatePpTokenReturnMode(&d, 2, head_stage, 1, true);
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 2, head_stage, 1, false));
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 1, head_stage, 1, false));
+    try std.testing.expectError(error.Unsupported, validatePpTokenReturnMode(&d, 2, head_stage, 1, true));
+    // Non-head stages bounce activations via copyViaHostStaging and remain allowed.
+    try validatePpTokenReturnMode(&d, 2, mid_stage, 1, true);
 }
