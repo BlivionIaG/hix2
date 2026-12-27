@@ -267,7 +267,7 @@ pub const Qwen4Kernels = struct {
     gdn_conv_silu_2d: hal.KernelDesc,
     gdn_conv_state_commit: hal.KernelDesc,
     gdn_step: hal.KernelDesc,
-    gdn_rec_reg: hal.KernelDesc,
+    gdn_rec_reg: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gdn_recurrence: hal.KernelDesc,
     gdn_recurrence_nt: hal.KernelDesc,
     gdn_recurrence_batched: hal.KernelDesc,
