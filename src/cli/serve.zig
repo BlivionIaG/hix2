@@ -2119,6 +2119,10 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         try out.print("Error: hy41 supports only --speculator auto (DFly2.1) or none (got {s})\n", .{@tagName(opts.speculator_mode)});
         return error.InvalidArgs;
     }
+    if (opts.run_test_server and !opts.run_serve) {
+        try out.print("Error: 'hix2 test server' is not yet implemented for hy41\n", .{});
+        return error.UnsupportedTestMode;
+    }
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: hy41 serving requires --model <dir>\n", .{});
         return error.InvalidArgs;
@@ -2196,8 +2200,10 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         .{ tp_world, max_seq, max_chunk, kv_i8, load_dfly, opts.serve_host, opts.serve_port },
     );
 
-    const srv_cfg = makeServerConfig(opts, rt.cfg.image_token_id);
-    try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.asBackend(), &tok, srv_cfg, out);
+    if (opts.run_serve) {
+        const srv_cfg = makeServerConfig(opts, rt.cfg.image_token_id);
+        try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.asBackend(), &tok, srv_cfg, out);
+    }
 }
 
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
@@ -5734,6 +5740,13 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_ssd }, &ew));
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
+
+    var c_test_srv = base_common;
+    c_test_srv.run_test_server = true;
+    c_test_srv.run_serve = false;
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.UnsupportedTestMode, runHy41Serve(.{ .common = c_test_srv }, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "test server") != null);
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

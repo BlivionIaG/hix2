@@ -7,6 +7,7 @@
 #include "hix2_kir_mall.h"
 #include "hix2_kir_math.h"
 #include "hix2_kir_reduce.h"
+#include "hix2_kir_tiles.h"
 
 // Unquantized BF16 GEMV with optional BF16 bias and FP16/BF16 input, FP16/F32 output.
 // flags: bit0 = out_is_f32, bit1 = x_is_bf16, bit2 = has_bias.
@@ -248,6 +249,8 @@ void hix2_hy41_argmax_f32(Hix2Hy41ArgmaxArgs a) {
 // Split contiguous [m_tokens * aux_u32, n_out + k_in] FP16 tensor into head/tail parts:
 //   out_va = [rows, n_out], aux_va = [rows, k_in].
 // Used for Q [M*H, 192+64] -> (q_nope, q_rope) and KV_a [M, 512+64] -> (kv_lat, k_rope).
+// Routed through hix2-kir uniform buffer descriptors + raw_buffer_{load,store}_b32.
+// Requires even (n_out, k_in) and 4-byte row alignment (satisfied by all Hy4.1 shapes).
 // Grid: ((n_out + k_in + 255) / 256, m_tokens * aux_u32, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_hy41_split_pair_f16(Hix2Hy41DenseArgs a) {
@@ -255,11 +258,24 @@ void hix2_hy41_split_pair_f16(Hix2Hy41DenseArgs a) {
     const uint32_t row = static_cast<uint32_t>(blockIdx.y);
     const uint32_t n_rows = a.m_tokens * ((a.aux_u32 > 0u) ? a.aux_u32 : 1u);
     const uint32_t total_d = a.n_out + a.k_in;
-    if (d >= total_d || row >= n_rows) return;
-    const uint16_t val = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va)[static_cast<uint64_t>(row) * total_d + d];
+    if (((a.n_out | a.k_in) & 1u) != 0u) return;
+    if ((d & 1u) != 0u || d >= total_d || row >= n_rows) return;
+    const uint32_t total_bytes = total_d * 2u;
+    const uint32_t out_bytes = a.n_out * 2u;
+    const uint32_t aux_bytes = a.k_in * 2u;
+    const auto src_rsrc = hix2_kir::kir_uniform_srsrc(
+        a.x_va + static_cast<uint64_t>(row) * total_bytes, total_bytes);
+    const uint32_t packed = hix2_kir::kir_raw_buffer_load_b32<hix2_kir::KirCoherency::CACHE_ALL>(
+        src_rsrc, d * 2u, 0u);
     if (d < a.n_out) {
-        reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[static_cast<uint64_t>(row) * a.n_out + d] = val;
+        const auto out_rsrc = hix2_kir::kir_uniform_srsrc(
+            a.out_va + static_cast<uint64_t>(row) * out_bytes, out_bytes);
+        hix2_kir::kir_raw_buffer_store_b32<hix2_kir::KirCoherency::CACHE_ALL>(
+            packed, out_rsrc, d * 2u, 0u);
     } else {
-        reinterpret_cast<G_PTR(uint16_t)>(a.aux_va)[static_cast<uint64_t>(row) * a.k_in + (d - a.n_out)] = val;
+        const auto aux_rsrc = hix2_kir::kir_uniform_srsrc(
+            a.aux_va + static_cast<uint64_t>(row) * aux_bytes, aux_bytes);
+        hix2_kir::kir_raw_buffer_store_b32<hix2_kir::KirCoherency::CACHE_ALL>(
+            packed, aux_rsrc, (d - a.n_out) * 2u, 0u);
     }
 }
