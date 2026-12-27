@@ -3159,23 +3159,15 @@ void hix2_qwen4_hc_inj_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     G_CPTR(uint16_t) w_base = reinterpret_cast<G_CPTR(uint16_t)>(args.inj_w_va);
     G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(args.hc_inj_out_va);
 
-    auto unpack_i8x8 = [](const uint4& av, uint4& lo, uint4& hi) __attribute__((always_inline)) {
-        lo = make_uint4(
-            qwen4_i8x2_to_h2(av.x),
-            qwen4_i8x2_to_h2(av.x >> 16),
-            qwen4_i8x2_to_h2(av.y),
-            qwen4_i8x2_to_h2(av.y >> 16));
-        hi = make_uint4(
-            qwen4_i8x2_to_h2(av.z),
-            qwen4_i8x2_to_h2(av.z >> 16),
-            qwen4_i8x2_to_h2(av.w),
-            qwen4_i8x2_to_h2(av.w >> 16));
-    };
     auto dot_av_w = [&](const uint4& av, const uint4& w0, const uint4& w1, float& a) __attribute__((always_inline)) {
-        uint4 a0, a1;
-        unpack_i8x8(av, a0, a1);
-        a = hix2_dot_u4_split_f16(a0, w0, a);
-        a = hix2_dot_u4_split_f16(a1, w1, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.x), w0.x, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.x >> 16), w0.y, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.y), w0.z, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.y >> 16), w0.w, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.z), w1.x, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.z >> 16), w1.y, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.w), w1.z, a);
+        a = hix2_dot2_u32(qwen4_i8x2_to_h2(av.w >> 16), w1.w, a);
     };
 
     if (two_rows && vec16) {
@@ -3193,21 +3185,13 @@ void hix2_qwen4_hc_inj_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
         for (uint32_t i = lane; i < nk16; i += 32u) {
             const uint4 av0 = a0[i];
             const uint4 av1 = has1 ? a1[i] : av0;
-            uint4 a0_lo, a0_hi, a1_lo, a1_hi;
-            unpack_i8x8(av0, a0_lo, a0_hi);
-            if (has1) unpack_i8x8(av1, a1_lo, a1_hi);
             #pragma unroll
             for (uint32_t c = 0u; c < 4u; ++c) {
                 if (c < HC) {
                     const uint4 w0 = w16[static_cast<uint64_t>(c) * w_stride16 + i * 2u + 0u];
                     const uint4 w1 = w16[static_cast<uint64_t>(c) * w_stride16 + i * 2u + 1u];
-                    if (has1) {
-                        hix2_dot_u4_pair_f16(a0_lo, w0, acc0[c], a1_lo, w0, acc1[c]);
-                        hix2_dot_u4_pair_f16(a0_hi, w1, acc0[c], a1_hi, w1, acc1[c]);
-                    } else {
-                        acc0[c] = hix2_dot_u4_split_f16(a0_lo, w0, acc0[c]);
-                        acc0[c] = hix2_dot_u4_split_f16(a0_hi, w1, acc0[c]);
-                    }
+                    dot_av_w(av0, w0, w1, acc0[c]);
+                    if (has1) dot_av_w(av1, w0, w1, acc1[c]);
                 }
             }
         }
