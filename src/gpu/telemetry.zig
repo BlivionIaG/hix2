@@ -261,15 +261,8 @@ pub fn parseRasBadPagesCount(raw: []const u8) u64 {
     return count;
 }
 
-fn readRasBadPagesCount(dev_path: []const u8) ?u64 {
+fn countRasBadPagesFd(fd: Fd) ?u64 {
     if (comptime builtin.os.tag != .linux) return null;
-    var path_buf: [512:0]u8 = undefined;
-    const p = std.fmt.bufPrint(path_buf[0..path_buf.len], "{s}/ras/gpu_vram_bad_pages", .{dev_path}) catch return null;
-    if (p.len >= path_buf.len) return null;
-    path_buf[p.len] = 0;
-    var fd_opt = openReadOnly(@ptrCast(path_buf[0..p.len :0]));
-    const fd = fd_opt orelse return null;
-    defer closeFdOpt(&fd_opt);
 
     var count: u64 = 0;
     var line_has_non_ws = false;
@@ -302,7 +295,7 @@ fn queryDrmFlagAttrAtRoot(
     drm_render_minor: u32,
     sysfs_drm_root: []const u8,
     rel_attr: []const u8,
-    parser: fn ([]const u8) ?u8,
+    comptime parser: fn ([]const u8) ?u8,
 ) ?u8 {
     if (comptime builtin.os.tag != .linux) return null;
     if (drm_render_minor == 0) return null;
@@ -390,10 +383,10 @@ const GpuFdReader = struct {
     pp_dpm_sclk_fd: ?Fd = null,
     pp_dpm_mclk_fd: ?Fd = null,
     ras_umc_err_fd: ?Fd = null,
+    ras_bad_pages_fd: ?Fd = null,
 
     // static RAS/VCN metadata (read once in openForGpu)
     ecc_enabled: ?u8 = null,
-    ecc_bad_pages: ?u64 = null,
     vcn_enabled: ?u8 = null,
 
     fn openAttrZ(dir_path: []const u8, attr_name: []const u8) ?Fd {
@@ -450,7 +443,7 @@ const GpuFdReader = struct {
         r.pp_dpm_sclk_fd = openAttrZ(dev_path, "pp_dpm_sclk");
         r.pp_dpm_mclk_fd = openAttrZ(dev_path, "pp_dpm_mclk");
         r.ecc_enabled = queryDrmEccEnabledAtRoot(target.drm_render_minor, sysfs_drm_root);
-        r.ecc_bad_pages = readRasBadPagesCount(dev_path);
+        r.ras_bad_pages_fd = openAttrZ(dev_path, "ras/gpu_vram_bad_pages");
         r.ras_umc_err_fd = openAttrZ(dev_path, "ras/umc_err_count");
         r.vcn_enabled = queryDrmVcnEnabledAtRoot(target.drm_render_minor, sysfs_drm_root);
 
@@ -535,6 +528,7 @@ const GpuFdReader = struct {
         closeFdOpt(&self.pp_dpm_sclk_fd);
         closeFdOpt(&self.pp_dpm_mclk_fd);
         closeFdOpt(&self.ras_umc_err_fd);
+        closeFdOpt(&self.ras_bad_pages_fd);
     }
 
     fn readU64(fd_opt: ?Fd) ?u64 {
@@ -629,7 +623,7 @@ const GpuFdReader = struct {
             .ecc_umc_ce = umc_err.ce,
             .ecc_umc_ue = umc_err.ue,
             .ecc_umc_de = umc_err.de,
-            .ecc_bad_pages = self.ecc_bad_pages,
+            .ecc_bad_pages = if (self.ras_bad_pages_fd) |fd| countRasBadPagesFd(fd) else null,
             .vcn_enabled = self.vcn_enabled,
         };
     }
@@ -1018,13 +1012,16 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
 
     try std.testing.expect(!s0.gpus[2].valid);
 
-    // Update gpu_busy_percent and ras/umc_err_count and verify notifyScrape wakes worker!
+    // Update gpu_busy_percent, ras/umc_err_count, and ras/gpu_vram_bad_pages and verify notifyScrape wakes worker!
     const busy_path = try std.fmt.allocPrint(allocator, "{s}/gpu_busy_percent", .{dev0});
     defer allocator.free(busy_path);
     try writeTestFile(allocator, busy_path, "91\n");
     const umc_path = try std.fmt.allocPrint(allocator, "{s}/umc_err_count", .{ras0});
     defer allocator.free(umc_path);
     try writeTestFile(allocator, umc_path, "ue: 0\nce: 4\nde: 1\n");
+    const bad_pages_path = try std.fmt.allocPrint(allocator, "{s}/gpu_vram_bad_pages", .{ras0});
+    defer allocator.free(bad_pages_path);
+    try writeTestFile(allocator, bad_pages_path, "0x1000 : 0x1000 : R\n");
 
     // Backdate last_sample_ns in test so notifyScrape triggers immediate resample without waiting 500ms
     sampler.state.last_sample_ns.store(monotonicNs() - SAMPLE_INTERVAL_NS - 1_000_000, .release);
@@ -1033,7 +1030,7 @@ test "GpuTelemetrySampler reads synthetic sysfs, falls back cleanly, and refresh
     var observed_91 = false;
     for (0..100) |_| {
         const snap = sampler.snapshot();
-        if (snap.gpus[0].gpu_busy_percent == 91 and snap.gpus[0].ecc_umc_ce == 4) {
+        if (snap.gpus[0].gpu_busy_percent == 91 and snap.gpus[0].ecc_umc_ce == 4 and snap.gpus[0].ecc_bad_pages == 1) {
             observed_91 = true;
             break;
         }
