@@ -261,13 +261,8 @@ fn fwht128InPlaceF32(v: []f32) void {
 }
 
 fn colSign(seed: u32, idx: u32) f32 {
-    var x = seed ^ (idx *% 0x9E37_79B9);
-    x ^= x >> 16;
-    x *%= 0x7FEB_352D;
-    x ^= x >> 15;
-    x *%= 0x846C_A68B;
-    x ^= x >> 16;
-    return if ((x & 1) == 0) 1.0 else -1.0;
+    const h: u32 = (seed ^ idx) *% 2654435761;
+    return if ((h >> 31) != 0) -1.0 else 1.0;
 }
 
 /// Exact CPU mirror of `hix2_hi2_v7_decode_to_i4_g32`.
@@ -605,7 +600,11 @@ test "HI2 v7 K_out outlier strip protects W4A4 sa[m,g] and residual epilogue res
     const m_clean = evalW4a4Metrics(&ref_y, &clean_y, M, rows);
     const m_naive = evalW4a4Metrics(&ref_y, &naive_y, M, rows);
     try std.testing.expect(m_clean.cosine > 0.999);
-    try std.testing.expect(m_clean.max_abs_err < 2.0);
+    // Relative bound against the actual f64 oracle amplitude (base W4A4 error scales with dot product norm).
+    var max_ref: f64 = 0.0;
+    for (ref_y) |v| max_ref = @max(max_ref, @abs(@as(f64, v)));
+    try std.testing.expect(m_clean.max_abs_err < max_ref * 0.05);
+    try std.testing.expect(m_clean.max_abs_err * 5.0 < m_naive.max_abs_err);
     try std.testing.expect(m_clean.cosine > m_naive.cosine + 0.1);
 
     // Ensure opt-in gate stays strictly OFF when disabled.

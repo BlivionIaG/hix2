@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const arena_mod = @import("../mem/arena.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
@@ -92,6 +93,7 @@ pub const Hi2V7Kernels = struct {
     strip_outliers: ?hal.KernelDesc = null,
     w4a4_pack_act: ?hal.KernelDesc = null,
     w4a4_gemm_64x128: ?hal.KernelDesc = null,
+    dev_idx: u32 = 0,
     is_metal: bool,
 
     pub fn load(
@@ -766,6 +768,40 @@ pub fn launchMatmulWithScratch(
         return error.MissingOuterSvhRowScale;
     }
 
+    const outer_svh_post_unrot = (mat.rot_out == 128 and outer_svh);
+    // Opt-in HIX2_W4A4_PREFILL=1 (strictly default OFF; A8 remains default).
+    // Falls back cleanly to A8 whenever ineligible, missing kernels, or temp scratch alloc fails.
+    if (!k.is_metal and !x_raw_f32 and x_raw_va != 0 and x_stride == mat.cols and x_raw_stride == mat.cols and
+        shouldUseW4a4Prefill(mat, m_tokens, util.env.getW4A4Prefill()) and
+        k.decode_to_i4_g32 != null and k.w4a4_pack_act != null and k.w4a4_gemm_64x128 != null and
+        (mat.k_out == 0 or k.strip_outliers != null))
+    {
+        const need_ep_opt = (!outer_svh_post_unrot) and (mat.qad_scale_mult_va != 0 or mat.k_out > 0);
+        const need_f32_opt = !out_f32 and (outer_svh_post_unrot or need_ep_opt);
+        const can_f32_opt = !need_f32_opt or (out_stride == mat.rows and k.f32_to_f16 != null);
+        if (can_f32_opt) {
+            if (try tryLaunchW4a4TempScratch(
+                device,
+                q,
+                k,
+                mat,
+                x_raw_va,
+                out_va,
+                f32_scratch_va,
+                f32_scratch_bytes,
+                m_tokens,
+                out_stride,
+                x_raw_stride,
+                out_f32,
+                need_f32_opt,
+                use_slc,
+                opts,
+            )) {
+                return;
+            }
+        }
+    }
+
     const use_f32_scratch = (mat.rot_out == 128 and outer_svh and !out_f32);
     const unrot_k_opt: ?hal.KernelDesc = if (mat.rot_out == 128)
         k.unrot_out_128 orelse return error.MissingHi2V7Kernels
@@ -948,7 +984,11 @@ pub fn launchW4a4Prefill(
         break :blk k.strip_outliers orelse return error.MissingHi2V7Kernels;
     } else null;
 
-    const use_f32_scratch = (outer_svh_post_unrot and !out_f32);
+    const need_epilogue = (!outer_svh_post_unrot) and (mat.qad_scale_mult_va != 0 or mat.k_out > 0);
+    // Keep GEMM output in FP32 whenever apply_epilogue or OUTER_SVH unrotation follows,
+    // so large finite row scales followed by small QAD multipliers or outlier residuals
+    // cannot overflow an intermediate FP16 buffer before final conversion.
+    const use_f32_scratch = !out_f32 and (outer_svh_post_unrot or need_epilogue);
     const unrot_k_opt: ?hal.KernelDesc = if (mat.rot_out == 128)
         k.unrot_out_128 orelse return error.MissingHi2V7Kernels
     else
@@ -991,8 +1031,6 @@ pub fn launchW4a4Prefill(
     var gemm_flags: u32 = 0;
     if (gemm_rs_va != 0) gemm_flags |= abi.HIX2_W4A4_FLAG_APPLY_RS;
     if (eff_out_f32) gemm_flags |= abi.HIX2_W4A4_FLAG_OUT_F32;
-
-    const need_epilogue = (!outer_svh_post_unrot) and (mat.qad_scale_mult_va != 0 or mat.k_out > 0);
 
     var m0: u32 = 0;
     while (m0 < m_tokens) : (m0 += max_chunk) {
@@ -1094,6 +1132,145 @@ pub fn launchW4a4Prefill(
             try device.submitKernelEx(q, cvt_k, .{ mc, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cvt_args), null, opts);
         }
     }
+}
+
+/// Allocates temporary scratch for opt-in `HIX2_W4A4_PREFILL=1` dispatch from `launchMatmulWithScratch`,
+/// runs `launchW4a4Prefill`, waits for completion before freeing scratch, and returns `false` if scratch
+/// or signal allocation fails so the caller falls back cleanly to A8.
+fn tryLaunchW4a4TempScratch(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    mat: Hi2V7Mat,
+    x_raw_va: u64,
+    out_va: u64,
+    f32_scratch_va: u64,
+    f32_scratch_bytes: usize,
+    m_tokens: u32,
+    out_stride: u32,
+    x_raw_stride: u32,
+    out_f32: bool,
+    need_f32_scratch: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !bool {
+    const groups: usize = mat.cols >> 5;
+    const k_words: usize = mat.cols >> 3;
+    const rows: usize = mat.rows;
+    const m: usize = m_tokens;
+    const align_up = struct {
+        fn f(n: usize) usize {
+            return std.mem.alignForward(usize, n, 256);
+        }
+    }.f;
+
+    var total: usize = 0;
+    const wq_off = total;
+    total += align_up(rows * k_words * @sizeOf(u32));
+    const ws_off = total;
+    total += align_up(rows * groups * @sizeOf(u16));
+    const sumq_off = total;
+    total += align_up(rows * groups * @sizeOf(i16));
+    const aq_off = total;
+    total += align_up(m * k_words * @sizeOf(u32));
+    const sa_off = total;
+    total += align_up(m * groups * @sizeOf(f32));
+    const zp_off = total;
+    total += align_up(m * groups * @sizeOf(f32));
+    const xi8_off = total;
+    total += align_up(m * mat.cols);
+    const xsc_off = total;
+    total += align_up(m * @sizeOf(f32));
+    const xclean_off = total;
+    if (mat.k_out > 0) total += align_up(m * mat.cols * @sizeOf(u16));
+    const min_f32_bytes = rows * @sizeOf(f32);
+    const alloc_f32 = need_f32_scratch and (f32_scratch_va == 0 or f32_scratch_bytes < min_f32_bytes);
+    const f32_off = total;
+    const f32_alloc_bytes = if (alloc_f32) align_up(m * min_f32_bytes) else 0;
+    total += f32_alloc_bytes;
+
+    const tmp_buf = device.allocMem(k.dev_idx, total, .device_cached) catch return false;
+    var sig = device.allocSignal(k.dev_idx) catch {
+        device.freeMem(tmp_buf);
+        return false;
+    };
+    defer device.freeMem(tmp_buf);
+    defer device.freeSignal(k.dev_idx, sig);
+
+    const scratch = W4a4Scratch{
+        .wq_va = tmp_buf.va + wq_off,
+        .ws_va = tmp_buf.va + ws_off,
+        .sumq_va = tmp_buf.va + sumq_off,
+        .aq_va = tmp_buf.va + aq_off,
+        .sa_va = tmp_buf.va + sa_off,
+        .zp_va = tmp_buf.va + zp_off,
+        .x_i8_va = tmp_buf.va + xi8_off,
+        .x_sc_va = tmp_buf.va + xsc_off,
+        .x_clean_va = if (mat.k_out > 0) tmp_buf.va + xclean_off else 0,
+        .f32_scratch_va = if (alloc_f32) tmp_buf.va + f32_off else f32_scratch_va,
+        .f32_scratch_bytes = if (alloc_f32) f32_alloc_bytes else f32_scratch_bytes,
+    };
+
+    try launchW4a4Prefill(device, q, k, mat, x_raw_va, out_va, scratch, m_tokens, out_stride, x_raw_stride, out_f32, use_slc, opts);
+    try device.submitBarrier(q, &.{}, &sig);
+    try device.waitSignal(q, &sig, 30_000_000_000);
+    return true;
+}
+
+/// Optional scratch-supplied dispatcher used by unit tests and callers with pre-allocated W4A4 scratch.
+pub fn launchMatmulOrW4a4(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    mat: Hi2V7Mat,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_raw_va: u64,
+    out_va: u64,
+    f32_scratch_va: u64,
+    f32_scratch_bytes: usize,
+    w4a4_enabled: bool,
+    w4a4_scratch: ?W4a4Scratch,
+    m_tokens: u32,
+    out_stride: u32,
+    x_stride: u32,
+    x_raw_stride: u32,
+    out_f32: bool,
+    x_raw_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    if (w4a4_enabled and !k.is_metal and !x_raw_f32 and x_raw_va != 0 and
+        x_stride == mat.cols and x_raw_stride == mat.cols and
+        shouldUseW4a4Prefill(mat, m_tokens, true) and
+        k.decode_to_i4_g32 != null and k.w4a4_pack_act != null and k.w4a4_gemm_64x128 != null and
+        (mat.k_out == 0 or k.strip_outliers != null))
+    {
+        if (w4a4_scratch) |sc| {
+            try launchW4a4Prefill(device, q, k, mat, x_raw_va, out_va, sc, m_tokens, out_stride, x_raw_stride, out_f32, use_slc, opts);
+            return;
+        }
+    }
+    try launchMatmulWithScratch(
+        device,
+        q,
+        k,
+        mat,
+        x_i8_va,
+        x_sc_va,
+        x_raw_va,
+        out_va,
+        f32_scratch_va,
+        f32_scratch_bytes,
+        m_tokens,
+        out_stride,
+        x_stride,
+        x_raw_stride,
+        out_f32,
+        x_raw_f32,
+        use_slc,
+        opts,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1723,14 +1900,35 @@ test "launchW4a4Prefill dispatches K_out strip, decode_i4, w4a4_gemm, epilogue, 
         launchW4a4Prefill(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, bad_sc, 8, rows, cols, false, true, .{}),
     );
 
-    // 2. Full K_out-protected sequence: decode_i4(11), strip(12), fwht(13), pack_act(14), gemm(15), epilogue(16).
+    // 2. Full K_out-protected sequence with !out_f32: decode_i4(11), strip(12), fwht(13), pack_act(14),
+    //    gemm(15, FP32 scratch), epilogue(16, FP32 scratch), f32_to_f16(18).
+    var bad_f32 = scratch;
+    bad_f32.f32_scratch_va = 0;
+    try std.testing.expectError(
+        error.MissingHi2V7F32Scratch,
+        launchW4a4Prefill(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, bad_f32, 8, rows, cols, false, true, .{}),
+    );
     fake.submit_count = 0;
     fake.order_len = 0;
-    try launchW4a4Prefill(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, scratch, 8, rows, cols, false, true, .{});
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 11, 12, 13, 14, 15, 16 }, fake.order_log[0..fake.order_len]);
+    var sc_full = scratch;
+    sc_full.f32_scratch_bytes = 8 * rows * @sizeOf(f32);
+    try launchW4a4Prefill(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, sc_full, 8, rows, cols, false, true, .{});
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 11, 12, 13, 14, 15, 16, 18 }, fake.order_log[0..fake.order_len]);
     try std.testing.expectEqual(mat.row_scale_va, fake.last_w4a4_gemm_args.?.row_scale_va);
-    try std.testing.expectEqual(abi.HIX2_W4A4_FLAG_APPLY_RS, fake.last_w4a4_gemm_args.?.flags);
+    try std.testing.expectEqual(abi.HIX2_W4A4_FLAG_APPLY_RS | abi.HIX2_W4A4_FLAG_OUT_F32, fake.last_w4a4_gemm_args.?.flags);
+    try std.testing.expectEqual(sc_full.f32_scratch_va, fake.last_w4a4_gemm_args.?.out_va);
     try std.testing.expectEqual(@as(u64, 0x3000_0000), fake.last_epilogue_args.?.x_raw_va);
+    try std.testing.expectEqual(abi.HIX2_HI2V7_OUT_F32_BIT, fake.last_epilogue_args.?.flags);
+    try std.testing.expectEqual(sc_full.f32_scratch_va, fake.last_epilogue_args.?.inout_va);
+    try std.testing.expectEqual(@as(u64, 0x4000_0000), fake.last_cvt_args.?.dst_va);
+
+    // 2b. launchMatmulOrW4a4 routes to W4A4 when enabled+eligible and falls back to A8 when disabled.
+    fake.order_len = 0;
+    try launchMatmulOrW4a4(fake.device(), undefined, k, mat, 0x5000_0000, 0x5100_0000, 0x3000_0000, 0x4000_0000, sc_full.f32_scratch_va, sc_full.f32_scratch_bytes, true, sc_full, 8, rows, cols, cols, false, false, true, .{});
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 11, 12, 13, 14, 15, 16, 18 }, fake.order_log[0..fake.order_len]);
+    fake.order_len = 0;
+    try launchMatmulOrW4a4(fake.device(), undefined, k, mat, 0x5000_0000, 0x5100_0000, 0x3000_0000, 0x4000_0000, sc_full.f32_scratch_va, sc_full.f32_scratch_bytes, false, sc_full, 8, rows, cols, cols, false, false, true, .{});
+    try std.testing.expectEqualSlices(u8, &[_]u8{9}, fake.order_log[0..fake.order_len]);
 
     // 3. draft_u2 must NOT apply row_scale in w4a4_gemm.
     fake.order_len = 0;
