@@ -2888,12 +2888,6 @@ fn submitRoutedMoeHi2V7Grouped(
         if (rk.scratch.srt.size < @as(usize, pairs) * 4) break :blk false;
         if (rk.scratch.cta.size < @as(usize, max_tiles) * 16) break :blk false;
         if (rk.scratch.ncta.size < 8) break :blk false;
-        for (lw.moe.v7_w13.?) |m13| {
-            if (m13.blk_k != 0) break :blk false;
-        }
-        for (lw.moe.v7_w2.?) |m2| {
-            if (m2.blk_k != 0) break :blk false;
-        }
         break :blk true;
     };
 
