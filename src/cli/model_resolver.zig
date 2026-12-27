@@ -428,6 +428,7 @@ fn findTokenizerInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []cons
         "tokenizer.json",
         "tokenizer-compat/tokenizer.json",
         "tiktoken.model",
+        "tiktoken/tokenizer.model",
     };
     for (candidates) |rel| {
         const cand = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, rel });
@@ -778,6 +779,9 @@ fn ensureDownloadedRepoFile(
     const info = meta.findFile(filename) orelse return false;
     const dst = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ snap_dir, filename });
     defer allocator.free(dst);
+    if (std.fs.path.dirname(dst)) |parent| {
+        try hf_hub.ensureDirPath(io, parent);
+    }
     try hf_hub.downloadRepoFile(allocator, io, meta.repo_id, meta.sha, info, dst, token, endpoint, log_out);
     return true;
 }
@@ -808,7 +812,7 @@ fn downloadFitq2Snapshot(
             return error.MissingRemoteShard;
         }
     }
-    for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json", "tiktoken.model" }) |tf| {
+    for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json", "tiktoken.model", "tiktoken/tokenizer.model" }) |tf| {
         if (meta.findFile(tf) != null) {
             _ = try ensureDownloadedRepoFile(allocator, io, meta, snap_dir, tf, token, endpoint, log_out);
         }
@@ -932,7 +936,7 @@ pub fn resolveAndPrepareModel(
                 }
             }
             if (opts.tokenizer_override == null) {
-                for ([_][]const u8{ "tokenizer.json", "tekken.json", "tiktoken.model", "tokenizer_config.json" }) |tf| {
+                for ([_][]const u8{ "tokenizer.json", "tekken.json", "tiktoken.model", "tiktoken/tokenizer.model", "tokenizer_config.json" }) |tf| {
                     if (meta.findFile(tf) != null) {
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
                     }
@@ -994,7 +998,7 @@ pub fn resolveAndPrepareModel(
                             try out.print("[hf] downloading FITQ checkpoint '{s}'...\n", .{fitq_info.rfilename});
                             try out.flush();
                             _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
-                            for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json", "tiktoken.model" }) |tf| {
+                            for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json", "tiktoken.model", "tiktoken/tokenizer.model" }) |tf| {
                                 if (meta.findFile(tf) != null) {
                                     _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
                                 }

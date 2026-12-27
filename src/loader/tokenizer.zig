@@ -84,7 +84,10 @@ pub const BpeTokenizer = struct {
     }
 
     pub fn isTiktokenModelPath(path: []const u8) bool {
-        return std.mem.endsWith(u8, path, "tiktoken.model") or std.mem.endsWith(u8, path, ".tiktoken");
+        return std.mem.endsWith(u8, path, "tiktoken.model") or
+            std.mem.endsWith(u8, path, "/tokenizer.model") or
+            std.mem.eql(u8, path, "tokenizer.model") or
+            std.mem.endsWith(u8, path, ".tiktoken");
     }
 
     fn readFileBytesAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
@@ -1401,12 +1404,12 @@ pub const BpeTokenizer = struct {
             const cp0 = decodeUtf8Safe(text[i..][0..cp0_len]);
 
             // Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+
-            if (isLetterOrMark(cp0)) {
+            if (isUnicodeLetter(cp0)) {
                 i += cp0_len;
                 while (i < text.len) {
                     const l = utf8SeqLen(text[i..]);
                     const cp = decodeUtf8Safe(text[i..][0..l]);
-                    if (!isLetterOrMark(cp)) break;
+                    if (!isUnicodeLetter(cp)) break;
                     i += l;
                 }
                 try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
@@ -1415,12 +1418,12 @@ pub const BpeTokenizer = struct {
             if (c0 != '\r' and c0 != '\n' and !isUnicodeNumber(cp0) and i + cp0_len < text.len) {
                 const l1 = utf8SeqLen(text[i + cp0_len ..]);
                 const cp1 = decodeUtf8Safe(text[i + cp0_len ..][0..l1]);
-                if (isLetterOrMark(cp1)) {
+                if (isUnicodeLetter(cp1)) {
                     i += cp0_len + l1;
                     while (i < text.len) {
                         const l = utf8SeqLen(text[i..]);
                         const cp = decodeUtf8Safe(text[i..][0..l]);
-                        if (!isLetterOrMark(cp)) break;
+                        if (!isUnicodeLetter(cp)) break;
                         i += l;
                     }
                     try self.bpeChunkTekken(allocator, text[start..i], base_offset + start, out, out_spans);
@@ -1443,12 +1446,12 @@ pub const BpeTokenizer = struct {
             }
 
             // Branch 4: " ?[^\s\p{L}\p{N}]+[\r\n]*"
-            if (!isWhitespace(cp0) and !isLetterOrMark(cp0) and !isUnicodeNumber(cp0)) {
+            if (!isWhitespace(cp0) and !isUnicodeLetter(cp0) and !isUnicodeNumber(cp0)) {
                 i += cp0_len;
                 while (i < text.len) {
                     const l = utf8SeqLen(text[i..]);
                     const cp = decodeUtf8Safe(text[i..][0..l]);
-                    if (isWhitespace(cp) or isLetterOrMark(cp) or isUnicodeNumber(cp)) break;
+                    if (isWhitespace(cp) or isUnicodeLetter(cp) or isUnicodeNumber(cp)) break;
                     i += l;
                 }
                 while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
@@ -1458,12 +1461,12 @@ pub const BpeTokenizer = struct {
             if (c0 == ' ' and i + 1 < text.len) {
                 const l1 = utf8SeqLen(text[i + 1 ..]);
                 const cp1 = decodeUtf8Safe(text[i + 1 ..][0..l1]);
-                if (!isWhitespace(cp1) and !isLetterOrMark(cp1) and !isUnicodeNumber(cp1)) {
+                if (!isWhitespace(cp1) and !isUnicodeLetter(cp1) and !isUnicodeNumber(cp1)) {
                     i += 1 + l1;
                     while (i < text.len) {
                         const l = utf8SeqLen(text[i..]);
                         const cp = decodeUtf8Safe(text[i..][0..l]);
-                        if (isWhitespace(cp) or isLetterOrMark(cp) or isUnicodeNumber(cp)) break;
+                        if (isWhitespace(cp) or isUnicodeLetter(cp) or isUnicodeNumber(cp)) break;
                         i += l;
                     }
                     while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
@@ -2406,6 +2409,100 @@ fn isCjkOrKana(cp: u21) bool {
     return (cp >= 0x4E00 and cp <= 0x9FA5) or (cp >= 0x3040 and cp <= 0x309F) or (cp >= 0x30A0 and cp <= 0x30FF);
 }
 
+const unicode_letter_ranges = [_]CpRange{
+    .{ .lo = 0xAA, .hi = 0xAA }, .{ .lo = 0xB5, .hi = 0xB5 }, .{ .lo = 0xBA, .hi = 0xBA }, .{ .lo = 0xC0, .hi = 0xD6 }, .{ .lo = 0xD8, .hi = 0xF6 }, .{ .lo = 0xF8, .hi = 0x2C1 }, .{ .lo = 0x2C6, .hi = 0x2D1 }, .{ .lo = 0x2E0, .hi = 0x2E4 },
+    .{ .lo = 0x2EC, .hi = 0x2EC }, .{ .lo = 0x2EE, .hi = 0x2EE }, .{ .lo = 0x370, .hi = 0x374 }, .{ .lo = 0x376, .hi = 0x377 }, .{ .lo = 0x37A, .hi = 0x37D }, .{ .lo = 0x37F, .hi = 0x37F }, .{ .lo = 0x386, .hi = 0x386 }, .{ .lo = 0x388, .hi = 0x38A },
+    .{ .lo = 0x38C, .hi = 0x38C }, .{ .lo = 0x38E, .hi = 0x3A1 }, .{ .lo = 0x3A3, .hi = 0x3F5 }, .{ .lo = 0x3F7, .hi = 0x481 }, .{ .lo = 0x48A, .hi = 0x52F }, .{ .lo = 0x531, .hi = 0x556 }, .{ .lo = 0x559, .hi = 0x559 }, .{ .lo = 0x560, .hi = 0x588 },
+    .{ .lo = 0x5D0, .hi = 0x5EA }, .{ .lo = 0x5EF, .hi = 0x5F2 }, .{ .lo = 0x620, .hi = 0x64A }, .{ .lo = 0x66E, .hi = 0x66F }, .{ .lo = 0x671, .hi = 0x6D3 }, .{ .lo = 0x6D5, .hi = 0x6D5 }, .{ .lo = 0x6E5, .hi = 0x6E6 }, .{ .lo = 0x6EE, .hi = 0x6EF },
+    .{ .lo = 0x6FA, .hi = 0x6FC }, .{ .lo = 0x6FF, .hi = 0x6FF }, .{ .lo = 0x710, .hi = 0x710 }, .{ .lo = 0x712, .hi = 0x72F }, .{ .lo = 0x74D, .hi = 0x7A5 }, .{ .lo = 0x7B1, .hi = 0x7B1 }, .{ .lo = 0x7CA, .hi = 0x7EA }, .{ .lo = 0x7F4, .hi = 0x7F5 },
+    .{ .lo = 0x7FA, .hi = 0x7FA }, .{ .lo = 0x800, .hi = 0x815 }, .{ .lo = 0x81A, .hi = 0x81A }, .{ .lo = 0x824, .hi = 0x824 }, .{ .lo = 0x828, .hi = 0x828 }, .{ .lo = 0x840, .hi = 0x858 }, .{ .lo = 0x860, .hi = 0x86A }, .{ .lo = 0x870, .hi = 0x887 },
+    .{ .lo = 0x889, .hi = 0x88F }, .{ .lo = 0x8A0, .hi = 0x8C9 }, .{ .lo = 0x904, .hi = 0x939 }, .{ .lo = 0x93D, .hi = 0x93D }, .{ .lo = 0x950, .hi = 0x950 }, .{ .lo = 0x958, .hi = 0x961 }, .{ .lo = 0x971, .hi = 0x980 }, .{ .lo = 0x985, .hi = 0x98C },
+    .{ .lo = 0x98F, .hi = 0x990 }, .{ .lo = 0x993, .hi = 0x9A8 }, .{ .lo = 0x9AA, .hi = 0x9B0 }, .{ .lo = 0x9B2, .hi = 0x9B2 }, .{ .lo = 0x9B6, .hi = 0x9B9 }, .{ .lo = 0x9BD, .hi = 0x9BD }, .{ .lo = 0x9CE, .hi = 0x9CE }, .{ .lo = 0x9DC, .hi = 0x9DD },
+    .{ .lo = 0x9DF, .hi = 0x9E1 }, .{ .lo = 0x9F0, .hi = 0x9F1 }, .{ .lo = 0x9FC, .hi = 0x9FC }, .{ .lo = 0xA05, .hi = 0xA0A }, .{ .lo = 0xA0F, .hi = 0xA10 }, .{ .lo = 0xA13, .hi = 0xA28 }, .{ .lo = 0xA2A, .hi = 0xA30 }, .{ .lo = 0xA32, .hi = 0xA33 },
+    .{ .lo = 0xA35, .hi = 0xA36 }, .{ .lo = 0xA38, .hi = 0xA39 }, .{ .lo = 0xA59, .hi = 0xA5C }, .{ .lo = 0xA5E, .hi = 0xA5E }, .{ .lo = 0xA72, .hi = 0xA74 }, .{ .lo = 0xA85, .hi = 0xA8D }, .{ .lo = 0xA8F, .hi = 0xA91 }, .{ .lo = 0xA93, .hi = 0xAA8 },
+    .{ .lo = 0xAAA, .hi = 0xAB0 }, .{ .lo = 0xAB2, .hi = 0xAB3 }, .{ .lo = 0xAB5, .hi = 0xAB9 }, .{ .lo = 0xABD, .hi = 0xABD }, .{ .lo = 0xAD0, .hi = 0xAD0 }, .{ .lo = 0xAE0, .hi = 0xAE1 }, .{ .lo = 0xAF9, .hi = 0xAF9 }, .{ .lo = 0xB05, .hi = 0xB0C },
+    .{ .lo = 0xB0F, .hi = 0xB10 }, .{ .lo = 0xB13, .hi = 0xB28 }, .{ .lo = 0xB2A, .hi = 0xB30 }, .{ .lo = 0xB32, .hi = 0xB33 }, .{ .lo = 0xB35, .hi = 0xB39 }, .{ .lo = 0xB3D, .hi = 0xB3D }, .{ .lo = 0xB5C, .hi = 0xB5D }, .{ .lo = 0xB5F, .hi = 0xB61 },
+    .{ .lo = 0xB71, .hi = 0xB71 }, .{ .lo = 0xB83, .hi = 0xB83 }, .{ .lo = 0xB85, .hi = 0xB8A }, .{ .lo = 0xB8E, .hi = 0xB90 }, .{ .lo = 0xB92, .hi = 0xB95 }, .{ .lo = 0xB99, .hi = 0xB9A }, .{ .lo = 0xB9C, .hi = 0xB9C }, .{ .lo = 0xB9E, .hi = 0xB9F },
+    .{ .lo = 0xBA3, .hi = 0xBA4 }, .{ .lo = 0xBA8, .hi = 0xBAA }, .{ .lo = 0xBAE, .hi = 0xBB9 }, .{ .lo = 0xBD0, .hi = 0xBD0 }, .{ .lo = 0xC05, .hi = 0xC0C }, .{ .lo = 0xC0E, .hi = 0xC10 }, .{ .lo = 0xC12, .hi = 0xC28 }, .{ .lo = 0xC2A, .hi = 0xC39 },
+    .{ .lo = 0xC3D, .hi = 0xC3D }, .{ .lo = 0xC58, .hi = 0xC5A }, .{ .lo = 0xC5C, .hi = 0xC5D }, .{ .lo = 0xC60, .hi = 0xC61 }, .{ .lo = 0xC80, .hi = 0xC80 }, .{ .lo = 0xC85, .hi = 0xC8C }, .{ .lo = 0xC8E, .hi = 0xC90 }, .{ .lo = 0xC92, .hi = 0xCA8 },
+    .{ .lo = 0xCAA, .hi = 0xCB3 }, .{ .lo = 0xCB5, .hi = 0xCB9 }, .{ .lo = 0xCBD, .hi = 0xCBD }, .{ .lo = 0xCDC, .hi = 0xCDE }, .{ .lo = 0xCE0, .hi = 0xCE1 }, .{ .lo = 0xCF1, .hi = 0xCF2 }, .{ .lo = 0xD04, .hi = 0xD0C }, .{ .lo = 0xD0E, .hi = 0xD10 },
+    .{ .lo = 0xD12, .hi = 0xD3A }, .{ .lo = 0xD3D, .hi = 0xD3D }, .{ .lo = 0xD4E, .hi = 0xD4E }, .{ .lo = 0xD54, .hi = 0xD56 }, .{ .lo = 0xD5F, .hi = 0xD61 }, .{ .lo = 0xD7A, .hi = 0xD7F }, .{ .lo = 0xD85, .hi = 0xD96 }, .{ .lo = 0xD9A, .hi = 0xDB1 },
+    .{ .lo = 0xDB3, .hi = 0xDBB }, .{ .lo = 0xDBD, .hi = 0xDBD }, .{ .lo = 0xDC0, .hi = 0xDC6 }, .{ .lo = 0xE01, .hi = 0xE30 }, .{ .lo = 0xE32, .hi = 0xE33 }, .{ .lo = 0xE40, .hi = 0xE46 }, .{ .lo = 0xE81, .hi = 0xE82 }, .{ .lo = 0xE84, .hi = 0xE84 },
+    .{ .lo = 0xE86, .hi = 0xE8A }, .{ .lo = 0xE8C, .hi = 0xEA3 }, .{ .lo = 0xEA5, .hi = 0xEA5 }, .{ .lo = 0xEA7, .hi = 0xEB0 }, .{ .lo = 0xEB2, .hi = 0xEB3 }, .{ .lo = 0xEBD, .hi = 0xEBD }, .{ .lo = 0xEC0, .hi = 0xEC4 }, .{ .lo = 0xEC6, .hi = 0xEC6 },
+    .{ .lo = 0xEDC, .hi = 0xEDF }, .{ .lo = 0xF00, .hi = 0xF00 }, .{ .lo = 0xF40, .hi = 0xF47 }, .{ .lo = 0xF49, .hi = 0xF6C }, .{ .lo = 0xF88, .hi = 0xF8C }, .{ .lo = 0x1000, .hi = 0x102A }, .{ .lo = 0x103F, .hi = 0x103F }, .{ .lo = 0x1050, .hi = 0x1055 },
+    .{ .lo = 0x105A, .hi = 0x105D }, .{ .lo = 0x1061, .hi = 0x1061 }, .{ .lo = 0x1065, .hi = 0x1066 }, .{ .lo = 0x106E, .hi = 0x1070 }, .{ .lo = 0x1075, .hi = 0x1081 }, .{ .lo = 0x108E, .hi = 0x108E }, .{ .lo = 0x10A0, .hi = 0x10C5 }, .{ .lo = 0x10C7, .hi = 0x10C7 },
+    .{ .lo = 0x10CD, .hi = 0x10CD }, .{ .lo = 0x10D0, .hi = 0x10FA }, .{ .lo = 0x10FC, .hi = 0x1248 }, .{ .lo = 0x124A, .hi = 0x124D }, .{ .lo = 0x1250, .hi = 0x1256 }, .{ .lo = 0x1258, .hi = 0x1258 }, .{ .lo = 0x125A, .hi = 0x125D }, .{ .lo = 0x1260, .hi = 0x1288 },
+    .{ .lo = 0x128A, .hi = 0x128D }, .{ .lo = 0x1290, .hi = 0x12B0 }, .{ .lo = 0x12B2, .hi = 0x12B5 }, .{ .lo = 0x12B8, .hi = 0x12BE }, .{ .lo = 0x12C0, .hi = 0x12C0 }, .{ .lo = 0x12C2, .hi = 0x12C5 }, .{ .lo = 0x12C8, .hi = 0x12D6 }, .{ .lo = 0x12D8, .hi = 0x1310 },
+    .{ .lo = 0x1312, .hi = 0x1315 }, .{ .lo = 0x1318, .hi = 0x135A }, .{ .lo = 0x1380, .hi = 0x138F }, .{ .lo = 0x13A0, .hi = 0x13F5 }, .{ .lo = 0x13F8, .hi = 0x13FD }, .{ .lo = 0x1401, .hi = 0x166C }, .{ .lo = 0x166F, .hi = 0x167F }, .{ .lo = 0x1681, .hi = 0x169A },
+    .{ .lo = 0x16A0, .hi = 0x16EA }, .{ .lo = 0x16F1, .hi = 0x16F8 }, .{ .lo = 0x1700, .hi = 0x1711 }, .{ .lo = 0x171F, .hi = 0x1731 }, .{ .lo = 0x1740, .hi = 0x1751 }, .{ .lo = 0x1760, .hi = 0x176C }, .{ .lo = 0x176E, .hi = 0x1770 }, .{ .lo = 0x1780, .hi = 0x17B3 },
+    .{ .lo = 0x17D7, .hi = 0x17D7 }, .{ .lo = 0x17DC, .hi = 0x17DC }, .{ .lo = 0x1820, .hi = 0x1878 }, .{ .lo = 0x1880, .hi = 0x1884 }, .{ .lo = 0x1887, .hi = 0x18A8 }, .{ .lo = 0x18AA, .hi = 0x18AA }, .{ .lo = 0x18B0, .hi = 0x18F5 }, .{ .lo = 0x1900, .hi = 0x191E },
+    .{ .lo = 0x1950, .hi = 0x196D }, .{ .lo = 0x1970, .hi = 0x1974 }, .{ .lo = 0x1980, .hi = 0x19AB }, .{ .lo = 0x19B0, .hi = 0x19C9 }, .{ .lo = 0x1A00, .hi = 0x1A16 }, .{ .lo = 0x1A20, .hi = 0x1A54 }, .{ .lo = 0x1AA7, .hi = 0x1AA7 }, .{ .lo = 0x1B05, .hi = 0x1B33 },
+    .{ .lo = 0x1B45, .hi = 0x1B4C }, .{ .lo = 0x1B83, .hi = 0x1BA0 }, .{ .lo = 0x1BAE, .hi = 0x1BAF }, .{ .lo = 0x1BBA, .hi = 0x1BE5 }, .{ .lo = 0x1C00, .hi = 0x1C23 }, .{ .lo = 0x1C4D, .hi = 0x1C4F }, .{ .lo = 0x1C5A, .hi = 0x1C7D }, .{ .lo = 0x1C80, .hi = 0x1C8A },
+    .{ .lo = 0x1C90, .hi = 0x1CBA }, .{ .lo = 0x1CBD, .hi = 0x1CBF }, .{ .lo = 0x1CE9, .hi = 0x1CEC }, .{ .lo = 0x1CEE, .hi = 0x1CF3 }, .{ .lo = 0x1CF5, .hi = 0x1CF6 }, .{ .lo = 0x1CFA, .hi = 0x1CFA }, .{ .lo = 0x1D00, .hi = 0x1DBF }, .{ .lo = 0x1E00, .hi = 0x1F15 },
+    .{ .lo = 0x1F18, .hi = 0x1F1D }, .{ .lo = 0x1F20, .hi = 0x1F45 }, .{ .lo = 0x1F48, .hi = 0x1F4D }, .{ .lo = 0x1F50, .hi = 0x1F57 }, .{ .lo = 0x1F59, .hi = 0x1F59 }, .{ .lo = 0x1F5B, .hi = 0x1F5B }, .{ .lo = 0x1F5D, .hi = 0x1F5D }, .{ .lo = 0x1F5F, .hi = 0x1F7D },
+    .{ .lo = 0x1F80, .hi = 0x1FB4 }, .{ .lo = 0x1FB6, .hi = 0x1FBC }, .{ .lo = 0x1FBE, .hi = 0x1FBE }, .{ .lo = 0x1FC2, .hi = 0x1FC4 }, .{ .lo = 0x1FC6, .hi = 0x1FCC }, .{ .lo = 0x1FD0, .hi = 0x1FD3 }, .{ .lo = 0x1FD6, .hi = 0x1FDB }, .{ .lo = 0x1FE0, .hi = 0x1FEC },
+    .{ .lo = 0x1FF2, .hi = 0x1FF4 }, .{ .lo = 0x1FF6, .hi = 0x1FFC }, .{ .lo = 0x2071, .hi = 0x2071 }, .{ .lo = 0x207F, .hi = 0x207F }, .{ .lo = 0x2090, .hi = 0x209C }, .{ .lo = 0x2102, .hi = 0x2102 }, .{ .lo = 0x2107, .hi = 0x2107 }, .{ .lo = 0x210A, .hi = 0x2113 },
+    .{ .lo = 0x2115, .hi = 0x2115 }, .{ .lo = 0x2119, .hi = 0x211D }, .{ .lo = 0x2124, .hi = 0x2124 }, .{ .lo = 0x2126, .hi = 0x2126 }, .{ .lo = 0x2128, .hi = 0x2128 }, .{ .lo = 0x212A, .hi = 0x212D }, .{ .lo = 0x212F, .hi = 0x2139 }, .{ .lo = 0x213C, .hi = 0x213F },
+    .{ .lo = 0x2145, .hi = 0x2149 }, .{ .lo = 0x214E, .hi = 0x214E }, .{ .lo = 0x2183, .hi = 0x2184 }, .{ .lo = 0x2C00, .hi = 0x2CE4 }, .{ .lo = 0x2CEB, .hi = 0x2CEE }, .{ .lo = 0x2CF2, .hi = 0x2CF3 }, .{ .lo = 0x2D00, .hi = 0x2D25 }, .{ .lo = 0x2D27, .hi = 0x2D27 },
+    .{ .lo = 0x2D2D, .hi = 0x2D2D }, .{ .lo = 0x2D30, .hi = 0x2D67 }, .{ .lo = 0x2D6F, .hi = 0x2D6F }, .{ .lo = 0x2D80, .hi = 0x2D96 }, .{ .lo = 0x2DA0, .hi = 0x2DA6 }, .{ .lo = 0x2DA8, .hi = 0x2DAE }, .{ .lo = 0x2DB0, .hi = 0x2DB6 }, .{ .lo = 0x2DB8, .hi = 0x2DBE },
+    .{ .lo = 0x2DC0, .hi = 0x2DC6 }, .{ .lo = 0x2DC8, .hi = 0x2DCE }, .{ .lo = 0x2DD0, .hi = 0x2DD6 }, .{ .lo = 0x2DD8, .hi = 0x2DDE }, .{ .lo = 0x2E2F, .hi = 0x2E2F }, .{ .lo = 0x3005, .hi = 0x3006 }, .{ .lo = 0x3031, .hi = 0x3035 }, .{ .lo = 0x303B, .hi = 0x303C },
+    .{ .lo = 0x3041, .hi = 0x3096 }, .{ .lo = 0x309D, .hi = 0x309F }, .{ .lo = 0x30A1, .hi = 0x30FA }, .{ .lo = 0x30FC, .hi = 0x30FF }, .{ .lo = 0x3105, .hi = 0x312F }, .{ .lo = 0x3131, .hi = 0x318E }, .{ .lo = 0x31A0, .hi = 0x31BF }, .{ .lo = 0x31F0, .hi = 0x31FF },
+    .{ .lo = 0x3400, .hi = 0x4DBF }, .{ .lo = 0x4E00, .hi = 0xA48C }, .{ .lo = 0xA4D0, .hi = 0xA4FD }, .{ .lo = 0xA500, .hi = 0xA60C }, .{ .lo = 0xA610, .hi = 0xA61F }, .{ .lo = 0xA62A, .hi = 0xA62B }, .{ .lo = 0xA640, .hi = 0xA66E }, .{ .lo = 0xA67F, .hi = 0xA69D },
+    .{ .lo = 0xA6A0, .hi = 0xA6E5 }, .{ .lo = 0xA717, .hi = 0xA71F }, .{ .lo = 0xA722, .hi = 0xA788 }, .{ .lo = 0xA78B, .hi = 0xA7DC }, .{ .lo = 0xA7F1, .hi = 0xA801 }, .{ .lo = 0xA803, .hi = 0xA805 }, .{ .lo = 0xA807, .hi = 0xA80A }, .{ .lo = 0xA80C, .hi = 0xA822 },
+    .{ .lo = 0xA840, .hi = 0xA873 }, .{ .lo = 0xA882, .hi = 0xA8B3 }, .{ .lo = 0xA8F2, .hi = 0xA8F7 }, .{ .lo = 0xA8FB, .hi = 0xA8FB }, .{ .lo = 0xA8FD, .hi = 0xA8FE }, .{ .lo = 0xA90A, .hi = 0xA925 }, .{ .lo = 0xA930, .hi = 0xA946 }, .{ .lo = 0xA960, .hi = 0xA97C },
+    .{ .lo = 0xA984, .hi = 0xA9B2 }, .{ .lo = 0xA9CF, .hi = 0xA9CF }, .{ .lo = 0xA9E0, .hi = 0xA9E4 }, .{ .lo = 0xA9E6, .hi = 0xA9EF }, .{ .lo = 0xA9FA, .hi = 0xA9FE }, .{ .lo = 0xAA00, .hi = 0xAA28 }, .{ .lo = 0xAA40, .hi = 0xAA42 }, .{ .lo = 0xAA44, .hi = 0xAA4B },
+    .{ .lo = 0xAA60, .hi = 0xAA76 }, .{ .lo = 0xAA7A, .hi = 0xAA7A }, .{ .lo = 0xAA7E, .hi = 0xAAAF }, .{ .lo = 0xAAB1, .hi = 0xAAB1 }, .{ .lo = 0xAAB5, .hi = 0xAAB6 }, .{ .lo = 0xAAB9, .hi = 0xAABD }, .{ .lo = 0xAAC0, .hi = 0xAAC0 }, .{ .lo = 0xAAC2, .hi = 0xAAC2 },
+    .{ .lo = 0xAADB, .hi = 0xAADD }, .{ .lo = 0xAAE0, .hi = 0xAAEA }, .{ .lo = 0xAAF2, .hi = 0xAAF4 }, .{ .lo = 0xAB01, .hi = 0xAB06 }, .{ .lo = 0xAB09, .hi = 0xAB0E }, .{ .lo = 0xAB11, .hi = 0xAB16 }, .{ .lo = 0xAB20, .hi = 0xAB26 }, .{ .lo = 0xAB28, .hi = 0xAB2E },
+    .{ .lo = 0xAB30, .hi = 0xAB5A }, .{ .lo = 0xAB5C, .hi = 0xAB69 }, .{ .lo = 0xAB70, .hi = 0xABE2 }, .{ .lo = 0xAC00, .hi = 0xD7A3 }, .{ .lo = 0xD7B0, .hi = 0xD7C6 }, .{ .lo = 0xD7CB, .hi = 0xD7FB }, .{ .lo = 0xF900, .hi = 0xFA6D }, .{ .lo = 0xFA70, .hi = 0xFAD9 },
+    .{ .lo = 0xFB00, .hi = 0xFB06 }, .{ .lo = 0xFB13, .hi = 0xFB17 }, .{ .lo = 0xFB1D, .hi = 0xFB1D }, .{ .lo = 0xFB1F, .hi = 0xFB28 }, .{ .lo = 0xFB2A, .hi = 0xFB36 }, .{ .lo = 0xFB38, .hi = 0xFB3C }, .{ .lo = 0xFB3E, .hi = 0xFB3E }, .{ .lo = 0xFB40, .hi = 0xFB41 },
+    .{ .lo = 0xFB43, .hi = 0xFB44 }, .{ .lo = 0xFB46, .hi = 0xFBB1 }, .{ .lo = 0xFBD3, .hi = 0xFD3D }, .{ .lo = 0xFD50, .hi = 0xFD8F }, .{ .lo = 0xFD92, .hi = 0xFDC7 }, .{ .lo = 0xFDF0, .hi = 0xFDFB }, .{ .lo = 0xFE70, .hi = 0xFE74 }, .{ .lo = 0xFE76, .hi = 0xFEFC },
+    .{ .lo = 0xFF21, .hi = 0xFF3A }, .{ .lo = 0xFF41, .hi = 0xFF5A }, .{ .lo = 0xFF66, .hi = 0xFFBE }, .{ .lo = 0xFFC2, .hi = 0xFFC7 }, .{ .lo = 0xFFCA, .hi = 0xFFCF }, .{ .lo = 0xFFD2, .hi = 0xFFD7 }, .{ .lo = 0xFFDA, .hi = 0xFFDC }, .{ .lo = 0x10000, .hi = 0x1000B },
+    .{ .lo = 0x1000D, .hi = 0x10026 }, .{ .lo = 0x10028, .hi = 0x1003A }, .{ .lo = 0x1003C, .hi = 0x1003D }, .{ .lo = 0x1003F, .hi = 0x1004D }, .{ .lo = 0x10050, .hi = 0x1005D }, .{ .lo = 0x10080, .hi = 0x100FA }, .{ .lo = 0x10280, .hi = 0x1029C }, .{ .lo = 0x102A0, .hi = 0x102D0 },
+    .{ .lo = 0x10300, .hi = 0x1031F }, .{ .lo = 0x1032D, .hi = 0x10340 }, .{ .lo = 0x10342, .hi = 0x10349 }, .{ .lo = 0x10350, .hi = 0x10375 }, .{ .lo = 0x10380, .hi = 0x1039D }, .{ .lo = 0x103A0, .hi = 0x103C3 }, .{ .lo = 0x103C8, .hi = 0x103CF }, .{ .lo = 0x10400, .hi = 0x1049D },
+    .{ .lo = 0x104B0, .hi = 0x104D3 }, .{ .lo = 0x104D8, .hi = 0x104FB }, .{ .lo = 0x10500, .hi = 0x10527 }, .{ .lo = 0x10530, .hi = 0x10563 }, .{ .lo = 0x10570, .hi = 0x1057A }, .{ .lo = 0x1057C, .hi = 0x1058A }, .{ .lo = 0x1058C, .hi = 0x10592 }, .{ .lo = 0x10594, .hi = 0x10595 },
+    .{ .lo = 0x10597, .hi = 0x105A1 }, .{ .lo = 0x105A3, .hi = 0x105B1 }, .{ .lo = 0x105B3, .hi = 0x105B9 }, .{ .lo = 0x105BB, .hi = 0x105BC }, .{ .lo = 0x105C0, .hi = 0x105F3 }, .{ .lo = 0x10600, .hi = 0x10736 }, .{ .lo = 0x10740, .hi = 0x10755 }, .{ .lo = 0x10760, .hi = 0x10767 },
+    .{ .lo = 0x10780, .hi = 0x10785 }, .{ .lo = 0x10787, .hi = 0x107B0 }, .{ .lo = 0x107B2, .hi = 0x107BA }, .{ .lo = 0x10800, .hi = 0x10805 }, .{ .lo = 0x10808, .hi = 0x10808 }, .{ .lo = 0x1080A, .hi = 0x10835 }, .{ .lo = 0x10837, .hi = 0x10838 }, .{ .lo = 0x1083C, .hi = 0x1083C },
+    .{ .lo = 0x1083F, .hi = 0x10855 }, .{ .lo = 0x10860, .hi = 0x10876 }, .{ .lo = 0x10880, .hi = 0x1089E }, .{ .lo = 0x108E0, .hi = 0x108F2 }, .{ .lo = 0x108F4, .hi = 0x108F5 }, .{ .lo = 0x10900, .hi = 0x10915 }, .{ .lo = 0x10920, .hi = 0x10939 }, .{ .lo = 0x10940, .hi = 0x10959 },
+    .{ .lo = 0x10980, .hi = 0x109B7 }, .{ .lo = 0x109BE, .hi = 0x109BF }, .{ .lo = 0x10A00, .hi = 0x10A00 }, .{ .lo = 0x10A10, .hi = 0x10A13 }, .{ .lo = 0x10A15, .hi = 0x10A17 }, .{ .lo = 0x10A19, .hi = 0x10A35 }, .{ .lo = 0x10A60, .hi = 0x10A7C }, .{ .lo = 0x10A80, .hi = 0x10A9C },
+    .{ .lo = 0x10AC0, .hi = 0x10AC7 }, .{ .lo = 0x10AC9, .hi = 0x10AE4 }, .{ .lo = 0x10B00, .hi = 0x10B35 }, .{ .lo = 0x10B40, .hi = 0x10B55 }, .{ .lo = 0x10B60, .hi = 0x10B72 }, .{ .lo = 0x10B80, .hi = 0x10B91 }, .{ .lo = 0x10C00, .hi = 0x10C48 }, .{ .lo = 0x10C80, .hi = 0x10CB2 },
+    .{ .lo = 0x10CC0, .hi = 0x10CF2 }, .{ .lo = 0x10D00, .hi = 0x10D23 }, .{ .lo = 0x10D4A, .hi = 0x10D65 }, .{ .lo = 0x10D6F, .hi = 0x10D85 }, .{ .lo = 0x10E80, .hi = 0x10EA9 }, .{ .lo = 0x10EB0, .hi = 0x10EB1 }, .{ .lo = 0x10EC2, .hi = 0x10EC7 }, .{ .lo = 0x10F00, .hi = 0x10F1C },
+    .{ .lo = 0x10F27, .hi = 0x10F27 }, .{ .lo = 0x10F30, .hi = 0x10F45 }, .{ .lo = 0x10F70, .hi = 0x10F81 }, .{ .lo = 0x10FB0, .hi = 0x10FC4 }, .{ .lo = 0x10FE0, .hi = 0x10FF6 }, .{ .lo = 0x11003, .hi = 0x11037 }, .{ .lo = 0x11071, .hi = 0x11072 }, .{ .lo = 0x11075, .hi = 0x11075 },
+    .{ .lo = 0x11083, .hi = 0x110AF }, .{ .lo = 0x110D0, .hi = 0x110E8 }, .{ .lo = 0x11103, .hi = 0x11126 }, .{ .lo = 0x11144, .hi = 0x11144 }, .{ .lo = 0x11147, .hi = 0x11147 }, .{ .lo = 0x11150, .hi = 0x11172 }, .{ .lo = 0x11176, .hi = 0x11176 }, .{ .lo = 0x11183, .hi = 0x111B2 },
+    .{ .lo = 0x111C1, .hi = 0x111C4 }, .{ .lo = 0x111DA, .hi = 0x111DA }, .{ .lo = 0x111DC, .hi = 0x111DC }, .{ .lo = 0x11200, .hi = 0x11211 }, .{ .lo = 0x11213, .hi = 0x1122B }, .{ .lo = 0x1123F, .hi = 0x11240 }, .{ .lo = 0x11280, .hi = 0x11286 }, .{ .lo = 0x11288, .hi = 0x11288 },
+    .{ .lo = 0x1128A, .hi = 0x1128D }, .{ .lo = 0x1128F, .hi = 0x1129D }, .{ .lo = 0x1129F, .hi = 0x112A8 }, .{ .lo = 0x112B0, .hi = 0x112DE }, .{ .lo = 0x11305, .hi = 0x1130C }, .{ .lo = 0x1130F, .hi = 0x11310 }, .{ .lo = 0x11313, .hi = 0x11328 }, .{ .lo = 0x1132A, .hi = 0x11330 },
+    .{ .lo = 0x11332, .hi = 0x11333 }, .{ .lo = 0x11335, .hi = 0x11339 }, .{ .lo = 0x1133D, .hi = 0x1133D }, .{ .lo = 0x11350, .hi = 0x11350 }, .{ .lo = 0x1135D, .hi = 0x11361 }, .{ .lo = 0x11380, .hi = 0x11389 }, .{ .lo = 0x1138B, .hi = 0x1138B }, .{ .lo = 0x1138E, .hi = 0x1138E },
+    .{ .lo = 0x11390, .hi = 0x113B5 }, .{ .lo = 0x113B7, .hi = 0x113B7 }, .{ .lo = 0x113D1, .hi = 0x113D1 }, .{ .lo = 0x113D3, .hi = 0x113D3 }, .{ .lo = 0x11400, .hi = 0x11434 }, .{ .lo = 0x11447, .hi = 0x1144A }, .{ .lo = 0x1145F, .hi = 0x11461 }, .{ .lo = 0x11480, .hi = 0x114AF },
+    .{ .lo = 0x114C4, .hi = 0x114C5 }, .{ .lo = 0x114C7, .hi = 0x114C7 }, .{ .lo = 0x11580, .hi = 0x115AE }, .{ .lo = 0x115D8, .hi = 0x115DB }, .{ .lo = 0x11600, .hi = 0x1162F }, .{ .lo = 0x11644, .hi = 0x11644 }, .{ .lo = 0x11680, .hi = 0x116AA }, .{ .lo = 0x116B8, .hi = 0x116B8 },
+    .{ .lo = 0x11700, .hi = 0x1171A }, .{ .lo = 0x11740, .hi = 0x11746 }, .{ .lo = 0x11800, .hi = 0x1182B }, .{ .lo = 0x118A0, .hi = 0x118DF }, .{ .lo = 0x118FF, .hi = 0x11906 }, .{ .lo = 0x11909, .hi = 0x11909 }, .{ .lo = 0x1190C, .hi = 0x11913 }, .{ .lo = 0x11915, .hi = 0x11916 },
+    .{ .lo = 0x11918, .hi = 0x1192F }, .{ .lo = 0x1193F, .hi = 0x1193F }, .{ .lo = 0x11941, .hi = 0x11941 }, .{ .lo = 0x119A0, .hi = 0x119A7 }, .{ .lo = 0x119AA, .hi = 0x119D0 }, .{ .lo = 0x119E1, .hi = 0x119E1 }, .{ .lo = 0x119E3, .hi = 0x119E3 }, .{ .lo = 0x11A00, .hi = 0x11A00 },
+    .{ .lo = 0x11A0B, .hi = 0x11A32 }, .{ .lo = 0x11A3A, .hi = 0x11A3A }, .{ .lo = 0x11A50, .hi = 0x11A50 }, .{ .lo = 0x11A5C, .hi = 0x11A89 }, .{ .lo = 0x11A9D, .hi = 0x11A9D }, .{ .lo = 0x11AB0, .hi = 0x11AF8 }, .{ .lo = 0x11BC0, .hi = 0x11BE0 }, .{ .lo = 0x11C00, .hi = 0x11C08 },
+    .{ .lo = 0x11C0A, .hi = 0x11C2E }, .{ .lo = 0x11C40, .hi = 0x11C40 }, .{ .lo = 0x11C72, .hi = 0x11C8F }, .{ .lo = 0x11D00, .hi = 0x11D06 }, .{ .lo = 0x11D08, .hi = 0x11D09 }, .{ .lo = 0x11D0B, .hi = 0x11D30 }, .{ .lo = 0x11D46, .hi = 0x11D46 }, .{ .lo = 0x11D60, .hi = 0x11D65 },
+    .{ .lo = 0x11D67, .hi = 0x11D68 }, .{ .lo = 0x11D6A, .hi = 0x11D89 }, .{ .lo = 0x11D98, .hi = 0x11D98 }, .{ .lo = 0x11DB0, .hi = 0x11DDB }, .{ .lo = 0x11EE0, .hi = 0x11EF2 }, .{ .lo = 0x11F02, .hi = 0x11F02 }, .{ .lo = 0x11F04, .hi = 0x11F10 }, .{ .lo = 0x11F12, .hi = 0x11F33 },
+    .{ .lo = 0x11FB0, .hi = 0x11FB0 }, .{ .lo = 0x12000, .hi = 0x12399 }, .{ .lo = 0x12480, .hi = 0x12543 }, .{ .lo = 0x12F90, .hi = 0x12FF0 }, .{ .lo = 0x13000, .hi = 0x1342F }, .{ .lo = 0x13441, .hi = 0x13446 }, .{ .lo = 0x13460, .hi = 0x143FA }, .{ .lo = 0x14400, .hi = 0x14646 },
+    .{ .lo = 0x16100, .hi = 0x1611D }, .{ .lo = 0x16800, .hi = 0x16A38 }, .{ .lo = 0x16A40, .hi = 0x16A5E }, .{ .lo = 0x16A70, .hi = 0x16ABE }, .{ .lo = 0x16AD0, .hi = 0x16AED }, .{ .lo = 0x16B00, .hi = 0x16B2F }, .{ .lo = 0x16B40, .hi = 0x16B43 }, .{ .lo = 0x16B63, .hi = 0x16B77 },
+    .{ .lo = 0x16B7D, .hi = 0x16B8F }, .{ .lo = 0x16D40, .hi = 0x16D6C }, .{ .lo = 0x16E40, .hi = 0x16E7F }, .{ .lo = 0x16EA0, .hi = 0x16EB8 }, .{ .lo = 0x16EBB, .hi = 0x16ED3 }, .{ .lo = 0x16F00, .hi = 0x16F4A }, .{ .lo = 0x16F50, .hi = 0x16F50 }, .{ .lo = 0x16F93, .hi = 0x16F9F },
+    .{ .lo = 0x16FE0, .hi = 0x16FE1 }, .{ .lo = 0x16FE3, .hi = 0x16FE3 }, .{ .lo = 0x16FF2, .hi = 0x16FF3 }, .{ .lo = 0x17000, .hi = 0x18CD5 }, .{ .lo = 0x18CFF, .hi = 0x18D1E }, .{ .lo = 0x18D80, .hi = 0x18DF2 }, .{ .lo = 0x1AFF0, .hi = 0x1AFF3 }, .{ .lo = 0x1AFF5, .hi = 0x1AFFB },
+    .{ .lo = 0x1AFFD, .hi = 0x1AFFE }, .{ .lo = 0x1B000, .hi = 0x1B122 }, .{ .lo = 0x1B132, .hi = 0x1B132 }, .{ .lo = 0x1B150, .hi = 0x1B152 }, .{ .lo = 0x1B155, .hi = 0x1B155 }, .{ .lo = 0x1B164, .hi = 0x1B167 }, .{ .lo = 0x1B170, .hi = 0x1B2FB }, .{ .lo = 0x1BC00, .hi = 0x1BC6A },
+    .{ .lo = 0x1BC70, .hi = 0x1BC7C }, .{ .lo = 0x1BC80, .hi = 0x1BC88 }, .{ .lo = 0x1BC90, .hi = 0x1BC99 }, .{ .lo = 0x1D400, .hi = 0x1D454 }, .{ .lo = 0x1D456, .hi = 0x1D49C }, .{ .lo = 0x1D49E, .hi = 0x1D49F }, .{ .lo = 0x1D4A2, .hi = 0x1D4A2 }, .{ .lo = 0x1D4A5, .hi = 0x1D4A6 },
+    .{ .lo = 0x1D4A9, .hi = 0x1D4AC }, .{ .lo = 0x1D4AE, .hi = 0x1D4B9 }, .{ .lo = 0x1D4BB, .hi = 0x1D4BB }, .{ .lo = 0x1D4BD, .hi = 0x1D4C3 }, .{ .lo = 0x1D4C5, .hi = 0x1D505 }, .{ .lo = 0x1D507, .hi = 0x1D50A }, .{ .lo = 0x1D50D, .hi = 0x1D514 }, .{ .lo = 0x1D516, .hi = 0x1D51C },
+    .{ .lo = 0x1D51E, .hi = 0x1D539 }, .{ .lo = 0x1D53B, .hi = 0x1D53E }, .{ .lo = 0x1D540, .hi = 0x1D544 }, .{ .lo = 0x1D546, .hi = 0x1D546 }, .{ .lo = 0x1D54A, .hi = 0x1D550 }, .{ .lo = 0x1D552, .hi = 0x1D6A5 }, .{ .lo = 0x1D6A8, .hi = 0x1D6C0 }, .{ .lo = 0x1D6C2, .hi = 0x1D6DA },
+    .{ .lo = 0x1D6DC, .hi = 0x1D6FA }, .{ .lo = 0x1D6FC, .hi = 0x1D714 }, .{ .lo = 0x1D716, .hi = 0x1D734 }, .{ .lo = 0x1D736, .hi = 0x1D74E }, .{ .lo = 0x1D750, .hi = 0x1D76E }, .{ .lo = 0x1D770, .hi = 0x1D788 }, .{ .lo = 0x1D78A, .hi = 0x1D7A8 }, .{ .lo = 0x1D7AA, .hi = 0x1D7C2 },
+    .{ .lo = 0x1D7C4, .hi = 0x1D7CB }, .{ .lo = 0x1DF00, .hi = 0x1DF1E }, .{ .lo = 0x1DF25, .hi = 0x1DF2A }, .{ .lo = 0x1E030, .hi = 0x1E06D }, .{ .lo = 0x1E100, .hi = 0x1E12C }, .{ .lo = 0x1E137, .hi = 0x1E13D }, .{ .lo = 0x1E14E, .hi = 0x1E14E }, .{ .lo = 0x1E290, .hi = 0x1E2AD },
+    .{ .lo = 0x1E2C0, .hi = 0x1E2EB }, .{ .lo = 0x1E4D0, .hi = 0x1E4EB }, .{ .lo = 0x1E5D0, .hi = 0x1E5ED }, .{ .lo = 0x1E5F0, .hi = 0x1E5F0 }, .{ .lo = 0x1E6C0, .hi = 0x1E6DE }, .{ .lo = 0x1E6E0, .hi = 0x1E6E2 }, .{ .lo = 0x1E6E4, .hi = 0x1E6E5 }, .{ .lo = 0x1E6E7, .hi = 0x1E6ED },
+    .{ .lo = 0x1E6F0, .hi = 0x1E6F4 }, .{ .lo = 0x1E6FE, .hi = 0x1E6FF }, .{ .lo = 0x1E7E0, .hi = 0x1E7E6 }, .{ .lo = 0x1E7E8, .hi = 0x1E7EB }, .{ .lo = 0x1E7ED, .hi = 0x1E7EE }, .{ .lo = 0x1E7F0, .hi = 0x1E7FE }, .{ .lo = 0x1E800, .hi = 0x1E8C4 }, .{ .lo = 0x1E900, .hi = 0x1E943 },
+    .{ .lo = 0x1E94B, .hi = 0x1E94B }, .{ .lo = 0x1EE00, .hi = 0x1EE03 }, .{ .lo = 0x1EE05, .hi = 0x1EE1F }, .{ .lo = 0x1EE21, .hi = 0x1EE22 }, .{ .lo = 0x1EE24, .hi = 0x1EE24 }, .{ .lo = 0x1EE27, .hi = 0x1EE27 }, .{ .lo = 0x1EE29, .hi = 0x1EE32 }, .{ .lo = 0x1EE34, .hi = 0x1EE37 },
+    .{ .lo = 0x1EE39, .hi = 0x1EE39 }, .{ .lo = 0x1EE3B, .hi = 0x1EE3B }, .{ .lo = 0x1EE42, .hi = 0x1EE42 }, .{ .lo = 0x1EE47, .hi = 0x1EE47 }, .{ .lo = 0x1EE49, .hi = 0x1EE49 }, .{ .lo = 0x1EE4B, .hi = 0x1EE4B }, .{ .lo = 0x1EE4D, .hi = 0x1EE4F }, .{ .lo = 0x1EE51, .hi = 0x1EE52 },
+    .{ .lo = 0x1EE54, .hi = 0x1EE54 }, .{ .lo = 0x1EE57, .hi = 0x1EE57 }, .{ .lo = 0x1EE59, .hi = 0x1EE59 }, .{ .lo = 0x1EE5B, .hi = 0x1EE5B }, .{ .lo = 0x1EE5D, .hi = 0x1EE5D }, .{ .lo = 0x1EE5F, .hi = 0x1EE5F }, .{ .lo = 0x1EE61, .hi = 0x1EE62 }, .{ .lo = 0x1EE64, .hi = 0x1EE64 },
+    .{ .lo = 0x1EE67, .hi = 0x1EE6A }, .{ .lo = 0x1EE6C, .hi = 0x1EE72 }, .{ .lo = 0x1EE74, .hi = 0x1EE77 }, .{ .lo = 0x1EE79, .hi = 0x1EE7C }, .{ .lo = 0x1EE7E, .hi = 0x1EE7E }, .{ .lo = 0x1EE80, .hi = 0x1EE89 }, .{ .lo = 0x1EE8B, .hi = 0x1EE9B }, .{ .lo = 0x1EEA1, .hi = 0x1EEA3 },
+    .{ .lo = 0x1EEA5, .hi = 0x1EEA9 }, .{ .lo = 0x1EEAB, .hi = 0x1EEBB }, .{ .lo = 0x20000, .hi = 0x2A6DF }, .{ .lo = 0x2A700, .hi = 0x2B81D }, .{ .lo = 0x2B820, .hi = 0x2CEAD }, .{ .lo = 0x2CEB0, .hi = 0x2EBE0 }, .{ .lo = 0x2EBF0, .hi = 0x2EE5D }, .{ .lo = 0x2F800, .hi = 0x2FA1D },
+    .{ .lo = 0x30000, .hi = 0x3134A }, .{ .lo = 0x31350, .hi = 0x33479 },
+};
+
+fn isUnicodeLetter(cp: u21) bool {
+    if (cp < 0x80) return isAsciiAlpha(@intCast(cp));
+    return inCpRanges(cp, &unicode_letter_ranges);
+}
+
 fn isLetterOrMark(cp: u21) bool {
     if (cp < 0x80) return isAsciiAlpha(@intCast(cp));
     return inCpRanges(cp, &unicode_letter_or_mark_ranges);
@@ -2438,7 +2535,11 @@ fn isUnicodePunctOrSym(cp: u21) bool {
 }
 
 fn isWhitespace(cp: u21) bool {
-    return cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C or cp == 0xA0;
+    return switch (cp) {
+        0x0009...0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
+        0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+        else => false,
+    };
 }
 
 pub fn runTokenizerSelfTest(allocator: std.mem.Allocator, tok_path: []const u8, out: anytype) !void {
@@ -3015,6 +3116,19 @@ test "BpeTokenizer tiktoken cl100k_base pre-tokenizer splits contractions and le
     try std.testing.expect(isUnicodeNumber(0x00B2));
     try std.testing.expect(!isLetterOrMark(0x00D7));
     try std.testing.expect(!isLetterOrMark(0x2000));
+    try std.testing.expect(isLetterOrMark(0x0301));
+    try std.testing.expect(!isUnicodeLetter(0x0301));
+    try std.testing.expect(isWhitespace(0x2003));
+    try std.testing.expect(BpeTokenizer.isTiktokenModelPath("foo/tiktoken/tokenizer.model"));
+    try std.testing.expect(BpeTokenizer.isTiktokenModelPath("tokenizer.model"));
+    // Combining acute (U+0301) is kept out of preceding cl100k \p{L} run.
+    const cm_ids = try tok_bare.encode(allocator, "a\xCC\x81b", false);
+    defer allocator.free(cm_ids);
+    try std.testing.expectEqualSlices(u32, &.{ 'a', 0xCC, 0x81, 'b' }, cm_ids);
+    // Em space (U+2003) splits from adjacent punctuation via Unicode White_Space.
+    const ws_ids = try tok_bare.encode(allocator, "!\xE2\x80\x83!", false);
+    defer allocator.free(ws_ids);
+    try std.testing.expectEqualSlices(u32, &.{ '!', 0xE2, 0x80, 0x83, '!' }, ws_ids);
     try std.testing.expectError(
         error.UnsupportedTiktokenPattern,
         BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, "{\"encoding_name\":\"unknown_enc\"}", null),
