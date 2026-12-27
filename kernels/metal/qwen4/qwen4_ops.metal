@@ -12,6 +12,8 @@
 
 #include "hix2_metal_common.h"
 #include "hix2_metal_moe_sort.h"
+#include "hix2_metal_reduce.h"
+#include "qwen4_qsa_idx_abi_metal.h"
 
 #ifndef HIX2_KV_MODE_FP16
 #define HIX2_KV_MODE_FP16 0u
@@ -259,42 +261,6 @@ struct Hix2Qwen4QsaPrepArgs {
     uint32_t kv_stream_slots;
 };
 
-struct Hix2Qwen4QsaIdxPrepArgs {
-    uint64_t qk_idx_va;
-    uint64_t q_ln_w_va;
-    uint64_t k_ln_w_va;
-    uint64_t q_out_va;
-    uint64_t k_raw_ring_va;
-    uint64_t k_comp_va;
-    uint32_t m_tokens;
-    uint32_t pos_start;
-    uint32_t idx_n_heads;
-    uint32_t idx_head_dim;
-    uint32_t compress_ratio;
-    uint32_t rotary_dim;
-    float rope_theta;
-    float eps;
-    uint64_t mrope_pos_va;
-    uint32_t mrope_len;
-    int32_t rope_delta;
-};
-
-struct Hix2Qwen4QsaIdxTopkArgs {
-    uint64_t q_idx_va;
-    uint64_t k_comp_va;
-    uint64_t scores_scratch_va;
-    uint64_t sel_blocks_va;
-    uint64_t sel_counts_va;
-    uint32_t m_tokens;
-    uint32_t pos_start;
-    uint32_t seq_len_total;
-    uint32_t idx_n_heads;
-    uint32_t idx_head_dim;
-    uint32_t compress_ratio;
-    uint32_t max_sel_blocks;
-    float idx_scale;
-};
-
 struct Hix2Qwen4QsaAttnArgs {
     uint64_t q_va;
     uint64_t gate_va;
@@ -406,25 +372,6 @@ static inline float q4_silu(float v) {
     return v / (1.0f + exp(-v));
 }
 
-static inline float q4_block_sum_256(float v, uint tid, threadgroup float* s_red) {
-    const float ws = simd_sum(v);
-    if ((tid & 31u) == 0u) s_red[tid >> 5] = ws;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3]
-                    + s_red[4] + s_red[5] + s_red[6] + s_red[7];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return tot;
-}
-
-static inline float q4_block_sum_128(float v, uint tid, threadgroup float* s_red) {
-    const float ws = simd_sum(v);
-    if ((tid & 31u) == 0u) s_red[tid >> 5] = ws;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return tot;
-}
-
 static inline void q4_neox_rope_128(
     uint tid,
     uint pos,
@@ -477,29 +424,6 @@ static inline void q4_apply_mrope_128(
 
 static inline uint32_t q4_nonneg_f32_to_u32(float v) {
     return (v <= 0.0f) ? 0u : as_type<uint32_t>(v);
-}
-
-static inline uint32_t q4_block256_exc_scan_u32(
-    uint32_t val,
-    uint32_t tid,
-    threadgroup uint32_t* s_wave_scratch8,
-    thread uint32_t* out_total) {
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t w_exc = simd_prefix_exclusive_sum(val);
-    const uint32_t w_inc = w_exc + val;
-    if (lane == 31u) s_wave_scratch8[wave] = w_inc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint32_t base = 0u;
-    uint32_t total = 0u;
-    for (uint32_t w = 0u; w < 8u; ++w) {
-        const uint32_t wt = s_wave_scratch8[w];
-        if (w < wave) base += wt;
-        total += wt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (out_total != nullptr) *out_total = total;
-    return base + w_exc;
 }
 
 // -----------------------------------------------------------------------------
@@ -586,7 +510,7 @@ kernel void hix2_qwen4_hc_norm_f16(
         const float v = hix2_h_bits2f(x[i]);
         sq += v * v;
     }
-    const float inv_rms = rsqrt(q4_block_sum_256(sq, tid, s_red) / float(H) + args.eps);
+    const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<256>(sq, tid, s_red) / float(H) + args.eps);
     for (uint i = tid; i < H; i += 256u) {
         out[i] = hix2_f2h_bits((hix2_h_bits2f(x[i]) * inv_rms) * (1.0f + hix2_h_bits2f(w[i])));
     }
@@ -665,7 +589,7 @@ kernel void hix2_qwen4_hc_combine_norm_f16(
         s_io[i] = hix2_f2h_bits(nv);
         sq += nv * nv;
     }
-    const float inv_rms = rsqrt(q4_block_sum_256(sq, tid, s_red) / float(H) + args.eps);
+    const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<256>(sq, tid, s_red) / float(H) + args.eps);
     for (uint i = tid; i < H; i += 256u) {
         s_hat[i] = hix2_f2h_bits((hix2_h_bits2f(s_io[i]) * inv_rms) * (1.0f + hix2_h_bits2f(nw[i])));
     }
@@ -703,8 +627,8 @@ kernel void hix2_qwen4_ple_gate_f16(
         sq_q += qv * qv;
     }
     const float inv_H = 1.0f / float(H);
-    const float inv_k = rsqrt(q4_block_sum_256(sq_k, tid, s_red) * inv_H + args.eps);
-    const float inv_q = rsqrt(q4_block_sum_256(sq_q, tid, s_red) * inv_H + args.eps);
+    const float inv_k = rsqrt(hix2_metal::kir_metal_block_sum_f32<256>(sq_k, tid, s_red) * inv_H + args.eps);
+    const float inv_q = rsqrt(hix2_metal::kir_metal_block_sum_f32<256>(sq_q, tid, s_red) * inv_H + args.eps);
 
     float dot_kq = 0.0f;
     for (uint i = tid; i < H; i += 256u) {
@@ -712,7 +636,7 @@ kernel void hix2_qwen4_ple_gate_f16(
         const float qn = hix2_round_f16_f((hix2_h_bits2f(h_in[i]) * inv_q) * (1.0f + hix2_h_bits2f(wq[i])));
         dot_kq += kn * qn;
     }
-    const float d = q4_block_sum_256(dot_kq, tid, s_red) * rsqrt(float(H));
+    const float d = hix2_metal::kir_metal_block_sum_f32<256>(dot_kq, tid, s_red) * rsqrt(float(H));
     const float sgn = (d > 0.0f) ? 1.0f : ((d < 0.0f) ? -1.0f : 0.0f);
     const float g = 1.0f / (1.0f + exp(-(sgn * sqrt(max(fabs(d), 1.0e-6f)))));
 
@@ -722,7 +646,7 @@ kernel void hix2_qwen4_ple_gate_f16(
         gated_out[i] = hix2_f2h_bits(gv);
         sq_c += gv * gv;
     }
-    const float inv_c = rsqrt(q4_block_sum_256(sq_c, tid, s_red) * inv_H + args.eps);
+    const float inv_c = rsqrt(hix2_metal::kir_metal_block_sum_f32<256>(sq_c, tid, s_red) * inv_H + args.eps);
     for (uint i = tid; i < H; i += 256u) {
         conv_in_out[i] = hix2_f2h_bits((hix2_h_bits2f(gated_out[i]) * inv_c) * (1.0f + hix2_h_bits2f(wc[i])));
     }
@@ -885,7 +809,7 @@ kernel void hix2_qwen4_gdn_step_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const float yv = s_y[tid];
-        const float inv_rms_y = rsqrt(q4_block_sum_128(yv * yv, tid, s_yred) / 128.0f + args.eps);
+        const float inv_rms_y = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(yv * yv, tid, s_yred) / 128.0f + args.eps);
         const float zv = hix2_h_bits2f(z_base[uint64_t(t) * z_stride + hv * 128u + tid]);
         const float sig_z = 1.0f / (1.0f + exp(-zv));
         const float gate = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU) ? (zv * sig_z) : sig_z;
@@ -903,7 +827,7 @@ kernel void hix2_qwen4_gdn_norm_gate_f16(
     if (t >= args.m_tokens || hv >= args.num_v_heads || args.head_dim != 128u) return;
     const uint64_t off = (uint64_t(t) * args.num_v_heads + hv) * 128u + tid;
     const float yv = reinterpret_cast<const device float*>(args.y_raw_va)[off];
-    const float inv_rms = rsqrt(q4_block_sum_128(yv * yv, tid, s_red) / 128.0f + args.eps);
+    const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(yv * yv, tid, s_red) / 128.0f + args.eps);
     const float nw = hix2_h_bits2f(reinterpret_cast<const device uint16_t*>(args.norm_w_va)[tid]);
     const float zv = hix2_h_bits2f(reinterpret_cast<const device uint16_t*>(args.z_va)[off]);
     const float sig_z = 1.0f / (1.0f + exp(-zv));
@@ -941,7 +865,7 @@ kernel void hix2_qwen4_qsa_prep_f16(
         g_out[tid + 128u] = gp[tid + 128u];
         const float x0 = hix2_h_bits2f(qp[idx0]);
         const float x1 = hix2_h_bits2f(qp[idx1]);
-        const float inv_rms = rsqrt(q4_block_sum_128(x0 * x0 + x1 * x1, tid, s_red) / 256.0f + args.eps);
+        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(x0 * x0 + x1 * x1, tid, s_red) / 256.0f + args.eps);
         float r0 = hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0])));
         float r1 = hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1])));
         q4_neox_rope_128(tid, pos, args.rotary_dim, args.rope_theta, r0, r1);
@@ -956,7 +880,7 @@ kernel void hix2_qwen4_qsa_prep_f16(
         const device uint32_t* bt = reinterpret_cast<const device uint32_t*>(args.block_table_va);
         const float x0 = hix2_h_bits2f(kp[idx0]);
         const float x1 = hix2_h_bits2f(kp[idx1]);
-        const float inv_rms = rsqrt(q4_block_sum_128(x0 * x0 + x1 * x1, tid, s_red) / 256.0f + args.eps);
+        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(x0 * x0 + x1 * x1, tid, s_red) / 256.0f + args.eps);
         float r0 = hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0])));
         float r1 = hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1])));
         q4_neox_rope_128(tid, pos, args.rotary_dim, args.rope_theta, r0, r1);
@@ -1034,7 +958,7 @@ kernel void hix2_qwen4_qsa_attn_f16(
             const uint64_t kv_off = uint64_t(blk) * 2u * pool_stride + (uint64_t(kh) * args.block_size + slot) * 256u;
             const device uint16_t* k_row = reinterpret_cast<const device uint16_t*>(args.kv_pool_va) + kv_off;
             const device uint16_t* v_row = k_row + pool_stride;
-            const float dot_qk = q4_block_sum_256(qv * hix2_h_bits2f(k_row[tid]), tid, s_red) * args.attn_scale;
+            const float dot_qk = hix2_metal::kir_metal_block_sum_f32<256>(qv * hix2_h_bits2f(k_row[tid]), tid, s_red) * args.attn_scale;
             const float m_new = max(m_cur, dot_qk);
             const float alpha = (m_cur > -1.0e29f) ? exp(m_cur - m_new) : 0.0f;
             const float p_w = exp(dot_qk - m_new);
@@ -1075,7 +999,7 @@ kernel void hix2_qwen4_qsa_idx_prep_f16(
 
         const float x0 = a0 ? hix2_h_bits2f(q_ptr[idx0]) : 0.0f;
         const float x1 = a1 ? hix2_h_bits2f(q_ptr[idx1]) : 0.0f;
-        const float inv_rms = rsqrt(q4_block_sum_128(x0 * x0 + x1 * x1, tid, s_red) / 128.0f + args.eps);
+        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(x0 * x0 + x1 * x1, tid, s_red) / 128.0f + args.eps);
         float r0 = a0 ? hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0]))) : 0.0f;
         float r1 = a1 ? hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1]))) : 0.0f;
         q4_apply_mrope_128(tid, pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
@@ -1107,7 +1031,7 @@ kernel void hix2_qwen4_qsa_idx_prep_f16(
         }
         const float k0 = a0 ? hix2_round_f16_f(mean0 / float(R)) : 0.0f;
         const float k1 = a1 ? hix2_round_f16_f(mean1 / float(R)) : 0.0f;
-        const float inv_rms = rsqrt(q4_block_sum_128(k0 * k0 + k1 * k1, tid, s_red) / 128.0f + args.eps);
+        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(k0 * k0 + k1 * k1, tid, s_red) / 128.0f + args.eps);
         float r0 = a0 ? hix2_round_f16_f((k0 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx0]))) : 0.0f;
         float r1 = a1 ? hix2_round_f16_f((k1 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx1]))) : 0.0f;
         // CRITICAL: RoPE uses the FIRST token position (R * blk) of the compressed block.
@@ -1186,7 +1110,7 @@ kernel void hix2_qwen4_qsa_idx_topk_f16(
             for (uint32_t i = lane; i < 128u; i += 32u) {
                 dot += hix2_h_bits2f(q_row[i]) * hix2_h_bits2f(k_row[i]);
             }
-            dot = simd_sum(dot);
+            dot = hix2_metal::kir_metal_wave_sum_f32(dot);
             if (dot > 0.0f) sum_relu += dot;
         }
         if (lane == 0u) scores_u32[b] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
@@ -1219,7 +1143,7 @@ kernel void hix2_qwen4_qsa_idx_topk_f16(
         const uint32_t rev_bkt = 255u - tid;
         const uint32_t c = atomic_load_explicit(&s_hist_at[rev_bkt], memory_order_relaxed);
         uint32_t total = 0u;
-        const uint32_t exc = q4_block256_exc_scan_u32(c, tid, s_scan, &total);
+        const uint32_t exc = hix2_metal::kir_metal_block_exc_scan_u32<256>(c, tid, s_scan, &total);
         const uint32_t inc = exc + c;
         if (exc < rem_k && inc >= rem_k) {
             s_thresh = prefix | (rev_bkt << shift);
@@ -1246,8 +1170,8 @@ kernel void hix2_qwen4_qsa_idx_topk_f16(
     }
     uint32_t total_gt = 0u;
     uint32_t total_eq = 0u;
-    uint32_t gt_pos = q4_block256_exc_scan_u32(local_gt, tid, s_scan, &total_gt);
-    uint32_t eq_pos = total_gt + q4_block256_exc_scan_u32(local_eq, tid, s_scan, &total_eq);
+    uint32_t gt_pos = hix2_metal::kir_metal_block_exc_scan_u32<256>(local_gt, tid, s_scan, &total_gt);
+    uint32_t eq_pos = total_gt + hix2_metal::kir_metal_block_exc_scan_u32<256>(local_eq, tid, s_scan, &total_eq);
     if (tid == 0u) sel_counts[t] = min(total_gt + total_eq, max_sel);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1338,7 +1262,7 @@ kernel void hix2_qwen4_moe_combine_f16(
     for (uint i = tid; i < H; i += 256u) {
         dot_sg += hix2_h_bits2f(x_row[i]) * hix2_h_bits2f(sg_w[i]);
     }
-    const float sg = 1.0f / (1.0f + exp(-q4_block_sum_256(dot_sg, tid, s_red)));
+    const float sg = 1.0f / (1.0f + exp(-hix2_metal::kir_metal_block_sum_f32<256>(dot_sg, tid, s_red)));
     const device uint16_t* routed = reinterpret_cast<const device uint16_t*>(args.routed_outs_va) + uint64_t(t) * K * H;
     const device uint16_t* shared = reinterpret_cast<const device uint16_t*>(args.shared_out_va) + uint64_t(t) * H;
     const bool has_rw = (args.router_wts_va != 0ull);

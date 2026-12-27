@@ -1,6 +1,8 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const kb = @import("../../hal/kernel_bundle.zig");
+pub const qsa_idx_abi = @import("qwen4_qsa_idx_abi.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
@@ -796,6 +798,30 @@ pub fn loadQwen4KernelsForDev(
     return loadQwen4KernelsForDevEx(allocator, io, device, hsaco_dir, dev_idx, false, false);
 }
 
+const QsaIdxKernels = struct {
+    qsa_idx_prep: hal.KernelDesc,
+    qsa_idx_ring_commit: hal.KernelDesc,
+    qsa_idx_topk: hal.KernelDesc,
+};
+
+fn loadQsaIdxBundle(device: hal.DeviceHAL, q4m_mod: hal.ModuleHandle) !QsaIdxKernels {
+    const meta = qsa_idx_abi.Qwen4OpsBundle;
+    comptime {
+        if (@sizeOf(qsa_idx_abi.Hix2Qwen4QsaIdxPrepArgs) != @sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs)) {
+            @compileError("qsa_idx_abi.Hix2Qwen4QsaIdxPrepArgs size diverged from abi");
+        }
+        if (@sizeOf(qsa_idx_abi.Hix2Qwen4QsaIdxTopkArgs) != @sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs)) {
+            @compileError("qsa_idx_abi.Hix2Qwen4QsaIdxTopkArgs size diverged from abi");
+        }
+        if (meta.kernels.len != 3) @compileError("expected 3 kernels in Qwen4OpsBundle");
+    }
+    return try kb.loadRequired(QsaIdxKernels, device, q4m_mod, .{
+        .qsa_idx_prep = meta.kernels[0].symbol ++ "",
+        .qsa_idx_ring_commit = meta.kernels[1].symbol ++ "",
+        .qsa_idx_topk = meta.kernels[2].symbol ++ "",
+    });
+}
+
 fn loadQwen4KernelsMetal(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -820,9 +846,10 @@ fn loadQwen4KernelsMetal(
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
-    k.qsa_idx_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_prep_f16");
-    k.qsa_idx_ring_commit = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_ring_commit_f16");
-    k.qsa_idx_topk = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_topk_f16");
+    const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
+    k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;
+    k.qsa_idx_ring_commit = qsa_idx_k.qsa_idx_ring_commit;
+    k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_attn = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_f16");
     k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
     k.moe_combine = try device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_f16");
