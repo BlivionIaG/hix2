@@ -1345,8 +1345,17 @@ pub const DeepSeek41Engine = struct {
         if (self.spotlight_head != null and req.heads.len == 0) {
             try self.spotlight_head.?.validateContextLimitForMaxSeq(ctx_len, req.num_lines, max_seq);
         }
-        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
-            return error.InvalidSpotlightRequest;
+        if (req.per_head) {
+            const n_layers = self.numMlaLayers();
+            const n_heads_loc: usize = self.w.tp_plan.n_heads_local;
+            const per_rank_elems = std.math.mul(usize, n_layers * n_heads_loc, ctx_len) catch return error.InvalidSpotlightRequest;
+            const per_rank_bytes = std.math.mul(usize, per_rank_elems, @sizeOf(f32)) catch return error.InvalidSpotlightRequest;
+            if (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or
+                per_rank_bytes > spotlight_head_mod.MAX_SPOTLIGHT_PER_HEAD_BYTES or
+                req.queries.len > 1)
+            {
+                return error.InvalidSpotlightRequest;
+            }
         }
     }
 
@@ -1645,6 +1654,7 @@ pub const DeepSeek41Engine = struct {
                 }
             }
 
+            const prefix_capture_taps = (self.rn.dspark_taps_va != 0);
             var ppos: usize = 0;
             while (ppos < prefix_len) {
                 const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - ppos);
@@ -1653,7 +1663,7 @@ pub const DeepSeek41Engine = struct {
                     req.prefix_tokens[ppos .. ppos + chunk],
                     @intCast(ppos),
                     &sl.ngram,
-                    false,
+                    prefix_capture_taps,
                 );
                 ppos += chunk;
                 self.total_prefill_tokens_computed += chunk;
@@ -1759,7 +1769,8 @@ pub const DeepSeek41Engine = struct {
                         req.line_entries,
                         req.line_weights,
                     );
-                    allocator.free(scored.token_scores);
+                    allocator.free(token_scores);
+                    token_scores = scored.token_scores;
                     line_scores = scored.line_scores;
                 }
                 q_scores[qi] = .{ .token_scores = token_scores, .line_scores = line_scores, .head_scores = head_scores };
