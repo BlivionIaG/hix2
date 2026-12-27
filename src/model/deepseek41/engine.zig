@@ -1371,6 +1371,92 @@ pub const DeepSeek41Engine = struct {
         }
     }
 
+    const PrefixKvSnapshot = struct {
+        n_ranks: usize = 0,
+        win_bytes: usize = 0,
+        partial_row_bytes: usize = 0,
+        n_partial_owners: usize = 0,
+        partial_owners: [16]u8 = @splat(0),
+        win_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+        partial_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+
+        fn deinit(self: *@This(), device: hal.DeviceHAL) void {
+            for (0..self.n_ranks) |ri| {
+                if (self.win_bufs[ri]) |b| device.freeMem(b);
+                if (self.partial_bufs[ri]) |b| device.freeMem(b);
+            }
+            self.* = .{};
+        }
+
+        fn capture(
+            self: *@This(),
+            device: hal.DeviceHAL,
+            ranks: []const ds41_runner.RankState,
+            kv: *const ds41_runner.KvState,
+        ) !void {
+            std.debug.assert(ranks.len <= abi.HIX2_TP_MAX_WORLD);
+            self.n_ranks = ranks.len;
+            const win_bytes_u64 = @as(u64, kv.n_layers) * @as(u64, kv.window_cap) * @as(u64, kv.kv_stride_elems) * 2;
+            self.win_bytes = std.math.cast(usize, win_bytes_u64) orelse return error.InvalidSpotlightRequest;
+            const part_bytes_u64 = @as(u64, 2) * @as(u64, kv.kv_stride_elems) * 2;
+            self.partial_row_bytes = std.math.cast(usize, part_bytes_u64) orelse return error.InvalidSpotlightRequest;
+
+            self.n_partial_owners = 0;
+            const n_owners = @min(kv.n_owners, 16);
+            if (ranks.len > 0 and self.partial_row_bytes > 0) {
+                const rkv0 = &kv.ranks[0];
+                for (0..n_owners) |oi| {
+                    if (rkv0.owner_ratios[oi] > 1 and rkv0.partial_kv_vas[oi] != 0 and rkv0.partial_gate_vas[oi] != 0) {
+                        self.partial_owners[self.n_partial_owners] = @intCast(oi);
+                        self.n_partial_owners += 1;
+                    }
+                }
+            }
+            const total_partial_bytes = std.math.mul(usize, self.n_partial_owners, 2 * self.partial_row_bytes) catch return error.InvalidSpotlightRequest;
+
+            for (ranks, 0..) |rk, ri| {
+                const rkv = &kv.ranks[ri];
+                if (self.win_bytes > 0 and rkv.window_va != 0) {
+                    const wb = try device.allocMem(rk.dev_idx, self.win_bytes, .vram);
+                    self.win_bufs[ri] = wb;
+                    try device.submitCopyAsync(rk.q, wb.va, rkv.window_va, self.win_bytes, null);
+                }
+                if (total_partial_bytes > 0) {
+                    const pb = try device.allocMem(rk.dev_idx, total_partial_bytes, .vram);
+                    self.partial_bufs[ri] = pb;
+                    for (0..self.n_partial_owners) |pi| {
+                        const oi: usize = self.partial_owners[pi];
+                        const off = @as(u64, pi) * 2 * @as(u64, self.partial_row_bytes);
+                        try device.submitCopyAsync(rk.q, pb.va + off, rkv.partial_kv_vas[oi], self.partial_row_bytes, null);
+                        try device.submitCopyAsync(rk.q, pb.va + off + self.partial_row_bytes, rkv.partial_gate_vas[oi], self.partial_row_bytes, null);
+                    }
+                }
+            }
+        }
+
+        fn restore(
+            self: *const @This(),
+            device: hal.DeviceHAL,
+            ranks: []const ds41_runner.RankState,
+            kv: *const ds41_runner.KvState,
+        ) !void {
+            for (ranks, 0..) |rk, ri| {
+                const rkv = &kv.ranks[ri];
+                if (self.win_bufs[ri]) |wb| {
+                    try device.submitCopyAsync(rk.q, rkv.window_va, wb.va, self.win_bytes, null);
+                }
+                if (self.partial_bufs[ri]) |pb| {
+                    for (0..self.n_partial_owners) |pi| {
+                        const oi: usize = self.partial_owners[pi];
+                        const off = @as(u64, pi) * 2 * @as(u64, self.partial_row_bytes);
+                        try device.submitCopyAsync(rk.q, rkv.partial_kv_vas[oi], pb.va + off, self.partial_row_bytes, null);
+                        try device.submitCopyAsync(rk.q, rkv.partial_gate_vas[oi], pb.va + off + self.partial_row_bytes, self.partial_row_bytes, null);
+                    }
+                }
+            }
+        }
+    };
+
     const SpotlightCaptureCtx = struct {
         eng: *DeepSeek41Engine,
         ctx_start: u32,
@@ -1550,6 +1636,7 @@ pub const DeepSeek41Engine = struct {
         var out_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         var hw_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         var inv_t_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        var prefix_snap: PrefixKvSnapshot = .{};
         var lse_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var hw_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -1558,6 +1645,7 @@ pub const DeepSeek41Engine = struct {
         var out_raw_ptrs: [abi.HIX2_TP_MAX_WORLD][]u8 = undefined;
 
         defer if (gpu_idle) {
+            prefix_snap.deinit(self.device);
             for (0..n_ranks) |ri| {
                 if (lse_bufs[ri]) |b| self.device.freeMem(b);
                 if (out_bufs[ri]) |b| self.device.freeMem(b);
@@ -1656,29 +1744,56 @@ pub const DeepSeek41Engine = struct {
             &.{};
         defer if (stitched_per_head.len > 0) allocator.free(stitched_per_head);
 
+        // Prefill the shared prefix once and snapshot mutable sliding-window / partial-pair KV
+        // buffers when evaluating multiple query suffixes (compressed rows < prefix_len / ratio
+        // are append-only and remain intact across suffixes).
+        self.rn.spotlight = null;
+        sl.processed_pos = 0;
+        sl.ngram.reset();
+        for (0..n_ranks) |ri| {
+            if (sl.kv.ranks[ri].kv_stream) |*ks| {
+                try ks.resetAll();
+            }
+        }
+        const prefix_capture_taps = (self.rn.dspark_taps_va != 0);
+        var ppos: usize = 0;
+        while (ppos < prefix_len) {
+            const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - ppos);
+            _ = try self.rn.forwardStep(
+                &sl.kv,
+                req.prefix_tokens[ppos .. ppos + chunk],
+                @intCast(ppos),
+                &sl.ngram,
+                prefix_capture_taps,
+            );
+            ppos += chunk;
+            self.total_prefill_tokens_computed += chunk;
+        }
+
+        const reuse_prefix = (req.queries.len > 1 and prefix_len > 0);
+        const prefix_ngram = if (reuse_prefix) sl.ngram else undefined;
+        if (reuse_prefix) {
+            try prefix_snap.capture(self.device, self.rn.ranks, &sl.kv);
+            try self.rn.syncAll();
+        }
+
         for (req.queries, 0..) |q_item, qi| {
             self.rn.spotlight = null;
-            sl.processed_pos = 0;
-            sl.ngram.reset();
-            for (0..n_ranks) |ri| {
-                if (sl.kv.ranks[ri].kv_stream) |*ks| {
-                    try ks.resetAll();
+            if (qi > 0) {
+                if (reuse_prefix) {
+                    sl.ngram = prefix_ngram;
+                } else {
+                    sl.ngram.reset();
                 }
-            }
-
-            const prefix_capture_taps = (self.rn.dspark_taps_va != 0);
-            var ppos: usize = 0;
-            while (ppos < prefix_len) {
-                const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - ppos);
-                _ = try self.rn.forwardStep(
-                    &sl.kv,
-                    req.prefix_tokens[ppos .. ppos + chunk],
-                    @intCast(ppos),
-                    &sl.ngram,
-                    prefix_capture_taps,
-                );
-                ppos += chunk;
-                self.total_prefill_tokens_computed += chunk;
+                for (0..n_ranks) |ri| {
+                    if (sl.kv.ranks[ri].kv_stream) |*ks| {
+                        try ks.resetAll();
+                    }
+                }
+                if (reuse_prefix) {
+                    try prefix_snap.restore(self.device, self.rn.ranks, &sl.kv);
+                    try self.rn.syncAll();
+                }
             }
 
             for (0..n_ranks) |ri| @memset(out_raw_ptrs[ri], 0);
@@ -1975,4 +2090,178 @@ test "deepseek41 spotlightScore vtable, head shape validation, and per-head side
     var ok_sh = try spotlight_head_mod.SpotlightHead.loadFromSliceForShape(a, ok_st, 4, 8);
     defer ok_sh.deinit();
     try validateSpotlightHeadShape(&ok_sh, 4, 8);
+}
+
+test "deepseek41 PrefixKvSnapshot captures once and restores exact prefix KV across query suffixes" {
+    const a = std.testing.allocator;
+    const Mock = struct {
+        alloc: std.mem.Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+        copies: usize = 0,
+        copy_bytes: usize = 0,
+
+        fn get(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn allocMem(ctx: *anyopaque, dev: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self = get(ctx);
+            const buf = self.alloc.alloc(u8, size) catch return error.OutOfMemory;
+            @memset(buf, 0);
+            self.allocs += 1;
+            return .{
+                .va = @intFromPtr(buf.ptr),
+                .size = size,
+                .dev_idx = dev,
+                .kind = kind,
+                .handle = 0,
+                .host_ptr = buf.ptr,
+            };
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self = get(ctx);
+            if (buf.host_ptr) |p| {
+                self.alloc.free(p[0..buf.size]);
+                self.frees += 1;
+            }
+        }
+        fn submitCopyAsync(ctx: *anyopaque, _: hal.QueueHandle, dst_va: u64, src_va: u64, nbytes: usize, _: ?*hal.Signal) hal.Error!void {
+            const self = get(ctx);
+            const dst: [*]u8 = @ptrFromInt(dst_va);
+            const src: [*]const u8 = @ptrFromInt(src_va);
+            @memcpy(dst[0..nbytes], src[0..nbytes]);
+            self.copies += 1;
+            self.copy_bytes += nbytes;
+        }
+    };
+    var mock: Mock = .{ .alloc = a };
+    const vt: hal.DeviceHAL.VTable = .{
+        .deviceCount = undefined,
+        .totalVram = undefined,
+        .allocMem = Mock.allocMem,
+        .freeMem = Mock.freeMem,
+        .loadHsaco = undefined,
+        .loadHsacoFile = undefined,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = undefined,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = Mock.submitCopyAsync,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .isCapturingQueue = undefined,
+        .replayGraph = undefined,
+        .sdmaSupported = undefined,
+        .submitSdmaCopyList = undefined,
+    };
+    const dev: hal.DeviceHAL = .{ .ctx = &mock, .vtable = &vt };
+
+    const n_layers: u32 = 2;
+    const win_cap: u32 = 4;
+    const hd: u32 = 8;
+    const win_bytes: usize = @as(usize, n_layers) * win_cap * hd * 2;
+    const part_bytes: usize = @as(usize, 2) * hd * 2;
+
+    var win_r0 = try a.alloc(u8, win_bytes);
+    defer a.free(win_r0);
+    var win_r1 = try a.alloc(u8, win_bytes);
+    defer a.free(win_r1);
+    var pkv_r0 = try a.alloc(u8, part_bytes);
+    defer a.free(pkv_r0);
+    var pg_r0 = try a.alloc(u8, part_bytes);
+    defer a.free(pg_r0);
+    var pkv_r1 = try a.alloc(u8, part_bytes);
+    defer a.free(pkv_r1);
+    var pg_r1 = try a.alloc(u8, part_bytes);
+    defer a.free(pg_r1);
+
+    // Distinct post-prefix state per rank and buffer.
+    for (win_r0, 0..) |*b, i| b.* = @truncate(i +% 1);
+    for (win_r1, 0..) |*b, i| b.* = @truncate(i +% 71);
+    for (pkv_r0, 0..) |*b, i| b.* = @truncate(i +% 13);
+    for (pg_r0, 0..) |*b, i| b.* = @truncate(i +% 29);
+    for (pkv_r1, 0..) |*b, i| b.* = @truncate(i +% 47);
+    for (pg_r1, 0..) |*b, i| b.* = @truncate(i +% 83);
+
+    const exp_win_r0 = try a.dupe(u8, win_r0);
+    defer a.free(exp_win_r0);
+    const exp_win_r1 = try a.dupe(u8, win_r1);
+    defer a.free(exp_win_r1);
+    const exp_pkv_r0 = try a.dupe(u8, pkv_r0);
+    defer a.free(exp_pkv_r0);
+    const exp_pg_r0 = try a.dupe(u8, pg_r0);
+    defer a.free(exp_pg_r0);
+    const exp_pkv_r1 = try a.dupe(u8, pkv_r1);
+    defer a.free(exp_pkv_r1);
+    const exp_pg_r1 = try a.dupe(u8, pg_r1);
+    defer a.free(exp_pg_r1);
+
+    var ranks: [2]ds41_runner.RankState = undefined;
+    ranks[0].dev_idx = 0;
+    ranks[0].q = .{ .dev_idx = 0, .handle = 1 };
+    ranks[1].dev_idx = 1;
+    ranks[1].q = .{ .dev_idx = 1, .handle = 2 };
+
+    var kv: ds41_runner.KvState = undefined;
+    kv.n_ranks = 2;
+    kv.n_layers = n_layers;
+    kv.window_cap = win_cap;
+    kv.kv_stride_elems = hd;
+    kv.n_owners = 2; // owner 0 ratio=1 (skipped), owner 1 ratio=2 (captured)
+    kv.ranks[0].owner_ratios = @splat(1);
+    kv.ranks[0].owner_ratios[1] = 2;
+    kv.ranks[0].window_va = @intFromPtr(win_r0.ptr);
+    kv.ranks[0].partial_kv_vas = @splat(0);
+    kv.ranks[0].partial_gate_vas = @splat(0);
+    kv.ranks[0].partial_kv_vas[1] = @intFromPtr(pkv_r0.ptr);
+    kv.ranks[0].partial_gate_vas[1] = @intFromPtr(pg_r0.ptr);
+
+    kv.ranks[1].owner_ratios = kv.ranks[0].owner_ratios;
+    kv.ranks[1].window_va = @intFromPtr(win_r1.ptr);
+    kv.ranks[1].partial_kv_vas = @splat(0);
+    kv.ranks[1].partial_gate_vas = @splat(0);
+    kv.ranks[1].partial_kv_vas[1] = @intFromPtr(pkv_r1.ptr);
+    kv.ranks[1].partial_gate_vas[1] = @intFromPtr(pg_r1.ptr);
+
+    var snap: DeepSeek41Engine.PrefixKvSnapshot = .{};
+    defer snap.deinit(dev);
+    try snap.capture(dev, &ranks, &kv);
+    try std.testing.expectEqual(@as(usize, 1), snap.n_partial_owners);
+    try std.testing.expectEqual(@as(u8, 1), snap.partial_owners[0]);
+    try std.testing.expectEqual(@as(usize, 4), mock.allocs); // 2 ranks * (win + packed partial)
+    try std.testing.expectEqual(@as(usize, 6), mock.copies); // 2 ranks * (win + pkv + pg)
+
+    // Simulate 3 query suffixes overwriting window + partial buffers, then restoring before each next suffix.
+    for (0..3) |qi| {
+        const fill: u8 = @truncate(0xA0 + qi);
+        @memset(win_r0, fill);
+        @memset(win_r1, fill ^ 0x55);
+        @memset(pkv_r0, fill +% 1);
+        @memset(pg_r0, fill +% 2);
+        @memset(pkv_r1, fill +% 3);
+        @memset(pg_r1, fill +% 4);
+
+        try snap.restore(dev, &ranks, &kv);
+        try std.testing.expectEqualSlices(u8, exp_win_r0, win_r0);
+        try std.testing.expectEqualSlices(u8, exp_win_r1, win_r1);
+        try std.testing.expectEqualSlices(u8, exp_pkv_r0, pkv_r0);
+        try std.testing.expectEqualSlices(u8, exp_pg_r0, pg_r0);
+        try std.testing.expectEqualSlices(u8, exp_pkv_r1, pkv_r1);
+        try std.testing.expectEqualSlices(u8, exp_pg_r1, pg_r1);
+    }
+
+    snap.deinit(dev);
+    try std.testing.expectEqual(mock.allocs, mock.frees);
 }
