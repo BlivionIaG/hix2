@@ -1353,7 +1353,7 @@ test "PpCoordinator propagates stage failure cleanly without hanging workers" {
 test "StageChannelMesh.abortAll wakes p2p_bar channels via host-pinned wait_wake_buf" {
     const t = std.testing;
     var wake_mem: [p2p_pp.FLAG_PAGE_BYTES]u8 align(16) = @splat(0);
-    var ch = p2p_pp.StageChannel{
+    var chs = [_]p2p_pp.StageChannel{.{
         .device = undefined,
         .src_dev = 0,
         .dst_dev = 1,
@@ -1371,25 +1371,25 @@ test "StageChannelMesh.abortAll wakes p2p_bar channels via host-pinned wait_wake
         .push_kernel = undefined,
         .wait_kernel = undefined,
         .tok_wb_kernel = undefined,
-    };
+    }};
     var mesh = StageChannelMesh{
         .allocator = t.allocator,
         .pp_world = 2,
         .tp_world = 1,
-        .channels = (&ch)[0..1],
-        .transport = .p2p_bar,
+        .channels = &chs,
+        .transport_summary = .p2p_bar,
         .peer_mapped_all = true,
     };
 
-    try ch.checkWaitTimeout(1);
+    try chs[0].checkWaitTimeout(1);
     mesh.abortAll(1);
-    try t.expectError(error.Timeout, ch.checkWaitTimeout(1));
-    try t.expectError(error.Timeout, ch.checkWaitTimeout(2));
+    try t.expectError(error.Timeout, chs[0].checkWaitTimeout(1));
+    try t.expectError(error.Timeout, chs[0].checkWaitTimeout(2));
 
     // Zero-hint and 0xC000_0000 boundary (must never write sentinel 0).
     wake_mem = @splat(0);
     mesh.abortAll(0);
-    try t.expectError(error.Timeout, ch.checkWaitTimeout(1));
+    try t.expectError(error.Timeout, chs[0].checkWaitTimeout(1));
     wake_mem = @splat(0);
     mesh.abortAll(0xC000_0000);
     const slot0_ptr: *const u32 = @ptrCast(@alignCast(&wake_mem[32 * @sizeOf(u32)]));
