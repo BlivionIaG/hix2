@@ -770,8 +770,11 @@ pub fn launchMatmulWithScratch(
 
     const outer_svh_post_unrot = (mat.rot_out == 128 and outer_svh);
     // Opt-in HIX2_W4A4_PREFILL=1 (strictly default OFF; A8 remains default).
-    // Falls back cleanly to A8 whenever ineligible, missing kernels, or temp scratch alloc fails.
+    // Bypass temp-scratch route while capturing an AQL graph: captured barriers drop completion
+    // signals and temporary device memory would be freed before replay.
+    // Falls back cleanly to A8 whenever capturing, ineligible, missing kernels, or temp scratch alloc fails.
     if (!k.is_metal and !x_raw_f32 and x_raw_va != 0 and x_stride == mat.cols and x_raw_stride == mat.cols and
+        !device.isCapturingQueue(q) and
         shouldUseW4a4Prefill(mat, m_tokens, util.env.getW4A4Prefill()) and
         k.decode_to_i4_g32 != null and k.w4a4_pack_act != null and k.w4a4_gemm_64x128 != null and
         (mat.k_out == 0 or k.strip_outliers != null))
@@ -1154,6 +1157,7 @@ fn tryLaunchW4a4TempScratch(
     use_slc: bool,
     opts: hal.DispatchOpts,
 ) !bool {
+    if (device.isCapturingQueue(q)) return false;
     const groups: usize = mat.cols >> 5;
     const k_words: usize = mat.cols >> 3;
     const rows: usize = mat.rows;
@@ -1287,6 +1291,8 @@ const TestFakeHal = struct {
     last_strip_args: ?abi.Hix2Hi2V7StripOutliersArgs = null,
     last_w4a4_gemm_args: ?abi.Hix2W4a4GemmArgs = null,
     last_epilogue_args: ?abi.Hix2Hi2V7EpilogueArgs = null,
+    is_capturing: bool = false,
+    alloc_calls: usize = 0,
     order_log: [16]u8 = @splat(0),
     order_len: usize = 0,
 
@@ -1305,8 +1311,10 @@ const TestFakeHal = struct {
         unreachable;
     }
     fn deinit(_: *anyopaque) void {}
-    fn allocMem(_: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
-        unreachable;
+    fn allocMem(ctx: *anyopaque, _: u32, _: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+        const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
+        self.alloc_calls += 1;
+        return error.OutOfMemory;
     }
     fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
         unreachable;
@@ -1397,6 +1405,10 @@ const TestFakeHal = struct {
     fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
         unreachable;
     }
+    fn isCapturingQueue(ctx: *anyopaque, _: hal.QueueHandle) bool {
+        const self: *TestFakeHal = @ptrCast(@alignCast(ctx));
+        return self.is_capturing;
+    }
     fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
         unreachable;
     }
@@ -1428,6 +1440,7 @@ const TestFakeHal = struct {
         .gfxTarget = gfxTarget,
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
+        .isCapturingQueue = isCapturingQueue,
         .replayGraph = replayGraph,
     };
 
@@ -1951,5 +1964,14 @@ test "launchW4a4Prefill dispatches K_out strip, decode_i4, w4a4_gemm, epilogue, 
     try std.testing.expectEqualSlices(u8, &[_]u8{ 11, 13, 14, 15, 17, 18, 13, 14, 15, 17, 18 }, fake.order_log[0..fake.order_len]);
     try std.testing.expectEqual(@as(u64, 0), fake.last_w4a4_gemm_args.?.row_scale_va);
     try std.testing.expectEqual(mat_outer.post_unrot_scale_va, fake.last_unrot_args.?.row_scale_va);
+
+    // 5. Temporary-scratch W4A4 path must be bypassed during AQL graph capture (no wait/dangling tmp_buf).
+    fake.is_capturing = true;
+    fake.alloc_calls = 0;
+    try std.testing.expect(!(try tryLaunchW4a4TempScratch(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, 0, 0, 8, rows, cols, false, true, true, .{})));
+    try std.testing.expectEqual(@as(usize, 0), fake.alloc_calls);
+    fake.is_capturing = false;
+    try std.testing.expect(!(try tryLaunchW4a4TempScratch(fake.device(), undefined, k, mat, 0x3000_0000, 0x4000_0000, 0, 0, 8, rows, cols, false, true, true, .{})));
+    try std.testing.expectEqual(@as(usize, 1), fake.alloc_calls);
     _ = a;
 }
