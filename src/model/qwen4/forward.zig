@@ -2879,6 +2879,100 @@ fn submitRoutedMoeHi2V7Grouped(
     };
     try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, q_pipe);
 
+    const max_tiles: u32 = @min(pairs, pairs / 16 + n_exp);
+    const can_nax_prefill: bool = blk: {
+        if (pairs < 64 or n_exp > 512 or top_k == 0) break :blk false;
+        if (kv7.moe_gemm_nax_w13 == null or kv7.moe_gemm_nax_w2_unrot128 == null) break :blk false;
+        if (rk.k.moe_sort_tiles_1cta.symbol_ptr == 0) break :blk false;
+        if ((2 * inter) % 32 != 0 or H % 128 != 0 or inter % 32 != 0) break :blk false;
+        if (rk.scratch.srt.size < @as(usize, pairs) * 4) break :blk false;
+        if (rk.scratch.cta.size < @as(usize, max_tiles) * 16) break :blk false;
+        if (rk.scratch.ncta.size < 8) break :blk false;
+        for (lw.moe.v7_w13.?) |m13| {
+            if (m13.blk_k != 0) break :blk false;
+        }
+        for (lw.moe.v7_w2.?) |m2| {
+            if (m2.blk_k != 0) break :blk false;
+        }
+        break :blk true;
+    };
+
+    if (can_nax_prefill) {
+        const m_tok_sort: u32 = pairs / top_k;
+        if (m_tok_sort * top_k == pairs) {
+            const sa = abi.Hix2MoeSortTilesArgs{
+                .router_ids_va = rids_va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .m_tokens = m_tok_sort,
+                .top_k = top_k,
+                .expert_mod = n_exp,
+                .tile_bm = 16,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_tiles_1cta, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
+
+            // 2. Sorted NAX w13 GEMM (reads & decodes each hit expert weight ONCE per tile!).
+            const w13_nax = hi2_v7_loader.Hix2Qwen4Hi2V7MoeSortedArgs{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .x_raw_va = blk_in_va,
+                .expert_tbl_va = lw.moe.v7_w13_tbl.va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .out_va = rk.scratch.gu.va,
+                .pairs = pairs,
+                .x_src_div = top_k,
+                .out_stride = 2 * inter,
+                .x_stride = H,
+                .x_raw_stride = H,
+                .expert_mod = n_exp,
+                .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+                .pad0 = 0,
+            };
+            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13.?, .{ (2 * inter) / 32, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+
+            // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization.
+            const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                .x_va = rk.scratch.gu.va,
+                .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+                .router_ids_va = rids_va,
+                .out_i8_va = rk.scratch.x_i8.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .pairs = pairs,
+                .x_src_div = 1,
+                .x_stride = 2 * inter,
+                .k_cols = inter,
+                .expert_mod = n_exp,
+                .swiglu_mode = 1,
+            };
+            try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_args), null, q_pipe);
+
+            // 4. Sorted NAX w2 GEMM + fused in-register FWHT-128 unrotation.
+            const w2_nax = hi2_v7_loader.Hix2Qwen4Hi2V7MoeSortedArgs{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .x_raw_va = 0,
+                .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .out_va = r_out_va,
+                .pairs = pairs,
+                .x_src_div = 1,
+                .out_stride = H,
+                .x_stride = inter,
+                .x_raw_stride = 0,
+                .expert_mod = n_exp,
+                .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+                .pad0 = 0,
+            };
+            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w2_unrot128.?, .{ H / 128, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
+            return;
+        }
+    }
+
     // 2. Batched w13 GEMV across all active pairs and 16-row output tiles.
     const w13_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
         .x_i8_va = rk.scratch.x_i8.va,
