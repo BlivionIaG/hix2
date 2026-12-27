@@ -1262,6 +1262,12 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         return error.InvalidArgs;
     }
 
+    if (c.speculator_mode != .none and c.speculator_mode != .auto) {
+        try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+
     var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, tp_w, c.no_vision);
     pack_info.mc.moe_topk_override = c.moe_topk;
     pack_info.mc.moe_token_alpha = c.moe_token_alpha;
@@ -1350,8 +1356,10 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         const st_non_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, st_ple, st_gdn, 0, @intCast(q4_max_seq), eff_kv_mode, tp_w);
         const st_full_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, 0, 0, st_qsa, @intCast(q4_max_seq), eff_kv_mode, tp_w);
         const st_kv_blk_bytes: u64 = if (q4_num_blocks_per_seq > 0) st_full_kv_per_slot / q4_num_blocks_per_seq else 0;
+        const st_head_est: u64 = if (st.has_head) pack_info.embed_bytes else 0;
         const st_weights_est: u64 = (pack_info.full_weights_bytes *| @as(u64, st.layerCount())) / total_layers_u64 +|
-            (if (st.has_embed and !q4_host_embed) pack_info.embed_bytes else 0);
+            (if (st.has_embed and !q4_host_embed) pack_info.embed_bytes else 0) +|
+            st_head_est;
         const st_scratch = qwen4_types.computeScratchVramBytesTp(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), 1, tp_w, false);
         const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
         const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
