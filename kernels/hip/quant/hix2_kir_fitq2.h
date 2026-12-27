@@ -428,6 +428,26 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
         }
     }
 
+    // Issue fine-word global loads in parallel with coarse loads before any ds_bpermute wait.
+    uint32_t wf_lo_w = 0u;
+    uint32_t wf_hi_0 = 0u;
+    uint32_t wf_hi_1 = 0u;
+    uint2 wf_hi_2 = make_uint2(0u, 0u);
+    if constexpr (CodeId == kFitq2V4LoId) {
+        if (fb == 1u) {
+            if (r < 8u) wf_lo_w = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+        } else if (fb == 2u) {
+            wf_lo_w = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+        }
+    } else {
+        if (fb == 3u) {
+            wf_hi_0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
+            if (r < 8u) wf_hi_1 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 16u + r, use_slc);
+        } else {
+            wf_hi_2 = fitq2_load_u2_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 2u * r, use_slc);
+        }
+    }
+
     uint32_t raw_arr[4];
     if (dyn.is_aligned16()) {
         fitq2_v4_extract_coarse_aligned16(wc0, plan, raw_arr);
@@ -454,38 +474,33 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
 
     if constexpr (CodeId == kFitq2V4LoId) {
         if (fb == 1u) {
-            const uint32_t wf_self = (r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc) : 0u;
-            const uint32_t wf_a = fitq_shfl(wf_self, half_base | (r >> 1));
+            const uint32_t wf_a = fitq_shfl(wf_lo_w, half_base | (r >> 1));
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t sh = ((r & 1u) << 2) | static_cast<uint32_t>(p);
                 q[p] += 8u * ((wf_a >> sh) & 0x01010101u);
             }
         } else if (fb == 2u) {
-            const uint32_t wf_r = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                q[p] += 4u * ((wf_r >> (2 * p)) & 0x03030303u);
+                q[p] += 4u * ((wf_lo_w >> (2 * p)) & 0x03030303u);
             }
         }
     } else {
         if (fb == 3u) {
-            const uint32_t wf0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);
-            const uint32_t wf1 = (r < 8u) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 16u + r, use_slc) : 0u;
             const uint32_t g3 = 3u * (r >> 1);
-            const uint32_t wf_a = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 0u);
-            const uint32_t wf_b = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 1u);
-            const uint32_t wf_c = fitq_shfl_wf5(wf0, wf1, half_base, g3 + 2u);
+            const uint32_t wf_a = fitq_shfl_wf5(wf_hi_0, wf_hi_1, half_base, g3 + 0u);
+            const uint32_t wf_b = fitq_shfl_wf5(wf_hi_0, wf_hi_1, half_base, g3 + 1u);
+            const uint32_t wf_c = fitq_shfl_wf5(wf_hi_0, wf_hi_1, half_base, g3 + 2u);
             const bool r_odd = ((r & 1u) != 0u);
             q[0] = (4u * q[0] + 7u * fitq2_v4_fine_f3_t<0u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
             q[1] = (4u * q[1] + 7u * fitq2_v4_fine_f3_t<1u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
             q[2] = (4u * q[2] + 7u * fitq2_v4_fine_f3_t<2u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
             q[3] = (4u * q[3] + 7u * fitq2_v4_fine_f3_t<3u>(wf_a, wf_b, wf_c, r_odd)) ^ 0x80808080u;
         } else {
-            const uint2 wf2 = fitq2_load_u2_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + 2u * r, use_slc);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                const uint32_t wsrc = (p < 2) ? wf2.x : wf2.y;
+                const uint32_t wsrc = (p < 2) ? wf_hi_2.x : wf_hi_2.y;
                 const uint32_t f = (p & 1) ? ((wsrc >> 4) & 0x0F0F0F0Fu) : (wsrc & 0x0F0F0F0Fu);
                 q[p] = (3u * q[p] + 4u * f) ^ 0x80808080u;
             }
