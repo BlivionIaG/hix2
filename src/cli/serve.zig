@@ -1323,15 +1323,14 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
     defer {
         for (0..stage_inited) |si| {
             if (!coord_owns_stages) stage_handles[si].deinit();
-            const dev_base: u32 = @intCast(si * tp_w);
-            c.device.freeSignal(dev_base, stage_sigs[si]);
-            c.device.destroyQueue(stage_qs[si]);
+            const sdev = stage_devs[si].asHal();
+            sdev.freeSignal(0, stage_sigs[si]);
+            sdev.destroyQueue(stage_qs[si]);
         }
     }
 
-    const q4_kv_blk_sz: usize = 16;
-    const q4_num_blocks_per_seq: usize = (q4_max_seq + q4_kv_blk_sz - 1) / q4_kv_blk_sz;
-    const q4_kv_blocks_per_layer: usize = q4_max_seqs * q4_num_blocks_per_seq;
+    // Pass 0 so each stage's `initFromPackTp` sizes KV blocks via its own VRAM / stream plan.
+    const q4_kv_blocks_per_layer: usize = 0;
     const q4_hc_shard_opt: ?bool = if (qwen4HcShardOverride()) |ov| ov else false;
 
     for (plan.slice(), 0..) |st, si| {
