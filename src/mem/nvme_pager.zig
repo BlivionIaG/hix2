@@ -407,13 +407,16 @@ pub const DirectAsyncBackend = struct {
 
     fn tryInitRing(self: *DirectAsyncBackend, qd: u16, opts: IoUringSetupOpts) void {
         if (comptime !is_linux) return;
-        const modern: u32 =
-            (if (opts.single_issuer) linux.IORING_SETUP_SINGLE_ISSUER else 0) |
-            (if (opts.defer_taskrun) linux.IORING_SETUP_DEFER_TASKRUN else 0) |
-            (if (opts.sqpoll) linux.IORING_SETUP_SQPOLL else 0);
-        const no_sqpoll: u32 =
-            (if (opts.single_issuer) linux.IORING_SETUP_SINGLE_ISSUER else 0) |
-            (if (opts.defer_taskrun) linux.IORING_SETUP_DEFER_TASKRUN else 0);
+        var no_sqpoll: u32 = 0;
+        if (opts.single_issuer) no_sqpoll |= linux.IORING_SETUP_SINGLE_ISSUER;
+        if (opts.defer_taskrun) no_sqpoll |= linux.IORING_SETUP_DEFER_TASKRUN;
+        var modern: u32 = 0;
+        if (opts.single_issuer) modern |= linux.IORING_SETUP_SINGLE_ISSUER;
+        if (opts.sqpoll) {
+            modern |= linux.IORING_SETUP_SQPOLL;
+        } else if (opts.defer_taskrun) {
+            modern |= linux.IORING_SETUP_DEFER_TASKRUN;
+        }
         const candidates = [_]u32{ modern, no_sqpoll, 0 };
         for (candidates) |flags| {
             var params = std.mem.zeroInit(linux.io_uring_params, .{
