@@ -543,6 +543,262 @@ const LitKind = enum(u8) {
     lit_null,
 };
 
+const CanonicalConstNum = struct {
+    is_zero: bool,
+    neg: bool,
+    mant: []const u8,
+    sig_start: usize,
+    sig_len: usize,
+    exp10: i64,
+
+    fn sigAt(self: CanonicalConstNum, idx: usize) u8 {
+        var seen: usize = 0;
+        var i: usize = self.sig_start;
+        while (i < self.mant.len) : (i += 1) {
+            const c = self.mant[i];
+            if (c == '.') continue;
+            if (seen == idx) return c;
+            seen += 1;
+        }
+        return 0;
+    }
+};
+
+fn parseCanonicalConstNum(raw: []const u8) CanonicalConstNum {
+    var i: usize = 0;
+    var neg = false;
+    if (i < raw.len and raw[i] == '-') {
+        neg = true;
+        i += 1;
+    }
+    const mant_start = i;
+    var seen_dot = false;
+    var sig_start: ?usize = null;
+    var sig_len: usize = 0;
+    var int_after_first: i64 = 0;
+    var frac_leading_zeros: i64 = 0;
+    var trailing_zeros: usize = 0;
+
+    while (i < raw.len and raw[i] != 'e' and raw[i] != 'E') : (i += 1) {
+        const c = raw[i];
+        if (c == '.') {
+            seen_dot = true;
+            continue;
+        }
+        if (c >= '0' and c <= '9') {
+            if (sig_start == null) {
+                if (c == '0') {
+                    if (seen_dot) frac_leading_zeros += 1;
+                } else {
+                    sig_start = i - mant_start;
+                    sig_len = 1;
+                    trailing_zeros = 0;
+                }
+            } else {
+                if (!seen_dot) int_after_first += 1;
+                sig_len += 1;
+                if (c == '0') {
+                    trailing_zeros += 1;
+                } else {
+                    trailing_zeros = 0;
+                }
+            }
+        }
+    }
+    const mant = raw[mant_start..i];
+    if (sig_start == null) {
+        return .{ .is_zero = true, .neg = false, .mant = mant, .sig_start = 0, .sig_len = 0, .exp10 = 0 };
+    }
+    const first_in_frac = std.mem.indexOfScalar(u8, mant[0..sig_start.?], '.') != null;
+    var exp10: i64 = if (first_in_frac) -(frac_leading_zeros + 1) else int_after_first;
+    if (i < raw.len and (raw[i] == 'e' or raw[i] == 'E')) {
+        i += 1;
+        var eneg = false;
+        if (i < raw.len and (raw[i] == '+' or raw[i] == '-')) {
+            eneg = raw[i] == '-';
+            i += 1;
+        }
+        var ev: i64 = 0;
+        while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') : (i += 1) {
+            ev = std.math.mul(i64, ev, 10) catch std.math.maxInt(i64) / 2;
+            ev = std.math.add(i64, ev, raw[i] - '0') catch std.math.maxInt(i64) / 2;
+        }
+        if (eneg) ev = -ev;
+        exp10 = std.math.add(i64, exp10, ev) catch if (ev < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+    }
+    return .{
+        .is_zero = false,
+        .neg = neg,
+        .mant = mant,
+        .sig_start = sig_start.?,
+        .sig_len = sig_len - trailing_zeros,
+        .exp10 = exp10,
+    };
+}
+
+fn constNumMatchMantDigit(s: *JsonState, target: CanonicalConstNum, b: u8, in_frac: bool) bool {
+    if (!isDigit(b)) return false;
+    if (target.is_zero) return b == '0';
+    if (s.str_match_pos == 0) {
+        if (b == '0') {
+            if (in_frac) {
+                s.const_mant_exp = std.math.sub(i32, s.const_mant_exp, 1) catch return false;
+            }
+            return true;
+        }
+        if (b != target.sigAt(0)) return false;
+        s.str_match_pos = 1;
+        return true;
+    }
+    if (!in_frac) {
+        s.const_mant_exp = std.math.add(i32, s.const_mant_exp, 1) catch return false;
+    }
+    if (s.str_match_pos < target.sig_len) {
+        if (b != target.sigAt(s.str_match_pos)) return false;
+        s.str_match_pos += 1;
+        return true;
+    }
+    return b == '0';
+}
+
+fn constNumStartByte(s: *JsonState, target_raw: []const u8, b: u8) bool {
+    const target = parseCanonicalConstNum(target_raw);
+    if (b == '-') {
+        if (!target.is_zero and !target.neg) return false;
+        s.const_neg = true;
+        s.num_phase = .after_minus;
+        return true;
+    }
+    if (!target.is_zero and target.neg) return false;
+    if (b == '0') {
+        s.num_phase = .after_zero;
+        return true;
+    }
+    if (b >= '1' and b <= '9') {
+        if (!constNumMatchMantDigit(s, target, b, false)) return false;
+        s.num_phase = .int_digits;
+        return true;
+    }
+    return false;
+}
+
+fn constNumStepByte(s: *JsonState, target_raw: []const u8, b: u8) bool {
+    const target = parseCanonicalConstNum(target_raw);
+    switch (s.num_phase) {
+        .after_minus => {
+            if (b == '0') {
+                s.num_phase = .after_zero;
+                return true;
+            }
+            if (b >= '1' and b <= '9') {
+                if (!constNumMatchMantDigit(s, target, b, false)) return false;
+                s.num_phase = .int_digits;
+                return true;
+            }
+            return false;
+        },
+        .after_zero => {
+            if (b == '.') {
+                s.const_mant_exp = -1;
+                s.num_phase = .frac_need_digit;
+                return true;
+            }
+            if ((b == 'e' or b == 'E') and target.is_zero) {
+                s.num_phase = .exp_sign_or_dig;
+                return true;
+            }
+            return false;
+        },
+        .int_digits => {
+            if (isDigit(b)) return constNumMatchMantDigit(s, target, b, false);
+            if (b == '.') {
+                s.num_phase = .frac_need_digit;
+                return true;
+            }
+            if ((b == 'e' or b == 'E') and (target.is_zero or s.str_match_pos == target.sig_len)) {
+                s.num_phase = .exp_sign_or_dig;
+                return true;
+            }
+            return false;
+        },
+        .frac_need_digit => {
+            if (!constNumMatchMantDigit(s, target, b, true)) return false;
+            s.num_phase = .frac_digits;
+            return true;
+        },
+        .frac_digits => {
+            if (isDigit(b)) return constNumMatchMantDigit(s, target, b, true);
+            if ((b == 'e' or b == 'E') and (target.is_zero or s.str_match_pos == target.sig_len)) {
+                s.num_phase = .exp_sign_or_dig;
+                return true;
+            }
+            return false;
+        },
+        .exp_sign_or_dig => {
+            if (b == '+' or b == '-') {
+                if (!target.is_zero) {
+                    const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
+                    if (req > 0 and b == '-') return false;
+                    if (req < 0 and b == '+') return false;
+                }
+                s.const_exp_neg = (b == '-');
+                s.num_phase = .exp_need_digit;
+                return true;
+            }
+            if (isDigit(b)) {
+                if (!target.is_zero) {
+                    const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
+                    if (req < 0) return false;
+                    const d: u64 = b - '0';
+                    if (d > @as(u64, @intCast(req))) return false;
+                    s.const_exp_acc = d;
+                }
+                s.num_phase = .exp_digits;
+                return true;
+            }
+            return false;
+        },
+        .exp_need_digit => {
+            if (!isDigit(b)) return false;
+            if (!target.is_zero) {
+                const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
+                const req_abs: u64 = @abs(req);
+                const d: u64 = b - '0';
+                if (d > req_abs) return false;
+                s.const_exp_acc = d;
+            }
+            s.num_phase = .exp_digits;
+            return true;
+        },
+        .exp_digits => {
+            if (!isDigit(b)) return false;
+            if (!target.is_zero) {
+                const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
+                const req_abs: u64 = @abs(req);
+                const next = std.math.mul(u64, s.const_exp_acc, 10) catch return false;
+                const next2 = std.math.add(u64, next, b - '0') catch return false;
+                if (next2 > req_abs) return false;
+                s.const_exp_acc = next2;
+            }
+            return true;
+        },
+    }
+}
+
+fn constNumCanTerminate(s: *const JsonState, target_raw: []const u8) bool {
+    if (!JsonMatcher.numCanTerminate(s.num_phase)) return false;
+    const target = parseCanonicalConstNum(target_raw);
+    if (target.is_zero) return true;
+    if (s.str_match_pos != target.sig_len) return false;
+    const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
+    if (s.num_phase == .exp_digits) {
+        if (req == 0) return s.const_exp_acc == 0;
+        if (req > 0) return !s.const_exp_neg and s.const_exp_acc == @as(u64, @intCast(req));
+        return s.const_exp_neg and s.const_exp_acc == @abs(req);
+    }
+    return req == 0;
+}
+
 pub const JsonState = struct {
     mode: ValueMode = .expect_value,
     depth: u8 = 0,
@@ -560,6 +816,10 @@ pub const JsonState = struct {
     // Number & literal tracking.
     num_int_only: bool = false,
     num_phase: NumPhase = .after_minus,
+    const_neg: bool = false,
+    const_exp_neg: bool = false,
+    const_mant_exp: i32 = 0,
+    const_exp_acc: u64 = 0,
     lit_kind: LitKind = .lit_true,
     lit_pos: u8 = 0,
     // Track UTF-8 multi-byte continuation expectation inside raw JSON strings.
@@ -611,7 +871,7 @@ pub const JsonMatcher = struct {
         if (self.state.mode == .in_const_num and self.state.depth == 0) {
             const node = getNode(self.schema, self.state.active_node);
             const target = self.schema.enums.items[node.enum_start];
-            return self.state.str_match_pos == target.len;
+            return constNumCanTerminate(&self.state, target);
         }
         return false;
     }
@@ -760,10 +1020,14 @@ pub const JsonMatcher = struct {
             },
             .const_num => {
                 const target = schema.enums.items[node.enum_start];
-                if (target.len == 0 or b != target[0]) return false;
-                s.mode = .in_const_num;
                 s.active_node = node_idx;
-                s.str_match_pos = 1;
+                s.str_match_pos = 0;
+                s.const_neg = false;
+                s.const_exp_neg = false;
+                s.const_mant_exp = 0;
+                s.const_exp_acc = 0;
+                if (!constNumStartByte(s, target, b)) return false;
+                s.mode = .in_const_num;
                 return true;
             },
             .any_json => {
@@ -1180,11 +1444,8 @@ pub const JsonMatcher = struct {
             .in_const_num => {
                 const node = getNode(schema, s.active_node);
                 const target = schema.enums.items[node.enum_start];
-                if (s.str_match_pos < target.len) {
-                    if (b != target[s.str_match_pos]) return false;
-                    s.str_match_pos += 1;
-                    return true;
-                }
+                if (constNumStepByte(s, target, b)) return true;
+                if (!constNumCanTerminate(s, target)) return false;
                 finishValue(s, schema);
                 return stepStateByte(s, schema, b);
             },
@@ -1800,6 +2061,10 @@ pub fn hashJsonState(s: *const JsonState) u64 {
         .in_const_num => {
             h = hashMixInt(h, u16, s.active_node);
             h = hashMixInt(h, u16, s.str_match_pos);
+            h = hashMixByte(h, @intFromEnum(s.num_phase));
+            h = hashMixByte(h, (@as(u8, @intFromBool(s.const_neg)) << 1) | @intFromBool(s.const_exp_neg));
+            h = hashMixInt(h, u32, @bitCast(s.const_mant_exp));
+            h = hashMixInt(h, u64, s.const_exp_acc);
         },
         .in_literal => {
             h = hashMixByte(h, @intFromEnum(s.lit_kind));
@@ -1841,7 +2106,13 @@ pub fn jsonStateEql(a: *const JsonState, b: *const JsonState) bool {
             return true;
         },
         .in_number => a.num_int_only == b.num_int_only and a.num_phase == b.num_phase,
-        .in_const_num => a.active_node == b.active_node and a.str_match_pos == b.str_match_pos,
+        .in_const_num => a.active_node == b.active_node and
+            a.str_match_pos == b.str_match_pos and
+            a.num_phase == b.num_phase and
+            a.const_neg == b.const_neg and
+            a.const_exp_neg == b.const_exp_neg and
+            a.const_mant_exp == b.const_mant_exp and
+            a.const_exp_acc == b.const_exp_acc,
         .in_literal => a.lit_kind == b.lit_kind and a.lit_pos == b.lit_pos,
     };
 }
@@ -2388,11 +2659,47 @@ test "JSON schema const supports string, bool, null, integer, and float with str
         "{\"nope\":true",
         "{\"empty\":0",
         "{\"ver\":43",
-        "{\"ver\":420",
+        "{\"ver\":420,",
+        "{\"ver\":42.1",
+        "{\"ver\":4.3",
+        "{\"ver\":4e",
+        "{\"ver\":42.,",
+        "{\"ver\":042",
         "{\"ratio\":3.6",
     }) |bad| {
         var mb = JsonMatcher.init(&cs);
         try std.testing.expect(!mb.advanceBytes(bad));
+    }
+
+    // Numerically equivalent JSON number spellings must be accepted for numeric const.
+    inline for (.{
+        "{\"kind\":\"tool_call\",\"ok\":true,\"nope\":false,\"empty\":null,\"ver\":42.0,\"ratio\":3.50}",
+        "{\"kind\":\"tool_call\",\"ok\":true,\"nope\":false,\"empty\":null,\"ver\":4.2e1,\"ratio\":35e-1}",
+        "{\"kind\":\"tool_call\",\"ok\":true,\"nope\":false,\"empty\":null,\"ver\":420e-1,\"ratio\":0.35e+1}",
+        "{\"kind\":\"tool_call\",\"ok\":true,\"nope\":false,\"empty\":null,\"ver\":0.42e+2,\"ratio\":3.5e0}",
+    }) |ok_txt| {
+        var mo = JsonMatcher.init(&cs);
+        try std.testing.expect(mo.advanceBytes(ok_txt));
+        try std.testing.expect(mo.isComplete());
+    }
+
+    // Zero equivalents (-0, 0.0, 0e5) and negative scientific equivalents.
+    var z_schema = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":0}");
+    defer z_schema.deinit(std.testing.allocator);
+    inline for (.{ "0", "-0", "0.0", "-0.00", "0e5", "0.0e-3" }) |z_txt| {
+        var zm = JsonMatcher.init(&z_schema);
+        try std.testing.expect(zm.advanceBytes(z_txt));
+        try std.testing.expect(zm.isComplete());
+    }
+    var zn = JsonMatcher.init(&z_schema);
+    try std.testing.expect(!zn.advanceBytes("0.1"));
+
+    var neg_schema = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":-42}");
+    defer neg_schema.deinit(std.testing.allocator);
+    inline for (.{ "-42", "-42.0", "-4.2e1", "-420e-1" }) |n_txt| {
+        var nm = JsonMatcher.init(&neg_schema);
+        try std.testing.expect(nm.advanceBytes(n_txt));
+        try std.testing.expect(nm.isComplete());
     }
 
     // Type/const mismatches fail schema compilation.
@@ -2411,7 +2718,11 @@ test "JSON schema const supports string, bool, null, integer, and float with str
     var rm = JsonMatcher.init(&root_num);
     try std.testing.expect(rm.advanceBytes("7"));
     try std.testing.expect(rm.isComplete());
-    try std.testing.expect(!rm.advanceBytes("0"));
+    try std.testing.expect(rm.advanceBytes("0"));
+    try std.testing.expect(!rm.isComplete());
+    try std.testing.expect(!rm.advanceBytes(" "));
+    try std.testing.expect(rm.advanceBytes("e-1"));
+    try std.testing.expect(rm.isComplete());
 }
 
 test "BitmaskCache hits identical states across whitespace, evicts cleanly, and is zero-alloc" {
