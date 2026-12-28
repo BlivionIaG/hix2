@@ -9,6 +9,7 @@ const cfg = @import("config.zig").Inkling2Config;
 const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const inkling2_expert_pager = @import("expert_pager.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
@@ -404,10 +405,65 @@ pub const MegaModel = struct {
         return self.host_wave_rids[0..rids_len];
     }
 
+    pub fn hasExpertPager(self: *const MegaModel) bool {
+        return self.expert_pager != null or self.fitq2_pager != null;
+    }
+
+    pub fn layerVramSlots(self: *const MegaModel, layer_idx: usize) usize {
+        if (self.expert_pager) |*ep| return ep.layerVramSlots(layer_idx);
+        return self.fitq2_pager.?.layerVramSlots(layer_idx);
+    }
+
+    pub fn isExpertResidentInVram(self: *const MegaModel, layer_idx: usize, eid: u32) bool {
+        if (self.expert_pager) |*ep| return ep.isExpertResidentInVram(layer_idx, eid);
+        return self.fitq2_pager.?.isExpertResidentInVram(layer_idx, eid);
+    }
+
+    pub fn unpinLayer(self: *MegaModel, layer_idx: usize) void {
+        if (self.expert_pager) |*ep| {
+            ep.unpinLayer(layer_idx);
+        } else if (self.fitq2_pager) |*fp| {
+            fp.unpinLayer(layer_idx);
+        }
+    }
+
+    pub fn unpinAllLayers(self: *MegaModel) void {
+        if (self.expert_pager) |*ep| {
+            ep.unpinAllLayers();
+        } else if (self.fitq2_pager) |*fp| {
+            fp.unpinAllLayers();
+        }
+    }
+
+    pub fn prepareLayerExperts(self: *MegaModel, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle) !void {
+        if (self.expert_pager) |*ep| return ep.prepareLayerExperts(layer_idx, expert_ids, q_compute);
+        return self.fitq2_pager.?.prepareLayerExperts(layer_idx, expert_ids, q_compute);
+    }
+
+    pub fn prepareLayerExpertsEx(self: *MegaModel, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle, is_scan: bool) !void {
+        if (self.expert_pager) |*ep| return ep.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
+        return self.fitq2_pager.?.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
+    }
+
+    pub fn beginPrepareLayerExpertsEx(self: *MegaModel, layer_idx: usize, expert_ids: []const u32, is_scan: bool) !expert_pager.PrepareHandle {
+        if (self.expert_pager) |*ep| return ep.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+        return self.fitq2_pager.?.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+    }
+
+    pub fn finishPrepareLayerExperts(self: *MegaModel, handle: expert_pager.PrepareHandle, q_compute: ?hal.QueueHandle) !void {
+        if (self.expert_pager) |*ep| return ep.finishPrepareLayerExperts(handle, q_compute);
+        return self.fitq2_pager.?.finishPrepareLayerExperts(handle, q_compute);
+    }
+
+    pub fn prefetchLayerExperts(self: *MegaModel, layer_idx: usize, expert_ids: []const u32) !void {
+        if (self.expert_pager) |*ep| return ep.prefetchLayerExperts(layer_idx, expert_ids);
+        return self.fitq2_pager.?.prefetchLayerExperts(layer_idx, expert_ids);
+    }
+
     pub fn minLayerVramSlots(models: []const *MegaModel, layer_idx: usize) usize {
-        var cap = models[0].expert_pager.?.layerVramSlots(layer_idx);
+        var cap = models[0].layerVramSlots(layer_idx);
         for (models[1..]) |m| {
-            cap = @min(cap, m.expert_pager.?.layerVramSlots(layer_idx));
+            cap = @min(cap, m.layerVramSlots(layer_idx));
         }
         return cap;
     }
@@ -2110,10 +2166,11 @@ pub const MegaModel = struct {
         const vocab_start: u32 = sh_plan.vocabStart();
         const vocab_local: u32 = sh_plan.vocabLocal();
 
-        const non_moe_bytes: usize = @intCast(sz.embed_bytes +| sz.lm_head_bytes +| sz.sharded_dense_bytes +| sz.replicated_other_bytes +| sz.dense_i8_bytes +| 32 * 1024 * 1024);
+        const emb_vram_bytes: u64 = if (host_embed) 0 else sz.embed_bytes;
+        const non_moe_bytes: usize = @intCast(emb_vram_bytes +| sz.lm_head_bytes +| sz.sharded_dense_bytes +| sz.replicated_other_bytes +| sz.dense_i8_bytes +| 32 * 1024 * 1024);
         const moe_bytes: usize = if (moe_offload == null) @intCast(sz.hi2_bytes / tp_world +| 16 * 1024 * 1024) else 0;
         const pager_bytes = PagerMod.KvConvPager.requiredArenaBytesWithHeads(kv_mode, num_seqs, blocks_per_visit, max_seq_len, nkv);
-        const desc_bytes: usize = cfg.num_hidden_layers * 3 * n_exp * @sizeOf(abi.Hix2FitqDesc) + 64 * 1024;
+        const desc_bytes: usize = cfg.num_hidden_layers * (3 * n_exp * @sizeOf(abi.Hix2FitqDesc) + 1024) + 64 * 1024;
         const scratch_bytes: usize = @as(usize, vocab_local) * @sizeOf(f32) * 2 + 48 * 1024 * 1024;
         const arena_bytes = non_moe_bytes +| moe_bytes +| pager_bytes +| desc_bytes +| scratch_bytes;
 
@@ -2137,7 +2194,7 @@ pub const MegaModel = struct {
         var sign_cache = fitq2_loader.SignCache.init(allocator);
         errdefer sign_cache.deinit();
 
-        const gl = try fitq2_loader.loadGlobals(allocator, device, &arena, &src, &sign_cache, &mc, sh_plan, false);
+        const gl = try fitq2_loader.loadGlobals(allocator, device, &arena, &src, &sign_cache, &mc, sh_plan, false, host_embed);
         const f2_layers = try allocator.alloc(fitq2_loader.Inkling2Fitq2LayerWeights, cfg.num_hidden_layers);
         errdefer allocator.free(f2_layers);
         const f2_emeta = try allocator.alloc(fitq2_loader.LayerExpertMeta, cfg.num_hidden_layers);
@@ -2208,6 +2265,18 @@ pub const MegaModel = struct {
             .host_embed_buf = null,
         };
 
+        errdefer if (self.host_embed_buf) |hb| {
+            device.freeMem(hb);
+            self.host_embed_buf = null;
+        };
+        if (host_embed) {
+            const hbuf = try fitq2_loader.loadEmbedTableHostPinned(allocator, device, dev_idx, &src, &mc);
+            self.host_embed_buf = hbuf;
+            self.embed_table_va = hbuf.va;
+        }
+
+        var s1_slices: [cfg.num_hidden_layers]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
+        var s2_slices: [cfg.num_hidden_layers]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 });
         for (0..cfg.num_hidden_layers) |l| {
             var lw = try fitq2_loader.loadDenseLayer(allocator, device, &self.arena, &src, &self.fitq2_sign_cache.?, &mc, sh_plan, l, false);
             var w1_va: u64 = 0;
@@ -2230,6 +2299,8 @@ pub const MegaModel = struct {
                 try self.arena.zeroSlice(allocator, device, s1);
                 const s2 = try self.arena.alloc(@sizeOf(abi.Hix2FitqDesc) * n_exp, 64);
                 try self.arena.zeroSlice(allocator, device, s2);
+                s1_slices[l] = s1;
+                s2_slices[l] = s2;
                 w1_va = s1.va;
                 w2_va = s2.va;
                 lw.w1_descs_va = w1_va;
@@ -2282,13 +2353,28 @@ pub const MegaModel = struct {
         }
 
         if (moe_offload) |mo| {
-            self.fitq2_pager = try fitq2_loader.Inkling2Fitq2Pager.initFromSource(allocator, device, self.q_copy, &src, &mc, sh_plan, .{
-                .vram_budget_mb = mo.vram_budget_mb,
-                .ram_slots_per_layer = mo.ram_slots_per_layer,
-                .min_slots_per_layer = mo.min_slots_per_layer,
-                .ssd_cache_dir = mo.ssd_cache_dir,
-                .non_inclusive = mo.non_inclusive,
-            });
+            var cfg_eff = mo;
+            cfg_eff.dev_idx = dev_idx;
+            cfg_eff.vram_kind = kind;
+            self.fitq2_pager = try fitq2_loader.Inkling2Fitq2Pager.initFromSource(allocator, device, self.q_copy, &src, &mc, sh_plan, cfg_eff);
+            errdefer {
+                if (self.fitq2_pager) |*fp| fp.deinit();
+                self.fitq2_pager = null;
+            }
+            for (0..cfg.num_hidden_layers) |l| {
+                self.fitq2_pager.?.attachLayerDescTables(l, self.arena.buf, s1_slices[l].offset, self.arena.buf, s2_slices[l].offset);
+                const si13_words = self.fitq2_pager.?.shared_w13_sign_in[l];
+                const si2_words = self.fitq2_pager.?.shared_w2_sign_in[l];
+                const si13_va: u64 = if (si13_words.len > 0)
+                    (try self.arena.allocUpload(device, std.mem.sliceAsBytes(si13_words), 64)).va
+                else
+                    0;
+                const si2_va: u64 = if (si2_words.len > 0)
+                    (try self.arena.allocUpload(device, std.mem.sliceAsBytes(si2_words), 64)).va
+                else
+                    0;
+                f2_emeta[l] = self.fitq2_pager.?.layerExpertMeta(l, si13_va, si2_va);
+            }
             try self.initExpertPagerHostScratch(n_exp);
         }
 

@@ -504,6 +504,7 @@ pub fn loadGlobals(
     mc: *const model_config.ModelConfig,
     sh: sharding.Inkling2ShardingPlan,
     force_dense_desc: bool,
+    host_embed: bool,
 ) !Inkling2Fitq2GlobalWeights {
     const idx = src.head.index();
     const H: usize = @intCast(mc.hidden_size);
@@ -514,7 +515,10 @@ pub fn loadGlobals(
     });
     const emb_rec = try idx.lookup(emb_name, null);
     if (emb_rec.rank != 2 or emb_rec.shape[1] != H) return error.InvalidFitqShape;
-    const emb = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, emb_name, emb_rec.shape[0], H, .full, false);
+    const emb: Fitq2Mat = if (host_embed)
+        .{}
+    else
+        try uploadFitq2Mat(allocator, device, arena, src, sign_cache, emb_name, emb_rec.shape[0], H, .full, false);
 
     const emb_norm_name = try fitq_loader_common.findFirstRecordName(idx, &.{
         "embed_norm.weight",
@@ -563,6 +567,50 @@ pub fn loadGlobals(
         .lm_head = lm_head,
         .msg_queries_va = msg_q_va,
     };
+}
+
+/// Decodes `embed_tokens` directly into a 4096-aligned `.host_pinned` GPU-accessible buffer
+/// so tight-VRAM `host_embed` placement keeps embeddings out of the VRAM arena.
+pub fn loadEmbedTableHostPinned(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    src: *const Fitq2Source,
+    mc: *const model_config.ModelConfig,
+) !hal.GpuBuf {
+    const idx = src.head.index();
+    const H: usize = @intCast(mc.hidden_size);
+    const emb_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "embed_tokens.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.llm.embed.weight",
+    });
+    const emb_rec = try idx.lookup(emb_name, null);
+    if (emb_rec.rank != 2 or emb_rec.shape[1] != H) return error.InvalidFitqShape;
+    const n_elems: usize = @intCast(emb_rec.shape[0] * H);
+    const emb_len: usize = n_elems * @sizeOf(u16);
+    const aligned_emb = std.mem.alignForward(usize, @max(emb_len, 64), 4096);
+
+    const hbuf = try device.allocMem(dev_idx, aligned_emb, .host_pinned);
+    errdefer device.freeMem(hbuf);
+    const emb_f32 = try src.decodeToF32Alloc(allocator, emb_name);
+    defer allocator.free(emb_f32);
+    if (emb_f32.len != n_elems) return error.InvalidFitqShape;
+    if (hbuf.host_ptr) |hp| {
+        const dst_u16: []align(1) u16 = std.mem.bytesAsSlice(u16, hp[0..emb_len]);
+        for (emb_f32, 0..) |fv, i| {
+            dst_u16[i] = @bitCast(@as(f16, @floatCast(fv)));
+        }
+        if (aligned_emb > emb_len) @memset(hp[emb_len..aligned_emb], 0);
+    } else {
+        const f16_buf = try allocator.alloc(u16, n_elems);
+        defer allocator.free(f16_buf);
+        for (emb_f32, 0..) |fv, i| {
+            f16_buf[i] = @bitCast(@as(f16, @floatCast(fv)));
+        }
+        try device.copyH2D(hbuf, 0, std.mem.sliceAsBytes(f16_buf));
+    }
+    return hbuf;
 }
 
 /// Loads all dense attention/norm/conv/message-gate/router tensors for one Inkling-2
@@ -1108,7 +1156,13 @@ pub fn computeColdRamNoSpillBytesFromSource(
 /// 3-tier MoE Expert Weight Pager wrapper for Inkling-2 FITQ 2.0 experts,
 /// reusing `expert_pager.MoeExpertPager` (`initFromFitqSpecs`) directly.
 pub const Inkling2Fitq2Pager = struct {
+    allocator: std.mem.Allocator,
     pager: expert_pager.MoeExpertPager,
+    /// Per-layer uniform `sign_in` words (empty if `rot_in == 1` or non-uniform across experts).
+    shared_w13_sign_in: [][]u32,
+    shared_w2_sign_in: [][]u32,
+    w13_same_act_transform: []bool,
+    w2_same_act_transform: []bool,
 
     pub fn initFromSource(
         allocator: std.mem.Allocator,
@@ -1129,6 +1183,25 @@ pub const Inkling2Fitq2Pager = struct {
         defer arena_tmp.deinit();
         const ta = arena_tmp.allocator();
 
+        const shared_w13_si = try allocator.alloc([]u32, n_layers);
+        @memset(shared_w13_si, &.{});
+        errdefer {
+            for (shared_w13_si) |s| if (s.len > 0) allocator.free(s);
+            allocator.free(shared_w13_si);
+        }
+        const shared_w2_si = try allocator.alloc([]u32, n_layers);
+        @memset(shared_w2_si, &.{});
+        errdefer {
+            for (shared_w2_si) |s| if (s.len > 0) allocator.free(s);
+            allocator.free(shared_w2_si);
+        }
+        const w13_same = try allocator.alloc(bool, n_layers);
+        errdefer allocator.free(w13_same);
+        const w2_same = try allocator.alloc(bool, n_layers);
+        errdefer allocator.free(w2_same);
+        @memset(w13_same, true);
+        @memset(w2_same, true);
+
         const w1_shard: QuantBlobShard = if (sh.tp_world > 1)
             .{ .row_shard = .{ .row_lo = sh.tp_rank * inter_loc, .row_count = inter_loc } }
         else
@@ -1145,6 +1218,10 @@ pub const Inkling2Fitq2Pager = struct {
         const layers_specs = try ta.alloc([]const expert_pager.FitqExpertSpec, n_layers);
         for (0..n_layers) |l| {
             const exps = try ta.alloc(expert_pager.FitqExpertSpec, n_exp);
+            var ref_w13_rot: u32 = 0;
+            var ref_w13_si: []const u32 = &.{};
+            var ref_w2_rot: u32 = 0;
+            var ref_w2_si: []const u32 = &.{};
             for (0..n_exp) |e| {
                 const names = try resolveExpertRecordNames(idx, l, e);
                 const w13_spec: expert_pager.FitqSliceSpec = if (names.layout == .fused_w13_w2) blk_f: {
@@ -1225,6 +1302,20 @@ pub const Inkling2Fitq2Pager = struct {
                     break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = p2.k_lo, .row_count = p2.k_out }});
                 } else &.{};
 
+                if (e == 0) {
+                    ref_w13_rot = w13_spec.rot_in;
+                    ref_w13_si = w13_spec.sign_in;
+                    ref_w2_rot = p2.rot_in;
+                    ref_w2_si = si2;
+                } else {
+                    if (w13_spec.rot_in != ref_w13_rot or !std.mem.eql(u32, w13_spec.sign_in, ref_w13_si)) {
+                        w13_same[l] = false;
+                    }
+                    if (p2.rot_in != ref_w2_rot or !std.mem.eql(u32, si2, ref_w2_si)) {
+                        w2_same[l] = false;
+                    }
+                }
+
                 exps[e] = .{
                     .w13 = w13_spec,
                     .w2 = .{
@@ -1242,16 +1333,44 @@ pub const Inkling2Fitq2Pager = struct {
                     },
                 };
             }
+            if (w13_same[l] and ref_w13_si.len > 0) {
+                shared_w13_si[l] = try allocator.dupe(u32, ref_w13_si);
+            }
+            if (w2_same[l] and ref_w2_si.len > 0) {
+                shared_w2_si[l] = try allocator.dupe(u32, ref_w2_si);
+            }
             layers_specs[l] = exps;
         }
 
         return .{
+            .allocator = allocator,
             .pager = try expert_pager.MoeExpertPager.initFromFitqSpecs(allocator, device, q_copy, layers_specs, offload_cfg),
+            .shared_w13_sign_in = shared_w13_si,
+            .shared_w2_sign_in = shared_w2_si,
+            .w13_same_act_transform = w13_same,
+            .w2_same_act_transform = w2_same,
         };
     }
 
     pub fn deinit(self: *Inkling2Fitq2Pager) void {
         self.pager.deinit();
+        for (self.shared_w13_sign_in) |s| if (s.len > 0) self.allocator.free(s);
+        self.allocator.free(self.shared_w13_sign_in);
+        for (self.shared_w2_sign_in) |s| if (s.len > 0) self.allocator.free(s);
+        self.allocator.free(self.shared_w2_sign_in);
+        self.allocator.free(self.w13_same_act_transform);
+        self.allocator.free(self.w2_same_act_transform);
+    }
+
+    pub fn attachLayerDescTables(
+        self: *Inkling2Fitq2Pager,
+        layer_idx: usize,
+        w13_buf: hal.GpuBuf,
+        w13_off: usize,
+        w2_buf: hal.GpuBuf,
+        w2_off: usize,
+    ) void {
+        self.pager.attachLayerDescTables(layer_idx, w13_buf, w13_off, w2_buf, w2_off);
     }
 
     pub fn attachHostEmuDescs(
@@ -1264,6 +1383,70 @@ pub const Inkling2Fitq2Pager = struct {
         self.pager.core.layers[layer_idx].tables.emu_fitq_descs_w2 = w2_descs;
     }
 
+    pub fn layerExpertMeta(
+        self: *const Inkling2Fitq2Pager,
+        layer_idx: usize,
+        shared_w13_si_va: u64,
+        shared_w2_si_va: u64,
+    ) LayerExpertMeta {
+        const lay = &self.pager.core.layers[layer_idx];
+        const n_exp = lay.metas.len;
+        if (n_exp == 0) return .{};
+
+        const d13_0 = lay.metas[0].makeDescFitqW13(0);
+        const d2_0 = lay.metas[0].makeDescFitqW2(0);
+        var m13: ExpertGroupMeta = .{
+            .uniform_code = d13_0.code,
+            .max_rot_in = d13_0.rot_in,
+            .max_rot_out = d13_0.rot_out,
+            .shared_sign_in_va = if (self.w13_same_act_transform[layer_idx]) shared_w13_si_va else 0,
+            .shared_rot_in = d13_0.rot_in,
+            .same_act_quant = self.w13_same_act_transform[layer_idx],
+            .r_total = d13_0.r_total,
+            .k_cols = d13_0.k_cols,
+        };
+        var m2: ExpertGroupMeta = .{
+            .uniform_code = d2_0.code,
+            .max_rot_in = d2_0.rot_in,
+            .max_rot_out = d2_0.rot_out,
+            .shared_sign_in_va = if (self.w2_same_act_transform[layer_idx]) shared_w2_si_va else 0,
+            .shared_rot_in = d2_0.rot_in,
+            .same_act_quant = self.w2_same_act_transform[layer_idx],
+            .r_total = d2_0.r_total,
+            .k_cols = d2_0.k_cols,
+        };
+        for (lay.metas) |*rm| {
+            const d13 = rm.makeDescFitqW13(0);
+            if (d13.code < 32) m13.code_mask |= (@as(u32, 1) << @intCast(d13.code));
+            if (d13.code != m13.uniform_code) m13.mixed_codes = true;
+            if (d13.rot_in > m13.max_rot_in) m13.max_rot_in = d13.rot_in;
+            if (d13.rot_out > m13.max_rot_out) m13.max_rot_out = d13.rot_out;
+            const d2 = rm.makeDescFitqW2(0);
+            if (d2.code < 32) m2.code_mask |= (@as(u32, 1) << @intCast(d2.code));
+            if (d2.code != m2.uniform_code) m2.mixed_codes = true;
+            if (d2.rot_in > m2.max_rot_in) m2.max_rot_in = d2.rot_in;
+            if (d2.rot_out > m2.max_rot_out) m2.max_rot_out = d2.rot_out;
+        }
+        return .{
+            .layout = .fused_w13_w2,
+            .w1_or_w13 = m13,
+            .w3 = null,
+            .w2 = m2,
+        };
+    }
+
+    pub fn layerVramSlots(self: *const Inkling2Fitq2Pager, layer_idx: usize) usize {
+        return self.pager.layerVramSlots(layer_idx);
+    }
+
+    pub fn unpinLayer(self: *Inkling2Fitq2Pager, layer_idx: usize) void {
+        self.pager.unpinLayer(layer_idx);
+    }
+
+    pub fn unpinAllLayers(self: *Inkling2Fitq2Pager) void {
+        self.pager.unpinAllLayers();
+    }
+
     pub fn prepareLayerExperts(
         self: *Inkling2Fitq2Pager,
         layer_idx: usize,
@@ -1271,6 +1454,41 @@ pub const Inkling2Fitq2Pager = struct {
         q_compute: ?hal.QueueHandle,
     ) !void {
         try self.pager.prepareLayerExperts(layer_idx, expert_ids, q_compute);
+    }
+
+    pub fn prepareLayerExpertsEx(
+        self: *Inkling2Fitq2Pager,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        q_compute: ?hal.QueueHandle,
+        is_scan: bool,
+    ) !void {
+        try self.pager.prepareLayerExpertsEx(layer_idx, expert_ids, q_compute, is_scan);
+    }
+
+    pub fn beginPrepareLayerExpertsEx(
+        self: *Inkling2Fitq2Pager,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        is_scan: bool,
+    ) !expert_pager.PrepareHandle {
+        return try self.pager.beginPrepareLayerExpertsEx(layer_idx, expert_ids, is_scan);
+    }
+
+    pub fn finishPrepareLayerExperts(
+        self: *Inkling2Fitq2Pager,
+        handle: expert_pager.PrepareHandle,
+        q_compute: ?hal.QueueHandle,
+    ) !void {
+        try self.pager.finishPrepareLayerExperts(handle, q_compute);
+    }
+
+    pub fn prefetchLayerExperts(
+        self: *Inkling2Fitq2Pager,
+        layer_idx: usize,
+        expert_ids: []const u32,
+    ) !void {
+        try self.pager.prefetchLayerExperts(layer_idx, expert_ids);
     }
 
     pub fn isExpertResidentInVram(self: *const Inkling2Fitq2Pager, layer_idx: usize, eid: u32) bool {
@@ -1674,8 +1892,13 @@ pub fn dispatchMoePrefill(
 ) !void {
     if (!fk.loaded) return error.MissingKernelModule;
     if (lay_meta.w1_or_w13.mixed_codes or lay_meta.w2.mixed_codes) return error.UnsupportedMixedExpertCodes;
-    if (lay_meta.w3) |m3| {
-        if (m3.mixed_codes) return error.UnsupportedMixedExpertCodes;
+    if (!lay_meta.w1_or_w13.same_act_quant or !lay_meta.w2.same_act_quant) return error.UnsupportedMixedExpertActTransform;
+    const has_split_w3 = (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0);
+    if (has_split_w3) {
+        if (lay_meta.w3) |m3| {
+            if (m3.mixed_codes) return error.UnsupportedMixedExpertCodes;
+            if (!m3.same_act_quant) return error.UnsupportedMixedExpertActTransform;
+        }
     }
     const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
     const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
@@ -1720,8 +1943,13 @@ pub fn dispatchMoePrefill(
     };
     try device.submitKernelEx(q, kern1, .{ max_ctas, gy1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
 
-    if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
+    if (has_split_w3) {
         const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
+        const w3_requant = (m3.shared_rot_in != lay_meta.w1_or_w13.shared_rot_in or
+            m3.shared_sign_in_va != lay_meta.w1_or_w13.shared_sign_in_va);
+        if (w3_requant) {
+            try dispatchQuantA8(device, q, fk, ln2_va, m3.shared_sign_in_va, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, m_tokens, h_dim, m3.shared_rot_in, 0, q_pipe);
+        }
         const k3 = fk.forCode(m3.uniform_code);
         const kern3 = if (use_bm16) k3.gemm_a8_bm16 else k3.gemm_a8;
         const mm3 = abi.Hix2FitqGemmA8Args{
@@ -1740,16 +1968,18 @@ pub fn dispatchMoePrefill(
             .out_f32 = 0,
             .split_k = 0,
         };
-        try device.submitKernelEx(q, kern3, .{ max_ctas, gy1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm3), null, q_par);
+        try device.submitKernelEx(q, kern3, .{ max_ctas, gy1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm3), null, if (w3_requant) q_pipe else q_par);
     }
 
+    var unrot_barriered = false;
     if (lay_meta.w1_or_w13.max_rot_out > 1) {
         try dispatchUnrotOut(device, q, fk, sc.gu_va, 0, w1_or_w13_va, sc.sorted_ids_va, pairs, r1_out, lay_meta.w1_or_w13.max_rot_out, 2 * inter_local, expert_mod, false, q_pipe);
-        if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
-            const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
-            if (m3.max_rot_out > 1) {
-                try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, sc.sorted_ids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, q_par);
-            }
+        unrot_barriered = true;
+    }
+    if (has_split_w3) {
+        const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
+        if (m3.max_rot_out > 1) {
+            try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, sc.sorted_ids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, if (unrot_barriered) q_par else q_pipe);
         }
     }
 
@@ -1809,6 +2039,14 @@ pub fn dispatchMoeGrouped(
 ) !void {
     if (!fk.loaded) return error.MissingKernelModule;
     if (lay_meta.w1_or_w13.mixed_codes or lay_meta.w2.mixed_codes) return error.UnsupportedMixedExpertCodes;
+    if (!lay_meta.w1_or_w13.same_act_quant or !lay_meta.w2.same_act_quant) return error.UnsupportedMixedExpertActTransform;
+    const has_split_w3 = (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0);
+    if (has_split_w3) {
+        if (lay_meta.w3) |m3| {
+            if (m3.mixed_codes) return error.UnsupportedMixedExpertCodes;
+            if (!m3.same_act_quant) return error.UnsupportedMixedExpertActTransform;
+        }
+    }
     const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
     const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
     const pairs: u32 = sub_b * top_k;
@@ -1822,18 +2060,25 @@ pub fn dispatchMoeGrouped(
     const r1_out: u32 = if (lay_meta.layout == .fused_w13_w2) 2 * inter_local else inter_local;
     try dispatchExpertGrouped(device, q, fk, lay_meta.w1_or_w13.uniform_code, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, w1_or_w13_va, sc.groups_va, sc.num_uniq_va, sc.gu_va, 2 * inter_local, r1_out, max_g, sub_b, false, false, use_slc, use_sk4_1, q_pipe);
 
-    if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
+    if (has_split_w3) {
         const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
-        try dispatchExpertGrouped(device, q, fk, m3.uniform_code, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, w3_va, sc.groups_va, sc.num_uniq_va, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 2 * inter_local, inter_local, max_g, sub_b, false, false, use_slc, use_sk4_1, q_par);
+        const w3_requant = (m3.shared_rot_in != lay_meta.w1_or_w13.shared_rot_in or
+            m3.shared_sign_in_va != lay_meta.w1_or_w13.shared_sign_in_va);
+        if (w3_requant) {
+            try dispatchQuantA8(device, q, fk, ln2_va, m3.shared_sign_in_va, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, sub_b, h_dim, m3.shared_rot_in, 0, q_pipe);
+        }
+        try dispatchExpertGrouped(device, q, fk, m3.uniform_code, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, w3_va, sc.groups_va, sc.num_uniq_va, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 2 * inter_local, inter_local, max_g, sub_b, false, false, use_slc, use_sk4_1, if (w3_requant) q_pipe else q_par);
     }
 
+    var unrot_barriered = false;
     if (lay_meta.w1_or_w13.max_rot_out > 1) {
         try dispatchUnrotOut(device, q, fk, sc.gu_va, 0, w1_or_w13_va, rids_va, pairs, r1_out, lay_meta.w1_or_w13.max_rot_out, 2 * inter_local, expert_mod, false, q_pipe);
-        if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
-            const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
-            if (m3.max_rot_out > 1) {
-                try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, rids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, q_par);
-            }
+        unrot_barriered = true;
+    }
+    if (has_split_w3) {
+        const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
+        if (m3.max_rot_out > 1) {
+            try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, rids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, if (unrot_barriered) q_par else q_pipe);
         }
     }
 
@@ -1862,6 +2107,7 @@ pub fn cpuBuildMoeUniqueGroups(
         cur.eid = @intCast(e);
         var cnt: u32 = 0;
         for (0..pairs) |p| {
+            if (router_ids[p] == abi.HIX2_MOE_SKIP_EID) continue;
             if ((router_ids[p] % expert_mod) != e) continue;
             cur.xrow[cnt] = @intCast(p / top_k);
             cur.out_pid[cnt] = @intCast(p);
@@ -2772,9 +3018,19 @@ test "inkling2 fitq2_loader: auto-detect, sizing, dense TP=2, MoE resident+pager
     defer sign_cache.deinit();
 
     const sh2 = try sharding.Inkling2ShardingPlan.initForKernelAbi(4, 2, 64, 32, 2, 1);
-    const gl = try loadGlobals(allocator, dev, &arena, &src, &sign_cache, &opened.mc, sh2, false);
+    const gl = try loadGlobals(allocator, dev, &arena, &src, &sign_cache, &opened.mc, sh2, false, false);
     try std.testing.expect(gl.lm_head.isFitq2());
     try std.testing.expectEqual(@as(u32, 16), gl.lm_head.desc.r_total);
+
+    // host_embed=true skips VRAM embed_tokens upload and loads into 4096-aligned host_pinned buffer
+    const off_before_he = arena.offset;
+    const gl_he = try loadGlobals(allocator, dev, &arena, &src, &sign_cache, &opened.mc, sh2, false, true);
+    try std.testing.expectEqual(@as(u64, 0), gl_he.embed_tokens.f16_va);
+    try std.testing.expectEqual(@as(u64, 0), gl_he.embed_tokens.desc_va);
+    const emb_hbuf = try loadEmbedTableHostPinned(allocator, dev, 0, &src, &opened.mc);
+    defer dev.freeMem(emb_hbuf);
+    try std.testing.expect(emb_hbuf.va != 0 and emb_hbuf.size >= 32 * 128 * @sizeOf(u16));
+    try std.testing.expect(arena.offset - off_before_he < 32 * 128 * @sizeOf(u16) + 4096);
 
     const lw = try loadDenseLayer(allocator, dev, &arena, &src, &sign_cache, &opened.mc, sh2, 0, false);
     try std.testing.expect(lw.has_fitq2_dense);
@@ -2812,6 +3068,15 @@ test "inkling2 fitq2_loader: auto-detect, sizing, dense TP=2, MoE resident+pager
     try std.testing.expectEqual(@as(u32, 32), emu_w2[1].k_cols); // 64/2 at TP=2
     try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ4, emu_w13[1].code);
     try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ2P5, emu_w2[1].code);
+    const p_meta = pager.layerExpertMeta(0, 0x77000, 0x78000);
+    try std.testing.expectEqual(Inkling2MoeLayout.fused_w13_w2, p_meta.layout);
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ4, p_meta.w1_or_w13.uniform_code);
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ2P5, p_meta.w2.uniform_code);
+    try std.testing.expect(p_meta.w1_or_w13.same_act_quant);
+    try std.testing.expectEqual(@as(u64, 0x77000), p_meta.w1_or_w13.shared_sign_in_va);
+    try std.testing.expectEqual(@as(u64, 0x78000), p_meta.w2.shared_sign_in_va);
+    try std.testing.expectEqual(@as(u32, 64), p_meta.w1_or_w13.r_total);
+    try std.testing.expectEqual(@as(u32, 32), p_meta.w2.k_cols);
 
     // 5. DSpark MTP & Vision preservation + foldLmHeadIntoDspark numerical parity
     const vis_recs = try collectRecordsByRole(allocator, &opened.c.head, .vision);
@@ -3086,4 +3351,55 @@ test "inkling2 fitq2_loader: runtime dense/MoE prefill + grouped decode dispatch
     var sw_out: [1]u16 = undefined;
     cpuSoftcapSwigluF16(&gu_in, &sw_out, 1, 1, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
     try std.testing.expectApproxEqAbs(@as(f32, 100.0), @as(f32, @floatCast(@as(f16, @bitCast(sw_out[0])))), 0.2);
+
+    // 7. cpuBuildMoeUniqueGroups skips HIX2_MOE_SKIP_EID cleanly (paged wave masks)
+    var rids_skip = [_]u32{ 2, abi.HIX2_MOE_SKIP_EID, 2, abi.HIX2_MOE_SKIP_EID };
+    var grps_skip: [4]abi.Hix2MoeUniqueGroup = undefined;
+    const n_skip = cpuBuildMoeUniqueGroups(&rids_skip, 2, 2, 16, &grps_skip);
+    try std.testing.expectEqual(@as(u32, 1), n_skip);
+    try std.testing.expectEqual(@as(u32, 2), grps_skip[0].eid);
+    try std.testing.expectEqual(@as(u32, 2), grps_skip[0].count);
+    try std.testing.expectEqual(@as(u8, 0), grps_skip[0].out_pid[0]);
+    try std.testing.expectEqual(@as(u8, 2), grps_skip[0].out_pid[1]);
+
+    // 8. Reject mixed per-expert activation transforms in both prefill & grouped dispatch
+    var bad_act_meta = lay_meta;
+    bad_act_meta.w1_or_w13.same_act_quant = false;
+    try std.testing.expectError(
+        error.UnsupportedMixedExpertActTransform,
+        dispatchMoePrefill(dev, q, &fk, swiglu_k, sort_k, bad_act_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 4, 2, 2304, 576, 16, true, .{ .barrier = true, .flush_doorbell = false }),
+    );
+    try std.testing.expectError(
+        error.UnsupportedMixedExpertActTransform,
+        dispatchMoeGrouped(dev, q, &fk, build_grp_k, swiglu_k, bad_act_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 4, 2, 2304, 576, 16, false),
+    );
+
+    // 9. Reject mixed split W3 codes in grouped MoE dispatch
+    var bad_w3_meta = lay_meta;
+    bad_w3_meta.w3 = .{ .uniform_code = abi.HIX2_FITQ_CODE_FQ4, .mixed_codes = true };
+    try std.testing.expectError(
+        error.UnsupportedMixedExpertCodes,
+        dispatchMoeGrouped(dev, q, &fk, build_grp_k, swiglu_k, bad_w3_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 4, 2, 2304, 576, 16, false),
+    );
+
+    // 10. Independent split W3 unrotation when w1.max_rot_out == 1 and w3.max_rot_out > 1
+    //     + independent W3 quant_a8 when W3's activation transform differs from W1's
+    const w3_ind_meta: LayerExpertMeta = .{
+        .layout = .split_w1_w3_w2,
+        .w1_or_w13 = .{ .uniform_code = abi.HIX2_FITQ_CODE_FQ4, .max_rot_in = 1, .max_rot_out = 1, .shared_sign_in_va = 0, .shared_rot_in = 1 },
+        .w3 = .{ .uniform_code = abi.HIX2_FITQ_CODE_FQ4, .max_rot_in = 128, .max_rot_out = 128, .shared_sign_in_va = 0x32000, .shared_rot_in = 128 },
+        .w2 = .{ .uniform_code = abi.HIX2_FITQ_CODE_FQ2P5, .max_rot_in = 128, .max_rot_out = 1, .shared_sign_in_va = 0x31000, .shared_rot_in = 128 },
+    };
+    mock.launches.clearRetainingCapacity();
+    try dispatchMoePrefill(dev, q, &fk, swiglu_k, sort_k, w3_ind_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 4, 2, 2304, 576, 16, true, .{ .barrier = true, .flush_doorbell = false });
+    // sort(0), q1(1), w1(2), q3(3), w3(4), u3(5), swi(6), q2(7), w2(8)
+    try std.testing.expectEqual(@as(usize, 9), mock.launches.items.len);
+    try std.testing.expectEqual(@as(u64, 0x1001), mock.launches.items[3].symbol_ptr); // re-quant for w3
+    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[5].symbol_ptr); // independent unrot w3
+    mock.launches.clearRetainingCapacity();
+    try dispatchMoeGrouped(dev, q, &fk, build_grp_k, swiglu_k, w3_ind_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 4, 2, 2304, 576, 16, false);
+    // grp(0), q1(1), w1(2), q3(3), w3(4), u3(5), swi(6), q2(7), w2(8)
+    try std.testing.expectEqual(@as(usize, 9), mock.launches.items.len);
+    try std.testing.expectEqual(@as(u64, 0x1001), mock.launches.items[3].symbol_ptr); // re-quant for w3
+    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[5].symbol_ptr); // independent unrot w3
 }

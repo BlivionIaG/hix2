@@ -1387,7 +1387,7 @@ fn submitVisitMoEA8PrefillEx(
     count: usize,
     first_opts: hal.DispatchOpts,
 ) !void {
-    if (m.expert_pager) |*ep| {
+    if (m.hasExpertPager()) {
         const H = cfg.hidden_size;
         const top_k = cfg.num_experts_per_tok;
         const tk_usize: usize = @intCast(top_k);
@@ -1423,20 +1423,20 @@ fn submitVisitMoEA8PrefillEx(
             try m.device.copyD2H(std.mem.sliceAsBytes(m.host_pred_rids[0..tk_usize]), ws.arena.buf, ws.pred_rids_s.offset);
         }
 
-        const cap_slots = ep.layerVramSlots(ve.layer_idx);
+        const cap_slots = m.layerVramSlots(ve.layer_idx);
         const uniq_n = decode.dedupU32ModInto(rids_host, emod, m.host_uniq_eids);
         if (uniq_n <= cap_slots) {
-            try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
+            try m.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
             if (do_lookahead) {
                 const next_lay_idx = PagerMod.VISIT_TABLE[v + 1].layer_idx;
                 const pred_emod = m.layer_descs[next_lay_idx].expert_mod;
                 const pred_uniq_n = decode.dedupU32ModInto(m.host_pred_rids[0..tk_usize], pred_emod, m.host_pred_uniq);
-                ep.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
+                m.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
             }
             try submitVisitMoEA8PrefillCore(m, ws, q, k, v, row_offset, count, first_opts);
         } else {
             const wave_rids = try m.ensureWaveRids(rids_host.len);
-            const plan = expert_pager.planResidentFirstWaves(ep, ve.layer_idx, rids_host, emod, 1, 0, m.host_uniq_eids);
+            const plan = expert_pager.planResidentFirstWaves(m, ve.layer_idx, rids_host, emod, 1, 0, m.host_uniq_eids);
             const byte_off = ws.router_ids_s.offset + row_offset * tk_usize * @sizeOf(u32);
             var w_start: usize = 0;
             var wave_idx: usize = 0;
@@ -1445,7 +1445,7 @@ fn submitVisitMoEA8PrefillEx(
                 const active_n = expert_pager.buildWaveRids(rids_host, wave_rids, m.host_uniq_eids[w_start..w_end], emod, 1, 0);
                 if (active_n > 0) {
                     const more_waves = (w_end < plan.uniq_n);
-                    try ep.prepareLayerExpertsEx(ve.layer_idx, m.host_uniq_eids[w_start..w_end], q, true);
+                    try m.prepareLayerExpertsEx(ve.layer_idx, m.host_uniq_eids[w_start..w_end], q, true);
                     try m.device.copyH2D(ws.arena.buf, byte_off, std.mem.sliceAsBytes(wave_rids));
                     try submitVisitMoEA8PrefillCore(m, ws, q, k, v, row_offset, count, if (wave_idx == 0) first_opts else q_pipe);
                     if (more_waves) {
@@ -1981,7 +1981,7 @@ fn runPrefillChunkMulti(
         (kernels[0].moe_weighted_sum_f32 != null and kernels[0].sconv_residual_f32 != null and kernels[0].sconv_state_commit_f32 != null);
 
     errdefer for (models[0..w]) |mm| {
-        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+        mm.unpinAllLayers();
     };
 
     var o_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -2049,7 +2049,7 @@ fn runPrefillChunkMulti(
         try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .attn);
 
         if (use_f32_sconv) {
-            if (w > 1 and models[0].expert_pager != null) {
+            if (w > 1 and models[0].hasExpertPager()) {
                 const tk_usize: usize = @intCast(top_k);
                 const do_lookahead = models[0].moe_lookahead and cur_m == 1 and (v + 1) < PagerMod.NUM_VISITS and
                     PagerMod.VISIT_TABLE[v + 1].layer_idx != ve.layer_idx;
@@ -2082,26 +2082,26 @@ fn runPrefillChunkMulti(
                     const is_scan = uniq_n > 16;
                     var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                     var started: usize = 0;
-                    errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                    errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                     for (0..w) |r| {
-                        handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
+                        handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
                         started += 1;
                     }
                     started = 0;
                     for (0..w) |r| {
-                        try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                        try models[r].finishPrepareLayerExperts(handles[r], queues[r]);
                         try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, 0, cur_m, q_pipe);
                         try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], cur_m);
                     }
                     // Kick L+1 lookahead only after all ranks have queued their layer-L MoE kernels.
                     if (do_lookahead) {
                         for (0..w) |r| {
-                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
+                            models[r].prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
                         }
                     }
                 } else {
                     const pairs_usize = rids_host.len;
-                    const plan = expert_pager.planResidentFirstWaves(&models[0].expert_pager.?, ve.layer_idx, rids_host, emod, 1, 0, models[0].host_uniq_eids);
+                    const plan = expert_pager.planResidentFirstWaves(models[0], ve.layer_idx, rids_host, emod, 1, 0, models[0].host_uniq_eids);
                     // Keep full `cap_slots` per wave (never halve capacity, which doubles waves and evicts warm slots).
                     const n_waves: usize = if (cap_slots > 0) (plan.uniq_n + cap_slots - 1) / cap_slots else 0;
                     var rids_fit = (n_waves >= 2) and (n_waves <= 64) and (pairs_usize > 0);
@@ -2148,15 +2148,15 @@ fn runPrefillChunkMulti(
                             const more_waves = (w_end < plan.uniq_n);
                             var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                             var started: usize = 0;
-                            errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                            errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                             for (0..w) |r| {
-                                handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
+                                handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
                                 started += 1;
                             }
                             started = 0;
                             const wave_off_bytes: u64 = if (rids_fit) @as(u64, raw_wave_idx * pairs_usize * @sizeOf(u32)) else 0;
                             for (0..w) |r| {
-                                try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                                try models[r].finishPrepareLayerExperts(handles[r], queues[r]);
                                 if (!rids_fit) {
                                     try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0..pairs_usize]));
                                 }
@@ -2435,7 +2435,7 @@ fn runPrefillChunkMulti(
         if (w > 1) try tp_group.?.checkAbort();
     }
     for (models[0..w]) |mm| {
-        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+        mm.unpinAllLayers();
     }
 }
 
@@ -3669,7 +3669,7 @@ pub fn runRaggedStep48VisitTp(
     if (pref_vis_count > 0 and (pref_vis_embeds_vas == null or pref_vis_pos_vas == null)) return error.InvalidArgs;
 
     errdefer for (models[0..w]) |mm| {
-        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+        mm.unpinAllLayers();
     };
 
     const H = cfg.hidden_size;
@@ -4060,7 +4060,7 @@ pub fn runRaggedStep48VisitTp(
             // Shared Stage D3 + D4 across all D + P tokens; Stage E splits decode [0..D) on exact HI2 MoE
             // and prefill [D..D+P) on high-throughput A8 MoE before fused weighted sum + TP reduction.
             try submitVisitD3AndRouter(m, ws, queues[r], k, v, M_tot, lst[r].n_blocks);
-            if (models[0].expert_pager != null) {
+            if (models[0].hasExpertPager()) {
                 try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
             } else {
                 try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], r_kernels[r], lay, 0, D_len, q_pipe);
@@ -4069,7 +4069,7 @@ pub fn runRaggedStep48VisitTp(
             }
         }
 
-        if (models[0].expert_pager != null) {
+        if (models[0].hasExpertPager()) {
             for (0..w) |r| {
                 try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
             }
@@ -4081,21 +4081,21 @@ pub fn runRaggedStep48VisitTp(
                 const is_scan = uniq_all > 16;
                 var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                 var started: usize = 0;
-                errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                 for (0..w) |r| {
-                    handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_all], is_scan);
+                    handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_all], is_scan);
                     started += 1;
                 }
                 started = 0;
                 for (0..w) |r| {
-                    try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                    try models[r].finishPrepareLayerExperts(handles[r], queues[r]);
                     try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, q_pipe);
                     try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len, P_len, q_par);
                     try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], M_tot);
                 }
             } else {
                 const pairs_usize = rids_host.len;
-                const plan = expert_pager.planResidentFirstWaves(&models[0].expert_pager.?, ve.layer_idx, rids_host, emod, 1, 0, models[0].host_uniq_eids);
+                const plan = expert_pager.planResidentFirstWaves(models[0], ve.layer_idx, rids_host, emod, 1, 0, models[0].host_uniq_eids);
                 // Keep full `cap_slots` per wave (never halve capacity, which doubles waves and evicts warm slots).
                 const n_waves: usize = if (cap_slots > 0) (plan.uniq_n + cap_slots - 1) / cap_slots else 0;
                 var rids_fit = (n_waves >= 2) and (n_waves <= 64) and (pairs_usize > 0);
@@ -4142,16 +4142,16 @@ pub fn runRaggedStep48VisitTp(
                         const more_waves = (w_end < plan.uniq_n);
                         var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                         var started: usize = 0;
-                        errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                        errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                         for (0..w) |r| {
-                            handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
+                            handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
                             started += 1;
                         }
                         started = 0;
                         const wave_off_bytes: u64 = if (rids_fit) @as(u64, raw_wave_idx * pairs_usize * @sizeOf(u32)) else 0;
                         const pref_off_bytes: u64 = @as(u64, D_len) * @as(u64, cfg.num_experts_per_tok) * @sizeOf(u32);
                         for (0..w) |r| {
-                            try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                            try models[r].finishPrepareLayerExperts(handles[r], queues[r]);
                             if (!rids_fit) {
                                 try models[r].device.copyH2D(workspaces[r].arena.buf, workspaces[r].router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0..pairs_usize]));
                             }
@@ -4444,7 +4444,7 @@ pub fn runRaggedStep48VisitTp(
         }
     }
     for (models[0..w]) |mm| {
-        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+        mm.unpinAllLayers();
     }
 }
 

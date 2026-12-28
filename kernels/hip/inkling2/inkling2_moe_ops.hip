@@ -95,7 +95,7 @@ void hix2_softcapped_swiglu_f16(
 }
 
 // Groups router_ids[m_batch * top_k] into Hix2MoeUniqueGroup chunks (max 8 pairs per group)
-// for hix2_fitq2_<code>_gemv_a8_grouped[_m4]. Single CTA, LDS-only atomics, supports pairs <= 256.
+// for hix2_fitq2_<code>_gemv_a8_grouped[_m4]. Routed through hix2-kir (zero atomics, deterministic order).
 extern "C" __global__ __launch_bounds__(256)
 void hix2_build_moe_unique_groups(
     const uint32_t* __restrict__ router_ids,
@@ -105,69 +105,20 @@ void hix2_build_moe_unique_groups(
     uint32_t top_k,
     uint32_t expert_mod,
     uint32_t max_groups) {
-    __shared__ uint32_t lds_rids[256];
-    __shared__ uint32_t lds_nuniq;
+    constexpr uint32_t kThreads = 256u;
+    constexpr uint32_t kWaves = kThreads / hix2_kir::kTargetArch.wave_size;
+    __shared__ uint32_t lds_rids[kThreads];
+    __shared__ uint32_t lds_wave_totals[kWaves];
 
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t pairs = m_batch * top_k;
-    if (tid == 0u) lds_nuniq = 0u;
-    if (pairs == 0u || pairs > 256u || top_k == 0u || expert_mod == 0u || expert_mod > 256u || max_groups == 0u) {
-        __syncthreads();
-        if (tid == 0u) {
-            *reinterpret_cast<G_PTR(uint32_t)>(reinterpret_cast<uint64_t>(num_uniq_out)) = 0u;
-        }
-        return;
-    }
-
-    G_CPTR(uint32_t) rids_g = reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<uint64_t>(router_ids));
-    if (tid < pairs) {
-        lds_rids[tid] = rids_g[tid] % expert_mod;
-    }
-    __syncthreads();
-
-    if (tid < expert_mod) {
-        uint8_t cur_xr[8];
-        uint8_t cur_op[8];
-        uint32_t cnt = 0u;
-        G_PTR(Hix2MoeUniqueGroup) dst_g = reinterpret_cast<G_PTR(Hix2MoeUniqueGroup)>(reinterpret_cast<uint64_t>(groups_out));
-        for (uint32_t p = 0u; p < pairs; ++p) {
-            if (lds_rids[p] != tid) continue;
-            cur_xr[cnt] = static_cast<uint8_t>(p / top_k);
-            cur_op[cnt] = static_cast<uint8_t>(p);
-            cnt += 1u;
-            if (cnt == 8u) {
-                const uint32_t gi = atomicAdd(&lds_nuniq, 1u);
-                if (gi < max_groups) {
-                    Hix2MoeUniqueGroup g;
-                    g.eid = tid;
-                    g.count = 8u;
-                    for (uint32_t i = 0u; i < 8u; ++i) {
-                        g.xrow[i] = cur_xr[i];
-                        g.out_pid[i] = cur_op[i];
-                    }
-                    dst_g[gi] = g;
-                }
-                cnt = 0u;
-            }
-        }
-        if (cnt > 0u) {
-            const uint32_t gi = atomicAdd(&lds_nuniq, 1u);
-            if (gi < max_groups) {
-                Hix2MoeUniqueGroup g;
-                g.eid = tid;
-                g.count = cnt;
-                for (uint32_t i = 0u; i < 8u; ++i) {
-                    g.xrow[i] = (i < cnt) ? cur_xr[i] : 0u;
-                    g.out_pid[i] = (i < cnt) ? cur_op[i] : 0u;
-                }
-                dst_g[gi] = g;
-            }
-        }
-    }
-    __syncthreads();
-
-    if (tid == 0u) {
-        const uint32_t n = (lds_nuniq < max_groups) ? lds_nuniq : max_groups;
-        *reinterpret_cast<G_PTR(uint32_t)>(reinterpret_cast<uint64_t>(num_uniq_out)) = n;
-    }
+    hix2_kir_moe_router::build_moe_unique_groups_cta<kThreads>(
+        static_cast<uint32_t>(threadIdx.x),
+        reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<uint64_t>(router_ids)),
+        reinterpret_cast<G_PTR(Hix2MoeUniqueGroup)>(reinterpret_cast<uint64_t>(groups_out)),
+        reinterpret_cast<G_PTR(uint32_t)>(reinterpret_cast<uint64_t>(num_uniq_out)),
+        m_batch,
+        top_k,
+        expert_mod,
+        max_groups,
+        lds_rids,
+        lds_wave_totals);
 }

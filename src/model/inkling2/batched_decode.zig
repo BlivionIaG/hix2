@@ -1337,7 +1337,7 @@ fn runPagedBatchedMoeWaves(
     if (w > abi.HIX2_TP_MAX_WORLD) return error.InvalidBatchSize;
     const pairs_usize = rids_host.len;
     const plan = expert_pager.planResidentFirstWaves(
-        &models[0].expert_pager.?,
+        models[0],
         layer_idx,
         rids_host,
         emod,
@@ -1398,16 +1398,16 @@ fn runPagedBatchedMoeWaves(
             const more_waves = (w_end < plan.uniq_n);
             var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
             var started: usize = 0;
-            errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(layer_idx);
+            errdefer for (0..started) |ri| models[ri].unpinLayer(layer_idx);
             for (0..w) |r| {
-                handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
+                handles[r] = try models[r].beginPrepareLayerExpertsEx(layer_idx, models[0].host_uniq_eids[w_start..w_end], true);
                 started += 1;
             }
             started = 0;
             for (0..w) |r| {
                 const m = models[r];
                 const ws = workspaces[r];
-                try m.expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                try m.finishPrepareLayerExperts(handles[r], queues[r]);
                 if (!rids_fit) {
                     try m.device.copyH2D(ws.arena.buf, ws.router_ids_s.offset, std.mem.sliceAsBytes(wave_rids[0..pairs_usize]));
                 }
@@ -1468,7 +1468,7 @@ fn submitVisitD2ToMoE(
     const lay = &m.layer_descs[ve.layer_idx];
     const emod = lay.expert_mod;
 
-    if (m.expert_pager) |*ep| {
+    if (m.hasExpertPager()) {
         const b_usize: usize = @intCast(B);
         const tk_usize: usize = @intCast(top_k);
         const rids_len = b_usize * tk_usize;
@@ -1489,15 +1489,15 @@ fn submitVisitD2ToMoE(
             try m.device.copyD2H(std.mem.sliceAsBytes(m.host_pred_rids[0..tk_usize]), ws.arena.buf, ws.pred_rids_s.offset);
         }
 
-        const cap_slots = ep.layerVramSlots(ve.layer_idx);
+        const cap_slots = m.layerVramSlots(ve.layer_idx);
         const uniq_n = decode.dedupU32ModInto(rids_host, emod, m.host_uniq_eids);
         if (uniq_n <= cap_slots) {
-            try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
+            try m.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
             if (do_lookahead) {
                 const next_lay_idx = PagerMod.VISIT_TABLE[v + 1].layer_idx;
                 const pred_emod = m.layer_descs[next_lay_idx].expert_mod;
                 const pred_uniq_n = decode.dedupU32ModInto(m.host_pred_rids[0..tk_usize], pred_emod, m.host_pred_uniq);
-                ep.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
+                m.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
             }
             try submitBatchedMoeBody(m, ws, q, k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
         } else {
@@ -1754,7 +1754,7 @@ fn runBatchedDecodeStepCore(
     var drain_ok: bool = true;
     errdefer if (drain_ok) {
         for (models) |mm| {
-            if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+            mm.unpinAllLayers();
         }
     };
 
@@ -1815,10 +1815,10 @@ fn runBatchedDecodeStepCore(
     }
 
     var use_graphs = workspaces[0].enable_graphs and (B_usize <= 32);
-    var any_pager = (models[0].expert_pager != null);
+    var any_pager = models[0].hasExpertPager();
     for (1..w) |r| {
         if (!workspaces[r].enable_graphs) use_graphs = false;
-        if (models[r].expert_pager != null) any_pager = true;
+        if (models[r].hasExpertPager()) any_pager = true;
     }
     const use_split_graphs = use_graphs and any_pager;
     const use_mono_graphs = use_graphs and !any_pager;
@@ -2018,19 +2018,19 @@ fn runBatchedDecodeStepCore(
                     const is_scan = uniq_n > 16;
                     var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                     var started: usize = 0;
-                    errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                    errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                     for (0..w) |r| {
-                        handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
+                        handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
                         started += 1;
                     }
                     started = 0;
                     for (0..w) |r| {
-                        try models[r].expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                        try models[r].finishPrepareLayerExperts(handles[r], queues[r]);
                     }
                     // Kick L+1 lookahead only after all ranks have queued their layer-L waits.
                     if (do_lookahead) {
                         for (0..w) |r| {
-                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
+                            models[r].prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
                         }
                     }
                     if (BatchedSplitGraphCache.allHavePackets(split_plans[0..w], seg_post)) {
@@ -2109,7 +2109,7 @@ fn runBatchedDecodeStepCore(
             if (is_tp) {
                 try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
             }
-            if (is_tp and models[0].expert_pager != null) {
+            if (is_tp and models[0].hasExpertPager()) {
                 const tk_usize: usize = @intCast(top_k);
                 const rids_len = B_usize * tk_usize;
                 if (rids_len > models[0].host_rids.len) return error.InvalidBatchSize;
@@ -2148,9 +2148,9 @@ fn runBatchedDecodeStepCore(
                     const is_scan = uniq_n > 16;
                     var handles: [abi.HIX2_TP_MAX_WORLD]expert_pager.PrepareHandle = undefined;
                     var started: usize = 0;
-                    errdefer for (0..started) |ri| models[ri].expert_pager.?.unpinLayer(ve.layer_idx);
+                    errdefer for (0..started) |ri| models[ri].unpinLayer(ve.layer_idx);
                     for (0..w) |r| {
-                        handles[r] = try models[r].expert_pager.?.beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
+                        handles[r] = try models[r].beginPrepareLayerExpertsEx(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], is_scan);
                         started += 1;
                     }
                     started = 0;
@@ -2159,14 +2159,14 @@ fn runBatchedDecodeStepCore(
                         const ws = workspaces[r];
                         const k = kernels[r];
                         const lay = &m.layer_descs[ve.layer_idx];
-                        try m.expert_pager.?.finishPrepareLayerExperts(handles[r], queues[r]);
+                        try m.finishPrepareLayerExperts(handles[r], queues[r]);
                         try submitBatchedMoeBody(m, ws, queues[r], k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
                         try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
                     }
                     // Kick L+1 lookahead only after all ranks have queued their layer-L MoE kernels.
                     if (do_lookahead) {
                         for (0..w) |r| {
-                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
+                            models[r].prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
                         }
                     }
                 } else {
@@ -2601,7 +2601,7 @@ fn runBatchedDecodeStepCore(
         }
     }
     for (models) |mm| {
-        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+        mm.unpinAllLayers();
     }
 }
 
