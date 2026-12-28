@@ -214,6 +214,7 @@ fn makeCommonServeOpts(
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
