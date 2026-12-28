@@ -345,14 +345,42 @@ pub fn verifyStochasticRows(
     );
 }
 
+inline fn applySoftcap(raw_v: f32, softcap: f32) f32 {
+    return if (softcap > 0.0)
+        @floatCast(std.math.tanh(@as(f64, raw_v) / @as(f64, softcap)) * @as(f64, softcap))
+    else
+        raw_v;
+}
+
+/// Greedy argmax over a row with optional softcap (matching GPU lowest-ID tie break).
+fn argmaxSoftcap(logits: []const f32, softcap: f32) u32 {
+    if (softcap <= 0.0) return spec.argmaxF32(logits);
+    var best_v: f32 = -std.math.inf(f32);
+    var best_i: u32 = 0;
+    for (logits, 0..) |raw_v, idx| {
+        const v = applySoftcap(raw_v, softcap);
+        if (idx == 0 or v > best_v) {
+            best_v = v;
+            best_i = @intCast(idx);
+        }
+    }
+    return best_i;
+}
+
 /// Greedy argmax over a row excluding `mask_token_id`.
 pub fn argmaxExcludingMask(logits: []const f32, mask_token_id: u32) u32 {
+    return argmaxSoftcapExcludingMask(logits, 0.0, mask_token_id);
+}
+
+/// Greedy argmax over a row with optional softcap, excluding `mask_token_id`.
+fn argmaxSoftcapExcludingMask(logits: []const f32, softcap: f32, mask_token_id: u32) u32 {
     var best_v: f32 = -std.math.inf(f32);
     var best_i: u32 = 0;
     var found = false;
-    for (logits, 0..) |v, idx| {
+    for (logits, 0..) |raw_v, idx| {
         const id: u32 = @intCast(idx);
         if (id == mask_token_id) continue;
+        const v = applySoftcap(raw_v, softcap);
         if (!found or v > best_v) {
             best_v = v;
             best_i = id;
@@ -484,7 +512,7 @@ pub fn proposeDraftsCpu(
                 rng,
             )
         else
-            argmaxExcludingMask(row, cfg.mask_token_id);
+            argmaxSoftcapExcludingMask(row, cfg.softcap, cfg.mask_token_id);
     }
 }
 
@@ -519,7 +547,7 @@ pub fn verifyAndCommitTwoPassCpu(
     if (!is_stoch) {
         var ver_preds: [MAX_SOLOSPEC_BLOCK]u32 = undefined;
         for (0..block_w) |row_i| {
-            ver_preds[row_i] = spec.argmaxF32(target_logits[row_i * v ..][0..v]);
+            ver_preds[row_i] = argmaxSoftcap(target_logits[row_i * v ..][0..v], cfg.softcap);
         }
         const gv = verifyGreedyDrafts(draft_tokens, ver_preds[0..block_w]);
         outcome.n_accepted = gv.n_accepted;
@@ -607,7 +635,7 @@ pub fn stepOnePassCpu(
     if (!is_stoch) {
         var ver_preds: [MAX_ONEPASS_BATCH]u32 = undefined;
         for (0..layout.verify_len) |i| {
-            ver_preds[i] = spec.argmaxF32(packed_logits[i * v ..][0..v]);
+            ver_preds[i] = argmaxSoftcap(packed_logits[i * v ..][0..v], cfg.softcap);
         }
         const oc = verifyOnePassChainGreedy(packed_toks[0..layout.verify_len], ver_preds[0..layout.verify_len], cfg.mask_token_id);
         kept = oc.kept;
@@ -662,7 +690,7 @@ pub fn stepOnePassCpu(
         if (!is_stoch) {
             var draft_ids: [MAX_ONEPASS_BATCH]u32 = undefined;
             for (0..layout.draft_len) |di| {
-                draft_ids[di] = argmaxExcludingMask(d_base[di * v ..][0..v], cfg.mask_token_id);
+                draft_ids[di] = argmaxSoftcapExcludingMask(d_base[di * v ..][0..v], cfg.softcap, cfg.mask_token_id);
             }
             var next_chain: [MAX_ONEPASS_BATCH]u32 = undefined;
             const live_tail = buildNextChainFromDropped(
@@ -807,6 +835,10 @@ test "verifyGreedyVerifyRows, argmaxExcludingMask, and SoloSpecSlotState behave 
     try std.testing.expect(!out_rej.full_accept);
 
     try std.testing.expectEqual(@as(u32, 1), argmaxExcludingMask(&.{ 0.1, 2.0, 99.0, 0.5 }, 2));
+    // With softcap=4.0, 200.0 and 500.0 both saturate to 4.0; lowest token ID wins (matching GPU).
+    try std.testing.expectEqual(@as(u32, 0), argmaxSoftcap(&.{ 200.0, 500.0, 1.0 }, 4.0));
+    try std.testing.expectEqual(@as(u32, 1), argmaxSoftcap(&.{ 200.0, 500.0, 1.0 }, 0.0));
+    try std.testing.expectEqual(@as(u32, 1), argmaxSoftcapExcludingMask(&.{ 999.0, 200.0, 500.0 }, 4.0, 0));
 
     var s1 = SoloSpecSlotState{};
     var s2 = SoloSpecSlotState{};
