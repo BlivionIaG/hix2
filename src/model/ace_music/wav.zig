@@ -155,7 +155,8 @@ pub fn parseWav(wav_bytes: []const u8) Error!WavInfo {
             } else {
                 return Error.InvalidWavFormat;
             }
-            if (block_align != @as(u16, @intCast(@as(usize, channels) * format.bytesPerSample()))) {
+            const expected_align: usize = @as(usize, channels) * format.bytesPerSample();
+            if (expected_align > std.math.maxInt(u16) or block_align != expected_align) {
                 return Error.InvalidWavHeader;
             }
             fmt_seen = true;
@@ -279,4 +280,18 @@ test "PCM16 full-scale negative sample (-32768) decodes strictly to -1.0" {
     const dec = try decodeSamplesAlloc(allocator, wav_bytes, info);
     defer allocator.free(dec);
     try std.testing.expectEqual(@as(f32, -1.0), dec[0]);
+}
+
+test "parseWav rejects overflowing block_align for >32767 PCM16 / >16383 F32 channels" {
+    const allocator = std.testing.allocator;
+    const src = [_]f32{0.0};
+    const pcm = try writeWavAlloc(allocator, &src, 16_000, 1, .pcm16);
+    defer allocator.free(pcm);
+    std.mem.writeInt(u16, pcm[22..24], 40_000, .little);
+    try std.testing.expectError(Error.InvalidWavHeader, parseWav(pcm));
+
+    const f32w = try writeWavAlloc(allocator, &src, 16_000, 1, .f32);
+    defer allocator.free(f32w);
+    std.mem.writeInt(u16, f32w[22..24], 20_000, .little);
+    try std.testing.expectError(Error.InvalidWavHeader, parseWav(f32w));
 }
