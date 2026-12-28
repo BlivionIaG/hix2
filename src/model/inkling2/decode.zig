@@ -10,6 +10,8 @@ const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const inkling2_expert_pager = @import("expert_pager.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
+const fitq2_loader = @import("fitq2_loader.zig");
 const tp_policy = @import("../../sched/tp_policy.zig");
 pub const sharding = @import("sharding.zig");
 
@@ -337,6 +339,8 @@ pub const MegaModel = struct {
     is_real_weights: bool = false,
     has_host_weights: bool = true,
     has_split_w13: bool = false,
+    source_format: fitq2_loader.Inkling2SourceFormat = .hi2blob1_legacy,
+    fitq2_k: ?fitq_loader_common.Fitq2Kernels = null,
     moe_prefill_fp16: bool = false,
     vocab_size: u32 = VOCAB_SIZE,
     padded_vocab_size: u32 = VOCAB_SIZE,
@@ -2398,4 +2402,5 @@ test "pollRingComplete detects BarrierAborted and KernelFailed statuses" {
 
 test {
     _ = sharding;
+    _ = fitq2_loader;
 }

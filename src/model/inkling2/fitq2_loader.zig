@@ -1,0 +1,2350 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the hix2 project
+//! Native `FITQ 2.0` (`fitq_manifest.json`, `tile_order: "input_major"`) detection,
+//! manifest sizing, dense/MoE/vision/DSpark-MTP weight loading, `expert_pager`
+//! offload, and `Fitq2Kernels` dispatch helpers for `Inkling-2-Mini`.
+//!
+//! Reuses shared infrastructure without duplicating codec or paging logic:
+//! - `src/loader/fitq2.zig` (manifest parser, SHA-256 verification, 15-code + `plain8` decoder)
+//! - `src/loader/fitq_loader_common.zig` (`Fitq2Source`, `Fitq2Kernels`, `SignCache`,
+//!   `ResolvedMatrixPlan`, `buildSingleMatrixDesc`, `isFitq2Path`, `fitq2DirPath`,
+//!   `headerRecordBytes`, `decodeInt8RowToF32Alloc`, `decodeExactDataToF32Alloc`)
+//! - `src/mem/expert_pager.zig` (`FitqSliceLayout`, `FitqExpertSpec`, `MoeExpertPager`)
+//! - `src/model/inkling2/sharding.zig` (`Inkling2ShardingPlan`)
+//!
+//! Mirrors `hix2#430`'s minimal `decode.zig` hook layout (`Inkling2SourceFormat` enum
+//! keeping legacy `HI2BLOB1` intact alongside `fitq2_dir`). Zero new `HIX2_*` env vars.
+
+const std = @import("std");
+const abi = @import("abi");
+const util = @import("util");
+const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
+const fitq2 = @import("../../loader/fitq2.zig");
+const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
+const model_config = @import("../../loader/model_config.zig");
+const cfg = @import("config.zig").Inkling2Config;
+const sharding = @import("sharding.zig");
+const vision = @import("vision.zig");
+
+pub const isFitq2Path = fitq_loader_common.isFitq2Path;
+pub const fitq2DirPath = fitq_loader_common.fitq2DirPath;
+pub const Fitq2Source = fitq_loader_common.Fitq2Source;
+pub const Fitq2Kernels = fitq_loader_common.Fitq2Kernels;
+pub const Fitq2CodeKernels = fitq_loader_common.Fitq2CodeKernels;
+pub const SignCache = fitq_loader_common.SignCache;
+pub const QuantBlobShard = fitq_loader_common.QuantBlobShard;
+const v2_codec_opts = fitq_loader_common.v2_codec_opts;
+
+pub const Inkling2SourceFormat = enum {
+    hi2blob1_legacy,
+    fitq2_dir,
+};
+
+pub const Inkling2MoeLayout = enum {
+    split_w1_w3_w2,
+    fused_w13_w2,
+};
+
+pub const RecordRole = enum {
+    embed,
+    lm_head,
+    dense_sharded,
+    dense_msg,
+    dense_router,
+    dense_other,
+    moe_expert,
+    vision,
+    mtp,
+    signs,
+    other,
+};
+
+pub fn detectSourceFormat(io: std.Io, path: []const u8) Inkling2SourceFormat {
+    return if (isFitq2Path(io, path)) .fitq2_dir else .hi2blob1_legacy;
+}
+
+/// Returns true iff `path` is a FITQ 2.0 directory (or `<dir>/fitq_manifest.json`)
+/// whose `config.json` declares `model_type: "inkling2_loop"`.
+pub fn isInkling2Fitq2Dir(allocator: std.mem.Allocator, io: std.Io, path: []const u8) bool {
+    if (!isFitq2Path(io, path)) return false;
+    const dir = fitq2DirPath(path);
+    const mc = (model_config.loadFromDir(allocator, io, dir) catch return false) orelse return false;
+    return mc.arch == .inkling2_loop;
+}
+
+/// Classifies an Inkling-2 FITQ 2.0 manifest record across all supported naming
+/// families (`model.language_model.*`, `model.llm.*`, short `L{l}.*`, `vis.*`,
+/// `model.visual.*`, `mtp.*`). Never drops vision or DSpark MTP records.
+pub fn classifyRecord(name: []const u8, role: []const u8) RecordRole {
+    if (std.mem.eql(u8, role, "signs")) return .signs;
+    if (std.mem.eql(u8, role, "vision") or
+        std.mem.startsWith(u8, name, "vis.") or
+        std.mem.startsWith(u8, name, "model.visual."))
+    {
+        return .vision;
+    }
+    if (std.mem.eql(u8, role, "mtp") or
+        std.mem.eql(u8, role, "drafter") or
+        std.mem.startsWith(u8, name, "mtp."))
+    {
+        return .mtp;
+    }
+    if (std.mem.eql(u8, role, "experts") or
+        std.mem.indexOf(u8, name, ".mlp.experts.") != null or
+        std.mem.indexOf(u8, name, ".moe.e") != null)
+    {
+        return .moe_expert;
+    }
+    if (std.mem.eql(u8, role, "embedding") or
+        std.mem.eql(u8, name, "embed_tokens.weight") or
+        std.mem.eql(u8, name, "model.language_model.embed_tokens.weight") or
+        std.mem.eql(u8, name, "model.llm.embed.weight"))
+    {
+        return .embed;
+    }
+    if (std.mem.eql(u8, role, "head") or
+        std.mem.eql(u8, name, "lm_head.weight") or
+        std.mem.eql(u8, name, "model.llm.unembed.weight"))
+    {
+        return .lm_head;
+    }
+    if (isShardedDenseName(name)) return .dense_sharded;
+    if (isMsgDenseName(name)) return .dense_msg;
+    if (std.mem.endsWith(u8, name, ".w_router") or std.mem.endsWith(u8, name, ".mlp.gate.weight")) {
+        return .dense_router;
+    }
+    if (std.mem.startsWith(u8, name, "L") or
+        std.mem.startsWith(u8, name, "model.language_model.") or
+        std.mem.startsWith(u8, name, "model.llm.") or
+        std.mem.eql(u8, role, "layers") or
+        std.mem.eql(u8, role, "native"))
+    {
+        return .dense_other;
+    }
+    return .other;
+}
+
+fn isShardedDenseName(name: []const u8) bool {
+    const suffixes = [_][]const u8{
+        ".w_q",
+        ".w_k",
+        ".w_v",
+        ".w_gate",
+        ".w_rel",
+        ".w_sink",
+        ".w_o",
+        ".w_dyn_k",
+        ".w_dyn_v",
+        ".self_attn.q_proj.linear.weight",
+        ".self_attn.k_proj.linear.weight",
+        ".self_attn.v_proj.linear.weight",
+        ".self_attn.o_proj.linear.weight",
+        ".self_attn.o_proj.gate_proj.weight",
+        ".self_attn.relative_position_bias.linear.weight",
+        ".self_attn.sink_proj.weight",
+        ".self_attn.k_proj.sconv.weight_proj.weight",
+        ".self_attn.v_proj.sconv.weight_proj.weight",
+        ".attn.wq_du.weight",
+        ".attn.wk_dv.weight",
+        ".attn.wv_dv.weight",
+        ".attn.wo_ud.weight",
+        ".attn.gate_attn.weight",
+        ".attn.wr_du.weight",
+        ".attn.attn_sink_proj.weight",
+        ".attn.k_sconv.weight_proj",
+        ".attn.v_sconv.weight_proj",
+    };
+    for (suffixes) |sfx| {
+        if (std.mem.endsWith(u8, name, sfx)) return true;
+    }
+    return false;
+}
+
+fn isMsgDenseName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, "_msg_wd") or
+        std.mem.endsWith(u8, name, "_msg_wf") or
+        std.mem.endsWith(u8, name, "_msg_wg") or
+        std.mem.indexOf(u8, name, "_message_gate.") != null;
+}
+
+/// Header-derived VRAM sizing summary matching `src/cli/serve.zig`'s `Inkling2PackSizing`.
+pub const Fitq2PackSizing = struct {
+    has_pack: bool = false,
+    payload_bytes: u64 = 0,
+    vis_bytes: u64 = 0,
+    mtp_bytes: u64 = 0,
+    embed_bytes: u64 = 0,
+    lm_head_bytes: u64 = 0,
+    sharded_dense_bytes: u64 = 0,
+    replicated_other_bytes: u64 = 0,
+    hi2_bytes: u64 = 0,
+    dense_i8_bytes: u64 = 0,
+    has_dspark: bool = false,
+    has_vision: bool = false,
+    is_single_copy: bool = true,
+    num_vision_records: usize = 0,
+    num_mtp_records: usize = 0,
+    num_expert_records: usize = 0,
+};
+
+/// Computes `Fitq2PackSizing` purely from the parsed `fitq_manifest.json` header
+/// (zero shard payload reads), preserving all vision and DSpark MTP bytes.
+pub fn readPackSizingFromHead(head: *const fitq2.Head, tp_world: u32) Fitq2PackSizing {
+    const w64: u64 = @max(@as(u64, 1), tp_world);
+    var sz: Fitq2PackSizing = .{
+        .has_pack = true,
+        .is_single_copy = true,
+    };
+    for (head.records) |*rec| {
+        const b = fitq_loader_common.headerRecordBytes(rec);
+        sz.payload_bytes +|= b;
+        switch (classifyRecord(rec.name, rec.role)) {
+            .vision => {
+                sz.vis_bytes +|= b;
+                sz.has_vision = true;
+                sz.num_vision_records += 1;
+            },
+            .mtp => {
+                sz.mtp_bytes +|= b;
+                sz.has_dspark = true;
+                sz.num_mtp_records += 1;
+            },
+            .moe_expert => {
+                sz.hi2_bytes +|= b;
+                sz.num_expert_records += 1;
+            },
+            .embed => sz.embed_bytes +|= b,
+            .lm_head => sz.lm_head_bytes +|= b,
+            .dense_sharded => {
+                sz.sharded_dense_bytes +|= b;
+                if (rec.kind == .exact or rec.kind == .int8row) {
+                    const rows: u64 = if (rec.rank >= 1) rec.shape[0] else 1;
+                    const cols: u64 = if (rec.rank >= 2) rec.shape[1] else 1;
+                    const tot_i8 = std.mem.alignForward(u64, rows * cols, 64) +
+                        std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
+                    sz.dense_i8_bytes +|= (tot_i8 + w64 - 1) / w64 + 4096;
+                }
+            },
+            .dense_msg => {
+                sz.replicated_other_bytes +|= b;
+                if (rec.kind == .exact or rec.kind == .int8row) {
+                    const rows: u64 = if (rec.rank >= 1) rec.shape[0] else 1;
+                    const cols: u64 = if (rec.rank >= 2) rec.shape[1] else 1;
+                    sz.dense_i8_bytes +|= std.mem.alignForward(u64, rows * cols, 64) +
+                        std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
+                }
+            },
+            .dense_router => {
+                sz.replicated_other_bytes +|= b;
+                sz.dense_i8_bytes +|= std.mem.alignForward(u64, b / 2, 64) + 64;
+            },
+            .dense_other, .signs, .other => sz.replicated_other_bytes +|= b,
+        }
+    }
+    return sz;
+}
+
+pub fn readPackSizing(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fitq2_path: []const u8,
+    tp_world: u32,
+) !Fitq2PackSizing {
+    var opened = try fitq_loader_common.openFitq2HeaderAndConfig(allocator, io, fitq2_path, .inkling2_loop);
+    defer opened.hdr.deinit();
+    return readPackSizingFromHead(&opened.hdr.head, tp_world);
+}
+
+// ---------------------------------------------------------------------------
+// Dense Matrix & Tensor Uploaders
+// ---------------------------------------------------------------------------
+
+pub const Fitq2Mat = struct {
+    desc: abi.Hix2FitqDesc = std.mem.zeroes(abi.Hix2FitqDesc),
+    f16_va: u64 = 0,
+    f32_va: u64 = 0,
+
+    pub fn isFitq2(self: Fitq2Mat) bool {
+        return (self.desc.flags & abi.HIX2_FITQ_FLAG_V2) != 0;
+    }
+
+    pub fn hasDesc(self: Fitq2Mat) bool {
+        return self.desc.qdata_va != 0;
+    }
+};
+
+pub fn estimateRecordVramBytes(rec: *const fitq2.Record) u64 {
+    return switch (rec.kind) {
+        .exact => blk: {
+            var elems: u64 = 1;
+            for (rec.shapeSlice()) |d| elems *= @intCast(d);
+            break :blk elems * 2 + 256;
+        },
+        .int8row => @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) * 2 + 256,
+        .@"packed", .plain8 => fitq_loader_common.headerRecordBytes(rec) + 512,
+        .signs => fitq_loader_common.headerRecordBytes(rec) + 128,
+        .packedrow => fitq_loader_common.headerRecordBytes(rec) + 256,
+    };
+}
+
+fn checkRecordShape2D(rec: *const fitq2.Record, expect_rows: usize, expect_cols: usize) !void {
+    if (rec.rank != 2 or rec.shape[0] != expect_rows or rec.shape[1] != expect_cols) {
+        return error.InvalidFitqShape;
+    }
+}
+
+fn checkRotationLimits(rec: *const fitq2.Record) !void {
+    if (rec.rot_in > v2_codec_opts.max_rot_in or rec.rot_out > v2_codec_opts.max_rot_out) {
+        return error.UnsupportedFitqRotation;
+    }
+}
+
+/// Uploads a 2D matrix from a `Fitq2Source`, preserving packed/plain8 records as
+/// `abi.Hix2FitqDesc` (with `SignCache` deduplication and optional TP sharding).
+/// Exact / `int8row` records upload as FP16 by default, or re-encode to `plain8`
+/// `Hix2FitqDesc` when `force_desc` is true.
+pub fn uploadFitq2Mat(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const Fitq2Source,
+    sign_cache: *SignCache,
+    name: []const u8,
+    expect_rows: usize,
+    expect_cols: usize,
+    shard: QuantBlobShard,
+    force_desc: bool,
+) !Fitq2Mat {
+    const rec = try src.head.index().lookup(name, null);
+    try checkRecordShape2D(rec, expect_rows, expect_cols);
+    const meta = src.metaFromRecord(rec);
+    switch (rec.kind) {
+        .@"packed", .plain8 => {
+            try checkRotationLimits(rec);
+            const desc = try fitq_loader_common.buildSingleMatrixDesc(
+                Fitq2Source,
+                allocator,
+                device,
+                arena,
+                src,
+                sign_cache,
+                v2_codec_opts,
+                meta,
+                shard,
+                null,
+            );
+            return .{ .desc = desc };
+        },
+        .exact, .int8row => {
+            if (force_desc) {
+                const desc = try fitq_loader_common.buildSingleMatrixDesc(
+                    Fitq2Source,
+                    allocator,
+                    device,
+                    arena,
+                    src,
+                    sign_cache,
+                    v2_codec_opts,
+                    meta,
+                    shard,
+                    null,
+                );
+                return .{ .desc = desc };
+            }
+            const f32_full = try src.decodeToF32Alloc(allocator, name);
+            defer allocator.free(f32_full);
+            var r_lo: usize = 0;
+            var r_cnt: usize = expect_rows;
+            var k_lo: usize = 0;
+            var k_cnt: usize = expect_cols;
+            switch (shard) {
+                .full, .expert_shard => {},
+                .row_shard => |rs| {
+                    if (rs.row_lo + rs.row_count > expect_rows) return error.InvalidRowSlice;
+                    r_lo = rs.row_lo;
+                    r_cnt = rs.row_count;
+                },
+                .k_shard => |ks| {
+                    if (ks.k_lo + ks.k_slice > expect_cols) return error.InvalidKSlice;
+                    k_lo = ks.k_lo;
+                    k_cnt = ks.k_slice;
+                },
+                else => return error.InvalidRowSlice,
+            }
+            const out_f16 = try allocator.alloc(u16, r_cnt * k_cnt);
+            defer allocator.free(out_f16);
+            for (0..r_cnt) |ri| {
+                const src_row = f32_full[(r_lo + ri) * expect_cols + k_lo ..][0..k_cnt];
+                for (src_row, 0..) |v, col| {
+                    out_f16[ri * k_cnt + col] = @bitCast(@as(f16, @floatCast(v)));
+                }
+            }
+            const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(out_f16), 64);
+            return .{ .f16_va = sl.va };
+        },
+        else => return error.UnsupportedFitqMatrixKind,
+    }
+}
+
+/// Uploads any FITQ 2.0 record (exact, `int8row`, `plain8`, or packed) decoded to FP16.
+pub fn uploadFitq2F16Tensor(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const Fitq2Source,
+    name: []const u8,
+    expect_elems: usize,
+) !arena_mod.VramSlice {
+    const f32_vals = try src.decodeToF32Alloc(allocator, name);
+    defer allocator.free(f32_vals);
+    if (f32_vals.len != expect_elems) return error.InvalidFitqShape;
+    const f16_vals = try allocator.alloc(u16, expect_elems);
+    defer allocator.free(f16_vals);
+    for (f32_vals, 0..) |v, i| f16_vals[i] = @bitCast(@as(f16, @floatCast(v)));
+    return try arena.allocUpload(device, std.mem.sliceAsBytes(f16_vals), 64);
+}
+
+/// Uploads any FITQ 2.0 record (exact, `int8row`, `plain8`, or packed) decoded to FP32.
+pub fn uploadFitq2F32Tensor(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const Fitq2Source,
+    name: []const u8,
+    expect_elems: usize,
+) !arena_mod.VramSlice {
+    const f32_vals = try src.decodeToF32Alloc(allocator, name);
+    defer allocator.free(f32_vals);
+    if (f32_vals.len != expect_elems) return error.InvalidFitqShape;
+    return try arena.allocUpload(device, std.mem.sliceAsBytes(f32_vals), 64);
+}
+
+pub fn findLayerTensor(
+    idx: fitq2.Index,
+    layer_idx: usize,
+    short_sfx: []const u8,
+    lm_sfx: []const u8,
+    llm_sfx: ?[]const u8,
+) ![]const u8 {
+    var b0: [192]u8 = undefined;
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    const c0 = try std.fmt.bufPrint(&b0, "L{d}.{s}", .{ layer_idx, short_sfx });
+    const c1 = try std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.{s}", .{ layer_idx, lm_sfx });
+    const c2: ?[]const u8 = if (llm_sfx) |ls|
+        try std.fmt.bufPrint(&b2, "model.llm.layers.{d}.{s}", .{ layer_idx, ls })
+    else
+        null;
+    return try fitq_loader_common.findFirstRecordName(idx, &.{ c0, c1, c2 });
+}
+
+// ---------------------------------------------------------------------------
+// Dense Layer Loading (TP=1/2/4/8 via Inkling2ShardingPlan)
+// ---------------------------------------------------------------------------
+
+pub const Inkling2Fitq2GlobalWeights = struct {
+    embed_tokens: Fitq2Mat,
+    embed_norm_va: u64,
+    norm_va: u64,
+    final_ar_q_va: u64,
+    lm_head: Fitq2Mat,
+    msg_queries_va: u64 = 0,
+};
+
+pub const Inkling2Fitq2LayerWeights = struct {
+    is_sliding: bool,
+    is_loop: bool,
+    attn_ar_q_va: u64,
+    mlp_ar_q_va: u64,
+    attn_norm_w_va: u64,
+    post_attn_norm_w_va: u64,
+    w_q: Fitq2Mat,
+    w_k: Fitq2Mat,
+    w_v: Fitq2Mat,
+    w_gate: Fitq2Mat,
+    w_rel: Fitq2Mat,
+    w_sink: Fitq2Mat,
+    w_o: Fitq2Mat,
+    w_dyn_k: ?Fitq2Mat = null,
+    w_dyn_v: ?Fitq2Mat = null,
+    qkv_msg_wd: ?Fitq2Mat = null,
+    qkv_msg_wf: ?Fitq2Mat = null,
+    qkv_msg_wg: ?Fitq2Mat = null,
+    mlp_msg_wd: ?Fitq2Mat = null,
+    mlp_msg_wf: ?Fitq2Mat = null,
+    mlp_msg_wg: ?Fitq2Mat = null,
+    q_scale_va: u64,
+    rel_scale_va: u64,
+    rel_proj_t_va: u64,
+    k_conv_w_va: u64,
+    v_conv_w_va: u64,
+    post_attn_conv_w_va: u64,
+    post_mlp_conv_w_va: u64,
+    w_router_va: u64,
+    router_bias_va: u64,
+    moe_layout: Inkling2MoeLayout = .split_w1_w3_w2,
+    w1_descs_va: u64 = 0,
+    w3_descs_va: u64 = 0,
+    w2_descs_va: u64 = 0,
+    has_fitq2_dense: bool = false,
+    has_fitq2_moe: bool = false,
+};
+
+pub fn loadGlobals(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const Fitq2Source,
+    sign_cache: *SignCache,
+    mc: *const model_config.ModelConfig,
+    sh: sharding.Inkling2ShardingPlan,
+    force_dense_desc: bool,
+) !Inkling2Fitq2GlobalWeights {
+    const idx = src.head.index();
+    const H: usize = @intCast(mc.hidden_size);
+    const emb_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "embed_tokens.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.llm.embed.weight",
+    });
+    const emb_rec = try idx.lookup(emb_name, null);
+    if (emb_rec.rank != 2 or emb_rec.shape[1] != H) return error.InvalidFitqShape;
+    const emb = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, emb_name, emb_rec.shape[0], H, .full, false);
+
+    const emb_norm_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "embed_norm.weight",
+        "model.language_model.embed_tokens.embed_norm.weight",
+        "model.llm.embed_norm.weight",
+    });
+    const norm_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "norm.weight",
+        "model.language_model.norm.weight",
+        "model.llm.norm.weight",
+    });
+    const far_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "final_ar_q",
+        "model.language_model.final_input.query",
+        "model.llm.attn_res.output_query",
+    });
+    const lm_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "lm_head.weight",
+        "model.llm.unembed.weight",
+    });
+    const lm_rec = try idx.lookup(lm_name, null);
+    if (lm_rec.rank != 2 or lm_rec.shape[1] != H) return error.InvalidFitqShape;
+    const lm_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .row_shard = .{ .row_lo = sh.vocabStart(), .row_count = sh.vocabLocal() } }
+    else
+        .full;
+    const lm_head = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, lm_name, lm_rec.shape[0], H, lm_shard, force_dense_desc);
+
+    var msg_q_va: u64 = 0;
+    if (fitq_loader_common.findFirstRecordName(idx, &.{
+        "msg_queries",
+        "model.language_model.message_input.query",
+        "model.llm.middle_cycle_cross_pass_queries",
+    })) |mq_name| {
+        const mq_rec = try idx.lookup(mq_name, null);
+        var elems: usize = 1;
+        for (mq_rec.shapeSlice()) |d| elems *= d;
+        msg_q_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, mq_name, elems)).va;
+    } else |_| {}
+
+    return .{
+        .embed_tokens = emb,
+        .embed_norm_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, emb_norm_name, H)).va,
+        .norm_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, norm_name, H)).va,
+        .final_ar_q_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, far_name, H)).va,
+        .lm_head = lm_head,
+        .msg_queries_va = msg_q_va,
+    };
+}
+
+/// Loads all dense attention/norm/conv/message-gate/router tensors for one Inkling-2
+/// layer from a FITQ 2.0 container with TP=1/2/4/8 sharding.
+pub fn loadDenseLayer(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const Fitq2Source,
+    sign_cache: *SignCache,
+    mc: *const model_config.ModelConfig,
+    sh: sharding.Inkling2ShardingPlan,
+    layer_idx: usize,
+    force_dense_desc: bool,
+) !Inkling2Fitq2LayerWeights {
+    const idx = src.head.index();
+    const H: usize = @intCast(mc.hidden_size);
+    const nh_glob: u32 = mc.num_attention_heads;
+    const nkv_glob: u32 = mc.num_key_value_heads;
+    const D: u32 = mc.head_dim;
+    const d_rel: u32 = mc.d_rel;
+    const rel_extent: usize = @intCast(mc.rel_extent);
+    const q_ch_glob: usize = @as(usize, nh_glob) * D;
+    const kv_ch_glob: usize = @as(usize, nkv_glob) * D;
+    const nh_loc: u32 = sh.numHeadsLocal();
+    const nkv_loc: u32 = sh.numKvHeadsLocal();
+    const q_ch_loc: u32 = nh_loc * D;
+    const kv_ch_loc: u32 = nkv_loc * D;
+    const n_exp: usize = @intCast(mc.n_routed_experts);
+    const sconv_k: usize = @intCast(mc.sconv_kernel_size);
+    const is_sliding = mc.isSlidingLayer(@intCast(layer_idx));
+    const is_loop = mc.isLoopLayer(@intCast(layer_idx));
+    const g_ar: usize = if (is_sliding) 1 else 3;
+
+    const q_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .row_shard = .{ .row_lo = sh.tp_rank * q_ch_loc, .row_count = q_ch_loc } }
+    else
+        .full;
+    const kv_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .row_shard = .{ .row_lo = sh.tp_rank * kv_ch_loc, .row_count = kv_ch_loc } }
+    else
+        .full;
+    const rel_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .row_shard = .{ .row_lo = sh.tp_rank * nh_loc * d_rel, .row_count = nh_loc * d_rel } }
+    else
+        .full;
+    const o_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .k_shard = .{ .k_lo = sh.tp_rank * q_ch_loc, .k_slice = q_ch_loc } }
+    else
+        .full;
+    const sink_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .row_shard = .{ .row_lo = sh.tp_rank * nh_loc, .row_count = nh_loc } }
+    else
+        .full;
+
+    const w_q = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_q", "self_attn.q_proj.linear.weight", "attn.wq_du.weight"), q_ch_glob, H, q_shard, force_dense_desc);
+    const w_k = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_k", "self_attn.k_proj.linear.weight", "attn.wk_dv.weight"), kv_ch_glob, H, kv_shard, force_dense_desc);
+    const w_v = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_v", "self_attn.v_proj.linear.weight", "attn.wv_dv.weight"), kv_ch_glob, H, kv_shard, force_dense_desc);
+    const w_gate = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_gate", "self_attn.o_proj.gate_proj.weight", "attn.gate_attn.weight"), q_ch_glob, H, q_shard, force_dense_desc);
+    const w_rel = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_rel", "self_attn.relative_position_bias.linear.weight", "attn.wr_du.weight"), @as(usize, nh_glob) * d_rel, H, rel_shard, force_dense_desc);
+    const w_sink = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_sink", "self_attn.sink_proj.weight", "attn.attn_sink_proj.weight"), nh_glob, H, sink_shard, false);
+    const w_o = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_o", "self_attn.o_proj.linear.weight", "attn.wo_ud.weight"), H, q_ch_glob, o_shard, force_dense_desc);
+
+    var w_dyn_k: ?Fitq2Mat = null;
+    var w_dyn_v: ?Fitq2Mat = null;
+    if (!is_sliding) {
+        const dyn_shard: QuantBlobShard = if (sh.tp_world > 1)
+            .{ .row_shard = .{ .row_lo = sh.tp_rank * nkv_loc * 4, .row_count = nkv_loc * 4 } }
+        else
+            .full;
+        w_dyn_k = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_dyn_k", "self_attn.k_proj.sconv.weight_proj.weight", "attn.k_sconv.weight_proj"), @as(usize, nkv_glob) * 4, H, dyn_shard, false);
+        w_dyn_v = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, try findLayerTensor(idx, layer_idx, "w_dyn_v", "self_attn.v_proj.sconv.weight_proj.weight", "attn.v_sconv.weight_proj"), @as(usize, nkv_glob) * 4, H, dyn_shard, false);
+    }
+
+    var qkv_msg_wd: ?Fitq2Mat = null;
+    var qkv_msg_wf: ?Fitq2Mat = null;
+    var qkv_msg_wg: ?Fitq2Mat = null;
+    var mlp_msg_wd: ?Fitq2Mat = null;
+    var mlp_msg_wf: ?Fitq2Mat = null;
+    var mlp_msg_wg: ?Fitq2Mat = null;
+    if (is_loop) {
+        const gr: usize = @intCast(mc.loop_gate_rank);
+        if (findLayerTensor(idx, layer_idx, "qkv_msg_wd", "q_message_gate.down_proj.weight", null)) |nm| {
+            qkv_msg_wd = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, 3 * gr, 2 * H, .full, false);
+        } else |_| {}
+        if (findLayerTensor(idx, layer_idx, "qkv_msg_wf", "q_message_gate.forget_gate_proj.weight", null)) |nm| {
+            qkv_msg_wf = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, 3 * H, gr, .full, false);
+        } else |_| {}
+        if (findLayerTensor(idx, layer_idx, "qkv_msg_wg", "q_message_gate.message_gate_proj.weight", null)) |nm| {
+            qkv_msg_wg = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, 3 * H, gr, .full, false);
+        } else |_| {}
+        if (findLayerTensor(idx, layer_idx, "mlp_msg_wd", "mlp_message_gate.down_proj.weight", null)) |nm| {
+            mlp_msg_wd = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, gr, 2 * H, .full, false);
+        } else |_| {}
+        if (findLayerTensor(idx, layer_idx, "mlp_msg_wf", "mlp_message_gate.forget_gate_proj.weight", null)) |nm| {
+            mlp_msg_wf = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, H, gr, .full, false);
+        } else |_| {}
+        if (findLayerTensor(idx, layer_idx, "mlp_msg_wg", "mlp_message_gate.message_gate_proj.weight", null)) |nm| {
+            mlp_msg_wg = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, H, gr, .full, false);
+        } else |_| {}
+    }
+
+    const attn_ar_q_va: u64 = if (findLayerTensor(idx, layer_idx, "attn_ar_q", "attention_input.query", "attn_res.attn_query")) |nm|
+        (try uploadFitq2F32Tensor(allocator, device, arena, src, nm, g_ar * H)).va
+    else |_| blk_z: {
+        if (layer_idx != 0) return error.MissingFitqTensor;
+        const z = try allocator.alloc(f32, H);
+        defer allocator.free(z);
+        @memset(z, 0.0);
+        break :blk_z (try arena.allocUpload(device, std.mem.sliceAsBytes(z), 64)).va;
+    };
+    const mlp_ar_q_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "mlp_ar_q", "mlp_input.query", "attn_res.mlp_query"), H)).va;
+    const attn_norm_w_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "attn_norm_w", if (is_sliding) "input_layernorm.weight" else "q_input_layernorm.weight", if (is_sliding) "attn_norm.weight" else "q_input_norm.weight"), g_ar * H)).va;
+    const post_attn_norm_w_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "post_attn_norm_w", "post_attention_layernorm.weight", "mlp_norm.weight"), H)).va;
+    const q_scale_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "q_scale", "self_attn.q_proj.norm.scale", "attn.q_l2_clip.scale"), q_ch_glob)).va;
+    const rel_scale_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "rel_scale", "self_attn.relative_position_bias.norm.scale", "attn.rel_l2_clip.scale"), @as(usize, nh_glob) * d_rel)).va;
+    const rel_proj_t_va = (try uploadFitq2F16Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "rel_proj_t", "self_attn.relative_position_bias.proj", "attn.rel_logits_proj.proj"), rel_extent * d_rel)).va;
+    const k_conv_w_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "k_conv_w", if (is_sliding) "self_attn.k_proj.sconv.conv1d.weight" else "self_attn.k_proj.sconv.static_weight", if (is_sliding) "attn.k_sconv.weight" else "attn.k_sconv.static_w"), sconv_k * kv_ch_glob)).va;
+    const v_conv_w_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "v_conv_w", if (is_sliding) "self_attn.v_proj.sconv.conv1d.weight" else "self_attn.v_proj.sconv.static_weight", if (is_sliding) "attn.v_sconv.weight" else "attn.v_sconv.static_w"), sconv_k * kv_ch_glob)).va;
+    const post_attn_conv_w_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "post_attn_conv_w", "post_attention_convolution.conv1d.weight", "attn_sconv.weight"), sconv_k * H)).va;
+    const post_mlp_conv_w_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "post_mlp_conv_w", "post_mlp_convolution.conv1d.weight", "mlp_sconv.weight"), sconv_k * H)).va;
+    const w_router_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "w_router", "mlp.gate.weight", "mlp.gate.weight"), n_exp * H)).va;
+    const router_bias_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "router_bias", "mlp.gate.e_score_correction_bias", "mlp.gate.bias"), n_exp)).va;
+
+    const has_f2 = w_q.isFitq2() or w_k.isFitq2() or w_v.isFitq2() or
+        w_gate.isFitq2() or w_rel.isFitq2() or w_o.isFitq2();
+
+    return .{
+        .is_sliding = is_sliding,
+        .is_loop = is_loop,
+        .attn_ar_q_va = attn_ar_q_va,
+        .mlp_ar_q_va = mlp_ar_q_va,
+        .attn_norm_w_va = attn_norm_w_va,
+        .post_attn_norm_w_va = post_attn_norm_w_va,
+        .w_q = w_q,
+        .w_k = w_k,
+        .w_v = w_v,
+        .w_gate = w_gate,
+        .w_rel = w_rel,
+        .w_sink = w_sink,
+        .w_o = w_o,
+        .w_dyn_k = w_dyn_k,
+        .w_dyn_v = w_dyn_v,
+        .qkv_msg_wd = qkv_msg_wd,
+        .qkv_msg_wf = qkv_msg_wf,
+        .qkv_msg_wg = qkv_msg_wg,
+        .mlp_msg_wd = mlp_msg_wd,
+        .mlp_msg_wf = mlp_msg_wf,
+        .mlp_msg_wg = mlp_msg_wg,
+        .q_scale_va = q_scale_va,
+        .rel_scale_va = rel_scale_va,
+        .rel_proj_t_va = rel_proj_t_va,
+        .k_conv_w_va = k_conv_w_va,
+        .v_conv_w_va = v_conv_w_va,
+        .post_attn_conv_w_va = post_attn_conv_w_va,
+        .post_mlp_conv_w_va = post_mlp_conv_w_va,
+        .w_router_va = w_router_va,
+        .router_bias_va = router_bias_va,
+        .has_fitq2_dense = has_f2,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// MoE Routed Experts: Resident + Offload (expert_pager.MoeExpertPager)
+// ---------------------------------------------------------------------------
+
+pub const ExpertRecordNames = struct {
+    layout: Inkling2MoeLayout,
+    w1_or_w13: []const u8,
+    w3: ?[]const u8 = null,
+    w2: []const u8,
+};
+
+pub fn resolveExpertRecordNames(idx: fitq2.Index, layer_idx: usize, expert_idx: usize) !ExpertRecordNames {
+    var b0: [192]u8 = undefined;
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    var b3: [256]u8 = undefined;
+
+    const w2 = try fitq_loader_common.findFirstRecordName(idx, &.{
+        try std.fmt.bufPrint(&b0, "L{d}.moe.e{d}.w2", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.mlp.experts.e{d}.w2.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b2, "model.language_model.layers.{d}.mlp.experts.e{d}.down_proj.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b3, "model.llm.layers.{d}.mlp.experts.e{d}.w2.weight", .{ layer_idx, expert_idx }),
+    });
+
+    if (fitq_loader_common.findFirstRecordName(idx, &.{
+        try std.fmt.bufPrint(&b0, "L{d}.moe.e{d}.w13", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.mlp.experts.e{d}.w13.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b2, "model.language_model.layers.{d}.mlp.experts.e{d}.gate_up_proj.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b3, "model.llm.layers.{d}.mlp.experts.e{d}.w13.weight", .{ layer_idx, expert_idx }),
+    })) |w13| {
+        return .{ .layout = .fused_w13_w2, .w1_or_w13 = w13, .w3 = null, .w2 = w2 };
+    } else |_| {}
+
+    const w1 = try fitq_loader_common.findFirstRecordName(idx, &.{
+        try std.fmt.bufPrint(&b0, "L{d}.moe.e{d}.w1", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.mlp.experts.e{d}.w1.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b2, "model.language_model.layers.{d}.mlp.experts.e{d}.gate_proj.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b3, "model.llm.layers.{d}.mlp.experts.e{d}.w1.weight", .{ layer_idx, expert_idx }),
+    });
+    const w3 = try fitq_loader_common.findFirstRecordName(idx, &.{
+        try std.fmt.bufPrint(&b0, "L{d}.moe.e{d}.w3", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.mlp.experts.e{d}.w3.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b2, "model.language_model.layers.{d}.mlp.experts.e{d}.up_proj.weight", .{ layer_idx, expert_idx }),
+        try std.fmt.bufPrint(&b3, "model.llm.layers.{d}.mlp.experts.e{d}.w3.weight", .{ layer_idx, expert_idx }),
+    });
+    return .{ .layout = .split_w1_w3_w2, .w1_or_w13 = w1, .w3 = w3, .w2 = w2 };
+}
+
+pub const ResidentExpertDescs = struct {
+    layout: Inkling2MoeLayout,
+    w1_or_w13_va: u64,
+    w3_va: u64 = 0,
+    w2_va: u64,
+    n_experts: usize,
+};
+
+/// Uploads all routed experts for one layer into `arena` as `abi.Hix2FitqDesc`
+/// descriptor tables (`w1`/`w13`, optional `w3`, `w2`) with TP=1/2/4/8 sharding.
+pub fn loadLayerExpertsResident(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const Fitq2Source,
+    sign_cache: *SignCache,
+    mc: *const model_config.ModelConfig,
+    sh: sharding.Inkling2ShardingPlan,
+    layer_idx: usize,
+) !ResidentExpertDescs {
+    const idx = src.head.index();
+    const n_exp: usize = @intCast(mc.n_routed_experts);
+    const inter_glob: u32 = mc.intermediate_size;
+    const inter_loc: u32 = sh.interLocal();
+    const H: usize = @intCast(mc.hidden_size);
+
+    const w13_descs = try allocator.alloc(abi.Hix2FitqDesc, n_exp);
+    defer allocator.free(w13_descs);
+    const w2_descs = try allocator.alloc(abi.Hix2FitqDesc, n_exp);
+    defer allocator.free(w2_descs);
+    var w3_descs_opt: ?[]abi.Hix2FitqDesc = null;
+    defer if (w3_descs_opt) |d| allocator.free(d);
+
+    var layout: Inkling2MoeLayout = .fused_w13_w2;
+    const w1_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .row_shard = .{ .row_lo = sh.tp_rank * inter_loc, .row_count = inter_loc } }
+    else
+        .full;
+    const w13_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .split_half_row_shard = .{ .half_rows = inter_glob, .part_off = sh.tp_rank * inter_loc, .part_len = inter_loc } }
+    else
+        .full;
+    const w2_shard: QuantBlobShard = if (sh.tp_world > 1)
+        .{ .k_shard = .{ .k_lo = sh.tp_rank * inter_loc, .k_slice = inter_loc } }
+    else
+        .full;
+
+    for (0..n_exp) |e| {
+        const names = try resolveExpertRecordNames(idx, layer_idx, e);
+        if (e == 0) {
+            layout = names.layout;
+            if (layout == .split_w1_w3_w2) {
+                w3_descs_opt = try allocator.alloc(abi.Hix2FitqDesc, n_exp);
+            }
+        } else if (names.layout != layout) {
+            return error.IncompatibleMoeLayout;
+        }
+        if (layout == .fused_w13_w2) {
+            const m13 = try src.lookupMeta(names.w1_or_w13);
+            if (m13.shape[0] != 2 * @as(usize, inter_glob) or m13.shape[1] != H) return error.InvalidFitqShape;
+            w13_descs[e] = try fitq_loader_common.buildSingleMatrixDesc(Fitq2Source, allocator, device, arena, src, sign_cache, v2_codec_opts, m13, w13_shard, null);
+        } else {
+            const m1 = try src.lookupMeta(names.w1_or_w13);
+            const m3 = try src.lookupMeta(names.w3.?);
+            if (m1.shape[0] != inter_glob or m1.shape[1] != H) return error.InvalidFitqShape;
+            if (m3.shape[0] != inter_glob or m3.shape[1] != H) return error.InvalidFitqShape;
+            w13_descs[e] = try fitq_loader_common.buildSingleMatrixDesc(Fitq2Source, allocator, device, arena, src, sign_cache, v2_codec_opts, m1, w1_shard, null);
+            w3_descs_opt.?[e] = try fitq_loader_common.buildSingleMatrixDesc(Fitq2Source, allocator, device, arena, src, sign_cache, v2_codec_opts, m3, w1_shard, null);
+        }
+        const m2 = try src.lookupMeta(names.w2);
+        if (m2.shape[0] != H or m2.shape[1] != inter_glob) return error.InvalidFitqShape;
+        w2_descs[e] = try fitq_loader_common.buildSingleMatrixDesc(Fitq2Source, allocator, device, arena, src, sign_cache, v2_codec_opts, m2, w2_shard, null);
+    }
+
+    const w1_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(w13_descs), 64)).va;
+    const w3_va: u64 = if (w3_descs_opt) |d3| (try arena.allocUpload(device, std.mem.sliceAsBytes(d3), 64)).va else 0;
+    const w2_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(w2_descs), 64)).va;
+    return .{
+        .layout = layout,
+        .w1_or_w13_va = w1_va,
+        .w3_va = w3_va,
+        .w2_va = w2_va,
+        .n_experts = n_exp,
+    };
+}
+
+/// Combined `[w1; w3]` FITQ 2.0 slice owned buffers, suitable for `expert_pager.FitqExpertSpec`.
+pub const CombinedW13Buffers = struct {
+    qdata: []u8,
+    eff_scale: []f32,
+    out_signs: []u32,
+    sign_in: []u32,
+    r_total: u32,
+    k_cols: u32,
+    code: u32,
+    rot_in: u32,
+    rot_out: u32,
+    flags: u32,
+    unit_bits: u32,
+
+    pub fn deinit(self: *CombinedW13Buffers, allocator: std.mem.Allocator) void {
+        allocator.free(self.qdata);
+        allocator.free(self.eff_scale);
+        if (self.out_signs.len > 0) allocator.free(self.out_signs);
+        if (self.sign_in.len > 0) allocator.free(self.sign_in);
+    }
+};
+
+/// Combines compatible split `w1` + `w3` resolved plans into one fused `w13` buffer
+/// honoring `input_major` (`[k_tile][r_tile][W]`) vs row-major (`[r_tile][k_tile][W]`)
+/// tile order and LSB-first `out_signs` bit concatenation.
+pub fn combineSplitW1W3IntoW13(
+    allocator: std.mem.Allocator,
+    p1: *const fitq_loader_common.ResolvedMatrixPlan,
+    p3: *const fitq_loader_common.ResolvedMatrixPlan,
+    sign_in_words: []const u32,
+) !CombinedW13Buffers {
+    if (p1.code_id != p3.code_id or
+        p1.k_out != p3.k_out or
+        p1.rot_in != p3.rot_in or
+        p1.rot_out != p3.rot_out or
+        p1.flags != p3.flags or
+        p1.unit_bits != p3.unit_bits or
+        p1.input_major != p3.input_major or
+        p1.w_words != p3.w_words)
+    {
+        return error.IncompatibleSplitW1W3;
+    }
+    if ((p1.r_out % 16) != 0 or (p3.r_out % 16) != 0) return error.InvalidFitqShape;
+    const r_tot: u32 = p1.r_out + p3.r_out;
+    const k_out: u32 = p1.k_out;
+    const q1 = try allocator.alloc(u8, p1.qdataLen());
+    defer allocator.free(q1);
+    try p1.copyQdataBytes(q1);
+    const q3 = try allocator.alloc(u8, p3.qdataLen());
+    defer allocator.free(q3);
+    try p3.copyQdataBytes(q3);
+
+    const q_merged = try allocator.alloc(u8, q1.len + q3.len);
+    errdefer allocator.free(q_merged);
+    if (p1.code_id == p1.plain8_code_id or !p1.input_major) {
+        @memcpy(q_merged[0..q1.len], q1);
+        @memcpy(q_merged[q1.len..], q3);
+    } else {
+        const tile_bytes = p1.w_words * 4;
+        const k_tiles: usize = k_out / 16;
+        const r1_bytes: usize = (@as(usize, p1.r_out) / 16) * tile_bytes;
+        const r3_bytes: usize = (@as(usize, p3.r_out) / 16) * tile_bytes;
+        const dst_stride: usize = r1_bytes + r3_bytes;
+        for (0..k_tiles) |kt| {
+            const dst = q_merged[kt * dst_stride ..][0..dst_stride];
+            @memcpy(dst[0..r1_bytes], q1[kt * r1_bytes ..][0..r1_bytes]);
+            @memcpy(dst[r1_bytes..], q3[kt * r3_bytes ..][0..r3_bytes]);
+        }
+    }
+
+    const s1_raw = try allocator.alloc(u8, p1.effScaleLen());
+    defer allocator.free(s1_raw);
+    try p1.fillEffScaleBytes(s1_raw);
+    const s3_raw = try allocator.alloc(u8, p3.effScaleLen());
+    defer allocator.free(s3_raw);
+    try p3.fillEffScaleBytes(s3_raw);
+    const eff_merged = try allocator.alloc(f32, r_tot);
+    errdefer allocator.free(eff_merged);
+    for (0..p1.r_out) |i| eff_merged[i] = @bitCast(std.mem.readInt(u32, s1_raw[i * 4 ..][0..4], .little));
+    for (0..p3.r_out) |i| eff_merged[p1.r_out + i] = @bitCast(std.mem.readInt(u32, s3_raw[i * 4 ..][0..4], .little));
+
+    var out_signs_merged: []u32 = &.{};
+    if (p1.rot_out > 1) {
+        const os1 = try allocator.alloc(u8, p1.outSignsLen());
+        defer allocator.free(os1);
+        try p1.copyOutSignsBytes(allocator, os1);
+        const os3 = try allocator.alloc(u8, p3.outSignsLen());
+        defer allocator.free(os3);
+        try p3.copyOutSignsBytes(allocator, os3);
+        const out_words = (@as(usize, r_tot) + 31) / 32;
+        out_signs_merged = try allocator.alloc(u32, out_words);
+        @memset(out_signs_merged, 0);
+        for (0..p1.r_out) |bi| {
+            const bit = (os1[bi >> 3] >> @intCast(bi & 7)) & 1;
+            out_signs_merged[bi >> 5] |= @as(u32, bit) << @intCast(bi & 31);
+        }
+        for (0..p3.r_out) |bi| {
+            const bit = (os3[bi >> 3] >> @intCast(bi & 7)) & 1;
+            const db = p1.r_out + bi;
+            out_signs_merged[db >> 5] |= @as(u32, bit) << @intCast(db & 31);
+        }
+    }
+    errdefer if (out_signs_merged.len > 0) allocator.free(out_signs_merged);
+
+    const sign_in_dup: []u32 = if (p1.rot_in > 1 and sign_in_words.len > 0)
+        try allocator.dupe(u32, sign_in_words)
+    else
+        &.{};
+
+    return .{
+        .qdata = q_merged,
+        .eff_scale = eff_merged,
+        .out_signs = out_signs_merged,
+        .sign_in = sign_in_dup,
+        .r_total = r_tot,
+        .k_cols = k_out,
+        .code = p1.code_id,
+        .rot_in = p1.rot_in,
+        .rot_out = p1.rot_out,
+        .flags = p1.flags,
+        .unit_bits = p1.unit_bits,
+    };
+}
+
+/// Computes cold offloaded expert RAM bytes per rank purely from `fitq_manifest.json`
+/// header metadata (no shard payload reads), reusing `MoeExpertPager.computeColdRamNoSpillBytes`.
+pub fn computeColdRamNoSpillBytesFromFitq2(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fitq2_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    moe_offload_vram_mb: usize,
+    min_slots_per_layer: usize,
+    non_inclusive: bool,
+) !?u64 {
+    if (mc.n_routed_experts == 0) return null;
+    var opened = try fitq_loader_common.openFitq2HeaderAndConfig(allocator, io, fitq2_path, .inkling2_loop);
+    defer opened.hdr.deinit();
+    const src = Fitq2Source{ .head = &opened.hdr.head };
+    return try computeColdRamNoSpillBytesFromSource(
+        allocator,
+        &src,
+        mc,
+        tp_world,
+        moe_offload_vram_mb,
+        min_slots_per_layer,
+        non_inclusive,
+    );
+}
+
+pub fn computeColdRamNoSpillBytesFromSource(
+    allocator: std.mem.Allocator,
+    src: *const Fitq2Source,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    moe_offload_vram_mb: usize,
+    min_slots_per_layer: usize,
+    non_inclusive: bool,
+) !?u64 {
+    if (mc.n_routed_experts == 0) return null;
+    const idx = src.head.index();
+    const n_layers: usize = @intCast(mc.num_hidden_layers);
+    const n_exp: usize = @intCast(mc.n_routed_experts);
+    const w64: u64 = @max(@as(u64, 1), tp_world);
+
+    const page_bytes = try allocator.alloc(usize, n_layers);
+    defer allocator.free(page_bytes);
+    @memset(page_bytes, 0);
+
+    for (0..n_layers) |l| {
+        var max_exp_bytes: u64 = 256;
+        for (0..n_exp) |e| {
+            const names = resolveExpertRecordNames(idx, l, e) catch return null;
+            var total_e: u64 = 0;
+            const r1 = idx.lookup(names.w1_or_w13, null) catch return null;
+            total_e += (fitq_loader_common.headerRecordBytes(r1) + w64 - 1) / w64 + 128;
+            if (names.w3) |n3| {
+                const r3 = idx.lookup(n3, null) catch return null;
+                total_e += (fitq_loader_common.headerRecordBytes(r3) + w64 - 1) / w64 + 128;
+            }
+            const r2 = idx.lookup(names.w2, null) catch return null;
+            total_e += (fitq_loader_common.headerRecordBytes(r2) + w64 - 1) / w64 + 128;
+            max_exp_bytes = @max(max_exp_bytes, total_e);
+        }
+        page_bytes[l] = std.mem.alignForward(usize, @intCast(max_exp_bytes), 256);
+    }
+
+    return try expert_pager.MoeExpertPager.computeColdRamNoSpillBytes(allocator, n_layers, n_exp, page_bytes, .{
+        .vram_budget_mb = moe_offload_vram_mb,
+        .min_slots_per_layer = min_slots_per_layer,
+        .non_inclusive = non_inclusive,
+    });
+}
+
+/// 3-tier MoE Expert Weight Pager wrapper for Inkling-2 FITQ 2.0 experts,
+/// reusing `expert_pager.MoeExpertPager` (`initFromFitqSpecs`) directly.
+pub const Inkling2Fitq2Pager = struct {
+    pager: expert_pager.MoeExpertPager,
+
+    pub fn initFromSource(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        q_copy: ?hal.QueueHandle,
+        src: *const Fitq2Source,
+        mc: *const model_config.ModelConfig,
+        sh: sharding.Inkling2ShardingPlan,
+        offload_cfg: expert_pager.MoeOffloadConfig,
+    ) !Inkling2Fitq2Pager {
+        const idx = src.head.index();
+        const n_layers: usize = @intCast(mc.num_hidden_layers);
+        const n_exp: usize = @intCast(mc.n_routed_experts);
+        const inter_glob: u32 = mc.intermediate_size;
+        const inter_loc: u32 = sh.interLocal();
+
+        var arena_tmp = std.heap.ArenaAllocator.init(allocator);
+        defer arena_tmp.deinit();
+        const ta = arena_tmp.allocator();
+
+        const w1_shard: QuantBlobShard = if (sh.tp_world > 1)
+            .{ .row_shard = .{ .row_lo = sh.tp_rank * inter_loc, .row_count = inter_loc } }
+        else
+            .full;
+        const w13_shard: QuantBlobShard = if (sh.tp_world > 1)
+            .{ .split_half_row_shard = .{ .half_rows = inter_glob, .part_off = sh.tp_rank * inter_loc, .part_len = inter_loc } }
+        else
+            .full;
+        const w2_shard: QuantBlobShard = if (sh.tp_world > 1)
+            .{ .k_shard = .{ .k_lo = sh.tp_rank * inter_loc, .k_slice = inter_loc } }
+        else
+            .full;
+
+        const layers_specs = try ta.alloc([]const expert_pager.FitqExpertSpec, n_layers);
+        for (0..n_layers) |l| {
+            const exps = try ta.alloc(expert_pager.FitqExpertSpec, n_exp);
+            for (0..n_exp) |e| {
+                const names = try resolveExpertRecordNames(idx, l, e);
+                const w13_spec: expert_pager.FitqSliceSpec = if (names.layout == .fused_w13_w2) blk_f: {
+                    const m13 = try src.lookupMeta(names.w1_or_w13);
+                    const p13 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m13, w13_shard, v2_codec_opts);
+                    const q13 = try ta.alloc(u8, p13.qdataLen());
+                    try p13.copyQdataBytes(q13);
+                    const s13_raw = try ta.alloc(u8, p13.effScaleLen());
+                    try p13.fillEffScaleBytes(s13_raw);
+                    const s13 = try ta.alloc(f32, p13.r_out);
+                    for (0..p13.r_out) |i| s13[i] = @bitCast(std.mem.readInt(u32, s13_raw[i * 4 ..][0..4], .little));
+                    const os13: []u32 = if (p13.rot_out > 1) blk_os: {
+                        const os_b = try ta.alloc(u8, p13.outSignsLen());
+                        try p13.copyOutSignsBytes(ta, os_b);
+                        const os_w = try ta.alloc(u32, os_b.len / 4);
+                        for (0..os_w.len) |wi| os_w[wi] = std.mem.readInt(u32, os_b[wi * 4 ..][0..4], .little);
+                        break :blk_os os_w;
+                    } else &.{};
+                    const si13: []u32 = if (p13.rot_in > 1) blk_si: {
+                        const smeta = try src.lookupMeta(p13.sign_in_name orelse return error.MissingFitqSignIn);
+                        break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = p13.k_lo, .row_count = p13.k_out }});
+                    } else &.{};
+                    break :blk_f .{
+                        .r_total = p13.r_out,
+                        .k_cols = p13.k_out,
+                        .code = p13.code_id,
+                        .rot_in = p13.rot_in,
+                        .rot_out = p13.rot_out,
+                        .flags = p13.flags,
+                        .unit_bits = p13.unit_bits,
+                        .qdata = q13,
+                        .eff_scale = s13,
+                        .sign_in = si13,
+                        .out_signs = os13,
+                    };
+                } else blk_s: {
+                    const m1 = try src.lookupMeta(names.w1_or_w13);
+                    const m3 = try src.lookupMeta(names.w3.?);
+                    const p1 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m1, w1_shard, v2_codec_opts);
+                    const p3 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m3, w1_shard, v2_codec_opts);
+                    const si_words: []u32 = if (p1.rot_in > 1) blk_si: {
+                        const smeta = try src.lookupMeta(p1.sign_in_name orelse return error.MissingFitqSignIn);
+                        break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = p1.k_lo, .row_count = p1.k_out }});
+                    } else &.{};
+                    const merged = try combineSplitW1W3IntoW13(ta, &p1, &p3, si_words);
+                    break :blk_s .{
+                        .r_total = merged.r_total,
+                        .k_cols = merged.k_cols,
+                        .code = merged.code,
+                        .rot_in = merged.rot_in,
+                        .rot_out = merged.rot_out,
+                        .flags = merged.flags,
+                        .unit_bits = merged.unit_bits,
+                        .qdata = merged.qdata,
+                        .eff_scale = merged.eff_scale,
+                        .sign_in = merged.sign_in,
+                        .out_signs = merged.out_signs,
+                    };
+                };
+
+                const m2 = try src.lookupMeta(names.w2);
+                const p2 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m2, w2_shard, v2_codec_opts);
+                const q2 = try ta.alloc(u8, p2.qdataLen());
+                try p2.copyQdataBytes(q2);
+                const s2_raw = try ta.alloc(u8, p2.effScaleLen());
+                try p2.fillEffScaleBytes(s2_raw);
+                const s2 = try ta.alloc(f32, p2.r_out);
+                for (0..p2.r_out) |i| s2[i] = @bitCast(std.mem.readInt(u32, s2_raw[i * 4 ..][0..4], .little));
+                const os2: []u32 = if (p2.rot_out > 1) blk_os: {
+                    const os_b = try ta.alloc(u8, p2.outSignsLen());
+                    try p2.copyOutSignsBytes(ta, os_b);
+                    const os_w = try ta.alloc(u32, os_b.len / 4);
+                    for (0..os_w.len) |wi| os_w[wi] = std.mem.readInt(u32, os_b[wi * 4 ..][0..4], .little);
+                    break :blk_os os_w;
+                } else &.{};
+                const si2: []u32 = if (p2.rot_in > 1) blk_si: {
+                    const smeta = try src.lookupMeta(p2.sign_in_name orelse return error.MissingFitqSignIn);
+                    break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = p2.k_lo, .row_count = p2.k_out }});
+                } else &.{};
+
+                exps[e] = .{
+                    .w13 = w13_spec,
+                    .w2 = .{
+                        .r_total = p2.r_out,
+                        .k_cols = p2.k_out,
+                        .code = p2.code_id,
+                        .rot_in = p2.rot_in,
+                        .rot_out = p2.rot_out,
+                        .flags = p2.flags,
+                        .unit_bits = p2.unit_bits,
+                        .qdata = q2,
+                        .eff_scale = s2,
+                        .sign_in = si2,
+                        .out_signs = os2,
+                    },
+                };
+            }
+            layers_specs[l] = exps;
+        }
+
+        return .{
+            .pager = try expert_pager.MoeExpertPager.initFromFitqSpecs(allocator, device, q_copy, layers_specs, offload_cfg),
+        };
+    }
+
+    pub fn deinit(self: *Inkling2Fitq2Pager) void {
+        self.pager.deinit();
+    }
+
+    pub fn attachHostEmuDescs(
+        self: *Inkling2Fitq2Pager,
+        layer_idx: usize,
+        w13_descs: []abi.Hix2FitqDesc,
+        w2_descs: []abi.Hix2FitqDesc,
+    ) void {
+        self.pager.core.layers[layer_idx].tables.emu_fitq_descs_w13 = w13_descs;
+        self.pager.core.layers[layer_idx].tables.emu_fitq_descs_w2 = w2_descs;
+    }
+
+    pub fn prepareLayerExperts(
+        self: *Inkling2Fitq2Pager,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        q_compute: ?hal.QueueHandle,
+    ) !void {
+        try self.pager.prepareLayerExperts(layer_idx, expert_ids, q_compute);
+    }
+
+    pub fn isExpertResidentInVram(self: *const Inkling2Fitq2Pager, layer_idx: usize, eid: u32) bool {
+        return self.pager.isExpertResidentInVram(layer_idx, eid);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Fitq2Kernels Dispatch Helpers (mirrors hi2_v7_pack.dispatchExpertProjV7)
+// ---------------------------------------------------------------------------
+
+pub fn dispatchQuantA8(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: *const Fitq2Kernels,
+    x_va: u64,
+    sign_in_va: u64,
+    out_i8_va: u64,
+    out_sc_va: u64,
+    out_sum_va: u64,
+    n_rows: u32,
+    k_cols: u32,
+    rot_in: u32,
+    x_stride: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    const args = abi.Hix2FitqQuantA8Blk128Args{
+        .x_va = x_va,
+        .sign_in_va = sign_in_va,
+        .out_i8_va = out_i8_va,
+        .out_sc_va = out_sc_va,
+        .out_sum_va = out_sum_va,
+        .n_rows = n_rows,
+        .k_cols = k_cols,
+        .rot_in = rot_in,
+        .x_stride = x_stride,
+        .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+        ._pad = 0,
+    };
+    const lds = fitq_loader_common.quantDynLdsBytes(rot_in);
+    try device.submitKernelEx(q, k.quant_a8_blk128, .{ n_rows, 1, 1 }, .{ 128, 1, 1 }, lds, std.mem.asBytes(&args), null, opts);
+}
+
+pub fn selectDenseGemvKernel(k: *const Fitq2Kernels, code_id: u32, m_tokens: u32) hal.KernelDesc {
+    const ck = k.forCode(code_id);
+    if (ck.has_m4_m8 and m_tokens <= 4) return ck.gemv_a8_m4;
+    if (ck.has_m4_m8 and m_tokens <= 8) return ck.gemv_a8_m8;
+    return ck.gemv_a8;
+}
+
+pub fn dispatchDenseProj(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: *const Fitq2Kernels,
+    desc: abi.Hix2FitqDesc,
+    desc_va: u64,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    const kern = selectDenseGemvKernel(k, desc.code, m_tokens);
+    const args = abi.Hix2FitqGemvA8Args{
+        .x_i8_va = x_i8_va,
+        .x_sc_va = x_sc_va,
+        .x_sum_va = x_sum_va,
+        .desc_va = desc_va,
+        .router_ids_va = 0,
+        .out_va = out_va,
+        .m_tokens = m_tokens,
+        .out_stride = desc.r_total,
+        .expert_mod = 1,
+        .x_src_div = 1,
+        .out_f32 = if (out_f32) 1 else 0,
+        .use_slc = if (use_slc) 1 else 0,
+    };
+    const grid_x = (desc.r_total + 15) / 16;
+    try device.submitKernelEx(q, kern, .{ grid_x, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+pub fn selectExpertGroupedKernel(k: *const Fitq2Kernels, code_id: u32, use_sk4: bool, m_tokens: u32) hal.KernelDesc {
+    return k.forCode(code_id).selectGroupedKernel(true, use_sk4, m_tokens);
+}
+
+pub fn dispatchExpertGrouped(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: *const Fitq2Kernels,
+    code_id: u32,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    desc_va: u64,
+    groups_va: u64,
+    num_uniq_va: u64,
+    out_va: u64,
+    out_stride: u32,
+    m_tokens: u32,
+    out_f32: bool,
+    use_slc: bool,
+    use_sk4: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    const kern = selectExpertGroupedKernel(k, code_id, use_sk4, m_tokens);
+    const args = abi.Hix2FitqGemvA8GroupedArgs{
+        .x_i8_va = x_i8_va,
+        .x_sc_va = x_sc_va,
+        .x_sum_va = x_sum_va,
+        .desc_va = desc_va,
+        .groups_va = groups_va,
+        .num_uniq_va = num_uniq_va,
+        .out_va = out_va,
+        .out_stride = out_stride,
+        .out_f32 = if (out_f32) 1 else 0,
+        .use_slc = if (use_slc) 1 else 0,
+        .x_is_pid = 0,
+    };
+    const grid_x = (out_stride + 15) / 16;
+    try device.submitKernelEx(q, kern, .{ grid_x, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+pub fn dispatchMoeUnrotReduce(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: *const Fitq2Kernels,
+    y_pairs_va: u64,
+    descs_va: u64,
+    sorted_ids_va: u64,
+    eids_va: u64,
+    weights_va: u64,
+    out_va: u64,
+    n_tokens: u32,
+    top_k: u32,
+    n_cols: u32,
+    expert_mod: u32,
+    y_f32: bool,
+    out_f32: bool,
+    accum: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    const args = abi.Hix2FitqMoeUnrotReduceArgs{
+        .y_pairs_va = y_pairs_va,
+        .descs_va = descs_va,
+        .sorted_ids_va = sorted_ids_va,
+        .eids_va = eids_va,
+        .weights_va = weights_va,
+        .out_va = out_va,
+        .n_tokens = n_tokens,
+        .top_k = top_k,
+        .n_cols = n_cols,
+        .y_stride = n_cols,
+        .out_stride = n_cols,
+        .expert_mod = expert_mod,
+        .y_f32 = if (y_f32) 1 else 0,
+        .out_f32 = if (out_f32) 1 else 0,
+        .accum = if (accum) 1 else 0,
+        ._pad = 0,
+    };
+    try device.submitKernelEx(q, k.moe_unrot_reduce, .{ n_tokens, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+// ---------------------------------------------------------------------------
+// DSpark MTP & Vision Tower Preservation + Loading
+// ---------------------------------------------------------------------------
+
+pub fn collectRecordsByRole(allocator: std.mem.Allocator, head: *const fitq2.Head, target: RecordRole) ![][]const u8 {
+    var list = std.ArrayList([]const u8).empty;
+    errdefer list.deinit(allocator);
+    for (head.records) |*rec| {
+        if (classifyRecord(rec.name, rec.role) == target) {
+            try list.append(allocator, rec.name);
+        }
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+pub fn findVisionTensor(idx: fitq2.Index, short_name: []const u8, hf_name: ?[]const u8) ![]const u8 {
+    return try fitq_loader_common.findFirstRecordName(idx, &.{ short_name, hf_name });
+}
+
+/// Uploads the Inkling-2 ViT vision tower from a FITQ 2.0 container, accepting
+/// both `vis.*` and `model.visual.*` naming and preserving every vision weight.
+pub fn loadVisionFromFitq2(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    mem_kind: hal.MemKind,
+    src: *const Fitq2Source,
+    max_cells: u32,
+    max_images: u32,
+) !vision.VisionModel {
+    const vcfg = vision.VisionConfig{
+        .dim = 1024,
+        .mlp_dim = 4096,
+        .proj_dim = 4096,
+        .out_dim = 2304,
+        .num_layers = 23,
+        .pos_grid = 32,
+        .eps = 1.0e-5,
+        .pixel_norm = abi.HIX2_VIT_PIXEL_EXACT,
+    };
+    const d: usize = vcfg.dim;
+    const m: usize = vcfg.mlp_dim;
+    const pr: usize = vcfg.proj_dim;
+    const od: usize = vcfg.out_dim;
+    const max_patches: usize = 4 * @as(usize, max_cells);
+    const max_tok: usize = max_patches + max_images;
+
+    var w_bytes: usize = 128 * 1024;
+    for (src.head.records) |*rec| {
+        if (classifyRecord(rec.name, rec.role) == .vision) {
+            w_bytes += std.mem.alignForward(usize, @intCast(estimateRecordVramBytes(rec)), 128) + 256;
+        }
+    }
+    const act_bytes: usize =
+        @as(usize, max_cells) * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3 * 2 +
+        max_patches * abi.HIX2_VIT_PATCH_K_PAD * 2 +
+        max_patches * d * 4 +
+        max_tok * d * 4 +
+        max_tok * 32 * 2 * 4 +
+        max_tok * d * 2 +
+        max_tok * @max(m, 3 * d) * 2 +
+        max_patches * d * 2 +
+        @as(usize, max_cells) * pr * 2 +
+        @as(usize, max_cells) * od * 2 +
+        16 * 1024 * 1024;
+
+    var arena = try arena_mod.VramArena.init(device, 0, w_bytes + act_bytes, mem_kind);
+    errdefer arena.deinit(device);
+
+    const upF16 = struct {
+        fn go(al: std.mem.Allocator, dev: hal.DeviceHAL, ar: *arena_mod.VramArena, s: *const Fitq2Source, sn: []const u8, hn: ?[]const u8) !u64 {
+            const nm = try findVisionTensor(s.head.index(), sn, hn);
+            const rec = try s.head.index().lookup(nm, null);
+            var n: usize = 1;
+            for (rec.shapeSlice()) |dim| n *= dim;
+            return (try uploadFitq2F16Tensor(al, dev, ar, s, nm, n)).va;
+        }
+    }.go;
+    const upF32 = struct {
+        fn go(al: std.mem.Allocator, dev: hal.DeviceHAL, ar: *arena_mod.VramArena, s: *const Fitq2Source, sn: []const u8, hn: ?[]const u8) !u64 {
+            const nm = try findVisionTensor(s.head.index(), sn, hn);
+            const rec = try s.head.index().lookup(nm, null);
+            var n: usize = 1;
+            for (rec.shapeSlice()) |dim| n *= dim;
+            return (try uploadFitq2F32Tensor(al, dev, ar, s, nm, n)).va;
+        }
+    }.go;
+
+    var inv_freq_host: [16]f32 = undefined;
+    for (0..16) |q| inv_freq_host[q] = @floatCast(std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(q)) / 16.0));
+
+    const patch_w_va = try upF16(allocator, device, &arena, src, "vis.patch_w", "model.visual.backbone.embeddings.patch_embedding.weight");
+    const pos_emb_va = try upF32(allocator, device, &arena, src, "vis.pos_emb", "model.visual.backbone.embeddings.position_embedding.weight");
+    const cls_va = try upF32(allocator, device, &arena, src, "vis.cls", "model.visual.backbone.embeddings.class_embedding");
+    const ln_pre_w_va = try upF32(allocator, device, &arena, src, "vis.ln_pre_w", "model.visual.backbone.layernorm_pre.weight");
+    const ln_pre_b_va = try upF32(allocator, device, &arena, src, "vis.ln_pre_b", "model.visual.backbone.layernorm_pre.bias");
+    const proj_in_w_va = try upF16(allocator, device, &arena, src, "vis.proj_in_w", "model.visual.proj_in.weight");
+    const proj_out_w_va = try upF16(allocator, device, &arena, src, "vis.proj_out_w", "model.visual.proj_out.weight");
+    const inv_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&inv_freq_host), 128);
+
+    const layers_dev = try allocator.alloc(vision.VitLayerDevice, vcfg.num_layers);
+    errdefer allocator.free(layers_dev);
+    var kb: [96]u8 = undefined;
+    for (0..vcfg.num_layers) |l| {
+        layers_dev[l] = .{
+            .ln1_w = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln1_w", .{l}), null),
+            .ln1_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln1_b", .{l}), null),
+            .qkv_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.qkv_w", .{l}), null),
+            .qkv_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.qkv_b", .{l}), null),
+            .o_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.o_w", .{l}), null),
+            .o_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.o_b", .{l}), null),
+            .ls1_gamma = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ls1_gamma", .{l}), null),
+            .ln2_w = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln2_w", .{l}), null),
+            .ln2_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln2_b", .{l}), null),
+            .fc_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.fc_w", .{l}), null),
+            .fc_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.fc_b", .{l}), null),
+            .proj_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.proj_w", .{l}), null),
+            .proj_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.proj_b", .{l}), null),
+            .ls2_gamma = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ls2_gamma", .{l}), null),
+        };
+    }
+
+    const cells_sl = try arena.alloc(@as(usize, max_cells) * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3 * 2, 128);
+    const patches_sl = try arena.alloc(max_patches * abi.HIX2_VIT_PATCH_K_PAD * 2, 128);
+    const emb_sl = try arena.alloc(max_patches * d * 4, 128);
+    const h_sl = try arena.alloc(max_tok * d * 4, 128);
+    const cs_sl = try arena.alloc(max_tok * 32 * 2 * 4, 128);
+    const a_sl = try arena.alloc(max_tok * d * 2, 128);
+    const qkv_sl = try arena.alloc(max_tok * @max(m, 3 * d) * 2, 128);
+    const pooled_sl = try arena.alloc(max_patches * d * 2, 128);
+    const z_sl = try arena.alloc(@as(usize, max_cells) * pr * 2, 128);
+    const out_sl = try arena.alloc(@as(usize, max_cells) * od * 2, 128);
+    const meta_sl = try arena.alloc(@as(usize, max_images) * 4 * 4, 128);
+    const blk_sl = try arena.alloc((@as(usize, max_images) + 1) * 4, 128);
+
+    return .{
+        .allocator = allocator,
+        .device = device,
+        .cfg = vcfg,
+        .arena = arena,
+        .layers_host = &.{},
+        .layers_dev = layers_dev,
+        .patch_w_host = &.{},
+        .pos_emb_host = &.{},
+        .cls_host = &.{},
+        .ln_pre_w_host = &.{},
+        .ln_pre_b_host = &.{},
+        .proj_in_w_host = &.{},
+        .proj_out_w_host = &.{},
+        .inv_freq_host = inv_freq_host,
+        .patch_w_va = patch_w_va,
+        .pos_emb_va = pos_emb_va,
+        .cls_va = cls_va,
+        .ln_pre_w_va = ln_pre_w_va,
+        .ln_pre_b_va = ln_pre_b_va,
+        .proj_in_w_va = proj_in_w_va,
+        .proj_out_w_va = proj_out_w_va,
+        .inv_freq_va = inv_sl.va,
+        .max_cells = max_cells,
+        .max_images = max_images,
+        .max_tokens = @intCast(max_tok),
+        .cells_va = cells_sl.va,
+        .patches_va = patches_sl.va,
+        .emb_va = emb_sl.va,
+        .h_va = h_sl.va,
+        .cs_va = cs_sl.va,
+        .a_va = a_sl.va,
+        .qkv_va = qkv_sl.va,
+        .pooled_va = pooled_sl.va,
+        .z_va = z_sl.va,
+        .out_va = out_sl.va,
+        .meta_va = meta_sl.va,
+        .blk_va = blk_sl.va,
+    };
+}
+
+/// Folds `lm_head[rows] @ hidden_out_{w,b}` for DSpark MTP whether `lm_head` is
+/// exact (`BF16`/`F16`/`F32`), `int8row`, `plain8`, or packed `FITQ 2.0`.
+pub fn foldLmHeadIntoDspark(
+    allocator: std.mem.Allocator,
+    src: *const Fitq2Source,
+    lm_head_name: []const u8,
+    how_name: []const u8,
+    hob_name: []const u8,
+    draft_vocab_ids: ?[]const u32,
+    hidden_size: usize,
+    markov_rank: usize,
+) !struct { fold_w: []u16, fold_b: []f32 } {
+    const lm_f32 = try src.decodeToF32Alloc(allocator, lm_head_name);
+    defer allocator.free(lm_f32);
+    const how_f32 = try src.decodeToF32Alloc(allocator, how_name);
+    defer allocator.free(how_f32);
+    const hob_f32 = try src.decodeToF32Alloc(allocator, hob_name);
+    defer allocator.free(hob_f32);
+
+    const vocab_rows = lm_f32.len / hidden_size;
+    if (lm_f32.len != vocab_rows * hidden_size) return error.InvalidFitqShape;
+    if (how_f32.len != hidden_size * markov_rank or hob_f32.len != hidden_size) return error.InvalidFitqShape;
+
+    const active_vocab: usize = if (draft_vocab_ids) |ids| ids.len else vocab_rows;
+    const fw = try allocator.alloc(u16, active_vocab * markov_rank);
+    errdefer allocator.free(fw);
+    const fb = try allocator.alloc(f32, active_vocab);
+    errdefer allocator.free(fb);
+
+    for (0..active_vocab) |row_idx| {
+        const v_row: usize = if (draft_vocab_ids) |ids| ids[row_idx] else row_idx;
+        if (v_row >= vocab_rows) return error.InvalidTokenId;
+        const lm_r = lm_f32[v_row * hidden_size ..][0..hidden_size];
+        var b_acc: f32 = 0.0;
+        for (0..hidden_size) |h_i| b_acc = @mulAdd(f32, lm_r[h_i], hob_f32[h_i], b_acc);
+        fb[row_idx] = b_acc;
+
+        for (0..markov_rank) |r_i| {
+            var w_acc: f32 = 0.0;
+            for (0..hidden_size) |h_i| {
+                w_acc = @mulAdd(f32, lm_r[h_i], how_f32[h_i * markov_rank + r_i], w_acc);
+            }
+            fw[row_idx * markov_rank + r_i] = @bitCast(@as(f16, @floatCast(w_acc)));
+        }
+    }
+    return .{ .fold_w = fw, .fold_b = fb };
+}
+
+pub fn resolveDraftVocabIdsFromFitq2(
+    allocator: std.mem.Allocator,
+    src: *const Fitq2Source,
+    vocab_size: u32,
+) !?[]u32 {
+    if (src.c_opt) |c| {
+        if (c.index().find("mtp.draft_vocab_ids")) |rec| {
+            if (rec.kind == .exact and rec.dtype == .U32) {
+                const raw = rec.parts.data;
+                const n = raw.len / 4;
+                const out = try allocator.alloc(u32, n);
+                for (0..n) |i| out[i] = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+                return out;
+            }
+        }
+        if (c.index().find("mtp.w1") != null) {
+            const w1_f32 = try src.decodeToF32Alloc(allocator, "mtp.w1");
+            defer allocator.free(w1_f32);
+            const rec = try c.index().lookup("mtp.w1", null);
+            const cols: usize = if (rec.rank >= 2) rec.shape[1] else 0;
+            if (cols > 0) {
+                const w1_f16 = try allocator.alloc(u16, w1_f32.len);
+                defer allocator.free(w1_f16);
+                for (w1_f32, 0..) |v, i| w1_f16[i] = @bitCast(@as(f16, @floatCast(v)));
+                const pack = @import("pack.zig");
+                return try pack.computeHotVocabIdsFromMarkovW1(allocator, w1_f16, cols, vocab_size, pack.DEFAULT_DRAFT_VOCAB_SIZE);
+            }
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic FITQ 2.0 Inkling-2 Unit & Parity Tests (CPU-only mock HAL)
+// ---------------------------------------------------------------------------
+
+const MockHal = struct {
+    allocator: std.mem.Allocator,
+    allocs: std.ArrayList([]align(4096) u8) = .empty,
+
+    fn deinitAll(self: *MockHal) void {
+        for (self.allocs.items) |b| self.allocator.free(b);
+        self.allocs.deinit(self.allocator);
+    }
+
+    fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+        unreachable;
+    }
+    fn deinitFn(_: *anyopaque) void {}
+    fn allocMem(ctx: *anyopaque, dev: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+        const self: *MockHal = @ptrCast(@alignCast(ctx));
+        const buf = self.allocator.alignedAlloc(u8, .fromByteUnits(4096), @max(size, 4096)) catch return error.OutOfMemory;
+        @memset(buf, 0);
+        self.allocs.append(self.allocator, buf) catch return error.OutOfMemory;
+        return .{ .va = @intFromPtr(buf.ptr), .size = buf.len, .dev_idx = dev, .kind = kind, .handle = 1, .host_ptr = buf.ptr };
+    }
+    fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+        unreachable;
+    }
+    fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+    fn enablePeerAccess(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+        unreachable;
+    }
+    fn canAccessPeer(_: *anyopaque, _: u32, _: u32) bool {
+        return false;
+    }
+    fn loadHsaco(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+        unreachable;
+    }
+    fn getKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+        unreachable;
+    }
+    fn createQueue(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+        unreachable;
+    }
+    fn destroyQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+    fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
+        unreachable;
+    }
+    fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+        unreachable;
+    }
+    fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
+    fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
+        unreachable;
+    }
+    fn waitSignal(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+        unreachable;
+    }
+    fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
+        return true;
+    }
+    fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
+        unreachable;
+    }
+    fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+        unreachable;
+    }
+    fn copyH2D(_: *anyopaque, dst: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
+        @memcpy(dst.host_ptr.?[off..][0..src.len], src);
+    }
+    fn copyD2H(_: *anyopaque, dst: []u8, src: hal.GpuBuf, off: usize) hal.Error!void {
+        @memcpy(dst, src.host_ptr.?[off..][0..dst.len]);
+    }
+    fn allocSignal(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+        unreachable;
+    }
+    fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+    fn simdCount(_: *anyopaque, _: u32) u32 {
+        return 0;
+    }
+    fn gfxTarget(_: *anyopaque, _: u32) u32 {
+        return 0x1030;
+    }
+    fn gpuInfo(_: *anyopaque, _: u32) hal.GpuInfo {
+        return std.mem.zeroes(hal.GpuInfo);
+    }
+    fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+        unreachable;
+    }
+    fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+        unreachable;
+    }
+    fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+        unreachable;
+    }
+
+    const vtable: hal.DeviceHAL.VTable = .{
+        .gpuInfo = gpuInfo,
+        .initDevices = initDevices,
+        .deinit = deinitFn,
+        .allocMem = allocMem,
+        .importDmabuf = importDmabuf,
+        .freeMem = freeMem,
+        .enablePeerAccess = enablePeerAccess,
+        .canAccessPeer = canAccessPeer,
+        .loadHsaco = loadHsaco,
+        .getKernel = getKernel,
+        .createQueue = createQueue,
+        .destroyQueue = destroyQueue,
+        .submitKernel = submitKernel,
+        .submitKernelEx = submitKernelEx,
+        .flushQueue = flushQueue,
+        .submitBarrier = submitBarrier,
+        .waitSignal = waitSignal,
+        .pollSignal = pollSignal,
+        .submitCopyAsync = submitCopyAsync,
+        .submitCopyBatchAsync = submitCopyBatchAsync,
+        .copyH2D = copyH2D,
+        .copyD2H = copyD2H,
+        .allocSignal = allocSignal,
+        .freeSignal = freeSignal,
+        .simdCount = simdCount,
+        .gfxTarget = gfxTarget,
+        .beginGraphCapture = beginGraphCapture,
+        .endGraphCapture = endGraphCapture,
+        .replayGraph = replayGraph,
+    };
+};
+
+const TestBuilder = struct {
+    const PartBuild = struct {
+        st_name: []const u8,
+        dtype_str: []const u8,
+        shape: [3]usize,
+        rank: u8,
+        data: []const u8,
+    };
+    const RecBuild = struct {
+        name: []const u8,
+        rec_json: []u8,
+        sha_hex: [64]u8,
+    };
+
+    al: std.mem.Allocator,
+    parts: std.ArrayList(PartBuild) = .empty,
+    recs: std.ArrayList(RecBuild) = .empty,
+    owned: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *TestBuilder) void {
+        for (self.owned.items) |s| self.al.free(s);
+        self.owned.deinit(self.al);
+        for (self.recs.items) |r| self.al.free(r.rec_json);
+        self.recs.deinit(self.al);
+        self.parts.deinit(self.al);
+    }
+
+    fn keep(self: *TestBuilder, s: []u8) ![]u8 {
+        try self.owned.append(self.al, s);
+        return s;
+    }
+
+    fn addRec(self: *TestBuilder, name: []const u8, rec_json: []u8, sha: [32]u8) !void {
+        try self.recs.append(self.al, .{ .name = name, .rec_json = rec_json, .sha_hex = std.fmt.bytesToHex(sha, .lower) });
+    }
+
+    fn addSigns(self: *TestBuilder, name: []const u8, k: usize, block: usize, pattern: u32) !void {
+        const nw = (k + 31) / 32;
+        const buf = try self.keep(try self.al.alloc(u8, nw * 4));
+        for (0..nw) |i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], pattern, .little);
+        const pk = try self.keep(try std.fmt.allocPrint(self.al, "{s}::bits", .{name}));
+        try self.parts.append(self.al, .{ .st_name = pk, .dtype_str = "U32", .shape = .{ nw, 0, 0 }, .rank = 1, .data = buf });
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(buf);
+        const rj = try std.fmt.allocPrint(self.al, "{{\"block\":{d},\"kind\":\"signs\",\"layer\":-1,\"n\":{d},\"parts\":{{\"bits\":\"{s}\"}},\"role\":\"signs\",\"shape\":[{d}],\"shard\":0}}", .{ block, k, pk, k });
+        try self.addRec(name, rj, h.finalResult());
+    }
+
+    fn addExactF32(self: *TestBuilder, name: []const u8, role: []const u8, layer: i32, vals: []const f32, shape: []const usize) !void {
+        const buf = try self.keep(try self.al.dupe(u8, std.mem.sliceAsBytes(vals)));
+        const pk = try self.keep(try std.fmt.allocPrint(self.al, "{s}::data", .{name}));
+        var sh3: [3]usize = .{ 0, 0, 0 };
+        for (shape, 0..) |d, i| sh3[i] = d;
+        try self.parts.append(self.al, .{ .st_name = pk, .dtype_str = "F32", .shape = sh3, .rank = @intCast(shape.len), .data = buf });
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(buf);
+        var rj: std.Io.Writer.Allocating = .init(self.al);
+        try rj.writer.print("{{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":{d},\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[", .{ layer, pk, role });
+        for (shape, 0..) |d, i| {
+            if (i > 0) try rj.writer.writeByte(',');
+            try rj.writer.print("{d}", .{d});
+        }
+        try rj.writer.writeAll("],\"shard\":0}");
+        try self.addRec(name, try rj.toOwnedSlice(), h.finalResult());
+    }
+
+    fn addExactBf16Val(self: *TestBuilder, name: []const u8, role: []const u8, layer: i32, s0: usize, s1: usize, val: f32) !void {
+        const rank: u8 = if (s1 > 0) 2 else 1;
+        const elems = s0 * (if (rank >= 2) s1 else 1);
+        const buf = try self.keep(try self.al.alloc(u8, elems * 2));
+        const bf: u16 = @intCast(@as(u32, @bitCast(val)) >> 16);
+        for (0..elems) |i| std.mem.writeInt(u16, buf[i * 2 ..][0..2], bf, .little);
+        const pk = try self.keep(try std.fmt.allocPrint(self.al, "{s}::data", .{name}));
+        try self.parts.append(self.al, .{ .st_name = pk, .dtype_str = "BF16", .shape = .{ s0, s1, 0 }, .rank = rank, .data = buf });
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(buf);
+        var rj: std.Io.Writer.Allocating = .init(self.al);
+        try rj.writer.print("{{\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":{d},\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":", .{ layer, pk, role });
+        if (rank == 1) try rj.writer.print("[{d}]", .{s0}) else try rj.writer.print("[{d},{d}]", .{ s0, s1 });
+        try rj.writer.writeAll(",\"shard\":0}");
+        try self.addRec(name, try rj.toOwnedSlice(), h.finalResult());
+    }
+
+    fn addExactU32(self: *TestBuilder, name: []const u8, role: []const u8, vals: []const u32) !void {
+        const buf = try self.keep(try self.al.dupe(u8, std.mem.sliceAsBytes(vals)));
+        const pk = try self.keep(try std.fmt.allocPrint(self.al, "{s}::data", .{name}));
+        try self.parts.append(self.al, .{ .st_name = pk, .dtype_str = "U32", .shape = .{ vals.len, 0, 0 }, .rank = 1, .data = buf });
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(buf);
+        const rj = try std.fmt.allocPrint(self.al, "{{\"dtype\":\"U32\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{{\"data\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[{d}],\"shard\":0}}", .{ pk, role, vals.len });
+        try self.addRec(name, rj, h.finalResult());
+    }
+
+    fn addInt8Row(self: *TestBuilder, name: []const u8, role: []const u8, rows: usize, cols: usize, q_byte: u8, scale: f32) !void {
+        const sc = try self.keep(try self.al.alloc(u8, rows * 4));
+        for (0..rows) |r| std.mem.writeInt(u32, sc[r * 4 ..][0..4], @bitCast(scale), .little);
+        const q = try self.keep(try self.al.alloc(u8, rows * cols));
+        @memset(q, q_byte);
+        const sc_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::scale", .{name}));
+        const u8_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::u8", .{name}));
+        try self.parts.append(self.al, .{ .st_name = sc_k, .dtype_str = "F32", .shape = .{ rows, 0, 0 }, .rank = 1, .data = sc });
+        try self.parts.append(self.al, .{ .st_name = u8_k, .dtype_str = "U8", .shape = .{ rows, cols, 0 }, .rank = 2, .data = q });
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(sc);
+        h.update(q);
+        const rj = try std.fmt.allocPrint(self.al, "{{\"kind\":\"int8row\",\"layer\":-1,\"parts\":{{\"scale\":\"{s}\",\"u8\":\"{s}\"}},\"role\":\"{s}\",\"shape\":[{d},{d}],\"shard\":0}}", .{ sc_k, u8_k, role, rows, cols });
+        try self.addRec(name, rj, h.finalResult());
+    }
+
+    fn addPacked(self: *TestBuilder, name: []const u8, role: []const u8, layer: i32, code: fitq2.Code, rows: usize, cols: usize, rot_in: usize, rot_out: usize, sign_in: ?[]const u8, fill_byte: u8) !void {
+        const W = code.spec().W;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        var rj: std.Io.Writer.Allocating = .init(self.al);
+        const sr_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::s_row", .{name}));
+        const st_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::streams", .{name}));
+        var os_k: []const u8 = "";
+        if (rot_out > 1) {
+            const nw = (rows + 31) / 32;
+            const os = try self.keep(try self.al.alloc(u8, nw * 4));
+            for (0..nw) |i| {
+                var word: u32 = if (fill_byte == 0x33) 0xAAAAAAAA else 0x55555555;
+                if (i + 1 == nw and (rows & 31) != 0) word &= (@as(u32, 1) << @intCast(rows & 31)) - 1;
+                std.mem.writeInt(u32, os[i * 4 ..][0..4], word, .little);
+            }
+            os_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::out_signs", .{name}));
+            try self.parts.append(self.al, .{ .st_name = os_k, .dtype_str = "U32", .shape = .{ nw, 0, 0 }, .rank = 1, .data = os });
+            h.update(os);
+        }
+        const sr = try self.keep(try self.al.alloc(u8, rows * 4));
+        for (0..rows) |r| std.mem.writeInt(u32, sr[r * 4 ..][0..4], @bitCast(@as(f32, 0.05) + @as(f32, @floatFromInt(r % 4)) * 0.01), .little);
+        const st_bytes = try self.keep(try self.al.alloc(u8, (cols / 16) * (rows / 16) * W * 4));
+        @memset(st_bytes, fill_byte);
+        try self.parts.append(self.al, .{ .st_name = sr_k, .dtype_str = "F32", .shape = .{ rows, 0, 0 }, .rank = 1, .data = sr });
+        try self.parts.append(self.al, .{ .st_name = st_k, .dtype_str = "U32", .shape = .{ cols / 16, rows / 16, W }, .rank = 3, .data = st_bytes });
+        h.update(sr);
+        h.update(st_bytes);
+        if (rot_out > 1) {
+            try rj.writer.print("{{\"code\":\"{s}\",\"kind\":\"packed\",\"layer\":{d},\"parts\":{{\"out_signs\":\"{s}\",\"s_row\":\"{s}\",\"streams\":\"{s}\"}},\"role\":\"{s}\",\"rot_in\":{d},\"rot_out\":{d},\"shape\":[{d},{d}],\"shard\":0", .{ code.name(), layer, os_k, sr_k, st_k, role, rot_in, rot_out, rows, cols });
+        } else {
+            try rj.writer.print("{{\"code\":\"{s}\",\"kind\":\"packed\",\"layer\":{d},\"parts\":{{\"s_row\":\"{s}\",\"streams\":\"{s}\"}},\"role\":\"{s}\",\"rot_in\":{d},\"rot_out\":{d},\"shape\":[{d},{d}],\"shard\":0", .{ code.name(), layer, sr_k, st_k, role, rot_in, rot_out, rows, cols });
+        }
+        if (sign_in) |sn| try rj.writer.print(",\"sign_in\":\"{s}\"", .{sn});
+        try rj.writer.print(",\"unit\":{d}}}", .{@as(f32, 0.0625)});
+        try self.addRec(name, try rj.toOwnedSlice(), h.finalResult());
+    }
+
+    fn addPlain8(self: *TestBuilder, name: []const u8, role: []const u8, layer: i32, rows: usize, cols: usize, q_byte: u8, scale: f32) !void {
+        const sr = try self.keep(try self.al.alloc(u8, rows * 4));
+        for (0..rows) |r| std.mem.writeInt(u32, sr[r * 4 ..][0..4], @bitCast(scale), .little);
+        const u8_b = try self.keep(try self.al.alloc(u8, rows * cols));
+        @memset(u8_b, q_byte);
+        const sr_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::s_row", .{name}));
+        const u8_k = try self.keep(try std.fmt.allocPrint(self.al, "{s}::u8", .{name}));
+        try self.parts.append(self.al, .{ .st_name = sr_k, .dtype_str = "F32", .shape = .{ rows, 0, 0 }, .rank = 1, .data = sr });
+        try self.parts.append(self.al, .{ .st_name = u8_k, .dtype_str = "U8", .shape = .{ rows, cols, 0 }, .rank = 2, .data = u8_b });
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(sr);
+        h.update(u8_b);
+        const rj = try std.fmt.allocPrint(self.al, "{{\"kind\":\"plain8\",\"layer\":{d},\"parts\":{{\"s_row\":\"{s}\",\"u8\":\"{s}\"}},\"role\":\"{s}\",\"rot_in\":1,\"rot_out\":1,\"shape\":[{d},{d}],\"shard\":0}}", .{ layer, sr_k, u8_k, role, rows, cols });
+        try self.addRec(name, rj, h.finalResult());
+    }
+
+    fn finish(self: *TestBuilder, io_arg: std.Io, out_dir: []const u8, cfg_bytes: []const u8) !void {
+        std.sort.pdq(RecBuild, self.recs.items, {}, struct {
+            fn lt(_: void, lhs: RecBuild, rhs: RecBuild) bool {
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lt);
+        var st_hdr: std.Io.Writer.Allocating = .init(self.al);
+        defer st_hdr.deinit();
+        try st_hdr.writer.writeByte('{');
+        var off: u64 = 0;
+        for (self.parts.items, 0..) |p, pi| {
+            if (pi > 0) try st_hdr.writer.writeByte(',');
+            try st_hdr.writer.print("\"{s}\":{{\"dtype\":\"{s}\",\"shape\":", .{ p.st_name, p.dtype_str });
+            if (p.rank == 1)
+                try st_hdr.writer.print("[{d}]", .{p.shape[0]})
+            else if (p.rank == 2)
+                try st_hdr.writer.print("[{d},{d}]", .{ p.shape[0], p.shape[1] })
+            else
+                try st_hdr.writer.print("[{d},{d},{d}]", .{ p.shape[0], p.shape[1], p.shape[2] });
+            try st_hdr.writer.print(",\"data_offsets\":[{d},{d}]}}", .{ off, off + p.data.len });
+            off += p.data.len;
+        }
+        try st_hdr.writer.writeByte('}');
+        while ((st_hdr.written().len % 8) != 0) try st_hdr.writer.writeByte(' ');
+
+        const shard_name = "model-00001-of-00001.safetensors";
+        const shard_path = try std.fs.path.join(self.al, &.{ out_dir, shard_name });
+        defer self.al.free(shard_path);
+        const sf = try std.Io.Dir.cwd().createFile(io_arg, shard_path, .{});
+        defer sf.close(io_arg);
+        var sh_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var len_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_le, st_hdr.written().len, .little);
+        try sf.writeStreamingAll(io_arg, &len_le);
+        sh_hash.update(&len_le);
+        try sf.writeStreamingAll(io_arg, st_hdr.written());
+        sh_hash.update(st_hdr.written());
+        for (self.parts.items) |p| {
+            try sf.writeStreamingAll(io_arg, p.data);
+            sh_hash.update(p.data);
+        }
+        const shard_bytes = 8 + st_hdr.written().len + off;
+        const shard_doff = 8 + st_hdr.written().len;
+        const shard_sha = std.fmt.bytesToHex(sh_hash.finalResult(), .lower);
+
+        var ts_buf: std.Io.Writer.Allocating = .init(self.al);
+        defer ts_buf.deinit();
+        var t_buf: std.Io.Writer.Allocating = .init(self.al);
+        defer t_buf.deinit();
+        try ts_buf.writer.writeByte('{');
+        try t_buf.writer.writeByte('{');
+        for (self.recs.items, 0..) |rb, ri| {
+            if (ri > 0) {
+                try ts_buf.writer.writeByte(',');
+                try t_buf.writer.writeByte(',');
+            }
+            try ts_buf.writer.print("\"{s}\":\"{s}\"", .{ rb.name, &rb.sha_hex });
+            try t_buf.writer.print("\"{s}\":{s}", .{ rb.name, rb.rec_json });
+        }
+        try ts_buf.writer.writeByte('}');
+        try t_buf.writer.writeByte('}');
+
+        const w_placeholder = "0000000000000000000000000000000000000000000000000000000000000000";
+        const names_json = "{\"embedding\":\"embed_tokens.weight\",\"experts\":\"experts\",\"head\":\"lm_head.weight\",\"layers\":\"L\"}";
+        var man_aw: std.Io.Writer.Allocating = .init(self.al);
+        defer man_aw.deinit();
+        try man_aw.writer.print(
+            "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{s},\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"{s}\",\"group\":\"model\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{s},\"tile_order\":\"input_major\",\"version\":2}}",
+            .{ names_json, shard_bytes, shard_doff, shard_name, &shard_sha, w_placeholder, ts_buf.written(), w_placeholder, t_buf.written() },
+        );
+        const man_bytes = man_aw.written();
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.al, t_buf.written(), .{});
+        defer parsed.deinit();
+        var wh = std.crypto.hash.sha2.Sha256.init(.{});
+        wh.update("{\"tensor_sha256\":");
+        wh.update(ts_buf.written());
+        wh.update(",\"tensors\":{");
+        for (self.recs.items, 0..) |rb, ri| {
+            if (ri > 0) wh.update(",");
+            const kh = try std.fmt.allocPrint(self.al, "\"{s}\":{{", .{rb.name});
+            defer self.al.free(kh);
+            wh.update(kh);
+            const obj = parsed.value.object.get(rb.name).?.object;
+            var okeys: std.ArrayList([]const u8) = .empty;
+            defer okeys.deinit(self.al);
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                if (std.mem.eql(u8, e.key_ptr.*, "parts") or std.mem.eql(u8, e.key_ptr.*, "shard")) continue;
+                try okeys.append(self.al, e.key_ptr.*);
+            }
+            std.sort.pdq([]const u8, okeys.items, {}, struct {
+                fn lt(_: void, lhs: []const u8, rhs: []const u8) bool {
+                    return std.mem.lessThan(u8, lhs, rhs);
+                }
+            }.lt);
+            for (okeys.items, 0..) |k, ki| {
+                if (ki > 0) wh.update(",");
+                const v = obj.get(k).?;
+                if (std.mem.eql(u8, k, "unit")) {
+                    const fv: f64 = switch (v) {
+                        .float => v.float,
+                        .integer => @floatFromInt(v.integer),
+                        else => unreachable,
+                    };
+                    var ub: [17]u8 = undefined;
+                    wh.update(std.fmt.bufPrint(&ub, "\"unit\":\"{x:0>8}\"", .{@as(u32, @bitCast(@as(f32, @floatCast(fv))))}) catch unreachable);
+                } else {
+                    const vj = try std.json.Stringify.valueAlloc(self.al, v, .{ .whitespace = .minified });
+                    defer self.al.free(vj);
+                    const kvs = try std.fmt.allocPrint(self.al, "\"{s}\":{s}", .{ k, vj });
+                    defer self.al.free(kvs);
+                    wh.update(kvs);
+                }
+            }
+            wh.update("}");
+        }
+        wh.update("}}");
+        const w_hex_real = std.fmt.bytesToHex(wh.finalResult(), .lower);
+        const w_idx = std.mem.indexOf(u8, man_bytes, "\"weights_sha256\":\"").? + "\"weights_sha256\":\"".len;
+        @memcpy(man_bytes[w_idx..][0..64], &w_hex_real);
+
+        var sh = std.crypto.hash.sha2.Sha256.init(.{});
+        sh.update(man_bytes);
+        const sig_hex = std.fmt.bytesToHex(sh.finalResult(), .lower);
+        const sig_idx = std.mem.indexOf(u8, man_bytes, "\"signature\":\"").? + "\"signature\":\"".len;
+        @memcpy(man_bytes[sig_idx..][0..64], &sig_hex);
+
+        const cfg_p = try std.fs.path.join(self.al, &.{ out_dir, "config.json" });
+        defer self.al.free(cfg_p);
+        try std.Io.Dir.cwd().writeFile(io_arg, .{ .sub_path = cfg_p, .data = cfg_bytes });
+        const man_p = try std.fs.path.join(self.al, &.{ out_dir, fitq2.manifest_filename });
+        defer self.al.free(man_p);
+        try std.Io.Dir.cwd().writeFile(io_arg, .{ .sub_path = man_p, .data = man_bytes });
+    }
+};
+
+test "inkling2 fitq2_loader: auto-detect, sizing, dense TP=2, MoE resident+pager, DSpark MTP & vision preservation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    const cfg_json =
+        \\{
+        \\  "architectures": ["Inkling2LoopForConditionalGeneration"],
+        \\  "model_type": "inkling2_loop",
+        \\  "quantization_config": {
+        \\    "quant_method": "fitq",
+        \\    "manifest": "fitq_manifest.json",
+        \\    "tile_order": "input_major",
+        \\    "version": "2.0"
+        \\  },
+        \\  "text_config": {
+        \\    "hidden_size": 128,
+        \\    "num_hidden_layers": 1,
+        \\    "n_routed_experts": 2,
+        \\    "num_experts_per_tok": 1,
+        \\    "intermediate_size": 64,
+        \\    "vocab_size": 32,
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 32,
+        \\    "d_rel": 16,
+        \\    "rel_extent": 16,
+        \\    "sconv_kernel_size": 4,
+        \\    "n_layers_per_attn_res_block": 2,
+        \\    "loop_config": { "core_start": 0, "core_end": 1, "num_passes": 1, "gate_rank": 16 }
+        \\  }
+        \\}
+    ;
+
+    var b: TestBuilder = .{ .al = allocator };
+    defer b.deinit();
+
+    // Signs
+    try b.addSigns("sig.h128", 128, 128, 0x5A5A3C3C);
+    try b.addSigns("sig.h128_b64", 128, 64, 0x5A5A3C3C);
+    try b.addSigns("sig.i64_b32", 64, 32, 0x3C3C5A5A);
+
+    // Globals
+    try b.addExactBf16Val("embed_tokens.weight", "embedding", -1, 32, 128, 0.5);
+    try b.addExactBf16Val("embed_norm.weight", "native", -1, 128, 0, 1.0);
+    try b.addExactBf16Val("norm.weight", "native", -1, 128, 0, 1.0);
+    try b.addExactBf16Val("final_ar_q", "native", -1, 128, 0, 0.25);
+    try b.addPlain8("lm_head.weight", "head", -1, 32, 128, 132, 0.25); // (132-128)*0.25 = 1.0
+
+    // Dense L0 (sliding, loop): use rot_out=64 on row-sharded w_q/w_gate and rot_in=64 on k-sharded w_o
+    // so TP=2 shards align with FWHT blocks and stay packed fq4 (matching real Inkling-2-Mini 1536 % 128 == 0).
+    try b.addPacked("L0.w_q", "layers", 0, .fq4, 128, 128, 128, 64, "sig.h128", 0x33);
+    try b.addPacked("L0.w_k", "layers", 0, .fq2p5, 64, 128, 128, 1, "sig.h128", 0x33);
+    try b.addPlain8("L0.w_v", "layers", 0, 64, 128, 129, 0.5);
+    try b.addPacked("L0.w_gate", "layers", 0, .fq4, 128, 128, 128, 64, "sig.h128", 0x33);
+    try b.addPacked("L0.w_rel", "layers", 0, .fq4, 64, 128, 128, 1, "sig.h128", 0x33);
+    try b.addExactBf16Val("L0.w_sink", "layers", 0, 4, 128, 0.125);
+    try b.addPacked("L0.w_o", "layers", 0, .fq4, 128, 128, 64, 128, "sig.h128_b64", 0x33);
+    try b.addExactBf16Val("L0.mlp_ar_q", "layers", 0, 128, 0, 0.5);
+    try b.addExactBf16Val("L0.attn_norm_w", "layers", 0, 128, 0, 1.0);
+    try b.addExactBf16Val("L0.post_attn_norm_w", "layers", 0, 128, 0, 1.0);
+    try b.addExactBf16Val("L0.q_scale", "layers", 0, 128, 0, 1.0);
+    try b.addExactBf16Val("L0.rel_scale", "layers", 0, 64, 0, 1.0);
+    try b.addExactBf16Val("L0.rel_proj_t", "layers", 0, 16, 16, 0.25);
+    try b.addExactBf16Val("L0.k_conv_w", "layers", 0, 4 * 64, 0, 0.25);
+    try b.addExactBf16Val("L0.v_conv_w", "layers", 0, 4 * 64, 0, 0.25);
+    try b.addExactBf16Val("L0.post_attn_conv_w", "layers", 0, 4 * 128, 0, 0.25);
+    try b.addExactBf16Val("L0.post_mlp_conv_w", "layers", 0, 4 * 128, 0, 0.25);
+    try b.addInt8Row("L0.w_router", "layers", 2, 128, 132, 0.125);
+    try b.addExactBf16Val("L0.router_bias", "layers", 0, 2, 0, 0.0);
+
+    // Split MoE experts (e0, e1) with input_major packed codes
+    for (0..2) |e| {
+        try b.addPacked(try b.keep(try std.fmt.allocPrint(allocator, "L0.moe.e{d}.w1", .{e})), "experts", 0, .fq4, 64, 128, 128, 32, "sig.h128", 0x33);
+        try b.addPacked(try b.keep(try std.fmt.allocPrint(allocator, "L0.moe.e{d}.w3", .{e})), "experts", 0, .fq4, 64, 128, 128, 32, "sig.h128", 0x44);
+        try b.addPacked(try b.keep(try std.fmt.allocPrint(allocator, "L0.moe.e{d}.w2", .{e})), "experts", 0, .fq2p5, 128, 64, 32, 128, "sig.i64_b32", 0x33);
+    }
+
+    // Vision tower (must be preserved!)
+    try b.addExactBf16Val("vis.patch_w", "vision", -1, 16, 64, 0.5);
+    try b.addExactBf16Val("model.visual.proj_out.weight", "vision", -1, 16, 16, 0.25);
+
+    // DSpark MTP (must be preserved!)
+    const draft_ids = [_]u32{ 1, 5, 9, 13 };
+    try b.addExactU32("mtp.draft_vocab_ids", "mtp", &draft_ids);
+    try b.addExactF32("mtp.hidden_out_w", "mtp", -1, &@as([128 * 2]f32, @splat(0.5)), &.{ 128, 2 });
+    try b.addExactF32("mtp.hidden_out_b", "mtp", -1, &@as([128]f32, @splat(0.25)), &.{128});
+    try b.addExactBf16Val("mtp.fuse_weight", "mtp", -1, 4, 4, 1.0);
+
+    try b.finish(io, dir_path, cfg_json);
+
+    // 1. Auto-detection (directory AND direct fitq_manifest.json path)
+    const man_path = try std.fs.path.join(allocator, &.{ dir_path, fitq2.manifest_filename });
+    defer allocator.free(man_path);
+    try std.testing.expect(isFitq2Path(io, dir_path));
+    try std.testing.expect(isFitq2Path(io, man_path));
+    try std.testing.expect(isInkling2Fitq2Dir(allocator, io, dir_path));
+    try std.testing.expect(isInkling2Fitq2Dir(allocator, io, man_path));
+    try std.testing.expectEqual(Inkling2SourceFormat.fitq2_dir, detectSourceFormat(io, dir_path));
+    try std.testing.expectEqual(Inkling2SourceFormat.hi2blob1_legacy, detectSourceFormat(io, "/nonexistent/model.hix2pack"));
+
+    // 2. Header-only sizing preserves vision, DSpark MTP, and experts
+    const sz = try readPackSizing(allocator, io, dir_path, 2);
+    try std.testing.expect(sz.has_pack);
+    try std.testing.expect(sz.has_vision);
+    try std.testing.expect(sz.has_dspark);
+    try std.testing.expect(sz.is_single_copy);
+    try std.testing.expectEqual(@as(usize, 2), sz.num_vision_records);
+    try std.testing.expectEqual(@as(usize, 4), sz.num_mtp_records);
+    try std.testing.expectEqual(@as(usize, 6), sz.num_expert_records);
+    try std.testing.expect(sz.vis_bytes > 0 and sz.mtp_bytes > 0 and sz.hi2_bytes > 0);
+    try std.testing.expect(sz.embed_bytes > 0 and sz.lm_head_bytes > 0);
+
+    // 3. Open verified container & load globals + dense TP=2 layer + resident MoE
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, dir_path, .inkling2_loop, true);
+    defer opened.c.close();
+    const src = Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+
+    var mock = MockHal{ .allocator = allocator };
+    defer mock.deinitAll();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockHal.vtable };
+    var arena = try arena_mod.VramArena.init(dev, 0, 16 * 1024 * 1024, .host_pinned);
+    defer arena.deinit(dev);
+    var sign_cache = SignCache.init(allocator);
+    defer sign_cache.deinit();
+
+    const sh2 = try sharding.Inkling2ShardingPlan.initForKernelAbi(4, 2, 64, 32, 2, 1);
+    const gl = try loadGlobals(allocator, dev, &arena, &src, &sign_cache, &opened.mc, sh2, false);
+    try std.testing.expect(gl.lm_head.isFitq2());
+    try std.testing.expectEqual(@as(u32, 16), gl.lm_head.desc.r_total);
+
+    const lw = try loadDenseLayer(allocator, dev, &arena, &src, &sign_cache, &opened.mc, sh2, 0, false);
+    try std.testing.expect(lw.has_fitq2_dense);
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ4, lw.w_q.desc.code);
+    try std.testing.expectEqual(@as(u32, 64), lw.w_q.desc.r_total);
+    try std.testing.expectEqual(@as(u32, 64), lw.w_o.desc.k_cols);
+    // Shared sign_in deduplicated across w_q, w_k, w_gate, w_rel
+    try std.testing.expect(lw.w_q.desc.sign_in_va != 0);
+    try std.testing.expectEqual(lw.w_q.desc.sign_in_va, lw.w_k.desc.sign_in_va);
+    try std.testing.expectEqual(lw.w_q.desc.sign_in_va, lw.w_gate.desc.sign_in_va);
+    try std.testing.expectEqual(lw.w_q.desc.sign_in_va, lw.w_rel.desc.sign_in_va);
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_V2_PLAIN8, lw.w_v.desc.code);
+
+    const res_moe = try loadLayerExpertsResident(allocator, dev, &arena, &src, &sign_cache, &opened.mc, sh2, 0);
+    try std.testing.expectEqual(Inkling2MoeLayout.split_w1_w3_w2, res_moe.layout);
+    try std.testing.expectEqual(@as(usize, 2), res_moe.n_experts);
+    try std.testing.expect(res_moe.w1_or_w13_va != 0 and res_moe.w3_va != 0 and res_moe.w2_va != 0);
+
+    // 4. Cold RAM calculation + Inkling2Fitq2Pager offload lifecycle
+    const cold_ram = try computeColdRamNoSpillBytesFromFitq2(allocator, io, dir_path, &opened.mc, 2, 1, 1, false);
+    try std.testing.expect(cold_ram != null and cold_ram.? > 0);
+
+    var pager = try Inkling2Fitq2Pager.initFromSource(allocator, null, null, &src, &opened.mc, sh2, .{
+        .vram_budget_mb = 1,
+        .ram_slots_per_layer = 2,
+        .min_slots_per_layer = 1,
+    });
+    defer pager.deinit();
+    var emu_w13: [2]abi.Hix2FitqDesc = undefined;
+    var emu_w2: [2]abi.Hix2FitqDesc = undefined;
+    pager.attachHostEmuDescs(0, &emu_w13, &emu_w2);
+    try pager.prepareLayerExperts(0, &.{1}, null);
+    try std.testing.expect(pager.isExpertResidentInVram(0, 1));
+    try std.testing.expectEqual(@as(u32, 64), emu_w13[1].r_total); // 32 (w1) + 32 (w3) at TP=2
+    try std.testing.expectEqual(@as(u32, 32), emu_w2[1].k_cols); // 64/2 at TP=2
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ4, emu_w13[1].code);
+    try std.testing.expectEqual(abi.HIX2_FITQ_CODE_FQ2P5, emu_w2[1].code);
+
+    // 5. DSpark MTP & Vision preservation + foldLmHeadIntoDspark numerical parity
+    const vis_recs = try collectRecordsByRole(allocator, &opened.c.head, .vision);
+    defer allocator.free(vis_recs);
+    try std.testing.expectEqual(@as(usize, 2), vis_recs.len);
+    const mtp_recs = try collectRecordsByRole(allocator, &opened.c.head, .mtp);
+    defer allocator.free(mtp_recs);
+    try std.testing.expectEqual(@as(usize, 4), mtp_recs.len);
+
+    const got_ids = (try resolveDraftVocabIdsFromFitq2(allocator, &src, 32)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(got_ids);
+    try std.testing.expectEqualSlices(u32, &draft_ids, got_ids);
+
+    // lm_head rows are all 1.0, how is all 0.5, hob is all 0.25 over H=128:
+    // fold_w = 128 * 1.0 * 0.5 = 64.0, fold_b = 128 * 1.0 * 0.25 = 32.0.
+    const folded = try foldLmHeadIntoDspark(allocator, &src, "lm_head.weight", "mtp.hidden_out_w", "mtp.hidden_out_b", got_ids, 128, 2);
+    defer {
+        allocator.free(folded.fold_w);
+        allocator.free(folded.fold_b);
+    }
+    try std.testing.expectEqual(@as(usize, 4 * 2), folded.fold_w.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 64.0), @as(f32, @floatCast(@as(f16, @bitCast(folded.fold_w[0])))), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 32.0), folded.fold_b[0], 0.01);
+
+    // 6. Fail-closed shape & rotation-limit validation + input_major split->fused interleaving check
+    try std.testing.expectError(error.InvalidFitqShape, uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "L0.w_q", 64, 128, .full, false));
+    {
+        const q_rec = try opened.c.index().lookup("L0.w_q", null);
+        const saved_rot_out = @constCast(q_rec).rot_out;
+        @constCast(q_rec).rot_out = 256;
+        defer @constCast(q_rec).rot_out = saved_rot_out;
+        try std.testing.expectError(error.UnsupportedFitqRotation, uploadFitq2Mat(allocator, dev, &arena, &src, &sign_cache, "L0.w_q", 128, 128, .full, false));
+    }
+    {
+        const m1 = try src.lookupMeta("L0.moe.e0.w1");
+        const m3 = try src.lookupMeta("L0.moe.e0.w3");
+        const p1 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m1, .full, v2_codec_opts);
+        const p3 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m3, .full, v2_codec_opts);
+        var merged = try combineSplitW1W3IntoW13(allocator, &p1, &p3, &.{});
+        defer merged.deinit(allocator);
+        // k_tiles=8, r1_tiles=4 (fill 0x33), r3_tiles=4 (fill 0x44), W words/tile
+        const tb = p1.w_words * 4;
+        const r1_b = 4 * tb;
+        const r3_b = 4 * tb;
+        try std.testing.expectEqual(@as(usize, 8 * (r1_b + r3_b)), merged.qdata.len);
+        for (0..8) |kt| {
+            const slab = merged.qdata[kt * (r1_b + r3_b) ..][0 .. r1_b + r3_b];
+            try std.testing.expect(std.mem.allEqual(u8, slab[0..r1_b], 0x33));
+            try std.testing.expect(std.mem.allEqual(u8, slab[r1_b..], 0x44));
+        }
+        // out_signs: w1 fills 0xAAAAAAAA (64 bits), w3 fills 0x55555555 (64 bits)
+        try std.testing.expectEqual(@as(usize, 4), merged.out_signs.len);
+        try std.testing.expectEqual(@as(u32, 0xAAAAAAAA), merged.out_signs[0]);
+        try std.testing.expectEqual(@as(u32, 0xAAAAAAAA), merged.out_signs[1]);
+        try std.testing.expectEqual(@as(u32, 0x55555555), merged.out_signs[2]);
+        try std.testing.expectEqual(@as(u32, 0x55555555), merged.out_signs[3]);
+    }
+    // 7. Verify vision tensor upload round-trip (both vis.* and model.visual.* naming)
+    {
+        const pw_sl = try uploadFitq2F16Tensor(allocator, dev, &arena, &src, try findVisionTensor(opened.c.index(), "vis.patch_w", null), 16 * 64);
+        var pw_got: [16 * 64]u16 = undefined;
+        try arena.copyOut(dev, std.mem.sliceAsBytes(&pw_got), pw_sl);
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.5))), pw_got[0]);
+
+        const po_sl = try uploadFitq2F32Tensor(allocator, dev, &arena, &src, try findVisionTensor(opened.c.index(), "vis.proj_out_w", "model.visual.proj_out.weight"), 16 * 16);
+        var po_got: [16 * 16]f32 = undefined;
+        try arena.copyOut(dev, std.mem.sliceAsBytes(&po_got), po_sl);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), po_got[0], 1e-4);
+    }
+}
+
+test "inkling2 fitq2_loader: dispatch kernel selectors pick m4/m8 and grouped variants" {
+    const mk = struct {
+        fn d(id: u64) hal.KernelDesc {
+            var kd = std.mem.zeroes(hal.KernelDesc);
+            kd.symbol_ptr = id;
+            return kd;
+        }
+    }.d;
+    var fk: Fitq2Kernels = .{ .loaded = true };
+    const idx = abi.HIX2_FITQ_CODE_FQ4 - abi.HIX2_FITQ_CODE_V2_BASE;
+    fk.by_code[idx] = .{
+        .gemv_a8 = mk(0x10),
+        .gemv_a8_m4 = mk(0x14),
+        .gemv_a8_m8 = mk(0x18),
+        .gemv_a8_grouped = mk(0x20),
+        .gemv_a8_grouped_m4 = mk(0x24),
+        .gemv_a8_cta_sk4_grouped = mk(0x30),
+        .gemv_a8_cta_sk4_grouped_m4 = mk(0x34),
+        .has_m4_m8 = true,
+    };
+    try std.testing.expectEqual(@as(u64, 0x14), selectDenseGemvKernel(&fk, abi.HIX2_FITQ_CODE_FQ4, 2).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x18), selectDenseGemvKernel(&fk, abi.HIX2_FITQ_CODE_FQ4, 6).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x10), selectDenseGemvKernel(&fk, abi.HIX2_FITQ_CODE_FQ4, 16).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x24), selectExpertGroupedKernel(&fk, abi.HIX2_FITQ_CODE_FQ4, false, 4).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x34), selectExpertGroupedKernel(&fk, abi.HIX2_FITQ_CODE_FQ4, true, 3).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0x30), selectExpertGroupedKernel(&fk, abi.HIX2_FITQ_CODE_FQ4, true, 8).symbol_ptr);
+}
+
+test "inkling2 fitq2_loader: classifyRecord maps HF/LLM/canonical names and never drops vision or MTP" {
+    try std.testing.expectEqual(RecordRole.vision, classifyRecord("vis.L0.qkv_w", "vision"));
+    try std.testing.expectEqual(RecordRole.vision, classifyRecord("model.visual.proj_out.weight", "native"));
+    try std.testing.expectEqual(RecordRole.mtp, classifyRecord("mtp.fuse_weight", "mtp"));
+    try std.testing.expectEqual(RecordRole.mtp, classifyRecord("mtp.L0.qkv_w", "drafter"));
+    try std.testing.expectEqual(RecordRole.moe_expert, classifyRecord("L0.moe.e3.w13", "experts"));
+    try std.testing.expectEqual(RecordRole.moe_expert, classifyRecord("model.language_model.layers.0.mlp.experts.e2.w2.weight", "layers"));
+    try std.testing.expectEqual(RecordRole.dense_sharded, classifyRecord("model.llm.layers.0.attn.wq_du.weight", "layers"));
+    try std.testing.expectEqual(RecordRole.dense_sharded, classifyRecord("model.language_model.layers.0.self_attn.o_proj.linear.weight", "layers"));
+    try std.testing.expectEqual(RecordRole.dense_msg, classifyRecord("L6.qkv_msg_wd", "layers"));
+    try std.testing.expectEqual(RecordRole.dense_msg, classifyRecord("model.language_model.layers.6.mlp_message_gate.down_proj.weight", "layers"));
+    try std.testing.expectEqual(RecordRole.embed, classifyRecord("model.llm.embed.weight", "embedding"));
+    try std.testing.expectEqual(RecordRole.lm_head, classifyRecord("model.llm.unembed.weight", "head"));
+}
