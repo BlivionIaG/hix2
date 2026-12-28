@@ -3943,6 +3943,41 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         });
         return error.InvalidArgs;
     }
+    if (c.speculator_mode != .none and c.speculator_mode != .auto) {
+        try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.mtp_steps_explicit or c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or
+        c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
+    {
+        try out.print("Error: external speculator / --mtp-steps flags are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+        try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
+        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.spotlight or c.spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode == .auto) {
+        try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under mistral5 PP={d}\n", .{pp_w});
+        try out.flush();
+    }
+    if (!c.no_vision) {
+        try out.print("[hix2-pp] note: vision is not yet supported under mistral5 PP={d}; disabling vision tower (--no-vision)\n", .{pp_w});
+        try out.flush();
+    }
     const info0 = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, null);
     const total_blocks: u32 = if (info0.n_blocks > 0) info0.n_blocks else info0.n_gdp + info0.n_dsa;
     const plan = try pp_coord.validateAndPlan(total_blocks, tp_w, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
