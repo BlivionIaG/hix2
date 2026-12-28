@@ -43,9 +43,13 @@ pub const AceMusicConfig = struct {
         }
         const total_samples_f = @as(f64, duration_sec) * @as(f64, @floatFromInt(self.sample_rate));
         const raw_frames_f = @ceil(total_samples_f / @as(f64, @floatFromInt(self.latent_downsample_factor)));
-        const raw_frames: usize = @intFromFloat(@max(raw_frames_f, @as(f64, @floatFromInt(self.patch_size))));
+        const clamped_f = @max(raw_frames_f, @as(f64, @floatFromInt(self.patch_size)));
+        const max_f: f64 = @floatFromInt(std.math.maxInt(usize));
+        if (!std.math.isFinite(clamped_f) or clamped_f >= max_f) return Error.InvalidAceMusicConfig;
+        const raw_frames: usize = @intFromFloat(clamped_f);
         const p: usize = self.patch_size;
-        return ((raw_frames + p - 1) / p) * p;
+        const padded = std.math.add(usize, raw_frames, p - 1) catch return Error.InvalidAceMusicConfig;
+        return (padded / p) * p;
     }
 
     pub fn numPatches(self: *const AceMusicConfig, latent_frames: usize) Error!usize {
@@ -214,4 +218,6 @@ test "AceMusicConfig rejects invalid architecture and parameter combinations" {
     try std.testing.expectError(Error.InvalidConfigJson, AceMusicConfig.parseFromJson(allocator, "{\"flow_shift\":true}"));
     try std.testing.expectError(Error.InvalidConfigJson, AceMusicConfig.parseFromJson(allocator, "{\"qk_norm\":1}"));
     try std.testing.expectError(Error.InvalidConfigJson, AceMusicConfig.parseFromJson(allocator, "{\"model_type\":42}"));
+    const huge = AceMusicConfig{ .max_duration_sec = 1e30 };
+    try std.testing.expectError(Error.InvalidAceMusicConfig, huge.maxLatentFrames());
 }
