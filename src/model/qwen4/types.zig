@@ -1500,6 +1500,8 @@ pub const V5WeightHandle = struct {
     fitq_code_mask: u32 = 0,
     fitq_has_out_rot: bool = false,
     fitq_out_signs_resident: bool = false,
+    fitq_max_rot_in: u32 = 0,
+    fitq_uniform_rot_out: bool = true,
     ggml_kind: ggml_quant.GgmlKind = .iq4_nl,
     num_slices: u32,
     needs_pair_quant: bool,

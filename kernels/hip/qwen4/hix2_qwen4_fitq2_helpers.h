@@ -75,7 +75,7 @@ __device__ __forceinline__ void qwen4_fitq2_unrot_rows_desc(
     G_CPTR(uint32_t) osig = (desc->out_signs_va != 0ull)
         ? reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va)
         : nullptr;
-    const uint32_t tiles = n_cols >> 7;
+    const uint32_t tiles = (n_cols + 127u) >> 7;
     const uint32_t tot_tiles = m_rows * tiles;
     for (uint32_t tr = global_wave; tr < tot_tiles; tr += total_waves) {
         const uint32_t t_row = tr / tiles;

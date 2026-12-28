@@ -866,7 +866,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                 G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                                 const uint32_t code = desc->code;
                                 col = blk * 64u + half * 32u + lane;
-                                if (!is_grouped && code == HIX2_FITQ_CODE_V2_PLAIN8) {
+                                if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
                                     const uint32_t rp = sk_part;
                                     const uint32_t rs = s_splits;
                                     uint32_t rpack = rp | (rs << 4);

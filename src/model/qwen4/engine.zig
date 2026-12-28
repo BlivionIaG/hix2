@@ -321,26 +321,25 @@ pub const Qwen4Engine = struct {
     fn fitq2HandleMegaEligible(vh: *const types.V5WeightHandle) bool {
         if (!vh.isFitq2()) return false;
         const d = vh.fitq_desc0;
-        if (d.rot_in > 128 or d.rot_out > 128) return false;
+        const max_rot_in = @max(d.rot_in, vh.fitq_max_rot_in);
+        if (max_rot_in > 128 or d.rot_out > 128) return false;
+        if (!vh.fitq_uniform_rot_out) return false;
         if ((d.k_cols & 127) != 0 or (d.r_total & 15) != 0) return false;
         if (d.k_cols == 0 or d.r_total == 0) return false;
+        if ((d.rot_out > 1 or vh.fitq_has_out_rot) and (d.r_total & 127) != 0) return false;
         const mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(d.code));
         if ((mask & ~FITQ2_MEGA_V4_MASK) != 0) return false;
         return true;
     }
 
-    fn supportsFitq2Megakernel(self: *const Qwen4Engine) bool {
-        if (!MEGA_SUPPORTS_FITQ2 or self.w.mc.quant_format != .fitq) return true;
-        if (!fitq2HandleMegaEligible(&self.w.lm_head)) return false;
-        const max_k_blk: u64 = (@as(u64, @max(self.w.mc.hidden_size, @max(self.w.mc.intermediate_size, self.w.mc.shared_expert_intermediate_size))) + 127) / 128;
-        const h_blk: u64 = (@as(u64, self.w.mc.hidden_size) + 127) / 128;
-        const top_k: u64 = @max(@as(u64, 1), @as(u64, self.w.mc.activeMoeTopk()));
-        const rk0 = self.scratch;
-        if (rk0.x_sc.size < top_k * 2 * max_k_blk * 4) return false;
-        if (rk0.aux_x_sc_0.size < 2 * h_blk * 4) return false;
-        if (rk0.aux_x_sc_1.size < 2 * h_blk * 4) return false;
-        if (rk0.sh_x_sc.size < 2 * max_k_blk * 4) return false;
-        for (self.w.layers) |*lw| {
+    fn fitq2RankMegaEligible(self: *const Qwen4Engine, rw: *const weights.Qwen4Weights, rs: *const types.Qwen4Scratch, max_k_blk: u64, h_blk: u64, top_k: u64) bool {
+        _ = self;
+        if (!fitq2HandleMegaEligible(&rw.lm_head)) return false;
+        if (rs.x_sc.size < top_k * 2 * max_k_blk * 4) return false;
+        if (rs.aux_x_sc_0.size < 2 * h_blk * 4) return false;
+        if (rs.aux_x_sc_1.size < 2 * h_blk * 4) return false;
+        if (rs.sh_x_sc.size < 2 * max_k_blk * 4) return false;
+        for (rw.layers) |*lw| {
             switch (lw.attn) {
                 .gdn => |*gw| {
                     if (!fitq2HandleMegaEligible(&gw.qkv)) return false;
@@ -359,6 +358,24 @@ pub const Qwen4Engine = struct {
             if (!fitq2HandleMegaEligible(&lw.moe.sh_gate)) return false;
             if (!fitq2HandleMegaEligible(&lw.moe.sh_up)) return false;
             if (!fitq2HandleMegaEligible(&lw.moe.sh_down)) return false;
+        }
+        return true;
+    }
+
+    fn supportsFitq2Megakernel(self: *const Qwen4Engine) bool {
+        if (!MEGA_SUPPORTS_FITQ2 or self.w.mc.quant_format != .fitq) return true;
+        const max_k_blk: u64 = (@as(u64, @max(self.w.mc.hidden_size, @max(self.w.mc.intermediate_size, self.w.mc.shared_expert_intermediate_size))) + 127) / 128;
+        const h_blk: u64 = (@as(u64, self.w.mc.hidden_size) + 127) / 128;
+        const top_k: u64 = @max(@as(u64, 1), @as(u64, self.w.mc.activeMoeTopk()));
+        const world: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world)));
+        for (0..world) |r| {
+            if (r == 0) {
+                if (!self.fitq2RankMegaEligible(&self.w, &self.scratch, max_k_blk, h_blk, top_k)) return false;
+            } else {
+                if (r - 1 >= self.peer_ranks.len) return false;
+                const pr = &self.peer_ranks[r - 1];
+                if (!self.fitq2RankMegaEligible(&pr.w, &pr.scratch, max_k_blk, h_blk, top_k)) return false;
+            }
         }
         return true;
     }
@@ -1782,7 +1799,13 @@ pub const Qwen4Engine = struct {
                 rk.k.verify_moe_layer_fitq2_tp
             else
                 rk.k.verify_moe_layer_fitq2;
-            const fitq2_slices_ok = is_fitq2 and !split_env_disabled and
+            const specialized_layout_ok = rk.w.layers.len > 0 and rk.w.layers[0].attn == .gdn and blk_slo: {
+                for (rk.w.layers) |*lw| {
+                    if (lw.attn == .qsa and lw.ple != null) break :blk_slo false;
+                }
+                break :blk_slo true;
+            };
+            const fitq2_slices_ok = is_fitq2 and !split_env_disabled and specialized_layout_ok and
                 fitq2_gdn_k.symbol_ptr != 0 and
                 fitq2_qsa_k.symbol_ptr != 0 and
                 fitq2_lm_k.symbol_ptr != 0 and
