@@ -782,6 +782,86 @@ fn setCuMaskCachedWithIoctl(
     return true;
 }
 
+fn mapCuMaskErrorToHal(err: CuMaskError) hal.Error {
+    return switch (err) {
+        error.Unsupported => error.Unsupported,
+        else => error.IoctlFailed,
+    };
+}
+
+const CuMaskQueueState = struct {
+    queue_id: u32,
+    has_cu_mask: *bool,
+    cu_mask_cus: *u32,
+    cu_mask_cached: *?CuMask,
+    cu_mask_updates: *u64,
+    cu_mask_noop_skips: *u64,
+};
+
+/// Transactional regime transition helper: snapshots `regime.*` and rolls it
+/// back if mask derivation or either `SET_CU_MASK` ioctl fails. Per-queue
+/// `cu_mask_cached` stays synced to hardware, so retrying after a partial
+/// success (1st ioctl succeeded, 2nd failed) hits the 1st queue's cache and
+/// re-issues only the failed ioctl before committing the regime state.
+fn applyDynamicCuMaskRegimeWith(
+    ioctl_ctx: anytype,
+    comptime ioctl_fn: fn (@TypeOf(ioctl_ctx), u32, usize) linux.E,
+    regime: *step_pipeline.CuMaskRegimeController,
+    cu_count: u32,
+    array_count: u32,
+    dq: CuMaskQueueState,
+    pq: CuMaskQueueState,
+    n_dec: usize,
+    n_prefill: usize,
+) CuMaskError!step_pipeline.CuMaskRegimeUpdate {
+    const saved_regime = regime.*;
+    errdefer regime.* = saved_regime;
+
+    const upd = regime.update(cu_count, n_dec, n_prefill);
+    if (!upd.anyMaskChanged()) {
+        dq.cu_mask_noop_skips.* += 1;
+        pq.cu_mask_noop_skips.* += 1;
+        return upd;
+    }
+
+    const pair = try dynamicCuMaskPair(cu_count, upd.split, array_count);
+    if (upd.decode_changed) {
+        const d_applied = try setCuMaskCachedWithIoctl(
+            ioctl_ctx,
+            ioctl_fn,
+            dq.queue_id,
+            dq.cu_mask_cached,
+            pair.decode,
+            cu_count,
+        );
+        if (d_applied) {
+            dq.has_cu_mask.* = (pair.decode.popCount() < cu_count);
+            dq.cu_mask_cus.* = pair.decode.popCount();
+            dq.cu_mask_updates.* += 1;
+        } else {
+            dq.cu_mask_noop_skips.* += 1;
+        }
+    }
+    if (upd.prefill_changed) {
+        const p_applied = try setCuMaskCachedWithIoctl(
+            ioctl_ctx,
+            ioctl_fn,
+            pq.queue_id,
+            pq.cu_mask_cached,
+            pair.prefill,
+            cu_count,
+        );
+        if (p_applied) {
+            pq.has_cu_mask.* = (pair.prefill.popCount() < cu_count);
+            pq.cu_mask_cus.* = pair.prefill.popCount();
+            pq.cu_mask_updates.* += 1;
+        } else {
+            pq.cu_mask_noop_skips.* += 1;
+        }
+    }
+    return upd;
+}
+
 /// Derives the automatic prefill CU mask from live KFD topology `cu_count` and
 /// `--decode-qos <auto|on|off>` (zero hardcoded CU counts, zero user hex masks):
 ///   - `off`: null (full CUs, standard priority)
@@ -1303,8 +1383,8 @@ pub const KfdAql = struct {
 
     /// Dynamically updates the `.realtime` decode and `.prefill` queue CU masks
     /// for `dev` based on live `(n_dec, n_prefill)` step counts, using per-device
-    /// hysteresis and cached-mask elision so `AMDKFD_IOC_SET_CU_MASK` only fires
-    /// when a queue's actual bitmask changes.
+    /// hysteresis, transactional regime commit, and cached-mask elision so
+    /// `AMDKFD_IOC_SET_CU_MASK` only fires when a queue's actual bitmask changes.
     pub fn applyDynamicCuMaskRegime(
         self: *KfdAql,
         dev: u32,
@@ -1324,48 +1404,45 @@ pub const KfdAql = struct {
         if (dq.dev_idx != dev or pq.dev_idx != dev) return error.InvalidArgument;
         const d = &self.devs[dev];
         const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
-        const upd = d.cu_regime.update(cu_count, n_dec, n_prefill);
-        if (!upd.anyMaskChanged()) {
-            dq.cu_mask_noop_skips += 1;
-            pq.cu_mask_noop_skips += 1;
-            return upd;
-        }
-        const pair = try dynamicCuMaskPair(cu_count, upd.split, d.topo.array_count);
-        if (upd.decode_changed) {
-            const d_applied = try setCuMaskCachedWithIoctl(
-                self.kfd_fd,
-                kfdIoctlErrno,
-                dq.queue_id,
-                &dq.cu_mask_cached,
-                pair.decode,
-                cu_count,
-            );
-            if (d_applied) {
-                dq.has_cu_mask = (pair.decode.popCount() < cu_count);
-                dq.cu_mask_cus = pair.decode.popCount();
-                dq.cu_mask_updates += 1;
-            } else {
-                dq.cu_mask_noop_skips += 1;
-            }
-        }
-        if (upd.prefill_changed) {
-            const p_applied = try setCuMaskCachedWithIoctl(
-                self.kfd_fd,
-                kfdIoctlErrno,
-                pq.queue_id,
-                &pq.cu_mask_cached,
-                pair.prefill,
-                cu_count,
-            );
-            if (p_applied) {
-                pq.has_cu_mask = (pair.prefill.popCount() < cu_count);
-                pq.cu_mask_cus = pair.prefill.popCount();
-                pq.cu_mask_updates += 1;
-            } else {
-                pq.cu_mask_noop_skips += 1;
-            }
-        }
-        return upd;
+        return applyDynamicCuMaskRegimeWith(
+            self.kfd_fd,
+            kfdIoctlErrno,
+            &d.cu_regime,
+            cu_count,
+            d.topo.array_count,
+            .{
+                .queue_id = dq.queue_id,
+                .has_cu_mask = &dq.has_cu_mask,
+                .cu_mask_cus = &dq.cu_mask_cus,
+                .cu_mask_cached = &dq.cu_mask_cached,
+                .cu_mask_updates = &dq.cu_mask_updates,
+                .cu_mask_noop_skips = &dq.cu_mask_noop_skips,
+            },
+            .{
+                .queue_id = pq.queue_id,
+                .has_cu_mask = &pq.has_cu_mask,
+                .cu_mask_cus = &pq.cu_mask_cus,
+                .cu_mask_cached = &pq.cu_mask_cached,
+                .cu_mask_updates = &pq.cu_mask_updates,
+                .cu_mask_noop_skips = &pq.cu_mask_noop_skips,
+            },
+            n_dec,
+            n_prefill,
+        );
+    }
+
+    fn applyDynamicCuMaskRegimeVt(
+        ctx: *anyopaque,
+        dev: u32,
+        decode_q: hal.QueueHandle,
+        prefill_q: hal.QueueHandle,
+        n_dec: usize,
+        n_prefill: usize,
+    ) hal.Error!bool {
+        const upd = fromCtx(ctx).applyDynamicCuMaskRegime(dev, decode_q, prefill_q, n_dec, n_prefill) catch |err| {
+            return mapCuMaskErrorToHal(err);
+        };
+        return upd.anyMaskChanged();
     }
 
     /// Strictly non-blocking D2H (`SDMA0` `.bulk`) + H2D (`SDMA1` `.prefetch`) dispatch:
@@ -1519,6 +1596,7 @@ pub const KfdAql = struct {
         .sdmaSupported = sdmaSupported,
         .submitSdmaCopyList = submitSdmaCopyList,
         .submitSdmaDuplexPair = submitSdmaDuplexPairVt,
+        .applyDynamicCuMaskRegime = applyDynamicCuMaskRegimeVt,
         .linkHold = linkHold,
         .linkGateSignal = linkGateSignal,
     };
@@ -4706,4 +4784,101 @@ test "dispatchDuplexPairWith isolates saturated SDMA0 from urgent SDMA1 and prio
     const o4 = dispatchDuplexPairWith(&m4, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, false, null, req, true);
     try std.testing.expect(o4.h2d_submitted and !o4.d2h_submitted);
     try std.testing.expectEqualSlices(Event, &.{.try_h2d}, m4.events[0..m4.n_events]);
+}
+
+test "applyDynamicCuMaskRegimeWith rolls back regime on 1st or 2nd ioctl failure and retries cleanly" {
+    const Mock = struct {
+        calls: usize = 0,
+        fail_on_call: usize = 0,
+        fail_errno: linux.E = .PERM,
+        last_qids: [8]u32 = @splat(0),
+        fn ioctlFn(self: *@This(), req: u32, arg_ptr: usize) linux.E {
+            std.debug.assert(req == IOC_SET_CU_MASK);
+            self.calls += 1;
+            const args: *const KfdSetCuMaskArgs = @ptrFromInt(arg_ptr);
+            if (self.calls <= self.last_qids.len) self.last_qids[self.calls - 1] = args.queue_id;
+            if (self.fail_on_call != 0 and self.calls == self.fail_on_call) return self.fail_errno;
+            return .SUCCESS;
+        }
+    };
+
+    var regime: step_pipeline.CuMaskRegimeController = .{};
+    var d_has = false;
+    var d_cus: u32 = 0;
+    var d_cached: ?CuMask = null;
+    var d_upd: u64 = 0;
+    var d_skip: u64 = 0;
+    const dq = CuMaskQueueState{
+        .queue_id = 10,
+        .has_cu_mask = &d_has,
+        .cu_mask_cus = &d_cus,
+        .cu_mask_cached = &d_cached,
+        .cu_mask_updates = &d_upd,
+        .cu_mask_noop_skips = &d_skip,
+    };
+
+    var p_has = false;
+    var p_cus: u32 = 0;
+    var p_cached: ?CuMask = null;
+    var p_upd: u64 = 0;
+    var p_skip: u64 = 0;
+    const pq = CuMaskQueueState{
+        .queue_id = 20,
+        .has_cu_mask = &p_has,
+        .cu_mask_cus = &p_cus,
+        .cu_mask_cached = &p_cached,
+        .cu_mask_updates = &p_upd,
+        .cu_mask_noop_skips = &p_skip,
+    };
+
+    // Seed baseline pure decode (full CUs -> zero ioctls).
+    var m = Mock{};
+    const u_init = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, 72, 8, dq, pq, 1, 0);
+    try std.testing.expectEqual(step_pipeline.CuMaskRegime.pure_decode, u_init.split.regime);
+    try std.testing.expectEqual(@as(usize, 0), m.calls);
+    const saved_after_init = regime;
+
+    // 1. Inject failure on 1st ioctl (decode): regime must roll back completely.
+    m.fail_on_call = 1;
+    try std.testing.expectError(
+        error.PermissionDenied,
+        applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, 72, 8, dq, pq, 1, 512),
+    );
+    try std.testing.expectEqual(saved_after_init.current.?.regime, regime.current.?.regime);
+    try std.testing.expectEqual(saved_after_init.transitions, regime.transitions);
+    try std.testing.expect(d_cached == null and p_cached == null);
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+
+    // 2. Inject failure on 2nd ioctl (prefill) after 1st ioctl (decode) succeeds:
+    //    regime rolls back so next retry re-attempts prefill while hitting decode cache!
+    m.fail_on_call = 3; // call 2 = decode OK, call 3 = prefill FAIL
+    try std.testing.expectError(
+        error.PermissionDenied,
+        applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, 72, 8, dq, pq, 1, 512),
+    );
+    try std.testing.expectEqual(saved_after_init.current.?.regime, regime.current.?.regime);
+    try std.testing.expectEqual(saved_after_init.transitions, regime.transitions);
+    try std.testing.expectEqual(@as(u32, 18), d_cached.?.popCount()); // matches hardware!
+    try std.testing.expect(p_cached == null); // still old full mask on hardware!
+    try std.testing.expectEqual(@as(u64, 1), d_upd);
+    try std.testing.expectEqual(@as(u64, 0), p_upd);
+
+    // 3. Retry with same (1, 512): decode hits cache (0 ioctls), only prefill ioctl runs,
+    //    and controller commits mixed regime once both queues match target.
+    m.fail_on_call = 0;
+    const u_ok = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, 72, 8, dq, pq, 1, 512);
+    try std.testing.expectEqual(step_pipeline.CuMaskRegime.mixed, u_ok.split.regime);
+    try std.testing.expectEqual(step_pipeline.CuMaskRegime.mixed, regime.current.?.regime);
+    try std.testing.expectEqual(@as(usize, 4), m.calls); // 1(dec fail) + 1(dec ok) + 1(pf fail) + 1(pf ok)
+    try std.testing.expectEqual(@as(u32, 20), m.last_qids[3]); // only prefill retried on call 4
+    try std.testing.expectEqual(@as(u32, 18), d_cached.?.popCount());
+    try std.testing.expectEqual(@as(u32, 54), p_cached.?.popCount());
+    try std.testing.expectEqual(@as(u64, 1), d_upd);
+    try std.testing.expectEqual(@as(u64, 1), p_upd);
+    try std.testing.expectEqual(@as(u64, 1), d_skip);
+
+    // 4. Subsequent identical call is a strict 0-ioctl no-op.
+    const u_noop = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, 72, 8, dq, pq, 1, 512);
+    try std.testing.expect(!u_noop.anyMaskChanged());
+    try std.testing.expectEqual(@as(usize, 4), m.calls);
 }
