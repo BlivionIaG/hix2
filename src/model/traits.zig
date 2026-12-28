@@ -98,6 +98,7 @@ pub const ModelSpecConfig = struct {
     latent_dim: u32 = 0,
     sliding_window: u32 = 0,
     full_attn_interval: u32 = 0,
+    full_attn_offset: ?u32 = null,
     hc_streams: u32 = 0,
     max_rot_in: u32 = 128,
     has_recurrent_layers: bool = false,
@@ -142,6 +143,11 @@ fn validateConfig(comptime cfg: ModelSpecConfig) void {
     }
     if (cfg.attn == .sliding_conv_hybrid and cfg.sliding_window == 0) {
         @compileError("ModelSpec(" ++ cfg.name ++ "): sliding_conv_hybrid requires sliding_window > 0");
+    }
+    if (cfg.full_attn_offset) |off| {
+        if (cfg.full_attn_interval == 0 or off >= cfg.full_attn_interval) {
+            @compileError("ModelSpec(" ++ cfg.name ++ "): full_attn_offset requires full_attn_offset < full_attn_interval");
+        }
     }
     if (cfg.max_rot_in == 0) {
         @compileError("ModelSpec(" ++ cfg.name ++ "): max_rot_in must be > 0");
@@ -194,7 +200,8 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
 
         pub inline fn isFullAttnLayer(layer_idx: u32) bool {
             if (cfg.full_attn_interval == 0) return true;
-            return ((layer_idx + 1) % cfg.full_attn_interval) == 0;
+            const offset = cfg.full_attn_offset orelse (cfg.full_attn_interval - 1);
+            return (layer_idx % cfg.full_attn_interval) == offset;
         }
 
         pub inline fn isQuantized() bool {
@@ -429,6 +436,7 @@ pub const Presets = struct {
         .num_kv_heads = 4,
         .sliding_window = 256,
         .full_attn_interval = 4,
+        .full_attn_offset = 2,
         .max_rot_in = 128,
     });
 
@@ -543,7 +551,11 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(Presets.Lfm3.uses_recurrent_state);
     try std.testing.expect(Presets.Lfm3.uses_audio_codec);
     try std.testing.expect(!Presets.Lfm3.uses_moe);
-    try std.testing.expect(Presets.Lfm3.isFullAttnLayer(3));
+    for (0..Presets.Lfm3.config.num_layers) |li| {
+        const idx: u32 = @intCast(li);
+        const want = (idx == 2 or idx == 6 or idx == 10 or idx == 14 or idx == 18 or idx == 22);
+        try std.testing.expectEqual(want, Presets.Lfm3.isFullAttnLayer(idx));
+    }
 
     try std.testing.expect(Presets.Hy41.uses_kv_latent);
     try std.testing.expect(Presets.Hy41.uses_latent_moe);
