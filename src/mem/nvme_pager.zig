@@ -388,6 +388,7 @@ pub const DirectAsyncBackend = struct {
     reg_iovecs: []std.posix.iovec = &.{},
     buffers_registered: bool = false,
     fallback: PosixPreadvBackend,
+    pending_in_flight: usize = 0,
     stats_val: BackendStats = .{},
 
     pub fn init(allocator: std.mem.Allocator, direct_io: bool, opts: IoUringSetupOpts) Error!DirectAsyncBackend {
@@ -525,6 +526,7 @@ pub const DirectAsyncBackend = struct {
             return self.fallback.executeCoalesced(fd, reqs);
         } else {
             const r = &(self.ring orelse return self.fallback.executeCoalesced(fd, reqs));
+            if (self.pending_in_flight != 0) return error.BatchAlreadyInFlight;
             for (reqs) |req| {
                 try validateAlignedRead(req.dst.ptr, req.dst.len, req.offset);
             }
@@ -539,6 +541,7 @@ pub const DirectAsyncBackend = struct {
                 }
             }
             _ = try r.submit();
+            self.pending_in_flight = reqs.len;
             self.stats_val.batches_submitted += 1;
             self.stats_val.reqs_submitted += reqs.len;
             return reqs.len;
@@ -597,6 +600,7 @@ pub const DirectAsyncBackend = struct {
                     done += 1;
                 }
             }
+            self.pending_in_flight -|= done;
             self.stats_val.reqs_completed += done;
             return done;
         }
