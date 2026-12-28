@@ -127,6 +127,14 @@ pub const DSpineConfig = struct {
     /// Parses DSpine / DSpine2 JSON metadata (accepting top-level fields or nested
     /// `dspine_config` / `dspine2_config` / `dflash_config` objects).
     pub fn parseJson(allocator: std.mem.Allocator, json_bytes: []const u8) !DSpineConfig {
+        return parseJsonWithDefaultVersion(allocator, json_bytes, .v1);
+    }
+
+    pub fn parseJsonWithDefaultVersion(
+        allocator: std.mem.Allocator,
+        json_bytes: []const u8,
+        default_version: DSpineVersion,
+    ) !DSpineConfig {
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
         defer parsed.deinit();
         const root = switch (parsed.value) {
@@ -134,7 +142,7 @@ pub const DSpineConfig = struct {
             else => return error.InvalidDSpineConfig,
         };
 
-        var version: DSpineVersion = .v1;
+        var version: DSpineVersion = default_version;
         if (root.get("model_type")) |mt| {
             if (mt == .string) {
                 if (std.mem.indexOf(u8, mt.string, "dspine2") != null) {
@@ -173,14 +181,16 @@ pub const DSpineConfig = struct {
     pub fn loadFromFile(allocator: std.mem.Allocator, config_path: []const u8) !DSpineConfig {
         const bytes = try util.common.readFileMalloc(allocator, config_path, 4 * 1024 * 1024);
         defer allocator.free(bytes);
-        return parseJson(allocator, bytes);
+        const default_ver: DSpineVersion = if (std.mem.endsWith(u8, config_path, "dspine2_config.json")) .v2 else .v1;
+        return parseJsonWithDefaultVersion(allocator, bytes, default_ver);
     }
 
     /// Probes a drafter directory for `dspine2_config.json`, `dspine_config.json`,
     /// or `config.json` containing a `dspine` / `dspine2` model type.
     pub fn detectInDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?DSpineConfig {
         const trimmed = std.mem.trimEnd(u8, dir_path, "/");
-        inline for (.{ "dspine2_config.json", "dspine_config.json", "config.json" }) |fname| {
+        const fnames = [_][]const u8{ "dspine2_config.json", "dspine_config.json", "config.json" };
+        for (fnames) |fname| {
             const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed, fname });
             defer allocator.free(full_path);
             if (std.Io.Dir.cwd().readFileAlloc(io, full_path, allocator, .limited(4 * 1024 * 1024))) |bytes| {
@@ -190,7 +200,8 @@ pub const DSpineConfig = struct {
                     std.mem.indexOf(u8, bytes, "dspine2") != null or
                     std.mem.indexOf(u8, bytes, "dspine") != null;
                 if (!has_marker) continue;
-                return try parseJson(allocator, bytes);
+                const default_ver: DSpineVersion = if (std.mem.eql(u8, fname, "dspine2_config.json")) .v2 else .v1;
+                return try parseJsonWithDefaultVersion(allocator, bytes, default_ver);
             } else |_| continue;
         }
         return null;
@@ -285,7 +296,7 @@ fn applyConfigObject(cfg: *DSpineConfig, obj: std.json.ObjectMap) void {
             var out_i: usize = 0;
             for (tlv.array.items[0..n]) |item| {
                 const lv: u32 = switch (item) {
-                    .integer => |iv| if (iv >= 0) @intCast(iv) else continue,
+                    .integer => |iv| if (iv >= 0 and iv <= std.math.maxInt(u32)) @intCast(iv) else continue,
                     else => continue,
                 };
                 cfg.target_layer_ids[out_i] = lv;
@@ -791,4 +802,34 @@ test "dspine zero-sync verify/rollback plan, patching, and end-to-end simulation
         .rollback_plan = rb_plan,
         .vocab_size = 4,
     }));
+}
+
+test "dspine detects v2 from dspine2_config.json and bounds-checks target_layers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "dspine2_config.json",
+        .data =
+        \\{
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_hidden_layers": 4,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "vocab_size": 32000,
+        \\  "target_layers": [1, 4294967296, 5, -2]
+        \\}
+        ,
+    });
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    const detected = (try DSpineConfig.detectInDir(std.testing.allocator, std.testing.io, dir_path)).?;
+    try std.testing.expectEqual(DSpineVersion.v2, detected.version);
+    try std.testing.expectEqual(@as(u32, 16), detected.block_size);
+    try std.testing.expectEqual(@as(u32, 2), detected.spine_width);
+    try std.testing.expect(detected.use_context_kv);
+    try std.testing.expectEqual(@as(u32, 2), detected.num_target_layers);
+    try std.testing.expectEqual(@as(u32, 1), detected.target_layer_ids[0]);
+    try std.testing.expectEqual(@as(u32, 5), detected.target_layer_ids[1]);
 }
