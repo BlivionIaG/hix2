@@ -104,6 +104,8 @@ pub const ModelSpecConfig = struct {
     max_rot_in: u32 = 128,
     has_recurrent_layers: bool = false,
     has_ngram_hash: bool = false,
+    has_sparse_index: bool = false,
+    has_qk_norm: bool = false,
 };
 
 const ModelSpecBrand = opaque {};
@@ -182,12 +184,13 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
         pub const KernelTable = QuantKernelTable(cfg.quant);
         pub const uses_moe: bool = (cfg.ffn != .dense_swiglu);
         pub const uses_latent_moe: bool = (cfg.ffn == .latent_moe);
-        pub const uses_sparse_index: bool = (cfg.attn == .qsa or cfg.attn == .dsa_sparse);
+        pub const uses_sparse_index: bool = cfg.has_sparse_index or
+            (cfg.attn == .qsa or cfg.attn == .dsa_sparse);
         pub const uses_recurrent_state: bool = cfg.has_recurrent_layers or
             (cfg.attn == .gdn_hybrid or cfg.attn == .sliding_conv_hybrid);
         pub const uses_kv_latent: bool = (cfg.attn == .mla);
         pub const uses_hyper_connections: bool = (cfg.norm == .hc_mhc);
-        pub const uses_qk_norm: bool = (cfg.norm == .qk_norm_rms);
+        pub const uses_qk_norm: bool = cfg.has_qk_norm or (cfg.norm == .qk_norm_rms);
         pub const uses_side_table: bool = (cfg.side_state != .none);
         pub const uses_disk_side_state: bool = (cfg.side_state == .engram_disk);
         pub const uses_ngram_hash: bool = cfg.has_ngram_hash or (cfg.side_state == .ngram_hash);
@@ -333,6 +336,7 @@ pub const Presets = struct {
         .max_rot_in = 128,
         .has_recurrent_layers = true,
         .has_ngram_hash = true,
+        .has_qk_norm = true,
     });
 
     /// Qwen4 GDN-hybrid / FITQ2 variant exercising `gdn_hybrid` + `ngram_hash` + `fitq2`.
@@ -397,6 +401,8 @@ pub const Presets = struct {
         .num_experts = 128,
         .experts_per_tok = 6,
         .hc_streams = 4,
+        .has_sparse_index = true,
+        .has_ngram_hash = true,
     });
 
     /// Muse-Glimmer-1.5 (SWA-2048 / full GQA every 4th layer, dense SwiGLU, QK norm, FITQ 2.0).
@@ -478,6 +484,8 @@ pub const Presets = struct {
         // Sparse MLA on layers {0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41}; sliding MLA elsewhere.
         .full_attn_layer_mask = 0x22222222223,
         .hc_streams = 4,
+        .has_sparse_index = true,
+        .has_ngram_hash = true,
     });
 
     /// Diffusion Transformer (DiT) audio/video backbone (ACE-Music-V1-Flash / MiniMax-H3).
@@ -534,6 +542,7 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(Presets.Qwen4.uses_sparse_index);
     try std.testing.expect(Presets.Qwen4.uses_recurrent_state);
     try std.testing.expect(Presets.Qwen4.uses_hyper_connections);
+    try std.testing.expect(Presets.Qwen4.uses_qk_norm);
     try std.testing.expect(Presets.Qwen4.uses_side_table);
     try std.testing.expect(!Presets.Qwen4.uses_disk_side_state);
     try std.testing.expect(Presets.Qwen4.uses_ngram_hash);
@@ -564,9 +573,11 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(!Presets.Mistral5.isFullAttnLayer(64));
 
     try std.testing.expect(Presets.DeepSeek41.uses_kv_latent);
+    try std.testing.expect(Presets.DeepSeek41.uses_sparse_index);
     try std.testing.expect(Presets.DeepSeek41.uses_moe);
     try std.testing.expect(!Presets.DeepSeek41.uses_recurrent_state);
     try std.testing.expect(Presets.DeepSeek41.uses_disk_side_state);
+    try std.testing.expect(Presets.DeepSeek41.uses_ngram_hash);
     try std.testing.expect(!Presets.DeepSeek41.has_prewired_quant_kernels);
     for (0..Presets.DeepSeek41.config.num_layers) |li| {
         try std.testing.expect(Presets.DeepSeek41.isFullAttnLayer(@intCast(li)));
@@ -603,10 +614,23 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     }
 
     try std.testing.expect(Presets.Hy41.uses_kv_latent);
+    try std.testing.expect(Presets.Hy41.uses_sparse_index);
     try std.testing.expect(Presets.Hy41.uses_latent_moe);
     try std.testing.expect(!Presets.Hy41.uses_recurrent_state);
     try std.testing.expect(Presets.Hy41.uses_disk_side_state);
+    try std.testing.expect(Presets.Hy41.uses_ngram_hash);
     try std.testing.expect(Presets.Hy41.uses_hyper_connections);
+
+    // Plain MLA without sparse indexer keeps uses_sparse_index == false.
+    const PlainMla = ModelSpec(.{
+        .name = "Plain-MLA",
+        .attn = .mla,
+        .ffn = .dense_swiglu,
+        .norm = .rms_norm,
+        .quant = .fp16,
+    });
+    try std.testing.expect(PlainMla.uses_kv_latent);
+    try std.testing.expect(!PlainMla.uses_sparse_index);
     for (0..Presets.Hy41.config.num_layers) |li| {
         const idx: u32 = @intCast(li);
         const want = (idx == 0 or idx == 1 or (idx >= 5 and (idx - 1) % 4 == 0));

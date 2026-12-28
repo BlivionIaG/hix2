@@ -1493,10 +1493,16 @@ pub const LdsProbeReport = struct {
     recommended_wayness: u32,
 };
 
-fn alignUpU32(val: u32, align_to: u32) u32 {
+fn alignUpU32Checked(val: u32, align_to: u32) !u32 {
     if (align_to <= 1) return val;
     const rem = val % align_to;
-    return if (rem == 0) val else val + (align_to - rem);
+    if (rem == 0) return val;
+    return std.math.add(u32, val, align_to - rem) catch error.InvalidLdsParams;
+}
+
+fn divCeilU32(num: u32, den: u32) u32 {
+    const q = num / den;
+    return if ((num % den) == 0) q else q + 1;
 }
 
 /// Computes exact bank-conflict wayness across one wavefront phase using distinct
@@ -1521,7 +1527,7 @@ pub fn computeLdsConflictWayness(
     const ws = @max(@as(u32, 1), wave_size);
     const eb = @max(@as(u32, 1), elem_bytes);
     const tw = @max(@as(u32, 1), tile_width);
-    const words_per_lane = @max(@as(u32, 1), (eb + bw - 1) / bw);
+    const words_per_lane: u32 = @max(@as(u32, 1), @as(u32, @intCast((@as(u64, eb) + bw - 1) / bw)));
     const lanes_per_phase = @max(@as(u32, 1), @min(ws, nb / words_per_lane));
 
     const max_banks = 256;
@@ -1543,9 +1549,9 @@ pub fn computeLdsConflictWayness(
                 .strided => @as(u64, lane) * @as(u64, stride_elems) * eb,
             };
             const first_word = base_addr / bw;
-            var wi: u32 = 0;
-            while (wi < words_per_lane) : (wi += 1) {
-                const word_id = first_word + wi;
+            const last_word = (base_addr + eb - 1) / bw;
+            var word_id = first_word;
+            while (word_id <= last_word) : (word_id += 1) {
                 const bank: usize = @intCast(word_id % eff_nb);
                 const cnt = bank_counts[bank];
                 var seen = false;
@@ -1570,6 +1576,8 @@ pub fn computeLdsConflictWayness(
 fn findMinimalConflictFreePad(
     num_banks: u32,
     bank_width_bytes: u32,
+    cycle_bytes: u32,
+    base_row_bytes: u32,
     wave_size: u32,
     elem_bytes: u32,
     tile_width: u32,
@@ -1577,14 +1585,12 @@ fn findMinimalConflictFreePad(
     explicit_stride_elems: ?u32,
     step_bytes: u32,
 ) struct { pad_bytes: u32, wayness: u32 } {
-    const base_row_bytes = tile_width * elem_bytes;
-    const cycle_bytes = num_banks * bank_width_bytes;
     var best_pad: u32 = 0;
     var best_way: u32 = std.math.maxInt(u32);
     var p: u32 = 0;
-    while (p <= cycle_bytes) : (p += step_bytes) {
-        const cand_row_bytes = base_row_bytes + p;
-        const cand_stride_elems = explicit_stride_elems orelse ((cand_row_bytes + elem_bytes - 1) / elem_bytes);
+    while (p <= cycle_bytes) {
+        const cand_row_bytes = std.math.add(u32, base_row_bytes, p) catch break;
+        const cand_stride_elems = explicit_stride_elems orelse divCeilU32(cand_row_bytes, elem_bytes);
         const way = computeLdsConflictWayness(
             num_banks,
             bank_width_bytes,
@@ -1600,6 +1606,7 @@ fn findMinimalConflictFreePad(
             best_way = way;
             best_pad = p;
         }
+        p = std.math.add(u32, p, step_bytes) catch break;
     }
     return .{ .pad_bytes = best_pad, .wayness = best_way };
 }
@@ -1618,12 +1625,13 @@ pub fn analyzeLds(opts: LdsProbeOptions) !LdsProbeReport {
     const ws = spec.wave_size;
     const eb = opts.elem_bytes;
     const bw = opts.bank_width_bytes;
-    const words_per_lane = @max(@as(u32, 1), (eb + bw - 1) / bw);
+    const cycle_bytes = std.math.mul(u32, num_banks, bw) catch return error.InvalidLdsParams;
+    const words_per_lane: u32 = @max(@as(u32, 1), divCeilU32(eb, bw));
     const lanes_per_phase = @max(@as(u32, 1), @min(ws, num_banks / words_per_lane));
 
-    const base_row_bytes = opts.width * eb;
-    const row_stride_bytes = base_row_bytes + opts.pad_bytes;
-    const eff_stride_elems = opts.stride_elems orelse ((row_stride_bytes + eb - 1) / eb);
+    const base_row_bytes = std.math.mul(u32, opts.width, eb) catch return error.InvalidLdsParams;
+    const row_stride_bytes = std.math.add(u32, base_row_bytes, opts.pad_bytes) catch return error.InvalidLdsParams;
+    const eff_stride_elems = opts.stride_elems orelse divCeilU32(row_stride_bytes, eb);
 
     const way = computeLdsConflictWayness(
         num_banks,
@@ -1636,30 +1644,31 @@ pub fn analyzeLds(opts: LdsProbeOptions) !LdsProbeReport {
         eff_stride_elems,
     );
 
-    const total_lds_bytes = opts.height * row_stride_bytes;
-    const lds_alloc_bytes = alignUpU32(total_lds_bytes, gran);
-    const max_waves_per_cu = spec.max_waves_per_simd * spec.simds_per_cu;
+    const total_lds_bytes = std.math.mul(u32, opts.height, row_stride_bytes) catch return error.InvalidLdsParams;
+    const lds_alloc_bytes = try alignUpU32Checked(total_lds_bytes, gran);
+    const max_waves_per_cu = std.math.mul(u32, spec.max_waves_per_simd, spec.simds_per_cu) catch return error.InvalidLdsParams;
     const lds_max_wgs = if (lds_alloc_bytes == 0) max_waves_per_cu else lds_limit / lds_alloc_bytes;
 
     var max_wgs = lds_max_wgs;
     var active_waves_per_simd: ?u32 = null;
     if (opts.threads_per_wg > 0) {
-        const waves_per_wg = (opts.threads_per_wg + ws - 1) / ws;
+        const waves_per_wg = divCeilU32(opts.threads_per_wg, ws);
         const wave_cap_wgs = max_waves_per_cu / @max(@as(u32, 1), waves_per_wg);
         max_wgs = @min(lds_max_wgs, wave_cap_wgs);
-        active_waves_per_simd = (max_wgs * waves_per_wg) / @max(@as(u32, 1), spec.simds_per_cu);
+        const active_waves = std.math.mul(u32, max_wgs, waves_per_wg) catch return error.InvalidLdsParams;
+        active_waves_per_simd = divCeilU32(active_waves, @max(@as(u32, 1), spec.simds_per_cu));
     }
 
-    const min_rec = findMinimalConflictFreePad(num_banks, bw, ws, eb, opts.width, opts.pattern, opts.stride_elems, eb);
+    const min_rec = findMinimalConflictFreePad(num_banks, bw, cycle_bytes, base_row_bytes, ws, eb, opts.width, opts.pattern, opts.stride_elems, eb);
     const aligned_step = @max(eb, bw);
-    const aligned_rec = findMinimalConflictFreePad(num_banks, bw, ws, eb, opts.width, opts.pattern, opts.stride_elems, aligned_step);
+    const aligned_rec = findMinimalConflictFreePad(num_banks, bw, cycle_bytes, base_row_bytes, ws, eb, opts.width, opts.pattern, opts.stride_elems, aligned_step);
 
-    const rec_row_stride = base_row_bytes + min_rec.pad_bytes;
-    const rec_lds_bytes = opts.height * rec_row_stride;
-    const rec_alloc = alignUpU32(rec_lds_bytes, gran);
+    const rec_row_stride = std.math.add(u32, base_row_bytes, min_rec.pad_bytes) catch return error.InvalidLdsParams;
+    const rec_lds_bytes = std.math.mul(u32, opts.height, rec_row_stride) catch return error.InvalidLdsParams;
+    const rec_alloc = try alignUpU32Checked(rec_lds_bytes, gran);
     const rec_lds_max_wgs = if (rec_alloc == 0) max_waves_per_cu else lds_limit / rec_alloc;
     const rec_max_wgs = if (opts.threads_per_wg > 0) blk: {
-        const waves_per_wg = (opts.threads_per_wg + ws - 1) / ws;
+        const waves_per_wg = divCeilU32(opts.threads_per_wg, ws);
         break :blk @min(rec_lds_max_wgs, max_waves_per_cu / @max(@as(u32, 1), waves_per_wg));
     } else rec_lds_max_wgs;
 
@@ -1926,7 +1935,10 @@ pub fn runLdsCli(
         return 2;
     }
     if (pad_elems_opt) |pe| {
-        opts.pad_bytes = pe * opts.elem_bytes;
+        opts.pad_bytes = std.math.mul(u32, pe, opts.elem_bytes) catch {
+            try err_w.writeAll("probe-lds error: InvalidLdsParams\n");
+            return 2;
+        };
     }
 
     const rep = analyzeLds(opts) catch |err| {
@@ -2135,4 +2147,34 @@ test "probe_lds derives bank/LDS defaults from targets.zig and analyzes common R
     const json = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, json, "\"schema\":\"hix2_probe_lds_v1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"conflict_wayness\":1") != null);
+
+    // 9. Unaligned element spanning two bank words (bytes 127..130 -> words 31 & 32 -> 2x conflict).
+    const unaligned_rep = try analyzeLds(.{
+        .arch = "gfx1030",
+        .elem_bytes = 4,
+        .width = 8,
+        .height = 32,
+        .pad_bytes = 1,
+        .pattern = .row_major,
+    });
+    try std.testing.expectEqual(@as(u32, 33), unaligned_rep.row_stride_bytes);
+    try std.testing.expectEqual(@as(u32, 2), unaligned_rep.conflict_wayness);
+
+    // 10. Overflowing LDS parameters return InvalidLdsParams instead of panicking/wrapping.
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 32768, .height = 65536, .elem_bytes = 2 }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 1073741824, .height = 1, .elem_bytes = 4 }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .bank_width_bytes = 134217728, .width = 4, .height = 4, .elem_bytes = 4 }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 4, .height = 1, .elem_bytes = 4, .pad_bytes = std.math.maxInt(u32) }));
+    try std.testing.expectError(error.InvalidLdsParams, analyzeLds(.{ .arch = "gfx1030", .width = 1, .height = 1, .elem_bytes = 4, .pad_bytes = std.math.maxInt(u32) - 4 }));
+
+    // 11. Active waves per SIMD rounds up (1 WG x 1 wave across 2 SIMDs -> 1, not 0).
+    const one_wave_rep = try analyzeLds(.{
+        .arch = "gfx1030",
+        .width = 32,
+        .height = 512,
+        .elem_bytes = 4,
+        .threads_per_wg = 32,
+    });
+    try std.testing.expectEqual(@as(u32, 1), one_wave_rep.max_wgs_per_cu);
+    try std.testing.expectEqual(@as(u32, 1), one_wave_rep.active_waves_per_simd.?);
 }
