@@ -5,6 +5,8 @@ const linux = if (is_linux) std.os.linux else struct {};
 const util = @import("util");
 const Fd = util.common.Fd;
 const api = @import("openai_anthropic.zig");
+const audio_api = @import("audio_api.zig");
+const ace_music = @import("../model/ace_music/mod.zig");
 
 const writeAllFd = util.common.writeAllFd;
 const tok_mod = @import("../loader/tokenizer.zig");
@@ -36,6 +38,7 @@ pub const ServerConfig = struct {
     default_eos_id: ?u32 = null,
     image_token_id: u32 = DEFAULT_IMAGE_TOKEN_ID,
     telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
+    ace_music_pipe: ?*const ace_music.pipeline.AceMusicPipeline = null,
     log_requests: bool = !builtin.is_test,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
@@ -443,6 +446,7 @@ pub const IoUringHttpServer = struct {
     spotlight_req_seq: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
     telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
+    ace_music_pipe: ?*const ace_music.pipeline.AceMusicPipeline = null,
     log_requests: bool = !builtin.is_test,
 
     pub fn init(
@@ -581,6 +585,7 @@ pub const IoUringHttpServer = struct {
             .metrics_cache = engine.snapshotMetrics(),
             .prof = if (engine.profSessionOpaque()) |op| @ptrCast(@alignCast(op)) else null,
             .telemetry_sampler = sc.telemetry_sampler,
+            .ace_music_pipe = sc.ace_music_pipe,
             .log_requests = sc.log_requests,
         };
     }
@@ -1360,12 +1365,12 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .audio_generations => {
-                const body = try api.formatApiErrorJson(self.allocator, "not_implemented_error", "audio generations endpoint requires an ace_music model (use: hix2 music)");
-                defer self.allocator.free(body);
-                const resp = try formatHttpJsonResponse(self.allocator, "501 Not Implemented", body, false);
-                defer self.allocator.free(resp);
-                try c.tx_pending.appendSlice(self.allocator, resp);
-                c.close_after_send = true;
+                const out = try buildAudioGenerationsResponse(self.allocator, self.ace_music_pipe, self.served_model_name, parsed.body, parsed.keep_alive);
+                defer self.allocator.free(out.resp);
+                if (out.status_code == 400) self.http_err_400 += 1;
+                if (out.status_code == 500) self.http_err_500 += 1;
+                try c.tx_pending.appendSlice(self.allocator, out.resp);
+                c.close_after_send = out.close_conn;
                 try self.armSend(idx);
             },
             .decisions_probe => {
@@ -5243,4 +5248,118 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
     try srv.run(&stop_flag);
     thr.join();
     try std.testing.expect(ctx.ok.load(.acquire));
+}
+
+fn buildAudioGenerationsResponse(
+    allocator: std.mem.Allocator,
+    ace_pipe: ?*const ace_music.pipeline.AceMusicPipeline,
+    default_model: []const u8,
+    req_body: []const u8,
+    keep_alive: bool,
+) !struct { resp: []u8, status_code: u16, close_conn: bool } {
+    const pipe = ace_pipe orelse {
+        const err_body = try api.formatApiErrorJson(allocator, "not_implemented_error", "audio generations endpoint requires an ace_music model (use: hix2 music)");
+        defer allocator.free(err_body);
+        return .{
+            .resp = try formatHttpJsonResponse(allocator, "501 Not Implemented", err_body, false),
+            .status_code = 501,
+            .close_conn = true,
+        };
+    };
+    var res = audio_api.handleAudioGeneration(allocator, pipe, req_body, default_model) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        audio_api.Error.InvalidJsonBody,
+        audio_api.Error.InvalidRequestField,
+        ace_music.config.Error.InvalidAceMusicConfig,
+        ace_music.pipeline.Error.InvalidConfig,
+        ace_music.pipeline.Error.BufferSizeMismatch,
+        => {
+            const err_body = try api.formatApiErrorJson(allocator, "invalid_request_error", @errorName(err));
+            defer allocator.free(err_body);
+            return .{
+                .resp = try formatHttpJsonResponse(allocator, "400 Bad Request", err_body, false),
+                .status_code = 400,
+                .close_conn = true,
+            };
+        },
+        else => {
+            const err_body = try api.formatApiErrorJson(allocator, "server_error", @errorName(err));
+            defer allocator.free(err_body);
+            return .{
+                .resp = try formatHttpJsonResponse(allocator, "500 Internal Server Error", err_body, false),
+                .status_code = 500,
+                .close_conn = true,
+            };
+        },
+    };
+    defer res.deinit(allocator);
+    return .{
+        .resp = try audio_api.formatHttpWavResponse(allocator, "200 OK", res.wav_bytes, keep_alive),
+        .status_code = 200,
+        .close_conn = !keep_alive,
+    };
+}
+
+test "buildAudioGenerationsResponse dispatches loaded ACE pipeline and returns 501/400 otherwise" {
+    const allocator = std.testing.allocator;
+    const safetensors = @import("../loader/safetensors.zig");
+
+    // 1. No ACE pipeline loaded -> 501 Not Implemented.
+    const r501 = try buildAudioGenerationsResponse(allocator, null, "llm-only", "{\"prompt\":\"hi\"}", true);
+    defer allocator.free(r501.resp);
+    try std.testing.expectEqual(@as(u16, 501), r501.status_code);
+    try std.testing.expect(r501.close_conn);
+    try std.testing.expect(std.mem.startsWith(u8, r501.resp, "HTTP/1.1 501 Not Implemented\r\n"));
+
+    // 2. Loaded ACE pipeline -> 200 OK with valid PCM16 WAV body.
+    const cfg = ace_music.config.AceMusicConfig{
+        .sample_rate = 8_000,
+        .audio_channels = 2,
+        .latent_dim = 4,
+        .latent_downsample_factor = 400,
+        .hidden_size = 8,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 2,
+        .head_dim = 4,
+        .intermediate_size = 8,
+        .patch_size = 2,
+        .text_embed_dim = 4,
+        .max_duration_sec = 2.0,
+        .num_inference_steps = 2,
+        .qk_norm = true,
+        .mlp_swiglu = true,
+    };
+    const st_bytes = try ace_music.loader.buildSyntheticSafetensorsAlloc(allocator, &cfg, "transformer.", .f16, true, 101);
+    defer allocator.free(st_bytes);
+    var st = try safetensors.SafetensorsFile.fromSlice(allocator, st_bytes);
+    defer st.deinit();
+    var weights = try ace_music.loader.loadFromSafetensors(allocator, &st, &cfg);
+    defer weights.deinit();
+    const pipe = try ace_music.pipeline.AceMusicPipeline.init(cfg, weights.asAceMusicWeights(&cfg));
+
+    const r200 = try buildAudioGenerationsResponse(
+        allocator,
+        &pipe,
+        "ace-music-v1-flash",
+        "{\"prompt\":\"warm analog pad\",\"duration_sec\":0.15,\"seed\":7,\"response_format\":\"wav\"}",
+        true,
+    );
+    defer allocator.free(r200.resp);
+    try std.testing.expectEqual(@as(u16, 200), r200.status_code);
+    try std.testing.expect(!r200.close_conn);
+    try std.testing.expect(std.mem.startsWith(u8, r200.resp, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"));
+    const body_start = std.mem.indexOf(u8, r200.resp, "\r\n\r\n").? + 4;
+    const wav_info = try ace_music.wav.parseWav(r200.resp[body_start..]);
+    try std.testing.expectEqual(ace_music.wav.SampleFormat.pcm16, wav_info.format);
+    try std.testing.expectEqual(@as(usize, 1_200), wav_info.num_frames);
+
+    // 3. Invalid request / duration exceeding max -> 400 Bad Request.
+    const r400_bad = try buildAudioGenerationsResponse(allocator, &pipe, "ace-music-v1-flash", "{}", true);
+    defer allocator.free(r400_bad.resp);
+    try std.testing.expectEqual(@as(u16, 400), r400_bad.status_code);
+    try std.testing.expect(std.mem.startsWith(u8, r400_bad.resp, "HTTP/1.1 400 Bad Request\r\n"));
+
+    const r400_dur = try buildAudioGenerationsResponse(allocator, &pipe, "ace-music-v1-flash", "{\"prompt\":\"hi\",\"duration_sec\":99.0}", true);
+    defer allocator.free(r400_dur.resp);
+    try std.testing.expectEqual(@as(u16, 400), r400_dur.status_code);
 }
