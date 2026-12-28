@@ -173,6 +173,10 @@ pub const VerifyExpertBudgetResult = struct {
 /// in `skipped_non_finite` so they can never poison aggregate sums or displace
 /// valid experts. Out-of-bounds expert IDs (`>= n_experts`) are skipped and counted
 /// in `skipped_oob_expert`.
+///
+/// In `.lossless` mode (`budget >= n_experts`), returns `error.InvalidArgs` if
+/// `out_selected_ids.len < candidate_unique` so a lossless caller never receives
+/// an incomplete expert set labeled `.lossless`.
 pub fn selectVerifyExpertBudget(
     n_experts: u32,
     token_expert_ids: []const u32,
@@ -219,6 +223,11 @@ pub fn selectVerifyExpertBudget(
         }
         scratch_mass[e] += p;
         res.total_mass += p;
+    }
+
+    // Preserve the lossless contract: never silently truncate valid candidates when budget >= n_experts.
+    if (mode == .lossless and out_selected_ids.len < res.candidate_unique) {
+        return error.InvalidArgs;
     }
 
     const eff_cap: usize = @min(@as(usize, @intCast(budget)), @min(ne, out_selected_ids.len));
@@ -514,4 +523,18 @@ test "selectVerifyExpertBudget handles zero/full budgets, NaN/Inf/negative probs
     try std.testing.expectError(error.InvalidArgs, selectVerifyExpertBudget(ne, &ids, probs[0..2], 2, &mass, &seen, &out));
     try std.testing.expectError(error.InvalidArgs, selectVerifyExpertBudget(ne, &ids, &probs, 2, mass[0..2], &seen, &out));
     try std.testing.expectError(error.InvalidArgs, selectVerifyExpertBudget(ne, &ids, &probs, 2, &mass, seen[0..2], &out));
+
+    // Lossless mode rejects output storage shorter than valid unique candidates.
+    try std.testing.expectError(error.InvalidArgs, selectVerifyExpertBudget(ne, &ids, &probs, ne, &mass, &seen, out[0..1]));
+    try std.testing.expectError(error.InvalidArgs, selectVerifyExpertBudget(ne, &ids, &probs, ne, &mass, &seen, out[0..0]));
+    // Exact-fit output storage (2 == candidate_unique) succeeds losslessly.
+    const r_fit = try selectVerifyExpertBudget(ne, &ids, &probs, ne, &mass, &seen, out[0..2]);
+    try std.testing.expectEqual(VerifyExpertBudgetMode.lossless, r_fit.mode);
+    try std.testing.expectEqual(@as(u32, 2), r_fit.selected_count);
+    try std.testing.expectEqual(@as(u32, 0), r_fit.dropped_unique);
+    // Relaxed mode permits shorter output storage and reports dropped_unique accurately.
+    const r_rel_short = try selectVerifyExpertBudget(ne, &ids, &probs, ne - 1, &mass, &seen, out[0..1]);
+    try std.testing.expectEqual(VerifyExpertBudgetMode.relaxed, r_rel_short.mode);
+    try std.testing.expectEqual(@as(u32, 1), r_rel_short.selected_count);
+    try std.testing.expectEqual(@as(u32, 1), r_rel_short.dropped_unique);
 }
