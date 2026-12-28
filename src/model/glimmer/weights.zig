@@ -345,7 +345,7 @@ pub fn readVramInfoForStage(
                     const k_cols: usize = @intCast(t.dims[0]);
                     const r_rows: usize = if (t.n_dims >= 2) @intCast(t.dims[1]) else 1;
                     const r_pad: u64 = ((r_rows + 63) / 64) * 64;
-                    const row_b: u64 = kind.rowRawBytes(@intCast(k_cols)) catch t.byte_len;
+                    const row_b: u64 = kind.repackedRowBytes(@intCast(k_cols)) catch t.byte_len;
                     non_emb_bytes += r_pad * row_b + 4096;
                 } else {
                     const n_el: u64 = if (t.n_dims >= 2) @as(u64, t.dims[0]) * @as(u64, t.dims[1]) else @as(u64, t.dims[0]);
