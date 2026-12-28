@@ -1690,6 +1690,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_hy41_mla_absorb_q_bm64n64", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_hy41_mla_proj_gate_bm64n64", .max_vgprs = "112", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT4_I8} },
         .{ .name = "hix2_hy41_mla_swa_attn_bm8_i8", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT4_I8} },
+        .{ .name = "hix2_hy41_mla_swa_prep_q_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_swa_prep_kv_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_swa_qk_sdot4", .max_vgprs = if (is_rdna3) "160" else "144", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT4_I8} },
+        .{ .name = "hix2_hy41_mla_swa_softmax_p8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_mla_swa_pv_sdot4", .max_vgprs = "112", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT4_I8} },
         .{ .name = "hix2_hy41_mla_sparse_attn_h8_i8", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT4_I8} },
         .{ .name = "hix2_hy41_rmsnorm", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
@@ -1704,6 +1709,7 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_engram.hip", "hy41_engram", isa_audit_step, &.{
         .{ .name = "hix2_hy41_engram_head_norm_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_hy41_engram_gated_update", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_hy41_engram_bcast4_u4", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_dfly21.hip", "hy41_dfly21", isa_audit_step, &.{

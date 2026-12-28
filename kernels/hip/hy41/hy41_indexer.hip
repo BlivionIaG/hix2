@@ -371,9 +371,10 @@ void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
     const uint32_t budget = a.group_topk * a.compress_ratio;
     const uint32_t valid_prior = (own_grp < a.n_groups) ? own_grp : a.n_groups;
 
-    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_hist[4][256];
     __shared__ uint32_t s_sel_key[512];
     __shared__ uint32_t s_sel_grp[512];
+    __shared__ uint32_t s_tie_flag[256];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_rem;
     __shared__ uint32_t s_emit;
@@ -400,6 +401,9 @@ void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
             }
             return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
         };
+        const uint32_t hbank = (tid >> 5) & 3u;
+        const bool aligned_f4 = ((a.scores_f32_va & 15ull) == 0ull) && ((a.n_groups & 3u) == 0u);
+        const uint32_t vp4 = valid_prior >> 2;
 
         if (tid == 0u) {
             s_prefix = 0u;
@@ -410,23 +414,46 @@ void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
 
         uint32_t mask = 0u;
         for (int shift = 24; shift >= 0; shift -= 8) {
-            s_hist[tid] = 0u;
+            s_hist[0][tid] = 0u;
+            s_hist[1][tid] = 0u;
+            s_hist[2][tid] = 0u;
+            s_hist[3][tid] = 0u;
             __syncthreads();
             const uint32_t pref = s_prefix;
-            for (uint32_t g = tid; g < valid_prior; g += 256u) {
-                const uint32_t key = score_to_key(scores[g]);
-                if ((key & mask) == pref) {
-                    const uint32_t bin = (key >> shift) & 0xFFu;
-                    atomicAdd(&s_hist[bin], 1u);
+            if (aligned_f4) {
+                G_CPTR(float4) sf4 = reinterpret_cast<G_CPTR(float4)>(scores);
+                for (uint32_t g4 = tid; g4 < vp4; g4 += 256u) {
+                    const float4 v = sf4[g4];
+                    const uint32_t k0 = score_to_key(v.x);
+                    const uint32_t k1 = score_to_key(v.y);
+                    const uint32_t k2 = score_to_key(v.z);
+                    const uint32_t k3 = score_to_key(v.w);
+                    if ((k0 & mask) == pref) atomicAdd(&s_hist[hbank][(k0 >> shift) & 0xFFu], 1u);
+                    if ((k1 & mask) == pref) atomicAdd(&s_hist[hbank][(k1 >> shift) & 0xFFu], 1u);
+                    if ((k2 & mask) == pref) atomicAdd(&s_hist[hbank][(k2 >> shift) & 0xFFu], 1u);
+                    if ((k3 & mask) == pref) atomicAdd(&s_hist[hbank][(k3 >> shift) & 0xFFu], 1u);
+                }
+                for (uint32_t g = (vp4 << 2) + tid; g < valid_prior; g += 256u) {
+                    const uint32_t key = score_to_key(scores[g]);
+                    if ((key & mask) == pref) atomicAdd(&s_hist[hbank][(key >> shift) & 0xFFu], 1u);
+                }
+            } else {
+                for (uint32_t g = tid; g < valid_prior; g += 256u) {
+                    const uint32_t key = score_to_key(scores[g]);
+                    if ((key & mask) == pref) {
+                        atomicAdd(&s_hist[hbank][(key >> shift) & 0xFFu], 1u);
+                    }
                 }
             }
+            __syncthreads();
+            s_hist[0][tid] = s_hist[0][tid] + s_hist[1][tid] + s_hist[2][tid] + s_hist[3][tid];
             __syncthreads();
             if (tid == 0u) {
                 uint32_t acc = 0u;
                 uint32_t chosen = 0u;
                 const uint32_t rem = s_rem;
                 for (int b = 255; b >= 0; --b) {
-                    const uint32_t c = s_hist[b];
+                    const uint32_t c = s_hist[0][b];
                     if (acc + c >= rem) {
                         chosen = static_cast<uint32_t>(b);
                         s_rem = rem - acc;
@@ -442,30 +469,61 @@ void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
 
         const uint32_t thresh_key = s_prefix;
         // Pass 1: gather ALL strictly greater groups (guaranteed <= picks - 1) into LDS.
-        for (uint32_t g = tid; g < valid_prior; g += 256u) {
-            const uint32_t k = score_to_key(scores[g]);
-            if (k > thresh_key) {
-                const uint32_t slot = atomicAdd(&s_emit, 1u);
-                if (slot < picks) {
-                    s_sel_key[slot] = k;
-                    s_sel_grp[slot] = g;
+        if (aligned_f4) {
+            G_CPTR(float4) sf4 = reinterpret_cast<G_CPTR(float4)>(scores);
+            for (uint32_t g4 = tid; g4 < vp4; g4 += 256u) {
+                const float4 v = sf4[g4];
+                const uint32_t k0 = score_to_key(v.x);
+                const uint32_t k1 = score_to_key(v.y);
+                const uint32_t k2 = score_to_key(v.z);
+                const uint32_t k3 = score_to_key(v.w);
+                const uint32_t gb = g4 << 2;
+                if (k0 > thresh_key) { const uint32_t sl = atomicAdd(&s_emit, 1u); if (sl < picks) { s_sel_key[sl] = k0; s_sel_grp[sl] = gb + 0u; } }
+                if (k1 > thresh_key) { const uint32_t sl = atomicAdd(&s_emit, 1u); if (sl < picks) { s_sel_key[sl] = k1; s_sel_grp[sl] = gb + 1u; } }
+                if (k2 > thresh_key) { const uint32_t sl = atomicAdd(&s_emit, 1u); if (sl < picks) { s_sel_key[sl] = k2; s_sel_grp[sl] = gb + 2u; } }
+                if (k3 > thresh_key) { const uint32_t sl = atomicAdd(&s_emit, 1u); if (sl < picks) { s_sel_key[sl] = k3; s_sel_grp[sl] = gb + 3u; } }
+            }
+            for (uint32_t g = (vp4 << 2) + tid; g < valid_prior; g += 256u) {
+                const uint32_t k = score_to_key(scores[g]);
+                if (k > thresh_key) {
+                    const uint32_t slot = atomicAdd(&s_emit, 1u);
+                    if (slot < picks) { s_sel_key[slot] = k; s_sel_grp[slot] = g; }
+                }
+            }
+        } else {
+            for (uint32_t g = tid; g < valid_prior; g += 256u) {
+                const uint32_t k = score_to_key(scores[g]);
+                if (k > thresh_key) {
+                    const uint32_t slot = atomicAdd(&s_emit, 1u);
+                    if (slot < picks) {
+                        s_sel_key[slot] = k;
+                        s_sel_grp[slot] = g;
+                    }
                 }
             }
         }
         __syncthreads();
-        // Pass 2: deterministic ascending-index fill for ties == thresh_key (single thread, exact).
-        if (tid == 0u) {
-            uint32_t emit = s_emit;
-            for (uint32_t g = 0u; g < valid_prior && emit < picks; ++g) {
-                if (score_to_key(scores[g]) == thresh_key) {
-                    s_sel_key[emit] = thresh_key;
-                    s_sel_grp[emit] = g;
-                    ++emit;
+        // Pass 2: parallel chunked deterministic ascending-index fill for ties == thresh_key.
+        if (s_emit < picks) {
+            for (uint32_t base = 0u; base < valid_prior && s_emit < picks; base += 256u) {
+                const uint32_t g = base + tid;
+                const uint32_t is_tie = (g < valid_prior && score_to_key(scores[g]) == thresh_key) ? 1u : 0u;
+                s_tie_flag[tid] = is_tie;
+                __syncthreads();
+                if (tid == 0u) {
+                    uint32_t emit = s_emit;
+                    for (uint32_t j = 0u; j < 256u && emit < picks; ++j) {
+                        if (s_tie_flag[j] != 0u) {
+                            s_sel_key[emit] = thresh_key;
+                            s_sel_grp[emit] = base + j;
+                            ++emit;
+                        }
+                    }
+                    s_emit = emit;
                 }
+                __syncthreads();
             }
-            s_emit = emit;
         }
-        __syncthreads();
 
         // Pad LDS tail to 512 with sentinel (key=0, grp=0xFFFFFFFF) for bitonic sort.
         for (uint32_t i = tid; i < 512u; i += 256u) {
@@ -476,11 +534,12 @@ void hix2_hy41_indexer_select_groups(Hix2Hy41IndexerArgs a) {
         }
         __syncthreads();
 
-        // Deterministic bitonic sort in LDS: descending score key, ascending group index.
+        // Deterministic bitonic sort in LDS (bitshift indexing — zero integer div/mod).
         for (uint32_t size = 2u; size <= 512u; size <<= 1) {
             for (uint32_t stride = size >> 1; stride > 0u; stride >>= 1) {
                 const uint32_t i = tid;
-                const uint32_t pos = 2u * stride * (i / stride) + (i % stride);
+                const uint32_t low = i & (stride - 1u);
+                const uint32_t pos = ((i - low) << 1) + low;
                 const uint32_t ixj = pos + stride;
                 const bool desc = ((pos & size) == 0u);
                 const uint32_t ka = s_sel_key[pos], ga = s_sel_grp[pos];

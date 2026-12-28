@@ -621,6 +621,11 @@ pub const Hy41MlaBundle = BundleMeta{
         .{ .field_name = "absorb_q_bm64n64", .symbol = "hix2_hy41_mla_absorb_q_bm64n64", .required = true },
         .{ .field_name = "proj_gate_bm64n64", .symbol = "hix2_hy41_mla_proj_gate_bm64n64", .required = true },
         .{ .field_name = "swa_attn_bm8_i8", .symbol = "hix2_hy41_mla_swa_attn_bm8_i8", .required = true },
+        .{ .field_name = "swa_prep_q_i8", .symbol = "hix2_hy41_mla_swa_prep_q_i8", .required = true },
+        .{ .field_name = "swa_prep_kv_i8", .symbol = "hix2_hy41_mla_swa_prep_kv_i8", .required = true },
+        .{ .field_name = "swa_qk_sdot4", .symbol = "hix2_hy41_mla_swa_qk_sdot4", .required = true },
+        .{ .field_name = "swa_softmax_p8", .symbol = "hix2_hy41_mla_swa_softmax_p8", .required = true },
+        .{ .field_name = "swa_pv_sdot4", .symbol = "hix2_hy41_mla_swa_pv_sdot4", .required = true },
         .{ .field_name = "sparse_attn_h8_i8", .symbol = "hix2_hy41_mla_sparse_attn_h8_i8", .required = true },
         .{ .field_name = "rmsnorm", .symbol = "hix2_hy41_rmsnorm", .required = true },
     },
@@ -643,6 +648,7 @@ pub const Hy41EngramBundle = BundleMeta{
     .kernels = &.{
         .{ .field_name = "head_norm_f32", .symbol = "hix2_hy41_engram_head_norm_f32", .required = true },
         .{ .field_name = "gated_update", .symbol = "hix2_hy41_engram_gated_update", .required = true },
+        .{ .field_name = "bcast4_u4", .symbol = "hix2_hy41_engram_bcast4_u4", .required = true },
     },
     .structs = &.{"Hix2Hy41EngramArgs"},
 };

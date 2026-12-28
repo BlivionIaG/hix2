@@ -313,6 +313,16 @@ test "Engram disk pread + LRU row cache + engram_prefetch coalescing" {
     try std.testing.expectEqual(@as(u64, 1), tbl.cache.hits);
     try std.testing.expectEqual(@as(u64, 2), tbl.cache.misses);
 
+    if (tbl.mapped_data_ptr != null) {
+        // When resident mmap is active, negative sentinels must not count as hits.
+        tbl.resident = true;
+        const hits_before = tbl.cache.hits;
+        const misses_before = tbl.cache.misses;
+        try tbl.gatherRows(&buckets, &out);
+        try std.testing.expectEqual(hits_before + 3, tbl.cache.hits);
+        try std.testing.expectEqual(misses_before, tbl.cache.misses);
+    }
+
     const runs = try tbl.planChunkPrefetch(allocator, 0, &buckets, 4096, 16);
     defer allocator.free(runs);
     try std.testing.expect(runs.len >= 1);

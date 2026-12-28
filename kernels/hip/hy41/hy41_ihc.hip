@@ -186,7 +186,7 @@ void hix2_hy41_ihc_pre_mix(Hix2Hy41IhcArgs a) {
 
 // iHC post-add: streams[m, c, d] = post[m, c] * sub_out[m, d] + streams[m, c, d]
 // Vectorized uint4 (FP16x8) path when hidden % 8 == 0 and 16B-aligned.
-// Grid: ((hidden + 255) / 256, m_tokens, 1), Block: (256, 1, 1)
+// Grid: (((hidden / 8) + 255) / 256, m_tokens, 1) when aligned, else ((hidden + 255) / 256, m_tokens, 1); Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_hy41_ihc_post_add(Hix2Hy41IhcArgs a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.y);
