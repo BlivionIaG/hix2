@@ -5211,14 +5211,6 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         ink_offload_target_chunk,
     );
 
-    if (is_fitq2_dir) {
-        try out.print(
-            "Error: Inkling-2 FITQ 2.0 checkpoint '{s}' was auto-detected and sized (vis={d} MiB, mtp={d} MiB, moe={d} MiB), but live GPU serving requires Hix2FitqDesc kernel wiring in inkling2_megakernel/prefill/batched_decode HIP kernels.\n",
-            .{ c.pack_file_path.?, pack.vis_bytes / (1024 * 1024), pack.mtp_bytes / (1024 * 1024), pack.hi2_bytes / (1024 * 1024) },
-        );
-        return error.UnsupportedFitq2KernelPath;
-    }
-
     const eng_cfg = continuous_batch.EngineConfig{
         .kv_mode = opts.kv_cache_mode,
         .dense_mode = .auto,

@@ -263,6 +263,7 @@ pub fn readPackSizing(
 
 pub const Fitq2Mat = struct {
     desc: abi.Hix2FitqDesc = std.mem.zeroes(abi.Hix2FitqDesc),
+    desc_va: u64 = 0,
     f16_va: u64 = 0,
     f32_va: u64 = 0,
 
@@ -335,7 +336,8 @@ pub fn uploadFitq2Mat(
                 shard,
                 null,
             );
-            return .{ .desc = desc };
+            const desc_sl = try arena.allocUpload(device, std.mem.asBytes(&desc), 64);
+            return .{ .desc = desc, .desc_va = desc_sl.va };
         },
         .exact, .int8row => {
             if (force_desc) {
@@ -351,7 +353,8 @@ pub fn uploadFitq2Mat(
                     shard,
                     null,
                 );
-                return .{ .desc = desc };
+                const desc_sl = try arena.allocUpload(device, std.mem.asBytes(&desc), 64);
+                return .{ .desc = desc, .desc_va = desc_sl.va };
             }
             const f32_full = try src.decodeToF32Alloc(allocator, name);
             defer allocator.free(f32_full);
@@ -770,12 +773,56 @@ pub fn resolveExpertRecordNames(idx: fitq2.Index, layer_idx: usize, expert_idx: 
     return .{ .layout = .split_w1_w3_w2, .w1_or_w13 = w1, .w3 = w3, .w2 = w2 };
 }
 
+pub const ExpertGroupMeta = struct {
+    uniform_code: u32 = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+    mixed_codes: bool = false,
+    code_mask: u32 = 0,
+    max_rot_in: u32 = 1,
+    max_rot_out: u32 = 1,
+    shared_sign_in_va: u64 = 0,
+    shared_rot_in: u32 = 1,
+    same_act_quant: bool = true,
+    r_total: u32 = 0,
+    k_cols: u32 = 0,
+
+    pub fn fromDescs(descs: []const abi.Hix2FitqDesc) ExpertGroupMeta {
+        if (descs.len == 0) return .{};
+        var out: ExpertGroupMeta = .{
+            .uniform_code = descs[0].code,
+            .max_rot_in = descs[0].rot_in,
+            .max_rot_out = descs[0].rot_out,
+            .shared_sign_in_va = descs[0].sign_in_va,
+            .shared_rot_in = descs[0].rot_in,
+            .r_total = descs[0].r_total,
+            .k_cols = descs[0].k_cols,
+        };
+        for (descs) |d| {
+            if (d.code < 32) out.code_mask |= (@as(u32, 1) << @intCast(d.code));
+            if (d.code != out.uniform_code) out.mixed_codes = true;
+            if (d.rot_in > out.max_rot_in) out.max_rot_in = d.rot_in;
+            if (d.rot_out > out.max_rot_out) out.max_rot_out = d.rot_out;
+            if (d.rot_in != out.shared_rot_in or d.sign_in_va != out.shared_sign_in_va) {
+                out.same_act_quant = false;
+            }
+        }
+        return out;
+    }
+};
+
+pub const LayerExpertMeta = struct {
+    layout: Inkling2MoeLayout = .fused_w13_w2,
+    w1_or_w13: ExpertGroupMeta = .{},
+    w3: ?ExpertGroupMeta = null,
+    w2: ExpertGroupMeta = .{},
+};
+
 pub const ResidentExpertDescs = struct {
     layout: Inkling2MoeLayout,
     w1_or_w13_va: u64,
     w3_va: u64 = 0,
     w2_va: u64,
     n_experts: usize,
+    meta: LayerExpertMeta = .{},
 };
 
 /// Uploads all routed experts for one layer into `arena` as `abi.Hix2FitqDesc`
@@ -847,12 +894,19 @@ pub fn loadLayerExpertsResident(
     const w1_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(w13_descs), 64)).va;
     const w3_va: u64 = if (w3_descs_opt) |d3| (try arena.allocUpload(device, std.mem.sliceAsBytes(d3), 64)).va else 0;
     const w2_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(w2_descs), 64)).va;
+    const meta: LayerExpertMeta = .{
+        .layout = layout,
+        .w1_or_w13 = ExpertGroupMeta.fromDescs(w13_descs),
+        .w3 = if (w3_descs_opt) |d3| ExpertGroupMeta.fromDescs(d3) else null,
+        .w2 = ExpertGroupMeta.fromDescs(w2_descs),
+    };
     return .{
         .layout = layout,
         .w1_or_w13_va = w1_va,
         .w3_va = w3_va,
         .w2_va = w2_va,
         .n_experts = n_exp,
+        .meta = meta,
     };
 }
 
@@ -1228,6 +1282,48 @@ pub const Inkling2Fitq2Pager = struct {
 // Fitq2Kernels Dispatch Helpers (mirrors hi2_v7_pack.dispatchExpertProjV7)
 // ---------------------------------------------------------------------------
 
+pub const DenseDispatchRoute = enum {
+    gemv_sk4,
+    gemv,
+    gemv_m4,
+    gemv_m8,
+    gemm_bm16,
+    gemm_bm32,
+    gemm_bm64,
+    gemm_bm64_bn128,
+};
+
+pub fn fitq2SupportsBm64Bn128(code: u32) bool {
+    if (code >= abi.HIX2_FITQ_CODE_FQ2P5 and code <= abi.HIX2_FITQ_CODE_V2_PLAIN8) return true;
+    return false;
+}
+
+pub fn canShareActQuant(a: Fitq2Mat, b: Fitq2Mat) bool {
+    return a.isFitq2() == b.isFitq2() and
+        a.desc.k_cols == b.desc.k_cols and
+        a.desc.rot_in == b.desc.rot_in and
+        a.desc.sign_in_va == b.desc.sign_in_va;
+}
+
+pub fn selectDenseDispatchRoute(fm: Fitq2Mat, m_tokens: u32, cu_count: u32, has_m4_m8: bool, has_bm64_bn128: bool) DenseDispatchRoute {
+    const fd = fm.desc;
+    const g_r = (fd.r_total + 63) / 64;
+    if (m_tokens <= 8) {
+        if (has_m4_m8 and m_tokens <= 4) return .gemv_m4;
+        if (has_m4_m8 and m_tokens <= 8) return .gemv_m8;
+        if (g_r * m_tokens * 2 < cu_count and fd.k_cols >= 512) return .gemv_sk4;
+        return .gemv;
+    }
+    if (m_tokens <= 16 and fd.r_total >= 128 and (fd.r_total & 127) == 0) return .gemm_bm16;
+    if (m_tokens > 32) {
+        if (has_bm64_bn128 and fitq2SupportsBm64Bn128(fd.code) and fd.r_total >= 128 and (fd.r_total & 127) == 0) {
+            return .gemm_bm64_bn128;
+        }
+        return .gemm_bm64;
+    }
+    return .gemm_bm32;
+}
+
 pub fn dispatchQuantA8(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -1256,8 +1352,9 @@ pub fn dispatchQuantA8(
         .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
         ._pad = 0,
     };
-    const lds = fitq_loader_common.quantDynLdsBytes(rot_in);
-    try device.submitKernelEx(q, k.quant_a8_blk128, .{ n_rows, 1, 1 }, .{ 128, 1, 1 }, lds, std.mem.asBytes(&args), null, opts);
+    const is_metal = (device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
+    const lds: u32 = if (is_metal) 0 else fitq_loader_common.quantDynLdsBytes(rot_in);
+    try device.submitKernelEx(q, k.quant_a8_blk128, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&args), null, opts);
 }
 
 pub fn selectDenseGemvKernel(k: *const Fitq2Kernels, code_id: u32, m_tokens: u32) hal.KernelDesc {
@@ -1265,6 +1362,126 @@ pub fn selectDenseGemvKernel(k: *const Fitq2Kernels, code_id: u32, m_tokens: u32
     if (ck.has_m4_m8 and m_tokens <= 4) return ck.gemv_a8_m4;
     if (ck.has_m4_m8 and m_tokens <= 8) return ck.gemv_a8_m8;
     return ck.gemv_a8;
+}
+
+pub fn dispatchUnrotOut(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: *const Fitq2Kernels,
+    y_va: u64,
+    out_signs_va: u64,
+    descs_va: u64,
+    eids_va: u64,
+    n_rows: u32,
+    n_cols: u32,
+    rot_out: u32,
+    out_stride: u32,
+    expert_mod: u32,
+    is_f32: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    const args = abi.Hix2FitqUnrotOutArgs{
+        .y_va = y_va,
+        .out_signs_va = out_signs_va,
+        .descs_va = descs_va,
+        .eids_va = eids_va,
+        .n_rows = n_rows,
+        .n_cols = n_cols,
+        .rot_out = rot_out,
+        .out_stride = if (out_stride != 0) out_stride else n_cols,
+        .expert_mod = expert_mod,
+        .is_f32 = @intFromBool(is_f32),
+    };
+    try device.submitKernelEx(q, k.unrot_out, .{ (n_cols + 511) / 512, n_rows, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+pub fn dispatchDenseMatPreQuanted(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: *const Fitq2Kernels,
+    fm: Fitq2Mat,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_f32: bool,
+    out_stride_override: u32,
+    use_slc: bool,
+    skip_unrot: bool,
+    cu_count: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    if (!k.loaded) return error.MissingKernelModule;
+    if (!fm.isFitq2()) return error.UnsupportedFitqVersion;
+    if (fm.desc_va == 0) return error.MissingFitqDescVa;
+    const fd = fm.desc;
+    const g_r = (fd.r_total + 63) / 64;
+    const out_stride: u32 = if (out_stride_override != 0) out_stride_override else fd.r_total;
+    const fk = k.forCode(fd.code);
+    const bn_fk = k.forCodeBm64Bn128(fd.code);
+    const route = selectDenseDispatchRoute(fm, m_tokens, cu_count, fk.has_m4_m8, bn_fk.has_bm64_bn128);
+    var fused_unrot = false;
+
+    switch (route) {
+        .gemv_sk4, .gemv, .gemv_m4, .gemv_m8 => {
+            const use_v2_multi = (route == .gemv_m4 or route == .gemv_m8);
+            const use_sk4 = (route == .gemv_sk4);
+            const dv = abi.Hix2FitqGemvA8Args{
+                .x_i8_va = x_i8_va,
+                .x_sc_va = x_sc_va,
+                .x_sum_va = x_sum_va,
+                .desc_va = fm.desc_va,
+                .router_ids_va = 0,
+                .out_va = out_va,
+                .m_tokens = m_tokens,
+                .out_stride = out_stride,
+                .expert_mod = 1,
+                .x_src_div = 1,
+                .out_f32 = @intFromBool(out_f32),
+                .use_slc = @intFromBool(use_slc),
+            };
+            const dv_kern = switch (route) {
+                .gemv_m4 => fk.gemv_a8_m4,
+                .gemv_m8 => fk.gemv_a8_m8,
+                .gemv_sk4 => fk.gemv_a8_cta_sk4,
+                .gemv => fk.gemv_a8,
+                else => unreachable,
+            };
+            const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
+            const nt: u32 = if (use_sk4) 256 else 64;
+            try device.submitKernelEx(q, dv_kern, .{ g_r, dv_gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&dv), null, opts);
+        },
+        .gemm_bm16, .gemm_bm32, .gemm_bm64, .gemm_bm64_bn128 => {
+            fused_unrot = !skip_unrot and route == .gemm_bm64_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
+            const mm = abi.Hix2FitqGemmA8Args{
+                .x_i8_va = x_i8_va,
+                .x_sc_va = x_sc_va,
+                .x_sum_va = x_sum_va,
+                .sorted_ids_va = 0,
+                .cta_info_va = 0,
+                .num_ctas_va = 0,
+                .descs_va = fm.desc_va,
+                .out_va = out_va,
+                .pairs = m_tokens,
+                .x_src_div = 1,
+                .out_stride = out_stride,
+                .expert_mod = 1,
+                .out_f32 = @intFromBool(out_f32),
+                .split_k = if (fused_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+            };
+            switch (route) {
+                .gemm_bm16 => try device.submitKernelEx(q, fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
+                .gemm_bm64_bn128 => try device.submitKernelEx(q, bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
+                .gemm_bm64 => try device.submitKernelEx(q, fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
+                .gemm_bm32 => try device.submitKernelEx(q, fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
+                else => unreachable,
+            }
+        },
+    }
+    if (!skip_unrot and !fused_unrot and fd.rot_out > 1) {
+        try dispatchUnrotOut(device, q, k, out_va, fd.out_signs_va, fm.desc_va, 0, m_tokens, fd.r_total, fd.rot_out, out_stride, 1, out_f32, .{ .barrier = true, .flush_doorbell = false });
+    }
 }
 
 pub fn dispatchDenseProj(
@@ -1283,6 +1500,8 @@ pub fn dispatchDenseProj(
     opts: hal.DispatchOpts,
 ) !void {
     const kern = selectDenseGemvKernel(k, desc.code, m_tokens);
+    const ck = k.forCode(desc.code);
+    const use_multi = ck.has_m4_m8 and m_tokens <= 8;
     const args = abi.Hix2FitqGemvA8Args{
         .x_i8_va = x_i8_va,
         .x_sc_va = x_sc_va,
@@ -1297,8 +1516,76 @@ pub fn dispatchDenseProj(
         .out_f32 = if (out_f32) 1 else 0,
         .use_slc = if (use_slc) 1 else 0,
     };
-    const grid_x = (desc.r_total + 15) / 16;
-    try device.submitKernelEx(q, kern, .{ grid_x, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    const grid_x = (desc.r_total + 63) / 64;
+    const grid_y: u32 = if (use_multi) 1 else m_tokens;
+    try device.submitKernelEx(q, kern, .{ grid_x, grid_y, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+pub fn dispatchSoftcapSwigluF16(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    swiglu_k: hal.KernelDesc,
+    gate_up_va: u64,
+    out_va: u64,
+    n_rows: u32,
+    inter_size: u32,
+    gate_cap: f32,
+    up_cap: f32,
+    opts: hal.DispatchOpts,
+) !void {
+    const Args = extern struct {
+        gate_up: u64,
+        out: u64,
+        n_rows: u32,
+        inter_size: u32,
+        gate_cap: f32,
+        up_cap: f32,
+    };
+    const args: Args = .{
+        .gate_up = gate_up_va,
+        .out = out_va,
+        .n_rows = n_rows,
+        .inter_size = inter_size,
+        .gate_cap = gate_cap,
+        .up_cap = up_cap,
+    };
+    const total: u32 = n_rows * inter_size;
+    const grid_x: u32 = (total + 255) / 256;
+    try device.submitKernelEx(q, swiglu_k, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+pub fn dispatchBuildMoeUniqueGroups(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    build_k: hal.KernelDesc,
+    router_ids_va: u64,
+    groups_va: u64,
+    num_uniq_va: u64,
+    m_batch: u32,
+    top_k: u32,
+    expert_mod: u32,
+    max_groups: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    const Args = extern struct {
+        router_ids: u64,
+        groups_out: u64,
+        num_uniq_out: u64,
+        m_batch: u32,
+        top_k: u32,
+        expert_mod: u32,
+        max_groups: u32,
+    };
+    const args: Args = .{
+        .router_ids = router_ids_va,
+        .groups_out = groups_va,
+        .num_uniq_out = num_uniq_va,
+        .m_batch = m_batch,
+        .top_k = top_k,
+        .expert_mod = expert_mod,
+        .max_groups = max_groups,
+    };
+    try device.submitKernelEx(q, build_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
 }
 
 pub fn selectExpertGroupedKernel(k: *const Fitq2Kernels, code_id: u32, use_sk4: bool, m_tokens: u32) hal.KernelDesc {
@@ -1318,7 +1605,10 @@ pub fn dispatchExpertGrouped(
     num_uniq_va: u64,
     out_va: u64,
     out_stride: u32,
+    n_rows: u32,
+    max_groups: u32,
     m_tokens: u32,
+    x_is_pid: bool,
     out_f32: bool,
     use_slc: bool,
     use_sk4: bool,
@@ -1334,12 +1624,276 @@ pub fn dispatchExpertGrouped(
         .num_uniq_va = num_uniq_va,
         .out_va = out_va,
         .out_stride = out_stride,
-        .out_f32 = if (out_f32) 1 else 0,
-        .use_slc = if (use_slc) 1 else 0,
-        .x_is_pid = 0,
+        .out_f32 = @intFromBool(out_f32),
+        .use_slc = @intFromBool(use_slc),
+        .x_is_pid = @intFromBool(x_is_pid),
     };
-    const grid_x = (out_stride + 15) / 16;
-    try device.submitKernelEx(q, kern, .{ grid_x, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    const grid_x = (n_rows + 63) / 64;
+    const nt: u32 = if (use_sk4) 256 else 64;
+    try device.submitKernelEx(q, kern, .{ grid_x, max_groups, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+}
+
+pub const MoeDispatchScratch = struct {
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    gu_va: u64,
+    swiglu_va: u64,
+    exp_out_va: u64,
+    sorted_ids_va: u64 = 0,
+    cta_info_va: u64 = 0,
+    num_ctas_va: u64 = 0,
+    groups_va: u64 = 0,
+    num_uniq_va: u64 = 0,
+    max_groups: u32 = 0,
+};
+
+/// Prefill MoE dispatch reusing `fitq2_quant.hsaco` (`quant_a8_blk128`, `gemm_a8[_bm16]`,
+/// `unrot_out`) + Inkling-2's `hix2_softcapped_swiglu_f16` (exact `gate_cap=4.0, up_cap=25.0`).
+/// Supports both fused `w13`+`w2` and split `w1`+`w3`+`w2` layouts.
+pub fn dispatchMoePrefill(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    fk: *const Fitq2Kernels,
+    swiglu_k: hal.KernelDesc,
+    sort_k: hal.KernelDesc,
+    lay_meta: LayerExpertMeta,
+    w1_or_w13_va: u64,
+    w3_va: u64,
+    w2_va: u64,
+    ln2_va: u64,
+    rids_va: u64,
+    sc: MoeDispatchScratch,
+    m_tokens: u32,
+    top_k: u32,
+    h_dim: u32,
+    inter_local: u32,
+    expert_mod: u32,
+    use_bm16: bool,
+    opts_first: hal.DispatchOpts,
+) !void {
+    if (!fk.loaded) return error.MissingKernelModule;
+    if (lay_meta.w1_or_w13.mixed_codes or lay_meta.w2.mixed_codes) return error.UnsupportedMixedExpertCodes;
+    if (lay_meta.w3) |m3| {
+        if (m3.mixed_codes) return error.UnsupportedMixedExpertCodes;
+    }
+    const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+    const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
+    const pairs: u32 = m_tokens * top_k;
+    const tile_bm: u32 = if (use_bm16) 16 else 32;
+    const max_ctas: u32 = (pairs + tile_bm - 1) / tile_bm + expert_mod;
+
+    const sort_a = abi.Hix2MoeSortTilesArgs{
+        .router_ids_va = rids_va,
+        .sorted_ids_va = sc.sorted_ids_va,
+        .cta_info_va = sc.cta_info_va,
+        .num_ctas_va = sc.num_ctas_va,
+        .m_tokens = m_tokens,
+        .top_k = top_k,
+        .expert_mod = expert_mod,
+        .tile_bm = tile_bm,
+    };
+    try device.submitKernelEx(q, sort_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, opts_first);
+
+    // Quantize ln2 activations for w1/w13
+    try dispatchQuantA8(device, q, fk, ln2_va, lay_meta.w1_or_w13.shared_sign_in_va, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, m_tokens, h_dim, lay_meta.w1_or_w13.shared_rot_in, 0, q_par);
+
+    const k1 = fk.forCode(lay_meta.w1_or_w13.uniform_code);
+    const kern1 = if (use_bm16) k1.gemm_a8_bm16 else k1.gemm_a8;
+    const r1_out: u32 = if (lay_meta.layout == .fused_w13_w2) 2 * inter_local else inter_local;
+    const gy1: u32 = if (use_bm16) (r1_out + 127) / 128 else (r1_out + 63) / 64;
+    const mm1 = abi.Hix2FitqGemmA8Args{
+        .x_i8_va = sc.x_i8_va,
+        .x_sc_va = sc.x_sc_va,
+        .x_sum_va = sc.x_sum_va,
+        .sorted_ids_va = sc.sorted_ids_va,
+        .cta_info_va = sc.cta_info_va,
+        .num_ctas_va = sc.num_ctas_va,
+        .descs_va = w1_or_w13_va,
+        .out_va = sc.gu_va,
+        .pairs = pairs,
+        .x_src_div = top_k,
+        .out_stride = 2 * inter_local,
+        .expert_mod = expert_mod,
+        .out_f32 = 0,
+        .split_k = 0,
+    };
+    try device.submitKernelEx(q, kern1, .{ max_ctas, gy1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
+
+    if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
+        const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
+        const k3 = fk.forCode(m3.uniform_code);
+        const kern3 = if (use_bm16) k3.gemm_a8_bm16 else k3.gemm_a8;
+        const mm3 = abi.Hix2FitqGemmA8Args{
+            .x_i8_va = sc.x_i8_va,
+            .x_sc_va = sc.x_sc_va,
+            .x_sum_va = sc.x_sum_va,
+            .sorted_ids_va = sc.sorted_ids_va,
+            .cta_info_va = sc.cta_info_va,
+            .num_ctas_va = sc.num_ctas_va,
+            .descs_va = w3_va,
+            .out_va = sc.gu_va + @as(u64, inter_local) * @sizeOf(u16),
+            .pairs = pairs,
+            .x_src_div = top_k,
+            .out_stride = 2 * inter_local,
+            .expert_mod = expert_mod,
+            .out_f32 = 0,
+            .split_k = 0,
+        };
+        try device.submitKernelEx(q, kern3, .{ max_ctas, gy1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm3), null, q_par);
+    }
+
+    if (lay_meta.w1_or_w13.max_rot_out > 1) {
+        try dispatchUnrotOut(device, q, fk, sc.gu_va, 0, w1_or_w13_va, sc.sorted_ids_va, pairs, r1_out, lay_meta.w1_or_w13.max_rot_out, 2 * inter_local, expert_mod, false, q_pipe);
+        if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
+            const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
+            if (m3.max_rot_out > 1) {
+                try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, sc.sorted_ids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, q_par);
+            }
+        }
+    }
+
+    // Softcapped SwiGLU (exact gate_cap=4.0, up_cap=25.0)
+    try dispatchSoftcapSwigluF16(device, q, swiglu_k, sc.gu_va, sc.swiglu_va, pairs, inter_local, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, q_pipe);
+
+    // Quantize intermediate activations for w2
+    try dispatchQuantA8(device, q, fk, sc.swiglu_va, lay_meta.w2.shared_sign_in_va, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, pairs, inter_local, lay_meta.w2.shared_rot_in, 0, q_pipe);
+
+    const k2 = fk.forCode(lay_meta.w2.uniform_code);
+    const kern2 = if (use_bm16) k2.gemm_a8_bm16 else k2.gemm_a8;
+    const gy2: u32 = if (use_bm16) (h_dim + 127) / 128 else (h_dim + 63) / 64;
+    const mm2 = abi.Hix2FitqGemmA8Args{
+        .x_i8_va = sc.x_i8_va,
+        .x_sc_va = sc.x_sc_va,
+        .x_sum_va = sc.x_sum_va,
+        .sorted_ids_va = sc.sorted_ids_va,
+        .cta_info_va = sc.cta_info_va,
+        .num_ctas_va = sc.num_ctas_va,
+        .descs_va = w2_va,
+        .out_va = sc.exp_out_va,
+        .pairs = pairs,
+        .x_src_div = 1,
+        .out_stride = h_dim,
+        .expert_mod = expert_mod,
+        .out_f32 = 0,
+        .split_k = 0,
+    };
+    try device.submitKernelEx(q, kern2, .{ max_ctas, gy2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
+
+    if (lay_meta.w2.max_rot_out > 1) {
+        try dispatchUnrotOut(device, q, fk, sc.exp_out_va, 0, w2_va, sc.sorted_ids_va, pairs, h_dim, lay_meta.w2.max_rot_out, h_dim, expert_mod, false, q_pipe);
+    }
+}
+
+/// Batched/single-token decode MoE dispatch reusing `fitq2_quant.hsaco` grouped GEMV
+/// (`gemv_a8_grouped[_m4]`) + `hix2_build_moe_unique_groups` + `hix2_softcapped_swiglu_f16`.
+pub fn dispatchMoeGrouped(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    fk: *const Fitq2Kernels,
+    build_groups_k: hal.KernelDesc,
+    swiglu_k: hal.KernelDesc,
+    lay_meta: LayerExpertMeta,
+    w1_or_w13_va: u64,
+    w3_va: u64,
+    w2_va: u64,
+    ln2_va: u64,
+    rids_va: u64,
+    sc: MoeDispatchScratch,
+    sub_b: u32,
+    top_k: u32,
+    h_dim: u32,
+    inter_local: u32,
+    expert_mod: u32,
+    use_slc: bool,
+) !void {
+    if (!fk.loaded) return error.MissingKernelModule;
+    if (lay_meta.w1_or_w13.mixed_codes or lay_meta.w2.mixed_codes) return error.UnsupportedMixedExpertCodes;
+    const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+    const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
+    const pairs: u32 = sub_b * top_k;
+    const max_g: u32 = if (sc.max_groups != 0) sc.max_groups else pairs;
+    const use_sk4_1 = (h_dim >= 512);
+    const use_sk4_2 = (inter_local >= 1024);
+
+    try dispatchBuildMoeUniqueGroups(device, q, build_groups_k, rids_va, sc.groups_va, sc.num_uniq_va, sub_b, top_k, expert_mod, max_g, q_pipe);
+    try dispatchQuantA8(device, q, fk, ln2_va, lay_meta.w1_or_w13.shared_sign_in_va, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, sub_b, h_dim, lay_meta.w1_or_w13.shared_rot_in, 0, q_par);
+
+    const r1_out: u32 = if (lay_meta.layout == .fused_w13_w2) 2 * inter_local else inter_local;
+    try dispatchExpertGrouped(device, q, fk, lay_meta.w1_or_w13.uniform_code, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, w1_or_w13_va, sc.groups_va, sc.num_uniq_va, sc.gu_va, 2 * inter_local, r1_out, max_g, sub_b, false, false, use_slc, use_sk4_1, q_pipe);
+
+    if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
+        const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
+        try dispatchExpertGrouped(device, q, fk, m3.uniform_code, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, w3_va, sc.groups_va, sc.num_uniq_va, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 2 * inter_local, inter_local, max_g, sub_b, false, false, use_slc, use_sk4_1, q_par);
+    }
+
+    if (lay_meta.w1_or_w13.max_rot_out > 1) {
+        try dispatchUnrotOut(device, q, fk, sc.gu_va, 0, w1_or_w13_va, rids_va, pairs, r1_out, lay_meta.w1_or_w13.max_rot_out, 2 * inter_local, expert_mod, false, q_pipe);
+        if (lay_meta.layout == .split_w1_w3_w2 and w3_va != 0) {
+            const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
+            if (m3.max_rot_out > 1) {
+                try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, rids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, q_par);
+            }
+        }
+    }
+
+    try dispatchSoftcapSwigluF16(device, q, swiglu_k, sc.gu_va, sc.swiglu_va, pairs, inter_local, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, q_pipe);
+    try dispatchQuantA8(device, q, fk, sc.swiglu_va, lay_meta.w2.shared_sign_in_va, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, pairs, inter_local, lay_meta.w2.shared_rot_in, 0, q_pipe);
+    try dispatchExpertGrouped(device, q, fk, lay_meta.w2.uniform_code, sc.x_i8_va, sc.x_sc_va, sc.x_sum_va, w2_va, sc.groups_va, sc.num_uniq_va, sc.exp_out_va, h_dim, h_dim, max_g, sub_b, true, false, use_slc, use_sk4_2, q_pipe);
+
+    if (lay_meta.w2.max_rot_out > 1) {
+        try dispatchUnrotOut(device, q, fk, sc.exp_out_va, 0, w2_va, rids_va, pairs, h_dim, lay_meta.w2.max_rot_out, h_dim, expert_mod, false, q_pipe);
+    }
+}
+
+/// CPU reference oracle matching `hix2_build_moe_unique_groups`.
+pub fn cpuBuildMoeUniqueGroups(
+    router_ids: []const u32,
+    m_batch: u32,
+    top_k: u32,
+    expert_mod: u32,
+    groups_out: []abi.Hix2MoeUniqueGroup,
+) u32 {
+    const pairs: usize = @as(usize, m_batch) * top_k;
+    if (pairs == 0 or pairs > 256 or top_k == 0 or expert_mod == 0 or expert_mod > 256) return 0;
+    var n_uniq: u32 = 0;
+    for (0..expert_mod) |e| {
+        var cur: abi.Hix2MoeUniqueGroup = std.mem.zeroes(abi.Hix2MoeUniqueGroup);
+        cur.eid = @intCast(e);
+        var cnt: u32 = 0;
+        for (0..pairs) |p| {
+            if ((router_ids[p] % expert_mod) != e) continue;
+            cur.xrow[cnt] = @intCast(p / top_k);
+            cur.out_pid[cnt] = @intCast(p);
+            cnt += 1;
+            if (cnt == 8) {
+                cur.count = 8;
+                if (n_uniq < groups_out.len) groups_out[n_uniq] = cur;
+                n_uniq += 1;
+                cur = std.mem.zeroes(abi.Hix2MoeUniqueGroup);
+                cur.eid = @intCast(e);
+                cnt = 0;
+            }
+        }
+        if (cnt > 0) {
+            cur.count = cnt;
+            if (n_uniq < groups_out.len) groups_out[n_uniq] = cur;
+            n_uniq += 1;
+        }
+    }
+    return @min(n_uniq, @as(u32, @intCast(groups_out.len)));
+}
+
+/// CPU reference oracle matching `hix2_softcapped_swiglu_f16`.
+pub fn cpuSoftcapSwigluF16(gate_up: []const u16, out: []u16, n_rows: usize, inter_size: usize, gate_cap: f32, up_cap: f32) void {
+    for (0..n_rows) |r| {
+        for (0..inter_size) |c| {
+            const g: f32 = @floatCast(@as(f16, @bitCast(gate_up[r * 2 * inter_size + c])));
+            const u: f32 = @floatCast(@as(f16, @bitCast(gate_up[r * 2 * inter_size + inter_size + c])));
+            const y: f32 = (std.math.tanh(g / gate_cap) * gate_cap) * (1.0 / (1.0 + @exp(-g))) * (std.math.tanh(u / up_cap) * up_cap);
+            out[r * inter_size + c] = @bitCast(@as(f16, @floatCast(y)));
+        }
+    }
 }
 
 pub fn dispatchMoeUnrotReduce(
@@ -1641,11 +2195,23 @@ pub fn resolveDraftVocabIdsFromFitq2(
 // Synthetic FITQ 2.0 Inkling-2 Unit & Parity Tests (CPU-only mock HAL)
 // ---------------------------------------------------------------------------
 
+const RecordedLaunch = struct {
+    symbol_ptr: u64,
+    grid: [3]u32,
+    block: [3]u32,
+    lds_bytes: u32,
+    args_len: usize,
+    args_buf: [256]u8 align(8) = @splat(0),
+};
+
 const MockHal = struct {
     allocator: std.mem.Allocator,
     allocs: std.ArrayList([]align(4096) u8) = .empty,
+    launches: std.ArrayList(RecordedLaunch) = .empty,
+    record_launches: bool = false,
 
     fn deinitAll(self: *MockHal) void {
+        self.launches.deinit(self.allocator);
         for (self.allocs.items) |b| self.allocator.free(b);
         self.allocs.deinit(self.allocator);
     }
@@ -1684,8 +2250,19 @@ const MockHal = struct {
     fn submitKernel(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
         unreachable;
     }
-    fn submitKernelEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
-        unreachable;
+    fn submitKernelEx(ctx: *anyopaque, _: hal.QueueHandle, k: hal.KernelDesc, grid: [3]u32, block: [3]u32, lds: u32, args: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+        const self: *MockHal = @ptrCast(@alignCast(ctx));
+        if (!self.record_launches) unreachable;
+        var rl: RecordedLaunch = .{
+            .symbol_ptr = k.symbol_ptr,
+            .grid = grid,
+            .block = block,
+            .lds_bytes = lds,
+            .args_len = args.len,
+        };
+        const copy_n = @min(args.len, rl.args_buf.len);
+        @memcpy(rl.args_buf[0..copy_n], args[0..copy_n]);
+        self.launches.append(self.allocator, rl) catch return error.OutOfMemory;
     }
     fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
     fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
@@ -2347,4 +2924,166 @@ test "inkling2 fitq2_loader: classifyRecord maps HF/LLM/canonical names and neve
     try std.testing.expectEqual(RecordRole.dense_msg, classifyRecord("model.language_model.layers.6.mlp_message_gate.down_proj.weight", "layers"));
     try std.testing.expectEqual(RecordRole.embed, classifyRecord("model.llm.embed.weight", "embedding"));
     try std.testing.expectEqual(RecordRole.lm_head, classifyRecord("model.llm.unembed.weight", "head"));
+}
+
+test "inkling2 fitq2_loader: runtime dense/MoE prefill + grouped decode dispatch & softcap/grouping parity" {
+    const alloc = std.testing.allocator;
+    const mk = struct {
+        fn d(id: u64) hal.KernelDesc {
+            var kd = std.mem.zeroes(hal.KernelDesc);
+            kd.symbol_ptr = id;
+            return kd;
+        }
+    }.d;
+    var fk: Fitq2Kernels = .{
+        .loaded = true,
+        .quant_a8_blk128 = mk(0x1001),
+        .unrot_out = mk(0x1002),
+    };
+    const fq4_idx = abi.HIX2_FITQ_CODE_FQ4 - abi.HIX2_FITQ_CODE_V2_BASE;
+    const fq2p5_idx = abi.HIX2_FITQ_CODE_FQ2P5 - abi.HIX2_FITQ_CODE_V2_BASE;
+    fk.by_code[fq4_idx] = .{
+        .gemv_a8 = mk(0x2010),
+        .gemv_a8_m4 = mk(0x2014),
+        .gemv_a8_m8 = mk(0x2018),
+        .gemv_a8_cta_sk4 = mk(0x201C),
+        .gemv_a8_grouped = mk(0x2020),
+        .gemv_a8_grouped_m4 = mk(0x2024),
+        .gemv_a8_cta_sk4_grouped = mk(0x2030),
+        .gemv_a8_cta_sk4_grouped_m4 = mk(0x2034),
+        .gemm_a8 = mk(0x2040),
+        .gemm_a8_bm16 = mk(0x2041),
+        .gemm_a8_bm64 = mk(0x2042),
+        .gemm_a8_bm64_bn128 = mk(0x2043),
+        .has_m4_m8 = true,
+        .has_bm64_bn128 = true,
+    };
+    fk.by_code[fq2p5_idx] = .{
+        .gemv_a8 = mk(0x3010),
+        .gemv_a8_grouped = mk(0x3020),
+        .gemv_a8_grouped_m4 = mk(0x3024),
+        .gemv_a8_cta_sk4_grouped = mk(0x3030),
+        .gemv_a8_cta_sk4_grouped_m4 = mk(0x3034),
+        .gemm_a8 = mk(0x3040),
+        .gemm_a8_bm16 = mk(0x3041),
+        .has_m4_m8 = true,
+    };
+    const sort_k = mk(0x9001);
+    const swiglu_k = mk(0x9002);
+    const build_grp_k = mk(0x9003);
+
+    var mock = MockHal{ .allocator = alloc, .record_launches = true };
+    defer mock.deinitAll();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockHal.vtable };
+    const q = hal.QueueHandle{ .dev_idx = 0, .idx = 0 };
+
+    // 1. Dense bm64_bn128 with fused unrot (rot_out==128, r_total % 128 == 0)
+    const fm_dense = Fitq2Mat{
+        .desc = .{
+            .qdata_va = 0x10000,
+            .eff_scale_va = 0x20000,
+            .sign_in_va = 0x30000,
+            .out_signs_va = 0x40000,
+            .r_total = 256,
+            .k_cols = 128,
+            .code = abi.HIX2_FITQ_CODE_FQ4,
+            .rot_in = 128,
+            .rot_out = 128,
+            .flags = abi.HIX2_FITQ_FLAG_V2 | abi.HIX2_FITQ_FLAG_INPUT_MAJOR | abi.HIX2_FITQ_FLAG_OUT_ROT,
+            .pad = .{ 0, 0 },
+        },
+        .desc_va = 0x50000,
+    };
+    try dispatchDenseMatPreQuanted(dev, q, &fk, fm_dense, 0xA000, 0xA100, 0xA200, 0xB000, 64, false, 0, false, false, 72, .{ .barrier = true, .flush_doorbell = false });
+    try std.testing.expectEqual(@as(usize, 1), mock.launches.items.len);
+    try std.testing.expectEqual(@as(u64, 0x2043), mock.launches.items[0].symbol_ptr);
+    try std.testing.expectEqual([3]u32{ 1, 2, 1 }, mock.launches.items[0].grid);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, mock.launches.items[0].block);
+    const mm_args: *const abi.Hix2FitqGemmA8Args = @ptrCast(@alignCast(&mock.launches.items[0].args_buf));
+    try std.testing.expectEqual(abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT, mm_args.split_k);
+
+    // 2. Dense decode m=4 uses gemv_a8_m4 + standalone unrot_out
+    mock.launches.clearRetainingCapacity();
+    try dispatchDenseMatPreQuanted(dev, q, &fk, fm_dense, 0xA000, 0xA100, 0xA200, 0xB000, 4, false, 0, false, false, 72, .{ .barrier = true, .flush_doorbell = false });
+    try std.testing.expectEqual(@as(usize, 2), mock.launches.items.len);
+    try std.testing.expectEqual(@as(u64, 0x2014), mock.launches.items[0].symbol_ptr);
+    try std.testing.expectEqual([3]u32{ 4, 1, 1 }, mock.launches.items[0].grid);
+    try std.testing.expectEqual([3]u32{ 64, 1, 1 }, mock.launches.items[0].block);
+    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[1].symbol_ptr);
+
+    // 3. Split w1+w3+w2 MoE prefill launch sequence & softcap args (4.0, 25.0)
+    mock.launches.clearRetainingCapacity();
+    const lay_meta: LayerExpertMeta = .{
+        .layout = .split_w1_w3_w2,
+        .w1_or_w13 = .{ .uniform_code = abi.HIX2_FITQ_CODE_FQ4, .max_rot_in = 128, .max_rot_out = 128, .shared_sign_in_va = 0x30000, .shared_rot_in = 128 },
+        .w3 = .{ .uniform_code = abi.HIX2_FITQ_CODE_FQ4, .max_rot_in = 128, .max_rot_out = 128, .shared_sign_in_va = 0x30000, .shared_rot_in = 128 },
+        .w2 = .{ .uniform_code = abi.HIX2_FITQ_CODE_FQ2P5, .max_rot_in = 128, .max_rot_out = 128, .shared_sign_in_va = 0x31000, .shared_rot_in = 128 },
+    };
+    const msc: MoeDispatchScratch = .{
+        .x_i8_va = 0xC000,
+        .x_sc_va = 0xC100,
+        .x_sum_va = 0xC200,
+        .gu_va = 0xC300,
+        .swiglu_va = 0xC400,
+        .exp_out_va = 0xC500,
+        .sorted_ids_va = 0xC600,
+        .cta_info_va = 0xC700,
+        .num_ctas_va = 0xC800,
+        .groups_va = 0xC900,
+        .num_uniq_va = 0xCA00,
+        .max_groups = 16,
+    };
+    try dispatchMoePrefill(dev, q, &fk, swiglu_k, sort_k, lay_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 4, 2, 2304, 576, 16, true, .{ .barrier = true, .flush_doorbell = false });
+    // sort(0), q1(1), w1(2), w3(3), u1(4), u3(5), swi(6), q2(7), w2(8), u2(9)
+    try std.testing.expectEqual(@as(usize, 10), mock.launches.items.len);
+    try std.testing.expectEqual(@as(u64, 0x9001), mock.launches.items[0].symbol_ptr); // sort_tiles
+    try std.testing.expectEqual(@as(u64, 0x1001), mock.launches.items[1].symbol_ptr); // quant w1/w3
+    try std.testing.expectEqual(@as(u64, 0x2041), mock.launches.items[2].symbol_ptr); // w1 bm16
+    try std.testing.expectEqual(@as(u64, 0x2041), mock.launches.items[3].symbol_ptr); // w3 bm16
+    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[4].symbol_ptr); // unrot w1
+    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[5].symbol_ptr); // unrot w3
+    try std.testing.expectEqual(@as(u64, 0x9002), mock.launches.items[6].symbol_ptr); // softcapped swiglu
+    const SwiArgs = extern struct { gu: u64, out: u64, nr: u32, inter: u32, gcap: f32, ucap: f32 };
+    const swa: *const SwiArgs = @ptrCast(@alignCast(&mock.launches.items[6].args_buf));
+    try std.testing.expectEqual(@as(f32, 4.0), swa.gcap);
+    try std.testing.expectEqual(@as(f32, 25.0), swa.ucap);
+    try std.testing.expectEqual(@as(u64, 0x1001), mock.launches.items[7].symbol_ptr); // quant w2
+    try std.testing.expectEqual(@as(u64, 0x3041), mock.launches.items[8].symbol_ptr); // w2 bm16
+    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[9].symbol_ptr); // unrot w2? wait: 10 launches!
+    // Check exact count: sort(0), q1(1), w1(2), w3(3), u1(4), u3(5), swi(6), q2(7), w2(8), u2(9)
+
+    // 4. Grouped decode MoE (m=4 uses gemv_a8_grouped_m4 + x_is_pid=0 for w1/w3, x_is_pid=1 for w2)
+    mock.launches.clearRetainingCapacity();
+    try dispatchMoeGrouped(dev, q, &fk, build_grp_k, swiglu_k, lay_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 4, 2, 2304, 576, 16, false);
+    try std.testing.expectEqual(@as(usize, 10), mock.launches.items.len);
+    try std.testing.expectEqual(@as(u64, 0x9003), mock.launches.items[0].symbol_ptr); // build_moe_unique_groups
+    try std.testing.expectEqual(@as(u64, 0x2034), mock.launches.items[2].symbol_ptr); // w1 sk4 grouped m4 (h_dim=2304 >= 512)
+    const ga1: *const abi.Hix2FitqGemvA8GroupedArgs = @ptrCast(@alignCast(&mock.launches.items[2].args_buf));
+    try std.testing.expectEqual(@as(u32, 0), ga1.x_is_pid);
+    try std.testing.expectEqual(@as(u64, 0x3024), mock.launches.items[8].symbol_ptr); // w2 grouped m4 (inter=576 < 1024)
+    const ga2: *const abi.Hix2FitqGemvA8GroupedArgs = @ptrCast(@alignCast(&mock.launches.items[8].args_buf));
+    try std.testing.expectEqual(@as(u32, 1), ga2.x_is_pid);
+
+    // 5. cpuBuildMoeUniqueGroups splits >8 hits per expert cleanly into multiple chunks
+    var rids_10: [10]u32 = @splat(3);
+    rids_10[9] = 7;
+    var grps: [8]abi.Hix2MoeUniqueGroup = undefined;
+    const n_g = cpuBuildMoeUniqueGroups(&rids_10, 5, 2, 16, &grps);
+    try std.testing.expectEqual(@as(u32, 3), n_g);
+    try std.testing.expectEqual(@as(u32, 3), grps[0].eid);
+    try std.testing.expectEqual(@as(u32, 8), grps[0].count);
+    try std.testing.expectEqual(@as(u32, 3), grps[1].eid);
+    try std.testing.expectEqual(@as(u32, 1), grps[1].count);
+    try std.testing.expectEqual(@as(u8, 8), grps[1].out_pid[0]);
+    try std.testing.expectEqual(@as(u32, 7), grps[2].eid);
+    try std.testing.expectEqual(@as(u32, 1), grps[2].count);
+    try std.testing.expectEqual(@as(u8, 4), grps[2].xrow[0]);
+
+    // 6. cpuSoftcapSwigluF16 clamps large gate/up via tanh softcaps (4.0, 25.0)
+    const gu_in = [_]u16{
+        @bitCast(@as(f16, 100.0)), @bitCast(@as(f16, 100.0)),
+    };
+    var sw_out: [1]u16 = undefined;
+    cpuSoftcapSwigluF16(&gu_in, &sw_out, 1, 1, cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), @as(f32, @floatCast(@as(f16, @bitCast(sw_out[0])))), 0.2);
 }
