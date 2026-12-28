@@ -523,6 +523,23 @@ pub const Inkling2Fitq2LayerWeights = struct {
     has_fitq2_moe: bool = false,
 };
 
+pub fn hasAnyFitq2DenseDesc(
+    w_q: Fitq2Mat,
+    w_k: Fitq2Mat,
+    w_v: Fitq2Mat,
+    w_gate: Fitq2Mat,
+    w_rel: Fitq2Mat,
+    w_sink: Fitq2Mat,
+    w_o: Fitq2Mat,
+    w_dyn_k: ?Fitq2Mat,
+    w_dyn_v: ?Fitq2Mat,
+) bool {
+    return w_q.hasDesc() or w_k.hasDesc() or w_v.hasDesc() or
+        w_gate.hasDesc() or w_rel.hasDesc() or w_sink.hasDesc() or w_o.hasDesc() or
+        (if (w_dyn_k) |m| m.hasDesc() else false) or
+        (if (w_dyn_v) |m| m.hasDesc() else false);
+}
+
 pub fn loadGlobals(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -763,8 +780,7 @@ pub fn loadDenseLayer(
     const w_router_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "w_router", "mlp.gate.weight", "mlp.gate.weight"), n_exp * H)).va;
     const router_bias_va = (try uploadFitq2F32Tensor(allocator, device, arena, src, try findLayerTensor(idx, layer_idx, "router_bias", "mlp.gate.e_score_correction_bias", "mlp.gate.bias"), n_exp)).va;
 
-    const has_f2 = w_q.isFitq2() or w_k.isFitq2() or w_v.isFitq2() or
-        w_gate.isFitq2() or w_rel.isFitq2() or w_o.isFitq2();
+    const has_f2 = hasAnyFitq2DenseDesc(w_q, w_k, w_v, w_gate, w_rel, w_sink, w_o, w_dyn_k, w_dyn_v);
 
     return .{
         .is_sliding = is_sliding,
@@ -1291,8 +1307,16 @@ pub const Inkling2Fitq2Pager = struct {
                     const p1 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m1, w1_shard, v2_codec_opts);
                     const p3 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m3, w1_shard, v2_codec_opts);
                     const si_words: []u32 = if (p1.rot_in > 1) blk_si: {
-                        const smeta = try src.lookupMeta(p1.sign_in_name orelse return error.MissingFitqSignIn);
-                        break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = p1.k_lo, .row_count = p1.k_out }});
+                        const smeta1 = try src.lookupMeta(p1.sign_in_name orelse return error.MissingFitqSignIn);
+                        const si1 = try fitq_loader_common.sliceSignBitsBytes(ta, smeta1.signs_bits_bytes, &.{.{ .row_start = p1.k_lo, .row_count = p1.k_out }});
+                        if (p3.rot_in > 1) {
+                            const smeta3 = try src.lookupMeta(p3.sign_in_name orelse return error.MissingFitqSignIn);
+                            const si3 = try fitq_loader_common.sliceSignBitsBytes(ta, smeta3.signs_bits_bytes, &.{.{ .row_start = p3.k_lo, .row_count = p3.k_out }});
+                            if (!std.mem.eql(u32, si1, si3)) return error.IncompatibleSplitW1W3SignIn;
+                        }
+                        break :blk_si si1;
+                    } else if (p3.rot_in > 1) {
+                        return error.IncompatibleSplitW1W3SignIn;
                     } else &.{};
                     const merged = try combineSplitW1W3IntoW13(ta, &p1, &p3, si_words);
                     break :blk_s .{
@@ -2078,6 +2102,7 @@ pub fn dispatchMoeGrouped(
     const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
     const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
     const pairs: u32 = sub_b * top_k;
+    if (pairs == 0 or pairs > 256) return error.InvalidBatchSize;
     const max_g: u32 = if (sc.max_groups != 0) sc.max_groups else pairs;
     const use_sk4_1 = (h_dim >= 512);
     const use_sk4_2 = (inter_local >= 1024);
@@ -3430,6 +3455,21 @@ test "inkling2 fitq2_loader: runtime dense/MoE prefill + grouped decode dispatch
     try std.testing.expectEqual(@as(usize, 9), mock.launches.items.len);
     try std.testing.expectEqual(@as(u64, 0x1001), mock.launches.items[3].symbol_ptr); // re-quant for w3
     try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[5].symbol_ptr); // independent unrot w3
+
+    // 11. dispatchMoeGrouped fails closed when pairs > 256 (Hix2MoeUniqueGroup out_pid is u8)
+    try std.testing.expectError(
+        error.InvalidBatchSize,
+        dispatchMoeGrouped(dev, q, &fk, build_grp_k, swiglu_k, lay_meta, 0xD100, 0xD300, 0xD200, 0xE000, 0xE100, msc, 33, 8, 2304, 576, 16, false),
+    );
+
+    // 12. hasAnyFitq2DenseDesc catches descriptor-backed w_sink, w_dyn_k, and w_dyn_v
+    var desc_mat: Fitq2Mat = .{};
+    desc_mat.desc.qdata_va = 0x1234;
+    const empty_mat: Fitq2Mat = .{};
+    try std.testing.expect(!hasAnyFitq2DenseDesc(empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, null, null));
+    try std.testing.expect(hasAnyFitq2DenseDesc(empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, desc_mat, empty_mat, null, null));
+    try std.testing.expect(hasAnyFitq2DenseDesc(empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, desc_mat, null));
+    try std.testing.expect(hasAnyFitq2DenseDesc(empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, empty_mat, null, desc_mat));
 }
 
 test "uploadFitq2MatAsF16 materializes plain8 embeddings and loop message gates to non-zero f16_va" {
@@ -3503,4 +3543,60 @@ test "uploadFitq2MatAsF16 materializes plain8 embeddings and loop message gates 
     var wd_out: [rows * cols]u16 = undefined;
     try arena.copyOut(dev, std.mem.sliceAsBytes(&wd_out), .{ .va = wd_m.f16_va, .offset = @intCast(wd_m.f16_va - arena.buf.va), .size = rows * cols * @sizeOf(u16) });
     try std.testing.expectApproxEqAbs(@as(f32, 0.75), @as(f32, @floatCast(@as(f16, @bitCast(wd_out[0])))), 0.001);
+}
+
+test "Inkling2Fitq2Pager rejects split W1/W3 merge with distinct sign_in payloads" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "inkling2_loop",
+        \\  "quantization_config": {
+        \\    "quant_method": "fitq",
+        \\    "manifest": "fitq_manifest.json",
+        \\    "tile_order": "input_major",
+        \\    "version": "2.0"
+        \\  },
+        \\  "text_config": {
+        \\    "hidden_size": 128,
+        \\    "num_hidden_layers": 1,
+        \\    "n_routed_experts": 1,
+        \\    "num_experts_per_tok": 1,
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 32,
+        \\    "intermediate_size": 64,
+        \\    "vocab_size": 32
+        \\  }
+        \\}
+    ;
+
+    var b: TestBuilder = .{ .al = allocator };
+    defer b.deinit();
+    try b.addSigns("sig.w1", 128, 128, 0x5A5A3C3C);
+    try b.addSigns("sig.w3", 128, 128, 0xA5A5C3C3);
+    try b.addSigns("sig.w2", 64, 64, 0x3C3C5A5A);
+    try b.addPacked("L0.moe.e0.w1", "experts", 0, .fq4, 64, 128, 128, 32, "sig.w1", 0x33);
+    try b.addPacked("L0.moe.e0.w3", "experts", 0, .fq4, 64, 128, 128, 32, "sig.w3", 0x44);
+    try b.addPacked("L0.moe.e0.w2", "experts", 0, .fq2p5, 128, 64, 64, 128, "sig.w2", 0x33);
+    try b.finish(io, dir_path, cfg_json);
+
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, dir_path, .inkling2_loop, true);
+    defer opened.c.close();
+    const src = Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+    const sh1 = try sharding.Inkling2ShardingPlan.initForKernelAbi(4, 2, 64, 32, 1, 0);
+    try std.testing.expectError(
+        error.IncompatibleSplitW1W3SignIn,
+        Inkling2Fitq2Pager.initFromSource(allocator, null, null, &src, &opened.mc, sh1, .{
+            .vram_budget_mb = 1,
+            .ram_slots_per_layer = 1,
+            .min_slots_per_layer = 1,
+        }),
+    );
 }

@@ -1001,36 +1001,46 @@ pub fn submitFitq2BatchedMoeBody(
     const grps = ws.fitq2_groups_s orelse return error.MissingFitq2Scratch;
     const nuniq = ws.fitq2_num_uniq_s orelse return error.MissingFitq2Scratch;
     const max_g: u32 = @intCast(grps.size / @sizeOf(abi.Hix2MoeUniqueGroup));
-    try fitq2_loader.dispatchMoeGrouped(
-        m.device,
-        q,
-        &k.fitq2,
-        build_k,
-        swiglu_k,
-        emeta_all[layer_idx],
-        lay.experts_w13_va,
-        lay.experts_w3_va,
-        lay.experts_w2_va,
-        ln2_va,
-        router_ids_va,
-        .{
-            .x_i8_va = x_i8.va,
-            .x_sc_va = x_sc.va,
-            .x_sum_va = x_sum.va,
-            .gu_va = ws.gu_s.va,
-            .swiglu_va = swi.va,
-            .exp_out_va = expert_outs_va,
-            .groups_va = grps.va,
-            .num_uniq_va = nuniq.va,
-            .max_groups = max_g,
-        },
-        sub_b,
-        cfg.num_experts_per_tok,
-        cfg.hidden_size,
-        m.inter_local,
-        lay.expert_mod,
-        false,
-    );
+    const top_k: u32 = cfg.num_experts_per_tok;
+    const max_chunk_b: u32 = @max(@as(u32, 1), 256 / top_k);
+    var tok_off: u32 = 0;
+    while (tok_off < sub_b) {
+        const cur_b: u32 = @min(max_chunk_b, sub_b - tok_off);
+        const ln2_off = ln2_va + @as(u64, tok_off) * cfg.hidden_size * @sizeOf(u16);
+        const rids_off = router_ids_va + @as(u64, tok_off) * top_k * @sizeOf(u32);
+        const exp_off = expert_outs_va + @as(u64, tok_off) * top_k * cfg.hidden_size * @sizeOf(u16);
+        try fitq2_loader.dispatchMoeGrouped(
+            m.device,
+            q,
+            &k.fitq2,
+            build_k,
+            swiglu_k,
+            emeta_all[layer_idx],
+            lay.experts_w13_va,
+            lay.experts_w3_va,
+            lay.experts_w2_va,
+            ln2_off,
+            rids_off,
+            .{
+                .x_i8_va = x_i8.va,
+                .x_sc_va = x_sc.va,
+                .x_sum_va = x_sum.va,
+                .gu_va = ws.gu_s.va,
+                .swiglu_va = swi.va,
+                .exp_out_va = exp_off,
+                .groups_va = grps.va,
+                .num_uniq_va = nuniq.va,
+                .max_groups = max_g,
+            },
+            cur_b,
+            top_k,
+            cfg.hidden_size,
+            m.inter_local,
+            lay.expert_mod,
+            false,
+        );
+        tok_off += cur_b;
+    }
 }
 
 fn submitBatchedMoeBody(
