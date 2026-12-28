@@ -27,7 +27,7 @@ const pp_plan = @import("../../sched/pp_plan.zig");
 const fitq_loader = @import("fitq_loader.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
 
-fn isFitq2Pack(pack_path: []const u8) bool {
+pub fn isFitq2Pack(pack_path: []const u8) bool {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) return false;
     var threaded = std.Io.Threaded.init_single_threaded;
     return fitq2_loader.isFitq2Path(threaded.io(), pack_path);

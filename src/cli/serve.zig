@@ -1262,6 +1262,11 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         return error.InvalidArgs;
     }
 
+    if (std.mem.endsWith(u8, pfp, ".fitq") or qwen4_runner.weights.isFitq2Pack(pfp)) {
+        try out.print("Error: FITQ / FITQ2 checkpoints are not yet supported with PP={d}; use a standard .hix2pack or PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
     if (c.speculator_mode != .none and c.speculator_mode != .auto) {
         try out.print("Error: --speculator {s} is not supported with PP={d}; pass --speculator none\n", .{ @tagName(c.speculator_mode), pp_w });
         try out.flush();
@@ -1378,7 +1383,6 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
     const q4_kv_blk_sz: usize = 16;
     const q4_num_blocks_per_seq: usize = (q4_max_seq + q4_kv_blk_sz - 1) / q4_kv_blk_sz;
     const q4_hc_shard_opt: ?bool = if (qwen4HcShardOverride()) |ov| ov else false;
-    const total_layers_u64: u64 = @max(@as(u64, 1), pack_info.mc.num_hidden_layers);
 
     for (plan.slice(), 0..) |st, si| {
         const dev_base: u32 = @intCast(si * tp_w);
@@ -1404,12 +1408,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
             tp_w,
             q4_host_embed,
             q4_hc_shard_opt orelse false,
-        )) orelse blk_est: {
-            const body_est = pack_info.full_weights_bytes -| (pack_info.embed_bytes *| 2);
-            break :blk_est (body_est *| @as(u64, st.layerCount())) / total_layers_u64 +|
-                (if (st.has_embed and !q4_host_embed) pack_info.embed_bytes else 0) +|
-                (if (st.has_head) pack_info.embed_bytes else 0);
-        };
+        )) orelse return error.InvalidArgs;
         const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple);
         const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
         const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
