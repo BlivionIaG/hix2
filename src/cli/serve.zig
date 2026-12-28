@@ -1272,13 +1272,13 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null) {
-        try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null or c.ram_budget_mb > 0) {
+        try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --ram-budget-mb are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null) {
-        try out.print("Error: --steer-file / --steer-alpha / --steer-layers are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
+        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
     }
@@ -1287,7 +1287,9 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or c.mtp_steps_explicit) {
+    if (c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or c.mtp_steps_explicit or
+        c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
+    {
         try out.print("Error: external speculator model/steps flags are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
