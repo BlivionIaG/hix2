@@ -99,9 +99,11 @@ pub const ModelSpecConfig = struct {
     sliding_window: u32 = 0,
     full_attn_interval: u32 = 0,
     full_attn_offset: ?u32 = null,
+    full_attn_layer_mask: ?u64 = null,
     hc_streams: u32 = 0,
     max_rot_in: u32 = 128,
     has_recurrent_layers: bool = false,
+    has_ngram_hash: bool = false,
 };
 
 const ModelSpecBrand = opaque {};
@@ -149,6 +151,14 @@ fn validateConfig(comptime cfg: ModelSpecConfig) void {
             @compileError("ModelSpec(" ++ cfg.name ++ "): full_attn_offset requires full_attn_offset < full_attn_interval");
         }
     }
+    if (cfg.full_attn_layer_mask != null) {
+        if (cfg.num_layers > 64) {
+            @compileError("ModelSpec(" ++ cfg.name ++ "): full_attn_layer_mask supports up to 64 layers");
+        }
+        if (cfg.full_attn_interval != 0 or cfg.full_attn_offset != null) {
+            @compileError("ModelSpec(" ++ cfg.name ++ "): full_attn_layer_mask cannot be combined with full_attn_interval/full_attn_offset");
+        }
+    }
     if (cfg.max_rot_in == 0) {
         @compileError("ModelSpec(" ++ cfg.name ++ "): max_rot_in must be > 0");
     }
@@ -180,7 +190,7 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
         pub const uses_qk_norm: bool = (cfg.norm == .qk_norm_rms);
         pub const uses_side_table: bool = (cfg.side_state != .none);
         pub const uses_disk_side_state: bool = (cfg.side_state == .engram_disk);
-        pub const uses_ngram_hash: bool = (cfg.side_state == .ngram_hash);
+        pub const uses_ngram_hash: bool = cfg.has_ngram_hash or (cfg.side_state == .ngram_hash);
         pub const uses_vision_vcn: bool = (cfg.multimodal == .vit_vcn);
         pub const uses_audio_codec: bool = (cfg.multimodal == .audio_mel_codec);
         pub const uses_dit_diffusion: bool = (cfg.multimodal == .dit);
@@ -199,6 +209,10 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
             0;
 
         pub inline fn isFullAttnLayer(layer_idx: u32) bool {
+            if (cfg.full_attn_layer_mask) |mask| {
+                if (layer_idx >= 64) return false;
+                return ((mask >> @intCast(layer_idx)) & 1) != 0;
+            }
             if (cfg.full_attn_interval == 0) return true;
             const offset = cfg.full_attn_offset orelse (cfg.full_attn_interval - 1);
             return (layer_idx % cfg.full_attn_interval) == offset;
@@ -318,6 +332,7 @@ pub const Presets = struct {
         .hc_streams = 4,
         .max_rot_in = 128,
         .has_recurrent_layers = true,
+        .has_ngram_hash = true,
     });
 
     /// Qwen4 GDN-hybrid / FITQ2 variant exercising `gdn_hybrid` + `ngram_hash` + `fitq2`.
@@ -359,6 +374,8 @@ pub const Presets = struct {
         .num_experts = 512,
         .experts_per_tok = 10,
         .latent_dim = 768,
+        // DSA blocks {5, 9, 14, 19, 24, 29, 34, 38} in Mistral-5-Nano's 44-block pattern.
+        .full_attn_layer_mask = 0x4421084220,
         .hc_streams = 3,
         .max_rot_in = 128,
         .has_recurrent_layers = true,
@@ -516,6 +533,7 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(Presets.Qwen4.uses_hyper_connections);
     try std.testing.expect(Presets.Qwen4.uses_side_table);
     try std.testing.expect(!Presets.Qwen4.uses_disk_side_state);
+    try std.testing.expect(Presets.Qwen4.uses_ngram_hash);
     try std.testing.expect(Presets.Qwen4.uses_vision_vcn);
     try std.testing.expectEqual(@as(u32, 8), Presets.Qwen4.gqa_ratio);
 
@@ -529,6 +547,13 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(Presets.Mistral5.uses_recurrent_state);
     try std.testing.expect(Presets.Mistral5.uses_vision_vcn);
     try std.testing.expectEqual(@as(u32, 16), Presets.Mistral5.gqa_ratio);
+    for (0..Presets.Mistral5.config.num_layers) |li| {
+        const idx: u32 = @intCast(li);
+        const want = (idx == 5 or idx == 9 or idx == 14 or idx == 19 or
+            idx == 24 or idx == 29 or idx == 34 or idx == 38);
+        try std.testing.expectEqual(want, Presets.Mistral5.isFullAttnLayer(idx));
+    }
+    try std.testing.expect(!Presets.Mistral5.isFullAttnLayer(64));
 
     try std.testing.expect(Presets.DeepSeek41.uses_kv_latent);
     try std.testing.expect(Presets.DeepSeek41.uses_moe);
