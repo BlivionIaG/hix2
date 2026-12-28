@@ -27,6 +27,7 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             dec_indices: [max_slots]usize = undefined,
             n_dec: usize = 0,
             reserved_dec_blocks: u32 = 0,
+            max_dec_kv_len: u32 = 0,
             pf_index: ?usize = null,
             any_in_use: bool = false,
             newest_active_index: ?usize = null,
@@ -115,17 +116,17 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             );
         }
 
-        pub fn planTwoPassStep(
+        pub fn planTwoPassStepWithOffload(
             slots: []const StepSlotView,
             max_seq_len: u32,
             max_chunk: u32,
             prefer_prefill: bool,
             kv_pool: anytype,
+            offload: OffloadChunkHint,
         ) StepPlan {
             var plan = StepPlan{};
             var free_rem: u32 = kv_pool.freeBlocksCount();
             var newest_req_id: u64 = 0;
-            var max_dec_kv_len: u32 = 0;
 
             for (slots, 0..) |sl, idx| {
                 if (!sl.in_use) continue;
@@ -145,7 +146,7 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
                         plan.reserved_dec_blocks += need_b;
                         plan.dec_indices[plan.n_dec] = idx;
                         plan.n_dec += 1;
-                        max_dec_kv_len = @max(max_dec_kv_len, sl.seq_pos);
+                        plan.max_dec_kv_len = @max(plan.max_dec_kv_len, sl.seq_pos);
                     }
                 }
             }
@@ -153,7 +154,7 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             for (slots, 0..) |sl, idx| {
                 if (!sl.in_use or !sl.is_prefill) continue;
                 const pf_rem: u32 = @intCast(sl.prompt_len -| sl.processed_pos);
-                const chunk_target = prefillChunkTargetWithContext(pf_rem, max_chunk, plan.n_dec, sl.seq_pos, max_dec_kv_len);
+                const chunk_target = prefillChunkTargetAdaptive(pf_rem, max_chunk, plan.n_dec, sl.seq_pos, plan.max_dec_kv_len, offload);
                 const evict_target = if (plan.n_dec == 0 or prefer_prefill)
                     extraBlocksForLen(sl.owned_blocks, max_seq_len, sl.seq_pos + chunk_target)
                 else
@@ -170,6 +171,16 @@ pub fn Planner(comptime max_slots: usize, comptime kv_block_size: u32) type {
             }
 
             return plan;
+        }
+
+        pub fn planTwoPassStep(
+            slots: []const StepSlotView,
+            max_seq_len: u32,
+            max_chunk: u32,
+            prefer_prefill: bool,
+            kv_pool: anytype,
+        ) StepPlan {
+            return planTwoPassStepWithOffload(slots, max_seq_len, max_chunk, prefer_prefill, kv_pool, .{});
         }
     };
 }
@@ -252,8 +263,9 @@ test "two_pass_planner adapts mixed prefill chunk and eviction target to KV leng
         .{ .offload_active = true, .offload_prefetch_ratio = 320.0 },
     ));
 
-    // planTwoPassStep passes max_dec_kv_len into eviction sizing so a 262K active decode
-    // shrinks the eviction target for an arriving short prefill from 512 tok (32 blks) to 128 tok (8 blks).
+    // planTwoPassStep records max_dec_kv_len and shrinks the eviction target for an arriving
+    // short prefill from 512 tok (32 blks) to 128 tok (8 blks); passing plan.max_dec_kv_len
+    // into prefillAvailChunkCapWithContext ensures the runtime cap matches even with ample free blocks.
     var pool = MockPool{ .free_blocks = 0, .evictable_blocks = 64 };
     const slots = [_]StepSlotView{
         .{ .in_use = true, .req_id = 1, .is_prefill = true, .prompt_len = 4096, .processed_pos = 0, .seq_pos = 0, .owned_blocks = 0 },
@@ -262,5 +274,34 @@ test "two_pass_planner adapts mixed prefill chunk and eviction target to KV leng
     const plan = P.planTwoPassStep(&slots, 512 * 1024, 2048, true, &pool);
     try std.testing.expectEqual(@as(usize, 1), plan.n_dec);
     try std.testing.expectEqual(@as(?usize, 0), plan.pf_index);
+    try std.testing.expectEqual(k262, plan.max_dec_kv_len);
     try std.testing.expectEqual(@as(usize, 8), pool.evict_requested);
+    try std.testing.expectEqual(@as(u32, 128), P.prefillAvailChunkCapWithContext(
+        4096,
+        2048,
+        plan.n_dec,
+        256,
+        plan.reserved_dec_blocks,
+        0,
+        0,
+        plan.max_dec_kv_len,
+        .{},
+    ));
+
+    // planTwoPassStepWithOffload forwards the HRM hint into eviction sizing as well.
+    var off_pool = MockPool{ .free_blocks = 0, .evictable_blocks = 64 };
+    const off_slots = [_]StepSlotView{
+        .{ .in_use = true, .req_id = 1, .is_prefill = true, .prompt_len = k128 + 4096, .processed_pos = k128, .seq_pos = k128, .owned_blocks = k128 / 16 },
+        .{ .in_use = true, .req_id = 2, .is_prefill = false, .prompt_len = 64, .processed_pos = 64, .seq_pos = 64, .owned_blocks = 5, .dec_lookahead = 1 },
+    };
+    const off_plan = P.planTwoPassStepWithOffload(
+        &off_slots,
+        512 * 1024,
+        2048,
+        true,
+        &off_pool,
+        .{ .offload_active = true, .offload_prefetch_ratio = 320.0 },
+    );
+    try std.testing.expectEqual(@as(?usize, 0), off_plan.pf_index);
+    try std.testing.expectEqual(@as(usize, 20), off_pool.evict_requested); // 320 / 16 = 20 blocks
 }
