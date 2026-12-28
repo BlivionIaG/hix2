@@ -751,6 +751,7 @@ pub const SuffixRecyclePool = struct {
     suffix_accepted: u64 = 0,
     suffix_steps: u64 = 0,
     suffix_budget_exhausted: u64 = 0,
+    batch_rr_cursor: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1001,7 +1002,9 @@ pub const SuffixRecyclePool = struct {
         }
 
         var total_remaining = batch_visit_budget;
-        for (0..n) |idx| {
+        const start_off = self.batch_rr_cursor % n;
+        for (0..n) |step| {
+            const idx = (start_off + step) % n;
             const slot = active_slots[idx];
             const tree_opt: ?[]DraftNode = if (out_trees_batch) |tb|
                 (if (idx < tb.len) tb[idx] else null)
@@ -1011,7 +1014,7 @@ pub const SuffixRecyclePool = struct {
                 out_proposals[idx] = .{};
                 continue;
             }
-            const slots_left = n - idx;
+            const slots_left = n - step;
             if (total_remaining == 0) {
                 self.suffix_budget_exhausted += 1;
                 self.slot_budget_exhausted[slot] += 1;
@@ -1042,6 +1045,10 @@ pub const SuffixRecyclePool = struct {
                 .none => {},
             }
             if (prop.budget_exhausted) stats.budget_exhausted_slots += 1;
+        }
+        if (batch_visit_budget > 0) {
+            const advance = batch_visit_budget % n;
+            self.batch_rr_cursor = (start_off + if (advance > 0) advance else 1) % n;
         }
         return stats;
     }
@@ -1523,4 +1530,53 @@ test "suffix_recycle rejects undersized edge_cap and stays safe on Blumer worst-
     sam.observe(2);
     sam.observe(3);
     try std.testing.expect(sam.edge_count < sam.edges.len);
+}
+
+test "suffix_recycle rotates leftover batch lookup budget across slots to prevent starvation" {
+    const allocator = std.testing.allocator;
+    var pool = try SuffixRecyclePool.init(
+        allocator,
+        .on,
+        4,
+        .{ .max_seq_tokens = 128, .edge_cap = 512, .max_node_visits = 16, .max_edge_probes = 8 },
+        128,
+    );
+    defer pool.deinit();
+
+    // Seed recycler so 1-visit lookup produces a single recycle hit (len=1).
+    pool.recycler.record(42, 99);
+    const short_ctx = [_]u32{ 900, 42 }; // len < min_match_len (3) -> skips SAM with 0 visits
+    const active = [_]usize{ 0, 1, 2, 3 };
+    const ctxs = [_][]const u32{ &short_ctx, &short_ctx, &short_ctx, &short_ctx };
+    var out_bufs: [4][4]u32 = undefined;
+    var out_slices: [4][]u32 = undefined;
+    for (0..4) |i| out_slices[i] = &out_bufs[i];
+    var props: [4]Proposal = undefined;
+
+    // Call 1 with budget=2 < active=4 (max_draft=1) serves slots 0,1 cleanly and exhausts slots 2,3.
+    const s1 = pool.proposeCascadeBatch(&active, &ctxs, 2, 1, false, true, 2, &out_slices, null, &props);
+    try std.testing.expectEqual(@as(usize, 2), s1.visits_used);
+    try std.testing.expectEqual(@as(usize, 2), s1.recycle_hits);
+    try std.testing.expectEqual(ProposalSource.recycle, props[0].source);
+    try std.testing.expect(!props[0].budget_exhausted);
+    try std.testing.expectEqual(ProposalSource.recycle, props[1].source);
+    try std.testing.expect(!props[1].budget_exhausted);
+    try std.testing.expect(props[2].budget_exhausted and props[2].source == .none);
+    try std.testing.expect(props[3].budget_exhausted and props[3].source == .none);
+
+    // Call 2 with the same stable slot order rotates to serve slots 2,3 cleanly (no starvation).
+    const s2 = pool.proposeCascadeBatch(&active, &ctxs, 2, 1, false, true, 2, &out_slices, null, &props);
+    try std.testing.expectEqual(@as(usize, 2), s2.visits_used);
+    try std.testing.expectEqual(@as(usize, 2), s2.recycle_hits);
+    try std.testing.expect(props[0].budget_exhausted and props[0].source == .none);
+    try std.testing.expect(props[1].budget_exhausted and props[1].source == .none);
+    try std.testing.expectEqual(ProposalSource.recycle, props[2].source);
+    try std.testing.expect(!props[2].budget_exhausted);
+    try std.testing.expectEqual(ProposalSource.recycle, props[3].source);
+    try std.testing.expect(!props[3].budget_exhausted);
+
+    for (0..4) |s| {
+        try std.testing.expectEqual(@as(u64, 1), pool.slotMetrics(s).suffix_steps);
+        try std.testing.expectEqual(@as(u64, 1), pool.slotMetrics(s).suffix_budget_exhausted);
+    }
 }
