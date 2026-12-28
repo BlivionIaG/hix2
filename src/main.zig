@@ -1272,7 +1272,13 @@ fn rejectUnwiredPp(
 ) !void {
     if (!is_serve_cmd and !is_other_exec_cmd) return;
     if (pp_world <= 1 and pp_splits_csv == null) return;
-    if (is_serve_cmd and pp_coord.archSupportsPipelineParallel(arch)) return;
+    if (is_serve_cmd and pp_coord.archSupportsPipelineParallel(arch)) {
+        if (pp_world <= 1 and pp_splits_csv != null) {
+            try out.print("Error: --pp-splits requires --pp > 1 (got --pp {d})\n", .{pp_world});
+            return error.InvalidArgs;
+        }
+        return;
+    }
     if (is_serve_cmd) {
         try out.print(
             "Error: --pp {d} is not yet wired for architecture '{s}' (currently wired: qwen4_moe)\n",
@@ -1293,6 +1299,7 @@ test "rejectUnwiredPp gates by architecture via pp_coord capability table" {
     try rejectUnwiredPp(1, null, .inkling2_loop, true, false, &w);
     try rejectUnwiredPp(3, "14,13,13", .inkling2_loop, false, false, &w);
     try rejectUnwiredPp(2, null, .qwen4_moe, true, false, &w);
+    try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(1, "20,20", .qwen4_moe, true, false, &w));
     try rejectUnwiredPp(4, "10,10,10,10", .qwen4_moe, true, false, &w);
     try std.testing.expectError(error.InvalidArgs, rejectUnwiredPp(2, null, .inkling2_loop, true, false, &w));
     w = std.Io.Writer.fixed(&buf);

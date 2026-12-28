@@ -806,7 +806,9 @@ pub const PpCoordinator = struct {
 
     fn allocPpSeq(self: *PpCoordinator) u32 {
         const cur = if (self.next_pp_seq == 0) 1 else self.next_pp_seq;
-        self.next_pp_seq = if (cur == std.math.maxInt(u32)) 1 else cur + 1;
+        // Skip seq 0 (sentinel) and preserve even/odd slot parity across wrap
+        // (0xFFFFFFFF is odd -> slot 1, so next wraps to 2 -> slot 0).
+        self.next_pp_seq = if (cur == std.math.maxInt(u32)) 2 else cur + 1;
         return cur;
     }
 
@@ -871,21 +873,23 @@ pub const PpCoordinator = struct {
         const max_inflight: u64 = abi.HIX2_PP_MAX_SLOTS;
         if (next_dispatch_idx < max_inflight) return;
         const need_done: u64 = next_dispatch_idx - max_inflight + 1;
-        const last_stage = self.plan.pp_world - 1;
         self.stage_done_mu.lockUncancelable(self.io);
         defer self.stage_done_mu.unlock(self.io);
-        while (self.stage_done_seq[last_stage] < need_done and !self.failed.load(.acquire) and !self.stopping.load(.acquire)) {
-            self.stage_done_cv.waitUncancelable(self.io, &self.stage_done_mu);
+        for (0..self.plan.pp_world) |s| {
+            while (self.stage_done_seq[s] < need_done and !self.failed.load(.acquire) and !self.stopping.load(.acquire)) {
+                self.stage_done_cv.waitUncancelable(self.io, &self.stage_done_mu);
+            }
         }
         try self.checkError();
     }
 
     fn waitStageDrain(self: *PpCoordinator, target_done: u64) anyerror!void {
-        const last_stage = self.plan.pp_world - 1;
         self.stage_done_mu.lockUncancelable(self.io);
         defer self.stage_done_mu.unlock(self.io);
-        while (self.stage_done_seq[last_stage] < target_done and !self.failed.load(.acquire) and !self.stopping.load(.acquire)) {
-            self.stage_done_cv.waitUncancelable(self.io, &self.stage_done_mu);
+        for (0..self.plan.pp_world) |s| {
+            while (self.stage_done_seq[s] < target_done and !self.failed.load(.acquire) and !self.stopping.load(.acquire)) {
+                self.stage_done_cv.waitUncancelable(self.io, &self.stage_done_mu);
+            }
         }
         try self.checkError();
     }
@@ -972,7 +976,7 @@ pub const PpCoordinator = struct {
                 break;
             }
         }
-        const slot_idx = free_idx orelse return error.TooManyActiveRequests;
+        const slot_idx = free_idx orelse return error.EngineBusy;
         const prompt_copy = try self.allocator.dupe(u32, prompt_tokens);
         errdefer self.allocator.free(prompt_copy);
 
@@ -1258,6 +1262,8 @@ test "PpCoordinator runs overlapped micro-batch prefill across PP=2, PP=3, PP=4,
             .owns_stages = true,
             .owns_mesh = false,
         });
+        var coord_deinited = false;
+        defer if (!coord_deinited) coord.deinit();
 
         const prompt = try alloc.alloc(u32, tc.prompt_len);
         defer alloc.free(prompt);
@@ -1304,6 +1310,7 @@ test "PpCoordinator runs overlapped micro-batch prefill across PP=2, PP=3, PP=4,
         }
 
         coord.deinit();
+        coord_deinited = true;
         for (0..tc.pp) |s| {
             try t.expectEqual(@as(usize, 1), mocks[s].deinits);
         }

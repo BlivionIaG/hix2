@@ -1272,6 +1272,11 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
+    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null) {
+        try out.print("Error: --moe-offload-pct / --moe-ssd-cache are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
     if (c.speculator_mode == .auto) {
         try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under PP={d}\n", .{pp_w});
         try out.flush();
@@ -1365,10 +1370,20 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         const st_non_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, st_ple, st_gdn, 0, @intCast(q4_max_seq), eff_kv_mode, tp_w);
         const st_full_kv_per_slot = qwen4_types.computePerSlotStateBytesTp(&pack_info.mc, 0, 0, st_qsa, @intCast(q4_max_seq), eff_kv_mode, tp_w);
         const st_kv_blk_bytes: u64 = if (q4_num_blocks_per_seq > 0) st_full_kv_per_slot / q4_num_blocks_per_seq else 0;
-        const st_head_est: u64 = if (st.has_head) pack_info.embed_bytes else 0;
-        const st_weights_est: u64 = (pack_info.full_weights_bytes *| @as(u64, st.layerCount())) / total_layers_u64 +|
-            (if (st.has_embed and !q4_host_embed) pack_info.embed_bytes else 0) +|
-            st_head_est;
+        const st_weights_est: u64 = (try qwen4_runner.weights.estimateStageWeightsVramBytes(
+            c.allocator,
+            pfp,
+            &pack_info.mc,
+            st,
+            tp_w,
+            q4_host_embed,
+            q4_hc_shard_opt orelse false,
+        )) orelse blk_est: {
+            const body_est = pack_info.full_weights_bytes -| (pack_info.embed_bytes *| 2);
+            break :blk_est (body_est *| @as(u64, st.layerCount())) / total_layers_u64 +|
+                (if (st.has_embed and !q4_host_embed) pack_info.embed_bytes else 0) +|
+                (if (st.has_head) pack_info.embed_bytes else 0);
+        };
         const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple);
         const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
         const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
@@ -6680,9 +6695,9 @@ pub fn computeQwen4PpStageKvBlocks(
     max_active_seqs: usize,
     num_blocks_per_seq: usize,
 ) error{OutOfMemory}!usize {
-    if (stage_kv_blk_bytes == 0 or num_blocks_per_seq == 0) return 0;
     const fixed = stage_weights_bytes +| stage_scratch_bytes +| (@as(u64, max_active_seqs) *| stage_non_kv_per_slot);
     if (fixed >= stage_avail_vram) return error.OutOfMemory;
+    if (stage_kv_blk_bytes == 0 or num_blocks_per_seq == 0) return 0;
     const fit_blocks: usize = @intCast((stage_avail_vram - fixed) / stage_kv_blk_bytes);
     const desired = max_active_seqs * num_blocks_per_seq;
     // Fail closed rather than admitting more concurrent slots than the stage's KV pool can hold.
@@ -6692,8 +6707,9 @@ pub fn computeQwen4PpStageKvBlocks(
 
 test "computeQwen4PpStageKvBlocks fails closed when stage VRAM cannot hold full active slots" {
     const t = std.testing;
-    // Stage without QSA layers returns 0.
+    // Stage without QSA layers returns 0 when fixed costs fit, and OOM when they exceed VRAM.
     try t.expectEqual(@as(usize, 0), try computeQwen4PpStageKvBlocks(1000, 100, 100, 10, 0, 4, 16));
+    try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 0, 1, 16));
     // Plenty of VRAM keeps full desired pool (4 * 16 = 64 blocks).
     try t.expectEqual(@as(usize, 64), try computeQwen4PpStageKvBlocks(2000, 100, 100, 50, 10, 4, 16));
     // Partial pool (30 blocks < 4 * 16 = 64 needed) fails closed to avoid mid-run OOM.

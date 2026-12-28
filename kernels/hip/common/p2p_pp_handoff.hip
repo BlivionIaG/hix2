@@ -89,11 +89,14 @@ __device__ __forceinline__ bool pp_wait_doorbell(
     while (hix2_p2p_before(hix2_g_atomic_load_sys_u32(flag_p), seq)) {
         __builtin_amdgcn_s_sleep(1);
         if ((++poll_iter & 255u) != 0u) continue;
-        if (abort_p != nullptr && !hix2_p2p_before(hix2_g_atomic_load_sys_u32(abort_p), seq)) {
-            if (!hix2_p2p_before(hix2_g_atomic_load_sys_u32(flag_p), seq)) {
-                break;
+        if (abort_p != nullptr) {
+            const ab_seq = hix2_g_atomic_load_sys_u32(abort_p);
+            if (ab_seq != 0u && !hix2_p2p_before(ab_seq, seq)) {
+                if (!hix2_p2p_before(hix2_g_atomic_load_sys_u32(flag_p), seq)) {
+                    break;
+                }
+                return true;
             }
-            return true;
         }
         const uint64_t now = gpu_wall_clock64();
         if (t0 == 0ull) t0 = now;
@@ -185,8 +188,11 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
             const bool aborted = (args.local_flag_va != 0ull)
                 ? pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks, abort_p)
                 : false;
-            if (aborted && args.local_arrive_va != 0ull && hix2_p2p_before(hix2_g_atomic_load_sys_u32(&wake_p[32u + p]), args.seq)) {
-                hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
+            if (aborted && args.local_arrive_va != 0ull) {
+                const cur_ab = hix2_g_atomic_load_sys_u32(&wake_p[32u + p]);
+                if (cur_ab == 0u || hix2_p2p_before(cur_ab, args.seq)) {
+                    hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
+                }
             }
             s_abort = aborted ? 1u : 0u;
         }
@@ -197,8 +203,11 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
             if (bid == 0u) {
                 if (args.local_flag_va != 0ull && pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks, abort_p)) {
                     ab = 1u;
-                    if (args.local_arrive_va != 0ull && hix2_p2p_before(hix2_g_atomic_load_sys_u32(&wake_p[32u + p]), args.seq)) {
-                        hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
+                    if (args.local_arrive_va != 0ull) {
+                        const cur_ab = hix2_g_atomic_load_sys_u32(&wake_p[32u + p]);
+                        if (cur_ab == 0u || hix2_p2p_before(cur_ab, args.seq)) {
+                            hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
+                        }
                     }
                 }
                 __hip_atomic_store(&wake_p[16u + p], args.seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -207,7 +216,8 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
                 while (hix2_p2p_before(__hip_atomic_load(&wake_p[16u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), args.seq)) {
                     if (++iter > 8u) __builtin_amdgcn_s_sleep(1);
                 }
-                if (!hix2_p2p_before(__hip_atomic_load(&wake_p[32u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), args.seq)) {
+                const ab_val = __hip_atomic_load(&wake_p[32u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                if (ab_val != 0u && !hix2_p2p_before(ab_val, args.seq)) {
                     ab = 1u;
                 }
             }
