@@ -224,9 +224,12 @@ pub fn resolveCacheDir(
         const trimmed = std.mem.trimEnd(u8, tmpdir, "/");
         if (trimmed.len > 0) {
             const p = try std.fmt.allocPrint(allocator, "{s}/hix2-cache", .{trimmed});
-            errdefer allocator.free(p);
-            try ensureDirPath(io, p);
-            return p;
+            if (ensureDirPath(io, p)) {
+                if (dirIsWritable(allocator, io, p)) {
+                    return p;
+                }
+            } else |_| {}
+            allocator.free(p);
         }
     }
     const tmp_p = try allocator.dupe(u8, "/tmp/hix2-cache");
@@ -849,5 +852,33 @@ test "resolveCacheDir prefers TMPDIR over /tmp/hix2-cache fallback" {
         const expected = try std.fmt.allocPrint(std.testing.allocator, "{s}/hix2-cache", .{tmp_abs});
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualStrings(expected, resolved);
+    }
+}
+
+test "resolveCacheDir falls back to /tmp/hix2-cache when TMPDIR is unusable" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile(io, "not-a-dir", .{});
+    f.close(io);
+    const bad_tmpdir = try tmp.dir.realPathFileAlloc(io, "not-a-dir", std.testing.allocator);
+    defer std.testing.allocator.free(bad_tmpdir);
+
+    var env_map = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("TMPDIR", bad_tmpdir);
+
+    const resolved = try resolveCacheDir(std.testing.allocator, io, null, &env_map);
+    defer std.testing.allocator.free(resolved);
+
+    if (dirIsWritable(std.testing.allocator, io, "/cache/huggingface")) {
+        try std.testing.expectEqualStrings("/cache/huggingface", resolved);
+    } else if (dirIsWritable(std.testing.allocator, io, "/cache")) {
+        try std.testing.expectEqualStrings("/cache", resolved);
+    } else {
+        try std.testing.expectEqualStrings("/tmp/hix2-cache", resolved);
     }
 }
