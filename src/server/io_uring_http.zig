@@ -5504,18 +5504,32 @@ test "IoUringHttpServer dispatches POST /v1/audio/generations asynchronously whi
         };
     };
     var stub: u8 = 0;
-    var srv = try IoUringHttpServer.initWithConfig(
-        allocator,
-        .{ 127, 0, 0, 1 },
-        0,
-        .{ .ptr = &stub, .vtable = &Stub.vt },
-        null,
-        .{
-            .served_model_name = "ace-music-v1-flash",
-            .ace_music_pipe = &pipe,
-            .log_requests = false,
-        },
-    );
+    const srv_cfg = ServerConfig{
+        .served_model_name = "ace-music-v1-flash",
+        .ace_music_pipe = &pipe,
+        .log_requests = false,
+    };
+    var srv = if (comptime is_linux)
+        (IoUringHttpServer.initWithConfig(
+            allocator,
+            .{ 127, 0, 0, 1 },
+            0,
+            .{ .ptr = &stub, .vtable = &Stub.vt },
+            null,
+            srv_cfg,
+        ) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated => return error.SkipZigTest,
+            else => return err,
+        })
+    else
+        try IoUringHttpServer.initWithConfig(
+            allocator,
+            .{ 127, 0, 0, 1 },
+            0,
+            .{ .ptr = &stub, .vtable = &Stub.vt },
+            null,
+            srv_cfg,
+        );
     defer srv.deinit();
 
     const Client = struct {
