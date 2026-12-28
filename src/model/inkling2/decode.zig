@@ -1297,12 +1297,15 @@ pub const MegaModel = struct {
         return (try self.arena.allocUpload(self.device, bytes, 64)).va;
     }
 
+    const UploadedF16SymI8 = struct { fp16_va: u64, i8s: DenseSymI8Vas };
+    const UploadedF32SymI8 = struct { f32_va: u64, i8s: DenseSymI8Vas };
+
     fn uploadDenseSymI8F16Bytes(
         self: *MegaModel,
-        bytes: []const u8,
+        bytes: []align(64) const u8,
         rows: usize,
         cols: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const sl = std.mem.bytesAsSlice(u16, bytes);
         if (sl.len != rows * cols) return error.ShapeMismatch;
         const fp16_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
@@ -1312,10 +1315,10 @@ pub const MegaModel = struct {
 
     fn uploadDenseSymI8F32Bytes(
         self: *MegaModel,
-        bytes: []const u8,
+        bytes: []align(64) const u8,
         rows: usize,
         cols: usize,
-    ) !struct { f32_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF32SymI8 {
         const sl = std.mem.bytesAsSlice(f32, bytes);
         if (sl.len != rows * cols) return error.ShapeMismatch;
         const f32_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
@@ -1325,13 +1328,13 @@ pub const MegaModel = struct {
 
     fn uploadRowSliceU16SymI8Bytes(
         self: *MegaModel,
-        bytes: []const u8,
+        bytes: []align(64) const u8,
         total_rows: usize,
         row_lo: usize,
         row_cnt: usize,
         pad_rows: usize,
         cols: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const sl = std.mem.bytesAsSlice(u16, bytes);
         if (sl.len != total_rows * cols) return error.ShapeMismatch;
         const raw_slice = sl[row_lo * cols ..][0 .. row_cnt * cols];
@@ -1344,12 +1347,12 @@ pub const MegaModel = struct {
 
     fn uploadColSliceU16SymI8Bytes(
         self: *MegaModel,
-        bytes: []const u8,
+        bytes: []align(64) const u8,
         rows: usize,
         total_cols: usize,
         col_lo: usize,
         col_cnt: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const sl = std.mem.bytesAsSlice(u16, bytes);
         if (sl.len != rows * total_cols) return error.ShapeMismatch;
         const up = if (col_cnt == total_cols and col_lo == 0) sl else try sliceColMajorRowsF16(self.allocator, sl, rows, total_cols, col_lo, col_cnt);
@@ -1361,7 +1364,7 @@ pub const MegaModel = struct {
 
     fn uploadHeadConvF32Bytes(
         self: *MegaModel,
-        bytes: []const u8,
+        bytes: []align(64) const u8,
         kv_ch: usize,
         kv_ch_lo: usize,
         kv_ch_loc: usize,
@@ -1383,7 +1386,7 @@ pub const MegaModel = struct {
         name: []const u8,
         rows: usize,
         cols: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
         return self.uploadDenseSymI8F16Bytes(bytes, rows, cols);
@@ -1395,7 +1398,7 @@ pub const MegaModel = struct {
         name: []const u8,
         rows: usize,
         cols: usize,
-    ) !struct { f32_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF32SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
         return self.uploadDenseSymI8F32Bytes(bytes, rows, cols);
@@ -1410,7 +1413,7 @@ pub const MegaModel = struct {
         row_cnt: usize,
         pad_rows: usize,
         cols: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
         return self.uploadRowSliceU16SymI8Bytes(bytes, total_rows, row_lo, row_cnt, pad_rows, cols);
@@ -1424,7 +1427,7 @@ pub const MegaModel = struct {
         total_cols: usize,
         col_lo: usize,
         col_cnt: usize,
-    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+    ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
         return self.uploadColSliceU16SymI8Bytes(bytes, rows, total_cols, col_lo, col_cnt);
