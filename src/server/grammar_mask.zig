@@ -158,7 +158,10 @@ pub const SchemaNode = struct {
     enum_count: u16 = 0,
 };
 
+var next_schema_id = std.atomic.Value(u64).init(1);
+
 pub const CompiledSchema = struct {
+    id: u64 = 0,
     nodes: std.ArrayList(SchemaNode) = .empty,
     props: std.ArrayList(Property) = .empty,
     enums: std.ArrayList([]const u8) = .empty,
@@ -174,7 +177,7 @@ pub const CompiledSchema = struct {
     }
 
     pub fn compileAnyObject(allocator: std.mem.Allocator) !CompiledSchema {
-        var cs = CompiledSchema{};
+        var cs = CompiledSchema{ .id = next_schema_id.fetchAdd(1, .monotonic) };
         errdefer cs.deinit(allocator);
         try cs.nodes.append(allocator, .{ .kind = .object, .additional_properties = true });
         cs.root = 0;
@@ -182,7 +185,7 @@ pub const CompiledSchema = struct {
     }
 
     pub fn compileFromJson(allocator: std.mem.Allocator, schema_json: []const u8) !CompiledSchema {
-        var cs = CompiledSchema{};
+        var cs = CompiledSchema{ .id = next_schema_id.fetchAdd(1, .monotonic) };
         errdefer cs.deinit(allocator);
         cs.arena_buf = std.heap.ArenaAllocator.init(allocator);
         const arena = cs.arena_buf.?.allocator();
@@ -276,8 +279,12 @@ pub const CompiledSchema = struct {
                     return idx;
                 },
                 .float => |fv| {
+                    if (!std.math.isFinite(fv)) return error.InvalidSchema;
                     if (type_opt) |ts| {
-                        if (!std.mem.eql(u8, ts, "number")) return error.InvalidSchema;
+                        const is_int_val = @trunc(fv) == fv;
+                        if (!std.mem.eql(u8, ts, "number") and !(is_int_val and std.mem.eql(u8, ts, "integer"))) {
+                            return error.InvalidSchema;
+                        }
                     }
                     const txt = try std.fmt.allocPrint(arena, "{d}", .{fv});
                     const start: u16 = @intCast(cs.enums.items.len);
@@ -288,7 +295,11 @@ pub const CompiledSchema = struct {
                 },
                 .number_string => |ns| {
                     if (type_opt) |ts| {
-                        if (!std.mem.eql(u8, ts, "number") and !std.mem.eql(u8, ts, "integer")) return error.InvalidSchema;
+                        const c = parseCanonicalConstNum(ns);
+                        const is_int_val = c.is_zero or c.exp10 >= @as(i64, @intCast(c.sig_len)) - 1;
+                        if (!std.mem.eql(u8, ts, "number") and !(is_int_val and std.mem.eql(u8, ts, "integer"))) {
+                            return error.InvalidSchema;
+                        }
                     }
                     const start: u16 = @intCast(cs.enums.items.len);
                     try cs.enums.append(allocator, try dupeStr(arena, ns));
@@ -2123,6 +2134,10 @@ pub const BitmaskCache = struct {
     const Slot = struct {
         valid: bool = false,
         hash: u64 = 0,
+        schema_id: u64 = 0,
+        vocab_ptr: usize = 0,
+        vocab_len: usize = 0,
+        vocab_eos: ?u32 = null,
         state: JsonState = .{},
         allowed_count: u32 = 0,
     };
@@ -2178,13 +2193,23 @@ pub const BitmaskCache = struct {
     ) !LookupResult {
         if (vocab.vocab_size != self.vocab_size) return error.VocabSizeMismatch;
         if (out_words.len < self.words_per_slot) return error.BitmaskBufferTooSmall;
-        const h = hashJsonState(&matcher.state);
+        const vocab_ptr: usize = @intFromPtr(vocab.tokens.ptr);
+        const vocab_len: usize = vocab.tokens.len;
+        const schema_id: u64 = matcher.schema.id;
+        var h = hashJsonState(&matcher.state);
+        h = hashMixInt(h, u64, schema_id);
+        h = hashMixInt(h, u64, @intCast(vocab_ptr));
+        h = hashMixInt(h, u64, @intCast(vocab_len));
+        h = hashMixInt(h, u32, vocab.eos_token_id orelse std.math.maxInt(u32));
         const idx = @as(usize, @intCast(h % self.slots.len));
         const sl = &self.slots[idx];
         const slot_off = idx * self.words_per_slot;
         const slot_mask = self.bitmasks[slot_off .. slot_off + self.words_per_slot];
 
-        if (sl.valid and sl.hash == h and jsonStateEql(&sl.state, &matcher.state)) {
+        if (sl.valid and sl.hash == h and sl.schema_id == schema_id and
+            sl.vocab_ptr == vocab_ptr and sl.vocab_len == vocab_len and
+            sl.vocab_eos == vocab.eos_token_id and jsonStateEql(&sl.state, &matcher.state))
+        {
             @memcpy(out_words[0..self.words_per_slot], slot_mask);
             self.hits += 1;
             return .{ .allowed_count = sl.allowed_count, .hit = true };
@@ -2195,6 +2220,10 @@ pub const BitmaskCache = struct {
         sl.* = .{
             .valid = true,
             .hash = h,
+            .schema_id = schema_id,
+            .vocab_ptr = vocab_ptr,
+            .vocab_len = vocab_len,
+            .vocab_eos = vocab.eos_token_id,
             .state = matcher.state,
             .allowed_count = allowed,
         };
@@ -2707,6 +2736,19 @@ test "JSON schema const supports string, bool, null, integer, and float with str
         error.InvalidSchema,
         CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"string\",\"const\":42}"),
     );
+    // Integral decimal/exponent consts satisfy type: "integer"; fractional ones fail.
+    var int_dec = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"integer\",\"const\":3.0}");
+    defer int_dec.deinit(std.testing.allocator);
+    var idm = JsonMatcher.init(&int_dec);
+    try std.testing.expect(idm.advanceBytes("3"));
+    try std.testing.expect(idm.isComplete());
+
+    var int_exp = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"integer\",\"const\":4.2e1}");
+    defer int_exp.deinit(std.testing.allocator);
+    var iem = JsonMatcher.init(&int_exp);
+    try std.testing.expect(iem.advanceBytes("42"));
+    try std.testing.expect(iem.isComplete());
+
     try std.testing.expectError(
         error.InvalidSchema,
         CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"integer\",\"const\":3.5}"),
@@ -2777,4 +2819,37 @@ test "BitmaskCache hits identical states across whitespace, evicts cleanly, and 
     const r_after = try cache.lookupOrFill(&m1, vocab, &out_b);
     try std.testing.expect(!r_after.hit);
     try std.testing.expectEqual(out_a[0], out_b[0]);
+}
+
+test "BitmaskCache isolates entries across different schemas and same-size vocab tables" {
+    var cs_str = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"string\"}");
+    defer cs_str.deinit(std.testing.allocator);
+    var cs_num = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"type\":\"integer\"}");
+    defer cs_num.deinit(std.testing.allocator);
+
+    const toks_a = [_][]const u8{ "\"x\"", "1", "<eos>" };
+    const toks_b = [_][]const u8{ "1", "\"x\"", "<eos>" };
+    const vocab_a = VocabTable{ .tokens = &toks_a, .vocab_size = toks_a.len, .eos_token_id = 2 };
+    const vocab_b = VocabTable{ .tokens = &toks_b, .vocab_size = toks_b.len, .eos_token_id = 2 };
+
+    var cache = try BitmaskCache.init(std.testing.allocator, 4, vocab_a.vocab_size);
+    defer cache.deinit(std.testing.allocator);
+
+    var m_str = JsonMatcher.init(&cs_str);
+    var m_num = JsonMatcher.init(&cs_num);
+    var out_str = [_]u32{0};
+    var out_num = [_]u32{0};
+    var out_vb = [_]u32{0};
+
+    const r1 = try cache.lookupOrFill(&m_str, vocab_a, &out_str);
+    try std.testing.expect(!r1.hit);
+    try std.testing.expectEqual(@as(u32, 0b001), out_str[0]);
+
+    const r2 = try cache.lookupOrFill(&m_num, vocab_a, &out_num);
+    try std.testing.expect(!r2.hit);
+    try std.testing.expectEqual(@as(u32, 0b010), out_num[0]);
+
+    const r3 = try cache.lookupOrFill(&m_str, vocab_b, &out_vb);
+    try std.testing.expect(!r3.hit);
+    try std.testing.expectEqual(@as(u32, 0b010), out_vb[0]);
 }
