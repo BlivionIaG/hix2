@@ -1756,7 +1756,9 @@ pub const Qwen4Engine = struct {
                 if (self.mtp) |*mt| (mt.max_draft_cap > 5) else false;
             const req_verify_m: usize = if (primary_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
-            const fitq2_slices_ok = is_fitq2 and
+            const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
+                (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
+            const fitq2_slices_ok = is_fitq2 and !split_env_disabled and
                 ((if (self.tp_world > 1) rk.k.verify_gdn_slice_fitq2_tp else rk.k.verify_gdn_slice_fitq2).symbol_ptr != 0) and
                 ((if (self.tp_world > 1) rk.k.verify_qsa_slice_fitq2_tp else rk.k.verify_qsa_slice_fitq2).symbol_ptr != 0) and
                 ((if (self.tp_world > 1) rk.k.verify_lm_slice_fitq2_tp else rk.k.verify_lm_slice_fitq2).symbol_ptr != 0) and
@@ -1809,8 +1811,6 @@ pub const Qwen4Engine = struct {
                     }
                     break :blk_sme true;
                 };
-                const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
-                    (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
                 const zero_k = std.mem.zeroes(hal.KernelDesc);
                 const verify_m8_k = if (is_fitq2)
                     zero_k
