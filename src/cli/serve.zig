@@ -3970,6 +3970,13 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         try out.flush();
         return error.InvalidArgs;
     }
+    if (opts.kv_o1_opts) |ko| {
+        if (ko.mode != .off) {
+            try out.print("Error: --kv-o1 {s} is not supported with mistral5 PP={d}; omit it or use PP=1\n", .{ @tagName(ko.mode), pp_w });
+            try out.flush();
+            return error.InvalidArgs;
+        }
+    }
     if (c.speculator_mode == .auto) {
         try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under mistral5 PP={d}\n", .{pp_w});
         try out.flush();
@@ -3983,14 +3990,48 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
     const plan = try pp_coord.validateAndPlan(total_blocks, tp_w, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
 
     const m5_types = @import("../model/mistral5/types.zig");
-    const m5_kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse .int8_per32;
     const m5_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), info0.mc.max_position_embeddings));
-    const m5_chunk: u32 = if (c.prefill_chunk_opt) |pc| @intCast(std.math.clamp(pc, 64, 4096)) else 512;
+    const m5_chunk_env = std.c.getenv("HIX2_M5_CHUNK");
+    const m5_chunk: u32 = if (m5_chunk_env) |raw|
+        parseMistral5ChunkOverride(std.mem.sliceTo(raw, 0)).chunk
+    else if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 64, 4096))
+    else
+        512;
     const m5_max_seqs: usize = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots);
     const wide_s: usize = @max(@as(usize, 1), info0.mc.wide_residual_streams);
     const act_slot_bytes: usize = @as(usize, m5_chunk) * wide_s * @as(usize, info0.mc.hidden_size) * 2;
     const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
     const m5_res_toks: u32 = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (m5_max_seq > 65_536) 65_536 else 0;
+
+    // Auto KV mode picks FP16 when every PP stage fits without INT8 compression, else int8_per32.
+    const m5_kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
+        var fp16_fits_all = true;
+        for (plan.slice(), 0..) |st, si| {
+            const dev_base: u32 = @intCast(si * tp_w);
+            const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+            const info_s = try mistral5_weights.readPackVramInfoForStage(c.allocator, c.io, pfp, tp_w, st);
+            const probe_cfg = mistral5_engine.EngineConfig{
+                .max_seq_len = m5_max_seq,
+                .max_chunk = m5_chunk,
+                .max_active_seqs = m5_max_seqs,
+                .served_model_name = c.served_model_name,
+                .kv_mode = .fp16,
+                .kv_resident_tokens = m5_res_toks,
+                .use_mtp = false,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+                .stage = st,
+            };
+            const fp16_br = mistral5_engine.estimateVramBreakdown(&info_s, probe_cfg, tp_w);
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, fp16_br.total_bytes);
+            if (fp16_br.total_bytes > budget) {
+                fp16_fits_all = false;
+                break;
+            }
+        }
+        break :blk_kv if (fp16_fits_all) .fp16 else .int8_per32;
+    };
 
     const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
     var mesh_owned_by_coord = false;
