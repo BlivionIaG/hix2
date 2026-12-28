@@ -951,6 +951,310 @@ fn writeInkling2Vision(
     }
 }
 
+const DEFAULT_DRAFT_VOCAB_SIZE: usize = 32_768;
+
+fn computeHotVocabIdsLocal(
+    allocator: std.mem.Allocator,
+    w1_f16: []const u16,
+    cols: usize,
+    vocab_size: usize,
+    max_hot: usize,
+) ![]u32 {
+    if (cols == 0 or max_hot == 0) return error.InvalidArgument;
+    const total_rows = w1_f16.len / cols;
+    const n_rows = @min(total_rows, vocab_size);
+    if (n_rows == 0) return error.InvalidArgument;
+    const keep_n = @min(n_rows, max_hot);
+
+    const ScoreIdx = struct { score: f64, tok: u32 };
+    const scores = try allocator.alloc(ScoreIdx, n_rows);
+    defer allocator.free(scores);
+    for (0..n_rows) |r| {
+        const row = w1_f16[r * cols ..][0..cols];
+        var sum_sq: f64 = 0.0;
+        for (row) |bits| {
+            const fv: f32 = @floatCast(@as(f16, @bitCast(bits)));
+            const fd: f64 = @floatCast(fv);
+            sum_sq += fd * fd;
+        }
+        scores[r] = .{ .score = sum_sq, .tok = @intCast(r) };
+    }
+    std.mem.sort(ScoreIdx, scores, {}, struct {
+        fn lessThan(_: void, a: ScoreIdx, b: ScoreIdx) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return a.tok < b.tok;
+        }
+    }.lessThan);
+    const out = try allocator.alloc(u32, keep_n);
+    errdefer allocator.free(out);
+    for (0..keep_n) |i| out[i] = scores[i].tok;
+    std.mem.sort(u32, out, {}, std.sort.asc(u32));
+    return out;
+}
+
+fn planInkling2Mtp(
+    allocator: std.mem.Allocator,
+    specs: *std.ArrayList(model_pack.PlanSpec),
+    sf: *const st.SafetensorsFile,
+    mc: model_config.ModelConfig,
+) !void {
+    if (sf.getTensor("mtp.w1") != null) {
+        return planCompanionShard(allocator, specs, sf, "mtp.");
+    }
+    const w1_tm = sf.getTensor("markov_head.markov_w1.weight") orelse return error.IncompleteMtpShard;
+    if (w1_tm.shapeSlice().len < 2) return error.ShapeMismatch;
+
+    const mr: usize = @intCast(mc.mtp_markov_rank);
+    const mi: usize = @intCast(mc.mtp_intermediate_size);
+    const mtp_layers: usize = @intCast(mc.mtp_num_hidden_layers);
+    const mtp_d: usize = @intCast(mc.mtp_head_dim);
+    const mtp_q_ch: usize = @as(usize, mc.mtp_num_attention_heads) * mtp_d;
+    const mtp_kv_ch: usize = @as(usize, mc.mtp_num_key_value_heads) * mtp_d;
+    const mtp_h: usize = @intCast(mc.mtp_hidden_size);
+    const w1_rows: usize = @intCast(w1_tm.shapeSlice()[0]);
+    const w1_cols: usize = @intCast(w1_tm.shapeSlice()[1]);
+    if (w1_cols != mr) return error.ShapeMismatch;
+    const draft_k: usize = @min(@min(@as(usize, mc.vocab_size), w1_rows), DEFAULT_DRAFT_VOCAB_SIZE);
+
+    var sbuf: [256]u8 = undefined;
+    var nbuf: [256]u8 = undefined;
+    const req = struct {
+        fn check(msf: *const st.SafetensorsFile, name: []const u8) !void {
+            if (msf.getTensor(name) == null) return error.MissingMtpTensor;
+        }
+    }.check;
+
+    try req(sf, "fuse_weight");
+    try req(sf, "markov_head.dflare_norm.weight");
+    try req(sf, "mask_embed");
+    try req(sf, "norm.weight");
+    try req(sf, "markov_head.rnn_proj.weight");
+    try req(sf, "markov_head.rnn_proj.bias");
+    try req(sf, "markov_head.hidden_out.weight");
+    try req(sf, "markov_head.hidden_out.bias");
+
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.fuse_weight", .f32, &.{ 4, 4 });
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.dflare_backbone_w", .f16, &.{ mtp_layers, mtp_h });
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.dflare_markov_w", .f16, &.{mtp_h});
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.mask_embed", .f16, &.{mtp_h});
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.norm_w", .f16, &.{mtp_h});
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.w1", .f16, &.{ w1_rows, mr });
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.draft_vocab_ids", .u32, &.{draft_k});
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.rnn_wt", .f16, &.{ 2 * mr, 3 * mr });
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.rnn_wh", .f16, &.{ 3 * mr, mtp_h });
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.rnn_wf", .f16, &.{ 3 * mr, mtp_h });
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.rnn_bias", .f32, &.{3 * mr});
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.hidden_out_w", .f16, &.{ mtp_h, mr });
+    try model_pack.pushPlanSpec(allocator, specs, "mtp.hidden_out_b", .f32, &.{mtp_h});
+
+    for (0..mtp_layers) |dl| {
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.dflare_norm.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.input_layernorm.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.post_attention_layernorm.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.q_proj.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.k_proj.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.v_proj.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.k_proj_ctx.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.v_proj_ctx.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.o_proj.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.q_norm.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.k_norm.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.self_attn.k_norm_ctx.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.mlp.gate_proj.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.mlp.up_proj.weight", .{dl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "layers.{d}.mlp.down_proj.weight", .{dl}));
+
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.input_ln_w", .{dl}), .f16, &.{mtp_h});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.post_ln_w", .{dl}), .f16, &.{mtp_h});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.qkv_w", .{dl}), .f16, &.{ mtp_q_ch + 2 * mtp_kv_ch, mtp_h });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kvctx_w", .{dl}), .f16, &.{ 2 * mtp_kv_ch, mtp_h });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.o_w", .{dl}), .f16, &.{ mtp_h, mtp_q_ch });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.q_norm_w", .{dl}), .f16, &.{mtp_d});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.k_norm_w", .{dl}), .f16, &.{mtp_d});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kctx_norm_w", .{dl}), .f16, &.{mtp_d});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.gate_up_w", .{dl}), .f16, &.{ 2 * mi, mtp_h });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.down_w", .{dl}), .f16, &.{ mtp_h, mi });
+    }
+}
+
+fn writeInkling2Mtp(
+    allocator: std.mem.Allocator,
+    sw: *hix2pack.PackStreamWriter,
+    sf: *const st.SafetensorsFile,
+    mc: model_config.ModelConfig,
+) !void {
+    if (sf.getTensor("mtp.w1") != null) {
+        return writeCompanionShard(sw, sf, "mtp.");
+    }
+    const w1_tm = sf.getTensor("markov_head.markov_w1.weight") orelse return error.IncompleteMtpShard;
+    if (w1_tm.shapeSlice().len < 2) return error.ShapeMismatch;
+
+    const mr: usize = @intCast(mc.mtp_markov_rank);
+    const mi: usize = @intCast(mc.mtp_intermediate_size);
+    const mtp_layers: usize = @intCast(mc.mtp_num_hidden_layers);
+    const mtp_d: usize = @intCast(mc.mtp_head_dim);
+    const mtp_q_ch: usize = @as(usize, mc.mtp_num_attention_heads) * mtp_d;
+    const mtp_kv_ch: usize = @as(usize, mc.mtp_num_key_value_heads) * mtp_d;
+    const mtp_h: usize = @intCast(mc.mtp_hidden_size);
+    const w1_rows: usize = @intCast(w1_tm.shapeSlice()[0]);
+    const w1_cols: usize = @intCast(w1_tm.shapeSlice()[1]);
+    if (w1_cols != mr) return error.ShapeMismatch;
+
+    const writeConv = struct {
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, msf: *const st.SafetensorsFile, src_k: []const u8, dst_k: []const u8, dt: st.DType, expect_elems: usize) !void {
+            const tm = msf.getTensor(src_k) orelse return error.MissingMtpTensor;
+            if (tm.numel() != expect_elems) return error.ShapeMismatch;
+            const b = if (dt == .f16) try convertTensorToF16BytesLocal(al, msf, tm) else try convertTensorToF32BytesLocal(al, msf, tm);
+            defer al.free(b);
+            try writer.writeNextEntry(dst_k, b);
+        }
+    }.go;
+
+    const writeStacked = struct {
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, msf: *const st.SafetensorsFile, src_keys: []const []const u8, dst_k: []const u8, dt: st.DType, expect_each: []const usize) !void {
+            var chunks = try al.alloc([]align(64) u8, src_keys.len);
+            var inited: usize = 0;
+            defer {
+                for (0..inited) |i| al.free(chunks[i]);
+                al.free(chunks);
+            }
+            var tot: usize = 0;
+            for (src_keys, 0..) |sk, i| {
+                const tm = msf.getTensor(sk) orelse return error.MissingMtpTensor;
+                if (tm.numel() != expect_each[i]) return error.ShapeMismatch;
+                chunks[i] = if (dt == .f16) try convertTensorToF16BytesLocal(al, msf, tm) else try convertTensorToF32BytesLocal(al, msf, tm);
+                inited = i + 1;
+                tot += chunks[i].len;
+            }
+            const joined = try al.alloc(u8, tot);
+            defer al.free(joined);
+            var off: usize = 0;
+            for (chunks) |c| {
+                @memcpy(joined[off..][0..c.len], c);
+                off += c.len;
+            }
+            try writer.writeNextEntry(dst_k, joined);
+        }
+    }.go;
+
+    try writeConv(allocator, sw, sf, "fuse_weight", "mtp.fuse_weight", .f32, 16);
+    {
+        var dks = try allocator.alloc([]const u8, mtp_layers);
+        defer allocator.free(dks);
+        var dks_buf = try allocator.alloc([]u8, mtp_layers);
+        defer {
+            for (dks_buf) |b| allocator.free(b);
+            allocator.free(dks_buf);
+        }
+        var exp_d = try allocator.alloc(usize, mtp_layers);
+        defer allocator.free(exp_d);
+        for (0..mtp_layers) |dl| {
+            dks_buf[dl] = try std.fmt.allocPrint(allocator, "layers.{d}.dflare_norm.weight", .{dl});
+            dks[dl] = dks_buf[dl];
+            exp_d[dl] = mtp_h;
+        }
+        try writeStacked(allocator, sw, sf, dks, "mtp.dflare_backbone_w", .f16, exp_d);
+    }
+    try writeConv(allocator, sw, sf, "markov_head.dflare_norm.weight", "mtp.dflare_markov_w", .f16, mtp_h);
+    try writeConv(allocator, sw, sf, "mask_embed", "mtp.mask_embed", .f16, mtp_h);
+    try writeConv(allocator, sw, sf, "norm.weight", "mtp.norm_w", .f16, mtp_h);
+    {
+        const w1_raw = try convertTensorToF16BytesLocal(allocator, sf, w1_tm);
+        defer allocator.free(w1_raw);
+        try sw.writeNextEntry("mtp.w1", w1_raw);
+        const w1_u16 = std.mem.bytesAsSlice(u16, w1_raw);
+        const draft_ids = try computeHotVocabIdsLocal(
+            allocator,
+            w1_u16,
+            w1_cols,
+            @min(@as(usize, mc.vocab_size), w1_rows),
+            DEFAULT_DRAFT_VOCAB_SIZE,
+        );
+        defer allocator.free(draft_ids);
+        try sw.writeNextEntry("mtp.draft_vocab_ids", std.mem.sliceAsBytes(draft_ids));
+    }
+    {
+        const rp_tm = sf.getTensor("markov_head.rnn_proj.weight") orelse return error.MissingMtpTensor;
+        const cols_tot = 2 * mr + 2 * mtp_h;
+        if (rp_tm.numel() != (3 * mr) * cols_tot) return error.ShapeMismatch;
+        const rp_raw = try convertTensorToF16BytesLocal(allocator, sf, rp_tm);
+        defer allocator.free(rp_raw);
+        const rp = std.mem.bytesAsSlice(u16, rp_raw);
+
+        const wt = try allocator.alloc(u16, (2 * mr) * (3 * mr));
+        defer allocator.free(wt);
+        for (0..(3 * mr)) |r_i| {
+            for (0..(2 * mr)) |c_i| {
+                wt[c_i * (3 * mr) + r_i] = rp[r_i * cols_tot + c_i];
+            }
+        }
+        try sw.writeNextEntry("mtp.rnn_wt", std.mem.sliceAsBytes(wt));
+
+        const wh = try allocator.alloc(u16, (3 * mr) * mtp_h);
+        defer allocator.free(wh);
+        const wf = try allocator.alloc(u16, (3 * mr) * mtp_h);
+        defer allocator.free(wf);
+        for (0..(3 * mr)) |r_i| {
+            @memcpy(wh[r_i * mtp_h ..][0..mtp_h], rp[r_i * cols_tot + 2 * mr ..][0..mtp_h]);
+            @memcpy(wf[r_i * mtp_h ..][0..mtp_h], rp[r_i * cols_tot + 2 * mr + mtp_h ..][0..mtp_h]);
+        }
+        try sw.writeNextEntry("mtp.rnn_wh", std.mem.sliceAsBytes(wh));
+        try sw.writeNextEntry("mtp.rnn_wf", std.mem.sliceAsBytes(wf));
+    }
+    try writeConv(allocator, sw, sf, "markov_head.rnn_proj.bias", "mtp.rnn_bias", .f32, 3 * mr);
+    try writeConv(allocator, sw, sf, "markov_head.hidden_out.weight", "mtp.hidden_out_w", .f16, mtp_h * mr);
+    try writeConv(allocator, sw, sf, "markov_head.hidden_out.bias", "mtp.hidden_out_b", .f32, mtp_h);
+
+    var sbuf0: [256]u8 = undefined;
+    var sbuf1: [256]u8 = undefined;
+    var sbuf2: [256]u8 = undefined;
+    var nbuf: [256]u8 = undefined;
+    for (0..mtp_layers) |dl| {
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "layers.{d}.input_layernorm.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.input_ln_w", .{dl}), .f16, mtp_h);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "layers.{d}.post_attention_layernorm.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.post_ln_w", .{dl}), .f16, mtp_h);
+        {
+            const ks = [_][]const u8{
+                try std.fmt.bufPrint(&sbuf0, "layers.{d}.self_attn.q_proj.weight", .{dl}),
+                try std.fmt.bufPrint(&sbuf1, "layers.{d}.self_attn.k_proj.weight", .{dl}),
+                try std.fmt.bufPrint(&sbuf2, "layers.{d}.self_attn.v_proj.weight", .{dl}),
+            };
+            const exps = [_]usize{ mtp_q_ch * mtp_h, mtp_kv_ch * mtp_h, mtp_kv_ch * mtp_h };
+            try writeStacked(allocator, sw, sf, &ks, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.qkv_w", .{dl}), .f16, &exps);
+        }
+        {
+            const ks = [_][]const u8{
+                try std.fmt.bufPrint(&sbuf0, "layers.{d}.self_attn.k_proj_ctx.weight", .{dl}),
+                try std.fmt.bufPrint(&sbuf1, "layers.{d}.self_attn.v_proj_ctx.weight", .{dl}),
+            };
+            const exps = [_]usize{ mtp_kv_ch * mtp_h, mtp_kv_ch * mtp_h };
+            try writeStacked(allocator, sw, sf, &ks, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kvctx_w", .{dl}), .f16, &exps);
+        }
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "layers.{d}.self_attn.o_proj.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.o_w", .{dl}), .f16, mtp_h * mtp_q_ch);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "layers.{d}.self_attn.q_norm.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.q_norm_w", .{dl}), .f16, mtp_d);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "layers.{d}.self_attn.k_norm.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.k_norm_w", .{dl}), .f16, mtp_d);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "layers.{d}.self_attn.k_norm_ctx.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kctx_norm_w", .{dl}), .f16, mtp_d);
+        {
+            const g_tm = sf.getTensor(try std.fmt.bufPrint(&sbuf0, "layers.{d}.mlp.gate_proj.weight", .{dl})) orelse return error.MissingMtpTensor;
+            const u_tm = sf.getTensor(try std.fmt.bufPrint(&sbuf1, "layers.{d}.mlp.up_proj.weight", .{dl})) orelse return error.MissingMtpTensor;
+            if (g_tm.numel() != mi * mtp_h or u_tm.numel() != mi * mtp_h) return error.ShapeMismatch;
+            const g_raw = try convertTensorToF16BytesLocal(allocator, sf, g_tm);
+            defer allocator.free(g_raw);
+            const u_raw = try convertTensorToF16BytesLocal(allocator, sf, u_tm);
+            defer allocator.free(u_raw);
+            const g16 = std.mem.bytesAsSlice(u16, g_raw);
+            const u16s = std.mem.bytesAsSlice(u16, u_raw);
+            const gu = try allocator.alloc(u16, 2 * mi * mtp_h);
+            defer allocator.free(gu);
+            for (0..mi) |r_i| {
+                @memcpy(gu[(2 * r_i) * mtp_h ..][0..mtp_h], g16[r_i * mtp_h ..][0..mtp_h]);
+                @memcpy(gu[(2 * r_i + 1) * mtp_h ..][0..mtp_h], u16s[r_i * mtp_h ..][0..mtp_h]);
+            }
+            try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "mtp.L{d}.gate_up_w", .{dl}), std.mem.sliceAsBytes(gu));
+        }
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "layers.{d}.mlp.down_proj.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.down_w", .{dl}), .f16, mtp_h * mi);
+    }
+}
+
 fn measurePlain8BlobBytes(rows: u32, cols: u32) u64 {
     const n_rt: u64 = rows / hi2_v7.TILE_H_V7;
     const n_kt: u64 = cols / hi2_v7.TILE_W_V7;
@@ -1200,7 +1504,7 @@ pub fn packQadInkling2RunAtomic(
     }
 
     if (vis_sf) |*sf| try planInkling2Vision(allocator, &specs, sf, mc);
-    if (mtp_sf) |*sf| try planCompanionShard(allocator, &specs, sf, "mtp.");
+    if (mtp_sf) |*sf| try planInkling2Mtp(allocator, &specs, sf, mc);
     try model_pack.pushPlanSpec(allocator, &specs, "meta.config_json", .u8, &.{cfg_json.len});
     if (gen_json) |gb| try model_pack.pushPlanSpec(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
 
@@ -1264,7 +1568,7 @@ pub fn packQadInkling2RunAtomic(
     }
 
     if (vis_sf) |*sf| try writeInkling2Vision(allocator, &sw, sf, mc);
-    if (mtp_sf) |*sf| try writeCompanionShard(&sw, sf, "mtp.");
+    if (mtp_sf) |*sf| try writeInkling2Mtp(allocator, &sw, sf, mc);
     try sw.writeNextEntry("meta.config_json", cfg_json);
     if (gen_json) |gb| try sw.writeNextEntry("meta.generation_config_json", gb);
 
@@ -1383,6 +1687,15 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
         \\    "native_patch_size": 2,
         \\    "adapter_merge_size": 2,
         \\    "posemb_grid_size": 2
+        \\  },
+        \\  "mtp_config": {
+        \\    "hidden_size": 16,
+        \\    "intermediate_size": 32,
+        \\    "markov_rank": 8,
+        \\    "num_hidden_layers": 1,
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 4
         \\  }
         \\}
     );
@@ -1495,11 +1808,78 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
         .{ .name = "model.llm.unembed.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
     });
 
-    const mtp_data = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    const mtp_fuse = [_]f32{ 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0 };
+    const mtp_h: usize = 16;
+    const mtp_i: usize = 32;
+    const mtp_mr: usize = 8;
+    const mtp_d: usize = 4;
+    const mtp_q: usize = 4 * mtp_d;
+    const mtp_kv: usize = 2 * mtp_d;
+    const mtp_v: usize = 256;
+    const mtp_w1 = try alloc.alloc(u16, mtp_v * mtp_mr);
+    defer alloc.free(mtp_w1);
+    @memset(mtp_w1, 0x3F80);
+    const mtp_rnn = try alloc.alloc(u16, (3 * mtp_mr) * (2 * mtp_mr + 2 * mtp_h));
+    defer alloc.free(mtp_rnn);
+    @memset(mtp_rnn, 0x3F00);
+    const mtp_vec_mr3 = try alloc.alloc(u16, 3 * mtp_mr);
+    defer alloc.free(mtp_vec_mr3);
+    @memset(mtp_vec_mr3, 0x3F80);
+    const mtp_how = try alloc.alloc(u16, mtp_h * mtp_mr);
+    defer alloc.free(mtp_how);
+    @memset(mtp_how, 0x3F80);
+    const mtp_vec_h = try alloc.alloc(u16, mtp_h);
+    defer alloc.free(mtp_vec_h);
+    @memset(mtp_vec_h, 0x3F80);
+    const mtp_vec_d = try alloc.alloc(u16, mtp_d);
+    defer alloc.free(mtp_vec_d);
+    @memset(mtp_vec_d, 0x3F80);
+    const mtp_qh = try alloc.alloc(u16, mtp_q * mtp_h);
+    defer alloc.free(mtp_qh);
+    @memset(mtp_qh, 0x3F80);
+    const mtp_kvh = try alloc.alloc(u16, mtp_kv * mtp_h);
+    defer alloc.free(mtp_kvh);
+    @memset(mtp_kvh, 0x3F80);
+    const mtp_hq = try alloc.alloc(u16, mtp_h * mtp_q);
+    defer alloc.free(mtp_hq);
+    @memset(mtp_hq, 0x3F80);
+    const mtp_ih = try alloc.alloc(u16, mtp_i * mtp_h);
+    defer alloc.free(mtp_ih);
+    @memset(mtp_ih, 0x3F80);
+    const mtp_up = try alloc.alloc(u16, mtp_i * mtp_h);
+    defer alloc.free(mtp_up);
+    @memset(mtp_up, 0x4000);
+    const mtp_hi = try alloc.alloc(u16, mtp_h * mtp_i);
+    defer alloc.free(mtp_hi);
+    @memset(mtp_hi, 0x3F80);
+
     const mtp_p = try std.fmt.allocPrint(alloc, "{s}/mtp.safetensors", .{dir_v7});
     defer alloc.free(mtp_p);
     try writeTestSafetensors(alloc, mtp_p, &.{
-        .{ .name = "fuse_weight", .dtype = "BF16", .shape = &.{2}, .data = &mtp_data },
+        .{ .name = "fuse_weight", .dtype = "F32", .shape = &.{ 4, 4 }, .data = std.mem.sliceAsBytes(&mtp_fuse) },
+        .{ .name = "layers.0.dflare_norm.weight", .dtype = "BF16", .shape = &.{mtp_h}, .data = std.mem.sliceAsBytes(mtp_vec_h) },
+        .{ .name = "markov_head.dflare_norm.weight", .dtype = "BF16", .shape = &.{mtp_h}, .data = std.mem.sliceAsBytes(mtp_vec_h) },
+        .{ .name = "mask_embed", .dtype = "BF16", .shape = &.{mtp_h}, .data = std.mem.sliceAsBytes(mtp_vec_h) },
+        .{ .name = "norm.weight", .dtype = "BF16", .shape = &.{mtp_h}, .data = std.mem.sliceAsBytes(mtp_vec_h) },
+        .{ .name = "markov_head.markov_w1.weight", .dtype = "BF16", .shape = &.{ mtp_v, mtp_mr }, .data = std.mem.sliceAsBytes(mtp_w1) },
+        .{ .name = "markov_head.rnn_proj.weight", .dtype = "BF16", .shape = &.{ 3 * mtp_mr, 2 * mtp_mr + 2 * mtp_h }, .data = std.mem.sliceAsBytes(mtp_rnn) },
+        .{ .name = "markov_head.rnn_proj.bias", .dtype = "BF16", .shape = &.{3 * mtp_mr}, .data = std.mem.sliceAsBytes(mtp_vec_mr3) },
+        .{ .name = "markov_head.hidden_out.weight", .dtype = "BF16", .shape = &.{ mtp_h, mtp_mr }, .data = std.mem.sliceAsBytes(mtp_how) },
+        .{ .name = "markov_head.hidden_out.bias", .dtype = "BF16", .shape = &.{mtp_h}, .data = std.mem.sliceAsBytes(mtp_vec_h) },
+        .{ .name = "layers.0.input_layernorm.weight", .dtype = "BF16", .shape = &.{mtp_h}, .data = std.mem.sliceAsBytes(mtp_vec_h) },
+        .{ .name = "layers.0.post_attention_layernorm.weight", .dtype = "BF16", .shape = &.{mtp_h}, .data = std.mem.sliceAsBytes(mtp_vec_h) },
+        .{ .name = "layers.0.self_attn.q_proj.weight", .dtype = "BF16", .shape = &.{ mtp_q, mtp_h }, .data = std.mem.sliceAsBytes(mtp_qh) },
+        .{ .name = "layers.0.self_attn.k_proj.weight", .dtype = "BF16", .shape = &.{ mtp_kv, mtp_h }, .data = std.mem.sliceAsBytes(mtp_kvh) },
+        .{ .name = "layers.0.self_attn.v_proj.weight", .dtype = "BF16", .shape = &.{ mtp_kv, mtp_h }, .data = std.mem.sliceAsBytes(mtp_kvh) },
+        .{ .name = "layers.0.self_attn.k_proj_ctx.weight", .dtype = "BF16", .shape = &.{ mtp_kv, mtp_h }, .data = std.mem.sliceAsBytes(mtp_kvh) },
+        .{ .name = "layers.0.self_attn.v_proj_ctx.weight", .dtype = "BF16", .shape = &.{ mtp_kv, mtp_h }, .data = std.mem.sliceAsBytes(mtp_kvh) },
+        .{ .name = "layers.0.self_attn.o_proj.weight", .dtype = "BF16", .shape = &.{ mtp_h, mtp_q }, .data = std.mem.sliceAsBytes(mtp_hq) },
+        .{ .name = "layers.0.self_attn.q_norm.weight", .dtype = "BF16", .shape = &.{mtp_d}, .data = std.mem.sliceAsBytes(mtp_vec_d) },
+        .{ .name = "layers.0.self_attn.k_norm.weight", .dtype = "BF16", .shape = &.{mtp_d}, .data = std.mem.sliceAsBytes(mtp_vec_d) },
+        .{ .name = "layers.0.self_attn.k_norm_ctx.weight", .dtype = "BF16", .shape = &.{mtp_d}, .data = std.mem.sliceAsBytes(mtp_vec_d) },
+        .{ .name = "layers.0.mlp.gate_proj.weight", .dtype = "BF16", .shape = &.{ mtp_i, mtp_h }, .data = std.mem.sliceAsBytes(mtp_ih) },
+        .{ .name = "layers.0.mlp.up_proj.weight", .dtype = "BF16", .shape = &.{ mtp_i, mtp_h }, .data = std.mem.sliceAsBytes(mtp_up) },
+        .{ .name = "layers.0.mlp.down_proj.weight", .dtype = "BF16", .shape = &.{ mtp_h, mtp_i }, .data = std.mem.sliceAsBytes(mtp_hi) },
     });
 
     var log_buf: std.Io.Writer.Allocating = .init(alloc);
@@ -1544,6 +1924,22 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
     try std.testing.expect(stream.getEntry("vis.L0.proj_w") != null);
     try std.testing.expect(stream.getEntry("vis.proj_out.weight") == null);
     try std.testing.expect(stream.getEntry("mtp.fuse_weight") != null);
+    try std.testing.expect(stream.getEntry("mtp.w1") != null);
+    try std.testing.expect(stream.getEntry("mtp.draft_vocab_ids") != null);
+    try std.testing.expect(stream.getEntry("mtp.rnn_wt") != null);
+    try std.testing.expect(stream.getEntry("mtp.rnn_wh") != null);
+    try std.testing.expect(stream.getEntry("mtp.rnn_wf") != null);
+    try std.testing.expect(stream.getEntry("mtp.hidden_out_w") != null);
+    try std.testing.expect(stream.getEntry("mtp.L0.input_ln_w") != null);
+    try std.testing.expect(stream.getEntry("mtp.L0.qkv_w") != null);
+    try std.testing.expect(stream.getEntry("mtp.L0.kvctx_w") != null);
+    try std.testing.expect(stream.getEntry("mtp.L0.down_w") != null);
+    try std.testing.expect(stream.getEntry("mtp.markov_head.markov_w1.weight") == null);
+    const gu_bytes = try stream.readEntryAlloc(alloc, "mtp.L0.gate_up_w");
+    defer alloc.free(gu_bytes);
+    const gu_u16 = std.mem.bytesAsSlice(u16, gu_bytes);
+    try std.testing.expectEqual(@as(u16, 0x3C00), gu_u16[0]); // row 0 = gate[0] (1.0 F16)
+    try std.testing.expectEqual(@as(u16, 0x4000), gu_u16[mtp_h]); // row 1 = up[0] (2.0 F16)
 
     // Incomplete vision shard must fail loudly instead of emitting an unloadable pack with vision flag set.
     const bad_vis_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/v7_bad_vis", .{tmp.sub_path});
@@ -1589,9 +1985,19 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
     const bad_vis_p = try std.fmt.allocPrint(alloc, "{s}/vision.safetensors", .{bad_vis_dir});
     defer alloc.free(bad_vis_p);
     try writeTestSafetensors(alloc, bad_vis_p, &.{
-        .{ .name = "model.visual.proj_out.weight", .dtype = "BF16", .shape = &.{2}, .data = &mtp_data },
+        .{ .name = "model.visual.proj_out.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
     });
     try std.testing.expectError(error.IncompleteVisionShard, packQadInkling2RunAtomic(alloc, bad_vis_dir, bad_vis_pack, &log_buf2.writer));
+    const bad_vis_pz = try alloc.allocSentinel(u8, bad_vis_p.len, 0);
+    defer alloc.free(bad_vis_pz);
+    @memcpy(bad_vis_pz, bad_vis_p);
+    util.common.unlinkZ(bad_vis_pz.ptr);
+    const bad_mtp_p = try std.fmt.allocPrint(alloc, "{s}/mtp.safetensors", .{bad_vis_dir});
+    defer alloc.free(bad_mtp_p);
+    try writeTestSafetensors(alloc, bad_mtp_p, &.{
+        .{ .name = "fuse_weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+    });
+    try std.testing.expectError(error.IncompleteMtpShard, packQadInkling2RunAtomic(alloc, bad_vis_dir, bad_vis_pack, &log_buf2.writer));
 
     // Validate HI2BLOB7 payloads round-trip cleanly through hi2_v7.parseBlob.
     const w13_blob = try stream.readEntryAlloc(alloc, "L0.moe.e0.w13.hi2v7blob");
@@ -1659,6 +2065,15 @@ test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head l
         \\    "native_patch_size": 2,
         \\    "adapter_merge_size": 2,
         \\    "posemb_grid_size": 2
+        \\  },
+        \\  "mtp_config": {
+        \\    "hidden_size": 16,
+        \\    "intermediate_size": 32,
+        \\    "markov_rank": 8,
+        \\    "num_hidden_layers": 1,
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 4
         \\  }
         \\}
     );
