@@ -343,6 +343,10 @@ pub const MegaModel = struct {
     hi2_v7_k: ?hi2_v7_loader.Hi2V7Kernels = null,
     hi2_v7_w13: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
     hi2_v7_w2: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
+    hi2_v7_x_i8_va: u64 = 0,
+    hi2_v7_x_sc_va: u64 = 0,
+    hi2_v7_f32_scratch_va: u64 = 0,
+    hi2_v7_f32_scratch_bytes: usize = 0,
     moe_prefill_fp16: bool = false,
     vocab_size: u32 = VOCAB_SIZE,
     padded_vocab_size: u32 = VOCAB_SIZE,
@@ -1247,6 +1251,42 @@ pub const MegaModel = struct {
         );
     }
 
+    pub fn dispatchMoeLayerV7(
+        self: *const MegaModel,
+        q: hal.QueueHandle,
+        layer_idx: usize,
+        rids_host: []const u32,
+        ln2_va: u64,
+        gu_va: u64,
+        exp_outs_va: u64,
+        first_opts: hal.DispatchOpts,
+    ) !void {
+        if (self.expert_format != .hi2blob7_v7) return error.UnsupportedExpertFormat;
+        const k = self.hi2_v7_k orelse return error.MissingHi2V7Kernels;
+        if (layer_idx >= cfg.num_hidden_layers) return error.InvalidLayerIndex;
+        return hi2_v7_pack.dispatchMoeExpertsV7(
+            self.device,
+            q,
+            k,
+            self.hi2_v7_w13[layer_idx],
+            self.hi2_v7_w2[layer_idx],
+            rids_host,
+            ln2_va,
+            gu_va,
+            exp_outs_va,
+            self.hi2_v7_x_i8_va,
+            self.hi2_v7_x_sc_va,
+            self.hi2_v7_f32_scratch_va,
+            self.hi2_v7_f32_scratch_bytes,
+            cfg.num_experts_per_tok,
+            cfg.hidden_size,
+            self.inter_local,
+            cfg.mlp_gate_softcap,
+            cfg.mlp_up_softcap,
+            first_opts,
+        );
+    }
+
     fn uploadStreamEntry(
         self: *MegaModel,
         stream: *hix2pack.Hix2PackStream,
@@ -1510,8 +1550,15 @@ pub const MegaModel = struct {
         }
         const pager_bytes = PagerMod.KvConvPager.requiredArenaBytesWithHeads(kv_mode, num_seqs, blocks_per_visit, max_seq_len, nkv_loc);
         const expert_desc_bytes: usize = cfg.num_hidden_layers * 3 * n_exp * @sizeOf(abi.Hix2Hi2ExpertDesc) + 64 * 1024;
+        const hi2_v7_scratch_bytes: usize = if (is_v7)
+            std.mem.alignForward(usize, @max(@as(usize, cfg.hidden_size), inter_glob), 64) +
+                64 +
+                std.mem.alignForward(usize, @max(2 * inter_glob, @as(usize, cfg.hidden_size)) * @sizeOf(f32), 64) +
+                256
+        else
+            0;
         const scratch_bytes: usize = @as(usize, vocab_local) * @sizeOf(f32) * 2 + 48 * 1024 * 1024;
-        return static_bytes + dense_i8_bytes + pager_bytes + expert_desc_bytes + scratch_bytes;
+        return static_bytes + dense_i8_bytes + pager_bytes + expert_desc_bytes + hi2_v7_scratch_bytes + scratch_bytes;
     }
 
     pub fn initFromPack(
@@ -1905,6 +1952,15 @@ pub const MegaModel = struct {
             for (0..(cfg.loop_end - cfg.loop_start)) |i| {
                 self.msg_query_vas[i] = (try self.arena.allocUpload(device, mq_bytes[i * per_mq ..][0..per_mq], 64)).va;
             }
+        }
+
+        if (is_v7) {
+            const x_i8_bytes = std.mem.alignForward(usize, @max(H, inter), 64);
+            const f32_bytes = std.mem.alignForward(usize, @max(2 * inter, H) * @sizeOf(f32), 64);
+            self.hi2_v7_x_i8_va = (try self.arena.alloc(x_i8_bytes, 64)).va;
+            self.hi2_v7_x_sc_va = (try self.arena.alloc(64, 64)).va;
+            self.hi2_v7_f32_scratch_va = (try self.arena.alloc(f32_bytes, 64)).va;
+            self.hi2_v7_f32_scratch_bytes = f32_bytes;
         }
 
         const desc_buf = try allocator.alloc(abi.Hix2Hi2ExpertDesc, n_exp);

@@ -1187,6 +1187,19 @@ fn submitVisitD2ToMoE(
     const lay = &m.layer_descs[ve.layer_idx];
     const emod = lay.expert_mod;
 
+    if (m.expert_format == .hi2blob7_v7) {
+        const b_usize: usize = @intCast(B);
+        const tk_usize: usize = @intCast(top_k);
+        const rids_len = b_usize * tk_usize;
+        const rids_buf = if (rids_len <= m.host_rids.len) m.host_rids[0..rids_len] else try m.allocator.alloc(u32, rids_len);
+        defer if (rids_len > m.host_rids.len) m.allocator.free(rids_buf);
+        try m.device.submitBarrier(q, &.{}, sig);
+        try m.device.waitSignal(q, sig, 10_000_000_000);
+        try m.device.copyD2H(std.mem.sliceAsBytes(rids_buf), ws.arena.buf, ws.router_ids_s.offset);
+        try m.dispatchMoeLayerV7(q, ve.layer_idx, rids_buf, ws.ln2_s.va, ws.gu_s.va, ws.expert_outs_s.va, .{ .barrier = true });
+        return;
+    }
+
     if (m.expert_pager) |*ep| {
         const b_usize: usize = @intCast(B);
         const tk_usize: usize = @intCast(top_k);

@@ -149,6 +149,103 @@ pub fn dispatchExpertProjV7(
     );
 }
 
+/// Dispatches a full routed-expert MoE layer for native `HI2BLOB7` packs using
+/// `dispatchExpertProjV7` (`w13`), fused softcapped SwiGLU + FWHT quant (`k.fwht_quant_i8`
+/// with `HIX2_ACT_SWIGLU_SOFTCAPPED`), and `launchMatmulWithScratch` (`w2`, handling
+/// `rot_out = 128` unrotation via `f32_scratch_va`).
+pub fn dispatchMoeExpertsV7(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: hi2_v7_loader.Hi2V7Kernels,
+    w13_mats: []const hi2_v7_loader.Hi2V7Mat,
+    w2_mats: []const hi2_v7_loader.Hi2V7Mat,
+    rids_host: []const u32,
+    ln2_va: u64,
+    gu_va: u64,
+    exp_outs_va: u64,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    f32_scratch_va: u64,
+    f32_scratch_bytes: usize,
+    top_k: u32,
+    hidden_size: u32,
+    inter_size: u32,
+    gate_cap: f32,
+    up_cap: f32,
+    first_opts: hal.DispatchOpts,
+) !void {
+    if (w13_mats.len == 0 or w13_mats.len != w2_mats.len) return error.InvalidExpertIndex;
+    if (top_k == 0 or hidden_size == 0 or inter_size == 0) return error.InvalidHi2V7Shape;
+    const pipe_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+    for (rids_host, 0..) |rid, p| {
+        const eid: usize = @intCast(rid % @as(u32, @intCast(w13_mats.len)));
+        const tok: usize = p / @as(usize, top_k);
+        const x_tok_va = ln2_va + @as(u64, tok) * hidden_size * @sizeOf(u16);
+        const gu_pair_va = gu_va + @as(u64, p) * (2 * @as(u64, inter_size)) * @sizeOf(u16);
+        const out_pair_va = exp_outs_va + @as(u64, p) * hidden_size * @sizeOf(u16);
+
+        try dispatchExpertProjV7(
+            device,
+            q,
+            k,
+            w13_mats[eid],
+            x_tok_va,
+            x_i8_va,
+            x_sc_va,
+            gu_pair_va,
+            f32_scratch_va,
+            f32_scratch_bytes,
+            1,
+            false,
+            true,
+            if (p == 0) first_opts else pipe_opts,
+        );
+
+        const m2 = w2_mats[eid];
+        if ((inter_size % m2.rot_in) != 0) return error.InvalidHi2V7Shape;
+        const sw_args = abi.Hix2FwhtQuantI8Args{
+            .x_va = gu_pair_va,
+            .inv_col_scale_va = m2.inv_col_scale_va,
+            .experts_desc_va = 0,
+            .router_ids_va = 0,
+            .out_i8_va = x_i8_va,
+            .out_sc_va = x_sc_va,
+            .n_rows = 1,
+            .x_src_div = 1,
+            .expert_mod = 1,
+            .k_cols = inter_size,
+            .rot_in = m2.rot_in,
+            .swiglu_mode = abi.HIX2_ACT_SWIGLU_SOFTCAPPED,
+            .gate_cap = gate_cap,
+            .up_cap = up_cap,
+            .col_off = 0,
+            .seed = m2.col_seed,
+        };
+        try device.submitKernelEx(q, k.fwht_quant_i8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, pipe_opts);
+
+        try hi2_v7_loader.launchMatmulWithScratch(
+            device,
+            q,
+            k,
+            m2,
+            x_i8_va,
+            x_sc_va,
+            gu_pair_va,
+            out_pair_va,
+            f32_scratch_va,
+            f32_scratch_bytes,
+            1,
+            hidden_size,
+            inter_size,
+            2 * inter_size,
+            false,
+            false,
+            true,
+            pipe_opts,
+        );
+    }
+}
+
 fn measureRepackedExpertBytes(sf: *const st.SafetensorsFile, prefix: []const u8, rows: u32) !u64 {
     var nbuf: [256]u8 = undefined;
     const codes_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix})) orelse return error.MissingHi2V7Codes;
