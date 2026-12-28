@@ -1277,6 +1277,21 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
+    if (c.steer_file != null) {
+        try out.print("Error: --steer-file is not supported with PP={d}; omit it or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.spotlight_head_path != null) {
+        try out.print("Error: --spotlight-head is not supported with PP={d}; omit it or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
+        defer c.allocator.free(auto_sh);
+        try out.print("[hix2-pp] note: Spotlight head '{s}' is not loaded under PP={d}; use PP=1 for /v1/spotlight\n", .{ auto_sh, pp_w });
+        try out.flush();
+    }
     if (c.speculator_mode == .auto) {
         try out.print("[hix2-pp] note: --speculator auto falls back to speculator=none under PP={d}\n", .{pp_w});
         try out.flush();

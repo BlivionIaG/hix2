@@ -90,7 +90,7 @@ __device__ __forceinline__ bool pp_wait_doorbell(
         __builtin_amdgcn_s_sleep(1);
         if ((++poll_iter & 255u) != 0u) continue;
         if (abort_p != nullptr) {
-            const ab_seq = hix2_g_atomic_load_sys_u32(abort_p);
+            const uint32_t ab_seq = hix2_g_atomic_load_sys_u32(abort_p);
             if (ab_seq != 0u && !hix2_p2p_before(ab_seq, seq)) {
                 if (!hix2_p2p_before(hix2_g_atomic_load_sys_u32(flag_p), seq)) {
                     break;
@@ -189,7 +189,7 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
                 ? pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks, abort_p)
                 : false;
             if (aborted && args.local_arrive_va != 0ull) {
-                const cur_ab = hix2_g_atomic_load_sys_u32(&wake_p[32u + p]);
+                const uint32_t cur_ab = hix2_g_atomic_load_sys_u32(&wake_p[32u + p]);
                 if (cur_ab == 0u || hix2_p2p_before(cur_ab, args.seq)) {
                     hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
                 }
@@ -204,7 +204,7 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
                 if (args.local_flag_va != 0ull && pp_wait_doorbell(flag_p, args.seq, ps, args.wait_ticks, abort_p)) {
                     ab = 1u;
                     if (args.local_arrive_va != 0ull) {
-                        const cur_ab = hix2_g_atomic_load_sys_u32(&wake_p[32u + p]);
+                        const uint32_t cur_ab = hix2_g_atomic_load_sys_u32(&wake_p[32u + p]);
                         if (cur_ab == 0u || hix2_p2p_before(cur_ab, args.seq)) {
                             hix2_g_atomic_store_sys_u32(&wake_p[32u + p], args.seq);
                         }
@@ -216,7 +216,7 @@ void hix2_pp_wait_recv(Hix2PpHandoffArgs args) {
                 while (hix2_p2p_before(__hip_atomic_load(&wake_p[16u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT), args.seq)) {
                     if (++iter > 8u) __builtin_amdgcn_s_sleep(1);
                 }
-                const ab_val = __hip_atomic_load(&wake_p[32u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const uint32_t ab_val = __hip_atomic_load(&wake_p[32u + p], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 if (ab_val != 0u && !hix2_p2p_before(ab_val, args.seq)) {
                     ab = 1u;
                 }
