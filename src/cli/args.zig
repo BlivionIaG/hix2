@@ -25,6 +25,7 @@ pub const Command = enum {
     quality,
     @"init-config",
     music,
+    video,
 };
 
 pub const DecodeQosMode = enum {
@@ -106,6 +107,17 @@ pub const CliConfig = struct {
     music_seed: u64 = 0,
     music_scheduler: []const u8 = "euler",
     music_format: []const u8 = "pcm16",
+
+    // Media generation (video)
+    video_model_dir: ?[]const u8 = null,
+    video_prompt: ?[]const u8 = null,
+    video_out_path: ?[]const u8 = null,
+    video_steps_opt: ?u32 = null,
+    video_guidance_opt: ?f32 = null,
+    video_seed: u64 = 0,
+    video_scheduler: []const u8 = "euler",
+    video_codec: []const u8 = "y4m",
+    video_encode_backend: []const u8 = "auto",
 
     // Serve & memory budget
     serve_host: []const u8 = "0.0.0.0",
@@ -608,6 +620,7 @@ fn parseCommandToken(s: []const u8) ?Command {
     if (std.mem.eql(u8, s, "quality")) return .quality;
     if (std.mem.eql(u8, s, "init-config")) return .@"init-config";
     if (std.mem.eql(u8, s, "music")) return .music;
+    if (std.mem.eql(u8, s, "video")) return .video;
     return null;
 }
 
@@ -1209,6 +1222,74 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     return error.InvalidArgs;
                 }
             },
+            .video => {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--model")) {
+                    c.video_model_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--prompt")) {
+                    c.video_prompt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--out")) {
+                    c.video_out_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--steps")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const s = std.fmt.parseInt(u32, raw, 10) catch {
+                        try out.print("Error: invalid --steps value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (s == 0) return error.InvalidArgs;
+                    c.video_steps_opt = s;
+                } else if (std.mem.eql(u8, sp.flag, "--guidance")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const g = std.fmt.parseFloat(f32, raw) catch {
+                        try out.print("Error: invalid --guidance value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (!std.math.isFinite(g) or g < 0.0) return error.InvalidArgs;
+                    c.video_guidance_opt = g;
+                } else if (std.mem.eql(u8, sp.flag, "--seed")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.video_seed = std.fmt.parseInt(u64, raw, 10) catch {
+                        try out.print("Error: invalid --seed value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                } else if (std.mem.eql(u8, sp.flag, "--scheduler")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (!std.ascii.eqlIgnoreCase(raw, "euler") and !std.ascii.eqlIgnoreCase(raw, "heun")) {
+                        try out.print("Error: --scheduler must be euler or heun (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.video_scheduler = raw;
+                } else if (std.mem.eql(u8, sp.flag, "--codec")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const ok = std.ascii.eqlIgnoreCase(raw, "y4m") or
+                        std.ascii.eqlIgnoreCase(raw, "h264") or
+                        std.ascii.eqlIgnoreCase(raw, "hevc") or
+                        std.ascii.eqlIgnoreCase(raw, "av1") or
+                        std.ascii.eqlIgnoreCase(raw, "prores");
+                    if (!ok) {
+                        try out.print("Error: --codec must be y4m|h264|hevc|av1|prores (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.video_codec = raw;
+                } else if (std.mem.eql(u8, sp.flag, "--encode-backend")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const ok = std.ascii.eqlIgnoreCase(raw, "auto") or
+                        std.ascii.eqlIgnoreCase(raw, "vcn_enc") or
+                        std.ascii.eqlIgnoreCase(raw, "videotoolbox") or
+                        std.ascii.eqlIgnoreCase(raw, "builtin_y4m_wav");
+                    if (!ok) {
+                        try out.print("Error: --encode-backend must be auto|vcn_enc|videotoolbox|builtin_y4m_wav (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.video_encode_backend = raw;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown video option: {s} (use hix2 video --help)\n", .{arg});
+                    return error.InvalidArgs;
+                } else {
+                    try out.print("Unexpected video argument: {s}\n", .{arg});
+                    return error.InvalidArgs;
+                }
+            },
         }
     }
 
@@ -1239,6 +1320,20 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             }
             if (c.music_out_path == null or c.music_out_path.?.len == 0) {
                 try out.print("Error: 'hix2 music' requires --out <output.wav> (use hix2 music --help)\n", .{});
+                return error.InvalidArgs;
+            }
+        },
+        .video => {
+            if (c.video_model_dir == null or c.video_model_dir.?.len == 0) {
+                try out.print("Error: 'hix2 video' requires --model <model-dir> (use hix2 video --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.video_prompt == null or std.mem.trim(u8, c.video_prompt.?, " \t\r\n").len == 0) {
+                try out.print("Error: 'hix2 video' requires --prompt <text> (use hix2 video --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.video_out_path == null or c.video_out_path.?.len == 0) {
+                try out.print("Error: 'hix2 video' requires --out <output.y4m> (use hix2 video --help)\n", .{});
                 return error.InvalidArgs;
             }
         },
@@ -1493,6 +1588,25 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --seed <u64>                      RNG seed (default: 0)
             \\  --scheduler <euler|heun>          ODE scheduler (default: euler)
             \\  --format <pcm16|f32>              WAV sample format (default: pcm16)
+            \\  -h, --help                        Show this help message
+            \\
+        , .{}),
+        .video => try out.print(
+            \\Usage: hix2 video --model <dir> --prompt <text> --out <output.y4m> [options]
+            \\
+            \\Required:
+            \\  --model <dir>                     Directory containing config.json + model.safetensors
+            \\  --prompt <text>                   Text prompt for video generation
+            \\  --out <output.y4m>                Output video file path
+            \\
+            \\Options:
+            \\  --steps <n>                       Denoising steps override
+            \\  --guidance <f>                    Classifier-free guidance scale override
+            \\  --seed <u64>                      RNG seed (default: 0)
+            \\  --scheduler <euler|heun>          ODE scheduler (default: euler)
+            \\  --codec <y4m|h264|hevc|av1|prores> Output codec (default: y4m)
+            \\  --encode-backend <auto|vcn_enc|videotoolbox|builtin_y4m_wav>
+            \\                                    Encode backend (default: auto; fails closed if unavailable)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -2879,6 +2993,40 @@ test "hix2 music CLI parsing and validation" {
         &.{ "music", "--model", "m", "--prompt", "x" },
         &.{ "music", "--model", "m", "--prompt", "x", "--out", "o.wav", "--scheduler", "ddim" },
         &.{ "music", "--model", "m", "--prompt", "x", "--out", "o.wav", "--duration", "-1" },
+    };
+    for (bad) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "hix2 video CLI parsing and validation" {
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "video", "--model", "/tmp/h3", "--prompt", "drone over fjord", "--out", "/tmp/out.y4m",
+            "--steps", "4", "--guidance", "3.0", "--seed", "77",
+            "--scheduler", "heun", "--codec", "hevc", "--encode-backend", "vcn_enc",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.video, c.command);
+        try std.testing.expectEqualStrings("/tmp/h3", c.video_model_dir.?);
+        try std.testing.expectEqualStrings("drone over fjord", c.video_prompt.?);
+        try std.testing.expectEqualStrings("/tmp/out.y4m", c.video_out_path.?);
+        try std.testing.expectEqualStrings("hevc", c.video_codec);
+        try std.testing.expectEqualStrings("vcn_enc", c.video_encode_backend);
+    }
+    const bad = [_][]const []const u8{
+        &.{ "video", "--prompt", "x", "--out", "o.y4m" },
+        &.{ "video", "--model", "m", "--out", "o.y4m" },
+        &.{ "video", "--model", "m", "--prompt", "x" },
+        &.{ "video", "--model", "m", "--prompt", "x", "--out", "o.y4m", "--codec", "vp9" },
+        &.{ "video", "--model", "m", "--prompt", "x", "--out", "o.y4m", "--encode-backend", "nvenc" },
     };
     for (bad) |argv| {
         var c = CliConfig{};
