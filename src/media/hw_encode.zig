@@ -3,7 +3,7 @@
 //! Backends:
 //!   - `vcn_enc`: AMD RDNA VCN hardware video encoder (Linux, mapped from `src/hal/vcn.zig:VcnProbeInfo`).
 //!   - `videotoolbox`: Apple Silicon Media Engine `VTCompressionSession` (macOS, paired with `src/hal/metal_media.zig`).
-//!   - `builtin_y4m_wav`: Zero-dependency lossless fallback encoder (`YUV4MPEG2` video + `RIFF/WAVE` audio).
+//!   - `builtin_y4m_wav`: Zero-dependency fallback encoder (`YUV4MPEG2` 4:2:0 video — lossless for `yuv420p`/`nv12`, lossy BT.601 4:2:0 subsampling for `rgb24` — + lossless `RIFF/WAVE` audio).
 //!
 //! Guarantees fail-closed semantics: explicitly requesting an unavailable hardware backend or
 //! unsupported codec returns an explicit error instead of silently downgrading.
@@ -215,7 +215,7 @@ pub fn selectBackend(
         return req;
     }
 
-    // Auto selection prefers hardware backends for video, falling back to lossless Y4M/WAV.
+    // Auto selection prefers hardware backends for video, falling back to Y4M/WAV (lossy 4:2:0 for rgb24).
     const order = [_]EncodeBackend{ .vcn_enc, .videotoolbox, .builtin_y4m_wav };
     for (order) |cand| {
         const c = findCapabilities(caps, cand) orelse continue;
@@ -232,7 +232,7 @@ pub fn selectBackend(
 }
 
 // ---------------------------------------------------------------------------
-// Zero-dep lossless Y4M (YUV4MPEG2 4:2:0) video encoder & parser
+// Zero-dep Y4M (YUV4MPEG2 4:2:0) video encoder & parser (lossless for yuv420p/nv12; lossy 4:2:0 subsampling for rgb24)
 // ---------------------------------------------------------------------------
 
 pub const Y4mConfig = struct {

@@ -426,7 +426,7 @@ test "AceMusicPipeline end-to-end synthetic WAV generation (Euler, Heun, CFG, de
     try std.testing.expect(delta > 1e-4);
 
     try std.testing.expectError(Error.InvalidConfig, pipe.latentsToPcmAlloc(allocator, &.{}, 0, 0.25));
-    try std.testing.expectError(cfg_mod.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, -1.0));
-    try std.testing.expectError(cfg_mod.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, std.math.nan(f32)));
-    try std.testing.expectError(cfg_mod.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, pipe.cfg.max_duration_sec + 1.0));
+    try std.testing.expectError(config.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, -1.0));
+    try std.testing.expectError(config.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, std.math.nan(f32)));
+    try std.testing.expectError(config.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, pipe.cfg.max_duration_sec + 1.0));
 }
