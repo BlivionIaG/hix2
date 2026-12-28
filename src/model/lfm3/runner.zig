@@ -1593,7 +1593,63 @@ pub const Runner = struct {
             },
             .gemm_bm16, .gemm_bm32, .gemm_bm64, .gemm_bm64_bn128 => {
                 var did_twopass = false;
-                if ((route == .gemm_bm64 or route == .gemm_bm64_bn128) and self.k.fitq2.has_twopass) {
+                if (self.k.fitq2.has_metal_nax_twopass and m_tokens >= fitq2_twopass.METAL_NAX_MIN_M) {
+                    if (self.k.fitq2.forCodeDecodeToI8(fd.code)) |dec_kern| {
+                        if (fitq2_twopass.planMetalTwoPass(.{
+                            .min_m = fitq2_twopass.METAL_NAX_MIN_M,
+                            .min_code = abi.HIX2_FITQ_CODE_FQ0P5,
+                            .m_tokens = m_tokens,
+                            .r_total = fd.r_total,
+                            .k_total = fd.k_cols,
+                            .out_stride = out_stride,
+                            .code = fd.code,
+                            .rot_out = fd.rot_out,
+                            .apply_unrot = !skip_unrot and fd.rot_out > 1,
+                            .unit_bits = fd.pad[0],
+                            .eff_scale_va = fd.eff_scale_va,
+                            .out_signs_va = fd.out_signs_va,
+                            .scratch_bytes = gemm_partial_bytes,
+                        })) |tp| {
+                            const da = abi.Hix2Fitq2DecodeToI8Args{
+                                .desc_va = fm.desc_va,
+                                .out_i8_va = self.gemm_partial,
+                                .r0 = 0,
+                                .ns = tp.r_total,
+                                .n_kt = tp.n_kt,
+                                ._pad = 0,
+                            };
+                            try self.submit(dec_kern, .{ fitq2_twopass.metalDecodeGridX(tp.n_kt), fitq2_twopass.metalDecodeGridY(tp.r_total), 1 }, .{ 128, 1, 1 }, &da);
+                            const use_bm64 = fitq2_twopass.metalUseBm64(m_tokens);
+                            const p2_k = if (use_bm64)
+                                self.k.fitq2.pf_nax_i8_bm64_bn128
+                            else if (tp.fuse_unrot)
+                                self.k.fitq2.pf_nax_i8_bm32_bn128_unrot
+                            else
+                                self.k.fitq2.pf_nax_i8_bm32_bn128;
+                            const p2_nt: u32 = if (use_bm64) 256 else 128;
+                            const mm2 = abi.Hix2FitqGemmA8Args{
+                                .x_i8_va = self.fitq2_x_i8,
+                                .x_sc_va = self.fitq2_x_sc,
+                                .x_sum_va = self.fitq2_x_sum,
+                                .sorted_ids_va = self.gemm_partial,
+                                .cta_info_va = 0,
+                                .num_ctas_va = 0,
+                                .descs_va = fm.desc_va,
+                                .out_va = out_va,
+                                .pairs = m_tokens,
+                                .x_src_div = 1,
+                                .out_stride = out_stride,
+                                .expert_mod = 1,
+                                .out_f32 = @intFromBool(out_f32),
+                                .split_k = if (tp.fuse_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                            };
+                            try self.submit(p2_k, .{ fitq2_twopass.metalGemmGridX(m_tokens), fitq2_twopass.metalGemmGridY(tp.r_total), 1 }, .{ p2_nt, 1, 1 }, &mm2);
+                            fused_unrot = tp.fuse_unrot;
+                            did_twopass = true;
+                        }
+                    }
+                }
+                if (!did_twopass and (route == .gemm_bm64 or route == .gemm_bm64_bn128) and self.k.fitq2.has_twopass) {
                     if (self.k.fitq2.forCodeDecodeToI8(fd.code)) |dec_kern| {
                         if (fitq2_twopass.planTwoPass(.{
                             .min_m = fitq2_twopass.DEFAULT_MIN_M,

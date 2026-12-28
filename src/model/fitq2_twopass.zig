@@ -13,6 +13,8 @@ const std = @import("std");
 const abi = @import("abi");
 
 pub const DEFAULT_MIN_M: u32 = 1024;
+pub const METAL_NAX_MIN_M: u32 = 32;
+pub const METAL_NAX_BM64_MIN_M: u32 = 64;
 pub const MAX_SPLIT_K: u32 = 8;
 pub const TARGET_MIN_CTAS: u32 = 48;
 
@@ -192,6 +194,63 @@ pub fn gemmGridY(ns: u32) u32 {
     return divCeilU32(ns, 128);
 }
 
+/// Plans Metal 4 NAX two-pass (`decode_to_i8` -> `pf_nax_i8_bm{32,64}_bn128`).
+/// Metal Pass 2 reads the full decoded matrix `W_i8[r_total, K]` with `split_k = 1`,
+/// so this engages only when `alignUp256(r_total * K) <= scratch_bytes`.
+pub fn planMetalTwoPass(in: PlanInput) ?TwoPassPlan {
+    if (!in.enabled) return null;
+    const threshold = @max(@as(u32, 1), in.min_m);
+    if (in.m_tokens < threshold) return null;
+    if (in.m_tokens == 0 or in.r_total == 0 or in.k_total == 0) return null;
+    if ((in.r_total & 15) != 0 or (in.k_total & 127) != 0) return null;
+    if (in.eff_scale_va == 0) return null;
+    if (in.code < in.min_code) return null;
+    const shift_c = shiftCForCode(in.code) orelse return null;
+    const unit: f32 = @bitCast(in.unit_bits);
+
+    const w_i8_bytes = alignUp256(@as(u64, in.r_total) * @as(u64, in.k_total));
+    if (w_i8_bytes > in.scratch_bytes) return null;
+
+    const fuse_unrot = in.apply_unrot and in.rot_out == 128 and
+        (in.r_total & 127) == 0 and (in.out_stride & 3) == 0;
+
+    return .{
+        .r_total = in.r_total,
+        .k_total = in.k_total,
+        .n_kt = in.k_total / 16,
+        .n_chunk = in.r_total,
+        .split_k = 1,
+        .shift_c = shift_c,
+        .unit = unit,
+        .fuse_unrot = fuse_unrot,
+        .w_i8_bytes = w_i8_bytes,
+        .partial_off_bytes = w_i8_bytes,
+        .partial_bytes = 0,
+        .total_scratch_bytes = w_i8_bytes,
+    };
+}
+
+pub fn metalDecodeGridX(n_kt: u32) u32 {
+    return divCeilU32(n_kt, 2);
+}
+
+pub fn metalDecodeGridY(ns: u32) u32 {
+    return divCeilU32(ns, 64);
+}
+
+pub fn metalUseBm64(m_tokens: u32) bool {
+    return m_tokens >= METAL_NAX_BM64_MIN_M;
+}
+
+pub fn metalGemmGridX(m_tokens: u32) u32 {
+    const bm: u32 = if (metalUseBm64(m_tokens)) 64 else 32;
+    return divCeilU32(m_tokens, bm);
+}
+
+pub fn metalGemmGridY(ns: u32) u32 {
+    return divCeilU32(ns, 128);
+}
+
 test "fitq2_twopass: shiftCForCode covers all 15 packed codes and skips plain8" {
     try std.testing.expectEqual(@as(?f32, -1.5), shiftCForCode(abi.HIX2_FITQ_CODE_FQ0P5));
     try std.testing.expectEqual(@as(?f32, -1.0), shiftCForCode(abi.HIX2_FITQ_CODE_FQ0P75));
@@ -261,4 +320,27 @@ test "fitq2_twopass: crossover, chunking, split_k, and offset helpers" {
     try std.testing.expectEqual(@as(u32, 64), decodeGridX(128, 128));
     try std.testing.expectEqual(@as(u32, 16), gemmGridX(1024));
     try std.testing.expectEqual(@as(u32, 32), gemmGridY(4096));
+
+    // Metal 4 NAX two-pass planner checks
+    var m_in = base;
+    m_in.min_m = METAL_NAX_MIN_M;
+    m_in.min_code = abi.HIX2_FITQ_CODE_FQ0P5;
+    m_in.code = abi.HIX2_FITQ_CODE_FQ3P5;
+    m_in.m_tokens = 32;
+    const mp32 = planMetalTwoPass(m_in).?;
+    try std.testing.expectEqual(@as(u32, 4096), mp32.n_chunk);
+    try std.testing.expectEqual(@as(u32, 1), mp32.split_k);
+    try std.testing.expect(mp32.canFuseUnrot());
+    try std.testing.expect(!metalUseBm64(32));
+    try std.testing.expect(metalUseBm64(64));
+    try std.testing.expectEqual(@as(u32, 64), metalDecodeGridX(128));
+    try std.testing.expectEqual(@as(u32, 64), metalDecodeGridY(4096));
+    try std.testing.expectEqual(@as(u32, 1), metalGemmGridX(32));
+    try std.testing.expectEqual(@as(u32, 1), metalGemmGridX(64));
+    try std.testing.expectEqual(@as(u32, 32), metalGemmGridY(4096));
+    m_in.m_tokens = 31;
+    try std.testing.expect(planMetalTwoPass(m_in) == null);
+    m_in.m_tokens = 64;
+    m_in.scratch_bytes = 4 * 1024 * 1024;
+    try std.testing.expect(planMetalTwoPass(m_in) == null);
 }

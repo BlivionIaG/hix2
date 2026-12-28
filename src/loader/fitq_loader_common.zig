@@ -1307,6 +1307,7 @@ pub const Fitq2Kernels = struct {
     loaded: bool = false,
     has_v4_split: bool = false,
     has_twopass: bool = false,
+    has_metal_nax_twopass: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128_dual: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1316,6 +1317,9 @@ pub const Fitq2Kernels = struct {
     splitk_reduce_unrot: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     i8_gemm_a8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     i8_gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    pf_nax_i8_bm32_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    pf_nax_i8_bm32_bn128_unrot: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    pf_nax_i8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     v4_lo: Fitq2CodeKernels = .{},
     v4_hi: Fitq2CodeKernels = .{},
     by_code: [16]Fitq2CodeKernels = std.mem.zeroes([16]Fitq2CodeKernels),
@@ -1427,6 +1431,16 @@ pub const Fitq2Kernels = struct {
                 fk.i8_gemm_a8_bm64_bn128 = p2;
                 fk.i8_gemm_a8_bm64_bn128_splitk = p2_sk;
                 fk.has_twopass = true;
+            } else |_| {}
+        } else |_| {}
+        if (device.getKernel(mod, "hix2_fitq2_pf_nax_i8_bm32_bn128")) |n32| {
+            if (device.getKernel(mod, "hix2_fitq2_pf_nax_i8_bm32_bn128_unrot")) |n32u| {
+                if (device.getKernel(mod, "hix2_fitq2_pf_nax_i8_bm64_bn128")) |n64| {
+                    fk.pf_nax_i8_bm32_bn128 = n32;
+                    fk.pf_nax_i8_bm32_bn128_unrot = n32u;
+                    fk.pf_nax_i8_bm64_bn128 = n64;
+                    fk.has_metal_nax_twopass = true;
+                } else |_| {}
             } else |_| {}
         } else |_| {}
         return fk;

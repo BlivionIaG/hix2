@@ -1123,8 +1123,14 @@ fn submitFitq2TwoPassDecodeChunk(
         .n_kt = plan.n_kt,
         ._pad = 0,
     };
-    const gx = fitq2_twopass.decodeGridX(ns, plan.n_kt);
-    try self.device.submitKernelEx(rk.q, dec_kern, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, opts);
+    if (rk.k.fitq2.has_metal_nax_twopass) {
+        const gx = fitq2_twopass.metalDecodeGridX(plan.n_kt);
+        const gy = fitq2_twopass.metalDecodeGridY(ns);
+        try self.device.submitKernelEx(rk.q, dec_kern, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, opts);
+    } else {
+        const gx = fitq2_twopass.decodeGridX(ns, plan.n_kt);
+        try self.device.submitKernelEx(rk.q, dec_kern, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, opts);
+    }
 }
 
 fn submitFitq2TwoPassGemmChunk(
@@ -1141,6 +1147,43 @@ fn submitFitq2TwoPassGemmChunk(
     const ns = fitq2_twopass.chunkRowCount(plan, r0);
     const sk = plan.split_k;
     const fuse_unrot = plan.canFuseUnrot();
+    if (rk.k.fitq2.has_metal_nax_twopass) {
+        const use_bm64 = fitq2_twopass.metalUseBm64(m_tokens);
+        const kern = if (use_bm64)
+            rk.k.fitq2.pf_nax_i8_bm64_bn128
+        else if (fuse_unrot)
+            rk.k.fitq2.pf_nax_i8_bm32_bn128_unrot
+        else
+            rk.k.fitq2.pf_nax_i8_bm32_bn128;
+        const nt: u32 = if (use_bm64) 256 else 128;
+        const mm_args = abi.Hix2FitqGemmA8Args{
+            .x_i8_va = op.x_i8_va,
+            .x_sc_va = op.x_sc_va,
+            .x_sum_va = op.x_sum_va,
+            .sorted_ids_va = slot_va,
+            .cta_info_va = 0,
+            .num_ctas_va = 0,
+            .descs_va = op.vh.descs.va,
+            .out_va = op.out_va,
+            .pairs = m_tokens,
+            .x_src_div = 1,
+            .out_stride = op.out_stride,
+            .expert_mod = 1,
+            .out_f32 = @intFromBool(op.out_f32),
+            .split_k = if (fuse_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+        };
+        try self.device.submitKernelEx(
+            rk.q,
+            kern,
+            .{ fitq2_twopass.metalGemmGridX(m_tokens), fitq2_twopass.metalGemmGridY(ns), 1 },
+            .{ nt, 1, 1 },
+            0,
+            std.mem.asBytes(&mm_args),
+            null,
+            opts,
+        );
+        return;
+    }
     const out_va = if (sk > 1)
         slot_va + plan.partial_off_bytes
     else
@@ -1276,7 +1319,32 @@ pub fn submitV5DenseMatmulGroupUnrot(
     const tp_enabled = if (@hasField(SelfT, "twopass_pf_enabled")) self.twopass_pf_enabled else false;
     const tp_min_m: u32 = if (@hasField(SelfT, "twopass_pf_min_m")) self.twopass_pf_min_m else hi2_v6_twopass.DEFAULT_MIN_M;
 
-    if (m_tokens >= fitq2_twopass.DEFAULT_MIN_M and rk.k.fitq2.has_twopass) {
+    if (rk.k.fitq2.has_metal_nax_twopass and m_tokens >= fitq2_twopass.METAL_NAX_MIN_M) {
+        for (ops, 0..) |op, i| {
+            if (op.vh.isFitq2() and op.vh.num_slices == 1) {
+                const fd0 = op.vh.fitq_desc0;
+                if (rk.k.fitq2.forCodeDecodeToI8(fd0.code) != null) {
+                    fq2_tp_plans[i] = fitq2_twopass.planMetalTwoPass(.{
+                        .enabled = true,
+                        .min_m = fitq2_twopass.METAL_NAX_MIN_M,
+                        .min_code = abi.HIX2_FITQ_CODE_FQ0P5,
+                        .m_tokens = m_tokens,
+                        .r_total = fd0.r_total,
+                        .k_total = fd0.k_cols,
+                        .out_stride = op.out_stride,
+                        .code = fd0.code,
+                        .rot_out = fd0.rot_out,
+                        .apply_unrot = op.apply_unrot,
+                        .unit_bits = fd0.pad[0],
+                        .eff_scale_va = fd0.eff_scale_va,
+                        .out_signs_va = fd0.out_signs_va,
+                        .scratch_bytes = rk.scratch.v5_splitk_partials[i].size,
+                    });
+                    if (fq2_tp_plans[i] != null) any_fq2_twopass = true;
+                }
+            }
+        }
+    } else if (m_tokens >= fitq2_twopass.DEFAULT_MIN_M and rk.k.fitq2.has_twopass) {
         for (ops, 0..) |op, i| {
             if (op.vh.isFitq2() and op.vh.num_slices == 1) {
                 const fd0 = op.vh.fitq_desc0;
