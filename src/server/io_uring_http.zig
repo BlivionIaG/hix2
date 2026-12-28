@@ -5345,6 +5345,15 @@ fn buildAudioGenerationsResponse(
     };
     var res = audio_api.handleAudioGeneration(allocator, pipe, req_body, default_model) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        audio_api.Error.ModelNotFound => {
+            const err_body = try api.formatApiErrorJson(allocator, "model_not_found", "requested audio model is not served by this instance");
+            defer allocator.free(err_body);
+            return .{
+                .resp = try formatHttpJsonResponse(allocator, "404 Not Found", err_body, false),
+                .status_code = 404,
+                .close_conn = true,
+            };
+        },
         audio_api.Error.InvalidJsonBody,
         audio_api.Error.InvalidRequestField,
         ace_music.config.Error.InvalidAceMusicConfig,
@@ -5439,6 +5448,12 @@ test "buildAudioGenerationsResponse dispatches loaded ACE pipeline and returns 5
     const r400_dur = try buildAudioGenerationsResponse(allocator, &pipe, "ace-music-v1-flash", "{\"prompt\":\"hi\",\"duration_sec\":99.0}", true);
     defer allocator.free(r400_dur.resp);
     try std.testing.expectEqual(@as(u16, 400), r400_dur.status_code);
+
+    const r404_model = try buildAudioGenerationsResponse(allocator, &pipe, "ace-music-v1-flash", "{\"model\":\"wrong-model\",\"prompt\":\"hi\",\"duration_sec\":0.1}", true);
+    defer allocator.free(r404_model.resp);
+    try std.testing.expectEqual(@as(u16, 404), r404_model.status_code);
+    try std.testing.expect(std.mem.startsWith(u8, r404_model.resp, "HTTP/1.1 404 Not Found\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, r404_model.resp, "model_not_found") != null);
 }
 
 test "IoUringHttpServer dispatches POST /v1/audio/generations asynchronously while serving /health" {

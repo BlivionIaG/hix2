@@ -7,6 +7,7 @@ const ace_music = @import("../model/ace_music/mod.zig");
 pub const Error = error{
     InvalidJsonBody,
     InvalidRequestField,
+    ModelNotFound,
     OutOfMemory,
 };
 
@@ -74,9 +75,13 @@ pub fn parseAudioGenRequest(
         return Error.InvalidRequestField;
     }
 
-    const model_str = if (obj.get("model")) |m| blk: {
-        if (m != .string or m.string.len == 0) return Error.InvalidRequestField;
-        break :blk m.string;
+    const model_str = if (obj.get("model")) |m| switch (m) {
+        .null => default_model,
+        .string => |s| blk: {
+            if (s.len == 0) break :blk default_model;
+            break :blk s;
+        },
+        else => return Error.InvalidRequestField,
     } else default_model;
 
     var duration_sec: f32 = 1.0;
@@ -154,6 +159,10 @@ pub fn handleAudioGeneration(
 ) !AudioGenResult {
     var req = try parseAudioGenRequest(allocator, body, default_model);
     defer req.deinit();
+
+    if (default_model.len > 0 and !std.mem.eql(u8, req.model, default_model)) {
+        return Error.ModelNotFound;
+    }
 
     const text_emb = try ace_music.loader.textToEmbedAlloc(allocator, req.prompt, pipe.cfg.text_embed_dim);
     defer allocator.free(text_emb);
@@ -260,6 +269,33 @@ test "handleAudioGeneration end-to-end returns valid HTTP audio/wav response" {
         "ace-music-v1-flash",
     );
     defer res.deinit(allocator);
+
+    // Explicit matching model succeeds; null defaults cleanly; unserved model returns ModelNotFound.
+    var res_match = try handleAudioGeneration(
+        allocator,
+        &pipe,
+        "{\"model\":\"ace-music-v1-flash\",\"prompt\":\"chord\",\"duration_sec\":0.1}",
+        "ace-music-v1-flash",
+    );
+    defer res_match.deinit(allocator);
+
+    var res_null = try handleAudioGeneration(
+        allocator,
+        &pipe,
+        "{\"model\":null,\"prompt\":\"chord\",\"duration_sec\":0.1}",
+        "ace-music-v1-flash",
+    );
+    defer res_null.deinit(allocator);
+
+    try std.testing.expectError(
+        Error.ModelNotFound,
+        handleAudioGeneration(
+            allocator,
+            &pipe,
+            "{\"model\":\"other-model\",\"prompt\":\"chord\",\"duration_sec\":0.1}",
+            "ace-music-v1-flash",
+        ),
+    );
 
     const info = try ace_music.wav.parseWav(res.wav_bytes);
     try std.testing.expectEqual(ace_music.wav.SampleFormat.pcm16, info.format);
