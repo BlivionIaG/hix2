@@ -2025,13 +2025,13 @@ pub fn dispatchMoePrefill(
 
     var unrot_barriered = false;
     if (lay_meta.w1_or_w13.max_rot_out > 1) {
-        try dispatchUnrotOut(device, q, fk, sc.gu_va, 0, w1_or_w13_va, sc.sorted_ids_va, pairs, r1_out, lay_meta.w1_or_w13.max_rot_out, 2 * inter_local, expert_mod, false, q_pipe);
+        try dispatchUnrotOut(device, q, fk, sc.gu_va, 0, w1_or_w13_va, rids_va, pairs, r1_out, lay_meta.w1_or_w13.max_rot_out, 2 * inter_local, expert_mod, false, q_pipe);
         unrot_barriered = true;
     }
     if (has_split_w3) {
         const m3 = lay_meta.w3 orelse lay_meta.w1_or_w13;
         if (m3.max_rot_out > 1) {
-            try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, sc.sorted_ids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, if (unrot_barriered) q_par else q_pipe);
+            try dispatchUnrotOut(device, q, fk, sc.gu_va + @as(u64, inter_local) * @sizeOf(u16), 0, w3_va, rids_va, pairs, inter_local, m3.max_rot_out, 2 * inter_local, expert_mod, false, if (unrot_barriered) q_par else q_pipe);
         }
     }
 
@@ -2063,7 +2063,7 @@ pub fn dispatchMoePrefill(
     try device.submitKernelEx(q, kern2, .{ max_ctas, gy2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
 
     if (lay_meta.w2.max_rot_out > 1) {
-        try dispatchUnrotOut(device, q, fk, sc.exp_out_va, 0, w2_va, sc.sorted_ids_va, pairs, h_dim, lay_meta.w2.max_rot_out, h_dim, expert_mod, false, q_pipe);
+        try dispatchUnrotOut(device, q, fk, sc.exp_out_va, 0, w2_va, rids_va, pairs, h_dim, lay_meta.w2.max_rot_out, h_dim, expert_mod, false, q_pipe);
     }
 }
 
@@ -3360,6 +3360,10 @@ test "inkling2 fitq2_loader: runtime dense/MoE prefill + grouped decode dispatch
     try std.testing.expectEqual(@as(u64, 0x2041), mock.launches.items[3].symbol_ptr); // w3 bm16
     try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[4].symbol_ptr); // unrot w1
     try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[5].symbol_ptr); // unrot w3
+    const u1a: *const abi.Hix2FitqUnrotOutArgs = @ptrCast(@alignCast(&mock.launches.items[4].args_buf));
+    const u3a: *const abi.Hix2FitqUnrotOutArgs = @ptrCast(@alignCast(&mock.launches.items[5].args_buf));
+    try std.testing.expectEqual(@as(u64, 0xE100), u1a.eids_va);
+    try std.testing.expectEqual(@as(u64, 0xE100), u3a.eids_va);
     try std.testing.expectEqual(@as(u64, 0x9002), mock.launches.items[6].symbol_ptr); // softcapped swiglu
     const SwiArgs = extern struct { gu: u64, out: u64, nr: u32, inter: u32, gcap: f32, ucap: f32 };
     const swa: *const SwiArgs = @ptrCast(@alignCast(&mock.launches.items[6].args_buf));
@@ -3367,7 +3371,9 @@ test "inkling2 fitq2_loader: runtime dense/MoE prefill + grouped decode dispatch
     try std.testing.expectEqual(@as(f32, 25.0), swa.ucap);
     try std.testing.expectEqual(@as(u64, 0x1001), mock.launches.items[7].symbol_ptr); // quant w2
     try std.testing.expectEqual(@as(u64, 0x3041), mock.launches.items[8].symbol_ptr); // w2 bm16
-    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[9].symbol_ptr); // unrot w2? wait: 10 launches!
+    try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[9].symbol_ptr); // unrot w2
+    const u2a: *const abi.Hix2FitqUnrotOutArgs = @ptrCast(@alignCast(&mock.launches.items[9].args_buf));
+    try std.testing.expectEqual(@as(u64, 0xE100), u2a.eids_va);
     // Check exact count: sort(0), q1(1), w1(2), w3(3), u1(4), u3(5), swi(6), q2(7), w2(8), u2(9)
 
     // 4. Grouped decode MoE (m=4 uses gemv_a8_grouped_m4 + x_is_pid=0 for w1/w3, x_is_pid=1 for w2)
