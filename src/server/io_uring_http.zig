@@ -1077,6 +1077,8 @@ pub const IoUringHttpServer = struct {
         }
         switch (err) {
             error.InvalidJsonBody,
+            error.InvalidSchema,
+            error.SchemaTooComplex,
             error.InvalidPrompt,
             error.InvalidPromptLength,
             error.InvalidArgs,
@@ -5195,6 +5197,26 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
             if (std.mem.indexOf(u8, r3, "\"type\":\"thinking\",\"thinking\":\"check\"") == null) return;
             if (std.mem.indexOf(u8, r3, "\"type\":\"text\",\"text\":\"Run.\"") == null) return;
             if (std.mem.indexOf(u8, r3, "\"command\":\"uname -a\"") == null) return;
+
+            // 5. OpenAI /v1/chat/completions response_format json_object & json_schema + 400 rejection
+            const rf_obj = "{\"model\":\"qwen4-test\",\"stream\":false,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"json\"}]}";
+            const req4 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ rf_obj.len, rf_obj }) catch return;
+            defer pa.free(req4);
+            const r4 = tcpExchange(pa, c.port, req4, "HTTP/1.1 200 OK") catch return;
+            defer pa.free(r4);
+
+            const rf_schema = "{\"model\":\"qwen4-test\",\"stream\":false,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"ans\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"bool\"}]}";
+            const req5 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ rf_schema.len, rf_schema }) catch return;
+            defer pa.free(req5);
+            const r5 = tcpExchange(pa, c.port, req5, "HTTP/1.1 200 OK") catch return;
+            defer pa.free(r5);
+
+            const rf_bad = "{\"model\":\"qwen4-test\",\"stream\":false,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bad\",\"schema\":{\"type\":\"string\",\"minLength\":3}}},\"messages\":[{\"role\":\"user\",\"content\":\"bad\"}]}";
+            const req6 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ rf_bad.len, rf_bad }) catch return;
+            defer pa.free(req6);
+            const r6 = tcpExchange(pa, c.port, req6, "HTTP/1.1 400 Bad Request") catch return;
+            defer pa.free(r6);
+            if (std.mem.indexOf(u8, r6, "InvalidSchema") == null) return;
 
             c.ok.store(true, .release);
         }
