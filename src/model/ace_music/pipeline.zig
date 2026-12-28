@@ -32,6 +32,7 @@ pub const AceMusicWeights = struct {
     time_mlp: dit.timestep.TimestepMlp,
     text_proj: dit.timestep.Linear,
     patch_in: dit.timestep.Linear,
+    final_adaln: dit.timestep.Linear,
     patch_out: dit.timestep.Linear,
     blocks: []const dit.block.DitBlockWeights,
 };
@@ -47,6 +48,8 @@ pub const AceMusicPipeline = struct {
         if (weights.blocks.len != cfg.num_hidden_layers) return Error.InvalidConfig;
         if (weights.text_proj.in_dim != cfg.text_embed_dim or weights.text_proj.out_dim != h) return Error.InvalidConfig;
         if (weights.patch_in.in_dim != pd or weights.patch_in.out_dim != h) return Error.InvalidConfig;
+        if (weights.final_adaln.in_dim != h or weights.final_adaln.out_dim != 2 * h) return Error.InvalidConfig;
+        try weights.final_adaln.validate();
         if (weights.patch_out.in_dim != h or weights.patch_out.out_dim != pd) return Error.InvalidConfig;
         try weights.time_mlp.validate();
         if (weights.time_mlp.fc2.out_dim != h) return Error.InvalidConfig;
@@ -126,6 +129,17 @@ pub const AceMusicPipeline = struct {
             cur = nxt;
             nxt = tmp;
         }
+
+        // Apply validated final AdaLN modulation (LayerNorm + Linear(SiLU(cond)) -> shift/scale)
+        // before projecting patches back to latent space.
+        const cond_silu = try allocator.alloc(f32, h);
+        defer allocator.free(cond_silu);
+        for (cond, 0..) |v, i| cond_silu[i] = dit.timestep.silu(v);
+        const final_mod = try allocator.alloc(f32, 2 * h);
+        defer allocator.free(final_mod);
+        try self.weights.final_adaln.forward(cond_silu, final_mod);
+        try dit.adaln.layerNormNoAffine(cur, nxt, h, self.cfg.norm_eps);
+        try dit.adaln.applyModulate(nxt, final_mod[0..h], final_mod[h .. 2 * h], cur);
 
         for (0..num_patches) |p| {
             try self.weights.patch_out.forward(
@@ -314,6 +328,7 @@ test "AceMusicPipeline end-to-end synthetic WAV generation (Euler, Heun, CFG, de
     var t_w2: [8 * 8]f32 = undefined;
     var text_w: [8 * 4]f32 = undefined;
     var pin_w: [8 * 8]f32 = undefined;
+    var final_adaln_w: [2 * 8 * 8]f32 = undefined;
     var pout_w: [8 * 8]f32 = undefined;
     var adaln_w: [6 * 8 * 8]f32 = undefined;
     var wqkv: [3 * 8 * 8]f32 = undefined;
@@ -327,6 +342,7 @@ test "AceMusicPipeline end-to-end synthetic WAV generation (Euler, Heun, CFG, de
     fillPrng(&rng, &t_w2, 0.1);
     fillPrng(&rng, &text_w, 0.15);
     fillPrng(&rng, &pin_w, 0.15);
+    fillPrng(&rng, &final_adaln_w, 0.15);
     fillPrng(&rng, &pout_w, 0.15);
     fillPrng(&rng, &adaln_w, 0.15);
     fillPrng(&rng, &wqkv, 0.15);
@@ -351,6 +367,7 @@ test "AceMusicPipeline end-to-end synthetic WAV generation (Euler, Heun, CFG, de
         },
         .text_proj = .{ .in_dim = 4, .out_dim = 8, .weight = &text_w },
         .patch_in = .{ .in_dim = 8, .out_dim = 8, .weight = &pin_w },
+        .final_adaln = .{ .in_dim = 8, .out_dim = 16, .weight = &final_adaln_w },
         .patch_out = .{ .in_dim = 8, .out_dim = 8, .weight = &pout_w },
         .blocks = &blocks,
     });
