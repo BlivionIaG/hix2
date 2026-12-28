@@ -80,7 +80,7 @@ fn rmsNormF32(x: []const f32, w: ?[]const f32, out: []f32, eps: f32) void {
 // ---------------------------------------------------------------------------
 
 test "Hy41 ABI package emits valid layouts and KernelBundle metadata" {
-    try std.testing.expectEqual(@as(usize, 8), hy_abi.ALL_BUNDLES.len);
+    try std.testing.expectEqual(@as(usize, 9), hy_abi.ALL_BUNDLES.len);
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41Fp8B128Args));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(hy_abi.Hix2Hy41I4G128Args));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(hy_abi.Hix2Hy41MoeRouterArgs));

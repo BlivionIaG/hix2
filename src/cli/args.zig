@@ -716,6 +716,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.served_model_name_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--max-seq-len")) {
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
+    } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
+        c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
     } else if (std.mem.eql(u8, sp.flag, "--max-active-seqs")) {
         c.max_active_seqs = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
