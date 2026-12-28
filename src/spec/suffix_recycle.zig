@@ -885,6 +885,10 @@ pub const SuffixRecyclePool = struct {
                     self.suffix_steps += 1;
                     self.slot_proposals[slot] += out_n;
                     self.slot_steps[slot] += 1;
+                    if (budget.exhausted) {
+                        self.suffix_budget_exhausted += 1;
+                        self.slot_budget_exhausted[slot] += 1;
+                    }
                     return .{
                         .source = .recycle,
                         .len = out_n,
@@ -915,6 +919,10 @@ pub const SuffixRecyclePool = struct {
             self.suffix_steps += 1;
             self.slot_proposals[slot] += rn;
             self.slot_steps[slot] += 1;
+            if (budget.exhausted) {
+                self.suffix_budget_exhausted += 1;
+                self.slot_budget_exhausted[slot] += 1;
+            }
             return .{
                 .source = .recycle,
                 .len = rn,
@@ -1454,4 +1462,25 @@ test "suffix_recycle strict lookup budget exhaustion early-exit prevents AQL sta
     try std.testing.expectEqual(@as(usize, 1), pool.recycler.proposeChainBounded(7, 8, &chain, &one_b));
     try std.testing.expectEqual(@as(u32, 8), chain[0]);
     try std.testing.expectEqual(@as(usize, 1), one_b.visits_used);
+
+    // Partial tree and chain recycle proposals that exhaust budget must increment
+    // both global metrics() and per-slot slotMetrics() exhaustion counters.
+    const short_ctx = [_]u32{ 900, 7 }; // len < min_match_len (3) -> skips SAM with 0 visits
+    const g_before_tree = pool.metrics().suffix_budget_exhausted;
+    const s_before_tree = pool.slotMetrics(3).suffix_budget_exhausted;
+    var tree_b = LookupBudget{ .max_visits = 2 };
+    const p_tree = pool.proposeCascadeWithBudget(3, &short_ctx, 9, 8, true, true, &tree_b, &out, &tree);
+    try std.testing.expectEqual(ProposalSource.recycle, p_tree.source);
+    try std.testing.expectEqual(@as(usize, 2), p_tree.len);
+    try std.testing.expect(p_tree.budget_exhausted);
+    try std.testing.expectEqual(g_before_tree + 1, pool.metrics().suffix_budget_exhausted);
+    try std.testing.expectEqual(s_before_tree + 1, pool.slotMetrics(3).suffix_budget_exhausted);
+
+    var chain_b = LookupBudget{ .max_visits = 2 };
+    const p_chain = pool.proposeCascadeWithBudget(3, &short_ctx, 9, 8, false, true, &chain_b, &out, null);
+    try std.testing.expectEqual(ProposalSource.recycle, p_chain.source);
+    try std.testing.expectEqual(@as(usize, 2), p_chain.len);
+    try std.testing.expect(p_chain.budget_exhausted);
+    try std.testing.expectEqual(g_before_tree + 2, pool.metrics().suffix_budget_exhausted);
+    try std.testing.expectEqual(s_before_tree + 2, pool.slotMetrics(3).suffix_budget_exhausted);
 }
