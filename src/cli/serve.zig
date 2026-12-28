@@ -7467,13 +7467,13 @@ const AceMusicStubEngine = struct {
     fn takeDeltas(_: *anyopaque, _: std.mem.Allocator) anyerror![]backend_mod.TokenDelta {
         return &.{};
     }
-    fn hasActiveWork(_: *anyopaque) bool {
+    fn hasActiveWork(_: *const anyopaque) bool {
         return false;
     }
-    fn snapshotMetrics(_: *anyopaque) @import("../server/openai_anthropic.zig").EngineMetricsSnapshot {
+    fn snapshotMetrics(_: *const anyopaque) @import("../server/openai_anthropic.zig").EngineMetricsSnapshot {
         return .{};
     }
-    fn modelInfo(_: *anyopaque) backend_mod.ModelInfo {
+    fn modelInfo(_: *const anyopaque) backend_mod.ModelInfo {
         return .{};
     }
     fn clearRadixCache(_: *anyopaque) void {}
