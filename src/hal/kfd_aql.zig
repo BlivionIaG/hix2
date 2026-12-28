@@ -803,6 +803,87 @@ pub fn autoPrefillCuMask(cu_count: u32, mode: DecodeQosMode) ?CuMask {
 pub const DuplexTransfer = hal.SdmaDuplexTransfer;
 pub const DuplexPairOutcome = hal.SdmaDuplexPairOutcome;
 
+pub const DuplexNonBlockingOutcome = struct {
+    full_duplex: bool,
+    d2h_submitted: bool = false,
+    h2d_submitted: bool = false,
+    d2h_would_block: bool = false,
+    h2d_would_block: bool = false,
+    d2h_err: ?hal.Error = null,
+    h2d_err: ?hal.Error = null,
+};
+
+/// Two-phase priority-ordered duplex SDMA dispatcher:
+///   - Phase 1 (non-blocking): kicks urgent H2D (`SDMA1` / `.prefetch`) first,
+///     then D2H (`SDMA0` / `.bulk`), so neither ring blocks the other.
+///   - Phase 2 (blocking retry, only when `allow_blocking`): retries deferred
+///     H2D (`SDMA1`) strictly BEFORE deferred D2H (`SDMA0`) so a saturated
+///     `SDMA0` eviction ring never stalls urgent `SDMA1` expert/Engram prefetch.
+fn dispatchDuplexPairWith(
+    ctx: anytype,
+    comptime try_d2h_fn: fn (@TypeOf(ctx), DuplexTransfer) (hal.Error || error{WouldBlock})!void,
+    comptime try_h2d_fn: fn (@TypeOf(ctx), DuplexTransfer) (hal.Error || error{WouldBlock})!void,
+    comptime block_d2h_fn: fn (@TypeOf(ctx), DuplexTransfer) hal.Error!void,
+    comptime block_h2d_fn: fn (@TypeOf(ctx), DuplexTransfer) hal.Error!void,
+    full_duplex: bool,
+    d2h: ?DuplexTransfer,
+    h2d: ?DuplexTransfer,
+    allow_blocking: bool,
+) DuplexNonBlockingOutcome {
+    var out: DuplexNonBlockingOutcome = .{ .full_duplex = full_duplex };
+    var h2d_deferred = false;
+    var d2h_deferred = false;
+
+    // Phase 1: non-blocking kick — urgent H2D (SDMA1) first, then D2H (SDMA0).
+    if (h2d) |req| {
+        if (try_h2d_fn(ctx, req)) {
+            out.h2d_submitted = true;
+        } else |err| switch (err) {
+            error.WouldBlock => {
+                h2d_deferred = true;
+                out.h2d_would_block = true;
+            },
+            else => out.h2d_err = @errorCast(err),
+        }
+    }
+    if (d2h) |req| {
+        if (try_d2h_fn(ctx, req)) {
+            out.d2h_submitted = true;
+        } else |err| switch (err) {
+            error.WouldBlock => {
+                d2h_deferred = true;
+                out.d2h_would_block = true;
+            },
+            else => out.d2h_err = @errorCast(err),
+        }
+    }
+
+    if (!allow_blocking) return out;
+
+    // Phase 2: retry deferred lanes with urgent H2D (SDMA1) strictly before D2H (SDMA0).
+    if (h2d_deferred) {
+        const req = h2d.?;
+        if (block_h2d_fn(ctx, req)) {
+            out.h2d_submitted = true;
+            out.h2d_would_block = false;
+        } else |err| {
+            out.h2d_err = err;
+            out.h2d_would_block = false;
+        }
+    }
+    if (d2h_deferred) {
+        const req = d2h.?;
+        if (block_d2h_fn(ctx, req)) {
+            out.d2h_submitted = true;
+            out.d2h_would_block = false;
+        } else |err| {
+            out.d2h_err = err;
+            out.d2h_would_block = false;
+        }
+    }
+    return out;
+}
+
 const SdmaCreateResult = struct {
     queue_id: u32,
     doorbell_offset: u64,
@@ -1149,6 +1230,9 @@ pub const KfdAql = struct {
     modules: std.ArrayList(LoadedModule) = .empty,
     peer_maps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     host_write_gen: std.atomic.Value(u64) = .init(1),
+    sdma_duplex_full_count: std.atomic.Value(u64) = .init(0),
+    sdma_duplex_d2h_deferred_count: std.atomic.Value(u64) = .init(0),
+    sdma_duplex_h2d_deferred_count: std.atomic.Value(u64) = .init(0),
     arch_filter_gfx: ?u32 = null,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*KfdAql {
@@ -1284,16 +1368,44 @@ pub const KfdAql = struct {
         return upd;
     }
 
+    /// Strictly non-blocking D2H (`SDMA0` `.bulk`) + H2D (`SDMA1` `.prefetch`) dispatch:
+    /// a full or busy `SDMA0` ring never stalls urgent `SDMA1` H2D prefetch.
+    pub fn submitSdmaDuplexPairNonBlocking(
+        self: *KfdAql,
+        dev: u32,
+        d2h: ?DuplexTransfer,
+        h2d: ?DuplexTransfer,
+    ) DuplexNonBlockingOutcome {
+        return self.submitSdmaDuplexPairImpl(dev, d2h, h2d, false);
+    }
+
     /// Concurrently submits D2H on SDMA0 (`.bulk`) and H2D on SDMA1 (`.prefetch`).
-    /// Phase 1 tries BOTH lanes non-blockingly (`tryLock` + `trySubmitList`) so a
-    /// full or busy SDMA0 ring never stalls kicking SDMA1; Phase 2 performs blocking
-    /// submission only for lanes that returned `WouldBlock`. Never holds nested locks.
+    /// Phase 1 tries BOTH lanes non-blockingly (`tryLock` + `canFitListNonBlocking`)
+    /// with urgent H2D first so a full or busy SDMA0 ring never stalls kicking SDMA1.
+    /// Phase 2 retries deferred H2D strictly before deferred D2H. Never holds nested locks.
     pub fn submitSdmaDuplexPair(
         self: *KfdAql,
         dev: u32,
         d2h: ?DuplexTransfer,
         h2d: ?DuplexTransfer,
     ) DuplexPairOutcome {
+        const nb = self.submitSdmaDuplexPairImpl(dev, d2h, h2d, true);
+        return .{
+            .full_duplex = nb.full_duplex,
+            .d2h_submitted = nb.d2h_submitted,
+            .h2d_submitted = nb.h2d_submitted,
+            .d2h_err = nb.d2h_err,
+            .h2d_err = nb.h2d_err,
+        };
+    }
+
+    fn submitSdmaDuplexPairImpl(
+        self: *KfdAql,
+        dev: u32,
+        d2h: ?DuplexTransfer,
+        h2d: ?DuplexTransfer,
+        allow_blocking: bool,
+    ) DuplexNonBlockingOutcome {
         if (dev >= self.num_devs) {
             return .{
                 .full_duplex = false,
@@ -1301,62 +1413,55 @@ pub const KfdAql = struct {
                 .h2d_err = if (h2d != null) error.InvalidGpu else null,
             };
         }
-        const d2h_slot = self.ensureSdmaSlot(dev, .bulk);
-        const h2d_slot = self.ensureSdmaSlot(dev, .prefetch);
-        var out: DuplexPairOutcome = .{
-            .full_duplex = (d2h_slot != null and h2d_slot != null and d2h_slot.? != h2d_slot.?),
+        const d2h_slot = if (d2h != null) self.ensureSdmaSlot(dev, .bulk) else null;
+        const h2d_slot = if (h2d != null) self.ensureSdmaSlot(dev, .prefetch) else null;
+        const full_duplex = (d2h_slot != null and h2d_slot != null and d2h_slot.? != h2d_slot.?);
+        if (full_duplex) {
+            _ = self.sdma_duplex_full_count.fetchAdd(1, .monotonic);
+        }
+
+        const DispatchCtx = struct {
+            kfd: *KfdAql,
+            dev: u32,
+            fn tryD2h(c: @This(), req: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+                return c.kfd.submitSdmaCopyListNonBlocking(c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .bulk,
+                    .yield_on_gate = req.yield_on_gate,
+                });
+            }
+            fn tryH2d(c: @This(), req: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+                return c.kfd.submitSdmaCopyListNonBlocking(c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .prefetch,
+                    .yield_on_gate = req.yield_on_gate,
+                });
+            }
+            fn blockD2h(c: @This(), req: DuplexTransfer) hal.Error!void {
+                _ = c.kfd.sdma_duplex_d2h_deferred_count.fetchAdd(1, .monotonic);
+                return submitSdmaCopyList(c.kfd, c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .bulk,
+                    .yield_on_gate = req.yield_on_gate,
+                });
+            }
+            fn blockH2d(c: @This(), req: DuplexTransfer) hal.Error!void {
+                _ = c.kfd.sdma_duplex_h2d_deferred_count.fetchAdd(1, .monotonic);
+                return submitSdmaCopyList(c.kfd, c.dev, req.segs, req.wait_sigs, req.done_sig, .{
+                    .lane = .prefetch,
+                    .yield_on_gate = req.yield_on_gate,
+                });
+            }
         };
-        var d2h_deferred = false;
-        var h2d_deferred = false;
-
-        // Phase 1: non-blocking kick of both lanes before any ring wait.
-        if (d2h) |req| {
-            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .bulk,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.d2h_submitted = true;
-            } else |err| switch (err) {
-                error.WouldBlock => d2h_deferred = true,
-                else => out.d2h_err = @errorCast(err),
-            }
-        }
-        if (h2d) |req| {
-            if (self.submitSdmaCopyListNonBlocking(dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .prefetch,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.h2d_submitted = true;
-            } else |err| switch (err) {
-                error.WouldBlock => h2d_deferred = true,
-                else => out.h2d_err = @errorCast(err),
-            }
-        }
-
-        // Phase 2: retry only deferred lanes with blocking ring wait.
-        if (d2h_deferred) {
-            const req = d2h.?;
-            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .bulk,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.d2h_submitted = true;
-            } else |err| {
-                out.d2h_err = err;
-            }
-        }
-        if (h2d_deferred) {
-            const req = h2d.?;
-            if (submitSdmaCopyList(self, dev, req.segs, req.wait_sigs, req.done_sig, .{
-                .lane = .prefetch,
-                .yield_on_gate = req.yield_on_gate,
-            })) {
-                out.h2d_submitted = true;
-            } else |err| {
-                out.h2d_err = err;
-            }
-        }
-        return out;
+        const dctx = DispatchCtx{ .kfd = self, .dev = dev };
+        return dispatchDuplexPairWith(
+            dctx,
+            DispatchCtx.tryD2h,
+            DispatchCtx.tryH2d,
+            DispatchCtx.blockD2h,
+            DispatchCtx.blockH2d,
+            full_duplex,
+            d2h,
+            h2d,
+            allow_blocking,
+        );
     }
 
     fn submitSdmaDuplexPairVt(
@@ -4535,4 +4640,70 @@ test "setCuMaskCachedWithIoctl skips redundant ioctls and preserves cache on fai
     try std.testing.expectEqual(@as(usize, 4), m.calls);
     try std.testing.expect(!try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, full72, 72));
     try std.testing.expectEqual(@as(usize, 4), m.calls);
+}
+
+test "dispatchDuplexPairWith isolates saturated SDMA0 from urgent SDMA1 and prioritizes H2D retry" {
+    const Event = enum(u8) { try_h2d, try_d2h, block_h2d, block_d2h };
+    const Mock = struct {
+        events: [8]Event = undefined,
+        n_events: usize = 0,
+        try_h2d_err: ?(hal.Error || error{WouldBlock}) = null,
+        try_d2h_err: ?(hal.Error || error{WouldBlock}) = null,
+        block_h2d_err: ?hal.Error = null,
+        block_d2h_err: ?hal.Error = null,
+
+        fn record(self: *@This(), ev: Event) void {
+            self.events[self.n_events] = ev;
+            self.n_events += 1;
+        }
+        fn tryD2h(self: *@This(), _: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+            self.record(.try_d2h);
+            if (self.try_d2h_err) |e| return e;
+        }
+        fn tryH2d(self: *@This(), _: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
+            self.record(.try_h2d);
+            if (self.try_h2d_err) |e| return e;
+        }
+        fn blockD2h(self: *@This(), _: DuplexTransfer) hal.Error!void {
+            self.record(.block_d2h);
+            if (self.block_d2h_err) |e| return e;
+        }
+        fn blockH2d(self: *@This(), _: DuplexTransfer) hal.Error!void {
+            self.record(.block_h2d);
+            if (self.block_h2d_err) |e| return e;
+        }
+    };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    const req = DuplexTransfer{ .segs = &seg };
+
+    // 1. Saturated SDMA0 (WouldBlock) in non-blocking mode never stalls urgent SDMA1 H2D.
+    var m1 = Mock{ .try_d2h_err = error.WouldBlock };
+    const o1 = dispatchDuplexPairWith(&m1, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, true, req, req, false);
+    try std.testing.expect(o1.full_duplex);
+    try std.testing.expect(o1.h2d_submitted);
+    try std.testing.expect(!o1.d2h_submitted);
+    try std.testing.expect(o1.d2h_would_block);
+    try std.testing.expect(!o1.h2d_would_block);
+    try std.testing.expectEqualSlices(Event, &.{ .try_h2d, .try_d2h }, m1.events[0..m1.n_events]);
+
+    // 2. Both lanes deferred -> Phase 2 retries urgent H2D (SDMA1) strictly before D2H (SDMA0).
+    var m2 = Mock{ .try_d2h_err = error.WouldBlock, .try_h2d_err = error.WouldBlock };
+    const o2 = dispatchDuplexPairWith(&m2, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, true, req, req, true);
+    try std.testing.expect(o2.h2d_submitted and o2.d2h_submitted);
+    try std.testing.expect(!o2.h2d_would_block and !o2.d2h_would_block);
+    try std.testing.expectEqualSlices(Event, &.{ .try_h2d, .try_d2h, .block_h2d, .block_d2h }, m2.events[0..m2.n_events]);
+
+    // 3. Fatal D2H error does not prevent urgent H2D submission.
+    var m3 = Mock{ .try_d2h_err = error.Timeout };
+    const o3 = dispatchDuplexPairWith(&m3, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, true, req, req, true);
+    try std.testing.expect(o3.h2d_submitted);
+    try std.testing.expect(!o3.d2h_submitted);
+    try std.testing.expectEqual(@as(?hal.Error, error.Timeout), o3.d2h_err);
+    try std.testing.expectEqual(@as(?hal.Error, null), o3.h2d_err);
+
+    // 4. Single-sided H2D skips D2H completely.
+    var m4 = Mock{};
+    const o4 = dispatchDuplexPairWith(&m4, Mock.tryD2h, Mock.tryH2d, Mock.blockD2h, Mock.blockH2d, false, null, req, true);
+    try std.testing.expect(o4.h2d_submitted and !o4.d2h_submitted);
+    try std.testing.expectEqualSlices(Event, &.{.try_h2d}, m4.events[0..m4.n_events]);
 }
