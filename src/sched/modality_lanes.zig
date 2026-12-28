@@ -549,7 +549,12 @@ pub const ModalityLanePlanner = struct {
                 break :blk if (vw > dw) .vision_vcn else .decode_text;
             } else if (decode_can_age) .decode_text else .vision_vcn;
 
-            if (urgent_pressure or edf_idx != null) {
+            // Allow aged-lane override even when no audio stream is pending when
+            // `vision_vcn` would otherwise wait behind higher-priority `decode_text`.
+            // Avoid spurious `anti_starvation_override` flags when no competing lane exists.
+            const overrides_competing = urgent_pressure or edf_idx != null or
+                (aged_lane == .vision_vcn and queues.decode_text_pending > 0);
+            if (overrides_competing) {
                 return .{
                     .lane = aged_lane,
                     .urgent_audio_pressure = urgent_pressure,
@@ -1043,6 +1048,50 @@ test "both decode_text and vision_vcn simultaneously aged cannot ping-pong and s
     try std.testing.expectEqual(@as(usize, 4), seen_decode);
     try std.testing.expectEqual(@as(usize, 4), seen_vision);
     try std.testing.expect(max_non_audio_run <= 2);
+}
+
+test "aged vision_vcn overrides decode_text even with zero pending audio streams" {
+    var planner = try ModalityLanePlanner.init(.{
+        .max_consecutive_decode = 8,
+        .max_consecutive_vision = 2,
+        .decode_max_wait_us = 100_000,
+        .vision_max_wait_us = 200_000,
+    });
+    // Zero audio streams registered.
+    try std.testing.expectEqual(@as(usize, 0), planner.pendingAudioCount());
+
+    // First grant decode_text once (far below max_consecutive_decode = 8).
+    const q_fresh = LaneQueueState{
+        .decode_text_pending = 10,
+        .vision_vcn_pending = 2,
+        .decode_oldest_enqueued_us = 190_000,
+        .vision_oldest_enqueued_us = 150_000, // waited 50_000 < 200_000
+    };
+    const d0 = planner.dispatchNext(200_000, q_fresh);
+    try std.testing.expectEqual(ModalityLane.decode_text, d0.lane.?);
+    try std.testing.expect(!d0.anti_starvation_override);
+
+    // Now vision_vcn has waited 250_000 >= vision_max_wait_us (200_000) while decode keeps arriving.
+    const q_vision_aged = LaneQueueState{
+        .decode_text_pending = 10,
+        .vision_vcn_pending = 2,
+        .decode_oldest_enqueued_us = 240_000,
+        .vision_oldest_enqueued_us = 0,
+    };
+    const d1 = planner.dispatchNext(250_000, q_vision_aged);
+    try std.testing.expectEqual(ModalityLane.vision_vcn, d1.lane.?);
+    try std.testing.expect(d1.anti_starvation_override);
+    try std.testing.expect(!d1.urgent_audio_pressure);
+    try std.testing.expectEqual(DecisionReason.anti_starvation_vision, d1.reason);
+
+    // Lone aged vision_vcn (no audio, no decode) does not report a spurious override.
+    const d2 = planner.dispatchNext(250_000, .{
+        .vision_vcn_pending = 1,
+        .vision_oldest_enqueued_us = 0,
+    });
+    try std.testing.expectEqual(ModalityLane.vision_vcn, d2.lane.?);
+    try std.testing.expect(!d2.anti_starvation_override);
+    try std.testing.expectEqual(DecisionReason.vision_vcn_progress, d2.reason);
 }
 
 test "edge cases: empty queues, zero-slack/overdue frames, duplicates, capacity, u64 overflow" {
