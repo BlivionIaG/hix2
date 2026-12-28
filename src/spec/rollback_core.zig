@@ -174,6 +174,8 @@ pub fn validateRaggedRollbackPlans(plans: []const RollbackPlan, num_banks: u32) 
 }
 
 /// Per-slot KV-tail state for ragged speculative batch rollback & checkpoint recovery.
+/// `proposal_count` tracks total drafted proposal nodes written to KV (`0` defaults to
+/// `draft_len` for linear chains; branching trees set `proposal_count = m_tokens - 1`).
 pub const RaggedKvSlotState = struct {
     slot_id: u32,
     kv_base_idx: usize,
@@ -181,9 +183,14 @@ pub const RaggedKvSlotState = struct {
     pos_before: usize,
     draft_len: u32,
     checkpoint_pos: usize = 0,
+    proposal_count: u32 = 0,
+
+    pub fn effectiveProposalCount(self: RaggedKvSlotState) u32 {
+        return if (self.proposal_count > 0) self.proposal_count else self.draft_len;
+    }
 
     pub fn peakLen(self: RaggedKvSlotState) !usize {
-        return std.math.add(usize, self.pos_before, @as(usize, self.draft_len) + 1) catch
+        return std.math.add(usize, self.pos_before, @as(usize, self.effectiveProposalCount()) + 1) catch
             return error.PositionOverflow;
     }
 };
@@ -191,6 +198,7 @@ pub const RaggedKvSlotState = struct {
 pub const RaggedKvRollbackOutcome = struct {
     slot_id: u32,
     pos_after: usize,
+    proposal_count: u32,
     kv_tail_rollback: u32,
     reclaimed_from_peak: usize,
     commit_bank_idx: u32,
@@ -198,11 +206,14 @@ pub const RaggedKvRollbackOutcome = struct {
 
 /// Proves all ragged KV slots own disjoint, in-bounds `[kv_base_idx, kv_base_idx + kv_capacity)`
 /// spans, have unique `slot_id`s, and satisfy `checkpoint_pos <= pos_before` and
-/// `pos_before + draft_len + 1 <= kv_capacity`.
+/// `pos_before + effectiveProposalCount() + 1 <= kv_capacity`.
 pub fn validateRaggedKvLayout(slots: []const RaggedKvSlotState, pool_total_tokens: usize) !void {
     for (slots, 0..) |slot, i| {
         if (slot.kv_capacity == 0) return error.InvalidSlotCapacity;
         if (slot.draft_len > abi.HIX2_SPEC_MAX_BLOCK_M - 1) return error.InvalidDraftDepth;
+        const proposal_count = slot.effectiveProposalCount();
+        if (proposal_count > abi.HIX2_SPEC_MAX_BLOCK_M - 1) return error.InvalidTreeSize;
+        if (proposal_count < slot.draft_len) return error.ProposalCountMismatch;
         if (slot.checkpoint_pos > slot.pos_before) return error.CheckpointAheadOfPosition;
 
         const slot_end = std.math.add(usize, slot.kv_base_idx, slot.kv_capacity) catch
@@ -222,18 +233,24 @@ pub fn validateRaggedKvLayout(slots: []const RaggedKvSlotState, pool_total_token
     }
 }
 
-/// Computes and verifies exact KV-tail rollback counts for one ragged batch slot.
+/// Computes and verifies exact KV-tail rollback counts for one ragged batch slot,
+/// accounting for all `proposal_count` nodes (including sibling branches in tree mode).
 pub fn computeRaggedKvRollback(
     slot: RaggedKvSlotState,
     dec: abi.Hix2SpecVerifyDecision,
 ) !RaggedKvRollbackOutcome {
     if (slot.draft_len > abi.HIX2_SPEC_MAX_BLOCK_M - 1) return error.InvalidDraftDepth;
+    const proposal_count = slot.effectiveProposalCount();
+    if (proposal_count > abi.HIX2_SPEC_MAX_BLOCK_M - 1) return error.InvalidTreeSize;
+    if (proposal_count < slot.draft_len) return error.ProposalCountMismatch;
     if (slot.checkpoint_pos > slot.pos_before) return error.CheckpointAheadOfPosition;
     if ((dec.flags & abi.HIX2_SPEC_DEC_OK) == 0 or
         (dec.flags & abi.HIX2_SPEC_DEC_INVALID_INPUT) != 0)
     {
         return error.InvalidDecisionStatus;
     }
+    const is_tree = (dec.flags & abi.HIX2_SPEC_DEC_TREE_MODE) != 0;
+    if (!is_tree and proposal_count != slot.draft_len) return error.ProposalCountMismatch;
     const active_k_echo: u32 = (dec.flags >> abi.HIX2_SPEC_DEC_ACTIVE_K_SHIFT) & abi.HIX2_SPEC_DEC_ACTIVE_K_MASK;
     if (active_k_echo != slot.draft_len) return error.ActiveKMismatch;
     if (dec.n_accepted > slot.draft_len) return error.AcceptLenOutOfBounds;
@@ -243,13 +260,14 @@ pub fn computeRaggedKvRollback(
 
     const pos_after = std.math.add(usize, slot.pos_before, @as(usize, dec.n_accepted) + 1) catch
         return error.PositionOverflow;
-    const kv_tail_rollback = slot.draft_len - dec.n_accepted;
+    const kv_tail_rollback = proposal_count - dec.n_accepted;
     const reclaimed: usize = peak - pos_after;
     if (reclaimed != @as(usize, kv_tail_rollback)) return error.KvTailRollbackMismatch;
 
     return .{
         .slot_id = slot.slot_id,
         .pos_after = pos_after,
+        .proposal_count = proposal_count,
         .kv_tail_rollback = kv_tail_rollback,
         .reclaimed_from_peak = reclaimed,
         .commit_bank_idx = dec.commit_bank_idx,
@@ -258,7 +276,7 @@ pub fn computeRaggedKvRollback(
 
 /// Atomically validates all slots and decisions in a ragged batch before scrubbing
 /// each slot's rejected speculative KV tail `[pos_after, peak)` to `sentinel` and
-/// advancing `pos_before = pos_after`, `draft_len = 0`.
+/// advancing `pos_before = pos_after`, `draft_len = 0`, `proposal_count = 0`.
 pub fn applyRaggedKvTailRollback(
     slots: []RaggedKvSlotState,
     decisions: []const abi.Hix2SpecVerifyDecision,
@@ -278,12 +296,13 @@ pub fn applyRaggedKvTailRollback(
     // Phase 2: scrub rejected KV tails and advance committed positions.
     for (slots, 0..) |*slot, i| {
         const outcome = out_outcomes[i];
-        const peak = slot.pos_before + @as(usize, slot.draft_len) + 1;
+        const peak = slot.pos_before + @as(usize, outcome.proposal_count) + 1;
         const tail_start = slot.kv_base_idx + outcome.pos_after;
         const tail_end = slot.kv_base_idx + peak;
         @memset(kv_pool[tail_start..tail_end], sentinel);
         slot.pos_before = outcome.pos_after;
         slot.draft_len = 0;
+        slot.proposal_count = 0;
     }
 }
 
@@ -296,9 +315,12 @@ pub fn rollbackSlotToCheckpoint(
 ) !usize {
     if (slot.kv_capacity == 0) return error.InvalidSlotCapacity;
     if (slot.draft_len > abi.HIX2_SPEC_MAX_BLOCK_M - 1) return error.InvalidDraftDepth;
+    const proposal_count = slot.effectiveProposalCount();
+    if (proposal_count > abi.HIX2_SPEC_MAX_BLOCK_M - 1) return error.InvalidTreeSize;
+    if (proposal_count < slot.draft_len) return error.ProposalCountMismatch;
     if (slot.checkpoint_pos > slot.pos_before) return error.CheckpointAheadOfPosition;
 
-    const clear_end: usize = if (slot.draft_len > 0)
+    const clear_end: usize = if (proposal_count > 0)
         try slot.peakLen()
     else
         slot.pos_before;
@@ -314,6 +336,7 @@ pub fn rollbackSlotToCheckpoint(
     const cleared = clear_end - slot.checkpoint_pos;
     slot.pos_before = slot.checkpoint_pos;
     slot.draft_len = 0;
+    slot.proposal_count = 0;
     return cleared;
 }
 
@@ -572,4 +595,87 @@ test "rollback_core ragged KV-tail and checkpoint property fuzz matches sequenti
             }
         }
     }
+}
+
+test "rollback_core branching tree KV-tail rollback scrubs all proposal_count sibling nodes" {
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    var kv_pool: [32]u32 = @splat(SENTINEL);
+    var outcomes: [1]RaggedKvRollbackOutcome = undefined;
+
+    // Tree slot: pos_before = 4, max depth (draft_len) = 2, total proposals = 4 (m_tokens = 5).
+    // Accepted prefix + anchor occupies [4, 7); sibling proposals occupy [7, 9).
+    var slots = [_]RaggedKvSlotState{
+        .{
+            .slot_id = 3,
+            .kv_base_idx = 0,
+            .kv_capacity = 16,
+            .pos_before = 4,
+            .draft_len = 2,
+            .checkpoint_pos = 2,
+            .proposal_count = 4,
+        },
+    };
+    for (0..4) |i| kv_pool[i] = @intCast(10 + i);
+    for (4..9) |i| kv_pool[i] = @intCast(100 + i);
+
+    var tree_dec = makeOkDecision(2, 999, 5, 2);
+    tree_dec.flags |= abi.HIX2_SPEC_DEC_TREE_MODE;
+    try applyRaggedKvTailRollback(&slots, &[_]abi.Hix2SpecVerifyDecision{tree_dec}, &kv_pool, SENTINEL, &outcomes);
+
+    try std.testing.expectEqual(@as(u32, 4), outcomes[0].proposal_count);
+    try std.testing.expectEqual(@as(usize, 7), outcomes[0].pos_after);
+    try std.testing.expectEqual(@as(u32, 2), outcomes[0].kv_tail_rollback);
+    try std.testing.expectEqual(@as(usize, 2), outcomes[0].reclaimed_from_peak);
+    try std.testing.expectEqual(@as(u32, 0), slots[0].proposal_count);
+    try std.testing.expectEqual(@as(u32, 0), slots[0].draft_len);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 100 + 4, 100 + 5, 100 + 6 }, kv_pool[4..7]);
+    try std.testing.expectEqual(SENTINEL, kv_pool[7]);
+    try std.testing.expectEqual(SENTINEL, kv_pool[8]);
+
+    // All-reject tree decision scrubs all 4 proposal nodes.
+    slots[0].pos_before = 4;
+    slots[0].draft_len = 2;
+    slots[0].proposal_count = 4;
+    for (4..9) |i| kv_pool[i] = @intCast(200 + i);
+    var rej_dec = makeOkDecision(0, 777, 1, 2);
+    rej_dec.flags |= abi.HIX2_SPEC_DEC_TREE_MODE;
+    try applyRaggedKvTailRollback(&slots, &[_]abi.Hix2SpecVerifyDecision{rej_dec}, &kv_pool, SENTINEL, &outcomes);
+    try std.testing.expectEqual(@as(usize, 5), outcomes[0].pos_after);
+    try std.testing.expectEqual(@as(u32, 4), outcomes[0].kv_tail_rollback);
+    for (kv_pool[5..9]) |v| try std.testing.expectEqual(SENTINEL, v);
+
+    // Reject linear (non-tree) decision when proposal_count != draft_len.
+    const bad_lin_slot = RaggedKvSlotState{
+        .slot_id = 3,
+        .kv_base_idx = 0,
+        .kv_capacity = 16,
+        .pos_before = 4,
+        .draft_len = 2,
+        .proposal_count = 4,
+    };
+    const lin_dec = makeOkDecision(1, 55, 2, 2);
+    try std.testing.expectError(error.ProposalCountMismatch, computeRaggedKvRollback(bad_lin_slot, lin_dec));
+
+    // Reject tight kv_capacity smaller than pos_before + proposal_count + 1.
+    const tight_slot = [_]RaggedKvSlotState{
+        .{
+            .slot_id = 3,
+            .kv_base_idx = 0,
+            .kv_capacity = 8, // needs 4 + 4 + 1 = 9
+            .pos_before = 4,
+            .draft_len = 2,
+            .proposal_count = 4,
+        },
+    };
+    try std.testing.expectError(error.KvCapacityExceeded, validateRaggedKvLayout(&tight_slot, 32));
+
+    // Checkpoint rollback on an in-flight branching tree slot clears all proposal_count + 1 entries.
+    var ckpt_slot = bad_lin_slot;
+    ckpt_slot.checkpoint_pos = 2;
+    for (2..9) |i| kv_pool[i] = @intCast(300 + i);
+    const cleared = try rollbackSlotToCheckpoint(&ckpt_slot, &kv_pool, SENTINEL);
+    try std.testing.expectEqual(@as(usize, 7), cleared); // [2, 9)
+    try std.testing.expectEqual(@as(usize, 2), ckpt_slot.pos_before);
+    try std.testing.expectEqual(@as(u32, 0), ckpt_slot.proposal_count);
+    for (kv_pool[2..9]) |v| try std.testing.expectEqual(SENTINEL, v);
 }
