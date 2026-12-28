@@ -7474,7 +7474,7 @@ const AceMusicStubEngine = struct {
         return .{};
     }
     fn modelInfo(_: *const anyopaque) backend_mod.ModelInfo {
-        return .{};
+        return .{ .max_seq_len = 0, .is_audio_gen = true };
     }
     fn clearRadixCache(_: *anyopaque) void {}
 
@@ -7578,6 +7578,10 @@ test "isAceMusicModelDir and buildAceMusicServerConfig wire ServerConfig.ace_mus
     const sc = buildAceMusicServerConfig("ace-test", &pipe);
     try std.testing.expect(sc.ace_music_pipe != null);
     try std.testing.expectEqualStrings("ace-test", sc.served_model_name);
+    var stub = AceMusicStubEngine{};
+    const mi = stub.backend().modelInfo();
+    try std.testing.expect(mi.is_audio_gen);
+    try std.testing.expectEqual(@as(usize, 0), mi.max_seq_len);
 
     // Non-ACE config.json returns false.
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\"}" });

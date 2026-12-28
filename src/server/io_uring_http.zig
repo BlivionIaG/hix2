@@ -1304,22 +1304,12 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .models => {
-                const is_gen = !self.model_info.is_d1 and self.model_info.arch != .modernbert;
-                const body = try api.formatModelsJsonWithInfo(
+                const body = try formatModelsJsonForServer(
                     self.allocator,
                     self.served_model_name,
-                    self.model_info.max_seq_len,
-                    .{
-                        .tools = is_gen,
-                        .reasoning = is_gen,
-                        .vision = self.model_info.supports_vision,
-                        .audio = self.model_info.audio_token_count != null,
-                        .spotlight = self.engine.supportsSpotlight(),
-                        .decisions = self.model_info.is_d1,
-                        .moe_topk_active = self.model_info.moe_topk_active,
-                        .moe_topk_trained = self.model_info.moe_topk_trained,
-                        .moe_token_alpha_active = self.model_info.moe_token_alpha_active,
-                    },
+                    self.model_info,
+                    self.engine.supportsSpotlight(),
+                    self.ace_music_pipe != null,
                 );
                 defer self.allocator.free(body);
                 const resp = try formatHttpJsonResponse(self.allocator, "200 OK", body, parsed.keep_alive);
@@ -5454,6 +5444,39 @@ test "buildAudioGenerationsResponse dispatches loaded ACE pipeline and returns 5
     try std.testing.expectEqual(@as(u16, 404), r404_model.status_code);
     try std.testing.expect(std.mem.startsWith(u8, r404_model.resp, "HTTP/1.1 404 Not Found\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, r404_model.resp, "model_not_found") != null);
+
+    // Verify /v1/models capability flags advertise audio=true, tools=false, reasoning=false for ACE audio-only servers.
+    const ace_models = try formatModelsJsonForServer(allocator, "ace-music-v1-flash", .{ .max_seq_len = 0, .is_audio_gen = true }, false, true);
+    defer allocator.free(ace_models);
+    try std.testing.expect(std.mem.indexOf(u8, ace_models, "\"audio\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ace_models, "\"tools\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ace_models, "\"reasoning\":false") != null);
+}
+
+fn formatModelsJsonForServer(
+    allocator: std.mem.Allocator,
+    served_model_name: []const u8,
+    model_info: backend_mod.ModelInfo,
+    supports_spotlight: bool,
+    has_ace_music: bool,
+) ![]u8 {
+    const is_gen = !model_info.is_d1 and !model_info.is_audio_gen and model_info.arch != .modernbert;
+    return api.formatModelsJsonWithInfo(
+        allocator,
+        served_model_name,
+        model_info.max_seq_len,
+        .{
+            .tools = is_gen,
+            .reasoning = is_gen,
+            .vision = model_info.supports_vision,
+            .audio = model_info.audio_token_count != null or has_ace_music or model_info.is_audio_gen,
+            .spotlight = supports_spotlight,
+            .decisions = model_info.is_d1,
+            .moe_topk_active = model_info.moe_topk_active,
+            .moe_topk_trained = model_info.moe_topk_trained,
+            .moe_token_alpha_active = model_info.moe_token_alpha_active,
+        },
+    );
 }
 
 test "IoUringHttpServer dispatches POST /v1/audio/generations asynchronously while serving /health" {

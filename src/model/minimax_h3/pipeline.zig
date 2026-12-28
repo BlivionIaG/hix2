@@ -254,6 +254,14 @@ pub const MiniMaxH3Pipeline = struct {
         return latents;
     }
 
+    /// Maps an output video frame index to its causal VAE latent frame index:
+    /// frame 0 -> latent 0; frames 1..tc -> latent 1; frames tc+1..2*tc -> latent 2; etc.
+    pub fn causalLatentFrameIndex(frame_idx: usize, temporal_compression: usize, latent_frames: usize) usize {
+        if (latent_frames == 0 or frame_idx == 0) return 0;
+        const raw = 1 + ((frame_idx - 1) / @max(temporal_compression, 1));
+        return @min(raw, latent_frames - 1);
+    }
+
     fn decodeFrameRgb24(
         self: *const MiniMaxH3Pipeline,
         latents: []const f32,
@@ -264,7 +272,7 @@ pub const MiniMaxH3Pipeline = struct {
         const lc: usize = self.cfg.latent_channels;
         const w: usize = self.cfg.width;
         const h: usize = self.cfg.height;
-        const lt_idx = @min((frame_idx * ls.t) / @max(self.cfg.num_frames, 1), ls.t - 1);
+        const lt_idx = causalLatentFrameIndex(frame_idx, self.cfg.temporal_compression, ls.t);
 
         for (0..h) |row| {
             const lh_idx = @min((row * ls.h) / h, ls.h - 1);
@@ -389,4 +397,14 @@ test "MiniMaxH3Pipeline end-to-end safetensors load -> 3D DiT -> hw_encode Y4M a
         .requested_backend = .videotoolbox,
         .probe_opts = .{ .os_tag = .macos, .videotoolbox_available = false },
     }));
+}
+
+test "causalLatentFrameIndex maps frame 0 separately and 4-frame causal chunks after" {
+    try std.testing.expectEqual(@as(usize, 0), MiniMaxH3Pipeline.causalLatentFrameIndex(0, 4, 5));
+    for (1..5) |f| try std.testing.expectEqual(@as(usize, 1), MiniMaxH3Pipeline.causalLatentFrameIndex(f, 4, 5));
+    for (5..9) |f| try std.testing.expectEqual(@as(usize, 2), MiniMaxH3Pipeline.causalLatentFrameIndex(f, 4, 5));
+    for (9..13) |f| try std.testing.expectEqual(@as(usize, 3), MiniMaxH3Pipeline.causalLatentFrameIndex(f, 4, 5));
+    for (13..17) |f| try std.testing.expectEqual(@as(usize, 4), MiniMaxH3Pipeline.causalLatentFrameIndex(f, 4, 5));
+    // Clamps cleanly past the last latent frame.
+    try std.testing.expectEqual(@as(usize, 4), MiniMaxH3Pipeline.causalLatentFrameIndex(99, 4, 5));
 }
