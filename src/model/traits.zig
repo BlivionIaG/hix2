@@ -435,6 +435,7 @@ pub const Presets = struct {
         .num_experts = 128,
         .experts_per_tok = 8,
         .sliding_window = 1024,
+        .full_attn_interval = 6,
     });
 
     /// LFM3-Omni (Conv + SWA-256 + full GQA every 4th layer, dense SwiGLU, audio mel/codec, FITQ 2.0).
@@ -474,6 +475,8 @@ pub const Presets = struct {
         .experts_per_tok = 16,
         .latent_dim = 1536,
         .sliding_window = 512,
+        // Sparse MLA on layers {0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41}; sliding MLA elsewhere.
+        .full_attn_layer_mask = 0x22222222223,
         .hc_streams = 4,
     });
 
@@ -536,6 +539,11 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(Presets.Qwen4.uses_ngram_hash);
     try std.testing.expect(Presets.Qwen4.uses_vision_vcn);
     try std.testing.expectEqual(@as(u32, 8), Presets.Qwen4.gqa_ratio);
+    for (0..Presets.Qwen4.config.num_layers) |li| {
+        const idx: u32 = @intCast(li);
+        try std.testing.expectEqual(((idx + 1) % 4) == 0, Presets.Qwen4.isFullAttnLayer(idx));
+        try std.testing.expectEqual(((idx + 1) % 4) == 0, Presets.Qwen4GdnFitq2.isFullAttnLayer(idx));
+    }
 
     try std.testing.expect(Presets.Qwen4GdnFitq2.uses_recurrent_state);
     try std.testing.expect(Presets.Qwen4GdnFitq2.uses_ngram_hash);
@@ -560,6 +568,9 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(!Presets.DeepSeek41.uses_recurrent_state);
     try std.testing.expect(Presets.DeepSeek41.uses_disk_side_state);
     try std.testing.expect(!Presets.DeepSeek41.has_prewired_quant_kernels);
+    for (0..Presets.DeepSeek41.config.num_layers) |li| {
+        try std.testing.expect(Presets.DeepSeek41.isFullAttnLayer(@intCast(li)));
+    }
 
     try std.testing.expect(!Presets.MuseGlimmer15.uses_moe);
     try std.testing.expect(!Presets.MuseGlimmer15.uses_recurrent_state);
@@ -567,11 +578,20 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expectEqual(@as(u32, 16), Presets.MuseGlimmer15.gqa_ratio);
     try std.testing.expect(!Presets.MuseGlimmer15.isFullAttnLayer(0));
     try std.testing.expect(Presets.MuseGlimmer15.isFullAttnLayer(3));
+    for (0..Presets.MuseGlimmer15.config.num_layers) |li| {
+        const idx: u32 = @intCast(li);
+        try std.testing.expectEqual(((idx + 1) % 4) == 0, Presets.MuseGlimmer15.isFullAttnLayer(idx));
+    }
 
     try std.testing.expect(Presets.Inkling2.uses_recurrent_state);
     try std.testing.expect(Presets.Inkling2.uses_moe);
     try std.testing.expect(Presets.Inkling2.uses_vision_vcn);
     try std.testing.expectEqual(@as(u32, 3), Presets.Inkling2.gqa_ratio);
+    for (0..Presets.Inkling2.config.num_layers) |li| {
+        const idx: u32 = @intCast(li);
+        const want = (idx == 5 or idx == 11 or idx == 17 or idx == 23);
+        try std.testing.expectEqual(want, Presets.Inkling2.isFullAttnLayer(idx));
+    }
 
     try std.testing.expect(Presets.Lfm3.uses_recurrent_state);
     try std.testing.expect(Presets.Lfm3.uses_audio_codec);
@@ -587,13 +607,25 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(!Presets.Hy41.uses_recurrent_state);
     try std.testing.expect(Presets.Hy41.uses_disk_side_state);
     try std.testing.expect(Presets.Hy41.uses_hyper_connections);
+    for (0..Presets.Hy41.config.num_layers) |li| {
+        const idx: u32 = @intCast(li);
+        const want = (idx == 0 or idx == 1 or (idx >= 5 and (idx - 1) % 4 == 0));
+        try std.testing.expectEqual(want, Presets.Hy41.isFullAttnLayer(idx));
+    }
+    try std.testing.expect(!Presets.Hy41.isFullAttnLayer(64));
 
     try std.testing.expect(Presets.Dit.uses_dit_diffusion);
     try std.testing.expect(!Presets.Dit.uses_recurrent_state);
     try std.testing.expect(!Presets.Dit.isQuantized());
+    for (0..Presets.Dit.config.num_layers) |li| {
+        try std.testing.expect(Presets.Dit.isFullAttnLayer(@intCast(li)));
+    }
     try std.testing.expect(Presets.AudioCodec.uses_audio_codec);
     try std.testing.expect(!Presets.AudioCodec.uses_recurrent_state);
     try std.testing.expect(!Presets.AudioCodec.isQuantized());
+    for (0..Presets.AudioCodec.config.num_layers) |li| {
+        try std.testing.expect(Presets.AudioCodec.isFullAttnLayer(@intCast(li)));
+    }
 
     // Zero-size comptime contract check.
     const MockRunner = struct {
