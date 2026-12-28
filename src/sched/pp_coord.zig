@@ -630,7 +630,7 @@ pub const DEFAULT_MIXED_MICRO_CHUNK: u32 = 128;
 pub const CoordConfig = struct {
     max_chunk: u32 = p2p_pp.DEFAULT_MICRO_CHUNK,
     micro_chunk: u32 = 0,
-    /// Cap prefill micro-chunk size when at least one decode request is active (`0` = `DEFAULT_MIXED_MICRO_CHUNK`).
+    /// Optional cap on prefill micro-chunk size when at least one decode request is active (`0` = keep `micro_chunk`).
     mixed_micro_chunk: u32 = 0,
     max_active_seqs: usize = 1,
     owns_stages: bool = true,
@@ -1103,8 +1103,6 @@ pub const PpCoordinator = struct {
                 const start = sl.prefill_cursor;
                 const mixed_cap: u32 = if (self.cfg.mixed_micro_chunk > 0)
                     @min(self.cfg.mixed_micro_chunk, req_chunk)
-                else if (self.plan.pp_world <= 2)
-                    @min(DEFAULT_MIXED_MICRO_CHUNK, req_chunk)
                 else
                     req_chunk;
                 const chunk_len = @min(mixed_cap, prompt_len - start);
@@ -1833,6 +1831,7 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
     const coord = try PpCoordinator.init(alloc, io, plan, &handles, null, .{
         .max_chunk = 512,
         .micro_chunk = 512,
+        .mixed_micro_chunk = DEFAULT_MIXED_MICRO_CHUNK,
         .max_active_seqs = 2,
         .owns_stages = true,
         .owns_mesh = false,
@@ -1863,7 +1862,7 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
     try t.expectEqual(@as(usize, 4), mocks[0].chunks_slot1);
     try t.expectEqual(@as(usize, 512), mocks[0].pos_by_slot[1]);
 
-    // PP=4 keeps full 512-token mixed chunks by default (avoids 4x stage-drain bubble regression).
+    // Default mixed_micro_chunk=0 keeps full 512-token chunks (protects offloaded MoE and PP>=4).
     const plan4 = try validateAndPlan(40, 1, 4, &gpus, .{}, null);
     var mocks4: [4]SizeMock = .{ .{ .io = io }, .{ .io = io }, .{ .io = io }, .{ .io = io } };
     var handles4 = [_]StageHandle{ mocks4[0].handle(), mocks4[1].handle(), mocks4[2].handle(), mocks4[3].handle() };
