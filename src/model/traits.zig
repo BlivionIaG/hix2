@@ -273,11 +273,14 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
             return arch_policy.selectGemmMode(caps, prefer_wmma);
         }
 
-        /// Selects `.wmma_i8` only when hardware reports `has_wmma_i8` and the spec
-        /// uses an integer-activation quantized format (`.fitq2` / `.hi2_v7`).
-        pub inline fn recommendGemmMode(caps: ArchCaps) GemmMode {
-            const prefer_wmma_i8 = comptime (cfg.quant == .fitq2 or cfg.quant == .hi2_v7);
-            return arch_policy.selectGemmMode(caps, prefer_wmma_i8);
+        /// Recommends an INT8 `GemmMode` purely from hardware capability flags and `QuantKind`.
+        /// Returns `null` for non-INT8 specs (`.mxfp` / `.fp16`) or when the device exposes
+        /// neither `has_wmma_i8` nor `has_dot4_i8` (e.g. `gfx1010`).
+        pub inline fn recommendGemmMode(caps: ArchCaps) ?GemmMode {
+            const uses_int8_gemm = comptime (cfg.quant == .fitq2 or cfg.quant == .hi2_v7);
+            if (!uses_int8_gemm) return null;
+            if (!caps.has_wmma_i8 and !caps.has_dot4_i8) return null;
+            return arch_policy.selectGemmMode(caps, caps.has_wmma_i8);
         }
 
         pub fn contractSummary() []const u8 {
@@ -739,12 +742,37 @@ test "ModelSpec delegates dispatch policy to arch_policy without arch strings" {
     try std.testing.expectEqual(@as(u32, 16), Presets.MuseGlimmer15.defaultMinWavesForVgprs(rdna2_caps, 64));
     try std.testing.expectEqual(@as(u32, 16), Presets.MuseGlimmer15.defaultMinWavesForVgprs(rdna3_caps, 96));
 
-    // GEMM mode dispatch relies purely on has_wmma_i8 + QuantKind.
-    try std.testing.expectEqual(GemmMode.wave32_sdot4, Presets.Mistral5.recommendGemmMode(rdna2_caps));
-    try std.testing.expectEqual(GemmMode.wmma_i8, Presets.Mistral5.recommendGemmMode(rdna3_caps));
-    try std.testing.expectEqual(GemmMode.wmma_i8, Presets.Qwen4.recommendGemmMode(rdna3_caps));
-    try std.testing.expectEqual(GemmMode.wave32_sdot4, Presets.Dit.recommendGemmMode(rdna3_caps));
-    try std.testing.expectEqual(GemmMode.wave32_sdot4, Presets.DeepSeek41.recommendGemmMode(rdna3_caps));
+    // GEMM mode dispatch relies purely on INT8 capability flags + QuantKind.
+    const no_int8_caps: ArchCaps = .{
+        .l3_infinity_cache_mb = 0,
+        .cu_count = 40,
+        .vgprs_per_simd = 1024,
+        .vgpr_granule = 16,
+        .has_wmma_i8 = false,
+        .has_dot4_i8 = false,
+        .l2_mb = 4,
+        .vram_bytes = 8 * 1024 * 1024 * 1024,
+    };
+    const wmma_only_caps: ArchCaps = .{
+        .l3_infinity_cache_mb = 96,
+        .cu_count = 96,
+        .vgprs_per_simd = 1536,
+        .vgpr_granule = 24,
+        .has_wmma_i8 = true,
+        .has_dot4_i8 = false,
+        .l2_mb = 6,
+        .vram_bytes = 24 * 1024 * 1024 * 1024,
+    };
+    try std.testing.expectEqual(@as(?GemmMode, .wave32_sdot4), Presets.Mistral5.recommendGemmMode(rdna2_caps));
+    try std.testing.expectEqual(@as(?GemmMode, .wmma_i8), Presets.Mistral5.recommendGemmMode(rdna3_caps));
+    try std.testing.expectEqual(@as(?GemmMode, .wmma_i8), Presets.Qwen4.recommendGemmMode(rdna3_caps));
+    try std.testing.expectEqual(@as(?GemmMode, .wmma_i8), Presets.Qwen4.recommendGemmMode(wmma_only_caps));
+    try std.testing.expectEqual(@as(?GemmMode, null), Presets.Mistral5.recommendGemmMode(no_int8_caps));
+    try std.testing.expectEqual(@as(?GemmMode, null), Presets.Qwen4.recommendGemmMode(no_int8_caps));
+    try std.testing.expectEqual(@as(?GemmMode, null), Presets.Dit.recommendGemmMode(rdna3_caps));
+    try std.testing.expectEqual(@as(?GemmMode, null), Presets.DeepSeek41.recommendGemmMode(rdna3_caps));
+    try std.testing.expectEqual(@as(?GemmMode, null), Presets.Dit.recommendGemmMode(rdna2_caps));
+    try std.testing.expectEqual(@as(?GemmMode, null), Presets.DeepSeek41.recommendGemmMode(rdna2_caps));
 }
 
 test "ModelSpec bindRequired and bindOptional compose kernel_bundle cleanly" {
