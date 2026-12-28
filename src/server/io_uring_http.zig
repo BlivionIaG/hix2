@@ -127,6 +127,12 @@ const EngineCmd = union(enum) {
         keep_alive: bool,
         body: []u8,
     },
+    audio_generations: struct {
+        conn_idx: usize,
+        conn_gen: u32,
+        keep_alive: bool,
+        body: []u8,
+    },
     cancel: u64,
     spotlight: struct {
         conn_idx: usize,
@@ -151,6 +157,13 @@ const EngineEvent = union(enum) {
         conn_gen: u32,
         keep_alive: bool,
         json_body: []u8,
+    },
+    audio_generations_done: struct {
+        conn_idx: usize,
+        conn_gen: u32,
+        resp: []u8,
+        status_code: u16,
+        close_conn: bool,
     },
     delta: backend_mod.TokenDelta,
     spotlight_done: struct {
@@ -605,6 +618,7 @@ pub const IoUringHttpServer = struct {
                     if (ec.images.len > 0) self.allocator.free(ec.images);
                 },
                 .decisions => |dc| self.allocator.free(dc.body),
+                .audio_generations => |ag| self.allocator.free(ag.body),
                 .cancel => {},
                 .spotlight => |sp| sp.pending.destroy(),
             }
@@ -614,6 +628,7 @@ pub const IoUringHttpServer = struct {
             .delta => |d| if (d.audio) |a| self.allocator.free(a),
             .spotlight_done => |sd| self.allocator.free(sd.json_body),
             .decisions_done => |dd| self.allocator.free(dd.json_body),
+            .audio_generations_done => |ag| self.allocator.free(ag.resp),
             else => {},
         };
         self.outbox.deinit(self.allocator);
@@ -1365,13 +1380,38 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .audio_generations => {
-                const out = try buildAudioGenerationsResponse(self.allocator, self.ace_music_pipe, self.served_model_name, parsed.body, parsed.keep_alive);
-                defer self.allocator.free(out.resp);
-                if (out.status_code == 400) self.http_err_400 += 1;
-                if (out.status_code == 500) self.http_err_500 += 1;
-                try c.tx_pending.appendSlice(self.allocator, out.resp);
-                c.close_after_send = out.close_conn;
-                try self.armSend(idx);
+                if (self.ace_music_pipe == null) {
+                    const out = try buildAudioGenerationsResponse(self.allocator, null, self.served_model_name, parsed.body, parsed.keep_alive);
+                    defer self.allocator.free(out.resp);
+                    try c.tx_pending.appendSlice(self.allocator, out.resp);
+                    c.close_after_send = out.close_conn;
+                    try self.armSend(idx);
+                } else if (self.worker_active) {
+                    const body_copy = try self.allocator.dupe(u8, parsed.body);
+                    c.enqueue_pending = true;
+                    self.io_mu.lock();
+                    self.inbox.append(self.allocator, .{ .audio_generations = .{
+                        .conn_idx = idx,
+                        .conn_gen = c.gen,
+                        .keep_alive = parsed.keep_alive,
+                        .body = body_copy,
+                    } }) catch |err| {
+                        self.io_mu.unlock();
+                        c.enqueue_pending = false;
+                        self.allocator.free(body_copy);
+                        return err;
+                    };
+                    self.io_mu.unlock();
+                    self.worker_event.notify();
+                } else {
+                    const out = try buildAudioGenerationsResponse(self.allocator, self.ace_music_pipe, self.served_model_name, parsed.body, parsed.keep_alive);
+                    defer self.allocator.free(out.resp);
+                    if (out.status_code == 400) self.http_err_400 += 1;
+                    if (out.status_code == 500) self.http_err_500 += 1;
+                    try c.tx_pending.appendSlice(self.allocator, out.resp);
+                    c.close_after_send = out.close_conn;
+                    try self.armSend(idx);
+                }
             },
             .decisions_probe => {
                 if (!self.model_info.is_d1) {
@@ -2175,6 +2215,23 @@ pub const IoUringHttpServer = struct {
                         }
                     }
                 },
+                .audio_generations_done => |ag| {
+                    defer self.allocator.free(ag.resp);
+                    if (ag.conn_idx < self.conns.len) {
+                        var c = &self.conns[ag.conn_idx];
+                        if (c.in_use and !c.closing and c.gen == ag.conn_gen) {
+                            c.enqueue_pending = false;
+                            if (ag.status_code == 400) self.http_err_400 += 1;
+                            if (ag.status_code == 500) self.http_err_500 += 1;
+                            c.tx_pending.appendSlice(self.allocator, ag.resp) catch {
+                                self.beginCloseConn(ag.conn_idx);
+                                continue;
+                            };
+                            c.close_after_send = ag.close_conn;
+                            self.markDirty(ag.conn_idx) catch self.beginCloseConn(ag.conn_idx);
+                        }
+                    }
+                },
                 .delta => |d| {
                     try self.processSingleDelta(d);
                 },
@@ -2355,6 +2412,7 @@ pub const IoUringHttpServer = struct {
                 switch (cmd.*) {
                     .enqueue => |*ec| self.freeEnqueueCmd(ec),
                     .decisions => |dc| self.allocator.free(dc.body),
+                    .audio_generations => |ag| self.allocator.free(ag.body),
                     .cancel => {},
                     .spotlight => |sp| sp.pending.destroy(),
                 }
@@ -2427,6 +2485,24 @@ pub const IoUringHttpServer = struct {
                                 .err = err,
                             } }) catch {};
                         }
+                    },
+                    .audio_generations => |ag| {
+                        defer self.allocator.free(ag.body);
+                        const res = buildAudioGenerationsResponse(self.allocator, self.ace_music_pipe, self.served_model_name, ag.body, ag.keep_alive) catch |err| {
+                            local_events.append(self.allocator, .{ .enqueue_err = .{
+                                .conn_idx = ag.conn_idx,
+                                .conn_gen = ag.conn_gen,
+                                .err = err,
+                            } }) catch {};
+                            continue;
+                        };
+                        local_events.append(self.allocator, .{ .audio_generations_done = .{
+                            .conn_idx = ag.conn_idx,
+                            .conn_gen = ag.conn_gen,
+                            .resp = res.resp,
+                            .status_code = res.status_code,
+                            .close_conn = res.close_conn,
+                        } }) catch self.allocator.free(res.resp);
                     },
                     .enqueue => |ec| {
                         if (deferred_sp_head < deferred_spotlights.items.len or deferred_eq_head < deferred_enqueues.items.len) {
@@ -2837,6 +2913,7 @@ pub const IoUringHttpServer = struct {
         defer {
             for (local_events.items) |ev| switch (ev) {
                 .delta => |d| if (d.audio) |a| self.allocator.free(a),
+                .audio_generations_done => |ag| self.allocator.free(ag.resp),
                 else => {},
             };
             local_events.deinit(self.allocator);
@@ -5362,4 +5439,147 @@ test "buildAudioGenerationsResponse dispatches loaded ACE pipeline and returns 5
     const r400_dur = try buildAudioGenerationsResponse(allocator, &pipe, "ace-music-v1-flash", "{\"prompt\":\"hi\",\"duration_sec\":99.0}", true);
     defer allocator.free(r400_dur.resp);
     try std.testing.expectEqual(@as(u16, 400), r400_dur.status_code);
+}
+
+test "IoUringHttpServer dispatches POST /v1/audio/generations asynchronously while serving /health" {
+    const allocator = std.testing.allocator;
+    const safetensors = @import("../loader/safetensors.zig");
+    const cfg = ace_music.config.AceMusicConfig{
+        .sample_rate = 8_000,
+        .audio_channels = 2,
+        .latent_dim = 4,
+        .latent_downsample_factor = 400,
+        .hidden_size = 8,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 2,
+        .head_dim = 4,
+        .intermediate_size = 8,
+        .patch_size = 2,
+        .text_embed_dim = 4,
+        .max_duration_sec = 2.0,
+        .num_inference_steps = 2,
+        .qk_norm = true,
+        .mlp_swiglu = true,
+    };
+    const st_bytes = try ace_music.loader.buildSyntheticSafetensorsAlloc(allocator, &cfg, "transformer.", .f16, true, 202);
+    defer allocator.free(st_bytes);
+    var st = try safetensors.SafetensorsFile.fromSlice(allocator, st_bytes);
+    defer st.deinit();
+    var weights = try ace_music.loader.loadFromSafetensors(allocator, &st, &cfg);
+    defer weights.deinit();
+    const pipe = try ace_music.pipeline.AceMusicPipeline.init(cfg, weights.asAceMusicWeights(&cfg));
+
+    const Stub = struct {
+        fn enqueue(_: *anyopaque, _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) anyerror!u64 {
+            return error.UnsupportedModelArchitecture;
+        }
+        fn cancel(_: *anyopaque, _: u64) bool {
+            return false;
+        }
+        fn step(_: *anyopaque) anyerror!bool {
+            return false;
+        }
+        fn takeDeltas(_: *anyopaque, _: std.mem.Allocator) anyerror![]backend_mod.TokenDelta {
+            return &.{};
+        }
+        fn hasActive(_: *const anyopaque) bool {
+            return false;
+        }
+        fn metrics(_: *const anyopaque) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        fn info(_: *const anyopaque) backend_mod.ModelInfo {
+            return .{};
+        }
+        fn clear(_: *anyopaque) void {}
+        const vt = backend_mod.EngineBackend.VTable{
+            .enqueue = enqueue,
+            .cancelRequest = cancel,
+            .step = step,
+            .takeDeltas = takeDeltas,
+            .hasActiveWork = hasActive,
+            .snapshotMetrics = metrics,
+            .modelInfo = info,
+            .clearRadixCache = clear,
+        };
+    };
+    var stub: u8 = 0;
+    var srv = try IoUringHttpServer.initWithConfig(
+        allocator,
+        .{ 127, 0, 0, 1 },
+        0,
+        .{ .ptr = &stub, .vtable = &Stub.vt },
+        null,
+        .{
+            .served_model_name = "ace-music-v1-flash",
+            .ace_music_pipe = &pipe,
+            .log_requests = false,
+        },
+    );
+    defer srv.deinit();
+
+    const Client = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+
+        fn exchangeClose(pa: std.mem.Allocator, port: u16, req: []const u8) ![]u8 {
+            const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
+            if (fd < 0) return error.SocketFailed;
+            defer util.common.closeFd(fd);
+            var sa = std.posix.sockaddr.in{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            if (std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in)) != 0) return error.ConnectFailed;
+            try writeAllFd(fd, req);
+            var buf = std.ArrayList(u8).empty;
+            errdefer buf.deinit(pa);
+            var tmp: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(fd, &tmp, tmp.len);
+                if (n <= 0) break;
+                try buf.appendSlice(pa, tmp[0..@intCast(n)]);
+            }
+            return buf.toOwnedSlice(pa);
+        }
+
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const pa = std.heap.page_allocator;
+
+            // 1. Async audio generation returns valid 200 OK PCM16 WAV.
+            const body = "{\"prompt\":\"analog bass\",\"duration_sec\":0.1,\"seed\":3,\"response_format\":\"wav\"}";
+            const req1 = std.fmt.allocPrint(pa, "POST /v1/audio/generations HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
+            defer pa.free(req1);
+            const r1 = exchangeClose(pa, c.port, req1) catch return;
+            defer pa.free(r1);
+            if (!std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n")) return;
+            const b1 = (std.mem.indexOf(u8, r1, "\r\n\r\n") orelse return) + 4;
+            const wi = ace_music.wav.parseWav(r1[b1..]) catch return;
+            if (wi.format != .pcm16 or wi.num_frames != 800) return;
+
+            // 2. /health remains responsive.
+            const rh = exchangeClose(pa, c.port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch return;
+            defer pa.free(rh);
+            if (!std.mem.startsWith(u8, rh, "HTTP/1.1 200 OK\r\n")) return;
+
+            // 3. Invalid request returns 400 Bad Request via worker path.
+            const bad_req = "POST /v1/audio/generations HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            const r400 = exchangeClose(pa, c.port, bad_req) catch return;
+            defer pa.free(r400);
+            if (!std.mem.startsWith(u8, r400, "HTTP/1.1 400 Bad Request\r\n")) return;
+
+            c.ok.store(true, .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var client = Client{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, Client.run, .{&client});
+    try srv.run(&stop_flag);
+    thr.join();
+    try std.testing.expect(client.ok.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), srv.http_err_400);
 }
