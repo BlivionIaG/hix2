@@ -1574,7 +1574,7 @@ fn findMinimalConflictFreePad(
     elem_bytes: u32,
     tile_width: u32,
     pattern: LdsAccessPattern,
-    stride_elems: u32,
+    explicit_stride_elems: ?u32,
     step_bytes: u32,
 ) struct { pad_bytes: u32, wayness: u32 } {
     const base_row_bytes = tile_width * elem_bytes;
@@ -1583,15 +1583,17 @@ fn findMinimalConflictFreePad(
     var best_way: u32 = std.math.maxInt(u32);
     var p: u32 = 0;
     while (p <= cycle_bytes) : (p += step_bytes) {
+        const cand_row_bytes = base_row_bytes + p;
+        const cand_stride_elems = explicit_stride_elems orelse ((cand_row_bytes + elem_bytes - 1) / elem_bytes);
         const way = computeLdsConflictWayness(
             num_banks,
             bank_width_bytes,
             wave_size,
             elem_bytes,
             tile_width,
-            base_row_bytes + p,
+            cand_row_bytes,
             pattern,
-            stride_elems,
+            cand_stride_elems,
         );
         if (way == 1) return .{ .pad_bytes = p, .wayness = 1 };
         if (way < best_way) {
@@ -1648,9 +1650,9 @@ pub fn analyzeLds(opts: LdsProbeOptions) !LdsProbeReport {
         active_waves_per_simd = (max_wgs * waves_per_wg) / @max(@as(u32, 1), spec.simds_per_cu);
     }
 
-    const min_rec = findMinimalConflictFreePad(num_banks, bw, ws, eb, opts.width, opts.pattern, eff_stride_elems, eb);
+    const min_rec = findMinimalConflictFreePad(num_banks, bw, ws, eb, opts.width, opts.pattern, opts.stride_elems, eb);
     const aligned_step = @max(eb, bw);
-    const aligned_rec = findMinimalConflictFreePad(num_banks, bw, ws, eb, opts.width, opts.pattern, eff_stride_elems, aligned_step);
+    const aligned_rec = findMinimalConflictFreePad(num_banks, bw, ws, eb, opts.width, opts.pattern, opts.stride_elems, aligned_step);
 
     const rec_row_stride = base_row_bytes + min_rec.pad_bytes;
     const rec_lds_bytes = opts.height * rec_row_stride;
@@ -2114,10 +2116,17 @@ test "probe_lds derives bank/LDS defaults from targets.zig and analyzes common R
     try std.testing.expectEqual(@as(u32, 1), wpad20_b128.conflict_wayness);
     try std.testing.expectEqual(@as(u32, 8), wpad20_b128.lanes_per_phase);
 
-    // 7. Strided pattern and RDNA1 512B LDS granule.
+    // 7. Strided pattern (explicit stride and default row-derived stride recomputed during padding search).
     const strided_rep = try analyzeLds(.{ .arch = "gfx1011", .elem_bytes = 4, .width = 32, .height = 32, .pattern = .strided, .stride_elems = 16 });
     try std.testing.expectEqual(@as(u32, 512), strided_rep.lds_alloc_granule);
     try std.testing.expectEqual(@as(u32, 16), strided_rep.conflict_wayness);
+
+    const strided_auto = try analyzeLds(.{ .arch = "gfx1030", .elem_bytes = 2, .width = 32, .height = 32, .pattern = .strided });
+    try std.testing.expectEqual(@as(u32, 32), strided_auto.stride_elems);
+    try std.testing.expectEqual(@as(u32, 16), strided_auto.conflict_wayness);
+    try std.testing.expectEqual(@as(u32, 2), strided_auto.recommended_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 4), strided_auto.recommended_aligned_pad_bytes);
+    try std.testing.expectEqual(@as(u32, 1), strided_auto.recommended_wayness);
 
     // 8. JSON formatting smoke check.
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);

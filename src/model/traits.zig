@@ -173,7 +173,7 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
         pub const uses_hyper_connections: bool = (cfg.norm == .hc_mhc);
         pub const uses_qk_norm: bool = (cfg.norm == .qk_norm_rms);
         pub const uses_side_table: bool = (cfg.side_state != .none);
-        pub const uses_disk_side_state: bool = (cfg.side_state == .engram_disk or cfg.side_state == .ple);
+        pub const uses_disk_side_state: bool = (cfg.side_state == .engram_disk);
         pub const uses_ngram_hash: bool = (cfg.side_state == .ngram_hash);
         pub const uses_vision_vcn: bool = (cfg.multimodal == .vit_vcn);
         pub const uses_audio_codec: bool = (cfg.multimodal == .audio_mel_codec);
@@ -506,7 +506,8 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     try std.testing.expect(Presets.Qwen4.uses_sparse_index);
     try std.testing.expect(Presets.Qwen4.uses_recurrent_state);
     try std.testing.expect(Presets.Qwen4.uses_hyper_connections);
-    try std.testing.expect(Presets.Qwen4.uses_disk_side_state);
+    try std.testing.expect(Presets.Qwen4.uses_side_table);
+    try std.testing.expect(!Presets.Qwen4.uses_disk_side_state);
     try std.testing.expect(Presets.Qwen4.uses_vision_vcn);
     try std.testing.expectEqual(@as(u32, 8), Presets.Qwen4.gqa_ratio);
 
