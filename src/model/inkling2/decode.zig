@@ -2122,6 +2122,27 @@ pub const MegaModel = struct {
     /// Streaming loader for native `FITQ 2.0` (`fitq_manifest.json`) Inkling-2 checkpoints,
     /// populating `MegaModel` dense projections, MoE expert descriptor tables (resident or
     /// `Inkling2Fitq2Pager` offload), norms, convs, routers, and `layer_descs` for TP=1/2/4/8.
+    pub fn computeFitq2ArenaBytes(
+        sz: fitq2_loader.Fitq2PackSizing,
+        tp_world: u32,
+        host_embed: bool,
+        has_moe_offload: bool,
+        pager_bytes: usize,
+        n_exp: usize,
+        vocab_local: u32,
+    ) usize {
+        const w64: u64 = @max(@as(u64, 1), tp_world);
+        const emb_vram_bytes: u64 = if (host_embed) 0 else sz.embed_bytes;
+        const lm_head_rank_bytes: u64 = if (sz.lm_head_bytes > 0) (sz.lm_head_bytes + w64 - 1) / w64 else 0;
+        const sharded_dense_rank_bytes: u64 = if (sz.sharded_dense_bytes > 0) (sz.sharded_dense_bytes + w64 - 1) / w64 else 0;
+        const non_moe_bytes: usize = @intCast(emb_vram_bytes +| lm_head_rank_bytes +| sharded_dense_rank_bytes +| sz.replicated_other_bytes +| sz.dense_i8_bytes +| 32 * 1024 * 1024);
+        const moe_rank_bytes: u64 = if (sz.hi2_bytes > 0) (sz.hi2_bytes + w64 - 1) / w64 else 0;
+        const moe_bytes: usize = if (!has_moe_offload) @intCast(moe_rank_bytes +| 16 * 1024 * 1024) else 0;
+        const desc_bytes: usize = cfg.num_hidden_layers * (3 * n_exp * @sizeOf(abi.Hix2FitqDesc) + 1024) + 64 * 1024;
+        const scratch_bytes: usize = @as(usize, vocab_local) * @sizeOf(f32) * 2 + 48 * 1024 * 1024;
+        return non_moe_bytes +| moe_bytes +| pager_bytes +| desc_bytes +| scratch_bytes;
+    }
+
     pub fn initFromFitq2ShardedWithOffloadEx(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -2166,13 +2187,8 @@ pub const MegaModel = struct {
         const vocab_start: u32 = sh_plan.vocabStart();
         const vocab_local: u32 = sh_plan.vocabLocal();
 
-        const emb_vram_bytes: u64 = if (host_embed) 0 else sz.embed_bytes;
-        const non_moe_bytes: usize = @intCast(emb_vram_bytes +| sz.lm_head_bytes +| sz.sharded_dense_bytes +| sz.replicated_other_bytes +| sz.dense_i8_bytes +| 32 * 1024 * 1024);
-        const moe_bytes: usize = if (moe_offload == null) @intCast(sz.hi2_bytes / tp_world +| 16 * 1024 * 1024) else 0;
         const pager_bytes = PagerMod.KvConvPager.requiredArenaBytesWithHeads(kv_mode, num_seqs, blocks_per_visit, max_seq_len, nkv);
-        const desc_bytes: usize = cfg.num_hidden_layers * (3 * n_exp * @sizeOf(abi.Hix2FitqDesc) + 1024) + 64 * 1024;
-        const scratch_bytes: usize = @as(usize, vocab_local) * @sizeOf(f32) * 2 + 48 * 1024 * 1024;
-        const arena_bytes = non_moe_bytes +| moe_bytes +| pager_bytes +| desc_bytes +| scratch_bytes;
+        const arena_bytes = computeFitq2ArenaBytes(sz, tp_world, host_embed, moe_offload != null, pager_bytes, n_exp, vocab_local);
 
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
@@ -2789,6 +2805,31 @@ test "pollRingComplete detects BarrierAborted and KernelFailed statuses" {
 
     pkt.status = 7;
     try std.testing.expectError(error.KernelFailed, pollRingComplete(&pkt, 1, 1_000_000));
+}
+
+test "computeFitq2ArenaBytes divides sharded weights by tp_world and honors host_embed/moe_offload" {
+    const sz = fitq2_loader.Fitq2PackSizing{
+        .has_pack = true,
+        .is_single_copy = true,
+        .embed_bytes = 512 * 1024 * 1024,
+        .lm_head_bytes = 1000 * 1024 * 1024 + 1,
+        .sharded_dense_bytes = 2000 * 1024 * 1024 + 3,
+        .replicated_other_bytes = 128 * 1024 * 1024,
+        .dense_i8_bytes = 64 * 1024 * 1024,
+        .hi2_bytes = 8000 * 1024 * 1024 + 5,
+    };
+    const tp1 = MegaModel.computeFitq2ArenaBytes(sz, 1, false, false, 16 * 1024 * 1024, 64, 200_000);
+    const tp4 = MegaModel.computeFitq2ArenaBytes(sz, 4, false, false, 16 * 1024 * 1024, 64, 200_000);
+    const saved_lm = sz.lm_head_bytes - (sz.lm_head_bytes + 3) / 4;
+    const saved_dense = sz.sharded_dense_bytes - (sz.sharded_dense_bytes + 3) / 4;
+    const saved_moe = sz.hi2_bytes - (sz.hi2_bytes + 3) / 4;
+    try std.testing.expectEqual(@as(usize, @intCast(saved_lm + saved_dense + saved_moe)), tp1 - tp4);
+
+    // host_embed drops embed_bytes from VRAM arena; moe_offload drops per-rank MoE + 16 MiB slack
+    const tp4_he = MegaModel.computeFitq2ArenaBytes(sz, 4, true, false, 16 * 1024 * 1024, 64, 200_000);
+    try std.testing.expectEqual(@as(usize, @intCast(sz.embed_bytes)), tp4 - tp4_he);
+    const tp4_off = MegaModel.computeFitq2ArenaBytes(sz, 4, true, true, 16 * 1024 * 1024, 64, 200_000);
+    try std.testing.expectEqual(@as(usize, @intCast((sz.hi2_bytes + 3) / 4 + 16 * 1024 * 1024)), tp4_he - tp4_off);
 }
 
 test {
