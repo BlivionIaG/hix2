@@ -2273,8 +2273,14 @@ pub fn computeWeightVramBytesTpExStageWithMoeBudget(
                 isV7ExpertSidecarEntry(ent.name));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
+            // Under OUTER_SVH + rot_out == 128, uploadHi2V7Blob allocates a derived
+            // `rows * sizeof(f32)` post-unrotation scale buffer alongside w2.hi2v7_scale_mult.
+            const post_unrot_extra: usize = if (std.mem.endsWith(u8, ent.name, ".w2.hi2v7_scale_mult"))
+                std.mem.alignForward(usize, @max(raw_len, 64), 256) + 256
+            else
+                0;
             if (v7_ep_active and (isV7ExpertBlobEntry(ent.name) or isV7ExpertSidecarEntry(ent.name))) {
-                const entry_bytes = std.mem.alignForward(usize, @max(raw_len, 64), 128) + 256;
+                const entry_bytes = std.mem.alignForward(usize, @max(raw_len, 64), 128) + 256 + post_unrot_extra;
                 if (w <= ep_rank_blob_bytes.len) {
                     if (parseV7ExpertIdx(ent.name)) |eid| {
                         ep_rank_blob_bytes[eid % w] += entry_bytes;
@@ -2324,7 +2330,7 @@ pub fn computeWeightVramBytesTpExStageWithMoeBudget(
                     }
                     break :blk base_shard + v6_margin + shard_overhead;
                 } else raw_len;
-                vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256;
+                vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256 + post_unrot_extra;
             }
         }
         if (endsWithQuantBlob(ent.name)) {
@@ -3111,6 +3117,17 @@ test "isEntryShardedForTpEx and computeWeightVramBytesTpExStage shard hi2v7 expe
     const b_var_ep_sc = computeWeightVramBytesTpExStageWithMoeBudget(&var_ep_with_sc, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = true });
     try t.expect(b_var_ep >= big_sz + 64 * 1024);
     try t.expectEqual(b_var_ep + big_sc + 256, b_var_ep_sc);
+
+    // w2.hi2v7_scale_mult also reserves the derived OUTER_SVH post_unrot_scale buffer (rows * sizeof(f32)).
+    var n_e0_w2_sc = "L0.moe.e0.w2.hi2v7_scale_mult".*;
+    const big_w2_sc: u64 = 8192 * @sizeOf(f32); // 32 KiB (hidden_size > 4096)
+    const var_ep_with_w2_sc = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ big_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sz },
+        .{ .name = &n_e0_w2_sc, .dtype = .f32, .ndim = 1, .shape = .{ big_w2_sc / 4, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_w2_sc },
+        .{ .name = &n_e1_w13, .dtype = .u8, .ndim = 1, .shape = .{ small_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sz },
+    };
+    const b_var_ep_w2_sc = computeWeightVramBytesTpExStageWithMoeBudget(&var_ep_with_w2_sc, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = true });
+    try t.expectEqual(b_var_ep + 2 * (big_w2_sc + 256), b_var_ep_w2_sc);
 
     // Null budget stays conservative (full raw_len) to prevent accidental OOM in legacy callers.
     const b_tp3_null = computeWeightVramBytesTpExStage(&entries, 256, false, 3, false, false, null);
