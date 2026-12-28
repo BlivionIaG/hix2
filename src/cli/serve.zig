@@ -2449,7 +2449,7 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "hy41", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "hy41", out);
     if (opts.backend_kind != .kfd_aql) {
         try out.print("Error: hy41 production serving supports only KFD/AQL backend (got {s})\n", .{@tagName(opts.backend_kind)});
         return error.UnsupportedBackend;
@@ -3735,6 +3735,7 @@ pub const ModernBertServeOpts = struct {
     moe_token_alpha_explicit: bool = false,
     moe_adaptive_skip: moe_adaptive_skip.MoeAdaptiveSkipMode = .off,
     moe_ssd_cache: ?[]const u8 = null,
+    nvme_offload_dir: ?[]const u8 = null,
     cpu_threads: usize = 0,
     serve_host: []const u8,
     serve_port: u16,
@@ -3808,7 +3809,7 @@ pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
-    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache, "modernbert", out);
+    try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "modernbert", out);
     const pfp = opts.pack_file_path orelse {
         try out.print("Error: modernbert serving requires --model <dir|repo>\n", .{});
         return error.InvalidArgs;
@@ -6294,6 +6295,25 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
         }, &ew),
     );
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "--moe-ssd-cache") != null);
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(
+        error.InvalidArgs,
+        runModernBertServe(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .pack_file_path = null,
+            .tokenizer_path = null,
+            .served_model_name = "mb",
+            .active_model_cfg = model_config.defaultsForArch(.modernbert),
+            .default_eos_id = null,
+            .nvme_offload_dir = "/tmp/nvme",
+            .serve_host = "127.0.0.1",
+            .serve_port = 0,
+            .run_test_server = false,
+            .run_serve = false,
+        }, &ew),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "modernbert") != null);
 }
 
 test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects unsupported overrides" {
@@ -6394,6 +6414,12 @@ test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects
     c_ssd.moe_ssd_cache = "/tmp/ssd";
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_ssd }, &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
+
+    var c_nvme = base_common;
+    c_nvme.nvme_offload_dir = "/tmp/nvme";
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, runHy41Serve(.{ .common = c_nvme }, &ew));
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "hy41") != null);
 
     var c_test_srv = base_common;

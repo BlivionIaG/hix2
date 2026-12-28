@@ -274,6 +274,7 @@ fn makeModernBertServeOpts(
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
         .moe_adaptive_skip = cli.moe_adaptive_skip,
         .moe_ssd_cache = cli.moe_ssd_cache,
+        .nvme_offload_dir = cli.nvme_offload_dir,
         .cpu_threads = cli.cpu_threads,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
