@@ -189,7 +189,7 @@ pub const CompiledSchema = struct {
         errdefer cs.deinit(allocator);
         cs.arena_buf = std.heap.ArenaAllocator.init(allocator);
         const arena = cs.arena_buf.?.allocator();
-        const parsed = try std.json.parseFromSlice(std.json.Value, arena, schema_json, .{});
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, schema_json, .{ .parse_numbers = false });
         cs.root = try compileValue(allocator, arena, &cs, parsed.value);
         return cs;
     }
@@ -693,6 +693,17 @@ fn constNumStartByte(s: *JsonState, target_raw: []const u8, b: u8) bool {
     return false;
 }
 
+fn expPrefixMatches(acc: u64, req_abs: u64, has_nonzero: bool, next_digit: u64) bool {
+    const next = std.math.mul(u64, acc, 10) catch return false;
+    const next2 = std.math.add(u64, next, next_digit) catch return false;
+    if (req_abs == 0) return next2 == 0;
+    if (!has_nonzero and next_digit == 0) return true;
+    if (next2 > req_abs) return false;
+    var p = req_abs;
+    while (p > next2) p /= 10;
+    return p == next2;
+}
+
 fn constNumStepByte(s: *JsonState, target_raw: []const u8, b: u8) bool {
     const target = parseCanonicalConstNum(target_raw);
     switch (s.num_phase) {
@@ -761,7 +772,7 @@ fn constNumStepByte(s: *JsonState, target_raw: []const u8, b: u8) bool {
                     const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
                     if (req < 0) return false;
                     const d: u64 = b - '0';
-                    if (d > @as(u64, @intCast(req))) return false;
+                    if (!expPrefixMatches(0, @intCast(req), false, d)) return false;
                     s.const_exp_acc = d;
                 }
                 s.num_phase = .exp_digits;
@@ -775,7 +786,7 @@ fn constNumStepByte(s: *JsonState, target_raw: []const u8, b: u8) bool {
                 const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
                 const req_abs: u64 = @abs(req);
                 const d: u64 = b - '0';
-                if (d > req_abs) return false;
+                if (!expPrefixMatches(0, req_abs, false, d)) return false;
                 s.const_exp_acc = d;
             }
             s.num_phase = .exp_digits;
@@ -786,10 +797,9 @@ fn constNumStepByte(s: *JsonState, target_raw: []const u8, b: u8) bool {
             if (!target.is_zero) {
                 const req = std.math.sub(i64, target.exp10, s.const_mant_exp) catch return false;
                 const req_abs: u64 = @abs(req);
-                const next = std.math.mul(u64, s.const_exp_acc, 10) catch return false;
-                const next2 = std.math.add(u64, next, b - '0') catch return false;
-                if (next2 > req_abs) return false;
-                s.const_exp_acc = next2;
+                const d: u64 = b - '0';
+                if (!expPrefixMatches(s.const_exp_acc, req_abs, s.const_exp_acc != 0, d)) return false;
+                s.const_exp_acc = s.const_exp_acc * 10 + d;
             }
             return true;
         },
@@ -817,6 +827,9 @@ pub const JsonState = struct {
     active_node: u16 = 0,
     str_escape: bool = false,
     u_hex_rem: u8 = 0,
+    u_acc: u16 = 0,
+    u_high_surr: u16 = 0,
+    u_expect_low: enum(u8) { none, need_bs, need_u } = .none,
     // Enum / object-key incremental matching state (no heap allocation).
     str_match_active: bool = false,
     str_match_pos: u16 = 0,
@@ -950,6 +963,9 @@ pub const JsonMatcher = struct {
                 s.mode = .in_string;
                 s.str_escape = false;
                 s.u_hex_rem = 0;
+                s.u_acc = 0;
+                s.u_high_surr = 0;
+                s.u_expect_low = .none;
                 s.utf8_cont_rem = 0;
                 s.str_match_active = false;
                 s.str_is_enum = false;
@@ -960,6 +976,9 @@ pub const JsonMatcher = struct {
                 s.mode = .in_string;
                 s.str_escape = false;
                 s.u_hex_rem = 0;
+                s.u_acc = 0;
+                s.u_high_surr = 0;
+                s.u_expect_low = .none;
                 s.utf8_cont_rem = 0;
                 s.str_match_active = true;
                 s.str_is_enum = true;
@@ -1060,6 +1079,9 @@ pub const JsonMatcher = struct {
                     s.mode = .in_string;
                     s.str_escape = false;
                     s.u_hex_rem = 0;
+                    s.u_acc = 0;
+                    s.u_high_surr = 0;
+                    s.u_expect_low = .none;
                     s.utf8_cont_rem = 0;
                     s.str_match_active = false;
                     s.str_is_enum = false;
@@ -1278,24 +1300,74 @@ pub const JsonMatcher = struct {
         }
     }
 
+    fn hexVal(b: u8) ?u16 {
+        if (b >= '0' and b <= '9') return b - '0';
+        if (b >= 'a' and b <= 'f') return 10 + (b - 'a');
+        if (b >= 'A' and b <= 'F') return 10 + (b - 'A');
+        return null;
+    }
+
+    fn feedCodepointUtf8(s: *JsonState, schema: *const CompiledSchema, cp: u21) bool {
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &buf) catch return false;
+        for (buf[0..n]) |ub| {
+            if (!stepConstrainedStringByte(s, schema, ub)) return false;
+        }
+        return true;
+    }
+
     fn stepStateByte(s: *JsonState, schema: *const CompiledSchema, b: u8) bool {
         switch (s.mode) {
             .complete => return isWs(b),
             .expect_value => return stepFrameExpect(s, schema, b),
             .in_string, .in_key => {
                 const is_key = (s.mode == .in_key);
+                if (s.u_expect_low != .none) {
+                    if (s.u_expect_low == .need_bs) {
+                        if (b != '\\') return false;
+                        s.u_expect_low = .need_u;
+                        return true;
+                    }
+                    if (b != 'u') return false;
+                    s.u_expect_low = .none;
+                    s.u_hex_rem = 4;
+                    s.u_acc = 0;
+                    return true;
+                }
                 if (s.u_hex_rem > 0) {
-                    if (!isHex(b)) return false;
+                    const hv = hexVal(b) orelse return false;
+                    s.u_acc = (s.u_acc << 4) | hv;
                     s.u_hex_rem -= 1;
+                    if (s.u_hex_rem == 0 and s.str_match_active and s.str_is_enum) {
+                        const unit = s.u_acc;
+                        s.u_acc = 0;
+                        if (s.u_high_surr != 0) {
+                            if (unit < 0xDC00 or unit > 0xDFFF) return false;
+                            const hi: u21 = s.u_high_surr - 0xD800;
+                            const lo: u21 = unit - 0xDC00;
+                            s.u_high_surr = 0;
+                            const cp: u21 = 0x10000 + (hi << 10) + lo;
+                            return feedCodepointUtf8(s, schema, cp);
+                        }
+                        if (unit >= 0xD800 and unit <= 0xDBFF) {
+                            s.u_high_surr = unit;
+                            s.u_expect_low = .need_bs;
+                            return true;
+                        }
+                        if (unit >= 0xDC00 and unit <= 0xDFFF) return false;
+                        return feedCodepointUtf8(s, schema, @intCast(unit));
+                    }
                     return true;
                 }
                 if (s.str_escape) {
                     s.str_escape = false;
                     if (b == 'u') {
-                        // Reject \uXXXX inside constrained keys/enums so escaped spelling
-                        // cannot alias a declared key and bypass schema validation.
-                        if (s.str_match_active) return false;
+                        // Reject \uXXXX inside constrained object keys so escaped spelling
+                        // cannot alias a declared key and bypass duplicate/schema checks.
+                        // Enum/const string values decode \uXXXX (including surrogate pairs).
+                        if (s.str_match_active and !s.str_is_enum) return false;
                         s.u_hex_rem = 4;
+                        s.u_acc = 0;
                         return true;
                     }
                     const unesc = jsonEscapeChar(b) orelse return false;
@@ -1970,7 +2042,7 @@ pub fn applyBitmaskBatchF32(
     if (vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
     const n_words = maskWords(vocab_size);
     if (logits_stride < vocab_size) return error.LogitsBufferTooSmall;
-    if (mask_stride_u32 < n_words) return error.BitmaskBufferTooSmall;
+    if (mask_stride_u32 != 0 and mask_stride_u32 < n_words) return error.BitmaskBufferTooSmall;
     const need_logits = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, logits_stride), vocab_size);
     const need_mask = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, mask_stride_u32), n_words);
     if (logits.len < need_logits) return error.LogitsBufferTooSmall;
@@ -1999,7 +2071,7 @@ pub fn applyBitmaskBatchF16(
     if (vocab_size > MAX_SUPPORTED_VOCAB) return error.VocabTooLarge;
     const n_words = maskWords(vocab_size);
     if (logits_stride < vocab_size) return error.LogitsBufferTooSmall;
-    if (mask_stride_u32 < n_words) return error.BitmaskBufferTooSmall;
+    if (mask_stride_u32 != 0 and mask_stride_u32 < n_words) return error.BitmaskBufferTooSmall;
     const need_logits = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, logits_stride), vocab_size);
     const need_mask = try std.math.add(usize, try std.math.mul(usize, m_rows - 1, mask_stride_u32), n_words);
     if (logits_bits.len < need_logits) return error.LogitsBufferTooSmall;
@@ -2051,6 +2123,9 @@ pub fn hashJsonState(s: *const JsonState) u64 {
             h = hashMixInt(h, u16, s.active_node);
             h = hashMixByte(h, @intFromBool(s.str_escape));
             h = hashMixByte(h, s.u_hex_rem);
+            h = hashMixInt(h, u16, s.u_acc);
+            h = hashMixInt(h, u16, s.u_high_surr);
+            h = hashMixByte(h, @intFromEnum(s.u_expect_low));
             h = hashMixByte(h, @intFromBool(s.str_match_active));
             if (s.str_match_active) {
                 h = hashMixInt(h, u16, s.str_match_pos);
@@ -2104,6 +2179,9 @@ pub fn jsonStateEql(a: *const JsonState, b: *const JsonState) bool {
             if (a.active_node != b.active_node or
                 a.str_escape != b.str_escape or
                 a.u_hex_rem != b.u_hex_rem or
+                a.u_acc != b.u_acc or
+                a.u_high_surr != b.u_high_surr or
+                a.u_expect_low != b.u_expect_low or
                 a.str_match_active != b.str_match_active or
                 a.utf8_cont_rem != b.utf8_cont_rem) return false;
             if (a.utf8_cont_rem > 0 and (a.utf8_next_min != b.utf8_next_min or a.utf8_next_max != b.utf8_next_max)) return false;
@@ -2852,4 +2930,91 @@ test "BitmaskCache isolates entries across different schemas and same-size vocab
     const r3 = try cache.lookupOrFill(&m_str, vocab_b, &out_vb);
     try std.testing.expect(!r3.hit);
     try std.testing.expectEqual(@as(u32, 0b010), out_vb[0]);
+}
+
+test "const string decodes Unicode escapes and surrogate pairs while keys stay strict" {
+    // Control byte U+0001 cannot appear unescaped in JSON; must match via \u0001.
+    var cs_ctrl = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":\"\\u0001\"}");
+    defer cs_ctrl.deinit(std.testing.allocator);
+    var mc = JsonMatcher.init(&cs_ctrl);
+    try std.testing.expect(mc.advanceBytes("\"\\u0001\""));
+    try std.testing.expect(mc.isComplete());
+    var mc_bad = JsonMatcher.init(&cs_ctrl);
+    try std.testing.expect(!mc_bad.advanceBytes("\"\\u0002\""));
+
+    // Surrogate pair U+1F600 (😀) matches literal UTF-8 const.
+    var cs_emoji = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":\"😀\"}");
+    defer cs_emoji.deinit(std.testing.allocator);
+    var me = JsonMatcher.init(&cs_emoji);
+    try std.testing.expect(me.advanceBytes("\"\\uD83D\\uDE00\""));
+    try std.testing.expect(me.isComplete());
+    // Lone high/low surrogates rejected.
+    var me_hi = JsonMatcher.init(&cs_emoji);
+    try std.testing.expect(!me_hi.advanceBytes("\"\\uD83D\""));
+    var me_lo = JsonMatcher.init(&cs_emoji);
+    try std.testing.expect(!me_lo.advanceBytes("\"\\uDE00\""));
+
+    // Object property keys still reject \uXXXX escapes.
+    var cs_obj = try CompiledSchema.compileFromJson(
+        std.testing.allocator,
+        "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":\"integer\"}}}",
+    );
+    defer cs_obj.deinit(std.testing.allocator);
+    var mo = JsonMatcher.init(&cs_obj);
+    try std.testing.expect(!mo.advanceBytes("{\"\\u0061\""));
+}
+
+test "const numeric preserves full precision and rejects dead-end exponent prefixes" {
+    // > 2^53 float literal must not round to 9007199254740992.
+    var cs_big = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":9007199254740993.0}");
+    defer cs_big.deinit(std.testing.allocator);
+    var mb_ok = JsonMatcher.init(&cs_big);
+    try std.testing.expect(mb_ok.advanceBytes("9007199254740993"));
+    try std.testing.expect(mb_ok.isComplete());
+    var mb_bad = JsonMatcher.init(&cs_big);
+    try std.testing.expect(!mb_bad.advanceBytes("9007199254740992"));
+
+    // Exponent prefix check for {"const":100} (required exponent 2 after "1e").
+    var cs_100 = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":100}");
+    defer cs_100.deinit(std.testing.allocator);
+    var m_dead = JsonMatcher.init(&cs_100);
+    try std.testing.expect(m_dead.advanceBytes("1e"));
+    try std.testing.expect(!m_dead.canAcceptBytes("1"));
+    try std.testing.expect(!m_dead.canAcceptBytes("+1"));
+    try std.testing.expect(m_dead.canAcceptBytes("02"));
+    try std.testing.expect(m_dead.advanceBytes("+02"));
+    try std.testing.expect(m_dead.isComplete());
+
+    // Multi-digit exponent prefix for {"const":1e12}.
+    var cs_1e12 = try CompiledSchema.compileFromJson(std.testing.allocator, "{\"const\":1000000000000}");
+    defer cs_1e12.deinit(std.testing.allocator);
+    var m_e12 = JsonMatcher.init(&cs_1e12);
+    try std.testing.expect(m_e12.advanceBytes("1e"));
+    try std.testing.expect(m_e12.canAcceptBytes("1"));
+    try std.testing.expect(!m_e12.canAcceptBytes("2"));
+    try std.testing.expect(m_e12.advanceBytes("12"));
+    try std.testing.expect(m_e12.isComplete());
+}
+
+test "applyBitmaskBatchF32/F16 allow zero mask_stride_u32 broadcast" {
+    var logits_f32 = [_]f32{ 1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0 };
+    var logits_f16 = [_]u16{ 0x3C00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800 };
+    const shared_mask = [_]u32{0b0101}; // tokens 0 and 2 allowed on every row
+
+    try applyBitmaskBatchF32(&logits_f32, 4, &shared_mask, 0, 2, 4, true);
+    try applyBitmaskBatchF16(&logits_f16, 4, &shared_mask, 0, 2, 4, true);
+
+    try std.testing.expectEqual(@as(f32, 1.0), logits_f32[0]);
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits_f32[1])));
+    try std.testing.expectEqual(@as(f32, 3.0), logits_f32[2]);
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits_f32[3])));
+    try std.testing.expectEqual(@as(f32, 10.0), logits_f32[4]);
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits_f32[5])));
+    try std.testing.expectEqual(@as(f32, 30.0), logits_f32[6]);
+    try std.testing.expectEqual(F32_NEG_INF_BITS, @as(u32, @bitCast(logits_f32[7])));
+
+    try std.testing.expectEqual(@as(u16, 0x3C00), logits_f16[0]);
+    try std.testing.expectEqual(F16_NEG_INF_BITS, logits_f16[1]);
+    try std.testing.expectEqual(@as(u16, 0x4500), logits_f16[4]);
+    try std.testing.expectEqual(F16_NEG_INF_BITS, logits_f16[7]);
 }

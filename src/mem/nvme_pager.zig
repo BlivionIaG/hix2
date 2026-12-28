@@ -272,6 +272,14 @@ pub const PosixPreadvBackend = struct {
         if (reqs.len == 0) return 0;
         if (reqs.len > self.queue_depth) return error.BatchTooLarge;
 
+        // Validate the entire batch before mutating state or issuing any reads so a
+        // rejected request never leaves partial completions retained.
+        if (self.strict_alignment) {
+            for (reqs) |req| {
+                try validateAlignedRead(req.dst.ptr, req.dst.len, req.offset);
+            }
+        }
+
         self.completed_len = 0;
         self.stats_val.batches_submitted += 1;
         self.stats_val.reqs_submitted += reqs.len;
@@ -279,9 +287,6 @@ pub const PosixPreadvBackend = struct {
         var i: usize = 0;
         var iovs: [MAX_PREADV_IOV]std.posix.iovec = undefined;
         while (i < reqs.len) {
-            if (self.strict_alignment) {
-                try validateAlignedRead(reqs[i].dst.ptr, reqs[i].dst.len, reqs[i].offset);
-            }
             const run_start_off = reqs[i].offset;
             var expected_end = run_start_off + reqs[i].dst.len;
             var n_vec: usize = 1;
@@ -289,9 +294,6 @@ pub const PosixPreadvBackend = struct {
 
             var j = i + 1;
             while (j < reqs.len and n_vec < MAX_PREADV_IOV) : (j += 1) {
-                if (self.strict_alignment) {
-                    try validateAlignedRead(reqs[j].dst.ptr, reqs[j].dst.len, reqs[j].offset);
-                }
                 if (reqs[j].offset != expected_end) break;
                 iovs[n_vec] = .{ .base = reqs[j].dst.ptr, .len = reqs[j].dst.len };
                 expected_end += reqs[j].dst.len;
@@ -638,12 +640,15 @@ pub const AlignedBouncePool = struct {
         in_flight: bool = false,
         pin_count: u32 = 0,
         key: ExpertKey = .{ .layer_idx = 0, .expert_idx = 0 },
+        storage_id: u64 = 0,
+        offset: u64 = 0,
         lru_tick: u64 = 0,
     };
 
     pub const AcquireResult = struct {
         slot_idx: u32,
         hit: bool,
+        in_flight: bool = false,
         buf: []align(DISK_ALIGN) u8,
     };
 
@@ -688,13 +693,25 @@ pub const AlignedBouncePool = struct {
         return @alignCast(self.backing[off .. off + self.slot_bytes]);
     }
 
-    /// Acquires a bounce slot for `key`. On cache hit, returns the existing slot
-    /// (preserving `lru_tick` when `is_scan == true` to prevent scan pollution).
-    /// On miss, evicts the least-recently-used unpinned idle slot.
+    /// Acquires a bounce slot for `key` under default storage/offset `(0, 0)`.
     pub fn acquireForRead(self: *AlignedBouncePool, key: ExpertKey, is_scan: bool) Error!AcquireResult {
+        return self.acquireForReadAt(key, 0, 0, is_scan);
+    }
+
+    /// Acquires a bounce slot keyed by `(key, storage_id, offset)`.
+    /// Matches valid ready entries (`hit=true`) as well as already in-flight entries
+    /// (`hit=false, in_flight=true`) so duplicate requests in a batch coalesce onto one
+    /// slot and one disk read. On miss, evicts the least-recently-used unpinned idle slot.
+    pub fn acquireForReadAt(
+        self: *AlignedBouncePool,
+        key: ExpertKey,
+        storage_id: u64,
+        offset: u64,
+        is_scan: bool,
+    ) Error!AcquireResult {
         for (self.slots, 0..) |*s, idx| {
-            if (s.valid and s.key.eql(key)) {
-                self.stats.hits += 1;
+            if ((s.valid or s.in_flight) and s.key.eql(key) and s.storage_id == storage_id and s.offset == offset) {
+                if (s.valid) self.stats.hits += 1;
                 if (!is_scan) {
                     self.tick += 1;
                     s.lru_tick = self.tick;
@@ -702,7 +719,8 @@ pub const AlignedBouncePool = struct {
                 s.pin_count += 1;
                 return .{
                     .slot_idx = @intCast(idx),
-                    .hit = true,
+                    .hit = s.valid,
+                    .in_flight = s.in_flight,
                     .buf = try self.slotSlice(@intCast(idx)),
                 };
             }
@@ -734,11 +752,14 @@ pub const AlignedBouncePool = struct {
             .in_flight = true,
             .pin_count = 1,
             .key = key,
+            .storage_id = storage_id,
+            .offset = offset,
             .lru_tick = if (is_scan) 0 else self.tick,
         };
         return .{
             .slot_idx = @intCast(vi),
             .hit = false,
+            .in_flight = false,
             .buf = try self.slotSlice(@intCast(vi)),
         };
     }
@@ -763,9 +784,20 @@ pub const AlignedBouncePool = struct {
     pub fn invalidate(self: *AlignedBouncePool, slot_idx: u32) Error!void {
         if (slot_idx >= self.slots.len) return error.SlotOutOfRange;
         if (self.slots[slot_idx].in_flight) return error.SlotInFlight;
+        // Preserve active pin_count so callers still holding this buffer cannot have it
+        // evicted/overwritten until every pin is released.
         self.slots[slot_idx].valid = false;
-        self.slots[slot_idx].pin_count = 0;
         self.slots[slot_idx].lru_tick = 0;
+    }
+
+    /// Invalidates all non-in-flight entries while preserving any active pins.
+    pub fn invalidateAllIdle(self: *AlignedBouncePool) void {
+        for (self.slots) |*s| {
+            if (!s.in_flight) {
+                s.valid = false;
+                s.lru_tick = 0;
+            }
+        }
     }
 };
 
@@ -900,6 +932,11 @@ pub const ExpertLoadEvent = struct {
 };
 
 pub const NvmeExpertSlotRing = struct {
+    const PendingWaiter = struct {
+        req_idx: u16,
+        admit: bool,
+    };
+
     backend: BlockIoBackend,
     pool: AlignedBouncePool,
     cold_hits: ColdHitTable,
@@ -907,10 +944,15 @@ pub const NvmeExpertSlotRing = struct {
     pending_slots: [MAX_QUEUE_DEPTH]u32 = undefined,
     pending_keys: [MAX_QUEUE_DEPTH]ExpertKey = undefined,
     pending_admit: [MAX_QUEUE_DEPTH]bool = undefined,
+    pending_waiters: [MAX_QUEUE_DEPTH]PendingWaiter = undefined,
     pending_count: usize = 0,
+    pending_waiter_count: usize = 0,
     backend_pending: usize = 0,
+    bound_fd: ?util.common.Fd = null,
+    mapping_epoch: u64 = 1,
     cache_hits: u64 = 0,
     disk_reads: u64 = 0,
+    coalesced_dups: u64 = 0,
 
     pub fn init(
         io_backend: BlockIoBackend,
@@ -931,8 +973,31 @@ pub const NvmeExpertSlotRing = struct {
         self.cold_hits.deinit();
     }
 
+    /// Rotates the ring's storage mapping identity (call when reopening a backing file
+    /// that might reuse the same OS `fd` integer) and invalidates idle cached slots.
+    pub fn rebindMapping(self: *NvmeExpertSlotRing) void {
+        self.mapping_epoch +%= 1;
+        if (self.mapping_epoch == 0) self.mapping_epoch = 1;
+        self.bound_fd = null;
+        self.pool.invalidateAllIdle();
+    }
+
+    fn currentStorageId(self: *NvmeExpertSlotRing, fd: util.common.Fd) u64 {
+        if (self.bound_fd == null or self.bound_fd.? != fd) {
+            if (self.bound_fd != null) {
+                self.mapping_epoch +%= 1;
+                if (self.mapping_epoch == 0) self.mapping_epoch = 1;
+                self.pool.invalidateAllIdle();
+            }
+            self.bound_fd = fd;
+        }
+        const fd_bits: u64 = @bitCast(@as(i64, fd));
+        return util.common.splitmix64Mix(self.mapping_epoch ^ (fd_bits *% 0x9E37_79B9_7F4A_7C15));
+    }
+
     /// Acquires bounce slots for `reqs`, emits immediate cache-hit events into `out_hits`,
-    /// and submits all misses in one batched backend call. Returns `{ hits, submitted }`.
+    /// coalesces duplicate in-flight `(key, storage_id, offset)` misses onto a single disk
+    /// read, and submits all unique misses in one batched backend call. Returns `{ hits, submitted }`.
     pub fn submitLoads(
         self: *NvmeExpertSlotRing,
         fd: util.common.Fd,
@@ -942,12 +1007,23 @@ pub const NvmeExpertSlotRing = struct {
         if (self.pending_count != 0) return error.BatchAlreadyInFlight;
         if (reqs.len > self.backend.queueDepth()) return error.BatchTooLarge;
 
+        // Pre-validate every offset before mutating pool/mapping state.
+        for (reqs) |r| {
+            if ((r.offset & (DISK_ALIGN - 1)) != 0) return error.UnalignedOffset;
+        }
+
+        const storage_id = self.currentStorageId(fd);
+
         var hit_count: usize = 0;
         var miss_count: usize = 0;
+        var waiter_count: usize = 0;
         errdefer {
+            for (0..waiter_count) |wi| {
+                const req_idx = self.pending_waiters[wi].req_idx;
+                self.pool.unpin(self.pending_slots[req_idx]) catch {};
+            }
             for (0..miss_count) |k| {
                 self.pool.markFailed(self.pending_slots[k]) catch {};
-                self.pool.unpin(self.pending_slots[k]) catch {};
             }
             for (0..hit_count) |k| {
                 self.pool.unpin(out_hits[k].slot_idx) catch {};
@@ -955,8 +1031,7 @@ pub const NvmeExpertSlotRing = struct {
         }
 
         for (reqs) |r| {
-            if ((r.offset & (DISK_ALIGN - 1)) != 0) return error.UnalignedOffset;
-            const acq = try self.pool.acquireForRead(r.key, r.is_scan);
+            const acq = try self.pool.acquireForReadAt(r.key, storage_id, r.offset, r.is_scan);
             if (acq.hit) {
                 if (hit_count >= out_hits.len) {
                     try self.pool.unpin(acq.slot_idx);
@@ -971,7 +1046,35 @@ pub const NvmeExpertSlotRing = struct {
                     .bytes_read = self.pool.slot_bytes,
                 };
                 hit_count += 1;
+            } else if (acq.in_flight) {
+                // Coalesce duplicate in-flight key onto the already-queued backend read.
+                var found_idx: ?usize = null;
+                for (0..miss_count) |mi| {
+                    if (self.pending_slots[mi] == acq.slot_idx) {
+                        found_idx = mi;
+                        break;
+                    }
+                }
+                const mi = found_idx orelse {
+                    try self.pool.unpin(acq.slot_idx);
+                    return error.SlotInFlight;
+                };
+                if (waiter_count >= self.pending_waiters.len) {
+                    try self.pool.unpin(acq.slot_idx);
+                    return error.QueueFull;
+                }
+                self.coalesced_dups += 1;
+                self.pending_waiters[waiter_count] = .{
+                    .req_idx = @intCast(mi),
+                    .admit = self.pending_admit[mi],
+                };
+                waiter_count += 1;
             } else {
+                if (waiter_count >= self.pending_waiters.len) {
+                    try self.pool.markFailed(acq.slot_idx);
+                    try self.pool.unpin(acq.slot_idx);
+                    return error.QueueFull;
+                }
                 const admit = self.cold_hits.recordMiss(r.key);
                 self.pending_reqs[miss_count] = .{
                     .offset = r.offset,
@@ -982,24 +1085,31 @@ pub const NvmeExpertSlotRing = struct {
                 self.pending_slots[miss_count] = acq.slot_idx;
                 self.pending_keys[miss_count] = r.key;
                 self.pending_admit[miss_count] = admit;
+                self.pending_waiters[waiter_count] = .{
+                    .req_idx = @intCast(miss_count),
+                    .admit = admit,
+                };
                 miss_count += 1;
+                waiter_count += 1;
             }
         }
 
         if (miss_count > 0) {
             const pend = try self.backend.submitBatch(fd, self.pending_reqs[0..miss_count]);
             self.pending_count = miss_count;
+            self.pending_waiter_count = waiter_count;
             self.backend_pending = pend;
             self.disk_reads += miss_count;
         }
         return .{ .hits = hit_count, .submitted = miss_count };
     }
 
-    /// Reaps all pending miss completions and transitions bounce slots to ready/failed.
+    /// Reaps all pending miss completions and transitions bounce slots to ready/failed,
+    /// emitting one event per waiter (including coalesced duplicate keys in the batch).
     /// Callers must call `pool.unpin(ev.slot_idx)` after consuming each event's buffer.
     pub fn reapLoads(self: *NvmeExpertSlotRing, fd: util.common.Fd, out_events: []ExpertLoadEvent) !usize {
         if (self.pending_count == 0) return 0;
-        if (out_events.len < self.pending_count) return error.QueueFull;
+        if (out_events.len < self.pending_waiter_count) return error.QueueFull;
 
         var comps: [MAX_QUEUE_DEPTH]ReadCompletion = undefined;
         const done = try self.backend.waitBatch(
@@ -1008,7 +1118,8 @@ pub const NvmeExpertSlotRing = struct {
             self.backend_pending,
             comps[0..self.pending_count],
         );
-        for (comps[0..done], 0..) |c, i| {
+        var out_n: usize = 0;
+        for (comps[0..done]) |c| {
             const idx: usize = @intCast(c.tag);
             const slot_idx = self.pending_slots[idx];
             if (c.err == null) {
@@ -1016,18 +1127,23 @@ pub const NvmeExpertSlotRing = struct {
             } else {
                 try self.pool.markFailed(slot_idx);
             }
-            out_events[i] = .{
-                .key = self.pending_keys[idx],
-                .slot_idx = slot_idx,
-                .hit = false,
-                .admit_recommended = self.pending_admit[idx],
-                .bytes_read = c.bytes_read,
-                .err = c.err,
-            };
+            for (self.pending_waiters[0..self.pending_waiter_count]) |w| {
+                if (w.req_idx != idx) continue;
+                out_events[out_n] = .{
+                    .key = self.pending_keys[idx],
+                    .slot_idx = slot_idx,
+                    .hit = false,
+                    .admit_recommended = w.admit,
+                    .bytes_read = c.bytes_read,
+                    .err = c.err,
+                };
+                out_n += 1;
+            }
         }
         self.pending_count = 0;
+        self.pending_waiter_count = 0;
         self.backend_pending = 0;
-        return done;
+        return out_n;
     }
 };
 
@@ -1263,4 +1379,143 @@ test "NvmeExpertSlotRing end-to-end DirectAsyncBackend round-trip + cache hit + 
     try std.testing.expectError(error.InvalidQueueDepth, normalizeQueueDepth(0));
     try std.testing.expectError(error.InvalidQueueDepth, normalizeQueueDepth(48));
     try std.testing.expectError(error.InvalidQueueDepth, normalizeQueueDepth(256));
+}
+
+test "PosixPreadvBackend validates complete batch before issuing reads" {
+    const allocator = std.testing.allocator;
+    const slot_sz = DISK_ALIGN;
+    const file_buf = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), slot_sz * 4);
+    defer allocator.free(file_buf);
+    @memset(file_buf, 0x5A);
+
+    const tf = try writeTestFile(allocator, "hix2_nvme_atomic_val", file_buf);
+    defer cleanupTestFile(allocator, tf.dir, tf.path_z, tf.fd);
+
+    var p_be = try PosixPreadvBackend.init(tf.direct, 16);
+    const be = p_be.backend();
+
+    const b0 = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), slot_sz);
+    defer allocator.free(b0);
+    const b1 = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), slot_sz);
+    defer allocator.free(b1);
+    const b2 = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), slot_sz);
+    defer allocator.free(b2);
+
+    const bad_batch = [_]ReadReq{
+        .{ .offset = 0, .dst = b0, .tag = 1 },
+        .{ .offset = 2 * slot_sz, .dst = b1, .tag = 2 },
+        .{ .offset = 3 * slot_sz + 1, .dst = b2, .tag = 3 }, // unaligned third entry
+    };
+    try std.testing.expectError(error.UnalignedOffset, be.submitBatch(tf.fd, &bad_batch));
+    try std.testing.expectEqual(@as(u64, 0), be.stats().preadv_syscalls);
+    try std.testing.expectEqual(@as(usize, 0), p_be.completed_len);
+
+    // Corrected retry succeeds immediately without BatchAlreadyInFlight.
+    const good_batch = [_]ReadReq{
+        .{ .offset = 0, .dst = b0, .tag = 1 },
+        .{ .offset = 2 * slot_sz, .dst = b1, .tag = 2 },
+        .{ .offset = 3 * slot_sz, .dst = b2, .tag = 3 },
+    };
+    const pend = try be.submitBatch(tf.fd, &good_batch);
+    var comps: [3]ReadCompletion = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try be.waitBatch(tf.fd, &good_batch, pend, &comps));
+    for (comps) |c| try std.testing.expect(c.err == null);
+}
+
+test "AlignedBouncePool invalidate preserves active pins until holders unpin" {
+    const allocator = std.testing.allocator;
+    var pool = try AlignedBouncePool.init(allocator, 1, DISK_ALIGN);
+    defer pool.deinit();
+
+    const ka = ExpertKey{ .layer_idx = 0, .expert_idx = 0 };
+    const kb = ExpertKey{ .layer_idx = 0, .expert_idx = 1 };
+
+    const a = try pool.acquireForRead(ka, false);
+    try pool.markReady(a.slot_idx);
+    try pool.invalidate(a.slot_idx);
+    try std.testing.expect(!pool.slots[a.slot_idx].valid);
+    try std.testing.expectEqual(@as(u32, 1), pool.slots[a.slot_idx].pin_count);
+
+    // Slot must remain unavailable until caller releases its active pin.
+    try std.testing.expectError(error.AllSlotsPinned, pool.acquireForRead(kb, false));
+    try pool.unpin(a.slot_idx);
+    const b = try pool.acquireForRead(kb, false);
+    try std.testing.expectEqual(a.slot_idx, b.slot_idx);
+    try pool.markReady(b.slot_idx);
+    try pool.unpin(b.slot_idx);
+}
+
+test "NvmeExpertSlotRing isolates backing mappings and coalesces duplicate in-flight keys" {
+    const allocator = std.testing.allocator;
+    const slot_sz = DISK_ALIGN;
+    const buf_a = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), slot_sz * 2);
+    defer allocator.free(buf_a);
+    @memset(buf_a[0..slot_sz], 0x11);
+    @memset(buf_a[slot_sz .. 2 * slot_sz], 0x22);
+
+    const buf_b = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), slot_sz * 2);
+    defer allocator.free(buf_b);
+    @memset(buf_b[0..slot_sz], 0x88);
+    @memset(buf_b[slot_sz .. 2 * slot_sz], 0x99);
+
+    const tf_a = try writeTestFile(allocator, "hix2_nvme_map_a", buf_a);
+    defer cleanupTestFile(allocator, tf_a.dir, tf_a.path_z, tf_a.fd);
+    const tf_b = try writeTestFile(allocator, "hix2_nvme_map_b", buf_b);
+    defer cleanupTestFile(allocator, tf_b.dir, tf_b.path_z, tf_b.fd);
+
+    // 1-slot pool proves duplicate in-flight key coalescing does not trigger AllSlotsPinned.
+    var p_be = try PosixPreadvBackend.init(tf_a.direct, 16);
+    const pool = try AlignedBouncePool.init(allocator, 1, slot_sz);
+    const hits_tbl = try ColdHitTable.init(allocator, 1, 4, 2);
+    var ring = NvmeExpertSlotRing.init(p_be.backend(), pool, hits_tbl);
+    defer ring.deinit();
+
+    const k0 = ExpertKey{ .layer_idx = 0, .expert_idx = 0 };
+    const dup_reqs = [_]ExpertLoadReq{
+        .{ .key = k0, .offset = 0 },
+        .{ .key = k0, .offset = 0 },
+    };
+    var hit_ev: [4]ExpertLoadEvent = undefined;
+    var miss_ev: [4]ExpertLoadEvent = undefined;
+    const sub_dup = try ring.submitLoads(tf_a.fd, &dup_reqs, &hit_ev);
+    try std.testing.expectEqual(@as(usize, 0), sub_dup.hits);
+    try std.testing.expectEqual(@as(usize, 1), sub_dup.submitted);
+    try std.testing.expectEqual(@as(u64, 1), ring.coalesced_dups);
+    const reap_dup = try ring.reapLoads(tf_a.fd, &miss_ev);
+    try std.testing.expectEqual(@as(usize, 2), reap_dup);
+    try std.testing.expectEqual(@as(u32, 2), ring.pool.slots[miss_ev[0].slot_idx].pin_count);
+    for (miss_ev[0..reap_dup]) |ev| {
+        try std.testing.expect(ev.err == null);
+        try std.testing.expectEqual(@as(u8, 0x11), (try ring.pool.slotSlice(ev.slot_idx))[0]);
+        try ring.pool.unpin(ev.slot_idx);
+    }
+
+    // Same ExpertKey at a different offset must NOT hit the cached offset-0 bytes.
+    const off_req = [_]ExpertLoadReq{.{ .key = k0, .offset = slot_sz }};
+    const sub_off = try ring.submitLoads(tf_a.fd, &off_req, &hit_ev);
+    try std.testing.expectEqual(@as(usize, 0), sub_off.hits);
+    try std.testing.expectEqual(@as(usize, 1), sub_off.submitted);
+    const reap_off = try ring.reapLoads(tf_a.fd, &miss_ev);
+    try std.testing.expectEqual(@as(usize, 1), reap_off);
+    try std.testing.expectEqual(@as(u8, 0x22), (try ring.pool.slotSlice(miss_ev[0].slot_idx))[0]);
+    try ring.pool.unpin(miss_ev[0].slot_idx);
+
+    // Switching backing fd must invalidate/miss instead of returning tf_a's bytes.
+    const fd_req = [_]ExpertLoadReq{.{ .key = k0, .offset = slot_sz }};
+    const sub_b = try ring.submitLoads(tf_b.fd, &fd_req, &hit_ev);
+    try std.testing.expectEqual(@as(usize, 0), sub_b.hits);
+    try std.testing.expectEqual(@as(usize, 1), sub_b.submitted);
+    const reap_b = try ring.reapLoads(tf_b.fd, &miss_ev);
+    try std.testing.expectEqual(@as(usize, 1), reap_b);
+    try std.testing.expectEqual(@as(u8, 0x99), (try ring.pool.slotSlice(miss_ev[0].slot_idx))[0]);
+    try ring.pool.unpin(miss_ev[0].slot_idx);
+
+    // Explicit rebindMapping forces miss even when reusing the same fd integer.
+    ring.rebindMapping();
+    const sub_rebind = try ring.submitLoads(tf_b.fd, &fd_req, &hit_ev);
+    try std.testing.expectEqual(@as(usize, 0), sub_rebind.hits);
+    try std.testing.expectEqual(@as(usize, 1), sub_rebind.submitted);
+    const reap_rebind = try ring.reapLoads(tf_b.fd, &miss_ev);
+    try std.testing.expectEqual(@as(usize, 1), reap_rebind);
+    try ring.pool.unpin(miss_ev[0].slot_idx);
 }
