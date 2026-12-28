@@ -4257,8 +4257,12 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
             return error.MissingSoloSpecAdapter;
         };
         const m5_ss = @import("../model/mistral5/solospec.zig");
-        _ = try m5_ss.estimateVramBytes(c.allocator, c.io, &info.mc, ss_dir, c.tp_world, c.solospec_block);
-        try out.print("Error: mistral5 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d})\n", .{m5_ss.MAX_SOLOSPEC_BLOCK});
+        const ss_est = try m5_ss.estimateVramBytes(c.allocator, c.io, &info.mc, ss_dir, c.tp_world, c.solospec_block);
+        if (ss_est.metadata_loaded) {
+            try out.print("Error: mistral5 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d}, est={d} B)\n", .{ m5_ss.MAX_SOLOSPEC_BLOCK, ss_est.bytes });
+        } else {
+            try out.print("Error: mistral5 SoloSpec adapter metadata not found in '{s}' (fallback scratch sizing={d} B, MAX_BLOCK={d}; GPU One-Pass dispatch not yet enabled)\n", .{ ss_dir, ss_est.bytes, m5_ss.MAX_SOLOSPEC_BLOCK });
+        }
         return error.UnsupportedSpeculator;
     }
     const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
@@ -4709,6 +4713,13 @@ fn computeInkling2ExtraScratch(mc: model_config.ModelConfig, tp_world: u32, avai
     return if (extra_req > 0 and extra_req <= avail_budget / 8) extra_req else res_slack;
 }
 
+pub fn rejectUnsupportedDSpineServe(mode: continuous_batch.SpeculatorMode, out: anytype) !void {
+    if (mode == .dspine or mode == .dspine2) {
+        try out.print("Error: --speculator {s} GPU drafter runtime is not yet enabled at serve time (config/loader + HIX2-KIR zero-sync hooks are wired in src/spec/dspine.zig)\n", .{@tagName(mode)});
+        return error.UnsupportedSpeculator;
+    }
+}
+
 pub fn validateInkling2SpeculatorMode(mode: continuous_batch.SpeculatorMode) !void {
     if (mode == .dspine or mode == .dspine2) return error.UnsupportedSpeculator;
 }
@@ -5063,8 +5074,12 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             return error.MissingSoloSpecAdapter;
         };
         const ink_ss = @import("../model/inkling2/solospec.zig");
-        _ = try ink_ss.estimateVramBytes(c.allocator, c.io, &c.active_model_cfg, ss_dir, c.tp_world, c.solospec_block);
-        try out.print("Error: inkling2 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d})\n", .{ink_ss.MAX_SOLOSPEC_BLOCK});
+        const ss_est = try ink_ss.estimateVramBytes(c.allocator, c.io, &c.active_model_cfg, ss_dir, c.tp_world, c.solospec_block);
+        if (ss_est.metadata_loaded) {
+            try out.print("Error: inkling2 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d}, est={d} B)\n", .{ ink_ss.MAX_SOLOSPEC_BLOCK, ss_est.bytes });
+        } else {
+            try out.print("Error: inkling2 SoloSpec adapter metadata not found in '{s}' (fallback scratch sizing={d} B, MAX_BLOCK={d}; GPU One-Pass dispatch not yet enabled)\n", .{ ss_dir, ss_est.bytes, ink_ss.MAX_SOLOSPEC_BLOCK });
+        }
         return error.UnsupportedSpeculator;
     }
     if (pack.has_dspark and c.speculator_mode == .dspark and effective_spec_mode == .none) {
@@ -6873,6 +6888,11 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try validateInkling2SpeculatorMode(.none);
     try std.testing.expectError(error.UnsupportedSpeculator, validateInkling2SpeculatorMode(.dspine));
     try std.testing.expectError(error.UnsupportedSpeculator, validateInkling2SpeculatorMode(.dspine2));
+    var disc_buf: [256]u8 = undefined;
+    var disc_w = std.Io.Writer.Discarding.init(&disc_buf);
+    try rejectUnsupportedDSpineServe(.auto, &disc_w.writer);
+    try std.testing.expectError(error.UnsupportedSpeculator, rejectUnsupportedDSpineServe(.dspine, &disc_w.writer));
+    try std.testing.expectError(error.UnsupportedSpeculator, rejectUnsupportedDSpineServe(.dspine2, &disc_w.writer));
 }
 
 test "deepseek41 host RAM OOM guard blocks unspillable overflow and budgets spill headroom" {

@@ -237,8 +237,9 @@ pub fn applyDecisionToCounters(
     return capped_acc + 1;
 }
 
-/// Commits a decoded zero-sync GPU verify decision directly using its VRAM-selected
-/// `commit_bank_idx` without copying target logits D2H.
+/// Commits a decoded linear zero-sync GPU verify decision directly using its VRAM-selected
+/// `commit_bank_idx` without copying target logits D2H. Fails closed on tree-mode decisions
+/// until callers pass an ancestry-gathered path instead of flat linear `draft_tokens`.
 pub fn commitZeroSyncDecision(
     engine: anytype,
     sl: anytype,
@@ -250,6 +251,7 @@ pub fn commitZeroSyncDecision(
     bank_sync: *BankSyncState,
     num_banks: usize,
 ) !?struct { commit_n: usize, alive: bool } {
+    if (!dec.ok or dec.tree_mode) return null;
     const commit_n = applyDecisionToCounters(engine, prof_req_id, draft_tokens.len, dec) orelse return null;
     const capped_acc = commit_n - 1;
     if (num_banks > 0) {
@@ -498,6 +500,7 @@ test "driver applyDecisionToCounters ignores invalid decisions and caps accepted
         prof: ?struct {
             pub fn onSpecStep(_: @This(), _: u64, _: usize, _: usize) void {}
         } = null,
+        pub fn recordGeneratedToken(_: *@This(), _: anytype, _: u32) !void {}
     };
     var eng = FakeEng{};
     try std.testing.expectEqual(@as(?usize, null), applyDecisionToCounters(&eng, 1, 4, .{
@@ -518,4 +521,22 @@ test "driver applyDecisionToCounters ignores invalid decisions and caps accepted
     try std.testing.expectEqual(@as(usize, 1), eng.total_spec_steps);
     try std.testing.expectEqual(@as(usize, 3), eng.total_spec_proposed);
     try std.testing.expectEqual(@as(usize, 3), eng.total_spec_accepted);
+
+    // Tree-mode decisions must fail closed before mutating counters or bank state.
+    const FakeSlot = struct { in_use: bool = true, req_id: u64 = 1 };
+    var sl = FakeSlot{};
+    var bs = BankSyncState{ .active_slot = 0, .active_bank = 1 };
+    var emit_buf: [4]u32 = undefined;
+    try std.testing.expectEqual(
+        null,
+        try commitZeroSyncDecision(&eng, &sl, 1, 1, &[_]u32{ 10, 20, 30 }, .{
+            .n_accepted = 2,
+            .bonus_or_fix_tok = 99,
+            .commit_bank_idx = 3,
+            .ok = true,
+            .tree_mode = true,
+        }, &emit_buf, &bs, 8),
+    );
+    try std.testing.expectEqual(@as(usize, 1), eng.total_spec_steps);
+    try std.testing.expectEqual(@as(u8, 1), bs.active_bank);
 }

@@ -164,7 +164,7 @@ pub const DSpineConfig = struct {
             .use_context_kv = (version == .v2),
         };
 
-        applyConfigObject(&cfg, root);
+        try applyConfigObject(&cfg, root);
         if (root.get("rope_parameters")) |rp| {
             if (rp == .object) {
                 if (getJsonF32(rp.object, "rope_theta")) |v| cfg.rope_theta = v;
@@ -172,7 +172,7 @@ pub const DSpineConfig = struct {
         }
         inline for (.{ "dflash_config", "dspine_config", "dspine2_config" }) |sub_key| {
             if (root.get(sub_key)) |sv| {
-                if (sv == .object) applyConfigObject(&cfg, sv.object);
+                if (sv == .object) try applyConfigObject(&cfg, sv.object);
             }
         }
         return cfg;
@@ -254,14 +254,16 @@ pub const DSpineConfig = struct {
         const ctx_kv_bytes: u64 = if (self.use_context_kv) blk_kv: {
             const eff_seq: u64 = if (self.sliding_window > 0) @min(max_seq_len, self.sliding_window) else max_seq_len;
             const kv_dim = try checkedMul3(self.num_key_value_heads, self.head_dim, @max(@as(u64, 1), kv_elem_bytes));
-            break :blk_kv try checkedMul3(eff_seq, self.num_hidden_layers, 2 * kv_dim);
+            const two_kv_dim = std.math.mul(u64, 2, kv_dim) catch return error.ArithmeticOverflow;
+            break :blk_kv try checkedMul3(eff_seq, self.num_hidden_layers, two_kv_dim);
         } else 0;
 
         var total: u64 = aux_tap_bytes;
         total = std.math.add(u64, total, logit_bytes) catch return error.ArithmeticOverflow;
         total = std.math.add(u64, total, desc_bytes) catch return error.ArithmeticOverflow;
         total = std.math.add(u64, total, ctx_kv_bytes) catch return error.ArithmeticOverflow;
-        return std.mem.alignForward(u64, total, 4096);
+        const aligned = std.math.add(u64, total, 4095) catch return error.ArithmeticOverflow;
+        return aligned & ~@as(u64, 4095);
     }
 };
 
@@ -270,7 +272,7 @@ fn checkedMul3(a: u64, b: u64, c: u64) !u64 {
     return std.math.mul(u64, ab, c) catch return error.ArithmeticOverflow;
 }
 
-fn applyConfigObject(cfg: *DSpineConfig, obj: std.json.ObjectMap) void {
+fn applyConfigObject(cfg: *DSpineConfig, obj: std.json.ObjectMap) !void {
     if (getJsonU32(obj, "hidden_size")) |v| cfg.hidden_size = v;
     if (getJsonU32(obj, "intermediate_size")) |v| cfg.intermediate_size = v;
     if (getJsonU32(obj, "num_hidden_layers")) |v| cfg.num_hidden_layers = v;
@@ -292,9 +294,9 @@ fn applyConfigObject(cfg: *DSpineConfig, obj: std.json.ObjectMap) void {
     if (getJsonF32(obj, "output_multiplier")) |v| cfg.output_multiplier = v;
     if (obj.get("target_layer_ids") orelse obj.get("target_layers")) |tlv| {
         if (tlv == .array) {
-            const n = @min(tlv.array.items.len, MAX_DSPINE_TARGET_LAYERS);
+            if (tlv.array.items.len > MAX_DSPINE_TARGET_LAYERS) return error.InvalidDSpineTargetLayers;
             var out_i: usize = 0;
-            for (tlv.array.items[0..n]) |item| {
+            for (tlv.array.items) |item| {
                 const lv: u32 = switch (item) {
                     .integer => |iv| if (iv >= 0 and iv <= std.math.maxInt(u32)) @intCast(iv) else continue,
                     else => continue,
@@ -895,4 +897,27 @@ test "dspine rejects stochastic plans with active_k > 0 and zero draft_logits_va
         .vocab_size = 4,
         .temperature = 0.8,
     });
+
+    // Overflow checks in estimateVramBytes (2 * kv_dim and final 4096-byte alignForward).
+    const ovf_cfg = DSpineConfig{
+        .version = .v2,
+        .block_size = 16,
+        .hidden_size = 2048,
+        .num_hidden_layers = 1,
+        .num_key_value_heads = std.math.maxInt(u32),
+        .head_dim = std.math.maxInt(u32),
+        .sliding_window = 1,
+        .use_context_kv = true,
+        .num_target_layers = 1,
+        .target_layer_ids = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    try std.testing.expectError(error.ArithmeticOverflow, ovf_cfg.estimateVramBytes(1, 2));
+
+    // Regression (PRRT_kwDOWFp85c7Jn9rJ): reject target_layer_ids / target_layers > MAX_DSPINE_TARGET_LAYERS.
+    try std.testing.expectError(error.InvalidDSpineTargetLayers, DSpineConfig.parseJson(std.testing.allocator,
+        \\{"target_layer_ids": [0, 1, 2, 3, 4, 5, 6, 7, 8]}
+    ));
+    try std.testing.expectError(error.InvalidDSpineTargetLayers, DSpineConfig.parseJson(std.testing.allocator,
+        \\{"dspine2_config": {"target_layers": [0, 1, 2, 3, 4, 5, 6, 7, 8]}}
+    ));
 }

@@ -35,6 +35,23 @@ pub fn isSupportedProjection(proj: adapter_mod.ProjectionKind) bool {
     };
 }
 
+fn checkedAlignForward256(n: usize) !usize {
+    const bumped = std.math.add(usize, n, 255) catch return error.ArithmeticOverflow;
+    return bumped & ~@as(usize, 255);
+}
+
+fn checkedLoraTensorBytes(rows: u32, cols: u32) !usize {
+    const elems = std.math.mul(usize, @as(usize, rows), @as(usize, cols)) catch return error.ArithmeticOverflow;
+    const raw = std.math.mul(usize, elems, 2) catch return error.ArithmeticOverflow;
+    const aligned = try checkedAlignForward256(raw);
+    return std.math.add(usize, aligned, 256) catch return error.ArithmeticOverflow;
+}
+
+pub const VramEstimate = struct {
+    bytes: u64,
+    metadata_loaded: bool,
+};
+
 /// Overflow-safe per-rank scratch + LoRA VRAM estimate for Inkling-2 SoloSpec.
 pub fn estimateVramBytes(
     allocator: std.mem.Allocator,
@@ -43,14 +60,16 @@ pub fn estimateVramBytes(
     adapter_dir: []const u8,
     tp_world: u32,
     block_mode: spec.SoloSpecBlockMode,
-) !u64 {
+) !VramEstimate {
     const w: usize = @max(@as(usize, 1), tp_world);
     const v_loc: usize = std.math.divCeil(usize, @max(@as(usize, 1), mc.vocab_size), w) catch 1;
     var r_est: u32 = 64;
     var eff_block: u32 = block_mode.explicitSize() orelse MAX_SOLOSPEC_BLOCK;
     var lora_bytes: usize = 0;
+    var metadata_loaded = false;
 
     if (adapter_mod.loadAdapterMetaSummary(allocator, io, adapter_dir)) |meta_val| {
+        metadata_loaded = true;
         var meta = meta_val;
         defer meta.deinit();
         try validateAdapterConfig(&meta.cfg, mc);
@@ -64,11 +83,15 @@ pub fn estimateVramBytes(
         );
         for (meta.pairs) |p| {
             if (p.layer_idx >= mc.num_hidden_layers or !isSupportedProjection(p.proj)) continue;
-            const a_sz = std.mem.alignForward(usize, @as(usize, p.r) * p.in_features * 2, 256) + 256;
-            const b_sz = std.mem.alignForward(usize, @as(usize, p.out_features) * p.r * 2, 256) + 256;
-            lora_bytes = std.math.add(usize, lora_bytes, a_sz + b_sz) catch return error.ArithmeticOverflow;
+            const a_sz = try checkedLoraTensorBytes(p.r, p.in_features);
+            const b_sz = try checkedLoraTensorBytes(p.out_features, p.r);
+            const pair_sz = std.math.add(usize, a_sz, b_sz) catch return error.ArithmeticOverflow;
+            lora_bytes = std.math.add(usize, lora_bytes, pair_sz) catch return error.ArithmeticOverflow;
         }
-    } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 
     const scratch_bytes = try adapter_mod.checkedSoloSpecRuntimeScratchBytesForBlock(
         eff_block,
@@ -78,7 +101,12 @@ pub fn estimateVramBytes(
         @as(usize, mc.hidden_size) * 2,
         1,
     );
-    return @intCast(std.mem.alignForward(usize, std.math.add(usize, lora_bytes, scratch_bytes) catch return error.ArithmeticOverflow, 4096));
+    const total = std.math.add(usize, lora_bytes, scratch_bytes) catch return error.ArithmeticOverflow;
+    const bumped = std.math.add(usize, total, 4095) catch return error.ArithmeticOverflow;
+    return .{
+        .bytes = @intCast(bumped & ~@as(usize, 4095)),
+        .metadata_loaded = metadata_loaded,
+    };
 }
 
 /// Host-side SoloSpec driver state wired through shared `SpeculatorDriver` primitives.
@@ -155,5 +183,7 @@ test "inkling2 solospec supports MAX_SOLOSPEC_BLOCK=32, validation, and Speculat
     try std.testing.expectEqual(@as(u64, 1), drv.stats.full_accepts);
 
     const est = try estimateVramBytes(std.testing.allocator, std.testing.io, &mc, "/nonexistent-solospec-dir", 1, .b32);
-    try std.testing.expect(est > 64 * 1024);
+    try std.testing.expect(est.bytes > 64 * 1024);
+    try std.testing.expect(!est.metadata_loaded);
+    try std.testing.expectError(error.ArithmeticOverflow, checkedLoraTensorBytes(std.math.maxInt(u32), std.math.maxInt(u32)));
 }
