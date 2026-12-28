@@ -383,6 +383,46 @@ test "FITQ 2.0 packedrow tail wraps around the unpadded coarse ring" {
     try t.expectError(error.BadShape, packedRowWords(Code.fq0p5.spec(), 32));
 }
 
+test "decodeMatrixOriginalFastF32 matches decodeMatrixOriginal within FP32 tolerance" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const n: usize = 128;
+    const k: usize = 128;
+    const s = Code.fq6.spec();
+    const tile_bytes = @as(usize, s.W) * 4;
+    const streams = try alloc.alloc(u8, (k / 16) * (n / 16) * tile_bytes);
+    defer alloc.free(streams);
+    var seed: u32 = 0x12345678;
+    for (streams) |*b| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        b.* = @truncate(seed);
+    }
+    const s_row = try alloc.alloc(u8, n * 4);
+    defer alloc.free(s_row);
+    for (0..n) |r| {
+        const sr: f32 = 0.05 + @as(f32, @floatFromInt(r % 7)) * 0.01;
+        std.mem.writeInt(u32, s_row[r * 4 ..][0..4], @bitCast(sr), .little);
+    }
+    const sign_in: [k / 8]u8 = @splat(0x5a);
+    const sign_out: [n / 8]u8 = @splat(0xa5);
+
+    const ref = try alloc.alloc(f32, n * k);
+    defer alloc.free(ref);
+    const scr = try alloc.alloc(f64, n * k);
+    defer alloc.free(scr);
+    const fast = try alloc.alloc(f32, n * k);
+    defer alloc.free(fast);
+
+    decodeMatrixOriginal(.fq6, streams, s_row, &sign_in, &sign_out, n, k, 128, 128, s.unit32(), ref, scr);
+    decodeMatrixOriginalFastF32(.fq6, streams, s_row, &sign_in, &sign_out, n, k, 128, 128, s.unit32(), fast);
+
+    var max_err: f32 = 0.0;
+    for (ref, fast) |a, b| max_err = @max(max_err, @abs(a - b));
+    try t.expect(max_err < 1e-5);
+}
+
 /// Centered integer times FP32 unit, left-to-right FP32 arithmetic.
 pub fn unitValue(s: Spec, q: u8, unit: f32) f32 {
     return (@as(f32, @floatFromInt(q)) - s.centre32()) * unit;
@@ -486,6 +526,120 @@ pub fn decodeMatrixOriginal(
         };
     }
     for (out_nk[0 .. n * k], x) |*o, v| o.* = @floatCast(v);
+}
+
+fn fwhtInplaceF32(x: []f32) void {
+    const b = x.len;
+    var h: usize = 1;
+    while (h < b) : (h <<= 1) {
+        var i: usize = 0;
+        while (i < b) : (i += h << 1) {
+            for (0..h) |j| {
+                const a = x[i + j];
+                const c = x[i + j + h];
+                x[i + j] = a + c;
+                x[i + j + h] = a - c;
+            }
+        }
+    }
+    const inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(b)));
+    for (x) |*v| v.* *= inv;
+}
+
+/// Fast L1-friendly FP32 inverse-rotation decoder for load-time requantization (e.g. MTP W8).
+/// Avoids allocating an `n * k * 8` byte FP64 scratch buffer and blocks column-wise `rot_out`
+/// FWHT into contiguous 16-column tiles to prevent cache/TLB thrashing.
+pub fn decodeMatrixOriginalFastF32(
+    c: ?Code,
+    streams_or_u8: []const u8,
+    s_row_f32: []const u8,
+    sign_in_bits: []const u8,
+    out_signs_bits: []const u8,
+    n: usize,
+    k: usize,
+    rot_in: usize,
+    rot_out: usize,
+    unit: f32,
+    out_nk: []f32,
+) void {
+    decodeMatrixRotated(c, streams_or_u8, s_row_f32, n, k, unit, out_nk);
+    const x = out_nk[0 .. n * k];
+    if (rot_in > 1) {
+        for (0..n) |i| {
+            const row = x[i * k ..][0..k];
+            var j: usize = 0;
+            while (j < k) : (j += rot_in) fwhtInplaceF32(row[j..][0..rot_in]);
+            for (row, 0..) |*v, col| {
+                if (signBit(sign_in_bits, col) == 1) v.* = -v.*;
+            }
+        }
+    }
+    if (rot_out > 1) {
+        const TILE_C: usize = 16;
+        const inv_out: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_out)));
+        if (rot_out <= 512) {
+            var tmp: [512 * TILE_C]f32 = undefined;
+            var i: usize = 0;
+            while (i < n) : (i += rot_out) {
+                var c0: usize = 0;
+                while (c0 < k) : (c0 += TILE_C) {
+                    const cw = @min(TILE_C, k - c0);
+                    for (0..rot_out) |r| {
+                        @memcpy(tmp[r * TILE_C ..][0..cw], x[(i + r) * k + c0 ..][0..cw]);
+                    }
+                    var h: usize = 1;
+                    while (h < rot_out) : (h <<= 1) {
+                        var bi: usize = 0;
+                        while (bi < rot_out) : (bi += h << 1) {
+                            for (0..h) |bj| {
+                                const p0 = tmp[(bi + bj) * TILE_C ..][0..cw];
+                                const p1 = tmp[(bi + bj + h) * TILE_C ..][0..cw];
+                                for (0..cw) |cc| {
+                                    const a = p0[cc];
+                                    const b = p1[cc];
+                                    p0[cc] = a + b;
+                                    p1[cc] = a - b;
+                                }
+                            }
+                        }
+                    }
+                    for (0..rot_out) |r| {
+                        const dst = x[(i + r) * k + c0 ..][0..cw];
+                        const src = tmp[r * TILE_C ..][0..cw];
+                        const neg = (signBit(out_signs_bits, i + r) == 1);
+                        const sc: f32 = if (neg) -inv_out else inv_out;
+                        for (dst, src) |*d, s| d.* = s * sc;
+                    }
+                }
+            }
+        } else {
+            var i: usize = 0;
+            while (i < n) : (i += rot_out) {
+                for (0..k) |col| {
+                    var h: usize = 1;
+                    while (h < rot_out) : (h <<= 1) {
+                        var bi: usize = 0;
+                        while (bi < rot_out) : (bi += h << 1) {
+                            for (0..h) |bj| {
+                                const ia = (i + bi + bj) * k + col;
+                                const ib = (i + bi + bj + h) * k + col;
+                                const a = x[ia];
+                                const b = x[ib];
+                                x[ia] = a + b;
+                                x[ib] = a - b;
+                            }
+                        }
+                    }
+                    for (0..rot_out) |r| x[(i + r) * k + col] *= inv_out;
+                }
+            }
+            for (0..n) |row| {
+                if (signBit(out_signs_bits, row) == 1) {
+                    for (x[row * k ..][0..k]) |*v| v.* = -v.*;
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
