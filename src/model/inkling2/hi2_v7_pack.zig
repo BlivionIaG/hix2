@@ -19,6 +19,7 @@ const hal = @import("../../hal/hal.zig");
 const st = @import("../../loader/safetensors.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const model_config = @import("../../loader/model_config.zig");
+const fwht_host = @import("../../loader/fwht_host.zig");
 const hi2_v7 = @import("../../quant/hi2_v7.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const qwen4_v7_pack = @import("../qwen4/hi2_v7_pack.zig");
@@ -255,6 +256,572 @@ fn convertTensorToF32Local(allocator: std.mem.Allocator, sf: *const st.Safetenso
     return out;
 }
 
+fn convertTensorToF16BytesLocal(allocator: std.mem.Allocator, sf: *const st.SafetensorsFile, tm: *const st.TensorMeta) ![]align(64) u8 {
+    const raw = sf.tensorBytes(tm);
+    return convertBytesToF16Alloc(allocator, tm.dtype, raw);
+}
+
+fn convertTensorToF32BytesLocal(allocator: std.mem.Allocator, sf: *const st.SafetensorsFile, tm: *const st.TensorMeta) ![]align(64) u8 {
+    const raw = sf.tensorBytes(tm);
+    return convertBytesToF32Alloc(allocator, tm.dtype, raw);
+}
+
+pub fn convertBytesToF32Alloc(allocator: std.mem.Allocator, dt: st.DType, raw: []const u8) ![]align(64) u8 {
+    switch (dt) {
+        .f32 => {
+            if ((raw.len % 4) != 0) return error.InvalidHi2V7DType;
+            const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), raw.len);
+            @memcpy(out, raw);
+            return out;
+        },
+        .f16 => {
+            if ((raw.len % 2) != 0) return error.InvalidHi2V7DType;
+            const n = raw.len / 2;
+            const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), n * 4);
+            errdefer allocator.free(out);
+            for (0..n) |i| {
+                const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                const fv: f32 = @floatCast(@as(f16, @bitCast(bits)));
+                std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(fv), .little);
+            }
+            return out;
+        },
+        .bf16 => {
+            if ((raw.len % 2) != 0) return error.InvalidHi2V7DType;
+            const n = raw.len / 2;
+            const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), n * 4);
+            errdefer allocator.free(out);
+            for (0..n) |i| {
+                const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                std.mem.writeInt(u32, out[i * 4 ..][0..4], @as(u32, bits) << 16, .little);
+            }
+            return out;
+        },
+        else => return error.InvalidHi2V7DType,
+    }
+}
+
+pub fn convertBytesToF16Alloc(allocator: std.mem.Allocator, dt: st.DType, raw: []const u8) ![]align(64) u8 {
+    switch (dt) {
+        .f16 => {
+            if ((raw.len % 2) != 0) return error.InvalidHi2V7DType;
+            const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), raw.len);
+            @memcpy(out, raw);
+            return out;
+        },
+        .bf16 => {
+            if ((raw.len % 2) != 0) return error.InvalidHi2V7DType;
+            const n = raw.len / 2;
+            const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), n * 2);
+            errdefer allocator.free(out);
+            for (0..n) |i| {
+                const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                const f16_bits = util.common.f64ToF16Bits(util.common.bf16BitsToF64(bits));
+                std.mem.writeInt(u16, out[i * 2 ..][0..2], f16_bits, .little);
+            }
+            return out;
+        },
+        .f32 => {
+            if ((raw.len % 4) != 0) return error.InvalidHi2V7DType;
+            const n = raw.len / 4;
+            const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), n * 2);
+            errdefer allocator.free(out);
+            for (0..n) |i| {
+                const fv: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+                const f16_bits = util.common.f64ToF16Bits(@floatCast(fv));
+                std.mem.writeInt(u16, out[i * 2 ..][0..2], f16_bits, .little);
+            }
+            return out;
+        },
+        else => return error.InvalidHi2V7DType,
+    }
+}
+
+/// Losslessly decodes a single-slice `plain8` (`cid = 23`) `HI2BLOB7` container back into
+/// an unrotated row-major FP16 matrix `[expect_rows, expect_cols]` (inverting `row_scale`,
+/// column FWHT `rot_in`, and column Rademacher sign `col_seed`).
+pub fn dequantPlain8BlobToF16(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    expect_rows: usize,
+    expect_cols: usize,
+) ![]align(64) u8 {
+    const view = try hi2_v7.parseBlob(blob_bytes);
+    if (view.hdr.num_slices != 1) return error.UnsupportedHi2V7Slices;
+    if (view.hdr.uniform_cid != 23) return error.InvalidPlain8CodecId;
+    if (view.hdr.rot_out != 1) return error.UnsupportedHi2V7Rotation;
+    const rows: usize = view.hdr.r_slice;
+    const cols: usize = view.hdr.k_pad;
+    if (cols != expect_cols or rows < expect_rows) return error.ShapeMismatch;
+
+    const i8_buf = try allocator.alloc(i8, rows * cols);
+    defer allocator.free(i8_buf);
+    try hi2_v7.decodeSliceToI8(
+        view.hdr.uniform_cid,
+        view.isSoa(),
+        view.codes,
+        view.hdr.r_slice,
+        view.hdr.k_pad,
+        null,
+        null,
+        null,
+        true,
+        i8_buf,
+    );
+
+    const row_f64 = try allocator.alloc(f64, cols);
+    defer allocator.free(row_f64);
+    const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), expect_rows * cols * @sizeOf(u16));
+    errdefer allocator.free(out);
+    const out_u16 = std.mem.bytesAsSlice(u16, out);
+
+    for (0..expect_rows) |r| {
+        const rs: f64 = @floatCast(view.row_scale[r]);
+        const src_row = i8_buf[r * cols ..][0..cols];
+        for (0..cols) |c| {
+            row_f64[c] = @as(f64, @floatFromInt(src_row[c])) * rs;
+        }
+        fwht_host.fwhtBlocksInplaceF64(row_f64, view.hdr.rot_in);
+        for (0..cols) |c| {
+            const val = row_f64[c] * fwht_host.pwSgnF64(@intCast(c), view.hdr.col_seed);
+            out_u16[r * cols + c] = util.common.f64ToF16Bits(val);
+        }
+    }
+    return out;
+}
+
+pub fn resolveEntry(stream: *const hix2pack.Hix2PackStream, candidates: []const []const u8) ?*const hix2pack.Hix2PackEntry {
+    for (candidates) |name| {
+        if (stream.getEntry(name)) |e| return e;
+    }
+    return null;
+}
+
+pub fn resolveStaticEntry(
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    primary: []const u8,
+    alts: []const []const u8,
+) ?*const hix2pack.Hix2PackEntry {
+    if (stream.getEntry(primary)) |e| return e;
+    if (!is_v7) return null;
+    return resolveEntry(stream, alts);
+}
+
+pub fn readStaticAsF32(
+    allocator: std.mem.Allocator,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    primary: []const u8,
+    alts: []const []const u8,
+) ![]align(64) u8 {
+    const entry = resolveStaticEntry(stream, is_v7, primary, alts) orelse return error.MissingEntry;
+    const raw = try stream.readEntryAlloc(allocator, entry.name);
+    if (!is_v7 and entry.dtype == .f32) return raw;
+    defer allocator.free(raw);
+    return convertBytesToF32Alloc(allocator, entry.dtype, raw);
+}
+
+pub fn readStaticAsF16(
+    allocator: std.mem.Allocator,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    primary: []const u8,
+    alts: []const []const u8,
+    blob_alts: []const []const u8,
+    expect_rows: usize,
+    expect_cols: usize,
+) ![]align(64) u8 {
+    if (stream.getEntry(primary)) |entry| {
+        const raw = try stream.readEntryAlloc(allocator, entry.name);
+        if (!is_v7 or entry.dtype == .f16) return raw;
+        defer allocator.free(raw);
+        return convertBytesToF16Alloc(allocator, entry.dtype, raw);
+    }
+    if (!is_v7) return error.MissingEntry;
+    if (resolveEntry(stream, blob_alts)) |be| {
+        const blob = try stream.readEntryAlloc(allocator, be.name);
+        defer allocator.free(blob);
+        return dequantPlain8BlobToF16(allocator, blob, expect_rows, expect_cols);
+    }
+    const entry = resolveEntry(stream, alts) orelse return error.MissingEntry;
+    const raw = try stream.readEntryAlloc(allocator, entry.name);
+    if (entry.dtype == .f16) return raw;
+    defer allocator.free(raw);
+    return convertBytesToF16Alloc(allocator, entry.dtype, raw);
+}
+
+pub fn readStaticStackedAsF32(
+    allocator: std.mem.Allocator,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    primary: []const u8,
+    alt_groups: []const []const []const u8,
+) ![]align(64) u8 {
+    if (stream.getEntry(primary)) |entry| {
+        const raw = try stream.readEntryAlloc(allocator, entry.name);
+        if (!is_v7 and entry.dtype == .f32) return raw;
+        defer allocator.free(raw);
+        return convertBytesToF32Alloc(allocator, entry.dtype, raw);
+    }
+    if (!is_v7) return error.MissingEntry;
+    for (alt_groups) |grp| {
+        var all_present = true;
+        for (grp) |name| {
+            if (stream.getEntry(name) == null) {
+                all_present = false;
+                break;
+            }
+        }
+        if (!all_present) continue;
+        var chunks = try allocator.alloc([]align(64) u8, grp.len);
+        var inited: usize = 0;
+        defer {
+            for (0..inited) |i| allocator.free(chunks[i]);
+            allocator.free(chunks);
+        }
+        var tot: usize = 0;
+        for (grp, 0..) |name, i| {
+            const entry = stream.getEntry(name).?;
+            const raw = try stream.readEntryAlloc(allocator, name);
+            defer allocator.free(raw);
+            chunks[i] = try convertBytesToF32Alloc(allocator, entry.dtype, raw);
+            inited = i + 1;
+            tot += chunks[i].len;
+        }
+        const joined = try allocator.alignedAlloc(u8, .fromByteUnits(64), tot);
+        var off: usize = 0;
+        for (chunks) |c| {
+            @memcpy(joined[off..][0..c.len], c);
+            off += c.len;
+        }
+        return joined;
+    }
+    return error.MissingEntry;
+}
+
+pub fn readStaticStackedAsF16(
+    allocator: std.mem.Allocator,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    primary: []const u8,
+    alt_groups: []const []const []const u8,
+    per_rows: usize,
+    cols: usize,
+) ![]align(64) u8 {
+    if (stream.getEntry(primary)) |entry| {
+        const raw = try stream.readEntryAlloc(allocator, entry.name);
+        if (!is_v7 or entry.dtype == .f16) return raw;
+        defer allocator.free(raw);
+        return convertBytesToF16Alloc(allocator, entry.dtype, raw);
+    }
+    if (!is_v7) return error.MissingEntry;
+    for (alt_groups) |grp| {
+        var all_present = true;
+        for (grp) |name| {
+            if (stream.getEntry(name) == null) {
+                all_present = false;
+                break;
+            }
+        }
+        if (!all_present) continue;
+        var chunks = try allocator.alloc([]align(64) u8, grp.len);
+        var inited: usize = 0;
+        defer {
+            for (0..inited) |i| allocator.free(chunks[i]);
+            allocator.free(chunks);
+        }
+        var tot: usize = 0;
+        for (grp, 0..) |name, i| {
+            const entry = stream.getEntry(name).?;
+            const raw = try stream.readEntryAlloc(allocator, name);
+            defer allocator.free(raw);
+            chunks[i] = if (std.mem.endsWith(u8, name, ".hi2v7blob"))
+                try dequantPlain8BlobToF16(allocator, raw, per_rows, cols)
+            else
+                try convertBytesToF16Alloc(allocator, entry.dtype, raw);
+            inited = i + 1;
+            tot += chunks[i].len;
+        }
+        const joined = try allocator.alignedAlloc(u8, .fromByteUnits(64), tot);
+        var off: usize = 0;
+        for (chunks) |c| {
+            @memcpy(joined[off..][0..c.len], c);
+            off += c.len;
+        }
+        return joined;
+    }
+    return error.MissingEntry;
+}
+
+pub fn readStaticRelProjTransposedF16(
+    allocator: std.mem.Allocator,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    primary: []const u8,
+    alts: []const []const u8,
+    d_rel: usize,
+    rel_extent: usize,
+) ![]align(64) u8 {
+    if (stream.getEntry(primary)) |entry| {
+        const raw = try stream.readEntryAlloc(allocator, entry.name);
+        if (!is_v7 or entry.dtype == .f16) return raw;
+        defer allocator.free(raw);
+        return convertBytesToF16Alloc(allocator, entry.dtype, raw);
+    }
+    if (!is_v7) return error.MissingEntry;
+    const entry = resolveEntry(stream, alts) orelse return error.MissingEntry;
+    const raw = try stream.readEntryAlloc(allocator, entry.name);
+    defer allocator.free(raw);
+    const f16_bytes = try convertBytesToF16Alloc(allocator, entry.dtype, raw);
+    defer allocator.free(f16_bytes);
+    const src = std.mem.bytesAsSlice(u16, f16_bytes);
+    if (src.len != d_rel * rel_extent) return error.ShapeMismatch;
+    const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), rel_extent * d_rel * @sizeOf(u16));
+    const dst = std.mem.bytesAsSlice(u16, out);
+    for (0..d_rel) |r_i| {
+        for (0..rel_extent) |c_i| {
+            dst[c_i * d_rel + r_i] = src[r_i * rel_extent + c_i];
+        }
+    }
+    return out;
+}
+
+pub fn staticRowCount(
+    allocator: std.mem.Allocator,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    primary: []const u8,
+    alts: []const []const u8,
+    blob_alts: []const []const u8,
+) !u32 {
+    if (resolveStaticEntry(stream, is_v7, primary, alts)) |e| {
+        if (e.ndim == 0) return error.ShapeMismatch;
+        return @intCast(e.shape[0]);
+    }
+    if (is_v7) {
+        if (resolveEntry(stream, blob_alts)) |be| {
+            const blob = try stream.readEntryAlloc(allocator, be.name);
+            defer allocator.free(blob);
+            const view = try hi2_v7.parseBlob(blob);
+            return view.hdr.r_slice;
+        }
+    }
+    return error.MissingEntry;
+}
+
+fn planInkling2Vision(
+    allocator: std.mem.Allocator,
+    specs: *std.ArrayList(model_pack.PlanSpec),
+    sf: *const st.SafetensorsFile,
+    mc: model_config.ModelConfig,
+) !void {
+    if (sf.getTensor("vis.patch_w") != null) {
+        return planCompanionShard(allocator, specs, sf, "vis.");
+    }
+    if (sf.getTensor("model.visual.backbone.embeddings.patch_embedding.weight") == null) {
+        return error.IncompleteVisionShard;
+    }
+
+    const H: usize = @intCast(mc.hidden_size);
+    const vd: usize = @intCast(mc.vis_hidden_size);
+    const vm: usize = @intCast(mc.vis_projection_hidden_dim);
+    const vis_layers: usize = @intCast(mc.vis_num_hidden_layers);
+    const vis_pos_len: usize = @as(usize, mc.vis_posemb_grid_size) * @as(usize, mc.vis_posemb_grid_size);
+    const vis_merge_sq: usize = @as(usize, mc.vis_adapter_merge_size) * @as(usize, mc.vis_adapter_merge_size);
+    const vis_patch_raw: usize = 3 * @as(usize, mc.vis_native_patch_size) * @as(usize, mc.vis_native_patch_size);
+    const vis_patch_cols: usize = ((vis_patch_raw + 63) / 64) * 64;
+
+    var sbuf: [256]u8 = undefined;
+    var nbuf: [256]u8 = undefined;
+    const req = struct {
+        fn check(vsf: *const st.SafetensorsFile, name: []const u8) !void {
+            if (vsf.getTensor(name) == null) return error.MissingVisionTensor;
+        }
+    }.check;
+
+    try req(sf, "model.visual.backbone.embeddings.patch_embedding.weight");
+    try req(sf, "model.visual.backbone.embeddings.position_embedding");
+    try req(sf, "model.visual.backbone.embeddings.class_embedding");
+    try req(sf, "model.visual.backbone.embeddings.cls_position_embedding");
+    try req(sf, "model.visual.backbone.ln_pre.weight");
+    try req(sf, "model.visual.backbone.ln_pre.bias");
+    try req(sf, "model.visual.proj_in.weight");
+    try req(sf, "model.visual.proj_out.weight");
+
+    try model_pack.pushPlanSpec(allocator, specs, "vis.patch_w", .f16, &.{ vd, vis_patch_cols });
+    try model_pack.pushPlanSpec(allocator, specs, "vis.pos_emb", .f32, &.{ vis_pos_len, vd });
+    try model_pack.pushPlanSpec(allocator, specs, "vis.cls", .f32, &.{vd});
+    try model_pack.pushPlanSpec(allocator, specs, "vis.ln_pre_w", .f32, &.{vd});
+    try model_pack.pushPlanSpec(allocator, specs, "vis.ln_pre_b", .f32, &.{vd});
+    try model_pack.pushPlanSpec(allocator, specs, "vis.proj_in_w", .f16, &.{ vm, vis_merge_sq * vd });
+    try model_pack.pushPlanSpec(allocator, specs, "vis.proj_out_w", .f16, &.{ H, vm });
+
+    for (0..vis_layers) |vl| {
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.ln_1.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.ln_1.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.q_proj.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.k_proj.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.v_proj.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.q_proj.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.k_proj.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.v_proj.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.out_proj.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.self_attn.out_proj.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.ls_1.gamma", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.ln_2.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.ln_2.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.mlp.c_fc.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.mlp.c_fc.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.mlp.c_proj.weight", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.mlp.c_proj.bias", .{vl}));
+        try req(sf, try std.fmt.bufPrint(&sbuf, "model.visual.backbone.layers.{d}.ls_2.gamma", .{vl}));
+
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_w", .{vl}), .f32, &.{vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_b", .{vl}), .f32, &.{vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.qkv_w", .{vl}), .f16, &.{ 3 * vd, vd });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.qkv_b", .{vl}), .f32, &.{3 * vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.o_w", .{vl}), .f16, &.{ vd, vd });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.o_b", .{vl}), .f32, &.{vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ls1_gamma", .{vl}), .f32, &.{vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln2_w", .{vl}), .f32, &.{vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln2_b", .{vl}), .f32, &.{vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.fc_w", .{vl}), .f16, &.{ vm, vd });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.fc_b", .{vl}), .f32, &.{vm});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.proj_w", .{vl}), .f16, &.{ vd, vm });
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.proj_b", .{vl}), .f32, &.{vd});
+        try model_pack.pushPlanSpec(allocator, specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ls2_gamma", .{vl}), .f32, &.{vd});
+    }
+}
+
+fn writeInkling2Vision(
+    allocator: std.mem.Allocator,
+    sw: *hix2pack.PackStreamWriter,
+    sf: *const st.SafetensorsFile,
+    mc: model_config.ModelConfig,
+) !void {
+    if (sf.getTensor("vis.patch_w") != null) {
+        return writeCompanionShard(sw, sf, "vis.");
+    }
+    if (sf.getTensor("model.visual.backbone.embeddings.patch_embedding.weight") == null) {
+        return error.IncompleteVisionShard;
+    }
+
+    const H: usize = @intCast(mc.hidden_size);
+    const vd: usize = @intCast(mc.vis_hidden_size);
+    const vm: usize = @intCast(mc.vis_projection_hidden_dim);
+    const vis_layers: usize = @intCast(mc.vis_num_hidden_layers);
+    const vis_pos_len: usize = @as(usize, mc.vis_posemb_grid_size) * @as(usize, mc.vis_posemb_grid_size);
+    const vis_merge_sq: usize = @as(usize, mc.vis_adapter_merge_size) * @as(usize, mc.vis_adapter_merge_size);
+    const vis_patch_raw: usize = 3 * @as(usize, mc.vis_native_patch_size) * @as(usize, mc.vis_native_patch_size);
+    const vis_patch_cols: usize = ((vis_patch_raw + 63) / 64) * 64;
+
+    const writeConv = struct {
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, vsf: *const st.SafetensorsFile, src_k: []const u8, dst_k: []const u8, dt: st.DType, expect_elems: usize) !void {
+            const tm = vsf.getTensor(src_k) orelse return error.MissingVisionTensor;
+            if (tm.numel() != expect_elems) return error.ShapeMismatch;
+            const b = if (dt == .f16) try convertTensorToF16BytesLocal(al, vsf, tm) else try convertTensorToF32BytesLocal(al, vsf, tm);
+            defer al.free(b);
+            try writer.writeNextEntry(dst_k, b);
+        }
+    }.go;
+
+    const writeStacked = struct {
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, vsf: *const st.SafetensorsFile, src_keys: []const []const u8, dst_k: []const u8, dt: st.DType, expect_each: usize) !void {
+            var chunks = try al.alloc([]align(64) u8, src_keys.len);
+            var inited: usize = 0;
+            defer {
+                for (0..inited) |i| al.free(chunks[i]);
+                al.free(chunks);
+            }
+            var tot: usize = 0;
+            for (src_keys, 0..) |sk, i| {
+                const tm = vsf.getTensor(sk) orelse return error.MissingVisionTensor;
+                if (tm.numel() != expect_each) return error.ShapeMismatch;
+                chunks[i] = if (dt == .f16) try convertTensorToF16BytesLocal(al, vsf, tm) else try convertTensorToF32BytesLocal(al, vsf, tm);
+                inited = i + 1;
+                tot += chunks[i].len;
+            }
+            const joined = try al.alloc(u8, tot);
+            defer al.free(joined);
+            var off: usize = 0;
+            for (chunks) |c| {
+                @memcpy(joined[off..][0..c.len], c);
+                off += c.len;
+            }
+            try writer.writeNextEntry(dst_k, joined);
+        }
+    }.go;
+
+    {
+        const pw_tm = sf.getTensor("model.visual.backbone.embeddings.patch_embedding.weight") orelse return error.MissingVisionTensor;
+        if (pw_tm.numel() != vd * vis_patch_raw) return error.ShapeMismatch;
+        const pw_raw = try convertTensorToF16BytesLocal(allocator, sf, pw_tm);
+        defer allocator.free(pw_raw);
+        const pw_src = std.mem.bytesAsSlice(u16, pw_raw);
+        const pw_pad = try allocator.alloc(u16, vd * vis_patch_cols);
+        defer allocator.free(pw_pad);
+        @memset(pw_pad, 0);
+        for (0..vd) |r_i| {
+            @memcpy(pw_pad[r_i * vis_patch_cols ..][0..vis_patch_raw], pw_src[r_i * vis_patch_raw ..][0..vis_patch_raw]);
+        }
+        try sw.writeNextEntry("vis.patch_w", std.mem.sliceAsBytes(pw_pad));
+    }
+    try writeConv(allocator, sw, sf, "model.visual.backbone.embeddings.position_embedding", "vis.pos_emb", .f32, vis_pos_len * vd);
+    {
+        const ce_tm = sf.getTensor("model.visual.backbone.embeddings.class_embedding") orelse return error.MissingVisionTensor;
+        const cp_tm = sf.getTensor("model.visual.backbone.embeddings.cls_position_embedding") orelse return error.MissingVisionTensor;
+        if (ce_tm.numel() != vd or cp_tm.numel() != vd) return error.ShapeMismatch;
+        const ce = try convertTensorToF32Local(allocator, sf, ce_tm);
+        defer allocator.free(ce);
+        const cp = try convertTensorToF32Local(allocator, sf, cp_tm);
+        defer allocator.free(cp);
+        const cls_out = try allocator.alloc(f32, vd);
+        defer allocator.free(cls_out);
+        for (0..vd) |i| cls_out[i] = ce[i] + cp[i];
+        try sw.writeNextEntry("vis.cls", std.mem.sliceAsBytes(cls_out));
+    }
+    try writeConv(allocator, sw, sf, "model.visual.backbone.ln_pre.weight", "vis.ln_pre_w", .f32, vd);
+    try writeConv(allocator, sw, sf, "model.visual.backbone.ln_pre.bias", "vis.ln_pre_b", .f32, vd);
+    try writeConv(allocator, sw, sf, "model.visual.proj_in.weight", "vis.proj_in_w", .f16, vm * vis_merge_sq * vd);
+    try writeConv(allocator, sw, sf, "model.visual.proj_out.weight", "vis.proj_out_w", .f16, H * vm);
+
+    var sbuf0: [256]u8 = undefined;
+    var sbuf1: [256]u8 = undefined;
+    var sbuf2: [256]u8 = undefined;
+    var nbuf: [256]u8 = undefined;
+    for (0..vis_layers) |vl| {
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ln_1.weight", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_w", .{vl}), .f32, vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ln_1.bias", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_b", .{vl}), .f32, vd);
+        {
+            const ks = [_][]const u8{
+                try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.self_attn.q_proj.weight", .{vl}),
+                try std.fmt.bufPrint(&sbuf1, "model.visual.backbone.layers.{d}.self_attn.k_proj.weight", .{vl}),
+                try std.fmt.bufPrint(&sbuf2, "model.visual.backbone.layers.{d}.self_attn.v_proj.weight", .{vl}),
+            };
+            try writeStacked(allocator, sw, sf, &ks, try std.fmt.bufPrint(&nbuf, "vis.L{d}.qkv_w", .{vl}), .f16, vd * vd);
+        }
+        {
+            const ks = [_][]const u8{
+                try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.self_attn.q_proj.bias", .{vl}),
+                try std.fmt.bufPrint(&sbuf1, "model.visual.backbone.layers.{d}.self_attn.k_proj.bias", .{vl}),
+                try std.fmt.bufPrint(&sbuf2, "model.visual.backbone.layers.{d}.self_attn.v_proj.bias", .{vl}),
+            };
+            try writeStacked(allocator, sw, sf, &ks, try std.fmt.bufPrint(&nbuf, "vis.L{d}.qkv_b", .{vl}), .f32, vd);
+        }
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.self_attn.out_proj.weight", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.o_w", .{vl}), .f16, vd * vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.self_attn.out_proj.bias", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.o_b", .{vl}), .f32, vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ls_1.gamma", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ls1_gamma", .{vl}), .f32, vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ln_2.weight", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln2_w", .{vl}), .f32, vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ln_2.bias", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln2_b", .{vl}), .f32, vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.mlp.c_fc.weight", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.fc_w", .{vl}), .f16, vm * vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.mlp.c_fc.bias", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.fc_b", .{vl}), .f32, vm);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.mlp.c_proj.weight", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.proj_w", .{vl}), .f16, vd * vm);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.mlp.c_proj.bias", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.proj_b", .{vl}), .f32, vd);
+        try writeConv(allocator, sw, sf, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ls_2.gamma", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ls2_gamma", .{vl}), .f32, vd);
+    }
+}
+
 fn measurePlain8BlobBytes(rows: u32, cols: u32) u64 {
     const n_rt: u64 = rows / hi2_v7.TILE_H_V7;
     const n_kt: u64 = cols / hi2_v7.TILE_W_V7;
@@ -385,6 +952,10 @@ pub fn packQadInkling2RunAtomic(
     const lock = try model_pack.PackLock.acquire(allocator, out_pack_path);
     defer lock.release();
 
+    if (model_pack.checkExistingPack(allocator, out_pack_path, hix2pack.PACK_FLAG_HI2_V7, null)) |hdr| {
+        return hdr;
+    }
+
     const tmp_path_z = try model_pack.allocTmpPathZ(allocator, out_pack_path);
     defer allocator.free(tmp_path_z);
     errdefer util.common.unlinkZ(tmp_path_z.ptr);
@@ -463,7 +1034,7 @@ pub fn packQadInkling2RunAtomic(
         }
     }
 
-    if (vis_sf) |*sf| try planCompanionShard(allocator, &specs, sf, "vis.");
+    if (vis_sf) |*sf| try planInkling2Vision(allocator, &specs, sf, mc);
     if (mtp_sf) |*sf| try planCompanionShard(allocator, &specs, sf, "mtp.");
     try model_pack.pushPlanSpec(allocator, &specs, "meta.config_json", .u8, &.{cfg_json.len});
     if (gen_json) |gb| try model_pack.pushPlanSpec(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
@@ -527,7 +1098,7 @@ pub fn packQadInkling2RunAtomic(
         }
     }
 
-    if (vis_sf) |*sf| try writeCompanionShard(&sw, sf, "vis.");
+    if (vis_sf) |*sf| try writeInkling2Vision(allocator, &sw, sf, mc);
     if (mtp_sf) |*sf| try writeCompanionShard(&sw, sf, "mtp.");
     try sw.writeNextEntry("meta.config_json", cfg_json);
     if (gen_json) |gb| try sw.writeNextEntry("meta.generation_config_json", gb);
@@ -638,6 +1209,15 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
         \\    "head_dim": 32,
         \\    "n_layers_per_attn_res_block": 1,
         \\    "loop_config": { "core_start": 0, "core_end": 0, "num_passes": 1, "gate_rank": 16 }
+        \\  },
+        \\  "vision_config": {
+        \\    "hidden_size": 16,
+        \\    "num_hidden_layers": 1,
+        \\    "num_attention_heads": 4,
+        \\    "projection_hidden_dim": 32,
+        \\    "native_patch_size": 2,
+        \\    "adapter_merge_size": 2,
+        \\    "posemb_grid_size": 2
         \\  }
         \\}
     );
@@ -669,11 +1249,75 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
         .{ .name = "L0.moe.e0.w2.hi2v7_row_scale", .dtype = "F16", .shape = &.{rs_w2.len}, .data = std.mem.sliceAsBytes(rs_w2) },
     });
 
-    const vis_data = [_]u8{ 0x3C, 0x00, 0x40, 0x00 };
+    // Complete minimal raw BF16 vision shard matching vision_config above (vd=16, vm=32, H=128, patch=2, grid=2, merge=2).
+    const vd: usize = 16;
+    const vm: usize = 32;
+    const vis_patch_raw: usize = 3 * 2 * 2;
+    const vis_pos_len: usize = 2 * 2;
+    const vis_merge_sq: usize = 2 * 2;
+    const v_patch_bf16 = try alloc.alloc(u16, vd * vis_patch_raw);
+    defer alloc.free(v_patch_bf16);
+    @memset(v_patch_bf16, 0x3F80); // 1.0 BF16
+    const v_pos_bf16 = try alloc.alloc(u16, vis_pos_len * vd);
+    defer alloc.free(v_pos_bf16);
+    @memset(v_pos_bf16, 0x3F00); // 0.5 BF16
+    const v_ce_bf16 = try alloc.alloc(u16, vd);
+    defer alloc.free(v_ce_bf16);
+    @memset(v_ce_bf16, 0x3F80); // 1.0 BF16
+    const v_cp_bf16 = try alloc.alloc(u16, vd);
+    defer alloc.free(v_cp_bf16);
+    @memset(v_cp_bf16, 0x4000); // 2.0 BF16
+    const v_vec_d = try alloc.alloc(u16, vd);
+    defer alloc.free(v_vec_d);
+    @memset(v_vec_d, 0x3F80);
+    const v_vec_m = try alloc.alloc(u16, vm);
+    defer alloc.free(v_vec_m);
+    @memset(v_vec_m, 0x3F00);
+    const v_dd = try alloc.alloc(u16, vd * vd);
+    defer alloc.free(v_dd);
+    @memset(v_dd, 0x3F80);
+    const v_md = try alloc.alloc(u16, vm * vd);
+    defer alloc.free(v_md);
+    @memset(v_md, 0x3F80);
+    const v_dm = try alloc.alloc(u16, vd * vm);
+    defer alloc.free(v_dm);
+    @memset(v_dm, 0x3F80);
+    const v_pin = try alloc.alloc(u16, vm * vis_merge_sq * vd);
+    defer alloc.free(v_pin);
+    @memset(v_pin, 0x3F80);
+    const v_pout = try alloc.alloc(u16, H * vm);
+    defer alloc.free(v_pout);
+    @memset(v_pout, 0x4000);
+
     const vis_p = try std.fmt.allocPrint(alloc, "{s}/vision.safetensors", .{dir_v7});
     defer alloc.free(vis_p);
     try writeTestSafetensors(alloc, vis_p, &.{
-        .{ .name = "model.visual.proj_out.weight", .dtype = "BF16", .shape = &.{2}, .data = &vis_data },
+        .{ .name = "model.visual.backbone.embeddings.patch_embedding.weight", .dtype = "BF16", .shape = &.{ vd, vis_patch_raw }, .data = std.mem.sliceAsBytes(v_patch_bf16) },
+        .{ .name = "model.visual.backbone.embeddings.position_embedding", .dtype = "BF16", .shape = &.{ vis_pos_len, vd }, .data = std.mem.sliceAsBytes(v_pos_bf16) },
+        .{ .name = "model.visual.backbone.embeddings.class_embedding", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_ce_bf16) },
+        .{ .name = "model.visual.backbone.embeddings.cls_position_embedding", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_cp_bf16) },
+        .{ .name = "model.visual.backbone.ln_pre.weight", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.ln_pre.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.proj_in.weight", .dtype = "BF16", .shape = &.{ vm, vis_merge_sq * vd }, .data = std.mem.sliceAsBytes(v_pin) },
+        .{ .name = "model.visual.proj_out.weight", .dtype = "BF16", .shape = &.{ H, vm }, .data = std.mem.sliceAsBytes(v_pout) },
+        .{ .name = "model.visual.backbone.layers.0.ln_1.weight", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.ln_1.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.q_proj.weight", .dtype = "BF16", .shape = &.{ vd, vd }, .data = std.mem.sliceAsBytes(v_dd) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.k_proj.weight", .dtype = "BF16", .shape = &.{ vd, vd }, .data = std.mem.sliceAsBytes(v_dd) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.v_proj.weight", .dtype = "BF16", .shape = &.{ vd, vd }, .data = std.mem.sliceAsBytes(v_dd) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.q_proj.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.k_proj.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.v_proj.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.out_proj.weight", .dtype = "BF16", .shape = &.{ vd, vd }, .data = std.mem.sliceAsBytes(v_dd) },
+        .{ .name = "model.visual.backbone.layers.0.self_attn.out_proj.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.ls_1.gamma", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.ln_2.weight", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.ln_2.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.mlp.c_fc.weight", .dtype = "BF16", .shape = &.{ vm, vd }, .data = std.mem.sliceAsBytes(v_md) },
+        .{ .name = "model.visual.backbone.layers.0.mlp.c_fc.bias", .dtype = "BF16", .shape = &.{vm}, .data = std.mem.sliceAsBytes(v_vec_m) },
+        .{ .name = "model.visual.backbone.layers.0.mlp.c_proj.weight", .dtype = "BF16", .shape = &.{ vd, vm }, .data = std.mem.sliceAsBytes(v_dm) },
+        .{ .name = "model.visual.backbone.layers.0.mlp.c_proj.bias", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
+        .{ .name = "model.visual.backbone.layers.0.ls_2.gamma", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
     });
 
     const mtp_data = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
@@ -690,11 +1334,76 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
     try std.testing.expect((hdr.meta.flags & 1) != 0); // vision
     try std.testing.expect((hdr.meta.flags & 2) != 0); // mtp
 
+    // Repeating packQadInkling2RunAtomic under lock must reuse existing HI2 v7 pack without rebuilding.
+    var log_buf2: std.Io.Writer.Allocating = .init(alloc);
+    defer log_buf2.deinit();
+    const hdr2 = try packQadInkling2RunAtomic(alloc, dir_v7, pack_out, &log_buf2.writer);
+    try std.testing.expectEqual(hdr.num_entries, hdr2.num_entries);
+    try std.testing.expectEqual(hdr.payload_bytes, hdr2.payload_bytes);
+    try std.testing.expectEqual(@as(usize, 0), log_buf2.written().len);
+
     var stream = try hix2pack.Hix2PackStream.open(alloc, pack_out, false, false);
     defer stream.deinit();
     try std.testing.expectEqual(Inkling2ExpertFormat.hi2blob7_v7, detectExpertFormat(&stream));
-    try std.testing.expect(stream.getEntry("vis.proj_out.weight") != null);
+    // Verify transformed runtime vision entries matching VisionModel.initFromPack.
+    const patch_e = stream.getEntry("vis.patch_w") orelse return error.MissingEntry;
+    try std.testing.expectEqual(st.DType.f16, patch_e.dtype);
+    try std.testing.expectEqual(@as(u64, 64), patch_e.shape[1]);
+    const patch_bytes = try stream.readEntryAlloc(alloc, "vis.patch_w");
+    defer alloc.free(patch_bytes);
+    const patch_u16 = std.mem.bytesAsSlice(u16, patch_bytes);
+    try std.testing.expectEqual(@as(u16, 0x3C00), patch_u16[0]); // 1.0 F16
+    try std.testing.expectEqual(@as(u16, 0x0000), patch_u16[vis_patch_raw]); // zero-padded tail
+
+    const cls_bytes = try stream.readEntryAlloc(alloc, "vis.cls");
+    defer alloc.free(cls_bytes);
+    const cls_f32 = std.mem.bytesAsSlice(f32, cls_bytes);
+    try std.testing.expectEqual(@as(f32, 3.0), cls_f32[0]); // 1.0 + 2.0
+
+    const qkv_e = stream.getEntry("vis.L0.qkv_w") orelse return error.MissingEntry;
+    try std.testing.expectEqual(st.DType.f16, qkv_e.dtype);
+    try std.testing.expectEqual(@as(u64, 3 * vd), qkv_e.shape[0]);
+    try std.testing.expect(stream.getEntry("vis.proj_out_w") != null);
+    try std.testing.expect(stream.getEntry("vis.L0.qkv_b") != null);
+    try std.testing.expect(stream.getEntry("vis.L0.fc_w") != null);
+    try std.testing.expect(stream.getEntry("vis.L0.proj_w") != null);
+    try std.testing.expect(stream.getEntry("vis.proj_out.weight") == null);
     try std.testing.expect(stream.getEntry("mtp.fuse_weight") != null);
+
+    // Incomplete vision shard must fail loudly instead of emitting an unloadable pack with vision flag set.
+    const bad_vis_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/v7_bad_vis", .{tmp.sub_path});
+    defer alloc.free(bad_vis_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, bad_vis_dir);
+    const bad_vis_pack = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/bad_vis.hix2pack", .{tmp.sub_path});
+    defer alloc.free(bad_vis_pack);
+    const bad_cfg_p = try std.fmt.allocPrint(alloc, "{s}/config.json", .{bad_vis_dir});
+    defer alloc.free(bad_cfg_p);
+    try writeTestFile(alloc, bad_cfg_p,
+        \\{
+        \\  "model_type": "inkling2_loop",
+        \\  "quantization_config": { "quant_method": "hi2", "format_version": "7.0" },
+        \\  "text_config": {
+        \\    "hidden_size": 128, "num_hidden_layers": 1, "n_routed_experts": 1, "intermediate_size": 128,
+        \\    "vocab_size": 256, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,
+        \\    "n_layers_per_attn_res_block": 1,
+        \\    "loop_config": { "core_start": 0, "core_end": 0, "num_passes": 1, "gate_rank": 16 }
+        \\  }
+        \\}
+    );
+    const bad_l0 = try std.fmt.allocPrint(alloc, "{s}/layer_00.safetensors", .{bad_vis_dir});
+    defer alloc.free(bad_l0);
+    try writeTestSafetensors(alloc, bad_l0, &.{
+        .{ .name = "L0.moe.e0.w13.hi2v7_codes", .dtype = "U32", .shape = &.{codes_w13.len}, .data = std.mem.sliceAsBytes(codes_w13) },
+        .{ .name = "L0.moe.e0.w13.hi2v7_row_scale", .dtype = "F16", .shape = &.{rs_w13.len}, .data = std.mem.sliceAsBytes(rs_w13) },
+        .{ .name = "L0.moe.e0.w2.hi2v7_codes", .dtype = "U32", .shape = &.{codes_w2.len}, .data = std.mem.sliceAsBytes(codes_w2) },
+        .{ .name = "L0.moe.e0.w2.hi2v7_row_scale", .dtype = "F16", .shape = &.{rs_w2.len}, .data = std.mem.sliceAsBytes(rs_w2) },
+    });
+    const bad_vis_p = try std.fmt.allocPrint(alloc, "{s}/vision.safetensors", .{bad_vis_dir});
+    defer alloc.free(bad_vis_p);
+    try writeTestSafetensors(alloc, bad_vis_p, &.{
+        .{ .name = "model.visual.proj_out.weight", .dtype = "BF16", .shape = &.{2}, .data = &mtp_data },
+    });
+    try std.testing.expectError(error.IncompleteVisionShard, packQadInkling2RunAtomic(alloc, bad_vis_dir, bad_vis_pack, &log_buf2.writer));
 
     // Validate HI2BLOB7 payloads round-trip cleanly through hi2_v7.parseBlob.
     const w13_blob = try stream.readEntryAlloc(alloc, "L0.moe.e0.w13.hi2v7blob");
@@ -753,6 +1462,15 @@ test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head l
         \\    "head_dim": 32,
         \\    "n_layers_per_attn_res_block": 1,
         \\    "loop_config": { "core_start": 0, "core_end": 0, "num_passes": 1, "gate_rank": 16 }
+        \\  },
+        \\  "vision_config": {
+        \\    "hidden_size": 16,
+        \\    "num_hidden_layers": 1,
+        \\    "num_attention_heads": 4,
+        \\    "projection_hidden_dim": 32,
+        \\    "native_patch_size": 2,
+        \\    "adapter_merge_size": 2,
+        \\    "posemb_grid_size": 2
         \\  }
         \\}
     );
@@ -777,7 +1495,7 @@ test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head l
     defer alloc.free(q_rs);
     @memset(q_rs, 0.125);
     const cid_p8 = [_]u8{23};
-    const bf16_data = [_]u8{ 0x3F, 0x80, 0x40, 0x00 };
+    const bf16_data = [_]u8{ 0x80, 0x3F, 0x00, 0x40 }; // 1.0, 2.0 BF16 LE
 
     const static_p = try std.fmt.allocPrint(alloc, "{s}/static.safetensors", .{dir_v7});
     defer alloc.free(static_p);
@@ -846,6 +1564,34 @@ test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head l
     try std.testing.expect(stream.getEntry("model.llm.unembed.hi2v7_uniform_cid") == null);
     try std.testing.expect(stream.getEntry("model.llm.embed_norm.weight") != null);
     try std.testing.expect(stream.getEntry("model.llm.layers.0.attn.wk_dv.weight") != null);
+
+    // Verify static-tensor decode compatibility helpers (BF16->F32, BF16->F16, plain8 HI2BLOB7->unrotated F16).
+    const en_f32_bytes = try readStaticAsF32(alloc, &stream, true, "embed_norm.weight", &.{"model.llm.embed_norm.weight"});
+    defer alloc.free(en_f32_bytes);
+    const en_f32 = std.mem.bytesAsSlice(f32, en_f32_bytes);
+    try std.testing.expectEqual(@as(f32, 1.0), en_f32[0]);
+    try std.testing.expectEqual(@as(f32, 2.0), en_f32[1]);
+
+    const wk_f16_bytes = try readStaticAsF16(alloc, &stream, true, "L0.w_k", &.{"model.llm.layers.0.attn.wk_dv.weight"}, &.{}, 1, 2);
+    defer alloc.free(wk_f16_bytes);
+    const wk_f16 = std.mem.bytesAsSlice(u16, wk_f16_bytes);
+    try std.testing.expectEqual(@as(u16, 0x3C00), wk_f16[0]); // 1.0 F16
+    try std.testing.expectEqual(@as(u16, 0x4000), wk_f16[1]); // 2.0 F16
+
+    const lm_f16_bytes = try readStaticAsF16(alloc, &stream, true, "lm_head.weight", &.{"model.llm.unembed.weight"}, &.{"model.llm.unembed.hi2v7blob"}, 34, H);
+    defer alloc.free(lm_f16_bytes);
+    try std.testing.expectEqual(@as(usize, 34 * H * 2), lm_f16_bytes.len);
+    const lm_f16 = std.mem.bytesAsSlice(u16, lm_f16_bytes);
+    const ref_i8 = try alloc.alloc(i8, u_rows * H);
+    defer alloc.free(ref_i8);
+    try hi2_v7.decodeSliceToI8(23, false, u_codes, u_rows, H, null, null, null, true, ref_i8);
+    var ref_row: [H]f64 = undefined;
+    for (0..H) |c| ref_row[c] = @as(f64, @floatFromInt(ref_i8[c])) * @as(f64, @floatCast(u_rs[0]));
+    fwht_host.fwhtBlocksInplaceF64(&ref_row, 128);
+    for (0..H) |c| {
+        const exp_bits = util.common.f64ToF16Bits(ref_row[c] * fwht_host.pwSgnF64(@intCast(c), hi2_v7.SEED_COL));
+        try std.testing.expectEqual(exp_bits, lm_f16[c]);
+    }
 
     // Fail-closed validation on wrong codec ID (9 != 23).
     const bad_p = try std.fmt.allocPrint(alloc, "{s}/bad_static.safetensors", .{dir_v7});
