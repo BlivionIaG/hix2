@@ -256,6 +256,7 @@ pub const ModalityLanePlanner = struct {
     audio_streams: [MAX_AUDIO_STREAMS]AudioStreamState = undefined,
     audio_count: usize = 0,
     consecutive_grants: [NUM_LANES]u32 = @splat(0),
+    consecutive_non_audio_urgent: u32 = 0,
     wait_ticks: [NUM_LANES]u64 = @splat(0),
     telemetry: LaneTelemetry = .{},
 
@@ -271,6 +272,7 @@ pub const ModalityLanePlanner = struct {
     pub fn reset(self: *ModalityLanePlanner) void {
         self.audio_count = 0;
         self.consecutive_grants = @splat(0);
+        self.consecutive_non_audio_urgent = 0;
         self.wait_ticks = @splat(0);
         self.telemetry = .{};
     }
@@ -525,15 +527,23 @@ pub const ModalityLanePlanner = struct {
 
         // 1. Anti-starvation checks for wall-clock aged interactive/VCN lanes.
         //    Preserves `urgent_audio_pressure` transparently if audio is urgent.
-        //    Skip if the aged lane has already exhausted its consecutive-grant streak
-        //    so a stale backlog cannot starve other lanes in step 2.
+        //    Bound TOTAL consecutive non-audio grants during urgent audio (not just
+        //    per-lane streaks) so two persistently aged lanes cannot ping-pong and
+        //    starve urgent audio indefinitely.
         const active_lane = self.lastActiveLane();
-        const decode_can_age = self.isWaitAged(queues, .decode_text, now_us) and
+        const urgent_non_audio_bound = @max(self.config.max_consecutive_decode, self.config.max_consecutive_vision);
+        const urgent_override_exhausted = urgent_pressure and self.consecutive_non_audio_urgent >= urgent_non_audio_bound;
+        const decode_can_age = !urgent_override_exhausted and self.isWaitAged(queues, .decode_text, now_us) and
             !(active_lane == .decode_text and self.consecutive_grants[@backingInt(ModalityLane.decode_text)] >= self.config.max_consecutive_decode);
-        const vision_can_age = self.isWaitAged(queues, .vision_vcn, now_us) and
+        const vision_can_age = !urgent_override_exhausted and self.isWaitAged(queues, .vision_vcn, now_us) and
             !(active_lane == .vision_vcn and self.consecutive_grants[@backingInt(ModalityLane.vision_vcn)] >= self.config.max_consecutive_vision);
         if (decode_can_age or vision_can_age) {
             const aged_lane: ModalityLane = if (decode_can_age and vision_can_age) blk: {
+                const dw_ticks = self.wait_ticks[@backingInt(ModalityLane.decode_text)];
+                const vw_ticks = self.wait_ticks[@backingInt(ModalityLane.vision_vcn)];
+                if (dw_ticks != vw_ticks) {
+                    break :blk if (vw_ticks > dw_ticks) .vision_vcn else .decode_text;
+                }
                 const dw = now_us -| (queues.decode_oldest_enqueued_us orelse now_us);
                 const vw = now_us -| (queues.vision_oldest_enqueued_us orelse now_us);
                 break :blk if (vw > dw) .vision_vcn else .decode_text;
@@ -635,6 +645,7 @@ pub const ModalityLanePlanner = struct {
         const decision = self.peekDecision(now_us, queues);
         const chosen = decision.lane orelse {
             self.consecutive_grants = @splat(0);
+            self.consecutive_non_audio_urgent = 0;
             self.wait_ticks = @splat(0);
             return decision;
         };
@@ -649,6 +660,13 @@ pub const ModalityLanePlanner = struct {
         }
         if (chosen == .realtime_audio and decision.audio_missed) {
             self.telemetry.deadline_misses +|= 1;
+        }
+
+        // Update total consecutive non-audio grants while audio is urgent.
+        if (!decision.urgent_audio_pressure or chosen == .realtime_audio) {
+            self.consecutive_non_audio_urgent = 0;
+        } else {
+            self.consecutive_non_audio_urgent +|= 1;
         }
 
         // Update consecutive-grant streak.
@@ -971,6 +989,60 @@ test "wall-clock wait aging promotes decode_text and flags urgent audio pressure
     const audio_reclaim = planner2.dispatchNext(150_000, q);
     try std.testing.expectEqual(ModalityLane.realtime_audio, audio_reclaim.lane.?);
     try std.testing.expectEqual(DecisionReason.urgent_audio_edf, audio_reclaim.reason);
+}
+
+test "both decode_text and vision_vcn simultaneously aged cannot ping-pong and starve urgent audio" {
+    var planner = try ModalityLanePlanner.init(.{
+        .max_consecutive_decode = 2,
+        .max_consecutive_vision = 2,
+        .decode_max_wait_us = 100_000,
+        .vision_max_wait_us = 100_000,
+    });
+    try planner.registerAudioStream(1, 0, 8, null); // all 8 frames overdue at 1_000_000
+
+    const both_aged = LaneQueueState{
+        .decode_text_pending = 20,
+        .vision_vcn_pending = 20,
+        .decode_oldest_enqueued_us = 0,
+        .vision_oldest_enqueued_us = 0,
+    };
+
+    var seen_audio: usize = 0;
+    var seen_decode: usize = 0;
+    var seen_vision: usize = 0;
+    var non_audio_run: usize = 0;
+    var max_non_audio_run: usize = 0;
+
+    for (0..12) |_| {
+        const d = planner.dispatchNext(1_000_000, both_aged);
+        switch (d.lane.?) {
+            .realtime_audio => {
+                seen_audio += 1;
+                non_audio_run = 0;
+            },
+            .decode_text => {
+                seen_decode += 1;
+                non_audio_run += 1;
+                try std.testing.expect(d.anti_starvation_override);
+                try std.testing.expect(d.urgent_audio_pressure);
+            },
+            .vision_vcn => {
+                seen_vision += 1;
+                non_audio_run += 1;
+                try std.testing.expect(d.anti_starvation_override);
+                try std.testing.expect(d.urgent_audio_pressure);
+            },
+            .prefill_chunk => unreachable,
+        }
+        max_non_audio_run = @max(max_non_audio_run, non_audio_run);
+    }
+
+    // With bound = max(2, 2) = 2, every 3rd tick MUST serve urgent audio:
+    // 12 ticks -> 4 audio, 4 decode, 4 vision; max non-audio streak == 2.
+    try std.testing.expectEqual(@as(usize, 4), seen_audio);
+    try std.testing.expectEqual(@as(usize, 4), seen_decode);
+    try std.testing.expectEqual(@as(usize, 4), seen_vision);
+    try std.testing.expect(max_non_audio_run <= 2);
 }
 
 test "edge cases: empty queues, zero-slack/overdue frames, duplicates, capacity, u64 overflow" {
