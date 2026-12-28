@@ -61,8 +61,9 @@ pub const DitBlockWeights = struct {
         if (self.wqkv.len != 3 * h * h) return Error.BufferSizeMismatch;
         if (self.bqkv) |b| if (b.len != 3 * h) return Error.BufferSizeMismatch;
         if (cfg.qk_norm) {
-            if (self.q_norm_w) |w| if (w.len != hd) return Error.BufferSizeMismatch;
-            if (self.k_norm_w) |w| if (w.len != hd) return Error.BufferSizeMismatch;
+            const qnw = self.q_norm_w orelse return Error.BufferSizeMismatch;
+            const knw = self.k_norm_w orelse return Error.BufferSizeMismatch;
+            if (qnw.len != hd or knw.len != hd) return Error.BufferSizeMismatch;
         }
         if (self.wo.len != h * h) return Error.BufferSizeMismatch;
         if (self.bo) |b| if (b.len != h) return Error.BufferSizeMismatch;
