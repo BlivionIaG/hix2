@@ -495,7 +495,6 @@ pub const Qwen4Engine = struct {
             break :blk_m8 true;
         };
         return self.verify_mega_worker != null and
-            !self.w.lm_head.isFitq2() and // Keep FITQ2 verify_mega gated off by default until LDS/Split-K beats unfused (116.16 vs 87.55 tok/s).
             self.supportsMegakernelModel() and
             self.cfg.max_chunk >= m_tokens and
             m_tokens <= max_m and
