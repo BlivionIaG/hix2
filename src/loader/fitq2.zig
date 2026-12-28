@@ -423,6 +423,66 @@ test "decodeMatrixOriginalFastF32 matches decodeMatrixOriginal within FP32 toler
     try t.expect(max_err < 1e-5);
 }
 
+test "decodeMatrixOriginalFastF32 avoids overflow before FWHT normalization" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s_row_val: f32 = std.math.ldexp(@as(f32, 1.0), 120);
+
+    // Input rotation: plain8 [1, 256], byte=129 (+1), s_row=2^120, rot_in=256, rot_out=1.
+    {
+        const n: usize = 1;
+        const k: usize = 256;
+        const plain: [n * k]u8 = @splat(129);
+        var s_row: [n * 4]u8 = undefined;
+        std.mem.writeInt(u32, s_row[0..4], @bitCast(s_row_val), .little);
+        const sign_in: [k / 8]u8 = @splat(0);
+        const sign_out: [1]u8 = @splat(0);
+
+        const ref = try alloc.alloc(f32, n * k);
+        defer alloc.free(ref);
+        const scr = try alloc.alloc(f64, n * k);
+        defer alloc.free(scr);
+        const fast = try alloc.alloc(f32, n * k);
+        defer alloc.free(fast);
+
+        decodeMatrixOriginal(null, &plain, &s_row, &sign_in, &sign_out, n, k, 256, 1, 1.0, ref, scr);
+        decodeMatrixOriginalFastF32(null, &plain, &s_row, &sign_in, &sign_out, n, k, 256, 1, 1.0, fast);
+
+        for (ref, fast) |a, b| {
+            try t.expect(std.math.isFinite(a));
+            try t.expect(std.math.isFinite(b));
+            try t.expectEqual(a, b);
+        }
+    }
+
+    // Output rotation: plain8 [256, 1], byte=129 (+1), s_row=2^120, rot_in=1, rot_out=256.
+    {
+        const n: usize = 256;
+        const k: usize = 1;
+        const plain: [n * k]u8 = @splat(129);
+        var s_row: [n * 4]u8 = undefined;
+        for (0..n) |r| std.mem.writeInt(u32, s_row[r * 4 ..][0..4], @bitCast(s_row_val), .little);
+        const sign_in: [1]u8 = @splat(0);
+        const sign_out: [n / 8]u8 = @splat(0);
+
+        const ref = try alloc.alloc(f32, n * k);
+        defer alloc.free(ref);
+        const scr = try alloc.alloc(f64, n * k);
+        defer alloc.free(scr);
+        const fast = try alloc.alloc(f32, n * k);
+        defer alloc.free(fast);
+
+        decodeMatrixOriginal(null, &plain, &s_row, &sign_in, &sign_out, n, k, 1, 256, 1.0, ref, scr);
+        decodeMatrixOriginalFastF32(null, &plain, &s_row, &sign_in, &sign_out, n, k, 1, 256, 1.0, fast);
+
+        for (ref, fast) |a, b| {
+            try t.expect(std.math.isFinite(a));
+            try t.expect(std.math.isFinite(b));
+            try t.expectEqual(a, b);
+        }
+    }
+}
+
 /// Centered integer times FP32 unit, left-to-right FP32 arithmetic.
 pub fn unitValue(s: Spec, q: u8, unit: f32) f32 {
     return (@as(f32, @floatFromInt(q)) - s.centre32()) * unit;
@@ -528,8 +588,60 @@ pub fn decodeMatrixOriginal(
     for (out_nk[0 .. n * k], x) |*o, v| o.* = @floatCast(v);
 }
 
+fn fwhtNeedsSafeRange(x: []const f32, b: usize) bool {
+    const limit: f32 = std.math.floatMax(f32) / (@as(f32, @floatFromInt(b)) * 2.0);
+    for (x) |v| {
+        if (!(@abs(v) <= limit)) return true;
+    }
+    return false;
+}
+
+fn fwhtInplaceF64(x: []f64) void {
+    const b = x.len;
+    var h: usize = 1;
+    while (h < b) : (h <<= 1) {
+        var i: usize = 0;
+        while (i < b) : (i += h << 1) {
+            for (0..h) |j| {
+                const a = x[i + j];
+                const c = x[i + j + h];
+                x[i + j] = a + c;
+                x[i + j + h] = a - c;
+            }
+        }
+    }
+    const inv: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(b)));
+    for (x) |*v| v.* *= inv;
+}
+
 fn fwhtInplaceF32(x: []f32) void {
     const b = x.len;
+    if (fwhtNeedsSafeRange(x, b)) {
+        if (b <= 512) {
+            var d: [512]f64 = undefined;
+            for (x, 0..) |v, idx| d[idx] = @floatCast(v);
+            fwhtInplaceF64(d[0..b]);
+            for (x, 0..) |*v, idx| v.* = @floatCast(d[idx]);
+            return;
+        }
+        const scale_down: f32 = 1.0 / @as(f32, @floatFromInt(b));
+        const scale_up: f32 = @sqrt(@as(f32, @floatFromInt(b)));
+        for (x) |*v| v.* *= scale_down;
+        var h: usize = 1;
+        while (h < b) : (h <<= 1) {
+            var i: usize = 0;
+            while (i < b) : (i += h << 1) {
+                for (0..h) |j| {
+                    const a = x[i + j];
+                    const c = x[i + j + h];
+                    x[i + j] = a + c;
+                    x[i + j + h] = a - c;
+                }
+            }
+        }
+        for (x) |*v| v.* *= scale_up;
+        return;
+    }
     var h: usize = 1;
     while (h < b) : (h <<= 1) {
         var i: usize = 0;
@@ -577,6 +689,7 @@ pub fn decodeMatrixOriginalFastF32(
     if (rot_out > 1) {
         const TILE_C: usize = 16;
         const inv_out: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_out)));
+        const out_limit: f32 = std.math.floatMax(f32) / (@as(f32, @floatFromInt(rot_out)) * 2.0);
         if (rot_out <= 512) {
             var tmp: [512 * TILE_C]f32 = undefined;
             var i: usize = 0;
@@ -584,8 +697,32 @@ pub fn decodeMatrixOriginalFastF32(
                 var c0: usize = 0;
                 while (c0 < k) : (c0 += TILE_C) {
                     const cw = @min(TILE_C, k - c0);
+                    var extreme = false;
                     for (0..rot_out) |r| {
-                        @memcpy(tmp[r * TILE_C ..][0..cw], x[(i + r) * k + c0 ..][0..cw]);
+                        const src = x[(i + r) * k + c0 ..][0..cw];
+                        const dst = tmp[r * TILE_C ..][0..cw];
+                        @memcpy(dst, src);
+                        if (!extreme) {
+                            for (src) |v| {
+                                if (!(@abs(v) <= out_limit)) {
+                                    extreme = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (extreme) {
+                        var d_col: [512]f64 = undefined;
+                        for (0..cw) |cc| {
+                            for (0..rot_out) |r| d_col[r] = @floatCast(tmp[r * TILE_C + cc]);
+                            fwhtInplaceF64(d_col[0..rot_out]);
+                            for (0..rot_out) |r| {
+                                const neg = (signBit(out_signs_bits, i + r) == 1);
+                                const val: f32 = @floatCast(d_col[r]);
+                                x[(i + r) * k + c0 + cc] = if (neg) -val else val;
+                            }
+                        }
+                        continue;
                     }
                     var h: usize = 1;
                     while (h < rot_out) : (h <<= 1) {
@@ -613,9 +750,21 @@ pub fn decodeMatrixOriginalFastF32(
                 }
             }
         } else {
+            const scale_down: f32 = 1.0 / @as(f32, @floatFromInt(rot_out));
+            const scale_up: f32 = @sqrt(@as(f32, @floatFromInt(rot_out)));
             var i: usize = 0;
             while (i < n) : (i += rot_out) {
                 for (0..k) |col| {
+                    var extreme = false;
+                    for (0..rot_out) |r| {
+                        if (!(@abs(x[(i + r) * k + col]) <= out_limit)) {
+                            extreme = true;
+                            break;
+                        }
+                    }
+                    if (extreme) {
+                        for (0..rot_out) |r| x[(i + r) * k + col] *= scale_down;
+                    }
                     var h: usize = 1;
                     while (h < rot_out) : (h <<= 1) {
                         var bi: usize = 0;
@@ -630,7 +779,8 @@ pub fn decodeMatrixOriginalFastF32(
                             }
                         }
                     }
-                    for (0..rot_out) |r| x[(i + r) * k + col] *= inv_out;
+                    const sc = if (extreme) scale_up else inv_out;
+                    for (0..rot_out) |r| x[(i + r) * k + col] *= sc;
                 }
             }
             for (0..n) |row| {
