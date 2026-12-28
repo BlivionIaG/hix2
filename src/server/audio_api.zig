@@ -52,6 +52,7 @@ fn jsonF32(v: std.json.Value) ?f32 {
 fn jsonU64(v: std.json.Value) ?u64 {
     return switch (v) {
         .integer => |x| if (x >= 0) @intCast(x) else null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
         else => null,
     };
 }
@@ -216,6 +217,12 @@ test "parseAudioGenRequest validates fields and rejects invalid payloads" {
     try std.testing.expectError(Error.InvalidRequestField, parseAudioGenRequest(allocator, "{\"prompt\":\"x\",\"duration_sec\":-1}", "m"));
     try std.testing.expectError(Error.InvalidRequestField, parseAudioGenRequest(allocator, "{\"prompt\":\"x\",\"scheduler\":\"ddpm\"}", "m"));
     try std.testing.expectError(Error.InvalidRequestField, parseAudioGenRequest(allocator, "{\"prompt\":\"x\",\"response_format\":\"mp3\"}", "m"));
+
+    // Preserve full u64 seed range above maxInt(i64).
+    var max_seed_req = try parseAudioGenRequest(allocator, "{\"prompt\":\"x\",\"seed\":18446744073709551615}", "m");
+    defer max_seed_req.deinit();
+    try std.testing.expectEqual(std.math.maxInt(u64), max_seed_req.seed);
+    try std.testing.expectError(Error.InvalidRequestField, parseAudioGenRequest(allocator, "{\"prompt\":\"x\",\"seed\":18446744073709551616}", "m"));
 }
 
 test "handleAudioGeneration end-to-end returns valid HTTP audio/wav response" {

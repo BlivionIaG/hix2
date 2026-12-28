@@ -400,7 +400,10 @@ fn isKnownOption(s: []const u8) bool {
         "--steer-layers",      "--steer-allow-hook-mismatch", "--host-embed",
         "--no-host-embed",     "--moe-topk",                  "--moe-token-alpha",
         "--moe-adaptive-skip", "--url",                       "--spotlight-url",
-        "--write",             "--force",
+        "--write",             "--force",                     "--prompt",
+        "--duration",          "--steps",                     "--guidance",
+        "--seed",              "--scheduler",                 "--format",
+        "--codec",             "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;

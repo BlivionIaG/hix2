@@ -132,7 +132,10 @@ pub fn decodeTensorToF32(
     st: *const safetensors.SafetensorsFile,
     tm: *const safetensors.TensorMeta,
 ) Error![]f32 {
-    const n = tm.numel();
+    var n: usize = 1;
+    for (tm.shapeSlice()) |d| {
+        n = std.math.mul(usize, n, d) catch return Error.ByteLengthMismatch;
+    }
     const elem_bytes = tm.dtype.byteSize();
     const expected_bytes = std.math.mul(usize, n, elem_bytes) catch return Error.ByteLengthMismatch;
     const raw = st.tensorBytes(tm);
@@ -184,15 +187,18 @@ fn loadOptionalVaeProj(
 ) Error!struct { w: ?[]f32, b: ?[]f32 } {
     var w_buf: [192]u8 = undefined;
     const w_key = std.fmt.bufPrint(&w_buf, "{s}vae.decoder.proj.weight", .{prefix}) catch return Error.TensorShapeMismatch;
-    const w_tm = st.getTensor(w_key) orelse return .{ .w = null, .b = null };
+    var b_buf: [192]u8 = undefined;
+    const b_key = std.fmt.bufPrint(&b_buf, "{s}vae.decoder.proj.bias", .{prefix}) catch return Error.TensorShapeMismatch;
+    const w_tm = st.getTensor(w_key) orelse {
+        if (st.getTensor(b_key) != null) return Error.MissingRequiredTensor;
+        return .{ .w = null, .b = null };
+    };
     if (w_tm.ndim != 2 or w_tm.shape[0] != cfg.audio_channels or w_tm.shape[1] != cfg.latent_dim) {
         return Error.TensorShapeMismatch;
     }
     const w = try decodeTensorToF32(allocator, st, w_tm);
     errdefer allocator.free(w);
 
-    var b_buf: [192]u8 = undefined;
-    const b_key = std.fmt.bufPrint(&b_buf, "{s}vae.decoder.proj.bias", .{prefix}) catch return Error.TensorShapeMismatch;
     var b: ?[]f32 = null;
     if (st.getTensor(b_key)) |b_tm| {
         if (b_tm.ndim != 1 or b_tm.shape[0] != cfg.audio_channels) return Error.TensorShapeMismatch;
@@ -551,4 +557,49 @@ test "loadConfigAndWeights reads directory config.json + model.safetensors and r
     var bad_st = try safetensors.SafetensorsFile.fromSlice(allocator, bad_bytes);
     defer bad_st.deinit();
     try std.testing.expectError(Error.NonFiniteWeight, loadFromSafetensors(allocator, &bad_st, &cfg));
+}
+
+test "decodeTensorToF32 rejects shape-product overflow and orphan VAE bias" {
+    const allocator = std.testing.allocator;
+    const cfg = config.AceMusicConfig{
+        .sample_rate = 8_000,
+        .audio_channels = 2,
+        .latent_dim = 4,
+        .latent_downsample_factor = 400,
+        .hidden_size = 8,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 2,
+        .head_dim = 4,
+        .intermediate_size = 8,
+        .patch_size = 2,
+        .text_embed_dim = 4,
+        .max_duration_sec = 2.0,
+        .num_inference_steps = 2,
+    };
+
+    // Overflowing shape product rejected before byte-length multiply / alloc.
+    var st_empty = try safetensors.SafetensorsFile.fromSlice(allocator, "\x02\x00\x00\x00\x00\x00\x00\x00{}");
+    defer st_empty.deinit();
+    var ovf_tm = safetensors.TensorMeta{
+        .name = &.{},
+        .dtype = .f32,
+        .shape = .{ std.math.maxInt(usize), 2, 0, 0, 0, 0, 0, 0 },
+        .ndim = 2,
+        .data_off_start = 0,
+        .data_off_end = 0,
+    };
+    try std.testing.expectError(Error.ByteLengthMismatch, decodeTensorToF32(allocator, &st_empty, &ovf_tm));
+
+    // Bias present without weight must fail closed.
+    const bias_only_hdr = "{\"vae.decoder.proj.bias\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
+    var bias_only = std.ArrayList(u8).empty;
+    defer bias_only.deinit(allocator);
+    var hl: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hl, bias_only_hdr.len, .little);
+    try bias_only.appendSlice(allocator, &hl);
+    try bias_only.appendSlice(allocator, bias_only_hdr);
+    try bias_only.appendNTimes(allocator, 0, 8);
+    var st_bias = try safetensors.SafetensorsFile.fromSlice(allocator, bias_only.items);
+    defer st_bias.deinit();
+    try std.testing.expectError(Error.MissingRequiredTensor, loadOptionalVaeProj(allocator, &st_bias, "", &cfg));
 }

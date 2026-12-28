@@ -98,7 +98,9 @@ pub const MiniMaxH3Config = struct {
         if ((self.rope_t_dim % 2) != 0 or (self.rope_h_dim % 2) != 0 or (self.rope_w_dim % 2) != 0) {
             return Error.InvalidMiniMaxH3Config;
         }
-        if (self.rope_t_dim + self.rope_h_dim + self.rope_w_dim != self.head_dim) {
+        const rope_th = std.math.add(u32, self.rope_t_dim, self.rope_h_dim) catch return Error.InvalidMiniMaxH3Config;
+        const rope_sum = std.math.add(u32, rope_th, self.rope_w_dim) catch return Error.InvalidMiniMaxH3Config;
+        if (rope_sum != self.head_dim) {
             return Error.InvalidMiniMaxH3Config;
         }
         if (self.intermediate_size == 0 or self.text_embed_dim == 0) return Error.InvalidMiniMaxH3Config;
@@ -210,4 +212,6 @@ test "MiniMaxH3Config default, JSON parse, and rejection cases" {
         Error.InvalidMiniMaxH3Config,
         MiniMaxH3Config.parseFromJson(allocator, "{\"rope_t_dim\":2,\"rope_h_dim\":2,\"rope_w_dim\":2,\"head_dim\":8,\"hidden_size\":128}"),
     );
+    const ovf = MiniMaxH3Config{ .rope_t_dim = std.math.maxInt(u32) - 1, .rope_h_dim = 4, .rope_w_dim = 2 };
+    try std.testing.expectError(Error.InvalidMiniMaxH3Config, ovf.validate());
 }
