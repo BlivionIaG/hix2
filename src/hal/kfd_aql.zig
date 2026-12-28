@@ -1490,8 +1490,15 @@ pub const KfdAql = struct {
                 .h2d_err = if (h2d != null) error.InvalidGpu else null,
             };
         }
-        const d2h_slot = if (d2h != null) self.ensureSdmaSlot(dev, .bulk) else null;
-        const h2d_slot = if (h2d != null) self.ensureSdmaSlot(dev, .prefetch) else null;
+        // Initialize/probe urgent H2D (.prefetch) before D2H (.bulk).
+        const h2d_slot: ?*SdmaLaneSlot = if (h2d != null) blk: {
+            if (allow_blocking) break :blk self.ensureSdmaSlot(dev, .prefetch);
+            break :blk self.getOpenSdmaSlotNonBlocking(dev, .prefetch) catch null;
+        } else null;
+        const d2h_slot: ?*SdmaLaneSlot = if (d2h != null) blk: {
+            if (allow_blocking) break :blk self.ensureSdmaSlot(dev, .bulk);
+            break :blk self.getOpenSdmaSlotNonBlocking(dev, .bulk) catch null;
+        } else null;
         const full_duplex = (d2h_slot != null and h2d_slot != null and d2h_slot.? != h2d_slot.?);
         if (full_duplex) {
             _ = self.sdma_duplex_full_count.fetchAdd(1, .monotonic);
@@ -1500,17 +1507,18 @@ pub const KfdAql = struct {
         const DispatchCtx = struct {
             kfd: *KfdAql,
             dev: u32,
+            allow_lazy_open: bool,
             fn tryD2h(c: @This(), req: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
                 return c.kfd.submitSdmaCopyListNonBlocking(c.dev, req.segs, req.wait_sigs, req.done_sig, .{
                     .lane = .bulk,
                     .yield_on_gate = req.yield_on_gate,
-                });
+                }, c.allow_lazy_open);
             }
             fn tryH2d(c: @This(), req: DuplexTransfer) (hal.Error || error{WouldBlock})!void {
                 return c.kfd.submitSdmaCopyListNonBlocking(c.dev, req.segs, req.wait_sigs, req.done_sig, .{
                     .lane = .prefetch,
                     .yield_on_gate = req.yield_on_gate,
-                });
+                }, c.allow_lazy_open);
             }
             fn blockD2h(c: @This(), req: DuplexTransfer) hal.Error!void {
                 _ = c.kfd.sdma_duplex_d2h_deferred_count.fetchAdd(1, .monotonic);
@@ -1527,7 +1535,7 @@ pub const KfdAql = struct {
                 });
             }
         };
-        const dctx = DispatchCtx{ .kfd = self, .dev = dev };
+        const dctx = DispatchCtx{ .kfd = self, .dev = dev, .allow_lazy_open = allow_blocking };
         return dispatchDuplexPairWith(
             dctx,
             DispatchCtx.tryD2h,
@@ -3684,6 +3692,26 @@ pub const KfdAql = struct {
         slot.tried.store(false, .release);
     }
 
+    /// Lock-free lookup of an already-initialized SDMA lane. Never acquires `self.mu`
+    /// and never opens a queue synchronously: returns `error.WouldBlock` if the lane
+    /// has not yet been initialized, `null` if SDMA is disabled or initialization
+    /// previously failed/poisoned.
+    fn getOpenSdmaSlotNonBlocking(self: *KfdAql, dev: u32, lane: hal.SdmaLane) error{WouldBlock}!?*SdmaLaneSlot {
+        if (!self.sdma_enabled or dev >= self.num_devs or self.kfd_fd < 0) return null;
+        const lane_idx: usize = @backingInt(lane);
+        const slot = &self.devs[dev].sdma_lanes[lane_idx];
+        if (!slot.tried.load(.acquire)) return error.WouldBlock;
+        if (slot.ok.load(.acquire)) {
+            if (slot.q) |*sq| {
+                if (!sq.poisoned) return slot;
+            }
+        }
+        if (lane == .prefetch) {
+            return self.getOpenSdmaSlotNonBlocking(dev, .bulk);
+        }
+        return null;
+    }
+
     fn ensureSdmaSlot(self: *KfdAql, dev: u32, lane: hal.SdmaLane) ?*SdmaLaneSlot {
         if (!self.sdma_enabled or dev >= self.num_devs or self.kfd_fd < 0) return null;
         const lane_idx: usize = @backingInt(lane);
@@ -3800,9 +3828,13 @@ pub const KfdAql = struct {
         wait_sigs: []const hal.Signal,
         done_sig: ?*hal.Signal,
         opts: hal.SdmaCopyOpts,
+        allow_lazy_open: bool,
     ) (hal.Error || error{WouldBlock})!void {
         if (dev >= self.num_devs) return error.InvalidGpu;
-        const slot = self.ensureSdmaSlot(dev, opts.lane) orelse return error.Unsupported;
+        const slot = if (allow_lazy_open)
+            (self.ensureSdmaSlot(dev, opts.lane) orelse return error.Unsupported)
+        else
+            ((try self.getOpenSdmaSlotNonBlocking(dev, opts.lane)) orelse return error.Unsupported);
         const sq = &(slot.q.?);
 
         if (!sq.mu.tryLock()) return error.WouldBlock;
@@ -4881,4 +4913,44 @@ test "applyDynamicCuMaskRegimeWith rolls back regime on 1st or 2nd ioctl failure
     const u_noop = try applyDynamicCuMaskRegimeWith(&m, Mock.ioctlFn, &regime, 72, 8, dq, pq, 1, 512);
     try std.testing.expect(!u_noop.anyMaskChanged());
     try std.testing.expectEqual(@as(usize, 4), m.calls);
+}
+
+test "submitSdmaDuplexPairNonBlocking never locks self.mu or lazily opens SDMA lanes" {
+    var kd: KfdAql = .{
+        .allocator = std.testing.allocator,
+        .kfd_fd = 1, // non-negative sentinel so lookup exercises lane-state logic
+        .sdma_enabled = true,
+        .num_devs = 1,
+    };
+    kd.devs[0].sdma_lanes = .{ .{}, .{} };
+
+    // Hold self.mu to prove non-blocking path never attempts to acquire it.
+    kd.mu.lock();
+    defer kd.mu.unlock();
+
+    // Unopened lanes return WouldBlock immediately without opening queues.
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .bulk));
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .prefetch));
+
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    const req = DuplexTransfer{ .segs = &seg };
+    const out = kd.submitSdmaDuplexPairNonBlocking(0, req, req);
+    try std.testing.expect(!out.full_duplex);
+    try std.testing.expect(!out.d2h_submitted and !out.h2d_submitted);
+    try std.testing.expect(out.d2h_would_block and out.h2d_would_block);
+    try std.testing.expectEqual(@as(?hal.Error, null), out.d2h_err);
+    try std.testing.expectEqual(@as(?hal.Error, null), out.h2d_err);
+
+    // If prefetch failed (tried=true, ok=false) and bulk is still unopened, prefetch propagates WouldBlock.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.prefetch)].tried.store(true, .release);
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .prefetch));
+
+    // If both lanes tried and unavailable, lookup returns null (unsupported) cleanly.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].tried.store(true, .release);
+    try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .bulk)) == null);
+    try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .prefetch)) == null);
+
+    // Disabled SDMA returns null immediately without touching lane state.
+    kd.sdma_enabled = false;
+    try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .bulk)) == null);
 }
