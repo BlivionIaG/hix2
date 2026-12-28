@@ -2626,6 +2626,7 @@ pub fn canUseGroupedHi2V7Moe(
         if (!hi2_v7_loader.isGpuDirectCodec(m13.uniform_cid)) return false;
         if ((m13.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) return false;
         if (m13.rot_out != 1) return false;
+        if (m13.col_off != 0) return false; // non-zero col_off W13 uses per-expert col_off FWHT fallback
         if (!validGroupedHi2V7RotIn(m13)) return false;
     }
     for (e2_list) |m2| {
