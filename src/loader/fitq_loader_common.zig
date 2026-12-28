@@ -1394,7 +1394,7 @@ pub const Fitq2Kernels = struct {
         };
         inline for (code_names, 0..) |sfx, ci| {
             const has_gm4 = comptime std.mem.eql(u8, sfx, "v2_plain8");
-            const has_bn128 = comptime (ci >= 7);
+            const has_bn128 = comptime (ci >= 5);
             fk.by_code[ci] = try loadCodeSuite(device, mod, sfx, has_gm4, has_bn128);
         }
         fk.v4_lo = try loadCodeSuite(device, mod, "v4_lo", true, true);

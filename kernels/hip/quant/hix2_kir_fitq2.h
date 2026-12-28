@@ -583,14 +583,29 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     }
 
     const uint32_t mask_x = dyn.is_l24() ? 0x00FFFFFFu : 0xFFFFFFFFu;
-    const uint32_t b_mask0 = (CodeId == kFitq2V4HiId || dyn.is_q3_or_q4()) ? 0x0F0F0F0Fu : 0u;
-    const uint32_t b_mask1 = (CodeId == kFitq2V4HiId && dyn.is_q4()) ? 0x0F0F0F0Fu : 0u;
-    #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const uint32_t x = raw_arr[p] & mask_x;
-        const uint32_t a = x * kFitqCoarseK0[p];
-        const uint32_t b = x * kFitqCoarseK1[p];
-        q[p] = fitq_nib(a) + (b & b_mask0) + ((b >> 4) & b_mask1);
+    if constexpr (CodeId == kFitq2V4HiId) {
+        const uint32_t b_mask1 = dyn.is_q4() ? 0x0F0F0F0Fu : 0u;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t x = raw_arr[p] & mask_x;
+            const uint32_t a = x * kFitqCoarseK0[p];
+            const uint32_t b = x * kFitqCoarseK1[p];
+            q[p] = fitq_nib(a) + (b & 0x0F0F0F0Fu) + ((b >> 4) & b_mask1);
+        }
+    } else if (dyn.is_q3_or_q4()) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t x = raw_arr[p] & mask_x;
+            const uint32_t a = x * kFitqCoarseK0[p];
+            const uint32_t b = x * kFitqCoarseK1[p];
+            q[p] = fitq_nib(a) + (b & 0x0F0F0F0Fu);
+        }
+    } else {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t x = raw_arr[p] & mask_x;
+            q[p] = fitq_nib(x * kFitqCoarseK0[p]);
+        }
     }
 
     if constexpr (CodeId == kFitq2V4LoId) {
@@ -2896,7 +2911,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         uint32_t q[4] = {0u, 0u, 0u, 0u};
                         if (dec_tile_ok && kt_loc < n_kt) {
                             if constexpr (fitq2_is_v4_template<CodeId>()) {
-                                fitq2_decode_tile_row_v4<CodeId>(
+                                fitq2_decode_tile_row_v4<CodeId, false, false, true>(
                                     qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc, dec_r, dec_half, dec_plan, dyn, 0u, q);
                             } else {
                                 fitq2_decode_tile_row<CodeId, false, false>(
@@ -3147,7 +3162,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                                 uint32_t q[4] = {0u, 0u, 0u, 0u};
                                 if (dec_tile_r < n_rt_16 && kt_loc_thr < n_kt_kh) {
                                     if constexpr (fitq2_is_v4_template<CodeId>()) {
-                                        fitq2_decode_tile_row_v4<CodeId>(
+                                        fitq2_decode_tile_row_v4<CodeId, false, false, true>(
                                             qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc_thr, dec_r, dec_half, dec_plan, dyn, 0u, q);
                                     } else {
                                         fitq2_decode_tile_row<CodeId, false, false>(
@@ -3251,7 +3266,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                             ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
                             : fitq2_make_lane_plan<CodeId>(dec_r, dec_half);
                         if constexpr (fitq2_is_v4_template<CodeId>()) {
-                            fitq2_decode_tile_row_v4<CodeId>(
+                            fitq2_decode_tile_row_v4<CodeId, false, false, true>(
                                 qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc_thr, dec_r, dec_half, dec_plan, dyn, 0u, q);
                         } else {
                             fitq2_decode_tile_row<CodeId, false, false>(
@@ -3520,7 +3535,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     }
                 } else if (tile_valid) {
                     if constexpr (fitq2_is_v4_template<CodeId>()) {
-                        fitq2_decode_tile_row_v4<CodeId>(
+                        fitq2_decode_tile_row_v4<CodeId, false, false, true>(
                             qdata_u32, tile_r, n_rt_16, kt0 + kt_loc, r, half_base, plan, dyn, 0u, q);
                     } else {
                         fitq2_decode_tile_row<CodeId, false, false>(
