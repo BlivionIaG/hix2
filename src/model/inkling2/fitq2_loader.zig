@@ -235,6 +235,10 @@ pub fn readPackSizingFromHead(head: *const fitq2.Head, tp_world: u32) Fitq2PackS
                     sz.dense_i8_bytes +|= std.mem.alignForward(u64, rows * cols, 64) +
                         std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
                 }
+                if (rec.kind != .exact and rec.rank == 2) {
+                    const f16_bytes = rec.shape[0] *| rec.shape[1] *| @sizeOf(u16);
+                    sz.replicated_other_bytes +|= f16_bytes -| b;
+                }
             },
             .dense_router => {
                 sz.replicated_other_bytes +|= b;
@@ -409,6 +413,30 @@ pub fn uploadFitq2F16Tensor(
     return try arena.allocUpload(device, std.mem.sliceAsBytes(f16_vals), 64);
 }
 
+/// Uploads any FITQ 2.0 2D matrix as a guaranteed FP16 buffer (`f16_va != 0`, `desc_va == 0`).
+/// Exact records use the zero-dequant `uploadFitq2Mat` fast path; `.packed`/`.plain8`/`.int8row`
+/// records are decoded straight to FP16 so raw-pointer consumers (embeddings, loop message gates)
+/// never observe `f16_va == 0`.
+pub fn uploadFitq2MatAsF16(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const Fitq2Source,
+    sign_cache: *SignCache,
+    name: []const u8,
+    expected_rows: usize,
+    expected_cols: usize,
+) !Fitq2Mat {
+    const rec = try src.head.index().lookup(name, null);
+    if (rec.rank != 2 or rec.shape[0] != expected_rows or rec.shape[1] != expected_cols) return error.InvalidFitqShape;
+    if (rec.kind == .exact) {
+        const m = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, name, expected_rows, expected_cols, .full, false);
+        if (m.f16_va != 0) return m;
+    }
+    const f16_s = try uploadFitq2F16Tensor(allocator, device, arena, src, name, expected_rows * expected_cols);
+    return .{ .f16_va = f16_s.va };
+}
+
 /// Uploads any FITQ 2.0 record (exact, `int8row`, `plain8`, or packed) decoded to FP32.
 pub fn uploadFitq2F32Tensor(
     allocator: std.mem.Allocator,
@@ -518,7 +546,7 @@ pub fn loadGlobals(
     const emb: Fitq2Mat = if (host_embed)
         .{}
     else
-        try uploadFitq2Mat(allocator, device, arena, src, sign_cache, emb_name, emb_rec.shape[0], H, .full, false);
+        try uploadFitq2MatAsF16(allocator, device, arena, src, sign_cache, emb_name, emb_rec.shape[0], H);
 
     const emb_norm_name = try fitq_loader_common.findFirstRecordName(idx, &.{
         "embed_norm.weight",
@@ -694,22 +722,22 @@ pub fn loadDenseLayer(
     if (is_loop) {
         const gr: usize = @intCast(mc.loop_gate_rank);
         if (findLayerTensor(idx, layer_idx, "qkv_msg_wd", "q_message_gate.down_proj.weight", null)) |nm| {
-            qkv_msg_wd = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, 3 * gr, 2 * H, .full, false);
+            qkv_msg_wd = try uploadFitq2MatAsF16(allocator, device, arena, src, sign_cache, nm, 3 * gr, 2 * H);
         } else |_| {}
         if (findLayerTensor(idx, layer_idx, "qkv_msg_wf", "q_message_gate.forget_gate_proj.weight", null)) |nm| {
-            qkv_msg_wf = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, 3 * H, gr, .full, false);
+            qkv_msg_wf = try uploadFitq2MatAsF16(allocator, device, arena, src, sign_cache, nm, 3 * H, gr);
         } else |_| {}
         if (findLayerTensor(idx, layer_idx, "qkv_msg_wg", "q_message_gate.message_gate_proj.weight", null)) |nm| {
-            qkv_msg_wg = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, 3 * H, gr, .full, false);
+            qkv_msg_wg = try uploadFitq2MatAsF16(allocator, device, arena, src, sign_cache, nm, 3 * H, gr);
         } else |_| {}
         if (findLayerTensor(idx, layer_idx, "mlp_msg_wd", "mlp_message_gate.down_proj.weight", null)) |nm| {
-            mlp_msg_wd = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, gr, 2 * H, .full, false);
+            mlp_msg_wd = try uploadFitq2MatAsF16(allocator, device, arena, src, sign_cache, nm, gr, 2 * H);
         } else |_| {}
         if (findLayerTensor(idx, layer_idx, "mlp_msg_wf", "mlp_message_gate.forget_gate_proj.weight", null)) |nm| {
-            mlp_msg_wf = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, H, gr, .full, false);
+            mlp_msg_wf = try uploadFitq2MatAsF16(allocator, device, arena, src, sign_cache, nm, H, gr);
         } else |_| {}
         if (findLayerTensor(idx, layer_idx, "mlp_msg_wg", "mlp_message_gate.message_gate_proj.weight", null)) |nm| {
-            mlp_msg_wg = try uploadFitq2Mat(allocator, device, arena, src, sign_cache, nm, H, gr, .full, false);
+            mlp_msg_wg = try uploadFitq2MatAsF16(allocator, device, arena, src, sign_cache, nm, H, gr);
         } else |_| {}
     }
 
@@ -3402,4 +3430,77 @@ test "inkling2 fitq2_loader: runtime dense/MoE prefill + grouped decode dispatch
     try std.testing.expectEqual(@as(usize, 9), mock.launches.items.len);
     try std.testing.expectEqual(@as(u64, 0x1001), mock.launches.items[3].symbol_ptr); // re-quant for w3
     try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[5].symbol_ptr); // independent unrot w3
+}
+
+test "uploadFitq2MatAsF16 materializes plain8 embeddings and loop message gates to non-zero f16_va" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "inkling2_loop",
+        \\  "quantization_config": {
+        \\    "quant_method": "fitq",
+        \\    "manifest": "fitq_manifest.json",
+        \\    "tile_order": "input_major",
+        \\    "version": "2.0"
+        \\  },
+        \\  "text_config": {
+        \\    "hidden_size": 8,
+        \\    "num_hidden_layers": 1,
+        \\    "n_routed_experts": 1,
+        \\    "num_experts_per_tok": 1,
+        \\    "num_attention_heads": 1,
+        \\    "num_key_value_heads": 1,
+        \\    "head_dim": 8,
+        \\    "intermediate_size": 8,
+        \\    "vocab_size": 4
+        \\  }
+        \\}
+    ;
+
+    var b: TestBuilder = .{ .al = allocator };
+    defer b.deinit();
+    const rows: usize = 4;
+    const cols: usize = 8;
+    try b.addPlain8("embed_tokens.weight", "embedding", -1, rows, cols, 132, 0.5); // (132-128)*0.5 = 2.0
+    try b.addPlain8("L6.qkv_msg_wd", "layers", 6, rows, cols, 131, 0.25); // (131-128)*0.25 = 0.75
+    try b.finish(io, dir_path, cfg_json);
+
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, dir_path, .inkling2_loop, true);
+    defer opened.c.close();
+    const src = Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+
+    // readPackSizingFromHead includes decoded FP16 headroom for non-exact dense_msg records
+    const sz = readPackSizingFromHead(&opened.c.head, 1);
+    const wd_f16_bytes: u64 = rows * cols * @sizeOf(u16);
+    try std.testing.expect(sz.replicated_other_bytes >= wd_f16_bytes);
+
+    var mock = MockHal{ .allocator = allocator };
+    defer mock.deinitAll();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &MockHal.vtable };
+    var arena = try arena_mod.VramArena.init(dev, 0, 1024 * 1024, .host_pinned);
+    defer arena.deinit(dev);
+    var sign_cache = SignCache.init(allocator);
+    defer sign_cache.deinit();
+
+    const emb_m = try uploadFitq2MatAsF16(allocator, dev, &arena, &src, &sign_cache, "embed_tokens.weight", rows, cols);
+    try std.testing.expect(emb_m.f16_va != 0);
+    try std.testing.expectEqual(@as(u64, 0), emb_m.desc_va);
+    const wd_m = try uploadFitq2MatAsF16(allocator, dev, &arena, &src, &sign_cache, "L6.qkv_msg_wd", rows, cols);
+    try std.testing.expect(wd_m.f16_va != 0);
+    try std.testing.expectEqual(@as(u64, 0), wd_m.desc_va);
+
+    // Confirm decoded FP16 payload values in arena (2.0 and 0.75)
+    var emb_out: [rows * cols]u16 = undefined;
+    try arena.copyOut(dev, std.mem.sliceAsBytes(&emb_out), .{ .va = emb_m.f16_va, .offset = @intCast(emb_m.f16_va - arena.buf.va), .size = rows * cols * @sizeOf(u16) });
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), @as(f32, @floatCast(@as(f16, @bitCast(emb_out[0])))), 0.001);
+    var wd_out: [rows * cols]u16 = undefined;
+    try arena.copyOut(dev, std.mem.sliceAsBytes(&wd_out), .{ .va = wd_m.f16_va, .offset = @intCast(wd_m.f16_va - arena.buf.va), .size = rows * cols * @sizeOf(u16) });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), @as(f32, @floatCast(@as(f16, @bitCast(wd_out[0])))), 0.001);
 }
