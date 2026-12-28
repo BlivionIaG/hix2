@@ -870,7 +870,11 @@ pub fn resolveAndPrepareModel(
         return error.NoModelSpecified;
     }
 
-    if (std.mem.endsWith(u8, opts.model_spec.?, ".gguf") or std.mem.endsWith(u8, opts.model_spec.?, ".fitq")) {
+    if (std.mem.endsWith(u8, opts.model_spec.?, ".gguf") or
+        std.mem.endsWith(u8, opts.model_spec.?, ".fitq") or
+        std.mem.eql(u8, opts.model_spec.?, fitq2.manifest_filename) or
+        std.mem.endsWith(u8, opts.model_spec.?, "/" ++ fitq2.manifest_filename))
+    {
         const def_name = try defaultServedNameForPath(allocator, opts.model_spec.?);
         defer allocator.free(def_name);
         return try prepareDirPack(allocator, io, opts.model_spec.?, opts, def_name, out);

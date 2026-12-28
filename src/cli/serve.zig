@@ -4955,7 +4955,7 @@ fn inkling2PackSizingFromFitq2(sz: inkling2_fitq2_loader.Fitq2PackSizing) Inklin
         .payload_bytes = sz.payload_bytes,
         .vis_bytes = sz.vis_bytes,
         .mtp_bytes = sz.mtp_bytes,
-        .embed_bytes = sz.embed_bytes,
+        .embed_bytes = @max(sz.embed_bytes, sz.embed_f16_bytes),
         .lm_head_bytes = sz.lm_head_bytes,
         .sharded_dense_bytes = sz.sharded_dense_bytes,
         .replicated_other_bytes = sz.replicated_other_bytes,

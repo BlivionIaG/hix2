@@ -4063,7 +4063,11 @@ pub fn runRaggedStep48VisitTp(
             if (models[0].hasExpertPager()) {
                 try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
             } else {
-                try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], r_kernels[r], lay, 0, D_len, q_pipe);
+                if (m.source_format == .fitq2_dir) {
+                    if (D_len > 0) try submitFitq2MoePrefill(m, ws, queues[r], k, ve.layer_idx, 0, D_len, ws.router_ids_s.va, q_pipe);
+                } else {
+                    try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], r_kernels[r], lay, 0, D_len, q_pipe);
+                }
                 try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len, P_len, q_par);
                 try submitPrefillMoeWeightedSum(m, ws, queues[r], k, M_tot);
             }
@@ -4089,7 +4093,11 @@ pub fn runRaggedStep48VisitTp(
                 started = 0;
                 for (0..w) |r| {
                     try models[r].finishPrepareLayerExperts(handles[r], queues[r]);
-                    try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, q_pipe);
+                    if (models[r].source_format == .fitq2_dir) {
+                        if (D_len > 0) try submitFitq2MoePrefill(models[r], workspaces[r], queues[r], kernels[r], ve.layer_idx, 0, D_len, workspaces[r].router_ids_s.va, q_pipe);
+                    } else {
+                        try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, q_pipe);
+                    }
                     try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len, P_len, q_par);
                     try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], M_tot);
                 }
@@ -4157,7 +4165,11 @@ pub fn runRaggedStep48VisitTp(
                             }
                             const wave_rids_va = workspaces[r].router_ids_s.va + wave_off_bytes;
                             if (D_len > 0) {
-                                try submitRaggedDecodeMoeBodyAt(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, wave_rids_va, q_pipe);
+                                if (models[r].source_format == .fitq2_dir) {
+                                    try submitFitq2MoePrefill(models[r], workspaces[r], queues[r], kernels[r], ve.layer_idx, 0, D_len, wave_rids_va, q_pipe);
+                                } else {
+                                    try submitRaggedDecodeMoeBodyAt(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, wave_rids_va, q_pipe);
+                                }
                             }
                             if (P_len > 0) {
                                 try submitVisitMoEA8PrefillCoreAt(models[r], workspaces[r], queues[r], kernels[r], v, D_len, P_len, wave_rids_va + pref_off_bytes, q_pipe);

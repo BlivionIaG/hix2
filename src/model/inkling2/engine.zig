@@ -3852,7 +3852,7 @@ pub const ContinuousBatchEngine = struct {
                 for (0..n_dec) |di| {
                     try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
                 }
-            } else if (self.tp != null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp != null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -3894,7 +3894,7 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);

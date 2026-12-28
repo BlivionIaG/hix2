@@ -176,6 +176,7 @@ pub const Fitq2PackSizing = struct {
     vis_bytes: u64 = 0,
     mtp_bytes: u64 = 0,
     embed_bytes: u64 = 0,
+    embed_f16_bytes: u64 = 0,
     lm_head_bytes: u64 = 0,
     sharded_dense_bytes: u64 = 0,
     replicated_other_bytes: u64 = 0,
@@ -215,7 +216,12 @@ pub fn readPackSizingFromHead(head: *const fitq2.Head, tp_world: u32) Fitq2PackS
                 sz.hi2_bytes +|= b;
                 sz.num_expert_records += 1;
             },
-            .embed => sz.embed_bytes +|= b,
+            .embed => {
+                sz.embed_bytes +|= b;
+                if (rec.rank == 2) {
+                    sz.embed_f16_bytes +|= rec.shape[0] *| rec.shape[1] *| @sizeOf(u16);
+                }
+            },
             .lm_head => sz.lm_head_bytes +|= b,
             .dense_sharded => {
                 sz.sharded_dense_bytes +|= b;
@@ -1185,7 +1191,11 @@ pub fn computeColdRamNoSpillBytesFromSource(
                 total_e += (fitq_loader_common.headerRecordBytes(r3) + w64 - 1) / w64 + 128;
             }
             const r2 = idx.lookup(names.w2, null) catch return null;
-            total_e += (fitq_loader_common.headerRecordBytes(r2) + w64 - 1) / w64 + 128;
+            // K-sharding splits W2 columns (qdata), NOT its output row scales (r_out * 4).
+            const r2_total_b = fitq_loader_common.headerRecordBytes(r2);
+            const r2_scale_b: u64 = if (r2.rank >= 1) r2.shape[0] *| @sizeOf(f32) else 0;
+            const r2_q_b = r2_total_b -| r2_scale_b;
+            total_e += (r2_q_b + w64 - 1) / w64 +| r2_scale_b +| 256;
             max_exp_bytes = @max(max_exp_bytes, total_e);
         }
         page_bytes[l] = std.mem.alignForward(usize, @intCast(max_exp_bytes), 256);
@@ -1198,8 +1208,98 @@ pub fn computeColdRamNoSpillBytesFromSource(
     });
 }
 
+fn buildFitqSliceSpecFromPlan(
+    ta: std.mem.Allocator,
+    src: *const Fitq2Source,
+    meta: fitq_loader_common.RecordMeta,
+    plan: *const fitq_loader_common.ResolvedMatrixPlan,
+) !expert_pager.FitqSliceSpec {
+    if (plan.needs_reencode_plain8) {
+        const full_f32 = try src.decodeToF32Alloc(ta, meta.name);
+        const q_u8 = try ta.alloc(u8, plan.qdataLen());
+        const s_raw = try ta.alloc(u8, plan.effScaleLen());
+        plan.encodeF32SliceToPlain8Buffers(full_f32, q_u8, s_raw);
+        const s_f32 = try ta.alloc(f32, plan.r_out);
+        for (0..plan.r_out) |i| s_f32[i] = @bitCast(std.mem.readInt(u32, s_raw[i * 4 ..][0..4], .little));
+        return .{
+            .r_total = plan.r_out,
+            .k_cols = plan.k_out,
+            .code = v2_codec_opts.plain8_code_id,
+            .rot_in = 1,
+            .rot_out = 1,
+            .flags = v2_codec_opts.flag_base,
+            .unit_bits = 0,
+            .qdata = q_u8,
+            .eff_scale = s_f32,
+            .sign_in = &.{},
+            .out_signs = &.{},
+        };
+    }
+    const q = try ta.alloc(u8, plan.qdataLen());
+    try plan.copyQdataBytes(q);
+    const s_raw = try ta.alloc(u8, plan.effScaleLen());
+    try plan.fillEffScaleBytes(s_raw);
+    const s_f32 = try ta.alloc(f32, plan.r_out);
+    for (0..plan.r_out) |i| s_f32[i] = @bitCast(std.mem.readInt(u32, s_raw[i * 4 ..][0..4], .little));
+    const os: []u32 = if (plan.rot_out > 1) blk_os: {
+        const os_b = try ta.alloc(u8, plan.outSignsLen());
+        try plan.copyOutSignsBytes(ta, os_b);
+        const os_w = try ta.alloc(u32, os_b.len / 4);
+        for (0..os_w.len) |wi| os_w[wi] = std.mem.readInt(u32, os_b[wi * 4 ..][0..4], .little);
+        break :blk_os os_w;
+    } else &.{};
+    const si: []u32 = if (plan.rot_in > 1) blk_si: {
+        const smeta = try src.lookupMeta(plan.sign_in_name orelse return error.MissingFitqSignIn);
+        break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = plan.k_lo, .row_count = plan.k_out }});
+    } else &.{};
+    return .{
+        .r_total = plan.r_out,
+        .k_cols = plan.k_out,
+        .code = plan.code_id,
+        .rot_in = plan.rot_in,
+        .rot_out = plan.rot_out,
+        .flags = plan.flags,
+        .unit_bits = plan.unit_bits,
+        .qdata = q,
+        .eff_scale = s_f32,
+        .sign_in = si,
+        .out_signs = os,
+    };
+}
+
+fn fitqSliceLayoutFromPlan(plan: *const fitq_loader_common.ResolvedMatrixPlan) expert_pager.FitqSliceLayout {
+    if (plan.needs_reencode_plain8) {
+        return .{
+            .r_total = plan.r_out,
+            .k_cols = plan.k_out,
+            .code = v2_codec_opts.plain8_code_id,
+            .rot_in = 1,
+            .rot_out = 1,
+            .flags = v2_codec_opts.flag_base,
+            .qdata_len = plan.qdataLen(),
+            .eff_scale_len = plan.effScaleLen(),
+            .sign_in_len = 0,
+            .out_signs_len = 0,
+        };
+    }
+    return .{
+        .r_total = plan.r_out,
+        .k_cols = plan.k_out,
+        .code = plan.code_id,
+        .rot_in = plan.rot_in,
+        .rot_out = plan.rot_out,
+        .flags = plan.flags,
+        .unit_bits = plan.unit_bits,
+        .qdata_len = plan.qdataLen(),
+        .eff_scale_len = plan.effScaleLen(),
+        .sign_in_len = if (plan.rot_in > 1) (@as(usize, plan.k_out) / 32) * @sizeOf(u32) else 0,
+        .out_signs_len = if (plan.rot_out > 1) plan.outSignsLen() else 0,
+    };
+}
+
 /// 3-tier MoE Expert Weight Pager wrapper for Inkling-2 FITQ 2.0 experts,
-/// reusing `expert_pager.MoeExpertPager` (`initFromFitqSpecs`) directly.
+/// reusing `expert_pager.MoeExpertPager` (`initStaged` + `stageLayerFitqSpecs`)
+/// so peak host staging RAM stays bounded to one layer at a time.
 pub const Inkling2Fitq2Pager = struct {
     allocator: std.mem.Allocator,
     pager: expert_pager.MoeExpertPager,
@@ -1260,8 +1360,50 @@ pub const Inkling2Fitq2Pager = struct {
         else
             .full;
 
-        const layers_specs = try ta.alloc([]const expert_pager.FitqExpertSpec, n_layers);
+        const page_bytes = try allocator.alloc(usize, n_layers);
+        defer allocator.free(page_bytes);
         for (0..n_layers) |l| {
+            var max_slab: usize = 256;
+            for (0..n_exp) |e| {
+                const names = try resolveExpertRecordNames(idx, l, e);
+                const w13_lay: expert_pager.FitqSliceLayout = if (names.layout == .fused_w13_w2) blk_fl: {
+                    const m13 = try src.lookupMeta(names.w1_or_w13);
+                    const p13 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m13, w13_shard, v2_codec_opts);
+                    break :blk_fl fitqSliceLayoutFromPlan(&p13);
+                } else blk_sl: {
+                    const m1 = try src.lookupMeta(names.w1_or_w13);
+                    const m3 = try src.lookupMeta(names.w3.?);
+                    const p1 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m1, w1_shard, v2_codec_opts);
+                    const p3 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m3, w1_shard, v2_codec_opts);
+                    const l1 = fitqSliceLayoutFromPlan(&p1);
+                    const l3 = fitqSliceLayoutFromPlan(&p3);
+                    break :blk_sl .{
+                        .r_total = l1.r_total + l3.r_total,
+                        .k_cols = l1.k_cols,
+                        .code = l1.code,
+                        .rot_in = l1.rot_in,
+                        .rot_out = l1.rot_out,
+                        .flags = l1.flags,
+                        .unit_bits = l1.unit_bits,
+                        .qdata_len = l1.qdata_len + l3.qdata_len,
+                        .eff_scale_len = l1.eff_scale_len + l3.eff_scale_len,
+                        .sign_in_len = @max(l1.sign_in_len, l3.sign_in_len),
+                        .out_signs_len = if (l1.rot_out > 1 or l3.rot_out > 1) ((@as(usize, l1.r_total + l3.r_total) + 31) / 32) * @sizeOf(u32) else 0,
+                    };
+                };
+                const m2 = try src.lookupMeta(names.w2);
+                const p2 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m2, w2_shard, v2_codec_opts);
+                const w2_lay = fitqSliceLayoutFromPlan(&p2);
+                max_slab = @max(max_slab, try expert_pager.computeFitqExpertSlabBytes(.{ .w13 = w13_lay, .w2 = w2_lay }));
+            }
+            page_bytes[l] = max_slab;
+        }
+
+        var pager = try expert_pager.MoeExpertPager.initStaged(allocator, device, q_copy, n_layers, n_exp, page_bytes, offload_cfg);
+        errdefer pager.deinit();
+
+        for (0..n_layers) |l| {
+            defer _ = arena_tmp.reset(.retain_capacity);
             const exps = try ta.alloc(expert_pager.FitqExpertSpec, n_exp);
             var ref_w13_rot: u32 = 0;
             var ref_w13_si: []const u32 = &.{};
@@ -1272,41 +1414,38 @@ pub const Inkling2Fitq2Pager = struct {
                 const w13_spec: expert_pager.FitqSliceSpec = if (names.layout == .fused_w13_w2) blk_f: {
                     const m13 = try src.lookupMeta(names.w1_or_w13);
                     const p13 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m13, w13_shard, v2_codec_opts);
-                    const q13 = try ta.alloc(u8, p13.qdataLen());
-                    try p13.copyQdataBytes(q13);
-                    const s13_raw = try ta.alloc(u8, p13.effScaleLen());
-                    try p13.fillEffScaleBytes(s13_raw);
-                    const s13 = try ta.alloc(f32, p13.r_out);
-                    for (0..p13.r_out) |i| s13[i] = @bitCast(std.mem.readInt(u32, s13_raw[i * 4 ..][0..4], .little));
-                    const os13: []u32 = if (p13.rot_out > 1) blk_os: {
-                        const os_b = try ta.alloc(u8, p13.outSignsLen());
-                        try p13.copyOutSignsBytes(ta, os_b);
-                        const os_w = try ta.alloc(u32, os_b.len / 4);
-                        for (0..os_w.len) |wi| os_w[wi] = std.mem.readInt(u32, os_b[wi * 4 ..][0..4], .little);
-                        break :blk_os os_w;
-                    } else &.{};
-                    const si13: []u32 = if (p13.rot_in > 1) blk_si: {
-                        const smeta = try src.lookupMeta(p13.sign_in_name orelse return error.MissingFitqSignIn);
-                        break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = p13.k_lo, .row_count = p13.k_out }});
-                    } else &.{};
-                    break :blk_f .{
-                        .r_total = p13.r_out,
-                        .k_cols = p13.k_out,
-                        .code = p13.code_id,
-                        .rot_in = p13.rot_in,
-                        .rot_out = p13.rot_out,
-                        .flags = p13.flags,
-                        .unit_bits = p13.unit_bits,
-                        .qdata = q13,
-                        .eff_scale = s13,
-                        .sign_in = si13,
-                        .out_signs = os13,
-                    };
+                    break :blk_f try buildFitqSliceSpecFromPlan(ta, src, m13, &p13);
                 } else blk_s: {
                     const m1 = try src.lookupMeta(names.w1_or_w13);
                     const m3 = try src.lookupMeta(names.w3.?);
                     const p1 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m1, w1_shard, v2_codec_opts);
                     const p3 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m3, w1_shard, v2_codec_opts);
+                    if (p1.needs_reencode_plain8 or p3.needs_reencode_plain8) {
+                        const s1 = try buildFitqSliceSpecFromPlan(ta, src, m1, &p1);
+                        const s3 = try buildFitqSliceSpecFromPlan(ta, src, m3, &p3);
+                        if (s1.code != v2_codec_opts.plain8_code_id or s3.code != v2_codec_opts.plain8_code_id or s1.k_cols != s3.k_cols) {
+                            return error.IncompatibleSplitW1W3;
+                        }
+                        const q_m = try ta.alloc(u8, s1.qdata.len + s3.qdata.len);
+                        @memcpy(q_m[0..s1.qdata.len], s1.qdata);
+                        @memcpy(q_m[s1.qdata.len..], s3.qdata);
+                        const sc_m = try ta.alloc(f32, s1.eff_scale.len + s3.eff_scale.len);
+                        @memcpy(sc_m[0..s1.eff_scale.len], s1.eff_scale);
+                        @memcpy(sc_m[s1.eff_scale.len..], s3.eff_scale);
+                        break :blk_s .{
+                            .r_total = s1.r_total + s3.r_total,
+                            .k_cols = s1.k_cols,
+                            .code = v2_codec_opts.plain8_code_id,
+                            .rot_in = 1,
+                            .rot_out = 1,
+                            .flags = v2_codec_opts.flag_base,
+                            .unit_bits = 0,
+                            .qdata = q_m,
+                            .eff_scale = sc_m,
+                            .sign_in = &.{},
+                            .out_signs = &.{},
+                        };
+                    }
                     const si_words: []u32 = if (p1.rot_in > 1) blk_si: {
                         const smeta1 = try src.lookupMeta(p1.sign_in_name orelse return error.MissingFitqSignIn);
                         const si1 = try fitq_loader_common.sliceSignBitsBytes(ta, smeta1.signs_bits_bytes, &.{.{ .row_start = p1.k_lo, .row_count = p1.k_out }});
@@ -1337,53 +1476,25 @@ pub const Inkling2Fitq2Pager = struct {
 
                 const m2 = try src.lookupMeta(names.w2);
                 const p2 = try fitq_loader_common.ResolvedMatrixPlan.resolve(m2, w2_shard, v2_codec_opts);
-                const q2 = try ta.alloc(u8, p2.qdataLen());
-                try p2.copyQdataBytes(q2);
-                const s2_raw = try ta.alloc(u8, p2.effScaleLen());
-                try p2.fillEffScaleBytes(s2_raw);
-                const s2 = try ta.alloc(f32, p2.r_out);
-                for (0..p2.r_out) |i| s2[i] = @bitCast(std.mem.readInt(u32, s2_raw[i * 4 ..][0..4], .little));
-                const os2: []u32 = if (p2.rot_out > 1) blk_os: {
-                    const os_b = try ta.alloc(u8, p2.outSignsLen());
-                    try p2.copyOutSignsBytes(ta, os_b);
-                    const os_w = try ta.alloc(u32, os_b.len / 4);
-                    for (0..os_w.len) |wi| os_w[wi] = std.mem.readInt(u32, os_b[wi * 4 ..][0..4], .little);
-                    break :blk_os os_w;
-                } else &.{};
-                const si2: []u32 = if (p2.rot_in > 1) blk_si: {
-                    const smeta = try src.lookupMeta(p2.sign_in_name orelse return error.MissingFitqSignIn);
-                    break :blk_si try fitq_loader_common.sliceSignBitsBytes(ta, smeta.signs_bits_bytes, &.{.{ .row_start = p2.k_lo, .row_count = p2.k_out }});
-                } else &.{};
+                const w2_spec = try buildFitqSliceSpecFromPlan(ta, src, m2, &p2);
 
                 if (e == 0) {
                     ref_w13_rot = w13_spec.rot_in;
                     ref_w13_si = w13_spec.sign_in;
-                    ref_w2_rot = p2.rot_in;
-                    ref_w2_si = si2;
+                    ref_w2_rot = w2_spec.rot_in;
+                    ref_w2_si = w2_spec.sign_in;
                 } else {
                     if (w13_spec.rot_in != ref_w13_rot or !std.mem.eql(u32, w13_spec.sign_in, ref_w13_si)) {
                         w13_same[l] = false;
                     }
-                    if (p2.rot_in != ref_w2_rot or !std.mem.eql(u32, si2, ref_w2_si)) {
+                    if (w2_spec.rot_in != ref_w2_rot or !std.mem.eql(u32, w2_spec.sign_in, ref_w2_si)) {
                         w2_same[l] = false;
                     }
                 }
 
                 exps[e] = .{
                     .w13 = w13_spec,
-                    .w2 = .{
-                        .r_total = p2.r_out,
-                        .k_cols = p2.k_out,
-                        .code = p2.code_id,
-                        .rot_in = p2.rot_in,
-                        .rot_out = p2.rot_out,
-                        .flags = p2.flags,
-                        .unit_bits = p2.unit_bits,
-                        .qdata = q2,
-                        .eff_scale = s2,
-                        .sign_in = si2,
-                        .out_signs = os2,
-                    },
+                    .w2 = w2_spec,
                 };
             }
             if (w13_same[l] and ref_w13_si.len > 0) {
@@ -1392,12 +1503,12 @@ pub const Inkling2Fitq2Pager = struct {
             if (w2_same[l] and ref_w2_si.len > 0) {
                 shared_w2_si[l] = try allocator.dupe(u32, ref_w2_si);
             }
-            layers_specs[l] = exps;
+            try pager.stageLayerFitqSpecs(l, exps);
         }
 
         return .{
             .allocator = allocator,
-            .pager = try expert_pager.MoeExpertPager.initFromFitqSpecs(allocator, device, q_copy, layers_specs, offload_cfg),
+            .pager = pager,
             .shared_w13_sign_in = shared_w13_si,
             .shared_w2_sign_in = shared_w2_si,
             .w13_same_act_transform = w13_same,
@@ -2282,7 +2393,7 @@ pub fn loadVisionFromFitq2(
     const max_patches: usize = 4 * @as(usize, max_cells);
     const max_tok: usize = max_patches + max_images;
 
-    var w_bytes: usize = 128 * 1024;
+    var w_bytes: usize = 128 * 1024 + d * abi.HIX2_VIT_PATCH_K_PAD * @sizeOf(u16);
     for (src.head.records) |*rec| {
         if (classifyRecord(rec.name, rec.role) == .vision) {
             w_bytes += std.mem.alignForward(usize, @intCast(estimateRecordVramBytes(rec)), 128) + 256;
@@ -2326,9 +2437,47 @@ pub fn loadVisionFromFitq2(
     var inv_freq_host: [16]f32 = undefined;
     for (0..16) |q| inv_freq_host[q] = @floatCast(std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(q)) / 16.0));
 
-    const patch_w_va = try upF16(allocator, device, &arena, src, "vis.patch_w", "model.visual.backbone.embeddings.patch_embedding.weight");
+    const patch_w_va = blk_pw: {
+        const pw_nm = try findVisionTensor(src.head.index(), "vis.patch_w", "model.visual.backbone.embeddings.patch_embedding.weight");
+        const pw_rec = try src.head.index().lookup(pw_nm, null);
+        var n_pw: usize = 1;
+        for (pw_rec.shapeSlice()) |dim| n_pw *= dim;
+        if (std.mem.eql(u8, pw_nm, "model.visual.backbone.embeddings.patch_embedding.weight") and n_pw == d * abi.HIX2_VIT_PATCH_K) {
+            const raw_f32 = try src.decodeToF32Alloc(allocator, pw_nm);
+            defer allocator.free(raw_f32);
+            const pw_pad = try allocator.alloc(u16, d * abi.HIX2_VIT_PATCH_K_PAD);
+            defer allocator.free(pw_pad);
+            @memset(pw_pad, 0);
+            for (0..d) |ri| {
+                for (0..abi.HIX2_VIT_PATCH_K) |ki| {
+                    pw_pad[ri * abi.HIX2_VIT_PATCH_K_PAD + ki] = @bitCast(@as(f16, @floatCast(raw_f32[ri * abi.HIX2_VIT_PATCH_K + ki])));
+                }
+            }
+            break :blk_pw (try arena.allocUpload(device, std.mem.sliceAsBytes(pw_pad), 64)).va;
+        }
+        break :blk_pw (try uploadFitq2F16Tensor(allocator, device, &arena, src, pw_nm, n_pw)).va;
+    };
     const pos_emb_va = try upF32(allocator, device, &arena, src, "vis.pos_emb", "model.visual.backbone.embeddings.position_embedding.weight");
-    const cls_va = try upF32(allocator, device, &arena, src, "vis.cls", "model.visual.backbone.embeddings.class_embedding");
+    const cls_va = blk_cls: {
+        const cls_nm = try findVisionTensor(src.head.index(), "vis.cls", "model.visual.backbone.embeddings.class_embedding");
+        const cls_rec = try src.head.index().lookup(cls_nm, null);
+        var n_cls: usize = 1;
+        for (cls_rec.shapeSlice()) |dim| n_cls *= dim;
+        if (std.mem.eql(u8, cls_nm, "model.visual.backbone.embeddings.class_embedding")) {
+            if (src.head.index().lookup("model.visual.backbone.embeddings.cls_position_embedding", null)) |cp_rec| {
+                var n_cp: usize = 1;
+                for (cp_rec.shapeSlice()) |dim| n_cp *= dim;
+                if (n_cp != n_cls) return error.InvalidFitqShape;
+                const ce = try src.decodeToF32Alloc(allocator, cls_nm);
+                defer allocator.free(ce);
+                const cp = try src.decodeToF32Alloc(allocator, "model.visual.backbone.embeddings.cls_position_embedding");
+                defer allocator.free(cp);
+                for (0..n_cls) |i| ce[i] += cp[i];
+                break :blk_cls (try arena.allocUpload(device, std.mem.sliceAsBytes(ce), 64)).va;
+            } else |_| {}
+        }
+        break :blk_cls (try uploadFitq2F32Tensor(allocator, device, &arena, src, cls_nm, n_cls)).va;
+    };
     const ln_pre_w_va = try upF32(
         allocator,
         device,

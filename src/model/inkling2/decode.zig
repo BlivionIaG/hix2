@@ -2210,7 +2210,8 @@ pub const MegaModel = struct {
         @memset(taps_bf16_host_buf.host_ptr.?[0 .. NUM_TAPS * H * @sizeOf(u16)], 0);
 
         var sign_cache = fitq2_loader.SignCache.init(allocator);
-        errdefer sign_cache.deinit();
+        var sign_cache_moved = false;
+        errdefer if (!sign_cache_moved) sign_cache.deinit();
 
         const gl = try fitq2_loader.loadGlobals(allocator, device, &arena, &src, &sign_cache, &mc, sh_plan, false, host_embed);
         const f2_layers = try allocator.alloc(fitq2_loader.Inkling2Fitq2LayerWeights, cfg.num_hidden_layers);
@@ -2275,13 +2276,32 @@ pub const MegaModel = struct {
             .final_ar_q_va = gl.final_ar_q_va,
             .final_norm_w_va = gl.norm_va,
             .lm_head_w_va = if (gl.lm_head.f16_va != 0) gl.lm_head.f16_va else gl.lm_head.desc_va,
-            .msg_query_vas = @splat(gl.msg_queries_va),
+            .msg_query_vas = undefined,
             .state_struct = undefined,
             .visit_descs = undefined,
             .layer_descs = undefined,
             .host_embed = host_embed,
             .host_embed_buf = null,
         };
+        sign_cache_moved = true;
+        errdefer if (self.fitq2_sign_cache) |*sc| {
+            sc.deinit();
+            self.fitq2_sign_cache = null;
+        };
+        errdefer if (self.q_copy) |qc| {
+            device.destroyQueue(qc);
+            self.q_copy = null;
+        };
+        errdefer if (self.fitq2_pager) |*fp| {
+            fp.deinit();
+            self.fitq2_pager = null;
+        };
+        for (0..(cfg.loop_end - cfg.loop_start)) |i| {
+            self.msg_query_vas[i] = if (gl.msg_queries_va != 0)
+                gl.msg_queries_va + @as(u64, i) * 4 * H * @sizeOf(f32)
+            else
+                0;
+        }
 
         errdefer if (self.host_embed_buf) |hb| {
             device.freeMem(hb);
@@ -2371,14 +2391,12 @@ pub const MegaModel = struct {
         }
 
         if (moe_offload) |mo| {
+            self.moe_lookahead = moe_lookahead;
+            self.q_copy = try device.createQueue(dev_idx, .normal);
             var cfg_eff = mo;
             cfg_eff.dev_idx = dev_idx;
             cfg_eff.vram_kind = kind;
             self.fitq2_pager = try fitq2_loader.Inkling2Fitq2Pager.initFromSource(allocator, device, self.q_copy, &src, &mc, sh_plan, cfg_eff);
-            errdefer {
-                if (self.fitq2_pager) |*fp| fp.deinit();
-                self.fitq2_pager = null;
-            }
             for (0..cfg.num_hidden_layers) |l| {
                 self.fitq2_pager.?.attachLayerDescTables(l, self.arena.buf, s1_slices[l].offset, self.arena.buf, s2_slices[l].offset);
                 const si13_words = self.fitq2_pager.?.shared_w13_sign_in[l];
