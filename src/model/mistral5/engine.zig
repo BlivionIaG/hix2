@@ -51,6 +51,8 @@ pub const EngineConfig = struct {
     use_mtp: bool = true,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_max_k: u32 = 0, // optional cap (0 = auto / mc.mtp_depth)
+    solospec_adapter_spec: ?[]const u8 = null,
+    solospec_block_mode: spec.SoloSpecBlockMode = .auto,
     no_vision: bool = false,
     has_vcn_jpeg: bool = true,
     mtp_swap_order: bool = true,
@@ -2284,10 +2286,22 @@ pub const Mistral5Engine = struct {
     }
 
     pub const StepSlotView = TwoPassPlanner.StepSlotView;
+    pub const OffloadChunkHint = TwoPassPlanner.OffloadChunkHint;
     pub const StepPlan = M5StepPlanner.StepPlan;
     pub const prefillChunkTarget = M5StepPlanner.prefillChunkTarget;
     pub const prefillAvailChunkCap = M5StepPlanner.prefillAvailChunkCap;
+    pub const prefillAvailChunkCapWithContext = M5StepPlanner.prefillAvailChunkCapWithContext;
     pub const planTwoPassStep = M5StepPlanner.planTwoPassStep;
+    pub const planTwoPassStepWithOffload = M5StepPlanner.planTwoPassStepWithOffload;
+
+    fn offloadChunkHint(self: *const Mistral5Engine) OffloadChunkHint {
+        for (self.rn.ranks) |*rk| {
+            if (rk.w.expert_pager != null) {
+                return .{ .offload_active = true };
+            }
+        }
+        return .{};
+    }
 
     pub fn computeDecodeLookahead(
         active_mtp: bool,
@@ -2357,12 +2371,14 @@ pub const Mistral5Engine = struct {
                 return p.eng.evictRadixLru(target_blocks);
             }
         };
-        const plan = planTwoPassStep(
+        const offload_hint = self.offloadChunkHint();
+        const plan = planTwoPassStepWithOffload(
             slot_views[0..n_slots],
             self.cfg.max_seq_len,
             self.cfg.max_chunk,
             self.prefer_prefill,
             EngineKvPool{ .eng = self },
+            offload_hint,
         );
 
         var dec_slots: [max_batch_slots]*Slot = undefined;
@@ -2453,7 +2469,7 @@ pub const Mistral5Engine = struct {
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
             const pf_rem: u32 = @intCast(pf.prompt_len - pf.processed_pos);
-            const chunk_cap = prefillAvailChunkCap(
+            const chunk_cap = prefillAvailChunkCapWithContext(
                 pf_rem,
                 self.cfg.max_chunk,
                 n_dec,
@@ -2461,6 +2477,8 @@ pub const Mistral5Engine = struct {
                 plan.reserved_dec_blocks,
                 pf.seq.blocks.items.len,
                 pf.seq.pos,
+                plan.max_dec_kv_len,
+                offload_hint,
             );
             try self.runPrefillChunk(pf, chunk_cap);
             self.prefer_prefill = false;
@@ -4204,4 +4222,25 @@ test "Mistral5 engine and runner semantic closure" {
     std.testing.refAllDecls(Mistral5Engine);
     std.testing.refAllDecls(runner_mod.Runner);
     std.testing.refAllDecls(weights_mod);
+}
+
+test "Mistral5 FITQ 2.0 VRAM breakdown tracks MoE pager pool and Metal kernel bundle" {
+    const mc = model_config.defaultsForArch(.mistral5);
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .fitq2,
+        .has_vision = false,
+        .has_mtp = true,
+        .n_gdp = 1,
+        .n_dsa = 1,
+        .n_moe = 2,
+        .weights_bytes_per_rank = 16 * 1024 * 1024 * 1024,
+        .mtp_weights_bytes_per_rank = 512 * 1024 * 1024,
+        .non_moe_weights_bytes_per_rank = 4 * 1024 * 1024 * 1024,
+        .max_moe_page_bytes = 64 * 1024 * 1024,
+        .vis_weights_bytes = 0,
+    };
+    const br = estimateVramBreakdown(&info, .{ .max_seq_len = 65_536, .max_active_seqs = 2, .moe_offload_vram_mb = 2048 }, 1);
+    try std.testing.expectEqual(@as(u64, 2048 * 1024 * 1024), br.moe_offload_vram_bytes);
+    try std.testing.expect(br.weights_bytes >= br.moe_offload_vram_bytes);
 }

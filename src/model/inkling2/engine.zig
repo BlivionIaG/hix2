@@ -200,6 +200,8 @@ pub const EngineConfig = struct {
     moe_prefill_act: MoePrefillAct = .int8,
     speculator_mode: SpeculatorMode = .auto,
     spec_k_r: u32 = 3,
+    solospec_adapter_path: ?[]const u8 = null,
+    solospec_block_mode: spec.SoloSpecBlockMode = .auto,
     vcn_mode: VcnMode = .auto,
     enable_megakernel: bool = true,
     enable_graphs: bool = true,
@@ -241,6 +243,7 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (c.max_seq_len < 128 or c.max_seq_len > MAX_SEQ_LEN_LIMIT) return error.InvalidArgs;
     if (c.blocks_per_visit < 16) return error.InvalidArgs;
     if (c.enforce_zero_eager_decode and !c.enable_graphs) return error.EagerDecodeForbidden;
+    if (c.speculator_mode == .dspine or c.speculator_mode == .dspine2) return error.UnsupportedSpeculator;
     if (c.vision_max_cells) |vc| {
         if (vc < 16 or vc > 16384) return error.InvalidArgs;
     }
@@ -577,6 +580,11 @@ pub const ContinuousBatchEngine = struct {
             ec.moe_lookahead,
         );
         errdefer m.deinit();
+
+        if (m.expert_format == .hi2blob7_v7) {
+            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            m.attachHi2V7Kernels(v7k);
+        }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
@@ -1160,6 +1168,11 @@ pub const ContinuousBatchEngine = struct {
             ec.host_embed,
         );
         errdefer m.deinit();
+
+        if (m.expert_format == .hi2blob7_v7) {
+            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            m.attachHi2V7Kernels(v7k);
+        }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
@@ -3894,7 +3907,7 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
