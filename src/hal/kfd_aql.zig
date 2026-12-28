@@ -3714,22 +3714,26 @@ pub const KfdAql = struct {
     }
 
     /// Lock-free lookup of an already-initialized SDMA lane. Never acquires `self.mu`
-    /// and never opens a queue synchronously: returns `error.WouldBlock` if the lane
-    /// has not yet been initialized, `null` if SDMA is disabled or initialization
+    /// and never opens a queue synchronously: when `prefetch` is unopened or
+    /// unavailable, checks an already-open healthy `bulk` fallback before returning
+    /// `error.WouldBlock`. Returns `null` if SDMA is disabled or initialization
     /// previously failed/poisoned.
     fn getOpenSdmaSlotNonBlocking(self: *KfdAql, dev: u32, lane: hal.SdmaLane) error{WouldBlock}!?*SdmaLaneSlot {
         if (!self.sdma_enabled or dev >= self.num_devs or self.kfd_fd < 0) return null;
         const lane_idx: usize = @backingInt(lane);
         const slot = &self.devs[dev].sdma_lanes[lane_idx];
-        if (!slot.tried.load(.acquire)) return error.WouldBlock;
-        if (slot.ok.load(.acquire)) {
+        const untried = !slot.tried.load(.acquire);
+        if (!untried and slot.ok.load(.acquire)) {
             if (slot.q) |*sq| {
                 if (!sq.poisoned) return slot;
             }
         }
         if (lane == .prefetch) {
-            return self.getOpenSdmaSlotNonBlocking(dev, .bulk);
+            if (try self.getOpenSdmaSlotNonBlocking(dev, .bulk)) |bulk_slot| {
+                return bulk_slot;
+            }
         }
+        if (untried) return error.WouldBlock;
         return null;
     }
 
@@ -5001,8 +5005,33 @@ test "submitSdmaDuplexPairNonBlocking never locks self.mu or lazily opens SDMA l
     kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.prefetch)].tried.store(true, .release);
     try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .prefetch));
 
-    // If both lanes tried and unavailable, lookup returns null (unsupported) cleanly.
+    // If prefetch is unopened but bulk is already open & healthy, prefetch falls back to bulk immediately.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.prefetch)].tried.store(false, .release);
+    var dummy_ring: [4]u32 = @splat(0);
+    var dummy_rptr: u64 = 0;
+    var dummy_wptr: u64 = 0;
+    var dummy_db: u64 = 0;
+    var dummy_db_page: [4096]u8 align(4096) = @splat(0);
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].q = .{
+        .ring_buf = .{ .va = 0, .size = 0, .dev_idx = 0, .kind = .host_pinned, .handle = 0 },
+        .ptrs_buf = .{ .va = 0, .size = 0, .dev_idx = 0, .kind = .host_pinned, .handle = 0 },
+        .fin_sig = .{ .handle_va = 0, .dev_idx = 0, .host_ptr = null },
+        .doorbell_page = &dummy_db_page,
+        .ring = sdma.RingState.init(&dummy_ring, &dummy_rptr, &dummy_wptr, &dummy_db, null, 0),
+        .poisoned = false,
+    };
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].ok.store(true, .release);
     kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].tried.store(true, .release);
+    const bulk_ptr = &kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)];
+    try std.testing.expectEqual(bulk_ptr, (try kd.getOpenSdmaSlotNonBlocking(0, .prefetch)).?);
+
+    // If prefetch is unopened and bulk is unavailable (failed), prefetch still reports WouldBlock.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].ok.store(false, .release);
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.bulk)].q = null;
+    try std.testing.expectError(error.WouldBlock, kd.getOpenSdmaSlotNonBlocking(0, .prefetch));
+
+    // If both lanes tried and unavailable, lookup returns null (unsupported) cleanly.
+    kd.devs[0].sdma_lanes[@backingInt(hal.SdmaLane.prefetch)].tried.store(true, .release);
     try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .bulk)) == null);
     try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .prefetch)) == null);
 
