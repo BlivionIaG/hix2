@@ -280,17 +280,18 @@ pub const Fitq2Mat = struct {
     }
 };
 
+/// Upper-bound VRAM bytes for a record materialized to FP16/FP32 (used by
+/// `loadVisionFromFitq2` and `initDsparkFromFitq2`). Non-tensor metadata records
+/// (`.signs`, `.packedrow`) stay sized by serialized payload.
 pub fn estimateRecordVramBytes(rec: *const fitq2.Record) u64 {
     return switch (rec.kind) {
-        .exact => blk: {
+        .exact, .int8row, .@"packed", .plain8 => blk: {
             var elems: u64 = 1;
-            for (rec.shapeSlice()) |d| elems *= @intCast(d);
-            break :blk elems * 2 + 256;
+            for (rec.shapeSlice()) |d| elems *|= @intCast(d);
+            break :blk elems *| 4 +| 256;
         },
-        .int8row => @as(u64, rec.shape[0]) * @as(u64, rec.shape[1]) * 2 + 256,
-        .@"packed", .plain8 => fitq_loader_common.headerRecordBytes(rec) + 512,
-        .signs => fitq_loader_common.headerRecordBytes(rec) + 128,
-        .packedrow => fitq_loader_common.headerRecordBytes(rec) + 256,
+        .signs => fitq_loader_common.headerRecordBytes(rec) +| 128,
+        .packedrow => fitq_loader_common.headerRecordBytes(rec) +| 256,
     };
 }
 
@@ -2328,8 +2329,28 @@ pub fn loadVisionFromFitq2(
     const patch_w_va = try upF16(allocator, device, &arena, src, "vis.patch_w", "model.visual.backbone.embeddings.patch_embedding.weight");
     const pos_emb_va = try upF32(allocator, device, &arena, src, "vis.pos_emb", "model.visual.backbone.embeddings.position_embedding.weight");
     const cls_va = try upF32(allocator, device, &arena, src, "vis.cls", "model.visual.backbone.embeddings.class_embedding");
-    const ln_pre_w_va = try upF32(allocator, device, &arena, src, "vis.ln_pre_w", "model.visual.backbone.layernorm_pre.weight");
-    const ln_pre_b_va = try upF32(allocator, device, &arena, src, "vis.ln_pre_b", "model.visual.backbone.layernorm_pre.bias");
+    const ln_pre_w_va = try upF32(
+        allocator,
+        device,
+        &arena,
+        src,
+        "vis.ln_pre_w",
+        fitq_loader_common.findFirstRecordName(src.head.index(), &.{
+            "model.visual.backbone.ln_pre.weight",
+            "model.visual.backbone.layernorm_pre.weight",
+        }) catch "model.visual.backbone.layernorm_pre.weight",
+    );
+    const ln_pre_b_va = try upF32(
+        allocator,
+        device,
+        &arena,
+        src,
+        "vis.ln_pre_b",
+        fitq_loader_common.findFirstRecordName(src.head.index(), &.{
+            "model.visual.backbone.ln_pre.bias",
+            "model.visual.backbone.layernorm_pre.bias",
+        }) catch "model.visual.backbone.layernorm_pre.bias",
+    );
     const proj_in_w_va = try upF16(allocator, device, &arena, src, "vis.proj_in_w", "model.visual.proj_in.weight");
     const proj_out_w_va = try upF16(allocator, device, &arena, src, "vis.proj_out_w", "model.visual.proj_out.weight");
     const inv_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&inv_freq_host), 128);
@@ -2337,22 +2358,23 @@ pub fn loadVisionFromFitq2(
     const layers_dev = try allocator.alloc(vision.VitLayerDevice, vcfg.num_layers);
     errdefer allocator.free(layers_dev);
     var kb: [96]u8 = undefined;
+    var hb: [128]u8 = undefined;
     for (0..vcfg.num_layers) |l| {
         layers_dev[l] = .{
-            .ln1_w = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln1_w", .{l}), null),
-            .ln1_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln1_b", .{l}), null),
-            .qkv_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.qkv_w", .{l}), null),
-            .qkv_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.qkv_b", .{l}), null),
-            .o_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.o_w", .{l}), null),
-            .o_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.o_b", .{l}), null),
-            .ls1_gamma = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ls1_gamma", .{l}), null),
-            .ln2_w = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln2_w", .{l}), null),
-            .ln2_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln2_b", .{l}), null),
-            .fc_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.fc_w", .{l}), null),
-            .fc_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.fc_b", .{l}), null),
-            .proj_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.proj_w", .{l}), null),
-            .proj_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.proj_b", .{l}), null),
-            .ls2_gamma = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ls2_gamma", .{l}), null),
+            .ln1_w = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln1_w", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.ln_1.weight", .{l})),
+            .ln1_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln1_b", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.ln_1.bias", .{l})),
+            .qkv_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.qkv_w", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.self_attn.qkv.weight", .{l})),
+            .qkv_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.qkv_b", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.self_attn.qkv.bias", .{l})),
+            .o_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.o_w", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.self_attn.out_proj.weight", .{l})),
+            .o_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.o_b", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.self_attn.out_proj.bias", .{l})),
+            .ls1_gamma = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ls1_gamma", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.ls_1.gamma", .{l})),
+            .ln2_w = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln2_w", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.ln_2.weight", .{l})),
+            .ln2_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ln2_b", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.ln_2.bias", .{l})),
+            .fc_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.fc_w", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.mlp.c_fc.weight", .{l})),
+            .fc_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.fc_b", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.mlp.c_fc.bias", .{l})),
+            .proj_w = try upF16(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.proj_w", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.mlp.c_proj.weight", .{l})),
+            .proj_b = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.proj_b", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.mlp.c_proj.bias", .{l})),
+            .ls2_gamma = try upF32(allocator, device, &arena, src, try std.fmt.bufPrint(&kb, "vis.L{d}.ls2_gamma", .{l}), try std.fmt.bufPrint(&hb, "model.visual.backbone.layers.{d}.ls_2.gamma", .{l})),
         };
     }
 
@@ -3374,6 +3396,16 @@ test "inkling2 fitq2_loader: runtime dense/MoE prefill + grouped decode dispatch
     try std.testing.expectEqual(@as(u64, 0x1002), mock.launches.items[9].symbol_ptr); // unrot w2
     const u2a: *const abi.Hix2FitqUnrotOutArgs = @ptrCast(@alignCast(&mock.launches.items[9].args_buf));
     try std.testing.expectEqual(@as(u64, 0xE100), u2a.eids_va);
+
+    // 13. estimateRecordVramBytes sizes plain8/packed records by decoded FP32 bytes (elems * 4 + 256)
+    var fake_rec: fitq2.Record = std.mem.zeroes(fitq2.Record);
+    fake_rec.kind = .plain8;
+    fake_rec.rank = 2;
+    fake_rec.shape[0] = 64;
+    fake_rec.shape[1] = 128;
+    try std.testing.expectEqual(@as(u64, 64 * 128 * 4 + 256), estimateRecordVramBytes(&fake_rec));
+    fake_rec.kind = .@"packed";
+    try std.testing.expectEqual(@as(u64, 64 * 128 * 4 + 256), estimateRecordVramBytes(&fake_rec));
     // Check exact count: sort(0), q1(1), w1(2), w3(3), u1(4), u3(5), swi(6), q2(7), w2(8), u2(9)
 
     // 4. Grouped decode MoE (m=4 uses gemv_a8_grouped_m4 + x_is_pid=0 for w1/w3, x_is_pid=1 for w2)
@@ -3516,11 +3548,16 @@ test "uploadFitq2MatAsF16 materializes plain8 embeddings and loop message gates 
     const cols: usize = 8;
     try b.addPlain8("embed_tokens.weight", "embedding", -1, rows, cols, 132, 0.5); // (132-128)*0.5 = 2.0
     try b.addPlain8("L6.qkv_msg_wd", "layers", 6, rows, cols, 131, 0.25); // (131-128)*0.25 = 0.75
+    try b.addExactBf16Val("model.visual.backbone.layers.0.ln_1.weight", "vision", -1, cols, 0, 1.0);
     try b.finish(io, dir_path, cfg_json);
 
     var opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, dir_path, .inkling2_loop, true);
     defer opened.c.close();
     const src = Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+    try std.testing.expectEqualStrings(
+        "model.visual.backbone.layers.0.ln_1.weight",
+        try findVisionTensor(opened.c.index(), "vis.L0.ln1_w", "model.visual.backbone.layers.0.ln_1.weight"),
+    );
 
     // readPackSizingFromHead includes decoded FP16 headroom for non-exact dense_msg records
     const sz = readPackSizingFromHead(&opened.c.head, 1);
