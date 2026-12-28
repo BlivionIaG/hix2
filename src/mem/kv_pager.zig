@@ -574,33 +574,24 @@ pub const KvPager = struct {
         }
     }
 
-    /// Read-only verification that a `RaggedBatchPlan` fits within this pager's
-    /// sequence-slot bounds, layer logical block capacity, and allocated block mappings.
+    /// Read-only verification that a `RaggedBatchPlan`'s advertised page ranges fit
+    /// within this pager's sequence-slot bounds, layer logical block table capacity
+    /// (including sliding-window rings), and allocated block mappings.
     pub fn validateRaggedBatchPlan(self: *const KvPager, plan: *const RaggedBatchPlan, layer_idx: usize) RaggedPlanError!void {
         try plan.validate();
+        if (plan.block_size != @as(u32, @intCast(BLOCK_SIZE))) return error.InvalidInvariant;
         if (layer_idx >= self.num_layers) return error.InvalidLayer;
         const max_l = self.maxLogicalBlocksForLayer(layer_idx);
-        const is_swa = self.layer_specs[layer_idx].window > 0;
         const n_active: usize = @intCast(plan.active_slots);
         for (0..n_active) |i| {
             const slot: usize = @intCast(plan.slot_indices[i]);
             if (slot >= self.num_seqs) return error.SlotOutOfRange;
-            const kv_len: usize = @intCast(plan.kv_lens[i]);
-            const pages = std.math.divCeil(usize, kv_len, BLOCK_SIZE) catch return error.Overflow;
-            if (!is_swa) {
-                if (pages > max_l) return error.PageCapacityExceeded;
-                if (pages > @as(usize, self.high_water[layer_idx][slot])) return error.UnmappedBlock;
-                const row = self.host_tables[layer_idx][slot * max_l ..][0..max_l];
-                for (0..pages) |lb| {
-                    if (row[lb] == TAP_NONE) return error.UnmappedBlock;
-                }
-            } else {
-                const eff_pages = @min(pages, max_l);
-                if (eff_pages > @as(usize, self.high_water[layer_idx][slot])) return error.UnmappedBlock;
-                const row = self.host_tables[layer_idx][slot * max_l ..][0..max_l];
-                for (0..eff_pages) |lb| {
-                    if (row[lb] == TAP_NONE) return error.UnmappedBlock;
-                }
+            const advertised_pages: usize = @intCast(plan.kvPageRange(i).len);
+            if (advertised_pages > max_l) return error.PageCapacityExceeded;
+            if (advertised_pages > @as(usize, self.high_water[layer_idx][slot])) return error.UnmappedBlock;
+            const row = self.host_tables[layer_idx][slot * max_l ..][0..max_l];
+            for (0..advertised_pages) |lb| {
+                if (row[lb] == TAP_NONE) return error.UnmappedBlock;
             }
         }
     }
@@ -1336,4 +1327,30 @@ test "KvPager.validateRaggedBatchPlan verifies mapped blocks and detects unmappe
     // Slot index >= num_seqs fails cleanly.
     const oob_plan = try buildRaggedBatchPlan(&.{.{ .slot_idx = 4, .q_len = 1, .kv_len = 16 }}, 64, 16, 256);
     try std.testing.expectError(error.SlotOutOfRange, pager.validateRaggedBatchPlan(&oob_plan, 0));
+}
+
+test "KvPager.validateRaggedBatchPlan rejects sliding-window kv_len exceeding ring page capacity" {
+    // Sliding-window layer with window = 4 * BLOCK_SIZE (64 tokens -> 4 ring blocks).
+    const win: u32 = @intCast(4 * BLOCK_SIZE);
+    const specs = [_]KvLayerSpec{.{ .window = win }};
+    var pager = try KvPager.init(std.testing.allocator, null, null, .int8_per32, &specs, 2, 16, 256, 2, 128);
+    defer pager.deinit();
+
+    // Fill all 4 ring blocks on slot 0 (wrapped once via ensureRangeAllLayers).
+    try pager.ensureRangeAllLayers(0, 0, win + BLOCK_SIZE);
+    try std.testing.expectEqual(@as(usize, 4), pager.maxLogicalBlocksForLayer(0));
+    try std.testing.expectEqual(@as(u32, 4), pager.high_water[0][0]);
+
+    // Exactly fitting the ring window (4 advertised pages) passes.
+    const fit_plan = try buildRaggedBatchPlan(&.{.{ .slot_idx = 0, .q_len = 1, .kv_len = win }}, 16, 8, 256);
+    try pager.validateRaggedBatchPlan(&fit_plan, 0);
+
+    // Exceeding the ring window (kv_len = win + 1 -> 5 advertised pages > 4 ring blocks) MUST fail.
+    const over_win_plan = try buildRaggedBatchPlan(&.{.{ .slot_idx = 0, .q_len = 1, .kv_len = win + 1 }}, 16, 8, 256);
+    try std.testing.expectError(error.PageCapacityExceeded, pager.validateRaggedBatchPlan(&over_win_plan, 0));
+
+    // Mismatched block_size must fail.
+    var bad_bs = fit_plan;
+    bad_bs.block_size = @intCast(BLOCK_SIZE * 2);
+    try std.testing.expectError(error.InvalidInvariant, pager.validateRaggedBatchPlan(&bad_bs, 0));
 }
