@@ -7,6 +7,14 @@
 //!   Designed for `< 5 us` decode-path latency with fixed bounded memory,
 //!   deterministic tie-breaking, cold-start fallback, and hit/waste telemetry.
 //!
+//! Commit 2 (`M3` SP-MoE):
+//!   Speculative draft-expert lookahead admission filter (`SpMoeSpecFilterType`)
+//!   backed by per-(layer, expert) `ColdHitTableType` hysteresis. Emits
+//!   prefetch hints for non-resident candidates while blocking one-off
+//!   speculative misses from evicting hot resident experts until
+//!   `cold_hits >= min_cold_hits`, with cutoff-layer awareness and per-call
+//!   duplicate deduplication.
+//!
 //! Status: standalone, unit-tested policy primitive (zero changes to
 //! `src/mem/expert_pager.zig` and zero new env vars).
 const std = @import("std");
@@ -431,6 +439,292 @@ pub const ProMoEPredictor = ProMoEPredictorType(
 );
 
 // ---------------------------------------------------------------------------
+// M3 — SP-MoE speculative draft-expert lookahead filter + ColdHitTable
+// ---------------------------------------------------------------------------
+
+pub const ColdHitOutcome = enum(u8) {
+    ignored,
+    cold_pending,
+    promoted,
+};
+
+pub const ColdHitConfig = struct {
+    num_layers: usize,
+    num_experts: usize,
+    /// Minimum cold misses required before promoting a non-resident expert.
+    min_cold_hits: u8 = 2,
+    /// Expire prior cold hits if `step_id - last_step > max_hit_age_steps`.
+    /// Set to `0` to disable age-based expiration.
+    max_hit_age_steps: u32 = 64,
+    /// Reset cold-hit counter back to 0 when promoted so later evictions must
+    /// re-earn admission.
+    decay_on_promote: bool = true,
+};
+
+/// Zero-alloc per-(layer, expert) cold-hit hysteresis table.
+pub fn ColdHitTableType(comptime max_layers: usize, comptime max_experts: usize) type {
+    comptime {
+        if (max_layers == 0) @compileError("ColdHitTableType requires max_layers >= 1");
+        if (max_experts == 0) @compileError("ColdHitTableType requires max_experts >= 1");
+    }
+
+    return struct {
+        const Self = @This();
+
+        pub const MAX_LAYERS = max_layers;
+        pub const MAX_EXPERTS = max_experts;
+
+        pub const Error = error{
+            InvalidLayerCount,
+            InvalidExpertCount,
+        };
+
+        cfg: ColdHitConfig,
+        hits: [max_layers][max_experts]u8 = undefined,
+        last_step: [max_layers][max_experts]u32 = undefined,
+        has_seen: [max_layers][max_experts]bool = undefined,
+
+        pub fn initInPlace(self: *Self, cfg: ColdHitConfig) Error!void {
+            if (cfg.num_layers == 0 or cfg.num_layers > max_layers) return error.InvalidLayerCount;
+            if (cfg.num_experts == 0 or cfg.num_experts > max_experts) return error.InvalidExpertCount;
+            self.cfg = cfg;
+            self.resetAll();
+        }
+
+        pub fn resetAll(self: *Self) void {
+            for (0..self.cfg.num_layers) |l| {
+                self.resetLayer(l);
+            }
+        }
+
+        pub fn resetLayer(self: *Self, layer: usize) void {
+            if (layer >= self.cfg.num_layers) return;
+            @memset(self.hits[layer][0..self.cfg.num_experts], 0);
+            @memset(self.last_step[layer][0..self.cfg.num_experts], 0);
+            @memset(self.has_seen[layer][0..self.cfg.num_experts], false);
+        }
+
+        pub fn resetExpert(self: *Self, layer: usize, eid: usize) void {
+            if (layer >= self.cfg.num_layers or eid >= self.cfg.num_experts) return;
+            self.hits[layer][eid] = 0;
+            self.last_step[layer][eid] = 0;
+            self.has_seen[layer][eid] = false;
+        }
+
+        pub fn getCount(self: *const Self, layer: usize, eid: usize) u8 {
+            if (layer >= self.cfg.num_layers or eid >= self.cfg.num_experts) return 0;
+            return self.hits[layer][eid];
+        }
+
+        /// Record a cold miss for `(layer, eid)` at deterministic step `step_id`.
+        /// Returns `.promoted` once `cold_hits >= min_cold_hits` within `max_hit_age_steps`.
+        pub fn recordColdHit(self: *Self, layer: usize, eid: usize, step_id: u32) ColdHitOutcome {
+            if (layer >= self.cfg.num_layers or eid >= self.cfg.num_experts) return .ignored;
+
+            const threshold: u8 = @max(@as(u8, 1), self.cfg.min_cold_hits);
+            var count = self.hits[layer][eid];
+
+            if (self.cfg.max_hit_age_steps > 0 and self.has_seen[layer][eid]) {
+                const prev = self.last_step[layer][eid];
+                const age = if (step_id >= prev) step_id - prev else 0;
+                if (age > self.cfg.max_hit_age_steps) {
+                    count = 0;
+                }
+            }
+
+            count +|= 1;
+            self.last_step[layer][eid] = step_id;
+            self.has_seen[layer][eid] = true;
+
+            if (count >= threshold) {
+                if (self.cfg.decay_on_promote) {
+                    self.hits[layer][eid] = 0;
+                    self.has_seen[layer][eid] = false;
+                } else {
+                    self.hits[layer][eid] = count;
+                }
+                return .promoted;
+            }
+
+            self.hits[layer][eid] = count;
+            return .cold_pending;
+        }
+    };
+}
+
+pub const ColdHitTable = ColdHitTableType(DEFAULT_MAX_LAYERS, DEFAULT_MAX_EXPERTS);
+
+pub const SpMoeFilterConfig = struct {
+    num_layers: usize,
+    num_experts: usize,
+    /// Layers with `layer >= cutoff_layer` skip speculative prefetch
+    /// (late / low-acceptance draft layers).
+    cutoff_layer: usize,
+    /// Minimum cold hits required before a speculative miss may evict a hot
+    /// resident expert.
+    min_cold_hits: u8 = 2,
+    /// Expire stale cold hits after this many steps (0 disables expiration).
+    max_hit_age_steps: u32 = 64,
+    /// Reset cold-hit counter on promotion.
+    decay_on_promote: bool = true,
+    /// Cap prefetch hints emitted per `filterCandidates` call.
+    max_admitted_per_call: usize = 8,
+    /// When `true` and no free VRAM slot exists, gate speculative misses
+    /// behind `ColdHitTable` hysteresis to protect hot resident experts.
+    protect_hot_resident: bool = true,
+};
+
+pub const SpMoeFilterResult = struct {
+    admitted_count: usize = 0,
+    skipped_cutoff: bool = false,
+    skipped_resident: usize = 0,
+    skipped_duplicate: usize = 0,
+    blocked_cold_hysteresis: usize = 0,
+    skipped_budget: usize = 0,
+};
+
+pub const SpMoeTelemetry = struct {
+    calls: u64 = 0,
+    cutoff_skips: u64 = 0,
+    candidates_seen: u64 = 0,
+    candidates_resident: u64 = 0,
+    candidates_duplicate: u64 = 0,
+    candidates_blocked_hysteresis: u64 = 0,
+    candidates_admitted: u64 = 0,
+    candidates_budget_dropped: u64 = 0,
+    hot_evictions_prevented: u64 = 0,
+};
+
+/// Zero-alloc SP-MoE speculative draft-expert lookahead admission filter.
+pub fn SpMoeSpecFilterType(comptime max_layers: usize, comptime max_experts: usize) type {
+    comptime {
+        if (max_layers == 0) @compileError("SpMoeSpecFilterType requires max_layers >= 1");
+        if (max_experts == 0) @compileError("SpMoeSpecFilterType requires max_experts >= 1");
+    }
+
+    const mask_words = (max_experts + 63) / 64;
+
+    return struct {
+        const Self = @This();
+        pub const Table = ColdHitTableType(max_layers, max_experts);
+
+        cfg: SpMoeFilterConfig,
+        cold_hits: Table = undefined,
+        telemetry: SpMoeTelemetry = .{},
+
+        pub const Error = Table.Error;
+
+        pub fn initInPlace(self: *Self, cfg: SpMoeFilterConfig) Error!void {
+            try self.cold_hits.initInPlace(.{
+                .num_layers = cfg.num_layers,
+                .num_experts = cfg.num_experts,
+                .min_cold_hits = cfg.min_cold_hits,
+                .max_hit_age_steps = cfg.max_hit_age_steps,
+                .decay_on_promote = cfg.decay_on_promote,
+            });
+            self.cfg = cfg;
+            if (self.cfg.cutoff_layer > cfg.num_layers) {
+                self.cfg.cutoff_layer = cfg.num_layers;
+            }
+            self.telemetry = .{};
+        }
+
+        pub fn setCutoffLayer(self: *Self, cutoff_layer: usize) void {
+            self.cfg.cutoff_layer = @min(cutoff_layer, self.cfg.num_layers);
+        }
+
+        pub fn shouldSkipLayer(self: *const Self, layer: usize) bool {
+            return layer >= self.cfg.cutoff_layer or layer >= self.cfg.num_layers;
+        }
+
+        pub fn reset(self: *Self) void {
+            self.cold_hits.resetAll();
+            self.telemetry = .{};
+        }
+
+        pub fn snapshotTelemetry(self: *const Self) SpMoeTelemetry {
+            return self.telemetry;
+        }
+
+        /// Filter speculative draft-token expert candidates for `layer`.
+        ///
+        /// - Deduplicates `draft_experts` within the batch using a stack bitset.
+        /// - Skips layers at or beyond `cutoff_layer`.
+        /// - Skips experts already set in `resident_mask`.
+        /// - When `has_free_slot == false` and `protect_hot_resident == true`,
+        ///   blocks one-off misses until `ColdHitTable` reaches `min_cold_hits`.
+        /// - Writes admitted expert IDs into `out_hints` and returns accounting.
+        pub fn filterCandidates(
+            self: *Self,
+            layer: usize,
+            step_id: u32,
+            draft_experts: []const u32,
+            resident_mask: []const u64,
+            has_free_slot: bool,
+            out_hints: []u32,
+        ) SpMoeFilterResult {
+            self.telemetry.calls +|= 1;
+
+            if (self.shouldSkipLayer(layer)) {
+                self.telemetry.cutoff_skips +|= 1;
+                return .{ .skipped_cutoff = true };
+            }
+
+            var seen_mask: [mask_words]u64 = @splat(0);
+            var res = SpMoeFilterResult{};
+            const emit_cap = @min(out_hints.len, self.cfg.max_admitted_per_call);
+
+            for (draft_experts) |eid_u32| {
+                const eid: usize = @intCast(eid_u32);
+                if (eid >= self.cfg.num_experts) continue;
+
+                self.telemetry.candidates_seen +|= 1;
+
+                if (isBitSet(&seen_mask, eid)) {
+                    res.skipped_duplicate += 1;
+                    self.telemetry.candidates_duplicate +|= 1;
+                    continue;
+                }
+                setBit(&seen_mask, eid);
+
+                if (resident_mask.len > 0 and isBitSet(resident_mask, eid)) {
+                    res.skipped_resident += 1;
+                    self.telemetry.candidates_resident +|= 1;
+                    continue;
+                }
+
+                if (res.admitted_count >= emit_cap) {
+                    res.skipped_budget += 1;
+                    self.telemetry.candidates_budget_dropped +|= 1;
+                    continue;
+                }
+
+                if (!has_free_slot and self.cfg.protect_hot_resident) {
+                    switch (self.cold_hits.recordColdHit(layer, eid, step_id)) {
+                        .cold_pending => {
+                            res.blocked_cold_hysteresis += 1;
+                            self.telemetry.candidates_blocked_hysteresis +|= 1;
+                            self.telemetry.hot_evictions_prevented +|= 1;
+                            continue;
+                        },
+                        .promoted => {},
+                        .ignored => continue,
+                    }
+                }
+
+                out_hints[res.admitted_count] = eid_u32;
+                res.admitted_count += 1;
+                self.telemetry.candidates_admitted +|= 1;
+            }
+
+            return res;
+        }
+    };
+}
+
+pub const SpMoeSpecFilter = SpMoeSpecFilterType(DEFAULT_MAX_LAYERS, DEFAULT_MAX_EXPERTS);
+
+// ---------------------------------------------------------------------------
 // Tests — M2 ProMoE
 // ---------------------------------------------------------------------------
 
@@ -605,4 +899,152 @@ test "ProMoEPredictor default shape validates bounds and ignores out-of-range id
     var out: [2]u32 = undefined;
     try std.testing.expectEqual(@as(usize, 1), pred.predictNextLayer(0, &.{2}, &.{}, &out));
     try std.testing.expectEqual(@as(u32, 7), out[0]);
+}
+
+// ---------------------------------------------------------------------------
+// Tests — M3 SP-MoE
+// ---------------------------------------------------------------------------
+
+test "SpMoeSpecFilter blocks one-off misses from evicting hot experts until min_cold_hits" {
+    const Filter = SpMoeSpecFilterType(8, 64);
+    var filter: Filter = undefined;
+    try filter.initInPlace(.{
+        .num_layers = 8,
+        .num_experts = 64,
+        .cutoff_layer = 6,
+        .min_cold_hits = 3,
+        .max_hit_age_steps = 10,
+        .decay_on_promote = true,
+        .max_admitted_per_call = 4,
+        .protect_hot_resident = true,
+    });
+
+    const resident = [_]u64{(@as(u64, 1) << 1) | (@as(u64, 1) << 2)};
+    var out: [4]u32 = undefined;
+
+    // Step 1: expert 10 is cold miss #1 (blocked), experts 1, 2 are already resident.
+    const r1 = filter.filterCandidates(2, 1, &.{ 1, 10, 2 }, &resident, false, &out);
+    try std.testing.expect(!r1.skipped_cutoff);
+    try std.testing.expectEqual(@as(usize, 0), r1.admitted_count);
+    try std.testing.expectEqual(@as(usize, 2), r1.skipped_resident);
+    try std.testing.expectEqual(@as(usize, 1), r1.blocked_cold_hysteresis);
+    try std.testing.expectEqual(@as(u8, 1), filter.cold_hits.getCount(2, 10));
+
+    // Step 2: expert 10 is cold miss #2 (still blocked).
+    const r2 = filter.filterCandidates(2, 2, &.{10}, &resident, false, &out);
+    try std.testing.expectEqual(@as(usize, 0), r2.admitted_count);
+    try std.testing.expectEqual(@as(usize, 1), r2.blocked_cold_hysteresis);
+    try std.testing.expectEqual(@as(u8, 2), filter.cold_hits.getCount(2, 10));
+
+    // Step 3: expert 10 reaches min_cold_hits (3) -> promoted and counter reset.
+    const r3 = filter.filterCandidates(2, 3, &.{10}, &resident, false, &out);
+    try std.testing.expectEqual(@as(usize, 1), r3.admitted_count);
+    try std.testing.expectEqual(@as(u32, 10), out[0]);
+    try std.testing.expectEqual(@as(usize, 0), r3.blocked_cold_hysteresis);
+    try std.testing.expectEqual(@as(u8, 0), filter.cold_hits.getCount(2, 10));
+
+    // Step 4: after promotion decay, another one-off miss for 10 is blocked again.
+    const r4 = filter.filterCandidates(2, 4, &.{10}, &resident, false, &out);
+    try std.testing.expectEqual(@as(usize, 0), r4.admitted_count);
+    try std.testing.expectEqual(@as(usize, 1), r4.blocked_cold_hysteresis);
+
+    const t = filter.snapshotTelemetry();
+    try std.testing.expectEqual(@as(u64, 3), t.hot_evictions_prevented);
+    try std.testing.expectEqual(@as(u64, 1), t.candidates_admitted);
+}
+
+test "SpMoeSpecFilter deduplicates candidates and skips cutoff layers" {
+    const Filter = SpMoeSpecFilterType(8, 64);
+    var filter: Filter = undefined;
+    try filter.initInPlace(.{
+        .num_layers = 8,
+        .num_experts = 64,
+        .cutoff_layer = 5,
+        .min_cold_hits = 2,
+        .max_admitted_per_call = 4,
+    });
+
+    var out: [4]u32 = undefined;
+
+    // Duplicate candidates [7, 7, 7] in one call must count as ONE cold hit only.
+    const r1 = filter.filterCandidates(1, 10, &.{ 7, 7, 7 }, &.{}, false, &out);
+    try std.testing.expectEqual(@as(usize, 0), r1.admitted_count);
+    try std.testing.expectEqual(@as(usize, 2), r1.skipped_duplicate);
+    try std.testing.expectEqual(@as(usize, 1), r1.blocked_cold_hysteresis);
+    try std.testing.expectEqual(@as(u8, 1), filter.cold_hits.getCount(1, 7));
+
+    // Cutoff layer (>= 5) skips speculative prefetch completely.
+    const rc = filter.filterCandidates(5, 11, &.{ 7, 8, 9 }, &.{}, true, &out);
+    try std.testing.expect(rc.skipped_cutoff);
+    try std.testing.expectEqual(@as(usize, 0), rc.admitted_count);
+    // Cold hit table untouched for skipped layer.
+    try std.testing.expectEqual(@as(u8, 0), filter.cold_hits.getCount(5, 7));
+
+    // Dynamic cutoff adjustment unlocks layer 5.
+    filter.setCutoffLayer(7);
+    const rf = filter.filterCandidates(5, 12, &.{ 7, 8, 7 }, &.{}, true, &out);
+    try std.testing.expect(!rf.skipped_cutoff);
+    try std.testing.expectEqual(@as(usize, 2), rf.admitted_count);
+    try std.testing.expectEqual(@as(u32, 7), out[0]);
+    try std.testing.expectEqual(@as(u32, 8), out[1]);
+    try std.testing.expectEqual(@as(usize, 1), rf.skipped_duplicate);
+
+    const t = filter.snapshotTelemetry();
+    try std.testing.expectEqual(@as(u64, 1), t.cutoff_skips);
+    try std.testing.expectEqual(@as(u64, 3), t.candidates_duplicate);
+}
+
+test "SpMoeSpecFilter expires stale cold hits and enforces budget cap" {
+    const Filter = SpMoeSpecFilterType(4, 32);
+    var filter: Filter = undefined;
+    try filter.initInPlace(.{
+        .num_layers = 4,
+        .num_experts = 32,
+        .cutoff_layer = 4,
+        .min_cold_hits = 2,
+        .max_hit_age_steps = 5,
+        .max_admitted_per_call = 2,
+    });
+
+    var out: [4]u32 = undefined;
+
+    // Cold hit at step 1, then step 20 (age 19 > 5) expires old hit so it stays pending.
+    try std.testing.expectEqual(@as(usize, 0), filter.filterCandidates(0, 1, &.{15}, &.{}, false, &out).admitted_count);
+    try std.testing.expectEqual(@as(usize, 0), filter.filterCandidates(0, 20, &.{15}, &.{}, false, &out).admitted_count);
+    try std.testing.expectEqual(@as(u8, 1), filter.cold_hits.getCount(0, 15));
+
+    // Fresh follow-up at step 23 (age 3 <= 5) promotes.
+    const rp = filter.filterCandidates(0, 23, &.{15}, &.{}, false, &out);
+    try std.testing.expectEqual(@as(usize, 1), rp.admitted_count);
+    try std.testing.expectEqual(@as(u32, 15), out[0]);
+
+    // Budget cap limits emitted hints to max_admitted_per_call (2) even with free slots.
+    const rb = filter.filterCandidates(0, 24, &.{ 1, 2, 3, 4 }, &.{}, true, &out);
+    try std.testing.expectEqual(@as(usize, 2), rb.admitted_count);
+    try std.testing.expectEqual(@as(u32, 1), out[0]);
+    try std.testing.expectEqual(@as(u32, 2), out[1]);
+    try std.testing.expectEqual(@as(usize, 2), rb.skipped_budget);
+}
+
+test "SpMoeSpecFilter default shape validates config bounds" {
+    var filter: SpMoeSpecFilter = undefined;
+    try std.testing.expectError(error.InvalidLayerCount, filter.initInPlace(.{
+        .num_layers = 0,
+        .num_experts = 64,
+        .cutoff_layer = 0,
+    }));
+    try std.testing.expectError(error.InvalidExpertCount, filter.initInPlace(.{
+        .num_layers = 4,
+        .num_experts = DEFAULT_MAX_EXPERTS + 1,
+        .cutoff_layer = 4,
+    }));
+    try filter.initInPlace(.{
+        .num_layers = 16,
+        .num_experts = 128,
+        .cutoff_layer = 99, // clamped to num_layers
+        .min_cold_hits = 1,
+    });
+    try std.testing.expectEqual(@as(usize, 16), filter.cfg.cutoff_layer);
+    try std.testing.expect(filter.shouldSkipLayer(16));
+    try std.testing.expect(!filter.shouldSkipLayer(15));
 }
