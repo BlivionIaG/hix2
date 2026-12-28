@@ -2141,7 +2141,8 @@ pub fn isEntryShardedForTpEx(name: []const u8, shard_qsa_kv: bool, hc_sharded: b
         endsWithQuantBlobSub(name, ".moe.w2") or
         endsWithQuantBlobSub(name, ".moe.sh_gate") or
         endsWithQuantBlobSub(name, ".moe.sh_up") or
-        endsWithQuantBlobSub(name, ".moe.sh_down"))
+        endsWithQuantBlobSub(name, ".moe.sh_down") or
+        isV7ExpertBlobEntry(name))
     {
         return true;
     }
@@ -2239,6 +2240,8 @@ pub fn computeWeightVramBytesTpExStage(
                     (endsWithQuantBlobSub(ent.name, ".qsa.k") or endsWithQuantBlobSub(ent.name, ".qsa.v"));
                 const shard_overhead: usize = if (isHcDownUpEntry(ent.name))
                     0
+                else if (isV7ExpertBlobEntry(ent.name))
+                    if (std.mem.endsWith(u8, ent.name, ".w2.hi2v7blob")) 16384 else 2048
                 else if (endsWithQuantBlobSub(ent.name, ".moe.w2"))
                     @as(usize, n_routed_experts) * 16384 + 65536
                 else if (endsWithQuantBlobSub(ent.name, ".moe.w13"))
@@ -2976,6 +2979,28 @@ test "entryBelongsToStage and computeWeightVramBytesTpExStage partition PP=3 cle
     const b2 = computeWeightVramBytesTpExStage(&entries, 256, false, 1, false, false, s2);
     try t.expectEqual(full - overhead, (b0 - overhead) + (b1 - overhead) + (b2 - overhead));
     try t.expect(b0 < full and b1 < full and b2 < full);
+}
+
+test "isEntryShardedForTpEx and computeWeightVramBytesTpExStage shard hi2v7 experts" {
+    const t = std.testing;
+    try t.expect(isEntryShardedForTpEx("L0.moe.e0.w13.hi2v7blob", false, false));
+    try t.expect(isEntryShardedForTpEx("L0.moe.e7.w2.hi2v7blob", false, false));
+    try t.expect(!isEntryShardedForTpEx("L0.moe.e0.w13.hi2v7_scale_mult", false, false));
+
+    var n_w13 = "L0.moe.e0.w13.hi2v7blob".*;
+    var n_w2 = "L0.moe.e0.w2.hi2v7blob".*;
+    const sz: u64 = 1024 * 1024;
+    const entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+        .{ .name = &n_w2, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
+    };
+    const b_tp1 = computeWeightVramBytesTpEx(&entries, 256, false, 1, false, false);
+    const b_tp2 = computeWeightVramBytesTpEx(&entries, 256, false, 2, false, false);
+    const b_tp4 = computeWeightVramBytesTpEx(&entries, 256, false, 4, false, false);
+    // Must shard by tp_world without charging the generic 128 KiB dense-proj overhead per expert.
+    try t.expect(b_tp2 < b_tp1 - 900 * 1024);
+    try t.expect(b_tp4 < b_tp2 - 450 * 1024);
+    try t.expect(b_tp4 < 650 * 1024);
 }
 
 test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {
