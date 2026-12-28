@@ -1272,20 +1272,29 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null) {
-        try out.print("Error: --moe-offload-pct / --moe-ssd-cache are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null) {
+        try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.steer_file != null) {
-        try out.print("Error: --steer-file is not supported with PP={d}; omit it or use PP=1\n", .{pp_w});
+    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null) {
+        try out.print("Error: --steer-file / --steer-alpha / --steer-layers are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.spotlight_head_path != null) {
-        try out.print("Error: --spotlight-head is not supported with PP={d}; omit it or use PP=1\n", .{pp_w});
+    if (c.spotlight or c.spotlight_head_path != null) {
+        try out.print("Error: --spotlight / --spotlight-head are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
+    }
+    if (c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or c.mtp_steps_explicit) {
+        try out.print("Error: external speculator model/steps flags are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (!c.no_vision) {
+        try out.print("[hix2-pp] note: vision is not yet supported under PP={d}; disabling vision tower (--no-vision)\n", .{pp_w});
+        try out.flush();
     }
     if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
         defer c.allocator.free(auto_sh);
@@ -1297,7 +1306,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
     }
 
-    var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, tp_w, c.no_vision);
+    var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, tp_w, true);
     pack_info.mc.moe_topk_override = c.moe_topk;
     pack_info.mc.moe_token_alpha = c.moe_token_alpha;
     try pack_info.mc.validateMoeTopkOverride();
