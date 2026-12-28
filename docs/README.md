@@ -9,6 +9,7 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 | [MANUAL.md](MANUAL.md) | Operator manual: CLI subcommands (`serve`, `pack`, `test`, `bench`, `quality`, `init-config`), flags, HTTP APIs, media, profiling, troubleshooting |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Engine architecture: `DeviceHAL` (`/dev/kfd` AQL, Metal 4/NAX, CPU SIMD), `hix2-kir`, memory/offload/prefix caching, `KirKvO1`, media pipelines, model families, repo layout |
 | [BENCHMARKS.md](BENCHMARKS.md) | Verified hardware receipts, post-`v0.6.0` milestone numbers, parity gates, and concurrency/vision/CPU results |
+| [TESTED_MODELS.md](TESTED_MODELS.md) | Matrix of exact HuggingFace checkpoints, formats, links, and hardware tested across RDNA1/2/3, Metal 4, and CPU SIMD |
 | [ENV_VARS.md](ENV_VARS.md) | Complete `HIX2_*` and external (`HF_*`, `HOME`) environment variable inventory |
 | [OMP_AND_FREEHAND.md](OMP_AND_FREEHAND.md) | Integrating `hix2` with OMP (`19.8.12`) and Microsoft FreeHand (`freehand-ai`), plus 6-family native tool/reasoning syntax |
 
