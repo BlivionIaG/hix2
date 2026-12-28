@@ -195,7 +195,7 @@ pub fn decodeSamplesAlloc(allocator: std.mem.Allocator, wav_bytes: []const u8, i
         .pcm16 => {
             for (0..total_samples) |i| {
                 const s = std.mem.readInt(i16, data[i * 2 ..][0..2], .little);
-                out[i] = @as(f32, @floatFromInt(s)) / 32767.0;
+                out[i] = if (s < 0) @as(f32, @floatFromInt(s)) / 32768.0 else @as(f32, @floatFromInt(s)) / 32767.0;
             }
         },
         .f32 => {
@@ -267,4 +267,16 @@ test "IEEE-F32 WAV exact bit round-trip and metadata chunk skipping" {
     try std.testing.expectError(Error.InvalidWavHeader, parseWav(wav_bytes[0..10]));
     var bad_magic: [44]u8 = @splat(0);
     try std.testing.expectError(Error.InvalidWavHeader, parseWav(&bad_magic));
+}
+
+test "PCM16 full-scale negative sample (-32768) decodes strictly to -1.0" {
+    const allocator = std.testing.allocator;
+    const src = [_]f32{0.0};
+    const wav_bytes = try writeWavAlloc(allocator, &src, 16_000, 1, .pcm16);
+    defer allocator.free(wav_bytes);
+    std.mem.writeInt(i16, wav_bytes[44..46], -32768, .little);
+    const info = try parseWav(wav_bytes);
+    const dec = try decodeSamplesAlloc(allocator, wav_bytes, info);
+    defer allocator.free(dec);
+    try std.testing.expectEqual(@as(f32, -1.0), dec[0]);
 }
