@@ -3955,7 +3955,7 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         try out.flush();
         return error.InvalidArgs;
     }
-    if ((c.moe_offload_pct orelse 0) > 0 or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
+    if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.spill_dir != null or c.kv_host_tokens > 0) {
         try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
@@ -4017,7 +4017,7 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
                 .max_active_seqs = m5_max_seqs,
                 .served_model_name = c.served_model_name,
                 .kv_mode = .fp16,
-                .kv_resident_tokens = m5_res_toks,
+                .kv_resident_tokens = if (info_s.n_dsa > 0) m5_res_toks else 0,
                 .use_mtp = false,
                 .no_vision = true,
                 .enforce_zero_eager_decode = true,
@@ -4082,7 +4082,7 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
             .max_active_seqs = m5_max_seqs,
             .served_model_name = c.served_model_name,
             .kv_mode = m5_kv_mode,
-            .kv_resident_tokens = m5_res_toks,
+            .kv_resident_tokens = if (info_s.n_dsa > 0) m5_res_toks else 0,
             .use_mtp = false,
             .no_vision = true,
             .enforce_zero_eager_decode = true,
@@ -4098,12 +4098,55 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
             const off_w = mistral5_engine.effectiveWeightsBytes(&info_s, ecfg_p) -| (1024 * 1024);
             const m5_min_slots: u64 = @max(@as(u64, 8), info_s.mc.num_experts_per_tok);
             const min_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), @as(u64, info_s.n_moe) * m5_min_slots * info_s.max_moe_page_bytes);
-            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, @min(full_w +| fixed_ov, off_w +| fixed_ov +| min_pool));
+            const wait_target = @min(full_w +| fixed_ov, off_w +| fixed_ov +| min_pool);
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, wait_target);
             const per_rank_ram = perRankRamBudgetMb(c.ram_budget_mb, tp_w * pp_w);
             const plan_off = resolveAutoOffloadExWithPct(budget, full_w, off_w, fixed_ov, per_rank_ram, min_pool, 75);
-            if (plan_off.can_fit and plan_off.moe_offload_vram_mb > 0) {
+            if (!plan_off.can_fit) {
+                try out.print("Error: insufficient VRAM per rank for mistral5 PP stage {d} (need >= {d} MiB, budget {d} MiB at util={d:.2})\n", .{
+                    si,
+                    wait_target / (1024 * 1024),
+                    budget / (1024 * 1024),
+                    gpu_util,
+                });
+                return error.OutOfMemory;
+            }
+            if (plan_off.moe_offload_vram_mb > 0) {
+                if (plan_off.moe_offload_ram_mb > 0) {
+                    const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
+                    const offloaded_experts = full_w -| off_w;
+                    const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+                        c.allocator,
+                        offloaded_experts,
+                        plan_off.moe_offload_vram_mb,
+                        null,
+                        info_s.n_moe,
+                        info_s.mc.n_routed_experts,
+                        @intCast(m5_min_slots),
+                        non_inc,
+                    );
+                    if (@as(u64, plan_off.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
+                        try out.print("Error: mistral5 PP stage {d} MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank); increase --ram-budget-mb or use PP=1 with --spill-dir\n", .{
+                            si,
+                            plan_off.moe_offload_ram_mb,
+                            needed_ram / (1024 * 1024),
+                        });
+                        return error.OutOfMemory;
+                    }
+                }
                 ecfg.moe_offload_vram_mb = plan_off.moe_offload_vram_mb;
                 ecfg.moe_offload_ram_mb = plan_off.moe_offload_ram_mb;
+            }
+        } else {
+            const budget = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, full_br.total_bytes);
+            if (full_br.total_bytes > budget) {
+                try out.print("Error: insufficient VRAM per rank for mistral5 PP stage {d} (need {d} MiB, budget {d} MiB at util={d:.2})\n", .{
+                    si,
+                    full_br.total_bytes / (1024 * 1024),
+                    budget / (1024 * 1024),
+                    gpu_util,
+                });
+                return error.OutOfMemory;
             }
         }
         try out.print("[hix2-pp] mistral5 stage={d}/{d} blocks={d}..{d} (gdp={d},dsa={d},moe={d}) moe_offload_vram_mb={d}\n", .{

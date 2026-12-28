@@ -682,6 +682,9 @@ pub const PpCoordinator = struct {
     eos: backend_mod.EosSet = .{},
     total_prefill_tokens: u64 = 0,
     total_decode_steps: u64 = 0,
+    total_requests_completed: u64 = 0,
+    total_requests_cancelled: u64 = 0,
+    prefill_rr_cursor: usize = 0,
     worker_ctxs: [pp_plan.MAX_PP_WORLD]WorkerCtx = undefined,
 
     pub fn init(
@@ -946,6 +949,11 @@ pub const PpCoordinator = struct {
         });
 
         if (finished) {
+            if (sl.canceled) {
+                self.total_requests_cancelled += 1;
+            } else {
+                self.total_requests_completed += 1;
+            }
             self.allocator.free(sl.prompt_tokens);
             sl.* = .{};
         }
@@ -1066,9 +1074,14 @@ pub const PpCoordinator = struct {
         //    - When any decode slot is active: interleave ONE prefill micro-chunk with one decode
         //      step per active decode slot so `during_pf_samples > 0` and decode ITL stays bounded.
         var dispatched_final_prefill = false;
-        for (self.slots, 0..) |*sl, idx| {
+        const n_slots = self.slots.len;
+        const rr_start = if (n_slots > 0) self.prefill_rr_cursor % n_slots else 0;
+        for (0..n_slots) |off| {
+            const idx = (rr_start + off) % n_slots;
+            const sl = &self.slots[idx];
             if (!sl.in_use or sl.prefill_done or sl.prefill_dispatched) continue;
             if (sl.canceled) {
+                self.total_requests_cancelled += 1;
                 self.allocator.free(sl.prompt_tokens);
                 sl.* = .{};
                 did_work = true;
@@ -1114,9 +1127,15 @@ pub const PpCoordinator = struct {
                         .completion_tokens = 0,
                         .cached_prompt_tokens = 0,
                     });
+                    if (sl.canceled) {
+                        self.total_requests_cancelled += 1;
+                    } else {
+                        self.total_requests_completed += 1;
+                    }
                     self.allocator.free(sl.prompt_tokens);
                     sl.* = .{};
                 }
+                self.prefill_rr_cursor = (idx + 1) % n_slots;
                 did_work = true;
                 break;
             }
@@ -1153,6 +1172,11 @@ pub const PpCoordinator = struct {
                     .completion_tokens = 0,
                     .cached_prompt_tokens = 0,
                 });
+                if (sl.canceled) {
+                    self.total_requests_cancelled += 1;
+                } else {
+                    self.total_requests_completed += 1;
+                }
                 self.allocator.free(sl.prompt_tokens);
                 sl.* = .{};
                 return true;
@@ -1167,6 +1191,7 @@ pub const PpCoordinator = struct {
         for (self.slots, 0..) |*sl, idx| {
             if (!sl.in_use or !sl.prefill_done or sl.decode_inflight) continue;
             if (sl.canceled) {
+                self.total_requests_cancelled += 1;
                 self.allocator.free(sl.prompt_tokens);
                 sl.* = .{};
                 did_work = true;
@@ -1219,6 +1244,8 @@ pub const PpCoordinator = struct {
         m.active_requests = active;
         m.total_prefill_tokens_computed = self.total_prefill_tokens;
         m.total_decode_steps = self.total_decode_steps;
+        m.total_requests_completed = self.total_requests_completed;
+        m.total_requests_cancelled = self.total_requests_cancelled;
         return m;
     }
 
