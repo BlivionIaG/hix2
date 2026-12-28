@@ -1061,6 +1061,41 @@ fn isPlain8TripletField(name: []const u8) bool {
         std.mem.endsWith(u8, name, ".hi2v7_uniform_cid");
 }
 
+fn hasAnyTensor(sf: *const st.SafetensorsFile, names: []const []const u8) bool {
+    for (names) |name| {
+        if (sf.getTensor(name) != null) return true;
+    }
+    return false;
+}
+
+/// Validates that `static.safetensors` contains the core base tensors required
+/// by the HI2 v7 Inkling loader (`embed`, `embed_norm`, final `norm`, `unembed`/`lm_head`).
+pub fn validateStaticBaseWeights(sf: *const st.SafetensorsFile) !void {
+    if (!hasAnyTensor(sf, &.{
+        "embed_tokens.weight",
+        "model.llm.embed.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.llm.embed.hi2v7_codes",
+        "embed_tokens.hi2v7_codes",
+    })) return error.MissingStaticBaseWeight;
+    if (!hasAnyTensor(sf, &.{
+        "embed_norm.weight",
+        "model.llm.embed_norm.weight",
+        "model.language_model.embed_tokens.embed_norm.weight",
+    })) return error.MissingStaticBaseWeight;
+    if (!hasAnyTensor(sf, &.{
+        "norm.weight",
+        "model.llm.norm.weight",
+        "model.language_model.norm.weight",
+    })) return error.MissingStaticBaseWeight;
+    if (!hasAnyTensor(sf, &.{
+        "lm_head.weight",
+        "model.llm.unembed.weight",
+        "model.llm.unembed.hi2v7_codes",
+        "lm_head.hi2v7_codes",
+    })) return error.MissingStaticBaseWeight;
+}
+
 /// Atomically packs a `qad_inkling2_run_v1` HI2 v7 checkpoint directory into a
 /// canonical 64B-aligned `.hix2pack`, preserving:
 /// - Dense text tensors from `static.safetensors`: pre-quantized `hi2v7` `plain8`
@@ -1107,9 +1142,10 @@ pub fn packQadInkling2RunAtomic(
 
     const static_path = try std.fmt.allocPrint(allocator, "{s}/static.safetensors", .{model_dir});
     defer allocator.free(static_path);
-    const has_static = fileExistsPath(allocator, static_path);
-    var static_sf: ?st.SafetensorsFile = if (has_static) try st.SafetensorsFile.open(allocator, static_path) else null;
+    if (!fileExistsPath(allocator, static_path)) return error.MissingStaticShard;
+    var static_sf: ?st.SafetensorsFile = try st.SafetensorsFile.open(allocator, static_path);
     defer if (static_sf) |*sf| sf.deinit();
+    try validateStaticBaseWeights(&static_sf.?);
 
     const vis_path = try std.fmt.allocPrint(allocator, "{s}/vision.safetensors", .{model_dir});
     defer allocator.free(vis_path);
@@ -1449,6 +1485,16 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
         .{ .name = "model.visual.backbone.layers.0.ls_2.gamma", .dtype = "BF16", .shape = &.{vd}, .data = std.mem.sliceAsBytes(v_vec_d) },
     });
 
+    const base_bf16 = [_]u8{ 0x80, 0x3F, 0x00, 0x40 };
+    const static_v7_p = try std.fmt.allocPrint(alloc, "{s}/static.safetensors", .{dir_v7});
+    defer alloc.free(static_v7_p);
+    try writeTestSafetensors(alloc, static_v7_p, &.{
+        .{ .name = "model.llm.embed.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+        .{ .name = "model.llm.embed_norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+        .{ .name = "model.llm.norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+        .{ .name = "model.llm.unembed.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+    });
+
     const mtp_data = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
     const mtp_p = try std.fmt.allocPrint(alloc, "{s}/mtp.safetensors", .{dir_v7});
     defer alloc.free(mtp_p);
@@ -1526,6 +1572,19 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
         .{ .name = "L0.moe.e0.w13.hi2v7_row_scale", .dtype = "F16", .shape = &.{rs_w13.len}, .data = std.mem.sliceAsBytes(rs_w13) },
         .{ .name = "L0.moe.e0.w2.hi2v7_codes", .dtype = "U32", .shape = &.{codes_w2.len}, .data = std.mem.sliceAsBytes(codes_w2) },
         .{ .name = "L0.moe.e0.w2.hi2v7_row_scale", .dtype = "F16", .shape = &.{rs_w2.len}, .data = std.mem.sliceAsBytes(rs_w2) },
+    });
+    const bad_static_p = try std.fmt.allocPrint(alloc, "{s}/static.safetensors", .{bad_vis_dir});
+    defer alloc.free(bad_static_p);
+    try std.testing.expectError(error.MissingStaticShard, packQadInkling2RunAtomic(alloc, bad_vis_dir, bad_vis_pack, &log_buf2.writer));
+    try writeTestSafetensors(alloc, bad_static_p, &.{
+        .{ .name = "model.llm.embed_norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+    });
+    try std.testing.expectError(error.MissingStaticBaseWeight, packQadInkling2RunAtomic(alloc, bad_vis_dir, bad_vis_pack, &log_buf2.writer));
+    try writeTestSafetensors(alloc, bad_static_p, &.{
+        .{ .name = "model.llm.embed.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+        .{ .name = "model.llm.embed_norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+        .{ .name = "model.llm.norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
+        .{ .name = "model.llm.unembed.weight", .dtype = "BF16", .shape = &.{2}, .data = &base_bf16 },
     });
     const bad_vis_p = try std.fmt.allocPrint(alloc, "{s}/vision.safetensors", .{bad_vis_dir});
     defer alloc.free(bad_vis_p);
@@ -1635,7 +1694,9 @@ test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head l
         .{ .name = "model.llm.layers.0.attn.wq_du.hi2v7_codes", .dtype = "U32", .shape = &.{q_codes.len}, .data = std.mem.sliceAsBytes(q_codes) },
         .{ .name = "model.llm.layers.0.attn.wq_du.hi2v7_row_scale", .dtype = "F32", .shape = &.{q_rs.len}, .data = std.mem.sliceAsBytes(q_rs) },
         .{ .name = "model.llm.layers.0.attn.wq_du.hi2v7_uniform_cid", .dtype = "U8", .shape = &.{1}, .data = &cid_p8 },
+        .{ .name = "model.llm.embed.weight", .dtype = "BF16", .shape = &.{2}, .data = &bf16_data },
         .{ .name = "model.llm.embed_norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &bf16_data },
+        .{ .name = "model.llm.norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &bf16_data },
         .{ .name = "model.llm.layers.0.attn.wk_dv.weight", .dtype = "BF16", .shape = &.{2}, .data = &bf16_data },
     });
 
