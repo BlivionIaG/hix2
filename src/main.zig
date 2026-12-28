@@ -1546,6 +1546,7 @@ test {
     _ = @import("spec/depth_controller.zig");
     _ = @import("spec/patch_table.zig");
     _ = @import("spec/driver.zig");
+    _ = @import("spec/dspine.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

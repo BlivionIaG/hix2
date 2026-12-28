@@ -1627,6 +1627,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, dflash2, solospec, or none on qwen4_moe)\n", .{});
         return error.UnsupportedSpeculator;
     }
+    if (c.speculator_mode == .dspine or c.speculator_mode == .dspine2) {
+        try out.print("Error: --speculator {s} GPU drafter runtime is not yet enabled on qwen4_moe (config/loader + HIX2-KIR zero-sync hooks are wired in src/spec/dspine.zig)\n", .{@tagName(c.speculator_mode)});
+        return error.UnsupportedSpeculator;
+    }
     if (c.speculator_mode == .mtp and !want_q4_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries and --mtp-model was not supplied\n", .{});
         return error.MissingMtpWeights;
