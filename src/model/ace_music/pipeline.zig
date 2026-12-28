@@ -235,11 +235,16 @@ pub const AceMusicPipeline = struct {
         duration_sec: f32,
     ) ![]f32 {
         if (latent_frames == 0) return Error.InvalidConfig;
+        _ = try self.cfg.latentFramesForDuration(duration_sec);
         const expected = std.math.mul(usize, self.cfg.latent_dim, latent_frames) catch return Error.InvalidConfig;
         if (latents.len != expected) return Error.BufferSizeMismatch;
-        const num_audio_frames: usize = @intFromFloat(@round(@as(f64, duration_sec) * @as(f64, @floatFromInt(self.cfg.sample_rate))));
+        const frames_f = @round(@as(f64, duration_sec) * @as(f64, @floatFromInt(self.cfg.sample_rate)));
+        const max_f: f64 = @floatFromInt(std.math.maxInt(usize));
+        if (!std.math.isFinite(frames_f) or frames_f < 0.0 or frames_f >= max_f) return Error.InvalidConfig;
+        const num_audio_frames: usize = @intFromFloat(frames_f);
         const channels: usize = self.cfg.audio_channels;
-        const pcm = try allocator.alloc(f32, num_audio_frames * channels);
+        const total_pcm = std.math.mul(usize, num_audio_frames, channels) catch return Error.InvalidConfig;
+        const pcm = try allocator.alloc(f32, total_pcm);
         errdefer allocator.free(pcm);
 
         const l_dim: usize = self.cfg.latent_dim;
@@ -404,4 +409,7 @@ test "AceMusicPipeline end-to-end synthetic WAV generation (Euler, Heun, CFG, de
     try std.testing.expect(delta > 1e-4);
 
     try std.testing.expectError(Error.InvalidConfig, pipe.latentsToPcmAlloc(allocator, &.{}, 0, 0.25));
+    try std.testing.expectError(cfg_mod.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, -1.0));
+    try std.testing.expectError(cfg_mod.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, std.math.nan(f32)));
+    try std.testing.expectError(cfg_mod.Error.InvalidAceMusicConfig, pipe.latentsToPcmAlloc(allocator, l_cfg1.latents, l_cfg1.latent_frames, pipe.cfg.max_duration_sec + 1.0));
 }
