@@ -1624,9 +1624,15 @@ pub const Qwen4Engine = struct {
                 .{ 0, 0 };
             const p2p_va: u64 = if (self.tp_group) |*tg| tg.state_vas[r] else 0;
 
-            const mega_k = if (is_fitq2)
-                (if (is_tp) rk.k.decode_megakernel_fitq2_tp else rk.k.decode_megakernel_fitq2)
-            else if (is_tp)
+            const mega_k = if (is_fitq2) blk_f2: {
+                const k = if (is_tp) rk.k.decode_megakernel_fitq2_tp else rk.k.decode_megakernel_fitq2;
+                if (k.symbol_ptr == 0) {
+                    std.log.warn("qwen4 fitq2 megakernel symbol missing from hsaco bundle; falling back to unfused decode", .{});
+                    self.deinitMegaWorkers(true);
+                    return;
+                }
+                break :blk_f2 k;
+            } else if (is_tp)
                 (if (is_v6)
                     (if (mega_prof) rk.k.decode_megakernel_v6_tp_prof else rk.k.decode_megakernel_v6_tp)
                 else
