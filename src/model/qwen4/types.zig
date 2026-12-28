@@ -1881,6 +1881,20 @@ pub const Qwen4ShardingPlan = struct {
         return max_blocks * k_align;
     }
 
+    pub const MoeShardBudget = struct {
+        inter_size: u32,
+        k_align: u32,
+        moe_ep: bool,
+    };
+
+    pub fn moeShardBudget(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig) MoeShardBudget {
+        return .{
+            .inter_size = mc.intermediate_size,
+            .k_align = self.inter_k_align,
+            .moe_ep = self.moe_ep,
+        };
+    }
+
     pub fn moeShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
         if (self.moe_ep) return .{ .off = 0, .len = mc.intermediate_size };
         return computeInterShard(mc.intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
@@ -2214,6 +2228,19 @@ pub fn computeWeightVramBytesTpExStage(
     hc_sharded: bool,
     stage_opt: ?pp_plan.StageSlice,
 ) usize {
+    return computeWeightVramBytesTpExStageWithMoeBudget(entries, n_routed_experts, offload_moe, tp_world, shard_qsa_kv, hc_sharded, stage_opt, null);
+}
+
+pub fn computeWeightVramBytesTpExStageWithMoeBudget(
+    entries: []const hix2pack.Hix2PackEntry,
+    n_routed_experts: u32,
+    offload_moe: bool,
+    tp_world: u32,
+    shard_qsa_kv: bool,
+    hc_sharded: bool,
+    stage_opt: ?pp_plan.StageSlice,
+    v7_moe_budget: ?Qwen4ShardingPlan.MoeShardBudget,
+) usize {
     const w: usize = @max(@as(usize, 1), @as(usize, tp_world));
     var vram_bytes: usize = 64 * 1024;
     for (entries) |ent| {
@@ -2248,7 +2275,19 @@ pub fn computeWeightVramBytesTpExStage(
                     @as(usize, n_routed_experts) * 2048 + 65536
                 else
                     131072;
-                const base_shard: usize = if (is_qsa_kv and w > 2)
+                const base_shard: usize = if (isV7ExpertBlobEntry(ent.name)) blk_v7: {
+                    if (v7_moe_budget) |mb| {
+                        if (mb.moe_ep) break :blk_v7 (raw_len + w - 1) / w;
+                        if (mb.inter_size > 0 and mb.k_align > 0 and (mb.inter_size % mb.k_align) == 0) {
+                            const max_len: u128 = Qwen4ShardingPlan.maxInterShardLen(mb.inter_size, @intCast(w), mb.k_align);
+                            const inter_u: u128 = mb.inter_size;
+                            break :blk_v7 @intCast((@as(u128, raw_len) * max_len + inter_u - 1) / inter_u);
+                        }
+                    }
+                    // Without explicit inter_size/k_align/moe_ep, reserve full blob to avoid
+                    // underestimating uneven aligned TP shards (e.g. TP=3, inter=640, align=64).
+                    break :blk_v7 raw_len;
+                } else if (is_qsa_kv and w > 2)
                     (raw_len + 1) / 2
                 else
                     (raw_len + w - 1) / w;
@@ -2994,13 +3033,24 @@ test "isEntryShardedForTpEx and computeWeightVramBytesTpExStage shard hi2v7 expe
         .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
         .{ .name = &n_w2, .dtype = .u8, .ndim = 1, .shape = .{ sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = sz },
     };
-    const b_tp1 = computeWeightVramBytesTpEx(&entries, 256, false, 1, false, false);
-    const b_tp2 = computeWeightVramBytesTpEx(&entries, 256, false, 2, false, false);
-    const b_tp4 = computeWeightVramBytesTpEx(&entries, 256, false, 4, false, false);
+    const b_tp1 = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 1, false, false, null, null);
+    const b_tp2 = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = false });
+    const b_tp4 = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 4, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = false });
     // Must shard by tp_world without charging the generic 128 KiB dense-proj overhead per expert.
     try t.expect(b_tp2 < b_tp1 - 900 * 1024);
     try t.expect(b_tp4 < b_tp2 - 450 * 1024);
     try t.expect(b_tp4 < 650 * 1024);
+
+    // Uneven aligned TP=3 without EP (inter=640, align=64 -> max shard = 256/640 = 40%, not 33.3%).
+    const b_tp3_uneven = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 3, false, false, null, .{ .inter_size = 640, .k_align = 64, .moe_ep = false });
+    const b_tp3_ep = computeWeightVramBytesTpExStageWithMoeBudget(&entries, 256, false, 3, false, false, null, .{ .inter_size = 640, .k_align = 64, .moe_ep = true });
+    const min_uneven_payload = 2 * ((@as(usize, sz) * 256 + 639) / 640);
+    try t.expect(b_tp3_uneven >= min_uneven_payload);
+    try t.expect(b_tp3_uneven > b_tp3_ep + 100 * 1024);
+
+    // Null budget stays conservative (full raw_len) to prevent accidental OOM in legacy callers.
+    const b_tp3_null = computeWeightVramBytesTpExStage(&entries, 256, false, 3, false, false, null);
+    try t.expect(b_tp3_null >= 2 * sz);
 }
 
 test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {

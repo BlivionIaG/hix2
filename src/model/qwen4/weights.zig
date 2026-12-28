@@ -163,14 +163,14 @@ pub fn readPackVramInfoEx(
     } else 0;
     const min_moe_top_k: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(@max(mc.n_routed_experts, 1))), @as(u64, @intCast(mc.allocMoeTopk()))));
     const min_moe_pool_bytes: u64 = min_moe_pool_per_slot_bytes * min_moe_top_k;
-    const full_no_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes;
-    const off_no_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false) + vis_bytes + hc_i8_bytes;
+    const full_no_hc = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, false, null, sh.moeShardBudget(&mc)) + vis_bytes + hc_i8_bytes;
+    const off_no_hc = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv, false, null, sh.moeShardBudget(&mc)) + vis_bytes + hc_i8_bytes;
     const sh_hc = try types.Qwen4ShardingPlan.initWithOptions(&mc, w, 0, .{
         .allow_hc_shard = true,
         .allow_moe_ep = false,
     });
     const hc_shard_savings: u64 = if (sh_hc.hc_sharded) blk_hs: {
-        const full_hc = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, w, sh_hc.shard_qsa_kv, true) + vis_bytes + computeHcI8Overhead(&mc, sh_hc);
+        const full_hc = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, false, w, sh_hc.shard_qsa_kv, true, null, sh_hc.moeShardBudget(&mc)) + vis_bytes + computeHcI8Overhead(&mc, sh_hc);
         break :blk_hs full_no_hc -| full_hc;
     } else 0;
     return .{
@@ -207,7 +207,7 @@ pub fn estimateStageWeightsVramBytes(
         .allow_moe_ep = false,
     });
     const embed_vram_bytes: u64 = if (stage.has_embed and host_embed) types.computeEmbedVramBytes(stream.entries) else 0;
-    const base_vram_bytes: u64 = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, sh.hc_sharded, stage) +|
+    const base_vram_bytes: u64 = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv, sh.hc_sharded, stage, sh.moeShardBudget(mc)) +|
         computeHcI8OverheadForLayers(mc, sh, @intCast(stage.layerCount()));
     return base_vram_bytes -| embed_vram_bytes;
 }
@@ -432,7 +432,7 @@ pub fn estimateServingVramFromPackTpEx(
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const offload_moe = (moe_offload_vram_mb > 0);
     const vis_bytes = visionVramBytes(&mc, !no_vision and stream.getEntry("vis.patch_w") != null);
-    const w_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv, false) +
+    const w_bytes = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv, false, null, sh.moeShardBudget(&mc)) +
         vis_bytes +
         computeHcI8Overhead(&mc, sh) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
@@ -3476,8 +3476,8 @@ pub const Qwen4Weights = struct {
                 pager_cfg_plan,
             );
         }
-        const full_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
-        const off_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+        const full_w = types.computeWeightVramBytesTpExStageWithMoeBudget(sref.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded, null, sh.moeShardBudget(mc));
+        const off_w = types.computeWeightVramBytesTpExStageWithMoeBudget(sref.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded, null, sh.moeShardBudget(mc));
         const tot_exp = full_w -| off_w;
         const non_inc = pager_cfg_plan.resolveNonInclusive();
         const vram_cap_bytes = @as(u64, pager_cfg_plan.vram_budget_mb) * 1024 * 1024;
@@ -3744,7 +3744,7 @@ pub const Qwen4Weights = struct {
             (cfg.mtp_model_path != null or has_mtp_pack);
 
         const embed_vram_bytes: usize = if (stage.has_embed and cfg.host_embed) @intCast(types.computeEmbedVramBytes(stream.entries)) else 0;
-        const base_vram_bytes = types.computeWeightVramBytesTpExStage(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded, cfg.stage) +
+        const base_vram_bytes = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded, cfg.stage, sh.moeShardBudget(&mc)) +
             computeHcI8OverheadForLayers(&mc, sh, @intCast(stage.layerCount())) +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
         const vram_bytes = base_vram_bytes -| embed_vram_bytes;
