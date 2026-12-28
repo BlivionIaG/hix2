@@ -3893,7 +3893,7 @@ pub const Runner = struct {
                 const pp_wait_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
                 for (self.ranks, 0..) |*rk, r| {
                     const ch_in = self.pp_in[r].?;
-                    try ch_in.submitWaitRecv(rk.q, pp_seq_cur, rk.scratch.streams.va, streams_bytes, pp_wait_opts);
+                    try ch_in.submitWaitRecvOn(self.device, rk.q, pp_seq_cur, rk.scratch.streams.va, streams_bytes, pp_wait_opts);
                 }
             } else {
                 if (w > 1) {
@@ -4683,7 +4683,7 @@ pub const Runner = struct {
             for (self.ranks, 0..) |*rk, r| {
                 const ch_out = self.pp_out[r].?;
                 if (ch_out.peer_mapped) {
-                    try ch_out.submitPushAct(rk.q, pp_seq_cur, rk.scratch.streams.va, streams_bytes, pp_push_opts);
+                    try ch_out.submitPushActOn(self.device, rk.q, pp_seq_cur, rk.scratch.streams.va, streams_bytes, pp_push_opts);
                 } else {
                     any_host_bounce = true;
                 }
@@ -4698,7 +4698,7 @@ pub const Runner = struct {
                 for (self.ranks, 0..) |*rk, r| {
                     const ch_out = self.pp_out[r].?;
                     if (!ch_out.peer_mapped) {
-                        try ch_out.copyViaHostStaging(pp_seq_cur, rk.arena_scratch.buf, rk.scratch.streams.offset, streams_bytes);
+                        try ch_out.copyViaHostStagingOn(self.device, pp_seq_cur, rk.arena_scratch.buf, rk.scratch.streams.offset, streams_bytes);
                     }
                 }
             }
@@ -4731,6 +4731,14 @@ pub const Runner = struct {
         if (active_graph_ent) |ent| {
             try self.finishAndReplayGraph(ent, eff_capture_sink.?, opt_steer);
             active_graph_ent = null;
+        }
+        // Final PP stage must verify incoming activation handoff did not time out/abort
+        // before any caller reads logits or samples a token from stale buffers.
+        if (is_pp_partial and !pp_stage.has_embed) {
+            try self.syncAll();
+            for (0..w) |r| {
+                try self.pp_in[r].?.checkWaitTimeout(pp_seq_cur);
+            }
         }
         if (!use_split_graph and !want_logits and self.ranks[0].w.expert_pager != null) {
             try self.syncAll();
