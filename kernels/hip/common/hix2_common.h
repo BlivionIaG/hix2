@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "hix2_rdna.h"
+#include "hix2_kir_mall.h"
 #include "hix2_kir_math.h"
 #include "hix2_kir_reduce.h"
 
@@ -257,8 +258,12 @@ __device__ __forceinline__ void hix2_store_nt_f4(float* p, float a, float b, flo
 }
 
 __device__ __forceinline__ uint4 hix2_load_uint4_slc(const uint4* __restrict__ p, uint32_t use_slc) {
-    G_CPTR(uint4) gp = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<uint64_t>(p));
-    return (use_slc != 0u) ? hix2_kir::load_uint4<true>(gp) : hix2_kir::load_uint4<false>(gp);
+    if (use_slc != 0u) {
+        const v4u32 v = hix2_kir::kir_load_u32x4_slc(
+            reinterpret_cast<G_CPTR(v4u32)>(reinterpret_cast<uint64_t>(p)));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+    return *reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<uint64_t>(p));
 }
 
 #if defined(HIX2_RDNA)
@@ -271,7 +276,11 @@ __device__ __forceinline__ void hix2_store_nt_f4(G_PTR(float) p, float a, float 
 }
 
 __device__ __forceinline__ uint4 hix2_load_uint4_slc(G_CPTR(uint4) __restrict__ p, uint32_t use_slc) {
-    return (use_slc != 0u) ? hix2_kir::load_uint4<true>(p) : hix2_kir::load_uint4<false>(p);
+    if (use_slc != 0u) {
+        const v4u32 v = hix2_kir::kir_load_u32x4_slc(reinterpret_cast<G_CPTR(v4u32)>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+    return *p;
 }
 #endif
 
