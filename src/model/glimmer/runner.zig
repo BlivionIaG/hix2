@@ -2427,7 +2427,7 @@ pub const Runner = struct {
             pos_start + m_tokens;
         const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, false);
         const can_graph = !is_pp_partial and is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
-        const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
+        const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode and !is_pp_partial) .strict_zero_eager else .allow_eager_fallback;
 
         if (is_decode_step) {
             var sink = try aql_graph.GraphCaptureSink.init(mode, can_graph);
