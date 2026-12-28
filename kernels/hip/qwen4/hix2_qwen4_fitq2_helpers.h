@@ -164,7 +164,7 @@ __device__ __forceinline__ void qwen4_fitq2_fused_m3_m4_row(
     }
 }
 
-template <uint32_t CodeId, uint32_t MaxM, bool IdentityRows = false>
+template <uint32_t CodeId, uint32_t MaxM, bool IdentityRows = false, uint32_t OutAccStride = 1u>
 __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
     G_CPTR(Hix2FitqDesc) desc,
     uint32_t code,
@@ -302,7 +302,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
 
     if (s_splits > 1u && out_acc != nullptr) {
         #pragma unroll
-        for (uint32_t m = 0u; m < MaxM; ++m) out_acc[m] = acc_f32[m];
+        for (uint32_t m = 0u; m < MaxM; ++m) out_acc[m * OutAccStride] = acc_f32[m];
     } else {
         const float s_row = eff_scale_p[col];
         uint32_t out_stride_v = out_stride;
@@ -339,7 +339,9 @@ __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
     uint32_t out_stride,
     uint64_t out_off,
     bool out_f32,
-    uint32_t lane) {
+    uint32_t lane,
+    uint32_t row_part = 0u,
+    uint32_t row_splits = 1u) {
     constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
     constexpr uint64_t kPackMask = (1ull << kPackBits) - 1ull;
     const uint32_t r_total = desc->r_total;
@@ -366,8 +368,11 @@ __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
     asm volatile("" : "+v"(k_tiles_v), "+v"(xsc_stride_v), "+v"(out_stride_v));
 
     constexpr uint32_t kRowPairs = (IdentityRows && MaxM > 6u) ? 1u : 2u;
+    uint32_t rr_start = row_part * kRowPairs;
+    uint32_t rr_step = row_splits * kRowPairs;
+    asm volatile("" : "+v"(rr_start), "+v"(rr_step));
     #pragma unroll 1
-    for (uint32_t rr0 = 0u; rr0 < 8u; rr0 += kRowPairs) {
+    for (uint32_t rr0 = rr_start; rr0 < 8u; rr0 += rr_step) {
         float acc_f32[kRowPairs][MaxM];
         #pragma unroll
         for (uint32_t j = 0u; j < kRowPairs; ++j) {
@@ -491,6 +496,110 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
         } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4HiId>(code)) {
             qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, MaxM, IdentityRows>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
+        }
+    }
+}
+
+// Same-CTA Split-K dispatcher for FITQ 2.0 sliced megakernels (gdn_qkv/z, qsa_q/k/v, o_proj, lm_head).
+// Writes partials directly into caller-provided tile_f32[kQwen4MegaWaves][MaxM][32] LDS (zero extra VGPRs, 1 barrier).
+// Use StaticSplits=0 for adaptive 8/4/2/1, StaticSplits=4 or 8 to keep GDN/QSA slices compact (<128 KiB, 0 s_getpc).
+template <uint32_t MaxM, bool IdentityRows = true, bool AllowPlain8 = true, uint32_t StaticSplits = 0u, typename Fn>
+__device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
+    float (*tile_f32)[MaxM][32],
+    uint32_t tot_tasks,
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t wave,
+    uint32_t lane,
+    Fn&& resolve_m_task) {
+    const uint32_t tot_halves = tot_tasks * 2u;
+    const uint32_t s_shift = (StaticSplits == 8u) ? 3u
+        : ((StaticSplits == 4u) ? 2u
+        : ((tot_halves <= mega_ctas) ? 3u
+        : ((tot_halves <= mega_ctas * 2u) ? 2u
+        : ((tot_halves <= mega_ctas * 4u) ? 1u : 0u))));
+    const uint32_t s_splits = (StaticSplits > 0u) ? StaticSplits : (1u << s_shift);
+    const uint32_t tasks_per_cta = (StaticSplits > 0u)
+        ? (static_cast<uint32_t>(kQwen4MegaWaves) / StaticSplits)
+        : (static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift);
+    const uint32_t sk_part = wave & (s_splits - 1u);
+    const uint32_t cta_stride = mega_ctas * tasks_per_cta;
+    const uint32_t n_iters = (tot_halves + cta_stride - 1u) / cta_stride;
+    constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
+    constexpr uint64_t kPackMask = (1ull << kPackBits) - 1ull;
+
+    #pragma unroll 1
+    for (uint32_t it_k = 0u; it_k < n_iters; ++it_k) {
+        const uint32_t gh = (it_k * mega_ctas + cta) * tasks_per_cta + (wave >> s_shift);
+        const bool active_gh = (gh < tot_halves);
+        bool do_red = false;
+        if (active_gh) {
+            const uint32_t unit = gh >> 1;
+            const uint32_t half = gh & 1u;
+            uint64_t d_va = 0ull, xi8 = 0ull, xsc = 0ull, ova = 0ull, ooff = 0ull, xrp = 0ull, orp = 0ull;
+            uint32_t blk = 0u, ostride = 0u, m_act = 0u;
+            bool f32 = false;
+            resolve_m_task(unit, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
+            G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
+            const uint32_t code = desc->code;
+            if (AllowPlain8 && code == HIX2_FITQ_CODE_V2_PLAIN8) {
+                qwen4_fitq2_plain8_gemm_wave_m<MaxM, IdentityRows>(
+                    desc, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
+                    sk_part, s_splits);
+            } else {
+                float* my_acc = (StaticSplits > 1u || s_shift > 0u) ? &tile_f32[wave][0][lane] : nullptr;
+                if (code == HIX2_FITQ_CODE_FQ6) {
+                    qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows, 32u>(
+                        desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
+                        nullptr, 0u, sk_part, s_splits, my_acc, nullptr);
+                } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
+                    qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows, 32u>(
+                        desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
+                        nullptr, 0u, sk_part, s_splits, my_acc, nullptr);
+                } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4HiId>(code)) {
+                    qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, MaxM, IdentityRows, 32u>(
+                        desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
+                        nullptr, 0u, sk_part, s_splits, my_acc, nullptr);
+                }
+                do_red = ((StaticSplits > 1u || s_shift > 0u) && sk_part == 0u);
+            }
+        }
+        if (StaticSplits > 1u || s_shift > 0u) {
+            __syncthreads();
+            if (do_red) {
+                const uint32_t unit = gh >> 1;
+                const uint32_t half = gh & 1u;
+                uint64_t d_va = 0ull, xi8 = 0ull, xsc = 0ull, ova = 0ull, ooff = 0ull, xrp = 0ull, orp = 0ull;
+                uint32_t blk = 0u, ostride = 0u, m_act = 0u;
+                bool f32 = false;
+                resolve_m_task(unit, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
+                G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
+                const uint32_t col = blk * 64u + half * 32u + lane;
+                if (col < desc->r_total) {
+                    const float s_row = reinterpret_cast<G_CPTR(float)>(desc->eff_scale_va)[col];
+                    const uint32_t grp_base = wave & ~(s_splits - 1u);
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < MaxM; ++m) {
+                        if (m < m_act) {
+                            float sum = 0.0f;
+                            for (uint32_t p = 0u; p < s_splits; ++p) {
+                                sum += tile_f32[grp_base + p][m][lane];
+                            }
+                            const uint32_t orow = IdentityRows
+                                ? m
+                                : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
+                            const uint64_t dst_i = static_cast<uint64_t>(orow) * ostride + ooff + col;
+                            const float prod = sum * s_row;
+                            if (f32) {
+                                reinterpret_cast<G_PTR(float)>(ova)[dst_i] = prod;
+                            } else {
+                                reinterpret_cast<G_PTR(uint16_t)>(ova)[dst_i] = hix2_f2h_bits(prod);
+                            }
+                        }
+                    }
+                }
+            }
+            if (it_k + 1u < n_iters) __syncthreads();
         }
     }
 }

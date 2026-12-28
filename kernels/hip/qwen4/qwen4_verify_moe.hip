@@ -867,11 +867,14 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                 const uint32_t code = desc->code;
                                 col = blk * 64u + half * 32u + lane;
                                 if (!is_grouped && code == HIX2_FITQ_CODE_V2_PLAIN8) {
-                                    if (sk_part == 0u) {
-                                        qwen4_fitq2_plain8_gemm_wave_m<MaxM, false>(
-                                            desc, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
-                                            s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane);
-                                    }
+                                    const uint32_t rp = sk_part;
+                                    const uint32_t rs = s_splits;
+                                    uint32_t rpack = rp | (rs << 4);
+                                    asm volatile("" : "+v"(rpack));
+                                    qwen4_fitq2_plain8_gemm_wave_m<MaxM, false>(
+                                        desc, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                        s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane,
+                                        rpack & 0xFu, rpack >> 4);
                                 } else {
                                     if (code == HIX2_FITQ_CODE_FQ6) {
                                         qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, false>(
@@ -1085,7 +1088,12 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             const bool rshg = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_sh_gate_descs_va) > 1u);
             const bool rshu = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_sh_up_descs_va) > 1u);
             const bool fuse_m3_m4 = IS_FITQ2
-                ? false // Gated pending isolated FITQ2 w13/shared fusion parity verification.
+                ? (((inter & 127u) == 0u) && ((sh_inter & 127u) == 0u) &&
+                   (!rw13 || qdesc_rot_out<true, true>(lay->moe_w13_descs_va) == 128u) &&
+                   (!rshg || qdesc_rot_out<true, true>(lay->moe_sh_gate_descs_va) == 128u) &&
+                   (!rshu || qdesc_rot_out<true, true>(lay->moe_sh_up_descs_va) == 128u) &&
+                   (qdesc_rot_in<true, true>(lay->moe_w2_descs_va) <= 128u) &&
+                   (qdesc_rot_in<true, true>(lay->moe_sh_down_descs_va) <= 128u))
                 : (((inter & 127u) == 0u) && (inter <= 4096u) &&
                    (qdesc_rot_in<true>(lay->moe_w2_descs_va) == 128u) &&
                    ((sh_inter & 127u) == 0u) && (sh_inter <= 4096u) &&
@@ -1314,9 +1322,12 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
 
             const bool rw2 = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_w2_descs_va) > 1u);
             const bool rshd = (qdesc_rot_out<true, IS_FITQ2>(lay->moe_sh_down_descs_va) > 1u);
-            const bool fuse_m6_m7 = (!IS_FITQ2) && (rw2 || rshd) && ((H & 127u) == 0u) &&
+            const bool fuse_m6_m7 = (rw2 || rshd) && ((H & 127u) == 0u) &&
                 (top_k <= 16u) && (m_tokens <= kMoeMaxM) &&
-                (((st->sh_out_va | st->r_out_va | st->sub_out_va) & 15ull) == 0ull);
+                (((st->sh_out_va | st->r_out_va | st->sub_out_va) & 15ull) == 0ull) &&
+                (!IS_FITQ2 ||
+                 ((!rw2 || qdesc_rot_out<true, true>(lay->moe_w2_descs_va) == 128u) &&
+                  (!rshd || qdesc_rot_out<true, true>(lay->moe_sh_down_descs_va) == 128u)));
             if (!fuse_m6_m7 && (rw2 || rshd)) {
                 const uint32_t tiles_p = H >> 7;
                 const uint32_t n_act_p = rw2 ? (is_moe_ep ? hix2_uniform_u32<false>(s_meta.ep_cnt) : pairs) : 0u;

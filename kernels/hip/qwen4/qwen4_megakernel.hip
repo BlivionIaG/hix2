@@ -9446,8 +9446,29 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     };
                     if constexpr (IS_FITQ2) {
 #if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
-                        qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, SplitSlice>(
-                            tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                        if constexpr (SplitSlice && SliceKind == kSliceGdn) {
+                            if (uniform_u32(s_loop.v6.site) == 0u || uniform_u32(s_loop.v6.site) == 2u) {
+                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 4u>(
+                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                            } else {
+                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                            }
+                        } else if constexpr (SplitSlice && SliceKind == kSliceQsa) {
+                            if (uniform_u32(s_loop.v6.site) == 1u || uniform_u32(s_loop.v6.site) == 2u) {
+                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 4u>(
+                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                            } else {
+                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                            }
+                        } else if constexpr (SplitSlice) {
+                            qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                                tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                        } else {
+                            qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, false>(
+                                tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                        }
 #endif
                     } else if constexpr (IS_V6) {
                         const uint32_t g_flags = uniform_u32(s_loop.v6.flags);
