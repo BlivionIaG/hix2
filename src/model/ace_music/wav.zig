@@ -66,7 +66,9 @@ pub fn writeWavAlloc(
     if (samples.len % channels != 0) return Error.BufferSizeMismatch;
 
     const bps = format.bytesPerSample();
-    const block_align: u16 = @intCast(@as(usize, channels) * bps);
+    const block_align_usize: usize = @as(usize, channels) * bps;
+    if (block_align_usize > std.math.maxInt(u16)) return Error.InvalidWavFormat;
+    const block_align: u16 = @intCast(block_align_usize);
     const byte_rate: u32 = std.math.mul(u32, sample_rate, block_align) catch return Error.InvalidWavFormat;
     const data_len: usize = std.math.mul(usize, samples.len, bps) catch return Error.InvalidWavFormat;
     if (data_len > std.math.maxInt(u32) - 36) return Error.InvalidWavFormat;
@@ -294,4 +296,7 @@ test "parseWav rejects overflowing block_align for >32767 PCM16 / >16383 F32 cha
     defer allocator.free(f32w);
     std.mem.writeInt(u16, f32w[22..24], 20_000, .little);
     try std.testing.expectError(Error.InvalidWavHeader, parseWav(f32w));
+
+    try std.testing.expectError(Error.InvalidWavFormat, writeWavAlloc(allocator, &.{}, 16_000, 40_000, .pcm16));
+    try std.testing.expectError(Error.InvalidWavFormat, writeWavAlloc(allocator, &.{}, 16_000, 20_000, .f32));
 }

@@ -234,6 +234,7 @@ pub const AceMusicPipeline = struct {
         latent_frames: usize,
         duration_sec: f32,
     ) ![]f32 {
+        if (latent_frames == 0) return Error.InvalidConfig;
         const expected = std.math.mul(usize, self.cfg.latent_dim, latent_frames) catch return Error.InvalidConfig;
         if (latents.len != expected) return Error.BufferSizeMismatch;
         const num_audio_frames: usize = @intFromFloat(@round(@as(f64, duration_sec) * @as(f64, @floatFromInt(self.cfg.sample_rate))));
@@ -401,4 +402,6 @@ test "AceMusicPipeline end-to-end synthetic WAV generation (Euler, Heun, CFG, de
     var delta: f32 = 0.0;
     for (l_cfg1.latents, l_cfg3.latents) |a, b| delta += @abs(a - b);
     try std.testing.expect(delta > 1e-4);
+
+    try std.testing.expectError(Error.InvalidConfig, pipe.latentsToPcmAlloc(allocator, &.{}, 0, 0.25));
 }

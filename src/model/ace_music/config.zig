@@ -99,72 +99,39 @@ pub const AceMusicConfig = struct {
         const obj = parsed.value.object;
 
         if (obj.get("model_type")) |mt| {
-            if (mt == .string) {
-                const ok = std.mem.eql(u8, mt.string, "ace_music_v1_flash") or
-                    std.mem.eql(u8, mt.string, "ace_music") or
-                    std.mem.eql(u8, mt.string, "ace_step");
-                if (!ok) return Error.UnsupportedModelArchitecture;
-            }
+            if (mt != .string) return Error.InvalidConfigJson;
+            const ok = std.mem.eql(u8, mt.string, "ace_music_v1_flash") or
+                std.mem.eql(u8, mt.string, "ace_music") or
+                std.mem.eql(u8, mt.string, "ace_step");
+            if (!ok) return Error.UnsupportedModelArchitecture;
         }
 
         var cfg = AceMusicConfig{};
-        if (obj.get("sample_rate")) |v| if (jsonU32(v)) |x| {
-            cfg.sample_rate = x;
-        };
-        if (obj.get("audio_channels")) |v| if (jsonU32(v)) |x| {
-            cfg.audio_channels = x;
-        };
-        if (obj.get("latent_dim")) |v| if (jsonU32(v)) |x| {
-            cfg.latent_dim = x;
-        };
-        if (obj.get("latent_downsample_factor")) |v| if (jsonU32(v)) |x| {
-            cfg.latent_downsample_factor = x;
-        };
-        if (obj.get("hidden_size")) |v| if (jsonU32(v)) |x| {
-            cfg.hidden_size = x;
-        };
-        if (obj.get("num_hidden_layers")) |v| if (jsonU32(v)) |x| {
-            cfg.num_hidden_layers = x;
-        };
-        if (obj.get("num_attention_heads")) |v| if (jsonU32(v)) |x| {
-            cfg.num_attention_heads = x;
-        };
-        if (obj.get("head_dim")) |v| if (jsonU32(v)) |x| {
-            cfg.head_dim = x;
-        };
-        if (obj.get("intermediate_size")) |v| if (jsonU32(v)) |x| {
-            cfg.intermediate_size = x;
-        };
-        if (obj.get("patch_size")) |v| if (jsonU32(v)) |x| {
-            cfg.patch_size = x;
-        };
-        if (obj.get("text_embed_dim")) |v| if (jsonU32(v)) |x| {
-            cfg.text_embed_dim = x;
-        };
-        if (obj.get("max_duration_sec")) |v| if (jsonF32(v)) |x| {
-            cfg.max_duration_sec = x;
-        };
-        if (obj.get("guidance_scale")) |v| if (jsonF32(v)) |x| {
-            cfg.guidance_scale = x;
-        };
-        if (obj.get("num_inference_steps")) |v| if (jsonU32(v)) |x| {
-            cfg.num_inference_steps = x;
-        };
-        if (obj.get("flow_shift")) |v| if (jsonF32(v)) |x| {
-            cfg.flow_shift = x;
-        };
-        if (obj.get("rope_theta")) |v| if (jsonF32(v)) |x| {
-            cfg.rope_theta = x;
-        };
-        if (obj.get("norm_eps")) |v| if (jsonF32(v)) |x| {
-            cfg.norm_eps = x;
-        };
-        if (obj.get("qk_norm")) |v| if (v == .bool) {
+        if (obj.get("sample_rate")) |v| cfg.sample_rate = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("audio_channels")) |v| cfg.audio_channels = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("latent_dim")) |v| cfg.latent_dim = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("latent_downsample_factor")) |v| cfg.latent_downsample_factor = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("hidden_size")) |v| cfg.hidden_size = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("num_hidden_layers")) |v| cfg.num_hidden_layers = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("num_attention_heads")) |v| cfg.num_attention_heads = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("head_dim")) |v| cfg.head_dim = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("intermediate_size")) |v| cfg.intermediate_size = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("patch_size")) |v| cfg.patch_size = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("text_embed_dim")) |v| cfg.text_embed_dim = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("max_duration_sec")) |v| cfg.max_duration_sec = jsonF32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("guidance_scale")) |v| cfg.guidance_scale = jsonF32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("num_inference_steps")) |v| cfg.num_inference_steps = jsonU32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("flow_shift")) |v| cfg.flow_shift = jsonF32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("rope_theta")) |v| cfg.rope_theta = jsonF32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("norm_eps")) |v| cfg.norm_eps = jsonF32(v) orelse return Error.InvalidConfigJson;
+        if (obj.get("qk_norm")) |v| {
+            if (v != .bool) return Error.InvalidConfigJson;
             cfg.qk_norm = v.bool;
-        };
-        if (obj.get("mlp_swiglu")) |v| if (v == .bool) {
+        }
+        if (obj.get("mlp_swiglu")) |v| {
+            if (v != .bool) return Error.InvalidConfigJson;
             cfg.mlp_swiglu = v.bool;
-        };
+        }
 
         try cfg.validate();
         return cfg;
@@ -243,4 +210,8 @@ test "AceMusicConfig rejects invalid architecture and parameter combinations" {
     );
     const cfg = AceMusicConfig{ .max_duration_sec = 10.0 };
     try std.testing.expectError(Error.InvalidAceMusicConfig, cfg.latentFramesForDuration(11.0));
+    try std.testing.expectError(Error.InvalidConfigJson, AceMusicConfig.parseFromJson(allocator, "{\"sample_rate\":\"48000\"}"));
+    try std.testing.expectError(Error.InvalidConfigJson, AceMusicConfig.parseFromJson(allocator, "{\"flow_shift\":true}"));
+    try std.testing.expectError(Error.InvalidConfigJson, AceMusicConfig.parseFromJson(allocator, "{\"qk_norm\":1}"));
+    try std.testing.expectError(Error.InvalidConfigJson, AceMusicConfig.parseFromJson(allocator, "{\"model_type\":42}"));
 }

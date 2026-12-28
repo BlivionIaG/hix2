@@ -481,7 +481,9 @@ pub fn encodeAudioWavAlloc(
         .pcm_f32le_wav => 3,
     };
     const bits: u16 = @intCast(bps * 8);
-    const block_align: u16 = @intCast(@as(usize, channels) * bps);
+    const block_align_usize: usize = @as(usize, channels) * bps;
+    if (block_align_usize > std.math.maxInt(u16)) return Error.InvalidAudioFormat;
+    const block_align: u16 = @intCast(block_align_usize);
     const byte_rate: u32 = std.math.mul(u32, sample_rate, block_align) catch return Error.InvalidAudioFormat;
     const data_len: usize = std.math.mul(usize, samples.len, bps) catch return Error.InvalidAudioFormat;
     if (data_len > std.math.maxInt(u32) - 36) return Error.InvalidAudioFormat;
@@ -699,4 +701,6 @@ test "encodeAudioWavAlloc PCM16 and IEEE-F32 header and NaN guard" {
 
     const bad = [_]f32{ 0.0, std.math.inf(f32) };
     try std.testing.expectError(Error.NonFiniteSample, encodeAudioWavAlloc(allocator, &bad, 48_000, 2, .pcm_s16le_wav));
+    try std.testing.expectError(Error.InvalidAudioFormat, encodeAudioWavAlloc(allocator, &.{}, 48_000, 40_000, .pcm_s16le_wav));
+    try std.testing.expectError(Error.InvalidAudioFormat, encodeAudioWavAlloc(allocator, &.{}, 48_000, 20_000, .pcm_f32le_wav));
 }
