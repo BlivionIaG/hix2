@@ -1103,8 +1103,10 @@ pub const PpCoordinator = struct {
                 const start = sl.prefill_cursor;
                 const mixed_cap: u32 = if (self.cfg.mixed_micro_chunk > 0)
                     @min(self.cfg.mixed_micro_chunk, req_chunk)
+                else if (self.plan.pp_world <= 2)
+                    @min(DEFAULT_MIXED_MICRO_CHUNK, req_chunk)
                 else
-                    @min(DEFAULT_MIXED_MICRO_CHUNK, req_chunk);
+                    req_chunk;
                 const chunk_len = @min(mixed_cap, prompt_len - start);
                 const end = start + chunk_len;
                 const is_last = (end == prompt_len);
@@ -1860,4 +1862,32 @@ test "PpCoordinator caps mixed-step prefill chunks to protect decode ITL" {
     try t.expectEqual(@as(usize, 128), mocks[0].max_chunk_slot1);
     try t.expectEqual(@as(usize, 4), mocks[0].chunks_slot1);
     try t.expectEqual(@as(usize, 512), mocks[0].pos_by_slot[1]);
+
+    // PP=4 keeps full 512-token mixed chunks by default (avoids 4x stage-drain bubble regression).
+    const plan4 = try validateAndPlan(40, 1, 4, &gpus, .{}, null);
+    var mocks4: [4]SizeMock = .{ .{ .io = io }, .{ .io = io }, .{ .io = io }, .{ .io = io } };
+    var handles4 = [_]StageHandle{ mocks4[0].handle(), mocks4[1].handle(), mocks4[2].handle(), mocks4[3].handle() };
+    const coord4 = try PpCoordinator.init(alloc, io, plan4, &handles4, null, .{
+        .max_chunk = 512,
+        .micro_chunk = 512,
+        .max_active_seqs = 2,
+        .owns_stages = true,
+        .owns_mesh = false,
+    });
+    defer coord4.deinit();
+    _ = try coord4.enqueue(&dec_prompt, &.{}, .{ .max_tokens = 4 }, null);
+    try t.expect(try coord4.step());
+    {
+        const d = try coord4.takeDeltas(alloc);
+        defer alloc.free(d);
+    }
+    _ = try coord4.enqueue(&pf_prompt, &.{}, .{ .max_tokens = 1 }, null);
+    iters = 0;
+    while (mocks4[0].pos_by_slot[1] < 512 and iters < 8) : (iters += 1) {
+        try t.expect(try coord4.step());
+        const d = try coord4.takeDeltas(alloc);
+        defer alloc.free(d);
+    }
+    try t.expectEqual(@as(usize, 512), mocks4[0].max_chunk_slot1);
+    try t.expectEqual(@as(usize, 1), mocks4[0].chunks_slot1);
 }
