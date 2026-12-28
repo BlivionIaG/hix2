@@ -4709,6 +4709,10 @@ fn computeInkling2ExtraScratch(mc: model_config.ModelConfig, tp_world: u32, avai
     return if (extra_req > 0 and extra_req <= avail_budget / 8) extra_req else res_slack;
 }
 
+pub fn validateInkling2SpeculatorMode(mode: continuous_batch.SpeculatorMode) !void {
+    if (mode == .dspine or mode == .dspine2) return error.UnsupportedSpeculator;
+}
+
 pub fn resolveInkling2ServeSpeculatorMode(
     requested: continuous_batch.SpeculatorMode,
     enforce_zero_eager_decode: bool,
@@ -5048,6 +5052,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
         return error.InvalidArgs;
     }
+    validateInkling2SpeculatorMode(c.speculator_mode) catch {
+        try out.print("Error: --speculator {s} is not yet supported on Inkling-2-Mini (use auto, dspark, or none)\n", .{@tagName(c.speculator_mode)});
+        return error.UnsupportedSpeculator;
+    };
     const effective_spec_mode = resolveInkling2ServeSpeculatorMode(c.speculator_mode, true);
     if (c.speculator_mode == .solospec) {
         const ss_dir = c.solospec_adapter_spec orelse {
@@ -6860,6 +6868,11 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.auto, true));
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.dspark, true));
     try std.testing.expectEqual(continuous_batch.SpeculatorMode.auto, resolveInkling2ServeSpeculatorMode(.auto, false));
+    try validateInkling2SpeculatorMode(.auto);
+    try validateInkling2SpeculatorMode(.dspark);
+    try validateInkling2SpeculatorMode(.none);
+    try std.testing.expectError(error.UnsupportedSpeculator, validateInkling2SpeculatorMode(.dspine));
+    try std.testing.expectError(error.UnsupportedSpeculator, validateInkling2SpeculatorMode(.dspine2));
 }
 
 test "deepseek41 host RAM OOM guard blocks unspillable overflow and budgets spill headroom" {

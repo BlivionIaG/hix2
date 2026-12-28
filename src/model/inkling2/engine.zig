@@ -241,6 +241,7 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (c.max_seq_len < 128 or c.max_seq_len > MAX_SEQ_LEN_LIMIT) return error.InvalidArgs;
     if (c.blocks_per_visit < 16) return error.InvalidArgs;
     if (c.enforce_zero_eager_decode and !c.enable_graphs) return error.EagerDecodeForbidden;
+    if (c.speculator_mode == .dspine or c.speculator_mode == .dspine2) return error.UnsupportedSpeculator;
     if (c.vision_max_cells) |vc| {
         if (vc < 16 or vc > 16384) return error.InvalidArgs;
     }

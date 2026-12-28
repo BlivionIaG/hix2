@@ -406,6 +406,9 @@ pub fn buildZeroSyncVerifyPlan(opts: ZeroSyncVerifyOptions) !ZeroSyncVerifyPlan 
     var flags = opts.flags | abi.HIX2_SPEC_FLAG_WRITE_BANK_IDX;
     if (is_tree) flags |= abi.HIX2_SPEC_FLAG_TREE_MASK;
     if (opts.temperature > 0.0 and opts.top_k != 1) flags |= abi.HIX2_SPEC_FLAG_STOCHASTIC;
+    if ((flags & abi.HIX2_SPEC_FLAG_STOCHASTIC) != 0 and opts.active_k > 0 and opts.draft_logits_va == 0) {
+        return error.MissingDraftLogits;
+    }
     const mask_tok = opts.cfg.mask_token_id orelse abi.HIX2_SPEC_MASK_TOKEN_NONE;
     if (opts.cfg.mask_token_id != null) flags |= abi.HIX2_SPEC_FLAG_HAS_MASK_TOKEN;
 
@@ -832,4 +835,64 @@ test "dspine detects v2 from dspine2_config.json and bounds-checks target_layers
     try std.testing.expectEqual(@as(u32, 2), detected.num_target_layers);
     try std.testing.expectEqual(@as(u32, 1), detected.target_layer_ids[0]);
     try std.testing.expectEqual(@as(u32, 5), detected.target_layer_ids[1]);
+}
+
+test "dspine rejects stochastic plans with active_k > 0 and zero draft_logits_va" {
+    const base_va: u64 = 0x10000;
+    var rb_plan = rollback_core.RollbackPlan{};
+    try rb_plan.add(.kv, base_va + 0, base_va + 256, 64, 64, false);
+    const cfg = DSpineConfig{
+        .version = .v1,
+        .vocab_size = 4,
+        .block_size = 8,
+        .spine_width = 1,
+        .use_context_kv = false,
+        .num_target_layers = 1,
+        .target_layer_ids = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    try std.testing.expectError(error.MissingDraftLogits, buildZeroSyncVerifyPlan(.{
+        .cfg = cfg,
+        .active_k = 2,
+        .anchor_tok = 0,
+        .num_banks = 4,
+        .target_logits_va = 0x20000,
+        .draft_logits_va = 0,
+        .draft_tokens_va = 0x21000,
+        .out_decision_va = 0x22000,
+        .rollback_entries_va = 0x23000,
+        .rollback_plan = rb_plan,
+        .vocab_size = 4,
+        .temperature = 0.8,
+    }));
+
+    try std.testing.expectError(error.MissingDraftLogits, buildZeroSyncVerifyPlan(.{
+        .cfg = cfg,
+        .active_k = 1,
+        .anchor_tok = 0,
+        .num_banks = 4,
+        .target_logits_va = 0x20000,
+        .draft_logits_va = 0,
+        .draft_tokens_va = 0x21000,
+        .out_decision_va = 0x22000,
+        .rollback_entries_va = 0x23000,
+        .rollback_plan = rb_plan,
+        .vocab_size = 4,
+        .flags = abi.HIX2_SPEC_FLAG_STOCHASTIC,
+    }));
+
+    // active_k == 0 requires no draft logits even when stochastic.
+    _ = try buildZeroSyncVerifyPlan(.{
+        .cfg = cfg,
+        .active_k = 0,
+        .anchor_tok = 0,
+        .num_banks = 4,
+        .target_logits_va = 0x20000,
+        .draft_logits_va = 0,
+        .out_decision_va = 0x22000,
+        .rollback_entries_va = 0x23000,
+        .rollback_plan = rb_plan,
+        .vocab_size = 4,
+        .temperature = 0.8,
+    });
 }
