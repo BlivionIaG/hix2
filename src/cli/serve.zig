@@ -4246,11 +4246,21 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         });
         return error.InvalidArgs;
     }
-    if (c.speculator_mode != .auto and c.speculator_mode != .mtp and c.speculator_mode != .none) {
-        try out.print("Error: --speculator {s} is not supported for mistral5 (use auto, mtp, or none)\n", .{@tagName(c.speculator_mode)});
+    if (c.speculator_mode != .auto and c.speculator_mode != .mtp and c.speculator_mode != .solospec and c.speculator_mode != .none) {
+        try out.print("Error: --speculator {s} is not supported for mistral5 (use auto, mtp, solospec, or none)\n", .{@tagName(c.speculator_mode)});
         return error.UnsupportedSpeculator;
     }
     const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    if (c.speculator_mode == .solospec) {
+        const ss_dir = c.solospec_adapter_spec orelse {
+            try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
+            return error.MissingSoloSpecAdapter;
+        };
+        const m5_ss = @import("../model/mistral5/solospec.zig");
+        _ = try m5_ss.estimateVramBytes(c.allocator, c.io, &info.mc, ss_dir, c.tp_world, c.solospec_block);
+        try out.print("Error: mistral5 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d})\n", .{m5_ss.MAX_SOLOSPEC_BLOCK});
+        return error.UnsupportedSpeculator;
+    }
     const kvo1_tier0_on = opts.kv_o1_opts != null and opts.kv_o1_opts.?.mode == .active_fuse;
     const want_mtp: bool = !kvo1_tier0_on and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
@@ -5039,6 +5049,16 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
     const effective_spec_mode = resolveInkling2ServeSpeculatorMode(c.speculator_mode, true);
+    if (c.speculator_mode == .solospec) {
+        const ss_dir = c.solospec_adapter_spec orelse {
+            try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
+            return error.MissingSoloSpecAdapter;
+        };
+        const ink_ss = @import("../model/inkling2/solospec.zig");
+        _ = try ink_ss.estimateVramBytes(c.allocator, c.io, &c.active_model_cfg, ss_dir, c.tp_world, c.solospec_block);
+        try out.print("Error: inkling2 SoloSpec GPU One-Pass kernel dispatch is not yet enabled (adapter validated & sized for MAX_BLOCK={d})\n", .{ink_ss.MAX_SOLOSPEC_BLOCK});
+        return error.UnsupportedSpeculator;
+    }
     if (pack.has_dspark and c.speculator_mode == .dspark and effective_spec_mode == .none) {
         try out.print("[hix2-serve] DSpark speculative decode is disabled under strict zero-eager serve until verifier graph capture lands; falling back to --speculator none\n", .{});
     }
