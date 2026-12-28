@@ -661,6 +661,30 @@ pub fn parsePciConfigAcs(cfg: []const u8) AcsInfo {
     return .{ .readable = true, .present = false };
 }
 
+/// Returns true when PCIe Extended Capability 0x0015 (Resizable BAR) is present
+/// with at least one advertised resizable BAR entry (ctrl bits [7:5] != 0).
+/// Returns false when config space is unreadable/truncated or lacks the capability.
+pub fn parsePciConfigRebar(cfg: []const u8) bool {
+    if (cfg.len < 0x10C) return false;
+    var off: usize = 0x100;
+    var hops: usize = 0;
+    while (off >= 0x100 and off + 4 <= cfg.len and hops < 128) : (hops += 1) {
+        const hdr = readU32Le(cfg, off);
+        if (hdr == 0 or hdr == 0xffff_ffff) break;
+        const cap_id: u16 = @intCast(hdr & 0xffff);
+        const next_off: usize = @intCast((hdr >> 20) & 0xffc);
+        if (cap_id == 0x0015) {
+            if (off + 12 > cfg.len) return false;
+            const ctrl_reg = readU32Le(cfg, off + 8);
+            const num_bars = (ctrl_reg >> 5) & 0x7;
+            return num_bars != 0;
+        }
+        if (next_off == 0 or next_off == off) break;
+        off = next_off;
+    }
+    return false;
+}
+
 fn parseHexPrefixed(s: []const u8) ?u32 {
     const t = std.mem.trim(u8, s, " \t\r\n");
     if (std.mem.startsWith(u8, t, "0x") or std.mem.startsWith(u8, t, "0X")) {
@@ -812,10 +836,13 @@ pub fn probePciTopology(
 
         const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config", .{dev_dir});
         defer allocator.free(cfg_path);
-        const acs: AcsInfo = if (readSmallFileOpt(allocator, io, cfg_path, 4096)) |cfg_bytes| blk: {
+        var acs: AcsInfo = .{ .readable = false };
+        var resizeable_bar = false;
+        if (readSmallFileOpt(allocator, io, cfg_path, 4096)) |cfg_bytes| {
             defer allocator.free(cfg_bytes);
-            break :blk parsePciConfigAcs(cfg_bytes);
-        } else .{ .readable = false };
+            acs = parsePciConfigAcs(cfg_bytes);
+            resizeable_bar = parsePciConfigRebar(cfg_bytes);
+        }
 
         // Walk upstream bridges via realPathFile of dev_dir
         var bridges = std.ArrayList(PciBridgeHop).empty;
@@ -880,7 +907,7 @@ pub fn probePciTopology(
             .max_link_width = max_w,
             .p2pdma_present = p2pdma_present,
             .bar0_bytes = bar0_bytes,
-            .resizeable_bar = bar0_bytes >= (256 * 1024 * 1024),
+            .resizeable_bar = resizeable_bar,
             .acs = acs,
             .upstream_bridges = try bridges.toOwnedSlice(allocator),
         });
@@ -1986,6 +2013,30 @@ test "probe_hw parses PCIe ACS extended capability 0x000D accurately" {
     try std.testing.expect(!acs.p2p_egress_control);
 }
 
+test "probe_hw parses PCIe Resizable BAR extended capability 0x0015 accurately" {
+    // Truncated/unreadable config space must not report ReBAR.
+    var short_cfg: [0x100]u8 = @splat(0);
+    try std.testing.expect(!parsePciConfigRebar(&short_cfg));
+
+    // Config with AER (0x0001) + ACS (0x000D) but no ReBAR (0x0015).
+    var no_rebar: [512]u8 = @splat(0);
+    std.mem.writeInt(u32, no_rebar[0x100..][0..4], 0x0001 | (0x140 << 20), .little);
+    std.mem.writeInt(u32, no_rebar[0x140..][0..4], 0x000D, .little);
+    try std.testing.expect(!parsePciConfigRebar(&no_rebar));
+
+    // Config with AER (0x0001) -> ReBAR (0x0015) advertising 1 resizable BAR (ctrl[7:5]=1).
+    var with_rebar: [512]u8 = @splat(0);
+    std.mem.writeInt(u32, with_rebar[0x100..][0..4], 0x0001 | (0x180 << 20), .little);
+    std.mem.writeInt(u32, with_rebar[0x180..][0..4], 0x0015, .little);
+    std.mem.writeInt(u32, with_rebar[0x184..][0..4], 0x0000_00F0, .little); // supported sizes
+    std.mem.writeInt(u32, with_rebar[0x188..][0..4], 1 << 5, .little); // num_bars=1
+    try std.testing.expect(parsePciConfigRebar(&with_rebar));
+
+    // ReBAR header with num_bars=0 is rejected.
+    std.mem.writeInt(u32, with_rebar[0x188..][0..4], 0, .little);
+    try std.testing.expect(!parsePciConfigRebar(&with_rebar));
+}
+
 test "probe_hw collects synthetic KFD, PCI (incl ACP + ACS), and kernel config into JSON without leaks" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2053,7 +2104,8 @@ test "probe_hw collects synthetic KFD, PCI (incl ACP + ACS), and kernel config i
     try std.testing.expectEqual(@as(u32, 64), rep.kfd_nodes[0].num_gws);
     try std.testing.expectEqual(@as(u32, 1), rep.acp_devices_found);
     try std.testing.expectEqual(@as(usize, 2), rep.pci_amd_devices.len);
-    try std.testing.expect(rep.pci_amd_devices[0].resizeable_bar);
+    // BAR0 is 32 GiB, but no PCI config file provides ext cap 0x0015 -> must be false.
+    try std.testing.expect(!rep.pci_amd_devices[0].resizeable_bar);
     try std.testing.expect(rep.pci_amd_devices[0].p2pdma_present);
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
