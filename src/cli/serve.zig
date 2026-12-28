@@ -1409,7 +1409,12 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
             q4_host_embed,
             q4_hc_shard_opt orelse false,
         )) orelse return error.InvalidArgs;
-        const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple);
+        // Include non-block KV arena metadata (block-table ints, per-layer trailers, 16 KiB reserve).
+        const st_kv_meta_bytes: u64 = if (st_qsa > 0)
+            @as(u64, st_qsa) *| ((@as(u64, q4_max_seqs) *| @as(u64, q4_num_blocks_per_seq) *| 4) +| 128 +| 256) +| 16384
+        else
+            0;
+        const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple) +| st_kv_meta_bytes;
         const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
         const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
             st_avail,

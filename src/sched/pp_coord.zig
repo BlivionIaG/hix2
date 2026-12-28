@@ -742,7 +742,7 @@ pub const PpCoordinator = struct {
         self.res_cv.broadcast(self.io);
         self.res_mu.unlock(self.io);
         if (self.mesh) |m| {
-            m.abortAll(self.next_pp_seq);
+            m.abortAll(@atomicLoad(u32, &self.next_pp_seq, .acquire));
         }
         for (0..self.workers_started) |s| {
             if (self.threads[s]) |t| {
@@ -792,7 +792,7 @@ pub const PpCoordinator = struct {
         self.res_cv.broadcast(self.io);
         self.res_mu.unlock(self.io);
         if (self.mesh) |m| {
-            m.abortAll(self.next_pp_seq);
+            m.abortAll(@atomicLoad(u32, &self.next_pp_seq, .acquire));
         }
     }
 
@@ -805,10 +805,12 @@ pub const PpCoordinator = struct {
     }
 
     fn allocPpSeq(self: *PpCoordinator) u32 {
-        const cur = if (self.next_pp_seq == 0) 1 else self.next_pp_seq;
+        const raw = @atomicLoad(u32, &self.next_pp_seq, .acquire);
+        const cur = if (raw == 0) 1 else raw;
         // Skip seq 0 (sentinel) and preserve even/odd slot parity across wrap
         // (0xFFFFFFFF is odd -> slot 1, so next wraps to 2 -> slot 0).
-        self.next_pp_seq = if (cur == std.math.maxInt(u32)) 2 else cur + 1;
+        const next: u32 = if (cur == std.math.maxInt(u32)) 2 else cur + 1;
+        @atomicStore(u32, &self.next_pp_seq, next, .release);
         return cur;
     }
 
@@ -922,7 +924,7 @@ pub const PpCoordinator = struct {
     fn emitTokenDelta(self: *PpCoordinator, sl: *ActiveSlot, tok: u32, force_finish_reason: ?[]const u8) !void {
         sl.generated += 1;
         sl.last_token = tok;
-        const max_toks: usize = if (sl.sampling.max_tokens > 0) sl.sampling.max_tokens else 1;
+        const max_toks: usize = sl.sampling.max_tokens;
         const is_eos = self.eos.contains(sl.eos_override, tok);
         const finished = (force_finish_reason != null) or is_eos or sl.generated >= max_toks or
             (sl.pos +| 1 >= self.modelInfo().max_seq_len);
@@ -1064,6 +1066,7 @@ pub const PpCoordinator = struct {
                 @min(self.cfg.max_chunk, p2p_pp.DEFAULT_MICRO_CHUNK);
             const sched = try p2p_pp.MicroBatchScheduler.init(@intCast(sl.prompt_tokens.len), self.plan.pp_world, req_chunk);
             sl.prefill_dispatched = true;
+            const want_sample = sl.sampling.max_tokens > 0;
             for (0..sched.num_chunks) |ci| {
                 const ch = sched.chunk(@intCast(ci));
                 const is_last = (ci + 1 == sched.num_chunks);
@@ -1073,13 +1076,28 @@ pub const PpCoordinator = struct {
                     .slot_idx = idx,
                     .tokens = sl.prompt_tokens[ch.tok_start..ch.tok_end],
                     .pos_start = ch.tok_start,
-                    .do_sample = is_last,
+                    .do_sample = is_last and want_sample,
                     .sampling = sl.sampling,
                     .pp_seq = seq,
                     .is_final_prefill = is_last,
                 });
             }
             try self.waitStageDrain(self.total_dispatched);
+            if (!want_sample) {
+                self.total_prefill_tokens += sl.prompt_tokens.len;
+                try self.deltas.append(self.allocator, .{
+                    .req_id = sl.req_id,
+                    .token_id = 0,
+                    .finished = true,
+                    .finish_reason = if (sl.canceled) "stop" else "length",
+                    .prompt_tokens = sl.prompt_tokens.len,
+                    .completion_tokens = 0,
+                    .cached_prompt_tokens = 0,
+                });
+                self.allocator.free(sl.prompt_tokens);
+                sl.* = .{};
+                return true;
+            }
             _ = try self.drainCompletedResults(true);
             return true;
         }
