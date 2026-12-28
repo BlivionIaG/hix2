@@ -1520,6 +1520,7 @@ test {
     _ = @import("model/mistral5/tools.zig");
     _ = @import("model/moe_adaptive_skip.zig");
     _ = @import("model/traits.zig");
+    _ = @import("mem/moe_prefetch_policy.zig");
     _ = continuous_batch;
     _ = continuous_batch_bench;
     _ = p2p_tp;
