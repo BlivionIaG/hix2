@@ -181,6 +181,10 @@ pub const SuffixAutomaton = struct {
         if (cfg.max_seq_tokens < 8 or cfg.edge_cap < 32 or !std.math.isPowerOfTwo(cfg.edge_cap)) {
             return error.InvalidConfig;
         }
+        // By Blumer's theorem, a suffix automaton of length n has at most 3n - 4 transitions.
+        // Requiring edge_cap >= 4 * max_seq_tokens guarantees load stays <= 75% (never full).
+        const min_edge_cap = std.math.mul(usize, cfg.max_seq_tokens, 4) catch return error.InvalidConfig;
+        if (cfg.edge_cap < min_edge_cap) return error.InvalidConfig;
         if (cfg.min_match_len == 0 or cfg.max_probe_len == 0 or cfg.max_node_visits == 0 or cfg.max_edge_probes == 0) {
             return error.InvalidConfig;
         }
@@ -304,7 +308,7 @@ pub const SuffixAutomaton = struct {
             }
             idx = (idx + 1) & self.edge_mask;
         }
-        unreachable;
+        return;
     }
 
     fn compactAndRebuild(self: *SuffixAutomaton) void {
@@ -402,11 +406,12 @@ pub const SuffixAutomaton = struct {
     /// Append a token to the rolling automaton (zero allocations; compacts when full).
     pub fn observe(self: *SuffixAutomaton, tok: u32) void {
         const edge_limit = (self.edges.len * 3) / 4;
+        const headroom = @min(@as(usize, 64), self.edges.len / 4);
         // Each extend creates up to 2 states and can copy up to `tokens.len` clone edges in worst case;
         // compact proactively if rolling history, state table, or edge load nears capacity.
         if (self.token_len >= self.tokens.len or
             @as(usize, self.state_count) + 2 >= self.link.len or
-            self.edge_count + 64 >= edge_limit)
+            self.edge_count + headroom >= edge_limit)
         {
             self.compactAndRebuild();
         }
@@ -1483,4 +1488,39 @@ test "suffix_recycle strict lookup budget exhaustion early-exit prevents AQL sta
     try std.testing.expect(p_chain.budget_exhausted);
     try std.testing.expectEqual(g_before_tree + 2, pool.metrics().suffix_budget_exhausted);
     try std.testing.expectEqual(s_before_tree + 2, pool.slotMetrics(3).suffix_budget_exhausted);
+}
+
+test "suffix_recycle rejects undersized edge_cap and stays safe on Blumer worst-case inputs" {
+    const allocator = std.testing.allocator;
+
+    // Configurations where edge_cap < 4 * max_seq_tokens can fill the transition table -> reject.
+    try std.testing.expectError(
+        error.InvalidConfig,
+        SuffixAutomaton.init(allocator, .{ .max_seq_tokens = 128, .edge_cap = 32 }),
+    );
+    try std.testing.expectError(
+        error.InvalidConfig,
+        SuffixAutomaton.init(allocator, .{ .max_seq_tokens = 128, .edge_cap = 256 }),
+    );
+
+    // Minimum valid boundary (8 tokens, 32 edges = 4x) ingests diverse tokens safely.
+    var min_sam = try SuffixAutomaton.init(allocator, .{ .max_seq_tokens = 8, .edge_cap = 32 });
+    defer min_sam.deinit();
+    for (0..64) |i| {
+        min_sam.observe(@intCast(i));
+        try std.testing.expect(min_sam.edge_count < min_sam.edges.len);
+    }
+
+    // Exact 4x boundary (128 tokens, 512 edges) survives diverse stream and a^k b spike.
+    var sam = try SuffixAutomaton.init(allocator, .{ .max_seq_tokens = 128, .edge_cap = 512 });
+    defer sam.deinit();
+    for (0..512) |i| {
+        sam.observe(@intCast(10_000 + i));
+        try std.testing.expect(sam.edge_count < sam.edges.len);
+    }
+    sam.reset();
+    for (0..126) |_| sam.observe(1);
+    sam.observe(2);
+    sam.observe(3);
+    try std.testing.expect(sam.edge_count < sam.edges.len);
 }
