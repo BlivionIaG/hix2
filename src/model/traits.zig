@@ -100,7 +100,10 @@ pub const ModelSpecConfig = struct {
     full_attn_interval: u32 = 0,
     hc_streams: u32 = 0,
     max_rot_in: u32 = 128,
+    has_recurrent_layers: bool = false,
 };
+
+const ModelSpecBrand = opaque {};
 
 fn validateConfig(comptime cfg: ModelSpecConfig) void {
     if (cfg.name.len == 0) {
@@ -150,6 +153,7 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
     comptime validateConfig(cfg);
 
     return struct {
+        pub const __model_spec_brand: type = ModelSpecBrand;
         pub const config: ModelSpecConfig = cfg;
         pub const model_name: []const u8 = cfg.name;
         pub const attn: AttnKind = cfg.attn;
@@ -163,7 +167,8 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
         pub const uses_moe: bool = (cfg.ffn != .dense_swiglu);
         pub const uses_latent_moe: bool = (cfg.ffn == .latent_moe);
         pub const uses_sparse_index: bool = (cfg.attn == .qsa or cfg.attn == .dsa_sparse);
-        pub const uses_recurrent_state: bool = (cfg.attn == .gdn_hybrid or cfg.attn == .sliding_conv_hybrid);
+        pub const uses_recurrent_state: bool = cfg.has_recurrent_layers or
+            (cfg.attn == .gdn_hybrid or cfg.attn == .sliding_conv_hybrid);
         pub const uses_kv_latent: bool = (cfg.attn == .mla);
         pub const uses_hyper_connections: bool = (cfg.norm == .hc_mhc);
         pub const uses_qk_norm: bool = (cfg.norm == .qk_norm_rms);
@@ -263,17 +268,22 @@ pub fn ModelSpec(comptime cfg: ModelSpecConfig) type {
     };
 }
 
+/// Returns true iff `T` is a genuine `ModelSpec(cfg)` instantiation.
+pub fn isModelSpec(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (!@hasDecl(T, "config") or @TypeOf(T.config) != ModelSpecConfig) return false;
+    if (!@hasDecl(T, "__model_spec_brand") or @TypeOf(T.__model_spec_brand) != type) return false;
+    if (T.__model_spec_brand != ModelSpecBrand) return false;
+    return T == ModelSpec(T.config);
+}
+
 /// Comptime contract check verifying that a model spec/runner type declares a valid
 /// `ModelSpec` instantiation via `pub const Spec = ModelSpec(...)`.
 pub fn assertImplementsContract(comptime Runner: type) void {
     if (!@hasDecl(Runner, "Spec")) {
         @compileError("traits: " ++ @typeName(Runner) ++ " must declare `pub const Spec = traits.ModelSpec(...)`");
     }
-    const S = Runner.Spec;
-    if (!@hasDecl(S, "config") or !@hasDecl(S, "attn") or !@hasDecl(S, "ffn") or
-        !@hasDecl(S, "norm") or !@hasDecl(S, "side_state") or !@hasDecl(S, "multimodal") or
-        !@hasDecl(S, "quant") or !@hasDecl(S, "KernelTable"))
-    {
+    if (!isModelSpec(Runner.Spec)) {
         @compileError("traits: " ++ @typeName(Runner) ++ ".Spec is not a ModelSpec instantiation");
     }
 }
@@ -300,6 +310,7 @@ pub const Presets = struct {
         .full_attn_interval = 4,
         .hc_streams = 4,
         .max_rot_in = 128,
+        .has_recurrent_layers = true,
     });
 
     /// Qwen4 GDN-hybrid / FITQ2 variant exercising `gdn_hybrid` + `ngram_hash` + `fitq2`.
@@ -343,6 +354,7 @@ pub const Presets = struct {
         .latent_dim = 768,
         .hc_streams = 3,
         .max_rot_in = 128,
+        .has_recurrent_layers = true,
     });
 
     /// DeepSeek-V4.1-Flash (Sparse MLA, 128-expert top-6 MoE, HC-4, disk Engram, MXFP).
@@ -492,6 +504,7 @@ test "ModelSpec presets cover all supported model families and trait enums" {
     // Check architectural traits.
     try std.testing.expect(Presets.Qwen4.uses_moe);
     try std.testing.expect(Presets.Qwen4.uses_sparse_index);
+    try std.testing.expect(Presets.Qwen4.uses_recurrent_state);
     try std.testing.expect(Presets.Qwen4.uses_hyper_connections);
     try std.testing.expect(Presets.Qwen4.uses_disk_side_state);
     try std.testing.expect(Presets.Qwen4.uses_vision_vcn);
@@ -504,15 +517,18 @@ test "ModelSpec presets cover all supported model families and trait enums" {
 
     try std.testing.expect(Presets.Mistral5.uses_latent_moe);
     try std.testing.expect(Presets.Mistral5.uses_sparse_index);
+    try std.testing.expect(Presets.Mistral5.uses_recurrent_state);
     try std.testing.expect(Presets.Mistral5.uses_vision_vcn);
     try std.testing.expectEqual(@as(u32, 16), Presets.Mistral5.gqa_ratio);
 
     try std.testing.expect(Presets.DeepSeek41.uses_kv_latent);
     try std.testing.expect(Presets.DeepSeek41.uses_moe);
+    try std.testing.expect(!Presets.DeepSeek41.uses_recurrent_state);
     try std.testing.expect(Presets.DeepSeek41.uses_disk_side_state);
     try std.testing.expect(!Presets.DeepSeek41.has_prewired_quant_kernels);
 
     try std.testing.expect(!Presets.MuseGlimmer15.uses_moe);
+    try std.testing.expect(!Presets.MuseGlimmer15.uses_recurrent_state);
     try std.testing.expect(Presets.MuseGlimmer15.uses_qk_norm);
     try std.testing.expectEqual(@as(u32, 16), Presets.MuseGlimmer15.gqa_ratio);
     try std.testing.expect(!Presets.MuseGlimmer15.isFullAttnLayer(0));
@@ -530,12 +546,15 @@ test "ModelSpec presets cover all supported model families and trait enums" {
 
     try std.testing.expect(Presets.Hy41.uses_kv_latent);
     try std.testing.expect(Presets.Hy41.uses_latent_moe);
+    try std.testing.expect(!Presets.Hy41.uses_recurrent_state);
     try std.testing.expect(Presets.Hy41.uses_disk_side_state);
     try std.testing.expect(Presets.Hy41.uses_hyper_connections);
 
     try std.testing.expect(Presets.Dit.uses_dit_diffusion);
+    try std.testing.expect(!Presets.Dit.uses_recurrent_state);
     try std.testing.expect(!Presets.Dit.isQuantized());
     try std.testing.expect(Presets.AudioCodec.uses_audio_codec);
+    try std.testing.expect(!Presets.AudioCodec.uses_recurrent_state);
     try std.testing.expect(!Presets.AudioCodec.isQuantized());
 
     // Zero-size comptime contract check.
@@ -543,7 +562,51 @@ test "ModelSpec presets cover all supported model families and trait enums" {
         pub const Spec = Presets.Mistral5;
     };
     comptime assertImplementsContract(MockRunner);
+    try std.testing.expect(comptime isModelSpec(Presets.Qwen4));
+    try std.testing.expect(comptime isModelSpec(Presets.Mistral5));
     try std.testing.expect(std.mem.indexOf(u8, Presets.Mistral5.contractSummary(), "attn=dsa_sparse") != null);
+
+    // Reject unrelated structs masquerading as ModelSpec.
+    const FakeDeclNames = struct {
+        pub const config: ModelSpecConfig = Presets.Mistral5.config;
+        pub const attn: AttnKind = .dsa_sparse;
+        pub const ffn: FfnKind = .latent_moe;
+        pub const norm: NormKind = .hc_mhc;
+        pub const side_state: SideStateKind = .none;
+        pub const multimodal: MultimodalKind = .vit_vcn;
+        pub const quant: QuantKind = .fitq2;
+        pub const KernelTable = Fitq2Kernels;
+    };
+    const FakeWrongConfigType = struct {
+        pub const config: u32 = 42;
+        pub const __model_spec_brand: type = ModelSpecBrand;
+    };
+    const FakeForgedBrand = struct {
+        pub const __model_spec_brand: type = ModelSpecBrand;
+        pub const config: ModelSpecConfig = Presets.Mistral5.config;
+        pub const attn: AttnKind = .dsa_sparse;
+        pub const ffn: FfnKind = .latent_moe;
+        pub const norm: NormKind = .hc_mhc;
+        pub const side_state: SideStateKind = .none;
+        pub const multimodal: MultimodalKind = .vit_vcn;
+        pub const quant: QuantKind = .fitq2;
+        pub const KernelTable = Fitq2Kernels;
+    };
+    const FakeBadConfig = struct {
+        pub const config: ModelSpecConfig = .{
+            .name = "Bad",
+            .attn = .gqa,
+            .ffn = .dense_swiglu,
+            .norm = .rms_norm,
+            .quant = .fp16,
+            .num_layers = 0,
+        };
+    };
+    try std.testing.expect(comptime !isModelSpec(FakeDeclNames));
+    try std.testing.expect(comptime !isModelSpec(FakeWrongConfigType));
+    try std.testing.expect(comptime !isModelSpec(FakeForgedBrand));
+    try std.testing.expect(comptime !isModelSpec(FakeBadConfig));
+    try std.testing.expect(comptime !isModelSpec(u32));
 }
 
 test "ModelSpec delegates dispatch policy to arch_policy without arch strings" {
