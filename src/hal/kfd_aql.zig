@@ -22,6 +22,7 @@ comptime {
 }
 const hal = @import("hal.zig");
 const sdma = @import("sdma.zig");
+const step_pipeline = @import("../sched/step_pipeline.zig");
 pub const elf_hsaco = @import("elf_hsaco.zig");
 
 const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
@@ -492,6 +493,38 @@ pub const CuMask = struct {
         return total;
     }
 
+    pub fn eql(self: CuMask, other: CuMask) bool {
+        if (self.num_bits != other.num_bits) return false;
+        const wc = self.wordCount();
+        for (0..wc) |i| {
+            if (self.words[i] != other.words[i]) return false;
+        }
+        return true;
+    }
+
+    pub fn isDisjointFrom(self: CuMask, other: CuMask) bool {
+        const wc = @min(self.wordCount(), other.wordCount());
+        for (0..wc) |i| {
+            if ((self.words[i] & other.words[i]) != 0) return false;
+        }
+        return true;
+    }
+
+    pub fn unionOf(a: CuMask, b: CuMask) CuMask {
+        var out: CuMask = .{ .num_bits = @max(a.num_bits, b.num_bits) };
+        const wc = out.wordCount();
+        for (0..wc) |i| {
+            const aw: u32 = if (i < a.wordCount()) a.words[i] else 0;
+            const bw: u32 = if (i < b.wordCount()) b.words[i] else 0;
+            out.words[i] = aw | bw;
+        }
+        return out;
+    }
+
+    fn setBit(self: *CuMask, bit: u32) void {
+        self.words[bit / 32] |= @as(u32, 1) << @intCast(bit % 32);
+    }
+
     pub fn fromCount(enabled_cus: u32, total_cus: u32) CuMaskError!CuMask {
         if (total_cus == 0 or total_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
         if (enabled_cus == 0) return error.EmptyCuMask;
@@ -654,6 +687,101 @@ pub fn resolveQueueQosPolicy(
     };
 }
 
+pub const CuMaskPair = struct {
+    decode: CuMask,
+    prefill: CuMask,
+};
+
+fn resolveBalanceGroups(total_cus: u32, array_count: u32) u32 {
+    if (total_cus <= 1) return 1;
+    const raw: u32 = if (array_count > 0) array_count else if (total_cus >= 8) 4 else 1;
+    return @min(raw, total_cus);
+}
+
+/// Builds a shader-array / shader-engine balanced pair of strictly complementary
+/// non-zero CU masks (`decode & prefill == 0`, `decode | prefill == all CUs`),
+/// with per-group CU skew of at most 1 across all `total_cus` layouts.
+pub fn buildBalancedCuMaskPair(
+    total_cus: u32,
+    decode_cus: u32,
+    array_count: u32,
+) CuMaskError!CuMaskPair {
+    if (total_cus == 0 or total_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+    if (decode_cus == 0 or decode_cus >= total_cus) return error.CuMaskOutOfRange;
+
+    const groups = resolveBalanceGroups(total_cus, array_count);
+    const num_bits: u32 = @intCast(cuMaskWordCount(total_cus) * 32);
+    var decode: CuMask = .{ .num_bits = num_bits };
+    var prefill: CuMask = .{ .num_bits = num_bits };
+
+    const g_base = total_cus / groups;
+    const g_rem = total_cus % groups;
+    const d_base = decode_cus / groups;
+    var d_rem = decode_cus % groups;
+
+    var cu_start: u32 = 0;
+    var g: u32 = 0;
+    while (g < groups) : (g += 1) {
+        const g_len = g_base + @as(u32, if (g < g_rem) 1 else 0);
+        const want = d_base + @as(u32, if (d_rem > 0) 1 else 0);
+        if (d_rem > 0) d_rem -= 1;
+        const d_g = @min(g_len, want);
+        // Carry any clamped excess forward (only possible if g_len < want).
+        if (want > d_g) d_rem += (want - d_g);
+
+        var i: u32 = 0;
+        while (i < g_len) : (i += 1) {
+            if (i < d_g) {
+                decode.setBit(cu_start + i);
+            } else {
+                prefill.setBit(cu_start + i);
+            }
+        }
+        cu_start += g_len;
+    }
+    std.debug.assert(cu_start == total_cus);
+    std.debug.assert(decode.popCount() == decode_cus);
+    std.debug.assert(prefill.popCount() == total_cus - decode_cus);
+    std.debug.assert(decode.isDisjointFrom(prefill));
+    return .{ .decode = decode, .prefill = prefill };
+}
+
+/// Maps a dynamic `step_pipeline.CuMaskSplit` onto balanced hardware `CuMask`s.
+pub fn dynamicCuMaskPair(
+    total_cus: u32,
+    split: step_pipeline.CuMaskSplit,
+    array_count: u32,
+) CuMaskError!CuMaskPair {
+    if (total_cus == 0 or total_cus > KFD_MAX_CU_MASK_BITS) return error.InvalidCuMaskLength;
+    if (split.isComplementary() and split.total_cus == total_cus) {
+        return buildBalancedCuMaskPair(total_cus, split.decode_cus, array_count);
+    }
+    const full = try CuMask.fromCount(total_cus, total_cus);
+    return .{ .decode = full, .prefill = full };
+}
+
+fn setCuMaskCachedWithIoctl(
+    ioctl_ctx: anytype,
+    comptime ioctl_fn: fn (@TypeOf(ioctl_ctx), u32, usize) linux.E,
+    queue_id: u32,
+    cached_mask: *?CuMask,
+    target: CuMask,
+    max_cus: u32,
+) CuMaskError!bool {
+    try target.validate(max_cus);
+    if (cached_mask.*) |prev| {
+        if (prev.eql(target)) return false;
+    } else {
+        const full = CuMask.fromCount(max_cus, max_cus) catch null;
+        if (full) |fm| {
+            if (fm.eql(target)) return false;
+        }
+    }
+    try setCuMaskWithIoctl(ioctl_ctx, ioctl_fn, queue_id, target.slice(), max_cus);
+    cached_mask.* = target;
+    return true;
+}
+
 /// Derives the automatic prefill CU mask from live KFD topology `cu_count` and
 /// `--decode-qos <auto|on|off>` (zero hardcoded CU counts, zero user hex masks):
 ///   - `off`: null (full CUs, standard priority)
@@ -667,7 +795,9 @@ pub fn autoPrefillCuMask(cu_count: u32, mode: DecodeQosMode) ?CuMask {
         .auto => if (cu_count >= 16) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
         .on => if (cu_count >= 2) @max(@as(u32, 1), (cu_count * 75) / 100) else return null,
     };
-    return CuMask.fromCount(enabled, cu_count) catch null;
+    if (enabled >= cu_count) return CuMask.fromCount(cu_count, cu_count) catch null;
+    const pair = buildBalancedCuMaskPair(cu_count, cu_count - enabled, 0) catch return null;
+    return pair.prefill;
 }
 
 pub const DuplexTransfer = hal.SdmaDuplexTransfer;
@@ -819,6 +949,7 @@ const TopoGpu = struct {
     max_waves_per_simd: u32 = 16,
     lds_size_bytes: u32 = 64 * 1024,
     wave_size: u32 = 32,
+    array_count: u32 = 0,
 };
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
@@ -861,6 +992,7 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
         const max_waves_per_simd = parsePropU32(props, "max_waves_per_simd") orelse 16;
         const lds_kb = parsePropU32(props, "lds_size_in_kb") orelse 64;
         const wave_sz = parsePropU32(props, "wave_front_size") orelse 32;
+        const array_count = parsePropU32(props, "array_count") orelse 0;
         const cwsr = parsePropU32(props, "cwsr_size") orelse DEFAULT_CWSR_SIZE;
         const ctl = parsePropU32(props, "ctl_stack_size") orelse DEFAULT_CTL_STACK_SIZE;
         const loc = parsePropU32(props, "location_id") orelse 0;
@@ -884,6 +1016,7 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
                 .max_waves_per_simd = max_waves_per_simd,
                 .lds_size_bytes = lds_kb * 1024,
                 .wave_size = wave_sz,
+                .array_count = array_count,
             };
             count += 1;
         }
@@ -941,6 +1074,7 @@ const DeviceCtx = struct {
     link_gate_sig: ?hal.Signal = null,
     link_gate_owner_q: ?usize = null,
     link_gate_ever_held: std.atomic.Value(bool) = .init(false),
+    cu_regime: step_pipeline.CuMaskRegimeController = .{},
 };
 
 const QueueCtx = struct {
@@ -965,6 +1099,9 @@ const QueueCtx = struct {
     priority_actual: u32 = KFD_QUEUE_PRIORITY_LOW,
     has_cu_mask: bool = false,
     cu_mask_cus: u32 = 0,
+    cu_mask_cached: ?CuMask = null,
+    cu_mask_updates: u64 = 0,
+    cu_mask_noop_skips: u64 = 0,
 };
 
 const LoadedModule = struct {
@@ -1063,15 +1200,88 @@ pub const KfdAql = struct {
         if (self.kfd_fd < 0 or q.dev_idx >= self.num_devs) return error.InvalidArgument;
         const d = self.devs[q.dev_idx];
         const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
-        try setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, q.queue_id, mask_words, cu_count);
-        var pop: u32 = 0;
-        for (mask_words) |w| pop += @popCount(w);
-        q.has_cu_mask = true;
-        q.cu_mask_cus = pop;
+        try validateRawCuMask(mask_words, cu_count);
+        var target: CuMask = .{ .num_bits = @intCast(mask_words.len * 32) };
+        @memcpy(target.words[0..mask_words.len], mask_words);
+        const applied = try setCuMaskCachedWithIoctl(self.kfd_fd, kfdIoctlErrno, q.queue_id, &q.cu_mask_cached, target, cu_count);
+        if (applied) {
+            q.has_cu_mask = true;
+            q.cu_mask_cus = target.popCount();
+            q.cu_mask_updates += 1;
+        } else {
+            q.cu_mask_noop_skips += 1;
+        }
     }
 
     pub fn setQueueCuMaskBits(self: *KfdAql, q_handle: hal.QueueHandle, mask: CuMask) CuMaskError!void {
         return self.setQueueCuMask(q_handle, mask.slice());
+    }
+
+    /// Dynamically updates the `.realtime` decode and `.prefill` queue CU masks
+    /// for `dev` based on live `(n_dec, n_prefill)` step counts, using per-device
+    /// hysteresis and cached-mask elision so `AMDKFD_IOC_SET_CU_MASK` only fires
+    /// when a queue's actual bitmask changes.
+    pub fn applyDynamicCuMaskRegime(
+        self: *KfdAql,
+        dev: u32,
+        decode_q: hal.QueueHandle,
+        prefill_q: hal.QueueHandle,
+        n_dec: usize,
+        n_prefill: usize,
+    ) CuMaskError!step_pipeline.CuMaskRegimeUpdate {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.kfd_fd < 0 or dev >= self.num_devs) return error.InvalidArgument;
+        if (decode_q.idx >= self.queues.items.len or prefill_q.idx >= self.queues.items.len) {
+            return error.InvalidArgument;
+        }
+        const dq = &(self.queues.items[decode_q.idx] orelse return error.InvalidArgument);
+        const pq = &(self.queues.items[prefill_q.idx] orelse return error.InvalidArgument);
+        if (dq.dev_idx != dev or pq.dev_idx != dev) return error.InvalidArgument;
+        const d = &self.devs[dev];
+        const cu_count = computeCuCount(d.topo.simd_count, d.topo.simd_per_cu);
+        const upd = d.cu_regime.update(cu_count, n_dec, n_prefill);
+        if (!upd.anyMaskChanged()) {
+            dq.cu_mask_noop_skips += 1;
+            pq.cu_mask_noop_skips += 1;
+            return upd;
+        }
+        const pair = try dynamicCuMaskPair(cu_count, upd.split, d.topo.array_count);
+        if (upd.decode_changed) {
+            const d_applied = try setCuMaskCachedWithIoctl(
+                self.kfd_fd,
+                kfdIoctlErrno,
+                dq.queue_id,
+                &dq.cu_mask_cached,
+                pair.decode,
+                cu_count,
+            );
+            if (d_applied) {
+                dq.has_cu_mask = (pair.decode.popCount() < cu_count);
+                dq.cu_mask_cus = pair.decode.popCount();
+                dq.cu_mask_updates += 1;
+            } else {
+                dq.cu_mask_noop_skips += 1;
+            }
+        }
+        if (upd.prefill_changed) {
+            const p_applied = try setCuMaskCachedWithIoctl(
+                self.kfd_fd,
+                kfdIoctlErrno,
+                pq.queue_id,
+                &pq.cu_mask_cached,
+                pair.prefill,
+                cu_count,
+            );
+            if (p_applied) {
+                pq.has_cu_mask = (pair.prefill.popCount() < cu_count);
+                pq.cu_mask_cus = pair.prefill.popCount();
+                pq.cu_mask_updates += 1;
+            } else {
+                pq.cu_mask_noop_skips += 1;
+            }
+        }
+        return upd;
     }
 
     /// Concurrently submits D2H on SDMA0 (`.bulk`) and H2D on SDMA1 (`.prefetch`).
@@ -2035,10 +2245,12 @@ pub const KfdAql = struct {
 
         var has_cu_mask = false;
         var cu_mask_cus: u32 = 0;
+        var cu_mask_cached: ?CuMask = null;
         if (pre_mask) |cm| {
             if (setCuMaskWithIoctl(self.kfd_fd, kfdIoctlErrno, cq.queue_id, cm.slice(), cu_count)) {
                 has_cu_mask = true;
                 cu_mask_cus = cm.popCount();
+                cu_mask_cached = cm;
             } else |err| {
                 // In default `auto` mode, gracefully skip if the kernel/sandbox refuses SET_CU_MASK;
                 // fail closed when explicitly requested via `--decode-qos on` or `createPrefillQueue`.
@@ -2079,6 +2291,8 @@ pub const KfdAql = struct {
             .priority_actual = actual_prio,
             .has_cu_mask = has_cu_mask,
             .cu_mask_cus = cu_mask_cus,
+            .cu_mask_cached = cu_mask_cached,
+            .cu_mask_updates = if (has_cu_mask) 1 else 0,
         }) catch return error.OutOfMemory;
 
         return .{ .dev_idx = dev, .idx = q_idx };
@@ -4220,4 +4434,105 @@ test "mapKfdErrno preserves ENOMEM as OutOfMemory" {
     try std.testing.expectEqual(@as(?hal.Error, null), mapKfdErrno(.SUCCESS));
     try std.testing.expectEqual(@as(?hal.Error, error.OutOfMemory), mapKfdErrno(.NOMEM));
     try std.testing.expectEqual(@as(?hal.Error, error.IoctlFailed), mapKfdErrno(.INVAL));
+}
+
+test "buildBalancedCuMaskPair produces SE-balanced complementary masks across 36/40/70/72/80/96 CUs" {
+    const configs = [_]struct { total_cus: u32, groups: u32 }{
+        .{ .total_cus = 36, .groups = 4 },
+        .{ .total_cus = 40, .groups = 4 },
+        .{ .total_cus = 70, .groups = 4 },
+        .{ .total_cus = 72, .groups = 8 },
+        .{ .total_cus = 80, .groups = 4 },
+        .{ .total_cus = 96, .groups = 6 },
+        .{ .total_cus = 37, .groups = 4 }, // odd prime count
+    };
+    for (configs) |cfg| {
+        const full = try CuMask.fromCount(cfg.total_cus, cfg.total_cus);
+        for ([_]usize{ 1, 2, 4, 8, 12, 16 }) |n_dec| {
+            const split = step_pipeline.computeCuMaskSplit(cfg.total_cus, n_dec, 512, .{});
+            const pair = try dynamicCuMaskPair(cfg.total_cus, split, cfg.groups);
+            try pair.decode.validate(cfg.total_cus);
+            try pair.prefill.validate(cfg.total_cus);
+            try std.testing.expectEqual(split.decode_cus, pair.decode.popCount());
+            try std.testing.expectEqual(split.prefill_cus, pair.prefill.popCount());
+            try std.testing.expect(pair.decode.isDisjointFrom(pair.prefill));
+            try std.testing.expect(pair.decode.unionOf(pair.prefill).eql(full));
+        }
+
+        // Check per-group skew <= 1 across every valid decode_cus sample.
+        const samples = [_]u32{ 1, cfg.total_cus / 4, cfg.total_cus / 2, (cfg.total_cus * 3) / 4, cfg.total_cus - 1 };
+        for (samples) |dec_cus| {
+            if (dec_cus == 0 or dec_cus >= cfg.total_cus) continue;
+            const pair = try buildBalancedCuMaskPair(cfg.total_cus, dec_cus, cfg.groups);
+            const g_base = cfg.total_cus / cfg.groups;
+            const g_rem = cfg.total_cus % cfg.groups;
+            var start: u32 = 0;
+            var min_d: u32 = std.math.maxInt(u32);
+            var max_d: u32 = 0;
+            for (0..cfg.groups) |g| {
+                const g_len = g_base + @as(u32, if (g < g_rem) 1 else 0);
+                var cnt: u32 = 0;
+                for (0..g_len) |i| {
+                    const bit = start + @as(u32, @intCast(i));
+                    if ((pair.decode.words[bit / 32] & (@as(u32, 1) << @intCast(bit % 32))) != 0) cnt += 1;
+                }
+                if (cnt < min_d) min_d = cnt;
+                if (cnt > max_d) max_d = cnt;
+                start += g_len;
+            }
+            try std.testing.expect(max_d - min_d <= 1);
+        }
+    }
+
+    // Invalid bounds rejected cleanly.
+    try std.testing.expectError(error.CuMaskOutOfRange, buildBalancedCuMaskPair(72, 0, 4));
+    try std.testing.expectError(error.CuMaskOutOfRange, buildBalancedCuMaskPair(72, 72, 4));
+    try std.testing.expectError(error.InvalidCuMaskLength, buildBalancedCuMaskPair(0, 1, 4));
+}
+
+test "setCuMaskCachedWithIoctl skips redundant ioctls and preserves cache on failure" {
+    const Mock = struct {
+        calls: usize = 0,
+        ret: linux.E = .SUCCESS,
+        fn ioctlFn(self: *@This(), req: u32, _: usize) linux.E {
+            std.debug.assert(req == IOC_SET_CU_MASK);
+            self.calls += 1;
+            return self.ret;
+        }
+    };
+    var m = Mock{};
+    var cached: ?CuMask = null;
+    const full72 = try CuMask.fromCount(72, 72);
+    const pair1 = try buildBalancedCuMaskPair(72, 18, 4);
+    const pair4 = try buildBalancedCuMaskPair(72, 30, 4);
+
+    // Unmasked queue -> setting full72 is a zero-ioctl no-op.
+    try std.testing.expect(!try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, full72, 72));
+    try std.testing.expectEqual(@as(usize, 0), m.calls);
+
+    // Transition to mixed c=1 fires once.
+    try std.testing.expect(try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair1.decode, 72));
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+
+    // Repeating same mask is skipped (still 1 ioctl).
+    try std.testing.expect(!try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair1.decode, 72));
+    try std.testing.expectEqual(@as(usize, 1), m.calls);
+
+    // Failed ioctl does not overwrite cached mask.
+    m.ret = .PERM;
+    try std.testing.expectError(error.PermissionDenied, setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair4.decode, 72));
+    try std.testing.expectEqual(@as(usize, 2), m.calls);
+    try std.testing.expect(cached.?.eql(pair1.decode));
+
+    // Retrying pair4 after clearing error succeeds and updates cache.
+    m.ret = .SUCCESS;
+    try std.testing.expect(try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, pair4.decode, 72));
+    try std.testing.expectEqual(@as(usize, 3), m.calls);
+    try std.testing.expect(cached.?.eql(pair4.decode));
+
+    // Returning to full unmasked fires once, then subsequent full is a no-op.
+    try std.testing.expect(try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, full72, 72));
+    try std.testing.expectEqual(@as(usize, 4), m.calls);
+    try std.testing.expect(!try setCuMaskCachedWithIoctl(&m, Mock.ioctlFn, 1, &cached, full72, 72));
+    try std.testing.expectEqual(@as(usize, 4), m.calls);
 }
