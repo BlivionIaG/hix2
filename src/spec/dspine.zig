@@ -205,17 +205,21 @@ pub const DSpineConfig = struct {
         if (self.spine_width <= 1 or active_k == 0) {
             return verify_core.buildLinearBlockMask(active_k);
         }
+        const child_nodes = std.math.mul(usize, @as(usize, active_k), @as(usize, self.spine_width)) catch
+            return error.TreeMaskCapacityExceeded;
+        if (child_nodes >= verify_core.MAX_BLOCK_M) {
+            return error.TreeMaskCapacityExceeded;
+        }
         var parents: [verify_core.MAX_BLOCK_M]u32 = @splat(0);
         var len: usize = 1;
         var spine_parent: u32 = 0;
         for (0..active_k) |_| {
             const next_spine: u32 = @intCast(len);
             var added: u32 = 0;
-            while (added < self.spine_width and len < verify_core.MAX_BLOCK_M) : (added += 1) {
+            while (added < self.spine_width) : (added += 1) {
                 parents[len] = spine_parent;
                 len += 1;
             }
-            if (next_spine >= len) break;
             spine_parent = next_spine;
         }
         return verify_core.buildTreeBlockMask(parents[0..len], bank_by_node);
@@ -384,6 +388,10 @@ pub fn buildZeroSyncVerifyPlan(opts: ZeroSyncVerifyOptions) !ZeroSyncVerifyPlan 
 
     const mask = try opts.cfg.buildBlockMask(opts.active_k, opts.bank_by_node);
     const is_tree = (mask.mode_flags & abi.HIX2_SPEC_MASK_FLAG_TREE) != 0;
+    if (is_tree or (opts.flags & abi.HIX2_SPEC_FLAG_TREE_MASK) != 0) {
+        if (opts.block_mask_va == 0) return error.NullBlockMaskVa;
+    }
+    if (is_tree and mask.depth_max != opts.active_k) return error.TreeMaskCapacityExceeded;
     var flags = opts.flags | abi.HIX2_SPEC_FLAG_WRITE_BANK_IDX;
     if (is_tree) flags |= abi.HIX2_SPEC_FLAG_TREE_MASK;
     if (opts.temperature > 0.0 and opts.top_k != 1) flags |= abi.HIX2_SPEC_FLAG_STOCHASTIC;
@@ -735,4 +743,52 @@ test "dspine zero-sync verify/rollback plan, patching, and end-to-end simulation
     }, 2);
     try std.testing.expect(!bad.ok);
     try std.testing.expectEqual(steps_before, ctrl.sched.verify_steps);
+
+    // Regression (PRRT_kwDOWFp85c7JmEKn): tree plan with block_mask_va == 0 must be rejected.
+    try std.testing.expectError(error.NullBlockMaskVa, buildZeroSyncVerifyPlan(.{
+        .cfg = cfg_tree,
+        .active_k = 1,
+        .anchor_tok = 0,
+        .seed = 42,
+        .base_bank = 1,
+        .num_banks = 4,
+        .bank_by_node = true,
+        .target_logits_va = 0x20000,
+        .draft_logits_va = 0x20800,
+        .draft_tokens_va = 0x21000,
+        .block_mask_va = 0,
+        .out_decision_va = 0x22000,
+        .rollback_entries_va = 0x23000,
+        .rollback_plan = rb_plan,
+        .vocab_size = 4,
+        .temperature = 1.0,
+    }));
+
+    // Regression (PRRT_kwDOWFp85c7JmEKt): wide spine tree exceeding 64-node mask capacity must fail fast.
+    const cfg_wide = DSpineConfig{
+        .version = .v2,
+        .vocab_size = 4,
+        .block_size = 32,
+        .spine_width = 8,
+        .use_context_kv = true,
+        .num_target_layers = 1,
+        .target_layer_ids = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const m_fit = try cfg_wide.buildBlockMask(7, true); // 1 + 7*8 = 57 <= 64
+    try std.testing.expectEqual(@as(u32, 57), m_fit.m_tokens);
+    try std.testing.expectEqual(@as(u32, 7), m_fit.depth_max);
+    try std.testing.expectError(error.TreeMaskCapacityExceeded, cfg_wide.buildBlockMask(8, true)); // 1 + 8*8 = 65 > 64
+    try std.testing.expectError(error.TreeMaskCapacityExceeded, buildZeroSyncVerifyPlan(.{
+        .cfg = cfg_wide,
+        .active_k = 31,
+        .anchor_tok = 0,
+        .num_banks = 4,
+        .target_logits_va = 0x20000,
+        .draft_tokens_va = 0x21000,
+        .block_mask_va = 0x21800,
+        .out_decision_va = 0x22000,
+        .rollback_entries_va = 0x23000,
+        .rollback_plan = rb_plan,
+        .vocab_size = 4,
+    }));
 }
