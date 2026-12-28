@@ -2971,7 +2971,7 @@ fn submitRoutedMoeHi2V7(
         const x_raw_va = blk_in_va + @as(u64, t) * @as(u64, H) * 2;
         const out_p_va = r_out_va + @as(u64, p) * @as(u64, H) * 2;
 
-        try hi2_v7_loader.launchFwhtQuantI8(
+        try hi2_v7_loader.launchFwhtQuantI8WithColOff(
             self.device,
             rk.q,
             kv7,
@@ -2982,6 +2982,7 @@ fn submitRoutedMoeHi2V7(
             1,
             H,
             e13.rot_in,
+            e13.col_off,
             e13.col_seed,
             q_pipe,
         );
@@ -3006,7 +3007,7 @@ fn submitRoutedMoeHi2V7(
             q_pipe,
         );
         try self.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
-        try hi2_v7_loader.launchFwhtQuantI8(
+        try hi2_v7_loader.launchFwhtQuantI8WithColOff(
             self.device,
             rk.q,
             kv7,
@@ -3017,6 +3018,7 @@ fn submitRoutedMoeHi2V7(
             1,
             inter,
             e2.rot_in,
+            e2.col_off,
             e2.col_seed,
             q_pipe,
         );

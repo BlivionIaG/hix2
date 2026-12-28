@@ -17,7 +17,7 @@ const hal = @import("../hal/hal.zig");
 const arena_mod = @import("../mem/arena.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const st = @import("../loader/safetensors.zig");
-const hi2_v7 = @import("hi2_v7.zig");
+pub const hi2_v7 = @import("hi2_v7.zig");
 
 /// 48-byte launch argument struct matching `hix2_v6_unrot_out_128` in `hi2_v6.hip`
 /// and `hi2_v6_metal.metal`.
