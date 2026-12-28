@@ -482,6 +482,13 @@ pub fn main(init: std.process.Init) !void {
     var pack_file_path: ?[]const u8 = null;
     var tokenizer_path = cli.tokenizer_path;
 
+    if (cli.command == .serve and cli.model_spec != null) {
+        if (cli_serve.isAceMusicModelDir(allocator, io, cli.model_spec.?)) {
+            try cli_serve.runAceMusicServe(allocator, io, cli.model_spec.?, cli.serve_host, cli.serve_port, cli.served_model_name_opt, out);
+            return;
+        }
+    }
+
     if (cli.shouldResolveModel()) {
         resolved_model_opt = try model_resolver.resolveAndPrepareModel(
             allocator,
