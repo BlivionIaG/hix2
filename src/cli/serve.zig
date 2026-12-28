@@ -4004,7 +4004,23 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
     const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
     const m5_res_toks: u32 = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (m5_max_seq > 65_536) 65_536 else 0;
 
-    // Auto KV mode picks FP16 when every PP stage fits without INT8 compression, else int8_per32.
+    const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
+    var mesh_owned_by_coord = false;
+    errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
+    mesh.* = try pp_coord.StageChannelMesh.init(
+        c.allocator,
+        c.io,
+        c.device,
+        c.hsaco_dir,
+        pp_w,
+        tp_w,
+        act_slot_bytes,
+        .device_uncached,
+        false,
+    );
+    errdefer if (!mesh_owned_by_coord) mesh.deinit();
+
+    // Auto KV mode probes after StageChannelMesh.init so channel VRAM allocations are accounted for.
     const m5_kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
         var fp16_fits_all = true;
         for (plan.slice(), 0..) |st, si| {
@@ -4032,22 +4048,6 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
         }
         break :blk_kv if (fp16_fits_all) .fp16 else .int8_per32;
     };
-
-    const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
-    var mesh_owned_by_coord = false;
-    errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
-    mesh.* = try pp_coord.StageChannelMesh.init(
-        c.allocator,
-        c.io,
-        c.device,
-        c.hsaco_dir,
-        pp_w,
-        tp_w,
-        act_slot_bytes,
-        .device_uncached,
-        false,
-    );
-    errdefer if (!mesh_owned_by_coord) mesh.deinit();
 
     try out.print(
         "[hix2-pp] mistral5 topology TP={d}xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} splits=",
