@@ -24,6 +24,7 @@ pub const Command = enum {
     bench,
     quality,
     @"init-config",
+    music,
 };
 
 pub const DecodeQosMode = enum {
@@ -94,6 +95,17 @@ pub const CliConfig = struct {
     init_config_spotlight_url: ?[]const u8 = null,
     init_config_write: bool = false,
     init_config_force: bool = false,
+
+    // Media generation (music)
+    music_model_dir: ?[]const u8 = null,
+    music_prompt: ?[]const u8 = null,
+    music_out_path: ?[]const u8 = null,
+    music_duration_sec: f32 = 1.0,
+    music_steps_opt: ?u32 = null,
+    music_guidance_opt: ?f32 = null,
+    music_seed: u64 = 0,
+    music_scheduler: []const u8 = "euler",
+    music_format: []const u8 = "pcm16",
 
     // Serve & memory budget
     serve_host: []const u8 = "0.0.0.0",
@@ -595,6 +607,7 @@ fn parseCommandToken(s: []const u8) ?Command {
     if (std.mem.eql(u8, s, "bench")) return .bench;
     if (std.mem.eql(u8, s, "quality")) return .quality;
     if (std.mem.eql(u8, s, "init-config")) return .@"init-config";
+    if (std.mem.eql(u8, s, "music")) return .music;
     return null;
 }
 
@@ -1133,6 +1146,69 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                     return error.InvalidArgs;
                 }
             },
+            .music => {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--model")) {
+                    c.music_model_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--prompt")) {
+                    c.music_prompt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--out")) {
+                    c.music_out_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--duration")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const d = std.fmt.parseFloat(f32, raw) catch {
+                        try out.print("Error: invalid --duration value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (!std.math.isFinite(d) or !(d > 0.0)) {
+                        try out.print("Error: --duration must be finite and > 0\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    c.music_duration_sec = d;
+                } else if (std.mem.eql(u8, sp.flag, "--steps")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const s = std.fmt.parseInt(u32, raw, 10) catch {
+                        try out.print("Error: invalid --steps value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (s == 0) return error.InvalidArgs;
+                    c.music_steps_opt = s;
+                } else if (std.mem.eql(u8, sp.flag, "--guidance")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    const g = std.fmt.parseFloat(f32, raw) catch {
+                        try out.print("Error: invalid --guidance value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                    if (!std.math.isFinite(g) or g < 0.0) return error.InvalidArgs;
+                    c.music_guidance_opt = g;
+                } else if (std.mem.eql(u8, sp.flag, "--seed")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    c.music_seed = std.fmt.parseInt(u64, raw, 10) catch {
+                        try out.print("Error: invalid --seed value '{s}'\n", .{raw});
+                        return error.InvalidArgs;
+                    };
+                } else if (std.mem.eql(u8, sp.flag, "--scheduler")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (!std.ascii.eqlIgnoreCase(raw, "euler") and !std.ascii.eqlIgnoreCase(raw, "heun")) {
+                        try out.print("Error: --scheduler must be euler or heun (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.music_scheduler = raw;
+                } else if (std.mem.eql(u8, sp.flag, "--format")) {
+                    const raw = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (!std.ascii.eqlIgnoreCase(raw, "pcm16") and !std.ascii.eqlIgnoreCase(raw, "f32")) {
+                        try out.print("Error: --format must be pcm16 or f32 (got '{s}')\n", .{raw});
+                        return error.InvalidArgs;
+                    }
+                    c.music_format = raw;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    try out.print("Unknown music option: {s} (use hix2 music --help)\n", .{arg});
+                    return error.InvalidArgs;
+                } else {
+                    try out.print("Unexpected music argument: {s}\n", .{arg});
+                    return error.InvalidArgs;
+                }
+            },
         }
     }
 
@@ -1151,6 +1227,20 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 .write = c.init_config_write,
                 .force = c.init_config_force,
             }, out);
+        },
+        .music => {
+            if (c.music_model_dir == null or c.music_model_dir.?.len == 0) {
+                try out.print("Error: 'hix2 music' requires --model <model-dir> (use hix2 music --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.music_prompt == null or std.mem.trim(u8, c.music_prompt.?, " \t\r\n").len == 0) {
+                try out.print("Error: 'hix2 music' requires --prompt <text> (use hix2 music --help)\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.music_out_path == null or c.music_out_path.?.len == 0) {
+                try out.print("Error: 'hix2 music' requires --out <output.wav> (use hix2 music --help)\n", .{});
+                return error.InvalidArgs;
+            }
         },
         .pack => {
             if (c.pack_model_dir == null) {
@@ -1385,6 +1475,24 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spotlight-url <url>             Optional Spotlight server URL (omp only; writes spotlight.url + spotlight.model)
             \\  --write                           Atomically write config file(s) under $HOME (refuses to overwrite without --force)
             \\  --force                           Overwrite existing config file(s) when used with --write
+            \\  -h, --help                        Show this help message
+            \\
+        , .{}),
+        .music => try out.print(
+            \\Usage: hix2 music --model <dir> --prompt <text> --out <output.wav> [options]
+            \\
+            \\Required:
+            \\  --model <dir>                     Directory containing config.json + model.safetensors
+            \\  --prompt <text>                   Text prompt for music generation
+            \\  --out <output.wav>                Output WAV file path
+            \\
+            \\Options:
+            \\  --duration <sec>                  Duration in seconds (default: 1.0)
+            \\  --steps <n>                       Denoising steps override
+            \\  --guidance <f>                    Classifier-free guidance scale override
+            \\  --seed <u64>                      RNG seed (default: 0)
+            \\  --scheduler <euler|heun>          ODE scheduler (default: euler)
+            \\  --format <pcm16|f32>              WAV sample format (default: pcm16)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -2741,4 +2849,41 @@ test "prefill chunk serving rejects architectures without an override" {
     cli.command = .@"test";
     cli.prefill_chunk_opt = 32;
     try cli.validateServePrefillChunk(.inkling2_loop, &out);
+}
+
+test "hix2 music CLI parsing and validation" {
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{
+            "music", "--model", "/tmp/ace", "--prompt", "lo-fi synth", "--out", "/tmp/out.wav",
+            "--duration", "0.5", "--steps", "4", "--guidance", "2.5", "--seed", "123",
+            "--scheduler", "heun", "--format", "f32",
+        };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(Command.music, c.command);
+        try std.testing.expectEqualStrings("/tmp/ace", c.music_model_dir.?);
+        try std.testing.expectEqualStrings("lo-fi synth", c.music_prompt.?);
+        try std.testing.expectEqualStrings("/tmp/out.wav", c.music_out_path.?);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), c.music_duration_sec, 1e-6);
+        try std.testing.expectEqual(@as(?u32, 4), c.music_steps_opt);
+        try std.testing.expectEqual(@as(u64, 123), c.music_seed);
+        try std.testing.expectEqualStrings("heun", c.music_scheduler);
+        try std.testing.expectEqualStrings("f32", c.music_format);
+    }
+    const bad = [_][]const []const u8{
+        &.{ "music", "--prompt", "x", "--out", "o.wav" },
+        &.{ "music", "--model", "m", "--out", "o.wav" },
+        &.{ "music", "--model", "m", "--prompt", "x" },
+        &.{ "music", "--model", "m", "--prompt", "x", "--out", "o.wav", "--scheduler", "ddim" },
+        &.{ "music", "--model", "m", "--prompt", "x", "--out", "o.wav", "--duration", "-1" },
+    };
+    for (bad) |argv| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
 }

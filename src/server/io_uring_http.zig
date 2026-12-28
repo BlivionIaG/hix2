@@ -701,6 +701,7 @@ pub const IoUringHttpServer = struct {
             .anthropic_messages => "/v1/messages",
             .spotlight, .spotlight_probe => "/v1/spotlight",
             .decisions, .decisions_probe => "/v1/decisions",
+            .audio_generations => "/v1/audio/generations",
             .health => "/health",
             .models => "/v1/models",
             .metrics => "/metrics",
@@ -1356,6 +1357,15 @@ pub const IoUringHttpServer = struct {
                     try c.tx_pending.appendSlice(self.allocator, resp);
                     c.close_after_send = true;
                 }
+                try self.armSend(idx);
+            },
+            .audio_generations => {
+                const body = try api.formatApiErrorJson(self.allocator, "not_implemented_error", "audio generations endpoint requires an ace_music model (use: hix2 music)");
+                defer self.allocator.free(body);
+                const resp = try formatHttpJsonResponse(self.allocator, "501 Not Implemented", body, false);
+                defer self.allocator.free(resp);
+                try c.tx_pending.appendSlice(self.allocator, resp);
+                c.close_after_send = true;
                 try self.armSend(idx);
             },
             .decisions_probe => {

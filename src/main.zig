@@ -322,6 +322,34 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (cli.command == .music) {
+        const ace_music = @import("model/ace_music/mod.zig");
+        const dit = @import("model/dit/mod.zig");
+        var bundle = try ace_music.loader.loadConfigAndWeights(allocator, io, cli.music_model_dir.?);
+        defer bundle.deinit();
+        const pipe = try bundle.pipelineView();
+        const text_emb = try ace_music.loader.textToEmbedAlloc(allocator, cli.music_prompt.?, bundle.cfg.text_embed_dim);
+        defer allocator.free(text_emb);
+        const sched: dit.scheduler.SchedulerKind = if (std.ascii.eqlIgnoreCase(cli.music_scheduler, "heun")) .heun else .euler;
+        const fmt: ace_music.wav.SampleFormat = if (std.ascii.eqlIgnoreCase(cli.music_format, "f32")) .f32 else .pcm16;
+        const wav_bytes = try pipe.generateWav(allocator, .{
+            .text_embeds = text_emb,
+            .duration_sec = cli.music_duration_sec,
+            .guidance_scale = cli.music_guidance_opt,
+            .num_steps = cli.music_steps_opt,
+            .scheduler = sched,
+            .seed = cli.music_seed,
+            .wav_format = fmt,
+        });
+        defer allocator.free(wav_bytes);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cli.music_out_path.?, .data = wav_bytes });
+        try out.print(
+            "ace_music: wrote {s} ({d} bytes, {d} Hz, {d} ch, {s}, {s})\n",
+            .{ cli.music_out_path.?, wav_bytes.len, bundle.cfg.sample_rate, bundle.cfg.audio_channels, cli.music_format, cli.music_scheduler },
+        );
+        return;
+    }
+
     // Quality input validation (tokenizer/corpus/empty text) must fail before any GPU init.
     var quality_inputs: ?cli_quality.Inputs = null;
     defer if (quality_inputs) |*qi| qi.deinit(allocator);
@@ -1513,6 +1541,7 @@ test {
     _ = @import("model/d1/engine.zig");
     _ = @import("model/dit/mod.zig");
     _ = @import("model/ace_music/mod.zig");
+    _ = @import("server/audio_api.zig");
     _ = @import("server/systemone_api.zig");
     _ = @import("media/aac.zig");
     _ = @import("media/h264.zig");
