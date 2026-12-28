@@ -684,6 +684,38 @@ pub fn readStaticRelProjTransposedF16(
     return out;
 }
 
+pub const DenseDecodedBytes = struct {
+    rows: usize,
+    cols: usize,
+    fp16_bytes: usize,
+    i8_bytes: usize,
+};
+
+/// Computes the exact VRAM arena reservation needed to decode a dense `.hi2v7blob`
+/// entry into row-major FP16 plus its sym-I8 shadow (`weights` + `f32` row scales),
+/// reading only the 128-byte `Hi2V7BlobHeader` from the pack stream.
+pub fn denseHi2V7DecodedBytes(
+    stream: *const hix2pack.Hix2PackStream,
+    e: *const hix2pack.Hix2PackEntry,
+) !DenseDecodedBytes {
+    var hdr_buf: [@sizeOf(hi2_v7.Hi2V7BlobHeader)]u8 = undefined;
+    try stream.readEntryRange(e, 0, &hdr_buf);
+    var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), &hdr_buf);
+    _ = try hi2_v7.validateBlobHeader(&hdr);
+    const rows: usize = hdr.r_slice;
+    const cols: usize = hdr.k_pad;
+    const elems = try std.math.mul(usize, rows, cols);
+    const f16_raw = try std.math.mul(usize, elems, @sizeOf(u16));
+    const rs_raw = try std.math.mul(usize, rows, @sizeOf(f32));
+    return .{
+        .rows = rows,
+        .cols = cols,
+        .fp16_bytes = std.mem.alignForward(usize, f16_raw, 64) + 128,
+        .i8_bytes = std.mem.alignForward(usize, elems, 64) + std.mem.alignForward(usize, rs_raw, 64) + 128,
+    };
+}
+
 pub fn staticRowCount(
     allocator: std.mem.Allocator,
     stream: *const hix2pack.Hix2PackStream,
@@ -1654,6 +1686,21 @@ test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head l
     const qv = try hi2_v7.parseBlob(q_blob);
     try std.testing.expectEqual(@as(u32, 0x55667788), qv.codes[0]);
     try std.testing.expectEqual(@as(f32, 0.125), qv.row_scale[0]);
+
+    // Verify decoded-dimension arena sizing covers full FP16 + sym-I8 even when blob is smaller.
+    const q_ent = stream.getEntry("model.llm.layers.0.attn.wq_du.hi2v7blob") orelse return error.MissingEntry;
+    const q_dec = try denseHi2V7DecodedBytes(&stream, q_ent);
+    try std.testing.expectEqual(@as(usize, q_rows), q_dec.rows);
+    try std.testing.expectEqual(@as(usize, H), q_dec.cols);
+    try std.testing.expect(q_dec.fp16_bytes >= @as(usize, q_rows) * H * @sizeOf(u16) + 128);
+    try std.testing.expect(q_dec.i8_bytes >= @as(usize, q_rows) * H + @as(usize, q_rows) * @sizeOf(f32) + 128);
+
+    const u_ent = stream.getEntry("model.llm.unembed.hi2v7blob") orelse return error.MissingEntry;
+    const u_dec = try denseHi2V7DecodedBytes(&stream, u_ent);
+    try std.testing.expectEqual(@as(usize, u_rows), u_dec.rows);
+    try std.testing.expectEqual(@as(usize, H), u_dec.cols);
+    try std.testing.expect(u_dec.fp16_bytes >= @as(usize, u_rows) * H * @sizeOf(u16) + 128);
+    try std.testing.expect(u_dec.i8_bytes >= @as(usize, u_rows) * H + @as(usize, u_rows) * @sizeOf(f32) + 128);
 
     // Legacy BF16 tensors pass through verbatim, and raw triplet fields are not leaked.
     try std.testing.expect(stream.getEntry("model.llm.unembed.hi2v7_codes") == null);

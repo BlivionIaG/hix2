@@ -1472,7 +1472,7 @@ pub const MegaModel = struct {
         strip_legacy_i8: bool,
         offload_moe: bool,
         host_embed: bool,
-    ) usize {
+    ) !usize {
         _ = vocab_size;
         const meta = stream.header.meta;
         const is_v7 = hi2_v7_pack.hasHi2V7Experts(stream);
@@ -1520,9 +1520,14 @@ pub const MegaModel = struct {
                         static_bytes += std.mem.alignForward(usize, raw_len + 1024, 256);
                     }
                 } else {
-                    // Pre-quantized plain8 dense blob decoded to FP16 + sym-I8.
-                    static_bytes += std.mem.alignForward(usize, raw_len * 2 + 1024, 256);
-                    dense_i8_bytes += std.mem.alignForward(usize, raw_len * 2 + 4096, 64);
+                    // Size decoded FP16 (+ sym-I8 shadow) from exact HI2BLOB7 header dimensions.
+                    const dec = try hi2_v7_pack.denseHi2V7DecodedBytes(stream, &e);
+                    const is_embed_blob = std.mem.eql(u8, e.name, "model.llm.embed.hi2v7blob") or
+                        std.mem.eql(u8, e.name, "embed_tokens.hi2v7blob");
+                    static_bytes += dec.fp16_bytes;
+                    if (!is_embed_blob) {
+                        dense_i8_bytes += dec.i8_bytes;
+                    }
                 }
             } else if (is_sharded_dense or std.mem.endsWith(u8, e.name, ".q_scale") or std.mem.endsWith(u8, e.name, ".rel_scale") or std.mem.endsWith(u8, e.name, ".k_conv_w") or std.mem.endsWith(u8, e.name, ".v_conv_w")) {
                 static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world + 8192, 64);
@@ -1745,7 +1750,7 @@ pub const MegaModel = struct {
         const vocab_start: u32 = sh_plan.vocabStart();
         const vocab_local: u32 = sh_plan.vocabLocal();
 
-        const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
+        const arena_bytes = try computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
 
