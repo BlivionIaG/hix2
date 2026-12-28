@@ -2,6 +2,7 @@
 #include "hix2_common.h"
 #include "hix2_qwen4.h"
 #include "hix2_qsa_prefill.h"
+#include "hix2_kir_mma.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
 #define apply_partial_neox_rope_128 hix2_apply_partial_neox_rope_128
@@ -605,25 +606,17 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
     const float scale_l2 = args.attn_scale * HIX2_LOG2E;
     const uint32_t h_q = args.num_q_heads;
 
-    using br1_f32x8 = float __attribute__((ext_vector_type(8)));
-    using br1_f16x16 = _Float16 __attribute__((ext_vector_type(16)));
-    using br1_i32x4 = int32_t __attribute__((ext_vector_type(4)));
-    using br1_i32x8 = int32_t __attribute__((ext_vector_type(8)));
+    using br1_f32x8 = hix2_kir::kir_f32x8;
+    using br1_f16x16 = hix2_kir::kir_f16x16;
+    using br1_i32x4 = hix2_kir::kir_i32x4;
+    using br1_i32x8 = hix2_kir::kir_i32x8;
     using br1_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
     auto br1_wmma = [](br1_f16x16 a, br1_f16x16 b, br1_f32x8 c) -> br1_f32x8 {
-#if defined(__HIP_DEVICE_COMPILE__)
-        if constexpr (HasWmma) return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#endif
-        (void)a; (void)b;
-        return c;
+        return hix2_kir::kir_wmma_f32_f16(a, b, c);
     };
-    auto br1_wmma_row = [](int lane_i, int i) -> int { return (i << 1) | (lane_i >> 4); };
+    auto br1_wmma_row = [](int lane_i, int i) -> int { return hix2_kir::kir_wmma_row(lane_i, i); };
     auto br1_wmma_i8 = [](br1_i32x4 a, br1_i32x4 b, br1_i32x8 c) -> br1_i32x8 {
-#if defined(__HIP_DEVICE_COMPILE__)
-        if constexpr (HasWmma) return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
-#endif
-        (void)a; (void)b;
-        return c;
+        return hix2_kir::kir_wmma_i32_s8(a, b, c);
     };
     auto br1_pack16 = [](br1_u32x4 lo, br1_u32x4 hi) -> br1_f16x16 {
         uint32_t tmp[8] = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};

@@ -2684,6 +2684,7 @@ fn submitRoutedMoeHi2V7Grouped(
         var uniform_w13_fwht = true;
         var ref_rot_in: u16 = 0;
         var ref_col_seed: u32 = 0;
+        var ref_col_off: u32 = 0;
         var has_ref = false;
         for (e13_list) |m13| {
             if (m13.desc_va == 0) continue;
@@ -2696,8 +2697,9 @@ fn submitRoutedMoeHi2V7Grouped(
             } else if (!has_ref) {
                 ref_rot_in = m13.rot_in;
                 ref_col_seed = m13.col_seed;
+                ref_col_off = m13.col_off;
                 has_ref = true;
-            } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed) {
+            } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed or m13.col_off != ref_col_off) {
                 uniform_w13_fwht = false;
             }
         }
@@ -2744,7 +2746,7 @@ fn submitRoutedMoeHi2V7Grouped(
             try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
             try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
 
-            try hi2_v7_loader.launchFwhtQuantI8(
+            try hi2_v7_loader.launchFwhtQuantI8WithColOff(
                 self.device,
                 rk.q,
                 kv7,
@@ -2755,6 +2757,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 m_tokens,
                 H,
                 ref_rot_in,
+                ref_col_off,
                 ref_col_seed,
                 q_par,
             );
