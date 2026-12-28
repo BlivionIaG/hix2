@@ -1,4 +1,6 @@
 //! JSON configuration parser and validator for `MiniMax-H3` video DiT (`§10F`).
+//! Note: paired with the converted `hix2` flat-key safetensors schema (see `tensor_map.zig`);
+//! raw released `diffusers` `MiniMaxAI/MiniMax-H3` checkpoint adaptation lands in a follow-up wave.
 
 const std = @import("std");
 const dit = @import("../dit/mod.zig");
@@ -40,7 +42,7 @@ pub const MiniMaxH3Config = struct {
 
     pub fn latentShape(self: *const MiniMaxH3Config) Error!struct { t: usize, h: usize, w: usize } {
         try self.validate();
-        const lt = @max(@as(usize, self.num_frames) / @as(usize, self.temporal_compression), 1);
+        const lt = 1 + (@as(usize, self.num_frames - 1) / @as(usize, self.temporal_compression));
         const lh = @as(usize, self.height) / @as(usize, self.spatial_compression);
         const lw = @as(usize, self.width) / @as(usize, self.spatial_compression);
         return .{ .t = lt, .h = lh, .w = lw };
@@ -75,7 +77,10 @@ pub const MiniMaxH3Config = struct {
         if ((self.height % self.spatial_compression) != 0 or (self.width % self.spatial_compression) != 0) {
             return Error.InvalidMiniMaxH3Config;
         }
-        const lt = @max(@as(usize, self.num_frames) / @as(usize, self.temporal_compression), 1);
+        if (((self.num_frames - 1) % self.temporal_compression) != 0) {
+            return Error.InvalidMiniMaxH3Config;
+        }
+        const lt = 1 + (@as(usize, self.num_frames - 1) / @as(usize, self.temporal_compression));
         const lh = @as(usize, self.height) / @as(usize, self.spatial_compression);
         const lw = @as(usize, self.width) / @as(usize, self.spatial_compression);
         if (self.patch_t == 0 or self.patch_h == 0 or self.patch_w == 0) return Error.InvalidMiniMaxH3Config;
@@ -190,14 +195,21 @@ test "MiniMaxH3Config default, JSON parse, and rejection cases" {
     const def = MiniMaxH3Config{};
     try def.validate();
     const ls = try def.latentShape();
-    try std.testing.expectEqual(@as(usize, 4), ls.t);
+    try std.testing.expectEqual(@as(usize, 5), ls.t);
     try std.testing.expectEqual(@as(usize, 64), ls.h);
     try std.testing.expectEqual(@as(usize, 64), ls.w);
 
+    const single_frame = MiniMaxH3Config{ .num_frames = 1 };
+    try std.testing.expectEqual(@as(usize, 1), (try single_frame.latentShape()).t);
+
+    const non_causal = MiniMaxH3Config{ .num_frames = 4, .temporal_compression = 2 };
+    try std.testing.expectError(Error.InvalidMiniMaxH3Config, non_causal.validate());
+
     const json =
-        \\{"model_type":"minimax_h3","width":8,"height":8,"num_frames":4,"fps_num":24,"fps_den":1,"latent_channels":2,"temporal_compression":2,"spatial_compression":2,"patch_t":1,"patch_h":2,"patch_w":2,"hidden_size":12,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":6,"intermediate_size":12,"text_embed_dim":4,"rope_t_dim":2,"rope_h_dim":2,"rope_w_dim":2,"num_inference_steps":2}
+        \\{"model_type":"minimax_h3","width":8,"height":8,"num_frames":5,"fps_num":24,"fps_den":1,"latent_channels":2,"temporal_compression":2,"spatial_compression":2,"patch_t":1,"patch_h":2,"patch_w":2,"hidden_size":12,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":6,"intermediate_size":12,"text_embed_dim":4,"rope_t_dim":2,"rope_h_dim":2,"rope_w_dim":2,"num_inference_steps":2}
     ;
     const cfg = try MiniMaxH3Config.parseFromJson(allocator, json);
+    try std.testing.expectEqual(@as(usize, 3), (try cfg.latentShape()).t);
     try std.testing.expectEqual(@as(usize, 8), try cfg.patchDim());
 
     try std.testing.expectError(

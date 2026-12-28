@@ -1,5 +1,11 @@
 //! Safetensors tensor name mapper and manifest validator for `MiniMax-H3` video DiT (`§10F`).
 //! Reuses `src/loader/safetensors.zig` directly.
+//!
+//! Schema scope: expects the converted `hix2` flat-key safetensors layout (`time_embed.*`,
+//! `text_proj.*`, `patch_in.*`, `final_adaln.*`, `patch_out.*`, `blocks.{i}.*` under optional
+//! `""`, `"transformer."`, or `"model."` prefixes). Direct loading of raw released `diffusers`
+//! `MiniMaxAI/MiniMax-H3` checkpoints (`proj_in`, packed H3 attention/FFN blocks) is not yet
+//! implemented and will land as a dedicated checkpoint adapter in a follow-up wave.
 
 const std = @import("std");
 const safetensors = @import("../../loader/safetensors.zig");

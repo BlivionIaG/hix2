@@ -1,6 +1,7 @@
 //! End-to-end CPU reference pipeline for `MiniMax-H3` video DiT + `hw_encode` wiring (`§10F`, `§10C.5`).
 //! Reuses `src/model/dit/` (3D patchify, 3D factorized RoPE, AdaLN-Zero DiT blocks, Euler/Heun + CFG)
 //! and streams decoded RGB24 frames directly into `src/media/hw_encode.zig::VideoEncoder`.
+//! Note: expects weights converted to the `hix2` flat-key schema (see `tensor_map.zig`).
 
 const std = @import("std");
 const dit = @import("../dit/mod.zig");
@@ -346,7 +347,7 @@ test "MiniMaxH3Pipeline end-to-end safetensors load -> 3D DiT -> hw_encode Y4M a
     const loader = @import("loader.zig");
 
     const cfg_json =
-        \\{"model_type":"minimax_h3","width":8,"height":8,"num_frames":4,"fps_num":24,"fps_den":1,"latent_channels":2,"temporal_compression":2,"spatial_compression":2,"patch_t":1,"patch_h":2,"patch_w":2,"hidden_size":12,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":6,"intermediate_size":12,"text_embed_dim":4,"rope_t_dim":2,"rope_h_dim":2,"rope_w_dim":2,"guidance_scale":1.5,"num_inference_steps":2}
+        \\{"model_type":"minimax_h3","width":8,"height":8,"num_frames":5,"fps_num":24,"fps_den":1,"latent_channels":2,"temporal_compression":2,"spatial_compression":2,"patch_t":1,"patch_h":2,"patch_w":2,"hidden_size":12,"num_hidden_layers":1,"num_attention_heads":2,"head_dim":6,"intermediate_size":12,"text_embed_dim":4,"rope_t_dim":2,"rope_h_dim":2,"rope_w_dim":2,"guidance_scale":1.5,"num_inference_steps":2}
     ;
     const cfg = try config.MiniMaxH3Config.parseFromJson(allocator, cfg_json);
     const st_bytes = try loader.buildSyntheticSafetensorsAlloc(allocator, &cfg, "transformer.", .bf16, true, 314);
@@ -373,7 +374,7 @@ test "MiniMaxH3Pipeline end-to-end safetensors load -> 3D DiT -> hw_encode Y4M a
     const parsed = try hw_encode.parseY4m(res.bytes);
     try std.testing.expectEqual(@as(u32, 8), parsed.cfg.width);
     try std.testing.expectEqual(@as(u32, 8), parsed.cfg.height);
-    try std.testing.expectEqual(@as(usize, 4), parsed.frame_count);
+    try std.testing.expectEqual(@as(usize, 5), parsed.frame_count);
 
     // Explicit HW encode request fails closed when unavailable.
     try std.testing.expectError(hw_encode.Error.BackendUnavailable, pipe.generateVideo(allocator, .{

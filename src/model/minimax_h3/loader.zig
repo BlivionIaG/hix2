@@ -1,5 +1,7 @@
 //! Safetensors weight loader for `MiniMax-H3` video DiT (`§10F`).
 //! Supports F32, F16, and BF16 tensors plus optional linear RGB VAE head (`vae.decoder.proj.{weight,bias}`).
+//! Expects the converted `hix2` flat-key schema documented in `tensor_map.zig` (raw released
+//! `diffusers` `MiniMaxAI/MiniMax-H3` checkpoints require a follow-up adapter).
 
 const std = @import("std");
 const safetensors = @import("../../loader/safetensors.zig");
