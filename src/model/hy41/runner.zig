@@ -428,7 +428,7 @@ pub const Hy41Runtime = struct {
             mb * cfg.hc_mult * H * 4 + // streams + alt
             mb * H * 36 + // h/norm/proj/moe/shared/last_prenorm_h
             mb * max_h_local * (cfg.qkHeadDim() * 6 + cfg.kv_lora_rank * 4 + cfg.v_head_dim * 4) +
-            4 * max_h_local * 8 * (2 + 512) * 4 + // mla_split_buf (decode split-K partials)
+            64 * (2 + 512) * 4 + // mla_split_buf (decode split-K partials, hm * n_splits <= 64)
             mb * cfg.dense_intermediate_size / tp_world * 8 +
             mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4 +
             (2 * cfg.n_routed_experts + mb * cfg.num_experts_per_tok) * 4 +
@@ -605,7 +605,7 @@ pub const Hy41Runtime = struct {
             rc.attn_gate = try rc.scratch_arena.alloc(mb * max_h_local * cfg.v_head_dim * 2, 256);
             rc.attn_read = try rc.scratch_arena.alloc(mb * max_h_local * cfg.kv_lora_rank * 2, 256);
             rc.attn_out = try rc.scratch_arena.alloc(mb * max_h_local * cfg.v_head_dim * 2, 256);
-            rc.mla_split_buf = try rc.scratch_arena.alloc(4 * max_h_local * 8 * (2 + 512) * 4, 256);
+            rc.mla_split_buf = try rc.scratch_arena.alloc(64 * (2 + 512) * 4, 256);
             rc.proj_out = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.proj_norm = try rc.scratch_arena.alloc(mb * H * 2, 256);
             rc.dense_g = try rc.scratch_arena.alloc(mb * plan.local_dense_inter * 2, 256);
