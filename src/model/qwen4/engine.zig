@@ -1758,12 +1758,36 @@ pub const Qwen4Engine = struct {
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
             const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
                 (std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null);
+            const fitq2_gdn_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_gdn_slice_fitq2_tp_m8 else rk.k.verify_gdn_slice_fitq2_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_gdn_slice_fitq2_tp
+            else
+                rk.k.verify_gdn_slice_fitq2;
+            const fitq2_qsa_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_qsa_slice_fitq2_tp_m8 else rk.k.verify_qsa_slice_fitq2_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_qsa_slice_fitq2_tp
+            else
+                rk.k.verify_qsa_slice_fitq2;
+            const fitq2_lm_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_lm_slice_fitq2_tp_m8 else rk.k.verify_lm_slice_fitq2_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_lm_slice_fitq2_tp
+            else
+                rk.k.verify_lm_slice_fitq2;
+            const fitq2_moe_k = if (primary_m8)
+                (if (self.tp_world > 1) rk.k.verify_moe_layer_fitq2_tp_m8 else rk.k.verify_moe_layer_fitq2_m8)
+            else if (self.tp_world > 1)
+                rk.k.verify_moe_layer_fitq2_tp
+            else
+                rk.k.verify_moe_layer_fitq2;
             const fitq2_slices_ok = is_fitq2 and !split_env_disabled and
-                ((if (self.tp_world > 1) rk.k.verify_gdn_slice_fitq2_tp else rk.k.verify_gdn_slice_fitq2).symbol_ptr != 0) and
-                ((if (self.tp_world > 1) rk.k.verify_qsa_slice_fitq2_tp else rk.k.verify_qsa_slice_fitq2).symbol_ptr != 0) and
-                ((if (self.tp_world > 1) rk.k.verify_lm_slice_fitq2_tp else rk.k.verify_lm_slice_fitq2).symbol_ptr != 0) and
-                ((if (self.tp_world > 1) rk.k.verify_moe_layer_fitq2_tp else rk.k.verify_moe_layer_fitq2).symbol_ptr != 0);
-            if ((has_verify_spec or fitq2_slices_ok) and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6) and (!is_fitq2 or fitq2_slices_ok)) {
+                fitq2_gdn_k.symbol_ptr != 0 and
+                fitq2_qsa_k.symbol_ptr != 0 and
+                fitq2_lm_k.symbol_ptr != 0 and
+                fitq2_moe_k.symbol_ptr != 0;
+            if ((has_verify_spec or fitq2_slices_ok) and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6 or is_fitq2) and (!is_fitq2 or fitq2_slices_ok)) {
                 var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
                 bank_sls[0] = sls_in;
                 var bank_alloced: usize = 1;
@@ -1858,7 +1882,7 @@ pub const Qwen4Engine = struct {
                 else
                     zero_k;
                 const gdn_slice_k = if (is_fitq2)
-                    (if (self.tp_world > 1) rk.k.verify_gdn_slice_fitq2_tp else rk.k.verify_gdn_slice_fitq2)
+                    fitq2_gdn_k
                 else if (primary_m8)
                     gdn_slice_m8_k
                 else if (is_v6)
@@ -1874,7 +1898,7 @@ pub const Qwen4Engine = struct {
                 else
                     zero_k;
                 const qsa_slice_k = if (is_fitq2)
-                    (if (self.tp_world > 1) rk.k.verify_qsa_slice_fitq2_tp else rk.k.verify_qsa_slice_fitq2)
+                    fitq2_qsa_k
                 else if (primary_m8)
                     qsa_slice_m8_k
                 else if (is_v6)
@@ -1890,7 +1914,7 @@ pub const Qwen4Engine = struct {
                 else
                     zero_k;
                 const lm_slice_k = if (is_fitq2)
-                    (if (self.tp_world > 1) rk.k.verify_lm_slice_fitq2_tp else rk.k.verify_lm_slice_fitq2)
+                    fitq2_lm_k
                 else if (primary_m8)
                     lm_slice_m8_k
                 else if (is_v6)
@@ -1906,7 +1930,7 @@ pub const Qwen4Engine = struct {
                 else
                     zero_k;
                 const moe_layer_k = if (is_fitq2)
-                    (if (self.tp_world > 1) rk.k.verify_moe_layer_fitq2_tp else rk.k.verify_moe_layer_fitq2)
+                    fitq2_moe_k
                 else if (primary_m8)
                     moe_layer_m8_k
                 else if (is_v6)
