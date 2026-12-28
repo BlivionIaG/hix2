@@ -235,6 +235,7 @@ pub fn planBurstPreemption(
         if (slot.is_decoding) remaining_decoders += 1;
     }
 
+    const min_reclaim = if (needed_blocks > 0) @max(policy.min_reclaim_blocks, @as(usize, 1)) else policy.min_reclaim_blocks;
     const max_pick = @min(policy.max_preemptions_per_boundary, MAX_PLAN_PREEMPTIONS);
     var decision = PreemptDecision{
         .shed_arrivals = shed_arrivals,
@@ -253,7 +254,7 @@ pub fn planBurstPreemption(
                 saw_below_low_watermark = true;
                 continue;
             }
-            if (slot.held_blocks < policy.min_reclaim_blocks) continue;
+            if (slot.held_blocks < min_reclaim) continue;
             if (slot.is_decoding and remaining_decoders <= min_decoders) {
                 saw_protected_decoder = true;
                 continue;
@@ -584,4 +585,40 @@ test "planBurstPreemption deterministic multi-burst c=16+ simulation" {
     try std.testing.expectEqual(@as(usize, 8), total_shed);
     try std.testing.expectEqual(@as(usize, 5), total_preempted);
     try std.testing.expectEqual(@as(usize, 13), active_len);
+}
+
+test "planBurstPreemption skips zero-block victims for block-driven preemption" {
+    const policy = BurstPreemptPolicy{
+        .low_watermark_tokens = 32,
+        .burst_queue_threshold = 16,
+        .hard_queue_cap = 64,
+        .max_preemptions_per_boundary = 2,
+        .min_reclaim_blocks = 0,
+    };
+
+    const slots = [_]ClientBufferState{
+        .{ .slot_index = 0, .arrival_seq = 1, .buffered_tokens = 512, .is_decoding = true, .sdma0_offload_ready = true, .held_blocks = 0 },
+        .{ .slot_index = 1, .arrival_seq = 2, .buffered_tokens = 128, .is_decoding = true, .sdma0_offload_ready = false, .held_blocks = 24 },
+        .{ .slot_index = 2, .arrival_seq = 3, .buffered_tokens = 64, .is_decoding = true, .sdma0_offload_ready = true, .held_blocks = 0 },
+    };
+
+    // Block-driven preemption skips held_blocks == 0 even with highest slack and SDMA0 readiness.
+    const d_block = planBurstPreemption(&slots, 4, 16, true, policy);
+    try std.testing.expectEqual(PreemptReason.burst_preempt, d_block.reason);
+    try std.testing.expectEqualSlices(usize, &[_]usize{1}, d_block.victims());
+    try std.testing.expectEqual(@as(usize, 24), d_block.reclaimed_blocks);
+
+    // Block-driven preemption with only zero-block candidates preempts nobody.
+    const zero_only = [_]ClientBufferState{
+        .{ .slot_index = 0, .arrival_seq = 1, .buffered_tokens = 512, .is_decoding = true, .sdma0_offload_ready = true, .held_blocks = 0 },
+        .{ .slot_index = 1, .arrival_seq = 2, .buffered_tokens = 256, .is_decoding = true, .sdma0_offload_ready = true, .held_blocks = 0 },
+    };
+    const d_none = planBurstPreemption(&zero_only, 4, 16, true, policy);
+    try std.testing.expect(!d_none.shouldPreempt());
+    try std.testing.expectEqual(@as(usize, 0), d_none.reclaimed_blocks);
+
+    // Queue-only pressure (needed_blocks == 0) preserves min_reclaim_blocks == 0 eligibility.
+    const d_queue = planBurstPreemption(&slots, 20, 0, true, policy);
+    try std.testing.expectEqual(PreemptReason.burst_preempt, d_queue.reason);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 0, 1 }, d_queue.victims());
 }
