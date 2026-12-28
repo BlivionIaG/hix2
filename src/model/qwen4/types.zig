@@ -2273,7 +2273,7 @@ pub fn computeWeightVramBytesTpExStageWithMoeBudget(
                 isV7ExpertSidecarEntry(ent.name));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
-            if (v7_ep_active and isV7ExpertBlobEntry(ent.name)) {
+            if (v7_ep_active and (isV7ExpertBlobEntry(ent.name) or isV7ExpertSidecarEntry(ent.name))) {
                 const entry_bytes = std.mem.alignForward(usize, @max(raw_len, 64), 128) + 256;
                 if (w <= ep_rank_blob_bytes.len) {
                     if (parseV7ExpertIdx(ent.name)) |eid| {
@@ -3088,16 +3088,29 @@ test "isEntryShardedForTpEx and computeWeightVramBytesTpExStage shard hi2v7 expe
     try t.expect(b_tp3_uneven >= min_uneven_payload);
     try t.expect(b_tp3_uneven > b_tp3_ep + 300 * 1024);
 
-    // Variable-size EP blobs: under TP=2 EP, rank 0 holds e=0 (2 MiB) while rank 1 holds e=1 (256 KiB).
-    // Estimate must cover the full 2 MiB max-rank aggregate, not the 1.125 MiB average.
+    // Variable-size EP blobs and sidecars: under TP=2 EP, rank 0 holds e=0 (2 MiB blob + 512 KiB sidecar)
+    // while rank 1 holds e=1 (256 KiB blob + 64 KiB sidecar). Sidecars must be bucketed by eid % w
+    // under EP (not replicated across all ranks) and cover the max-rank aggregate.
     const big_sz: u64 = 2 * 1024 * 1024;
     const small_sz: u64 = 256 * 1024;
+    const big_sc: u64 = 512 * 1024;
+    const small_sc: u64 = 64 * 1024;
+    var n_e0_sc = "L0.moe.e0.w13.hi2v7_scale_mult".*;
+    var n_e1_sc = "L0.moe.e1.w13.hi2v7_scale_mult".*;
     const var_ep_entries = [_]hix2pack.Hix2PackEntry{
         .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ big_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sz },
         .{ .name = &n_e1_w13, .dtype = .u8, .ndim = 1, .shape = .{ small_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sz },
     };
+    const var_ep_with_sc = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &n_w13, .dtype = .u8, .ndim = 1, .shape = .{ big_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sz },
+        .{ .name = &n_e0_sc, .dtype = .f32, .ndim = 1, .shape = .{ big_sc / 4, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = big_sc },
+        .{ .name = &n_e1_w13, .dtype = .u8, .ndim = 1, .shape = .{ small_sz, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sz },
+        .{ .name = &n_e1_sc, .dtype = .f32, .ndim = 1, .shape = .{ small_sc / 4, 0, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = small_sc },
+    };
     const b_var_ep = computeWeightVramBytesTpExStageWithMoeBudget(&var_ep_entries, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = true });
+    const b_var_ep_sc = computeWeightVramBytesTpExStageWithMoeBudget(&var_ep_with_sc, 256, false, 2, false, false, null, .{ .inter_size = 512, .k_align = 64, .moe_ep = true });
     try t.expect(b_var_ep >= big_sz + 64 * 1024);
+    try t.expectEqual(b_var_ep + big_sc + 256, b_var_ep_sc);
 
     // Null budget stays conservative (full raw_len) to prevent accidental OOM in legacy callers.
     const b_tp3_null = computeWeightVramBytesTpExStage(&entries, 256, false, 3, false, false, null);
