@@ -1411,7 +1411,7 @@ test "suffix_recycle concurrent c=4..16 repetitive code/tool-loop patterns and s
     try std.testing.expectEqual(@as(u64, 3), pool.slotMetrics(2).suffix_accepted);
     try std.testing.expectEqual(@as(u64, 0), pool.slotMetrics(0).suffix_accepted);
     // record_shared_recycler = false must NOT populate the shared recycler.
-    try std.testing.expect(pool.recycler.findRow(10_202) == null);
+    try std.testing.expect(pool.recycler.findRow(out_bufs[2][2]) == null);
 }
 
 test "suffix_recycle strict lookup budget exhaustion early-exit prevents AQL stall" {

@@ -164,10 +164,15 @@ pub const VerifyExpertBudgetResult = struct {
 /// capacity budgeting.
 ///
 /// Aggregates routing probability mass across all `[token, top_k]` entries in
-/// `token_expert_ids` / `token_expert_probs`, then deterministically selects up to
-/// `min(budget, out_selected_ids.len)` unique candidate experts ordered by:
+/// `token_expert_ids` / `token_expert_probs` (widened to `f64` in input order),
+/// then deterministically selects up to `min(budget, out_selected_ids.len)` unique
+/// candidate experts ordered by:
 ///   1. descending aggregate `f64` probability mass,
 ///   2. ascending expert ID on exact ties.
+///
+/// Note on tie-breaking: input-order `f64` accumulation avoids an extra scratch
+/// buffer while giving 29 extra mantissa bits over `f32`; extreme sub-ulp
+/// combinations (e.g. `0.5` mixed with `2^-54`) can depend on input order.
 ///
 /// Non-finite (`NaN`, `+/-Inf`) and negative probabilities are skipped and counted
 /// in `skipped_non_finite` so they can never poison aggregate sums or displace
@@ -191,7 +196,7 @@ pub fn selectVerifyExpertBudget(
     if (scratch_mass.len < ne or scratch_seen.len < ne) return error.InvalidArgs;
 
     const mode: VerifyExpertBudgetMode = if (budget >= n_experts) .lossless else .relaxed;
-    if (ne == 0 or token_expert_ids.len == 0) {
+    if (token_expert_ids.len == 0) {
         return .{
             .mode = mode,
             .budget = budget,
@@ -512,12 +517,17 @@ test "selectVerifyExpertBudget handles zero/full budgets, NaN/Inf/negative probs
     try std.testing.expectEqual(@as(u32, 0), r0.selected_count);
     try std.testing.expectEqual(@as(u32, 2), r0.dropped_unique);
 
-    // Empty inputs and zero experts succeed cleanly.
+    // Empty inputs and zero experts succeed cleanly; nonempty IDs with n_experts == 0 count as OOB.
     const r_empty = try selectVerifyExpertBudget(ne, &.{}, &.{}, ne, &mass, &seen, &out);
     try std.testing.expectEqual(VerifyExpertBudgetMode.lossless, r_empty.mode);
     try std.testing.expectEqual(@as(u32, 0), r_empty.selected_count);
     const r_ne0 = try selectVerifyExpertBudget(0, &.{}, &.{}, 0, &.{}, &.{}, &.{});
     try std.testing.expectEqual(VerifyExpertBudgetMode.lossless, r_ne0.mode);
+    const r_ne0_oob = try selectVerifyExpertBudget(0, &.{0}, &.{1.0}, 0, &.{}, &.{}, &.{});
+    try std.testing.expectEqual(VerifyExpertBudgetMode.lossless, r_ne0_oob.mode);
+    try std.testing.expectEqual(@as(u32, 1), r_ne0_oob.skipped_oob_expert);
+    try std.testing.expectEqual(@as(u32, 0), r_ne0_oob.candidate_unique);
+    try std.testing.expectEqual(@as(u32, 0), r_ne0_oob.selected_count);
 
     // Mismatched lengths or undersized scratch buffers fail with InvalidArgs.
     try std.testing.expectError(error.InvalidArgs, selectVerifyExpertBudget(ne, &ids, probs[0..2], 2, &mass, &seen, &out));
