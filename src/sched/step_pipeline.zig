@@ -583,7 +583,7 @@ pub const NanoBatchSplit = struct {
     pub fn hasValidCuPartition(self: NanoBatchSplit) bool {
         if (!self.split) return self.nb0_cus == self.active_cus and self.nb1_cus == 0;
         const cu_sum = std.math.add(u32, self.nb0_cus, self.nb1_cus) catch return false;
-        return self.nb0_cus >= 1 and self.nb1_cus >= 1 and cu_sum <= self.active_cus;
+        return self.nb0_cus >= 1 and self.nb1_cus >= 1 and cu_sum == self.active_cus;
     }
 };
 
@@ -652,16 +652,17 @@ pub fn computeNanoBatchOverlapBudget(costs: NanoBatchStageCosts) NanoBatchOverla
     const serial_us = nb0_mem_us +| nb1_gemm_us;
     const raw_overlap_us = @min(nb0_mem_us, nb1_gemm_us);
     const tail_us = @max(nb0_mem_us, nb1_gemm_us) - raw_overlap_us;
-    const combined_power_w = costs.gemm_power_w +| costs.mem_power_w;
+    const combined_power_u64: u64 = @as(u64, costs.gemm_power_w) + @as(u64, costs.mem_power_w);
+    const combined_power_w: u32 = @intCast(@min(combined_power_u64, @as(u64, std.math.maxInt(u32))));
 
     var power_throttled = false;
     var throttle_bps: u32 = 10_000;
     var throttled_overlap_us = raw_overlap_us;
 
-    if (costs.power_cap_w > 0 and combined_power_w > costs.power_cap_w and raw_overlap_us > 0) {
+    if (costs.power_cap_w > 0 and combined_power_u64 > costs.power_cap_w and raw_overlap_us > 0) {
         power_throttled = true;
         const cap_u128: u128 = costs.power_cap_w;
-        const comb_u128: u128 = combined_power_w;
+        const comb_u128: u128 = combined_power_u64;
         const bps_u128 = (comb_u128 * 10_000 + cap_u128 - 1) / cap_u128;
         throttle_bps = @intCast(@min(bps_u128, @as(u128, std.math.maxInt(u32))));
         const scaled_u128 = (@as(u128, raw_overlap_us) * comb_u128 + cap_u128 - 1) / cap_u128;
@@ -721,8 +722,8 @@ pub fn planNanoBatches(input: NanoBatchInput, config: NanoBatchConfig) NanoBatch
     }
 
     const min_per_stage = @max(@as(u32, 1), config.min_cus_per_stage);
-    const min_cus_required = @max(@as(u32, 2), @max(config.min_split_cus, min_per_stage *| 2));
-    if (input.active_cus < min_cus_required) {
+    const min_cus_required: u64 = @max(@as(u64, 2), @max(@as(u64, config.min_split_cus), @as(u64, min_per_stage) * 2));
+    if (@as(u64, input.active_cus) < min_cus_required) {
         return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .insufficient_cus, 0, input.scratch_budget_bytes, overlap);
     }
 
@@ -1564,4 +1565,52 @@ test "planNanoBatches and overlap budget guard zero inputs and integer overflow"
     try std.testing.expectEqual(std.math.maxInt(u64), huge_overlap.throttled_overlap_us);
     try std.testing.expectEqual(std.math.maxInt(u64), huge_overlap.overlapped_us);
     try std.testing.expectEqual(@as(u64, 0), huge_overlap.hidden_us);
+
+    // CodeRabbit minor regression checks:
+    // 1. hasValidCuPartition requires exact equality (nb0_cus + nb1_cus == active_cus).
+    const unassigned_cus = NanoBatchSplit{
+        .split = true,
+        .total_reqs = 8,
+        .nb0_reqs = 4,
+        .nb1_reqs = 4,
+        .nb0_decode_reqs = 4,
+        .nb1_decode_reqs = 4,
+        .nb0_prefill_toks = 0,
+        .nb1_prefill_toks = 0,
+        .active_cus = 72,
+        .nb0_cus = 10,
+        .nb1_cus = 10,
+    };
+    try std.testing.expect(!unassigned_cus.isValid());
+    try std.testing.expect(!unassigned_cus.hasValidCuPartition());
+
+    // 2. Untruncated u64 combined power sum drives throttling and throttle guard.
+    const untruncated_pow = computeNanoBatchOverlapBudget(.{
+        .nb1_gemm_us = 1_000_000_000,
+        .nb0_attn_us = 200,
+        .power_cap_w = 3_000_000_000,
+        .gemm_power_w = std.math.maxInt(u32),
+        .mem_power_w = std.math.maxInt(u32),
+    });
+    try std.testing.expect(untruncated_pow.power_throttled);
+    try std.testing.expectEqual(@as(u64, 573), untruncated_pow.throttled_overlap_us);
+    try std.testing.expect(!untruncated_pow.hasGain());
+    const guard_at_u32_max = computeNanoBatchOverlapBudget(.{
+        .nb1_gemm_us = 1_000,
+        .nb0_attn_us = 500,
+        .power_cap_w = std.math.maxInt(u32),
+        .gemm_power_w = std.math.maxInt(u32),
+        .mem_power_w = std.math.maxInt(u32),
+    });
+    try std.testing.expect(guard_at_u32_max.power_throttled);
+
+    // 3. Impossible min_cus_per_stage (> active_cus / 2) bypasses instead of saturating.
+    const impossible_min = planNanoBatches(.{
+        .n_decode = 8,
+        .total_cus = std.math.maxInt(u32),
+        .active_cus = std.math.maxInt(u32),
+    }, .{ .min_cus_per_stage = (@as(u32, 1) << 31) });
+    try std.testing.expect(!impossible_min.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.insufficient_cus, impossible_min.bypass_reason);
+    try std.testing.expect(impossible_min.split.isValid());
 }
