@@ -570,8 +570,11 @@ pub const NanoBatchSplit = struct {
                 self.nb1_cus == 0 and
                 self.nb0_cus == self.active_cus;
         }
-        return self.nb0_reqs >= 1 and
-            self.nb1_reqs >= 1 and
+        const has_req_split = self.nb0_reqs >= 1 and self.nb1_reqs >= 1;
+        const has_tok_only_split = self.total_reqs == 0 and
+            self.nb0_prefill_toks >= 1 and
+            self.nb1_prefill_toks >= 1;
+        return (has_req_split or has_tok_only_split) and
             self.nb0_cus >= 1 and
             self.nb1_cus >= 1 and
             cu_sum == self.active_cus;
@@ -692,8 +695,9 @@ pub fn computeNanoBatchOverlapBudget(costs: NanoBatchStageCosts) NanoBatchOverla
 
 /// Deterministic, zero-alloc 2-stage NanoFlow intra-step nano-batching planner.
 ///
-/// Splits active batches (`total_reqs >= min_split_batch`, default `8`) into balanced
-/// `NB0` / `NB1` micro-batches (odd counts biased to `NB0`, e.g. `9 -> 5/4`) with
+/// Splits active batches (`total_reqs >= min_split_batch`, default `8`; or
+/// `prefill_toks >= min_split_batch` for token-only pure prefill with `total_reqs == 0`)
+/// into balanced `NB0` / `NB1` micro-batches (odd counts biased to `NB0`, e.g. `9 -> 5/4`) with
 /// complementary non-zero CU shares (`nb0_cus + nb1_cus == active_cus`). Cleanly
 /// bypasses when batch size is too small, active CU mask is too narrow, double-buffered
 /// scratch budget cannot fit both ping-pong buffers, inputs are invalid/overflow, or
@@ -705,12 +709,14 @@ pub fn planNanoBatches(input: NanoBatchInput, config: NanoBatchConfig) NanoBatch
     const total_reqs = std.math.add(u32, input.n_decode, input.n_prefill_reqs) catch {
         return makeNanoBatchBypass(0, 0, 0, safe_active_cus, .invalid_inputs, 0, input.scratch_budget_bytes, overlap);
     };
-    if (total_reqs == 0 or input.total_cus == 0 or input.active_cus == 0 or input.active_cus > input.total_cus) {
+    const token_only_pure_prefill = (total_reqs == 0 and input.prefill_toks > 0);
+    if ((total_reqs == 0 and input.prefill_toks == 0) or input.total_cus == 0 or input.active_cus == 0 or input.active_cus > input.total_cus) {
         return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, safe_active_cus, .invalid_inputs, 0, input.scratch_budget_bytes, overlap);
     }
 
     const min_batch = @max(@as(u32, 2), config.min_split_batch);
-    if (total_reqs < min_batch) {
+    const effective_batch = if (token_only_pure_prefill) input.prefill_toks else total_reqs;
+    if (effective_batch < min_batch) {
         return makeNanoBatchBypass(total_reqs, input.n_decode, input.prefill_toks, input.active_cus, .batch_too_small, 0, input.scratch_budget_bytes, overlap);
     }
 
@@ -1250,6 +1256,54 @@ test "planNanoBatches bypasses small batches and splits c=8,9,12,16,32 cleanly" 
     try std.testing.expect(tok_only_pf.isSplit());
     try std.testing.expectEqual(@as(u32, 257), tok_only_pf.split.nb0_prefill_toks);
     try std.testing.expectEqual(@as(u32, 256), tok_only_pf.split.nb1_prefill_toks);
+
+    // Token-only pure prefill (n_decode == 0, n_prefill_reqs == 0, prefill_toks > 0).
+    const pure_tok_pf = planNanoBatches(.{
+        .n_decode = 0,
+        .n_prefill_reqs = 0,
+        .prefill_toks = 513,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(pure_tok_pf.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.none, pure_tok_pf.bypass_reason);
+    try std.testing.expect(pure_tok_pf.split.isValid());
+    try std.testing.expect(pure_tok_pf.split.hasValidCuPartition());
+    try std.testing.expectEqual(@as(u32, 0), pure_tok_pf.split.total_reqs);
+    try std.testing.expectEqual(@as(u32, 257), pure_tok_pf.split.nb0_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 256), pure_tok_pf.split.nb1_prefill_toks);
+
+    // Token-only pure prefill respects min_batch floor (>= 2) and scratch gating.
+    const pure_tok_min2 = planNanoBatches(.{
+        .n_decode = 0,
+        .prefill_toks = 2,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, .{ .min_split_batch = 2 });
+    try std.testing.expect(pure_tok_min2.isSplit());
+    try std.testing.expect(pure_tok_min2.split.isValid());
+    try std.testing.expectEqual(@as(u32, 1), pure_tok_min2.split.nb0_prefill_toks);
+    try std.testing.expectEqual(@as(u32, 1), pure_tok_min2.split.nb1_prefill_toks);
+
+    const pure_tok_too_small = planNanoBatches(.{
+        .n_decode = 0,
+        .prefill_toks = 7,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, cfg);
+    try std.testing.expect(!pure_tok_too_small.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.batch_too_small, pure_tok_too_small.bypass_reason);
+    try std.testing.expect(pure_tok_too_small.split.isValid());
+
+    const pure_tok_single = planNanoBatches(.{
+        .n_decode = 0,
+        .prefill_toks = 1,
+        .total_cus = 72,
+        .active_cus = 72,
+    }, .{ .min_split_batch = 1 });
+    try std.testing.expect(!pure_tok_single.isSplit());
+    try std.testing.expectEqual(NanoBatchBypassReason.batch_too_small, pure_tok_single.bypass_reason);
+    try std.testing.expect(pure_tok_single.split.isValid());
 }
 
 test "planNanoBatches respects active CU masks across 18,24,36,48,72,96 and bypasses tiny masks" {
