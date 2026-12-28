@@ -828,19 +828,14 @@ static inline void fitq2_fwht_quant_blk128_simd_cross(
     }
 }
 
-struct Fitq2MetalQuantLoad4 {
-    device const uint16_t* xp;
-    device const uint32_t* sig;
-    uint32_t k_cols;
-    inline void operator()(uint32_t col_base, uint32_t lane, thread float (&out4)[4]) const {
-        fitq2_load_unpacked_signed4(xp, sig, col_base + lane * 4u, k_cols, true, out4);
-    }
-};
-
-kernel void hix2_fitq2_quant_a8_blk128(
-    constant Hix2FitqQuantA8Blk128Args& args [[buffer(0)]],
-    uint3 tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+template <typename Load4Fn, typename LoadElemFn>
+static inline void fitq2_quant_a8_blk128_run(
+    constant Hix2FitqQuantA8Blk128Args& args,
+    uint3 tg_id,
+    uint tid,
+    threadgroup float* tg_buf,
+    Load4Fn load4_fn,
+    LoadElemFn load_elem_fn) {
     const uint32_t row = tg_id.x;
     if (row >= args.n_rows) return;
     const uint32_t wave = tid >> 5;
@@ -862,16 +857,17 @@ kernel void hix2_fitq2_quant_a8_blk128(
         for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
             const uint32_t col = kb * 128u + lane * 4u;
             float v[4];
-            fitq2_load_unpacked_signed4(xp, sig, col, k_cols, rot_in > 1u, v);
+            load4_fn(xp, sig, col, k_cols, rot_in > 1u, v);
             fitq2_fwht_block_simd_regs(v, lane, rot_in);
             fitq2_quantize_blk128_simd(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
         }
         return;
     }
 
-    threadgroup float tg_buf[4096];
     if ((rot_in == 256u || rot_in == 512u || rot_in == 1024u) && (k_cols & (rot_in - 1u)) == 0u) {
-        Fitq2MetalQuantLoad4 ld{xp, sig, k_cols};
+        auto ld = [&](uint32_t col_base, uint32_t ln, thread float (&out4)[4]) {
+            load4_fn(xp, sig, col_base + ln * 4u, k_cols, true, out4);
+        };
         fitq2_fwht_quant_blk128_simd_cross(ld, tg_buf, out_w, out_sc_row, out_sum_row, k_cols, k_blk, rot_in, tid);
         return;
     }
@@ -880,9 +876,9 @@ kernel void hix2_fitq2_quant_a8_blk128(
             const uint32_t rem = k_cols - c0;
             const uint32_t chunk = (rem < 4096u) ? rem : 4096u;
             for (uint32_t i = tid; i < chunk; i += 256u) {
-                tg_buf[i] = fitq2_load_x_elem(xp, sig, c0 + i, k_cols);
+                tg_buf[i] = load_elem_fn(xp, sig, c0 + i, k_cols);
             }
-                fitq2_tg_fwht_quant_finish(tg_buf, out_w, out_sc_row, out_sum_row, c0, chunk, rot_in, true, k_cols, tid);
+            fitq2_tg_fwht_quant_finish(tg_buf, out_w, out_sc_row, out_sum_row, c0, chunk, rot_in, true, k_cols, tid);
         }
     } else {
         const uint32_t b_sub = rot_in >> 12;
@@ -890,16 +886,87 @@ kernel void hix2_fitq2_quant_a8_blk128(
             for (uint32_t b = 0u; b < b_sub; ++b) {
                 const uint32_t c0 = r0 + b * 4096u;
                 for (uint32_t i = tid; i < 4096u; i += 256u) {
-                    const float x0 = fitq2_load_x_elem(xp, sig, r0 + i, k_cols);
-                    const float x1 = fitq2_load_x_elem(xp, sig, r0 + 4096u + i, k_cols);
-                    const float x2 = (b_sub == 2u) ? 0.0f : fitq2_load_x_elem(xp, sig, r0 + 8192u + i, k_cols);
-                    const float x3 = (b_sub == 2u) ? 0.0f : fitq2_load_x_elem(xp, sig, r0 + 12288u + i, k_cols);
+                    const float x0 = load_elem_fn(xp, sig, r0 + i, k_cols);
+                    const float x1 = load_elem_fn(xp, sig, r0 + 4096u + i, k_cols);
+                    const float x2 = (b_sub == 2u) ? 0.0f : load_elem_fn(xp, sig, r0 + 8192u + i, k_cols);
+                    const float x3 = (b_sub == 2u) ? 0.0f : load_elem_fn(xp, sig, r0 + 12288u + i, k_cols);
                     tg_buf[i] = fitq2_kronecker_combine_elem(b, b_sub, x0, x1, x2, x3);
                 }
                 fitq2_tg_fwht_quant_finish(tg_buf, out_w, out_sc_row, out_sum_row, c0, 4096u, 4096u, true, k_cols, tid);
             }
         }
     }
+}
+
+kernel void hix2_fitq2_quant_a8_blk128(
+    constant Hix2FitqQuantA8Blk128Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_buf[4096];
+    fitq2_quant_a8_blk128_run(
+        args, tg_id, tid, tg_buf,
+        [](device const uint16_t* xp, device const uint32_t* sig, uint32_t col, uint32_t k_cols, bool apply_sign, thread float (&v)[4]) {
+            fitq2_load_unpacked_signed4(xp, sig, col, k_cols, apply_sign, v);
+        },
+        [](device const uint16_t* xp, device const uint32_t* sig, uint32_t col, uint32_t k_cols) {
+            return fitq2_load_x_elem(xp, sig, col, k_cols);
+        });
+}
+
+static inline float fitq2_clamped_relu2_scalar(float v, float clamp_scale) {
+    if (v <= 0.0f) return 0.0f;
+    const float z = (clamp_scale > 0.0f) ? (clamp_scale * tanh(v / clamp_scale)) : v;
+    return z * z;
+}
+
+static inline float fitq2_load_clamped_relu2_elem(
+    device const uint16_t* xp, device const uint32_t* sig, uint32_t col, uint32_t k_cols, float clamp_scale) {
+    if (col >= k_cols) return 0.0f;
+    float v = fitq2_clamped_relu2_scalar(hix2_h_bits2f(xp[col]), clamp_scale);
+    if (sig != nullptr) v = fitq2_apply_sign_word(v, sig[col >> 5], col);
+    return v;
+}
+
+static inline void fitq2_load_clamped_relu2_signed4(
+    device const uint16_t* xp,
+    device const uint32_t* sig,
+    uint32_t col,
+    uint32_t k_cols,
+    bool apply_sign,
+    float clamp_scale,
+    thread float (&v)[4]) {
+    if (col + 3u < k_cols) {
+        const uint2 xv = fitq2_load_h4_bits(xp + col);
+        hix2_unpack_h2_word(xv.x, v[0], v[1]);
+        hix2_unpack_h2_word(xv.y, v[2], v[3]);
+        const uint32_t sw = (apply_sign && sig != nullptr) ? sig[col >> 5] : 0u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            float val = fitq2_clamped_relu2_scalar(v[i], clamp_scale);
+            if (apply_sign && sig != nullptr) val = fitq2_apply_sign_word(val, sw, col + i);
+            v[i] = val;
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] = 0.0f;
+    }
+}
+
+// Fused Mistral-5 clampedReLU^2 + FITQ 2.0 blk128 activation quant (clamp_scale bit-cast in args._pad).
+kernel void hix2_clamped_relu2_fitq2_quant_a8_blk128(
+    constant Hix2FitqQuantA8Blk128Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const float clamp_scale = as_type<float>(args._pad);
+    threadgroup float tg_buf[4096];
+    fitq2_quant_a8_blk128_run(
+        args, tg_id, tid, tg_buf,
+        [clamp_scale](device const uint16_t* xp, device const uint32_t* sig, uint32_t col, uint32_t k_cols, bool apply_sign, thread float (&v)[4]) {
+            fitq2_load_clamped_relu2_signed4(xp, sig, col, k_cols, apply_sign, clamp_scale, v);
+        },
+        [clamp_scale](device const uint16_t* xp, device const uint32_t* sig, uint32_t col, uint32_t k_cols) {
+            return fitq2_load_clamped_relu2_elem(xp, sig, col, k_cols, clamp_scale);
+        });
 }
 
 static inline int32_t fitq2_resolve_local_eid(int32_t eid_raw, uint32_t packed_expert_mod) {
