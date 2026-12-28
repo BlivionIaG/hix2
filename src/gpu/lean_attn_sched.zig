@@ -317,9 +317,10 @@ pub const LeanAttnDecodeDispatch = struct {
     }
 };
 
-/// Single-call live decode dispatch hook for model engines (`qwen4`, `mistral5`,
-/// `deepseek41`, `inkling2`). Returns `null` when `selectLeanAttnAuto` declines
-/// (short uniform / empty batches) so callers keep default decode attention untouched.
+/// Standalone Stream-K decode planner + schedule builder hook for model engines
+/// (`qwen4`, `mistral5`, `deepseek41`, `inkling2`). Live serving decode dispatch
+/// wiring lands in a follow-up GPU-validated wave; returns `null` when
+/// `selectLeanAttnAuto` declines (short uniform / empty batches).
 pub fn maybePlanLeanAttnDecode(
     spec: arch_spec.ArchSpec,
     live_num_cus: u32,
