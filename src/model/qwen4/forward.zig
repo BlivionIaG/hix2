@@ -2243,7 +2243,7 @@ fn advanceSharedExpertEx(
                 .x_i8_va = rk.scratch.sh_x_i8.va,
                 .x_sc_va = rk.scratch.sh_x_sc.va,
                 .x_sum_va = rk.scratch.sh_x_sum.va,
-                .x_raw_va = if (moe.sh_down.isV7()) rk.scratch.sh_gu.va else 0,
+                .x_raw_va = if (moe.sh_down.isV7() and (if (moe.sh_down.v7_mat0) |m7| m7.k_out > 0 else false)) rk.scratch.sh_gu.va else 0,
                 .vh = moe.sh_down,
                 .out_va = rk.scratch.sh_out.va,
                 .out_stride = H,
@@ -2637,6 +2637,7 @@ pub fn canUseGroupedHi2V7Moe(
         if (m2.rot_out == 128 and (m2.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m2.post_unrot_scale_va == 0) {
             return false;
         }
+        if (m2.col_off != 0) return false; // K-sharded non-EP W2 uses per-expert col_off FWHT fallback
         if (!validGroupedHi2V7RotIn(m2)) return false;
     }
     return true;
@@ -2681,6 +2682,7 @@ fn submitRoutedMoeHi2V7Grouped(
         kv7.moe_gemm_sorted_sdot4_bm32_unrot128 != null;
     if (want_sorted_wmma or want_sorted_sdot4) {
         var sorted_ok = true;
+        var bm128_codecs_ok = true;
         var uniform_w13_fwht = true;
         var ref_rot_in: u16 = 0;
         var ref_col_seed: u32 = 0;
@@ -2688,9 +2690,13 @@ fn submitRoutedMoeHi2V7Grouped(
         var has_ref = false;
         for (e13_list) |m13| {
             if (m13.desc_va == 0) continue;
-            if (m13.blk_k != 0 and m13.exp_u4_va != 0) {
+            if (m13.uniform_cid == hi2_v7_loader.hi2_v7.V7_DRAFT_U2_CODE_ID or (m13.blk_k != 0 and m13.exp_u4_va != 0)) {
                 sorted_ok = false;
                 break;
+            }
+            const c13 = m13.uniform_cid;
+            if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38 or c13 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                bm128_codecs_ok = false;
             }
             if (m13.inv_col_scale_va != 0) {
                 uniform_w13_fwht = false;
@@ -2706,14 +2712,18 @@ fn submitRoutedMoeHi2V7Grouped(
         if (sorted_ok) {
             for (e2_list) |m2| {
                 if (m2.desc_va == 0) continue;
-                if (m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) {
+                if (m2.uniform_cid == hi2_v7_loader.hi2_v7.V7_DRAFT_U2_CODE_ID or m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) {
                     sorted_ok = false;
                     break;
+                }
+                const c2 = m2.uniform_cid;
+                if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38 or c2 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                    bm128_codecs_ok = false;
                 }
             }
         }
         if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0) {
-            const can_bm128 = (want_sorted_wmma and pairs >= 24576 and kv7.moe_gemm_sorted_wmma_bm128 != null and kv7.moe_gemm_sorted_wmma_bm128_unrot128 != null);
+            const can_bm128 = (want_sorted_wmma and bm128_codecs_ok and pairs >= 24576 and kv7.moe_gemm_sorted_wmma_bm128 != null and kv7.moe_gemm_sorted_wmma_bm128_unrot128 != null);
             const tile_bm: u32 = if (want_sorted_wmma)
                 (if (can_bm128) 128 else if (pairs >= 12288) 64 else 32)
             else
@@ -10302,7 +10312,18 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = (!self.k.is_metal) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    var has_ungrouped_hi2v7 = false;
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        for (rk.w.layers) |*lw| {
+            if (lw.moe.w13.isV7() and lw.moe.w2.isV7() and !canUseGroupedHi2V7Moe(rk, lw, m_tot * mc.activeMoeTopk(), mc.hidden_size, lw.moe.inter_local)) {
+                has_ungrouped_hi2v7 = true;
+                break;
+            }
+        }
+        if (has_ungrouped_hi2v7) break;
+    }
+    const can_use_graph = (!self.k.is_metal) and (!has_ungrouped_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
     const graph_eligible = (!self.k.is_metal) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)

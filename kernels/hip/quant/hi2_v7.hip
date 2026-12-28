@@ -1538,19 +1538,18 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_gemv_pair
     }
 
     __shared__ float s_buf[128];
-    if ((lane & 1u) == 0u) {
-        float val = 0.0f;
-        if (valid) {
-            val = acc * x_sc[pid];
-            if (!outer_svh) {
-                float rscale = v7_qad_scale_mult(desc, r);
-                if (apply_row_scale) {
-                    rscale *= (row_sc != nullptr) ? row_sc[r] : 1.0f;
-                }
-                val *= rscale;
+    if (tid < 128u) s_buf[tid] = 0.0f;
+    __syncthreads();
+    if (valid) {
+        float val = acc * x_sc[pid];
+        if (!outer_svh) {
+            float rscale = v7_qad_scale_mult(desc, r);
+            if (apply_row_scale) {
+                rscale *= (row_sc != nullptr) ? row_sc[r] : 1.0f;
             }
+            val *= rscale;
         }
-        s_buf[(wave << 4) + (lane >> 1)] = val;
+        s_buf[(wave << 4) + (r & 15u)] = val;
     }
     __syncthreads();
 
@@ -2390,11 +2389,9 @@ __device__ __forceinline__ int v7_wmma_row(int lane, int i) {
 
 template <bool HasWmma = hix2_kir::kTargetArch.has_wmma_i8>
 __device__ __forceinline__ v7_i32x8 v7_wmma_i32_s8_impl(v7_i32x4 a, v7_i32x4 b, v7_i32x8 c) {
-#if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (HasWmma) {
-        return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+        return hix2_kir::kir_wmma_i32_s8(a, b, c);
     }
-#endif
     (void)a;
     (void)b;
     return c;

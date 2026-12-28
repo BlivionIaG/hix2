@@ -987,7 +987,7 @@ pub fn launchMatmulWithScratch(
             (mat.cols % 16) == 0 and
             x_stride == mat.cols;
         const use_p8_128x128 = (k.is_rdna3 and p8_fast_ok and mc >= 128 and mat.rows >= 128 and (mat.cols & 63) == 0 and k.gemm_plain8_wmma_128x128 != null);
-        const wmma_kd: ?hal.KernelDesc = if (k.is_rdna3 and mc >= 16 and mat.uniform_cid != hi2_v7.V7_DRAFT_U2_CODE_ID) switch (mat.uniform_cid) {
+        const wmma_kd: ?hal.KernelDesc = if (k.is_rdna3 and mc >= 16 and x_stride == mat.cols and mat.uniform_cid != hi2_v7.V7_DRAFT_U2_CODE_ID) switch (mat.uniform_cid) {
             5, 6, 9, 10 => k.gemm_v6_tri_wmma,
             17, 18, 38 => k.gemm_v6_p3sum_wmma,
             abi.HIX2_HI2V7_CID_PLAIN8 => if (use_p8_128x128) k.gemm_plain8_wmma_128x128 else k.gemm_plain8_wmma,
@@ -1023,8 +1023,14 @@ pub fn launchMatmulWithScratch(
             } else if (k.gemv_plain8_sk4_m1 != null) {
                 kd = k.gemv_plain8_sk4_m1.?;
                 block = .{ 128, 1, 1 };
+            } else if (k.gemv_plain8_u4_m1) |u4_k| {
+                kd = u4_k;
+                block = .{ 32, 1, 1 };
+            } else if (k.gemv_plain8_sk8_m1) |sk8_k| {
+                kd = sk8_k;
+                block = .{ 256, 1, 1 };
             } else {
-                kd = k.gemv_plain8_u4_m1.?;
+                kd = k.gemv_plain8;
                 block = .{ 32, 1, 1 };
             }
             grid = .{ mat.rows / 16, 1, 1 };

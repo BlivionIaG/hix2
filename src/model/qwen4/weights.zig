@@ -4275,7 +4275,37 @@ pub const Qwen4Weights = struct {
                         defer v.deinit(allocator);
                         const sliced = try hi2_v7.sliceHi2V7BlobSplitHalfRowSharded(allocator, v.bytes, mc.intermediate_size, moe_sh.off, moe_sh.len);
                         defer allocator.free(sliced);
-                        break :blk_tp13 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{}, 2 * moe_sh.len, mc.hidden_size);
+                        const sm_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_scale_mult", .{base});
+                        const sm_opt = if (self.stream.?.getEntry(sm_name) != null) try self.readPackView(sm_name) else null;
+                        defer if (sm_opt) |sv| sv.deinit(allocator);
+                        var sm_sh: ?[]f32 = null;
+                        defer if (sm_sh) |sb| allocator.free(sb);
+                        if (sm_opt) |sv| {
+                            const half: usize = mc.intermediate_size;
+                            if (sv.bytes.len != 2 * half * @sizeOf(f32)) return error.InvalidSidecarSize;
+                            const out_sm = try allocator.alloc(f32, 2 * moe_sh.len);
+                            const row_b = moe_sh.len * @sizeOf(f32);
+                            const off0 = moe_sh.off * @sizeOf(f32);
+                            const off1 = (half + moe_sh.off) * @sizeOf(f32);
+                            @memcpy(std.mem.sliceAsBytes(out_sm[0..moe_sh.len]), sv.bytes[off0 .. off0 + row_b]);
+                            @memcpy(std.mem.sliceAsBytes(out_sm[moe_sh.len .. 2 * moe_sh.len]), sv.bytes[off1 .. off1 + row_b]);
+                            sm_sh = out_sm;
+                        }
+                        const ics_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_inv_col_scale", .{base});
+                        const ics_opt = if (self.stream.?.getEntry(ics_name) != null) try self.readPackView(ics_name) else null;
+                        defer if (ics_opt) |iv| iv.deinit(allocator);
+                        var ics_buf: ?[]u16 = null;
+                        defer if (ics_buf) |ib| allocator.free(ib);
+                        if (ics_opt) |iv| {
+                            if (iv.bytes.len != @as(usize, mc.hidden_size) * @sizeOf(u16)) return error.InvalidSidecarSize;
+                            const out_ic = try allocator.alloc(u16, mc.hidden_size);
+                            @memcpy(std.mem.sliceAsBytes(out_ic), iv.bytes);
+                            ics_buf = out_ic;
+                        }
+                        break :blk_tp13 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{
+                            .qad_scale_mult = sm_sh,
+                            .inv_col_scale = ics_buf,
+                        }, 2 * moe_sh.len, mc.hidden_size);
                     };
                     if (first_mat == null) first_mat = list[e];
                 }
@@ -4377,7 +4407,33 @@ pub const Qwen4Weights = struct {
                         defer v.deinit(allocator);
                         const sliced = try hi2_v7.sliceHi2V7BlobKShard(allocator, v.bytes, moe_sh.off, moe_sh.len);
                         defer allocator.free(sliced);
-                        break :blk_tp2 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{}, mc.hidden_size, moe_sh.len);
+                        const sm_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_scale_mult", .{base});
+                        const sm_opt = if (self.stream.?.getEntry(sm_name) != null) try self.readPackView(sm_name) else null;
+                        defer if (sm_opt) |sv| sv.deinit(allocator);
+                        var sm_buf: ?[]f32 = null;
+                        defer if (sm_buf) |sb| allocator.free(sb);
+                        if (sm_opt) |sv| {
+                            if (sv.bytes.len != @as(usize, mc.hidden_size) * @sizeOf(f32)) return error.InvalidSidecarSize;
+                            const out_sm = try allocator.alloc(f32, mc.hidden_size);
+                            @memcpy(std.mem.sliceAsBytes(out_sm), sv.bytes);
+                            sm_buf = out_sm;
+                        }
+                        const ics_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_inv_col_scale", .{base});
+                        const ics_opt = if (self.stream.?.getEntry(ics_name) != null) try self.readPackView(ics_name) else null;
+                        defer if (ics_opt) |iv| iv.deinit(allocator);
+                        var ics_sh: ?[]u16 = null;
+                        defer if (ics_sh) |ib| allocator.free(ib);
+                        if (ics_opt) |iv| {
+                            if (iv.bytes.len != @as(usize, mc.intermediate_size) * @sizeOf(u16)) return error.InvalidSidecarSize;
+                            const out_ic = try allocator.alloc(u16, moe_sh.len);
+                            const off_b = moe_sh.off * @sizeOf(u16);
+                            @memcpy(std.mem.sliceAsBytes(out_ic), iv.bytes[off_b .. off_b + moe_sh.len * @sizeOf(u16)]);
+                            ics_sh = out_ic;
+                        }
+                        break :blk_tp2 try hi2_v7_loader.uploadHi2V7Blob(self.device, &self.weights_arena, sliced, .{
+                            .qad_scale_mult = sm_buf,
+                            .inv_col_scale = ics_sh,
+                        }, mc.hidden_size, moe_sh.len);
                     };
                     if (first_mat == null) first_mat = list[e];
                 }

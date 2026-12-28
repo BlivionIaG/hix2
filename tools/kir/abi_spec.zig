@@ -1098,6 +1098,8 @@ pub const QWEN4_HI2V7_MOE_BUNDLES = [_]BundleSpec{
             .{ .field_name = "moe_gemm_sorted_wmma_bm64", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm64", .required = false },
             .{ .field_name = "moe_gemm_sorted_wmma_bm32_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm32_unrot128", .required = false },
             .{ .field_name = "moe_gemm_sorted_wmma_bm64_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm64_unrot128", .required = false },
+            .{ .field_name = "moe_gemm_sorted_wmma_bm128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128", .required = false },
+            .{ .field_name = "moe_gemm_sorted_wmma_bm128_unrot128", .symbol = "hix2_qwen4_hi2v7_moe_gemm_sorted_wmma_bm128_unrot128", .required = false },
         },
     },
 };
