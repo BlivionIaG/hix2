@@ -333,6 +333,8 @@ pub fn verifyGreedyCpu(
 /// Per-slot descriptor for a ragged speculative verification batch (`c = 2..16+`).
 /// Each slot owns a disjoint contiguous token/logit span `[token_offset, token_offset + span)`
 /// inside the packed batch buffer where `span = draft_len + 1` (or `mask.m_tokens` in tree mode).
+/// `proposal_count` tracks total drafted proposal nodes evaluated (0 defaults to `draft_len`
+/// for linear chains; branching trees use `mask.m_tokens - 1`).
 pub const RaggedSlotSpec = struct {
     slot_id: u32,
     token_offset: u32,
@@ -342,9 +344,14 @@ pub const RaggedSlotSpec = struct {
     num_banks: u32 = 0,
     bank_by_node: bool = false,
     kv_capacity: u32 = 0,
+    proposal_count: u32 = 0,
 
     pub fn tokenSpan(self: RaggedSlotSpec) u32 {
         return self.draft_len + 1;
+    }
+
+    pub fn effectiveProposalCount(self: RaggedSlotSpec) u32 {
+        return if (self.proposal_count > 0) self.proposal_count else self.draft_len;
     }
 };
 
@@ -352,6 +359,7 @@ pub const RaggedSlotOutcome = struct {
     slot_id: u32,
     pos_before: u32,
     draft_len: u32,
+    proposal_count: u32,
     n_accepted: u32,
     emitted_tokens: u32,
     pos_after: u32,
@@ -378,6 +386,10 @@ fn validateRaggedBatchWithMasks(
         const span_u32: u32 = if (tree_mode) mask_opt.?.m_tokens else slot.tokenSpan();
         if (span_u32 == 0 or span_u32 > MAX_BLOCK_M) return error.InvalidTreeSize;
         if (tree_mode and span_u32 < slot.tokenSpan()) return error.InvalidTreeSize;
+        const expected_proposals: u32 = if (tree_mode) span_u32 - 1 else slot.draft_len;
+        if (slot.proposal_count != 0 and slot.proposal_count != expected_proposals) {
+            return error.ProposalCountMismatch;
+        }
 
         const start: usize = @intCast(slot.token_offset);
         if (i > 0 and start < prev_end) return error.OverlappingOrNonMonotonicSpan;
@@ -390,7 +402,7 @@ fn validateRaggedBatchWithMasks(
             if (prev.slot_id == slot.slot_id) return error.DuplicateSlotId;
         }
 
-        const max_pos_after = std.math.add(u32, slot.pos_before, slot.draft_len + 1) catch
+        const max_pos_after = std.math.add(u32, slot.pos_before, span_u32) catch
             return error.PositionOverflow;
         if (slot.kv_capacity > 0 and max_pos_after > slot.kv_capacity) {
             return error.KvCapacityExceeded;
@@ -422,11 +434,16 @@ pub fn validateRaggedDecisionInvariants(
     if (!d.isTreeMode() and d.last_node_idx != dec.n_accepted) return error.LastNodeMismatch;
     if (d.allAccepted() != (dec.n_accepted == slot.draft_len)) return error.AllAcceptedFlagMismatch;
 
-    const max_pos = std.math.add(u32, slot.pos_before, slot.draft_len + 1) catch
+    const proposal_count = slot.effectiveProposalCount();
+    if (proposal_count > MAX_K) return error.InvalidTreeSize;
+    if (proposal_count < slot.draft_len) return error.ProposalCountMismatch;
+    if (!d.isTreeMode() and proposal_count != slot.draft_len) return error.ProposalCountMismatch;
+
+    const max_pos = std.math.add(u32, slot.pos_before, proposal_count + 1) catch
         return error.PositionOverflow;
     const expected_pos_after = std.math.add(u32, slot.pos_before, dec.n_accepted + 1) catch
         return error.PositionOverflow;
-    const expected_tail = slot.draft_len - dec.n_accepted;
+    const expected_tail = proposal_count - dec.n_accepted;
     if (pos_after != expected_pos_after) return error.PositionAdvanceMismatch;
     if (kv_tail_rollback != expected_tail) return error.KvTailRollbackMismatch;
     const recombined = std.math.add(u32, pos_after, kv_tail_rollback) catch
@@ -474,6 +491,7 @@ pub fn verifyRaggedGreedyCpu(
         const tree_mode = (mask_opt != null) and
             ((mask_opt.?.mode_flags & abi.HIX2_SPEC_MASK_FLAG_TREE) != 0);
         const span: usize = if (tree_mode) @intCast(mask_opt.?.m_tokens) else @intCast(slot.tokenSpan());
+        const proposal_count: u32 = if (tree_mode) mask_opt.?.m_tokens - 1 else slot.draft_len;
         const start: usize = @intCast(slot.token_offset);
         const row_logits = target_logits_packed[start * vocab_size ..][0 .. span * vocab_size];
         const bank_by_node = tree_mode and
@@ -496,16 +514,18 @@ pub fn verifyRaggedGreedyCpu(
         const emitted = dec.n_accepted + 1;
         const pos_after = std.math.add(u32, slot.pos_before, emitted) catch
             return error.PositionOverflow;
-        const kv_tail_rollback = slot.draft_len - dec.n_accepted;
+        const kv_tail_rollback = proposal_count - dec.n_accepted;
 
         var checked_slot = slot;
         checked_slot.bank_by_node = bank_by_node;
+        checked_slot.proposal_count = proposal_count;
         try validateRaggedDecisionInvariants(checked_slot, dec, pos_after, kv_tail_rollback, write_bank);
 
         out_outcomes[i] = .{
             .slot_id = slot.slot_id,
             .pos_before = slot.pos_before,
             .draft_len = slot.draft_len,
+            .proposal_count = proposal_count,
             .n_accepted = dec.n_accepted,
             .emitted_tokens = emitted,
             .pos_after = pos_after,
@@ -1226,4 +1246,94 @@ test "verify_core ragged-batch property fuzz across c=2..16 matches single-slot 
             }
         }
     }
+}
+
+test "verify_core branching tree mask KV rollback accounts for all m_tokens - 1 proposals" {
+    const V: usize = 6;
+    // Branching tree: root=0 -> {1(tok=2), 2(tok=5)}; 1 -> {3(tok=4)}; 2 -> {4(tok=3)}.
+    // Max depth (draft_len) = 2, total tokens (m_tokens) = 5, proposals = 4.
+    const parents = [_]u32{ 0, 0, 0, 1, 2 };
+    const tree_mask = try buildTreeBlockMask(&parents, true);
+    const tree_draft = [_]u32{ 2, 5, 4, 3 };
+    const lin_draft = [_]u32{ 1, 4 };
+
+    // Packed logits: slot 0 (branching tree, 5 rows) + slot 1 (linear, 3 rows) = 8 rows.
+    const packed_logits = [_]f32{
+        // Slot 0: accepts path 0 -> 2 -> 4 (n_accepted = 2, last_node_idx = 4, bonus = 1).
+        0, 0, 0, 0, 0, 8,
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 9, 0, 0,
+        0, 0, 0, 0, 0, 0,
+        0, 7, 0, 0, 0, 0,
+        // Slot 1: linear accepts 1, rejects 4 (fix = 0).
+        0, 8, 0, 0, 0, 0,
+        9, 0, 0, 0, 0, 0,
+        0, 0, 6, 0, 0, 0,
+    };
+
+    const slots = [_]RaggedSlotSpec{
+        .{ .slot_id = 10, .token_offset = 0, .draft_len = 2, .pos_before = 100, .base_bank = 1, .num_banks = 8, .kv_capacity = 105 },
+        .{ .slot_id = 11, .token_offset = 5, .draft_len = 2, .pos_before = 50, .base_bank = 3, .num_banks = 8, .kv_capacity = 53 },
+    };
+    const drafts = [_][]const u32{ &tree_draft, &lin_draft };
+    const masks = [_]?*const abi.Hix2SpecBlockMaskDesc{ &tree_mask, null };
+    var outcomes: [2]RaggedSlotOutcome = undefined;
+
+    try verifyRaggedGreedyCpu(&slots, &drafts, &packed_logits, V, &masks, true, &outcomes);
+
+    // Tree slot: depth=2 accepted fully, but 2 sibling proposal nodes (1, 3) must be rolled back!
+    try std.testing.expectEqual(@as(u32, 2), outcomes[0].draft_len);
+    try std.testing.expectEqual(@as(u32, 4), outcomes[0].proposal_count);
+    try std.testing.expectEqual(@as(u32, 2), outcomes[0].n_accepted);
+    try std.testing.expectEqual(@as(u32, 103), outcomes[0].pos_after);
+    try std.testing.expectEqual(@as(u32, 2), outcomes[0].kv_tail_rollback);
+    try std.testing.expectEqual(@as(u32, 105), outcomes[0].pos_after + outcomes[0].kv_tail_rollback);
+    try std.testing.expectEqual(@as(u8, 4), outcomes[0].last_node_idx);
+    try std.testing.expectEqual(@as(u32, 5), outcomes[0].commit_bank_idx);
+
+    // Linear slot: unaffected, proposal_count == draft_len == 2.
+    try std.testing.expectEqual(@as(u32, 2), outcomes[1].proposal_count);
+    try std.testing.expectEqual(@as(u32, 1), outcomes[1].n_accepted);
+    try std.testing.expectEqual(@as(u32, 52), outcomes[1].pos_after);
+    try std.testing.expectEqual(@as(u32, 1), outcomes[1].kv_tail_rollback);
+    try std.testing.expectEqual(@as(u32, 53), outcomes[1].pos_after + outcomes[1].kv_tail_rollback);
+
+    // All-reject tree path rolls back all 4 proposal nodes (not just draft_len = 2).
+    var rej_logits = packed_logits;
+    rej_logits[0..V].* = .{ 9, 0, 0, 0, 0, 0 }; // root picks 0, matches neither child (2 or 5)
+    try verifyRaggedGreedyCpu(&slots, &drafts, &rej_logits, V, &masks, true, &outcomes);
+    try std.testing.expectEqual(@as(u32, 0), outcomes[0].n_accepted);
+    try std.testing.expectEqual(@as(u32, 101), outcomes[0].pos_after);
+    try std.testing.expectEqual(@as(u32, 4), outcomes[0].kv_tail_rollback);
+    try std.testing.expectEqual(@as(u32, 105), outcomes[0].pos_after + outcomes[0].kv_tail_rollback);
+
+    // Reject kv_capacity too small for full tree footprint (pos_before + m_tokens = 105 > 104).
+    const tight_slots = [_]RaggedSlotSpec{
+        .{ .slot_id = 10, .token_offset = 0, .draft_len = 2, .pos_before = 100, .kv_capacity = 104 },
+    };
+    const tight_drafts = [_][]const u32{&tree_draft};
+    const tight_masks = [_]?*const abi.Hix2SpecBlockMaskDesc{&tree_mask};
+    var tight_out: [1]RaggedSlotOutcome = undefined;
+    try std.testing.expectError(
+        error.KvCapacityExceeded,
+        verifyRaggedGreedyCpu(&tight_slots, &tight_drafts, packed_logits[0 .. 5 * V], V, &tight_masks, false, &tight_out),
+    );
+
+    // Reject depth-only rollback on accepted tree decision when proposal_count=4 is set.
+    var bad_tree_slot = slots[0];
+    bad_tree_slot.bank_by_node = true;
+    bad_tree_slot.proposal_count = 4;
+    try std.testing.expectError(
+        error.KvTailRollbackMismatch,
+        validateRaggedDecisionInvariants(bad_tree_slot, outcomes[0].decision, 101, 2, true),
+    );
+
+    // Reject explicit proposal_count mismatch against mask.m_tokens - 1.
+    var bad_prop_slots = tight_slots;
+    bad_prop_slots[0].kv_capacity = 105;
+    bad_prop_slots[0].proposal_count = 2;
+    try std.testing.expectError(
+        error.ProposalCountMismatch,
+        verifyRaggedGreedyCpu(&bad_prop_slots, &tight_drafts, packed_logits[0 .. 5 * V], V, &tight_masks, false, &tight_out),
+    );
 }
