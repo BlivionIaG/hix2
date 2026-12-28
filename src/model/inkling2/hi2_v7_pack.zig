@@ -232,9 +232,145 @@ fn writeCompanionShard(
     }
 }
 
+fn convertTensorToF32Local(allocator: std.mem.Allocator, sf: *const st.SafetensorsFile, tm: *const st.TensorMeta) ![]f32 {
+    const raw = sf.tensorBytes(tm);
+    const n = tm.numel();
+    const out = try allocator.alloc(f32, n);
+    errdefer allocator.free(out);
+    switch (tm.dtype) {
+        .f32 => {
+            if (raw.len != n * 4) return error.InvalidHi2V7DType;
+            for (0..n) |i| out[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+        },
+        .f16 => {
+            if (raw.len != n * 2) return error.InvalidHi2V7DType;
+            for (0..n) |i| out[i] = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little))));
+        },
+        .bf16 => {
+            if (raw.len != n * 2) return error.InvalidHi2V7DType;
+            for (0..n) |i| out[i] = @bitCast(@as(u32, std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)) << 16);
+        },
+        else => return error.InvalidHi2V7DType,
+    }
+    return out;
+}
+
+fn measurePlain8BlobBytes(rows: u32, cols: u32) u64 {
+    const n_rt: u64 = rows / hi2_v7.TILE_H_V7;
+    const n_kt: u64 = cols / hi2_v7.TILE_W_V7;
+    var cursor: u64 = @sizeOf(hi2_v7.Hi2V7BlobHeader);
+    cursor = std.mem.alignForward(u64, cursor + n_rt * n_kt * 64 * 4, 64);
+    cursor = std.mem.alignForward(u64, cursor + @as(u64, rows) * 4, 64);
+    return cursor;
+}
+
+/// Validates the safetensors header metadata of a pre-quantized `hi2v7` `plain8`
+/// dense or `lm_head` tensor group (`{prefix}.hi2v7_{codes,row_scale,uniform_cid}`).
+/// Safe to call on `SafetensorsFile.openHeaderOnly`.
+fn validatePreQuantizedPlain8Header(
+    sf: *const st.SafetensorsFile,
+    prefix: []const u8,
+    rows: u32,
+    cols: u32,
+) !void {
+    if ((rows % hi2_v7.TILE_H_V7) != 0 or (cols % 128) != 0) return error.InvalidHi2V7Shape;
+    var nbuf: [256]u8 = undefined;
+
+    const codes_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix})) orelse return error.MissingHi2V7Codes;
+    if (codes_tm.dtype != .u32) return error.InvalidHi2V7DType;
+    const n_rt: usize = rows / hi2_v7.TILE_H_V7;
+    const n_kt: usize = cols / hi2_v7.TILE_W_V7;
+    if (codes_tm.numel() != n_rt * n_kt * 64) return error.InvalidHi2V7TileWords;
+
+    const rs_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_row_scale", .{prefix})) orelse return error.MissingHi2V7RowScale;
+    switch (rs_tm.dtype) {
+        .f32, .f16, .bf16 => {},
+        else => return error.InvalidHi2V7DType,
+    }
+    if (rs_tm.numel() != rows) return error.ShapeMismatch;
+
+    const cid_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_uniform_cid", .{prefix})) orelse return error.MissingHi2V7UniformCid;
+    if (cid_tm.dtype != .u8 or cid_tm.numel() != 1) return error.InvalidHi2V7DType;
+
+    if (sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_exp_u4", .{prefix})) != null) return error.InvalidMicroExpShape;
+    if (sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_out_idx", .{prefix})) != null) return error.InvalidOutlierStrip;
+}
+
+/// Losslessly repacks one pre-quantized `plain8` (`cid = 23`) dense or `lm_head`
+/// tensor group (`{prefix}.hi2v7_{codes,row_scale,uniform_cid}`) directly into a
+/// canonical 64B-aligned `HI2BLOB7` container without double-quantizing.
+pub fn repackHi2V7Plain8FieldsToBlob(
+    allocator: std.mem.Allocator,
+    sf: *const st.SafetensorsFile,
+    prefix: []const u8,
+    rows: u32,
+    cols: u32,
+) ![]align(64) u8 {
+    try validatePreQuantizedPlain8Header(sf, prefix, rows, cols);
+    var nbuf: [256]u8 = undefined;
+
+    const cid_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_uniform_cid", .{prefix})) orelse return error.MissingHi2V7UniformCid;
+    const cid_raw = sf.tensorBytes(cid_tm);
+    if (cid_raw.len != 1 or cid_raw[0] != 23) return error.InvalidPlain8CodecId;
+
+    const codes_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix})) orelse return error.MissingHi2V7Codes;
+    const codes_raw = sf.tensorBytes(codes_tm);
+    const n_words_tot: usize = codes_raw.len / 4;
+    const codes = try allocator.alloc(u32, n_words_tot);
+    defer allocator.free(codes);
+    for (0..n_words_tot) |i| {
+        codes[i] = std.mem.readInt(u32, codes_raw[i * 4 ..][0..4], .little);
+    }
+
+    const rs_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_row_scale", .{prefix})) orelse return error.MissingHi2V7RowScale;
+    const row_scale = try convertTensorToF32Local(allocator, sf, rs_tm);
+    defer allocator.free(row_scale);
+
+    return try hi2_v7_loader.buildBlobBytes(allocator, .{
+        .rows = rows,
+        .cols = cols,
+        .uniform_cid = 23, // plain8
+        .is_soa = false,
+        .outer_svh = false,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .col_seed = hi2_v7.SEED_COL,
+        .row_seed = hi2_v7.SEED_ROW_V6,
+        .codes = codes,
+        .row_scale = row_scale,
+    });
+}
+
+fn inferPlain8DimsFromStatic(sf: *const st.SafetensorsFile, prefix: []const u8) !struct { rows: u32, cols: u32 } {
+    var nbuf: [256]u8 = undefined;
+    const rs_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_row_scale", .{prefix})) orelse return error.MissingHi2V7RowScale;
+    if (rs_tm.shapeSlice().len != 1) return error.InvalidHi2V7Shape;
+    const rows_u64: u64 = rs_tm.shapeSlice()[0];
+    if (rows_u64 == 0 or (rows_u64 % hi2_v7.TILE_H_V7) != 0) return error.InvalidHi2V7Shape;
+    const codes_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_codes", .{prefix})) orelse return error.MissingHi2V7Codes;
+    const n_rt: u64 = rows_u64 / hi2_v7.TILE_H_V7;
+    const denom: u64 = n_rt * 64;
+    if (denom == 0 or (codes_tm.numel() % denom) != 0) return error.InvalidHi2V7TileWords;
+    const n_kt: u64 = codes_tm.numel() / denom;
+    const cols_u64: u64 = n_kt * hi2_v7.TILE_W_V7;
+    const rows: u32 = @intCast(rows_u64);
+    const cols: u32 = @intCast(cols_u64);
+    try validatePreQuantizedPlain8Header(sf, prefix, rows, cols);
+    return .{ .rows = rows, .cols = cols };
+}
+
+fn isPlain8TripletField(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".hi2v7_row_scale") or
+        std.mem.endsWith(u8, name, ".hi2v7_uniform_cid");
+}
+
 /// Atomically packs a `qad_inkling2_run_v1` HI2 v7 checkpoint directory into a
 /// canonical 64B-aligned `.hix2pack`, preserving:
-/// - Dense text tensors verbatim from `static.safetensors`
+/// - Dense text tensors from `static.safetensors`: pre-quantized `hi2v7` `plain8`
+///   (`{prefix}.hi2v7_{codes,row_scale,uniform_cid}`) are losslessly repacked into
+///   `{prefix}.hi2v7blob` (`HI2BLOB7`, no double-quantizing); legacy BF16/F16/F32
+///   tensors are preserved verbatim.
 /// - Native `HI2BLOB7` routed experts (`L{l}.moe.e{e}.{w13,w2}.hi2v7blob` + optional sidecars)
 /// - Vision tower verbatim from `vision.safetensors` (`vis.*` / `model.visual.*`)
 /// - DSpark/MTP weights verbatim from `mtp.safetensors` (`mtp.*`)
@@ -290,14 +426,25 @@ pub fn packQadInkling2RunAtomic(
     var specs = std.ArrayList(model_pack.PlanSpec).empty;
     defer model_pack.deinitPlanSpecs(allocator, &specs);
 
+    var nbuf: [256]u8 = undefined;
+    var pbuf: [256]u8 = undefined;
     if (static_sf) |*sf| {
         for (sf.tensors) |*tm| {
+            if (std.mem.endsWith(u8, tm.name, ".hi2v7_codes")) {
+                const prefix = tm.name[0 .. tm.name.len - ".hi2v7_codes".len];
+                const dims = try inferPlain8DimsFromStatic(sf, prefix);
+                const blob_bytes = measurePlain8BlobBytes(dims.rows, dims.cols);
+                try model_pack.pushPlanSpec(allocator, &specs, try std.fmt.bufPrint(&nbuf, "{s}.hi2v7blob", .{prefix}), .u8, &.{@intCast(blob_bytes)});
+                continue;
+            }
+            if (isPlain8TripletField(tm.name)) {
+                const suf_len: usize = if (std.mem.endsWith(u8, tm.name, ".hi2v7_row_scale")) ".hi2v7_row_scale".len else ".hi2v7_uniform_cid".len;
+                const prefix = tm.name[0 .. tm.name.len - suf_len];
+                if (sf.getTensor(try std.fmt.bufPrint(&pbuf, "{s}.hi2v7_codes", .{prefix})) != null) continue;
+            }
             try model_pack.pushPlanSpec(allocator, &specs, tm.name, tm.dtype, tm.shapeSlice());
         }
     }
-
-    var nbuf: [256]u8 = undefined;
-    var pbuf: [256]u8 = undefined;
     for (0..num_layers) |l| {
         const lpath = try std.fmt.allocPrint(allocator, "{s}/layer_{d:0>2}.safetensors", .{ model_dir, l });
         defer allocator.free(lpath);
@@ -343,6 +490,19 @@ pub fn packQadInkling2RunAtomic(
 
     if (static_sf) |*sf| {
         for (sf.tensors) |*tm| {
+            if (std.mem.endsWith(u8, tm.name, ".hi2v7_codes")) {
+                const prefix = tm.name[0 .. tm.name.len - ".hi2v7_codes".len];
+                const dims = try inferPlain8DimsFromStatic(sf, prefix);
+                const blob = try repackHi2V7Plain8FieldsToBlob(allocator, sf, prefix, dims.rows, dims.cols);
+                defer allocator.free(blob);
+                try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7blob", .{prefix}), blob);
+                continue;
+            }
+            if (isPlain8TripletField(tm.name)) {
+                const suf_len: usize = if (std.mem.endsWith(u8, tm.name, ".hi2v7_row_scale")) ".hi2v7_row_scale".len else ".hi2v7_uniform_cid".len;
+                const prefix = tm.name[0 .. tm.name.len - suf_len];
+                if (sf.getTensor(try std.fmt.bufPrint(&pbuf, "{s}.hi2v7_codes", .{prefix})) != null) continue;
+            }
             try sw.writeNextEntry(tm.name, sf.tensorBytes(tm));
         }
     }
@@ -551,4 +711,152 @@ test "inkling2 hi2_v7_pack detects HI2 v7 config, packs experts + vision + MTP, 
     try std.testing.expectEqual(@as(u32, I), v2.hdr.k_pad);
     try std.testing.expectEqual(@as(u16, 128), v2.hdr.rot_out);
     try std.testing.expect((v2.hdr.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0);
+}
+
+test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head losslessly and preserves legacy BF16" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_v7 = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/v7_p8", .{tmp.sub_path});
+    defer alloc.free(dir_v7);
+    const pack_out = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/inkling2_p8.hix2pack", .{tmp.sub_path});
+    defer alloc.free(pack_out);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, dir_v7);
+
+    const H: u32 = 128;
+    const I: u32 = 128;
+    const cfg_p = try std.fmt.allocPrint(alloc, "{s}/config.json", .{dir_v7});
+    defer alloc.free(cfg_p);
+    try writeTestFile(alloc, cfg_p,
+        \\{
+        \\  "model_type": "inkling2_loop",
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "7.0",
+        \\    "recipe": "3.75bpw",
+        \\    "dense_dtype": "hi2v7_plain8",
+        \\    "lm_head_dtype": "hi2v7_plain8",
+        \\    "vision_dtype": "bfloat16",
+        \\    "mtp_dtype": "bfloat16",
+        \\    "has_vision": false,
+        \\    "has_mtp": false
+        \\  },
+        \\  "text_config": {
+        \\    "hidden_size": 128,
+        \\    "num_hidden_layers": 1,
+        \\    "n_routed_experts": 1,
+        \\    "intermediate_size": 128,
+        \\    "vocab_size": 34,
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 32,
+        \\    "n_layers_per_attn_res_block": 1,
+        \\    "loop_config": { "core_start": 0, "core_end": 0, "num_passes": 1, "gate_rank": 16 }
+        \\  }
+        \\}
+    );
+
+    // Pre-quantized plain8 unembed (padded 34 -> 48) + wq_du (16 x 128) + legacy BF16 embed_norm & wk_dv.
+    const u_rows: u32 = 48;
+    const u_nw: usize = (u_rows / 16) * (H / 16) * 64;
+    const u_codes = try alloc.alloc(u32, u_nw);
+    defer alloc.free(u_codes);
+    @memset(u_codes, 0x11223344);
+    const u_rs = try alloc.alloc(f32, u_rows);
+    defer alloc.free(u_rs);
+    @memset(u_rs, 0.25);
+    @memset(u_rs[34..48], 0.0);
+
+    const q_rows: u32 = 16;
+    const q_nw: usize = (q_rows / 16) * (H / 16) * 64;
+    const q_codes = try alloc.alloc(u32, q_nw);
+    defer alloc.free(q_codes);
+    @memset(q_codes, 0x55667788);
+    const q_rs = try alloc.alloc(f32, q_rows);
+    defer alloc.free(q_rs);
+    @memset(q_rs, 0.125);
+    const cid_p8 = [_]u8{23};
+    const bf16_data = [_]u8{ 0x3F, 0x80, 0x40, 0x00 };
+
+    const static_p = try std.fmt.allocPrint(alloc, "{s}/static.safetensors", .{dir_v7});
+    defer alloc.free(static_p);
+    try writeTestSafetensors(alloc, static_p, &.{
+        .{ .name = "model.llm.unembed.hi2v7_codes", .dtype = "U32", .shape = &.{u_codes.len}, .data = std.mem.sliceAsBytes(u_codes) },
+        .{ .name = "model.llm.unembed.hi2v7_row_scale", .dtype = "F32", .shape = &.{u_rs.len}, .data = std.mem.sliceAsBytes(u_rs) },
+        .{ .name = "model.llm.unembed.hi2v7_uniform_cid", .dtype = "U8", .shape = &.{1}, .data = &cid_p8 },
+        .{ .name = "model.llm.layers.0.attn.wq_du.hi2v7_codes", .dtype = "U32", .shape = &.{q_codes.len}, .data = std.mem.sliceAsBytes(q_codes) },
+        .{ .name = "model.llm.layers.0.attn.wq_du.hi2v7_row_scale", .dtype = "F32", .shape = &.{q_rs.len}, .data = std.mem.sliceAsBytes(q_rs) },
+        .{ .name = "model.llm.layers.0.attn.wq_du.hi2v7_uniform_cid", .dtype = "U8", .shape = &.{1}, .data = &cid_p8 },
+        .{ .name = "model.llm.embed_norm.weight", .dtype = "BF16", .shape = &.{2}, .data = &bf16_data },
+        .{ .name = "model.llm.layers.0.attn.wk_dv.weight", .dtype = "BF16", .shape = &.{2}, .data = &bf16_data },
+    });
+
+    const w13_codes = try alloc.alloc(u32, (2 * I / 16) * (H / 16) * 64);
+    defer alloc.free(w13_codes);
+    @memset(w13_codes, 0x01020304);
+    const w13_rs = try alloc.alloc(u16, 2 * I);
+    defer alloc.free(w13_rs);
+    @memset(w13_rs, @bitCast(@as(f16, 0.125)));
+    const w2_codes = try alloc.alloc(u32, (H / 16) * (I / 16) * 64);
+    defer alloc.free(w2_codes);
+    @memset(w2_codes, 0x05060708);
+    const w2_rs = try alloc.alloc(u16, H);
+    defer alloc.free(w2_rs);
+    @memset(w2_rs, @bitCast(@as(f16, 0.25)));
+    const l0_p = try std.fmt.allocPrint(alloc, "{s}/layer_00.safetensors", .{dir_v7});
+    defer alloc.free(l0_p);
+    try writeTestSafetensors(alloc, l0_p, &.{
+        .{ .name = "L0.moe.e0.w13.hi2v7_codes", .dtype = "U32", .shape = &.{w13_codes.len}, .data = std.mem.sliceAsBytes(w13_codes) },
+        .{ .name = "L0.moe.e0.w13.hi2v7_row_scale", .dtype = "F16", .shape = &.{w13_rs.len}, .data = std.mem.sliceAsBytes(w13_rs) },
+        .{ .name = "L0.moe.e0.w2.hi2v7_codes", .dtype = "U32", .shape = &.{w2_codes.len}, .data = std.mem.sliceAsBytes(w2_codes) },
+        .{ .name = "L0.moe.e0.w2.hi2v7_row_scale", .dtype = "F16", .shape = &.{w2_rs.len}, .data = std.mem.sliceAsBytes(w2_rs) },
+    });
+
+    var log_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer log_buf.deinit();
+    _ = try packQadInkling2RunAtomic(alloc, dir_v7, pack_out, &log_buf.writer);
+
+    var stream = try hix2pack.Hix2PackStream.open(alloc, pack_out, false, false);
+    defer stream.deinit();
+
+    // Sentinel check: pre-quantized plain8 code words & scales preserved verbatim (no double-quant).
+    const u_blob = try stream.readEntryAlloc(alloc, "model.llm.unembed.hi2v7blob");
+    defer alloc.free(u_blob);
+    const uv = try hi2_v7.parseBlob(u_blob);
+    try std.testing.expectEqual(@as(u32, u_rows), uv.hdr.r_slice);
+    try std.testing.expectEqual(@as(u32, H), uv.hdr.k_pad);
+    try std.testing.expectEqual(@as(u8, 23), uv.hdr.uniform_cid);
+    try std.testing.expectEqual(@as(u16, 128), uv.hdr.rot_in);
+    try std.testing.expectEqual(@as(u16, 1), uv.hdr.rot_out);
+    try std.testing.expectEqual(@as(u32, 0x11223344), uv.codes[0]);
+    try std.testing.expectEqual(@as(u32, 0x11223344), uv.codes[u_nw - 1]);
+    try std.testing.expectEqual(@as(f32, 0.25), uv.row_scale[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), uv.row_scale[34]);
+
+    const q_blob = try stream.readEntryAlloc(alloc, "model.llm.layers.0.attn.wq_du.hi2v7blob");
+    defer alloc.free(q_blob);
+    const qv = try hi2_v7.parseBlob(q_blob);
+    try std.testing.expectEqual(@as(u32, 0x55667788), qv.codes[0]);
+    try std.testing.expectEqual(@as(f32, 0.125), qv.row_scale[0]);
+
+    // Legacy BF16 tensors pass through verbatim, and raw triplet fields are not leaked.
+    try std.testing.expect(stream.getEntry("model.llm.unembed.hi2v7_codes") == null);
+    try std.testing.expect(stream.getEntry("model.llm.unembed.hi2v7_row_scale") == null);
+    try std.testing.expect(stream.getEntry("model.llm.unembed.hi2v7_uniform_cid") == null);
+    try std.testing.expect(stream.getEntry("model.llm.embed_norm.weight") != null);
+    try std.testing.expect(stream.getEntry("model.llm.layers.0.attn.wk_dv.weight") != null);
+
+    // Fail-closed validation on wrong codec ID (9 != 23).
+    const bad_p = try std.fmt.allocPrint(alloc, "{s}/bad_static.safetensors", .{dir_v7});
+    defer alloc.free(bad_p);
+    const bad_cid = [_]u8{9};
+    try writeTestSafetensors(alloc, bad_p, &.{
+        .{ .name = "d.hi2v7_codes", .dtype = "U32", .shape = &.{q_codes.len}, .data = std.mem.sliceAsBytes(q_codes) },
+        .{ .name = "d.hi2v7_row_scale", .dtype = "F32", .shape = &.{q_rs.len}, .data = std.mem.sliceAsBytes(q_rs) },
+        .{ .name = "d.hi2v7_uniform_cid", .dtype = "U8", .shape = &.{1}, .data = &bad_cid },
+    });
+    var bad_sf = try st.SafetensorsFile.open(alloc, bad_p);
+    defer bad_sf.deinit();
+    try std.testing.expectError(error.InvalidPlain8CodecId, repackHi2V7Plain8FieldsToBlob(alloc, &bad_sf, "d", q_rows, H));
 }
