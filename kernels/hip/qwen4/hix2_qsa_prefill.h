@@ -263,14 +263,14 @@ __device__ __forceinline__ void hix2_qsa_idx_score_decode_impl(Hix2Qwen4QsaIdxTo
         for (; b + stride_b < n_vis; b += stride_b * 2u) {
             const uint2 ka = k_u2[static_cast<uint64_t>(b) * 32u + lane];
             const uint2 kb = k_u2[static_cast<uint64_t>(b + stride_b) * 32u + lane];
-            float da0 = hix2_dot2_u32(q0.y, ka.y, hix2_dot2_u32(q0.x, ka.x, 0.0f));
-            float da1 = hix2_dot2_u32(q1.y, ka.y, hix2_dot2_u32(q1.x, ka.x, 0.0f));
-            float da2 = hix2_dot2_u32(q2.y, ka.y, hix2_dot2_u32(q2.x, ka.x, 0.0f));
-            float da3 = hix2_dot2_u32(q3.y, ka.y, hix2_dot2_u32(q3.x, ka.x, 0.0f));
-            float db0 = hix2_dot2_u32(q0.y, kb.y, hix2_dot2_u32(q0.x, kb.x, 0.0f));
-            float db1 = hix2_dot2_u32(q1.y, kb.y, hix2_dot2_u32(q1.x, kb.x, 0.0f));
-            float db2 = hix2_dot2_u32(q2.y, kb.y, hix2_dot2_u32(q2.x, kb.x, 0.0f));
-            float db3 = hix2_dot2_u32(q3.y, kb.y, hix2_dot2_u32(q3.x, kb.x, 0.0f));
+            float da0 = hix2_kir::kir_dot2_f16(q0.y, ka.y, hix2_kir::kir_dot2_f16(q0.x, ka.x, 0.0f));
+            float da1 = hix2_kir::kir_dot2_f16(q1.y, ka.y, hix2_kir::kir_dot2_f16(q1.x, ka.x, 0.0f));
+            float da2 = hix2_kir::kir_dot2_f16(q2.y, ka.y, hix2_kir::kir_dot2_f16(q2.x, ka.x, 0.0f));
+            float da3 = hix2_kir::kir_dot2_f16(q3.y, ka.y, hix2_kir::kir_dot2_f16(q3.x, ka.x, 0.0f));
+            float db0 = hix2_kir::kir_dot2_f16(q0.y, kb.y, hix2_kir::kir_dot2_f16(q0.x, kb.x, 0.0f));
+            float db1 = hix2_kir::kir_dot2_f16(q1.y, kb.y, hix2_kir::kir_dot2_f16(q1.x, kb.x, 0.0f));
+            float db2 = hix2_kir::kir_dot2_f16(q2.y, kb.y, hix2_kir::kir_dot2_f16(q2.x, kb.x, 0.0f));
+            float db3 = hix2_kir::kir_dot2_f16(q3.y, kb.y, hix2_kir::kir_dot2_f16(q3.x, kb.x, 0.0f));
             da0 = hix2_kir::wave_sum_f32(da0); da1 = hix2_kir::wave_sum_f32(da1);
             da2 = hix2_kir::wave_sum_f32(da2); da3 = hix2_kir::wave_sum_f32(da3);
             db0 = hix2_kir::wave_sum_f32(db0); db1 = hix2_kir::wave_sum_f32(db1);
@@ -286,10 +286,10 @@ __device__ __forceinline__ void hix2_qsa_idx_score_decode_impl(Hix2Qwen4QsaIdxTo
         }
         for (; b < n_vis; b += stride_b) {
             const uint2 kvec = k_u2[static_cast<uint64_t>(b) * 32u + lane];
-            float d0 = hix2_kir::wave_sum_f32(hix2_dot2_u32(q0.y, kvec.y, hix2_dot2_u32(q0.x, kvec.x, 0.0f)));
-            float d1 = hix2_kir::wave_sum_f32(hix2_dot2_u32(q1.y, kvec.y, hix2_dot2_u32(q1.x, kvec.x, 0.0f)));
-            float d2 = hix2_kir::wave_sum_f32(hix2_dot2_u32(q2.y, kvec.y, hix2_dot2_u32(q2.x, kvec.x, 0.0f)));
-            float d3 = hix2_kir::wave_sum_f32(hix2_dot2_u32(q3.y, kvec.y, hix2_dot2_u32(q3.x, kvec.x, 0.0f)));
+            float d0 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q0.y, kvec.y, hix2_kir::kir_dot2_f16(q0.x, kvec.x, 0.0f)));
+            float d1 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q1.y, kvec.y, hix2_kir::kir_dot2_f16(q1.x, kvec.x, 0.0f)));
+            float d2 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q2.y, kvec.y, hix2_kir::kir_dot2_f16(q2.x, kvec.x, 0.0f)));
+            float d3 = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(q3.y, kvec.y, hix2_kir::kir_dot2_f16(q3.x, kvec.x, 0.0f)));
             if (lane == 0u) {
                 const float s = ((d0 > 0.0f) ? d0 : 0.0f) + ((d1 > 0.0f) ? d1 : 0.0f) +
                                 ((d2 > 0.0f) ? d2 : 0.0f) + ((d3 > 0.0f) ? d3 : 0.0f);
@@ -306,7 +306,7 @@ __device__ __forceinline__ void hix2_qsa_idx_score_decode_impl(Hix2Qwen4QsaIdxTo
         float sum_relu = 0.0f;
         for (uint32_t h = 0u; h < args.idx_n_heads; ++h) {
             const uint2 qh = q_u2[static_cast<uint64_t>(h) * 32u + lane];
-            const float d = hix2_kir::wave_sum_f32(hix2_dot2_u32(qh.y, kvec.y, hix2_dot2_u32(qh.x, kvec.x, 0.0f)));
+            const float d = hix2_kir::wave_sum_f32(hix2_kir::kir_dot2_f16(qh.y, kvec.y, hix2_kir::kir_dot2_f16(qh.x, kvec.x, 0.0f)));
             if (d > 0.0f) sum_relu += d;
         }
         if (lane == 0u) scores_u16[b] = hix2_nonneg_f32_to_u16(sum_relu * idx_sc);
