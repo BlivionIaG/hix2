@@ -12,7 +12,163 @@ pub const SamplingParams = struct {
     speech: u8 = 0,
     /// Optional per-request weightle.ss GLP steering alpha override (null = server default, 0.0 = disable).
     steer_alpha: ?f32 = null,
+    /// Return per-token log-probability info for generated tokens.
+    logprobs: bool = false,
+    /// Number of top candidate tokens (0..20) to return per generated token.
+    top_logprobs: u16 = 0,
 };
+
+pub const TopLogprob = struct {
+    token_id: u32,
+    logprob: f32,
+    /// 1-indexed rank across the full vocabulary (1 = highest probability).
+    rank: u32 = 1,
+};
+
+pub const PromptLogprobPos = struct {
+    token_id: u32,
+    logprob: f32,
+    /// 1-indexed rank across the full vocabulary (1 = highest probability).
+    rank: u32,
+    /// Top-K candidates sorted descending by logprob (ties broken by ascending token_id).
+    /// Owned by the caller's allocator.
+    top: []TopLogprob = &.{},
+};
+
+pub const PromptLogprobsResult = struct {
+    /// Length == `prompt_tokens.len`. Element 0 is always `null` (no preceding context).
+    positions: []?PromptLogprobPos,
+    /// Generated completion tokens following the prompt (empty when `max_tokens == 0`).
+    completion_tokens: []u32 = &.{},
+    /// Optional logprobs for each generated completion token (empty when unrequested).
+    completion_logprobs: []?PromptLogprobPos = &.{},
+    finish_reason: []const u8 = "stop",
+
+    pub fn deinit(self: *PromptLogprobsResult, allocator: std.mem.Allocator) void {
+        for (self.positions) |pos_opt| {
+            if (pos_opt) |pos| {
+                if (pos.top.len > 0) allocator.free(pos.top);
+            }
+        }
+        if (self.positions.len > 0) allocator.free(self.positions);
+        for (self.completion_logprobs) |pos_opt| {
+            if (pos_opt) |pos| {
+                if (pos.top.len > 0) allocator.free(pos.top);
+            }
+        }
+        if (self.completion_logprobs.len > 0) allocator.free(self.completion_logprobs);
+        if (self.completion_tokens.len > 0) allocator.free(self.completion_tokens);
+        self.* = .{ .positions = &.{} };
+    }
+};
+
+fn sanitizeFiniteLogit(raw: f32, softcap: f32) f64 {
+    const s = sanitizeLogit(raw);
+    const clamped: f32 = if (std.math.isPositiveInf(s))
+        1.0e30
+    else if (std.math.isNegativeInf(s))
+        -1.0e30
+    else
+        s;
+    return @as(f64, applySoftcap(clamped, softcap));
+}
+
+/// Computes numerically stable FP32 log-softmax statistics for `logits`:
+/// the exact logprob and 1-indexed rank of `target_token_id`, plus the
+/// top-`top_k` candidates sorted descending by logprob (ties broken by
+/// ascending token_id). Always produces finite logprob values.
+pub fn computeLogprobAndTopK(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    target_token_id: u32,
+    top_k: u32,
+    softcap: f32,
+) !PromptLogprobPos {
+    const n = logits.len;
+    if (n == 0) return error.LengthMismatch;
+    if (target_token_id >= n) return error.InvalidTokenId;
+
+    const target_v = sanitizeFiniteLogit(logits[target_token_id], softcap);
+    var max_v: f64 = -std.math.inf(f64);
+    var chosen_rank: u32 = 1;
+    for (logits, 0..) |raw, i| {
+        const v = sanitizeFiniteLogit(raw, softcap);
+        if (v > max_v) max_v = v;
+        if (v > target_v or (v == target_v and @as(u32, @intCast(i)) < target_token_id)) {
+            chosen_rank += 1;
+        }
+    }
+
+    var sum_exp: f64 = 0.0;
+    for (logits) |raw| {
+        const v = sanitizeFiniteLogit(raw, softcap);
+        sum_exp += @exp(v - max_v);
+    }
+    const log_denom = max_v + @log(if (sum_exp > 0.0) sum_exp else 1.0);
+    const chosen_lp_f64 = target_v - log_denom;
+    const chosen_lp: f32 = if (std.math.isFinite(chosen_lp_f64)) @floatCast(chosen_lp_f64) else -1.0e30;
+
+    const k_lim: usize = @min(@as(usize, top_k), n);
+    if (k_lim == 0) {
+        return .{
+            .token_id = target_token_id,
+            .logprob = chosen_lp,
+            .rank = chosen_rank,
+            .top = &.{},
+        };
+    }
+
+    const Cand = struct { v: f64, id: u32 };
+    const top_cands = try allocator.alloc(Cand, k_lim);
+    defer allocator.free(top_cands);
+
+    var m: usize = 0;
+    // Maintain `top_cands[0..m]` sorted descending by (v, -id) so worst is at `m - 1`.
+    for (logits, 0..) |raw, i| {
+        const v = sanitizeFiniteLogit(raw, softcap);
+        const id: u32 = @intCast(i);
+        if (m == k_lim) {
+            const worst = top_cands[m - 1];
+            if (v < worst.v or (v == worst.v and id > worst.id)) continue;
+            var pos: usize = m - 1;
+            while (pos > 0) {
+                const prev = top_cands[pos - 1];
+                if (v > prev.v or (v == prev.v and id < prev.id)) {
+                    top_cands[pos] = prev;
+                    pos -= 1;
+                } else break;
+            }
+            top_cands[pos] = .{ .v = v, .id = id };
+        } else {
+            var pos: usize = m;
+            while (pos > 0) {
+                const prev = top_cands[pos - 1];
+                if (v > prev.v or (v == prev.v and id < prev.id)) {
+                    top_cands[pos] = prev;
+                    pos -= 1;
+                } else break;
+            }
+            top_cands[pos] = .{ .v = v, .id = id };
+            m += 1;
+        }
+    }
+
+    const out = try allocator.alloc(TopLogprob, m);
+    for (top_cands[0..m], 0..) |cd, j| {
+        const lp_f64 = cd.v - log_denom;
+        out[j] = .{
+            .token_id = cd.id,
+            .logprob = if (std.math.isFinite(lp_f64)) @floatCast(lp_f64) else -1.0e30,
+            .rank = @intCast(j + 1),
+        };
+    }
+    return .{
+        .token_id = target_token_id,
+        .logprob = chosen_lp,
+        .rank = chosen_rank,
+        .top = out,
+    };
+}
 
 pub fn randU01FromSeed(seed: u64, step: u64) f32 {
     const z = common.splitmix64Mix(seed ^ (step *% common.SPLITMIX_GAMMA));
@@ -349,7 +505,6 @@ fn sampleSlowUncached(logits: []const f32, sp: SamplingParams, softcap: f32, u: 
     return picked;
 }
 
-
 /// The pre-cache implementation, kept as the exactness reference for tests and the bench.
 pub fn sampleFromLogitsReference(logits: []const f32, sp: SamplingParams, softcap: f32, rand_u: f64) u32 {
     const n = logits.len;
@@ -546,6 +701,40 @@ test "cached slow-path sampler picks exactly the reference token" {
     }
     try std.testing.expect(trials > 10_000);
     try std.testing.expect(diff_seen); // the test really samples, not only argmax
+}
+
+test "computeLogprobAndTopK computes exact log-softmax, ranks, ties, softcap, and target outside top-k" {
+    const logits = [_]f32{ 0.0, 2.0, 1.0, 2.0, -5.0, std.math.nan(f32) };
+    // Target 4 is outside top-2; tied max at indices 1 and 3 (1 wins tiebreak => rank 1, 3 => rank 2).
+    var res = try computeLogprobAndTopK(std.testing.allocator, &logits, 4, 2, 0.0);
+    defer res.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(u32, 4), res.token_id);
+    try std.testing.expectEqual(@as(u32, 5), res.rank);
+    try std.testing.expect(std.math.isFinite(res.logprob));
+    try std.testing.expectEqual(@as(usize, 2), res.top.len);
+    try std.testing.expectEqual(@as(u32, 1), res.top[0].token_id);
+    try std.testing.expectEqual(@as(u32, 1), res.top[0].rank);
+    try std.testing.expectEqual(@as(u32, 3), res.top[1].token_id);
+    try std.testing.expectEqual(@as(u32, 2), res.top[1].rank);
+    try std.testing.expectApproxEqAbs(res.top[0].logprob, res.top[1].logprob, 1e-6);
+
+    const denom = @exp(0.0) + @exp(2.0) + @exp(1.0) + @exp(2.0) + @exp(-5.0) + @exp(-1.0e30);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(-5.0 - @log(denom))), res.logprob, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(2.0 - @log(denom))), res.top[0].logprob, 1e-5);
+
+    // top_k = 0 returns empty slice
+    var r0 = try computeLogprobAndTopK(std.testing.allocator, &logits, 1, 0, 0.0);
+    defer r0.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), r0.top.len);
+    try std.testing.expectEqual(@as(u32, 1), r0.rank);
+
+    // softcap matches monotonic transform
+    var rsc = try computeLogprobAndTopK(std.testing.allocator, &logits, 1, 3, 2.0);
+    defer rsc.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1), rsc.rank);
+    try std.testing.expect(std.math.isFinite(rsc.logprob));
+    try std.testing.expectEqual(@as(usize, 3), rsc.top.len);
 }
 
 test "sampler bench: cached vs reference (prints timing)" {
