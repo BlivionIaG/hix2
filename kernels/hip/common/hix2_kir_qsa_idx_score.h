@@ -13,6 +13,7 @@
 
 #include "hix2_common.h"
 #include "hix2_kir_math.h"
+#include "hix2_kir_mma.h"
 
 namespace hix2_kir {
 
@@ -34,10 +35,10 @@ __device__ __forceinline__ float kir_half_wave_sum_f32(float v) {
 }
 
 __device__ __forceinline__ float kir_dot4_h2_u4(uint4 qv, uint4 kv) {
-    float d = hix2_dot2_u32(qv.x, kv.x, 0.0f);
-    d = hix2_dot2_u32(qv.y, kv.y, d);
-    d = hix2_dot2_u32(qv.z, kv.z, d);
-    return hix2_dot2_u32(qv.w, kv.w, d);
+    float d = kir_dot2_f16(qv.x, kv.x, 0.0f);
+    d = kir_dot2_f16(qv.y, kv.y, d);
+    d = kir_dot2_f16(qv.z, kv.z, d);
+    return kir_dot2_f16(qv.w, kv.w, d);
 }
 
 __device__ __forceinline__ uint16_t kir_nonneg_f32_to_u16(float v) {
@@ -151,7 +152,6 @@ __device__ __forceinline__ void kir_qsa_idx_score_decode_d128(ArgsT args) {
         for (; b + stride_b < n_vis_first; b += stride_b * 2u) {
             const uint4 ka = load_uint4<UseSlc>(k_u4 + static_cast<uint64_t>(b) * 16u + h_lane);
             const uint4 kb = load_uint4<UseSlc>(k_u4 + static_cast<uint64_t>(b + stride_b) * 16u + h_lane);
-            uint32_t out_ab[8];
             for (uint32_t t = 0u; t < m_tokens; ++t) {
                 const uint4 q0 = s_q[t][0][h_lane];
                 const uint4 q1 = s_q[t][1][h_lane];
@@ -170,15 +170,9 @@ __device__ __forceinline__ void kir_qsa_idx_score_decode_d128(ArgsT args) {
                                      ((da2 > 0.0f) ? da2 : 0.0f) + ((da3 > 0.0f) ? da3 : 0.0f);
                     const float sb = ((db0 > 0.0f) ? db0 : 0.0f) + ((db1 > 0.0f) ? db1 : 0.0f) +
                                      ((db2 > 0.0f) ? db2 : 0.0f) + ((db3 > 0.0f) ? db3 : 0.0f);
-                    out_ab[t] = static_cast<uint32_t>(kir_nonneg_f32_to_u16(sa * idx_sc)) |
-                                (static_cast<uint32_t>(kir_nonneg_f32_to_u16(sb * idx_sc)) << 16);
-                }
-            }
-            if (h_lane == 0u) {
-                for (uint32_t t = 0u; t < m_tokens; ++t) {
                     G_PTR(uint16_t) row = scores_base + static_cast<uint64_t>(t) * scratch_stride;
-                    row[b] = static_cast<uint16_t>(out_ab[t] & 0xFFFFu);
-                    row[b + stride_b] = static_cast<uint16_t>(out_ab[t] >> 16);
+                    row[b] = kir_nonneg_f32_to_u16(sa * idx_sc);
+                    row[b + stride_b] = kir_nonneg_f32_to_u16(sb * idx_sc);
                 }
             }
         }
