@@ -1,8 +1,11 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const pd_registry = @import("../pd/registry.zig");
 const http_wire = @import("http_wire.zig");
 
 pub const DEFAULT_MAX_AFFINITY_ENTRIES: usize = 16_384;
+pub const DEFAULT_MAX_ACTIVE_CONNS: usize = 256;
+pub const DEFAULT_CLIENT_READ_TIMEOUT_MS: u32 = 30_000;
 
 pub const RouterConfig = struct {
     host: []const u8 = "0.0.0.0",
@@ -15,7 +18,29 @@ pub const RouterConfig = struct {
     max_body_bytes: usize = http_wire.MAX_BODY_BYTES,
     /// Upper bound on retained `cache_key` and `prefix_hash` affinity entries per map.
     max_affinity_entries: usize = DEFAULT_MAX_AFFINITY_ENTRIES,
+    /// Maximum concurrent client handler threads accepted by the router.
+    max_active_conns: usize = DEFAULT_MAX_ACTIVE_CONNS,
+    /// Socket receive timeout applied to accepted client sockets (0 disables).
+    client_read_timeout_ms: u32 = DEFAULT_CLIENT_READ_TIMEOUT_MS,
 };
+
+fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_ms: u32) void {
+    if (timeout_ms == 0) return;
+    const fd = stream.socket.handle;
+    if (comptime builtin.os.tag == .linux) {
+        const tv = std.os.linux.timeval{
+            .sec = @intCast(timeout_ms / 1000),
+            .usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.os.linux.timeval));
+    } else if (comptime builtin.os.tag != .windows) {
+        const tv = std.c.timeval{
+            .sec = @intCast(timeout_ms / 1000),
+            .usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
+    }
+}
 
 pub const RouterStats = struct {
     requests_total: std.atomic.Value(u64) = .init(0),
@@ -524,6 +549,13 @@ pub const RouterServer = struct {
                 }
             }
 
+            if (active.items.len >= self.cfg.max_active_conns) {
+                self.sendError(client, "503 Service Unavailable", "server_busy", "too many concurrent connections");
+                client.close(self.io);
+                continue;
+            }
+            setSocketReadTimeout(client, self.cfg.client_read_timeout_ms);
+
             const cctx = self.allocator.create(ConnThreadCtx) catch {
                 client.close(self.io);
                 continue;
@@ -700,7 +732,8 @@ pub const RouterServer = struct {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream write failed");
             return;
         };
-        _ = self.relayRawResponse(client, upstream, false) catch {};
+        var dummy_headers_sent = false;
+        _ = self.relayRawResponse(client, upstream, false, &dummy_headers_sent) catch {};
     }
 
     fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) pd_registry.PdRouteRequest {
@@ -810,8 +843,11 @@ pub const RouterServer = struct {
                 } else if (loc.reason == .no_healthy_prefill_worker or loc.reason == .prefill_overloaded) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                 }
-                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null) catch {
-                    self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
+                var headers_sent = false;
+                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null, &headers_sent) catch {
+                    if (!headers_sent) {
+                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
+                    }
                     return;
                 };
                 if (status == 200) {
@@ -826,8 +862,11 @@ pub const RouterServer = struct {
                 if (!primary_meta.pd_capable) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null) catch {
-                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                    var fb_headers_sent = false;
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null, &fb_headers_sent) catch {
+                        if (!fb_headers_sent) {
+                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                        }
                         return;
                     };
                     if (fb_status == 200) {
@@ -849,8 +888,11 @@ pub const RouterServer = struct {
                     // Graceful local fallback to decode worker when PD handoff fails.
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null) catch {
-                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                    var fb_headers_sent = false;
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null, &fb_headers_sent) catch {
+                        if (!fb_headers_sent) {
+                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                        }
                         return;
                     };
                     if (fb_status == 200) {
@@ -865,6 +907,7 @@ pub const RouterServer = struct {
                 _ = self.stats.requests_disaggregated.fetchAdd(1, .monotonic);
 
                 // Phase 2 (control plane only): forward decode request carrying X-Hix2-Pd-Session.
+                var dec_headers_sent = false;
                 const dec_status = self.proxyPost(
                     client,
                     decode_meta.spec,
@@ -874,8 +917,11 @@ pub const RouterServer = struct {
                     hints.stream,
                     session_handle,
                     dis.prefill_worker_id,
+                    &dec_headers_sent,
                 ) catch {
-                    self.sendError(client, "502 Bad Gateway", "bad_gateway", "decode worker request failed");
+                    if (!dec_headers_sent) {
+                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "decode worker request failed");
+                    }
                     return;
                 };
                 if (dec_status == 200) {
@@ -950,6 +996,7 @@ pub const RouterServer = struct {
         stream_requested: bool,
         pd_session: ?[]const u8,
         pd_prefill_id: ?u32,
+        headers_sent: *bool,
     ) !u16 {
         const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
         defer upstream.close(self.io);
@@ -974,7 +1021,7 @@ pub const RouterServer = struct {
         try writeStreamAll(upstream, self.io, aw.written());
         if (body.len > 0) try writeStreamAll(upstream, self.io, body);
 
-        return try self.relayRawResponse(client, upstream, stream_requested);
+        return try self.relayRawResponse(client, upstream, stream_requested, headers_sent);
     }
 
     const DisconnectWatcher = struct {
@@ -1004,6 +1051,7 @@ pub const RouterServer = struct {
         client: std.Io.net.Stream,
         upstream: std.Io.net.Stream,
         watch_disconnect: bool,
+        headers_sent: *bool,
     ) !u16 {
         var watcher_ctx = DisconnectWatcher{
             .io = self.io,
@@ -1040,6 +1088,7 @@ pub const RouterServer = struct {
                 try head_buf.appendSlice(self.allocator, tmp[0..n]);
                 if (try http_wire.parseResponseHeaders(head_buf.items)) |pr| {
                     parsed_opt = pr;
+                    headers_sent.* = true;
                     writeStreamAll(client, self.io, head_buf.items) catch {
                         watcher_ctx.aborted.store(true, .release);
                         upstream.shutdown(self.io, .both) catch {};
