@@ -436,8 +436,8 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
 
         G_CPTR(hix2_kir::kir_u32x4) W = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(desc->codes_va);
         G_CPTR(uint4) X = reinterpret_cast<G_CPTR(uint4)>(x_i8_va) + static_cast<size_t>(xr_safe) * (k_cols >> 4);
-        const size_t tile_stride_u4 = static_cast<size_t>(n_rt) * 16u * static_cast<size_t>(sk_splits);
-        size_t w_off = (static_cast<size_t>(sk_part) * n_rt + rt) * 16u + l16;
+        const uint32_t tile_stride_u4 = n_rt * 16u * sk_splits;
+        uint32_t w_off = (sk_part * n_rt + rt) * 16u + l16;
 
     // Single-buffer WMMA loop when register-tight (e.g., slice megakernel keeps <=144v),
     // saving 8 VGPRs vs holding xv_n + wv_n simultaneously.
