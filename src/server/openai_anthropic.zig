@@ -1441,9 +1441,12 @@ pub fn parseApiRequestWithOpts(
                         tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
                         tool_choice_constraint = .{ .mode = .named, .tool_name = try allocator.dupe(u8, nv.string) };
                     } else if (std.mem.eql(u8, ct, "function")) {
-                        const fv = co.get("function") orelse return error.InvalidJsonBody;
-                        if (fv != .object) return error.InvalidJsonBody;
-                        const nv = fv.object.get("name") orelse return error.InvalidJsonBody;
+                        // Accept both Chat Completions nested `{"type":"function","function":{"name":...}}`
+                        // and Responses API flat `{"type":"function","name":...}`.
+                        const nv = if (co.get("function")) |fv| blk_fn: {
+                            if (fv != .object) return error.InvalidJsonBody;
+                            break :blk_fn fv.object.get("name") orelse return error.InvalidJsonBody;
+                        } else (co.get("name") orelse return error.InvalidJsonBody);
                         if (nv != .string or nv.string.len == 0) return error.InvalidJsonBody;
                         tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
                         tool_choice_constraint = .{ .mode = .named, .tool_name = try allocator.dupe(u8, nv.string) };
@@ -3176,14 +3179,33 @@ pub fn appendResponsesSseCreatedEscaped(
     try out.appendSlice(allocator, ",\"output\":[]}}\n\n");
 }
 
+pub fn appendResponsesSseMessageItemAdded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{d},\"item\":{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}\n\n",
+        .{ output_index, req_id },
+    ));
+}
+
 pub fn appendResponsesSseTextDelta(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
+    req_id: u64,
     output_index: usize,
     delta_text: []const u8,
 ) !void {
-    var buf: [160]u8 = undefined;
-    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":{d},\"content_index\":0,\"delta\":", .{output_index}));
+    var buf: [192]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"delta\":",
+        .{ req_id, output_index },
+    ));
     try appendJsonEscaped(allocator, out, delta_text);
     try out.appendSlice(allocator, "}\n\n");
 }
@@ -4372,13 +4394,27 @@ test "Commit 3: POST /v1/responses request translation, non-streaming JSON, and 
     var sse = std.ArrayList(u8).empty;
     defer sse.deinit(allocator);
     try appendResponsesSseCreatedEscaped(allocator, &sse, 5, "\"qwen4\"");
-    try appendResponsesSseTextDelta(allocator, &sse, 0, "Hel");
+    try appendResponsesSseMessageItemAdded(allocator, &sse, 5, 0);
+    try appendResponsesSseTextDelta(allocator, &sse, 5, 0, "Hel");
     try appendResponsesSseFunctionArgsDelta(allocator, &sse, 5, 0, "{\"a\":1}");
     try appendResponsesSseCompleted(allocator, &sse, 5, "qwen4", null, "Hel", &calls, 40, 12, 16);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.created\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.output_text.delta\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.output_item.added\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"item\":{\"type\":\"message\",\"id\":\"msg_hix2_5\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_text.delta\",\"item_id\":\"msg_hix2_5\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.function_call_arguments.delta\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.completed\n") != null);
+
+    // Flat Responses named-function tool_choice shape `{"type":"function","name":"foo"}`.
+    const flat_tc_body =
+        \\{"model":"qwen4","input":"hi","tool_choice":{"type":"function","name":"bash"},"tools":[{"type":"function","name":"bash","parameters":{"type":"object"}}]}
+    ;
+    var r_flat = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", flat_tc_body, "qwen4", .chatml);
+    defer r_flat.deinit();
+    try std.testing.expect(r_flat.hasDecodeConstraint());
+    try std.testing.expectEqual(ToolChoiceConstraint.Mode.named, r_flat.tool_choice_constraint.mode);
+    try std.testing.expectEqualStrings("bash", r_flat.tool_choice_constraint.tool_name.?);
+    try std.testing.expect(std.mem.indexOf(u8, r_flat.prompt_text, "You must call the tool \"bash\".") != null);
 }
 
 test "Commit 4: tool_choice constraints and buildDecodeConstraint produce active logit masks" {

@@ -254,6 +254,7 @@ const ConnState = struct {
     native_stream: tool_calls_mod.NativeStream = .{},
     reasoning_acc: std.ArrayList(u8) = .empty,
     responses_calls: std.ArrayList(StreamedToolCallAcc) = .empty,
+    responses_msg_started: bool = false,
     stop_sequences: [][]u8 = &.{},
     stop_matcher: api.StopMatcher = .{},
     stop_triggered: bool = false,
@@ -1692,6 +1693,7 @@ pub const IoUringHttpServer = struct {
                 c.emit_anthropic_thinking = (req.route == .anthropic_messages) and req.emit_anthropic_thinking;
                 for (c.responses_calls.items) |*rc| rc.deinit(self.allocator);
                 c.responses_calls.clearRetainingCapacity();
+                c.responses_msg_started = false;
                 c.native_stream.deinit(self.allocator);
                 c.native_stream = if (c.native_protocol) blk: {
                     var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
@@ -1927,10 +1929,18 @@ pub const IoUringHttpServer = struct {
                         if (c.route == .anthropic_messages) {
                             try self.emitAnthropicStreamSegment(c, .content, segment.text);
                         } else if (c.route == .responses) {
+                            if (!c.responses_msg_started) {
+                                try appendHttpChunkWith(self.allocator, &c.tx_pending, c.req_id, struct {
+                                    fn run(rid: u64, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                        try api.appendResponsesSseMessageItemAdded(alloc, out, rid, 0);
+                                    }
+                                }.run);
+                                c.responses_msg_started = true;
+                            }
                             try c.stream_text_acc.appendSlice(self.allocator, segment.text);
-                            try appendHttpChunkWith(self.allocator, &c.tx_pending, segment.text, struct {
-                                fn run(txt: []const u8, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-                                    try api.appendResponsesSseTextDelta(alloc, out, 0, txt);
+                            try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, segment.text }, struct {
+                                fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                    try api.appendResponsesSseTextDelta(alloc, out, ctx[0], 0, ctx[1]);
                                 }
                             }.run);
                         } else {
@@ -6263,7 +6273,10 @@ test "IoUringHttpServer preserves streamed Responses tool calls and enforces par
             defer pa.free(req1);
             const r1 = tcpExchange(pa, c.port, req1, "event: response.completed") catch return;
             defer pa.free(r1);
-            const added_pos = std.mem.indexOf(u8, r1, "event: response.output_item.added") orelse return;
+            const msg_added_pos = std.mem.indexOf(u8, r1, "\"item\":{\"type\":\"message\",\"id\":\"msg_hix2_") orelse return;
+            const txt_delta_pos = std.mem.indexOf(u8, r1, "\"type\":\"response.output_text.delta\",\"item_id\":\"msg_hix2_") orelse return;
+            if (msg_added_pos >= txt_delta_pos) return;
+            const added_pos = std.mem.indexOf(u8, r1, "\"item\":{\"type\":\"function_call\"") orelse return;
             const delta_pos = std.mem.indexOf(u8, r1, "event: response.function_call_arguments.delta") orelse return;
             if (added_pos >= delta_pos) return;
             if (std.mem.indexOf(u8, r1, "\"name\":\"bash\"") == null) return;
