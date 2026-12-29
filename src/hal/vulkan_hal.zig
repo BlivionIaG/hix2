@@ -127,6 +127,7 @@ pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: VkStructureType = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: VkStructureType = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: VkStructureType = 42;
 pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER: VkStructureType = 46;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: VkStructureType = 49;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: VkStructureType = 51;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: VkStructureType = 53;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: VkStructureType = 1000059000;
@@ -219,6 +220,9 @@ pub const DEFAULT_PUSH_CONSTANT_BYTES: u32 = 128;
 /// ABI argument structs (e.g. `Hix2Qwen4QsaPrepArgs` = 152 B,
 /// `Hix2Qwen4GdnRecNormGateFwhtBankedArgs` = 224 B) directly in push constants.
 pub const MIN_REQUIRED_PUSH_CONSTANT_BYTES: u32 = 256;
+/// Minimum compute workgroup invocations (and X dimension) required to run
+/// fixed 256-thread `hix2-kir` SPIR-V compute kernels (e.g. Qwen4 V5 quantizer).
+pub const MIN_REQUIRED_WORKGROUP_INVOCATIONS: u32 = 256;
 
 /// Wire layout matching `abi.Hix2BlitDesc` (32 bytes) without requiring `@cImport`.
 pub const BlitDesc = extern struct {
@@ -230,6 +234,15 @@ pub const BlitDesc = extern struct {
 
 pub fn isPushConstantSizeSupported(max_push_constants_size: u32) bool {
     return max_push_constants_size >= MIN_REQUIRED_PUSH_CONSTANT_BYTES;
+}
+
+pub fn isWorkgroupSizeSupported(max_invocations: u32, max_size: [3]u32) bool {
+    return max_invocations >= MIN_REQUIRED_WORKGROUP_INVOCATIONS and max_size[0] >= MIN_REQUIRED_WORKGROUP_INVOCATIONS;
+}
+
+pub fn isWave32Supported(force_wave32: bool, min_subgroup_size: u32, max_subgroup_size: u32) bool {
+    if (force_wave32) return true;
+    return min_subgroup_size == FORCED_SUBGROUP_SIZE and max_subgroup_size == FORCED_SUBGROUP_SIZE;
 }
 
 pub fn packBlitDescsToSegs(descs: []const BlitDesc, out_segs: []hal.SdmaCopySeg) hal.Error!usize {
@@ -510,6 +523,23 @@ pub const VkPhysicalDeviceSubgroupSizeControlProperties = extern struct {
     maxSubgroupSize: u32 = 0,
     maxComputeWorkgroupSubgroups: u32 = 0,
     requiredSubgroupSizeStages: VkShaderStageFlags = 0,
+};
+
+pub const VkPhysicalDeviceVulkan11Features = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+    pNext: ?*anyopaque = null,
+    storageBuffer16BitAccess: VkBool32 = 0,
+    uniformAndStorageBuffer16BitAccess: VkBool32 = 0,
+    storagePushConstant16: VkBool32 = 0,
+    storageInputOutput16: VkBool32 = 0,
+    multiview: VkBool32 = 0,
+    multiviewGeometryShader: VkBool32 = 0,
+    multiviewTessellationShader: VkBool32 = 0,
+    variablePointersStorageBuffer: VkBool32 = 0,
+    variablePointers: VkBool32 = 0,
+    protectedMemory: VkBool32 = 0,
+    samplerYcbcrConversion: VkBool32 = 0,
+    shaderDrawParameters: VkBool32 = 0,
 };
 
 pub const VkPhysicalDeviceSubgroupSizeControlFeatures = extern struct {
@@ -988,6 +1018,8 @@ pub const VulkanCaps = struct {
     has_buffer_device_address: bool = false,
     has_shader_int64: bool = false,
     has_float16: bool = false,
+    has_storage_buffer_16bit_access: bool = false,
+    has_storage_push_constant_16: bool = false,
     has_int8: bool = false,
     has_scalar_block_layout: bool = false,
     has_vulkan_memory_model: bool = false,
@@ -1063,7 +1095,7 @@ pub fn resolveSubgroupRange(ctrl_min: u32, ctrl_max: u32, core_size: u32) struct
     if (core_size > 0) {
         return .{ .min = core_size, .max = core_size };
     }
-    return .{ .min = FORCED_SUBGROUP_SIZE, .max = FORCED_SUBGROUP_SIZE };
+    return .{ .min = 0, .max = 0 };
 }
 
 pub fn effectiveWaveSize(caps: *const VulkanCaps) u32 {
@@ -1683,10 +1715,14 @@ pub const VulkanHal = struct {
             caps.min_subgroup_size = sg_range.min;
             caps.max_subgroup_size = sg_range.max;
             caps.required_subgroup_size_stages = sg_props.requiredSubgroupSizeStages;
+        } else {
+            caps.min_subgroup_size = 0;
+            caps.max_subgroup_size = 0;
         }
 
         const has_coopmat_ext = hasExtension(ext_slice, VK_EXT_COOPERATIVE_MATRIX);
         var coop_feat: VkPhysicalDeviceCooperativeMatrixFeaturesKHR = .{};
+        var v11_feat: VkPhysicalDeviceVulkan11Features = .{};
         var v12_feat: VkPhysicalDeviceVulkan12Features = .{};
         var v13_feat: VkPhysicalDeviceVulkan13Features = .{};
         var bda_feat: VkPhysicalDeviceBufferDeviceAddressFeatures = .{};
@@ -1700,12 +1736,14 @@ pub const VulkanHal = struct {
         if (is_vk13) {
             v13_feat.pNext = tail_coop;
             v12_feat.pNext = &v13_feat;
-            feat2.pNext = &v12_feat;
+            v11_feat.pNext = &v12_feat;
+            feat2.pNext = &v11_feat;
         } else if (is_vk12) {
             dot4_feat.pNext = tail_coop;
             sg_feat.pNext = &dot4_feat;
             v12_feat.pNext = &sg_feat;
-            feat2.pNext = &v12_feat;
+            v11_feat.pNext = &v12_feat;
+            feat2.pNext = &v11_feat;
         } else {
             dot4_feat.pNext = tail_coop;
             sg_feat.pNext = &dot4_feat;
@@ -1719,6 +1757,8 @@ pub const VulkanHal = struct {
         }
 
         if (is_vk12) {
+            caps.has_storage_buffer_16bit_access = v11_feat.storageBuffer16BitAccess == VK_TRUE;
+            caps.has_storage_push_constant_16 = v11_feat.storagePushConstant16 == VK_TRUE;
             caps.has_buffer_device_address = v12_feat.bufferDeviceAddress == VK_TRUE;
             caps.has_float16 = v12_feat.shaderFloat16 == VK_TRUE;
             caps.has_int8 = v12_feat.shaderInt8 == VK_TRUE;
@@ -1756,7 +1796,11 @@ pub const VulkanHal = struct {
             !caps.has_shader_int64 or
             !caps.has_timeline_semaphore or
             !caps.has_float16 or
+            !caps.has_storage_buffer_16bit_access or
+            !caps.has_storage_push_constant_16 or
             !caps.has_int8 or
+            !isWave32Supported(caps.force_wave32, caps.min_subgroup_size, caps.max_subgroup_size) or
+            !isWorkgroupSizeSupported(caps.max_compute_workgroup_invocations, caps.max_compute_workgroup_size) or
             !isPushConstantSizeSupported(caps.max_push_constants_size))
         {
             return error.VulkanUnavailable;
@@ -1807,6 +1851,10 @@ pub const VulkanHal = struct {
         if (feat2.features.shaderInt16 == VK_TRUE) enabled_core.shaderInt16 = VK_TRUE;
 
         var en_coop: VkPhysicalDeviceCooperativeMatrixFeaturesKHR = .{ .cooperativeMatrix = if (caps.has_cooperative_matrix) VK_TRUE else VK_FALSE };
+        var en_v11: VkPhysicalDeviceVulkan11Features = .{
+            .storageBuffer16BitAccess = VK_TRUE,
+            .storagePushConstant16 = VK_TRUE,
+        };
         var en_v12: VkPhysicalDeviceVulkan12Features = .{
             .shaderFloat16 = VK_TRUE,
             .shaderInt8 = VK_TRUE,
@@ -1838,12 +1886,14 @@ pub const VulkanHal = struct {
         if (is_vk13) {
             en_v13.pNext = en_coop_ptr;
             en_v12.pNext = &en_v13;
-            en_feat2.pNext = &en_v12;
+            en_v11.pNext = &en_v12;
+            en_feat2.pNext = &en_v11;
         } else if (is_vk12) {
             en_dot4.pNext = en_coop_ptr;
             en_sg.pNext = &en_dot4;
             en_v12.pNext = &en_sg;
-            en_feat2.pNext = &en_v12;
+            en_v11.pNext = &en_v12;
+            en_feat2.pNext = &en_v11;
         } else {
             en_dot4.pNext = en_coop_ptr;
             en_sg.pNext = &en_dot4;
@@ -3326,6 +3376,9 @@ test "Vulkan 64-bit struct ABI sizes and offsets match Khronos vulkan_core.h" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(VkPhysicalDeviceSubgroupProperties));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(VkPhysicalDeviceSubgroupSizeControlProperties));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(VkPhysicalDeviceTimelineSemaphoreFeatures));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(VkPhysicalDeviceVulkan11Features));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(VkPhysicalDeviceVulkan11Features, "storageBuffer16BitAccess"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(VkPhysicalDeviceVulkan11Features, "storagePushConstant16"));
     try std.testing.expectEqual(@as(usize, 208), @sizeOf(VkPhysicalDeviceVulkan12Features));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(VkPhysicalDeviceVulkan12Features, "shaderFloat16"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(VkPhysicalDeviceVulkan12Features, "shaderInt8"));
@@ -3374,8 +3427,16 @@ test "canForceWave32, memory selection, and device ranking" {
     try std.testing.expectEqual(@as(u32, 64), r_core.min);
     try std.testing.expectEqual(@as(u32, 64), r_core.max);
     const r_fb = resolveSubgroupRange(0, 0, 0);
-    try std.testing.expectEqual(@as(u32, 32), r_fb.min);
-    try std.testing.expectEqual(@as(u32, 32), r_fb.max);
+    try std.testing.expectEqual(@as(u32, 0), r_fb.min);
+    try std.testing.expectEqual(@as(u32, 0), r_fb.max);
+    try std.testing.expect(isWave32Supported(true, 32, 64));
+    try std.testing.expect(isWave32Supported(false, 32, 32));
+    try std.testing.expect(!isWave32Supported(false, 64, 64));
+    try std.testing.expect(!isWave32Supported(false, 32, 64));
+    try std.testing.expect(!isWave32Supported(false, 0, 0));
+    try std.testing.expect(isWorkgroupSizeSupported(256, .{ 256, 1, 1 }));
+    try std.testing.expect(!isWorkgroupSizeSupported(128, .{ 128, 1, 1 }));
+    try std.testing.expect(!isWorkgroupSizeSupported(256, .{ 128, 2, 1 }));
     const zcaps: VulkanCaps = .{ .min_subgroup_size = 0, .force_wave32 = false };
     try std.testing.expectEqual(@as(u32, 32), effectiveWaveSize(&zcaps));
 
