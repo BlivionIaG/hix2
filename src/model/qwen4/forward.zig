@@ -6228,7 +6228,9 @@ pub fn submitLayerGdn(
             },
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
-    } else if (rk.k.dense_gemv_pair != null and !rk.k.is_metal and m_tot <= 32) {
+    } else if (rk.k.dense_gemv_pair != null and !rk.k.is_metal and m_tot > 0 and m_tot <= 32) {
+        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tot, 1, h_v, H, 256, m_tot > 1)) 1 else 0;
         const PairArgs = extern struct {
             x_va: u64,
             w_a_va: u64,
@@ -6251,7 +6253,7 @@ pub fn submitLayerGdn(
             .n_a = h_v,
             .n_b = h_v,
             .k_cols = H,
-            .use_slc = 0,
+            .use_slc = use_slc,
         };
         try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_pair.?, .{ (h_v + h_v + 1) / 2, m_tot, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&pair_args), null, q_par);
     } else {
