@@ -739,6 +739,7 @@ pub const FullDuplexPair = struct {
 
         self.accountActiveCycles(hooks);
         const peer_idx: usize = 1 - idx;
+        _ = self.lanes[peer_idx].reclaim(self.rings[peer_idx]);
         const peer_busy = self.lanes[peer_idx].in_flight > 0;
 
         try ring.submitList(req.segs, req.wait_sig_vas, req.done_sig_va, req.opts, hooks);
@@ -2034,4 +2035,58 @@ test "SdmaBatchCoalescer returns too_large for spans exceeding COALESCER_MAX_SEG
         coal.enqueue(0x4000_0000, 0x5000_0000, limit * COALESCER_MAX_SEGS, 300),
     );
     try std.testing.expectEqual(@as(usize, COALESCER_MAX_SEGS), coal.pendingSegs().len);
+}
+
+test "FullDuplexPair reclaims completed peer DMA before counting overlap in trySubmitDir and submitDir" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const Clock = struct {
+        t: i128 = 1000,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+    };
+    var clk = Clock{};
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = Clock.now };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    var d2h_sig2: i64 = 0;
+
+    // Submit D2H at t = 1000, then complete its signal without explicitly reclaiming D2H.
+    _ = try pair.trySubmitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig }, hooks);
+    @atomicStore(i64, &d2h_sig, 0, .release);
+    clk.t = 6000;
+
+    // trySubmitDir(.h2d) must preserve D2H's 5000 ns active time AND NOT count stale peer overlap.
+    _ = try pair.trySubmitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig }, hooks);
+    var tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlap_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 0), tel.d2h_inflight_at_h2d_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u32, 0), tel.overlapRatioPpm());
+
+    // Repeat via submitDir(.d2h) after H2D completes without reclaiming H2D.
+    @atomicStore(i64, &h2d_sig, 0, .release);
+    clk.t = 9000;
+    _ = try pair.submitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7048, .done_sig_ptr = &d2h_sig2 }, hooks);
+    tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.h2d));
+    try std.testing.expectEqual(@as(u64, 3000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 0), tel.h2d_inflight_at_d2h_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlap_cycles_ns);
 }

@@ -563,8 +563,20 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
         /// AdaOffload per-socket uplink bandwidth scaling: applies `weight_q8`
         /// (`256 == 1.0x`) to every switch attached to `socket_id`. Returns the
-        /// number of switches updated.
+        /// number of switches updated. Prefer `setSocketWeightAt` when a live
+        /// monotonic timestamp is available so elapsed idle time accrues at the old rate.
         pub fn setSocketWeight(self: *Self, socket_id: u16, weight_q8: u16) usize {
+            return self.setSocketWeightInternal(socket_id, weight_q8, null);
+        }
+
+        /// Timestamped AdaOffload socket weight update: refills each matching
+        /// bucket at its previous rate up to `now_ns` before installing the new
+        /// scaled rate, preventing retroactive rate changes over elapsed time.
+        pub fn setSocketWeightAt(self: *Self, socket_id: u16, weight_q8: u16, now_ns: u64) usize {
+            return self.setSocketWeightInternal(socket_id, weight_q8, now_ns);
+        }
+
+        fn setSocketWeightInternal(self: *Self, socket_id: u16, weight_q8: u16, now_ns_opt: ?u64) usize {
             const clamped = std.math.clamp(weight_q8, SOCKET_WEIGHT_Q8_MIN, SOCKET_WEIGHT_Q8_MAX);
             var updated: usize = 0;
             for (0..self.switch_count) |si| {
@@ -574,6 +586,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 const eff_rate = scaleRateByWeightQ8(sw.base_rate_bytes_per_sec, clamped);
                 const new_burst = self.resolveBurst(eff_rate);
                 for (&sw.buckets) |*b| {
+                    if (now_ns_opt) |now_ns| b.refill(now_ns);
                     b.rate_bytes_per_sec = eff_rate;
                     b.burst_bytes = new_burst;
                     b.tokens_bytes = @min(b.tokens_bytes, new_burst);
@@ -1598,4 +1611,31 @@ test "PciePacer does not count empty window oversized request as a coalesced flu
     // Another standalone oversized request on an empty window still leaves coalesced_flushes at 1.
     try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 32 * 1024, 3000, false)) == .granted);
     try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer setSocketWeightAt refills elapsed time at old rate before switching rates" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAD09, .link_bw_gbs = 0.0, .socket_id = 0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .default_rate_bytes_per_sec = 1000,
+        .burst_bytes_override = 1000,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Drain full 1000 B burst at t = 0.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 1000, 0, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotBucket(0, .h2d).?.tokens_bytes);
+
+    // At t = 500 ms, halve socket 0 weight (1000 B/s -> 500 B/s).
+    // Elapsed 500 ms must accrue 500 B at the OLD rate, NOT 250 B at the new rate.
+    try std.testing.expectEqual(@as(usize, 1), pacer.setSocketWeightAt(0, 128, 500_000_000));
+    try std.testing.expectEqual(@as(u64, 500), pacer.snapshotBucket(0, .h2d).?.tokens_bytes);
+    try std.testing.expectEqual(@as(u64, 500), pacer.effectiveRateForSwitch(0).?);
+
+    // Next 500 ms (to t = 1000 ms) must accrue +250 B at the NEW 500 B/s rate => 750 B total.
+    var b = pacer.snapshotBucket(0, .h2d).?;
+    b.refill(1_000_000_000);
+    try std.testing.expectEqual(@as(u64, 750), b.tokens_bytes);
 }
