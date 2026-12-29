@@ -1431,7 +1431,9 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         else
             .{ .per_slot_bytes = 0, .scratch_bytes = 0 };
         const st_mtp_verify_bytes: u64 = if (want_pp_mtp)
-            (st_non_kv_per_slot *| 7) +| st_mtp_extra.scratch_bytes +| (st_mtp_extra.per_slot_bytes *| q4_max_seqs)
+            computeQwen4PpVerifyPoolBytes(&pack_info.mc, st_non_kv_per_slot, st_qsa) +|
+                st_mtp_extra.scratch_bytes +|
+                (st_mtp_extra.per_slot_bytes *| q4_max_seqs)
         else
             0;
         const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple) +| st_kv_meta_bytes +| st_mtp_verify_bytes;
@@ -7547,6 +7549,24 @@ test "requiresTokenizerForServe rejects missing tokenizer for real weights and .
     try std.testing.expect(!requiresTokenizerForServe(false, "/tmp/synthetic.hix2pack"));
 }
 
+/// Estimates the 7-bank `PpVerifyBankPool` arena bytes for a PP stage, including
+/// `qsa_idx_k_ring` snapshots for all full-attention layers owned by that stage.
+pub fn computeQwen4PpVerifyPoolBytes(
+    mc: *const model_config.ModelConfig,
+    st_non_kv_per_slot: u64,
+    st_qsa: usize,
+) u64 {
+    const i_comp: u64 = @max(@as(u64, 1), @as(u64, mc.indexer_compress_ratio));
+    const i_d: u64 = @as(u64, mc.indexer_head_dim);
+    const qsa_ring_per_layer: u64 = std.mem.alignForward(u64, i_comp *| i_d *| 2, 256) +| 256;
+    const per_pool: u64 = std.mem.alignForward(
+        u64,
+        @max(st_non_kv_per_slot +| (@as(u64, st_qsa) *| qsa_ring_per_layer), 64),
+        256,
+    ) +| 256;
+    return (@as(u64, 7) *| per_pool) +| 4096;
+}
+
 pub fn computeQwen4PpStageKvBlocks(
     stage_avail_vram: u64,
     stage_weights_bytes: u64,
@@ -7579,6 +7599,18 @@ test "computeQwen4PpStageKvBlocks fails closed when stage VRAM cannot hold full 
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(350, 100, 50, 12, 10, 4, 16));
     // Fixed overhead exceeds VRAM -> OutOfMemory.
     try t.expectError(error.OutOfMemory, computeQwen4PpStageKvBlocks(100, 80, 50, 10, 10, 1, 16));
+}
+
+test "computeQwen4PpVerifyPoolBytes includes qsa_idx_k_ring snapshots" {
+    const t = std.testing;
+    var mc = model_config.ModelConfig{};
+    mc.indexer_compress_ratio = 4;
+    mc.indexer_head_dim = 128;
+    const no_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 0);
+    const with_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 3);
+    const ring_per_layer = std.mem.alignForward(u64, 4 * 128 * 2, 256) + 256;
+    try t.expect(with_qsa > no_qsa);
+    try t.expect(with_qsa >= no_qsa + 7 * 3 * ring_per_layer);
 }
 
 test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cache" {
