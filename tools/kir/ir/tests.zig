@@ -1608,4 +1608,34 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         defer k.deinit(allocator);
         try std.testing.expectError(error.LdsOutOfBounds, k.validate());
     }
+
+    // 13. Out-of-bounds atomic param/LDS IDs fail cleanly before Metal preamble scan.
+    {
+        var b = ast.Builder.init(allocator, "bad_atomic_pid", 32);
+        defer b.deinit();
+        const bad_atom = try b.addExpr(.{ .atomic_global = .{
+            .op = .add,
+            .param = 99,
+            .index = try b.constU32(0),
+            .value = try b.constU32(1),
+        } });
+        const dv = try b.declVar("old", .u32, false, bad_atom);
+        var k = try b.finish(&.{dv.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.ParamOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_atomic_lid", 32);
+        defer b.deinit();
+        const bad_atom = try b.addExpr(.{ .atomic_lds = .{
+            .op = .add,
+            .lds = 99,
+            .index = try b.constU32(0),
+            .value = try b.constU32(1),
+        } });
+        const dv = try b.declVar("old", .u32, false, bad_atom);
+        var k = try b.finish(&.{dv.stmt_id});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
+    }
 }

@@ -752,6 +752,7 @@ pub fn emitKernel(k: *const ast.Kernel, buf: *std.ArrayList(u8), allocator: std.
 pub fn emitModule(kernels: []const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
     var flags = PreambleFlags{};
     for (kernels) |*k| {
+        try k.validate();
         const usage = k.computeUsage();
         if (usage.silu) flags.silu = true;
         if (usage.sigmoid) flags.sigmoid = true;
@@ -764,8 +765,14 @@ pub fn emitModule(kernels: []const ast.Kernel, allocator: std.mem.Allocator) ![]
             switch (e) {
                 .bfe_u32 => flags.bfe_u32 = true,
                 .bfe_i32 => flags.bfe_i32 = true,
-                .atomic_global => |ag| flags.atomic_g[atomicHelperIdx(ag.op, k.params[ag.param].dtype)] = true,
-                .atomic_lds => |al| flags.atomic_lds[atomicHelperIdx(al.op, k.lds[al.lds].dtype)] = true,
+                .atomic_global => |ag| {
+                    if (ag.param >= k.params.len) return error.ParamOutOfBounds;
+                    flags.atomic_g[atomicHelperIdx(ag.op, k.params[ag.param].dtype)] = true;
+                },
+                .atomic_lds => |al| {
+                    if (al.lds >= k.lds.len) return error.LdsOutOfBounds;
+                    flags.atomic_lds[atomicHelperIdx(al.op, k.lds[al.lds].dtype)] = true;
+                },
                 else => {},
             }
         }
