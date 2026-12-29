@@ -1684,6 +1684,14 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         if (inst_sec < section) return error.InvalidSectionOrder;
         section = inst_sec;
 
+        // OpLoopMerge must immediately precede OpBranch or OpBranchConditional.
+        if (prev_was_loop_merge) {
+            if (opcode != Op.branch and opcode != Op.branch_conditional) {
+                return error.InvalidLoopMergePlacement;
+            }
+            prev_was_loop_merge = false;
+        }
+
         switch (opcode) {
             Op.capability => {
                 if (ops_len != 1) return error.InvalidInstructionLength;
@@ -1898,10 +1906,6 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                     try checkId(op1, bound);
                     prev_was_loop_merge = true;
                 } else if (isTerminator(opcode)) {
-                    if (prev_was_loop_merge and opcode != Op.branch and opcode != Op.branch_conditional) {
-                        return error.InvalidLoopMergePlacement;
-                    }
-                    prev_was_loop_merge = false;
                     if (!in_block) return error.InvalidTerminator;
                     if (opcode == Op.branch) {
                         if (ops_len != 1) return error.InvalidInstructionLength;
@@ -1913,8 +1917,6 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                         try checkId(op2, bound);
                     }
                     in_block = false;
-                } else if (prev_was_loop_merge) {
-                    return error.InvalidLoopMergePlacement;
                 }
             },
         }

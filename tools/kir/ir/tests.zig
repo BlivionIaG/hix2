@@ -1029,6 +1029,44 @@ test "built-in SPIR-V validator rejects corrupted headers and truncated modules"
     }
     try std.testing.expect(patched);
     try std.testing.expectError(error.MissingRequiredCapability, emit_spirv.validateSpirv(no_sb16));
+
+    // OpLoad immediately after OpLoopMerge must be rejected with InvalidLoopMergePlacement.
+    var k_loop = try ops.buildRmsNormF16(allocator);
+    defer k_loop.deinit(allocator);
+    const loop_valid = try emit_spirv.emitKernel(&k_loop, allocator);
+    defer allocator.free(loop_valid);
+    _ = try emit_spirv.validateSpirv(loop_valid);
+
+    const loop_bad = try allocator.alloc(u8, loop_valid.len);
+    defer allocator.free(loop_bad);
+    @memcpy(loop_bad, loop_valid);
+    // Locate exact OpLoad (61) -> OpULessThan (176) -> OpLoopMerge (246) sequence and place OpLoopMerge before OpLoad.
+    var lpos: usize = 20;
+    var p2_pos: usize = 0;
+    var p2_op: u16 = 0;
+    var p1_pos: usize = 0;
+    var p1_op: u16 = 0;
+    var swapped = false;
+    while (lpos + 4 <= loop_valid.len) {
+        const head = std.mem.readInt(u32, loop_valid[lpos..][0..4], .little);
+        const wc: usize = @intCast(head >> 16);
+        const op: u16 = @intCast(head & 0xFFFF);
+        const byte_len = wc * 4;
+        if (op == 246 and p1_op == 176 and p2_op == 61) {
+            const end_pos = lpos + byte_len;
+            @memcpy(loop_bad[p2_pos .. p2_pos + byte_len], loop_valid[lpos..end_pos]);
+            @memcpy(loop_bad[p2_pos + byte_len .. end_pos], loop_valid[p2_pos..lpos]);
+            swapped = true;
+            break;
+        }
+        p2_pos = p1_pos;
+        p2_op = p1_op;
+        p1_pos = lpos;
+        p1_op = op;
+        lpos += byte_len;
+    }
+    try std.testing.expect(swapped);
+    try std.testing.expectError(error.InvalidLoopMergePlacement, emit_spirv.validateSpirv(loop_bad));
 }
 
 test "standalone HIP export is self-contained, deterministic, and matches default kernel bodies" {
