@@ -727,10 +727,13 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
         /// Picks the next action:
         /// 1. Prefer cache-ready request below `max_runahead_depth` (lowest layer, SRTF).
         /// 2. Otherwise dispatch fetch for a stalled request (lowest layer, SRTF).
+        /// 3. Otherwise advance a cache-ready request that reached `max_runahead_depth`
+        ///    (resetting its runahead window) so all-hit requests always make progress.
         pub fn nextAction(self: *Self) ?ScheduleAction {
             var any_stalled = false;
             var best_ready: ?*const Slot = null;
             var best_fetch: ?*const Slot = null;
+            var best_ready_capped: ?*Slot = null;
 
             for (&self.slots) |*s| {
                 if (!s.active) continue;
@@ -742,6 +745,10 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
                     any_stalled = true;
                     if (best_fetch == null or isHigherPriority(s, best_fetch.?)) {
                         best_fetch = s;
+                    }
+                } else {
+                    if (best_ready_capped == null or isHigherPriority(s, best_ready_capped.?)) {
+                        best_ready_capped = s;
                     }
                 }
             }
@@ -766,6 +773,18 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
                     .layer_id = f.current_layer,
                     .expert_id = f.pending_miss_expert,
                     .remaining_tokens = f.remaining_tokens,
+                };
+            }
+
+            if (best_ready_capped) |r| {
+                r.runahead_depth = 0;
+                self.telemetry.runahead_steps +|= 1;
+                return .{
+                    .kind = .runahead_compute,
+                    .req_id = r.req_id,
+                    .layer_id = r.current_layer,
+                    .expert_id = null,
+                    .remaining_tokens = r.remaining_tokens,
                 };
             }
 
@@ -1251,6 +1270,56 @@ test "BevyRunaheadScheduler interleaves ready requests and orders fetches lowest
     try std.testing.expectEqual(@as(u32, 30), a2.req_id);
     try std.testing.expectEqual(@as(u16, 0), a2.layer_id);
     try std.testing.expectEqual(@as(?u16, 5), a2.expert_id);
+}
+
+test "BevyRunaheadScheduler progresses all-hit request past max_runahead_depth to completion" {
+    const Sched = BevyRunaheadSchedulerType(2);
+    var sched = Sched.init(2);
+
+    // Single request with num_layers (8) > max_runahead_depth (2) and 100% cache hits.
+    try std.testing.expect(sched.registerRequest(42, 8, 16));
+    var executed: u16 = 0;
+    while (executed < 8) : (executed += 1) {
+        const act = sched.nextAction() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(ScheduleActionKind.runahead_compute, act.kind);
+        try std.testing.expectEqual(@as(u32, 42), act.req_id);
+        try std.testing.expectEqual(executed, act.layer_id);
+        try std.testing.expect(sched.recordLayerOutcome(42, true, null, 16));
+    }
+    try std.testing.expect(sched.nextAction() == null);
+    try std.testing.expectEqual(@as(u64, 1), sched.snapshotTelemetry().requests_completed);
+
+    // With a stalled request present, runahead still yields to fetch_miss_srtf once capped,
+    // and resumes to completion after the stalled request completes.
+    try std.testing.expect(sched.registerRequest(1, 2, 10));
+    try std.testing.expect(sched.registerRequest(2, 5, 10));
+    try std.testing.expect(sched.recordLayerOutcome(1, false, 3, 10));
+
+    // Request 2 gets 2 speculative steps before hitting max_runahead_depth.
+    for (0..2) |layer| {
+        const act = sched.nextAction().?;
+        try std.testing.expectEqual(ScheduleActionKind.runahead_compute, act.kind);
+        try std.testing.expectEqual(@as(u32, 2), act.req_id);
+        try std.testing.expectEqual(@as(u16, @intCast(layer)), act.layer_id);
+        try std.testing.expect(sched.recordLayerOutcome(2, true, null, 10));
+    }
+
+    // Now capped while req 1 is stalled: fetch_miss_srtf takes priority.
+    const fetch = sched.nextAction().?;
+    try std.testing.expectEqual(ScheduleActionKind.fetch_miss_srtf, fetch.kind);
+    try std.testing.expectEqual(@as(u32, 1), fetch.req_id);
+
+    // Complete req 1; req 2 must finish layers 2..4 without stalling.
+    try std.testing.expect(sched.completeRequest(1));
+    for (2..5) |layer| {
+        const act = sched.nextAction() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(ScheduleActionKind.runahead_compute, act.kind);
+        try std.testing.expectEqual(@as(u32, 2), act.req_id);
+        try std.testing.expectEqual(@as(u16, @intCast(layer)), act.layer_id);
+        try std.testing.expect(sched.recordLayerOutcome(2, true, null, 10));
+    }
+    try std.testing.expect(sched.nextAction() == null);
+    try std.testing.expectEqual(@as(u64, 3), sched.snapshotTelemetry().requests_completed);
 }
 
 test "DeadlinePrefetchQueue maximizes deadline-feasible value and probabilistic Belady ranks evictions" {
