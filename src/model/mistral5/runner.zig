@@ -3049,10 +3049,13 @@ pub const Runner = struct {
         const max_ctas: u32 = @min(sub_pairs, n_exp) + (sub_pairs + tile_bm - 1) / tile_bm;
         const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
         var mask: u32 = if (code_mask_in != 0) code_mask_in else (@as(u32, 1) << @intCast(desc0.code));
-        const v4_lo_mask: u32 = if (use_grouped and rk.k.fitq2.has_v4_split) (mask & fitq_loader_common.FITQ2_V4_LO_CODE_MASK) else 0;
-        const v4_hi_mask: u32 = if (use_grouped and rk.k.fitq2.has_v4_split) (mask & fitq_loader_common.FITQ2_V4_HI_CODE_MASK) else 0;
-        var dispatch_v4_lo = (@popCount(v4_lo_mask) > 1);
-        var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
+        const use_bm32_bn64_v4 = !use_grouped and tile_bm == 32 and spec.family != .rdna3 and
+            rk.k.fitq2.has_v4_split and rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
+        const use_v4_for_mode = rk.k.fitq2.has_v4_split and (use_grouped or use_bm32_bn64_v4);
+        const v4_lo_mask: u32 = if (use_v4_for_mode) (mask & fitq_loader_common.FITQ2_V4_LO_CODE_MASK) else 0;
+        const v4_hi_mask: u32 = if (use_v4_for_mode) (mask & fitq_loader_common.FITQ2_V4_HI_CODE_MASK) else 0;
+        var dispatch_v4_lo = if (use_bm32_bn64_v4) (v4_lo_mask != 0) else (@popCount(v4_lo_mask) > 1);
+        var dispatch_v4_hi = if (use_bm32_bn64_v4) (v4_hi_mask != 0) else (@popCount(v4_hi_mask) > 1);
         if (dispatch_v4_lo) mask &= ~v4_lo_mask;
         if (dispatch_v4_hi) mask &= ~v4_hi_mask;
         while (dispatch_v4_lo or dispatch_v4_hi or mask != 0) {
@@ -3124,7 +3127,10 @@ pub const Runner = struct {
                     .out_f32 = 0,
                     .split_k = 0,
                 };
-                const gk = if (is_bm16)
+                const use_v4_bm32_bn64_launch = use_bm32_bn64_v4 and (use_v4_lo or use_v4_hi);
+                const gk = if (use_v4_bm32_bn64_launch)
+                    (if (use_v4_lo) rk.k.fitq2.v4_lo_bm32_bn64.? else rk.k.fitq2.v4_hi_bm32_bn64.?)
+                else if (is_bm16)
                     fk.gemm_a8_bm16
                 else if (use_code_bn128)
                     fk.gemm_a8_bm64_bn128
@@ -3133,7 +3139,7 @@ pub const Runner = struct {
                 else
                     fk.gemm_a8;
                 const gy: u32 = if (is_bm16 or use_code_bn128) (n_rows + 127) / 128 else g_r;
-                try self.submitKernel(rk, gk, .{ max_ctas, gy, 1 }, .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 }, &mm);
+                try self.submitKernel(rk, gk, .{ max_ctas, gy, 1 }, .{ if (is_bm64 or use_v4_bm32_bn64_launch) @as(u32, 256) else 128, 1, 1 }, &mm);
             }
         }
     }
@@ -3190,7 +3196,15 @@ pub const Runner = struct {
                     allFitq2CodesSupportBn128(&rk.k.fitq2, eb.w1_code_mask, eb.w1_desc0.code);
                 const w2_bn128 = !use_grouped and sub_m >= 64 and eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0 and
                     allFitq2CodesSupportBn128(&rk.k.fitq2, eb.w2_code_mask, eb.w2_desc0.code);
-                const tile_bm: u32 = if (w1_bn128 or w2_bn128 or sub_m >= 64) 64 else 16;
+                const spec_m = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+                const has_v2_bm32_bn64 = (spec_m.family != .rdna3) and rk.k.fitq2.has_v4_split and
+                    rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
+                const tile_bm: u32 = if (has_v2_bm32_bn64 and sub_pairs > n_exp * 2 and sub_pairs <= n_exp * 32)
+                    32
+                else if (w1_bn128 or w2_bn128 or sub_m >= 64)
+                    64
+                else
+                    16;
                 if (use_grouped) {
                     const ga = abi.Hix2Qwen4MoeGroupSmallMArgs{
                         .router_ids_va = ids_sub_va,
