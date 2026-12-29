@@ -2422,18 +2422,15 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_f32(
     else if (cid == 18u) { if (tid < 128u) lut[tid] = kHix2V7C18H128[tid]; threadgroup_barrier(mem_flags::mem_threadgroup); }
 
     uint32_t r = 0u;
-    float acc = 0.0f;
+    int32_t acc_i = 0;
     bool valid = false;
-    threadgroup float s_sk[8][16];
     threadgroup int32_t s_sk_i[8][16];
-    const bool plain8_path = (cid == HIX2_HI2V7_CID_PLAIN8);
-    if (plain8_path) {
+    if (cid == HIX2_HI2V7_CID_PLAIN8) {
         const uint32_t row_in = lane & 15u;
         const uint32_t k_off = lane >> 4;
         r = (rt << 4) + row_in;
         const uint64_t row_word_off = uint64_t(rt) * 64u + uint64_t(row_in) * 4u;
         const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
-        int32_t acc_i = 0;
         if (n_kt <= 512u) {
             // Each wave sums <= 64 kt * 16 products <= 2^24 (exact in FP32); reduce across waves in int32.
             float4 acc_f = float4(0.0f);
@@ -2460,29 +2457,26 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_f32(
             acc_i += hix2_metal::kir_metal_shfl_xor_i32<16>(acc_i);
         }
         valid = (k_off == 0u && r < r_total);
-        if (valid) s_sk_i[wave][r & 15u] = acc_i;
     } else {
         r = (rt << 4) + (lane >> 1);
+        float acc = 0.0f;
         if (cid == 17u)      acc = hix2_v7_run_cid17_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
         else if (cid == 10u) acc = hix2_v7_run_cid10_f32_u2<false>(codes, x_u32, nullptr, n_kt, rt, n_rt, wave, 8u, lane);
         else if (cid == 9u)  acc = hix2_v7_run_cid9_f32_u2<false>(codes, x_u32, nullptr, n_kt, rt, n_rt, wave, 8u, lane);
         else if (cid == 18u) acc = hix2_v7_run_cid18_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
         else                 acc = hix2_v7_run_cid38_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
         acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
+        // Quantized integer LUT weights: per-wave partial <= 2^24 for n_kt <= 512; reduce across waves in exact int32.
+        acc_i = int32_t(acc);
         valid = ((lane & 1u) == 0u && r < r_total);
-        if (valid) s_sk[wave][r & 15u] = acc;
     }
+    if (valid) s_sk_i[wave][r & 15u] = acc_i;
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wave != 0u || !valid) return;
-    float tot = 0.0f;
-    if (plain8_path) {
-        int32_t tot_i = 0;
-        for (uint32_t s = 0u; s < 8u; ++s) tot_i += s_sk_i[s][r & 15u];
-        tot = float(tot_i);
-    } else {
-        for (uint32_t s = 0u; s < 8u; ++s) tot += s_sk[s][r & 15u];
-    }
+    int32_t tot_i = 0;
+    for (uint32_t s = 0u; s < 8u; ++s) tot_i += s_sk_i[s][r & 15u];
+    const float tot = float(tot_i);
     device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
     device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
     const float rscale = ((row_sc != nullptr) ? row_sc[r] : 1.0f) * hix2_v7_qad_scale_mult(desc, r);
