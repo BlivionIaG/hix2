@@ -2424,24 +2424,43 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_f32(
     uint32_t r = 0u;
     float acc = 0.0f;
     bool valid = false;
-    if (cid == HIX2_HI2V7_CID_PLAIN8) {
+    threadgroup float s_sk[8][16];
+    threadgroup int32_t s_sk_i[8][16];
+    const bool plain8_path = (cid == HIX2_HI2V7_CID_PLAIN8);
+    if (plain8_path) {
         const uint32_t row_in = lane & 15u;
         const uint32_t k_off = lane >> 4;
         r = (rt << 4) + row_in;
         const uint64_t row_word_off = uint64_t(rt) * 64u + uint64_t(row_in) * 4u;
         const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
-        float4 acc_f = float4(0.0f);
-        for (uint32_t kt = wave * 2u + k_off; kt < n_kt; kt += 16u) {
-            const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + uint64_t(kt) * kt_stride_words + row_word_off);
-            const uint4 x4 = *reinterpret_cast<device const uint4*>(x_u32 + (kt << 2));
-            acc_f = fma(float4(as_type<char4>(w4.x)), float4(as_type<char4>(x4.x)), acc_f);
-            acc_f = fma(float4(as_type<char4>(w4.y)), float4(as_type<char4>(x4.y)), acc_f);
-            acc_f = fma(float4(as_type<char4>(w4.z)), float4(as_type<char4>(x4.z)), acc_f);
-            acc_f = fma(float4(as_type<char4>(w4.w)), float4(as_type<char4>(x4.w)), acc_f);
+        int32_t acc_i = 0;
+        if (n_kt <= 512u) {
+            // Each wave sums <= 64 kt * 16 products <= 2^24 (exact in FP32); reduce across waves in int32.
+            float4 acc_f = float4(0.0f);
+            for (uint32_t kt = wave * 2u + k_off; kt < n_kt; kt += 16u) {
+                const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + uint64_t(kt) * kt_stride_words + row_word_off);
+                const uint4 x4 = *reinterpret_cast<device const uint4*>(x_u32 + (kt << 2));
+                acc_f = fma(float4(as_type<char4>(w4.x)), float4(as_type<char4>(x4.x)), acc_f);
+                acc_f = fma(float4(as_type<char4>(w4.y)), float4(as_type<char4>(x4.y)), acc_f);
+                acc_f = fma(float4(as_type<char4>(w4.z)), float4(as_type<char4>(x4.z)), acc_f);
+                acc_f = fma(float4(as_type<char4>(w4.w)), float4(as_type<char4>(x4.w)), acc_f);
+            }
+            float wf = (acc_f.x + acc_f.y) + (acc_f.z + acc_f.w);
+            wf += hix2_metal::kir_metal_shfl_xor_f32<16>(wf);
+            acc_i = int32_t(wf);
+        } else {
+            for (uint32_t kt = wave * 2u + k_off; kt < n_kt; kt += 16u) {
+                const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + uint64_t(kt) * kt_stride_words + row_word_off);
+                const uint4 x4 = *reinterpret_cast<device const uint4*>(x_u32 + (kt << 2));
+                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.x, x4.x, acc_i);
+                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.y, x4.y, acc_i);
+                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.z, x4.z, acc_i);
+                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.w, x4.w, acc_i);
+            }
+            acc_i += hix2_metal::kir_metal_shfl_xor_i32<16>(acc_i);
         }
-        acc = (acc_f.x + acc_f.y) + (acc_f.z + acc_f.w);
-        acc += hix2_metal::kir_metal_shfl_xor_f32<16>(acc);
         valid = (k_off == 0u && r < r_total);
+        if (valid) s_sk_i[wave][r & 15u] = acc_i;
     } else {
         r = (rt << 4) + (lane >> 1);
         if (cid == 17u)      acc = hix2_v7_run_cid17_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
@@ -2451,14 +2470,19 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_f32(
         else                 acc = hix2_v7_run_cid38_f32_u2<false>(codes, x_u32, nullptr, lut, n_kt, rt, n_rt, wave, 8u, lane);
         acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
         valid = ((lane & 1u) == 0u && r < r_total);
+        if (valid) s_sk[wave][r & 15u] = acc;
     }
 
-    threadgroup float s_sk[8][16];
-    if (valid) s_sk[wave][r & 15u] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wave != 0u || !valid) return;
     float tot = 0.0f;
-    for (uint32_t s = 0u; s < 8u; ++s) tot += s_sk[s][r & 15u];
+    if (plain8_path) {
+        int32_t tot_i = 0;
+        for (uint32_t s = 0u; s < 8u; ++s) tot_i += s_sk_i[s][r & 15u];
+        tot = float(tot_i);
+    } else {
+        for (uint32_t s = 0u; s < 8u; ++s) tot += s_sk[s][r & 15u];
+    }
     device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
     device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
     const float rscale = ((row_sc != nullptr) ? row_sc[r] : 1.0f) * hix2_v7_qad_scale_mult(desc, r);
