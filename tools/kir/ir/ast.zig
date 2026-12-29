@@ -987,6 +987,7 @@ pub const Kernel = struct {
                     if (val_ty != vty) return error.TypeMismatch;
                 },
                 .wmma_16x16_f16 => |wm| {
+                    if (self.block_threads != 32) return error.InvalidBlockThreads;
                     if (!cf_wave_uniform) return error.DivergentWaveCollective;
                     if (wm.a_lds >= self.lds.len or wm.b_lds >= self.lds.len or wm.c_lds >= self.lds.len or wm.out_lds >= self.lds.len) {
                         return error.LdsOutOfBounds;
@@ -1021,6 +1022,13 @@ pub const Kernel = struct {
                     if (self.lds[fw.lds].count < 128) return error.InvalidLdsCount;
                     if (!(try self.validateExpr(fw.offset, defined, wave_uniform_vars, cf_wave_uniform)).isInt()) return error.ExpectedIntIndex;
                     if (!self.isExprWaveUniform(fw.offset, wave_uniform_vars)) return error.DivergentWaveCollective;
+                    if (self.evalConstInt(fw.offset, 0)) |cv| {
+                        const off_u: u32 = switch (cv) {
+                            .u32 => |v| v,
+                            .i32 => |v| if (v < 0) return error.LdsOutOfBounds else @intCast(v),
+                        };
+                        if (off_u > self.lds[fw.lds].count - 128) return error.LdsOutOfBounds;
+                    }
                 },
                 .store_lds => |sl| {
                     if (sl.lds >= self.lds.len) return error.LdsOutOfBounds;

@@ -174,7 +174,8 @@ fn emitPreambleWithFlags(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, 
         try buf.appendSlice(allocator,
             \\static inline int kir_bfe_i32(int val, uint offset, uint bits) {
             \\    if (bits == 0u || offset >= 32u) return 0;
-            \\    uint w = (bits >= 32u) ? 32u : bits;
+            \\    uint rem = 32u - offset;
+            \\    uint w = (bits > rem) ? rem : bits;
             \\    uint sh = 32u - w;
             \\    return int((uint(val) >> offset) << sh) >> sh;
             \\}
@@ -256,7 +257,8 @@ fn emitPreambleWithFlags(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     }
     if (f.fwht_128) {
         try buf.appendSlice(allocator,
-            \\static inline void kir_fwht_128(threadgroup float* lds, uint off, uint lane) {
+            \\static inline void kir_fwht_128(threadgroup float* lds, uint lds_count, uint off, uint lane) {
+            \\    if (lds_count < 128u || off > lds_count - 128u) return;
             \\    uint base = off + lane * 4u;
             \\    float x0 = lds[base + 0u];
             \\    float x1 = lds[base + 1u];
@@ -587,7 +589,7 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
             },
             .fwht_128 => |fw| {
                 try appendIndent(buf, allocator, depth);
-                try appendFmt(buf, allocator, "kir_fwht_128({s}, uint(", .{k.lds[fw.lds].name});
+                try appendFmt(buf, allocator, "kir_fwht_128({s}, {d}u, uint(", .{ k.lds[fw.lds].name, k.lds[fw.lds].count });
                 try emitExpr(k, fw.offset, buf, allocator);
                 try buf.appendSlice(allocator, "), kir_lane_id);\n");
             },

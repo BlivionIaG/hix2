@@ -1375,6 +1375,7 @@ test "Wave K1 extensions lower cleanly to HIP, standalone HIP, Metal 4, and SPIR
     try std.testing.expect(std.mem.indexOf(u8, hip_def, "__builtin_amdgcn_sdot4") == null);
     try std.testing.expect(std.mem.indexOf(u8, hip_def, "kir_ir_load_vec4_dlc") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_def, "kir_ir_fwht_128") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "32u - offset") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_def, "__align__(16) __shared__") != null);
 
     const msl = try emit_metal.emitModule(&.{k_cmp}, allocator);
@@ -1385,6 +1386,7 @@ test "Wave K1 extensions lower cleanly to HIP, standalone HIP, Metal 4, and SPIR
     try std.testing.expect(std.mem.indexOf(u8, msl, "kir_dot4_i8(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl, "kir_dot2_f16(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl, "kir_bfe_u32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "32u - offset") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl, "kir_byte_perm(") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl, "kir_fwht_128(") != null);
 
@@ -1507,9 +1509,21 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         try std.testing.expectError(error.InvalidBlockThreads, k.validate());
     }
 
-    // 8. Lane-varying WMMA offset rejected; wave_id-varying WMMA offset accepted.
+    // 8. Multi-wave WMMA rejected; lane-varying WMMA offset rejected; single-wave wave_id offset accepted.
     {
-        var b = ast.Builder.init(allocator, "bad_wmma_lane_off", 64);
+        var b = ast.Builder.init(allocator, "bad_wmma_multiwave", 64);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.constU32(0), try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidBlockThreads, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_lane_off", 32);
         defer b.deinit();
         const s_a = try b.addLds("s_a", .f16, 256);
         const s_b = try b.addLds("s_b", .f16, 256);
@@ -1521,7 +1535,7 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         try std.testing.expectError(error.DivergentWaveCollective, k.validate());
     }
     {
-        var b = ast.Builder.init(allocator, "ok_wmma_wave_off", 64);
+        var b = ast.Builder.init(allocator, "ok_wmma_wave_off", 32);
         defer b.deinit();
         const s_a = try b.addLds("s_a", .f16, 512);
         const s_b = try b.addLds("s_b", .f16, 256);
@@ -1556,5 +1570,16 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         var k = try b.finish(&.{ dv.stmt_id, st });
         defer k.deinit(allocator);
         try std.testing.expectError(error.ParamOutOfBounds, emit_spirv.emitKernel(&k, allocator));
+    }
+
+    // 11. Out-of-bounds constant FWHT128 window rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_oob", 32);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 128);
+        const fw = try b.fwht128(s, try b.constU32(4));
+        var k = try b.finish(&.{fw});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, k.validate());
     }
 }

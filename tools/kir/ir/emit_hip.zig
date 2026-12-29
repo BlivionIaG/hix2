@@ -136,7 +136,8 @@ fn emitSharedWaveK1Helpers(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         \\
         \\__device__ __forceinline__ int32_t kir_ir_bfe_i32(int32_t val, uint32_t offset, uint32_t bits) {
         \\    if (bits == 0u || offset >= 32u) return 0;
-        \\    const uint32_t w = (bits >= 32u) ? 32u : bits;
+        \\    const uint32_t rem = 32u - offset;
+        \\    const uint32_t w = (bits > rem) ? rem : bits;
         \\    const uint32_t sh = 32u - w;
         \\    return static_cast<int32_t>((static_cast<uint32_t>(val) >> offset) << sh) >> sh;
         \\}
@@ -214,7 +215,8 @@ fn emitSharedWaveK1Helpers(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         \\    }
         \\}
         \\
-        \\__device__ __forceinline__ void kir_ir_fwht_128(float* lds, uint32_t off) {
+        \\__device__ __forceinline__ void kir_ir_fwht_128(float* lds, uint32_t lds_count, uint32_t off) {
+        \\    if (lds_count < 128u || off > lds_count - 128u) return;
         \\    const uint32_t lane = kir_ir_linear_tid() & 31u;
         \\    const uint32_t base = off + lane * 4u;
         \\    float x0 = lds[base + 0u];
@@ -677,7 +679,7 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
             },
             .fwht_128 => |fw| {
                 try appendIndent(buf, allocator, depth);
-                try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_fwht_128({s}, static_cast<uint32_t>(", .{k.lds[fw.lds].name});
+                try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_fwht_128({s}, {d}u, static_cast<uint32_t>(", .{ k.lds[fw.lds].name, k.lds[fw.lds].count });
                 try emitExpr(k, fw.offset, buf, allocator);
                 try buf.appendSlice(allocator, "));\n");
             },
