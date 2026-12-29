@@ -3878,7 +3878,7 @@ pub const MoeExpertPager = struct {
         out_promotions: []moe_prefetch_policy.PromotionDecision,
         out_cold: []moe_prefetch_policy.WaveFColdDispatch,
     ) moe_prefetch_policy.WaveFStepSummary {
-        if (self.areRoutedExpertsResident(input.layer, input.routed_experts)) {
+        if (input.kfd_evicted_ms_delta == 0 and self.areRoutedExpertsResident(input.layer, input.routed_experts)) {
             const cur_phase = coord.ctrl.phase;
             const cacheless = (input.usable_vram_bytes > 0) and
                 cache_aware_router.shouldEnableCachelessMode(input.kv_used_bytes, input.usable_vram_bytes);
@@ -7680,6 +7680,17 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
     try std.testing.expectEqual(pcie_pacer.WorkloadPhase.decode_kv_urgent, pacer.workloadPhase());
     try std.testing.expectEqual(vram_arbiter.WorkloadPhase.decode_kv_urgent, arbiter.workload_phase);
     try std.testing.expectEqual(before_calls, coord.ctrl.snapshotTelemetry().decode_calls);
+
+    // One-shot KFD eviction signal must bypass the resident fast path so emergency shed runs.
+    coord.budget_ctrl.current_max_depth = .base_r4;
+    const shed_summary = pager.evaluateWaveFStep(&coord, .{
+        .layer = 0,
+        .step_id = 4,
+        .routed_experts = &.{ 0, 1, 2, 3 },
+        .kfd_evicted_ms_delta = 2,
+    }, &pacer, &arbiter, &promos, &colds);
+    try std.testing.expect(shed_summary.emergency_shed);
+    try std.testing.expectEqual(coord.budget_ctrl.cfg.min_depth, shed_summary.budget_max_depth);
 }
 
 test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDowngradePolicy, and HybridDeque" {

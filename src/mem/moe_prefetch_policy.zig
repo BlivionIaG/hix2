@@ -3196,7 +3196,12 @@ pub fn WaveFOffloadCoordinatorType(
             if (plan.must_drain_before_switch) {
                 return plan;
             }
-            self.drainColdDeque();
+            const phase_or_gen_changed = (plan.target_phase != self.ctrl.phase) or
+                plan.invalidate_dynamic_tags or
+                (plan.next_bank_generation != self.ctrl.bank_generation);
+            if (phase_or_gen_changed) {
+                self.drainColdDeque();
+            }
             self.ctrl.applyPhaseHandoff(plan);
             self.budget_ctrl.setPhase(phaseModeFromOffload(plan.target_phase));
             self.cacheless_kv_active = (usable_vram_bytes > 0) and
@@ -3445,6 +3450,11 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
     try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
     // Without host_resident_mask, unattested miss must NOT be claimable by CPU tail.
     try std.testing.expect(coord.cold_deque.tryClaimTail() == null);
+
+    // Steady-phase handoff preserves active cold_deque entries.
+    const steady_pf = coord.handoffPhase(true, 1024, 0, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
+    try std.testing.expectEqual(OffloadPhase.prefill, steady_pf.target_phase);
+    try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
 
     // 2. Decode handoff -> reclaims prefill scratch, promotes cold expert 6.
     // Promoted miss still counts as a critical-path miss in `resident_hits` / `budget_ctrl`.
