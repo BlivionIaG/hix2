@@ -11,6 +11,15 @@ pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS: u32 = 5_000;
 pub const DEFAULT_UPSTREAM_IO_TIMEOUT_MS: u32 = 120_000;
 pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 256 * 1024 * 1024;
 
+const CORS_PREFLIGHT_RESPONSE =
+    "HTTP/1.1 204 No Content\r\n" ++
+    "Access-Control-Allow-Origin: *\r\n" ++
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id, anthropic-version, anthropic-beta, x-api-key\r\n" ++
+    "Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id\r\n" ++
+    "Content-Length: 0\r\n" ++
+    "Connection: close\r\n\r\n";
+
 pub const RouterConfig = struct {
     host: []const u8 = "0.0.0.0",
     port: u16 = 8000,
@@ -1237,6 +1246,7 @@ pub const RouterServer = struct {
         fn run(ctx: *@This()) void {
             defer ctx.done.store(true, .release);
             ctx.server.handleConnection(ctx.stream);
+            ctx.stream.shutdown(ctx.server.io, .send) catch {};
         }
     };
 
@@ -1358,6 +1368,21 @@ pub const RouterServer = struct {
         defer if (req.body_owned) self.allocator.free(req.body);
 
         const path = req.parsed.path;
+        if (std.mem.eql(u8, req.parsed.method, "OPTIONS")) {
+            const known_route = std.mem.eql(u8, path, "/health") or
+                std.mem.eql(u8, path, "/v1/hix2/router_stats") or
+                std.mem.eql(u8, path, "/v1/models") or
+                std.mem.eql(u8, path, "/v1/chat/completions") or
+                std.mem.eql(u8, path, "/v1/completions") or
+                std.mem.eql(u8, path, "/v1/responses") or
+                std.mem.eql(u8, path, "/v1/messages");
+            if (known_route) {
+                writeStreamAll(client, self.io, CORS_PREFLIGHT_RESPONSE) catch {};
+                return;
+            }
+            self.sendError(client, "404 Not Found", "not_found_error", "unknown route");
+            return;
+        }
         if (std.mem.eql(u8, path, "/health")) {
             if (!std.mem.eql(u8, req.parsed.method, "GET")) {
                 self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "GET required");
@@ -2373,4 +2398,65 @@ test "lookupHostBounded enforces expired deadline without blocking" {
         error.ConnectTimeout,
         lookupHostBounded(threaded.io(), "example.invalid", 80, expired, &addrs),
     );
+}
+
+test "router answers OPTIONS CORS preflight on inference routes with 204" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const spec = [_]http_wire.WorkerSpec{
+        try http_wire.parseWorkerSpec("both=http://127.0.0.1:1"),
+    };
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &spec,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const run_thr = try std.Thread.spawn(.{}, struct {
+        fn run(s: *RouterServer, sf: *std.atomic.Value(bool)) void {
+            s.run(sf) catch {};
+        }
+    }.run, .{ &srv, &stop_flag });
+    defer {
+        stop_flag.store(true, .release);
+        srv.wakeStop(&stop_flag);
+        run_thr.join();
+    }
+
+    const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+    defer s.close(io);
+    try writeStreamAll(
+        s,
+        io,
+        "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\nConnection: close\r\n\r\n",
+    );
+    var rbuf: [2048]u8 = undefined;
+    var rlen: usize = 0;
+    while (rlen < rbuf.len) {
+        const n = try readStreamSome(s, io, rbuf[rlen..]);
+        if (n == 0) break;
+        rlen += n;
+    }
+    const resp = rbuf[0..rlen];
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 204 No Content\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, resp, "Access-Control-Allow-Origin: *\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "authorization") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "anthropic-version") != null);
+
+    // Unknown routes still return 404 for OPTIONS.
+    const s2 = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+    defer s2.close(io);
+    try writeStreamAll(s2, io, "OPTIONS /does-not-exist HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    var rlen2: usize = 0;
+    while (rlen2 < rbuf.len) {
+        const n = try readStreamSome(s2, io, rbuf[rlen2..]);
+        if (n == 0) break;
+        rlen2 += n;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, rbuf[0..rlen2], "HTTP/1.1 404 Not Found\r\n"));
 }
