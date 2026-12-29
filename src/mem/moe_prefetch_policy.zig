@@ -3203,19 +3203,23 @@ pub fn WaveFOffloadCoordinatorType(
             kv_used_bytes: u64,
             usable_vram_bytes: u64,
         ) PhaseHandoffPlan {
-            const plan = self.ctrl.planPhaseHandoffFromState(
+            var plan = self.ctrl.planPhaseHandoffFromState(
                 has_prefill_tokens,
                 prefill_tokens,
                 decode_tokens,
                 prefill_banks_idle,
                 decode_slots_idle,
             );
-            if (plan.must_drain_before_switch) {
-                return plan;
-            }
             const phase_or_gen_changed = (plan.target_phase != self.ctrl.phase) or
                 plan.invalidate_dynamic_tags or
                 (plan.next_bank_generation != self.ctrl.bank_generation);
+            if (phase_or_gen_changed and self.cold_deque.hasInFlight()) {
+                plan.must_drain_before_switch = true;
+                return plan;
+            }
+            if (plan.must_drain_before_switch) {
+                return plan;
+            }
             if (phase_or_gen_changed) {
                 self.drainColdDeque();
             }
@@ -3489,6 +3493,11 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
     try std.testing.expect(!colds[0].enqueued_in_deque);
     try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
     try std.testing.expectEqual(@as(u32, 5), coord.cold_deque.items[claimed.slot_idx].eid);
+    // Phase transition must defer while cold_deque has an in-flight claimed slot.
+    const blocked_dec = coord.handoffPhase(false, 0, 1, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
+    try std.testing.expect(blocked_dec.must_drain_before_switch);
+    try std.testing.expectEqual(OffloadPhase.prefill, coord.ctrl.phase);
+    try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
     try std.testing.expect(coord.cold_deque.tryComplete(claimed.slot_idx, .gpu));
     try std.testing.expect(!coord.cold_deque.hasInFlight());
 
