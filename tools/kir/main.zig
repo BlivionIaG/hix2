@@ -289,7 +289,10 @@ fn cmdCheckIsa(
         break :blk try verify_isa.runLlvmObjdump(allocator, io, llvm_bin, mcpu, hsaco_path);
     };
     defer allocator.free(disasm);
-    const k_dis = verify_isa.extractKernelDisasm(disasm, kernel_name);
+    const k_dis = verify_isa.extractKernelDisasmStrict(disasm, kernel_name) orelse {
+        try err_w.print("check-isa: disassembly missing kernel label '<{s}>:' or instruction body\n", .{kernel_name});
+        return 1;
+    };
 
     var report = try verify_isa.buildAuditReport(allocator, .{
         .kernel_name = kernel_name,
