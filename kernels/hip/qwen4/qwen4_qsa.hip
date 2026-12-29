@@ -131,8 +131,8 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(128)
-void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
+template <bool CommitRing>
+static __device__ __forceinline__ void hix2_qwen4_qsa_idx_prep_impl(Hix2Qwen4QsaIdxPrepArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || by > args.idx_n_heads || args.idx_head_dim != 128u ||
@@ -168,11 +168,18 @@ void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
         if (a0) q_out[idx0] = hix2_f2h_bits(r0);
         if (a1) q_out[idx1] = hix2_f2h_bits(r1);
     } else {
-        if ((pos % R) != (R - 1u)) return;
+        G_CPTR(uint16_t) qk_base = reinterpret_cast<G_CPTR(uint16_t)>(args.qk_idx_va) + static_cast<uint64_t>(args.idx_n_heads) * 128u;
+        G_PTR(uint16_t) ring_base = reinterpret_cast<G_PTR(uint16_t)>(args.k_raw_ring_va);
+        if ((pos % R) != (R - 1u)) {
+            if constexpr (CommitRing) {
+                if (args.m_tokens == 1u) {
+                    ring_base[static_cast<uint64_t>(pos % R) * 128u + tid] = qk_base[tid];
+                }
+            }
+            return;
+        }
         const uint32_t blk = pos / R;
         const uint32_t blk_start_pos = blk * R;
-        G_CPTR(uint16_t) qk_base = reinterpret_cast<G_CPTR(uint16_t)>(args.qk_idx_va) + static_cast<uint64_t>(args.idx_n_heads) * 128u;
-        G_CPTR(uint16_t) ring_base = reinterpret_cast<G_CPTR(uint16_t)>(args.k_raw_ring_va);
         G_CPTR(uint16_t) kw = reinterpret_cast<G_CPTR(uint16_t)>(args.k_ln_w_va);
         G_PTR(uint16_t) k_comp = reinterpret_cast<G_PTR(uint16_t)>(args.k_comp_va) + static_cast<uint64_t>(blk) * 128u;
 
@@ -200,6 +207,18 @@ void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
         if (a0) k_comp[idx0] = hix2_f2h_bits(r0);
         if (a1) k_comp[idx1] = hix2_f2h_bits(r1);
     }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
+    hix2_qwen4_qsa_idx_prep_impl<false>(args);
+}
+
+// Single-token decode variant that also commits the raw indexer key into the
+// compression ring buffer, eliminating the separate qsa_idx_ring_commit launch.
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_qsa_idx_prep_commit_f16(Hix2Qwen4QsaIdxPrepArgs args) {
+    hix2_qwen4_qsa_idx_prep_impl<true>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128)
