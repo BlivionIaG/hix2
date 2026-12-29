@@ -2319,8 +2319,8 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         }
                     }
                     const uint32_t kk = (ki << 2) + (b_kh << 1);
-                    smem.gemm.sB[b_row][kk + 0u] = q03;
-                    smem.gemm.sB[b_row][kk + 1u] = q47;
+                    smem.gemm.sB[kk + 0u][b_row] = q03;
+                    smem.gemm.sB[kk + 1u][b_row] = q47;
                 }
             }
 
