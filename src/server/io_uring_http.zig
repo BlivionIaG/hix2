@@ -1673,10 +1673,10 @@ pub const IoUringHttpServer = struct {
                 if (req.hasDecodeConstraint()) {
                     return error.UnsupportedOperation;
                 }
-                // Fail closed with HTTP 501 when prompt_cache_key or cache_control is set:
-                // EngineBackend.enqueue / SamplingParams have no prefix-cache namespace or
-                // cache-policy field yet, so accepting them would silently ignore the hints.
-                if (req.prompt_cache_key != null or req.cache_control != null) {
+                // Fail closed with HTTP 501 when cache_control is set:
+                // EngineBackend.enqueue / SamplingParams have no ephemeral/TTL cache-policy
+                // field yet, so accepting it would silently ignore the directive.
+                if (req.cache_control != null) {
                     return error.UnsupportedOperation;
                 }
                 const prompt_ids = try self.encodePromptTokens(req.prompt_text, req.images);
@@ -1717,8 +1717,9 @@ pub const IoUringHttpServer = struct {
                 c.responses_msg_output_index = 0;
                 c.responses_next_output_index = 0;
                 c.responses_seq = 0;
-                c.prompt_cache_key_hash = null;
+                c.prompt_cache_key_hash = req.promptCacheKeyHash();
                 c.cache_ephemeral = false;
+                req.sampling.prompt_cache_key_hash = c.prompt_cache_key_hash;
                 c.native_stream.deinit(self.allocator);
                 c.native_stream = if (c.native_protocol) blk: {
                     var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
@@ -6199,14 +6200,20 @@ test "IoUringHttpServer fails closed with 501 on DecodeConstraint and cache hint
     const allocator = std.testing.allocator;
     const MockEngine = struct {
         next_id: u64 = 1,
+        cache_key_hashes: [4]?u64 = .{ null, null, null, null },
+        enqueue_calls: usize = 0,
         queue: std.ArrayList(backend_mod.TokenDelta) = .empty,
 
         pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             self.queue.deinit(alloc);
         }
-        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, sampling: api.SamplingParams, _: ?u32) !u64 {
             const rid = self.next_id;
             self.next_id += 1;
+            if (self.enqueue_calls < self.cache_key_hashes.len) {
+                self.cache_key_hashes[self.enqueue_calls] = sampling.prompt_cache_key_hash;
+            }
+            self.enqueue_calls += 1;
             try self.queue.append(std.heap.page_allocator, .{
                 .req_id = rid,
                 .token_id = 0,
@@ -6296,9 +6303,16 @@ test "IoUringHttpServer fails closed with 501 on DecodeConstraint and cache hint
                 const b3 = "{\"model\":\"test\",\"stream\":false,\"prompt_cache_key\":\"sess-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
                 const req3 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b3.len, b3 }) catch return;
                 defer pa.free(req3);
-                const r3 = tcpExchange(pa, c.port, req3, "not_implemented_error") catch return;
+                const r3 = tcpExchange(pa, c.port, req3, "\"choices\"") catch return;
                 defer pa.free(r3);
-                if (!std.mem.startsWith(u8, r3, "HTTP/1.1 501 Not Implemented\r\n")) return;
+                if (!std.mem.startsWith(u8, r3, "HTTP/1.1 200 OK\r\n")) return;
+
+                const b_plain = "{\"model\":\"test\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                const req_plain = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b_plain.len, b_plain }) catch return;
+                defer pa.free(req_plain);
+                const r_plain = tcpExchange(pa, c.port, req_plain, "\"choices\"") catch return;
+                defer pa.free(r_plain);
+                if (!std.mem.startsWith(u8, r_plain, "HTTP/1.1 200 OK\r\n")) return;
 
                 const b4 = "{\"model\":\"test\",\"stream\":false,\"cache_control\":{\"type\":\"ephemeral\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
                 const req4 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b4.len, b4 }) catch return;
@@ -6315,6 +6329,9 @@ test "IoUringHttpServer fails closed with 501 on DecodeConstraint and cache hint
         try srv.run(&stop_flag);
         thr.join();
         try std.testing.expect(ctx.ok.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 2), mock.enqueue_calls);
+        try std.testing.expectEqual(std.hash.Wyhash.hash(0, "sess-1"), mock.cache_key_hashes[0].?);
+        try std.testing.expectEqual(@as(?u64, null), mock.cache_key_hashes[1]);
     }
 
     // 2. Even with vocab_mask_hook configured, fail closed with 501 until EngineBackend
