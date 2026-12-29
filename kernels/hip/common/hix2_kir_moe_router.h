@@ -263,7 +263,7 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
         const uint32_t e = j * 32u + lane;
-        const float ex = (j < n_chunks && e < ne) ? expf(p_reg[j] - max_v) : 0.0f;
+        const float ex = (j < n_chunks && e < ne) ? hw_exp2_f32((p_reg[j] - max_v) * HIX2_LOG2E) : 0.0f;
         p_reg[j] = ex;
         sum_exp += ex;
     }

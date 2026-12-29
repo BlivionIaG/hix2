@@ -138,6 +138,43 @@ void hix2_qwen4_router_logits_f32(Hix2Qwen4RouterLogitsArgs args) {
         G_CPTR(uint4) x1 = x0 + ((n_m > 1u) ? 1ull * h_v4 : 0ull);
         G_CPTR(uint4) x2 = x0 + ((n_m > 2u) ? 2ull * h_v4 : 0ull);
         G_CPTR(uint4) x3 = x0 + ((n_m > 3u) ? 3ull * h_v4 : 0ull);
+        if (n_m == 1u) {
+            uint32_t v = lane;
+            for (; v + 96u < h_v4; v += 128u) {
+                const uint4 g0 = hix2_load_uint4_slc(&gw4[v], 1u);
+                const uint4 g1 = hix2_load_uint4_slc(&gw4[v + 32u], 1u);
+                const uint4 g2 = hix2_load_uint4_slc(&gw4[v + 64u], 1u);
+                const uint4 g3 = hix2_load_uint4_slc(&gw4[v + 96u], 1u);
+                const uint4 q0 = x0[v];
+                const uint4 q1 = x0[v + 32u];
+                const uint4 q2 = x0[v + 64u];
+                const uint4 q3 = x0[v + 96u];
+                acc[0] = hix2_dot2_u32(q0.x, g0.x, acc[0]);
+                acc[0] = hix2_dot2_u32(q0.y, g0.y, acc[0]);
+                acc[0] = hix2_dot2_u32(q0.z, g0.z, acc[0]);
+                acc[0] = hix2_dot2_u32(q0.w, g0.w, acc[0]);
+                acc[0] = hix2_dot2_u32(q1.x, g1.x, acc[0]);
+                acc[0] = hix2_dot2_u32(q1.y, g1.y, acc[0]);
+                acc[0] = hix2_dot2_u32(q1.z, g1.z, acc[0]);
+                acc[0] = hix2_dot2_u32(q1.w, g1.w, acc[0]);
+                acc[0] = hix2_dot2_u32(q2.x, g2.x, acc[0]);
+                acc[0] = hix2_dot2_u32(q2.y, g2.y, acc[0]);
+                acc[0] = hix2_dot2_u32(q2.z, g2.z, acc[0]);
+                acc[0] = hix2_dot2_u32(q2.w, g2.w, acc[0]);
+                acc[0] = hix2_dot2_u32(q3.x, g3.x, acc[0]);
+                acc[0] = hix2_dot2_u32(q3.y, g3.y, acc[0]);
+                acc[0] = hix2_dot2_u32(q3.z, g3.z, acc[0]);
+                acc[0] = hix2_dot2_u32(q3.w, g3.w, acc[0]);
+            }
+            for (; v < h_v4; v += 32u) {
+                const uint4 gq = hix2_load_uint4_slc(&gw4[v], 1u);
+                const uint4 xq = x0[v];
+                acc[0] = hix2_dot2_u32(xq.x, gq.x, acc[0]);
+                acc[0] = hix2_dot2_u32(xq.y, gq.y, acc[0]);
+                acc[0] = hix2_dot2_u32(xq.z, gq.z, acc[0]);
+                acc[0] = hix2_dot2_u32(xq.w, gq.w, acc[0]);
+            }
+        } else {
         for (uint32_t v = lane; v < h_v4; v += 32u) {
             const uint4 gq = hix2_load_uint4_slc(&gw4[v], 1u);
             {
@@ -169,6 +206,7 @@ void hix2_qwen4_router_logits_f32(Hix2Qwen4RouterLogitsArgs args) {
                 acc[3] = hix2_dot2_u32(xq.w, gq.w, acc[3]);
             }
         }
+        }
     } else {
         G_CPTR(uint32_t) gw = reinterpret_cast<G_CPTR(uint32_t)>(args.gate_w_va) + static_cast<uint64_t>(e) * h_words;
         G_CPTR(uint32_t) x_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_va) + static_cast<uint64_t>(m_base) * h_words;
@@ -195,8 +233,16 @@ void hix2_qwen4_router_select_f32(Hix2Qwen4RouterSelectArgs args) {
     if (t >= args.m_tokens || args.num_experts == 0u || args.num_experts > 512u ||
         args.top_k == 0u || args.top_k > args.num_experts) return;
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
-    __shared__ float s_logits[512];
     G_CPTR(float) src = reinterpret_cast<G_CPTR(float)>(args.logits_va) + static_cast<uint64_t>(t) * args.num_experts;
+    if (args.num_experts <= 256u) {
+        hix2_kir_moe_router::softmax_topk_reg_wave32(
+            src,
+            reinterpret_cast<G_PTR(uint32_t)>(args.out_ids_va + static_cast<uint64_t>(t) * args.top_k * 4ull),
+            reinterpret_cast<G_PTR(float)>(args.out_weights_va + static_cast<uint64_t>(t) * args.top_k * 4ull),
+            args.num_experts, args.top_k, args.norm_topk_prob, lane);
+        return;
+    }
+    __shared__ float s_logits[512];
     for (uint32_t e = lane; e < args.num_experts; e += 32u) {
         s_logits[e] = src[e];
     }
