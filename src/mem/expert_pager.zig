@@ -12,6 +12,20 @@ const ggml_quant = @import("../loader/ggml_quant.zig");
 const vpage = @import("vpage.zig");
 const ssd_expert_store = @import("ssd_expert_store.zig");
 const nvme_pager = @import("nvme_pager.zig");
+const moe_prefetch_policy = @import("moe_prefetch_policy.zig");
+const vram_arbiter = @import("vram_arbiter.zig");
+const pcie_pacer = @import("../sched/pcie_pacer.zig");
+const numa_pool = @import("../hal/numa_pool.zig");
+const hybrid_deque = @import("../cpu/hybrid_deque.zig");
+
+comptime {
+    if (@backingInt(pcie_pacer.WorkloadPhase.decode_kv_urgent) != @backingInt(vram_arbiter.WorkloadPhase.decode_kv_urgent) or
+        @backingInt(pcie_pacer.WorkloadPhase.decode_moe_urgent) != @backingInt(vram_arbiter.WorkloadPhase.decode_moe_urgent) or
+        @backingInt(pcie_pacer.WorkloadPhase.prefill_balanced) != @backingInt(vram_arbiter.WorkloadPhase.prefill_balanced))
+    {
+        @compileError("WorkloadPhase numeric tags must match across pcie_pacer and vram_arbiter");
+    }
+}
 
 pub const MoeOffloadConfig = struct {
     dev_idx: u32 = 0,
@@ -3771,7 +3785,152 @@ pub const MoeExpertPager = struct {
     ) !nvme_pager.EnqueueStatus {
         return self.core.queueColdPrefetchCandidate(queue, cold_hits, layer_idx, eid, is_scan);
     }
+
+    /// Returns `true` when all layers have full VRAM residency and zero disk/SSD
+    /// backing, allowing callers to skip Wave F offload coordination entirely.
+    pub fn isResidentFastPath(self: *const MoeExpertPager) bool {
+        if (self.core.disk_fd != null or self.core.ssd_store != null) return false;
+        for (self.core.layers) |lp| {
+            if (lp.pool.activeVramSlots() < self.core.num_experts) return false;
+        }
+        return true;
+    }
+
+    /// Opt-in Wave F1+F3 bridge: partitions routed experts into GPU-resident vs
+    /// RAM-backed CPU-cold sets and populates a `DefaultHybridDeque` with hot/resident
+    /// experts at `head` (GPU) and cold/RAM experts at `tail` (CPU).
+    pub fn partitionHybridRouteWithDeque(
+        self: *MoeExpertPager,
+        layer_idx: usize,
+        rids: []const u32,
+        gate_weights: []const f32,
+        deque: *hybrid_deque.DefaultHybridDeque,
+    ) !HybridRoutePartition {
+        const part = self.partitionHybridRoute(layer_idx, rids);
+        var items: [16]hybrid_deque.ExpertWorkItem = undefined;
+        var n: usize = 0;
+
+        for (0..part.n_gpu) |i| {
+            const orig_k = part.gpu_orig_k[i];
+            const eid = part.gpu_eids[i];
+            items[n] = .{
+                .pair_idx = @intCast(orig_k),
+                .orig_pid = @intCast(orig_k),
+                .eid = eid,
+                .gate_weight = if (orig_k < gate_weights.len) gate_weights[orig_k] else 1.0,
+                .vram_resident = self.isExpertResidentInVram(layer_idx, eid),
+                .host_resident = self.hasExpertHostRamSlab(layer_idx, eid),
+            };
+            n += 1;
+        }
+        for (0..part.n_cold) |i| {
+            const orig_k = part.cold_orig_k[i];
+            items[n] = .{
+                .pair_idx = @intCast(orig_k),
+                .orig_pid = @intCast(orig_k),
+                .eid = part.cold_eids[i],
+                .gate_weight = if (orig_k < gate_weights.len) gate_weights[orig_k] else 1.0,
+                .vram_resident = false,
+                .host_resident = true,
+            };
+            n += 1;
+        }
+
+        if (n > 0) {
+            try deque.submitBatch(items[0..n]);
+        } else {
+            deque.reset();
+        }
+        return part;
+    }
+
+    /// Opt-in Wave F-INT step hook tying `SelfTuningOffloadController`, Wave F2
+    /// `PrecisionDowngradePolicy`, Wave F1 `HybridExpertDeque`, and Wave F3
+    /// `WorkloadPhase` alignment across `pcie_pacer` and `vram_arbiter`.
+    /// Fully resident pagers short-circuit immediately with zero mutation/overhead.
+    pub fn evaluateWaveFStep(
+        self: *const MoeExpertPager,
+        coord: anytype,
+        input: moe_prefetch_policy.WaveFStepInput,
+        pacer_opt: anytype,
+        arbiter_opt: ?*vram_arbiter.SdmaPriorityArbiter,
+        out_promotions: []moe_prefetch_policy.PromotionDecision,
+        out_cold: []moe_prefetch_policy.WaveFColdDispatch,
+    ) moe_prefetch_policy.WaveFStepSummary {
+        if (self.isResidentFastPath()) {
+            return .{
+                .offload_phase = .decode,
+                .transport_phase_tag = moe_prefetch_policy.TRANSPORT_PHASE_PREFILL_BALANCED,
+                .cacheless_kv_mode = false,
+                .promotions_planned = 0,
+                .cold_dispatches = 0,
+                .resident_hits = input.routed_experts.len,
+                .bytes_saved = 0,
+            };
+        }
+        const summary = coord.evaluateStep(input, out_promotions, out_cold);
+        syncTransportPhase(pacer_opt, arbiter_opt, summary.transport_phase_tag);
+        return summary;
+    }
 };
+
+/// Maps a unified Wave F3 phase tag (`0/1/2`) to `pcie_pacer.WorkloadPhase`.
+pub inline fn workloadPhaseForTransport(phase_tag: u8) pcie_pacer.WorkloadPhase {
+    return switch (phase_tag) {
+        moe_prefetch_policy.TRANSPORT_PHASE_DECODE_KV_URGENT => .decode_kv_urgent,
+        moe_prefetch_policy.TRANSPORT_PHASE_DECODE_MOE_URGENT => .decode_moe_urgent,
+        else => .prefill_balanced,
+    };
+}
+
+/// Maps a unified Wave F3 phase tag (`0/1/2`) to `vram_arbiter.WorkloadPhase`.
+pub inline fn workloadPhaseForArbiter(phase_tag: u8) vram_arbiter.WorkloadPhase {
+    return switch (phase_tag) {
+        moe_prefetch_policy.TRANSPORT_PHASE_DECODE_KV_URGENT => .decode_kv_urgent,
+        moe_prefetch_policy.TRANSPORT_PHASE_DECODE_MOE_URGENT => .decode_moe_urgent,
+        else => .prefill_balanced,
+    };
+}
+
+/// Synchronizes Wave F3 `PciePacer` and `SdmaPriorityArbiter` onto one shared
+/// `WorkloadPhase` so `.bulk` (SDMA0 KV) and `.prefetch` (SDMA1 MoE) never invert.
+pub fn syncTransportPhase(
+    pacer_opt: anytype,
+    arbiter_opt: ?*vram_arbiter.SdmaPriorityArbiter,
+    phase_tag: u8,
+) void {
+    const pacer_phase = workloadPhaseForTransport(phase_tag);
+    const arb_phase = workloadPhaseForArbiter(phase_tag);
+    if (@TypeOf(pacer_opt) != @TypeOf(null)) {
+        switch (@typeInfo(@TypeOf(pacer_opt))) {
+            .optional => if (pacer_opt) |p| p.setWorkloadPhase(pacer_phase),
+            else => pacer_opt.setWorkloadPhase(pacer_phase),
+        }
+    }
+    if (arbiter_opt) |arb| arb.setWorkloadPhase(arb_phase);
+}
+
+pub const WaveFRamPoolAlloc = struct {
+    hint: moe_prefetch_policy.RamPoolPlacementHint,
+    slab: numa_pool.NumaSlab,
+};
+
+/// Computes a `#510` NUMA/PCIe-switch locality hint and allocates the backing
+/// host-RAM slab via Wave F3's `numa_pool` (portable fallback on non-NUMA/macOS).
+pub fn planAndAllocWaveFRamPool(
+    allocator: std.mem.Allocator,
+    ranks: []const moe_prefetch_policy.RankTopoInput,
+    rank_idx: usize,
+    bytes: usize,
+    opts: numa_pool.AllocOpts,
+) !WaveFRamPoolAlloc {
+    if (rank_idx >= ranks.len) return error.OutOfBounds;
+    var hints: [moe_prefetch_policy.DEFAULT_MAX_TOPOLOGY_RANKS]moe_prefetch_policy.RamPoolPlacementHint = undefined;
+    _ = try moe_prefetch_policy.planRamPoolLocality(ranks, hints[0..ranks.len]);
+    const hint = hints[rank_idx];
+    const slab = try moe_prefetch_policy.allocRamPoolForHint(allocator, hint, bytes, opts);
+    return .{ .hint = hint, .slab = slab };
+}
 
 pub const ExpertWavePlan = struct {
     uniq_n: usize = 0,
@@ -7364,4 +7523,172 @@ test "HI2BLOB7 dual-stage prefill tracks active_slot_va and clears non-cached en
             try std.testing.expectEqual(@as(?u64, null), pager.getExpertActiveSlotVa(0, @intCast(e)));
         }
     }
+}
+
+test "Wave F-INT resident fast path performs zero allocations and zero drift" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 2;
+    const n_exp: usize = 4;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x901);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x902);
+    defer allocator.free(w2);
+    const w13s: [n_layers][]const u8 = @splat(w13);
+    const w2s: [n_layers][]const u8 = @splat(w2);
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, null, null, &w13s, &w2s, .{
+        .vram_slots_per_layer = n_exp,
+        .min_slots_per_layer = n_exp,
+        .shared_vram_slab = false,
+        .non_inclusive = false,
+    });
+    defer pager.deinit();
+    try std.testing.expect(pager.isResidentFastPath());
+
+    const Coord = moe_prefetch_policy.WaveFOffloadCoordinatorType(n_layers, n_exp, 2, 2);
+    const budget = try moe_prefetch_policy.computeRankExpertBudget(.{
+        .num_layers = n_layers,
+        .total_experts = n_exp,
+        .tp_world = 1,
+        .expert_page_bytes = 64 * 1024,
+        .total_vram_bytes = 64 * 1024 * 1024,
+        .kfd_safety_reserve_bytes = 4 * 1024 * 1024,
+        .fixed_non_expert_bytes = 1024 * 1024,
+        .prefill_scratch_bytes = 1024 * 1024,
+        .decode_scratch_bytes = 512 * 1024,
+        .decode_stage_reserve_bytes = 512 * 1024,
+        .max_dynamic_slots_per_layer = 2,
+    });
+    var coord: Coord = undefined;
+    try coord.initInPlace(.{}, budget, .{}, .{
+        .total_vram_bytes = 64 * 1024 * 1024,
+        .safety_reserve_bytes = 4 * 1024 * 1024,
+    });
+    const before_calls = coord.ctrl.snapshotTelemetry().decode_calls;
+
+    var promos: [4]moe_prefetch_policy.PromotionDecision = undefined;
+    var colds: [4]moe_prefetch_policy.WaveFColdDispatch = undefined;
+    const summary = pager.evaluateWaveFStep(&coord, .{
+        .layer = 0,
+        .step_id = 1,
+        .routed_experts = &.{ 0, 1, 2, 3 },
+    }, null, null, &promos, &colds);
+
+    try std.testing.expectEqual(@as(usize, 4), summary.resident_hits);
+    try std.testing.expectEqual(@as(usize, 0), summary.promotions_planned);
+    try std.testing.expectEqual(@as(usize, 0), summary.cold_dispatches);
+    try std.testing.expectEqual(before_calls, coord.ctrl.snapshotTelemetry().decode_calls);
+}
+
+test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDowngradePolicy, and HybridDeque" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 2;
+    const n_exp: usize = 8;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x911);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x912);
+    defer allocator.free(w2);
+    const w13s: [n_layers][]const u8 = @splat(w13);
+    const w2s: [n_layers][]const u8 = @splat(w2);
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, null, null, &w13s, &w2s, .{
+        .vram_slots_per_layer = 2,
+        .min_slots_per_layer = 2,
+        .shared_vram_slab = false,
+        .non_inclusive = false,
+    });
+    defer pager.deinit();
+    try std.testing.expect(!pager.isResidentFastPath());
+
+    // Verify HybridDeque places VRAM-resident experts at head (GPU) and RAM-cold at tail (CPU).
+    var dq = hybrid_deque.DefaultHybridDeque.init(true);
+    const part = try pager.partitionHybridRouteWithDeque(0, &.{ 0, 1, 6, 7 }, &.{ 0.4, 0.3, 0.2, 0.1 }, &dq);
+    try std.testing.expectEqual(@as(usize, 4), dq.count());
+    try std.testing.expect(part.n_gpu >= 1);
+    const head_claim = dq.tryClaimHead().?;
+    try std.testing.expect(head_claim.item.vram_resident or !head_claim.item.host_resident);
+
+    // Wire coordinator with PciePacer + SdmaPriorityArbiter phase alignment.
+    const Coord = moe_prefetch_policy.WaveFOffloadCoordinatorType(n_layers, n_exp, 4, 4);
+    const budget = try moe_prefetch_policy.computeRankExpertBudget(.{
+        .num_layers = n_layers,
+        .total_experts = n_exp,
+        .tp_world = 1,
+        .expert_page_bytes = 256 * 1024,
+        .total_vram_bytes = 64 * 1024 * 1024,
+        .kfd_safety_reserve_bytes = 4 * 1024 * 1024,
+        .fixed_non_expert_bytes = 2 * 1024 * 1024,
+        .prefill_scratch_bytes = 2 * 1024 * 1024,
+        .decode_scratch_bytes = 1024 * 1024,
+        .decode_stage_reserve_bytes = 1024 * 1024,
+        .max_dynamic_slots_per_layer = 4,
+    });
+    var coord: Coord = undefined;
+    try coord.initInPlace(
+        .{ .min_cold_hits = 1, .min_residency_steps = 1 },
+        budget,
+        .{},
+        .{
+            .total_vram_bytes = 64 * 1024 * 1024,
+            .safety_reserve_bytes = 4 * 1024 * 1024,
+        },
+    );
+    coord.ctrl.setStaticExpert(0, 0, true);
+    coord.ctrl.setStaticExpert(0, 1, true);
+
+    var pacer = pcie_pacer.PciePacerType(2, 4).init(.{});
+    var arbiter = vram_arbiter.SdmaPriorityArbiter{};
+    var promos: [4]moe_prefetch_policy.PromotionDecision = undefined;
+    var colds: [4]moe_prefetch_policy.WaveFColdDispatch = undefined;
+
+    // Prefill -> balanced across both pacer and arbiter.
+    _ = coord.handoffPhase(true, 512, 0, true, true, 0, 60 * 1024 * 1024);
+    const pf_sum = pager.evaluateWaveFStep(&coord, .{
+        .layer = 0,
+        .step_id = 1,
+        .routed_experts = &.{ 0, 5 },
+    }, &pacer, &arbiter, &promos, &colds);
+    try std.testing.expectEqual(pcie_pacer.WorkloadPhase.prefill_balanced, pacer.workloadPhase());
+    try std.testing.expectEqual(vram_arbiter.WorkloadPhase.prefill_balanced, arbiter.workload_phase);
+    try std.testing.expect(arbiter.phasesAgree(workloadPhaseForArbiter(pf_sum.transport_phase_tag)));
+    try std.testing.expectEqual(@as(usize, 0), pf_sum.promotions_planned);
+
+    // Decode with >=85% KV -> decode_kv_urgent on both pacer and arbiter.
+    _ = coord.handoffPhase(false, 0, 1, true, true, 54 * 1024 * 1024, 60 * 1024 * 1024);
+    const kv_sum = pager.evaluateWaveFStep(&coord, .{
+        .layer = 0,
+        .step_id = 2,
+        .routed_experts = &.{ 0, 6 },
+        .kv_used_bytes = 54 * 1024 * 1024,
+        .usable_vram_bytes = 60 * 1024 * 1024,
+    }, &pacer, &arbiter, &promos, &colds);
+    try std.testing.expect(kv_sum.cacheless_kv_mode);
+    try std.testing.expectEqual(pcie_pacer.WorkloadPhase.decode_kv_urgent, pacer.workloadPhase());
+    try std.testing.expectEqual(vram_arbiter.WorkloadPhase.decode_kv_urgent, arbiter.workload_phase);
+    try std.testing.expectEqual(@as(usize, 0), kv_sum.promotions_planned);
+
+    // Decode under normal KV with unpromoted cold expert -> decode_moe_urgent on both.
+    const moe_sum = pager.evaluateWaveFStep(&coord, .{
+        .layer = 0,
+        .step_id = 3,
+        .routed_experts = &.{ 0, 7 },
+        .pacing = .{ .max_promotions = 0 },
+        .kv_used_bytes = 8 * 1024 * 1024,
+        .usable_vram_bytes = 60 * 1024 * 1024,
+    }, &pacer, &arbiter, &promos, &colds);
+    try std.testing.expect(!moe_sum.cacheless_kv_mode);
+    try std.testing.expectEqual(pcie_pacer.WorkloadPhase.decode_moe_urgent, pacer.workloadPhase());
+    try std.testing.expectEqual(vram_arbiter.WorkloadPhase.decode_moe_urgent, arbiter.workload_phase);
+}
+
+test "Wave F-INT planAndAllocWaveFRamPool degrades gracefully via numa_pool" {
+    var alloc = try planAndAllocWaveFRamPool(std.testing.allocator, &.{
+        .{ .tp_rank = 0, .numa_node = 0, .pcie_switch_id = 1, .ram_pool_bytes = 4096 },
+        .{ .tp_rank = 1, .numa_node = 1, .pcie_switch_id = 2, .ram_pool_bytes = 4096 },
+    }, 0, 4096, .{ .try_hugetlb = false });
+    defer alloc.slab.deinit();
+
+    try std.testing.expectEqual(@as(i32, 0), alloc.hint.preferred_numa_node);
+    try std.testing.expectEqual(@as(usize, 4096), alloc.slab.slice().len);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(alloc.slab.ptr) % numa_pool.PAGE_4K_BYTES);
 }

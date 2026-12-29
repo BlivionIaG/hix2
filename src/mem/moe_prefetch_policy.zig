@@ -35,6 +35,10 @@
 //! Status: standalone, unit-tested policy primitive (zero changes to
 //! `src/mem/expert_pager.zig` and zero new env vars).
 const std = @import("std");
+const adaptive_precision_cache = @import("adaptive_precision_cache.zig");
+const cache_aware_router = @import("cache_aware_router.zig");
+const hybrid_deque = @import("../cpu/hybrid_deque.zig");
+const numa_pool = @import("../hal/numa_pool.zig");
 
 pub const DEFAULT_MAX_LAYERS: usize = 96;
 pub const DEFAULT_MAX_EXPERTS: usize = 256;
@@ -3023,4 +3027,422 @@ test "SelfTuningOffloadController enforces active-step pinning, min_residency_st
     try std.testing.expectEqual(@as(u32, 0), applyDecayQ16(1024, 1000, DEFAULT_EWMA_DECAY_Q16));
     try std.testing.expectEqual(@as(u32, 1024), applyDecayQ16(1024, 0, DEFAULT_EWMA_DECAY_Q16));
     try std.testing.expectEqual(@as(u32, 1024), applyDecayQ16(1024, 50, 65536));
+}
+
+// ---------------------------------------------------------------------------
+// Wave F-INT: Unified Offload Coordinator (#510 + F1 + F2 + F3 + F4 signals)
+// ---------------------------------------------------------------------------
+
+/// Shared numeric tags matching `src/sched/pcie_pacer.zig` and
+/// `src/mem/vram_arbiter.zig` `WorkloadPhase` verbatim.
+pub const TRANSPORT_PHASE_DECODE_KV_URGENT: u8 = 0;
+pub const TRANSPORT_PHASE_DECODE_MOE_URGENT: u8 = 1;
+pub const TRANSPORT_PHASE_PREFILL_BALANCED: u8 = 2;
+
+/// Maps `#510`'s `OffloadPhase` to Wave F2's `adaptive_precision_cache.PhaseMode`.
+pub inline fn phaseModeFromOffload(phase: OffloadPhase) adaptive_precision_cache.PhaseMode {
+    return switch (phase) {
+        .prefill => .prefill,
+        .decode => .decode,
+    };
+}
+
+/// Resolves the unified Wave F3 `WorkloadPhase` numeric tag (`0/1/2`) from
+/// offload phase, Wave F4 KV pressure (`cacheless`), and MoE cold-miss urgency.
+pub inline fn resolveTransportPhaseTag(
+    phase: OffloadPhase,
+    kv_cacheless_active: bool,
+    moe_miss_urgent: bool,
+) u8 {
+    if (phase == .prefill) return TRANSPORT_PHASE_PREFILL_BALANCED;
+    if (kv_cacheless_active) return TRANSPORT_PHASE_DECODE_KV_URGENT;
+    if (moe_miss_urgent) return TRANSPORT_PHASE_DECODE_MOE_URGENT;
+    return TRANSPORT_PHASE_PREFILL_BALANCED;
+}
+
+/// Allocates a host-RAM expert slab honoring a `#510` `RamPoolPlacementHint`
+/// via Wave F3's `numa_pool` allocator (gracefully falling back to portable
+/// page-aligned memory on non-NUMA / macOS hosts).
+pub fn allocRamPoolForHint(
+    allocator: std.mem.Allocator,
+    hint: RamPoolPlacementHint,
+    bytes: usize,
+    opts: numa_pool.AllocOpts,
+) numa_pool.Error!numa_pool.NumaSlab {
+    const preferred_node: ?u16 = if (hint.preferred_numa_node >= 0 and hint.preferred_numa_node < numa_pool.MAX_NUMA_NODES)
+        @intCast(hint.preferred_numa_node)
+    else
+        null;
+    const fallback_interleave = (hint.affinity_mode == .interleaved_fallback) or (preferred_node != null);
+    return numa_pool.allocWithOpts(allocator, preferred_node, fallback_interleave, bytes, opts);
+}
+
+pub const WaveFStepInput = struct {
+    layer: usize,
+    step_id: u32,
+    routed_experts: []const u32,
+    /// Optional normalized router gate weights aligned with `routed_experts`.
+    gate_weights_norm: []const f32 = &.{},
+    /// Bit-plane payload layout for Wave F2 adaptive precision accounting.
+    layout: adaptive_precision_cache.PlaneLayout = adaptive_precision_cache.PlaneLayout.initUniform(1, 1),
+    /// Per-step PCIe promotion pacing compatible with `sched/pcie_pacer.zig`.
+    pacing: StepPacing = .{},
+    /// True during speculative draft verification (uses BitNest base alias).
+    is_draft_step: bool = false,
+    /// Optional Wave F4 KV cache residency telemetry (`usable_vram_bytes == 0` disables check).
+    kv_used_bytes: u64 = 0,
+    usable_vram_bytes: u64 = 0,
+    /// KFD eviction delta guard (`!= 0` forces immediate depth clamp and promotion pause).
+    kfd_evicted_ms_delta: u64 = 0,
+    /// When true, queues non-resident cold experts onto `cold_deque` for CPU/GPU stealing.
+    enqueue_cold_deque: bool = true,
+};
+
+pub const WaveFColdDispatch = struct {
+    expert_id: u32,
+    precision: adaptive_precision_cache.PrecisionDecision,
+    enqueued_in_deque: bool = false,
+};
+
+pub const WaveFStepSummary = struct {
+    offload_phase: OffloadPhase = .decode,
+    transport_phase_tag: u8 = TRANSPORT_PHASE_PREFILL_BALANCED,
+    cacheless_kv_mode: bool = false,
+    budget_max_depth: adaptive_precision_cache.PlaneDepth = .base_r4,
+    emergency_shed: bool = false,
+    promotions_planned: usize = 0,
+    cold_dispatches: usize = 0,
+    resident_hits: usize = 0,
+    bytes_saved: u64 = 0,
+};
+
+/// Zero-allocation, zero-env-var coordinator binding `#510`
+/// (`SelfTuningOffloadController`), Wave F1 (`HybridExpertDeque`), Wave F2
+/// (`PrecisionDowngradePolicy`, `MissRateBudgetController`, `BevyRunaheadScheduler`),
+/// and Wave F3/F4 phase & KV pressure signals.
+pub fn WaveFOffloadCoordinatorType(
+    comptime max_layers: usize,
+    comptime max_experts: usize,
+    comptime max_dynamic_slots: usize,
+    comptime max_requests: usize,
+) type {
+    const mask_words = (max_experts + 63) / 64;
+
+    return struct {
+        const Self = @This();
+        pub const Controller = SelfTuningOffloadControllerType(max_layers, max_experts, max_dynamic_slots);
+        pub const Runahead = cache_aware_router.BevyRunaheadSchedulerType(max_requests);
+
+        ctrl: Controller = undefined,
+        precision: adaptive_precision_cache.PrecisionDowngradePolicy = .{},
+        budget_ctrl: adaptive_precision_cache.MissRateBudgetController = undefined,
+        runahead: Runahead = Runahead.init(1),
+        cold_deque: hybrid_deque.DefaultHybridDeque = hybrid_deque.DefaultHybridDeque.init(true),
+        current_transport_phase_tag: u8 = TRANSPORT_PHASE_PREFILL_BALANCED,
+        cacheless_kv_active: bool = false,
+
+        pub fn initInPlace(
+            self: *Self,
+            tune_cfg: SelfTuneConfig,
+            budget: RankExpertBudget,
+            precision_cfg: adaptive_precision_cache.PrecisionDowngradeConfig,
+            miss_cfg: adaptive_precision_cache.MissRateBudgetConfig,
+        ) (OffloadBudgetError || adaptive_precision_cache.MissRateBudgetController.Error)!void {
+            try self.ctrl.initInPlace(tune_cfg, budget);
+            self.precision = adaptive_precision_cache.PrecisionDowngradePolicy.init(precision_cfg);
+            self.budget_ctrl = try adaptive_precision_cache.MissRateBudgetController.init(miss_cfg);
+            self.runahead = Runahead.init(1);
+            self.cold_deque = hybrid_deque.DefaultHybridDeque.init(true);
+            self.budget_ctrl.setPhase(phaseModeFromOffload(self.ctrl.phase));
+            self.current_transport_phase_tag = TRANSPORT_PHASE_PREFILL_BALANCED;
+            self.cacheless_kv_active = false;
+        }
+
+        pub fn drainColdDeque(self: *Self) void {
+            self.cold_deque.reset();
+        }
+
+        /// Coordinates prefill <-> decode <-> mixed handoff across `#510`, Wave F2
+        /// budget phase, Wave F1 deque cleanup, and Wave F3 transport phase tag.
+        pub fn handoffPhase(
+            self: *Self,
+            has_prefill_tokens: bool,
+            prefill_tokens: u32,
+            decode_tokens: u32,
+            prefill_banks_idle: bool,
+            decode_slots_idle: bool,
+            kv_used_bytes: u64,
+            usable_vram_bytes: u64,
+        ) PhaseHandoffPlan {
+            self.drainColdDeque();
+            const plan = self.ctrl.planPhaseHandoffFromState(
+                has_prefill_tokens,
+                prefill_tokens,
+                decode_tokens,
+                prefill_banks_idle,
+                decode_slots_idle,
+            );
+            self.ctrl.applyPhaseHandoff(plan);
+            self.budget_ctrl.setPhase(phaseModeFromOffload(plan.target_phase));
+            self.cacheless_kv_active = (usable_vram_bytes > 0) and
+                cache_aware_router.shouldEnableCachelessMode(kv_used_bytes, usable_vram_bytes);
+            self.current_transport_phase_tag = resolveTransportPhaseTag(
+                plan.target_phase,
+                self.cacheless_kv_active,
+                false,
+            );
+            return plan;
+        }
+
+        /// Evaluates one routed layer step with zero heap allocation.
+        pub fn evaluateStep(
+            self: *Self,
+            input: WaveFStepInput,
+            out_promotions: []PromotionDecision,
+            out_cold: []WaveFColdDispatch,
+        ) WaveFStepSummary {
+            if (input.layer >= self.ctrl.budget.num_layers) {
+                return .{
+                    .offload_phase = self.ctrl.phase,
+                    .transport_phase_tag = self.current_transport_phase_tag,
+                    .cacheless_kv_mode = self.cacheless_kv_active,
+                    .budget_max_depth = self.budget_ctrl.current_max_depth,
+                };
+            }
+
+            const directive = self.budget_ctrl.updateBudget(input.step_id, input.kfd_evicted_ms_delta);
+            const cacheless = (input.usable_vram_bytes > 0) and
+                cache_aware_router.shouldEnableCachelessMode(input.kv_used_bytes, input.usable_vram_bytes);
+            self.cacheless_kv_active = cacheless;
+
+            // Under KV cacheless pressure or KFD eviction recovery, freeze dynamic promotions
+            // so MoE cache churn cannot compete with KV pages or amplify KFD evictions.
+            var eff_pacing = input.pacing;
+            if (cacheless or directive.emergency_shed) {
+                eff_pacing.max_promotions = 0;
+            }
+
+            const promoted_n = self.ctrl.evaluateDecodeStep(
+                input.layer,
+                input.step_id,
+                input.routed_experts,
+                eff_pacing,
+                out_promotions,
+            );
+
+            const sens = self.precision.layerSensitivity(input.layer, self.ctrl.budget.num_layers);
+            var seen_mask: [mask_words]u64 = @splat(0);
+            var deque_buf: [hybrid_deque.DefaultHybridDeque.capacity]hybrid_deque.ExpertWorkItem = undefined;
+            var deque_n: usize = 0;
+            var cold_n: usize = 0;
+            var hits_n: usize = 0;
+            var bytes_saved: u64 = 0;
+
+            for (input.routed_experts, 0..) |eid_u32, idx| {
+                const eid: usize = @intCast(eid_u32);
+                if (eid >= self.ctrl.budget.experts_per_rank) continue;
+                if (isBitSet(&seen_mask, eid)) continue;
+                setBit(&seen_mask, eid);
+
+                const resident = self.ctrl.isResident(input.layer, eid);
+                self.budget_ctrl.recordAccess(resident);
+                if (resident) {
+                    hits_n += 1;
+                    continue;
+                }
+
+                const gw: f32 = if (idx < input.gate_weights_norm.len) input.gate_weights_norm[idx] else 1.0;
+                const decision = self.precision.decide(.{
+                    .gate_weight_norm = gw,
+                    .layer_sensitivity = sens,
+                    .observed_miss_rate = self.budget_ctrl.observed_miss_rate,
+                    .is_cache_miss = true,
+                    .is_draft_step = input.is_draft_step,
+                    .budget_max_depth = directive.max_depth,
+                    .resident_depth = .none,
+                    .layout = input.layout,
+                });
+                bytes_saved +|= decision.bytes_saved;
+
+                var enqueued = false;
+                if (input.enqueue_cold_deque and deque_n < deque_buf.len) {
+                    deque_buf[deque_n] = .{
+                        .pair_idx = @intCast(idx),
+                        .orig_pid = @intCast(idx),
+                        .eid = eid_u32,
+                        .gate_weight = gw,
+                        .vram_resident = false,
+                        .host_resident = true,
+                    };
+                    deque_n += 1;
+                    enqueued = true;
+                }
+
+                if (cold_n < out_cold.len) {
+                    out_cold[cold_n] = .{
+                        .expert_id = eid_u32,
+                        .precision = decision,
+                        .enqueued_in_deque = enqueued,
+                    };
+                    cold_n += 1;
+                }
+            }
+
+            if (input.enqueue_cold_deque) {
+                if (deque_n > 0) {
+                    self.cold_deque.submitBatch(deque_buf[0..deque_n]) catch {};
+                } else {
+                    self.cold_deque.reset();
+                }
+            }
+
+            self.current_transport_phase_tag = resolveTransportPhaseTag(
+                self.ctrl.phase,
+                cacheless,
+                cold_n > 0,
+            );
+
+            return .{
+                .offload_phase = self.ctrl.phase,
+                .transport_phase_tag = self.current_transport_phase_tag,
+                .cacheless_kv_mode = cacheless,
+                .budget_max_depth = directive.max_depth,
+                .emergency_shed = directive.emergency_shed,
+                .promotions_planned = promoted_n,
+                .cold_dispatches = cold_n,
+                .resident_hits = hits_n,
+                .bytes_saved = bytes_saved,
+            };
+        }
+    };
+}
+
+pub const WaveFOffloadCoordinator = WaveFOffloadCoordinatorType(
+    DEFAULT_MAX_LAYERS,
+    DEFAULT_MAX_EXPERTS,
+    DEFAULT_MAX_DYNAMIC_SLOTS,
+    16,
+);
+
+// ---------------------------------------------------------------------------
+// Tests — Wave F-INT Coordinator
+// ---------------------------------------------------------------------------
+
+test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> cacheless KV" {
+    const Coord = WaveFOffloadCoordinatorType(4, 32, 4, 4);
+    const budget = try computeRankExpertBudget(.{
+        .num_layers = 4,
+        .total_experts = 32,
+        .tp_world = 1,
+        .expert_page_bytes = 1024 * 1024,
+        .total_vram_bytes = 256 * 1024 * 1024,
+        .kfd_safety_reserve_bytes = 16 * 1024 * 1024,
+        .fixed_non_expert_bytes = 8 * 1024 * 1024,
+        .prefill_scratch_bytes = 8 * 1024 * 1024,
+        .decode_scratch_bytes = 4 * 1024 * 1024,
+        .decode_stage_reserve_bytes = 4 * 1024 * 1024,
+        .max_dynamic_slots_per_layer = 4,
+    });
+
+    var coord: Coord = undefined;
+    try coord.initInPlace(
+        .{ .min_cold_hits = 1, .min_residency_steps = 1 },
+        budget,
+        .{},
+        .{
+            .total_vram_bytes = 256 * 1024 * 1024,
+            .safety_reserve_bytes = 16 * 1024 * 1024,
+        },
+    );
+    coord.ctrl.setStaticExpert(0, 0, true);
+    coord.ctrl.setStaticExpert(0, 1, true);
+
+    var promos: [8]PromotionDecision = undefined;
+    var colds: [8]WaveFColdDispatch = undefined;
+    const layout = adaptive_precision_cache.PlaneLayout.initUniform(4096, 1024);
+
+    // 1. Pure prefill -> balanced transport phase, dynamic promotions blocked.
+    const pf_plan = coord.handoffPhase(true, 1024, 0, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
+    try std.testing.expectEqual(OffloadPhase.prefill, pf_plan.target_phase);
+    try std.testing.expectEqual(TRANSPORT_PHASE_PREFILL_BALANCED, coord.current_transport_phase_tag);
+
+    const pf_sum = coord.evaluateStep(.{
+        .layer = 0,
+        .step_id = 1,
+        .routed_experts = &.{ 0, 5 },
+        .gate_weights_norm = &.{ 0.8, 0.2 },
+        .layout = layout,
+    }, &promos, &colds);
+    try std.testing.expectEqual(@as(usize, 0), pf_sum.promotions_planned);
+    try std.testing.expectEqual(@as(usize, 1), pf_sum.resident_hits);
+    try std.testing.expectEqual(@as(usize, 1), pf_sum.cold_dispatches);
+    try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
+
+    // 2. Decode handoff -> reclaims prefill scratch, promotes cold expert, marks MoE urgent.
+    const dec_plan = coord.handoffPhase(false, 0, 1, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
+    try std.testing.expectEqual(OffloadPhase.decode, dec_plan.target_phase);
+    try std.testing.expectEqual(@as(usize, 0), coord.cold_deque.count());
+
+    const dec_sum = coord.evaluateStep(.{
+        .layer = 0,
+        .step_id = 2,
+        .routed_experts = &.{ 0, 6 },
+        .gate_weights_norm = &.{ 0.7, 0.3 },
+        .layout = layout,
+    }, &promos, &colds);
+    try std.testing.expectEqual(@as(usize, 1), dec_sum.promotions_planned);
+    try std.testing.expect(coord.ctrl.isDynamic(0, 6));
+    try std.testing.expectEqual(@as(usize, 2), dec_sum.resident_hits);
+    try std.testing.expectEqual(@as(usize, 0), dec_sum.cold_dispatches);
+
+    // 3. Mixed prefill+decode -> retains safe subset of dynamic slots.
+    const mix_plan = coord.handoffPhase(true, 256, 1, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
+    try std.testing.expectEqual(OffloadPhase.prefill, mix_plan.target_phase);
+    try std.testing.expect(mix_plan.target_dynamic_slots_per_layer > 0);
+
+    // 4. Decode under >=85% KV pressure -> cacheless mode freezes promotions & sets KV urgent.
+    _ = coord.handoffPhase(false, 0, 1, true, true, 210 * 1024 * 1024, 240 * 1024 * 1024);
+    const kv_sum = coord.evaluateStep(.{
+        .layer = 0,
+        .step_id = 4,
+        .routed_experts = &.{ 0, 7 },
+        .gate_weights_norm = &.{ 0.6, 0.4 },
+        .layout = layout,
+        .kv_used_bytes = 210 * 1024 * 1024,
+        .usable_vram_bytes = 240 * 1024 * 1024,
+    }, &promos, &colds);
+    try std.testing.expect(kv_sum.cacheless_kv_mode);
+    try std.testing.expectEqual(@as(usize, 0), kv_sum.promotions_planned);
+    try std.testing.expect(!coord.ctrl.isDynamic(0, 7));
+    try std.testing.expectEqual(TRANSPORT_PHASE_DECODE_KV_URGENT, kv_sum.transport_phase_tag);
+
+    // 5. KFD eviction guard triggers immediate emergency shed and pauses promotions.
+    const shed_sum = coord.evaluateStep(.{
+        .layer = 0,
+        .step_id = 5,
+        .routed_experts = &.{ 0, 8 },
+        .layout = layout,
+        .kfd_evicted_ms_delta = 3,
+    }, &promos, &colds);
+    try std.testing.expect(shed_sum.emergency_shed);
+    try std.testing.expectEqual(@as(usize, 0), shed_sum.promotions_planned);
+    try std.testing.expectEqual(coord.budget_ctrl.cfg.min_depth, shed_sum.budget_max_depth);
+}
+
+test "allocRamPoolForHint degrades gracefully on non-NUMA / macOS hosts" {
+    var hints: [2]RamPoolPlacementHint = undefined;
+    const n = try planRamPoolLocality(&.{
+        .{ .tp_rank = 0, .numa_node = 0, .pcie_switch_id = 1, .ram_pool_bytes = 4096 },
+        .{ .tp_rank = 1, .numa_node = -1, .pcie_switch_id = 2, .ram_pool_bytes = 4096 },
+    }, &hints);
+    try std.testing.expectEqual(@as(usize, 2), n);
+
+    var slab0 = try allocRamPoolForHint(std.testing.allocator, hints[0], 4096, .{ .try_hugetlb = false });
+    defer slab0.deinit();
+    try std.testing.expectEqual(@as(usize, 4096), slab0.slice().len);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(slab0.ptr) % numa_pool.PAGE_4K_BYTES);
+
+    var slab1 = try allocRamPoolForHint(std.testing.allocator, hints[1], 8192, .{ .try_hugetlb = false });
+    defer slab1.deinit();
+    try std.testing.expectEqual(@as(usize, 8192), slab1.slice().len);
 }
