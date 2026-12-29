@@ -269,6 +269,29 @@ pub const PromptHints = struct {
 pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_024;
 pub const ESTIMATED_TOKENS_PER_VIDEO: u64 = 4_096;
 
+fn videoFrameCount(obj: std.json.ObjectMap) u64 {
+    if (obj.get("frames")) |fv| {
+        if (fv == .array and fv.array.items.len > 0) return fv.array.items.len;
+    }
+    if (obj.get("video_url")) |vu| {
+        if (vu == .object) {
+            if (vu.object.get("frames")) |fv| {
+                if (fv == .array and fv.array.items.len > 0) return fv.array.items.len;
+            }
+        }
+    }
+    if (obj.get("video")) |vv| {
+        switch (vv) {
+            .array => |va| if (va.items.len > 0) return va.items.len,
+            .object => |vo| if (vo.get("frames")) |fv| {
+                if (fv == .array and fv.array.items.len > 0) return fv.array.items.len;
+            },
+            else => {},
+        }
+    }
+    return 0;
+}
+
 fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool, media_tokens: *u64) void {
     switch (val) {
         .string => |s| {
@@ -307,7 +330,12 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
             }
             if (is_video) {
                 requires_vision.* = true;
-                media_tokens.* +|= ESTIMATED_TOKENS_PER_VIDEO;
+                const n_frames = videoFrameCount(obj);
+                if (n_frames > 0) {
+                    media_tokens.* +|= @max(ESTIMATED_TOKENS_PER_VIDEO, n_frames *| ESTIMATED_TOKENS_PER_IMAGE);
+                } else {
+                    media_tokens.* +|= ESTIMATED_TOKENS_PER_VIDEO;
+                }
             } else if (is_image) {
                 requires_vision.* = true;
                 media_tokens.* +|= ESTIMATED_TOKENS_PER_IMAGE;
@@ -699,6 +727,13 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     );
     try std.testing.expect(video_key_req.requires_vision);
     try std.testing.expect(video_key_req.estimated_prompt_tokens >= ESTIMATED_TOKENS_PER_VIDEO);
+
+    const video_frames_req = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"frames\":[\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\"]}}]}]}",
+    );
+    try std.testing.expect(video_frames_req.requires_vision);
+    try std.testing.expect(video_frames_req.estimated_prompt_tokens >= 6 * ESTIMATED_TOKENS_PER_IMAGE);
 
     const ok_resp = try buildJsonOkResponse(alloc, "{\"status\":\"ok\"}");
     defer alloc.free(ok_resp);
