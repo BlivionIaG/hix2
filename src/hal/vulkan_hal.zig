@@ -950,6 +950,7 @@ pub const VulkanCaps = struct {
     max_subgroup_size: u32 = FORCED_SUBGROUP_SIZE,
     required_subgroup_size_stages: VkShaderStageFlags = 0,
     has_buffer_device_address: bool = false,
+    has_shader_int64: bool = false,
     has_float16: bool = false,
     has_int8: bool = false,
     has_scalar_block_layout: bool = false,
@@ -1689,6 +1690,7 @@ pub const VulkanHal = struct {
             caps.has_integer_dot_product = dot4_feat.shaderIntegerDotProduct == VK_TRUE;
             caps.has_maintenance4 = hasExtension(ext_slice, VK_EXT_MAINTENANCE_4);
         }
+        caps.has_shader_int64 = feat2.features.shaderInt64 == VK_TRUE;
         caps.has_cooperative_matrix = has_coopmat_ext and coop_feat.cooperativeMatrix == VK_TRUE;
         caps.force_wave32 = canForceWave32(
             caps.has_subgroup_size_control,
@@ -1697,7 +1699,7 @@ pub const VulkanHal = struct {
             caps.required_subgroup_size_stages,
         );
 
-        if (!caps.has_buffer_device_address or !caps.has_timeline_semaphore or !caps.has_float16 or !caps.has_int8) {
+        if (!caps.has_buffer_device_address or !caps.has_shader_int64 or !caps.has_timeline_semaphore or !caps.has_float16 or !caps.has_int8) {
             return error.VulkanUnavailable;
         }
 

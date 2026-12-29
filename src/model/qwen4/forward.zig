@@ -7119,7 +7119,7 @@ pub fn submitLayerQsa(
     const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
     const qsa_shared_topk = util.env.getQsaSharedTopkEnabled();
     const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
-    const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
+    const prefill_threads: u32 = if (hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)))) 256 else 128;
     const cu_count: u32 = prefill_heuristics.cuCount(self.device, @intCast(rk.dev_idx));
 
     const k_match_q = v5InputQuantMatches(qw.q, qw.k);
@@ -7467,7 +7467,7 @@ pub fn submitLayerQsa(
         const run_split_idx = graph_cap == null and i_d == 128 and i_h <= 8 and
             (!rk.k.is_metal or (rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0));
         if (run_split_idx) {
-            const idx_rdna2 = !rk.k.is_metal and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+            const idx_rdna2 = !rk.k.is_metal and hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const idx_bm: u32 = if (idx_rdna2) 64 else 32;
             const idx_bn: u32 = if (idx_rdna2) 128 else 64;
             const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);

@@ -26,6 +26,10 @@ pub inline fn isAmdGfxTarget(gfx_target: u32) bool {
     return gfx_target >= 100000 and gfx_target < 200000;
 }
 
+pub inline fn isRdna2GfxTarget(gfx_target: u32) bool {
+    return gfx_target >= 100000 and gfx_target < 110000;
+}
+
 pub inline fn isNonAmdGfxTarget(gfx_target: u32) bool {
     return gfx_target == CPU_GFX_TARGET or gfx_target == METAL_GFX_TARGET or gfx_target == VULKAN_GFX_TARGET;
 }
@@ -1114,6 +1118,11 @@ test "formatGfxArch" {
     try std.testing.expect(isNonAmdGfxTarget(METAL_GFX_TARGET));
     try std.testing.expect(isNonAmdGfxTarget(CPU_GFX_TARGET));
     try std.testing.expect(!isNonAmdGfxTarget(100300));
+    try std.testing.expect(isRdna2GfxTarget(100300));
+    try std.testing.expect(!isRdna2GfxTarget(110000));
+    try std.testing.expect(!isRdna2GfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(!isRdna2GfxTarget(METAL_GFX_TARGET));
+    try std.testing.expect(!isRdna2GfxTarget(CPU_GFX_TARGET));
     const vk_gpu: GpuInfo = .{ .dev_idx = 0, .gpu_id = 0, .drm_render_minor = 0, .simd_count = 0, .gfx_target = VULKAN_GFX_TARGET, .simd_per_cu = 0, .max_waves_per_simd = 0, .lds_size_bytes = 32768, .wave_size = 32 };
     const vk_k: KernelDesc = .{ .module_idx = 0, .symbol_ptr = 0, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null, .wavefront_size = 32 };
     try std.testing.expectEqual(@as(u32, 0), maxResidentCtasForKernel(vk_gpu, 32, 0, vk_k));
