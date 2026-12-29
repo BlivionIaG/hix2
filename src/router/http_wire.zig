@@ -187,42 +187,59 @@ pub fn parseResponseHeaders(buf: []const u8) !?ParsedHttpResponse {
     };
 }
 
+/// Incremental HTTP/1.1 chunked transfer-encoding decoder.
+/// Maintains a read cursor so callers feeding a growing raw buffer scan and
+/// copy each byte at most once (O(N) total across fragmented reads).
+pub const ChunkedDecoder = struct {
+    pos: usize = 0,
+    out: std.ArrayList(u8) = .empty,
+    done: bool = false,
+
+    pub fn deinit(self: *ChunkedDecoder, allocator: std.mem.Allocator) void {
+        self.out.deinit(allocator);
+    }
+
+    /// Consumes complete chunks available in `raw[self.pos..]`.
+    /// Returns `true` once the terminating `0\r\n\r\n` chunk has been consumed.
+    pub fn advance(self: *ChunkedDecoder, allocator: std.mem.Allocator, raw: []const u8) !bool {
+        if (self.done) return true;
+        while (true) {
+            const line_end = std.mem.indexOfPos(u8, raw, self.pos, "\r\n") orelse return false;
+            const size_field = raw[self.pos..line_end];
+            const semi = std.mem.indexOfScalar(u8, size_field, ';') orelse size_field.len;
+            const hex = std.mem.trim(u8, size_field[0..semi], " \t");
+            const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.InvalidChunkedEncoding;
+            const data_start = line_end + 2;
+            if (chunk_len == 0) {
+                const end_pos = std.math.add(usize, data_start, 2) catch return error.InvalidChunkedEncoding;
+                if (end_pos > raw.len) return false;
+                self.pos = end_pos;
+                self.done = true;
+                return true;
+            }
+            const payload_end = std.math.add(usize, data_start, chunk_len) catch return error.InvalidChunkedEncoding;
+            const next_pos = std.math.add(usize, payload_end, 2) catch return error.InvalidChunkedEncoding;
+            if (next_pos > raw.len) return false;
+            if (!std.mem.eql(u8, raw[payload_end..next_pos], "\r\n")) {
+                return error.InvalidChunkedEncoding;
+            }
+            try self.out.appendSlice(allocator, raw[data_start..payload_end]);
+            self.pos = next_pos;
+        }
+    }
+
+    pub fn toOwnedSlice(self: *ChunkedDecoder, allocator: std.mem.Allocator) ![]u8 {
+        return try self.out.toOwnedSlice(allocator);
+    }
+};
+
 /// Decodes an HTTP/1.1 chunked transfer-encoded body into a contiguous slice.
 /// Returns `null` if the terminating `0\r\n\r\n` chunk has not yet arrived.
 pub fn tryDecodeChunked(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    var pos: usize = 0;
-    while (true) {
-        const line_end = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse {
-            out.deinit(allocator);
-            return null;
-        };
-        const size_field = raw[pos..line_end];
-        const semi = std.mem.indexOfScalar(u8, size_field, ';') orelse size_field.len;
-        const hex = std.mem.trim(u8, size_field[0..semi], " \t");
-        const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.InvalidChunkedEncoding;
-        pos = line_end + 2;
-        if (chunk_len == 0) {
-            const end_pos = std.math.add(usize, pos, 2) catch return error.InvalidChunkedEncoding;
-            if (end_pos > raw.len) {
-                out.deinit(allocator);
-                return null;
-            }
-            return try out.toOwnedSlice(allocator);
-        }
-        const payload_end = std.math.add(usize, pos, chunk_len) catch return error.InvalidChunkedEncoding;
-        const next_pos = std.math.add(usize, payload_end, 2) catch return error.InvalidChunkedEncoding;
-        if (next_pos > raw.len) {
-            out.deinit(allocator);
-            return null;
-        }
-        try out.appendSlice(allocator, raw[pos..payload_end]);
-        if (!std.mem.eql(u8, raw[payload_end..next_pos], "\r\n")) {
-            return error.InvalidChunkedEncoding;
-        }
-        pos = next_pos;
-    }
+    var dec = ChunkedDecoder{};
+    defer dec.deinit(allocator);
+    if (!try dec.advance(allocator, raw)) return null;
+    return try dec.toOwnedSlice(allocator);
 }
 
 pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -481,6 +498,18 @@ test "parseRequestHeaders, parseResponseHeaders, and tryDecodeChunked" {
     try std.testing.expectEqualStrings("hello world", decoded);
     try std.testing.expect((try tryDecodeChunked(std.testing.allocator, "5\r\nhel")) == null);
     try std.testing.expectError(error.InvalidChunkedEncoding, tryDecodeChunked(std.testing.allocator, "ffffffffffffffff\r\nabc\r\n"));
+
+    const stream = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    var inc = ChunkedDecoder{};
+    defer inc.deinit(std.testing.allocator);
+    var end: usize = 1;
+    while (end < stream.len) : (end += 1) {
+        try std.testing.expect(!(try inc.advance(std.testing.allocator, stream[0..end])));
+    }
+    try std.testing.expect(try inc.advance(std.testing.allocator, stream));
+    const inc_decoded = try inc.toOwnedSlice(std.testing.allocator);
+    defer std.testing.allocator.free(inc_decoded);
+    try std.testing.expectEqualStrings("hello world", inc_decoded);
 
     const h4 = try formatHostPortAlloc(std.testing.allocator, "127.0.0.1", 8001);
     defer std.testing.allocator.free(h4);

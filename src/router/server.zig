@@ -585,6 +585,8 @@ fn readFullHttpRequestWithBudget(
     };
     var tmp: [4096]u8 = undefined;
     var parsed_opt: ?http_wire.ParsedHttpRequest = null;
+    var chunked_dec = http_wire.ChunkedDecoder{};
+    defer chunked_dec.deinit(allocator);
 
     while (true) {
         if (parsed_opt == null) {
@@ -613,7 +615,9 @@ fn readFullHttpRequestWithBudget(
             if (pr.chunked) {
                 const raw_body_len = buf.items.len - pr.header_end;
                 if (raw_body_len > max_body_bytes) return error.BodyTooLarge;
-                if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
+                if (try chunked_dec.advance(allocator, buf.items[pr.header_end..])) {
+                    const decoded = try chunked_dec.toOwnedSlice(allocator);
+                    errdefer allocator.free(decoded);
                     const raw = try buf.toOwnedSlice(allocator);
                     return .{ .raw = raw, .parsed = pr, .body = decoded, .body_owned = true, .reserved_bytes = reserved };
                 }
@@ -669,6 +673,8 @@ fn readFullHttpResponseFrom(
     errdefer buf.deinit(allocator);
     var tmp: [4096]u8 = undefined;
     var parsed_opt: ?http_wire.ParsedHttpResponse = null;
+    var chunked_dec = http_wire.ChunkedDecoder{};
+    defer chunked_dec.deinit(allocator);
 
     while (true) {
         if (parsed_opt == null) {
@@ -683,7 +689,8 @@ fn readFullHttpResponseFrom(
         }
         if (parsed_opt) |pr| {
             if (pr.chunked) {
-                if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
+                if (try chunked_dec.advance(allocator, buf.items[pr.header_end..])) {
+                    const decoded = try chunked_dec.toOwnedSlice(allocator);
                     buf.deinit(allocator);
                     return .{ .status_code = pr.status_code, .body = decoded };
                 }
@@ -710,7 +717,8 @@ fn readFullHttpResponseFrom(
         if (buf.items.len < pr.header_end + cl) return error.UnexpectedEof;
     }
     if (pr.chunked) {
-        if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
+        if (try chunked_dec.advance(allocator, buf.items[pr.header_end..])) {
+            const decoded = try chunked_dec.toOwnedSlice(allocator);
             buf.deinit(allocator);
             return .{ .status_code = pr.status_code, .body = decoded };
         }
@@ -1317,8 +1325,12 @@ pub const RouterServer = struct {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream write failed");
             return;
         };
-        var dummy_headers_sent = false;
-        _ = self.relayRawResponse(client, upstream, false, &dummy_headers_sent) catch {};
+        var headers_sent = false;
+        _ = self.relayRawResponse(client, upstream, false, &headers_sent) catch {
+            if (!headers_sent) {
+                self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream models response failed");
+            }
+        };
     }
 
     fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) pd_registry.PdRouteRequest {
