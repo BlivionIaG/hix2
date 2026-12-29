@@ -687,7 +687,7 @@ pub fn runTestHi2V7(
             const t_opt1 = std.Io.Clock.awake.now(c.io).nanoseconds;
             const us_ref = @as(f64, @floatFromInt(t_ref1 - t_ref0)) / (@as(f64, @floatFromInt(iters)) * 1000.0);
             const us_opt = @as(f64, @floatFromInt(t_opt1 - t_opt0)) / (@as(f64, @floatFromInt(iters)) * 1000.0);
-            try out.print("  [PASS] bm64_bn64 {s:10s}: max_abs={e:.2} untiled={d:.1}us bm64={d:.1}us speedup={d:.2}x\n", .{
+            try out.print("  [PASS] bm64_bn64 {s:<10}: max_abs={e:.2} untiled={d:.1}us bm64={d:.1}us speedup={d:.2}x\n", .{
                 bc.name, err, us_ref, us_opt, us_ref / us_opt,
             });
         }
