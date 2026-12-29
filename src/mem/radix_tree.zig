@@ -1397,28 +1397,27 @@ pub const RadixTree = struct {
                 if (!(n.chunk_cohesive and n.chunk_id == chunk_id)) return 0;
             }
         }
-        // Preflight: when retaining tombstones without a store to evict old owned entries,
-        // confirm enough empty/non-owning slots exist for every `.ram`/`.disk` chunk member.
-        if (tombstones_opt) |tb| {
-            if (store_opt == null) {
-                var need_slots: usize = 0;
-                for (self.nodes.items) |n| {
-                    if (n.alive and n.chunk_cohesive and n.chunk_id == chunk_id and
-                        (n.tier == .ram or n.tier == .disk) and n.offload_slot != vpage.NONE)
-                    {
-                        need_slots += 1;
+        // Preflight: offloaded (.ram/.disk) chunk members require either a store to free
+        // their backing slot or a tombstone table with enough capacity to retain ownership.
+        if (store_opt == null) {
+            var need_slots: usize = 0;
+            for (self.nodes.items) |n| {
+                if (n.alive and n.chunk_cohesive and n.chunk_id == chunk_id and
+                    (n.tier == .ram or n.tier == .disk) and n.offload_slot != vpage.NONE)
+                {
+                    need_slots += 1;
+                }
+            }
+            if (need_slots > 0) {
+                const tb = tombstones_opt orelse return 0;
+                var avail_slots: usize = 0;
+                for (tb.entries) |e| {
+                    if (!e.valid or !e.owns_backing or e.offload_slot == vpage.NONE) {
+                        avail_slots += 1;
+                        if (avail_slots >= need_slots) break;
                     }
                 }
-                if (need_slots > 0) {
-                    var avail_slots: usize = 0;
-                    for (tb.entries) |e| {
-                        if (!e.valid or !e.owns_backing or e.offload_slot == vpage.NONE) {
-                            avail_slots += 1;
-                            if (avail_slots >= need_slots) break;
-                        }
-                    }
-                    if (avail_slots < need_slots) return 0;
-                }
+                if (avail_slots < need_slots) return 0;
             }
         }
         const layers = self.trackedLayers();

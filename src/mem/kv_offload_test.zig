@@ -1352,6 +1352,11 @@ test "Wave F4 regression: non-owning tombstone overwrite preserves owned backing
         try std.testing.expect(tree.nodes.items[nid].alive);
         try std.testing.expectEqual(@as(u32, 55), tree.nodes.items[nid].offload_slot);
         try std.testing.expectEqual(@as(usize, 1), tree.offloaded_ram_blocks);
+        // Also refuses when both store_opt and tombstones_opt are null (cannot leak offload_slot).
+        try std.testing.expectEqual(@as(usize, 0), tree.evictSemanticChunk(&pager, null, 33, null));
+        try std.testing.expect(tree.nodes.items[nid].alive);
+        try std.testing.expectEqual(@as(u32, 55), tree.nodes.items[nid].offload_slot);
+        try std.testing.expectEqual(@as(usize, 1), tree.offloaded_ram_blocks);
     }
 
     // Overflow checks for CentroidIndexMeta.waveBufferCount and DirectZeroCopyEx wide mul.
