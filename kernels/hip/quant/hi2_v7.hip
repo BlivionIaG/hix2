@@ -1614,6 +1614,10 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
     G_CPTR(float) row_sc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
     const bool outer_svh = ((desc->flags & HIX2_HI2V7_FLAG_OUTER_SVH) != 0u);
 
+    const bool draft_lane = (cid == HIX2_HI2V7_CID_DRAFT_U2);
+    const uint32_t slot = (r_wave << 4) + (draft_lane ? (lane & 15u) : (lane >> 1));
+    const bool own_lane = draft_lane ? (lane < 16u) : ((lane & 1u) == 0u);
+
     if (desc->rot_out != 128u) {
         if (sk == 1u) {
             if (valid) {
@@ -1626,14 +1630,14 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
             return;
         }
         __shared__ float s_no_ur[4][128];
-        if (active_k && (lane & 1u) == 0u) {
-            s_no_ur[k_wave][(r_wave << 4) + (lane >> 1)] = valid ? acc : 0.0f;
+        if (active_k && own_lane) {
+            s_no_ur[k_wave][slot] = valid ? acc : 0.0f;
         }
         __syncthreads();
-        if (k_wave == 0u && (lane & 1u) == 0u && r < r_total) {
-            float sum = s_no_ur[0][(r_wave << 4) + (lane >> 1)];
-            if (sk >= 2u) sum += s_no_ur[1][(r_wave << 4) + (lane >> 1)];
-            if (sk >= 4u) sum += s_no_ur[2][(r_wave << 4) + (lane >> 1)] + s_no_ur[3][(r_wave << 4) + (lane >> 1)];
+        if (k_wave == 0u && own_lane && r < r_total) {
+            float sum = s_no_ur[0][slot];
+            if (sk >= 2u) sum += s_no_ur[1][slot];
+            if (sk >= 4u) sum += s_no_ur[2][slot] + s_no_ur[3][slot];
             float rscale = v7_qad_scale_mult(desc, r);
             if (apply_row_scale) rscale *= (row_sc != nullptr) ? row_sc[r] : 1.0f;
             float val = sum * (x_sc[pid] * rscale);
@@ -1644,8 +1648,8 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
     }
 
     __shared__ float s_buf[4][128];
-    if (active_k && (lane & 1u) == 0u) {
-        s_buf[k_wave][(r_wave << 4) + (lane >> 1)] = valid ? acc : 0.0f;
+    if (active_k && own_lane) {
+        s_buf[k_wave][slot] = valid ? acc : 0.0f;
     }
     __syncthreads();
 
