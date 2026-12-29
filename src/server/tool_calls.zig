@@ -1118,7 +1118,7 @@ fn jsonValueMatchesSchema(val: std.json.Value, schema_type: ParamSchemaType) boo
 /// Scans all `<tool_call>...</tool_call>` blocks even when prose appears between/after them
 /// (matching `qwen4_detector.py::_CALL_RE.finditer`).
 fn parseQwenXmlFallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
-    return parseQwenXmlFallibleWithSchemas(allocator, req_id, raw, &.{});
+    return parseQwenXmlFallibleWithSchemas(allocator, req_id, raw, &.{}, false);
 }
 
 fn parseQwenXmlFallibleWithSchemas(
@@ -1126,6 +1126,7 @@ fn parseQwenXmlFallibleWithSchemas(
     req_id: u64,
     raw: []const u8,
     schemas: []const ToolSchema,
+    allow_python_literals: bool,
 ) !ParsedOutput {
     const first = std.mem.indexOf(u8, raw, qwen_tool_open) orelse return emptyParsedOutput(allocator, raw);
     var content_buf = std.ArrayList(u8).empty;
@@ -1208,7 +1209,7 @@ fn parseQwenXmlFallibleWithSchemas(
                 try appendJsonString(allocator, &args_json, p_name, false);
                 try args_json.append(allocator, ':');
                 const p_schema = lookupParamSchemaType(schemas, fn_name, p_name);
-                try appendTypedJsonParamWithSchema(allocator, &args_json, val, false, p_schema);
+                try appendTypedJsonParamWithOpts(allocator, &args_json, val, false, p_schema, allow_python_literals);
             }
             if (!saw_func_close or param_err) {
                 scan = open_idx + qwen_tool_open.len;
@@ -1292,16 +1293,6 @@ fn parseQwenXmlFallibleWithSchemas(
 /// fall back to quoting as a string. Plain scalar strings are never altered.
 fn appendTypedJsonParam(allocator: std.mem.Allocator, out: *std.ArrayList(u8), val: []const u8, force_string: bool) !void {
     return appendTypedJsonParamWithOpts(allocator, out, val, force_string, .unknown, false);
-}
-
-fn appendTypedJsonParamWithSchema(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    val: []const u8,
-    force_string: bool,
-    schema_type: ParamSchemaType,
-) !void {
-    return appendTypedJsonParamWithOpts(allocator, out, val, force_string, schema_type, true);
 }
 
 fn appendTypedJsonParamWithOpts(
@@ -1783,7 +1774,7 @@ pub fn parseOutputForTemplateWithSchemas(
 ) !ParsedOutput {
     return switch (Protocol.fromTemplate(tpl)) {
         .mistral5 => mistral5_tools.parseOutput(allocator, req_id, raw),
-        .qwen_xml => parseQwenXmlFallibleWithSchemas(allocator, req_id, raw, schemas) catch |err| switch (err) {
+        .qwen_xml => parseQwenXmlFallibleWithSchemas(allocator, req_id, raw, schemas, tpl == .qwen4) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => emptyParsedOutput(allocator, raw),
         },
@@ -2245,7 +2236,7 @@ pub const NativeStream = struct {
                             if (val.len > 0 and val[val.len - 1] == '\n') val = val[0 .. val.len - 1];
                             var frag = std.ArrayList(u8).empty;
                             defer frag.deinit(allocator);
-                            try appendTypedJsonParamWithSchema(allocator, &frag, val, false, p_schema);
+                            try appendTypedJsonParamWithOpts(allocator, &frag, val, false, p_schema, self.tpl == .qwen4);
                             try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
                             self.inc_open_str = false;
                             self.inc_cursor += ci + qwen_param_close.len;
@@ -2255,14 +2246,14 @@ pub const NativeStream = struct {
                         if (final) {
                             var frag = std.ArrayList(u8).empty;
                             defer frag.deinit(allocator);
-                            try appendTypedJsonParamWithSchema(allocator, &frag, rem, false, p_schema);
+                            try appendTypedJsonParamWithOpts(allocator, &frag, rem, false, p_schema, self.tpl == .qwen4);
                             try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
                             self.inc_open_str = false;
                             self.inc_cursor = raw.len;
                             return;
                         }
                         // Decide whether this parameter can be a typed JSON value (`{`, `[`, `"`, number, bool, null)
-                        // or Python literal (`True`, `False`, `None`). Schema `"string"` streams directly as string.
+                        // or (for Qwen4 only) Python literal (`True`, `False`, `None`). Schema `"string"` streams directly as string.
                         const trimmed_left = std.mem.trimStart(u8, rem, " \t\r\n");
                         if (trimmed_left.len == 0) return;
                         const c0 = trimmed_left[0];
@@ -2273,14 +2264,15 @@ pub const NativeStream = struct {
                             std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n").len > 0 and
                             !std.mem.startsWith(u8, qwen_param_close, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n")) and
                             !std.mem.startsWith(u8, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n"), qwen_param_close));
+                        const allow_py = (self.tpl == .qwen4);
                         const could_be_json_val = if (p_schema == .string) false else switch (c0) {
                             '{', '[', '"', '-', '0'...'9' => true,
                             't' => !kw_has_more and (std.mem.startsWith(u8, "true", kw_slice) or std.mem.eql(u8, kw_slice, "true")),
-                            'T' => !kw_has_more and (std.mem.startsWith(u8, "True", kw_slice) or std.mem.eql(u8, kw_slice, "True")),
+                            'T' => allow_py and !kw_has_more and (std.mem.startsWith(u8, "True", kw_slice) or std.mem.eql(u8, kw_slice, "True")),
                             'f' => !kw_has_more and (std.mem.startsWith(u8, "false", kw_slice) or std.mem.eql(u8, kw_slice, "false")),
-                            'F' => !kw_has_more and (std.mem.startsWith(u8, "False", kw_slice) or std.mem.eql(u8, kw_slice, "False")),
+                            'F' => allow_py and !kw_has_more and (std.mem.startsWith(u8, "False", kw_slice) or std.mem.eql(u8, kw_slice, "False")),
                             'n' => !kw_has_more and (std.mem.startsWith(u8, "null", kw_slice) or std.mem.eql(u8, kw_slice, "null")),
-                            'N' => !kw_has_more and (std.mem.startsWith(u8, "None", kw_slice) or std.mem.eql(u8, kw_slice, "None")),
+                            'N' => allow_py and !kw_has_more and (std.mem.startsWith(u8, "None", kw_slice) or std.mem.eql(u8, kw_slice, "None")),
                             else => false,
                         };
                         if (could_be_json_val) return;
@@ -3682,6 +3674,14 @@ test "qwen4 BFCL schema-aware param decoding, Python literals, string preservati
             defer expected.deinit(allocator);
             try appendJsonString(allocator, &expected, c, false);
             try std.testing.expectEqualStrings(expected.items, out.items);
+        }
+        // Legacy Qwen XML templates (.chatml, .lfm3) must also keep Python literals as strings.
+        for ([_]ChatTemplate{ .chatml, .lfm3 }) |legacy_tpl| {
+            const raw_legacy = "<tool_call>\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\n['x']\n</parameter>\n</function>\n</tool_call>";
+            var out_legacy = try parseOutputForTemplateWithSchemas(allocator, legacy_tpl, 20, raw_legacy, &.{});
+            defer out_legacy.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 1), out_legacy.calls.len);
+            try std.testing.expectEqualStrings("{\"a\":\"True\",\"b\":\"['x']\"}", out_legacy.calls[0].arguments);
         }
     }
 }
