@@ -899,29 +899,24 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
         hix2_qwen4_gdn_step_row_f32(s2, j2, hlane, v_row, y_row, k4, q4, decay, beta);
         hix2_qwen4_gdn_step_row_f32(s3, j3, hlane, v_row, y_row, k4, q4, decay, beta);
         if constexpr (Banked) {
-            const uint32_t dst_bank = (base_bank + t) % num_banks;
-            G_PTR(float) dst_b = reinterpret_cast<G_PTR(float)>(state_bank_vas[dst_bank]) + hv_off;
-            G_PTR(f32x4) d0 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j0) * 128u) + hlane;
-            G_PTR(f32x4) d1 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j1) * 128u) + hlane;
-            G_PTR(f32x4) d2 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j2) * 128u) + hlane;
-            G_PTR(f32x4) d3 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j3) * 128u) + hlane;
-            gdn_store_f32x4<NtState>(d0, s0);
-            gdn_store_f32x4<NtState>(d1, s1);
-            gdn_store_f32x4<NtState>(d2, s2);
-            gdn_store_f32x4<NtState>(d3, s3);
+            if (m_b > 1u) {
+                const uint32_t dst_bank = (base_bank + t) % num_banks;
+                G_PTR(float) dst_b = reinterpret_cast<G_PTR(float)>(state_bank_vas[dst_bank]) + hv_off;
+                G_PTR(f32x4) d0 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j0) * 128u) + hlane;
+                G_PTR(f32x4) d1 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j1) * 128u) + hlane;
+                G_PTR(f32x4) d2 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j2) * 128u) + hlane;
+                G_PTR(f32x4) d3 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j3) * 128u) + hlane;
+                gdn_store_f32x4<NtState>(d0, s0);
+                gdn_store_f32x4<NtState>(d1, s1);
+                gdn_store_f32x4<NtState>(d2, s2);
+                gdn_store_f32x4<NtState>(d3, s3);
+            }
         }
         if (t + 1u < m_b) __syncthreads();
     }
 
-    if constexpr (!Banked) {
-        if (do_update) {
-            gdn_store_f32x4<NtState>(p0, s0);
-            gdn_store_f32x4<NtState>(p1, s1);
-            gdn_store_f32x4<NtState>(p2, s2);
-            gdn_store_f32x4<NtState>(p3, s3);
-        }
-    }
-
+    // Fence only y_raw before arrival so norm_gate_fwht does not stall waiting
+    // on the 1 MiB state writeback across all CTAs.
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
     if (tid == 0u) {
@@ -938,6 +933,27 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
         s_is_last = last ? 1u : 0u;
     }
     __syncthreads();
+    if constexpr (Banked) {
+        if (m_b == 1u) {
+            const uint32_t dst_bank = base_bank % num_banks;
+            G_PTR(float) dst_b = reinterpret_cast<G_PTR(float)>(state_bank_vas[dst_bank]) + hv_off;
+            G_PTR(f32x4) d0 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j0) * 128u) + hlane;
+            G_PTR(f32x4) d1 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j1) * 128u) + hlane;
+            G_PTR(f32x4) d2 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j2) * 128u) + hlane;
+            G_PTR(f32x4) d3 = reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j3) * 128u) + hlane;
+            gdn_store_f32x4<NtState>(d0, s0);
+            gdn_store_f32x4<NtState>(d1, s1);
+            gdn_store_f32x4<NtState>(d2, s2);
+            gdn_store_f32x4<NtState>(d3, s3);
+        }
+    } else {
+        if (do_update) {
+            gdn_store_f32x4<NtState>(p0, s0);
+            gdn_store_f32x4<NtState>(p1, s1);
+            gdn_store_f32x4<NtState>(p2, s2);
+            gdn_store_f32x4<NtState>(p3, s3);
+        }
+    }
     if (s_is_last == 0u) return;
 
 #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
