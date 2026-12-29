@@ -387,7 +387,9 @@ pub const SmartSpecController = struct {
 
         // Optional probe when sitting at 0 due to low acceptance (disabled when probe_interval == 0).
         const bypass_cap: u32 = if (self.cfg.is_sparse_moe) 7 else 2;
-        if (optimal_k == 0 and cap_k > 0 and batch_size <= bypass_cap and self.cfg.probe_interval > 0) {
+        if (optimal_k == 0 and cap_k > 0 and batch_size <= bypass_cap and self.cfg.probe_interval > 0 and
+            self.withinSlo(1, batch_size))
+        {
             self.cooldown_steps +|= 1;
             if (self.cooldown_steps >= @max(self.min_hold_steps, self.cfg.probe_interval)) {
                 self.cooldown_steps = 0;
@@ -422,11 +424,17 @@ pub const SmartSpecController = struct {
             chosen = optimal_k;
         } else if (optimal_k > self.last_active_k) {
             const cur_g = self.goodputForK(self.last_active_k, batch_size);
+            const unprofitable = self.last_active_k > 0 and cur_g < min_spd;
             if (self.steps_since_change < self.min_hold_steps or
                 opt.best_goodput < cur_g * (1.0 + up_margin))
             {
-                chosen = self.last_active_k;
-                held = true;
+                if (unprofitable) {
+                    // Shed unprofitable depth to 0 immediately without bypassing upward hold timing.
+                    chosen = 0;
+                } else {
+                    chosen = self.last_active_k;
+                    held = true;
+                }
             }
         } else if (optimal_k < self.last_active_k) {
             const cur_g = self.goodputForK(self.last_active_k, batch_size);
@@ -857,4 +865,49 @@ test "SmartSpecController avoids oscillation on noisy traces and is strictly det
     }, 5);
     try std.testing.expectEqual(snap_acc, c1.ema_accept);
     try std.testing.expectEqual(snap_ratio, c1.ema_draft_cost_ratio);
+}
+
+test "SmartSpecController blocks over-SLO probes and sheds unprofitable depth during upward hold" {
+    // Depth 1 costs 1.14x (11.4 ms > 11.0 ms budget) so probes must stay blocked.
+    var slo_probe = SmartSpecController.init(.{
+        .max_draft = 7,
+        .initial_ema_accept = 0.72,
+        .initial_draft_cost_ratio = 0.08,
+        .verify_overhead_per_tok = 0.06,
+        .initial_verify_ms = 10.0,
+        .slo_itl_budget_ms = 11.0,
+        .probe_interval = 4,
+    });
+    for (0..10) |_| {
+        const dec = slo_probe.selectStepDepth(1);
+        try std.testing.expectEqual(@as(u32, 0), dec.active_k);
+        try std.testing.expect(!dec.is_probe);
+    }
+
+    // Parallel drafter starts capped at k=1; when draft cost spikes so k=1 is unprofitable
+    // (< min_speedup) while k=7 is profitable, shed to 0 immediately instead of holding k=1,
+    // and still honor min_hold_steps before ramping up.
+    var up_hold = SmartSpecController.init(.{
+        .max_draft = 7,
+        .initial_ema_accept = 0.90,
+        .initial_draft_cost_ratio = 0.05,
+        .cost_decay = 0.0,
+        .verify_overhead_per_tok = 0.06,
+        .parallel_draft = true,
+        .moesd_cap_override = 1,
+    });
+    try std.testing.expectEqual(@as(u32, 1), up_hold.selectStepDepth(1).active_k);
+    up_hold.observeStepCosts(0.85, 1.0); // k=1 goodput = 1.9 / 1.91 < 1.05; k=7 still profitable
+    up_hold.cfg.moesd_cap_override = null;
+    const shed = up_hold.selectStepDepth(1);
+    try std.testing.expectEqual(@as(u32, 0), shed.active_k);
+    try std.testing.expect(!shed.held_by_hysteresis);
+    try std.testing.expect(shed.optimal_k > 1);
+    // Upward ramp to optimal_k remains held for min_hold_steps.
+    for (0..MIN_SMARTSPEC_HOLD_STEPS) |_| {
+        const dh = up_hold.selectStepDepth(1);
+        try std.testing.expectEqual(@as(u32, 0), dh.active_k);
+        try std.testing.expect(dh.held_by_hysteresis);
+    }
+    try std.testing.expectEqual(shed.optimal_k, up_hold.selectStepDepth(1).active_k);
 }
