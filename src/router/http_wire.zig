@@ -267,7 +267,7 @@ pub const PromptHints = struct {
 fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool) void {
     switch (val) {
         .string => |s| {
-            text_bytes.* +%= s.len;
+            text_bytes.* +|= s.len;
             const take = @min(s.len, 256);
             hasher.update(s[0..take]);
         },
@@ -295,6 +295,27 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
             }
             if (obj.get("content")) |cnt| {
                 updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision);
+            }
+            if (obj.get("reasoning_content")) |rc| {
+                updatePrefixHashAndBytes(rc, hasher, text_bytes, requires_vision);
+            }
+            if (obj.get("reasoning")) |rn| {
+                updatePrefixHashAndBytes(rn, hasher, text_bytes, requires_vision);
+            }
+            if (obj.get("thinking")) |th| {
+                updatePrefixHashAndBytes(th, hasher, text_bytes, requires_vision);
+            }
+            if (obj.get("tool_calls")) |tc| {
+                text_bytes.* +|= jsonValueByteLen(tc);
+            }
+            if (obj.get("function_call")) |fc| {
+                text_bytes.* +|= jsonValueByteLen(fc);
+            }
+            if (obj.get("arguments")) |args| {
+                text_bytes.* +|= jsonValueByteLen(args);
+            }
+            if (obj.get("output")) |out_val| {
+                text_bytes.* +|= jsonValueByteLen(out_val);
             }
         },
         else => {},
@@ -649,6 +670,18 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
         "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"out\",\"schema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}}}}",
     );
     try std.testing.expect(with_text_fmt.estimated_prompt_tokens > no_tools.estimated_prompt_tokens + 20);
+
+    const with_tool_history = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"thinking through multiple hypotheses carefully before calling tools\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/very/long/path/to/some/module/file.zig\\\",\\\"start_line\\\":1,\\\"end_line\\\":200}\"}}]}]}",
+    );
+    try std.testing.expect(with_tool_history.estimated_prompt_tokens > no_tools.estimated_prompt_tokens + 40);
+
+    const with_resp_tool = extractPromptHints(
+        alloc,
+        "{\"input\":[{\"type\":\"message\",\"content\":\"hi\"},{\"type\":\"function_call\",\"name\":\"search\",\"arguments\":\"{\\\"query\\\":\\\"distributed prefill decode disaggregation\\\"}\"},{\"type\":\"function_call_output\",\"output\":\"result payload with many detailed tokens for routing estimation\"}]}",
+    );
+    try std.testing.expect(with_resp_tool.estimated_prompt_tokens > no_tools.estimated_prompt_tokens + 25);
 
     const stripped = (try stripPromptCacheKeyAlloc(alloc, "{\"model\":\"q\",\"prompt_cache_key\":\"sess-1\",\"messages\":[]}")).?;
     defer alloc.free(stripped);

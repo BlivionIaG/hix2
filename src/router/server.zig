@@ -448,6 +448,105 @@ const UpstreamConn = if (builtin.os.tag == .windows) struct {
     }
 };
 
+fn lookupHostBounded(
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    deadline_ms: u64,
+    out_addrs: *[16]std.Io.net.IpAddress,
+) !usize {
+    if (deadline_ms == 0) {
+        const hn = try std.Io.net.HostName.init(host);
+        var qbuf: [16]std.Io.net.HostName.LookupResult = undefined;
+        var q = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&qbuf);
+        try hn.lookup(io, &q, .{ .port = port });
+        var count: usize = 0;
+        while (q.getOne(io)) |item| {
+            switch (item) {
+                .address => |cand| {
+                    if (count < out_addrs.len) {
+                        out_addrs[count] = cand;
+                        count += 1;
+                    }
+                },
+                .canonical_name => {},
+            }
+        } else |_| {}
+        return count;
+    }
+
+    if (nowMonotonicMs() >= deadline_ms) return error.ConnectTimeout;
+    if (host.len > 255) return error.NameTooLong;
+
+    const LookupState = struct {
+        io: std.Io,
+        host_buf: [256]u8 = undefined,
+        host_len: usize = 0,
+        port: u16,
+        addrs: [16]std.Io.net.IpAddress = undefined,
+        count: usize = 0,
+        err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
+        refs: std.atomic.Value(u8) = .init(2),
+
+        fn release(st: *@This()) void {
+            if (st.refs.fetchSub(1, .acq_rel) == 1) {
+                std.heap.page_allocator.destroy(st);
+            }
+        }
+
+        fn run(st: *@This()) void {
+            defer {
+                st.done.store(true, .release);
+                st.release();
+            }
+            const hn = std.Io.net.HostName.init(st.host_buf[0..st.host_len]) catch |e| {
+                st.err = e;
+                return;
+            };
+            var qbuf: [16]std.Io.net.HostName.LookupResult = undefined;
+            var q = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&qbuf);
+            hn.lookup(st.io, &q, .{ .port = st.port }) catch |e| {
+                st.err = e;
+                return;
+            };
+            while (q.getOne(st.io)) |item| {
+                switch (item) {
+                    .address => |cand| {
+                        if (st.count < st.addrs.len) {
+                            st.addrs[st.count] = cand;
+                            st.count += 1;
+                        }
+                    },
+                    .canonical_name => {},
+                }
+            } else |_| {}
+        }
+    };
+
+    const st = try std.heap.page_allocator.create(LookupState);
+    st.* = .{ .io = io, .port = port };
+    @memcpy(st.host_buf[0..host.len], host);
+    st.host_len = host.len;
+    defer st.release();
+
+    const thr = std.Thread.spawn(.{}, LookupState.run, .{st}) catch |err| {
+        st.release();
+        return err;
+    };
+    thr.detach();
+
+    while (!st.done.load(.acquire)) {
+        const now = nowMonotonicMs();
+        if (now >= deadline_ms) return error.ConnectTimeout;
+        const step_ms: u64 = @min(@as(u64, 5), deadline_ms - now);
+        std.Io.sleep(io, .fromMilliseconds(@intCast(@max(@as(u64, 1), step_ms))), .awake) catch return error.ConnectTimeout;
+    }
+    if (st.err) |e| return e;
+    @memcpy(out_addrs[0..st.count], st.addrs[0..st.count]);
+    return st.count;
+}
+
 fn connectUpstreamTimeout(
     io: std.Io,
     host: []const u8,
@@ -456,36 +555,35 @@ fn connectUpstreamTimeout(
     io_timeout_ms: u32,
 ) !UpstreamConn {
     const resolved_host = if (std.ascii.eqlIgnoreCase(host, "localhost")) "127.0.0.1" else host;
+    const deadline_ms: u64 = if (connect_timeout_ms > 0) nowMonotonicMs() + connect_timeout_ms else 0;
     const conn: UpstreamConn = blk: {
         const addr = std.Io.net.IpAddress.parse(resolved_host, port) catch {
-            const hn = try std.Io.net.HostName.init(host);
-            var qbuf: [16]std.Io.net.HostName.LookupResult = undefined;
-            var q = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&qbuf);
-            try hn.lookup(io, &q, .{ .port = port });
+            var addrs: [16]std.Io.net.IpAddress = undefined;
+            const n_addrs = try lookupHostBounded(io, host, port, deadline_ms, &addrs);
             var last_err: anyerror = error.ConnectFailed;
-            while (q.getOne(io)) |item| {
-                switch (item) {
-                    .address => |cand| {
-                        if (comptime builtin.os.tag == .windows) {
-                            const s = WinSock.connectIpTimeout(cand, connect_timeout_ms) catch |err| {
-                                last_err = err;
-                                continue;
-                            };
-                            break :blk .{ .sock = s };
-                        } else {
-                            const st = (if (connect_timeout_ms > 0)
-                                connectIpWithTimeoutPosix(cand, connect_timeout_ms)
-                            else
-                                cand.connect(io, .{ .mode = .stream })) catch |err| {
-                                last_err = err;
-                                continue;
-                            };
-                            break :blk .{ .stream = st };
-                        }
-                    },
-                    .canonical_name => {},
+            for (addrs[0..n_addrs]) |cand| {
+                const rem_ms: u32 = if (deadline_ms > 0) rem_blk: {
+                    const now = nowMonotonicMs();
+                    if (now >= deadline_ms) return error.ConnectTimeout;
+                    break :rem_blk @intCast(@min(deadline_ms - now, @as(u64, std.math.maxInt(u32))));
+                } else 0;
+                if (comptime builtin.os.tag == .windows) {
+                    const s = WinSock.connectIpTimeout(cand, rem_ms) catch |err| {
+                        last_err = err;
+                        continue;
+                    };
+                    break :blk .{ .sock = s };
+                } else {
+                    const st = (if (rem_ms > 0)
+                        connectIpWithTimeoutPosix(cand, rem_ms)
+                    else
+                        cand.connect(io, .{ .mode = .stream })) catch |err| {
+                        last_err = err;
+                        continue;
+                    };
+                    break :blk .{ .stream = st };
                 }
-            } else |_| {}
+            }
             return last_err;
         };
         if (comptime builtin.os.tag == .windows) {
@@ -2264,4 +2362,15 @@ test "putBoundedAffinity enforces max_affinity_entries with FIFO eviction" {
     try std.testing.expectEqual(@as(usize, 2), map.count());
     try std.testing.expectEqual(@as(?u32, 4), map.get(20));
     try std.testing.expectEqual(@as(?u32, 3), map.get(30));
+}
+
+test "lookupHostBounded enforces expired deadline without blocking" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var addrs: [16]std.Io.net.IpAddress = undefined;
+    const expired = nowMonotonicMs();
+    try std.testing.expectError(
+        error.ConnectTimeout,
+        lookupHostBounded(threaded.io(), "example.invalid", 80, expired, &addrs),
+    );
 }
