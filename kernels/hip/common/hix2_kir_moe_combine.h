@@ -52,8 +52,8 @@ __device__ __forceinline__ float shared_gate_sigmoid_256(
 }
 
 template <bool IsEP>
-__device__ __forceinline__ void combine_u4_chunk(
-    G_CPTR(uint4) sh4,
+__device__ __forceinline__ void combine_u4_chunk_sv(
+    uint4 sv,
     G_CPTR(uint4) rt4,
     const float* s_rw,
     const uint32_t* s_owned,
@@ -62,7 +62,6 @@ __device__ __forceinline__ void combine_u4_chunk(
     uint32_t idx,
     float sg,
     float (&acc)[8]) {
-    const uint4 sv = sh4[idx];
     const uint32_t sw[4] = { sv.x, sv.y, sv.z, sv.w };
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -87,6 +86,20 @@ __device__ __forceinline__ void combine_u4_chunk(
             acc[2 * j + 1] += w * b;
         }
     }
+}
+
+template <bool IsEP>
+__device__ __forceinline__ void combine_u4_chunk(
+    G_CPTR(uint4) sh4,
+    G_CPTR(uint4) rt4,
+    const float* s_rw,
+    const uint32_t* s_owned,
+    uint32_t K,
+    uint32_t nv4,
+    uint32_t idx,
+    float sg,
+    float (&acc)[8]) {
+    combine_u4_chunk_sv<IsEP>(sh4[idx], rt4, s_rw, s_owned, K, nv4, idx, sg, acc);
 }
 
 template <bool TrackSq>
@@ -150,8 +163,6 @@ __device__ __forceinline__ void moe_combine_impl(
 
     G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(t) * H;
     G_CPTR(uint16_t) sg_w = reinterpret_cast<G_CPTR(uint16_t)>(shared_gate_w_va);
-    const float sg = shared_gate_sigmoid_256(x_row, sg_w, H, tid, lds_red);
-
     G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(routed_outs_va) + static_cast<uint64_t>(t) * K * H;
     G_CPTR(uint16_t) shared = reinterpret_cast<G_CPTR(uint16_t)>(shared_out_va) + static_cast<uint64_t>(t) * H;
     const bool has_rw = (router_wts_va != 0ull);
@@ -159,6 +170,53 @@ __device__ __forceinline__ void moe_combine_impl(
     G_CPTR(uint32_t) rids = (IsEP && router_ids_va != 0ull)
         ? (reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va) + static_cast<uint64_t>(t) * K)
         : nullptr;
+
+    if constexpr (!IsUnrot && !IsHC) {
+        if ((H & 7u) == 0u && K <= 16u && ((routed_outs_va | shared_out_va | out_va) & 15ull) == 0ull) {
+            __shared__ float s_rw[16];
+            __shared__ uint32_t s_owned[IsEP ? 16 : 1];
+            const uint32_t lane = tid & (HIX2_WAVE_SIZE - 1u);
+            const uint32_t wave = tid >> 5;
+            if (tid < K) {
+                s_rw[tid] = has_rw ? rw[tid] : 1.0f;
+                if constexpr (IsEP) {
+                    if (rids != nullptr) {
+                        const uint32_t eid = rids[tid] % emod;
+                        s_owned[tid] = ((ep_w == 1u) || ((eid % ep_w) == ep_r)) ? 1u : 0u;
+                    } else {
+                        s_owned[tid] = 1u;
+                    }
+                }
+            }
+            const float sg_dot = hix2_wave_sum_f32(shared_gate_dot_256(x_row, sg_w, H, tid));
+            if (lane == 0u) lds_red[wave] = sg_dot;
+            const uint32_t nv4 = H >> 3;
+            G_CPTR(uint4) sh4 = reinterpret_cast<G_CPTR(uint4)>(shared);
+            G_CPTR(uint4) rt4 = reinterpret_cast<G_CPTR(uint4)>(routed);
+            G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(
+                reinterpret_cast<G_PTR(uint16_t)>(out_va) + static_cast<uint64_t>(t) * H);
+            uint4 sh_pre = make_uint4(0u, 0u, 0u, 0u);
+            if (tid < nv4) sh_pre = sh4[tid];
+            __syncthreads();
+            float sg_sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sg_sum += lds_red[w];
+            constexpr float kLog2E = 1.4426950408889634f;
+            const float sg = 1.0f / (1.0f + hw_exp2_f32(-sg_sum * kLog2E));
+            for (uint32_t p = tid; p < nv4; p += 256u) {
+                float acc[8];
+                combine_u4_chunk_sv<IsEP>((p == tid) ? sh_pre : sh4[p], rt4, s_rw, s_owned, K, nv4, p, sg, acc);
+                out4[p] = make_uint4(
+                    hix2_pack_h2_bits(acc[0], acc[1]),
+                    hix2_pack_h2_bits(acc[2], acc[3]),
+                    hix2_pack_h2_bits(acc[4], acc[5]),
+                    hix2_pack_h2_bits(acc[6], acc[7]));
+            }
+            return;
+        }
+    }
+
+    const float sg = shared_gate_sigmoid_256(x_row, sg_w, H, tid, lds_red);
 
     if constexpr (IsUnrot) {
         __shared__ float s_rw[16];
