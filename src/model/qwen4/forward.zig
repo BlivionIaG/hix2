@@ -3378,10 +3378,47 @@ fn submitRoutedMoeHi2V7Grouped(
     }
 
     // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization (no separate mtp_swiglu launch).
+    // On Metal with K=512, fuse SwiGLU+FWHT+quant directly into w2 unrot128 (zero launch + zero barrier + zero x_i8 DRAM round-trip).
+    const w2_fwht_fused_ok: bool = blk_w2f: {
+        if (!rk.k.is_metal or inter != 512 or (H & 127) != 0 or kv7.moe_gemv_pair_fwht_unrot128 == null) break :blk_w2f false;
+        for (e2_list) |m2| {
+            if (m2.desc_va == 0) continue;
+            if ((m2.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m2.blk_k != 0 or m2.k_out != 0 or
+                m2.rot_in > 128 or m2.rot_out != 128 or m2.inv_col_scale_va != 0) break :blk_w2f false;
+            const c = m2.uniform_cid;
+            if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_w2f false;
+        }
+        break :blk_w2f true;
+    };
     if (sh_state) |ss| {
         if (ss.* != .done and ss.* != .gate_up_mm_main) {
             try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
         }
+    }
+    if (w2_fwht_fused_ok) {
+        const w2f_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
+            .x_i8_va = 0,
+            .x_sc_va = 0,
+            .x_raw_va = rk.scratch.gu.va,
+            .expert_tbl_va = lw.moe.v7_w2_tbl.va,
+            .router_ids_va = rids_va,
+            .out_va = r_out_va,
+            .pairs = pairs,
+            .x_src_div = 1,
+            .out_stride = H,
+            .x_stride = inter,
+            .x_raw_stride = 2 * inter,
+            .expert_mod = n_exp,
+            .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
+            .pad0 = 0,
+        };
+        try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_fwht_unrot128.?, .{ H / 128, pairs, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&w2f_args), null, q_pipe);
+        if (sh_state) |ss| {
+            if (ss.* != .done and ss.* != .gate_up_mm_main) {
+                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+            }
+        }
+        return;
     }
     const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
         .x_va = rk.scratch.gu.va,
