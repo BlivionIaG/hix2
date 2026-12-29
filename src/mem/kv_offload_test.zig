@@ -678,6 +678,12 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     try ring.completeWriteback(2);
     try std.testing.expect(ring.lookupReverse(2).?.dirty);
     try std.testing.expectError(error.DirtyVictimRequiresWriteback, ring.admitOrRecall(1, 0x100000, 0x200000, .bulk));
+    // Aborting a failed writeback clears wb_in_progress while preserving dirty for retry.
+    _ = try ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk);
+    try std.testing.expectError(error.WritebackInProgress, ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk));
+    try ring.abortWriteback(2);
+    try std.testing.expectError(error.WritebackNotStarted, ring.abortWriteback(2));
+    try std.testing.expect(ring.lookupReverse(2).?.dirty);
     // Fresh writeback with no intervening write clears dirty cleanly.
     _ = try ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk);
     try ring.completeWriteback(2);

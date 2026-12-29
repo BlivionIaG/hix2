@@ -444,6 +444,17 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             }
         }
 
+        /// Rolls back a started writeback after DMA submission failure, clearing
+        /// `wb_in_progress` while preserving `dirty` so a later writeback can retry.
+        pub fn abortWriteback(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            if (!e.wb_in_progress) return error.WritebackNotStarted;
+            e.wb_in_progress = false;
+            e.wb_inflight_gen = 0;
+        }
+
         /// Marks a pending HBM admission complete once its `SDMA0` H2D copy has succeeded.
         pub fn completeAdmit(self: *Self, logical_page: u32) !void {
             if (logical_page >= self.logical_page_count) return error.OutOfBounds;
