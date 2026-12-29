@@ -4414,35 +4414,49 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
         uint32_t buf = 0u;
         const bool b_in_nrt = (rt < n_rt);
         const bool is_c10_hi = (n_words > 32u && 32u + lane < n_words);
+        auto issue_b_raw = [&](uint32_t kt_req, uint32_t& o_lo, uint32_t& o_hi) __attribute__((always_inline)) {
+            o_lo = 0u; o_hi = 0u;
+            if (b_in_nrt && kt_req < n_kt) {
+                if (kind == 1) {
+                    o_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_req, rt, n_rt, lane);
+                    if (is_c10_hi) {
+                        o_hi = hix2_kir::kir_load_u32_nt_view(codes + (is_soa ? (static_cast<size_t>(kt_req) * n_words + 32u + lane) * n_rt + rt : (static_cast<size_t>(kt_req) * n_rt + rt) * n_words + 32u + lane), view, use_slc);
+                    }
+                } else if (kind == 2) {
+                    o_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_req, rt, n_rt, lane);
+                }
+            }
+        };
+
+        // 2-stage raw-code prefetch (cw = stage p+1, nw = stage p+2) keeps 2 coded tiles in flight.
+        uint32_t cw_lo = 0u, cw_hi = 0u;
+        if ((kind == 1 || kind == 2) && n_kt_pairs > 1u) {
+            issue_b_raw(2u + wm, cw_lo, cw_hi);
+        }
         #pragma unroll 1
         for (uint32_t p = 0u; p + 1u < n_kt_pairs; ++p) {
             const uint32_t nxt = buf ^ 1u;
             const uint32_t kt_n = (p + 1u) << 1;
             const uint32_t kt_b = kt_n + wm;
 
-            // 1. Issue global prefetches for stage (p+1) into registers BEFORE WMMAs.
+            // 1. Issue global prefetches: pa (p+1), nw (p+2 for coded kinds), pb_p8 (p+1 for plain8).
             uint4 pa = make_uint4(0u, 0u, 0u, 0u);
             const bool do_a = (tid < 128u && kt_n + a_ld_kk < n_kt);
             if (do_a) pa = a_ld_ptr[kt_n + a_ld_kk];
 
-            uint32_t pw_lo = 0u, pw_hi = 0u;
+            uint32_t nw_lo = 0u, nw_hi = 0u;
             uint4 pb_p8 = make_uint4(0u, 0u, 0u, 0u);
             const bool do_b = (b_in_nrt && kt_b < n_kt);
-            if (do_b) {
-                if (kind == 0) {
+            if (kind == 0) {
+                if (do_b) {
                     const v7_i32x4 f = v7_load_plain8_wmma_b(codes, is_soa, aligned_aos, kt_b, rt, n_rt, l16);
                     pb_p8 = make_uint4((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3]);
-                } else if (kind == 1) {
-                    pw_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_b, rt, n_rt, lane);
-                    if (is_c10_hi) {
-                        pw_hi = hix2_kir::kir_load_u32_nt_view(codes + (is_soa ? (static_cast<size_t>(kt_b) * n_words + 32u + lane) * n_rt + rt : (static_cast<size_t>(kt_b) * n_rt + rt) * n_words + 32u + lane), view, use_slc);
-                    }
-                } else if (kind == 2) {
-                    pw_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_b, rt, n_rt, lane);
                 }
+            } else if ((kind == 1 || kind == 2) && p + 2u < n_kt_pairs) {
+                issue_b_raw(((p + 2u) << 1) + wm, nw_lo, nw_hi);
             }
 
-            // 2. Overlap ALL 4 WMMAs on `buf` with in-flight global loads of stage `nxt`!
+            // 2. Overlap ALL 4 WMMAs on `buf` with in-flight global loads (pa + nw)!
             #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const uint4 bv = sB[buf][kk][wn][l16];
@@ -4453,20 +4467,22 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
                 acc1 = v7_wmma_i32_s8(v7_i32x4{(int)a1.x, (int)a1.y, (int)a1.z, (int)a1.w}, bf, acc1);
             }
 
-            // 3. Decode prefetched B registers and write sA[nxt]/sB[nxt].
+            // 3. Write sA[nxt] and decode already-prefetched cw_lo/cw_hi (p+1) into sB[nxt].
             if (do_a) sA[nxt][a_ld_kk][a_ld_m] = pa;
             if (do_b) {
                 uint4 bv = pb_p8;
                 if (kind != 0) {
                     uint32_t q03 = 0u, q47 = 0u;
-                    if (kind == 1) v7_decode_v6_tri_from_w(cid, lane, pw_lo, pw_hi, q03, q47);
-                    else if (kind == 2) v7_decode_v6_p3sum_from_w(cid, lane, pw_lo, q03, q47);
+                    if (kind == 1) v7_decode_v6_tri_from_w(cid, lane, cw_lo, cw_hi, q03, q47);
+                    else if (kind == 2) v7_decode_v6_p3sum_from_w(cid, lane, cw_lo, q03, q47);
                     else v7_decode_tile_pair(desc, codes, view, is_soa, aligned_aos, use_slc, cid, kt_b, rt, n_rt, lane >> 1, lane & 1u, lane, q03, q47);
                     const v7_i32x4 f = v7_pair_to_wmma_b(q03, q47, l16);
                     bv = make_uint4((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3]);
                 }
                 if (lane < 16u) sB[nxt][wm][wn][l16] = bv;
             }
+            cw_lo = nw_lo;
+            cw_hi = nw_hi;
             __syncthreads();
             buf = nxt;
         }
