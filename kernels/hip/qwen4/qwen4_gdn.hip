@@ -695,10 +695,18 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
         const bool has1 = (wave + 8u < h_v);
         const uint32_t c0 = wave * 128u + lane * 4u;
         const uint32_t c1 = (wave + 8u) * 128u + lane * 4u;
-        const float4 y4_0 = has0 ? *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        const uint2 z_u2_0 = has0 ? *reinterpret_cast<G_CPTR(uint2)>(z_t + c0) : make_uint2(0u, 0u);
-        const float4 y4_1 = has1 ? *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        const uint2 z_u2_1 = has1 ? *reinterpret_cast<G_CPTR(uint2)>(z_t + c1) : make_uint2(0u, 0u);
+        float4 y4_0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint2 z_u2_0 = make_uint2(0u, 0u);
+        float4 y4_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint2 z_u2_1 = make_uint2(0u, 0u);
+        if (has0) {
+            y4_0 = *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c0);
+            z_u2_0 = *reinterpret_cast<G_CPTR(uint2)>(z_t + c0);
+        }
+        if (has1) {
+            y4_1 = *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c1);
+            z_u2_1 = *reinterpret_cast<G_CPTR(uint2)>(z_t + c1);
+        }
 
         float r0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float r1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
