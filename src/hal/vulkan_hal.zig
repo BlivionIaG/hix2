@@ -265,6 +265,34 @@ pub fn recordQueueXferWait(prev_val: u64, new_val: u64) u64 {
     return @max(prev_val, new_val);
 }
 
+pub fn negotiatedApiVersion(instance_api_version: u32, device_api_version: u32) u32 {
+    return @min(instance_api_version, device_api_version);
+}
+
+pub fn effectiveHostWaitNeeded(target: u64, host_val: i64) bool {
+    return target == 0 and host_val != 0;
+}
+
+fn loadHostSignalVal(sig: *const hal.Signal) ?i64 {
+    const hp = sig.host_ptr orelse return null;
+    const ptr: *const i64 = @ptrCast(@alignCast(@volatileCast(hp)));
+    return @atomicLoad(i64, ptr, .acquire);
+}
+
+fn waitHostSignalZero(hp: *volatile i64, timeout_ns: u64) hal.Error!void {
+    const deadline = util.nowNs() +| timeout_ns;
+    var spins: u32 = 0;
+    while (@atomicLoad(i64, @as(*const i64, @volatileCast(hp)), .acquire) != 0) {
+        if (util.nowNs() >= deadline) return error.Timeout;
+        if (spins < 1024) {
+            std.atomic.spinLoopHint();
+            spins += 1;
+        } else {
+            util.nanosleepNs(50_000);
+        }
+    }
+}
+
 pub const VkApplicationInfo = extern struct {
     sType: VkStructureType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
     pNext: ?*const anyopaque = null,
@@ -1531,6 +1559,7 @@ pub const VulkanHal = struct {
     lib: VulkanDynLib,
     inst_api: InstanceApi,
     instance: VkInstance = null,
+    instance_api_version: u32 = VK_API_VERSION_1_2,
     num_devs: u32 = 0,
     devs: [8]DeviceState = @splat(.{}),
     queues: std.ArrayList(QueueState) = .empty,
@@ -1628,6 +1657,7 @@ pub const VulkanHal = struct {
             };
 
         var inst: VkInstance = null;
+        var negotiated_inst_ver: u32 = VK_API_VERSION_1_2;
         var res: VkResult = VK_ERROR_INITIALIZATION_FAILED;
         for (attempts) |a| {
             var app_info: VkApplicationInfo = .{
@@ -1645,10 +1675,14 @@ pub const VulkanHal = struct {
             };
             inst = null;
             res = self.inst_api.create_instance(&ci, null, &inst);
-            if (res == VK_SUCCESS and inst != null) break;
+            if (res == VK_SUCCESS and inst != null) {
+                negotiated_inst_ver = a.api_version;
+                break;
+            }
         }
         if (res != VK_SUCCESS or inst == null) return mapVkErr(res);
         self.instance = inst;
+        self.instance_api_version = negotiated_inst_ver;
         errdefer {
             self.inst_api.destroy_instance(inst, null);
             self.instance = null;
@@ -1680,12 +1714,13 @@ pub const VulkanHal = struct {
         }
         const ext_slice = exts[0..ext_count];
 
-        if (props.apiVersion < VK_API_VERSION_1_2) return error.VulkanUnavailable;
-        const is_vk13 = props.apiVersion >= VK_API_VERSION_1_3;
-        const is_vk12 = props.apiVersion >= VK_API_VERSION_1_2;
+        const effective_api = negotiatedApiVersion(self.instance_api_version, props.apiVersion);
+        if (effective_api < VK_API_VERSION_1_2) return error.VulkanUnavailable;
+        const is_vk13 = effective_api >= VK_API_VERSION_1_3;
+        const is_vk12 = effective_api >= VK_API_VERSION_1_2;
 
         var caps: VulkanCaps = .{
-            .api_version = props.apiVersion,
+            .api_version = effective_api,
             .driver_version = props.driverVersion,
             .vendor_id = props.vendorID,
             .device_id = props.deviceID,
@@ -2721,7 +2756,43 @@ pub const VulkanHal = struct {
             return;
         }
 
-        const ds = &self.devs[qs.dev_idx];
+        var has_host_dep = false;
+        for (deps) |*d| {
+            const target: u64 = if (signalBox(d)) |box| box.target else 0;
+            if (loadHostSignalVal(d)) |hv| {
+                if (effectiveHostWaitNeeded(target, hv)) {
+                    has_host_dep = true;
+                    break;
+                }
+            }
+        }
+        if (has_host_dep) {
+            if (qs.recording) {
+                try flushQueueLocked(self.allocator, &self.devs[qs.dev_idx], qs, &.{}, &.{}, &.{}, null);
+            }
+            // Release mutex while waiting on host-controlled readiness signals (e.g. PLE worker).
+            self.mutex.unlock();
+            var host_err: ?hal.Error = null;
+            for (deps) |*d| {
+                const target: u64 = if (signalBox(d)) |box| box.target else 0;
+                if (loadHostSignalVal(d)) |hv| {
+                    if (effectiveHostWaitNeeded(target, hv)) {
+                        const hp: *volatile i64 = @ptrCast(@alignCast(@volatileCast(d.host_ptr.?)));
+                        waitHostSignalZero(hp, hal.DEFAULT_WAIT_TIMEOUT_NS) catch |err| {
+                            host_err = err;
+                            break;
+                        };
+                    }
+                }
+            }
+            self.mutex.lock();
+            if (host_err) |err| return err;
+            if (q.idx >= self.queues.items.len or !self.queues.items[q.idx].active) return error.InvalidGpu;
+            if (self.queues.items[q.idx].capture_graph != null) return error.InvalidGpu;
+        }
+
+        const qs_cur = &self.queues.items[q.idx];
+        const ds = &self.devs[qs_cur.dev_idx];
         const wait_sems = self.allocator.alloc(VkSemaphore, deps.len) catch return error.OutOfMemory;
         defer self.allocator.free(wait_sems);
         const wait_vals = self.allocator.alloc(u64, deps.len) catch return error.OutOfMemory;
@@ -2741,13 +2812,13 @@ pub const VulkanHal = struct {
             }
         }
 
-        try ensureRecording(ds, qs);
+        try ensureRecording(ds, qs_cur);
         const mb: VkMemoryBarrier = .{
             .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         };
         ds.api.cmd_pipeline_barrier(
-            qs.cmd_buf,
+            qs_cur.cmd_buf,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             0,
@@ -2758,8 +2829,8 @@ pub const VulkanHal = struct {
             0,
             null,
         );
-        qs.needs_barrier = false;
-        try flushQueueLocked(self.allocator, ds, qs, wait_sems[0..wn], wait_vals[0..wn], wait_stages[0..wn], signal);
+        qs_cur.needs_barrier = false;
+        try flushQueueLocked(self.allocator, ds, qs_cur, wait_sems[0..wn], wait_vals[0..wn], wait_stages[0..wn], signal);
     }
 
     fn waitSignal(ctx: *anyopaque, q: hal.QueueHandle, sig: *hal.Signal, timeout_ns: u64) hal.Error!void {
@@ -2772,7 +2843,12 @@ pub const VulkanHal = struct {
         const ds = &self.devs[box.dev_idx];
         if (!ds.active) return error.InvalidGpu;
         if (box.target == 0) {
-            box.host_state = 0;
+            if (loadHostSignalVal(sig)) |hv| {
+                if (effectiveHostWaitNeeded(0, hv)) {
+                    const hp: *volatile i64 = @ptrCast(@alignCast(@volatileCast(sig.host_ptr.?)));
+                    try waitHostSignalZero(hp, timeout_ns);
+                }
+            }
             return;
         }
         const wi: VkSemaphoreWaitInfo = .{
@@ -2794,7 +2870,9 @@ pub const VulkanHal = struct {
         const ds = &self.devs[box.dev_idx];
         if (!ds.active) return false;
         if (box.target == 0) {
-            box.host_state = 0;
+            if (loadHostSignalVal(sig)) |hv| {
+                return !effectiveHostWaitNeeded(0, hv);
+            }
             return true;
         }
         var cur: u64 = 0;
@@ -3531,6 +3609,17 @@ test "push constant size gate, BlitDesc packing, and transfer wait tracking" {
     try std.testing.expectEqual(@as(u64, 5), recordQueueXferWait(0, 5));
     try std.testing.expectEqual(@as(u64, 5), recordQueueXferWait(5, 3));
     try std.testing.expectEqual(@as(u64, 9), recordQueueXferWait(5, 9));
+
+    try std.testing.expectEqual(VK_API_VERSION_1_2, negotiatedApiVersion(VK_API_VERSION_1_2, VK_API_VERSION_1_3));
+    try std.testing.expectEqual(VK_API_VERSION_1_2, negotiatedApiVersion(VK_API_VERSION_1_3, VK_API_VERSION_1_2));
+    try std.testing.expectEqual(VK_API_VERSION_1_3, negotiatedApiVersion(VK_API_VERSION_1_3, VK_API_VERSION_1_3));
+    try std.testing.expect(effectiveHostWaitNeeded(0, 1));
+    try std.testing.expect(!effectiveHostWaitNeeded(0, 0));
+    try std.testing.expect(!effectiveHostWaitNeeded(1, 1));
+    var host_flag: i64 = 0;
+    try waitHostSignalZero(&host_flag, 1_000_000);
+    host_flag = 1;
+    try std.testing.expectError(error.Timeout, waitHostSignalZero(&host_flag, 100_000));
 
     const descs = [_]BlitDesc{
         .{ .dst_va = 0x2000, .src_va = 0x1000, .nbytes = 64, .flags = 0 },
