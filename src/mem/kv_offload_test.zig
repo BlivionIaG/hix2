@@ -496,4 +496,420 @@ test "ShadowKV policy plans 200K-262K+ low-rank K + SDMA0 V offload and validate
     try std.testing.expectError(error.InvalidArgs, kv_offload.planShadowKvOffload(.{ .key_low_rank = 256, .full_head_dim = 128 }, 262_144));
     try std.testing.expectError(error.InvalidAlignment, kv_offload.planShadowKvOffload(.{ .align_bytes = 3000 }, 262_144));
     try std.testing.expectError(error.InvalidArgs, kv_offload.planShadowKvOffload(.{ .min_context_tokens = 262_144, .target_context_tokens = 128_000 }, 262_144));
+    // arXiv:2604.08426 guardrail: disabling lossless recall is rejected.
+    try std.testing.expectError(error.LosslessRecallRequired, kv_offload.planShadowKvOffload(.{ .lossless_recall_enabled = false }, 262_144));
+    try std.testing.expectError(error.InvalidArgs, kv_offload.planShadowKvOffload(.{ .puzzle_kv_rank = 256, .full_head_dim = 128 }, 262_144));
+
+    // Wave F4 extended policy fields: lossless recall override, PuzzleKV, SALS, TidalDecode, KVTC.
+    const f4_desc = try kv_offload.planShadowKvOffload(.{
+        .require_lossless_recall = true,
+        .puzzle_kv_rank = 8,
+        .sals_enabled = true,
+        .tidal_refresh_interval = 8,
+        .kvtc_cold_transform = .hadamard_int8,
+    }, 262_144);
+    try std.testing.expect(f4_desc.enabled);
+    try std.testing.expect(f4_desc.lossless_recall_available);
+    try std.testing.expect(f4_desc.lossless_recall_required);
+    try std.testing.expect(!f4_desc.canUseLossyShadow());
+    try std.testing.expectEqual(@as(u16, 8), f4_desc.puzzle_kv_rank);
+    try std.testing.expectEqual(@as(u64, (16 + 128) * 8 * 2), f4_desc.puzzle_per_page_basis_bytes);
+    try std.testing.expect(f4_desc.sals_summary_bytes > 0);
+    try std.testing.expectEqual(@as(u32, 8), f4_desc.tidal_refresh_interval);
+    try std.testing.expectEqual(kv_offload.KvtcBlockHeader.TransformKind.hadamard_int8, f4_desc.kvtc_cold_transform);
+}
+
+test "Wave F4 PuzzleKV per-page basis and arXiv:2604.08426 lossless recall guardrail" {
+    const low_err = try kv_offload.PuzzleKvPageBasis.initFromResidual(7, 3, 2, 128, 8, 2, 2000, 12, 8192);
+    try low_err.validate();
+    try std.testing.expect(low_err.calibration_free);
+    try std.testing.expectEqual(@as(u16, KvPagerMod.BLOCK_SIZE), low_err.block_tokens);
+    try std.testing.expectEqual(@as(u64, 4096), low_err.rawPageBytes());
+    try std.testing.expectEqual(@as(u64, 2304), low_err.expectedBasisBytes());
+    try std.testing.expect(low_err.compressionRatioX100() > 170);
+    try std.testing.expect(!low_err.needsLosslessRecall(8192));
+
+    // High residual energy (e.g. rare needle / dense Text2JSON page) forces lossless recall.
+    const high_err = try kv_offload.PuzzleKvPageBasis.initFromResidual(8, 3, 2, 128, 8, 2, 12_000, 90, 8192);
+    try high_err.validate();
+    try std.testing.expect(high_err.force_lossless_recall);
+    try std.testing.expect(high_err.needsLosslessRecall(8192));
+
+    // Oversized rank where basis >= raw page forces lossless recall instead of expanding memory.
+    const bloated = try kv_offload.PuzzleKvPageBasis.initFromResidual(9, 0, 0, 128, 64, 2, 0, 0, 8192);
+    try std.testing.expect(bloated.force_lossless_recall);
+    try std.testing.expectError(error.InvalidArgs, kv_offload.PuzzleKvPageBasis.initFromResidual(0, 0, 0, 128, 0, 2, 0, 0, 8192));
+    try std.testing.expectError(error.InvalidArgs, kv_offload.PuzzleKvPageBasis.initFromResidual(0, 0, 0, 128, 256, 2, 0, 0, 8192));
+}
+
+test "Wave F4 SALS RoPE-free latent summary and Quest per-page min/max upper bounds" {
+    const dim = kv_offload.SALS_SKETCH_DIM;
+    const keys = [_][dim]f32{
+        .{ -1.0, 2.0, 0.5, -3.0, 1.0, 0.0, -0.5, 4.0 },
+        .{ 3.0, -1.0, 1.5, 2.0, -2.0, 0.5, 1.5, -2.0 },
+        .{ 0.5, 0.5, -1.0, 0.0, 0.5, -1.0, 0.25, 1.0 },
+    };
+    var summary = try kv_offload.SalsLatentSummary.initFromSamples(42, 64, &keys);
+    try summary.validate();
+    try std.testing.expect(summary.rope_stripped);
+    try std.testing.expectEqual(@as(u16, 3), summary.token_count);
+
+    // Every sample key lies inside [quest_min, quest_max] and dot(q, k) <= questUpperBoundDot(q).
+    const q = [dim]f32{ 2.0, -1.5, 0.75, -0.5, 3.0, -2.0, 1.25, -1.0 };
+    const ub = try summary.questUpperBoundDot(&q);
+    for (keys) |k| {
+        try std.testing.expect(summary.containsKey(&k));
+        var dot: f32 = 0;
+        for (0..dim) |d| dot += q[d] * k[d];
+        try std.testing.expect(dot <= ub + 1e-5);
+    }
+
+    // Streaming token update expands bounds monotonically and preserves upper-bound guarantee.
+    const extra = [dim]f32{ 5.0, -4.0, 2.0, -5.0, 3.5, 1.0, -2.0, 6.0 };
+    try summary.updateToken(&extra);
+    try summary.validate();
+    try std.testing.expectEqual(@as(u16, 4), summary.token_count);
+    try std.testing.expect(summary.containsKey(&extra));
+    const ub2 = try summary.questUpperBoundDot(&q);
+    var extra_dot: f32 = 0;
+    for (0..dim) |d| extra_dot += q[d] * extra[d];
+    try std.testing.expect(extra_dot <= ub2 + 1e-5);
+    try std.testing.expect(ub2 >= ub - 1e-5);
+
+    // Reject RoPE-bearing summaries.
+    summary.rope_stripped = false;
+    try std.testing.expectError(error.RopeMustBeStripped, summary.validate());
+    try std.testing.expectError(error.RopeMustBeStripped, summary.questUpperBoundDot(&q));
+}
+
+test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse sparse recall" {
+    const Ring = kv_offload.FlashOffloadRingType(3, 16);
+    const vpage = @import("vpage.zig");
+
+    try std.testing.expectError(error.InvalidSdmaLane, Ring.init(3, 16, 4096, .prefetch));
+    try std.testing.expectError(error.InvalidAlignment, Ring.init(3, 16, 4090, .bulk));
+
+    var ring = try Ring.init(3, 16, 4096, .bulk);
+    try ring.registerHostPage(0, 10, vpage.NONE);
+    try ring.registerHostPage(1, 11, vpage.NONE);
+    try ring.registerHostPage(2, 12, vpage.NONE);
+    try ring.registerHostPage(3, vpage.NONE, 7); // SSD-only cold page
+
+    // Reject non-SDMA0 lane at transfer admission too.
+    try std.testing.expectError(error.InvalidSdmaLane, ring.admitOrRecall(0, 0x100000, 0x200000, .prefetch));
+    try std.testing.expectError(error.InvalidAlignment, ring.admitOrRecall(0, 0x100080, 0x200000, .bulk));
+
+    const r0 = try ring.admitOrRecall(0, 0x100000, 0x200000, .bulk);
+    try std.testing.expectEqual(@as(u32, 0), r0.hbm_slot);
+    try std.testing.expectEqual(@as(u64, 4096), r0.sdma_seg.?.nbytes);
+    try std.testing.expectEqual(@as(u64, 0x200000 + 10 * 4096), r0.sdma_seg.?.src_va);
+    try ring.pinPage(0, true);
+
+    _ = try ring.admitOrRecall(1, 0x100000, 0x200000, .bulk);
+    _ = try ring.admitOrRecall(2, 0x100000, 0x200000, .bulk);
+    try std.testing.expectEqual(@as(usize, 3), ring.hbmResidentCount());
+
+    // Hit on page 0 does not trigger SDMA0 transfer.
+    const hit0 = try ring.admitOrRecall(0, 0x100000, 0x200000, .bulk);
+    try std.testing.expectEqual(vpage.Tier.vram, hit0.from_tier);
+    try std.testing.expectEqual(@as(?hal.SdmaCopySeg, null), hit0.sdma_seg);
+
+    // Page 3 (SSD) must skip pinned slot 0 and evict unpinned slot 1 (logical page 1).
+    const r3 = try ring.admitOrRecall(3, 0x100000, 0x200000, .bulk);
+    try std.testing.expectEqual(@as(u32, 1), r3.hbm_slot);
+    try std.testing.expectEqual(vpage.Tier.disk, r3.from_tier);
+    try std.testing.expectEqual(@as(?u32, 1), r3.evicted_logical);
+
+    // Evicted page 1 remains recallable via reverse sparse index back in host DRAM.
+    const rev1 = ring.lookupReverse(1).?;
+    try std.testing.expectEqual(vpage.Tier.ram, rev1.tier);
+    try std.testing.expectEqual(@as(u32, 11), rev1.host_dram_slot);
+    try std.testing.expectEqual(vpage.NONE, rev1.hbm_slot);
+    try ring.verifyInvariants();
+
+    // Pinning all 3 slots blocks further eviction cleanly.
+    try ring.pinPage(3, true);
+    try ring.pinPage(2, true);
+    try std.testing.expectError(error.AllSlotsPinned, ring.admitOrRecall(1, 0x100000, 0x200000, .bulk));
+    try std.testing.expectEqual(@as(u64, 1), ring.ssd_recalls);
+    try std.testing.expectEqual(@as(u64, 3), ring.dram_recalls);
+    try std.testing.expectEqual(@as(u64, 1), ring.hbm_hits);
+}
+
+test "Wave F4 TidalDecode refresh cadence and KVTC transform-coded header" {
+    var sched = kv_offload.TidalRefreshSchedule{ .refresh_interval = 4, .min_refresh_interval = 2, .max_refresh_interval = 12 };
+    try sched.validate();
+
+    // Epoch 1: step 1 full reselect, steps 2..4 persistent reuse, step 5 full reselect.
+    try std.testing.expectEqual(kv_offload.TidalRefreshSchedule.Action.full_reselect, sched.nextAction(false));
+    try std.testing.expectEqual(kv_offload.TidalRefreshSchedule.Action.reuse_persistent, sched.nextAction(false));
+    try std.testing.expectEqual(kv_offload.TidalRefreshSchedule.Action.reuse_persistent, sched.nextAction(false));
+    try std.testing.expectEqual(kv_offload.TidalRefreshSchedule.Action.reuse_persistent, sched.nextAction(false));
+    try std.testing.expectEqual(kv_offload.TidalRefreshSchedule.Action.full_reselect, sched.nextAction(false));
+    try std.testing.expectApproxEqAbs(@as(f64, 60.0), sched.sdmaReloadSavingsPct(), 1e-6);
+
+    // Forced lossless recall overrides reuse immediately.
+    try std.testing.expectEqual(kv_offload.TidalRefreshSchedule.Action.full_reselect, sched.nextAction(true));
+    try std.testing.expectEqual(@as(u64, 1), sched.forced_recall_refreshes);
+
+    // Adaptive overlap control tightens on low overlap, loosens on high overlap.
+    sched.recordSelectionOverlap(32_000);
+    try std.testing.expectEqual(@as(u32, 2), sched.refresh_interval);
+    sched.recordSelectionOverlap(64_000);
+    try std.testing.expectEqual(@as(u32, 4), sched.refresh_interval);
+
+    // KVTC header layout, CRC32 check, and compression stats.
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(kv_offload.KvtcBlockHeader));
+    const payload = "kvtc-transform-coded-cold-slab";
+    var hdr = try kv_offload.KvtcBlockHeader.initHeader(17, .hadamard_int8, 4096, 1024, 32, true, payload);
+    try hdr.validate();
+    try std.testing.expect(hdr.hasLosslessResidual());
+    try std.testing.expectEqual(@as(u32, 3072), hdr.bytesSaved());
+    try std.testing.expectEqual(@as(u32, 400), hdr.compressionRatioX100());
+    try std.testing.expect(hdr.verifyPayloadCrc(payload));
+    try std.testing.expect(!hdr.verifyPayloadCrc("corrupted-payload-bytes-------"));
+    hdr.magic = 0xDEAD_BEEF;
+    try std.testing.expectError(error.InvalidHeader, hdr.validate());
+}
+
+test "Wave F4 RadixTree HeadBudgetProfile, ChunkKV cohesion, ArkVale tombstones, SpotlightPin, and CacheBlend" {
+    const allocator = std.testing.allocator;
+    const vpage = @import("vpage.zig");
+
+    // 1. Ada-KV + HeadKV head-wise budget profile conserves exact block total.
+    var prof = try RadixMod.HeadBudgetProfile.initUniform(8, 100, 4);
+    try prof.setHeadClass(0, .sink);
+    try prof.setHeadClass(1, .retrieval);
+    try prof.setHeadClass(2, .reasoning);
+    try prof.allocate();
+    var sum: u32 = 0;
+    for (0..8) |h| {
+        const b = prof.budgetForHead(@intCast(h));
+        try std.testing.expect(b >= 4);
+        sum += b;
+    }
+    try std.testing.expectEqual(@as(u32, 100), sum);
+    try std.testing.expect(prof.budgetForHead(0) > prof.budgetForHead(1));
+    try std.testing.expect(prof.budgetForHead(1) > prof.budgetForHead(2));
+    try std.testing.expect(prof.budgetForHead(2) > prof.budgetForHead(7));
+
+    // 2. ChunkKV cohesion + SpotlightPinHook + ArkVale RecallableTombstoneTable on RadixTree.
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 16, 256, 1, 16);
+    defer pager.deinit();
+    var tree = RadixMod.RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAll(&pager);
+    tree.protected_vram_pct = 10;
+
+    var prompt: [32]u32 = undefined; // 2 blocks (chunk 7)
+    var other: [16]u32 = undefined;
+    for (0..32) |i| prompt[i] = @intCast(5000 + i);
+    for (0..16) |i| other[i] = @intCast(6000 + i);
+
+    try pager.ensureRangeAllLayers(0, 0, 32);
+    const leaf_id = (try tree.insertFromSeq(&pager, 0, &prompt, null)).?;
+    const root_id = tree.nodes.items[leaf_id].parent.?;
+    try tree.markSemanticChunk(&.{ root_id, leaf_id }, 7);
+    try std.testing.expectEqual(@as(usize, 2), tree.chunkMemberCount(7));
+
+    // Pin root via SpotlightPinHook (reusing node.protected): prevents mid-chunk orphan eviction of leaf!
+    var hook = RadixMod.SpotlightPinHook{};
+    try std.testing.expectEqual(@as(usize, 1), hook.pinSpan(&tree, &.{root_id}));
+    try std.testing.expect(RadixMod.SpotlightPinHook.isPinned(&tree, root_id));
+    pager.freeSequence(0);
+
+    // Insert another unpinned block to trigger protected-cap enforcement; root must stay spotlight-pinned.
+    try pager.ensureRangeAllLayers(1, 0, 16);
+    const other_id = (try tree.insertFromSeq(&pager, 1, &other, null)).?;
+    pager.freeSequence(1);
+    _ = tree.matchPrefix(&other);
+    try std.testing.expect(tree.nodes.items[root_id].protected);
+    try std.testing.expect(tree.nodes.items[root_id].spotlight_pinned);
+
+    // Leaf cannot be evicted while sibling root is spotlight-pinned (only `other_id` may evict).
+    try std.testing.expectEqual(@as(usize, 1), tree.evictLru(&pager, 3));
+    try std.testing.expect(!tree.nodes.items[other_id].alive);
+    try std.testing.expect(tree.nodes.items[leaf_id].alive);
+    try std.testing.expectEqual(@as(usize, 0), tree.evictSemanticChunk(&pager, null, 7, null));
+
+    // Unpin root -> hit_count < 2 restores protected = false, then atomic chunk eviction clears both!
+    try std.testing.expectEqual(@as(usize, 1), hook.unpinSpan(&tree, &.{root_id}));
+    try std.testing.expect(!tree.nodes.items[root_id].protected);
+
+    // Record ArkVale tombstone simulating demoted RAM slot before evicting chunk atomically.
+    var tombstones = RadixMod.RecallableTombstoneTable{};
+    try tree.recordTombstoneForNode(&tombstones, leaf_id, 0xCAFE_1234, 9, .ram);
+    const blk_tokens: *const [RadixMod.BLOCK_SIZE]u32 = @ptrCast(prompt[16..32].ptr);
+    const recalled = tombstones.recallByTokens(blk_tokens, 0).?;
+    try std.testing.expectEqual(@as(u32, 9), recalled.offload_slot);
+    try std.testing.expectEqual(vpage.Tier.ram, recalled.prior_tier);
+    try std.testing.expect(recalled.lossless_backed);
+    try std.testing.expect(tombstones.findByDigest(0xCAFE_1234) != null);
+
+    // Unbacked tombstone (.none) is never returned for lossless recall.
+    try tree.recordTombstoneForNode(&tombstones, root_id, 0xBAD0_0001, vpage.NONE, .none);
+    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.findByDigest(0xBAD0_0001));
+
+    try std.testing.expectEqual(@as(usize, 2), tree.evictSemanticChunk(&pager, null, 7, null));
+    try std.testing.expectEqual(@as(usize, 16), pager.freeBlocksRemaining(0));
+
+    // 3. CacheBlend selective-recompute dirty mask on ChunkReuseIndex hits.
+    var idx = try RadixMod.ChunkReuseIndex.init(8);
+    var c0: [RadixMod.BLOCK_SIZE]u32 = undefined;
+    var c1: [RadixMod.BLOCK_SIZE]u32 = undefined;
+    var c2: [RadixMod.BLOCK_SIZE]u32 = undefined;
+    for (0..RadixMod.BLOCK_SIZE) |i| {
+        c0[i] = @intCast(10 + i);
+        c1[i] = @intCast(50 + i);
+        c2[i] = @intCast(90 + i);
+    }
+    const ctx0: u64 = 0;
+    const ctx1 = RadixMod.ChunkReuseIndex.chainContextHash(ctx0, &c0, 0);
+    const ctx2 = RadixMod.ChunkReuseIndex.chainContextHash(ctx1, &c1, 0);
+    _ = idx.insert(&c0, 0, 0, ctx0, 1, vpage.NONE, .vram, 1, 0);
+    _ = idx.insert(&c1, 0, 16, ctx1, 2, vpage.NONE, .vram, 1, 1);
+    _ = idx.insert(&c2, 0, 32, ctx2, 3, vpage.NONE, .vram, 1, 2);
+
+    var seq: [3 * RadixMod.BLOCK_SIZE]u32 = undefined;
+    @memcpy(seq[0..16], &c0);
+    @memcpy(seq[16..32], &c1);
+    @memcpy(seq[32..48], &c2);
+    const div_scores = [_]u16{ 100, 40_000, 200 };
+    const blend = idx.scanReusableChunksWithBlend(&seq, 0, 0, 0, &div_scores, 16_384);
+    try std.testing.expectEqual(@as(usize, 3), blend.matched_chunks);
+    try std.testing.expectEqual(@as(usize, 1), blend.recomputed_chunks);
+    try std.testing.expect(!blend.dirty_mask.isDirty(0));
+    try std.testing.expect(blend.dirty_mask.isDirty(1));
+    try std.testing.expect(!blend.dirty_mask.isDirty(2));
+    try std.testing.expectEqual(@as(usize, 2), blend.dirty_mask.cleanCount());
+    try std.testing.expect(!blend.dirty_mask.needsFullRecompute());
+}
+
+test "Wave F4 SparseKvRing ECHO prefetch, RetroInfer centroids, and DirectKV RDNA1-vs-RDNA3 gate" {
+    const sparse = @import("sparse_kv_ring.zig");
+    const arch_spec = @import("../gpu/arch_spec.zig");
+
+    // 1. ECHO graph-compatible fixed-slot lossless prefetch queue.
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(sparse.EchoPrefetchDesc));
+    var q = sparse.EchoSparsePrefetchQueueType(2).init();
+    try std.testing.expectError(error.LosslessPrefetchRequired, q.enqueue(.{
+        .owner_idx = 0,
+        .host_block_id = 1,
+        .byte_len = 4096,
+        .lossless_required = 0,
+    }));
+    const s0 = try q.enqueue(.{ .owner_idx = 0, .layer_idx = 1, .host_block_id = 10, .byte_len = 4096, .query_id = 7, .epoch = 1 });
+    const s0_dup = try q.enqueue(.{ .owner_idx = 0, .layer_idx = 1, .host_block_id = 10, .byte_len = 4096, .query_id = 7, .epoch = 1 });
+    try std.testing.expectEqual(s0, s0_dup);
+    try std.testing.expectEqual(@as(u64, 1), q.dedup_hits);
+
+    const s1 = try q.enqueue(.{ .owner_idx = 0, .layer_idx = 1, .host_block_id = 11, .byte_len = 4096, .scope = @intFromEnum(sparse.EchoScope.inter_query) });
+    // Queue is saturated: MUST error instead of silently dropping distinct lossless request.
+    try std.testing.expectError(error.QueueFull, q.enqueue(.{ .owner_idx = 0, .layer_idx = 1, .host_block_id = 12, .byte_len = 4096 }));
+
+    try q.markInflight(s0, 5);
+    try q.markReady(s0);
+    try q.markReady(s1);
+    try std.testing.expectEqual(@as(usize, 2), q.readyCount());
+    const p0 = q.popReady().?;
+    try std.testing.expectEqual(@as(u32, 10), p0.host_block_id);
+    try std.testing.expectEqual(@as(u32, 5), p0.ring_slot_id);
+    const p1 = q.popReady().?;
+    try std.testing.expectEqual(@as(u32, 11), p1.host_block_id);
+    try std.testing.expectEqual(@as(usize, 0), q.pendingCount());
+
+    // 2. RetroInfer / RetrievalAttention centroid index meta.
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(sparse.CentroidSlotDesc));
+    const meta = sparse.CentroidIndexMeta{
+        .owner_idx = 0,
+        .centroid_dim = 64,
+        .elem_bytes = 2,
+        .blocks_per_cluster = 16,
+        .wave_buffer_slots = 32,
+        .gpu_cache_clusters = 8,
+        .total_clusters = 100,
+    };
+    try meta.validate();
+    try std.testing.expectEqual(@as(usize, 128), meta.centroidVecBytes());
+    try std.testing.expectEqual(@as(u64, 128 * 100), try meta.totalIndexBytes());
+    try std.testing.expectEqual(@as(u64, 128 * 10), try meta.clusterByteOffset(10));
+    try std.testing.expect(meta.clusterFitsGpuCache(7));
+    try std.testing.expect(!meta.clusterFitsGpuCache(8));
+    try std.testing.expectEqual(@as(u32, 4), meta.waveBufferCount());
+    try std.testing.expectApproxEqAbs(@as(f32, 14.0), sparse.scoreCentroidDot(&.{ 1, 2, 3 }, &.{ 1, 2, 3 }), 1e-6);
+
+    // 3. DirectKV zero-copy gate: RDNA1 (l3=0) vs RDNA3 (96 MiB L3) vs RDNA2 (128 MiB L3).
+    const rdna1 = arch_spec.specFor(.gfx1011);
+    const rdna3 = arch_spec.specFor(.gfx1100);
+    const rdna2 = arch_spec.specFor(.gfx1030);
+    try std.testing.expectEqual(@as(u32, 0), rdna1.l3_infinity_cache_mb);
+    try std.testing.expectEqual(@as(u32, 96), rdna3.l3_infinity_cache_mb);
+
+    // RDNA1 allows tiny cold reads only; rejects reuse and >= 64 KiB transfers to protect PCIe.
+    try std.testing.expect(sparse.shouldUseDirectZeroCopy(rdna1, 8 * 1024, false));
+    try std.testing.expect(!sparse.shouldUseDirectZeroCopy(rdna1, 64 * 1024, false));
+    try std.testing.expect(!sparse.shouldUseDirectZeroCopy(rdna1, 8 * 1024, true));
+
+    // RDNA3 (96 MiB L3) exploits L3 reuse up to 24 MiB (25% of L3) and rejects > 24 MiB.
+    try std.testing.expect(sparse.shouldUseDirectZeroCopy(rdna3, 16 * 1024 * 1024, true));
+    try std.testing.expect(!sparse.shouldUseDirectZeroCopy(rdna3, 32 * 1024 * 1024, true));
+    try std.testing.expect(sparse.shouldUseDirectZeroCopy(rdna2, 32 * 1024 * 1024, true));
+    try std.testing.expect(!sparse.shouldUseDirectZeroCopy(rdna2, 48 * 1024 * 1024, true));
+    try std.testing.expect(!sparse.shouldUseDirectZeroCopy(rdna3, 0, true));
+}
+
+test "Wave F4 Engram multi-layer lookahead coalescing, NUMA hint, and adaptive io_uring MADVISE" {
+    const engram = @import("engram_prefetch.zig");
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(u8, 1), engram.clampLookaheadLayers(0));
+    try std.testing.expectEqual(@as(u8, 3), engram.clampLookaheadLayers(3));
+    try std.testing.expectEqual(@as(u8, 4), engram.clampLookaheadLayers(9));
+
+    // Adaptive io_uring strategy switches mmap-backed runs to MADVISE under host memory pressure.
+    try std.testing.expectEqual(engram.IoUringStrategy.read, engram.selectIoUringStrategy(50, 80, true));
+    try std.testing.expectEqual(engram.IoUringStrategy.madvise, engram.selectIoUringStrategy(85, 80, true));
+    try std.testing.expectEqual(engram.IoUringStrategy.read, engram.selectIoUringStrategy(95, 80, false));
+
+    const desc = engram.EngramTableDesc{ .fd = 0, .total_rows = 64, .row_bytes = 2048 };
+    const shards = [_]?engram.RankShardDesc{.{
+        .desc = desc,
+        .row_start = 0,
+        .row_count = 64,
+        .local_file_offset = 0,
+        .local_byte_len = 64 * 2048,
+    }};
+    // Layer 1 requests rows [0, 1] (page 0), layer 14 requests rows [2, 3] (page 1),
+    // layer 20 requests rows [4, 5] (page 2). With lookahead_layers=2, only first 2 merge!
+    const reqs = [_]engram.LayerLookaheadReq{
+        .{ .table_idx = 0, .layer_idx = 1, .global_rows = &.{ 0, 1 } },
+        .{ .table_idx = 0, .layer_idx = 14, .global_rows = &.{ 2, 3 } },
+        .{ .table_idx = 0, .layer_idx = 20, .global_rows = &.{ 4, 5 } },
+    };
+    const p2 = try engram.planMultiLayerPageRunsWithStats(allocator, &shards, &reqs, 2, 4096, 64);
+    defer allocator.free(p2.runs);
+    try std.testing.expectEqual(@as(usize, 1), p2.runs.len);
+    try std.testing.expectEqual(@as(usize, 8192), p2.runs[0].byte_len);
+    try std.testing.expectEqual(@as(u64, 3), p2.coalesced_spans);
+
+    const p4 = try engram.planMultiLayerPageRunsWithStats(allocator, &shards, &reqs, 4, 4096, 64);
+    defer allocator.free(p4.runs);
+    try std.testing.expectEqual(@as(usize, 1), p4.runs.len);
+    try std.testing.expectEqual(@as(usize, 12_288), p4.runs[0].byte_len);
+    try std.testing.expectEqual(@as(u64, 5), p4.coalesced_spans);
+
+    // Worker propagates preferred_numa_node and honors host_memory_pressure_override_pct.
+    const w = try engram.EngramPrefetchWorker.init(allocator, std.testing.io, .{
+        .enabled = false,
+        .lookahead_layers = 3,
+        .preferred_numa_node = 1,
+        .memory_pressure_madvise_pct = 75,
+        .host_memory_pressure_override_pct = 82,
+    });
+    defer w.deinit();
+    try std.testing.expectEqual(@as(?u16, 1), w.preferredNumaNode());
+    try std.testing.expectEqual(@as(?u16, 1), w.snapshotStats().numa_node_hint);
+    try std.testing.expectEqual(engram.IoUringStrategy.madvise, w.activeIoUringStrategy(true));
+    try std.testing.expectEqual(engram.IoUringStrategy.read, w.activeIoUringStrategy(false));
 }

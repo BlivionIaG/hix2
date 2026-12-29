@@ -19,6 +19,9 @@ pub const RadixNode = struct {
     tier: vpage.Tier = .vram,
     offload_slot: u32 = vpage.NONE,
     protected: bool = false,
+    spotlight_pinned: bool = false,
+    chunk_cohesive: bool = false,
+    chunk_id: u32 = 0,
     hit_count: u32 = 1,
     depth: u16 = 0,
     alive: bool,
@@ -360,7 +363,7 @@ pub const RadixTree = struct {
             var victim: ?u32 = null;
             var cur = self.prot_tail;
             while (cur != vpage.NONE) {
-                if (exclude_nid == null or exclude_nid.? != cur) {
+                if ((exclude_nid == null or exclude_nid.? != cur) and !self.nodes.items[cur].spotlight_pinned) {
                     victim = cur;
                     break;
                 }
@@ -369,7 +372,7 @@ pub const RadixTree = struct {
             if (victim == null) {
                 cur = self.f_prot_tail;
                 while (cur != vpage.NONE) {
-                    if (exclude_nid == null or exclude_nid.? != cur) {
+                    if ((exclude_nid == null or exclude_nid.? != cur) and !self.nodes.items[cur].spotlight_pinned) {
                         victim = cur;
                         break;
                     }
@@ -1269,6 +1272,7 @@ pub const RadixTree = struct {
     fn nodeCanEvict(self: *const RadixTree, pager: *const KvPagerMod.KvPager, nid: u32, include_offloaded: bool) bool {
         const node = &self.nodes.items[nid];
         if (!node.alive or node.child_count != 0) return false;
+        if (node.spotlight_pinned) return false;
         if (!include_offloaded and node.tier != .vram) return false;
         if (node.tier == .vram) {
             const pblocks = self.nodePhysBlocks(nid);
@@ -1278,7 +1282,127 @@ pub const RadixTree = struct {
                 if (pb != KvPagerMod.TAP_NONE and pager.ref_counts[fv][pb] > 1) return false;
             }
         }
+        // ChunkKV cohesion: prevent mid-chunk orphan eviction while any sibling in the chunk is active/pinned.
+        if (node.chunk_cohesive and node.chunk_id != 0) {
+            if (self.isChunkMemberActive(pager, node.chunk_id, nid)) return false;
+        }
         return true;
+    }
+
+    /// Marks alive nodes as members of an atomic ChunkKV semantic chunk (arXiv:2502.00299).
+    pub fn markSemanticChunk(self: *RadixTree, node_ids: []const u32, chunk_id: u32) !void {
+        if (chunk_id == 0) return error.InvalidArgs;
+        for (node_ids) |nid| {
+            if (nid >= self.nodes.items.len or !self.nodes.items[nid].alive) return error.InvalidArgs;
+        }
+        for (node_ids) |nid| {
+            self.nodes.items[nid].chunk_id = chunk_id;
+            self.nodes.items[nid].chunk_cohesive = true;
+        }
+    }
+
+    pub fn chunkMemberCount(self: *const RadixTree, chunk_id: u32) usize {
+        if (chunk_id == 0) return 0;
+        var count: usize = 0;
+        for (self.nodes.items) |n| {
+            if (n.alive and n.chunk_cohesive and n.chunk_id == chunk_id) count += 1;
+        }
+        return count;
+    }
+
+    pub fn isChunkMemberActive(
+        self: *const RadixTree,
+        pager: *const KvPagerMod.KvPager,
+        chunk_id: u32,
+        exclude_nid: ?u32,
+    ) bool {
+        if (chunk_id == 0) return false;
+        for (self.nodes.items, 0..) |n, idx| {
+            const nid: u32 = @intCast(idx);
+            if (exclude_nid) |ex| {
+                if (nid == ex) continue;
+            }
+            if (!n.alive or !n.chunk_cohesive or n.chunk_id != chunk_id) continue;
+            if (n.spotlight_pinned) return true;
+            if (n.tier == .vram) {
+                const pblocks = self.nodePhysBlocks(nid);
+                for (self.trackedLayers(), 0..) |fv, fi| {
+                    const pb = pblocks[fi];
+                    if (pb != KvPagerMod.TAP_NONE and pager.ref_counts[fv][pb] > 1) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Atomically evicts all members of a ChunkKV semantic chunk bottom-up.
+    /// If ANY member is spotlight-pinned or actively referenced, evicts 0 blocks.
+    pub fn evictSemanticChunk(
+        self: *RadixTree,
+        pager: *KvPagerMod.KvPager,
+        store_opt: ?*KvOffloadMod.KvOffloadStore,
+        chunk_id: u32,
+        tombstones_opt: ?*RecallableTombstoneTable,
+    ) usize {
+        if (chunk_id == 0) return 0;
+        if (self.isChunkMemberActive(pager, chunk_id, null)) return 0;
+        const layers = self.trackedLayers();
+        var evicted: usize = 0;
+        while (true) {
+            var leaf_opt: ?u32 = null;
+            for (self.nodes.items, 0..) |n, idx| {
+                if (n.alive and n.chunk_cohesive and n.chunk_id == chunk_id and n.child_count == 0) {
+                    leaf_opt = @intCast(idx);
+                    break;
+                }
+            }
+            const ev_id = leaf_opt orelse break;
+            const node = &self.nodes.items[ev_id];
+            const was_vram = (node.tier == .vram);
+            if (tombstones_opt) |tb| {
+                if (node.tier == .ram or node.tier == .disk) {
+                    tb.record(node, node.block_hash, node.offload_slot, node.tier, self.tick);
+                }
+            }
+            switch (node.tier) {
+                .vram => {
+                    if (node.protected and self.protected_vram_count > 0) {
+                        self.protected_vram_count -= 1;
+                    }
+                    const pblocks = self.nodePhysBlocksMut(ev_id);
+                    for (layers, 0..) |fv, fi| {
+                        releasePagerSlot(pager, fv, pblocks[fi]);
+                        pblocks[fi] = KvPagerMod.TAP_NONE;
+                    }
+                },
+                .ram => {
+                    if (store_opt) |st| st.freeRamSlot(node.offload_slot);
+                    node.offload_slot = vpage.NONE;
+                    if (self.offloaded_ram_blocks > 0) self.offloaded_ram_blocks -= 1;
+                },
+                .disk => {
+                    if (store_opt) |st| st.freeDiskSlot(node.offload_slot);
+                    node.offload_slot = vpage.NONE;
+                    if (self.offloaded_disk_blocks > 0) self.offloaded_disk_blocks -= 1;
+                },
+                .none => {},
+            }
+            self.detachEvictedNode(ev_id, was_vram);
+            evicted += 1;
+        }
+        return evicted;
+    }
+
+    pub fn recordTombstoneForNode(
+        self: *const RadixTree,
+        table: *RecallableTombstoneTable,
+        nid: u32,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+    ) !void {
+        if (nid >= self.nodes.items.len or !self.nodes.items[nid].alive) return error.InvalidArgs;
+        table.record(&self.nodes.items[nid], summary_digest, offload_slot, prior_tier, self.tick);
     }
 
     pub fn detachSnapshotSlot(self: *RadixTree, ss: u32) void {
@@ -1401,6 +1525,328 @@ pub const RadixTree = struct {
     pub fn clearAllWithOffload(self: *RadixTree, pager: *KvPagerMod.KvPager, store_opt: ?*KvOffloadMod.KvOffloadStore) usize {
         return self.evictLruWithSnapsEx(pager, store_opt, std.math.maxInt(usize), null, null, true);
     }
+};
+
+/// Maximum KV heads tracked inline by `HeadBudgetProfile` (zero heap allocation).
+pub const MAX_KV_HEADS: usize = 64;
+/// Maximum lightweight page digests retained inline by `RecallableTombstoneTable`.
+pub const MAX_RECALLABLE_TOMBSTONES: usize = 512;
+/// Maximum chunks representable in a single inline `CacheBlendMask` bitset.
+pub const MAX_BLEND_CHUNKS: usize = 64;
+
+/// Ada-KV (arXiv:2407.11550) + HeadKV (arXiv:2410.19258) head importance classification.
+pub const HeadClass = enum(u8) {
+    standard = 0,
+    reasoning = 1,
+    retrieval = 2,
+    sink = 3,
+
+    pub fn defaultWeightQ8(self: HeadClass) u16 {
+        return switch (self) {
+            .standard => 256, // 1.0x
+            .reasoning => 384, // 1.5x
+            .retrieval => 512, // 2.0x
+            .sink => 640, // 2.5x
+        };
+    }
+};
+
+/// Zero-allocation head-wise adaptive KV eviction budget allocator (Ada-KV + HeadKV).
+pub const HeadBudgetProfile = struct {
+    num_heads: u16 = 0,
+    classes: [MAX_KV_HEADS]HeadClass = @splat(.standard),
+    weights_q8: [MAX_KV_HEADS]u16 = @splat(256),
+    alloc_blocks: [MAX_KV_HEADS]u32 = @splat(0),
+    total_budget_blocks: u32 = 0,
+    min_blocks_per_head: u32 = 1,
+
+    pub fn initUniform(num_heads: u16, total_budget_blocks: u32, min_per_head: u32) !HeadBudgetProfile {
+        if (num_heads == 0 or num_heads > MAX_KV_HEADS) return error.InvalidArgs;
+        const min_req = std.math.mul(u32, num_heads, min_per_head) catch return error.Overflow;
+        if (total_budget_blocks < min_req) return error.BudgetTooSmall;
+        var p = HeadBudgetProfile{
+            .num_heads = num_heads,
+            .total_budget_blocks = total_budget_blocks,
+            .min_blocks_per_head = min_per_head,
+        };
+        try p.allocate();
+        return p;
+    }
+
+    pub fn setHeadClass(self: *HeadBudgetProfile, head_idx: u16, class: HeadClass) !void {
+        if (head_idx >= self.num_heads) return error.InvalidHeadIndex;
+        self.classes[head_idx] = class;
+        self.weights_q8[head_idx] = class.defaultWeightQ8();
+    }
+
+    pub fn setHeadWeightQ8(self: *HeadBudgetProfile, head_idx: u16, weight_q8: u16) !void {
+        if (head_idx >= self.num_heads) return error.InvalidHeadIndex;
+        if (weight_q8 == 0) return error.InvalidArgs;
+        self.weights_q8[head_idx] = weight_q8;
+    }
+
+    /// Allocates `total_budget_blocks` proportionally to `weights_q8`, guaranteeing
+    /// `min_blocks_per_head` per head and exact budget conservation.
+    pub fn allocate(self: *HeadBudgetProfile) !void {
+        if (self.num_heads == 0 or self.num_heads > MAX_KV_HEADS) return error.InvalidArgs;
+        const min_req = std.math.mul(u32, self.num_heads, self.min_blocks_per_head) catch return error.Overflow;
+        if (self.total_budget_blocks < min_req) return error.BudgetTooSmall;
+
+        var weight_sum: u64 = 0;
+        for (0..self.num_heads) |h| {
+            weight_sum += @max(@as(u16, 1), self.weights_q8[h]);
+            self.alloc_blocks[h] = self.min_blocks_per_head;
+        }
+        const extra: u64 = self.total_budget_blocks - min_req;
+        if (extra == 0 or weight_sum == 0) return;
+
+        var distributed: u64 = 0;
+        var rem_q16: [MAX_KV_HEADS]u64 = @splat(0);
+        for (0..self.num_heads) |h| {
+            const w: u64 = @max(@as(u16, 1), self.weights_q8[h]);
+            const num = extra * w;
+            const add = num / weight_sum;
+            rem_q16[h] = ((num % weight_sum) << 16) / weight_sum;
+            self.alloc_blocks[h] += @intCast(add);
+            distributed += add;
+        }
+        var leftover: u64 = extra - distributed;
+        var used: [MAX_KV_HEADS]bool = @splat(false);
+        while (leftover > 0) : (leftover -= 1) {
+            var best_h: usize = 0;
+            var best_found = false;
+            for (0..self.num_heads) |h| {
+                if (used[h]) continue;
+                if (!best_found or
+                    rem_q16[h] > rem_q16[best_h] or
+                    (rem_q16[h] == rem_q16[best_h] and self.weights_q8[h] > self.weights_q8[best_h]))
+                {
+                    best_h = h;
+                    best_found = true;
+                }
+            }
+            if (!best_found) break;
+            self.alloc_blocks[best_h] += 1;
+            used[best_h] = true;
+        }
+    }
+
+    pub fn budgetForHead(self: *const HeadBudgetProfile, head_idx: u16) u32 {
+        if (head_idx >= self.num_heads) return 0;
+        return self.alloc_blocks[head_idx];
+    }
+
+    pub fn retentionPriority(self: *const HeadBudgetProfile, head_idx: u16) u16 {
+        if (head_idx >= self.num_heads) return 0;
+        return self.weights_q8[head_idx];
+    }
+};
+
+/// ArkVale (NeurIPS'24) recallable page tombstone retaining lightweight page digests
+/// for demoted RAM/SSD blocks so sparse/needle lookups can recall evicted pages losslessly
+/// without full prefill recomputation (arXiv:2604.08426).
+pub const RecallableTombstone = struct {
+    block_hash: u64 = 0,
+    steer_salt: u128 = 0,
+    tokens: [BLOCK_SIZE]u32 = @splat(0),
+    summary_digest: u64 = 0,
+    prior_tier: vpage.Tier = .none,
+    offload_slot: u32 = vpage.NONE,
+    evicted_tick: u64 = 0,
+    chunk_id: u32 = 0,
+    recall_count: u32 = 0,
+    lossless_backed: bool = false,
+    valid: bool = false,
+};
+
+/// Bounded zero-allocation ring table of ArkVale `RecallableTombstone` entries.
+pub const RecallableTombstoneTable = struct {
+    entries: [MAX_RECALLABLE_TOMBSTONES]RecallableTombstone = @splat(.{}),
+    write_cursor: usize = 0,
+    count: usize = 0,
+    recalls_hit: u64 = 0,
+    recalls_miss: u64 = 0,
+    overwrites: u64 = 0,
+
+    pub fn clear(self: *RecallableTombstoneTable) void {
+        self.* = .{};
+    }
+
+    pub fn len(self: *const RecallableTombstoneTable) usize {
+        return self.count;
+    }
+
+    pub fn record(
+        self: *RecallableTombstoneTable,
+        node: *const RadixNode,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+        tick: u64,
+    ) void {
+        const backed = (prior_tier == .ram or prior_tier == .disk) and offload_slot != vpage.NONE;
+        const slot = self.write_cursor;
+        if (self.entries[slot].valid) {
+            self.overwrites +%= 1;
+        } else {
+            self.count += 1;
+        }
+        self.entries[slot] = .{
+            .block_hash = node.block_hash,
+            .steer_salt = node.steer_salt,
+            .tokens = node.tokens,
+            .summary_digest = summary_digest,
+            .prior_tier = prior_tier,
+            .offload_slot = offload_slot,
+            .evicted_tick = tick,
+            .chunk_id = node.chunk_id,
+            .recall_count = 0,
+            .lossless_backed = backed,
+            .valid = true,
+        };
+        self.write_cursor = (slot + 1) % MAX_RECALLABLE_TOMBSTONES;
+    }
+
+    pub fn peekByTokens(
+        self: *const RecallableTombstoneTable,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+    ) ?RecallableTombstone {
+        const h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        for (self.entries) |e| {
+            if (!e.valid or !e.lossless_backed) continue;
+            if (e.block_hash == h and e.steer_salt == steer_salt and std.mem.eql(u32, &e.tokens, tokens)) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    pub fn recallByTokens(
+        self: *RecallableTombstoneTable,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+    ) ?RecallableTombstone {
+        const h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        for (&self.entries) |*e| {
+            if (!e.valid or !e.lossless_backed) continue;
+            if (e.block_hash == h and e.steer_salt == steer_salt and std.mem.eql(u32, &e.tokens, tokens)) {
+                e.recall_count +|= 1;
+                self.recalls_hit +%= 1;
+                return e.*;
+            }
+        }
+        self.recalls_miss +%= 1;
+        return null;
+    }
+
+    pub fn findByDigest(self: *const RecallableTombstoneTable, summary_digest: u64) ?RecallableTombstone {
+        for (self.entries) |e| {
+            if (e.valid and e.lossless_backed and e.summary_digest == summary_digest) return e;
+        }
+        return null;
+    }
+};
+
+/// `/v1/spotlight` pinning hook reusing the existing `RadixNode.protected` bit so
+/// spotlighted spans stay exempt from SLRU cap demotion and eviction.
+pub const SpotlightPinHook = struct {
+    pinned_count: usize = 0,
+    pin_calls: u64 = 0,
+    unpin_calls: u64 = 0,
+
+    pub fn pinSpan(self: *SpotlightPinHook, tree: *RadixTree, node_ids: []const u32) usize {
+        self.pin_calls +%= 1;
+        var added: usize = 0;
+        for (node_ids) |nid| {
+            if (nid >= tree.nodes.items.len or !tree.nodes.items[nid].alive) continue;
+            const node = &tree.nodes.items[nid];
+            if (node.spotlight_pinned) continue;
+            const was_protected = node.protected;
+            node.spotlight_pinned = true;
+            node.protected = true;
+            if (!was_protected and node.tier == .vram) {
+                tree.protected_vram_count += 1;
+            }
+            tree.syncNodeLists(nid);
+            self.pinned_count += 1;
+            added += 1;
+        }
+        return added;
+    }
+
+    pub fn unpinSpan(self: *SpotlightPinHook, tree: *RadixTree, node_ids: []const u32) usize {
+        self.unpin_calls +%= 1;
+        var removed: usize = 0;
+        for (node_ids) |nid| {
+            if (nid >= tree.nodes.items.len or !tree.nodes.items[nid].alive) continue;
+            const node = &tree.nodes.items[nid];
+            if (!node.spotlight_pinned) continue;
+            node.spotlight_pinned = false;
+            if (node.hit_count < 2 and node.protected) {
+                node.protected = false;
+                if (node.tier == .vram and tree.protected_vram_count > 0) {
+                    tree.protected_vram_count -= 1;
+                }
+            }
+            tree.syncNodeLists(nid);
+            if (self.pinned_count > 0) self.pinned_count -= 1;
+            removed += 1;
+        }
+        return removed;
+    }
+
+    pub fn isPinned(tree: *const RadixTree, nid: u32) bool {
+        if (nid >= tree.nodes.items.len) return false;
+        const n = &tree.nodes.items[nid];
+        return n.alive and n.protected and n.spotlight_pinned;
+    }
+};
+
+/// CacheBlend (EuroSys'25, arXiv:2405.16444) inline dirty bitmask tracking which reused
+/// non-prefix chunks require selective cross-chunk KV recomputation.
+pub const CacheBlendMask = struct {
+    bits: u64 = 0,
+    total_chunks: u8 = 0,
+    recompute_ratio_q16: u16 = 0,
+
+    pub fn markDirty(self: *CacheBlendMask, chunk_idx: usize) void {
+        if (chunk_idx >= MAX_BLEND_CHUNKS) return;
+        self.bits |= (@as(u64, 1) << @intCast(chunk_idx));
+    }
+
+    pub fn isDirty(self: CacheBlendMask, chunk_idx: usize) bool {
+        if (chunk_idx >= MAX_BLEND_CHUNKS) return true;
+        return (self.bits & (@as(u64, 1) << @intCast(chunk_idx))) != 0;
+    }
+
+    pub fn dirtyCount(self: CacheBlendMask) usize {
+        return @popCount(self.bits);
+    }
+
+    pub fn cleanCount(self: CacheBlendMask) usize {
+        const d = self.dirtyCount();
+        return if (self.total_chunks > d) self.total_chunks - d else 0;
+    }
+
+    pub fn needsFullRecompute(self: CacheBlendMask) bool {
+        return self.total_chunks > 0 and self.dirtyCount() >= self.total_chunks;
+    }
+
+    pub fn refreshRatio(self: *CacheBlendMask) void {
+        if (self.total_chunks == 0) {
+            self.recompute_ratio_q16 = 0;
+            return;
+        }
+        const d: u64 = @intCast(@min(self.dirtyCount(), self.total_chunks));
+        self.recompute_ratio_q16 = @intCast((d * 65_535) / @as(u64, self.total_chunks));
+    }
+};
+
+pub const ChunkBlendScanResult = struct {
+    matched_chunks: usize = 0,
+    recomputed_chunks: usize = 0,
+    dirty_mask: CacheBlendMask = .{},
 };
 
 /// Maximum entries held inline by `ChunkReuseIndex` (zero heap allocation).
@@ -1800,6 +2246,52 @@ pub const ChunkReuseIndex = struct {
             ctx_hash = chainContextHash(ctx_hash, blk_ptr, steer_salt);
         }
         return matched;
+    }
+
+    /// Scans aligned `BLOCK_SIZE` chunks and emits a CacheBlend selective-recompute dirty mask.
+    /// Any cache miss is marked dirty; hits whose divergence exceeds `recompute_threshold_q16`
+    /// (or the boundary chunk immediately following a miss when no divergence scores are supplied)
+    /// are also marked dirty so cross-chunk attention stays accurate without full recompute.
+    pub fn scanReusableChunksWithBlend(
+        self: *ChunkReuseIndex,
+        tokens: []const u32,
+        steer_salt: u128,
+        base_position: u32,
+        initial_context_hash: u64,
+        divergence_scores_q16: []const u16,
+        recompute_threshold_q16: u16,
+    ) ChunkBlendScanResult {
+        const n_chunks = @min(tokens.len / BLOCK_SIZE, MAX_BLEND_CHUNKS);
+        var res = ChunkBlendScanResult{
+            .dirty_mask = .{ .total_chunks = @intCast(n_chunks) },
+        };
+        var ctx_hash = initial_context_hash;
+        var prev_missed = false;
+        for (0..n_chunks) |ci| {
+            const off = std.math.cast(u32, ci * BLOCK_SIZE) orelse break;
+            const pos = std.math.add(u32, base_position, off) catch break;
+            const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[ci * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
+            const hit = self.lookup(blk_ptr, steer_salt, pos, ctx_hash) != null;
+            if (hit) {
+                res.matched_chunks += 1;
+                const force_blend = if (ci < divergence_scores_q16.len)
+                    divergence_scores_q16[ci] > recompute_threshold_q16
+                else
+                    prev_missed;
+                if (force_blend) {
+                    res.dirty_mask.markDirty(ci);
+                    res.recomputed_chunks += 1;
+                }
+                prev_missed = false;
+            } else {
+                res.dirty_mask.markDirty(ci);
+                res.recomputed_chunks += 1;
+                prev_missed = true;
+            }
+            ctx_hash = chainContextHash(ctx_hash, blk_ptr, steer_salt);
+        }
+        res.dirty_mask.refreshRatio();
+        return res;
     }
 };
 
