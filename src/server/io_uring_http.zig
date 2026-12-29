@@ -1228,6 +1228,7 @@ pub const IoUringHttpServer = struct {
             error.SchemaTooComplex,
             error.InvalidPrompt,
             error.InvalidPromptLength,
+            error.InvalidTokenId,
             error.InvalidArgs,
             error.InvalidSpotlightRequest,
             error.EmptyContextTokens,
@@ -1297,8 +1298,13 @@ pub const IoUringHttpServer = struct {
     }
 
     fn encodePromptTokens(self: *IoUringHttpServer, prompt: []const u8, images: []const mm.DecodedImage) ![]u32 {
+        return self.encodePromptTokensWithOpts(prompt, images, null);
+    }
+
+    fn encodePromptTokensWithOpts(self: *IoUringHttpServer, prompt: []const u8, images: []const mm.DecodedImage, add_special_tokens: ?bool) ![]u32 {
         const minfo = self.model_info;
         const is_real = minfo.is_real_weights;
+        const add_bos = add_special_tokens orelse false;
         const vocab_mod: u32 = if (minfo.vocab_size > 16) minfo.vocab_size - 8 else minfo.vocab_size;
         if (self.tok) |t| {
             if (is_real and images.len > 0) {
@@ -1319,7 +1325,7 @@ pub const IoUringHttpServer = struct {
                         }
                     }
                     if (next_pos > cursor) {
-                        const seg_ids = try t.encode(self.allocator, prompt[cursor..next_pos], false);
+                        const seg_ids = try t.encode(self.allocator, prompt[cursor..next_pos], add_bos and ids.items.len == 0);
                         defer self.allocator.free(seg_ids);
                         try ids.appendSlice(self.allocator, seg_ids);
                     }
@@ -1355,7 +1361,7 @@ pub const IoUringHttpServer = struct {
                 if (ids.items.len > 0) return try ids.toOwnedSlice(self.allocator);
                 ids.deinit(self.allocator);
             }
-            const raw_ids = try t.encode(self.allocator, prompt, false);
+            const raw_ids = try t.encode(self.allocator, prompt, add_bos);
             if (raw_ids.len > 0) {
                 if (!is_real) {
                     for (raw_ids) |*id| id.* = (id.* % vocab_mod) + 4;
@@ -1745,16 +1751,23 @@ pub const IoUringHttpServer = struct {
                     if (tok_ids.len == 0 or (self.model_info.max_seq_len > 0 and tok_ids.len >= self.model_info.max_seq_len)) {
                         return error.InvalidPromptLength;
                     }
+                    if (self.model_info.vocab_size > 0) {
+                        for (tok_ids) |tid| {
+                            if (tid >= self.model_info.vocab_size) return error.InvalidTokenId;
+                        }
+                    }
                     const owned = try self.allocator.dupe(u32, tok_ids);
                     break :blk owned;
-                } else try self.encodePromptTokens(req.prompt_text, req.images);
+                } else try self.encodePromptTokensWithOpts(req.prompt_text, req.images, req.add_special_tokens);
                 var prompt_ids_transferred = false;
                 errdefer if (!prompt_ids_transferred) self.allocator.free(prompt_ids);
                 const eos_id = (if (self.tok) |t| t.eos_id else null) orelse self.default_eos_id;
 
-                // Dedicated synchronous eval path for `/v1/completions` with `prompt_logprobs` or `echo`.
-                if (req.route == .completions and (req.prompt_logprobs != null or req.echo)) {
-                    const top_k: u16 = if (req.prompt_logprobs) |pk| pk else req.top_logprobs;
+                // Dedicated synchronous eval path for `/v1/completions` with `prompt_logprobs`.
+                // Plain `echo: true` without `prompt_logprobs`/`logprobs` stays on the normal path
+                // so it never forces logprob extraction or serializes `logprobs`.
+                if (req.route == .completions and req.prompt_logprobs != null) {
+                    const top_k: u16 = req.prompt_logprobs.?;
                     const model_owned = req.model_name;
                     req.model_name = &.{};
                     c.keep_alive = parsed.keep_alive;
@@ -1775,8 +1788,8 @@ pub const IoUringHttpServer = struct {
                             .model_name = model_owned,
                             .prompt_ids = prompt_ids,
                             .top_k = top_k,
-                            .want_prompt_logprobs = req.prompt_logprobs != null,
-                            .want_completion_logprobs = req.logprobs or req.echo,
+                            .want_prompt_logprobs = true,
+                            .want_completion_logprobs = req.logprobs,
                             .echo = req.echo,
                             .sampling = req.sampling,
                             .eos_id = eos_id,
@@ -1798,8 +1811,8 @@ pub const IoUringHttpServer = struct {
                             model_owned,
                             prompt_ids,
                             top_k,
-                            req.prompt_logprobs != null,
-                            req.logprobs or req.echo,
+                            true,
+                            req.logprobs,
                             req.echo,
                             req.sampling,
                             eos_id,
@@ -1837,6 +1850,16 @@ pub const IoUringHttpServer = struct {
                 c.req_start_ns = prof_mod.nowMonotonicNs();
                 c.first_tok_ns = 0;
                 c.stream_text_acc.clearRetainingCapacity();
+                if (req.route == .completions and req.echo) {
+                    if (req.prompt_token_ids) |tids| {
+                        for (tids) |tid| {
+                            const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
+                            try c.stream_text_acc.appendSlice(self.allocator, s);
+                        }
+                    } else {
+                        try c.stream_text_acc.appendSlice(self.allocator, req.prompt_text);
+                    }
+                }
                 c.audio_acc.clearRetainingCapacity();
                 c.native_protocol = (req.route == .chat_completions or req.route == .responses or req.route == .anthropic_messages);
                 c.allow_native_tools = c.native_protocol and req.allow_native_tools;
@@ -7559,7 +7582,6 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
                 const pa = std.heap.page_allocator;
                 const cases = [_][]const u8{
                     "{\"model\":\"test\",\"prompt\":[1,2,3],\"max_tokens\":1,\"prompt_logprobs\":64}",
-                    "{\"model\":\"test\",\"prompt\":\"hi\",\"max_tokens\":1,\"echo\":true}",
                     "{\"model\":\"test\",\"prompt\":\"hi\",\"max_tokens\":1,\"logprobs\":3}",
                 };
                 for (cases) |body| {
@@ -7568,6 +7590,12 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
                     const resp = tcpExchange(pa, ctx.port, req, "HTTP/1.1 501 Not Implemented") catch return;
                     defer pa.free(resp);
                 }
+                // Out-of-vocabulary token IDs must fail closed with HTTP 400.
+                const oov_body = "{\"model\":\"test\",\"prompt\":[1,256,3],\"max_tokens\":1}";
+                const oov_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ oov_body.len, oov_body }) catch return;
+                defer pa.free(oov_req);
+                const oov_resp = tcpExchange(pa, ctx.port, oov_req, "HTTP/1.1 400 Bad Request") catch return;
+                defer pa.free(oov_resp);
                 const cbody = "{\"model\":\"test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":5}";
                 const creq = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ cbody.len, cbody }) catch return;
                 defer pa.free(creq);
@@ -7722,7 +7750,7 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
             fn run(ctx: *@This()) void {
                 defer ctx.stop.store(true, .release);
                 const pa = std.heap.page_allocator;
-                // (a) /v1/completions prompt_logprobs=64 with token-id array + echo=true
+                // (a) /v1/completions prompt_logprobs=64 with token-id array + echo=true (without `logprobs` -> must NOT emit `logprobs`)
                 ctx.stage = "a_exchange";
                 const p_body = "{\"model\":\"test\",\"prompt\":[1,2,3],\"max_tokens\":1,\"temperature\":0,\"prompt_logprobs\":64,\"add_special_tokens\":false,\"echo\":true}";
                 const p_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ p_body.len, p_body }) catch return;
@@ -7733,8 +7761,18 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
                 if (std.mem.indexOf(u8, p_resp, "\"2\":{\"logprob\":-3.5,\"rank\":99") == null) return;
                 ctx.stage = "a_top";
                 if (std.mem.indexOf(u8, p_resp, "\"10\":{\"logprob\":-0.3,\"rank\":1") == null) return;
-                ctx.stage = "a_logprobs";
-                if (std.mem.indexOf(u8, p_resp, "\"logprobs\":{\"text_offset\":[") == null) return;
+                ctx.stage = "a_no_logprobs";
+                if (std.mem.indexOf(u8, p_resp, "\"logprobs\":") != null) return;
+
+                // (a2) /v1/completions prompt_logprobs=64 + logprobs=5 + echo=true -> emits both
+                ctx.stage = "a2_exchange";
+                const p2_body = "{\"model\":\"test\",\"prompt\":[1,2,3],\"max_tokens\":1,\"temperature\":0,\"prompt_logprobs\":64,\"logprobs\":5,\"add_special_tokens\":false,\"echo\":true}";
+                const p2_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ p2_body.len, p2_body }) catch return;
+                defer pa.free(p2_req);
+                const p2_resp = tcpExchange(pa, ctx.port, p2_req, "\"prompt_logprobs\":[null,") catch return;
+                defer pa.free(p2_resp);
+                ctx.stage = "a2_logprobs";
+                if (std.mem.indexOf(u8, p2_resp, "\"logprobs\":{\"text_offset\":[") == null) return;
 
                 // (b) /v1/chat/completions non-stream with logprobs=true, top_logprobs=5, chat_template_kwargs.enable_thinking=false
                 ctx.stage = "b_exchange";

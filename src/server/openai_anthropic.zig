@@ -285,7 +285,7 @@ pub const ParsedApiRequest = struct {
     }
 
     pub fn requestsLogprobs(self: *const ParsedApiRequest) bool {
-        return self.logprobs or self.prompt_logprobs != null or self.echo;
+        return self.logprobs or self.prompt_logprobs != null;
     }
 
     /// Deterministic best-effort hash of `prompt_cache_key` for cache-affinity
