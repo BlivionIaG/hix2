@@ -669,14 +669,16 @@ __device__ __forceinline__ void qwen4_v7_dot_loop(
     }
 }
 
-// Single-wave 16-row HI2 v7 GEMM (MaxM token weight reuse, optional split-K).
-// Lane mapping matches hi2_v7.hip: row_in = lane >> 1 (0..15), khalf = lane & 1 (0..1).
-// When partial_out != nullptr, wave writes float[MaxM][32] partials (unscaled by row_scale)
-// into partial_out[m * 32 + row_in] (caller handles __syncthreads() + row_scale epilogue).
 template <uint32_t MaxM, bool IdentityRows>
-__device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
+__device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
     G_CPTR(Hix2Hi2V7Desc) desc,
     uint32_t rt,
+    uint32_t n_rt,
+    uint32_t n_kt,
+    uint32_t k_cols,
+    uint32_t cid,
+    uint32_t n_words,
+    bool is_soa,
     uint32_t m_act,
     uint64_t xrp,
     uint64_t orp,
@@ -687,37 +689,26 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
     uint64_t out_off,
     bool out_f32,
     uint32_t lane,
-    uint32_t sk_part = 0u,
-    uint32_t sk_splits = 1u,
-    float* partial_out = nullptr,
-    uint64_t x_raw_va = 0ull,
-    uint32_t x_raw_div = 1u) {
-    const uint32_t n_rt = desc->r_total >> 4;
-    if (rt >= n_rt || m_act == 0u) return;
-    const uint32_t k_cols = desc->k_cols;
-    const uint32_t n_kt = k_cols >> 4;
+    uint32_t sk_part,
+    uint32_t sk_splits,
+    float* partial_out,
+    uint64_t x_raw_va,
+    uint32_t x_raw_div) {
     const uint32_t k_u32 = k_cols >> 2;
-    const uint32_t cid = static_cast<uint32_t>(desc->uniform_cid);
-    const uint32_t n_words = desc->n_words;
-    const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
     G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
     G_CPTR(uint32_t) x_u32_base = reinterpret_cast<G_CPTR(uint32_t)>(x_i8_va);
     G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(x_sc_va);
-
     constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
     constexpr uint64_t kPackMask = (1ull << kPackBits) - 1ull;
-
     const uint32_t row_in = lane >> 1;
     const uint32_t khalf = lane & 1u;
     const uint32_t row = (rt << 4) + row_in;
 
-    // Precompute per-token source offsets for up to MaxM rows (all live only when m < m_act).
     int32_t acc[MaxM];
     #pragma unroll
     for (uint32_t m = 0u; m < MaxM; ++m) acc[m] = 0;
 
     if (cid == HIX2_HI2V7_CID_DRAFT_U2) {
-        // Rare draft codec: compute per-lane dot4 via row_in = lane & 15, half = lane >> 4.
         const uint32_t dr_in = lane & 15u;
         const uint32_t dr_half = lane >> 4;
         const uint32_t dr_row = (rt << 4) + dr_in;
@@ -771,44 +762,6 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
         return;
     }
 
-    if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
-        if (!is_soa && desc->blk_k == 0u) {
-            if (cid == HIX2_HI2V7_CID_PLAIN8 && ((desc->codes_va & 15ull) == 0ull)) {
-                qwen4_v7_plain8_aos_wmma_wave<MaxM, IdentityRows>(
-                    desc, rt, n_rt, n_kt, k_cols, m_act, xrp, orp,
-                    x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32,
-                    lane, sk_part, sk_splits, partial_out, x_raw_va, x_raw_div);
-                return;
-            }
-#if defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
-            if (cid == 9u || cid == 10u || cid == 17u || cid == 18u || cid == 38u) {
-                int32_t wacc[(MaxM + 1u) >> 1];
-                switch (cid) {
-                case 9u:
-                    qwen4_v7_aos_wmma_loop<9u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
-                    break;
-                case 10u:
-                    qwen4_v7_aos_wmma_loop<10u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
-                    break;
-                case 17u:
-                    qwen4_v7_aos_wmma_loop<17u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
-                    break;
-                case 18u:
-                    qwen4_v7_aos_wmma_loop<18u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
-                    break;
-                default:
-                    qwen4_v7_aos_wmma_loop<38u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
-                    break;
-                }
-                qwen4_v7_store_wmma_epilogue<MaxM, IdentityRows>(
-                    desc, rt, k_cols, m_act, xrp, orp, x_sc_va, out_va, out_stride, out_off,
-                    out_f32, lane, partial_out, x_raw_va, x_raw_div, wacc);
-                return;
-            }
-#endif
-        }
-    }
-
     G_CPTR(uint32_t) x_ptrs[MaxM];
     #pragma unroll
     for (uint32_t m = 0u; m < MaxM; ++m) {
@@ -821,30 +774,34 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
     }
 
     if (!is_soa) {
-        switch (cid) {
-        case HIX2_HI2V7_CID_PLAIN8:
-            qwen4_v7_dot_loop<HIX2_HI2V7_CID_PLAIN8, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
-            break;
+        if constexpr (!hix2_kir::kTargetArch.has_wmma_i8) {
+            switch (cid) {
+            case HIX2_HI2V7_CID_PLAIN8:
+                qwen4_v7_dot_loop<HIX2_HI2V7_CID_PLAIN8, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
+                break;
 #if defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
-        case 9u:
-            qwen4_v7_dot_loop<9u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
-            break;
-        case 10u:
-            qwen4_v7_dot_loop<10u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
-            break;
-        case 17u:
-            qwen4_v7_dot_loop<17u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
-            break;
-        case 18u:
-            qwen4_v7_dot_loop<18u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
-            break;
-        case 38u:
-            qwen4_v7_dot_loop<38u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
-            break;
+            case 9u:
+                qwen4_v7_dot_loop<9u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
+                break;
+            case 10u:
+                qwen4_v7_dot_loop<10u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
+                break;
+            case 17u:
+                qwen4_v7_dot_loop<17u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
+                break;
+            case 18u:
+                qwen4_v7_dot_loop<18u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
+                break;
+            case 38u:
+                qwen4_v7_dot_loop<38u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
+                break;
 #endif
-        default:
+            default:
+                qwen4_v7_dot_loop<0u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
+                break;
+            }
+        } else {
             qwen4_v7_dot_loop<0u, false, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
-            break;
         }
     } else {
         qwen4_v7_dot_loop<0u, true, MaxM, IdentityRows>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_ptrs, acc);
@@ -878,6 +835,82 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
             }
         }
     }
+}
+
+// Single-wave 16-row HI2 v7 GEMM (MaxM token weight reuse, optional split-K).
+// Lane mapping matches hi2_v7.hip: row_in = lane >> 1 (0..15), khalf = lane & 1 (0..1).
+// When partial_out != nullptr, wave writes float[MaxM][32] partials (unscaled by row_scale)
+// into partial_out[m * 32 + row_in] (caller handles __syncthreads() + row_scale epilogue).
+template <uint32_t MaxM, bool IdentityRows>
+__device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
+    G_CPTR(Hix2Hi2V7Desc) desc,
+    uint32_t rt,
+    uint32_t m_act,
+    uint64_t xrp,
+    uint64_t orp,
+    uint64_t x_i8_va,
+    uint64_t x_sc_va,
+    uint64_t out_va,
+    uint32_t out_stride,
+    uint64_t out_off,
+    bool out_f32,
+    uint32_t lane,
+    uint32_t sk_part = 0u,
+    uint32_t sk_splits = 1u,
+    float* partial_out = nullptr,
+    uint64_t x_raw_va = 0ull,
+    uint32_t x_raw_div = 1u) {
+    const uint32_t n_rt = desc->r_total >> 4;
+    if (rt >= n_rt || m_act == 0u) return;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t n_kt = k_cols >> 4;
+    const uint32_t cid = static_cast<uint32_t>(desc->uniform_cid);
+    const uint32_t n_words = desc->n_words;
+    const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
+
+    if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
+        if (!is_soa && desc->blk_k == 0u) {
+            if (cid == HIX2_HI2V7_CID_PLAIN8 && ((desc->codes_va & 15ull) == 0ull)) {
+                qwen4_v7_plain8_aos_wmma_wave<MaxM, IdentityRows>(
+                    desc, rt, n_rt, n_kt, k_cols, m_act, xrp, orp,
+                    x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32,
+                    lane, sk_part, sk_splits, partial_out, x_raw_va, x_raw_div);
+                return;
+            }
+#if defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
+            if (cid == 9u || cid == 10u || cid == 17u || cid == 18u || cid == 38u) {
+                G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+                int32_t wacc[(MaxM + 1u) >> 1];
+                switch (cid) {
+                case 9u:
+                    qwen4_v7_aos_wmma_loop<9u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
+                    break;
+                case 10u:
+                    qwen4_v7_aos_wmma_loop<10u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
+                    break;
+                case 17u:
+                    qwen4_v7_aos_wmma_loop<17u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
+                    break;
+                case 18u:
+                    qwen4_v7_aos_wmma_loop<18u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
+                    break;
+                default:
+                    qwen4_v7_aos_wmma_loop<38u, MaxM, IdentityRows>(codes, n_words, rt, n_rt, n_kt, k_cols, m_act, xrp, x_i8_va, lane, sk_part, sk_splits, wacc);
+                    break;
+                }
+                qwen4_v7_store_wmma_epilogue<MaxM, IdentityRows>(
+                    desc, rt, k_cols, m_act, xrp, orp, x_sc_va, out_va, out_stride, out_off,
+                    out_f32, lane, partial_out, x_raw_va, x_raw_div, wacc);
+                return;
+            }
+#endif
+        }
+    }
+
+    qwen4_hi2v7_gemm_wave_m_fallback<MaxM, IdentityRows>(
+        desc, rt, n_rt, n_kt, k_cols, cid, n_words, is_soa, m_act, xrp, orp,
+        x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32,
+        lane, sk_part, sk_splits, partial_out, x_raw_va, x_raw_div);
 }
 
 template <uint32_t MaxM, bool IdentityRows, typename Fn>
