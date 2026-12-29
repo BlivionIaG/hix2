@@ -2003,6 +2003,10 @@ pub const IoUringHttpServer = struct {
                         try api.appendResponsesSseCreatedEscaped(alloc, out, ctx[0], ctx[1], ctx[2]);
                     }
                 }.run);
+            } else if (c.route == .completions and c.stream_text_acc.items.len > 0) {
+                // Emit echoed prompt text as the initial SSE delta (independent of logprobs).
+                try self.appendOpenAiChunkedDelta(c, c.stream_text_acc.items, null);
+                c.stream_text_acc.clearRetainingCapacity();
             }
             if (coalesce_send) {
                 try self.markDirty(idx);
@@ -7793,6 +7797,18 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
                 defer pa.free(s_resp);
                 ctx.stage = "c_done";
                 if (std.mem.indexOf(u8, s_resp, "data: [DONE]") == null) return;
+
+                // (d) /v1/completions streaming SSE with echo=true (no logprobs) emits initial prompt delta
+                ctx.stage = "d_exchange";
+                const e_body = "{\"model\":\"test\",\"stream\":true,\"prompt\":\"echoed:\",\"max_tokens\":1,\"echo\":true}";
+                const e_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ e_body.len, e_body }) catch return;
+                defer pa.free(e_req);
+                const e_resp = tcpExchange(pa, ctx.port, e_req, "\"text\":\"echoed:\"") catch return;
+                defer pa.free(e_resp);
+                ctx.stage = "d_no_logprobs";
+                if (std.mem.indexOf(u8, e_resp, "\"logprobs\":") != null) return;
+                ctx.stage = "d_done";
+                if (std.mem.indexOf(u8, e_resp, "data: [DONE]") == null) return;
                 ctx.stage = "ok";
                 ctx.ok = true;
             }
