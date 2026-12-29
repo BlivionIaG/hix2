@@ -301,6 +301,31 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
     }
 }
 
+fn jsonValueByteLen(val: std.json.Value) u64 {
+    return switch (val) {
+        .string => |s| s.len +| 2,
+        .number_string => |s| s.len,
+        .integer, .float => 8,
+        .bool => 5,
+        .null => 4,
+        .array => |arr| blk: {
+            var total: u64 = 2;
+            for (arr.items) |item| {
+                total +|= jsonValueByteLen(item) +| 1;
+            }
+            break :blk total;
+        },
+        .object => |obj| blk: {
+            var total: u64 = 2;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                total +|= entry.key_ptr.len +| 4 +| jsonValueByteLen(entry.value_ptr.*);
+            }
+            break :blk total;
+        },
+    };
+}
+
 /// Extracts routing hints from an OpenAI or Anthropic JSON request body.
 /// Uses the exact same `Wyhash(0, key)` hash as `openai_anthropic.zig:promptCacheKeyHash`.
 pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) PromptHints {
@@ -347,6 +372,27 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         saw_prefix_content = true;
         hasher.update("sys:");
         updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision);
+    }
+    if (root.get("instructions")) |inst| {
+        saw_prefix_content = true;
+        hasher.update("inst:");
+        updatePrefixHashAndBytes(inst, &hasher, &text_bytes, &hints.requires_vision);
+    }
+    if (root.get("tools")) |tools| {
+        text_bytes +|= jsonValueByteLen(tools);
+    }
+    if (root.get("functions")) |funcs| {
+        text_bytes +|= jsonValueByteLen(funcs);
+    }
+    if (root.get("response_format")) |rf| {
+        text_bytes +|= jsonValueByteLen(rf);
+    }
+    if (root.get("text")) |txt| {
+        if (txt == .object) {
+            if (txt.object.get("format")) |fmt| {
+                text_bytes +|= jsonValueByteLen(fmt);
+            }
+        }
     }
     if (root.get("messages")) |msgs| {
         if (msgs == .array and msgs.array.items.len > 0) {
@@ -541,6 +587,18 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expectEqual(@as(u64, 512), h3.max_output_tokens);
     const h4 = extractPromptHints(alloc, "{\"max_tokens\":256}");
     try std.testing.expectEqual(@as(u64, 256), h4.max_output_tokens);
+
+    const no_tools = extractPromptHints(alloc, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    const with_tools = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search documents across the corpus\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}}}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"schema\":{\"type\":\"object\"}}}}",
+    );
+    try std.testing.expect(with_tools.estimated_prompt_tokens > no_tools.estimated_prompt_tokens + 40);
+    const with_text_fmt = extractPromptHints(
+        alloc,
+        "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"out\",\"schema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}}}}",
+    );
+    try std.testing.expect(with_text_fmt.estimated_prompt_tokens > no_tools.estimated_prompt_tokens + 20);
 
     const stripped = (try stripPromptCacheKeyAlloc(alloc, "{\"model\":\"q\",\"prompt_cache_key\":\"sess-1\",\"messages\":[]}")).?;
     defer alloc.free(stripped);
