@@ -6628,66 +6628,9 @@ pub fn submitLayerGdn(
             gw.out.isV7() and gw.out.v7_mat0 != null and
             gw.out.v7_mat0.?.rot_in == 128 and
             gw.out.v7_mat0.?.k_out == 0;
-        const can_metal_gdn_atomic = can_metal_gdn_fwht and
-            (m_tot == 1 and items.len == 1 and d_k == 128 and h_k > 0 and (h_v % h_k) == 0) and
-            (rk.k.gdn_rec_norm_fwht_atomic != null) and
-            (rk.scratch.gdn_arrive_ctr.size >= 32);
-        var ran_gdn_atomic = false;
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
             const m_i: u32 = @intCast(it.tokens.len);
-            if (can_metal_gdn_atomic and m_i == 1) {
-                const m7 = gw.out.v7_mat0.?;
-                const GdnAtomicArgs = extern struct {
-                    qkv_va: u64,
-                    a_va: u64,
-                    b_va: u64,
-                    a_log_va: u64,
-                    dt_bias_va: u64,
-                    state_io_va: u64,
-                    y_raw_va: u64,
-                    z_va: u64,
-                    norm_w_va: u64,
-                    inv_col_scale_va: u64,
-                    out_i8_va: u64,
-                    out_sc_va: u64,
-                    sync_va: u64,
-                    num_k_heads: u32,
-                    num_v_heads: u32,
-                    output_gate_type: u32,
-                    col_off: u32,
-                    seed: u32,
-                    eps: f32,
-                    q_scale: f32,
-                    pad: u32,
-                };
-                const ga = GdnAtomicArgs{
-                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
-                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
-                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
-                    .a_log_va = gw.a_log.va,
-                    .dt_bias_va = gw.dt_bias.va,
-                    .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
-                    .y_raw_va = rk.scratch.gdn_y_raw.va,
-                    .z_va = rk.scratch.gdn_z.va + toff * @as(u64, vdim) * 2,
-                    .norm_w_va = gw.norm.va,
-                    .inv_col_scale_va = m7.inv_col_scale_va,
-                    .out_i8_va = rk.scratch.x_i8.va,
-                    .out_sc_va = rk.scratch.x_sc.va,
-                    .sync_va = rk.scratch.gdn_arrive_ctr.va,
-                    .num_k_heads = h_k,
-                    .num_v_heads = h_v,
-                    .output_gate_type = @backingInt(mc.output_gate_type),
-                    .col_off = 0,
-                    .seed = m7.col_seed,
-                    .eps = mc.rms_norm_eps,
-                    .q_scale = q_scale_gdn,
-                    .pad = 0,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_fwht_atomic.?, .{ h_v, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga), null, q_pipe);
-                ran_gdn_atomic = true;
-                continue;
-            }
             const use_rec_reg = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
                 (d_v == 128) and
                 (rk.scratch.gdn_y_raw.size >= @as(usize, m_i) * @as(usize, vdim) * 4);
@@ -6798,28 +6741,26 @@ pub fn submitLayerGdn(
             }
         }
         if (can_metal_gdn_fwht) {
-            if (!ran_gdn_atomic) {
-                const m7 = gw.out.v7_mat0.?;
-                const gnfa = abi.Hix2Qwen4GdnNormGateFwhtArgs{
-                    .y_raw_va = rk.scratch.gdn_y_raw.va,
-                    .z_va = rk.scratch.gdn_z.va,
-                    .norm_w_va = gw.norm.va,
-                    .inv_col_scale_va = m7.inv_col_scale_va,
-                    .out_i8_va = rk.scratch.x_i8.va,
-                    .out_sc_va = rk.scratch.x_sc.va,
-                    .m_tokens = m_tot,
-                    .num_v_heads = h_v,
-                    .head_dim = d_v,
-                    .output_gate_type = @backingInt(mc.output_gate_type),
-                    .col_off = 0,
-                    .seed = m7.col_seed,
-                    .eps = mc.rms_norm_eps,
-                    .pad = 0,
-                    .fitq_sign_in_va = 0,
-                    .out_sum_va = 0,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate_fwht, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null, q_pipe);
-            }
+            const m7 = gw.out.v7_mat0.?;
+            const gnfa = abi.Hix2Qwen4GdnNormGateFwhtArgs{
+                .y_raw_va = rk.scratch.gdn_y_raw.va,
+                .z_va = rk.scratch.gdn_z.va,
+                .norm_w_va = gw.norm.va,
+                .inv_col_scale_va = m7.inv_col_scale_va,
+                .out_i8_va = rk.scratch.x_i8.va,
+                .out_sc_va = rk.scratch.x_sc.va,
+                .m_tokens = m_tot,
+                .num_v_heads = h_v,
+                .head_dim = d_v,
+                .output_gate_type = @backingInt(mc.output_gate_type),
+                .col_off = 0,
+                .seed = m7.col_seed,
+                .eps = mc.rms_norm_eps,
+                .pad = 0,
+                .fitq_sign_in_va = 0,
+                .out_sum_va = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate_fwht, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null, q_pipe);
             try submitV5DenseMatmulGroup(self, rk, m_tot, &.{.{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -9149,37 +9090,7 @@ fn submitLayerMoePreRouter(
                 self.device.flushQueue(rk.q);
             }
         } else if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0) and (!rk.k.is_metal or rk.k.router_logits.symbol_ptr != 0)) {
-            const use_metal_router_atomic = rk.k.is_metal and m_tot == 1 and (H & 7) == 0 and
-                !use_solospec_shared_router and rk.k.router_atomic != null and
-                rk.scratch.gdn_arrive_ctr.size >= 32 and
-                (((rk.scratch.blk_in.va | lw.moe.gate.va) & 15) == 0);
-            if (use_metal_router_atomic) {
-                const RouterAtomicArgs = extern struct {
-                    x_va: u64,
-                    gate_w_va: u64,
-                    logits_va: u64,
-                    counter_va: u64,
-                    out_ids_va: u64,
-                    out_wts_va: u64,
-                    hidden_size: u32,
-                    num_experts: u32,
-                    top_k: u32,
-                    norm_topk_prob: u32,
-                };
-                const raa = RouterAtomicArgs{
-                    .x_va = rk.scratch.blk_in.va,
-                    .gate_w_va = lw.moe.gate.va,
-                    .logits_va = rk.scratch.r_out.va,
-                    .counter_va = rk.scratch.gdn_arrive_ctr.va + 16,
-                    .out_ids_va = rk.scratch.rids.va,
-                    .out_wts_va = rk.scratch.rwts.va,
-                    .hidden_size = H,
-                    .num_experts = n_exp,
-                    .top_k = top_k,
-                    .norm_topk_prob = router_norm_flags,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.router_atomic.?, .{ (n_exp + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&raa), null, q_pipe);
-            } else if (m_tot <= 32 or (H & 7) != 0) {
+            if (m_tot <= 32 or (H & 7) != 0) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
                     .x_va = rk.scratch.blk_in.va,
                     .gate_w_va = lw.moe.gate.va,
@@ -9218,40 +9129,38 @@ fn submitLayerMoePreRouter(
                 }
                 state.early_fwht_w13[r] = true;
             }
-            if (!use_metal_router_atomic) {
-                const rs = abi.Hix2Qwen4RouterSelectArgs{
+            const rs = abi.Hix2Qwen4RouterSelectArgs{
+                .logits_va = rk.scratch.r_out.va,
+                .out_ids_va = rk.scratch.rids.va,
+                .out_weights_va = rk.scratch.rwts.va,
+                .m_tokens = m_tot,
+                .num_experts = n_exp,
+                .top_k = top_k,
+                .norm_topk_prob = router_norm_flags,
+                .pad = 0,
+                .pad2 = 0,
+            };
+            if (use_solospec_shared_router) {
+                const sr = abi.Hix2SoloSpecSharedRouterArgs{
                     .logits_va = rk.scratch.r_out.va,
+                    .row_weights_va = self.solospec.?.ranks[r].row_weights_dev.va,
                     .out_ids_va = rk.scratch.rids.va,
                     .out_weights_va = rk.scratch.rwts.va,
                     .m_tokens = m_tot,
                     .num_experts = n_exp,
                     .top_k = top_k,
                     .norm_topk_prob = router_norm_flags,
-                    .pad = 0,
-                    .pad2 = 0,
+                    .pad0 = 0,
+                    .pad1 = 0,
                 };
-                if (use_solospec_shared_router) {
-                    const sr = abi.Hix2SoloSpecSharedRouterArgs{
-                        .logits_va = rk.scratch.r_out.va,
-                        .row_weights_va = self.solospec.?.ranks[r].row_weights_dev.va,
-                        .out_ids_va = rk.scratch.rids.va,
-                        .out_weights_va = rk.scratch.rwts.va,
-                        .m_tokens = m_tot,
-                        .num_experts = n_exp,
-                        .top_k = top_k,
-                        .norm_topk_prob = router_norm_flags,
-                        .pad0 = 0,
-                        .pad1 = 0,
-                    };
-                    try self.device.submitKernelEx(rk.q, rk.k.solospec.router_shared_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sr), null, q_pipe);
-                } else if (m_tot > 4) {
-                    try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
-                } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
-                }
+                try self.device.submitKernelEx(rk.q, rk.k.solospec.router_shared_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sr), null, q_pipe);
+            } else if (m_tot > 4) {
+                try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+            } else {
+                try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             }
             try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
-            try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, if (use_metal_router_atomic) q_pipe else q_par);
+            try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
         } else {
             const ra = abi.Hix2Qwen4RouterTopk8Args{
                 .x_va = rk.scratch.blk_in.va,
