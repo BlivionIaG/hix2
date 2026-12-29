@@ -702,8 +702,8 @@ fn validateAdjacentBuffers(
     if (residual.ptr != out.ptr and slicesOverlap(residual, out)) {
         return error.InvalidBufferAliasing;
     }
-    // Reject gate/out overlap so fused row-by-row writes cannot clobber gate reads for later rows.
-    if (gate.layout != .none and slicesOverlap(gate.values, out)) {
+    // Reject gate overlap with either out or residual so in-place writes cannot clobber gate reads.
+    if (gate.layout != .none and (slicesOverlap(gate.values, out) or slicesOverlap(gate.values, residual))) {
         return error.InvalidBufferAliasing;
     }
     return total;
@@ -712,7 +712,7 @@ fn validateAdjacentBuffers(
 /// Fused single-pass DSpine adjacent-token hidden-state injection + residual scaling
 /// + optional RMSNorm. Updates `residual` in-place and writes `out`.
 /// Zero-alloc; `x` must not alias `residual` or `out`, `residual` and `out` must be
-/// disjoint or identical (exact alias), and `gate.values` must not overlap `out`.
+/// disjoint or identical (exact alias), and `gate.values` must not overlap `residual` or `out`.
 pub fn applyAdjacentInjectionFused(
     adj: AdjacentInjectionSpec,
     seq_len: usize,
@@ -1393,6 +1393,26 @@ test "dspine adjacent-token injection boundary handling, residual scaling, and v
         try std.testing.expectError(
             error.InvalidBufferAliasing,
             applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &gate_r, &gate_out_buf, og, null),
+        );
+    }
+
+    // Gate/residual overlap (with disjoint out) rejected across all non-none gate layouts.
+    var gate_res_buf = [_]f32{ 0.5, 0.25, 0.75, 1.0 };
+    var gate_disjoint_out: [4]f32 = @splat(0.0);
+    const overlapping_res_gates = [_]AdjacentGate{
+        .{ .layout = .scalar, .values = gate_res_buf[0..1] },
+        .{ .layout = .per_channel, .values = gate_res_buf[0..2] },
+        .{ .layout = .per_token, .values = gate_res_buf[0..2] },
+        .{ .layout = .per_token_channel, .values = gate_res_buf[0..4] },
+    };
+    for (overlapping_res_gates) |og| {
+        try std.testing.expectError(
+            error.InvalidBufferAliasing,
+            applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &gate_res_buf, &gate_disjoint_out, og, null),
+        );
+        try std.testing.expectError(
+            error.InvalidBufferAliasing,
+            applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &gate_res_buf, &gate_disjoint_out, og, null),
         );
     }
 }
