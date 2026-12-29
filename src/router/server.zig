@@ -2,6 +2,8 @@ const std = @import("std");
 const pd_registry = @import("../pd/registry.zig");
 const http_wire = @import("http_wire.zig");
 
+pub const DEFAULT_MAX_AFFINITY_ENTRIES: usize = 16_384;
+
 pub const RouterConfig = struct {
     host: []const u8 = "0.0.0.0",
     port: u16 = 8000,
@@ -11,6 +13,8 @@ pub const RouterConfig = struct {
     max_decode_itl_p95_ms: f32 = 0.0,
     health_poll_interval_ms: u64 = 500,
     max_body_bytes: usize = http_wire.MAX_BODY_BYTES,
+    /// Upper bound on retained `cache_key` and `prefix_hash` affinity entries per map.
+    max_affinity_entries: usize = DEFAULT_MAX_AFFINITY_ENTRIES,
 };
 
 pub const RouterStats = struct {
@@ -30,6 +34,8 @@ const WorkerMeta = struct {
     /// Optional advertised direct P->D ingest `host:port` (defaults to worker `host:port`).
     pd_ingest_addr: []u8 = &.{},
     pd_ingest_owned: bool = false,
+    /// True only when `/health` explicitly advertises `"pd_prefill": true` or `"pd_ingest_addr"`.
+    pd_capable: bool = false,
 };
 
 fn defaultCaps() pd_registry.WorkerCapabilities {
@@ -221,6 +227,10 @@ pub const RouterServer = struct {
     mu: std.Io.Mutex = .init,
     registry: pd_registry.WorkerRegistry,
     metas: std.ArrayList(WorkerMeta) = .empty,
+    cache_key_ring: std.ArrayList(u64) = .empty,
+    cache_key_cursor: usize = 0,
+    prefix_ring: std.ArrayList(u64) = .empty,
+    prefix_cursor: usize = 0,
     stats: RouterStats = .{},
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, cfg: RouterConfig) !RouterServer {
@@ -255,12 +265,13 @@ pub const RouterServer = struct {
                 .capabilities = defaultCaps(),
                 .health = defaultHealth(),
             });
-            const ingest = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ ws.host, ws.port });
+            const ingest = try http_wire.formatHostPortAlloc(allocator, ws.host, ws.port);
             try metas.append(allocator, .{
                 .id = wid,
                 .spec = ws,
                 .pd_ingest_addr = ingest,
                 .pd_ingest_owned = true,
+                .pd_capable = false,
             });
         }
 
@@ -281,6 +292,8 @@ pub const RouterServer = struct {
             if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
         }
         self.metas.deinit(self.allocator);
+        self.prefix_ring.deinit(self.allocator);
+        self.cache_key_ring.deinit(self.allocator);
         self.registry.deinit();
     }
 
@@ -341,14 +354,15 @@ pub const RouterServer = struct {
                 .capabilities = res.caps,
                 .health = res.health,
             }) catch {};
-            if (res.ingest_addr) |ia| {
-                for (self.metas.items) |*m| {
-                    if (m.id == wid) {
+            for (self.metas.items) |*m| {
+                if (m.id == wid) {
+                    m.pd_capable = res.pd_capable;
+                    if (res.ingest_addr) |ia| {
                         if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
                         m.pd_ingest_addr = self.allocator.dupe(u8, ia) catch m.pd_ingest_addr;
                         m.pd_ingest_owned = true;
-                        break;
                     }
+                    break;
                 }
             }
             self.mu.unlock(self.io);
@@ -359,6 +373,7 @@ pub const RouterServer = struct {
         caps: pd_registry.WorkerCapabilities,
         health: pd_registry.WorkerHealth,
         ingest_addr: ?[]u8 = null,
+        pd_capable: bool = false,
     };
 
     fn fetchWorkerHealth(
@@ -372,10 +387,12 @@ pub const RouterServer = struct {
         const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
         defer upstream.close(self.io);
 
+        const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port);
+        defer self.allocator.free(host_hdr);
         const req = try std.fmt.allocPrint(
             self.allocator,
-            "GET /health HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-            .{ spec.host, spec.port },
+            "GET /health HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
+            .{host_hdr},
         );
         defer self.allocator.free(req);
         try writeStreamAll(upstream, self.io, req);
@@ -385,6 +402,7 @@ pub const RouterServer = struct {
 
         health.healthy = (resp.status_code == 200);
         var ingest_addr: ?[]u8 = null;
+        var pd_capable = false;
         if (resp.status_code == 200 and resp.body.len > 0) {
             if (std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{})) |*parsed| {
                 defer @constCast(parsed).deinit();
@@ -411,15 +429,19 @@ pub const RouterServer = struct {
                             if (http_wire.parseHex16(ssv.string)) |ss| caps.steer_salt = ss;
                         }
                     }
+                    if (obj.get("pd_prefill")) |pv| {
+                        if (pv == .bool and pv.bool) pd_capable = true;
+                    }
                     if (obj.get("pd_ingest_addr")) |iav| {
                         if (iav == .string and iav.string.len > 0) {
                             ingest_addr = try self.allocator.dupe(u8, iav.string);
+                            pd_capable = true;
                         }
                     }
                 }
             } else |_| {}
         }
-        return .{ .caps = caps, .health = health, .ingest_addr = ingest_addr };
+        return .{ .caps = caps, .health = health, .ingest_addr = ingest_addr, .pd_capable = pd_capable };
     }
 
     const HealthPollerCtx = struct {
@@ -660,10 +682,12 @@ pub const RouterServer = struct {
         };
         defer upstream.close(self.io);
 
+        const host_hdr = http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port) catch return;
+        defer self.allocator.free(host_hdr);
         const req = std.fmt.allocPrint(
             self.allocator,
-            "GET /v1/models HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-            .{ spec.host, spec.port },
+            "GET /v1/models HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
+            .{host_hdr},
         ) catch return;
         defer self.allocator.free(req);
         writeStreamAll(upstream, self.io, req) catch {
@@ -697,12 +721,41 @@ pub const RouterServer = struct {
         };
     }
 
+    fn putBoundedAffinity(
+        allocator: std.mem.Allocator,
+        map: *std.AutoHashMap(u64, u32),
+        ring: *std.ArrayList(u64),
+        cursor: *usize,
+        max_entries: usize,
+        key: u64,
+        worker_id: u32,
+    ) void {
+        if (max_entries == 0) return;
+        if (map.contains(key)) {
+            map.put(key, worker_id) catch {};
+            return;
+        }
+        if (ring.items.len < max_entries) {
+            map.put(key, worker_id) catch return;
+            ring.append(allocator, key) catch {
+                _ = map.remove(key);
+                return;
+            };
+            return;
+        }
+        const evicted = ring.items[cursor.*];
+        _ = map.remove(evicted);
+        map.put(key, worker_id) catch return;
+        ring.items[cursor.*] = key;
+        cursor.* = (cursor.* + 1) % max_entries;
+    }
+
     fn recordAffinityLocked(self: *RouterServer, hints: http_wire.PromptHints, worker_id: u32) void {
         if (hints.prompt_cache_key_hash) |kh| {
-            self.registry.recordCacheKeyOwner(kh, worker_id) catch {};
+            putBoundedAffinity(self.allocator, &self.registry.cache_key_owners, &self.cache_key_ring, &self.cache_key_cursor, self.cfg.max_affinity_entries, kh, worker_id);
         }
         if (hints.prefix_hash) |ph| {
-            self.registry.recordPrefixOwner(ph, worker_id) catch {};
+            putBoundedAffinity(self.allocator, &self.registry.prefix_owners, &self.prefix_ring, &self.prefix_cursor, self.cfg.max_affinity_entries, ph, worker_id);
         }
     }
 
@@ -761,6 +814,22 @@ pub const RouterServer = struct {
                 }
             },
             .disaggregated => |dis| {
+                // Skip PD control round-trip when the prefill worker has not advertised
+                // PD support (`/health` `"pd_prefill": true` or `"pd_ingest_addr"`).
+                if (!primary_meta.pd_capable) {
+                    _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
+                    _ = self.stats.requests_local.fetchAdd(1, .monotonic);
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null) catch {
+                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                        return;
+                    };
+                    if (fb_status == 200) {
+                        self.mu.lockUncancelable(self.io);
+                        self.recordAffinityLocked(hints, dis.decode_worker_id);
+                        self.mu.unlock(self.io);
+                    }
+                    return;
+                }
                 // Phase 1 (control plane only): ask prefill worker to compute KV+state and
                 // push directly to `decode_meta.pd_ingest_addr` (never via router!).
                 const session_handle = self.invokePdPrefillControl(
@@ -839,10 +908,12 @@ pub const RouterServer = struct {
         const upstream = try connectTcpHostPort(self.io, prefill_spec.host, prefill_spec.port);
         defer upstream.close(self.io);
 
+        const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, prefill_spec.host, prefill_spec.port);
+        defer self.allocator.free(host_hdr);
         const req = try std.fmt.allocPrint(
             self.allocator,
-            "POST /v1/hix2/pd_prefill HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-            .{ prefill_spec.host, prefill_spec.port, payload.len, payload },
+            "POST /v1/hix2/pd_prefill HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ host_hdr, payload.len, payload },
         );
         defer self.allocator.free(req);
         try writeStreamAll(upstream, self.io, req);
@@ -876,12 +947,14 @@ pub const RouterServer = struct {
         const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
         defer upstream.close(self.io);
 
+        const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port);
+        defer self.allocator.free(host_hdr);
         var aw = std.Io.Writer.Allocating.init(self.allocator);
         defer aw.deinit();
         const w = &aw.writer;
         try w.print(
-            "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
-            .{ target, spec.host, spec.port, content_type, body.len },
+            "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+            .{ target, host_hdr, content_type, body.len },
         );
         if (pd_session) |sh| {
             try w.print("X-Hix2-Pd-Session: {s}\r\n", .{sh});
@@ -961,9 +1034,7 @@ pub const RouterServer = struct {
                 if (try http_wire.parseResponseHeaders(head_buf.items)) |pr| {
                     parsed_opt = pr;
                     writeStreamAll(client, self.io, head_buf.items) catch {
-                        if (!watcher_ctx.aborted.swap(true, .acq_rel)) {
-                            _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
-                        }
+                        watcher_ctx.aborted.store(true, .release);
                         upstream.shutdown(self.io, .both) catch {};
                         return pr.status_code;
                     };
@@ -973,9 +1044,7 @@ pub const RouterServer = struct {
                 }
             } else {
                 writeStreamAll(client, self.io, tmp[0..n]) catch {
-                    if (!watcher_ctx.aborted.swap(true, .acq_rel)) {
-                        _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
-                    }
+                    watcher_ctx.aborted.store(true, .release);
                     upstream.shutdown(self.io, .both) catch {};
                     return parsed_opt.?.status_code;
                 };
@@ -1342,11 +1411,34 @@ test "RouterServer SSE streaming passthrough propagates client disconnect abort"
     try std.testing.expect(n > 0);
     s.close(io);
 
-    // Give the watcher + upstream worker a brief moment to observe abort.
+    // Give the watcher + upstream worker + relay defer a brief moment to settle.
     var tries: usize = 0;
-    while (tries < 50 and !w.sse_aborted_early.load(.acquire)) : (tries += 1) {
+    while (tries < 50 and (!w.sse_aborted_early.load(.acquire) or srv.stats.requests_aborted_disconnect.load(.monotonic) == 0)) : (tries += 1) {
         std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
     }
     try std.testing.expect(w.sse_aborted_early.load(.acquire));
-    try std.testing.expect(srv.stats.requests_aborted_disconnect.load(.monotonic) >= 1);
+    try std.testing.expectEqual(@as(u64, 1), srv.stats.requests_aborted_disconnect.load(.monotonic));
+}
+
+test "putBoundedAffinity enforces max_affinity_entries with FIFO eviction" {
+    const alloc = std.testing.allocator;
+    var map = std.AutoHashMap(u64, u32).init(alloc);
+    defer map.deinit();
+    var ring = std.ArrayList(u64).empty;
+    defer ring.deinit(alloc);
+    var cursor: usize = 0;
+
+    RouterServer.putBoundedAffinity(alloc, &map, &ring, &cursor, 2, 10, 1);
+    RouterServer.putBoundedAffinity(alloc, &map, &ring, &cursor, 2, 20, 2);
+    RouterServer.putBoundedAffinity(alloc, &map, &ring, &cursor, 2, 30, 3);
+    try std.testing.expectEqual(@as(usize, 2), map.count());
+    try std.testing.expect(map.get(10) == null);
+    try std.testing.expectEqual(@as(?u32, 2), map.get(20));
+    try std.testing.expectEqual(@as(?u32, 3), map.get(30));
+
+    // Updating an existing key does not evict another entry.
+    RouterServer.putBoundedAffinity(alloc, &map, &ring, &cursor, 2, 20, 4);
+    try std.testing.expectEqual(@as(usize, 2), map.count());
+    try std.testing.expectEqual(@as(?u32, 4), map.get(20));
+    try std.testing.expectEqual(@as(?u32, 3), map.get(30));
 }

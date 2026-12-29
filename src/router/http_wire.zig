@@ -199,21 +199,24 @@ pub fn tryDecodeChunked(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
         const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.InvalidChunkedEncoding;
         pos = line_end + 2;
         if (chunk_len == 0) {
-            if (pos + 2 > raw.len) {
+            const end_pos = std.math.add(usize, pos, 2) catch return error.InvalidChunkedEncoding;
+            if (end_pos > raw.len) {
                 out.deinit(allocator);
                 return null;
             }
             return try out.toOwnedSlice(allocator);
         }
-        if (pos + chunk_len + 2 > raw.len) {
+        const payload_end = std.math.add(usize, pos, chunk_len) catch return error.InvalidChunkedEncoding;
+        const next_pos = std.math.add(usize, payload_end, 2) catch return error.InvalidChunkedEncoding;
+        if (next_pos > raw.len) {
             out.deinit(allocator);
             return null;
         }
-        try out.appendSlice(allocator, raw[pos .. pos + chunk_len]);
-        if (!std.mem.eql(u8, raw[pos + chunk_len .. pos + chunk_len + 2], "\r\n")) {
+        try out.appendSlice(allocator, raw[pos..payload_end]);
+        if (!std.mem.eql(u8, raw[payload_end..next_pos], "\r\n")) {
             return error.InvalidChunkedEncoding;
         }
-        pos += chunk_len + 2;
+        pos = next_pos;
     }
 }
 
@@ -359,6 +362,15 @@ pub fn parseHex16(hex: []const u8) ?[16]u8 {
     return out;
 }
 
+/// Formats a host/port pair suitable for HTTP `Host:` headers and `host:port`
+/// addresses, bracketing IPv6 literals (e.g. `"::1", 8001` -> `"[::1]:8001"`).
+pub fn formatHostPortAlloc(allocator: std.mem.Allocator, host: []const u8, port: u16) ![]u8 {
+    if (std.mem.indexOfScalar(u8, host, ':') != null and !std.mem.startsWith(u8, host, "[")) {
+        return try std.fmt.allocPrint(allocator, "[{s}]:{d}", .{ host, port });
+    }
+    return try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
+}
+
 pub fn buildJsonErrorResponse(
     allocator: std.mem.Allocator,
     status_line: []const u8,
@@ -430,6 +442,14 @@ test "parseRequestHeaders, parseResponseHeaders, and tryDecodeChunked" {
     defer std.testing.allocator.free(decoded);
     try std.testing.expectEqualStrings("hello world", decoded);
     try std.testing.expect((try tryDecodeChunked(std.testing.allocator, "5\r\nhel")) == null);
+    try std.testing.expectError(error.InvalidChunkedEncoding, tryDecodeChunked(std.testing.allocator, "ffffffffffffffff\r\nabc\r\n"));
+
+    const h4 = try formatHostPortAlloc(std.testing.allocator, "127.0.0.1", 8001);
+    defer std.testing.allocator.free(h4);
+    try std.testing.expectEqualStrings("127.0.0.1:8001", h4);
+    const h6 = try formatHostPortAlloc(std.testing.allocator, "::1", 8001);
+    defer std.testing.allocator.free(h6);
+    try std.testing.expectEqualStrings("[::1]:8001", h6);
 }
 
 test "extractPromptHints parses cache key, stream, vision, and token estimate" {
