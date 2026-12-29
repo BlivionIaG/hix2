@@ -99,9 +99,12 @@ __device__ __forceinline__ void kir_qsa_topk_sort_u32_asc_256(
     }
     kir_qsa_topk_lds_barrier();
     const uint32_t half_n = n_pad >> 1;
+    #pragma nounroll
     for (uint32_t k = 2u; k <= n_pad; k <<= 1) {
+        #pragma nounroll
         for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
             const uint32_t lo_mask = j - 1u;
+            #pragma nounroll
             for (uint32_t p = tid; p < half_n; p += 256u) {
                 const uint32_t i = ((p & ~lo_mask) << 1) | (p & lo_mask);
                 const uint32_t ixj = i | j;
@@ -274,12 +277,14 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
         uint32_t prefix = 0u;
         uint32_t rem = rem_k;
         uint32_t eq_tot = 0u;
+        #pragma nounroll
         for (int shift = kTopLowShift; shift >= 0; shift -= 4) {
             if (tid < 16u) {
                 s.u.lds.s_hist_lds[0][tid] = 0u;
                 s.u.lds.s_hist_lds[1][tid] = 0u;
             }
             kir_qsa_topk_lds_barrier();
+            #pragma nounroll
             for (uint32_t j = tid; j < cand0_tot; j += 256u) {
                 const uint32_t ck = s.u.lds.s_cand_key[j];
                 if (shift == kTopLowShift || (ck >> (shift + 4)) == prefix) {
@@ -289,6 +294,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
             kir_qsa_topk_lds_barrier();
             if (tid == 0u) {
                 uint32_t cur = 0u, pick = 0u, pick_cnt = 0u;
+                #pragma nounroll
                 for (int b = 15; b >= 0; --b) {
                     const uint32_t c = s.u.lds.s_hist_lds[0][b] + s.u.lds.s_hist_lds[1][b];
                     if (cur + c >= rem) {
@@ -330,12 +336,14 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
             kir_qsa_topk_lds_barrier();
             uint32_t idx_prefix = 0u;
             uint32_t idx_rem = need_eq;
+            #pragma nounroll
             for (int shift = 28; shift >= 0; shift -= 4) {
                 if (tid < 16u) {
                     s.u.lds.s_hist_lds[0][tid] = 0u;
                     s.u.lds.s_hist_lds[1][tid] = 0u;
                 }
                 kir_qsa_topk_lds_barrier();
+                #pragma nounroll
                 for (uint32_t j = tid; j < cand0_tot; j += 256u) {
                     if (s.u.lds.s_cand_key[j] == low_thresh) {
                         const uint32_t idx = s.u.lds.s_cand_idx[j];
@@ -347,6 +355,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
                 kir_qsa_topk_lds_barrier();
                 if (tid == 0u) {
                     uint32_t cur = 0u, pick = 0u;
+                    #pragma nounroll
                     for (uint32_t b = 0u; b < 16u; ++b) {
                         const uint32_t c = s.u.lds.s_hist_lds[0][b] + s.u.lds.s_hist_lds[1][b];
                         if (cur + c >= idx_rem) {
