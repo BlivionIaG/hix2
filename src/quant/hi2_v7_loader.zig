@@ -2296,6 +2296,12 @@ test "launchW4a4Prefill dispatches K_out strip, decode_i4, w4a4_gemm, epilogue, 
 }
 
 test "plain8 M=1 sk4 dispatch honors topology simd_per_cu" {
+    const mkKd = struct {
+        fn make(id: u64) hal.KernelDesc {
+            return .{ .module_idx = 0, .symbol_ptr = id, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+        }
+    }.make;
+
     var backing: [64]u8 = @splat(0);
     var fake: TestFakeHal = .{
         .mem = &backing,
@@ -2303,40 +2309,57 @@ test "plain8 M=1 sk4 dispatch honors topology simd_per_cu" {
         .fake_simd_per_cu = 4, // 48 CUs -> threshold grid_x >= 144 (rows >= 2304)
     };
     const k: Hi2V7Kernels = .{
-        .module = undefined,
-        .gemm_plain8 = .{ .symbol_ptr = 1, .kernarg_size = 0 },
-        .gemm_general = .{ .symbol_ptr = 2, .kernarg_size = 0 },
-        .gemv_plain8 = .{ .symbol_ptr = 3, .kernarg_size = 0 },
-        .gemv_plain8_sk8_m1 = .{ .symbol_ptr = 4, .kernarg_size = 0 },
-        .gemv_plain8_sk4_m1 = .{ .symbol_ptr = 5, .kernarg_size = 0 },
-        .gemv_general = .{ .symbol_ptr = 6, .kernarg_size = 0 },
+        .decode_to_i8 = mkKd(1),
+        .gemv_w4nl_perm = mkKd(2),
+        .gemv_mxfp_e2m1_k2 = mkKd(3),
+        .gemv_mxfp_e2m1_k3 = mkKd(4),
+        .gemv_draft_u2 = mkKd(5),
+        .gemv_v6_tri = mkKd(6),
+        .gemv_v6_p3sum = mkKd(7),
+        .gemv_plain8 = mkKd(8),
+        .gemm_w4nl_perm = mkKd(9),
+        .gemm_mxfp_e2m1_k2 = mkKd(10),
+        .gemm_mxfp_e2m1_k3 = mkKd(11),
+        .gemm_v6_tri = mkKd(12),
+        .gemm_v6_p3sum = mkKd(13),
+        .gemm_plain8 = mkKd(14),
+        .apply_epilogue = mkKd(15),
+        .fwht_quant_i8 = mkKd(16),
+        .gemv_plain8_sk8_m1 = mkKd(24),
+        .gemv_plain8_sk4_m1 = mkKd(25),
+        .is_metal = false,
     };
     const base_mat: Hi2V7Mat = .{
-        .data_va = 0x1000_0000,
-        .meta_va = 0x2000_0000,
-        .row_scale_va = 0,
+        .desc_va = 0x2000_0000,
+        .codes_va = 0x2001_0000,
+        .row_scale_va = 0x2002_0000,
         .rows = 2560, // grid_x = 160 >= 144 (would stay sk8 if simd_per_cu=2 were assumed)
         .cols = 2048,
-        .n_words_max = 16,
-        .uniform_cid = 255,
-        .is_plain8 = true,
-        .bytes = 0,
+        .n_words = 16,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 0,
+        .uniform_cid = abi.HIX2_HI2V7_CID_PLAIN8,
+        .col_seed = 0,
+        .row_seed = 0,
     };
 
     try launchMatmul(fake.device(), undefined, k, base_mat, 0x3000_0000, 0x4000_0000, 0, 0, 1, base_mat.rows, base_mat.cols, base_mat.cols, false, false, true, .{});
-    try std.testing.expectEqual(@as(u8, 5), fake.order_log[0]); // sk4_m1
+    try std.testing.expectEqual(@as(u8, 25), fake.order_log[0]); // sk4_m1
 
     // Below 3 * 48 = 144 -> stays sk8_m1.
     var small_mat = base_mat;
     small_mat.rows = 2048; // grid_x = 128 < 144
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, small_mat, 0x3000_0000, 0x4000_0000, 0, 0, 1, small_mat.rows, small_mat.cols, small_mat.cols, false, false, true, .{});
-    try std.testing.expectEqual(@as(u8, 4), fake.order_log[0]); // sk8_m1
+    try std.testing.expectEqual(@as(u8, 24), fake.order_log[0]); // sk8_m1
 
     // Standard simd_per_cu=2 (36 CUs -> threshold 108) flips rows=2048 (grid_x=128) to sk4_m1.
     fake.fake_simd_count = 72;
     fake.fake_simd_per_cu = 2;
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, small_mat, 0x3000_0000, 0x4000_0000, 0, 0, 1, small_mat.rows, small_mat.cols, small_mat.cols, false, false, true, .{});
-    try std.testing.expectEqual(@as(u8, 5), fake.order_log[0]); // sk4_m1
+    try std.testing.expectEqual(@as(u8, 25), fake.order_log[0]); // sk4_m1
 }
