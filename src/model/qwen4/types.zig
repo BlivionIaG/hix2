@@ -351,6 +351,7 @@ pub const Qwen4Kernels = struct {
     // Common ops
     dense_gemv: hal.KernelDesc,
     dense_gemv_m8: hal.KernelDesc,
+    dense_gemv_m8_r2: ?hal.KernelDesc = null,
     dense_gemv_pair: ?hal.KernelDesc = null,
     dense_gemm: dense_gemm.Kernels,
     softcap_argmax: hal.KernelDesc,
@@ -821,6 +822,7 @@ fn loadQwen4KernelsMetal(
     k.mtp_dense_gate_up_swiglu_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16");
     k.dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8");
+    k.dense_gemv_m8_r2 = device.getKernel(common_mod, "hix2_dense_gemv_f16_m8_r2") catch null;
     k.dense_gemv_pair = device.getKernel(common_mod, "hix2_dense_gemv_pair_f16") catch null;
     k.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
     k.softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32");

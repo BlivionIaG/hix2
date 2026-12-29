@@ -325,6 +325,23 @@ fn submitDenseExWithMode(
         _ = try submitDenseExSplitK(self, rk, m_tokens, k_cols, &seg, null, opts);
         return;
     }
+    if (rk.k.is_metal and m_tokens >= 2 and m_tokens <= 8 and n_rows >= 256 and
+        rk.k.dense_gemv_m8_r2 != null and (n_rows & 7) == 0 and (k_cols & 7) == 0 and
+        ((x_va | w_va) & 15) == 0)
+    {
+        const ga_r2 = abi.Hix2DenseGemvArgs{
+            .x_va = x_va,
+            .w_va = w_va,
+            .out_f16_va = out_va,
+            .out_f32_va = 0,
+            .m_tokens = m_tokens,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .use_slc = 1,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_m8_r2.?, .{ n_rows / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_r2), null, opts);
+        return;
+    }
     try dense_gemm.submitGemv(
         self.device,
         rk.q,
@@ -6507,6 +6524,38 @@ pub fn submitLayerGdn(
             },
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
+    } else if (rk.k.dense_gemv_pair != null and m_tot > 0 and m_tot <= 8 and (rk.k.is_metal or m_tot <= 32)) {
+        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tot, 1, h_v, H, 256, m_tot > 1)) 1 else 0;
+        const PairArgs = extern struct {
+            x_va: u64,
+            w_a_va: u64,
+            w_b_va: u64,
+            out_a_va: u64,
+            out_b_va: u64,
+            m_tokens: u32,
+            n_a: u32,
+            n_b: u32,
+            k_cols: u32,
+            use_slc: u32,
+        };
+        const pair_args = PairArgs{
+            .x_va = rk.scratch.blk_in.va,
+            .w_a_va = gw.in_proj_a.va,
+            .w_b_va = gw.in_proj_b.va,
+            .out_a_va = rk.scratch.gdn_a.va,
+            .out_b_va = rk.scratch.gdn_b.va,
+            .m_tokens = m_tot,
+            .n_a = h_v,
+            .n_b = h_v,
+            .k_cols = H,
+            .use_slc = use_slc,
+        };
+        if (rk.k.is_metal) {
+            try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_pair.?, .{ h_v + h_v, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pair_args), null, q_par);
+        } else {
+            try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_pair.?, .{ (h_v + h_v + 1) / 2, m_tot, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&pair_args), null, q_par);
+        }
     } else if (rk.k.dense_gemv_pair != null and !rk.k.is_metal and m_tot > 0 and m_tot <= 32) {
         const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
         const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tot, 1, h_v, H, 256, m_tot > 1)) 1 else 0;
