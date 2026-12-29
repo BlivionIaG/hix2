@@ -11,7 +11,7 @@ Serves text, vision, video, audio, speech, context-pruning, and decision models 
 - **Speculation:** Unified `SpeculatorDriver` across `MTP`, `DFlash-2`, `DFly2.1`, `DSpark`, and `SoloSpec` + `LiteTree`.
 - **Caching, steering & hardware media:** RadixTree prefix caching, clean-room `O(1)` `KirKvO1` KV-cache, NVMe/RAM MoE offload, unified `GLP v1–v5` + native Activation-Space Programming (ASP), AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
 - **Tokenizer, CPU SIMD & tooling:** Native `tiktoken.model` BPE discovery (fail-closed `MissingTokenizer`), `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), `hix2 init-config <omp|freehand>`, `hix2 quality`, opt-in `--profile` / `/debug/profile`, and zero-overhead eBPF KFD watchdog.
-- **v0.7.0 modules:** `XGrammar-2` structured-output masks are wired into serving; `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` as a CPU reference pipeline with placeholder embedding and PCM synthesis; `minimax_h3` video generation with `hw_encode` runs through `hix2 video` as a CPU reference path; `LeanAttention` Stream-K, `nvme_pager` direct storage, and `EXLR8 v5` remain test/library paths.
+- **v0.7.0 modules:** `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` as a CPU reference pipeline with placeholder embedding and PCM synthesis; `minimax_h3` video generation with `hw_encode` runs through `hix2 video` as a CPU reference path; `XGrammar-2` mask engine (`response_format` and constrained `tool_choice` return HTTP 501 until wired), `LeanAttention` Stream-K, `nvme_pager` direct storage, and `EXLR8 v5` remain test/library paths.
 
 ## Architecture
 
