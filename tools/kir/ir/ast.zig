@@ -1003,6 +1003,7 @@ pub const Kernel = struct {
                     if (!(try self.validateExpr(wm.out_stride, defined, wave_uniform_vars, cf_wave_uniform)).isInt()) return error.ExpectedIntIndex;
                 },
                 .fwht_128 => |fw| {
+                    if (self.block_threads != 32) return error.InvalidBlockThreads;
                     if (!cf_wave_uniform) return error.DivergentWaveCollective;
                     if (fw.lds >= self.lds.len) return error.LdsOutOfBounds;
                     if (self.lds[fw.lds].dtype != .f32) return error.TypeMismatch;

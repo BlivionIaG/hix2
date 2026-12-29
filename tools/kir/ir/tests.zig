@@ -1230,7 +1230,7 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
 }
 
 fn buildWaveK1ComputeProbe(allocator: std.mem.Allocator) !ast.Kernel {
-    var b = ast.Builder.init(allocator, "wave_k1_compute_probe", 64);
+    var b = ast.Builder.init(allocator, "wave_k1_compute_probe", 32);
     errdefer b.deinit();
 
     const p_in_u = try b.addParam("in_u", .ptr_const, .u32);
@@ -1370,7 +1370,9 @@ test "Wave K1 extensions lower cleanly to HIP, standalone HIP, Metal 4, and SPIR
     try std.testing.expectEqualStrings(hip_def[def_idx..], hip_sa[sa_idx..]);
     try std.testing.expect(std.mem.indexOf(u8, hip_1010, "false, false, false") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_1100, "true, true, true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, hip_def, "__builtin_amdgcn_sdot4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "#include \"hix2_kir_mma.h\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "hix2_kir::kir_dot4_i8(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hip_def, "__builtin_amdgcn_sdot4") == null);
     try std.testing.expect(std.mem.indexOf(u8, hip_def, "kir_ir_load_vec4_dlc") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_def, "kir_ir_fwht_128") != null);
     try std.testing.expect(std.mem.indexOf(u8, hip_def, "__align__(16) __shared__") != null);
@@ -1492,5 +1494,16 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         var k = try b.finish(&.{ifs});
         defer k.deinit(allocator);
         try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 7. Multi-wave FWHT128 rejected (would race on the same 128 LDS entries).
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_multiwave", 64);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 128);
+        const fw = try b.fwht128(s, try b.constU32(0));
+        var k = try b.finish(&.{fw});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.InvalidBlockThreads, k.validate());
     }
 }
