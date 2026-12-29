@@ -330,7 +330,22 @@ const ModuleBuilder = struct {
         var need_f16 = false;
         var need_sb16 = false;
         var need_pc16 = false;
+        var need_gnu = false;
+        var need_gnu_arith = false;
+        var need_gnu_shuffle = false;
         for (kernels) |k| {
+            const usage = k.computeUsage();
+            if (usage.wave_sum or usage.wave_max) {
+                need_gnu_arith = true;
+                need_gnu = true;
+            }
+            if (usage.lane_shuffle_xor) {
+                need_gnu_shuffle = true;
+                need_gnu = true;
+            }
+            if (usage.lane_id or usage.wave_id) {
+                need_gnu = true;
+            }
             for (k.params) |p| {
                 if (p.dtype == .f16) {
                     need_f16 = true;
@@ -360,13 +375,19 @@ const ModuleBuilder = struct {
         const required_caps = [_]u32{
             Cap.shader,
             Cap.int64,
-            Cap.group_non_uniform,
-            Cap.group_non_uniform_arithmetic,
-            Cap.group_non_uniform_shuffle,
             Cap.physical_storage_buffer_addresses,
         };
         for (required_caps) |c| {
             try emitInst(&mb.caps, allocator, Op.capability, &.{c});
+        }
+        if (need_gnu) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.group_non_uniform});
+        }
+        if (need_gnu_arith) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.group_non_uniform_arithmetic});
+        }
+        if (need_gnu_shuffle) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.group_non_uniform_shuffle});
         }
         if (need_f16) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.float16});
@@ -1418,6 +1439,9 @@ pub const ValidationInfo = struct {
     has_local_size: bool,
     has_float16_cap: bool,
     has_f16_type: bool,
+    has_group_non_uniform_cap: bool,
+    has_group_non_uniform_arithmetic_cap: bool,
+    has_group_non_uniform_shuffle_cap: bool,
     has_physical_storage_buffer_ext: bool,
     has_16bit_storage_ext: bool,
     has_storage_buffer_16bit_access: bool,
@@ -1513,6 +1537,9 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         .has_local_size = false,
         .has_float16_cap = false,
         .has_f16_type = false,
+        .has_group_non_uniform_cap = false,
+        .has_group_non_uniform_arithmetic_cap = false,
+        .has_group_non_uniform_shuffle_cap = false,
         .has_physical_storage_buffer_ext = false,
         .has_16bit_storage_ext = false,
         .has_storage_buffer_16bit_access = false,
@@ -1531,6 +1558,9 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
     var has_gnu = false;
     var has_gnu_arith = false;
     var has_gnu_shuffle = false;
+    var needs_gnu = false;
+    var needs_gnu_arith = false;
+    var needs_gnu_shuffle = false;
     var has_psb64_mem_model = false;
     var f16_ty_id: u32 = 0;
     var needs_sb16 = false;
@@ -1577,9 +1607,18 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                     },
                     Cap.int64 => has_i64 = true,
                     Cap.physical_storage_buffer_addresses => has_psb_addr = true,
-                    Cap.group_non_uniform => has_gnu = true,
-                    Cap.group_non_uniform_arithmetic => has_gnu_arith = true,
-                    Cap.group_non_uniform_shuffle => has_gnu_shuffle = true,
+                    Cap.group_non_uniform => {
+                        has_gnu = true;
+                        info.has_group_non_uniform_cap = true;
+                    },
+                    Cap.group_non_uniform_arithmetic => {
+                        has_gnu_arith = true;
+                        info.has_group_non_uniform_arithmetic_cap = true;
+                    },
+                    Cap.group_non_uniform_shuffle => {
+                        has_gnu_shuffle = true;
+                        info.has_group_non_uniform_shuffle_cap = true;
+                    },
                     Cap.storage_buffer_16bit_access => info.has_storage_buffer_16bit_access = true,
                     Cap.storage_push_constant_16 => info.has_storage_push_constant_16 = true,
                     else => {},
@@ -1622,6 +1661,14 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 if (op1 == ExecMode.local_size and ops_len == 5) {
                     local_size_modes += 1;
                     info.has_local_size = true;
+                }
+            },
+            Op.decorate => {
+                if (ops_len >= 2) {
+                    try checkId(op0, bound);
+                    if (op1 == Dec.built_in and ops_len >= 3 and (op2 == BuiltIn.subgroup_id or op2 == BuiltIn.subgroup_local_invocation_id)) {
+                        needs_gnu = true;
+                    }
                 }
             },
             Op.type_float => {
@@ -1716,6 +1763,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 try checkId(op1, bound);
                 try checkId(op2, bound);
                 try checkId(op4, bound);
+                needs_gnu = true;
+                needs_gnu_arith = true;
                 info.has_group_non_uniform_fadd = true;
             },
             Op.group_non_uniform_f_max => {
@@ -1725,6 +1774,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 try checkId(op1, bound);
                 try checkId(op2, bound);
                 try checkId(op4, bound);
+                needs_gnu = true;
+                needs_gnu_arith = true;
                 info.has_group_non_uniform_fmax = true;
             },
             Op.group_non_uniform_shuffle_xor => {
@@ -1735,6 +1786,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 try checkId(op2, bound);
                 try checkId(op3, bound);
                 try checkId(op4, bound);
+                needs_gnu = true;
+                needs_gnu_shuffle = true;
                 info.has_group_non_uniform_shuffle_xor = true;
             },
             Op.control_barrier => {
@@ -1780,9 +1833,12 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
     }
 
     if (in_func or in_block) return error.UnbalancedFunction;
-    if (!has_shader or !has_i64 or !has_psb_addr or !has_gnu or !has_gnu_arith or !has_gnu_shuffle) {
+    if (!has_shader or !has_i64 or !has_psb_addr) {
         return error.MissingRequiredCapability;
     }
+    if (needs_gnu and !has_gnu) return error.MissingRequiredCapability;
+    if (needs_gnu_arith and !has_gnu_arith) return error.MissingRequiredCapability;
+    if (needs_gnu_shuffle and !has_gnu_shuffle) return error.MissingRequiredCapability;
     if (f16_ty_id != 0 and !has_f16) return error.MissingRequiredCapability;
     if (!info.has_physical_storage_buffer_ext) return error.MissingRequiredExtension;
     if (needs_sb16) {

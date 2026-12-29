@@ -676,6 +676,9 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
     try std.testing.expect(mod_info.has_local_size);
     try std.testing.expect(mod_info.has_float16_cap);
     try std.testing.expect(mod_info.has_f16_type);
+    try std.testing.expect(mod_info.has_group_non_uniform_cap);
+    try std.testing.expect(mod_info.has_group_non_uniform_arithmetic_cap);
+    try std.testing.expect(!mod_info.has_group_non_uniform_shuffle_cap);
     try std.testing.expect(mod_info.has_physical_storage_buffer_ext);
     try std.testing.expect(mod_info.has_16bit_storage_ext);
     try std.testing.expect(mod_info.has_storage_buffer_16bit_access);
@@ -697,15 +700,22 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
         try std.testing.expect(info.has_physical_storage_buffer_ext);
         try std.testing.expect(info.has_16bit_storage_ext);
         try std.testing.expect(info.has_storage_buffer_16bit_access);
-        try std.testing.expect(info.capabilities >= 8);
 
         if (idx == 0) {
-            // rms_norm_f16 uses WaveSum + Workgroup Barrier.
+            // rms_norm_f16 uses WaveSum + Workgroup Barrier (no shuffle).
+            try std.testing.expect(info.has_group_non_uniform_cap);
+            try std.testing.expect(info.has_group_non_uniform_arithmetic_cap);
+            try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
             try std.testing.expect(info.has_group_non_uniform_fadd);
             try std.testing.expect(info.has_control_barrier);
-        } else if (idx == 1 or idx == 3 or idx == 4) {
-            // silu_mul_f16, gated_residual_inject_f16, softcapped_swiglu_f16 use Nontemporal.
-            try std.testing.expect(info.has_nontemporal);
+        } else {
+            // Pure elementwise ops (silu_mul, rope, gated_residual_inject, softcapped_swiglu) emit zero subgroup caps.
+            try std.testing.expect(!info.has_group_non_uniform_cap);
+            try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+            try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+            if (idx == 1 or idx == 3 or idx == 4) {
+                try std.testing.expect(info.has_nontemporal);
+            }
         }
     }
 }
@@ -779,6 +789,9 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         defer allocator.free(spv);
         const info = try emit_spirv.validateSpirv(spv);
         try std.testing.expect(info.has_nontemporal);
+        try std.testing.expect(info.has_group_non_uniform_cap);
+        try std.testing.expect(info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_cap);
         try std.testing.expect(info.has_group_non_uniform_fmax);
         try std.testing.expect(info.has_group_non_uniform_shuffle_xor);
         try std.testing.expect(info.has_control_barrier);
@@ -796,6 +809,9 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expect(info.has_local_size);
         try std.testing.expect(!info.has_float16_cap);
         try std.testing.expect(!info.has_f16_type);
+        try std.testing.expect(!info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
         try std.testing.expect(!info.has_16bit_storage_ext);
         try std.testing.expect(!info.has_storage_buffer_16bit_access);
     }
@@ -853,7 +869,7 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expectEqual(@as(u32, 0), logical_eager_count);
     }
 
-    // 5) FP32-only kernel omits OpCapability Float16 and OpTypeFloat 16.
+    // 5) FP32-only kernel with lane_id emits GroupNonUniform only (no arith/shuffle/f16).
     {
         var b = ast.Builder.init(allocator, "spv_f32_only", 32);
         defer b.deinit();
@@ -871,6 +887,31 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expect(!info.has_float16_cap);
         try std.testing.expect(!info.has_f16_type);
         try std.testing.expect(!info.has_16bit_storage_ext);
+        try std.testing.expect(info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+    }
+
+    // 6) Shuffle-only kernel emits GroupNonUniform + GroupNonUniformShuffle (no arithmetic).
+    {
+        var b = ast.Builder.init(allocator, "spv_shuffle_only", 32);
+        defer b.deinit();
+        const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+        const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+        const idx = try b.tid(.x);
+        const v = try b.loadGlobal(p_in, idx, .cached);
+        const sh = try b.laneShuffleXor(v, 1);
+        const st = try b.storeGlobal(p_out, idx, sh, .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_cap);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_xor);
     }
 }
 
