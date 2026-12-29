@@ -2468,7 +2468,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                             acc[mi][2] = hix2_kir::kir_dot4_i8(bc.z, av_r, acc[mi][2]);
                             acc[mi][3] = hix2_kir::kir_dot4_i8(bc.w, av_r, acc[mi][3]);
                         }
-                        __builtin_amdgcn_sched_barrier(0);
+                        hix2_kir::kir_sched_barrier<0>();
                     }
                 }
             }
