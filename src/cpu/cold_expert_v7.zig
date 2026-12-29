@@ -174,9 +174,11 @@ inline fn roundHalfToEvenF32(x: f32) f32 {
     return if ((ti & 1) != 0) t + 1.0 else t;
 }
 
-inline fn hashSign(seed: u32, idx: u32) f32 {
-    const h = (idx *% HASH_MUL) ^ seed;
-    return if (((h >> 31) & 1) != 0) -1.0 else 1.0;
+/// Normative HI2 Rademacher sign PRNG (`(seed ^ idx) * HASH_MUL` high bit -> -1.0 / +1.0),
+/// matching `src/loader/fwht_host.zig:pwSgnF64` and `src/cpu/moe_expert.zig:colSign`.
+pub inline fn hashSign(seed: u32, idx: u32) f32 {
+    const h: u32 = (seed ^ idx) *% HASH_MUL;
+    return if ((h >> 31) != 0) -1.0 else 1.0;
 }
 
 inline fn readSignBit(sign_words: ?[*]const u32, col: usize) f32 {
@@ -994,7 +996,43 @@ pub const ColdExpertV7Workspace = struct {
     }
 };
 
-inline fn siluF32(x: f32) f32 {
+fn unrotateHashSignF32(
+    vt: *const KernelVTable,
+    buf: []f32,
+    row_seed: u32,
+    row_off: u32,
+    rot_out: u16,
+) void {
+    if (rot_out <= 1) return;
+    if (rot_out == 128) {
+        var off: usize = 0;
+        while (off < buf.len) : (off += 128) vt.fwht128_f32(buf.ptr + off, 1.0);
+    } else {
+        var off: usize = 0;
+        while (off < buf.len) : (off += rot_out) fwhtInplaceF32(buf[off..][0..rot_out]);
+    }
+    for (0..buf.len) |c| buf[c] *= hashSign(row_seed, row_off + @as(u32, @intCast(c)));
+}
+
+fn unrotateSignWordsF32(
+    vt: *const KernelVTable,
+    buf: []f32,
+    sign_words: ?[*]const u32,
+    row_off: u32,
+    rot_out: u16,
+) void {
+    if (rot_out <= 1) return;
+    if (rot_out == 128) {
+        var off: usize = 0;
+        while (off < buf.len) : (off += 128) vt.fwht128_f32(buf.ptr + off, 1.0);
+    } else {
+        var off: usize = 0;
+        while (off < buf.len) : (off += rot_out) fwhtInplaceF32(buf[off..][0..rot_out]);
+    }
+    for (0..buf.len) |c| buf[c] *= readSignBit(sign_words, row_off + c);
+}
+
+fn siluF32(x: f32) f32 {
     return x / (1.0 + @exp(-x));
 }
 
@@ -1090,13 +1128,19 @@ pub fn computeColdExpertsHi2V7Batch(
                     return;
                 };
 
-                // SwiGLU + optional w13 unrot + w2 col-sign FWHT + quantize
+                // Unrotate W13 gate & up slices before SwiGLU when `w13_rot_out > 1`.
                 const gu = ctx.ws.gu_f32[p * ctx.w13_rows ..][0..ctx.w13_rows];
+                const gate = gu[j.row_off_gate..][0..ctx.inter];
+                const up = gu[j.row_off_up..][0..ctx.inter];
+                if (j.w13_rot_out > 1) {
+                    unrotateHashSignF32(ctx.vt, gate, j.w13_row_seed, j.w13_row_off + j.row_off_gate, j.w13_rot_out);
+                    unrotateHashSignF32(ctx.vt, up, j.w13_row_seed, j.w13_row_off + j.row_off_up, j.w13_rot_out);
+                }
+
+                // SwiGLU + w2 col-sign FWHT + quantize.
                 const tmp_i = ctx.ws.tmp_f32[p * ctx.max_dim ..][0..ctx.inter];
                 for (0..ctx.inter) |c| {
-                    const g = gu[j.row_off_gate + c];
-                    const u = gu[j.row_off_up + c];
-                    var v = siluF32(g) * u;
+                    var v = siluF32(gate[c]) * up[c];
                     if (j.w2_rot_in > 1) v *= hashSign(j.w2_col_seed, j.w2_col_off + @as(u32, @intCast(c)));
                     tmp_i[c] = v;
                 }
@@ -1133,15 +1177,7 @@ pub fn computeColdExpertsHi2V7Batch(
                 };
 
                 const out_row = ctx.ws.out_f32[p * ctx.hidden ..][0..ctx.hidden];
-                if (j.w2_rot_out == 128) {
-                    var off: usize = 0;
-                    while (off < ctx.hidden) : (off += 128) ctx.vt.fwht128_f32(out_row.ptr + off, 1.0);
-                    for (0..ctx.hidden) |c| out_row[c] *= hashSign(j.w2_row_seed, j.w2_row_off + @as(u32, @intCast(c)));
-                } else if (j.w2_rot_out > 1) {
-                    var off: usize = 0;
-                    while (off < ctx.hidden) : (off += j.w2_rot_out) fwhtInplaceF32(out_row[off..][0..j.w2_rot_out]);
-                    for (0..ctx.hidden) |c| out_row[c] *= hashSign(j.w2_row_seed, j.w2_row_off + @as(u32, @intCast(c)));
-                }
+                unrotateHashSignF32(ctx.vt, out_row, j.w2_row_seed, j.w2_row_off, j.w2_rot_out);
                 const dst = ctx.out_f16 + p * ctx.out_stride;
                 for (0..ctx.hidden) |c| dst[c] = f32ToF16Bits(out_row[c]);
             }
@@ -1239,13 +1275,19 @@ pub fn computeColdExpertsFitq2Batch(
                     ctx.ws.gu_f32.ptr + p * ctx.w13_rows,
                 );
 
-                // SwiGLU (unrotating w13 if `rot_out > 1`) -> blk128 quantize for w2.
+                // Unrotate W13 gate & up slices before SwiGLU when `w13.rot_out > 1`.
                 const gu = ctx.ws.gu_f32[p * ctx.w13_rows ..][0..ctx.w13_rows];
+                const gate = gu[j.row_off_gate..][0..ctx.inter];
+                const up = gu[j.row_off_up..][0..ctx.inter];
+                if (j.w13.rot_out > 1) {
+                    unrotateSignWordsF32(ctx.vt, gate, j.w13.out_sign_words, j.row_off_gate, j.w13.rot_out);
+                    unrotateSignWordsF32(ctx.vt, up, j.w13.out_sign_words, j.row_off_up, j.w13.rot_out);
+                }
+
+                // SwiGLU -> blk128 quantize for w2.
                 const tmp_i = ctx.ws.tmp_f32[p * ctx.max_dim ..][0..ctx.inter];
                 for (0..ctx.inter) |c| {
-                    const g = gu[j.row_off_gate + c];
-                    const u = gu[j.row_off_up + c];
-                    tmp_i[c] = siluF32(g) * u;
+                    tmp_i[c] = siluF32(gate[c]) * up[c];
                 }
                 const act_tmp = gu[0..ctx.inter];
                 quantizeA8Blk128(
@@ -1272,15 +1314,7 @@ pub fn computeColdExpertsFitq2Batch(
                 );
 
                 const out_row = ctx.ws.out_f32[p * ctx.hidden ..][0..ctx.hidden];
-                if (j.w2.rot_out == 128) {
-                    var off: usize = 0;
-                    while (off < ctx.hidden) : (off += 128) ctx.vt.fwht128_f32(out_row.ptr + off, 1.0);
-                    for (0..ctx.hidden) |c| out_row[c] *= readSignBit(j.w2.out_sign_words, c);
-                } else if (j.w2.rot_out > 1) {
-                    var off: usize = 0;
-                    while (off < ctx.hidden) : (off += j.w2.rot_out) fwhtInplaceF32(out_row[off..][0..j.w2.rot_out]);
-                    for (0..ctx.hidden) |c| out_row[c] *= readSignBit(j.w2.out_sign_words, c);
-                }
+                unrotateSignWordsF32(ctx.vt, out_row, j.w2.out_sign_words, 0, j.w2.rot_out);
                 const dst = ctx.out_f16 + p * ctx.out_stride;
                 for (0..ctx.hidden) |c| dst[c] = f32ToF16Bits(out_row[c]);
             }
@@ -1703,4 +1737,224 @@ test "HI2 v7 + FITQ 2.0 end-to-end batch cold experts confirm zero-copy shared l
     var out_f2: [hidden]u16 = undefined;
     computeColdExpertsFitq2Batch(pool, vt, .scalar, &ws, &x_f16, hidden, &.{f2_job}, &out_f2, hidden, hidden, inter);
     for (out_f2) |b| try std.testing.expect(std.math.isFinite(f16BitsToF32(b)));
+}
+
+test "normative HI2 Rademacher sign hash matches (seed ^ idx) * HASH_MUL" {
+    const seeds = [_]u32{ 0, SEED_COL, SEED_ROW, 0xDEADBEEF };
+    const idxs = [_]u32{ 0, 1, 7, 63, 128, 255, 1024, 65535 };
+    var saw_diff_from_buggy: bool = false;
+    for (seeds) |s| {
+        for (idxs) |idx| {
+            const expected_h: u32 = (s ^ idx) *% HASH_MUL;
+            const expected: f32 = if ((expected_h >> 31) != 0) -1.0 else 1.0;
+            try std.testing.expectEqual(expected, hashSign(s, idx));
+
+            const buggy_h: u32 = (idx *% HASH_MUL) ^ s;
+            const buggy: f32 = if ((buggy_h >> 31) != 0) -1.0 else 1.0;
+            if (buggy != expected) saw_diff_from_buggy = true;
+        }
+    }
+    try std.testing.expect(saw_diff_from_buggy);
+}
+
+test "W13 rot_out > 1 is unrotated before SwiGLU for both HI2 v7 and FITQ 2.0" {
+    const alloc = std.testing.allocator;
+    const hidden: usize = 128;
+    const inter: usize = 128;
+    const pool = try ThreadPool.init(alloc, 1);
+    defer pool.deinit();
+    const vt = isa.vtableFor(.scalar);
+    var ws = try ColdExpertV7Workspace.init(alloc, 1, 1, hidden, inter);
+    defer ws.deinit();
+
+    var x_f16: [hidden]u16 = undefined;
+    var x_raw: [hidden]f32 = undefined;
+    for (0..hidden) |i| {
+        const v: f32 = if (i < 16) 1.5 - @as(f32, @floatFromInt(i)) * 0.1 else @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 13)) - 4)) * 0.25;
+        x_f16[i] = f32ToF16Bits(v);
+        x_raw[i] = f16BitsToF32(x_f16[i]);
+    }
+
+    const rs_w13 = try alloc.alloc(f32, 2 * inter);
+    defer alloc.free(rs_w13);
+    @memset(rs_w13, 0.08);
+    const rs_w2 = try alloc.alloc(f32, hidden);
+    defer alloc.free(rs_w2);
+    @memset(rs_w2, 0.05);
+
+    // Helper: FP64 FWHT-128 in-place.
+    const fwht128F64 = struct {
+        fn run(buf: *[128]f64) void {
+            var step: usize = 1;
+            while (step < 128) : (step <<= 1) {
+                var i: usize = 0;
+                while (i < 128) : (i += step << 1) {
+                    for (0..step) |j| {
+                        const a = buf[i + j];
+                        const b = buf[i + j + step];
+                        buf[i + j] = a + b;
+                        buf[i + j + step] = a - b;
+                    }
+                }
+            }
+            const inv_s: f64 = 1.0 / @sqrt(@as(f64, 128.0));
+            for (buf) |*v| v.* *= inv_s;
+        }
+    }.run;
+
+    // 1. HI2 v7 plain8 with W13 rot_out = 128 (input-major AoS, distinct gate/up rows).
+    const n_rt_w13 = (2 * inter) / TILE_H;
+    const n_kt_w13 = hidden / TILE_W;
+    const w13_v7 = try alloc.alloc(u32, n_rt_w13 * n_kt_w13 * 64);
+    defer alloc.free(w13_v7);
+    var w13_v7_i8 = try alloc.alloc(i8, (2 * inter) * hidden);
+    defer alloc.free(w13_v7_i8);
+    @memset(w13_v7, 0);
+    @memset(w13_v7_i8, 0);
+    for (0..(2 * inter)) |r| {
+        for (0..hidden) |c| {
+            // Put distinct non-zero spikes so rotating W13 changes SwiGLU drastically.
+            const spike: i8 = if (c == ((r * 3) % hidden)) @intCast(@as(i32, @intCast(r % 17)) - 8) else 0;
+            const diag: i8 = if (c == (r % hidden)) (if (r < inter) @as(i8, 24) else @as(i8, 16)) else 0;
+            w13_v7_i8[r * hidden + c] = spike + diag;
+        }
+    }
+    for (0..n_kt_w13) |kt| {
+        for (0..n_rt_w13) |rt| {
+            const tid = inputMajorAosTileIndex(rt, kt, n_rt_w13);
+            for (0..TILE_H) |tr| {
+                const r = rt * TILE_H + tr;
+                for (0..4) |wi| {
+                    var word: u32 = 0;
+                    for (0..4) |bi| {
+                        const c = kt * TILE_W + wi * 4 + bi;
+                        word |= @as(u32, @as(u8, @bitCast(w13_v7_i8[r * hidden + c]))) << @intCast(8 * bi);
+                    }
+                    w13_v7[tid * 64 + tr * 4 + wi] = word;
+                }
+            }
+        }
+    }
+    const w2_v7 = try alloc.alloc(u32, (hidden / TILE_H) * (inter / TILE_W) * 64);
+    defer alloc.free(w2_v7);
+    @memset(w2_v7, 0x01010101);
+
+    const v7_job = Hi2V7ExpertJob{
+        .w13 = .{ .cid = V7_PLAIN8_CODE_ID, .codes = w13_v7.ptr, .row_scale = rs_w13.ptr, .rows = 2 * inter, .cols = hidden },
+        .w13_rot_in = 1,
+        .w13_rot_out = 128,
+        .w13_row_seed = SEED_ROW,
+        .w2 = .{ .cid = V7_PLAIN8_CODE_ID, .codes = w2_v7.ptr, .row_scale = rs_w2.ptr, .rows = hidden, .cols = inter },
+        .w2_rot_in = 1,
+        .w2_rot_out = 1,
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    };
+    var out_v7_rot: [hidden]u16 = undefined;
+    try computeColdExpertsHi2V7Batch(pool, vt, .scalar, &ws, &x_f16, hidden, &.{v7_job}, &out_v7_rot, hidden, hidden, inter);
+
+    // FP64 reference matching unrotated W13 -> SwiGLU -> W2.
+    var x_q: [hidden]i8 = undefined;
+    var amax_x: f64 = 0.0;
+    for (x_raw) |v| amax_x = @max(amax_x, @abs(@as(f64, v)));
+    const x_sc_ref: f64 = amax_x / 127.0;
+    for (0..hidden) |c| x_q[c] = @intFromFloat(std.math.clamp(@round(@as(f64, x_raw[c]) * (127.0 / amax_x)), -127.0, 127.0));
+
+    var gate_ref: [inter]f64 = undefined;
+    var up_ref: [inter]f64 = undefined;
+    for (0..inter) |r| {
+        var dg: i64 = 0;
+        var du: i64 = 0;
+        for (0..hidden) |c| {
+            dg += @as(i64, w13_v7_i8[r * hidden + c]) * @as(i64, x_q[c]);
+            du += @as(i64, w13_v7_i8[(inter + r) * hidden + c]) * @as(i64, x_q[c]);
+        }
+        gate_ref[r] = @as(f64, @floatFromInt(dg)) * x_sc_ref * @as(f64, rs_w13[r]);
+        up_ref[r] = @as(f64, @floatFromInt(du)) * x_sc_ref * @as(f64, rs_w13[inter + r]);
+    }
+    const gate_no_unrot = gate_ref;
+    const up_no_unrot = up_ref;
+    fwht128F64(&gate_ref);
+    fwht128F64(&up_ref);
+    for (0..inter) |c| {
+        gate_ref[c] *= @as(f64, hashSign(SEED_ROW, @intCast(c)));
+        up_ref[c] *= @as(f64, hashSign(SEED_ROW, @intCast(inter + c)));
+    }
+    var act_ref: [inter]f64 = undefined;
+    var act_bad: [inter]f64 = undefined;
+    var amax_a: f64 = 0.0;
+    var amax_bad: f64 = 0.0;
+    for (0..inter) |c| {
+        act_ref[c] = (gate_ref[c] / (1.0 + @exp(-gate_ref[c]))) * up_ref[c];
+        act_bad[c] = (gate_no_unrot[c] / (1.0 + @exp(-gate_no_unrot[c]))) * up_no_unrot[c];
+        amax_a = @max(amax_a, @abs(act_ref[c]));
+        amax_bad = @max(amax_bad, @abs(act_bad[c]));
+    }
+    var sum_q: i64 = 0;
+    var sum_bad: i64 = 0;
+    for (0..inter) |c| {
+        sum_q += @as(i64, @intFromFloat(std.math.clamp(@round(act_ref[c] * (127.0 / amax_a)), -127.0, 127.0)));
+        sum_bad += @as(i64, @intFromFloat(std.math.clamp(@round(act_bad[c] * (127.0 / amax_bad)), -127.0, 127.0)));
+    }
+    const expect_v7: f64 = @as(f64, @floatFromInt(sum_q)) * (amax_a / 127.0) * @as(f64, rs_w2[0]);
+    const wrong_v7: f64 = @as(f64, @floatFromInt(sum_bad)) * (amax_bad / 127.0) * @as(f64, rs_w2[0]);
+    try std.testing.expect(@abs(expect_v7 - wrong_v7) > 1e-2);
+    try std.testing.expect(@abs(@as(f64, f16BitsToF32(out_v7_rot[0])) - expect_v7) <= 5e-2);
+
+    // 2. FITQ 2.0 plain8 with W13 rot_out = 128 and non-trivial out_sign_words.
+    const out_signs = [_]u32{ 0xA5A55A5A, 0x3C3CC3C3, 0x0F0FF0F0, 0x99666699, 0x55AA55AA, 0x12345678, 0x87654321, 0xCAFEBABE };
+    const w13_f2 = try alloc.alloc(u8, (2 * inter) * hidden);
+    defer alloc.free(w13_f2);
+    for (0..(2 * inter) * hidden) |i| w13_f2[i] = @as(u8, @bitCast(w13_v7_i8[i])) ^ 0x80;
+    const w2_f2 = try alloc.alloc(u8, hidden * inter);
+    defer alloc.free(w2_f2);
+    @memset(w2_f2, @as(u8, 1) ^ 0x80);
+
+    const f2_job = Fitq2ExpertJob{
+        .w13 = .{
+            .code = .plain8,
+            .qdata = w13_f2.ptr,
+            .s_row = rs_w13.ptr,
+            .out_sign_words = &out_signs,
+            .rot_in = 1,
+            .rot_out = 128,
+            .rows = 2 * inter,
+            .cols = hidden,
+        },
+        .w2 = .{
+            .code = .plain8,
+            .qdata = w2_f2.ptr,
+            .s_row = rs_w2.ptr,
+            .rot_in = 1,
+            .rot_out = 1,
+            .rows = hidden,
+            .cols = inter,
+        },
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    };
+    var out_f2_rot: [hidden]u16 = undefined;
+    computeColdExpertsFitq2Batch(pool, vt, .scalar, &ws, &x_f16, hidden, &.{f2_job}, &out_f2_rot, hidden, hidden, inter);
+
+    var f2_gate = gate_no_unrot;
+    var f2_up = up_no_unrot;
+    fwht128F64(&f2_gate);
+    fwht128F64(&f2_up);
+    for (0..inter) |c| {
+        f2_gate[c] *= @as(f64, readSignBit(&out_signs, c));
+        f2_up[c] *= @as(f64, readSignBit(&out_signs, inter + c));
+    }
+    var f2_act: [inter]f64 = undefined;
+    var f2_amax: f64 = 0.0;
+    for (0..inter) |c| {
+        f2_act[c] = (f2_gate[c] / (1.0 + @exp(-f2_gate[c]))) * f2_up[c];
+        f2_amax = @max(f2_amax, @abs(f2_act[c]));
+    }
+    var f2_sum: i64 = 0;
+    for (0..inter) |c| f2_sum += @as(i64, @intFromFloat(std.math.clamp(@round(f2_act[c] * (127.0 / f2_amax)), -127.0, 127.0)));
+    const expect_f2: f64 = @as(f64, @floatFromInt(f2_sum)) * (f2_amax / 127.0) * @as(f64, rs_w2[0]);
+    try std.testing.expect(@abs(expect_f2 - wrong_v7) > 1e-2);
+    try std.testing.expect(@abs(@as(f64, f16BitsToF32(out_f2_rot[0])) - expect_f2) <= 5e-2);
 }

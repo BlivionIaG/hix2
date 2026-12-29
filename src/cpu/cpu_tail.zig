@@ -512,7 +512,9 @@ pub const Hix2CpuTailPool = struct {
 
     // Telemetry counters
     jobs_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    jobs_failed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     total_cold_pairs: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    last_error: ?anyerror = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -585,6 +587,10 @@ pub const Hix2CpuTailPool = struct {
 
     pub fn isBusy(self: *const Hix2CpuTailPool) bool {
         return self.busy_flag.load(.acquire) != 0;
+    }
+
+    pub fn jobsFailed(self: *const Hix2CpuTailPool) u64 {
+        return self.jobs_failed.load(.acquire);
     }
 
     fn copySubJobsInline(dst: *CpuTailSubmission, src: *const CpuTailSubmission) void {
@@ -710,6 +716,7 @@ pub const Hix2CpuTailPool = struct {
             }
         }
 
+        var exec_err: ?anyerror = null;
         switch (sub.kind) {
             .v5_kfirst => |jobs| moe_expert.computeColdExpertsHi2V5KFirstBatch(
                 self.workers,
@@ -747,7 +754,9 @@ pub const Hix2CpuTailPool = struct {
                 sub.hidden,
                 sub.hidden,
                 sub.inter,
-            ) catch {},
+            ) catch |e| {
+                exec_err = e;
+            },
             .fitq2 => |jobs| cold_expert_v7.computeColdExpertsFitq2Batch(
                 self.workers,
                 self.vtable,
@@ -761,6 +770,25 @@ pub const Hix2CpuTailPool = struct {
                 sub.hidden,
                 sub.inter,
             ),
+        }
+
+        if (exec_err) |e| {
+            // Do not publish DONE on incomplete/failed output: cancel deque slots and signal TIMEOUT
+            // so the GPU watchdog/fallback path safely recomputes instead of reading unwritten memory.
+            if (sub.hybrid_deque) |dq| {
+                const n_slots: usize = sub.hybrid_slot_count;
+                for (0..n_slots) |i| {
+                    _ = dq.cancel(sub.hybrid_slots[i]);
+                }
+            }
+            const io = self.io_inst.io();
+            self.mu.lockUncancelable(io);
+            self.last_error = e;
+            self.mu.unlock(io);
+            @atomicStore(u32, &sub.slot.hdr.status, abi.HIX2_CPU_TAIL_STATUS_TIMEOUT, .release);
+            _ = @atomicRmw(u32, &sub.slot.hdr.timeout_events, .Add, 1, .acq_rel);
+            _ = self.jobs_failed.fetchAdd(1, .monotonic);
+            return;
         }
 
         // Optional non-default HybridExpertDeque completion hook for cancellable tail racing.
@@ -1137,4 +1165,52 @@ test "Hix2CpuTailPool dispatches .v7, .fitq2, and optional hybrid_deque hook" {
     }));
     pool.waitIdle();
     try std.testing.expectEqual(@as(u32, abi.HIX2_CPU_TAIL_STATUS_DONE), @atomicLoad(u32, &acq_f2.slot.hdr.status, .acquire));
+
+    // 3. Cross-check cold_expert_v7.hashSign against normative moe_expert.colSign.
+    const seeds = [_]u32{ 0, moe_expert.SEED_COL, moe_expert.SEED_ROW, 0x13579BDF };
+    for (seeds) |s| {
+        for (0..64) |idx| {
+            try std.testing.expectEqual(moe_expert.colSign(s, @intCast(idx)), cold_expert_v7.hashSign(s, @intCast(idx)));
+        }
+    }
+
+    // 4. HI2 v7 error propagation: removed codec must NOT publish DONE or done_seq, must cancel deque
+    //    slot, record jobsFailed, and increment timeout_events.
+    const completed_before = pool.jobs_completed.load(.acquire);
+    var dq_err = HybridExpertDeque.init(true);
+    try dq_err.submitBatch(&[_]hybrid_deque.ExpertWorkItem{
+        .{ .pair_idx = 0, .orig_pid = 0, .eid = 9, .m_count = 1, .gate_weight = 0.2, .vram_resident = false, .host_resident = true },
+    });
+    const claim_err = dq_err.tryClaimTail().?;
+    const acq_err = mbox.acquireNextSlot();
+    acq_err.slot.hdr.done_seq = 0;
+    const bad_v7_jobs = [_]Hi2V7ExpertJob{.{
+        .w13 = .{ .cid = codebooks.PLAIN6_CODE_ID, .codes = w13_v7.ptr, .row_scale = rs_w13.ptr, .rows = 2 * inter, .cols = hidden },
+        .w2 = .{ .cid = cold_expert_v7.V7_PLAIN8_CODE_ID, .codes = w2_v7.ptr, .row_scale = rs_w2.ptr, .rows = hidden, .cols = inter },
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    }};
+    var sub_err = CpuTailSubmission{
+        .slot = acq_err.slot,
+        .seq = acq_err.seq,
+        .layer_idx = 3,
+        .m_tokens = 1,
+        .cold_pairs = 1,
+        .hidden = hidden,
+        .inter = inter,
+        .kind = .{ .v7 = &bad_v7_jobs },
+        .hybrid_deque = &dq_err,
+        .hybrid_slot_count = 1,
+    };
+    sub_err.hybrid_slots[0] = claim_err.slot_idx;
+    try std.testing.expect(pool.trySubmitAsync(sub_err));
+    pool.waitIdle();
+    try std.testing.expectEqual(@as(u32, abi.HIX2_CPU_TAIL_STATUS_TIMEOUT), @atomicLoad(u32, &acq_err.slot.hdr.status, .acquire));
+    try std.testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &acq_err.slot.hdr.done_seq, .acquire));
+    try std.testing.expectEqual(hybrid_deque.ClaimState.cancelled, dq_err.getState(claim_err.slot_idx));
+    try std.testing.expectEqual(@as(u64, 1), pool.jobsFailed());
+    try std.testing.expectEqual(completed_before, pool.jobs_completed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &acq_err.slot.hdr.timeout_events, .acquire));
+    try std.testing.expectEqual(@as(?anyerror, error.RemovedPlainCodec), pool.last_error);
 }
