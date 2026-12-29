@@ -3773,7 +3773,9 @@ pub const IoUringHttpServer = struct {
                         var c = &self.conns[ci];
                         if (!c.in_use or c.closing) continue;
 
-                        if (c.poll_armed and (rev & (ws2.POLLHUP | ws2.POLLERR)) != 0) {
+                        if ((rev & ws2.POLLERR) != 0 or ((rev & ws2.POLLHUP) != 0 and (c.poll_armed or (rev & ws2.POLLIN) == 0))) {
+                            c.recv_armed = false;
+                            c.send_armed = false;
                             c.poll_armed = false;
                             self.beginCloseConn(ci);
                             continue;
