@@ -3060,6 +3060,22 @@ pub inline fn resolveTransportPhaseTag(
     return TRANSPORT_PHASE_PREFILL_BALANCED;
 }
 
+/// Computes the effective `numa_pool.AllocOpts` for a `#510` `RamPoolPlacementHint`.
+/// When `preferred_numa_node` is unset and `affinity_mode == .interleaved_fallback`
+/// with a zero `interleave_nodemask`, populates an all-nodes mask so `numa_pool`
+/// plans `.interleave_all` rather than silently downgrading to `.none`.
+pub fn resolveRamPoolAllocOpts(hint: RamPoolPlacementHint, opts: numa_pool.AllocOpts) numa_pool.AllocOpts {
+    var eff_opts = opts;
+    const has_preferred = hint.preferred_numa_node >= 0 and hint.preferred_numa_node < numa_pool.MAX_NUMA_NODES;
+    if (!has_preferred and hint.affinity_mode == .interleaved_fallback and eff_opts.interleave_nodemask == 0) {
+        eff_opts.interleave_nodemask = if (eff_opts.max_nodes >= 64)
+            std.math.maxInt(u64)
+        else
+            (@as(u64, 1) << @intCast(@max(eff_opts.max_nodes, 1))) - 1;
+    }
+    return eff_opts;
+}
+
 /// Allocates a host-RAM expert slab honoring a `#510` `RamPoolPlacementHint`
 /// via Wave F3's `numa_pool` allocator (gracefully falling back to portable
 /// page-aligned memory on non-NUMA / macOS hosts).
@@ -3074,7 +3090,8 @@ pub fn allocRamPoolForHint(
     else
         null;
     const fallback_interleave = (hint.affinity_mode == .interleaved_fallback) or (preferred_node != null);
-    return numa_pool.allocWithOpts(allocator, preferred_node, fallback_interleave, bytes, opts);
+    const eff_opts = resolveRamPoolAllocOpts(hint, opts);
+    return numa_pool.allocWithOpts(allocator, preferred_node, fallback_interleave, bytes, eff_opts);
 }
 
 pub const WaveFStepInput = struct {
@@ -3273,6 +3290,7 @@ pub fn WaveFOffloadCoordinatorType(
                 clamped_policy.cfg.min_depth = eff_max_depth;
             }
             const sens = self.precision.layerSensitivity(input.layer, self.ctrl.budget.num_layers);
+            const deque_busy = input.enqueue_cold_deque and self.cold_deque.hasInFlight();
             var seen_mask: [mask_words]u64 = @splat(0);
             var deque_buf: [hybrid_deque.DefaultHybridDeque.capacity]hybrid_deque.ExpertWorkItem = undefined;
             var deque_n: usize = 0;
@@ -3295,9 +3313,12 @@ pub fn WaveFOffloadCoordinatorType(
                 }
 
                 const promoted_now = self.ctrl.isResident(input.layer, eid);
-                if (!promoted_now) {
-                    observed_cold_misses += 1;
+                if (promoted_now) {
+                    // Already promoted with a full page in this step; skip reduced-depth
+                    // cold dispatch and `bytes_saved` accounting.
+                    continue;
                 }
+                observed_cold_misses += 1;
 
                 const gw: f32 = if (idx < input.gate_weights_norm.len) input.gate_weights_norm[idx] else 1.0;
                 const decision = clamped_policy.decide(.{
@@ -3323,7 +3344,7 @@ pub fn WaveFOffloadCoordinatorType(
                     host_res;
 
                 var enqueued = false;
-                if (input.enqueue_cold_deque and !promoted_now and deque_n < deque_buf.len) {
+                if (input.enqueue_cold_deque and !deque_busy and deque_n < deque_buf.len) {
                     deque_buf[deque_n] = .{
                         .pair_idx = @intCast(idx),
                         .orig_pid = @intCast(idx),
@@ -3347,7 +3368,7 @@ pub fn WaveFOffloadCoordinatorType(
                 }
             }
 
-            if (input.enqueue_cold_deque) {
+            if (input.enqueue_cold_deque and !deque_busy) {
                 if (deque_n > 0) {
                     self.cold_deque.submitBatch(deque_buf[0..deque_n]) catch {};
                 } else {
@@ -3456,6 +3477,21 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
     try std.testing.expectEqual(OffloadPhase.prefill, steady_pf.target_phase);
     try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
 
+    // Claimed in-flight slot must prevent evaluateStep from resetting/overwriting cold_deque.
+    const claimed = coord.cold_deque.tryClaimHead().?;
+    try std.testing.expect(coord.cold_deque.hasInFlight());
+    _ = coord.evaluateStep(.{
+        .layer = 0,
+        .step_id = 1,
+        .routed_experts = &.{ 0, 9 },
+        .layout = layout,
+    }, &promos, &colds);
+    try std.testing.expect(!colds[0].enqueued_in_deque);
+    try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
+    try std.testing.expectEqual(@as(u32, 5), coord.cold_deque.items[claimed.slot_idx].eid);
+    try std.testing.expect(coord.cold_deque.tryComplete(claimed.slot_idx, .gpu));
+    try std.testing.expect(!coord.cold_deque.hasInFlight());
+
     // 2. Decode handoff -> reclaims prefill scratch, promotes cold expert 6.
     // Promoted miss still counts as a critical-path miss in `resident_hits` / `budget_ctrl`.
     const dec_plan = coord.handoffPhase(false, 0, 1, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
@@ -3473,8 +3509,9 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
     try std.testing.expectEqual(@as(usize, 1), dec_sum.promotions_planned);
     try std.testing.expect(coord.ctrl.isDynamic(0, 6));
     try std.testing.expectEqual(@as(usize, 1), dec_sum.resident_hits);
-    try std.testing.expectEqual(@as(usize, 1), dec_sum.cold_dispatches);
-    try std.testing.expect(!colds[0].enqueued_in_deque);
+    try std.testing.expectEqual(@as(usize, 0), dec_sum.cold_dispatches);
+    try std.testing.expectEqual(@as(u64, 0), dec_sum.bytes_saved);
+    try std.testing.expectEqual(@as(usize, 0), coord.cold_deque.count());
 
     // 2b. Busy-decode pure-prefill handoff defers commit until decode_slots_idle == true.
     const busy_pf = coord.handoffPhase(true, 512, 0, true, false, 16 * 1024 * 1024, 240 * 1024 * 1024);
@@ -3563,6 +3600,13 @@ test "allocRamPoolForHint degrades gracefully on non-NUMA / macOS hosts" {
     defer slab0.deinit();
     try std.testing.expectEqual(@as(usize, 4096), slab0.slice().len);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(slab0.ptr) % numa_pool.PAGE_4K_BYTES);
+
+    // Interleaved fallback with no preferred node must resolve to `.interleave_all` even when nodemask was 0.
+    try std.testing.expectEqual(RamPoolAffinityMode.interleaved_fallback, hints[1].affinity_mode);
+    const eff_il = resolveRamPoolAllocOpts(hints[1], .{ .try_hugetlb = false });
+    const il_plan = try numa_pool.planAllocation(null, true, 8192, eff_il);
+    try std.testing.expectEqual(numa_pool.BindPolicy.interleave_all, il_plan.desired_policy);
+    try std.testing.expect(eff_il.interleave_nodemask != 0);
 
     var slab1 = try allocRamPoolForHint(std.testing.allocator, hints[1], 8192, .{ .try_hugetlb = false });
     defer slab1.deinit();

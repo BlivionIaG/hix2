@@ -297,6 +297,16 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             return self.len.load(.acquire);
         }
 
+        /// Returns `true` when any slot is currently claimed or racing on GPU/CPU.
+        pub fn hasInFlight(self: *const Self) bool {
+            const n = self.len.load(.acquire);
+            for (0..n) |i| {
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[i].load(.acquire)));
+                if (st == .claimed_gpu or st == .claimed_cpu or st == .racing_both) return true;
+            }
+            return false;
+        }
+
         pub fn getState(self: *const Self, slot_idx: usize) ClaimState {
             return @fromBackingInt(@intCast(self.states[slot_idx].load(.acquire)));
         }
@@ -378,12 +388,12 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                 const item = self.items[idx];
                 const st: ClaimState = @fromBackingInt(@intCast(self.states[idx].load(.acquire)));
                 if (st == .unclaimed) {
-                    if (item.vram_resident or !item.host_resident or !item.cpu_eligible) {
-                        // Frontier reached VRAM/unpaged/GPU-only experts; stop claiming from tail.
+                    if (item.vram_resident or !item.host_resident) {
+                        // Frontier reached VRAM/unpaged experts; stop claiming from tail.
                         return null;
                     }
-                    if (!self.splitter.cpuEligible(item)) {
-                        // Item too large for current CPU batch threshold; skip outward.
+                    if (!item.cpu_eligible or !self.splitter.cpuEligible(item)) {
+                        // Item is CPU-ineligible (layout or batch threshold); skip outward.
                         _ = self.tail_rem.cmpxchgWeak(rem, idx, .release, .monotonic);
                         continue;
                     }

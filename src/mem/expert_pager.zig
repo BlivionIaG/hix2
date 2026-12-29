@@ -3890,10 +3890,18 @@ pub const MoeExpertPager = struct {
                     unique_hits += 1;
                 }
             }
+            if (!coord.ctrl.budget.fully_resident) {
+                for (0..unique_hits) |_| coord.budget_ctrl.recordAccess(true);
+            }
+            const eff_max_depth = if (cacheless)
+                coord.budget_ctrl.cfg.min_depth
+            else
+                coord.budget_ctrl.current_max_depth;
             return .{
                 .offload_phase = cur_phase,
                 .transport_phase_tag = phase_tag,
                 .cacheless_kv_mode = cacheless,
+                .budget_max_depth = eff_max_depth,
                 .promotions_planned = 0,
                 .cold_dispatches = 0,
                 .resident_hits = unique_hits,
@@ -7667,6 +7675,7 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
     try std.testing.expectEqual(vram_arbiter.WorkloadPhase.prefill_balanced, arbiter.workload_phase);
 
     _ = coord.handoffPhase(false, 0, 1, true, true, 54 * 1024 * 1024, 60 * 1024 * 1024);
+    coord.budget_ctrl.current_max_depth = .base_r4;
     const kv_summary = pager.evaluateWaveFStep(&coord, .{
         .layer = 0,
         .step_id = 3,
@@ -7676,6 +7685,7 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
     }, &pacer, &arbiter, &promos, &colds);
     try std.testing.expectEqual(moe_prefetch_policy.OffloadPhase.decode, kv_summary.offload_phase);
     try std.testing.expect(kv_summary.cacheless_kv_mode);
+    try std.testing.expectEqual(coord.budget_ctrl.cfg.min_depth, kv_summary.budget_max_depth);
     try std.testing.expectEqual(moe_prefetch_policy.TRANSPORT_PHASE_DECODE_KV_URGENT, kv_summary.transport_phase_tag);
     try std.testing.expectEqual(pcie_pacer.WorkloadPhase.decode_kv_urgent, pacer.workloadPhase());
     try std.testing.expectEqual(vram_arbiter.WorkloadPhase.decode_kv_urgent, arbiter.workload_phase);
