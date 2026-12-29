@@ -1182,3 +1182,75 @@ test "Wave F4 regression: evictUniformLru honors spotlight pins and evictSemanti
     try std.testing.expectEqual(@as(usize, 2), ctree.evictSemanticChunk(&pager, null, 21, null));
     try std.testing.expectEqual(@as(usize, 16), pager.freeBlocksRemaining(0));
 }
+
+test "Wave F4 regression: non-owning tombstone overwrite preserves owned backing slots" {
+    const allocator = std.testing.allocator;
+    const vpage = @import("vpage.zig");
+
+    var store = try kv_offload.KvOffloadStore.init(allocator, null, null, .{
+        .block_bytes = 256,
+        .num_tracked_layers = 1,
+        .num_ram_slots = 4,
+    });
+    defer store.deinit();
+
+    const owned_slot = try store.allocRamSlot();
+    try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
+
+    var tb = RadixMod.RecallableTombstoneTable{};
+    defer tb.releaseAll(&store);
+
+    var owned_node = RadixMod.RadixNode{
+        .id = 0,
+        .parent = null,
+        .tokens = @splat(42),
+        .block_hash = 0x1111,
+        .child_count = 0,
+        .last_used_tick = 1,
+        .pinned_snapshot_slot = null,
+        .alive = true,
+    };
+    tb.recordRetainingSlot(&owned_node, 0xAAAA_BBBB, owned_slot, .ram, 1, &store);
+
+    // Fill the remaining slots with non-owning digests so write_cursor wraps back to slot 0.
+    for (1..RadixMod.MAX_RECALLABLE_TOMBSTONES) |i| {
+        var tmp = owned_node;
+        tmp.tokens = @splat(@intCast(1000 + i));
+        tmp.block_hash = @intCast(2000 + i);
+        tb.record(&tmp, @intCast(3000 + i), @intCast(i), .ram, @intCast(i + 1));
+    }
+    try std.testing.expectEqual(@as(usize, 0), tb.write_cursor);
+
+    // Non-owning overwrite MUST skip owned slot 0 and preserve its backing slot intact.
+    var extra = owned_node;
+    extra.tokens = @splat(9999);
+    extra.block_hash = 0x9999;
+    tb.record(&extra, 0x9999_0000, 77, .ram, 999);
+
+    try std.testing.expect(tb.entries[0].valid);
+    try std.testing.expect(tb.entries[0].owns_backing);
+    try std.testing.expectEqual(owned_slot, tb.entries[0].offload_slot);
+    try std.testing.expectEqual(@as(u64, 0xAAAA_BBBB), tb.entries[0].summary_digest);
+    try std.testing.expectEqual(vpage.Tier.ram, tb.entries[0].prior_tier);
+    try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
+
+    // releaseAll returns the preserved owned slot cleanly with zero leaks.
+    tb.releaseAll(&store);
+    try std.testing.expectEqual(@as(usize, 4), store.freeRamSlots());
+
+    // When every slot is owned and store_opt == null, non-owning record() drops nothing.
+    for (0..RadixMod.MAX_RECALLABLE_TOMBSTONES) |i| {
+        var tmp = owned_node;
+        tmp.tokens = @splat(@intCast(5000 + i));
+        tmp.block_hash = @intCast(6000 + i);
+        tb.recordRetainingSlot(&tmp, @intCast(7000 + i), @intCast(i + 1), .disk, @intCast(i + 1), null);
+    }
+    tb.record(&extra, 0xDEAD_BEEF, 88, .ram, 1234);
+    for (tb.entries) |e| {
+        try std.testing.expect(e.valid);
+        try std.testing.expect(e.owns_backing);
+        try std.testing.expect(e.summary_digest != 0xDEAD_BEEF);
+    }
+    // Disarm synthetic disk slot IDs after verifying preservation.
+    tb.releaseAll(null);
+}

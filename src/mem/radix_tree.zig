@@ -1737,8 +1737,24 @@ pub const RecallableTombstoneTable = struct {
         store_opt: ?*KvOffloadMod.KvOffloadStore,
     ) void {
         const backed = (prior_tier == .ram or prior_tier == .disk) and offload_slot != vpage.NONE;
-        const slot = self.write_cursor;
+        var slot = self.write_cursor;
+        // Without a store to free owned backing, never overwrite an entry that still owns a RAM/SSD slot.
+        if (store_opt == null and self.entries[slot].valid and
+            self.entries[slot].owns_backing and self.entries[slot].offload_slot != vpage.NONE)
+        {
+            var found: ?usize = null;
+            for (1..MAX_RECALLABLE_TOMBSTONES) |step| {
+                const cand = (self.write_cursor + step) % MAX_RECALLABLE_TOMBSTONES;
+                const ce = self.entries[cand];
+                if (!ce.valid or !ce.owns_backing or ce.offload_slot == vpage.NONE) {
+                    found = cand;
+                    break;
+                }
+            }
+            slot = found orelse return;
+        }
         if (self.entries[slot].valid) {
+            std.debug.assert(store_opt != null or !self.entries[slot].owns_backing or self.entries[slot].offload_slot == vpage.NONE);
             releaseEntryBacking(&self.entries[slot], store_opt);
             self.overwrites +%= 1;
         } else {
