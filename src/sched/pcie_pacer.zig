@@ -601,8 +601,10 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             if (sw.coalesce_seen_len < MAX_COALESCE_TRACKED) {
                 sw.coalesce_seen[sw.coalesce_seen_len] = key;
                 sw.coalesce_seen_len += 1;
+                return true;
             }
-            return true;
+            // Table is full: do not count untracked keys so polling retries cannot inflate accumulated bytes.
+            return false;
         }
 
         fn checkCoalesceWindow(self: *const Self, sw: *SwitchEntry, req_key: CoalesceSeenKey, now_ns: u64) u64 {
@@ -1223,5 +1225,39 @@ test "PciePacer honors time-only coalescing window when coalesce_min_bytes == 0"
     // Window expires at t = 35_000 -> grants immediately.
     const g0 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 35_000, false);
     try std.testing.expect(g0 == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer stops counting untracked retries after 32-key coalescing table fills" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xDD04, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 100_000,
+        .coalesce_min_bytes = 64 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Fill all 32 tracked key slots with distinct 1 KiB transfers (32 KiB < 64 KiB threshold).
+    for (1..33) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, @intCast(rid));
+        try std.testing.expect(w == .wait);
+        try std.testing.expectEqual(WaitReason.coalescing_window, w.wait.reason);
+    }
+
+    // Repeated retries of an unseen 33rd 1 KiB request must NOT inflate accumulated bytes or flush early.
+    for (0..40) |i| {
+        const ts: u64 = 2000 + @as(u64, i) * 1000;
+        const wr = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, ts, false, 999);
+        try std.testing.expect(wr == .wait);
+        try std.testing.expectEqual(WaitReason.coalescing_window, wr.wait.reason);
+    }
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Advancing past the window timeout still flushes cleanly.
+    const g = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 101_000, false, 999);
+    try std.testing.expect(g == .granted);
     try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }

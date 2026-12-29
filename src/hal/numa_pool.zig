@@ -276,6 +276,39 @@ const BindResult = struct {
     bound_node: ?u16,
 };
 
+const BITS_PER_ULONG: usize = @bitSizeOf(c_ulong);
+/// Backing word count for `mbind(2)` nodemasks with one trailing zero sentinel word
+/// so `maxnode = max_n + 1` (up to `MAX_NUMA_NODES + 1`) is always strictly within
+/// the initialized bit capacity of the buffer on both 32-bit and 64-bit Linux.
+const NODEMASK_WORDS: usize = (MAX_NUMA_NODES / BITS_PER_ULONG) + 1;
+
+const NodeMaskBuf = struct {
+    words: [NODEMASK_WORDS]c_ulong = @splat(0),
+    maxnode: c_ulong,
+};
+
+fn buildNodeMaskBuf(max_nodes: u16, raw_mask: u64) NodeMaskBuf {
+    const max_n: u16 = @min(@max(max_nodes, 1), MAX_NUMA_NODES);
+    const valid_mask: u64 = if (max_n >= 64) raw_mask else raw_mask & ((@as(u64, 1) << @intCast(max_n)) - 1);
+    var buf = NodeMaskBuf{
+        .words = @splat(0),
+        // Linux `mbind` defines `maxnode` as `highest_bit + 1` (up to 65 for nodes 0..63).
+        // `NODEMASK_WORDS * BITS_PER_ULONG` is strictly >= `max_n + 1`, with zeroed tail bits.
+        .maxnode = @intCast(@as(usize, max_n) + 1),
+    };
+    comptime std.debug.assert(NODEMASK_WORDS * BITS_PER_ULONG >= MAX_NUMA_NODES + 1);
+    if (comptime BITS_PER_ULONG >= 64) {
+        buf.words[0] = @intCast(valid_mask);
+    } else {
+        var rem = valid_mask;
+        for (0..NODEMASK_WORDS) |i| {
+            buf.words[i] = @truncate(rem);
+            rem >>= BITS_PER_ULONG;
+        }
+    }
+    return buf;
+}
+
 fn rawMbind(
     addr: usize,
     len: usize,
@@ -305,26 +338,24 @@ fn applyLinuxNumaBind(
     opts: AllocOpts,
 ) BindResult {
     if (comptime !is_linux) return .{ .policy = .none, .bound_node = null };
-    const max_n: u16 = @min(@max(opts.max_nodes, 1), MAX_NUMA_NODES);
-    // Kernel `mbind` treats maxnode as `max_bit + 1`, so pass `max_n + 1` (up to 65) for a 64-bit word.
-    const maxnode_arg: c_ulong = @intCast(@as(usize, max_n) + 1);
     const addr = @intFromPtr(ptr);
+    const il_bits: u64 = if (opts.interleave_nodemask != 0)
+        opts.interleave_nodemask
+    else
+        std.math.maxInt(u64);
 
     switch (plan.desired_policy) {
         .none => return .{ .policy = .none, .bound_node = null },
         .bind_node => {
             const nid = plan.preferred_node orelse return .{ .policy = .none, .bound_node = null };
-            const node_mask: c_ulong = @as(c_ulong, 1) << @intCast(nid);
-            const rc = rawMbind(addr, mapped_len, MPOL_BIND, &node_mask, maxnode_arg, 0);
+            const node_mask = buildNodeMaskBuf(opts.max_nodes, @as(u64, 1) << @intCast(nid));
+            const rc = rawMbind(addr, mapped_len, MPOL_BIND, &node_mask.words[0], node_mask.maxnode, 0);
             if (linux.errno(rc) == .SUCCESS) {
                 return .{ .policy = .bind_node, .bound_node = nid };
             }
             if (fallback_interleave) {
-                const il_mask: c_ulong = if (opts.interleave_nodemask != 0)
-                    @intCast(opts.interleave_nodemask)
-                else
-                    std.math.maxInt(c_ulong);
-                const rc2 = rawMbind(addr, mapped_len, MPOL_INTERLEAVE, &il_mask, maxnode_arg, 0);
+                const il_mask = buildNodeMaskBuf(opts.max_nodes, il_bits);
+                const rc2 = rawMbind(addr, mapped_len, MPOL_INTERLEAVE, &il_mask.words[0], il_mask.maxnode, 0);
                 if (linux.errno(rc2) == .SUCCESS) {
                     return .{ .policy = .interleave_fallback, .bound_node = null };
                 }
@@ -332,11 +363,8 @@ fn applyLinuxNumaBind(
             return .{ .policy = .none, .bound_node = null };
         },
         .interleave_all, .interleave_fallback => {
-            const il_mask: c_ulong = if (opts.interleave_nodemask != 0)
-                @intCast(opts.interleave_nodemask)
-            else
-                std.math.maxInt(c_ulong);
-            const rc = rawMbind(addr, mapped_len, MPOL_INTERLEAVE, &il_mask, maxnode_arg, 0);
+            const il_mask = buildNodeMaskBuf(opts.max_nodes, il_bits);
+            const rc = rawMbind(addr, mapped_len, MPOL_INTERLEAVE, &il_mask.words[0], il_mask.maxnode, 0);
             if (linux.errno(rc) == .SUCCESS) {
                 return .{
                     .policy = plan.desired_policy,
@@ -418,4 +446,25 @@ test "numa_pool allocWithOpts marks interleave fallback under tight node_free_by
     try std.testing.expectEqual(BindPolicy.interleave_fallback, slab.bind_policy);
     try std.testing.expect(slab.bound_node == null);
     try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), slab.len);
+}
+
+test "buildNodeMaskBuf sizes backing words to cover maxnode without out-of-bounds reads" {
+    const full = buildNodeMaskBuf(MAX_NUMA_NODES, @as(u64, 1) << 63);
+    try std.testing.expectEqual(@as(c_ulong, MAX_NUMA_NODES + 1), full.maxnode);
+    try std.testing.expect(full.maxnode <= @as(c_ulong, NODEMASK_WORDS * BITS_PER_ULONG));
+    // Highest node bit is preserved and trailing sentinel word is zeroed.
+    if (comptime BITS_PER_ULONG >= 64) {
+        try std.testing.expectEqual(@as(c_ulong, @as(u64, 1) << 63), full.words[0]);
+        try std.testing.expectEqual(@as(c_ulong, 0), full.words[NODEMASK_WORDS - 1]);
+    } else {
+        try std.testing.expectEqual(@as(c_ulong, 0), full.words[0]);
+        try std.testing.expectEqual(@as(c_ulong, 1) << 31, full.words[1]);
+        try std.testing.expectEqual(@as(c_ulong, 0), full.words[NODEMASK_WORDS - 1]);
+    }
+
+    // Sub-64 max_nodes masks off bits >= max_nodes.
+    const clipped = buildNodeMaskBuf(2, 0b1111);
+    try std.testing.expectEqual(@as(c_ulong, 3), clipped.maxnode);
+    try std.testing.expectEqual(@as(c_ulong, 0b0011), clipped.words[0]);
+    try std.testing.expectEqual(@as(c_ulong, 0), clipped.words[NODEMASK_WORDS - 1]);
 }
