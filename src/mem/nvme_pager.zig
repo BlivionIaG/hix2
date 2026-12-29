@@ -1384,6 +1384,224 @@ pub const BounceStageMachine = struct {
 };
 
 // ---------------------------------------------------------------------------
+// P2PDMA / SDMA1 Admission & Budget Coordination Policy (§10B Phase 2/3)
+// ---------------------------------------------------------------------------
+pub const AdmissionChannel = enum(u8) {
+    p2pdma_direct,
+    dmabuf_bar1,
+    sdma1_h2d,
+    cpu_tail_fallback,
+    deferred,
+};
+
+pub const AdmissionReason = enum(u8) {
+    ok,
+    sub_threshold_sdma_fallback,
+    invalid_request,
+    vram_reserve_guard,
+    bandwidth_clamped,
+    burst_limit,
+    in_flight_cap,
+    eviction_blocked_floor,
+    eviction_blocked_pinned,
+};
+
+pub const AdmissionConfig = struct {
+    vram_budget_bytes: u64,
+    kfd_reserve_bytes: u64,
+    in_flight_budget_bytes: u64,
+    bw_budget_bytes_per_window: u64,
+    min_expert_floor_bytes: u64 = 0,
+    max_burst_ops: u32 = 8,
+    p2p_transport: ssd_expert_store.P2pTransport = .pinned_ram_bounce,
+    sdma1_available: bool = true,
+    min_sdma_bytes: usize = vpage.RDNA1_SDMA_MIN_BYTES,
+};
+
+pub const AdmissionDecision = struct {
+    admitted: bool,
+    channel: AdmissionChannel,
+    reason: AdmissionReason,
+    bytes_reserved: u64 = 0,
+};
+
+pub const AdmissionStats = struct {
+    admitted_count: u64 = 0,
+    deferred_count: u64 = 0,
+    bytes_admitted: u64 = 0,
+    p2pdma_admitted: u64 = 0,
+    dmabuf_admitted: u64 = 0,
+    sdma1_admitted: u64 = 0,
+    cpu_tail_admitted: u64 = 0,
+    reserve_rejections: u64 = 0,
+    bw_clamps: u64 = 0,
+    burst_limits: u64 = 0,
+    in_flight_rejections: u64 = 0,
+    eviction_floor_blocks: u64 = 0,
+    eviction_pinned_blocks: u64 = 0,
+};
+
+/// Coordinates cold-expert promotion admission across PCIe `P2PDMA`, `dmabuf` BAR1,
+/// `SDMA1`, and CPU-tail fallback while enforcing a hard KFD safety reserve, per-window
+/// bandwidth budget clamping, burst caps, and eviction safety floors.
+pub const TransportAdmissionPolicy = struct {
+    cfg: AdmissionConfig,
+    in_flight_bytes: u64 = 0,
+    window_bytes_used: u64 = 0,
+    burst_ops_used: u32 = 0,
+    stats: AdmissionStats = .{},
+
+    pub fn init(cfg: AdmissionConfig) error{InvalidAdmissionConfig}!TransportAdmissionPolicy {
+        if (cfg.vram_budget_bytes == 0 or cfg.kfd_reserve_bytes >= cfg.vram_budget_bytes) {
+            return error.InvalidAdmissionConfig;
+        }
+        if (cfg.in_flight_budget_bytes == 0 or cfg.bw_budget_bytes_per_window == 0 or cfg.max_burst_ops == 0) {
+            return error.InvalidAdmissionConfig;
+        }
+        const usable = cfg.vram_budget_bytes - cfg.kfd_reserve_bytes;
+        if (cfg.min_expert_floor_bytes > usable) return error.InvalidAdmissionConfig;
+        return .{ .cfg = cfg };
+    }
+
+    pub fn usableVramBytes(self: *const TransportAdmissionPolicy) u64 {
+        return self.cfg.vram_budget_bytes -| self.cfg.kfd_reserve_bytes;
+    }
+
+    pub fn effectiveTransferCapBytes(self: *const TransportAdmissionPolicy) u64 {
+        const rem_flight = self.cfg.in_flight_budget_bytes -| self.in_flight_bytes;
+        const rem_bw = self.cfg.bw_budget_bytes_per_window -| self.window_bytes_used;
+        return @min(rem_flight, rem_bw);
+    }
+
+    pub fn invariantHolds(self: *const TransportAdmissionPolicy) bool {
+        return self.in_flight_bytes <= self.cfg.in_flight_budget_bytes and
+            self.window_bytes_used <= self.cfg.bw_budget_bytes_per_window and
+            self.burst_ops_used <= self.cfg.max_burst_ops;
+    }
+
+    pub fn beginWindow(self: *TransportAdmissionPolicy) void {
+        self.window_bytes_used = 0;
+        self.burst_ops_used = 0;
+    }
+
+    fn selectChannel(self: *const TransportAdmissionPolicy, bytes: u64, is_decode_hot: bool) struct {
+        channel: AdmissionChannel,
+        reason: AdmissionReason,
+    } {
+        _ = is_decode_hot;
+        switch (self.cfg.p2p_transport) {
+            .p2pdma_direct => return .{ .channel = .p2pdma_direct, .reason = .ok },
+            .dmabuf_bar1_bounce => return .{ .channel = .dmabuf_bar1, .reason = .ok },
+            .pinned_ram_bounce => {
+                if (self.cfg.sdma1_available and bytes >= self.cfg.min_sdma_bytes) {
+                    return .{ .channel = .sdma1_h2d, .reason = .ok };
+                }
+                if (self.cfg.sdma1_available and bytes < self.cfg.min_sdma_bytes) {
+                    return .{
+                        .channel = .cpu_tail_fallback,
+                        .reason = .sub_threshold_sdma_fallback,
+                    };
+                }
+                return .{ .channel = .cpu_tail_fallback, .reason = .ok };
+            },
+        }
+    }
+
+    /// Evaluates whether a cold-expert transfer of `bytes` may be admitted now.
+    /// Fails closed (returns `.deferred` with zero state mutation) on any reserve,
+    /// eviction-safety, burst, in-flight, or bandwidth-budget violation.
+    pub fn requestAdmission(
+        self: *TransportAdmissionPolicy,
+        bytes: u64,
+        is_decode_hot: bool,
+        requires_eviction: bool,
+        vram_used_bytes: u64,
+        pinned_victim: bool,
+    ) AdmissionDecision {
+        if (bytes == 0 or bytes > self.usableVramBytes()) {
+            self.stats.deferred_count += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .invalid_request };
+        }
+        if (requires_eviction) {
+            if (pinned_victim) {
+                self.stats.deferred_count += 1;
+                self.stats.eviction_pinned_blocks += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .eviction_blocked_pinned };
+            }
+            if ((vram_used_bytes -| bytes) < self.cfg.min_expert_floor_bytes) {
+                self.stats.deferred_count += 1;
+                self.stats.eviction_floor_blocks += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .eviction_blocked_floor };
+            }
+        } else {
+            const after_vram = std.math.add(u64, vram_used_bytes, bytes) catch {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
+            };
+            if (after_vram > self.usableVramBytes()) {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
+            }
+        }
+        if (self.burst_ops_used >= self.cfg.max_burst_ops) {
+            self.stats.deferred_count += 1;
+            self.stats.burst_limits += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .burst_limit };
+        }
+        const after_flight = std.math.add(u64, self.in_flight_bytes, bytes) catch {
+            self.stats.deferred_count += 1;
+            self.stats.in_flight_rejections += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .in_flight_cap };
+        };
+        if (after_flight > self.cfg.in_flight_budget_bytes) {
+            self.stats.deferred_count += 1;
+            self.stats.in_flight_rejections += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .in_flight_cap };
+        }
+        const after_bw = std.math.add(u64, self.window_bytes_used, bytes) catch {
+            self.stats.deferred_count += 1;
+            self.stats.bw_clamps += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .bandwidth_clamped };
+        };
+        if (after_bw > self.cfg.bw_budget_bytes_per_window) {
+            self.stats.deferred_count += 1;
+            self.stats.bw_clamps += 1;
+            return .{ .admitted = false, .channel = .deferred, .reason = .bandwidth_clamped };
+        }
+
+        const sel = self.selectChannel(bytes, is_decode_hot);
+        self.in_flight_bytes = after_flight;
+        self.window_bytes_used = after_bw;
+        self.burst_ops_used += 1;
+        self.stats.admitted_count += 1;
+        self.stats.bytes_admitted +|= bytes;
+        switch (sel.channel) {
+            .p2pdma_direct => self.stats.p2pdma_admitted += 1,
+            .dmabuf_bar1 => self.stats.dmabuf_admitted += 1,
+            .sdma1_h2d => self.stats.sdma1_admitted += 1,
+            .cpu_tail_fallback => self.stats.cpu_tail_admitted += 1,
+            .deferred => {},
+        }
+        std.debug.assert(self.invariantHolds());
+        return .{
+            .admitted = true,
+            .channel = sel.channel,
+            .reason = sel.reason,
+            .bytes_reserved = bytes,
+        };
+    }
+
+    /// Releases previously admitted in-flight bytes (checked against underflow).
+    pub fn completeAdmission(self: *TransportAdmissionPolicy, bytes: u64) error{InvalidReleaseAmount}!void {
+        if (bytes > self.in_flight_bytes) return error.InvalidReleaseAmount;
+        self.in_flight_bytes -= bytes;
+        std.debug.assert(self.invariantHolds());
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Sequential Bulk Scan Chunking (§10B Phase 3, 2–4 MiB Aligned Spans)
 // ---------------------------------------------------------------------------
 pub const ScanSpan = struct {
