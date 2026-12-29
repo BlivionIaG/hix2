@@ -1363,6 +1363,18 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
     const hc_count: usize = @max(@as(usize, 1), pack_info.mc.hc_count);
     const act_slot_bytes: usize = @as(usize, q4_chunk) * hc_count * @as(usize, pack_info.mc.hidden_size) * 2;
 
+    const q4_pp_steer_vram: u64 = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            qwen4_types.glpHookTable(&pack_info.mc),
+            pack_info.mc.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
     const mesh = try c.allocator.create(pp_coord.StageChannelMesh);
     var mesh_owned_by_coord = false;
     errdefer if (!mesh_owned_by_coord) c.allocator.destroy(mesh);
@@ -1466,7 +1478,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 (st_mtp_extra.per_slot_bytes *| q4_max_seqs)
         else
             0;
-        const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple) +| st_kv_meta_bytes +| st_mtp_verify_bytes;
+        const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple) +| st_kv_meta_bytes +| st_mtp_verify_bytes +| q4_pp_steer_vram;
         const st_avail = computeMinAvailVram(c.io, c.allocator, sub_topo, tp_w, c.gpu_mem_util, st_weights_est +| st_scratch);
         const q4_kv_blocks_per_layer = computeQwen4PpStageKvBlocks(
             st_avail,
@@ -1539,6 +1551,10 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 .moe_topk_override = c.moe_topk,
                 .moe_token_alpha = c.moe_token_alpha,
                 .moe_adaptive_skip = c.moe_adaptive_skip,
+                .steer_file = c.steer_file,
+                .steer_alpha = c.steer_alpha,
+                .steer_layers = c.steer_layers,
+                .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
                 .stage = st,
                 .pp_alloc_verify_banks = want_pp_mtp,
             },
@@ -3897,6 +3913,19 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
     );
     errdefer if (!mesh_owned_by_coord) mesh.deinit();
 
+    const g_pp_steer_vram: u64 = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            glimmer_types.glpHookTable(&vinfo0.mc),
+            vinfo0.mc.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
+
     // Auto KV mode probes after StageChannelMesh.init so channel VRAM allocations are accounted for.
     const g_kv_mode: glimmer_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
         var fp16_fits_all = true;
@@ -3914,6 +3943,11 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
                 .host_embed = host_emb_s,
                 .wmma_mode = c.wmma_mode,
                 .enforce_zero_eager_decode = true,
+                .steer_file = c.steer_file,
+                .steer_alpha = c.steer_alpha,
+                .steer_layers = c.steer_layers,
+                .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+                .steer_vram_bytes = g_pp_steer_vram,
                 .stage = st,
             };
             const fp16_br = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, probe_cfg);
@@ -3966,6 +4000,11 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
             .host_embed = host_emb_s,
             .wmma_mode = c.wmma_mode,
             .enforce_zero_eager_decode = true,
+            .steer_file = c.steer_file,
+            .steer_alpha = c.steer_alpha,
+            .steer_layers = c.steer_layers,
+            .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+            .steer_vram_bytes = g_pp_steer_vram,
             .stage = st,
         };
         const br_s = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, ecfg);
@@ -4692,6 +4731,19 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
     );
     errdefer if (!mesh_owned_by_coord) mesh.deinit();
 
+    const m5_pp_steer_vram: usize = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            m5_types.glpHookTable(&info0.mc),
+            total_blocks,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
+
     // Auto KV mode probes after StageChannelMesh.init so channel VRAM allocations are accounted for.
     const m5_kv_mode: m5_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
         var fp16_fits_all = true;
@@ -4709,6 +4761,11 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
                 .use_mtp = false,
                 .no_vision = true,
                 .enforce_zero_eager_decode = true,
+                .steer_file = c.steer_file,
+                .steer_alpha = c.steer_alpha,
+                .steer_layers = c.steer_layers,
+                .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+                .steer_vram_bytes = m5_pp_steer_vram,
                 .stage = st,
             };
             const fp16_br = mistral5_engine.estimateVramBreakdown(&info_s, probe_cfg, tp_w);
@@ -4758,6 +4815,11 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
             .use_mtp = false,
             .no_vision = true,
             .enforce_zero_eager_decode = true,
+            .steer_file = c.steer_file,
+            .steer_alpha = c.steer_alpha,
+            .steer_layers = c.steer_layers,
+            .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+            .steer_vram_bytes = m5_pp_steer_vram,
             .stage = st,
         };
         const full_br = mistral5_engine.estimateVramBreakdown(&info_s, ecfg, tp_w);
