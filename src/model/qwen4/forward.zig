@@ -3222,9 +3222,12 @@ fn submitRoutedMoeHi2V7Grouped(
     // so run q_par alongside router/shared_expert on Metal.
     const fw13_opts: hal.DispatchOpts = if (can_dedup_w13) q_par else q_pipe;
     try self.device.submitKernelEx(rk.q, k_fwht, .{ fw13_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_args), null, fw13_opts);
-    if (sh_state) |ss| {
-        if (ss.* != .done and ss.* != .gate_up_mm_main) {
-            try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+    // Only advance shared expert if fw13 issued a q_pipe barrier draining prior sh_gate/sh_up.
+    if (fw13_opts.barrier) {
+        if (sh_state) |ss| {
+            if (ss.* != .done and ss.* != .gate_up_mm_main) {
+                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
+            }
         }
     }
 
