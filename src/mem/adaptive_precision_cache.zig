@@ -216,6 +216,10 @@ pub const BitPlaneSlot = struct {
     gate_weight_ewma: f32 = 0.0,
     act_norm_ewma: f32 = 1.0,
     draft_alias_active: bool = false,
+    /// Highest prefix depth currently pinned by active BitNest draft aliases.
+    draft_alias_depth: PlaneDepth = .none,
+    /// Reference count of active BitNest draft-alias views on this slot.
+    draft_alias_refs: u32 = 0,
 
     pub const Error = error{
         InvalidLayout,
@@ -315,12 +319,25 @@ pub const BitPlaneSlot = struct {
         return self.vram_depth.totalBits(self.base_format);
     }
 
+    /// Returns the lowest VRAM depth that must remain resident due to
+    /// `base_pinned` and any active BitNest draft-alias views.
+    pub inline fn minResidentFloor(self: *const BitPlaneSlot) PlaneDepth {
+        var floor: PlaneDepth = if (self.base_pinned and self.vram_depth.isAtLeast(.base)) .base else .none;
+        if (self.draft_alias_active) {
+            floor = PlaneDepth.max(floor, PlaneDepth.min(self.draft_alias_depth, self.vram_depth));
+        }
+        return floor;
+    }
+
     /// Zero-copy BitNest draft-alias view reading only the prefix planes
     /// already resident in VRAM (no extra VRAM allocation required).
+    /// Pins the aliased prefix depth until `releaseDraftAlias()` is called.
     pub fn draftAliasView(self: *BitPlaneSlot, requested_draft_depth: PlaneDepth) ?DraftAliasView {
         if (self.vram_depth == .none or requested_draft_depth == .none) return null;
         const alias_depth = PlaneDepth.min(requested_draft_depth, self.vram_depth);
         self.draft_alias_active = true;
+        self.draft_alias_depth = PlaneDepth.max(self.draft_alias_depth, alias_depth);
+        self.draft_alias_refs +|= 1;
         return .{
             .layer_id = self.layer_id,
             .expert_id = self.expert_id,
@@ -330,6 +347,18 @@ pub const BitPlaneSlot = struct {
             .alias_depth = alias_depth,
             .alias_bits = alias_depth.totalBits(self.base_format),
         };
+    }
+
+    /// Releases one active BitNest draft-alias reference on this slot.
+    /// Clears the alias pin once the last reference is released.
+    pub fn releaseDraftAlias(self: *BitPlaneSlot) void {
+        if (self.draft_alias_refs > 0) {
+            self.draft_alias_refs -= 1;
+        }
+        if (self.draft_alias_refs == 0) {
+            self.draft_alias_active = false;
+            self.draft_alias_depth = .none;
+        }
     }
 
     /// Records a token routing access and updates gate weight / activation norm EWMAs.
@@ -424,23 +453,26 @@ pub const BitPlaneSlot = struct {
     }
 
     /// Evicts VRAM planes down to `target_depth` (strictly preserving prefix
-    /// compatibility). Refuses to drop below `.base` when `base_pinned` is true.
-    /// Returns VRAM bytes freed.
+    /// compatibility). Refuses to drop below `minResidentFloor()` (`base_pinned`
+    /// and any active BitNest draft-alias depth). Returns VRAM bytes freed.
     pub fn evictToDepth(self: *BitPlaneSlot, target_depth: PlaneDepth) u64 {
-        const floor: PlaneDepth = if (self.base_pinned and self.vram_depth.isAtLeast(.base)) .base else .none;
+        const floor = self.minResidentFloor();
         const clamped = PlaneDepth.max(target_depth, floor);
         if (@backingInt(clamped) >= @backingInt(self.vram_depth)) return 0;
         const freed = self.layout.incrementalBytes(clamped, self.vram_depth);
         self.vram_depth = clamped;
         if (self.vram_depth == .none) {
             self.draft_alias_active = false;
+            self.draft_alias_depth = .none;
+            self.draft_alias_refs = 0;
         }
         self.syncPlaneTiers();
         return freed;
     }
 
     /// Evicts one highest resident refinement plane from VRAM (respecting
-    /// `base_pinned`). Returns bytes freed, or 0 if nothing could be shed.
+    /// `base_pinned` and active BitNest draft-alias depth). Returns bytes
+    /// freed, or 0 if nothing could be shed.
     pub fn shedTopPlane(self: *BitPlaneSlot) u64 {
         if (self.vram_depth == .none) return 0;
         return self.evictToDepth(self.vram_depth.stepDown());
@@ -749,11 +781,11 @@ pub const UnifiedImportanceArbitrator = struct {
 
         for (slots, 0..) |*slot, idx| {
             if (slot.vram_depth == .none) continue;
-            const top_plane = slot.vram_depth.planeCount() - 1;
-            if (top_plane == 0 and slot.base_pinned) {
+            if (@backingInt(slot.vram_depth) <= @backingInt(slot.minResidentFloor())) {
                 self.telemetry.pinned_skips +|= 1;
                 continue;
             }
+            const top_plane = slot.vram_depth.planeCount() - 1;
             const sens: f32 = if (slot.layer_id < layer_sensitivities.len)
                 layer_sensitivities[slot.layer_id]
             else
@@ -1177,12 +1209,36 @@ test "BitPlaneSlot preserves prefix compatibility, reuses base, and exposes BitN
     try std.testing.expectEqual(@as(u64, 1536), alias.alias_bytes);
     try std.testing.expectEqual(@as(u8, 3), alias.alias_bits);
     try std.testing.expect(slot.draft_alias_active);
+    try std.testing.expectEqual(PlaneDepth.base_r1, slot.draft_alias_depth);
+    try std.testing.expectEqual(@as(u32, 1), slot.draft_alias_refs);
 
-    // Pinned base prevents eviction below `.base`.
-    const freed = slot.evictToDepth(.none);
+    // Active alias pins `.base_r1`: eviction reclaims only r3+r2 (1024B) and stops at `.base_r1`.
+    const freed_above_alias = slot.evictToDepth(.none);
+    try std.testing.expect(slot.validatePrefixInvariant());
+    try std.testing.expectEqual(PlaneDepth.base_r1, slot.vram_depth);
+    try std.testing.expectEqual(@as(u64, 1024), freed_above_alias);
+    try std.testing.expectEqual(@as(u64, 0), slot.shedTopPlane());
+
+    // Arbitrator also skips a slot pinned solely by an active draft alias deeper than `.base`.
+    var arb = UnifiedImportanceArbitrator.init(.{});
+    try std.testing.expect(arb.selectEvictionVictim(&.{slot}, &.{1.0}, 10) == null);
+    try std.testing.expectEqual(@as(u64, 1), arb.snapshotTelemetry().pinned_skips);
+
+    // Multiple alias holders keep the pin until all references are released.
+    _ = slot.draftAliasView(.base).?;
+    try std.testing.expectEqual(@as(u32, 2), slot.draft_alias_refs);
+    slot.releaseDraftAlias();
+    try std.testing.expect(slot.draft_alias_active);
+    try std.testing.expectEqual(@as(u64, 0), slot.shedTopPlane());
+    slot.releaseDraftAlias();
+    try std.testing.expect(!slot.draft_alias_active);
+    try std.testing.expectEqual(PlaneDepth.none, slot.draft_alias_depth);
+
+    // After releasing the alias, r1 (512B) can be shed; pinned base prevents eviction below `.base`.
+    const freed_r1 = slot.evictToDepth(.none);
     try std.testing.expect(slot.validatePrefixInvariant());
     try std.testing.expectEqual(PlaneDepth.base, slot.vram_depth);
-    try std.testing.expectEqual(@as(u64, 1536), freed);
+    try std.testing.expectEqual(@as(u64, 512), freed_r1);
     try std.testing.expectEqual(@as(u64, 0), slot.shedTopPlane());
 
     // Unpinning allows full eviction.
