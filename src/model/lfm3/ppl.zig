@@ -153,11 +153,18 @@ const a8_sim_env: [*:0]const u8 = "HIX2_A8_SIM";
 
 const PosixEnv = if (@import("builtin").os.tag == .windows) struct {
     extern "kernel32" fn SetEnvironmentVariableA(lpName: [*:0]const u8, lpValue: ?[*:0]const u8) callconv(.winapi) i32;
+    extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
     fn setenv(name: [*:0]const u8, value: [*:0]const u8, _: c_int) c_int {
-        return if (SetEnvironmentVariableA(name, value) != 0) 0 else -1;
+        // Update both UCRT (read by std.c.getenv) and the Win32 environment block.
+        const crt_rc = _putenv_s(name, value);
+        const win_ok = SetEnvironmentVariableA(name, value) != 0;
+        return if (crt_rc == 0 and win_ok) 0 else -1;
     }
     fn unsetenv(name: [*:0]const u8) c_int {
-        return if (SetEnvironmentVariableA(name, null) != 0) 0 else -1;
+        // Empty value removes the entry from UCRT; null removes it from Win32.
+        const crt_rc = _putenv_s(name, "");
+        const win_ok = SetEnvironmentVariableA(name, null) != 0;
+        return if (crt_rc == 0 and win_ok) 0 else -1;
     }
 } else struct {
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;

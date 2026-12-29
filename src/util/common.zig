@@ -118,6 +118,7 @@ pub const win32 = if (is_windows) struct {
     pub extern "kernel32" fn DeleteFileW(lpFileName: LPCWSTR) callconv(.winapi) BOOL;
     pub extern "kernel32" fn MoveFileExW(lpExistingFileName: LPCWSTR, lpNewFileName: LPCWSTR, dwFlags: DWORD) callconv(.winapi) BOOL;
     pub extern "kernel32" fn GetFileAttributesW(lpFileName: LPCWSTR) callconv(.winapi) DWORD;
+    pub extern "kernel32" fn GetTempPathW(nBufferLength: DWORD, lpBuffer: [*]u16) callconv(.winapi) DWORD;
     pub extern "kernel32" fn LockFileEx(
         hFile: HANDLE,
         dwFlags: DWORD,
@@ -512,11 +513,80 @@ pub fn readExactFd(fd: Fd, dst: []u8) !void {
 
 var tmp_dir_seq_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+/// Returns a platform-native temporary directory without a trailing separator.
+/// On Windows queries `GetTempPathW` (respecting `TMP`/`TEMP`/`USERPROFILE`).
+pub fn tempDir(buf: []u8) []const u8 {
+    if (comptime is_windows) {
+        var wbuf: [512]u16 = undefined;
+        const wlen = win32.GetTempPathW(@intCast(wbuf.len), &wbuf);
+        if (wlen > 0 and wlen < wbuf.len) {
+            const n = std.unicode.utf16LeToUtf8(buf, wbuf[0..wlen]) catch return ".";
+            const trimmed = std.mem.trimEnd(u8, buf[0..n], "\\/");
+            if (trimmed.len > 0) return trimmed;
+        }
+        inline for (.{ "TEMP", "TMP", "TMPDIR" }) |k| {
+            if (std.c.getenv(k)) |raw| {
+                const s = std.mem.trimEnd(u8, std.mem.span(raw), "\\/");
+                if (s.len > 0 and s.len <= buf.len) {
+                    @memcpy(buf[0..s.len], s);
+                    return buf[0..s.len];
+                }
+            }
+        }
+        return ".";
+    }
+    if (std.c.getenv("TMPDIR")) |raw| {
+        const s = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+        if (s.len > 0 and s.len <= buf.len) {
+            @memcpy(buf[0..s.len], s);
+            return buf[0..s.len];
+        }
+    }
+    return "/tmp";
+}
+
+/// Normalizes a POSIX `/tmp` or `/tmp/...` prefix to the active Windows temp root.
+pub fn normalizeTmpPrefix(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
+    if (comptime !is_windows) return allocator.dupe(u8, prefix);
+    const is_exact_tmp = std.mem.eql(u8, prefix, "/tmp") or std.mem.eql(u8, prefix, "\\tmp");
+    const has_tmp_slash = std.mem.startsWith(u8, prefix, "/tmp/") or std.mem.startsWith(u8, prefix, "\\tmp\\");
+    if (!is_exact_tmp and !has_tmp_slash) {
+        return allocator.dupe(u8, prefix);
+    }
+    var tbuf: [512]u8 = undefined;
+    const base = tempDir(&tbuf);
+    if (is_exact_tmp) return allocator.dupe(u8, base);
+    const tail = prefix[5..];
+    return std.fmt.allocPrint(allocator, "{s}\\{s}", .{ base, tail });
+}
+
+/// Creates any missing parent directory components for `path` (Windows helper).
+pub fn ensureParentDirs(path: []const u8) void {
+    if (comptime !is_windows) return;
+    var i: usize = 0;
+    // Skip drive prefix like `C:\`.
+    if (path.len >= 3 and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) {
+        i = 3;
+    } else if (path.len >= 2 and (path[0] == '\\' or path[0] == '/')) {
+        i = 1;
+    }
+    while (i < path.len) : (i += 1) {
+        if (path[i] == '\\' or path[i] == '/') {
+            if (i == 0) continue;
+            var wp = win32.WPath.initSlice(path[0..i]) catch return;
+            defer wp.deinit();
+            _ = win32.CreateDirectoryW(wp.ptr, null);
+        }
+    }
+}
+
 pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
     const pid = getPid();
+    const norm_prefix = try normalizeTmpPrefix(allocator, prefix);
+    defer allocator.free(norm_prefix);
     for (0..256) |_| {
         const seq = tmp_dir_seq_counter.fetchAdd(1, .monotonic);
-        const dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}_{d}_{d}", .{ prefix, pid, seq }, 0);
+        const dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}_{d}_{d}", .{ norm_prefix, pid, seq }, 0);
         if (comptime is_linux) {
             const rc = linux.mkdir(dir_z.ptr, 0o700);
             const err = linux.errno(rc);
@@ -532,6 +602,7 @@ pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]
             allocator.free(dir_z);
             if (err != .EXIST) return error.MkdirFailed;
         } else if (comptime is_windows) {
+            ensureParentDirs(dir_z);
             var wp = win32.WPath.initZ(dir_z.ptr) catch {
                 allocator.free(dir_z);
                 return error.MkdirFailed;
