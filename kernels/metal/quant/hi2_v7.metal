@@ -1077,16 +1077,100 @@ static inline float hix2_v7_load_moe_act_elem(
     return v;
 }
 
-// Specialized zero-branch AoS inner dot loop for Qwen4 HI2v7 CIDs {9, 17, 18, 38}:
+#define HIX2_V7_FROW(T, bias, off) \
+    float(int32_t(T[off + 0]) - (bias)), float(int32_t(T[off + 1]) - (bias)), \
+    float(int32_t(T[off + 2]) - (bias)), float(int32_t(T[off + 3]) - (bias)), \
+    float(int32_t(T[off + 4]) - (bias)), float(int32_t(T[off + 5]) - (bias)), \
+    float(int32_t(T[off + 6]) - (bias)), float(int32_t(T[off + 7]) - (bias)), \
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+#define HIX2_V7_FBLK(T, bias) \
+    HIX2_V7_FROW(T, bias,  0), HIX2_V7_FROW(T, bias, 16), \
+    HIX2_V7_FROW(T, bias, 32), HIX2_V7_FROW(T, bias, 48), \
+    HIX2_V7_FROW(T, bias, 64), HIX2_V7_FROW(T, bias, 80), \
+    HIX2_V7_FROW(T, bias, 96), HIX2_V7_FROW(T, bias, 112)
+
+// Pre-biased FP32 LUTs for Apple M5/Metal: fma() runs ~1.4-1.56x faster than int32 dot_i8x4.
+// Exact integer values in [-127, 127]; per-wave sums stay << 2^24 when sk >= 2 (bit-exact vs int32).
+constant float kHix2V7C17F256[256] = {
+    HIX2_V7_FBLK(kHix2V6P3Sum128, 144),
+    HIX2_V7_FBLK(kHix2V6P3Sum128, 112),
+};
+constant float kHix2V7C38F256[256] = {
+    HIX2_V7_FBLK(kHix2V6P3Sum128, 140),
+    HIX2_V7_FBLK(kHix2V6P3Sum128, 116),
+};
+constant float kHix2V7C18F128[128] = {
+    HIX2_V7_FBLK(kHix2V6Cid18Sum128, 128),
+};
+#undef HIX2_V7_FBLK
+#undef HIX2_V7_FROW
+
+static inline void hix2_v7_init_f32_lut(
+    uint32_t cid_rt,
+    uint32_t tid,
+    uint32_t tg_size_x,
+    threadgroup float* tg_lut) {
+    if (cid_rt == 17u) {
+        for (uint32_t i = tid; i < 256u; i += tg_size_x) tg_lut[i] = kHix2V7C17F256[i];
+    } else if (cid_rt == 38u) {
+        for (uint32_t i = tid; i < 256u; i += tg_size_x) tg_lut[i] = kHix2V7C38F256[i];
+    } else if (cid_rt == 18u) {
+        for (uint32_t i = tid; i < 128u; i += tg_size_x) tg_lut[i] = kHix2V7C18F128[i];
+    }
+}
+
+static inline float hix2_v7_fma_f32_lut256(
+    threadgroup const float* tg_lut,
+    uint32_t j0,
+    uint32_t j1,
+    uint2 xv,
+    float acc) {
+    const char4 b0 = as_type<char4>(xv.x);
+    const char4 b1 = as_type<char4>(xv.y);
+    acc = fma(tg_lut[j0 & 0xFFu], float(b0.x), acc);
+    acc = fma(tg_lut[(j0 >> 8) & 0xFFu], float(b0.y), acc);
+    acc = fma(tg_lut[(j0 >> 16) & 0xFFu], float(b0.z), acc);
+    acc = fma(tg_lut[(j0 >> 24) & 0xFFu], float(b0.w), acc);
+    acc = fma(tg_lut[j1 & 0xFFu], float(b1.x), acc);
+    acc = fma(tg_lut[(j1 >> 8) & 0xFFu], float(b1.y), acc);
+    acc = fma(tg_lut[(j1 >> 16) & 0xFFu], float(b1.z), acc);
+    acc = fma(tg_lut[(j1 >> 24) & 0xFFu], float(b1.w), acc);
+    return acc;
+}
+
+static inline float hix2_v7_fma_f32_c18(
+    threadgroup const float* tg_lut,
+    uint32_t i0,
+    uint32_t i1,
+    uint32_t f0,
+    uint32_t f1,
+    uint2 xv,
+    float acc) {
+    const char4 b0 = as_type<char4>(xv.x);
+    const char4 b1 = as_type<char4>(xv.y);
+    acc = fma(tg_lut[(i0 >> 0) & 0x77u] + float((f0 >> 0) & 0xCu) * 5.0f, float(b0.x), acc);
+    acc = fma(tg_lut[(i0 >> 8) & 0x77u] + float((f0 >> 8) & 0xCu) * 5.0f, float(b0.y), acc);
+    acc = fma(tg_lut[(i0 >> 16) & 0x77u] + float((f0 >> 16) & 0xCu) * 5.0f, float(b0.z), acc);
+    acc = fma(tg_lut[(i0 >> 24) & 0x77u] + float((f0 >> 24) & 0xCu) * 5.0f, float(b0.w), acc);
+    acc = fma(tg_lut[(i1 >> 0) & 0x77u] + float((f1 >> 0) & 0xCu) * 5.0f, float(b1.x), acc);
+    acc = fma(tg_lut[(i1 >> 8) & 0x77u] + float((f1 >> 8) & 0xCu) * 5.0f, float(b1.y), acc);
+    acc = fma(tg_lut[(i1 >> 16) & 0x77u] + float((f1 >> 16) & 0xCu) * 5.0f, float(b1.z), acc);
+    acc = fma(tg_lut[(i1 >> 24) & 0x77u] + float((f1 >> 24) & 0xCu) * 5.0f, float(b1.w), acc);
+    return acc;
+}
+
+// Specialized zero-branch AoS inner dot loop for Qwen4 HI2v7 CIDs {9, 10, 17, 18, 38}:
 // - Hoists all loop-invariant bit-extraction indices, shuffle lanes, and k-constants
 // - Eliminates per-kt 64-bit mul + bounds branch via strided pointer increment
-// - Uses constant-cache 128B LUTs (0 TG memory, 0 init barrier; 2.25x faster than TG s_lut on M4P)
-// - Uses coalesced uint2 activation loads + 2x software-pipelined weight prefetch
+// - Uses FP32 fma() + per-TG f32 LUT (CID=17/38: 1 KiB, CID=18: 512 B) / direct dot(float4) (CID=9/10: 0 B)
+// - Uses coalesced uint2 activation loads + 4x software-pipelined weight prefetch
 template <uint32_t CID, bool X_IS_TG = false>
 static inline float hix2_v7_gemv_dot_aos_fast_impl(
     device const uint32_t* codes,
     device const uint32_t* x_dev,
     threadgroup const uint32_t* x_tg,
+    threadgroup const float* tg_lut,
+    bool use_f32,
     uint32_t n_kt,
     uint32_t rt,
     uint32_t n_rt,
@@ -1212,6 +1296,73 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
         }
     };
 
+    auto dec_dot_f32 = [&](uint32_t w_lo, uint32_t w_hi, uint2 xv, float acc) -> float {
+        if (CID == 9u) {
+            const uint32_t cur = hix2_v6_shfl_u32(w_lo, r8);
+            const uint32_t prev = hix2_v6_shfl_u32(w_lo, prev8);
+            const uint32_t x0 = h ? (cur >> 8) : static_cast<uint32_t>(((static_cast<uint64_t>(prev) << 32) | cur) >> 24);
+            const uint32_t x1 = h ? cur : static_cast<uint32_t>(((static_cast<uint64_t>(prev) << 32) | cur) >> 16);
+            const uint32_t fw = hix2_v6_shfl_u32(w_lo, f_src_t9);
+            const uint32_t f0 = (h ? (fw >> 2) : (fw << 2)) & 0x0C0C0C0Cu;
+            const uint32_t f1 = (h ? (fw >> 4) : fw) & 0x0C0C0C0Cu;
+            const uint32_t q0 = hix2_v6_decode_cid9_k(x0, f0, k0);
+            const uint32_t q1 = hix2_v6_decode_cid9_k(x1, f1, k1);
+            return acc + dot(float4(as_type<char4>(q0)), float4(as_type<char4>(xv.x)))
+                       + dot(float4(as_type<char4>(q1)), float4(as_type<char4>(xv.y)));
+        } else if (CID == 10u) {
+            const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0_9);
+            const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1_9);
+            const uint32_t x1 = hix2_metal_alignbit(wa, wb, sh1_9) & 0xFFFFFFu;
+            const uint32_t x0 = (sb0_9_lt9 ? (wa >> sh0_9) : hix2_metal_alignbit(wa, wb, sh0_9)) & 0xFFFFFFu;
+            const uint32_t f_raw = hix2_v6_shfl_w64(w_lo, w_hi, f_src_10);
+            const uint32_t f_sh = f_raw >> (h * 4u);
+            const uint32_t q0 = hix2_v6_decode_cid9_k(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0);
+            const uint32_t q1 = hix2_v6_decode_cid9_k(x1, f_sh & 0x0C0C0C0Cu, k1);
+            return acc + dot(float4(as_type<char4>(q0)), float4(as_type<char4>(xv.x)))
+                       + dot(float4(as_type<char4>(q1)), float4(as_type<char4>(xv.y)));
+        } else if (CID == 17u) {
+            const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0_9);
+            const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1_9);
+            const uint32_t x1 = hix2_metal_alignbit(wa, wb, sh1_9) & 0xFFFFFFu;
+            const uint32_t x0 = (sb0_9_lt9 ? (wa >> sh0_9) : hix2_metal_alignbit(wa, wb, sh0_9)) & 0xFFFFFFu;
+            const uint32_t f_sh = hix2_v6_shfl_u32(w_lo, f_src_17) >> f_sh_t6;
+            const uint32_t f0 = f_sh & 0x01010101u;
+            const uint32_t f1 = (f_sh >> 1) & 0x01010101u;
+            const uint32_t a0 = hix2_v6_umul24(x0, k0);
+            const uint32_t a1 = hix2_v6_umul24(x1, k1);
+            const uint32_t j0 = ((a0 >> 1) & 0x77777777u) | (f0 << 7);
+            const uint32_t j1 = ((a1 >> 1) & 0x77777777u) | (f1 << 7);
+            return hix2_v7_fma_f32_lut256(tg_lut, j0, j1, xv, acc);
+        } else if (CID == 18u) {
+            const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0_7);
+            const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1_7);
+            const uint32_t w31 = (sb0_7 >= 2u) ? hix2_metal_alignbit(wa, wb, 33u - sb0_7) : ((sb0_7 == 1u) ? wa : (wa >> 1));
+            const uint32_t x0 = (w31 >> 7) & 0xFFFFFFu;
+            const uint32_t x1 = w31 & 0xFFFFFFu;
+            const uint32_t f_sh = hix2_v6_shfl_u32(w_lo, f_src_18) >> (h * 4u);
+            const uint32_t f0 = (f_sh << 2) & 0x0C0C0C0Cu;
+            const uint32_t f1 = f_sh & 0x0C0C0C0Cu;
+            const uint32_t a0 = hix2_v6_umul24(x0, k0);
+            const uint32_t a1 = hix2_v6_umul24(x1, k1);
+            const uint32_t i0 = (a0 >> 1) & 0x77777777u;
+            const uint32_t i1 = (a1 >> 1) & 0x77777777u;
+            return hix2_v7_fma_f32_c18(tg_lut, i0, i1, f0, f1, xv, acc);
+        } else {
+            const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0_10);
+            const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1_10);
+            const uint32_t x0 = ((sh0_10 >= 32u) ? (wa >> (sh0_10 - 32u)) : hix2_metal_alignbit(wa, wb, sh0_10)) & 0xFFFFFFu;
+            const uint32_t x1 = ((sh1_10 >= 32u) ? (wa >> (sh1_10 - 32u)) : hix2_metal_alignbit(wa, wb, sh1_10)) & 0xFFFFFFu;
+            const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, f_src_38);
+            const uint32_t f0 = (f_raw >> f_sh_t6) & 0x01010101u;
+            const uint32_t f1 = (f_raw >> (f_sh_t6 + 1u)) & 0x01010101u;
+            const uint32_t a0 = hix2_v6_umul24(x0, k0);
+            const uint32_t a1 = hix2_v6_umul24(x1, k1);
+            const uint32_t j0 = ((a0 >> 1) & 0x77777777u) | (f0 << 7);
+            const uint32_t j1 = ((a1 >> 1) & 0x77777777u) | (f1 << 7);
+            return hix2_v7_fma_f32_lut256(tg_lut, j0, j1, xv, acc);
+        }
+    };
+
     auto load_x2 = [&](uint32_t x_off) -> uint2 {
         if (X_IS_TG) {
             return uint2(x_tg[x_off], x_tg[x_off + 1u]);
@@ -1220,13 +1371,57 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
     };
     const uint64_t stride_kt = uint64_t(n_rt) * NW * kt_step;
     device const uint32_t* w_ptr = codes + (uint64_t(kt_start) * n_rt + rt) * NW + lane;
+    const uint32_t kt_step2 = kt_step * 2u;
+    const uint32_t kt_step4 = kt_step * 4u;
+    uint32_t kt = kt_start;
+
+    if (use_f32 && CID != 6u) {
+        float acc_f0 = 0.0f;
+        float acc_f1 = 0.0f;
+        for (; kt + kt_step * 3u < n_kt; kt += kt_step4) {
+            const uint32_t wa = lane_valid ? w_ptr[0] : 0u;
+            const uint32_t wb = lane_valid ? w_ptr[stride_kt] : 0u;
+            const uint32_t wc = lane_valid ? w_ptr[stride_kt * 2u] : 0u;
+            const uint32_t wd = lane_valid ? w_ptr[stride_kt * 3u] : 0u;
+            const uint32_t wh_a = (CID == 10u && lane < 2u) ? w_ptr[32u] : 0u;
+            const uint32_t wh_b = (CID == 10u && lane < 2u) ? w_ptr[stride_kt + 32u] : 0u;
+            const uint32_t wh_c = (CID == 10u && lane < 2u) ? w_ptr[stride_kt * 2u + 32u] : 0u;
+            const uint32_t wh_d = (CID == 10u && lane < 2u) ? w_ptr[stride_kt * 3u + 32u] : 0u;
+            const uint2 xa = load_x2((kt << 2) + (khalf << 1));
+            const uint2 xb = load_x2(((kt + kt_step) << 2) + (khalf << 1));
+            const uint2 xc = load_x2(((kt + kt_step2) << 2) + (khalf << 1));
+            const uint2 xd = load_x2(((kt + kt_step * 3u) << 2) + (khalf << 1));
+            acc_f0 = dec_dot_f32(wa, wh_a, xa, acc_f0);
+            acc_f1 = dec_dot_f32(wb, wh_b, xb, acc_f1);
+            acc_f0 = dec_dot_f32(wc, wh_c, xc, acc_f0);
+            acc_f1 = dec_dot_f32(wd, wh_d, xd, acc_f1);
+            w_ptr += stride_kt * 4u;
+        }
+        for (; kt + kt_step < n_kt; kt += kt_step2) {
+            const uint32_t wa = lane_valid ? w_ptr[0] : 0u;
+            const uint32_t wb = lane_valid ? w_ptr[stride_kt] : 0u;
+            const uint32_t wh_a = (CID == 10u && lane < 2u) ? w_ptr[32u] : 0u;
+            const uint32_t wh_b = (CID == 10u && lane < 2u) ? w_ptr[stride_kt + 32u] : 0u;
+            const uint2 xa = load_x2((kt << 2) + (khalf << 1));
+            const uint2 xb = load_x2(((kt + kt_step) << 2) + (khalf << 1));
+            acc_f0 = dec_dot_f32(wa, wh_a, xa, acc_f0);
+            acc_f1 = dec_dot_f32(wb, wh_b, xb, acc_f1);
+            w_ptr += stride_kt * 2u;
+        }
+        for (; kt < n_kt; kt += kt_step) {
+            const uint32_t wa = lane_valid ? w_ptr[0] : 0u;
+            const uint32_t wh_a = (CID == 10u && lane < 2u) ? w_ptr[32u] : 0u;
+            const uint2 xa = load_x2((kt << 2) + (khalf << 1));
+            acc_f0 = dec_dot_f32(wa, wh_a, xa, acc_f0);
+            w_ptr += stride_kt;
+        }
+        return acc_f0 + acc_f1;
+    }
+
     int32_t acc_i0 = 0;
     int32_t acc_i1 = 0;
     int32_t acc_i2 = 0;
     int32_t acc_i3 = 0;
-    const uint32_t kt_step2 = kt_step * 2u;
-    const uint32_t kt_step4 = kt_step * 4u;
-    uint32_t kt = kt_start;
     if (CID == 10u) {
         for (; kt + kt_step * 3u < n_kt; kt += kt_step4) {
             const uint32_t wa = lane_valid ? w_ptr[0] : 0u;
@@ -1290,6 +1485,8 @@ template <uint32_t CID>
 static inline float hix2_v7_gemv_dot_aos_fast(
     device const uint32_t* codes,
     device const uint32_t* x_u32,
+    threadgroup const float* tg_lut,
+    bool use_f32,
     uint32_t n_kt,
     uint32_t rt,
     uint32_t n_rt,
@@ -1297,7 +1494,7 @@ static inline float hix2_v7_gemv_dot_aos_fast(
     uint32_t lane,
     uint32_t kt_start,
     uint32_t kt_step) {
-    return hix2_v7_gemv_dot_aos_fast_impl<CID, false>(codes, x_u32, nullptr, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step);
+    return hix2_v7_gemv_dot_aos_fast_impl<CID, false>(codes, x_u32, nullptr, tg_lut, use_f32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step);
 }
 
 template <uint32_t CID, bool IS_SOA, bool HAS_EXP>
@@ -1389,6 +1586,8 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
     device const Hix2Hi2V7Desc* desc,
     uint32_t rt,
     device const uint32_t* x_u32,
+    threadgroup const float* tg_lut,
+    bool use_f32,
     uint32_t lane,
     uint32_t kt_start,
     uint32_t kt_step,
@@ -1403,7 +1602,7 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
     const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
     device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
 
-    // Fast specialized AoS path with hoisted schedules, constant-cache LUTs, and coalesced uint2 x loads.
+    // Fast specialized AoS path with hoisted schedules, FP32-FMA + TG LUT, and coalesced uint2 x loads.
     // Note: CID=6 stays on hix2_v7_gemv_dot_loop<6u> (M5U microbench showed 0.62x/0.60x regression on aos_fast).
     if (!is_soa && desc->blk_k == 0u && rt < n_rt &&
         (cid_rt == 9u || cid_rt == 10u || cid_rt == 17u || cid_rt == 18u || cid_rt == 38u) &&
@@ -1414,11 +1613,11 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
         const uint32_t r = (rt << 4) + row_in;
         float acc = 0.0f;
         switch (cid_rt) {
-            case 9u:  acc = hix2_v7_gemv_dot_aos_fast<9u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
-            case 10u: acc = hix2_v7_gemv_dot_aos_fast<10u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
-            case 17u: acc = hix2_v7_gemv_dot_aos_fast<17u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
-            case 18u: acc = hix2_v7_gemv_dot_aos_fast<18u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
-            default:  acc = hix2_v7_gemv_dot_aos_fast<38u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
+            case 9u:  acc = hix2_v7_gemv_dot_aos_fast<9u>(codes, x_u32, tg_lut, use_f32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
+            case 10u: acc = hix2_v7_gemv_dot_aos_fast<10u>(codes, x_u32, tg_lut, use_f32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
+            case 17u: acc = hix2_v7_gemv_dot_aos_fast<17u>(codes, x_u32, tg_lut, use_f32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
+            case 18u: acc = hix2_v7_gemv_dot_aos_fast<18u>(codes, x_u32, tg_lut, use_f32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
+            default:  acc = hix2_v7_gemv_dot_aos_fast<38u>(codes, x_u32, tg_lut, use_f32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
         }
         acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
         out_r = r;
@@ -1813,11 +2012,19 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair(
     const hix2_metal::KirMetalGl<uint32_t, 1, 1, -1, -1, false> x_gl(
         reinterpret_cast<device const uint32_t*>(args.x_i8_va), 1u, 1u, args.pairs, x_stride >> 2, x_stride >> 2);
 
+    threadgroup float s_f32_lut[256];
+    const uint32_t cid_w13 = static_cast<uint32_t>(desc->uniform_cid);
+    const bool use_f32_w13 = (sk > 1u) && ((desc->flags & HIX2_HI2V7_FLAG_SOA) == 0u) && (desc->blk_k == 0u);
+    if (use_f32_w13 && (cid_w13 == 17u || cid_w13 == 18u || cid_w13 == 38u)) {
+        hix2_v7_init_f32_lut(cid_w13, tid, tg_size.x, s_f32_lut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     uint32_t r = 0u;
     float acc = 0.0f;
     bool valid = false;
     bool apply_row_scale = true;
-    hix2_v7_gemv_dot_for_desc_sk_lut(desc, rt, x_gl.at(0u, 0u, x_i8_row, 0u), lane, k_sub, sk, r, acc, valid, apply_row_scale);
+    hix2_v7_gemv_dot_for_desc_sk_lut(desc, rt, x_gl.at(0u, 0u, x_i8_row, 0u), s_f32_lut, use_f32_w13, lane, k_sub, sk, r, acc, valid, apply_row_scale);
 
     if (sk > 1u) {
         threadgroup float s_sk[8][16]; // max 8 waves/TG
@@ -1894,11 +2101,19 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128(
     const hix2_metal::KirMetalGl<uint32_t, 1, 1, -1, -1, false> x_gl(
         reinterpret_cast<device const uint32_t*>(args.x_i8_va), 1u, 1u, args.pairs, x_stride >> 2, x_stride >> 2);
 
+    threadgroup float s_f32_lut[256];
+    const uint32_t cid_ur = static_cast<uint32_t>(desc->uniform_cid);
+    const bool use_f32_ur = (sk > 1u) && ((desc->flags & HIX2_HI2V7_FLAG_SOA) == 0u) && (desc->blk_k == 0u);
+    if (use_f32_ur && (cid_ur == 17u || cid_ur == 18u || cid_ur == 38u)) {
+        hix2_v7_init_f32_lut(cid_ur, tid, tg_size.x, s_f32_lut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     uint32_t r = 0u;
     float acc = 0.0f;
     bool valid = false;
     bool apply_row_scale = true;
-    hix2_v7_gemv_dot_for_desc_sk_lut(desc, rt, x_gl.at(0u, 0u, pid, 0u), lane, k_sub, sk, r, acc, valid, apply_row_scale);
+    hix2_v7_gemv_dot_for_desc_sk_lut(desc, rt, x_gl.at(0u, 0u, pid, 0u), s_f32_lut, use_f32_ur, lane, k_sub, sk, r, acc, valid, apply_row_scale);
 
     threadgroup float s_buf[128];
     if (sk > 1u) {
@@ -2048,6 +2263,12 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128(
         : hix2_metal::kir_metal_block_max_f32<1024>(local_am, tid, s_red);
     const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
     const float x_sc_local = tok_am * (1.0f / 127.0f);
+    threadgroup float s_f32_lut[256];
+    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
+    const bool use_f32_w2 = (sk > 1u);
+    if (use_f32_w2 && (cid_rt == 17u || cid_rt == 18u || cid_rt == 38u)) {
+        hix2_v7_init_f32_lut(cid_rt, tid, tg_size.x, s_f32_lut);
+    }
     if (wave < 4u) {
         const uint32_t c0 = wave * 128u + lane * 4u;
         s_xi8[c0 >> 2] = hix2_metal::kir_metal_pack_i8x4(rv.x, rv.y, rv.z, rv.w, inv);
@@ -2057,7 +2278,6 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128(
     // 2. w2 GEMV reading s_xi8 from threadgroup SRAM (zero x_i8/x_sc global traffic).
     const uint32_t n_rt = r_total >> 4;
     const uint32_t n_kt = 32u; // 512 >> 4
-    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
     device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
 
     uint32_t r = 0u;
@@ -2067,21 +2287,21 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128(
         const uint32_t row_in = lane & 15u;
         const uint32_t k_off = lane >> 4;
         r = (rt << 4) + row_in;
-        int32_t acc_i = 0;
+        float acc_f = 0.0f;
         if (rt < n_rt) {
             const uint64_t row_word_off = uint64_t(rt) * 64u + uint64_t(row_in) * 4u;
             const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
             for (uint32_t kt = k_sub * 2u + k_off; kt < n_kt; kt += sk * 2u) {
                 const uint4 w4 = *reinterpret_cast<device const uint4*>(codes + uint64_t(kt) * kt_stride_words + row_word_off);
                 const uint32_t xo = kt << 2;
-                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.x, s_xi8[xo + 0u], acc_i);
-                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.y, s_xi8[xo + 1u], acc_i);
-                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.z, s_xi8[xo + 2u], acc_i);
-                acc_i = hix2_metal::kir_metal_dot_i8x4(w4.w, s_xi8[xo + 3u], acc_i);
+                acc_f += dot(float4(as_type<char4>(w4.x)), float4(as_type<char4>(s_xi8[xo + 0u])));
+                acc_f += dot(float4(as_type<char4>(w4.y)), float4(as_type<char4>(s_xi8[xo + 1u])));
+                acc_f += dot(float4(as_type<char4>(w4.z)), float4(as_type<char4>(s_xi8[xo + 2u])));
+                acc_f += dot(float4(as_type<char4>(w4.w)), float4(as_type<char4>(s_xi8[xo + 3u])));
             }
         }
-        acc_i += hix2_metal::kir_metal_shfl_xor_i32<16>(acc_i);
-        acc = float(acc_i);
+        acc_f += hix2_metal::kir_metal_shfl_xor_f32<16>(acc_f);
+        acc = acc_f;
         valid = (k_off == 0u && r < r_total);
     } else {
         const uint32_t row_in = lane >> 1;
@@ -2089,11 +2309,11 @@ kernel void hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128(
         r = (rt << 4) + row_in;
         if (rt < n_rt) {
             switch (cid_rt) {
-                case 9u:  acc = hix2_v7_gemv_dot_aos_fast_impl<9u,  true>(codes, nullptr, s_xi8, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
-                case 10u: acc = hix2_v7_gemv_dot_aos_fast_impl<10u, true>(codes, nullptr, s_xi8, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
-                case 17u: acc = hix2_v7_gemv_dot_aos_fast_impl<17u, true>(codes, nullptr, s_xi8, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
-                case 18u: acc = hix2_v7_gemv_dot_aos_fast_impl<18u, true>(codes, nullptr, s_xi8, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
-                default:  acc = hix2_v7_gemv_dot_aos_fast_impl<38u, true>(codes, nullptr, s_xi8, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
+                case 9u:  acc = hix2_v7_gemv_dot_aos_fast_impl<9u,  true>(codes, nullptr, s_xi8, s_f32_lut, use_f32_w2, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
+                case 10u: acc = hix2_v7_gemv_dot_aos_fast_impl<10u, true>(codes, nullptr, s_xi8, s_f32_lut, use_f32_w2, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
+                case 17u: acc = hix2_v7_gemv_dot_aos_fast_impl<17u, true>(codes, nullptr, s_xi8, s_f32_lut, use_f32_w2, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
+                case 18u: acc = hix2_v7_gemv_dot_aos_fast_impl<18u, true>(codes, nullptr, s_xi8, s_f32_lut, use_f32_w2, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
+                default:  acc = hix2_v7_gemv_dot_aos_fast_impl<38u, true>(codes, nullptr, s_xi8, s_f32_lut, use_f32_w2, n_kt, rt, n_rt, khalf, lane, k_sub, sk); break;
             }
         }
         acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
