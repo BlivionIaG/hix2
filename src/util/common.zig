@@ -176,7 +176,6 @@ pub const win32 = if (is_windows) struct {
     pub const WPath = struct {
         buf: [1024]u16 = undefined,
         heap: ?[:0]u16 = null,
-        ptr: [*:0]const u16 = undefined,
 
         pub fn initZ(path_z: [*:0]const u8) !WPath {
             return initSlice(std.mem.span(path_z));
@@ -187,13 +186,16 @@ pub const win32 = if (is_windows) struct {
             if (path.len < self.buf.len) {
                 const n = std.unicode.utf8ToUtf16Le(self.buf[0 .. self.buf.len - 1], path) catch return error.InvalidUtf8;
                 self.buf[n] = 0;
-                self.ptr = @ptrCast(&self.buf);
                 return self;
             }
             const h = try std.unicode.utf8ToUtf16LeAllocZ(std.heap.c_allocator, path);
             self.heap = h;
-            self.ptr = h.ptr;
             return self;
+        }
+
+        pub fn ptr(self: *const WPath) [*:0]const u16 {
+            if (self.heap) |h| return h.ptr;
+            return @ptrCast(&self.buf);
         }
 
         pub fn deinit(self: *WPath) void {
@@ -575,7 +577,7 @@ pub fn ensureParentDirs(path: []const u8) void {
             if (i == 0) continue;
             var wp = win32.WPath.initSlice(path[0..i]) catch return;
             defer wp.deinit();
-            _ = win32.CreateDirectoryW(wp.ptr, null);
+            _ = win32.CreateDirectoryW(wp.ptr(), null);
         }
     }
 }
@@ -608,9 +610,9 @@ pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]
                 return error.MkdirFailed;
             };
             defer wp.deinit();
-            if (win32.CreateDirectoryW(wp.ptr, null) != 0) {
+            if (win32.CreateDirectoryW(wp.ptr(), null) != 0) {
                 const out_dir = allocator.dupe(u8, dir_z) catch |e| {
-                    _ = win32.RemoveDirectoryW(wp.ptr);
+                    _ = win32.RemoveDirectoryW(wp.ptr());
                     allocator.free(dir_z);
                     return e;
                 };
@@ -769,7 +771,7 @@ pub fn openFd(path_z: [*:0]const u8, mode: OpenMode, perm: u32) !Fd {
             .write_excl, .rdwr_creat_excl_nofollow, .rdonly_creat_excl => win32.CREATE_NEW,
             .rdwr_creat, .rdwr_creat_append => win32.OPEN_ALWAYS,
         };
-        const h = win32.CreateFileW(wp.ptr, access, win32.FILE_SHARE_ALL, null, disp, win32.FILE_ATTRIBUTE_NORMAL, null);
+        const h = win32.CreateFileW(wp.ptr(), access, win32.FILE_SHARE_ALL, null, disp, win32.FILE_ATTRIBUTE_NORMAL, null);
         if (h == win32.INVALID_HANDLE_VALUE) {
             const err = win32.GetLastError();
             if (mode == .write_excl and (err == win32.ERROR_FILE_EXISTS or err == win32.ERROR_ALREADY_EXISTS)) {
@@ -887,7 +889,7 @@ pub fn unlinkZ(path_z: [*:0]const u8) void {
     } else if (comptime is_windows) {
         var wp = win32.WPath.initZ(path_z) catch return;
         defer wp.deinit();
-        _ = win32.DeleteFileW(wp.ptr);
+        _ = win32.DeleteFileW(wp.ptr());
     } else {
         _ = std.c.unlink(path_z);
     }
@@ -901,7 +903,7 @@ pub fn renameZ(old_z: [*:0]const u8, new_z: [*:0]const u8) !void {
         defer wo.deinit();
         var wn = win32.WPath.initZ(new_z) catch return error.RenameFailed;
         defer wn.deinit();
-        if (win32.MoveFileExW(wo.ptr, wn.ptr, win32.MOVEFILE_REPLACE_EXISTING) == 0) return error.RenameFailed;
+        if (win32.MoveFileExW(wo.ptr(), wn.ptr(), win32.MOVEFILE_REPLACE_EXISTING) == 0) return error.RenameFailed;
     } else {
         if (std.c.rename(old_z, new_z) != 0) return error.RenameFailed;
     }
@@ -919,7 +921,7 @@ pub fn renameNoReplaceZ(old_z: [*:0]const u8, new_z: [*:0]const u8) error{ FileA
         defer wo.deinit();
         var wn = win32.WPath.initZ(new_z) catch return error.RenameFailed;
         defer wn.deinit();
-        if (win32.MoveFileExW(wo.ptr, wn.ptr, 0) != 0) return;
+        if (win32.MoveFileExW(wo.ptr(), wn.ptr(), 0) != 0) return;
         const err = win32.GetLastError();
         if (err == win32.ERROR_ALREADY_EXISTS or err == win32.ERROR_FILE_EXISTS) return error.FileAlreadyExists;
         return error.RenameFailed;
@@ -940,7 +942,7 @@ pub fn rmdirZ(path_z: [*:0]const u8) void {
     } else if (comptime is_windows) {
         var wp = win32.WPath.initZ(path_z) catch return;
         defer wp.deinit();
-        _ = win32.RemoveDirectoryW(wp.ptr);
+        _ = win32.RemoveDirectoryW(wp.ptr());
     } else {
         _ = std.c.rmdir(path_z);
     }
@@ -952,7 +954,7 @@ pub fn accessExistsZ(path_z: [*:0]const u8) bool {
     } else if (comptime is_windows) {
         var wp = win32.WPath.initZ(path_z) catch return false;
         defer wp.deinit();
-        return win32.GetFileAttributesW(wp.ptr) != win32.INVALID_FILE_ATTRIBUTES;
+        return win32.GetFileAttributesW(wp.ptr()) != win32.INVALID_FILE_ATTRIBUTES;
     } else {
         return std.c.access(path_z, 0) == 0;
     }
