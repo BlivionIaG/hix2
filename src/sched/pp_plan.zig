@@ -524,7 +524,9 @@ fn minPositiveLinkBw(a: f64, b: f64) f64 {
 /// Capacity-aware contiguous stage partitioner for `PP=N` (including non-power-of-2
 /// `3/5/6/7`-GPU topologies). Balances `stage_cost[s] / effective_cap[s]` using the
 /// exact same two-pass minimax + sum-of-squares DP as `planStages`, where
-/// `effective_cap[s]` reflects each stage's VRAM capacity and PCIe link bandwidth.
+/// `effective_cap[s]` preserves each stage's actual measured minimum of normalized
+/// VRAM capacity and PCIe link bandwidth (no artificial floor inflation; each
+/// contiguous stage still holds at least 1 layer).
 /// Also populates inter-stage P2P ring fallback metadata.
 pub fn planStagesBalancedByCapacity(
     total_layers: u32,
@@ -569,7 +571,8 @@ pub fn planStagesBalancedByCapacity(
             for (stage_budgets, 0..) |b, s| {
                 const v_ratio: f64 = if (have_vram) @as(f64, @floatFromInt(b.vram_bytes)) / max_vram else 1.0;
                 const b_ratio: f64 = if (have_bw) b.link_bw_gbs / max_bw else 1.0;
-                const cap = @max(0.10, @min(v_ratio, b_ratio));
+                const cap = @min(v_ratio, b_ratio);
+                if (!std.math.isFinite(cap) or cap <= 0.0) return error.InvalidCost;
                 caps[s] = cap;
                 if (cap < min_cap) min_cap = cap;
                 if (cap > max_cap) max_cap = cap;
@@ -1040,6 +1043,17 @@ test "§10O planStagesBalancedByCapacity balances uneven VRAM/BW on PP=3/5/6/7 w
     try t.expect(wp_hyb.ring_fallback_needed);
     try t.expectEqual(@as(u32, 18), wp_hyb.plan.stages[0].layerCount());
     try t.expectEqual(@as(u32, 22), wp_hyb.plan.stages[1].layerCount());
+
+    // Extreme 100:1 VRAM/BW ratio preserves the actual 0.01 capacity ratio (no 10% floor inflation).
+    const extreme_vram = [_]StageDeviceBudget{
+        .{ .vram_bytes = 1, .link_bw_gbs = 1.0, .p2p_direct = true },
+        .{ .vram_bytes = 100, .link_bw_gbs = 100.0, .p2p_direct = true },
+    };
+    const wp_ext = try planStagesBalancedByCapacity(100, 1, 2, 2, .{}, &extreme_vram, null);
+    try t.expectApproxEqAbs(@as(f64, 0.01), wp_ext.effective_stage_cap[0], 1e-12);
+    try t.expectApproxEqAbs(@as(f64, 1.0), wp_ext.effective_stage_cap[1], 1e-12);
+    try t.expectEqual(@as(u32, 1), wp_ext.plan.stages[0].layerCount());
+    try t.expectEqual(@as(u32, 99), wp_ext.plan.stages[1].layerCount());
 
     // Strict rejections.
     try t.expectError(error.TopologyMismatch, planStagesBalancedByCapacity(40, 1, 3, 3, .{}, asym_vram[0..2], null));

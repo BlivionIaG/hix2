@@ -227,9 +227,10 @@ pub fn planRingFallback(
 }
 
 /// Computes an aligned shard table for any `world` (including `TP=3/5/6/7`),
-/// balancing shards by the minimum of normalized per-rank VRAM capacity and
-/// effective PCIe link bandwidth so neither a smaller-VRAM nor slower-link GPU
-/// becomes a bottleneck or OOMs.
+/// balancing shards by the actual measured minimum of normalized per-rank VRAM
+/// capacity and effective PCIe link bandwidth (no artificial floor inflation) so
+/// neither a smaller-VRAM nor slower-link GPU is over-assigned. Ranks whose
+/// proportional share rounds to zero aligned units receive 0 elements.
 pub fn computeVramBandwidthShardTable(
     n_elems: u32,
     world: u32,
@@ -277,7 +278,8 @@ pub fn computeVramBandwidthShardTable(
             for (0..w) |i| {
                 const v_ratio: f64 = if (have_vram) @as(f64, @floatFromInt(vram_bytes[i])) / max_vram else 1.0;
                 const b_ratio: f64 = if (have_bw) bw_gbs[i] / max_bw else 1.0;
-                const cap = @max(0.05, @min(v_ratio, b_ratio));
+                const cap = @min(v_ratio, b_ratio);
+                if (!std.math.isFinite(cap) or cap <= 0.0) return error.UnsupportedTpSharding;
                 raw[i] = cap;
                 if (cap < min_raw) min_raw = cap;
                 if (cap > max_raw) max_raw = cap;
@@ -1336,6 +1338,19 @@ test "§10O non-power-of-2 TP=3/5/6/7 balanced shards, ring fallback, and VRAM/B
     try t.expectEqual(@as(u32, 640), tbl_sym.shard_off[1] - tbl_sym.shard_off[0]);
     try t.expectEqual(@as(u32, 640), tbl_sym.shard_off[2] - tbl_sym.shard_off[1]);
     try t.expectEqual(@as(u32, 640), tbl_sym.shard_off[3] - tbl_sym.shard_off[2]);
+
+    // Extreme 100:1 VRAM/BW ratio preserves exact measured ratio (no 5% floor inflation).
+    const vram_ext = [_]u64{ 1, 100 };
+    const bw_ext = [_]f64{ 1.0, 100.0 };
+    const tbl_ext = try computeVramBandwidthShardTable(101 * 64, 2, 64, &vram_ext, &bw_ext);
+    try t.expectEqual(@as(u32, 64), tbl_ext.shard_off[1] - tbl_ext.shard_off[0]);
+    try t.expectEqual(@as(u32, 100 * 64), tbl_ext.shard_off[2] - tbl_ext.shard_off[1]);
+
+    // When a rank's proportional share rounds below 0.5 units (1000:1 on 101 units), it gets 0 elements.
+    const vram_tiny = [_]u64{ 1, 1000 };
+    const tbl_tiny = try computeVramBandwidthShardTable(101 * 64, 2, 64, &vram_tiny, &.{});
+    try t.expectEqual(@as(u32, 0), tbl_tiny.shard_off[1] - tbl_tiny.shard_off[0]);
+    try t.expectEqual(@as(u32, 101 * 64), tbl_tiny.shard_off[2] - tbl_tiny.shard_off[1]);
 
     // Single-GPU & pairwise checks.
     const r1 = try planRingFallback(1, null, &.{}, &.{}, &.{});
