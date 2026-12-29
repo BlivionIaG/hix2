@@ -614,10 +614,16 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     try std.testing.expectEqual(vpage.Tier.vram, hit0.from_tier);
     try std.testing.expectEqual(@as(?hal.SdmaCopySeg, null), hit0.sdma_seg);
 
-    // Page 3 (SSD) must skip pinned slot 0 and evict unpinned slot 1 (logical page 1).
+    // SSD-only page 3 MUST require explicit host-DRAM staging before emitting an SDMA0 copy.
+    try std.testing.expectError(error.NeedsSsdStage, ring.admitOrRecall(3, 0x100000, 0x200000, .bulk));
+    try std.testing.expectEqual(@as(u64, 0), ring.ssd_recalls);
+    try ring.stageSsdToHostDram(3, 13);
+
+    // Page 3 (now staged in host DRAM slot 13) skips pinned slot 0 and evicts unpinned slot 1 (logical page 1).
     const r3 = try ring.admitOrRecall(3, 0x100000, 0x200000, .bulk);
     try std.testing.expectEqual(@as(u32, 1), r3.hbm_slot);
-    try std.testing.expectEqual(vpage.Tier.disk, r3.from_tier);
+    try std.testing.expectEqual(vpage.Tier.ram, r3.from_tier);
+    try std.testing.expectEqual(@as(u64, 0x200000 + 13 * 4096), r3.sdma_seg.?.src_va);
     try std.testing.expectEqual(@as(?u32, 1), r3.evicted_logical);
 
     // Evicted page 1 remains recallable via reverse sparse index back in host DRAM.
@@ -627,12 +633,25 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     try std.testing.expectEqual(vpage.NONE, rev1.hbm_slot);
     try ring.verifyInvariants();
 
+    // Dirty victims must never be silently dropped; writeback clears dirty safely.
+    try ring.markDirty(2);
+    try ring.markDirty(3);
+    try std.testing.expectError(error.DirtyVictimRequiresWriteback, ring.admitOrRecall(1, 0x100000, 0x200000, .bulk));
+    try std.testing.expect(ring.lookupReverse(2).?.dirty);
+    try std.testing.expect(ring.lookupReverse(3).?.dirty);
+    const wb = try ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk);
+    try std.testing.expectEqual(@as(u64, 0x100000 + 2 * 4096), wb.src_va);
+    try std.testing.expectEqual(@as(u64, 0x200000 + 12 * 4096), wb.dst_va);
+    try ring.completeWriteback(2);
+    const r1_wb = try ring.admitOrRecall(1, 0x100000, 0x200000, .bulk);
+    try std.testing.expectEqual(@as(?u32, 2), r1_wb.evicted_logical);
+    try ring.pinPage(1, true);
+
     // Pinning all 3 slots blocks further eviction cleanly.
     try ring.pinPage(3, true);
-    try ring.pinPage(2, true);
-    try std.testing.expectError(error.AllSlotsPinned, ring.admitOrRecall(1, 0x100000, 0x200000, .bulk));
+    try std.testing.expectError(error.AllSlotsPinned, ring.admitOrRecall(2, 0x100000, 0x200000, .bulk));
     try std.testing.expectEqual(@as(u64, 1), ring.ssd_recalls);
-    try std.testing.expectEqual(@as(u64, 3), ring.dram_recalls);
+    try std.testing.expectEqual(@as(u64, 5), ring.dram_recalls);
     try std.testing.expectEqual(@as(u64, 1), ring.hbm_hits);
 }
 
@@ -965,6 +984,9 @@ test "Wave F4 regression: evictSemanticChunk retains tombstone RAM backing witho
     try std.testing.expectEqual(@as(usize, 1), tree.evictSemanticChunk(&pager, &store, 11, &tombstones));
     // Backing slot MUST remain reserved by the tombstone (not returned to free list!).
     try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
+    // clear() MUST refuse to drop tombstones that still own backing slots!
+    try std.testing.expectError(error.OwnedBackingPresent, tombstones.clear());
+    try std.testing.expectEqual(@as(usize, 1), tombstones.len());
 
     // Allocate & demote a DIFFERENT block -> MUST NOT recycle `orig_ram_slot`!
     try pager.ensureRangeAllLayers(1, 0, 16);

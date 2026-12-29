@@ -1692,7 +1692,15 @@ pub const RecallableTombstoneTable = struct {
         entry.offload_slot = vpage.NONE;
     }
 
-    pub fn clear(self: *RecallableTombstoneTable) void {
+    /// Clears non-owning tombstone digests. Refuses (`error.OwnedBackingPresent`) if any
+    /// entry still owns a `.ram`/`.disk` backing slot so callers cannot silently leak slots;
+    /// use `releaseAll(store_opt)` to return owned backing slots to `KvOffloadStore`.
+    pub fn clear(self: *RecallableTombstoneTable) !void {
+        for (self.entries) |e| {
+            if (e.valid and e.owns_backing and e.offload_slot != vpage.NONE) {
+                return error.OwnedBackingPresent;
+            }
+        }
         self.* = .{};
     }
 
