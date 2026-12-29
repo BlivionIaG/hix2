@@ -5449,10 +5449,15 @@ fn submitHcDownPhase(
                 .pad = 0,
             };
             if ((HCH & 7) == 0 and ((s_hat_va | down_slice_va | inj_va) & 15) == 0) {
-                const n_dn_tgs: u32 = (R_loc + 1) / 2;
-                const n_inj_tgs: u32 = if (inj_va != 0) (HC + 1) / 2 else 0;
-                const blk: u32 = if (HCH >= 2048) 256 else 32;
-                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ n_dn_tgs + n_inj_tgs, m, 1 }, .{ blk, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+                if (m >= 2 and m <= 8 and rk.k.hc_down_silu_inj_m != null) {
+                    const n_rows_tot: u32 = R_loc + (if (inj_va != 0) HC else 0);
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_m.?, .{ n_rows_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+                } else {
+                    const n_dn_tgs: u32 = (R_loc + 1) / 2;
+                    const n_inj_tgs: u32 = if (inj_va != 0) (HC + 1) / 2 else 0;
+                    const blk: u32 = if (HCH >= 2048) 256 else 32;
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ n_dn_tgs + n_inj_tgs, m, 1 }, .{ blk, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+                }
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
             }
@@ -5748,7 +5753,11 @@ fn submitHcUpPhase(
                 .pad = 0,
             };
             if (R_hc == 256 and (H & 3) == 0 and ((rk.scratch.hc_u.va | up_va | s_hat_va | out_va) & 15) == 0) {
-                try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 7) / 8, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+                if (m >= 2 and m <= 8 and rk.k.hc_up_gate_mix_m != null) {
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_m.?, .{ (H + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+                } else {
+                    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 7) / 8, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+                }
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
             }

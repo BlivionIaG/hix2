@@ -246,7 +246,9 @@ pub const Qwen4Kernels = struct {
     moe_combine_hc_cn_down_fused: ?hal.KernelDesc = null,
     hc_up_copy_s: ?hal.KernelDesc = null,
     hc_down_silu_inj: hal.KernelDesc,
+    hc_down_silu_inj_m: ?hal.KernelDesc = null,
     hc_up_gate_mix: hal.KernelDesc,
+    hc_up_gate_mix_m: ?hal.KernelDesc = null,
     hc_inj: hal.KernelDesc,
     hc_up_gate_mix_32x64: hal.KernelDesc,
     hc_up_gate_mix_64x64: hal.KernelDesc,
@@ -768,7 +770,9 @@ fn loadQwen4KernelsMetal(
     k.moe_combine_hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_f16") catch null;
     k.hc_up_copy_s = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_f16") catch null;
     k.hc_down_silu_inj = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.hc_down_silu_inj_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_m_f16") catch null;
     k.hc_up_gate_mix = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.hc_up_gate_mix_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_m_f16") catch null;
     k.ple_gate = try device.getKernel(q4m_mod, "hix2_qwen4_ple_gate_f16");
     k.ple_conv_add = try device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_f16");
     k.ple_conv_add_banked = device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_banked_f16") catch std.mem.zeroes(hal.KernelDesc);

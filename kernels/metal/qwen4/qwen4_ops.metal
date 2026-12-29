@@ -1044,6 +1044,102 @@ kernel void hix2_qwen4_hc_up_gate_mix_f16(
     }
 }
 
+// Multi-M HC down+SiLU+inj GEMV (M = 2..8): reads each down_w/inj_w row ONCE across all M tokens.
+// 1-row/TG, Grid: (r_hc + (has_inj ? hc_count : 0), 1, 1), Threadgroup: (256, 1, 1).
+kernel void hix2_qwen4_hc_down_silu_inj_m_f16(
+    constant Hix2Qwen4HcDownSiluInjArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint M = args.m_tokens;
+    const uint HCH = args.hch_cols;
+    const uint R = args.r_hc;
+    const uint HC = args.hc_count;
+    const bool has_inj = (args.inj_w_va != 0ull && args.hc_inj_out_va != 0ull);
+    const bool is_inj = (bg.x >= R);
+    if (M == 0u || M > 8u || (is_inj && !has_inj)) return;
+    const uint row = is_inj ? (bg.x - R) : bg.x;
+    if (row >= (is_inj ? HC : R)) return;
+
+    threadgroup float s_out[8 * 8];
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint nv4 = HCH >> 3;
+    const device uint4* s_base = reinterpret_cast<const device uint4*>(args.s_hat_va);
+    const device uint4* w_row = reinterpret_cast<const device uint4*>(is_inj ? args.inj_w_va : args.down_w_va) + uint64_t(row) * nv4;
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint i = tid; i < nv4; i += 256u) {
+        const uint4 wv = w_row[i];
+        #pragma unroll
+        for (uint m = 0u; m < 8u; ++m) {
+            if (m < M) acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + i], wv, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < 8u; ++m) {
+        if (m < M) {
+            const float ws = simd_sum(acc[m]);
+            if (lane == 0u) s_out[m * 8u + wave] = ws;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        device uint16_t* u_out = reinterpret_cast<device uint16_t*>(args.hc_u_out_va);
+        device uint16_t* inj_out = reinterpret_cast<device uint16_t*>(args.hc_inj_out_va);
+        for (uint m = 0u; m < M; ++m) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) tot += s_out[m * 8u + k];
+            if (is_inj) inj_out[uint64_t(m) * HC + row] = hix2_f2h_bits(tot);
+            else u_out[uint64_t(m) * R + row] = hix2_f2h_bits(q4_silu(tot * args.inv_hc));
+        }
+    }
+}
+
+// Multi-M HC up+gate_mix GEMV (M = 2..8, R == 256): reads each up_w column ONCE across all M tokens.
+// 1-col/wave, Grid: (ceil(hidden_size / 4), 1, 1), Threadgroup: (128, 1, 1).
+kernel void hix2_qwen4_hc_up_gate_mix_m_f16(
+    constant Hix2Qwen4HcUpGateMixArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint M = args.m_tokens;
+    const uint H = args.hidden_size;
+    const uint HC = args.hc_count;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint col = bg.x * 4u + wave;
+    if (M == 0u || M > 8u || args.r_hc != 256u || col >= H) return;
+
+    const device uint4* u4_b = reinterpret_cast<const device uint4*>(args.hc_u_va);
+    const device uint4* w4 = reinterpret_cast<const device uint4*>(args.up_w_va);
+    const device uint16_t* sh_base = reinterpret_cast<const device uint16_t*>(args.s_hat_va);
+    uint4 u4_r[8];
+    #pragma unroll
+    for (uint m = 0u; m < 8u; ++m) {
+        if (m < M) u4_r[m] = u4_b[uint64_t(m) * 32u + lane];
+    }
+    float out_f[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint c = 0u; c < HC; ++c) {
+        const uint4 w0 = w4[uint64_t(c * H + col) * 32u + lane];
+        #pragma unroll
+        for (uint m = 0u; m < 8u; ++m) {
+            if (m < M) {
+                const float logit = simd_sum(hix2_dot_u4_f16(u4_r[m], w0, 0.0f));
+                const float sig = 1.0f / (1.0f + exp(-logit));
+                const float s_val = hix2_h_bits2f(sh_base[(uint64_t(m) * HC + c) * H + col]);
+                out_f[m] = fma(sig, s_val, out_f[m]);
+            }
+        }
+    }
+    if (lane == 0u) {
+        device uint16_t* out_base = reinterpret_cast<device uint16_t*>(args.out_va);
+        const float ihc = args.inv_hc;
+        for (uint m = 0u; m < M; ++m) {
+            out_base[uint64_t(m) * H + col] = hix2_f2h_bits(out_f[m] * ihc);
+        }
+    }
+}
+
 kernel void hix2_qwen4_hc_combine_f16(
     constant Hix2Qwen4HcCombineArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
