@@ -4167,15 +4167,13 @@ __device__ __forceinline__ void qwen4_hc_up_gemv_i8_run(const Hix2Qwen4HcUpGateM
 
 } // namespace
 
-// Grid: (r_hc + (inj_w_va ? hc_count : 0), 1, 1), Block: (256, 1, 1). Requires m_tokens <= 8, (hch_cols & 15) == 0, 16B aligned.
+// Grid: (r_hc + (inj_w_va ? hc_count : 0), 1, 1), Block: (256, 1, 1). Requires m_tokens <= 4, (hch_cols & 15) == 0, 16B aligned.
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_down_silu_inj_gemv_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     if (args.m_tokens == 1u) {
         qwen4_hc_down_gemv_i8_run<1>(args);
     } else if (args.m_tokens <= 4u) {
         qwen4_hc_down_gemv_i8_run<4>(args);
-    } else {
-        qwen4_hc_down_gemv_i8_run<8>(args);
     }
 }
 
