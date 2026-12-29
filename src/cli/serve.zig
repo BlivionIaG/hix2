@@ -1312,11 +1312,6 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
-        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
-        try out.flush();
-        return error.InvalidArgs;
-    }
     if (c.spotlight or c.spotlight_head_path != null) {
         try out.print("Error: --spotlight / --spotlight-head are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
@@ -2608,7 +2603,7 @@ pub fn resolveHy41MaxActiveSeqs(
 
 pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
-    try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
+    try rejectNonQwen4MoeServeOpts(opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
     try rejectUnsupportedMoeSsdCache(opts.moe_ssd_cache orelse opts.nvme_offload_dir, "hy41", out);
     if (opts.backend_kind != .kfd_aql) {
@@ -2647,7 +2642,21 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         probe_cfg = m.config;
         m.deinit();
     } else |_| {}
-    const usable_vram: u64 = computeHy41UsableVram(minSelectedGpuVram(opts.topo, tp_world), opts.gpu_mem_util);
+    const hy_steer_mod = @import("../model/hy41/steer.zig");
+    const hy_steer_vram: usize = if (opts.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            opts.allocator,
+            opts.io,
+            sf,
+            hy_steer_mod.glpHookTable(&probe_cfg),
+            probe_cfg.num_hidden_layers,
+            opts.steer_allow_hook_mismatch,
+            opts.steer_layers,
+        )
+    else
+        0;
+    const raw_usable_vram: u64 = computeHy41UsableVram(minSelectedGpuVram(opts.topo, tp_world), opts.gpu_mem_util);
+    const usable_vram: u64 = raw_usable_vram -| @as(u64, hy_steer_vram);
     const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, max_chunk, load_dfly, opts_in.kv_cache_mode);
     const kv_i8 = (kv_mode == .int8_per32);
     const slot_decision = try resolveHy41MaxActiveSeqs(
@@ -2693,6 +2702,9 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         65_536,
         out,
     );
+    if (opts.steer_file) |sf| {
+        try rt.attachSteer(sf, opts.steer_alpha, opts.steer_layers, opts.steer_allow_hook_mismatch, opts.hsaco_dir, opts.mem_kind);
+    }
     var eng = try hy41_engine.Hy41Engine.init(
         opts.allocator,
         .{
@@ -2705,6 +2717,11 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
             .kv_i8 = kv_i8,
             .speculator_mode = opts.speculator_mode,
             .served_model_name = opts.served_model_name,
+            .steer_file = opts.steer_file,
+            .steer_alpha = opts.steer_alpha,
+            .steer_layers = opts.steer_layers,
+            .steer_allow_hook_mismatch = opts.steer_allow_hook_mismatch,
+            .steer_vram_bytes = hy_steer_vram,
         },
         rt.cfg,
         0,
@@ -3827,11 +3844,6 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
-        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with muse_glimmer PP={d}\n", .{pp_w});
-        try out.flush();
-        return error.InvalidArgs;
-    }
     try rejectSpotlightForPp(c.spotlight, c.spotlight_head_path, "muse_glimmer", pp_w, out);
     if (try spotlight_head_mod.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)) |auto_sh| {
         defer c.allocator.free(auto_sh);
@@ -4621,11 +4633,6 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
     }
     if (c.moe_offload_pct != null or c.moe_ssd_cache != null or c.nvme_offload_dir != null or c.spill_dir != null or c.kv_host_tokens > 0) {
         try out.print("Error: --moe-offload-pct / --moe-ssd-cache / --spill-dir / --kv-host-tokens are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
-        try out.flush();
-        return error.InvalidArgs;
-    }
-    if (c.steer_file != null or c.steer_alpha != null or c.steer_layers != null or c.steer_allow_hook_mismatch) {
-        try out.print("Error: --steer-file / --steer-alpha / --steer-layers / --steer-allow-hook-mismatch are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
     }
@@ -5678,7 +5685,7 @@ fn inkling2PackSizingFromFitq2(sz: inkling2_fitq2_loader.Fitq2PackSizing) Inklin
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
-    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     var pack = Inkling2PackSizing{};
     const is_fitq2_dir: bool = if (c.pack_file_path) |pfp| inkling2_fitq2_loader.isFitq2Path(c.io, pfp) else false;
@@ -5787,6 +5794,20 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     if (pack.has_dspark and c.speculator_mode == .dspark and effective_spec_mode == .none) {
         try out.print("[hix2-serve] DSpark speculative decode is disabled under strict zero-eager serve until verifier graph capture lands; falling back to --speculator none\n", .{});
     }
+    const ink_steer_mod = @import("../model/inkling2/steer.zig");
+    const ink_steer_vram: usize = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            ink_steer_mod.glpHookTable(),
+            @import("../model/inkling2/config.zig").Inkling2Config.total_visits,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
+    const eff_avail_budget: u64 = avail_budget -| @as(u64, ink_steer_vram);
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const placement = resolveInkling2PlacementPlanWithBudget(
         pack,
@@ -5794,7 +5815,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         c.tp_world,
         min_vram_bytes,
         ink_util,
-        avail_budget,
+        eff_avail_budget,
         opts.kv_cache_mode,
         effective_spec_mode,
         c.max_active_seqs,
@@ -5837,7 +5858,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .model_cfg = c.active_model_cfg,
         .weights_per_rank_override = if (offload_plan.moe_offload_vram_mb > 0) placement.offloaded_per_rank else placement.full_weights_per_rank,
         .dspark_max_reqs = placement.dspark_max_reqs,
-        .avail_budget_override = avail_budget,
+        .avail_budget_override = eff_avail_budget,
     }) else placement.sizing;
 
     if (placement.auto_host_embed) {
@@ -5923,7 +5944,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         ink_base_headroom -| INKLING2_BASELINE_PREFILL_WS_BYTES
     else
         ink_base_headroom -| (256 * 1024 * 1024);
-    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + ink_eff_headroom);
+    const ink_rem_vram: u64 = eff_avail_budget -| (ink_weights_active + ink_kv_bytes + ink_eff_headroom);
     const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
     const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
@@ -5944,7 +5965,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_prefill_act = opts.moe_prefill_act,
         .speculator_mode = effective_spec_mode,
         .vcn_mode = .auto,
-        .enable_megakernel = true,
+        .enable_megakernel = (c.steer_file == null),
         .enable_graphs = true,
         .enforce_zero_eager_decode = true,
         .max_active_seqs = c.max_active_seqs,
@@ -5964,6 +5985,11 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .dspark_max_reqs = placement.dspark_max_reqs,
         .no_vision = c.no_vision,
         .image_token_id = resolved_image_tok_id,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .steer_vram_bytes = ink_steer_vram,
     };
     var eng = if (c.tp_world > 1)
         try continuous_batch.ContinuousBatchEngine.initTpWithConfig(
@@ -6001,6 +6027,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     else
         try continuous_batch.ContinuousBatchEngine.initWithConfig(c.allocator, c.device, c.q, c.mem_kind, eng_cfg, opts.p3_k, opts.bk_s, opts.vk_s);
     defer eng.deinit();
+    if (c.steer_file) |sf| {
+        try eng.attachSteer(c.io, c.hsaco_dir, sf, c.steer_alpha, c.steer_layers, c.steer_allow_hook_mismatch, c.mem_kind);
+    }
     attachVcnAuto(&eng, c, "Inkling2", out);
 
     try serveHttpWithModel(
