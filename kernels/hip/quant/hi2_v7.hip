@@ -2300,14 +2300,20 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         smem.gemm.sB[b_row][kk + 1u] = q47;
                     }
                 }
-            } else if constexpr (!P3TriOnly) {
+            } else {
                 #pragma unroll 1
                 for (uint32_t ki = 0u; ki < 4u; ++ki) {
                     const uint32_t kt = kt0 + ki;
                     uint32_t q03 = 0u, q47 = 0u;
                     if (rt_ok && kt < n_kt) {
-                        v7_moe_sorted_sdot4_load_generic_ki(
-                            desc, codes, view, is_soa, aligned_aos, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
+                        if constexpr (P3TriOnly) {
+                            if (cid == HIX2_HI2V7_CID_PLAIN8) {
+                                v7_load_plain8_pair(codes, view, is_soa, use_slc, kt, b_rt, n_rt, lane, q03, q47);
+                            }
+                        } else {
+                            v7_moe_sorted_sdot4_load_generic_ki(
+                                desc, codes, view, is_soa, aligned_aos, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
+                        }
                     }
                     const uint32_t kk = (ki << 2) + (b_kh << 1);
                     smem.gemm.sB[b_row][kk + 0u] = q03;
@@ -2360,7 +2366,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
         run_kt_loop(Tag1{});
     } else if (fast_tri10) {
         run_kt_loop(Tag2{});
-    } else if constexpr (!P3TriOnly) {
+    } else {
         run_kt_loop(Tag3{});
     }
 

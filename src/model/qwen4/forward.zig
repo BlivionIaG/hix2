@@ -3021,10 +3021,8 @@ fn submitRoutedMoeHi2V7Grouped(
                 break;
             }
             const c13 = m13.uniform_cid;
-            if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38)) {
-                p3tri_w13_ok = false;
-            }
             if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38 or c13 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                p3tri_w13_ok = false;
                 bm128_codecs_ok = false;
             }
             if (m13.inv_col_scale_va != 0) {
@@ -3046,10 +3044,8 @@ fn submitRoutedMoeHi2V7Grouped(
                     break;
                 }
                 const c2 = m2.uniform_cid;
-                if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38)) {
-                    p3tri_w2_ok = false;
-                }
                 if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38 or c2 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                    p3tri_w2_ok = false;
                     bm128_codecs_ok = false;
                 }
             }
