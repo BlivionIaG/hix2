@@ -5246,7 +5246,7 @@ fn submitHcUpCopyS(
         .r_hc = R,
         .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s.?, .{ (H + 7) / 8, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s.?, .{ (H + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitHcCombineNorm(
