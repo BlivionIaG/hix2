@@ -11359,7 +11359,7 @@ fn forwardBatchImpl(
         }
         if (has_ungrouped_hi2v7) break;
     }
-    const can_use_graph = (!self.k.is_metal) and (!has_ungrouped_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const can_use_graph = (!has_ungrouped_hi2v7) and (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
     const graph_eligible = (!self.k.is_metal) and (!has_ungrouped_hi2v7) and (self.spotlight == null) and isForwardGraphRequired(self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
