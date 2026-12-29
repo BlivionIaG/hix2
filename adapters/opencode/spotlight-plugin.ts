@@ -9,11 +9,31 @@
  * with timeout and fail-open fallback so sessions keep working if the sidecar is offline.
  */
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 const PLUGIN_ID = "hix2-spotlight";
 const DEFAULT_SPOTLIGHT_URL = "http://127.0.0.1:8001/v1/spotlight";
 const DEFAULT_SPOTLIGHT_MODEL = "ctxprune-small";
 const DEFAULT_TIMEOUT_MS = 3000;
 const MAX_ITEMS = 32_768;
+const CONFIG_FILENAME = "hix2-spotlight.config.json";
+
+function loadSiblingConfig(): SpotlightPluginOptions {
+  try {
+    const cfgPath = join(dirname(fileURLToPath(import.meta.url)), CONFIG_FILENAME);
+    const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+    return {
+      url: typeof parsed.url === "string" && parsed.url.trim() ? parsed.url : undefined,
+      model: typeof parsed.model === "string" && parsed.model.trim() ? parsed.model : undefined,
+      timeoutMs: typeof parsed.timeoutMs === "number" ? parsed.timeoutMs : undefined,
+      topK: typeof parsed.topK === "number" ? parsed.topK : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
 
 export interface SpotlightPluginOptions {
   url?: string;
@@ -181,15 +201,22 @@ const DEFAULT_COMPACTION_PROBE =
 export default {
   id: PLUGIN_ID,
   async setup(ctx: any) {
+    const fileCfg = loadSiblingConfig();
     const rawOpts = ctx?.options && typeof ctx.options === "object" ? ctx.options : {};
     const cfg: SpotlightPluginOptions = {
-      url: typeof rawOpts.url === "string" && rawOpts.url.trim() ? rawOpts.url : DEFAULT_SPOTLIGHT_URL,
+      url:
+        typeof rawOpts.url === "string" && rawOpts.url.trim()
+          ? rawOpts.url
+          : fileCfg.url ?? DEFAULT_SPOTLIGHT_URL,
       model:
         typeof rawOpts.model === "string" && rawOpts.model.trim()
           ? rawOpts.model
-          : DEFAULT_SPOTLIGHT_MODEL,
-      timeoutMs: typeof rawOpts.timeoutMs === "number" ? rawOpts.timeoutMs : DEFAULT_TIMEOUT_MS,
-      topK: typeof rawOpts.topK === "number" ? rawOpts.topK : 8,
+          : fileCfg.model ?? DEFAULT_SPOTLIGHT_MODEL,
+      timeoutMs:
+        typeof rawOpts.timeoutMs === "number"
+          ? rawOpts.timeoutMs
+          : fileCfg.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      topK: typeof rawOpts.topK === "number" ? rawOpts.topK : fileCfg.topK ?? 8,
     };
 
     if (typeof ctx?.session?.hook !== "function") return;

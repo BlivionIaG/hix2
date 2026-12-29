@@ -9,10 +9,29 @@
  * or exceeds the timeout, so compaction and normal turns are never blocked.
  */
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 const DEFAULT_SPOTLIGHT_URL = "http://127.0.0.1:8001/v1/spotlight";
 const DEFAULT_SPOTLIGHT_MODEL = "ctxprune-small";
 const DEFAULT_TIMEOUT_MS = 3000;
 const MAX_ITEMS = 32_768;
+const CONFIG_FILENAME = "hix2-spotlight.config.json";
+
+function loadSiblingConfig(): SpotlightOptions {
+  try {
+    const cfgPath = join(dirname(fileURLToPath(import.meta.url)), CONFIG_FILENAME);
+    const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+    return {
+      url: typeof parsed.url === "string" && parsed.url.trim() ? parsed.url : undefined,
+      model: typeof parsed.model === "string" && parsed.model.trim() ? parsed.model : undefined,
+      timeoutMs: typeof parsed.timeoutMs === "number" ? parsed.timeoutMs : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
 
 export interface SpotlightOptions {
   url?: string;
@@ -138,10 +157,11 @@ function summarizeEntry(entry: unknown): string {
  * (returning `undefined`) so built-in compaction proceeds untouched if Spotlight is down.
  */
 export default function hix2SpotlightExtension(pi: any, options: SpotlightOptions = {}): void {
+  const fileCfg = loadSiblingConfig();
   const cfg: SpotlightOptions = {
-    url: options.url ?? DEFAULT_SPOTLIGHT_URL,
-    model: options.model ?? DEFAULT_SPOTLIGHT_MODEL,
-    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    url: options.url ?? fileCfg.url ?? DEFAULT_SPOTLIGHT_URL,
+    model: options.model ?? fileCfg.model ?? DEFAULT_SPOTLIGHT_MODEL,
+    timeoutMs: options.timeoutMs ?? fileCfg.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   };
 
   pi.on("session_before_compact", async (event: any, ctx: any) => {

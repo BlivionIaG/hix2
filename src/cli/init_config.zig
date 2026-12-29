@@ -92,11 +92,12 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 }
 
 /// Resolves the effective model profile. Explicit `--model-profile` wins; otherwise a model
-/// id mentioning `hy41` auto-enables the greedy-only `.hy41` guard so `hix2 init-config`
-/// never emits a config that triggers `error.UnsupportedNonGreedySampling`.
+/// id mentioning `hy41` auto-enables the greedy-only `.hy41` guard and a model id mentioning
+/// `qwen4` auto-enables the `.qwen4` profile (preserving `input: [text, image]`).
 pub fn resolveEffectiveProfile(opts: Options) ?ModelProfile {
     if (opts.model_profile) |p| return p;
     if (containsIgnoreCase(opts.model, "hy41")) return .hy41;
+    if (containsIgnoreCase(opts.model, "qwen4")) return .qwen4;
     return null;
 }
 
@@ -560,6 +561,23 @@ pub fn renderOpencodeConfigJson(allocator: std.mem.Allocator, opts: Options) ![]
     return aw.toOwnedSlice();
 }
 
+/// Renders sibling `hix2-spotlight.config.json` consumed by `pi` and OpenCode Spotlight plugins.
+pub fn renderSpotlightConfigJson(allocator: std.mem.Allocator, raw_spotlight_url: []const u8) ![]u8 {
+    const spot_url = try normalizeSpotlightUrl(allocator, raw_spotlight_url);
+    defer allocator.free(spot_url);
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    try w.writeAll("{\n  \"url\": ");
+    try writeJsonString(w, spot_url);
+    try w.writeAll(",\n  \"model\": ");
+    try writeJsonString(w, DEFAULT_SPOTLIGHT_MODEL);
+    try w.writeAll("\n}\n");
+    return aw.toOwnedSlice();
+}
+
 /// Renders `~/.freehand/config.json` matching `freehand 0.1.6` named connection schema:
 /// flat active-connection keys alongside `connections.<id>` with `auth: "none"`.
 pub fn renderFreehandConfigJson(allocator: std.mem.Allocator, opts: Options) ![]u8 {
@@ -786,9 +804,18 @@ pub fn runWithHome(allocator: std.mem.Allocator, io: std.Io, home_dir: []const u
         .pi => {
             const cfg_json = try renderPiModelsJson(allocator, opts);
             defer allocator.free(cfg_json);
+            const spot_json = if (opts.spotlight_url) |su|
+                try renderSpotlightConfigJson(allocator, su)
+            else
+                null;
+            defer if (spot_json) |sj| allocator.free(sj);
 
             if (!opts.write) {
-                try out.writeAll(cfg_json);
+                if (spot_json) |sj| {
+                    try out.print("# ~/.pi/agent/models.json\n{s}\n# ~/.pi/agent/extensions/hix2-spotlight.config.json\n{s}", .{ cfg_json, sj });
+                } else {
+                    try out.writeAll(cfg_json);
+                }
                 try out.flush();
                 return;
             }
@@ -800,26 +827,49 @@ pub fn runWithHome(allocator: std.mem.Allocator, io: std.Io, home_dir: []const u
             const base = std.mem.trimEnd(u8, home_dir, "/");
             const cfg_path = try std.fmt.allocPrint(allocator, "{s}/.pi/agent/models.json", .{base});
             defer allocator.free(cfg_path);
+            const spot_path = if (spot_json != null)
+                try std.fmt.allocPrint(allocator, "{s}/.pi/agent/extensions/hix2-spotlight.config.json", .{base})
+            else
+                null;
+            defer if (spot_path) |sp| allocator.free(sp);
 
-            if (!opts.force and fileExists(io, cfg_path)) {
-                try out.print("Error: refusing to overwrite existing file '{s}' (pass --force to overwrite)\n", .{cfg_path});
-                return error.FileAlreadyExists;
+            if (!opts.force) {
+                if (fileExists(io, cfg_path)) {
+                    try out.print("Error: refusing to overwrite existing file '{s}' (pass --force to overwrite)\n", .{cfg_path});
+                    return error.FileAlreadyExists;
+                }
+                if (spot_path) |sp| {
+                    if (fileExists(io, sp)) {
+                        try out.print("Error: refusing to overwrite existing file '{s}' (pass --force to overwrite)\n", .{sp});
+                        return error.FileAlreadyExists;
+                    }
+                }
             }
             try writeFileAtomic(allocator, io, cfg_path, cfg_json, opts.force, out);
             try out.print("[wrote] {s}\n", .{cfg_path});
-            if (opts.spotlight_url) |su| {
-                const spot_url = try normalizeSpotlightUrl(allocator, su);
-                defer allocator.free(spot_url);
-                try out.print("[note] copy adapters/pi/spotlight-extension.ts to ~/.pi/agent/extensions/hix2-spotlight.ts (url: {s})\n", .{spot_url});
+            if (spot_json) |sj| {
+                const sp = spot_path.?;
+                try writeFileAtomic(allocator, io, sp, sj, opts.force, out);
+                try out.print("[wrote] {s}\n", .{sp});
+                try out.print("[note] copy adapters/pi/spotlight-extension.ts to ~/.pi/agent/extensions/hix2-spotlight.ts\n", .{});
             }
             try out.flush();
         },
         .opencode => {
             const cfg_json = try renderOpencodeConfigJson(allocator, opts);
             defer allocator.free(cfg_json);
+            const spot_json = if (opts.spotlight_url) |su|
+                try renderSpotlightConfigJson(allocator, su)
+            else
+                null;
+            defer if (spot_json) |sj| allocator.free(sj);
 
             if (!opts.write) {
-                try out.writeAll(cfg_json);
+                if (spot_json) |sj| {
+                    try out.print("# ~/.config/opencode/opencode.json\n{s}\n# ~/.config/opencode/plugins/hix2-spotlight.config.json\n{s}", .{ cfg_json, sj });
+                } else {
+                    try out.writeAll(cfg_json);
+                }
                 try out.flush();
                 return;
             }
@@ -831,17 +881,31 @@ pub fn runWithHome(allocator: std.mem.Allocator, io: std.Io, home_dir: []const u
             const base = std.mem.trimEnd(u8, home_dir, "/");
             const cfg_path = try std.fmt.allocPrint(allocator, "{s}/.config/opencode/opencode.json", .{base});
             defer allocator.free(cfg_path);
+            const spot_path = if (spot_json != null)
+                try std.fmt.allocPrint(allocator, "{s}/.config/opencode/plugins/hix2-spotlight.config.json", .{base})
+            else
+                null;
+            defer if (spot_path) |sp| allocator.free(sp);
 
-            if (!opts.force and fileExists(io, cfg_path)) {
-                try out.print("Error: refusing to overwrite existing file '{s}' (pass --force to overwrite)\n", .{cfg_path});
-                return error.FileAlreadyExists;
+            if (!opts.force) {
+                if (fileExists(io, cfg_path)) {
+                    try out.print("Error: refusing to overwrite existing file '{s}' (pass --force to overwrite)\n", .{cfg_path});
+                    return error.FileAlreadyExists;
+                }
+                if (spot_path) |sp| {
+                    if (fileExists(io, sp)) {
+                        try out.print("Error: refusing to overwrite existing file '{s}' (pass --force to overwrite)\n", .{sp});
+                        return error.FileAlreadyExists;
+                    }
+                }
             }
             try writeFileAtomic(allocator, io, cfg_path, cfg_json, opts.force, out);
             try out.print("[wrote] {s}\n", .{cfg_path});
-            if (opts.spotlight_url) |su| {
-                const spot_url = try normalizeSpotlightUrl(allocator, su);
-                defer allocator.free(spot_url);
-                try out.print("[note] copy adapters/opencode/spotlight-plugin.ts to ~/.config/opencode/plugins/hix2-spotlight.ts (url: {s})\n", .{spot_url});
+            if (spot_json) |sj| {
+                const sp = spot_path.?;
+                try writeFileAtomic(allocator, io, sp, sj, opts.force, out);
+                try out.print("[wrote] {s}\n", .{sp});
+                try out.print("[note] copy adapters/opencode/spotlight-plugin.ts to ~/.config/opencode/plugins/hix2-spotlight.ts\n", .{});
             }
             try out.flush();
         },
@@ -922,14 +986,29 @@ test "renderOmp configs emit models.yml and config.yml with optional spotlight" 
     try std.testing.expect(std.mem.indexOf(u8, models_yml, "api: openai-completions") != null);
     try std.testing.expect(std.mem.indexOf(u8, models_yml, "apiKey: none") != null);
     try std.testing.expect(std.mem.indexOf(u8, models_yml, "- id: Qwen/Qwen4-35B-A3B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, models_yml, "input: [text, image]") != null);
+
+    // Default model (`qwen4-35b-a3b`) infers .qwen4 and preserves vision without --model-profile.
+    const default_models_yml = try renderOmpModelsYml(a, .{ .target = .omp });
+    defer a.free(default_models_yml);
+    try std.testing.expect(std.mem.indexOf(u8, default_models_yml, "hix2-qwen4:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, default_models_yml, "input: [text, image]") != null);
 
     const cfg_no_spot = try renderOmpConfigYml(a, .{
         .target = .omp,
         .model = "Qwen/Qwen4-35B-A3B",
     });
     defer a.free(cfg_no_spot);
-    try std.testing.expect(std.mem.indexOf(u8, cfg_no_spot, "default: hix2-local/Qwen/Qwen4-35B-A3B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_no_spot, "default: hix2-qwen4/Qwen/Qwen4-35B-A3B") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_no_spot, "spotlight:") == null);
+
+    // Non-qwen4, non-hy41 models retain legacy hix2-local output when --model-profile is omitted.
+    const legacy_cfg = try renderOmpConfigYml(a, .{
+        .target = .omp,
+        .model = "Mistral-5",
+    });
+    defer a.free(legacy_cfg);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_cfg, "default: hix2-local/Mistral-5") != null);
 
     const cfg_spot = try renderOmpConfigYml(a, .{
         .target = .omp,
@@ -1064,13 +1143,24 @@ test "runWithHome writes atomically, refuses clobber without --force, and avoids
     try std.testing.expect(std.mem.indexOf(u8, m_txt, "baseUrl: http://127.0.0.1:8000/v1") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_txt, "url: http://127.0.0.1:8001/v1/spotlight") != null);
 
-    // 3. pi and opencode atomic writes
+    // 3. pi and opencode preview + atomic writes with custom --spotlight-url
     out = std.Io.Writer.fixed(&out_buf);
     try runWithHome(a, io, home, .{
         .target = .pi,
         .url = "http://127.0.0.1:8000",
         .model = "qwen4-35b-a3b",
-        .spotlight_url = "http://127.0.0.1:8001",
+        .spotlight_url = "http://192.168.1.84:9001",
+        .write = false,
+    }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf[0..out.end], "http://192.168.1.84:9001/v1/spotlight") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf[0..out.end], "127.0.0.1:8001") == null);
+
+    out = std.Io.Writer.fixed(&out_buf);
+    try runWithHome(a, io, home, .{
+        .target = .pi,
+        .url = "http://127.0.0.1:8000",
+        .model = "qwen4-35b-a3b",
+        .spotlight_url = "http://192.168.1.84:9001",
         .write = true,
     }, &out);
     const pi_path = try std.fmt.allocPrint(a, "{s}/.pi/agent/models.json", .{home});
@@ -1080,6 +1170,13 @@ test "runWithHome writes atomically, refuses clobber without --force, and avoids
     var pi_parsed = try std.json.parseFromSlice(std.json.Value, a, pi_txt, .{});
     defer pi_parsed.deinit();
     try std.testing.expect(pi_parsed.value.object.get("providers").?.object.get("hix2-qwen4") != null);
+    const pi_spot_path = try std.fmt.allocPrint(a, "{s}/.pi/agent/extensions/hix2-spotlight.config.json", .{home});
+    defer a.free(pi_spot_path);
+    const pi_spot_txt = try std.Io.Dir.cwd().readFileAlloc(io, pi_spot_path, a, .limited(64 * 1024));
+    defer a.free(pi_spot_txt);
+    var pi_spot_parsed = try std.json.parseFromSlice(std.json.Value, a, pi_spot_txt, .{});
+    defer pi_spot_parsed.deinit();
+    try std.testing.expectEqualStrings("http://192.168.1.84:9001/v1/spotlight", pi_spot_parsed.value.object.get("url").?.string);
     try std.testing.expect(std.mem.indexOf(u8, out_buf[0..out.end], "spotlight-extension.ts") != null);
 
     out = std.Io.Writer.fixed(&out_buf);
@@ -1088,7 +1185,19 @@ test "runWithHome writes atomically, refuses clobber without --force, and avoids
         .url = "http://127.0.0.1:8010",
         .model = "hy41-flash",
         .model_profile = .hy41,
-        .spotlight_url = "http://127.0.0.1:8001",
+        .spotlight_url = "http://192.168.1.84:9002",
+        .write = false,
+    }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf[0..out.end], "http://192.168.1.84:9002/v1/spotlight") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_buf[0..out.end], "127.0.0.1:8001") == null);
+
+    out = std.Io.Writer.fixed(&out_buf);
+    try runWithHome(a, io, home, .{
+        .target = .opencode,
+        .url = "http://127.0.0.1:8010",
+        .model = "hy41-flash",
+        .model_profile = .hy41,
+        .spotlight_url = "http://192.168.1.84:9002",
         .write = true,
     }, &out);
     const oc_path = try std.fmt.allocPrint(a, "{s}/.config/opencode/opencode.json", .{home});
@@ -1099,6 +1208,13 @@ test "runWithHome writes atomically, refuses clobber without --force, and avoids
     defer oc_parsed.deinit();
     const oc_model = oc_parsed.value.object.get("providers").?.object.get("hix2-hy41").?.object.get("models").?.object.get("hy41-flash").?.object;
     try std.testing.expectEqual(@as(i64, 0), oc_model.get("options").?.object.get("temperature").?.integer);
+    const oc_spot_path = try std.fmt.allocPrint(a, "{s}/.config/opencode/plugins/hix2-spotlight.config.json", .{home});
+    defer a.free(oc_spot_path);
+    const oc_spot_txt = try std.Io.Dir.cwd().readFileAlloc(io, oc_spot_path, a, .limited(64 * 1024));
+    defer a.free(oc_spot_txt);
+    var oc_spot_parsed = try std.json.parseFromSlice(std.json.Value, a, oc_spot_txt, .{});
+    defer oc_spot_parsed.deinit();
+    try std.testing.expectEqualStrings("http://192.168.1.84:9002/v1/spotlight", oc_spot_parsed.value.object.get("url").?.string);
     try std.testing.expect(std.mem.indexOf(u8, out_buf[0..out.end], "spotlight-plugin.ts") != null);
 }
 
