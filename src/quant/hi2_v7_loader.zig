@@ -1043,7 +1043,14 @@ pub fn launchMatmulWithScratch(
             ._pad0 = 0,
         };
 
-        const use_gemv = (mc < 4 or mat.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
+        const use_gemv = if (k.is_metal and mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and mat.blk_k == 0 and (mat.flags & abi.HIX2_HI2V7_FLAG_SOA) == 0)
+            (mc == 1 or
+                (mat.rows <= 2048 and mc < 8) or
+                (mat.rows <= 4096 and mc <= 4) or
+                (mat.rows <= 6144 and mc <= 3) or
+                (mat.rows < 65536 and mc <= 2))
+        else
+            (mc < 4 or mat.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID);
         const is_soa = (mat.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0;
         const p8_fast_ok = !k.is_metal and
             mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and
