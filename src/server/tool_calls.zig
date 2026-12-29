@@ -1291,7 +1291,7 @@ fn parseQwenXmlFallibleWithSchemas(
 /// parse, then conservative recovery for structured `{...}`/`[...]` values, and
 /// fall back to quoting as a string. Plain scalar strings are never altered.
 fn appendTypedJsonParam(allocator: std.mem.Allocator, out: *std.ArrayList(u8), val: []const u8, force_string: bool) !void {
-    return appendTypedJsonParamWithSchema(allocator, out, val, force_string, .unknown);
+    return appendTypedJsonParamWithOpts(allocator, out, val, force_string, .unknown, false);
 }
 
 fn appendTypedJsonParamWithSchema(
@@ -1300,6 +1300,17 @@ fn appendTypedJsonParamWithSchema(
     val: []const u8,
     force_string: bool,
     schema_type: ParamSchemaType,
+) !void {
+    return appendTypedJsonParamWithOpts(allocator, out, val, force_string, schema_type, true);
+}
+
+fn appendTypedJsonParamWithOpts(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    val: []const u8,
+    force_string: bool,
+    schema_type: ParamSchemaType,
+    allow_python_literals: bool,
 ) !void {
     // When schema declares "string", always preserve exact raw text (never coerce "02138" -> 2138).
     if (force_string or schema_type == .string) {
@@ -1339,14 +1350,16 @@ fn appendTypedJsonParamWithSchema(
                             return;
                         }
                     } else |_| {}
-                    if (try normalizePythonLiteral(allocator, inner)) |norm| {
-                        defer allocator.free(norm);
-                        if (std.json.parseFromSlice(std.json.Value, arena.allocator(), norm, .{ .parse_numbers = false })) |ip2| {
-                            if (jsonValueMatchesSchema(ip2.value, schema_type)) {
-                                try out.appendSlice(allocator, norm);
-                                return;
-                            }
-                        } else |_| {}
+                    if (allow_python_literals) {
+                        if (try normalizePythonLiteral(allocator, inner)) |norm| {
+                            defer allocator.free(norm);
+                            if (std.json.parseFromSlice(std.json.Value, arena.allocator(), norm, .{ .parse_numbers = false })) |ip2| {
+                                if (jsonValueMatchesSchema(ip2.value, schema_type)) {
+                                    try out.appendSlice(allocator, norm);
+                                    return;
+                                }
+                            } else |_| {}
+                        }
                     }
                 }
             }
@@ -1357,17 +1370,20 @@ fn appendTypedJsonParamWithSchema(
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         }
-        // Try Python-style literal normalization (`True`/`False`/`None`, `['Friends']`, `{'k': True}`).
-        if (try normalizePythonLiteral(allocator, trimmed)) |norm| {
-            defer allocator.free(norm);
-            if (std.json.parseFromSlice(std.json.Value, arena.allocator(), norm, .{ .parse_numbers = false })) |parsed_py| {
-                if (jsonValueMatchesSchema(parsed_py.value, schema_type)) {
-                    try out.appendSlice(allocator, norm);
-                    return;
+        // Try Python-style literal normalization (`True`/`False`/`None`, `['Friends']`, `{'k': True}`)
+        // only on the schema-aware Qwen4 path so DSML/ATEM free-form strings stay verbatim.
+        if (allow_python_literals) {
+            if (try normalizePythonLiteral(allocator, trimmed)) |norm| {
+                defer allocator.free(norm);
+                if (std.json.parseFromSlice(std.json.Value, arena.allocator(), norm, .{ .parse_numbers = false })) |parsed_py| {
+                    if (jsonValueMatchesSchema(parsed_py.value, schema_type)) {
+                        try out.appendSlice(allocator, norm);
+                        return;
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
                 }
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
             }
         }
         if (trimmed[0] == '{' or trimmed[0] == '[') {
@@ -3654,5 +3670,18 @@ test "qwen4 BFCL schema-aware param decoding, Python literals, string preservati
         try std.testing.expect(std.mem.indexOf(u8, out.items, "You may call one or more functions to assist with the user query.") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.items, "If you choose to call a function, use exactly this format:") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.items, "{\"type\":\"function\",\"function\":") != null);
+    }
+    // 8. Non-Qwen4 appendTypedJsonParam (DSML/Muse ATEM) keeps Python-style literals as strings
+    {
+        const cases = [_][]const u8{ "True", "False", "None", "['a', 'b']", "{'k': True}" };
+        for (cases) |c| {
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(allocator);
+            try appendTypedJsonParam(allocator, &out, c, false);
+            var expected = std.ArrayList(u8).empty;
+            defer expected.deinit(allocator);
+            try appendJsonString(allocator, &expected, c, false);
+            try std.testing.expectEqualStrings(expected.items, out.items);
+        }
     }
 }
