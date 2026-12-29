@@ -314,9 +314,7 @@ pub const DirectReadRing = struct {
         return idx;
     }
 
-    /// Validates `O_DIRECT` alignment before acquiring a slot. On full ring, increments
-    /// `backpressure_events` and returns `error.QueueFull` without mutating any slot.
-    pub fn enqueue(self: *DirectReadRing, req: DirectReadReq) EnqueueError!SlotHandle {
+    fn validateReq(self: *const DirectReadRing, req: DirectReadReq) ValidationError!void {
         if (self.direct_io) {
             try validateDirectRead(req.dst.ptr, req.dst.len, req.offset);
         } else {
@@ -326,6 +324,12 @@ pub const DirectReadRing = struct {
             const end = std.math.add(u64, req.offset, @intCast(req.dst.len)) catch return error.OffsetOverflow;
             if (end > max_i64) return error.OffsetOverflow;
         }
+    }
+
+    /// Validates `O_DIRECT` alignment before acquiring a slot. On full ring, increments
+    /// `backpressure_events` and returns `error.QueueFull` without mutating any slot.
+    pub fn enqueue(self: *DirectReadRing, req: DirectReadReq) EnqueueError!SlotHandle {
+        try self.validateReq(req);
         if (self.free_len == 0) {
             self.stats.backpressure_events += 1;
             return error.QueueFull;
@@ -356,12 +360,15 @@ pub const DirectReadRing = struct {
         };
     }
 
-    /// Enqueues as many requests as fit in the ring without losing the remaining tail.
+    /// Validates the entire batch before mutating the ring, then enqueues as many
+    /// requests as fit without losing the remaining backpressured tail.
     pub fn enqueueBatch(
         self: *DirectReadRing,
         reqs: []const DirectReadReq,
         out_handles: ?[]SlotHandle,
     ) ValidationError!EnqueueBatchResult {
+        for (reqs) |req| try self.validateReq(req);
+
         var enqueued: usize = 0;
         for (reqs) |req| {
             const h = self.enqueue(req) catch |err| switch (err) {
@@ -804,6 +811,29 @@ test "validateDirectRead enforces 4096-byte O_DIRECT alignment and bounds" {
     }));
     try std.testing.expectEqual(@as(usize, 64), ring.freeSlots());
     try std.testing.expectEqual(@as(usize, 0), ring.sqPending());
+
+    // enqueueBatch must validate the entire batch before enqueueing any prefix.
+    const mixed_batch = [_]DirectReadReq{
+        .{ .offset = 0, .dst = buf[0..PAGE_SIZE], .tag = 1 },
+        .{ .offset = PAGE_SIZE, .dst = buf[PAGE_SIZE .. PAGE_SIZE * 2], .tag = 2 },
+        .{ .offset = PAGE_SIZE * 2 + 512, .dst = buf[PAGE_SIZE * 2 .. PAGE_SIZE * 3], .tag = 3 },
+    };
+    try std.testing.expectError(error.UnalignedOffset, ring.enqueueBatch(&mixed_batch, null));
+    try std.testing.expectEqual(@as(usize, 64), ring.freeSlots());
+    try std.testing.expectEqual(@as(usize, 0), ring.sqPending());
+    try std.testing.expectEqual(@as(usize, 0), ring.activeSlots());
+    try std.testing.expectEqual(@as(u64, 0), ring.stats.enqueued_ops);
+
+    // Also verify zero-length invalid tail in buffered mode leaves ring untouched.
+    var buf_ring = DirectReadRing.init(.{ .queue_depth = 64, .direct_io = false });
+    const zero_tail = [_]DirectReadReq{
+        .{ .offset = 0, .dst = buf[0..PAGE_SIZE], .tag = 1 },
+        .{ .offset = PAGE_SIZE, .dst = buf[0..0], .tag = 2 },
+    };
+    try std.testing.expectError(error.ZeroLength, buf_ring.enqueueBatch(&zero_tail, null));
+    try std.testing.expectEqual(@as(usize, 64), buf_ring.freeSlots());
+    try std.testing.expectEqual(@as(usize, 0), buf_ring.sqPending());
+    try std.testing.expectEqual(@as(u64, 0), buf_ring.stats.enqueued_ops);
 }
 
 test "DirectReadRing SQ/CQ accounting, FIFO drain, and stale CQE rejection" {
