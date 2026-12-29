@@ -158,6 +158,7 @@ const Cap = struct {
     const storage_buffer_16bit_access: u32 = 4433;
     const storage_push_constant_16: u32 = 4435;
     const vulkan_memory_model: u32 = 5345;
+    const vulkan_memory_model_device_scope: u32 = 5346;
     const physical_storage_buffer_addresses: u32 = 5347;
     const dot_product_input_4x8_bit_packed: u32 = 6018;
     const dot_product: u32 = 6019;
@@ -333,6 +334,7 @@ const ReachableUsage = struct {
     need_dot4_i8: bool = false,
     need_dot2_f16: bool = false,
     need_coop_mat: bool = false,
+    need_atomic_device: bool = false,
 
     fn scanExpr(self: *ReachableUsage, k: *const ast.Kernel, id: ast.ExprId, visited: []bool) void {
         if (id >= k.exprs.len or visited[id]) return;
@@ -381,6 +383,7 @@ const ReachableUsage = struct {
             },
             .load_lds => |ll| self.scanExpr(k, ll.index, visited),
             .atomic_global => |ag| {
+                self.need_atomic_device = true;
                 self.scanExpr(k, ag.index, visited);
                 self.scanExpr(k, ag.value, visited);
             },
@@ -605,6 +608,9 @@ const ModuleBuilder = struct {
         }
         if (mod_usage.need_coop_mat) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.vulkan_memory_model});
+            if (mod_usage.need_atomic_device) {
+                try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.vulkan_memory_model_device_scope});
+            }
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.cooperative_matrix_khr});
         }
         try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_psb, &.{});

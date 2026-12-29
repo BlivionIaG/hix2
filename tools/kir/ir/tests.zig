@@ -1655,3 +1655,47 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         try std.testing.expectError(error.LdsOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
     }
 }
+
+test "SPIR-V emits VulkanMemoryModelDeviceScope when WMMA module uses device atomics" {
+    const allocator = std.testing.allocator;
+    var b = ast.Builder.init(allocator, "wmma_plus_atomic", 32);
+    defer b.deinit();
+    const p_out = try b.addParam("out", .ptr_mut, .u32);
+    const s_a = try b.addLds("s_a", .f16, 256);
+    const s_b = try b.addLds("s_b", .f16, 256);
+    const s_c = try b.addLds("s_c", .f32, 256);
+    const s_d = try b.addLds("s_d", .f32, 256);
+    const wm = try b.wmma16x16F16(
+        s_a,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_b,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_d,
+        try b.constU32(0),
+        try b.constU32(16),
+    );
+    const old = try b.declVar("old", .u32, false, try b.atomicGlobal(.add, p_out, try b.constU32(0), try b.constU32(1)));
+    var k = try b.finish(&.{ wm, old.stmt_id });
+    defer k.deinit(allocator);
+
+    const spv = try emit_spirv.emitModule(&.{k}, allocator);
+    defer allocator.free(spv);
+
+    // Search for OpCapability (opcode 17, word count 2 -> 0x00020011) with operand 5346 (VulkanMemoryModelDeviceScope).
+    var found_cap = false;
+    var i: usize = 20;
+    while (i + 8 <= spv.len) : (i += 4) {
+        const w0 = std.mem.readInt(u32, spv[i..][0..4], .little);
+        const w1 = std.mem.readInt(u32, spv[i + 4 ..][0..4], .little);
+        if (w0 == 0x0002_0011 and w1 == 5346) {
+            found_cap = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_cap);
+}
