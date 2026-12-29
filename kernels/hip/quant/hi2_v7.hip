@@ -1551,8 +1551,8 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
             const uint32_t wa = hix2_v6_shfl_u32(wc, wi0);
             const uint32_t wb = hix2_v6_shfl_u32(wc, wi1);
             const uint32_t f_raw = hix2_v6_shfl_u32(wc, f_src);
-            const uint32_t x1 = __builtin_amdgcn_alignbit(wa, wb, 31u - sb0) & 0xFFFFFFu;
-            const uint32_t x0 = ((sb0 < 9u) ? (wa >> (8u - sb0)) : __builtin_amdgcn_alignbit(wa, wb, 40u - sb0)) & 0xFFFFFFu;
+            const uint32_t x1 = hix2_kir::kir_alignbit_u32(wa, wb, 31u - sb0) & 0xFFFFFFu;
+            const uint32_t x0 = ((sb0 < 9u) ? (wa >> (8u - sb0)) : hix2_kir::kir_alignbit_u32(wa, wb, 40u - sb0)) & 0xFFFFFFu;
             const uint32_t f_sh = f_raw >> f_sh_amt;
             const uint32_t vz = hix2_v6_vz_from_v(wc);
             const uint32_t a1 = kHix2V6P3Lut[1] ^ vz;
@@ -1563,7 +1563,7 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
             const uint32_t wa = hix2_v6_shfl_u32(wc, wi0);
             const uint32_t wb = hix2_v6_shfl_u32(wc, wi1);
             const uint32_t f_raw = hix2_v6_shfl_u32(wc, f_src);
-            const uint32_t w31 = (sb0 >= 2u) ? __builtin_amdgcn_alignbit(wa, wb, 33u - sb0) : ((sb0 == 1u) ? wa : (wa >> 1));
+            const uint32_t w31 = (sb0 >= 2u) ? hix2_kir::kir_alignbit_u32(wa, wb, 33u - sb0) : ((sb0 == 1u) ? wa : (wa >> 1));
             const uint32_t x0 = (w31 >> 7) & 0xFFFFFFu;
             const uint32_t x1 = w31 & 0xFFFFFFu;
             const uint32_t f_sh = f_raw >> f_sh_amt;
@@ -1578,8 +1578,8 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
             const uint32_t f_raw = hix2_v6_shfl_u32(wc, f_src);
             const uint32_t sh0 = 40u - sb0;
             const uint32_t sh1 = sh0 - 10u;
-            const uint32_t x0 = ((sh0 >= 32u) ? (wa >> (sh0 - 32u)) : __builtin_amdgcn_alignbit(wa, wb, sh0)) & 0xFFFFFFu;
-            const uint32_t x1 = ((sh1 >= 32u) ? (wa >> (sh1 - 32u)) : __builtin_amdgcn_alignbit(wa, wb, sh1)) & 0xFFFFFFu;
+            const uint32_t x0 = ((sh0 >= 32u) ? (wa >> (sh0 - 32u)) : hix2_kir::kir_alignbit_u32(wa, wb, sh0)) & 0xFFFFFFu;
+            const uint32_t x1 = ((sh1 >= 32u) ? (wa >> (sh1 - 32u)) : hix2_kir::kir_alignbit_u32(wa, wb, sh1)) & 0xFFFFFFu;
             const uint32_t f_sh = f_raw >> f_sh_amt;
             q0 = v7_decode_p3_f1_d12(x0, f_sh & 0x01010101u, k0);
             q1 = v7_decode_p3_f1_d12(x1, (f_sh >> 1) & 0x01010101u, k1);
@@ -1597,8 +1597,8 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
             const uint32_t wa = hix2_v6_shfl_u32(wc, wi0);
             const uint32_t wb = hix2_v6_shfl_u32(wc, wi1);
             const uint32_t f_raw = hix2_v6_shfl_w64(wc, whc, f_src);
-            const uint32_t x1 = __builtin_amdgcn_alignbit(wa, wb, 31u - sb0) & 0xFFFFFFu;
-            const uint32_t x0 = ((sb0 < 9u) ? (wa >> (8u - sb0)) : __builtin_amdgcn_alignbit(wa, wb, 40u - sb0)) & 0xFFFFFFu;
+            const uint32_t x1 = hix2_kir::kir_alignbit_u32(wa, wb, 31u - sb0) & 0xFFFFFFu;
+            const uint32_t x0 = ((sb0 < 9u) ? (wa >> (8u - sb0)) : hix2_kir::kir_alignbit_u32(wa, wb, 40u - sb0)) & 0xFFFFFFu;
             const uint32_t f_sh = f_raw >> f_sh_amt;
             q0 = hix2_v6_decode_cid9_k(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0);
             q1 = hix2_v6_decode_cid9_k(x1, f_sh & 0x0C0C0C0Cu, k1);
