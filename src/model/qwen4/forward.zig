@@ -6228,7 +6228,7 @@ pub fn submitLayerGdn(
             },
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
-    } else if (m_tot <= abi.HIX2_MAX_BATCH_DECODE and (H & 7) == 0 and rk.k.batched_dense_multi != null) {
+    } else if (m_tot == 1 and (H & 7) == 0 and rk.k.batched_dense_multi != null) {
         var ab_args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
         ab_args.segs[0] = .{
             .x_va = rk.scratch.blk_in.va,
