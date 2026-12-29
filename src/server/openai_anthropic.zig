@@ -2114,6 +2114,18 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(u8, "{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true}\n");
 }
 
+pub fn formatHealthJsonWithCapabilities(
+    allocator: std.mem.Allocator,
+    max_seq_len: usize,
+    supports_vision: bool,
+) ![]u8 {
+    return try std.fmt.allocPrint(
+        allocator,
+        "{{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true,\"max_seq_len\":{d},\"supports_vision\":{}}}\n",
+        .{ max_seq_len, supports_vision },
+    );
+}
+
 pub const ModelCapabilities = struct {
     tools: bool = true,
     reasoning: bool = true,

@@ -1531,7 +1531,11 @@ pub const IoUringHttpServer = struct {
 
         switch (req.route) {
             .health => {
-                const body = try api.formatHealthJson(self.allocator);
+                const body = try api.formatHealthJsonWithCapabilities(
+                    self.allocator,
+                    self.model_info.max_seq_len,
+                    self.model_info.supports_vision,
+                );
                 defer self.allocator.free(body);
                 const resp = try formatHttpJsonResponse(self.allocator, "200 OK", body, parsed.keep_alive);
                 defer self.allocator.free(resp);

@@ -122,7 +122,9 @@ const WorkerMeta = struct {
 
 fn defaultCaps() pd_registry.WorkerCapabilities {
     return .{
-        .max_seq_len = 262_144,
+        // Treat omitted `max_seq_len` as unknown (unbounded) rather than guessing 256K;
+        // built-in `hix2 serve` and PD-aware workers report their exact `max_seq_len`.
+        .max_seq_len = std.math.maxInt(u64),
         .supports_vision = false,
         .kv_dtype = 0,
         .tp_size = 1,
