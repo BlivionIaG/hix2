@@ -1,6 +1,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util").common;
+const sampling_util = @import("util").sampling;
 const hal = @import("../../hal/hal.zig");
 const cpu_isa = @import("../../cpu/isa.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
@@ -4405,7 +4406,7 @@ pub const Qwen4Engine = struct {
                 if (!c.is_decode and c.is_last and sl.sampling.max_tokens == 0) continue;
                 try self.copyOutFullLogits(logits_buf[0..v_sz], s_idx);
                 const tok = self.host_batch_out_toks[bi];
-                const lp_res = try util.sampling.computeLogprobAndTopK(self.allocator, logits_buf[0..v_sz], tok, c.sampling.top_logprobs, softcap);
+                const lp_res = try sampling_util.computeLogprobAndTopK(self.allocator, logits_buf[0..v_sz], tok, c.sampling.top_logprobs, softcap);
                 errdefer {
                     if (lp_res.top.len > 0) self.allocator.free(lp_res.top);
                 }
@@ -6532,7 +6533,7 @@ pub const Qwen4Engine = struct {
                     if (abs_pos + 1 < prompt_tokens.len) {
                         try self.copyOutFullLogits(logits_buf[0..vocab_size], s_idx);
                         const target_tok = prompt_tokens[abs_pos + 1];
-                        positions[abs_pos + 1] = try util.sampling.computeLogprobAndTopK(
+                        positions[abs_pos + 1] = try sampling_util.computeLogprobAndTopK(
                             allocator,
                             logits_buf[0..vocab_size],
                             target_tok,
@@ -6541,11 +6542,11 @@ pub const Qwen4Engine = struct {
                         );
                     } else if (abs_pos == prompt_tokens.len - 1 and sampling.max_tokens > 0) {
                         try self.copyOutFullLogits(logits_buf[0..vocab_size], s_idx);
-                        const rand_u: f64 = util.sampling.randU01FromSeed(sampling.seed, 0);
-                        const next_tok = util.sampling.sampleFromLogits(logits_buf[0..vocab_size], sampling, softcap, rand_u);
+                        const rand_u: f64 = sampling_util.randU01FromSeed(sampling.seed, 0);
+                        const next_tok = sampling_util.sampleFromLogits(logits_buf[0..vocab_size], sampling, softcap, rand_u);
                         try comp_toks.append(allocator, next_tok);
                         if (sampling.logprobs) {
-                            const clp = try util.sampling.computeLogprobAndTopK(
+                            const clp = try sampling_util.computeLogprobAndTopK(
                                 allocator,
                                 logits_buf[0..vocab_size],
                                 next_tok,
@@ -6609,12 +6610,12 @@ pub const Qwen4Engine = struct {
             try self.syncComputeQueue();
             sl.processed_pos = cur_pos + 1;
             try self.copyOutFullLogits(logits_buf[0..vocab_size], 0);
-            const rand_u: f64 = util.sampling.randU01FromSeed(sampling.seed, comp_toks.items.len);
-            const next_tok = util.sampling.sampleFromLogits(logits_buf[0..vocab_size], sampling, softcap, rand_u);
+            const rand_u: f64 = sampling_util.randU01FromSeed(sampling.seed, comp_toks.items.len);
+            const next_tok = sampling_util.sampleFromLogits(logits_buf[0..vocab_size], sampling, softcap, rand_u);
             try comp_toks.append(allocator, next_tok);
             try sl.history.append(self.allocator, next_tok);
             if (sampling.logprobs) {
-                const clp = try util.sampling.computeLogprobAndTopK(
+                const clp = try sampling_util.computeLogprobAndTopK(
                     allocator,
                     logits_buf[0..vocab_size],
                     next_tok,

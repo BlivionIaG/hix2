@@ -5218,33 +5218,33 @@ test "chat_template_kwargs.enable_thinking parsing, precedence, and validation" 
     const alloc = std.testing.allocator;
     // Nested false on ChatML suppresses <think>
     {
-        var req = try parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}", "qwen", .chatml);
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}", "qwen", .chatml);
         defer req.deinit();
         try std.testing.expectEqual(@as(?bool, false), req.enable_thinking);
         try std.testing.expect(std.mem.indexOf(u8, req.prompt_text, "<think></think>") != null);
     }
     // Nested true on ChatML enables <think>
     {
-        var req = try parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true}}", "qwen", .chatml);
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true}}", "qwen", .chatml);
         defer req.deinit();
         try std.testing.expectEqual(@as(?bool, true), req.enable_thinking);
         try std.testing.expect(std.mem.indexOf(u8, req.prompt_text, "<think></think>") == null);
     }
     // Top-level enable_thinking takes precedence over nested chat_template_kwargs.enable_thinking
     {
-        var req = try parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qwen", .chatml);
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"model\":\"qwen\",\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "qwen", .chatml);
         defer req.deinit();
         try std.testing.expectEqual(@as(?bool, true), req.enable_thinking);
     }
     // Nested works on /v1/responses as well
     {
-        var req = try parseApiRequest(alloc, "POST", "/v1/responses", "{\"model\":\"qwen\",\"input\":\"hi\",\"chat_template_kwargs\":{\"enable_thinking\":false}}", "qwen", .chatml);
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/responses", "{\"model\":\"qwen\",\"input\":\"hi\",\"chat_template_kwargs\":{\"enable_thinking\":false}}", "qwen", .chatml);
         defer req.deinit();
         try std.testing.expectEqual(@as(?bool, false), req.enable_thinking);
     }
     // Invalid types fail closed with InvalidJsonBody
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"chat_template_kwargs\":\"bad\",\"messages\":[]}", "qwen", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"chat_template_kwargs\":{\"enable_thinking\":\"no\"},\"messages\":[]}", "qwen", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"chat_template_kwargs\":\"bad\",\"messages\":[]}", "qwen", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"chat_template_kwargs\":{\"enable_thinking\":\"no\"},\"messages\":[]}", "qwen", .chatml));
 }
 
 test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing + validation" {
@@ -5252,7 +5252,7 @@ test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing
     // Exact QualityBench 0.3.0 /v1/completions logprobs request
     {
         const body = "{\"model\":\"q\",\"prompt\":[1,2,3,4],\"max_tokens\":1,\"temperature\":0,\"prompt_logprobs\":64,\"add_special_tokens\":false}";
-        var req = try parseApiRequest(alloc, "POST", "/v1/completions", body, "q", .chatml);
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", body, "q", .chatml);
         defer req.deinit();
         try std.testing.expect(req.prompt_token_ids != null);
         try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, req.prompt_token_ids.?);
@@ -5263,7 +5263,7 @@ test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing
     // Exact QualityBench /v1/chat/completions spec_parity request
     {
         const body = "{\"model\":\"q\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":256,\"temperature\":0.0,\"logprobs\":true,\"top_logprobs\":5,\"seed\":608}";
-        var req = try parseApiRequest(alloc, "POST", "/v1/chat/completions", body, "q", .chatml);
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", body, "q", .chatml);
         defer req.deinit();
         try std.testing.expect(req.logprobs);
         try std.testing.expectEqual(@as(u16, 5), req.top_logprobs);
@@ -5273,7 +5273,7 @@ test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing
     // Completions echo + int logprobs
     {
         const body = "{\"model\":\"q\",\"prompt\":\"hi\",\"logprobs\":3,\"echo\":true,\"prompt_logprobs\":true}";
-        var req = try parseApiRequest(alloc, "POST", "/v1/completions", body, "q", .chatml);
+        var req = try parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", body, "q", .chatml);
         defer req.deinit();
         try std.testing.expect(req.logprobs);
         try std.testing.expectEqual(@as(u16, 3), req.top_logprobs);
@@ -5281,14 +5281,14 @@ test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing
         try std.testing.expect(req.echo);
     }
     // Bounds & type rejections
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"logprobs\":\"yes\",\"messages\":[]}", "q", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"logprobs\":true,\"top_logprobs\":21,\"messages\":[]}", "q", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/chat/completions", "{\"top_logprobs\":5,\"messages\":[]}", "q", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":true}", "q", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":25}", "q", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":257}", "q", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"echo\":1}", "q", .chatml));
-    try std.testing.expectError(error.InvalidJsonBody, parseApiRequest(alloc, "POST", "/v1/completions", "{\"prompt\":[1,-2,3]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"logprobs\":\"yes\",\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"logprobs\":true,\"top_logprobs\":21,\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/chat/completions", "{\"top_logprobs\":5,\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":true}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":25}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":257}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"echo\":1}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":[1,-2,3]}", "q", .chatml));
 }
 
 test "prompt_logprobs and chat logprobs JSON serializers match QualityBench 0.3.0 schema" {

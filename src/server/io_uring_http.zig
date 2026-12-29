@@ -2883,8 +2883,8 @@ pub const IoUringHttpServer = struct {
         }
 
         if (c.native_protocol) {
-            try self.processNativeDelta(ci, c, d, piece);
             if (c.route == .chat_completions and c.stream and c.want_logprobs and d.logprob != null and c.logprobs_acc.items.len > 0) {
+                // Emit before processNativeDelta so final tokens emit logprobs prior to finish_reason/[DONE]/chunk terminator.
                 const last_lp = c.logprobs_acc.items[c.logprobs_acc.items.len - 1 ..];
                 const mat = try self.materializeDecodedLogprobs(last_lp);
                 defer self.freeMaterializedDecodedLogprobs(mat);
@@ -2895,6 +2895,7 @@ pub const IoUringHttpServer = struct {
                 }.run);
                 try self.markDirty(ci);
             }
+            try self.processNativeDelta(ci, c, d, piece);
             return;
         }
 
@@ -7717,34 +7718,44 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
             port: u16,
             stop: *std.atomic.Value(bool),
             ok: bool = false,
+            stage: []const u8 = "init",
             fn run(ctx: *@This()) void {
                 defer ctx.stop.store(true, .release);
                 const pa = std.heap.page_allocator;
                 // (a) /v1/completions prompt_logprobs=64 with token-id array + echo=true
+                ctx.stage = "a_exchange";
                 const p_body = "{\"model\":\"test\",\"prompt\":[1,2,3],\"max_tokens\":1,\"temperature\":0,\"prompt_logprobs\":64,\"add_special_tokens\":false,\"echo\":true}";
                 const p_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ p_body.len, p_body }) catch return;
                 defer pa.free(p_req);
                 const p_resp = tcpExchange(pa, ctx.port, p_req, "\"prompt_logprobs\":[null,") catch return;
                 defer pa.free(p_resp);
+                ctx.stage = "a_target";
                 if (std.mem.indexOf(u8, p_resp, "\"2\":{\"logprob\":-3.5,\"rank\":99") == null) return;
+                ctx.stage = "a_top";
                 if (std.mem.indexOf(u8, p_resp, "\"10\":{\"logprob\":-0.3,\"rank\":1") == null) return;
+                ctx.stage = "a_logprobs";
                 if (std.mem.indexOf(u8, p_resp, "\"logprobs\":{\"text_offset\":[") == null) return;
 
                 // (b) /v1/chat/completions non-stream with logprobs=true, top_logprobs=5, chat_template_kwargs.enable_thinking=false
+                ctx.stage = "b_exchange";
                 const c_body = "{\"model\":\"test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"temperature\":0.0,\"logprobs\":true,\"top_logprobs\":5,\"chat_template_kwargs\":{\"enable_thinking\":false}}";
                 const c_req = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c_body.len, c_body }) catch return;
                 defer pa.free(c_req);
                 const c_resp = tcpExchange(pa, ctx.port, c_req, "\"logprobs\":{\"content\":[") catch return;
                 defer pa.free(c_resp);
+                ctx.stage = "b_top";
                 if (std.mem.indexOf(u8, c_resp, "\"top_logprobs\":[") == null) return;
 
                 // (c) /v1/chat/completions streaming SSE with logprobs=true, top_logprobs=5
+                ctx.stage = "c_exchange";
                 const s_body = "{\"model\":\"test\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"temperature\":0.0,\"logprobs\":true,\"top_logprobs\":5}";
                 const s_req = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ s_body.len, s_body }) catch return;
                 defer pa.free(s_req);
                 const s_resp = tcpExchange(pa, ctx.port, s_req, "\"logprobs\":{\"content\":[") catch return;
                 defer pa.free(s_resp);
+                ctx.stage = "c_done";
                 if (std.mem.indexOf(u8, s_resp, "data: [DONE]") == null) return;
+                ctx.stage = "ok";
                 ctx.ok = true;
             }
         };
@@ -7752,6 +7763,7 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
         const th = try std.Thread.spawn(.{}, ClientCtx.run, .{&cctx});
         try srv.run(stop);
         th.join();
+        if (!cctx.ok) std.debug.print("loopback failed at stage={s}\n", .{cctx.stage});
         try std.testing.expect(cctx.ok);
         try std.testing.expectEqual(@as(usize, 3), mock.last_pl_len);
         try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, mock.last_pl_tokens[0..3]);
