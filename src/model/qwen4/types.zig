@@ -800,7 +800,17 @@ fn loadQwen4KernelsMetal(
     k.moe_group_small_m = try device.getKernel(q4m_mod, "hix2_qwen4_moe_group_small_m");
     k.moe_sort_tiles_1cta = try device.getKernel(q4m_mod, "hix2_qwen4_moe_sort_tiles_1cta");
     k.embed_int8 = try device.getKernel(q4m_mod, "hix2_qwen4_embed_int8_f16");
+    k.moe_hc_combine_norm = device.getKernel(q4m_mod, "hix2_qwen4_moe_hc_combine_norm_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_gemma_rmsnorm = device.getKernel(q4m_mod, "hix2_qwen4_mtp_gemma_rmsnorm_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_broadcast_add = device.getKernel(q4m_mod, "hix2_qwen4_mtp_broadcast_add_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_swiglu = try device.getKernel(q4m_mod, "hix2_qwen4_mtp_swiglu_f16");
+    k.mtp_dense_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_w8a16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_dense_w8a16_prefill = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_w8a16_prefill") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_moe_gate_up_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_moe_down_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_down_w8a16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_q4_lm_argmax_part = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_embed_gemma_norm = device.getKernel(q4m_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_dense_gate_up_swiglu_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16");
     k.dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8");
     k.dense_gemv_pair = device.getKernel(common_mod, "hix2_dense_gemv_pair_f16") catch null;
