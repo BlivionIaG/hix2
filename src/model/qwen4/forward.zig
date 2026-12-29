@@ -7557,10 +7557,10 @@ pub fn submitLayerQsa(
                 h_kv > 0 and h_q == h_kv * 8 and D == 256 and i_comp > 0 and max_sel > 0 and max_sel <= 512 and
                 self.cfg.kv_mode == .fp16 and
                 self.device.gpuInfo(@intCast(rk.dev_idx)).has_nax and
-                rk.k.qsa_union_4tok.symbol_ptr != 0 and rk.k.qsa_attn_4tok.symbol_ptr != 0)
+                rk.k.qsa_union_2tok.symbol_ptr != 0 and rk.k.qsa_attn_2tok.symbol_ptr != 0)
             {
-                const n_grp: u32 = (len_i + 3) / 4;
-                const max_u: u32 = max_sel * 4;
+                const n_grp: u32 = (len_i + 1) / 2;
+                const max_u: u32 = max_sel * 2;
                 const u_tbl_bytes: usize = @as(usize, n_grp) * max_u * 4;
                 const u_cnt_off: usize = (u_tbl_bytes + 255) & ~@as(usize, 255);
                 const u_cnt_bytes: usize = @as(usize, n_grp) * 4;
@@ -7589,8 +7589,8 @@ pub fn submitLayerQsa(
                         .kv_mode = @backingInt(self.cfg.kv_mode),
                         .kv_res_va = @as(u64, max_u),
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.qsa_union_4tok, .{ n_grp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u_args), null, q_pipe);
-                    const q4_args = abi.Hix2Qwen4QsaAttnArgs{
+                    try self.device.submitKernelEx(rk.q, rk.k.qsa_union_2tok, .{ n_grp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u_args), null, q_pipe);
+                    const q2_args = abi.Hix2Qwen4QsaAttnArgs{
                         .q_va = rk.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
                         .gate_va = rk.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
                         .kv_pool_va = qsa_kv_va,
@@ -7612,7 +7612,7 @@ pub fn submitLayerQsa(
                         .kv_mode = @backingInt(self.cfg.kv_mode),
                         .kv_res_va = attn_res_va,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_4tok, .{ n_grp, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q4_args), null, q_pipe);
+                    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_2tok, .{ n_grp, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q2_args), null, q_pipe);
                     first_attn = false;
                     if (bi < split_cnts.len) split_cnts[bi] = 0;
                     continue;
