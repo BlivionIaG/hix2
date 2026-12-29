@@ -3,6 +3,7 @@
 #include "hix2_conv2d.h"
 #include "hix2_hi2_v5.h"
 #include "hix2_kir_mma.h"
+#include "hix2_kir_norm.h"
 #include "hix2_qwen4.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
@@ -688,81 +689,16 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
     for (int i = 0; i < 4; ++i) nw4[i] = hix2_h_bits2f(nw_h[i]);
 
     float am = 0.0f;
-    // Register-resident fast path for h_v <= 16 (TP=2/TP=4 Qwen4): eliminates the 16 KiB
-    // lds_tiles round-trip in the non-blk128 path and overlaps both head loads.
+    // Register-resident fast path for h_v <= 16 (TP=2/TP=4 Qwen4): routed through hix2-kir.
     if (!is_blk128 && h_v <= 16u) {
-        const bool has0 = (wave < h_v);
-        const bool has1 = (wave + 8u < h_v);
-        const uint32_t c0 = wave * 128u + lane * 4u;
-        const uint32_t c1 = (wave + 8u) * 128u + lane * 4u;
-        float4 y4_0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        uint2 z_u2_0 = make_uint2(0u, 0u);
-        float4 y4_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        uint2 z_u2_1 = make_uint2(0u, 0u);
-        if (has0) {
-            y4_0 = *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c0);
-            z_u2_0 = *reinterpret_cast<G_CPTR(uint2)>(z_t + c0);
-        }
-        if (has1) {
-            y4_1 = *reinterpret_cast<G_CPTR(float4)>(y_raw_t + c1);
-            z_u2_1 = *reinterpret_cast<G_CPTR(uint2)>(z_t + c1);
-        }
-
-        float r0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float r1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (has0) {
-            const float sq = hix2_wave_sum_f32(y4_0.x * y4_0.x + y4_0.y * y4_0.y + y4_0.z * y4_0.z + y4_0.w * y4_0.w);
-            const float inv_rms = rsqrtf(sq / 128.0f + eps);
-            const uint16_t* z_h = reinterpret_cast<const uint16_t*>(&z_u2_0);
-            const float y_arr[4] = { y4_0.x, y4_0.y, y4_0.z, y4_0.w };
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint16_t out_h = hix2_qwen4_gdn_norm_gate_elem(
-                    y_arr[i], inv_rms, nw4[i], hix2_h_bits2f(z_h[i]), output_gate_type);
-                float v = hix2_h_bits2f(out_h);
-                const uint32_t c = c0 + static_cast<uint32_t>(i);
-                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-                r0[i] = v * hix2_rademacher_sign(seed, col_off + c);
-            }
-            hix2_fwht128_wave32_regs(r0, lane);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(r0[i]));
-        }
-        if (has1) {
-            const float sq = hix2_wave_sum_f32(y4_1.x * y4_1.x + y4_1.y * y4_1.y + y4_1.z * y4_1.z + y4_1.w * y4_1.w);
-            const float inv_rms = rsqrtf(sq / 128.0f + eps);
-            const uint16_t* z_h = reinterpret_cast<const uint16_t*>(&z_u2_1);
-            const float y_arr[4] = { y4_1.x, y4_1.y, y4_1.z, y4_1.w };
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint16_t out_h = hix2_qwen4_gdn_norm_gate_elem(
-                    y_arr[i], inv_rms, nw4[i], hix2_h_bits2f(z_h[i]), output_gate_type);
-                float v = hix2_h_bits2f(out_h);
-                const uint32_t c = c1 + static_cast<uint32_t>(i);
-                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-                r1[i] = v * hix2_rademacher_sign(seed, col_off + c);
-            }
-            hix2_fwht128_wave32_regs(r1, lane);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(r1[i]));
-        }
-        am = hix2_wave_max_f32(am);
-        if (lane == 0u) s_am[wave] = am;
-        __syncthreads();
-
-        float tok_am = s_am[0];
-        #pragma unroll
-        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
-        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
-        if (has0) {
-            *reinterpret_cast<G_PTR(uint32_t)>(out_i8_t + c0) =
-                hix2_v5_pack_i8x4(r0[0], r0[1], r0[2], r0[3], inv);
-        }
-        if (has1) {
-            *reinterpret_cast<G_PTR(uint32_t)>(out_i8_t + c1) =
-                hix2_v5_pack_i8x4(r1[0], r1[1], r1[2], r1[3], inv);
-        }
-        if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
+        hix2_kir::kir_norm_gate_fwht_h16_256(
+            t, tid, h_v, col_off, seed, eps, nw4, y_raw_t, z_t, ics, out_i8_t, out_sc, s_am,
+            [&](float yv, float inv_rms, float nw, float zv) __attribute__((always_inline)) {
+                return hix2_qwen4_gdn_norm_gate_elem(yv, inv_rms, nw, zv, output_gate_type);
+            },
+            [](float v0, float v1, float v2, float v3, float inv) __attribute__((always_inline)) {
+                return hix2_v5_pack_i8x4(v0, v1, v2, v3, inv);
+            });
         return;
     }
     for (uint32_t hv = wave; hv < h_v; hv += 8u) {
