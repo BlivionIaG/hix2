@@ -7553,10 +7553,10 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
         .expert_page_bytes = 64 * 1024,
         .total_vram_bytes = 64 * 1024 * 1024,
         .kfd_safety_reserve_bytes = 4 * 1024 * 1024,
-        .fixed_non_expert_bytes = 1024 * 1024,
-        .prefill_scratch_bytes = 1024 * 1024,
+        .globals_bytes = 1024 * 1024,
+        .prefill_scratch_bytes = 2 * 1024 * 1024,
         .decode_scratch_bytes = 512 * 1024,
-        .decode_stage_reserve_bytes = 512 * 1024,
+        .decode_stage_reserve_slots = 2,
         .max_dynamic_slots_per_layer = 2,
     });
     var coord: Coord = undefined;
@@ -7615,28 +7615,29 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
         .total_experts = n_exp,
         .tp_world = 1,
         .expert_page_bytes = 256 * 1024,
-        .total_vram_bytes = 64 * 1024 * 1024,
-        .kfd_safety_reserve_bytes = 4 * 1024 * 1024,
-        .fixed_non_expert_bytes = 2 * 1024 * 1024,
-        .prefill_scratch_bytes = 2 * 1024 * 1024,
+        .total_vram_bytes = 12 * 1024 * 1024,
+        .kfd_safety_reserve_bytes = 1024 * 1024,
+        .globals_bytes = 3 * 1024 * 1024,
+        .prefill_scratch_bytes = 6 * 1024 * 1024,
         .decode_scratch_bytes = 1024 * 1024,
-        .decode_stage_reserve_bytes = 1024 * 1024,
+        .decode_stage_reserve_slots = 2,
         .max_dynamic_slots_per_layer = 4,
     });
+    try std.testing.expect(budget.dynamic_slots_per_layer > 0);
     var coord: Coord = undefined;
     try coord.initInPlace(
         .{ .min_cold_hits = 1, .min_residency_steps = 1 },
         budget,
         .{},
         .{
-            .total_vram_bytes = 64 * 1024 * 1024,
-            .safety_reserve_bytes = 4 * 1024 * 1024,
+            .total_vram_bytes = 12 * 1024 * 1024,
+            .safety_reserve_bytes = 1024 * 1024,
         },
     );
     coord.ctrl.setStaticExpert(0, 0, true);
     coord.ctrl.setStaticExpert(0, 1, true);
 
-    var pacer = pcie_pacer.PciePacerType(2, 4).init(.{});
+    var pacer = try pcie_pacer.PciePacerType(2, 4).init(.{}, &.{});
     var arbiter = vram_arbiter.SdmaPriorityArbiter{};
     var promos: [4]moe_prefetch_policy.PromotionDecision = undefined;
     var colds: [4]moe_prefetch_policy.WaveFColdDispatch = undefined;

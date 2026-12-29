@@ -3335,14 +3335,15 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
         .total_experts = 32,
         .tp_world = 1,
         .expert_page_bytes = 1024 * 1024,
-        .total_vram_bytes = 256 * 1024 * 1024,
+        .total_vram_bytes = 96 * 1024 * 1024,
         .kfd_safety_reserve_bytes = 16 * 1024 * 1024,
-        .fixed_non_expert_bytes = 8 * 1024 * 1024,
-        .prefill_scratch_bytes = 8 * 1024 * 1024,
+        .globals_bytes = 8 * 1024 * 1024,
+        .prefill_scratch_bytes = 28 * 1024 * 1024,
         .decode_scratch_bytes = 4 * 1024 * 1024,
-        .decode_stage_reserve_bytes = 4 * 1024 * 1024,
+        .decode_stage_reserve_slots = 4,
         .max_dynamic_slots_per_layer = 4,
     });
+    try std.testing.expect(budget.dynamic_slots_per_layer > 0);
 
     var coord: Coord = undefined;
     try coord.initInPlace(
@@ -3350,7 +3351,7 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
         budget,
         .{},
         .{
-            .total_vram_bytes = 256 * 1024 * 1024,
+            .total_vram_bytes = 96 * 1024 * 1024,
             .safety_reserve_bytes = 16 * 1024 * 1024,
         },
     );
