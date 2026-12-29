@@ -3823,7 +3823,7 @@ namespace {
 
 template <int NM>
 __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownSiluInjI8Args& args) {
-    const uint32_t row = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
     const uint32_t M = args.m_tokens;
     const uint32_t N = args.r_hc;
     const uint32_t K = args.hch_cols;
@@ -3832,11 +3832,11 @@ __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownS
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
+    const uint32_t inj_rows = (args.inj_w_va != 0ull && args.hc_inj_out_va != 0ull) ? args.hc_count : 0u;
 
-    // Fused inj rows (row >= r_hc) run in parallel CTAs at ~0.14us instead of a 1-CTA GEMV.
-    if (row >= N) {
-        const uint32_t c = row - N;
-        if (c >= args.hc_count || args.inj_w_va == 0ull || args.hc_inj_out_va == 0ull) return;
+    // Schedule heavier FP16 inj rows in wave 0 (bid < inj_rows) to avoid a 4-CTA tail wave.
+    if (bid < inj_rows) {
+        const uint32_t c = bid;
         const uint32_t n_v8 = K >> 3;
         G_CPTR(uint4) iw_u4 = reinterpret_cast<G_CPTR(uint4)>(args.inj_w_va + static_cast<uint64_t>(c) * K * 2u);
         G_CPTR(uint2) a_u2 = reinterpret_cast<G_CPTR(uint2)>(args.s_hat_i8_va);
@@ -3845,7 +3845,7 @@ __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownS
         #pragma unroll
         for (int t = 0; t < NM; ++t) acc[t] = 0.0f;
 
-        for (uint32_t p = tid; p < n_v8; p += 128u) {
+        for (uint32_t p = tid; p < n_v8; p += 256u) {
             const uint4 wv = hix2_load_u4_slc(&iw_u4[p]);
             #pragma unroll
             for (int t = 0; t < NM; ++t) {
@@ -3866,7 +3866,7 @@ __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownS
             hix2_kir::wave_sum4_f32(acc[0], acc[1], acc[2], acc[3]);
             hix2_kir::wave_sum4_f32(acc[4], acc[5], acc[6], acc[7]);
         }
-        __shared__ float lds_inj[4][NM];
+        __shared__ float lds_inj[8][NM];
         if (lane == 0u) {
             #pragma unroll
             for (int t = 0; t < NM; ++t) lds_inj[wave][t] = acc[t];
@@ -3874,12 +3874,17 @@ __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownS
         __syncthreads();
         if (tid < M) {
             const float x_sc = reinterpret_cast<G_CPTR(float)>(args.s_hat_sc_va)[tid];
-            const float sum = lds_inj[0][tid] + lds_inj[1][tid] + lds_inj[2][tid] + lds_inj[3][tid];
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += lds_inj[w][tid];
             reinterpret_cast<G_PTR(uint16_t)>(args.hc_inj_out_va)[static_cast<uint64_t>(tid) * args.hc_count + c] =
                 hix2_f2h_bits(sum * x_sc);
         }
         return;
     }
+
+    const uint32_t row = bid - inj_rows;
+    if (row >= N) return;
 
     const uint32_t n_v4 = K >> 4;
     G_CPTR(uint4) w_u4 = reinterpret_cast<G_CPTR(uint4)>(args.down_w_i8_va + static_cast<uint64_t>(row) * K);
@@ -3889,52 +3894,16 @@ __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownS
     #pragma unroll
     for (int t = 0; t < NM; ++t) acc[t] = 0;
 
-    if constexpr (NM <= 4) {
-        uint32_t p = tid;
-        for (; p + 128u < n_v4; p += 256u) {
-            const uint4 wv0 = hix2_load_u4_slc(&w_u4[p]);
-            const uint4 wv1 = hix2_load_u4_slc(&w_u4[p + 128u]);
-            #pragma unroll
-            for (int t = 0; t < NM; ++t) {
-                if (NM == 1 || static_cast<uint32_t>(t) < M) {
-                    const uint4 av0 = a_u4[static_cast<uint64_t>(t) * n_v4 + p];
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv0.x), static_cast<int32_t>(av0.x), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv0.y), static_cast<int32_t>(av0.y), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv0.z), static_cast<int32_t>(av0.z), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv0.w), static_cast<int32_t>(av0.w), acc[t]);
-                    const uint4 av1 = a_u4[static_cast<uint64_t>(t) * n_v4 + p + 128u];
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv1.x), static_cast<int32_t>(av1.x), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv1.y), static_cast<int32_t>(av1.y), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv1.z), static_cast<int32_t>(av1.z), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv1.w), static_cast<int32_t>(av1.w), acc[t]);
-                }
-            }
-        }
-        if (p < n_v4) {
-            const uint4 wv = hix2_load_u4_slc(&w_u4[p]);
-            #pragma unroll
-            for (int t = 0; t < NM; ++t) {
-                if (NM == 1 || static_cast<uint32_t>(t) < M) {
-                    const uint4 av = a_u4[static_cast<uint64_t>(t) * n_v4 + p];
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.x), static_cast<int32_t>(av.x), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.y), static_cast<int32_t>(av.y), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.z), static_cast<int32_t>(av.z), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.w), static_cast<int32_t>(av.w), acc[t]);
-                }
-            }
-        }
-    } else {
-        for (uint32_t p = tid; p < n_v4; p += 128u) {
-            const uint4 wv = hix2_load_u4_slc(&w_u4[p]);
-            #pragma unroll
-            for (int t = 0; t < NM; ++t) {
-                if (static_cast<uint32_t>(t) < M) {
-                    const uint4 av = a_u4[static_cast<uint64_t>(t) * n_v4 + p];
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.x), static_cast<int32_t>(av.x), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.y), static_cast<int32_t>(av.y), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.z), static_cast<int32_t>(av.z), acc[t]);
-                    acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.w), static_cast<int32_t>(av.w), acc[t]);
-                }
+    for (uint32_t p = tid; p < n_v4; p += 256u) {
+        const uint4 wv = hix2_load_u4_slc(&w_u4[p]);
+        #pragma unroll
+        for (int t = 0; t < NM; ++t) {
+            if (NM == 1 || static_cast<uint32_t>(t) < M) {
+                const uint4 av = a_u4[static_cast<uint64_t>(t) * n_v4 + p];
+                acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.x), static_cast<int32_t>(av.x), acc[t]);
+                acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.y), static_cast<int32_t>(av.y), acc[t]);
+                acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.z), static_cast<int32_t>(av.z), acc[t]);
+                acc[t] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(wv.w), static_cast<int32_t>(av.w), acc[t]);
             }
         }
     }
@@ -3951,7 +3920,7 @@ __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownS
         hix2_kir::wave_sum4_f32(facc[4], facc[5], facc[6], facc[7]);
     }
 
-    __shared__ float lds_red[4][NM];
+    __shared__ float lds_red[8][NM];
     if (lane == 0u) {
         #pragma unroll
         for (int t = 0; t < NM; ++t) lds_red[wave][t] = facc[t];
@@ -3961,7 +3930,9 @@ __device__ __forceinline__ void qwen4_hc_down_gemv_i8_run(const Hix2Qwen4HcDownS
     if (tid < M) {
         const float w_sc = reinterpret_cast<G_CPTR(float)>(args.down_w_sc_va)[row] * args.inv_hc;
         const float x_sc = reinterpret_cast<G_CPTR(float)>(args.s_hat_sc_va)[tid];
-        const float sum = lds_red[0][tid] + lds_red[1][tid] + lds_red[2][tid] + lds_red[3][tid];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) sum += lds_red[w][tid];
         reinterpret_cast<G_PTR(uint16_t)>(args.hc_u_out_va)[static_cast<uint64_t>(tid) * N + row] =
             hix2_f2h_bits(qwen4_hc_silu_f32(sum * (x_sc * w_sc)));
     }
@@ -4196,8 +4167,8 @@ __device__ __forceinline__ void qwen4_hc_up_gemv_i8_run(const Hix2Qwen4HcUpGateM
 
 } // namespace
 
-// Grid: (r_hc + (inj_w_va ? hc_count : 0), 1, 1), Block: (128, 1, 1). Requires m_tokens <= 8, (hch_cols & 15) == 0, 16B aligned.
-extern "C" __global__ __launch_bounds__(128)
+// Grid: (r_hc + (inj_w_va ? hc_count : 0), 1, 1), Block: (256, 1, 1). Requires m_tokens <= 8, (hch_cols & 15) == 0, 16B aligned.
+extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_down_silu_inj_gemv_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     if (args.m_tokens == 1u) {
         qwen4_hc_down_gemv_i8_run<1>(args);

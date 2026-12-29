@@ -4999,7 +4999,7 @@ fn canUseFusedHcCombineNormQuantInj(rk: Qwen4RankView, m: u32, hc: types.LayerHc
     const HC: u32 = mc.hc_count;
     const HCH: u32 = HC * H;
     const R_loc: u32 = if (sharded) rk.w.sh.hc_r_shard else mc.hc_lowrank;
-    const decode_ok = (m >= 1 and m <= 8) and !sharded and ((R_loc & 15) == 0) and (R_loc <= 512) and
+    const decode_ok = (m >= 1 and m <= 4) and !sharded and ((R_loc & 15) == 0) and (R_loc <= 512) and
         (rk.k.hc_down_silu_inj_gemv_i8.symbol_ptr != 0);
     return (m > 32 or decode_ok) and (HC <= 4) and (H <= 2560) and ((H & 15) == 0) and ((R_loc & 7) == 0) and
         (hc.down_i8.va != 0) and (hc.down_sc.va != 0) and
@@ -5012,7 +5012,7 @@ fn canUseHcUpShatI8(rk: Qwen4RankView, m: u32, hc: types.LayerHcWeights, sharded
     const mc = &rk.w.mc;
     const H_loc: u32 = if (sharded_up) rk.w.sh.hc_h_shard else mc.hidden_size;
     const R_hc: u32 = mc.hc_lowrank;
-    const decode_ok = (m >= 1 and m <= 8) and !sharded_up and ((R_hc & 15) == 0) and (R_hc <= 512) and
+    const decode_ok = (m >= 1 and m <= 4) and !sharded_up and ((R_hc & 15) == 0) and (R_hc <= 512) and
         (rk.k.hc_up_gate_mix_gemv_i8.symbol_ptr != 0);
     return (m > 64 or decode_ok) and (hc.up_i8.va != 0) and (hc.up_sc.va != 0) and
         (H_loc & 7) == 0 and (R_hc & 3) == 0 and
@@ -5341,7 +5341,7 @@ fn submitHcDownPhase(
         return;
     }
 
-    if (m >= 1 and m <= 8 and !sharded and down_i8_va != 0 and down_sc_va != 0 and
+    if (m >= 1 and m <= 4 and !sharded and down_i8_va != 0 and down_sc_va != 0 and
         (HCH & 15) == 0 and (R_loc & 15) == 0 and R_loc <= 512 and HC <= 4 and
         rk.k.hc_down_silu_inj_gemv_i8.symbol_ptr != 0 and
         ((down_i8_va | rk.scratch.r_out.va) & 15) == 0 and
@@ -5373,7 +5373,7 @@ fn submitHcDownPhase(
             .inv_hc = inv_hc,
             .pad = 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_gemv_i8, .{ R_loc + inj_rows, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
+        try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj_gemv_i8, .{ R_loc + inj_rows, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_args), null, q_pipe);
         return;
     }
 
@@ -5561,7 +5561,7 @@ fn submitHcUpPhase(
         return;
     }
 
-    if (m >= 1 and m <= 8 and !sharded and up_i8_va != 0 and up_sc_va != 0 and
+    if (m >= 1 and m <= 4 and !sharded and up_i8_va != 0 and up_sc_va != 0 and
         HC <= 4 and (R_hc & 15) == 0 and R_hc <= 512 and
         rk.k.hc_up_gate_mix_gemv_i8.symbol_ptr != 0 and
         ((up_i8_va | rk.scratch.hc_u.va) & 15) == 0)
@@ -8521,7 +8521,7 @@ fn computeLayerMoeNextHcReady(
             }
         }
     }
-    const next_precomp_inj = next_prequant and (m_tot > 8) and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
+    const next_precomp_inj = next_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
     return .{ .s_hat = fuse_next_norm, .s_hat_i8 = next_prequant, .inj = next_precomp_inj, .s_hat_skip_f16 = next_skip_shat_f16 };
 }
 
@@ -8594,7 +8594,7 @@ fn submitLayerMoePreRouter(
             mlp_skip_shat_f16 = false;
         }
     }
-    const mlp_precomp_inj = mlp_prequant and (m_tot > 8) and (self.rankAt(0).w.layers[l].mlp_hc.inj.va != 0);
+    const mlp_precomp_inj = mlp_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l].mlp_hc.inj.va != 0);
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const lw = &rk.w.layers[l];
@@ -9483,7 +9483,7 @@ fn finishLayerMoePostRouter(
                 }
             }
         }
-        const next_precomp_inj = next_prequant and (m_tot > 8) and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
+        const next_precomp_inj = next_prequant and (m_tot > 4) and (self.rankAt(0).w.layers[l + 1].attn_hc.inj.va != 0);
         for (0..w) |r| {
             const rk = self.rankAt(r);
             if (next_prequant) {
