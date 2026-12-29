@@ -286,24 +286,29 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
         uint32_t sel_ids[8];
         float sel_wts[8];
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            if (k >= sel_k) break;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t e = j * 32u + lane;
+            if (j >= n_chunks || e >= ne) p_reg[j] = -1.0e30f;
+        }
+        for (uint32_t k = 0u; k < sel_k; ++k) {
             float bv = -1.0e30f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                if (((used_mask >> j) & 1u) == 0u) {
+                    bv = fmaxf(bv, p_reg[j]);
+                }
+            }
+            bv = hix2_wave_max_f32(bv);
             uint32_t be = 0xFFFFFFFFu;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint32_t e = j * 32u + lane;
-                if (j < n_chunks && e < ne && ((used_mask >> j) & 1u) == 0u) {
-                    const float p = p_reg[j];
-                    if (p > bv || (p == bv && e < be)) {
-                        bv = p;
-                        be = e;
-                    }
+                const uint32_t m = static_cast<uint32_t>(__ballot(
+                    (((used_mask >> j) & 1u) == 0u && p_reg[j] == bv) ? 1 : 0));
+                if (m != 0u) {
+                    be = j * 32u + static_cast<uint32_t>(__ffs(m) - 1);
+                    if ((be & 31u) == lane) used_mask |= (1u << j);
+                    break;
                 }
-            }
-            wave_argmax_32(bv, be);
-            if ((be & 31u) == lane && (be >> 5) < 16u) {
-                used_mask |= (1u << (be >> 5));
             }
             sel_ids[k] = be;
             sel_wts[k] = bv;
