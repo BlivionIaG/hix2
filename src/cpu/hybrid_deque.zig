@@ -61,6 +61,8 @@ pub const ExpertWorkItem = struct {
     gate_weight: f32 = 1.0,
     vram_resident: bool = false,
     host_resident: bool = true,
+    /// False for host-resident layouts unsupported by CPU cold evaluation (e.g. rot_out=128).
+    cpu_eligible: bool = true,
     /// Optional caller-computed tie-breaker (higher => closer to GPU `head`).
     priority_bias: f32 = 0.0,
 
@@ -70,8 +72,8 @@ pub const ExpertWorkItem = struct {
         var score: f64 = 0.0;
         // VRAM-resident experts strongly prefer GPU head.
         if (self.vram_resident) score += 1000.0;
-        // Unpaged (not host-resident) items must stay on GPU side.
-        if (!self.host_resident) score += 2000.0;
+        // Unpaged or CPU-unsupported items must stay on GPU side.
+        if (!self.host_resident or !self.cpu_eligible) score += 2000.0;
         // Batched experts amortize weight loads better on GPU.
         score += @as(f64, @floatFromInt(self.m_count)) * 10.0;
         // Higher router gate weight favors lower-latency GPU execution.
@@ -236,7 +238,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
 
         fn initStates() [CAP]std.atomic.Value(u8) {
             var arr: [CAP]std.atomic.Value(u8) = undefined;
-            for (&arr) |*s| s.* = std.atomic.Value(u8).init(@intFromEnum(ClaimState.unclaimed));
+            for (&arr) |*s| s.* = std.atomic.Value(u8).init(@backingInt(ClaimState.unclaimed));
             return arr;
         }
 
@@ -249,7 +251,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         pub fn reset(self: *Self) void {
             const n = self.len.load(.acquire);
             for (0..n) |i| {
-                self.states[i].store(@intFromEnum(ClaimState.unclaimed), .release);
+                self.states[i].store(@backingInt(ClaimState.unclaimed), .release);
             }
             self.len.store(0, .release);
             self.head.store(0, .release);
@@ -273,7 +275,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             self.reset();
             for (batch, 0..) |item, i| {
                 self.items[i] = item;
-                self.states[i].store(@intFromEnum(ClaimState.unclaimed), .release);
+                self.states[i].store(@backingInt(ClaimState.unclaimed), .release);
             }
             // Stable insertion sort descending by `gpuPriorityScore()`.
             var i: usize = 1;
@@ -296,7 +298,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         }
 
         pub fn getState(self: *const Self, slot_idx: usize) ClaimState {
-            return @enumFromInt(self.states[slot_idx].load(.acquire));
+            return @fromBackingInt(@intCast(self.states[slot_idx].load(.acquire)));
         }
 
         /// GPU claims the highest-priority remaining expert from `head`.
@@ -311,11 +313,11 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                 const idx = self.head.load(.acquire);
                 if (idx >= n) break;
                 const old_raw = self.states[idx].load(.acquire);
-                const old: ClaimState = @enumFromInt(old_raw);
+                const old: ClaimState = @fromBackingInt(@intCast(old_raw));
                 if (old == .unclaimed) {
                     if (self.states[idx].cmpxchgStrong(
-                        @intFromEnum(ClaimState.unclaimed),
-                        @intFromEnum(ClaimState.claimed_gpu),
+                        @backingInt(ClaimState.unclaimed),
+                        @backingInt(ClaimState.claimed_gpu),
                         .acq_rel,
                         .acquire,
                     ) == null) {
@@ -339,11 +341,11 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             var scan: usize = n;
             while (scan > 0) {
                 scan -= 1;
-                const st: ClaimState = @enumFromInt(self.states[scan].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[scan].load(.acquire)));
                 if (st == .claimed_cpu) {
                     if (self.states[scan].cmpxchgStrong(
-                        @intFromEnum(ClaimState.claimed_cpu),
-                        @intFromEnum(ClaimState.racing_both),
+                        @backingInt(ClaimState.claimed_cpu),
+                        @backingInt(ClaimState.racing_both),
                         .acq_rel,
                         .acquire,
                     ) == null) {
@@ -374,10 +376,10 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                 if (rem == 0) break;
                 const idx = rem - 1;
                 const item = self.items[idx];
-                const st: ClaimState = @enumFromInt(self.states[idx].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[idx].load(.acquire)));
                 if (st == .unclaimed) {
-                    if (item.vram_resident or !item.host_resident) {
-                        // Frontier reached VRAM/unpaged experts; stop claiming from tail.
+                    if (item.vram_resident or !item.host_resident or !item.cpu_eligible) {
+                        // Frontier reached VRAM/unpaged/GPU-only experts; stop claiming from tail.
                         return null;
                     }
                     if (!self.splitter.cpuEligible(item)) {
@@ -386,8 +388,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                         continue;
                     }
                     if (self.states[idx].cmpxchgStrong(
-                        @intFromEnum(ClaimState.unclaimed),
-                        @intFromEnum(ClaimState.claimed_cpu),
+                        @backingInt(ClaimState.unclaimed),
+                        @backingInt(ClaimState.claimed_cpu),
                         .acq_rel,
                         .acquire,
                     ) == null) {
@@ -411,13 +413,13 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             while (scan > 0) {
                 scan -= 1;
                 const item = self.items[scan];
-                if (item.vram_resident or !item.host_resident) continue;
+                if (item.vram_resident or !item.host_resident or !item.cpu_eligible) continue;
                 if (!self.splitter.cpuEligible(item)) continue;
-                const st: ClaimState = @enumFromInt(self.states[scan].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[scan].load(.acquire)));
                 if (st == .claimed_gpu) {
                     if (self.states[scan].cmpxchgStrong(
-                        @intFromEnum(ClaimState.claimed_gpu),
-                        @intFromEnum(ClaimState.racing_both),
+                        @backingInt(ClaimState.claimed_gpu),
+                        @backingInt(ClaimState.racing_both),
                         .acq_rel,
                         .acquire,
                     ) == null) {
@@ -438,7 +440,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Polls whether `my_side` should abort work on `slot_idx` (because the opposite
         /// executor already won the race or the slot was explicitly cancelled).
         pub fn shouldCancel(self: *const Self, slot_idx: usize, my_side: ExecutorSide) bool {
-            const st: ClaimState = @enumFromInt(self.states[slot_idx].load(.acquire));
+            const st: ClaimState = @fromBackingInt(@intCast(self.states[slot_idx].load(.acquire)));
             return switch (st) {
                 .cancelled => true,
                 .completed_gpu => my_side != .gpu,
@@ -457,11 +459,11 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
 
             while (true) {
                 const cur_raw = self.states[slot_idx].load(.acquire);
-                const cur: ClaimState = @enumFromInt(cur_raw);
+                const cur: ClaimState = @fromBackingInt(@intCast(cur_raw));
                 if (cur == expected_own or cur == .racing_both) {
                     if (self.states[slot_idx].cmpxchgStrong(
                         cur_raw,
-                        @intFromEnum(win_state),
+                        @backingInt(win_state),
                         .acq_rel,
                         .acquire,
                     ) == null) {
@@ -488,11 +490,11 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         pub fn cancel(self: *Self, slot_idx: usize) bool {
             while (true) {
                 const cur_raw = self.states[slot_idx].load(.acquire);
-                const cur: ClaimState = @enumFromInt(cur_raw);
+                const cur: ClaimState = @fromBackingInt(@intCast(cur_raw));
                 if (cur.isTerminal()) return false;
                 if (self.states[slot_idx].cmpxchgStrong(
                     cur_raw,
-                    @intFromEnum(ClaimState.cancelled),
+                    @backingInt(ClaimState.cancelled),
                     .acq_rel,
                     .acquire,
                 ) == null) {
@@ -506,7 +508,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             const n = self.len.load(.acquire);
             var rem: usize = 0;
             for (0..n) |i| {
-                const st: ClaimState = @enumFromInt(self.states[i].load(.acquire));
+                const st: ClaimState = @fromBackingInt(@intCast(self.states[i].load(.acquire)));
                 if (st == .unclaimed) rem += 1;
             }
             return .{

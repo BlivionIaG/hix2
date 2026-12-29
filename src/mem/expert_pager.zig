@@ -3786,19 +3786,21 @@ pub const MoeExpertPager = struct {
         return self.core.queueColdPrefetchCandidate(queue, cold_hits, layer_idx, eid, is_scan);
     }
 
-    /// Returns `true` when all layers have full VRAM residency and zero disk/SSD
-    /// backing, allowing callers to skip Wave F offload coordination entirely.
+    /// Returns `true` only when there is no disk/SSD backing AND every expert in
+    /// every layer is actually resident and idle in VRAM.
     pub fn isResidentFastPath(self: *const MoeExpertPager) bool {
         if (self.core.disk_fd != null or self.core.ssd_store != null) return false;
-        for (self.core.layers) |lp| {
-            if (lp.pool.activeVramSlots() < self.core.num_experts) return false;
+        for (0..self.core.num_layers) |l| {
+            for (0..self.core.num_experts) |eid| {
+                if (!self.isExpertResidentInVram(l, @intCast(eid))) return false;
+            }
         }
         return true;
     }
 
     /// Opt-in Wave F1+F3 bridge: partitions routed experts into GPU-resident vs
     /// RAM-backed CPU-cold sets and populates a `DefaultHybridDeque` with hot/resident
-    /// experts at `head` (GPU) and cold/RAM experts at `tail` (CPU).
+    /// experts at `head` (GPU) and CPU-eligible cold/RAM experts at `tail` (CPU).
     pub fn partitionHybridRouteWithDeque(
         self: *MoeExpertPager,
         layer_idx: usize,
@@ -3820,6 +3822,7 @@ pub const MoeExpertPager = struct {
                 .gate_weight = if (orig_k < gate_weights.len) gate_weights[orig_k] else 1.0,
                 .vram_resident = self.isExpertResidentInVram(layer_idx, eid),
                 .host_resident = self.hasExpertHostRamSlab(layer_idx, eid),
+                .cpu_eligible = false,
             };
             n += 1;
         }
@@ -3832,6 +3835,7 @@ pub const MoeExpertPager = struct {
                 .gate_weight = if (orig_k < gate_weights.len) gate_weights[orig_k] else 1.0,
                 .vram_resident = false,
                 .host_resident = true,
+                .cpu_eligible = true,
             };
             n += 1;
         }
@@ -3868,7 +3872,30 @@ pub const MoeExpertPager = struct {
                 .bytes_saved = 0,
             };
         }
-        const summary = coord.evaluateStep(input, out_promotions, out_cold);
+
+        var eff_input = input;
+        var host_res_buf: [hybrid_deque.DefaultHybridDeque.capacity]bool = undefined;
+        var cpu_elig_buf: [hybrid_deque.DefaultHybridDeque.capacity]bool = undefined;
+        if (input.host_resident_mask == null and input.layer < self.core.num_layers) {
+            const n = @min(input.routed_experts.len, host_res_buf.len);
+            for (0..n) |i| {
+                const eid = input.routed_experts[i];
+                if (eid >= self.core.num_experts) {
+                    host_res_buf[i] = false;
+                    cpu_elig_buf[i] = false;
+                } else {
+                    const has_ram = self.hasExpertHostRamSlab(input.layer, eid);
+                    host_res_buf[i] = has_ram;
+                    cpu_elig_buf[i] = has_ram and self.getExpertMeta(input.layer, eid).supportsCpuColdEval();
+                }
+            }
+            eff_input.host_resident_mask = host_res_buf[0..n];
+            if (input.cpu_eligible_mask == null) {
+                eff_input.cpu_eligible_mask = cpu_elig_buf[0..n];
+            }
+        }
+
+        const summary = coord.evaluateStep(eff_input, out_promotions, out_cold);
         syncTransportPhase(pacer_opt, arbiter_opt, summary.transport_phase_tag);
         return summary;
     }
@@ -3926,7 +3953,7 @@ pub fn planAndAllocWaveFRamPool(
 ) !WaveFRamPoolAlloc {
     if (rank_idx >= ranks.len) return error.OutOfBounds;
     var hints: [moe_prefetch_policy.DEFAULT_MAX_TOPOLOGY_RANKS]moe_prefetch_policy.RamPoolPlacementHint = undefined;
-    _ = try moe_prefetch_policy.planRamPoolLocality(ranks, hints[0..ranks.len]);
+    _ = try moe_prefetch_policy.planRamPoolLocality(ranks, &hints);
     const hint = hints[rank_idx];
     const slab = try moe_prefetch_policy.allocRamPoolForHint(allocator, hint, bytes, opts);
     return .{ .hint = hint, .slab = slab };
@@ -7536,13 +7563,26 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
     const w13s: [n_layers][]const u8 = @splat(w13);
     const w2s: [n_layers][]const u8 = @splat(w2);
 
-    var pager = try MoeExpertPager.initFromBlobs(allocator, null, null, &w13s, &w2s, .{
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = false };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const qc = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, dev, qc, &w13s, &w2s, .{
         .vram_slots_per_layer = n_exp,
         .min_slots_per_layer = n_exp,
         .shared_vram_slab = false,
         .non_inclusive = false,
     });
     defer pager.deinit();
+    // Enough VRAM slots exist, but pages are not yet populated in VRAM -> must NOT fast-path.
+    try std.testing.expect(!pager.isResidentFastPath());
+
+    for (0..n_layers) |l| {
+        try pager.prepareLayerExperts(l, &.{ 0, 1, 2, 3 }, null);
+        pager.pollLayerCompletions(l);
+        pager.unpinLayer(l);
+    }
     try std.testing.expect(pager.isResidentFastPath());
 
     const Coord = moe_prefetch_policy.WaveFOffloadCoordinatorType(n_layers, n_exp, 2, 2);
@@ -7591,6 +7631,11 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     const w13s: [n_layers][]const u8 = @splat(w13);
     const w2s: [n_layers][]const u8 = @splat(w2);
 
+    // Mark cold expert 6 as CPU-unsupported (rot_out=128) to confirm deque keeps it on GPU head.
+    const hdr_len = @sizeOf(hi2_v5.Hi2V5BlobHeader);
+    const recs13: [*]hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(w13.ptr + hdr_len));
+    recs13[6].rot_out = 128;
+
     var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = false };
     defer mock.deinit();
     const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
@@ -7610,15 +7655,20 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     pager.pollLayerCompletions(0);
     pager.unpinLayer(0);
 
-    // Verify HybridDeque places VRAM-resident experts at head (GPU) and RAM-cold at tail (CPU).
+    // Verify HybridDeque places VRAM-resident and CPU-unsupported experts at head (GPU)
+    // and CPU-eligible RAM-cold experts at tail (CPU).
     var dq = hybrid_deque.DefaultHybridDeque.init(true);
     const part = try pager.partitionHybridRouteWithDeque(0, &.{ 0, 1, 6, 7 }, &.{ 0.4, 0.3, 0.2, 0.1 }, &dq);
     try std.testing.expectEqual(@as(usize, 4), dq.count());
-    try std.testing.expect(part.n_gpu >= 1);
-    const head_claim = dq.tryClaimHead().?;
-    try std.testing.expect(head_claim.item.vram_resident or !head_claim.item.host_resident);
+    try std.testing.expectEqual(@as(usize, 3), part.n_gpu); // 0, 1 (VRAM) + 6 (rot_out=128)
+    try std.testing.expectEqual(@as(usize, 1), part.n_cold); // 7 only
     const tail_claim = dq.tryClaimTail().?;
-    try std.testing.expect(!tail_claim.item.vram_resident and tail_claim.item.host_resident);
+    try std.testing.expectEqual(@as(u32, 7), tail_claim.item.eid);
+    try std.testing.expect(!tail_claim.item.vram_resident and tail_claim.item.host_resident and tail_claim.item.cpu_eligible);
+    // Tail frontier stops before CPU-unsupported expert 6 and VRAM-resident experts.
+    try std.testing.expect(dq.tryClaimTail() == null);
+    const head_claim = dq.tryClaimHead().?;
+    try std.testing.expect(head_claim.item.vram_resident or !head_claim.item.cpu_eligible);
 
     // Wire coordinator with PciePacer + SdmaPriorityArbiter phase alignment.
     const Coord = moe_prefetch_policy.WaveFOffloadCoordinatorType(n_layers, n_exp, 4, 4);

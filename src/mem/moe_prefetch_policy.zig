@@ -3094,6 +3094,13 @@ pub const WaveFStepInput = struct {
     usable_vram_bytes: u64 = 0,
     /// KFD eviction delta guard (`!= 0` forces immediate depth clamp and promotion pause).
     kfd_evicted_ms_delta: u64 = 0,
+    /// Optional per-route host-RAM residency flags aligned with `routed_experts`.
+    /// When `null`, misses are conservatively treated as NOT host-resident so
+    /// disk-backed experts are never routed to CPU workers without a host copy.
+    host_resident_mask: ?[]const bool = null,
+    /// Optional per-route CPU cold-eval eligibility flags aligned with `routed_experts`.
+    /// When `null`, defaults to `host_resident_mask` (false if unattested).
+    cpu_eligible_mask: ?[]const bool = null,
     /// When true, queues non-resident cold experts onto `cold_deque` for CPU/GPU stealing.
     enqueue_cold_deque: bool = true,
 };
@@ -3148,6 +3155,9 @@ pub fn WaveFOffloadCoordinatorType(
             precision_cfg: adaptive_precision_cache.PrecisionDowngradeConfig,
             miss_cfg: adaptive_precision_cache.MissRateBudgetConfig,
         ) (OffloadBudgetError || adaptive_precision_cache.MissRateBudgetController.Error)!void {
+            if (@backingInt(precision_cfg.min_depth) > @backingInt(miss_cfg.min_depth)) {
+                return error.InvalidDepthBounds;
+            }
             try self.ctrl.initInPlace(tune_cfg, budget);
             self.precision = adaptive_precision_cache.PrecisionDowngradePolicy.init(precision_cfg);
             self.budget_ctrl = try adaptive_precision_cache.MissRateBudgetController.init(miss_cfg);
@@ -3164,6 +3174,8 @@ pub fn WaveFOffloadCoordinatorType(
 
         /// Coordinates prefill <-> decode <-> mixed handoff across `#510`, Wave F2
         /// budget phase, Wave F1 deque cleanup, and Wave F3 transport phase tag.
+        /// Defers committing when `plan.must_drain_before_switch` is true so callers
+        /// can drain in-flight decode slots and retry without losing the requirement.
         pub fn handoffPhase(
             self: *Self,
             has_prefill_tokens: bool,
@@ -3174,7 +3186,6 @@ pub fn WaveFOffloadCoordinatorType(
             kv_used_bytes: u64,
             usable_vram_bytes: u64,
         ) PhaseHandoffPlan {
-            self.drainColdDeque();
             const plan = self.ctrl.planPhaseHandoffFromState(
                 has_prefill_tokens,
                 prefill_tokens,
@@ -3182,6 +3193,10 @@ pub fn WaveFOffloadCoordinatorType(
                 prefill_banks_idle,
                 decode_slots_idle,
             );
+            if (plan.must_drain_before_switch) {
+                return plan;
+            }
+            self.drainColdDeque();
             self.ctrl.applyPhaseHandoff(plan);
             self.budget_ctrl.setPhase(phaseModeFromOffload(plan.target_phase));
             self.cacheless_kv_active = (usable_vram_bytes > 0) and
@@ -3216,10 +3231,26 @@ pub fn WaveFOffloadCoordinatorType(
             self.cacheless_kv_active = cacheless;
 
             // Under KV cacheless pressure or KFD eviction recovery, freeze dynamic promotions
-            // so MoE cache churn cannot compete with KV pages or amplify KFD evictions.
+            // and clamp the effective precision-depth ceiling to `min_depth`.
             var eff_pacing = input.pacing;
-            if (cacheless or directive.emergency_shed) {
+            const clamp_depth = cacheless or directive.emergency_shed;
+            if (clamp_depth) {
                 eff_pacing.max_promotions = 0;
+            }
+            const eff_max_depth: adaptive_precision_cache.PlaneDepth = if (clamp_depth)
+                self.budget_ctrl.cfg.min_depth
+            else
+                directive.max_depth;
+
+            // Snapshot VRAM residency BEFORE promotions so promoted misses still record
+            // as critical-path misses in `budget_ctrl` and `resident_hits`.
+            var pre_resident_mask: [mask_words]u64 = @splat(0);
+            for (input.routed_experts) |eid_u32| {
+                const eid: usize = @intCast(eid_u32);
+                if (eid >= self.ctrl.budget.experts_per_rank) continue;
+                if (self.ctrl.isResident(input.layer, eid)) {
+                    setBit(&pre_resident_mask, eid);
+                }
             }
 
             const promoted_n = self.ctrl.evaluateDecodeStep(
@@ -3230,11 +3261,18 @@ pub fn WaveFOffloadCoordinatorType(
                 out_promotions,
             );
 
+            // Preserve emergency/cacheless ceilings even if `precision.cfg.min_depth` was
+            // mutated higher than `eff_max_depth` after initialization.
+            var clamped_policy: adaptive_precision_cache.PrecisionDowngradePolicy = self.precision;
+            if (clamp_depth and @backingInt(clamped_policy.cfg.min_depth) > @backingInt(eff_max_depth)) {
+                clamped_policy.cfg.min_depth = eff_max_depth;
+            }
             const sens = self.precision.layerSensitivity(input.layer, self.ctrl.budget.num_layers);
             var seen_mask: [mask_words]u64 = @splat(0);
             var deque_buf: [hybrid_deque.DefaultHybridDeque.capacity]hybrid_deque.ExpertWorkItem = undefined;
             var deque_n: usize = 0;
             var cold_n: usize = 0;
+            var observed_cold_misses: usize = 0;
             var hits_n: usize = 0;
             var bytes_saved: u64 = 0;
 
@@ -3244,35 +3282,51 @@ pub fn WaveFOffloadCoordinatorType(
                 if (isBitSet(&seen_mask, eid)) continue;
                 setBit(&seen_mask, eid);
 
-                const resident = self.ctrl.isResident(input.layer, eid);
-                self.budget_ctrl.recordAccess(resident);
-                if (resident) {
+                const was_resident = isBitSet(&pre_resident_mask, eid);
+                self.budget_ctrl.recordAccess(was_resident);
+                if (was_resident) {
                     hits_n += 1;
                     continue;
                 }
 
+                const promoted_now = self.ctrl.isResident(input.layer, eid);
+                if (!promoted_now) {
+                    observed_cold_misses += 1;
+                }
+
                 const gw: f32 = if (idx < input.gate_weights_norm.len) input.gate_weights_norm[idx] else 1.0;
-                const decision = self.precision.decide(.{
+                const decision = clamped_policy.decide(.{
                     .gate_weight_norm = gw,
                     .layer_sensitivity = sens,
                     .observed_miss_rate = self.budget_ctrl.observed_miss_rate,
                     .is_cache_miss = true,
                     .is_draft_step = input.is_draft_step,
-                    .budget_max_depth = directive.max_depth,
+                    .budget_max_depth = eff_max_depth,
                     .resident_depth = .none,
                     .layout = input.layout,
                 });
+                self.precision.telemetry = clamped_policy.telemetry;
                 bytes_saved +|= decision.bytes_saved;
 
+                const host_res: bool = if (input.host_resident_mask) |hm|
+                    (if (idx < hm.len) hm[idx] else false)
+                else
+                    false;
+                const cpu_elig: bool = if (input.cpu_eligible_mask) |cm|
+                    (if (idx < cm.len) cm[idx] else false)
+                else
+                    host_res;
+
                 var enqueued = false;
-                if (input.enqueue_cold_deque and deque_n < deque_buf.len) {
+                if (input.enqueue_cold_deque and !promoted_now and deque_n < deque_buf.len) {
                     deque_buf[deque_n] = .{
                         .pair_idx = @intCast(idx),
                         .orig_pid = @intCast(idx),
                         .eid = eid_u32,
                         .gate_weight = gw,
                         .vram_resident = false,
-                        .host_resident = true,
+                        .host_resident = host_res,
+                        .cpu_eligible = cpu_elig,
                     };
                     deque_n += 1;
                     enqueued = true;
@@ -3299,14 +3353,14 @@ pub fn WaveFOffloadCoordinatorType(
             self.current_transport_phase_tag = resolveTransportPhaseTag(
                 self.ctrl.phase,
                 cacheless,
-                cold_n > 0,
+                observed_cold_misses > 0,
             );
 
             return .{
                 .offload_phase = self.ctrl.phase,
                 .transport_phase_tag = self.current_transport_phase_tag,
                 .cacheless_kv_mode = cacheless,
-                .budget_max_depth = directive.max_depth,
+                .budget_max_depth = eff_max_depth,
                 .emergency_shed = directive.emergency_shed,
                 .promotions_planned = promoted_n,
                 .cold_dispatches = cold_n,
@@ -3389,8 +3443,11 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
     try std.testing.expectEqual(@as(usize, 1), pf_sum.resident_hits);
     try std.testing.expectEqual(@as(usize, 1), pf_sum.cold_dispatches);
     try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
+    // Without host_resident_mask, unattested miss must NOT be claimable by CPU tail.
+    try std.testing.expect(coord.cold_deque.tryClaimTail() == null);
 
-    // 2. Decode handoff -> reclaims prefill scratch, promotes cold expert, marks MoE urgent.
+    // 2. Decode handoff -> reclaims prefill scratch, promotes cold expert 6.
+    // Promoted miss still counts as a critical-path miss in `resident_hits` / `budget_ctrl`.
     const dec_plan = coord.handoffPhase(false, 0, 1, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
     try std.testing.expectEqual(OffloadPhase.decode, dec_plan.target_phase);
     try std.testing.expectEqual(@as(usize, 0), coord.cold_deque.count());
@@ -3400,20 +3457,32 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
         .step_id = 2,
         .routed_experts = &.{ 0, 6 },
         .gate_weights_norm = &.{ 0.7, 0.3 },
+        .host_resident_mask = &.{ true, true },
         .layout = layout,
     }, &promos, &colds);
     try std.testing.expectEqual(@as(usize, 1), dec_sum.promotions_planned);
     try std.testing.expect(coord.ctrl.isDynamic(0, 6));
-    try std.testing.expectEqual(@as(usize, 2), dec_sum.resident_hits);
-    try std.testing.expectEqual(@as(usize, 0), dec_sum.cold_dispatches);
+    try std.testing.expectEqual(@as(usize, 1), dec_sum.resident_hits);
+    try std.testing.expectEqual(@as(usize, 1), dec_sum.cold_dispatches);
+    try std.testing.expect(!colds[0].enqueued_in_deque);
+
+    // 2b. Busy-decode pure-prefill handoff defers commit until decode_slots_idle == true.
+    const busy_pf = coord.handoffPhase(true, 512, 0, true, false, 16 * 1024 * 1024, 240 * 1024 * 1024);
+    try std.testing.expect(busy_pf.must_drain_before_switch);
+    try std.testing.expectEqual(OffloadPhase.decode, coord.ctrl.phase);
+    try std.testing.expect(coord.ctrl.isDynamic(0, 6));
+    const busy_pf_retry = coord.handoffPhase(true, 512, 0, true, false, 16 * 1024 * 1024, 240 * 1024 * 1024);
+    try std.testing.expect(busy_pf_retry.must_drain_before_switch);
 
     // 3. Mixed prefill+decode -> retains safe subset of dynamic slots.
     const mix_plan = coord.handoffPhase(true, 256, 1, true, true, 16 * 1024 * 1024, 240 * 1024 * 1024);
     try std.testing.expectEqual(OffloadPhase.prefill, mix_plan.target_phase);
     try std.testing.expect(mix_plan.target_dynamic_slots_per_layer > 0);
 
-    // 4. Decode under >=85% KV pressure -> cacheless mode freezes promotions & sets KV urgent.
+    // 4. Decode under >=85% KV pressure -> cacheless mode freezes promotions,
+    // clamps precision depth ceiling, sets KV urgent even when `out_cold` is empty.
     _ = coord.handoffPhase(false, 0, 1, true, true, 210 * 1024 * 1024, 240 * 1024 * 1024);
+    coord.budget_ctrl.current_max_depth = .base_r4;
     const kv_sum = coord.evaluateStep(.{
         .layer = 0,
         .step_id = 4,
@@ -3426,9 +3495,26 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
     try std.testing.expect(kv_sum.cacheless_kv_mode);
     try std.testing.expectEqual(@as(usize, 0), kv_sum.promotions_planned);
     try std.testing.expect(!coord.ctrl.isDynamic(0, 7));
+    try std.testing.expectEqual(coord.budget_ctrl.cfg.min_depth, kv_sum.budget_max_depth);
+    try std.testing.expectEqual(coord.budget_ctrl.cfg.min_depth, colds[0].precision.depth);
     try std.testing.expectEqual(TRANSPORT_PHASE_DECODE_KV_URGENT, kv_sum.transport_phase_tag);
 
-    // 5. KFD eviction guard triggers immediate emergency shed and pauses promotions.
+    // 4b. Truncated `out_cold` still derives decode_moe_urgent from observed cold misses.
+    var empty_cold: [0]WaveFColdDispatch = .{};
+    const trunc_sum = coord.evaluateStep(.{
+        .layer = 0,
+        .step_id = 4,
+        .routed_experts = &.{ 0, 7 },
+        .pacing = .{ .max_promotions = 0 },
+        .layout = layout,
+        .kv_used_bytes = 16 * 1024 * 1024,
+        .usable_vram_bytes = 240 * 1024 * 1024,
+    }, &promos, &empty_cold);
+    try std.testing.expectEqual(@as(usize, 0), trunc_sum.cold_dispatches);
+    try std.testing.expectEqual(TRANSPORT_PHASE_DECODE_MOE_URGENT, trunc_sum.transport_phase_tag);
+
+    // 5. KFD eviction guard triggers immediate emergency shed (even if precision min_depth mutated higher).
+    coord.precision.cfg.min_depth = .base_r2;
     const shed_sum = coord.evaluateStep(.{
         .layer = 0,
         .step_id = 5,
@@ -3439,6 +3525,20 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
     try std.testing.expect(shed_sum.emergency_shed);
     try std.testing.expectEqual(@as(usize, 0), shed_sum.promotions_planned);
     try std.testing.expectEqual(coord.budget_ctrl.cfg.min_depth, shed_sum.budget_max_depth);
+    try std.testing.expectEqual(coord.budget_ctrl.cfg.min_depth, colds[0].precision.depth);
+
+    // Incompatible init precision min_depth > miss min_depth is rejected.
+    var bad_coord: Coord = undefined;
+    try std.testing.expectError(error.InvalidDepthBounds, bad_coord.initInPlace(
+        .{},
+        budget,
+        .{ .min_depth = .base_r2 },
+        .{
+            .total_vram_bytes = 256 * MiB,
+            .safety_reserve_bytes = 16 * MiB,
+            .min_depth = .base,
+        },
+    ));
 }
 
 test "allocRamPoolForHint degrades gracefully on non-NUMA / macOS hosts" {
