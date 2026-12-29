@@ -282,6 +282,52 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
     uint32_t used_mask = 0u;
     float sum_r = 0.0f;
     float sum_k = 0.0f;
+    if (sel_k <= 8u && top_k <= 8u) {
+        uint32_t sel_ids[8];
+        float sel_wts[8];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            if (k >= sel_k) break;
+            float bv = -1.0e30f;
+            uint32_t be = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t e = j * 32u + lane;
+                if (j < n_chunks && e < ne && ((used_mask >> j) & 1u) == 0u) {
+                    const float p = p_reg[j];
+                    if (p > bv || (p == bv && e < be)) {
+                        bv = p;
+                        be = e;
+                    }
+                }
+            }
+            wave_argmax_32(bv, be);
+            if ((be & 31u) == lane && (be >> 5) < 16u) {
+                used_mask |= (1u << (be >> 5));
+            }
+            sel_ids[k] = be;
+            sel_wts[k] = bv;
+            if (k < top_k) sum_r += bv;
+            if (k < alpha_k) sum_k += bv;
+        }
+        if (lane == 0u) {
+            float mult = 1.0f;
+            if (norm_topk) {
+                const float denom = (alpha_k > 0u) ? sum_k : sum_r;
+                mult = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            } else if (alpha_k > 0u) {
+                mult = (sum_k > 0.0f) ? (sum_r / sum_k) : 1.0f;
+            }
+            #pragma unroll
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                if (k < top_k) {
+                    out_ids[k] = sel_ids[k];
+                    out_wts[k] = sel_wts[k] * mult;
+                }
+            }
+        }
+        return;
+    }
     for (uint32_t k = 0u; k < sel_k; ++k) {
         float bv = -1.0e30f;
         uint32_t be = 0xFFFFFFFFu;
