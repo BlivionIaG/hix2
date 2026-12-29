@@ -271,7 +271,6 @@ __device__ __forceinline__ void qwen4_v7_aos_wmma_loop(
     uint32_t sk_part,
     uint32_t sk_splits,
     int32_t (&acc_out)[(MaxM + 1u) >> 1]) {
-#if defined(HIX2_RDNA)
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
         using i32x4 = int __attribute__((ext_vector_type(4)));
         using i32x8 = int __attribute__((ext_vector_type(8)));
@@ -318,13 +317,10 @@ __device__ __forceinline__ void qwen4_v7_aos_wmma_loop(
                 const int w1 = static_cast<int>(hix2_kir::kir_bpermute_lane(src_e, q47));
                 const int w2 = static_cast<int>(hix2_kir::kir_bpermute_lane(src_o, q03));
                 const int w3 = static_cast<int>(hix2_kir::kir_bpermute_lane(src_o, q47));
-                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                    true,
+                acc = hix2_kir::kir_wmma_i32_s8(
                     i32x4{static_cast<int>(xv_c.x), static_cast<int>(xv_c.y), static_cast<int>(xv_c.z), static_cast<int>(xv_c.w)},
-                    true,
                     i32x4{w0, w1, w2, w3},
-                    acc,
-                    false);
+                    acc);
                 w_lo_c = w_lo_n;
                 w_hi_c = w_hi_n;
                 if (has_nxt) xv_c = xv_n;
@@ -334,11 +330,10 @@ __device__ __forceinline__ void qwen4_v7_aos_wmma_loop(
         constexpr uint32_t kMaxE = (MaxM + 1u) >> 1;
         #pragma unroll
         for (uint32_t e = 0u; e < kMaxE; ++e) acc_out[e] = acc[e];
+    } else {
+        (void)codes; (void)n_words; (void)rt; (void)n_rt; (void)n_kt; (void)k_cols;
+        (void)m_act; (void)xrp; (void)x_i8_va; (void)lane; (void)sk_part; (void)sk_splits; (void)acc_out;
     }
-#else
-    (void)codes; (void)n_words; (void)rt; (void)n_rt; (void)n_kt; (void)k_cols;
-    (void)m_act; (void)xrp; (void)x_i8_va; (void)lane; (void)sk_part; (void)sk_splits; (void)acc_out;
-#endif
 }
 
 template <uint32_t MaxM, bool IdentityRows>
@@ -421,7 +416,6 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
     float* partial_out,
     uint64_t x_raw_va,
     uint32_t x_raw_div) {
-#if defined(HIX2_RDNA)
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
         using i32x4 = int __attribute__((ext_vector_type(4)));
         using i32x8 = int __attribute__((ext_vector_type(8)));
@@ -457,13 +451,10 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
                     xv_n = X[x_base_u4 + kt + sk_splits];
                     wv_n = hix2_kir::kir_load_u32x4_slc(W + w_off);
                 }
-                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                    true,
+                acc = hix2_kir::kir_wmma_i32_s8(
                     i32x4{static_cast<int>(xv_c.x), static_cast<int>(xv_c.y), static_cast<int>(xv_c.z), static_cast<int>(xv_c.w)},
-                    true,
                     i32x4{static_cast<int>(wv_c[0]), static_cast<int>(wv_c[1]), static_cast<int>(wv_c[2]), static_cast<int>(wv_c[3])},
-                    acc,
-                    false);
+                    acc);
                 if (has_nxt) {
                     xv_c = xv_n;
                     wv_c = wv_n;
@@ -475,13 +466,10 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
             for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
                 const uint4 xv_c = X[x_base_u4 + kt];
                 const hix2_kir::kir_u32x4 wv_c = hix2_kir::kir_load_u32x4_slc(W + w_off);
-                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                    true,
+                acc = hix2_kir::kir_wmma_i32_s8(
                     i32x4{static_cast<int>(xv_c.x), static_cast<int>(xv_c.y), static_cast<int>(xv_c.z), static_cast<int>(xv_c.w)},
-                    true,
                     i32x4{static_cast<int>(wv_c[0]), static_cast<int>(wv_c[1]), static_cast<int>(wv_c[2]), static_cast<int>(wv_c[3])},
-                    acc,
-                    false);
+                    acc);
                 w_off += tile_stride_u4;
             }
 #endif
@@ -519,7 +507,6 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
         }
         return;
     }
-#endif
     (void)desc; (void)rt; (void)n_rt; (void)n_kt; (void)k_cols; (void)m_act;
     (void)xrp; (void)orp; (void)x_i8_va; (void)x_sc_va; (void)out_va;
     (void)out_stride; (void)out_off; (void)out_f32; (void)lane;
