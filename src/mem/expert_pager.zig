@@ -3883,13 +3883,19 @@ pub const MoeExpertPager = struct {
                 cache_aware_router.shouldEnableCachelessMode(input.kv_used_bytes, input.usable_vram_bytes);
             const phase_tag = moe_prefetch_policy.resolveTransportPhaseTag(.decode, cacheless, false);
             syncTransportPhase(pacer_opt, arbiter_opt, phase_tag);
+            var unique_hits: usize = 0;
+            for (input.routed_experts, 0..) |eid, i| {
+                if (std.mem.indexOfScalar(u32, input.routed_experts[0..i], eid) == null) {
+                    unique_hits += 1;
+                }
+            }
             return .{
                 .offload_phase = .decode,
                 .transport_phase_tag = phase_tag,
                 .cacheless_kv_mode = cacheless,
                 .promotions_planned = 0,
                 .cold_dispatches = 0,
-                .resident_hits = input.routed_experts.len,
+                .resident_hits = unique_hits,
                 .bytes_saved = 0,
             };
         }
@@ -7635,7 +7641,7 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
     const summary = pager.evaluateWaveFStep(&coord, .{
         .layer = 0,
         .step_id = 1,
-        .routed_experts = &.{ 0, 1, 2, 3 },
+        .routed_experts = &.{ 0, 1, 0, 2, 3, 2 },
     }, null, null, &promos, &colds);
 
     try std.testing.expectEqual(@as(usize, 4), summary.resident_hits);
