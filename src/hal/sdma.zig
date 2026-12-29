@@ -703,6 +703,7 @@ pub const FullDuplexPair = struct {
         const idx = dir.index();
         const ring = self.rings[idx];
         const lane = &self.lanes[idx];
+        self.accountActiveCycles(hooks);
         _ = lane.reclaim(ring);
         if (lane.in_flight >= self.max_inflight) return error.BackpressureFull;
         return self.commitDir(dir, req, hooks);
@@ -1588,6 +1589,9 @@ pub const CoalesceStatus = enum(u8) {
     appended,
     merged,
     need_flush,
+    /// Span requires more than `COALESCER_MAX_SEGS` segments even when empty;
+    /// callers must chunk it instead of looping on flush + retry.
+    too_large,
 };
 
 pub const CoalesceFlushResult = struct {
@@ -1659,7 +1663,10 @@ pub const SdmaBatchCoalescer = struct {
             }
         }
 
-        const chunks_needed = (nbytes + limit - 1) / limit;
+        const chunks_needed: u64 = ((nbytes - 1) / limit) + 1;
+        if (chunks_needed > COALESCER_MAX_SEGS) {
+            return .too_large;
+        }
         if (self.seg_count + chunks_needed > COALESCER_MAX_SEGS) {
             return .need_flush;
         }
@@ -1948,4 +1955,83 @@ test "FullDuplexPair excludes aliased single-engine rings from overlap telemetry
     try std.testing.expectEqual(@as(u32, 0), tel.overlapRatioPpm());
     try std.testing.expectEqual(@as(u64, 4000), tel.d2h_active_cycles_ns);
     try std.testing.expectEqual(@as(u64, 8000), tel.h2d_active_cycles_ns);
+}
+
+test "FullDuplexPair trySubmitDir samples active and overlap cycles before nonblocking reclaim" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const Clock = struct {
+        t: i128 = 1000,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+    };
+    var clk = Clock{};
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = Clock.now };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+
+    // Submit both directions at t = 1000.
+    _ = try pair.trySubmitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig }, hooks);
+    _ = try pair.trySubmitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig }, hooks);
+
+    // D2H completes between samples; next trySubmitDir(.d2h) at t = 6000 must record the 5000 ns
+    // active & overlap duration BEFORE nonblocking reclaim clears d2h in_flight.
+    @atomicStore(i64, &d2h_sig, 0, .release);
+    clk.t = 6000;
+    var d2h_sig2: i64 = 0;
+    _ = try pair.trySubmitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7048, .done_sig_ptr = &d2h_sig2 }, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 5000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 5000), tel.overlap_cycles_ns);
+}
+
+test "SdmaBatchCoalescer returns too_large for spans exceeding COALESCER_MAX_SEGS" {
+    var coal = SdmaBatchCoalescer.init(.{
+        .max_batch_bytes = MAX_COPY_BYTES,
+        .yield_chunk_bytes = YIELD_CHUNK_BYTES,
+        .yield_on_gate = true,
+    });
+    const limit = coal.effectiveSegLimit();
+
+    // Span needing COALESCER_MAX_SEGS + 1 segments returns terminal .too_large even when empty.
+    try std.testing.expectEqual(
+        CoalesceStatus.too_large,
+        coal.enqueue(0x1000_0000, 0x2000_0000, limit * (COALESCER_MAX_SEGS + 1), 100),
+    );
+    try std.testing.expect(coal.isEmpty());
+
+    // Overflow-safe check for maxInt(u64).
+    try std.testing.expectEqual(
+        CoalesceStatus.too_large,
+        coal.enqueue(0x1000_0000, 0x2000_0000, std.math.maxInt(u64), 100),
+    );
+    try std.testing.expect(coal.isEmpty());
+
+    // Span needing exactly COALESCER_MAX_SEGS fits cleanly when empty, and triggers .need_flush if non-empty.
+    try std.testing.expectEqual(CoalesceStatus.appended, coal.enqueue(0x1000_0000, 0x2000_0000, 4096, 100));
+    try std.testing.expectEqual(
+        CoalesceStatus.need_flush,
+        coal.enqueue(0x4000_0000, 0x5000_0000, limit * COALESCER_MAX_SEGS, 200),
+    );
+    coal.reset();
+    try std.testing.expectEqual(
+        CoalesceStatus.appended,
+        coal.enqueue(0x4000_0000, 0x5000_0000, limit * COALESCER_MAX_SEGS, 300),
+    );
+    try std.testing.expectEqual(@as(usize, COALESCER_MAX_SEGS), coal.pendingSegs().len);
 }
