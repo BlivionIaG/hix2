@@ -3879,9 +3879,10 @@ pub const MoeExpertPager = struct {
         out_cold: []moe_prefetch_policy.WaveFColdDispatch,
     ) moe_prefetch_policy.WaveFStepSummary {
         if (self.areRoutedExpertsResident(input.layer, input.routed_experts)) {
+            const cur_phase = coord.ctrl.phase;
             const cacheless = (input.usable_vram_bytes > 0) and
                 cache_aware_router.shouldEnableCachelessMode(input.kv_used_bytes, input.usable_vram_bytes);
-            const phase_tag = moe_prefetch_policy.resolveTransportPhaseTag(.decode, cacheless, false);
+            const phase_tag = moe_prefetch_policy.resolveTransportPhaseTag(cur_phase, cacheless, false);
             syncTransportPhase(pacer_opt, arbiter_opt, phase_tag);
             var unique_hits: usize = 0;
             for (input.routed_experts, 0..) |eid, i| {
@@ -3890,7 +3891,7 @@ pub const MoeExpertPager = struct {
                 }
             }
             return .{
-                .offload_phase = .decode,
+                .offload_phase = cur_phase,
                 .transport_phase_tag = phase_tag,
                 .cacheless_kv_mode = cacheless,
                 .promotions_planned = 0,
@@ -7649,16 +7650,31 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
     try std.testing.expectEqual(@as(usize, 0), summary.cold_dispatches);
     try std.testing.expectEqual(before_calls, coord.ctrl.snapshotTelemetry().decode_calls);
 
-    // Resident fast path still propagates KV urgency to pacer and arbiter when KV >= 85%.
+    // Resident fast path respects coordinator phase: .prefill stays balanced even under KV >= 85%,
+    // while .decode propagates decode_kv_urgent to pacer and arbiter.
     var pacer = try pcie_pacer.PciePacerType(2, 4).init(.{}, &.{});
     var arbiter = vram_arbiter.SdmaPriorityArbiter{};
-    const kv_summary = pager.evaluateWaveFStep(&coord, .{
+    const kv_pf_summary = pager.evaluateWaveFStep(&coord, .{
         .layer = 0,
         .step_id = 2,
         .routed_experts = &.{ 0, 1, 2, 3 },
         .kv_used_bytes = 54 * 1024 * 1024,
         .usable_vram_bytes = 60 * 1024 * 1024,
     }, &pacer, &arbiter, &promos, &colds);
+    try std.testing.expectEqual(moe_prefetch_policy.OffloadPhase.prefill, kv_pf_summary.offload_phase);
+    try std.testing.expectEqual(moe_prefetch_policy.TRANSPORT_PHASE_PREFILL_BALANCED, kv_pf_summary.transport_phase_tag);
+    try std.testing.expectEqual(pcie_pacer.WorkloadPhase.prefill_balanced, pacer.workloadPhase());
+    try std.testing.expectEqual(vram_arbiter.WorkloadPhase.prefill_balanced, arbiter.workload_phase);
+
+    _ = coord.handoffPhase(false, 0, 1, true, true, 54 * 1024 * 1024, 60 * 1024 * 1024);
+    const kv_summary = pager.evaluateWaveFStep(&coord, .{
+        .layer = 0,
+        .step_id = 3,
+        .routed_experts = &.{ 0, 1, 2, 3 },
+        .kv_used_bytes = 54 * 1024 * 1024,
+        .usable_vram_bytes = 60 * 1024 * 1024,
+    }, &pacer, &arbiter, &promos, &colds);
+    try std.testing.expectEqual(moe_prefetch_policy.OffloadPhase.decode, kv_summary.offload_phase);
     try std.testing.expect(kv_summary.cacheless_kv_mode);
     try std.testing.expectEqual(moe_prefetch_policy.TRANSPORT_PHASE_DECODE_KV_URGENT, kv_summary.transport_phase_tag);
     try std.testing.expectEqual(pcie_pacer.WorkloadPhase.decode_kv_urgent, pacer.workloadPhase());
