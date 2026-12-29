@@ -11056,6 +11056,7 @@ fn checkMetalBatchGuards(
 ) !void {
     if (!self.k.is_metal) return;
     if (self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
+    _ = is_verify;
     if (is_async) return error.UnsupportedMetalQwen4Forward;
     if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
     if (self.w.expert_pager != null) return error.UnsupportedMetalQwen4ExpertPager;
