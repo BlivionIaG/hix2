@@ -345,16 +345,15 @@ pub fn validateCompatible(sender: PdSnapshotHeader, receiver: PdSnapshotHeader) 
 }
 
 /// Validates that a set of sender PP stage headers for a single `tp_rank` are each
-/// compatible with `receiver`, agree on `seq_len`, have pairwise non-overlapping
+/// compatible with `receiver`, match `receiver.seq_len`, have pairwise non-overlapping
 /// layer ranges, and exactly cover `[receiver.layer_start, receiver.layer_end)`.
 pub fn validateStageSet(stages: []const PdSnapshotHeader, receiver: PdSnapshotHeader) ProtocolError!void {
     if (stages.len == 0) return error.EmptyStageSet;
-    const expected_seq_len = stages[0].seq_len;
     var covered_layers: usize = 0;
 
     for (stages, 0..) |st, i| {
         try validateCompatible(st, receiver);
-        if (st.seq_len != expected_seq_len) return error.SeqLenMismatch;
+        if (st.seq_len != receiver.seq_len) return error.SeqLenMismatch;
         for (stages[i + 1 ..]) |other| {
             const disjoint = (st.layer_end <= other.layer_start) or (other.layer_end <= st.layer_start);
             if (!disjoint) return error.OverlappingLayerRange;
@@ -678,6 +677,11 @@ test "validateCompatible allows cross-arch and TP=2xPP=2 to TP=2, rejects mismat
     var out_of_range = s1_bc160;
     out_of_range.layer_end = 41;
     try std.testing.expectError(error.LayerRangeMismatch, validateCompatible(out_of_range, rx_v620));
+
+    // Sender vs receiver seq_len mismatch rejected by validateStageSet.
+    var bad_seq = rx_v620;
+    bad_seq.seq_len = 131_072;
+    try std.testing.expectError(error.SeqLenMismatch, validateStageSet(&.{ s0_bc160, s1_bc160 }, bad_seq));
 
     // Overlapping PP stages rejected.
     var overlap = s1_bc160;

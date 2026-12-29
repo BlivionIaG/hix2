@@ -181,6 +181,7 @@ pub const WorkerRegistry = struct {
         if (w.role != .prefill) return false;
         if (!w.health.healthy) return false;
         if (!w.capabilities.matchesRequest(req)) return false;
+        if (w.health.free_kv_bytes < req.estimated_kv_bytes) return false;
         return true;
     }
 
@@ -419,7 +420,7 @@ test "WorkerRegistry routes cold prompts >= threshold disaggregated and matches 
         .id = 2,
         .role = .prefill,
         .capabilities = baseCaps(false),
-        .health = .{ .queued_prefill_tokens = 2048 },
+        .health = .{ .queued_prefill_tokens = 2048, .free_kv_bytes = 8 * 1024 * 1024 * 1024 },
     });
     // Compatible decode worker (V620, vision enabled).
     try reg.upsertWorker(.{
@@ -479,13 +480,19 @@ test "WorkerRegistry gracefully falls back to local when prefill is unhealthy or
     try std.testing.expectEqual(LocalReason.no_healthy_prefill_worker, d_unhealthy.local.reason);
 
     // Healthy but overloaded prefill -> local fallback.
-    try std.testing.expect(reg.updateHealth(1, .{ .healthy = true, .queued_prefill_tokens = 150_000 }));
+    try std.testing.expect(reg.updateHealth(1, .{ .healthy = true, .queued_prefill_tokens = 150_000, .free_kv_bytes = 8 * 1024 * 1024 * 1024 }));
     const d_overloaded = try reg.route(baseReq(65_536));
     try std.testing.expectEqual(@as(u32, 2), d_overloaded.local.worker_id);
     try std.testing.expectEqual(LocalReason.prefill_overloaded, d_overloaded.local.reason);
 
-    // Load drops back under ceiling -> disaggregated resumes.
-    try std.testing.expect(reg.updateHealth(1, .{ .healthy = true, .queued_prefill_tokens = 50_000 }));
+    // Healthy with insufficient free KV bytes -> local fallback.
+    try std.testing.expect(reg.updateHealth(1, .{ .healthy = true, .queued_prefill_tokens = 50_000, .free_kv_bytes = 512 }));
+    const d_low_kv = try reg.route(baseReq(65_536));
+    try std.testing.expectEqual(@as(u32, 2), d_low_kv.local.worker_id);
+    try std.testing.expectEqual(LocalReason.no_healthy_prefill_worker, d_low_kv.local.reason);
+
+    // Load drops back under ceiling with sufficient KV -> disaggregated resumes.
+    try std.testing.expect(reg.updateHealth(1, .{ .healthy = true, .queued_prefill_tokens = 50_000, .free_kv_bytes = 8 * 1024 * 1024 * 1024 }));
     const d_ok = try reg.route(baseReq(65_536));
     try std.testing.expectEqual(@as(u32, 1), d_ok.disaggregated.prefill_worker_id);
     try std.testing.expectEqual(@as(u32, 2), d_ok.disaggregated.decode_worker_id);
@@ -504,6 +511,7 @@ test "WorkerRegistry respects max_seq_len and ITL p95 budget when choosing decod
         .id = 1,
         .role = .prefill,
         .capabilities = baseCaps(false),
+        .health = .{ .free_kv_bytes = 8 * 1024 * 1024 * 1024 },
     });
     try reg.upsertWorker(.{
         .id = 2,
