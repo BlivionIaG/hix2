@@ -909,17 +909,17 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
     float* partial_out = nullptr,
     uint64_t x_raw_va = 0ull,
     uint32_t x_raw_div = 1u) {
-    const uint32_t n_rt = desc->r_total >> 4;
+    const uint32_t n_rt = hix2_readfirst_u32(desc->r_total) >> 4;
     if (rt >= n_rt || m_act == 0u) return;
-    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_cols = hix2_readfirst_u32(desc->k_cols);
     const uint32_t n_kt = k_cols >> 4;
-    const uint32_t cid = static_cast<uint32_t>(desc->uniform_cid);
-    const uint32_t n_words = desc->n_words;
-    const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
+    const uint32_t cid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
+    const uint32_t n_words = hix2_readfirst_u32(desc->n_words);
+    const bool is_soa = ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V7_FLAG_SOA) != 0u);
 
     if constexpr (hix2_kir::kTargetArch.has_wmma_i8) {
-        if (!is_soa && desc->blk_k == 0u) {
-            if (cid == HIX2_HI2V7_CID_PLAIN8 && ((desc->codes_va & 15ull) == 0ull)) {
+        if (!is_soa && hix2_readfirst_u32(desc->blk_k) == 0u) {
+            if (cid == HIX2_HI2V7_CID_PLAIN8 && ((hix2_readfirst_u32(static_cast<uint32_t>(desc->codes_va)) & 15u) == 0u)) {
                 qwen4_v7_plain8_aos_wmma_wave<MaxM, IdentityRows>(
                     desc, rt, n_rt, n_kt, k_cols, m_act, xrp, orp,
                     x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32,
