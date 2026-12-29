@@ -2026,7 +2026,7 @@ pub const IoUringHttpServer = struct {
             } else if (c.route == .completions and c.stream_text_acc.items.len > 0) {
                 // Emit echoed prompt text as the initial SSE delta (stream+echo+logprobs is rejected above).
                 try self.appendOpenAiChunkedDelta(c, c.stream_text_acc.items, null);
-                c.completion_text_offset = c.stream_text_acc.items.len;
+                c.completion_text_offset = api.countUtf8CharsLossy(c.stream_text_acc.items);
                 c.stream_text_acc.clearRetainingCapacity();
             }
             if (coalesce_send) {
@@ -2801,7 +2801,7 @@ pub const IoUringHttpServer = struct {
         const slice = c.logprobs_acc.items[start..];
         if (slice.len == 0) {
             try self.appendOpenAiChunkedDelta(c, delta_text, finish_reason);
-            c.completion_text_offset += delta_text.len;
+            c.completion_text_offset += api.countUtf8CharsLossy(delta_text);
             return;
         }
         const mat = try self.materializeDecodedLogprobs(slice);
@@ -2825,7 +2825,7 @@ pub const IoUringHttpServer = struct {
                 }
             }.run,
         );
-        c.completion_text_offset += delta_text.len;
+        c.completion_text_offset += api.countUtf8CharsLossy(delta_text);
         c.completion_lp_cursor = c.logprobs_acc.items.len;
     }
 

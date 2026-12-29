@@ -2282,6 +2282,27 @@ pub fn appendChatLogprobsJson(
 
 /// Appends OpenAI legacy `/v1/completions` `logprobs` object:
 /// `{"text_offset":[...],"token_logprobs":[null|f32,...],"tokens":[...],"top_logprobs":[null|{tok:f32},...]}`.
+/// Counts Unicode scalar characters using lossy UTF-8 decoding (invalid bytes count as 1 U+FFFD char).
+pub fn countUtf8CharsLossy(bytes: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            count += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len or (std.unicode.utf8Decode(bytes[i .. i + seq_len]) catch null) == null) {
+            count += 1;
+            i += 1;
+            continue;
+        }
+        count += 1;
+        i += seq_len;
+    }
+    return count;
+}
+
 pub fn appendCompletionLogprobsJson(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -2304,7 +2325,7 @@ pub fn appendCompletionLogprobsJsonWithOffset(
     for (text_tokens, 0..) |tok_s, i| {
         if (i != 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{offset}));
-        offset += tok_s.len;
+        offset += countUtf8CharsLossy(tok_s);
     }
     try out.appendSlice(allocator, "],\"token_logprobs\":[");
     for (entries, 0..) |eo, i| {
@@ -5337,6 +5358,15 @@ test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing
 
 test "prompt_logprobs and chat logprobs JSON serializers match QualityBench 0.3.0 schema" {
     const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 1), countUtf8CharsLossy("é"));
+    try std.testing.expectEqual(@as(usize, 3), countUtf8CharsLossy("é€a"));
+    try std.testing.expectEqual(@as(usize, 2), countUtf8CharsLossy(&.{ 0xff, 'a' }));
+    {
+        var lp_buf = std.ArrayList(u8).empty;
+        defer lp_buf.deinit(alloc);
+        try appendCompletionLogprobsJson(alloc, &lp_buf, &.{ null, null, null }, &.{ "é", "!", "x" });
+        try std.testing.expect(std.mem.indexOf(u8, lp_buf.items, "\"text_offset\":[0,1,2]") != null);
+    }
     const top_p1 = [_]DecodedTopLogprob{
         .{ .token_id = 10, .token = "hello", .logprob = -0.25, .rank = 1 },
         .{ .token_id = 11, .token = "world", .logprob = -1.5, .rank = 2 },
