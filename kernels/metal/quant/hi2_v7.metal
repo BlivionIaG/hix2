@@ -888,6 +888,15 @@ kernel void hix2_v7_gemv_plain8_m4_f32(
     hix2_v7_gemv_plain8_m_f32_impl<4u>(args, tg_id.x, tid, tg_size.x >> 5, s_acc);
 }
 
+kernel void hix2_v7_gemv_plain8_m5_f32(
+    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
+    threadgroup int32_t s_acc[16 * 5 * 16]; // 5 KiB
+    hix2_v7_gemv_plain8_m_f32_impl<5u>(args, tg_id.x, tid, tg_size.x >> 5, s_acc);
+}
+
 kernel void hix2_v7_gemv_plain8_m6_f32(
     constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
