@@ -10053,7 +10053,8 @@ pub const Runner = struct {
         tok_alphas: ?[]const f32,
     ) !void {
         if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
-            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
+            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk or
+            (if (tok_alphas) |ta| ta.len != slots.len else false))
         {
             return error.InvalidArgs;
         }
@@ -10081,7 +10082,8 @@ pub const Runner = struct {
         tok_alphas: ?[]const ?f32,
     ) !void {
         if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
-            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
+            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk or
+            (if (tok_alphas) |ta| ta.len != slots.len else false))
         {
             return error.InvalidArgs;
         }
@@ -11674,6 +11676,11 @@ test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_
     const toks = [_]u32{ 10, 20 };
     var greedy: [2]u32 = undefined;
     try std.testing.expectError(error.EagerDecodeForbidden, rn.forwardBatchStep(&refs, &toks, &greedy, false));
+    // Mismatched tok_alphas length rejected before single-slot indexing or multi-slot control upload.
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithAlphas(refs[0..1], toks[0..1], greedy[0..1], false, &.{}));
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithAlphas(&refs, &toks, &greedy, false, &.{1.0}));
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithOptAlphas(refs[0..1], toks[0..1], greedy[0..1], false, &.{}));
+    try std.testing.expectError(error.InvalidArgs, rn.forwardBatchStepWithOptAlphas(&refs, &toks, &greedy, false, &.{null}));
 }
 
 test "deepseek41 compressor verify backup uses rank-local rows through TP8" {
