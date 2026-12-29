@@ -1531,7 +1531,7 @@ pub const DeepSeek41SteerRuntime = struct {
     }
 
     pub fn isLayerActive(self: *const DeepSeek41SteerRuntime, layer: usize) bool {
-        return layer < self.plan.layer_active.len and self.plan.layer_active[layer];
+        return self.plan.enabled and layer < self.plan.layer_active.len and self.plan.layer_active[layer];
     }
 
     pub fn cacheSalt(self: *const DeepSeek41SteerRuntime, req_alpha: ?f32, req_layer_mask: ?[2]u64) u128 {
@@ -9622,7 +9622,10 @@ pub const Runner = struct {
     }
 
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
-        if (self.is_metal or kv.kv_ring_active or self.steer != null or self.act_prog != null) return false;
+        if (self.is_metal or kv.kv_ring_active or self.act_prog != null) return false;
+        if (self.steer) |*st| {
+            if (st.plan.enabled) return false;
+        }
         const rk0 = &self.ranks[0];
         if (rk0.engram_fitq2 != null or rk0.fitq2_expert_forward != null or rk0.dense_fitq2 != null) return false;
         if (rk0.w.quant_mode == .trellismx or rk0.w.has_offloaded_moe or rk0.w.expert_pager != null) return false;
@@ -11742,7 +11745,11 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     rn.steer = null;
     rn.act_prog = null;
     try std.testing.expect(rn.isMegaEnabled(&kv));
-    rn.steer = undefined;
+    var mega_st: DeepSeek41SteerRuntime = undefined;
+    mega_st.plan.enabled = false;
+    rn.steer = mega_st;
+    try std.testing.expect(rn.isMegaEnabled(&kv)); // disabled GLP plan does not suppress megakernel
+    rn.steer.?.plan.enabled = true;
     try std.testing.expect(!rn.isMegaEnabled(&kv));
     rn.steer = null;
     rn.act_prog = undefined;
@@ -12022,4 +12029,22 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     try std.testing.expectError(error.GlpCannotArmCompanionWriter, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram));
     try std.testing.expectError(error.GlpCannotArmCompanionWriter, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .attn_out_pre_residual));
     try DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer);
+
+    // 6. Disabled GLP plan (enabled=false) never activates hooks or suppresses fused mHC paths.
+    var dis_layers = [_]bool{ true, true };
+    var dis_st: DeepSeek41SteerRuntime = undefined;
+    dis_st.plan.enabled = false;
+    dis_st.plan.hook_point = .hc_fold_pre_engram;
+    dis_st.plan.layer_active = &dis_layers;
+    try std.testing.expect(!dis_st.isLayerActive(1));
+    var dis_steer_opt: ?DeepSeek41SteerRuntime = dis_st;
+    const no_ap_opt: ?DeepSeek41ActProgRuntime = null;
+    const dis_ctx = SteerStepCtx{ .active = true, .glp_active = true, .glp_hook = .hc_fold_pre_engram };
+    try std.testing.expect(!dis_ctx.wantsAttnHook(&dis_steer_opt, &no_ap_opt, 1));
+    try std.testing.expect(!dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
+    try std.testing.expect(!dis_ctx.wantsPostLayerHook(&dis_steer_opt, &no_ap_opt, 1));
+    dis_steer_opt.?.plan.hook_point = .ffn_out_pre_residual;
+    try std.testing.expect(!dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
+    dis_steer_opt.?.plan.enabled = true;
+    try std.testing.expect(dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
 }
