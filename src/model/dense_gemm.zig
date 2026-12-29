@@ -243,6 +243,12 @@ pub fn selectConfigForSpecWithLimit(
         }
     }
 
+    if (max_tile_64 and m_tokens >= 256 and k_cols >= 1024 and n_total <= 512 and k.g32x64 != null) {
+        return .{ .tile = .t32x64, .split_k = 1 };
+    }
+    if (max_tile_64 and m_tokens >= 256 and k_cols <= 512 and n_total >= 4096 and k.g32x64 != null) {
+        return .{ .tile = .t32x64, .split_k = 1 };
+    }
     return best_cfg;
 }
 
@@ -342,6 +348,8 @@ pub fn submitExWithSplitK(
     }
     if (g_cur == 0) return .{ .used_split_k = 1, .applied_silu_scale = false };
 
+    const is_metal_nax = is_metal and device.gpuInfo(dev_idx).has_nax;
+    const dense_blk: u32 = if (is_metal_nax and (cfg.tile == .t64x64 or (cfg.tile == .t32x64 and k_cols >= 1024))) 256 else 128;
     if (cfg.split_k > 1) {
         const sk_kernel = switch (cfg.tile) {
             .t64x128_sk => k.g64x128_sk.?,
@@ -349,7 +357,7 @@ pub fn submitExWithSplitK(
             .t32x64 => k.g32x64_sk.?,
             else => unreachable,
         };
-        try device.submitKernelEx(q, sk_kernel, .{ g_cur, cfg.split_k, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+        try device.submitKernelEx(q, sk_kernel, .{ g_cur, cfg.split_k, 1 }, .{ dense_blk, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
 
         var red_off: usize = 0;
         const apply_silu: u32 = if (silu_scale != null) 1 else 0;
@@ -396,7 +404,7 @@ pub fn submitExWithSplitK(
         .t64x64 => k.g64x64.?,
         .t32x64 => k.g32x64.?,
     };
-    try device.submitKernelEx(q, kernel, .{ g_cur, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    try device.submitKernelEx(q, kernel, .{ g_cur, 1, 1 }, .{ dense_blk, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
     return .{ .used_split_k = 1, .applied_silu_scale = false };
 }
 

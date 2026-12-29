@@ -352,22 +352,160 @@ kernel void hix2_dense_gemm_64x128(
     hix2_metal_dense_gemm_impl<64, 128, 32, false>(p, grid_dim, gid, lid, smem);
 }
 
+#if HIX2_METAL_HAS_NAX
+template <int BM, int BN, int BK, int ExecSG, bool SplitK>
+static inline void hix2_metal_dense_gemm_nax_impl(
+    constant Hix2DenseGemmArgs& p,
+    uint3 grid_dim,
+    uint3 gid,
+    uint tid,
+    threadgroup half* smem) {
+    const uint32_t bid = gid.x;
+    uint32_t s = 0u;
+    for (uint32_t i = 0u; i < HIX2_PREFILL_MAX_GEMM_SEG; ++i) {
+        if (i < p.n_seg && bid >= p.seg[i].g_begin && bid < p.seg[i].g_end) s = i;
+    }
+    const Hix2DenseGemmSeg sg = p.seg[s];
+    if (s >= p.n_seg || bid < sg.g_begin || bid >= sg.g_end) return;
+
+    const int M = int(p.m_tokens);
+    const int K = int(p.k_cols);
+    const int N = int(sg.n_rows);
+    if (M <= 0 || K <= 0 || N <= 0) return;
+
+    const int ntm = (M + BM - 1) / BM;
+    const int ntn = (N + BN - 1) / BN;
+    int tm = 0, tn = 0;
+    hix2_rasterize_tile(int(bid - sg.g_begin), ntm, ntn, tm, tn);
+    const int m0 = tm * BM;
+    const int n0 = tn * BN;
+
+    const int nk_total = (K + BK - 1) / BK;
+    int kt0 = 0;
+    int kt1 = nk_total;
+    uint64_t out_va = sg.out_va;
+    bool out_f32 = (sg.out_f32 != 0u);
+    const int ldo = int(sg.ldo);
+    if (SplitK) {
+        const int z = int(gid.y);
+        hix2_split_k_range(nk_total, int(grid_dim.y), z, kt0, kt1);
+        out_va = sg.out_va + uint64_t(z) * uint64_t(M) * uint64_t(ldo) * sizeof(float);
+        out_f32 = true;
+    }
+
+    device const half* A_g = reinterpret_cast<device const half*>(sg.x_va);
+    device const half* W_g = reinterpret_cast<device const half*>(sg.w_va);
+    device float* C32_g = reinterpret_cast<device float*>(out_va);
+    device half* C16_g = reinterpret_cast<device half*>(out_va);
+    const int lda = int(sg.ldx);
+    constexpr int kThreads = ExecSG * 32;
+
+    using NaxSpec = hix2_metal::KirMetalNaxTileSpec<BM, BN, BK, ExecSG, half, half, float, false, true, true, 1, 0>;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    using TgOut = metal::tensor<threadgroup float, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    typename NaxSpec::op_type nax_op;
+    auto cT = nax_op.template get_destination_cooperative_tensor<typename NaxSpec::tg_tensor_a, typename NaxSpec::tg_tensor_b, float>();
+    NaxSpec::zero_coop_tensor(cT);
+
+    threadgroup half* nax_a = smem;
+    threadgroup half* nax_b = smem + BM * BK;
+    const bool a_vec_ok = ((lda & 7) == 0) && ((sg.x_va & 15ull) == 0ull);
+    const bool b_vec_ok = ((K & 7) == 0) && ((sg.w_va & 15ull) == 0ull);
+
+    for (int kt = kt0; kt < kt1; ++kt) {
+        const int k_base = kt * BK;
+        const bool k_full = (k_base + BK <= K);
+        if (k_full && a_vec_ok) {
+            constexpr int kVecA = BM * (BK / 8);
+            for (int v = int(tid); v < kVecA; v += kThreads) {
+                const int r = v / (BK / 8);
+                const int c = (v % (BK / 8)) * 8;
+                *reinterpret_cast<threadgroup uint4*>(nax_a + r * BK + c) =
+                    (m0 + r < M) ? *reinterpret_cast<device const uint4*>(A_g + uint64_t(m0 + r) * lda + k_base + c) : uint4(0u);
+            }
+        } else {
+            for (int idx = int(tid); idx < BM * BK; idx += kThreads) {
+                const int r = idx / BK;
+                const int c = idx % BK;
+                nax_a[idx] = (m0 + r < M && k_base + c < K) ? A_g[uint64_t(m0 + r) * lda + k_base + c] : half(0.0f);
+            }
+        }
+        if (k_full && b_vec_ok) {
+            constexpr int kVecB = BN * (BK / 8);
+            for (int v = int(tid); v < kVecB; v += kThreads) {
+                const int r = v / (BK / 8);
+                const int c = (v % (BK / 8)) * 8;
+                *reinterpret_cast<threadgroup uint4*>(nax_b + r * BK + c) =
+                    (n0 + r < N) ? *reinterpret_cast<device const uint4*>(W_g + uint64_t(n0 + r) * K + k_base + c) : uint4(0u);
+            }
+        } else {
+            for (int idx = int(tid); idx < BN * BK; idx += kThreads) {
+                const int r = idx / BK;
+                const int c = idx % BK;
+                nax_b[idx] = (n0 + r < N && k_base + c < K) ? W_g[uint64_t(n0 + r) * K + k_base + c] : half(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        TgMat tA(nax_a, metal::dextents<int32_t, 2>(BK, BM), metal::array<int32_t, 2>{1, BK});
+        TgMat tB(nax_b, metal::dextents<int32_t, 2>(BK, BN), metal::array<int32_t, 2>{1, BK});
+        nax_op.run(tA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float* tg_c = reinterpret_cast<threadgroup float*>(smem);
+    TgOut tC(tg_c, metal::dextents<int32_t, 2>(BN, BM), metal::array<int32_t, 2>{1, BN});
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(tid); idx < BM * BN; idx += kThreads) {
+        const int r = idx / BN;
+        const int c = idx % BN;
+        const int gm = m0 + r;
+        const int gn = n0 + c;
+        if (gm < M && gn < N) {
+            const float v = tg_c[idx];
+            if (out_f32) C32_g[uint64_t(gm) * ldo + gn] = v;
+            else C16_g[uint64_t(gm) * ldo + gn] = half(v);
+        }
+    }
+}
+#endif
+
 kernel void hix2_dense_gemm_64x64(
     constant Hix2DenseGemmArgs& p [[buffer(0)]],
     uint3 grid_dim [[threadgroups_per_grid]],
     uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
     threadgroup half smem[64 * 64 * 2]; // 16 KiB
+#if HIX2_METAL_HAS_NAX
+    if (tg_size.x == 256u) {
+        hix2_metal_dense_gemm_nax_impl<64, 64, 64, 8, false>(p, grid_dim, gid, lid.x, smem);
+    } else {
+        hix2_metal_dense_gemm_nax_impl<64, 64, 64, 4, false>(p, grid_dim, gid, lid.x, smem);
+    }
+#else
+    (void)tg_size;
     hix2_metal_dense_gemm_impl<64, 64, 32, false>(p, grid_dim, gid, lid, smem);
+#endif
 }
 
 kernel void hix2_dense_gemm_32x64(
     constant Hix2DenseGemmArgs& p [[buffer(0)]],
     uint3 grid_dim [[threadgroups_per_grid]],
     uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
-    threadgroup half smem[32 * 64 * 2]; // 8 KiB
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
+    threadgroup half smem[32 * 64 + 64 * 64]; // 12 KiB
+#if HIX2_METAL_HAS_NAX
+    if (tg_size.x == 256u) {
+        hix2_metal_dense_gemm_nax_impl<32, 64, 64, 8, false>(p, grid_dim, gid, lid.x, smem);
+    } else {
+        hix2_metal_dense_gemm_nax_impl<32, 64, 64, 4, false>(p, grid_dim, gid, lid.x, smem);
+    }
+#else
+    (void)tg_size;
     hix2_metal_dense_gemm_impl<32, 64, 32, false>(p, grid_dim, gid, lid, smem);
+#endif
 }
 
 kernel void hix2_dense_gemm_64x128_sk(
@@ -383,18 +521,38 @@ kernel void hix2_dense_gemm_64x64_sk(
     constant Hix2DenseGemmArgs& p [[buffer(0)]],
     uint3 grid_dim [[threadgroups_per_grid]],
     uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
     threadgroup half smem[64 * 64 * 2]; // 16 KiB
+#if HIX2_METAL_HAS_NAX
+    if (tg_size.x == 256u) {
+        hix2_metal_dense_gemm_nax_impl<64, 64, 64, 8, true>(p, grid_dim, gid, lid.x, smem);
+    } else {
+        hix2_metal_dense_gemm_nax_impl<64, 64, 64, 4, true>(p, grid_dim, gid, lid.x, smem);
+    }
+#else
+    (void)tg_size;
     hix2_metal_dense_gemm_impl<64, 64, 32, true>(p, grid_dim, gid, lid, smem);
+#endif
 }
 
 kernel void hix2_dense_gemm_32x64_sk(
     constant Hix2DenseGemmArgs& p [[buffer(0)]],
     uint3 grid_dim [[threadgroups_per_grid]],
     uint3 gid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]]) {
-    threadgroup half smem[32 * 64 * 2]; // 8 KiB
+    uint3 lid [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
+    threadgroup half smem[32 * 64 + 64 * 64]; // 12 KiB
+#if HIX2_METAL_HAS_NAX
+    if (tg_size.x == 256u) {
+        hix2_metal_dense_gemm_nax_impl<32, 64, 64, 8, true>(p, grid_dim, gid, lid.x, smem);
+    } else {
+        hix2_metal_dense_gemm_nax_impl<32, 64, 64, 4, true>(p, grid_dim, gid, lid.x, smem);
+    }
+#else
+    (void)tg_size;
     hix2_metal_dense_gemm_impl<32, 64, 32, true>(p, grid_dim, gid, lid, smem);
+#endif
 }
 
 kernel void hix2_dense_gemm_sk_reduce(
