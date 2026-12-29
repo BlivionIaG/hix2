@@ -783,11 +783,33 @@ pub const RouterServer = struct {
         self.registry.deinit();
     }
 
-    /// Signals `run()` to wake from `accept()` and exit cleanly.
+    /// Signals `run()` to wake from `accept()` and exit cleanly (IPv4 and IPv6).
     pub fn wakeStop(self: *RouterServer, stop_flag: *std.atomic.Value(bool)) void {
         stop_flag.store(true, .release);
-        const addr = std.Io.net.IpAddress.parse("127.0.0.1", self.bound_port) catch return;
-        const s = addr.connect(self.io, .{ .mode = .stream }) catch return;
+        const wake_addr: std.Io.net.IpAddress = switch (self.listener.socket.address) {
+            .ip4 => |ip4| blk: {
+                const unspec = std.mem.allEqual(u8, &ip4.bytes, 0);
+                break :blk .{ .ip4 = .{
+                    .bytes = if (unspec) .{ 127, 0, 0, 1 } else ip4.bytes,
+                    .port = self.bound_port,
+                } };
+            },
+            .ip6 => |ip6| blk: {
+                const unspec = std.mem.allEqual(u8, &ip6.bytes, 0);
+                var bytes = ip6.bytes;
+                if (unspec) {
+                    bytes = @splat(0);
+                    bytes[15] = 1;
+                }
+                break :blk .{ .ip6 = .{
+                    .bytes = bytes,
+                    .port = self.bound_port,
+                    .flow = ip6.flow,
+                    .interface = ip6.interface,
+                } };
+            },
+        };
+        const s = wake_addr.connect(self.io, .{ .mode = .stream }) catch return;
         s.close(self.io);
     }
 
