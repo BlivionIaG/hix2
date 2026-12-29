@@ -232,6 +232,21 @@ pub const StopMatcher = struct {
     }
 };
 
+pub const ToolChoiceConstraint = struct {
+    pub const Mode = enum { none, required, named };
+    mode: Mode = .none,
+    tool_name: ?[]u8 = null,
+
+    pub fn isConstrained(self: ToolChoiceConstraint) bool {
+        return self.mode != .none;
+    }
+
+    pub fn deinit(self: *ToolChoiceConstraint, allocator: std.mem.Allocator) void {
+        if (self.tool_name) |n| allocator.free(n);
+        self.* = .{};
+    }
+};
+
 pub const ParsedApiRequest = struct {
     allocator: std.mem.Allocator,
     route: RouteKind,
@@ -248,6 +263,12 @@ pub const ParsedApiRequest = struct {
     reasoning_effort: ?ReasoningEffort = null,
     stop_sequences: [][]u8 = &.{},
     response_format: ResponseFormat = .{},
+    tool_choice_constraint: ToolChoiceConstraint = .{},
+
+    pub fn hasDecodeConstraint(self: *const ParsedApiRequest) bool {
+        return grammar_mask.shouldActivate(self.response_format.kind) or
+            self.tool_choice_constraint.isConstrained();
+    }
 
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
@@ -257,10 +278,22 @@ pub const ParsedApiRequest = struct {
         for (self.stop_sequences) |s| self.allocator.free(s);
         if (self.stop_sequences.len > 0) self.allocator.free(self.stop_sequences);
         self.response_format.deinit(self.allocator);
+        self.tool_choice_constraint.deinit(self.allocator);
         for (self.images) |*img| img.deinit();
         self.allocator.free(self.images);
     }
 };
+
+/// Builds a `grammar_mask.DecodeConstraint` from a parsed `ResponseFormat`.
+/// Callers own the returned constraint and must call `deinit()`.
+pub fn buildDecodeConstraint(
+    allocator: std.mem.Allocator,
+    rf: ResponseFormat,
+    vocab_size: u32,
+    cache_slots: usize,
+) !grammar_mask.DecodeConstraint {
+    return grammar_mask.DecodeConstraint.init(allocator, rf.kind, rf.schema_json, vocab_size, cache_slots);
+}
 
 fn parseCacheControlObject(allocator: std.mem.Allocator, val: std.json.Value) !CacheControl {
     if (val != .object) return error.InvalidJsonBody;
@@ -1333,6 +1366,8 @@ pub fn parseApiRequestWithOpts(
     var active_tools: ?std.json.Value = null;
     var tool_choice_hint_buf: [256]u8 = undefined;
     var tool_choice_hint: ?[]const u8 = null;
+    var tool_choice_constraint: ToolChoiceConstraint = .{};
+    errdefer tool_choice_constraint.deinit(allocator);
     if (route == .chat_completions or route == .responses or route == .anthropic_messages) {
         var tools_disabled = false;
         if (root.get("tool_choice")) |choice| {
@@ -1346,6 +1381,7 @@ pub fn parseApiRequestWithOpts(
                     } else if (std.mem.eql(u8, s, "required") or std.mem.eql(u8, s, "any")) {
                         if (template == .mistral5) return error.InvalidJsonBody;
                         tool_choice_hint = "You must call at least one tool in your response.";
+                        tool_choice_constraint = .{ .mode = .required };
                     } else {
                         return error.InvalidJsonBody;
                     }
@@ -1360,16 +1396,19 @@ pub fn parseApiRequestWithOpts(
                         return error.InvalidJsonBody;
                     } else if (std.mem.eql(u8, ct, "any")) {
                         tool_choice_hint = "You must call at least one tool in your response.";
+                        tool_choice_constraint = .{ .mode = .required };
                     } else if (std.mem.eql(u8, ct, "tool")) {
                         const nv = co.get("name") orelse return error.InvalidJsonBody;
                         if (nv != .string or nv.string.len == 0) return error.InvalidJsonBody;
                         tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
+                        tool_choice_constraint = .{ .mode = .named, .tool_name = try allocator.dupe(u8, nv.string) };
                     } else if (std.mem.eql(u8, ct, "function")) {
                         const fv = co.get("function") orelse return error.InvalidJsonBody;
                         if (fv != .object) return error.InvalidJsonBody;
                         const nv = fv.object.get("name") orelse return error.InvalidJsonBody;
                         if (nv != .string or nv.string.len == 0) return error.InvalidJsonBody;
                         tool_choice_hint = std.fmt.bufPrint(&tool_choice_hint_buf, "You must call the tool \"{s}\".", .{nv.string}) catch null;
+                        tool_choice_constraint = .{ .mode = .named, .tool_name = try allocator.dupe(u8, nv.string) };
                     } else {
                         return error.InvalidJsonBody;
                     }
@@ -1843,6 +1882,7 @@ pub fn parseApiRequestWithOpts(
         .reasoning_effort = reasoning_effort_opt,
         .stop_sequences = stop_sequences,
         .response_format = response_format,
+        .tool_choice_constraint = tool_choice_constraint,
     };
 }
 
@@ -4210,4 +4250,56 @@ test "Commit 3: POST /v1/responses request translation, non-streaming JSON, and 
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.output_text.delta\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.function_call_arguments.delta\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.completed\n") != null);
+}
+
+test "Commit 4: tool_choice constraints and buildDecodeConstraint produce active logit masks" {
+    const allocator = std.testing.allocator;
+
+    var req_req = try parseApiRequestWithTemplate(
+        allocator,
+        "POST",
+        "/v1/chat/completions",
+        "{\"model\":\"q\",\"tool_choice\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"ls\"}]}",
+        "q",
+        .chatml,
+    );
+    defer req_req.deinit();
+    try std.testing.expect(req_req.hasDecodeConstraint());
+    try std.testing.expectEqual(ToolChoiceConstraint.Mode.required, req_req.tool_choice_constraint.mode);
+    try std.testing.expect(req_req.tool_choice_constraint.tool_name == null);
+
+    var req_named = try parseApiRequestWithTemplate(
+        allocator,
+        "POST",
+        "/v1/chat/completions",
+        "{\"model\":\"q\",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"edit\"}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"fix\"}]}",
+        "q",
+        .chatml,
+    );
+    defer req_named.deinit();
+    try std.testing.expect(req_named.hasDecodeConstraint());
+    try std.testing.expectEqual(ToolChoiceConstraint.Mode.named, req_named.tool_choice_constraint.mode);
+    try std.testing.expectEqualStrings("edit", req_named.tool_choice_constraint.tool_name.?);
+
+    var req_schema = try parseApiRequestWithTemplate(
+        allocator,
+        "POST",
+        "/v1/chat/completions",
+        "{\"model\":\"q\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}",
+        "q",
+        .chatml,
+    );
+    defer req_schema.deinit();
+    try std.testing.expect(req_schema.hasDecodeConstraint());
+
+    var dc = try buildDecodeConstraint(allocator, req_schema.response_format, 4, 2);
+    defer dc.deinit();
+    try std.testing.expect(dc.enabled);
+    const vocab_tokens = [_][]const u8{ "{", "x", "}", "\"ok\"" };
+    const vocab = grammar_mask.VocabTable{ .tokens = &vocab_tokens, .vocab_size = 4 };
+    var logits = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const allowed = try dc.applyToLogitsF32(vocab, &logits);
+    try std.testing.expect(allowed >= 1);
+    try std.testing.expect(std.math.isFinite(logits[0])); // `{` allowed at start of JSON object
+    try std.testing.expect(!std.math.isFinite(logits[1])); // `x` masked out
 }

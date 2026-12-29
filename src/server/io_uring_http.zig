@@ -19,6 +19,25 @@ const spotlight_mod = @import("spotlight.zig");
 const mistral5_tools = @import("../model/mistral5/tools.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const reasoning = @import("reasoning.zig");
+const grammar_mask = @import("grammar_mask.zig");
+
+/// Optional backend logit-masking hook for `grammar_mask.DecodeConstraint`
+/// (`response_format` and constrained `tool_choice`). When null, constrained
+/// requests fail closed with HTTP 501 (zero silent fake enforcement).
+pub const VocabMaskHook = struct {
+    ctx: *anyopaque,
+    applyConstraint: *const fn (
+        ctx: *anyopaque,
+        constraint: *grammar_mask.DecodeConstraint,
+        tool_choice: api.ToolChoiceConstraint,
+    ) anyerror!void,
+    supportsConstraint: ?*const fn (ctx: *const anyopaque) bool = null,
+
+    pub fn isSupported(self: VocabMaskHook) bool {
+        if (self.supportsConstraint) |f| return f(self.ctx);
+        return true;
+    }
+};
 
 pub const DEFAULT_IMAGE_TOKEN_ID: u32 = 200_054;
 
@@ -39,6 +58,7 @@ pub const ServerConfig = struct {
     image_token_id: u32 = DEFAULT_IMAGE_TOKEN_ID,
     telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
     ace_music_pipe: ?*const ace_music.pipeline.AceMusicPipeline = null,
+    vocab_mask_hook: ?VocabMaskHook = null,
     log_requests: bool = !builtin.is_test,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
@@ -222,6 +242,7 @@ const ConnState = struct {
     stop_sequences: [][]u8 = &.{},
     stop_matcher: api.StopMatcher = .{},
     stop_triggered: bool = false,
+    decode_constraint: grammar_mask.DecodeConstraint = .{ .allocator = std.heap.page_allocator, .enabled = false },
     streamed_tool_calls: usize = 0,
     anth_block_open: enum { none, thinking, text, tool_use } = .none,
     anth_block_index: usize = 0,
@@ -464,6 +485,7 @@ pub const IoUringHttpServer = struct {
     prof: ?*prof_mod.ProfSession = null,
     telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
     ace_music_pipe: ?*const ace_music.pipeline.AceMusicPipeline = null,
+    vocab_mask_hook: ?VocabMaskHook = null,
     log_requests: bool = !builtin.is_test,
 
     pub fn init(
@@ -603,6 +625,7 @@ pub const IoUringHttpServer = struct {
             .prof = if (engine.profSessionOpaque()) |op| @ptrCast(@alignCast(op)) else null,
             .telemetry_sampler = sc.telemetry_sampler,
             .ace_music_pipe = sc.ace_music_pipe,
+            .vocab_mask_hook = sc.vocab_mask_hook,
             .log_requests = sc.log_requests,
         };
     }
@@ -716,6 +739,8 @@ pub const IoUringHttpServer = struct {
         }
         c.req_start_ns = 0;
         c.first_tok_ns = 0;
+        c.decode_constraint.deinit();
+        c.decode_constraint = .{ .allocator = self.allocator, .enabled = false };
     }
 
     fn routeLogPath(route: api.RouteKind) []const u8 {
@@ -855,6 +880,7 @@ pub const IoUringHttpServer = struct {
         c.native_stream.deinit(self.allocator);
         c.reasoning_acc.deinit(self.allocator);
         c.stop_matcher.deinit(self.allocator);
+        c.decode_constraint.deinit();
         for (c.stop_sequences) |s| self.allocator.free(s);
         if (c.stop_sequences.len > 0) self.allocator.free(c.stop_sequences);
         c.* = .{};
@@ -1603,9 +1629,20 @@ pub const IoUringHttpServer = struct {
                 }
             },
             .completions, .chat_completions, .responses, .anthropic_messages => {
-                // Fail closed until engine decode loops enforce DecodeConstraint bitmasks.
-                if (req.response_format.kind != .none) {
-                    return error.UnsupportedOperation;
+                // Wire DecodeConstraint logit-mask hook for response_format / tool_choice constraints;
+                // fail closed with crisp 501 ONLY when the backend explicitly reports no vocab-mask hook.
+                c.decode_constraint.deinit();
+                c.decode_constraint = .{ .allocator = self.allocator, .enabled = false };
+                if (req.hasDecodeConstraint()) {
+                    const hook = self.vocab_mask_hook orelse return error.UnsupportedOperation;
+                    if (!hook.isSupported()) return error.UnsupportedOperation;
+                    var dc = if (grammar_mask.shouldActivate(req.response_format.kind))
+                        try api.buildDecodeConstraint(self.allocator, req.response_format, self.model_info.vocab_size, 16)
+                    else
+                        grammar_mask.DecodeConstraint{ .allocator = self.allocator, .enabled = false };
+                    errdefer dc.deinit();
+                    try hook.applyConstraint(hook.ctx, &dc, req.tool_choice_constraint);
+                    c.decode_constraint = dc;
                 }
                 const prompt_ids = try self.encodePromptTokens(req.prompt_text, req.images);
                 errdefer self.allocator.free(prompt_ids);
@@ -5893,4 +5930,170 @@ test "IoUringHttpServer dispatches POST /v1/audio/generations asynchronously whi
     thr.join();
     try std.testing.expect(client.ok.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), srv.http_err_400);
+}
+
+test "IoUringHttpServer forwards DecodeConstraint to vocab_mask_hook and fails closed with 501 when absent" {
+    const allocator = std.testing.allocator;
+    const MockEngine = struct {
+        next_id: u64 = 1,
+        queue: std.ArrayList(backend_mod.TokenDelta) = .empty,
+
+        pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.queue.deinit(alloc);
+        }
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            const rid = self.next_id;
+            self.next_id += 1;
+            try self.queue.append(std.heap.page_allocator, .{
+                .req_id = rid,
+                .token_id = 0,
+                .finished = true,
+                .finish_reason = "stop",
+                .prompt_tokens = 4,
+                .completion_tokens = 1,
+            });
+            return rid;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return true;
+        }
+        pub fn step(self: *@This()) !bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            const out = try alloc.dupe(backend_mod.TokenDelta, self.queue.items);
+            self.queue.clearRetainingCapacity();
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml, .vocab_size = 64, .max_seq_len = 8192 };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    const HookState = struct {
+        calls: usize = 0,
+        saw_enabled_dc: bool = false,
+        saw_required_tc: bool = false,
+        fn apply(ctx: *anyopaque, dc: *grammar_mask.DecodeConstraint, tc: api.ToolChoiceConstraint) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.calls += 1;
+            if (dc.enabled) s.saw_enabled_dc = true;
+            if (tc.mode == .required) s.saw_required_tc = true;
+        }
+    };
+
+    // 1. Without vocab_mask_hook: response_format and tool_choice:required fail closed with 501.
+    {
+        var mock = MockEngine{};
+        defer mock.deinit(std.heap.page_allocator);
+        const backend = backend_mod.EngineBackend.from(MockEngine, &mock);
+        var srv = if (comptime is_linux)
+            (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+                .served_model_name = "test",
+                .chat_template = .chatml,
+            }) catch |err| switch (err) {
+                error.PermissionDenied, error.SystemOutdated => return,
+                else => return err,
+            })
+        else
+            try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+                .served_model_name = "test",
+                .chat_template = .chatml,
+            });
+        defer srv.deinit();
+
+        const Ctx = struct {
+            port: u16,
+            stop_flag: *std.atomic.Value(bool),
+            ok: std.atomic.Value(bool) = .init(false),
+            fn run(c: *@This()) void {
+                defer c.stop_flag.store(true, .release);
+                const pa = std.heap.page_allocator;
+                const b1 = "{\"model\":\"test\",\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                const req1 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b1.len, b1 }) catch return;
+                defer pa.free(req1);
+                const r1 = tcpExchange(pa, c.port, req1, "not_implemented_error") catch return;
+                defer pa.free(r1);
+                if (!std.mem.startsWith(u8, r1, "HTTP/1.1 501 Not Implemented\r\n")) return;
+
+                const b2 = "{\"model\":\"test\",\"tool_choice\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                const req2 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b2.len, b2 }) catch return;
+                defer pa.free(req2);
+                const r2 = tcpExchange(pa, c.port, req2, "not_implemented_error") catch return;
+                defer pa.free(r2);
+                if (!std.mem.startsWith(u8, r2, "HTTP/1.1 501 Not Implemented\r\n")) return;
+                c.ok.store(true, .release);
+            }
+        };
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+        const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        try srv.run(&stop_flag);
+        thr.join();
+        try std.testing.expect(ctx.ok.load(.acquire));
+    }
+
+    // 2. With vocab_mask_hook wired: succeeds with 200 OK and forwards enabled DecodeConstraint + tool_choice.
+    {
+        var mock = MockEngine{};
+        defer mock.deinit(std.heap.page_allocator);
+        var hook_state = HookState{};
+        const backend = backend_mod.EngineBackend.from(MockEngine, &mock);
+        var srv = if (comptime is_linux)
+            (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+                .served_model_name = "test",
+                .chat_template = .chatml,
+                .vocab_mask_hook = .{ .ctx = &hook_state, .applyConstraint = HookState.apply },
+            }) catch |err| switch (err) {
+                error.PermissionDenied, error.SystemOutdated => return,
+                else => return err,
+            })
+        else
+            try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+                .served_model_name = "test",
+                .chat_template = .chatml,
+                .vocab_mask_hook = .{ .ctx = &hook_state, .applyConstraint = HookState.apply },
+            });
+        defer srv.deinit();
+
+        const Ctx = struct {
+            port: u16,
+            stop_flag: *std.atomic.Value(bool),
+            ok: std.atomic.Value(bool) = .init(false),
+            fn run(c: *@This()) void {
+                defer c.stop_flag.store(true, .release);
+                const pa = std.heap.page_allocator;
+                const b1 = "{\"model\":\"test\",\"stream\":false,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                const req1 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b1.len, b1 }) catch return;
+                defer pa.free(req1);
+                const r1 = tcpExchange(pa, c.port, req1, "chat.completion") catch return;
+                defer pa.free(r1);
+                if (!std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n")) return;
+
+                const b2 = "{\"model\":\"test\",\"stream\":false,\"tool_choice\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                const req2 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b2.len, b2 }) catch return;
+                defer pa.free(req2);
+                const r2 = tcpExchange(pa, c.port, req2, "chat.completion") catch return;
+                defer pa.free(r2);
+                if (!std.mem.startsWith(u8, r2, "HTTP/1.1 200 OK\r\n")) return;
+                c.ok.store(true, .release);
+            }
+        };
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+        const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        try srv.run(&stop_flag);
+        thr.join();
+        try std.testing.expect(ctx.ok.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 2), hook_state.calls);
+        try std.testing.expect(hook_state.saw_enabled_dc);
+        try std.testing.expect(hook_state.saw_required_tc);
+    }
 }
