@@ -282,6 +282,122 @@ const ParamBinding = struct {
     dtype: ast.DType,
 };
 
+const ReachableUsage = struct {
+    tid: bool = false,
+    block_id: bool = false,
+    lane_id: bool = false,
+    wave_id: bool = false,
+    need_f16: bool = false,
+    need_sb16: bool = false,
+    need_pc16: bool = false,
+    need_gnu: bool = false,
+    need_gnu_arith: bool = false,
+    need_gnu_shuffle: bool = false,
+
+    fn scanExpr(self: *ReachableUsage, k: *const ast.Kernel, id: ast.ExprId, visited: []bool) void {
+        if (id >= k.exprs.len or visited[id]) return;
+        visited[id] = true;
+        switch (k.exprs[id]) {
+            .tid => self.tid = true,
+            .block_id => self.block_id = true,
+            .lane_id => {
+                self.lane_id = true;
+                self.need_gnu = true;
+            },
+            .wave_id => {
+                self.wave_id = true;
+                self.need_gnu = true;
+            },
+            .wave_sum => |inner| {
+                self.need_gnu = true;
+                self.need_gnu_arith = true;
+                self.scanExpr(k, inner, visited);
+            },
+            .wave_max => |inner| {
+                self.need_gnu = true;
+                self.need_gnu_arith = true;
+                self.scanExpr(k, inner, visited);
+            },
+            .lane_shuffle_xor => |sh| {
+                self.need_gnu = true;
+                self.need_gnu_shuffle = true;
+                self.scanExpr(k, sh.value, visited);
+            },
+            .load_global => |lg| self.scanExpr(k, lg.index, visited),
+            .load_lds => |ll| self.scanExpr(k, ll.index, visited),
+            .fma => |f| {
+                self.scanExpr(k, f.a, visited);
+                self.scanExpr(k, f.b, visited);
+                self.scanExpr(k, f.c, visited);
+            },
+            .rsqrt, .exp, .silu, .sigmoid, .tanh, .cos, .sin, .neg => |inner| self.scanExpr(k, inner, visited),
+            .cast => |c| {
+                if (c.dtype == .f16) self.need_f16 = true;
+                self.scanExpr(k, c.value, visited);
+            },
+            .bin => |b| {
+                self.scanExpr(k, b.lhs, visited);
+                self.scanExpr(k, b.rhs, visited);
+            },
+            .param, .const_f32, .const_u32, .const_i32, .const_bool, .var_ref => {},
+        }
+    }
+
+    fn scanStmts(self: *ReachableUsage, k: *const ast.Kernel, stmts: []const ast.StmtId, visited: []bool) void {
+        for (stmts) |sid| {
+            if (sid >= k.stmts.len) continue;
+            switch (k.stmts[sid]) {
+                .decl_var => |dv| self.scanExpr(k, dv.init, visited),
+                .assign => |asg| self.scanExpr(k, asg.value, visited),
+                .store_global => |sg| {
+                    self.scanExpr(k, sg.index, visited);
+                    self.scanExpr(k, sg.value, visited);
+                },
+                .store_lds => |sl| {
+                    self.scanExpr(k, sl.index, visited);
+                    self.scanExpr(k, sl.value, visited);
+                },
+                .barrier => {},
+                .loop => |lp| {
+                    self.scanExpr(k, lp.start, visited);
+                    self.scanExpr(k, lp.stop, visited);
+                    self.scanExpr(k, lp.step, visited);
+                    self.scanStmts(k, lp.body, visited);
+                },
+                .if_stmt => |ifs| {
+                    self.scanExpr(k, ifs.cond, visited);
+                    self.scanStmts(k, ifs.then_body, visited);
+                    self.scanStmts(k, ifs.else_body, visited);
+                },
+            }
+        }
+    }
+
+    fn collectKernel(self: *ReachableUsage, k: *const ast.Kernel, allocator: std.mem.Allocator) !void {
+        // Parameters and LDS arrays are always emitted in PushConstant / Workgroup declarations.
+        for (k.params) |p| {
+            if (p.dtype == .f16) {
+                self.need_f16 = true;
+                if (p.kind == .scalar) {
+                    self.need_pc16 = true;
+                } else {
+                    self.need_sb16 = true;
+                }
+            }
+        }
+        for (k.lds) |d| {
+            if (d.dtype == .f16) self.need_f16 = true;
+        }
+        for (k.vars) |v| {
+            if (v.dtype == .f16) self.need_f16 = true;
+        }
+        const visited = try allocator.alloc(bool, k.exprs.len);
+        defer allocator.free(visited);
+        @memset(visited, false);
+        self.scanStmts(k, k.body, visited);
+    }
+};
+
 const ModuleBuilder = struct {
     allocator: std.mem.Allocator,
     next_id: u32 = 1,
@@ -329,49 +445,9 @@ const ModuleBuilder = struct {
         var mb = ModuleBuilder{ .allocator = allocator };
         errdefer mb.deinit();
 
-        var need_f16 = false;
-        var need_sb16 = false;
-        var need_pc16 = false;
-        var need_gnu = false;
-        var need_gnu_arith = false;
-        var need_gnu_shuffle = false;
-        for (kernels) |k| {
-            const usage = k.computeUsage();
-            if (usage.wave_sum or usage.wave_max) {
-                need_gnu_arith = true;
-                need_gnu = true;
-            }
-            if (usage.lane_shuffle_xor) {
-                need_gnu_shuffle = true;
-                need_gnu = true;
-            }
-            if (usage.lane_id or usage.wave_id) {
-                need_gnu = true;
-            }
-            for (k.params) |p| {
-                if (p.dtype == .f16) {
-                    need_f16 = true;
-                    if (p.kind == .scalar) {
-                        need_pc16 = true;
-                    } else {
-                        need_sb16 = true;
-                    }
-                }
-            }
-            for (k.lds) |d| {
-                if (d.dtype == .f16) need_f16 = true;
-            }
-            for (k.vars) |v| {
-                if (v.dtype == .f16) need_f16 = true;
-            }
-            for (k.exprs) |e| {
-                switch (e) {
-                    .cast => |c| if (c.dtype == .f16) {
-                        need_f16 = true;
-                    },
-                    else => {},
-                }
-            }
+        var mod_usage = ReachableUsage{};
+        for (kernels) |*k| {
+            try mod_usage.collectKernel(k, allocator);
         }
 
         const required_caps = [_]u32{
@@ -382,26 +458,26 @@ const ModuleBuilder = struct {
         for (required_caps) |c| {
             try emitInst(&mb.caps, allocator, Op.capability, &.{c});
         }
-        if (need_gnu) {
+        if (mod_usage.need_gnu) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.group_non_uniform});
         }
-        if (need_gnu_arith) {
+        if (mod_usage.need_gnu_arith) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.group_non_uniform_arithmetic});
         }
-        if (need_gnu_shuffle) {
+        if (mod_usage.need_gnu_shuffle) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.group_non_uniform_shuffle});
         }
-        if (need_f16) {
+        if (mod_usage.need_f16) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.float16});
         }
-        if (need_sb16) {
+        if (mod_usage.need_sb16) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.storage_buffer_16bit_access});
         }
-        if (need_pc16) {
+        if (mod_usage.need_pc16) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.storage_push_constant_16});
         }
         try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_psb, &.{});
-        if (need_sb16 or need_pc16) {
+        if (mod_usage.need_sb16 or mod_usage.need_pc16) {
             try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_16bit_storage, &.{});
         }
 
@@ -423,7 +499,7 @@ const ModuleBuilder = struct {
         try emitInst(&mb.types_globals, allocator, Op.type_int, &.{ mb.ty_i32, 32, 1 });
         mb.ty_u64 = mb.allocId();
         try emitInst(&mb.types_globals, allocator, Op.type_int, &.{ mb.ty_u64, 64, 0 });
-        if (need_f16) {
+        if (mod_usage.need_f16) {
             mb.ty_f16 = mb.allocId();
             try emitInst(&mb.types_globals, allocator, Op.type_float, &.{ mb.ty_f16, 16 });
         }
@@ -575,7 +651,8 @@ const ModuleBuilder = struct {
 
     fn emitKernelFunc(self: *ModuleBuilder, k: *const ast.Kernel) !void {
         try k.validate();
-        const usage = k.computeUsage();
+        var usage = ReachableUsage{};
+        try usage.collectKernel(k, self.allocator);
         const fn_id = self.allocId();
         try emitInstWithStr(&self.debug_names, self.allocator, Op.name, &.{fn_id}, k.name, &.{});
 

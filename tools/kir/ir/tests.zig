@@ -951,6 +951,34 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expectEqual(@as(u32, 1), leq);
         try std.testing.expectEqual(@as(u32, 1), lne);
     }
+
+    // 8) Unreachable dead expressions in Kernel.exprs must not trigger Float16 or GroupNonUniform* caps.
+    {
+        var b = ast.Builder.init(allocator, "spv_dead_exprs_probe", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        // Dead expressions (never referenced by kernel.body):
+        _ = try b.cast(.f16, try b.constF32(1.0));
+        _ = try b.waveSum(try b.constF32(1.0));
+        _ = try b.waveMax(try b.constF32(1.0));
+        _ = try b.laneShuffleXor(try b.constF32(1.0), 1);
+        _ = try b.laneId();
+        _ = try b.waveId();
+        // Live body uses only tid.x and f32:
+        const st = try b.storeGlobal(p_out, try b.tid(.x), try b.constF32(2.0), .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(!info.has_float16_cap);
+        try std.testing.expect(!info.has_f16_type);
+        try std.testing.expect(!info.has_16bit_storage_ext);
+        try std.testing.expect(!info.has_group_non_uniform_cap);
+        try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
+        try std.testing.expect(!info.has_group_non_uniform_shuffle_cap);
+    }
 }
 
 test "built-in SPIR-V validator rejects corrupted headers and truncated modules" {
