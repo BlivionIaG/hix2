@@ -327,11 +327,13 @@ const ModuleBuilder = struct {
         var mb = ModuleBuilder{ .allocator = allocator };
         errdefer mb.deinit();
 
+        var need_f16 = false;
         var need_sb16 = false;
         var need_pc16 = false;
         for (kernels) |k| {
             for (k.params) |p| {
                 if (p.dtype == .f16) {
+                    need_f16 = true;
                     if (p.kind == .scalar) {
                         need_pc16 = true;
                     } else {
@@ -339,11 +341,24 @@ const ModuleBuilder = struct {
                     }
                 }
             }
+            for (k.lds) |d| {
+                if (d.dtype == .f16) need_f16 = true;
+            }
+            for (k.vars) |v| {
+                if (v.dtype == .f16) need_f16 = true;
+            }
+            for (k.exprs) |e| {
+                switch (e) {
+                    .cast => |c| if (c.dtype == .f16) {
+                        need_f16 = true;
+                    },
+                    else => {},
+                }
+            }
         }
 
         const required_caps = [_]u32{
             Cap.shader,
-            Cap.float16,
             Cap.int64,
             Cap.group_non_uniform,
             Cap.group_non_uniform_arithmetic,
@@ -352,6 +367,9 @@ const ModuleBuilder = struct {
         };
         for (required_caps) |c| {
             try emitInst(&mb.caps, allocator, Op.capability, &.{c});
+        }
+        if (need_f16) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.float16});
         }
         if (need_sb16) {
             try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.storage_buffer_16bit_access});
@@ -382,8 +400,10 @@ const ModuleBuilder = struct {
         try emitInst(&mb.types_globals, allocator, Op.type_int, &.{ mb.ty_i32, 32, 1 });
         mb.ty_u64 = mb.allocId();
         try emitInst(&mb.types_globals, allocator, Op.type_int, &.{ mb.ty_u64, 64, 0 });
-        mb.ty_f16 = mb.allocId();
-        try emitInst(&mb.types_globals, allocator, Op.type_float, &.{ mb.ty_f16, 16 });
+        if (need_f16) {
+            mb.ty_f16 = mb.allocId();
+            try emitInst(&mb.types_globals, allocator, Op.type_float, &.{ mb.ty_f16, 16 });
+        }
         mb.ty_f32 = mb.allocId();
         try emitInst(&mb.types_globals, allocator, Op.type_float, &.{ mb.ty_f32, 32 });
         mb.ty_v3u32 = mb.allocId();
@@ -1396,6 +1416,8 @@ pub const ValidationInfo = struct {
     entry_points: u32,
     capabilities: u32,
     has_local_size: bool,
+    has_float16_cap: bool,
+    has_f16_type: bool,
     has_physical_storage_buffer_ext: bool,
     has_16bit_storage_ext: bool,
     has_storage_buffer_16bit_access: bool,
@@ -1489,6 +1511,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         .entry_points = 0,
         .capabilities = 0,
         .has_local_size = false,
+        .has_float16_cap = false,
+        .has_f16_type = false,
         .has_physical_storage_buffer_ext = false,
         .has_16bit_storage_ext = false,
         .has_storage_buffer_16bit_access = false,
@@ -1547,7 +1571,10 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 info.capabilities += 1;
                 switch (op0) {
                     Cap.shader => has_shader = true,
-                    Cap.float16 => has_f16 = true,
+                    Cap.float16 => {
+                        has_f16 = true;
+                        info.has_float16_cap = true;
+                    },
                     Cap.int64 => has_i64 = true,
                     Cap.physical_storage_buffer_addresses => has_psb_addr = true,
                     Cap.group_non_uniform => has_gnu = true,
@@ -1600,7 +1627,10 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
             Op.type_float => {
                 if (ops_len >= 2) {
                     try checkId(op0, bound);
-                    if (op1 == 16) f16_ty_id = op0;
+                    if (op1 == 16) {
+                        f16_ty_id = op0;
+                        info.has_f16_type = true;
+                    }
                 }
             },
             Op.type_struct => {
@@ -1750,9 +1780,10 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
     }
 
     if (in_func or in_block) return error.UnbalancedFunction;
-    if (!has_shader or !has_f16 or !has_i64 or !has_psb_addr or !has_gnu or !has_gnu_arith or !has_gnu_shuffle) {
+    if (!has_shader or !has_i64 or !has_psb_addr or !has_gnu or !has_gnu_arith or !has_gnu_shuffle) {
         return error.MissingRequiredCapability;
     }
+    if (f16_ty_id != 0 and !has_f16) return error.MissingRequiredCapability;
     if (!info.has_physical_storage_buffer_ext) return error.MissingRequiredExtension;
     if (needs_sb16) {
         if (!info.has_storage_buffer_16bit_access) return error.MissingRequiredCapability;

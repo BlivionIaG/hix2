@@ -674,6 +674,8 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
     const mod_info = try emit_spirv.validateSpirv(mod_a);
     try std.testing.expectEqual(@as(u32, 5), mod_info.entry_points);
     try std.testing.expect(mod_info.has_local_size);
+    try std.testing.expect(mod_info.has_float16_cap);
+    try std.testing.expect(mod_info.has_f16_type);
     try std.testing.expect(mod_info.has_physical_storage_buffer_ext);
     try std.testing.expect(mod_info.has_16bit_storage_ext);
     try std.testing.expect(mod_info.has_storage_buffer_16bit_access);
@@ -782,7 +784,7 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expect(info.has_control_barrier);
     }
 
-    // 2) Zero-param kernel with u32 and i32 loops near max bounds (no f16 storage needed).
+    // 2) Zero-param kernel with u32 and i32 loops near max bounds (no f16 cap/type or 16-bit storage).
     {
         var k = try buildSpvLoopBoundsProbe(allocator);
         defer k.deinit(allocator);
@@ -792,6 +794,8 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         const info = try emit_spirv.validateSpirv(spv);
         try std.testing.expectEqual(@as(u32, 1), info.entry_points);
         try std.testing.expect(info.has_local_size);
+        try std.testing.expect(!info.has_float16_cap);
+        try std.testing.expect(!info.has_f16_type);
         try std.testing.expect(!info.has_16bit_storage_ext);
         try std.testing.expect(!info.has_storage_buffer_16bit_access);
     }
@@ -847,6 +851,26 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expectEqual(@as(u32, 1), funord_ne_count);
         try std.testing.expectEqual(@as(u32, 0), ford_ne_count);
         try std.testing.expectEqual(@as(u32, 0), logical_eager_count);
+    }
+
+    // 5) FP32-only kernel omits OpCapability Float16 and OpTypeFloat 16.
+    {
+        var b = ast.Builder.init(allocator, "spv_f32_only", 32);
+        defer b.deinit();
+        const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+        const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+        const idx = try b.laneId();
+        const v = try b.loadGlobal(p_in, idx, .cached);
+        const st = try b.storeGlobal(p_out, idx, try b.bin(.add, v, try b.constF32(1.0)), .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(!info.has_float16_cap);
+        try std.testing.expect(!info.has_f16_type);
+        try std.testing.expect(!info.has_16bit_storage_ext);
     }
 }
 
