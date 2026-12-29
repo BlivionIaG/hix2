@@ -3232,7 +3232,7 @@ pub const MtpRuntime = struct {
         }
         if (min_ctas == 0) return false;
 
-        const zero_sync: [2048]u8 = @splat(0);
+        const zero_sync: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
         const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.indexer_head_dim))));
         const qsa_attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.head_dim))));
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(mc.hc_count));
@@ -3246,7 +3246,7 @@ pub const MtpRuntime = struct {
             const q4 = mw.lm_head_q4.?;
             const mem_kind = engine.weightsMemKind();
             if (rr.mtp_mega_sync_buf == null) {
-                rr.mtp_mega_sync_buf = try engine.device.allocMem(rk.dev_idx, 2048, mem_kind);
+                rr.mtp_mega_sync_buf = try engine.device.allocMem(rk.dev_idx, 2 * abi.HIX2_MEGA_SYNC_BYTES, mem_kind);
                 try engine.device.copyH2D(rr.mtp_mega_sync_buf.?, 0, &zero_sync);
             }
             if (rr.mtp_mega_state_buf == null) {
@@ -3258,7 +3258,7 @@ pub const MtpRuntime = struct {
             const tok_host_va: u64 = if (rr.tok_ids_host.host_ptr != null) rr.tok_ids_host.va else 0;
             const st = abi.Hix2Qwen4MtpMegaState{
                 .barrier_ctr_va = rr.mtp_mega_sync_buf.?.va,
-                .barrier_gen_va = rr.mtp_mega_sync_buf.?.va + 1024,
+                .barrier_gen_va = rr.mtp_mega_sync_buf.?.va + abi.HIX2_MEGA_SYNC_BYTES,
                 .p2p_state_va = p2p_va,
                 .embed_row_i8_va = rk.w.embed_row_i8.va,
                 .embed_row_scale_va = rk.w.embed_row_scale.va,
@@ -3433,8 +3433,8 @@ pub const MtpRuntime = struct {
         aux: u32,
     };
 
-    fn decodeMtpMegaAbortDiag(sync_bytes: *const [2048]u8) ?MtpMegaAbortDiag {
-        const gen_bytes = sync_bytes[1024..2048];
+    fn decodeMtpMegaAbortDiag(sync_bytes: *const [2 * abi.HIX2_MEGA_SYNC_BYTES]u8) ?MtpMegaAbortDiag {
+        const gen_bytes = sync_bytes[abi.HIX2_MEGA_SYNC_BYTES .. 2 * abi.HIX2_MEGA_SYNC_BYTES];
         const kind = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_ABORT_WORD_OFF * 4 ..][0..4], .little);
         if (kind == 0) return null;
         const tag = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_TAG_WORD_OFF * 4 ..][0..4], .little);
@@ -3455,10 +3455,10 @@ pub const MtpRuntime = struct {
         call_name: []const u8,
     ) !void {
         var any_abort = false;
-        const zero_sync: [2048]u8 = @splat(0);
+        const zero_sync: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
         for (0..w) |r| {
             const sync_buf = self.ranks[r].mtp_mega_sync_buf orelse continue;
-            var raw: [2048]u8 = @splat(0);
+            var raw: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
             engine.device.copyD2H(&raw, sync_buf, 0) catch continue;
             if (decodeMtpMegaAbortDiag(&raw)) |diag| {
                 any_abort = true;
@@ -5701,10 +5701,10 @@ test "batched banked verify gating, disjoint pool mapping, and MtpGraphKey stabi
 }
 
 test "decodeMtpMegaAbortDiag decodes grid and router abort snapshots" {
-    var sync_bytes: [2048]u8 = @splat(0);
+    var sync_bytes: [2 * abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
     try std.testing.expect(MtpRuntime.decodeMtpMegaAbortDiag(&sync_bytes) == null);
 
-    const gen = sync_bytes[1024..2048];
+    const gen = sync_bytes[abi.HIX2_MEGA_SYNC_BYTES .. 2 * abi.HIX2_MEGA_SYNC_BYTES];
     std.mem.writeInt(u32, gen[abi.HIX2_MEGA_ABORT_WORD_OFF * 4 ..][0..4], abi.HIX2_MEGA_ABORT_ROUTER, .little);
     std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_TAG_WORD_OFF * 4 ..][0..4], (15 << 16) | 31, .little);
     std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_GEN_WORD_OFF * 4 ..][0..4], 42, .little);

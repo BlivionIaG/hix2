@@ -11,8 +11,8 @@ namespace {
 static constexpr uint32_t kMtpFcLdsU4Cap = 960u;    // <= 15,360 B so total static LDS stays <= 16,384 B
 static constexpr uint32_t kMtpHcLdsU4Cap = 640u;    // <= 10,240 B
 static constexpr uint32_t kMtpMoeGuU4Cap = 512u;    // <= 4096 FP16 elems
-// Free word in the 1024 B barrier_ctr region (striped sync uses words 0..128).
-static constexpr uint32_t kMtpRouterCtrWord = 192u;
+// Free 128 B cache line in the 2048 B barrier_ctr region (striped sync uses words 0..224 and 256).
+static constexpr uint32_t kMtpRouterCtrWord = 288u;
 using mtp_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
 using mtp_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 template <bool V> struct MtpBoolTag { static constexpr bool value = V; };
