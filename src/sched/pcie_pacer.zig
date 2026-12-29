@@ -402,6 +402,12 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
         };
         const MAX_COALESCE_TRACKED: usize = 32;
         const MAX_COALESCE_READY: usize = MAX_COALESCE_TRACKED * 2;
+        const READY_COALESCE_TTL_MULT: u64 = 4;
+
+        const ReadyCoalesceEntry = struct {
+            key: CoalesceSeenKey = .{},
+            promoted_at_ns: u64 = 0,
+        };
 
         const SwitchEntry = struct {
             key: BucketKey = .{ .switch_id = 0 },
@@ -418,7 +424,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             coalesce_seen_len: usize = 0,
             /// Keys promoted from a completed coalescing window so every queued
             /// request releases together instead of re-entering a new window.
-            coalesce_ready: [MAX_COALESCE_READY]CoalesceSeenKey = @splat(.{}),
+            coalesce_ready: [MAX_COALESCE_READY]ReadyCoalesceEntry = @splat(.{}),
             coalesce_ready_len: usize = 0,
             stats: SwitchStats = .{},
         };
@@ -588,16 +594,22 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
         }
 
         fn findReadyCoalesceKey(sw: *const SwitchEntry, key: CoalesceSeenKey) ?usize {
-            for (sw.coalesce_ready[0..sw.coalesce_ready_len], 0..) |existing, i| {
-                if (existing.eql(key)) return i;
+            for (sw.coalesce_ready[0..sw.coalesce_ready_len], 0..) |entry, i| {
+                if (entry.key.eql(key)) return i;
             }
             return null;
         }
 
-        fn addReadyCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey) void {
-            if (findReadyCoalesceKey(sw, key) != null) return;
+        fn addReadyCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey, promoted_at_ns: u64) void {
+            if (findReadyCoalesceKey(sw, key)) |idx| {
+                sw.coalesce_ready[idx].promoted_at_ns = promoted_at_ns;
+                return;
+            }
             if (sw.coalesce_ready_len < MAX_COALESCE_READY) {
-                sw.coalesce_ready[sw.coalesce_ready_len] = key;
+                sw.coalesce_ready[sw.coalesce_ready_len] = .{
+                    .key = key,
+                    .promoted_at_ns = promoted_at_ns,
+                };
                 sw.coalesce_ready_len += 1;
             }
         }
@@ -610,6 +622,75 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             }
         }
 
+        fn pruneExpiredReadyKeys(sw: *SwitchEntry, now_ns: u64, ttl_ns: u64) void {
+            if (ttl_ns == 0) return;
+            var i: usize = 0;
+            while (i < sw.coalesce_ready_len) {
+                const entry = sw.coalesce_ready[i];
+                if (now_ns >= entry.promoted_at_ns and (now_ns - entry.promoted_at_ns) >= ttl_ns) {
+                    sw.coalesce_ready_len -= 1;
+                    if (i < sw.coalesce_ready_len) {
+                        sw.coalesce_ready[i] = sw.coalesce_ready[sw.coalesce_ready_len];
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        fn removeSeenCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey) void {
+            var i: usize = 0;
+            while (i < sw.coalesce_seen_len) : (i += 1) {
+                if (sw.coalesce_seen[i].eql(key)) {
+                    sw.coalesce_seen_len -= 1;
+                    if (i < sw.coalesce_seen_len) {
+                        sw.coalesce_seen[i] = sw.coalesce_seen[sw.coalesce_seen_len];
+                    }
+                    if (sw.coalesce_seen_len == 0) {
+                        sw.coalesce_start_ns = null;
+                        sw.coalesce_accum_bytes = 0;
+                    } else {
+                        sw.coalesce_accum_bytes -|= key.nbytes;
+                    }
+                    return;
+                }
+            }
+        }
+
+        /// Cooperatively removes an abandoned/cancelled transfer from both the
+        /// promoted ready set and the active collecting coalescing window.
+        pub fn cancelCoalescedTransfer(
+            self: *Self,
+            peer_id: u32,
+            lane: SdmaLane,
+            direction: Direction,
+            nbytes: u64,
+        ) void {
+            self.cancelCoalescedTransferWithId(peer_id, lane, direction, nbytes, 0);
+        }
+
+        /// Same as `cancelCoalescedTransfer` for callers using explicit `request_id`.
+        pub fn cancelCoalescedTransferWithId(
+            self: *Self,
+            peer_id: u32,
+            lane: SdmaLane,
+            direction: Direction,
+            nbytes: u64,
+            request_id: u64,
+        ) void {
+            const sw_idx = self.findSwitchForPeer(peer_id) orelse return;
+            const sw = &self.switches[sw_idx];
+            const key = CoalesceSeenKey{
+                .peer_id = peer_id,
+                .lane = lane,
+                .direction = direction,
+                .nbytes = nbytes,
+                .request_id = request_id,
+            };
+            consumeReadyCoalesceKey(sw, key);
+            removeSeenCoalesceKey(sw, key);
+        }
+
         fn readyNeededForSeen(sw: *const SwitchEntry) usize {
             var need: usize = 0;
             for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |queued_key| {
@@ -620,12 +701,18 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
         /// Atomically promotes all collecting `coalesce_seen` keys into `coalesce_ready`.
         /// Returns `false` (applying backpressure without dropping any keys) when
-        /// `coalesce_ready` lacks capacity for the batch.
-        fn tryFlushCoalesceWindow(sw: *SwitchEntry) bool {
+        /// `coalesce_ready` lacks capacity for the batch. Empty windows clear state
+        /// without incrementing `coalesced_flushes`.
+        fn tryFlushCoalesceWindow(sw: *SwitchEntry, now_ns: u64) bool {
+            if (sw.coalesce_seen_len == 0) {
+                sw.coalesce_start_ns = null;
+                sw.coalesce_accum_bytes = 0;
+                return true;
+            }
             const need = readyNeededForSeen(sw);
             if (sw.coalesce_ready_len + need > MAX_COALESCE_READY) return false;
             for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |queued_key| {
-                addReadyCoalesceKey(sw, queued_key);
+                addReadyCoalesceKey(sw, queued_key, now_ns);
             }
             sw.coalesce_start_ns = null;
             sw.coalesce_accum_bytes = 0;
@@ -654,11 +741,13 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
         fn checkCoalesceWindow(self: *const Self, sw: *SwitchEntry, req_key: CoalesceSeenKey, now_ns: u64) u64 {
             if (self.cfg.coalesce_window_ns == 0) return 0;
-            // Requests promoted from a completed window bypass re-coalescing until granted.
+            const ready_ttl_ns = self.cfg.coalesce_window_ns *| READY_COALESCE_TTL_MULT;
+            pruneExpiredReadyKeys(sw, now_ns, ready_ttl_ns);
+            // Requests promoted from a completed window bypass re-coalescing until granted or expired.
             if (findReadyCoalesceKey(sw, req_key) != null) return 0;
             const min_bytes = self.cfg.coalesce_min_bytes;
             if (min_bytes > 0 and req_key.nbytes >= min_bytes) {
-                if (tryFlushCoalesceWindow(sw)) return 0;
+                if (tryFlushCoalesceWindow(sw, now_ns)) return 0;
                 const el: u64 = if (sw.coalesce_start_ns) |st| (if (now_ns > st) now_ns - st else 0) else 0;
                 return @max(@as(u64, 1), self.cfg.coalesce_window_ns -| el);
             }
@@ -676,8 +765,8 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             const elapsed: u64 = if (now_ns > t0) now_ns - t0 else 0;
             const hit_bytes = min_bytes > 0 and sw.coalesce_accum_bytes >= min_bytes;
             if (hit_bytes or elapsed >= self.cfg.coalesce_window_ns) {
-                if (tryFlushCoalesceWindow(sw)) return 0;
-                // Ready set is full: keep both ready and collecting sets intact until drained.
+                if (tryFlushCoalesceWindow(sw, now_ns)) return 0;
+                // Ready set is full: keep both ready and collecting sets intact until drained or TTL expires.
                 return @max(@as(u64, 1), self.cfg.coalesce_window_ns -| elapsed);
             }
             return self.cfg.coalesce_window_ns - elapsed;
@@ -1423,4 +1512,90 @@ test "PciePacer backpressures third 32-key window without dropping any of 64 und
         try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 5500, false, @intCast(rid))) == .granted);
     }
     try std.testing.expectEqual(@as(u64, 3), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer expires 64 abandoned promoted keys and supports cancelCoalescedTransfer" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAB07, .link_bw_gbs = 20.0 },
+    };
+    const win_ns: u64 = 10_000;
+    const ttl_ns: u64 = win_ns * 4;
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = win_ns,
+        .coalesce_min_bytes = 64 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Fill all 64 ready slots via two 32-key batches flushed by oversized triggers (and abandon them).
+    for (1..33) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 64 * 1024, 1000, false, 900)) == .granted);
+
+    for (101..133) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 2000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 64 * 1024, 2000, false, 901)) == .granted);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    try std.testing.expectEqual(@as(usize, 64), pacer.switches[0].coalesce_ready_len);
+
+    // Window 3 (32 keys) is backpressured while all 64 abandoned keys are still unexpired.
+    for (201..233) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 3000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    const blocked = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 64 * 1024, 3000, false, 902);
+    try std.testing.expect(blocked == .wait and blocked.wait.reason == .coalescing_window);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Advancing past ready_ttl_ns (4 * win_ns) expires abandoned keys so Window 3 flushes cleanly.
+    const t_expire: u64 = 2000 + ttl_ns;
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, t_expire, false, 232)) == .granted);
+    try std.testing.expectEqual(@as(u64, 3), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    try std.testing.expectEqual(@as(usize, 31), pacer.switches[0].coalesce_ready_len);
+
+    // Explicit cooperative cancel immediately frees a ready slot and resets an emptied collecting window.
+    pacer.cancelCoalescedTransferWithId(0, .prefetch, .h2d, 1024, 201);
+    try std.testing.expectEqual(@as(usize, 30), pacer.switches[0].coalesce_ready_len);
+
+    const wc = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, t_expire + 100, false);
+    try std.testing.expect(wc == .wait and wc.wait.reason == .coalescing_window);
+    try std.testing.expectEqual(@as(usize, 1), pacer.switches[0].coalesce_seen_len);
+    pacer.cancelCoalescedTransfer(0, .prefetch, .h2d, 4096);
+    try std.testing.expectEqual(@as(usize, 0), pacer.switches[0].coalesce_seen_len);
+    try std.testing.expect(pacer.switches[0].coalesce_start_ns == null);
+    try std.testing.expectEqual(@as(u64, 0), pacer.switches[0].coalesce_accum_bytes);
+}
+
+test "PciePacer does not count empty window oversized request as a coalesced flush" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAC08, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 20_000,
+        .coalesce_min_bytes = 16 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Standalone request >= coalesce_min_bytes with no collecting window must NOT increment coalesced_flushes.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 32 * 1024, 1000, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Enqueue a small request so the collecting window is non-empty, then send an oversized request -> flush #1.
+    const w = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 2000, false);
+    try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 32 * 1024, 2500, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // The waited 4 KiB request releases immediately from coalesce_ready.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 2600, false)) == .granted);
+    // Another standalone oversized request on an empty window still leaves coalesced_flushes at 1.
+    try std.testing.expect((try pacer.tryAcquire(0, .prefetch, .h2d, 32 * 1024, 3000, false)) == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }
