@@ -1113,15 +1113,14 @@ pub const DeepSeek41Engine = struct {
                 return true;
             }
 
-            var batch_alphas_buf: [max_batch_slots]f32 = undefined;
-            const batch_alphas: ?[]const f32 = if (self.rn.steer != null or self.rn.act_prog != null) blk_ba: {
-                const def_a: f32 = if (self.rn.steer) |*st| st.default_alpha else if (self.rn.act_prog) |*ap| ap.default_alpha else 0.0;
+            var batch_alphas_buf: [max_batch_slots]?f32 = undefined;
+            const batch_alphas: ?[]const ?f32 = if (self.rn.steer != null or self.rn.act_prog != null) blk_ba: {
                 for (0..batch_len) |bi| {
-                    batch_alphas_buf[bi] = self.slots[batch_idxs[bi]].sampling.steer_alpha orelse def_a;
+                    batch_alphas_buf[bi] = self.slots[batch_idxs[bi]].sampling.steer_alpha;
                 }
                 break :blk_ba batch_alphas_buf[0..batch_len];
             } else null;
-            try self.rn.forwardBatchStepWithAlphas(
+            try self.rn.forwardBatchStepWithOptAlphas(
                 batch_refs[0..batch_len],
                 batch_toks[0..batch_len],
                 batch_greedy[0..batch_len],

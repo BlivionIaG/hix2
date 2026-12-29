@@ -644,12 +644,21 @@ const RingResolvePatch = struct {
     m_tokens: u32,
 };
 
+const SteerGraphPatch = struct {
+    seg_idx: u8,
+    ka_off: u32,
+    alphas_off: u32,
+    masks_off: u32,
+    is_act_prog: bool,
+};
+
 const RankDecodeGraph = struct {
     segs: [3]?aql_graph.AqlGraph = .{ null, null, null },
     seg_slot_masks: [3]u32 = .{ 0, 0, 0 },
     seg_count: u8 = 0,
     patches: std.ArrayList(DecodePatch) = std.ArrayList(DecodePatch).empty,
     ring_items: std.ArrayList(RingResolvePatch) = std.ArrayList(RingResolvePatch).empty,
+    steer_patches: std.ArrayList(SteerGraphPatch) = std.ArrayList(SteerGraphPatch).empty,
 
     fn deinit(self: *RankDecodeGraph, allocator: std.mem.Allocator) void {
         for (&self.segs) |*sg| {
@@ -662,6 +671,8 @@ const RankDecodeGraph = struct {
         self.patches = std.ArrayList(DecodePatch).empty;
         self.ring_items.deinit(allocator);
         self.ring_items = std.ArrayList(RingResolvePatch).empty;
+        self.steer_patches.deinit(allocator);
+        self.steer_patches = std.ArrayList(SteerGraphPatch).empty;
     }
 };
 
@@ -1550,6 +1561,20 @@ pub const DeepSeek41SteerRuntime = struct {
             out_ctxs[r] = try self.ranks[r].prepareStepSlices(tok_alphas, null);
         }
     }
+
+    pub fn prepareStepOptSlices(
+        self: *DeepSeek41SteerRuntime,
+        tok_alphas: []const ?f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        if (tok_alphas.len > self.host_tok_alphas.len) {
+            self.host_tok_alphas = try self.allocator.realloc(self.host_tok_alphas, tok_alphas.len);
+        }
+        for (tok_alphas, 0..) |a_opt, i| {
+            self.host_tok_alphas[i] = a_opt orelse self.default_alpha;
+        }
+        try self.prepareStepSlices(self.host_tok_alphas[0..tok_alphas.len], out_ctxs);
+    }
 };
 
 /// Per-rank Activation-Space Programming (ASP) runtime for DeepSeek-V4.1.
@@ -1698,6 +1723,20 @@ pub const DeepSeek41ActProgRuntime = struct {
         for (0..w) |r| {
             out_ctxs[r] = try self.ranks[r].prepareStepSlices(tok_alphas, null);
         }
+    }
+
+    pub fn prepareStepOptSlices(
+        self: *DeepSeek41ActProgRuntime,
+        tok_alphas: []const ?f32,
+        out_ctxs: *[abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx,
+    ) !void {
+        if (tok_alphas.len > self.host_tok_alphas.len) {
+            self.host_tok_alphas = try self.allocator.realloc(self.host_tok_alphas, tok_alphas.len);
+        }
+        for (tok_alphas, 0..) |a_opt, i| {
+            self.host_tok_alphas[i] = a_opt orelse self.default_alpha;
+        }
+        try self.prepareStepSlices(self.host_tok_alphas[0..tok_alphas.len], out_ctxs);
     }
 
     pub fn submitSite(
@@ -6430,23 +6469,33 @@ pub const Runner = struct {
         return ctx;
     }
 
+    fn prepareSteerOptSlices(self: *Runner, tok_alphas: []const ?f32) !SteerStepCtx {
+        if (self.steer == null and self.act_prog == null) return .{};
+        var ctx = SteerStepCtx{ .active = true };
+        if (self.steer) |*st| {
+            ctx.glp_active = true;
+            ctx.glp_hook = st.plan.hook_point;
+            try st.prepareStepOptSlices(tok_alphas, &ctx.glp_ctxs);
+        }
+        if (self.act_prog) |*ap| {
+            ctx.act_prog_active = true;
+            ctx.act_prog_hook = ap.hook_point;
+            try ap.prepareStepOptSlices(tok_alphas, &ctx.act_prog_ctxs);
+        }
+        return ctx;
+    }
+
     fn patchDecodeGraphSteer(self: *const Runner, dg: *DecodeParityGraph, start_pos: u32, steer_ctx: SteerStepCtx) void {
+        _ = start_pos;
         if (!steer_ctx.active) return;
         for (0..self.ranks.len) |ri| {
-            const alphas_va = steer_ctx.alphasVaForRank(ri);
-            const masks_va = steer_ctx.masksVaForRank(ri);
-            if (alphas_va == 0 and masks_va == 0) continue;
-            for (&dg.ranks[ri].segs) |*seg_opt| {
-                if (seg_opt.*) |*seg| {
-                    if (seg.patches.items.len > 0) {
-                        seg.applyPatchContext(.{
-                            .pos_per_seq = &.{start_pos},
-                            .rand_per_seq = &.{0},
-                            .glp_alphas_va = alphas_va,
-                            .glp_masks_va = masks_va,
-                        });
-                    }
-                }
+            for (dg.ranks[ri].steer_patches.items) |sp| {
+                const seg = &(dg.ranks[ri].segs[sp.seg_idx] orelse continue);
+                const hp = seg.kernarg_buf.host_ptr orelse continue;
+                const alphas_va = if (sp.is_act_prog) steer_ctx.act_prog_ctxs[ri].alphas_va else steer_ctx.glp_ctxs[ri].alphas_va;
+                const masks_va = if (sp.is_act_prog) steer_ctx.act_prog_ctxs[ri].masks_va else steer_ctx.glp_ctxs[ri].masks_va;
+                if (alphas_va != 0) writeScalar(hp, sp.ka_off + sp.alphas_off, u64, alphas_va);
+                if (masks_va != 0) writeScalar(hp, sp.ka_off + sp.masks_off, u64, masks_va);
             }
         }
     }
@@ -6463,7 +6512,6 @@ pub const Runner = struct {
         if (!steer_ctx.active) return;
         const is_sub_out = (site_kind != .post_layer);
         const dtype: glp_runtime.TensorDtype = if (is_sub_out) .f16 else .f32;
-        const capturing = (parity_graph != null);
         const l_u32: u32 = @intCast(layer);
 
         if (steer_ctx.glp_active) {
@@ -6474,13 +6522,23 @@ pub const Runner = struct {
                     .post_layer => st.isLayerActive(layer) and (st.plan.hook_point == .residual_stream_post_layer or st.plan.hook_point == .hc_fold_pre_engram),
                 };
                 if (fires) {
+                    const a_off: u32 = if (st.plan.mode.isV5())
+                        @offsetOf(abi.Hix2GlpV5Args, "tok_alphas_va")
+                    else
+                        @offsetOf(abi.Hix2GlpArgs, "tok_alphas_va");
+                    const m_off: u32 = if (st.plan.mode.isV5())
+                        @offsetOf(abi.Hix2GlpV5Args, "tok_layer_masks_va")
+                    else
+                        @offsetOf(abi.Hix2GlpArgs, "tok_layer_masks_va");
                     for (self.ranks, 0..) |*rk, ri| {
                         const x_va = if (is_sub_out) rk.delta_va else rk.res_va;
-                        const g: ?*aql_graph.AqlGraph = if (parity_graph) |pg| &(pg.ranks[ri].segs[if (ri == 0) cur_seg else 0].?) else null;
+                        const seg_idx: u8 = if (ri == 0) cur_seg else 0;
+                        // Record into per-runtime RankDecodeGraph.steer_patches so GLP and ASP
+                        // never collide on shared AqlGraph.patches slots during replay.
                         try st.ranks[ri].submitSiteEx(
                             rk.q,
-                            g,
-                            capturing,
+                            null,
+                            false,
                             steer_ctx.glp_ctxs[ri],
                             st.plan.hook_point,
                             l_u32,
@@ -6490,6 +6548,16 @@ pub const Runner = struct {
                             true,
                             is_sub_out,
                         );
+                        if (parity_graph) |pg| {
+                            const g = &(pg.ranks[ri].segs[seg_idx].?);
+                            try pg.ranks[ri].steer_patches.append(self.allocator, .{
+                                .seg_idx = seg_idx,
+                                .ka_off = g.last_ka_off,
+                                .alphas_off = a_off,
+                                .masks_off = m_off,
+                                .is_act_prog = false,
+                            });
+                        }
                     }
                 }
             }
@@ -6504,12 +6572,12 @@ pub const Runner = struct {
                 if (fires) {
                     for (self.ranks, 0..) |*rk, ri| {
                         const x_va = if (is_sub_out) rk.delta_va else rk.res_va;
-                        const g: ?*aql_graph.AqlGraph = if (parity_graph) |pg| &(pg.ranks[ri].segs[if (ri == 0) cur_seg else 0].?) else null;
+                        const seg_idx: u8 = if (ri == 0) cur_seg else 0;
                         try ap.submitSite(
                             ri,
                             rk.q,
-                            g,
-                            capturing,
+                            null,
+                            false,
                             steer_ctx.act_prog_ctxs[ri],
                             l_u32,
                             m_tokens,
@@ -6517,6 +6585,16 @@ pub const Runner = struct {
                             dtype,
                             is_sub_out,
                         );
+                        if (parity_graph) |pg| {
+                            const g = &(pg.ranks[ri].segs[seg_idx].?);
+                            try pg.ranks[ri].steer_patches.append(self.allocator, .{
+                                .seg_idx = seg_idx,
+                                .ka_off = g.last_ka_off,
+                                .alphas_off = @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va"),
+                                .masks_off = @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va"),
+                                .is_act_prog = true,
+                            });
+                        }
                     }
                 }
             }
@@ -9963,6 +10041,46 @@ pub const Runner = struct {
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
         }
+        const steer_ctx = if (tok_alphas) |ta|
+            try self.prepareSteerSlices(ta)
+        else
+            try self.prepareSteerUniform(@intCast(tokens.len), null);
+        return self.forwardBatchStepWithSteerCtx(slots, tokens, out_greedy, capture_dspark_taps, steer_ctx);
+    }
+
+    pub fn forwardBatchStepWithOptAlphas(
+        self: *Runner,
+        slots: []const BatchSlotRef,
+        tokens: []const u32,
+        out_greedy: []u32,
+        capture_dspark_taps: bool,
+        tok_alphas: ?[]const ?f32,
+    ) !void {
+        if (slots.len == 0 or slots.len != tokens.len or out_greedy.len != slots.len or
+            slots.len > self.verify_logits_cap or slots.len > self.rcfg.max_chunk)
+        {
+            return error.InvalidArgs;
+        }
+        if (slots.len == 1) {
+            const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
+            out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
+            return;
+        }
+        const steer_ctx = if (tok_alphas) |ta|
+            try self.prepareSteerOptSlices(ta)
+        else
+            try self.prepareSteerUniform(@intCast(tokens.len), null);
+        return self.forwardBatchStepWithSteerCtx(slots, tokens, out_greedy, capture_dspark_taps, steer_ctx);
+    }
+
+    fn forwardBatchStepWithSteerCtx(
+        self: *Runner,
+        slots: []const BatchSlotRef,
+        tokens: []const u32,
+        out_greedy: []u32,
+        capture_dspark_taps: bool,
+        steer_ctx: SteerStepCtx,
+    ) !void {
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
         }
@@ -9981,10 +10099,6 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
-        const steer_ctx = if (tok_alphas) |ta|
-            try self.prepareSteerSlices(ta)
-        else
-            try self.prepareSteerUniform(@intCast(tokens.len), null);
         try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
@@ -11807,4 +11921,36 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
             },
         }
     }
+
+    // 4. Patch separation: GLP and ASP replay patches keep distinct alpha/mask VAs.
+    var dg = DecodeParityGraph{};
+    dg.n_ranks = 1;
+    defer dg.deinit(alloc);
+    var ka_bytes: [256]u8 = @splat(0);
+    var seg: aql_graph.AqlGraph = undefined;
+    seg.kernarg_buf = .{ .va = 0, .size = ka_bytes.len, .handle = 0, .host_ptr = &ka_bytes, .kind = .host_pinned, .dev_idx = 0 };
+    dg.ranks[0].segs[0] = seg;
+    defer dg.ranks[0].segs[0] = null; // static stack kernarg_buf; avoid freeMem
+    try dg.ranks[0].steer_patches.append(alloc, .{
+        .seg_idx = 0,
+        .ka_off = 0,
+        .alphas_off = @offsetOf(abi.Hix2GlpArgs, "tok_alphas_va"),
+        .masks_off = @offsetOf(abi.Hix2GlpArgs, "tok_layer_masks_va"),
+        .is_act_prog = false,
+    });
+    try dg.ranks[0].steer_patches.append(alloc, .{
+        .seg_idx = 0,
+        .ka_off = 128,
+        .alphas_off = @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va"),
+        .masks_off = @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va"),
+        .is_act_prog = true,
+    });
+    var dual_ctx = SteerStepCtx{ .active = true, .glp_active = true, .act_prog_active = true };
+    dual_ctx.glp_ctxs[0] = .{ .alphas_va = 0x1111, .masks_va = 0x2222 };
+    dual_ctx.act_prog_ctxs[0] = .{ .alphas_va = 0x3333, .masks_va = 0x4444 };
+    rn.patchDecodeGraphSteer(&dg, 5, dual_ctx);
+    try std.testing.expectEqual(@as(u64, 0x1111), std.mem.readInt(u64, ka_bytes[@offsetOf(abi.Hix2GlpArgs, "tok_alphas_va")..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x2222), std.mem.readInt(u64, ka_bytes[@offsetOf(abi.Hix2GlpArgs, "tok_layer_masks_va")..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x3333), std.mem.readInt(u64, ka_bytes[128 + @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va") ..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x4444), std.mem.readInt(u64, ka_bytes[128 + @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va") ..][0..8], .little));
 }
