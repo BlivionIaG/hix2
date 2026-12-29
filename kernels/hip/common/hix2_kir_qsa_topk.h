@@ -126,7 +126,7 @@ __device__ __forceinline__ void kir_qsa_topk_sort_u32_asc_256(
 }
 
 template <uint32_t MsbBits = 11u, uint32_t CandCap = 2048u>
-__device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
+__device__ __noinline__ void kir_qsa_radix_topk_compact_u32_256(
     G_CPTR(uint32_t) scores_u32,
     uint32_t n_vis,
     uint32_t max_sel,
