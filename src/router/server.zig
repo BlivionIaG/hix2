@@ -42,19 +42,8 @@ fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_ms: u32) void {
         };
         _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.os.linux.timeval));
     } else if (comptime builtin.os.tag == .windows) {
-        const WinSock = struct {
-            const SOL_SOCKET: c_int = 0xffff;
-            const SO_RCVTIMEO: c_int = 0x1006;
-            extern "ws2_32" fn setsockopt(
-                s: @TypeOf(fd),
-                level: c_int,
-                optname: c_int,
-                optval: ?[*]const u8,
-                optlen: c_int,
-            ) callconv(.winapi) c_int;
-        };
         const ms: u32 = timeout_ms;
-        _ = WinSock.setsockopt(fd, WinSock.SOL_SOCKET, WinSock.SO_RCVTIMEO, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
+        _ = WinSock.setsockopt(@intFromPtr(fd), WinSock.SOL_SOCKET, WinSock.SO_RCVTIMEO, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
     } else {
         const tv = std.c.timeval{
             .sec = @intCast(timeout_ms / 1000),
@@ -73,19 +62,8 @@ fn setSocketWriteTimeout(stream: std.Io.net.Stream, timeout_ms: u32) void {
         };
         _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(std.os.linux.timeval));
     } else if (comptime builtin.os.tag == .windows) {
-        const WinSock = struct {
-            const SOL_SOCKET: c_int = 0xffff;
-            const SO_SNDTIMEO: c_int = 0x1005;
-            extern "ws2_32" fn setsockopt(
-                s: @TypeOf(fd),
-                level: c_int,
-                optname: c_int,
-                optval: ?[*]const u8,
-                optlen: c_int,
-            ) callconv(.winapi) c_int;
-        };
         const ms: u32 = timeout_ms;
-        _ = WinSock.setsockopt(fd, WinSock.SOL_SOCKET, WinSock.SO_SNDTIMEO, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
+        _ = WinSock.setsockopt(@intFromPtr(fd), WinSock.SOL_SOCKET, WinSock.SO_SNDTIMEO, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
     } else {
         const tv = std.c.timeval{
             .sec = @intCast(timeout_ms / 1000),
@@ -280,6 +258,245 @@ fn connectTcpHostPortTimeout(io: std.Io, host: []const u8, port: u16, timeout_ms
     return try addr.connect(io, .{ .mode = .stream });
 }
 
+const WinSock = if (builtin.os.tag == .windows) struct {
+    const AF_INET: c_int = 2;
+    const AF_INET6: c_int = 23;
+    const SOCK_STREAM: c_int = 1;
+    const IPPROTO_TCP: c_int = 6;
+    const SOL_SOCKET: c_int = 0xffff;
+    const SO_ERROR: c_int = 0x1007;
+    const SO_SNDTIMEO: c_int = 0x1005;
+    const SO_RCVTIMEO: c_int = 0x1006;
+    const SD_BOTH: c_int = 2;
+    const FIONBIO: c_long = @bitCast(@as(u32, 0x8004667e));
+    const WSAEWOULDBLOCK: c_int = 10035;
+    const INVALID_SOCKET: usize = std.math.maxInt(usize);
+
+    const FdSet = extern struct {
+        fd_count: u32,
+        fd_array: [64]usize,
+    };
+    const TimeVal = extern struct {
+        tv_sec: i32,
+        tv_usec: i32,
+    };
+    const SockAddrIn = extern struct {
+        family: u16,
+        port: u16,
+        addr: u32,
+        zero: [8]u8 = @splat(0),
+    };
+    const SockAddrIn6 = extern struct {
+        family: u16,
+        port: u16,
+        flowinfo: u32,
+        addr: [16]u8,
+        scope_id: u32,
+    };
+
+    var wsa_once: std.atomic.Value(bool) = .init(false);
+
+    extern "ws2_32" fn WSAStartup(version: u16, data: [*]u8) callconv(.winapi) c_int;
+    extern "ws2_32" fn socket(af: c_int, sock_type: c_int, protocol: c_int) callconv(.winapi) usize;
+    extern "ws2_32" fn ioctlsocket(s: usize, cmd: c_long, argp: *u32) callconv(.winapi) c_int;
+    extern "ws2_32" fn connect(s: usize, name: *const anyopaque, namelen: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn select(nfds: c_int, readfds: ?*FdSet, writefds: ?*FdSet, exceptfds: ?*FdSet, timeout: ?*const TimeVal) callconv(.winapi) c_int;
+    extern "ws2_32" fn getsockopt(s: usize, level: c_int, optname: c_int, optval: [*]u8, optlen: *c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn setsockopt(s: usize, level: c_int, optname: c_int, optval: [*]const u8, optlen: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+    extern "ws2_32" fn send(s: usize, buf: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn recv(s: usize, buf: [*]u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn shutdown(s: usize, how: c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
+
+    fn ensureInit() void {
+        if (!wsa_once.load(.acquire)) {
+            var data: [512]u8 = @splat(0);
+            _ = WSAStartup(0x0202, &data);
+            wsa_once.store(true, .release);
+        }
+    }
+
+    fn connectIpTimeout(addr: std.Io.net.IpAddress, timeout_ms: u32) !usize {
+        ensureInit();
+        const af: c_int = switch (addr) {
+            .ip4 => AF_INET,
+            .ip6 => AF_INET6,
+        };
+        const sock = socket(af, SOCK_STREAM, IPPROTO_TCP);
+        if (sock == INVALID_SOCKET) return error.ConnectFailed;
+        errdefer _ = closesocket(sock);
+
+        var nonblock: u32 = if (timeout_ms > 0) 1 else 0;
+        if (timeout_ms > 0) {
+            _ = ioctlsocket(sock, FIONBIO, &nonblock);
+        }
+        const crc = switch (addr) {
+            .ip4 => |ip4| blk: {
+                var sa = SockAddrIn{
+                    .family = @intCast(AF_INET),
+                    .port = std.mem.nativeToBig(u16, ip4.port),
+                    .addr = @bitCast(ip4.bytes),
+                };
+                break :blk connect(sock, @ptrCast(&sa), @sizeOf(SockAddrIn));
+            },
+            .ip6 => |ip6| blk: {
+                var sa = SockAddrIn6{
+                    .family = @intCast(AF_INET6),
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                };
+                break :blk connect(sock, @ptrCast(&sa), @sizeOf(SockAddrIn6));
+            },
+        };
+        if (crc != 0) {
+            if (timeout_ms == 0 or WSAGetLastError() != WSAEWOULDBLOCK) {
+                return error.ConnectFailed;
+            }
+            var write_fds = FdSet{ .fd_count = 1, .fd_array = @splat(0) };
+            var except_fds = FdSet{ .fd_count = 1, .fd_array = @splat(0) };
+            write_fds.fd_array[0] = sock;
+            except_fds.fd_array[0] = sock;
+            const tv = TimeVal{
+                .tv_sec = @intCast(timeout_ms / 1000),
+                .tv_usec = @intCast((timeout_ms % 1000) * 1000),
+            };
+            const src = select(0, null, &write_fds, &except_fds, &tv);
+            if (src <= 0) return error.ConnectTimeout;
+            if (except_fds.fd_count > 0) return error.ConnectFailed;
+            var so_err: c_int = 0;
+            var so_len: c_int = @sizeOf(c_int);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, std.mem.asBytes(&so_err).ptr, &so_len) != 0 or so_err != 0) {
+                return error.ConnectFailed;
+            }
+        }
+        if (timeout_ms > 0) {
+            nonblock = 0;
+            _ = ioctlsocket(sock, FIONBIO, &nonblock);
+        }
+        return sock;
+    }
+} else struct {};
+
+/// Cross-platform upstream TCP connection wrapper.
+/// Uses `std.Io.net.Stream` on Linux/POSIX and raw Winsock2 `SOCKET` on Windows
+/// so bounded non-blocking connect (`select`) and `SO_RCVTIMEO`/`SO_SNDTIMEO`
+/// work identically across both platforms without hitting Zig 0.17.1's `netConnectIp` TODO panic.
+const UpstreamConn = if (builtin.os.tag == .windows) struct {
+    sock: usize,
+
+    fn setTimeouts(self: @This(), read_ms: u32, write_ms: u32) void {
+        const rms: u32 = read_ms;
+        const wms: u32 = write_ms;
+        _ = WinSock.setsockopt(self.sock, WinSock.SOL_SOCKET, WinSock.SO_RCVTIMEO, std.mem.asBytes(&rms).ptr, @sizeOf(u32));
+        _ = WinSock.setsockopt(self.sock, WinSock.SOL_SOCKET, WinSock.SO_SNDTIMEO, std.mem.asBytes(&wms).ptr, @sizeOf(u32));
+    }
+
+    fn writeAll(self: @This(), _: std.Io, bytes: []const u8) !void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const chunk: c_int = @intCast(@min(bytes.len - off, @as(usize, std.math.maxInt(c_int))));
+            const n = WinSock.send(self.sock, bytes.ptr + off, chunk, 0);
+            if (n <= 0) return error.WriteFailed;
+            off += @intCast(n);
+        }
+    }
+
+    fn readSome(self: @This(), _: std.Io, buf: []u8) !usize {
+        const cap: c_int = @intCast(@min(buf.len, @as(usize, std.math.maxInt(c_int))));
+        const n = WinSock.recv(self.sock, buf.ptr, cap, 0);
+        if (n < 0) return error.ReadFailed;
+        return @intCast(n);
+    }
+
+    fn shutdownBoth(self: @This(), _: std.Io) void {
+        _ = WinSock.shutdown(self.sock, WinSock.SD_BOTH);
+    }
+
+    fn close(self: @This(), _: std.Io) void {
+        _ = WinSock.closesocket(self.sock);
+    }
+} else struct {
+    stream: std.Io.net.Stream,
+
+    fn setTimeouts(self: @This(), read_ms: u32, write_ms: u32) void {
+        setSocketReadTimeout(self.stream, read_ms);
+        setSocketWriteTimeout(self.stream, write_ms);
+    }
+
+    fn writeAll(self: @This(), io: std.Io, bytes: []const u8) !void {
+        try writeStreamAll(self.stream, io, bytes);
+    }
+
+    fn readSome(self: @This(), io: std.Io, buf: []u8) !usize {
+        return try readStreamSome(self.stream, io, buf);
+    }
+
+    fn shutdownBoth(self: @This(), io: std.Io) void {
+        self.stream.shutdown(io, .both) catch {};
+    }
+
+    fn close(self: @This(), io: std.Io) void {
+        self.stream.close(io);
+    }
+};
+
+fn connectUpstreamTimeout(
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    connect_timeout_ms: u32,
+    io_timeout_ms: u32,
+) !UpstreamConn {
+    const resolved_host = if (std.ascii.eqlIgnoreCase(host, "localhost")) "127.0.0.1" else host;
+    const conn: UpstreamConn = blk: {
+        const addr = std.Io.net.IpAddress.parse(resolved_host, port) catch {
+            const hn = try std.Io.net.HostName.init(host);
+            var qbuf: [16]std.Io.net.HostName.LookupResult = undefined;
+            var q = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&qbuf);
+            try hn.lookup(io, &q, .{ .port = port });
+            var last_err: anyerror = error.ConnectFailed;
+            while (q.getOne(io)) |item| {
+                switch (item) {
+                    .address => |cand| {
+                        if (comptime builtin.os.tag == .windows) {
+                            const s = WinSock.connectIpTimeout(cand, connect_timeout_ms) catch |err| {
+                                last_err = err;
+                                continue;
+                            };
+                            break :blk .{ .sock = s };
+                        } else {
+                            const st = (if (connect_timeout_ms > 0)
+                                connectIpWithTimeoutPosix(cand, connect_timeout_ms)
+                            else
+                                cand.connect(io, .{ .mode = .stream })) catch |err| {
+                                last_err = err;
+                                continue;
+                            };
+                            break :blk .{ .stream = st };
+                        }
+                    },
+                    .canonical_name => {},
+                }
+            } else |_| {}
+            return last_err;
+        };
+        if (comptime builtin.os.tag == .windows) {
+            break :blk .{ .sock = try WinSock.connectIpTimeout(addr, connect_timeout_ms) };
+        } else {
+            const st = if (connect_timeout_ms > 0)
+                try connectIpWithTimeoutPosix(addr, connect_timeout_ms)
+            else
+                try addr.connect(io, .{ .mode = .stream });
+            break :blk .{ .stream = st };
+        }
+    };
+    conn.setTimeouts(io_timeout_ms, io_timeout_ms);
+    return conn;
+}
+
 fn connectTcpHostPort(io: std.Io, host: []const u8, port: u16) !std.Io.net.Stream {
     return try connectTcpHostPortTimeout(io, host, port, 0);
 }
@@ -350,15 +567,17 @@ fn readFullHttpRequest(
     }
 }
 
-fn readFullHttpResponse(
-    allocator: std.mem.Allocator,
-    stream: std.Io.net.Stream,
-    io: std.Io,
-    max_body_bytes: usize,
-) !struct {
+const HttpResponseBody = struct {
     status_code: u16,
     body: []u8,
-} {
+};
+
+fn readFullHttpResponseFrom(
+    allocator: std.mem.Allocator,
+    upstream: anytype,
+    io: std.Io,
+    max_body_bytes: usize,
+) !HttpResponseBody {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     var tmp: [4096]u8 = undefined;
@@ -390,9 +609,10 @@ fn readFullHttpResponse(
             }
         }
 
-        const n = readStreamSome(stream, io, &tmp) catch |err| {
-            return err;
-        };
+        const n = if (comptime @TypeOf(upstream) == UpstreamConn)
+            upstream.readSome(io, &tmp) catch |err| return err
+        else
+            readStreamSome(upstream, io, &tmp) catch |err| return err;
         if (n == 0) break;
         if (buf.items.len > max_body_bytes + http_wire.MAX_HEADER_BYTES) return error.BodyTooLarge;
         try buf.appendSlice(allocator, tmp[0..n]);
@@ -413,6 +633,15 @@ fn readFullHttpResponse(
     const out = try allocator.dupe(u8, body_slice);
     buf.deinit(allocator);
     return .{ .status_code = pr.status_code, .body = out };
+}
+
+fn readFullHttpResponse(
+    allocator: std.mem.Allocator,
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    max_body_bytes: usize,
+) !HttpResponseBody {
+    return try readFullHttpResponseFrom(allocator, stream, io, max_body_bytes);
 }
 
 fn jsonU64Field(obj: std.json.ObjectMap, name: []const u8) ?u64 {
@@ -608,10 +837,14 @@ pub const RouterServer = struct {
         var caps = if (prev_entry) |e| e.capabilities else defaultCaps();
         var health = if (prev_entry) |e| e.health else defaultHealth();
 
-        const upstream = try connectTcpHostPortTimeout(self.io, spec.host, spec.port, self.cfg.health_poll_timeout_ms);
+        const upstream = try connectUpstreamTimeout(
+            self.io,
+            spec.host,
+            spec.port,
+            self.cfg.health_poll_timeout_ms,
+            self.cfg.health_poll_timeout_ms,
+        );
         defer upstream.close(self.io);
-        setSocketReadTimeout(upstream, self.cfg.health_poll_timeout_ms);
-        setSocketWriteTimeout(upstream, self.cfg.health_poll_timeout_ms);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port);
         defer self.allocator.free(host_hdr);
@@ -621,9 +854,9 @@ pub const RouterServer = struct {
             .{host_hdr},
         );
         defer self.allocator.free(req);
-        try writeStreamAll(upstream, self.io, req);
+        try upstream.writeAll(self.io, req);
 
-        const resp = try readFullHttpResponse(self.allocator, upstream, self.io, 1024 * 1024);
+        const resp = try readFullHttpResponseFrom(self.allocator, upstream, self.io, 1024 * 1024);
         defer self.allocator.free(resp.body);
 
         health.healthy = (resp.status_code == 200);
@@ -917,13 +1150,17 @@ pub const RouterServer = struct {
             return;
         };
 
-        const upstream = connectTcpHostPortTimeout(self.io, spec.host, spec.port, self.cfg.upstream_connect_timeout_ms) catch {
+        const upstream = connectUpstreamTimeout(
+            self.io,
+            spec.host,
+            spec.port,
+            self.cfg.upstream_connect_timeout_ms,
+            self.cfg.upstream_io_timeout_ms,
+        ) catch {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream connect failed");
             return;
         };
         defer upstream.close(self.io);
-        setSocketReadTimeout(upstream, self.cfg.upstream_io_timeout_ms);
-        setSocketWriteTimeout(upstream, self.cfg.upstream_io_timeout_ms);
 
         const host_hdr = http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port) catch return;
         defer self.allocator.free(host_hdr);
@@ -933,7 +1170,7 @@ pub const RouterServer = struct {
             .{host_hdr},
         ) catch return;
         defer self.allocator.free(req);
-        writeStreamAll(upstream, self.io, req) catch {
+        upstream.writeAll(self.io, req) catch {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream write failed");
             return;
         };
@@ -1202,10 +1439,14 @@ pub const RouterServer = struct {
         try w.writeAll("}");
         const payload = aw.written();
 
-        const upstream = try connectTcpHostPortTimeout(self.io, prefill_spec.host, prefill_spec.port, self.cfg.upstream_connect_timeout_ms);
+        const upstream = try connectUpstreamTimeout(
+            self.io,
+            prefill_spec.host,
+            prefill_spec.port,
+            self.cfg.upstream_connect_timeout_ms,
+            self.cfg.upstream_io_timeout_ms,
+        );
         defer upstream.close(self.io);
-        setSocketReadTimeout(upstream, self.cfg.upstream_io_timeout_ms);
-        setSocketWriteTimeout(upstream, self.cfg.upstream_io_timeout_ms);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, prefill_spec.host, prefill_spec.port);
         defer self.allocator.free(host_hdr);
@@ -1215,9 +1456,9 @@ pub const RouterServer = struct {
             .{ host_hdr, payload.len, payload },
         );
         defer self.allocator.free(req);
-        try writeStreamAll(upstream, self.io, req);
+        try upstream.writeAll(self.io, req);
 
-        const resp = try readFullHttpResponse(self.allocator, upstream, self.io, 1024 * 1024);
+        const resp = try readFullHttpResponseFrom(self.allocator, upstream, self.io, 1024 * 1024);
         defer self.allocator.free(resp.body);
         if (resp.status_code != 200) return error.PdPrefillFailed;
 
@@ -1244,10 +1485,14 @@ pub const RouterServer = struct {
         pd_prefill_id: ?u32,
         headers_sent: *bool,
     ) !u16 {
-        const upstream = try connectTcpHostPortTimeout(self.io, spec.host, spec.port, self.cfg.upstream_connect_timeout_ms);
+        const upstream = try connectUpstreamTimeout(
+            self.io,
+            spec.host,
+            spec.port,
+            self.cfg.upstream_connect_timeout_ms,
+            self.cfg.upstream_io_timeout_ms,
+        );
         defer upstream.close(self.io);
-        setSocketReadTimeout(upstream, self.cfg.upstream_io_timeout_ms);
-        setSocketWriteTimeout(upstream, self.cfg.upstream_io_timeout_ms);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port);
         defer self.allocator.free(host_hdr);
@@ -1266,8 +1511,8 @@ pub const RouterServer = struct {
         }
         try w.writeAll("\r\n");
 
-        try writeStreamAll(upstream, self.io, aw.written());
-        if (body.len > 0) try writeStreamAll(upstream, self.io, body);
+        try upstream.writeAll(self.io, aw.written());
+        if (body.len > 0) try upstream.writeAll(self.io, body);
 
         return try self.relayRawResponse(client, upstream, stream_requested, headers_sent);
     }
@@ -1275,7 +1520,7 @@ pub const RouterServer = struct {
     const DisconnectWatcher = struct {
         io: std.Io,
         client: std.Io.net.Stream,
-        upstream: std.Io.net.Stream,
+        upstream: UpstreamConn,
         done: std.atomic.Value(bool) = .init(false),
         aborted: std.atomic.Value(bool) = .init(false),
 
@@ -1291,14 +1536,14 @@ pub const RouterServer = struct {
                     }
                     if (!ctx.done.load(.acquire)) {
                         ctx.aborted.store(true, .release);
-                        ctx.upstream.shutdown(ctx.io, .both) catch {};
+                        ctx.upstream.shutdownBoth(ctx.io);
                     }
                     return;
                 };
                 if (n == 0) {
                     if (!ctx.done.load(.acquire)) {
                         ctx.aborted.store(true, .release);
-                        ctx.upstream.shutdown(ctx.io, .both) catch {};
+                        ctx.upstream.shutdownBoth(ctx.io);
                     }
                     return;
                 }
@@ -1309,7 +1554,7 @@ pub const RouterServer = struct {
     fn relayRawResponse(
         self: *RouterServer,
         client: std.Io.net.Stream,
-        upstream: std.Io.net.Stream,
+        upstream: UpstreamConn,
         watch_disconnect: bool,
         headers_sent: *bool,
     ) !u16 {
@@ -1341,7 +1586,7 @@ pub const RouterServer = struct {
         var parsed_opt: ?http_wire.ParsedHttpResponse = null;
 
         while (true) {
-            const n = readStreamSome(upstream, self.io, &tmp) catch |err| {
+            const n = upstream.readSome(self.io, &tmp) catch |err| {
                 if (watcher_ctx.aborted.load(.acquire)) return 0;
                 return err;
             };
@@ -1353,7 +1598,7 @@ pub const RouterServer = struct {
                     headers_sent.* = true;
                     writeStreamAll(client, self.io, head_buf.items) catch {
                         watcher_ctx.aborted.store(true, .release);
-                        upstream.shutdown(self.io, .both) catch {};
+                        upstream.shutdownBoth(self.io);
                         return pr.status_code;
                     };
                     head_buf.clearAndFree(self.allocator);
@@ -1363,7 +1608,7 @@ pub const RouterServer = struct {
             } else {
                 writeStreamAll(client, self.io, tmp[0..n]) catch {
                     watcher_ctx.aborted.store(true, .release);
-                    upstream.shutdown(self.io, .both) catch {};
+                    upstream.shutdownBoth(self.io);
                     return parsed_opt.?.status_code;
                 };
             }
