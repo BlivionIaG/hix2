@@ -100,9 +100,9 @@ template <bool InvVec = true, bool InvSmem = true, bool UseStriped = true>
 __device__ __forceinline__ bool mtp_grid_sync(uint64_t state_va) {
     const uint32_t diag_phase = s_meta.phase;
     if constexpr (UseStriped) {
-        hix2_mega_grid_sync_striped<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false>(state_va, &s_meta.step_gen, diag_phase);
+        hix2_mega_grid_sync_striped<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false, true>(state_va, &s_meta.step_gen, diag_phase);
     } else {
-        hix2_mega_grid_sync<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false>(state_va, &s_meta.step_gen, diag_phase);
+        hix2_mega_grid_sync<Hix2Qwen4MtpMegaState, InvVec, InvSmem, 0u, false, false, true>(state_va, &s_meta.step_gen, diag_phase);
     }
     return hix2_mega_sync_aborted(s_meta.step_gen);
 }

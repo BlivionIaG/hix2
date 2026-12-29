@@ -120,7 +120,7 @@ __device__ __forceinline__ void hix2_mega_record_abort(
     }
 }
 
-template <bool InvVec = true, bool InvSmem = true, bool IsIdleSync = false, bool CheckAbort = true>
+template <bool InvVec = true, bool InvSmem = true, bool IsIdleSync = false, bool CheckAbort = true, bool WallTimeout = false>
 __device__ __forceinline__ void hix2_mega_barrier_sync(
     G_PTR(uint32_t) ctr,
     G_PTR(uint32_t) gen,
@@ -146,7 +146,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
             asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
         } else {
             uint32_t spins = 0u;
-            uint64_t t0 = 0ull;
+            uint32_t t0_lo = 0u;
             while (true) {
                 const uint32_t cur_g = hix2_load_u32_glc(gen);
                 if (__builtin_expect(static_cast<int32_t>(cur_g - next_gen) >= 0, 1)) break;
@@ -158,23 +158,27 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                             break;
                         }
                         bool wall_timed_out = false;
-                        if constexpr (!IsIdleSync) {
-                            const uint64_t now = gpu_wall_clock64();
-                            if (t0 == 0ull) t0 = now;
-                            wall_timed_out = (now - t0) >= HIX2_MEGA_BARRIER_MAX_TICKS;
+                        if constexpr (WallTimeout && !IsIdleSync) {
+                            const uint32_t now_lo = static_cast<uint32_t>(gpu_wall_clock64());
+                            if (t0_lo == 0u) t0_lo = (now_lo != 0u) ? now_lo : 1u;
+                            wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
                         }
                         if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
                             const uint32_t cta = hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x)));
                             const bool allow_timeout = !IsIdleSync || (cta == 0u);
                             if (allow_timeout) {
-                                hix2_mega_record_abort(
-                                    gen,
-                                    HIX2_MEGA_ABORT_GRID,
-                                    diag_phase,
-                                    cta,
-                                    hix2_load_u32_glc(gen),
-                                    hix2_load_u32_glc(ctr),
-                                    0u);
+                                if constexpr (WallTimeout) {
+                                    hix2_mega_record_abort(
+                                        gen,
+                                        HIX2_MEGA_ABORT_GRID,
+                                        diag_phase,
+                                        cta,
+                                        hix2_load_u32_glc(gen),
+                                        hix2_load_u32_glc(ctr),
+                                        0u);
+                                } else {
+                                    hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, HIX2_MEGA_ABORT_GRID);
+                                }
                                 next_lds = next_gen | kHix2MegaAbortBit;
                                 break;
                             }
@@ -206,7 +210,8 @@ template <
     bool InvSmem = true,
     uint32_t FallbackCtas = 0u,
     bool PinSgpr = true,
-    bool IsIdleSync = false>
+    bool IsIdleSync = false,
+    bool WallTimeout = false>
 __device__ __forceinline__ void hix2_mega_grid_sync(
     uint64_t state_va,
     uint32_t* lds_step_gen,
@@ -216,7 +221,7 @@ __device__ __forceinline__ void hix2_mega_grid_sync(
     const uint32_t mega_ctas = (FallbackCtas != 0u)
         ? hix2_uniform_u32<PinSgpr>((raw_mc != 0u) ? raw_mc : FallbackCtas)
         : hix2_uniform_u32<PinSgpr>(raw_mc);
-    hix2_mega_barrier_sync<InvVec, InvSmem, IsIdleSync, true>(
+    hix2_mega_barrier_sync<InvVec, InvSmem, IsIdleSync, true, WallTimeout>(
         reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
         reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
         mega_ctas,
@@ -237,6 +242,7 @@ __device__ __forceinline__ void hix2_mega_group_sync(
         lds_group_gen);
 }
 
+template <bool WallTimeout = false>
 __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
     G_PTR(uint32_t) ctr,
     G_PTR(uint32_t) gen,
@@ -271,7 +277,7 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
         }
         if (!is_last) {
             uint32_t spins = 0u;
-            uint64_t t0 = 0ull;
+            uint32_t t0_lo = 0u;
             while (true) {
                 const uint32_t cur_g = hix2_load_u32_glc(g_gen);
                 if (__builtin_expect(static_cast<int32_t>(cur_g - next_gen) >= 0, 1)) break;
@@ -282,23 +288,29 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                         break;
                     }
                     bool wall_timed_out = false;
-                    if (!is_idle_sync) {
-                        const uint64_t now = gpu_wall_clock64();
-                        if (t0 == 0ull) t0 = now;
-                        wall_timed_out = (now - t0) >= HIX2_MEGA_BARRIER_MAX_TICKS;
+                    if constexpr (WallTimeout) {
+                        if (!is_idle_sync) {
+                            const uint32_t now_lo = static_cast<uint32_t>(gpu_wall_clock64());
+                            if (t0_lo == 0u) t0_lo = (now_lo != 0u) ? now_lo : 1u;
+                            wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
+                        }
                     }
                     if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
                         const bool allow_timeout = !is_idle_sync ||
                             (hix2_uniform_u32<false>(hix2_phase_u32(cta)) == 0u);
                         if (allow_timeout) {
-                            hix2_mega_record_abort(
-                                gen,
-                                HIX2_MEGA_ABORT_GRID,
-                                diag_phase,
-                                cta,
-                                hix2_load_u32_glc(gen),
-                                hix2_load_u32_glc(g_ctr),
-                                hix2_load_u32_glc(m_ctr));
+                            if constexpr (WallTimeout) {
+                                hix2_mega_record_abort(
+                                    gen,
+                                    HIX2_MEGA_ABORT_GRID,
+                                    diag_phase,
+                                    cta,
+                                    hix2_load_u32_glc(gen),
+                                    hix2_load_u32_glc(g_ctr),
+                                    hix2_load_u32_glc(m_ctr));
+                            } else {
+                                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, HIX2_MEGA_ABORT_GRID);
+                            }
                             aborted = true;
                             break;
                         }
@@ -323,7 +335,7 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
     return aborted;
 }
 
-template <bool InvVec = true, bool InvSmem = true, bool IsIdleSync = false>
+template <bool InvVec = true, bool InvSmem = true, bool IsIdleSync = false, bool WallTimeout = false>
 __device__ __forceinline__ void hix2_mega_barrier_sync_striped(
     G_PTR(uint32_t) ctr,
     G_PTR(uint32_t) gen,
@@ -332,7 +344,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync_striped(
     uint32_t* lds_gen,
     uint32_t diag_phase = 0xFFFFu) {
     if (__builtin_expect(n_ctas <= 96u, 1)) {
-        hix2_mega_barrier_sync<InvVec, InvSmem, IsIdleSync, true>(ctr, gen, n_ctas, lds_gen, diag_phase);
+        hix2_mega_barrier_sync<InvVec, InvSmem, IsIdleSync, true, WallTimeout>(ctr, gen, n_ctas, lds_gen, diag_phase);
         return;
     }
     const uint32_t cur_lds = *lds_gen;
@@ -342,7 +354,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync_striped(
     const uint32_t next_gen = (cur_lds & kHix2MegaGenMask) + 1u;
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
-    const bool aborted = hix2_mega_barrier_sync_striped_slow(
+    const bool aborted = hix2_mega_barrier_sync_striped_slow<WallTimeout>(
         ctr, gen, cta, n_ctas, next_gen, InvVec, InvSmem, IsIdleSync, diag_phase);
     if (static_cast<uint32_t>(threadIdx.x) == 0u) {
         *lds_gen = aborted ? (next_gen | kHix2MegaAbortBit) : next_gen;
@@ -356,7 +368,8 @@ template <
     bool InvSmem = true,
     uint32_t FallbackCtas = 0u,
     bool PinSgpr = true,
-    bool IsIdleSync = false>
+    bool IsIdleSync = false,
+    bool WallTimeout = false>
 __device__ __forceinline__ void hix2_mega_grid_sync_striped(
     uint64_t state_va,
     uint32_t* lds_step_gen,
@@ -367,7 +380,7 @@ __device__ __forceinline__ void hix2_mega_grid_sync_striped(
         ? hix2_uniform_u32<PinSgpr>((raw_mc != 0u) ? raw_mc : FallbackCtas)
         : hix2_uniform_u32<PinSgpr>(raw_mc);
     const uint32_t cta = hix2_uniform_u32<PinSgpr>(static_cast<uint32_t>(blockIdx.x));
-    hix2_mega_barrier_sync_striped<InvVec, InvSmem, IsIdleSync>(
+    hix2_mega_barrier_sync_striped<InvVec, InvSmem, IsIdleSync, WallTimeout>(
         reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
         reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
         cta,
