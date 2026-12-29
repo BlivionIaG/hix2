@@ -945,7 +945,9 @@ pub const RouterServer = struct {
             if (m.id == job.wid) {
                 m.pd_capable = res.pd_capable;
                 m.accept_prompt_cache_key = res.accept_prompt_cache_key;
-                m.reported_active_seqs = res.health.active_seqs;
+                if (res.active_seqs_reported) |reported| {
+                    m.reported_active_seqs = reported;
+                }
                 merged_health.active_seqs = @max(m.reported_active_seqs, m.local_inflight);
                 if (res.ingest_addr) |ia| {
                     if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
@@ -1019,6 +1021,9 @@ pub const RouterServer = struct {
     const HealthResult = struct {
         caps: pd_registry.WorkerCapabilities,
         health: pd_registry.WorkerHealth,
+        /// Present only when `/health` explicitly reported `"active_seqs"`, so
+        /// router-tracked `local_inflight` is never promoted into `reported_active_seqs`.
+        active_seqs_reported: ?u32 = null,
         ingest_addr: ?[]u8 = null,
         pd_capable: bool = false,
         accept_prompt_cache_key: bool = false,
@@ -1055,6 +1060,7 @@ pub const RouterServer = struct {
         defer self.allocator.free(resp.body);
 
         health.healthy = (resp.status_code == 200);
+        var active_seqs_reported: ?u32 = null;
         var ingest_addr: ?[]u8 = null;
         var pd_capable = false;
         var accept_prompt_cache_key = false;
@@ -1063,7 +1069,11 @@ pub const RouterServer = struct {
                 defer @constCast(parsed).deinit();
                 if (parsed.value == .object) {
                     const obj = parsed.value.object;
-                    if (jsonU64Field(obj, "active_seqs")) |v| health.active_seqs = @intCast(@min(v, std.math.maxInt(u32)));
+                    if (jsonU64Field(obj, "active_seqs")) |v| {
+                        const clamped: u32 = @intCast(@min(v, std.math.maxInt(u32)));
+                        health.active_seqs = clamped;
+                        active_seqs_reported = clamped;
+                    }
                     if (jsonU64Field(obj, "queued_prefill_tokens")) |v| health.queued_prefill_tokens = v;
                     if (jsonU64Field(obj, "free_kv_bytes")) |v| health.free_kv_bytes = v;
                     if (jsonF32Field(obj, "ewma_itl_p95_ms")) |v| health.ewma_itl_p95_ms = v;
@@ -1099,7 +1109,7 @@ pub const RouterServer = struct {
                 }
             } else |_| {}
         }
-        return .{ .caps = caps, .health = health, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key };
+        return .{ .caps = caps, .health = health, .active_seqs_reported = active_seqs_reported, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key };
     }
 
     const HealthPollerCtx = struct {
@@ -1271,7 +1281,7 @@ pub const RouterServer = struct {
                 self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "GET required");
                 return;
             }
-            self.handleModels(client);
+            self.handleModels(client, req.raw[0..req.parsed.header_end]);
             return;
         }
         if (std.mem.eql(u8, path, "/v1/chat/completions") or
@@ -1283,7 +1293,7 @@ pub const RouterServer = struct {
                 self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "POST required");
                 return;
             }
-            self.handleInference(client, req.parsed, req.body);
+            self.handleInference(client, req.parsed, req.raw[0..req.parsed.header_end], req.body);
             return;
         }
 
@@ -1358,7 +1368,7 @@ pub const RouterServer = struct {
         writeStreamAll(client, self.io, resp) catch {};
     }
 
-    fn handleModels(self: *RouterServer, client: std.Io.net.Stream) void {
+    fn handleModels(self: *RouterServer, client: std.Io.net.Stream, raw_req_headers: []const u8) void {
         self.mu.lockUncancelable(self.io);
         var target: ?http_wire.WorkerSpec = null;
         for (self.registry.workers.items) |w| {
@@ -1390,13 +1400,13 @@ pub const RouterServer = struct {
 
         const host_hdr = http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port) catch return;
         defer self.allocator.free(host_hdr);
-        const req = std.fmt.allocPrint(
-            self.allocator,
-            "GET /v1/models HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
-            .{host_hdr},
-        ) catch return;
-        defer self.allocator.free(req);
-        upstream.writeAll(self.io, req) catch {
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.print("GET /v1/models HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n", .{host_hdr}) catch return;
+        http_wire.writeForwardedRequestHeaders(w, raw_req_headers, false) catch return;
+        w.writeAll("\r\n") catch return;
+        upstream.writeAll(self.io, aw.written()) catch {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream write failed");
             return;
         };
@@ -1501,7 +1511,7 @@ pub const RouterServer = struct {
         }
     }
 
-    fn handleInference(self: *RouterServer, client: std.Io.net.Stream, parsed: http_wire.ParsedHttpRequest, body: []const u8) void {
+    fn handleInference(self: *RouterServer, client: std.Io.net.Stream, parsed: http_wire.ParsedHttpRequest, raw_req_headers: []const u8, body: []const u8) void {
         _ = self.stats.requests_total.fetchAdd(1, .monotonic);
         const hints = http_wire.extractPromptHints(self.allocator, body);
 
@@ -1557,7 +1567,7 @@ pub const RouterServer = struct {
                     break :blk stripped_owned orelse body;
                 } else body;
                 var headers_sent = false;
-                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, forward_body, hints.stream, null, null, &headers_sent) catch {
+                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, raw_req_headers, forward_body, hints.stream, null, null, &headers_sent) catch {
                     if (!headers_sent) {
                         self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
                     }
@@ -1582,7 +1592,7 @@ pub const RouterServer = struct {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, raw_req_headers, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
                         if (!fb_headers_sent) {
                             self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
                         }
@@ -1612,7 +1622,7 @@ pub const RouterServer = struct {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, raw_req_headers, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
                         if (!fb_headers_sent) {
                             self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
                         }
@@ -1636,6 +1646,7 @@ pub const RouterServer = struct {
                     decode_meta.spec,
                     parsed.target,
                     parsed.content_type,
+                    raw_req_headers,
                     decode_body,
                     hints.stream,
                     session_handle,
@@ -1721,6 +1732,7 @@ pub const RouterServer = struct {
         spec: http_wire.WorkerSpec,
         target: []const u8,
         content_type: []const u8,
+        raw_req_headers: []const u8,
         body: []const u8,
         stream_requested: bool,
         pd_session: ?[]const u8,
@@ -1745,6 +1757,7 @@ pub const RouterServer = struct {
             "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
             .{ target, host_hdr, content_type, body.len },
         );
+        try http_wire.writeForwardedRequestHeaders(w, raw_req_headers, true);
         if (pd_session) |sh| {
             try w.print("X-Hix2-Pd-Session: {s}\r\n", .{sh});
         }

@@ -463,6 +463,56 @@ pub fn stripPromptCacheKeyAlloc(allocator: std.mem.Allocator, body: []const u8) 
     return try aw.toOwnedSlice();
 }
 
+fn isConnectionOption(raw_headers: []const u8, name: []const u8) bool {
+    const head_end = findHeaderEnd(raw_headers) orelse return false;
+    var lines = std.mem.splitSequence(u8, raw_headers[0 .. head_end - 4], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const hname = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(hname, "connection")) continue;
+        var tokens = std.mem.splitScalar(u8, line[colon + 1 ..], ',');
+        while (tokens.next()) |tok| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, tok, " \t"), name)) return true;
+        }
+    }
+    return false;
+}
+
+/// Writes end-to-end request headers from `raw_request` to `w`, skipping
+/// hop-by-hop, Connection-nominated, and router-managed headers.
+pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, skip_content_type: bool) !void {
+    const head_end = findHeaderEnd(raw_request) orelse return;
+    var lines = std.mem.splitSequence(u8, raw_request[0 .. head_end - 4], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (name.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(name, "host") or
+            std.ascii.eqlIgnoreCase(name, "content-length") or
+            std.ascii.eqlIgnoreCase(name, "transfer-encoding") or
+            std.ascii.eqlIgnoreCase(name, "connection") or
+            std.ascii.eqlIgnoreCase(name, "keep-alive") or
+            std.ascii.eqlIgnoreCase(name, "proxy-authenticate") or
+            std.ascii.eqlIgnoreCase(name, "proxy-authorization") or
+            std.ascii.eqlIgnoreCase(name, "te") or
+            std.ascii.eqlIgnoreCase(name, "trailer") or
+            std.ascii.eqlIgnoreCase(name, "upgrade") or
+            std.ascii.eqlIgnoreCase(name, "expect") or
+            std.ascii.eqlIgnoreCase(name, "x-hix2-pd-session") or
+            std.ascii.eqlIgnoreCase(name, "x-hix2-pd-prefill-worker") or
+            (skip_content_type and std.ascii.eqlIgnoreCase(name, "content-type")) or
+            isConnectionOption(raw_request, name))
+        {
+            continue;
+        }
+        try w.print("{s}: {s}\r\n", .{ name, val });
+    }
+}
+
 /// Formats a host/port pair suitable for HTTP `Host:` headers and `host:port`
 /// addresses, bracketing IPv6 literals (e.g. `"::1", 8001` -> `"[::1]:8001"`).
 pub fn formatHostPortAlloc(allocator: std.mem.Allocator, host: []const u8, port: u16) ![]u8 {
@@ -609,4 +659,33 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     const exp_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}";
     const exp_pr = (try parseRequestHeaders(exp_req)).?;
     try std.testing.expect(exp_pr.expect_continue);
+
+    const fwd_req =
+        "POST /v1/messages HTTP/1.1\r\n" ++
+        "Host: router:8000\r\n" ++
+        "Connection: keep-alive, X-Hop-Custom\r\n" ++
+        "X-Hop-Custom: drop-me\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "Expect: 100-continue\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Content-Length: 2\r\n" ++
+        "Authorization: Bearer tok-123\r\n" ++
+        "x-api-key: sk-ant\r\n" ++
+        "anthropic-version: 2023-06-01\r\n" ++
+        "Content-Encoding: gzip\r\n" ++
+        "X-Hix2-Pd-Session: spoofed\r\n\r\n{}";
+    var fwd_aw = std.Io.Writer.Allocating.init(alloc);
+    defer fwd_aw.deinit();
+    try writeForwardedRequestHeaders(&fwd_aw.writer, fwd_req, true);
+    const fwd = fwd_aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "Authorization: Bearer tok-123\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "x-api-key: sk-ant\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "anthropic-version: 2023-06-01\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "Content-Encoding: gzip\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "Host:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "X-Hop-Custom:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "Transfer-Encoding:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "Expect:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "Content-Type:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fwd, "X-Hix2-Pd-Session:") == null);
 }
