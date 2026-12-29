@@ -270,6 +270,14 @@ pub const ParsedApiRequest = struct {
             self.tool_choice_constraint.isConstrained();
     }
 
+    /// Deterministic best-effort hash of `prompt_cache_key` for cache-affinity
+    /// observation/routing on the shared radix prefix cache.
+    pub fn promptCacheKeyHash(self: *const ParsedApiRequest) ?u64 {
+        const key = self.prompt_cache_key orelse return null;
+        if (key.len == 0) return null;
+        return std.hash.Wyhash.hash(0, key);
+    }
+
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
         self.allocator.free(self.prompt_text);
@@ -298,7 +306,7 @@ pub fn buildDecodeConstraint(
 fn parseCacheControlObject(allocator: std.mem.Allocator, val: std.json.Value) !CacheControl {
     if (val != .object) return error.InvalidJsonBody;
     const type_v = val.object.get("type") orelse return error.InvalidJsonBody;
-    if (type_v != .string or type_v.string.len == 0) return error.InvalidJsonBody;
+    if (type_v != .string or !std.mem.eql(u8, type_v.string, "ephemeral")) return error.InvalidJsonBody;
     const kind = try allocator.dupe(u8, type_v.string);
     errdefer allocator.free(kind);
     var ttl: ?[]u8 = null;
@@ -1266,22 +1274,27 @@ pub fn parseApiRequestWithOpts(
             model_name = try allocator.dupe(u8, mv.string);
         }
     }
-    const max_tok_val: ?std.json.Value = blk: {
-        if (root.get("max_output_tokens")) |mt0| {
-            if (mt0 != .null) break :blk mt0;
+    if (root.get("max_output_tokens")) |mt0| {
+        if (mt0 != .null) {
+            const parsed_i = jsonInt(mt0) orelse return error.InvalidJsonBody;
+            if (parsed_i <= 0) return error.InvalidJsonBody;
+            sampling.max_tokens = @intCast(@min(parsed_i, std.math.maxInt(u32)));
         }
-        if (root.get("max_tokens")) |mt| {
-            if (mt != .null) break :blk mt;
-        }
-        if (root.get("max_completion_tokens")) |mt2| {
-            if (mt2 != .null) break :blk mt2;
-        }
-        break :blk null;
-    };
-    if (max_tok_val) |mt| {
-        if (jsonInt(mt)) |i| if (i > 0) {
-            sampling.max_tokens = @intCast(@min(i, std.math.maxInt(u32)));
+    } else {
+        const max_tok_val: ?std.json.Value = blk: {
+            if (root.get("max_tokens")) |mt| {
+                if (mt != .null) break :blk mt;
+            }
+            if (root.get("max_completion_tokens")) |mt2| {
+                if (mt2 != .null) break :blk mt2;
+            }
+            break :blk null;
         };
+        if (max_tok_val) |mt| {
+            if (jsonInt(mt)) |i| if (i > 0) {
+                sampling.max_tokens = @intCast(@min(i, std.math.maxInt(u32)));
+            };
+        }
     }
     if (root.get("temperature")) |tv| {
         if (jsonFloat(tv)) |f| sampling.temperature = @max(f, 0.0);
@@ -4428,8 +4441,14 @@ test "Commit 1 parity: stop sequences, parallel_tool_calls, cache hints, chatml 
     try std.testing.expectEqualStrings("###", stop_arr.stop_sequences[1]);
     try std.testing.expect(!stop_arr.parallel_tool_calls);
     try std.testing.expectEqualStrings("sess-1", stop_arr.prompt_cache_key.?);
+    try std.testing.expect(stop_arr.promptCacheKeyHash() != null);
     try std.testing.expectEqualStrings("ephemeral", stop_arr.cache_control.?.kind);
     try std.testing.expectEqualStrings("5m", stop_arr.cache_control.?.ttl.?);
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", "{\"cache_control\":{\"type\":\"bogus\"},\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":0,\"input\":\"hi\"}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":-4,\"input\":\"hi\"}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":\"abc\",\"input\":\"hi\"}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"max_output_tokens\":1.5,\"input\":\"hi\"}", "q", .chatml));
     try std.testing.expectEqual(ReasoningEffort.none, stop_arr.reasoning_effort.?);
     try std.testing.expect(std.mem.endsWith(u8, stop_arr.prompt_text, "<think></think>"));
 

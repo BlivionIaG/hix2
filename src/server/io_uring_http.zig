@@ -255,10 +255,13 @@ const ConnState = struct {
     native_stream: tool_calls_mod.NativeStream = .{},
     reasoning_acc: std.ArrayList(u8) = .empty,
     responses_calls: std.ArrayList(StreamedToolCallAcc) = .empty,
+    responses_reasoning_started: bool = false,
     responses_msg_started: bool = false,
     responses_msg_output_index: usize = 0,
     responses_next_output_index: usize = 0,
     responses_seq: u32 = 0,
+    prompt_cache_key_hash: ?u64 = null,
+    cache_ephemeral: bool = false,
     stop_sequences: [][]u8 = &.{},
     stop_matcher: api.StopMatcher = .{},
     stop_triggered: bool = false,
@@ -832,7 +835,15 @@ pub const IoUringHttpServer = struct {
             c.first_tok_ns,
             prof_mod.nowMonotonicNs(),
         );
-        if (line.len > 0) std.debug.print("{s}", .{line});
+        if (line.len > 0) {
+            if (c.prompt_cache_key_hash) |kh| {
+                std.debug.print("{s} cache_key={x} ephemeral={}\n", .{ std.mem.trimEnd(u8, line, "\n"), kh, c.cache_ephemeral });
+            } else if (c.cache_ephemeral) {
+                std.debug.print("{s} ephemeral=true\n", .{std.mem.trimEnd(u8, line, "\n")});
+            } else {
+                std.debug.print("{s}", .{line});
+            }
+        }
     }
 
     fn logRequestError(self: *const IoUringHttpServer, c: *const ConnState, status_code: u16, err: anyerror) void {
@@ -1697,10 +1708,13 @@ pub const IoUringHttpServer = struct {
                 c.emit_anthropic_thinking = (req.route == .anthropic_messages) and req.emit_anthropic_thinking;
                 for (c.responses_calls.items) |*rc| rc.deinit(self.allocator);
                 c.responses_calls.clearRetainingCapacity();
+                c.responses_reasoning_started = false;
                 c.responses_msg_started = false;
                 c.responses_msg_output_index = 0;
                 c.responses_next_output_index = 0;
                 c.responses_seq = 0;
+                c.prompt_cache_key_hash = req.promptCacheKeyHash();
+                c.cache_ephemeral = req.cache_control != null;
                 c.native_stream.deinit(self.allocator);
                 c.native_stream = if (c.native_protocol) blk: {
                     var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
@@ -1929,6 +1943,12 @@ pub const IoUringHttpServer = struct {
                             try c.reasoning_acc.appendSlice(self.allocator, segment.text);
                         }
                     } else if (c.route == .responses) {
+                        if (c.stream and !c.responses_reasoning_started) {
+                            // Reserve output_index 0 for the reasoning item so subsequent message
+                            // and function_call indexes match `appendResponsesObjectJsonEx` ordering.
+                            c.responses_reasoning_started = true;
+                            c.responses_next_output_index += 1;
+                        }
                         try c.reasoning_acc.appendSlice(self.allocator, segment.text);
                     } else {
                         if (c.stream) {
@@ -6560,4 +6580,119 @@ test "IoUringHttpServer cancels non-stream /v1/completions immediately on stop s
     thr.join();
     try std.testing.expect(ctx.ok.load(.acquire));
     try std.testing.expect(mock.cancel_count.load(.acquire) >= 1);
+}
+
+test "IoUringHttpServer reserves output_index 0 for reasoning on streamed /v1/responses" {
+    const allocator = std.testing.allocator;
+    const tok_json =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<think>", "special": true},
+        \\    {"id": 1, "content": "</think>", "special": true},
+        \\    {"id": 2, "content": "<tool_call>", "special": true},
+        \\    {"id": 3, "content": "</tool_call>", "special": true}
+        \\  ],
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "<think>": 0, "</think>": 1, "<tool_call>": 2, "</tool_call>": 3,
+        \\      "plan": 4, "hi": 5,
+        \\      "\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n": 6
+        \\    },
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    var tok = try tok_mod.BpeTokenizer.loadFromSlice(allocator, tok_json);
+    defer tok.deinit();
+
+    const MockReasoningEngine = struct {
+        next_id: u64 = 1,
+        queue: std.ArrayList(backend_mod.TokenDelta) = .empty,
+
+        pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.queue.deinit(alloc);
+        }
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            const rid = self.next_id;
+            self.next_id += 1;
+            const seq = [_]u32{ 0, 4, 1, 5, 2, 6, 3 };
+            for (seq, 0..) |tid, i| {
+                try self.queue.append(std.heap.page_allocator, .{
+                    .req_id = rid,
+                    .token_id = tid,
+                    .finished = (i + 1 == seq.len),
+                    .finish_reason = "stop",
+                    .prompt_tokens = 4,
+                    .completion_tokens = i + 1,
+                });
+            }
+            return rid;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return true;
+        }
+        pub fn step(self: *@This()) !bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            const out = try alloc.dupe(backend_mod.TokenDelta, self.queue.items);
+            self.queue.clearRetainingCapacity();
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .arch = .qwen4_moe, .chat_template = .chatml, .max_seq_len = 8192 };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    var mock = MockReasoningEngine{};
+    defer mock.deinit(std.heap.page_allocator);
+    const backend = backend_mod.EngineBackend.from(MockReasoningEngine, &mock);
+    var srv = if (comptime is_linux)
+        (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, &tok, .{
+            .served_model_name = "test",
+            .chat_template = .chatml,
+        }) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated => return,
+            else => return err,
+        })
+    else
+        try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, &tok, .{
+            .served_model_name = "test",
+            .chat_template = .chatml,
+        });
+    defer srv.deinit();
+
+    const Ctx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const pa = std.heap.page_allocator;
+            const body = "{\"model\":\"test\",\"stream\":true,\"input\":\"go\",\"tools\":[{\"type\":\"function\",\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}]}";
+            const req = std.fmt.allocPrint(pa, "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
+            defer pa.free(req);
+            const resp = tcpExchange(pa, c.port, req, "event: response.completed") catch return;
+            defer pa.free(resp);
+            // Reasoning reserved output_index 0 -> message is 1, function_call is 2.
+            if (std.mem.indexOf(u8, resp, "\"output_index\":1,\"item\":{\"type\":\"message\"") == null) return;
+            if (std.mem.indexOf(u8, resp, "\"output_index\":2,\"item\":{\"type\":\"function_call\"") == null) return;
+            c.ok.store(true, .release);
+        }
+    };
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    try std.testing.expect(ctx.ok.load(.acquire));
 }
