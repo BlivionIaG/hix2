@@ -1696,8 +1696,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .per_slot_bytes = 0,
         .scratch_bytes = 0,
     };
+    const df2_init_chunk: u32 = if (q4_rdna3_tp1_1536_eligible) 768 else q4_target_chunk;
     if (want_q4_df2) {
-        try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_target_chunk, c.tp_world, df2_spec_path);
+        try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, df2_init_chunk, c.tp_world, df2_spec_path);
     }
     if (want_q4_solospec) {
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec, c.solospec_litetree, c.solospec_block);
@@ -1785,6 +1786,14 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         pre_avail,
         auto_probe_weights < eff_base_weights or (explicit_moe_mb orelse 0) > 0,
     );
+    if (want_q4_df2 and q4_auto_plan_chunk != df2_init_chunk) {
+        df2_extra = .{
+            .weights_bytes = 0,
+            .per_slot_bytes = 0,
+            .scratch_bytes = q4_steer_vram,
+        };
+        try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_auto_plan_chunk, c.tp_world, df2_spec_path);
+    }
     const eff_kv_mode: kv_conv_pager.KvCacheMode = if (opts.auto_kv_mode)
         resolveQwen4AutoKvMode(
             &pack_info.mc,
