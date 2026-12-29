@@ -310,8 +310,14 @@ __device__ __forceinline__ void softmax_topk_reg_wave32(
                     break;
                 }
             }
-            sel_ids[k] = be;
-            sel_wts[k] = bv;
+            // Use constant-index select so LLVM emits v_cndmask instead of forbidden v_movrel.
+            #pragma unroll
+            for (uint32_t kk = 0u; kk < 8u; ++kk) {
+                if (kk == k) {
+                    sel_ids[kk] = be;
+                    sel_wts[kk] = bv;
+                }
+            }
             if (k < top_k) sum_r += bv;
             if (k < alpha_k) sum_k += bv;
         }
