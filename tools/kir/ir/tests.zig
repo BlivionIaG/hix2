@@ -9,6 +9,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const emit_hip = @import("emit_hip.zig");
 const emit_metal = @import("emit_metal.zig");
+const emit_spirv = @import("emit_spirv.zig");
 const ops = @import("ops.zig");
 
 fn containsAny(haystack: []const u8, needles: []const []const u8) ?[]const u8 {
@@ -658,6 +659,195 @@ test "validator rejects wave collectives in lane-divergent control flow and acce
     }
 }
 
+test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally valid" {
+    const allocator = std.testing.allocator;
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    // Combined multi-entry-point module determinism + validation.
+    const mod_a = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(mod_a);
+    const mod_b = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(mod_b);
+    try std.testing.expectEqualSlices(u8, mod_a, mod_b);
+
+    const mod_info = try emit_spirv.validateSpirv(mod_a);
+    try std.testing.expectEqual(@as(u32, 5), mod_info.entry_points);
+    try std.testing.expect(mod_info.has_subgroup_size_32);
+    try std.testing.expect(mod_info.has_physical_storage_buffer_ext);
+    try std.testing.expect(mod_info.has_nontemporal);
+    try std.testing.expect(mod_info.has_group_non_uniform_fadd);
+    try std.testing.expect(mod_info.has_control_barrier);
+
+    // Per-kernel standalone SPIR-V modules: determinism + structural validation.
+    for (&kernels, 0..) |*k, idx| {
+        const spv_a = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_a);
+        const spv_b = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_b);
+        try std.testing.expectEqualSlices(u8, spv_a, spv_b);
+
+        const info = try emit_spirv.validateSpirv(spv_a);
+        try std.testing.expectEqual(@as(u32, 1), info.entry_points);
+        try std.testing.expect(info.has_subgroup_size_32);
+        try std.testing.expect(info.has_physical_storage_buffer_ext);
+        try std.testing.expect(info.capabilities >= 8);
+
+        if (idx == 0) {
+            // rms_norm_f16 uses WaveSum + Workgroup Barrier.
+            try std.testing.expect(info.has_group_non_uniform_fadd);
+            try std.testing.expect(info.has_control_barrier);
+        } else if (idx == 1 or idx == 3 or idx == 4) {
+            // silu_mul_f16, gated_residual_inject_f16, softcapped_swiglu_f16 use Nontemporal.
+            try std.testing.expect(info.has_nontemporal);
+        }
+    }
+}
+
+test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else, and near-max loops" {
+    const allocator = std.testing.allocator;
+
+    // 1) WaveMax + LaneShuffleXor + DLC load + i32/u32/bool casts + if/else.
+    {
+        var b = ast.Builder.init(allocator, "spv_full_probe", 64);
+        defer b.deinit();
+
+        const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+        const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+        const p_flag = try b.addParam("flag", .scalar, .bool);
+        const p_idx = try b.addParam("dyn_idx", .scalar, .i32);
+        const s_buf = try b.addLds("s_buf", .f16, 8);
+
+        const lane = try b.laneId();
+        const wave = try b.waveId();
+        const x_d = try b.declVar("x", .f32, false, try b.loadGlobal(p_in, lane, .dlc));
+        const peer_d = try b.declVar("peer", .f32, false, try b.laneShuffleXor(try b.varRef(x_d.var_id), 16));
+        const mx_d = try b.declVar("mx", .f32, false, try b.waveMax(try b.bin(.add, try b.varRef(x_d.var_id), try b.varRef(peer_d.var_id))));
+
+        const st_lds = try b.storeLds(s_buf, try b.param(p_idx), try b.varRef(mx_d.var_id));
+        const bar = try b.barrier();
+        const ld_lds = try b.declVar("lv", .f32, true, try b.loadLds(s_buf, try b.param(p_idx)));
+        const neg_upd = try b.assign(ld_lds.var_id, try b.neg(try b.cast(.f16, try b.varRef(ld_lds.var_id))));
+        const pos_upd = try b.assign(ld_lds.var_id, try b.bin(.add, try b.varRef(ld_lds.var_id), try b.cast(.f32, wave)));
+        const ifs = try b.ifStmt(try b.param(p_flag), &.{pos_upd}, &.{neg_upd});
+        const st_out = try b.storeGlobal(p_out, lane, try b.varRef(ld_lds.var_id), .nontemporal);
+
+        var k = try b.finish(&.{ x_d.stmt_id, peer_d.stmt_id, mx_d.stmt_id, st_lds, bar, ld_lds.stmt_id, ifs, st_out });
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(info.has_nontemporal);
+        try std.testing.expect(info.has_group_non_uniform_fmax);
+        try std.testing.expect(info.has_group_non_uniform_shuffle_xor);
+        try std.testing.expect(info.has_control_barrier);
+    }
+
+    // 2) Zero-param kernel with u32 and i32 loops near max bounds.
+    {
+        var b = ast.Builder.init(allocator, "spv_loop_bounds", 32);
+        defer b.deinit();
+        const iv_u = try b.addLoopIterVar("i", .u32);
+        const lp_u = try b.loop(iv_u, try b.constU32(0), try b.constU32(0xffff_fff0), try b.constU32(0x1000_0000), &.{});
+        const iv_i = try b.addLoopIterVar("j", .i32);
+        const lp_i = try b.loop(iv_i, try b.constI32(std.math.maxInt(i32) - 10), try b.constI32(std.math.maxInt(i32)), try b.constI32(16), &.{});
+        var k = try b.finish(&.{ lp_u, lp_i });
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expectEqual(@as(u32, 1), info.entry_points);
+        try std.testing.expect(info.has_subgroup_size_32);
+    }
+}
+
+test "built-in SPIR-V validator rejects corrupted headers and truncated modules" {
+    const allocator = std.testing.allocator;
+    var k = try ops.buildSiluMulF16(allocator);
+    defer k.deinit(allocator);
+
+    const valid = try emit_spirv.emitKernel(&k, allocator);
+    defer allocator.free(valid);
+    _ = try emit_spirv.validateSpirv(valid);
+
+    // Bad magic.
+    const bad_magic = try allocator.dupe(u8, valid);
+    defer allocator.free(bad_magic);
+    std.mem.writeInt(u32, bad_magic[0..4], 0xDEADBEEF, .little);
+    try std.testing.expectError(error.InvalidMagic, emit_spirv.validateSpirv(bad_magic));
+
+    // Bad version (1.5 instead of 1.6).
+    const bad_ver = try allocator.dupe(u8, valid);
+    defer allocator.free(bad_ver);
+    std.mem.writeInt(u32, bad_ver[4..8], 0x00010500, .little);
+    try std.testing.expectError(error.InvalidVersion, emit_spirv.validateSpirv(bad_ver));
+
+    // Truncated bytes (not word-aligned).
+    try std.testing.expectError(error.InvalidLength, emit_spirv.validateSpirv(valid[0 .. valid.len - 2]));
+
+    // Bad bound (0).
+    const bad_bound = try allocator.dupe(u8, valid);
+    defer allocator.free(bad_bound);
+    std.mem.writeInt(u32, bad_bound[12..16], 0, .little);
+    try std.testing.expectError(error.InvalidBound, emit_spirv.validateSpirv(bad_bound));
+}
+
+test "standalone HIP export is self-contained, deterministic, and matches default kernel bodies" {
+    const allocator = std.testing.allocator;
+    var kernels = try ops.buildAllSharedOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    const def_a = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(def_a);
+    const def_b = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = false }, allocator);
+    defer allocator.free(def_b);
+    try std.testing.expectEqualStrings(def_a, def_b);
+
+    const sa_a = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(sa_a);
+    const sa_b = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true }, allocator);
+    defer allocator.free(sa_b);
+    try std.testing.expectEqualStrings(sa_a, sa_b);
+
+    // Zero external hix2_kir_*.h includes and zero forbidden constructs.
+    const forbidden = [_][]const u8{
+        "#include \"hix2_kir_",
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(sa_a, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in standalone HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+
+    // Required standalone Wave32 helpers present.
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "#include <hip/hip_runtime.h>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "namespace hix2_kir") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "wave_sum_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "wave_max_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "shfl_xor_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "f16_bits_to_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "f32_to_f16_bits_rn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "store_nt_u16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "store_nt_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "G_CPTR(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "G_PTR(") != null);
+
+    // Every emitted kernel body in standalone mode matches default emitModule byte-for-byte.
+    const marker_def = "} // namespace hix2_kir_ir\n\n";
+    const def_idx = std.mem.indexOf(u8, def_a, marker_def) orelse return error.TestUnexpectedResult;
+    const sa_idx = std.mem.indexOf(u8, sa_a, marker_def) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(def_a[def_idx..], sa_a[sa_idx..]);
+}
+
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
     const allocator = std.testing.allocator;
     const dump_dir = std.c.getenv("KIR_IR_DUMP_DIR") orelse return;
@@ -668,8 +858,12 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
 
     const hip = try emit_hip.emitModule(&kernels, allocator);
     defer allocator.free(hip);
+    const hip_sa = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa);
     const msl = try emit_metal.emitModule(&kernels, allocator);
     defer allocator.free(msl);
+    const spv = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(spv);
 
     var io = std.Io.Threaded.init(allocator, .{});
     defer io.deinit();
@@ -677,5 +871,15 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
     defer dir.close(io.io());
 
     try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.hip.h", .data = hip });
+    try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.standalone.hip.h", .data = hip_sa });
     try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.metal", .data = msl });
+    try dir.writeFile(io.io(), .{ .sub_path = "shared_ops.spv", .data = spv });
+
+    for (&kernels) |*k| {
+        const k_spv = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(k_spv);
+        const fname = try std.fmt.allocPrint(allocator, "{s}.spv", .{k.name});
+        defer allocator.free(fname);
+        try dir.writeFile(io.io(), .{ .sub_path = fname, .data = k_spv });
+    }
 }
