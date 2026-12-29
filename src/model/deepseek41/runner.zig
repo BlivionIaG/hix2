@@ -1613,8 +1613,8 @@ pub const DeepSeek41ActProgRuntime = struct {
         else
             mc.hidden_size;
         if (prog.hidden_size != expected_d) return error.ActProgInvalidHiddenSize;
-        if (!is_single_row_hook and (prog.stream_conv == .mean or prog.stream_conv == .per_stream)) {
-            if (@max(@as(u32, 1), prog.hc_count) != eff_hc) return error.ActProgInvalidHiddenSize;
+        if (!is_single_row_hook and @max(@as(u32, 1), prog.hc_count) != eff_hc) {
+            return error.ActProgInvalidHiddenSize;
         }
         try glp.validateActProg(prog.insts, prog.vecs, prog.n_vecs, prog.hidden_size);
     }
@@ -12061,6 +12061,10 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     bad_prog.hidden_size = 4;
     bad_prog.hc_count = 2; // mismatched hc_count
     try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer));
+    bad_prog.stream_conv = .single;
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer));
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram));
+    bad_prog.stream_conv = .mean;
     bad_prog.hc_count = 4;
     try DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram);
     bad_prog.stream_conv = .concat;
