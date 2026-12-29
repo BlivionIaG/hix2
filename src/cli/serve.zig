@@ -1426,8 +1426,12 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
             @as(u64, st_qsa) *| ((@as(u64, q4_max_seqs) *| @as(u64, q4_num_blocks_per_seq) *| 4) +| 128 +| 256) +| 16384
         else
             0;
+        const st_mtp_extra: qwen4_runner.weights.MtpVramExtra = if (want_pp_mtp and st.has_head)
+            try qwen4_runner.weights.computeMtpVramExtra(&pack_info.mc, q4_max_seq, q4_chunk, eff_kv_mode, tp_w)
+        else
+            .{ .per_slot_bytes = 0, .scratch_bytes = 0 };
         const st_mtp_verify_bytes: u64 = if (want_pp_mtp)
-            (st_non_kv_per_slot *| 7) +| (if (st.has_head) qwen4_runner.weights.computeMtpVramExtra(&pack_info.mc, q4_max_seq, q4_chunk, q4_max_seqs, eff_kv_mode, tp_w).scratch_bytes +| qwen4_runner.weights.computeMtpVramExtra(&pack_info.mc, q4_max_seq, q4_chunk, q4_max_seqs, eff_kv_mode, tp_w).per_slot_bytes *| q4_max_seqs else 0)
+            (st_non_kv_per_slot *| 7) +| st_mtp_extra.scratch_bytes +| (st_mtp_extra.per_slot_bytes *| q4_max_seqs)
         else
             0;
         const st_scratch = qwen4_types.computeScratchVramBytesTpForPle(&pack_info.mc, @intCast(q4_max_seq), @intCast(q4_chunk), q4_max_seqs, tp_w, false, st_ple) +| st_kv_meta_bytes +| st_mtp_verify_bytes;
