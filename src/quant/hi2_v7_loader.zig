@@ -1079,9 +1079,16 @@ pub fn launchMatmulWithScratch(
             grid = .{ (mat.rows + 63) / 64, (mc + 63) / 64, 1 };
             block = .{ 256, 1, 1 };
         } else if (p8_fast_ok and mc == 1 and (k.gemv_plain8_sk8_m1 != null or k.gemv_plain8_sk4_m1 != null or k.gemv_plain8_u4_m1 != null)) {
+            const simd_cnt = device.simdCount(k.dev_idx);
+            const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+            const grid_x: u32 = mat.rows / 16;
+            const prefer_sk4_m1 = (k.gemv_plain8_sk4_m1 != null) and (grid_x >= cu_count * 3);
             if (mat.rows >= 32768 and k.gemv_plain8_u4_m1 != null) {
                 kd = k.gemv_plain8_u4_m1.?;
                 block = .{ 32, 1, 1 };
+            } else if (prefer_sk4_m1) {
+                kd = k.gemv_plain8_sk4_m1.?;
+                block = .{ 128, 1, 1 };
             } else if (mat.cols >= 512 and k.gemv_plain8_sk8_m1 != null) {
                 kd = k.gemv_plain8_sk8_m1.?;
                 block = .{ 256, 1, 1 };
