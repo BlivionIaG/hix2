@@ -3330,19 +3330,30 @@ pub const WaveFOffloadCoordinator = WaveFOffloadCoordinatorType(
 
 test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> cacheless KV" {
     const Coord = WaveFOffloadCoordinatorType(4, 32, 4, 4);
-    const budget = try computeRankExpertBudget(.{
-        .num_layers = 4,
-        .total_experts = 32,
+    const MiB: u64 = 1024 * 1024;
+    const budget = RankExpertBudget{
         .tp_world = 1,
-        .expert_page_bytes = 1024 * 1024,
-        .total_vram_bytes = 96 * 1024 * 1024,
-        .kfd_safety_reserve_bytes = 16 * 1024 * 1024,
-        .globals_bytes = 8 * 1024 * 1024,
-        .prefill_scratch_bytes = 28 * 1024 * 1024,
-        .decode_scratch_bytes = 4 * 1024 * 1024,
-        .decode_stage_reserve_slots = 4,
-        .max_dynamic_slots_per_layer = 4,
-    });
+        .ep_world = 1,
+        .num_layers = 4,
+        .experts_per_rank = 32,
+        .expert_page_bytes = 1 * MiB,
+        .usable_vram_bytes = 256 * MiB,
+        .fixed_non_expert_bytes = 8 * MiB,
+        .prefill_reserved_bytes = 24 * MiB,
+        .decode_reserved_bytes = 12 * MiB,
+        .reclaimable_prefill_bytes = 12 * MiB,
+        .decode_stage_reserve_bytes = 4 * MiB,
+        .static_slots_per_layer = 4,
+        .static_vram_bytes = 16 * MiB,
+        .dynamic_slots_per_layer = 4,
+        .dynamic_vram_bytes = 16 * MiB,
+        .ram_experts_per_layer = 28,
+        .ram_pool_bytes = 112 * MiB,
+        .prefill_headroom_bytes = 216 * MiB,
+        .decode_headroom_bytes = 208 * MiB,
+        .fully_resident = false,
+    };
+    try std.testing.expect(budget.kfdSafe());
     try std.testing.expect(budget.dynamic_slots_per_layer > 0);
 
     var coord: Coord = undefined;
@@ -3351,8 +3362,8 @@ test "WaveFOffloadCoordinator cooperates across prefill -> decode -> mixed -> ca
         budget,
         .{},
         .{
-            .total_vram_bytes = 96 * 1024 * 1024,
-            .safety_reserve_bytes = 16 * 1024 * 1024,
+            .total_vram_bytes = 256 * MiB,
+            .safety_reserve_bytes = 16 * MiB,
         },
     );
     coord.ctrl.setStaticExpert(0, 0, true);

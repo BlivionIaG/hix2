@@ -7591,7 +7591,12 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     const w13s: [n_layers][]const u8 = @splat(w13);
     const w2s: [n_layers][]const u8 = @splat(w2);
 
-    var pager = try MoeExpertPager.initFromBlobs(allocator, null, null, &w13s, &w2s, .{
+    var mock = TestMockEpHal{ .allocator = allocator, .sdma_ok = false };
+    defer mock.deinit();
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &TestMockEpHal.vtable };
+    const qc = hal.QueueHandle{ .dev_idx = 0, .idx = 1 };
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, dev, qc, &w13s, &w2s, .{
         .vram_slots_per_layer = 2,
         .min_slots_per_layer = 2,
         .shared_vram_slab = false,
@@ -7600,6 +7605,9 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     defer pager.deinit();
     try std.testing.expect(!pager.isResidentFastPath());
 
+    // Load experts 0 and 1 into VRAM so the route mixes GPU-resident and RAM-cold items.
+    try pager.prepareLayerExperts(0, &.{ 0, 1 }, qc);
+
     // Verify HybridDeque places VRAM-resident experts at head (GPU) and RAM-cold at tail (CPU).
     var dq = hybrid_deque.DefaultHybridDeque.init(true);
     const part = try pager.partitionHybridRouteWithDeque(0, &.{ 0, 1, 6, 7 }, &.{ 0.4, 0.3, 0.2, 0.1 }, &dq);
@@ -7607,6 +7615,8 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     try std.testing.expect(part.n_gpu >= 1);
     const head_claim = dq.tryClaimHead().?;
     try std.testing.expect(head_claim.item.vram_resident or !head_claim.item.host_resident);
+    const tail_claim = dq.tryClaimTail().?;
+    try std.testing.expect(!tail_claim.item.vram_resident and tail_claim.item.host_resident);
 
     // Wire coordinator with PciePacer + SdmaPriorityArbiter phase alignment.
     const Coord = moe_prefetch_policy.WaveFOffloadCoordinatorType(n_layers, n_exp, 4, 4);
