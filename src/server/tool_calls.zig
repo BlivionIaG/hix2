@@ -1526,6 +1526,7 @@ pub const NativeStream = struct {
     inc_call_idx: usize = 0,
     inc_param_count: usize = 0,
     inc_val_started: bool = false,
+    inc_param_streaming_str: bool = false,
     inc_m5_depth: usize = 0,
     inc_m5_in_str: bool = false,
     inc_m5_esc: bool = false,
@@ -1702,10 +1703,11 @@ pub const NativeStream = struct {
                         defer hdr.deinit(allocator);
                         if (self.inc_param_count > 0) try hdr.append(allocator, ',');
                         try appendJsonString(allocator, &hdr, p_name, false);
-                        try hdr.appendSlice(allocator, ":\"");
+                        try hdr.append(allocator, ':');
                         self.inc_param_count += 1;
                         self.inc_val_started = false;
-                        self.inc_open_str = true;
+                        self.inc_param_streaming_str = false;
+                        self.inc_open_str = false;
                         try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, hdr.items);
                         self.inc_phase = .in_param_val;
                         continue;
@@ -1725,6 +1727,53 @@ pub const NativeStream = struct {
                     }
                     const rem = raw[self.inc_cursor..];
                     if (rem.len == 0) return;
+                    if (!self.inc_param_streaming_str) {
+                        if (std.mem.indexOf(u8, rem, qwen_param_close)) |ci| {
+                            var val = rem[0..ci];
+                            if (val.len > 0 and val[val.len - 1] == '\n') val = val[0 .. val.len - 1];
+                            var frag = std.ArrayList(u8).empty;
+                            defer frag.deinit(allocator);
+                            try appendTypedJsonParam(allocator, &frag, val, false);
+                            try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
+                            self.inc_open_str = false;
+                            self.inc_cursor += ci + qwen_param_close.len;
+                            self.inc_phase = .in_func;
+                            continue;
+                        }
+                        if (final) {
+                            var frag = std.ArrayList(u8).empty;
+                            defer frag.deinit(allocator);
+                            try appendTypedJsonParam(allocator, &frag, rem, false);
+                            try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
+                            self.inc_open_str = false;
+                            self.inc_cursor = raw.len;
+                            return;
+                        }
+                        // Decide whether this parameter can be a typed JSON value (`{`, `[`, `"`, number, bool, null).
+                        // If not, immediately open a JSON string and stream chunks incrementally.
+                        const trimmed_left = std.mem.trimStart(u8, rem, " \t\r\n");
+                        if (trimmed_left.len == 0) return;
+                        const c0 = trimmed_left[0];
+                        // Ignore a trailing newline or partial `</parameter>` opener when testing keywords.
+                        const kw_end = std.mem.indexOfAny(u8, trimmed_left, "\r\n<") orelse trimmed_left.len;
+                        const kw_slice = std.mem.trimEnd(u8, trimmed_left[0..kw_end], " \t");
+                        const kw_has_more = (kw_end < trimmed_left.len and trimmed_left[kw_end] != '<' and
+                            std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n").len > 0 and
+                            !std.mem.startsWith(u8, qwen_param_close, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n")) and
+                            !std.mem.startsWith(u8, std.mem.trimStart(u8, trimmed_left[kw_end..], " \t\r\n"), qwen_param_close));
+                        const could_be_json_val = switch (c0) {
+                            '{', '[', '"', '-', '0'...'9' => true,
+                            't' => !kw_has_more and (std.mem.startsWith(u8, "true", kw_slice) or std.mem.eql(u8, kw_slice, "true")),
+                            'f' => !kw_has_more and (std.mem.startsWith(u8, "false", kw_slice) or std.mem.eql(u8, kw_slice, "false")),
+                            'n' => !kw_has_more and (std.mem.startsWith(u8, "null", kw_slice) or std.mem.eql(u8, kw_slice, "null")),
+                            else => false,
+                        };
+                        if (could_be_json_val) return;
+                        // Definitely a plain string: emit opening quote and fall through to streaming escape loop.
+                        self.inc_param_streaming_str = true;
+                        self.inc_open_str = true;
+                        try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, "\"");
+                    }
                     if (std.mem.indexOf(u8, rem, qwen_param_close)) |ci| {
                         var val = rem[0..ci];
                         if (val.len > 0 and val[val.len - 1] == '\n') val = val[0 .. val.len - 1];
@@ -1734,6 +1783,7 @@ pub const NativeStream = struct {
                         try frag.append(allocator, '"');
                         try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
                         self.inc_open_str = false;
+                        self.inc_param_streaming_str = false;
                         self.inc_cursor += ci + qwen_param_close.len;
                         self.inc_phase = .in_func;
                         continue;
@@ -1745,6 +1795,7 @@ pub const NativeStream = struct {
                         try frag.append(allocator, '"');
                         try pushToolDelta(allocator, deltas, self.inc_call_idx, null, null, frag.items);
                         self.inc_open_str = false;
+                        self.inc_param_streaming_str = false;
                         self.inc_cursor = raw.len;
                         return;
                     }
@@ -2804,4 +2855,54 @@ test "Commit 5: Hy4.1 native :opensource template parsing and streaming round-tr
     try std.testing.expectEqualStrings("{\"command\":\"uname -a\",\"timeout\":30}", res.calls[0].arguments);
     try std.testing.expectEqualStrings("read", res.calls[1].name);
     try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\"}", res.calls[1].arguments);
+}
+
+test "streamed Qwen XML arguments preserve typed JSON values matching appendTypedJsonParam" {
+    const allocator = std.testing.allocator;
+    const raw =
+        "<tool_call>\n<function=deploy>\n" ++
+        "<parameter=count>\n42\n</parameter>\n" ++
+        "<parameter=flag>\ntrue\n</parameter>\n" ++
+        "<parameter=empty>\nnull\n</parameter>\n" ++
+        "<parameter=obj>\n{\"a\":1}\n</parameter>\n" ++
+        "<parameter=arr>\n[1,2]\n</parameter>\n" ++
+        "<parameter=text>\nsrc/main.zig\n</parameter>\n" ++
+        "<parameter=word>\ntrue story\n</parameter>\n" ++
+        "</function>\n</tool_call>";
+
+    var ns = NativeStream.init(allocator, .chatml, true, "", false);
+    defer ns.deinit(allocator);
+    ns.stream_tool_deltas = true;
+
+    var args_acc = std.ArrayList(u8).empty;
+    defer args_acc.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < raw.len) : (pos += 5) {
+        const end = @min(pos + 5, raw.len);
+        var segs = try ns.push(allocator, 91, raw[pos..end]);
+        defer segs.deinit(allocator);
+        for (segs.tool_deltas) |td| try args_acc.appendSlice(allocator, td.arguments_delta);
+    }
+    var fin = try ns.finish(allocator, 91);
+    defer {
+        fin.segments.deinit(allocator);
+        for (fin.calls) |*c| c.deinit(allocator);
+        allocator.free(fin.calls);
+    }
+    for (fin.segments.tool_deltas) |td| try args_acc.appendSlice(allocator, td.arguments_delta);
+
+    try std.testing.expectEqualStrings(
+        "{\"count\":42,\"flag\":true,\"empty\":null,\"obj\":{\"a\":1},\"arr\":[1,2],\"text\":\"src/main.zig\",\"word\":\"true story\"}",
+        args_acc.items,
+    );
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, args_acc.items, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 42), o.get("count").?.integer);
+    try std.testing.expect(o.get("flag").?.bool);
+    try std.testing.expect(o.get("empty").? == .null);
+    try std.testing.expectEqual(@as(i64, 1), o.get("obj").?.object.get("a").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), o.get("arr").?.array.items.len);
+    try std.testing.expectEqualStrings("src/main.zig", o.get("text").?.string);
+    try std.testing.expectEqualStrings("true story", o.get("word").?.string);
 }

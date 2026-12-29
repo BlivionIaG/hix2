@@ -206,6 +206,7 @@ const EngineEvent = union(enum) {
 const StreamedToolCallAcc = struct {
     id: []u8 = &.{},
     name: []u8 = &.{},
+    output_index: usize = 0,
     args: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *StreamedToolCallAcc, alloc: std.mem.Allocator) void {
@@ -255,6 +256,7 @@ const ConnState = struct {
     reasoning_acc: std.ArrayList(u8) = .empty,
     responses_calls: std.ArrayList(StreamedToolCallAcc) = .empty,
     responses_msg_started: bool = false,
+    responses_msg_output_index: usize = 0,
     stop_sequences: [][]u8 = &.{},
     stop_matcher: api.StopMatcher = .{},
     stop_triggered: bool = false,
@@ -1694,6 +1696,7 @@ pub const IoUringHttpServer = struct {
                 for (c.responses_calls.items) |*rc| rc.deinit(self.allocator);
                 c.responses_calls.clearRetainingCapacity();
                 c.responses_msg_started = false;
+                c.responses_msg_output_index = 0;
                 c.native_stream.deinit(self.allocator);
                 c.native_stream = if (c.native_protocol) blk: {
                     var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
@@ -1930,17 +1933,18 @@ pub const IoUringHttpServer = struct {
                             try self.emitAnthropicStreamSegment(c, .content, segment.text);
                         } else if (c.route == .responses) {
                             if (!c.responses_msg_started) {
-                                try appendHttpChunkWith(self.allocator, &c.tx_pending, c.req_id, struct {
-                                    fn run(rid: u64, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-                                        try api.appendResponsesSseMessageItemAdded(alloc, out, rid, 0);
+                                c.responses_msg_output_index = if (c.reasoning_acc.items.len > 0) 1 else 0;
+                                try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, c.responses_msg_output_index }, struct {
+                                    fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                        try api.appendResponsesSseMessageItemAdded(alloc, out, ctx[0], ctx[1]);
                                     }
                                 }.run);
                                 c.responses_msg_started = true;
                             }
                             try c.stream_text_acc.appendSlice(self.allocator, segment.text);
-                            try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, segment.text }, struct {
+                            try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, c.responses_msg_output_index, segment.text }, struct {
                                 fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-                                    try api.appendResponsesSseTextDelta(alloc, out, ctx[0], 0, ctx[1]);
+                                    try api.appendResponsesSseTextDelta(alloc, out, ctx[0], ctx[1], ctx[2]);
                                 }
                             }.run);
                         } else {
@@ -1984,11 +1988,14 @@ pub const IoUringHttpServer = struct {
                 }
                 var rc = &c.responses_calls.items[td.index];
                 if (td.id.len > 0) {
+                    // Match `appendResponsesObjectJson` output ordering: [reasoning], [message], function_calls...
+                    const base_idx: usize = @as(usize, @intFromBool(c.reasoning_acc.items.len > 0)) + @as(usize, @intFromBool(c.responses_msg_started));
+                    rc.output_index = base_idx + td.index;
                     if (rc.id.len > 0) self.allocator.free(rc.id);
                     rc.id = try self.allocator.dupe(u8, td.id);
                     if (rc.name.len > 0) self.allocator.free(rc.name);
                     rc.name = try self.allocator.dupe(u8, td.name);
-                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, td.index, rc.id, rc.name }, struct {
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, rc.output_index, rc.id, rc.name }, struct {
                         fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
                             try api.appendResponsesSseOutputItemAdded(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3]);
                         }
@@ -1996,7 +2003,7 @@ pub const IoUringHttpServer = struct {
                 }
                 if (td.arguments_delta.len > 0) {
                     try rc.args.appendSlice(self.allocator, td.arguments_delta);
-                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, td.index, td.arguments_delta }, struct {
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, rc.output_index, td.arguments_delta }, struct {
                         fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
                             try api.appendResponsesSseFunctionArgsDelta(alloc, out, ctx[0], ctx[1], ctx[2]);
                         }
@@ -6273,12 +6280,16 @@ test "IoUringHttpServer preserves streamed Responses tool calls and enforces par
             defer pa.free(req1);
             const r1 = tcpExchange(pa, c.port, req1, "event: response.completed") catch return;
             defer pa.free(r1);
-            const msg_added_pos = std.mem.indexOf(u8, r1, "\"item\":{\"type\":\"message\",\"id\":\"msg_hix2_") orelse return;
+            const msg_added_pos = std.mem.indexOf(u8, r1, "\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_hix2_") orelse return;
             const txt_delta_pos = std.mem.indexOf(u8, r1, "\"type\":\"response.output_text.delta\",\"item_id\":\"msg_hix2_") orelse return;
             if (msg_added_pos >= txt_delta_pos) return;
-            const added_pos = std.mem.indexOf(u8, r1, "\"item\":{\"type\":\"function_call\"") orelse return;
+            const added_pos = std.mem.indexOf(u8, r1, "\"output_index\":1,\"item\":{\"type\":\"function_call\"") orelse return;
             const delta_pos = std.mem.indexOf(u8, r1, "event: response.function_call_arguments.delta") orelse return;
             if (added_pos >= delta_pos) return;
+            if (std.mem.indexOf(u8, r1, "\"output_index\":2,\"item\":{\"type\":\"function_call\"") == null) return;
+            if (std.mem.indexOf(u8, r1, "\"type\":\"response.function_call_arguments.delta\"") == null) return;
+            if (std.mem.indexOf(u8, r1, "\"output_index\":1,\"delta\":") == null) return;
+            if (std.mem.indexOf(u8, r1, "\"output_index\":2,\"delta\":") == null) return;
             if (std.mem.indexOf(u8, r1, "\"name\":\"bash\"") == null) return;
             if (std.mem.indexOf(u8, r1, "\"name\":\"read\"") == null) return;
             const comp_pos = std.mem.indexOf(u8, r1, "event: response.completed\ndata: ") orelse return;
