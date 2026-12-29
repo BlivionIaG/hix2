@@ -7605,8 +7605,10 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     defer pager.deinit();
     try std.testing.expect(!pager.isResidentFastPath());
 
-    // Load experts 0 and 1 into VRAM so the route mixes GPU-resident and RAM-cold items.
-    try pager.prepareLayerExperts(0, &.{ 0, 1 }, qc);
+    // Load experts 0 and 1 into VRAM (host-synced) so the route mixes GPU-resident and RAM-cold items.
+    try pager.prepareLayerExperts(0, &.{ 0, 1 }, null);
+    pager.pollLayerCompletions(0);
+    pager.unpinLayer(0);
 
     // Verify HybridDeque places VRAM-resident experts at head (GPU) and RAM-cold at tail (CPU).
     var dq = hybrid_deque.DefaultHybridDeque.init(true);
