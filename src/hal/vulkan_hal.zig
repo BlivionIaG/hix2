@@ -1389,6 +1389,10 @@ const QueueState = struct {
     vk_queue: VkQueue = null,
     cmd_pool: VkCommandPool = VK_NULL_HANDLE,
     cmd_buf: VkCommandBuffer = null,
+    cmd_bufs: [COMPUTE_CMD_RING]VkCommandBuffer = @splat(null),
+    cmd_vals: [COMPUTE_CMD_RING]u64 = @splat(0),
+    active_slot: usize = 0,
+    cmd_next_slot: usize = 0,
     recording: bool = false,
     pending_ops: u32 = 0,
     needs_barrier: bool = false,
@@ -1411,6 +1415,7 @@ const PipelineEntry = struct {
 };
 
 const TRANSFER_CMD_RING: usize = 4;
+const COMPUTE_CMD_RING: usize = 4;
 
 const DeviceState = struct {
     active: bool = false,
@@ -1993,12 +1998,12 @@ pub const VulkanHal = struct {
             .dev_idx = dev,
             .gpu_id = c.device_id,
             .drm_render_minor = 0,
-            .simd_count = 64,
+            .simd_count = 0,
             .gfx_target = hal.VULKAN_GFX_TARGET,
             .location_id = dev,
             .vram_bytes = c.vram_bytes,
-            .simd_per_cu = 2,
-            .max_waves_per_simd = 16,
+            .simd_per_cu = 0,
+            .max_waves_per_simd = 0,
             .lds_size_bytes = c.max_compute_shared_mem_size,
             .wave_size = effectiveWaveSize(c),
         };
@@ -2313,10 +2318,10 @@ pub const VulkanHal = struct {
         const cb_ai: VkCommandBufferAllocateInfo = .{
             .commandPool = pool,
             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
+            .commandBufferCount = COMPUTE_CMD_RING,
         };
-        var cb: VkCommandBuffer = null;
-        const cres = ds.api.allocate_command_buffers(ds.dev, &cb_ai, @ptrCast(&cb));
+        var cbs: [COMPUTE_CMD_RING]VkCommandBuffer = @splat(null);
+        const cres = ds.api.allocate_command_buffers(ds.dev, &cb_ai, &cbs);
         if (cres != VK_SUCCESS) return mapVkErr(cres);
 
         const sem = try createTimelineSemaphore(ds);
@@ -2331,7 +2336,8 @@ pub const VulkanHal = struct {
             .family_idx = ds.caps.compute_queue_family,
             .vk_queue = ds.compute_queue,
             .cmd_pool = pool,
-            .cmd_buf = cb,
+            .cmd_buf = cbs[0],
+            .cmd_bufs = cbs,
             .timeline_sem = sem,
         }) catch return error.OutOfMemory;
         return .{ .dev_idx = dev, .idx = idx };
@@ -2355,11 +2361,26 @@ pub const VulkanHal = struct {
 
     fn ensureRecording(ds: *DeviceState, qs: *QueueState) hal.Error!void {
         if (qs.recording) return;
-        const rres = ds.api.reset_command_buffer(qs.cmd_buf, 0);
+        const slot = qs.cmd_next_slot % COMPUTE_CMD_RING;
+        const prev_val = qs.cmd_vals[slot];
+        if (prev_val > 0) {
+            const wi: VkSemaphoreWaitInfo = .{
+                .semaphoreCount = 1,
+                .pSemaphores = @ptrCast(&qs.timeline_sem),
+                .pValues = @ptrCast(&prev_val),
+            };
+            const wres = ds.api.wait_semaphores(ds.dev, &wi, hal.DEFAULT_WAIT_TIMEOUT_NS);
+            if (wres != VK_SUCCESS) return mapVkErr(wres);
+            qs.cmd_vals[slot] = 0;
+        }
+        const cb = qs.cmd_bufs[slot];
+        const rres = ds.api.reset_command_buffer(cb, 0);
         if (rres != VK_SUCCESS) return mapVkErr(rres);
         const bi: VkCommandBufferBeginInfo = .{ .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        const bres = ds.api.begin_command_buffer(qs.cmd_buf, &bi);
+        const bres = ds.api.begin_command_buffer(cb, &bi);
         if (bres != VK_SUCCESS) return mapVkErr(bres);
+        qs.active_slot = slot;
+        qs.cmd_buf = cb;
         qs.recording = true;
         qs.pending_ops = 0;
     }
@@ -2372,12 +2393,12 @@ pub const VulkanHal = struct {
         sig_sems[0] = qs.timeline_sem;
         sig_vals[0] = next_val;
 
+        var sig_box_opt: ?*SignalBox = null;
         if (signal) |s| {
             const box = signalBox(s) orelse return error.InvalidGpu;
-            box.target += 1;
-            box.host_state = 1;
+            sig_box_opt = box;
             sig_sems[1] = box.sem;
-            sig_vals[1] = box.target;
+            sig_vals[1] = box.target + 1;
             sig_count = 2;
         }
 
@@ -2407,7 +2428,15 @@ pub const VulkanHal = struct {
         };
         const sres = ds.api.queue_submit(qs.vk_queue, 1, @ptrCast(&si), VK_NULL_HANDLE);
         if (sres != VK_SUCCESS) return mapVkErr(sres);
+        if (sig_box_opt) |box| {
+            box.target += 1;
+            box.host_state = 1;
+        }
         qs.last_submitted_val = next_val;
+        if (has_cmd) {
+            qs.cmd_vals[qs.active_slot] = next_val;
+            qs.cmd_next_slot +%= 1;
+        }
     }
 
     fn signalBox(sig: *const hal.Signal) ?*SignalBox {

@@ -994,6 +994,7 @@ pub fn maxResidentCtasForKernel(
     lds_bytes: u32,
     kernel: KernelDesc,
 ) u32 {
+    if (gpu.gfx_target == VULKAN_GFX_TARGET or gpu.simd_count == 0) return 0;
     const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
     const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
     const wave_sz = @max(@as(u32, 1), if (kernel.wavefront_size > 0) kernel.wavefront_size else gpu.wave_size);
@@ -1113,6 +1114,10 @@ test "formatGfxArch" {
     try std.testing.expect(isNonAmdGfxTarget(METAL_GFX_TARGET));
     try std.testing.expect(isNonAmdGfxTarget(CPU_GFX_TARGET));
     try std.testing.expect(!isNonAmdGfxTarget(100300));
+    const vk_gpu: GpuInfo = .{ .dev_idx = 0, .gpu_id = 0, .drm_render_minor = 0, .simd_count = 0, .gfx_target = VULKAN_GFX_TARGET, .simd_per_cu = 0, .max_waves_per_simd = 0, .lds_size_bytes = 32768, .wave_size = 32 };
+    const vk_k: KernelDesc = .{ .module_idx = 0, .symbol_ptr = 0, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null, .wavefront_size = 32 };
+    try std.testing.expectEqual(@as(u32, 0), maxResidentCtasForKernel(vk_gpu, 32, 0, vk_k));
+    try std.testing.expectError(error.OccupancyExceeded, checkMegakernelResidency(vk_gpu, 1, 32, 0, vk_k));
     try std.testing.expect(isAmdGfxTarget(100300));
     try std.testing.expect(isAmdGfxTarget(110000));
 }
