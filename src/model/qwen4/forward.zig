@@ -5217,6 +5217,78 @@ fn submitHcCombineNormDownSiluInj(
     try self.device.submitKernelEx(rk.q, rk.k.hc_cn_down_fused.?, .{ n_dn_tgs + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
+fn submitMoeCombineHcCnDownSiluInj(
+    self: anytype,
+    rk: Qwen4RankView,
+    x_va: u64,
+    routed_outs_va: u64,
+    shared_out_va: u64,
+    shared_gate_w_va: u64,
+    router_wts_va: u64,
+    top_k: u32,
+    norm_w_va: u64,
+    down_w_va: u64,
+    inj_w_va: u64,
+) !void {
+    const mc = &rk.w.mc;
+    const HC: u32 = mc.hc_count;
+    const R: u32 = mc.hc_lowrank;
+    const s_bytes: u64 = @as(u64, HC) * mc.hidden_size * 2;
+    const Args = extern struct {
+        s_io_va: u64,
+        s_io_out_va: u64,
+        x_va: u64,
+        routed_outs_va: u64,
+        shared_out_va: u64,
+        shared_gate_w_va: u64,
+        router_wts_va: u64,
+        sublayer_out_va: u64,
+        inj_logits_va: u64,
+        norm_w_va: u64,
+        s_hat_out_va: u64,
+        down_w_va: u64,
+        inj_w_va: u64,
+        hc_u_out_va: u64,
+        hc_inj_out_va: u64,
+        hidden_size: u32,
+        top_k: u32,
+        r_hc: u32,
+        hc_count: u32,
+        inv_hc: f32,
+        eps: f32,
+        pad0: u32,
+        pad1: u32,
+    };
+    const args = Args{
+        .s_io_va = rk.scratch.s.va,
+        .s_io_out_va = rk.scratch.gu.va,
+        .x_va = x_va,
+        .routed_outs_va = routed_outs_va,
+        .shared_out_va = shared_out_va,
+        .shared_gate_w_va = shared_gate_w_va,
+        .router_wts_va = router_wts_va,
+        .sublayer_out_va = rk.scratch.sub_out.va,
+        .inj_logits_va = rk.scratch.hc_inj.va,
+        .norm_w_va = norm_w_va,
+        .s_hat_out_va = rk.scratch.s_hat.va,
+        .down_w_va = down_w_va,
+        .inj_w_va = inj_w_va,
+        .hc_u_out_va = rk.scratch.hc_u.va,
+        .hc_inj_out_va = if (inj_w_va != 0) rk.scratch.gu.va + s_bytes else 0,
+        .hidden_size = mc.hidden_size,
+        .top_k = top_k,
+        .r_hc = R,
+        .hc_count = HC,
+        .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+        .eps = mc.rms_norm_eps,
+        .pad0 = 0,
+        .pad1 = 0,
+    };
+    const n_dn_tgs: u32 = (R + 1) / 2;
+    const n_inj_tgs: u32 = if (inj_w_va != 0) (HC + 1) / 2 else 0;
+    try self.device.submitKernelEx(rk.q, rk.k.moe_combine_hc_cn_down_fused.?, .{ n_dn_tgs + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+}
+
 fn submitHcUpCopyS(
     self: anytype,
     rk: Qwen4RankView,
@@ -9761,6 +9833,39 @@ fn finishLayerMoePostRouter(
         }
         return computeLayerMoeNextHcReady(self, l, m_tot, w, is_last_layer, next_has_ple, next_attn_norm_va, steer_ctx);
     } else {
+        const fuse_next_norm_pre = if (w == 1)
+            (!next_has_ple and next_attn_norm_va != 0)
+        else
+            ((l + 1 < num_layers) and !next_has_ple and (next_attn_norm_va != 0));
+        if (w == 1 and !steer_ffn_here and fuse_next_norm_pre and (l + 1 < self.rankAt(0).w.layers.len)) {
+            const rk = self.rankAt(0);
+            const lw = &rk.w.layers[l];
+            const use_fitq_ur = (paged_res != .hybrid_handled) and canUseFitqUnrotReduce(rk, lw, m_tot, H);
+            const next_hc = &rk.w.layers[l + 1].attn_hc;
+            const routed_va = if (use_fitq_ur) rk.scratch.gu.va else rk.scratch.r_out.va;
+            const can_fuse_mc_hc = !use_fitq_ur and !rk.w.sh.moe_ep and
+                rk.k.moe_combine_hc_cn_down_fused != null and
+                top_k > 0 and top_k <= 16 and
+                canUseMetalHcCnDownFused(rk, w, m_tot, next_hc.down.va, next_hc.inj.va) and
+                (((rk.scratch.blk_in.va | routed_va | rk.scratch.sh_out.va | lw.moe.sh_gate_w.va) & 15) == 0);
+            if (can_fuse_mc_hc) {
+                try submitMoeCombineHcCnDownSiluInj(
+                    self,
+                    rk,
+                    rk.scratch.blk_in.va,
+                    routed_va,
+                    rk.scratch.sh_out.va,
+                    lw.moe.sh_gate_w.va,
+                    rk.scratch.rwts.va,
+                    top_k,
+                    next_attn_norm_va,
+                    next_hc.down.va,
+                    next_hc.inj.va,
+                );
+                try markRank0Phase(self, .moe, emit_phase, graph0);
+                return .{ .s_hat = true, .s_hat_i8 = false, .inj = false, .s_hat_skip_f16 = false, .down_done = true };
+            }
+        }
         for (0..w) |r| {
             const rk = self.rankAt(r);
             const lw = &rk.w.layers[l];
