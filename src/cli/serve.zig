@@ -1637,12 +1637,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
     var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, c.tp_world, c.no_vision);
+    const q4_has_wmma_i8: bool = arch_spec.specForGfxTarget(q4_gpu0_tgt).has_wmma_i8;
     const q4_rdna1_tp2_offload_2k: bool = q4_is_rdna1 and c.tp_world == 2 and q4_chunk_env == 0 and
         pack_info.offloaded_weights_bytes < pack_info.full_weights_bytes and c.no_vision;
+    const q4_rdna3_tp1_1536: bool = q4_has_wmma_i8 and c.tp_world == 1 and q4_chunk_env == 0 and c.no_vision;
     const q4_target_chunk: u32 = if (q4_chunk_env > 0)
         q4_chunk_env
     else if (q4_rdna1_tp2_offload_2k)
         2048
+    else if (q4_rdna3_tp1_1536)
+        1536
     else
         selectQwen4PrefillChunk(q4_eff_cu_count, c.tp_world, 0, 0, 0);
     pack_info.mc.moe_topk_override = c.moe_topk;
@@ -2219,7 +2223,17 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         q4_base_scratch,
         q4_per_tok_scratch,
         offload_plan.moe_offload_vram_mb,
-        if (q4_chunk_env > 0) q4_chunk_env else if (q4_rdna1_tp2_offload_2k) 2048 else 0,
+        resolveQwen4ArchChunkCap(
+            q4_has_wmma_i8,
+            q4_rdna1_tp2_offload_2k,
+            c.tp_world,
+            q4_avail_vram,
+            q4_rem_vram,
+            q4_base_scratch,
+            q4_per_tok_scratch,
+            offload_plan.moe_offload_vram_mb,
+            q4_chunk_env,
+        ),
     );
     const q4_actual_scratch: u64 = q4_base_scratch + @as(u64, q4_chunk) * q4_per_tok_scratch;
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
@@ -6401,6 +6415,29 @@ pub fn resolveQwen4PlacementPlan(in: Qwen4PlacementInput) Qwen4PlacementPlan {
     };
 }
 
+pub fn resolveQwen4ArchChunkCap(
+    has_wmma_i8: bool,
+    rdna1_tp2_offload_2k: bool,
+    tp_world: u32,
+    avail_vram: u64,
+    avail_scratch_vram: u64,
+    scratch_base_bytes: u64,
+    scratch_bytes_per_tok: u64,
+    moe_offload_vram_mb: usize,
+    chunk_env: u32,
+) u32 {
+    if (chunk_env > 0) return chunk_env;
+    if (rdna1_tp2_offload_2k) return 2048;
+    const min_vram_1536: u64 = 16 * @as(u64, 1024 * 1024 * 1024);
+    const need_1536: u64 = scratch_base_bytes +| @as(u64, 1536) * scratch_bytes_per_tok;
+    if (has_wmma_i8 and tp_world == 1 and moe_offload_vram_mb == 0 and
+        avail_vram >= min_vram_1536 and avail_scratch_vram >= need_1536)
+    {
+        return 1536;
+    }
+    return 0;
+}
+
 pub fn selectQwen4RuntimePrefillChunk(
     cu_count: u32,
     tp_world: u32,
@@ -6480,6 +6517,15 @@ test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768"
     try std.testing.expectEqual(@as(u32, 2048), selectQwen4RuntimePrefillChunk(96, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 7749, 0));
     try std.testing.expectEqual(@as(u32, 1024), selectQwen4RuntimePrefillChunk(36, 2, 7 * giB, 1 * giB, 64 * 1024 * 1024, 480 * 1024, 3071, 0));
     try std.testing.expectEqual(@as(u32, 1024), selectQwen4RuntimePrefillChunk(96, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 7749, 1024));
+
+    // RDNA3 (has_wmma_i8) TP=1 resident on >=16 GiB with scratch headroom unlocks chunk=1536.
+    try std.testing.expectEqual(@as(u32, 1536), resolveQwen4ArchChunkCap(true, false, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), resolveQwen4ArchChunkCap(false, false, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), resolveQwen4ArchChunkCap(true, false, 2, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), resolveQwen4ArchChunkCap(true, false, 1, 12 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), resolveQwen4ArchChunkCap(true, false, 1, 22 * giB, 512 * 1024 * 1024, 64 * 1024 * 1024, 480 * 1024, 0, 0));
+    try std.testing.expectEqual(@as(u32, 1024), resolveQwen4ArchChunkCap(true, false, 1, 22 * giB, 2 * giB, 64 * 1024 * 1024, 480 * 1024, 0, 1024));
+    try std.testing.expectEqual(@as(u32, 2048), resolveQwen4ArchChunkCap(false, true, 2, 12 * giB, 1 * giB, 64 * 1024 * 1024, 480 * 1024, 1024, 0));
 }
 
 test "resolveQwen4PlacementPlan auto-enables host_embed and hc_sharded on tight 8GiB TP=4 to unlock 100% MoE residency" {
