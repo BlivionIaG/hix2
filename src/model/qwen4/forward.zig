@@ -5753,11 +5753,7 @@ fn submitHcUpPhase(
                 .pad = 0,
             };
             if (R_hc == 256 and (H & 3) == 0 and ((rk.scratch.hc_u.va | up_va | s_hat_va | out_va) & 15) == 0) {
-                if (m >= 2 and m <= 8 and rk.k.hc_up_gate_mix_m != null) {
-                    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_m.?, .{ (H + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
-                } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 7) / 8, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
-                }
+                try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 7) / 8, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
             }
@@ -9151,7 +9147,11 @@ fn submitLayerMoePreRouter(
                         .num_experts = n_exp,
                         .pad = 0,
                     };
-                    try self.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_tot + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                    if (rk.k.is_metal and m_tot >= 2 and m_tot <= 8 and rk.k.router_logits_m8 != null) {
+                        try self.device.submitKernelEx(rk.q, rk.k.router_logits_m8.?, .{ (n_exp + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                    } else {
+                        try self.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_tot + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                    }
                 } else {
                     const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
                         .x_va = rk.scratch.blk_in.va,
@@ -9261,7 +9261,11 @@ fn submitLayerMoePreRouter(
                     .num_experts = n_exp,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_tot + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                if (rk.k.is_metal and m_tot >= 2 and m_tot <= 8 and rk.k.router_logits_m8 != null) {
+                    try self.device.submitKernelEx(rk.q, rk.k.router_logits_m8.?, .{ (n_exp + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                } else {
+                    try self.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_tot + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                }
             } else {
                 const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
                     .x_va = rk.scratch.blk_in.va,

@@ -1096,50 +1096,6 @@ kernel void hix2_qwen4_hc_down_silu_inj_m_f16(
     }
 }
 
-// Multi-M HC up+gate_mix GEMV (M = 2..8, R == 256): reads each up_w column ONCE across all M tokens.
-// 1-col/wave, Grid: (ceil(hidden_size / 4), 1, 1), Threadgroup: (128, 1, 1).
-kernel void hix2_qwen4_hc_up_gate_mix_m_f16(
-    constant Hix2Qwen4HcUpGateMixArgs& args [[buffer(0)]],
-    uint3 bg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    const uint M = args.m_tokens;
-    const uint H = args.hidden_size;
-    const uint HC = args.hc_count;
-    const uint wave = tid >> 5;
-    const uint lane = tid & 31u;
-    const uint col = bg.x * 4u + wave;
-    if (M == 0u || M > 8u || args.r_hc != 256u || col >= H) return;
-
-    const device uint4* u4_b = reinterpret_cast<const device uint4*>(args.hc_u_va);
-    const device uint4* w4 = reinterpret_cast<const device uint4*>(args.up_w_va);
-    const device uint16_t* sh_base = reinterpret_cast<const device uint16_t*>(args.s_hat_va);
-    uint4 u4_r[8];
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) {
-        if (m < M) u4_r[m] = u4_b[uint64_t(m) * 32u + lane];
-    }
-    float out_f[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    for (uint c = 0u; c < HC; ++c) {
-        const uint4 w0 = w4[uint64_t(c * H + col) * 32u + lane];
-        #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) {
-            if (m < M) {
-                const float logit = simd_sum(hix2_dot_u4_f16(u4_r[m], w0, 0.0f));
-                const float sig = 1.0f / (1.0f + exp(-logit));
-                const float s_val = hix2_h_bits2f(sh_base[(uint64_t(m) * HC + c) * H + col]);
-                out_f[m] = fma(sig, s_val, out_f[m]);
-            }
-        }
-    }
-    if (lane == 0u) {
-        device uint16_t* out_base = reinterpret_cast<device uint16_t*>(args.out_va);
-        const float ihc = args.inv_hc;
-        for (uint m = 0u; m < M; ++m) {
-            out_base[uint64_t(m) * H + col] = hix2_f2h_bits(out_f[m] * ihc);
-        }
-    }
-}
-
 kernel void hix2_qwen4_hc_combine_f16(
     constant Hix2Qwen4HcCombineArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
@@ -4252,6 +4208,49 @@ kernel void hix2_qwen4_router_logits_f32(
     for (uint mm = 0u; mm < rem_m; ++mm) {
         const float tot = simd_sum(acc[mm]);
         if (lane == 0u) out[uint64_t(m_base + mm) * args.num_experts + e] = tot;
+    }
+}
+
+// Single-weight-read multi-M router logits (M = 2..8): 4 experts/TG (64 TGs on M5U = 100% cores), grid.y = 1.
+kernel void hix2_qwen4_router_logits_m8_f32(
+    constant Hix2Qwen4RouterLogitsArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint e = bg.x * 4u + wave;
+    const uint M = args.m_tokens;
+    if (e >= args.num_experts || M == 0u || M > 8u) return;
+    const uint H = args.hidden_size;
+    const device uint16_t* gw = reinterpret_cast<const device uint16_t*>(args.gate_w_va) + uint64_t(e) * H;
+    const device uint16_t* x_base = reinterpret_cast<const device uint16_t*>(args.x_va);
+    device float* out = reinterpret_cast<device float*>(args.out_logits_va);
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    if ((H & 7u) == 0u && (((uint64_t(x_base) | uint64_t(gw)) & 15ull) == 0ull)) {
+        const uint nv4 = H >> 3;
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(gw);
+        for (uint i = lane; i < nv4; i += 32u) {
+            const uint4 wv = w4[i];
+            #pragma unroll
+            for (uint mm = 0u; mm < 8u; ++mm) {
+                if (mm < M) {
+                    const device uint4* xm = reinterpret_cast<const device uint4*>(x_base + uint64_t(mm) * H);
+                    acc[mm] = hix2_dot_u4_f16(xm[i], wv, acc[mm]);
+                }
+            }
+        }
+    } else {
+        for (uint i = lane; i < H; i += 32u) {
+            const float wv = hix2_h_bits2f(gw[i]);
+            for (uint mm = 0u; mm < M; ++mm) {
+                acc[mm] = fma(hix2_h_bits2f(x_base[uint64_t(mm) * H + i]), wv, acc[mm]);
+            }
+        }
+    }
+    for (uint mm = 0u; mm < M; ++mm) {
+        const float tot = simd_sum(acc[mm]);
+        if (lane == 0u) out[uint64_t(mm) * args.num_experts + e] = tot;
     }
 }
 
