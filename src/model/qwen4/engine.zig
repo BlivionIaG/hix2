@@ -450,41 +450,71 @@ pub const Qwen4Engine = struct {
         };
     }
 
-    fn hi2v7MatMegaEligible(m: hi2_v7_loader.Hi2V7Mat, is_expert: bool) bool {
-        if (!hi2v7CidMegaEligible(m.uniform_cid)) return false;
-        if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) return false;
-        if (is_expert and (m.flags & abi.HIX2_HI2V7_FLAG_HAS_W4NL_LUT) != 0) return false;
-        if (m.k_out != 0) return false;
-        if (m.blk_k != 0 and m.exp_u4_va != 0) return false;
-        if (m.rot_in > 128 or (m.rot_out != 1 and m.rot_out != 128)) return false;
+    fn hi2v7MatMegaEligible(m: hi2_v7_loader.Hi2V7Mat, is_expert: bool, allow_outlier: bool, label: []const u8) bool {
+        if (!hi2v7CidMegaEligible(m.uniform_cid)) {
+            std.log.warn("hi2v7 verify_mega skip {s}: unsupported cid={d}", .{ label, m.uniform_cid });
+            return false;
+        }
+        if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: HAS_CB3", .{label});
+            return false;
+        }
+        if (is_expert and (m.flags & abi.HIX2_HI2V7_FLAG_HAS_W4NL_LUT) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: expert HAS_W4NL_LUT", .{label});
+            return false;
+        }
+        if (!allow_outlier and m.k_out != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: k_out={d}", .{ label, m.k_out });
+            return false;
+        }
+        if (m.blk_k != 0 and m.exp_u4_va != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: blk_k={d} exp_u4!=0", .{ label, m.blk_k });
+            return false;
+        }
+        if (m.rot_in > 128 or (m.rot_out != 1 and m.rot_out != 128)) {
+            std.log.warn("hi2v7 verify_mega skip {s}: rot_in={d} rot_out={d}", .{ label, m.rot_in, m.rot_out });
+            return false;
+        }
         if (m.cols == 0 or m.rows == 0) return false;
-        if ((m.cols & 127) != 0 or (m.rows & 15) != 0) return false;
-        if (m.rot_out == 128 and (m.rows & 127) != 0) return false;
-        if (m.col_off != 0 or m.row_off != 0) return false;
-        if (m.rot_out == 128 and (m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) return false;
+        if ((m.cols & 127) != 0 or (m.rows & 15) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: unaligned {d}x{d}", .{ label, m.rows, m.cols });
+            return false;
+        }
+        if (m.rot_out == 128 and (m.rows & 127) != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: rot_out=128 rows={d}", .{ label, m.rows });
+            return false;
+        }
+        if (m.col_off != 0 or m.row_off != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: col_off={d} row_off={d}", .{ label, m.col_off, m.row_off });
+            return false;
+        }
+        if (m.rot_out == 128 and (m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: missing post_unrot_scale_va", .{label});
+            return false;
+        }
         return true;
     }
 
-    fn hi2v7HandleMegaEligible(vh: *const types.V5WeightHandle) bool {
+    fn hi2v7HandleMegaEligible(vh: *const types.V5WeightHandle, label: []const u8) bool {
         if (!vh.isV7()) return false;
         const m7 = vh.v7_mat0 orelse return false;
-        return hi2v7MatMegaEligible(m7, false);
+        return hi2v7MatMegaEligible(m7, false, false, label);
     }
 
     fn hi2v7RankMegaEligible(rw: *const weights.Qwen4Weights) bool {
-        if (!hi2v7HandleMegaEligible(&rw.lm_head)) return false;
+        if (!hi2v7HandleMegaEligible(&rw.lm_head, "lm_head")) return false;
         for (rw.layers) |*lw| {
             switch (lw.attn) {
                 .gdn => |*gw| {
-                    if (!hi2v7HandleMegaEligible(&gw.qkv)) return false;
-                    if (!hi2v7HandleMegaEligible(&gw.z)) return false;
-                    if (!hi2v7HandleMegaEligible(&gw.out)) return false;
+                    if (!hi2v7HandleMegaEligible(&gw.qkv, "gdn.qkv")) return false;
+                    if (!hi2v7HandleMegaEligible(&gw.z, "gdn.z")) return false;
+                    if (!hi2v7HandleMegaEligible(&gw.out, "gdn.out")) return false;
                 },
                 .qsa => |*qw| {
-                    if (!hi2v7HandleMegaEligible(&qw.q)) return false;
-                    if (!hi2v7HandleMegaEligible(&qw.k)) return false;
-                    if (!hi2v7HandleMegaEligible(&qw.v)) return false;
-                    if (!hi2v7HandleMegaEligible(&qw.o)) return false;
+                    if (!hi2v7HandleMegaEligible(&qw.q, "qsa.q")) return false;
+                    if (!hi2v7HandleMegaEligible(&qw.k, "qsa.k")) return false;
+                    if (!hi2v7HandleMegaEligible(&qw.v, "qsa.v")) return false;
+                    if (!hi2v7HandleMegaEligible(&qw.o, "qsa.o")) return false;
                 },
             }
             const e13 = lw.moe.v7_w13 orelse return false;
@@ -492,15 +522,15 @@ pub const Qwen4Engine = struct {
             if (e13.len == 0 or e13.len != e2.len) return false;
             for (e13) |m13| {
                 if (m13.desc_va == 0) continue;
-                if (!hi2v7MatMegaEligible(m13, true)) return false;
+                if (!hi2v7MatMegaEligible(m13, true, true, "moe.w13")) return false;
             }
             for (e2) |m2| {
                 if (m2.desc_va == 0) continue;
-                if (!hi2v7MatMegaEligible(m2, true)) return false;
+                if (!hi2v7MatMegaEligible(m2, true, false, "moe.w2")) return false;
             }
-            if (!hi2v7HandleMegaEligible(&lw.moe.sh_gate)) return false;
-            if (!hi2v7HandleMegaEligible(&lw.moe.sh_up)) return false;
-            if (!hi2v7HandleMegaEligible(&lw.moe.sh_down)) return false;
+            if (!hi2v7HandleMegaEligible(&lw.moe.sh_gate, "moe.sh_gate")) return false;
+            if (!hi2v7HandleMegaEligible(&lw.moe.sh_up, "moe.sh_up")) return false;
+            if (!hi2v7HandleMegaEligible(&lw.moe.sh_down, "moe.sh_down")) return false;
         }
         return true;
     }

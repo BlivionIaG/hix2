@@ -996,11 +996,14 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                             orp = seq_p;
                         }
                         G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
+                        G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(hix2_uniform_u64<true>(s_meta.state_va));
+                        const uint64_t v7_x_raw_va = (IS_M2 && desc->k_out != 0u) ? st_v7->blk_in_va : 0ull;
+                        const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? hix2_uniform_u32<false>(st_v7->top_k) : 1u;
                         qwen4_hi2v7_gemm_wave_m<MaxM, false>(
                             desc, blk, m_act, xrp, orp,
                             s_meta.p_xi8_va, s_meta.p_xsc_va,
                             s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff,
-                            false, lane);
+                            false, lane, 0u, 1u, nullptr, v7_x_raw_va, v7_x_raw_div);
                     }
                 }
 #endif

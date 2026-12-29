@@ -226,6 +226,28 @@ __device__ __forceinline__ void qwen4_v7_store_out(
     }
 }
 
+__device__ __forceinline__ float qwen4_v7_outlier_dot_f32(
+    G_CPTR(Hix2Hi2V7Desc) desc,
+    uint64_t x_raw_va,
+    uint32_t x_raw_row,
+    uint32_t r,
+    uint32_t x_raw_stride) {
+    const uint32_t k_out = static_cast<uint32_t>(desc->k_out);
+    if (k_out == 0u || x_raw_va == 0ull || desc->out_idx_va == 0ull ||
+        desc->out_w_va == 0ull || desc->out_scale_va == 0ull) {
+        return 0.0f;
+    }
+    G_CPTR(uint16_t) out_idx = reinterpret_cast<G_CPTR(uint16_t)>(desc->out_idx_va);
+    G_CPTR(int8_t) out_w = reinterpret_cast<G_CPTR(int8_t)>(desc->out_w_va) + static_cast<size_t>(r) * k_out;
+    G_CPTR(uint16_t) out_sc = reinterpret_cast<G_CPTR(uint16_t)>(desc->out_scale_va);
+    G_CPTR(uint16_t) xr = reinterpret_cast<G_CPTR(uint16_t)>(x_raw_va) + static_cast<size_t>(x_raw_row) * x_raw_stride;
+    float acc = 0.0f;
+    for (uint32_t j = 0u; j < k_out; ++j) {
+        acc += static_cast<float>(out_w[j]) * hix2_h_bits2f(xr[static_cast<uint32_t>(out_idx[j])]);
+    }
+    return acc * hix2_h_bits2f(out_sc[r]);
+}
+
 // Single-wave 16-row HI2 v7 GEMM (MaxM token weight reuse, optional split-K).
 // Lane mapping matches hi2_v7.hip: row_in = lane >> 1 (0..15), khalf = lane & 1 (0..1).
 // When partial_out != nullptr, wave writes float[MaxM][16] partials (unscaled by row_scale)
@@ -246,7 +268,9 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
     uint32_t lane,
     uint32_t sk_part = 0u,
     uint32_t sk_splits = 1u,
-    float* partial_out = nullptr) {
+    float* partial_out = nullptr,
+    uint64_t x_raw_va = 0ull,
+    uint32_t x_raw_div = 1u) {
     const uint32_t n_rt = desc->r_total >> 4;
     if (rt >= n_rt || m_act == 0u) return;
     const uint32_t k_cols = desc->k_cols;
@@ -353,10 +377,15 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
                 partial_out[m * 16u + row_in] = val;
             } else {
                 const uint32_t orow = IdentityRows ? m : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
+                const uint32_t raw_row = (x_raw_div > 1u) ? (xr / x_raw_div) : xr;
+                float out_val = val * rscale;
+                if (x_raw_va != 0ull && desc->k_out != 0u) {
+                    out_val += qwen4_v7_outlier_dot_f32(desc, x_raw_va, raw_row, row, k_cols);
+                }
                 qwen4_v7_store_out(
                     out_va,
                     static_cast<uint64_t>(orow) * out_stride + out_off + row,
-                    val * rscale,
+                    out_val,
                     out_f32);
             }
         }
