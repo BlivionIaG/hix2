@@ -698,6 +698,10 @@ fn validateAdjacentBuffers(
         .per_token_channel => total,
     };
     if (gate.values.len != expected_gate_len) return error.InvalidGateShape;
+    // Reject x overlap with residual or out so row-by-row writes cannot clobber x[t - 1] reads.
+    if (slicesOverlap(x, residual) or slicesOverlap(x, out)) {
+        return error.InvalidBufferAliasing;
+    }
     // Allow exact aliasing (residual.ptr == out.ptr) for in-place updates; reject partial overlap.
     if (residual.ptr != out.ptr and slicesOverlap(residual, out)) {
         return error.InvalidBufferAliasing;
@@ -1415,4 +1419,24 @@ test "dspine adjacent-token injection boundary handling, residual scaling, and v
             applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &gate_res_buf, &gate_disjoint_out, og, null),
         );
     }
+
+    // x overlap with residual or out is rejected for both APIs.
+    var x_alias_buf = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var x_disjoint: [4]f32 = @splat(0.0);
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, &x_alias_buf, &x_alias_buf, &x_disjoint, .{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, &x_alias_buf, &x_alias_buf, &x_disjoint, .{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, &x_alias_buf, &x_disjoint, &x_alias_buf, .{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, &x_alias_buf, &x_disjoint, &x_alias_buf, .{}, null),
+    );
 }
