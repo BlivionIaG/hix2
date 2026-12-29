@@ -22,6 +22,7 @@ const ast = @import("ast.zig");
 pub const spirv_magic: u32 = 0x07230203;
 pub const spirv_version_1_6: u32 = 0x00010600;
 pub const spv_ext_psb = "SPV_KHR_physical_storage_buffer";
+pub const spv_ext_16bit_storage = "SPV_KHR_16bit_storage";
 
 // Core SPIR-V opcodes (verified against unified1 spirv.core.grammar.json).
 const Op = struct {
@@ -137,6 +138,8 @@ const Cap = struct {
     const group_non_uniform: u32 = 61;
     const group_non_uniform_arithmetic: u32 = 63;
     const group_non_uniform_shuffle: u32 = 65;
+    const storage_buffer_16bit_access: u32 = 4433;
+    const storage_push_constant_16: u32 = 4435;
     const physical_storage_buffer_addresses: u32 = 5347;
 };
 
@@ -322,9 +325,23 @@ const ModuleBuilder = struct {
     c_bool_true: u32 = 0,
     c_bool_false: u32 = 0,
 
-    fn init(allocator: std.mem.Allocator) !ModuleBuilder {
+    fn init(allocator: std.mem.Allocator, kernels: []const ast.Kernel) !ModuleBuilder {
         var mb = ModuleBuilder{ .allocator = allocator };
         errdefer mb.deinit();
+
+        var need_sb16 = false;
+        var need_pc16 = false;
+        for (kernels) |k| {
+            for (k.params) |p| {
+                if (p.dtype == .f16) {
+                    if (p.kind == .scalar) {
+                        need_pc16 = true;
+                    } else {
+                        need_sb16 = true;
+                    }
+                }
+            }
+        }
 
         const required_caps = [_]u32{
             Cap.shader,
@@ -338,7 +355,16 @@ const ModuleBuilder = struct {
         for (required_caps) |c| {
             try emitInst(&mb.caps, allocator, Op.capability, &.{c});
         }
+        if (need_sb16) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.storage_buffer_16bit_access});
+        }
+        if (need_pc16) {
+            try emitInst(&mb.caps, allocator, Op.capability, &.{Cap.storage_push_constant_16});
+        }
         try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_psb, &.{});
+        if (need_sb16 or need_pc16) {
+            try emitInstWithStr(&mb.exts, allocator, Op.extension, &.{}, spv_ext_16bit_storage, &.{});
+        }
 
         mb.glsl_id = mb.allocId();
         try emitInstWithStr(&mb.ext_imports, allocator, Op.ext_inst_import, &.{mb.glsl_id}, "GLSL.std.450", &.{});
@@ -1298,7 +1324,7 @@ const FuncEmitter = struct {
 
 /// Emit a standalone, deterministic SPIR-V 1.6 binary module for a single kernel.
 pub fn emitKernel(k: *const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
-    var mb = try ModuleBuilder.init(allocator);
+    var mb = try ModuleBuilder.init(allocator, k[0..1]);
     defer mb.deinit();
     try mb.emitKernelFunc(k);
     return try mb.finish();
@@ -1306,7 +1332,7 @@ pub fn emitKernel(k: *const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
 
 /// Emit a deterministic multi-entry-point SPIR-V 1.6 binary module for all kernels.
 pub fn emitModule(kernels: []const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
-    var mb = try ModuleBuilder.init(allocator);
+    var mb = try ModuleBuilder.init(allocator, kernels);
     defer mb.deinit();
     for (kernels) |*k| {
         try mb.emitKernelFunc(k);
@@ -1342,6 +1368,9 @@ pub const ValidationInfo = struct {
     capabilities: u32,
     has_local_size: bool,
     has_physical_storage_buffer_ext: bool,
+    has_16bit_storage_ext: bool,
+    has_storage_buffer_16bit_access: bool,
+    has_storage_push_constant_16: bool,
     has_nontemporal: bool,
     has_group_non_uniform_fadd: bool,
     has_group_non_uniform_fmax: bool,
@@ -1432,6 +1461,9 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         .capabilities = 0,
         .has_local_size = false,
         .has_physical_storage_buffer_ext = false,
+        .has_16bit_storage_ext = false,
+        .has_storage_buffer_16bit_access = false,
+        .has_storage_push_constant_16 = false,
         .has_nontemporal = false,
         .has_group_non_uniform_fadd = false,
         .has_group_non_uniform_fmax = false,
@@ -1447,6 +1479,11 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
     var has_gnu_arith = false;
     var has_gnu_shuffle = false;
     var has_psb64_mem_model = false;
+    var f16_ty_id: u32 = 0;
+    var needs_sb16 = false;
+    var needs_pc16 = false;
+    var f16_structs: [64]u32 = undefined;
+    var f16_structs_len: usize = 0;
     var local_size_modes: u32 = 0;
 
     var section: u8 = 0;
@@ -1487,6 +1524,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                     Cap.group_non_uniform => has_gnu = true,
                     Cap.group_non_uniform_arithmetic => has_gnu_arith = true,
                     Cap.group_non_uniform_shuffle => has_gnu_shuffle = true,
+                    Cap.storage_buffer_16bit_access => info.has_storage_buffer_16bit_access = true,
+                    Cap.storage_push_constant_16 => info.has_storage_push_constant_16 = true,
                     else => {},
                 }
             },
@@ -1500,6 +1539,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 const ext_name = readStr(tmp_words[0..copy_n], &str_buf);
                 if (std.mem.eql(u8, ext_name, spv_ext_psb)) {
                     info.has_physical_storage_buffer_ext = true;
+                } else if (std.mem.eql(u8, ext_name, spv_ext_16bit_storage)) {
+                    info.has_16bit_storage_ext = true;
                 }
             },
             Op.ext_inst_import => {
@@ -1525,6 +1566,48 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 if (op1 == ExecMode.local_size and ops_len == 5) {
                     local_size_modes += 1;
                     info.has_local_size = true;
+                }
+            },
+            Op.type_float => {
+                if (ops_len >= 2) {
+                    try checkId(op0, bound);
+                    if (op1 == 16) f16_ty_id = op0;
+                }
+            },
+            Op.type_struct => {
+                if (ops_len >= 1) {
+                    try checkId(op0, bound);
+                    if (f16_ty_id != 0 and f16_structs_len < f16_structs.len) {
+                        var mi: usize = 1;
+                        while (mi < ops_len) : (mi += 1) {
+                            const mid = std.mem.readInt(u32, bytes[(pos + 1 + mi) * 4 ..][0..4], .little);
+                            if (mid == f16_ty_id) {
+                                f16_structs[f16_structs_len] = op0;
+                                f16_structs_len += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+            Op.type_pointer => {
+                if (ops_len == 3) {
+                    try checkId(op0, bound);
+                    try checkId(op2, bound);
+                    if (f16_ty_id != 0 and op1 == Storage.physical_storage_buffer and op2 == f16_ty_id) {
+                        needs_sb16 = true;
+                    } else if (op1 == Storage.push_constant) {
+                        if (op2 == f16_ty_id and f16_ty_id != 0) {
+                            needs_pc16 = true;
+                        } else {
+                            for (f16_structs[0..f16_structs_len]) |sid| {
+                                if (op2 == sid) {
+                                    needs_pc16 = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             },
             Op.function => {
@@ -1642,6 +1725,14 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         return error.MissingRequiredCapability;
     }
     if (!info.has_physical_storage_buffer_ext) return error.MissingRequiredExtension;
+    if (needs_sb16) {
+        if (!info.has_storage_buffer_16bit_access) return error.MissingRequiredCapability;
+        if (!info.has_16bit_storage_ext) return error.MissingRequiredExtension;
+    }
+    if (needs_pc16) {
+        if (!info.has_storage_push_constant_16) return error.MissingRequiredCapability;
+        if (!info.has_16bit_storage_ext) return error.MissingRequiredExtension;
+    }
     if (!has_psb64_mem_model) return error.InvalidMemoryModel;
     if (info.entry_points == 0) return error.MissingEntryPoint;
     if (local_size_modes < info.entry_points) return error.MissingLocalSize;

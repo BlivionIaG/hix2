@@ -675,6 +675,8 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
     try std.testing.expectEqual(@as(u32, 5), mod_info.entry_points);
     try std.testing.expect(mod_info.has_local_size);
     try std.testing.expect(mod_info.has_physical_storage_buffer_ext);
+    try std.testing.expect(mod_info.has_16bit_storage_ext);
+    try std.testing.expect(mod_info.has_storage_buffer_16bit_access);
     try std.testing.expect(mod_info.has_nontemporal);
     try std.testing.expect(mod_info.has_group_non_uniform_fadd);
     try std.testing.expect(mod_info.has_control_barrier);
@@ -691,7 +693,9 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
         try std.testing.expectEqual(@as(u32, 1), info.entry_points);
         try std.testing.expect(info.has_local_size);
         try std.testing.expect(info.has_physical_storage_buffer_ext);
-        try std.testing.expect(info.capabilities >= 7);
+        try std.testing.expect(info.has_16bit_storage_ext);
+        try std.testing.expect(info.has_storage_buffer_16bit_access);
+        try std.testing.expect(info.capabilities >= 8);
 
         if (idx == 0) {
             // rms_norm_f16 uses WaveSum + Workgroup Barrier.
@@ -758,7 +762,7 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expect(info.has_control_barrier);
     }
 
-    // 2) Zero-param kernel with u32 and i32 loops near max bounds.
+    // 2) Zero-param kernel with u32 and i32 loops near max bounds (no f16 storage needed).
     {
         var k = try buildSpvLoopBoundsProbe(allocator);
         defer k.deinit(allocator);
@@ -768,6 +772,26 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         const info = try emit_spirv.validateSpirv(spv);
         try std.testing.expectEqual(@as(u32, 1), info.entry_points);
         try std.testing.expect(info.has_local_size);
+        try std.testing.expect(!info.has_16bit_storage_ext);
+        try std.testing.expect(!info.has_storage_buffer_16bit_access);
+    }
+
+    // 3) Scalar f16 push-constant param emits StoragePushConstant16 + SPV_KHR_16bit_storage.
+    {
+        var b = ast.Builder.init(allocator, "spv_f16_scalar_pc", 32);
+        defer b.deinit();
+        const p_scale = try b.addParam("scale", .scalar, .f16);
+        const p_out = try b.addParam("out", .ptr_mut, .f32);
+        const st = try b.storeGlobal(p_out, try b.laneId(), try b.param(p_scale), .cached);
+        var k = try b.finish(&.{st});
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        const info = try emit_spirv.validateSpirv(spv);
+        try std.testing.expect(info.has_16bit_storage_ext);
+        try std.testing.expect(info.has_storage_push_constant_16);
+        try std.testing.expect(!info.has_storage_buffer_16bit_access);
     }
 }
 
@@ -800,6 +824,25 @@ test "built-in SPIR-V validator rejects corrupted headers and truncated modules"
     defer allocator.free(bad_bound);
     std.mem.writeInt(u32, bad_bound[12..16], 0, .little);
     try std.testing.expectError(error.InvalidBound, emit_spirv.validateSpirv(bad_bound));
+
+    // Missing StorageBuffer16BitAccess on an f16 buffer kernel.
+    const no_sb16 = try allocator.dupe(u8, valid);
+    defer allocator.free(no_sb16);
+    var pos: usize = 20;
+    var patched = false;
+    while (pos + 8 <= no_sb16.len) {
+        const head = std.mem.readInt(u32, no_sb16[pos..][0..4], .little);
+        const wc: usize = @intCast(head >> 16);
+        const op: u16 = @intCast(head & 0xFFFF);
+        if (op == 17 and wc == 2 and std.mem.readInt(u32, no_sb16[pos + 4 ..][0..4], .little) == 4433) {
+            std.mem.writeInt(u32, no_sb16[pos + 4 ..][0..4], 11, .little); // replace with Int64
+            patched = true;
+            break;
+        }
+        pos += wc * 4;
+    }
+    try std.testing.expect(patched);
+    try std.testing.expectError(error.MissingRequiredCapability, emit_spirv.validateSpirv(no_sb16));
 }
 
 test "standalone HIP export is self-contained, deterministic, and matches default kernel bodies" {
