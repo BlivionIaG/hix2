@@ -648,34 +648,29 @@ kernel void hix2_v7_gemv_plain8(
         const uint32_t wave = tid >> 5;
         const uint32_t lane = tid & 31u;
         const uint32_t n_kt = k_cols >> 4;
-        // Exact FP32 range check: per-wave partial <= 2^24 when n_kt <= 64 * n_waves (worst-case ±127).
+        // Exact FP32 range check: per-wave partial <= 2^24 when n_kt <= 64 * n_waves (worst-case ±127);
+        // reduce across waves in exact int32 so full-dot totals > 2^24 never lose low bits.
         const bool use_f32 = (n_waves >= 2u) && ((k_cols >> 1) <= n_waves * 512u);
-        float sum_f = 0.0f;
+        threadgroup int32_t s_acc[8][16];
+        int32_t sum_i = 0;
         if (use_f32) {
-            threadgroup float s_acc_f[8][16];
-            hix2_v7_plain8_aos_wave_acc_f32(codes, x_u32, rt, n_rt, n_kt, wave, n_waves, lane, sum_f);
-            if (lane < 16u) s_acc_f[wave][lane] = sum_f;
+            float sum_f_w = 0.0f;
+            hix2_v7_plain8_aos_wave_acc_f32(codes, x_u32, rt, n_rt, n_kt, wave, n_waves, lane, sum_f_w);
+            sum_i = int32_t(sum_f_w);
+        } else {
+            hix2_v7_plain8_aos_wave_acc(codes, x_u32, rt, n_rt, n_kt, wave, n_waves, lane, sum_i);
+        }
+        if (n_waves > 1u) {
+            if (lane < 16u) s_acc[wave][lane] = sum_i;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (wave != 0u || lane >= 16u) return;
-            float tot = 0.0f;
-            for (uint32_t w = 0u; w < n_waves; ++w) tot += s_acc_f[w][lane];
-            sum_f = tot;
-        } else {
-            threadgroup int32_t s_acc[8][16];
-            int32_t sum_i = 0;
-            hix2_v7_plain8_aos_wave_acc(codes, x_u32, rt, n_rt, n_kt, wave, n_waves, lane, sum_i);
-            if (n_waves > 1u) {
-                if (lane < 16u) s_acc[wave][lane] = sum_i;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (wave != 0u || lane >= 16u) return;
-                int32_t tot = 0;
-                for (uint32_t w = 0u; w < n_waves; ++w) tot += s_acc[w][lane];
-                sum_i = tot;
-            } else if (lane >= 16u) {
-                return;
-            }
-            sum_f = float(sum_i);
+            int32_t tot = 0;
+            for (uint32_t w = 0u; w < n_waves; ++w) tot += s_acc[w][lane];
+            sum_i = tot;
+        } else if (lane >= 16u) {
+            return;
         }
+        const float sum_f = float(sum_i);
 
         const uint32_t r = (rt << 4) + lane;
         if (r < r_total) {
