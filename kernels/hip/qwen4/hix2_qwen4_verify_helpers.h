@@ -6,7 +6,7 @@
 #define HIX2_V6_GENERIC_LANE_NOUNROLL 1
 #endif
 #include "hix2_hi2_v6.h"
-#include "hix2_hi2_v7_abi.h"
+#include "common/hix2_hi2_v7_abi.h"
 #include "hix2_mega_sync.h"
 #include "hix2_p2p_common.h"
 #include "hix2_qwen4.h"
