@@ -21,7 +21,7 @@ hix2 init-config pi --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
 hix2 init-config opencode --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
 ```
 
-*(For `hy41-flash`, passing `--model hy41-flash` enables the mandatory `temperature: 0` / `top_p: 1` / `top_k: 0` greedy guard and `input: [text]`. Explicit `--model-profile {qwen4,hy41}` parsing lives in `src/cli/init_config.zig`.)*
+*(For `hy41-flash`, pass `--model-profile hy41` or `--model hy41-flash` to enable the mandatory `temperature: 0` / `top_p: 1` / `top_k: 0` greedy guard and `input: [text]`.)*
 
 ## Model Serving Recipes
 

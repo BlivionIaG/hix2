@@ -32,7 +32,7 @@ hix2 init-config omp --url http://127.0.0.1:8000 --model qwen4-35b-a3b \
   --spotlight-url http://127.0.0.1:8001/v1/spotlight --write
 ```
 
-For `hy41-flash`, passing `--model hy41-flash` auto-enables the greedy-only guard (`temperature: 0`, `top_p: 1`, `top_k: 0`), `input: [text]`, `compaction.modelThresholds: 200000`, and `task.maxConcurrency: 1` (explicit `--model-profile {qwen4,hy41}` parsing lives in `src/cli/init_config.zig`; CLI flag forwarding in `src/cli/args.zig` follows `#498`).
+For `hy41-flash`, pass `--model-profile hy41` (or `--model hy41-flash`) to enable the greedy-only guard (`temperature: 0`, `top_p: 1`, `top_k: 0`), `input: [text]`, `compaction.modelThresholds: 200000`, and `task.maxConcurrency: 1`.
 
 ### Model Serving Recipes
 
