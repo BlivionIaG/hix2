@@ -110,6 +110,7 @@ pub const ProtocolError = error{
     UnknownFrameKind,
     InvalidEndOfStreamFrame,
     UnexpectedFrameKind,
+    StreamTotalsMismatch,
     FrameTooLarge,
     TruncatedStream,
 };
@@ -512,6 +513,9 @@ pub fn StreamWriter(comptime WriterType: type) type {
 
         pub fn finish(self: *@This()) !void {
             if (self.finished) return;
+            if (self.frames_written != self.header.num_frames or self.bytes_written != self.header.payload_bytes) {
+                return error.StreamTotalsMismatch;
+            }
             _ = try writeEndOfStream(self.writer, self.header.seq_len);
             self.finished = true;
         }
@@ -770,5 +774,27 @@ test "streaming frame serializer/deserializer round-trips and rejects corruption
         var r = std.Io.Reader.fixed(wire[0 .. HEADER_BYTES + FRAME_HEADER_BYTES + 3]);
         _ = try readSnapshotHeader(&r);
         try std.testing.expectError(error.TruncatedStream, readFrameAlloc(&r, allocator, 1024));
+    }
+
+    // Mismatched declared num_frames / payload_bytes rejected by finish().
+    {
+        var aw_bad = std.Io.Writer.Allocating.init(allocator);
+        defer aw_bad.deinit();
+        var bad_hdr = sampleHeader();
+        bad_hdr.num_frames = 2;
+        bad_hdr.payload_bytes = 5;
+        var sw_bad = try StreamWriter(*std.Io.Writer).init(&aw_bad.writer, bad_hdr);
+        try sw_bad.writeFrame(.gdn_state, 0, 65_536, "HELLO");
+        try std.testing.expectError(error.StreamTotalsMismatch, sw_bad.finish());
+    }
+    {
+        var aw_bad = std.Io.Writer.Allocating.init(allocator);
+        defer aw_bad.deinit();
+        var bad_hdr = sampleHeader();
+        bad_hdr.num_frames = 1;
+        bad_hdr.payload_bytes = 99;
+        var sw_bad = try StreamWriter(*std.Io.Writer).init(&aw_bad.writer, bad_hdr);
+        try sw_bad.writeFrame(.gdn_state, 0, 65_536, "HELLO");
+        try std.testing.expectError(error.StreamTotalsMismatch, sw_bad.finish());
     }
 }
