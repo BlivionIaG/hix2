@@ -492,14 +492,26 @@ __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
 
         const uint32_t low_thresh = s_thresh;
         const uint32_t need_eq = s_prefix_ok;
+        const uint32_t eq_tot = s_u.lds.s_hist_lds[0][low_thresh] + s_u.lds.s_hist_lds[1][low_thresh];
         const uint32_t eq_base = max_sel - need_eq;
         for (uint32_t j = tid; j < cand0_tot; j += 256u) {
             const uint32_t ck = s_u.lds.s_cand_key[j] & 15u;
+            const uint32_t my_idx = s_u.lds.s_cand_idx[j];
             if (ck > low_thresh) {
-                sel_blocks[gt0_tot + atomicAdd(&s_gt_c_cnt, 1u)] = s_u.lds.s_cand_idx[j];
+                sel_blocks[gt0_tot + atomicAdd(&s_gt_c_cnt, 1u)] = my_idx;
             } else if (ck == low_thresh) {
-                const uint32_t ep = atomicAdd(&s_eq_c_cnt, 1u);
-                if (ep < need_eq) sel_blocks[eq_base + ep] = s_u.lds.s_cand_idx[j];
+                if (eq_tot == need_eq) {
+                    sel_blocks[eq_base + atomicAdd(&s_eq_c_cnt, 1u)] = my_idx;
+                } else {
+                    // Deterministic lowest-block-index tie-break (invariant to atomic insertion order).
+                    uint32_t rank = 0u;
+                    for (uint32_t o = 0u; o < cand0_tot; ++o) {
+                        if ((s_u.lds.s_cand_key[o] & 15u) == low_thresh && s_u.lds.s_cand_idx[o] < my_idx) {
+                            ++rank;
+                        }
+                    }
+                    if (rank < need_eq) sel_blocks[eq_base + rank] = my_idx;
+                }
             }
         }
         if (tid == 0u) sel_counts[t] = max_sel;
