@@ -635,7 +635,11 @@ __device__ __forceinline__ void qwen4_unrot128_rows(
             float u = a[i] * hix2_rademacher_sign(row_seed, row_off + tile_col + static_cast<uint32_t>(i));
             if (prs != nullptr) {
                 const uint32_t rs_idx = t_row * post_rs_row_stride + tile_col + static_cast<uint32_t>(i);
-                if (!is_f32) u = hix2_round_f16_f(u);
+                if constexpr (kDefaultIsHi2V7) {
+                    if (!is_f32) u *= 64.0f;
+                } else {
+                    if (!is_f32) u = hix2_round_f16_f(u);
+                }
                 u *= prs[rs_idx];
             }
             a[i] = u;

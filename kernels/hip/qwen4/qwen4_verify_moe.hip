@@ -1199,7 +1199,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                             #pragma unroll
                             for (int i = 0; i < 4; ++i) {
                                 float u = a[i] * hix2_rademacher_sign(r_seed, base_off + tile_col + static_cast<uint32_t>(i));
-                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                                 a[i] = u;
                             }
                             *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(st->gu_va) + off) =
@@ -1440,7 +1440,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                            if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                            if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                             a[i] = u;
                         }
                         *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(row_va) + off) =
@@ -1591,7 +1591,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                             #pragma unroll
                             for (int i = 0; i < 4; ++i) {
                                 float u = a[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                                if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                                 a[i] = hix2_round_f16_f(u);
                             }
                         }
@@ -1630,7 +1630,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                                 #pragma unroll
                                 for (int i = 0; i < 4; ++i) {
                                     float u = r[i] * hix2_rademacher_sign(r_seed, r_off + tile_col + static_cast<uint32_t>(i));
-                                    if (prs != nullptr) u = hix2_round_f16_f(u) * prs[tile_col + static_cast<uint32_t>(i)];
+                                    if (prs != nullptr) u = (IS_HI2V7 ? (u * 64.0f) : hix2_round_f16_f(u)) * prs[tile_col + static_cast<uint32_t>(i)];
                                     r[i] = hix2_round_f16_f(u);
                                 }
                             }

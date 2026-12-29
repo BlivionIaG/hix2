@@ -7,7 +7,12 @@
 //   When `rot_out == 128 && (flags & HIX2_HI2V7_FLAG_OUTER_SVH) != 0`, the engine
 //   provides mega-only Hix2Hi2V7Desc copies with `row_scale_va = post_unrot_scale_va`
 //   (pre-multiplied by qad_scale_mult if present). Dot epilogues skip row_scale in
-//   that case and `qdesc_needs_post_rs<..., true>` applies it after inverse FWHT-128.
+//   that case and pre-scale FP16 intermediates by `kHi2V7OuterSvhFp16Scale` (2^-6)
+//   so unscaled dot products (>65504 before post_unrot_scale) never overflow FP16;
+//   `qwen4_unrot128_rows` / `qwen4_verify_moe` multiply back by 64.0f in FP32
+//   before applying `post_unrot_scale_va` (zero mantissa loss).
+static constexpr float kHi2V7OuterSvhFp16Scale = 1.0f / 64.0f;
+static constexpr float kHi2V7OuterSvhFp16InvScale = 64.0f;
 
 #include "hix2_qwen4_verify_helpers.h"
 #include "hix2_kir_math.h"
@@ -382,6 +387,9 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
                 if (x_raw_va != 0ull && desc->k_out != 0u) {
                     out_val += qwen4_v7_outlier_dot_f32(desc, x_raw_va, raw_row, row, k_cols);
                 }
+                if (!out_f32 && qwen4_v7_is_outer_svh_post_unrot(desc)) {
+                    out_val *= kHi2V7OuterSvhFp16Scale;
+                }
                 qwen4_v7_store_out(
                     out_va,
                     static_cast<uint64_t>(orow) * out_stride + out_off + row,
@@ -465,10 +473,14 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_sk_slice_dispatch(
                         sum += tile_f32[grp_base + p][m][lane];
                     }
                     const uint32_t orow = IdentityRows ? m : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
+                    float out_val = sum * rscale;
+                    if (!f32 && qwen4_v7_is_outer_svh_post_unrot(desc)) {
+                        out_val *= kHi2V7OuterSvhFp16Scale;
+                    }
                     qwen4_v7_store_out(
                         ova,
                         static_cast<uint64_t>(orow) * ostride + ooff + row,
-                        sum * rscale,
+                        out_val,
                         f32);
                 }
             }
