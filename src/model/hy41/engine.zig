@@ -28,6 +28,8 @@ pub const EngineConfig = struct {
     max_seq_len: u32 = 262_144,
     max_chunk: u32 = 2048,
     max_active_seqs: usize = 4,
+    /// Optional per-rank KV VRAM budget in bytes (0 = caller-managed / unbounded).
+    kv_budget_bytes: u64 = 0,
     tp_world: u32 = 4,
     ep_world: u32 = 4,
     kv_i8: bool = false,
@@ -35,6 +37,87 @@ pub const EngineConfig = struct {
     engram_cache_rows_per_layer: usize = 65_536, // ~12 MiB/layer userspace LRU default
     served_model_name: []const u8 = "hy41-flash",
 };
+
+/// Result of VRAM + runner-capability gating for Hy4.1 continuous-batching slots.
+pub const KvBudgetDecision = struct {
+    admitted_slots: usize,
+    kv_bytes_per_seq: u64,
+    available_kv_bytes: u64,
+    runner_kv_slots: usize,
+    capped_by_runner: bool,
+    capped_by_vram: bool,
+};
+
+/// Compute the safe `max_active_seqs` admission cap from per-rank usable VRAM,
+/// exact model weight/scratch/slack estimates, and `runner_kv_slots`.
+/// When `runner_kv_slots == 1` (current flat KV buffer in `runner.zig`), clamps
+/// safely to 1 to prevent memory aliasing while still reporting `available_kv_bytes`.
+pub fn computeMaxActiveSeqsForVram(
+    model_cfg: *const hy_cfg.Hy41Config,
+    tp_world: u32,
+    usable_vram_bytes: u64,
+    max_seq_len: u32,
+    max_chunk: u32,
+    kv_i8: bool,
+    dfly_enabled: bool,
+    requested_max_active_seqs: usize,
+    runner_kv_slots: usize,
+) !KvBudgetDecision {
+    const req_cap: usize = @max(@as(usize, 1), requested_max_active_seqs);
+    const runner_cap: usize = @max(@as(usize, 1), runner_kv_slots);
+    const kv_elem: u64 = if (kv_i8) 1 else 2;
+    const idx_elem: u64 = if (kv_i8) 1 else 2;
+    const scale_per_row: u64 = if (kv_i8) 2 else 0;
+    const sparse_n: u64 = model_cfg.sparseLayerCount();
+    const swa_n: u64 = if (model_cfg.num_hidden_layers > sparse_n) model_cfg.num_hidden_layers - sparse_n else 0;
+    const scale_bytes = (sparse_n * @as(u64, max_seq_len) + swa_n * @as(u64, model_cfg.sliding_window)) * scale_per_row;
+    const kv_per_seq: u64 = @as(u64, max_seq_len) * model_cfg.kvBytesPerToken(kv_elem, idx_elem) +
+        model_cfg.swaRingBytes(kv_elem) +
+        scale_bytes;
+
+    if (usable_vram_bytes == 0) {
+        return .{
+            .admitted_slots = @min(req_cap, runner_cap),
+            .kv_bytes_per_seq = kv_per_seq,
+            .available_kv_bytes = 0,
+            .runner_kv_slots = runner_cap,
+            .capped_by_runner = req_cap > runner_cap,
+            .capped_by_vram = false,
+        };
+    }
+
+    const plan = try hy_weights.TpEpShardPlan.init(model_cfg, tp_world, 0, tp_world, 0);
+    const base_budget = hy_weights.estimateRankVramBudget(
+        model_cfg,
+        &plan,
+        usable_vram_bytes,
+        max_seq_len,
+        1,
+        kv_elem,
+        idx_elem,
+        dfly_enabled,
+    );
+    const scratch_need: u64 = @intCast(hy_runner.Hy41Runtime.estimateScratchBytes(model_cfg, tp_world, max_seq_len, max_chunk));
+    const reserve: u64 = @max(
+        hy_runner.Hy41Runtime.BASE_HEADROOM_RESERVE_BYTES,
+        scratch_need + hy_runner.Hy41Runtime.KV_ARENA_SLACK_BYTES + hy_runner.Hy41Runtime.WEIGHT_ARENA_SLACK_BYTES,
+    );
+    const resident_no_kv = base_budget.total_resident_bytes;
+    const overhead = resident_no_kv +| reserve;
+    const available_kv: u64 = usable_vram_bytes -| overhead;
+    const vram_slots: usize = if (kv_per_seq > 0) @intCast(available_kv / kv_per_seq) else 1;
+    const vram_fit: usize = @max(@as(usize, 1), vram_slots);
+    const admitted: usize = @min(@min(req_cap, vram_fit), runner_cap);
+
+    return .{
+        .admitted_slots = admitted,
+        .kv_bytes_per_seq = kv_per_seq,
+        .available_kv_bytes = available_kv,
+        .runner_kv_slots = runner_cap,
+        .capped_by_vram = (vram_slots < req_cap) and (vram_slots <= runner_cap),
+        .capped_by_runner = (runner_cap < req_cap) and (runner_cap < vram_fit),
+    };
+}
 
 pub const Hy41Telemetry = struct {
     prefill_tokens: u64 = 0,
@@ -44,6 +127,7 @@ pub const Hy41Telemetry = struct {
     radix_evictions: u64 = 0,
     requests_completed: u64 = 0,
     requests_cancelled: u64 = 0,
+    preemptions: u64 = 0,
     engram_hits: u64 = 0,
     engram_misses: u64 = 0,
     engram_bytes_read: u64 = 0,
@@ -255,6 +339,7 @@ pub const PendingReq = struct {
     cached_prompt_tokens: usize = 0,
     prefix_checked: bool = false,
     has_kv_state: bool = false,
+    slot_id: ?usize = null,
     generated: usize = 0,
     processed: usize = 0,
     last_accepted_slot: u32 = 0,
@@ -262,6 +347,12 @@ pub const PendingReq = struct {
 };
 
 pub const Hy41Engine = struct {
+    /// `src/model/hy41/runner.zig` allocates one flat `kv_va[li]`, `idx_k[li]`,
+    /// `idx_recent[li]`, `idx_tail[li]`, and `logits_f32` buffer per rank with no
+    /// per-slot/block-table offset. Live GPU execution is therefore clamped to 1
+    /// active KV sequence until `runner.zig` kernels gain slot-indexed KV.
+    pub const RUNNER_KV_SLOTS: usize = 1;
+
     allocator: std.mem.Allocator,
     cfg: EngineConfig,
     model_cfg: hy_cfg.Hy41Config,
@@ -271,6 +362,8 @@ pub const Hy41Engine = struct {
     owns_runtime: bool = false,
     telemetry: Hy41Telemetry = .{},
     prefix_cache: PrefixCache,
+    slot_table: []?u64,
+    rr_cursor: usize = 0,
     next_req_id: u64 = 1,
     queue: std.ArrayList(PendingReq) = .empty,
     ready_deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
@@ -287,6 +380,10 @@ pub const Hy41Engine = struct {
         try model_cfg.validate();
         const plan = try hy_weights.TpEpShardPlan.init(&model_cfg, cfg.tp_world, tp_rank, cfg.ep_world, ep_rank);
         const dfly_on = (cfg.speculator_mode != .none);
+        const slot_cap: usize = @max(@as(usize, 1), cfg.max_active_seqs);
+        const slot_table = try allocator.alloc(?u64, slot_cap);
+        @memset(slot_table, null);
+        errdefer allocator.free(slot_table);
         const self = try allocator.create(Hy41Engine);
         self.* = .{
             .allocator = allocator,
@@ -295,6 +392,7 @@ pub const Hy41Engine = struct {
             .plan = plan,
             .dfly = hy_dfly.Dfly21State.init(model_cfg.dfly, dfly_on),
             .prefix_cache = PrefixCache.init(cfg.max_seq_len),
+            .slot_table = slot_table,
         };
         return self;
     }
@@ -310,6 +408,7 @@ pub const Hy41Engine = struct {
         self.queue.deinit(self.allocator);
         self.ready_deltas.deinit(self.allocator);
         self.prefix_cache.deinit(self.allocator);
+        self.allocator.free(self.slot_table);
         if (self.host_logits.len > 0) self.allocator.free(self.host_logits);
         self.allocator.destroy(self);
     }
@@ -401,6 +500,101 @@ pub const Hy41Engine = struct {
         return self.host_logits;
     }
 
+    pub fn effectiveActiveCap(self: *const Hy41Engine) usize {
+        const runner_cap: usize = if (self.runtime != null and self.step_hook == null)
+            RUNNER_KV_SLOTS
+        else
+            @max(@as(usize, 1), self.cfg.max_active_seqs);
+        return @min(self.slot_table.len, runner_cap);
+    }
+
+    pub fn activeSlotCount(self: *const Hy41Engine) usize {
+        const cap = self.effectiveActiveCap();
+        var count: usize = 0;
+        for (self.slot_table[0..cap]) |entry| {
+            if (entry != null) count += 1;
+        }
+        return count;
+    }
+
+    pub fn admittedKvBytes(self: *const Hy41Engine) u64 {
+        return @as(u64, self.activeSlotCount()) *| self.kvBytesPerSeq();
+    }
+
+    fn findQueueIdxByReqId(self: *const Hy41Engine, req_id: u64) ?usize {
+        for (self.queue.items, 0..) |r, idx| {
+            if (r.req_id == req_id) return idx;
+        }
+        return null;
+    }
+
+    fn admitWaiting(self: *Hy41Engine) void {
+        const cap = self.effectiveActiveCap();
+        const per_seq = self.kvBytesPerSeq();
+        for (self.queue.items) |*req| {
+            if (req.slot_id != null or req.cancelled) continue;
+            const active = self.activeSlotCount();
+            if (active >= cap) break;
+            if (self.cfg.kv_budget_bytes > 0) {
+                const next_bytes = (@as(u64, active) + 1) *| per_seq;
+                if (next_bytes > self.cfg.kv_budget_bytes) {
+                    if (active > 0) break;
+                    // Guarantee forward progress for at least 1 slot by evicting idle prefix cache.
+                    self.invalidatePrefixCache();
+                }
+            }
+            for (0..cap) |s| {
+                if (self.slot_table[s] == null) {
+                    self.slot_table[s] = req.req_id;
+                    req.slot_id = s;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn selectNextActiveQueueIdx(self: *Hy41Engine) ?usize {
+        const cap = self.effectiveActiveCap();
+        if (cap == 0) return null;
+        for (0..cap) |offset| {
+            const s = (self.rr_cursor + offset) % cap;
+            if (self.slot_table[s]) |rid| {
+                if (self.findQueueIdxByReqId(rid)) |qi| {
+                    self.rr_cursor = (s + 1) % cap;
+                    return qi;
+                }
+                self.slot_table[s] = null;
+            }
+        }
+        return null;
+    }
+
+    /// Preemptively evict an occupied slot back to the waiting queue so a higher-priority
+    /// or fresh request can reuse its KV capacity safely without aliasing.
+    pub fn evictSlot(self: *Hy41Engine, slot_idx: usize) bool {
+        if (slot_idx >= self.slot_table.len) return false;
+        const rid = self.slot_table[slot_idx] orelse return false;
+        self.slot_table[slot_idx] = null;
+        if (self.findQueueIdxByReqId(rid)) |qi| {
+            var req = &self.queue.items[qi];
+            const had_kv = req.has_kv_state;
+            req.slot_id = null;
+            req.has_kv_state = false;
+            req.prefix_checked = false;
+            req.cached_prompt_tokens = 0;
+            req.generated = 0;
+            req.processed = 0;
+            req.last_accepted_slot = 0;
+            req.history.clearRetainingCapacity();
+            self.dropPendingDeltasForReq(rid);
+            if (had_kv and self.effectiveActiveCap() == 1) {
+                self.invalidatePrefixCache();
+            }
+            self.telemetry.preemptions += 1;
+        }
+        return true;
+    }
+
     fn vtEnqueue(
         ptr: *anyopaque,
         prompt_tokens: []const u32,
@@ -423,6 +617,7 @@ pub const Hy41Engine = struct {
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
+        self.admitWaiting();
         return id;
     }
 
@@ -436,7 +631,7 @@ pub const Hy41Engine = struct {
         if (req.prefix_checked) return;
         const require_full = (self.runtime != null and self.step_hook == null);
         const cached = self.prefix_cache.matchPrefix(req.prompt_tokens, require_full);
-        if (cached < self.prefix_cache.cachedLen()) {
+        if (cached < self.prefix_cache.cachedLen() and self.activeSlotCount() <= 1) {
             self.invalidatePrefixCache();
         }
         req.cached_prompt_tokens = cached;
@@ -452,6 +647,11 @@ pub const Hy41Engine = struct {
 
     fn removePendingAt(self: *Hy41Engine, idx: usize) void {
         var req = self.queue.orderedRemove(idx);
+        if (req.slot_id) |sid| {
+            if (sid < self.slot_table.len and self.slot_table[sid] == req.req_id) {
+                self.slot_table[sid] = null;
+            }
+        }
         req.history.deinit(self.allocator);
         self.allocator.free(req.prompt_tokens);
     }
@@ -476,6 +676,7 @@ pub const Hy41Engine = struct {
             self.invalidatePrefixCache();
         }
         self.telemetry.requests_cancelled += 1;
+        self.admitWaiting();
     }
 
     fn vtCancel(ptr: *anyopaque, req_id: u64) bool {
@@ -491,10 +692,11 @@ pub const Hy41Engine = struct {
 
     fn vtStep(ptr: *anyopaque) anyerror!bool {
         const self: *Hy41Engine = @ptrCast(@alignCast(ptr));
-        if (self.queue.items.len == 0) return false;
-        var req = &self.queue.items[0];
+        self.admitWaiting();
+        const q_idx = self.selectNextActiveQueueIdx() orelse return false;
+        var req = &self.queue.items[q_idx];
         if (req.cancelled) {
-            self.cancelPendingAt(0);
+            self.cancelPendingAt(q_idx);
             return self.queue.items.len > 0;
         }
         const was_prefill = (req.generated == 0);
@@ -551,7 +753,8 @@ pub const Hy41Engine = struct {
                     try self.prefix_cache.record(self.allocator, req.history.items[0..@min(req.processed, req.history.items.len)]);
                     if (done) {
                         self.telemetry.requests_completed += 1;
-                        self.removePendingAt(0);
+                        self.removePendingAt(q_idx);
+                        self.admitWaiting();
                     }
                     return true;
                 }
@@ -560,7 +763,7 @@ pub const Hy41Engine = struct {
         const tok: u32 = if (self.step_hook) |hook| blk: {
             const t = try hook(self, req);
             if (req.cancelled) {
-                self.cancelPendingAt(0);
+                self.cancelPendingAt(q_idx);
                 return self.queue.items.len > 0;
             }
             break :blk t;
@@ -622,7 +825,8 @@ pub const Hy41Engine = struct {
                 try self.prefix_cache.record(self.allocator, req.prompt_tokens);
             }
             self.telemetry.requests_completed += 1;
-            self.removePendingAt(0);
+            self.removePendingAt(q_idx);
+            self.admitWaiting();
         }
         return true;
     }
@@ -642,12 +846,15 @@ pub const Hy41Engine = struct {
 
     fn vtSnapshotMetrics(ptr: *const anyopaque) api.EngineMetricsSnapshot {
         const self: *const Hy41Engine = @ptrCast(@alignCast(ptr));
-        const eff_active_cap: usize = if (self.runtime != null and self.step_hook == null) 1 else self.cfg.max_active_seqs;
+        const eff_active_cap = self.effectiveActiveCap();
+        const active = self.activeSlotCount();
         return .{
-            .active_requests = @min(self.queue.items.len, eff_active_cap),
-            .waiting_requests = if (self.queue.items.len > eff_active_cap) self.queue.items.len - eff_active_cap else 0,
+            .active_requests = active,
+            .waiting_requests = self.queue.items.len -| active,
             .max_active_seqs = eff_active_cap,
             .tp_world = self.plan.tp_world,
+            .kv_blocks_free = eff_active_cap -| active,
+            .kv_blocks_total = eff_active_cap,
             .total_radix_hits = self.telemetry.radix_hits,
             .total_radix_evictions = self.telemetry.radix_evictions,
             .total_prefill_tokens_saved = self.telemetry.prefill_tokens_saved,
@@ -656,6 +863,7 @@ pub const Hy41Engine = struct {
             .total_spec_steps = self.dfly.telemetry.verify_steps,
             .total_spec_proposed = self.dfly.telemetry.proposed_tokens,
             .total_spec_accepted = self.dfly.telemetry.accepted_tokens,
+            .total_preemptions = self.telemetry.preemptions,
             .total_requests_completed = self.telemetry.requests_completed,
             .total_requests_cancelled = self.telemetry.requests_cancelled,
         };
@@ -855,4 +1063,79 @@ test "Hy41Engine prefix cache LCP matching, full-match SWA safety, and overwrite
     be.clearRadixCache();
     try std.testing.expectEqual(@as(usize, 0), eng.prefix_cache.cachedLen());
     try std.testing.expectEqual(@as(u64, 2), be.snapshotMetrics().total_radix_evictions);
+}
+
+test "Hy41Engine multi-slot continuous-batching admission, round-robin, eviction, and VRAM gating" {
+    const allocator = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+
+    // VRAM gating: TP=4 INT8 KV @ 262K on 32 GiB V620 fits >= 4 slots when runner supports it,
+    // clamps cleanly to 1 when runner_kv_slots == RUNNER_KV_SLOTS, and clamps under tight VRAM.
+    const vram_32g: u64 = 32 * 1024 * 1024 * 1024;
+    const d_multi = try computeMaxActiveSeqsForVram(&cfg, 4, vram_32g, 262_144, 256, true, true, 4, 4);
+    try std.testing.expect(d_multi.admitted_slots >= 4);
+    try std.testing.expect(!d_multi.capped_by_runner);
+    try std.testing.expect(!d_multi.capped_by_vram);
+
+    const d_single_runner = try computeMaxActiveSeqsForVram(&cfg, 4, vram_32g, 262_144, 256, true, true, 4, Hy41Engine.RUNNER_KV_SLOTS);
+    try std.testing.expectEqual(@as(usize, 1), d_single_runner.admitted_slots);
+    try std.testing.expect(d_single_runner.capped_by_runner);
+    try std.testing.expect(!d_single_runner.capped_by_vram);
+
+    const d_tight = try computeMaxActiveSeqsForVram(&cfg, 4, 24 * 1024 * 1024 * 1024, 262_144, 256, true, true, 4, 4);
+    try std.testing.expect(d_tight.admitted_slots < 4);
+    try std.testing.expect(d_tight.capped_by_vram);
+
+    // Multi-slot round-robin scheduler (max_active_seqs = 4) with 6 queued requests.
+    const eng = try Hy41Engine.init(allocator, .{
+        .max_seq_len = 64,
+        .max_active_seqs = 4,
+        .speculator_mode = .none,
+    }, cfg, 0, 0);
+    defer eng.deinit();
+
+    const Hook = struct {
+        fn next(_: *Hy41Engine, req: *PendingReq) anyerror!u32 {
+            return @intCast(100 + req.req_id);
+        }
+    };
+    eng.step_hook = Hook.next;
+    const be = eng.asBackend();
+
+    var ids: [6]u64 = undefined;
+    for (0..6) |i| {
+        ids[i] = try be.enqueue(&.{ 1, 2, 3 }, &.{}, .{ .max_tokens = 2 }, null);
+    }
+
+    const snap0 = be.snapshotMetrics();
+    try std.testing.expectEqual(@as(usize, 4), snap0.active_requests);
+    try std.testing.expectEqual(@as(usize, 2), snap0.waiting_requests);
+    try std.testing.expectEqual(@as(usize, 4), snap0.max_active_seqs);
+    try std.testing.expectEqual(@as(usize, 0), snap0.kv_blocks_free);
+
+    // First 4 steps must interleave strictly across admitted slots 0..3 (round-robin).
+    for (0..4) |_| {
+        try std.testing.expect(try be.step());
+    }
+    const round1 = try be.takeDeltas(allocator);
+    defer allocator.free(round1);
+    try std.testing.expectEqual(@as(usize, 4), round1.len);
+    for (0..4) |i| {
+        try std.testing.expectEqual(ids[i], round1[i].req_id);
+        try std.testing.expect(!round1[i].finished);
+    }
+
+    // Evict slot 1 back to waiting queue: preemption counter increments, slot 1 promotes waiting req 5.
+    try std.testing.expect(eng.evictSlot(1));
+    try std.testing.expectEqual(@as(u64, 1), be.snapshotMetrics().total_preemptions);
+    eng.admitWaiting();
+    try std.testing.expectEqual(@as(usize, 4), eng.activeSlotCount());
+
+    // Drain remaining work; all 6 requests complete cleanly.
+    while (try be.step()) {
+        const ds = try be.takeDeltas(allocator);
+        allocator.free(ds);
+    }
+    try std.testing.expectEqual(@as(u64, 6), be.snapshotMetrics().total_requests_completed);
+    try std.testing.expectEqual(@as(usize, 0), eng.activeSlotCount());
 }
