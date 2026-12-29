@@ -640,22 +640,20 @@ pub const TpEarlyReducePlan = struct {
     }
 
     /// Reference two-phase numerical merge (`reduce_gpu_partials` + `reduce_cpu_tail_merge`)
-    /// summing rank-sharded FP32 partial tensors into `out_f32` (zero allocations).
+    /// preserving exact rank-by-rank FP32 accumulation order (`sum_r (gpu[r] + cpu[r])`)
+    /// so non-associative IEEE-754 rounding matches deterministic monolithic TP all-reduce.
     pub fn executeEarlyReduceMergeF32(
         gpu_partials_per_rank: []const []const f32,
         cpu_tails_per_rank: []const []const f32,
         out_f32: []f32,
     ) void {
+        std.debug.assert(gpu_partials_per_rank.len == cpu_tails_per_rank.len);
         @memset(out_f32, 0.0);
-        // Phase 1: reduce GPU partials (overlapped with CPU cold tail compute in live runtime).
-        for (gpu_partials_per_rank) |rank_buf| {
-            std.debug.assert(rank_buf.len == out_f32.len);
-            for (rank_buf, out_f32) |v, *dst| dst.* += v;
-        }
-        // Phase 2: merge smaller CPU tail partials once coordinator publishes DONE.
-        for (cpu_tails_per_rank) |rank_buf| {
-            std.debug.assert(rank_buf.len == out_f32.len);
-            for (rank_buf, out_f32) |v, *dst| dst.* += v;
+        for (gpu_partials_per_rank, cpu_tails_per_rank) |g_buf, c_buf| {
+            std.debug.assert(g_buf.len == out_f32.len and c_buf.len == out_f32.len);
+            for (g_buf, c_buf, out_f32) |gv, cv, *dst| {
+                dst.* += gv + cv;
+            }
         }
     }
 };
@@ -866,7 +864,22 @@ test "TpEarlyReducePlan handles TP=1/2/4/8, zero-CPU fast path, and exact merge 
     TpEarlyReducePlan.executeEarlyReduceMergeF32(&gpu_ranks, &cpu_ranks, &early_out);
 
     for (0..4) |i| {
-        const mono = gpu_r0[i] + gpu_r1[i] + cpu_r0[i] + cpu_r1[i];
+        const mono = (gpu_r0[i] + cpu_r0[i]) + (gpu_r1[i] + cpu_r1[i]);
         try std.testing.expectEqual(mono, early_out[i]);
     }
+
+    // FP32 non-associativity regression: rank-by-rank merge must match deterministic monolithic
+    // TP rank order `(g0 + c0) + (g1 + c1)` even when phase-wise `(g0 + g1) + (c0 + c1)` differs.
+    const na_g0 = [_]f32{1.0e16};
+    const na_g1 = [_]f32{-1.0e16};
+    const na_c0 = [_]f32{1.0};
+    const na_c1 = [_]f32{2.0};
+    const na_g = [_][]const f32{ &na_g0, &na_g1 };
+    const na_c = [_][]const f32{ &na_c0, &na_c1 };
+    var na_out: [1]f32 = undefined;
+    TpEarlyReducePlan.executeEarlyReduceMergeF32(&na_g, &na_c, &na_out);
+    const mono_rank_order: f32 = (na_g0[0] + na_c0[0]) + (na_g1[0] + na_c1[0]);
+    const wrong_phase_order: f32 = (na_g0[0] + na_g1[0]) + (na_c0[0] + na_c1[0]);
+    try std.testing.expect(mono_rank_order != wrong_phase_order);
+    try std.testing.expectEqual(mono_rank_order, na_out[0]);
 }

@@ -61,6 +61,7 @@ pub const SEED_COL: u32 = 0x12345678;
 pub const SEED_ROW: u32 = 0x9E3779B9;
 
 pub const FLAG_SOA: u32 = 1 << 0;
+pub const FLAG_OUTER_SVH: u32 = 1 << 2;
 pub const FLAG_APPLY_RS: u32 = 1 << 3;
 
 /// Exact FITQ 2.0 odd value-function multipliers (matches `src/loader/fitq.zig`).
@@ -588,6 +589,9 @@ pub const V7MatmulDesc = struct {
     cb3_b_words: [2]u32 = .{ 0, 0 },
     has_cb3: bool = false,
     w4nl_lut: ?[16]i8 = null,
+    /// When true (e.g. `FLAG_OUTER_SVH` with `rot_out > 1`), defer row-dependent
+    /// `row_scale[r] * qad_scale_mult[r]` until after inverse FWHT unrotation.
+    defer_row_scale: bool = false,
     rows: usize,
     cols: usize,
 };
@@ -660,7 +664,7 @@ pub fn matmulHi2V7Simd(
                 for (0..TILE_H) |tr| {
                     const r = r_base + tr;
                     if (r < row_start or r >= row_end) continue;
-                    const qm: f32 = if (desc.qad_scale_mult) |p| p[r] else 1.0;
+                    const qm: f32 = if (desc.defer_row_scale) 1.0 else if (desc.qad_scale_mult) |p| p[r] else 1.0;
                     var val: f32 = acc_f32[tr] * x_sc[m] * qm;
                     if (desc.outlier_k_out > 0) {
                         if (x_raw_row) |xrr| val += evalOutlierDot(desc, r, xrr);
@@ -702,8 +706,11 @@ pub fn matmulHi2V7Simd(
                 for (0..TILE_H) |tr| {
                     const r = r_base + tr;
                     if (r < row_start or r >= row_end) continue;
-                    const qm: f32 = if (desc.qad_scale_mult) |p| p[r] else 1.0;
-                    var val: f32 = acc_f32[tr] * x_sc[m] * desc.row_scale[r] * qm;
+                    var val: f32 = acc_f32[tr] * x_sc[m];
+                    if (!desc.defer_row_scale) {
+                        const qm: f32 = if (desc.qad_scale_mult) |p| p[r] else 1.0;
+                        val *= desc.row_scale[r] * qm;
+                    }
                     if (desc.outlier_k_out > 0) {
                         if (x_raw_row) |xrr| val += evalOutlierDot(desc, r, xrr);
                     }
@@ -1113,9 +1120,13 @@ pub fn computeColdExpertsHi2V7Batch(
                     ctx.ws.x_i8.ptr + p * ctx.hidden,
                 );
 
+                var w13_desc = j.w13;
+                const w13_defer = w13_desc.defer_row_scale or
+                    (j.w13_rot_out > 1 and (j.w13_flags & FLAG_OUTER_SVH) != 0);
+                w13_desc.defer_row_scale = w13_defer;
                 matmulHi2V7Dispatch(
                     ctx.active_isa,
-                    j.w13,
+                    w13_desc,
                     ctx.ws.x_i8.ptr + p * ctx.hidden,
                     ctx.ws.x_sc.ptr + p,
                     x_raw_p.ptr,
@@ -1129,6 +1140,7 @@ pub fn computeColdExpertsHi2V7Batch(
                 };
 
                 // Unrotate W13 gate & up slices before SwiGLU when `w13_rot_out > 1`.
+                // Under `FLAG_OUTER_SVH`, apply row-dependent `row_scale * qad_scale_mult` AFTER inverse FWHT.
                 const gu = ctx.ws.gu_f32[p * ctx.w13_rows ..][0..ctx.w13_rows];
                 const gate = gu[j.row_off_gate..][0..ctx.inter];
                 const up = gu[j.row_off_up..][0..ctx.inter];
@@ -1136,11 +1148,33 @@ pub fn computeColdExpertsHi2V7Batch(
                     unrotateHashSignF32(ctx.vt, gate, j.w13_row_seed, j.w13_row_off + j.row_off_gate, j.w13_rot_out);
                     unrotateHashSignF32(ctx.vt, up, j.w13_row_seed, j.w13_row_off + j.row_off_up, j.w13_rot_out);
                 }
+                if (w13_defer) {
+                    const apply_rs = (j.w13_flags & FLAG_APPLY_RS) != 0;
+                    for (0..ctx.inter) |c| {
+                        const rg = j.row_off_gate + c;
+                        const ru = j.row_off_up + c;
+                        const qm_g: f32 = if (j.w13.qad_scale_mult) |qm| qm[rg] else 1.0;
+                        const qm_u: f32 = if (j.w13.qad_scale_mult) |qm| qm[ru] else 1.0;
+                        if (apply_rs) {
+                            const rs_g: f32 = if (j.w13.cid == V7_DRAFT_U2_CODE_ID) 1.0 else j.w13.row_scale[rg];
+                            const rs_u: f32 = if (j.w13.cid == V7_DRAFT_U2_CODE_ID) 1.0 else j.w13.row_scale[ru];
+                            gate[c] *= rs_g * qm_g;
+                            up[c] *= rs_u * qm_u;
+                        } else {
+                            gate[c] *= qm_g;
+                            up[c] *= qm_u;
+                        }
+                    }
+                }
 
-                // SwiGLU + w2 col-sign FWHT + quantize.
+                // SwiGLU -> preserve pre-FWHT raw W2 activation in `gu[0..inter]` for OutlierStrip,
+                // then apply W2 col-sign FWHT + quantize.
                 const tmp_i = ctx.ws.tmp_f32[p * ctx.max_dim ..][0..ctx.inter];
+                const w2_raw = gu[0..ctx.inter];
                 for (0..ctx.inter) |c| {
-                    var v = siluF32(gate[c]) * up[c];
+                    const raw_v = siluF32(gate[c]) * up[c];
+                    w2_raw[c] = raw_v;
+                    var v = raw_v;
                     if (j.w2_rot_in > 1) v *= hashSign(j.w2_col_seed, j.w2_col_off + @as(u32, @intCast(c)));
                     tmp_i[c] = v;
                 }
@@ -1161,12 +1195,16 @@ pub fn computeColdExpertsHi2V7Batch(
                     act_dst[c] = @intFromFloat(std.math.clamp(roundHalfToEvenF32(tmp_i[c] * inv), -127.0, 127.0));
                 }
 
+                var w2_desc = j.w2;
+                const w2_defer = w2_desc.defer_row_scale or
+                    (j.w2_rot_out > 1 and (j.w2_flags & FLAG_OUTER_SVH) != 0);
+                w2_desc.defer_row_scale = w2_defer;
                 matmulHi2V7Dispatch(
                     ctx.active_isa,
-                    j.w2,
+                    w2_desc,
                     act_dst,
                     ctx.ws.act_sc.ptr + p,
-                    null,
+                    w2_raw.ptr,
                     1,
                     0,
                     ctx.hidden,
@@ -1178,6 +1216,18 @@ pub fn computeColdExpertsHi2V7Batch(
 
                 const out_row = ctx.ws.out_f32[p * ctx.hidden ..][0..ctx.hidden];
                 unrotateHashSignF32(ctx.vt, out_row, j.w2_row_seed, j.w2_row_off, j.w2_rot_out);
+                if (w2_defer) {
+                    const apply_rs = (j.w2_flags & FLAG_APPLY_RS) != 0;
+                    for (0..ctx.hidden) |c| {
+                        const qm: f32 = if (j.w2.qad_scale_mult) |p_qm| p_qm[c] else 1.0;
+                        if (apply_rs) {
+                            const rs: f32 = if (j.w2.cid == V7_DRAFT_U2_CODE_ID) 1.0 else j.w2.row_scale[c];
+                            out_row[c] *= rs * qm;
+                        } else {
+                            out_row[c] *= qm;
+                        }
+                    }
+                }
                 const dst = ctx.out_f16 + p * ctx.out_stride;
                 for (0..ctx.hidden) |c| dst[c] = f32ToF16Bits(out_row[c]);
             }
@@ -1957,4 +2007,134 @@ test "W13 rot_out > 1 is unrotated before SwiGLU for both HI2 v7 and FITQ 2.0" {
     const expect_f2: f64 = @as(f64, @floatFromInt(f2_sum)) * (f2_amax / 127.0) * @as(f64, rs_w2[0]);
     try std.testing.expect(@abs(expect_f2 - wrong_v7) > 1e-2);
     try std.testing.expect(@abs(@as(f64, f16BitsToF32(out_f2_rot[0])) - expect_f2) <= 5e-2);
+}
+
+test "HI2 v7 OUTER_SVH defers row scaling until after unrotation and W2 applies OutlierStrip to raw activation" {
+    const alloc = std.testing.allocator;
+    const hidden: usize = 128;
+    const inter: usize = 128;
+    const pool = try ThreadPool.init(alloc, 1);
+    defer pool.deinit();
+    const vt = isa.vtableFor(.scalar);
+    var ws = try ColdExpertV7Workspace.init(alloc, 1, 1, hidden, inter);
+    defer ws.deinit();
+
+    var x_f16: [hidden]u16 = undefined;
+    var x_raw: [hidden]f32 = undefined;
+    for (0..hidden) |i| {
+        const v: f32 = if (i < 8) 1.0 else 0.1;
+        x_f16[i] = f32ToF16Bits(v);
+        x_raw[i] = f16BitsToF32(x_f16[i]);
+    }
+
+    // Strongly non-uniform row_scale and qad_scale_mult so pre- vs post-unrot scaling diverges sharply.
+    var rs_w13: [2 * inter]f32 = undefined;
+    var qm_w13: [2 * inter]f32 = undefined;
+    var rs_w2: [hidden]f32 = undefined;
+    var qm_w2: [hidden]f32 = undefined;
+    for (0..(2 * inter)) |r| {
+        rs_w13[r] = if ((r % 128) == 0) 0.5 else 0.01;
+        qm_w13[r] = if ((r % 128) == 1) 3.0 else 1.0;
+    }
+    for (0..hidden) |r| {
+        rs_w2[r] = if (r == 0) 0.4 else 0.02;
+        qm_w2[r] = if (r == 0) 2.5 else 1.0;
+    }
+
+    const w13_v7 = try alloc.alloc(u32, ((2 * inter) / TILE_H) * (hidden / TILE_W) * 64);
+    defer alloc.free(w13_v7);
+    @memset(w13_v7, 0x02020202);
+    const w2_v7 = try alloc.alloc(u32, (hidden / TILE_H) * (inter / TILE_W) * 64);
+    defer alloc.free(w2_v7);
+    @memset(w2_v7, 0);
+    // Impulse on row 0 (tile rt=0, row tr=0 across all kt): FWHT-128 spreads equal magnitude
+    // across all 128 output rows, cleanly separating post-unrot (OUTER_SVH) vs pre-unrot scaling.
+    for (0..(inter / TILE_W)) |kt| {
+        const tid = inputMajorAosTileIndex(0, kt, hidden / TILE_H);
+        for (0..4) |wi| w2_v7[tid * 64 + wi] = 0x01010101;
+    }
+
+    // 1. OUTER_SVH on W2 (rot_out=128): post-unrot scale differs from pre-unrot scale.
+    const job_outer = Hi2V7ExpertJob{
+        .w13 = .{ .cid = V7_PLAIN8_CODE_ID, .codes = w13_v7.ptr, .row_scale = &rs_w13, .qad_scale_mult = &qm_w13, .rows = 2 * inter, .cols = hidden },
+        .w13_rot_in = 1,
+        .w13_rot_out = 1,
+        .w13_flags = FLAG_APPLY_RS,
+        .w2 = .{ .cid = V7_PLAIN8_CODE_ID, .codes = w2_v7.ptr, .row_scale = &rs_w2, .qad_scale_mult = &qm_w2, .rows = hidden, .cols = inter },
+        .w2_rot_in = 1,
+        .w2_rot_out = 128,
+        .w2_row_seed = SEED_ROW,
+        .w2_flags = FLAG_APPLY_RS | FLAG_OUTER_SVH,
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    };
+    var job_inner = job_outer;
+    job_inner.w2_flags = FLAG_APPLY_RS; // no OUTER_SVH => scales before unrotation
+
+    var out_outer: [hidden]u16 = undefined;
+    var out_inner: [hidden]u16 = undefined;
+    try computeColdExpertsHi2V7Batch(pool, vt, .scalar, &ws, &x_f16, hidden, &.{job_outer}, &out_outer, hidden, hidden, inter);
+    try computeColdExpertsHi2V7Batch(pool, vt, .scalar, &ws, &x_f16, hidden, &.{job_inner}, &out_inner, hidden, hidden, inter);
+
+    // Under OUTER_SVH, row 0 gets scaled by rs_w2[0] * qm_w2[0] (= 1.0) AFTER FWHT-128,
+    // while row 1 gets scaled by rs_w2[1] * qm_w2[1] (= 0.02); pre-unrot mixes row 0's 1.0 into all rows.
+    const r0_outer = f16BitsToF32(out_outer[0]);
+    const r1_outer = f16BitsToF32(out_outer[1]);
+    const r1_inner = f16BitsToF32(out_inner[1]);
+    // For a row-0 impulse, pre-unrot leaks row 0's 1.0 scale into row 1, whereas OUTER_SVH
+    // scales row 1 by its own rs_w2[1] * qm_w2[1] (= 0.02) AFTER FWHT-128.
+    try std.testing.expect(@abs(r1_outer) > 1e-4);
+    try std.testing.expect(@abs(r1_outer - r1_inner) > 1e-2);
+    try std.testing.expect(@abs(@abs(r0_outer) / @abs(r1_outer) - 50.0) < 2.0);
+
+    // 2. W2 OutlierStrip uses raw pre-FWHT SwiGLU activation (not null).
+    const w2_uniform = try alloc.alloc(u32, (hidden / TILE_H) * (inter / TILE_W) * 64);
+    defer alloc.free(w2_uniform);
+    @memset(w2_uniform, 0x01010101);
+    const out_idx = [_]u16{ 0, 1, 2, 3 };
+    var out_w: [hidden * 4]i8 = undefined;
+    @memset(&out_w, 0);
+    // Large outlier weight on row 0, col 0.
+    out_w[0] = 64;
+    var out_sc: [hidden]u16 = undefined;
+    @memset(&out_sc, f32ToF16Bits(1.0));
+
+    const job_base = Hi2V7ExpertJob{
+        .w13 = .{ .cid = V7_PLAIN8_CODE_ID, .codes = w13_v7.ptr, .row_scale = &rs_w13, .rows = 2 * inter, .cols = hidden },
+        .w13_rot_in = 1,
+        .w13_rot_out = 1,
+        .w2 = .{ .cid = V7_PLAIN8_CODE_ID, .codes = w2_uniform.ptr, .row_scale = &rs_w2, .rows = hidden, .cols = inter },
+        .w2_rot_in = 128,
+        .w2_rot_out = 1,
+        .w2_col_seed = SEED_COL,
+        .row_off_gate = 0,
+        .row_off_up = inter,
+        .token_idx = 0,
+    };
+    var job_outlier = job_base;
+    job_outlier.w2.outlier_k_out = 4;
+    job_outlier.w2.outlier_idx = &out_idx;
+    job_outlier.w2.outlier_w = &out_w;
+    job_outlier.w2.outlier_scale = &out_sc;
+
+    var out_base: [hidden]u16 = undefined;
+    var out_with_outlier: [hidden]u16 = undefined;
+    try computeColdExpertsHi2V7Batch(pool, vt, .scalar, &ws, &x_f16, hidden, &.{job_base}, &out_base, hidden, hidden, inter);
+    try computeColdExpertsHi2V7Batch(pool, vt, .scalar, &ws, &x_f16, hidden, &.{job_outlier}, &out_with_outlier, hidden, hidden, inter);
+
+    // Compute exact expected raw pre-FWHT SwiGLU[0] delta for row 0.
+    var amax_x: f32 = 0.0;
+    for (x_raw) |v| amax_x = @max(amax_x, @abs(v));
+    var sum_xq: i32 = 0;
+    for (x_raw) |v| sum_xq += @intFromFloat(std.math.clamp(roundHalfToEvenF32(v * (127.0 / amax_x)), -127.0, 127.0));
+    const g0 = @as(f32, @floatFromInt(2 * sum_xq)) * (amax_x / 127.0) * rs_w13[0];
+    const up0 = @as(f32, @floatFromInt(2 * sum_xq)) * (amax_x / 127.0) * rs_w13[inter];
+    const raw_act0 = siluF32(g0) * up0;
+    const expected_delta = 64.0 * raw_act0 * 1.0;
+    const actual_delta = f16BitsToF32(out_with_outlier[0]) - f16BitsToF32(out_base[0]);
+    try std.testing.expect(@abs(expected_delta) > 0.5);
+    try std.testing.expect(@abs(actual_delta - expected_delta) <= 0.1 + 0.01 * @abs(expected_delta));
+    // Row 1 has zero outlier weight => untouched.
+    try std.testing.expectEqual(out_base[1], out_with_outlier[1]);
 }
