@@ -26,11 +26,11 @@ The request enters the HTTP server, is normalized and tokenized, and is enqueued
 ![Request lifecycle: clients reach the HTTP server and model engine, which streams token deltas back as SSE while a worker thread owns prefill and decode](assets/hix2-request-lifecycle-light.svg#gh-light-mode-only)
 ![Request lifecycle: clients reach the HTTP server and model engine, which streams token deltas back as SSE while a worker thread owns prefill and decode](assets/hix2-request-lifecycle-dark.svg#gh-dark-mode-only)
 
-The HTTP server in `src/server/io_uring_http.zig` handles requests with Linux `io_uring`. It bounds headers, request bodies, and concurrent connections so an oversized request fails before touching model state. Protocol adapters in `src/server/openai_anthropic.zig`, `src/server/spotlight.zig`, and `src/server/systemone_api.zig` translate wire formats into one internal request. The model engines stay independent of API dialects.
+The HTTP server in `src/server/io_uring_http.zig` handles requests with Linux `io_uring` and falls back to POSIX sockets on macOS. It bounds headers, request bodies, and concurrent connections so an oversized request fails before touching model state. Protocol adapters in `src/server/openai_anthropic.zig`, `src/server/spotlight.zig`, and `src/server/systemone_api.zig` translate wire formats into one internal request. The model engines stay independent of API dialects.
 
-- **Generation:** `/v1/chat/completions`, `/v1/completions`, and `/v1/messages` stream SSE token deltas. The same path accepts text, image, video, and audio content.
+- **Generation:** `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/messages` stream SSE token deltas; `/v1/audio/generations` serves speech output. The same path accepts text, image, video, and audio content.
 - **Scoring and decisions:** `/v1/spotlight` scores candidate items without generating tokens; `/v1/decisions` (and its System One aliases) runs one forward pass and returns structured output.
-- **Operations:** `/health`, `/metrics`, and `/debug/profile` report process, device, and profiling state. The wire protocols and limits are in [guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md) and [MANUAL.md](MANUAL.md).
+- **Operations:** `/health`, `/v1/models`, `/metrics`, and `/debug/profile` report model, device, and profiling state. The wire protocols and limits are in [guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md) and [MANUAL.md](MANUAL.md).
 
 One dedicated worker thread owns the enqueue, step, sampling, and delta loop. Blocking work such as HTTP parsing and SSE writes stays on the server side of the queue. When a client disconnects, the server posts a cancellation request; the engine frees the slot and its cache references on the next safe boundary.
 
@@ -68,7 +68,7 @@ All execution paths submit work through the `DeviceHAL` interface in `src/hal/ha
 | HIP Thin (`--backend hip`) | `dlopen("libamdhip64.so")` | Native glibc parity and compatibility with AMD profiling and debugging tools. |
 | CPU SIMD (`--backend cpu`) | Linux and macOS hosts | GPU-free serving, tests, and benchmarks with separate AVX2, AVX-512, and NEON entry points. |
 
-Several foundation modules, including the `XGrammar-2` mask engine, `LeanAttention` Stream-K scheduler, `nvme_pager` direct-storage path, and shared `DiT`/`ACE-Music` scaffolding, are present as libraries but are not yet wired into the serving CLI.
+Several foundation modules, including the `XGrammar-2` mask engine, `LeanAttention` Stream-K scheduler, `nvme_pager` direct-storage path, shared `DiT`/`ACE-Music` scaffolding, `minimax_h3` video DiT, `hw_encode`, and `EXLR8 v5`, exist as library-only modules outside the serving CLI. The serving boundary is the DeviceHAL and model engine interfaces described above.
 
 ## 3. Memory, weights, and caches
 
@@ -81,7 +81,7 @@ Several foundation modules, including the `XGrammar-2` mask engine, `LeanAttenti
 
 **Offload.** `KvOffloadStore` and `ExpertPager` page cold KV blocks and MoE experts between VRAM, pinned host RAM, and optional `O_DIRECT` storage. `SsdExpertStore` backs the disk tier with aligned, checksummed slabs. The pager decides which pages are live, so model kernels do not manage tier movement.
 
-**Weights and formats.** `.hix2pack` stores a deterministic, SHA-256-checked package with aligned entries and optional single-copy MoE storage. The loaders decode the quantized formats used by each model: `HI2` v4.1 through v7.0 (`HI2BLOB7` is the primary format), `FITQ 2.0` with `FITQ 1.x` compatibility, canonical `HI4`, `GGUF`/`IQ4`, `TrellisMX`, and `MXFP4`/`MXFP8`. One quantized weight layout is shared by prefill and decode; tensor-parallel shards are selected while loading. GLP v1–v5 and Activation-Space Programming evaluate compact weight programs inside the same zero-eager graph pipeline; the contract is in [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md). The full format matrix is in [TESTED_MODELS.md](TESTED_MODELS.md).
+**Weights and formats.** `.hix2pack` stores a deterministic, SHA-256-checked package with aligned entries and optional single-copy MoE storage. The loaders parse and load quantized weight formats directly into VRAM, and kernels dequantize tiles on the fly: `HI2` v4.1 through v7.0 (`HI2BLOB7` is the primary format), `FITQ 2.0` with `FITQ 1.x` compatibility, canonical `HI4`, `GGUF`/`IQ4`, `TrellisMX`, and `MXFP4`/`MXFP8`. One quantized weight layout is shared by prefill and decode; tensor-parallel shards are selected while loading. GLP v1–v5 and Activation-Space Programming evaluate compact weight programs inside the same zero-eager graph pipeline; the contract is in [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md). The full format matrix is in [TESTED_MODELS.md](TESTED_MODELS.md).
 
 ## 4. Speculative decoding
 
@@ -118,7 +118,7 @@ Each model family owns its kernels, state machines, and format rules under `src/
 
 | Model group | Families | Execution profile |
 | --- | --- | --- |
-| Large MoE and hybrid decoders | DeepSeek-V4.1, Hy4.1-Flash-INT4, Mistral-5-Nano, Muse-Glimmer-1.5 | Tensor and pipeline parallelism; sparse attention or expert paging; `DSpark`, `MTP`, `DFlash-2`, or `DFly2.1`; Spotlight scoring. |
+| Large MoE and hybrid decoders | DeepSeek-V4.1, Hy4.1-Flash-INT4, Mistral-5-Nano (Pixtral vision), Muse-Glimmer-1.5 | Tensor and pipeline parallelism; sparse attention or expert paging; `DSpark`, `MTP`, `DFlash-2`, or `DFly2.1`; Spotlight scoring. |
 | Qwen4 | Qwen4-35B-A3B | Hybrid attention and recurrent state; persistent decode and verify megakernels; `MTP`, `DFlash-2`, `SoloSpec` + `LiteTree`; vision and Spotlight. |
 | Inkling-2 | Inkling-2-Mini | Looped core with a persistent megakernel and DSpark; vision and Spotlight. |
 | Omni and decision models | LFM3-Omni / LFM3-2B, `d1-Omni-2B` / `d1-2B` | Single-GPU multimodal path with vision, audio, speech, and System One decisions; CPU SIMD support for diagnostics. |

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg viewBox="0 0 1535 684" data-reader-fit="intrinsic-height" data-reader-min-text="8.5" data-reader-primary-text="13.5" data-layout-contract="readable-v2" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-workflow-craft="" style="--flow-cycle: 14.559s; width: 1535px; height: 684px; min-width: 0px;" width="1535" height="684" xmlns="http://www.w3.org/2000/svg" data-theme="light"><style>
+<svg viewBox="0 0 1529 684" data-reader-fit="intrinsic-height" data-reader-min-text="8.5" data-reader-primary-text="13.5" data-layout-contract="readable-v2" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-workflow-craft="" style="--flow-cycle: 14.559s; width: 1529px; height: 684px; min-width: 0px;" width="1529" height="684" xmlns="http://www.w3.org/2000/svg" data-theme="light"><style>
 /*
 JetBrains Mono variable WOFF2 subsets from Google Fonts service revision v24.
 These fixed bytes are shared by the viewer and its SVG/raster exports.
@@ -740,7 +740,7 @@ svg[data-node-ui][data-workflow-craft]:is([data-preset="classic"], [data-preset=
 :is([data-theme="dark"] svg[data-node-ui][data-workflow-craft]:is([data-preset="classic"], [data-preset="signal-flow"]), svg[data-node-ui][data-workflow-craft]:is([data-preset="classic"], [data-preset="signal-flow"])[data-theme="dark"]) [data-legend] g[data-legend-semantic-kind] &gt; text { fill: rgb(203, 213, 225); font-size: 11.5px; }
 svg[data-node-ui][data-workflow-craft] .grid-footer-rule { stroke: var(--panel-border); stroke-width: 1px; opacity: 0.85; }
 :root, svg { --bg: #f4f5f7; --grid: #e9edf2; --canvas-dot: #e2e7ec; --text: #111827; --text-muted: #5b6474; --text-dim: #9aa3b2; --text-faint: #6b7280; --text-heading: color-mix(in srgb,#5b6474 70%,#111827); --panel: #ffffff; --panel-border: #e5e7eb; --lane-fill: rgba(248,250,252,0.65); --lane-stroke: #cbd5e1; --arrow: #64748b; --arrow-emphasis: #059669; --arrow-security: #b43b57; --arrow-dashed: #6d4fc2; --edge-label: #5b6474; --mask: #ffffff; --sigil-fill-mix: 11%; --sigil-stroke-mix: 88%; --frontend-fill: rgba(34,211,238,0.15); --frontend-stroke: #0891b2; --backend-fill: rgba(52,211,153,0.18); --backend-stroke: #059669; --database-fill: rgba(167,139,250,0.2); --database-stroke: #7c3aed; --cloud-fill: rgba(251,191,36,0.18); --cloud-stroke: #d97706; --security-fill: rgba(251,113,133,0.15); --security-stroke: #e11d48; --messagebus-fill: rgba(251,146,60,0.15); --messagebus-stroke: #ea580c; --external-fill: rgba(148,163,184,0.18); --external-stroke: #64748b; --frontend-card-fill: color-mix(in srgb,#0891b2 6%,#ffffff); --backend-card-fill: color-mix(in srgb,#059669 6%,#ffffff); --database-card-fill: color-mix(in srgb,#7c3aed 5%,#ffffff); --cloud-card-fill: color-mix(in srgb,#d97706 5%,#ffffff); --security-card-fill: color-mix(in srgb,#e11d48 5%,#ffffff); --messagebus-card-fill: color-mix(in srgb,#ea580c 6%,#ffffff); --external-card-fill: color-mix(in srgb,#64748b 6%,#ffffff); --toolbar-bg: rgba(255,255,255,0.92); --toolbar-border: #cbd5e1; --toolbar-text: #334155; --toolbar-hover: #ffffff; --toolbar-menu-bg: #ffffff; --reader-accent: #077f9c; --sketch-region-fill: ; --sketch-region-stroke: ; --sketch-sg-fill: ; --sketch-sg-stroke: ; --sketch-hachure-opacity: ; --sketch-hachure-fill-opacity: ; --sketch-hachure-extra-display: ; --sketch-hachure-extra-fill-opacity: ; --sketch-edge-width: ; --sketch-soft-shadow-color: ; --sketch-soft-shadow-opacity: ; --sketch-shadow: ; --sketch-ink: ; --archify-active-label-clip: ; --archify-read-pill: ; --flow-cycle: ; --flow-halo-peak: ; --flow-glow-peak: ; --flow-tail-peak: ; --flow-head-peak: ; --flow-wake-peak: ; --flow-ripple-peak: ; --flow-peak: ; }
-</style><rect x="0" y="0" width="1535" height="684" fill="#f4f5f7"/><metadata id="archify-software-notices">NOTICE
+</style><rect x="0" y="0" width="1529" height="684" fill="#f4f5f7"/><metadata id="archify-software-notices">NOTICE
 Archify
 Copyright (c) 2026 tt-a1i (Archify)
 Copyright (c) 2025 Cocoon AI
@@ -1226,19 +1226,19 @@ opened. The complete license is preserved in
         <rect width="100%" height="100%" fill="url(#grid)"/>
 
         <!-- Swimlanes -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-0" x="40" y="16" width="1479" height="120" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-0" x="40" y="16" width="1473" height="120" rx="10" class="c-lane" stroke-width="1"/>
         <rect x="50" y="22" width="165" height="20" rx="6" class="wf-lane-pill"/>
         <text x="60" y="36" class="t-heading wf-lane-title" font-size="11.5" font-weight="650">01 / Engine scheduler</text>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-1" x="40" y="172" width="1479" height="120" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-1" x="40" y="172" width="1473" height="120" rx="10" class="c-lane" stroke-width="1"/>
         <rect x="50" y="178" width="145" height="20" rx="6" class="wf-lane-pill"/>
         <text x="60" y="192" class="t-heading wf-lane-title" font-size="11.5" font-weight="650">02 / Drafter / GPU</text>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-2" x="40" y="328" width="1479" height="120" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-2" x="40" y="328" width="1473" height="120" rx="10" class="c-lane" stroke-width="1"/>
         <rect x="50" y="334" width="186" height="20" rx="6" class="wf-lane-pill"/>
         <text x="60" y="348" class="t-heading wf-lane-title" font-size="11.5" font-weight="650">03 / Target verify / GPU</text>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-3" x="40" y="484" width="1479" height="120" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="lane" data-composition-frame-id="lane-3" x="40" y="484" width="1473" height="120" rx="10" class="c-lane" stroke-width="1"/>
         <rect x="50" y="490" width="248" height="20" rx="6" class="wf-lane-pill"/>
         <text x="60" y="504" class="t-heading wf-lane-title" font-size="11.5" font-weight="650">04 / State and KV / accepted tail</text>
 
@@ -1249,12 +1249,12 @@ opened. The complete license is preserved in
 
 
         <!-- Edge paths -->
-        <path data-edge-from="compare" data-edge-to="emit" data-edge-label="accepted + 1 token" data-edge-key="0" data-edge-id="compare-emit" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="1204,91;1305,91" d="M 1204 91 L 1305 91" class="a-emphasis" data-animate="edge" style="--step: 4;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="compare" data-edge-to="emit" data-edge-label="all K accepted (K+1)" data-edge-key="0" data-edge-id="compare-emit" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="1204,91;1299,91" d="M 1204 91 L 1299 91" class="a-emphasis" data-animate="edge" style="--step: 4;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="compare" data-edge-to="rollback" data-edge-label="partial or zero accept" data-edge-key="1" data-edge-id="compare-rollback" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="1092,127;1092,523" d="M 1092 127 L 1092 523" class="a-default" data-animate="edge" style="--step: 7;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="draft" data-edge-to="verify" data-edge-label="draft tokens" data-edge-key="2" data-edge-id="draft-verify" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="752,247;866,247;866,367" d="M 752 247 L 854 247 Q 866 247 866 259 L 866 367" class="a-emphasis" data-animate="edge" style="--step: 2;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
-        <path data-edge-from="emit" data-edge-to="persist" data-edge-label="commit state" data-edge-key="3" data-edge-id="emit-persist" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="1405,127;1405,523" d="M 1405 127 L 1405 523" class="a-default" data-animate="edge" style="--step: 9;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="emit" data-edge-to="persist" data-edge-label="commit state" data-edge-key="3" data-edge-id="emit-persist" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="1399,127;1399,523" d="M 1399 127 L 1399 523" class="a-default" data-animate="edge" style="--step: 9;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="ready" data-edge-to="select" data-edge-label="decode batch" data-edge-key="4" data-edge-id="ready-select" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="234,91;352,91" d="M 234 91 L 352 91" class="a-emphasis" data-animate="edge" style="--step: 0;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
-        <path data-edge-from="rollback" data-edge-to="emit" data-edge-label="replay accepted prefix" data-edge-key="5" data-edge-id="rollback-emit" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="1204,559;1292.5,559;1292.5,143;1381,143;1381,127" d="M 1204 559 L 1284.5 559 Q 1292.5 559 1292.5 551 L 1292.5 151 Q 1292.5 143 1300.5 143 L 1377 143 Q 1381 143 1381 139 L 1381 127" class="a-default" data-animate="edge" style="--step: 11;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="rollback" data-edge-to="emit" data-edge-label="emit accepted / fix token" data-edge-key="5" data-edge-id="rollback-emit" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="1204,559;1289.5,559;1289.5,143;1375,143;1375,127" d="M 1204 559 L 1281.5 559 Q 1289.5 559 1289.5 551 L 1289.5 151 Q 1289.5 143 1297.5 143 L 1371 143 Q 1375 143 1375 139 L 1375 127" class="a-default" data-animate="edge" style="--step: 11;" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <path data-edge-from="select" data-edge-to="draft" data-edge-label="K &gt; 0" data-edge-key="6" data-edge-id="select-draft" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="536,91;656,91;656,211" d="M 536 91 L 644 91 Q 656 91 656 103 L 656 211" class="a-emphasis" data-animate="edge" style="--step: 1;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         <path data-edge-from="select" data-edge-to="snapshot" data-edge-label="save state" data-edge-key="7" data-edge-id="select-snapshot" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="458,127;458,559;560,559" d="M 458 127 L 458 547 Q 458 559 470 559 L 560 559" class="a-dashed" data-animate="edge" style="--step: 12;" stroke-width="1.4" marker-end="url(#arrowhead-dashed)"/>
         <path data-edge-from="snapshot" data-edge-to="rollback" data-edge-label="restore target state" data-edge-key="8" data-edge-id="snapshot-rollback" data-composition-routing="workflow-v2-auto" data-edge-role="" data-composition-points="752,559;980,559" d="M 752 559 L 980 559" class="a-dashed" data-animate="edge" style="--step: 12;" stroke-width="1.4" marker-end="url(#arrowhead-dashed)"/>
@@ -1297,13 +1297,13 @@ opened. The complete license is preserved in
 
         <g id="node-emit" data-node-id="emit" data-node-label="Emit accepted tokens" tabindex="0" role="button" aria-label="Focus Emit accepted tokens, commit count + bonus or fix token, Engine scheduler" aria-pressed="false" data-node-kind="backend" data-node-sublabel="commit count + bonus or fix token" data-node-context="Engine scheduler" data-node-card=""><title>Emit accepted tokens · commit count + bonus or fix token · Engine scheduler</title>
 
-          <rect x="1305" y="55" width="200" height="72" rx="10" class="c-mask"/>
-          <rect x="1305" y="55" width="200" height="72" rx="10" class="c-backend" data-animate="node" style="--step: 5; --flow-node-name: archify-relay-node-7;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="webhook" class="semantic-sigil s-backend" transform="translate(1320.6666666666667 79.66666666666666) scale(1.4166666666666667)"><rect class="sigil-badge" x="-4" y="-4" width="24" height="24" rx="6.5"/>
+          <rect x="1299" y="55" width="200" height="72" rx="10" class="c-mask"/>
+          <rect x="1299" y="55" width="200" height="72" rx="10" class="c-backend" data-animate="node" style="--step: 5; --flow-node-name: archify-relay-node-7;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="webhook" class="semantic-sigil s-backend" transform="translate(1314.6666666666667 79.66666666666666) scale(1.4166666666666667)"><rect class="sigil-badge" x="-4" y="-4" width="24" height="24" rx="6.5"/>
             <path d="M10.6 4a2.6 2.6 0 1 0-4.3 2L3.9 11m-2.5-1a2.7 2.7 0 1 0 5.2 1h5.5m-1.4 2.3a2.7 2.7 0 1 0 .7-4.9L8 4"/>
           </g>
-          <text data-node-label="" x="1357" y="79.5" class="t-primary" font-size="11.3" font-weight="600" text-anchor="start" data-card-width="138">Emit accepted tokens</text>
-          <text x="1357" y="103.5" class="t-muted" font-size="11" text-anchor="start" data-card-width="138"><tspan x="1357" dy="-7">commit count + </tspan><tspan x="1357" dy="14">bonus or fix token</tspan></text>
+          <text data-node-label="" x="1351" y="79.5" class="t-primary" font-size="11.3" font-weight="600" text-anchor="start" data-card-width="138">Emit accepted tokens</text>
+          <text x="1351" y="103.5" class="t-muted" font-size="11" text-anchor="start" data-card-width="138"><tspan x="1351" dy="-7">commit count + </tspan><tspan x="1351" dy="14">bonus or fix token</tspan></text>
         </g>
 
         <g id="node-draft" data-node-id="draft" data-node-label="Draft K tokens" tabindex="0" role="button" aria-label="Focus Draft K tokens, DSpark / MTP / DFlash-2 / SoloSpec, Drafter / GPU" aria-pressed="false" data-node-kind="backend" data-node-sublabel="DSpark / MTP / DFlash-2 / SoloSpec" data-node-context="Drafter / GPU" data-node-card=""><title>Draft K tokens · DSpark / MTP / DFlash-2 / SoloSpec · Drafter / GPU</title>
@@ -1352,20 +1352,20 @@ opened. The complete license is preserved in
 
         <g id="node-persist" data-node-id="persist" data-node-label="Persist accepted KV" tabindex="0" role="button" aria-label="Focus Persist accepted KV, advance sequence position, State and KV / accepted tail" aria-pressed="false" data-node-kind="database" data-node-sublabel="advance sequence position" data-node-context="State and KV / accepted tail" data-node-card=""><title>Persist accepted KV · advance sequence position · State and KV / accepted tail</title>
 
-          <rect x="1305" y="523" width="200" height="72" rx="10" class="c-mask"/>
-          <rect x="1305" y="523" width="200" height="72" rx="10" class="c-database" data-animate="node" style="--step: 12; --flow-node-name: archify-relay-node-8;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(1320.6666666666667 547.6666666666666) scale(1.4166666666666667)"><rect class="sigil-badge" x="-4" y="-4" width="24" height="24" rx="6.5"/>
+          <rect x="1299" y="523" width="200" height="72" rx="10" class="c-mask"/>
+          <rect x="1299" y="523" width="200" height="72" rx="10" class="c-database" data-animate="node" style="--step: 12; --flow-node-name: archify-relay-node-8;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(1314.6666666666667 547.6666666666666) scale(1.4166666666666667)"><rect class="sigil-badge" x="-4" y="-4" width="24" height="24" rx="6.5"/>
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" x="1357" y="547.5" class="t-primary" font-size="11.9" font-weight="600" text-anchor="start" data-card-width="138">Persist accepted KV</text>
-          <text x="1357" y="571.5" class="t-muted" font-size="11" text-anchor="start" data-card-width="138"><tspan x="1357" dy="-7">advance sequence </tspan><tspan x="1357" dy="14">position</tspan></text>
+          <text data-node-label="" x="1351" y="547.5" class="t-primary" font-size="11.9" font-weight="600" text-anchor="start" data-card-width="138">Persist accepted KV</text>
+          <text x="1351" y="571.5" class="t-muted" font-size="11" text-anchor="start" data-card-width="138"><tspan x="1351" dy="-7">advance sequence </tspan><tspan x="1351" dy="14">position</tspan></text>
         </g>
 
         <!-- Edge labels -->
-        <g data-edge-from="compare" data-edge-to="emit" data-edge-label="accepted + 1 token" data-edge-key="0" data-edge-id="compare-emit">
-          <rect x="1216" y="72.5" width="69" height="37" rx="8" class="c-mask c-pill c-pill-emphasis" data-pill-multiline=""/>
-          <text x="1250.5" y="94" class="t-edge-emphasis" font-size="10.5" font-weight="500" text-anchor="middle"><tspan x="1250.5" dy="-7.5">accepted </tspan><tspan x="1250.5" dy="15">+ 1 token</tspan></text>
+        <g data-edge-from="compare" data-edge-to="emit" data-edge-label="all K accepted (K+1)" data-edge-key="0" data-edge-id="compare-emit">
+          <rect x="1216" y="65" width="63" height="52" rx="8" class="c-mask c-pill c-pill-emphasis" data-pill-multiline=""/>
+          <text x="1247.5" y="94" class="t-edge-emphasis" font-size="10.5" font-weight="500" text-anchor="middle"><tspan x="1247.5" dy="-15">all K </tspan><tspan x="1247.5" dy="15">accepted </tspan><tspan x="1247.5" dy="15">(K+1)</tspan></text>
         </g>
         <g data-edge-from="compare" data-edge-to="rollback" data-edge-label="partial or zero accept" data-edge-key="1" data-edge-id="compare-rollback">
           <rect x="1006" y="207.5" width="80" height="37" rx="8" class="c-mask c-pill c-pill-default" data-pill-multiline=""/>
@@ -1376,16 +1376,16 @@ opened. The complete license is preserved in
           <text x="809" y="250.85" class="t-edge-emphasis" font-size="11" font-weight="500" text-anchor="middle">draft tokens</text>
         </g>
         <g data-edge-from="emit" data-edge-to="persist" data-edge-label="commit state" data-edge-key="3" data-edge-id="emit-persist">
-          <rect x="1313" y="215" width="86" height="22" rx="11" class="c-mask c-pill c-pill-default"/>
-          <text x="1356" y="229.85" class="t-edge-default" font-size="11" font-weight="500" text-anchor="middle">commit state</text>
+          <rect x="1307" y="215" width="86" height="22" rx="11" class="c-mask c-pill c-pill-default"/>
+          <text x="1350" y="229.85" class="t-edge-default" font-size="11" font-weight="500" text-anchor="middle">commit state</text>
         </g>
         <g data-edge-from="ready" data-edge-to="select" data-edge-label="decode batch" data-edge-key="4" data-edge-id="ready-select">
           <rect x="246" y="80" width="86" height="22" rx="11" class="c-mask c-pill c-pill-emphasis"/>
           <text x="289" y="94.85" class="t-edge-emphasis" font-size="11" font-weight="500" text-anchor="middle">decode batch</text>
         </g>
-        <g data-edge-from="rollback" data-edge-to="emit" data-edge-label="replay accepted prefix" data-edge-key="5" data-edge-id="rollback-emit">
-          <rect x="1216.75" y="533" width="63" height="52" rx="8" class="c-mask c-pill c-pill-default" data-pill-multiline=""/>
-          <text x="1248.25" y="562" class="t-edge-default" font-size="10.5" font-weight="500" text-anchor="middle"><tspan x="1248.25" dy="-15">replay </tspan><tspan x="1248.25" dy="15">accepted </tspan><tspan x="1248.25" dy="15">prefix</tspan></text>
+        <g data-edge-from="rollback" data-edge-to="emit" data-edge-label="emit accepted / fix token" data-edge-key="5" data-edge-id="rollback-emit">
+          <rect x="1209.75" y="533" width="74" height="52" rx="8" class="c-mask c-pill c-pill-default" data-pill-multiline=""/>
+          <text x="1246.75" y="562" class="t-edge-default" font-size="10.5" font-weight="500" text-anchor="middle"><tspan x="1246.75" dy="-15">emit </tspan><tspan x="1246.75" dy="15">accepted / </tspan><tspan x="1246.75" dy="15">fix token</tspan></text>
         </g>
         <g data-edge-from="select" data-edge-to="draft" data-edge-label="K &gt; 0" data-edge-key="6" data-edge-id="select-draft">
           <rect x="573" y="80" width="46" height="22" rx="11" class="c-mask c-pill c-pill-emphasis"/>
@@ -1405,16 +1405,16 @@ opened. The complete license is preserved in
         </g>
 
         <!-- Legend -->
-        <line x1="40" y1="620" x2="1519" y2="620" class="grid-footer-rule"/>
+        <line x1="40" y1="620" x2="1513" y2="620" class="grid-footer-rule"/>
         <g data-legend="">
           <text x="40" y="648" class="t-muted" font-size="12" font-weight="650">Legend</text>
-          <g data-legend-semantic-kind="backend" data-legend-x="99" data-legend-baseline="648" data-legend-width="79">
+          <g data-legend-semantic-kind="backend" data-legend-x="99" data-legend-baseline="648" data-legend-width="129">
             <rect x="99" y="639" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
-            <text x="121" y="648" class="t-muted" font-size="11.5" font-weight="500">Logic</text>
+            <text x="121" y="648" class="t-muted" font-size="11.5" font-weight="500">Engine / GPU</text>
           </g>
-          <g data-legend-semantic-kind="database" data-legend-x="192" data-legend-baseline="648" data-legend-width="129">
-            <rect x="192" y="639" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
-            <text x="214" y="648" class="t-muted" font-size="11.5" font-weight="500">Data / state</text>
+          <g data-legend-semantic-kind="database" data-legend-x="242" data-legend-baseline="648" data-legend-width="129">
+            <rect x="242" y="639" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="264" y="648" class="t-muted" font-size="11.5" font-weight="500">State and KV</text>
           </g>
         </g>
       </svg>
