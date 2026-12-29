@@ -1414,7 +1414,7 @@ pub const PpCoordinator = struct {
                         self.total_spec_steps += 1;
                         self.total_spec_proposed += k_draft;
                         self.total_spec_accepted += n_accepted;
-                        self.total_decode_steps += 1;
+                        self.total_decode_steps += @as(u64, n_accepted) + 1;
 
                         for (0..n_accepted) |di| {
                             if (!sl.in_use) break;
@@ -2261,4 +2261,6 @@ test "PpCoordinator speculative verify matches greedy target across accept, reje
     const m = coord.snapshotMetrics();
     try t.expect(m.total_spec_steps >= 2);
     try t.expect(m.total_spec_accepted >= 2);
+    try t.expectEqual(m.total_spec_accepted + m.total_spec_steps, m.total_decode_steps);
+    try t.expectEqual(@as(u64, mocks[0].committed_pos - 4), m.total_decode_steps);
 }

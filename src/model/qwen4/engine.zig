@@ -4684,6 +4684,10 @@ pub const Qwen4Engine = struct {
         return has_mtp and @import("util").sampling.isGreedy(sampling);
     }
 
+    pub fn shouldRestorePpMtpDraftState(ver_n: u32) bool {
+        return ver_n > 2;
+    }
+
     pub fn setPpChannels(
         self: *Qwen4Engine,
         pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
@@ -4814,6 +4818,31 @@ pub const Qwen4Engine = struct {
         if (k_draft == 0) return 0;
         out_drafts[0] = ms.first_draft_tok;
         if (k_draft > 1) {
+            const w: usize = @intCast(self.tp_world);
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                const rr = &mt.ranks[r];
+                const rsz = rr.idx_k_ring[slot_idx].size;
+                if (rsz > 0) {
+                    try rr.submitD2DCopy(
+                        self.device,
+                        rk.q,
+                        rk.k.batch_copy_u32,
+                        3,
+                        rr.idx_k_ring[slot_idx].va,
+                        rr.idx_ring_save[slot_idx].va,
+                        rsz,
+                        types.q_pipe,
+                    );
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+            }
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                if (mt.ranks[r].idx_k_ring[slot_idx].size > 0) {
+                    try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+            }
             const local_pos_before: u32 = @intCast(@as(usize, pos_before) -| ms.pos_offset);
             var prep_dummy: [mtp_mod.MAX_MTP_DRAFT]u32 = @splat(0);
             const kv_prep_item = [_]mtp_mod.MtpBatchItem{.{
@@ -4958,13 +4987,42 @@ pub const Qwen4Engine = struct {
         }
         if (self.mtp) |*mt| {
             const ms = &mt.slots[slot_idx];
+            const local_pos: u32 = @intCast(@as(usize, pos_before) -| ms.pos_offset);
+            // Match `runDecodeSpecStep`: restore the saved indexer ring and drop speculative
+            // MTP KV suffix from chained drafting (`k_draft > 1`, i.e. `ver_n > 2`) before resync.
+            if (shouldRestorePpMtpDraftState(ver_n)) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    const rr = &mt.ranks[r];
+                    const rsz = rr.idx_k_ring[slot_idx].size;
+                    if (rsz > 0) {
+                        try rr.submitD2DCopy(
+                            self.device,
+                            rk.q,
+                            rk.k.batch_copy_u32,
+                            4,
+                            rr.idx_ring_save[slot_idx].va,
+                            rr.idx_k_ring[slot_idx].va,
+                            rsz,
+                            types.q_pipe,
+                        );
+                        try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    }
+                }
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    if (mt.ranks[r].idx_k_ring[slot_idx].size > 0) {
+                        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    }
+                }
+                for (mt.ranks) |*rr| rr.kv_pager.truncateSequence(slot_idx, local_pos);
+            }
             var next_toks: [mtp_mod.MAX_VERIFY_ROWS]u32 = @splat(0);
             if (n_accepted > 0) {
                 @memcpy(next_toks[0..n_accepted], tokens[1 .. 1 + n_accepted]);
             }
             next_toks[n_accepted] = bonus_tok;
             const target_s_vas = try mt.stageTargetSFromScratch(self, 0, commit_n);
-            const local_pos: u32 = @intCast(@as(usize, pos_before) -| ms.pos_offset);
             const next_d0 = try mt.mtpForwardTokensEx(
                 self,
                 slot_idx,
@@ -6673,4 +6731,8 @@ test "Qwen4Engine skips PP MTP maintenance for stochastic requests" {
     try std.testing.expect(Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.7, .top_k = 1 }));
     try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.7 }));
     try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(false, .{ .temperature = 0.0 }));
+    try std.testing.expect(!Qwen4Engine.shouldRestorePpMtpDraftState(1));
+    try std.testing.expect(!Qwen4Engine.shouldRestorePpMtpDraftState(2));
+    try std.testing.expect(Qwen4Engine.shouldRestorePpMtpDraftState(3));
+    try std.testing.expect(Qwen4Engine.shouldRestorePpMtpDraftState(6));
 }
