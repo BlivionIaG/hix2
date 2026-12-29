@@ -1110,18 +1110,25 @@ pub fn pipelineCacheFileName(
     );
 }
 
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
+    if (buf.len == 0) return null;
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch return null;
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
 pub fn resolvePipelineCachePath(buf: *[512]u8, filename: []const u8) ?[:0]const u8 {
     if (comptime builtin.os.tag == .windows) {
         if (std.c.getenv("LOCALAPPDATA")) |raw| {
             const base = std.mem.span(raw);
             if (base.len > 0) {
-                return std.fmt.bufPrintZ(buf, "{s}\\hix2\\vulkan_pipeline_cache\\{s}", .{ base, filename }) catch null;
+                return bufPrintZ(buf, "{s}\\hix2\\vulkan_pipeline_cache\\{s}", .{ base, filename });
             }
         }
         if (std.c.getenv("USERPROFILE")) |raw| {
             const base = std.mem.span(raw);
             if (base.len > 0) {
-                return std.fmt.bufPrintZ(buf, "{s}\\.cache\\hix2\\vulkan_pipeline_cache\\{s}", .{ base, filename }) catch null;
+                return bufPrintZ(buf, "{s}\\.cache\\hix2\\vulkan_pipeline_cache\\{s}", .{ base, filename });
             }
         }
         return null;
@@ -1129,13 +1136,13 @@ pub fn resolvePipelineCachePath(buf: *[512]u8, filename: []const u8) ?[:0]const 
         if (std.c.getenv("XDG_CACHE_HOME")) |raw| {
             const base = std.mem.span(raw);
             if (base.len > 0) {
-                return std.fmt.bufPrintZ(buf, "{s}/hix2/vulkan_pipeline_cache/{s}", .{ base, filename }) catch null;
+                return bufPrintZ(buf, "{s}/hix2/vulkan_pipeline_cache/{s}", .{ base, filename });
             }
         }
         if (std.c.getenv("HOME")) |raw| {
             const base = std.mem.span(raw);
             if (base.len > 0) {
-                return std.fmt.bufPrintZ(buf, "{s}/.cache/hix2/vulkan_pipeline_cache/{s}", .{ base, filename }) catch null;
+                return bufPrintZ(buf, "{s}/.cache/hix2/vulkan_pipeline_cache/{s}", .{ base, filename });
             }
         }
         return null;
@@ -1203,16 +1210,40 @@ fn hasExtension(exts: []const VkExtensionProperties, name: [:0]const u8) bool {
     return false;
 }
 
-fn openVulkanLoader() hal.Error!std.DynLib {
+const VulkanDynLib = if (builtin.os.tag == .windows) struct {
+    handle: *anyopaque,
+
+    const win = struct {
+        extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) c_int;
+    };
+
+    fn open(name: [:0]const u8) !VulkanDynLib {
+        const h = win.LoadLibraryA(name.ptr) orelse return error.VulkanUnavailable;
+        return .{ .handle = h };
+    }
+
+    fn lookup(self: *VulkanDynLib, comptime T: type, name: [:0]const u8) ?T {
+        const p = win.GetProcAddress(self.handle, name.ptr) orelse return null;
+        return @ptrCast(@alignCast(p));
+    }
+
+    fn close(self: *VulkanDynLib) void {
+        _ = win.FreeLibrary(self.handle);
+    }
+} else std.DynLib;
+
+fn openVulkanLoader() hal.Error!VulkanDynLib {
     for (loaderCandidateNames()) |name| {
-        if (std.DynLib.open(name)) |lib| {
+        if (VulkanDynLib.open(name)) |lib| {
             return lib;
         } else |_| {}
     }
     return error.VulkanUnavailable;
 }
 
-fn loadInstanceApi(lib: *std.DynLib) hal.Error!InstanceApi {
+fn loadInstanceApi(lib: *VulkanDynLib) hal.Error!InstanceApi {
     const gipa = lib.lookup(FnVkGetInstanceProcAddr, "vkGetInstanceProcAddr") orelse return error.VulkanUnavailable;
     const create_instance = try loadInstanceSym(FnVkCreateInstance, gipa, null, "vkCreateInstance");
     return .{
@@ -1349,7 +1380,7 @@ const DeviceState = struct {
 
 pub const VulkanHal = struct {
     allocator: std.mem.Allocator,
-    lib: std.DynLib,
+    lib: VulkanDynLib,
     inst_api: InstanceApi,
     instance: VkInstance = null,
     num_devs: u32 = 0,
@@ -1795,7 +1826,7 @@ pub const VulkanHal = struct {
         var tmp_buf: [544]u8 = undefined;
         const fname = pipelineCacheFileName(&fname_buf, ds.caps.vendor_id, ds.caps.device_id, ds.caps.driver_version, ds.caps.pipeline_cache_uuid) catch return;
         const cache_path = resolvePipelineCachePath(&path_buf, fname) orelse return;
-        const tmp_path = std.fmt.bufPrintZ(&tmp_buf, "{s}.tmp.{d}", .{ cache_path, util.getPid() }) catch return;
+        const tmp_path = bufPrintZ(&tmp_buf, "{s}.tmp.{d}", .{ cache_path, util.getPid() }) orelse return;
 
         var data_size: usize = 0;
         if (ds.api.get_pipeline_cache_data(ds.dev, ds.pipeline_cache, &data_size, null) != VK_SUCCESS or data_size == 0) return;
@@ -2455,7 +2486,7 @@ pub const VulkanHal = struct {
         const box = signalBox(sig) orelse return error.InvalidGpu;
 
         // Flush pending work on `q` before waiting on a timeline semaphore.
-        self.flushQueue(q);
+        flushQueue(ctx, q);
 
         const ds = &self.devs[box.dev_idx];
         if (!ds.active) return error.InvalidGpu;
