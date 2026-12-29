@@ -1903,13 +1903,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         probe_wait_full;
     const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, wait_target);
+    const q4_plan_emb_free: u64 = if (c.host_embed_opt != @as(?bool, false)) pack_info.embed_bytes else 0;
+    const q4_plan_rem_vram: u64 = q4_avail_vram -| ((q4_est_full.weights_bytes -| q4_plan_emb_free) +| init_fixed_overflow);
+    const q4_need_1536_sc: u64 = q4_base_scratch +| @as(u64, 1536) * q4_per_tok_scratch;
     const q4_plan_chunk: u32 = resolveQwen4PlanningChunk(
         q4_target_chunk,
         q4_rdna3_tp1_1536_eligible,
         q4_eff_cu_count,
         c.tp_world,
         q4_avail_vram,
-        (explicit_moe_mb orelse 0) > 0,
+        ((explicit_moe_mb orelse 0) > 0) or (q4_plan_rem_vram < q4_need_1536_sc),
     );
     const q4_target_scratch: u64 = q4_base_scratch + @as(u64, q4_plan_chunk) * q4_per_tok_scratch;
     const q4_hc_shard_override = qwen4HcShardOverride();
