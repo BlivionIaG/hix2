@@ -61,7 +61,7 @@ hix2 serve LiquidAI/d1-2B --backend cpu --cpu-threads 8 --host 127.0.0.1 --port 
 
 - **Use `api: openai-completions`** (`POST /v1/chat/completions`). `POST /v1/responses` is not implemented on `hix2`.
 - **`hy41-flash` is greedy-only** (`temperature: 0`, `top_p: 1`, `top_k: 0`) and **single-slot** (`max_active_seqs = 1`, `supports_vision = false`, `cached_tokens = 0`). Keep `task.maxConcurrency: 1` when targeting `hix2-hy41` and verify `tencent/Hy4.1-flash-INT4`'s live `chat_template.jinja` before production rollout.
-- **Reasoning effort** (`reasoning_effort`) is currently ignored on `chatml` (`Qwen4`/`Hy4.1`); use `thinkingFormat: qwen` (`enable_thinking`) and `supportsReasoningEffort: false`.
+- **Reasoning effort** (`reasoning_effort`) is currently ignored on `chatml` (`Qwen4`/`Hy4.1`); use `thinkingFormat: qwen` (`enable_thinking`) and `supportsReasoningEffort: false`. OpenCode keeps `capabilities.reasoning.toggle: false` until `hix2` maps OpenCode's `none` variant to `enable_thinking: false` on `chatml` (Wave E1 parity).
 - **Edit format:** prefer OMP `hashline` to minimize generated tokens on buffered `tool_calls`.
 - **Spotlight plugins** (`pi`, `opencode`) use the hix2 stencil wire schema (`items`, `questions`, `answers.q0.scores`) with a 3s timeout and fail-open fallback.
 

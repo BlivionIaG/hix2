@@ -557,7 +557,7 @@ pub fn renderOpencodeConfigJson(allocator: std.mem.Allocator, opts: Options) ![]
     if (profile == .hy41) {
         try w.writeAll(",\n          \"options\": {\n            \"temperature\": 0,\n            \"top_p\": 1,\n            \"top_k\": 0\n          }");
     }
-    try w.writeAll(",\n          \"capabilities\": {\n            \"reasoning\": {\n              \"supported\": true,\n              \"toggle\": true\n            }\n          }\n        }\n      }\n    }\n  }\n}\n");
+    try w.writeAll(",\n          \"capabilities\": {\n            \"reasoning\": {\n              \"supported\": true,\n              \"toggle\": false\n            }\n          }\n        }\n      }\n    }\n  }\n}\n");
     return aw.toOwnedSlice();
 }
 
@@ -1360,7 +1360,7 @@ test "renderPiModelsJson and renderOpencodeConfigJson parse cleanly with require
     try std.testing.expectEqual(@as(i64, 262_144), oc_m.get("limit").?.object.get("context").?.integer);
     try std.testing.expectEqual(@as(i64, 0), oc_m.get("options").?.object.get("temperature").?.integer);
     try std.testing.expect(oc_m.get("capabilities").?.object.get("reasoning").?.object.get("supported").?.bool);
-    try std.testing.expect(oc_m.get("capabilities").?.object.get("reasoning").?.object.get("toggle").?.bool);
+    try std.testing.expect(!oc_m.get("capabilities").?.object.get("reasoning").?.object.get("toggle").?.bool);
 
     const oc_q4_raw = try renderOpencodeConfigJson(a, .{
         .target = .opencode,
