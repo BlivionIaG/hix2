@@ -22,8 +22,9 @@ const reasoning = @import("reasoning.zig");
 const grammar_mask = @import("grammar_mask.zig");
 
 /// Optional backend logit-masking hook for `grammar_mask.DecodeConstraint`
-/// (`response_format` and constrained `tool_choice`). When null, constrained
-/// requests fail closed with HTTP 501 (zero silent fake enforcement).
+/// (`response_format` and constrained `tool_choice`). Note: `EngineBackend` does
+/// not yet consume per-request logit masks during decode, so `handleCompleteRequest`
+/// currently fails closed with HTTP 501 for constrained requests even if set.
 pub const VocabMaskHook = struct {
     ctx: *anyopaque,
     applyConstraint: *const fn (
@@ -1663,22 +1664,20 @@ pub const IoUringHttpServer = struct {
                 }
             },
             .completions, .chat_completions, .responses, .anthropic_messages => {
-                // Wire DecodeConstraint logit-mask hook for response_format / tool_choice constraints;
-                // fail closed with crisp 501 ONLY when the backend explicitly reports no vocab-mask hook.
+                // Fail closed with HTTP 501 for response_format / constrained tool_choice:
+                // EngineBackend.enqueue/step do not yet consume per-request DecodeConstraint
+                // logit masks, so accepting them (even with a VocabMaskHook configured)
+                // would silently generate unconstrained output.
                 c.decode_constraint.deinit();
                 c.decode_constraint = .{ .allocator = self.allocator, .enabled = false };
                 if (req.hasDecodeConstraint()) {
-                    const hook = self.vocab_mask_hook orelse return error.UnsupportedOperation;
-                    if (!hook.isSupported()) return error.UnsupportedOperation;
-                    var dc = if (grammar_mask.shouldActivate(req.response_format.kind))
-                        try api.buildDecodeConstraint(self.allocator, req.response_format, self.model_info.vocab_size, 16)
-                    else
-                        grammar_mask.DecodeConstraint{ .allocator = self.allocator, .enabled = false };
-                    var dc_transferred = false;
-                    errdefer if (!dc_transferred) dc.deinit();
-                    try hook.applyConstraint(hook.ctx, &dc, req.tool_choice_constraint);
-                    c.decode_constraint = dc;
-                    dc_transferred = true;
+                    return error.UnsupportedOperation;
+                }
+                // Fail closed with HTTP 501 when prompt_cache_key or cache_control is set:
+                // EngineBackend.enqueue / SamplingParams have no prefix-cache namespace or
+                // cache-policy field yet, so accepting them would silently ignore the hints.
+                if (req.prompt_cache_key != null or req.cache_control != null) {
+                    return error.UnsupportedOperation;
                 }
                 const prompt_ids = try self.encodePromptTokens(req.prompt_text, req.images);
                 var prompt_ids_transferred = false;
@@ -1718,8 +1717,8 @@ pub const IoUringHttpServer = struct {
                 c.responses_msg_output_index = 0;
                 c.responses_next_output_index = 0;
                 c.responses_seq = 0;
-                c.prompt_cache_key_hash = req.promptCacheKeyHash();
-                c.cache_ephemeral = req.cache_control != null;
+                c.prompt_cache_key_hash = null;
+                c.cache_ephemeral = false;
                 c.native_stream.deinit(self.allocator);
                 c.native_stream = if (c.native_protocol) blk: {
                     var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
@@ -6196,7 +6195,7 @@ test "IoUringHttpServer dispatches POST /v1/audio/generations asynchronously whi
     try std.testing.expectEqual(@as(u64, 1), srv.http_err_400);
 }
 
-test "IoUringHttpServer forwards DecodeConstraint to vocab_mask_hook and fails closed with 501 when absent" {
+test "IoUringHttpServer fails closed with 501 on DecodeConstraint and cache hints" {
     const allocator = std.testing.allocator;
     const MockEngine = struct {
         next_id: u64 = 1,
@@ -6293,6 +6292,20 @@ test "IoUringHttpServer forwards DecodeConstraint to vocab_mask_hook and fails c
                 const r2 = tcpExchange(pa, c.port, req2, "not_implemented_error") catch return;
                 defer pa.free(r2);
                 if (!std.mem.startsWith(u8, r2, "HTTP/1.1 501 Not Implemented\r\n")) return;
+
+                const b3 = "{\"model\":\"test\",\"stream\":false,\"prompt_cache_key\":\"sess-1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                const req3 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b3.len, b3 }) catch return;
+                defer pa.free(req3);
+                const r3 = tcpExchange(pa, c.port, req3, "not_implemented_error") catch return;
+                defer pa.free(r3);
+                if (!std.mem.startsWith(u8, r3, "HTTP/1.1 501 Not Implemented\r\n")) return;
+
+                const b4 = "{\"model\":\"test\",\"stream\":false,\"cache_control\":{\"type\":\"ephemeral\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                const req4 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b4.len, b4 }) catch return;
+                defer pa.free(req4);
+                const r4 = tcpExchange(pa, c.port, req4, "not_implemented_error") catch return;
+                defer pa.free(r4);
+                if (!std.mem.startsWith(u8, r4, "HTTP/1.1 501 Not Implemented\r\n")) return;
                 c.ok.store(true, .release);
             }
         };
@@ -6304,7 +6317,8 @@ test "IoUringHttpServer forwards DecodeConstraint to vocab_mask_hook and fails c
         try std.testing.expect(ctx.ok.load(.acquire));
     }
 
-    // 2. With vocab_mask_hook wired: succeeds with 200 OK and forwards enabled DecodeConstraint + tool_choice.
+    // 2. Even with vocab_mask_hook configured, fail closed with 501 until EngineBackend
+    //    consumes per-request DecodeConstraint logit masks during generation.
     {
         var mock = MockEngine{};
         defer mock.deinit(std.heap.page_allocator);
@@ -6337,16 +6351,16 @@ test "IoUringHttpServer forwards DecodeConstraint to vocab_mask_hook and fails c
                 const b1 = "{\"model\":\"test\",\"stream\":false,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
                 const req1 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b1.len, b1 }) catch return;
                 defer pa.free(req1);
-                const r1 = tcpExchange(pa, c.port, req1, "chat.completion") catch return;
+                const r1 = tcpExchange(pa, c.port, req1, "not_implemented_error") catch return;
                 defer pa.free(r1);
-                if (!std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK\r\n")) return;
+                if (!std.mem.startsWith(u8, r1, "HTTP/1.1 501 Not Implemented\r\n")) return;
 
                 const b2 = "{\"model\":\"test\",\"stream\":false,\"tool_choice\":\"required\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
                 const req2 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b2.len, b2 }) catch return;
                 defer pa.free(req2);
-                const r2 = tcpExchange(pa, c.port, req2, "chat.completion") catch return;
+                const r2 = tcpExchange(pa, c.port, req2, "not_implemented_error") catch return;
                 defer pa.free(r2);
-                if (!std.mem.startsWith(u8, r2, "HTTP/1.1 200 OK\r\n")) return;
+                if (!std.mem.startsWith(u8, r2, "HTTP/1.1 501 Not Implemented\r\n")) return;
                 c.ok.store(true, .release);
             }
         };
@@ -6356,9 +6370,7 @@ test "IoUringHttpServer forwards DecodeConstraint to vocab_mask_hook and fails c
         try srv.run(&stop_flag);
         thr.join();
         try std.testing.expect(ctx.ok.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 2), hook_state.calls);
-        try std.testing.expect(hook_state.saw_enabled_dc);
-        try std.testing.expect(hook_state.saw_required_tc);
+        try std.testing.expectEqual(@as(usize, 0), hook_state.calls);
     }
 }
 
@@ -6911,7 +6923,7 @@ test "IoUringHttpServer emits full lifecycle events for buffered .hy41 Responses
     try std.testing.expect(ctx.ok.load(.acquire));
 }
 
-test "IoUringHttpServer does not double-free DecodeConstraint when setup fails after transfer" {
+test "IoUringHttpServer does not double-free prompt_ids when synchronous enqueue fails" {
     const allocator = std.testing.allocator;
     const MockFailEnqueueEngine = struct {
         pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
@@ -6937,22 +6949,13 @@ test "IoUringHttpServer does not double-free DecodeConstraint when setup fails a
         }
         pub fn clearRadixCache(_: *@This()) void {}
     };
-    const HookState = struct {
-        calls: usize = 0,
-        fn apply(ctx: *anyopaque, _: *grammar_mask.DecodeConstraint, _: api.ToolChoiceConstraint) anyerror!void {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            s.calls += 1;
-        }
-    };
 
     var mock = MockFailEnqueueEngine{};
-    var hook_state = HookState{};
     const backend = backend_mod.EngineBackend.from(MockFailEnqueueEngine, &mock);
     var srv = if (comptime is_linux)
         (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
             .served_model_name = "test",
             .chat_template = .chatml,
-            .vocab_mask_hook = .{ .ctx = &hook_state, .applyConstraint = HookState.apply },
         }) catch |err| switch (err) {
             error.PermissionDenied, error.SystemOutdated => return,
             else => return err,
@@ -6961,20 +6964,16 @@ test "IoUringHttpServer does not double-free DecodeConstraint when setup fails a
         try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
             .served_model_name = "test",
             .chat_template = .chatml,
-            .vocab_mask_hook = .{ .ctx = &hook_state, .applyConstraint = HookState.apply },
         });
     defer srv.deinit();
 
-    // Force synchronous enqueue inside handleCompleteRequest so the error happens
-    // within the exact same scope where `c.decode_constraint = dc` occurred.
+    // Force synchronous enqueue inside handleCompleteRequest so errdefer + defer
+    // would double-free prompt_ids without the prompt_ids_transferred guard.
     srv.worker_active = false;
-    const body = "{\"model\":\"test\",\"stream\":false,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    const body = "{\"model\":\"test\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
     const req = try std.fmt.allocPrint(allocator, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
     defer allocator.free(req);
     const pr = try parseHttpRequestWithLimits(req, srv.max_header_bytes, srv.max_body_bytes);
     srv.conns[0].in_use = true;
     try std.testing.expectError(error.OutOfMemory, srv.handleCompleteRequest(0, pr));
-    try std.testing.expectEqual(@as(usize, 1), hook_state.calls);
-    try std.testing.expect(srv.conns[0].decode_constraint.enabled);
-    // srv.deinit() must free c.decode_constraint cleanly exactly once with std.testing.allocator.
 }
