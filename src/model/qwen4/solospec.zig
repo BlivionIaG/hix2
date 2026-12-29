@@ -1004,6 +1004,24 @@ pub const SoloSpecRuntime = struct {
         return self.ranks[0].layers[layer_idx].projs[@backingInt(proj)].active;
     }
 
+    pub fn buildLossyMoePolicy(
+        self: *const SoloSpecRuntime,
+        full_topk: u32,
+        cli_lossy_topk: u32,
+        has_expert_pager: bool,
+        enforce_zero_eager: bool,
+        min_vram_slots: usize,
+    ) LossyMoeDraftPolicy {
+        return .{
+            .full_topk = full_topk,
+            .draft_topk = cli_lossy_topk,
+            .adapter_moe_topk = self.cfg.moe_top_k,
+            .has_expert_pager = has_expert_pager,
+            .enforce_zero_eager = enforce_zero_eager,
+            .min_vram_slots = min_vram_slots,
+        };
+    }
+
     fn uploadDraftInputs(
         self: *SoloSpecRuntime,
         engine: anytype,
@@ -1043,7 +1061,14 @@ pub const SoloSpecRuntime = struct {
         }
         // Under strict zero-eager split graphs, size the block for Pass 2 Verify's exact full
         // top_k so every layer stays .all_resident without triggering eager multi-wave fallback.
-        const clamp_lossy_topk: u32 = if (engine.cfg.enforce_zero_eager_decode) 0 else engine.cfg.solospec_lossy_topk;
+        const moe_policy = self.buildLossyMoePolicy(
+            mc.activeMoeTopk(),
+            engine.cfg.solospec_lossy_topk,
+            engine.w.expert_pager != null,
+            engine.cfg.enforce_zero_eager_decode,
+            if (engine.w.expert_pager != null) min_nv else 0,
+        );
+        const clamp_lossy_topk: u32 = if (moe_policy.isLossyDraftActive()) moe_policy.effectivePass1TopK() else 0;
         const block_w: usize = adapter_mod.clampBlockSize(
             self.cfg.block_size,
             max_room,
@@ -2045,6 +2070,9 @@ pub fn computeKcompRestoreSlice(
 pub const prepareDraftInputs = adapter_mod.prepareDraftInputs;
 pub const mergePartCandidatesHost = adapter_mod.mergePartCandidatesHost;
 pub const extractCarryFromLogitsHost = adapter_mod.extractCarryFromLogitsHost;
+pub const LossyMoeDraftPolicy = core.LossyMoeDraftPolicy;
+pub const BlockExpertUnionStats = core.BlockExpertUnionStats;
+pub const computeBlockExpertUnion = core.computeBlockExpertUnion;
 
 const sampleDraftRowExcludingMask = core.sampleDraftRowExcludingMask;
 const verifyStochasticRows = core.verifyStochasticRows;
@@ -2273,4 +2301,27 @@ test "SoloSpec MAX_BLOCK=32 stride-banked snapshot boundaries, auto-clamp, and k
     try std.testing.expectEqual(@as(usize, 11 * row_bytes), rs.tensor_off);
     try std.testing.expectEqual(@as(usize, 3 * row_bytes), rs.snap_rel_off);
     try std.testing.expectEqual(@as(usize, 6 * row_bytes), rs.copy_bytes);
+}
+
+test "SoloSpec Pass 1 lossy MoE policy caps active experts while Pass 2 verifies full top_k" {
+    const rt = SoloSpecRuntime{
+        .allocator = std.testing.allocator,
+        .cfg = .{ .r = 16, .lora_alpha = 32.0, .scaling = 2.0, .moe_top_k = 4 },
+        .mask_token_id = 248077,
+        .ranks = &.{},
+        .slots = &.{},
+    };
+    const pol = rt.buildLossyMoePolicy(8, 0, true, false, 16);
+    try std.testing.expect(pol.isLossyDraftActive());
+    try std.testing.expectEqual(@as(u32, 4), pol.activeBlockTopK(true)); // Pass 1 capped
+    try std.testing.expectEqual(@as(u32, 8), pol.activeBlockTopK(false)); // Pass 2 exact
+    try std.testing.expectEqual(@as(usize, 16), pol.pass1ExpertSlotBudget(8));
+
+    // CLI override wins for Pass 1; zero-eager decode disables lossy capping.
+    const cli_pol = rt.buildLossyMoePolicy(8, 2, true, false, 16);
+    try std.testing.expectEqual(@as(u32, 2), cli_pol.activeBlockTopK(true));
+    try std.testing.expectEqual(@as(u32, 8), cli_pol.activeBlockTopK(false));
+    const ze_pol = rt.buildLossyMoePolicy(8, 2, true, true, 16);
+    try std.testing.expect(!ze_pol.isLossyDraftActive());
+    try std.testing.expectEqual(@as(u32, 8), ze_pol.activeBlockTopK(true));
 }
