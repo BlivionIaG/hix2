@@ -1273,35 +1273,42 @@ pub const RankTopoInput = struct {
     local_node_free_bytes: u64 = 0,
 };
 
+pub const SwitchDomainTag = enum(u2) {
+    switch_id,
+    root_port,
+    peer_rank,
+};
+
+pub const SwitchDomainKey = struct {
+    tag: SwitchDomainTag,
+    id: u64,
+
+    pub fn fromRank(r: RankTopoInput) SwitchDomainKey {
+        if (r.pcie_switch_id != 0) return .{ .tag = .switch_id, .id = r.pcie_switch_id };
+        if (r.pcie_root_port_id != 0) return .{ .tag = .root_port, .id = r.pcie_root_port_id };
+        return .{ .tag = .peer_rank, .id = r.tp_rank };
+    }
+
+    pub fn eql(a: SwitchDomainKey, b: SwitchDomainKey) bool {
+        return a.tag == b.tag and a.id == b.id;
+    }
+};
+
 pub const RamPoolPlacementHint = struct {
     tp_rank: u32,
     preferred_numa_node: i32,
+    /// Domain namespace (`switch_id`, `root_port`, or `peer_rank`) preserving
+    /// separation when numeric IDs collide across topology levels.
+    switch_domain_tag: SwitchDomainTag,
     switch_domain_id: u64,
     ranks_sharing_numa_node: u32,
     ranks_sharing_switch: u32,
     avoids_cross_socket: bool,
     affinity_mode: RamPoolAffinityMode,
     switch_bw_share_pct: u8,
-};
 
-const SwitchDomainTag = enum(u2) {
-    switch_id,
-    root_port,
-    peer_rank,
-};
-
-const SwitchDomainKey = struct {
-    tag: SwitchDomainTag,
-    id: u64,
-
-    fn fromRank(r: RankTopoInput) SwitchDomainKey {
-        if (r.pcie_switch_id != 0) return .{ .tag = .switch_id, .id = r.pcie_switch_id };
-        if (r.pcie_root_port_id != 0) return .{ .tag = .root_port, .id = r.pcie_root_port_id };
-        return .{ .tag = .peer_rank, .id = r.tp_rank };
-    }
-
-    fn eql(a: SwitchDomainKey, b: SwitchDomainKey) bool {
-        return a.tag == b.tag and a.id == b.id;
+    pub fn switchDomainKey(self: RamPoolPlacementHint) SwitchDomainKey {
+        return .{ .tag = self.switch_domain_tag, .id = self.switch_domain_id };
     }
 };
 
@@ -1378,6 +1385,7 @@ pub fn planRamPoolLocality(
         out_hints[i] = .{
             .tp_rank = r.tp_rank,
             .preferred_numa_node = preferred_node,
+            .switch_domain_tag = sw_key.tag,
             .switch_domain_id = sw_key.id,
             .ranks_sharing_numa_node = share_numa,
             .ranks_sharing_switch = share_sw,
@@ -2782,6 +2790,12 @@ test "planRamPoolLocality maps dual-socket par1-cs25 ~190 GiB TP=2 pools locally
     try std.testing.expectEqual(@as(u32, 2), hints[0].ranks_sharing_switch);
     try std.testing.expectEqual(@as(u8, 50), hints[0].switch_bw_share_pct);
     try std.testing.expectEqual(@as(u32, 1), hints[2].ranks_sharing_switch);
+    try std.testing.expectEqual(SwitchDomainTag.switch_id, hints[0].switch_domain_tag);
+    try std.testing.expectEqual(SwitchDomainTag.root_port, hints[2].switch_domain_tag);
+    try std.testing.expectEqual(@as(u64, 0xA000), hints[0].switch_domain_id);
+    try std.testing.expectEqual(@as(u64, 0xA000), hints[2].switch_domain_id);
+    try std.testing.expect(!hints[0].switchDomainKey().eql(hints[2].switchDomainKey()));
+    try std.testing.expect(hints[0].switchDomainKey().eql(hints[1].switchDomainKey()));
     try std.testing.expectEqual(RamPoolAffinityMode.interleaved_fallback, hints[2].affinity_mode);
 
     try std.testing.expectError(error.OutputBufferTooSmall, planRamPoolLocality(&dual_tp2, hints[0..1]));
