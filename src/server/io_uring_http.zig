@@ -1674,12 +1674,15 @@ pub const IoUringHttpServer = struct {
                         try api.buildDecodeConstraint(self.allocator, req.response_format, self.model_info.vocab_size, 16)
                     else
                         grammar_mask.DecodeConstraint{ .allocator = self.allocator, .enabled = false };
-                    errdefer dc.deinit();
+                    var dc_transferred = false;
+                    errdefer if (!dc_transferred) dc.deinit();
                     try hook.applyConstraint(hook.ctx, &dc, req.tool_choice_constraint);
                     c.decode_constraint = dc;
+                    dc_transferred = true;
                 }
                 const prompt_ids = try self.encodePromptTokens(req.prompt_text, req.images);
-                errdefer self.allocator.free(prompt_ids);
+                var prompt_ids_transferred = false;
+                errdefer if (!prompt_ids_transferred) self.allocator.free(prompt_ids);
                 const eos_id = (if (self.tok) |t| t.eos_id else null) orelse self.default_eos_id;
 
                 c.route = req.route;
@@ -1762,9 +1765,11 @@ pub const IoUringHttpServer = struct {
                         return err;
                     };
                     self.io_mu.unlock();
+                    prompt_ids_transferred = true;
                     self.armDisconnectPoll(idx) catch {};
                     self.worker_event.notify();
                 } else {
+                    prompt_ids_transferred = true;
                     defer self.allocator.free(prompt_ids);
                     const rid = self.engine.enqueue(prompt_ids, imgs, req.sampling, eos_id) catch |err| {
                         for (imgs) |*im| im.deinit();
@@ -2181,12 +2186,50 @@ pub const IoUringHttpServer = struct {
                     try fc_indices.append(self.allocator, rc.output_index);
                 }
             }
-            const resp_calls: []const mistral5_tools.ToolCall = if (assembled_calls.items.len > 0)
-                assembled_calls.items
-            else if (c.allow_native_tools)
-                calls
-            else
-                &.{};
+            if (c.allow_native_tools and calls.len > 0) {
+                for (calls) |call| {
+                    if (!c.parallel_tool_calls and assembled_calls.items.len >= 1) break;
+                    var already_emitted = false;
+                    for (assembled_calls.items) |existing| {
+                        if (call.id.len > 0 and std.mem.eql(u8, existing.id, call.id)) {
+                            already_emitted = true;
+                            break;
+                        }
+                    }
+                    if (already_emitted) continue;
+                    const fc_idx = c.responses_next_output_index;
+                    c.responses_next_output_index += 1;
+                    const s_added = nextResponsesSeq(c);
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, fc_idx, call.id, call.name, s_added }, struct {
+                        fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                            try api.appendResponsesSseOutputItemAdded(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4]);
+                        }
+                    }.run);
+                    if (call.arguments.len > 0) {
+                        const s_args = nextResponsesSeq(c);
+                        try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, fc_idx, call.arguments, s_args }, struct {
+                            fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                try api.appendResponsesSseFunctionArgsDelta(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3]);
+                            }
+                        }.run);
+                    }
+                    const s_args_done = nextResponsesSeq(c);
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, fc_idx, call.arguments, s_args_done }, struct {
+                        fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                            try api.appendResponsesSseFunctionArgsDone(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3]);
+                        }
+                    }.run);
+                    const s_fc_done = nextResponsesSeq(c);
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, fc_idx, call.id, call.name, call.arguments, s_fc_done }, struct {
+                        fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                            try api.appendResponsesSseFunctionItemDone(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5]);
+                        }
+                    }.run);
+                    try assembled_calls.append(self.allocator, call);
+                    try fc_indices.append(self.allocator, fc_idx);
+                }
+            }
+            const resp_calls: []const mistral5_tools.ToolCall = if (c.allow_native_tools) assembled_calls.items else &.{};
             const resp_indices: ?[]const usize = if (fc_indices.items.len > 0) fc_indices.items else null;
             const reasoning_idx: ?usize = if (c.responses_reasoning_started) c.responses_reasoning_output_index else null;
             const msg_idx: ?usize = if (c.responses_msg_started) c.responses_msg_output_index else null;
@@ -6748,4 +6791,190 @@ test "IoUringHttpServer preserves output order when a tool call precedes text on
     try std.testing.expectEqualStrings("fc_hix2_7_0", output[0].object.get("id").?.string);
     try std.testing.expectEqualStrings("message", output[1].object.get("type").?.string);
     try std.testing.expectEqualStrings("done", output[1].object.get("content").?.array.items[0].object.get("text").?.string);
+}
+
+test "IoUringHttpServer emits full lifecycle events for buffered .hy41 Responses tool calls" {
+    const allocator = std.testing.allocator;
+    const tok_json =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [],
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "<tool_calls:opensource>": 0,
+        \\      "<tool_call:opensource>bash": 1,
+        \\      "<arg_key:opensource>cmd</arg_key:opensource>": 2,
+        \\      "<arg_value:opensource>ls</arg_value:opensource>": 3,
+        \\      "</tool_call:opensource></tool_calls:opensource>": 4
+        \\    },
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    var tok = try tok_mod.BpeTokenizer.loadFromSlice(allocator, tok_json);
+    defer tok.deinit();
+
+    const MockHy41Engine = struct {
+        next_id: u64 = 1,
+        queue: std.ArrayList(backend_mod.TokenDelta) = .empty,
+
+        pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.queue.deinit(alloc);
+        }
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            const rid = self.next_id;
+            self.next_id += 1;
+            const seq = [_]u32{ 0, 1, 2, 3, 4 };
+            for (seq, 0..) |tid, i| {
+                try self.queue.append(std.heap.page_allocator, .{
+                    .req_id = rid,
+                    .token_id = tid,
+                    .finished = (i + 1 == seq.len),
+                    .finish_reason = "stop",
+                    .prompt_tokens = 3,
+                    .completion_tokens = i + 1,
+                });
+            }
+            return rid;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return true;
+        }
+        pub fn step(self: *@This()) !bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            const out = try alloc.dupe(backend_mod.TokenDelta, self.queue.items);
+            self.queue.clearRetainingCapacity();
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .arch = .hy41, .chat_template = .hy41, .max_seq_len = 8192 };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    var mock = MockHy41Engine{};
+    defer mock.deinit(std.heap.page_allocator);
+    const backend = backend_mod.EngineBackend.from(MockHy41Engine, &mock);
+    var srv = if (comptime is_linux)
+        (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, &tok, .{
+            .served_model_name = "hy41-test",
+            .chat_template = .hy41,
+        }) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated => return,
+            else => return err,
+        })
+    else
+        try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, &tok, .{
+            .served_model_name = "hy41-test",
+            .chat_template = .hy41,
+        });
+    defer srv.deinit();
+
+    const Ctx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const pa = std.heap.page_allocator;
+            const body = "{\"model\":\"hy41-test\",\"stream\":true,\"input\":\"run\",\"tools\":[{\"type\":\"function\",\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}]}";
+            const req = std.fmt.allocPrint(pa, "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
+            defer pa.free(req);
+            const resp = tcpExchange(pa, c.port, req, "event: response.completed") catch return;
+            defer pa.free(resp);
+            const added_pos = std.mem.indexOf(u8, resp, "event: response.output_item.added") orelse return;
+            const delta_pos = std.mem.indexOf(u8, resp, "event: response.function_call_arguments.delta") orelse return;
+            const args_done_pos = std.mem.indexOf(u8, resp, "event: response.function_call_arguments.done") orelse return;
+            const item_done_pos = std.mem.indexOf(u8, resp, "event: response.output_item.done") orelse return;
+            const comp_pos = std.mem.indexOf(u8, resp, "event: response.completed") orelse return;
+            if (!(added_pos < delta_pos and delta_pos < args_done_pos and args_done_pos < item_done_pos and item_done_pos < comp_pos)) return;
+            if (std.mem.indexOf(u8, resp, "\"output_index\":0,\"item\":{\"type\":\"function_call\"") == null) return;
+            if (std.mem.indexOf(u8, resp, "\"name\":\"bash\"") == null) return;
+            if (std.mem.indexOf(u8, resp[comp_pos..], "\"type\":\"function_call\"") == null) return;
+            c.ok.store(true, .release);
+        }
+    };
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    try std.testing.expect(ctx.ok.load(.acquire));
+}
+
+test "IoUringHttpServer does not double-free DecodeConstraint when setup fails after transfer" {
+    const allocator = std.testing.allocator;
+    const MockFailEnqueueEngine = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return error.OutOfMemory;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return true;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return try alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml, .vocab_size = 64, .max_seq_len = 8192 };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+    const HookState = struct {
+        calls: usize = 0,
+        fn apply(ctx: *anyopaque, _: *grammar_mask.DecodeConstraint, _: api.ToolChoiceConstraint) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.calls += 1;
+        }
+    };
+
+    var mock = MockFailEnqueueEngine{};
+    var hook_state = HookState{};
+    const backend = backend_mod.EngineBackend.from(MockFailEnqueueEngine, &mock);
+    var srv = if (comptime is_linux)
+        (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+            .served_model_name = "test",
+            .chat_template = .chatml,
+            .vocab_mask_hook = .{ .ctx = &hook_state, .applyConstraint = HookState.apply },
+        }) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated => return,
+            else => return err,
+        })
+    else
+        try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+            .served_model_name = "test",
+            .chat_template = .chatml,
+            .vocab_mask_hook = .{ .ctx = &hook_state, .applyConstraint = HookState.apply },
+        });
+    defer srv.deinit();
+
+    // Force synchronous enqueue inside handleCompleteRequest so the error happens
+    // within the exact same scope where `c.decode_constraint = dc` occurred.
+    srv.worker_active = false;
+    const body = "{\"model\":\"test\",\"stream\":false,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"required\":[\"ok\"],\"additionalProperties\":false,\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    const req = try std.fmt.allocPrint(allocator, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer allocator.free(req);
+    const pr = try parseHttpRequestWithLimits(req, srv.max_header_bytes, srv.max_body_bytes);
+    srv.conns[0].in_use = true;
+    try std.testing.expectError(error.OutOfMemory, srv.handleCompleteRequest(0, pr));
+    try std.testing.expectEqual(@as(usize, 1), hook_state.calls);
+    try std.testing.expect(srv.conns[0].decode_constraint.enabled);
+    // srv.deinit() must free c.decode_constraint cleanly exactly once with std.testing.allocator.
 }
