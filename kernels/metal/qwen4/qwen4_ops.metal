@@ -2158,6 +2158,167 @@ kernel void hix2_qwen4_gdn_norm_gate_f16(
 
 // Fused GDN RMSNorm(128) + gate(z) + pw_sign + FWHT-128 + int8 row quantization.
 // Single-pass register-cached (rot_cache[4] covers num_v_heads <= 32 across 8 waves).
+struct Hix2Qwen4GdnRecNormFwhtAtomicArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t state_io_va;
+    uint64_t y_raw_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t inv_col_scale_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t sync_va; // 2x uint32: [0]=arrive_ctr, [1]=amax_bits (reset to 0 by last TG)
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t output_gate_type;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+    float q_scale;
+    uint32_t pad;
+};
+
+// Single-token (m=1, head_dim=128) fused GDN recurrence + RMSNorm + output gate + FWHT128 + INT8 quant.
+// Last of num_v_heads TGs computes global amax scale and quantizes y_raw -> out_i8 (resets sync[0..1]=0).
+// Eliminates gdn_norm_gate_fwht_i8 launch + q_pipe barrier (-30 launches/barriers per token).
+// Grid: (num_v_heads, 1, 1), Threadgroup: (256, 1, 1).
+kernel void hix2_qwen4_gdn_rec_norm_fwht_atomic_i8(
+    constant Hix2Qwen4GdnRecNormFwhtAtomicArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_red[8];
+    threadgroup float s_y[128];
+    threadgroup uint is_last;
+
+    const uint hv = bg.x;
+    if (hv >= args.num_v_heads || args.num_v_heads == 0u || args.num_k_heads == 0u) return;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint hk = hv / (args.num_v_heads / args.num_k_heads);
+    const uint k_off = args.num_k_heads * 128u;
+    const uint v_off = 2u * k_off;
+
+    const device uint16_t* qkv = reinterpret_cast<const device uint16_t*>(args.qkv_va);
+    device float* st = reinterpret_cast<device float*>(args.state_io_va) + uint64_t(hv) * 16384u;
+
+    if (tid < 128u) {
+        const float qf = hix2_h_bits2f(qkv[hk * 128u + tid]);
+        const float kf = hix2_h_bits2f(qkv[k_off + hk * 128u + tid]);
+        const float qw = simd_sum(qf * qf);
+        const float kw = simd_sum(kf * kf);
+        if (lane == 0u) {
+            s_red[wave] = qw;
+            s_red[4u + wave] = kw;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128u) {
+        const float inv_q = rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + args.eps) * args.q_scale;
+        const float inv_k = rsqrt((s_red[4] + s_red[5] + s_red[6] + s_red[7]) + args.eps);
+        s_q[tid] = hix2_h_bits2f(qkv[hk * 128u + tid]) * inv_q;
+        s_k[tid] = hix2_h_bits2f(qkv[k_off + hk * 128u + tid]) * inv_k;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float neg_exp_a_log = -exp(reinterpret_cast<const device float*>(args.a_log_va)[hv]);
+    const float av = hix2_h_bits2f(reinterpret_cast<const device uint16_t*>(args.a_va)[hv]);
+    const float bv = hix2_h_bits2f(reinterpret_cast<const device uint16_t*>(args.b_va)[hv]);
+    const float x_dt = av + hix2_h_bits2f(reinterpret_cast<const device uint16_t*>(args.dt_bias_va)[hv]);
+    const float sp = (x_dt > 20.0f) ? x_dt : log(1.0f + exp(x_dt));
+    const float decay = exp(neg_exp_a_log * sp);
+    const float beta = 1.0f / (1.0f + exp(-bv));
+
+    const float4 k4 = *reinterpret_cast<const threadgroup float4*>(&s_k[lane * 4u]);
+    const float4 q4 = *reinterpret_cast<const threadgroup float4*>(&s_q[lane * 4u]);
+    const device uint16_t* v_row = qkv + v_off + hv * 128u;
+    for (uint j = wave; j < 128u; j += 8u) {
+        device float4* sp4 = reinterpret_cast<device float4*>(st + uint64_t(j) * 128u) + lane;
+        float4 s4 = (*sp4) * decay;
+        const float v_pred = simd_sum(dot(s4, k4));
+        const float delta = beta * (hix2_h_bits2f(v_row[j]) - v_pred);
+        s4 = fma(float4(delta), k4, s4);
+        *sp4 = s4;
+        const float yj = simd_sum(dot(s4, q4));
+        if (lane == 0u) s_y[j] = yj;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* y_raw = reinterpret_cast<device float*>(args.y_raw_va);
+    device atomic_uint* sync = reinterpret_cast<device atomic_uint*>(args.sync_va);
+    if (wave == 0u) {
+        const uint col0 = hv * 128u + lane * 4u;
+        const float4 y4 = *reinterpret_cast<const threadgroup float4*>(&s_y[lane * 4u]);
+        const float sq = simd_sum(dot(y4, y4));
+        const float inv_rms = rsqrt(sq / 128.0f + args.eps);
+        const uint2 nw_u2 = *reinterpret_cast<const device uint2*>(reinterpret_cast<const device uint16_t*>(args.norm_w_va) + lane * 4u);
+        const uint2 z_u2 = *reinterpret_cast<const device uint2*>(reinterpret_cast<const device uint16_t*>(args.z_va) + col0);
+        float nw0, nw1, nw2, nw3, z0, z1, z2, z3;
+        hix2_unpack_h2_word(nw_u2.x, nw0, nw1);
+        hix2_unpack_h2_word(nw_u2.y, nw2, nw3);
+        hix2_unpack_h2_word(z_u2.x, z0, z1);
+        hix2_unpack_h2_word(z_u2.y, z2, z3);
+        const float s0 = 1.0f / (1.0f + exp(-z0));
+        const float s1 = 1.0f / (1.0f + exp(-z1));
+        const float s2 = 1.0f / (1.0f + exp(-z2));
+        const float s3 = 1.0f / (1.0f + exp(-z3));
+        const bool use_silu = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU);
+        float f0 = hix2_round_f16_f((y4.x * inv_rms) * nw0 * (use_silu ? (z0 * s0) : s0));
+        float f1 = hix2_round_f16_f((y4.y * inv_rms) * nw1 * (use_silu ? (z1 * s1) : s1));
+        float f2 = hix2_round_f16_f((y4.z * inv_rms) * nw2 * (use_silu ? (z2 * s2) : s2));
+        float f3 = hix2_round_f16_f((y4.w * inv_rms) * nw3 * (use_silu ? (z3 * s3) : s3));
+        const device uint16_t* ics = reinterpret_cast<const device uint16_t*>(args.inv_col_scale_va);
+        if (ics != nullptr) {
+            const uint2 ic_u2 = *reinterpret_cast<const device uint2*>(ics + col0);
+            float i0, i1, i2, i3;
+            hix2_unpack_h2_word(ic_u2.x, i0, i1);
+            hix2_unpack_h2_word(ic_u2.y, i2, i3);
+            f0 *= i0; f1 *= i1; f2 *= i2; f3 *= i3;
+        }
+        const uint cbase = args.col_off + col0;
+        f0 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 0u, args.seed);
+        f1 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 1u, args.seed);
+        f2 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 2u, args.seed);
+        f3 *= hix2_metal::kir_metal_pw_sign_f32(cbase + 3u, args.seed);
+        hix2_metal::kir_metal_fwht128_reg(lane, f0, f1, f2, f3);
+        const float fwht128_norm = 1.0f / sqrt(128.0f);
+        const float4 rv = float4(f0 * fwht128_norm, f1 * fwht128_norm, f2 * fwht128_norm, f3 * fwht128_norm);
+        *reinterpret_cast<device float4*>(y_raw + col0) = rv;
+        const float am = simd_max(fmax(fmax(fabs(rv.x), fabs(rv.y)), fmax(fabs(rv.z), fabs(rv.w))));
+        if (lane == 0u) atomic_fetch_max_explicit(&sync[1], as_type<uint>(am), memory_order_relaxed);
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint prev = atomic_fetch_add_explicit(&sync[0], 1u, memory_order_relaxed);
+        is_last = (prev == args.num_v_heads - 1u) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!is_last) return;
+
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const float tok_am = as_type<float>(atomic_load_explicit(&sync[1], memory_order_relaxed));
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+    if (tid == 0u) {
+        reinterpret_cast<device float*>(args.out_sc_va)[0] = tok_am * (1.0f / 127.0f);
+        atomic_store_explicit(&sync[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&sync[1], 0u, memory_order_relaxed);
+    }
+    const uint tot4 = (args.num_v_heads * 128u) >> 2;
+    device int8_t* out_i8 = reinterpret_cast<device int8_t*>(args.out_i8_va);
+    for (uint i = tid; i < tot4; i += 256u) {
+        const float4 rv = *reinterpret_cast<const device float4*>(y_raw + i * 4u);
+        *reinterpret_cast<device uint32_t*>(out_i8 + i * 4u) = hix2_metal::kir_metal_pack_i8x4(
+            rv.x, rv.y, rv.z, rv.w, inv);
+    }
+}
+
 // Eliminates gdn_out DRAM round-trip and standalone v5_fwht_quant_i8 launch per GDN layer.
 // Grid: (m_tokens, 1, 1), Threadgroup: (256, 1, 1)
 kernel void hix2_qwen4_gdn_norm_gate_fwht_i8(
@@ -3262,11 +3423,12 @@ kernel void hix2_qwen4_qsa_attn_reduce_f16(
     reinterpret_cast<device uint32_t*>(args.out_va + q_off * 2ull)[tid] = hix2_pack_h2_bits(s0, s1);
 }
 
-kernel void hix2_qwen4_qsa_idx_prep_f16(
-    constant Hix2Qwen4QsaIdxPrepArgs& args [[buffer(0)]],
-    uint3 bg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float s_red[4];
+template <bool CommitRing>
+static inline void q4_qsa_idx_prep_impl(
+    constant Hix2Qwen4QsaIdxPrepArgs& args,
+    uint3 bg,
+    uint tid,
+    threadgroup float* s_red) {
     const uint t = bg.x;
     const uint by = bg.y;
     if (t >= args.m_tokens || by > args.idx_n_heads || args.idx_head_dim != 128u ||
@@ -3297,39 +3459,60 @@ kernel void hix2_qwen4_qsa_idx_prep_f16(
         if (a0) q_out[idx0] = hix2_f2h_bits(r0);
         if (a1) q_out[idx1] = hix2_f2h_bits(r1);
     } else {
-        if ((pos % R) != (R - 1u)) return;
-        const uint32_t blk = pos / R;
-        const uint32_t blk_start_pos = blk * R;
         const device uint16_t* qk_base = reinterpret_cast<const device uint16_t*>(args.qk_idx_va) +
             uint64_t(args.idx_n_heads) * 128u;
-        const device uint16_t* ring_base = reinterpret_cast<const device uint16_t*>(args.k_raw_ring_va);
-        const device uint16_t* kw = reinterpret_cast<const device uint16_t*>(args.k_ln_w_va);
-        device uint16_t* k_comp = reinterpret_cast<device uint16_t*>(args.k_comp_va) + uint64_t(blk) * 128u;
+        device uint16_t* ring_base = reinterpret_cast<device uint16_t*>(args.k_raw_ring_va);
+        if ((pos % R) == (R - 1u)) {
+            const uint32_t blk = pos / R;
+            const uint32_t blk_start_pos = blk * R;
+            const device uint16_t* kw = reinterpret_cast<const device uint16_t*>(args.k_ln_w_va);
+            device uint16_t* k_comp = reinterpret_cast<device uint16_t*>(args.k_comp_va) + uint64_t(blk) * 128u;
 
-        float mean0 = 0.0f;
-        float mean1 = 0.0f;
-        for (uint32_t u = 0u; u < R; ++u) {
-            const uint32_t pu = blk_start_pos + u;
-            if (pu >= args.pos_start) {
-                const device uint16_t* row = qk_base + uint64_t(pu - args.pos_start) * in_row_stride;
-                if (a0) mean0 += hix2_h_bits2f(row[idx0]);
-                if (a1) mean1 += hix2_h_bits2f(row[idx1]);
-            } else {
-                const device uint16_t* row = ring_base + uint64_t(u) * 128u;
-                if (a0) mean0 += hix2_h_bits2f(row[idx0]);
-                if (a1) mean1 += hix2_h_bits2f(row[idx1]);
+            float mean0 = 0.0f;
+            float mean1 = 0.0f;
+            for (uint32_t u = 0u; u < R; ++u) {
+                const uint32_t pu = blk_start_pos + u;
+                if (pu >= args.pos_start) {
+                    const device uint16_t* row = qk_base + uint64_t(pu - args.pos_start) * in_row_stride;
+                    if (a0) mean0 += hix2_h_bits2f(row[idx0]);
+                    if (a1) mean1 += hix2_h_bits2f(row[idx1]);
+                } else {
+                    const device uint16_t* row = ring_base + uint64_t(u) * 128u;
+                    if (a0) mean0 += hix2_h_bits2f(row[idx0]);
+                    if (a1) mean1 += hix2_h_bits2f(row[idx1]);
+                }
             }
+            const float k0 = a0 ? hix2_round_f16_f(mean0 / float(R)) : 0.0f;
+            const float k1 = a1 ? hix2_round_f16_f(mean1 / float(R)) : 0.0f;
+            const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(k0 * k0 + k1 * k1, tid, s_red) / 128.0f + args.eps);
+            float r0 = a0 ? hix2_round_f16_f((k0 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx0]))) : 0.0f;
+            float r1 = a1 ? hix2_round_f16_f((k1 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx1]))) : 0.0f;
+            // CRITICAL: RoPE uses the FIRST token position (R * blk) of the compressed block.
+            q4_apply_mrope_128(tid, blk_start_pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
+            if (a0) k_comp[idx0] = hix2_f2h_bits(r0);
+            if (a1) k_comp[idx1] = hix2_f2h_bits(r1);
+        } else if (CommitRing && t == 0u && args.m_tokens == 1u) {
+            ring_base[uint64_t(pos % R) * 128u + tid] = qk_base[tid];
         }
-        const float k0 = a0 ? hix2_round_f16_f(mean0 / float(R)) : 0.0f;
-        const float k1 = a1 ? hix2_round_f16_f(mean1 / float(R)) : 0.0f;
-        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<128>(k0 * k0 + k1 * k1, tid, s_red) / 128.0f + args.eps);
-        float r0 = a0 ? hix2_round_f16_f((k0 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx0]))) : 0.0f;
-        float r1 = a1 ? hix2_round_f16_f((k1 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx1]))) : 0.0f;
-        // CRITICAL: RoPE uses the FIRST token position (R * blk) of the compressed block.
-        q4_apply_mrope_128(tid, blk_start_pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
-        if (a0) k_comp[idx0] = hix2_f2h_bits(r0);
-        if (a1) k_comp[idx1] = hix2_f2h_bits(r1);
     }
+}
+
+kernel void hix2_qwen4_qsa_idx_prep_f16(
+    constant Hix2Qwen4QsaIdxPrepArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_red[4];
+    q4_qsa_idx_prep_impl<false>(args, bg, tid, s_red);
+}
+
+// Single-token decode variant that also commits the raw indexer key into the
+// compression ring buffer, eliminating the separate qsa_idx_ring_commit launch.
+kernel void hix2_qwen4_qsa_idx_prep_commit_f16(
+    constant Hix2Qwen4QsaIdxPrepArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_red[4];
+    q4_qsa_idx_prep_impl<true>(args, bg, tid, s_red);
 }
 
 kernel void hix2_qwen4_qsa_idx_ring_commit_f16(
@@ -3941,6 +4124,74 @@ static inline void q4_router_select_wave32(
         const float inv_sel = 1.0f / sel_sum;
         for (uint k = 0u; k < top_k; ++k) owts[k] *= inv_sel;
     }
+}
+
+struct Hix2Qwen4RouterAtomicArgs {
+    uint64_t x_va;
+    uint64_t gate_w_va;
+    uint64_t logits_va;
+    uint64_t counter_va;
+    uint64_t out_ids_va;
+    uint64_t out_wts_va;
+    uint32_t hidden_size;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t norm_topk_prob;
+};
+
+// Single-token fused router logits + top-k select across ceil(num_experts / 8) TGs.
+// Last TG runs q4_router_select_wave32 and resets *counter_va = 0.
+// Eliminates router_select_f32 launch + q_pipe barrier (-40 launches/barriers per token).
+// Grid: (ceil(num_experts / 8), 1, 1), Threadgroup: (256, 1, 1).
+kernel void hix2_qwen4_router_logits_topk8_atomic_f32(
+    constant Hix2Qwen4RouterAtomicArgs& args [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint e = bg.x * 8u + wave;
+    const uint H = args.hidden_size;
+    const uint ne = args.num_experts;
+    if (ne == 0u || ne > 512u || args.top_k == 0u || args.top_k > ne) return;
+    device float* logits = reinterpret_cast<device float*>(args.logits_va);
+    if (e < ne) {
+        const uint nv4 = H >> 3;
+        const device uint4* x4 = reinterpret_cast<const device uint4*>(args.x_va);
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(args.gate_w_va) + uint64_t(e) * nv4;
+        float a0 = 0.0f, a1 = 0.0f;
+        uint i = lane;
+        for (; i + 32u < nv4; i += 64u) {
+            a0 = hix2_dot_u4_f16(x4[i], w4[i], a0);
+            a1 = hix2_dot_u4_f16(x4[i + 32u], w4[i + 32u], a1);
+        }
+        for (; i < nv4; i += 32u) {
+            a0 = hix2_dot_u4_f16(x4[i], w4[i], a0);
+        }
+        const float tot = simd_sum(a0 + a1);
+        if (lane == 0u) logits[e] = tot;
+    }
+    threadgroup uint is_last;
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(args.counter_va);
+        const uint prev = atomic_fetch_add_explicit(ctr, 1u, memory_order_relaxed);
+        const uint last = (prev == grid_dim.x - 1u) ? 1u : 0u;
+        is_last = last;
+        if (last != 0u) atomic_store_explicit(ctr, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_last == 0u || wave != 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    q4_router_select_wave32(
+        logits,
+        reinterpret_cast<device uint32_t*>(args.out_ids_va),
+        reinterpret_cast<device float*>(args.out_wts_va),
+        ne,
+        args.top_k,
+        args.norm_topk_prob,
+        lane);
 }
 
 kernel void hix2_qwen4_router_logits_f32(

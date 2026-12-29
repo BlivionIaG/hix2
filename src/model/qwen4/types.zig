@@ -285,6 +285,7 @@ pub const Qwen4Kernels = struct {
     gdn_recurrence_banked_nt: hal.KernelDesc,
     gdn_norm_gate: hal.KernelDesc,
     gdn_norm_gate_fwht: hal.KernelDesc,
+    gdn_rec_norm_fwht_atomic: ?hal.KernelDesc = null,
     gdn_rec_norm_gate_fwht: hal.KernelDesc,
     gdn_rec_norm_gate_fwht_nt: hal.KernelDesc,
     gdn_rec_norm_gate_fwht_banked: hal.KernelDesc,
@@ -333,6 +334,7 @@ pub const Qwen4Kernels = struct {
     router_logits: hal.KernelDesc,
     router_select: hal.KernelDesc,
     router_select_batch: hal.KernelDesc,
+    router_atomic: ?hal.KernelDesc = null,
     moe_combine: hal.KernelDesc,
     moe_combine_ep: hal.KernelDesc,
     moe_combine_chain: ?hal.KernelDesc = null,
@@ -775,9 +777,11 @@ fn loadQwen4KernelsMetal(
     k.gdn_chunk_scan_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_scan_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
     k.gdn_norm_gate_fwht = device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_rec_norm_fwht_atomic = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_norm_fwht_atomic_i8") catch null;
     k.qsa_prep = try device.getKernel(q4m_mod, "hix2_qwen4_qsa_prep_f16");
     const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
     k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;
+    k.qsa_idx_prep_commit = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_prep_commit_f16") catch null;
     k.qsa_idx_ring_commit = qsa_idx_k.qsa_idx_ring_commit;
     k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_idx_score_gemm = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_score_gemm_f16") catch std.mem.zeroes(hal.KernelDesc);
@@ -792,6 +796,7 @@ fn loadQwen4KernelsMetal(
     k.router_logits = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.router_select = device.getKernel(q4m_mod, "hix2_qwen4_router_select_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.router_select_batch = device.getKernel(q4m_mod, "hix2_qwen4_router_select_batch_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.router_atomic = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_topk8_atomic_f32") catch null;
     k.moe_combine = try device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_f16");
     k.moe_group_small_m = try device.getKernel(q4m_mod, "hix2_qwen4_moe_group_small_m");
     k.moe_sort_tiles_1cta = try device.getKernel(q4m_mod, "hix2_qwen4_moe_sort_tiles_1cta");
