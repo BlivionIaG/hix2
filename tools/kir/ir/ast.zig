@@ -1001,6 +1001,17 @@ pub const Kernel = struct {
                     if (!(try self.validateExpr(wm.c_stride, defined, wave_uniform_vars, cf_wave_uniform)).isInt()) return error.ExpectedIntIndex;
                     if (!(try self.validateExpr(wm.out_off, defined, wave_uniform_vars, cf_wave_uniform)).isInt()) return error.ExpectedIntIndex;
                     if (!(try self.validateExpr(wm.out_stride, defined, wave_uniform_vars, cf_wave_uniform)).isInt()) return error.ExpectedIntIndex;
+                    if (!self.isExprWaveUniform(wm.a_off, wave_uniform_vars) or
+                        !self.isExprWaveUniform(wm.a_stride, wave_uniform_vars) or
+                        !self.isExprWaveUniform(wm.b_off, wave_uniform_vars) or
+                        !self.isExprWaveUniform(wm.b_stride, wave_uniform_vars) or
+                        !self.isExprWaveUniform(wm.c_off, wave_uniform_vars) or
+                        !self.isExprWaveUniform(wm.c_stride, wave_uniform_vars) or
+                        !self.isExprWaveUniform(wm.out_off, wave_uniform_vars) or
+                        !self.isExprWaveUniform(wm.out_stride, wave_uniform_vars))
+                    {
+                        return error.DivergentWaveCollective;
+                    }
                 },
                 .fwht_128 => |fw| {
                     if (self.block_threads != 32) return error.InvalidBlockThreads;
@@ -1009,6 +1020,7 @@ pub const Kernel = struct {
                     if (self.lds[fw.lds].dtype != .f32) return error.TypeMismatch;
                     if (self.lds[fw.lds].count < 128) return error.InvalidLdsCount;
                     if (!(try self.validateExpr(fw.offset, defined, wave_uniform_vars, cf_wave_uniform)).isInt()) return error.ExpectedIntIndex;
+                    if (!self.isExprWaveUniform(fw.offset, wave_uniform_vars)) return error.DivergentWaveCollective;
                 },
                 .store_lds => |sl| {
                     if (sl.lds >= self.lds.len) return error.LdsOutOfBounds;

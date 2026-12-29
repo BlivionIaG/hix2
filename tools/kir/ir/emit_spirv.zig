@@ -364,7 +364,9 @@ const ReachableUsage = struct {
             },
             .load_global => |lg| self.scanExpr(k, lg.index, visited),
             .load_global_vec4 => |lg| {
-                if (k.params[lg.param].dtype == .f32) self.need_vec4_f32 = true else self.need_vec4_u32 = true;
+                if (lg.param < k.params.len) {
+                    if (k.params[lg.param].dtype == .f32) self.need_vec4_f32 = true else self.need_vec4_u32 = true;
+                }
                 self.scanExpr(k, lg.index, visited);
             },
             .vec4_extract => |ve| self.scanExpr(k, ve.value, visited),
@@ -441,7 +443,9 @@ const ReachableUsage = struct {
                     self.scanExpr(k, sg.value, visited);
                 },
                 .store_global_vec4 => |sg| {
-                    if (k.params[sg.param].dtype == .f32) self.need_vec4_f32 = true else self.need_vec4_u32 = true;
+                    if (sg.param < k.params.len) {
+                        if (k.params[sg.param].dtype == .f32) self.need_vec4_f32 = true else self.need_vec4_u32 = true;
+                    }
                     self.scanExpr(k, sg.index, visited);
                     self.scanExpr(k, sg.value, visited);
                 },
@@ -2013,6 +2017,7 @@ const FuncEmitter = struct {
 
 /// Emit a standalone, deterministic SPIR-V 1.6 binary module for a single kernel.
 pub fn emitKernel(k: *const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
+    try k.validate();
     var mb = try ModuleBuilder.init(allocator, k[0..1]);
     defer mb.deinit();
     try mb.emitKernelFunc(k);
@@ -2021,6 +2026,7 @@ pub fn emitKernel(k: *const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
 
 /// Emit a deterministic multi-entry-point SPIR-V 1.6 binary module for all kernels.
 pub fn emitModule(kernels: []const ast.Kernel, allocator: std.mem.Allocator) ![]u8 {
+    for (kernels) |*k| try k.validate();
     var mb = try ModuleBuilder.init(allocator, kernels);
     defer mb.deinit();
     for (kernels) |*k| {

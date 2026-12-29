@@ -1506,4 +1506,55 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         defer k.deinit(allocator);
         try std.testing.expectError(error.InvalidBlockThreads, k.validate());
     }
+
+    // 8. Lane-varying WMMA offset rejected; wave_id-varying WMMA offset accepted.
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_lane_off", 64);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.laneId(), try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "ok_wmma_wave_off", 64);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 512);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const w_off = try b.bin(.mul, try b.waveId(), try b.constU32(256));
+        const wm = try b.wmma16x16F16(s_a, w_off, try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try k.validate();
+    }
+
+    // 9. Lane-varying FWHT128 offset rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_fwht_lane_off", 32);
+        defer b.deinit();
+        const s = try b.addLds("s", .f32, 128);
+        const fw = try b.fwht128(s, try b.laneId());
+        var k = try b.finish(&.{fw});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.DivergentWaveCollective, k.validate());
+    }
+
+    // 10. Out-of-bounds param ID in load_global_vec4 fails cleanly before SPIR-V usage scan.
+    {
+        var b = ast.Builder.init(allocator, "bad_vec4_pid", 32);
+        defer b.deinit();
+        const p_out = try b.addParam("out", .ptr_mut, .u32);
+        const bad_load = try b.addExpr(.{ .load_global_vec4 = .{ .param = 99, .index = try b.constU32(0), .cache_policy = .cached } });
+        const dv = try b.declVar("v", .vec4_u32, false, bad_load);
+        const st = try b.storeGlobalVec4(p_out, try b.constU32(0), try b.varRef(dv.var_id), .cached);
+        var k = try b.finish(&.{ dv.stmt_id, st });
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.ParamOutOfBounds, emit_spirv.emitKernel(&k, allocator));
+    }
 }
