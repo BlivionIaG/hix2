@@ -965,7 +965,22 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                     const req_sw = self.findSwitchForPeer(req.peer_id) orelse continue;
                     if (req_sw != switch_idx) continue;
                     const bucket = &sw.buckets[self.dirSlot(req.direction)];
-                    if (bucket.checkWaitNs(req.nbytes) != 0) continue;
+                    const token_ready = bucket.checkWaitNs(req.nbytes) == 0;
+                    var coal_ready = true;
+                    if (self.isUrgent(req.lane) and self.cfg.coalesce_window_ns > 0) {
+                        const req_key = CoalesceSeenKey{
+                            .peer_id = req.peer_id,
+                            .lane = req.lane,
+                            .direction = req.direction,
+                            .nbytes = req.nbytes,
+                            .request_id = 0,
+                        };
+                        if (self.checkCoalesceWindow(sw, req_key, now_ns) > 0) {
+                            coal_ready = false;
+                            sw.stats.waits_coalesce +|= 1;
+                        }
+                    }
+                    if (!token_ready or !coal_ready) continue;
                     if (req.lane == .bulk) {
                         if (first_bulk_ready == null) first_bulk_ready = idx;
                     } else {
@@ -982,6 +997,15 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                     return null;
                 };
                 const req = requests[ci];
+                if (self.isUrgent(req.lane) and self.cfg.coalesce_window_ns > 0) {
+                    consumeReadyCoalesceKey(sw, .{
+                        .peer_id = req.peer_id,
+                        .lane = req.lane,
+                        .direction = req.direction,
+                        .nbytes = req.nbytes,
+                        .request_id = 0,
+                    });
+                }
                 sw.buckets[self.dirSlot(req.direction)].consume(req.nbytes);
                 sw.last_balanced_lane = req.lane;
                 sw.consecutive_urgent = 0;
@@ -1003,7 +1027,21 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
                 if (self.isUrgent(req.lane)) {
                     if (first_urgent_any == null) first_urgent_any = idx;
-                    if (ready and first_urgent_ready == null) first_urgent_ready = idx;
+                    var coal_ready = true;
+                    if (self.cfg.coalesce_window_ns > 0) {
+                        const req_key = CoalesceSeenKey{
+                            .peer_id = req.peer_id,
+                            .lane = req.lane,
+                            .direction = req.direction,
+                            .nbytes = req.nbytes,
+                            .request_id = 0,
+                        };
+                        if (self.checkCoalesceWindow(sw, req_key, now_ns) > 0) {
+                            coal_ready = false;
+                            sw.stats.waits_coalesce +|= 1;
+                        }
+                    }
+                    if (ready and coal_ready and first_urgent_ready == null) first_urgent_ready = idx;
                 } else {
                     any_bulk_waiting = true;
                     if (ready and first_bulk_ready == null) first_bulk_ready = idx;
@@ -1041,6 +1079,15 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             };
 
             const req = requests[chosen];
+            if (self.isUrgent(req.lane) and self.cfg.coalesce_window_ns > 0) {
+                consumeReadyCoalesceKey(sw, .{
+                    .peer_id = req.peer_id,
+                    .lane = req.lane,
+                    .direction = req.direction,
+                    .nbytes = req.nbytes,
+                    .request_id = 0,
+                });
+            }
             const bucket = &sw.buckets[self.dirSlot(req.direction)];
             bucket.consume(req.nbytes);
 
@@ -1638,4 +1685,39 @@ test "PciePacer setSocketWeightAt refills elapsed time at old rate before switch
     var b = pacer.snapshotBucket(0, .h2d).?;
     b.refill(1_000_000_000);
     try std.testing.expectEqual(@as(u64, 750), b.tokens_bytes);
+}
+
+test "PciePacer pickNextGrant enforces DMA-Latte coalescing wait and flush" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAE0A, .link_bw_gbs = 20.0 },
+        .{ .peer_id = 1, .pcie_switch_id = 0xAE0A, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 20_000,
+        .coalesce_min_bytes = 8192,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const single = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+    };
+    // Single 4 KiB urgent request must wait inside the coalescing window (no double-counting on retry).
+    try std.testing.expectEqual(@as(?usize, null), pacer.pickNextGrant(0, &single, 1000));
+    try std.testing.expectEqual(@as(?usize, null), pacer.pickNextGrant(0, &single, 5000));
+    try std.testing.expectEqual(@as(u64, 0), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.waits_coalesce);
+
+    // Adding a second distinct 4 KiB peer request reaches 8 KiB, flushing both and granting index 1.
+    const pair = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+        .{ .peer_id = 1, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+    };
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &pair, 6000));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Previously waited peer 0 request releases immediately from coalesce_ready without a new flush.
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &single, 6500));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }

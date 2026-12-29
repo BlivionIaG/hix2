@@ -775,13 +775,14 @@ pub const FullDuplexPair = struct {
         self: *FullDuplexPair,
         dir: DuplexDirection,
         req: DuplexCopyReq,
+        hooks: WaitHooks,
     ) (DuplexError || error{WouldBlock})!u64 {
         const idx = dir.index();
         const ring = self.rings[idx];
         if (!ring.canFitListNonBlocking(req.segs, req.wait_sig_vas, req.done_sig_va, req.opts)) {
             return error.WouldBlock;
         }
-        return self.commitDir(dir, req, .{});
+        return self.commitDir(dir, req, hooks);
     }
 
     /// Concurrently kicks D2H (SDMA0) and H2D (SDMA1) non-blockingly so a full/backpressured
@@ -792,16 +793,16 @@ pub const FullDuplexPair = struct {
         h2d_req: ?DuplexCopyReq,
         hooks: WaitHooks,
     ) DuplexPairResult {
-        self.accountActiveCycles(hooks);
         var res: DuplexPairResult = .{};
         if (d2h_req) |req| {
             if (req.done_sig_ptr != null and req.done_sig_va == 0) {
                 res.d2h_err = error.SignalMissing;
             } else {
+                self.accountActiveCycles(hooks);
                 _ = self.lanes[0].reclaim(self.rings[0]);
                 if (self.lanes[0].in_flight >= self.max_inflight) {
                     res.d2h_err = error.BackpressureFull;
-                } else if (self.tryCommitDir(.d2h, req)) |t| {
+                } else if (self.tryCommitDir(.d2h, req, hooks)) |t| {
                     res.d2h_ticket = t;
                 } else |err| {
                     res.d2h_err = if (err == error.WouldBlock) error.BackpressureFull else @errorCast(err);
@@ -812,10 +813,11 @@ pub const FullDuplexPair = struct {
             if (req.done_sig_ptr != null and req.done_sig_va == 0) {
                 res.h2d_err = error.SignalMissing;
             } else {
+                self.accountActiveCycles(hooks);
                 _ = self.lanes[1].reclaim(self.rings[1]);
                 if (self.lanes[1].in_flight >= self.max_inflight) {
                     res.h2d_err = error.BackpressureFull;
-                } else if (self.tryCommitDir(.h2d, req)) |t| {
+                } else if (self.tryCommitDir(.h2d, req, hooks)) |t| {
                     res.h2d_ticket = t;
                 } else |err| {
                     res.h2d_err = if (err == error.WouldBlock) error.BackpressureFull else @errorCast(err);
@@ -2089,4 +2091,64 @@ test "FullDuplexPair reclaims completed peer DMA before counting overlap in tryS
     try std.testing.expectEqual(@as(u64, 0), tel.h2d_inflight_at_d2h_submit);
     try std.testing.expectEqual(@as(u64, 0), tel.overlapped_bytes_total);
     try std.testing.expectEqual(@as(u64, 0), tel.overlap_cycles_ns);
+}
+
+test "FullDuplexPair submitPair samples activity immediately before each lane reclaim" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const Clock = struct {
+        t: i128 = 1000,
+        calls: u32 = 0,
+        armed: bool = false,
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (self.armed) {
+                self.calls += 1;
+                // Advance clock immediately before the H2D lane reclaim sample (after D2H is re-submitted).
+                if (self.calls == 3) self.t += 3000;
+            }
+            return self.t;
+        }
+    };
+    var clk = Clock{};
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = Clock.now };
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    var d2h_sig2: i64 = 0;
+    var h2d_sig2: i64 = 0;
+
+    // Kick both lanes active at t = 1000.
+    _ = pair.submitPair(
+        .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig },
+        .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig },
+        hooks,
+    );
+    clk.armed = true;
+    // Complete D2H first, then let H2D reclaim sample see the 3000 ns jump after D2H submission.
+    @atomicStore(i64, &d2h_sig, 0, .release);
+    @atomicStore(i64, &h2d_sig, 0, .release);
+    clk.t = 2000;
+    const r2 = pair.submitPair(
+        .{ .segs = &seg, .done_sig_va = 0x7048, .done_sig_ptr = &d2h_sig2 },
+        .{ .segs = &seg, .done_sig_va = 0x7148, .done_sig_ptr = &h2d_sig2 },
+        hooks,
+    );
+    try std.testing.expect(r2.d2h_ticket != null and r2.h2d_ticket != null);
+
+    const tel = pair.telemetrySnapshot();
+    // 1000 ns (t=1000..2000) overlapped on both lanes + 3000 ns on D2H before H2D reclaim.
+    try std.testing.expectEqual(@as(u64, 4000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 1000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 1000), tel.overlap_cycles_ns);
 }
