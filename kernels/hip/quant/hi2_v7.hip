@@ -21,6 +21,7 @@
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
 #include "hix2_kir_sched.h"
+#include "hix2_kir_tiles.h"
 
 namespace {
 
@@ -2183,8 +2184,8 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     union SmemBuf {
         struct {
-            alignas(16) uint32_t sA[16][32];
-            alignas(16) uint32_t sB[16][128];
+            hix2_kir::KirTransposedU32Tile<16u, 32u> sA;
+            hix2_kir::KirTransposedU32Tile<16u, 128u> sB;
         } gemm;
         float s_unrot[FusedUnrot128 ? 32 : 1][FusedUnrot128 ? 128 : 1];
     };
@@ -2247,10 +2248,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         xv = x_u4[static_cast<size_t>(s_xrow[a_r]) * x_row_u4 + kt];
                     }
                     const uint32_t kk = a_kt << 2;
-                    smem.gemm.sA[kk + 0u][a_r] = xv.x;
-                    smem.gemm.sA[kk + 1u][a_r] = xv.y;
-                    smem.gemm.sA[kk + 2u][a_r] = xv.z;
-                    smem.gemm.sA[kk + 3u][a_r] = xv.w;
+                    smem.gemm.sA.store_col_u4(kk, a_r, xv);
                 }
             }
 
@@ -2274,8 +2272,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                             else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
                         }
                         const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
-                        smem.gemm.sB[kk + 0u][b_row] = q03;
-                        smem.gemm.sB[kk + 1u][b_row] = q47;
+                        smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                     }
                 }
             } else if constexpr (kMode == 2) {
@@ -2299,8 +2296,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                             hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
                         }
                         const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
-                        smem.gemm.sB[kk + 0u][b_row] = q03;
-                        smem.gemm.sB[kk + 1u][b_row] = q47;
+                        smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                     }
                 }
             } else {
@@ -2319,8 +2315,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         }
                     }
                     const uint32_t kk = (ki << 2) + (b_kh << 1);
-                    smem.gemm.sB[kk + 0u][b_row] = q03;
-                    smem.gemm.sB[kk + 1u][b_row] = q47;
+                    smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                 }
             }
 
@@ -2329,8 +2324,8 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             if (active_m_wave) {
                 #pragma unroll 1
                 for (int kk = 0; kk < 16; ++kk) {
-                    const uint4 av = *reinterpret_cast<const uint4*>(&smem.gemm.sA[kk][ty]);
-                    const uint4 bv = *reinterpret_cast<const uint4*>(&smem.gemm.sB[kk][tx]);
+                    const uint4 av = smem.gemm.sA.load_vec4(kk, ty);
+                    const uint4 bv = smem.gemm.sB.load_vec4(kk, tx);
                     const uint32_t a0 = av.x, a1 = av.y, a2 = av.z, a3 = av.w;
                     const uint32_t b0 = bv.x, b1 = bv.y, b2 = bv.z, b3 = bv.w;
                     acc[0][0] = hix2_kir::kir_dot4_i8(b0, a0, acc[0][0]);
