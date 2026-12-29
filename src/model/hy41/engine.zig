@@ -342,6 +342,9 @@ pub const PendingReq = struct {
     slot_id: ?usize = null,
     generated: usize = 0,
     processed: usize = 0,
+    /// When non-zero, a preempted GPU request must re-prefill `history[0..reprefill_len]`
+    /// (`prompt_tokens ++ already_emitted`) before emitting `generated + 1` (zero duplicates).
+    reprefill_len: usize = 0,
     last_accepted_slot: u32 = 0,
     cancelled: bool = false,
 };
@@ -569,28 +572,40 @@ pub const Hy41Engine = struct {
         return null;
     }
 
-    /// Preemptively evict an occupied slot back to the waiting queue so a higher-priority
-    /// or fresh request can reuse its KV capacity safely without aliasing.
+    /// Preemptively evict an occupied slot and hand it to the next waiting request.
+    /// Moves the evicted request to the back of the FIFO queue, never resets `generated`
+    /// (preserving exact `max_tokens` bounds and preventing duplicate emitted tokens),
+    /// and schedules lossless re-prefill of `prompt ++ emitted` when GPU history exists.
     pub fn evictSlot(self: *Hy41Engine, slot_idx: usize) bool {
         if (slot_idx >= self.slot_table.len) return false;
         const rid = self.slot_table[slot_idx] orelse return false;
         self.slot_table[slot_idx] = null;
         if (self.findQueueIdxByReqId(rid)) |qi| {
-            var req = &self.queue.items[qi];
+            var req = self.queue.orderedRemove(qi);
             const had_kv = req.has_kv_state;
             req.slot_id = null;
             req.has_kv_state = false;
             req.prefix_checked = false;
             req.cached_prompt_tokens = 0;
-            req.generated = 0;
             req.processed = 0;
             req.last_accepted_slot = 0;
-            req.history.clearRetainingCapacity();
-            self.dropPendingDeltasForReq(rid);
+            if (req.generated > 0 and req.history.items.len >= req.prompt_tokens.len + req.generated) {
+                // Keep exact `prompt ++ already_emitted` so resume re-prefills without re-emitting.
+                req.reprefill_len = req.prompt_tokens.len + req.generated;
+            } else if (req.generated == 0) {
+                req.reprefill_len = 0;
+                req.history.clearRetainingCapacity();
+            } else {
+                // Non-runtime/hook path: `generated` is already preserved without KV replay.
+                req.reprefill_len = 0;
+            }
+            // Capacity is guaranteed >= len + 1 immediately after orderedRemove.
+            self.queue.appendAssumeCapacity(req);
             if (had_kv and self.effectiveActiveCap() == 1) {
                 self.invalidatePrefixCache();
             }
             self.telemetry.preemptions += 1;
+            self.admitWaiting();
         }
         return true;
     }
@@ -629,6 +644,13 @@ pub const Hy41Engine = struct {
 
     fn preparePrefixForReq(self: *Hy41Engine, req: *PendingReq) !void {
         if (req.prefix_checked) return;
+        if (req.reprefill_len > 0) {
+            if (self.activeSlotCount() <= 1) self.invalidatePrefixCache();
+            req.cached_prompt_tokens = 0;
+            req.prefix_checked = true;
+            req.has_kv_state = true;
+            return;
+        }
         const require_full = (self.runtime != null and self.step_hook == null);
         const cached = self.prefix_cache.matchPrefix(req.prompt_tokens, require_full);
         if (cached < self.prefix_cache.cachedLen() and self.activeSlotCount() <= 1) {
@@ -700,14 +722,14 @@ pub const Hy41Engine = struct {
             return self.queue.items.len > 0;
         }
         const was_prefill = (req.generated == 0);
-        if (was_prefill) {
+        if (was_prefill or (req.reprefill_len > 0 and !req.prefix_checked)) {
             try self.preparePrefixForReq(req);
         }
         const is_greedy = util.sampling.isGreedy(req.sampling);
         const max_toks = self.effectiveMaxTokens(req.prompt_tokens.len, req.sampling.max_tokens);
         if (self.step_hook == null and self.runtime != null) {
             const rt = self.runtime.?;
-            if (!was_prefill and is_greedy and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
+            if (!was_prefill and req.reprefill_len == 0 and is_greedy and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
                 const last_in = req.history.items[req.history.items.len - 1];
                 const anchor_pos: u32 = @intCast(req.processed);
                 var draft_buf: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(0);
@@ -768,7 +790,27 @@ pub const Hy41Engine = struct {
             }
             break :blk t;
         } else if (self.runtime) |rt| blk: {
-            if (req.generated == 0) {
+            if (req.reprefill_len > 0) {
+                // Re-prefill `prompt ++ already_emitted` chunk-by-chunk without duplicating history or deltas.
+                const pos = req.processed;
+                const remaining = req.reprefill_len - pos;
+                const chunk_len = @min(remaining, @as(usize, rt.max_batch));
+                const chunk = req.history.items[pos .. pos + chunk_len];
+                const is_last_chunk = (pos + chunk_len == req.reprefill_len);
+                var last_tok: [1]u32 = .{0};
+                try rt.forwardGreedyAll(chunk, req.history.items[0..pos], @intCast(pos), &last_tok, is_last_chunk, true);
+                req.processed = pos + chunk_len;
+                self.telemetry.prefill_tokens += chunk_len;
+                try self.prefix_cache.record(self.allocator, req.history.items[0..req.processed]);
+                if (!is_last_chunk) {
+                    return true;
+                }
+                req.reprefill_len = 0;
+                req.last_accepted_slot = rt.last_target_row;
+                if (is_greedy) break :blk last_tok[0];
+                const full_logits = try self.gatherLogitsFromRuntime(rt, 0);
+                break :blk sampleLogitsForReq(full_logits, req.sampling, req.generated);
+            } else if (req.generated == 0) {
                 // Incremental single-chunk prefill so vtCancel can preempt between chunks.
                 const pos = req.processed;
                 const remaining = req.prompt_tokens.len - pos;
@@ -1125,17 +1167,92 @@ test "Hy41Engine multi-slot continuous-batching admission, round-robin, eviction
         try std.testing.expect(!round1[i].finished);
     }
 
-    // Evict slot 1 back to waiting queue: preemption counter increments, slot 1 promotes waiting req 5.
+    // Evict slot 1 back to waiting queue: preemption counter increments, slot 1 immediately
+    // hands off to waiting req 5 (ids[4]) while evicted req 2 (ids[1]) moves behind req 6 (ids[5]).
     try std.testing.expect(eng.evictSlot(1));
     try std.testing.expectEqual(@as(u64, 1), be.snapshotMetrics().total_preemptions);
-    eng.admitWaiting();
     try std.testing.expectEqual(@as(usize, 4), eng.activeSlotCount());
+    try std.testing.expectEqual(ids[4], eng.slot_table[1].?);
 
-    // Drain remaining work; all 6 requests complete cleanly.
+    // Drain remaining work; every single request must emit exact max_tokens (2) with no duplicates.
+    var emitted_counts: [6]usize = @splat(0);
+    for (round1) |d| emitted_counts[@intCast(d.req_id - 1)] += 1;
     while (try be.step()) {
         const ds = try be.takeDeltas(allocator);
-        allocator.free(ds);
+        defer allocator.free(ds);
+        for (ds) |d| emitted_counts[@intCast(d.req_id - 1)] += 1;
     }
     try std.testing.expectEqual(@as(u64, 6), be.snapshotMetrics().total_requests_completed);
     try std.testing.expectEqual(@as(usize, 0), eng.activeSlotCount());
+    for (emitted_counts) |cnt| {
+        try std.testing.expectEqual(@as(usize, 2), cnt);
+    }
+}
+
+test "Hy41Engine evictSlot hands freed slot to waiter and never duplicates emitted tokens or exceeds max_tokens" {
+    const allocator = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    const eng = try Hy41Engine.init(allocator, .{
+        .max_seq_len = 64,
+        .max_active_seqs = 1,
+        .speculator_mode = .none,
+    }, cfg, 0, 0);
+    defer eng.deinit();
+
+    const Hook = struct {
+        fn next(_: *Hy41Engine, req: *PendingReq) anyerror!u32 {
+            // Distinct token per (req_id, generated) position to catch any replay/duplicate.
+            return @intCast(req.req_id * 100 + req.generated);
+        }
+    };
+    eng.step_hook = Hook.next;
+    const be = eng.asBackend();
+
+    const r1 = try be.enqueue(&.{ 1, 2, 3 }, &.{}, .{ .max_tokens = 3 }, null);
+    const r2 = try be.enqueue(&.{ 4, 5, 6 }, &.{}, .{ .max_tokens = 2 }, null);
+    try std.testing.expectEqual(r1, eng.slot_table[0].?);
+
+    // Stream 1 token from r1 before preemption (token 100, completion_tokens=1).
+    try std.testing.expect(try be.step());
+    var r1_toks: std.ArrayList(u32) = .empty;
+    defer r1_toks.deinit(allocator);
+    var r2_toks: std.ArrayList(u32) = .empty;
+    defer r2_toks.deinit(allocator);
+    {
+        const ds = try be.takeDeltas(allocator);
+        defer allocator.free(ds);
+        try std.testing.expectEqual(@as(usize, 1), ds.len);
+        try std.testing.expectEqual(r1, ds[0].req_id);
+        try std.testing.expectEqual(@as(u32, 100), ds[0].token_id);
+        try r1_toks.append(allocator, ds[0].token_id);
+    }
+
+    // Evict r1 while r2 is waiting: slot 0 must immediately go to r2, and r1 moves behind r2.
+    try std.testing.expect(eng.evictSlot(0));
+    try std.testing.expectEqual(r2, eng.slot_table[0].?);
+    try std.testing.expectEqual(@as(u64, 1), be.snapshotMetrics().total_preemptions);
+
+    // Next step MUST run waiter r2 (not re-admit r1).
+    try std.testing.expect(try be.step());
+    {
+        const ds = try be.takeDeltas(allocator);
+        defer allocator.free(ds);
+        try std.testing.expectEqual(@as(usize, 1), ds.len);
+        try std.testing.expectEqual(r2, ds[0].req_id);
+        try r2_toks.append(allocator, ds[0].token_id);
+    }
+
+    // Drain remaining steps: r2 finishes cleanly, then r1 resumes from generated=1 -> emits 101, 102 only.
+    while (try be.step()) {
+        const ds = try be.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id == r1) try r1_toks.append(allocator, d.token_id);
+            if (d.req_id == r2) try r2_toks.append(allocator, d.token_id);
+        }
+    }
+
+    try std.testing.expectEqualSlices(u32, &.{ 100, 101, 102 }, r1_toks.items);
+    try std.testing.expectEqualSlices(u32, &.{ 200, 201 }, r2_toks.items);
+    try std.testing.expectEqual(@as(u64, 2), be.snapshotMetrics().total_requests_completed);
 }
