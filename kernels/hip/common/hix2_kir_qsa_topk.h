@@ -72,7 +72,8 @@ __device__ __forceinline__ float kir_qsa_dot4_h2_u4(uint4 qv, uint4 kv) {
 }
 
 __device__ __forceinline__ uint32_t kir_qsa_nonneg_f32_to_u32(float v) {
-    return hix2_nonneg_f32_to_u32(v);
+    // Self-contained order-preserving non-negative IEEE FP32 -> uint32 (NaN -> 0).
+    return (v > 0.0f) ? __float_as_uint(v) : 0u;
 }
 
 __device__ __forceinline__ void kir_qsa_topk_lds_barrier() {
