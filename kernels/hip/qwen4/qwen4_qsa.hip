@@ -642,18 +642,18 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
         };
     };
 
-    __shared__ uint16_t sQ[8][272];       // 4.25 KiB (272=16B-aligned, 4-bank shift)
-    __shared__ int8_t   sQi8[8][272];     // 2.13 KiB (exact per-32 symmetric i8 Q for WMMA_i8 KQ)
-    __shared__ float    sQsc[8][8];       // 256 B
-    __shared__ float    sQsum[8][8];      // 256 B
-    __shared__ uint8_t  sK8[2][16][272];  // 8.50 KiB (double-buffered, +16B pad avoids bank conflicts)
-    __shared__ uint32_t sKmeta[2][16][8]; // 1 KiB
-    __shared__ uint8_t  sV8[2][16][272];  // 8.50 KiB (double-buffered, +16B pad avoids bank conflicts)
-    __shared__ uint32_t sVmeta[2][16][8]; // 1 KiB
-    __shared__ uint16_t sP[8][16];        // 256 B
-    __shared__ float    sSc[4][8][16];    // 2 KiB
-    __shared__ uint32_t sRec[2][16];
-    __shared__ uint8_t  sValid[2][16];
+    __shared__ uint16_t sQ[8][272];     // 4.25 KiB (272=16B-aligned, 4-bank shift)
+    __shared__ int8_t   sQi8[8][272];   // 2.13 KiB (exact per-32 symmetric i8 Q for WMMA_i8 KQ)
+    __shared__ float    sQsc[8][8];     // 256 B
+    __shared__ float    sQsum[8][8];    // 256 B
+    __shared__ uint8_t  sK8[16][272];   // 4.25 KiB (+16B pad avoids bank conflicts)
+    __shared__ uint32_t sKmeta[16][8];  // 512 B
+    __shared__ uint8_t  sV8[16][272];   // 4.25 KiB (+16B pad avoids bank conflicts)
+    __shared__ uint32_t sVmeta[16][8];  // 512 B
+    __shared__ uint16_t sP[8][16];      // 256 B
+    __shared__ float    sSc[4][8][16];  // 2 KiB
+    __shared__ uint32_t sRec[16];
+    __shared__ uint8_t  sValid[16];
     __shared__ float    sCorr[8], sMrun[8], sLrun[8];
 
     for (uint32_t idx = tid; idx < 8u * 32u; idx += 128u) {
@@ -687,6 +687,7 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
             sQi8[g][grp * 32u + d] = static_cast<int8_t>(qi);
         }
     }
+    __syncthreads();
 
     br1_f32x8 o0 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
     br1_f32x8 o1 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
@@ -699,7 +700,7 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
     const uint32_t tail_cnt = (hi_pos > tail_lo) ? (hi_pos - tail_lo) : 0u;
     const uint32_t tot_tiles = n_sel_tiles + (tail_cnt > 0u ? 1u : 0u);
 
-    auto fill_rec = [&](uint32_t b_idx, uint32_t tl) __attribute__((always_inline)) {
+    auto fill_rec = [&](uint32_t tl) __attribute__((always_inline)) {
         if (tid < 16u) {
             const uint32_t ki = tid;
             bool v = false;
@@ -725,12 +726,15 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
                     static_cast<uint64_t>(pb) * 2ull * pool_recs +
                     static_cast<uint64_t>(kh) * block_size + ps);
             }
-            sRec[b_idx][ki] = rec;
-            sValid[b_idx][ki] = v ? 1u : 0u;
+            sRec[ki] = rec;
+            sValid[ki] = v ? 1u : 0u;
         }
     };
 
-    auto load_kv = [&](uint32_t b_idx) __attribute__((always_inline)) {
+    for (uint32_t tile = 0u; tile < tot_tiles; ++tile) {
+        fill_rec(tile);
+        __syncthreads();
+
         #pragma unroll
         for (uint32_t it = 0u; it < 2u; ++it) {
             const uint32_t idx = tid + it * 128u;
@@ -738,40 +742,29 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
             const uint32_t u = idx & 15u;
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-            if (sValid[b_idx][ki]) {
-                const uint64_t kr = static_cast<uint64_t>(sRec[b_idx][ki]);
+            if (sValid[ki]) {
+                const uint64_t kr = static_cast<uint64_t>(sRec[ki]);
                 const uint64_t vr = kr + pool_recs;
                 kv = *reinterpret_cast<G_CPTR(uint4)>(kv_pool + kr * 288ull + u * 16u);
                 vv = *reinterpret_cast<G_CPTR(uint4)>(kv_pool + vr * 288ull + u * 16u);
             }
-            *reinterpret_cast<uint4*>(&sK8[b_idx][ki][u * 16u]) = kv;
-            *reinterpret_cast<uint4*>(&sV8[b_idx][ki][u * 16u]) = vv;
+            *reinterpret_cast<uint4*>(&sK8[ki][u * 16u]) = kv;
+            *reinterpret_cast<uint4*>(&sV8[ki][u * 16u]) = vv;
         }
-        const uint32_t ki = tid >> 3;
-        const uint32_t g = tid & 7u;
-        uint32_t km = 0u, vm = 0u;
-        if (sValid[b_idx][ki]) {
-            const uint64_t kr = static_cast<uint64_t>(sRec[b_idx][ki]);
-            const uint64_t vr = kr + pool_recs;
-            km = *reinterpret_cast<G_CPTR(uint32_t)>(kv_pool + kr * 288ull + 256u + g * 4u);
-            vm = *reinterpret_cast<G_CPTR(uint32_t)>(kv_pool + vr * 288ull + 256u + g * 4u);
+        {
+            const uint32_t ki = tid >> 3;
+            const uint32_t g = tid & 7u;
+            uint32_t km = 0u, vm = 0u;
+            if (sValid[ki]) {
+                const uint64_t kr = static_cast<uint64_t>(sRec[ki]);
+                const uint64_t vr = kr + pool_recs;
+                km = *reinterpret_cast<G_CPTR(uint32_t)>(kv_pool + kr * 288ull + 256u + g * 4u);
+                vm = *reinterpret_cast<G_CPTR(uint32_t)>(kv_pool + vr * 288ull + 256u + g * 4u);
+            }
+            sKmeta[ki][g] = km;
+            sVmeta[ki][g] = vm;
         }
-        sKmeta[b_idx][ki][g] = km;
-        sVmeta[b_idx][ki][g] = vm;
-    };
-
-    if (tot_tiles > 0u) {
-        fill_rec(0u, 0u);
         __syncthreads();
-        load_kv(0u);
-        __syncthreads();
-    }
-
-    uint32_t buf = 0u;
-    for (uint32_t tile = 0u; tile < tot_tiles; ++tile) {
-        const uint32_t nxt = buf ^ 1u;
-        const bool has_next = (tile + 1u < tot_tiles);
-        if (has_next) fill_rec(nxt, tile + 1u);
 
         float s_part[4] = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
@@ -782,10 +775,10 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
             for (int kk = 0; kk < 2; ++kk) {
                 const uint32_t dk = d0 + static_cast<uint32_t>(kk) * 16u;
                 const br1_i32x4 qv = *reinterpret_cast<const br1_i32x4*>(&sQi8[q_row][dk]);
-                const br1_i32x4 kv = *reinterpret_cast<const br1_i32x4*>(&sK8[buf][col][dk]);
+                const br1_i32x4 kv = *reinterpret_cast<const br1_i32x4*>(&sK8[col][dk]);
                 a = br1_wmma_i8(qv, kv, a);
             }
-            const uint32_t meta = sKmeta[buf][col][wave * 2u + static_cast<uint32_t>(grp)];
+            const uint32_t meta = sKmeta[col][wave * 2u + static_cast<uint32_t>(grp)];
             const uint16_t ksc_h = static_cast<uint16_t>(meta & 0xffffu);
             const uint16_t kzp_h = static_cast<uint16_t>(meta >> 16);
             const float ksc = __half2float(*reinterpret_cast<const __half*>(&ksc_h));
@@ -804,16 +797,13 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
             const uint32_t gr = static_cast<uint32_t>(br1_wmma_row(static_cast<int>(lane), e));
             if (gr < 8u) sSc[wave][gr][col] = s_part[e];
         }
-        __syncthreads();  // #1: sSc + sRec[nxt]/sValid[nxt] visible
-
-        // Issue next-tile K/V/meta loads overlapped with softmax + PV (writes buf=nxt only).
-        if (has_next) load_kv(nxt);
+        __syncthreads();
 
         #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const uint32_t g = wave * 2u + static_cast<uint32_t>(hh);
             float score = -INFINITY;
-            if (lane < 16u && sValid[buf][lane]) {
+            if (lane < 16u && sValid[lane]) {
                 score = (sSc[0][g][lane] + sSc[1][g][lane] + sSc[2][g][lane] + sSc[3][g][lane]) * scale_l2;
             }
             float m_blk = score;
@@ -824,7 +814,7 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
             const float m_old = sMrun[g];
             const float m_new = fmaxf(m_old, m_blk);
             const float corr = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
-            const float p = (lane < 16u && sValid[buf][lane]) ? exp2f(score - m_new) : 0.0f;
+            const float p = (lane < 16u && sValid[lane]) ? exp2f(score - m_new) : 0.0f;
             float l_blk = p;
             l_blk += __shfl_xor(l_blk, 1, 32);
             l_blk += __shfl_xor(l_blk, 2, 32);
@@ -840,7 +830,7 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
                 sP[g][lane] = *reinterpret_cast<const uint16_t*>(&ph);
             }
         }
-        __syncthreads();  // #2: sP + sCorr visible
+        __syncthreads();
 
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -858,13 +848,13 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
             uint16_t vh0[16], vh1[16];
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
-                const uint32_t vm = sVmeta[buf][k][grp];
+                const uint32_t vm = sVmeta[k][grp];
                 const uint16_t vsc_h = static_cast<uint16_t>(vm & 0xffffu);
                 const uint16_t vzp_h = static_cast<uint16_t>(vm >> 16);
                 const float vsc = __half2float(*reinterpret_cast<const __half*>(&vsc_h));
                 const float vzp = __half2float(*reinterpret_cast<const __half*>(&vzp_h));
-                const __half hv0 = __float2half(static_cast<float>(static_cast<int8_t>(sV8[buf][k][dg])) * vsc + vzp);
-                const __half hv1 = __float2half(static_cast<float>(static_cast<int8_t>(sV8[buf][k][dg + 16u])) * vsc + vzp);
+                const __half hv0 = __float2half(static_cast<float>(static_cast<int8_t>(sV8[k][dg])) * vsc + vzp);
+                const __half hv1 = __float2half(static_cast<float>(static_cast<int8_t>(sV8[k][dg + 16u])) * vsc + vzp);
                 vh0[k] = *reinterpret_cast<const uint16_t*>(&hv0);
                 vh1[k] = *reinterpret_cast<const uint16_t*>(&hv1);
             }
@@ -878,8 +868,7 @@ __device__ __forceinline__ void qwen4_qsa_attn_prefill_br1_wmma_f16_impl(Hix2Qwe
                 o3 = br1_wmma(pf, vf1, o3);
             }
         }
-        __syncthreads();  // #3: sK8[nxt]/sV8[nxt]/sKmeta[nxt]/sVmeta[nxt] visible, buf ready for reuse
-        buf = nxt;
+        __syncthreads();
     }
 
     G_CPTR(uint16_t) gate_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.gate_va);
