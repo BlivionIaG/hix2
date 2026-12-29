@@ -3197,8 +3197,12 @@ pub const Runner = struct {
                 const w2_bn128 = !use_grouped and sub_m >= 64 and eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0 and
                     allFitq2CodesSupportBn128(&rk.k.fitq2, eb.w2_code_mask, eb.w2_desc0.code);
                 const spec_m = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+                const v4_all_mask = fitq_loader_common.FITQ2_V4_LO_CODE_MASK | fitq_loader_common.FITQ2_V4_HI_CODE_MASK;
+                const w1_mask: u32 = if (eb.w1_code_mask != 0) eb.w1_code_mask else if (eb.w1_desc0.code < 32) (@as(u32, 1) << @intCast(eb.w1_desc0.code)) else 0;
+                const w2_mask: u32 = if (eb.w2_code_mask != 0) eb.w2_code_mask else if (eb.w2_desc0.code < 32) (@as(u32, 1) << @intCast(eb.w2_desc0.code)) else 0;
+                const masks_all_v4 = w1_mask != 0 and (w1_mask & ~v4_all_mask) == 0 and w2_mask != 0 and (w2_mask & ~v4_all_mask) == 0;
                 const has_v2_bm32_bn64 = (spec_m.family != .rdna3) and rk.k.fitq2.has_v4_split and
-                    rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
+                    rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null and masks_all_v4;
                 const tile_bm: u32 = if (has_v2_bm32_bn64 and sub_pairs > n_exp * 2 and sub_pairs <= n_exp * 32)
                     32
                 else if (w1_bn128 or w2_bn128 or sub_m >= 64)
