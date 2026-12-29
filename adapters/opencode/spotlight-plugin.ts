@@ -140,10 +140,48 @@ export async function probeSpotlight(
   }
 }
 
+function extractMessageText(msg: unknown): string {
+  if (!msg || typeof msg !== "object") return "";
+  const m = msg as { role?: unknown; content?: unknown; parts?: unknown };
+  const role = typeof m.role === "string" ? m.role : "";
+  let text = "";
+  if (typeof m.content === "string") {
+    text = m.content;
+  } else if (Array.isArray(m.content)) {
+    text = m.content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .filter((s) => s.length > 0)
+      .join(" ");
+  } else if (Array.isArray(m.parts)) {
+    text = m.parts
+      .map((part) => {
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .filter((s) => s.length > 0)
+      .join(" ");
+  }
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  const labeled = role ? `${role}: ${normalized}` : normalized;
+  return labeled.length > 512 ? labeled.slice(0, 512) : labeled;
+}
+
+const DEFAULT_COMPACTION_PROBE =
+  "Keep architecture decisions, edits, errors, and verification commands.";
+
 export default {
   id: PLUGIN_ID,
-  async setup(sdk: any) {
-    const rawOpts = sdk?.options && typeof sdk.options === "object" ? sdk.options : {};
+  async setup(ctx: any) {
+    const rawOpts = ctx?.options && typeof ctx.options === "object" ? ctx.options : {};
     const cfg: SpotlightPluginOptions = {
       url: typeof rawOpts.url === "string" && rawOpts.url.trim() ? rawOpts.url : DEFAULT_SPOTLIGHT_URL,
       model:
@@ -154,36 +192,37 @@ export default {
       topK: typeof rawOpts.topK === "number" ? rawOpts.topK : 8,
     };
 
-    const available = await probeSpotlight(cfg);
-    if (!available) return {};
+    if (typeof ctx?.session?.hook !== "function") return;
 
-    // OpenCode v2 exposes optional lifecycle hooks; register defensively so older
-    // minor builds never fail plugin load.
-    if (typeof sdk?.on === "function") {
-      sdk.on("experimental.session.compacting", async (input: any, output: any) => {
-        const items: string[] = Array.isArray(input?.items)
-          ? input.items.filter((v: unknown): v is string => typeof v === "string" && v.length > 0)
-          : [];
-        const probe =
-          typeof input?.probe === "string" && input.probe.trim().length > 0
-            ? input.probe.trim()
-            : "Keep architecture decisions, edits, errors, and verification commands.";
-        if (items.length === 0) return;
+    // OpenCode v2 plugin API: register compaction hook on `ctx.session.hook("compaction", ...)`.
+    const registration = await ctx.session.hook("compaction", async (event: any) => {
+      const messages: unknown[] = Array.isArray(event?.messages) ? event.messages : [];
+      const items = messages.map(extractMessageText).filter((s) => s.length > 0);
+      if (items.length === 0) return;
 
-        const scored = await scoreWithSpotlight(
-          { probe, items, state: { intent: "compact session history" }, thinking: "low" },
-          cfg,
-          input?.signal,
-        );
-        if (!scored || !output || !Array.isArray(output.context)) return;
+      const probe =
+        typeof event?.probe === "string" && event.probe.trim().length > 0
+          ? event.probe.trim()
+          : DEFAULT_COMPACTION_PROBE;
 
-        const summary = scored.top.map((t) => `[#${t.index} ${t.score.toFixed(2)}] ${t.item}`).join("\n");
-        if (summary.length > 0) {
-          output.context.push(`Spotlight top context items:\n${summary}`);
-        }
-      });
-    }
+      const scored = await scoreWithSpotlight(
+        { probe, items, state: { intent: "compact session history" }, thinking: "low" },
+        cfg,
+        event?.signal,
+      );
+      if (!scored || !Array.isArray(event?.system)) return;
 
-    return {};
+      const summary = scored.top.map((t) => `[#${t.index} ${t.score.toFixed(2)}] ${t.item}`).join("\n");
+      if (summary.length > 0) {
+        event.system.push({
+          type: "text",
+          text: `Spotlight top context items:\n${summary}`,
+        });
+      }
+    });
+
+    return async () => {
+      await registration?.dispose?.();
+    };
   },
 };
