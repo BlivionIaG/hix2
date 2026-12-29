@@ -757,6 +757,20 @@ fn buildSpvLoopBoundsProbe(allocator: std.mem.Allocator) !ast.Kernel {
     return try b.finish(&.{ lp_u, lp_i });
 }
 
+fn buildSpvBoolEqProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_bool_eq_probe", 32);
+    errdefer b.deinit();
+    const p_a = try b.addParam("a", .scalar, .bool);
+    const p_b = try b.addParam("b", .scalar, .bool);
+    const p_out = try b.addParam("out", .ptr_mut, .f32);
+    const idx = try b.tid(.x);
+    const eq_v = try b.bin(.eq, try b.param(p_a), try b.param(p_b));
+    const ne_v = try b.bin(.ne, try b.param(p_a), try b.param(p_b));
+    const st_eq = try b.storeGlobal(p_out, idx, try b.cast(.f32, eq_v), .cached);
+    const st_ne = try b.storeGlobal(p_out, try b.bin(.add, idx, try b.constU32(32)), try b.cast(.f32, ne_v), .cached);
+    return try b.finish(&.{ st_eq, st_ne });
+}
+
 fn buildSpvShortCircuitAndFneProbe(allocator: std.mem.Allocator) !ast.Kernel {
     var b = ast.Builder.init(allocator, "spv_short_circuit_fne", 32);
     errdefer b.deinit();
@@ -912,6 +926,30 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expect(!info.has_group_non_uniform_arithmetic_cap);
         try std.testing.expect(info.has_group_non_uniform_shuffle_cap);
         try std.testing.expect(info.has_group_non_uniform_shuffle_xor);
+    }
+
+    // 7) Bool == and != lower to OpLogicalEqual (164) / OpLogicalNotEqual (165).
+    {
+        var k = try buildSpvBoolEqProbe(allocator);
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        _ = try emit_spirv.validateSpirv(spv);
+
+        var leq: u32 = 0;
+        var lne: u32 = 0;
+        var pos: usize = 20;
+        while (pos + 4 <= spv.len) {
+            const head = std.mem.readInt(u32, spv[pos..][0..4], .little);
+            const wc: usize = @intCast(head >> 16);
+            const op: u16 = @intCast(head & 0xFFFF);
+            if (op == 164) leq += 1;
+            if (op == 165) lne += 1;
+            pos += wc * 4;
+        }
+        try std.testing.expectEqual(@as(u32, 1), leq);
+        try std.testing.expectEqual(@as(u32, 1), lne);
     }
 }
 
@@ -1096,4 +1134,10 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
     const sc_spv = try emit_spirv.emitKernel(&sc_probe, allocator);
     defer allocator.free(sc_spv);
     try dir.writeFile(io.io(), .{ .sub_path = "spv_short_circuit_fne.spv", .data = sc_spv });
+
+    var bool_eq_probe = try buildSpvBoolEqProbe(allocator);
+    defer bool_eq_probe.deinit(allocator);
+    const bool_eq_spv = try emit_spirv.emitKernel(&bool_eq_probe, allocator);
+    defer allocator.free(bool_eq_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_bool_eq_probe.spv", .data = bool_eq_spv });
 }

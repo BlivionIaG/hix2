@@ -83,6 +83,8 @@ const Op = struct {
     const u_mod: u16 = 137;
     const s_rem: u16 = 138;
 
+    const logical_equal: u16 = 164;
+    const logical_not_equal: u16 = 165;
     const select: u16 = 169;
 
     const i_equal: u16 = 170;
@@ -1203,9 +1205,19 @@ const FuncEmitter = struct {
                     .bit_xor => Op.bitwise_xor,
                     .shl => Op.shift_left_logical,
                     .shr => if (l.dtype == .u32) Op.shift_right_logical else Op.shift_right_arithmetic,
-                    .eq => if (l.dtype == .f32) Op.f_ord_equal else Op.i_equal,
+                    .eq => switch (l.dtype) {
+                        .f32 => Op.f_ord_equal,
+                        .bool => Op.logical_equal,
+                        .u32, .i32 => Op.i_equal,
+                        .f16 => return error.TypeMismatch,
+                    },
                     // IEEE 754: NaN != x must evaluate to true (matches HIP/Metal).
-                    .ne => if (l.dtype == .f32) Op.f_unord_not_equal else Op.i_not_equal,
+                    .ne => switch (l.dtype) {
+                        .f32 => Op.f_unord_not_equal,
+                        .bool => Op.logical_not_equal,
+                        .u32, .i32 => Op.i_not_equal,
+                        .f16 => return error.TypeMismatch,
+                    },
                     .lt => switch (l.dtype) {
                         .f32 => Op.f_ord_less_than,
                         .u32 => Op.u_less_than,
