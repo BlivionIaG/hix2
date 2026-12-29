@@ -4158,7 +4158,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
 // reading lds_w once per kb (<=64 VGPR -> 16 waves/SIMD, 2x occupancy vs bm64_bn128).
 template <uint32_t CodeId>
 __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGemmA8Args& args) {
-#if !defined(HIX2_RDNA3)
+    if constexpr (!kTargetArch.has_wmma_i8) {
     const bool is_moe = (args.sorted_ids_va != 0ull);
     uint32_t eid = 0u, start = 0u, count = 0u, rt = 0u;
     G_CPTR(Hix2FitqDesc) desc;
@@ -4340,9 +4340,9 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
             if (s1) fitq_store_elem(args.out_va, row_off + col_base + 1u, eff_f32, facc[mi][1] * e1);
         }
     }
-#else
-    (void)args;
-#endif
+    } else {
+        (void)args;
+    }
 }
 
 } // namespace hix2_kir

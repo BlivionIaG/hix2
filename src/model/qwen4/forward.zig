@@ -485,6 +485,16 @@ fn fitqCodeBpwX16(code: u32) u32 {
     };
 }
 
+fn fitq2MaskAllV4(vh: types.V5WeightHandle) bool {
+    const mask: u32 = if (vh.fitq_code_mask != 0)
+        vh.fitq_code_mask
+    else if (vh.fitq_desc0.code < 32)
+        (@as(u32, 1) << @intCast(vh.fitq_desc0.code))
+    else
+        0;
+    return mask != 0 and (mask & ~(FITQ2_V4_LO_CODE_MASK | FITQ2_V4_HI_CODE_MASK)) == 0;
+}
+
 const FITQ2_V4_LO_CODE_MASK: u32 = ((@as(u32, 1) << 7) - 1) << abi.HIX2_FITQ_CODE_FQ1P75;
 const FITQ2_V4_HI_CODE_MASK: u32 = ((@as(u32, 1) << 3) - 1) << abi.HIX2_FITQ_CODE_FQ5;
 
@@ -3621,7 +3631,8 @@ pub fn submitRoutedMoeWave(
         } else {
             const is_rdna2_f = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
             const has_v2_bm32_bn64 = is_fitq2_moe and is_rdna2_f and
-                rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
+                rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null and
+                fitq2MaskAllV4(lw.moe.w13) and fitq2MaskAllV4(lw.moe.w2);
             const bm16_max_pairs: u32 = n_exp_local_q * (if (is_fitq2_moe and is_rdna2_f) @as(u32, 2) else 12);
             const tile_bm: u32 = if (pairs <= bm16_max_pairs)
                 16
@@ -12371,6 +12382,21 @@ test "shouldRunPreRouterW13Quant skips V7 for both resident and paged handles" {
     var h_v7_res = h_v7_paged;
     h_v7_res.v7_mat0 = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
     try std.testing.expect(!shouldRunPreRouterW13Quant(h_v7_res));
+}
+
+test "fitq2MaskAllV4 gates bm32_bn64 promotion to V4-only weight masks" {
+    var h = std.mem.zeroes(types.V5WeightHandle);
+    h.fitq_code_mask = FITQ2_V4_LO_CODE_MASK | FITQ2_V4_HI_CODE_MASK;
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_code_mask = (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ3P5) | (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4);
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_code_mask |= (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ1P5);
+    try std.testing.expect(!fitq2MaskAllV4(h));
+    h.fitq_code_mask = 0;
+    h.fitq_desc0.code = abi.HIX2_FITQ_CODE_FQ6;
+    try std.testing.expect(fitq2MaskAllV4(h));
+    h.fitq_desc0.code = abi.HIX2_FITQ_CODE_V2_PLAIN8;
+    try std.testing.expect(!fitq2MaskAllV4(h));
 }
 
 test "fitqUseSlc keeps RDNA1 use_slc=0 and enables L3/MALL streaming on RDNA2/RDNA3" {
