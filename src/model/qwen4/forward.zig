@@ -6228,6 +6228,34 @@ pub fn submitLayerGdn(
             },
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
+    } else if (m_tot <= abi.HIX2_MAX_BATCH_DECODE and (H & 7) == 0 and rk.k.batched_dense_multi != null) {
+        var ab_args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
+        ab_args.segs[0] = .{
+            .x_va = rk.scratch.blk_in.va,
+            .w_va = gw.in_proj_a.va,
+            .w_scale_va = 0,
+            .out_va = rk.scratch.gdn_a.va,
+            .n_rows = h_v,
+            .ldx = H,
+            .ldo = h_v,
+            .out_f32 = 0,
+        };
+        ab_args.segs[1] = .{
+            .x_va = rk.scratch.blk_in.va,
+            .w_va = gw.in_proj_b.va,
+            .w_scale_va = 0,
+            .out_va = rk.scratch.gdn_b.va,
+            .n_rows = h_v,
+            .ldx = H,
+            .ldo = h_v,
+            .out_f32 = 0,
+        };
+        ab_args.num_segs = 2;
+        ab_args.m_batch = m_tot;
+        ab_args.k_cols = H;
+        ab_args.use_slc = 0;
+        const tiles_ab: u32 = 2 * ((h_v + 3) / 4);
+        try self.device.submitKernelEx(rk.q, rk.k.batched_dense_multi.?, .{ tiles_ab, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ab_args), null, q_par);
     } else {
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_a.va, rk.scratch.gdn_a.va, m_tot, h_v, H, q_par);
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_b.va, rk.scratch.gdn_b.va, m_tot, h_v, H, q_par);
