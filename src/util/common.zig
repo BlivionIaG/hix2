@@ -40,11 +40,13 @@ pub const win32 = if (is_windows) struct {
 
     pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
     pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x00000010;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x00000400;
     pub const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFFFFFF;
     pub const FILE_FLAG_NO_BUFFERING: DWORD = 0x20000000;
     pub const FILE_FLAG_SEQUENTIAL_SCAN: DWORD = 0x08000000;
     pub const FILE_FLAG_RANDOM_ACCESS: DWORD = 0x10000000;
     pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x00200000;
 
     pub const PAGE_READONLY: DWORD = 0x02;
     pub const PAGE_READWRITE: DWORD = 0x04;
@@ -800,6 +802,40 @@ pub fn openFd(path_z: [*:0]const u8, mode: OpenMode, perm: u32) !Fd {
             if (mode == .write_excl and err == .EXIST) return error.PathAlreadyExists;
             return error.OpenFailed;
         }
+        return @intCast(rc);
+    }
+}
+
+/// Opens an existing file read-only without following symlinks / Windows reparse points.
+pub fn openReadNoFollowFd(path_z: [*:0]const u8) !Fd {
+    if (comptime is_linux) {
+        const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+        return @intCast(rc);
+    } else if (comptime is_windows) {
+        var wp = win32.WPath.initZ(path_z) catch return error.OpenFailed;
+        defer wp.deinit();
+        const h = win32.CreateFileW(
+            wp.ptr(),
+            win32.GENERIC_READ,
+            win32.FILE_SHARE_ALL,
+            null,
+            win32.OPEN_EXISTING,
+            win32.FILE_ATTRIBUTE_NORMAL | win32.FILE_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
+        if (h == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+        var info: win32.BY_HANDLE_FILE_INFORMATION = undefined;
+        if (win32.GetFileInformationByHandle(h, &info) == 0 or
+            (info.dwFileAttributes & win32.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            _ = win32.CloseHandle(h);
+            return error.OpenFailed;
+        }
+        return h;
+    } else {
+        const rc = std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (rc < 0) return error.OpenFailed;
         return @intCast(rc);
     }
 }
