@@ -743,7 +743,7 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
                     const uint32_t xv = x_u32_base[static_cast<size_t>(xr) * k_u32 + x_col + qh];
                     const int32_t dq = hix2_kir::kir_dot4_i8(qw, xv, 0);
                     const int32_t sx = hix2_kir::kir_dot4_i8(0x01010101u, xv, 0);
-                    dacc[m] += static_cast<float>(dq) * sc - static_cast<float>(sx) * zp;
+                    dacc[m] += static_cast<float>(dq) * sc + static_cast<float>(sx) * zp;
                 }
             }
         }
@@ -758,7 +758,14 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
                     partial_out[m * 32u + dr_in] = val;
                 } else {
                     const uint32_t orow = IdentityRows ? m : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
-                    qwen4_v7_store_out(out_va, static_cast<uint64_t>(orow) * out_stride + out_off + dr_row, val, out_f32);
+                    float out_val = val * ((desc->qad_scale_mult_va != 0ull)
+                        ? reinterpret_cast<G_CPTR(float)>(desc->qad_scale_mult_va)[dr_row]
+                        : 1.0f);
+                    if (x_raw_va != 0ull && desc->k_out != 0u) {
+                        const uint32_t raw_row = (x_raw_div > 1u) ? (xr / x_raw_div) : xr;
+                        out_val += qwen4_v7_outlier_dot_f32(desc, x_raw_va, raw_row, dr_row, k_cols);
+                    }
+                    qwen4_v7_store_out(out_va, static_cast<uint64_t>(orow) * out_stride + out_off + dr_row, out_val, out_f32);
                 }
             }
         }
@@ -1014,7 +1021,11 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_sk_slice_dispatch(
             G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
             const uint32_t row = (blk << 4) + lane;
             if (row < desc->r_total) {
-                const float rscale = qwen4_v7_eff_row_scale(desc, row);
+                const float rscale = (desc->uniform_cid == HIX2_HI2V7_CID_DRAFT_U2)
+                    ? ((desc->qad_scale_mult_va != 0ull)
+                        ? reinterpret_cast<G_CPTR(float)>(desc->qad_scale_mult_va)[row]
+                        : 1.0f)
+                    : qwen4_v7_eff_row_scale(desc, row);
                 const uint32_t grp_base = wave & ~(StaticSplits - 1u);
                 #pragma unroll
                 for (uint32_t m = 0u; m < MaxM; ++m) {
