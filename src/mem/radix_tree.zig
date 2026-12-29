@@ -2362,6 +2362,10 @@ pub const ChunkReuseIndex = struct {
         self.collisions_rejected +|= found.rejected;
         if (found.slot) |slot| {
             const idx = self.hash_slots[slot];
+            const prev = self.entries[idx];
+            const backing_changed = prev.phys_block != phys_block or
+                prev.offload_slot != offload_slot or
+                prev.tier != tier;
             self.entries[idx].phys_block = phys_block;
             self.entries[idx].offload_slot = offload_slot;
             self.entries[idx].tier = tier;
@@ -2370,7 +2374,11 @@ pub const ChunkReuseIndex = struct {
             self.entries[idx].last_used_tick = self.tick;
             self.entries[idx].hit_count +|= 1;
             self.lruMoveToHead(idx);
-            return .{ .entry_idx = idx, .updated = true };
+            return .{
+                .entry_idx = idx,
+                .evicted = if (backing_changed) prev else null,
+                .updated = true,
+            };
         }
 
         var evicted: ?ChunkHashEntry = null;

@@ -887,6 +887,17 @@ test "Wave F4 RadixTree HeadBudgetProfile, ChunkKV cohesion, ArkVale tombstones,
     try std.testing.expectEqual(@as(usize, 67), long_blend.recomputed_chunks);
     try std.testing.expect(long_blend.dirty_mask.isDirty(64));
     try std.testing.expect(long_blend.dirty_mask.isDirty(66));
+
+    // Updating an existing causal chunk key with identical backing returns evicted == null;
+    // updating with a different phys_block/offload_slot/tier returns the prior entry for release.
+    const same_upd = idx.insert(&c0, 0, 0, ctx0, 1, vpage.NONE, .vram, 2, 0);
+    try std.testing.expect(same_upd.updated);
+    try std.testing.expect(same_upd.evicted == null);
+    const diff_upd = idx.insert(&c0, 0, 0, ctx0, 99, 7, .ram, 3, 0);
+    try std.testing.expect(diff_upd.updated);
+    try std.testing.expectEqual(@as(u32, 1), diff_upd.evicted.?.phys_block);
+    try std.testing.expectEqual(@as(u32, vpage.NONE), diff_upd.evicted.?.offload_slot);
+    try std.testing.expectEqual(vpage.Tier.vram, diff_upd.evicted.?.tier);
 }
 
 test "Wave F4 SparseKvRing ECHO prefetch, RetroInfer centroids, and DirectKV RDNA1-vs-RDNA3 gate" {
