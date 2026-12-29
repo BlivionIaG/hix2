@@ -48,13 +48,13 @@ Build gates reject kernels that violate the architecture contract. The instructi
 
 ### Runtime: choosing an execution path
 
-Execution paths are model-specific. The persistent-megakernel and verify-megakernel rows apply to Inkling-2 and Qwen4; Mistral-5 routes decode and MTP verification through `GraphCaptureSink` with `forwardTokens` instead.
+Execution paths are model-specific and some are opt-in. By default, persistent and verify megakernels run Inkling-2 and Qwen4; DeepSeek-V4.1 opts into its M1 decode and M6/M8 verify megakernels with `HIX2_DSV41_MEGA=1`. Mistral-5 routes decode and MTP verification through `GraphCaptureSink` with `forwardTokens` instead.
 
 | Workload | Execution path | Why it is used |
 | --- | --- | --- |
-| Single-sequence decode at `TP=1` (Inkling-2, Qwen4) | Persistent megakernel | One resident grid polls a step packet, avoiding per-kernel launch overhead. |
+| Single-sequence decode at `TP=1` (Inkling-2, Qwen4; DeepSeek-V4.1 via `HIX2_DSV41_MEGA=1`) | Persistent megakernel | One resident grid polls a step packet, avoiding per-kernel launch overhead. |
 | Batched, multi-GPU, or pipeline-parallel decode; Mistral-5 decode | Captured graph (`AqlGraphCache`, Metal encoder replay) | Replays command packets with per-step patches and one submission. |
-| Speculative verification (Inkling-2, Qwen4) | Verify megakernel | Checks `K+1` target positions in one launch. |
+| Speculative verification (Inkling-2, Qwen4; DeepSeek-V4.1 via `HIX2_DSV41_MEGA=1`) | Verify megakernel | Checks `K+1` target positions in one launch. |
 | Prefill | Eager chunked kernels | Handles variable prompt shapes and chunk sizes without graph capture. |
 | GPU-free diagnostics | CPU SIMD backend | Runs the same diagnostic flows with AVX2, AVX-512, or NEON. |
 
