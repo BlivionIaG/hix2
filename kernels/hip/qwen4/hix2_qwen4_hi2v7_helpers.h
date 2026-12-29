@@ -296,7 +296,9 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
             const float sc = hix2_h_bits2f(draft_sc[gidx]);
             const float zp = hix2_h_bits2f(draft_zp[gidx]);
             const uint32_t x_col = (kt << 2) + (dr_half << 1);
-            for (uint32_t m = 0u; m < m_act; ++m) {
+            #pragma unroll
+            for (uint32_t m = 0u; m < MaxM; ++m) {
+                if (m >= m_act) break;
                 const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
                 const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(xr) * k_u32 + x_col);
                 int32_t dq = hix2_kir::kir_dot4_i8(q03, xv.x, 0);
@@ -329,7 +331,9 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
         uint32_t q03 = 0u, q47 = 0u;
         qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
         const uint32_t x_col = (kt << 2) + (khalf << 1);
-        for (uint32_t m = 0u; m < m_act; ++m) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < MaxM; ++m) {
+            if (m >= m_act) break;
             const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
             const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(xr) * k_u32 + x_col);
             acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
