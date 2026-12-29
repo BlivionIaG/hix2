@@ -83,8 +83,6 @@ const Op = struct {
     const u_mod: u16 = 137;
     const s_rem: u16 = 138;
 
-    const logical_or: u16 = 166;
-    const logical_and: u16 = 167;
     const select: u16 = 169;
 
     const i_equal: u16 = 170;
@@ -99,7 +97,6 @@ const Op = struct {
     const s_less_than_equal: u16 = 179;
 
     const f_ord_equal: u16 = 180;
-    const f_ord_not_equal: u16 = 182;
     const f_unord_not_equal: u16 = 183;
     const f_ord_less_than: u16 = 184;
     const f_ord_greater_than: u16 = 186;
@@ -114,6 +111,7 @@ const Op = struct {
     const bitwise_and: u16 = 199;
 
     const control_barrier: u16 = 224;
+    const phi: u16 = 245;
     const loop_merge: u16 = 246;
     const selection_merge: u16 = 247;
     const label: u16 = 248;
@@ -689,6 +687,7 @@ const ModuleBuilder = struct {
         try emitInst(&self.funcs, self.allocator, Op.function, &.{ self.ty_void, fn_id, 0, self.ty_fn_void });
         const entry_label = self.allocId();
         try emitInst(&self.funcs, self.allocator, Op.label, &.{entry_label});
+        fn_emitter.current_block = entry_label;
 
         for (k.vars, 0..) |v, idx| {
             const val_ty = self.typeForCompute(v.dtype);
@@ -742,9 +741,15 @@ const FuncEmitter = struct {
     param_bindings: []const ParamBinding,
     lds_bindings: []const LdsBinding,
     var_ptrs: []u32,
+    current_block: u32 = 0,
 
     fn emitInstFn(self: *FuncEmitter, opcode: u16, operands: []const u32) !void {
         try emitInst(&self.mb.funcs, self.mb.allocator, opcode, operands);
+    }
+
+    fn emitLabel(self: *FuncEmitter, label_id: u32) !void {
+        try self.emitInstFn(Op.label, &.{label_id});
+        self.current_block = label_id;
     }
 
     fn loadPushConst(self: *FuncEmitter, pid: ast.ParamId) !u32 {
@@ -1106,10 +1111,34 @@ const FuncEmitter = struct {
             },
             .cast => |c| try self.emitCast(try self.emitExpr(c.value), c.dtype),
             .bin => |b| blk: {
+                // Short-circuit && and || via structured selection + OpPhi so RHS
+                // (e.g., guarded global/LDS loads) executes only when needed.
+                if (b.op == .logical_and or b.op == .logical_or) {
+                    const l = try self.emitExpr(b.lhs);
+                    const lhs_end_blk = self.current_block;
+                    const rhs_lbl = self.mb.allocId();
+                    const merge_lbl = self.mb.allocId();
+                    try self.emitInstFn(Op.selection_merge, &.{ merge_lbl, 0 });
+                    if (b.op == .logical_and) {
+                        try self.emitInstFn(Op.branch_conditional, &.{ l.id, rhs_lbl, merge_lbl });
+                    } else {
+                        try self.emitInstFn(Op.branch_conditional, &.{ l.id, merge_lbl, rhs_lbl });
+                    }
+                    try self.emitLabel(rhs_lbl);
+                    const r = try self.emitExpr(b.rhs);
+                    const rhs_end_blk = self.current_block;
+                    try self.emitInstFn(Op.branch, &.{merge_lbl});
+                    try self.emitLabel(merge_lbl);
+                    const short_val = try self.mb.constBool(b.op == .logical_or);
+                    const res = self.mb.allocId();
+                    try self.emitInstFn(Op.phi, &.{ self.mb.ty_bool, res, short_val, lhs_end_blk, r.id, rhs_end_blk });
+                    break :blk .{ .id = res, .dtype = .bool };
+                }
+
                 const l = try self.emitExpr(b.lhs);
                 const r = try self.emitExpr(b.rhs);
                 const res_dtype: ast.DType = switch (b.op) {
-                    .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => .bool,
+                    .eq, .ne, .lt, .le, .gt, .ge => .bool,
                     else => l.dtype,
                 };
                 const res_ty = self.mb.typeForCompute(res_dtype);
@@ -1134,7 +1163,8 @@ const FuncEmitter = struct {
                     .shl => Op.shift_left_logical,
                     .shr => if (l.dtype == .u32) Op.shift_right_logical else Op.shift_right_arithmetic,
                     .eq => if (l.dtype == .f32) Op.f_ord_equal else Op.i_equal,
-                    .ne => if (l.dtype == .f32) Op.f_ord_not_equal else Op.i_not_equal,
+                    // IEEE 754: NaN != x must evaluate to true (matches HIP/Metal).
+                    .ne => if (l.dtype == .f32) Op.f_unord_not_equal else Op.i_not_equal,
                     .lt => switch (l.dtype) {
                         .f32 => Op.f_ord_less_than,
                         .u32 => Op.u_less_than,
@@ -1159,8 +1189,7 @@ const FuncEmitter = struct {
                         .i32 => Op.s_greater_than_equal,
                         else => return error.TypeMismatch,
                     },
-                    .logical_and => Op.logical_and,
-                    .logical_or => Op.logical_or,
+                    .logical_and, .logical_or => unreachable,
                 };
                 const res = self.mb.allocId();
                 try self.emitInstFn(op, &.{ res_ty, res, l.id, r.id });
@@ -1217,12 +1246,12 @@ const FuncEmitter = struct {
                         const merge_lbl = self.mb.allocId();
                         try self.emitInstFn(Op.selection_merge, &.{ merge_lbl, 0 });
                         try self.emitInstFn(Op.branch_conditional, &.{ in_bounds, then_lbl, merge_lbl });
-                        try self.emitInstFn(Op.label, &.{then_lbl});
+                        try self.emitLabel(then_lbl);
                         const ptr = self.mb.allocId();
                         try self.emitInstFn(Op.access_chain, &.{ lb.elem_ptr_ty, ptr, lb.var_id, idx_u32 });
                         try self.emitInstFn(Op.store, &.{ ptr, store_val });
                         try self.emitInstFn(Op.branch, &.{merge_lbl});
-                        try self.emitInstFn(Op.label, &.{merge_lbl});
+                        try self.emitLabel(merge_lbl);
                     }
                 },
                 .barrier => {
@@ -1258,7 +1287,7 @@ const FuncEmitter = struct {
                     const merge_lbl = self.mb.allocId();
 
                     try self.emitInstFn(Op.branch, &.{header_lbl});
-                    try self.emitInstFn(Op.label, &.{header_lbl});
+                    try self.emitLabel(header_lbl);
                     const cur_h = self.mb.allocId();
                     try self.emitInstFn(Op.load, &.{ iv_ty, cur_h, iv_ptr });
                     const cond = self.mb.allocId();
@@ -1267,7 +1296,7 @@ const FuncEmitter = struct {
                     try self.emitInstFn(Op.loop_merge, &.{ merge_lbl, cont_lbl, 0 });
                     try self.emitInstFn(Op.branch_conditional, &.{ cond, body_lbl, merge_lbl });
 
-                    try self.emitInstFn(Op.label, &.{body_lbl});
+                    try self.emitLabel(body_lbl);
                     try self.emitStmts(lp.body);
                     // Overflow-safe exit check matching emit_hip / emit_metal:
                     // if ((uint32_t)stop - (uint32_t)i <= (uint32_t)step) break;
@@ -1284,7 +1313,7 @@ const FuncEmitter = struct {
                     try self.emitInstFn(Op.u_less_than_equal, &.{ self.mb.ty_bool, done, rem, step_u32 });
                     try self.emitInstFn(Op.branch_conditional, &.{ done, merge_lbl, cont_lbl });
 
-                    try self.emitInstFn(Op.label, &.{cont_lbl});
+                    try self.emitLabel(cont_lbl);
                     const cur_c = self.mb.allocId();
                     try self.emitInstFn(Op.load, &.{ iv_ty, cur_c, iv_ptr });
                     const next_i = self.mb.allocId();
@@ -1292,7 +1321,7 @@ const FuncEmitter = struct {
                     try self.emitInstFn(Op.store, &.{ iv_ptr, next_i });
                     try self.emitInstFn(Op.branch, &.{header_lbl});
 
-                    try self.emitInstFn(Op.label, &.{merge_lbl});
+                    try self.emitLabel(merge_lbl);
                 },
                 .if_stmt => |ifs| {
                     const cond = try self.emitExpr(ifs.cond);
@@ -1301,21 +1330,21 @@ const FuncEmitter = struct {
                     if (ifs.else_body.len == 0) {
                         try self.emitInstFn(Op.selection_merge, &.{ merge_lbl, 0 });
                         try self.emitInstFn(Op.branch_conditional, &.{ cond.id, then_lbl, merge_lbl });
-                        try self.emitInstFn(Op.label, &.{then_lbl});
+                        try self.emitLabel(then_lbl);
                         try self.emitStmts(ifs.then_body);
                         try self.emitInstFn(Op.branch, &.{merge_lbl});
                     } else {
                         const else_lbl = self.mb.allocId();
                         try self.emitInstFn(Op.selection_merge, &.{ merge_lbl, 0 });
                         try self.emitInstFn(Op.branch_conditional, &.{ cond.id, then_lbl, else_lbl });
-                        try self.emitInstFn(Op.label, &.{then_lbl});
+                        try self.emitLabel(then_lbl);
                         try self.emitStmts(ifs.then_body);
                         try self.emitInstFn(Op.branch, &.{merge_lbl});
-                        try self.emitInstFn(Op.label, &.{else_lbl});
+                        try self.emitLabel(else_lbl);
                         try self.emitStmts(ifs.else_body);
                         try self.emitInstFn(Op.branch, &.{merge_lbl});
                     }
-                    try self.emitInstFn(Op.label, &.{merge_lbl});
+                    try self.emitLabel(merge_lbl);
                 },
             }
         }

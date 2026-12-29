@@ -745,6 +745,26 @@ fn buildSpvLoopBoundsProbe(allocator: std.mem.Allocator) !ast.Kernel {
     return try b.finish(&.{ lp_u, lp_i });
 }
 
+fn buildSpvShortCircuitAndFneProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_short_circuit_fne", 32);
+    errdefer b.deinit();
+    const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+    const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+    const p_n = try b.addParam("n", .scalar, .u32);
+    const p_t = try b.addParam("t", .scalar, .f32);
+    const p_flag = try b.addParam("flag", .scalar, .bool);
+
+    const idx = try b.laneId();
+    // Guarded global load behind && (must not evaluate when idx >= n) nested inside ||.
+    const in_bounds = try b.bin(.lt, idx, try b.param(p_n));
+    const ne_t = try b.bin(.ne, try b.loadGlobal(p_in, idx, .cached), try b.param(p_t));
+    const and_cond = try b.bin(.logical_and, in_bounds, ne_t);
+    const cond = try b.bin(.logical_or, and_cond, try b.param(p_flag));
+    const st = try b.storeGlobal(p_out, idx, try b.constF32(1.0), .cached);
+    const ifs = try b.ifStmt(cond, &.{st}, &.{});
+    return try b.finish(&.{ifs});
+}
+
 test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else, and near-max loops" {
     const allocator = std.testing.allocator;
 
@@ -792,6 +812,41 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
         try std.testing.expect(info.has_16bit_storage_ext);
         try std.testing.expect(info.has_storage_push_constant_16);
         try std.testing.expect(!info.has_storage_buffer_16bit_access);
+    }
+
+    // 4) Short-circuit && / || (nested with guarded load) + IEEE float != (OpFUnordNotEqual).
+    {
+        var k = try buildSpvShortCircuitAndFneProbe(allocator);
+        defer k.deinit(allocator);
+
+        const spv = try emit_spirv.emitKernel(&k, allocator);
+        defer allocator.free(spv);
+        _ = try emit_spirv.validateSpirv(spv);
+
+        var phi_count: u32 = 0;
+        var sel_merge_count: u32 = 0;
+        var funord_ne_count: u32 = 0;
+        var ford_ne_count: u32 = 0;
+        var logical_eager_count: u32 = 0;
+        var pos: usize = 20;
+        while (pos + 4 <= spv.len) {
+            const head = std.mem.readInt(u32, spv[pos..][0..4], .little);
+            const wc: usize = @intCast(head >> 16);
+            const op: u16 = @intCast(head & 0xFFFF);
+            if (op == 245) phi_count += 1; // OpPhi
+            if (op == 247) sel_merge_count += 1; // OpSelectionMerge
+            if (op == 183) funord_ne_count += 1; // OpFUnordNotEqual
+            if (op == 182) ford_ne_count += 1; // OpFOrdNotEqual
+            if (op == 166 or op == 167) logical_eager_count += 1; // OpLogicalOr / OpLogicalAnd
+            pos += wc * 4;
+        }
+        // Nested (idx < n && in[idx] != t) || flag -> 2 OpPhi, 3 OpSelectionMerge (2 short-circuit + 1 if),
+        // 1 OpFUnordNotEqual, 0 OpFOrdNotEqual, 0 eager OpLogicalAnd/Or.
+        try std.testing.expectEqual(@as(u32, 2), phi_count);
+        try std.testing.expect(sel_merge_count >= 3);
+        try std.testing.expectEqual(@as(u32, 1), funord_ne_count);
+        try std.testing.expectEqual(@as(u32, 0), ford_ne_count);
+        try std.testing.expectEqual(@as(u32, 0), logical_eager_count);
     }
 }
 
@@ -945,4 +1000,10 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
     const loop_spv = try emit_spirv.emitKernel(&loop_probe, allocator);
     defer allocator.free(loop_spv);
     try dir.writeFile(io.io(), .{ .sub_path = "spv_loop_bounds.spv", .data = loop_spv });
+
+    var sc_probe = try buildSpvShortCircuitAndFneProbe(allocator);
+    defer sc_probe.deinit(allocator);
+    const sc_spv = try emit_spirv.emitKernel(&sc_probe, allocator);
+    defer allocator.free(sc_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_short_circuit_fne.spv", .data = sc_spv });
 }
