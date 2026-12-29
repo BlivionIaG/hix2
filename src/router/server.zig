@@ -9,6 +9,7 @@ pub const DEFAULT_CLIENT_READ_TIMEOUT_MS: u32 = 30_000;
 pub const DEFAULT_HEALTH_POLL_TIMEOUT_MS: u32 = 2_000;
 pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS: u32 = 5_000;
 pub const DEFAULT_UPSTREAM_IO_TIMEOUT_MS: u32 = 120_000;
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 pub const RouterConfig = struct {
     host: []const u8 = "0.0.0.0",
@@ -25,6 +26,8 @@ pub const RouterConfig = struct {
     /// Idle read/write timeout for upstream worker requests/SSE streams (0 disables).
     upstream_io_timeout_ms: u32 = DEFAULT_UPSTREAM_IO_TIMEOUT_MS,
     max_body_bytes: usize = http_wire.MAX_BODY_BYTES,
+    /// Aggregate in-flight request-body memory budget across all connections.
+    max_inflight_body_bytes: usize = DEFAULT_MAX_INFLIGHT_BODY_BYTES,
     /// Upper bound on retained `cache_key` and `prefix_hash` affinity entries per map.
     max_affinity_entries: usize = DEFAULT_MAX_AFFINITY_ENTRIES,
     /// Maximum concurrent client handler threads accepted by the router.
@@ -92,6 +95,8 @@ const WorkerMeta = struct {
     pd_ingest_owned: bool = false,
     /// True only when `/health` explicitly advertises `"pd_prefill": true` or `"pd_ingest_addr"`.
     pd_capable: bool = false,
+    /// True only when `/health` explicitly advertises `"accept_prompt_cache_key": true`.
+    accept_prompt_cache_key: bool = false,
     /// Router-tracked active in-flight requests so workers omitting load fields still load-balance.
     local_inflight: u32 = 0,
     /// Last `active_seqs` reported by the worker's `/health` endpoint.
@@ -535,7 +540,23 @@ const HttpRequestData = struct {
     parsed: http_wire.ParsedHttpRequest,
     body: []u8,
     body_owned: bool,
+    reserved_bytes: usize = 0,
 };
+
+fn reserveInflightBudget(counter: *std.atomic.Value(u64), limit: usize, add: usize) bool {
+    if (add == 0) return true;
+    const lim: u64 = limit;
+    var cur = counter.load(.monotonic);
+    while (true) {
+        const next = std.math.add(u64, cur, add) catch return false;
+        if (next > lim) return false;
+        if (counter.cmpxchgWeak(cur, next, .acq_rel, .monotonic)) |actual| {
+            cur = actual;
+            continue;
+        }
+        return true;
+    }
+}
 
 fn readFullHttpRequest(
     allocator: std.mem.Allocator,
@@ -543,19 +564,25 @@ fn readFullHttpRequest(
     io: std.Io,
     max_body_bytes: usize,
 ) !HttpRequestData {
-    return try readFullHttpRequestWithTimeout(allocator, stream, io, max_body_bytes, 0);
+    return try readFullHttpRequestWithBudget(allocator, stream, io, max_body_bytes, 0, null, std.math.maxInt(usize));
 }
 
-fn readFullHttpRequestWithTimeout(
+fn readFullHttpRequestWithBudget(
     allocator: std.mem.Allocator,
     stream: std.Io.net.Stream,
     io: std.Io,
     max_body_bytes: usize,
     timeout_ms: u32,
+    inflight_counter: ?*std.atomic.Value(u64),
+    max_inflight_bytes: usize,
 ) !HttpRequestData {
     const deadline_ms: u64 = if (timeout_ms > 0) nowMonotonicMs() + timeout_ms else 0;
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
+    var reserved: usize = 0;
+    errdefer if (reserved > 0) {
+        if (inflight_counter) |ctr| _ = ctr.fetchSub(reserved, .release);
+    };
     var tmp: [4096]u8 = undefined;
     var parsed_opt: ?http_wire.ParsedHttpRequest = null;
 
@@ -565,6 +592,18 @@ fn readFullHttpRequestWithTimeout(
                 parsed_opt = pr;
                 if (pr.content_length) |cl| {
                     if (cl > max_body_bytes) return error.BodyTooLarge;
+                    if (inflight_counter) |ctr| {
+                        if (!reserveInflightBudget(ctr, max_inflight_bytes, cl)) {
+                            return error.InflightBodyBudgetExceeded;
+                        }
+                        reserved = cl;
+                    }
+                }
+                if (pr.expect_continue) {
+                    const need_body = pr.chunked or (pr.content_length orelse 0) > buf.items.len - pr.header_end;
+                    if (need_body) {
+                        writeStreamAll(stream, io, "HTTP/1.1 100 Continue\r\n\r\n") catch return error.UnexpectedEof;
+                    }
                 }
             } else if (buf.items.len > http_wire.MAX_HEADER_BYTES) {
                 return error.HeadersTooLarge;
@@ -572,10 +611,11 @@ fn readFullHttpRequestWithTimeout(
         }
         if (parsed_opt) |pr| {
             if (pr.chunked) {
-                if (buf.items.len - pr.header_end > max_body_bytes) return error.BodyTooLarge;
+                const raw_body_len = buf.items.len - pr.header_end;
+                if (raw_body_len > max_body_bytes) return error.BodyTooLarge;
                 if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
                     const raw = try buf.toOwnedSlice(allocator);
-                    return .{ .raw = raw, .parsed = pr, .body = decoded, .body_owned = true };
+                    return .{ .raw = raw, .parsed = pr, .body = decoded, .body_owned = true, .reserved_bytes = reserved };
                 }
             } else {
                 const need = pr.content_length orelse 0;
@@ -586,6 +626,7 @@ fn readFullHttpRequestWithTimeout(
                         .parsed = pr,
                         .body = raw[pr.header_end .. pr.header_end + need],
                         .body_owned = false,
+                        .reserved_bytes = reserved,
                     };
                 }
             }
@@ -599,6 +640,16 @@ fn readFullHttpRequestWithTimeout(
         }
         const n = try readStreamSome(stream, io, &tmp);
         if (n == 0) return error.UnexpectedEof;
+        if (parsed_opt) |pr| {
+            if (pr.chunked) {
+                if (inflight_counter) |ctr| {
+                    if (!reserveInflightBudget(ctr, max_inflight_bytes, n)) {
+                        return error.InflightBodyBudgetExceeded;
+                    }
+                    reserved += n;
+                }
+            }
+        }
         try buf.appendSlice(allocator, tmp[0..n]);
     }
 }
@@ -717,6 +768,7 @@ pub const RouterServer = struct {
     cache_key_cursor: usize = 0,
     prefix_ring: std.ArrayList(u64) = .empty,
     prefix_cursor: usize = 0,
+    inflight_body_bytes: std.atomic.Value(u64) = .init(0),
     stats: RouterStats = .{},
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, cfg: RouterConfig) !RouterServer {
@@ -860,6 +912,7 @@ pub const RouterServer = struct {
             for (self.metas.items) |*m| {
                 if (m.id == wid) {
                     m.pd_capable = res.pd_capable;
+                    m.accept_prompt_cache_key = res.accept_prompt_cache_key;
                     m.reported_active_seqs = res.health.active_seqs;
                     merged_health.active_seqs = @max(m.reported_active_seqs, m.local_inflight);
                     if (res.ingest_addr) |ia| {
@@ -885,6 +938,7 @@ pub const RouterServer = struct {
         health: pd_registry.WorkerHealth,
         ingest_addr: ?[]u8 = null,
         pd_capable: bool = false,
+        accept_prompt_cache_key: bool = false,
     };
 
     fn fetchWorkerHealth(
@@ -920,6 +974,7 @@ pub const RouterServer = struct {
         health.healthy = (resp.status_code == 200);
         var ingest_addr: ?[]u8 = null;
         var pd_capable = false;
+        var accept_prompt_cache_key = false;
         if (resp.status_code == 200 and resp.body.len > 0) {
             if (std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{})) |*parsed| {
                 defer @constCast(parsed).deinit();
@@ -949,6 +1004,9 @@ pub const RouterServer = struct {
                     if (obj.get("pd_prefill")) |pv| {
                         if (pv == .bool and pv.bool) pd_capable = true;
                     }
+                    if (obj.get("accept_prompt_cache_key")) |cv| {
+                        if (cv == .bool) accept_prompt_cache_key = cv.bool;
+                    }
                     if (obj.get("pd_ingest_addr")) |iav| {
                         if (iav == .string and iav.string.len > 0) {
                             ingest_addr = try self.allocator.dupe(u8, iav.string);
@@ -958,7 +1016,7 @@ pub const RouterServer = struct {
                 }
             } else |_| {}
         }
-        return .{ .caps = caps, .health = health, .ingest_addr = ingest_addr, .pd_capable = pd_capable };
+        return .{ .caps = caps, .health = health, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key };
     }
 
     const HealthPollerCtx = struct {
@@ -1085,13 +1143,25 @@ pub const RouterServer = struct {
     }
 
     fn handleConnection(self: *RouterServer, client: std.Io.net.Stream) void {
-        const req = readFullHttpRequestWithTimeout(self.allocator, client, self.io, self.cfg.max_body_bytes, self.cfg.client_read_timeout_ms) catch |err| {
-            if (err == error.RequestReadTimeout) {
-                self.sendError(client, "408 Request Timeout", "request_timeout", "request read timed out");
-            } else {
-                self.sendError(client, "400 Bad Request", "invalid_request_error", "malformed HTTP request");
+        const req = readFullHttpRequestWithBudget(
+            self.allocator,
+            client,
+            self.io,
+            self.cfg.max_body_bytes,
+            self.cfg.client_read_timeout_ms,
+            &self.inflight_body_bytes,
+            self.cfg.max_inflight_body_bytes,
+        ) catch |err| {
+            switch (err) {
+                error.RequestReadTimeout => self.sendError(client, "408 Request Timeout", "request_timeout", "request read timed out"),
+                error.BodyTooLarge => self.sendError(client, "413 Payload Too Large", "payload_too_large", "request body too large"),
+                error.InflightBodyBudgetExceeded => self.sendError(client, "503 Service Unavailable", "server_busy", "in-flight body memory budget exceeded"),
+                else => self.sendError(client, "400 Bad Request", "invalid_request_error", "malformed HTTP request"),
             }
             return;
+        };
+        defer if (req.reserved_bytes > 0) {
+            _ = self.inflight_body_bytes.fetchSub(req.reserved_bytes, .release);
         };
         defer self.allocator.free(req.raw);
         defer if (req.body_owned) self.allocator.free(req.body);
@@ -1393,8 +1463,14 @@ pub const RouterServer = struct {
                 } else if (loc.reason == .no_healthy_prefill_worker or loc.reason == .prefill_overloaded) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                 }
+                var stripped_owned: ?[]u8 = null;
+                defer if (stripped_owned) |s| self.allocator.free(s);
+                const forward_body = if (!primary_meta.accept_prompt_cache_key) blk: {
+                    stripped_owned = http_wire.stripPromptCacheKeyAlloc(self.allocator, body) catch null;
+                    break :blk stripped_owned orelse body;
+                } else body;
                 var headers_sent = false;
-                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null, &headers_sent) catch {
+                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, forward_body, hints.stream, null, null, &headers_sent) catch {
                     if (!headers_sent) {
                         self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
                     }
@@ -1407,13 +1483,19 @@ pub const RouterServer = struct {
                 }
             },
             .disaggregated => |dis| {
+                var stripped_owned: ?[]u8 = null;
+                defer if (stripped_owned) |s| self.allocator.free(s);
+                const decode_body = if (!decode_meta.accept_prompt_cache_key) blk: {
+                    stripped_owned = http_wire.stripPromptCacheKeyAlloc(self.allocator, body) catch null;
+                    break :blk stripped_owned orelse body;
+                } else body;
                 // Skip PD control round-trip when the prefill worker has not advertised
                 // PD support (`/health` `"pd_prefill": true` or `"pd_ingest_addr"`).
                 if (!primary_meta.pd_capable) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null, &fb_headers_sent) catch {
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
                         if (!fb_headers_sent) {
                             self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
                         }
@@ -1443,7 +1525,7 @@ pub const RouterServer = struct {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null, &fb_headers_sent) catch {
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
                         if (!fb_headers_sent) {
                             self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
                         }
@@ -1467,7 +1549,7 @@ pub const RouterServer = struct {
                     decode_meta.spec,
                     parsed.target,
                     parsed.content_type,
-                    body,
+                    decode_body,
                     hints.stream,
                     session_handle,
                     dis.prefill_worker_id,

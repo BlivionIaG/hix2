@@ -76,6 +76,7 @@ pub const ParsedHttpRequest = struct {
     chunked: bool,
     content_type: []const u8,
     keep_alive: bool,
+    expect_continue: bool = false,
 };
 
 pub const ParsedHttpResponse = struct {
@@ -110,6 +111,7 @@ pub fn parseRequestHeaders(buf: []const u8) !?ParsedHttpRequest {
     var chunked = false;
     var content_type: []const u8 = "application/json";
     var keep_alive = std.mem.eql(u8, version, "HTTP/1.1");
+    var expect_continue = false;
 
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -122,6 +124,8 @@ pub fn parseRequestHeaders(buf: []const u8) !?ParsedHttpRequest {
             if (containsIgnoreCase(val, "chunked")) chunked = true;
         } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
             content_type = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
+            if (containsIgnoreCase(val, "100-continue")) expect_continue = true;
         } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
             if (containsIgnoreCase(val, "close")) {
                 keep_alive = false;
@@ -140,6 +144,7 @@ pub fn parseRequestHeaders(buf: []const u8) !?ParsedHttpRequest {
         .chunked = chunked,
         .content_type = content_type,
         .keep_alive = keep_alive,
+        .expect_continue = expect_continue,
     };
 }
 
@@ -380,6 +385,21 @@ pub fn parseHex16(hex: []const u8) ?[16]u8 {
     return out;
 }
 
+/// Removes top-level `"prompt_cache_key"` from a JSON object body when forwarding
+/// to a worker that has not advertised `accept_prompt_cache_key: true`.
+/// Returns `null` when the key is absent or the body is not a JSON object.
+pub fn stripPromptCacheKeyAlloc(allocator: std.mem.Allocator, body: []const u8) !?[]u8 {
+    if (body.len == 0 or std.mem.indexOf(u8, body, "prompt_cache_key") == null) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (!parsed.value.object.swapRemove("prompt_cache_key")) return null;
+    var aw = std.Io.Writer.Allocating.init(allocator);
+    errdefer aw.deinit();
+    try std.json.Stringify.value(parsed.value, .{}, &aw.writer);
+    return try aw.toOwnedSlice();
+}
+
 /// Formats a host/port pair suitable for HTTP `Host:` headers and `host:port`
 /// addresses, bracketing IPv6 literals (e.g. `"::1", 8001` -> `"[::1]:8001"`).
 pub fn formatHostPortAlloc(allocator: std.mem.Allocator, host: []const u8, port: u16) ![]u8 {
@@ -492,4 +512,14 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expectEqual(@as(u64, 512), h3.max_output_tokens);
     const h4 = extractPromptHints(alloc, "{\"max_tokens\":256}");
     try std.testing.expectEqual(@as(u64, 256), h4.max_output_tokens);
+
+    const stripped = (try stripPromptCacheKeyAlloc(alloc, "{\"model\":\"q\",\"prompt_cache_key\":\"sess-1\",\"messages\":[]}")).?;
+    defer alloc.free(stripped);
+    try std.testing.expect(std.mem.indexOf(u8, stripped, "prompt_cache_key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, stripped, "\"model\":\"q\"") != null);
+    try std.testing.expect((try stripPromptCacheKeyAlloc(alloc, "{\"model\":\"q\"}")) == null);
+
+    const exp_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}";
+    const exp_pr = (try parseRequestHeaders(exp_req)).?;
+    try std.testing.expect(exp_pr.expect_continue);
 }
