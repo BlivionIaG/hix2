@@ -2364,45 +2364,33 @@ test "deepseek41 effectiveSteerCacheSalt isolates steered, unsteered, and differ
     const MockHal = struct {
         va: u64 = 0x5000_0000,
         alloc: std.mem.Allocator,
-        fn allocMem(ctx: *anyopaque, _: u32, size: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+        fn allocMem(ctx: *anyopaque, dev_idx: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const buf = self.alloc.alloc(u8, size) catch return error.OutOfMemory;
             @memset(buf, 0);
             const v = self.va;
             self.va += std.mem.alignForward(u64, @max(size, 4096), 4096);
-            return .{ .handle = @ptrCast(buf.ptr), .va = v, .size = size, .host_ptr = buf.ptr };
+            return .{
+                .va = v,
+                .size = size,
+                .handle = @intFromPtr(buf.ptr),
+                .host_ptr = buf.ptr,
+                .kind = kind,
+                .dev_idx = dev_idx,
+            };
         }
         fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.alloc.free(@as([*]u8, @ptrCast(buf.handle))[0..buf.size]);
+            const ptr: [*]u8 = @ptrFromInt(buf.handle);
+            self.alloc.free(ptr[0..@intCast(buf.size)]);
         }
         fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
     };
     var mock = MockHal{ .alloc = alloc };
-    const vt = hal.DeviceHAL.VTable{
-        .allocMem = MockHal.allocMem,
-        .freeMem = MockHal.freeMem,
-        .copyH2D = MockHal.copyH2D,
-        .copyD2H = undefined,
-        .submitKernel = undefined,
-        .submitKernelEx = undefined,
-        .submitBarrier = undefined,
-        .submitCopyAsync = undefined,
-        .createSignal = undefined,
-        .freeSignal = undefined,
-        .waitSignal = undefined,
-        .createQueue = undefined,
-        .destroyQueue = undefined,
-        .flushQueue = undefined,
-        .loadHsaco = undefined,
-        .getKernel = undefined,
-        .beginGraphCapture = undefined,
-        .endGraphCapture = undefined,
-        .replayGraph = undefined,
-        .gpuInfo = undefined,
-        .gfxTarget = undefined,
-        .queryMemInfo = undefined,
-    };
+    var vt: hal.DeviceHAL.VTable = undefined;
+    vt.allocMem = MockHal.allocMem;
+    vt.freeMem = MockHal.freeMem;
+    vt.copyH2D = MockHal.copyH2D;
     const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
     const dummy_k = std.mem.zeroes(glp_runtime.GlpKernels);
     var eng: DeepSeek41Engine = undefined;

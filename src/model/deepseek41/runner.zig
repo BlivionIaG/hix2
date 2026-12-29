@@ -11608,18 +11608,25 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
         fn get(ctx: *anyopaque) *@This() {
             return @ptrCast(@alignCast(ctx));
         }
-        fn allocMem(ctx: *anyopaque, _: u32, size: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+        fn allocMem(ctx: *anyopaque, dev_idx: u32, size: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
             const self = get(ctx);
             const buf = self.alloc.alloc(u8, size) catch return error.OutOfMemory;
             @memset(buf, 0);
             const va = self.alloc_va;
             self.alloc_va += std.mem.alignForward(u64, @max(size, 4096), 4096);
-            return .{ .handle = @ptrCast(buf.ptr), .va = va, .size = size, .host_ptr = buf.ptr };
+            return .{
+                .va = va,
+                .size = size,
+                .handle = @intFromPtr(buf.ptr),
+                .host_ptr = buf.ptr,
+                .kind = kind,
+                .dev_idx = dev_idx,
+            };
         }
         fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
             const self = get(ctx);
-            const slice: []u8 = @as([*]u8, @ptrCast(buf.handle))[0..buf.size];
-            self.alloc.free(slice);
+            const ptr: [*]u8 = @ptrFromInt(buf.handle);
+            self.alloc.free(ptr[0..@intCast(buf.size)]);
         }
         fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
         fn submitKernelEx(
@@ -11631,7 +11638,7 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
             _: u32,
             kernarg: []const u8,
             _: ?*hal.Signal,
-            _: hal.SubmitOpts,
+            _: hal.DispatchOpts,
         ) hal.Error!void {
             const self = get(ctx);
             std.debug.assert(kernarg.len == @sizeOf(abi.Hix2GlpArgs));
@@ -11641,7 +11648,7 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
                 .hc_count = args.hc_count,
                 .stream_conv = args.stream_conv,
                 .layer = args.layer_idx,
-                .dtype_id = desc.code_va,
+                .dtype_id = desc.symbol_ptr,
             }) catch return error.OutOfMemory;
         }
     };
@@ -11649,34 +11656,22 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     const alloc = std.testing.allocator;
     var mock = MockHal{ .alloc = alloc };
     defer mock.recs.deinit(alloc);
-    const vtable = hal.DeviceHAL.VTable{
-        .allocMem = MockHal.allocMem,
-        .freeMem = MockHal.freeMem,
-        .copyH2D = MockHal.copyH2D,
-        .copyD2H = undefined,
-        .submitKernel = undefined,
-        .submitKernelEx = MockHal.submitKernelEx,
-        .submitBarrier = undefined,
-        .submitCopyAsync = undefined,
-        .createSignal = undefined,
-        .freeSignal = undefined,
-        .waitSignal = undefined,
-        .createQueue = undefined,
-        .destroyQueue = undefined,
-        .flushQueue = undefined,
-        .loadHsaco = undefined,
-        .getKernel = undefined,
-        .beginGraphCapture = undefined,
-        .endGraphCapture = undefined,
-        .replayGraph = undefined,
-        .gpuInfo = undefined,
-        .gfxTarget = undefined,
-        .queryMemInfo = undefined,
-    };
+    var vtable: hal.DeviceHAL.VTable = undefined;
+    vtable.allocMem = MockHal.allocMem;
+    vtable.freeMem = MockHal.freeMem;
+    vtable.copyH2D = MockHal.copyH2D;
+    vtable.submitKernelEx = MockHal.submitKernelEx;
     const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vtable };
     const mk_kern = struct {
         fn k(id: u64) hal.KernelDesc {
-            return .{ .code_va = id, .kernarg_size = @sizeOf(abi.Hix2GlpArgs), .group_seg_size = 0, .private_seg_size = 0 };
+            return .{
+                .module_idx = 0,
+                .symbol_ptr = id,
+                .kernarg_size = @sizeOf(abi.Hix2GlpArgs),
+                .group_segment_size = 0,
+                .private_segment_size = 0,
+                .hidden_offset = null,
+            };
         }
     }.k;
     const glp_k = glp_runtime.GlpKernels{
@@ -11761,7 +11756,7 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
         try std.testing.expect(s2 != 0);
         try std.testing.expect(s1 != s2);
 
-        ranks[0].q = @ptrFromInt(0x100);
+        ranks[0].q = .{ .dev_idx = 0, .idx = 0 };
         ranks[0].delta_va = 0xAAA0;
         ranks[0].res_va = 0xBBB0;
         rn.steer = st;
