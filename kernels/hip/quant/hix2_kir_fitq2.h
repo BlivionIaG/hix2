@@ -2793,12 +2793,12 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
             struct {
                 uint32_t x[64][16];
                 uint32_t w[128][16];
-            } pipe;
+            } pipe[2];
             float unrot[16][132];
         } smem;
         __shared__ uint32_t out_pid_lds[64];
         __shared__ uint32_t src_row_lds[64];
-        __shared__ float2 sh_xmeta[64];
+        __shared__ float2 sh_xmeta[2][64];
 
         if (tid < 64u) {
             if (tid < count) {
@@ -2855,110 +2855,128 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         float facc10[8] = {};
         float facc11[8] = {};
 
-        for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
-            hix2_i32x8 acc[2][2] = {};
-            const uint32_t kt_b = kb * 8u;
+        auto load_stage = [&](uint32_t b_idx, uint32_t s_kb, uint32_t s_kh) __attribute__((always_inline)) {
+            const uint32_t kt_b = s_kb * 8u;
             const uint32_t kt_e = ((kt_b + 8u) < k_tiles) ? (kt_b + 8u) : k_tiles;
-
-            #pragma unroll 1
-            for (uint32_t kh = 0u; kh < 2u; ++kh) {
-                const uint32_t kt_base = kt_b + kh * 4u;
-                if (kt_base >= kt_e) break;
-                const uint32_t n_kt = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
-
-                if (kh > 0u || kb > kb_begin) __syncthreads();
-
-                if (kh == 0u && tid < 64u) {
-                    if (tid < count) {
-                        const uint64_t blk_off = static_cast<uint64_t>(my_sr) * k_blk + kb;
-                        sh_xmeta[tid] = make_float2(
-                            unit * xsc_base[blk_off],
-                            shift_c * static_cast<float>(xsum_base[blk_off]));
-                    } else {
-                        sh_xmeta[tid] = make_float2(0.0f, 0.0f);
-                    }
-                }
-
-                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                if (a_m < count && a_k < n_kt) {
-                    xv = *reinterpret_cast<G_CPTR(uint4)>(
-                        xi_base + static_cast<uint64_t>(a_sr) * k_words + static_cast<uint64_t>(kt_base + a_k) * 4u);
-                }
-
-                if constexpr (M::isPlain8) {
-                    uint4 wv_arr[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
-                    #pragma unroll 2
-                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-                        const uint32_t kt_loc = pass * 2u + p8_kt0;
-                        if (p8_row_ok && kt_loc < n_kt) {
-                            wv_arr[pass] = *reinterpret_cast<G_CPTR(uint4)>(
-                                qdata_u32 + static_cast<uint64_t>(p8_row) * k_words + static_cast<uint64_t>(kt_base + kt_loc) * 4u);
-                        }
-                    }
-                    *reinterpret_cast<uint4*>(&smem.pipe.x[a_m][a_sw_off]) = xv;
-                    #pragma unroll 2
-                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-                        const uint32_t kt_loc = pass * 2u + p8_kt0;
-                        const uint32_t w_sw_off = (kt_loc ^ (p8_rr & 3u)) << 2;
-                        const uint4 wv = wv_arr[pass];
-                        *reinterpret_cast<uint4*>(&smem.pipe.w[p8_rr][w_sw_off]) =
-                            make_uint4(wv.x ^ 0x80808080u, wv.y ^ 0x80808080u, wv.z ^ 0x80808080u, wv.w ^ 0x80808080u);
-                    }
+            const uint32_t kt_base = kt_b + s_kh * 4u;
+            const uint32_t n_kt = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
+            if (s_kh == 0u && tid < 64u) {
+                if (tid < count) {
+                    const uint64_t blk_off = static_cast<uint64_t>(my_sr) * k_blk + s_kb;
+                    sh_xmeta[s_kb & 1u][tid] = make_float2(
+                        unit * xsc_base[blk_off],
+                        shift_c * static_cast<float>(xsum_base[blk_off]));
                 } else {
-                    #pragma unroll 2
-                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-                        const uint32_t kt_loc = pass * 2u + ktl0;
-                        uint32_t q[4] = {0u, 0u, 0u, 0u};
-                        if (dec_tile_ok && kt_loc < n_kt) {
-                            if constexpr (fitq2_is_v4_template<CodeId>()) {
-                                fitq2_decode_tile_row_v4<CodeId, false, false, true>(
-                                    qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc, dec_r, dec_half, dec_plan, dyn, 0u, q);
-                            } else {
-                                fitq2_decode_tile_row<CodeId, false, false>(
-                                    qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc, k_cols, dec_r, dec_half, dec_plan, q);
-                            }
-                        }
-                        const uint32_t w_sw_off = (kt_loc ^ (w_lds_r & 3u)) << 2;
-                        *reinterpret_cast<uint4*>(&smem.pipe.w[w_lds_r][w_sw_off]) =
-                            make_uint4(q[0], q[1], q[2], q[3]);
-                    }
-                    *reinterpret_cast<uint4*>(&smem.pipe.x[a_m][a_sw_off]) = xv;
-                }
-
-                __syncthreads();
-
-                {
-                    KirSetPrioScope<1> prio_wmma;
-                    #pragma nounroll
-                    for (uint32_t ks = 0u; ks < n_kt; ++ks) {
-                        const uint32_t k_off = (ks ^ sw_l16) << 2;
-                        const uint4 av0 = *reinterpret_cast<const uint4*>(&smem.pipe.x[m0_w][k_off]);
-                        const uint4 av1 = *reinterpret_cast<const uint4*>(&smem.pipe.x[m1_w][k_off]);
-                        const uint4 wv0 = *reinterpret_cast<const uint4*>(&smem.pipe.w[n0_w][k_off]);
-                        const uint4 wv1 = *reinterpret_cast<const uint4*>(&smem.pipe.w[n1_w][k_off]);
-                        const hix2_i32x4 a0 = {static_cast<int>(av0.x), static_cast<int>(av0.y), static_cast<int>(av0.z), static_cast<int>(av0.w)};
-                        const hix2_i32x4 a1 = {static_cast<int>(av1.x), static_cast<int>(av1.y), static_cast<int>(av1.z), static_cast<int>(av1.w)};
-                        const hix2_i32x4 b0 = {static_cast<int>(wv0.x), static_cast<int>(wv0.y), static_cast<int>(wv0.z), static_cast<int>(wv0.w)};
-                        const hix2_i32x4 b1 = {static_cast<int>(wv1.x), static_cast<int>(wv1.y), static_cast<int>(wv1.z), static_cast<int>(wv1.w)};
-                        kir_sched_group<kir_sched_mask::kDsRead, 4, 1>();
-                        acc[0][0] = hix2_wmma_i32_s8(a0, b0, acc[0][0]);
-                        acc[0][1] = hix2_wmma_i32_s8(a0, b1, acc[0][1]);
-                        acc[1][0] = hix2_wmma_i32_s8(a1, b0, acc[1][0]);
-                        acc[1][1] = hix2_wmma_i32_s8(a1, b1, acc[1][1]);
-                        kir_sched_group<kir_mma_sched_mask(), 4, 1>();
-                    }
+                    sh_xmeta[s_kb & 1u][tid] = make_float2(0.0f, 0.0f);
                 }
             }
+            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+            if (a_m < count && a_k < n_kt) {
+                xv = *reinterpret_cast<G_CPTR(uint4)>(
+                    xi_base + static_cast<uint64_t>(a_sr) * k_words + static_cast<uint64_t>(kt_base + a_k) * 4u);
+            }
+            if constexpr (M::isPlain8) {
+                uint4 wv_arr[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+                #pragma unroll 2
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t kt_loc = pass * 2u + p8_kt0;
+                    if (p8_row_ok && kt_loc < n_kt) {
+                        wv_arr[pass] = *reinterpret_cast<G_CPTR(uint4)>(
+                            qdata_u32 + static_cast<uint64_t>(p8_row) * k_words + static_cast<uint64_t>(kt_base + kt_loc) * 4u);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&smem.pipe[b_idx].x[a_m][a_sw_off]) = xv;
+                #pragma unroll 2
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t kt_loc = pass * 2u + p8_kt0;
+                    const uint32_t w_sw_off = (kt_loc ^ (p8_rr & 3u)) << 2;
+                    const uint4 wv = wv_arr[pass];
+                    *reinterpret_cast<uint4*>(&smem.pipe[b_idx].w[p8_rr][w_sw_off]) =
+                        make_uint4(wv.x ^ 0x80808080u, wv.y ^ 0x80808080u, wv.z ^ 0x80808080u, wv.w ^ 0x80808080u);
+                }
+            } else {
+                #pragma unroll 2
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t kt_loc = pass * 2u + ktl0;
+                    uint32_t q[4] = {0u, 0u, 0u, 0u};
+                    if (dec_tile_ok && kt_loc < n_kt) {
+                        if constexpr (fitq2_is_v4_template<CodeId>()) {
+                            fitq2_decode_tile_row_v4<CodeId, false, false, true>(
+                                qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc, dec_r, dec_half, dec_plan, dyn, 0u, q);
+                        } else {
+                            fitq2_decode_tile_row<CodeId, false, false>(
+                                qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc, k_cols, dec_r, dec_half, dec_plan, q);
+                        }
+                    }
+                    const uint32_t w_sw_off = (kt_loc ^ (w_lds_r & 3u)) << 2;
+                    *reinterpret_cast<uint4*>(&smem.pipe[b_idx].w[w_lds_r][w_sw_off]) =
+                        make_uint4(q[0], q[1], q[2], q[3]);
+                }
+                *reinterpret_cast<uint4*>(&smem.pipe[b_idx].x[a_m][a_sw_off]) = xv;
+            }
+        };
 
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t row_off_l = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
-                const float2 xm0 = sh_xmeta[wm * 32u + row_off_l];
-                const float2 xm1 = sh_xmeta[wm * 32u + 16u + row_off_l];
-                facc00[i] += (static_cast<float>(acc[0][0][i]) + xm0.y) * xm0.x;
-                facc01[i] += (static_cast<float>(acc[0][1][i]) + xm0.y) * xm0.x;
-                facc10[i] += (static_cast<float>(acc[1][0][i]) + xm1.y) * xm1.x;
-                facc11[i] += (static_cast<float>(acc[1][1][i]) + xm1.y) * xm1.x;
+        const uint32_t kt_first = kb_begin * 8u;
+        const uint32_t kt_last = ((kb_end * 8u) < k_tiles) ? (kb_end * 8u) : k_tiles;
+        const uint32_t n_stages = (kt_last > kt_first) ? ((kt_last - kt_first + 3u) >> 2) : 0u;
+        if (n_stages > 0u) {
+            load_stage(0u, kb_begin, 0u);
+            __syncthreads();
+        }
+        uint32_t buf = 0u;
+        hix2_i32x8 acc[2][2] = {};
+        #pragma unroll 1
+        for (uint32_t st = 0u; st < n_stages; ++st) {
+            const uint32_t nxt = buf ^ 1u;
+            const uint32_t kb = kb_begin + (st >> 1);
+            const uint32_t kh = st & 1u;
+            const uint32_t kt_base = kb * 8u + kh * 4u;
+            const uint32_t kt_e = ((kb * 8u + 8u) < kt_last) ? (kb * 8u + 8u) : kt_last;
+            const uint32_t n_kt = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
+            const bool has_next = (st + 1u < n_stages);
+
+            // Compute on `buf` while `nxt` is loaded into the alternate buffer right before barrier.
+            if (has_next) {
+                const uint32_t st_n = st + 1u;
+                load_stage(nxt, kb_begin + (st_n >> 1), st_n & 1u);
+            }
+            {
+                KirSetPrioScope<1> prio_wmma;
+                #pragma nounroll
+                for (uint32_t ks = 0u; ks < n_kt; ++ks) {
+                    const uint32_t k_off = (ks ^ sw_l16) << 2;
+                    const uint4 av0 = *reinterpret_cast<const uint4*>(&smem.pipe[buf].x[m0_w][k_off]);
+                    const uint4 av1 = *reinterpret_cast<const uint4*>(&smem.pipe[buf].x[m1_w][k_off]);
+                    const uint4 wv0 = *reinterpret_cast<const uint4*>(&smem.pipe[buf].w[n0_w][k_off]);
+                    const uint4 wv1 = *reinterpret_cast<const uint4*>(&smem.pipe[buf].w[n1_w][k_off]);
+                    const hix2_i32x4 a0 = {static_cast<int>(av0.x), static_cast<int>(av0.y), static_cast<int>(av0.z), static_cast<int>(av0.w)};
+                    const hix2_i32x4 a1 = {static_cast<int>(av1.x), static_cast<int>(av1.y), static_cast<int>(av1.z), static_cast<int>(av1.w)};
+                    const hix2_i32x4 b0 = {static_cast<int>(wv0.x), static_cast<int>(wv0.y), static_cast<int>(wv0.z), static_cast<int>(wv0.w)};
+                    const hix2_i32x4 b1 = {static_cast<int>(wv1.x), static_cast<int>(wv1.y), static_cast<int>(wv1.z), static_cast<int>(wv1.w)};
+                    kir_sched_group<kir_sched_mask::kDsRead, 4, 1>();
+                    acc[0][0] = hix2_wmma_i32_s8(a0, b0, acc[0][0]);
+                    acc[0][1] = hix2_wmma_i32_s8(a0, b1, acc[0][1]);
+                    acc[1][0] = hix2_wmma_i32_s8(a1, b0, acc[1][0]);
+                    acc[1][1] = hix2_wmma_i32_s8(a1, b1, acc[1][1]);
+                    kir_sched_group<kir_mma_sched_mask(), 4, 1>();
+                }
+            }
+            if (kh == 1u || !has_next) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t row_off_l = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
+                    const float2 xm0 = sh_xmeta[kb & 1u][wm * 32u + row_off_l];
+                    const float2 xm1 = sh_xmeta[kb & 1u][wm * 32u + 16u + row_off_l];
+                    facc00[i] += (static_cast<float>(acc[0][0][i]) + xm0.y) * xm0.x;
+                    facc01[i] += (static_cast<float>(acc[0][1][i]) + xm0.y) * xm0.x;
+                    facc10[i] += (static_cast<float>(acc[1][0][i]) + xm1.y) * xm1.x;
+                    facc11[i] += (static_cast<float>(acc[1][1][i]) + xm1.y) * xm1.x;
+                }
+                acc[0][0] = {}; acc[0][1] = {}; acc[1][0] = {}; acc[1][1] = {};
+            }
+            if (has_next) {
+                __syncthreads();
+                buf = nxt;
             }
         }
 
