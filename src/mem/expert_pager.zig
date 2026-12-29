@@ -3826,8 +3826,6 @@ pub const MoeExpertPager = struct {
         deque: *hybrid_deque.DefaultHybridDeque,
     ) !HybridRoutePartition {
         const part = self.partitionHybridRoute(layer_idx, rids);
-        // Never reset/overwrite deque slots while workers still own in-flight claims.
-        if (deque.hasInFlight()) return part;
         var items: [16]hybrid_deque.ExpertWorkItem = undefined;
         var n: usize = 0;
 
@@ -3860,9 +3858,9 @@ pub const MoeExpertPager = struct {
         }
 
         if (n > 0) {
-            try deque.submitBatch(items[0..n]);
+            _ = try deque.submitBatchIfIdle(items[0..n]);
         } else {
-            deque.reset();
+            _ = deque.resetIfIdle();
         }
         return part;
     }

@@ -217,11 +217,16 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         const Self = @This();
         pub const capacity: usize = CAP;
 
+        const PUBLISH_BIT: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+
         items: [CAP]ExpertWorkItem = undefined,
         states: [CAP]std.atomic.Value(u8) = initStates(),
         len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         tail_rem: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        /// Exclusive bit (`PUBLISH_BIT`) serializes `submitBatchIfIdle`/`resetIfIdle`
+        /// against worker critical sections in `tryClaimHead`/`tryClaimTail`/`tryComplete`/`cancel`.
+        op_lock: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         allow_tail_race: bool = true,
         splitter: HybriMoEDynamicSplitter = HybriMoEDynamicSplitter.initDefault(),
 
@@ -293,6 +298,50 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             self.len.store(batch.len, .release);
         }
 
+        inline fn enterOp(self: *Self) void {
+            while (true) {
+                const cur = self.op_lock.load(.acquire);
+                if ((cur & PUBLISH_BIT) != 0) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                if (self.op_lock.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) return;
+            }
+        }
+
+        inline fn exitOp(self: *Self) void {
+            _ = self.op_lock.fetchSub(1, .release);
+        }
+
+        inline fn tryBeginPublish(self: *Self) bool {
+            return self.op_lock.cmpxchgStrong(0, PUBLISH_BIT, .acq_rel, .acquire) == null;
+        }
+
+        inline fn endPublish(self: *Self) void {
+            self.op_lock.store(0, .release);
+        }
+
+        /// Atomically resets the deque only when no worker operation is active
+        /// and no slots remain claimed/racing. Returns `true` if reset occurred.
+        pub fn resetIfIdle(self: *Self) bool {
+            if (!self.tryBeginPublish()) return false;
+            defer self.endPublish();
+            if (self.hasInFlight()) return false;
+            self.reset();
+            return true;
+        }
+
+        /// Atomically publishes `batch` only when no worker operation is active
+        /// and no slots remain claimed/racing. Returns `true` if published.
+        pub fn submitBatchIfIdle(self: *Self, batch: []const ExpertWorkItem) error{QueueFull}!bool {
+            if (batch.len > CAP) return error.QueueFull;
+            if (!self.tryBeginPublish()) return false;
+            defer self.endPublish();
+            if (self.hasInFlight()) return false;
+            try self.submitBatch(batch);
+            return true;
+        }
+
         pub fn count(self: *const Self) usize {
             return self.len.load(.acquire);
         }
@@ -315,6 +364,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// If unclaimed work is exhausted and `allow_tail_race` is enabled, GPU may
         /// race an in-flight CPU slot (scanning backward from the tail frontier).
         pub fn tryClaimHead(self: *Self) ?ClaimResult {
+            self.enterOp();
+            defer self.exitOp();
             const n = self.len.load(.acquire);
             if (n == 0) return null;
 
@@ -377,6 +428,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Respects `self.splitter.cpuEligible(item)` for unclaimed slots so VRAM-resident
         /// or unpaged experts are never pulled onto CPU.
         pub fn tryClaimTail(self: *Self) ?ClaimResult {
+            self.enterOp();
+            defer self.exitOp();
             const n = self.len.load(.acquire);
             if (n == 0) return null;
 
@@ -464,6 +517,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Returns `false` if the opposite executor already won the race (or slot cancelled),
         /// in which case caller MUST discard its computed result cleanly.
         pub fn tryComplete(self: *Self, slot_idx: usize, side: ExecutorSide) bool {
+            self.enterOp();
+            defer self.exitOp();
             const expected_own: ClaimState = if (side == .gpu) .claimed_gpu else .claimed_cpu;
             const win_state: ClaimState = if (side == .gpu) .completed_gpu else .completed_cpu;
 
@@ -498,6 +553,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         /// Explicitly cancels an unclaimed or in-flight slot (e.g. watchdog timeout).
         /// Returns `true` if transitioned to `.cancelled`.
         pub fn cancel(self: *Self, slot_idx: usize) bool {
+            self.enterOp();
+            defer self.exitOp();
             while (true) {
                 const cur_raw = self.states[slot_idx].load(.acquire);
                 const cur: ClaimState = @fromBackingInt(@intCast(cur_raw));
@@ -894,4 +951,31 @@ test "TpEarlyReducePlan handles TP=1/2/4/8, zero-CPU fast path, and exact merge 
     const wrong_phase_order: f32 = (na_g0[0] + na_g1[0]) + (na_c0[0] + na_c1[0]);
     try std.testing.expect(mono_rank_order != wrong_phase_order);
     try std.testing.expectEqual(mono_rank_order, na_out[0]);
+}
+
+test "HybridExpertDeque submitBatchIfIdle and resetIfIdle serialize with worker ops" {
+    var dq = HybridExpertDeque(8).init(true);
+    const batch1 = [_]ExpertWorkItem{.{ .pair_idx = 0, .orig_pid = 0, .eid = 11, .host_resident = true }};
+    const batch2 = [_]ExpertWorkItem{.{ .pair_idx = 0, .orig_pid = 0, .eid = 22, .host_resident = true }};
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch1));
+    try std.testing.expectEqual(@as(usize, 1), dq.count());
+
+    // Simulate an active worker critical section (before claiming any slot): publish/reset must fail.
+    dq.enterOp();
+    try std.testing.expect(!(try dq.submitBatchIfIdle(&batch2)));
+    try std.testing.expect(!dq.resetIfIdle());
+    try std.testing.expectEqual(@as(u32, 11), dq.items[0].eid);
+    dq.exitOp();
+
+    // Claimed in-flight slot also blocks publish/reset until completion.
+    const claim = dq.tryClaimHead().?;
+    try std.testing.expect(!(try dq.submitBatchIfIdle(&batch2)));
+    try std.testing.expect(!dq.resetIfIdle());
+    try std.testing.expect(dq.tryComplete(claim.slot_idx, .gpu));
+
+    // Once idle, publish and reset succeed atomically.
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch2));
+    try std.testing.expectEqual(@as(u32, 22), dq.items[0].eid);
+    try std.testing.expect(dq.resetIfIdle());
+    try std.testing.expectEqual(@as(usize, 0), dq.count());
 }

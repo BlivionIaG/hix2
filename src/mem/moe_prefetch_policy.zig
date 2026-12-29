@@ -3185,8 +3185,8 @@ pub fn WaveFOffloadCoordinatorType(
             self.cacheless_kv_active = false;
         }
 
-        pub fn drainColdDeque(self: *Self) void {
-            self.cold_deque.reset();
+        pub fn drainColdDeque(self: *Self) bool {
+            return self.cold_deque.resetIfIdle();
         }
 
         /// Coordinates prefill <-> decode <-> mixed handoff across `#510`, Wave F2
@@ -3213,15 +3213,12 @@ pub fn WaveFOffloadCoordinatorType(
             const phase_or_gen_changed = (plan.target_phase != self.ctrl.phase) or
                 plan.invalidate_dynamic_tags or
                 (plan.next_bank_generation != self.ctrl.bank_generation);
-            if (phase_or_gen_changed and self.cold_deque.hasInFlight()) {
-                plan.must_drain_before_switch = true;
-                return plan;
-            }
             if (plan.must_drain_before_switch) {
                 return plan;
             }
-            if (phase_or_gen_changed) {
-                self.drainColdDeque();
+            if (phase_or_gen_changed and !self.drainColdDeque()) {
+                plan.must_drain_before_switch = true;
+                return plan;
             }
             self.ctrl.applyPhaseHandoff(plan);
             self.budget_ctrl.setPhase(phaseModeFromOffload(plan.target_phase));
@@ -3294,7 +3291,6 @@ pub fn WaveFOffloadCoordinatorType(
                 clamped_policy.cfg.min_depth = eff_max_depth;
             }
             const sens = self.precision.layerSensitivity(input.layer, self.ctrl.budget.num_layers);
-            const deque_busy = input.enqueue_cold_deque and self.cold_deque.hasInFlight();
             var seen_mask: [mask_words]u64 = @splat(0);
             var deque_buf: [hybrid_deque.DefaultHybridDeque.capacity]hybrid_deque.ExpertWorkItem = undefined;
             var deque_n: usize = 0;
@@ -3348,7 +3344,7 @@ pub fn WaveFOffloadCoordinatorType(
                     host_res;
 
                 var enqueued = false;
-                if (input.enqueue_cold_deque and !deque_busy and deque_n < deque_buf.len) {
+                if (input.enqueue_cold_deque and deque_n < deque_buf.len) {
                     deque_buf[deque_n] = .{
                         .pair_idx = @intCast(idx),
                         .orig_pid = @intCast(idx),
@@ -3372,11 +3368,15 @@ pub fn WaveFOffloadCoordinatorType(
                 }
             }
 
-            if (input.enqueue_cold_deque and !deque_busy) {
-                if (deque_n > 0) {
-                    self.cold_deque.submitBatch(deque_buf[0..deque_n]) catch {};
-                } else {
-                    self.cold_deque.reset();
+            if (input.enqueue_cold_deque) {
+                const published = if (deque_n > 0)
+                    self.cold_deque.submitBatchIfIdle(deque_buf[0..deque_n]) catch false
+                else blk: {
+                    _ = self.cold_deque.resetIfIdle();
+                    break :blk false;
+                };
+                if (!published) {
+                    for (out_cold[0..cold_n]) |*cd| cd.enqueued_in_deque = false;
                 }
             }
 
