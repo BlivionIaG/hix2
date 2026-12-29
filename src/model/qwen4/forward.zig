@@ -7604,11 +7604,17 @@ pub fn submitLayerQsa(
                             .max_sel_blocks = if (isSoloSpecBidirActive(self)) (max_sel | abi.HIX2_QSA_IDX_TOPK_BIDIR_BIT) else max_sel,
                             .idx_scale = idx_scale_qsa,
                         };
-                        const use_split_decode_idx = (!rk.k.is_metal and i_d == 128 and i_h <= 8 and
-                            rk.k.qsa_idx_score_decode != null and rk.k.qsa_idx_topk_select.symbol_ptr != 0);
+                        const use_split_decode_idx = (i_d == 128 and i_h <= 8 and
+                            rk.k.qsa_idx_topk_select.symbol_ptr != 0 and
+                            (if (rk.k.is_metal) rk.k.qsa_idx_score_gemm.symbol_ptr != 0 else rk.k.qsa_idx_score_decode != null));
                         if (use_split_decode_idx) {
-                            const score_ctas: u32 = @max(@as(u32, 1), cu_count * 4);
-                            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_score_decode.?, .{ score_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
+                            const score_k = if (rk.k.is_metal) rk.k.qsa_idx_score_gemm else rk.k.qsa_idx_score_decode.?;
+                            const score_ctas: u32 = if (rk.k.is_metal)
+                                @max(@as(u32, 1), @as(u32, 256) / @max(pad_len_i, 1))
+                            else
+                                @max(@as(u32, 1), cu_count * 4);
+                            const score_grid_y: u32 = if (rk.k.is_metal) pad_len_i else 1;
+                            try self.device.submitKernelEx(rk.q, score_k, .{ score_ctas, score_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else q_par);
                             if (graph_cap) |gc| {
                                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
                                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
