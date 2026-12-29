@@ -103,6 +103,9 @@ const WorkerMeta = struct {
     pd_capable: bool = false,
     /// True only when `/health` explicitly advertises `"accept_prompt_cache_key": true`.
     accept_prompt_cache_key: bool = false,
+    /// True only when `/health` explicitly reports `model_fingerprint`,
+    /// `quant_kind`, `kv_dtype`, and `tp_size`.
+    compat_known: bool = false,
     /// Router-tracked active in-flight requests so workers omitting load fields still load-balance.
     local_inflight: u32 = 0,
     /// Last `active_seqs` reported by the worker's `/health` endpoint.
@@ -1049,6 +1052,7 @@ pub const RouterServer = struct {
             if (m.id == job.wid) {
                 m.pd_capable = res.pd_capable;
                 m.accept_prompt_cache_key = res.accept_prompt_cache_key;
+                m.compat_known = res.compat_known;
                 if (res.active_seqs_reported) |reported| {
                     m.reported_active_seqs = reported;
                 }
@@ -1135,6 +1139,7 @@ pub const RouterServer = struct {
         ingest_addr: ?[]u8 = null,
         pd_capable: bool = false,
         accept_prompt_cache_key: bool = false,
+        compat_known: bool = false,
     };
 
     fn fetchWorkerHealth(
@@ -1172,6 +1177,10 @@ pub const RouterServer = struct {
         var ingest_addr: ?[]u8 = null;
         var pd_capable = false;
         var accept_prompt_cache_key = false;
+        var saw_fp = false;
+        var saw_quant = false;
+        var saw_kv = false;
+        var saw_tp = false;
         if (resp.status_code == 200 and resp.body.len > 0) {
             if (std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{})) |*parsed| {
                 defer @constCast(parsed).deinit();
@@ -1189,12 +1198,24 @@ pub const RouterServer = struct {
                     if (obj.get("supports_vision")) |sv| {
                         if (sv == .bool) caps.supports_vision = sv.bool;
                     }
-                    if (jsonU64Field(obj, "kv_dtype")) |v| caps.kv_dtype = @intCast(@min(v, std.math.maxInt(u16)));
-                    if (jsonU64Field(obj, "tp_size")) |v| caps.tp_size = @intCast(@min(v, std.math.maxInt(u16)));
-                    if (jsonU64Field(obj, "quant_kind")) |v| caps.quant_kind = @intCast(@min(v, std.math.maxInt(u16)));
+                    if (jsonU64Field(obj, "kv_dtype")) |v| {
+                        caps.kv_dtype = @intCast(@min(v, std.math.maxInt(u16)));
+                        saw_kv = true;
+                    }
+                    if (jsonU64Field(obj, "tp_size")) |v| {
+                        caps.tp_size = @intCast(@min(v, std.math.maxInt(u16)));
+                        saw_tp = true;
+                    }
+                    if (jsonU64Field(obj, "quant_kind")) |v| {
+                        caps.quant_kind = @intCast(@min(v, std.math.maxInt(u16)));
+                        saw_quant = true;
+                    }
                     if (obj.get("model_fingerprint")) |fpv| {
                         if (fpv == .string) {
-                            if (http_wire.parseHex16(fpv.string)) |fp| caps.model_fingerprint = fp;
+                            if (http_wire.parseHex16(fpv.string)) |fp| {
+                                caps.model_fingerprint = fp;
+                                saw_fp = true;
+                            }
                         }
                     }
                     if (obj.get("steer_salt")) |ssv| {
@@ -1217,7 +1238,8 @@ pub const RouterServer = struct {
                 }
             } else |_| {}
         }
-        return .{ .caps = caps, .health = health, .active_seqs_reported = active_seqs_reported, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key };
+        const compat_known = saw_fp and saw_quant and saw_kv and saw_tp;
+        return .{ .caps = caps, .health = health, .active_seqs_reported = active_seqs_reported, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key, .compat_known = compat_known };
     }
 
     const HealthPollerCtx = struct {
@@ -1542,15 +1564,26 @@ pub const RouterServer = struct {
         };
     }
 
-    fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) pd_registry.PdRouteRequest {
-        // Use the first healthy decode/both worker's advertised capabilities as
-        // the compatibility anchor when clients don't supply wire-level quant/kv tags.
+    fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) !pd_registry.PdRouteRequest {
+        // Prefer the first healthy decode/both worker that explicitly advertises
+        // all compatibility fields. Refuse to route across multiple workers when
+        // none advertise compatibility (preventing silent cross-model/quant mixing).
         var caps = defaultCaps();
+        var found_compat = false;
+        var healthy_decode_count: usize = 0;
         for (self.registry.workers.items) |w| {
-            if (w.health.healthy and (w.role == .decode or w.role == .both)) {
+            if (!w.health.healthy or (w.role != .decode and w.role != .both)) continue;
+            healthy_decode_count += 1;
+            const meta = self.findMetaLocked(w.id) orelse continue;
+            if (meta.compat_known and !found_compat) {
                 caps = w.capabilities;
-                break;
+                found_compat = true;
+            } else if (!found_compat and healthy_decode_count == 1) {
+                caps = w.capabilities;
             }
+        }
+        if (!found_compat and healthy_decode_count > 1) {
+            return error.CompatibilityUnknown;
         }
         return .{
             .prompt_tokens = hints.estimated_prompt_tokens,
@@ -1640,7 +1673,11 @@ pub const RouterServer = struct {
         const hints = http_wire.extractPromptHints(self.allocator, body);
 
         self.mu.lockUncancelable(self.io);
-        const route_req = self.buildRouteRequestLocked(hints);
+        const route_req = self.buildRouteRequestLocked(hints) catch {
+            self.mu.unlock(self.io);
+            self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker compatibility fields missing; cannot safely route across multiple workers");
+            return;
+        };
         const decision = self.registry.route(route_req) catch {
             self.mu.unlock(self.io);
             self.sendError(client, "503 Service Unavailable", "service_unavailable", "no compatible healthy worker");
@@ -1730,8 +1767,8 @@ pub const RouterServer = struct {
                     break :blk stripped_owned orelse body;
                 } else body;
                 // Skip PD control round-trip when the prefill worker has not advertised
-                // PD support (`/health` `"pd_prefill": true` or `"pd_ingest_addr"`).
-                if (!primary_meta.pd_capable) {
+                // PD support or either worker omits required compatibility fields.
+                if (!primary_meta.pd_capable or !primary_meta.compat_known or !decode_meta.compat_known) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
@@ -2061,6 +2098,7 @@ const MockWorker = struct {
     mode: MockWorkerMode,
     worker_label: []const u8,
     healthy: std.atomic.Value(bool) = .init(true),
+    minimal_health: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
     hit_chat: std.atomic.Value(u32) = .init(0),
     hit_pd_prefill: std.atomic.Value(u32) = .init(0),
@@ -2126,11 +2164,14 @@ const MockWorker = struct {
                 writeStreamAll(client, self.io, r) catch {};
                 return;
             }
-            const body = std.fmt.allocPrint(
-                self.allocator,
-                "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"0102030405060708090a0b0c0d0e0f10\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
-                .{self.port},
-            ) catch return;
+            const body = if (self.minimal_health.load(.acquire))
+                self.allocator.dupe(u8, "{\"status\":\"ok\",\"max_seq_len\":262144,\"supports_vision\":false}") catch return
+            else
+                std.fmt.allocPrint(
+                    self.allocator,
+                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"0102030405060708090a0b0c0d0e0f10\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
+                    .{self.port},
+                ) catch return;
             defer self.allocator.free(body);
             const r = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
             defer self.allocator.free(r);
@@ -2503,4 +2544,48 @@ test "router answers OPTIONS CORS preflight on inference routes with 204" {
         rlen2 += n;
     }
     try std.testing.expect(std.mem.startsWith(u8, rbuf[0..rlen2], "HTTP/1.1 404 Not Found\r\n"));
+}
+
+test "RouterServer rejects multi-worker routing when compatibility fields are omitted" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w1 = try MockWorker.init(alloc, io, .both, "w1");
+    defer w1.stopAndDeinit();
+    w1.minimal_health.store(true, .release);
+    try w1.start();
+    const w2 = try MockWorker.init(alloc, io, .both, "w2");
+    defer w2.stopAndDeinit();
+    w2.minimal_health.store(true, .release);
+    try w2.start();
+
+    const url1 = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w1.port});
+    defer alloc.free(url1);
+    const url2 = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w2.port});
+    defer alloc.free(url2);
+    const specs = [_]http_wire.WorkerSpec{
+        try http_wire.parseWorkerSpec(url1),
+        try http_wire.parseWorkerSpec(url2),
+    };
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    const resp = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    defer alloc.free(resp.body);
+    try std.testing.expectEqual(@as(u16, 503), resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "compatibility fields missing") != null);
 }
