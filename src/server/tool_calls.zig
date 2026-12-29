@@ -35,6 +35,7 @@ pub const Protocol = enum {
     dsml,
     muse_atem,
     inkling2,
+    hy41,
 
     pub fn fromTemplate(tpl: ChatTemplate) Protocol {
         return switch (tpl) {
@@ -43,9 +44,29 @@ pub const Protocol = enum {
             .deepseek41 => .dsml,
             .muse_glimmer => .muse_atem,
             .inkling2 => .inkling2,
+            .hy41 => .hy41,
         };
     }
 };
+
+// Verified against `tencent/Hy4.1-flash-INT4` `chat_template.jinja` and `tokenizer.json`.
+pub const hy_start = "<｜hy_start:opensource｜>"; // id 120000
+pub const hy_middle = "<｜hy_middle:opensource｜>"; // id 120001
+pub const hy_pad = "<｜hy_pad:opensource｜>"; // id 120002
+pub const hy_end = "<｜hy_end:opensource｜>"; // id 120025
+pub const hy_think_open = "<think:opensource>"; // id 120029
+pub const hy_think_close = "</think:opensource>"; // id 120030
+pub const hy_toolcall_open = "<tool_call:opensource>"; // id 120033
+pub const hy_toolcall_close = "</tool_call:opensource>"; // id 120034
+pub const hy_toolcalls_open = "<tool_calls:opensource>"; // id 120035
+pub const hy_toolcalls_close = "</tool_calls:opensource>"; // id 120036
+pub const hy_toolresponse_open = "<tool_response:opensource>"; // id 120037
+pub const hy_toolresponse_close = "</tool_response:opensource>"; // id 120038
+pub const hy_reasoning_mode = "<｜reasoning_mode:opensource｜>"; // id 120039
+pub const hy_argkey_open = "<arg_key:opensource>"; // id 120040
+pub const hy_argkey_close = "</arg_key:opensource>"; // id 120041
+pub const hy_argvalue_open = "<arg_value:opensource>"; // id 120042
+pub const hy_argvalue_close = "</arg_value:opensource>"; // id 120043
 
 pub const qwen_think_open = "<think>";
 pub const qwen_think_close = "</think>";
@@ -119,6 +140,16 @@ pub fn isSpecialTokenAllowed(tpl: ChatTemplate, raw: []const u8) bool {
             std.mem.eql(u8, raw, inkling_content_tool_error) or
             std.mem.eql(u8, raw, inkling_end_sampling) or
             std.mem.eql(u8, raw, inkling_end_message),
+        .hy41 => std.mem.eql(u8, raw, hy_think_open) or
+            std.mem.eql(u8, raw, hy_think_close) or
+            std.mem.eql(u8, raw, hy_toolcalls_open) or
+            std.mem.eql(u8, raw, hy_toolcalls_close) or
+            std.mem.eql(u8, raw, hy_toolcall_open) or
+            std.mem.eql(u8, raw, hy_toolcall_close) or
+            std.mem.eql(u8, raw, hy_argkey_open) or
+            std.mem.eql(u8, raw, hy_argkey_close) or
+            std.mem.eql(u8, raw, hy_argvalue_open) or
+            std.mem.eql(u8, raw, hy_argvalue_close),
     };
 }
 
@@ -388,6 +419,30 @@ pub fn appendToolsDeclaration(
                 try appendToolDefJson(allocator, out, def, false, false, false);
             }
         },
+        .hy41 => {
+            // Matches `tencent/Hy4.1-flash-INT4` `chat_template.jinja` (`render_tools_prompt`).
+            try out.appendSlice(
+                allocator,
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            );
+            for (tools.array.items, 0..) |t, i| {
+                if (i != 0) try out.append(allocator, '\n');
+                const def = try extractToolDef(t);
+                try appendToolDefJson(allocator, out, def, false, false, false);
+            }
+            try out.appendSlice(
+                allocator,
+                "\n</tools>\n\nFor function call returns, you should first print " ++ hy_toolcalls_open ++
+                    "\nFor each function call, you should return object like:\n" ++
+                    hy_toolcall_open ++ "{function-name}" ++
+                    hy_argkey_open ++ "{arg-key-1}" ++ hy_argkey_close ++
+                    hy_argvalue_open ++ "{arg-value-1}" ++ hy_argvalue_close ++
+                    hy_argkey_open ++ "{arg-key-2}" ++ hy_argkey_close ++
+                    hy_argvalue_open ++ "{arg-value-2}" ++ hy_argvalue_close ++
+                    "..." ++ hy_toolcall_close ++
+                    "\nAt the end of function call returns, you should print " ++ hy_toolcalls_close,
+            );
+        },
         .inkling2 => {
             // Matches Inkling-2-Mini chat_template.jinja (`tool_declare` + HTML-safe sorted JSON).
             try out.appendSlice(allocator, inkling_msg_system);
@@ -589,6 +644,26 @@ pub fn appendToolCallHistory(
                 try out.appendSlice(allocator, "</atem:invoke>\n</atem:function_calls>");
                 try out.appendSlice(allocator, if (i + 1 == tool_calls.array.items.len) muse_eot else muse_eom);
             },
+            .hy41 => {
+                if (i == 0) try out.appendSlice(allocator, hy_toolcalls_open);
+                try out.appendSlice(allocator, hy_toolcall_open);
+                try out.appendSlice(allocator, nc.name);
+                if (nc.args_val) |av| {
+                    if (av == .object) {
+                        var it = av.object.iterator();
+                        while (it.next()) |entry| {
+                            try out.appendSlice(allocator, hy_argkey_open);
+                            try out.appendSlice(allocator, entry.key_ptr.*);
+                            try out.appendSlice(allocator, hy_argkey_close);
+                            try out.appendSlice(allocator, hy_argvalue_open);
+                            try appendParamValueText(allocator, out, entry.value_ptr.*);
+                            try out.appendSlice(allocator, hy_argvalue_close);
+                        }
+                    }
+                }
+                try out.appendSlice(allocator, hy_toolcall_close);
+                if (i + 1 == tool_calls.array.items.len) try out.appendSlice(allocator, hy_toolcalls_close);
+            },
             .inkling2 => {
                 try out.appendSlice(allocator, inkling_msg_model);
                 try out.appendSlice(allocator, nc.name);
@@ -622,6 +697,7 @@ pub fn appendToolResultOpen(allocator: std.mem.Allocator, out: *std.ArrayList(u8
             try out.appendSlice(allocator, tool_name);
             try out.appendSlice(allocator, "\">\n");
         },
+        .hy41 => try out.appendSlice(allocator, hy_start ++ "tool" ++ hy_middle ++ hy_toolresponse_open),
         .inkling2 => {
             try out.appendSlice(allocator, inkling_msg_tool);
             try out.appendSlice(allocator, tool_name);
@@ -637,6 +713,7 @@ pub fn appendToolResultClose(allocator: std.mem.Allocator, out: *std.ArrayList(u
         .lfm3 => try out.appendSlice(allocator, "\n</tool_response><|im_end|>\n"),
         .deepseek41 => try out.appendSlice(allocator, "<｜tool▁output▁end｜>"),
         .muse_glimmer => try out.appendSlice(allocator, "\n</tool_output><|eot|>"),
+        .hy41 => try out.appendSlice(allocator, hy_toolresponse_close ++ hy_end),
         .inkling2 => try out.appendSlice(allocator, inkling_end_message),
     }
 }
@@ -1138,6 +1215,81 @@ fn skipJsonValue(raw: []const u8, start: usize) ?usize {
     }
 }
 
+/// Parse Hy4.1-Flash native tool calls:
+/// `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
+fn parseHy41Fallible(allocator: std.mem.Allocator, req_id: u64, raw: []const u8) !ParsedOutput {
+    const calls_open = std.mem.indexOf(u8, raw, hy_toolcalls_open);
+    const first_call = std.mem.indexOf(u8, raw, hy_toolcall_open);
+    const first_pos = if (calls_open) |co|
+        (if (first_call) |fc| @min(co, fc) else co)
+    else
+        (first_call orelse return emptyParsedOutput(allocator, raw));
+
+    const content = try allocator.dupe(u8, raw[0..first_pos]);
+    errdefer allocator.free(content);
+    var calls = std.ArrayList(ToolCall).empty;
+    errdefer freeCalls(allocator, &calls);
+
+    var cursor = first_pos;
+    if (calls_open) |co| {
+        if (co == first_pos) cursor += hy_toolcalls_open.len;
+    }
+
+    while (cursor < raw.len) {
+        while (cursor < raw.len and isWs(raw[cursor])) cursor += 1;
+        if (cursor >= raw.len) break;
+        if (std.mem.startsWith(u8, raw[cursor..], hy_toolcalls_close)) {
+            cursor += hy_toolcalls_close.len;
+            break;
+        }
+        if (!std.mem.startsWith(u8, raw[cursor..], hy_toolcall_open)) return error.InvalidToolCall;
+        cursor += hy_toolcall_open.len;
+        const call_end = std.mem.indexOfPos(u8, raw, cursor, hy_toolcall_close) orelse return error.InvalidToolCall;
+        const body = raw[cursor..call_end];
+        cursor = call_end + hy_toolcall_close.len;
+
+        const first_key = std.mem.indexOf(u8, body, hy_argkey_open);
+        const fn_name = std.mem.trim(u8, if (first_key) |fk| body[0..fk] else body, " \t\r\n");
+        if (!isValidToolName(fn_name)) return error.InvalidToolCall;
+
+        var args_json = std.ArrayList(u8).empty;
+        errdefer args_json.deinit(allocator);
+        try args_json.append(allocator, '{');
+        var first_param = true;
+        var p_cursor: usize = first_key orelse body.len;
+        while (p_cursor < body.len) {
+            const k_start = std.mem.indexOfPos(u8, body, p_cursor, hy_argkey_open) orelse break;
+            const k_after = k_start + hy_argkey_open.len;
+            const k_end = std.mem.indexOfPos(u8, body, k_after, hy_argkey_close) orelse return error.InvalidToolCall;
+            const k_name = std.mem.trim(u8, body[k_after..k_end], " \t\r\n");
+            if (k_name.len == 0) return error.InvalidToolCall;
+            const v_start = std.mem.indexOfPos(u8, body, k_end + hy_argkey_close.len, hy_argvalue_open) orelse return error.InvalidToolCall;
+            const v_after = v_start + hy_argvalue_open.len;
+            const v_end = std.mem.indexOfPos(u8, body, v_after, hy_argvalue_close) orelse return error.InvalidToolCall;
+            const v_raw = body[v_after..v_end];
+
+            if (!first_param) try args_json.append(allocator, ',');
+            first_param = false;
+            try appendJsonString(allocator, &args_json, k_name, false);
+            try args_json.append(allocator, ':');
+            try appendTypedJsonParam(allocator, &args_json, v_raw, false);
+            p_cursor = v_end + hy_argvalue_close.len;
+        }
+        try args_json.append(allocator, '}');
+
+        const id = try makeToolCallId(allocator, req_id, calls.items.len);
+        errdefer allocator.free(id);
+        const owned_name = try allocator.dupe(u8, fn_name);
+        errdefer allocator.free(owned_name);
+        const owned_args = try args_json.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_args);
+        try calls.append(allocator, .{ .id = id, .name = owned_name, .arguments = owned_args });
+    }
+
+    if (calls.items.len == 0) return error.InvalidToolCall;
+    return .{ .content = content, .calls = try calls.toOwnedSlice(allocator) };
+}
+
 pub fn parseOutputForTemplate(allocator: std.mem.Allocator, tpl: ChatTemplate, req_id: u64, raw: []const u8) !ParsedOutput {
     return switch (Protocol.fromTemplate(tpl)) {
         .mistral5 => mistral5_tools.parseOutput(allocator, req_id, raw),
@@ -1146,6 +1298,10 @@ pub fn parseOutputForTemplate(allocator: std.mem.Allocator, tpl: ChatTemplate, r
             else => emptyParsedOutput(allocator, raw),
         },
         .dsml => parseDsmlFallible(allocator, req_id, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => emptyParsedOutput(allocator, raw),
+        },
+        .hy41 => parseHy41Fallible(allocator, req_id, raw) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => emptyParsedOutput(allocator, raw),
         },
@@ -1426,6 +1582,20 @@ pub const NativeStream = struct {
                 );
                 rp.tools_enabled = tools_enabled;
                 if (std.mem.endsWith(u8, prompt_text, qwen_think_open)) rp.startInReasoning();
+                self.rparser = rp;
+                self.structured_active = true;
+            },
+            .hy41 => {
+                var rp = reasoning.Parser.initWithMarkers(
+                    allocator,
+                    true,
+                    hy_think_open,
+                    hy_think_close,
+                    hy_toolcalls_open,
+                    &.{hy_toolcall_open},
+                );
+                rp.tools_enabled = tools_enabled;
+                if (std.mem.endsWith(u8, prompt_text, hy_think_open)) rp.startInReasoning();
                 self.rparser = rp;
                 self.structured_active = true;
             },
@@ -2018,7 +2188,7 @@ pub const NativeStream = struct {
 
     pub fn push(self: *NativeStream, allocator: std.mem.Allocator, req_id: u64, piece: []const u8) !StreamSegments {
         return switch (Protocol.fromTemplate(self.tpl)) {
-            .mistral5, .qwen_xml, .dsml => self.pushLinear(allocator, piece, false, req_id),
+            .mistral5, .qwen_xml, .dsml, .hy41 => self.pushLinear(allocator, piece, false, req_id),
             .muse_atem => self.pushMuse(allocator, piece, false, req_id),
             .inkling2 => self.pushInkling(allocator, piece, false, req_id),
         };
@@ -2031,7 +2201,7 @@ pub const NativeStream = struct {
         calls: []ToolCall,
     } {
         var segs = switch (Protocol.fromTemplate(self.tpl)) {
-            .mistral5, .qwen_xml, .dsml => try self.pushLinear(allocator, "", true, req_id),
+            .mistral5, .qwen_xml, .dsml, .hy41 => try self.pushLinear(allocator, "", true, req_id),
             .muse_atem => try self.pushMuse(allocator, "", true, req_id),
             .inkling2 => try self.pushInkling(allocator, "", true, req_id),
         };
@@ -2041,7 +2211,7 @@ pub const NativeStream = struct {
         errdefer allocator.free(out_calls);
 
         switch (Protocol.fromTemplate(self.tpl)) {
-            .mistral5, .qwen_xml, .dsml => {
+            .mistral5, .qwen_xml, .dsml, .hy41 => {
                 if (self.stream_tool_deltas and self.streamed_call_count > 0) {
                     // Close any truncated open string/object cleanly so concatenated deltas stay valid JSON.
                     if (self.inc_open_str or self.inc_open_call) {
@@ -2600,4 +2770,38 @@ test "incremental tool-call streaming emits multi-chunk and parallel valid JSON 
     try std.testing.expectEqual(@as(usize, 0), mfin.calls.len);
     try std.testing.expectEqualStrings("{\"path\":\"foo.txt\"}", m_acc[0].items);
     try std.testing.expectEqualStrings("{\"cmd\":\"ls\"}", m_acc[1].items);
+}
+
+test "Commit 5: Hy4.1 native :opensource template parsing and streaming round-trip" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(Protocol.hy41, Protocol.fromTemplate(.hy41));
+    try std.testing.expect(isSpecialTokenAllowed(.hy41, hy_think_open));
+    try std.testing.expect(isSpecialTokenAllowed(.hy41, hy_toolcalls_open));
+    try std.testing.expect(isSpecialTokenAllowed(.hy41, hy_argkey_open));
+    try std.testing.expect(!isSpecialTokenAllowed(.hy41, hy_end));
+
+    const sample =
+        "plan</think:opensource>Checking.\n" ++
+        hy_toolcalls_open ++
+        hy_toolcall_open ++ "bash" ++
+        hy_argkey_open ++ "command" ++ hy_argkey_close ++
+        hy_argvalue_open ++ "uname -a" ++ hy_argvalue_close ++
+        hy_argkey_open ++ "timeout" ++ hy_argkey_close ++
+        hy_argvalue_open ++ "30" ++ hy_argvalue_close ++
+        hy_toolcall_close ++
+        hy_toolcall_open ++ "read" ++
+        hy_argkey_open ++ "path" ++ hy_argkey_close ++
+        hy_argvalue_open ++ "src/main.zig" ++ hy_argvalue_close ++
+        hy_toolcall_close ++
+        hy_toolcalls_close;
+
+    const res = try runChunked(allocator, .hy41, true, hy_start ++ "assistant" ++ hy_middle ++ hy_think_open, sample, 7);
+    defer freeChunked(allocator, res);
+    try std.testing.expectEqualStrings("plan", res.reasoning);
+    try std.testing.expectEqualStrings("Checking.\n", res.content);
+    try std.testing.expectEqual(@as(usize, 2), res.calls.len);
+    try std.testing.expectEqualStrings("bash", res.calls[0].name);
+    try std.testing.expectEqualStrings("{\"command\":\"uname -a\",\"timeout\":30}", res.calls[0].arguments);
+    try std.testing.expectEqualStrings("read", res.calls[1].name);
+    try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\"}", res.calls[1].arguments);
 }

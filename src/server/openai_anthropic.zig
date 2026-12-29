@@ -816,6 +816,11 @@ fn appendReasoningHistory(allocator: std.mem.Allocator, prompt: *std.ArrayList(u
             try prompt.appendSlice(allocator, text);
             try prompt.appendSlice(allocator, "</think>");
         },
+        .hy41 => {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_think_open);
+            try prompt.appendSlice(allocator, text);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_think_close);
+        },
         .muse_glimmer => {
             try prompt.appendSlice(allocator, "<|start|>assistant to=self<|message|>");
             try prompt.appendSlice(allocator, text);
@@ -1031,15 +1036,41 @@ fn appendChatTurnWithTools(
         try tool_calls_mod.appendToolResultClose(allocator, prompt, opts.template);
         return;
     }
+    if (opts.template == .hy41) {
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle);
+            if (reasoning_text) |rt| {
+                try appendReasoningHistory(allocator, prompt, .hy41, rt);
+            } else {
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_think_open ++ tool_calls_mod.hy_think_close);
+            }
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            if (tool_calls) |tc| try tool_calls_mod.appendToolCallHistory(allocator, prompt, .hy41, tc);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+        } else if (std.mem.eql(u8, role, "tool")) {
+            try tool_calls_mod.appendToolResultOpen(allocator, prompt, .hy41, tool_name);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try tool_calls_mod.appendToolResultClose(allocator, prompt, .hy41);
+        } else {
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "user" ++ tool_calls_mod.hy_middle);
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+        }
+        return;
+    }
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
         .chatml, .lfm3 => "<|im_start|>",
-        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41, .hy41 => unreachable,
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
         .chatml, .lfm3 => "<|im_end|>\n",
-        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41, .hy41 => unreachable,
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -1106,6 +1137,13 @@ fn appendChatAssistantPrefixOpts(
                 try prompt.appendSlice(allocator, if (et) "<｜Assistant｜><think>" else "<｜Assistant｜></think>");
             } else {
                 try prompt.appendSlice(allocator, "<｜Assistant｜><think>");
+            }
+        },
+        .hy41 => {
+            if (enable_thinking) |et| {
+                try prompt.appendSlice(allocator, if (et) tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open else tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open ++ tool_calls_mod.hy_think_close);
+            } else {
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open);
             }
         },
     }
@@ -1353,7 +1391,7 @@ pub fn parseApiRequestWithOpts(
                         mistral_thinking_disabled = true;
                     },
                 },
-                .chatml, .lfm3, .deepseek41 => {
+                .chatml, .lfm3, .deepseek41, .hy41 => {
                     if (enable_thinking_opt == null) {
                         enable_thinking_opt = (parsed_effort != .none and parsed_effort != .minimal);
                     }
@@ -1515,10 +1553,23 @@ pub fn parseApiRequestWithOpts(
                             try prompt.appendSlice(allocator, "<｜System｜>");
                             try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
                         },
+                        .hy41 => {
+                            const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                            try prompt.appendSlice(allocator, eff_str);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+                        },
                         else => unreachable,
                     }
                     tools_emitted = true;
                 }
+            } else if (template == .hy41 and !has_system_msg) {
+                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                try prompt.appendSlice(allocator, eff_str);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
             }
 
             if (root.get("messages")) |msgs_v| {
@@ -1565,6 +1616,20 @@ pub fn parseApiRequestWithOpts(
                                 if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
                                 try prompt.appendSlice(allocator, "\n\n");
                                 try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                                tools_emitted = true;
+                                first = false;
+                                continue;
+                            } else if (template == .hy41) {
+                                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                                try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                                if (m_obj.get("content")) |cv| {
+                                    try prompt.appendSlice(allocator, "\n\n");
+                                    try appendContentValue(allocator, cv, &prompt, &images, opts);
+                                }
+                                try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                                try prompt.appendSlice(allocator, eff_str);
+                                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
                                 tools_emitted = true;
                                 first = false;
                                 continue;
@@ -1717,10 +1782,23 @@ pub fn parseApiRequestWithOpts(
                             try prompt.appendSlice(allocator, "<｜System｜>");
                             try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
                         },
+                        .hy41 => {
+                            const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                            try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                            try prompt.appendSlice(allocator, eff_str);
+                            try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
+                        },
                         else => unreachable,
                     }
                     tools_emitted = true;
                 }
+            } else if (template == .hy41 and !has_system_msg) {
+                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                try prompt.appendSlice(allocator, eff_str);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
             }
             var first = true;
             for (msgs_slice) |msg_v| {
@@ -1745,6 +1823,20 @@ pub fn parseApiRequestWithOpts(
                         if (m_obj.get("content")) |cv| try appendContentValue(allocator, cv, &prompt, &images, opts);
                         try prompt.appendSlice(allocator, "\n\n");
                         try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
+                        tools_emitted = true;
+                        first = false;
+                        continue;
+                    } else if (template == .hy41) {
+                        const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                        try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                        try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                        if (m_obj.get("content")) |cv| {
+                            try prompt.appendSlice(allocator, "\n\n");
+                            try appendContentValue(allocator, cv, &prompt, &images, opts);
+                        }
+                        try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                        try prompt.appendSlice(allocator, eff_str);
+                        try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
                         tools_emitted = true;
                         first = false;
                         continue;
@@ -1830,6 +1922,17 @@ pub fn parseApiRequestWithOpts(
                         try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .deepseek41, tv, tool_choice_hint);
                     }
                 }
+            } else if (template == .hy41) {
+                const eff_str = if (enable_thinking_opt != null and !enable_thinking_opt.?) "no_think" else "high";
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle);
+                if (active_tools) |tv| {
+                    try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .hy41, tv, tool_choice_hint);
+                    if (sys_v != null) try prompt.appendSlice(allocator, "\n\n");
+                }
+                if (sys_v) |sv| try appendContentValue(allocator, sv, &prompt, &images, opts);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
+                try prompt.appendSlice(allocator, eff_str);
+                try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
             }
             var mistral_settings_emitted = false;
             if (root.get("messages")) |msgs_v| {
@@ -4002,7 +4105,7 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
         \\{"model":"m","stream":true,"thinking":{"type":"enabled"},"tools":[{"name":"bash","description":"Run shell","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"messages":[{"role":"user","content":"uname"},{"role":"assistant","content":[{"type":"thinking","thinking":"check os"},{"type":"tool_use","id":"tu1","name":"bash","input":{"command":"uname -a"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Linux"}]}]}
     ;
 
-    const templates = [_]ChatTemplate{ .mistral5, .chatml, .lfm3, .deepseek41, .muse_glimmer, .inkling2 };
+    const templates = [_]ChatTemplate{ .mistral5, .chatml, .lfm3, .deepseek41, .muse_glimmer, .inkling2, .hy41 };
     for (templates) |tpl| {
         var oai_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "m", tpl);
         defer oai_req.deinit();
@@ -4050,6 +4153,12 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|content_invoke_tool_json|>{\"args\":") != null);
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|message_tool|>bash<|content_text|>Linux<|end_message|>") != null);
                 try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, "<|message_model|>"));
+            },
+            .hy41 => {
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:high") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, tool_calls_mod.hy_toolcalls_open ++ tool_calls_mod.hy_toolcall_open ++ "bash") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, tool_calls_mod.hy_toolresponse_open ++ "Linux" ++ tool_calls_mod.hy_toolresponse_close) != null);
+                try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, tool_calls_mod.hy_start ++ "assistant" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_think_open));
             },
         }
     }
