@@ -1237,7 +1237,7 @@ pub const RadixTree = struct {
                 while (cur != vpage.NONE) {
                     const n = &self.nodes.items[cur];
                     const pb = self.nodePhysBlocks(cur)[0];
-                    if (n.alive and n.child_count == 0 and (pb == KvPagerMod.TAP_NONE or pool.ref_counts[pb] <= 1)) {
+                    if (n.alive and n.child_count == 0 and !n.spotlight_pinned and (pb == KvPagerMod.TAP_NONE or pool.ref_counts[pb] <= 1)) {
                         ev_id_opt = cur;
                         break;
                     }
@@ -1348,6 +1348,17 @@ pub const RadixTree = struct {
     ) usize {
         if (chunk_id == 0) return 0;
         if (self.isChunkMemberActive(pager, chunk_id, null)) return 0;
+        // Preflight: verify every alive child of a chunk member also belongs to `chunk_id`
+        // so bottom-up eviction cannot detach a leaf and then stall on an internal node.
+        for (self.nodes.items) |n| {
+            if (!n.alive) continue;
+            const pid = n.parent orelse continue;
+            if (pid >= self.nodes.items.len) continue;
+            const p = &self.nodes.items[pid];
+            if (p.alive and p.chunk_cohesive and p.chunk_id == chunk_id) {
+                if (!(n.chunk_cohesive and n.chunk_id == chunk_id)) return 0;
+            }
+        }
         const layers = self.trackedLayers();
         var evicted: usize = 0;
         while (true) {

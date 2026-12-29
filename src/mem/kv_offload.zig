@@ -459,12 +459,14 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             const src_tier: vpage.Tier = .ram;
             const src_slot: u32 = cur.host_dram_slot;
 
+            // Reject misses lacking either DMA base VA before touching ring state or residency.
+            if (hbm_base_va == 0 or host_base_va == 0) {
+                return error.NullBufferVa;
+            }
             // Validate alignment before scanning/advancing `ring_head` so rejected calls are side-effect free.
-            if (hbm_base_va != 0 and host_base_va != 0) {
-                const align_mask: u64 = @intCast(self.align_bytes - 1);
-                if ((hbm_base_va & align_mask) != 0 or (host_base_va & align_mask) != 0) {
-                    return error.InvalidAlignment;
-                }
+            const align_mask: u64 = @intCast(self.align_bytes - 1);
+            if ((hbm_base_va & align_mask) != 0 or (host_base_va & align_mask) != 0) {
+                return error.InvalidAlignment;
             }
 
             // Find next unpinned, clean rolling HBM ring slot starting from ring_head.
@@ -486,20 +488,17 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             }
             const slot_idx = victim_slot.?;
 
-            var sdma_seg: ?hal.SdmaCopySeg = null;
-            if (hbm_base_va != 0 and host_base_va != 0) {
-                const dst_off = std.math.mul(u64, slot_idx, self.page_bytes) catch return error.Overflow;
-                const src_off = std.math.mul(u64, src_slot, self.page_bytes) catch return error.Overflow;
-                const dst_va = std.math.add(u64, hbm_base_va, dst_off) catch return error.Overflow;
-                const src_va = std.math.add(u64, host_base_va, src_off) catch return error.Overflow;
-                _ = std.math.add(u64, dst_va, self.page_bytes) catch return error.Overflow;
-                _ = std.math.add(u64, src_va, self.page_bytes) catch return error.Overflow;
-                sdma_seg = .{
-                    .dst_va = dst_va,
-                    .src_va = src_va,
-                    .nbytes = self.page_bytes,
-                };
-            }
+            const dst_off = std.math.mul(u64, slot_idx, self.page_bytes) catch return error.Overflow;
+            const src_off = std.math.mul(u64, src_slot, self.page_bytes) catch return error.Overflow;
+            const dst_va = std.math.add(u64, hbm_base_va, dst_off) catch return error.Overflow;
+            const src_va = std.math.add(u64, host_base_va, src_off) catch return error.Overflow;
+            _ = std.math.add(u64, dst_va, self.page_bytes) catch return error.Overflow;
+            _ = std.math.add(u64, src_va, self.page_bytes) catch return error.Overflow;
+            const sdma_seg: hal.SdmaCopySeg = .{
+                .dst_va = dst_va,
+                .src_va = src_va,
+                .nbytes = self.page_bytes,
+            };
             self.ring_head = next_head;
 
             var evicted_logical: ?u32 = null;

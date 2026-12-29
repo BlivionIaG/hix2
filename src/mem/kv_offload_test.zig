@@ -595,8 +595,12 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     try ring.registerHostPage(2, 12, vpage.NONE);
     try ring.registerHostPage(3, vpage.NONE, 7); // SSD-only cold page
 
-    // Reject non-SDMA0 lane at transfer admission too.
+    // Reject non-SDMA0 lane, missing DMA base VAs, and unaligned VAs without mutating ring state.
     try std.testing.expectError(error.InvalidSdmaLane, ring.admitOrRecall(0, 0x100000, 0x200000, .prefetch));
+    try std.testing.expectError(error.NullBufferVa, ring.admitOrRecall(0, 0, 0x200000, .bulk));
+    try std.testing.expectError(error.NullBufferVa, ring.admitOrRecall(0, 0x100000, 0, .bulk));
+    try std.testing.expectEqual(@as(usize, 0), ring.hbmResidentCount());
+    try std.testing.expectEqual(vpage.Tier.ram, ring.lookupReverse(0).?.tier);
     try std.testing.expectError(error.InvalidAlignment, ring.admitOrRecall(0, 0x100080, 0x200000, .bulk));
 
     const r0 = try ring.admitOrRecall(0, 0x100000, 0x200000, .bulk);
@@ -1076,4 +1080,105 @@ test "Wave F4 regression: SpotlightPinHook excludes pinned spans from offload de
     try std.testing.expectEqual(@as(usize, 1), hook.unpinSpan(&tree, &.{pin_id}));
     try std.testing.expectEqual(@as(usize, 1), try tree.demoteLruToOffload(&pager, &store, 1));
     try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[pin_id].tier);
+}
+
+test "Wave F4 regression: evictUniformLru honors spotlight pins and evictSemanticChunk preflights external children" {
+    const allocator = std.testing.allocator;
+
+    // 1. evictUniformLru skips spotlight-pinned nodes even when ref_count == 1.
+    const PoolHarness = struct {
+        free: [4]u32 = .{ 3, 2, 1, 0 },
+        free_len: usize = 4,
+        refs: [4]u32 = @splat(0),
+
+        fn allocBlk(self: *@This()) u32 {
+            self.free_len -= 1;
+            const b = self.free[self.free_len];
+            self.refs[b] = 1;
+            return b;
+        }
+        fn release(ctx: *anyopaque, blk: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.refs[blk] > 0) self.refs[blk] -= 1;
+            if (self.refs[blk] == 0) {
+                self.free[self.free_len] = blk;
+                self.free_len += 1;
+            }
+        }
+        fn pool(self: *@This()) RadixMod.UniformBlockPool {
+            return .{ .ctx = self, .ref_counts = &self.refs, .releaseFn = release };
+        }
+    };
+
+    var h = PoolHarness{};
+    var utree = RadixMod.RadixTree.initWithLayers(allocator, &.{0});
+    defer utree.deinit();
+
+    var p_pin: [16]u32 = undefined;
+    var p_free: [16]u32 = undefined;
+    for (0..16) |i| {
+        p_pin[i] = @intCast(3100 + i);
+        p_free[i] = @intCast(3200 + i);
+    }
+    const b_pin = [_]u32{h.allocBlk()};
+    const b_free = [_]u32{h.allocBlk()};
+    const u_pin_id = (try utree.insertUniformBlocks(h.pool(), &b_pin, &p_pin, null)).?;
+    const u_free_id = (try utree.insertUniformBlocks(h.pool(), &b_free, &p_free, null)).?;
+    PoolHarness.release(&h, b_pin[0]);
+    PoolHarness.release(&h, b_free[0]);
+
+    var hook = RadixMod.SpotlightPinHook{};
+    try std.testing.expectEqual(@as(usize, 1), hook.pinSpan(&utree, &.{u_pin_id}));
+
+    // Requesting eviction of 2 leaves evicts only `u_free_id`, preserving `u_pin_id`.
+    try std.testing.expectEqual(@as(usize, 1), utree.evictUniformLru(h.pool(), 2, null, null));
+    try std.testing.expect(utree.nodes.items[u_pin_id].alive);
+    try std.testing.expect(!utree.nodes.items[u_free_id].alive);
+    try std.testing.expectEqual(@as(usize, 0), utree.clearUniformAll(h.pool()));
+    try std.testing.expectEqual(@as(usize, 1), hook.unpinSpan(&utree, &.{u_pin_id}));
+    try std.testing.expectEqual(@as(usize, 1), utree.clearUniformAll(h.pool()));
+    try std.testing.expectEqual(@as(usize, 4), h.free_len);
+
+    // 2. evictSemanticChunk preflights external children before detaching any member.
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 16, 256, 1, 16);
+    defer pager.deinit();
+    var ctree = RadixMod.RadixTree.initWithLayers(allocator, &.{0});
+    defer ctree.deinit();
+    defer _ = ctree.clearAll(&pager);
+
+    // Branching prompts share root block `n0`:
+    //   n0 -> leaf_a (chunk 21)
+    //   n0 -> ext_child (outside chunk 21)
+    var branch_a: [32]u32 = undefined;
+    var branch_b: [32]u32 = undefined;
+    for (0..32) |i| {
+        branch_a[i] = if (i < 16) @intCast(4100 + i) else @intCast(4200 + i);
+        branch_b[i] = if (i < 16) @intCast(4100 + i) else @intCast(4300 + i);
+    }
+    try pager.ensureRangeAllLayers(0, 0, 32);
+    const leaf_a = (try ctree.insertFromSeq(&pager, 0, &branch_a, null)).?;
+    const n0 = ctree.nodes.items[leaf_a].parent.?;
+    pager.freeSequence(0);
+
+    try pager.ensureRangeAllLayers(1, 0, 32);
+    const ext_child = (try ctree.insertFromSeq(&pager, 1, &branch_b, null)).?;
+    pager.freeSequence(1);
+
+    try ctree.markSemanticChunk(&.{ n0, leaf_a }, 21);
+    try std.testing.expectEqual(@as(usize, 2), ctree.chunkMemberCount(21));
+
+    // Must evict 0 nodes (not partial-evict `leaf_a` while `n0` has external child `ext_child`).
+    try std.testing.expectEqual(@as(usize, 0), ctree.evictSemanticChunk(&pager, null, 21, null));
+    try std.testing.expect(ctree.nodes.items[n0].alive);
+    try std.testing.expect(ctree.nodes.items[leaf_a].alive);
+    try std.testing.expect(ctree.nodes.items[ext_child].alive);
+    try std.testing.expectEqual(@as(usize, 2), ctree.chunkMemberCount(21));
+
+    // Promote `leaf_a` to protected so `evictLru(1)` deterministically pops `ext_child` from prob_tail.
+    _ = ctree.matchPrefix(&branch_a);
+    try std.testing.expectEqual(@as(usize, 1), ctree.evictLru(&pager, 1));
+    try std.testing.expect(!ctree.nodes.items[ext_child].alive);
+    try std.testing.expectEqual(@as(usize, 2), ctree.evictSemanticChunk(&pager, null, 21, null));
+    try std.testing.expectEqual(@as(usize, 16), pager.freeBlocksRemaining(0));
 }
