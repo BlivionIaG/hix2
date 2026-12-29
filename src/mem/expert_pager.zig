@@ -13,6 +13,7 @@ const vpage = @import("vpage.zig");
 const ssd_expert_store = @import("ssd_expert_store.zig");
 const nvme_pager = @import("nvme_pager.zig");
 const moe_prefetch_policy = @import("moe_prefetch_policy.zig");
+const cache_aware_router = @import("cache_aware_router.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const pcie_pacer = @import("../sched/pcie_pacer.zig");
 const numa_pool = @import("../hal/numa_pool.zig");
@@ -3786,14 +3787,30 @@ pub const MoeExpertPager = struct {
         return self.core.queueColdPrefetchCandidate(queue, cold_hits, layer_idx, eid, is_scan);
     }
 
-    /// Returns `true` only when there is no disk/SSD backing AND every expert in
-    /// every layer is actually resident and idle in VRAM.
+    /// Full-pager residency check (O(num_layers * num_experts)); intended for
+    /// initialization/diagnostics. Hot per-step paths use `areRoutedExpertsResident()`.
     pub fn isResidentFastPath(self: *const MoeExpertPager) bool {
         if (self.core.disk_fd != null or self.core.ssd_store != null) return false;
         for (0..self.core.num_layers) |l| {
             for (0..self.core.num_experts) |eid| {
                 if (!self.isExpertResidentInVram(l, @intCast(eid))) return false;
             }
+        }
+        return true;
+    }
+
+    /// Bounded O(routed_experts.len) check verifying that every routed expert
+    /// for `layer_idx` is currently resident and idle in VRAM (no disk/SSD backing).
+    pub fn areRoutedExpertsResident(
+        self: *const MoeExpertPager,
+        layer_idx: usize,
+        routed_experts: []const u32,
+    ) bool {
+        if (self.core.disk_fd != null or self.core.ssd_store != null) return false;
+        if (layer_idx >= self.core.num_layers) return false;
+        for (routed_experts) |eid| {
+            if (eid >= self.core.num_experts) return false;
+            if (!self.isExpertResidentInVram(layer_idx, eid)) return false;
         }
         return true;
     }
@@ -3861,11 +3878,15 @@ pub const MoeExpertPager = struct {
         out_promotions: []moe_prefetch_policy.PromotionDecision,
         out_cold: []moe_prefetch_policy.WaveFColdDispatch,
     ) moe_prefetch_policy.WaveFStepSummary {
-        if (self.isResidentFastPath()) {
+        if (self.areRoutedExpertsResident(input.layer, input.routed_experts)) {
+            const cacheless = (input.usable_vram_bytes > 0) and
+                cache_aware_router.shouldEnableCachelessMode(input.kv_used_bytes, input.usable_vram_bytes);
+            const phase_tag = moe_prefetch_policy.resolveTransportPhaseTag(.decode, cacheless, false);
+            syncTransportPhase(pacer_opt, arbiter_opt, phase_tag);
             return .{
                 .offload_phase = .decode,
-                .transport_phase_tag = moe_prefetch_policy.TRANSPORT_PHASE_PREFILL_BALANCED,
-                .cacheless_kv_mode = false,
+                .transport_phase_tag = phase_tag,
+                .cacheless_kv_mode = cacheless,
                 .promotions_planned = 0,
                 .cold_dispatches = 0,
                 .resident_hits = input.routed_experts.len,
@@ -3876,23 +3897,26 @@ pub const MoeExpertPager = struct {
         var eff_input = input;
         var host_res_buf: [hybrid_deque.DefaultHybridDeque.capacity]bool = undefined;
         var cpu_elig_buf: [hybrid_deque.DefaultHybridDeque.capacity]bool = undefined;
-        if (input.host_resident_mask == null and input.layer < self.core.num_layers) {
+        const need_host = (input.host_resident_mask == null);
+        const need_cpu = (input.cpu_eligible_mask == null);
+        if ((need_host or need_cpu) and input.layer < self.core.num_layers) {
             const n = @min(input.routed_experts.len, host_res_buf.len);
             for (0..n) |i| {
                 const eid = input.routed_experts[i];
                 if (eid >= self.core.num_experts) {
-                    host_res_buf[i] = false;
-                    cpu_elig_buf[i] = false;
-                } else {
-                    const has_ram = self.hasExpertHostRamSlab(input.layer, eid);
-                    host_res_buf[i] = has_ram;
-                    cpu_elig_buf[i] = has_ram and self.getExpertMeta(input.layer, eid).supportsCpuColdEval();
+                    if (need_host) host_res_buf[i] = false;
+                    if (need_cpu) cpu_elig_buf[i] = false;
+                    continue;
                 }
+                const has_ram = if (input.host_resident_mask) |hm|
+                    (if (i < hm.len) hm[i] else false)
+                else
+                    self.hasExpertHostRamSlab(input.layer, eid);
+                if (need_host) host_res_buf[i] = has_ram;
+                if (need_cpu) cpu_elig_buf[i] = has_ram and self.getExpertMeta(input.layer, eid).supportsCpuColdEval();
             }
-            eff_input.host_resident_mask = host_res_buf[0..n];
-            if (input.cpu_eligible_mask == null) {
-                eff_input.cpu_eligible_mask = cpu_elig_buf[0..n];
-            }
+            if (need_host) eff_input.host_resident_mask = host_res_buf[0..n];
+            if (need_cpu) eff_input.cpu_eligible_mask = cpu_elig_buf[0..n];
         }
 
         const summary = coord.evaluateStep(eff_input, out_promotions, out_cold);
@@ -7618,6 +7642,22 @@ test "Wave F-INT resident fast path performs zero allocations and zero drift" {
     try std.testing.expectEqual(@as(usize, 0), summary.promotions_planned);
     try std.testing.expectEqual(@as(usize, 0), summary.cold_dispatches);
     try std.testing.expectEqual(before_calls, coord.ctrl.snapshotTelemetry().decode_calls);
+
+    // Resident fast path still propagates KV urgency to pacer and arbiter when KV >= 85%.
+    var pacer = try pcie_pacer.PciePacerType(2, 4).init(.{}, &.{});
+    var arbiter = vram_arbiter.SdmaPriorityArbiter{};
+    const kv_summary = pager.evaluateWaveFStep(&coord, .{
+        .layer = 0,
+        .step_id = 2,
+        .routed_experts = &.{ 0, 1, 2, 3 },
+        .kv_used_bytes = 54 * 1024 * 1024,
+        .usable_vram_bytes = 60 * 1024 * 1024,
+    }, &pacer, &arbiter, &promos, &colds);
+    try std.testing.expect(kv_summary.cacheless_kv_mode);
+    try std.testing.expectEqual(moe_prefetch_policy.TRANSPORT_PHASE_DECODE_KV_URGENT, kv_summary.transport_phase_tag);
+    try std.testing.expectEqual(pcie_pacer.WorkloadPhase.decode_kv_urgent, pacer.workloadPhase());
+    try std.testing.expectEqual(vram_arbiter.WorkloadPhase.decode_kv_urgent, arbiter.workload_phase);
+    try std.testing.expectEqual(before_calls, coord.ctrl.snapshotTelemetry().decode_calls);
 }
 
 test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDowngradePolicy, and HybridDeque" {
@@ -7717,11 +7757,13 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     try std.testing.expectEqual(@as(usize, 0), pf_sum.promotions_planned);
 
     // Decode with >=85% KV -> decode_kv_urgent on both pacer and arbiter.
+    // Supply host_resident_mask without cpu_eligible_mask; rot_out=128 expert 6 must stay off CPU tail.
     _ = coord.handoffPhase(false, 0, 1, true, true, 54 * 1024 * 1024, 60 * 1024 * 1024);
     const kv_sum = pager.evaluateWaveFStep(&coord, .{
         .layer = 0,
         .step_id = 2,
         .routed_experts = &.{ 0, 6 },
+        .host_resident_mask = &.{ true, true },
         .kv_used_bytes = 54 * 1024 * 1024,
         .usable_vram_bytes = 60 * 1024 * 1024,
     }, &pacer, &arbiter, &promos, &colds);
@@ -7729,6 +7771,8 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     try std.testing.expectEqual(pcie_pacer.WorkloadPhase.decode_kv_urgent, pacer.workloadPhase());
     try std.testing.expectEqual(vram_arbiter.WorkloadPhase.decode_kv_urgent, arbiter.workload_phase);
     try std.testing.expectEqual(@as(usize, 0), kv_sum.promotions_planned);
+    try std.testing.expectEqual(@as(usize, 1), coord.cold_deque.count());
+    try std.testing.expect(coord.cold_deque.tryClaimTail() == null);
 
     // Decode under normal KV with unpromoted cold expert -> decode_moe_urgent on both.
     const moe_sum = pager.evaluateWaveFStep(&coord, .{
