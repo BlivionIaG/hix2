@@ -207,10 +207,10 @@ struct GdnRecSmem {
     union {
         alignas(16) float s_tile[16][128];
         struct {
-            alignas(16) float s_q[8][128];
-            alignas(16) float s_k[8][128];
-            alignas(16) float s_v[8][16];
-            alignas(8) float2 s_db[8];
+            alignas(16) float s_q[4][128];
+            alignas(16) float s_k[4][128];
+            alignas(16) float s_v[4][16];
+            alignas(8) float2 s_db[4];
         };
     };
 };
@@ -360,20 +360,16 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
             expf(neg_exp_a_log * sp), 1.0f / (1.0f + expf(-bv)));
     };
 
-    for (uint32_t t0 = 0u; t0 < m_tokens; t0 += 8u) {
+    for (uint32_t t0 = 0u; t0 < m_tokens; t0 += 4u) {
         const uint32_t rem = m_tokens - t0;
-        const uint32_t u_cnt = (rem < 8u) ? rem : 8u;
+        const uint32_t u_cnt = (rem < 4u) ? rem : 4u;
         const uint32_t tw0 = t0 + static_cast<uint32_t>(wave);
-        const uint32_t tw1 = t0 + 4u + static_cast<uint32_t>(wave);
         const bool has0 = (tw0 < m_tokens);
-        const bool has1 = (rem > 4u) && (tw1 < m_tokens);
 
         uint2 q0_u2 = make_uint2(0u, 0u), k0_u2 = make_uint2(0u, 0u);
-        uint2 q1_u2 = make_uint2(0u, 0u), k1_u2 = make_uint2(0u, 0u);
-        uint16_t v0_h = 0u, v1_h = 0u;
-        uint16_t a0_h = 0u, b0_h = 0u, a1_h = 0u, b1_h = 0u;
+        uint16_t v0_h = 0u;
+        uint16_t a0_h = 0u, b0_h = 0u;
 
-        // Issue global loads for both token halves back-to-back before normalizing into LDS.
         if (has0) {
             G_CPTR(uint16_t) qkv_row0 = qkv_base + static_cast<uint64_t>(tw0) * qkv_stride;
             q0_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row0 + hk * 128u + d0);
@@ -386,26 +382,10 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
                 b0_h = b_base[static_cast<uint64_t>(tw0) * num_v_heads + hv];
             }
         }
-        if (has1) {
-            G_CPTR(uint16_t) qkv_row1 = qkv_base + static_cast<uint64_t>(tw1) * qkv_stride;
-            q1_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row1 + hk * 128u + d0);
-            k1_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row1 + k_off + hk * 128u + d0);
-            if (static_cast<uint32_t>(lane) < tile_rows) {
-                v1_h = qkv_row1[v_off + hv * 128u + j_base + static_cast<uint32_t>(lane)];
-            }
-            if (lane == 0) {
-                a1_h = a_base[static_cast<uint64_t>(tw1) * num_v_heads + hv];
-                b1_h = b_base[static_cast<uint64_t>(tw1) * num_v_heads + hv];
-            }
-        }
 
         if (has0) {
             store_qk_v_token(static_cast<uint32_t>(wave), q0_u2, k0_u2, v0_h);
             if (lane == 0) store_ab_packed(static_cast<uint32_t>(wave), a0_h, b0_h);
-        }
-        if (has1) {
-            store_qk_v_token(4u + static_cast<uint32_t>(wave), q1_u2, k1_u2, v1_h);
-            if (lane == 0) store_ab_packed(4u + static_cast<uint32_t>(wave), a1_h, b1_h);
         }
         __syncthreads();
 
@@ -472,7 +452,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
                 y_ptr += y_stride;
             }
         }
-        if (t0 + 8u < m_tokens) __syncthreads();
+        if (t0 + 4u < m_tokens) __syncthreads();
     }
 
     if constexpr (!Banked) {
@@ -1082,11 +1062,11 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             uint32_t s_qh2[BT][64];
             uint32_t s_kh2[BT][64];
         } qk;
-        float s_f32[BT][132];
+        float s_f32[BT][BT == 32u ? 128u : 132u];
     };
     alignas(16) __shared__ PrepWorkSmem smem;
-    alignas(16) __shared__ float s_m[BT][36];
-    alignas(16) __shared__ float s_p[BT][36];
+    alignas(16) __shared__ float s_m[BT][BT == 32u ? 32u : 36u];
+    alignas(16) __shared__ float s_p[BT][BT == 32u ? 32u : 36u];
     __shared__ float s_g[BT];
     __shared__ float s_beta[BT];
     __shared__ float s_bexp[BT];
@@ -1987,16 +1967,16 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         float s_init[16][128];
         struct {
             union {
-                uint32_t s_w_h2[BT][BT == 16u ? 68u : 76u];
-                uint16_t s_kend_h[BT][BT == 16u ? 136u : 152u];
+                uint32_t s_w_h2[BT][BT == 16u ? 68u : 64u];
+                uint16_t s_kend_h[BT][BT == 16u ? 136u : 128u];
             };
-            uint32_t s_qeff_h2[BT][BT == 16u ? 68u : 76u];
+            uint32_t s_qeff_h2[BT][BT == 16u ? 68u : 64u];
         };
     };
     alignas(16) __shared__ ScanSmem smem;
-    alignas(16) __shared__ uint32_t s_state_h2[16][BT == 16u ? 68u : 72u];
+    alignas(16) __shared__ uint32_t s_state_h2[16][BT == 16u ? 68u : 64u];
     alignas(16) __shared__ float s_uv_t[16][BT + 4u];
-    alignas(16) __shared__ float s_oi[BT][20];
+    alignas(16) __shared__ float s_oi[BT][BT == 16u ? 20u : 16u];
     alignas(16) __shared__ float s_ksc[BT];
     __shared__ float s_red[4];
 
@@ -2243,68 +2223,51 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
                     }
                 }
             } else {
-                float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                // Fused U_v -= W @ S^T and Y = O_intra + Q_eff @ S^T sharing s_state_h2 loads
+                float accW0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float accW1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float accQ0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float accQ1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 #pragma nounroll
                 for (uint32_t p = 0u; p < 8u; ++p) {
                     const uint32_t kw = p * 8u + k_half * 4u;
-                    const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t0][kw]);
-                    const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t1][kw]);
-                    #pragma unroll
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        const uint32_t jr = j_grp + r * 4u;
-                        const uint4 sr = *reinterpret_cast<const uint4*>(&s_state_h2[jr][kw]);
-                        acc0[r] = hix2_dot2_u32(w0.x, sr.x, acc0[r]);
-                        acc0[r] = hix2_dot2_u32(w0.y, sr.y, acc0[r]);
-                        acc0[r] = hix2_dot2_u32(w0.z, sr.z, acc0[r]);
-                        acc0[r] = hix2_dot2_u32(w0.w, sr.w, acc0[r]);
-                        acc1[r] = hix2_dot2_u32(w1.x, sr.x, acc1[r]);
-                        acc1[r] = hix2_dot2_u32(w1.y, sr.y, acc1[r]);
-                        acc1[r] = hix2_dot2_u32(w1.z, sr.z, acc1[r]);
-                        acc1[r] = hix2_dot2_u32(w1.w, sr.w, acc1[r]);
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
+                    const uint4 sr0 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp][kw]);
+                    const uint4 sr1 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + 4u][kw]);
+                    const uint4 sr2 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + 8u][kw]);
+                    const uint4 sr3 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + 12u][kw]);
+                    uint4 m0 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t0][kw]);
+                    uint4 m1 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t1][kw]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr0, accW0[0], m1, sr0, accW1[0]);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr1, accW0[1], m1, sr1, accW1[1]);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr2, accW0[2], m1, sr2, accW1[2]);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr3, accW0[3], m1, sr3, accW1[3]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    m0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
+                    m1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr0, accQ0[0], m1, sr0, accQ1[0]);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr1, accQ0[1], m1, sr1, accQ1[1]);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr2, accQ0[2], m1, sr2, accQ1[2]);
+                    hix2_kir::kir_dot_u4_pair_f16(m0, sr3, accQ0[3], m1, sr3, accQ1[3]);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
                 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    acc0[r] += hix2_shfl_xor_f32<1>(acc0[r]);
-                    acc1[r] += hix2_shfl_xor_f32<1>(acc1[r]);
+                    accW0[r] += hix2_shfl_xor_f32<1>(accW0[r]);
+                    accW1[r] += hix2_shfl_xor_f32<1>(accW1[r]);
+                    accQ0[r] += hix2_shfl_xor_f32<1>(accQ0[r]);
+                    accQ1[r] += hix2_shfl_xor_f32<1>(accQ1[r]);
                     const uint32_t jr = j_grp + r * 4u;
                     if (k_half == 0u && jr < tile_rows) {
-                        if (t0 < c_len) s_uv_t[jr][t0] -= acc0[r] * inv_s_scale;
-                        if (t1 < c_len) s_uv_t[jr][t1] -= acc1[r] * inv_s_scale;
-                    }
-                }
-                float qacc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float qacc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma nounroll
-                for (uint32_t p = 0u; p < 8u; ++p) {
-                    const uint32_t kw = p * 8u + k_half * 4u;
-                    const uint4 q0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
-                    const uint4 q1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
-                    #pragma unroll
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        const uint32_t jr = j_grp + r * 4u;
-                        const uint4 sr = *reinterpret_cast<const uint4*>(&s_state_h2[jr][kw]);
-                        qacc0[r] = hix2_dot2_u32(q0.x, sr.x, qacc0[r]);
-                        qacc0[r] = hix2_dot2_u32(q0.y, sr.y, qacc0[r]);
-                        qacc0[r] = hix2_dot2_u32(q0.z, sr.z, qacc0[r]);
-                        qacc0[r] = hix2_dot2_u32(q0.w, sr.w, qacc0[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.x, sr.x, qacc1[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.y, sr.y, qacc1[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.z, sr.z, qacc1[r]);
-                        qacc1[r] = hix2_dot2_u32(q1.w, sr.w, qacc1[r]);
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
-                }
-                #pragma unroll
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    qacc0[r] += hix2_shfl_xor_f32<1>(qacc0[r]);
-                    qacc1[r] += hix2_shfl_xor_f32<1>(qacc1[r]);
-                    const uint32_t jr = j_grp + r * 4u;
-                    if (k_half == 0u && jr < tile_rows) {
-                        if (t0 < c_len) s_oi[t0][jr] += qacc0[r] * inv_s_scale;
-                        if (t1 < c_len) s_oi[t1][jr] += qacc1[r] * inv_s_scale;
+                        if (t0 < c_len) {
+                            s_uv_t[jr][t0] -= accW0[r] * inv_s_scale;
+                            s_oi[t0][jr] += accQ0[r] * inv_s_scale;
+                        }
+                        if (t1 < c_len) {
+                            s_uv_t[jr][t1] -= accW1[r] * inv_s_scale;
+                            s_oi[t1][jr] += accQ1[r] * inv_s_scale;
+                        }
                     }
                 }
             }
