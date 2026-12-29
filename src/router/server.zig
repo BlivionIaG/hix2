@@ -51,7 +51,7 @@ fn defaultCaps() pd_registry.WorkerCapabilities {
 
 fn defaultHealth() pd_registry.WorkerHealth {
     return .{
-        .healthy = true,
+        .healthy = false,
         .active_seqs = 0,
         .queued_prefill_tokens = 0,
         .free_kv_bytes = std.math.maxInt(u64) / 2,
@@ -476,7 +476,12 @@ pub const RouterServer = struct {
     };
 
     /// Runs the accept loop until `stop_flag` becomes `true`.
+    /// Performs a synchronous initial health poll before accepting traffic whenever
+    /// background health polling is enabled so early requests never hit unpolled workers.
     pub fn run(self: *RouterServer, stop_flag: *std.atomic.Value(bool)) !void {
+        if (self.cfg.health_poll_interval_ms > 0) {
+            self.pollAllWorkersOnce();
+        }
         var poller_ctx = HealthPollerCtx{ .server = self, .stop_flag = stop_flag };
         const poller_thr: ?std.Thread = if (self.cfg.health_poll_interval_ms > 0)
             try std.Thread.spawn(.{}, HealthPollerCtx.run, .{&poller_ctx})
@@ -577,6 +582,7 @@ pub const RouterServer = struct {
         }
         if (std.mem.eql(u8, path, "/v1/chat/completions") or
             std.mem.eql(u8, path, "/v1/completions") or
+            std.mem.eql(u8, path, "/v1/responses") or
             std.mem.eql(u8, path, "/v1/messages"))
         {
             if (!std.mem.eql(u8, req.parsed.method, "POST")) {
@@ -709,6 +715,7 @@ pub const RouterServer = struct {
         }
         return .{
             .prompt_tokens = hints.estimated_prompt_tokens,
+            .max_output_tokens = hints.max_output_tokens,
             .estimated_kv_bytes = 0,
             .requires_vision = hints.requires_vision,
             .prompt_cache_key_hash = hints.prompt_cache_key_hash,
@@ -1285,16 +1292,21 @@ test "RouterServer unified pool, warm affinity, /health, /v1/models, and /v1/hix
     try std.testing.expectEqual(@as(u16, 200), r1.status);
     try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"worker\":\"w1\"") != null);
 
-    // Follow-up Anthropic /v1/messages with same cache key stays pinned locally on w1.
+    // Follow-up Anthropic /v1/messages and OpenAI /v1/responses with same cache key stay pinned locally on w1.
     const r2 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/messages", "{\"prompt_cache_key\":\"sess-A\",\"messages\":[{\"role\":\"user\",\"content\":\"follow up\"}]}");
     defer alloc.free(r2.body);
     try std.testing.expectEqual(@as(u16, 200), r2.status);
     try std.testing.expect(std.mem.indexOf(u8, r2.body, "\"worker\":\"w1\"") != null);
 
+    const r3 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/responses", "{\"prompt_cache_key\":\"sess-A\",\"input\":\"responses turn\"}");
+    defer alloc.free(r3.body);
+    try std.testing.expectEqual(@as(u16, 200), r3.status);
+    try std.testing.expect(std.mem.indexOf(u8, r3.body, "\"worker\":\"w1\"") != null);
+
     const stats = try loopbackHttpGet(alloc, io, srv.bound_port, "/v1/hix2/router_stats");
     defer alloc.free(stats);
-    try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_local\":2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_warm_affinity\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_local\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_warm_affinity\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_disaggregated\":0") != null);
 }
 

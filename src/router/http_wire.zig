@@ -230,11 +230,15 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// Default completion token budget matching `openai_anthropic.zig:DEFAULT_API_MAX_TOKENS`.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
+
 pub const PromptHints = struct {
     stream: bool = false,
     prompt_cache_key_hash: ?u64 = null,
     prefix_hash: ?u64 = null,
     estimated_prompt_tokens: u64 = 1,
+    max_output_tokens: u64 = DEFAULT_MAX_OUTPUT_TOKENS,
     requires_vision: bool = false,
 };
 
@@ -296,6 +300,20 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     if (root.get("prompt_cache_key")) |kv| {
         if (kv == .string and kv.string.len > 0) {
             hints.prompt_cache_key_hash = std.hash.Wyhash.hash(0, kv.string);
+        }
+    }
+
+    if (root.get("max_output_tokens") orelse root.get("max_completion_tokens") orelse root.get("max_tokens")) |mv| {
+        switch (mv) {
+            .integer => |i| {
+                if (i >= 0) hints.max_output_tokens = @intCast(i);
+            },
+            .number_string => |s| {
+                if (std.fmt.parseInt(u64, s, 10)) |v| {
+                    hints.max_output_tokens = v;
+                } else |_| {}
+            },
+            else => {},
         }
     }
 
@@ -464,7 +482,14 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expect(h.prefix_hash != null);
     try std.testing.expect(h.estimated_prompt_tokens >= 4);
 
-    const tok_body = "{\"prompt_token_ids\":[1,2,3,4,5,6,7,8]}";
+    const tok_body = "{\"prompt_token_ids\":[1,2,3,4,5,6,7,8],\"max_output_tokens\":2048}";
     const h2 = extractPromptHints(alloc, tok_body);
     try std.testing.expectEqual(@as(u64, 8), h2.estimated_prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 2048), h2.max_output_tokens);
+    try std.testing.expectEqual(DEFAULT_MAX_OUTPUT_TOKENS, h.max_output_tokens);
+
+    const h3 = extractPromptHints(alloc, "{\"max_completion_tokens\":512}");
+    try std.testing.expectEqual(@as(u64, 512), h3.max_output_tokens);
+    const h4 = extractPromptHints(alloc, "{\"max_tokens\":256}");
+    try std.testing.expectEqual(@as(u64, 256), h4.max_output_tokens);
 }
