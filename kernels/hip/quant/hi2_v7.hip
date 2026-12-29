@@ -1694,7 +1694,7 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
 
 // Specialized p3tri + plain8 split-K4 unrot128 GEMV (rot_out == 128, no exp_u4).
 // Cuts VGPRs 79/81 -> 63/64 and LDS 4096 -> 2048 B (2 CTAs/WGP = 64 waves/WGP on RDNA1/2).
-extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri(
+extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri(
     Hix2Qwen4Hi2V7MoeGemvArgs args) {
     const uint32_t blk_r = blockIdx.x;
     const uint32_t pid = blockIdx.y;
