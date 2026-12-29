@@ -133,6 +133,7 @@ void hix2_qwen4_router_logits_f32(Hix2Qwen4RouterLogitsArgs args) {
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     if (can_v4) {
+        constexpr uint32_t kRouterSlc = hix2_kir::kTargetArch.has_mall() ? 1u : 0u;
         G_CPTR(uint4) gw4 = reinterpret_cast<G_CPTR(uint4)>(args.gate_w_va) + static_cast<uint64_t>(e) * h_v4;
         G_CPTR(uint4) x0 = reinterpret_cast<G_CPTR(uint4)>(args.x_va) + static_cast<uint64_t>(m_base) * h_v4;
         G_CPTR(uint4) x1 = x0 + ((n_m > 1u) ? 1ull * h_v4 : 0ull);
@@ -141,10 +142,10 @@ void hix2_qwen4_router_logits_f32(Hix2Qwen4RouterLogitsArgs args) {
         if (n_m == 1u) {
             uint32_t v = lane;
             for (; v + 96u < h_v4; v += 128u) {
-                const uint4 g0 = hix2_load_uint4_slc(&gw4[v], 1u);
-                const uint4 g1 = hix2_load_uint4_slc(&gw4[v + 32u], 1u);
-                const uint4 g2 = hix2_load_uint4_slc(&gw4[v + 64u], 1u);
-                const uint4 g3 = hix2_load_uint4_slc(&gw4[v + 96u], 1u);
+                const uint4 g0 = hix2_load_uint4_slc(&gw4[v], kRouterSlc);
+                const uint4 g1 = hix2_load_uint4_slc(&gw4[v + 32u], kRouterSlc);
+                const uint4 g2 = hix2_load_uint4_slc(&gw4[v + 64u], kRouterSlc);
+                const uint4 g3 = hix2_load_uint4_slc(&gw4[v + 96u], kRouterSlc);
                 const uint4 q0 = x0[v];
                 const uint4 q1 = x0[v + 32u];
                 const uint4 q2 = x0[v + 64u];
@@ -167,7 +168,7 @@ void hix2_qwen4_router_logits_f32(Hix2Qwen4RouterLogitsArgs args) {
                 acc[0] = hix2_dot2_u32(q3.w, g3.w, acc[0]);
             }
             for (; v < h_v4; v += 32u) {
-                const uint4 gq = hix2_load_uint4_slc(&gw4[v], 1u);
+                const uint4 gq = hix2_load_uint4_slc(&gw4[v], kRouterSlc);
                 const uint4 xq = x0[v];
                 acc[0] = hix2_dot2_u32(xq.x, gq.x, acc[0]);
                 acc[0] = hix2_dot2_u32(xq.y, gq.y, acc[0]);
@@ -176,7 +177,7 @@ void hix2_qwen4_router_logits_f32(Hix2Qwen4RouterLogitsArgs args) {
             }
         } else {
         for (uint32_t v = lane; v < h_v4; v += 32u) {
-            const uint4 gq = hix2_load_uint4_slc(&gw4[v], 1u);
+            const uint4 gq = hix2_load_uint4_slc(&gw4[v], kRouterSlc);
             {
                 const uint4 xq = x0[v];
                 acc[0] = hix2_dot2_u32(xq.x, gq.x, acc[0]);
