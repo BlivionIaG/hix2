@@ -1534,6 +1534,10 @@ pub const DeepSeek41SteerRuntime = struct {
         return self.plan.enabled and layer < self.plan.layer_active.len and self.plan.layer_active[layer];
     }
 
+    pub fn activeForAlpha(self: *const DeepSeek41SteerRuntime, alpha: f32) bool {
+        return self.plan.enabled and (alpha != 0.0 or self.plan.mode.isV5());
+    }
+
     pub fn cacheSalt(self: *const DeepSeek41SteerRuntime, req_alpha: ?f32, req_layer_mask: ?[2]u64) u128 {
         return self.ranks[0].cacheSalt(req_alpha, req_layer_mask);
     }
@@ -1703,6 +1707,10 @@ pub const DeepSeek41ActProgRuntime = struct {
 
     pub fn isLayerActive(self: *const DeepSeek41ActProgRuntime, layer: usize) bool {
         return layer < self.layer_active.len and self.layer_active[layer];
+    }
+
+    pub fn activeForAlpha(self: *const DeepSeek41ActProgRuntime, alpha: f32) bool {
+        return alpha != 0.0 or (self.ranks[0].flags & abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) != 0;
     }
 
     pub fn cacheSalt(self: *const DeepSeek41ActProgRuntime, req_alpha: ?f32) u128 {
@@ -6458,51 +6466,82 @@ pub const Runner = struct {
         self.act_prog = ap;
     }
 
-    fn prepareSteerUniform(self: *Runner, m_tokens: u32, req_alpha: ?f32) !SteerStepCtx {
+    fn anyNonZeroAlpha(alphas: []const f32) bool {
+        for (alphas) |a| {
+            if (a != 0.0) return true;
+        }
+        return false;
+    }
+
+    fn anyNonZeroOptAlpha(alphas: []const ?f32, default_alpha: f32) bool {
+        for (alphas) |a_opt| {
+            if ((a_opt orelse default_alpha) != 0.0) return true;
+        }
+        return false;
+    }
+
+    fn prepareSteerUniform(self: *Runner, m_tokens: u32, req_alpha: ?f32, allow_skip_zero: bool) !SteerStepCtx {
         if (self.steer == null and self.act_prog == null) return .{};
-        var ctx = SteerStepCtx{ .active = true };
+        var ctx = SteerStepCtx{};
         if (self.steer) |*st| {
-            ctx.glp_active = true;
-            ctx.glp_hook = st.plan.hook_point;
-            try st.prepareStepUniform(m_tokens, req_alpha, &ctx.glp_ctxs);
+            const eff_a = req_alpha orelse st.default_alpha;
+            if (st.plan.enabled and (!allow_skip_zero or st.activeForAlpha(eff_a))) {
+                ctx.glp_active = true;
+                ctx.glp_hook = st.plan.hook_point;
+                try st.prepareStepUniform(m_tokens, req_alpha, &ctx.glp_ctxs);
+            }
         }
         if (self.act_prog) |*ap| {
-            ctx.act_prog_active = true;
-            ctx.act_prog_hook = ap.hook_point;
-            try ap.prepareStepUniform(m_tokens, req_alpha, &ctx.act_prog_ctxs);
+            const eff_a = req_alpha orelse ap.default_alpha;
+            if (!allow_skip_zero or ap.activeForAlpha(eff_a)) {
+                ctx.act_prog_active = true;
+                ctx.act_prog_hook = ap.hook_point;
+                try ap.prepareStepUniform(m_tokens, req_alpha, &ctx.act_prog_ctxs);
+            }
         }
+        ctx.active = ctx.glp_active or ctx.act_prog_active;
         return ctx;
     }
 
     fn prepareSteerSlices(self: *Runner, tok_alphas: []const f32) !SteerStepCtx {
         if (self.steer == null and self.act_prog == null) return .{};
-        var ctx = SteerStepCtx{ .active = true };
+        var ctx = SteerStepCtx{};
         if (self.steer) |*st| {
-            ctx.glp_active = true;
-            ctx.glp_hook = st.plan.hook_point;
-            try st.prepareStepSlices(tok_alphas, &ctx.glp_ctxs);
+            if (st.plan.enabled and (st.plan.mode.isV5() or anyNonZeroAlpha(tok_alphas))) {
+                ctx.glp_active = true;
+                ctx.glp_hook = st.plan.hook_point;
+                try st.prepareStepSlices(tok_alphas, &ctx.glp_ctxs);
+            }
         }
         if (self.act_prog) |*ap| {
-            ctx.act_prog_active = true;
-            ctx.act_prog_hook = ap.hook_point;
-            try ap.prepareStepSlices(tok_alphas, &ctx.act_prog_ctxs);
+            if ((ap.ranks[0].flags & abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) != 0 or anyNonZeroAlpha(tok_alphas)) {
+                ctx.act_prog_active = true;
+                ctx.act_prog_hook = ap.hook_point;
+                try ap.prepareStepSlices(tok_alphas, &ctx.act_prog_ctxs);
+            }
         }
+        ctx.active = ctx.glp_active or ctx.act_prog_active;
         return ctx;
     }
 
     fn prepareSteerOptSlices(self: *Runner, tok_alphas: []const ?f32) !SteerStepCtx {
         if (self.steer == null and self.act_prog == null) return .{};
-        var ctx = SteerStepCtx{ .active = true };
+        var ctx = SteerStepCtx{};
         if (self.steer) |*st| {
-            ctx.glp_active = true;
-            ctx.glp_hook = st.plan.hook_point;
-            try st.prepareStepOptSlices(tok_alphas, &ctx.glp_ctxs);
+            if (st.plan.enabled and (st.plan.mode.isV5() or anyNonZeroOptAlpha(tok_alphas, st.default_alpha))) {
+                ctx.glp_active = true;
+                ctx.glp_hook = st.plan.hook_point;
+                try st.prepareStepOptSlices(tok_alphas, &ctx.glp_ctxs);
+            }
         }
         if (self.act_prog) |*ap| {
-            ctx.act_prog_active = true;
-            ctx.act_prog_hook = ap.hook_point;
-            try ap.prepareStepOptSlices(tok_alphas, &ctx.act_prog_ctxs);
+            if ((ap.ranks[0].flags & abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA) != 0 or anyNonZeroOptAlpha(tok_alphas, ap.default_alpha)) {
+                ctx.act_prog_active = true;
+                ctx.act_prog_hook = ap.hook_point;
+                try ap.prepareStepOptSlices(tok_alphas, &ctx.act_prog_ctxs);
+            }
         }
+        ctx.active = ctx.glp_active or ctx.act_prog_active;
         return ctx;
     }
 
@@ -9946,7 +9985,7 @@ pub const Runner = struct {
             }
         }
 
-        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha);
+        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, !use_graph);
 
         if (use_graph) {
             const gs = self.getOrInitKvGraphSet(kv);
@@ -10072,7 +10111,7 @@ pub const Runner = struct {
         const steer_ctx = if (tok_alphas) |ta|
             try self.prepareSteerSlices(ta)
         else
-            try self.prepareSteerUniform(@intCast(tokens.len), null);
+            try self.prepareSteerUniform(@intCast(tokens.len), null, true);
         return self.forwardBatchStepWithSteerCtx(slots, tokens, out_greedy, capture_dspark_taps, steer_ctx);
     }
 
@@ -10101,7 +10140,7 @@ pub const Runner = struct {
         const steer_ctx = if (tok_alphas) |ta|
             try self.prepareSteerOptSlices(ta)
         else
-            try self.prepareSteerUniform(@intCast(tokens.len), null);
+            try self.prepareSteerUniform(@intCast(tokens.len), null, true);
         return self.forwardBatchStepWithSteerCtx(slots, tokens, out_greedy, capture_dspark_taps, steer_ctx);
     }
 
@@ -10235,7 +10274,7 @@ pub const Runner = struct {
                 return;
             }
         }
-        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha);
+        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, !use_graph);
         if (use_graph) {
             const vgs = self.getOrInitKvVerifyGraphSet(kv);
             const dg = &vgs.by_m[tokens.len][start_pos & 1];
@@ -12047,4 +12086,83 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     try std.testing.expect(!dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
     dis_steer_opt.?.plan.enabled = true;
     try std.testing.expect(dis_ctx.wantsFfnHook(&dis_steer_opt, &no_ap_opt, 1));
+
+    // 7. Zero effective alpha skips steering & fused-path suppression for non-v5 GLP and ASP without ALLOW_ZERO_ALPHA
+    //    on eager steps, while graph capture/replay (allow_skip_zero=false) keeps hooks armed for dynamic alpha replays.
+    dis_steer_opt.?.plan.mode = .project;
+    try std.testing.expect(!dis_steer_opt.?.activeForAlpha(0.0));
+    try std.testing.expect(dis_steer_opt.?.activeForAlpha(1.0));
+    dis_steer_opt.?.plan.mode = .basis; // v5
+    try std.testing.expect(dis_steer_opt.?.activeForAlpha(0.0));
+    dis_steer_opt.?.plan.mode = .project;
+    var ap_mock: DeepSeek41ActProgRuntime = undefined;
+    ap_mock.ranks[0].flags = 0;
+    try std.testing.expect(!ap_mock.activeForAlpha(0.0));
+    try std.testing.expect(ap_mock.activeForAlpha(0.5));
+    ap_mock.ranks[0].flags = abi.HIX2_ACT_PROG_ARG_FLAG_ALLOW_ZERO_ALPHA;
+    try std.testing.expect(ap_mock.activeForAlpha(0.0));
+    // Verify prepareSteerUniform(allow_skip_zero=true) skips non-v5 alpha=0.0 completely.
+    var z_dirs = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    var z_scales = [_]f32{1.0};
+    var z_active = [_]bool{true};
+    var z_plan = glp.SteeringPlan{
+        .allocator = alloc,
+        .spec_version = 4,
+        .mode = .project,
+        .hook_point = .ffn_out_pre_residual,
+        .clamp = .none,
+        .stream_conv = .single,
+        .derived_at = null,
+        .content_sha256 = null,
+        .probe_sha256 = null,
+        .computed_payload_sha256 = @splat(0),
+        .static_salt_digest = @splat(0),
+        .alpha_default = 0.0,
+        .clamp_tau_default = 0.0,
+        .rank = 1,
+        .orthonormal = true,
+        .has_probes = false,
+        .has_biases = false,
+        .has_taus = false,
+        .num_layers = 1,
+        .hidden_size = 4,
+        .model_hidden_size = 4,
+        .hc_count = 1,
+        .dirs_f32 = &z_dirs,
+        .probes_f32 = &.{},
+        .dir_layer_scales = &z_scales,
+        .dir_layer_biases = &.{},
+        .dir_layer_taus = &.{},
+        .layer_active = &z_active,
+        .layer_mask_words = .{ 1, 0 },
+        .warnings = &.{},
+    };
+    const z_rt = try glp_runtime.GlpRuntime.initEx(alloc, dev, 0, glp_k, &z_plan, 4, .host_pinned);
+    var z_alphas: [4]f32 = @splat(0.0);
+    var z_st = DeepSeek41SteerRuntime{
+        .allocator = alloc,
+        .plan = z_plan,
+        .default_alpha = 0.0,
+        .host_tok_alphas = &z_alphas,
+        .tp_world = 1,
+    };
+    z_st.ranks[0] = z_rt;
+    z_st.allocated_ranks[0] = true;
+    defer {
+        z_st.ranks[0].deinit();
+        z_st.allocated_ranks[0] = false;
+    }
+    rn.steer = z_st;
+    defer rn.steer = null;
+    rn.act_prog = null;
+    const eager_zero = try rn.prepareSteerUniform(2, 0.0, true);
+    try std.testing.expect(!eager_zero.active);
+    try std.testing.expect(!eager_zero.wantsFfnHook(&rn.steer, &rn.act_prog, 0));
+    const graph_zero = try rn.prepareSteerUniform(2, 0.0, false);
+    try std.testing.expect(graph_zero.active);
+    try std.testing.expect(graph_zero.wantsFfnHook(&rn.steer, &rn.act_prog, 0));
+    const batch_zero = try rn.prepareSteerSlices(&.{ 0.0, 0.0 });
+    try std.testing.expect(!batch_zero.active);
+    const batch_nz = try rn.prepareSteerSlices(&.{ 0.0, 1.0 });
+    try std.testing.expect(batch_nz.active);
 }
