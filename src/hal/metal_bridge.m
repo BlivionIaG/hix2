@@ -277,6 +277,34 @@ static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q,
             [marker commit];
             release_cf_slot(&q->last_cmd_ref);
             q->last_cmd_ref = (void*)CFBridgingRetain(marker);
+        } else if (q->mtl4_ev_ref != NULL && q->mtl4_ev_val > 0 &&
+                   ((__bridge id<MTLSharedEvent>)q->mtl4_ev_ref).signaledValue < q->mtl4_ev_val) {
+            Hix2MetalSignalObj* s = (sig_handle <= ctx->num_signals) ? ctx->signals[sig_handle - 1] : NULL;
+            if (s && s->active) {
+                id<MTLSharedEvent> ev4 = (__bridge id<MTLSharedEvent>)q->mtl4_ev_ref;
+                uint64_t target = q->mtl4_ev_val;
+                if (ctx->ev_listener_ref != NULL) {
+                    pthread_mutex_lock(&s->mu);
+                    atomic_store_explicit(&s->err, 0, memory_order_release);
+                    atomic_store_explicit(&s->pending, 1, memory_order_release);
+                    pthread_mutex_unlock(&s->mu);
+                    MTLSharedEventListener* listener = (__bridge MTLSharedEventListener*)ctx->ev_listener_ref;
+                    [ev4 notifyListener:listener atValue:target block:^(id<MTLSharedEvent> _Nonnull e, uint64_t v) {
+                        (void)e; (void)v;
+                        pthread_mutex_lock(&s->mu);
+                        atomic_store_explicit(&s->pending, 0, memory_order_release);
+                        pthread_cond_broadcast(&s->cv);
+                        pthread_mutex_unlock(&s->mu);
+                    }];
+                } else {
+                    wait_mtl4_idle_locked(q);
+                    pthread_mutex_lock(&s->mu);
+                    atomic_store_explicit(&s->err, 0, memory_order_release);
+                    atomic_store_explicit(&s->pending, 0, memory_order_release);
+                    pthread_cond_broadcast(&s->cv);
+                    pthread_mutex_unlock(&s->mu);
+                }
+            }
         } else if (sig_handle <= ctx->num_signals) {
             Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
             if (s) {
