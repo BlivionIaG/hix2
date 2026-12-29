@@ -1513,6 +1513,12 @@ pub const Qwen4Engine = struct {
         errdefer if (eng.solospec) |*ss| ss.deinit(eng.device);
         errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
+        errdefer for (&eng.pp_verify_pools) |*opt| {
+            if (opt.*) |*vp| {
+                vp.deinit(eng.allocator, eng.device);
+                opt.* = null;
+            }
+        };
         if (eff_cfg.pp_alloc_verify_banks and eng.mtp == null) {
             for (0..tp_world) |ri| {
                 const rk = eng.rankAt(ri);
@@ -1525,12 +1531,6 @@ pub const Qwen4Engine = struct {
                 );
             }
         }
-        errdefer for (&eng.pp_verify_pools) |*opt| {
-            if (opt.*) |*vp| {
-                vp.deinit(eng.allocator, eng.device);
-                opt.* = null;
-            }
-        };
         if (eff_cfg.steer_file != null) {
             var rank_glp_k: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpKernels = undefined;
             for (0..tp_world) |ri| {

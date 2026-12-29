@@ -392,7 +392,9 @@ pub fn computeHcI8OverheadForLayers(mc: *const model_config.ModelConfig, sh: typ
     return 2 * layer_count * (up_i8_b + up_sc_b + down_i8_b + down_sc_b);
 }
 
-pub fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
+pub const LayerKindCounts = struct { ple: usize, gdn: usize, qsa: usize };
+
+pub fn countLayerKinds(mc: *const model_config.ModelConfig) LayerKindCounts {
     var ple: usize = 0;
     var gdn: usize = 0;
     var qsa: usize = 0;
@@ -535,9 +537,21 @@ pub fn computeMtpVramExtra(
     kv_mode: KvPagerMod.KvCacheMode,
     tp_world: u32,
 ) !MtpVramExtra {
+    return computeMtpVramExtraEx(mc, max_seq, max_chunk, kv_mode, tp_world, 1, null);
+}
+
+pub fn computeMtpVramExtraEx(
+    mc: *const model_config.ModelConfig,
+    max_seq: u32,
+    max_chunk: u32,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+    max_active_seqs: usize,
+    stage_counts: ?LayerKindCounts,
+) !MtpVramExtra {
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(mc, w, 0);
-    const counts = countLayerKinds(mc);
+    const counts = stage_counts orelse countLayerKinds(mc);
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
@@ -550,7 +564,9 @@ pub fn computeMtpVramExtra(
     const i_d: usize = @intCast(mc.indexer_head_dim);
     const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
     const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
-    const max_chunk_eff: usize = @max(@as(usize, 5), @as(usize, max_chunk));
+    const max_slots: usize = @max(@as(usize, 1), max_active_seqs);
+    const max_verify_rows_cap: usize = @max(@as(usize, 8), @min(@as(usize, 64), max_slots * 8));
+    const max_chunk_eff: usize = @max(max_verify_rows_cap, @as(usize, max_chunk));
     const max_seq_us: usize = @intCast(max_seq);
     const num_blks_per_seq: usize = (max_seq_us + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE + 2;
     const qsa_specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
@@ -574,7 +590,8 @@ pub fn computeMtpVramExtra(
         std.mem.alignForward(usize, cooldown_s_sz, 256) + 1280;
 
     const chunk_scratch = max_chunk_eff * (2 * H + 3 * HCH + @as(usize, sh.max_sh_inter_local)) * 2;
-    const verify_scratch = 6 * (H * 2 + @as(usize, sh.vocab_local) * 4 + 12 + 64 * 8);
+    const sz_gather = @max(@as(usize, 64), max_verify_rows_cap) * HCH * 2;
+    const verify_scratch = sz_gather + max_verify_rows_cap * (H * 2 + @as(usize, sh.vocab_local) * 4 + 12 + 64 * 8);
     const ple_st_sz = HCH * ple_k_m1_dil * 2;
     const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
     const gdn_rec_sz = h_v * d_v * d_k * 4;
@@ -842,6 +859,11 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     const e128 = try computeMtpVramExtra(&mc, 131072, 512, .fp16, 1);
     try std.testing.expect(e128.per_slot_bytes > e16.per_slot_bytes + 128 * 1024 * 1024);
     try std.testing.expectEqual(e16.scratch_bytes, e128.scratch_bytes);
+    const e1_s8 = try computeMtpVramExtraEx(&mc, 16384, 512, .fp16, 1, 8, null);
+    try std.testing.expect(e1_s8.scratch_bytes > e16.scratch_bytes);
+    const e_full = try computeMtpVramExtraEx(&mc, 16384, 512, .fp16, 1, 4, .{ .ple = 1, .gdn = 30, .qsa = 10 });
+    const e_stage = try computeMtpVramExtraEx(&mc, 16384, 512, .fp16, 1, 4, .{ .ple = 0, .gdn = 13, .qsa = 5 });
+    try std.testing.expect(e_stage.scratch_bytes < e_full.scratch_bytes);
 
     var mc40 = mc;
     mc40.arch = .qwen4_moe;

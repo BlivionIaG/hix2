@@ -1427,7 +1427,15 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         else
             0;
         const st_mtp_extra: qwen4_runner.weights.MtpVramExtra = if (want_pp_mtp and st.has_head)
-            try qwen4_runner.weights.computeMtpVramExtra(&pack_info.mc, q4_max_seq, q4_chunk, eff_kv_mode, tp_w)
+            try qwen4_runner.weights.computeMtpVramExtraEx(
+                &pack_info.mc,
+                q4_max_seq,
+                q4_chunk,
+                eff_kv_mode,
+                tp_w,
+                q4_max_seqs,
+                .{ .ple = st_ple, .gdn = st_gdn, .qsa = st_qsa },
+            )
         else
             .{ .per_slot_bytes = 0, .scratch_bytes = 0 };
         const st_mtp_verify_bytes: u64 = if (want_pp_mtp)
@@ -1435,7 +1443,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 &pack_info.mc,
                 st_non_kv_per_slot,
                 st_qsa,
-                // computeMtpVramExtra already budgets 5 full-model rollback banks on the head stage;
+                // computeMtpVramExtraEx already budgets 5 head-stage rollback banks;
                 // charge the remaining runtime pools (max(7, max_seqs, min(max_seqs, 8)*4) - 5).
                 if (st.has_head) computeQwen4PpHeadExtraSnapPools(q4_max_seqs) else 7,
             ) +|
