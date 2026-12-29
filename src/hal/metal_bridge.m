@@ -1246,6 +1246,7 @@ int32_t hix2_metal_replay_ops(
                 NSError* cerr = nil;
                 id<MTLCounterSampleBuffer> csb = [dev newCounterSampleBufferWithDescriptor:csd error:&cerr];
                 if (csb != nil) {
+                    wait_mtl4_idle_locked(q);
                     uint64_t t_enc0 = metal_now_ns();
                     id<MTLCommandBuffer> pcmd = [cq commandBuffer];
                     uint32_t n_kern = 0, n_blit = 0, n_bar = 0, n_pso_sw = 0;
