@@ -2871,6 +2871,54 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         float facc10[8] = {};
         float facc11[8] = {};
 
+        // Single-buffered smem.pipe (13.3 KiB LDS -> keeps 12w/simd) with register prefetch:
+        // overlap next half-block's global loads with the current half-block's WMMA loop.
+        auto fetch_stage_regs = [&](uint32_t s_kb, uint32_t s_kh, uint4& out_xv, uint4 (&out_wv)[2]) __attribute__((always_inline)) {
+            const uint32_t s_kt_b = s_kb * 8u;
+            const uint32_t s_kt_e = ((s_kt_b + 8u) < k_tiles) ? (s_kt_b + 8u) : k_tiles;
+            const uint32_t s_kt_base = s_kt_b + s_kh * 4u;
+            const uint32_t s_n_kt = ((s_kt_e - s_kt_base) < 4u) ? (s_kt_e - s_kt_base) : 4u;
+            out_xv = make_uint4(0u, 0u, 0u, 0u);
+            if (a_m < count && a_k < s_n_kt) {
+                out_xv = *reinterpret_cast<G_CPTR(uint4)>(
+                    xi_base + static_cast<uint64_t>(a_sr) * k_words + static_cast<uint64_t>(s_kt_base + a_k) * 4u);
+            }
+            if constexpr (M::isPlain8) {
+                out_wv[0] = make_uint4(0u, 0u, 0u, 0u);
+                out_wv[1] = make_uint4(0u, 0u, 0u, 0u);
+                #pragma unroll 2
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t kt_loc = pass * 2u + p8_kt0;
+                    if (p8_row_ok && kt_loc < s_n_kt) {
+                        out_wv[pass] = *reinterpret_cast<G_CPTR(uint4)>(
+                            qdata_u32 + static_cast<uint64_t>(p8_row) * k_words + static_cast<uint64_t>(s_kt_base + kt_loc) * 4u);
+                    }
+                }
+            } else {
+                #pragma unroll 2
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t kt_loc = pass * 2u + ktl0;
+                    uint32_t q[4] = {0u, 0u, 0u, 0u};
+                    if (dec_tile_ok && kt_loc < s_n_kt) {
+                        if constexpr (fitq2_is_v4_template<CodeId>()) {
+                            fitq2_decode_tile_row_v4<CodeId, false, false, true>(
+                                qdata_u32, dec_tile_r, n_rt_16, s_kt_base + kt_loc, dec_r, dec_half, dec_plan, dyn, 0u, q);
+                        } else {
+                            fitq2_decode_tile_row<CodeId, false, false>(
+                                qdata_u32, dec_tile_r, n_rt_16, s_kt_base + kt_loc, k_cols, dec_r, dec_half, dec_plan, q);
+                        }
+                    }
+                    out_wv[pass] = make_uint4(q[0], q[1], q[2], q[3]);
+                }
+            }
+        };
+
+        uint4 xv_c = make_uint4(0u, 0u, 0u, 0u);
+        uint4 wv_c[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+        if (kb_begin < kb_end) {
+            fetch_stage_regs(kb_begin, 0u, xv_c, wv_c);
+        }
+
         for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
             hix2_i32x8 acc[2][2] = {};
             const uint32_t kt_b = kb * 8u;
@@ -2895,28 +2943,13 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     }
                 }
 
-                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                if (a_m < count && a_k < n_kt) {
-                    xv = *reinterpret_cast<G_CPTR(uint4)>(
-                        xi_base + static_cast<uint64_t>(a_sr) * k_words + static_cast<uint64_t>(kt_base + a_k) * 4u);
-                }
-
                 if constexpr (M::isPlain8) {
-                    uint4 wv_arr[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
-                    #pragma unroll 2
-                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-                        const uint32_t kt_loc = pass * 2u + p8_kt0;
-                        if (p8_row_ok && kt_loc < n_kt) {
-                            wv_arr[pass] = *reinterpret_cast<G_CPTR(uint4)>(
-                                qdata_u32 + static_cast<uint64_t>(p8_row) * k_words + static_cast<uint64_t>(kt_base + kt_loc) * 4u);
-                        }
-                    }
-                    *reinterpret_cast<uint4*>(&smem.pipe.x[a_m][a_sw_off]) = xv;
+                    *reinterpret_cast<uint4*>(&smem.pipe.x[a_m][a_sw_off]) = xv_c;
                     #pragma unroll 2
                     for (uint32_t pass = 0u; pass < 2u; ++pass) {
                         const uint32_t kt_loc = pass * 2u + p8_kt0;
                         const uint32_t w_sw_off = (kt_loc ^ (p8_rr & 3u)) << 2;
-                        const uint4 wv = wv_arr[pass];
+                        const uint4 wv = wv_c[pass];
                         *reinterpret_cast<uint4*>(&smem.pipe.w[p8_rr][w_sw_off]) =
                             make_uint4(wv.x ^ 0x80808080u, wv.y ^ 0x80808080u, wv.z ^ 0x80808080u, wv.w ^ 0x80808080u);
                     }
@@ -2924,24 +2957,25 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     #pragma unroll 2
                     for (uint32_t pass = 0u; pass < 2u; ++pass) {
                         const uint32_t kt_loc = pass * 2u + ktl0;
-                        uint32_t q[4] = {0u, 0u, 0u, 0u};
-                        if (dec_tile_ok && kt_loc < n_kt) {
-                            if constexpr (fitq2_is_v4_template<CodeId>()) {
-                                fitq2_decode_tile_row_v4<CodeId, false, false, true>(
-                                    qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc, dec_r, dec_half, dec_plan, dyn, 0u, q);
-                            } else {
-                                fitq2_decode_tile_row<CodeId, false, false>(
-                                    qdata_u32, dec_tile_r, n_rt_16, kt_base + kt_loc, k_cols, dec_r, dec_half, dec_plan, q);
-                            }
-                        }
                         const uint32_t w_sw_off = (kt_loc ^ (w_lds_r & 3u)) << 2;
-                        *reinterpret_cast<uint4*>(&smem.pipe.w[w_lds_r][w_sw_off]) =
-                            make_uint4(q[0], q[1], q[2], q[3]);
+                        *reinterpret_cast<uint4*>(&smem.pipe.w[w_lds_r][w_sw_off]) = wv_c[pass];
                     }
-                    *reinterpret_cast<uint4*>(&smem.pipe.x[a_m][a_sw_off]) = xv;
+                    *reinterpret_cast<uint4*>(&smem.pipe.x[a_m][a_sw_off]) = xv_c;
                 }
 
                 __syncthreads();
+
+                // Prefetch next half-block into registers while current WMMA loop runs.
+                const bool has_next_kh = (kh == 0u) && (kt_base + 4u < kt_e);
+                const bool has_next_kb = !has_next_kh && (kb + 1u < kb_end);
+                const bool has_next = has_next_kh || has_next_kb;
+                uint4 xv_n = make_uint4(0u, 0u, 0u, 0u);
+                uint4 wv_n[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+                if (has_next) {
+                    const uint32_t n_kb = has_next_kh ? kb : (kb + 1u);
+                    const uint32_t n_kh = has_next_kh ? 1u : 0u;
+                    fetch_stage_regs(n_kb, n_kh, xv_n, wv_n);
+                }
 
                 {
                     KirSetPrioScope<1> prio_wmma;
@@ -2963,6 +2997,11 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         acc[1][1] = hix2_wmma_i32_s8(a1, b1, acc[1][1]);
                         kir_sched_group<kir_mma_sched_mask(), 4, 1>();
                     }
+                }
+                if (has_next) {
+                    xv_c = xv_n;
+                    wv_c[0] = wv_n[0];
+                    wv_c[1] = wv_n[1];
                 }
             }
 
