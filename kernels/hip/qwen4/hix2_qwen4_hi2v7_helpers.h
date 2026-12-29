@@ -270,14 +270,14 @@ __device__ __forceinline__ void qwen4_v7_dot_loop(
     int32_t (&acc)[MaxM]) {
     const uint32_t k_step = sk_splits;
     const uint32_t x_step = sk_splits << 2;
-    const uint32_t stride_kt = IsSoa ? (n_words * n_rt) : (n_rt * n_words);
+    const size_t stride_kt = static_cast<size_t>(k_step) * static_cast<size_t>(n_words) * static_cast<size_t>(n_rt);
     const size_t base_off = IsSoa
         ? (static_cast<size_t>(sk_part) * n_words * n_rt + rt)
         : (static_cast<size_t>(sk_part) * n_rt + rt) * n_words;
 
     if constexpr (CodecCid == HIX2_HI2V7_CID_PLAIN8) {
         const uint32_t i0 = lane << 1;
-        const uint32_t p8_stride_kt = IsSoa ? (64u * n_rt) : (n_rt * 64u);
+        const size_t p8_stride_kt = static_cast<size_t>(k_step) * 64u * static_cast<size_t>(n_rt);
         const size_t p8_base = IsSoa
             ? ((static_cast<size_t>(sk_part) * 64u + i0) * n_rt + rt)
             : ((static_cast<size_t>(sk_part) * n_rt + rt) * 64u + i0);
