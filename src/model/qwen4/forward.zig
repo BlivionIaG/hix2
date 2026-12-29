@@ -10170,7 +10170,7 @@ fn replayGraphRank(
     sig: ?*hal.Signal,
     reset_trace: bool,
 ) hal.Error!void {
-    if (self.cfg.enforce_zero_eager_decode and graph.packets.items.len == 0) {
+    if (self.cfg.enforce_zero_eager_decode and !graph.hasRecordedOps()) {
         return error.EagerDecodeForbidden;
     }
     graph.prepareChainReplay();
