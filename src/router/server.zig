@@ -7,6 +7,8 @@ pub const DEFAULT_MAX_AFFINITY_ENTRIES: usize = 16_384;
 pub const DEFAULT_MAX_ACTIVE_CONNS: usize = 256;
 pub const DEFAULT_CLIENT_READ_TIMEOUT_MS: u32 = 30_000;
 pub const DEFAULT_HEALTH_POLL_TIMEOUT_MS: u32 = 2_000;
+pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS: u32 = 5_000;
+pub const DEFAULT_UPSTREAM_IO_TIMEOUT_MS: u32 = 120_000;
 
 pub const RouterConfig = struct {
     host: []const u8 = "0.0.0.0",
@@ -18,6 +20,10 @@ pub const RouterConfig = struct {
     health_poll_interval_ms: u64 = 500,
     /// Socket read/write timeout for `/health` probes (0 disables).
     health_poll_timeout_ms: u32 = DEFAULT_HEALTH_POLL_TIMEOUT_MS,
+    /// Connect timeout for upstream worker data/control requests (0 disables).
+    upstream_connect_timeout_ms: u32 = DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS,
+    /// Idle read/write timeout for upstream worker requests/SSE streams (0 disables).
+    upstream_io_timeout_ms: u32 = DEFAULT_UPSTREAM_IO_TIMEOUT_MS,
     max_body_bytes: usize = http_wire.MAX_BODY_BYTES,
     /// Upper bound on retained `cache_key` and `prefix_hash` affinity entries per map.
     max_affinity_entries: usize = DEFAULT_MAX_AFFINITY_ENTRIES,
@@ -909,11 +915,13 @@ pub const RouterServer = struct {
             return;
         };
 
-        const upstream = connectTcpHostPort(self.io, spec.host, spec.port) catch {
+        const upstream = connectTcpHostPortTimeout(self.io, spec.host, spec.port, self.cfg.upstream_connect_timeout_ms) catch {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream connect failed");
             return;
         };
         defer upstream.close(self.io);
+        setSocketReadTimeout(upstream, self.cfg.upstream_io_timeout_ms);
+        setSocketWriteTimeout(upstream, self.cfg.upstream_io_timeout_ms);
 
         const host_hdr = http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port) catch return;
         defer self.allocator.free(host_hdr);
@@ -1108,13 +1116,17 @@ pub const RouterServer = struct {
                 }
                 // Phase 1 (control plane only): ask prefill worker to compute KV+state and
                 // push directly to `decode_meta.pd_ingest_addr` (never via router!).
-                const session_handle = self.invokePdPrefillControl(
-                    primary_meta.spec,
-                    decode_meta.pd_ingest_addr,
-                    parsed.path,
-                    hints,
-                    body,
-                ) catch {
+                const session_handle = blk: {
+                    self.adjustInflight(dis.prefill_worker_id, 1);
+                    defer self.adjustInflight(dis.prefill_worker_id, -1);
+                    break :blk self.invokePdPrefillControl(
+                        primary_meta.spec,
+                        decode_meta.pd_ingest_addr,
+                        parsed.path,
+                        hints,
+                        body,
+                    );
+                } catch {
                     // Graceful local fallback to decode worker when PD handoff fails.
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
@@ -1188,8 +1200,10 @@ pub const RouterServer = struct {
         try w.writeAll("}");
         const payload = aw.written();
 
-        const upstream = try connectTcpHostPort(self.io, prefill_spec.host, prefill_spec.port);
+        const upstream = try connectTcpHostPortTimeout(self.io, prefill_spec.host, prefill_spec.port, self.cfg.upstream_connect_timeout_ms);
         defer upstream.close(self.io);
+        setSocketReadTimeout(upstream, self.cfg.upstream_io_timeout_ms);
+        setSocketWriteTimeout(upstream, self.cfg.upstream_io_timeout_ms);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, prefill_spec.host, prefill_spec.port);
         defer self.allocator.free(host_hdr);
@@ -1228,8 +1242,10 @@ pub const RouterServer = struct {
         pd_prefill_id: ?u32,
         headers_sent: *bool,
     ) !u16 {
-        const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
+        const upstream = try connectTcpHostPortTimeout(self.io, spec.host, spec.port, self.cfg.upstream_connect_timeout_ms);
         defer upstream.close(self.io);
+        setSocketReadTimeout(upstream, self.cfg.upstream_io_timeout_ms);
+        setSocketWriteTimeout(upstream, self.cfg.upstream_io_timeout_ms);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port);
         defer self.allocator.free(host_hdr);
