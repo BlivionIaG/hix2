@@ -1013,6 +1013,39 @@ pub const Kernel = struct {
                     {
                         return error.DivergentWaveCollective;
                     }
+                    const wmma_tiles = [_]struct { lds_id: LdsId, off: ExprId, stride: ExprId }{
+                        .{ .lds_id = wm.a_lds, .off = wm.a_off, .stride = wm.a_stride },
+                        .{ .lds_id = wm.b_lds, .off = wm.b_off, .stride = wm.b_stride },
+                        .{ .lds_id = wm.c_lds, .off = wm.c_off, .stride = wm.c_stride },
+                        .{ .lds_id = wm.out_lds, .off = wm.out_off, .stride = wm.out_stride },
+                    };
+                    for (wmma_tiles) |tile| {
+                        const cnt = self.lds[tile.lds_id].count;
+                        if (cnt < 256) return error.InvalidLdsCount;
+                        const off_c = self.evalConstInt(tile.off, 0);
+                        const str_c = self.evalConstInt(tile.stride, 0);
+                        if (str_c) |sv| {
+                            const s_u: u64 = switch (sv) {
+                                .u32 => |v| v,
+                                .i32 => |v| if (v < 0) return error.LdsOutOfBounds else @intCast(v),
+                            };
+                            if (s_u < 16) return error.LdsOutOfBounds;
+                            if (off_c) |ov| {
+                                const o_u: u64 = switch (ov) {
+                                    .u32 => |v| v,
+                                    .i32 => |v| if (v < 0) return error.LdsOutOfBounds else @intCast(v),
+                                };
+                                const end_idx = o_u + 15 * s_u + 16;
+                                if (end_idx > cnt) return error.LdsOutOfBounds;
+                            }
+                        } else if (off_c) |ov| {
+                            const o_u: u64 = switch (ov) {
+                                .u32 => |v| v,
+                                .i32 => |v| if (v < 0) return error.LdsOutOfBounds else @intCast(v),
+                            };
+                            if (o_u > cnt - 256) return error.LdsOutOfBounds;
+                        }
+                    }
                 },
                 .fwht_128 => |fw| {
                     if (self.block_threads != 32) return error.InvalidBlockThreads;

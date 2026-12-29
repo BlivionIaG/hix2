@@ -184,12 +184,22 @@ fn emitPreambleWithFlags(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     }
     if (f.byte_perm) {
         try buf.appendSlice(allocator,
+            \\static inline uint kir_byte_perm_lane(uint a, uint b, uint sel) {
+            \\    uint s = sel & 0xFFu;
+            \\    if (s < 4u) return (b >> (s * 8u)) & 0xFFu;
+            \\    if (s < 8u) return (a >> ((s - 4u) * 8u)) & 0xFFu;
+            \\    if (s == 8u) return (b & 0x00008000u) ? 0xFFu : 0x00u;
+            \\    if (s == 9u) return (b & 0x80000000u) ? 0xFFu : 0x00u;
+            \\    if (s == 10u) return (a & 0x00008000u) ? 0xFFu : 0x00u;
+            \\    if (s == 11u) return (a & 0x80000000u) ? 0xFFu : 0x00u;
+            \\    if (s == 12u) return 0x00u;
+            \\    return 0xFFu;
+            \\}
             \\static inline uint kir_byte_perm(uint a, uint b, uint sel) {
-            \\    ulong concat = (ulong(a) << 32) | ulong(b);
-            \\    uint r0 = uint((concat >> (((sel >> 0) & 7u) * 8u)) & 0xFFu);
-            \\    uint r1 = uint((concat >> (((sel >> 8) & 7u) * 8u)) & 0xFFu);
-            \\    uint r2 = uint((concat >> (((sel >> 16) & 7u) * 8u)) & 0xFFu);
-            \\    uint r3 = uint((concat >> (((sel >> 24) & 7u) * 8u)) & 0xFFu);
+            \\    uint r0 = kir_byte_perm_lane(a, b, sel >> 0);
+            \\    uint r1 = kir_byte_perm_lane(a, b, sel >> 8);
+            \\    uint r2 = kir_byte_perm_lane(a, b, sel >> 16);
+            \\    uint r3 = kir_byte_perm_lane(a, b, sel >> 24);
             \\    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
             \\}
             \\
@@ -219,11 +229,20 @@ fn emitPreambleWithFlags(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     }
     if (f.wmma_16x16_f16) {
         try buf.appendSlice(allocator,
+            \\static inline bool kir_tile_in_bounds(uint count, uint off, uint stride) {
+            \\    return stride >= 16u && count >= 16u && off <= count - 16u && ((count - 16u - off) / stride) >= 15u;
+            \\}
             \\static inline void kir_wmma_16x16_f16(
-            \\    threadgroup const half* a_lds, uint a_off, uint a_stride,
-            \\    threadgroup const half* b_lds, uint b_off, uint b_stride,
-            \\    threadgroup const float* c_lds, uint c_off, uint c_stride,
-            \\    threadgroup float* out_lds, uint out_off, uint out_stride) {
+            \\    threadgroup const half* a_lds, uint a_count, uint a_off, uint a_stride,
+            \\    threadgroup const half* b_lds, uint b_count, uint b_off, uint b_stride,
+            \\    threadgroup const float* c_lds, uint c_count, uint c_off, uint c_stride,
+            \\    threadgroup float* out_lds, uint out_count, uint out_off, uint out_stride) {
+            \\    if (!kir_tile_in_bounds(a_count, a_off, a_stride) ||
+            \\        !kir_tile_in_bounds(b_count, b_off, b_stride) ||
+            \\        !kir_tile_in_bounds(c_count, c_off, c_stride) ||
+            \\        !kir_tile_in_bounds(out_count, out_off, out_stride)) {
+            \\        return;
+            \\    }
             \\    simdgroup_half8x8 a00, a01, a10, a11;
             \\    simdgroup_half8x8 b00, b01, b10, b11;
             \\    simdgroup_float8x8 d00, d01, d10, d11;
@@ -569,19 +588,19 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
             },
             .wmma_16x16_f16 => |wm| {
                 try appendIndent(buf, allocator, depth);
-                try appendFmt(buf, allocator, "kir_wmma_16x16_f16({s}, uint(", .{k.lds[wm.a_lds].name});
+                try appendFmt(buf, allocator, "kir_wmma_16x16_f16({s}, {d}u, uint(", .{ k.lds[wm.a_lds].name, k.lds[wm.a_lds].count });
                 try emitExpr(k, wm.a_off, buf, allocator);
                 try buf.appendSlice(allocator, "), uint(");
                 try emitExpr(k, wm.a_stride, buf, allocator);
-                try appendFmt(buf, allocator, "), {s}, uint(", .{k.lds[wm.b_lds].name});
+                try appendFmt(buf, allocator, "), {s}, {d}u, uint(", .{ k.lds[wm.b_lds].name, k.lds[wm.b_lds].count });
                 try emitExpr(k, wm.b_off, buf, allocator);
                 try buf.appendSlice(allocator, "), uint(");
                 try emitExpr(k, wm.b_stride, buf, allocator);
-                try appendFmt(buf, allocator, "), {s}, uint(", .{k.lds[wm.c_lds].name});
+                try appendFmt(buf, allocator, "), {s}, {d}u, uint(", .{ k.lds[wm.c_lds].name, k.lds[wm.c_lds].count });
                 try emitExpr(k, wm.c_off, buf, allocator);
                 try buf.appendSlice(allocator, "), uint(");
                 try emitExpr(k, wm.c_stride, buf, allocator);
-                try appendFmt(buf, allocator, "), {s}, uint(", .{k.lds[wm.out_lds].name});
+                try appendFmt(buf, allocator, "), {s}, {d}u, uint(", .{ k.lds[wm.out_lds].name, k.lds[wm.out_lds].count });
                 try emitExpr(k, wm.out_off, buf, allocator);
                 try buf.appendSlice(allocator, "), uint(");
                 try emitExpr(k, wm.out_stride, buf, allocator);

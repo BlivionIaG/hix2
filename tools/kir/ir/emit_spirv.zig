@@ -89,6 +89,7 @@ const Op = struct {
 
     const logical_equal: u16 = 164;
     const logical_not_equal: u16 = 165;
+    const logical_and: u16 = 167;
     const select: u16 = 169;
 
     const i_equal: u16 = 170;
@@ -1456,34 +1457,108 @@ const FuncEmitter = struct {
                 const a = try self.emitExpr(bp.a);
                 const b = try self.emitExpr(bp.b);
                 const sel = try self.emitExpr(bp.sel);
+                const c0 = try self.mb.constU32(0);
                 const c3 = try self.mb.constU32(3);
                 const c4 = try self.mb.constU32(4);
-                const c7 = try self.mb.constU32(7);
                 const c8 = try self.mb.constU32(8);
+                const c9 = try self.mb.constU32(9);
+                const c10 = try self.mb.constU32(10);
+                const c11 = try self.mb.constU32(11);
+                const c12 = try self.mb.constU32(12);
+                const c15_bit = try self.mb.constU32(0x0000_8000);
+                const c31_bit = try self.mb.constU32(0x8000_0000);
                 const c255 = try self.mb.constU32(0xFF);
-                var acc: u32 = try self.mb.constU32(0);
+                var acc: u32 = c0;
                 var bi: u32 = 0;
                 while (bi < 4) : (bi += 1) {
                     const sel_sh = try self.mb.constU32(bi * 8);
                     const s_shifted = self.mb.allocId();
                     try self.emitInstFn(Op.shift_right_logical, &.{ self.mb.ty_u32, s_shifted, sel.id, sel_sh });
-                    const idx3 = self.mb.allocId();
-                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, idx3, s_shifted, c7 });
+                    const s = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, s, s_shifted, c255 });
+
+                    // Base extraction for selectors 0..7 (0..3 from b, 4..7 from a).
                     const from_b = self.mb.allocId();
-                    try self.emitInstFn(Op.u_less_than, &.{ self.mb.ty_bool, from_b, idx3, c4 });
+                    try self.emitInstFn(Op.u_less_than, &.{ self.mb.ty_bool, from_b, s, c4 });
                     const src = self.mb.allocId();
                     try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, src, from_b, b.id, a.id });
                     const lane = self.mb.allocId();
-                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, lane, idx3, c3 });
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, lane, s, c3 });
                     const bit_sh = self.mb.allocId();
                     try self.emitInstFn(Op.i_mul, &.{ self.mb.ty_u32, bit_sh, lane, c8 });
                     const w_sh = self.mb.allocId();
                     try self.emitInstFn(Op.shift_right_logical, &.{ self.mb.ty_u32, w_sh, src, bit_sh });
-                    const byte_v = self.mb.allocId();
-                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, byte_v, w_sh, c255 });
-                    const placed = if (bi == 0) byte_v else shl_b: {
+                    const reg_byte = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, reg_byte, w_sh, c255 });
+
+                    // Sign-extend selectors 8..11 (b[1], b[3], a[1], a[3]), 12 -> 0x00, >=13 -> 0xFF.
+                    const b1_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, b1_m, b.id, c15_bit });
+                    const b1_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, b1_n, b1_m, c0 });
+                    const b1_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, b1_sx, b1_n, c255, c0 });
+
+                    const b3_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, b3_m, b.id, c31_bit });
+                    const b3_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, b3_n, b3_m, c0 });
+                    const b3_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, b3_sx, b3_n, c255, c0 });
+
+                    const a1_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, a1_m, a.id, c15_bit });
+                    const a1_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, a1_n, a1_m, c0 });
+                    const a1_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, a1_sx, a1_n, c255, c0 });
+
+                    const a3_m = self.mb.allocId();
+                    try self.emitInstFn(Op.bitwise_and, &.{ self.mb.ty_u32, a3_m, a.id, c31_bit });
+                    const a3_n = self.mb.allocId();
+                    try self.emitInstFn(Op.i_not_equal, &.{ self.mb.ty_bool, a3_n, a3_m, c0 });
+                    const a3_sx = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, a3_sx, a3_n, c255, c0 });
+
+                    var byte_v = c255; // >= 13 -> 0xFF
+                    const is_12 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_12, s, c12 });
+                    const v12 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v12, is_12, c0, byte_v });
+                    byte_v = v12;
+
+                    const is_11 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_11, s, c11 });
+                    const v11 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v11, is_11, a3_sx, byte_v });
+                    byte_v = v11;
+
+                    const is_10 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_10, s, c10 });
+                    const v10 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v10, is_10, a1_sx, byte_v });
+                    byte_v = v10;
+
+                    const is_9 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_9, s, c9 });
+                    const v9 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v9, is_9, b3_sx, byte_v });
+                    byte_v = v9;
+
+                    const is_8 = self.mb.allocId();
+                    try self.emitInstFn(Op.i_equal, &.{ self.mb.ty_bool, is_8, s, c8 });
+                    const v8 = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, v8, is_8, b1_sx, byte_v });
+                    byte_v = v8;
+
+                    const is_reg = self.mb.allocId();
+                    try self.emitInstFn(Op.u_less_than, &.{ self.mb.ty_bool, is_reg, s, c8 });
+                    const final_byte = self.mb.allocId();
+                    try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, final_byte, is_reg, reg_byte, byte_v });
+
+                    const placed = if (bi == 0) final_byte else shl_b: {
                         const p = self.mb.allocId();
-                        try self.emitInstFn(Op.shift_left_logical, &.{ self.mb.ty_u32, p, byte_v, sel_sh });
+                        try self.emitInstFn(Op.shift_left_logical, &.{ self.mb.ty_u32, p, final_byte, sel_sh });
                         break :shl_b p;
                     };
                     if (bi == 0) {
@@ -1793,8 +1868,50 @@ const FuncEmitter = struct {
                     const c_str = try self.emitToU32Index(wm.c_stride);
                     const o_off = try self.emitToU32Index(wm.out_off);
                     const o_str = try self.emitToU32Index(wm.out_stride);
-                    const layout_c = try self.mb.constU32(CoopMatLayout.row_major);
+                    const c15 = try self.mb.constU32(15);
+                    const c16 = try self.mb.constU32(16);
 
+                    const chk = [_]struct { count: u32, off: u32, str: u32 }{
+                        .{ .count = a_lb.count, .off = a_off, .str = a_str },
+                        .{ .count = b_lb.count, .off = b_off, .str = b_str },
+                        .{ .count = c_lb.count, .off = c_off, .str = c_str },
+                        .{ .count = o_lb.count, .off = o_off, .str = o_str },
+                    };
+                    var all_ok: u32 = 0;
+                    for (chk, 0..) |t, ti| {
+                        const max_off_c = try self.mb.constU32(t.count - 16);
+                        const str_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.u_greater_than_equal, &.{ self.mb.ty_bool, str_ok, t.str, c16 });
+                        const off_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.u_less_than_equal, &.{ self.mb.ty_bool, off_ok, t.off, max_off_c });
+                        const rem = self.mb.allocId();
+                        try self.emitInstFn(Op.i_sub, &.{ self.mb.ty_u32, rem, max_off_c, t.off });
+                        const safe_str = self.mb.allocId();
+                        try self.emitInstFn(Op.select, &.{ self.mb.ty_u32, safe_str, str_ok, t.str, c16 });
+                        const rows = self.mb.allocId();
+                        try self.emitInstFn(Op.u_div, &.{ self.mb.ty_u32, rows, rem, safe_str });
+                        const rows_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.u_greater_than_equal, &.{ self.mb.ty_bool, rows_ok, rows, c15 });
+                        const so_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.logical_and, &.{ self.mb.ty_bool, so_ok, str_ok, off_ok });
+                        const t_ok = self.mb.allocId();
+                        try self.emitInstFn(Op.logical_and, &.{ self.mb.ty_bool, t_ok, so_ok, rows_ok });
+                        if (ti == 0) {
+                            all_ok = t_ok;
+                        } else {
+                            const comb = self.mb.allocId();
+                            try self.emitInstFn(Op.logical_and, &.{ self.mb.ty_bool, comb, all_ok, t_ok });
+                            all_ok = comb;
+                        }
+                    }
+
+                    const wm_then = self.mb.allocId();
+                    const wm_merge = self.mb.allocId();
+                    try self.emitInstFn(Op.selection_merge, &.{ wm_merge, 0 });
+                    try self.emitInstFn(Op.branch_conditional, &.{ all_ok, wm_then, wm_merge });
+                    try self.emitLabel(wm_then);
+
+                    const layout_c = try self.mb.constU32(CoopMatLayout.row_major);
                     const a_ptr = self.mb.allocId();
                     try self.emitInstFn(Op.access_chain, &.{ a_lb.elem_ptr_ty, a_ptr, a_lb.var_id, a_off });
                     const b_ptr = self.mb.allocId();
@@ -1813,10 +1930,22 @@ const FuncEmitter = struct {
                     const mat_d = self.mb.allocId();
                     try self.emitInstFn(Op.coop_matrix_mul_add_khr, &.{ self.mb.ty_coop_c_16x16_f32, mat_d, mat_a, mat_b, mat_c });
                     try self.emitInstFn(Op.coop_matrix_store_khr, &.{ o_ptr, mat_d, layout_c, o_str });
+
+                    try self.emitInstFn(Op.branch, &.{wm_merge});
+                    try self.emitLabel(wm_merge);
                 },
                 .fwht_128 => |fw| {
                     const lb = self.lds_bindings[fw.lds];
                     const off_u32 = try self.emitToU32Index(fw.offset);
+                    const max_fw_off = try self.mb.constU32(lb.count - 128);
+                    const fw_ok = self.mb.allocId();
+                    try self.emitInstFn(Op.u_less_than_equal, &.{ self.mb.ty_bool, fw_ok, off_u32, max_fw_off });
+                    const fw_then = self.mb.allocId();
+                    const fw_merge = self.mb.allocId();
+                    try self.emitInstFn(Op.selection_merge, &.{ fw_merge, 0 });
+                    try self.emitInstFn(Op.branch_conditional, &.{ fw_ok, fw_then, fw_merge });
+                    try self.emitLabel(fw_then);
+
                     const lane = self.mb.allocId();
                     try self.emitInstFn(Op.load, &.{ self.mb.ty_u32, lane, self.mb.bi_subgroup_local_id });
                     const c4 = try self.mb.constU32(4);
@@ -1887,6 +2016,8 @@ const FuncEmitter = struct {
                     for (ptrs, xs) |p, xv| {
                         try self.emitInstFn(Op.store, &.{ p, xv });
                     }
+                    try self.emitInstFn(Op.branch, &.{fw_merge});
+                    try self.emitLabel(fw_merge);
                 },
                 .store_lds => |sl| {
                     const lb = self.lds_bindings[sl.lds];

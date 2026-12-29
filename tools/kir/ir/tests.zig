@@ -1582,4 +1582,30 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         defer k.deinit(allocator);
         try std.testing.expectError(error.LdsOutOfBounds, k.validate());
     }
+
+    // 12. Out-of-bounds WMMA constant tile offset/stride rejected.
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_oob", 32);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.constU32(8), try b.constU32(16), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, k.validate());
+    }
+    {
+        var b = ast.Builder.init(allocator, "bad_wmma_stride", 32);
+        defer b.deinit();
+        const s_a = try b.addLds("s_a", .f16, 256);
+        const s_b = try b.addLds("s_b", .f16, 256);
+        const s_c = try b.addLds("s_c", .f32, 256);
+        const s_d = try b.addLds("s_d", .f32, 256);
+        const wm = try b.wmma16x16F16(s_a, try b.constU32(0), try b.constU32(8), s_b, try b.constU32(0), try b.constU32(16), s_c, try b.constU32(0), try b.constU32(16), s_d, try b.constU32(0), try b.constU32(16));
+        var k = try b.finish(&.{wm});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, k.validate());
+    }
 }

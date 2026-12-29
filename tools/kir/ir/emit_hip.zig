@@ -142,12 +142,23 @@ fn emitSharedWaveK1Helpers(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         \\    return static_cast<int32_t>((static_cast<uint32_t>(val) >> offset) << sh) >> sh;
         \\}
         \\
+        \\__device__ __forceinline__ uint32_t kir_ir_byte_perm_lane(uint32_t a, uint32_t b, uint32_t sel) {
+        \\    const uint32_t s = sel & 0xFFu;
+        \\    if (s < 4u) return (b >> (s * 8u)) & 0xFFu;
+        \\    if (s < 8u) return (a >> ((s - 4u) * 8u)) & 0xFFu;
+        \\    if (s == 8u) return (b & 0x00008000u) ? 0xFFu : 0x00u;
+        \\    if (s == 9u) return (b & 0x80000000u) ? 0xFFu : 0x00u;
+        \\    if (s == 10u) return (a & 0x00008000u) ? 0xFFu : 0x00u;
+        \\    if (s == 11u) return (a & 0x80000000u) ? 0xFFu : 0x00u;
+        \\    if (s == 12u) return 0x00u;
+        \\    return 0xFFu;
+        \\}
+        \\
         \\__device__ __forceinline__ uint32_t kir_ir_byte_perm(uint32_t a, uint32_t b, uint32_t sel) {
-        \\    const uint64_t concat = (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
-        \\    const uint32_t r0 = static_cast<uint32_t>((concat >> (((sel >> 0) & 7u) * 8u)) & 0xFFu);
-        \\    const uint32_t r1 = static_cast<uint32_t>((concat >> (((sel >> 8) & 7u) * 8u)) & 0xFFu);
-        \\    const uint32_t r2 = static_cast<uint32_t>((concat >> (((sel >> 16) & 7u) * 8u)) & 0xFFu);
-        \\    const uint32_t r3 = static_cast<uint32_t>((concat >> (((sel >> 24) & 7u) * 8u)) & 0xFFu);
+        \\    const uint32_t r0 = kir_ir_byte_perm_lane(a, b, sel >> 0);
+        \\    const uint32_t r1 = kir_ir_byte_perm_lane(a, b, sel >> 8);
+        \\    const uint32_t r2 = kir_ir_byte_perm_lane(a, b, sel >> 16);
+        \\    const uint32_t r3 = kir_ir_byte_perm_lane(a, b, sel >> 24);
         \\    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
         \\}
         \\
@@ -195,11 +206,21 @@ fn emitSharedWaveK1Helpers(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         \\    return (idx < N) ? atomicMax(reinterpret_cast<int*>(&arr[idx]), static_cast<int>(v)) : 0;
         \\}
         \\
+        \\__device__ __forceinline__ bool kir_ir_tile_in_bounds(uint32_t count, uint32_t off, uint32_t stride) {
+        \\    return stride >= 16u && count >= 16u && off <= count - 16u && ((count - 16u - off) / stride) >= 15u;
+        \\}
+        \\
         \\__device__ __forceinline__ void kir_ir_wmma_16x16_f16(
-        \\    const uint16_t* a_lds, uint32_t a_off, uint32_t a_stride,
-        \\    const uint16_t* b_lds, uint32_t b_off, uint32_t b_stride,
-        \\    const float* c_lds, uint32_t c_off, uint32_t c_stride,
-        \\    float* out_lds, uint32_t out_off, uint32_t out_stride) {
+        \\    const uint16_t* a_lds, uint32_t a_count, uint32_t a_off, uint32_t a_stride,
+        \\    const uint16_t* b_lds, uint32_t b_count, uint32_t b_off, uint32_t b_stride,
+        \\    const float* c_lds, uint32_t c_count, uint32_t c_off, uint32_t c_stride,
+        \\    float* out_lds, uint32_t out_count, uint32_t out_off, uint32_t out_stride) {
+        \\    if (!kir_ir_tile_in_bounds(a_count, a_off, a_stride) ||
+        \\        !kir_ir_tile_in_bounds(b_count, b_off, b_stride) ||
+        \\        !kir_ir_tile_in_bounds(c_count, c_off, c_stride) ||
+        \\        !kir_ir_tile_in_bounds(out_count, out_off, out_stride)) {
+        \\        return;
+        \\    }
         \\    const uint32_t lane = kir_ir_linear_tid() & 31u;
         \\    for (uint32_t e = 0u; e < 8u; ++e) {
         \\        const uint32_t flat = lane * 8u + e;
@@ -659,19 +680,19 @@ fn emitStmts(k: *const ast.Kernel, stmts: []const ast.StmtId, depth: usize, buf:
             },
             .wmma_16x16_f16 => |wm| {
                 try appendIndent(buf, allocator, depth);
-                try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_wmma_16x16_f16({s}, static_cast<uint32_t>(", .{k.lds[wm.a_lds].name});
+                try appendFmt(buf, allocator, "hix2_kir_ir::kir_ir_wmma_16x16_f16({s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.a_lds].name, k.lds[wm.a_lds].count });
                 try emitExpr(k, wm.a_off, buf, allocator);
                 try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
                 try emitExpr(k, wm.a_stride, buf, allocator);
-                try appendFmt(buf, allocator, "), {s}, static_cast<uint32_t>(", .{k.lds[wm.b_lds].name});
+                try appendFmt(buf, allocator, "), {s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.b_lds].name, k.lds[wm.b_lds].count });
                 try emitExpr(k, wm.b_off, buf, allocator);
                 try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
                 try emitExpr(k, wm.b_stride, buf, allocator);
-                try appendFmt(buf, allocator, "), {s}, static_cast<uint32_t>(", .{k.lds[wm.c_lds].name});
+                try appendFmt(buf, allocator, "), {s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.c_lds].name, k.lds[wm.c_lds].count });
                 try emitExpr(k, wm.c_off, buf, allocator);
                 try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
                 try emitExpr(k, wm.c_stride, buf, allocator);
-                try appendFmt(buf, allocator, "), {s}, static_cast<uint32_t>(", .{k.lds[wm.out_lds].name});
+                try appendFmt(buf, allocator, "), {s}, {d}u, static_cast<uint32_t>(", .{ k.lds[wm.out_lds].name, k.lds[wm.out_lds].count });
                 try emitExpr(k, wm.out_off, buf, allocator);
                 try buf.appendSlice(allocator, "), static_cast<uint32_t>(");
                 try emitExpr(k, wm.out_stride, buf, allocator);
