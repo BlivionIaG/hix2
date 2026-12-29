@@ -29,7 +29,7 @@ The request enters the HTTP server, is normalized and tokenized, and is enqueued
 The HTTP server in `src/server/io_uring_http.zig` handles requests with Linux `io_uring` and falls back to POSIX sockets on macOS. It bounds headers, request bodies, and concurrent connections so an oversized request fails before touching model state. Protocol adapters in `src/server/openai_anthropic.zig`, `src/server/spotlight.zig`, and `src/server/systemone_api.zig` translate wire formats into one internal request. The model engines stay independent of API dialects.
 
 - **Generation:** `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/messages` stream SSE token deltas. The same path accepts text, image, video, and audio content and serves LFM3 speech output.
-- **Music generation:** `/v1/audio/generations` runs the ACE-Music pipeline when an ACE-Music model is loaded and returns `501` otherwise.
+- **Music reference path:** `/v1/audio/generations` invokes the ACE-Music reference pipeline when an ACE-Music model is loaded and returns `501` otherwise; its text embedding and PCM synthesis are deterministic placeholders until the neural components are integrated.
 - **Scoring and decisions:** `/v1/spotlight` scores candidate items without generating tokens; `/v1/decisions` (and its System One aliases) runs one forward pass and returns structured output.
 - **Operations:** `/health`, `/v1/models`, `/metrics`, and `/debug/profile` report model, device, and profiling state. The wire protocols and limits are in [guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md) and [MANUAL.md](MANUAL.md).
 
@@ -71,7 +71,7 @@ All execution paths submit work through the `DeviceHAL` interface in `src/hal/ha
 | HIP Thin (`--backend hip`) | `dlopen("libamdhip64.so")` on glibc | Profiler/debugger compatibility only (`rocprofv3` / `rocgdb`); not a production serving backend and omitted from static musl/distroless builds. |
 | CPU SIMD (`--backend cpu`) | Linux and macOS hosts | GPU-free serving, tests, and benchmarks with separate AVX2, AVX-512, and NEON entry points. |
 
-Additional generators use the same HAL boundary: `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations`, while `minimax_h3` video generation with `hw_encode` runs through `hix2 video`.
+Additional generators use the same HAL boundary: `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` as a reference pipeline with placeholder text embedding and PCM synthesis, while `minimax_h3` video generation with `hw_encode` runs through `hix2 video`.
 
 ## 3. Memory, weights, and caches
 
