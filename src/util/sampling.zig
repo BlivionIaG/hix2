@@ -124,39 +124,54 @@ pub fn computeLogprobAndTopK(
     }
 
     const Cand = struct { v: f64, id: u32 };
+    const heap_cmp = struct {
+        // Returns true when `a` is strictly worse than `b` (smaller logit, or larger id on tie).
+        fn worse(a: Cand, b: Cand) bool {
+            return a.v < b.v or (a.v == b.v and a.id > b.id);
+        }
+        // Returns true when `a` ranks before `b` (larger logit, or smaller id on tie).
+        fn better(_: void, a: Cand, b: Cand) bool {
+            return a.v > b.v or (a.v == b.v and a.id < b.id);
+        }
+    };
     const top_cands = try allocator.alloc(Cand, k_lim);
     defer allocator.free(top_cands);
 
+    // Maintain a bounded min-heap of size `k_lim` with the worst retained candidate at index 0.
     var m: usize = 0;
-    // Maintain `top_cands[0..m]` sorted descending by (v, -id) so worst is at `m - 1`.
     for (logits, 0..) |raw, i| {
         const v = sanitizeFiniteLogit(raw, softcap);
-        const id: u32 = @intCast(i);
-        if (m == k_lim) {
-            const worst = top_cands[m - 1];
-            if (v < worst.v or (v == worst.v and id > worst.id)) continue;
-            var pos: usize = m - 1;
-            while (pos > 0) {
-                const prev = top_cands[pos - 1];
-                if (v > prev.v or (v == prev.v and id < prev.id)) {
-                    top_cands[pos] = prev;
-                    pos -= 1;
-                } else break;
-            }
-            top_cands[pos] = .{ .v = v, .id = id };
-        } else {
+        const cand = Cand{ .v = v, .id = @intCast(i) };
+        if (m < k_lim) {
             var pos: usize = m;
+            top_cands[pos] = cand;
             while (pos > 0) {
-                const prev = top_cands[pos - 1];
-                if (v > prev.v or (v == prev.v and id < prev.id)) {
-                    top_cands[pos] = prev;
-                    pos -= 1;
-                } else break;
+                const parent = (pos - 1) / 2;
+                if (!heap_cmp.worse(top_cands[pos], top_cands[parent])) break;
+                const tmp = top_cands[pos];
+                top_cands[pos] = top_cands[parent];
+                top_cands[parent] = tmp;
+                pos = parent;
             }
-            top_cands[pos] = .{ .v = v, .id = id };
             m += 1;
+        } else {
+            if (!heap_cmp.worse(top_cands[0], cand)) continue;
+            top_cands[0] = cand;
+            var pos: usize = 0;
+            while (true) {
+                const left = pos * 2 + 1;
+                if (left >= m) break;
+                const right = left + 1;
+                const worst_child = if (right < m and heap_cmp.worse(top_cands[right], top_cands[left])) right else left;
+                if (!heap_cmp.worse(top_cands[worst_child], top_cands[pos])) break;
+                const tmp = top_cands[pos];
+                top_cands[pos] = top_cands[worst_child];
+                top_cands[worst_child] = tmp;
+                pos = worst_child;
+            }
         }
     }
+    std.mem.sort(Cand, top_cands[0..m], {}, heap_cmp.better);
 
     const out = try allocator.alloc(TopLogprob, m);
     for (top_cands[0..m], 0..) |cd, j| {

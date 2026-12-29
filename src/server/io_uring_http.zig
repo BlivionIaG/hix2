@@ -321,7 +321,6 @@ const ConnState = struct {
     logprobs_acc: std.ArrayList(OwnedLogprobAcc) = .empty,
     completion_text_offset: usize = 0,
     completion_lp_cursor: usize = 0,
-    echo_prompt_ids: std.ArrayList(u32) = .empty,
 };
 
 pub const HttpParseResult = struct {
@@ -721,12 +720,7 @@ pub const IoUringHttpServer = struct {
                 .audio_generations => |ag| self.allocator.free(ag.body),
                 .cancel => {},
                 .spotlight => |sp| sp.pending.destroy(),
-                .prompt_logprobs => |pl| {
-                    self.allocator.free(pl.model_name);
-                    self.allocator.free(pl.prompt_ids);
-                    for (pl.stop_sequences) |s| self.allocator.free(s);
-                    if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
-                },
+                .prompt_logprobs => |pl| self.freePromptLogprobsCmd(pl),
             }
         }
         self.inbox.deinit(self.allocator);
@@ -827,7 +821,6 @@ pub const IoUringHttpServer = struct {
         c.logprobs_acc.clearRetainingCapacity();
         c.completion_text_offset = 0;
         c.completion_lp_cursor = 0;
-        c.echo_prompt_ids.clearRetainingCapacity();
         c.decode_constraint.deinit();
         c.decode_constraint = .{ .allocator = self.allocator, .enabled = false };
     }
@@ -984,7 +977,6 @@ pub const IoUringHttpServer = struct {
         if (c.stop_sequences.len > 0) self.allocator.free(c.stop_sequences);
         for (c.logprobs_acc.items) |*lp| lp.deinit(self.allocator);
         c.logprobs_acc.deinit(self.allocator);
-        c.echo_prompt_ids.deinit(self.allocator);
         c.* = .{};
     }
 
@@ -1773,8 +1765,8 @@ pub const IoUringHttpServer = struct {
                 errdefer if (!prompt_ids_transferred) self.allocator.free(prompt_ids);
                 const eos_id = (if (self.tok) |t| t.eos_id else null) orelse self.default_eos_id;
 
-                // Reject streamed prompt_logprobs explicitly with HTTP 400 (matching vLLM).
-                if (req.route == .completions and req.prompt_logprobs != null and req.sampling.stream) {
+                // Reject streamed prompt_logprobs and streamed echo+logprobs explicitly with HTTP 400.
+                if (req.route == .completions and req.sampling.stream and (req.prompt_logprobs != null or (req.echo and req.logprobs))) {
                     return error.InvalidJsonBody;
                 }
                 // Dedicated synchronous eval path for non-streaming `/v1/completions` with
@@ -1862,7 +1854,6 @@ pub const IoUringHttpServer = struct {
                 c.logprobs_acc.clearRetainingCapacity();
                 c.completion_text_offset = 0;
                 c.completion_lp_cursor = 0;
-                c.echo_prompt_ids.clearRetainingCapacity();
                 if (c.escaped_model_owned and c.escaped_model_name.len > 0) self.allocator.free(c.escaped_model_name);
                 c.escaped_model_name = &.{};
                 c.escaped_model_owned = false;
@@ -1880,9 +1871,6 @@ pub const IoUringHttpServer = struct {
                 c.first_tok_ns = 0;
                 c.stream_text_acc.clearRetainingCapacity();
                 if (req.route == .completions and req.echo) {
-                    if (req.logprobs and req.sampling.stream) {
-                        try c.echo_prompt_ids.appendSlice(self.allocator, prompt_ids);
-                    }
                     if (req.prompt_token_ids) |tids| {
                         for (tids) |tid| {
                             const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
@@ -2036,38 +2024,8 @@ pub const IoUringHttpServer = struct {
                     }
                 }.run);
             } else if (c.route == .completions and c.stream_text_acc.items.len > 0) {
-                // Emit echoed prompt text as the initial SSE delta (independent of logprobs).
-                if (c.want_logprobs and c.echo_prompt_ids.items.len > 0) {
-                    const n_p = c.echo_prompt_ids.items.len;
-                    const opt_entries = try self.allocator.alloc(?api.DecodedTokenLogprob, n_p);
-                    defer self.allocator.free(opt_entries);
-                    @memset(opt_entries, null);
-                    var tok_strs = try self.allocator.alloc([]const u8, n_p);
-                    defer self.allocator.free(tok_strs);
-                    var fallback_bufs = try self.allocator.alloc([1]u8, n_p);
-                    defer self.allocator.free(fallback_bufs);
-                    for (c.echo_prompt_ids.items, 0..) |tid, i| {
-                        if (self.tok) |t| {
-                            tok_strs[i] = t.decodedTokenBytes(tid, false);
-                        } else {
-                            fallback_bufs[i] = .{@intCast('a' + (tid % 26))};
-                            tok_strs[i] = fallback_bufs[i][0..];
-                        }
-                    }
-                    try appendHttpChunkWith(
-                        self.allocator,
-                        &c.tx_pending,
-                        .{ c.req_id, c.escaped_model_name, c.stream_text_acc.items, opt_entries, tok_strs },
-                        struct {
-                            fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-                                try api.appendOpenAiSseCompletionDeltaWithLogprobsEscaped(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], 0, null);
-                            }
-                        }.run,
-                    );
-                    c.echo_prompt_ids.clearRetainingCapacity();
-                } else {
-                    try self.appendOpenAiChunkedDelta(c, c.stream_text_acc.items, null);
-                }
+                // Emit echoed prompt text as the initial SSE delta (stream+echo+logprobs is rejected above).
+                try self.appendOpenAiChunkedDelta(c, c.stream_text_acc.items, null);
                 c.completion_text_offset = c.stream_text_acc.items.len;
                 c.stream_text_acc.clearRetainingCapacity();
             }
@@ -2945,7 +2903,7 @@ pub const IoUringHttpServer = struct {
             defer sm.deinit(self.allocator);
             var matched = false;
             for (res.completion_tokens, 0..) |tid, j| {
-                const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
+                const s = if (self.tok) |t| t.decodedTokenBytes(tid, true) else &[_]u8{@intCast('a' + (tid % 26))};
                 var sr = try sm.push(self.allocator, s);
                 defer sr.deinit(self.allocator);
                 if (sr.emit.len > 0) try text_buf.appendSlice(aa, sr.emit);
@@ -2964,7 +2922,7 @@ pub const IoUringHttpServer = struct {
             }
         } else {
             for (res.completion_tokens) |tid| {
-                const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
+                const s = if (self.tok) |t| t.decodedTokenBytes(tid, true) else &[_]u8{@intCast('a' + (tid % 26))};
                 try text_buf.appendSlice(aa, s);
             }
         }
@@ -3391,6 +3349,13 @@ pub const IoUringHttpServer = struct {
     const SpotlightCmd = @FieldType(EngineCmd, "spotlight");
     const PromptLogprobsCmd = @FieldType(EngineCmd, "prompt_logprobs");
 
+    fn freePromptLogprobsCmd(self: *IoUringHttpServer, pl: PromptLogprobsCmd) void {
+        self.allocator.free(pl.model_name);
+        self.allocator.free(pl.prompt_ids);
+        for (pl.stop_sequences) |s| self.allocator.free(s);
+        if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
+    }
+
     fn isConnLive(self: *const IoUringHttpServer, conn_idx: usize, conn_gen: u32) bool {
         return conn_idx < self.conn_live_gen.len and self.conn_live_gen[conn_idx].load(.acquire) == conn_gen;
     }
@@ -3518,10 +3483,7 @@ pub const IoUringHttpServer = struct {
         local_events: *std.ArrayList(EngineEvent),
     ) enum { done, busy_retry, fatal } {
         if (!self.isConnLive(pl.conn_idx, pl.conn_gen)) {
-            self.allocator.free(pl.model_name);
-            self.allocator.free(pl.prompt_ids);
-            for (pl.stop_sequences) |s| self.allocator.free(s);
-            if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
+            self.freePromptLogprobsCmd(pl);
             return .done;
         }
         const json_body = self.runPromptLogprobsFormat(
@@ -3538,10 +3500,7 @@ pub const IoUringHttpServer = struct {
             if (err == error.EngineBusy and self.engine.hasActiveWork()) {
                 return .busy_retry;
             }
-            self.allocator.free(pl.model_name);
-            self.allocator.free(pl.prompt_ids);
-            for (pl.stop_sequences) |s| self.allocator.free(s);
-            if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
+            self.freePromptLogprobsCmd(pl);
             local_events.append(self.allocator, .{ .prompt_logprobs_err = .{
                 .conn_idx = pl.conn_idx,
                 .conn_gen = pl.conn_gen,
@@ -3555,10 +3514,7 @@ pub const IoUringHttpServer = struct {
             };
             return .done;
         };
-        self.allocator.free(pl.model_name);
-        self.allocator.free(pl.prompt_ids);
-        for (pl.stop_sequences) |s| self.allocator.free(s);
-        if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
+        self.freePromptLogprobsCmd(pl);
         local_events.append(self.allocator, .{ .prompt_logprobs_done = .{
             .conn_idx = pl.conn_idx,
             .conn_gen = pl.conn_gen,
@@ -3601,10 +3557,7 @@ pub const IoUringHttpServer = struct {
                     .audio_generations => |ag| self.allocator.free(ag.body),
                     .cancel => {},
                     .spotlight => |sp| sp.pending.destroy(),
-                    .prompt_logprobs => |pl| {
-                        self.allocator.free(pl.model_name);
-                        self.allocator.free(pl.prompt_ids);
-                    },
+                    .prompt_logprobs => |pl| self.freePromptLogprobsCmd(pl),
                 }
             }
             local_cmds.deinit(self.allocator);
@@ -3613,8 +3566,7 @@ pub const IoUringHttpServer = struct {
         var deferred_pl_head: usize = 0;
         defer {
             for (deferred_prompt_lp.items[deferred_pl_head..]) |pl| {
-                self.allocator.free(pl.model_name);
-                self.allocator.free(pl.prompt_ids);
+                self.freePromptLogprobsCmd(pl);
             }
             deferred_prompt_lp.deinit(self.allocator);
         }
@@ -3793,14 +3745,12 @@ pub const IoUringHttpServer = struct {
                     },
                     .prompt_logprobs => |pl| {
                         if (!self.isConnLive(pl.conn_idx, pl.conn_gen)) {
-                            self.allocator.free(pl.model_name);
-                            self.allocator.free(pl.prompt_ids);
+                            self.freePromptLogprobsCmd(pl);
                             continue;
                         }
                         if (self.engine.hasActiveWork() or deferred_pl_head < deferred_prompt_lp.items.len or deferred_sp_head < deferred_spotlights.items.len or deferred_eq_head < deferred_enqueues.items.len) {
                             deferred_prompt_lp.append(self.allocator, pl) catch |err| {
-                                self.allocator.free(pl.model_name);
-                                self.allocator.free(pl.prompt_ids);
+                                self.freePromptLogprobsCmd(pl);
                                 self.io_mu.lock();
                                 self.worker_err = err;
                                 self.io_mu.unlock();
@@ -3812,8 +3762,7 @@ pub const IoUringHttpServer = struct {
                                 .done => {},
                                 .busy_retry => {
                                     deferred_prompt_lp.append(self.allocator, pl) catch |err| {
-                                        self.allocator.free(pl.model_name);
-                                        self.allocator.free(pl.prompt_ids);
+                                        self.freePromptLogprobsCmd(pl);
                                         self.io_mu.lock();
                                         self.worker_err = err;
                                         self.io_mu.unlock();
@@ -8010,6 +7959,14 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
                 defer pa.free(sl_resp);
                 ctx.stage = "h_done";
                 if (std.mem.indexOf(u8, sl_resp, "data: [DONE]") == null) return;
+
+                // (i) /v1/completions stream=true + echo=true + logprobs=5 -> HTTP 400
+                ctx.stage = "i_exchange";
+                const sel_body = "{\"model\":\"test\",\"stream\":true,\"prompt\":\"hi\",\"max_tokens\":1,\"echo\":true,\"logprobs\":5}";
+                const sel_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sel_body.len, sel_body }) catch return;
+                defer pa.free(sel_req);
+                const sel_resp = tcpExchange(pa, ctx.port, sel_req, "400 Bad Request") catch return;
+                defer pa.free(sel_resp);
                 ctx.stage = "ok";
                 ctx.ok = true;
             }

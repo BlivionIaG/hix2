@@ -1618,6 +1618,9 @@ pub fn parseApiRequestWithOpts(
         if (prompt_logprobs_req != null and sampling.stream) {
             return error.InvalidJsonBody;
         }
+        if (echo_req and logprobs_req and sampling.stream) {
+            return error.InvalidJsonBody;
+        }
         sampling.logprobs = logprobs_req;
         sampling.top_logprobs = top_logprobs_req;
     }
@@ -5327,6 +5330,7 @@ test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":25}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":257}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":64,\"stream\":true}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"echo\":true,\"logprobs\":5,\"stream\":true}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"echo\":1}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":[1,-2,3]}", "q", .chatml));
 }
