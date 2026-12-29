@@ -1487,7 +1487,7 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
     uint32_t k_wave,
     uint32_t khalf,
     uint32_t lane) {
-    if (k_wave >= n_kt) return 0;
+    if (n_words == 0u || k_wave >= n_kt) return 0;
 
     // Loop-invariant lane parameters per codec.
     const uint32_t h = lane & 1u;
@@ -1529,22 +1529,21 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
     const size_t kt_stride = IS_SOA
         ? (static_cast<size_t>(n_words) * n_rt)
         : (static_cast<size_t>(n_rt) * n_words);
+    const size_t kt_step4 = kt_stride * 4u;
+    const size_t kt_step8 = kt_stride * 8u;
+    // Branchless clamped lanes eliminate saveexec+cbranch in the inner loop.
+    // All shuffles only read indices < n_words, and vz_from_v() always yields 0.
+    const uint32_t safe_lo = (lane < n_words) ? lane : 0u;
+    const uint32_t safe_hi = (IS_C10 && (n_words > 32u) && (32u + lane < n_words)) ? (32u + lane) : 0u;
     const size_t lane_off = IS_SOA
-        ? (static_cast<size_t>(lane) * n_rt + rt)
-        : (static_cast<size_t>(rt) * n_words + lane);
+        ? (static_cast<size_t>(safe_lo) * n_rt + rt)
+        : (static_cast<size_t>(rt) * n_words + safe_lo);
     const size_t hi_lane_off = IS_SOA
-        ? (static_cast<size_t>(32u + lane) * n_rt + rt)
-        : (static_cast<size_t>(rt) * n_words + 32u + lane);
-    const bool lane_lo_ok = (lane < n_words);
-    const bool lane_hi_ok = IS_C10 && (n_words > 32u) && (32u + lane < n_words);
+        ? (static_cast<size_t>(safe_hi) * n_rt + rt)
+        : (static_cast<size_t>(rt) * n_words + safe_hi);
 
-    auto load_lo = [&](uint32_t kt) __attribute__((always_inline)) -> uint32_t {
-        if (!lane_lo_ok) return 0u;
-        return hix2_kir::kir_load_u32_nt_view(codes + static_cast<size_t>(kt) * kt_stride + lane_off, view, use_slc);
-    };
-    auto load_hi = [&](uint32_t kt) __attribute__((always_inline)) -> uint32_t {
-        if (!lane_hi_ok) return 0u;
-        return hix2_kir::kir_load_u32_nt_view(codes + static_cast<size_t>(kt) * kt_stride + hi_lane_off, view, use_slc);
+    auto load_ptr = [&](G_CPTR(uint32_t) p) __attribute__((always_inline)) -> uint32_t {
+        return hix2_kir::kir_load_u32_nt_view(p, view, use_slc);
     };
     auto decode_one = [&](uint32_t wc, uint32_t whc, uint32_t& q0, uint32_t& q1) __attribute__((always_inline)) {
         if constexpr (CID == 17) {
@@ -1607,29 +1606,74 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
 
     int32_t acc_i = 0;
     uint32_t kt = k_wave;
-    uint32_t wc = load_lo(kt);
-    uint32_t whc = IS_C10 ? load_hi(kt) : 0u;
-    uint32_t xc = (kt << 2) + (khalf << 1);
-    uint32_t x0c = x_u32[xc + 0u];
-    uint32_t x1c = x_u32[xc + 1u];
-    #pragma unroll 1
-    for (; kt + 4u < n_kt; kt += 4u) {
-        const uint32_t ktn = kt + 4u;
-        const uint32_t wn = load_lo(ktn);
-        const uint32_t whn = IS_C10 ? load_hi(ktn) : 0u;
-        const uint32_t xn = (ktn << 2) + (khalf << 1);
-        const uint32_t x0n = x_u32[xn + 0u];
-        const uint32_t x1n = x_u32[xn + 1u];
+    G_CPTR(uint32_t) w_ptr = codes + static_cast<size_t>(kt) * kt_stride + lane_off;
+    G_CPTR(uint32_t) wh_ptr = codes + static_cast<size_t>(kt) * kt_stride + hi_lane_off;
+    G_CPTR(uint2) x_ptr = reinterpret_cast<G_CPTR(uint2)>(x_u32 + (kt << 2) + (khalf << 1));
+
+    if (kt + 4u >= n_kt) {
+        const uint32_t wc = load_ptr(w_ptr);
+        const uint32_t whc = IS_C10 ? load_ptr(wh_ptr) : 0u;
+        const uint2 xc = *x_ptr;
         uint32_t q03 = 0u, q47 = 0u;
         decode_one(wc, whc, q03, q47);
-        acc_i = hix2_kir::kir_dot4_i8(q03, x0c, acc_i);
-        acc_i = hix2_kir::kir_dot4_i8(q47, x1c, acc_i);
-        wc = wn; whc = whn; x0c = x0n; x1c = x1n;
+        acc_i = hix2_kir::kir_dot4_i8(q03, xc.x, acc_i);
+        acc_i = hix2_kir::kir_dot4_i8(q47, xc.y, acc_i);
+        return acc_i;
     }
+
+    uint32_t wc0 = load_ptr(w_ptr);
+    uint32_t wc1 = load_ptr(w_ptr + kt_step4);
+    uint32_t whc0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
+    uint32_t whc1 = IS_C10 ? load_ptr(wh_ptr + kt_step4) : 0u;
+    uint2 xc0 = x_ptr[0];
+    uint2 xc1 = x_ptr[8];
+    w_ptr += kt_step8;
+    wh_ptr += kt_step8;
+    x_ptr += 16;
+
+    #pragma unroll 1
+    for (; kt + 12u < n_kt; kt += 8u) {
+        const uint32_t wn0 = load_ptr(w_ptr);
+        const uint32_t wn1 = load_ptr(w_ptr + kt_step4);
+        const uint32_t whn0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
+        const uint32_t whn1 = IS_C10 ? load_ptr(wh_ptr + kt_step4) : 0u;
+        const uint2 xn0 = x_ptr[0];
+        const uint2 xn1 = x_ptr[8];
+        w_ptr += kt_step8;
+        wh_ptr += kt_step8;
+        x_ptr += 16;
+
+        uint32_t q03 = 0u, q47 = 0u;
+        decode_one(wc0, whc0, q03, q47);
+        acc_i = hix2_kir::kir_dot4_i8(q03, xc0.x, acc_i);
+        acc_i = hix2_kir::kir_dot4_i8(q47, xc0.y, acc_i);
+
+        decode_one(wc1, whc1, q03, q47);
+        acc_i = hix2_kir::kir_dot4_i8(q03, xc1.x, acc_i);
+        acc_i = hix2_kir::kir_dot4_i8(q47, xc1.y, acc_i);
+
+        wc0 = wn0; wc1 = wn1;
+        whc0 = whn0; whc1 = whn1;
+        xc0 = xn0; xc1 = xn1;
+    }
+
     uint32_t q03 = 0u, q47 = 0u;
-    decode_one(wc, whc, q03, q47);
-    acc_i = hix2_kir::kir_dot4_i8(q03, x0c, acc_i);
-    acc_i = hix2_kir::kir_dot4_i8(q47, x1c, acc_i);
+    decode_one(wc0, whc0, q03, q47);
+    acc_i = hix2_kir::kir_dot4_i8(q03, xc0.x, acc_i);
+    acc_i = hix2_kir::kir_dot4_i8(q47, xc0.y, acc_i);
+
+    decode_one(wc1, whc1, q03, q47);
+    acc_i = hix2_kir::kir_dot4_i8(q03, xc1.x, acc_i);
+    acc_i = hix2_kir::kir_dot4_i8(q47, xc1.y, acc_i);
+
+    if (kt + 8u < n_kt) {
+        const uint32_t wc2 = load_ptr(w_ptr);
+        const uint32_t whc2 = IS_C10 ? load_ptr(wh_ptr) : 0u;
+        const uint2 xc2 = x_ptr[0];
+        decode_one(wc2, whc2, q03, q47);
+        acc_i = hix2_kir::kir_dot4_i8(q03, xc2.x, acc_i);
+        acc_i = hix2_kir::kir_dot4_i8(q47, xc2.y, acc_i);
+    }
     return acc_i;
 }
 
