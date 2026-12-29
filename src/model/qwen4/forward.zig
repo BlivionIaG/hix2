@@ -3396,103 +3396,18 @@ fn submitRoutedMoeHi2V7Grouped(
         }
         break :blk_pw2 true;
     };
-    // Metal small-M unique-expert dedup (M=2..8, pairs<=128): groups routed pairs by expert
-    // so w13 and w2 read and decode each unique expert's weights ONCE instead of once per pair.
-    const w13_f32_metal_ok: bool = blk_w13g: {
-        if (!rk.k.is_metal or kv7.moe_gemv_pair_f32 == null or (H & 7) != 0) break :blk_w13g false;
-        for (e13_list) |m13| {
-            if (m13.desc_va == 0) continue;
-            if ((m13.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m13.blk_k != 0) break :blk_w13g false;
-            const c = m13.uniform_cid;
-            if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_w13g false;
-        }
-        break :blk_w13g true;
-    };
-    const w2_fwht_fused_ok: bool = blk_w2f: {
-        if (!rk.k.is_metal or inter != 512 or (H & 127) != 0 or kv7.moe_gemv_pair_fwht_unrot128 == null) break :blk_w2f false;
-        for (e2_list) |m2| {
-            if (m2.desc_va == 0) continue;
-            if ((m2.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m2.blk_k != 0 or m2.k_out != 0 or
-                m2.rot_in > 128 or m2.rot_out != 128 or m2.inv_col_scale_va != 0) break :blk_w2f false;
-            const c = m2.uniform_cid;
-            if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_w2f false;
-        }
-        break :blk_w2f true;
-    };
-    const can_group_metal: bool = rk.k.is_metal and
-        m_tokens >= 2 and m_tokens <= 8 and
-        can_dedup_w13 and
-        w13_f32_metal_ok and w2_fwht_fused_ok and
-        pairs <= 128 and n_exp <= 512 and top_k > 0 and
-        rk.k.moe_group_small_m.symbol_ptr != 0 and
-        kv7.moe_gemv_pair_grouped_f32 != null and
-        kv7.moe_gemv_pair_grouped_fwht_unrot128 != null and
-        rk.scratch.cta.size >= @as(usize, pairs) * 24 and
-        rk.scratch.ncta.size >= 4;
-    if (can_group_metal) {
-        const grp_args = abi.Hix2Qwen4MoeGroupSmallMArgs{
-            .router_ids_va = rids_va,
-            .groups_va = rk.scratch.cta.va,
-            .num_uniq_va = rk.scratch.ncta.va,
-            .pairs = pairs,
-            .top_k = top_k,
-            .expert_mod = n_exp,
-            .pad = 0, // mode=0 => max_cnt=8
-        };
-        try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
-        const w13g_args = hi2_v7_loader.Hix2Qwen4Hi2V7MoeSortedArgs{
-            .x_i8_va = rk.scratch.x_i8.va,
-            .x_sc_va = rk.scratch.x_sc.va,
-            .x_raw_va = blk_in_va,
-            .expert_tbl_va = lw.moe.v7_w13_tbl.va,
-            .sorted_ids_va = 0,
-            .cta_info_va = rk.scratch.cta.va,
-            .num_ctas_va = rk.scratch.ncta.va,
-            .out_va = rk.scratch.gu.va,
-            .pairs = pairs,
-            .x_src_div = top_k,
-            .out_stride = 2 * inter,
-            .x_stride = H,
-            .x_raw_stride = H,
-            .expert_mod = n_exp,
-            .flags = abi.HIX2_HI2V7_USE_SLC_BIT | w13_dedup_flag,
-            .pad0 = 0,
-        };
-        try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_grouped_f32.?, .{ (2 * inter) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13g_args), null, q_pipe);
-        if (sh_state) |ss| {
-            if (ss.* != .done and ss.* != .gate_up_mm_main) {
-                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
-            }
-        }
-        const w2g_args = hi2_v7_loader.Hix2Qwen4Hi2V7MoeSortedArgs{
-            .x_i8_va = 0,
-            .x_sc_va = 0,
-            .x_raw_va = rk.scratch.gu.va,
-            .expert_tbl_va = lw.moe.v7_w2_tbl.va,
-            .sorted_ids_va = 0,
-            .cta_info_va = rk.scratch.cta.va,
-            .num_ctas_va = rk.scratch.ncta.va,
-            .out_va = r_out_va,
-            .pairs = pairs,
-            .x_src_div = 1,
-            .out_stride = H,
-            .x_stride = inter,
-            .x_raw_stride = 2 * inter,
-            .expert_mod = n_exp,
-            .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
-            .pad0 = 0,
-        };
-        try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_grouped_fwht_unrot128.?, .{ H / 128, pairs, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&w2g_args), null, q_pipe);
-        if (sh_state) |ss| {
-            if (ss.* != .done and ss.* != .gate_up_mm_main) {
-                try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
-            }
-        }
-        return;
-    }
-
     if (rk.k.is_metal) {
-        const k_w13 = if (w13_f32_metal_ok) kv7.moe_gemv_pair_f32.? else k_gemv;
+        const w13_f32_ok: bool = blk_wf32: {
+            if (kv7.moe_gemv_pair_f32 == null or (H & 7) != 0) break :blk_wf32 false;
+            for (e13_list) |m13| {
+                if (m13.desc_va == 0) continue;
+                if ((m13.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m13.blk_k != 0) break :blk_wf32 false;
+                const c = m13.uniform_cid;
+                if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_wf32 false;
+            }
+            break :blk_wf32 true;
+        };
+        const k_w13 = if (w13_f32_ok) kv7.moe_gemv_pair_f32.? else k_gemv;
         try self.device.submitKernelEx(rk.q, k_w13, .{ (2 * inter) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else if (p3tri_gemv_w13_ok) {
         try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_sk4_p3tri.?, .{ (2 * inter) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
@@ -3504,6 +3419,17 @@ fn submitRoutedMoeHi2V7Grouped(
 
     // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization (no separate mtp_swiglu launch).
     // On Metal with K=512, fuse SwiGLU+FWHT+quant directly into w2 unrot128 (zero launch + zero barrier + zero x_i8 DRAM round-trip).
+    const w2_fwht_fused_ok: bool = blk_w2f: {
+        if (!rk.k.is_metal or inter != 512 or (H & 127) != 0 or kv7.moe_gemv_pair_fwht_unrot128 == null) break :blk_w2f false;
+        for (e2_list) |m2| {
+            if (m2.desc_va == 0) continue;
+            if ((m2.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m2.blk_k != 0 or m2.k_out != 0 or
+                m2.rot_in > 128 or m2.rot_out != 128 or m2.inv_col_scale_va != 0) break :blk_w2f false;
+            const c = m2.uniform_cid;
+            if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk_w2f false;
+        }
+        break :blk_w2f true;
+    };
     if (sh_state) |ss| {
         if (ss.* != .done and ss.* != .gate_up_mm_main) {
             try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
