@@ -11249,7 +11249,6 @@ pub fn forwardBatchVerify(
     items: []const types.BatchSeqItem,
     verify: VerifyBatchOpts,
 ) !void {
-    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     return forwardBatchImpl(self, items, &.{}, verify, null);
 }
 
@@ -11512,7 +11511,7 @@ fn checkMetalBatchGuards(
 ) !void {
     if (!self.k.is_metal) return;
     if (self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
-    if (is_verify or is_async) return error.UnsupportedMetalQwen4Forward;
+    if (is_async) return error.UnsupportedMetalQwen4Forward;
     if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
     if (self.w.expert_pager != null) return error.UnsupportedMetalQwen4ExpertPager;
     if (self.cpu_tail != null) return error.UnsupportedMetalQwen4CpuTail;
@@ -13413,7 +13412,7 @@ test "Metal Qwen4 forward fail-closed guards reject unsupported TP, async, verif
     s.tp_world = 1;
 
     // Unsupported engine modes fail closed before touching GPU queues.
-    try std.testing.expectError(error.UnsupportedMetalQwen4Forward, checkMetalBatchGuards(&s, &items, true, false));
+    try checkMetalBatchGuards(&s, &items, true, false);
     try std.testing.expectError(error.UnsupportedMetalQwen4Forward, checkMetalBatchGuards(&s, &items, false, true));
 
     s.w.expert_pager = 1;
