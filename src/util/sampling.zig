@@ -33,6 +33,11 @@ pub const PromptLogprobPos = struct {
     /// Top-K candidates sorted descending by logprob (ties broken by ascending token_id).
     /// Owned by the caller's allocator.
     top: []TopLogprob = &.{},
+
+    pub fn deinit(self: *PromptLogprobPos, allocator: std.mem.Allocator) void {
+        if (self.top.len > 0) allocator.free(self.top);
+        self.top = &.{};
+    }
 };
 
 pub const PromptLogprobsResult = struct {
