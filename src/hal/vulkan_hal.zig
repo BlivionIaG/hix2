@@ -215,6 +215,42 @@ pub const VK_API_VERSION_1_3: u32 = vkMakeApiVersion(0, 1, 3, 0);
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 pub const FORCED_SUBGROUP_SIZE: u32 = 32;
 pub const DEFAULT_PUSH_CONSTANT_BYTES: u32 = 128;
+/// Minimum `maxPushConstantsSize` required to carry the largest `hix2` kernel
+/// ABI argument structs (e.g. `Hix2Qwen4QsaPrepArgs` = 152 B,
+/// `Hix2Qwen4GdnRecNormGateFwhtBankedArgs` = 224 B) directly in push constants.
+pub const MIN_REQUIRED_PUSH_CONSTANT_BYTES: u32 = 256;
+
+/// Wire layout matching `abi.Hix2BlitDesc` (32 bytes) without requiring `@cImport`.
+pub const BlitDesc = extern struct {
+    dst_va: u64,
+    src_va: u64,
+    nbytes: u64,
+    flags: u64,
+};
+
+pub fn isPushConstantSizeSupported(max_push_constants_size: u32) bool {
+    return max_push_constants_size >= MIN_REQUIRED_PUSH_CONSTANT_BYTES;
+}
+
+pub fn packBlitDescsToSegs(descs: []const BlitDesc, out_segs: []hal.SdmaCopySeg) hal.Error!usize {
+    if (out_segs.len < descs.len) return error.OutOfMemory;
+    var n: usize = 0;
+    for (descs) |d| {
+        if (d.nbytes == 0) continue;
+        if (d.nbytes > std.math.maxInt(usize)) return error.InvalidGpu;
+        out_segs[n] = .{
+            .dst_va = d.dst_va,
+            .src_va = d.src_va,
+            .nbytes = @intCast(d.nbytes),
+        };
+        n += 1;
+    }
+    return n;
+}
+
+pub fn recordQueueXferWait(prev_val: u64, new_val: u64) u64 {
+    return @max(prev_val, new_val);
+}
 
 pub const VkApplicationInfo = extern struct {
     sType: VkStructureType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -1226,6 +1262,22 @@ pub fn resolveVaRange(entries: []const AllocEntry, va: u64, nbytes: u64) ?VaLook
     return null;
 }
 
+pub const AllocLookup = struct {
+    entry: AllocEntry,
+    offset: VkDeviceSize,
+};
+
+pub fn resolveAllocRange(entries: []const AllocEntry, va: u64, nbytes: u64) ?AllocLookup {
+    const end = std.math.add(u64, va, nbytes) catch return null;
+    for (entries) |e| {
+        const e_end = std.math.add(u64, e.va, e.size) catch continue;
+        if (va >= e.va and end <= e_end) {
+            return .{ .entry = e, .offset = va - e.va };
+        }
+    }
+    return null;
+}
+
 pub fn loaderCandidateNames() []const [:0]const u8 {
     return switch (builtin.os.tag) {
         .windows => &.{"vulkan-1.dll"},
@@ -1399,6 +1451,7 @@ const QueueState = struct {
     needs_barrier: bool = false,
     timeline_sem: VkSemaphore = VK_NULL_HANDLE,
     last_submitted_val: u64 = 0,
+    pending_xfer_wait_val: u64 = 0,
     capture_graph: ?*hal.AqlGraph = null,
 };
 
@@ -1699,7 +1752,13 @@ pub const VulkanHal = struct {
             caps.required_subgroup_size_stages,
         );
 
-        if (!caps.has_buffer_device_address or !caps.has_shader_int64 or !caps.has_timeline_semaphore or !caps.has_float16 or !caps.has_int8) {
+        if (!caps.has_buffer_device_address or
+            !caps.has_shader_int64 or
+            !caps.has_timeline_semaphore or
+            !caps.has_float16 or
+            !caps.has_int8 or
+            !isPushConstantSizeSupported(caps.max_push_constants_size))
+        {
             return error.VulkanUnavailable;
         }
 
@@ -1904,7 +1963,7 @@ pub const VulkanHal = struct {
             .transfer_cmds = xfer_cmds,
             .transfer_timeline = xfer_timeline,
             .pipeline_cache = pcache,
-            .push_constant_size = @min(caps.max_push_constants_size, @as(u32, 256)),
+            .push_constant_size = @min(caps.max_push_constants_size, MIN_REQUIRED_PUSH_CONSTANT_BYTES),
         };
     }
 
@@ -2387,7 +2446,7 @@ pub const VulkanHal = struct {
         qs.pending_ops = 0;
     }
 
-    fn flushQueueLocked(ds: *DeviceState, qs: *QueueState, wait_sems: []const VkSemaphore, wait_vals: []const u64, wait_stages: []const VkPipelineStageFlags, signal: ?*hal.Signal) hal.Error!void {
+    fn flushQueueLocked(allocator: std.mem.Allocator, ds: *DeviceState, qs: *QueueState, wait_sems: []const VkSemaphore, wait_vals: []const u64, wait_stages: []const VkPipelineStageFlags, signal: ?*hal.Signal) hal.Error!void {
         const next_val = qs.last_submitted_val + 1;
         var sig_sems: [2]VkSemaphore = undefined;
         var sig_vals: [2]u64 = undefined;
@@ -2404,6 +2463,53 @@ pub const VulkanHal = struct {
             sig_count = 2;
         }
 
+        const xfer_wait_val = qs.pending_xfer_wait_val;
+        const need_xfer_wait = xfer_wait_val > 0 and ds.transfer_timeline != VK_NULL_HANDLE;
+        const extra_waits: usize = if (need_xfer_wait) 1 else 0;
+        const total_waits = wait_sems.len + extra_waits;
+
+        var stack_sems: [8]VkSemaphore = undefined;
+        var stack_vals: [8]u64 = undefined;
+        var stack_stages: [8]VkPipelineStageFlags = undefined;
+        var heap_sems: ?[]VkSemaphore = null;
+        var heap_vals: ?[]u64 = null;
+        var heap_stages: ?[]VkPipelineStageFlags = null;
+        defer {
+            if (heap_sems) |b| allocator.free(b);
+            if (heap_vals) |b| allocator.free(b);
+            if (heap_stages) |b| allocator.free(b);
+        }
+
+        var eff_sems: []const VkSemaphore = wait_sems;
+        var eff_vals: []const u64 = wait_vals;
+        var eff_stages: []const VkPipelineStageFlags = wait_stages;
+        if (need_xfer_wait) {
+            var dst_sems: []VkSemaphore = undefined;
+            var dst_vals: []u64 = undefined;
+            var dst_stages: []VkPipelineStageFlags = undefined;
+            if (total_waits <= stack_sems.len) {
+                dst_sems = stack_sems[0..total_waits];
+                dst_vals = stack_vals[0..total_waits];
+                dst_stages = stack_stages[0..total_waits];
+            } else {
+                heap_sems = allocator.alloc(VkSemaphore, total_waits) catch return error.OutOfMemory;
+                heap_vals = allocator.alloc(u64, total_waits) catch return error.OutOfMemory;
+                heap_stages = allocator.alloc(VkPipelineStageFlags, total_waits) catch return error.OutOfMemory;
+                dst_sems = heap_sems.?;
+                dst_vals = heap_vals.?;
+                dst_stages = heap_stages.?;
+            }
+            @memcpy(dst_sems[0..wait_sems.len], wait_sems);
+            @memcpy(dst_vals[0..wait_vals.len], wait_vals);
+            @memcpy(dst_stages[0..wait_stages.len], wait_stages);
+            dst_sems[wait_sems.len] = ds.transfer_timeline;
+            dst_vals[wait_vals.len] = xfer_wait_val;
+            dst_stages[wait_stages.len] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            eff_sems = dst_sems;
+            eff_vals = dst_vals;
+            eff_stages = dst_stages;
+        }
+
         const has_cmd = qs.recording;
         if (has_cmd) {
             const eres = ds.api.end_command_buffer(qs.cmd_buf);
@@ -2413,16 +2519,16 @@ pub const VulkanHal = struct {
         }
 
         const ts_si: VkTimelineSemaphoreSubmitInfo = .{
-            .waitSemaphoreValueCount = @intCast(wait_vals.len),
-            .pWaitSemaphoreValues = if (wait_vals.len > 0) wait_vals.ptr else null,
+            .waitSemaphoreValueCount = @intCast(eff_vals.len),
+            .pWaitSemaphoreValues = if (eff_vals.len > 0) eff_vals.ptr else null,
             .signalSemaphoreValueCount = sig_count,
             .pSignalSemaphoreValues = &sig_vals,
         };
         const si: VkSubmitInfo = .{
             .pNext = &ts_si,
-            .waitSemaphoreCount = @intCast(wait_sems.len),
-            .pWaitSemaphores = if (wait_sems.len > 0) wait_sems.ptr else null,
-            .pWaitDstStageMask = if (wait_stages.len > 0) wait_stages.ptr else null,
+            .waitSemaphoreCount = @intCast(eff_sems.len),
+            .pWaitSemaphores = if (eff_sems.len > 0) eff_sems.ptr else null,
+            .pWaitDstStageMask = if (eff_sems.len > 0) eff_stages.ptr else null,
             .commandBufferCount = if (has_cmd) 1 else 0,
             .pCommandBuffers = if (has_cmd) @ptrCast(&qs.cmd_buf) else null,
             .signalSemaphoreCount = sig_count,
@@ -2435,6 +2541,9 @@ pub const VulkanHal = struct {
             box.host_state = 1;
         }
         qs.last_submitted_val = next_val;
+        if (need_xfer_wait) {
+            qs.pending_xfer_wait_val = 0;
+        }
         if (has_cmd) {
             qs.cmd_vals[qs.active_slot] = next_val;
             qs.cmd_next_slot +%= 1;
@@ -2529,7 +2638,7 @@ pub const VulkanHal = struct {
         qs.needs_barrier = true;
 
         if (signal != null or opts.flush_doorbell) {
-            try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, signal);
+            try flushQueueLocked(self.allocator, ds, qs, &.{}, &.{}, &.{}, signal);
         }
     }
 
@@ -2541,7 +2650,7 @@ pub const VulkanHal = struct {
         const qs = &self.queues.items[q.idx];
         if (!qs.recording) return;
         const ds = &self.devs[qs.dev_idx];
-        flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null) catch {};
+        flushQueueLocked(self.allocator, ds, qs, &.{}, &.{}, &.{}, null) catch {};
     }
 
     fn submitBarrier(ctx: *anyopaque, q: hal.QueueHandle, deps: []const hal.Signal, signal: ?*hal.Signal) hal.Error!void {
@@ -2600,7 +2709,7 @@ pub const VulkanHal = struct {
             null,
         );
         qs.needs_barrier = false;
-        try flushQueueLocked(ds, qs, wait_sems[0..wn], wait_vals[0..wn], wait_stages[0..wn], signal);
+        try flushQueueLocked(self.allocator, ds, qs, wait_sems[0..wn], wait_vals[0..wn], wait_stages[0..wn], signal);
     }
 
     fn waitSignal(ctx: *anyopaque, q: hal.QueueHandle, sig: *hal.Signal, timeout_ns: u64) hal.Error!void {
@@ -2676,7 +2785,7 @@ pub const VulkanHal = struct {
         for (self.queues.items) |*qs| {
             if (!qs.active or qs.dev_idx != dev) continue;
             if (qs.recording) {
-                try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null);
+                try flushQueueLocked(self.allocator, ds, qs, &.{}, &.{}, &.{}, null);
             }
             if (qs.last_submitted_val > 0) {
                 wait_sems[wn] = qs.timeline_sem;
@@ -2697,10 +2806,10 @@ pub const VulkanHal = struct {
         extra_wait_val: u64,
         order_after_device_compute: bool,
         done_sig: ?*hal.Signal,
-    ) hal.Error!void {
+    ) hal.Error!u64 {
         if (dev >= self.num_devs or !self.devs[dev].active) return error.InvalidGpu;
         const ds = &self.devs[dev];
-        if (segs.len == 0 and done_sig == null) return;
+        if (segs.len == 0 and done_sig == null) return 0;
 
         const regions = self.allocator.alloc(VkBufferCopy, segs.len) catch return error.OutOfMemory;
         defer self.allocator.free(regions);
@@ -2797,6 +2906,48 @@ pub const VulkanHal = struct {
         ds.transfer_vals[xfer.slot] = xfer.val;
         ds.transfer_next_val += 1;
         ds.transfer_next_slot +%= 1;
+        return xfer.val;
+    }
+
+    fn waitQueueIdleLocked(ds: *DeviceState, qs: *QueueState) hal.Error!void {
+        if (qs.last_submitted_val > 0) {
+            const wi: VkSemaphoreWaitInfo = .{
+                .semaphoreCount = 1,
+                .pSemaphores = @ptrCast(&qs.timeline_sem),
+                .pValues = @ptrCast(&qs.last_submitted_val),
+            };
+            const wres = ds.api.wait_semaphores(ds.dev, &wi, hal.DEFAULT_WAIT_TIMEOUT_NS);
+            if (wres != VK_SUCCESS) return mapVkErr(wres);
+        }
+        if (qs.pending_xfer_wait_val > 0 and ds.transfer_timeline != VK_NULL_HANDLE) {
+            const wi: VkSemaphoreWaitInfo = .{
+                .semaphoreCount = 1,
+                .pSemaphores = @ptrCast(&ds.transfer_timeline),
+                .pValues = @ptrCast(&qs.pending_xfer_wait_val),
+            };
+            const wres = ds.api.wait_semaphores(ds.dev, &wi, hal.DEFAULT_WAIT_TIMEOUT_NS);
+            if (wres != VK_SUCCESS) return mapVkErr(wres);
+            qs.pending_xfer_wait_val = 0;
+        }
+    }
+
+    fn readDeviceBytesLocked(self: *VulkanHal, dev: u32, va: u64, dst: []u8) hal.Error!void {
+        if (dst.len == 0) return;
+        const ds = &self.devs[dev];
+        const hit = resolveAllocRange(ds.allocs.items, va, dst.len) orelse return error.InvalidGpu;
+        if (hit.entry.host_ptr) |hp| {
+            @memcpy(dst, hp[@intCast(hit.offset)..][0..dst.len]);
+            return;
+        }
+        const buf: hal.GpuBuf = .{
+            .va = hit.entry.va,
+            .size = hit.entry.size,
+            .handle = hit.entry.buffer,
+            .host_ptr = null,
+            .kind = hit.entry.kind,
+            .dev_idx = dev,
+        };
+        try self.copyViaStaging(buf, @intCast(hit.offset), dst, false);
     }
 
     fn submitCopyAsync(
@@ -2823,14 +2974,72 @@ pub const VulkanHal = struct {
         }
         const ds = &self.devs[qs.dev_idx];
         if (qs.recording) {
-            try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null);
+            try flushQueueLocked(self.allocator, ds, qs, &.{}, &.{}, &.{}, null);
         }
         const seg = [_]hal.SdmaCopySeg{.{ .dst_va = dst_va, .src_va = src_va, .nbytes = nbytes }};
-        try self.submitCopyListInternal(qs.dev_idx, &seg, &.{}, qs.timeline_sem, qs.last_submitted_val, false, signal);
+        const xfer_val = try self.submitCopyListInternal(qs.dev_idx, &seg, &.{}, qs.timeline_sem, qs.last_submitted_val, false, signal);
+        if (xfer_val > 0) {
+            qs.pending_xfer_wait_val = recordQueueXferWait(qs.pending_xfer_wait_val, xfer_val);
+            qs.needs_barrier = true;
+        }
     }
 
-    fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
-        return error.Unsupported;
+    fn submitCopyBatchAsync(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        descs_va: u64,
+        count_va: u64,
+        max_descs: u32,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (q.idx >= self.queues.items.len or !self.queues.items[q.idx].active) return error.InvalidGpu;
+        const qs = &self.queues.items[q.idx];
+        if (qs.capture_graph != null) return error.Unsupported;
+
+        const ds = &self.devs[qs.dev_idx];
+        if (qs.recording) {
+            try flushQueueLocked(self.allocator, ds, qs, &.{}, &.{}, &.{}, null);
+        }
+
+        var count: u32 = max_descs;
+        if (count_va != 0) {
+            // Host must read the GPU-written count before building vkCmdCopyBuffer regions.
+            try waitQueueIdleLocked(ds, qs);
+            var dev_cnt: u32 = 0;
+            try self.readDeviceBytesLocked(qs.dev_idx, count_va, std.mem.asBytes(&dev_cnt));
+            count = @min(count, dev_cnt);
+        }
+
+        if (count == 0 or descs_va == 0) {
+            if (signal != null) {
+                const xfer_val = try self.submitCopyListInternal(qs.dev_idx, &.{}, &.{}, qs.timeline_sem, qs.last_submitted_val, false, signal);
+                if (xfer_val > 0) {
+                    qs.pending_xfer_wait_val = recordQueueXferWait(qs.pending_xfer_wait_val, xfer_val);
+                    qs.needs_barrier = true;
+                }
+            }
+            return;
+        }
+
+        const desc_bytes = std.math.mul(usize, count, @sizeOf(BlitDesc)) catch return error.OutOfMemory;
+        const descs = self.allocator.alloc(BlitDesc, count) catch return error.OutOfMemory;
+        defer self.allocator.free(descs);
+        try self.readDeviceBytesLocked(qs.dev_idx, descs_va, std.mem.sliceAsBytes(descs)[0..desc_bytes]);
+
+        const segs = self.allocator.alloc(hal.SdmaCopySeg, count) catch return error.OutOfMemory;
+        defer self.allocator.free(segs);
+        const seg_n = try packBlitDescsToSegs(descs, segs);
+
+        if (seg_n == 0 and signal == null) return;
+        const xfer_val = try self.submitCopyListInternal(qs.dev_idx, segs[0..seg_n], &.{}, qs.timeline_sem, qs.last_submitted_val, false, signal);
+        if (xfer_val > 0) {
+            qs.pending_xfer_wait_val = recordQueueXferWait(qs.pending_xfer_wait_val, xfer_val);
+            qs.needs_barrier = true;
+        }
     }
 
     fn copyViaStaging(self: *VulkanHal, buf: hal.GpuBuf, offset: usize, slice: []u8, to_device: bool) hal.Error!void {
@@ -2895,6 +3104,13 @@ pub const VulkanHal = struct {
         const wres = ds.api.queue_wait_idle(ds.transfer_queue);
         if (wres != VK_SUCCESS) return mapVkErr(wres);
         ds.transfer_vals[xfer.slot] = 0;
+        if (to_device) {
+            for (self.queues.items) |*qs| {
+                if (qs.active and qs.dev_idx == buf.dev_idx) {
+                    qs.needs_barrier = true;
+                }
+            }
+        }
         if (!to_device) @memcpy(slice, shp[0..slice.len]);
     }
 
@@ -3045,7 +3261,7 @@ pub const VulkanHal = struct {
         const self = fromCtx(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.submitCopyListInternal(dev, segs, wait_sigs, VK_NULL_HANDLE, 0, true, done_sig);
+        _ = try self.submitCopyListInternal(dev, segs, wait_sigs, VK_NULL_HANDLE, 0, true, done_sig);
     }
 };
 
@@ -3236,6 +3452,41 @@ test "resolveVaRange, isValidSpirv, and pipeline cache header validation" {
     var fname_buf: [128]u8 = undefined;
     const fname = try pipelineCacheFileName(&fname_buf, 0x1002, 0x73a1, 0x00010002, uuid);
     try std.testing.expectEqualStrings("vk-1002-73a1-00010002-0102030405060708090a0b0c0d0e0f10.bin", fname);
+}
+
+test "push constant size gate, BlitDesc packing, and transfer wait tracking" {
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(BlitDesc));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(BlitDesc, "dst_va"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(BlitDesc, "src_va"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(BlitDesc, "nbytes"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(BlitDesc, "flags"));
+
+    try std.testing.expect(!isPushConstantSizeSupported(128));
+    try std.testing.expect(!isPushConstantSizeSupported(152));
+    try std.testing.expect(!isPushConstantSizeSupported(224));
+    try std.testing.expect(isPushConstantSizeSupported(256));
+    try std.testing.expect(isPushConstantSizeSupported(512));
+
+    try std.testing.expectEqual(@as(u64, 5), recordQueueXferWait(0, 5));
+    try std.testing.expectEqual(@as(u64, 5), recordQueueXferWait(5, 3));
+    try std.testing.expectEqual(@as(u64, 9), recordQueueXferWait(5, 9));
+
+    const descs = [_]BlitDesc{
+        .{ .dst_va = 0x2000, .src_va = 0x1000, .nbytes = 64, .flags = 0 },
+        .{ .dst_va = 0x4000, .src_va = 0x3000, .nbytes = 0, .flags = 0 },
+        .{ .dst_va = 0x6000, .src_va = 0x5000, .nbytes = 128, .flags = 0 },
+    };
+    var segs: [3]hal.SdmaCopySeg = undefined;
+    const n = try packBlitDescsToSegs(&descs, &segs);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(@as(u64, 0x2000), segs[0].dst_va);
+    try std.testing.expectEqual(@as(u64, 0x1000), segs[0].src_va);
+    try std.testing.expectEqual(@as(usize, 64), segs[0].nbytes);
+    try std.testing.expectEqual(@as(u64, 0x6000), segs[1].dst_va);
+    try std.testing.expectEqual(@as(usize, 128), segs[1].nbytes);
+
+    var tiny: [2]hal.SdmaCopySeg = undefined;
+    try std.testing.expectError(error.OutOfMemory, packBlitDescsToSegs(&descs, &tiny));
 }
 
 test "VulkanHal.create returns VulkanUnavailable cleanly when no Vulkan ICD is installed" {
