@@ -2484,6 +2484,35 @@ fn advanceSharedExpertEx(
                 const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
                 const m7 = moe.sh_down.v7_mat0 orelse return error.MissingHi2V7Mat;
                 if (rk.k.is_metal) {
+                    const can_fuse_sh_swiglu = (m == 1) and
+                        (kv7.gemv_plain8_swiglu_f32 != null) and
+                        (m7.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8) and
+                        ((m7.flags & abi.HIX2_HI2V7_FLAG_SOA) == 0) and
+                        (m7.blk_k == 0 and m7.k_out == 0 and m7.rot_in == 128 and m7.rot_out <= 1) and
+                        (moe.sh_down.desc0.rot_out <= 1) and
+                        (sh_inter >= 128 and sh_inter <= 1024 and (sh_inter & 127) == 0) and
+                        ((m7.rows & 15) == 0) and
+                        ((m7.codes_va & 15) == 0) and
+                        ((rk.scratch.sh_gu.va & 7) == 0) and
+                        ((m7.inv_col_scale_va & 7) == 0);
+                    if (can_fuse_sh_swiglu) {
+                        const mm_args = abi.Hix2Hi2V7MatmulArgs{
+                            .x_i8_va = m7.inv_col_scale_va,
+                            .x_sc_va = 0,
+                            .x_raw_va = rk.scratch.sh_gu.va,
+                            .desc_va = m7.desc_va,
+                            .out_va = rk.scratch.sh_out.va,
+                            .m_tokens = 1,
+                            .out_stride = H,
+                            .x_stride = sh_inter,
+                            .x_raw_stride = 2 * sh_inter,
+                            .flags = 0,
+                            ._pad0 = m7.col_off,
+                        };
+                        try self.device.submitKernelEx(rk.q, kv7.gemv_plain8_swiglu_f32.?, .{ m7.rows / 16, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
+                        state.* = .done;
+                        return;
+                    }
                     const fw_sh_v7 = abi.Hix2FwhtQuantI8Args{
                         .x_va = rk.scratch.sh_gu.va,
                         .inv_col_scale_va = m7.inv_col_scale_va,
