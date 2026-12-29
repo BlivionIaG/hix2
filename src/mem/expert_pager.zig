@@ -1520,7 +1520,8 @@ pub fn ExpertPager(comptime Format: type) type {
         ) !nvme_pager.EnqueueStatus {
             if (layer_idx >= self.num_layers or eid >= self.num_experts) return error.OutOfBounds;
             if (layer_idx > std.math.maxInt(u16) or eid > std.math.maxInt(u16)) return error.OutOfBounds;
-            const offset: u64 = if (self.ssd_store) |ss| try ss.slotOffset(layer_idx, eid) else 0;
+            const ss = self.ssd_store orelse return error.Unsupported;
+            const offset = try ss.slotOffset(layer_idx, eid);
             const resident = self.isExpertResidentInVram(layer_idx, eid);
             return queue.submitCandidate(
                 cold_hits,
@@ -6352,6 +6353,37 @@ test "MoeExpertPager 3-tier SSD offload VRAM->RAM->SSD->VRAM round-trip and CRC 
     try std.testing.expectEqual(vpage.NONE, pager.core.layers[0].pool.entries[victim_eid].ram_slot);
     try std.testing.expect(pager.core.layers[0].pool.ram_free_len >= ram_free_before);
     try std.testing.expectEqual(vpage.Tier.disk, pager.core.layers[0].pool.entries[victim_eid].tier);
+}
+
+test "MoeExpertPager queueColdPrefetchCandidate rejects pagers without an SSD store" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 4;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x311);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x422);
+    defer allocator.free(w2);
+
+    const parsed = try Qwen4Format.parseLayerMetas(allocator, .{ .pack = .{ .w13_blobs = &.{w13}, .w2_blobs = &.{w2} } }, 0, n_exp);
+    defer allocator.free(parsed.metas);
+
+    // RAM-only pager (no SSD store): must return error.Unsupported without queueing offset 0.
+    var pager = try MoeExpertPager.initStaged(allocator, null, null, 1, n_exp, &.{parsed.page_bytes}, .{
+        .vram_slots_per_layer = 2,
+        .ram_slots_per_layer = 2,
+        .min_slots_per_layer = 2,
+    });
+    defer pager.deinit();
+    try pager.stageLayer(0, w13, w2);
+    try std.testing.expect(!pager.ssdOffloadActive());
+
+    var hits = try nvme_pager.ColdHitTable.init(allocator, 1, n_exp, 2);
+    defer hits.deinit();
+    var pf_q = try nvme_pager.HysteresisPrefetchQueue.init(4, 2, 0);
+
+    try std.testing.expectError(error.Unsupported, pager.queueColdPrefetchCandidate(&pf_q, &hits, 0, 1, false));
+    try std.testing.expectError(error.Unsupported, pager.queueColdPrefetchCandidate(&pf_q, &hits, 0, 1, false));
+    try std.testing.expect(pf_q.isEmpty());
+    try std.testing.expectEqual(@as(u4, 0), hits.get(.{ .layer_idx = 0, .expert_idx = 1 }));
 }
 
 test "MoeExpertPager SSD offload preserves zero-eager split-graph residency contract" {

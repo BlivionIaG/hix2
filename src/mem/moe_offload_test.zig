@@ -565,50 +565,60 @@ test "TransportAdmissionPolicy enforces KFD reserve, bandwidth clamp, burst cap,
     try std.testing.expect(pol.invariantHolds());
 
     // Zero or >usable requests fail closed.
-    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(0, false, false, 0, false).reason);
-    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(32 * GiB, false, false, 0, false).reason);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(0, false, false, 0, 0, false).reason);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(32 * GiB, false, false, 0, 0, false).reason);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.invalid_request, pol.requestAdmission(4 * MiB, false, true, 2 * MiB, 4 * MiB, false).reason);
 
     // KFD safety reserve blocks promotion that would dip into last 1 GiB.
-    const rsv = pol.requestAdmission(4 * MiB, false, false, 31 * GiB - 1 * MiB, false);
+    const rsv = pol.requestAdmission(4 * MiB, false, false, 31 * GiB - 1 * MiB, 0, false);
     try std.testing.expect(!rsv.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionReason.vram_reserve_guard, rsv.reason);
 
-    // Eviction safety: pinned victim or dropping below floor are both blocked.
+    // Eviction safety: pinned victim, dropping below floor, or smaller victim than replacement.
     try std.testing.expectEqual(
         nvme_pager.AdmissionReason.eviction_blocked_pinned,
-        pol.requestAdmission(4 * MiB, false, true, 16 * MiB, true).reason,
+        pol.requestAdmission(4 * MiB, false, true, 16 * MiB, 4 * MiB, true).reason,
     );
     try std.testing.expectEqual(
         nvme_pager.AdmissionReason.eviction_blocked_floor,
-        pol.requestAdmission(4 * MiB, false, true, 6 * MiB, false).reason,
+        pol.requestAdmission(4 * MiB, false, true, 6 * MiB, 4 * MiB, false).reason,
     );
+    const small_victim = pol.requestAdmission(4 * MiB, false, true, 31 * GiB, 2 * MiB, false);
+    try std.testing.expect(!small_victim.admitted);
+    try std.testing.expectEqual(nvme_pager.AdmissionReason.vram_reserve_guard, small_victim.reason);
+
+    // Equal or larger victim fits within usable budget after replacement.
+    const fit_evict = pol.requestAdmission(4 * MiB, false, true, 31 * GiB, 4 * MiB, false);
+    try std.testing.expect(fit_evict.admitted);
+    try pol.completeAdmission(4 * MiB);
+    pol.beginWindow();
 
     // >=4 MiB admits on SDMA1; <4 MiB routes to cpu_tail_fallback.
-    const d1 = pol.requestAdmission(4 * MiB, false, false, 16 * MiB, false);
+    const d1 = pol.requestAdmission(4 * MiB, false, false, 16 * MiB, 0, false);
     try std.testing.expect(d1.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionChannel.sdma1_h2d, d1.channel);
-    const d2 = pol.requestAdmission(2 * MiB, true, false, 20 * MiB, false);
+    const d2 = pol.requestAdmission(2 * MiB, true, false, 20 * MiB, 0, false);
     try std.testing.expect(d2.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionChannel.cpu_tail_fallback, d2.channel);
     try std.testing.expectEqual(nvme_pager.AdmissionReason.sub_threshold_sdma_fallback, d2.reason);
 
     // 3rd op in same window hits burst limit (max_burst_ops=2).
-    const d_burst = pol.requestAdmission(2 * MiB, false, false, 22 * MiB, false);
+    const d_burst = pol.requestAdmission(2 * MiB, false, false, 22 * MiB, 0, false);
     try std.testing.expect(!d_burst.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionReason.burst_limit, d_burst.reason);
 
     // New window resets burst counter, leaving in-flight=6 MiB -> 8 MiB hits in_flight_cap (12 MiB).
     pol.beginWindow();
-    const d_flight = pol.requestAdmission(8 * MiB, false, false, 22 * MiB, false);
+    const d_flight = pol.requestAdmission(8 * MiB, false, false, 22 * MiB, 0, false);
     try std.testing.expect(!d_flight.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionReason.in_flight_cap, d_flight.reason);
 
     // Release 6 MiB, verify underflow fails closed, then hit bandwidth clamp (10 MiB window).
     try pol.completeAdmission(6 * MiB);
     try std.testing.expectError(error.InvalidReleaseAmount, pol.completeAdmission(1));
-    const d_ok = pol.requestAdmission(6 * MiB, false, false, 22 * MiB, false);
+    const d_ok = pol.requestAdmission(6 * MiB, false, false, 22 * MiB, 0, false);
     try std.testing.expect(d_ok.admitted);
-    const d_bw = pol.requestAdmission(5 * MiB, false, false, 28 * MiB, false);
+    const d_bw = pol.requestAdmission(5 * MiB, false, false, 28 * MiB, 0, false);
     try std.testing.expect(!d_bw.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionReason.bandwidth_clamped, d_bw.reason);
     try std.testing.expectEqual(@as(u64, 4 * MiB), pol.effectiveTransferCapBytes());
@@ -625,7 +635,7 @@ test "TransportAdmissionPolicy selects p2pdma_direct and dmabuf_bar1 channels ac
         .bw_budget_bytes_per_window = 64 * MiB,
         .p2p_transport = .p2pdma_direct,
     });
-    const r_p2p = p2p_pol.requestAdmission(4096, true, false, 0, false);
+    const r_p2p = p2p_pol.requestAdmission(4096, true, false, 0, 0, false);
     try std.testing.expect(r_p2p.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionChannel.p2pdma_direct, r_p2p.channel);
     try p2p_pol.completeAdmission(4096);
@@ -637,7 +647,7 @@ test "TransportAdmissionPolicy selects p2pdma_direct and dmabuf_bar1 channels ac
         .bw_budget_bytes_per_window = 64 * MiB,
         .p2p_transport = .dmabuf_bar1_bounce,
     });
-    const r_bar = bar_pol.requestAdmission(4096, true, false, 0, false);
+    const r_bar = bar_pol.requestAdmission(4096, true, false, 0, 0, false);
     try std.testing.expect(r_bar.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionChannel.dmabuf_bar1, r_bar.channel);
     try bar_pol.completeAdmission(4096);
@@ -750,13 +760,13 @@ test "SSD cold-expert end-to-end simulated slab read -> bounce -> admission -> p
 
     // 5. Promote k0 (admitted via p2pdma_direct); k1 hits bw clamp -> cleanly deferred and retried in next window.
     try stage.beginPromote(r0.slot_idx, r0.generation);
-    const adm0 = policy.requestAdmission(slot_stride, false, false, 0, false);
+    const adm0 = policy.requestAdmission(slot_stride, false, false, 0, 0, false);
     try std.testing.expect(adm0.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionChannel.p2pdma_direct, adm0.channel);
     try stage.completePromote(r0.slot_idx, r0.generation);
 
     try stage.beginPromote(r1.slot_idx, r1.generation);
-    const adm1_clamped = policy.requestAdmission(slot_stride, false, false, slot_stride, false);
+    const adm1_clamped = policy.requestAdmission(slot_stride, false, false, slot_stride, 0, false);
     try std.testing.expect(!adm1_clamped.admitted);
     try std.testing.expectEqual(nvme_pager.AdmissionReason.bandwidth_clamped, adm1_clamped.reason);
     try stage.deferPromote(r1.slot_idx, r1.generation);
@@ -765,7 +775,7 @@ test "SSD cold-expert end-to-end simulated slab read -> bounce -> admission -> p
     try policy.completeAdmission(adm0.bytes_reserved);
     policy.beginWindow();
     try stage.beginPromote(r1.slot_idx, r1.generation);
-    const adm1_ok = policy.requestAdmission(slot_stride, false, false, slot_stride, false);
+    const adm1_ok = policy.requestAdmission(slot_stride, false, false, slot_stride, 0, false);
     try std.testing.expect(adm1_ok.admitted);
     try stage.completePromote(r1.slot_idx, r1.generation);
     try policy.completeAdmission(adm1_ok.bytes_reserved);

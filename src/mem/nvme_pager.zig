@@ -1508,14 +1508,18 @@ pub const TransportAdmissionPolicy = struct {
     }
 
     /// Evaluates whether a cold-expert transfer of `bytes` may be admitted now.
-    /// Fails closed (returns `.deferred` with zero state mutation) on any reserve,
-    /// eviction-safety, burst, in-flight, or bandwidth-budget violation.
+    /// When `requires_eviction` is true, accounts for `victim_bytes` freeing VRAM
+    /// before checking both `min_expert_floor_bytes` and projected post-replacement
+    /// VRAM usage against `usableVramBytes()`. Fails closed (returns `.deferred` with
+    /// zero state mutation) on any reserve, eviction-safety, burst, in-flight, or
+    /// bandwidth-budget violation.
     pub fn requestAdmission(
         self: *TransportAdmissionPolicy,
         bytes: u64,
         is_decode_hot: bool,
         requires_eviction: bool,
         vram_used_bytes: u64,
+        victim_bytes: u64,
         pinned_victim: bool,
     ) AdmissionDecision {
         if (bytes == 0 or bytes > self.usableVramBytes()) {
@@ -1528,10 +1532,25 @@ pub const TransportAdmissionPolicy = struct {
                 self.stats.eviction_pinned_blocks += 1;
                 return .{ .admitted = false, .channel = .deferred, .reason = .eviction_blocked_pinned };
             }
-            if ((vram_used_bytes -| bytes) < self.cfg.min_expert_floor_bytes) {
+            if (victim_bytes > vram_used_bytes) {
+                self.stats.deferred_count += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .invalid_request };
+            }
+            const after_evict = vram_used_bytes - victim_bytes;
+            if (after_evict < self.cfg.min_expert_floor_bytes) {
                 self.stats.deferred_count += 1;
                 self.stats.eviction_floor_blocks += 1;
                 return .{ .admitted = false, .channel = .deferred, .reason = .eviction_blocked_floor };
+            }
+            const after_replace = std.math.add(u64, after_evict, bytes) catch {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
+            };
+            if (after_replace > self.usableVramBytes()) {
+                self.stats.deferred_count += 1;
+                self.stats.reserve_rejections += 1;
+                return .{ .admitted = false, .channel = .deferred, .reason = .vram_reserve_guard };
             }
         } else {
             const after_vram = std.math.add(u64, vram_used_bytes, bytes) catch {
