@@ -264,7 +264,11 @@ pub const PromptHints = struct {
     requires_vision: bool = false,
 };
 
-fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool) void {
+/// Conservative token budget added per image item when estimating prompt size
+/// for `max_seq_len` compatibility and PD threshold decisions.
+pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_024;
+
+fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool, image_count: *u64) void {
     switch (val) {
         .string => |s| {
             text_bytes.* +|= s.len;
@@ -273,37 +277,42 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
         },
         .array => |arr| {
             for (arr.items) |item| {
-                updatePrefixHashAndBytes(item, hasher, text_bytes, requires_vision);
+                updatePrefixHashAndBytes(item, hasher, text_bytes, requires_vision, image_count);
             }
         },
         .object => |obj| {
+            var is_image = false;
             if (obj.get("type")) |tv| {
                 if (tv == .string) {
                     if (std.mem.eql(u8, tv.string, "image_url") or
                         std.mem.eql(u8, tv.string, "input_image") or
                         std.mem.eql(u8, tv.string, "image"))
                     {
-                        requires_vision.* = true;
+                        is_image = true;
                     }
                 }
             }
             if (obj.get("image_url") != null or obj.get("image") != null) {
+                is_image = true;
+            }
+            if (is_image) {
                 requires_vision.* = true;
+                image_count.* +|= 1;
             }
             if (obj.get("text")) |txt| {
-                updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision);
+                updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision, image_count);
             }
             if (obj.get("content")) |cnt| {
-                updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision);
+                updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision, image_count);
             }
             if (obj.get("reasoning_content")) |rc| {
-                updatePrefixHashAndBytes(rc, hasher, text_bytes, requires_vision);
+                updatePrefixHashAndBytes(rc, hasher, text_bytes, requires_vision, image_count);
             }
             if (obj.get("reasoning")) |rn| {
-                updatePrefixHashAndBytes(rn, hasher, text_bytes, requires_vision);
+                updatePrefixHashAndBytes(rn, hasher, text_bytes, requires_vision, image_count);
             }
             if (obj.get("thinking")) |th| {
-                updatePrefixHashAndBytes(th, hasher, text_bytes, requires_vision);
+                updatePrefixHashAndBytes(th, hasher, text_bytes, requires_vision, image_count);
             }
             if (obj.get("tool_calls")) |tc| {
                 text_bytes.* +|= jsonValueByteLen(tc);
@@ -386,18 +395,19 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     }
 
     var text_bytes: u64 = 0;
+    var image_count: u64 = 0;
     var hasher = std.hash.Wyhash.init(0);
     var saw_prefix_content = false;
 
     if (root.get("system")) |sys| {
         saw_prefix_content = true;
         hasher.update("sys:");
-        updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision);
+        updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision, &image_count);
     }
     if (root.get("instructions")) |inst| {
         saw_prefix_content = true;
         hasher.update("inst:");
-        updatePrefixHashAndBytes(inst, &hasher, &text_bytes, &hints.requires_vision);
+        updatePrefixHashAndBytes(inst, &hasher, &text_bytes, &hints.requires_vision, &image_count);
     }
     if (root.get("tools")) |tools| {
         text_bytes +|= jsonValueByteLen(tools);
@@ -421,22 +431,22 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
             // Hash first message for stable multi-turn prefix affinity while
             // estimating tokens across all messages.
             hasher.update("msg0:");
-            updatePrefixHashAndBytes(msgs.array.items[0], &hasher, &text_bytes, &hints.requires_vision);
+            updatePrefixHashAndBytes(msgs.array.items[0], &hasher, &text_bytes, &hints.requires_vision, &image_count);
             var dummy_hasher = std.hash.Wyhash.init(0);
             for (msgs.array.items[1..]) |m| {
-                updatePrefixHashAndBytes(m, &dummy_hasher, &text_bytes, &hints.requires_vision);
+                updatePrefixHashAndBytes(m, &dummy_hasher, &text_bytes, &hints.requires_vision, &image_count);
             }
         }
     }
     if (root.get("prompt")) |pr| {
         saw_prefix_content = true;
         hasher.update("prm:");
-        updatePrefixHashAndBytes(pr, &hasher, &text_bytes, &hints.requires_vision);
+        updatePrefixHashAndBytes(pr, &hasher, &text_bytes, &hints.requires_vision, &image_count);
     }
     if (root.get("input")) |inp| {
         saw_prefix_content = true;
         hasher.update("inp:");
-        updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision);
+        updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision, &image_count);
     }
 
     if (saw_prefix_content) {
@@ -450,11 +460,11 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         }
     }
 
-    if (text_bytes > 0) {
-        hints.estimated_prompt_tokens = @max(@as(u64, 1), (text_bytes + 3) / 4);
-    } else {
-        hints.estimated_prompt_tokens = @max(@as(u64, 1), (body.len + 3) / 4);
-    }
+    const base_tokens: u64 = if (text_bytes > 0)
+        @max(@as(u64, 1), (text_bytes + 3) / 4)
+    else
+        @max(@as(u64, 1), (body.len + 3) / 4);
+    hints.estimated_prompt_tokens = base_tokens +| (image_count *| ESTIMATED_TOKENS_PER_IMAGE);
     return hints;
 }
 
@@ -543,6 +553,12 @@ pub fn formatHostPortAlloc(allocator: std.mem.Allocator, host: []const u8, port:
     return try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
 }
 
+pub const CORS_HEADERS =
+    "Access-Control-Allow-Origin: *\r\n" ++
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
+    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id, anthropic-version, anthropic-beta, x-api-key\r\n" ++
+    "Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id\r\n";
+
 pub fn buildJsonErrorResponse(
     allocator: std.mem.Allocator,
     status_line: []const u8,
@@ -557,16 +573,16 @@ pub fn buildJsonErrorResponse(
     defer allocator.free(body);
     return try std.fmt.allocPrint(
         allocator,
-        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ status_line, body.len, body },
+        "HTTP/1.1 {s}\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ status_line, CORS_HEADERS, body.len, body },
     );
 }
 
 pub fn buildJsonOkResponse(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
     return try std.fmt.allocPrint(
         allocator,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ body.len, body },
+        "HTTP/1.1 200 OK\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ CORS_HEADERS, body.len, body },
     );
 }
 
@@ -646,7 +662,22 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expect(h.requires_vision);
     try std.testing.expectEqual(std.hash.Wyhash.hash(0, "sess-42"), h.prompt_cache_key_hash.?);
     try std.testing.expect(h.prefix_hash != null);
-    try std.testing.expect(h.estimated_prompt_tokens >= 4);
+    try std.testing.expect(h.estimated_prompt_tokens >= ESTIMATED_TOKENS_PER_IMAGE + 4);
+    try std.testing.expect(h.estimated_prompt_tokens < 2 * ESTIMATED_TOKENS_PER_IMAGE);
+
+    const two_img = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"compare\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/1.png\"}},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/2.png\"}}]}]}",
+    );
+    try std.testing.expect(two_img.requires_vision);
+    try std.testing.expect(two_img.estimated_prompt_tokens >= 2 * ESTIMATED_TOKENS_PER_IMAGE);
+
+    const ok_resp = try buildJsonOkResponse(alloc, "{\"status\":\"ok\"}");
+    defer alloc.free(ok_resp);
+    try std.testing.expect(std.mem.indexOf(u8, ok_resp, "Access-Control-Allow-Origin: *\r\n") != null);
+    const err_resp = try buildJsonErrorResponse(alloc, "503 Service Unavailable", "server_busy", "busy");
+    defer alloc.free(err_resp);
+    try std.testing.expect(std.mem.indexOf(u8, err_resp, "Access-Control-Allow-Origin: *\r\n") != null);
 
     const tok_body = "{\"prompt_token_ids\":[1,2,3,4,5,6,7,8],\"max_output_tokens\":2048}";
     const h2 = extractPromptHints(alloc, tok_body);

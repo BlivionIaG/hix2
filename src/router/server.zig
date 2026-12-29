@@ -13,10 +13,7 @@ pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 const CORS_PREFLIGHT_RESPONSE =
     "HTTP/1.1 204 No Content\r\n" ++
-    "Access-Control-Allow-Origin: *\r\n" ++
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id, anthropic-version, anthropic-beta, x-api-key\r\n" ++
-    "Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id\r\n" ++
+    http_wire.CORS_HEADERS ++
     "Content-Length: 0\r\n" ++
     "Connection: close\r\n\r\n";
 
