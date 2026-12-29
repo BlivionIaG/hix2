@@ -5241,9 +5241,8 @@ fn submitHcCombineNormDownSiluInj(
         .eps = mc.rms_norm_eps,
         .pad = 0,
     };
-    const n_dn_tgs: u32 = (R + 1) / 2;
-    const n_inj_tgs: u32 = if (inj_w_va != 0) (HC + 1) / 2 else 0;
-    try self.device.submitKernelEx(rk.q, rk.k.hc_cn_down_fused.?, .{ n_dn_tgs + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    const n_inj_tgs: u32 = if (inj_w_va != 0) HC else 0;
+    try self.device.submitKernelEx(rk.q, rk.k.hc_cn_down_fused.?, .{ R + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitMoeCombineHcCnDownSiluInj(
@@ -5313,9 +5312,8 @@ fn submitMoeCombineHcCnDownSiluInj(
         .pad0 = 0,
         .pad1 = 0,
     };
-    const n_dn_tgs: u32 = (R + 1) / 2;
-    const n_inj_tgs: u32 = if (inj_w_va != 0) (HC + 1) / 2 else 0;
-    try self.device.submitKernelEx(rk.q, rk.k.moe_combine_hc_cn_down_fused.?, .{ n_dn_tgs + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    const n_inj_tgs: u32 = if (inj_w_va != 0) HC else 0;
+    try self.device.submitKernelEx(rk.q, rk.k.moe_combine_hc_cn_down_fused.?, .{ R + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitHcUpCopyS(
