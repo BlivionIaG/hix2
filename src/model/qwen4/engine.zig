@@ -4681,7 +4681,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn shouldSyncPpMtp(has_mtp: bool, sampling: api.SamplingParams) bool {
-        return has_mtp and sampling.temperature <= 0.0;
+        return has_mtp and @import("util").sampling.isGreedy(sampling);
     }
 
     pub fn setPpChannels(
@@ -6670,6 +6670,7 @@ test "Qwen4Engine skips vision loading on non-embedding PP stages" {
 
 test "Qwen4Engine skips PP MTP maintenance for stochastic requests" {
     try std.testing.expect(Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.0 }));
+    try std.testing.expect(Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.7, .top_k = 1 }));
     try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.7 }));
     try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(false, .{ .temperature = 0.0 }));
 }

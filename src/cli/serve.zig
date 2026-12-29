@@ -1436,8 +1436,8 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 st_non_kv_per_slot,
                 st_qsa,
                 // computeMtpVramExtra already budgets 5 full-model rollback banks on the head stage;
-                // only charge the remaining 2 banks there to avoid double-counting (7 vs 12).
-                if (st.has_head) 2 else 7,
+                // charge the remaining runtime pools (max(7, max_seqs, min(max_seqs, 8)*4) - 5).
+                if (st.has_head) computeQwen4PpHeadExtraSnapPools(q4_max_seqs) else 7,
             ) +|
                 st_mtp_extra.scratch_bytes +|
                 (st_mtp_extra.per_slot_bytes *| q4_max_seqs)
@@ -7556,6 +7556,18 @@ test "requiresTokenizerForServe rejects missing tokenizer for real weights and .
     try std.testing.expect(!requiresTokenizerForServe(false, "/tmp/synthetic.hix2pack"));
 }
 
+/// Computes the extra head-stage snapshot pools needed beyond the 5 rollback banks
+/// already budgeted by `computeMtpVramExtra`, matching `MtpRankRuntime.init`'s formula.
+pub fn computeQwen4PpHeadExtraSnapPools(max_active_seqs: usize) u64 {
+    const max_slots: u64 = @max(@as(u64, 1), @as(u64, max_active_seqs));
+    const min_pools: u64 = @max(@as(u64, 7), max_slots);
+    const max_batch: u64 = @as(u64, @import("../model/qwen4/forward.zig").MAX_BANKED_VERIFY_BATCH);
+    const capped: u64 = @min(max_slots, max_batch);
+    const batched_pools: u64 = capped * 4;
+    const total_pools: u64 = @max(min_pools, batched_pools);
+    return total_pools -| 5;
+}
+
 /// Estimates `n_banks` `PpVerifyBankPool` arena bytes for a PP stage, including
 /// `qsa_idx_k_ring` snapshots for all full-attention layers owned by that stage.
 pub fn computeQwen4PpVerifyPoolBytes(
@@ -7623,6 +7635,11 @@ test "computeQwen4PpVerifyPoolBytes includes qsa_idx_k_ring snapshots" {
     try t.expect(with_qsa >= no_qsa + 7 * 3 * ring_per_layer);
     try t.expect(head_delta < with_qsa);
     try t.expectEqual(@as(u64, 0), computeQwen4PpVerifyPoolBytes(&mc, 4096, 3, 0));
+    try t.expectEqual(@as(u64, 2), computeQwen4PpHeadExtraSnapPools(1));
+    try t.expectEqual(@as(u64, 3), computeQwen4PpHeadExtraSnapPools(2));
+    try t.expectEqual(@as(u64, 11), computeQwen4PpHeadExtraSnapPools(4));
+    try t.expectEqual(@as(u64, 27), computeQwen4PpHeadExtraSnapPools(8));
+    try t.expectEqual(@as(u64, 27), computeQwen4PpHeadExtraSnapPools(16));
 }
 
 test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cache" {

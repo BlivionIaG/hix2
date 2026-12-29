@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const p2p_pp = @import("../hal/p2p_pp.zig");
 const pp_plan = @import("pp_plan.zig");
@@ -1361,7 +1362,7 @@ pub const PpCoordinator = struct {
                     @min(self.cfg.spec_verify_max_draft, @as(u32, MAX_PP_SPEC_DRAFT)),
                     @min(rem_toks -| 1, rem_ctx),
                 );
-                if (sl.sampling.temperature <= 0.0 and max_d > 0) {
+                if (util.sampling.isGreedy(sl.sampling) and max_d > 0) {
                     var drafts: [MAX_PP_SPEC_DRAFT]u32 = @splat(0);
                     const last_stage = self.stages[self.plan.pp_world - 1];
                     const k_draft = try last_stage.draftSpecTokens(
