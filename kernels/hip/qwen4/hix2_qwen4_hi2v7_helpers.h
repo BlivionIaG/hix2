@@ -435,7 +435,8 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
             : (IdentityRows ? 0u : static_cast<uint32_t>(xrp & kPackMask));
 
         G_CPTR(hix2_kir::kir_u32x4) W = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(desc->codes_va);
-        G_CPTR(uint4) X = reinterpret_cast<G_CPTR(uint4)>(x_i8_va) + static_cast<size_t>(xr_safe) * (k_cols >> 4);
+        G_CPTR(uint4) X = reinterpret_cast<G_CPTR(uint4)>(x_i8_va);
+        const uint32_t x_base_u4 = xr_safe * (k_cols >> 4);
         const uint32_t tile_stride_u4 = n_rt * 16u * sk_splits;
         uint32_t w_off = (sk_part * n_rt + rt) * 16u + l16;
 
@@ -444,7 +445,7 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
         i32x8 acc = i32x8{0, 0, 0, 0, 0, 0, 0, 0};
         if (sk_part < n_kt) {
 #if defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
-            uint4 xv_c = X[sk_part];
+            uint4 xv_c = X[x_base_u4 + sk_part];
             hix2_kir::kir_u32x4 wv_c = hix2_kir::kir_load_u32x4_slc(W + w_off);
             w_off += tile_stride_u4;
             #pragma unroll 1
@@ -453,7 +454,7 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
                 hix2_kir::kir_u32x4 wv_n;
                 const bool has_nxt = (kt + sk_splits < n_kt);
                 if (has_nxt) {
-                    xv_n = X[kt + sk_splits];
+                    xv_n = X[x_base_u4 + kt + sk_splits];
                     wv_n = hix2_kir::kir_load_u32x4_slc(W + w_off);
                 }
                 acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
@@ -472,7 +473,7 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
 #else
             #pragma unroll 1
             for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
-                const uint4 xv_c = X[kt];
+                const uint4 xv_c = X[x_base_u4 + kt];
                 const hix2_kir::kir_u32x4 wv_c = hix2_kir::kir_load_u32x4_slc(W + w_off);
                 acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
                     true,
