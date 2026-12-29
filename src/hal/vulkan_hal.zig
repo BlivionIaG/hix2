@@ -1035,6 +1035,10 @@ pub fn effectiveWaveSize(caps: *const VulkanCaps) u32 {
     return FORCED_SUBGROUP_SIZE;
 }
 
+pub fn shouldEmitBarrier(barrier_opt: bool, pending_ops: u32, needs_barrier: bool) bool {
+    return barrier_opt and (pending_ops > 0 or needs_barrier);
+}
+
 pub fn canForceWave32(
     has_subgroup_size_control: bool,
     min_subgroup_size: u32,
@@ -1387,6 +1391,7 @@ const QueueState = struct {
     cmd_buf: VkCommandBuffer = null,
     recording: bool = false,
     pending_ops: u32 = 0,
+    needs_barrier: bool = false,
     timeline_sem: VkSemaphore = VK_NULL_HANDLE,
     last_submitted_val: u64 = 0,
     capture_graph: ?*hal.AqlGraph = null,
@@ -1516,33 +1521,40 @@ pub const VulkanHal = struct {
     fn ensureInstance(self: *VulkanHal) hal.Error!void {
         if (self.instance != null) return;
 
-        var app_info: VkApplicationInfo = .{
-            .pApplicationName = "hix2",
-            .applicationVersion = vkMakeApiVersion(0, 0, 1, 0),
-            .pEngineName = "hix2-vulkan",
-            .engineVersion = vkMakeApiVersion(0, 0, 1, 0),
-            .apiVersion = VK_API_VERSION_1_3,
-        };
         var inst_exts: [1][*:0]const u8 = .{VK_EXT_PORTABILITY_ENUMERATION.ptr};
-        var ci: VkInstanceCreateInfo = .{
-            .pApplicationInfo = &app_info,
-        };
-        if (comptime builtin.os.tag == .macos) {
-            ci.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-            ci.enabledExtensionCount = 1;
-            ci.ppEnabledExtensionNames = &inst_exts;
-        }
+        const Attempt = struct { api_version: u32, portability: bool };
+        const attempts: []const Attempt = if (comptime builtin.os.tag == .macos)
+            &.{
+                .{ .api_version = VK_API_VERSION_1_3, .portability = true },
+                .{ .api_version = VK_API_VERSION_1_2, .portability = true },
+                .{ .api_version = VK_API_VERSION_1_3, .portability = false },
+                .{ .api_version = VK_API_VERSION_1_2, .portability = false },
+            }
+        else
+            &.{
+                .{ .api_version = VK_API_VERSION_1_3, .portability = false },
+                .{ .api_version = VK_API_VERSION_1_2, .portability = false },
+            };
+
         var inst: VkInstance = null;
-        var res = self.inst_api.create_instance(&ci, null, &inst);
-        if (res != VK_SUCCESS and builtin.os.tag == .macos) {
-            ci.flags = 0;
-            ci.enabledExtensionCount = 0;
-            ci.ppEnabledExtensionNames = null;
+        var res: VkResult = VK_ERROR_INITIALIZATION_FAILED;
+        for (attempts) |a| {
+            var app_info: VkApplicationInfo = .{
+                .pApplicationName = "hix2",
+                .applicationVersion = vkMakeApiVersion(0, 0, 1, 0),
+                .pEngineName = "hix2-vulkan",
+                .engineVersion = vkMakeApiVersion(0, 0, 1, 0),
+                .apiVersion = a.api_version,
+            };
+            const ci: VkInstanceCreateInfo = .{
+                .flags = if (a.portability) VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR else 0,
+                .pApplicationInfo = &app_info,
+                .enabledExtensionCount = if (a.portability) 1 else 0,
+                .ppEnabledExtensionNames = if (a.portability) &inst_exts else null,
+            };
+            inst = null;
             res = self.inst_api.create_instance(&ci, null, &inst);
-        }
-        if (res != VK_SUCCESS) {
-            app_info.apiVersion = VK_API_VERSION_1_2;
-            res = self.inst_api.create_instance(&ci, null, &inst);
+            if (res == VK_SUCCESS and inst != null) break;
         }
         if (res != VK_SUCCESS or inst == null) return mapVkErr(res);
         self.instance = inst;
@@ -2457,7 +2469,7 @@ pub const VulkanHal = struct {
         const pipe = &ds.pipelines.items[k.symbol_ptr];
 
         try ensureRecording(ds, qs);
-        if (opts.barrier and qs.pending_ops > 0) {
+        if (shouldEmitBarrier(opts.barrier, qs.pending_ops, qs.needs_barrier)) {
             const mb: VkMemoryBarrier = .{
                 .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                 .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2474,6 +2486,7 @@ pub const VulkanHal = struct {
                 0,
                 null,
             );
+            qs.needs_barrier = false;
         }
 
         ds.api.cmd_bind_pipeline(qs.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
@@ -2482,6 +2495,7 @@ pub const VulkanHal = struct {
         }
         ds.api.cmd_dispatch(qs.cmd_buf, grid[0], grid[1], grid[2]);
         qs.pending_ops += 1;
+        qs.needs_barrier = true;
 
         if (signal != null or opts.flush_doorbell) {
             try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, signal);
@@ -2554,6 +2568,7 @@ pub const VulkanHal = struct {
             0,
             null,
         );
+        qs.needs_barrier = false;
         try flushQueueLocked(ds, qs, wait_sems[0..wn], wait_vals[0..wn], wait_stages[0..wn], signal);
     }
 
@@ -2772,6 +2787,30 @@ pub const VulkanHal = struct {
         if (to_device) @memcpy(shp[0..slice.len], slice);
 
         const target = resolveVaRange(ds.allocs.items, buf.va + offset, slice.len) orelse return error.InvalidGpu;
+
+        // Flush pending compute queues on this device and wait on their timelines
+        // so staging H2D/D2H copies cannot race with queued compute dispatches.
+        const wait_cap = self.queues.items.len;
+        const wait_sems = self.allocator.alloc(VkSemaphore, wait_cap) catch return error.OutOfMemory;
+        defer self.allocator.free(wait_sems);
+        const wait_vals = self.allocator.alloc(u64, wait_cap) catch return error.OutOfMemory;
+        defer self.allocator.free(wait_vals);
+        const wait_stages = self.allocator.alloc(VkPipelineStageFlags, wait_cap) catch return error.OutOfMemory;
+        defer self.allocator.free(wait_stages);
+        var wn: usize = 0;
+        for (self.queues.items) |*qs| {
+            if (!qs.active or qs.dev_idx != buf.dev_idx) continue;
+            if (qs.recording) {
+                try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null);
+            }
+            if (qs.last_submitted_val > 0) {
+                wait_sems[wn] = qs.timeline_sem;
+                wait_vals[wn] = qs.last_submitted_val;
+                wait_stages[wn] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                wn += 1;
+            }
+        }
+
         const xfer = try acquireTransferCmd(ds);
         const bi: VkCommandBufferBeginInfo = .{ .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
         if (ds.api.begin_command_buffer(xfer.cmd, &bi) != VK_SUCCESS) return error.HipError;
@@ -2786,11 +2825,16 @@ pub const VulkanHal = struct {
         }
         if (ds.api.end_command_buffer(xfer.cmd) != VK_SUCCESS) return error.HipError;
         const ts_si: VkTimelineSemaphoreSubmitInfo = .{
+            .waitSemaphoreValueCount = @intCast(wn),
+            .pWaitSemaphoreValues = if (wn > 0) wait_vals.ptr else null,
             .signalSemaphoreValueCount = 1,
             .pSignalSemaphoreValues = @ptrCast(&xfer.val),
         };
         const si: VkSubmitInfo = .{
             .pNext = &ts_si,
+            .waitSemaphoreCount = @intCast(wn),
+            .pWaitSemaphores = if (wn > 0) wait_sems.ptr else null,
+            .pWaitDstStageMask = if (wn > 0) wait_stages.ptr else null,
             .commandBufferCount = 1,
             .pCommandBuffers = @ptrCast(&xfer.cmd),
             .signalSemaphoreCount = 1,
@@ -3073,6 +3117,10 @@ test "canForceWave32, memory selection, and device ranking" {
     try std.testing.expectEqual(@as(u32, 32), effectiveWaveSize(&zcaps));
 
     try std.testing.expect(canForceWave32(true, 32, 64, VK_SHADER_STAGE_COMPUTE_BIT));
+    try std.testing.expect(!shouldEmitBarrier(true, 0, false));
+    try std.testing.expect(shouldEmitBarrier(true, 1, false));
+    try std.testing.expect(shouldEmitBarrier(true, 0, true));
+    try std.testing.expect(!shouldEmitBarrier(false, 2, true));
     try std.testing.expect(!canForceWave32(false, 32, 64, VK_SHADER_STAGE_COMPUTE_BIT));
     try std.testing.expect(!canForceWave32(true, 64, 64, VK_SHADER_STAGE_COMPUTE_BIT));
     try std.testing.expect(!canForceWave32(true, 32, 64, 0));

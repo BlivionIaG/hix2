@@ -26,6 +26,10 @@ pub inline fn isAmdGfxTarget(gfx_target: u32) bool {
     return gfx_target >= 100000 and gfx_target < 200000;
 }
 
+pub inline fn isNonAmdGfxTarget(gfx_target: u32) bool {
+    return gfx_target == CPU_GFX_TARGET or gfx_target == METAL_GFX_TARGET or gfx_target == VULKAN_GFX_TARGET;
+}
+
 pub const BackendKind = enum {
     kfd_aql,
     hip_thin,
@@ -1105,6 +1109,10 @@ test "formatGfxArch" {
     try std.testing.expectEqualStrings("vulkan", formatGfxArch(VULKAN_GFX_TARGET, &buf));
     try std.testing.expect(VULKAN_GFX_TARGET != 0 and VULKAN_GFX_TARGET < 100000);
     try std.testing.expect(!isAmdGfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(isNonAmdGfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(isNonAmdGfxTarget(METAL_GFX_TARGET));
+    try std.testing.expect(isNonAmdGfxTarget(CPU_GFX_TARGET));
+    try std.testing.expect(!isNonAmdGfxTarget(100300));
     try std.testing.expect(isAmdGfxTarget(100300));
     try std.testing.expect(isAmdGfxTarget(110000));
 }
