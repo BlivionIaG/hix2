@@ -1073,23 +1073,103 @@ fn normalizePythonLiteral(allocator: std.mem.Allocator, trimmed: []const u8) !?[
     return try out.toOwnedSlice(allocator);
 }
 
-/// Returns the exact decimal integer slice for a JSON number token without lossy f64
-/// conversion or `@intFromFloat` traps: accepts plain `i64` integers (e.g. `5`) and
-/// decimal forms with strictly zero fractional digits and no exponent (e.g. `5.0`,
-/// `9007199254740993.0`, `-12.00`). Returns null for fractions or exponents like `1e100`.
-fn parseExactJsonIntString(ns: []const u8) ?[]const u8 {
+/// Parses a JSON number token as an exact `i64` without lossy `f64` conversion or
+/// `@intFromFloat` traps: accepts plain `i64` integers (`5`), trailing-zero decimals
+/// (`9007199254740993.0`, `-12.00`), and exact in-range integral exponents (`1e3` -> `1000`,
+/// `1.25e2` -> `125`, `100e-2` -> `1`). Rejects fractional values (`1.5e0`, `12e-1`) and
+/// values outside `i64` (`1e100`, `9223372036854775808`).
+fn parseExactJsonInt(ns: []const u8) ?i64 {
     if (ns.len == 0) return null;
-    if (std.fmt.parseInt(i64, ns, 10)) |_| return ns else |_| {}
-    if (std.mem.indexOfAny(u8, ns, "eE") != null) return null;
-    const dot = std.mem.indexOfScalar(u8, ns, '.') orelse return null;
-    const int_part = ns[0..dot];
-    const frac_part = ns[dot + 1 ..];
-    if (frac_part.len == 0) return null;
-    for (frac_part) |ch| {
-        if (ch != '0') return null;
+    if (std.fmt.parseInt(i64, ns, 10)) |v| return v else |_| {}
+
+    var i: usize = 0;
+    var neg = false;
+    if (ns[i] == '-') {
+        neg = true;
+        i += 1;
+        if (i >= ns.len) return null;
     }
-    if (std.fmt.parseInt(i64, int_part, 10)) |_| return int_part else |_| {}
-    return null;
+
+    const exp_idx = std.mem.indexOfAnyPos(u8, ns, i, "eE");
+    const mant = if (exp_idx) |ei| ns[i..ei] else ns[i..];
+    var exp: i64 = 0;
+    if (exp_idx) |ei| {
+        const exp_str = ns[ei + 1 ..];
+        if (exp_str.len == 0) return null;
+        var e_start: usize = 0;
+        var e_neg = false;
+        if (exp_str[0] == '+' or exp_str[0] == '-') {
+            e_neg = exp_str[0] == '-';
+            e_start = 1;
+            if (e_start >= exp_str.len) return null;
+        }
+        const e_cap: i64 = @as(i64, @intCast(ns.len)) + 32;
+        var e_mag: i64 = 0;
+        for (exp_str[e_start..]) |ch| {
+            if (ch < '0' or ch > '9') return null;
+            if (e_mag < e_cap) {
+                e_mag = e_mag * 10 + @as(i64, ch - '0');
+            }
+        }
+        exp = if (e_neg) -e_mag else e_mag;
+    }
+
+    const dot_rel = std.mem.indexOfScalar(u8, mant, '.');
+    const int_part = if (dot_rel) |d| mant[0..d] else mant;
+    const frac_part = if (dot_rel) |d| mant[d + 1 ..] else "";
+    if (int_part.len == 0 or (dot_rel != null and frac_part.len == 0)) return null;
+
+    var sig_buf: [32]u8 = undefined;
+    var saw_nonzero = false;
+    var total_digits: i64 = 0;
+    var trailing_zeros: i64 = 0;
+
+    for (int_part) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        if (ch == '0' and !saw_nonzero) continue;
+        saw_nonzero = true;
+        if (ch == '0') trailing_zeros += 1 else trailing_zeros = 0;
+        if (total_digits < sig_buf.len) sig_buf[@intCast(total_digits)] = ch;
+        total_digits += 1;
+    }
+    for (frac_part) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        if (ch == '0' and !saw_nonzero) {
+            exp -= 1;
+            continue;
+        }
+        saw_nonzero = true;
+        if (ch == '0') trailing_zeros += 1 else trailing_zeros = 0;
+        if (total_digits < sig_buf.len) sig_buf[@intCast(total_digits)] = ch;
+        total_digits += 1;
+        exp -= 1;
+    }
+    if (!saw_nonzero) return 0;
+
+    const trimmed_len_i64 = total_digits - trailing_zeros;
+    const eff_exp = exp + trailing_zeros;
+    if (eff_exp < 0) return null;
+    if (trimmed_len_i64 > 19 or trimmed_len_i64 + eff_exp > 19) return null;
+    const trimmed_len: usize = @intCast(trimmed_len_i64);
+
+    var mag: u64 = 0;
+    for (sig_buf[0..trimmed_len]) |ch| {
+        mag = std.math.mul(u64, mag, 10) catch return null;
+        mag = std.math.add(u64, mag, @as(u64, ch - '0')) catch return null;
+    }
+    var z: i64 = 0;
+    while (z < eff_exp) : (z += 1) {
+        mag = std.math.mul(u64, mag, 10) catch return null;
+    }
+
+    if (neg) {
+        const min_abs: u64 = @as(u64, std.math.maxInt(i64)) + 1;
+        if (mag > min_abs) return null;
+        if (mag == min_abs) return std.math.minInt(i64);
+        return -@as(i64, @intCast(mag));
+    }
+    if (mag > @as(u64, std.math.maxInt(i64))) return null;
+    return @intCast(mag);
 }
 
 fn jsonValueMatchesSchema(val: std.json.Value, schema_type: ParamSchemaType) bool {
@@ -1101,7 +1181,7 @@ fn jsonValueMatchesSchema(val: std.json.Value, schema_type: ParamSchemaType) boo
             .float => |f| std.math.isFinite(f) and @trunc(f) == f and
                 f >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
                 f < 9223372036854775808.0,
-            .number_string => |ns| parseExactJsonIntString(ns) != null,
+            .number_string => |ns| parseExactJsonInt(ns) != null,
             else => false,
         },
         .number => val == .integer or val == .float or val == .number_string,
@@ -1316,8 +1396,9 @@ fn appendTypedJsonParamWithOpts(
             if (jsonValueMatchesSchema(parsed.value, schema_type)) {
                 if (schema_type == .integer) {
                     if (parsed.value == .number_string) {
-                        if (parseExactJsonIntString(parsed.value.number_string)) |exact| {
-                            try out.appendSlice(allocator, exact);
+                        if (parseExactJsonInt(parsed.value.number_string)) |exact| {
+                            var ibuf: [32]u8 = undefined;
+                            try out.appendSlice(allocator, try std.fmt.bufPrint(&ibuf, "{d}", .{exact}));
                             return;
                         }
                     }
@@ -1332,8 +1413,9 @@ fn appendTypedJsonParamWithOpts(
                     if (std.json.parseFromSlice(std.json.Value, arena.allocator(), inner, .{ .parse_numbers = false })) |ip| {
                         if (jsonValueMatchesSchema(ip.value, schema_type)) {
                             if (schema_type == .integer and ip.value == .number_string) {
-                                if (parseExactJsonIntString(ip.value.number_string)) |exact| {
-                                    try out.appendSlice(allocator, exact);
+                                if (parseExactJsonInt(ip.value.number_string)) |exact| {
+                                    var ibuf: [32]u8 = undefined;
+                                    try out.appendSlice(allocator, try std.fmt.bufPrint(&ibuf, "{d}", .{exact}));
                                     return;
                                 }
                             }
@@ -3574,6 +3656,21 @@ test "qwen4 BFCL schema-aware param decoding, Python literals, string preservati
         defer out_dec.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), out_dec.calls.len);
         try std.testing.expectEqualStrings("{\"number\":-12}", out_dec.calls[0].arguments);
+
+        const raw_exp = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n1e3\n</parameter>\n</function>\n</tool_call>";
+        var out_exp = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 13, raw_exp, schemas);
+        defer out_exp.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_exp.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":1000}", out_exp.calls[0].arguments);
+
+        try std.testing.expectEqual(@as(?i64, 125), parseExactJsonInt("1.25e2"));
+        try std.testing.expectEqual(@as(?i64, 1), parseExactJsonInt("100e-2"));
+        try std.testing.expectEqual(@as(?i64, 9007199254740993), parseExactJsonInt("9.007199254740993e15"));
+        try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), parseExactJsonInt("-9223372036854775808.0e0"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("1.5e0"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("12e-1"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("9223372036854775808"));
+        try std.testing.expectEqual(@as(?i64, null), parseExactJsonInt("1e100"));
     }
     // 2. parallel_3: 3 calls with Python True + prose between calls
     {
