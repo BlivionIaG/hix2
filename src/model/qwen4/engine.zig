@@ -492,6 +492,10 @@ pub const Qwen4Engine = struct {
             std.log.warn("hi2v7 verify_mega skip {s}: missing post_unrot_scale_va", .{label});
             return false;
         }
+        if (m.inv_col_scale_va != 0) {
+            std.log.warn("hi2v7 verify_mega skip {s}: inv_col_scale_va!=0", .{label});
+            return false;
+        }
         return true;
     }
 
