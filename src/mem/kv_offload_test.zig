@@ -913,3 +913,145 @@ test "Wave F4 Engram multi-layer lookahead coalescing, NUMA hint, and adaptive i
     try std.testing.expectEqual(engram.IoUringStrategy.madvise, w.activeIoUringStrategy(true));
     try std.testing.expectEqual(engram.IoUringStrategy.read, w.activeIoUringStrategy(false));
 }
+
+test "Wave F4 regression: evictSemanticChunk retains tombstone RAM backing without recycled-slot corruption" {
+    const allocator = std.testing.allocator;
+    const vpage = @import("vpage.zig");
+
+    const blk_bytes: usize = 256;
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 8, 128, 1, 16);
+    defer pager.deinit();
+    pager.block_bytes = blk_bytes;
+
+    var layer_vram: [1][]u8 = .{try allocator.alloc(u8, 8 * blk_bytes)};
+    defer allocator.free(layer_vram[0]);
+    @memset(layer_vram[0], 0);
+
+    var store = try kv_offload.KvOffloadStore.init(allocator, null, null, .{
+        .block_bytes = blk_bytes,
+        .num_tracked_layers = 1,
+        .num_ram_slots = 4,
+    });
+    defer store.deinit();
+    store.attachHostEmuVram(&layer_vram);
+
+    var tree = RadixMod.RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAllWithOffload(&pager, &store);
+
+    var p_chunk: [16]u32 = undefined;
+    var p_other: [16]u32 = undefined;
+    for (0..16) |i| {
+        p_chunk[i] = @intCast(7100 + i);
+        p_other[i] = @intCast(8200 + i);
+    }
+
+    try pager.ensureRangeAllLayers(0, 0, 16);
+    const pb0 = pager.host_tables[0][0];
+    fillKvPattern(layer_vram[0][@as(usize, pb0) * blk_bytes ..][0..blk_bytes], 0, 0, 0xABCD_0001);
+    const chunk_nid = (try tree.insertFromSeq(&pager, 0, &p_chunk, null)).?;
+    try tree.markSemanticChunk(&.{chunk_nid}, 11);
+    pager.freeSequence(0);
+
+    // Demote chunk node into Host RAM, then evict semantic chunk with a tombstone table.
+    try std.testing.expectEqual(@as(usize, 1), try tree.demoteLruToOffload(&pager, &store, 1));
+    try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[chunk_nid].tier);
+    const orig_ram_slot = tree.nodes.items[chunk_nid].offload_slot;
+    try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
+
+    var tombstones = RadixMod.RecallableTombstoneTable{};
+    defer tombstones.releaseAll(&store);
+    try std.testing.expectEqual(@as(usize, 1), tree.evictSemanticChunk(&pager, &store, 11, &tombstones));
+    // Backing slot MUST remain reserved by the tombstone (not returned to free list!).
+    try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
+
+    // Allocate & demote a DIFFERENT block -> MUST NOT recycle `orig_ram_slot`!
+    try pager.ensureRangeAllLayers(1, 0, 16);
+    const max_l = pager.maxLogicalBlocksForLayer(0);
+    const pb1 = pager.host_tables[0][1 * max_l + 0];
+    fillKvPattern(layer_vram[0][@as(usize, pb1) * blk_bytes ..][0..blk_bytes], 0, 1, 0xDEAD_9999);
+    const other_nid = (try tree.insertFromSeq(&pager, 1, &p_other, null)).?;
+    pager.freeSequence(1);
+    try std.testing.expectEqual(@as(usize, 1), try tree.demoteLruToOffload(&pager, &store, 1));
+    try std.testing.expect(tree.nodes.items[other_nid].offload_slot != orig_ram_slot);
+    try std.testing.expectEqual(@as(usize, 2), store.freeRamSlots());
+
+    // Recall tombstone and verify exact original bytes (never recycled block data).
+    const tok_ptr: *const [RadixMod.BLOCK_SIZE]u32 = @ptrCast(p_chunk[0..RadixMod.BLOCK_SIZE].ptr);
+    const recalled = tombstones.takeByTokens(tok_ptr, 0).?;
+    try std.testing.expectEqual(orig_ram_slot, recalled.offload_slot);
+    try std.testing.expectEqual(vpage.Tier.ram, recalled.prior_tier);
+    try std.testing.expect(recalled.lossless_backed);
+    try std.testing.expect(checkKvPattern(store.ramSlotSlice(recalled.offload_slot).?[0..blk_bytes], 0, 0, 0xABCD_0001));
+    store.freeRamSlot(recalled.offload_slot);
+    try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
+
+    // Second recall misses cleanly (consumed), and clearing tree + tombstones leaks zero slots.
+    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.recallByTokens(tok_ptr, 0));
+    _ = tree.clearAllWithOffload(&pager, &store);
+    try std.testing.expectEqual(@as(usize, 4), store.freeRamSlots());
+}
+
+test "Wave F4 regression: SpotlightPinHook excludes pinned spans from offload demotion and RAM->disk spill" {
+    const allocator = std.testing.allocator;
+    const vpage = @import("vpage.zig");
+
+    const blk_bytes: usize = 256;
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 8, 128, 1, 16);
+    defer pager.deinit();
+    pager.block_bytes = blk_bytes;
+
+    var layer_vram: [1][]u8 = .{try allocator.alloc(u8, 8 * blk_bytes)};
+    defer allocator.free(layer_vram[0]);
+    @memset(layer_vram[0], 0);
+
+    var store = try kv_offload.KvOffloadStore.init(allocator, null, null, .{
+        .block_bytes = blk_bytes,
+        .num_tracked_layers = 1,
+        .num_ram_slots = 4,
+    });
+    defer store.deinit();
+    store.attachHostEmuVram(&layer_vram);
+
+    var tree = RadixMod.RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAllWithOffload(&pager, &store);
+
+    var p_pin: [16]u32 = undefined;
+    var p_cold: [16]u32 = undefined;
+    for (0..16) |i| {
+        p_pin[i] = @intCast(9100 + i);
+        p_cold[i] = @intCast(9500 + i);
+    }
+
+    // Insert oldest block and pin it with SpotlightPinHook (reusing `protected`).
+    try pager.ensureRangeAllLayers(0, 0, 16);
+    const pin_id = (try tree.insertFromSeq(&pager, 0, &p_pin, null)).?;
+    pager.freeSequence(0);
+    var hook = RadixMod.SpotlightPinHook{};
+    try std.testing.expectEqual(@as(usize, 1), hook.pinSpan(&tree, &.{pin_id}));
+
+    // Insert a newer unpinned block (also hit twice -> `protected = true`, `spotlight_pinned = false`).
+    try pager.ensureRangeAllLayers(1, 0, 16);
+    const prot_id = (try tree.insertFromSeq(&pager, 1, &p_cold, null)).?;
+    pager.freeSequence(1);
+    _ = tree.matchPrefix(&p_cold);
+
+    // Ask to demote 2 blocks: MUST skip `pin_id` (even though it's the oldest prot_tail entry!)
+    // and demote ONLY `prot_id`.
+    const dem1 = try tree.demoteLruToOffload(&pager, &store, 2);
+    try std.testing.expectEqual(@as(usize, 1), dem1);
+    try std.testing.expectEqual(vpage.Tier.vram, tree.nodes.items[pin_id].tier);
+    try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[prot_id].tier);
+
+    // Requesting further demotion with only `pin_id` left in VRAM MUST demote 0 blocks.
+    try std.testing.expectEqual(@as(usize, 0), try tree.demoteLruToOffload(&pager, &store, 1));
+    try std.testing.expectEqual(vpage.Tier.vram, tree.nodes.items[pin_id].tier);
+
+    // Unpinning allows normal demotion again.
+    try std.testing.expectEqual(@as(usize, 1), hook.unpinSpan(&tree, &.{pin_id}));
+    try std.testing.expectEqual(@as(usize, 1), try tree.demoteLruToOffload(&pager, &store, 1));
+    try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[pin_id].tier);
+}

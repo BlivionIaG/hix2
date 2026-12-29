@@ -760,7 +760,7 @@ pub const RadixTree = struct {
         var best_id: ?u32 = null;
         for (self.nodes.items, 0..) |n, idx| {
             const nid: u32 = @intCast(idx);
-            if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE) continue;
+            if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE or n.spotlight_pinned) continue;
             if (containsNid(exclude_nids, nid)) continue;
             if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                 best_id = nid;
@@ -769,7 +769,7 @@ pub const RadixTree = struct {
         if (best_id == null and exclude_nids.len > 0) {
             for (self.nodes.items, 0..) |n, idx| {
                 const nid: u32 = @intCast(idx);
-                if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE) continue;
+                if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE or n.spotlight_pinned) continue;
                 if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                     best_id = nid;
                 }
@@ -787,6 +787,8 @@ pub const RadixTree = struct {
     fn nodeCanDemote(self: *const RadixTree, pager: *const KvPagerMod.KvPager, nid: u32) bool {
         const node = &self.nodes.items[nid];
         if (!node.alive or node.tier != .vram) return false;
+        // Spotlight-pinned spans (reusing `protected`) must stay VRAM-resident and never demote.
+        if (node.spotlight_pinned) return false;
         const pblocks = self.nodePhysBlocks(nid);
         for (self.trackedLayers(), 0..) |fv, fi| {
             const pb = pblocks[fi];
@@ -1359,9 +1361,11 @@ pub const RadixTree = struct {
             const ev_id = leaf_opt orelse break;
             const node = &self.nodes.items[ev_id];
             const was_vram = (node.tier == .vram);
+            var backing_retained = false;
             if (tombstones_opt) |tb| {
-                if (node.tier == .ram or node.tier == .disk) {
-                    tb.record(node, node.block_hash, node.offload_slot, node.tier, self.tick);
+                if ((node.tier == .ram or node.tier == .disk) and node.offload_slot != vpage.NONE) {
+                    tb.recordRetainingSlot(node, node.block_hash, node.offload_slot, node.tier, self.tick, store_opt);
+                    backing_retained = true;
                 }
             }
             switch (node.tier) {
@@ -1376,12 +1380,16 @@ pub const RadixTree = struct {
                     }
                 },
                 .ram => {
-                    if (store_opt) |st| st.freeRamSlot(node.offload_slot);
+                    if (!backing_retained) {
+                        if (store_opt) |st| st.freeRamSlot(node.offload_slot);
+                    }
                     node.offload_slot = vpage.NONE;
                     if (self.offloaded_ram_blocks > 0) self.offloaded_ram_blocks -= 1;
                 },
                 .disk => {
-                    if (store_opt) |st| st.freeDiskSlot(node.offload_slot);
+                    if (!backing_retained) {
+                        if (store_opt) |st| st.freeDiskSlot(node.offload_slot);
+                    }
                     node.offload_slot = vpage.NONE;
                     if (self.offloaded_disk_blocks > 0) self.offloaded_disk_blocks -= 1;
                 },
@@ -1656,6 +1664,7 @@ pub const RecallableTombstone = struct {
     chunk_id: u32 = 0,
     recall_count: u32 = 0,
     lossless_backed: bool = false,
+    owns_backing: bool = false,
     valid: bool = false,
 };
 
@@ -1668,7 +1677,29 @@ pub const RecallableTombstoneTable = struct {
     recalls_miss: u64 = 0,
     overwrites: u64 = 0,
 
+    fn releaseEntryBacking(entry: *RecallableTombstone, store_opt: ?*KvOffloadMod.KvOffloadStore) void {
+        if (entry.owns_backing and entry.offload_slot != vpage.NONE) {
+            if (store_opt) |st| {
+                switch (entry.prior_tier) {
+                    .ram => st.freeRamSlot(entry.offload_slot),
+                    .disk => st.freeDiskSlot(entry.offload_slot),
+                    else => {},
+                }
+            }
+        }
+        entry.owns_backing = false;
+        entry.lossless_backed = false;
+        entry.offload_slot = vpage.NONE;
+    }
+
     pub fn clear(self: *RecallableTombstoneTable) void {
+        self.* = .{};
+    }
+
+    pub fn releaseAll(self: *RecallableTombstoneTable, store_opt: ?*KvOffloadMod.KvOffloadStore) void {
+        for (&self.entries) |*e| {
+            if (e.valid) releaseEntryBacking(e, store_opt);
+        }
         self.* = .{};
     }
 
@@ -1676,17 +1707,20 @@ pub const RecallableTombstoneTable = struct {
         return self.count;
     }
 
-    pub fn record(
+    fn writeSlot(
         self: *RecallableTombstoneTable,
         node: *const RadixNode,
         summary_digest: u64,
         offload_slot: u32,
         prior_tier: vpage.Tier,
         tick: u64,
+        owns_backing: bool,
+        store_opt: ?*KvOffloadMod.KvOffloadStore,
     ) void {
         const backed = (prior_tier == .ram or prior_tier == .disk) and offload_slot != vpage.NONE;
         const slot = self.write_cursor;
         if (self.entries[slot].valid) {
+            releaseEntryBacking(&self.entries[slot], store_opt);
             self.overwrites +%= 1;
         } else {
             self.count += 1;
@@ -1702,9 +1736,60 @@ pub const RecallableTombstoneTable = struct {
             .chunk_id = node.chunk_id,
             .recall_count = 0,
             .lossless_backed = backed,
+            .owns_backing = owns_backing and backed,
             .valid = true,
         };
         self.write_cursor = (slot + 1) % MAX_RECALLABLE_TOMBSTONES;
+    }
+
+    /// Records a non-owning lightweight page digest for a demoted block.
+    pub fn record(
+        self: *RecallableTombstoneTable,
+        node: *const RadixNode,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+        tick: u64,
+    ) void {
+        self.writeSlot(node, summary_digest, offload_slot, prior_tier, tick, false, null);
+    }
+
+    /// Records a tombstone transferring ownership of `offload_slot` so the backing slot
+    /// cannot be recycled until the tombstone is consumed via `takeByTokens`, overwritten
+    /// (freeing the old slot to `store_opt`), or released via `releaseAll`.
+    pub fn recordRetainingSlot(
+        self: *RecallableTombstoneTable,
+        node: *const RadixNode,
+        summary_digest: u64,
+        offload_slot: u32,
+        prior_tier: vpage.Tier,
+        tick: u64,
+        store_opt: ?*KvOffloadMod.KvOffloadStore,
+    ) void {
+        self.writeSlot(node, summary_digest, offload_slot, prior_tier, tick, true, store_opt);
+    }
+
+    /// Consumes a recallable tombstone and transfers backing-slot ownership to the caller.
+    pub fn takeByTokens(
+        self: *RecallableTombstoneTable,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+    ) ?RecallableTombstone {
+        const h = RadixTree.hashBlockSalted(tokens, steer_salt);
+        for (&self.entries) |*e| {
+            if (!e.valid or !e.lossless_backed) continue;
+            if (e.block_hash == h and e.steer_salt == steer_salt and std.mem.eql(u32, &e.tokens, tokens)) {
+                e.recall_count +|= 1;
+                self.recalls_hit +%= 1;
+                var out = e.*;
+                out.owns_backing = false;
+                e.* = .{};
+                if (self.count > 0) self.count -= 1;
+                return out;
+            }
+        }
+        self.recalls_miss +%= 1;
+        return null;
     }
 
     pub fn peekByTokens(
