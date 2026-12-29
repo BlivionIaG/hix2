@@ -1096,6 +1096,7 @@ static inline float hix2_v7_gemv_dot_aos_fast(
     constexpr uint32_t NW =
         (CID == 6u) ? 24u :
         (CID == 9u) ? 32u :
+        (CID == 10u) ? 34u :
         (CID == 17u) ? 26u :
         (CID == 18u) ? 30u : 28u; // CID == 38u
     const uint32_t h = lane & 1u;
@@ -1109,6 +1110,7 @@ static inline float hix2_v7_gemv_dot_aos_fast(
     const uint32_t f_src_t6 = 16u + (lane >> 2);
     const uint32_t f_sh_t6 = (lane & 3u) * 2u;
     const uint32_t f_src_t9 = 16u + (lane >> 1);
+    const uint32_t f_src_10 = 18u + (lane >> 1);
     const uint32_t f_src_17 = 18u + (lane >> 2);
     const uint32_t f_src_18 = 14u + (lane >> 1);
     const uint32_t f_src_38 = 20u + (lane >> 2);
@@ -1139,7 +1141,7 @@ static inline float hix2_v7_gemv_dot_aos_fast(
     const uint32_t sh0_10 = 40u - sb0_10;
     const uint32_t sh1_10 = sh0_10 - 10u;
 
-    auto decode_w = [&](uint32_t w_lo, thread uint32_t& q03, thread uint32_t& q47) {
+    auto decode_w = [&](uint32_t w_lo, uint32_t w_hi, thread uint32_t& q03, thread uint32_t& q47) {
         if (CID == 6u) {
             const uint32_t cur = hix2_v6_shfl_u32(w_lo, r8);
             const uint32_t prev = hix2_v6_shfl_u32(w_lo, prev8);
@@ -1158,6 +1160,15 @@ static inline float hix2_v7_gemv_dot_aos_fast(
             const uint32_t f1 = (h ? (fw >> 4) : fw) & 0x0C0C0C0Cu;
             q03 = hix2_v6_decode_cid9_k(x0, f0, k0);
             q47 = hix2_v6_decode_cid9_k(x1, f1, k1);
+        } else if (CID == 10u) {
+            const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0_9);
+            const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1_9);
+            const uint32_t x1 = hix2_metal_alignbit(wa, wb, sh1_9) & 0xFFFFFFu;
+            const uint32_t x0 = (sb0_9_lt9 ? (wa >> sh0_9) : hix2_metal_alignbit(wa, wb, sh0_9)) & 0xFFFFFFu;
+            const uint32_t f_raw = hix2_v6_shfl_w64(w_lo, w_hi, f_src_10);
+            const uint32_t f_sh = f_raw >> (h * 4u);
+            q03 = hix2_v6_decode_cid9_k(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0);
+            q47 = hix2_v6_decode_cid9_k(x1, f_sh & 0x0C0C0C0Cu, k1);
         } else if (CID == 17u) {
             const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0_9);
             const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1_9);
@@ -1209,11 +1220,13 @@ static inline float hix2_v7_gemv_dot_aos_fast(
     for (; kt + kt_step < n_kt; kt += kt_step2) {
         const uint32_t wa = lane_valid ? w_ptr[0] : 0u;
         const uint32_t wb = lane_valid ? w_ptr[stride_kt] : 0u;
+        const uint32_t wh_a = (CID == 10u && lane < 2u) ? w_ptr[32u] : 0u;
+        const uint32_t wh_b = (CID == 10u && lane < 2u) ? w_ptr[stride_kt + 32u] : 0u;
         const uint2 xa = *reinterpret_cast<device const uint2*>(x_u32 + ((kt << 2) + (khalf << 1)));
         const uint2 xb = *reinterpret_cast<device const uint2*>(x_u32 + (((kt + kt_step) << 2) + (khalf << 1)));
         uint32_t q03_a, q47_a, q03_b, q47_b;
-        decode_w(wa, q03_a, q47_a);
-        decode_w(wb, q03_b, q47_b);
+        decode_w(wa, wh_a, q03_a, q47_a);
+        decode_w(wb, wh_b, q03_b, q47_b);
         acc_i0 = hix2_metal::kir_metal_dot_i8x4(q03_a, xa.x, acc_i0);
         acc_i0 = hix2_metal::kir_metal_dot_i8x4(q47_a, xa.y, acc_i0);
         acc_i1 = hix2_metal::kir_metal_dot_i8x4(q03_b, xb.x, acc_i1);
@@ -1222,9 +1235,10 @@ static inline float hix2_v7_gemv_dot_aos_fast(
     }
     for (; kt < n_kt; kt += kt_step) {
         const uint32_t wa = lane_valid ? w_ptr[0] : 0u;
+        const uint32_t wh_a = (CID == 10u && lane < 2u) ? w_ptr[32u] : 0u;
         const uint2 xa = *reinterpret_cast<device const uint2*>(x_u32 + ((kt << 2) + (khalf << 1)));
         uint32_t q03, q47;
-        decode_w(wa, q03, q47);
+        decode_w(wa, wh_a, q03, q47);
         acc_i0 = hix2_metal::kir_metal_dot_i8x4(q03, xa.x, acc_i0);
         acc_i0 = hix2_metal::kir_metal_dot_i8x4(q47, xa.y, acc_i0);
         w_ptr += stride_kt;
@@ -1338,7 +1352,7 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
     // Fast specialized AoS path with hoisted schedules, constant-cache LUTs, and coalesced uint2 x loads.
     // Note: CID=6 stays on hix2_v7_gemv_dot_loop<6u> (M5U microbench showed 0.62x/0.60x regression on aos_fast).
     if (!is_soa && desc->blk_k == 0u && rt < n_rt &&
-        (cid_rt == 9u || cid_rt == 17u || cid_rt == 18u || cid_rt == 38u) &&
+        (cid_rt == 9u || cid_rt == 10u || cid_rt == 17u || cid_rt == 18u || cid_rt == 38u) &&
         ((reinterpret_cast<uint64_t>(x_u32) & 7ull) == 0ull)) {
         const uint32_t n_kt = k_cols >> 4;
         const uint32_t row_in = lane >> 1;
@@ -1347,6 +1361,7 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
         float acc = 0.0f;
         switch (cid_rt) {
             case 9u:  acc = hix2_v7_gemv_dot_aos_fast<9u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
+            case 10u: acc = hix2_v7_gemv_dot_aos_fast<10u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
             case 17u: acc = hix2_v7_gemv_dot_aos_fast<17u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
             case 18u: acc = hix2_v7_gemv_dot_aos_fast<18u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
             default:  acc = hix2_v7_gemv_dot_aos_fast<38u>(codes, x_u32, n_kt, rt, n_rt, khalf, lane, kt_start, kt_step); break;
@@ -2384,4 +2399,549 @@ kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128(
             hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + c, post_epi.apply(fv[q], int(pid), int(c)), out_f32);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. BM=64 Sorted NAX MoE Prefill GEMMs (Wave 3 — M5U)
+//    Reduces expert-weight reads & HI2v7 decodes by ~3.1x at M=1536 (n_exp=256)
+//    by pairing with `hix2_qwen4_moe_sort_tiles_1cta` (tile_bm = 64).
+// ---------------------------------------------------------------------------
+static inline void hix2_v7_moe_stage_a_64x32(
+    device const int8_t* x_i8,
+    threadgroup int8_t* tg_a,
+    threadgroup int32_t* s_pid,
+    uint32_t count,
+    uint32_t x_stride,
+    uint32_t k0,
+    uint32_t tid,
+    uint32_t x_i8_div = 1u) {
+    #pragma unroll
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        const uint32_t idx = tid + step * 128u;
+        const uint32_t a_row = idx >> 3;
+        const uint32_t a_col4 = idx & 7u;
+        uint32_t av = 0u;
+        if (a_row < count) {
+            const int32_t p = s_pid[a_row];
+            if (p >= 0) {
+                const uint32_t x_row = (x_i8_div > 1u) ? (uint32_t(p) / x_i8_div) : uint32_t(p);
+                av = *reinterpret_cast<device const uint32_t*>(x_i8 + uint64_t(x_row) * x_stride + k0 + (a_col4 << 2));
+            }
+        }
+        *reinterpret_cast<threadgroup uint32_t*>(tg_a + a_row * 32u + (a_col4 << 2)) = av;
+    }
+}
+
+// Grid: (r_total / 64, max_tiles, 1), Threadgroup: (128, 1, 1)
+// Computes 64x64 tile as 2 x (64x32) NAX sub-tiles sharing tg_a[64,32] (11.25 KiB TG mem).
+kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w13_bm64(
+    constant Hix2Qwen4Hi2V7MoeSortedArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t tile_idx = tg_id.y;
+    const uint32_t n_ctas = reinterpret_cast<device const uint32_t*>(args.num_ctas_va)[0];
+    if (tile_idx >= n_ctas || args.expert_mod == 0u) return;
+
+    const Hix2MoeCtaInfo info = reinterpret_cast<device const Hix2MoeCtaInfo*>(args.cta_info_va)[tile_idx];
+    const uint32_t eid = uint32_t(info.eid);
+    const uint32_t start = uint32_t(info.start);
+    const uint32_t count = min(uint32_t(info.count), 64u);
+    if (eid >= args.expert_mod || count == 0u) return;
+
+    device const Hix2Hi2V7MoeExpertEntry* entry =
+        &reinterpret_cast<device const Hix2Hi2V7MoeExpertEntry*>(args.expert_tbl_va)[eid];
+    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(entry->desc_va);
+    const uint32_t r_total = desc->r_total;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t r0 = tg_id.x * 64u;
+    if (r0 >= r_total) return;
+
+    threadgroup int8_t tg_a[64 * 32];
+    threadgroup int8_t tg_b[32 * 32];
+    threadgroup int32_t tg_c[64 * 32];
+    threadgroup int32_t s_pid[64];
+
+    if (tid < 64u) {
+        s_pid[tid] = (tid < count)
+            ? reinterpret_cast<device const int32_t*>(args.sorted_ids_va)[start + tid]
+            : -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t n_rt = r_total >> 4;
+    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
+    const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
+    const bool x_dedup = ((args.flags & HIX2_HI2V7_X_DEDUP_BIT) != 0u);
+    const uint32_t x_i8_div = (x_dedup && args.x_src_div > 1u) ? args.x_src_div : 1u;
+    const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint8_t* exp_u4 = reinterpret_cast<device const uint8_t*>(desc->exp_u4_va);
+    const uint32_t blk_k = desc->blk_k;
+    const bool has_exp = (blk_k != 0u && exp_u4 != nullptr);
+    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(args.x_i8_va);
+    device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_chunks = k_cols >> 5;
+
+#if HIX2_METAL_HAS_NAX
+    using GemmI8 = hix2_metal::KirMetalNaxGemmI8<64, 32, 32, 4, 1>;
+    GemmI8::op_type op;
+    if (has_exp) {
+        auto cT = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
+            float acc_e[16];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) acc_e[i] = 0.0f;
+            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                hix2_v7_moe_stage_a_64x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid, x_i8_div);
+                hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, r0 + sub * 32u, n_rt, ch << 1, wave, lane, tg_b);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                GemmI8::zero_coop_tensor(cT);
+                GemmI8::run_tg(op, tg_a, tg_b, cT);
+                GemmI8::store_tg(cT, tg_c);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint32_t out_idx = tid + i * 128u;
+                    const uint32_t gr = r0 + sub * 32u + (out_idx & 31u);
+                    const float p2 = (gr < r_total) ? hix2_v7_micro_exp_pow2_f32(exp_u4, gr, k_cols, blk_k, ch << 1) : 1.0f;
+                    acc_e[i] += float(tg_c[out_idx]) * p2;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t out_idx = tid + i * 128u;
+                const uint32_t lm = out_idx >> 5;
+                const uint32_t ln = out_idx & 31u;
+                if (lm < count) {
+                    const int32_t p = s_pid[lm];
+                    const uint32_t gr = r0 + sub * 32u + ln;
+                    if (p >= 0 && gr < r_total) {
+                        const uint32_t pid = uint32_t(p);
+                        const uint32_t x_raw_row = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+                        const uint32_t x_i8_row = x_dedup ? x_raw_row : pid;
+                        const float rscale = ((row_sc != nullptr) ? row_sc[gr] : 1.0f) * hix2_v7_qad_scale_mult(desc, gr);
+                        float val = acc_e[i] * x_sc[x_i8_row] * rscale;
+                        val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, gr, x_raw_stride, x_raw_f32);
+                        hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + gr, val, out_f32);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    auto cT0 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+    auto cT1 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+    GemmI8::zero_coop_tensor(cT0);
+    GemmI8::zero_coop_tensor(cT1);
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        hix2_v7_moe_stage_a_64x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid, x_i8_div);
+        const uint32_t kt0 = ch << 1;
+        hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, r0, n_rt, kt0, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GemmI8::run_tg(op, tg_a, tg_b, cT0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, r0 + 32u, n_rt, kt0, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GemmI8::run_tg(op, tg_a, tg_b, cT1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint32_t sub = 0u; sub < 2u; ++sub) {
+        if (sub == 0u) GemmI8::store_tg(cT0, tg_c);
+        else GemmI8::store_tg(cT1, tg_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint32_t out_idx = tid; out_idx < 64u * 32u; out_idx += 128u) {
+            const uint32_t lm = out_idx >> 5;
+            const uint32_t ln = out_idx & 31u;
+            if (lm < count) {
+                const int32_t p = s_pid[lm];
+                const uint32_t gr = r0 + sub * 32u + ln;
+                if (p >= 0 && gr < r_total) {
+                    const uint32_t pid = uint32_t(p);
+                    const uint32_t x_raw_row = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+                    const uint32_t x_i8_row = x_dedup ? x_raw_row : pid;
+                    const float rscale = ((row_sc != nullptr) ? row_sc[gr] : 1.0f) * hix2_v7_qad_scale_mult(desc, gr);
+                    float val = float(tg_c[out_idx]) * x_sc[x_i8_row] * rscale;
+                    val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, gr, x_raw_stride, x_raw_f32);
+                    hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + gr, val, out_f32);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
+    for (uint32_t sub = 0u; sub < 2u; ++sub) {
+        int32_t acc_fb[16];
+        float acc_e[16];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) { acc_fb[i] = 0; acc_e[i] = 0.0f; }
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            hix2_v7_moe_stage_a_64x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid, x_i8_div);
+            hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, r0 + sub * 32u, n_rt, ch << 1, wave, lane, tg_b);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t out_idx = tid + i * 128u;
+                const uint32_t lm = out_idx >> 5;
+                const uint32_t ln = out_idx & 31u;
+                threadgroup const uint32_t* a_w = reinterpret_cast<threadgroup const uint32_t*>(tg_a + lm * 32u);
+                threadgroup const uint32_t* b_w = reinterpret_cast<threadgroup const uint32_t*>(tg_b + ln * 32u);
+                int32_t s = has_exp ? 0 : acc_fb[i];
+                #pragma unroll
+                for (uint32_t kk = 0u; kk < 8u; ++kk) s = hix2_metal::kir_metal_dot_i8x4(b_w[kk], a_w[kk], s);
+                if (has_exp) {
+                    const uint32_t gr = r0 + sub * 32u + ln;
+                    const float p2 = (gr < r_total) ? hix2_v7_micro_exp_pow2_f32(exp_u4, gr, k_cols, blk_k, ch << 1) : 1.0f;
+                    acc_e[i] += float(s) * p2;
+                } else {
+                    acc_fb[i] = s;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint32_t out_idx = tid + i * 128u;
+            const uint32_t lm = out_idx >> 5;
+            const uint32_t ln = out_idx & 31u;
+            if (lm < count) {
+                const int32_t p = s_pid[lm];
+                const uint32_t gr = r0 + sub * 32u + ln;
+                if (p >= 0 && gr < r_total) {
+                    const uint32_t pid = uint32_t(p);
+                    const uint32_t x_raw_row = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+                    const uint32_t x_i8_row = x_dedup ? x_raw_row : pid;
+                    const float rscale = ((row_sc != nullptr) ? row_sc[gr] : 1.0f) * hix2_v7_qad_scale_mult(desc, gr);
+                    float val = (has_exp ? acc_e[i] : float(acc_fb[i])) * x_sc[x_i8_row] * rscale;
+                    val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, gr, x_raw_stride, x_raw_f32);
+                    hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + gr, val, out_f32);
+                }
+            }
+        }
+    }
+#endif
+}
+
+// Grid: (r_total / 128, max_tiles, 1), Threadgroup: (128, 1, 1)
+// Computes 64x128 tile as 4 x (64x32) NAX sub-tiles sharing tg_a[64,32], then runs
+// fused in-register FWHT-128 unrotation in 4 x 16-row slices sharing tg_u[16,128] (19.25 KiB TG mem).
+kernel void hix2_qwen4_hi2v7_moe_gemm_nax_w2_unrot128_bm64(
+    constant Hix2Qwen4Hi2V7MoeSortedArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t tile_idx = tg_id.y;
+    const uint32_t n_ctas = reinterpret_cast<device const uint32_t*>(args.num_ctas_va)[0];
+    if (tile_idx >= n_ctas || args.expert_mod == 0u) return;
+
+    const Hix2MoeCtaInfo info = reinterpret_cast<device const Hix2MoeCtaInfo*>(args.cta_info_va)[tile_idx];
+    const uint32_t eid = uint32_t(info.eid);
+    const uint32_t start = uint32_t(info.start);
+    const uint32_t count = min(uint32_t(info.count), 64u);
+    if (eid >= args.expert_mod || count == 0u) return;
+
+    device const Hix2Hi2V7MoeExpertEntry* entry =
+        &reinterpret_cast<device const Hix2Hi2V7MoeExpertEntry*>(args.expert_tbl_va)[eid];
+    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(entry->desc_va);
+    const uint32_t r_total = desc->r_total;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t col0 = tg_id.x * 128u;
+    if (col0 >= r_total) return;
+
+    threadgroup int8_t tg_a[64 * 32];
+    threadgroup int8_t tg_b[32 * 32];
+    threadgroup int32_t tg_c[64 * 32];
+    threadgroup float tg_u[16 * 128];
+    threadgroup int32_t s_pid[64];
+
+    if (tid < 64u) {
+        s_pid[tid] = (tid < count)
+            ? reinterpret_cast<device const int32_t*>(args.sorted_ids_va)[start + tid]
+            : -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t n_rt = r_total >> 4;
+    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
+    const bool is_soa = ((desc->flags & HIX2_HI2V7_FLAG_SOA) != 0u);
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const bool outer_svh = ((desc->flags & HIX2_HI2V7_FLAG_OUTER_SVH) != 0u);
+    const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint8_t* exp_u4 = reinterpret_cast<device const uint8_t*>(desc->exp_u4_va);
+    const uint32_t blk_k = desc->blk_k;
+    const bool has_exp = (blk_k != 0u && exp_u4 != nullptr);
+    device const int8_t* x_i8 = reinterpret_cast<device const int8_t*>(args.x_i8_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
+    device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
+    device const float* post_sc = reinterpret_cast<device const float*>(entry->post_unrot_scale_va);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_chunks = k_cols >> 5;
+
+#if HIX2_METAL_HAS_NAX
+    using GemmI8 = hix2_metal::KirMetalNaxGemmI8<64, 32, 32, 4, 1>;
+    GemmI8::op_type op;
+    if (has_exp) {
+        auto cT = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+        for (uint32_t mb = 0u; mb < 64u; mb += 16u) {
+            if (mb >= count) break;
+            const uint32_t m_cnt = min(16u, count - mb);
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+                float acc_e[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                    hix2_v7_moe_stage_a_64x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid);
+                    hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + sub * 32u, n_rt, ch << 1, wave, lane, tg_b);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    GemmI8::zero_coop_tensor(cT);
+                    GemmI8::run_tg(op, tg_a, tg_b, cT);
+                    GemmI8::store_tg(cT, tg_c);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const uint32_t out_idx = tid + i * 128u;
+                        const uint32_t gr = col0 + sub * 32u + (out_idx & 31u);
+                        const float p2 = (gr < r_total) ? hix2_v7_micro_exp_pow2_f32(exp_u4, gr, k_cols, blk_k, ch << 1) : 1.0f;
+                        acc_e[i] += float(tg_c[mb * 32u + out_idx]) * p2;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t out_idx = tid + i * 128u;
+                    const uint32_t lm = out_idx >> 5;
+                    const uint32_t ln = out_idx & 31u;
+                    float val = 0.0f;
+                    if (lm < m_cnt && s_pid[mb + lm] >= 0) {
+                        const uint32_t pid = uint32_t(s_pid[mb + lm]);
+                        const uint32_t c = col0 + sub * 32u + ln;
+                        val = acc_e[i] * x_sc[pid];
+                        if (!outer_svh || desc->rot_out != 128u) {
+                            val *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * hix2_v7_qad_scale_mult(desc, c);
+                        }
+                    }
+                    tg_u[lm * 128u + sub * 32u + ln] = val;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (uint32_t lm = wave; lm < m_cnt; lm += 4u) {
+                const int32_t p = s_pid[mb + lm];
+                if (p < 0) continue;
+                const uint32_t pid = uint32_t(p);
+                const uint32_t i0 = lane * 4u;
+                if (desc->rot_out != 128u) {
+                    #pragma unroll
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        const uint32_t c = col0 + i0 + q;
+                        hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + c, tg_u[lm * 128u + i0 + q], out_f32);
+                    }
+                } else {
+                    float f0 = tg_u[lm * 128u + i0 + 0u];
+                    float f1 = tg_u[lm * 128u + i0 + 1u];
+                    float f2 = tg_u[lm * 128u + i0 + 2u];
+                    float f3 = tg_u[lm * 128u + i0 + 3u];
+                    hix2_metal::kir_metal_fwht128_norm_reg(lane, f0, f1, f2, f3);
+                    const float fv[4] = { f0, f1, f2, f3 };
+                    #pragma unroll
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        const uint32_t c = col0 + i0 + q;
+                        float mult = hix2_metal::kir_metal_pw_sign_f32(c, desc->row_seed);
+                        if (outer_svh) {
+                            if (post_sc != nullptr) mult *= post_sc[c];
+                            else mult *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * hix2_v7_qad_scale_mult(desc, c);
+                        }
+                        hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + c, fv[q] * mult, out_f32);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    auto cT0 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+    auto cT1 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+    auto cT2 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+    auto cT3 = op.get_destination_cooperative_tensor<GemmI8::tg_tensor_a, GemmI8::tg_tensor_b, int32_t>();
+    GemmI8::zero_coop_tensor(cT0);
+    GemmI8::zero_coop_tensor(cT1);
+    GemmI8::zero_coop_tensor(cT2);
+    GemmI8::zero_coop_tensor(cT3);
+
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        hix2_v7_moe_stage_a_64x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid);
+        const uint32_t kt0 = ch << 1;
+
+        hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + 0u, n_rt, kt0, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GemmI8::run_tg(op, tg_a, tg_b, cT0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + 32u, n_rt, kt0, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GemmI8::run_tg(op, tg_a, tg_b, cT1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + 64u, n_rt, kt0, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GemmI8::run_tg(op, tg_a, tg_b, cT2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + 96u, n_rt, kt0, wave, lane, tg_b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GemmI8::run_tg(op, tg_a, tg_b, cT3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint32_t mb = 0u; mb < 64u; mb += 16u) {
+        if (mb >= count) break;
+        const uint32_t m_cnt = min(16u, count - mb);
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+            if (sub == 0u) GemmI8::store_tg(cT0, tg_c);
+            else if (sub == 1u) GemmI8::store_tg(cT1, tg_c);
+            else if (sub == 2u) GemmI8::store_tg(cT2, tg_c);
+            else GemmI8::store_tg(cT3, tg_c);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t out_idx = tid + i * 128u;
+                const uint32_t lm = out_idx >> 5;
+                const uint32_t ln = out_idx & 31u;
+                float val = 0.0f;
+                if (lm < m_cnt && s_pid[mb + lm] >= 0) {
+                    const uint32_t pid = uint32_t(s_pid[mb + lm]);
+                    const uint32_t c = col0 + sub * 32u + ln;
+                    val = float(tg_c[(mb + lm) * 32u + ln]) * x_sc[pid];
+                    if (!outer_svh || desc->rot_out != 128u) {
+                        val *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * hix2_v7_qad_scale_mult(desc, c);
+                    }
+                }
+                tg_u[lm * 128u + sub * 32u + ln] = val;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint32_t lm = wave; lm < m_cnt; lm += 4u) {
+            const int32_t p = s_pid[mb + lm];
+            if (p < 0) continue;
+            const uint32_t pid = uint32_t(p);
+            const uint32_t i0 = lane * 4u;
+            if (desc->rot_out != 128u) {
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t c = col0 + i0 + q;
+                    hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + c, tg_u[lm * 128u + i0 + q], out_f32);
+                }
+            } else {
+                float f0 = tg_u[lm * 128u + i0 + 0u];
+                float f1 = tg_u[lm * 128u + i0 + 1u];
+                float f2 = tg_u[lm * 128u + i0 + 2u];
+                float f3 = tg_u[lm * 128u + i0 + 3u];
+                hix2_metal::kir_metal_fwht128_norm_reg(lane, f0, f1, f2, f3);
+                const float fv[4] = { f0, f1, f2, f3 };
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t c = col0 + i0 + q;
+                    float mult = hix2_metal::kir_metal_pw_sign_f32(c, desc->row_seed);
+                    if (outer_svh) {
+                        if (post_sc != nullptr) mult *= post_sc[c];
+                        else mult *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * hix2_v7_qad_scale_mult(desc, c);
+                    }
+                    const hix2_metal::KirMetalScale post_epi{ mult };
+                    hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + c, post_epi.apply(fv[q], int(pid), int(c)), out_f32);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
+    for (uint32_t mb = 0u; mb < 64u; mb += 16u) {
+        if (mb >= count) break;
+        const uint32_t m_cnt = min(16u, count - mb);
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+            int32_t acc_fb[4] = { 0, 0, 0, 0 };
+            float acc_e[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                hix2_v7_moe_stage_a_64x32(x_i8, tg_a, s_pid, count, x_stride, ch << 5, tid);
+                hix2_v7_moe_stage_b_32x32(desc, codes, is_soa, cid_rt, col0 + sub * 32u, n_rt, ch << 1, wave, lane, tg_b);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t out_idx = tid + i * 128u;
+                    const uint32_t lm = out_idx >> 5;
+                    const uint32_t ln = out_idx & 31u;
+                    threadgroup const uint32_t* a_w = reinterpret_cast<threadgroup const uint32_t*>(tg_a + (mb + lm) * 32u);
+                    threadgroup const uint32_t* b_w = reinterpret_cast<threadgroup const uint32_t*>(tg_b + ln * 32u);
+                    int32_t s = has_exp ? 0 : acc_fb[i];
+                    #pragma unroll
+                    for (uint32_t kk = 0u; kk < 8u; ++kk) s = hix2_metal::kir_metal_dot_i8x4(b_w[kk], a_w[kk], s);
+                    if (has_exp) {
+                        const uint32_t gr = col0 + sub * 32u + ln;
+                        const float p2 = (gr < r_total) ? hix2_v7_micro_exp_pow2_f32(exp_u4, gr, k_cols, blk_k, ch << 1) : 1.0f;
+                        acc_e[i] += float(s) * p2;
+                    } else {
+                        acc_fb[i] = s;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t out_idx = tid + i * 128u;
+                const uint32_t lm = out_idx >> 5;
+                const uint32_t ln = out_idx & 31u;
+                float val = 0.0f;
+                if (lm < m_cnt && s_pid[mb + lm] >= 0) {
+                    const uint32_t pid = uint32_t(s_pid[mb + lm]);
+                    const uint32_t c = col0 + sub * 32u + ln;
+                    val = (has_exp ? acc_e[i] : float(acc_fb[i])) * x_sc[pid];
+                    if (!outer_svh || desc->rot_out != 128u) {
+                        val *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * hix2_v7_qad_scale_mult(desc, c);
+                    }
+                }
+                tg_u[lm * 128u + sub * 32u + ln] = val;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint32_t lm = wave; lm < m_cnt; lm += 4u) {
+            const int32_t p = s_pid[mb + lm];
+            if (p < 0) continue;
+            const uint32_t pid = uint32_t(p);
+            const uint32_t i0 = lane * 4u;
+            if (desc->rot_out != 128u) {
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t c = col0 + i0 + q;
+                    hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + c, tg_u[lm * 128u + i0 + q], out_f32);
+                }
+            } else {
+                float f0 = tg_u[lm * 128u + i0 + 0u];
+                float f1 = tg_u[lm * 128u + i0 + 1u];
+                float f2 = tg_u[lm * 128u + i0 + 2u];
+                float f3 = tg_u[lm * 128u + i0 + 3u];
+                hix2_metal::kir_metal_fwht128_norm_reg(lane, f0, f1, f2, f3);
+                const float fv[4] = { f0, f1, f2, f3 };
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t c = col0 + i0 + q;
+                    float mult = hix2_metal::kir_metal_pw_sign_f32(c, desc->row_seed);
+                    if (outer_svh) {
+                        if (post_sc != nullptr) mult *= post_sc[c];
+                        else mult *= ((row_sc != nullptr) ? row_sc[c] : 1.0f) * hix2_v7_qad_scale_mult(desc, c);
+                    }
+                    const hix2_metal::KirMetalScale post_epi{ mult };
+                    hix2_v7_store_out_elem(args.out_va, uint64_t(pid) * out_stride + c, post_epi.apply(fv[q], int(pid), int(c)), out_f32);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#endif
 }

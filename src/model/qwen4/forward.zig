@@ -3225,7 +3225,12 @@ fn submitRoutedMoeHi2V7Grouped(
         }
     }
 
-    const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, 16);
+    const use_bm64: bool = pairs >= @as(u32, n_exp) * 24 and
+        kv7.moe_gemm_nax_w13_bm64 != null and
+        kv7.moe_gemm_nax_w2_unrot128_bm64 != null and
+        ((2 * inter) % 64 == 0);
+    const nax_tile_bm: u32 = if (use_bm64) 64 else 16;
+    const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, nax_tile_bm);
     const can_nax_prefill: bool = blk: {
         if (pairs < 64 or n_exp > 512 or top_k == 0) break :blk false;
         if (kv7.moe_gemm_nax_w13 == null or kv7.moe_gemm_nax_w2_unrot128 == null) break :blk false;
@@ -3248,7 +3253,7 @@ fn submitRoutedMoeHi2V7Grouped(
                 .m_tokens = m_tok_sort,
                 .top_k = top_k,
                 .expert_mod = n_exp,
-                .tile_bm = 16,
+                .tile_bm = nax_tile_bm,
             };
             try self.device.submitKernelEx(rk.q, rk.k.moe_sort_tiles_1cta, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
 
@@ -3271,7 +3276,11 @@ fn submitRoutedMoeHi2V7Grouped(
                 .flags = abi.HIX2_HI2V7_USE_SLC_BIT | w13_dedup_flag,
                 .pad0 = 0,
             };
-            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13.?, .{ (2 * inter) / 32, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+            if (use_bm64) {
+                try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13_bm64.?, .{ (2 * inter) / 64, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+            } else {
+                try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w13.?, .{ (2 * inter) / 32, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_nax), null, q_pipe);
+            }
 
             // 3. Batched w2 fused SwiGLU + FWHT + int8 quantization.
             const fw2_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
@@ -3309,7 +3318,8 @@ fn submitRoutedMoeHi2V7Grouped(
                 .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
                 .pad0 = 0,
             };
-            try self.device.submitKernelEx(rk.q, kv7.moe_gemm_nax_w2_unrot128.?, .{ H / 128, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
+            const w2_nax_kern = if (use_bm64) kv7.moe_gemm_nax_w2_unrot128_bm64.? else kv7.moe_gemm_nax_w2_unrot128.?;
+            try self.device.submitKernelEx(rk.q, w2_nax_kern, .{ H / 128, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
             return;
         }
     }
@@ -4317,9 +4327,10 @@ pub fn computeQsaNumSplits(
 ) u32 {
     const simd_cnt = device.simdCount(dev_idx);
     const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+    const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
     const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
     const is_rdna3 = (spec.family == .rdna3 or spec.family == .rdna4);
-    const min_items_per_split: u32 = if (is_rdna3) 32 else 48;
+    const min_items_per_split: u32 = if (is_metal) 16 else if (is_rdna3) 32 else 16;
     const concurrent_heads: u32 = @max(@as(u32, 1), @max(batch_n, 1) * @max(m_tokens, 1) * @max(h_kv, 1));
     const cu_target_ctas: u32 = cu_count * 2;
     const cu_splits: u32 = @max(@as(u32, 2), (cu_target_ctas + concurrent_heads - 1) / concurrent_heads);
@@ -5182,7 +5193,8 @@ fn submitHcDownPhase(
             if ((HCH & 7) == 0 and ((s_hat_va | down_slice_va | inj_va) & 15) == 0) {
                 const n_dn_tgs: u32 = (R_loc + 1) / 2;
                 const n_inj_tgs: u32 = if (inj_va != 0) (HC + 1) / 2 else 0;
-                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ n_dn_tgs + n_inj_tgs, m, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+                const blk: u32 = if (HCH >= 2048) 256 else 32;
+                try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ n_dn_tgs + n_inj_tgs, m, 1 }, .{ blk, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_loc + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
             }
@@ -5477,7 +5489,11 @@ fn submitHcUpPhase(
                 .inv_hc = inv_hc,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+            if (R_hc == 256 and (H & 3) == 0 and ((rk.scratch.hc_u.va | up_va | s_hat_va | out_va) & 15) == 0) {
+                try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 7) / 8, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+            } else {
+                try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+            }
             return;
         }
         try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, true, q_pipe);
@@ -6228,6 +6244,34 @@ pub fn submitLayerGdn(
             },
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
+    } else if (rk.k.dense_gemv_pair != null and !rk.k.is_metal and m_tot > 0 and m_tot <= 32) {
+        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tot, 1, h_v, H, 256, m_tot > 1)) 1 else 0;
+        const PairArgs = extern struct {
+            x_va: u64,
+            w_a_va: u64,
+            w_b_va: u64,
+            out_a_va: u64,
+            out_b_va: u64,
+            m_tokens: u32,
+            n_a: u32,
+            n_b: u32,
+            k_cols: u32,
+            use_slc: u32,
+        };
+        const pair_args = PairArgs{
+            .x_va = rk.scratch.blk_in.va,
+            .w_a_va = gw.in_proj_a.va,
+            .w_b_va = gw.in_proj_b.va,
+            .out_a_va = rk.scratch.gdn_a.va,
+            .out_b_va = rk.scratch.gdn_b.va,
+            .m_tokens = m_tot,
+            .n_a = h_v,
+            .n_b = h_v,
+            .k_cols = H,
+            .use_slc = use_slc,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_pair.?, .{ (h_v + h_v + 1) / 2, m_tot, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&pair_args), null, q_par);
     } else {
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_a.va, rk.scratch.gdn_a.va, m_tot, h_v, H, q_par);
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_b.va, rk.scratch.gdn_b.va, m_tot, h_v, H, q_par);
@@ -7123,6 +7167,7 @@ pub fn submitLayerQsa(
 
     const can_qsa_ring_banked = (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
 
+    var fused_single_rc = false;
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];
         const pad_len_i: u32 = @intCast(it.tokens.len);
@@ -7157,7 +7202,10 @@ pub fn submitLayerQsa(
         if (!rk.k.is_metal and len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
             try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
         } else {
-            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
+            const can_fuse_rc = (!rk.k.is_metal and verify_opt == null and items.len == 1 and pad_len_i == 1 and len_i == 1 and rk.k.qsa_idx_prep_commit != null);
+            const idx_prep_kd = if (can_fuse_rc) rk.k.qsa_idx_prep_commit.? else rk.k.qsa_idx_prep;
+            if (can_fuse_rc) fused_single_rc = true;
+            try self.device.submitKernelEx(rk.q, idx_prep_kd, .{ pad_len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
             if (graph_cap) |gc| {
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
@@ -7194,6 +7242,7 @@ pub fn submitLayerQsa(
     }
     var first_rc = true;
     for (items, 0..) |it, bi| {
+        if (fused_single_rc) break;
         const toff: u64 = self.batch_tok_offs[bi];
         const pad_len_i: u32 = @intCast(it.tokens.len);
         const len_i: u32 = verifyItemActiveLen(verify_opt, bi, pad_len_i);
@@ -7351,7 +7400,9 @@ pub fn submitLayerQsa(
 
             const seq_len_total_i: u32 = it.pos_start + len_i;
             if (qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) {
-                const use_tiled_score_gemm = !rk.k.is_metal and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8;
+                const use_metal_split_idx = rk.k.is_metal and graph_cap == null and i_d == 128 and i_h <= 8 and
+                    rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0;
+                const use_tiled_score_gemm = (!rk.k.is_metal and len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8) or use_metal_split_idx;
                 if (!use_tiled_score_gemm) {
                     const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
                     if (graph_cap == null and pad_len_i > q_tile_cap) {
@@ -7418,8 +7469,10 @@ pub fn submitLayerQsa(
             }
         }
 
-        if (!rk.k.is_metal and graph_cap == null and i_d == 128 and i_h <= 8) {
-            const idx_rdna2 = self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
+        const run_split_idx = graph_cap == null and i_d == 128 and i_h <= 8 and
+            (!rk.k.is_metal or (rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0));
+        if (run_split_idx) {
+            const idx_rdna2 = !rk.k.is_metal and self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000;
             const idx_bm: u32 = if (idx_rdna2) 64 else 32;
             const idx_bn: u32 = if (idx_rdna2) 128 else 64;
             const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
@@ -7427,7 +7480,8 @@ pub fn submitLayerQsa(
                 const toff: u64 = self.batch_tok_offs[bi];
                 const len_i: u32 = @intCast(it.tokens.len);
                 const seq_len_total_i: u32 = it.pos_start + len_i;
-                if (len_i <= 4 or !qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) continue;
+                if (!qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) continue;
+                if (!rk.k.is_metal and len_i <= 4) continue;
                 const r_sl = &rk.slots[it.sl.slot_idx];
                 var q_off: u32 = 0;
                 while (q_off < len_i) : (q_off += q_tile_cap) {
@@ -7454,11 +7508,17 @@ pub fn submitLayerQsa(
                     else
                         @min(seq_len_total_i / i_comp, (tile_pos + tile_m) / i_comp);
                     if (n_vis_max > max_sel) {
+                        const is_metal_decode = rk.k.is_metal and (tile_m <= 4 or i_h != 4);
+                        const score_grid: [3]u32 = if (is_metal_decode)
+                            .{ (n_vis_max + 255) / 256, tile_m, 1 }
+                        else
+                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 };
+                        const score_blk: u32 = if (rk.k.is_metal) 256 else prefill_threads;
                         try self.device.submitKernelEx(
                             rk.q,
                             rk.k.qsa_idx_score_gemm,
-                            .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 },
-                            .{ prefill_threads, 1, 1 },
+                            score_grid,
+                            .{ score_blk, 1, 1 },
                             0,
                             std.mem.asBytes(&tka),
                             null,

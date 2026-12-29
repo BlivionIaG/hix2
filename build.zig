@@ -471,6 +471,7 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/common_ops.hip", "common_ops", isa_audit_step, &.{
         .{ .name = "hix2_rms_norm_f32_to_f16", .max_vgprs = "48" },
         .{ .name = "hix2_dense_gemv_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_dense_gemv_pair_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_dense_gemv_f16_m8", .max_vgprs = "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_dense_gemv_f16_smalln", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_gemv_f16_multi", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_|ds_write|ds_read"} },
@@ -1697,6 +1698,7 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_qsa.hip", "qwen4_qsa", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_qsa_prep_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_prep_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_idx_prep_commit_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_prep_prefill_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_ring_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_ring_commit_banked_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -2348,6 +2350,106 @@ fn buildAllHipModulesForArch(
             .name = "hix2_qwen4_verify_moe_layer_fitq2_tp_m8",
             .max_vgprs = if (is_rdna3) "144" else "128",
             .require_insns = &.{ DOT2_F16, DOT4_I8, "ds_bpermute_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_hi2v7_slice.hip", "qwen4_hi2v7_slice", isa_audit_step, &.{
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_hi2v7",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_hi2v7_tp",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_hi2v7_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_gdn_slice_hi2v7_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_hi2v7",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_hi2v7_tp",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_hi2v7_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_qsa_slice_hi2v7_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_hi2v7",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_hi2v7_tp",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_hi2v7_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_lm_slice_hi2v7_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_hi2v7_verify_moe.hip", "qwen4_hi2v7_verify_moe", isa_audit_step, &.{
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_hi2v7",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_hi2v7_tp",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_hi2v7_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_layer_hi2v7_tp_m8",
+            .max_vgprs = if (is_rdna3) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
     });
@@ -3305,6 +3407,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const is_linux_target = target.result.os.tag == .linux;
     const is_macos_target = target.result.os.tag == .macos;
+    const is_windows_target = target.result.os.tag == .windows;
     const build_hip = b.option(bool, "build-hip", "Compile AMD HIP .hsaco kernel modules (default: true on Linux)") orelse is_linux_target;
     const build_ebpf = b.option(bool, "build-ebpf", "Compile Linux eBPF KFD watchdog object (default: true on Linux)") orelse is_linux_target;
     const build_metal = b.option(bool, "build-metal", "Compile Apple Metal .metallib modules and ObjC bridge (default: true on macOS)") orelse is_macos_target;
@@ -3611,7 +3714,7 @@ pub fn build(b: *std.Build) void {
     }
 
     b.installArtifact(exe);
-    const install_engine = b.addInstallBinFile(exe.getEmittedBin(), "hix2");
+    const install_engine = b.addInstallBinFile(exe.getEmittedBin(), if (is_windows_target) "hix2.exe" else "hix2");
     b.getInstallStep().dependOn(&install_engine.step);
     const elf_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -3661,6 +3764,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const st_tests = b.addTest(.{
@@ -3669,6 +3775,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const hi2_tests = b.addTest(.{
@@ -3784,6 +3893,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/mem/engram_prefetch.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const gguf_tests = b.addTest(.{
@@ -3791,6 +3904,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/loader/gguf.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const ggml_quant_tests = b.addTest(.{
@@ -3802,6 +3919,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
                 .{ .name = "codebooks", .module = codebooks_mod },
+                .{ .name = "util", .module = util_mod },
             },
         }),
     });
@@ -3824,6 +3942,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const fitq2_tests = b.addTest(.{
@@ -3834,6 +3955,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
             },
         }),
     });
@@ -3849,6 +3971,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/loader/solospec_adapter.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const solospec_core_tests = b.addTest(.{
@@ -4058,6 +4184,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/exlr8_test_entry.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     exlr8_tests.use_llvm = true;
