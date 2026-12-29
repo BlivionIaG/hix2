@@ -1484,21 +1484,27 @@ pub fn parseApiRequestWithOpts(
     var response_format = try parseResponseFormat(allocator, root);
     if (route == .responses and response_format.kind == .none) {
         if (root.get("text")) |tv| {
-            if (tv == .object) {
+            if (tv != .null) {
+                if (tv != .object) return error.InvalidJsonBody;
                 if (tv.object.get("format")) |fv| {
-                    if (fv == .object) {
-                        if (fv.object.get("type")) |ft| {
-                            if (ft == .string and std.mem.eql(u8, ft.string, "json_object")) {
-                                response_format = .{ .kind = .json_object };
-                            } else if (ft == .string and std.mem.eql(u8, ft.string, "json_schema")) {
-                                const schema_val = fv.object.get("schema") orelse return error.InvalidJsonBody;
-                                if (schema_val != .object) return error.InvalidJsonBody;
-                                const schema_json = try std.json.Stringify.valueAlloc(allocator, schema_val, .{});
-                                errdefer allocator.free(schema_json);
-                                var compiled = try grammar_mask.CompiledSchema.compileFromJson(allocator, schema_json);
-                                compiled.deinit(allocator);
-                                response_format = .{ .kind = .json_schema, .schema_json = schema_json };
-                            }
+                    if (fv != .null) {
+                        if (fv != .object) return error.InvalidJsonBody;
+                        const ft = fv.object.get("type") orelse return error.InvalidJsonBody;
+                        if (ft != .string) return error.InvalidJsonBody;
+                        if (std.mem.eql(u8, ft.string, "text")) {
+                            // Unconstrained text format (explicit no-op).
+                        } else if (std.mem.eql(u8, ft.string, "json_object")) {
+                            response_format = .{ .kind = .json_object };
+                        } else if (std.mem.eql(u8, ft.string, "json_schema")) {
+                            const schema_val = fv.object.get("schema") orelse return error.InvalidJsonBody;
+                            if (schema_val != .object) return error.InvalidJsonBody;
+                            const schema_json = try std.json.Stringify.valueAlloc(allocator, schema_val, .{});
+                            errdefer allocator.free(schema_json);
+                            var compiled = try grammar_mask.CompiledSchema.compileFromJson(allocator, schema_json);
+                            compiled.deinit(allocator);
+                            response_format = .{ .kind = .json_schema, .schema_json = schema_json };
+                        } else {
+                            return error.InvalidJsonBody;
                         }
                     }
                 }
@@ -4546,6 +4552,15 @@ test "Commit 3: POST /v1/responses request translation, non-streaming JSON, and 
     try std.testing.expect(std.mem.indexOf(u8, r2.prompt_text, "<function=bash>") != null);
     try std.testing.expect(std.mem.indexOf(u8, r2.prompt_text, "<tool_response>") != null);
     try std.testing.expectEqual(grammar_mask.ConstraintKind.json_object, r2.response_format.kind);
+
+    // Unsupported or malformed Responses text.format fails fast with InvalidJsonBody.
+    var r_txt_ok = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"text\"}}}", "qwen4", .chatml);
+    defer r_txt_ok.deinit();
+    try std.testing.expectEqual(grammar_mask.ConstraintKind.none, r_txt_ok.response_format.kind);
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"xml\"}}}", "qwen4", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":{}}}", "qwen4", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":{\"format\":\"json_object\"}}", "qwen4", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", "{\"model\":\"qwen4\",\"input\":\"hi\",\"text\":\"bad\"}", "qwen4", .chatml));
 
     // Non-streaming JSON output.
     const tc_id = try allocator.dupe(u8, "call_1");
