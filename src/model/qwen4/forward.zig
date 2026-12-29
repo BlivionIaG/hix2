@@ -5607,7 +5607,13 @@ fn submitHcUpPhase(
             .inv_hc = inv_hc,
             .pad = h_pad,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_gemv_i8, .{ (H_loc + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm_i8), null, q_pipe);
+        const k_up_gemv = if (m == 1 and rk.k.hc_up_gate_mix_gemv_i8_m1.symbol_ptr != 0)
+            rk.k.hc_up_gate_mix_gemv_i8_m1
+        else if (m <= 4 and rk.k.hc_up_gate_mix_gemv_i8_m4.symbol_ptr != 0)
+            rk.k.hc_up_gate_mix_gemv_i8_m4
+        else
+            rk.k.hc_up_gate_mix_gemv_i8;
+        try self.device.submitKernelEx(rk.q, k_up_gemv, .{ (H_loc + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm_i8), null, q_pipe);
         return;
     }
 

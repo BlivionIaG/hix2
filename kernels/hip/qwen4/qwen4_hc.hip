@@ -4004,18 +4004,23 @@ void hix2_qwen4_hc_down_silu_inj_gemv_i8(Hix2Qwen4HcDownSiluInjI8Args args) {
     }
 }
 
+// Grid: ((hidden_size + 7) / 8, 1, 1), Block: (128, 1, 1). Requires m_tokens == 1, (r_hc & 15) == 0, r_hc <= 512, 16B aligned.
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_hc_up_gate_mix_gemv_i8_m1(Hix2Qwen4HcUpGateMixI8Args args) {
+    if (args.s_hat_sc_va != 0ull) qwen4_hc_up_gemv_i8_run<1, true>(args);
+    else qwen4_hc_up_gemv_i8_run<1, false>(args);
+}
+
+// Grid: ((hidden_size + 7) / 8, 1, 1), Block: (128, 1, 1). Requires m_tokens <= 4, (r_hc & 15) == 0, r_hc <= 512, 16B aligned.
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_hc_up_gate_mix_gemv_i8_m4(Hix2Qwen4HcUpGateMixI8Args args) {
+    if (args.s_hat_sc_va != 0ull) qwen4_hc_up_gemv_i8_run<4, true>(args);
+    else qwen4_hc_up_gemv_i8_run<4, false>(args);
+}
+
 // Grid: ((hidden_size + 7) / 8, 1, 1), Block: (128, 1, 1). Requires m_tokens <= 8, (r_hc & 15) == 0, r_hc <= 512, 16B aligned.
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_hc_up_gate_mix_gemv_i8(Hix2Qwen4HcUpGateMixI8Args args) {
-    const bool shat_i8 = (args.s_hat_sc_va != 0ull);
-    if (args.m_tokens == 1u) {
-        if (shat_i8) qwen4_hc_up_gemv_i8_run<1, true>(args);
-        else qwen4_hc_up_gemv_i8_run<1, false>(args);
-    } else if (args.m_tokens <= 4u) {
-        if (shat_i8) qwen4_hc_up_gemv_i8_run<4, true>(args);
-        else qwen4_hc_up_gemv_i8_run<4, false>(args);
-    } else {
-        if (shat_i8) qwen4_hc_up_gemv_i8_run<8, true>(args);
-        else qwen4_hc_up_gemv_i8_run<8, false>(args);
-    }
+    if (args.s_hat_sc_va != 0ull) qwen4_hc_up_gemv_i8_run<8, true>(args);
+    else qwen4_hc_up_gemv_i8_run<8, false>(args);
 }
