@@ -108,12 +108,16 @@ const WorkerMeta = struct {
     pd_ingest_owned: bool = false,
     /// True only when `/health` explicitly advertises `"pd_prefill": true` or `"pd_ingest_addr"`.
     pd_capable: bool = false,
+    /// Router-tracked active in-flight requests so workers omitting load fields still load-balance.
+    local_inflight: u32 = 0,
+    /// Last `active_seqs` reported by the worker's `/health` endpoint.
+    reported_active_seqs: u32 = 0,
 };
 
 fn defaultCaps() pd_registry.WorkerCapabilities {
     return .{
         .max_seq_len = 262_144,
-        .supports_vision = true,
+        .supports_vision = false,
         .kv_dtype = 0,
         .tp_size = 1,
         .quant_kind = 0,
@@ -241,7 +245,26 @@ fn connectTcpHostPortTimeout(io: std.Io, host: []const u8, port: u16, timeout_ms
     const resolved_host = if (std.ascii.eqlIgnoreCase(host, "localhost")) "127.0.0.1" else host;
     const addr = std.Io.net.IpAddress.parse(resolved_host, port) catch {
         const hn = try std.Io.net.HostName.init(host);
-        return try hn.connect(io, port, .{ .mode = .stream });
+        var qbuf: [16]std.Io.net.HostName.LookupResult = undefined;
+        var q = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&qbuf);
+        try hn.lookup(io, &q, .{ .port = port });
+        var last_err: anyerror = error.ConnectFailed;
+        while (q.getOne(io)) |item| {
+            switch (item) {
+                .address => |cand| {
+                    const stream = if (timeout_ms > 0 and comptime builtin.os.tag != .windows)
+                        connectIpWithTimeoutPosix(cand, timeout_ms)
+                    else
+                        cand.connect(io, .{ .mode = .stream });
+                    return stream catch |err| {
+                        last_err = err;
+                        continue;
+                    };
+                },
+                .canonical_name => {},
+            }
+        } else |_| {}
+        return last_err;
     };
     if (timeout_ms > 0 and comptime builtin.os.tag != .windows) {
         return try connectIpWithTimeoutPosix(addr, timeout_ms);
@@ -538,15 +561,12 @@ pub const RouterServer = struct {
             defer if (res.ingest_addr) |ia| self.allocator.free(ia);
 
             self.mu.lockUncancelable(self.io);
-            self.registry.upsertWorker(.{
-                .id = wid,
-                .role = spec.role,
-                .capabilities = res.caps,
-                .health = res.health,
-            }) catch {};
+            var merged_health = res.health;
             for (self.metas.items) |*m| {
                 if (m.id == wid) {
                     m.pd_capable = res.pd_capable;
+                    m.reported_active_seqs = res.health.active_seqs;
+                    merged_health.active_seqs = @max(m.reported_active_seqs, m.local_inflight);
                     if (res.ingest_addr) |ia| {
                         if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
                         m.pd_ingest_addr = self.allocator.dupe(u8, ia) catch m.pd_ingest_addr;
@@ -555,6 +575,12 @@ pub const RouterServer = struct {
                     break;
                 }
             }
+            self.registry.upsertWorker(.{
+                .id = wid,
+                .role = spec.role,
+                .capabilities = res.caps,
+                .health = merged_health,
+            }) catch {};
             self.mu.unlock(self.io);
         }
     }
@@ -959,6 +985,36 @@ pub const RouterServer = struct {
         cursor.* = (cursor.* + 1) % max_entries;
     }
 
+    fn adjustInflightLocked(self: *RouterServer, worker_id: u32, delta: i32) void {
+        var next_active: u32 = 0;
+        var found = false;
+        for (self.metas.items) |*m| {
+            if (m.id == worker_id) {
+                if (delta > 0) {
+                    m.local_inflight +|= @intCast(delta);
+                } else {
+                    m.local_inflight -|= @intCast(-delta);
+                }
+                next_active = @max(m.reported_active_seqs, m.local_inflight);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+        for (self.registry.workers.items) |*w| {
+            if (w.id == worker_id) {
+                w.health.active_seqs = next_active;
+                break;
+            }
+        }
+    }
+
+    fn adjustInflight(self: *RouterServer, worker_id: u32, delta: i32) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.adjustInflightLocked(worker_id, delta);
+    }
+
     fn recordAffinityLocked(self: *RouterServer, hints: http_wire.PromptHints, worker_id: u32) void {
         if (hints.prompt_cache_key_hash) |kh| {
             putBoundedAffinity(self.allocator, &self.registry.cache_key_owners, &self.cache_key_ring, &self.cache_key_cursor, self.cfg.max_affinity_entries, kh, worker_id);
@@ -981,6 +1037,7 @@ pub const RouterServer = struct {
         };
         var primary_meta: WorkerMeta = undefined;
         var decode_meta: WorkerMeta = undefined;
+        var tracked_worker_id: u32 = 0;
         switch (decision) {
             .local => |loc| {
                 primary_meta = self.findMetaLocked(loc.worker_id) orelse {
@@ -988,6 +1045,7 @@ pub const RouterServer = struct {
                     self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker missing");
                     return;
                 };
+                tracked_worker_id = loc.worker_id;
             },
             .disaggregated => |dis| {
                 primary_meta = self.findMetaLocked(dis.prefill_worker_id) orelse {
@@ -1000,9 +1058,12 @@ pub const RouterServer = struct {
                     self.sendError(client, "503 Service Unavailable", "service_unavailable", "decode worker missing");
                     return;
                 };
+                tracked_worker_id = dis.decode_worker_id;
             },
         }
+        self.adjustInflightLocked(tracked_worker_id, 1);
         self.mu.unlock(self.io);
+        defer self.adjustInflight(tracked_worker_id, -1);
 
         switch (decision) {
             .local => |loc| {
