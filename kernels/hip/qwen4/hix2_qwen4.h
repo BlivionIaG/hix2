@@ -243,19 +243,6 @@ __device__ __forceinline__ v4u32 hix2_qwen4_i8x8_to_fp16x8(uint2 b8) {
     };
 }
 
-// Returns fp16x8 values shifted by +1152.0f (exact in FP16 for all int8 inputs),
-// letting callers fold -1152.0f * scale into the per-group zero-point term.
-__device__ __forceinline__ v4u32 hix2_qwen4_i8x8_to_fp16x8_biased(uint2 b8) {
-    const uint32_t u0 = b8.x ^ 0x80808080u;
-    const uint32_t u1 = b8.y ^ 0x80808080u;
-    return v4u32{
-        __builtin_amdgcn_perm(0x64006400u, u0, 0x05010500u),
-        __builtin_amdgcn_perm(0x64006400u, u0, 0x05030502u),
-        __builtin_amdgcn_perm(0x64006400u, u1, 0x05010500u),
-        __builtin_amdgcn_perm(0x64006400u, u1, 0x05030502u)
-    };
-}
-
 constexpr uint32_t kQsaTileT = 8u;
 
 union alignas(16) QsaKvTileLds {
@@ -421,31 +408,19 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                 const uint32_t rem = end - base;
                 const uint32_t tile_n = (rem < kQsaTileT) ? rem : kQsaTileT;
                 if (active) {
-                    const float attn_scale_l2 = attn_scale * HIX2_LOG2E;
                     float scores[kQsaTileT];
-                    // Phase 1: issue all LDS K reads + dot products before cross-lane reductions.
-                    #pragma unroll
-                    for (uint32_t ti = 0u; ti < kQsaTileT; ++ti) {
-                        if (ti < tile_n && s_valid[ti] != 0u) {
-                            const v4u32 k_f = hix2_qwen4_i8x8_to_fp16x8_biased(s_kv.i8.k_i8[ti][lane]);
-                            const float qk_raw = hix2_kir::kir_dot_u4_split_f16(q4, hix2_v4u32_to_uint4(k_f), 0.0f);
-                            float k_sc = 0.0f, k_zp = 0.0f;
-                            hix2_kir::unpack_h2_word(s_kv.i8.k_meta[ti][grp], k_sc, k_zp);
-                            const float k_zp_b = fmaf(-1152.0f, k_sc, k_zp);
-                            scores[ti] = fmaf(k_sc, qk_raw, k_zp_b * q_sum);
-                        } else {
-                            scores[ti] = 0.0f;
-                        }
-                    }
                     float m_tile = m_i_log2;
                     #pragma unroll
                     for (uint32_t ti = 0u; ti < kQsaTileT; ++ti) {
+                        scores[ti] = -1.0e30f;
                         if (ti < tile_n && s_valid[ti] != 0u) {
-                            const float sc = hix2_kir::wave_sum_f32(scores[ti]) * attn_scale_l2;
+                            const v4u32 k_f = hix2_qwen4_i8x8_to_fp16x8(s_kv.i8.k_i8[ti][lane]);
+                            const float qk_raw = hix2_kir::kir_dot_u4_split_f16(q4, hix2_v4u32_to_uint4(k_f), 0.0f);
+                            float k_sc = 0.0f, k_zp = 0.0f;
+                            hix2_kir::unpack_h2_word(s_kv.i8.k_meta[ti][grp], k_sc, k_zp);
+                            const float sc = (hix2_kir::wave_sum_f32(fmaf(k_sc, qk_raw, k_zp * q_sum)) * attn_scale) * HIX2_LOG2E;
                             scores[ti] = sc;
                             m_tile = fmaxf(m_tile, sc);
-                        } else {
-                            scores[ti] = -1.0e30f;
                         }
                     }
                     if (m_tile > -1.0e29f) {
@@ -463,9 +438,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                                 float v_sc = 0.0f, v_zp = 0.0f;
                                 hix2_kir::unpack_h2_word(s_kv.i8.v_meta[ti][grp], v_sc, v_zp);
                                 const float w_sc = w * v_sc;
-                                const float v_zp_b = fmaf(-1152.0f, v_sc, v_zp);
-                                z_acc = fmaf(w, v_zp_b, z_acc);
-                                const v4u32 v_f = hix2_qwen4_i8x8_to_fp16x8_biased(s_kv.i8.v_i8[ti][lane]);
+                                z_acc = fmaf(w, v_zp, z_acc);
+                                const v4u32 v_f = hix2_qwen4_i8x8_to_fp16x8(s_kv.i8.v_i8[ti][lane]);
                                 #pragma unroll
                                 for (int p_i = 0; p_i < 4; ++p_i) {
                                     float v0, v1;
