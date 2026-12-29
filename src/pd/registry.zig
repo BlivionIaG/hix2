@@ -24,7 +24,8 @@ pub const WorkerCapabilities = struct {
         if (self.kv_dtype != req.kv_dtype) return false;
         if (self.tp_size != req.tp_size) return false;
         if (!std.mem.eql(u8, &self.steer_salt, &req.steer_salt)) return false;
-        if (self.max_seq_len < req.prompt_tokens) return false;
+        const total_tokens = std.math.add(u64, req.prompt_tokens, req.max_output_tokens) catch return false;
+        if (self.max_seq_len < total_tokens) return false;
         if (req.requires_vision and !self.supports_vision) return false;
         return true;
     }
@@ -60,6 +61,8 @@ pub const PdRoutePolicy = struct {
 /// Routing inputs for a single incoming request.
 pub const PdRouteRequest = struct {
     prompt_tokens: u64,
+    /// Optional completion budget added to `prompt_tokens` when checking worker `max_seq_len`.
+    max_output_tokens: u64 = 0,
     estimated_kv_bytes: u64 = 0,
     requires_vision: bool = false,
     prompt_cache_key_hash: ?u64 = null,
@@ -536,4 +539,16 @@ test "WorkerRegistry respects max_seq_len and ITL p95 budget when choosing decod
     const d = try reg.route(baseReq(131_072));
     try std.testing.expectEqual(@as(u32, 1), d.disaggregated.prefill_worker_id);
     try std.testing.expectEqual(@as(u32, 4), d.disaggregated.decode_worker_id);
+
+    // 60K prompt + 8K completion budget exceeds worker 2's 64K max_seq_len -> skips worker 2.
+    var req_budget = baseReq(60_000);
+    req_budget.max_output_tokens = 8_192;
+    const d_budget = try reg.route(req_budget);
+    try std.testing.expectEqual(@as(u32, 1), d_budget.disaggregated.prefill_worker_id);
+    try std.testing.expectEqual(@as(u32, 4), d_budget.disaggregated.decode_worker_id);
+
+    // Overflowing prompt_tokens + max_output_tokens fails closed with NoCompatibleWorker.
+    var req_overflow = baseReq(std.math.maxInt(u64));
+    req_overflow.max_output_tokens = 1;
+    try std.testing.expectError(error.NoCompatibleWorker, reg.route(req_overflow));
 }
