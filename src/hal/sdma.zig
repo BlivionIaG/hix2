@@ -616,7 +616,7 @@ pub const FullDuplexPair = struct {
                 const h2d_busy = self.lanes[1].in_flight > 0;
                 if (d2h_busy) self.d2h_active_cycles_ns +|= delta;
                 if (h2d_busy) self.h2d_active_cycles_ns +|= delta;
-                if (d2h_busy and h2d_busy) self.overlap_cycles_ns +|= delta;
+                if (self.isFullDuplex() and d2h_busy and h2d_busy) self.overlap_cycles_ns +|= delta;
             }
         }
         self.last_sample_ns = now_ns;
@@ -758,7 +758,7 @@ pub const FullDuplexPair = struct {
         lane.in_flight += 1;
         lane.submitted_total += 1;
         lane.bytes_total +%= total_bytes;
-        if (peer_busy) {
+        if (self.isFullDuplex() and peer_busy) {
             if (dir == .d2h) {
                 self.h2d_inflight_at_d2h_submit +|= 1;
             } else {
@@ -820,7 +820,7 @@ pub const FullDuplexPair = struct {
                 }
             }
         }
-        if (res.d2h_ticket != null and res.h2d_ticket != null) {
+        if (self.isFullDuplex() and res.d2h_ticket != null and res.h2d_ticket != null) {
             self.overlapped_pairs_submitted +|= 1;
         }
         self.accountActiveCycles(hooks);
@@ -1893,4 +1893,59 @@ test "FullDuplexPair samples active and overlap cycles in waitTicket before reti
     try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
     try std.testing.expectEqual(@as(u64, 10_000), tel.h2d_active_cycles_ns);
     try std.testing.expectEqual(@as(u64, 5000), tel.overlap_cycles_ns);
+}
+
+test "FullDuplexPair excludes aliased single-engine rings from overlap telemetry" {
+    var shared_buf: [256]u32 = @splat(0);
+    var rptr: u64 = 0;
+    var wptr: u64 = 0;
+    var db: u64 = 0;
+    var shared_ring = RingState.init(&shared_buf, &rptr, &wptr, &db, null, 0);
+    var pair = try FullDuplexPair.init(&shared_ring, &shared_ring, 4);
+    try std.testing.expect(!pair.isFullDuplex());
+
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+
+    const r = pair.submitPair(
+        .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig },
+        .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig },
+        .{},
+    );
+    try std.testing.expect(r.d2h_ticket != null and r.h2d_ticket != null);
+
+    const WaitClock = struct {
+        t: i128 = 1000,
+        d2h_sig: *i64,
+        h2d_sig: *i64,
+        naps: u32 = 0,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.naps += 1;
+            self.t += 4000;
+            if (self.naps >= 1) @atomicStore(i64, self.d2h_sig, 0, .release);
+            if (self.naps >= 2) @atomicStore(i64, self.h2d_sig, 0, .release);
+        }
+    };
+    var clk = WaitClock{ .d2h_sig = &d2h_sig, .h2d_sig = &h2d_sig };
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = WaitClock.now, .nap = WaitClock.nap };
+
+    try pair.waitTicket(.d2h, r.d2h_ticket.?, hooks);
+    try pair.waitTicket(.h2d, r.h2d_ticket.?, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_pairs_submitted);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u64, 0), tel.d2h_inflight_at_h2d_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.h2d_inflight_at_d2h_submit);
+    try std.testing.expectEqual(@as(u64, 0), tel.overlap_cycles_ns);
+    try std.testing.expectEqual(@as(u32, 0), tel.overlapRatioPpm());
+    try std.testing.expectEqual(@as(u64, 4000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 8000), tel.h2d_active_cycles_ns);
 }

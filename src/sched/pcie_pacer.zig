@@ -610,7 +610,20 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             }
         }
 
-        fn flushCoalesceWindow(sw: *SwitchEntry) void {
+        fn readyNeededForSeen(sw: *const SwitchEntry) usize {
+            var need: usize = 0;
+            for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |queued_key| {
+                if (findReadyCoalesceKey(sw, queued_key) == null) need += 1;
+            }
+            return need;
+        }
+
+        /// Atomically promotes all collecting `coalesce_seen` keys into `coalesce_ready`.
+        /// Returns `false` (applying backpressure without dropping any keys) when
+        /// `coalesce_ready` lacks capacity for the batch.
+        fn tryFlushCoalesceWindow(sw: *SwitchEntry) bool {
+            const need = readyNeededForSeen(sw);
+            if (sw.coalesce_ready_len + need > MAX_COALESCE_READY) return false;
             for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |queued_key| {
                 addReadyCoalesceKey(sw, queued_key);
             }
@@ -618,6 +631,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             sw.coalesce_accum_bytes = 0;
             sw.coalesce_seen_len = 0;
             sw.stats.coalesced_flushes +|= 1;
+            return true;
         }
 
         fn seenCoalesceKey(sw: *const SwitchEntry, key: CoalesceSeenKey) bool {
@@ -644,8 +658,9 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             if (findReadyCoalesceKey(sw, req_key) != null) return 0;
             const min_bytes = self.cfg.coalesce_min_bytes;
             if (min_bytes > 0 and req_key.nbytes >= min_bytes) {
-                flushCoalesceWindow(sw);
-                return 0;
+                if (tryFlushCoalesceWindow(sw)) return 0;
+                const el: u64 = if (sw.coalesce_start_ns) |st| (if (now_ns > st) now_ns - st else 0) else 0;
+                return @max(@as(u64, 1), self.cfg.coalesce_window_ns -| el);
             }
             const t0 = sw.coalesce_start_ns orelse {
                 sw.coalesce_start_ns = now_ns;
@@ -661,8 +676,9 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             const elapsed: u64 = if (now_ns > t0) now_ns - t0 else 0;
             const hit_bytes = min_bytes > 0 and sw.coalesce_accum_bytes >= min_bytes;
             if (hit_bytes or elapsed >= self.cfg.coalesce_window_ns) {
-                flushCoalesceWindow(sw);
-                return 0;
+                if (tryFlushCoalesceWindow(sw)) return 0;
+                // Ready set is full: keep both ready and collecting sets intact until drained.
+                return @max(@as(u64, 1), self.cfg.coalesce_window_ns -| elapsed);
             }
             return self.cfg.coalesce_window_ns - elapsed;
         }
@@ -1349,4 +1365,62 @@ test "PciePacer releases entire waited batch together when time-only window open
 
     try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 21_000 + wt.wait.wait_ns, false, 12)) == .granted);
     try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer backpressures third 32-key window without dropping any of 64 undrained ready keys" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xFF06, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 10_000,
+        .coalesce_min_bytes = 32 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    // Window 1: 32 distinct 1 KiB keys -> flush #1 leaves 32 ready keys undrained.
+    for (1..32) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 1000, false, 32)) == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Window 2: 32 more distinct 1 KiB keys -> flush #2 leaves 31+31 = 62 ready keys undrained.
+    // On window 3's trigger, readyNeededForSeen = 32 and 62 + 32 > 64 => backpressure without dropping keys.
+    for (101..132) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 2000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 2000, false, 132)) == .granted);
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Window 3: 32 more distinct 1 KiB keys (201..232) hit the 32 KiB threshold while 62 ready keys are undrained.
+    for (201..232) |rid| {
+        const w = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 3000, false, @intCast(rid));
+        try std.testing.expect(w == .wait and w.wait.reason == .coalescing_window);
+    }
+    const bp = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 3000, false, 232);
+    try std.testing.expect(bp == .wait and bp.wait.reason == .coalescing_window);
+    try std.testing.expect(bp.wait.wait_ns > 0);
+    // Flush count did NOT advance because ready table lacked room.
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // All 62 undrained ready keys from windows 1 and 2 MUST still release immediately!
+    for (1..32) |rid| {
+        try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 4000, false, @intCast(rid))) == .granted);
+    }
+    for (101..132) |rid| {
+        try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 4000, false, @intCast(rid))) == .granted);
+    }
+    try std.testing.expectEqual(@as(u64, 2), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Now ready table is empty: retrying window 3's trigger flushes all 32 keys cleanly.
+    try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 5000, false, 232)) == .granted);
+    try std.testing.expectEqual(@as(u64, 3), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+    for (201..232) |rid| {
+        try std.testing.expect((try pacer.tryAcquireWithId(0, .prefetch, .h2d, 1024, 5500, false, @intCast(rid))) == .granted);
+    }
+    try std.testing.expectEqual(@as(u64, 3), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }
