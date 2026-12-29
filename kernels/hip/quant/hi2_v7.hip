@@ -2311,7 +2311,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     union SmemBuf {
         struct {
-            alignas(16) uint32_t sA[32u][20u];
+            hix2_kir::KirRowMajorU32Tile<32u, 16u, 4u> sA;
             hix2_kir::KirTransposedU32Tile<16u, 128u> sB;
         } gemm;
         alignas(16) float s_unrot[FusedUnrot128 ? 16 : 1][FusedUnrot128 ? 128 : 1];
@@ -2376,7 +2376,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
                     }
                     const uint32_t kk = a_kt << 2;
-                    *reinterpret_cast<uint4*>(&smem.gemm.sA[a_r][kk]) = xv;
+                    smem.gemm.sA.store_row_u4(a_r, kk, xv);
                 }
             }
 
@@ -2454,7 +2454,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 #pragma unroll 1
                 for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
                     const uint32_t kw0 = k4 << 2;
-                    const uint4 av4 = *reinterpret_cast<const uint4*>(&smem.gemm.sA[a_m_lane][kw0]);
+                    const uint4 av4 = smem.gemm.sA.load_row_u4(a_m_lane, kw0);
                     const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
                     #pragma unroll
                     for (uint32_t k = 0u; k < 4u; ++k) {
