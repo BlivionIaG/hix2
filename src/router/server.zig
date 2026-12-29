@@ -1054,9 +1054,13 @@ pub const RouterServer = struct {
                 }
                 merged_health.active_seqs = @max(m.reported_active_seqs, m.local_inflight);
                 if (res.ingest_addr) |ia| {
-                    if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
-                    m.pd_ingest_addr = self.allocator.dupe(u8, ia) catch m.pd_ingest_addr;
-                    m.pd_ingest_owned = true;
+                    if (!std.mem.eql(u8, m.pd_ingest_addr, ia)) {
+                        if (self.allocator.dupe(u8, ia)) |new_ia| {
+                            if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
+                            m.pd_ingest_addr = new_ia;
+                            m.pd_ingest_owned = true;
+                        } else |_| {}
+                    }
                 }
                 break;
             }
@@ -1644,6 +1648,8 @@ pub const RouterServer = struct {
         };
         var primary_meta: WorkerMeta = undefined;
         var decode_meta: WorkerMeta = undefined;
+        var decode_ingest_owned: ?[]u8 = null;
+        defer if (decode_ingest_owned) |ia| self.allocator.free(ia);
         var tracked_worker_id: u32 = 0;
         switch (decision) {
             .local => |loc| {
@@ -1652,6 +1658,7 @@ pub const RouterServer = struct {
                     self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker missing");
                     return;
                 };
+                primary_meta.pd_ingest_addr = &.{};
                 tracked_worker_id = loc.worker_id;
             },
             .disaggregated => |dis| {
@@ -1660,11 +1667,20 @@ pub const RouterServer = struct {
                     self.sendError(client, "503 Service Unavailable", "service_unavailable", "prefill worker missing");
                     return;
                 };
+                primary_meta.pd_ingest_addr = &.{};
                 decode_meta = self.findMetaLocked(dis.decode_worker_id) orelse {
                     self.mu.unlock(self.io);
                     self.sendError(client, "503 Service Unavailable", "service_unavailable", "decode worker missing");
                     return;
                 };
+                // Duplicate under `self.mu` so concurrent health polls replacing
+                // `m.pd_ingest_addr` can never free the slice in flight.
+                decode_ingest_owned = self.allocator.dupe(u8, decode_meta.pd_ingest_addr) catch {
+                    self.mu.unlock(self.io);
+                    self.sendError(client, "503 Service Unavailable", "service_unavailable", "out of memory");
+                    return;
+                };
+                decode_meta.pd_ingest_addr = &.{};
                 tracked_worker_id = dis.decode_worker_id;
             },
         }
@@ -1746,7 +1762,7 @@ pub const RouterServer = struct {
                     defer self.adjustInflight(dis.prefill_worker_id, -1);
                     break :blk self.invokePdPrefillControl(
                         primary_meta.spec,
-                        decode_meta.pd_ingest_addr,
+                        decode_ingest_owned.?,
                         parsed.path,
                         hints,
                         body,
