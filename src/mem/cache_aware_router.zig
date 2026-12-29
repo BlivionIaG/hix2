@@ -1105,6 +1105,32 @@ pub const MultiStepDraftLookahead = struct {
         }
     }
 
+    /// Returns the exact Fate-biased slot share for `layer_id` matching
+    /// `allocateAllLayerBudgets(total_slots, ...)` so shares sum strictly to `total_slots`.
+    pub fn layerSlotBudget(
+        self: *const MultiStepDraftLookahead,
+        total_slots: usize,
+        layer_id: usize,
+    ) usize {
+        const n = self.cfg.num_layers;
+        if (n == 0 or total_slots == 0 or layer_id >= n) return 0;
+
+        var weight_sum: f64 = 0.0;
+        for (0..n) |l| weight_sum += self.layerWeight(l);
+
+        var assigned: usize = 0;
+        var target_floor: usize = 0;
+        const total_f: f64 = @floatFromInt(total_slots);
+        for (0..n) |l| {
+            const floored: usize = @intFromFloat(@floor((total_f * self.layerWeight(l)) / weight_sum));
+            assigned += floored;
+            if (l == layer_id) target_floor = floored;
+        }
+        const rem = total_slots - assigned;
+        const extra: usize = (rem / n) + @intFromBool(layer_id < (rem % n));
+        return target_floor + extra;
+    }
+
     /// Returns a lookahead plan for one `(layer_id, draft_steps, kv_used, usable_vram, batch_tokens)`.
     pub fn plan(
         self: *const MultiStepDraftLookahead,
@@ -1121,12 +1147,7 @@ pub const MultiStepDraftLookahead = struct {
         const wanted: u8 = @max(@as(u8, 1), draft_steps);
         const eff_lookahead: u8 = if (depth_cap == 0) 0 else @min(wanted, depth_cap);
 
-        var slot_budget: usize = 0;
-        if (!cacheless and total_cache_slots > 0) {
-            var wsum: f64 = 0.0;
-            for (0..self.cfg.num_layers) |l| wsum += self.layerWeight(l);
-            slot_budget = @intFromFloat(@round((@as(f64, @floatFromInt(total_cache_slots)) * self.layerWeight(layer_id)) / wsum));
-        }
+        const slot_budget: usize = if (cacheless) 0 else self.layerSlotBudget(total_cache_slots, layer_id);
 
         return .{
             .effective_lookahead_layers = eff_lookahead,
@@ -1377,6 +1398,20 @@ test "MultiStepDraftLookahead enforces Fate shallow bias, MoE-Gen coalescing, an
     try std.testing.expectEqual(@as(u8, 1), p_cacheless.effective_lookahead_layers);
     try std.testing.expectEqual(@as(usize, 0), p_cacheless.layer_slot_budget);
     try std.testing.expect(!p_cacheless.should_coalesce_batch);
+
+    // Per-layer plan() slot budgets match allocateAllLayerBudgets and sum strictly to total_slots.
+    const default_la = MultiStepDraftLookahead.init(.{ .num_layers = 4 });
+    for ([_]usize{ 1, 3, 100 }) |total_slots| {
+        var expected: [4]usize = undefined;
+        default_la.allocateAllLayerBudgets(total_slots, &expected);
+        var plan_sum: usize = 0;
+        for (0..4) |layer| {
+            const p = default_la.plan(layer, 2, total_slots, 0, 100, 1);
+            try std.testing.expectEqual(expected[layer], p.layer_slot_budget);
+            plan_sum += p.layer_slot_budget;
+        }
+        try std.testing.expectEqual(total_slots, plan_sum);
+    }
 
     // MoE-Gen coalescer amortization ratio.
     const Coal = ExpertBatchCoalescerType(8);
