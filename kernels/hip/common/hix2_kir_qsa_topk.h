@@ -333,24 +333,65 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
         const uint32_t need_eq = s.s_prefix_ok;
         const uint32_t eq_tot = s.u.lds.s_hist_lds[0][low_thresh] + s.u.lds.s_hist_lds[1][low_thresh];
         const uint32_t eq_base = max_sel - need_eq;
-        for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-            const uint32_t ck = static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u;
-            const uint32_t my_idx = s.u.lds.s_cand_idx[j];
-            if (ck > low_thresh) {
-                sel_blocks[gt0_tot + atomicAdd(&s.s_gt_c_cnt, 1u)] = my_idx;
-            } else if (ck == low_thresh) {
-                if (eq_tot == need_eq) {
+        if (eq_tot == need_eq) {
+            for (uint32_t j = tid; j < cand0_tot; j += 256u) {
+                const uint32_t ck = static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u;
+                const uint32_t my_idx = s.u.lds.s_cand_idx[j];
+                if (ck > low_thresh) {
+                    sel_blocks[gt0_tot + atomicAdd(&s.s_gt_c_cnt, 1u)] = my_idx;
+                } else if (ck == low_thresh) {
                     sel_blocks[eq_base + atomicAdd(&s.s_eq_c_cnt, 1u)] = my_idx;
-                } else {
-                    // Deterministic lowest-block-index tie-break (invariant to atomic insertion order).
-                    uint32_t rank = 0u;
-                    for (uint32_t o = 0u; o < cand0_tot; ++o) {
-                        if ((static_cast<uint32_t>(s.u.lds.s_cand_key[o]) & 15u) == low_thresh &&
-                            s.u.lds.s_cand_idx[o] < my_idx) {
-                            ++rank;
+                }
+            }
+        } else {
+            // Emit strictly higher candidates first, then find the exact need_eq-th
+            // smallest block index among tied entries in O(cand0_tot) via 4-bit MSB radix.
+            for (uint32_t j = tid; j < cand0_tot; j += 256u) {
+                if ((static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u) > low_thresh) {
+                    sel_blocks[gt0_tot + atomicAdd(&s.s_gt_c_cnt, 1u)] = s.u.lds.s_cand_idx[j];
+                }
+            }
+            kir_qsa_topk_lds_barrier();
+            uint32_t prefix = 0u;
+            uint32_t rem = need_eq;
+            for (int shift = 28; shift >= 0; shift -= 4) {
+                if (tid < 16u) {
+                    s.u.lds.s_hist_lds[0][tid] = 0u;
+                    s.u.lds.s_hist_lds[1][tid] = 0u;
+                }
+                kir_qsa_topk_lds_barrier();
+                for (uint32_t j = tid; j < cand0_tot; j += 256u) {
+                    if ((static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u) == low_thresh) {
+                        const uint32_t idx = s.u.lds.s_cand_idx[j];
+                        if (shift == 28 || (idx >> (shift + 4)) == prefix) {
+                            atomicAdd(&s.u.lds.s_hist_lds[w_half][(idx >> shift) & 15u], 1u);
                         }
                     }
-                    if (rank < need_eq) sel_blocks[eq_base + rank] = my_idx;
+                }
+                kir_qsa_topk_lds_barrier();
+                if (tid == 0u) {
+                    uint32_t cur = 0u, pick = 0u;
+                    for (uint32_t b = 0u; b < 16u; ++b) {
+                        const uint32_t c = s.u.lds.s_hist_lds[0][b] + s.u.lds.s_hist_lds[1][b];
+                        if (cur + c >= rem) {
+                            pick = b;
+                            rem -= cur;
+                            break;
+                        }
+                        cur += c;
+                    }
+                    s.s_thresh = pick;
+                }
+                kir_qsa_topk_lds_barrier();
+                prefix = (prefix << 4) | s.s_thresh;
+            }
+            const uint32_t idx_thresh = prefix;
+            for (uint32_t j = tid; j < cand0_tot; j += 256u) {
+                if ((static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u) == low_thresh) {
+                    const uint32_t my_idx = s.u.lds.s_cand_idx[j];
+                    if (my_idx <= idx_thresh) {
+                        sel_blocks[eq_base + atomicAdd(&s.s_eq_c_cnt, 1u)] = my_idx;
+                    }
                 }
             }
         }
