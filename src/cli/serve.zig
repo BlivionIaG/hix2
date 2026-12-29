@@ -1431,7 +1431,14 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         else
             .{ .per_slot_bytes = 0, .scratch_bytes = 0 };
         const st_mtp_verify_bytes: u64 = if (want_pp_mtp)
-            computeQwen4PpVerifyPoolBytes(&pack_info.mc, st_non_kv_per_slot, st_qsa) +|
+            computeQwen4PpVerifyPoolBytes(
+                &pack_info.mc,
+                st_non_kv_per_slot,
+                st_qsa,
+                // computeMtpVramExtra already budgets 5 full-model rollback banks on the head stage;
+                // only charge the remaining 2 banks there to avoid double-counting (7 vs 12).
+                if (st.has_head) 2 else 7,
+            ) +|
                 st_mtp_extra.scratch_bytes +|
                 (st_mtp_extra.per_slot_bytes *| q4_max_seqs)
         else
@@ -7549,13 +7556,15 @@ test "requiresTokenizerForServe rejects missing tokenizer for real weights and .
     try std.testing.expect(!requiresTokenizerForServe(false, "/tmp/synthetic.hix2pack"));
 }
 
-/// Estimates the 7-bank `PpVerifyBankPool` arena bytes for a PP stage, including
+/// Estimates `n_banks` `PpVerifyBankPool` arena bytes for a PP stage, including
 /// `qsa_idx_k_ring` snapshots for all full-attention layers owned by that stage.
 pub fn computeQwen4PpVerifyPoolBytes(
     mc: *const model_config.ModelConfig,
     st_non_kv_per_slot: u64,
     st_qsa: usize,
+    n_banks: u64,
 ) u64 {
+    if (n_banks == 0) return 0;
     const i_comp: u64 = @max(@as(u64, 1), @as(u64, mc.indexer_compress_ratio));
     const i_d: u64 = @as(u64, mc.indexer_head_dim);
     const qsa_ring_per_layer: u64 = std.mem.alignForward(u64, i_comp *| i_d *| 2, 256) +| 256;
@@ -7564,7 +7573,7 @@ pub fn computeQwen4PpVerifyPoolBytes(
         @max(st_non_kv_per_slot +| (@as(u64, st_qsa) *| qsa_ring_per_layer), 64),
         256,
     ) +| 256;
-    return (@as(u64, 7) *| per_pool) +| 4096;
+    return (n_banks *| per_pool) +| 4096;
 }
 
 pub fn computeQwen4PpStageKvBlocks(
@@ -7606,11 +7615,14 @@ test "computeQwen4PpVerifyPoolBytes includes qsa_idx_k_ring snapshots" {
     var mc = model_config.ModelConfig{};
     mc.indexer_compress_ratio = 4;
     mc.indexer_head_dim = 128;
-    const no_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 0);
-    const with_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 3);
+    const no_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 0, 7);
+    const with_qsa = computeQwen4PpVerifyPoolBytes(&mc, 4096, 3, 7);
+    const head_delta = computeQwen4PpVerifyPoolBytes(&mc, 4096, 3, 2);
     const ring_per_layer = std.mem.alignForward(u64, 4 * 128 * 2, 256) + 256;
     try t.expect(with_qsa > no_qsa);
     try t.expect(with_qsa >= no_qsa + 7 * 3 * ring_per_layer);
+    try t.expect(head_delta < with_qsa);
+    try t.expectEqual(@as(u64, 0), computeQwen4PpVerifyPoolBytes(&mc, 4096, 3, 0));
 }
 
 test "resolveEffectiveNvmeOffloadDir reconciles --nvme-offload and --moe-ssd-cache" {
