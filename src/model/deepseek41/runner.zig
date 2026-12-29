@@ -10062,6 +10062,9 @@ pub const Runner = struct {
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
         }
+        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
+            return error.EagerDecodeForbidden;
+        }
         const steer_ctx = if (tok_alphas) |ta|
             try self.prepareSteerSlices(ta)
         else
@@ -10086,6 +10089,9 @@ pub const Runner = struct {
             const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
+        }
+        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
+            return error.EagerDecodeForbidden;
         }
         const steer_ctx = if (tok_alphas) |ta|
             try self.prepareSteerOptSlices(ta)
@@ -10820,6 +10826,8 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     self_rn.is_metal = false;
     self_rn.rcfg = .{ .allow_no_engram = true };
     self_rn.tp_group = null;
+    self_rn.steer = null;
+    self_rn.act_prog = null;
     self_rn.rank_dspark_taps_va = @splat(0);
     self_rn.rank_dspark_taps_va[0] = 0xAAAA0000;
     self_rn.rank_dspark_taps_va[7] = 0x77770000;
@@ -10999,6 +11007,8 @@ test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guar
     rn.device = .{ .ctx = &mock_ctx, .vtable = &vt };
     rn.is_metal = false;
     rn.prof_phases = true;
+    rn.steer = null;
+    rn.act_prog = null;
     rn.mega_mode = .off;
     rn.verify_logits_cap = 8;
     rn.dspark_taps_va = 0;
@@ -11192,6 +11202,8 @@ test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and resp
     rn.is_metal = false;
     rn.mega_mode = .auto;
     rn.ranks = &ranks;
+    rn.steer = null;
+    rn.act_prog = null;
 
     // Auto stays off on RDNA2 and non-RDNA2; explicit .on enables only when eligible.
     try std.testing.expect(!rn.isMegaEnabled(&kv));
@@ -11651,6 +11663,8 @@ test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_
     rn.is_metal = false;
     rn.verify_logits_cap = 8;
     rn.rcfg = .{ .max_chunk = 16, .enforce_zero_eager_decode = true };
+    rn.steer = null;
+    rn.act_prog = null;
     var kv0: KvState = undefined;
     var kv1: KvState = undefined;
     const refs = [_]BatchSlotRef{
