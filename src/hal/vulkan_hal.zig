@@ -2664,6 +2664,30 @@ pub const VulkanHal = struct {
         return .{ .cmd = cmd, .slot = slot, .val = ds.transfer_next_val };
     }
 
+    fn collectDeviceComputeWaits(
+        self: *VulkanHal,
+        dev: u32,
+        wait_sems: []VkSemaphore,
+        wait_vals: []u64,
+        wait_stages: []VkPipelineStageFlags,
+    ) hal.Error!usize {
+        const ds = &self.devs[dev];
+        var wn: usize = 0;
+        for (self.queues.items) |*qs| {
+            if (!qs.active or qs.dev_idx != dev) continue;
+            if (qs.recording) {
+                try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null);
+            }
+            if (qs.last_submitted_val > 0) {
+                wait_sems[wn] = qs.timeline_sem;
+                wait_vals[wn] = qs.last_submitted_val;
+                wait_stages[wn] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                wn += 1;
+            }
+        }
+        return wn;
+    }
+
     fn submitCopyListInternal(
         self: *VulkanHal,
         dev: u32,
@@ -2671,6 +2695,7 @@ pub const VulkanHal = struct {
         wait_sigs: []const hal.Signal,
         extra_wait_sem: VkSemaphore,
         extra_wait_val: u64,
+        order_after_device_compute: bool,
         done_sig: ?*hal.Signal,
     ) hal.Error!void {
         if (dev >= self.num_devs or !self.devs[dev].active) return error.InvalidGpu;
@@ -2692,19 +2717,9 @@ pub const VulkanHal = struct {
             regions[i] = .{ .srcOffset = s.offset, .dstOffset = d.offset, .size = seg.nbytes };
         }
 
-        const xfer = try acquireTransferCmd(ds);
-        const bi: VkCommandBufferBeginInfo = .{ .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        const bres = ds.api.begin_command_buffer(xfer.cmd, &bi);
-        if (bres != VK_SUCCESS) return mapVkErr(bres);
-
-        for (0..segs.len) |i| {
-            ds.api.cmd_copy_buffer(xfer.cmd, src_bufs[i], dst_bufs[i], 1, @ptrCast(&regions[i]));
-        }
-        const eres = ds.api.end_command_buffer(xfer.cmd);
-        if (eres != VK_SUCCESS) return mapVkErr(eres);
-
         const extra_count: usize = if (extra_wait_sem != VK_NULL_HANDLE and extra_wait_val > 0) 1 else 0;
-        const wait_cap = wait_sigs.len + extra_count;
+        const dev_q_cap: usize = if (order_after_device_compute) self.queues.items.len else 0;
+        const wait_cap = wait_sigs.len + extra_count + dev_q_cap;
         const wait_sems = self.allocator.alloc(VkSemaphore, wait_cap) catch return error.OutOfMemory;
         defer self.allocator.free(wait_sems);
         const wait_vals = self.allocator.alloc(u64, wait_cap) catch return error.OutOfMemory;
@@ -2713,7 +2728,9 @@ pub const VulkanHal = struct {
         defer self.allocator.free(wait_stages);
 
         var wn: usize = 0;
-        if (extra_count == 1) {
+        if (order_after_device_compute) {
+            wn = try self.collectDeviceComputeWaits(dev, wait_sems, wait_vals, wait_stages);
+        } else if (extra_count == 1) {
             wait_sems[wn] = extra_wait_sem;
             wait_vals[wn] = extra_wait_val;
             wait_stages[wn] = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -2729,6 +2746,17 @@ pub const VulkanHal = struct {
                 }
             }
         }
+
+        const xfer = try acquireTransferCmd(ds);
+        const bi: VkCommandBufferBeginInfo = .{ .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        const bres = ds.api.begin_command_buffer(xfer.cmd, &bi);
+        if (bres != VK_SUCCESS) return mapVkErr(bres);
+
+        for (0..segs.len) |i| {
+            ds.api.cmd_copy_buffer(xfer.cmd, src_bufs[i], dst_bufs[i], 1, @ptrCast(&regions[i]));
+        }
+        const eres = ds.api.end_command_buffer(xfer.cmd);
+        if (eres != VK_SUCCESS) return mapVkErr(eres);
 
         var sig_sems: [2]VkSemaphore = undefined;
         var sig_vals: [2]u64 = undefined;
@@ -2798,7 +2826,7 @@ pub const VulkanHal = struct {
             try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null);
         }
         const seg = [_]hal.SdmaCopySeg{.{ .dst_va = dst_va, .src_va = src_va, .nbytes = nbytes }};
-        try self.submitCopyListInternal(qs.dev_idx, &seg, &.{}, qs.timeline_sem, qs.last_submitted_val, signal);
+        try self.submitCopyListInternal(qs.dev_idx, &seg, &.{}, qs.timeline_sem, qs.last_submitted_val, false, signal);
     }
 
     fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
@@ -2828,19 +2856,7 @@ pub const VulkanHal = struct {
         defer self.allocator.free(wait_vals);
         const wait_stages = self.allocator.alloc(VkPipelineStageFlags, wait_cap) catch return error.OutOfMemory;
         defer self.allocator.free(wait_stages);
-        var wn: usize = 0;
-        for (self.queues.items) |*qs| {
-            if (!qs.active or qs.dev_idx != buf.dev_idx) continue;
-            if (qs.recording) {
-                try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null);
-            }
-            if (qs.last_submitted_val > 0) {
-                wait_sems[wn] = qs.timeline_sem;
-                wait_vals[wn] = qs.last_submitted_val;
-                wait_stages[wn] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                wn += 1;
-            }
-        }
+        const wn = try self.collectDeviceComputeWaits(buf.dev_idx, wait_sems, wait_vals, wait_stages);
 
         const xfer = try acquireTransferCmd(ds);
         const bi: VkCommandBufferBeginInfo = .{ .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -3029,7 +3045,7 @@ pub const VulkanHal = struct {
         const self = fromCtx(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.submitCopyListInternal(dev, segs, wait_sigs, VK_NULL_HANDLE, 0, done_sig);
+        try self.submitCopyListInternal(dev, segs, wait_sigs, VK_NULL_HANDLE, 0, true, done_sig);
     }
 };
 
