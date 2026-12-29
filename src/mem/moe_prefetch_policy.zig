@@ -1076,56 +1076,22 @@ pub fn planPhaseHandoff(input: PhaseHandoffInput) PhaseHandoffPlan {
     const cur_active = input.active_dynamic_slots_per_layer;
     const cur_gen = if (input.bank_generation == 0) @as(u64, 1) else input.bank_generation;
     const wants_prefill = input.has_prefill_tokens or input.prefill_tokens > 0;
-
-    // Fully resident models never loan prefill scratch for dynamic expert slots.
-    if (input.max_dynamic_slots_per_layer == 0 or slot_bytes == 0) {
-        var prefill_reserved: u64 = 0;
-        var decode_reserved: u64 = 0;
-        var reason: PhaseHandoffReason = .fully_resident_noop;
-        if (wants_prefill) {
-            prefill_reserved = @min(cap, input.required_prefill_scratch_bytes);
-            if (input.required_prefill_scratch_bytes > cap) {
-                reason = .insufficient_scratch;
-            } else if (input.decode_tokens > 0) {
-                const rem = cap - prefill_reserved;
-                decode_reserved = @min(rem, input.decode_scratch_bytes);
-                if (input.decode_scratch_bytes > rem) reason = .insufficient_scratch;
-            }
-        } else {
-            decode_reserved = @min(cap, input.decode_scratch_bytes);
-        }
-        return .{
-            .target_phase = if (wants_prefill) .prefill else .decode,
-            .reason = reason,
-            .target_dynamic_slots_per_layer = 0,
-            .slots_to_evict_per_layer = cur_active,
-            .slots_to_grant_per_layer = 0,
-            .invalidate_dynamic_tags = cur_active > 0,
-            .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
-            .must_drain_before_switch = (cur_active > 0) and !input.decode_slots_idle,
-            .prefill_scratch_reserved_bytes = prefill_reserved,
-            .decode_scratch_reserved_bytes = decode_reserved,
-            .decode_stage_reserved_bytes = 0,
-            .dynamic_slots_bytes = 0,
-            .region_headroom_bytes = cap - prefill_reserved - decode_reserved,
-        };
-    }
+    const no_dynamic = (input.max_dynamic_slots_per_layer == 0 or slot_bytes == 0);
 
     if (wants_prefill) {
         const is_mixed = input.decode_tokens > 0;
         const prefill_reserved = @min(cap, input.required_prefill_scratch_bytes);
         if (input.required_prefill_scratch_bytes > cap) {
             // Signal chunk split without ever breaching KFD reserve.
-            const evict = cur_active;
             return .{
                 .target_phase = .prefill,
                 .reason = .insufficient_scratch,
                 .target_dynamic_slots_per_layer = 0,
-                .slots_to_evict_per_layer = evict,
+                .slots_to_evict_per_layer = cur_active,
                 .slots_to_grant_per_layer = 0,
-                .invalidate_dynamic_tags = evict > 0,
-                .next_bank_generation = if (evict > 0) nextBankGeneration(cur_gen) else cur_gen,
-                .must_drain_before_switch = (evict > 0) and !input.decode_slots_idle,
+                .invalidate_dynamic_tags = cur_active > 0,
+                .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
+                .must_drain_before_switch = (cur_active > 0) and !input.decode_slots_idle,
                 .prefill_scratch_reserved_bytes = prefill_reserved,
                 .decode_scratch_reserved_bytes = 0,
                 .decode_stage_reserved_bytes = 0,
@@ -1138,48 +1104,30 @@ pub fn planPhaseHandoff(input: PhaseHandoffInput) PhaseHandoffPlan {
         var target_dyn: usize = 0;
         var decode_reserved: u64 = 0;
         var stage_reserved: u64 = 0;
-        var reason: PhaseHandoffReason = if (cur_active > 0 or input.current_phase == .decode)
+        var reason: PhaseHandoffReason = if (no_dynamic and cur_active == 0 and input.decode_stage_reserve_bytes == 0)
+            .fully_resident_noop
+        else if (cur_active > 0 or input.current_phase == .decode)
             .yield_dynamic_for_prefill
         else
             .steady_state;
 
         // Pure prefill always reclaims the full dynamic pool (matches #444 safety rule).
         // Mixed prefill+decode must reserve prefill scratch, decode scratch, AND the
-        // decode miss-staging reserve before sizing retained dynamic expert slots.
+        // decode miss-staging reserve even when zero dynamic cache slots are configured.
         if (is_mixed) {
-            const mixed_decode_floor = std.math.add(u64, input.decode_scratch_bytes, input.decode_stage_reserve_bytes) catch {
-                const evict = cur_active;
+            const mixed_floor_opt = std.math.add(u64, input.decode_scratch_bytes, input.decode_stage_reserve_bytes) catch null;
+            if (mixed_floor_opt == null or mixed_floor_opt.? > leftover) {
                 decode_reserved = @min(leftover, input.decode_scratch_bytes);
                 stage_reserved = @min(leftover - decode_reserved, input.decode_stage_reserve_bytes);
                 return .{
                     .target_phase = .prefill,
                     .reason = .insufficient_scratch,
                     .target_dynamic_slots_per_layer = 0,
-                    .slots_to_evict_per_layer = evict,
+                    .slots_to_evict_per_layer = cur_active,
                     .slots_to_grant_per_layer = 0,
-                    .invalidate_dynamic_tags = evict > 0,
-                    .next_bank_generation = if (evict > 0) nextBankGeneration(cur_gen) else cur_gen,
-                    .must_drain_before_switch = (evict > 0) and !input.decode_slots_idle,
-                    .prefill_scratch_reserved_bytes = input.required_prefill_scratch_bytes,
-                    .decode_scratch_reserved_bytes = decode_reserved,
-                    .decode_stage_reserved_bytes = stage_reserved,
-                    .dynamic_slots_bytes = 0,
-                    .region_headroom_bytes = leftover - decode_reserved - stage_reserved,
-                };
-            };
-            if (mixed_decode_floor > leftover) {
-                const evict = cur_active;
-                decode_reserved = @min(leftover, input.decode_scratch_bytes);
-                stage_reserved = @min(leftover - decode_reserved, input.decode_stage_reserve_bytes);
-                return .{
-                    .target_phase = .prefill,
-                    .reason = .insufficient_scratch,
-                    .target_dynamic_slots_per_layer = 0,
-                    .slots_to_evict_per_layer = evict,
-                    .slots_to_grant_per_layer = 0,
-                    .invalidate_dynamic_tags = evict > 0,
-                    .next_bank_generation = if (evict > 0) nextBankGeneration(cur_gen) else cur_gen,
-                    .must_drain_before_switch = (evict > 0) and !input.decode_slots_idle,
+                    .invalidate_dynamic_tags = cur_active > 0,
+                    .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
+                    .must_drain_before_switch = (cur_active > 0) and !input.decode_slots_idle,
                     .prefill_scratch_reserved_bytes = input.required_prefill_scratch_bytes,
                     .decode_scratch_reserved_bytes = decode_reserved,
                     .decode_stage_reserved_bytes = stage_reserved,
@@ -1189,17 +1137,19 @@ pub fn planPhaseHandoff(input: PhaseHandoffInput) PhaseHandoffPlan {
             }
             decode_reserved = input.decode_scratch_bytes;
             stage_reserved = input.decode_stage_reserve_bytes;
-            const avail_mixed = leftover - mixed_decode_floor;
-            target_dyn = @intCast(@min(avail_mixed / slot_bytes, @as(u64, input.max_dynamic_slots_per_layer)));
-            if (target_dyn != cur_active or input.current_phase == .decode) {
-                reason = .mixed_chunk_clamp;
+            const avail_mixed = leftover - mixed_floor_opt.?;
+            if (!no_dynamic) {
+                target_dyn = @intCast(@min(avail_mixed / slot_bytes, @as(u64, input.max_dynamic_slots_per_layer)));
+                if (target_dyn != cur_active or input.current_phase == .decode) {
+                    reason = .mixed_chunk_clamp;
+                }
             }
         }
 
         const dyn_avail = leftover - decode_reserved - stage_reserved;
-        const dyn_bytes = std.math.mul(u64, @intCast(target_dyn), slot_bytes) catch 0;
-        const clamped_dyn = if (dyn_bytes <= dyn_avail) target_dyn else 0;
-        const final_dyn_bytes = std.math.mul(u64, @intCast(clamped_dyn), slot_bytes) catch 0;
+        const dyn_bytes = if (no_dynamic) 0 else (std.math.mul(u64, @intCast(target_dyn), slot_bytes) catch 0);
+        const clamped_dyn = if (!no_dynamic and dyn_bytes <= dyn_avail) target_dyn else 0;
+        const final_dyn_bytes = if (no_dynamic) 0 else (std.math.mul(u64, @intCast(clamped_dyn), slot_bytes) catch 0);
         const evict = cur_active -| clamped_dyn;
         const grant = clamped_dyn -| cur_active;
         const invalidate = evict > 0;
@@ -1220,7 +1170,8 @@ pub fn planPhaseHandoff(input: PhaseHandoffInput) PhaseHandoffPlan {
         };
     }
 
-    // Pure decode: reclaim idle prefill scratch for dynamic hot-expert cache slots.
+    // Pure decode: always hold prefill phase while prefill banks are busy, even when
+    // dynamic slot capacity is zero (prefill and decode scratch still share `cap`).
     if (input.current_phase == .prefill and !input.prefill_banks_idle) {
         const held_scratch = @min(cap, input.required_prefill_scratch_bytes);
         return .{
@@ -1240,16 +1191,42 @@ pub fn planPhaseHandoff(input: PhaseHandoffInput) PhaseHandoffPlan {
         };
     }
 
+    // Validate required decode scratch + staging reserve before truncating so callers
+    // never mistake an infeasible plan for `steady_state` or `fully_resident_noop`.
     const reserved_decode = @min(cap, input.decode_scratch_bytes);
     const rem_after_decode = cap - reserved_decode;
     const reserved_stage = @min(rem_after_decode, input.decode_stage_reserve_bytes);
+    const decode_floor_opt = std.math.add(u64, input.decode_scratch_bytes, input.decode_stage_reserve_bytes) catch null;
+    if (decode_floor_opt == null or decode_floor_opt.? > cap) {
+        return .{
+            .target_phase = .decode,
+            .reason = .insufficient_scratch,
+            .target_dynamic_slots_per_layer = 0,
+            .slots_to_evict_per_layer = cur_active,
+            .slots_to_grant_per_layer = 0,
+            .invalidate_dynamic_tags = cur_active > 0,
+            .next_bank_generation = if (cur_active > 0) nextBankGeneration(cur_gen) else cur_gen,
+            .must_drain_before_switch = (cur_active > 0) and !input.decode_slots_idle,
+            .prefill_scratch_reserved_bytes = 0,
+            .decode_scratch_reserved_bytes = reserved_decode,
+            .decode_stage_reserved_bytes = reserved_stage,
+            .dynamic_slots_bytes = 0,
+            .region_headroom_bytes = rem_after_decode - reserved_stage,
+        };
+    }
+
     const avail_dyn = rem_after_decode - reserved_stage;
-    const target_dyn: usize = @intCast(@min(avail_dyn / slot_bytes, @as(u64, input.max_dynamic_slots_per_layer)));
-    const dyn_bytes = std.math.mul(u64, @intCast(target_dyn), slot_bytes) catch 0;
+    const target_dyn: usize = if (no_dynamic)
+        0
+    else
+        @intCast(@min(avail_dyn / slot_bytes, @as(u64, input.max_dynamic_slots_per_layer)));
+    const dyn_bytes = if (no_dynamic) 0 else (std.math.mul(u64, @intCast(target_dyn), slot_bytes) catch 0);
     const evict = cur_active -| target_dyn;
     const grant = target_dyn -| cur_active;
     const invalidate = evict > 0;
-    const reason: PhaseHandoffReason = if (input.current_phase == .prefill or grant > 0)
+    const reason: PhaseHandoffReason = if (no_dynamic and cur_active == 0 and input.decode_stage_reserve_bytes == 0)
+        .fully_resident_noop
+    else if (input.current_phase == .prefill or grant > 0)
         .reclaim_prefill_for_decode
     else if (evict > 0)
         .yield_dynamic_for_prefill
@@ -1534,6 +1511,7 @@ pub fn SelfTuningOffloadControllerType(
         cfg: SelfTuneConfig,
         budget: RankExpertBudget,
         phase: OffloadPhase = .prefill,
+        mixed_dynamic_granted: bool = false,
         bank_generation: u64 = 1,
         active_dynamic_slots: usize = 0,
         max_dynamic_slots_eff: usize = 0,
@@ -1574,6 +1552,7 @@ pub fn SelfTuningOffloadControllerType(
 
         pub fn reset(self: *Self) void {
             self.phase = .prefill;
+            self.mixed_dynamic_granted = false;
             self.bank_generation = 1;
             self.active_dynamic_slots = 0;
             for (0..self.budget.num_layers) |l| {
@@ -1725,6 +1704,7 @@ pub fn SelfTuningOffloadControllerType(
 
             self.phase = plan.target_phase;
             self.active_dynamic_slots = next_active;
+            self.mixed_dynamic_granted = (plan.target_phase == .prefill and next_active > 0);
             if (prev_phase != plan.target_phase) {
                 self.telemetry.phase_switches +|= 1;
             }
@@ -1804,7 +1784,9 @@ pub fn SelfTuningOffloadControllerType(
             }
 
             if (misses_len == 0) return 0;
-            if (self.phase == .prefill or self.active_dynamic_slots == 0) {
+            const can_promote = (self.active_dynamic_slots > 0) and
+                (self.phase == .decode or self.mixed_dynamic_granted);
+            if (!can_promote) {
                 self.telemetry.blocked_prefill_phase +|= misses_len;
                 return 0;
             }
@@ -2671,6 +2653,98 @@ test "planPhaseHandoff cleanly reclaims prefill scratch and yields on next prefi
     try std.testing.expectEqual(PhaseHandoffReason.fully_resident_noop, full_res.reason);
     try std.testing.expectEqual(@as(usize, 0), full_res.target_dynamic_slots_per_layer);
     try std.testing.expect(full_res.withinCapacity(cap));
+
+    // 7. Zero dynamic slots with busy prefill banks still blocks switch until drained.
+    const zero_dyn_busy = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = false,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 2048 * MiB,
+        .decode_scratch_bytes = 256 * MiB,
+        .dynamic_region_capacity_bytes = cap,
+        .bytes_per_dynamic_slot_all_layers = slot_bytes,
+    });
+    try std.testing.expectEqual(OffloadPhase.prefill, zero_dyn_busy.target_phase);
+    try std.testing.expect(zero_dyn_busy.must_drain_before_switch);
+    try std.testing.expect(zero_dyn_busy.withinCapacity(cap));
+
+    // 8. Zero dynamic slots does NOT imply full residency: mixed batch keeps staging reserve
+    //    and reports insufficient_scratch when prefill + decode + stage exceed capacity.
+    const zero_dyn_mixed_over = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 256,
+        .decode_tokens = 1,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 8 * MiB,
+        .decode_scratch_bytes = 0,
+        .decode_stage_reserve_bytes = 8 * MiB,
+        .dynamic_region_capacity_bytes = 8 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 8 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, zero_dyn_mixed_over.reason);
+    try std.testing.expectEqual(@as(u64, 8 * MiB), zero_dyn_mixed_over.prefill_scratch_reserved_bytes);
+    try std.testing.expect(zero_dyn_mixed_over.withinCapacity(8 * MiB));
+
+    // Zero dynamic slots with sufficient room reserves staging explicitly (not fully_resident_noop).
+    const zero_dyn_mixed_fit = planPhaseHandoff(.{
+        .current_phase = .prefill,
+        .has_prefill_tokens = true,
+        .prefill_tokens = 256,
+        .decode_tokens = 1,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .required_prefill_scratch_bytes = 8 * MiB,
+        .decode_scratch_bytes = 2 * MiB,
+        .decode_stage_reserve_bytes = 6 * MiB,
+        .dynamic_region_capacity_bytes = 16 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 8 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.steady_state, zero_dyn_mixed_fit.reason);
+    try std.testing.expectEqual(@as(u64, 2 * MiB), zero_dyn_mixed_fit.decode_scratch_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 6 * MiB), zero_dyn_mixed_fit.decode_stage_reserved_bytes);
+    try std.testing.expectEqual(@as(u64, 16 * MiB), zero_dyn_mixed_fit.totalReservedBytes().?);
+    try std.testing.expect(zero_dyn_mixed_fit.withinCapacity(16 * MiB));
+
+    // 9. Pure decode reports insufficient_scratch before truncating decode scratch or staging
+    //    (both dynamic and zero-dynamic branches).
+    const dec_over_scratch = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 2,
+        .active_dynamic_slots_per_layer = 0,
+        .decode_scratch_bytes = 12 * MiB,
+        .decode_stage_reserve_bytes = 2 * MiB,
+        .dynamic_region_capacity_bytes = 8 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 4 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, dec_over_scratch.reason);
+    try std.testing.expect(dec_over_scratch.withinCapacity(8 * MiB));
+
+    const dec_over_stage_zero_dyn = planPhaseHandoff(.{
+        .current_phase = .decode,
+        .has_prefill_tokens = false,
+        .prefill_banks_idle = true,
+        .bank_generation = 1,
+        .max_dynamic_slots_per_layer = 0,
+        .active_dynamic_slots_per_layer = 0,
+        .decode_scratch_bytes = 6 * MiB,
+        .decode_stage_reserve_bytes = 4 * MiB,
+        .dynamic_region_capacity_bytes = 8 * MiB,
+        .bytes_per_dynamic_slot_all_layers = 4 * MiB,
+    });
+    try std.testing.expectEqual(PhaseHandoffReason.insufficient_scratch, dec_over_stage_zero_dyn.reason);
+    try std.testing.expect(dec_over_stage_zero_dyn.withinCapacity(8 * MiB));
 }
 
 test "planRamPoolLocality maps dual-socket par1-cs25 ~190 GiB TP=2 pools locally and handles overflow" {
@@ -2911,6 +2985,25 @@ test "SelfTuningOffloadController enforces active-step pinning, min_residency_st
     try std.testing.expectEqual(@as(u64, 1), margin_ctrl.snapshotTelemetry().blocked_margin);
     try std.testing.expect(margin_ctrl.isDynamic(0, 11));
     try std.testing.expect(!margin_ctrl.isDynamic(0, 20));
+
+    // Confirm mixed-batch handoff allows promotions into its safely granted dynamic slots,
+    // while pure prefill remains blocked.
+    var mixed_ctrl: Ctrl = undefined;
+    try mixed_ctrl.initInPlace(.{
+        .min_cold_hits = 1,
+        .min_residency_steps = 1,
+    }, budget);
+    const mixed_handoff = mixed_ctrl.planPhaseHandoffFromState(true, 512, 1, true, true);
+    try std.testing.expectEqual(OffloadPhase.prefill, mixed_handoff.target_phase);
+    try std.testing.expect(mixed_handoff.target_dynamic_slots_per_layer > 0);
+    mixed_ctrl.applyPhaseHandoff(mixed_handoff);
+    try std.testing.expectEqual(@as(usize, 1), mixed_ctrl.evaluateDecodeStep(0, 1, &.{12}, .{}, &out));
+    try std.testing.expect(mixed_ctrl.isDynamic(0, 12));
+
+    const pure_pf = mixed_ctrl.planPhaseHandoffFromState(true, 512, 0, true, true);
+    mixed_ctrl.applyPhaseHandoff(pure_pf);
+    try std.testing.expectEqual(@as(usize, 0), mixed_ctrl.evaluateDecodeStep(0, 2, &.{13}, .{}, &out));
+    try std.testing.expectEqual(@as(u64, 1), mixed_ctrl.snapshotTelemetry().blocked_prefill_phase);
 
     // Confirm applyDecayQ16 boundary stability.
     try std.testing.expectEqual(@as(u32, 0), applyDecayQ16(1024, 1000, DEFAULT_EWMA_DECAY_Q16));
