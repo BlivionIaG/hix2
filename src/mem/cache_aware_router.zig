@@ -642,6 +642,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
             remaining_tokens: u32 = 0,
             cache_ready: bool = true,
             pending_miss_expert: ?u16 = null,
+            fetch_in_flight: bool = false,
             runahead_depth: u8 = 0,
         };
 
@@ -664,6 +665,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
                         .remaining_tokens = remaining_tokens,
                         .cache_ready = true,
                         .pending_miss_expert = null,
+                        .fetch_in_flight = false,
                         .runahead_depth = 0,
                     };
                     return true;
@@ -697,6 +699,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
                         s.current_layer +|= 1;
                         s.cache_ready = s.current_layer < s.num_layers;
                         s.pending_miss_expert = null;
+                        s.fetch_in_flight = false;
                         s.runahead_depth +|= 1;
                         if (s.current_layer >= s.num_layers) {
                             s.active = false;
@@ -705,6 +708,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
                     } else {
                         s.cache_ready = false;
                         s.pending_miss_expert = miss_expert;
+                        s.fetch_in_flight = false;
                     }
                     return true;
                 }
@@ -717,6 +721,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
                 if (s.active and s.req_id == req_id) {
                     s.cache_ready = true;
                     s.pending_miss_expert = null;
+                    s.fetch_in_flight = false;
                     s.runahead_depth = 0;
                     return true;
                 }
@@ -732,7 +737,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
         pub fn nextAction(self: *Self) ?ScheduleAction {
             var any_stalled = false;
             var best_ready: ?*const Slot = null;
-            var best_fetch: ?*const Slot = null;
+            var best_fetch: ?*Slot = null;
             var best_ready_capped: ?*Slot = null;
 
             for (&self.slots) |*s| {
@@ -743,7 +748,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
                     }
                 } else if (!s.cache_ready) {
                     any_stalled = true;
-                    if (best_fetch == null or isHigherPriority(s, best_fetch.?)) {
+                    if (!s.fetch_in_flight and (best_fetch == null or isHigherPriority(s, best_fetch.?))) {
                         best_fetch = s;
                     }
                 } else {
@@ -766,6 +771,7 @@ pub fn BevyRunaheadSchedulerType(comptime max_requests: usize) type {
             }
 
             if (best_fetch) |f| {
+                f.fetch_in_flight = true;
                 self.telemetry.fetch_dispatches +|= 1;
                 return .{
                     .kind = .fetch_miss_srtf,
@@ -1291,6 +1297,31 @@ test "BevyRunaheadScheduler interleaves ready requests and orders fetches lowest
     try std.testing.expectEqual(@as(u32, 30), a2.req_id);
     try std.testing.expectEqual(@as(u16, 0), a2.layer_id);
     try std.testing.expectEqual(@as(?u16, 5), a2.expert_id);
+    try std.testing.expectEqual(@as(u64, 1), sched.snapshotTelemetry().fetch_dispatches);
+
+    // Calling nextAction() while req 30 is in flight does not re-dispatch it; dispatches req 10 next, then req 20.
+    const a3 = sched.nextAction().?;
+    try std.testing.expectEqual(ScheduleActionKind.fetch_miss_srtf, a3.kind);
+    try std.testing.expectEqual(@as(u32, 10), a3.req_id);
+    try std.testing.expectEqual(@as(u64, 2), sched.snapshotTelemetry().fetch_dispatches);
+
+    const a4 = sched.nextAction().?;
+    try std.testing.expectEqual(ScheduleActionKind.fetch_miss_srtf, a4.kind);
+    try std.testing.expectEqual(@as(u32, 20), a4.req_id);
+    try std.testing.expectEqual(@as(u64, 3), sched.snapshotTelemetry().fetch_dispatches);
+
+    // With all misses already in flight, nextAction() returns null and does not bump fetch_dispatches.
+    try std.testing.expect(sched.nextAction() == null);
+    try std.testing.expect(sched.nextAction() == null);
+    try std.testing.expectEqual(@as(u64, 3), sched.snapshotTelemetry().fetch_dispatches);
+
+    // Once req 30's fetch finishes, it becomes runnable again while req 10 and req 20 remain in flight.
+    try std.testing.expect(sched.markFetchReady(30));
+    const a5 = sched.nextAction().?;
+    try std.testing.expectEqual(ScheduleActionKind.runahead_compute, a5.kind);
+    try std.testing.expectEqual(@as(u32, 30), a5.req_id);
+    try std.testing.expectEqual(@as(u64, 3), sched.snapshotTelemetry().fetch_dispatches);
+    try std.testing.expectEqual(@as(u64, 2), sched.snapshotTelemetry().klotski_overlaps);
 }
 
 test "BevyRunaheadScheduler progresses all-hit request past max_runahead_depth to completion" {
