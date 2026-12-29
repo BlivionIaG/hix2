@@ -218,9 +218,15 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         pub const capacity: usize = CAP;
 
         const PUBLISH_BIT: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+        const SIDE_GPU_BIT: u8 = 1 << 0;
+        const SIDE_CPU_BIT: u8 = 1 << 1;
 
         items: [CAP]ExpertWorkItem = undefined,
         states: [CAP]std.atomic.Value(u8) = initStates(),
+        /// Per-slot active participant bitmask (`SIDE_GPU_BIT | SIDE_CPU_BIT`).
+        /// Each claiming side sets its bit and clears it only in `tryComplete()`,
+        /// keeping tail-race losers attached after the winner transitions `states[i]`.
+        active_mask: [CAP]std.atomic.Value(u8) = @splat(std.atomic.Value(u8).init(0)),
         len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         tail_rem: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -257,6 +263,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             const n = self.len.load(.acquire);
             for (0..n) |i| {
                 self.states[i].store(@backingInt(ClaimState.unclaimed), .release);
+                self.active_mask[i].store(0, .release);
             }
             self.len.store(0, .release);
             self.head.store(0, .release);
@@ -281,6 +288,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             for (batch, 0..) |item, i| {
                 self.items[i] = item;
                 self.states[i].store(@backingInt(ClaimState.unclaimed), .release);
+                self.active_mask[i].store(0, .release);
             }
             // Stable insertion sort descending by `gpuPriorityScore()`.
             var i: usize = 1;
@@ -346,12 +354,14 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
             return self.len.load(.acquire);
         }
 
-        /// Returns `true` when any slot is currently claimed or racing on GPU/CPU.
+        /// Returns `true` when any slot is currently claimed, racing, or still
+        /// has an active participant (e.g. a losing tail-race worker not yet drained).
         pub fn hasInFlight(self: *const Self) bool {
             const n = self.len.load(.acquire);
             for (0..n) |i| {
                 const st: ClaimState = @fromBackingInt(@intCast(self.states[i].load(.acquire)));
                 if (st == .claimed_gpu or st == .claimed_cpu or st == .racing_both) return true;
+                if (self.active_mask[i].load(.acquire) != 0) return true;
             }
             return false;
         }
@@ -382,6 +392,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[idx].fetchOr(SIDE_GPU_BIT, .acq_rel);
                         _ = self.head.cmpxchgWeak(idx, idx + 1, .release, .monotonic);
                         _ = self.stat_claimed_gpu.fetchAdd(1, .monotonic);
                         return .{
@@ -410,6 +421,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[scan].fetchOr(SIDE_GPU_BIT, .acq_rel);
                         _ = self.stat_claimed_gpu.fetchAdd(1, .monotonic);
                         _ = self.stat_race_entries.fetchAdd(1, .monotonic);
                         return .{
@@ -456,6 +468,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[idx].fetchOr(SIDE_CPU_BIT, .acq_rel);
                         _ = self.tail_rem.cmpxchgWeak(rem, idx, .release, .monotonic);
                         _ = self.stat_claimed_cpu.fetchAdd(1, .monotonic);
                         return .{
@@ -486,6 +499,7 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
                         .acq_rel,
                         .acquire,
                     ) == null) {
+                        _ = self.active_mask[scan].fetchOr(SIDE_CPU_BIT, .acq_rel);
                         _ = self.stat_claimed_cpu.fetchAdd(1, .monotonic);
                         _ = self.stat_race_entries.fetchAdd(1, .monotonic);
                         return .{
@@ -519,6 +533,8 @@ pub fn HybridExpertDeque(comptime CAP: usize) type {
         pub fn tryComplete(self: *Self, slot_idx: usize, side: ExecutorSide) bool {
             self.enterOp();
             defer self.exitOp();
+            const side_bit: u8 = if (side == .gpu) SIDE_GPU_BIT else SIDE_CPU_BIT;
+            defer _ = self.active_mask[slot_idx].fetchAnd(~side_bit, .release);
             const expected_own: ClaimState = if (side == .gpu) .claimed_gpu else .claimed_cpu;
             const win_state: ClaimState = if (side == .gpu) .completed_gpu else .completed_cpu;
 
@@ -978,4 +994,20 @@ test "HybridExpertDeque submitBatchIfIdle and resetIfIdle serialize with worker 
     try std.testing.expectEqual(@as(u32, 22), dq.items[0].eid);
     try std.testing.expect(dq.resetIfIdle());
     try std.testing.expectEqual(@as(usize, 0), dq.count());
+
+    // Tail-race loser keeps slot attached until the loser also calls tryComplete().
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch1));
+    const cpu_claim = dq.tryClaimTail().?;
+    const gpu_race = dq.tryClaimHead().?;
+    try std.testing.expect(gpu_race.is_race);
+    try std.testing.expectEqual(cpu_claim.slot_idx, gpu_race.slot_idx);
+    // Winner completes, but loser is still attached -> publish/reset must remain blocked.
+    try std.testing.expect(dq.tryComplete(cpu_claim.slot_idx, .cpu));
+    try std.testing.expect(dq.hasInFlight());
+    try std.testing.expect(!(try dq.submitBatchIfIdle(&batch2)));
+    try std.testing.expect(!dq.resetIfIdle());
+    // Loser exits via tryComplete() (returns false) -> slot is now fully idle.
+    try std.testing.expect(!dq.tryComplete(gpu_race.slot_idx, .gpu));
+    try std.testing.expect(!dq.hasInFlight());
+    try std.testing.expect(try dq.submitBatchIfIdle(&batch2));
 }
