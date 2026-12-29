@@ -638,6 +638,10 @@ pub fn main(init: std.process.Init) !void {
 
     hal.hsaco_bundle.setEmbeddedBundle(EMBEDDED_HSACO_BUNDLE);
     const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt, cli.backend_kind);
+    if (cli.backend_kind == .vulkan and !probeHsacoRoot(io, hsaco_dir, .vulkan)) {
+        try out.print("Error: --backend vulkan requires prebuilt SPIR-V modules containing doorbell_ping.spv in '{s}' (pass --hsaco-dir <spv-dir>)\n", .{hsaco_dir});
+        return error.InvalidArgs;
+    }
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
     if (cli.command == .quality and gpu_list.len != 1) {

@@ -1086,6 +1086,19 @@ pub fn isValidSpirv(bytes: []const u8) bool {
     return magic == SPIRV_MAGIC;
 }
 
+pub fn maxSpirvVersionForVulkan(api_version: u32) u32 {
+    if (api_version >= VK_API_VERSION_1_3) return 0x0001_0600; // SPIR-V 1.6
+    if (api_version >= VK_API_VERSION_1_2) return 0x0001_0500; // SPIR-V 1.5
+    if (api_version >= vkMakeApiVersion(0, 1, 1, 0)) return 0x0001_0300; // SPIR-V 1.3
+    return 0x0001_0000; // SPIR-V 1.0
+}
+
+pub fn isSpirvVersionSupported(bytes: []const u8, api_version: u32) bool {
+    if (!isValidSpirv(bytes)) return false;
+    const spv_ver = std.mem.readInt(u32, bytes[4..8], .little);
+    return spv_ver <= maxSpirvVersionForVulkan(api_version);
+}
+
 pub fn isValidPipelineCacheHeader(
     data: []const u8,
     vendor_id: u32,
@@ -1538,6 +1551,7 @@ pub const VulkanHal = struct {
         }
         const ext_slice = exts[0..ext_count];
 
+        if (props.apiVersion < VK_API_VERSION_1_2) return error.VulkanUnavailable;
         const is_vk13 = props.apiVersion >= VK_API_VERSION_1_3;
         const is_vk12 = props.apiVersion >= VK_API_VERSION_1_2;
 
@@ -2128,8 +2142,8 @@ pub const VulkanHal = struct {
     fn loadHsaco(ctx: *anyopaque, dev: u32, elf_bytes: []const u8) hal.Error!hal.ModuleHandle {
         const self = fromCtx(ctx);
         if (dev >= self.num_devs or !self.devs[dev].active) return error.InvalidGpu;
-        if (!isValidSpirv(elf_bytes)) return error.InvalidElf;
         const ds = &self.devs[dev];
+        if (!isSpirvVersionSupported(elf_bytes, ds.caps.api_version)) return error.InvalidElf;
 
         const aligned = self.allocator.alignedAlloc(u32, .@"4", elf_bytes.len / 4) catch return error.OutOfMemory;
         defer self.allocator.free(aligned);
@@ -2581,6 +2595,8 @@ pub const VulkanHal = struct {
         dev: u32,
         segs: []const hal.SdmaCopySeg,
         wait_sigs: []const hal.Signal,
+        extra_wait_sem: VkSemaphore,
+        extra_wait_val: u64,
         done_sig: ?*hal.Signal,
     ) hal.Error!void {
         if (dev >= self.num_devs or !self.devs[dev].active) return error.InvalidGpu;
@@ -2613,14 +2629,22 @@ pub const VulkanHal = struct {
         const eres = ds.api.end_command_buffer(xfer.cmd);
         if (eres != VK_SUCCESS) return mapVkErr(eres);
 
-        const wait_sems = self.allocator.alloc(VkSemaphore, wait_sigs.len) catch return error.OutOfMemory;
+        const extra_count: usize = if (extra_wait_sem != VK_NULL_HANDLE and extra_wait_val > 0) 1 else 0;
+        const wait_cap = wait_sigs.len + extra_count;
+        const wait_sems = self.allocator.alloc(VkSemaphore, wait_cap) catch return error.OutOfMemory;
         defer self.allocator.free(wait_sems);
-        const wait_vals = self.allocator.alloc(u64, wait_sigs.len) catch return error.OutOfMemory;
+        const wait_vals = self.allocator.alloc(u64, wait_cap) catch return error.OutOfMemory;
         defer self.allocator.free(wait_vals);
-        const wait_stages = self.allocator.alloc(VkPipelineStageFlags, wait_sigs.len) catch return error.OutOfMemory;
+        const wait_stages = self.allocator.alloc(VkPipelineStageFlags, wait_cap) catch return error.OutOfMemory;
         defer self.allocator.free(wait_stages);
 
         var wn: usize = 0;
+        if (extra_count == 1) {
+            wait_sems[wn] = extra_wait_sem;
+            wait_vals[wn] = extra_wait_val;
+            wait_stages[wn] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            wn += 1;
+        }
         for (wait_sigs) |*ws| {
             if (signalBox(ws)) |box| {
                 if (box.target > 0) {
@@ -2695,8 +2719,12 @@ pub const VulkanHal = struct {
             } }) catch return error.OutOfMemory;
             return;
         }
+        const ds = &self.devs[qs.dev_idx];
+        if (qs.recording) {
+            try flushQueueLocked(ds, qs, &.{}, &.{}, &.{}, null);
+        }
         const seg = [_]hal.SdmaCopySeg{.{ .dst_va = dst_va, .src_va = src_va, .nbytes = nbytes }};
-        try self.submitCopyListInternal(qs.dev_idx, &seg, &.{}, signal);
+        try self.submitCopyListInternal(qs.dev_idx, &seg, &.{}, qs.timeline_sem, qs.last_submitted_val, signal);
     }
 
     fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
@@ -2898,7 +2926,7 @@ pub const VulkanHal = struct {
         const self = fromCtx(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.submitCopyListInternal(dev, segs, wait_sigs, done_sig);
+        try self.submitCopyListInternal(dev, segs, wait_sigs, VK_NULL_HANDLE, 0, done_sig);
     }
 };
 
@@ -3046,7 +3074,13 @@ test "resolveVaRange, isValidSpirv, and pipeline cache header validation" {
 
     var spv: [20]u8 = @splat(0);
     std.mem.writeInt(u32, spv[0..4], SPIRV_MAGIC, .little);
+    std.mem.writeInt(u32, spv[4..8], 0x0001_0500, .little);
     try std.testing.expect(isValidSpirv(&spv));
+    try std.testing.expect(isSpirvVersionSupported(&spv, VK_API_VERSION_1_2));
+    try std.testing.expect(isSpirvVersionSupported(&spv, VK_API_VERSION_1_3));
+    std.mem.writeInt(u32, spv[4..8], 0x0001_0600, .little);
+    try std.testing.expect(!isSpirvVersionSupported(&spv, VK_API_VERSION_1_2));
+    try std.testing.expect(isSpirvVersionSupported(&spv, VK_API_VERSION_1_3));
     try std.testing.expect(!isValidSpirv(spv[0..19]));
     var elf_hdr: [20]u8 = @splat(0);
     @memcpy(elf_hdr[0..4], "\x7fELF");
