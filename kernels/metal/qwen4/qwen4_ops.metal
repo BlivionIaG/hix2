@@ -10,6 +10,7 @@
 // - Qwen Sparse Attention (`qsa_prep`, `qsa_idx_prep`, `qsa_idx_ring_commit`, `qsa_idx_topk`, `qsa_attn`, `qsa_attn_split`, `qsa_attn_reduce`)
 // - MoE routing & combine (`router_topk8`, `router_logits`, `router_select`, `moe_combine`)
 
+#include "hix2_metal_block_union.h"
 #include "hix2_metal_common.h"
 #include "hix2_metal_epilogue.h"
 #include "hix2_metal_fwht.h"
@@ -2782,62 +2783,23 @@ kernel void hix2_qwen4_qsa_union_2tok(
     const uint grp = bg.x;
     const uint t0 = grp * 2u;
     const uint M = args.m_tokens;
-    const uint max_sel = args.max_sel_blocks;
     const uint max_u = uint(args.kv_res_va);
     if (t0 >= M || max_u == 0u) return;
 
     threadgroup atomic_uint ht[2048];
-    for (uint i = tid; i < 2048u; i += 256u) {
-        atomic_store_explicit(&ht[i], 0xFFFFFFFFu, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const device uint32_t* sb_base = reinterpret_cast<const device uint32_t*>(args.sel_blocks_va);
-    const device uint32_t* sc_base = reinterpret_cast<const device uint32_t*>(args.sel_counts_va);
-    const uint g_cnt = min(2u, M - t0);
-    for (uint g = 0u; g < g_cnt; ++g) {
-        const uint n_sel = min(sc_base[t0 + g], max_sel);
-        const device uint32_t* sb = sb_base + uint64_t(t0 + g) * max_sel;
-        const uint bit = 1u << g;
-        for (uint k = tid; k < n_sel; k += 256u) {
-            const uint32_t blk = sb[k];
-            if (blk >= 0x3FFFFFFFu) continue;
-            uint32_t slot = (blk * 2654435761u) >> 21;
-            for (uint probe = 0u; probe < 2048u; ++probe) {
-                const uint32_t s = (slot + probe) & 2047u;
-                uint32_t cur = atomic_load_explicit(&ht[s], memory_order_relaxed);
-                if (cur == 0xFFFFFFFFu) {
-                    uint32_t expected = 0xFFFFFFFFu;
-                    if (atomic_compare_exchange_weak_explicit(&ht[s], &expected, (blk << 2) | bit, memory_order_relaxed, memory_order_relaxed)) {
-                        break;
-                    }
-                    cur = expected;
-                }
-                if ((cur >> 2) == blk) {
-                    atomic_fetch_or_explicit(&ht[s], bit, memory_order_relaxed);
-                    break;
-                }
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     threadgroup atomic_uint out_cnt;
-    if (tid == 0u) atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device uint32_t* u_out = reinterpret_cast<device uint32_t*>(args.out_va) + uint64_t(grp) * max_u;
-    for (uint i = tid; i < 2048u; i += 256u) {
-        const uint32_t v = atomic_load_explicit(&ht[i], memory_order_relaxed);
-        if (v != 0xFFFFFFFFu) {
-            const uint32_t idx = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (idx < max_u) u_out[idx] = v;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        reinterpret_cast<device uint32_t*>(args.gate_va)[grp] = min(atomic_load_explicit(&out_cnt, memory_order_relaxed), max_u);
-    }
+    hix2_metal::kir_metal_block_union_masked<2u, 2048u, 256u>(
+        reinterpret_cast<const device uint32_t*>(args.sel_blocks_va),
+        reinterpret_cast<const device uint32_t*>(args.sel_counts_va),
+        reinterpret_cast<device uint32_t*>(args.out_va) + uint64_t(grp) * max_u,
+        reinterpret_cast<device uint32_t*>(args.gate_va) + grp,
+        t0,
+        M,
+        args.max_sel_blocks,
+        max_u,
+        tid,
+        ht,
+        out_cnt);
 }
 
 // Exact 2-token (BM=16, BN=128, BK=128) Metal 4 NAX GQA-8 sparse prefill FlashAttention.
