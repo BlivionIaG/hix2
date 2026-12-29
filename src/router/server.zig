@@ -513,17 +513,47 @@ fn readStreamSome(stream: std.Io.net.Stream, io: std.Io, buf: []u8) !usize {
     return try stream.read(io, &iov);
 }
 
+fn nowMonotonicMs() u64 {
+    if (comptime builtin.os.tag == .linux) {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(@max(@as(i64, 0), ts.sec))) * 1000 + @as(u64, @intCast(@max(@as(i64, 0), ts.nsec))) / 1_000_000;
+    } else if (comptime builtin.os.tag == .windows) {
+        const Kernel32 = struct {
+            extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+        };
+        return Kernel32.GetTickCount64();
+    } else {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+        return @as(u64, @intCast(@max(@as(i64, 0), ts.sec))) * 1000 + @as(u64, @intCast(@max(@as(i64, 0), ts.nsec))) / 1_000_000;
+    }
+}
+
+const HttpRequestData = struct {
+    raw: []u8,
+    parsed: http_wire.ParsedHttpRequest,
+    body: []u8,
+    body_owned: bool,
+};
+
 fn readFullHttpRequest(
     allocator: std.mem.Allocator,
     stream: std.Io.net.Stream,
     io: std.Io,
     max_body_bytes: usize,
-) !struct {
-    raw: []u8,
-    parsed: http_wire.ParsedHttpRequest,
-    body: []u8,
-    body_owned: bool,
-} {
+) !HttpRequestData {
+    return try readFullHttpRequestWithTimeout(allocator, stream, io, max_body_bytes, 0);
+}
+
+fn readFullHttpRequestWithTimeout(
+    allocator: std.mem.Allocator,
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    max_body_bytes: usize,
+    timeout_ms: u32,
+) !HttpRequestData {
+    const deadline_ms: u64 = if (timeout_ms > 0) nowMonotonicMs() + timeout_ms else 0;
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     var tmp: [4096]u8 = undefined;
@@ -561,6 +591,12 @@ fn readFullHttpRequest(
             }
         }
 
+        if (deadline_ms > 0) {
+            const now = nowMonotonicMs();
+            if (now >= deadline_ms) return error.RequestReadTimeout;
+            const rem: u32 = @intCast(@min(deadline_ms - now, @as(u64, std.math.maxInt(u32))));
+            setSocketReadTimeout(stream, @max(@as(u32, 1), rem));
+        }
         const n = try readStreamSome(stream, io, &tmp);
         if (n == 0) return error.UnexpectedEof;
         try buf.appendSlice(allocator, tmp[0..n]);
@@ -929,7 +965,6 @@ pub const RouterServer = struct {
 
         fn run(ctx: *@This()) void {
             defer ctx.done.store(true, .release);
-            defer ctx.stream.close(ctx.server.io);
             ctx.server.handleConnection(ctx.stream);
         }
     };
@@ -954,8 +989,18 @@ pub const RouterServer = struct {
         };
         var active = std.ArrayList(ActiveConn).empty;
         defer {
+            // Interrupt any active client handlers before joining so shutdown
+            // cannot block indefinitely on live SSE streams or stalled reads.
+            // `RouterServer.run` owns `ac.ctx.stream` until after `join()`, so `shutdown`
+            // never races with `close()` (no EBADF).
+            for (active.items) |ac| {
+                if (!ac.ctx.done.load(.acquire)) {
+                    ac.ctx.stream.shutdown(self.io, .both) catch {};
+                }
+            }
             for (active.items) |ac| {
                 ac.thr.join();
+                ac.ctx.stream.close(self.io);
                 self.allocator.destroy(ac.ctx);
             }
             active.deinit(self.allocator);
@@ -977,6 +1022,7 @@ pub const RouterServer = struct {
                 if (active.items[i].ctx.done.load(.acquire)) {
                     const ac = active.swapRemove(i);
                     ac.thr.join();
+                    ac.ctx.stream.close(self.io);
                     self.allocator.destroy(ac.ctx);
                 } else {
                     i += 1;
@@ -1004,6 +1050,7 @@ pub const RouterServer = struct {
             };
             active.append(self.allocator, .{ .ctx = cctx, .thr = thr }) catch {
                 thr.join();
+                cctx.stream.close(self.io);
                 self.allocator.destroy(cctx);
             };
         }
@@ -1016,8 +1063,12 @@ pub const RouterServer = struct {
     }
 
     fn handleConnection(self: *RouterServer, client: std.Io.net.Stream) void {
-        const req = readFullHttpRequest(self.allocator, client, self.io, self.cfg.max_body_bytes) catch {
-            self.sendError(client, "400 Bad Request", "invalid_request_error", "malformed HTTP request");
+        const req = readFullHttpRequestWithTimeout(self.allocator, client, self.io, self.cfg.max_body_bytes, self.cfg.client_read_timeout_ms) catch |err| {
+            if (err == error.RequestReadTimeout) {
+                self.sendError(client, "408 Request Timeout", "request_timeout", "request read timed out");
+            } else {
+                self.sendError(client, "400 Bad Request", "invalid_request_error", "malformed HTTP request");
+            }
             return;
         };
         defer self.allocator.free(req.raw);
