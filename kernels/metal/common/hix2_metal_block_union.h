@@ -52,13 +52,18 @@ static inline void kir_metal_block_union_masked(
                 const uint32_t s = (slot + probe) & kHashMask;
                 uint32_t cur = metal::atomic_load_explicit(&ht[s], metal::memory_order_relaxed);
                 if (cur == kEmpty) {
-                    uint32_t expected = kEmpty;
-                    if (metal::atomic_compare_exchange_weak_explicit(
-                            &ht[s], &expected, (blk << GroupSize) | bit,
-                            metal::memory_order_relaxed, metal::memory_order_relaxed)) {
-                        break;
+                    bool inserted = false;
+                    while (cur == kEmpty) {
+                        uint32_t expected = kEmpty;
+                        if (metal::atomic_compare_exchange_weak_explicit(
+                                &ht[s], &expected, (blk << GroupSize) | bit,
+                                metal::memory_order_relaxed, metal::memory_order_relaxed)) {
+                            inserted = true;
+                            break;
+                        }
+                        cur = expected;
                     }
-                    cur = expected;
+                    if (inserted) break;
                 }
                 if ((cur >> GroupSize) == blk) {
                     metal::atomic_fetch_or_explicit(&ht[s], bit, metal::memory_order_relaxed);
