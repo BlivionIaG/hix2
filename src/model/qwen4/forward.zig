@@ -6228,34 +6228,32 @@ pub fn submitLayerGdn(
             },
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
-    } else if (m_tot == 1 and (H & 7) == 0 and rk.k.batched_dense_multi != null) {
-        var ab_args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
-        ab_args.segs[0] = .{
-            .x_va = rk.scratch.blk_in.va,
-            .w_va = gw.in_proj_a.va,
-            .w_scale_va = 0,
-            .out_va = rk.scratch.gdn_a.va,
-            .n_rows = h_v,
-            .ldx = H,
-            .ldo = h_v,
-            .out_f32 = 0,
+    } else if (rk.k.dense_gemv_pair != null and !rk.k.is_metal and m_tot <= 32) {
+        const PairArgs = extern struct {
+            x_va: u64,
+            w_a_va: u64,
+            w_b_va: u64,
+            out_a_va: u64,
+            out_b_va: u64,
+            m_tokens: u32,
+            n_a: u32,
+            n_b: u32,
+            k_cols: u32,
+            use_slc: u32,
         };
-        ab_args.segs[1] = .{
+        const pair_args = PairArgs{
             .x_va = rk.scratch.blk_in.va,
-            .w_va = gw.in_proj_b.va,
-            .w_scale_va = 0,
-            .out_va = rk.scratch.gdn_b.va,
-            .n_rows = h_v,
-            .ldx = H,
-            .ldo = h_v,
-            .out_f32 = 0,
+            .w_a_va = gw.in_proj_a.va,
+            .w_b_va = gw.in_proj_b.va,
+            .out_a_va = rk.scratch.gdn_a.va,
+            .out_b_va = rk.scratch.gdn_b.va,
+            .m_tokens = m_tot,
+            .n_a = h_v,
+            .n_b = h_v,
+            .k_cols = H,
+            .use_slc = 0,
         };
-        ab_args.num_segs = 2;
-        ab_args.m_batch = m_tot;
-        ab_args.k_cols = H;
-        ab_args.use_slc = 0;
-        const tiles_ab: u32 = 2 * ((h_v + 3) / 4);
-        try self.device.submitKernelEx(rk.q, rk.k.batched_dense_multi.?, .{ tiles_ab, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ab_args), null, q_par);
+        try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_pair.?, .{ (h_v + h_v + 1) / 2, m_tot, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&pair_args), null, q_par);
     } else {
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_a.va, rk.scratch.gdn_a.va, m_tot, h_v, H, q_par);
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_b.va, rk.scratch.gdn_b.va, m_tot, h_v, H, q_par);
