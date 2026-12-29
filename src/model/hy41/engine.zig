@@ -10,6 +10,7 @@
 //!     `engram_stall_ms`, `dfly_proposed`, `dfly_accepted`, `kfd_evicted_ms_delta`).
 
 const std = @import("std");
+const util = @import("util");
 const model_config = @import("../../loader/model_config.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const mm = @import("../../server/multimodal_decode.zig");
@@ -204,6 +205,7 @@ pub const Hy41Engine = struct {
     next_req_id: u64 = 1,
     queue: std.ArrayList(PendingReq) = .empty,
     ready_deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
+    host_logits: []f32 = &.{},
     step_hook: ?*const fn (ctx: *Hy41Engine, req: *PendingReq) anyerror!u32 = null,
 
     pub fn init(
@@ -237,6 +239,7 @@ pub const Hy41Engine = struct {
         }
         self.queue.deinit(self.allocator);
         self.ready_deltas.deinit(self.allocator);
+        if (self.host_logits.len > 0) self.allocator.free(self.host_logits);
         self.allocator.destroy(self);
     }
 
@@ -281,6 +284,52 @@ pub const Hy41Engine = struct {
         return @min(req_max, (ctx_cap - prompt_len) + 1);
     }
 
+    /// Validate sampling parameters accepted by Hy4.1.
+    /// Rejects only malformed floats; greedy (`temperature <= 0` or `top_k == 1`)
+    /// and non-greedy (`temperature > 0`, `top_p`, `top_k`) are both supported.
+    pub fn validateSampling(sampling: api.SamplingParams) !void {
+        if (std.math.isNan(sampling.temperature) or sampling.temperature < 0.0) {
+            return error.InvalidSamplingTemperature;
+        }
+        if (std.math.isNan(sampling.top_p) or sampling.top_p < 0.0 or sampling.top_p > 1.0) {
+            return error.InvalidSamplingTopP;
+        }
+    }
+
+    /// Sample one token from full-vocab FP32 logits using the repo-standard
+    /// deterministic/seeded sampler (`util.sampling`). Keeps the exact greedy
+    /// argmax fast path when `temperature <= 0.0` or `top_k == 1`.
+    pub fn sampleLogitsForReq(logits: []const f32, sampling: api.SamplingParams, step_idx: u64) u32 {
+        if (logits.len == 0) return 0;
+        if (util.sampling.isGreedy(sampling)) {
+            return util.sampling.argmaxRawLogits(logits).idx;
+        }
+        const rand_u: f64 = util.sampling.randU01FromSeed(sampling.seed, step_idx);
+        return util.sampling.sampleFromLogits(logits, sampling, 0.0, rand_u);
+    }
+
+    /// Gather TP-sharded `logits_f32` row `row` across all ranks into `self.host_logits`
+    /// without modifying `runner.zig`. Only called on non-greedy requests.
+    pub fn gatherLogitsFromRuntime(self: *Hy41Engine, rt: *hy_runner.Hy41Runtime, row: usize) ![]const f32 {
+        const vocab_size: usize = self.model_cfg.vocab_size;
+        if (self.host_logits.len != vocab_size) {
+            const buf = try self.allocator.alloc(f32, vocab_size);
+            if (self.host_logits.len > 0) self.allocator.free(self.host_logits);
+            self.host_logits = buf;
+        }
+        @memset(self.host_logits, -std.math.inf(f32));
+        for (rt.ranks) |*rc| {
+            const lv_start: usize = rc.weights.plan.local_vocab_start;
+            const lv_count: usize = rc.weights.plan.local_vocab_count;
+            if (lv_start + lv_count > vocab_size) return error.VocabShardOutOfBounds;
+            const row_byte_off = try std.math.mul(usize, row, lv_count * @sizeOf(f32));
+            const src_off = try std.math.add(usize, rc.logits_f32.offset, row_byte_off);
+            const dst_bytes = std.mem.sliceAsBytes(self.host_logits[lv_start .. lv_start + lv_count]);
+            try rt.device.copyD2H(dst_bytes, rc.scratch_arena.buf, src_off);
+        }
+        return self.host_logits;
+    }
+
     fn vtEnqueue(
         ptr: *anyopaque,
         prompt_tokens: []const u32,
@@ -292,11 +341,7 @@ pub const Hy41Engine = struct {
         if (prompt_tokens.len == 0 or prompt_tokens.len > self.cfg.max_seq_len) {
             return error.PromptExceedsMaxSeqLen;
         }
-        if (self.runtime != null and self.step_hook == null) {
-            if (sampling.temperature > 0.0 or sampling.top_p < 1.0 or sampling.top_k > 0) {
-                return error.UnsupportedNonGreedySampling;
-            }
-        }
+        try validateSampling(sampling);
         const copy = try self.allocator.dupe(u32, prompt_tokens);
         errdefer self.allocator.free(copy);
         const id = self.next_req_id;
@@ -332,10 +377,11 @@ pub const Hy41Engine = struct {
             return self.queue.items.len > 0;
         }
         const was_prefill = (req.generated == 0);
+        const is_greedy = util.sampling.isGreedy(req.sampling);
         const max_toks = self.effectiveMaxTokens(req.prompt_tokens.len, req.sampling.max_tokens);
         if (self.step_hook == null and self.runtime != null) {
             const rt = self.runtime.?;
-            if (!was_prefill and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
+            if (!was_prefill and is_greedy and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
                 const last_in = req.history.items[req.history.items.len - 1];
                 const anchor_pos: u32 = @intCast(req.processed);
                 var draft_buf: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(0);
@@ -401,14 +447,18 @@ pub const Hy41Engine = struct {
                 }
                 req.processed = req.prompt_tokens.len;
                 req.last_accepted_slot = rt.last_target_row;
-                break :blk last_tok[0];
+                if (is_greedy) break :blk last_tok[0];
+                const full_logits = try self.gatherLogitsFromRuntime(rt, 0);
+                break :blk sampleLogitsForReq(full_logits, req.sampling, req.generated);
             } else {
                 const last_in = req.history.items[req.history.items.len - 1];
                 var next_tok: [1]u32 = .{0};
                 try rt.forwardGreedyAll(&.{last_in}, req.history.items[0 .. req.history.items.len - 1], @intCast(req.processed), &next_tok, true, true);
                 req.processed += 1;
                 req.last_accepted_slot = 0;
-                break :blk next_tok[0];
+                if (is_greedy) break :blk next_tok[0];
+                const full_logits = try self.gatherLogitsFromRuntime(rt, 0);
+                break :blk sampleLogitsForReq(full_logits, req.sampling, req.generated);
             }
         } else return error.GpuBackendNotAttached;
         const next_generated = req.generated + 1;
@@ -506,3 +556,53 @@ pub const Hy41Engine = struct {
 
 // Re-export Engram helper so PR C uses one import.
 pub const EngramDiskTable = hy_engram.DiskEngramTable;
+
+test "Hy41Engine non-greedy sampling: greedy fast path, deterministic seed, top_k and top_p filtering" {
+    const allocator = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    const eng = try Hy41Engine.init(allocator, .{ .speculator_mode = .none }, cfg, 0, 0);
+    defer eng.deinit();
+
+    // Non-greedy requests are accepted at enqueue (no UnsupportedNonGreedySampling).
+    const be = eng.asBackend();
+    const id_ng = try be.enqueue(&.{ 1, 2, 3 }, &.{}, .{
+        .max_tokens = 4,
+        .temperature = 0.8,
+        .top_p = 0.9,
+        .top_k = 4,
+        .seed = 0xCAFE_BABE,
+    }, null);
+    try std.testing.expect(id_ng > 0);
+
+    // Invalid floats are still rejected cleanly.
+    try std.testing.expectError(error.InvalidSamplingTemperature, be.enqueue(&.{1}, &.{}, .{ .temperature = -0.1 }, null));
+    try std.testing.expectError(error.InvalidSamplingTemperature, be.enqueue(&.{1}, &.{}, .{ .temperature = std.math.nan(f32) }, null));
+    try std.testing.expectError(error.InvalidSamplingTopP, be.enqueue(&.{1}, &.{}, .{ .top_p = 1.5 }, null));
+    try std.testing.expectError(error.InvalidSamplingTopP, be.enqueue(&.{1}, &.{}, .{ .top_p = -0.2 }, null));
+
+    const logits = [_]f32{ -10.0, 5.0, 4.9, 4.8, -5.0, 0.0, -8.0, 1.0 };
+    // Greedy fast path: temperature <= 0 or top_k == 1 always picks exact argmax (index 1).
+    try std.testing.expectEqual(@as(u32, 1), Hy41Engine.sampleLogitsForReq(&logits, .{ .temperature = 0.0, .top_k = 4, .top_p = 0.5 }, 0));
+    try std.testing.expectEqual(@as(u32, 1), Hy41Engine.sampleLogitsForReq(&logits, .{ .temperature = 1.2, .top_k = 1, .top_p = 0.5 }, 3));
+
+    // Seeded sampling is strictly deterministic for identical (seed, step_idx).
+    const sp = api.SamplingParams{ .temperature = 1.0, .top_p = 0.95, .top_k = 3, .seed = 12345 };
+    var saw_non_argmax = false;
+    for (0..32) |step| {
+        const a = Hy41Engine.sampleLogitsForReq(&logits, sp, step);
+        const b = Hy41Engine.sampleLogitsForReq(&logits, sp, step);
+        try std.testing.expectEqual(a, b);
+        // top_k=3 on this array admits only indices {1, 2, 3}.
+        try std.testing.expect(a == 1 or a == 2 or a == 3);
+        if (a != 1) saw_non_argmax = true;
+    }
+    try std.testing.expect(saw_non_argmax);
+
+    // Tight nucleus top_p=0.5 on peaked logits keeps mass strictly within top candidates.
+    const peaked = [_]f32{ 0.0, 10.0, 9.5, 0.0, -2.0, -2.0 };
+    const sp_p = api.SamplingParams{ .temperature = 0.7, .top_p = 0.5, .top_k = 0, .seed = 777 };
+    for (0..16) |step| {
+        const tok = Hy41Engine.sampleLogitsForReq(&peaked, sp_p, step);
+        try std.testing.expectEqual(@as(u32, 1), tok);
+    }
+}
