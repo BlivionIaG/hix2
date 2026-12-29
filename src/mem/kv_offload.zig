@@ -218,11 +218,14 @@ pub const SalsLatentSummary = struct {
     pub fn updateToken(self: *SalsLatentSummary, key_latent: *const [SALS_SKETCH_DIM]f32) !void {
         if (!self.rope_stripped) return error.RopeMustBeStripped;
         if (self.token_count == std.math.maxInt(u16)) return error.Overflow;
+        // Validate all dimensions before mutating any summary field so errors are side-effect free.
+        for (0..self.dim_count) |d| {
+            if (!std.math.isFinite(key_latent[d])) return error.InvalidArgs;
+        }
         const n_old: f64 = @floatFromInt(self.token_count);
         const n_new: f64 = n_old + 1.0;
         for (0..self.dim_count) |d| {
             const v = key_latent[d];
-            if (!std.math.isFinite(v)) return error.InvalidArgs;
             if (self.token_count == 0) {
                 self.quest_min[d] = v;
                 self.quest_max[d] = v;
@@ -286,6 +289,10 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             host_dram_slot: u32 = vpage.NONE,
             ssd_slot: u32 = vpage.NONE,
             dirty: bool = false,
+            wb_in_progress: bool = false,
+            admit_pending: bool = false,
+            write_gen: u32 = 0,
+            wb_inflight_gen: u32 = 0,
         };
 
         pub const AdmitResult = struct {
@@ -378,18 +385,20 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             self.ssd_recalls +%= 1;
         }
 
-        /// Marks a VRAM-resident page dirty so it cannot be evicted without an explicit writeback.
+        /// Marks a VRAM-resident page dirty and advances its write generation so an
+        /// older in-flight writeback cannot clear the newer dirty state.
         pub fn markDirty(self: *Self, logical_page: u32) !void {
             if (logical_page >= self.logical_page_count) return error.OutOfBounds;
             var e = &self.logical_to_entry[logical_page];
             if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
             e.dirty = true;
+            e.write_gen +%= 1;
         }
 
         /// Builds an alignment-checked `SDMA0` (`.bulk`) HBM->Host DRAM writeback segment
-        /// for a dirty resident page. Caller must invoke `completeWriteback` after completion.
+        /// for a dirty resident page, snapshotting `write_gen` so concurrent writes stay dirty.
         pub fn beginDirtyWriteback(
-            self: *const Self,
+            self: *Self,
             logical_page: u32,
             hbm_base_va: u64,
             host_base_va: u64,
@@ -397,7 +406,7 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
         ) !hal.SdmaCopySeg {
             if (lane != .bulk or self.sdma_lane != .bulk) return error.InvalidSdmaLane;
             if (logical_page >= self.logical_page_count) return error.OutOfBounds;
-            const e = self.logical_to_entry[logical_page];
+            var e = &self.logical_to_entry[logical_page];
             if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
             if (!e.dirty) return error.PageNotDirty;
             if (e.host_dram_slot == vpage.NONE) return error.NeedsSsdStage;
@@ -412,6 +421,8 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             const dst_va = std.math.add(u64, host_base_va, dst_off) catch return error.Overflow;
             _ = std.math.add(u64, src_va, self.page_bytes) catch return error.Overflow;
             _ = std.math.add(u64, dst_va, self.page_bytes) catch return error.Overflow;
+            e.wb_in_progress = true;
+            e.wb_inflight_gen = e.write_gen;
             return .{
                 .dst_va = dst_va,
                 .src_va = src_va,
@@ -419,18 +430,49 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             };
         }
 
-        /// Clears a page's dirty bit after its `SDMA0` writeback has completed.
+        /// Clears a page's dirty bit after its `SDMA0` writeback completes, preserving
+        /// `dirty = true` if a newer `markDirty` occurred while writeback was in flight.
         pub fn completeWriteback(self: *Self, logical_page: u32) !void {
             if (logical_page >= self.logical_page_count) return error.OutOfBounds;
             var e = &self.logical_to_entry[logical_page];
             if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            if (!e.wb_in_progress) return error.WritebackNotStarted;
+            e.wb_in_progress = false;
+            if (e.write_gen == e.wb_inflight_gen) {
+                e.dirty = false;
+            }
+        }
+
+        /// Marks a pending HBM admission complete once its `SDMA0` H2D copy has succeeded.
+        pub fn completeAdmit(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
+            e.admit_pending = false;
+        }
+
+        /// Rolls back an unconfirmed HBM admission so the page returns cleanly to host DRAM.
+        pub fn abortAdmit(self: *Self, logical_page: u32) !void {
+            if (logical_page >= self.logical_page_count) return error.OutOfBounds;
+            var e = &self.logical_to_entry[logical_page];
+            if (!e.admit_pending or e.hbm_slot == vpage.NONE) return error.AdmitNotPending;
+            const slot_idx = e.hbm_slot;
+            self.slot_to_logical[slot_idx] = vpage.NONE;
+            self.slot_pinned[slot_idx] = false;
+            if (self.ring_count > 0) self.ring_count -= 1;
+            e.hbm_slot = vpage.NONE;
+            e.admit_pending = false;
             e.dirty = false;
+            e.wb_in_progress = false;
+            e.tier = if (e.host_dram_slot != vpage.NONE) .ram else .disk;
         }
 
         /// Admits or recalls `logical_page` into the rolling HBM ring using `SDMA0` (`.bulk`).
         /// SSD-only pages must be staged into host DRAM via `stageSsdToHostDram` first
         /// (`error.NeedsSsdStage`). Dirty HBM victims are never silently discarded
         /// (`error.DirtyVictimRequiresWriteback` when no clean unpinned slot exists).
+        /// Re-calling `admitOrRecall` while `admit_pending` is true returns the retry SDMA0 copy
+        /// segment instead of a spurious resident hit.
         pub fn admitOrRecall(
             self: *Self,
             logical_page: u32,
@@ -443,10 +485,32 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
 
             const cur = &self.logical_to_entry[logical_page];
             if (cur.tier == .vram and cur.hbm_slot != vpage.NONE) {
-                self.hbm_hits +%= 1;
+                if (!cur.admit_pending) {
+                    self.hbm_hits +%= 1;
+                    return .{
+                        .hbm_slot = cur.hbm_slot,
+                        .from_tier = .vram,
+                    };
+                }
+                if (hbm_base_va == 0 or host_base_va == 0) return error.NullBufferVa;
+                const align_mask_r: u64 = @intCast(self.align_bytes - 1);
+                if ((hbm_base_va & align_mask_r) != 0 or (host_base_va & align_mask_r) != 0) {
+                    return error.InvalidAlignment;
+                }
+                const dst_off_r = std.math.mul(u64, cur.hbm_slot, self.page_bytes) catch return error.Overflow;
+                const src_off_r = std.math.mul(u64, cur.host_dram_slot, self.page_bytes) catch return error.Overflow;
+                const dst_va_r = std.math.add(u64, hbm_base_va, dst_off_r) catch return error.Overflow;
+                const src_va_r = std.math.add(u64, host_base_va, src_off_r) catch return error.Overflow;
+                _ = std.math.add(u64, dst_va_r, self.page_bytes) catch return error.Overflow;
+                _ = std.math.add(u64, src_va_r, self.page_bytes) catch return error.Overflow;
                 return .{
                     .hbm_slot = cur.hbm_slot,
-                    .from_tier = .vram,
+                    .from_tier = .ram,
+                    .sdma_seg = .{
+                        .dst_va = dst_va_r,
+                        .src_va = src_va_r,
+                        .nbytes = self.page_bytes,
+                    },
                 };
             }
             if (cur.host_dram_slot == vpage.NONE and cur.ssd_slot == vpage.NONE) {
@@ -469,7 +533,7 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
                 return error.InvalidAlignment;
             }
 
-            // Find next unpinned, clean rolling HBM ring slot starting from ring_head.
+            // Find next unpinned, clean, settled rolling HBM ring slot starting from ring_head.
             var victim_slot: ?usize = null;
             var next_head: usize = self.ring_head;
             var unpinned_count: usize = 0;
@@ -478,7 +542,7 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
                 if (self.slot_pinned[idx]) continue;
                 unpinned_count += 1;
                 const occ = self.slot_to_logical[idx];
-                if (occ != vpage.NONE and self.logical_to_entry[occ].dirty) continue;
+                if (occ != vpage.NONE and (self.logical_to_entry[occ].dirty or self.logical_to_entry[occ].admit_pending)) continue;
                 victim_slot = idx;
                 next_head = (idx + 1) % self.hbm_capacity;
                 break;
@@ -517,6 +581,7 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             self.slot_to_logical[slot_idx] = logical_page;
             cur.tier = .vram;
             cur.hbm_slot = @intCast(slot_idx);
+            cur.admit_pending = true;
             self.dram_recalls +%= 1;
             self.sdma0_transfers +%= 1;
             self.sdma0_bytes +%= self.page_bytes;
@@ -615,7 +680,7 @@ pub const TidalRefreshSchedule = struct {
             const halved = self.refresh_interval / 2;
             self.refresh_interval = @max(self.min_refresh_interval, halved);
         } else if (overlap_q16 >= 61_603) {
-            self.refresh_interval = @min(self.max_refresh_interval, self.refresh_interval + 2);
+            self.refresh_interval = @min(self.max_refresh_interval, self.refresh_interval +| 2);
         }
     }
 

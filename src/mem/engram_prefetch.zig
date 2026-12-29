@@ -720,17 +720,25 @@ pub const EngramPrefetchWorker = struct {
                     local_skipped += (run.byte_len + self.cfg.page_size - 1) / self.cfg.page_size;
                     continue;
                 }
-                if (self.activeIoUringStrategy(true) == .madvise) {
-                    if (inflight_sqes >= qd) {
-                        if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
+                const page_align = @max(self.cfg.page_size, DEFAULT_PAGE_SIZE);
+                const ptr_page_aligned = (@intFromPtr(ptr) & (page_align - 1)) == 0;
+                if (ptr_page_aligned and self.activeIoUringStrategy(true) == .madvise) {
+                    const max_madvise_chunk: usize = std.math.maxInt(u32) & ~(page_align - 1);
+                    var moff: usize = 0;
+                    while (moff < run.byte_len) {
+                        if (inflight_sqes >= qd) {
+                            if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
+                        }
+                        const chunk_len = @min(run.byte_len - moff, max_madvise_chunk);
+                        const sqe = ring.get_sqe() catch return false;
+                        sqe.prep_rw(.MADVISE, -1, @intFromPtr(ptr + moff), @intCast(chunk_len), 0);
+                        sqe.rw_flags = linux.MADV.WILLNEED;
+                        sqe.user_data = @intCast(run_idx);
+                        inflight_sqes += 1;
+                        local_bytes += chunk_len;
+                        local_madvises += 1;
+                        moff += chunk_len;
                     }
-                    const sqe = ring.get_sqe() catch return false;
-                    sqe.prep_rw(.MADVISE, -1, @intFromPtr(ptr), @intCast(run.byte_len), 0);
-                    sqe.rw_flags = linux.MADV.WILLNEED;
-                    sqe.user_data = @intCast(run_idx);
-                    inflight_sqes += 1;
-                    local_bytes += run.byte_len;
-                    local_madvises += 1;
                     local_executed += 1;
                     continue;
                 }

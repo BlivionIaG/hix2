@@ -580,6 +580,16 @@ test "Wave F4 SALS RoPE-free latent summary and Quest per-page min/max upper bou
     summary.rope_stripped = false;
     try std.testing.expectError(error.RopeMustBeStripped, summary.validate());
     try std.testing.expectError(error.RopeMustBeStripped, summary.questUpperBoundDot(&q));
+
+    // Non-finite dimension in updateToken must fail atomically with zero partial mutation.
+    var clean = try kv_offload.SalsLatentSummary.initFromSamples(99, 0, &.{@splat(0)});
+    var bad_tok: [dim]f32 = @splat(0);
+    bad_tok[0] = 2.0;
+    bad_tok[1] = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidArgs, clean.updateToken(&bad_tok));
+    try std.testing.expectEqual(@as(u16, 1), clean.token_count);
+    try std.testing.expectEqual(@as(f32, 0.0), clean.quest_max[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), clean.sketch_mean[0]);
 }
 
 test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse sparse recall" {
@@ -607,13 +617,26 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     try std.testing.expectEqual(@as(u32, 0), r0.hbm_slot);
     try std.testing.expectEqual(@as(u64, 4096), r0.sdma_seg.?.nbytes);
     try std.testing.expectEqual(@as(u64, 0x200000 + 10 * 4096), r0.sdma_seg.?.src_va);
+    // Retrying while admit is still pending returns a retry SDMA0 copy segment (never a bogus hit).
+    const r0_retry = try ring.admitOrRecall(0, 0x100000, 0x200000, .bulk);
+    try std.testing.expectEqual(@as(u32, 0), r0_retry.hbm_slot);
+    try std.testing.expect(r0_retry.sdma_seg != null);
+    try std.testing.expectEqual(@as(u64, 0x200000 + 10 * 4096), r0_retry.sdma_seg.?.src_va);
+    // Abort + re-admit verifies failed admissions roll back cleanly and remain retryable.
+    try ring.abortAdmit(0);
+    try std.testing.expectEqual(@as(usize, 0), ring.hbmResidentCount());
+    try std.testing.expectEqual(vpage.Tier.ram, ring.lookupReverse(0).?.tier);
+    const r0_re = try ring.admitOrRecall(0, 0x100000, 0x200000, .bulk);
+    try ring.completeAdmit(0);
     try ring.pinPage(0, true);
 
-    _ = try ring.admitOrRecall(1, 0x100000, 0x200000, .bulk);
-    _ = try ring.admitOrRecall(2, 0x100000, 0x200000, .bulk);
+    const r1 = try ring.admitOrRecall(1, 0x100000, 0x200000, .bulk);
+    try ring.completeAdmit(1);
+    const r2 = try ring.admitOrRecall(2, 0x100000, 0x200000, .bulk);
+    try ring.completeAdmit(2);
     try std.testing.expectEqual(@as(usize, 3), ring.hbmResidentCount());
 
-    // Hit on page 0 does not trigger SDMA0 transfer.
+    // Hit on confirmed page 0 does not trigger SDMA0 transfer.
     const hit0 = try ring.admitOrRecall(0, 0x100000, 0x200000, .bulk);
     try std.testing.expectEqual(vpage.Tier.vram, hit0.from_tier);
     try std.testing.expectEqual(@as(?hal.SdmaCopySeg, null), hit0.sdma_seg);
@@ -623,12 +646,14 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     try std.testing.expectEqual(@as(u64, 0), ring.ssd_recalls);
     try ring.stageSsdToHostDram(3, 13);
 
-    // Page 3 (now staged in host DRAM slot 13) skips pinned slot 0 and evicts unpinned slot 1 (logical page 1).
+    // Page 3 (now staged in host DRAM slot 13) skips pinned slot `r0_re.hbm_slot` and evicts unpinned page 1.
     const r3 = try ring.admitOrRecall(3, 0x100000, 0x200000, .bulk);
-    try std.testing.expectEqual(@as(u32, 1), r3.hbm_slot);
+    try std.testing.expectEqual(r1.hbm_slot, r3.hbm_slot);
+    try std.testing.expect(r3.hbm_slot != r0_re.hbm_slot);
     try std.testing.expectEqual(vpage.Tier.ram, r3.from_tier);
     try std.testing.expectEqual(@as(u64, 0x200000 + 13 * 4096), r3.sdma_seg.?.src_va);
     try std.testing.expectEqual(@as(?u32, 1), r3.evicted_logical);
+    try ring.completeAdmit(3);
 
     // Evicted page 1 remains recallable via reverse sparse index back in host DRAM.
     const rev1 = ring.lookupReverse(1).?;
@@ -637,25 +662,34 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     try std.testing.expectEqual(vpage.NONE, rev1.hbm_slot);
     try ring.verifyInvariants();
 
-    // Dirty victims must never be silently dropped; writeback clears dirty safely.
+    // Dirty victims must never be silently dropped; concurrent markDirty during in-flight writeback stays dirty!
     try ring.markDirty(2);
     try ring.markDirty(3);
     try std.testing.expectError(error.DirtyVictimRequiresWriteback, ring.admitOrRecall(1, 0x100000, 0x200000, .bulk));
     try std.testing.expect(ring.lookupReverse(2).?.dirty);
     try std.testing.expect(ring.lookupReverse(3).?.dirty);
     const wb = try ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk);
-    try std.testing.expectEqual(@as(u64, 0x100000 + 2 * 4096), wb.src_va);
+    try std.testing.expectEqual(@as(u64, 0x100000 + @as(u64, r2.hbm_slot) * 4096), wb.src_va);
     try std.testing.expectEqual(@as(u64, 0x200000 + 12 * 4096), wb.dst_va);
+    // Newer write while writeback is in flight -> completeWriteback MUST keep dirty=true.
+    try ring.markDirty(2);
     try ring.completeWriteback(2);
+    try std.testing.expect(ring.lookupReverse(2).?.dirty);
+    try std.testing.expectError(error.DirtyVictimRequiresWriteback, ring.admitOrRecall(1, 0x100000, 0x200000, .bulk));
+    // Fresh writeback with no intervening write clears dirty cleanly.
+    _ = try ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk);
+    try ring.completeWriteback(2);
+    try std.testing.expect(!ring.lookupReverse(2).?.dirty);
     const r1_wb = try ring.admitOrRecall(1, 0x100000, 0x200000, .bulk);
     try std.testing.expectEqual(@as(?u32, 2), r1_wb.evicted_logical);
+    try ring.completeAdmit(1);
     try ring.pinPage(1, true);
 
     // Pinning all 3 slots blocks further eviction cleanly.
     try ring.pinPage(3, true);
     try std.testing.expectError(error.AllSlotsPinned, ring.admitOrRecall(2, 0x100000, 0x200000, .bulk));
     try std.testing.expectEqual(@as(u64, 1), ring.ssd_recalls);
-    try std.testing.expectEqual(@as(u64, 5), ring.dram_recalls);
+    try std.testing.expectEqual(@as(u64, 6), ring.dram_recalls);
     try std.testing.expectEqual(@as(u64, 1), ring.hbm_hits);
 }
 
@@ -680,6 +714,15 @@ test "Wave F4 TidalDecode refresh cadence and KVTC transform-coded header" {
     try std.testing.expectEqual(@as(u32, 2), sched.refresh_interval);
     sched.recordSelectionOverlap(64_000);
     try std.testing.expectEqual(@as(u32, 4), sched.refresh_interval);
+    // Overflow guard at maxInt(u32).
+    var max_sched = kv_offload.TidalRefreshSchedule{
+        .refresh_interval = std.math.maxInt(u32),
+        .min_refresh_interval = 2,
+        .max_refresh_interval = std.math.maxInt(u32),
+    };
+    try max_sched.validate();
+    max_sched.recordSelectionOverlap(64_000);
+    try std.testing.expectEqual(std.math.maxInt(u32), max_sched.refresh_interval);
 
     // KVTC header layout, CRC32 check, and compression stats.
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(kv_offload.KvtcBlockHeader));
@@ -760,15 +803,15 @@ test "Wave F4 RadixTree HeadBudgetProfile, ChunkKV cohesion, ArkVale tombstones,
     try std.testing.expectEqual(@as(usize, 1), hook.unpinSpan(&tree, &.{root_id}));
     try std.testing.expect(!tree.nodes.items[root_id].protected);
 
-    // Record ArkVale tombstone simulating demoted RAM slot before evicting chunk atomically.
+    // Record ArkVale tombstone: non-owning borrowed slot MUST NOT be marked losslessly recallable;
+    // only owned retained backing slots are eligible for lossless recall under exact causal key.
     var tombstones = RadixMod.RecallableTombstoneTable{};
     try tree.recordTombstoneForNode(&tombstones, leaf_id, 0xCAFE_1234, 9, .ram);
     const blk_tokens: *const [RadixMod.BLOCK_SIZE]u32 = @ptrCast(prompt[16..32].ptr);
-    const recalled = tombstones.recallByTokens(blk_tokens, 0).?;
-    try std.testing.expectEqual(@as(u32, 9), recalled.offload_slot);
-    try std.testing.expectEqual(vpage.Tier.ram, recalled.prior_tier);
-    try std.testing.expect(recalled.lossless_backed);
-    try std.testing.expect(tombstones.findByDigest(0xCAFE_1234) != null);
+    const leaf_node = &tree.nodes.items[leaf_id];
+    const leaf_pos: u32 = @as(u32, leaf_node.depth) * @as(u32, RadixMod.BLOCK_SIZE);
+    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.recallByTokens(blk_tokens, 0, leaf_pos, leaf_node.context_hash));
+    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.findByDigest(0xCAFE_1234));
 
     // Unbacked tombstone (.none) is never returned for lossless recall.
     try tree.recordTombstoneForNode(&tombstones, root_id, 0xBAD0_0001, vpage.NONE, .none);
@@ -777,7 +820,7 @@ test "Wave F4 RadixTree HeadBudgetProfile, ChunkKV cohesion, ArkVale tombstones,
     try std.testing.expectEqual(@as(usize, 2), tree.evictSemanticChunk(&pager, null, 7, null));
     try std.testing.expectEqual(@as(usize, 16), pager.freeBlocksRemaining(0));
 
-    // 3. CacheBlend selective-recompute dirty mask on ChunkReuseIndex hits.
+    // 3. CacheBlend selective-recompute dirty mask on ChunkReuseIndex hits + position overflow guard.
     var idx = try RadixMod.ChunkReuseIndex.init(8);
     var c0: [RadixMod.BLOCK_SIZE]u32 = undefined;
     var c1: [RadixMod.BLOCK_SIZE]u32 = undefined;
@@ -807,6 +850,12 @@ test "Wave F4 RadixTree HeadBudgetProfile, ChunkKV cohesion, ArkVale tombstones,
     try std.testing.expect(!blend.dirty_mask.isDirty(2));
     try std.testing.expectEqual(@as(usize, 2), blend.dirty_mask.cleanCount());
     try std.testing.expect(!blend.dirty_mask.needsFullRecompute());
+
+    // Position overflow marks all unscanned tail chunks dirty (never clean).
+    const ovf_blend = idx.scanReusableChunksWithBlend(&seq, 0, std.math.maxInt(u32) - 15, 0, &.{}, 0);
+    try std.testing.expectEqual(@as(usize, 0), ovf_blend.dirty_mask.cleanCount());
+    try std.testing.expectEqual(@as(usize, 3), ovf_blend.recomputed_chunks);
+    try std.testing.expect(ovf_blend.dirty_mask.needsFullRecompute());
 }
 
 test "Wave F4 SparseKvRing ECHO prefetch, RetroInfer centroids, and DirectKV RDNA1-vs-RDNA3 gate" {
@@ -984,12 +1033,13 @@ test "Wave F4 regression: evictSemanticChunk retains tombstone RAM backing witho
     try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
 
     var tombstones = RadixMod.RecallableTombstoneTable{};
-    defer tombstones.releaseAll(&store);
+    defer tombstones.releaseAll(&store) catch {};
     try std.testing.expectEqual(@as(usize, 1), tree.evictSemanticChunk(&pager, &store, 11, &tombstones));
     // Backing slot MUST remain reserved by the tombstone (not returned to free list!).
     try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
-    // clear() MUST refuse to drop tombstones that still own backing slots!
+    // clear() and releaseAll(null) MUST refuse to drop tombstones that still own backing slots!
     try std.testing.expectError(error.OwnedBackingPresent, tombstones.clear());
+    try std.testing.expectError(error.StoreRequired, tombstones.releaseAll(null));
     try std.testing.expectEqual(@as(usize, 1), tombstones.len());
 
     // Allocate & demote a DIFFERENT block -> MUST NOT recycle `orig_ram_slot`!
@@ -1003,9 +1053,11 @@ test "Wave F4 regression: evictSemanticChunk retains tombstone RAM backing witho
     try std.testing.expect(tree.nodes.items[other_nid].offload_slot != orig_ram_slot);
     try std.testing.expectEqual(@as(usize, 2), store.freeRamSlots());
 
-    // Recall tombstone and verify exact original bytes (never recycled block data).
+    // Recall tombstone with exact causal identity (position=0, context_hash=0); mismatched causal key MUST miss.
     const tok_ptr: *const [RadixMod.BLOCK_SIZE]u32 = @ptrCast(p_chunk[0..RadixMod.BLOCK_SIZE].ptr);
-    const recalled = tombstones.takeByTokens(tok_ptr, 0).?;
+    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.peekByTokens(tok_ptr, 0, 16, 0));
+    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.peekByTokens(tok_ptr, 0, 0, 0xDEAD_BEEF));
+    const recalled = tombstones.takeByTokens(tok_ptr, 0, 0, 0).?;
     try std.testing.expectEqual(orig_ram_slot, recalled.offload_slot);
     try std.testing.expectEqual(vpage.Tier.ram, recalled.prior_tier);
     try std.testing.expect(recalled.lossless_backed);
@@ -1014,7 +1066,7 @@ test "Wave F4 regression: evictSemanticChunk retains tombstone RAM backing witho
     try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
 
     // Second recall misses cleanly (consumed), and clearing tree + tombstones leaks zero slots.
-    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.recallByTokens(tok_ptr, 0));
+    try std.testing.expectEqual(@as(?RadixMod.RecallableTombstone, null), tombstones.recallByTokens(tok_ptr, 0, 0, 0));
     _ = tree.clearAllWithOffload(&pager, &store);
     try std.testing.expectEqual(@as(usize, 4), store.freeRamSlots());
 }
@@ -1080,6 +1132,26 @@ test "Wave F4 regression: SpotlightPinHook excludes pinned spans from offload de
     try std.testing.expectEqual(@as(usize, 1), hook.unpinSpan(&tree, &.{pin_id}));
     try std.testing.expectEqual(@as(usize, 1), try tree.demoteLruToOffload(&pager, &store, 1));
     try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[pin_id].tier);
+
+    // Regression: a previously-hit (hit_count >= 2) node demoted from protected (`protected == false`)
+    // must restore `protected == false` and exact `protected_vram_count` upon spotlight unpin.
+    var p_dem: [16]u32 = undefined;
+    for (0..16) |i| p_dem[i] = @intCast(9800 + i);
+    try pager.ensureRangeAllLayers(0, 0, 16);
+    const dem_id = (try tree.insertFromSeq(&pager, 0, &p_dem, null)).?;
+    pager.freeSequence(0);
+    _ = tree.matchPrefix(&p_dem); // hit_count >= 2 -> protected = true
+    try std.testing.expect(tree.nodes.items[dem_id].hit_count >= 2);
+    // Simulate SLRU cap demotion clearing `protected` while `hit_count` remains >= 2.
+    tree.nodes.items[dem_id].protected = false;
+    if (tree.protected_vram_count > 0) tree.protected_vram_count -= 1;
+    const prot_before = tree.protected_vram_count;
+    try std.testing.expectEqual(@as(usize, 1), hook.pinSpan(&tree, &.{dem_id}));
+    try std.testing.expect(tree.nodes.items[dem_id].protected);
+    try std.testing.expectEqual(prot_before + 1, tree.protected_vram_count);
+    try std.testing.expectEqual(@as(usize, 1), hook.unpinSpan(&tree, &.{dem_id}));
+    try std.testing.expect(!tree.nodes.items[dem_id].protected);
+    try std.testing.expectEqual(prot_before, tree.protected_vram_count);
 }
 
 test "Wave F4 regression: evictUniformLru honors spotlight pins and evictSemanticChunk preflights external children" {
@@ -1198,7 +1270,7 @@ test "Wave F4 regression: non-owning tombstone overwrite preserves owned backing
     try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
 
     var tb = RadixMod.RecallableTombstoneTable{};
-    defer tb.releaseAll(&store);
+    defer tb.releaseAll(&store) catch {};
 
     var owned_node = RadixMod.RadixNode{
         .id = 0,
@@ -1234,11 +1306,12 @@ test "Wave F4 regression: non-owning tombstone overwrite preserves owned backing
     try std.testing.expectEqual(vpage.Tier.ram, tb.entries[0].prior_tier);
     try std.testing.expectEqual(@as(usize, 3), store.freeRamSlots());
 
-    // releaseAll returns the preserved owned slot cleanly with zero leaks.
-    tb.releaseAll(&store);
+    // releaseAll(&store) returns the preserved owned slot cleanly with zero leaks.
+    try tb.releaseAll(&store);
     try std.testing.expectEqual(@as(usize, 4), store.freeRamSlots());
 
-    // When every slot is owned and store_opt == null, non-owning record() drops nothing.
+    // When every slot is owned and store_opt == null, non-owning record() drops nothing
+    // and releaseAll(null) refuses without discarding ownership.
     for (0..RadixMod.MAX_RECALLABLE_TOMBSTONES) |i| {
         var tmp = owned_node;
         tmp.tokens = @splat(@intCast(5000 + i));
@@ -1246,11 +1319,25 @@ test "Wave F4 regression: non-owning tombstone overwrite preserves owned backing
         tb.recordRetainingSlot(&tmp, @intCast(7000 + i), @intCast(i + 1), .disk, @intCast(i + 1), null);
     }
     tb.record(&extra, 0xDEAD_BEEF, 88, .ram, 1234);
+    try std.testing.expectError(error.StoreRequired, tb.releaseAll(null));
     for (tb.entries) |e| {
         try std.testing.expect(e.valid);
         try std.testing.expect(e.owns_backing);
         try std.testing.expect(e.summary_digest != 0xDEAD_BEEF);
     }
-    // Disarm synthetic disk slot IDs after verifying preservation.
-    tb.releaseAll(null);
+
+    // Overflow checks for CentroidIndexMeta.waveBufferCount and DirectZeroCopyEx wide mul.
+    const sparse = @import("sparse_kv_ring.zig");
+    const arch_spec = @import("../gpu/arch_spec.zig");
+    const big_meta = sparse.CentroidIndexMeta{
+        .centroid_dim = 64,
+        .wave_buffer_slots = 64,
+        .total_clusters = std.math.maxInt(u32),
+    };
+    try std.testing.expectEqual(@as(u32, 67_108_864), big_meta.waveBufferCount());
+    const rdna3 = arch_spec.specFor(.gfx1100);
+    try std.testing.expect(sparse.shouldUseDirectZeroCopyEx(rdna3, 16 * 1024 * 1024, true, .{
+        .l3_reuse_num = @as(u64, 1) << 40,
+        .l3_reuse_den = @as(u64, 1) << 42,
+    }));
 }

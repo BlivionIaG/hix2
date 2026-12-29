@@ -66,6 +66,11 @@ comptime {
 }
 
 pub fn EchoSparsePrefetchQueueType(comptime capacity: usize) type {
+    comptime {
+        if (capacity == 0 or capacity > @as(usize, std.math.maxInt(u16)) + 1) {
+            @compileError("EchoSparsePrefetchQueueType capacity must be in 1..65536");
+        }
+    }
     return struct {
         const Self = @This();
 
@@ -240,8 +245,7 @@ pub const CentroidIndexMeta = struct {
 
     pub fn waveBufferCount(self: CentroidIndexMeta) u32 {
         if (self.total_clusters == 0 or self.wave_buffer_slots == 0) return 0;
-        const w: u32 = self.wave_buffer_slots;
-        return (self.total_clusters + w - 1) / w;
+        return 1 + (self.total_clusters - 1) / @as(u32, self.wave_buffer_slots);
     }
 };
 
@@ -282,8 +286,8 @@ pub fn shouldUseDirectZeroCopyEx(
         return tb <= policy.no_l3_max_cold_bytes;
     }
     if (has_reuse) {
-        const budget = (spec.l3Bytes() * policy.l3_reuse_num) / policy.l3_reuse_den;
-        return tb <= budget;
+        const budget = (@as(u128, spec.l3Bytes()) * @as(u128, policy.l3_reuse_num)) / @as(u128, policy.l3_reuse_den);
+        return @as(u128, tb) <= budget;
     }
     return tb <= policy.l3_max_cold_bytes;
 }

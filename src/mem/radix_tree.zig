@@ -19,6 +19,7 @@ pub const RadixNode = struct {
     tier: vpage.Tier = .vram,
     offload_slot: u32 = vpage.NONE,
     protected: bool = false,
+    pre_pin_protected: bool = false,
     spotlight_pinned: bool = false,
     chunk_cohesive: bool = false,
     chunk_id: u32 = 0,
@@ -33,6 +34,7 @@ pub const RadixNode = struct {
     frontier_next: u32 = vpage.NONE,
     gen: u32 = 0,
     steer_salt: u128 = 0,
+    context_hash: u64 = 0,
 };
 
 pub const UniformBlockPool = struct {
@@ -994,6 +996,14 @@ pub const RadixTree = struct {
     ) !u32 {
         std.debug.assert(phys.len == self.tracked_len);
         const depth: u16 = if (parent) |pid| self.nodes.items[pid].depth +| 1 else 0;
+        const ctx_hash: u64 = if (parent) |pid|
+            ChunkReuseIndex.chainContextHash(
+                self.nodes.items[pid].context_hash,
+                &self.nodes.items[pid].tokens,
+                self.nodes.items[pid].steer_salt,
+            )
+        else
+            0;
         const ek = edgeKey(parent, h);
         const prev_head = self.edge_head.get(ek);
         const new_id: u32 = if (self.free_node_ids.pop()) |recycled_id| blk_reuse: {
@@ -1006,6 +1016,7 @@ pub const RadixTree = struct {
                 .tokens = blk_ptr.*,
                 .block_hash = h,
                 .steer_salt = steer_salt,
+                .context_hash = ctx_hash,
                 .child_count = 0,
                 .last_used_tick = self.tick,
                 .pinned_snapshot_slot = snap_slot,
@@ -1024,6 +1035,8 @@ pub const RadixTree = struct {
             break :blk_reuse recycled_id;
         } else blk_new: {
             const nid: u32 = @intCast(self.nodes.items.len);
+            // Pre-reserve free_node_ids so eviction paths (including evictSemanticChunk) never allocate.
+            try self.free_node_ids.ensureTotalCapacity(self.allocator, @as(usize, nid) + 1);
             try self.phys_blocks_pool.appendSlice(self.allocator, phys);
             errdefer self.phys_blocks_pool.shrinkRetainingCapacity(@as(usize, nid) * self.tracked_len);
             try self.nodes.append(self.allocator, .{
@@ -1032,6 +1045,7 @@ pub const RadixTree = struct {
                 .tokens = blk_ptr.*,
                 .block_hash = h,
                 .steer_salt = steer_salt,
+                .context_hash = ctx_hash,
                 .child_count = 0,
                 .last_used_tick = self.tick,
                 .pinned_snapshot_slot = snap_slot,
@@ -1220,6 +1234,26 @@ pub const RadixTree = struct {
 
     /// Evicts coldest unreferenced uniform-pool leaf nodes (ref_count <= 1), releasing physical blocks
     /// back to `pool` and collecting any detached snapshot slot IDs.
+    fn isUniformChunkMemberActive(
+        self: *const RadixTree,
+        pool: UniformBlockPool,
+        chunk_id: u32,
+        exclude_nid: ?u32,
+    ) bool {
+        if (chunk_id == 0) return false;
+        for (self.nodes.items, 0..) |n, idx| {
+            const nid: u32 = @intCast(idx);
+            if (exclude_nid) |ex| {
+                if (nid == ex) continue;
+            }
+            if (!n.alive or !n.chunk_cohesive or n.chunk_id != chunk_id) continue;
+            if (n.spotlight_pinned) return true;
+            const pb = self.nodePhysBlocks(nid)[0];
+            if (pb != KvPagerMod.TAP_NONE and pool.ref_counts[pb] > 1) return true;
+        }
+        return false;
+    }
+
     pub fn evictUniformLru(
         self: *RadixTree,
         pool: UniformBlockPool,
@@ -1237,7 +1271,11 @@ pub const RadixTree = struct {
                 while (cur != vpage.NONE) {
                     const n = &self.nodes.items[cur];
                     const pb = self.nodePhysBlocks(cur)[0];
-                    if (n.alive and n.child_count == 0 and !n.spotlight_pinned and (pb == KvPagerMod.TAP_NONE or pool.ref_counts[pb] <= 1)) {
+                    const chunk_blocked = n.chunk_cohesive and n.chunk_id != 0 and
+                        self.isUniformChunkMemberActive(pool, n.chunk_id, cur);
+                    if (n.alive and n.child_count == 0 and !n.spotlight_pinned and !chunk_blocked and
+                        (pb == KvPagerMod.TAP_NONE or pool.ref_counts[pb] <= 1))
+                    {
                         ev_id_opt = cur;
                         break;
                     }
@@ -1667,6 +1705,8 @@ pub const HeadBudgetProfile = struct {
 pub const RecallableTombstone = struct {
     block_hash: u64 = 0,
     steer_salt: u128 = 0,
+    context_hash: u64 = 0,
+    position: u32 = 0,
     tokens: [BLOCK_SIZE]u32 = @splat(0),
     summary_digest: u64 = 0,
     prior_tier: vpage.Tier = .none,
@@ -1688,14 +1728,13 @@ pub const RecallableTombstoneTable = struct {
     recalls_miss: u64 = 0,
     overwrites: u64 = 0,
 
-    fn releaseEntryBacking(entry: *RecallableTombstone, store_opt: ?*KvOffloadMod.KvOffloadStore) void {
+    fn releaseEntryBacking(entry: *RecallableTombstone, store_opt: ?*KvOffloadMod.KvOffloadStore) !void {
         if (entry.owns_backing and entry.offload_slot != vpage.NONE) {
-            if (store_opt) |st| {
-                switch (entry.prior_tier) {
-                    .ram => st.freeRamSlot(entry.offload_slot),
-                    .disk => st.freeDiskSlot(entry.offload_slot),
-                    else => {},
-                }
+            const st = store_opt orelse return error.StoreRequired;
+            switch (entry.prior_tier) {
+                .ram => st.freeRamSlot(entry.offload_slot),
+                .disk => st.freeDiskSlot(entry.offload_slot),
+                else => return error.InvalidTier,
             }
         }
         entry.owns_backing = false;
@@ -1715,9 +1754,19 @@ pub const RecallableTombstoneTable = struct {
         self.* = .{};
     }
 
-    pub fn releaseAll(self: *RecallableTombstoneTable, store_opt: ?*KvOffloadMod.KvOffloadStore) void {
+    /// Releases every owned backing slot via `store_opt` and clears the table.
+    /// Fails closed (`error.StoreRequired`) without mutating entries if any owned
+    /// backing slot exists and `store_opt == null`.
+    pub fn releaseAll(self: *RecallableTombstoneTable, store_opt: ?*KvOffloadMod.KvOffloadStore) !void {
+        if (store_opt == null) {
+            for (self.entries) |e| {
+                if (e.valid and e.owns_backing and e.offload_slot != vpage.NONE) {
+                    return error.StoreRequired;
+                }
+            }
+        }
         for (&self.entries) |*e| {
-            if (e.valid) releaseEntryBacking(e, store_opt);
+            if (e.valid) try releaseEntryBacking(e, store_opt);
         }
         self.* = .{};
     }
@@ -1736,7 +1785,8 @@ pub const RecallableTombstoneTable = struct {
         owns_backing: bool,
         store_opt: ?*KvOffloadMod.KvOffloadStore,
     ) void {
-        const backed = (prior_tier == .ram or prior_tier == .disk) and offload_slot != vpage.NONE;
+        // Only owned retained slots are tracked as losslessly recallable; borrowed slots cannot be verified live.
+        const backed = owns_backing and (prior_tier == .ram or prior_tier == .disk) and offload_slot != vpage.NONE;
         var slot = self.write_cursor;
         // Without a store to free owned backing, never overwrite an entry that still owns a RAM/SSD slot.
         if (store_opt == null and self.entries[slot].valid and
@@ -1754,8 +1804,7 @@ pub const RecallableTombstoneTable = struct {
             slot = found orelse return;
         }
         if (self.entries[slot].valid) {
-            std.debug.assert(store_opt != null or !self.entries[slot].owns_backing or self.entries[slot].offload_slot == vpage.NONE);
-            releaseEntryBacking(&self.entries[slot], store_opt);
+            releaseEntryBacking(&self.entries[slot], store_opt) catch return;
             self.overwrites +%= 1;
         } else {
             self.count += 1;
@@ -1763,6 +1812,8 @@ pub const RecallableTombstoneTable = struct {
         self.entries[slot] = .{
             .block_hash = node.block_hash,
             .steer_salt = node.steer_salt,
+            .context_hash = node.context_hash,
+            .position = @as(u32, node.depth) * @as(u32, BLOCK_SIZE),
             .tokens = node.tokens,
             .summary_digest = summary_digest,
             .prior_tier = prior_tier,
@@ -1771,13 +1822,13 @@ pub const RecallableTombstoneTable = struct {
             .chunk_id = node.chunk_id,
             .recall_count = 0,
             .lossless_backed = backed,
-            .owns_backing = owns_backing and backed,
+            .owns_backing = backed,
             .valid = true,
         };
         self.write_cursor = (slot + 1) % MAX_RECALLABLE_TOMBSTONES;
     }
 
-    /// Records a non-owning lightweight page digest for a demoted block.
+    /// Records a non-owning lightweight page digest (never marked `lossless_backed`).
     pub fn record(
         self: *RecallableTombstoneTable,
         node: *const RadixNode,
@@ -1804,16 +1855,34 @@ pub const RecallableTombstoneTable = struct {
         self.writeSlot(node, summary_digest, offload_slot, prior_tier, tick, true, store_opt);
     }
 
-    /// Consumes a recallable tombstone and transfers backing-slot ownership to the caller.
+    fn matchesCausalKey(
+        e: *const RecallableTombstone,
+        h: u64,
+        tokens: *const [BLOCK_SIZE]u32,
+        steer_salt: u128,
+        position: u32,
+        context_hash: u64,
+    ) bool {
+        return e.valid and e.lossless_backed and
+            e.block_hash == h and
+            e.steer_salt == steer_salt and
+            e.position == position and
+            e.context_hash == context_hash and
+            std.mem.eql(u32, &e.tokens, tokens);
+    }
+
+    /// Consumes a recallable tombstone matching exact causal identity `(tokens, steer_salt, position, context_hash)`
+    /// and transfers backing-slot ownership to the caller.
     pub fn takeByTokens(
         self: *RecallableTombstoneTable,
         tokens: *const [BLOCK_SIZE]u32,
         steer_salt: u128,
+        position: u32,
+        context_hash: u64,
     ) ?RecallableTombstone {
         const h = RadixTree.hashBlockSalted(tokens, steer_salt);
         for (&self.entries) |*e| {
-            if (!e.valid or !e.lossless_backed) continue;
-            if (e.block_hash == h and e.steer_salt == steer_salt and std.mem.eql(u32, &e.tokens, tokens)) {
+            if (matchesCausalKey(e, h, tokens, steer_salt, position, context_hash)) {
                 e.recall_count +|= 1;
                 self.recalls_hit +%= 1;
                 var out = e.*;
@@ -1831,12 +1900,13 @@ pub const RecallableTombstoneTable = struct {
         self: *const RecallableTombstoneTable,
         tokens: *const [BLOCK_SIZE]u32,
         steer_salt: u128,
+        position: u32,
+        context_hash: u64,
     ) ?RecallableTombstone {
         const h = RadixTree.hashBlockSalted(tokens, steer_salt);
-        for (self.entries) |e| {
-            if (!e.valid or !e.lossless_backed) continue;
-            if (e.block_hash == h and e.steer_salt == steer_salt and std.mem.eql(u32, &e.tokens, tokens)) {
-                return e;
+        for (&self.entries) |*e| {
+            if (matchesCausalKey(e, h, tokens, steer_salt, position, context_hash)) {
+                return e.*;
             }
         }
         return null;
@@ -1846,11 +1916,12 @@ pub const RecallableTombstoneTable = struct {
         self: *RecallableTombstoneTable,
         tokens: *const [BLOCK_SIZE]u32,
         steer_salt: u128,
+        position: u32,
+        context_hash: u64,
     ) ?RecallableTombstone {
         const h = RadixTree.hashBlockSalted(tokens, steer_salt);
         for (&self.entries) |*e| {
-            if (!e.valid or !e.lossless_backed) continue;
-            if (e.block_hash == h and e.steer_salt == steer_salt and std.mem.eql(u32, &e.tokens, tokens)) {
+            if (matchesCausalKey(e, h, tokens, steer_salt, position, context_hash)) {
                 e.recall_count +|= 1;
                 self.recalls_hit +%= 1;
                 return e.*;
@@ -1882,10 +1953,10 @@ pub const SpotlightPinHook = struct {
             if (nid >= tree.nodes.items.len or !tree.nodes.items[nid].alive) continue;
             const node = &tree.nodes.items[nid];
             if (node.spotlight_pinned) continue;
-            const was_protected = node.protected;
+            node.pre_pin_protected = node.protected;
             node.spotlight_pinned = true;
             node.protected = true;
-            if (!was_protected and node.tier == .vram) {
+            if (!node.pre_pin_protected and node.tier == .vram) {
                 tree.protected_vram_count += 1;
             }
             tree.syncNodeLists(nid);
@@ -1902,12 +1973,18 @@ pub const SpotlightPinHook = struct {
             if (nid >= tree.nodes.items.len or !tree.nodes.items[nid].alive) continue;
             const node = &tree.nodes.items[nid];
             if (!node.spotlight_pinned) continue;
+            const restore = node.pre_pin_protected;
             node.spotlight_pinned = false;
-            if (node.hit_count < 2 and node.protected) {
-                node.protected = false;
-                if (node.tier == .vram and tree.protected_vram_count > 0) {
-                    tree.protected_vram_count -= 1;
+            node.pre_pin_protected = false;
+            if (node.protected != restore) {
+                if (node.tier == .vram) {
+                    if (restore) {
+                        tree.protected_vram_count += 1;
+                    } else if (tree.protected_vram_count > 0) {
+                        tree.protected_vram_count -= 1;
+                    }
                 }
+                node.protected = restore;
             }
             tree.syncNodeLists(nid);
             if (self.pinned_count > 0) self.pinned_count -= 1;
@@ -2388,8 +2465,20 @@ pub const ChunkReuseIndex = struct {
         var ctx_hash = initial_context_hash;
         var prev_missed = false;
         for (0..n_chunks) |ci| {
-            const off = std.math.cast(u32, ci * BLOCK_SIZE) orelse break;
-            const pos = std.math.add(u32, base_position, off) catch break;
+            const off = std.math.cast(u32, ci * BLOCK_SIZE) orelse {
+                for (ci..n_chunks) |rem| {
+                    res.dirty_mask.markDirty(rem);
+                    res.recomputed_chunks += 1;
+                }
+                break;
+            };
+            const pos = std.math.add(u32, base_position, off) catch {
+                for (ci..n_chunks) |rem| {
+                    res.dirty_mask.markDirty(rem);
+                    res.recomputed_chunks += 1;
+                }
+                break;
+            };
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[ci * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
             const hit = self.lookup(blk_ptr, steer_salt, pos, ctx_hash) != null;
             if (hit) {
