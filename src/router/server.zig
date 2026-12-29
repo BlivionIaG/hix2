@@ -592,7 +592,19 @@ fn readFullHttpRequestWithBudget(
         if (parsed_opt == null) {
             if (try http_wire.parseRequestHeaders(buf.items)) |pr| {
                 parsed_opt = pr;
-                if (pr.content_length) |cl| {
+                if (pr.chunked) {
+                    const init_raw = buf.items.len - pr.header_end;
+                    if (init_raw > max_body_bytes) return error.BodyTooLarge;
+                    if (init_raw > 0) {
+                        if (inflight_counter) |ctr| {
+                            const need_res = std.math.mul(usize, init_raw, 2) catch return error.InflightBodyBudgetExceeded;
+                            if (!reserveInflightBudget(ctr, max_inflight_bytes, need_res)) {
+                                return error.InflightBodyBudgetExceeded;
+                            }
+                            reserved += need_res;
+                        }
+                    }
+                } else if (pr.content_length) |cl| {
                     if (cl > max_body_bytes) return error.BodyTooLarge;
                     if (inflight_counter) |ctr| {
                         if (!reserveInflightBudget(ctr, max_inflight_bytes, cl)) {
@@ -618,7 +630,14 @@ fn readFullHttpRequestWithBudget(
                 if (try chunked_dec.advance(allocator, buf.items[pr.header_end..])) {
                     const decoded = try chunked_dec.toOwnedSlice(allocator);
                     errdefer allocator.free(decoded);
+                    buf.shrinkAndFree(allocator, pr.header_end);
                     const raw = try buf.toOwnedSlice(allocator);
+                    if (inflight_counter) |ctr| {
+                        if (reserved > decoded.len) {
+                            _ = ctr.fetchSub(reserved - decoded.len, .release);
+                            reserved = decoded.len;
+                        }
+                    }
                     return .{ .raw = raw, .parsed = pr, .body = decoded, .body_owned = true, .reserved_bytes = reserved };
                 }
             } else {
@@ -653,11 +672,16 @@ fn readFullHttpRequestWithBudget(
         if (n == 0) return error.UnexpectedEof;
         if (parsed_opt) |pr| {
             if (pr.chunked) {
+                const raw_after = std.math.add(usize, buf.items.len - pr.header_end, n) catch return error.BodyTooLarge;
+                if (raw_after > max_body_bytes) return error.BodyTooLarge;
                 if (inflight_counter) |ctr| {
-                    if (!reserveInflightBudget(ctr, max_inflight_bytes, n)) {
+                    // Reserve 2x raw bytes while chunked body is read/decoded so peak
+                    // coexistence of `buf` and `ChunkedDecoder.out` stays within budget.
+                    const need_res = std.math.mul(usize, n, 2) catch return error.InflightBodyBudgetExceeded;
+                    if (!reserveInflightBudget(ctr, max_inflight_bytes, need_res)) {
                         return error.InflightBodyBudgetExceeded;
                     }
-                    reserved += n;
+                    reserved += need_res;
                 }
             }
         }
