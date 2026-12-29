@@ -204,8 +204,10 @@ __device__ __forceinline__ void moe_combine_impl(
             constexpr float kLog2E = 1.4426950408889634f;
             const float sg = 1.0f / (1.0f + hw_exp2_f32(-sg_sum * kLog2E));
             for (uint32_t p = tid; p < nv4; p += 256u) {
+                uint4 sv = sh_pre;
+                if (p != tid) sv = sh4[p];
                 float acc[8];
-                combine_u4_chunk_sv<IsEP>((p == tid) ? sh_pre : sh4[p], rt4, s_rw, s_owned, K, nv4, p, sg, acc);
+                combine_u4_chunk_sv<IsEP>(sv, rt4, s_rw, s_owned, K, nv4, p, sg, acc);
                 out4[p] = make_uint4(
                     hix2_pack_h2_bits(acc[0], acc[1]),
                     hix2_pack_h2_bits(acc[2], acc[3]),
