@@ -264,11 +264,12 @@ pub const PromptHints = struct {
     requires_vision: bool = false,
 };
 
-/// Conservative token budget added per image item when estimating prompt size
-/// for `max_seq_len` compatibility and PD threshold decisions.
+/// Conservative token budgets added per image/video item when estimating prompt
+/// size for `max_seq_len` compatibility and PD threshold decisions.
 pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_024;
+pub const ESTIMATED_TOKENS_PER_VIDEO: u64 = 4_096;
 
-fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool, image_count: *u64) void {
+fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool, media_tokens: *u64) void {
     switch (val) {
         .string => |s| {
             text_bytes.* +|= s.len;
@@ -277,11 +278,12 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
         },
         .array => |arr| {
             for (arr.items) |item| {
-                updatePrefixHashAndBytes(item, hasher, text_bytes, requires_vision, image_count);
+                updatePrefixHashAndBytes(item, hasher, text_bytes, requires_vision, media_tokens);
             }
         },
         .object => |obj| {
             var is_image = false;
+            var is_video = false;
             if (obj.get("type")) |tv| {
                 if (tv == .string) {
                     if (std.mem.eql(u8, tv.string, "image_url") or
@@ -289,30 +291,41 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
                         std.mem.eql(u8, tv.string, "image"))
                     {
                         is_image = true;
+                    } else if (std.mem.eql(u8, tv.string, "video_url") or
+                        std.mem.eql(u8, tv.string, "input_video") or
+                        std.mem.eql(u8, tv.string, "video"))
+                    {
+                        is_video = true;
                     }
                 }
             }
             if (obj.get("image_url") != null or obj.get("image") != null) {
                 is_image = true;
             }
-            if (is_image) {
+            if (obj.get("video_url") != null or obj.get("video") != null) {
+                is_video = true;
+            }
+            if (is_video) {
                 requires_vision.* = true;
-                image_count.* +|= 1;
+                media_tokens.* +|= ESTIMATED_TOKENS_PER_VIDEO;
+            } else if (is_image) {
+                requires_vision.* = true;
+                media_tokens.* +|= ESTIMATED_TOKENS_PER_IMAGE;
             }
             if (obj.get("text")) |txt| {
-                updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision, image_count);
+                updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision, media_tokens);
             }
             if (obj.get("content")) |cnt| {
-                updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision, image_count);
+                updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision, media_tokens);
             }
             if (obj.get("reasoning_content")) |rc| {
-                updatePrefixHashAndBytes(rc, hasher, text_bytes, requires_vision, image_count);
+                updatePrefixHashAndBytes(rc, hasher, text_bytes, requires_vision, media_tokens);
             }
             if (obj.get("reasoning")) |rn| {
-                updatePrefixHashAndBytes(rn, hasher, text_bytes, requires_vision, image_count);
+                updatePrefixHashAndBytes(rn, hasher, text_bytes, requires_vision, media_tokens);
             }
             if (obj.get("thinking")) |th| {
-                updatePrefixHashAndBytes(th, hasher, text_bytes, requires_vision, image_count);
+                updatePrefixHashAndBytes(th, hasher, text_bytes, requires_vision, media_tokens);
             }
             if (obj.get("tool_calls")) |tc| {
                 text_bytes.* +|= jsonValueByteLen(tc);
@@ -395,19 +408,19 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     }
 
     var text_bytes: u64 = 0;
-    var image_count: u64 = 0;
+    var media_tokens: u64 = 0;
     var hasher = std.hash.Wyhash.init(0);
     var saw_prefix_content = false;
 
     if (root.get("system")) |sys| {
         saw_prefix_content = true;
         hasher.update("sys:");
-        updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision, &image_count);
+        updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
     }
     if (root.get("instructions")) |inst| {
         saw_prefix_content = true;
         hasher.update("inst:");
-        updatePrefixHashAndBytes(inst, &hasher, &text_bytes, &hints.requires_vision, &image_count);
+        updatePrefixHashAndBytes(inst, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
     }
     if (root.get("tools")) |tools| {
         text_bytes +|= jsonValueByteLen(tools);
@@ -431,22 +444,22 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
             // Hash first message for stable multi-turn prefix affinity while
             // estimating tokens across all messages.
             hasher.update("msg0:");
-            updatePrefixHashAndBytes(msgs.array.items[0], &hasher, &text_bytes, &hints.requires_vision, &image_count);
+            updatePrefixHashAndBytes(msgs.array.items[0], &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
             var dummy_hasher = std.hash.Wyhash.init(0);
             for (msgs.array.items[1..]) |m| {
-                updatePrefixHashAndBytes(m, &dummy_hasher, &text_bytes, &hints.requires_vision, &image_count);
+                updatePrefixHashAndBytes(m, &dummy_hasher, &text_bytes, &hints.requires_vision, &media_tokens);
             }
         }
     }
     if (root.get("prompt")) |pr| {
         saw_prefix_content = true;
         hasher.update("prm:");
-        updatePrefixHashAndBytes(pr, &hasher, &text_bytes, &hints.requires_vision, &image_count);
+        updatePrefixHashAndBytes(pr, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
     }
     if (root.get("input")) |inp| {
         saw_prefix_content = true;
         hasher.update("inp:");
-        updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision, &image_count);
+        updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
     }
 
     if (saw_prefix_content) {
@@ -464,7 +477,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         @max(@as(u64, 1), (text_bytes + 3) / 4)
     else
         @max(@as(u64, 1), (body.len + 3) / 4);
-    hints.estimated_prompt_tokens = base_tokens +| (image_count *| ESTIMATED_TOKENS_PER_IMAGE);
+    hints.estimated_prompt_tokens = base_tokens +| media_tokens;
     return hints;
 }
 
@@ -671,6 +684,21 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     );
     try std.testing.expect(two_img.requires_vision);
     try std.testing.expect(two_img.estimated_prompt_tokens >= 2 * ESTIMATED_TOKENS_PER_IMAGE);
+
+    const video_req = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"describe\"},{\"type\":\"video_url\",\"video_url\":{\"url\":\"https://a.example/clip.mp4\"}}]}]}",
+    );
+    try std.testing.expect(video_req.requires_vision);
+    try std.testing.expect(video_req.estimated_prompt_tokens >= ESTIMATED_TOKENS_PER_VIDEO);
+    try std.testing.expect(video_req.estimated_prompt_tokens < 2 * ESTIMATED_TOKENS_PER_VIDEO);
+
+    const video_key_req = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"video\":\"data:video/mp4;base64,AA==\"}]}]}",
+    );
+    try std.testing.expect(video_key_req.requires_vision);
+    try std.testing.expect(video_key_req.estimated_prompt_tokens >= ESTIMATED_TOKENS_PER_VIDEO);
 
     const ok_resp = try buildJsonOkResponse(alloc, "{\"status\":\"ok\"}");
     defer alloc.free(ok_resp);
