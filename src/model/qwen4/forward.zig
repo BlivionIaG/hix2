@@ -3189,16 +3189,25 @@ fn submitRoutedMoeHi2V7Grouped(
             return;
         }
     }
-    // Deduplicate w13 FWHT+int8 quant (8x less work & DRAM traffic!) on Metal when all routed
+    // Deduplicate w13 FWHT+int8 quant (8x less work & DRAM traffic!) when all local routed
     // experts share the same col_seed and rot_in with no inv_col_scale.
     const can_dedup_w13: bool = blk: {
-        if (!rk.k.is_metal or top_k <= 1 or pairs % top_k != 0 or n_exp == 0) break :blk false;
-        const seed0 = e13_list[0].col_seed;
-        const rot0 = e13_list[0].rot_in;
+        if (top_k <= 1 or pairs % top_k != 0 or n_exp == 0 or e13_list.len == 0) break :blk false;
+        var have_ref = false;
+        var seed0: u32 = 0;
+        var rot0: u32 = 0;
         for (e13_list) |m13| {
-            if (m13.col_seed != seed0 or m13.rot_in != rot0 or m13.inv_col_scale_va != 0) break :blk false;
+            if (m13.desc_va == 0) continue;
+            if (m13.inv_col_scale_va != 0) break :blk false;
+            if (!have_ref) {
+                seed0 = m13.col_seed;
+                rot0 = m13.rot_in;
+                have_ref = true;
+            } else if (m13.col_seed != seed0 or m13.rot_in != rot0) {
+                break :blk false;
+            }
         }
-        break :blk true;
+        break :blk have_ref;
     };
     const w13_dedup_flag: u32 = if (can_dedup_w13) abi.HIX2_HI2V7_X_DEDUP_BIT else 0;
 
