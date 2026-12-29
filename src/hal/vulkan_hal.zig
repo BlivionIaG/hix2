@@ -194,6 +194,7 @@ pub const VK_EXT_COOPERATIVE_MATRIX: [:0]const u8 = "VK_KHR_cooperative_matrix";
 pub const VK_EXT_TIMELINE_SEMAPHORE: [:0]const u8 = "VK_KHR_timeline_semaphore";
 pub const VK_EXT_MAINTENANCE_4: [:0]const u8 = "VK_KHR_maintenance4";
 pub const VK_EXT_PORTABILITY_ENUMERATION: [:0]const u8 = "VK_KHR_portability_enumeration";
+pub const VK_EXT_PORTABILITY_SUBSET: [:0]const u8 = "VK_KHR_portability_subset";
 
 pub fn vkMakeApiVersion(variant: u32, major: u32, minor: u32, patch: u32) u32 {
     return (variant << 29) | (major << 22) | (minor << 12) | patch;
@@ -1024,6 +1025,7 @@ pub fn findMemoryTypeIndex(
     type_bits: u32,
     preferred: VkMemoryPropertyFlags,
     fallback: VkMemoryPropertyFlags,
+    allow_any: bool,
 ) ?u32 {
     const count = @min(mem_props.memoryTypeCount, @as(u32, VK_MAX_MEMORY_TYPES));
     for (0..count) |i| {
@@ -1038,26 +1040,31 @@ pub fn findMemoryTypeIndex(
             return @intCast(i);
         }
     }
-    for (0..count) |i| {
-        const bit = @as(u32, 1) << @intCast(i);
-        if ((type_bits & bit) != 0) return @intCast(i);
+    if (allow_any) {
+        for (0..count) |i| {
+            const bit = @as(u32, 1) << @intCast(i);
+            if ((type_bits & bit) != 0) return @intCast(i);
+        }
     }
     return null;
 }
 
-pub fn memPropertyTargets(kind: hal.MemKind) struct { preferred: VkMemoryPropertyFlags, fallback: VkMemoryPropertyFlags } {
+pub fn memPropertyTargets(kind: hal.MemKind) struct { preferred: VkMemoryPropertyFlags, fallback: VkMemoryPropertyFlags, allow_any: bool } {
     return switch (kind) {
         .device_cached, .device_uncached => .{
             .preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             .fallback = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            .allow_any = true,
         },
         .host_pinned, .host_gpu_cached => .{
             .preferred = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
             .fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            .allow_any = false,
         },
         .host_vram_bar => .{
             .preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             .fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            .allow_any = false,
         },
     };
 }
@@ -1359,6 +1366,8 @@ const PipelineEntry = struct {
     name: []u8,
 };
 
+const TRANSFER_CMD_RING: usize = 4;
+
 const DeviceState = struct {
     active: bool = false,
     phys: VkPhysicalDevice = null,
@@ -1369,7 +1378,11 @@ const DeviceState = struct {
     compute_queue: VkQueue = null,
     transfer_queue: VkQueue = null,
     transfer_pool: VkCommandPool = VK_NULL_HANDLE,
-    transfer_cmd: VkCommandBuffer = null,
+    transfer_cmds: [TRANSFER_CMD_RING]VkCommandBuffer = @splat(null),
+    transfer_vals: [TRANSFER_CMD_RING]u64 = @splat(0),
+    transfer_timeline: VkSemaphore = VK_NULL_HANDLE,
+    transfer_next_slot: usize = 0,
+    transfer_next_val: u64 = 1,
     pipeline_cache: VkPipelineCache = VK_NULL_HANDLE,
     push_constant_size: u32 = DEFAULT_PUSH_CONSTANT_BYTES,
     allocs: std.ArrayList(AllocEntry) = .empty,
@@ -1630,7 +1643,7 @@ pub const VulkanHal = struct {
         }
 
         // Build enabled extension list (only request non-core extensions).
-        var enabled_exts: [8][*:0]const u8 = undefined;
+        var enabled_exts: [9][*:0]const u8 = undefined;
         var ext_n: u32 = 0;
         if (!is_vk12) {
             if (hasExtension(ext_slice, VK_EXT_BUFFER_DEVICE_ADDRESS)) {
@@ -1662,6 +1675,10 @@ pub const VulkanHal = struct {
         }
         if (caps.has_cooperative_matrix) {
             enabled_exts[ext_n] = VK_EXT_COOPERATIVE_MATRIX.ptr;
+            ext_n += 1;
+        }
+        if (hasExtension(ext_slice, VK_EXT_PORTABILITY_SUBSET)) {
+            enabled_exts[ext_n] = VK_EXT_PORTABILITY_SUBSET.ptr;
             ext_n += 1;
         }
 
@@ -1772,11 +1789,21 @@ pub const VulkanHal = struct {
         const cb_ai: VkCommandBufferAllocateInfo = .{
             .commandPool = xfer_pool,
             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
+            .commandBufferCount = TRANSFER_CMD_RING,
         };
-        var xfer_cmd: VkCommandBuffer = null;
-        const cres = dapi.allocate_command_buffers(dev, &cb_ai, @ptrCast(&xfer_cmd));
+        var xfer_cmds: [TRANSFER_CMD_RING]VkCommandBuffer = @splat(null);
+        const cres = dapi.allocate_command_buffers(dev, &cb_ai, &xfer_cmds);
         if (cres != VK_SUCCESS) return mapVkErr(cres);
+
+        const ts_type_ci: VkSemaphoreTypeCreateInfo = .{
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = 0,
+        };
+        const ts_ci: VkSemaphoreCreateInfo = .{ .pNext = &ts_type_ci };
+        var xfer_timeline: VkSemaphore = VK_NULL_HANDLE;
+        const tres = dapi.create_semaphore(dev, &ts_ci, null, &xfer_timeline);
+        if (tres != VK_SUCCESS) return mapVkErr(tres);
+        errdefer dapi.destroy_semaphore(dev, xfer_timeline, null);
 
         // Load disk-persisted VkPipelineCache (best-effort; ignores missing/stale cache).
         var initial_cache: ?[]u8 = null;
@@ -1813,7 +1840,8 @@ pub const VulkanHal = struct {
             .compute_queue = comp_q,
             .transfer_queue = xfer_q,
             .transfer_pool = xfer_pool,
-            .transfer_cmd = xfer_cmd,
+            .transfer_cmds = xfer_cmds,
+            .transfer_timeline = xfer_timeline,
             .pipeline_cache = pcache,
             .push_constant_size = @min(caps.max_push_constants_size, @as(u32, 256)),
         };
@@ -1893,7 +1921,7 @@ pub const VulkanHal = struct {
         for (0..want_count) |slot| {
             const pick_idx: usize = if (gpu_indices.len == 0) slot else gpu_indices[slot];
             if (pick_idx >= phys_count) return error.InvalidGpu;
-            const phys = if (gpu_indices.len == 0) ranked[pick_idx].phys else phys_list[pick_idx];
+            const phys = ranked[pick_idx].phys;
             try self.probeAndCreateDevice(@intCast(slot), phys);
             topo.gpus[slot] = self.buildGpuInfo(@intCast(slot));
             topo.num_gpus += 1;
@@ -1963,6 +1991,7 @@ pub const VulkanHal = struct {
             }
             ds.allocs.deinit(self.allocator);
             if (ds.pipeline_cache != VK_NULL_HANDLE) ds.api.destroy_pipeline_cache(ds.dev, ds.pipeline_cache, null);
+            if (ds.transfer_timeline != VK_NULL_HANDLE) ds.api.destroy_semaphore(ds.dev, ds.transfer_timeline, null);
             if (ds.transfer_pool != VK_NULL_HANDLE) ds.api.destroy_command_pool(ds.dev, ds.transfer_pool, null);
             ds.api.destroy_device(ds.dev, null);
             ds.active = false;
@@ -1977,13 +2006,18 @@ pub const VulkanHal = struct {
 
     fn allocBufferRaw(ds: *DeviceState, bytes: usize, kind: hal.MemKind) hal.Error!AllocEntry {
         const size: VkDeviceSize = @max(@as(u64, bytes), 16);
+        const qf_pair = [_]u32{ ds.caps.compute_queue_family, ds.caps.transfer_queue_family };
+        const use_concurrent = ds.caps.has_dedicated_transfer_queue and
+            ds.caps.compute_queue_family != ds.caps.transfer_queue_family;
         const bci: VkBufferCreateInfo = .{
             .size = size,
             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .sharingMode = if (use_concurrent) VK_SHARING_MODE_CONCURRENT else VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = if (use_concurrent) 2 else 0,
+            .pQueueFamilyIndices = if (use_concurrent) &qf_pair else null,
         };
         var buffer: VkBuffer = VK_NULL_HANDLE;
         const bres = ds.api.create_buffer(ds.dev, &bci, null, &buffer);
@@ -1993,7 +2027,7 @@ pub const VulkanHal = struct {
         var reqs: VkMemoryRequirements = undefined;
         ds.api.get_buffer_memory_requirements(ds.dev, buffer, &reqs);
         const targets = memPropertyTargets(kind);
-        const mem_idx = findMemoryTypeIndex(&ds.mem_props, reqs.memoryTypeBits, targets.preferred, targets.fallback) orelse return error.OutOfMemory;
+        const mem_idx = findMemoryTypeIndex(&ds.mem_props, reqs.memoryTypeBits, targets.preferred, targets.fallback, targets.allow_any) orelse return error.OutOfMemory;
 
         const flags_info: VkMemoryAllocateFlagsInfo = .{
             .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
@@ -2523,6 +2557,25 @@ pub const VulkanHal = struct {
         return done;
     }
 
+    fn acquireTransferCmd(ds: *DeviceState) hal.Error!struct { cmd: VkCommandBuffer, slot: usize, val: u64 } {
+        const slot = ds.transfer_next_slot % TRANSFER_CMD_RING;
+        const prev_val = ds.transfer_vals[slot];
+        if (prev_val > 0) {
+            const wi: VkSemaphoreWaitInfo = .{
+                .semaphoreCount = 1,
+                .pSemaphores = @ptrCast(&ds.transfer_timeline),
+                .pValues = @ptrCast(&prev_val),
+            };
+            const wres = ds.api.wait_semaphores(ds.dev, &wi, hal.DEFAULT_WAIT_TIMEOUT_NS);
+            if (wres != VK_SUCCESS) return mapVkErr(wres);
+            ds.transfer_vals[slot] = 0;
+        }
+        const cmd = ds.transfer_cmds[slot];
+        const rres = ds.api.reset_command_buffer(cmd, 0);
+        if (rres != VK_SUCCESS) return mapVkErr(rres);
+        return .{ .cmd = cmd, .slot = slot, .val = ds.transfer_next_val };
+    }
+
     fn submitCopyListInternal(
         self: *VulkanHal,
         dev: u32,
@@ -2549,16 +2602,15 @@ pub const VulkanHal = struct {
             regions[i] = .{ .srcOffset = s.offset, .dstOffset = d.offset, .size = seg.nbytes };
         }
 
-        const rres = ds.api.reset_command_buffer(ds.transfer_cmd, 0);
-        if (rres != VK_SUCCESS) return mapVkErr(rres);
+        const xfer = try acquireTransferCmd(ds);
         const bi: VkCommandBufferBeginInfo = .{ .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        const bres = ds.api.begin_command_buffer(ds.transfer_cmd, &bi);
+        const bres = ds.api.begin_command_buffer(xfer.cmd, &bi);
         if (bres != VK_SUCCESS) return mapVkErr(bres);
 
         for (0..segs.len) |i| {
-            ds.api.cmd_copy_buffer(ds.transfer_cmd, src_bufs[i], dst_bufs[i], 1, @ptrCast(&regions[i]));
+            ds.api.cmd_copy_buffer(xfer.cmd, src_bufs[i], dst_bufs[i], 1, @ptrCast(&regions[i]));
         }
-        const eres = ds.api.end_command_buffer(ds.transfer_cmd);
+        const eres = ds.api.end_command_buffer(xfer.cmd);
         if (eres != VK_SUCCESS) return mapVkErr(eres);
 
         const wait_sems = self.allocator.alloc(VkSemaphore, wait_sigs.len) catch return error.OutOfMemory;
@@ -2580,23 +2632,25 @@ pub const VulkanHal = struct {
             }
         }
 
-        var sig_sem: VkSemaphore = VK_NULL_HANDLE;
-        var sig_val: u64 = 0;
-        var sig_count: u32 = 0;
+        var sig_sems: [2]VkSemaphore = undefined;
+        var sig_vals: [2]u64 = undefined;
+        sig_sems[0] = ds.transfer_timeline;
+        sig_vals[0] = xfer.val;
+        var sig_count: u32 = 1;
+        var done_box_opt: ?*SignalBox = null;
         if (done_sig) |ds_ptr| {
             const box = signalBox(ds_ptr) orelse return error.InvalidGpu;
-            box.target += 1;
-            box.host_state = 1;
-            sig_sem = box.sem;
-            sig_val = box.target;
-            sig_count = 1;
+            done_box_opt = box;
+            sig_sems[1] = box.sem;
+            sig_vals[1] = box.target + 1;
+            sig_count = 2;
         }
 
         const ts_si: VkTimelineSemaphoreSubmitInfo = .{
             .waitSemaphoreValueCount = @intCast(wn),
             .pWaitSemaphoreValues = if (wn > 0) wait_vals.ptr else null,
             .signalSemaphoreValueCount = sig_count,
-            .pSignalSemaphoreValues = if (sig_count > 0) @ptrCast(&sig_val) else null,
+            .pSignalSemaphoreValues = &sig_vals,
         };
         const si: VkSubmitInfo = .{
             .pNext = &ts_si,
@@ -2604,12 +2658,19 @@ pub const VulkanHal = struct {
             .pWaitSemaphores = if (wn > 0) wait_sems.ptr else null,
             .pWaitDstStageMask = if (wn > 0) wait_stages.ptr else null,
             .commandBufferCount = 1,
-            .pCommandBuffers = @ptrCast(&ds.transfer_cmd),
+            .pCommandBuffers = @ptrCast(&xfer.cmd),
             .signalSemaphoreCount = sig_count,
-            .pSignalSemaphores = if (sig_count > 0) @ptrCast(&sig_sem) else null,
+            .pSignalSemaphores = &sig_sems,
         };
         const sres = ds.api.queue_submit(ds.transfer_queue, 1, @ptrCast(&si), VK_NULL_HANDLE);
         if (sres != VK_SUCCESS) return mapVkErr(sres);
+        if (done_box_opt) |box| {
+            box.target += 1;
+            box.host_state = 1;
+        }
+        ds.transfer_vals[xfer.slot] = xfer.val;
+        ds.transfer_next_val += 1;
+        ds.transfer_next_slot +%= 1;
     }
 
     fn submitCopyAsync(
@@ -2655,28 +2716,38 @@ pub const VulkanHal = struct {
         if (to_device) @memcpy(shp[0..slice.len], slice);
 
         const target = resolveVaRange(ds.allocs.items, buf.va + offset, slice.len) orelse return error.InvalidGpu;
-        const rres = ds.api.reset_command_buffer(ds.transfer_cmd, 0);
-        if (rres != VK_SUCCESS) return mapVkErr(rres);
+        const xfer = try acquireTransferCmd(ds);
         const bi: VkCommandBufferBeginInfo = .{ .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        if (ds.api.begin_command_buffer(ds.transfer_cmd, &bi) != VK_SUCCESS) return error.HipError;
+        if (ds.api.begin_command_buffer(xfer.cmd, &bi) != VK_SUCCESS) return error.HipError;
         const region: VkBufferCopy = if (to_device)
             .{ .srcOffset = 0, .dstOffset = target.offset, .size = slice.len }
         else
             .{ .srcOffset = target.offset, .dstOffset = 0, .size = slice.len };
         if (to_device) {
-            ds.api.cmd_copy_buffer(ds.transfer_cmd, stage.buffer, target.buffer, 1, @ptrCast(&region));
+            ds.api.cmd_copy_buffer(xfer.cmd, stage.buffer, target.buffer, 1, @ptrCast(&region));
         } else {
-            ds.api.cmd_copy_buffer(ds.transfer_cmd, target.buffer, stage.buffer, 1, @ptrCast(&region));
+            ds.api.cmd_copy_buffer(xfer.cmd, target.buffer, stage.buffer, 1, @ptrCast(&region));
         }
-        if (ds.api.end_command_buffer(ds.transfer_cmd) != VK_SUCCESS) return error.HipError;
+        if (ds.api.end_command_buffer(xfer.cmd) != VK_SUCCESS) return error.HipError;
+        const ts_si: VkTimelineSemaphoreSubmitInfo = .{
+            .signalSemaphoreValueCount = 1,
+            .pSignalSemaphoreValues = @ptrCast(&xfer.val),
+        };
         const si: VkSubmitInfo = .{
+            .pNext = &ts_si,
             .commandBufferCount = 1,
-            .pCommandBuffers = @ptrCast(&ds.transfer_cmd),
+            .pCommandBuffers = @ptrCast(&xfer.cmd),
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = @ptrCast(&ds.transfer_timeline),
         };
         const sres = ds.api.queue_submit(ds.transfer_queue, 1, @ptrCast(&si), VK_NULL_HANDLE);
         if (sres != VK_SUCCESS) return mapVkErr(sres);
+        ds.transfer_vals[xfer.slot] = xfer.val;
+        ds.transfer_next_val += 1;
+        ds.transfer_next_slot +%= 1;
         const wres = ds.api.queue_wait_idle(ds.transfer_queue);
         if (wres != VK_SUCCESS) return mapVkErr(wres);
+        ds.transfer_vals[xfer.slot] = 0;
         if (!to_device) @memcpy(slice, shp[0..slice.len]);
     }
 
@@ -2949,10 +3020,16 @@ test "canForceWave32, memory selection, and device ranking" {
     mp.memoryHeaps[1] = .{ .size = 64 * 1024 * 1024 * 1024, .flags = 0 };
 
     const dev_t = memPropertyTargets(.device_cached);
-    try std.testing.expectEqual(@as(?u32, 0), findMemoryTypeIndex(&mp, 0b111, dev_t.preferred, dev_t.fallback));
+    try std.testing.expectEqual(@as(?u32, 0), findMemoryTypeIndex(&mp, 0b111, dev_t.preferred, dev_t.fallback, dev_t.allow_any));
     const host_t = memPropertyTargets(.host_pinned);
-    try std.testing.expectEqual(@as(?u32, 2), findMemoryTypeIndex(&mp, 0b111, host_t.preferred, host_t.fallback));
-    try std.testing.expectEqual(@as(?u32, 1), findMemoryTypeIndex(&mp, 0b011, host_t.preferred, host_t.fallback));
+    try std.testing.expectEqual(@as(?u32, 2), findMemoryTypeIndex(&mp, 0b111, host_t.preferred, host_t.fallback, host_t.allow_any));
+    try std.testing.expectEqual(@as(?u32, 1), findMemoryTypeIndex(&mp, 0b011, host_t.preferred, host_t.fallback, host_t.allow_any));
+    try std.testing.expectEqual(@as(?u32, null), findMemoryTypeIndex(&mp, 0b001, host_t.preferred, host_t.fallback, host_t.allow_any));
+    // Non-coherent HOST_VISIBLE memory must be rejected for host-mapped allocations.
+    var nc_mp: VkPhysicalDeviceMemoryProperties = std.mem.zeroes(VkPhysicalDeviceMemoryProperties);
+    nc_mp.memoryTypeCount = 1;
+    nc_mp.memoryTypes[0] = .{ .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, .heapIndex = 0 };
+    try std.testing.expectEqual(@as(?u32, null), findMemoryTypeIndex(&nc_mp, 0b1, host_t.preferred, host_t.fallback, host_t.allow_any));
     try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024 * 1024), deviceLocalHeapBytes(&mp));
 }
 
