@@ -71,7 +71,7 @@ All execution paths submit work through the `DeviceHAL` interface in `src/hal/ha
 | HIP Thin (`--backend hip`) | `dlopen("libamdhip64.so")` on glibc | Profiler/debugger compatibility only (`rocprofv3` / `rocgdb`); not a production serving backend and omitted from static musl/distroless builds. |
 | CPU SIMD (`--backend cpu`) | Linux and macOS hosts | GPU-free serving, tests, and benchmarks with separate AVX2, AVX-512, and NEON entry points. |
 
-Additional generators use the same HAL boundary: `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` as a reference pipeline with placeholder text embedding and PCM synthesis, while `minimax_h3` video generation with `hw_encode` runs through `hix2 video`.
+Additional generators currently run as CPU reference paths rather than through `DeviceHAL`: `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` with placeholder text embedding and PCM synthesis, while `minimax_h3` video generation with `hw_encode` runs through `hix2 video`.
 
 ## 3. Memory, weights, and caches
 
