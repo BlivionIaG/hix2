@@ -1642,7 +1642,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util)
     else
         0;
-    const q4_explicit_offload: bool = (c.moe_offload_pct != null and c.moe_offload_pct.? < 100);
+    const q4_explicit_offload: bool = ((c.moe_offload_pct orelse 0) > 0);
     const q4_rdna1_tp2_offload_2k: bool = q4_is_rdna1 and c.tp_world == 2 and q4_chunk_env == 0 and
         pack_info.offloaded_weights_bytes < pack_info.full_weights_bytes and c.no_vision;
     const q4_rdna3_tp1_1536_eligible: bool = q4_has_wmma_i8 and c.tp_world == 1 and q4_chunk_env == 0 and
@@ -1886,7 +1886,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         c.max_active_seqs,
     );
     const init_fixed_overflow: u64 = if (q4_init_stream) |ss| ss.vram_bytes +| q4_non_kv_est else q4_est_full.per_slot_bytes;
-    const init_raw_fixed_ovh = @max(q4_est_full.scratch_bytes, q4_target_scratch) +| init_fixed_overflow;
+    const q4_init_target_scratch: u64 = q4_base_scratch + @as(u64, q4_target_chunk) * q4_per_tok_scratch;
+    const init_raw_fixed_ovh = @max(q4_est_full.scratch_bytes, q4_init_target_scratch) +| init_fixed_overflow;
     const min_moe_pool: u64 = @max(@as(u64, 512 * 1024 * 1024), min_moe_pool_bytes);
     const probe_wait_full = if (c.host_embed_opt == @as(?bool, true))
         (q4_est_full.weights_bytes -| pack_info.embed_bytes) +| init_raw_fixed_ovh
