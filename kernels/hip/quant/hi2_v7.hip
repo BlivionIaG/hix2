@@ -3897,7 +3897,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
             uint4 sA[2][2][64];     // 4 KiB (BK=32 = 2 kt-tiles/stage)
             uint4 sB[2][2][8][16];  // 8 KiB
         } ab;
-        float s_ur[32][128];        // 16 KiB (reused after K-loop for lockstep FusedUnrot128)
+        float s_ur[FusedUnrot128 ? 32 : 1][128]; // 16 KiB only when FusedUnrot128; 12.25 KiB for w13
     } smem;
     auto& sA = smem.ab.sA;
     auto& sB = smem.ab.sB;
@@ -3956,12 +3956,37 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
         decode_b_stage_typed(0, wm, kind);
         __syncthreads();
         uint32_t buf = 0u;
+        const bool b_in_nrt = (rt < n_rt);
+        const bool is_c10_hi = (n_words > 32u && 32u + lane < n_words);
         #pragma unroll 1
         for (uint32_t p = 0u; p + 1u < n_kt_pairs; ++p) {
             const uint32_t nxt = buf ^ 1u;
             const uint32_t kt_n = (p + 1u) << 1;
-            if (tid < 128u && kt_n + a_ld_kk < n_kt) sA[nxt][a_ld_kk][a_ld_m] = a_ld_ptr[kt_n + a_ld_kk];
-            decode_b_stage_typed(nxt, kt_n + wm, kind);
+            const uint32_t kt_b = kt_n + wm;
+
+            // 1. Issue global prefetches for stage (p+1) into registers BEFORE WMMAs.
+            uint4 pa = make_uint4(0u, 0u, 0u, 0u);
+            const bool do_a = (tid < 128u && kt_n + a_ld_kk < n_kt);
+            if (do_a) pa = a_ld_ptr[kt_n + a_ld_kk];
+
+            uint32_t pw_lo = 0u, pw_hi = 0u;
+            uint4 pb_p8 = make_uint4(0u, 0u, 0u, 0u);
+            const bool do_b = (b_in_nrt && kt_b < n_kt);
+            if (do_b) {
+                if (kind == 0) {
+                    const v7_i32x4 f = v7_load_plain8_wmma_b(codes, is_soa, aligned_aos, kt_b, rt, n_rt, l16);
+                    pb_p8 = make_uint4((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3]);
+                } else if (kind == 1) {
+                    pw_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_b, rt, n_rt, lane);
+                    if (is_c10_hi) {
+                        pw_hi = hix2_kir::kir_load_u32_nt_view(codes + (is_soa ? (static_cast<size_t>(kt_b) * n_words + 32u + lane) * n_rt + rt : (static_cast<size_t>(kt_b) * n_rt + rt) * n_words + 32u + lane), view, use_slc);
+                    }
+                } else if (kind == 2) {
+                    pw_lo = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt_b, rt, n_rt, lane);
+                }
+            }
+
+            // 2. Overlap ALL 4 WMMAs on `buf` with in-flight global loads of stage `nxt`!
             #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const uint4 bv = sB[buf][kk][wn][l16];
@@ -3970,6 +3995,21 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
                 const v7_i32x4 bf = v7_i32x4{(int)bv.x, (int)bv.y, (int)bv.z, (int)bv.w};
                 acc0 = v7_wmma_i32_s8(v7_i32x4{(int)a0.x, (int)a0.y, (int)a0.z, (int)a0.w}, bf, acc0);
                 acc1 = v7_wmma_i32_s8(v7_i32x4{(int)a1.x, (int)a1.y, (int)a1.z, (int)a1.w}, bf, acc1);
+            }
+
+            // 3. Decode prefetched B registers and write sA[nxt]/sB[nxt].
+            if (do_a) sA[nxt][a_ld_kk][a_ld_m] = pa;
+            if (do_b) {
+                uint4 bv = pb_p8;
+                if (kind != 0) {
+                    uint32_t q03 = 0u, q47 = 0u;
+                    if (kind == 1) v7_decode_v6_tri_from_w(cid, lane, pw_lo, pw_hi, q03, q47);
+                    else if (kind == 2) v7_decode_v6_p3sum_from_w(cid, lane, pw_lo, q03, q47);
+                    else v7_decode_tile_pair(desc, codes, view, is_soa, aligned_aos, use_slc, cid, kt_b, rt, n_rt, lane >> 1, lane & 1u, lane, q03, q47);
+                    const v7_i32x4 f = v7_pair_to_wmma_b(q03, q47, l16);
+                    bv = make_uint4((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3]);
+                }
+                if (lane < 16u) sB[nxt][wm][wn][l16] = bv;
             }
             __syncthreads();
             buf = nxt;
