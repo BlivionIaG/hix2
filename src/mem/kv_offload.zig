@@ -725,6 +725,11 @@ pub const KvtcBlockHeader = extern struct {
         pca_residual = 3,
     };
 
+    fn isValidQuantScaleF16(bits: u16) bool {
+        const scale: f16 = @bitCast(bits);
+        return std.math.isFinite(scale) and scale != 0.0;
+    }
+
     pub fn initHeader(
         page_id: u32,
         transform: TransformKind,
@@ -732,12 +737,21 @@ pub const KvtcBlockHeader = extern struct {
         compressed_bytes: u32,
         retained_coeffs: u16,
         lossless_residual: bool,
+        scale_f16_bits: u16,
         payload: ?[]const u8,
     ) !KvtcBlockHeader {
         if (raw_bytes == 0 or compressed_bytes == 0) return error.InvalidArgs;
         var flags: u8 = 0;
         if (lossless_residual) flags |= KVTC_FLAG_LOSSLESS_RESIDUAL;
-        if (transform == .hadamard_int8) flags |= KVTC_FLAG_QUANT_SCALED;
+        var stored_scale: u16 = 0;
+        if (transform == .hadamard_int8) {
+            if (!isValidQuantScaleF16(scale_f16_bits)) return error.InvalidQuantScale;
+            flags |= KVTC_FLAG_QUANT_SCALED;
+            stored_scale = scale_f16_bits;
+        } else if (scale_f16_bits != 0) {
+            if (!isValidQuantScaleF16(scale_f16_bits)) return error.InvalidQuantScale;
+            stored_scale = scale_f16_bits;
+        }
         var crc: u32 = 0;
         if (payload) |p| {
             crc = std.hash.Crc32.hash(p);
@@ -752,6 +766,7 @@ pub const KvtcBlockHeader = extern struct {
             .retained_coeffs = retained_coeffs,
             .page_id = page_id,
             .crc32 = crc,
+            .scale_f16_bits = stored_scale,
         };
     }
 
@@ -760,6 +775,9 @@ pub const KvtcBlockHeader = extern struct {
         if (self.transform > @intFromEnum(TransformKind.pca_residual)) return error.InvalidHeader;
         if (self.raw_bytes == 0 or self.compressed_bytes == 0) return error.InvalidArgs;
         if (self.block_tokens != KvPagerMod.BLOCK_SIZE) return error.InvalidArgs;
+        if ((self.flags & KVTC_FLAG_QUANT_SCALED) != 0 and !isValidQuantScaleF16(self.scale_f16_bits)) {
+            return error.InvalidQuantScale;
+        }
     }
 
     pub fn hasLosslessResidual(self: KvtcBlockHeader) bool {

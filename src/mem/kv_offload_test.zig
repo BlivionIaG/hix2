@@ -735,13 +735,26 @@ test "Wave F4 TidalDecode refresh cadence and KVTC transform-coded header" {
     // KVTC header layout, CRC32 check, and compression stats.
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(kv_offload.KvtcBlockHeader));
     const payload = "kvtc-transform-coded-cold-slab";
-    var hdr = try kv_offload.KvtcBlockHeader.initHeader(17, .hadamard_int8, 4096, 1024, 32, true, payload);
+    const scale_bits: u16 = @bitCast(@as(f16, 0.25));
+    var hdr = try kv_offload.KvtcBlockHeader.initHeader(17, .hadamard_int8, 4096, 1024, 32, true, scale_bits, payload);
     try hdr.validate();
+    try std.testing.expectEqual(scale_bits, hdr.scale_f16_bits);
     try std.testing.expect(hdr.hasLosslessResidual());
     try std.testing.expectEqual(@as(u32, 3072), hdr.bytesSaved());
     try std.testing.expectEqual(@as(u32, 400), hdr.compressionRatioX100());
     try std.testing.expect(hdr.verifyPayloadCrc(payload));
     try std.testing.expect(!hdr.verifyPayloadCrc("corrupted-payload-bytes-------"));
+    // Reject zero, NaN, and Inf scales on Hadamard-scaled headers.
+    try std.testing.expectError(error.InvalidQuantScale, kv_offload.KvtcBlockHeader.initHeader(17, .hadamard_int8, 4096, 1024, 32, true, 0, payload));
+    try std.testing.expectError(error.InvalidQuantScale, kv_offload.KvtcBlockHeader.initHeader(17, .hadamard_int8, 4096, 1024, 32, true, 0x7E00, payload));
+    try std.testing.expectError(error.InvalidQuantScale, kv_offload.KvtcBlockHeader.initHeader(17, .hadamard_int8, 4096, 1024, 32, true, 0x7C00, payload));
+    var bad_scale_hdr = hdr;
+    bad_scale_hdr.scale_f16_bits = 0;
+    try std.testing.expectError(error.InvalidQuantScale, bad_scale_hdr.validate());
+    bad_scale_hdr.scale_f16_bits = 0x7E00; // FP16 NaN
+    try std.testing.expectError(error.InvalidQuantScale, bad_scale_hdr.validate());
+    bad_scale_hdr.scale_f16_bits = 0x7C00; // FP16 +Inf
+    try std.testing.expectError(error.InvalidQuantScale, bad_scale_hdr.validate());
     hdr.magic = 0xDEAD_BEEF;
     try std.testing.expectError(error.InvalidHeader, hdr.validate());
 }
