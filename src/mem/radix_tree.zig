@@ -2070,7 +2070,14 @@ pub const CacheBlendMask = struct {
 pub const ChunkBlendScanResult = struct {
     matched_chunks: usize = 0,
     recomputed_chunks: usize = 0,
+    /// Number of aligned chunks beyond `MAX_BLEND_CHUNKS` (64) that were not scanned
+    /// and MUST be recomputed (note: `dirty_mask.isDirty(i)` already returns `true` for `i >= 64`).
+    truncated_tail_chunks: usize = 0,
     dirty_mask: CacheBlendMask = .{},
+
+    pub fn hasTruncatedTail(self: ChunkBlendScanResult) bool {
+        return self.truncated_tail_chunks > 0;
+    }
 };
 
 /// Maximum entries held inline by `ChunkReuseIndex` (zero heap allocation).
@@ -2485,8 +2492,12 @@ pub const ChunkReuseIndex = struct {
         divergence_scores_q16: []const u16,
         recompute_threshold_q16: u16,
     ) ChunkBlendScanResult {
-        const n_chunks = @min(tokens.len / BLOCK_SIZE, MAX_BLEND_CHUNKS);
+        const all_chunks = tokens.len / BLOCK_SIZE;
+        const n_chunks = @min(all_chunks, MAX_BLEND_CHUNKS);
+        const tail_chunks = all_chunks - n_chunks;
         var res = ChunkBlendScanResult{
+            .recomputed_chunks = tail_chunks,
+            .truncated_tail_chunks = tail_chunks,
             .dirty_mask = .{ .total_chunks = @intCast(n_chunks) },
         };
         var ctx_hash = initial_context_hash;

@@ -877,6 +877,16 @@ test "Wave F4 RadixTree HeadBudgetProfile, ChunkKV cohesion, ArkVale tombstones,
     try std.testing.expectEqual(@as(usize, 0), ovf_blend.dirty_mask.cleanCount());
     try std.testing.expectEqual(@as(usize, 3), ovf_blend.recomputed_chunks);
     try std.testing.expect(ovf_blend.dirty_mask.needsFullRecompute());
+
+    // >64-block sequences explicitly report unscanned tail chunks for recomputation.
+    var long_seq: [67 * RadixMod.BLOCK_SIZE]u32 = undefined;
+    for (&long_seq, 0..) |*t, i| t.* = @intCast(2000 + i);
+    const long_blend = idx.scanReusableChunksWithBlend(&long_seq, 0, 0, 0, &.{}, 0);
+    try std.testing.expect(long_blend.hasTruncatedTail());
+    try std.testing.expectEqual(@as(usize, 3), long_blend.truncated_tail_chunks);
+    try std.testing.expectEqual(@as(usize, 67), long_blend.recomputed_chunks);
+    try std.testing.expect(long_blend.dirty_mask.isDirty(64));
+    try std.testing.expect(long_blend.dirty_mask.isDirty(66));
 }
 
 test "Wave F4 SparseKvRing ECHO prefetch, RetroInfer centroids, and DirectKV RDNA1-vs-RDNA3 gate" {
