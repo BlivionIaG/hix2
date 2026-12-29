@@ -8,12 +8,18 @@
 //! bus IDs or GPU architecture names.
 //!
 //! Scheduling policy per switch:
-//!   - Urgent lane: `hal.SdmaLane.prefetch` (`SDMA1`) takes precedence over
-//!     `hal.SdmaLane.bulk` (`SDMA0`), including blocking small bulk transfers
-//!     from sneaking ahead of waiting urgent requests.
+//!   - Phase-aware urgent lane (`WorkloadPhase`):
+//!       * `.decode_kv_urgent`  -> `.bulk` (`SDMA0` KV demand fetch) preempts `.prefetch`
+//!       * `.decode_moe_urgent` -> `.prefetch` (`SDMA1` MoE prefetch) preempts `.bulk`
+//!         (preserves legacy `pcie_pacer` default when callers omit phase)
+//!       * `.prefill_balanced`  -> fair alternating arbitration between `.bulk` and `.prefetch`
+//!     Matches `src/mem/vram_arbiter.zig`'s `WorkloadPhase` contract byte-for-byte
+//!     so coordinated callers never suffer `.bulk` vs `.prefetch` priority inversion.
 //!   - Anti-starvation: once `max_consecutive_urgent` urgent grants have been
-//!     issued while bulk traffic is waiting, the next grant is reserved for
-//!     `.bulk`, resetting the streak counter.
+//!     issued while the peer lane is waiting, the next grant is reserved for
+//!     the peer lane, resetting the streak counter.
+//!   - AdaOffload per-socket uplink BW weight scaling (`socket_id`, `uplink_weight_q8`).
+//!   - DMA-Latte optional micro-batch coalescing window (`coalesce_window_ns`).
 //!   - Overflow-safe integer byte/ns math with fractional remainder retention
 //!     and borrow-and-repay deficit accounting for oversized single transfers.
 //!
@@ -28,6 +34,45 @@ pub const DEFAULT_MAX_PEERS: usize = 64;
 pub const DEFAULT_MAX_CONSECUTIVE_URGENT: u32 = 4;
 pub const DEFAULT_UTILIZATION_PCT: u8 = 90;
 pub const DEFAULT_BURST_MS: u64 = 2;
+/// Fixed-point unit for AdaOffload per-socket uplink bandwidth weights (`256 == 1.0x`).
+pub const SOCKET_WEIGHT_Q8_UNIT: u16 = 256;
+pub const SOCKET_WEIGHT_Q8_MIN: u16 = 1;
+pub const SOCKET_WEIGHT_Q8_MAX: u16 = 1024;
+
+/// Shared workload phase matching `src/mem/vram_arbiter.zig:WorkloadPhase` exactly.
+/// Coordinated callers pass the same `WorkloadPhase` to both `PciePacer` and
+/// `SdmaPriorityArbiter` to eliminate `.bulk` vs `.prefetch` priority inversion.
+pub const WorkloadPhase = enum(u8) {
+    /// Decode KV demand-fetch urgent: `.bulk` (SDMA0 KV) preempts `.prefetch` (SDMA1 MoE).
+    decode_kv_urgent = 0,
+    /// Decode MoE expert-miss urgent: `.prefetch` (SDMA1 MoE) preempts `.bulk` (SDMA0 KV).
+    decode_moe_urgent = 1,
+    /// Prefill balanced: fair alternating grants between `.bulk` and `.prefetch`.
+    prefill_balanced = 2,
+
+    /// Returns the urgent lane for this phase, or `null` when balanced/alternating.
+    pub fn urgentLane(self: WorkloadPhase) ?SdmaLane {
+        return switch (self) {
+            .decode_kv_urgent => .bulk,
+            .decode_moe_urgent => .prefetch,
+            .prefill_balanced => null,
+        };
+    }
+
+    /// Returns `true` when both modules share an identical numeric phase tag.
+    pub fn agreesWithTag(self: WorkloadPhase, other_tag: u8) bool {
+        return @backingInt(self) == other_tag;
+    }
+};
+
+/// Scales an uplink byte/sec rate by an AdaOffload Q8 weight (`256 == 1.0x`),
+/// clamping weight to `[1, 1024]` and saturating overflow cleanly.
+pub fn scaleRateByWeightQ8(base_rate_bytes_per_sec: u64, weight_q8: u16) u64 {
+    if (base_rate_bytes_per_sec == 0) return 0;
+    const w: u128 = std.math.clamp(weight_q8, SOCKET_WEIGHT_Q8_MIN, SOCKET_WEIGHT_Q8_MAX);
+    const scaled: u128 = (@as(u128, base_rate_bytes_per_sec) * w) / SOCKET_WEIGHT_Q8_UNIT;
+    return if (scaled > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(scaled);
+}
 
 /// Matches `hal.SdmaLane` (`bulk = 0`, `prefetch = 1`) while keeping this
 /// module standalone-testable without cross-directory imports.
@@ -81,6 +126,10 @@ pub const PeerTopoDesc = struct {
     /// Weakest uplink payload bandwidth along the path to the root port (GB/s, decimal 10^9 B/s).
     /// When `<= 0` or non-finite, the pacer falls back to `config.default_rate_bytes_per_sec`.
     link_bw_gbs: f64 = 0.0,
+    /// CPU socket / NUMA root ID used for AdaOffload per-socket uplink BW scaling.
+    socket_id: u16 = 0,
+    /// Optional per-socket uplink weight in Q8 (`256 == 1.0x`).
+    uplink_weight_q8: u16 = SOCKET_WEIGHT_Q8_UNIT,
 
     pub fn fromLinkInfo(peer_id: u32, info: tp_policy.PcieLinkInfo) PeerTopoDesc {
         return .{
@@ -249,6 +298,7 @@ pub const WaitReason = enum(u8) {
     insufficient_tokens,
     deferred_to_urgent,
     deferred_to_bulk_fairness,
+    coalescing_window,
 };
 
 pub const AcquireDecision = union(enum) {
@@ -284,7 +334,9 @@ pub const SwitchStats = struct {
     bytes_d2h: u64 = 0,
     waits_tokens: u64 = 0,
     waits_urgent_prio: u64 = 0,
+    waits_coalesce: u64 = 0,
     bulk_fairness_grants: u64 = 0,
+    coalesced_flushes: u64 = 0,
 };
 
 pub const PciePacerConfig = struct {
@@ -298,13 +350,20 @@ pub const PciePacerConfig = struct {
     burst_bytes_override: u64 = 0,
     /// Fallback rate in bytes/sec when a peer reports no usable `link_bw_gbs` (`0` = unpaced).
     default_rate_bytes_per_sec: u64 = 0,
-    /// Maximum consecutive urgent (`.prefetch`) grants allowed while `.bulk` is waiting
-    /// before granting one `.bulk` transfer (bounded anti-starvation).
+    /// Maximum consecutive urgent grants allowed while the peer lane is waiting
+    /// before granting one peer transfer (bounded anti-starvation).
     max_consecutive_urgent: u32 = DEFAULT_MAX_CONSECUTIVE_URGENT,
     /// Shared combined H2D+D2H bucket per switch vs independent H2D/D2H buckets.
     duplex_mode: DuplexMode = .shared,
     /// Initial monotonic timestamp in nanoseconds.
     initial_now_ns: u64 = 0,
+    /// Shared workload phase contract matching `vram_arbiter.WorkloadPhase`.
+    /// Defaults to `.decode_moe_urgent` to preserve legacy `pcie_pacer` behavior.
+    workload_phase: WorkloadPhase = .decode_moe_urgent,
+    /// Optional DMA-Latte micro-batch coalescing window in nanoseconds (`0` = disabled).
+    coalesce_window_ns: u64 = 0,
+    /// Minimum accumulated bytes to flush the coalescing window early (`0` = wait window only).
+    coalesce_min_bytes: u64 = 0,
 };
 
 /// Generic zero-alloc per-switch PCIe uplink token-bucket pacer.
@@ -329,8 +388,14 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
         const SwitchEntry = struct {
             key: BucketKey = .{ .switch_id = 0 },
             buckets: [2]TokenBucket = .{ .{}, .{} },
+            base_rate_bytes_per_sec: u64 = 0,
+            socket_id: u16 = 0,
+            socket_weight_q8: u16 = SOCKET_WEIGHT_Q8_UNIT,
             peer_count: u32 = 0,
             consecutive_urgent: u32 = 0,
+            last_balanced_lane: SdmaLane = .prefetch,
+            coalesce_start_ns: ?u64 = null,
+            coalesce_accum_bytes: u64 = 0,
             stats: SwitchStats = .{},
         };
 
@@ -369,13 +434,17 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             const sw_idx = sw_idx_opt orelse blk: {
                 if (self.switch_count >= max_switches) return error.TooManySwitches;
                 const idx = self.switch_count;
-                const burst = self.resolveBurst(peer_rate);
+                const eff_rate = scaleRateByWeightQ8(peer_rate, peer.uplink_weight_q8);
+                const burst = self.resolveBurst(eff_rate);
                 self.switches[idx] = .{
                     .key = key,
                     .buckets = .{
-                        TokenBucket.initFull(peer_rate, burst, self.cfg.initial_now_ns),
-                        TokenBucket.initFull(peer_rate, burst, self.cfg.initial_now_ns),
+                        TokenBucket.initFull(eff_rate, burst, self.cfg.initial_now_ns),
+                        TokenBucket.initFull(eff_rate, burst, self.cfg.initial_now_ns),
                     },
+                    .base_rate_bytes_per_sec = peer_rate,
+                    .socket_id = peer.socket_id,
+                    .socket_weight_q8 = std.math.clamp(peer.uplink_weight_q8, SOCKET_WEIGHT_Q8_MIN, SOCKET_WEIGHT_Q8_MAX),
                     .peer_count = 0,
                 };
                 self.switch_count += 1;
@@ -385,10 +454,13 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             // Conservative bottleneck: if peers sharing a switch report differing link rates,
             // clamp to the slowest non-zero upstream link rate.
             if (sw_idx_opt != null and peer_rate > 0) {
-                for (&self.switches[sw_idx].buckets) |*b| {
-                    if (b.rate_bytes_per_sec == 0 or peer_rate < b.rate_bytes_per_sec) {
-                        b.rate_bytes_per_sec = peer_rate;
-                        const new_burst = self.resolveBurst(peer_rate);
+                const sw = &self.switches[sw_idx];
+                if (sw.base_rate_bytes_per_sec == 0 or peer_rate < sw.base_rate_bytes_per_sec) {
+                    sw.base_rate_bytes_per_sec = peer_rate;
+                    const eff_rate = scaleRateByWeightQ8(peer_rate, sw.socket_weight_q8);
+                    const new_burst = self.resolveBurst(eff_rate);
+                    for (&sw.buckets) |*b| {
+                        b.rate_bytes_per_sec = eff_rate;
                         b.burst_bytes = new_burst;
                         b.tokens_bytes = @min(b.tokens_bytes, new_burst);
                     }
@@ -445,12 +517,79 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             return self.switches[switch_idx].buckets[self.dirSlot(direction)];
         }
 
-        fn isUrgent(lane: SdmaLane) bool {
-            return lane == .prefetch;
+        pub fn workloadPhase(self: *const Self) WorkloadPhase {
+            return self.cfg.workload_phase;
         }
 
-        fn recordGrant(sw: *SwitchEntry, lane: SdmaLane, direction: Direction, nbytes: u64, fairness_grant: bool) void {
-            if (isUrgent(lane)) {
+        /// Switches the active `WorkloadPhase` and clears per-switch priority streaks
+        /// so stale counters never bias arbitration in the new phase.
+        pub fn setWorkloadPhase(self: *Self, phase: WorkloadPhase) void {
+            if (self.cfg.workload_phase == phase) return;
+            self.cfg.workload_phase = phase;
+            for (0..self.switch_count) |si| {
+                self.switches[si].consecutive_urgent = 0;
+            }
+        }
+
+        /// AdaOffload per-socket uplink bandwidth scaling: applies `weight_q8`
+        /// (`256 == 1.0x`) to every switch attached to `socket_id`. Returns the
+        /// number of switches updated.
+        pub fn setSocketWeight(self: *Self, socket_id: u16, weight_q8: u16) usize {
+            const clamped = std.math.clamp(weight_q8, SOCKET_WEIGHT_Q8_MIN, SOCKET_WEIGHT_Q8_MAX);
+            var updated: usize = 0;
+            for (0..self.switch_count) |si| {
+                const sw = &self.switches[si];
+                if (sw.socket_id != socket_id) continue;
+                sw.socket_weight_q8 = clamped;
+                const eff_rate = scaleRateByWeightQ8(sw.base_rate_bytes_per_sec, clamped);
+                const new_burst = self.resolveBurst(eff_rate);
+                for (&sw.buckets) |*b| {
+                    b.rate_bytes_per_sec = eff_rate;
+                    b.burst_bytes = new_burst;
+                    b.tokens_bytes = @min(b.tokens_bytes, new_burst);
+                }
+                updated += 1;
+            }
+            return updated;
+        }
+
+        pub fn effectiveRateForSwitch(self: *const Self, switch_idx: usize) ?u64 {
+            if (switch_idx >= self.switch_count) return null;
+            return self.switches[switch_idx].buckets[0].rate_bytes_per_sec;
+        }
+
+        fn isUrgent(self: *const Self, lane: SdmaLane) bool {
+            const u = self.cfg.workload_phase.urgentLane() orelse return lane == .prefetch;
+            return lane == u;
+        }
+
+        fn checkCoalesceWindow(self: *const Self, sw: *SwitchEntry, nbytes: u64, now_ns: u64) u64 {
+            if (self.cfg.coalesce_window_ns == 0 or self.cfg.coalesce_min_bytes == 0) return 0;
+            if (nbytes >= self.cfg.coalesce_min_bytes) {
+                sw.coalesce_start_ns = null;
+                sw.coalesce_accum_bytes = 0;
+                sw.stats.coalesced_flushes +|= 1;
+                return 0;
+            }
+            const t0 = sw.coalesce_start_ns orelse {
+                sw.coalesce_start_ns = now_ns;
+                sw.coalesce_accum_bytes = nbytes;
+                return self.cfg.coalesce_window_ns;
+            };
+            const accum = sw.coalesce_accum_bytes +| nbytes;
+            const elapsed: u64 = if (now_ns > t0) now_ns - t0 else 0;
+            if (accum >= self.cfg.coalesce_min_bytes or elapsed >= self.cfg.coalesce_window_ns) {
+                sw.coalesce_start_ns = null;
+                sw.coalesce_accum_bytes = 0;
+                sw.stats.coalesced_flushes +|= 1;
+                return 0;
+            }
+            sw.coalesce_accum_bytes = accum;
+            return self.cfg.coalesce_window_ns - elapsed;
+        }
+
+        fn recordGrant(self: *const Self, sw: *SwitchEntry, lane: SdmaLane, direction: Direction, nbytes: u64, fairness_grant: bool) void {
+            if (self.isUrgent(lane)) {
                 sw.stats.grants_urgent +|= 1;
                 sw.stats.bytes_urgent +|= nbytes;
             } else {
@@ -472,12 +611,12 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
         /// Attempt to acquire uplink budget for one transfer on `peer_id`'s switch.
         ///
-        /// Pass `peer_lane_waiting = true` when the opposite lane also has a
-        /// transfer queued on the same switch so priority + anti-starvation apply:
-        ///   - `.prefetch` (urgent) takes precedence while
-        ///     `consecutive_urgent < max_consecutive_urgent`.
-        ///   - `.bulk` is guaranteed a grant once
-        ///     `consecutive_urgent >= max_consecutive_urgent`.
+        /// Pass `other_lane_waiting = true` when the opposite lane also has a
+        /// transfer queued on the same switch so phase priority + anti-starvation apply:
+        ///   - In `.decode_moe_urgent` / `.decode_kv_urgent`, the phase's urgent lane
+        ///     takes precedence while `consecutive_urgent < max_consecutive_urgent`.
+        ///   - In `.prefill_balanced`, `.bulk` and `.prefetch` strictly alternate when
+        ///     both are waiting.
         pub fn tryAcquire(
             self: *Self,
             peer_id: u32,
@@ -494,24 +633,47 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
 
             bucket.refill(now_ns);
 
-            const urgent = isUrgent(lane);
+            const balanced = self.cfg.workload_phase == .prefill_balanced;
+            const urgent = self.isUrgent(lane);
             const max_u = self.cfg.max_consecutive_urgent;
 
-            if (!urgent and other_lane_waiting and sw.consecutive_urgent < max_u) {
-                sw.stats.waits_urgent_prio +|= 1;
-                return .{ .wait = .{
-                    .switch_idx = sw_idx,
-                    .reason = .deferred_to_urgent,
-                    .wait_ns = 0,
-                } };
+            if (balanced) {
+                if (other_lane_waiting and sw.last_balanced_lane == lane) {
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = if (lane == .bulk) .deferred_to_urgent else .deferred_to_bulk_fairness,
+                        .wait_ns = 0,
+                    } };
+                }
+            } else {
+                if (!urgent and other_lane_waiting and sw.consecutive_urgent < max_u) {
+                    sw.stats.waits_urgent_prio +|= 1;
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = .deferred_to_urgent,
+                        .wait_ns = 0,
+                    } };
+                }
+
+                if (urgent and other_lane_waiting and max_u > 0 and sw.consecutive_urgent >= max_u) {
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = .deferred_to_bulk_fairness,
+                        .wait_ns = 0,
+                    } };
+                }
             }
 
-            if (urgent and other_lane_waiting and max_u > 0 and sw.consecutive_urgent >= max_u) {
-                return .{ .wait = .{
-                    .switch_idx = sw_idx,
-                    .reason = .deferred_to_bulk_fairness,
-                    .wait_ns = 0,
-                } };
+            if (urgent and self.cfg.coalesce_window_ns > 0 and self.cfg.coalesce_min_bytes > 0) {
+                const coal_wait = self.checkCoalesceWindow(sw, nbytes, now_ns);
+                if (coal_wait > 0) {
+                    sw.stats.waits_coalesce +|= 1;
+                    return .{ .wait = .{
+                        .switch_idx = sw_idx,
+                        .reason = .coalescing_window,
+                        .wait_ns = coal_wait,
+                    } };
+                }
             }
 
             const wait_ns = bucket.checkWaitNs(nbytes);
@@ -527,7 +689,10 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             bucket.consume(nbytes);
 
             var fairness_grant = false;
-            if (urgent) {
+            if (balanced) {
+                sw.last_balanced_lane = lane;
+                sw.consecutive_urgent = 0;
+            } else if (urgent) {
                 if (other_lane_waiting) {
                     sw.consecutive_urgent +|= 1;
                 } else {
@@ -538,7 +703,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 sw.consecutive_urgent = 0;
             }
 
-            recordGrant(sw, lane, direction, nbytes, fairness_grant);
+            self.recordGrant(sw, lane, direction, nbytes, fairness_grant);
 
             return .{ .granted = .{
                 .switch_idx = sw_idx,
@@ -550,9 +715,9 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
         }
 
         /// Select and grant the next eligible request on `switch_idx` from a batch
-        /// of pending requests. Preserves strict urgent (`.prefetch`) priority
-        /// without head-of-line inversion, enforces bounded `.bulk` anti-starvation,
-        /// and never touches other switches.
+        /// of pending requests. Honors `cfg.workload_phase` strictly, prevents
+        /// head-of-line inversion, enforces bounded anti-starvation, and never
+        /// touches other switches.
         pub fn pickNextGrant(
             self: *Self,
             switch_idx: usize,
@@ -568,6 +733,37 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 sw.buckets[1].refill(now_ns);
             }
 
+            if (self.cfg.workload_phase == .prefill_balanced) {
+                var first_bulk_ready: ?usize = null;
+                var first_pref_ready: ?usize = null;
+                for (requests, 0..) |req, idx| {
+                    const req_sw = self.findSwitchForPeer(req.peer_id) orelse continue;
+                    if (req_sw != switch_idx) continue;
+                    const bucket = &sw.buckets[self.dirSlot(req.direction)];
+                    if (bucket.checkWaitNs(req.nbytes) != 0) continue;
+                    if (req.lane == .bulk) {
+                        if (first_bulk_ready == null) first_bulk_ready = idx;
+                    } else {
+                        if (first_pref_ready == null) first_pref_ready = idx;
+                    }
+                }
+                const prefer_bulk = sw.last_balanced_lane == .prefetch;
+                const chosen = if (prefer_bulk)
+                    first_bulk_ready orelse first_pref_ready
+                else
+                    first_pref_ready orelse first_bulk_ready;
+                const ci = chosen orelse {
+                    sw.stats.waits_tokens +|= 1;
+                    return null;
+                };
+                const req = requests[ci];
+                sw.buckets[self.dirSlot(req.direction)].consume(req.nbytes);
+                sw.last_balanced_lane = req.lane;
+                sw.consecutive_urgent = 0;
+                self.recordGrant(sw, req.lane, req.direction, req.nbytes, false);
+                return ci;
+            }
+
             var first_urgent_any: ?usize = null;
             var first_urgent_ready: ?usize = null;
             var first_bulk_ready: ?usize = null;
@@ -580,7 +776,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 const bucket = &sw.buckets[self.dirSlot(req.direction)];
                 const ready = bucket.checkWaitNs(req.nbytes) == 0;
 
-                if (isUrgent(req.lane)) {
+                if (self.isUrgent(req.lane)) {
                     if (first_urgent_any == null) first_urgent_any = idx;
                     if (ready and first_urgent_ready == null) first_urgent_ready = idx;
                 } else {
@@ -601,8 +797,6 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                     chosen_opt = bi;
                     fairness_grant = true;
                 } else if (first_urgent_ready) |ui| {
-                    // Wait for bulk if bulk is still token-starved; do not emit another urgent
-                    // ahead of the anti-starvation turn.
                     _ = ui;
                     sw.stats.waits_tokens +|= 1;
                     return null;
@@ -610,8 +804,6 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             } else if (first_urgent_ready) |ui| {
                 chosen_opt = ui;
             } else if (has_urgent) {
-                // Head-of-line guard: do not let a small bulk transfer drain tokens
-                // while an urgent transfer on the same switch is waiting for refill.
                 if (any_bulk_waiting) sw.stats.waits_urgent_prio +|= 1;
                 return null;
             } else if (first_bulk_ready) |bi| {
@@ -627,7 +819,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             const bucket = &sw.buckets[self.dirSlot(req.direction)];
             bucket.consume(req.nbytes);
 
-            if (isUrgent(req.lane)) {
+            if (self.isUrgent(req.lane)) {
                 if (any_bulk_waiting) {
                     sw.consecutive_urgent +|= 1;
                 } else {
@@ -637,7 +829,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 sw.consecutive_urgent = 0;
             }
 
-            recordGrant(sw, req.lane, req.direction, req.nbytes, fairness_grant);
+            self.recordGrant(sw, req.lane, req.direction, req.nbytes, fairness_grant);
             return chosen;
         }
     };
@@ -855,4 +1047,78 @@ test "PciePacer per_direction duplex mode paces H2D and D2H independently" {
     const st = pacer.snapshotSwitchStats(0).?;
     try std.testing.expectEqual(@as(u64, 64 * 1024), st.bytes_h2d);
     try std.testing.expectEqual(@as(u64, 64 * 1024), st.bytes_d2h);
+}
+
+test "PciePacer WorkloadPhase resolves bulk vs prefetch priority inversion and balances prefill" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xF001, .link_bw_gbs = 20.0 },
+        .{ .peer_id = 1, .pcie_switch_id = 0xF001, .link_bw_gbs = 20.0 },
+    };
+    const batch = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+        .{ .peer_id = 1, .lane = .bulk, .direction = .d2h, .nbytes = 4096 },
+    };
+
+    // decode_kv_urgent: .bulk wins (matching vram_arbiter default!).
+    var pacer = try PciePacer.init(.{
+        .workload_phase = .decode_kv_urgent,
+        .max_consecutive_urgent = 2,
+        .burst_bytes_override = 1024 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+    try std.testing.expectEqual(@as(?SdmaLane, .bulk), pacer.workloadPhase().urgentLane());
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+
+    // decode_moe_urgent: .prefetch wins.
+    pacer.setWorkloadPhase(.decode_moe_urgent);
+    try std.testing.expectEqual(@as(?SdmaLane, .prefetch), pacer.workloadPhase().urgentLane());
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+
+    // prefill_balanced: strictly alternates .bulk and .prefetch.
+    pacer.setWorkloadPhase(.prefill_balanced);
+    try std.testing.expect(pacer.workloadPhase().urgentLane() == null);
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &batch, 0));
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &batch, 0));
+}
+
+test "PciePacer AdaOffload socket weight scaling and DMA-Latte coalescing window" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAA01, .link_bw_gbs = 20.0, .socket_id = 0 },
+        .{ .peer_id = 1, .pcie_switch_id = 0xBB02, .link_bw_gbs = 20.0, .socket_id = 1 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 50_000,
+        .coalesce_min_bytes = 16 * 1024,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const base_r0 = pacer.effectiveRateForSwitch(0).?;
+    const base_r1 = pacer.effectiveRateForSwitch(1).?;
+    try std.testing.expectEqual(base_r0, base_r1);
+    try std.testing.expectEqual(@as(usize, 1), pacer.setSocketWeight(0, 128)); // 0.5x on socket 0
+    try std.testing.expectEqual(base_r0 / 2, pacer.effectiveRateForSwitch(0).?);
+    try std.testing.expectEqual(base_r1, pacer.effectiveRateForSwitch(1).?);
+
+    // Small urgent transfer waits for DMA-Latte coalescing window until bytes or time threshold hits.
+    const w1 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 10_000, false);
+    try std.testing.expect(w1 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w1.wait.reason);
+    try std.testing.expectEqual(@as(u64, 50_000), w1.wait.wait_ns);
+
+    // Still below min bytes (4K + 4K = 8K < 16K) and elapsed < 50us -> keeps coalescing.
+    const w2 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 20_000, false);
+    try std.testing.expect(w2 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w2.wait.reason);
+    try std.testing.expectEqual(@as(u64, 40_000), w2.wait.wait_ns);
+
+    // Reaching min_bytes (8K + 8K = 16K) flushes immediately.
+    const g1 = try pacer.tryAcquire(0, .prefetch, .h2d, 8192, 25_000, false);
+    try std.testing.expect(g1 == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }
