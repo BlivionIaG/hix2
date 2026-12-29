@@ -11,6 +11,7 @@ const hi2_v7_loader = @import("../quant/hi2_v7_loader.zig");
 const ggml_quant = @import("../loader/ggml_quant.zig");
 const vpage = @import("vpage.zig");
 const ssd_expert_store = @import("ssd_expert_store.zig");
+const nvme_pager = @import("nvme_pager.zig");
 
 pub const MoeOffloadConfig = struct {
     dev_idx: u32 = 0,
@@ -1500,6 +1501,34 @@ pub fn ExpertPager(comptime Format: type) type {
         pub fn verifySsdExpert(self: *Self, l: usize, eid: usize, dst: []align(vpage.DISK_ALIGN) u8) ![]const u8 {
             const ss = self.ssd_store orelse return error.Unsupported;
             return ss.readExpertVerified(l, eid, dst);
+        }
+
+        pub fn ssdSlotOffset(self: *const Self, l: usize, eid: usize) !u64 {
+            const ss = self.ssd_store orelse return error.Unsupported;
+            return ss.slotOffset(l, eid);
+        }
+
+        /// Opt-in helper submitting a cold expert candidate into a caller-owned
+        /// `nvme_pager.HysteresisPrefetchQueue` without altering default serving paths.
+        pub fn queueColdPrefetchCandidate(
+            self: *const Self,
+            queue: *nvme_pager.HysteresisPrefetchQueue,
+            cold_hits: *nvme_pager.ColdHitTable,
+            layer_idx: usize,
+            eid: u32,
+            is_scan: bool,
+        ) !nvme_pager.EnqueueStatus {
+            if (layer_idx >= self.num_layers or eid >= self.num_experts) return error.OutOfBounds;
+            if (layer_idx > std.math.maxInt(u16) or eid > std.math.maxInt(u16)) return error.OutOfBounds;
+            const offset: u64 = if (self.ssd_store) |ss| try ss.slotOffset(layer_idx, eid) else 0;
+            const resident = self.isExpertResidentInVram(layer_idx, eid);
+            return queue.submitCandidate(
+                cold_hits,
+                .{ .layer_idx = @intCast(layer_idx), .expert_idx = @intCast(eid) },
+                offset,
+                is_scan,
+                resident,
+            );
         }
 
         pub fn layerVramSlots(self: *const Self, layer_idx: usize) usize {
@@ -3699,6 +3728,21 @@ pub const MoeExpertPager = struct {
 
     pub fn verifySsdExpert(self: *MoeExpertPager, l: usize, eid: usize, dst: []align(vpage.DISK_ALIGN) u8) ![]const u8 {
         return self.core.verifySsdExpert(l, eid, dst);
+    }
+
+    pub fn ssdSlotOffset(self: *const MoeExpertPager, l: usize, eid: usize) !u64 {
+        return self.core.ssdSlotOffset(l, eid);
+    }
+
+    pub fn queueColdPrefetchCandidate(
+        self: *const MoeExpertPager,
+        queue: *nvme_pager.HysteresisPrefetchQueue,
+        cold_hits: *nvme_pager.ColdHitTable,
+        layer_idx: usize,
+        eid: u32,
+        is_scan: bool,
+    ) !nvme_pager.EnqueueStatus {
+        return self.core.queueColdPrefetchCandidate(queue, cold_hits, layer_idx, eid, is_scan);
     }
 };
 
