@@ -256,6 +256,7 @@ const ConnState = struct {
     reasoning_acc: std.ArrayList(u8) = .empty,
     responses_calls: std.ArrayList(StreamedToolCallAcc) = .empty,
     responses_reasoning_started: bool = false,
+    responses_reasoning_output_index: usize = 0,
     responses_msg_started: bool = false,
     responses_msg_output_index: usize = 0,
     responses_next_output_index: usize = 0,
@@ -1709,6 +1710,7 @@ pub const IoUringHttpServer = struct {
                 for (c.responses_calls.items) |*rc| rc.deinit(self.allocator);
                 c.responses_calls.clearRetainingCapacity();
                 c.responses_reasoning_started = false;
+                c.responses_reasoning_output_index = 0;
                 c.responses_msg_started = false;
                 c.responses_msg_output_index = 0;
                 c.responses_next_output_index = 0;
@@ -1943,11 +1945,24 @@ pub const IoUringHttpServer = struct {
                             try c.reasoning_acc.appendSlice(self.allocator, segment.text);
                         }
                     } else if (c.route == .responses) {
-                        if (c.stream and !c.responses_reasoning_started) {
-                            // Reserve output_index 0 for the reasoning item so subsequent message
-                            // and function_call indexes match `appendResponsesObjectJsonEx` ordering.
-                            c.responses_reasoning_started = true;
-                            c.responses_next_output_index += 1;
+                        if (c.stream) {
+                            if (!c.responses_reasoning_started) {
+                                c.responses_reasoning_output_index = c.responses_next_output_index;
+                                c.responses_next_output_index += 1;
+                                const s_ri = nextResponsesSeq(c);
+                                try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, c.responses_reasoning_output_index, s_ri }, struct {
+                                    fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                        try api.appendResponsesSseReasoningItemAdded(alloc, out, ctx[0], ctx[1], ctx[2]);
+                                    }
+                                }.run);
+                                c.responses_reasoning_started = true;
+                            }
+                            const s_rd = nextResponsesSeq(c);
+                            try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, c.responses_reasoning_output_index, segment.text, s_rd }, struct {
+                                fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                    try api.appendResponsesSseReasoningSummaryTextDelta(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3]);
+                                }
+                            }.run);
                         }
                         try c.reasoning_acc.appendSlice(self.allocator, segment.text);
                     } else {
@@ -2116,6 +2131,14 @@ pub const IoUringHttpServer = struct {
         }
         if (c.route == .responses) {
             const reasoning_content: ?[]const u8 = if (c.reasoning_acc.items.len > 0) c.reasoning_acc.items else null;
+            if (c.responses_reasoning_started) {
+                const s_r_done = nextResponsesSeq(c);
+                try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, c.responses_reasoning_output_index, c.reasoning_acc.items, s_r_done }, struct {
+                    fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                        try api.appendResponsesSseReasoningItemDone(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3]);
+                    }
+                }.run);
+            }
             if (c.responses_msg_started) {
                 const s_cp_done = nextResponsesSeq(c);
                 try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, c.responses_msg_output_index, c.stream_text_acc.items, s_cp_done }, struct {
@@ -2165,14 +2188,16 @@ pub const IoUringHttpServer = struct {
             else
                 &.{};
             const resp_indices: ?[]const usize = if (fc_indices.items.len > 0) fc_indices.items else null;
+            const reasoning_idx: ?usize = if (c.responses_reasoning_started) c.responses_reasoning_output_index else null;
+            const msg_idx: ?usize = if (c.responses_msg_started) c.responses_msg_output_index else null;
             const s_completed = nextResponsesSeq(c);
             try appendHttpChunkWith(
                 self.allocator,
                 &c.tx_pending,
-                .{ c.req_id, c.model_name, d.finish_reason, reasoning_content, c.stream_text_acc.items, resp_calls, resp_indices, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, s_completed },
+                .{ c.req_id, c.model_name, d.finish_reason, reasoning_content, c.stream_text_acc.items, resp_calls, reasoning_idx, msg_idx, resp_indices, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, s_completed },
                 struct {
                     fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-                        try api.appendResponsesSseCompletedEx(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7], ctx[8], ctx[9], ctx[10]);
+                        try api.appendResponsesSseCompletedOrdered(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7], ctx[8], ctx[9], ctx[10], ctx[11], ctx[12]);
                     }
                 }.run,
             );
@@ -6683,7 +6708,10 @@ test "IoUringHttpServer reserves output_index 0 for reasoning on streamed /v1/re
             defer pa.free(req);
             const resp = tcpExchange(pa, c.port, req, "event: response.completed") catch return;
             defer pa.free(resp);
-            // Reasoning reserved output_index 0 -> message is 1, function_call is 2.
+            // Reasoning lifecycle emitted at output_index 0 -> message is 1, function_call is 2.
+            if (std.mem.indexOf(u8, resp, "\"output_index\":0,\"item\":{\"type\":\"reasoning\"") == null) return;
+            if (std.mem.indexOf(u8, resp, "\"type\":\"response.reasoning_summary_text.delta\"") == null) return;
+            if (std.mem.indexOf(u8, resp, "\"delta\":\"plan\"") == null) return;
             if (std.mem.indexOf(u8, resp, "\"output_index\":1,\"item\":{\"type\":\"message\"") == null) return;
             if (std.mem.indexOf(u8, resp, "\"output_index\":2,\"item\":{\"type\":\"function_call\"") == null) return;
             c.ok.store(true, .release);
@@ -6695,4 +6723,29 @@ test "IoUringHttpServer reserves output_index 0 for reasoning on streamed /v1/re
     try srv.run(&stop_flag);
     thr.join();
     try std.testing.expect(ctx.ok.load(.acquire));
+}
+
+test "IoUringHttpServer preserves output order when a tool call precedes text on streamed /v1/responses" {
+    const allocator = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    const id = try allocator.dupe(u8, "call_1");
+    defer allocator.free(id);
+    const name = try allocator.dupe(u8, "bash");
+    defer allocator.free(name);
+    const args = try allocator.dupe(u8, "{\"cmd\":\"ls\"}");
+    defer allocator.free(args);
+    const calls = [_]mistral5_tools.ToolCall{.{ .id = id, .name = name, .arguments = args }};
+    const fc_idxs = [_]usize{0};
+    try api.appendResponsesSseCompletedOrdered(allocator, &out, 7, "qwen4", "stop", null, "done", &calls, null, 1, &fc_idxs, 5, 3, 0, 9);
+    const data_start = (std.mem.indexOf(u8, out.items, "data: ") orelse return error.TestUnexpectedResult) + 6;
+    const json_slice = std.mem.trimEnd(u8, out.items[data_start..], "\r\n");
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_slice, .{});
+    defer parsed.deinit();
+    const output = parsed.value.object.get("response").?.object.get("output").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), output.len);
+    try std.testing.expectEqualStrings("function_call", output[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("fc_hix2_7_0", output[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("message", output[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("done", output[1].object.get("content").?.array.items[0].object.get("text").?.string);
 }
