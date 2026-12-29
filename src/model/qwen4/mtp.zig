@@ -3424,6 +3424,77 @@ pub const MtpRuntime = struct {
         }
     }
 
+    const MtpMegaAbortDiag = struct {
+        kind: u32,
+        phase: u32,
+        cta: u32,
+        gen: u32,
+        ctr: u32,
+        aux: u32,
+    };
+
+    fn decodeMtpMegaAbortDiag(sync_bytes: *const [2048]u8) ?MtpMegaAbortDiag {
+        const gen_bytes = sync_bytes[1024..2048];
+        const kind = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_ABORT_WORD_OFF * 4 ..][0..4], .little);
+        if (kind == 0) return null;
+        const tag = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_TAG_WORD_OFF * 4 ..][0..4], .little);
+        return .{
+            .kind = kind,
+            .phase = tag >> 16,
+            .cta = tag & 0xFFFF,
+            .gen = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_GEN_WORD_OFF * 4 ..][0..4], .little),
+            .ctr = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_CTR_WORD_OFF * 4 ..][0..4], .little),
+            .aux = std.mem.readInt(u32, gen_bytes[abi.HIX2_MEGA_DIAG_AUX_WORD_OFF * 4 ..][0..4], .little),
+        };
+    }
+
+    fn checkAndClearMtpMegaAbort(
+        self: *MtpRuntime,
+        engine: anytype,
+        w: usize,
+        call_name: []const u8,
+    ) !void {
+        var any_abort = false;
+        const zero_sync: [2048]u8 = @splat(0);
+        for (0..w) |r| {
+            const sync_buf = self.ranks[r].mtp_mega_sync_buf orelse continue;
+            var raw: [2048]u8 = @splat(0);
+            engine.device.copyD2H(&raw, sync_buf, 0) catch continue;
+            if (decodeMtpMegaAbortDiag(&raw)) |diag| {
+                any_abort = true;
+                const kind_str = if (diag.kind == abi.HIX2_MEGA_ABORT_ROUTER) "router" else "grid";
+                std.log.err(
+                    "qwen4 mtp mega barrier abort: call={s} rank={d} kind={s}({d}) phase={d} cta={d} gen={d} ctr={d} aux={d}",
+                    .{ call_name, r, kind_str, diag.kind, diag.phase, diag.cta, diag.gen, diag.ctr, diag.aux },
+                );
+            }
+        }
+        if (any_abort) {
+            for (0..w) |r| {
+                if (self.ranks[r].mtp_mega_sync_buf) |sync_buf| {
+                    engine.device.copyH2D(sync_buf, 0, &zero_sync) catch {};
+                }
+            }
+            return error.BarrierAborted;
+        }
+    }
+
+    fn waitMtpMegaRanks(
+        self: *MtpRuntime,
+        engine: anytype,
+        w: usize,
+        call_name: []const u8,
+    ) !void {
+        const t0 = util.common.nowNs();
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        if (util.common.nowNs() - t0 >= 1_000_000_000) {
+            try self.checkAndClearMtpMegaAbort(engine, w, call_name);
+        }
+    }
+
     /// Fuses post-verify token advance (`tokens.len` rows in `rk.scratch.s`) and
     /// `next_k - 1` chained greedy draft steps into a single `pad = 2` persistent launch.
     fn mtpAdvanceAndDraftMega(
@@ -3503,10 +3574,7 @@ pub const MtpRuntime = struct {
                 q_sys,
             );
         }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-        }
+        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceAndDraftMega");
         spec.driver.acquireHostFence();
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         @memcpy(out_toks[0..next_k], out_ptr[tokens.len - 1 .. tokens.len - 1 + next_k]);
@@ -3587,10 +3655,7 @@ pub const MtpRuntime = struct {
                 q_sys,
             );
         }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-        }
+        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceTokensMega");
         spec.driver.acquireHostFence();
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         out_tok.* = out_ptr[tokens.len - 1];
@@ -3663,10 +3728,7 @@ pub const MtpRuntime = struct {
                     q_sys,
                 );
             }
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-            }
+            try self.waitMtpMegaRanks(engine, w, "mtpDraftChainGreedy");
             const rk0_m = engine.rankAt(0);
             const rr0_m = &self.ranks[0];
             if (rr0_m.out_tok_host.host_ptr) |hp| {
@@ -5636,4 +5698,24 @@ test "batched banked verify gating, disjoint pool mapping, and MtpGraphKey stabi
     var ms_c8 = MtpSlotState{ .token_alpha_ema = 0.69 };
     try std.testing.expectEqual(@as(u32, 3), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 2), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, false, 128));
+}
+
+test "decodeMtpMegaAbortDiag decodes grid and router abort snapshots" {
+    var sync_bytes: [2048]u8 = @splat(0);
+    try std.testing.expect(MtpRuntime.decodeMtpMegaAbortDiag(&sync_bytes) == null);
+
+    const gen = sync_bytes[1024..2048];
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_ABORT_WORD_OFF * 4 ..][0..4], abi.HIX2_MEGA_ABORT_ROUTER, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_TAG_WORD_OFF * 4 ..][0..4], (15 << 16) | 31, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_GEN_WORD_OFF * 4 ..][0..4], 42, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_CTR_WORD_OFF * 4 ..][0..4], 1344, .little);
+    std.mem.writeInt(u32, gen[abi.HIX2_MEGA_DIAG_AUX_WORD_OFF * 4 ..][0..4], 31, .little);
+
+    const diag = MtpRuntime.decodeMtpMegaAbortDiag(&sync_bytes).?;
+    try std.testing.expectEqual(@as(u32, abi.HIX2_MEGA_ABORT_ROUTER), diag.kind);
+    try std.testing.expectEqual(@as(u32, 15), diag.phase);
+    try std.testing.expectEqual(@as(u32, 31), diag.cta);
+    try std.testing.expectEqual(@as(u32, 42), diag.gen);
+    try std.testing.expectEqual(@as(u32, 1344), diag.ctr);
+    try std.testing.expectEqual(@as(u32, 31), diag.aux);
 }
