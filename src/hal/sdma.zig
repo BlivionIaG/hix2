@@ -739,10 +739,14 @@ pub const FullDuplexPair = struct {
 
         self.accountActiveCycles(hooks);
         const peer_idx: usize = 1 - idx;
-        _ = self.lanes[peer_idx].reclaim(self.rings[peer_idx]);
-        const peer_busy = self.lanes[peer_idx].in_flight > 0;
 
         try ring.submitList(req.segs, req.wait_sig_vas, req.done_sig_va, req.opts, hooks);
+
+        // Recheck peer activity after `submitList` returns in case `waitForDwordSpace`
+        // blocked while the peer DMA completed.
+        self.accountActiveCycles(hooks);
+        _ = self.lanes[peer_idx].reclaim(self.rings[peer_idx]);
+        const peer_busy = self.lanes[peer_idx].in_flight > 0;
 
         var total_bytes: u64 = 0;
         for (req.segs) |seg| total_bytes +%= seg.nbytes;
@@ -2115,7 +2119,7 @@ test "FullDuplexPair submitPair samples activity immediately before each lane re
             if (self.armed) {
                 self.calls += 1;
                 // Advance clock immediately before the H2D lane reclaim sample (after D2H is re-submitted).
-                if (self.calls == 3) self.t += 3000;
+                if (self.calls == 4) self.t += 3000;
             }
             return self.t;
         }
@@ -2151,4 +2155,72 @@ test "FullDuplexPair submitPair samples activity immediately before each lane re
     try std.testing.expectEqual(@as(u64, 4000), tel.d2h_active_cycles_ns);
     try std.testing.expectEqual(@as(u64, 1000), tel.h2d_active_cycles_ns);
     try std.testing.expectEqual(@as(u64, 1000), tel.overlap_cycles_ns);
+}
+
+test "FullDuplexPair rechecks peer activity after blocking submitList wait" {
+    var d2h_buf: [64]u32 = @splat(0);
+    var h2d_buf: [16]u32 = @splat(0); // 64 B ring: fills with 1 copy (7) + done (4) + fin (4) = 15 dwords.
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var d2h_fin: u32 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var h2d_fin: u32 = 0;
+
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, &d2h_fin, 0x9000);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, &h2d_fin, 0xA000);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    const seg = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 4096 }};
+    var d2h_sig: i64 = 0;
+    var h2d_sig1: i64 = 0;
+    var h2d_sig2: i64 = 0;
+
+    const WaitCtx = struct {
+        t: i128 = 1000,
+        h2d_rptr: *u64,
+        h2d_wptr: *const u64,
+        h2d_fin: *u32,
+        h2d_ring: *const RingState,
+        d2h_sig: *i64,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            // Simulate both D2H finishing AND H2D ring freeing space while H2D #2 blocks.
+            self.t = 6000;
+            @atomicStore(i64, self.d2h_sig, 0, .release);
+            self.h2d_rptr.* = self.h2d_wptr.*;
+            self.h2d_fin.* = self.h2d_ring.lists;
+        }
+    };
+    var ctx = WaitCtx{
+        .h2d_rptr = &h2d_rptr,
+        .h2d_wptr = &h2d_wptr,
+        .h2d_fin = &h2d_fin,
+        .h2d_ring = &h2d_ring,
+        .d2h_sig = &d2h_sig,
+    };
+    const hooks = WaitHooks{ .ctx = &ctx, .nowNs = WaitCtx.now, .nap = WaitCtx.nap };
+
+    // Kick H2D #1 (fills H2D ring) and D2H #1 (active) at t = 1000.
+    _ = try pair.submitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig1 }, hooks);
+    _ = try pair.submitDir(.d2h, .{ .segs = &seg, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig }, hooks);
+    const bytes_before_wait = pair.telemetrySnapshot().overlapped_bytes_total;
+
+    // Submit H2D #2: blocks in waitForDwordSpace while D2H completes in nap().
+    // Because peer activity is rechecked after submitList returns, H2D #2 must NOT
+    // count as overlapping the already-completed D2H transfer.
+    _ = try pair.submitDir(.h2d, .{ .segs = &seg, .done_sig_va = 0x7148, .done_sig_ptr = &h2d_sig2 }, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(usize, 0), pair.inFlight(.d2h));
+    try std.testing.expectEqual(@as(u64, 0), tel.d2h_inflight_at_h2d_submit);
+    try std.testing.expectEqual(bytes_before_wait, tel.overlapped_bytes_total);
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
 }

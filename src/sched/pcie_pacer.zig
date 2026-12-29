@@ -973,7 +973,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                             .lane = req.lane,
                             .direction = req.direction,
                             .nbytes = req.nbytes,
-                            .request_id = 0,
+                            .request_id = @as(u64, idx) + 1,
                         };
                         if (self.checkCoalesceWindow(sw, req_key, now_ns) > 0) {
                             coal_ready = false;
@@ -1003,7 +1003,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                         .lane = req.lane,
                         .direction = req.direction,
                         .nbytes = req.nbytes,
-                        .request_id = 0,
+                        .request_id = @as(u64, ci) + 1,
                     });
                 }
                 sw.buckets[self.dirSlot(req.direction)].consume(req.nbytes);
@@ -1034,7 +1034,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                             .lane = req.lane,
                             .direction = req.direction,
                             .nbytes = req.nbytes,
-                            .request_id = 0,
+                            .request_id = @as(u64, idx) + 1,
                         };
                         if (self.checkCoalesceWindow(sw, req_key, now_ns) > 0) {
                             coal_ready = false;
@@ -1085,7 +1085,7 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                     .lane = req.lane,
                     .direction = req.direction,
                     .nbytes = req.nbytes,
-                    .request_id = 0,
+                    .request_id = @as(u64, chosen) + 1,
                 });
             }
             const bucket = &sw.buckets[self.dirSlot(req.direction)];
@@ -1719,5 +1719,30 @@ test "PciePacer pickNextGrant enforces DMA-Latte coalescing wait and flush" {
 
     // Previously waited peer 0 request releases immediately from coalesce_ready without a new flush.
     try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, &single, 6500));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer pickNextGrant coalesces identical duplicate urgent candidates distinctly" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xAF0B, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 20_000,
+        .coalesce_min_bytes = 8192,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const dups = [_]PendingRequest{
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+        .{ .peer_id = 0, .lane = .prefetch, .direction = .h2d, .nbytes = 4096 },
+    };
+    // Both distinct 4 KiB candidates count toward the 8 KiB threshold -> flushes once and grants idx 1.
+    try std.testing.expectEqual(@as(?usize, 1), pacer.pickNextGrant(0, &dups, 1000));
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+
+    // Remaining duplicate releases immediately from coalesce_ready without starting a new window.
+    try std.testing.expectEqual(@as(?usize, 0), pacer.pickNextGrant(0, dups[0..1], 1500));
     try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }
