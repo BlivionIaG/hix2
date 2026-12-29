@@ -1170,7 +1170,7 @@ pub fn launchMatmulWithScratch(
             if (use_gemv) {
                 grid = .{ mat.rows / 16, mc, 1 };
                 block = if (k.is_metal and mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8)
-                    .{ if (mat.rows >= 65536) 64 else 256, 1, 1 }
+                    .{ if (mat.rows >= 65536) 64 else if (mat.rows >= 4096 or mat.cols >= 6144) 128 else 256, 1, 1 }
                 else
                     .{ 32, 1, 1 };
             } else if (use_nax_p8) {
