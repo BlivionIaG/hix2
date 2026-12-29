@@ -153,6 +153,7 @@ pub const RingStats = struct {
     drained_ops: u64 = 0,
     bytes_read: u64 = 0,
     backpressure_events: u64 = 0,
+    partial_submits: u64 = 0,
     short_read_retries: u64 = 0,
     transient_retries: u64 = 0,
     retry_exhausted: u64 = 0,
@@ -164,6 +165,7 @@ pub const RingStats = struct {
 const SlotState = enum(u8) {
     free,
     queued,
+    staged,
     in_flight,
     retry_pending,
     completed,
@@ -207,6 +209,13 @@ pub const DirectReadRing = struct {
     sq_tail: usize = 0,
     sq_len: usize = 0,
 
+    // FIFO index ring of slots already written into the shared kernel SQ ring
+    // (`.staged`) whose consumption has not yet been confirmed by `IoUring.submit()`.
+    staged_ring: [MAX_QUEUE_DEPTH]u16 = @splat(0),
+    staged_head: usize = 0,
+    staged_tail: usize = 0,
+    staged_len: usize = 0,
+
     // FIFO index ring of completed slots awaiting caller drain (`.completed`).
     cq_ring: [MAX_QUEUE_DEPTH]u16 = @splat(0),
     cq_head: usize = 0,
@@ -242,12 +251,34 @@ pub const DirectReadRing = struct {
         return self.sq_len;
     }
 
+    pub fn sqStaged(self: *const DirectReadRing) usize {
+        return self.staged_len;
+    }
+
+    pub fn totalPendingSubmit(self: *const DirectReadRing) usize {
+        return self.sq_len + self.staged_len;
+    }
+
     pub fn cqReady(self: *const DirectReadRing) usize {
         return self.cq_len;
     }
 
     pub fn activeSlots(self: *const DirectReadRing) usize {
-        return self.sq_len + self.in_flight + self.cq_len;
+        return self.sq_len + self.staged_len + self.in_flight + self.cq_len;
+    }
+
+    fn pushStaged(self: *DirectReadRing, slot_idx: u16) void {
+        self.staged_ring[self.staged_tail] = slot_idx;
+        self.staged_tail = (self.staged_tail + 1) % self.capacity;
+        self.staged_len += 1;
+    }
+
+    fn popStaged(self: *DirectReadRing) ?u16 {
+        if (self.staged_len == 0) return null;
+        const idx = self.staged_ring[self.staged_head];
+        self.staged_head = (self.staged_head + 1) % self.capacity;
+        self.staged_len -= 1;
+        return idx;
     }
 
     fn pushSq(self: *DirectReadRing, slot_idx: u16) void {
@@ -363,6 +394,42 @@ pub const DirectReadRing = struct {
             .offset = s.cur_offset,
             .retry_attempt = s.retries_used,
         };
+    }
+
+    /// Moves the peeked head SQ entry from `sq_ring` into `staged_ring` without
+    /// counting it as in-flight yet. Call `confirmSubmitted(consumed)` with the
+    /// count returned by `IoUring.submit()` so unconsumed SQEs stay tracked.
+    pub fn stageNextSqe(self: *DirectReadRing) ?SqEntry {
+        const idx = self.popSq() orelse return null;
+        const s = &self.slots[idx];
+        s.state = .staged;
+        self.pushStaged(idx);
+        return .{
+            .slot_idx = idx,
+            .generation = s.generation,
+            .user_data = encodeUserData(s.generation, idx),
+            .ptr = s.cur_ptr,
+            .len = s.rem_len,
+            .offset = s.cur_offset,
+            .retry_attempt = s.retries_used,
+        };
+    }
+
+    /// Confirms that up to `count` FIFO-ordered staged SQEs were consumed by the
+    /// kernel and transitions them from `.staged` to `.in_flight`.
+    pub fn confirmSubmitted(self: *DirectReadRing, count: usize) usize {
+        const n = @min(count, self.staged_len);
+        for (0..n) |_| {
+            const idx = self.popStaged() orelse break;
+            const s = &self.slots[idx];
+            s.state = .in_flight;
+            self.in_flight += 1;
+            self.stats.submitted_ops += 1;
+            if (self.in_flight > self.stats.in_flight_peak) {
+                self.stats.in_flight_peak = self.in_flight;
+            }
+        }
+        return n;
     }
 
     /// Marks the peeked head SQ entry as submitted/in-flight and advances `sq_head`.
@@ -588,11 +655,29 @@ pub const NvmeUringRunner = struct {
     }
 
     /// Submits queued and retry-pending SQ entries for `fd`.
-    /// Leaves entries queued if the kernel `io_uring` SQ reports `SubmissionQueueFull`.
+    /// Leaves entries queued if the kernel `io_uring` SQ reports `SubmissionQueueFull`,
+    /// and preserves any unconsumed tail returned by non-SQPOLL `IoUring.submit()` in
+    /// `state.staged_ring` so it is resubmitted on the next call before being treated
+    /// as in flight (never re-queuing duplicate SQEs).
     pub fn submit(self: *NvmeUringRunner, fd: Fd) !usize {
         if (comptime is_linux) {
             if (self.ring) |*r| {
-                var pushed: usize = 0;
+                const is_sqpoll = (self.ring_flags & linux.IORING_SETUP_SQPOLL) != 0;
+                var total_confirmed: usize = 0;
+
+                // Flush any unconsumed tail already sitting in the shared kernel SQ ring
+                // before staging additional entries so we never duplicate SQEs.
+                if (self.state.sqStaged() > 0) {
+                    const consumed = try r.submit();
+                    const confirm_n = if (is_sqpoll) self.state.sqStaged() else consumed;
+                    total_confirmed += self.state.confirmSubmitted(confirm_n);
+                    if (self.state.sqStaged() > 0) {
+                        self.state.stats.partial_submits += 1;
+                        return total_confirmed;
+                    }
+                }
+
+                var staged_now: usize = 0;
                 while (self.state.peekNextSqe()) |sqe| {
                     _ = r.read(sqe.user_data, fd, .{ .buffer = sqe.ptr[0..sqe.len] }, sqe.offset) catch |err| switch (err) {
                         error.SubmissionQueueFull => {
@@ -600,11 +685,18 @@ pub const NvmeUringRunner = struct {
                             break;
                         },
                     };
-                    _ = self.state.commitNextSqe();
-                    pushed += 1;
+                    _ = self.state.stageNextSqe();
+                    staged_now += 1;
                 }
-                if (pushed > 0) _ = try r.submit();
-                return pushed;
+                if (staged_now > 0) {
+                    const consumed = try r.submit();
+                    const confirm_n = if (is_sqpoll) self.state.sqStaged() else consumed;
+                    total_confirmed += self.state.confirmSubmitted(confirm_n);
+                    if (self.state.sqStaged() > 0) {
+                        self.state.stats.partial_submits += 1;
+                    }
+                }
+                return total_confirmed;
             }
         }
         var executed: usize = 0;
@@ -637,12 +729,16 @@ pub const NvmeUringRunner = struct {
         return self.state.drainCompletions(out);
     }
 
-    /// Drives all currently queued reads (including bounded retries) to completion.
+    /// Drives all currently queued reads (including unconsumed SQ tails and bounded
+    /// retries) to completion without waiting in `reap()` on unsubmitted SQEs.
     pub fn runToCompletion(self: *NvmeUringRunner, fd: Fd, out: []Completion) !usize {
         var total: usize = 0;
-        while (self.state.sqPending() > 0 or self.state.in_flight > 0 or self.state.cqReady() > 0) {
-            if (self.state.sqPending() > 0) {
-                _ = try self.submit(fd);
+        while (self.state.totalPendingSubmit() > 0 or self.state.in_flight > 0 or self.state.cqReady() > 0) {
+            if (self.state.totalPendingSubmit() > 0) {
+                const submitted = try self.submit(fd);
+                if (submitted == 0 and self.state.in_flight == 0 and self.state.cqReady() == 0 and self.state.sqStaged() > 0) {
+                    return error.SubmitStalled;
+                }
             }
             if (self.state.in_flight > 0) {
                 _ = try self.reap(1);
@@ -1014,4 +1110,81 @@ test "NvmeUringRunner end-to-end aligned read round-trip with backpressure" {
     try std.testing.expectEqual(@as(u64, n_pages), runner.state.stats.completed_ok);
     try std.testing.expectEqual(@as(u64, n_pages), runner.state.stats.drained_ops);
     try std.testing.expect(runner.state.stats.backpressure_events >= 1);
+}
+
+test "DirectReadRing partial submit preserves unconsumed tail before in-flight" {
+    const allocator = std.testing.allocator;
+    const n_reqs: usize = 5;
+    const buf = try allocator.alignedAlloc(u8, .fromByteUnits(PAGE_SIZE), PAGE_SIZE * n_reqs);
+    defer allocator.free(buf);
+
+    var ring = DirectReadRing.init(.{ .queue_depth = 64 });
+    var handles: [n_reqs]SlotHandle = undefined;
+    for (0..n_reqs) |i| {
+        handles[i] = try ring.enqueue(.{
+            .offset = @intCast(i * PAGE_SIZE),
+            .dst = buf[i * PAGE_SIZE .. (i + 1) * PAGE_SIZE],
+            .tag = @intCast(100 + i),
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 5), ring.sqPending());
+    try std.testing.expectEqual(@as(usize, 0), ring.sqStaged());
+    try std.testing.expectEqual(@as(usize, 0), ring.in_flight);
+
+    // Stage all 5 SQEs (modeling r.read() calls before r.submit()).
+    var staged_count: usize = 0;
+    while (ring.stageNextSqe()) |_| staged_count += 1;
+    try std.testing.expectEqual(@as(usize, 5), staged_count);
+    try std.testing.expectEqual(@as(usize, 0), ring.sqPending());
+    try std.testing.expectEqual(@as(usize, 5), ring.sqStaged());
+    try std.testing.expectEqual(@as(usize, 5), ring.totalPendingSubmit());
+    try std.testing.expectEqual(@as(usize, 0), ring.in_flight);
+    try std.testing.expectEqual(@as(usize, 5), ring.activeSlots());
+    try std.testing.expectEqual(@as(usize, 59), ring.freeSlots());
+
+    // Premature CQE for a staged (unsubmitted) slot is ignored.
+    try std.testing.expectEqual(CqeAction.ignored_stale, ring.recordCqe(handles[0].user_data, PAGE_SIZE));
+
+    // Wave 1: kernel consumes only 2 of 5 SQEs -> 2 in flight, 3 stay staged.
+    try std.testing.expectEqual(@as(usize, 2), ring.confirmSubmitted(2));
+    try std.testing.expectEqual(@as(usize, 2), ring.in_flight);
+    try std.testing.expectEqual(@as(usize, 3), ring.sqStaged());
+    try std.testing.expectEqual(@as(u64, 2), ring.stats.submitted_ops);
+    // Slot 2 is still staged, not in flight.
+    try std.testing.expectEqual(CqeAction.ignored_stale, ring.recordCqe(handles[2].user_data, PAGE_SIZE));
+
+    // Complete first 2 while tail remains staged.
+    try std.testing.expectEqual(CqeAction.completed, ring.recordCqe(handles[0].user_data, PAGE_SIZE));
+    try std.testing.expectEqual(CqeAction.completed, ring.recordCqe(handles[1].user_data, PAGE_SIZE));
+    try std.testing.expectEqual(@as(usize, 0), ring.in_flight);
+    try std.testing.expectEqual(@as(usize, 3), ring.sqStaged());
+    try std.testing.expectEqual(@as(usize, 2), ring.cqReady());
+
+    // Wave 2: resubmitting unconsumed tail consumes 1 of 3 -> 1 in flight, 2 remain.
+    try std.testing.expectEqual(@as(usize, 1), ring.confirmSubmitted(1));
+    try std.testing.expectEqual(@as(usize, 1), ring.in_flight);
+    try std.testing.expectEqual(@as(usize, 2), ring.sqStaged());
+    try std.testing.expectEqual(@as(u64, 3), ring.stats.submitted_ops);
+    try std.testing.expectEqual(CqeAction.completed, ring.recordCqe(handles[2].user_data, PAGE_SIZE));
+
+    // Wave 3: final resubmit consumes remaining 2 (clamping oversized kernel return cleanly).
+    try std.testing.expectEqual(@as(usize, 2), ring.confirmSubmitted(9));
+    try std.testing.expectEqual(@as(usize, 2), ring.in_flight);
+    try std.testing.expectEqual(@as(usize, 0), ring.sqStaged());
+    try std.testing.expectEqual(@as(usize, 0), ring.totalPendingSubmit());
+    try std.testing.expectEqual(@as(u64, 5), ring.stats.submitted_ops);
+    try std.testing.expectEqual(CqeAction.completed, ring.recordCqe(handles[3].user_data, PAGE_SIZE));
+    try std.testing.expectEqual(CqeAction.completed, ring.recordCqe(handles[4].user_data, PAGE_SIZE));
+
+    var out: [n_reqs]Completion = undefined;
+    try std.testing.expectEqual(n_reqs, ring.drainCompletions(&out));
+    for (out, 0..) |c, i| {
+        try std.testing.expect(c.err == null);
+        try std.testing.expectEqual(@as(u64, 100 + i), c.tag);
+        try std.testing.expectEqual(PAGE_SIZE, c.bytes_read);
+    }
+    try std.testing.expectEqual(@as(usize, 0), ring.activeSlots());
+    try std.testing.expectEqual(@as(usize, 64), ring.freeSlots());
+    try std.testing.expectEqual(@as(u64, 5), ring.stats.completed_ok);
+    try std.testing.expectEqual(@as(u64, 5), ring.stats.drained_ops);
 }
