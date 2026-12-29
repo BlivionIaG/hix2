@@ -1010,10 +1010,10 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_sk_slice_dispatch(
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t unit = (it * mega_ctas + cta) * kTasksPerCta + (wave >> kShift);
         const bool active = (unit < tot_rt);
-        uint64_t d_va = 0ull, xi8 = 0ull, xsc = 0ull, ova = 0ull, ooff = 0ull, xrp = 0ull, orp = 0ull;
-        uint32_t blk = 0u, ostride = 0u, m_act = 0u;
-        bool f32 = false;
         if (active) {
+            uint64_t d_va = 0ull, xi8 = 0ull, xsc = 0ull, ova = 0ull, ooff = 0ull, xrp = 0ull, orp = 0ull;
+            uint32_t blk = 0u, ostride = 0u, m_act = 0u;
+            bool f32 = false;
             resolve_m_task(unit, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
             G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
             qwen4_hi2v7_gemm_wave_m<MaxM, IdentityRows>(
@@ -1022,6 +1022,10 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_sk_slice_dispatch(
         }
         __syncthreads();
         if (active && sk_part == 0u && lane < 16u) {
+            uint64_t d_va = 0ull, xi8 = 0ull, xsc = 0ull, ova = 0ull, ooff = 0ull, xrp = 0ull, orp = 0ull;
+            uint32_t blk = 0u, ostride = 0u, m_act = 0u;
+            bool f32 = false;
+            resolve_m_task(unit, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
             G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
             const uint32_t row = (blk << 4) + lane;
             if (row < desc->r_total) {
