@@ -5,7 +5,9 @@
 //! SPIR-V 1.6 (`0x00010600`) binary modules using:
 //!   - `PhysicalStorageBuffer64` 64-bit GPU pointers in a `PushConstant` `Block`
 //!   - `OpExecutionMode ... LocalSize <block_threads> 1 1`
-//!   - `OpExecutionMode ... SubgroupSize 32` (`SubgroupDispatch` capability)
+//!     (Wave32 subgroup size is selected at pipeline creation via Vulkan 1.3
+//!      `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo.requiredSubgroupSize = 32`;
+//!      `OpExecutionMode SubgroupSize` requires OpenCL `SubgroupDispatch`/`Kernel`.)
 //!   - `OpGroupNonUniformFAdd` / `OpGroupNonUniformFMax` / `OpGroupNonUniformShuffleXor`
 //!   - `Aligned` + optional `Nontemporal` memory operands on global accesses
 //!   - Bounds-guarded `Workgroup` (LDS) loads/stores and `OpControlBarrier`
@@ -132,7 +134,6 @@ const Cap = struct {
     const shader: u32 = 1;
     const float16: u32 = 9;
     const int64: u32 = 11;
-    const subgroup_dispatch: u32 = 58;
     const group_non_uniform: u32 = 61;
     const group_non_uniform_arithmetic: u32 = 63;
     const group_non_uniform_shuffle: u32 = 65;
@@ -153,7 +154,6 @@ const ExecModel = struct {
 
 const ExecMode = struct {
     const local_size: u32 = 17;
-    const subgroup_size: u32 = 35;
 };
 
 const Storage = struct {
@@ -330,7 +330,6 @@ const ModuleBuilder = struct {
             Cap.shader,
             Cap.float16,
             Cap.int64,
-            Cap.subgroup_dispatch,
             Cap.group_non_uniform,
             Cap.group_non_uniform_arithmetic,
             Cap.group_non_uniform_shuffle,
@@ -648,11 +647,6 @@ const ModuleBuilder = struct {
             k.block_threads,
             1,
             1,
-        });
-        try emitInst(&self.exec_modes, self.allocator, Op.execution_mode, &.{
-            fn_id,
-            ExecMode.subgroup_size,
-            ast.wave_size,
         });
 
         // Function definition: all Function-storage OpVariables live strictly in entry block.
@@ -1239,11 +1233,12 @@ const FuncEmitter = struct {
 
                     try self.emitInstFn(Op.branch, &.{header_lbl});
                     try self.emitInstFn(Op.label, &.{header_lbl});
-                    try self.emitInstFn(Op.loop_merge, &.{ merge_lbl, cont_lbl, 0 });
                     const cur_h = self.mb.allocId();
                     try self.emitInstFn(Op.load, &.{ iv_ty, cur_h, iv_ptr });
                     const cond = self.mb.allocId();
                     try self.emitInstFn(lt_op, &.{ self.mb.ty_bool, cond, cur_h, stop_v.id });
+                    // SPIR-V requires OpLoopMerge immediately before OpBranch/OpBranchConditional.
+                    try self.emitInstFn(Op.loop_merge, &.{ merge_lbl, cont_lbl, 0 });
                     try self.emitInstFn(Op.branch_conditional, &.{ cond, body_lbl, merge_lbl });
 
                     try self.emitInstFn(Op.label, &.{body_lbl});
@@ -1332,7 +1327,7 @@ pub const SpirvValidationError = error{
     InvalidMemoryModel,
     MissingEntryPoint,
     MissingLocalSize,
-    MissingSubgroupSize32,
+    InvalidLoopMergePlacement,
     UnbalancedFunction,
     UnbalancedBlock,
     InvalidTerminator,
@@ -1345,7 +1340,7 @@ pub const ValidationInfo = struct {
     bound: u32,
     entry_points: u32,
     capabilities: u32,
-    has_subgroup_size_32: bool,
+    has_local_size: bool,
     has_physical_storage_buffer_ext: bool,
     has_nontemporal: bool,
     has_group_non_uniform_fadd: bool,
@@ -1435,7 +1430,7 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         .bound = bound,
         .entry_points = 0,
         .capabilities = 0,
-        .has_subgroup_size_32 = false,
+        .has_local_size = false,
         .has_physical_storage_buffer_ext = false,
         .has_nontemporal = false,
         .has_group_non_uniform_fadd = false,
@@ -1453,11 +1448,11 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
     var has_gnu_shuffle = false;
     var has_psb64_mem_model = false;
     var local_size_modes: u32 = 0;
-    var subgroup_size_32_modes: u32 = 0;
 
     var section: u8 = 0;
     var in_func = false;
     var in_block = false;
+    var prev_was_loop_merge = false;
     var str_buf: [128]u8 = undefined;
 
     var pos: usize = 5;
@@ -1473,6 +1468,7 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
         const op1: u32 = if (ops_len >= 2) std.mem.readInt(u32, bytes[(pos + 2) * 4 ..][0..4], .little) else 0;
         const op2: u32 = if (ops_len >= 3) std.mem.readInt(u32, bytes[(pos + 3) * 4 ..][0..4], .little) else 0;
         const op3: u32 = if (ops_len >= 4) std.mem.readInt(u32, bytes[(pos + 4) * 4 ..][0..4], .little) else 0;
+        const op4: u32 = if (ops_len >= 5) std.mem.readInt(u32, bytes[(pos + 5) * 4 ..][0..4], .little) else 0;
 
         // Section ordering check.
         const inst_sec: u8 = sectionOf(opcode) orelse if (in_func) 10 else 9;
@@ -1528,10 +1524,7 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                 try checkId(op0, bound);
                 if (op1 == ExecMode.local_size and ops_len == 5) {
                     local_size_modes += 1;
-                }
-                if (op1 == ExecMode.subgroup_size and ops_len == 3 and op2 == ast.wave_size) {
-                    subgroup_size_32_modes += 1;
-                    info.has_subgroup_size_32 = true;
+                    info.has_local_size = true;
                 }
             },
             Op.function => {
@@ -1576,27 +1569,30 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
             },
             Op.group_non_uniform_f_add => {
                 if (!in_func or !in_block) return error.CodeOutsideBlock;
-                if (ops_len < 4) return error.InvalidInstructionLength;
+                if (ops_len < 5) return error.InvalidInstructionLength;
                 try checkId(op0, bound);
                 try checkId(op1, bound);
                 try checkId(op2, bound);
+                try checkId(op4, bound);
                 info.has_group_non_uniform_fadd = true;
             },
             Op.group_non_uniform_f_max => {
                 if (!in_func or !in_block) return error.CodeOutsideBlock;
-                if (ops_len < 4) return error.InvalidInstructionLength;
+                if (ops_len < 5) return error.InvalidInstructionLength;
                 try checkId(op0, bound);
                 try checkId(op1, bound);
                 try checkId(op2, bound);
+                try checkId(op4, bound);
                 info.has_group_non_uniform_fmax = true;
             },
             Op.group_non_uniform_shuffle_xor => {
                 if (!in_func or !in_block) return error.CodeOutsideBlock;
-                if (ops_len != 4) return error.InvalidInstructionLength;
+                if (ops_len != 5) return error.InvalidInstructionLength;
                 try checkId(op0, bound);
                 try checkId(op1, bound);
                 try checkId(op2, bound);
                 try checkId(op3, bound);
+                try checkId(op4, bound);
                 info.has_group_non_uniform_shuffle_xor = true;
             },
             Op.control_barrier => {
@@ -1612,7 +1608,16 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                     if (!in_func) return error.CodeOutsideFunction;
                     if (!in_block) return error.CodeOutsideBlock;
                 }
-                if (isTerminator(opcode)) {
+                if (opcode == Op.loop_merge) {
+                    if (ops_len < 3) return error.InvalidInstructionLength;
+                    try checkId(op0, bound);
+                    try checkId(op1, bound);
+                    prev_was_loop_merge = true;
+                } else if (isTerminator(opcode)) {
+                    if (prev_was_loop_merge and opcode != Op.branch and opcode != Op.branch_conditional) {
+                        return error.InvalidLoopMergePlacement;
+                    }
+                    prev_was_loop_merge = false;
                     if (!in_block) return error.InvalidTerminator;
                     if (opcode == Op.branch) {
                         if (ops_len != 1) return error.InvalidInstructionLength;
@@ -1624,6 +1629,8 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
                         try checkId(op2, bound);
                     }
                     in_block = false;
+                } else if (prev_was_loop_merge) {
+                    return error.InvalidLoopMergePlacement;
                 }
             },
         }
@@ -1638,7 +1645,6 @@ pub fn validateSpirv(bytes: []const u8) SpirvValidationError!ValidationInfo {
     if (!has_psb64_mem_model) return error.InvalidMemoryModel;
     if (info.entry_points == 0) return error.MissingEntryPoint;
     if (local_size_modes < info.entry_points) return error.MissingLocalSize;
-    if (subgroup_size_32_modes < info.entry_points) return error.MissingSubgroupSize32;
 
     return info;
 }

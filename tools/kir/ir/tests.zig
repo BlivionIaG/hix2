@@ -673,7 +673,7 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
 
     const mod_info = try emit_spirv.validateSpirv(mod_a);
     try std.testing.expectEqual(@as(u32, 5), mod_info.entry_points);
-    try std.testing.expect(mod_info.has_subgroup_size_32);
+    try std.testing.expect(mod_info.has_local_size);
     try std.testing.expect(mod_info.has_physical_storage_buffer_ext);
     try std.testing.expect(mod_info.has_nontemporal);
     try std.testing.expect(mod_info.has_group_non_uniform_fadd);
@@ -689,9 +689,9 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
 
         const info = try emit_spirv.validateSpirv(spv_a);
         try std.testing.expectEqual(@as(u32, 1), info.entry_points);
-        try std.testing.expect(info.has_subgroup_size_32);
+        try std.testing.expect(info.has_local_size);
         try std.testing.expect(info.has_physical_storage_buffer_ext);
-        try std.testing.expect(info.capabilities >= 8);
+        try std.testing.expect(info.capabilities >= 7);
 
         if (idx == 0) {
             // rms_norm_f16 uses WaveSum + Workgroup Barrier.
@@ -704,35 +704,49 @@ test "SPIR-V 1.6 lowering of all 5 shared ops is deterministic and structurally 
     }
 }
 
+fn buildSpvFullProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_full_probe", 64);
+    errdefer b.deinit();
+
+    const p_in = try b.addParam("in_buf", .ptr_const, .f32);
+    const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
+    const p_flag = try b.addParam("flag", .scalar, .bool);
+    const p_idx = try b.addParam("dyn_idx", .scalar, .i32);
+    const s_buf = try b.addLds("s_buf", .f16, 8);
+
+    const lane = try b.laneId();
+    const wave = try b.waveId();
+    const x_d = try b.declVar("x", .f32, false, try b.loadGlobal(p_in, lane, .dlc));
+    const peer_d = try b.declVar("peer", .f32, false, try b.laneShuffleXor(try b.varRef(x_d.var_id), 16));
+    const mx_d = try b.declVar("mx", .f32, false, try b.waveMax(try b.bin(.add, try b.varRef(x_d.var_id), try b.varRef(peer_d.var_id))));
+
+    const st_lds = try b.storeLds(s_buf, try b.param(p_idx), try b.varRef(mx_d.var_id));
+    const bar = try b.barrier();
+    const ld_lds = try b.declVar("lv", .f32, true, try b.loadLds(s_buf, try b.param(p_idx)));
+    const neg_upd = try b.assign(ld_lds.var_id, try b.neg(try b.cast(.f16, try b.varRef(ld_lds.var_id))));
+    const pos_upd = try b.assign(ld_lds.var_id, try b.bin(.add, try b.varRef(ld_lds.var_id), try b.cast(.f32, wave)));
+    const ifs = try b.ifStmt(try b.param(p_flag), &.{pos_upd}, &.{neg_upd});
+    const st_out = try b.storeGlobal(p_out, lane, try b.varRef(ld_lds.var_id), .nontemporal);
+
+    return try b.finish(&.{ x_d.stmt_id, peer_d.stmt_id, mx_d.stmt_id, st_lds, bar, ld_lds.stmt_id, ifs, st_out });
+}
+
+fn buildSpvLoopBoundsProbe(allocator: std.mem.Allocator) !ast.Kernel {
+    var b = ast.Builder.init(allocator, "spv_loop_bounds", 32);
+    errdefer b.deinit();
+    const iv_u = try b.addLoopIterVar("i", .u32);
+    const lp_u = try b.loop(iv_u, try b.constU32(0), try b.constU32(0xffff_fff0), try b.constU32(0x1000_0000), &.{});
+    const iv_i = try b.addLoopIterVar("j", .i32);
+    const lp_i = try b.loop(iv_i, try b.constI32(std.math.maxInt(i32) - 10), try b.constI32(std.math.maxInt(i32)), try b.constI32(16), &.{});
+    return try b.finish(&.{ lp_u, lp_i });
+}
+
 test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else, and near-max loops" {
     const allocator = std.testing.allocator;
 
     // 1) WaveMax + LaneShuffleXor + DLC load + i32/u32/bool casts + if/else.
     {
-        var b = ast.Builder.init(allocator, "spv_full_probe", 64);
-        defer b.deinit();
-
-        const p_in = try b.addParam("in_buf", .ptr_const, .f32);
-        const p_out = try b.addParam("out_buf", .ptr_mut, .f32);
-        const p_flag = try b.addParam("flag", .scalar, .bool);
-        const p_idx = try b.addParam("dyn_idx", .scalar, .i32);
-        const s_buf = try b.addLds("s_buf", .f16, 8);
-
-        const lane = try b.laneId();
-        const wave = try b.waveId();
-        const x_d = try b.declVar("x", .f32, false, try b.loadGlobal(p_in, lane, .dlc));
-        const peer_d = try b.declVar("peer", .f32, false, try b.laneShuffleXor(try b.varRef(x_d.var_id), 16));
-        const mx_d = try b.declVar("mx", .f32, false, try b.waveMax(try b.bin(.add, try b.varRef(x_d.var_id), try b.varRef(peer_d.var_id))));
-
-        const st_lds = try b.storeLds(s_buf, try b.param(p_idx), try b.varRef(mx_d.var_id));
-        const bar = try b.barrier();
-        const ld_lds = try b.declVar("lv", .f32, true, try b.loadLds(s_buf, try b.param(p_idx)));
-        const neg_upd = try b.assign(ld_lds.var_id, try b.neg(try b.cast(.f16, try b.varRef(ld_lds.var_id))));
-        const pos_upd = try b.assign(ld_lds.var_id, try b.bin(.add, try b.varRef(ld_lds.var_id), try b.cast(.f32, wave)));
-        const ifs = try b.ifStmt(try b.param(p_flag), &.{pos_upd}, &.{neg_upd});
-        const st_out = try b.storeGlobal(p_out, lane, try b.varRef(ld_lds.var_id), .nontemporal);
-
-        var k = try b.finish(&.{ x_d.stmt_id, peer_d.stmt_id, mx_d.stmt_id, st_lds, bar, ld_lds.stmt_id, ifs, st_out });
+        var k = try buildSpvFullProbe(allocator);
         defer k.deinit(allocator);
 
         const spv = try emit_spirv.emitKernel(&k, allocator);
@@ -746,20 +760,14 @@ test "SPIR-V 1.6 covers WaveMax, LaneShuffleXor, DLC, LDS bounds, casts, if/else
 
     // 2) Zero-param kernel with u32 and i32 loops near max bounds.
     {
-        var b = ast.Builder.init(allocator, "spv_loop_bounds", 32);
-        defer b.deinit();
-        const iv_u = try b.addLoopIterVar("i", .u32);
-        const lp_u = try b.loop(iv_u, try b.constU32(0), try b.constU32(0xffff_fff0), try b.constU32(0x1000_0000), &.{});
-        const iv_i = try b.addLoopIterVar("j", .i32);
-        const lp_i = try b.loop(iv_i, try b.constI32(std.math.maxInt(i32) - 10), try b.constI32(std.math.maxInt(i32)), try b.constI32(16), &.{});
-        var k = try b.finish(&.{ lp_u, lp_i });
+        var k = try buildSpvLoopBoundsProbe(allocator);
         defer k.deinit(allocator);
 
         const spv = try emit_spirv.emitKernel(&k, allocator);
         defer allocator.free(spv);
         const info = try emit_spirv.validateSpirv(spv);
         try std.testing.expectEqual(@as(u32, 1), info.entry_points);
-        try std.testing.expect(info.has_subgroup_size_32);
+        try std.testing.expect(info.has_local_size);
     }
 }
 
@@ -882,4 +890,16 @@ test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_
         defer allocator.free(fname);
         try dir.writeFile(io.io(), .{ .sub_path = fname, .data = k_spv });
     }
+
+    var full_probe = try buildSpvFullProbe(allocator);
+    defer full_probe.deinit(allocator);
+    const full_spv = try emit_spirv.emitKernel(&full_probe, allocator);
+    defer allocator.free(full_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_full_probe.spv", .data = full_spv });
+
+    var loop_probe = try buildSpvLoopBoundsProbe(allocator);
+    defer loop_probe.deinit(allocator);
+    const loop_spv = try emit_spirv.emitKernel(&loop_probe, allocator);
+    defer allocator.free(loop_spv);
+    try dir.writeFile(io.io(), .{ .sub_path = "spv_loop_bounds.spv", .data = loop_spv });
 }
