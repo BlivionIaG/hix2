@@ -731,8 +731,6 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
         const uint32_t dr_half = lane >> 4;
         const uint32_t dr_row = (rt << 4) + dr_in;
         const uint32_t n_grp = k_cols >> 7;
-        G_CPTR(uint16_t) draft_sc = reinterpret_cast<G_CPTR(uint16_t)>(desc->draft_scale_va);
-        G_CPTR(uint16_t) draft_zp = reinterpret_cast<G_CPTR(uint16_t)>(desc->draft_zp_va);
         float dacc[MaxM];
         #pragma unroll
         for (uint32_t m = 0u; m < MaxM; ++m) dacc[m] = 0.0f;
@@ -741,25 +739,25 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
             const uint32_t tw = qwen4_v7_load_u32_var(codes, is_soa, 16u, kt, rt, n_rt, lane);
             const uint32_t w_row = hix2_kir::kir_bpermute_lane(dr_in, tw);
             const uint32_t sh = dr_half << 4;
-            const uint32_t q03 = (w_row >> sh) & 0x03u | (((w_row >> sh) & 0x0Cu) << 6) |
-                (((w_row >> sh) & 0x30u) << 12) | (((w_row >> sh) & 0xC0u) << 18);
-            const uint32_t q47 = ((w_row >> (sh + 8u)) & 0x03u) | ((((w_row >> (sh + 8u)) & 0x0Cu) << 6)) |
-                ((((w_row >> (sh + 8u)) & 0x30u) << 12)) | ((((w_row >> (sh + 8u)) & 0xC0u) << 18));
             const uint32_t grp = (kt << 4) >> 7;
             const uint32_t gidx = dr_row * n_grp + grp;
-            const float sc = hix2_h_bits2f(draft_sc[gidx]);
-            const float zp = hix2_h_bits2f(draft_zp[gidx]);
+            const float sc = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(desc->draft_scale_va)[gidx]);
+            const float zp = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(desc->draft_zp_va)[gidx]);
             const uint32_t x_col = (kt << 2) + (dr_half << 1);
-            #pragma unroll
-            for (uint32_t m = 0u; m < MaxM; ++m) {
-                if (m >= m_act) break;
-                const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(xr) * k_u32 + x_col);
-                int32_t dq = hix2_kir::kir_dot4_i8(q03, xv.x, 0);
-                dq = hix2_kir::kir_dot4_i8(q47, xv.y, dq);
-                int32_t sx = hix2_kir::kir_dot4_i8(0x01010101u, xv.x, 0);
-                sx = hix2_kir::kir_dot4_i8(0x01010101u, xv.y, sx);
-                dacc[m] += static_cast<float>(dq) * sc - static_cast<float>(sx) * zp;
+            #pragma unroll 1
+            for (uint32_t qh = 0u; qh < 2u; ++qh) {
+                const uint32_t b = (w_row >> (sh + (qh << 3))) & 0xFFu;
+                const uint32_t qw = (b & 0x03u) | ((b & 0x0Cu) << 6) |
+                    ((b & 0x30u) << 12) | ((b & 0xC0u) << 18);
+                #pragma unroll
+                for (uint32_t m = 0u; m < MaxM; ++m) {
+                    if (m >= m_act) break;
+                    const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                    const uint32_t xv = x_u32_base[static_cast<size_t>(xr) * k_u32 + x_col + qh];
+                    const int32_t dq = hix2_kir::kir_dot4_i8(qw, xv, 0);
+                    const int32_t sx = hix2_kir::kir_dot4_i8(0x01010101u, xv, 0);
+                    dacc[m] += static_cast<float>(dq) * sc - static_cast<float>(sx) * zp;
+                }
             }
         }
         #pragma unroll
