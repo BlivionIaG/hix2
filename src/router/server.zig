@@ -6,6 +6,7 @@ const http_wire = @import("http_wire.zig");
 pub const DEFAULT_MAX_AFFINITY_ENTRIES: usize = 16_384;
 pub const DEFAULT_MAX_ACTIVE_CONNS: usize = 256;
 pub const DEFAULT_CLIENT_READ_TIMEOUT_MS: u32 = 30_000;
+pub const DEFAULT_HEALTH_POLL_TIMEOUT_MS: u32 = 2_000;
 
 pub const RouterConfig = struct {
     host: []const u8 = "0.0.0.0",
@@ -15,6 +16,8 @@ pub const RouterConfig = struct {
     max_prefill_queue_tokens: u64 = 262_144,
     max_decode_itl_p95_ms: f32 = 0.0,
     health_poll_interval_ms: u64 = 500,
+    /// Socket read/write timeout for `/health` probes (0 disables).
+    health_poll_timeout_ms: u32 = DEFAULT_HEALTH_POLL_TIMEOUT_MS,
     max_body_bytes: usize = http_wire.MAX_BODY_BYTES,
     /// Upper bound on retained `cache_key` and `prefix_hash` affinity entries per map.
     max_affinity_entries: usize = DEFAULT_MAX_AFFINITY_ENTRIES,
@@ -25,7 +28,6 @@ pub const RouterConfig = struct {
 };
 
 fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_ms: u32) void {
-    if (timeout_ms == 0) return;
     const fd = stream.socket.handle;
     if (comptime builtin.os.tag == .linux) {
         const tv = std.os.linux.timeval{
@@ -33,12 +35,57 @@ fn setSocketReadTimeout(stream: std.Io.net.Stream, timeout_ms: u32) void {
             .usec = @intCast((timeout_ms % 1000) * 1000),
         };
         _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.os.linux.timeval));
-    } else if (comptime builtin.os.tag != .windows) {
+    } else if (comptime builtin.os.tag == .windows) {
+        const WinSock = struct {
+            const SOL_SOCKET: c_int = 0xffff;
+            const SO_RCVTIMEO: c_int = 0x1006;
+            extern "ws2_32" fn setsockopt(
+                s: @TypeOf(fd),
+                level: c_int,
+                optname: c_int,
+                optval: ?[*]const u8,
+                optlen: c_int,
+            ) callconv(.winapi) c_int;
+        };
+        const ms: u32 = timeout_ms;
+        _ = WinSock.setsockopt(fd, WinSock.SOL_SOCKET, WinSock.SO_RCVTIMEO, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
+    } else {
         const tv = std.c.timeval{
             .sec = @intCast(timeout_ms / 1000),
             .usec = @intCast((timeout_ms % 1000) * 1000),
         };
         _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
+    }
+}
+
+fn setSocketWriteTimeout(stream: std.Io.net.Stream, timeout_ms: u32) void {
+    const fd = stream.socket.handle;
+    if (comptime builtin.os.tag == .linux) {
+        const tv = std.os.linux.timeval{
+            .sec = @intCast(timeout_ms / 1000),
+            .usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(std.os.linux.timeval));
+    } else if (comptime builtin.os.tag == .windows) {
+        const WinSock = struct {
+            const SOL_SOCKET: c_int = 0xffff;
+            const SO_SNDTIMEO: c_int = 0x1005;
+            extern "ws2_32" fn setsockopt(
+                s: @TypeOf(fd),
+                level: c_int,
+                optname: c_int,
+                optval: ?[*]const u8,
+                optlen: c_int,
+            ) callconv(.winapi) c_int;
+        };
+        const ms: u32 = timeout_ms;
+        _ = WinSock.setsockopt(fd, WinSock.SOL_SOCKET, WinSock.SO_SNDTIMEO, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
+    } else {
+        const tv = std.c.timeval{
+            .sec = @intCast(timeout_ms / 1000),
+            .usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
     }
 }
 
@@ -199,13 +246,18 @@ fn readFullHttpResponse(
             }
         }
 
-        const n = readStreamSome(stream, io, &tmp) catch break;
+        const n = readStreamSome(stream, io, &tmp) catch |err| {
+            return err;
+        };
         if (n == 0) break;
         if (buf.items.len > max_body_bytes + http_wire.MAX_HEADER_BYTES) return error.BodyTooLarge;
         try buf.appendSlice(allocator, tmp[0..n]);
     }
 
     const pr = parsed_opt orelse return error.InvalidHttpResponse;
+    if (pr.content_length) |cl| {
+        if (buf.items.len < pr.header_end + cl) return error.UnexpectedEof;
+    }
     if (pr.chunked) {
         if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
             buf.deinit(allocator);
@@ -411,6 +463,8 @@ pub const RouterServer = struct {
 
         const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
         defer upstream.close(self.io);
+        setSocketReadTimeout(upstream, self.cfg.health_poll_timeout_ms);
+        setSocketWriteTimeout(upstream, self.cfg.health_poll_timeout_ms);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port);
         defer self.allocator.free(host_hdr);
@@ -1034,7 +1088,19 @@ pub const RouterServer = struct {
         fn run(ctx: *@This()) void {
             var b: [1]u8 = undefined;
             while (!ctx.done.load(.acquire)) {
-                const n = readStreamSome(ctx.client, ctx.io, &b) catch 0;
+                const n = readStreamSome(ctx.client, ctx.io, &b) catch |err| {
+                    // Timeout / would-block on an idle live SSE client is NOT EOF.
+                    if (std.mem.eql(u8, @errorName(err), "WouldBlock") or
+                        std.mem.eql(u8, @errorName(err), "Timeout"))
+                    {
+                        continue;
+                    }
+                    if (!ctx.done.load(.acquire)) {
+                        ctx.aborted.store(true, .release);
+                        ctx.upstream.shutdown(ctx.io, .both) catch {};
+                    }
+                    return;
+                };
                 if (n == 0) {
                     if (!ctx.done.load(.acquire)) {
                         ctx.aborted.store(true, .release);
@@ -1060,6 +1126,8 @@ pub const RouterServer = struct {
         };
         var watcher_thr: ?std.Thread = null;
         if (watch_disconnect) {
+            // Clear the request-read timeout while watching an idle live SSE client.
+            setSocketReadTimeout(client, 0);
             watcher_thr = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&watcher_ctx}) catch null;
         }
         defer {
