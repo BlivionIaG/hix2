@@ -1590,6 +1590,31 @@ pub const DeepSeek41ActProgRuntime = struct {
     allocated_ranks: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
     tp_world: u32,
 
+    pub fn validateForModel(
+        mc: *const model_config.ModelConfig,
+        prog: *const glp.ActProg,
+        hook_point: glp.HookPoint,
+    ) !void {
+        const table = ds41_cfg.glpHookTable(mc);
+        if ((table.supported_hooks_mask & hook_point.bit()) == 0 and hook_point != table.default_hook) {
+            return error.GlpHookUnsupportedForModel;
+        }
+        const eff_hc: u32 = @max(@as(u32, 1), mc.hc_count);
+        const is_single_row_hook = (hook_point == .attn_out_pre_residual or hook_point == .ffn_out_pre_residual);
+        if (prog.stream_conv == .concat and (hook_point == .hc_fold_pre_engram or is_single_row_hook)) {
+            return error.GlpCannotArmCompanionWriter;
+        }
+        const expected_d: u32 = if (prog.stream_conv == .concat)
+            mc.hidden_size * eff_hc
+        else
+            mc.hidden_size;
+        if (prog.hidden_size != expected_d) return error.ActProgInvalidHiddenSize;
+        if (!is_single_row_hook and (prog.stream_conv == .mean or prog.stream_conv == .per_stream)) {
+            if (@max(@as(u32, 1), prog.hc_count) != eff_hc) return error.ActProgInvalidHiddenSize;
+        }
+        try glp.validateActProg(prog.insts, prog.vecs, prog.n_vecs, prog.hidden_size);
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -1606,13 +1631,7 @@ pub const DeepSeek41ActProgRuntime = struct {
         mem_kind: hal.MemKind,
     ) !DeepSeek41ActProgRuntime {
         if (dev_indices.len == 0 or dev_indices.len > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
-        const table = ds41_cfg.glpHookTable(mc);
-        if ((table.supported_hooks_mask & hook_point.bit()) == 0 and hook_point != table.default_hook) {
-            return error.GlpHookUnsupportedForModel;
-        }
-        if (hook_point == .hc_fold_pre_engram and prog.stream_conv == .concat) {
-            return error.GlpCannotArmCompanionWriter;
-        }
+        try validateForModel(mc, prog, hook_point);
         const n_layers: usize = @min(layer_active_in.len, glp.MAX_LAYERS);
         const layer_active = try allocator.alloc(bool, n_layers);
         errdefer allocator.free(layer_active);
@@ -11953,4 +11972,31 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     try std.testing.expectEqual(@as(u64, 0x2222), std.mem.readInt(u64, ka_bytes[@offsetOf(abi.Hix2GlpArgs, "tok_layer_masks_va")..][0..8], .little));
     try std.testing.expectEqual(@as(u64, 0x3333), std.mem.readInt(u64, ka_bytes[128 + @offsetOf(glp_runtime.ActProgArgs, "tok_alphas_va") ..][0..8], .little));
     try std.testing.expectEqual(@as(u64, 0x4444), std.mem.readInt(u64, ka_bytes[128 + @offsetOf(glp_runtime.ActProgArgs, "tok_layer_masks_va") ..][0..8], .little));
+
+    // 5. ASP width/stream validation rejects mismatched hidden_size, mismatched hc_count, and concat on companion hooks before upload.
+    var asp_mc = ds41_cfg.defaultModelConfig();
+    asp_mc.hidden_size = 4;
+    asp_mc.hc_count = 4;
+    var ok_insts = [_]glp.ActProgInst{.{ .opcode = @backingInt(glp.ActProgOpcode.norm_preserve) }};
+    var bad_prog = glp.ActProg{
+        .allocator = alloc,
+        .insts = &ok_insts,
+        .vecs = &.{},
+        .n_vecs = 0,
+        .hidden_size = 8, // wrong width for non-concat
+        .hc_count = 4,
+        .stream_conv = .mean,
+        .flags = 0,
+    };
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram));
+    bad_prog.hidden_size = 4;
+    bad_prog.hc_count = 2; // mismatched hc_count
+    try std.testing.expectError(error.ActProgInvalidHiddenSize, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer));
+    bad_prog.hc_count = 4;
+    try DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram);
+    bad_prog.stream_conv = .concat;
+    bad_prog.hidden_size = 16;
+    try std.testing.expectError(error.GlpCannotArmCompanionWriter, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .hc_fold_pre_engram));
+    try std.testing.expectError(error.GlpCannotArmCompanionWriter, DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .attn_out_pre_residual));
+    try DeepSeek41ActProgRuntime.validateForModel(&asp_mc, &bad_prog, .residual_stream_post_layer);
 }
