@@ -1632,9 +1632,10 @@ pub const DeepSeek41ActProgRuntime = struct {
     ) !DeepSeek41ActProgRuntime {
         if (dev_indices.len == 0 or dev_indices.len > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
         try validateForModel(mc, prog, hook_point);
+        var owned_by_rt = false;
         const n_layers: usize = @min(layer_active_in.len, glp.MAX_LAYERS);
         const layer_active = try allocator.alloc(bool, n_layers);
-        errdefer allocator.free(layer_active);
+        errdefer if (!owned_by_rt) allocator.free(layer_active);
         @memcpy(layer_active, layer_active_in[0..n_layers]);
 
         var mask_words: [2]u64 = .{ 0, 0 };
@@ -1653,7 +1654,7 @@ pub const DeepSeek41ActProgRuntime = struct {
 
         const max_m: usize = @max(@as(usize, @intCast(max_chunk)), 64);
         const host_tok_alphas = try allocator.alloc(f32, max_m);
-        errdefer allocator.free(host_tok_alphas);
+        errdefer if (!owned_by_rt) allocator.free(host_tok_alphas);
         @memset(host_tok_alphas, default_alpha);
 
         var rt = DeepSeek41ActProgRuntime{
@@ -1666,6 +1667,7 @@ pub const DeepSeek41ActProgRuntime = struct {
             .host_tok_alphas = host_tok_alphas,
             .tp_world = @intCast(dev_indices.len),
         };
+        owned_by_rt = true;
         errdefer rt.deinit();
 
         for (dev_indices, 0..) |dev_idx, r| {
