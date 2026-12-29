@@ -8962,20 +8962,18 @@ fn submitLayerMoePreRouter(
                 _ = try submitDenseExSplitK(self, rk, m_tot, H, &rtr_seg, null, q_pipe);
             }
             const sh_matches_w13 = !lw.moe.w13.needs_pair_quant and lw.moe.w13.isFitq() and v5InputQuantMatches(lw.moe.sh_gate, lw.moe.w13);
-            if (!rk.k.is_metal) {
-                try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
-                if (sh_matches_w13) {
-                    state.early_fwht_w13[r] = true;
-                } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
-                    if (lw.moe.w13.isFitq()) {
-                        try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
-                    } else if (lw.moe.w13.isGgml()) {
-                        try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
-                    } else {
-                        try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
-                    }
-                    state.early_fwht_w13[r] = true;
+            try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
+            if (sh_matches_w13) {
+                state.early_fwht_w13[r] = true;
+            } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
+                if (lw.moe.w13.isFitq()) {
+                    try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
+                } else if (lw.moe.w13.isGgml()) {
+                    try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
+                } else {
+                    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
                 }
+                state.early_fwht_w13[r] = true;
             }
             const rs = abi.Hix2Qwen4RouterSelectArgs{
                 .logits_va = rk.scratch.r_out.va,
@@ -9008,11 +9006,7 @@ fn submitLayerMoePreRouter(
                 try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             }
             try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
-            if (rk.k.is_metal) {
-                try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
-            } else {
-                try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
-            }
+            try advanceSharedExpert(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par);
         } else {
             const ra = abi.Hix2Qwen4RouterTopk8Args{
                 .x_va = rk.scratch.blk_in.va,
