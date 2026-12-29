@@ -133,6 +133,7 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: VkStructureType = 100005
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1000059001;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: VkStructureType = 1000060000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: VkStructureType = 1000082000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: VkStructureType = 1000094000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: VkStructureType = 1000207000;
 pub const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: VkStructureType = 1000207002;
 pub const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: VkStructureType = 1000207003;
@@ -455,6 +456,15 @@ pub const VkPhysicalDeviceFeatures2 = extern struct {
     sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
     pNext: ?*anyopaque = null,
     features: VkPhysicalDeviceFeatures = .{},
+};
+
+pub const VkPhysicalDeviceSubgroupProperties = extern struct {
+    sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+    pNext: ?*anyopaque = null,
+    subgroupSize: u32 = 0,
+    supportedStages: VkShaderStageFlags = 0,
+    supportedOperations: VkFlags = 0,
+    quadOperationsInAllStages: VkBool32 = 0,
 };
 
 pub const VkPhysicalDeviceSubgroupSizeControlProperties = extern struct {
@@ -1007,6 +1017,22 @@ pub fn deviceTypeRank(device_type: VkPhysicalDeviceType) u8 {
         VK_PHYSICAL_DEVICE_TYPE_CPU => 1,
         else => 0,
     };
+}
+
+pub fn resolveSubgroupRange(ctrl_min: u32, ctrl_max: u32, core_size: u32) struct { min: u32, max: u32 } {
+    if (ctrl_min > 0 and ctrl_max >= ctrl_min) {
+        return .{ .min = ctrl_min, .max = ctrl_max };
+    }
+    if (core_size > 0) {
+        return .{ .min = core_size, .max = core_size };
+    }
+    return .{ .min = FORCED_SUBGROUP_SIZE, .max = FORCED_SUBGROUP_SIZE };
+}
+
+pub fn effectiveWaveSize(caps: *const VulkanCaps) u32 {
+    if (caps.force_wave32) return FORCED_SUBGROUP_SIZE;
+    if (caps.min_subgroup_size > 0) return caps.min_subgroup_size;
+    return FORCED_SUBGROUP_SIZE;
 }
 
 pub fn canForceWave32(
@@ -1576,13 +1602,15 @@ pub const VulkanHal = struct {
         caps.device_name_len = @min(name_slice.len, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
         @memcpy(caps.device_name_buf[0..caps.device_name_len], name_slice[0..caps.device_name_len]);
 
-        // Query feature & subgroup properties chains.
+        // Query feature & subgroup properties chains (core Vulkan 1.1 subgroup size + optional size control).
         var sg_props: VkPhysicalDeviceSubgroupSizeControlProperties = .{};
-        var props2: VkPhysicalDeviceProperties2 = .{ .pNext = &sg_props };
+        var sub_props: VkPhysicalDeviceSubgroupProperties = .{ .pNext = &sg_props };
+        var props2: VkPhysicalDeviceProperties2 = .{ .pNext = &sub_props };
         if (self.inst_api.get_physical_device_properties2) |gp2| {
             gp2(phys, &props2);
-            caps.min_subgroup_size = sg_props.minSubgroupSize;
-            caps.max_subgroup_size = sg_props.maxSubgroupSize;
+            const sg_range = resolveSubgroupRange(sg_props.minSubgroupSize, sg_props.maxSubgroupSize, sub_props.subgroupSize);
+            caps.min_subgroup_size = sg_range.min;
+            caps.max_subgroup_size = sg_range.max;
             caps.required_subgroup_size_stages = sg_props.requiredSubgroupSizeStages;
         }
 
@@ -1960,7 +1988,7 @@ pub const VulkanHal = struct {
             .simd_per_cu = 2,
             .max_waves_per_simd = 16,
             .lds_size_bytes = c.max_compute_shared_mem_size,
-            .wave_size = if (c.force_wave32) FORCED_SUBGROUP_SIZE else @max(@as(u32, 1), c.min_subgroup_size),
+            .wave_size = effectiveWaveSize(c),
         };
     }
 
@@ -2184,7 +2212,7 @@ pub const VulkanHal = struct {
                     .group_segment_size = ds.caps.max_compute_shared_mem_size,
                     .private_segment_size = 0,
                     .hidden_offset = null,
-                    .wavefront_size = if (ds.caps.force_wave32) FORCED_SUBGROUP_SIZE else ds.caps.min_subgroup_size,
+                    .wavefront_size = effectiveWaveSize(&ds.caps),
                 };
             }
         }
@@ -2240,7 +2268,7 @@ pub const VulkanHal = struct {
             .group_segment_size = ds.caps.max_compute_shared_mem_size,
             .private_segment_size = 0,
             .hidden_offset = null,
-            .wavefront_size = if (ds.caps.force_wave32) FORCED_SUBGROUP_SIZE else ds.caps.min_subgroup_size,
+            .wavefront_size = effectiveWaveSize(&ds.caps),
         };
     }
 
@@ -2988,6 +3016,7 @@ test "Vulkan 64-bit struct ABI sizes and offsets match Khronos vulkan_core.h" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(VkPhysicalDeviceShaderIntegerDotProductFeatures));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(VkPhysicalDeviceCooperativeMatrixFeaturesKHR));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(VkPhysicalDeviceSubgroupSizeControlFeatures));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(VkPhysicalDeviceSubgroupProperties));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(VkPhysicalDeviceSubgroupSizeControlProperties));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(VkPhysicalDeviceTimelineSemaphoreFeatures));
     try std.testing.expectEqual(@as(usize, 208), @sizeOf(VkPhysicalDeviceVulkan12Features));
@@ -3031,6 +3060,18 @@ test "selectQueueFamilies prefers compute-only and dedicated transfer DMA family
 }
 
 test "canForceWave32, memory selection, and device ranking" {
+    const r_ctrl = resolveSubgroupRange(32, 64, 64);
+    try std.testing.expectEqual(@as(u32, 32), r_ctrl.min);
+    try std.testing.expectEqual(@as(u32, 64), r_ctrl.max);
+    const r_core = resolveSubgroupRange(0, 0, 64);
+    try std.testing.expectEqual(@as(u32, 64), r_core.min);
+    try std.testing.expectEqual(@as(u32, 64), r_core.max);
+    const r_fb = resolveSubgroupRange(0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 32), r_fb.min);
+    try std.testing.expectEqual(@as(u32, 32), r_fb.max);
+    const zcaps: VulkanCaps = .{ .min_subgroup_size = 0, .force_wave32 = false };
+    try std.testing.expectEqual(@as(u32, 32), effectiveWaveSize(&zcaps));
+
     try std.testing.expect(canForceWave32(true, 32, 64, VK_SHADER_STAGE_COMPUTE_BIT));
     try std.testing.expect(!canForceWave32(false, 32, 64, VK_SHADER_STAGE_COMPUTE_BIT));
     try std.testing.expect(!canForceWave32(true, 64, 64, VK_SHADER_STAGE_COMPUTE_BIT));

@@ -18,7 +18,13 @@ pub const DEFAULT_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
 
 pub const CPU_GFX_TARGET: u32 = 0xFFFF_FFFF;
 pub const METAL_GFX_TARGET: u32 = 0x4D54_4C34; // "MTL4"
-pub const VULKAN_GFX_TARGET: u32 = 0x564B_3133; // "VK13"
+/// Non-zero sentinel strictly below AMD decimal `gfxNNNNN` targets (`>= 100000`)
+/// so numeric RDNA3/4 (`>= 110000`) / WMMA / MALL checks never misclassify Vulkan.
+pub const VULKAN_GFX_TARGET: u32 = 1;
+
+pub inline fn isAmdGfxTarget(gfx_target: u32) bool {
+    return gfx_target >= 100000 and gfx_target < 200000;
+}
 
 pub const BackendKind = enum {
     kfd_aql,
@@ -1096,6 +1102,11 @@ test "formatGfxArch" {
     try std.testing.expectEqualStrings("gfx1036", formatGfxArch(100306, &buf));
     try std.testing.expectEqualStrings("gfx1100", formatGfxArch(110000, &buf));
     try std.testing.expectEqualStrings("gfx1103", formatGfxArch(110003, &buf));
+    try std.testing.expectEqualStrings("vulkan", formatGfxArch(VULKAN_GFX_TARGET, &buf));
+    try std.testing.expect(VULKAN_GFX_TARGET != 0 and VULKAN_GFX_TARGET < 100000);
+    try std.testing.expect(!isAmdGfxTarget(VULKAN_GFX_TARGET));
+    try std.testing.expect(isAmdGfxTarget(100300));
+    try std.testing.expect(isAmdGfxTarget(110000));
 }
 
 test "megakernel residency dynamic bounds" {
