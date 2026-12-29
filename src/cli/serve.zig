@@ -3196,6 +3196,43 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 );
             }
         }
+    } else if (ds41_steer_vram > 0 and gpu0.vram_bytes > 0) {
+        const qmode_mtl = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
+        const has_engram_mtl = ((c.active_model_cfg.engram_layer_mask != 0 or c.active_model_cfg.engram_layer_ids_len > 0) and !ecfg.allow_no_engram);
+        const has_mtp_mtl = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
+        const mtl_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
+        const mtl_rc = ds41_runner.RunnerConfig{
+            .max_seq_len = ecfg.max_seq_len,
+            .max_chunk = ecfg.max_chunk,
+            .allow_no_engram = ecfg.allow_no_engram,
+            .kv_resident_tokens = ecfg.kv_resident_tokens,
+            .kv_i8 = ecfg.kv_i8,
+        };
+        const mtl_kv = ds41_runner.KvState.estimateBytesForArch(&c.active_model_cfg, mtl_rc, mtl_spec, .metal);
+        const mtl_scr = ds41_runner.Runner.estimateScratchBytesEx(&c.active_model_cfg, mtl_rc, 1, 0, true, has_engram_mtl, has_mtp_mtl, qmode_mtl);
+        const mtl_w: u64 = if (ds41_weights.measureModelFootprintIo(c.allocator, c.io, pfp, c.active_model_cfg, 1, 0, ecfg.allow_no_engram)) |fp_val| blk_mw: {
+            var fp_mut = fp_val;
+            defer fp_mut.deinit(c.allocator);
+            const full_w = fp_mut.nonMoeBytes() +| fp_mut.experts_resident_bytes;
+            break :blk_mw if (ecfg.host_embed) full_w -| fp_mut.embed_bytes else full_w;
+        } else |_| 0;
+        const mtl_mtp_rt: u64 = if (has_mtp_mtl) blk_mr: {
+            const mtp_fp = ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, fitq2_dspark_path orelse pfp, &c.active_model_cfg, ecfg.max_chunk, 1) catch break :blk_mr 0;
+            break :blk_mr mtp_fp.runtimeBytes();
+        } else 0;
+        const gpu_util = std.math.clamp(c.gpu_mem_util, 0.10, 0.98);
+        const mtl_fixed = mtl_w +| mtl_scr +| mtl_mtp_rt +| ds41_steer_vram;
+        const mtl_budget = computeMinAvailVram(c.io, c.allocator, c.topo, 1, gpu_util, mtl_fixed +| mtl_kv);
+        const planned = planMetalDs41SteerMaxSeqs(mtl_budget, mtl_fixed, mtl_kv, ecfg.max_active_seqs) orelse {
+            try out.print("Error: insufficient Metal VRAM for deepseek41 with --steer-file (need >= {d} MiB incl. {d} MiB GLP buffers, budget {d} MiB at util={d:.2})\n", .{
+                (mtl_fixed +| mtl_kv) / (1024 * 1024),
+                ds41_steer_vram / (1024 * 1024),
+                mtl_budget / (1024 * 1024),
+                gpu_util,
+            });
+            return error.OutOfMemory;
+        };
+        ecfg.max_active_seqs = planned;
     }
 
     const ds41_auto_sh_path = if (c.spotlight_head_path == null)
@@ -3258,6 +3295,15 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         }.log,
         out,
     );
+}
+
+fn planMetalDs41SteerMaxSeqs(budget: u64, fixed_bytes: u64, kv_per_slot: u64, requested: usize) ?usize {
+    if (fixed_bytes +| kv_per_slot > budget) return null;
+    var n = @max(@as(usize, 1), requested);
+    while (n > 1 and (fixed_bytes +| (@as(u64, n) *| kv_per_slot)) > budget) {
+        n -= 1;
+    }
+    return n;
 }
 
 fn collectHalDevIndices(topo: hal.TopologyInfo, tp_world: u32, out: *[abi.HIX2_TP_MAX_WORLD]u32) []const u32 {
@@ -7008,6 +7054,9 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
     try rejectNonQwen4AdaptiveSkip(.off, &ew);
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, rejectNonQwen4AdaptiveSkip(.auto, &ew));
+    try std.testing.expectEqual(@as(usize, 2), planMetalDs41SteerMaxSeqs(1000, 500, 200, 4).?);
+    try std.testing.expectEqual(@as(usize, 1), planMetalDs41SteerMaxSeqs(1000, 750, 200, 4).?);
+    try std.testing.expect(planMetalDs41SteerMaxSeqs(1000, 850, 200, 4) == null);
     try rejectUnsupportedMoeSsdCache(null, "deepseek41", &ew);
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, rejectUnsupportedMoeSsdCache("/tmp/ssd", "deepseek41", &ew));
