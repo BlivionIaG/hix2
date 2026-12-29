@@ -3826,6 +3826,8 @@ pub const MoeExpertPager = struct {
         deque: *hybrid_deque.DefaultHybridDeque,
     ) !HybridRoutePartition {
         const part = self.partitionHybridRoute(layer_idx, rids);
+        // Never reset/overwrite deque slots while workers still own in-flight claims.
+        if (deque.hasInFlight()) return part;
         var items: [16]hybrid_deque.ExpertWorkItem = undefined;
         var n: usize = 0;
 
@@ -7752,6 +7754,10 @@ test "Wave F-INT wires SelfTuningOffloadController, WorkloadPhase, PrecisionDown
     try std.testing.expect(dq.tryClaimTail() == null);
     const head_claim = dq.tryClaimHead().?;
     try std.testing.expect(head_claim.item.vram_resident or !head_claim.item.cpu_eligible);
+    // Re-partitioning while slots are claimed must preserve in-flight deque contents.
+    _ = try pager.partitionHybridRouteWithDeque(0, &.{ 0, 1 }, &.{ 0.5, 0.5 }, &dq);
+    try std.testing.expectEqual(@as(usize, 4), dq.count());
+    try std.testing.expect(dq.hasInFlight());
 
     // Wire coordinator with PciePacer + SdmaPriorityArbiter phase alignment.
     const Coord = moe_prefetch_policy.WaveFOffloadCoordinatorType(n_layers, n_exp, 4, 4);
