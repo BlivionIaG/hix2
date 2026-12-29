@@ -1155,6 +1155,204 @@ kernel void hix2_qwen4_hc_combine_norm_f16(
     }
 }
 
+struct Hix2Qwen4HcCombineNormDownArgs {
+    uint64_t s_io_va;
+    uint64_t s_io_out_va;
+    uint64_t sublayer_out_va;
+    uint64_t inj_logits_va;
+    uint64_t norm_w_va;
+    uint64_t s_hat_out_va;
+    uint64_t down_w_va;
+    uint64_t inj_w_va;
+    uint64_t hc_u_out_va;
+    uint64_t hc_inj_out_va;
+    uint32_t hidden_size;
+    uint32_t r_hc;
+    uint32_t hc_count;
+    float inv_hc;
+    float eps;
+    uint32_t pad;
+};
+
+// Fused HC residual combine + RMSNorm + down_silu + inj GEMV (M=1, HC=4, H=2048, 16-byte aligned).
+// Writes updated streams out-of-place to s_io_out_va (race-free across all 130 TGs); hc_up copies back.
+// Eliminates hc_combine_norm launch + q_pipe barrier (-78 launches/barriers per token).
+// Grid: (r_hc / 2 + hc_count / 2, 1, 1), Threadgroup: (256, 1, 1).
+kernel void hix2_qwen4_hc_combine_norm_down_silu_inj_f16(
+    constant Hix2Qwen4HcCombineNormDownArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint H = a.hidden_size; // 2048
+    const uint R = a.r_hc;
+    const uint HC = a.hc_count; // 4
+    const uint nv4_h = H >> 3; // 256
+    const uint nv4_all = nv4_h * HC; // 1024
+    threadgroup float s_red[8];
+    threadgroup float s_red1[8];
+    threadgroup uint4 s_hat_tg[1024]; // 16 KiB shared across 8 waves
+    const device uint4* b4 = reinterpret_cast<const device uint4*>(a.sublayer_out_va);
+    const device uint16_t* il = reinterpret_cast<const device uint16_t*>(a.inj_logits_va);
+    const bool is_writer = (bg.x == 0u);
+    for (uint c = 0u; c < HC; ++c) {
+        const float alpha = 2.0f / (1.0f + exp(-hix2_h_bits2f(il[c]) * a.inv_hc));
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(a.s_io_va) + c * nv4_h;
+        device uint4* so4 = reinterpret_cast<device uint4*>(a.s_io_out_va) + c * nv4_h;
+        const device uint4* nw4 = reinterpret_cast<const device uint4*>(a.norm_w_va) + c * nv4_h;
+        device uint4* o4 = reinterpret_cast<device uint4*>(a.s_hat_out_va) + c * nv4_h;
+        const uint4 sv = s4[tid];
+        const uint4 bv = b4[tid];
+        const half2 a0 = as_type<half2>(sv.x), a1 = as_type<half2>(sv.y);
+        const half2 a2 = as_type<half2>(sv.z), a3 = as_type<half2>(sv.w);
+        const half2 u0 = as_type<half2>(bv.x), u1 = as_type<half2>(bv.y);
+        const half2 u2 = as_type<half2>(bv.z), u3 = as_type<half2>(bv.w);
+        const uint4 pk = uint4(
+            hix2_pack_h2_bits(fma(alpha, float(u0.x), float(a0.x)), fma(alpha, float(u0.y), float(a0.y))),
+            hix2_pack_h2_bits(fma(alpha, float(u1.x), float(a1.x)), fma(alpha, float(u1.y), float(a1.y))),
+            hix2_pack_h2_bits(fma(alpha, float(u2.x), float(a2.x)), fma(alpha, float(u2.y), float(a2.y))),
+            hix2_pack_h2_bits(fma(alpha, float(u3.x), float(a3.x)), fma(alpha, float(u3.y), float(a3.y))));
+        if (is_writer) so4[tid] = pk;
+        const half2 n0 = as_type<half2>(pk.x), n1 = as_type<half2>(pk.y);
+        const half2 n2 = as_type<half2>(pk.z), n3 = as_type<half2>(pk.w);
+        const float sq = fma(float(n0.x), float(n0.x), fma(float(n0.y), float(n0.y),
+                         fma(float(n1.x), float(n1.x), fma(float(n1.y), float(n1.y),
+                         fma(float(n2.x), float(n2.x), fma(float(n2.y), float(n2.y),
+                         fma(float(n3.x), float(n3.x), float(n3.y) * float(n3.y))))))));
+        const float ws = simd_sum(sq);
+        if ((tid & 31u) == 0u) s_red[tid >> 5] = ws;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        const float inv_rms = rsqrt(tot / float(H) + a.eps);
+        const uint4 wv = nw4[tid];
+        const half2 v0 = as_type<half2>(wv.x), v1 = as_type<half2>(wv.y);
+        const half2 v2 = as_type<half2>(wv.z), v3 = as_type<half2>(wv.w);
+        const uint4 sh = uint4(
+            hix2_pack_h2_bits((float(n0.x) * inv_rms) * (1.0f + float(v0.x)), (float(n0.y) * inv_rms) * (1.0f + float(v0.y))),
+            hix2_pack_h2_bits((float(n1.x) * inv_rms) * (1.0f + float(v1.x)), (float(n1.y) * inv_rms) * (1.0f + float(v1.y))),
+            hix2_pack_h2_bits((float(n2.x) * inv_rms) * (1.0f + float(v2.x)), (float(n2.y) * inv_rms) * (1.0f + float(v2.y))),
+            hix2_pack_h2_bits((float(n3.x) * inv_rms) * (1.0f + float(v3.x)), (float(n3.y) * inv_rms) * (1.0f + float(v3.y))));
+        s_hat_tg[c * nv4_h + tid] = sh;
+        if (is_writer) o4[tid] = sh;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint n_dn_tgs = (R + 1u) >> 1;
+    const bool has_inj = (a.inj_w_va != 0ull && a.hc_inj_out_va != 0ull);
+    const bool is_inj = (bg.x >= n_dn_tgs);
+    if (is_inj && !has_inj) return;
+    const uint row_limit = is_inj ? HC : R;
+    const uint row0 = (is_inj ? (bg.x - n_dn_tgs) : bg.x) * 2u;
+    if (row0 >= row_limit) return;
+    const uint row1 = row0 + 1u;
+    const device uint4* w0 = reinterpret_cast<const device uint4*>(is_inj ? a.inj_w_va : a.down_w_va) + uint64_t(row0) * nv4_all;
+    if (row1 < row_limit) {
+        const device uint4* w1 = w0 + nv4_all;
+        float a0 = 0.0f, b0 = 0.0f;
+        for (uint i = tid; i < nv4_all; i += 256u) {
+            const uint4 s0 = s_hat_tg[i];
+            a0 = hix2_dot_u4_f16(s0, w0[i], a0);
+            b0 = hix2_dot_u4_f16(s0, w1[i], b0);
+        }
+        const float ws0 = simd_sum(a0);
+        const float ws1 = simd_sum(b0);
+        if ((tid & 31u) == 0u) {
+            s_red[tid >> 5] = ws0;
+            s_red1[tid >> 5] = ws1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float t0 = 0.0f, t1 = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) { t0 += s_red[k]; t1 += s_red1[k]; }
+            if (is_inj) {
+                device uint16_t* io = reinterpret_cast<device uint16_t*>(a.hc_inj_out_va);
+                io[row0] = hix2_f2h_bits(t0);
+                io[row1] = hix2_f2h_bits(t1);
+            } else {
+                device uint16_t* uo = reinterpret_cast<device uint16_t*>(a.hc_u_out_va);
+                uo[row0] = hix2_f2h_bits(q4_silu(t0 * a.inv_hc));
+                uo[row1] = hix2_f2h_bits(q4_silu(t1 * a.inv_hc));
+            }
+        }
+    } else {
+        float a0 = 0.0f;
+        for (uint i = tid; i < nv4_all; i += 256u) {
+            a0 = hix2_dot_u4_f16(s_hat_tg[i], w0[i], a0);
+        }
+        const float ws0 = simd_sum(a0);
+        if ((tid & 31u) == 0u) s_red[tid >> 5] = ws0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float t0 = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) t0 += s_red[k];
+            if (is_inj) reinterpret_cast<device uint16_t*>(a.hc_inj_out_va)[row0] = hix2_f2h_bits(t0);
+            else reinterpret_cast<device uint16_t*>(a.hc_u_out_va)[row0] = hix2_f2h_bits(q4_silu(t0 * a.inv_hc));
+        }
+    }
+}
+
+struct Hix2Qwen4HcUpGateMixCopyArgs {
+    uint64_t hc_u_va;
+    uint64_t up_w_va;
+    uint64_t s_hat_va;
+    uint64_t out_va;
+    uint64_t s_dst_va;
+    uint64_t s_src_va;
+    uint64_t inj_dst_va;
+    uint64_t inj_src_va;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t r_hc;
+    float inv_hc;
+};
+
+// Same fast path as hix2_qwen4_hc_up_gate_mix_f16 (M=1, R=256, blk=64) plus piggybacks
+// copying updated s_src_va -> s_dst_va (16 KiB) and inj_src_va -> inj_dst_va (8 B)
+// on the first 1025 threads (zero extra launch/barrier, race-free).
+kernel void hix2_qwen4_hc_up_gate_mix_copy_s_f16(
+    constant Hix2Qwen4HcUpGateMixCopyArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint H = args.hidden_size; // 2048
+    const uint HC = args.hc_count;   // 4
+    const uint nv4_s = (HC * H) >> 3; // 1024
+    const uint gtid = bg.x * 64u + tid;
+    if (gtid < nv4_s) {
+        reinterpret_cast<device uint4*>(args.s_dst_va)[gtid] =
+            reinterpret_cast<const device uint4*>(args.s_src_va)[gtid];
+    } else if (gtid == nv4_s && args.inj_dst_va != 0ull && args.inj_src_va != 0ull) {
+        *reinterpret_cast<device uint2*>(args.inj_dst_va) =
+            *reinterpret_cast<const device uint2*>(args.inj_src_va);
+    }
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint col_base = (bg.x * 2u + wave) * 4u;
+    if (col_base >= H) return;
+    const uint4 u4 = reinterpret_cast<const device uint4*>(args.hc_u_va)[lane];
+    const device uint4* w4_base = reinterpret_cast<const device uint4*>(args.up_w_va);
+    const device uint16_t* sh_row = reinterpret_cast<const device uint16_t*>(args.s_hat_va);
+    device uint16_t* out_row = reinterpret_cast<device uint16_t*>(args.out_va);
+    float out_f[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint c = 0u; c < HC; ++c) {
+        const uint64_t wb = uint64_t(c * H + col_base) * 32u + lane;
+        const float d0 = hix2_dot_u4_f16(u4, w4_base[wb + 0u], 0.0f);
+        const float d1 = hix2_dot_u4_f16(u4, w4_base[wb + 32u], 0.0f);
+        const float d2 = hix2_dot_u4_f16(u4, w4_base[wb + 64u], 0.0f);
+        const float d3 = hix2_dot_u4_f16(u4, w4_base[wb + 96u], 0.0f);
+        const uint2 sv = *reinterpret_cast<const device uint2*>(sh_row + uint64_t(c) * H + col_base);
+        const half2 sh0 = as_type<half2>(sv.x), sh1 = as_type<half2>(sv.y);
+        out_f[0] = fma(1.0f / (1.0f + exp(-simd_sum(d0))), float(sh0.x), out_f[0]);
+        out_f[1] = fma(1.0f / (1.0f + exp(-simd_sum(d1))), float(sh0.y), out_f[1]);
+        out_f[2] = fma(1.0f / (1.0f + exp(-simd_sum(d2))), float(sh1.x), out_f[2]);
+        out_f[3] = fma(1.0f / (1.0f + exp(-simd_sum(d3))), float(sh1.y), out_f[3]);
+    }
+    if (lane == 0u) {
+        *reinterpret_cast<device uint2*>(out_row + col_base) = uint2(
+            hix2_pack_h2_bits(out_f[0] * args.inv_hc, out_f[1] * args.inv_hc),
+            hix2_pack_h2_bits(out_f[2] * args.inv_hc, out_f[3] * args.inv_hc));
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 3. Per-Layer Embeddings (PLE)
 // -----------------------------------------------------------------------------
