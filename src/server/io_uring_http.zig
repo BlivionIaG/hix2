@@ -219,6 +219,9 @@ const ConnState = struct {
     emit_anthropic_thinking: bool = false,
     native_stream: tool_calls_mod.NativeStream = .{},
     reasoning_acc: std.ArrayList(u8) = .empty,
+    stop_sequences: [][]u8 = &.{},
+    stop_matcher: api.StopMatcher = .{},
+    stop_triggered: bool = false,
     anth_block_open: enum { none, thinking, text } = .none,
     anth_block_index: usize = 0,
     anth_any_block_emitted: bool = false,
@@ -849,6 +852,9 @@ pub const IoUringHttpServer = struct {
         c.audio_acc.deinit(self.allocator);
         c.native_stream.deinit(self.allocator);
         c.reasoning_acc.deinit(self.allocator);
+        c.stop_matcher.deinit(self.allocator);
+        for (c.stop_sequences) |s| self.allocator.free(s);
+        if (c.stop_sequences.len > 0) self.allocator.free(c.stop_sequences);
         c.* = .{};
     }
 
@@ -1633,6 +1639,13 @@ pub const IoUringHttpServer = struct {
                 else
                     .{};
                 c.reasoning_acc.clearRetainingCapacity();
+                c.stop_matcher.deinit(self.allocator);
+                for (c.stop_sequences) |s| self.allocator.free(s);
+                if (c.stop_sequences.len > 0) self.allocator.free(c.stop_sequences);
+                c.stop_sequences = req.stop_sequences;
+                req.stop_sequences = &.{};
+                c.stop_matcher = api.StopMatcher.init(@ptrCast(c.stop_sequences));
+                c.stop_triggered = false;
                 c.anth_block_open = .none;
                 c.anth_block_index = 0;
                 c.anth_any_block_emitted = false;
@@ -1888,13 +1901,15 @@ pub const IoUringHttpServer = struct {
             }
             const stop_reason: []const u8 = if (has_calls)
                 "tool_use"
+            else if (c.stop_triggered)
+                "stop_sequence"
             else if (std.mem.eql(u8, d.finish_reason, "stop"))
                 "end_turn"
             else
                 "max_tokens";
-            try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ d.completion_tokens, stop_reason }, struct {
+            try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ d.completion_tokens, d.cached_prompt_tokens, stop_reason }, struct {
                 fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-                    try api.appendAnthropicSseMessageEnd(alloc, out, ctx[0], ctx[1]);
+                    try api.appendAnthropicSseMessageEndWithCache(alloc, out, ctx[0], ctx[1], 0, ctx[2]);
                 }
             }.run);
             try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
@@ -1942,11 +1957,13 @@ pub const IoUringHttpServer = struct {
         if (c.route == .anthropic_messages) {
             const stop_reason: []const u8 = if (has_calls)
                 "tool_use"
+            else if (c.stop_triggered)
+                "stop_sequence"
             else if (std.mem.eql(u8, d.finish_reason, "stop"))
                 "end_turn"
             else
                 "max_tokens";
-            const json_body = try api.formatAnthropicMessageJsonWithBlocks(
+            const json_body = try api.formatAnthropicMessageJsonWithBlocksAndCache(
                 self.allocator,
                 c.req_id,
                 c.model_name,
@@ -1955,6 +1972,8 @@ pub const IoUringHttpServer = struct {
                 if (has_calls) calls else &.{},
                 d.prompt_tokens,
                 d.completion_tokens,
+                d.cached_prompt_tokens,
+                0,
                 stop_reason,
             );
             defer self.allocator.free(json_body);
@@ -1991,6 +2010,109 @@ pub const IoUringHttpServer = struct {
         d: backend_mod.TokenDelta,
         piece: []const u8,
     ) !void {
+        if (c.stop_matcher.active()) {
+            var stop_hit = false;
+            if (piece.len > 0) {
+                var segs = try c.native_stream.push(self.allocator, c.req_id, piece);
+                defer segs.deinit(self.allocator);
+                for (segs.segments) |segment| {
+                    if (segment.kind == .content) {
+                        var sr = try c.stop_matcher.push(self.allocator, segment.text);
+                        defer sr.deinit(self.allocator);
+                        if (sr.emit.len > 0) {
+                            const tmp_seg = [_]reasoning.Segment{.{ .kind = .content, .text = sr.emit }};
+                            try self.emitNativeSegments(c, &tmp_seg);
+                        }
+                        if (sr.matched) {
+                            stop_hit = true;
+                            c.stop_triggered = true;
+                            break;
+                        }
+                    } else {
+                        const tmp_seg = [_]reasoning.Segment{segment};
+                        try self.emitNativeSegments(c, &tmp_seg);
+                    }
+                }
+            }
+            if (stop_hit or d.finished) {
+                if (stop_hit and !d.finished) self.postCancel(d.req_id);
+                if (!stop_hit) {
+                    if (c.stream_dec) |*sd| {
+                        const rem = try sd.flush();
+                        defer self.allocator.free(rem);
+                        if (rem.len > 0) {
+                            var rem_segs = try c.native_stream.push(self.allocator, c.req_id, rem);
+                            defer rem_segs.deinit(self.allocator);
+                            for (rem_segs.segments) |segment| {
+                                if (segment.kind == .content) {
+                                    var sr = try c.stop_matcher.push(self.allocator, segment.text);
+                                    defer sr.deinit(self.allocator);
+                                    if (sr.emit.len > 0) {
+                                        const tmp_seg = [_]reasoning.Segment{.{ .kind = .content, .text = sr.emit }};
+                                        try self.emitNativeSegments(c, &tmp_seg);
+                                    }
+                                    if (sr.matched) {
+                                        c.stop_triggered = true;
+                                        break;
+                                    }
+                                } else {
+                                    const tmp_seg = [_]reasoning.Segment{segment};
+                                    try self.emitNativeSegments(c, &tmp_seg);
+                                }
+                            }
+                        }
+                    }
+                    var fin = try c.native_stream.finish(self.allocator, c.req_id);
+                    defer {
+                        fin.segments.deinit(self.allocator);
+                        for (fin.calls) |*call| call.deinit(self.allocator);
+                        self.allocator.free(fin.calls);
+                    }
+                    for (fin.segments.segments) |segment| {
+                        if (segment.kind == .content and !c.stop_triggered) {
+                            var sr = try c.stop_matcher.push(self.allocator, segment.text);
+                            defer sr.deinit(self.allocator);
+                            if (sr.emit.len > 0) {
+                                const tmp_seg = [_]reasoning.Segment{.{ .kind = .content, .text = sr.emit }};
+                                try self.emitNativeSegments(c, &tmp_seg);
+                            }
+                            if (sr.matched) c.stop_triggered = true;
+                        } else if (segment.kind == .reasoning) {
+                            const tmp_seg = [_]reasoning.Segment{segment};
+                            try self.emitNativeSegments(c, &tmp_seg);
+                        }
+                    }
+                    var fl = try c.stop_matcher.flush(self.allocator);
+                    defer fl.deinit(self.allocator);
+                    if (fl.emit.len > 0) {
+                        const tmp_seg = [_]reasoning.Segment{.{ .kind = .content, .text = fl.emit }};
+                        try self.emitNativeSegments(c, &tmp_seg);
+                    }
+                    if (fl.matched) c.stop_triggered = true;
+                    var dd = d;
+                    if (c.stop_triggered) dd.finish_reason = "stop";
+                    if (c.stream) {
+                        try self.finishNativeStream(ci, c, dd, fin.calls);
+                    } else {
+                        try self.finishNativeNonStream(ci, c, dd, fin.calls);
+                    }
+                } else {
+                    var dd = d;
+                    dd.finished = true;
+                    dd.finish_reason = "stop";
+                    if (c.stream) {
+                        try self.finishNativeStream(ci, c, dd, &.{});
+                    } else {
+                        try self.finishNativeNonStream(ci, c, dd, &.{});
+                    }
+                }
+                if (self.prof) |p| p.onSseEnqueue(d.req_id, c.tx_pending.items.len);
+                try self.markDirty(ci);
+                return;
+            }
+            if (c.stream) try self.markDirty(ci);
+            return;
+        }
         if (piece.len > 0) {
             var segs = try c.native_stream.push(self.allocator, c.req_id, piece);
             defer segs.deinit(self.allocator);
@@ -2055,18 +2177,47 @@ pub const IoUringHttpServer = struct {
         if (c.stream) {
             switch (c.route) {
                 .completions, .chat_completions => {
-                    if (piece.len > 0) {
+                    var stop_hit = false;
+                    if (c.stop_matcher.active()) {
+                        var sr = try c.stop_matcher.push(self.allocator, piece);
+                        defer sr.deinit(self.allocator);
+                        if (sr.emit.len > 0) try self.appendOpenAiChunkedDelta(c, sr.emit, null);
+                        if (sr.matched) {
+                            stop_hit = true;
+                            c.stop_triggered = true;
+                        }
+                    } else if (piece.len > 0) {
                         try self.appendOpenAiChunkedDelta(c, piece, null);
                     }
-                    if (d.finished) {
-                        if (c.stream_dec) |*sd| {
-                            const rem = try sd.flush();
-                            defer self.allocator.free(rem);
-                            if (rem.len > 0) {
-                                try self.appendOpenAiChunkedDelta(c, rem, null);
+                    if (stop_hit and !d.finished) self.postCancel(d.req_id);
+                    if (d.finished or stop_hit) {
+                        if (!stop_hit) {
+                            if (c.stream_dec) |*sd| {
+                                const rem = try sd.flush();
+                                defer self.allocator.free(rem);
+                                if (c.stop_matcher.active()) {
+                                    if (rem.len > 0) {
+                                        var sr = try c.stop_matcher.push(self.allocator, rem);
+                                        defer sr.deinit(self.allocator);
+                                        if (sr.emit.len > 0) try self.appendOpenAiChunkedDelta(c, sr.emit, null);
+                                        if (sr.matched) c.stop_triggered = true;
+                                    }
+                                    var fl = try c.stop_matcher.flush(self.allocator);
+                                    defer fl.deinit(self.allocator);
+                                    if (fl.emit.len > 0) try self.appendOpenAiChunkedDelta(c, fl.emit, null);
+                                    if (fl.matched) c.stop_triggered = true;
+                                } else if (rem.len > 0) {
+                                    try self.appendOpenAiChunkedDelta(c, rem, null);
+                                }
+                            } else if (c.stop_matcher.active()) {
+                                var fl = try c.stop_matcher.flush(self.allocator);
+                                defer fl.deinit(self.allocator);
+                                if (fl.emit.len > 0) try self.appendOpenAiChunkedDelta(c, fl.emit, null);
+                                if (fl.matched) c.stop_triggered = true;
                             }
                         }
-                        try self.appendOpenAiChunkedDelta(c, "", d.finish_reason);
+                        const fr: []const u8 = if (c.stop_triggered) "stop" else d.finish_reason;
+                        try self.appendOpenAiChunkedDelta(c, "", fr);
                         if (c.include_usage) {
                             try appendHttpChunkWith(
                                 self.allocator,
@@ -2082,7 +2233,7 @@ pub const IoUringHttpServer = struct {
                         try appendHttpChunk(self.allocator, &c.tx_pending, "data: [DONE]\n\n");
                         try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
                         c.close_after_send = true;
-                        self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, d.finish_reason);
+                        self.logRequestComplete(c, d.prompt_tokens, d.completion_tokens, fr);
                         self.clearConnReq(c);
                         self.cancelDisconnectPoll(ci);
                     }
@@ -2097,9 +2248,9 @@ pub const IoUringHttpServer = struct {
                     }
                     if (d.finished) {
                         const stop_reason: []const u8 = if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens";
-                        try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ d.completion_tokens, stop_reason }, struct {
+                        try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ d.completion_tokens, d.cached_prompt_tokens, stop_reason }, struct {
                             fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-                                try api.appendAnthropicSseStop(alloc, out, ctx[0], ctx[1]);
+                                try api.appendAnthropicSseStopWithCache(alloc, out, ctx[0], ctx[1], 0, ctx[2]);
                             }
                         }.run);
                         try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
@@ -2121,17 +2272,19 @@ pub const IoUringHttpServer = struct {
                     defer self.allocator.free(rem);
                     try c.stream_text_acc.appendSlice(self.allocator, rem);
                 }
+                const trimmed = api.StopMatcher.trimInPlace(c.stream_text_acc.items, @ptrCast(c.stop_sequences));
+                const fr: []const u8 = if (trimmed.matched) "stop" else d.finish_reason;
                 const log_finish: []const u8 = if (c.route == .anthropic_messages)
-                    (if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens")
+                    (if (trimmed.matched) "stop_sequence" else if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens")
                 else
-                    d.finish_reason;
+                    fr;
                 const json_body = switch (c.route) {
-                    .completions => try api.formatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason),
+                    .completions => try api.formatCompletionJson(self.allocator, c.req_id, c.model_name, trimmed.text, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, fr),
                     .chat_completions => if (c.audio_acc.items.len > 0)
-                        try api.formatChatCompletionAudioJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason)
+                        try api.formatChatCompletionAudioJson(self.allocator, c.req_id, c.model_name, trimmed.text, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, fr)
                     else
-                        try api.formatChatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason),
-                    .anthropic_messages => try api.formatAnthropicMessageJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, log_finish),
+                        try api.formatChatCompletionJson(self.allocator, c.req_id, c.model_name, trimmed.text, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, fr),
+                    .anthropic_messages => try api.formatAnthropicMessageJsonWithCache(self.allocator, c.req_id, c.model_name, trimmed.text, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, 0, log_finish),
                     else => return,
                 };
                 defer self.allocator.free(json_body);
@@ -5233,7 +5386,7 @@ test "IoUringHttpServer serves /v1/models capabilities and Qwen4 OpenAI/Anthropi
             const mr = tcpExchange(pa, c.port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "\"context_window\":262144") catch return;
             defer pa.free(mr);
             if (std.mem.indexOf(u8, mr, "Access-Control-Allow-Origin: *") == null) return;
-            if (std.mem.indexOf(u8, mr, "\"max_output_tokens\":16384") == null) return;
+            if (std.mem.indexOf(u8, mr, "\"max_output_tokens\":262144") == null) return;
             if (std.mem.indexOf(u8, mr, "\"reasoning\":true") == null) return;
             if (std.mem.indexOf(u8, mr, "\"tools\":true") == null) return;
             if (std.mem.indexOf(u8, mr, "\"vision\":true") == null) return;

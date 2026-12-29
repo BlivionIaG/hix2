@@ -89,6 +89,148 @@ pub const ServerMetricsSnapshot = struct {
     gpu_telemetry: ?telemetry.TelemetrySnapshot = null,
 };
 
+pub const MAX_STOP_SEQUENCES: usize = 64;
+
+pub const ReasoningEffort = enum {
+    none,
+    minimal,
+    low,
+    medium,
+    high,
+    max,
+    xhigh,
+
+    pub fn parse(s: []const u8) ?ReasoningEffort {
+        if (std.mem.eql(u8, s, "none")) return .none;
+        if (std.mem.eql(u8, s, "minimal")) return .minimal;
+        if (std.mem.eql(u8, s, "low")) return .low;
+        if (std.mem.eql(u8, s, "medium")) return .medium;
+        if (std.mem.eql(u8, s, "high")) return .high;
+        if (std.mem.eql(u8, s, "max")) return .max;
+        if (std.mem.eql(u8, s, "xhigh")) return .xhigh;
+        return null;
+    }
+};
+
+pub const CacheControl = struct {
+    kind: []u8 = &.{},
+    ttl: ?[]u8 = null,
+
+    pub fn deinit(self: *CacheControl, allocator: std.mem.Allocator) void {
+        if (self.kind.len > 0) allocator.free(self.kind);
+        if (self.ttl) |t| allocator.free(t);
+        self.* = .{};
+    }
+};
+
+/// Incremental stop-sequence matcher that holds back any trailing byte suffix
+/// matching a prefix of a configured stop sequence so partial or complete stop
+/// strings are never leaked into streaming SSE output.
+pub const StopMatcher = struct {
+    sequences: []const []const u8 = &.{},
+    pending: std.ArrayList(u8) = .empty,
+    matched: bool = false,
+
+    pub const PushResult = struct {
+        /// Safe bytes to emit (slice valid until next `push`/`flush`/`deinit`, or caller copies).
+        emit: []u8 = &.{},
+        matched: bool = false,
+
+        pub fn deinit(self: *PushResult, allocator: std.mem.Allocator) void {
+            if (self.emit.len > 0) allocator.free(self.emit);
+            self.* = .{};
+        }
+    };
+
+    pub fn init(sequences: []const []const u8) StopMatcher {
+        return .{ .sequences = sequences };
+    }
+
+    pub fn deinit(self: *StopMatcher, allocator: std.mem.Allocator) void {
+        self.pending.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn active(self: *const StopMatcher) bool {
+        return self.sequences.len > 0;
+    }
+
+    fn earliestMatch(self: *const StopMatcher, buf: []const u8) ?usize {
+        var best: ?usize = null;
+        for (self.sequences) |seq| {
+            if (seq.len == 0) continue;
+            if (std.mem.indexOf(u8, buf, seq)) |idx| {
+                if (best == null or idx < best.?) best = idx;
+            }
+        }
+        return best;
+    }
+
+    fn holdbackLen(self: *const StopMatcher, buf: []const u8) usize {
+        var best: usize = 0;
+        for (self.sequences) |seq| {
+            if (seq.len <= 1) continue;
+            const max_len = @min(seq.len - 1, buf.len);
+            var n: usize = max_len;
+            while (n > best) : (n -= 1) {
+                if (std.mem.eql(u8, buf[buf.len - n ..], seq[0..n])) {
+                    best = n;
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    pub fn push(self: *StopMatcher, allocator: std.mem.Allocator, piece: []const u8) !PushResult {
+        if (self.matched) return .{ .matched = true };
+        if (self.sequences.len == 0) {
+            return .{ .emit = if (piece.len > 0) try allocator.dupe(u8, piece) else &.{}, .matched = false };
+        }
+        if (piece.len > 0) try self.pending.appendSlice(allocator, piece);
+        if (self.earliestMatch(self.pending.items)) |idx| {
+            self.matched = true;
+            const emit: []u8 = if (idx > 0) try allocator.dupe(u8, self.pending.items[0..idx]) else try allocator.alloc(u8, 0);
+            self.pending.clearRetainingCapacity();
+            return .{ .emit = emit, .matched = true };
+        }
+        const hold = self.holdbackLen(self.pending.items);
+        const safe = self.pending.items.len - hold;
+        if (safe == 0) return .{ .matched = false };
+        const emit = try allocator.dupe(u8, self.pending.items[0..safe]);
+        if (hold > 0) {
+            std.mem.copyForwards(u8, self.pending.items[0..hold], self.pending.items[safe..]);
+        }
+        self.pending.shrinkRetainingCapacity(hold);
+        return .{ .emit = emit, .matched = false };
+    }
+
+    pub fn flush(self: *StopMatcher, allocator: std.mem.Allocator) !PushResult {
+        if (self.matched) return .{ .matched = true };
+        if (self.pending.items.len == 0) return .{ .matched = false };
+        if (self.earliestMatch(self.pending.items)) |idx| {
+            self.matched = true;
+            const emit: []u8 = if (idx > 0) try allocator.dupe(u8, self.pending.items[0..idx]) else try allocator.alloc(u8, 0);
+            self.pending.clearRetainingCapacity();
+            return .{ .emit = emit, .matched = true };
+        }
+        const emit = try self.pending.toOwnedSlice(allocator);
+        return .{ .emit = emit, .matched = false };
+    }
+
+    pub fn trimInPlace(text: []const u8, sequences: []const []const u8) struct { text: []const u8, matched: bool } {
+        var best: ?usize = null;
+        for (sequences) |seq| {
+            if (seq.len == 0) continue;
+            if (std.mem.indexOf(u8, text, seq)) |idx| {
+                if (best == null or idx < best.?) best = idx;
+            }
+        }
+        if (best) |idx| return .{ .text = text[0..idx], .matched = true };
+        return .{ .text = text, .matched = false };
+    }
+};
+
 pub const ParsedApiRequest = struct {
     allocator: std.mem.Allocator,
     route: RouteKind,
@@ -99,16 +241,67 @@ pub const ParsedApiRequest = struct {
     include_usage: bool = false,
     allow_native_tools: bool = false,
     emit_anthropic_thinking: bool = false,
+    parallel_tool_calls: bool = true,
+    prompt_cache_key: ?[]u8 = null,
+    cache_control: ?CacheControl = null,
+    reasoning_effort: ?ReasoningEffort = null,
+    stop_sequences: [][]u8 = &.{},
     response_format: ResponseFormat = .{},
 
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
         self.allocator.free(self.prompt_text);
+        if (self.prompt_cache_key) |k| self.allocator.free(k);
+        if (self.cache_control) |*cc| cc.deinit(self.allocator);
+        for (self.stop_sequences) |s| self.allocator.free(s);
+        if (self.stop_sequences.len > 0) self.allocator.free(self.stop_sequences);
         self.response_format.deinit(self.allocator);
         for (self.images) |*img| img.deinit();
         self.allocator.free(self.images);
     }
 };
+
+fn parseCacheControlObject(allocator: std.mem.Allocator, val: std.json.Value) !CacheControl {
+    if (val != .object) return error.InvalidJsonBody;
+    const type_v = val.object.get("type") orelse return error.InvalidJsonBody;
+    if (type_v != .string or type_v.string.len == 0) return error.InvalidJsonBody;
+    const kind = try allocator.dupe(u8, type_v.string);
+    errdefer allocator.free(kind);
+    var ttl: ?[]u8 = null;
+    if (val.object.get("ttl")) |tv| {
+        if (tv != .null) {
+            if (tv != .string) return error.InvalidJsonBody;
+            ttl = try allocator.dupe(u8, tv.string);
+        }
+    }
+    return .{ .kind = kind, .ttl = ttl };
+}
+
+fn parseStopSequences(allocator: std.mem.Allocator, root: std.json.ObjectMap, is_anthropic: bool) ![][]u8 {
+    var out = std.ArrayList([]u8).empty;
+    errdefer {
+        for (out.items) |s| allocator.free(s);
+        out.deinit(allocator);
+    }
+    const field: []const u8 = if (is_anthropic) "stop_sequences" else "stop";
+    const val = root.get(field) orelse return try out.toOwnedSlice(allocator);
+    switch (val) {
+        .null => {},
+        .string => |s| {
+            if (is_anthropic) return error.InvalidJsonBody;
+            if (s.len > 0) try out.append(allocator, try allocator.dupe(u8, s));
+        },
+        .array => |arr| {
+            if (arr.items.len > MAX_STOP_SEQUENCES) return error.InvalidJsonBody;
+            for (arr.items) |item| {
+                if (item != .string) return error.InvalidJsonBody;
+                if (item.string.len > 0) try out.append(allocator, try allocator.dupe(u8, item.string));
+            }
+        },
+        else => return error.InvalidJsonBody,
+    }
+    return try out.toOwnedSlice(allocator);
+}
 
 /// Parses OpenAI `response_format: {"type": "text" | "json_object" | "json_schema"}`.
 /// Validates `json_schema` immediately via `grammar_mask.CompiledSchema.compileFromJson`
@@ -956,6 +1149,17 @@ pub fn parseApiRequestWithOpts(
     var include_usage = false;
     var allow_native_tools = false;
     var emit_anthropic_thinking = false;
+    var parallel_tool_calls = true;
+    var prompt_cache_key: ?[]u8 = null;
+    errdefer if (prompt_cache_key) |k| allocator.free(k);
+    var cache_control: ?CacheControl = null;
+    errdefer if (cache_control) |*cc| cc.deinit(allocator);
+    var reasoning_effort_opt: ?ReasoningEffort = null;
+    var stop_sequences: [][]u8 = &.{};
+    errdefer {
+        for (stop_sequences) |s| allocator.free(s);
+        if (stop_sequences.len > 0) allocator.free(stop_sequences);
+    }
     var enable_thinking_opt: ?bool = null;
     var mistral_reasoning_effort: []const u8 = "high";
     var mistral_thinking_disabled = false;
@@ -1036,6 +1240,24 @@ pub fn parseApiRequestWithOpts(
             }
         }
     }
+    if (root.get("parallel_tool_calls")) |ptcv| {
+        if (ptcv != .null) {
+            if (ptcv != .bool) return error.InvalidJsonBody;
+            parallel_tool_calls = ptcv.bool;
+        }
+    }
+    if (root.get("prompt_cache_key")) |pckv| {
+        if (pckv != .null) {
+            if (pckv != .string) return error.InvalidJsonBody;
+            prompt_cache_key = try allocator.dupe(u8, pckv.string);
+        }
+    }
+    if (root.get("cache_control")) |ccv| {
+        if (ccv != .null) {
+            cache_control = try parseCacheControlObject(allocator, ccv);
+        }
+    }
+    stop_sequences = try parseStopSequences(allocator, root, route == .anthropic_messages);
     if (route == .chat_completions or route == .anthropic_messages) {
         if (root.get("enable_thinking")) |enable_value| {
             if (enable_value != .bool) return error.InvalidJsonBody;
@@ -1063,23 +1285,27 @@ pub fn parseApiRequestWithOpts(
                 }
             }
         }
-        if (template == .mistral5) {
-            if (root.get("reasoning_effort")) |effort_value| {
-                if (effort_value != .null) {
-                    if (effort_value != .string) return error.InvalidJsonBody;
-                    const effort = effort_value.string;
-                    if (std.mem.eql(u8, effort, "low") or std.mem.eql(u8, effort, "minimal")) {
-                        mistral_reasoning_effort = "low";
-                    } else if (std.mem.eql(u8, effort, "high") or std.mem.eql(u8, effort, "medium")) {
-                        mistral_reasoning_effort = "high";
-                    } else if (std.mem.eql(u8, effort, "max") or std.mem.eql(u8, effort, "xhigh")) {
-                        mistral_reasoning_effort = "max";
-                    } else if (std.mem.eql(u8, effort, "none")) {
-                        mistral_reasoning_effort = "low";
-                        mistral_thinking_disabled = true;
-                    } else {
-                        return error.InvalidJsonBody;
-                    }
+        if (root.get("reasoning_effort")) |effort_value| {
+            if (effort_value != .null) {
+                if (effort_value != .string) return error.InvalidJsonBody;
+                const parsed_effort = ReasoningEffort.parse(effort_value.string) orelse return error.InvalidJsonBody;
+                reasoning_effort_opt = parsed_effort;
+                switch (template) {
+                    .mistral5 => switch (parsed_effort) {
+                        .low, .minimal => mistral_reasoning_effort = "low",
+                        .high, .medium => mistral_reasoning_effort = "high",
+                        .max, .xhigh => mistral_reasoning_effort = "max",
+                        .none => {
+                            mistral_reasoning_effort = "low";
+                            mistral_thinking_disabled = true;
+                        },
+                    },
+                    .chatml, .lfm3, .deepseek41 => {
+                        if (enable_thinking_opt == null) {
+                            enable_thinking_opt = (parsed_effort != .none and parsed_effort != .minimal);
+                        }
+                    },
+                    else => {},
                 }
             }
         }
@@ -1410,6 +1636,11 @@ pub fn parseApiRequestWithOpts(
         .include_usage = include_usage,
         .allow_native_tools = allow_native_tools,
         .emit_anthropic_thinking = emit_anthropic_thinking,
+        .parallel_tool_calls = parallel_tool_calls,
+        .prompt_cache_key = prompt_cache_key,
+        .cache_control = cache_control,
+        .reasoning_effort = reasoning_effort_opt,
+        .stop_sequences = stop_sequences,
         .response_format = response_format,
     };
 }
@@ -1465,7 +1696,7 @@ pub fn formatModelsJsonWithInfo(
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":");
     try appendJsonEscaped(allocator, &out, model_id);
-    const max_out: usize = if (max_model_len > 0) @min(max_model_len, DEFAULT_API_MAX_TOKENS) else DEFAULT_API_MAX_TOKENS;
+    const max_out: usize = if (max_model_len > 0) max_model_len else DEFAULT_API_MAX_TOKENS;
     const base_suffix = try std.fmt.allocPrint(
         allocator,
         ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":{d},\"context_window\":{d},\"max_output_tokens\":{d},\"reasoning\":{s},\"tools\":{s},\"capabilities\":{{\"tools\":{s},\"reasoning\":{s},\"vision\":{s},\"audio\":{s},\"spotlight\":{s},\"decisions\":{s}}}",
@@ -2362,7 +2593,7 @@ pub fn appendOpenAiSseUsageEscaped(
     try out.appendSlice(allocator, "}\n\n");
 }
 
-pub fn formatAnthropicMessageJsonWithBlocks(
+pub fn formatAnthropicMessageJsonWithBlocksAndCache(
     allocator: std.mem.Allocator,
     req_id: u64,
     model_name: []const u8,
@@ -2371,6 +2602,8 @@ pub fn formatAnthropicMessageJsonWithBlocks(
     tool_calls: []const mistral5_tools.ToolCall,
     input_tokens: usize,
     output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
     stop_reason: []const u8,
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
@@ -2421,10 +2654,38 @@ pub fn formatAnthropicMessageJsonWithBlocks(
 
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "],\"stop_reason\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}}}}\n",
-        .{ stop_reason, input_tokens, output_tokens },
+        "],\"stop_reason\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}\n",
+        .{ stop_reason, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
     return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatAnthropicMessageJsonWithBlocks(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    input_tokens: usize,
+    output_tokens: usize,
+    stop_reason: []const u8,
+) ![]u8 {
+    return formatAnthropicMessageJsonWithBlocksAndCache(allocator, req_id, model_name, reasoning_text, text, tool_calls, input_tokens, output_tokens, 0, 0, stop_reason);
+}
+
+pub fn formatAnthropicMessageJsonWithCache(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    input_tokens: usize,
+    output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    stop_reason: []const u8,
+) ![]u8 {
+    return formatAnthropicMessageJsonWithBlocksAndCache(allocator, req_id, model_name, null, text, &.{}, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, stop_reason);
 }
 
 pub fn formatAnthropicMessageJson(
@@ -2539,7 +2800,19 @@ pub fn appendAnthropicSseStartEscaped(
     escaped_model: []const u8,
     input_tokens: usize,
 ) !void {
-    var buf: [256]u8 = undefined;
+    return appendAnthropicSseStartEscapedWithCache(allocator, out, req_id, escaped_model, input_tokens, 0, 0);
+}
+
+pub fn appendAnthropicSseStartEscapedWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    input_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+) !void {
+    var buf: [384]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
         "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
@@ -2548,8 +2821,8 @@ pub fn appendAnthropicSseStartEscaped(
     try out.appendSlice(allocator, escaped_model);
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
-        .{input_tokens},
+        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0,\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+        .{ input_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -2574,7 +2847,19 @@ pub fn appendAnthropicSseMessageStartEscaped(
     escaped_model: []const u8,
     input_tokens: usize,
 ) !void {
-    var buf: [256]u8 = undefined;
+    return appendAnthropicSseMessageStartEscapedWithCache(allocator, out, req_id, escaped_model, input_tokens, 0, 0);
+}
+
+pub fn appendAnthropicSseMessageStartEscapedWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    input_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+) !void {
+    var buf: [384]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
         "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
@@ -2583,8 +2868,8 @@ pub fn appendAnthropicSseMessageStartEscaped(
     try out.appendSlice(allocator, escaped_model);
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\n",
-        .{input_tokens},
+        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0,\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}}}\n\n",
+        .{ input_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -2638,11 +2923,22 @@ pub fn appendAnthropicSseBlockStop(allocator: std.mem.Allocator, out: *std.Array
 }
 
 pub fn appendAnthropicSseMessageEnd(allocator: std.mem.Allocator, out: *std.ArrayList(u8), output_tokens: usize, stop_reason: []const u8) !void {
-    var buf: [256]u8 = undefined;
+    return appendAnthropicSseMessageEndWithCache(allocator, out, output_tokens, 0, 0, stop_reason);
+}
+
+pub fn appendAnthropicSseMessageEndWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    stop_reason: []const u8,
+) !void {
+    var buf: [384]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
-        .{ stop_reason, output_tokens },
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d},\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        .{ stop_reason, output_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -2665,11 +2961,22 @@ pub fn appendAnthropicSseStop(
     output_tokens: usize,
     stop_reason: []const u8,
 ) !void {
+    return appendAnthropicSseStopWithCache(allocator, out, output_tokens, 0, 0, stop_reason);
+}
+
+pub fn appendAnthropicSseStopWithCache(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    output_tokens: usize,
+    cache_read_input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    stop_reason: []const u8,
+) !void {
     var buf: [512]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
-        .{ stop_reason, output_tokens },
+        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d},\"cache_read_input_tokens\":{d},\"cache_creation_input_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        .{ stop_reason, output_tokens, cache_read_input_tokens, cache_creation_input_tokens },
     ));
 }
 
@@ -3275,7 +3582,7 @@ test "OMP and FreeHand routes, CORS preflight, and /v1/models capability metadat
     defer parsed.deinit();
     const m = parsed.value.object.get("data").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 262_144), m.get("context_window").?.integer);
-    try std.testing.expectEqual(@as(i64, DEFAULT_API_MAX_TOKENS), m.get("max_output_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 262_144), m.get("max_output_tokens").?.integer);
     try std.testing.expect(m.get("reasoning").?.bool);
     try std.testing.expect(m.get("tools").?.bool);
     const caps = m.get("capabilities").?.object;
@@ -3391,4 +3698,88 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
     try std.testing.expectEqualStrings("plan", audio_msg.get("reasoning_content").?.string);
     try std.testing.expectEqualStrings("wav", audio_msg.get("audio").?.object.get("format").?.string);
     try std.testing.expectEqualStrings("Hi", audio_msg.get("audio").?.object.get("transcript").?.string);
+}
+
+test "Commit 1 parity: stop sequences, parallel_tool_calls, cache hints, chatml reasoning_effort, Anthropic cache tokens, max_output_tokens" {
+    const allocator = std.testing.allocator;
+
+    // 1. OpenAI stop (string + array) & Anthropic stop_sequences.
+    var stop_str = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"model\":\"q\",\"stop\":\"END\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer stop_str.deinit();
+    try std.testing.expectEqual(@as(usize, 1), stop_str.stop_sequences.len);
+    try std.testing.expectEqualStrings("END", stop_str.stop_sequences[0]);
+
+    var stop_arr = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"model\":\"q\",\"stop\":[\"STOP\",\"###\"],\"parallel_tool_calls\":false,\"prompt_cache_key\":\"sess-1\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"},\"reasoning_effort\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer stop_arr.deinit();
+    try std.testing.expectEqual(@as(usize, 2), stop_arr.stop_sequences.len);
+    try std.testing.expectEqualStrings("STOP", stop_arr.stop_sequences[0]);
+    try std.testing.expectEqualStrings("###", stop_arr.stop_sequences[1]);
+    try std.testing.expect(!stop_arr.parallel_tool_calls);
+    try std.testing.expectEqualStrings("sess-1", stop_arr.prompt_cache_key.?);
+    try std.testing.expectEqualStrings("ephemeral", stop_arr.cache_control.?.kind);
+    try std.testing.expectEqualStrings("5m", stop_arr.cache_control.?.ttl.?);
+    try std.testing.expectEqual(ReasoningEffort.none, stop_arr.reasoning_effort.?);
+    try std.testing.expect(std.mem.endsWith(u8, stop_arr.prompt_text, "<think></think>"));
+
+    // ChatML reasoning_effort: high opens <think>.
+    var chatml_high = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"model\":\"q\",\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer chatml_high.deinit();
+    try std.testing.expectEqual(ReasoningEffort.high, chatml_high.reasoning_effort.?);
+    try std.testing.expect(std.mem.endsWith(u8, chatml_high.prompt_text, "<think>"));
+
+    // Invalid reasoning_effort / parallel_tool_calls / stop rejected.
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"reasoning_effort\":\"turbo\",\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", "{\"parallel_tool_calls\":\"no\",\"messages\":[]}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", "{\"stop_sequences\":\"bad\",\"messages\":[]}", "q", .chatml));
+
+    // Anthropic stop_sequences.
+    var anth_stop = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", "{\"model\":\"q\",\"stop_sequences\":[\"</done>\",\"WAIT\"],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "q", .chatml);
+    defer anth_stop.deinit();
+    try std.testing.expectEqual(@as(usize, 2), anth_stop.stop_sequences.len);
+    try std.testing.expectEqualStrings("</done>", anth_stop.stop_sequences[0]);
+
+    // 2. StopMatcher streaming holdback never leaks stop sequence.
+    const seqs = [_][]const u8{"</STOP>"};
+    var sm = StopMatcher.init(&seqs);
+    defer sm.deinit(allocator);
+    var p1 = try sm.push(allocator, "hello </ST");
+    defer p1.deinit(allocator);
+    try std.testing.expect(!p1.matched);
+    try std.testing.expectEqualStrings("hello ", p1.emit);
+    var p2 = try sm.push(allocator, "OP> trailing");
+    defer p2.deinit(allocator);
+    try std.testing.expect(p2.matched);
+    try std.testing.expectEqualStrings("", p2.emit);
+    // False-alarm partial prefix flushed on end.
+    var sm2 = StopMatcher.init(&seqs);
+    defer sm2.deinit(allocator);
+    var q1 = try sm2.push(allocator, "hi </ST");
+    defer q1.deinit(allocator);
+    try std.testing.expectEqualStrings("hi ", q1.emit);
+    var q2 = try sm2.flush(allocator);
+    defer q2.deinit(allocator);
+    try std.testing.expect(!q2.matched);
+    try std.testing.expectEqualStrings("</ST", q2.emit);
+
+    // 3. Anthropic cache_read_input_tokens / cache_creation_input_tokens (non-stream + SSE).
+    const anth_json = try formatAnthropicMessageJsonWithCache(allocator, 42, "qwen4", "hi", 100, 12, 80, 20, "end_turn");
+    defer allocator.free(anth_json);
+    const parsed_anth = try std.json.parseFromSlice(std.json.Value, allocator, anth_json, .{});
+    defer parsed_anth.deinit();
+    const usage = parsed_anth.value.object.get("usage").?.object;
+    try std.testing.expectEqual(@as(i64, 80), usage.get("cache_read_input_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), usage.get("cache_creation_input_tokens").?.integer);
+
+    var anth_sse = std.ArrayList(u8).empty;
+    defer anth_sse.deinit(allocator);
+    try appendAnthropicSseMessageStartEscapedWithCache(allocator, &anth_sse, 42, "\"qwen4\"", 100, 80, 20);
+    try appendAnthropicSseMessageEndWithCache(allocator, &anth_sse, 12, 80, 20, "end_turn");
+    try std.testing.expect(std.mem.indexOf(u8, anth_sse.items, "\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":20") != null);
+
+    // 4. /v1/models max_output_tokens falls back to DEFAULT_API_MAX_TOKENS only when max_model_len == 0.
+    const m0 = try formatModelsJsonWithInfo(allocator, "tiny", 0, .{});
+    defer allocator.free(m0);
+    const p0 = try std.json.parseFromSlice(std.json.Value, allocator, m0, .{});
+    defer p0.deinit();
+    try std.testing.expectEqual(@as(i64, DEFAULT_API_MAX_TOKENS), p0.value.object.get("data").?.array.items[0].object.get("max_output_tokens").?.integer);
 }
