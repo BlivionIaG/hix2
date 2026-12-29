@@ -576,8 +576,9 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
                 float x0, x1, w0, w1;
                 hix2_kir::unpack_h2_word(sw[k], x0, x1);
                 hix2_kir::unpack_h2_word(ww[k], w0, w1);
-                f[2 * k] = (x0 * inv_rms) * (1.0f + w0);
-                f[2 * k + 1] = (x1 * inv_rms) * (1.0f + w1);
+                const uint32_t ow = hix2_kir::pack_h2_bits_rn(
+                    (x0 * inv_rms) * (1.0f + w0), (x1 * inv_rms) * (1.0f + w1));
+                hix2_kir::unpack_h2_word(ow, f[2 * k], f[2 * k + 1]);
                 am = fmaxf(am, fmaxf(fabsf(f[2 * k]), fabsf(f[2 * k + 1])));
             }
         }
@@ -4279,7 +4280,8 @@ __device__ __forceinline__ void qwen4_hc_up_gemv_i8_run(const Hix2Qwen4HcUpGateM
                         const uint64_t sh_off = (static_cast<uint64_t>(t) * HC + c) * h_full + h_off + h;
                         float shv;
                         if constexpr (SHAT_I8) {
-                            shv = static_cast<float>(reinterpret_cast<G_CPTR(int8_t)>(args.s_hat_va)[sh_off]) * s_ssc[t];
+                            shv = static_cast<float>(reinterpret_cast<G_CPTR(int8_t)>(args.s_hat_va)[sh_off]) *
+                                  s_ssc[per_stream_sc ? (static_cast<uint32_t>(t) * 4u + c) : static_cast<uint32_t>(t)];
                         } else {
                             shv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.s_hat_va)[sh_off]);
                         }
