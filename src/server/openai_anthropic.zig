@@ -1751,6 +1751,10 @@ pub fn parseApiRequestWithOpts(
                                     try t_obj.put(pa, "content", .{ .string = "" });
                                 }
                                 try norm_msgs.append(.{ .object = t_obj });
+                            } else if (std.mem.eql(u8, itype, "reasoning")) {
+                                // Standalone reasoning output items have no role/content; omit rather than
+                                // turning them into empty user messages in follow-up requests.
+                                continue;
                             } else {
                                 try norm_msgs.append(item);
                             }
@@ -3166,15 +3170,16 @@ pub fn formatOpenAiSseDelta(
     return try out.toOwnedSlice(allocator);
 }
 
-/// Appends an Anthropic `message_start` + `content_block_start` SSE event pair directly into `out`.
+/// Appends a `response.created` SSE event with a monotonic `sequence_number`.
 pub fn appendResponsesSseCreatedEscaped(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     req_id: u64,
     escaped_model: []const u8,
+    seq: u32,
 ) !void {
     var buf: [256]u8 = undefined;
-    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_hix2_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: response.created\ndata: {{\"type\":\"response.created\",\"sequence_number\":{d},\"response\":{{\"id\":\"resp_hix2_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":", .{ seq, req_id }));
     try out.appendSlice(allocator, escaped_model);
     try out.appendSlice(allocator, ",\"output\":[]}}\n\n");
 }
@@ -3184,12 +3189,28 @@ pub fn appendResponsesSseMessageItemAdded(
     out: *std.ArrayList(u8),
     req_id: u64,
     output_index: usize,
+    seq: u32,
 ) !void {
-    var buf: [256]u8 = undefined;
+    var buf: [288]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{d},\"item\":{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}\n\n",
-        .{ output_index, req_id },
+        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}}}\n\n",
+        .{ seq, output_index, req_id },
+    ));
+}
+
+pub fn appendResponsesSseContentPartAdded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.content_part.added\ndata: {{\"type\":\"response.content_part.added\",\"sequence_number\":{d},\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\"}}}}\n\n",
+        .{ seq, req_id, output_index },
     ));
 }
 
@@ -3199,15 +3220,52 @@ pub fn appendResponsesSseTextDelta(
     req_id: u64,
     output_index: usize,
     delta_text: []const u8,
+    seq: u32,
 ) !void {
-    var buf: [192]u8 = undefined;
+    var buf: [224]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"delta\":",
-        .{ req_id, output_index },
+        "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{d},\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"delta\":",
+        .{ seq, req_id, output_index },
     ));
     try appendJsonEscaped(allocator, out, delta_text);
     try out.appendSlice(allocator, "}\n\n");
+}
+
+pub fn appendResponsesSseContentPartDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    full_text: []const u8,
+    seq: u32,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"sequence_number\":{d},\"item_id\":\"msg_hix2_{d}\",\"output_index\":{d},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":",
+        .{ seq, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, full_text);
+    try out.appendSlice(allocator, "}}\n\n");
+}
+
+pub fn appendResponsesSseMessageItemDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    full_text: []const u8,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":",
+        .{ seq, output_index, req_id },
+    ));
+    try appendJsonEscaped(allocator, out, full_text);
+    try out.appendSlice(allocator, "}]}}}\n\n");
 }
 
 pub fn appendResponsesSseOutputItemAdded(
@@ -3217,12 +3275,13 @@ pub fn appendResponsesSseOutputItemAdded(
     output_index: usize,
     call_id: []const u8,
     name: []const u8,
+    seq: u32,
 ) !void {
-    var buf: [256]u8 = undefined;
+    var buf: [288]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(
         &buf,
-        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":",
-        .{ output_index, req_id, output_index },
+        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":",
+        .{ seq, output_index, req_id, output_index },
     ));
     try appendJsonEscaped(allocator, out, call_id);
     try out.appendSlice(allocator, ",\"name\":");
@@ -3236,56 +3295,110 @@ pub fn appendResponsesSseFunctionArgsDelta(
     req_id: u64,
     output_index: usize,
     delta_json: []const u8,
+    seq: u32,
 ) !void {
-    var buf: [192]u8 = undefined;
-    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_hix2_{d}_{d}\",\"output_index\":{d},\"delta\":", .{ req_id, output_index, output_index }));
+    var buf: [224]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":{d},\"item_id\":\"fc_hix2_{d}_{d}\",\"output_index\":{d},\"delta\":", .{ seq, req_id, output_index, output_index }));
     try appendJsonEscaped(allocator, out, delta_json);
     try out.appendSlice(allocator, "}\n\n");
 }
 
-fn appendResponsesObjectJson(
+pub fn appendResponsesSseFunctionArgsDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    arguments_json: []const u8,
+    seq: u32,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.function_call_arguments.done\ndata: {{\"type\":\"response.function_call_arguments.done\",\"sequence_number\":{d},\"item_id\":\"fc_hix2_{d}_{d}\",\"output_index\":{d},\"arguments\":",
+        .{ seq, req_id, output_index, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, arguments_json);
+    try out.appendSlice(allocator, "}\n\n");
+}
+
+pub fn appendResponsesSseFunctionItemDone(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    call_id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+    seq: u32,
+) !void {
+    var buf: [288]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"sequence_number\":{d},\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":",
+        .{ seq, output_index, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, call_id);
+    try out.appendSlice(allocator, ",\"name\":");
+    try appendJsonEscaped(allocator, out, name);
+    try out.appendSlice(allocator, ",\"arguments\":");
+    try appendJsonEscaped(allocator, out, arguments_json);
+    try out.appendSlice(allocator, ",\"status\":\"completed\"}}\n\n");
+}
+
+fn appendResponsesObjectJsonEx(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     req_id: u64,
     model_name: []const u8,
-    status: []const u8,
+    finish_reason: []const u8,
     reasoning_text: ?[]const u8,
     text: []const u8,
     tool_calls: []const mistral5_tools.ToolCall,
+    fc_output_indices: ?[]const usize,
     input_tokens: usize,
     output_tokens: usize,
     cached_prompt_tokens: usize,
 ) !void {
+    const is_incomplete = std.mem.eql(u8, finish_reason, "length");
+    const status: []const u8 = if (is_incomplete) "incomplete" else "completed";
     var buf: [256]u8 = undefined;
-    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"id\":\"resp_hix2_{d}\",\"object\":\"response\",\"status\":\"{s}\",\"model\":", .{ req_id, status }));
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"id\":\"resp_hix2_{d}\",\"object\":\"response\",\"status\":\"{s}\"", .{ req_id, status }));
+    if (is_incomplete) {
+        try out.appendSlice(allocator, ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}");
+    }
+    try out.appendSlice(allocator, ",\"model\":");
     try appendJsonEscaped(allocator, out, model_name);
     try out.appendSlice(allocator, ",\"output\":[");
 
     var emitted_any = false;
+    var base_idx: usize = 0;
     if (reasoning_text) |rt| {
         if (rt.len > 0) {
             try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"reasoning\",\"id\":\"rs_hix2_{d}\",\"summary\":[{{\"type\":\"summary_text\",\"text\":", .{req_id}));
             try appendJsonEscaped(allocator, out, rt);
             try out.appendSlice(allocator, "}]}");
             emitted_any = true;
+            base_idx += 1;
         }
     }
     if (text.len > 0 or (!emitted_any and tool_calls.len == 0)) {
         if (emitted_any) try out.append(allocator, ',');
-        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":", .{req_id}));
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"message\",\"id\":\"msg_hix2_{d}\",\"role\":\"assistant\",\"status\":\"{s}\",\"content\":[{{\"type\":\"output_text\",\"text\":", .{ req_id, status }));
         try appendJsonEscaped(allocator, out, text);
         try out.appendSlice(allocator, "}]}");
         emitted_any = true;
+        base_idx += 1;
     }
     for (tool_calls, 0..) |call, i| {
         if (emitted_any) try out.append(allocator, ',');
-        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":", .{ req_id, i }));
+        const fc_idx = if (fc_output_indices) |idxs| (if (i < idxs.len) idxs[i] else base_idx + i) else base_idx + i;
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":", .{ req_id, fc_idx }));
         try appendJsonEscaped(allocator, out, call.id);
         try out.appendSlice(allocator, ",\"name\":");
         try appendJsonEscaped(allocator, out, call.name);
         try out.appendSlice(allocator, ",\"arguments\":");
         try appendJsonEscaped(allocator, out, call.arguments);
-        try out.appendSlice(allocator, ",\"status\":\"completed\"}");
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"status\":\"{s}\"}}", .{status}));
         emitted_any = true;
     }
     try out.appendSlice(allocator, try std.fmt.bufPrint(
@@ -3293,6 +3406,25 @@ fn appendResponsesObjectJson(
         "],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"total_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}}}}}}",
         .{ input_tokens, output_tokens, input_tokens + output_tokens, cached_prompt_tokens },
     ));
+}
+
+pub fn formatResponsesJsonEx(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    finish_reason: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try appendResponsesObjectJsonEx(allocator, &out, req_id, model_name, finish_reason, reasoning_text, text, tool_calls, null, input_tokens, output_tokens, cached_prompt_tokens);
+    try out.append(allocator, '\n');
+    return try out.toOwnedSlice(allocator);
 }
 
 pub fn formatResponsesJson(
@@ -3306,11 +3438,29 @@ pub fn formatResponsesJson(
     output_tokens: usize,
     cached_prompt_tokens: usize,
 ) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try appendResponsesObjectJson(allocator, &out, req_id, model_name, "completed", reasoning_text, text, tool_calls, input_tokens, output_tokens, cached_prompt_tokens);
-    try out.append(allocator, '\n');
-    return try out.toOwnedSlice(allocator);
+    return formatResponsesJsonEx(allocator, req_id, model_name, "stop", reasoning_text, text, tool_calls, input_tokens, output_tokens, cached_prompt_tokens);
+}
+
+pub fn appendResponsesSseCompletedEx(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    model_name: []const u8,
+    finish_reason: []const u8,
+    reasoning_text: ?[]const u8,
+    text: []const u8,
+    tool_calls: []const mistral5_tools.ToolCall,
+    fc_output_indices: ?[]const usize,
+    input_tokens: usize,
+    output_tokens: usize,
+    cached_prompt_tokens: usize,
+    seq: u32,
+) !void {
+    const ev_name: []const u8 = if (std.mem.eql(u8, finish_reason, "length")) "response.incomplete" else "response.completed";
+    var buf: [160]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: {s}\ndata: {{\"type\":\"{s}\",\"sequence_number\":{d},\"response\":", .{ ev_name, ev_name, seq }));
+    try appendResponsesObjectJsonEx(allocator, out, req_id, model_name, finish_reason, reasoning_text, text, tool_calls, fc_output_indices, input_tokens, output_tokens, cached_prompt_tokens);
+    try out.appendSlice(allocator, "}\n\n");
 }
 
 pub fn appendResponsesSseCompleted(
@@ -3324,10 +3474,9 @@ pub fn appendResponsesSseCompleted(
     input_tokens: usize,
     output_tokens: usize,
     cached_prompt_tokens: usize,
+    seq: u32,
 ) !void {
-    try out.appendSlice(allocator, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":");
-    try appendResponsesObjectJson(allocator, out, req_id, model_name, "completed", reasoning_text, text, tool_calls, input_tokens, output_tokens, cached_prompt_tokens);
-    try out.appendSlice(allocator, "}\n\n");
+    return appendResponsesSseCompletedEx(allocator, out, req_id, model_name, "stop", reasoning_text, text, tool_calls, null, input_tokens, output_tokens, cached_prompt_tokens, seq);
 }
 
 pub fn appendAnthropicSseStartEscaped(
@@ -3447,7 +3596,7 @@ pub fn appendAnthropicSseToolUseStart(allocator: std.mem.Allocator, out: *std.Ar
     try appendJsonEscaped(allocator, out, id);
     try out.appendSlice(allocator, ",\"name\":");
     try appendJsonEscaped(allocator, out, name);
-    try out.appendSlice(allocator, ",\"input\":{}}}}\n\n");
+    try out.appendSlice(allocator, ",\"input\":{}}}\n\n");
 }
 
 pub fn appendAnthropicSseInputJsonDelta(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, partial_json: []const u8) !void {
@@ -4231,6 +4380,17 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"tool_use\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"input_json_delta\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"partial_json\":\"{\\\"command\\\":\\\"pwd\\\"}\"") != null);
+    // Parse every emitted SSE `data:` line as strict JSON (catches brace mismatches!).
+    var lines = std.mem.splitScalar(u8, sse.items, '\n');
+    var data_count: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "data: ")) {
+            const p_ev = try std.json.parseFromSlice(std.json.Value, allocator, line["data: ".len..], .{});
+            p_ev.deinit();
+            data_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), data_count);
 
     // Muse Glimmer content-only assistant history inside a tool request must emit `to=user`.
     const muse_plain_hist =
@@ -4393,17 +4553,25 @@ test "Commit 3: POST /v1/responses request translation, non-streaming JSON, and 
     // SSE event sequence.
     var sse = std.ArrayList(u8).empty;
     defer sse.deinit(allocator);
-    try appendResponsesSseCreatedEscaped(allocator, &sse, 5, "\"qwen4\"");
-    try appendResponsesSseMessageItemAdded(allocator, &sse, 5, 0);
-    try appendResponsesSseTextDelta(allocator, &sse, 5, 0, "Hel");
-    try appendResponsesSseFunctionArgsDelta(allocator, &sse, 5, 0, "{\"a\":1}");
-    try appendResponsesSseCompleted(allocator, &sse, 5, "qwen4", null, "Hel", &calls, 40, 12, 16);
-    try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.created\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.output_item.added\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"item\":{\"type\":\"message\",\"id\":\"msg_hix2_5\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_text.delta\",\"item_id\":\"msg_hix2_5\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.function_call_arguments.delta\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sse.items, "event: response.completed\n") != null);
+    try appendResponsesSseCreatedEscaped(allocator, &sse, 5, "\"qwen4\"", 0);
+    try appendResponsesSseMessageItemAdded(allocator, &sse, 5, 0, 1);
+    try appendResponsesSseContentPartAdded(allocator, &sse, 5, 0, 2);
+    try appendResponsesSseTextDelta(allocator, &sse, 5, 0, "Hel", 3);
+    try appendResponsesSseContentPartDone(allocator, &sse, 5, 0, "Hel", 4);
+    try appendResponsesSseMessageItemDone(allocator, &sse, 5, 0, "Hel", 5);
+    try appendResponsesSseOutputItemAdded(allocator, &sse, 5, 1, "call_1", "bash", 6);
+    try appendResponsesSseFunctionArgsDelta(allocator, &sse, 5, 1, "{\"a\":1}", 7);
+    try appendResponsesSseFunctionItemDone(allocator, &sse, 5, 1, "call_1", "bash", "{\"a\":1}", 8);
+    try appendResponsesSseCompleted(allocator, &sse, 5, "qwen4", null, "Hel", &calls, 40, 12, 16, 9);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.created\",\"sequence_number\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_item.added\",\"sequence_number\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.content_part.added\",\"sequence_number\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_text.delta\",\"sequence_number\":3,\"item_id\":\"msg_hix2_5\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.content_part.done\",\"sequence_number\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_item.done\",\"sequence_number\":5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.output_item.done\",\"sequence_number\":8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse.items, "\"type\":\"response.completed\",\"sequence_number\":9") != null);
 
     // Flat Responses named-function tool_choice shape `{"type":"function","name":"foo"}`.
     const flat_tc_body =
@@ -4415,6 +4583,29 @@ test "Commit 3: POST /v1/responses request translation, non-streaming JSON, and 
     try std.testing.expectEqual(ToolChoiceConstraint.Mode.named, r_flat.tool_choice_constraint.mode);
     try std.testing.expectEqualStrings("bash", r_flat.tool_choice_constraint.tool_name.?);
     try std.testing.expect(std.mem.indexOf(u8, r_flat.prompt_text, "You must call the tool \"bash\".") != null);
+
+    // Standalone reasoning items in /v1/responses input are omitted (never rendered as empty user turns).
+    const rsn_body =
+        \\{"model":"qwen4","input":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think"}]},{"role":"user","content":"next"}]}
+    ;
+    var r_rsn = try parseApiRequestWithTemplate(allocator, "POST", "/v1/responses", rsn_body, "qwen4", .chatml);
+    defer r_rsn.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, r_rsn.prompt_text, "<|im_start|>user\n<|im_end|>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r_rsn.prompt_text, "next") != null);
+
+    // Incomplete Responses JSON + SSE event on finish_reason="length".
+    const inc_json = try formatResponsesJsonEx(allocator, 6, "qwen4", "length", null, "trunc", &.{}, 10, 100, 0);
+    defer allocator.free(inc_json);
+    const inc_p = try std.json.parseFromSlice(std.json.Value, allocator, inc_json, .{});
+    defer inc_p.deinit();
+    try std.testing.expectEqualStrings("incomplete", inc_p.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("max_output_tokens", inc_p.value.object.get("incomplete_details").?.object.get("reason").?.string);
+
+    var inc_sse = std.ArrayList(u8).empty;
+    defer inc_sse.deinit(allocator);
+    try appendResponsesSseCompletedEx(allocator, &inc_sse, 6, "qwen4", "length", null, "trunc", &.{}, null, 10, 100, 0, 4);
+    try std.testing.expect(std.mem.indexOf(u8, inc_sse.items, "event: response.incomplete\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inc_sse.items, "\"sequence_number\":4") != null);
 }
 
 test "Commit 4: tool_choice constraints and buildDecodeConstraint produce active logit masks" {
