@@ -710,13 +710,19 @@ fn validateAdjacentBuffers(
     if (gate.layout != .none and (slicesOverlap(gate.values, out) or slicesOverlap(gate.values, residual))) {
         return error.InvalidBufferAliasing;
     }
+    // Reject norm_weight overlap with residual or out so writes cannot corrupt RMSNorm weights.
+    if (norm_weight) |nw| {
+        if (slicesOverlap(nw, residual) or slicesOverlap(nw, out)) {
+            return error.InvalidBufferAliasing;
+        }
+    }
     return total;
 }
 
 /// Fused single-pass DSpine adjacent-token hidden-state injection + residual scaling
 /// + optional RMSNorm. Updates `residual` in-place and writes `out`.
-/// Zero-alloc; `x` must not alias `residual` or `out`, `residual` and `out` must be
-/// disjoint or identical (exact alias), and `gate.values` must not overlap `residual` or `out`.
+/// Zero-alloc; read-only inputs (`x`, `gate.values`, `norm_weight`) must not overlap
+/// `residual` or `out`, and `residual` and `out` must be disjoint or identical (exact alias).
 pub fn applyAdjacentInjectionFused(
     adj: AdjacentInjectionSpec,
     seq_len: usize,
@@ -1438,5 +1444,25 @@ test "dspine adjacent-token injection boundary handling, residual scaling, and v
     try std.testing.expectError(
         error.InvalidBufferAliasing,
         applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, &x_alias_buf, &x_disjoint, &x_alias_buf, .{}, null),
+    );
+
+    // norm_weight overlap with residual or out is rejected for both APIs.
+    var nw_alias_buf = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var nw_disjoint: [4]f32 = @splat(0.0);
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &nw_alias_buf, &nw_disjoint, .{}, nw_alias_buf[0..2]),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &nw_alias_buf, &nw_disjoint, .{}, nw_alias_buf[0..2]),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionFused(adj_exact, 2, x1[0..4], &nw_disjoint, &nw_alias_buf, .{}, nw_alias_buf[0..2]),
+    );
+    try std.testing.expectError(
+        error.InvalidBufferAliasing,
+        applyAdjacentInjectionUnfusedRef(allocator, adj_exact, 2, x1[0..4], &nw_disjoint, &nw_alias_buf, .{}, nw_alias_buf[0..2]),
     );
 }
