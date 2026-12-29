@@ -1534,7 +1534,7 @@ pub const RouterServer = struct {
             return;
         };
         var headers_sent = false;
-        _ = self.relayRawResponse(client, upstream, false, &headers_sent) catch {
+        _ = self.relayRawResponse(client, upstream, false, &headers_sent, null) catch {
             if (!headers_sent) {
                 self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream models response failed");
             }
@@ -1690,17 +1690,24 @@ pub const RouterServer = struct {
                     break :blk stripped_owned orelse body;
                 } else body;
                 var headers_sent = false;
-                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, raw_req_headers, forward_body, hints.stream, null, null, &headers_sent) catch {
+                _ = self.proxyPost(
+                    client,
+                    primary_meta.spec,
+                    parsed.target,
+                    parsed.content_type,
+                    raw_req_headers,
+                    forward_body,
+                    hints.stream,
+                    null,
+                    null,
+                    .{ .hints = hints, .worker_id = loc.worker_id },
+                    &headers_sent,
+                ) catch {
                     if (!headers_sent) {
                         self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
                     }
                     return;
                 };
-                if (status == 200) {
-                    self.mu.lockUncancelable(self.io);
-                    self.recordAffinityLocked(hints, loc.worker_id);
-                    self.mu.unlock(self.io);
-                }
             },
             .disaggregated => |dis| {
                 var stripped_owned: ?[]u8 = null;
@@ -1715,17 +1722,24 @@ pub const RouterServer = struct {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, raw_req_headers, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
+                    _ = self.proxyPost(
+                        client,
+                        decode_meta.spec,
+                        parsed.target,
+                        parsed.content_type,
+                        raw_req_headers,
+                        decode_body,
+                        hints.stream,
+                        null,
+                        null,
+                        .{ .hints = hints, .worker_id = dis.decode_worker_id },
+                        &fb_headers_sent,
+                    ) catch {
                         if (!fb_headers_sent) {
                             self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
                         }
                         return;
                     };
-                    if (fb_status == 200) {
-                        self.mu.lockUncancelable(self.io);
-                        self.recordAffinityLocked(hints, dis.decode_worker_id);
-                        self.mu.unlock(self.io);
-                    }
                     return;
                 }
                 // Phase 1 (control plane only): ask prefill worker to compute KV+state and
@@ -1745,17 +1759,24 @@ pub const RouterServer = struct {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
-                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, raw_req_headers, decode_body, hints.stream, null, null, &fb_headers_sent) catch {
+                    _ = self.proxyPost(
+                        client,
+                        decode_meta.spec,
+                        parsed.target,
+                        parsed.content_type,
+                        raw_req_headers,
+                        decode_body,
+                        hints.stream,
+                        null,
+                        null,
+                        .{ .hints = hints, .worker_id = dis.decode_worker_id },
+                        &fb_headers_sent,
+                    ) catch {
                         if (!fb_headers_sent) {
                             self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
                         }
                         return;
                     };
-                    if (fb_status == 200) {
-                        self.mu.lockUncancelable(self.io);
-                        self.recordAffinityLocked(hints, dis.decode_worker_id);
-                        self.mu.unlock(self.io);
-                    }
                     return;
                 };
                 defer self.allocator.free(session_handle);
@@ -1764,7 +1785,7 @@ pub const RouterServer = struct {
 
                 // Phase 2 (control plane only): forward decode request carrying X-Hix2-Pd-Session.
                 var dec_headers_sent = false;
-                const dec_status = self.proxyPost(
+                _ = self.proxyPost(
                     client,
                     decode_meta.spec,
                     parsed.target,
@@ -1774,6 +1795,7 @@ pub const RouterServer = struct {
                     hints.stream,
                     session_handle,
                     dis.prefill_worker_id,
+                    .{ .hints = hints, .worker_id = dis.decode_worker_id },
                     &dec_headers_sent,
                 ) catch {
                     if (!dec_headers_sent) {
@@ -1781,11 +1803,6 @@ pub const RouterServer = struct {
                     }
                     return;
                 };
-                if (dec_status == 200) {
-                    self.mu.lockUncancelable(self.io);
-                    self.recordAffinityLocked(hints, dis.decode_worker_id);
-                    self.mu.unlock(self.io);
-                }
             },
         }
     }
@@ -1849,6 +1866,11 @@ pub const RouterServer = struct {
         };
     }
 
+    const AffinityOn200 = struct {
+        hints: http_wire.PromptHints,
+        worker_id: u32,
+    };
+
     fn proxyPost(
         self: *RouterServer,
         client: std.Io.net.Stream,
@@ -1860,6 +1882,7 @@ pub const RouterServer = struct {
         stream_requested: bool,
         pd_session: ?[]const u8,
         pd_prefill_id: ?u32,
+        affinity_on_200: ?AffinityOn200,
         headers_sent: *bool,
     ) !u16 {
         const upstream = try connectUpstreamTimeout(
@@ -1892,7 +1915,7 @@ pub const RouterServer = struct {
         try upstream.writeAll(self.io, aw.written());
         if (body.len > 0) try upstream.writeAll(self.io, body);
 
-        return try self.relayRawResponse(client, upstream, stream_requested, headers_sent);
+        return try self.relayRawResponse(client, upstream, stream_requested, headers_sent, affinity_on_200);
     }
 
     const DisconnectWatcher = struct {
@@ -1935,6 +1958,7 @@ pub const RouterServer = struct {
         upstream: UpstreamConn,
         watch_disconnect: bool,
         headers_sent: *bool,
+        affinity_on_200: ?AffinityOn200,
     ) !u16 {
         var watcher_ctx = DisconnectWatcher{
             .io = self.io,
@@ -1973,6 +1997,13 @@ pub const RouterServer = struct {
                 try head_buf.appendSlice(self.allocator, tmp[0..n]);
                 if (try http_wire.parseResponseHeaders(head_buf.items)) |pr| {
                     parsed_opt = pr;
+                    if (pr.status_code == 200) {
+                        if (affinity_on_200) |aff| {
+                            self.mu.lockUncancelable(self.io);
+                            self.recordAffinityLocked(aff.hints, aff.worker_id);
+                            self.mu.unlock(self.io);
+                        }
+                    }
                     headers_sent.* = true;
                     writeStreamAll(client, self.io, head_buf.items) catch {
                         watcher_ctx.aborted.store(true, .release);
