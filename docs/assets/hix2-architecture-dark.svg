@@ -1446,7 +1446,7 @@ opened. The complete license is preserved in
         </g>
 
         <g data-graph-role="structural-frame-label" data-composition-frame-id="1" data-composition-frame-kind="region" data-composition-frame-label="AMD GPU — RDNA1 / RDNA2 / RDNA3">
-          <rect data-graph-role="structural-frame-label-mask" x="261.75" y="954" width="134.2" height="16" rx="3" class="c-mask"/>
+          <rect data-graph-role="structural-frame-label-mask" x="261.75" y="954" width="178" height="16" rx="3" class="c-mask"/>
           <text data-boundary-label="" x="265.75" y="967" class="t-cloud" font-size="9" font-weight="600">AMD GPU — RDNA1 / RDNA2 / RDNA3</text>
         </g>
 
