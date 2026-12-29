@@ -1699,3 +1699,37 @@ test "SPIR-V emits VulkanMemoryModelDeviceScope when WMMA module uses device ato
     }
     try std.testing.expect(found_cap);
 }
+
+test "HIP WMMA fallback stages accumulators before writing out_lds" {
+    const allocator = std.testing.allocator;
+    var b = ast.Builder.init(allocator, "wmma_alias_safe", 32);
+    defer b.deinit();
+    const s_a = try b.addLds("s_a", .f16, 256);
+    const s_b = try b.addLds("s_b", .f16, 256);
+    const s_c = try b.addLds("s_c", .f32, 256);
+    const wm = try b.wmma16x16F16(
+        s_a,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_b,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+    );
+    var k = try b.finish(&.{wm});
+    defer k.deinit(allocator);
+
+    const hip = try emit_hip.emitStandaloneModule(&.{k}, allocator);
+    defer allocator.free(hip);
+
+    const idx_acc = std.mem.indexOf(u8, hip, "float acc[8];") orelse return error.TestUnexpectedResult;
+    const idx_sync = std.mem.indexOf(u8, hip, "__syncthreads();") orelse return error.TestUnexpectedResult;
+    const idx_store = std.mem.indexOf(u8, hip, "out_lds[out_off + m * out_stride + n] = acc[e];") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(idx_acc < idx_sync);
+    try std.testing.expect(idx_sync < idx_store);
+}

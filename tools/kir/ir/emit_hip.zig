@@ -222,17 +222,25 @@ fn emitSharedWaveK1Helpers(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         \\        return;
         \\    }
         \\    const uint32_t lane = kir_ir_linear_tid() & 31u;
+        \\    float acc[8];
         \\    for (uint32_t e = 0u; e < 8u; ++e) {
         \\        const uint32_t flat = lane * 8u + e;
         \\        const uint32_t m = flat >> 4;
         \\        const uint32_t n = flat & 15u;
-        \\        float acc = c_lds[c_off + m * c_stride + n];
+        \\        float sum = c_lds[c_off + m * c_stride + n];
         \\        for (uint32_t k = 0u; k < 16u; ++k) {
         \\            const float av = hix2_kir::f16_bits_to_f32(a_lds[a_off + m * a_stride + k]);
         \\            const float bv = hix2_kir::f16_bits_to_f32(b_lds[b_off + k * b_stride + n]);
-        \\            acc = fmaf(av, bv, acc);
+        \\            sum = fmaf(av, bv, sum);
         \\        }
-        \\        out_lds[out_off + m * out_stride + n] = acc;
+        \\        acc[e] = sum;
+        \\    }
+        \\    __syncthreads();
+        \\    for (uint32_t e = 0u; e < 8u; ++e) {
+        \\        const uint32_t flat = lane * 8u + e;
+        \\        const uint32_t m = flat >> 4;
+        \\        const uint32_t n = flat & 15u;
+        \\        out_lds[out_off + m * out_stride + n] = acc[e];
         \\    }
         \\}
         \\
