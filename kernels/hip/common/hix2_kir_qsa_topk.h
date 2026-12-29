@@ -126,7 +126,7 @@ __device__ __forceinline__ void kir_qsa_topk_sort_u32_asc_256(
 }
 
 template <uint32_t MsbBits = 11u, uint32_t CandCap = 2048u>
-__device__ __noinline__ void kir_qsa_radix_topk_compact_u32_256(
+__device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
     G_CPTR(uint32_t) scores_u32,
     uint32_t n_vis,
     uint32_t max_sel,
@@ -385,6 +385,21 @@ __device__ __noinline__ void kir_qsa_radix_topk_compact_u32_256(
     hix2_radix_topk_compact_u32_256(
         scores_u32, n_vis, max_sel, tid, sel_blocks, sel_counts,
         s.u.s_hist_p1[0], &s.s_prefix_ok, &s.s_thresh, &s.s_gt_cnt);
+}
+
+// Non-inlined wrapper for large multi-token verify kernels to isolate peak
+// VGPR live ranges from the caller's matmul loops (e.g. RDNA3 144v limit).
+template <uint32_t MsbBits = 11u, uint32_t CandCap = 2048u>
+__device__ __noinline__ void kir_qsa_radix_topk_compact_u32_256_noinline(
+    G_CPTR(uint32_t) scores_u32,
+    uint32_t n_vis,
+    uint32_t max_sel,
+    uint32_t tid,
+    G_PTR(uint32_t) sel_blocks,
+    G_PTR(uint32_t) sel_counts,
+    KirQsaTopkU32LdsT<MsbBits, CandCap>& s) {
+    kir_qsa_radix_topk_compact_u32_256<MsbBits, CandCap>(
+        scores_u32, n_vis, max_sel, tid, sel_blocks, sel_counts, s);
 }
 
 } // namespace hix2_kir

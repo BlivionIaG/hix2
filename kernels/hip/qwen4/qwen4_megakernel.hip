@@ -6859,7 +6859,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                         for (uint32_t b = tid; b < n_vis; b += kMegaThreads) sel_b[b] = b;
                                         if (tid == 0u) reinterpret_cast<G_PTR(uint32_t)>(sc_t)[0] = n_vis;
                                     } else {
-                                        hix2_kir::kir_qsa_radix_topk_compact_u32_256(
+                                        hix2_kir::kir_qsa_radix_topk_compact_u32_256_noinline(
                                             reinterpret_cast<G_CPTR(uint32_t)>(st->qsa_scores_va) + static_cast<uint64_t>(t) * score_stride,
                                             n_vis, st->max_sel_blocks,
                                             phase_u32(static_cast<uint32_t>(threadIdx.x)),
