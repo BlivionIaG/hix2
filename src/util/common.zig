@@ -777,11 +777,11 @@ pub fn lseekEnd(fd: Fd) !u64 {
     }
 }
 
-pub fn mmapReadPrivate(fd: Fd, size: usize) ![]align(4096) const u8 {
+pub fn mmapReadPrivate(fd: Fd, size: usize) ![]align(std.heap.page_size_min) const u8 {
     if (comptime is_linux) {
         const rc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         if (linux.errno(rc) != .SUCCESS) return error.MmapFailed;
-        const ptr: [*]align(4096) const u8 = @ptrFromInt(rc);
+        const ptr: [*]align(std.heap.page_size_min) const u8 = @ptrFromInt(rc);
         return ptr[0..size];
     } else if (comptime is_windows) {
         // Prefer MappedFile on Windows so the mapping handle is cleanly released.
@@ -790,12 +790,12 @@ pub fn mmapReadPrivate(fd: Fd, size: usize) ![]align(4096) const u8 {
         const h_map = win32.CreateFileMappingW(fd, null, win32.PAGE_READONLY, max_high, max_low, null) orelse return error.MmapFailed;
         defer _ = win32.CloseHandle(h_map);
         const raw = win32.MapViewOfFile(h_map, win32.FILE_MAP_READ, 0, 0, size) orelse return error.MmapFailed;
-        const ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(raw));
+        const ptr: [*]align(std.heap.page_size_min) const u8 = @ptrCast(@alignCast(raw));
         return ptr[0..size];
     } else {
         const res = std.c.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         if (res == std.c.MAP_FAILED) return error.MmapFailed;
-        const ptr: [*]align(4096) const u8 = @ptrCast(@alignCast(res));
+        const ptr: [*]align(std.heap.page_size_min) const u8 = @ptrCast(@alignCast(res));
         return ptr[0..size];
     }
 }

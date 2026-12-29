@@ -3817,6 +3817,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
                 .{ .name = "codebooks", .module = codebooks_mod },
+                .{ .name = "util", .module = util_mod },
             },
         }),
     });
@@ -3868,6 +3869,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/loader/solospec_adapter.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     const solospec_core_tests = b.addTest(.{
@@ -4077,6 +4082,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/exlr8_test_entry.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     exlr8_tests.use_llvm = true;
