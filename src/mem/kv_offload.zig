@@ -409,6 +409,7 @@ pub fn FlashOffloadRingType(comptime max_hbm_slots: usize, comptime max_logical_
             var e = &self.logical_to_entry[logical_page];
             if (e.tier != .vram or e.hbm_slot == vpage.NONE) return error.PageNotResident;
             if (!e.dirty) return error.PageNotDirty;
+            if (e.wb_in_progress) return error.WritebackInProgress;
             if (e.host_dram_slot == vpage.NONE) return error.NeedsSsdStage;
             if (hbm_base_va == 0 or host_base_va == 0) return error.NullBufferVa;
             const align_mask: u64 = @intCast(self.align_bytes - 1);

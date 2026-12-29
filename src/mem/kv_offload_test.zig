@@ -671,8 +671,10 @@ test "Wave F4 FlashOffloadRing rolling HBM ring enforces SDMA0 and reverse spars
     const wb = try ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk);
     try std.testing.expectEqual(@as(u64, 0x100000 + @as(u64, r2.hbm_slot) * 4096), wb.src_va);
     try std.testing.expectEqual(@as(u64, 0x200000 + 12 * 4096), wb.dst_va);
-    // Newer write while writeback is in flight -> completeWriteback MUST keep dirty=true.
+    // Newer write while writeback is in flight: overlapping beginDirtyWriteback MUST be rejected
+    // so older completion cannot clear dirty early.
     try ring.markDirty(2);
+    try std.testing.expectError(error.WritebackInProgress, ring.beginDirtyWriteback(2, 0x100000, 0x200000, .bulk));
     try ring.completeWriteback(2);
     try std.testing.expect(ring.lookupReverse(2).?.dirty);
     try std.testing.expectError(error.DirtyVictimRequiresWriteback, ring.admitOrRecall(1, 0x100000, 0x200000, .bulk));
@@ -1282,7 +1284,7 @@ test "Wave F4 regression: non-owning tombstone overwrite preserves owned backing
         .pinned_snapshot_slot = null,
         .alive = true,
     };
-    tb.recordRetainingSlot(&owned_node, 0xAAAA_BBBB, owned_slot, .ram, 1, &store);
+    try std.testing.expect(tb.recordRetainingSlot(&owned_node, 0xAAAA_BBBB, owned_slot, .ram, 1, &store));
 
     // Fill the remaining slots with non-owning digests so write_cursor wraps back to slot 0.
     for (1..RadixMod.MAX_RECALLABLE_TOMBSTONES) |i| {
@@ -1316,14 +1318,40 @@ test "Wave F4 regression: non-owning tombstone overwrite preserves owned backing
         var tmp = owned_node;
         tmp.tokens = @splat(@intCast(5000 + i));
         tmp.block_hash = @intCast(6000 + i);
-        tb.recordRetainingSlot(&tmp, @intCast(7000 + i), @intCast(i + 1), .disk, @intCast(i + 1), null);
+        try std.testing.expect(tb.recordRetainingSlot(&tmp, @intCast(7000 + i), @intCast(i + 1), .disk, @intCast(i + 1), null));
     }
+    try std.testing.expect(!tb.recordRetainingSlot(&extra, 0xDEAD_BEEF, 99, .ram, 1235, null));
     tb.record(&extra, 0xDEAD_BEEF, 88, .ram, 1234);
     try std.testing.expectError(error.StoreRequired, tb.releaseAll(null));
     for (tb.entries) |e| {
         try std.testing.expect(e.valid);
         try std.testing.expect(e.owns_backing);
         try std.testing.expect(e.summary_digest != 0xDEAD_BEEF);
+    }
+
+    // evictSemanticChunk with full owned tombstone table and store_opt == null keeps the node attached.
+    {
+        const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+        var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 1, 4, 64, 1, 16);
+        defer pager.deinit();
+        var tree = RadixMod.RadixTree.initWithLayers(allocator, &.{0});
+        defer tree.deinit();
+        defer _ = tree.clearAll(&pager);
+
+        var tok: [16]u32 = undefined;
+        for (&tok, 0..) |*t, i| t.* = @intCast(6100 + i);
+        try pager.ensureRangeAllLayers(0, 0, 16);
+        const nid = (try tree.insertFromSeq(&pager, 0, &tok, null)).?;
+        try tree.markSemanticChunk(&.{nid}, 33);
+        pager.freeSequence(0);
+        // Simulate RAM-backed chunk node with offload_slot = 55.
+        tree.nodes.items[nid].tier = .ram;
+        tree.nodes.items[nid].offload_slot = 55;
+        tree.offloaded_ram_blocks = 1;
+        try std.testing.expectEqual(@as(usize, 0), tree.evictSemanticChunk(&pager, null, 33, &tb));
+        try std.testing.expect(tree.nodes.items[nid].alive);
+        try std.testing.expectEqual(@as(u32, 55), tree.nodes.items[nid].offload_slot);
+        try std.testing.expectEqual(@as(usize, 1), tree.offloaded_ram_blocks);
     }
 
     // Overflow checks for CentroidIndexMeta.waveBufferCount and DirectZeroCopyEx wide mul.
