@@ -1615,6 +1615,9 @@ pub fn parseApiRequestWithOpts(
                 add_special_tokens = astv.bool;
             }
         }
+        if (prompt_logprobs_req != null and sampling.stream) {
+            return error.InvalidJsonBody;
+        }
         sampling.logprobs = logprobs_req;
         sampling.top_logprobs = top_logprobs_req;
     }
@@ -2282,9 +2285,19 @@ pub fn appendCompletionLogprobsJson(
     entries: []const ?DecodedTokenLogprob,
     text_tokens: []const []const u8,
 ) !void {
+    return appendCompletionLogprobsJsonWithOffset(allocator, out, entries, text_tokens, 0);
+}
+
+pub fn appendCompletionLogprobsJsonWithOffset(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    entries: []const ?DecodedTokenLogprob,
+    text_tokens: []const []const u8,
+    base_offset: usize,
+) !void {
     try out.appendSlice(allocator, "{\"text_offset\":[");
     var buf: [32]u8 = undefined;
-    var offset: usize = 0;
+    var offset: usize = base_offset;
     for (text_tokens, 0..) |tok_s, i| {
         if (i != 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{d}", .{offset}));
@@ -3523,6 +3536,32 @@ pub fn appendOpenAiSseDeltaEscaped(
         } else {
             try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
         }
+    }
+}
+
+/// Append an OpenAI legacy `/v1/completions` SSE delta chunk including `choices[0].logprobs`.
+pub fn appendOpenAiSseCompletionDeltaWithLogprobsEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    delta_text: []const u8,
+    entries: []const ?DecodedTokenLogprob,
+    text_tokens: []const []const u8,
+    base_offset: usize,
+    finish_reason: ?[]const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"cmpl-hix2-{d}\",\"object\":\"text_completion\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"text\":");
+    try appendJsonEscaped(allocator, out, delta_text);
+    try out.appendSlice(allocator, ",\"logprobs\":");
+    try appendCompletionLogprobsJsonWithOffset(allocator, out, entries, text_tokens, base_offset);
+    if (finish_reason) |fr| {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
+    } else {
+        try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
     }
 }
 
@@ -5287,6 +5326,7 @@ test "logprobs, top_logprobs, prompt_logprobs, echo, and token-id prompt parsing
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":true}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"logprobs\":25}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":257}", "q", .chatml));
+    try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"prompt_logprobs\":64,\"stream\":true}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":\"hi\",\"echo\":1}", "q", .chatml));
     try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(alloc, "POST", "/v1/completions", "{\"prompt\":[1,-2,3]}", "q", .chatml));
 }

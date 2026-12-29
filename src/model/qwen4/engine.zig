@@ -4393,7 +4393,12 @@ pub const Qwen4Engine = struct {
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
         if (any_logprobs) {
             // Capture per-token logprobs from scratch.logits before committing deltas.
+            // Track exactly which batch candidates were consumed so unsampled prefill chunks
+            // (sampling.logprobs=true, do_sample=false) and skipped slots stay for commitRetiredBatch.
             const logits_buf = try self.ensureLogprobsScratch();
+            const handled = try self.allocator.alloc(bool, n_batch);
+            defer self.allocator.free(handled);
+            @memset(handled, false);
             const v_sz: usize = @intCast(self.w.mc.vocab_size);
             const softcap = self.w.mc.final_logit_softcapping;
             var s_idx: usize = 0;
@@ -4410,9 +4415,6 @@ pub const Qwen4Engine = struct {
                 errdefer {
                     if (lp_res.top.len > 0) self.allocator.free(lp_res.top);
                 }
-                const delta_idx = self.deltas.items.len;
-                self.batch_cands[bi].do_sample = false; // handled via recordGeneratedTokenWithLogprobs below
-                _ = delta_idx;
                 sl.processed_pos += c.len;
                 if (!c.is_decode) {
                     self.total_prefill_tokens_computed += c.len;
@@ -4427,11 +4429,12 @@ pub const Qwen4Engine = struct {
                 }
                 try self.recordGeneratedTokenWithLogprobs(sl, tok, lp_res.logprob, if (c.sampling.top_logprobs > 0) lp_res.top else null);
                 if (c.sampling.top_logprobs == 0 and lp_res.top.len > 0) self.allocator.free(lp_res.top);
+                handled[bi] = true;
             }
-            // Mark already-committed logprob slots so commitRetiredBatch skips them cleanly.
+            // Drop only candidates actually committed above so commitRetiredBatch processes the rest.
             var rem_n: usize = 0;
             for (self.batch_cands[0..n_batch], 0..) |c, bi| {
-                if (c.sampling.logprobs and !c.do_sample) continue;
+                if (handled[bi]) continue;
                 self.batch_cands[rem_n] = c;
                 self.host_batch_out_toks[rem_n] = self.host_batch_out_toks[bi];
                 rem_n += 1;

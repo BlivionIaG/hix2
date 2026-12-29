@@ -172,6 +172,7 @@ const EngineCmd = union(enum) {
         echo: bool,
         sampling: api.SamplingParams,
         eos_id: ?u32,
+        stop_sequences: [][]u8 = &.{},
     },
 };
 
@@ -318,6 +319,9 @@ const ConnState = struct {
     first_tok_ns: u64 = 0,
     want_logprobs: bool = false,
     logprobs_acc: std.ArrayList(OwnedLogprobAcc) = .empty,
+    completion_text_offset: usize = 0,
+    completion_lp_cursor: usize = 0,
+    echo_prompt_ids: std.ArrayList(u32) = .empty,
 };
 
 pub const HttpParseResult = struct {
@@ -720,6 +724,8 @@ pub const IoUringHttpServer = struct {
                 .prompt_logprobs => |pl| {
                     self.allocator.free(pl.model_name);
                     self.allocator.free(pl.prompt_ids);
+                    for (pl.stop_sequences) |s| self.allocator.free(s);
+                    if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
                 },
             }
         }
@@ -819,6 +825,9 @@ pub const IoUringHttpServer = struct {
         c.want_logprobs = false;
         for (c.logprobs_acc.items) |*lp| lp.deinit(self.allocator);
         c.logprobs_acc.clearRetainingCapacity();
+        c.completion_text_offset = 0;
+        c.completion_lp_cursor = 0;
+        c.echo_prompt_ids.clearRetainingCapacity();
         c.decode_constraint.deinit();
         c.decode_constraint = .{ .allocator = self.allocator, .enabled = false };
     }
@@ -975,6 +984,7 @@ pub const IoUringHttpServer = struct {
         if (c.stop_sequences.len > 0) self.allocator.free(c.stop_sequences);
         for (c.logprobs_acc.items) |*lp| lp.deinit(self.allocator);
         c.logprobs_acc.deinit(self.allocator);
+        c.echo_prompt_ids.deinit(self.allocator);
         c.* = .{};
     }
 
@@ -1763,13 +1773,21 @@ pub const IoUringHttpServer = struct {
                 errdefer if (!prompt_ids_transferred) self.allocator.free(prompt_ids);
                 const eos_id = (if (self.tok) |t| t.eos_id else null) orelse self.default_eos_id;
 
-                // Dedicated synchronous eval path for `/v1/completions` with `prompt_logprobs`.
-                // Plain `echo: true` without `prompt_logprobs`/`logprobs` stays on the normal path
-                // so it never forces logprob extraction or serializes `logprobs`.
-                if (req.route == .completions and req.prompt_logprobs != null) {
-                    const top_k: u16 = req.prompt_logprobs.?;
+                // Reject streamed prompt_logprobs explicitly with HTTP 400 (matching vLLM).
+                if (req.route == .completions and req.prompt_logprobs != null and req.sampling.stream) {
+                    return error.InvalidJsonBody;
+                }
+                // Dedicated synchronous eval path for non-streaming `/v1/completions` with
+                // `prompt_logprobs` OR `echo: true` + `logprobs` (so echoed prompt tokens
+                // include real prompt logprobs and accurate `text_offset` values).
+                // Plain `echo: true` without `prompt_logprobs`/`logprobs` stays on the normal path.
+                if (req.route == .completions and !req.sampling.stream and (req.prompt_logprobs != null or (req.echo and req.logprobs))) {
+                    const top_k: u16 = req.prompt_logprobs orelse @as(u16, req.sampling.top_logprobs);
+                    const want_pl = req.prompt_logprobs != null;
                     const model_owned = req.model_name;
                     req.model_name = &.{};
+                    const stops_owned = req.stop_sequences;
+                    req.stop_sequences = &.{};
                     c.keep_alive = parsed.keep_alive;
                     c.req_start_ns = prof_mod.nowMonotonicNs();
                     self.allocator.free(req.prompt_text);
@@ -1788,15 +1806,18 @@ pub const IoUringHttpServer = struct {
                             .model_name = model_owned,
                             .prompt_ids = prompt_ids,
                             .top_k = top_k,
-                            .want_prompt_logprobs = true,
+                            .want_prompt_logprobs = want_pl,
                             .want_completion_logprobs = req.logprobs,
                             .echo = req.echo,
                             .sampling = req.sampling,
                             .eos_id = eos_id,
+                            .stop_sequences = stops_owned,
                         } }) catch |err| {
                             self.io_mu.unlock();
                             c.enqueue_pending = false;
                             self.allocator.free(model_owned);
+                            for (stops_owned) |s| self.allocator.free(s);
+                            if (stops_owned.len > 0) self.allocator.free(stops_owned);
                             return err;
                         };
                         self.io_mu.unlock();
@@ -1806,16 +1827,21 @@ pub const IoUringHttpServer = struct {
                     } else {
                         defer self.allocator.free(model_owned);
                         defer self.allocator.free(prompt_ids);
+                        defer {
+                            for (stops_owned) |s| self.allocator.free(s);
+                            if (stops_owned.len > 0) self.allocator.free(stops_owned);
+                        }
                         prompt_ids_transferred = true;
                         const json_body = try self.runPromptLogprobsFormat(
                             model_owned,
                             prompt_ids,
                             top_k,
-                            true,
+                            want_pl,
                             req.logprobs,
                             req.echo,
                             req.sampling,
                             eos_id,
+                            stops_owned,
                         );
                         defer self.allocator.free(json_body);
                         const resp = try formatHttpJsonResponse(self.allocator, "200 OK", json_body, parsed.keep_alive);
@@ -1834,6 +1860,9 @@ pub const IoUringHttpServer = struct {
                 c.want_logprobs = req.logprobs;
                 for (c.logprobs_acc.items) |*lp| lp.deinit(self.allocator);
                 c.logprobs_acc.clearRetainingCapacity();
+                c.completion_text_offset = 0;
+                c.completion_lp_cursor = 0;
+                c.echo_prompt_ids.clearRetainingCapacity();
                 if (c.escaped_model_owned and c.escaped_model_name.len > 0) self.allocator.free(c.escaped_model_name);
                 c.escaped_model_name = &.{};
                 c.escaped_model_owned = false;
@@ -1851,6 +1880,9 @@ pub const IoUringHttpServer = struct {
                 c.first_tok_ns = 0;
                 c.stream_text_acc.clearRetainingCapacity();
                 if (req.route == .completions and req.echo) {
+                    if (req.logprobs and req.sampling.stream) {
+                        try c.echo_prompt_ids.appendSlice(self.allocator, prompt_ids);
+                    }
                     if (req.prompt_token_ids) |tids| {
                         for (tids) |tid| {
                             const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
@@ -2005,7 +2037,38 @@ pub const IoUringHttpServer = struct {
                 }.run);
             } else if (c.route == .completions and c.stream_text_acc.items.len > 0) {
                 // Emit echoed prompt text as the initial SSE delta (independent of logprobs).
-                try self.appendOpenAiChunkedDelta(c, c.stream_text_acc.items, null);
+                if (c.want_logprobs and c.echo_prompt_ids.items.len > 0) {
+                    const n_p = c.echo_prompt_ids.items.len;
+                    const opt_entries = try self.allocator.alloc(?api.DecodedTokenLogprob, n_p);
+                    defer self.allocator.free(opt_entries);
+                    @memset(opt_entries, null);
+                    var tok_strs = try self.allocator.alloc([]const u8, n_p);
+                    defer self.allocator.free(tok_strs);
+                    var fallback_bufs = try self.allocator.alloc([1]u8, n_p);
+                    defer self.allocator.free(fallback_bufs);
+                    for (c.echo_prompt_ids.items, 0..) |tid, i| {
+                        if (self.tok) |t| {
+                            tok_strs[i] = t.decodedTokenBytes(tid, false);
+                        } else {
+                            fallback_bufs[i] = .{@intCast('a' + (tid % 26))};
+                            tok_strs[i] = fallback_bufs[i][0..];
+                        }
+                    }
+                    try appendHttpChunkWith(
+                        self.allocator,
+                        &c.tx_pending,
+                        .{ c.req_id, c.escaped_model_name, c.stream_text_acc.items, opt_entries, tok_strs },
+                        struct {
+                            fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                try api.appendOpenAiSseCompletionDeltaWithLogprobsEscaped(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], 0, null);
+                            }
+                        }.run,
+                    );
+                    c.echo_prompt_ids.clearRetainingCapacity();
+                } else {
+                    try self.appendOpenAiChunkedDelta(c, c.stream_text_acc.items, null);
+                }
+                c.completion_text_offset = c.stream_text_acc.items.len;
                 c.stream_text_acc.clearRetainingCapacity();
             }
             if (coalesce_send) {
@@ -2770,6 +2833,44 @@ pub const IoUringHttpServer = struct {
         if (items.len > 0) self.allocator.free(items);
     }
 
+    fn appendOpenAiCompletionLogprobsChunkedDelta(
+        self: *IoUringHttpServer,
+        c: *ConnState,
+        delta_text: []const u8,
+        finish_reason: ?[]const u8,
+    ) !void {
+        const start = @min(c.completion_lp_cursor, c.logprobs_acc.items.len);
+        const slice = c.logprobs_acc.items[start..];
+        if (slice.len == 0) {
+            try self.appendOpenAiChunkedDelta(c, delta_text, finish_reason);
+            c.completion_text_offset += delta_text.len;
+            return;
+        }
+        const mat = try self.materializeDecodedLogprobs(slice);
+        defer self.freeMaterializedDecodedLogprobs(mat);
+        const opt_entries = try self.allocator.alloc(?api.DecodedTokenLogprob, mat.len);
+        defer self.allocator.free(opt_entries);
+        const tok_strs = try self.allocator.alloc([]const u8, mat.len);
+        defer self.allocator.free(tok_strs);
+        for (mat, 0..) |m, mi| {
+            opt_entries[mi] = m;
+            tok_strs[mi] = m.token;
+        }
+        const base_off = c.completion_text_offset;
+        try appendHttpChunkWith(
+            self.allocator,
+            &c.tx_pending,
+            .{ c.req_id, c.escaped_model_name, delta_text, opt_entries, tok_strs, base_off, finish_reason },
+            struct {
+                fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                    try api.appendOpenAiSseCompletionDeltaWithLogprobsEscaped(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6]);
+                }
+            }.run,
+        );
+        c.completion_text_offset += delta_text.len;
+        c.completion_lp_cursor = c.logprobs_acc.items.len;
+    }
+
     fn runPromptLogprobsFormat(
         self: *IoUringHttpServer,
         model_name: []const u8,
@@ -2780,6 +2881,7 @@ pub const IoUringHttpServer = struct {
         echo: bool,
         sampling: api.SamplingParams,
         eos_id: ?u32,
+        stop_sequences: [][]u8,
     ) ![]u8 {
         var eff_sampling = sampling;
         if (want_completion_logprobs) eff_sampling.logprobs = true;
@@ -2836,16 +2938,43 @@ pub const IoUringHttpServer = struct {
                 try text_buf.appendSlice(aa, s);
             }
         }
-        for (res.completion_tokens) |tid| {
-            const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
-            try text_buf.appendSlice(aa, s);
+        var kept_comp_n: usize = res.completion_tokens.len;
+        var finish_reason: []const u8 = res.finish_reason;
+        if (stop_sequences.len > 0 and res.completion_tokens.len > 0) {
+            var sm = api.StopMatcher.init(@ptrCast(stop_sequences));
+            defer sm.deinit(self.allocator);
+            var matched = false;
+            for (res.completion_tokens, 0..) |tid, j| {
+                const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
+                var sr = try sm.push(self.allocator, s);
+                defer sr.deinit(self.allocator);
+                if (sr.emit.len > 0) try text_buf.appendSlice(aa, sr.emit);
+                kept_comp_n = j + 1;
+                if (sr.matched) {
+                    finish_reason = "stop";
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                var fl = try sm.flush(self.allocator);
+                defer fl.deinit(self.allocator);
+                if (fl.emit.len > 0) try text_buf.appendSlice(aa, fl.emit);
+                if (fl.matched) finish_reason = "stop";
+            }
+        } else {
+            for (res.completion_tokens) |tid| {
+                const s = if (self.tok) |t| t.decodedTokenBytes(tid, false) else &[_]u8{@intCast('a' + (tid % 26))};
+                try text_buf.appendSlice(aa, s);
+            }
         }
 
+        const comp_toks = res.completion_tokens[0..kept_comp_n];
         var lp_entries_opt: ?[]const ?api.DecodedTokenLogprob = null;
         var lp_tokens_opt: ?[]const []const u8 = null;
         if (want_completion_logprobs) {
             const n_p: usize = if (echo) prompt_ids.len else 0;
-            const n_c: usize = res.completion_tokens.len;
+            const n_c: usize = comp_toks.len;
             const entries = try aa.alloc(?api.DecodedTokenLogprob, n_p + n_c);
             const toks = try aa.alloc([]const u8, n_p + n_c);
             if (echo) {
@@ -2857,7 +2986,7 @@ pub const IoUringHttpServer = struct {
                     entries[i] = if (i < res.positions.len) try decodePos(self, aa, res.positions[i]) else null;
                 }
             }
-            for (res.completion_tokens, 0..) |tid, j| {
+            for (comp_toks, 0..) |tid, j| {
                 toks[n_p + j] = if (self.tok) |t|
                     try aa.dupe(u8, t.decodedTokenBytes(tid, false))
                 else
@@ -2875,9 +3004,9 @@ pub const IoUringHttpServer = struct {
             model_name,
             text_buf.items,
             prompt_ids.len,
-            res.completion_tokens.len,
+            comp_toks.len,
             0,
-            res.finish_reason,
+            finish_reason,
             lp_entries_opt,
             lp_tokens_opt,
             decoded_prompt_lp,
@@ -2930,16 +3059,25 @@ pub const IoUringHttpServer = struct {
             switch (c.route) {
                 .completions, .chat_completions => {
                     var stop_hit = false;
+                    const emit_comp_lp = (c.route == .completions and c.want_logprobs);
                     if (c.stop_matcher.active()) {
                         var sr = try c.stop_matcher.push(self.allocator, piece);
                         defer sr.deinit(self.allocator);
-                        if (sr.emit.len > 0) try self.appendOpenAiChunkedDelta(c, sr.emit, null);
+                        if (sr.emit.len > 0) {
+                            if (emit_comp_lp)
+                                try self.appendOpenAiCompletionLogprobsChunkedDelta(c, sr.emit, null)
+                            else
+                                try self.appendOpenAiChunkedDelta(c, sr.emit, null);
+                        }
                         if (sr.matched) {
                             stop_hit = true;
                             c.stop_triggered = true;
                         }
                     } else if (piece.len > 0) {
-                        try self.appendOpenAiChunkedDelta(c, piece, null);
+                        if (emit_comp_lp)
+                            try self.appendOpenAiCompletionLogprobsChunkedDelta(c, piece, null)
+                        else
+                            try self.appendOpenAiChunkedDelta(c, piece, null);
                     }
                     if (stop_hit and !d.finished) self.postCancel(d.req_id);
                     if (d.finished or stop_hit) {
@@ -2951,20 +3089,38 @@ pub const IoUringHttpServer = struct {
                                     if (rem.len > 0) {
                                         var sr = try c.stop_matcher.push(self.allocator, rem);
                                         defer sr.deinit(self.allocator);
-                                        if (sr.emit.len > 0) try self.appendOpenAiChunkedDelta(c, sr.emit, null);
+                                        if (sr.emit.len > 0) {
+                                            if (emit_comp_lp)
+                                                try self.appendOpenAiCompletionLogprobsChunkedDelta(c, sr.emit, null)
+                                            else
+                                                try self.appendOpenAiChunkedDelta(c, sr.emit, null);
+                                        }
                                         if (sr.matched) c.stop_triggered = true;
                                     }
                                     var fl = try c.stop_matcher.flush(self.allocator);
                                     defer fl.deinit(self.allocator);
-                                    if (fl.emit.len > 0) try self.appendOpenAiChunkedDelta(c, fl.emit, null);
+                                    if (fl.emit.len > 0) {
+                                        if (emit_comp_lp)
+                                            try self.appendOpenAiCompletionLogprobsChunkedDelta(c, fl.emit, null)
+                                        else
+                                            try self.appendOpenAiChunkedDelta(c, fl.emit, null);
+                                    }
                                     if (fl.matched) c.stop_triggered = true;
                                 } else if (rem.len > 0) {
-                                    try self.appendOpenAiChunkedDelta(c, rem, null);
+                                    if (emit_comp_lp)
+                                        try self.appendOpenAiCompletionLogprobsChunkedDelta(c, rem, null)
+                                    else
+                                        try self.appendOpenAiChunkedDelta(c, rem, null);
                                 }
                             } else if (c.stop_matcher.active()) {
                                 var fl = try c.stop_matcher.flush(self.allocator);
                                 defer fl.deinit(self.allocator);
-                                if (fl.emit.len > 0) try self.appendOpenAiChunkedDelta(c, fl.emit, null);
+                                if (fl.emit.len > 0) {
+                                    if (emit_comp_lp)
+                                        try self.appendOpenAiCompletionLogprobsChunkedDelta(c, fl.emit, null)
+                                    else
+                                        try self.appendOpenAiChunkedDelta(c, fl.emit, null);
+                                }
                                 if (fl.matched) c.stop_triggered = true;
                             }
                         }
@@ -3364,6 +3520,8 @@ pub const IoUringHttpServer = struct {
         if (!self.isConnLive(pl.conn_idx, pl.conn_gen)) {
             self.allocator.free(pl.model_name);
             self.allocator.free(pl.prompt_ids);
+            for (pl.stop_sequences) |s| self.allocator.free(s);
+            if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
             return .done;
         }
         const json_body = self.runPromptLogprobsFormat(
@@ -3375,12 +3533,15 @@ pub const IoUringHttpServer = struct {
             pl.echo,
             pl.sampling,
             pl.eos_id,
+            pl.stop_sequences,
         ) catch |err| {
             if (err == error.EngineBusy and self.engine.hasActiveWork()) {
                 return .busy_retry;
             }
             self.allocator.free(pl.model_name);
             self.allocator.free(pl.prompt_ids);
+            for (pl.stop_sequences) |s| self.allocator.free(s);
+            if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
             local_events.append(self.allocator, .{ .prompt_logprobs_err = .{
                 .conn_idx = pl.conn_idx,
                 .conn_gen = pl.conn_gen,
@@ -3396,6 +3557,8 @@ pub const IoUringHttpServer = struct {
         };
         self.allocator.free(pl.model_name);
         self.allocator.free(pl.prompt_ids);
+        for (pl.stop_sequences) |s| self.allocator.free(s);
+        if (pl.stop_sequences.len > 0) self.allocator.free(pl.stop_sequences);
         local_events.append(self.allocator, .{ .prompt_logprobs_done = .{
             .conn_idx = pl.conn_idx,
             .conn_gen = pl.conn_gen,
@@ -7809,6 +7972,44 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
                 if (std.mem.indexOf(u8, e_resp, "\"logprobs\":") != null) return;
                 ctx.stage = "d_done";
                 if (std.mem.indexOf(u8, e_resp, "data: [DONE]") == null) return;
+
+                // (e) /v1/completions prompt_logprobs=64 + stream=true -> HTTP 400
+                ctx.stage = "e_exchange";
+                const st_pl_body = "{\"model\":\"test\",\"stream\":true,\"prompt\":[1,2,3],\"max_tokens\":1,\"prompt_logprobs\":64}";
+                const st_pl_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ st_pl_body.len, st_pl_body }) catch return;
+                defer pa.free(st_pl_req);
+                const st_pl_resp = tcpExchange(pa, ctx.port, st_pl_req, "400 Bad Request") catch return;
+                defer pa.free(st_pl_resp);
+
+                // (f) /v1/completions prompt_logprobs=64 + stop=["h"] stops mock token 7 ('h') with finish_reason="stop"
+                ctx.stage = "f_exchange";
+                const sp_body = "{\"model\":\"test\",\"prompt\":[1,2,3],\"max_tokens\":4,\"temperature\":0,\"prompt_logprobs\":64,\"stop\":[\"h\"]}";
+                const sp_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sp_body.len, sp_body }) catch return;
+                defer pa.free(sp_req);
+                const sp_resp = tcpExchange(pa, ctx.port, sp_req, "\"finish_reason\":\"stop\"") catch return;
+                defer pa.free(sp_resp);
+
+                // (g) /v1/completions echo=true + logprobs=5 (no prompt_logprobs) prepends prompt tokens & shifts text_offset
+                ctx.stage = "g_exchange";
+                const el_body = "{\"model\":\"test\",\"prompt\":[1,2,3],\"max_tokens\":1,\"temperature\":0,\"echo\":true,\"logprobs\":5}";
+                const el_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ el_body.len, el_body }) catch return;
+                defer pa.free(el_req);
+                const el_resp = tcpExchange(pa, ctx.port, el_req, "\"text_offset\":[0,1,2,3]") catch return;
+                defer pa.free(el_resp);
+                ctx.stage = "g_no_prompt_lp";
+                if (std.mem.indexOf(u8, el_resp, "\"prompt_logprobs\":") != null) return;
+                ctx.stage = "g_tokens";
+                if (std.mem.indexOf(u8, el_resp, "\"tokens\":[\"b\",\"c\",\"d\",\"h\"]") == null) return;
+
+                // (h) /v1/completions stream=true + logprobs=5 emits legacy completion logprobs on SSE chunks
+                ctx.stage = "h_exchange";
+                const sl_body = "{\"model\":\"test\",\"stream\":true,\"prompt\":\"hi\",\"max_tokens\":1,\"temperature\":0,\"logprobs\":5}";
+                const sl_req = std.fmt.allocPrint(pa, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sl_body.len, sl_body }) catch return;
+                defer pa.free(sl_req);
+                const sl_resp = tcpExchange(pa, ctx.port, sl_req, "\"logprobs\":{\"text_offset\":[0],\"token_logprobs\":[-0.2]") catch return;
+                defer pa.free(sl_resp);
+                ctx.stage = "h_done";
+                if (std.mem.indexOf(u8, sl_resp, "data: [DONE]") == null) return;
                 ctx.stage = "ok";
                 ctx.ok = true;
             }
@@ -7821,6 +8022,6 @@ test "loopback HTTP: chat_template_kwargs.enable_thinking, prompt_logprobs, echo
         try std.testing.expect(cctx.ok);
         try std.testing.expectEqual(@as(usize, 3), mock.last_pl_len);
         try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, mock.last_pl_tokens[0..3]);
-        try std.testing.expectEqual(@as(u32, 64), mock.last_pl_topk);
+        try std.testing.expectEqual(@as(u32, 5), mock.last_pl_topk);
     }
 }
