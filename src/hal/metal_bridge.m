@@ -802,16 +802,32 @@ int32_t hix2_metal_wait_signal(Hix2MetalContext* ctx, uint64_t q_handle, uint64_
                 commit_open_queue_locked(ctx, q, 0);
             }
             if (sig_handle == 0) {
-                wait_mtl4_idle_locked(q);
+                struct timespec deadline = { .tv_sec = 0, .tv_nsec = 0 };
+                if (timeout_ns > 0) {
+                    clock_gettime(CLOCK_MONOTONIC, &deadline);
+                    add_ns_to_timespec(&deadline, timeout_ns);
+                }
+                id<MTLSharedEvent> wait_ev = (q->mtl4_ev_ref != NULL && q->mtl4_ev_val > 0) ? (__bridge id<MTLSharedEvent>)q->mtl4_ev_ref : nil;
+                uint64_t wait_target = q->mtl4_ev_val;
                 id<MTLCommandBuffer> wait_cmd = q->last_cmd_ref ? (__bridge id<MTLCommandBuffer>)q->last_cmd_ref : nil;
+                if (timeout_ns == 0) {
+                    wait_mtl4_idle_locked(q);
+                    wait_ev = nil;
+                }
                 pthread_mutex_unlock(&ctx->lock);
+                if (wait_ev != nil) {
+                    while (wait_ev.signaledValue < wait_target) {
+                        struct timespec now;
+                        clock_gettime(CLOCK_MONOTONIC, &now);
+                        if (timespec_reached(&now, &deadline)) return -3;
+                        struct timespec sl = { .tv_sec = 0, .tv_nsec = 50000 };
+                        nanosleep(&sl, NULL);
+                    }
+                }
                 if (wait_cmd != nil) {
                     if (timeout_ns == 0) {
                         [wait_cmd waitUntilCompleted];
                     } else {
-                        struct timespec deadline;
-                        clock_gettime(CLOCK_MONOTONIC, &deadline);
-                        add_ns_to_timespec(&deadline, timeout_ns);
                         while (wait_cmd.status < MTLCommandBufferStatusCompleted) {
                             struct timespec now;
                             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1353,16 +1369,25 @@ int32_t hix2_metal_replay_ops(
                     }
                     fprintf(stderr, "[metal-prof] end\n");
                     free(agg); free(sorted); free(op_kh); free(op_sidx);
+                    int32_t prof_rc = 0;
+                    int32_t prof_err = (pcmd.status == MTLCommandBufferStatusError) ? 1 : 0;
+                    if (prof_err) {
+                        NSLog(@"[hix2-metal] prof replay command buffer error: %@", pcmd.error);
+                        prof_rc = -2;
+                    }
                     if (sig_handle != 0) {
                         if (sig_handle <= ctx->num_signals && ctx->signals[sig_handle - 1]) {
                             Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
-                            atomic_store_explicit(&s->err, 0, memory_order_release);
+                            pthread_mutex_lock(&s->mu);
+                            atomic_store_explicit(&s->err, prof_err, memory_order_release);
                             atomic_store_explicit(&s->pending, 0, memory_order_release);
+                            pthread_cond_broadcast(&s->cv);
+                            pthread_mutex_unlock(&s->mu);
                         }
                     }
                     s_replay_cnt++;
                     pthread_mutex_unlock(&ctx->lock);
-                    return 0;
+                    return prof_rc;
                 }
             }
         }

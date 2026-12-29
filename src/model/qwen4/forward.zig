@@ -9848,8 +9848,8 @@ fn finishLayerMoePostRouter(
                 try submitHcCombineNormQuantInj(self, rk, next_hc, m_tot, next_skip_shat_f16, next_precomp_inj);
             } else if (fuse_next_norm) {
                 const norm_w_va = if (w == 1) next_attn_norm_va else rk.w.layers[l + 1].attn_hc.norm.va;
-                const next_hc = &rk.w.layers[l + 1].attn_hc;
-                if (!next_has_ple and canUseMetalHcCnDownFused(rk, w, m_tot, next_hc.down.va, next_hc.inj.va)) {
+                if (!next_has_ple and l + 1 < rk.w.layers.len and canUseMetalHcCnDownFused(rk, w, m_tot, rk.w.layers[l + 1].attn_hc.down.va, rk.w.layers[l + 1].attn_hc.inj.va)) {
+                    const next_hc = &rk.w.layers[l + 1].attn_hc;
                     try submitHcCombineNormDownSiluInj(self, rk, norm_w_va, next_hc.down.va, next_hc.inj.va);
                     next_down_done = true;
                 } else {
