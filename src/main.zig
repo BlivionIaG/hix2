@@ -351,6 +351,78 @@ pub fn main(init: std.process.Init) !void {
         );
         try out.flush();
         var stop_flag = std.atomic.Value(bool).init(false);
+        var watcher_done = std.atomic.Value(bool).init(false);
+        const StopWatcher = struct {
+            srv: *router_server.RouterServer,
+            stop_flag: *std.atomic.Value(bool),
+            done: *std.atomic.Value(bool),
+            io: std.Io,
+
+            fn run(ctx: *@This()) void {
+                while (!ctx.done.load(.acquire)) {
+                    if (ctx.stop_flag.load(.acquire)) {
+                        ctx.srv.wakeStop(ctx.stop_flag);
+                        return;
+                    }
+                    std.Io.sleep(ctx.io, .fromMilliseconds(25), .awake) catch return;
+                }
+            }
+        };
+        if (comptime @import("builtin").os.tag == .windows) {
+            const WinCtrl = struct {
+                var flag: ?*std.atomic.Value(bool) = null;
+                extern "kernel32" fn SetConsoleCtrlHandler(
+                    HandlerRoutine: ?*const fn (ctrl_type: u32) callconv(.winapi) i32,
+                    Add: i32,
+                ) callconv(.winapi) i32;
+                fn handle(_: u32) callconv(.winapi) i32 {
+                    if (flag) |f| f.store(true, .release);
+                    return 1;
+                }
+            };
+            WinCtrl.flag = &stop_flag;
+            defer WinCtrl.flag = null;
+            _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 1);
+            defer _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 0);
+            var wctx = StopWatcher{ .srv = &srv, .stop_flag = &stop_flag, .done = &watcher_done, .io = io };
+            const wthr = std.Thread.spawn(.{}, StopWatcher.run, .{&wctx}) catch null;
+            defer {
+                watcher_done.store(true, .release);
+                if (wthr) |t| t.join();
+            }
+            try srv.run(&stop_flag);
+            return;
+        }
+        const StopSig = struct {
+            var flag: ?*std.atomic.Value(bool) = null;
+            fn handle(_: std.posix.SIG) callconv(.c) void {
+                if (flag) |f| f.store(true, .release);
+            }
+        };
+        StopSig.flag = &stop_flag;
+        defer StopSig.flag = null;
+        const sa = std.posix.Sigaction{
+            .handler = .{ .handler = StopSig.handle },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        const sa_dfl = std.posix.Sigaction{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
+        defer {
+            std.posix.sigaction(std.posix.SIG.INT, &sa_dfl, null);
+            std.posix.sigaction(std.posix.SIG.TERM, &sa_dfl, null);
+        }
+        var wctx = StopWatcher{ .srv = &srv, .stop_flag = &stop_flag, .done = &watcher_done, .io = io };
+        const wthr = std.Thread.spawn(.{}, StopWatcher.run, .{&wctx}) catch null;
+        defer {
+            watcher_done.store(true, .release);
+            if (wthr) |t| t.join();
+        }
         try srv.run(&stop_flag);
         return;
     }
