@@ -1638,4 +1638,20 @@ test "Wave K1 validator rejects invalid vec4 lane, LDS alignment, read-only atom
         defer k.deinit(allocator);
         try std.testing.expectError(error.LdsOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
     }
+
+    // 14. Orphan (unreachable) out-of-bounds atomic_lds fails cleanly in SPIR-V & Metal emitters.
+    {
+        var b = ast.Builder.init(allocator, "bad_orphan_atomic_lid", 32);
+        defer b.deinit();
+        _ = try b.addExpr(.{ .atomic_lds = .{
+            .op = .add,
+            .lds = 99,
+            .index = try b.constU32(0),
+            .value = try b.constU32(1),
+        } });
+        var k = try b.finish(&.{});
+        defer k.deinit(allocator);
+        try std.testing.expectError(error.LdsOutOfBounds, emit_spirv.emitKernel(&k, allocator));
+        try std.testing.expectError(error.LdsOutOfBounds, emit_metal.emitModule(&.{k}, allocator));
+    }
 }

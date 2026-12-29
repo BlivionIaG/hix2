@@ -994,6 +994,7 @@ const ModuleBuilder = struct {
         for (k.exprs, 0..) |e, idx| {
             switch (e) {
                 .atomic_lds => |al| {
+                    if (al.lds >= k.lds.len) return error.LdsOutOfBounds;
                     const val_ty = self.typeForCompute(k.lds[al.lds].dtype);
                     const ptr_ty = try self.ptrType(Storage.function, val_ty);
                     const tmp_id = self.allocId();
