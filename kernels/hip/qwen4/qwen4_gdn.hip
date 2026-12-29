@@ -207,10 +207,10 @@ struct GdnRecSmem {
     union {
         alignas(16) float s_tile[16][128];
         struct {
-            alignas(16) float s_q[4][128];
-            alignas(16) float s_k[4][128];
-            alignas(16) float s_v[4][16];
-            alignas(8) float2 s_db[4];
+            alignas(16) float s_q[8][128];
+            alignas(16) float s_k[8][128];
+            alignas(16) float s_v[8][16];
+            alignas(8) float2 s_db[8];
         };
     };
 };
@@ -360,16 +360,20 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
             expf(neg_exp_a_log * sp), 1.0f / (1.0f + expf(-bv)));
     };
 
-    for (uint32_t t0 = 0u; t0 < m_tokens; t0 += 4u) {
+    for (uint32_t t0 = 0u; t0 < m_tokens; t0 += 8u) {
         const uint32_t rem = m_tokens - t0;
-        const uint32_t u_cnt = (rem < 4u) ? rem : 4u;
+        const uint32_t u_cnt = (rem < 8u) ? rem : 8u;
         const uint32_t tw0 = t0 + static_cast<uint32_t>(wave);
+        const uint32_t tw1 = t0 + 4u + static_cast<uint32_t>(wave);
         const bool has0 = (tw0 < m_tokens);
+        const bool has1 = (rem > 4u) && (tw1 < m_tokens);
 
         uint2 q0_u2 = make_uint2(0u, 0u), k0_u2 = make_uint2(0u, 0u);
-        uint16_t v0_h = 0u;
-        uint16_t a0_h = 0u, b0_h = 0u;
+        uint2 q1_u2 = make_uint2(0u, 0u), k1_u2 = make_uint2(0u, 0u);
+        uint16_t v0_h = 0u, v1_h = 0u;
+        uint16_t a0_h = 0u, b0_h = 0u, a1_h = 0u, b1_h = 0u;
 
+        // Issue global loads for both token halves back-to-back before normalizing into LDS.
         if (has0) {
             G_CPTR(uint16_t) qkv_row0 = qkv_base + static_cast<uint64_t>(tw0) * qkv_stride;
             q0_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row0 + hk * 128u + d0);
@@ -382,10 +386,26 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
                 b0_h = b_base[static_cast<uint64_t>(tw0) * num_v_heads + hv];
             }
         }
+        if (has1) {
+            G_CPTR(uint16_t) qkv_row1 = qkv_base + static_cast<uint64_t>(tw1) * qkv_stride;
+            q1_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row1 + hk * 128u + d0);
+            k1_u2 = *reinterpret_cast<G_CPTR(uint2)>(qkv_row1 + k_off + hk * 128u + d0);
+            if (static_cast<uint32_t>(lane) < tile_rows) {
+                v1_h = qkv_row1[v_off + hv * 128u + j_base + static_cast<uint32_t>(lane)];
+            }
+            if (lane == 0) {
+                a1_h = a_base[static_cast<uint64_t>(tw1) * num_v_heads + hv];
+                b1_h = b_base[static_cast<uint64_t>(tw1) * num_v_heads + hv];
+            }
+        }
 
         if (has0) {
             store_qk_v_token(static_cast<uint32_t>(wave), q0_u2, k0_u2, v0_h);
             if (lane == 0) store_ab_packed(static_cast<uint32_t>(wave), a0_h, b0_h);
+        }
+        if (has1) {
+            store_qk_v_token(4u + static_cast<uint32_t>(wave), q1_u2, k1_u2, v1_h);
+            if (lane == 0) store_ab_packed(4u + static_cast<uint32_t>(wave), a1_h, b1_h);
         }
         __syncthreads();
 
@@ -452,7 +472,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
                 y_ptr += y_stride;
             }
         }
-        if (t0 + 4u < m_tokens) __syncthreads();
+        if (t0 + 8u < m_tokens) __syncthreads();
     }
 
     if constexpr (!Banked) {
@@ -1062,11 +1082,11 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             uint32_t s_qh2[BT][64];
             uint32_t s_kh2[BT][64];
         } qk;
-        float s_f32[BT][BT == 32u ? 128u : 132u];
+        float s_f32[BT][132];
     };
     alignas(16) __shared__ PrepWorkSmem smem;
-    alignas(16) __shared__ float s_m[BT][BT == 32u ? 32u : 36u];
-    alignas(16) __shared__ float s_p[BT][BT == 32u ? 32u : 36u];
+    alignas(16) __shared__ float s_m[BT][36];
+    alignas(16) __shared__ float s_p[BT][36];
     __shared__ float s_g[BT];
     __shared__ float s_beta[BT];
     __shared__ float s_bexp[BT];
@@ -1967,16 +1987,16 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         float s_init[16][128];
         struct {
             union {
-                uint32_t s_w_h2[BT][BT == 16u ? 68u : 64u];
-                uint16_t s_kend_h[BT][BT == 16u ? 136u : 128u];
+                uint32_t s_w_h2[BT][BT == 16u ? 68u : 76u];
+                uint16_t s_kend_h[BT][BT == 16u ? 136u : 152u];
             };
-            uint32_t s_qeff_h2[BT][BT == 16u ? 68u : 64u];
+            uint32_t s_qeff_h2[BT][BT == 16u ? 68u : 76u];
         };
     };
     alignas(16) __shared__ ScanSmem smem;
-    alignas(16) __shared__ uint32_t s_state_h2[16][BT == 16u ? 68u : 64u];
+    alignas(16) __shared__ uint32_t s_state_h2[16][BT == 16u ? 68u : 72u];
     alignas(16) __shared__ float s_uv_t[16][BT + 4u];
-    alignas(16) __shared__ float s_oi[BT][BT == 16u ? 20u : 16u];
+    alignas(16) __shared__ float s_oi[BT][20];
     alignas(16) __shared__ float s_ksc[BT];
     __shared__ float s_red[4];
 
