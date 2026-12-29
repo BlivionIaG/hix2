@@ -246,7 +246,7 @@ static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q,
     return 0;
 }
 
-static int ensure_open_encoder_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q) {
+static int ensure_open_encoder_mode_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q, int concurrent) {
     if (q->open_cmd_ref == NULL) {
         id<MTLCommandQueue> cq = (__bridge id<MTLCommandQueue>)q->cmd_queue_ref;
         id<MTLCommandBuffer> cmd = [cq commandBuffer];
@@ -255,13 +255,19 @@ static int ensure_open_encoder_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* 
     }
     if (q->open_enc_ref == NULL) {
         id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)q->open_cmd_ref;
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = concurrent
+            ? [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+            : [cmd computeCommandEncoder];
         if (enc == nil) return -1;
         q->open_enc_ref = (void*)CFBridgingRetain(enc);
         q->bound_pso_ref = NULL;
         mark_all_buffers_resident(ctx, enc);
     }
     return 0;
+}
+
+static int ensure_open_encoder_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q) {
+    return ensure_open_encoder_mode_locked(ctx, q, 0);
 }
 
 Hix2MetalContext* hix2_metal_create(Hix2MetalDeviceInfo* out_info) {
@@ -1209,12 +1215,14 @@ int32_t hix2_metal_replay_ops(
             }
         }
         uint64_t prof_t0 = prof ? metal_now_ns() : 0;
-        uint32_t prof_kern = 0, prof_blit = 0, prof_bar = 0, prof_pso_sw = 0;
+        uint32_t prof_kern = 0, prof_blit = 0, prof_bar = 0, prof_bar_emit = 0, prof_bar_skip = 0, prof_pso_sw = 0;
         uint64_t prof_last_kh = 0;
-        if (ensure_open_encoder_locked(ctx, q) != 0) {
+        const int use_concurrent = (q->open_enc_ref == NULL);
+        if (ensure_open_encoder_mode_locked(ctx, q, use_concurrent) != 0) {
             pthread_mutex_unlock(&ctx->lock);
             return -3;
         }
+        int dispatched_since_barrier = 0;
 
         for (size_t i = 0; i < num_ops; i++) {
             const Hix2MetalReplayOp* op = &ops[i];
@@ -1224,12 +1232,21 @@ int32_t hix2_metal_replay_ops(
                     pthread_mutex_unlock(&ctx->lock);
                     return -4;
                 }
+                id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)q->open_enc_ref;
+                if (use_concurrent) {
+                    if ((op->pad0 & 1u) != 0u && dispatched_since_barrier) {
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        dispatched_since_barrier = 0;
+                        if (prof) prof_bar_emit++;
+                    } else if (prof && dispatched_since_barrier) {
+                        prof_bar_skip++;
+                    }
+                }
                 if (prof) {
                     prof_kern++;
                     if (op->kernel_handle != prof_last_kh) { prof_pso_sw++; prof_last_kh = op->kernel_handle; }
                 }
                 void* pso_ref = ctx->pso_refs[op->kernel_handle - 1];
-                id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)q->open_enc_ref;
                 if (q->bound_pso_ref != pso_ref) {
                     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pso_ref;
                     [enc setComputePipelineState:pso];
@@ -1245,6 +1262,7 @@ int32_t hix2_metal_replay_ops(
                 }
                 [enc dispatchThreadgroups:MTLSizeMake(op->grid[0], op->grid[1], op->grid[2])
                     threadsPerThreadgroup:MTLSizeMake(op->block[0], op->block[1], op->block[2])];
+                dispatched_since_barrier = 1;
             } else if (op->kind == 1 && op->copy_bytes > 0) {
                 if (prof) prof_blit++;
                 id<MTLBuffer> dst_buf = nil;
@@ -1272,15 +1290,24 @@ int32_t hix2_metal_replay_ops(
                    destinationOffset:dst_off
                                 size:(NSUInteger)op->copy_bytes];
                 [blit endEncoding];
-                id<MTLComputeCommandEncoder> next_enc = [cmd computeCommandEncoder];
+                id<MTLComputeCommandEncoder> next_enc = use_concurrent
+                    ? [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                    : [cmd computeCommandEncoder];
                 if (next_enc == nil) {
                     pthread_mutex_unlock(&ctx->lock);
                     return -6;
                 }
                 q->open_enc_ref = (void*)CFBridgingRetain(next_enc);
                 mark_all_buffers_resident(ctx, next_enc);
-            } else if (prof && op->kind == 2) {
-                prof_bar++;
+                dispatched_since_barrier = 0;
+            } else if (op->kind == 2) {
+                if (prof) prof_bar++;
+                if (use_concurrent && dispatched_since_barrier) {
+                    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)q->open_enc_ref;
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    dispatched_since_barrier = 0;
+                    if (prof) prof_bar_emit++;
+                }
             }
         }
 
@@ -1291,8 +1318,8 @@ int32_t hix2_metal_replay_ops(
             if (s_replay_cnt < 5 || (s_replay_cnt >= 21 && s_replay_cnt <= 24) || (s_replay_cnt % 64 == 0)) {
                 [prof_cmd waitUntilCompleted];
                 uint64_t prof_t2 = metal_now_ns();
-                fprintf(stderr, "[metal-prof] step#%llu ops=%zu kern=%u blit=%u bar=%u pso_sw=%u | enc=%.1fus gpu=%.1fus wall=%.1fus\n",
-                        (unsigned long long)s_replay_cnt, num_ops, prof_kern, prof_blit, prof_bar, prof_pso_sw,
+                fprintf(stderr, "[metal-prof] step#%llu ops=%zu kern=%u blit=%u bar=%u bar_emit=%u bar_skip=%u pso_sw=%u conc=%d | enc=%.1fus gpu=%.1fus wall=%.1fus\n",
+                        (unsigned long long)s_replay_cnt, num_ops, prof_kern, prof_blit, prof_bar, prof_bar_emit, prof_bar_skip, prof_pso_sw, use_concurrent,
                         (double)(prof_t1 - prof_t0) / 1000.0,
                         (prof_cmd.GPUEndTime - prof_cmd.GPUStartTime) * 1e6,
                         (double)(prof_t2 - prof_t0) / 1000.0);
