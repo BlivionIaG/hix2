@@ -2809,11 +2809,11 @@ kernel void hix2_qwen4_qsa_union_2tok(
 // sel_counts_va = union_cnt_va, max_sel_blocks = max_u) and applies exact per-token bitmask
 // and causal tail guards so attention output is mathematically exact for any overlap level.
 // Grid: (ceil(m_tokens / 2), num_kv_heads, 1), Threadgroup: (256, 1, 1)
+#if HIX2_METAL_HAS_NAX
 kernel void hix2_qwen4_qsa_attn_2tok_f16(
     constant Hix2Qwen4QsaAttnArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-#if HIX2_METAL_HAS_NAX
     const uint grp = bg.x;
     const uint t0 = grp * 2u;
     const uint kh = bg.y;
@@ -3013,12 +3013,8 @@ kernel void hix2_qwen4_qsa_attn_2tok_f16(
             out_base[q_off + d] = hix2_f2h_bits((o_reg[g][cs] * inv_l) / (1.0f + exp(-gv)));
         }
     }
-#else
-    (void)args;
-    (void)bg;
-    (void)tid;
-#endif
 }
+#endif
 
 kernel void hix2_qwen4_qsa_attn_reduce_f16(
     constant Hix2Qwen4QsaAttnReduceArgs& args [[buffer(0)]],
