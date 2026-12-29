@@ -131,13 +131,126 @@ fn defaultHealth() pd_registry.WorkerHealth {
     };
 }
 
-fn connectTcpHostPort(io: std.Io, host: []const u8, port: u16) !std.Io.net.Stream {
+fn connectIpWithTimeoutPosix(addr: std.Io.net.IpAddress, timeout_ms: u32) !std.Io.net.Stream {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const af: u32 = switch (addr) {
+            .ip4 => linux.AF.INET,
+            .ip6 => linux.AF.INET6,
+        };
+        const fd_rc = linux.socket(af, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+        if (linux.errno(fd_rc) != .SUCCESS) return error.ConnectFailed;
+        const fd: linux.fd_t = @intCast(fd_rc);
+        errdefer _ = linux.close(fd);
+
+        var conn_rc: usize = undefined;
+        switch (addr) {
+            .ip4 => |ip4| {
+                var sa = linux.sockaddr.in{
+                    .family = linux.AF.INET,
+                    .port = std.mem.nativeToBig(u16, ip4.port),
+                    .addr = @bitCast(ip4.bytes),
+                };
+                conn_rc = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+            },
+            .ip6 => |ip6| {
+                var sa = linux.sockaddr.in6{
+                    .family = linux.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                };
+                conn_rc = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in6));
+            },
+        }
+        const cerr = linux.errno(conn_rc);
+        if (cerr != .SUCCESS and cerr != .INPROGRESS) return error.ConnectFailed;
+        if (cerr == .INPROGRESS) {
+            var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
+            const prc = linux.poll(&pfd, 1, @intCast(@min(timeout_ms, @as(u32, std.math.maxInt(i32)))));
+            if (linux.errno(prc) != .SUCCESS or prc == 0) return error.ConnectTimeout;
+            var so_err: c_int = 0;
+            var so_len: linux.socklen_t = @sizeOf(c_int);
+            const grc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&so_err), &so_len);
+            if (linux.errno(grc) != .SUCCESS or so_err != 0) return error.ConnectFailed;
+        }
+        const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+        if (linux.errno(flags) == .SUCCESS) {
+            const nonblock: usize = @bitCast(@as(isize, @as(i32, @bitCast(linux.O{ .NONBLOCK = true }))));
+            _ = linux.fcntl(fd, linux.F.SETFL, flags & ~nonblock);
+        }
+        return .{ .socket = .{ .handle = fd, .address = addr } };
+    } else if (comptime builtin.os.tag != .windows) {
+        const af: u32 = switch (addr) {
+            .ip4 => std.c.AF.INET,
+            .ip6 => std.c.AF.INET6,
+        };
+        const fd = std.c.socket(af, std.c.SOCK.STREAM, std.c.IPPROTO.TCP);
+        if (fd < 0) return error.ConnectFailed;
+        errdefer _ = std.c.close(fd);
+
+        const orig_flags = std.c.fcntl(fd, std.c.F.GETFL);
+        if (orig_flags >= 0) {
+            const nb: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+            _ = std.c.fcntl(fd, std.c.F.SETFL, orig_flags | nb);
+        }
+
+        const conn_rc = switch (addr) {
+            .ip4 => |ip4| blk: {
+                var sa = std.c.sockaddr.in{
+                    .family = std.c.AF.INET,
+                    .port = std.mem.nativeToBig(u16, ip4.port),
+                    .addr = @bitCast(ip4.bytes),
+                };
+                break :blk std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.c.sockaddr.in));
+            },
+            .ip6 => |ip6| blk: {
+                var sa = std.c.sockaddr.in6{
+                    .family = std.c.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                };
+                break :blk std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.c.sockaddr.in6));
+            },
+        };
+        if (conn_rc < 0) {
+            const cerr = std.c.errno(conn_rc);
+            if (cerr != .INPROGRESS) return error.ConnectFailed;
+            var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
+            const prc = std.c.poll(&pfd, 1, @intCast(@min(timeout_ms, @as(u32, std.math.maxInt(i32)))));
+            if (prc <= 0) return error.ConnectTimeout;
+            var so_err: c_int = 0;
+            var so_len: std.c.socklen_t = @sizeOf(c_int);
+            if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, std.mem.asBytes(&so_err), &so_len) != 0 or so_err != 0) {
+                return error.ConnectFailed;
+            }
+        }
+        if (orig_flags >= 0) {
+            _ = std.c.fcntl(fd, std.c.F.SETFL, orig_flags);
+        }
+        return .{ .socket = .{ .handle = fd, .address = addr } };
+    } else {
+        return error.ConnectFailed;
+    }
+}
+
+fn connectTcpHostPortTimeout(io: std.Io, host: []const u8, port: u16, timeout_ms: u32) !std.Io.net.Stream {
     const resolved_host = if (std.ascii.eqlIgnoreCase(host, "localhost")) "127.0.0.1" else host;
     const addr = std.Io.net.IpAddress.parse(resolved_host, port) catch {
         const hn = try std.Io.net.HostName.init(host);
         return try hn.connect(io, port, .{ .mode = .stream });
     };
+    if (timeout_ms > 0 and comptime builtin.os.tag != .windows) {
+        return try connectIpWithTimeoutPosix(addr, timeout_ms);
+    }
     return try addr.connect(io, .{ .mode = .stream });
+}
+
+fn connectTcpHostPort(io: std.Io, host: []const u8, port: u16) !std.Io.net.Stream {
+    return try connectTcpHostPortTimeout(io, host, port, 0);
 }
 
 fn writeStreamAll(stream: std.Io.net.Stream, io: std.Io, bytes: []const u8) !void {
@@ -461,7 +574,7 @@ pub const RouterServer = struct {
         var caps = if (prev_entry) |e| e.capabilities else defaultCaps();
         var health = if (prev_entry) |e| e.health else defaultHealth();
 
-        const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
+        const upstream = try connectTcpHostPortTimeout(self.io, spec.host, spec.port, self.cfg.health_poll_timeout_ms);
         defer upstream.close(self.io);
         setSocketReadTimeout(upstream, self.cfg.health_poll_timeout_ms);
         setSocketWriteTimeout(upstream, self.cfg.health_poll_timeout_ms);
@@ -604,11 +717,13 @@ pub const RouterServer = struct {
             }
 
             if (active.items.len >= self.cfg.max_active_conns) {
+                setSocketWriteTimeout(client, 1_000);
                 self.sendError(client, "503 Service Unavailable", "server_busy", "too many concurrent connections");
                 client.close(self.io);
                 continue;
             }
             setSocketReadTimeout(client, self.cfg.client_read_timeout_ms);
+            setSocketWriteTimeout(client, self.cfg.client_read_timeout_ms);
 
             const cctx = self.allocator.create(ConnThreadCtx) catch {
                 client.close(self.io);
