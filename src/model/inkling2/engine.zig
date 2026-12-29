@@ -3417,6 +3417,58 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
+    fn fillRaggedSteerAlphas(
+        out: []f32,
+        slots: []const ActiveRequest,
+        dec_slots: []const usize,
+        pref_si: usize,
+        pref_rows: usize,
+        default_alpha: f32,
+    ) void {
+        std.debug.assert(out.len >= dec_slots.len + pref_rows);
+        for (dec_slots, 0..) |si, i| {
+            out[i] = slots[si].sampling.steer_alpha orelse default_alpha;
+        }
+        const pref_alpha = slots[pref_si].sampling.steer_alpha orelse default_alpha;
+        @memset(out[dec_slots.len .. dec_slots.len + pref_rows], pref_alpha);
+    }
+
+    fn bindRaggedSteer(
+        self: *ContinuousBatchEngine,
+        dec_slots: []const usize,
+        pref_si: usize,
+        pref_rows: usize,
+    ) !void {
+        const st = if (self.steer) |*s| s else {
+            self.clearAllSteerBindings();
+            return;
+        };
+        const m_tot = dec_slots.len + pref_rows;
+        if (m_tot > st.host_tok_alphas.len) {
+            st.host_tok_alphas = try st.allocator.realloc(st.host_tok_alphas, m_tot);
+        }
+        fillRaggedSteerAlphas(st.host_tok_alphas[0..m_tot], self.slots, dec_slots, pref_si, pref_rows, st.default_alpha);
+        try st.prepareStepSlices(st.host_tok_alphas[0..m_tot], null, &self.steer_ctxs, &self.steer_ap_ctxs);
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        if (self.tp) |*tp| {
+            for (0..w) |r| {
+                tp.workspaces[r].active_steer = .{
+                    .rt = st,
+                    .ctxs = self.steer_ctxs[0..w],
+                    .ap_ctxs = self.steer_ap_ctxs[0..w],
+                    .rank = r,
+                };
+            }
+        } else {
+            self.p_ws.active_steer = .{
+                .rt = st,
+                .ctxs = self.steer_ctxs[0..1],
+                .ap_ctxs = self.steer_ap_ctxs[0..1],
+                .rank = 0,
+            };
+        }
+    }
+
     fn syncAllPagerTables(self: *ContinuousBatchEngine) !void {
         try self.m.pager.syncTablesToDevice(self.device, &self.m.arena);
         if (self.tp) |*tp| {
@@ -3897,6 +3949,7 @@ pub const ContinuousBatchEngine = struct {
                     var first_tok: u32 = 0;
                     const tp_grp: ?*p2p_tp.TpGroup = if (self.tp) |*tp| &tp.group else null;
                     const rag_ts0 = util.common.nowNs();
+                    try self.bindRaggedSteer(dec_slots[0..n_dec], pref_si, cur_m);
                     _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, (n_dec + cur_m) * cfg.hidden_size * 4);
                     try prefill.runRaggedStep48VisitTp(
                         h.m_ptrs[0..h.w],
@@ -4554,6 +4607,18 @@ test "resolveDenseMode and EngineConfig validation" {
     const steer_valid = try validateEngineConfig(.{ .steer_file = "/tmp/steer.gguf", .enable_megakernel = true });
     try std.testing.expect(!steer_valid.enable_megakernel);
     try std.testing.expectEqualStrings("/tmp/steer.gguf", steer_valid.steer_file.?);
+}
+
+test "Inkling2 fillRaggedSteerAlphas packs per-slot decode and prefill alphas for M_tot rows" {
+    var slots: [4]ActiveRequest = @splat(.{});
+    slots[0].sampling.steer_alpha = 0.0;
+    slots[1].sampling.steer_alpha = null; // fallback to default_alpha
+    slots[2].sampling.steer_alpha = 1.75;
+    slots[3].sampling.steer_alpha = 0.5; // prefill request
+    const dec_slots = [_]usize{ 2, 0, 1 };
+    var out: [7]f32 = @splat(-9.0);
+    ContinuousBatchEngine.fillRaggedSteerAlphas(&out, &slots, &dec_slots, 3, 4, 1.25);
+    try std.testing.expectEqualSlices(f32, &.{ 1.75, 0.0, 1.25, 0.5, 0.5, 0.5, 0.5 }, &out);
 }
 
 test "Inkling2 MixedBatchPolicy aligns ragged prefill cap to dense tile_bm=64" {
