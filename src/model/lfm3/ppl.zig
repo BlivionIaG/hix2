@@ -151,8 +151,20 @@ pub const Report = struct {
 
 const a8_sim_env: [*:0]const u8 = "HIX2_A8_SIM";
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+const PosixEnv = if (@import("builtin").os.tag == .windows) struct {
+    extern "kernel32" fn SetEnvironmentVariableA(lpName: [*:0]const u8, lpValue: ?[*:0]const u8) callconv(.winapi) i32;
+    fn setenv(name: [*:0]const u8, value: [*:0]const u8, _: c_int) c_int {
+        return if (SetEnvironmentVariableA(name, value) != 0) 0 else -1;
+    }
+    fn unsetenv(name: [*:0]const u8) c_int {
+        return if (SetEnvironmentVariableA(name, null) != 0) 0 else -1;
+    }
+} else struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+};
+const setenv = PosixEnv.setenv;
+const unsetenv = PosixEnv.unsetenv;
 
 fn envGet(key: [*:0]const u8) ?[]const u8 {
     const raw = std.c.getenv(key) orelse return null;
