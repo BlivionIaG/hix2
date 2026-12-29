@@ -1,0 +1,1352 @@
+const std = @import("std");
+const pd_registry = @import("../pd/registry.zig");
+const http_wire = @import("http_wire.zig");
+
+pub const RouterConfig = struct {
+    host: []const u8 = "0.0.0.0",
+    port: u16 = 8000,
+    workers: []const http_wire.WorkerSpec,
+    pd_threshold_tokens: u64 = 32_768,
+    max_prefill_queue_tokens: u64 = 262_144,
+    max_decode_itl_p95_ms: f32 = 0.0,
+    health_poll_interval_ms: u64 = 500,
+    max_body_bytes: usize = http_wire.MAX_BODY_BYTES,
+};
+
+pub const RouterStats = struct {
+    requests_total: std.atomic.Value(u64) = .init(0),
+    requests_local: std.atomic.Value(u64) = .init(0),
+    requests_disaggregated: std.atomic.Value(u64) = .init(0),
+    requests_fallback_local: std.atomic.Value(u64) = .init(0),
+    requests_warm_affinity: std.atomic.Value(u64) = .init(0),
+    requests_aborted_disconnect: std.atomic.Value(u64) = .init(0),
+    health_polls_total: std.atomic.Value(u64) = .init(0),
+    health_poll_errors: std.atomic.Value(u64) = .init(0),
+};
+
+const WorkerMeta = struct {
+    id: u32,
+    spec: http_wire.WorkerSpec,
+    /// Optional advertised direct P->D ingest `host:port` (defaults to worker `host:port`).
+    pd_ingest_addr: []u8 = &.{},
+    pd_ingest_owned: bool = false,
+};
+
+fn defaultCaps() pd_registry.WorkerCapabilities {
+    return .{
+        .max_seq_len = 262_144,
+        .supports_vision = true,
+        .kv_dtype = 0,
+        .tp_size = 1,
+        .quant_kind = 0,
+        .model_fingerprint = @splat(0),
+    };
+}
+
+fn defaultHealth() pd_registry.WorkerHealth {
+    return .{
+        .healthy = true,
+        .active_seqs = 0,
+        .queued_prefill_tokens = 0,
+        .free_kv_bytes = std.math.maxInt(u64) / 2,
+        .ewma_itl_p95_ms = 0.0,
+    };
+}
+
+fn connectTcpHostPort(io: std.Io, host: []const u8, port: u16) !std.Io.net.Stream {
+    const resolved_host = if (std.ascii.eqlIgnoreCase(host, "localhost")) "127.0.0.1" else host;
+    const addr = std.Io.net.IpAddress.parse(resolved_host, port) catch {
+        const hn = try std.Io.net.HostName.init(host);
+        return try hn.connect(io, port, .{ .mode = .stream });
+    };
+    return try addr.connect(io, .{ .mode = .stream });
+}
+
+fn writeStreamAll(stream: std.Io.net.Stream, io: std.Io, bytes: []const u8) !void {
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(bytes);
+    try w.interface.flush();
+}
+
+fn readStreamSome(stream: std.Io.net.Stream, io: std.Io, buf: []u8) !usize {
+    var iov = [_][]u8{buf};
+    return try stream.read(io, &iov);
+}
+
+fn readFullHttpRequest(
+    allocator: std.mem.Allocator,
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    max_body_bytes: usize,
+) !struct {
+    raw: []u8,
+    parsed: http_wire.ParsedHttpRequest,
+    body: []u8,
+    body_owned: bool,
+} {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    var parsed_opt: ?http_wire.ParsedHttpRequest = null;
+
+    while (true) {
+        if (parsed_opt == null) {
+            if (try http_wire.parseRequestHeaders(buf.items)) |pr| {
+                parsed_opt = pr;
+                if (pr.content_length) |cl| {
+                    if (cl > max_body_bytes) return error.BodyTooLarge;
+                }
+            } else if (buf.items.len > http_wire.MAX_HEADER_BYTES) {
+                return error.HeadersTooLarge;
+            }
+        }
+        if (parsed_opt) |pr| {
+            if (pr.chunked) {
+                if (buf.items.len - pr.header_end > max_body_bytes) return error.BodyTooLarge;
+                if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
+                    const raw = try buf.toOwnedSlice(allocator);
+                    return .{ .raw = raw, .parsed = pr, .body = decoded, .body_owned = true };
+                }
+            } else {
+                const need = pr.content_length orelse 0;
+                if (buf.items.len >= pr.header_end + need) {
+                    const raw = try buf.toOwnedSlice(allocator);
+                    return .{
+                        .raw = raw,
+                        .parsed = pr,
+                        .body = raw[pr.header_end .. pr.header_end + need],
+                        .body_owned = false,
+                    };
+                }
+            }
+        }
+
+        const n = try readStreamSome(stream, io, &tmp);
+        if (n == 0) return error.UnexpectedEof;
+        try buf.appendSlice(allocator, tmp[0..n]);
+    }
+}
+
+fn readFullHttpResponse(
+    allocator: std.mem.Allocator,
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    max_body_bytes: usize,
+) !struct {
+    status_code: u16,
+    body: []u8,
+} {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    var parsed_opt: ?http_wire.ParsedHttpResponse = null;
+
+    while (true) {
+        if (parsed_opt == null) {
+            if (try http_wire.parseResponseHeaders(buf.items)) |pr| {
+                parsed_opt = pr;
+                if (pr.content_length) |cl| {
+                    if (cl > max_body_bytes) return error.BodyTooLarge;
+                }
+            } else if (buf.items.len > http_wire.MAX_HEADER_BYTES) {
+                return error.HeadersTooLarge;
+            }
+        }
+        if (parsed_opt) |pr| {
+            if (pr.chunked) {
+                if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
+                    buf.deinit(allocator);
+                    return .{ .status_code = pr.status_code, .body = decoded };
+                }
+            } else if (pr.content_length) |cl| {
+                if (buf.items.len >= pr.header_end + cl) {
+                    const out = try allocator.dupe(u8, buf.items[pr.header_end .. pr.header_end + cl]);
+                    buf.deinit(allocator);
+                    return .{ .status_code = pr.status_code, .body = out };
+                }
+            }
+        }
+
+        const n = readStreamSome(stream, io, &tmp) catch break;
+        if (n == 0) break;
+        if (buf.items.len > max_body_bytes + http_wire.MAX_HEADER_BYTES) return error.BodyTooLarge;
+        try buf.appendSlice(allocator, tmp[0..n]);
+    }
+
+    const pr = parsed_opt orelse return error.InvalidHttpResponse;
+    if (pr.chunked) {
+        if (try http_wire.tryDecodeChunked(allocator, buf.items[pr.header_end..])) |decoded| {
+            buf.deinit(allocator);
+            return .{ .status_code = pr.status_code, .body = decoded };
+        }
+        return error.InvalidChunkedEncoding;
+    }
+    const body_slice = if (pr.header_end <= buf.items.len) buf.items[pr.header_end..] else &[_]u8{};
+    const out = try allocator.dupe(u8, body_slice);
+    buf.deinit(allocator);
+    return .{ .status_code = pr.status_code, .body = out };
+}
+
+fn jsonU64Field(obj: std.json.ObjectMap, name: []const u8) ?u64 {
+    const v = obj.get(name) orelse return null;
+    return switch (v) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn jsonF32Field(obj: std.json.ObjectMap, name: []const u8) ?f32 {
+    const v = obj.get(name) orelse return null;
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+/// Native Zig cache-aware + selective PD-orchestrating HTTP/SSE router.
+///
+/// Control-plane only: during disaggregated execution the router exchanges only
+/// small JSON control messages with the prefill worker (`POST /v1/hix2/pd_prefill`)
+/// and passes the resulting `session_handle` to the decode worker via
+/// `X-Hix2-Pd-Session`. KV + recurrent state bytes flow directly between workers.
+pub const RouterServer = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg: RouterConfig,
+    listener: std.Io.net.Server,
+    bound_port: u16,
+    mu: std.Io.Mutex = .init,
+    registry: pd_registry.WorkerRegistry,
+    metas: std.ArrayList(WorkerMeta) = .empty,
+    stats: RouterStats = .{},
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, cfg: RouterConfig) !RouterServer {
+        if (cfg.workers.len == 0) return error.NoWorkersConfigured;
+
+        const bind_host = if (std.ascii.eqlIgnoreCase(cfg.host, "localhost")) "127.0.0.1" else cfg.host;
+        const bind_addr = try std.Io.net.IpAddress.parse(bind_host, cfg.port);
+        var listener = try bind_addr.listen(io, .{ .reuse_address = true });
+        errdefer listener.deinit(io);
+        const bound_port = listener.socket.address.getPort();
+
+        var reg = pd_registry.WorkerRegistry.init(allocator, .{
+            .pd_threshold_tokens = cfg.pd_threshold_tokens,
+            .max_prefill_queue_tokens = cfg.max_prefill_queue_tokens,
+            .max_decode_itl_p95_ms = cfg.max_decode_itl_p95_ms,
+        });
+        errdefer reg.deinit();
+
+        var metas = std.ArrayList(WorkerMeta).empty;
+        errdefer {
+            for (metas.items) |*m| {
+                if (m.pd_ingest_owned) allocator.free(m.pd_ingest_addr);
+            }
+            metas.deinit(allocator);
+        }
+
+        for (cfg.workers, 0..) |ws, idx| {
+            const wid: u32 = @intCast(idx + 1);
+            try reg.upsertWorker(.{
+                .id = wid,
+                .role = ws.role,
+                .capabilities = defaultCaps(),
+                .health = defaultHealth(),
+            });
+            const ingest = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ ws.host, ws.port });
+            try metas.append(allocator, .{
+                .id = wid,
+                .spec = ws,
+                .pd_ingest_addr = ingest,
+                .pd_ingest_owned = true,
+            });
+        }
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .cfg = cfg,
+            .listener = listener,
+            .bound_port = bound_port,
+            .registry = reg,
+            .metas = metas,
+        };
+    }
+
+    pub fn deinit(self: *RouterServer) void {
+        self.listener.deinit(self.io);
+        for (self.metas.items) |*m| {
+            if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
+        }
+        self.metas.deinit(self.allocator);
+        self.registry.deinit();
+    }
+
+    /// Signals `run()` to wake from `accept()` and exit cleanly.
+    pub fn wakeStop(self: *RouterServer, stop_flag: *std.atomic.Value(bool)) void {
+        stop_flag.store(true, .release);
+        const addr = std.Io.net.IpAddress.parse("127.0.0.1", self.bound_port) catch return;
+        const s = addr.connect(self.io, .{ .mode = .stream }) catch return;
+        s.close(self.io);
+    }
+
+    fn findMetaLocked(self: *const RouterServer, worker_id: u32) ?WorkerMeta {
+        for (self.metas.items) |m| {
+            if (m.id == worker_id) return m;
+        }
+        return null;
+    }
+
+    fn findEntryLocked(self: *const RouterServer, worker_id: u32) ?pd_registry.WorkerEntry {
+        for (self.registry.workers.items) |w| {
+            if (w.id == worker_id) return w;
+        }
+        return null;
+    }
+
+    /// Polls `/health` on every configured worker once and updates `WorkerRegistry`.
+    pub fn pollAllWorkersOnce(self: *RouterServer) void {
+        var idx: usize = 0;
+        while (true) : (idx += 1) {
+            self.mu.lockUncancelable(self.io);
+            if (idx >= self.metas.items.len) {
+                self.mu.unlock(self.io);
+                break;
+            }
+            const wid = self.metas.items[idx].id;
+            const spec = self.metas.items[idx].spec;
+            const prev_entry = self.findEntryLocked(wid);
+            self.mu.unlock(self.io);
+
+            _ = self.stats.health_polls_total.fetchAdd(1, .monotonic);
+            const res = self.fetchWorkerHealth(spec, prev_entry) catch {
+                _ = self.stats.health_poll_errors.fetchAdd(1, .monotonic);
+                self.mu.lockUncancelable(self.io);
+                if (self.findEntryLocked(wid)) |cur| {
+                    var h = cur.health;
+                    h.healthy = false;
+                    _ = self.registry.updateHealth(wid, h);
+                }
+                self.mu.unlock(self.io);
+                continue;
+            };
+            defer if (res.ingest_addr) |ia| self.allocator.free(ia);
+
+            self.mu.lockUncancelable(self.io);
+            self.registry.upsertWorker(.{
+                .id = wid,
+                .role = spec.role,
+                .capabilities = res.caps,
+                .health = res.health,
+            }) catch {};
+            if (res.ingest_addr) |ia| {
+                for (self.metas.items) |*m| {
+                    if (m.id == wid) {
+                        if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
+                        m.pd_ingest_addr = self.allocator.dupe(u8, ia) catch m.pd_ingest_addr;
+                        m.pd_ingest_owned = true;
+                        break;
+                    }
+                }
+            }
+            self.mu.unlock(self.io);
+        }
+    }
+
+    const HealthResult = struct {
+        caps: pd_registry.WorkerCapabilities,
+        health: pd_registry.WorkerHealth,
+        ingest_addr: ?[]u8 = null,
+    };
+
+    fn fetchWorkerHealth(
+        self: *RouterServer,
+        spec: http_wire.WorkerSpec,
+        prev_entry: ?pd_registry.WorkerEntry,
+    ) !HealthResult {
+        var caps = if (prev_entry) |e| e.capabilities else defaultCaps();
+        var health = if (prev_entry) |e| e.health else defaultHealth();
+
+        const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
+        defer upstream.close(self.io);
+
+        const req = try std.fmt.allocPrint(
+            self.allocator,
+            "GET /health HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+            .{ spec.host, spec.port },
+        );
+        defer self.allocator.free(req);
+        try writeStreamAll(upstream, self.io, req);
+
+        const resp = try readFullHttpResponse(self.allocator, upstream, self.io, 1024 * 1024);
+        defer self.allocator.free(resp.body);
+
+        health.healthy = (resp.status_code == 200);
+        var ingest_addr: ?[]u8 = null;
+        if (resp.status_code == 200 and resp.body.len > 0) {
+            if (std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{})) |*parsed| {
+                defer @constCast(parsed).deinit();
+                if (parsed.value == .object) {
+                    const obj = parsed.value.object;
+                    if (jsonU64Field(obj, "active_seqs")) |v| health.active_seqs = @intCast(@min(v, std.math.maxInt(u32)));
+                    if (jsonU64Field(obj, "queued_prefill_tokens")) |v| health.queued_prefill_tokens = v;
+                    if (jsonU64Field(obj, "free_kv_bytes")) |v| health.free_kv_bytes = v;
+                    if (jsonF32Field(obj, "ewma_itl_p95_ms")) |v| health.ewma_itl_p95_ms = v;
+                    if (jsonU64Field(obj, "max_seq_len")) |v| caps.max_seq_len = v;
+                    if (obj.get("supports_vision")) |sv| {
+                        if (sv == .bool) caps.supports_vision = sv.bool;
+                    }
+                    if (jsonU64Field(obj, "kv_dtype")) |v| caps.kv_dtype = @intCast(@min(v, std.math.maxInt(u16)));
+                    if (jsonU64Field(obj, "tp_size")) |v| caps.tp_size = @intCast(@min(v, std.math.maxInt(u16)));
+                    if (jsonU64Field(obj, "quant_kind")) |v| caps.quant_kind = @intCast(@min(v, std.math.maxInt(u16)));
+                    if (obj.get("model_fingerprint")) |fpv| {
+                        if (fpv == .string) {
+                            if (http_wire.parseHex16(fpv.string)) |fp| caps.model_fingerprint = fp;
+                        }
+                    }
+                    if (obj.get("steer_salt")) |ssv| {
+                        if (ssv == .string) {
+                            if (http_wire.parseHex16(ssv.string)) |ss| caps.steer_salt = ss;
+                        }
+                    }
+                    if (obj.get("pd_ingest_addr")) |iav| {
+                        if (iav == .string and iav.string.len > 0) {
+                            ingest_addr = try self.allocator.dupe(u8, iav.string);
+                        }
+                    }
+                }
+            } else |_| {}
+        }
+        return .{ .caps = caps, .health = health, .ingest_addr = ingest_addr };
+    }
+
+    const HealthPollerCtx = struct {
+        server: *RouterServer,
+        stop_flag: *std.atomic.Value(bool),
+
+        fn run(ctx: *@This()) void {
+            const interval_ms = ctx.server.cfg.health_poll_interval_ms;
+            if (interval_ms == 0) return;
+            while (!ctx.stop_flag.load(.acquire)) {
+                ctx.server.pollAllWorkersOnce();
+                var slept: u64 = 0;
+                while (slept < interval_ms and !ctx.stop_flag.load(.acquire)) {
+                    const step_ms: u64 = @min(@as(u64, 50), interval_ms - slept);
+                    std.Io.sleep(ctx.server.io, .fromMilliseconds(@intCast(step_ms)), .awake) catch break;
+                    slept += step_ms;
+                }
+            }
+        }
+    };
+
+    const ConnThreadCtx = struct {
+        server: *RouterServer,
+        stream: std.Io.net.Stream,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            defer ctx.done.store(true, .release);
+            defer ctx.stream.close(ctx.server.io);
+            ctx.server.handleConnection(ctx.stream);
+        }
+    };
+
+    /// Runs the accept loop until `stop_flag` becomes `true`.
+    pub fn run(self: *RouterServer, stop_flag: *std.atomic.Value(bool)) !void {
+        var poller_ctx = HealthPollerCtx{ .server = self, .stop_flag = stop_flag };
+        const poller_thr: ?std.Thread = if (self.cfg.health_poll_interval_ms > 0)
+            try std.Thread.spawn(.{}, HealthPollerCtx.run, .{&poller_ctx})
+        else
+            null;
+        defer if (poller_thr) |t| t.join();
+
+        const ActiveConn = struct {
+            ctx: *ConnThreadCtx,
+            thr: std.Thread,
+        };
+        var active = std.ArrayList(ActiveConn).empty;
+        defer {
+            for (active.items) |ac| {
+                ac.thr.join();
+                self.allocator.destroy(ac.ctx);
+            }
+            active.deinit(self.allocator);
+        }
+
+        while (!stop_flag.load(.acquire)) {
+            const client = self.listener.accept(self.io) catch {
+                if (stop_flag.load(.acquire)) break;
+                continue;
+            };
+            if (stop_flag.load(.acquire)) {
+                client.close(self.io);
+                break;
+            }
+
+            // Reap finished connection threads opportunistically.
+            var i: usize = 0;
+            while (i < active.items.len) {
+                if (active.items[i].ctx.done.load(.acquire)) {
+                    const ac = active.swapRemove(i);
+                    ac.thr.join();
+                    self.allocator.destroy(ac.ctx);
+                } else {
+                    i += 1;
+                }
+            }
+
+            const cctx = self.allocator.create(ConnThreadCtx) catch {
+                client.close(self.io);
+                continue;
+            };
+            cctx.* = .{ .server = self, .stream = client };
+            const thr = std.Thread.spawn(.{}, ConnThreadCtx.run, .{cctx}) catch {
+                self.allocator.destroy(cctx);
+                client.close(self.io);
+                continue;
+            };
+            active.append(self.allocator, .{ .ctx = cctx, .thr = thr }) catch {
+                thr.join();
+                self.allocator.destroy(cctx);
+            };
+        }
+    }
+
+    fn sendError(self: *RouterServer, client: std.Io.net.Stream, status_line: []const u8, err_type: []const u8, msg: []const u8) void {
+        const resp = http_wire.buildJsonErrorResponse(self.allocator, status_line, err_type, msg) catch return;
+        defer self.allocator.free(resp);
+        writeStreamAll(client, self.io, resp) catch {};
+    }
+
+    fn handleConnection(self: *RouterServer, client: std.Io.net.Stream) void {
+        const req = readFullHttpRequest(self.allocator, client, self.io, self.cfg.max_body_bytes) catch {
+            self.sendError(client, "400 Bad Request", "invalid_request_error", "malformed HTTP request");
+            return;
+        };
+        defer self.allocator.free(req.raw);
+        defer if (req.body_owned) self.allocator.free(req.body);
+
+        const path = req.parsed.path;
+        if (std.mem.eql(u8, path, "/health")) {
+            if (!std.mem.eql(u8, req.parsed.method, "GET")) {
+                self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "GET required");
+                return;
+            }
+            self.handleHealth(client);
+            return;
+        }
+        if (std.mem.eql(u8, path, "/v1/hix2/router_stats")) {
+            if (!std.mem.eql(u8, req.parsed.method, "GET")) {
+                self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "GET required");
+                return;
+            }
+            self.handleRouterStats(client);
+            return;
+        }
+        if (std.mem.eql(u8, path, "/v1/models")) {
+            if (!std.mem.eql(u8, req.parsed.method, "GET")) {
+                self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "GET required");
+                return;
+            }
+            self.handleModels(client);
+            return;
+        }
+        if (std.mem.eql(u8, path, "/v1/chat/completions") or
+            std.mem.eql(u8, path, "/v1/completions") or
+            std.mem.eql(u8, path, "/v1/messages"))
+        {
+            if (!std.mem.eql(u8, req.parsed.method, "POST")) {
+                self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "POST required");
+                return;
+            }
+            self.handleInference(client, req.parsed, req.body);
+            return;
+        }
+
+        self.sendError(client, "404 Not Found", "not_found_error", "unknown route");
+    }
+
+    fn handleHealth(self: *RouterServer, client: std.Io.net.Stream) void {
+        self.mu.lockUncancelable(self.io);
+        const total = self.registry.workers.items.len;
+        var healthy: usize = 0;
+        var dedicated_prefill: usize = 0;
+        for (self.registry.workers.items) |w| {
+            if (w.health.healthy) healthy += 1;
+            if (w.role == .prefill) dedicated_prefill += 1;
+        }
+        self.mu.unlock(self.io);
+
+        const body = std.fmt.allocPrint(
+            self.allocator,
+            "{{\"status\":\"ok\",\"workers_total\":{d},\"workers_healthy\":{d},\"dedicated_prefill_workers\":{d}}}",
+            .{ total, healthy, dedicated_prefill },
+        ) catch return;
+        defer self.allocator.free(body);
+        const resp = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
+        defer self.allocator.free(resp);
+        writeStreamAll(client, self.io, resp) catch {};
+    }
+
+    fn handleRouterStats(self: *RouterServer, client: std.Io.net.Stream) void {
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        w.print(
+            "{{\"pd_threshold_tokens\":{d},\"requests_total\":{d},\"requests_local\":{d},\"requests_disaggregated\":{d},\"requests_fallback_local\":{d},\"requests_warm_affinity\":{d},\"requests_aborted_disconnect\":{d},\"health_polls_total\":{d},\"health_poll_errors\":{d},\"workers\":[",
+            .{
+                self.cfg.pd_threshold_tokens,
+                self.stats.requests_total.load(.monotonic),
+                self.stats.requests_local.load(.monotonic),
+                self.stats.requests_disaggregated.load(.monotonic),
+                self.stats.requests_fallback_local.load(.monotonic),
+                self.stats.requests_warm_affinity.load(.monotonic),
+                self.stats.requests_aborted_disconnect.load(.monotonic),
+                self.stats.health_polls_total.load(.monotonic),
+                self.stats.health_poll_errors.load(.monotonic),
+            },
+        ) catch return;
+        for (self.registry.workers.items, 0..) |entry, idx| {
+            if (idx > 0) w.writeAll(",") catch return;
+            const meta = self.findMetaLocked(entry.id) orelse continue;
+            w.print(
+                "{{\"id\":{d},\"role\":\"{s}\",\"url\":\"{s}\",\"healthy\":{},\"active_seqs\":{d},\"queued_prefill_tokens\":{d},\"free_kv_bytes\":{d},\"ewma_itl_p95_ms\":{d:.2}}}",
+                .{
+                    entry.id,
+                    @tagName(entry.role),
+                    meta.spec.base_url,
+                    entry.health.healthy,
+                    entry.health.active_seqs,
+                    entry.health.queued_prefill_tokens,
+                    entry.health.free_kv_bytes,
+                    entry.health.ewma_itl_p95_ms,
+                },
+            ) catch return;
+        }
+        w.writeAll("]}") catch return;
+
+        const resp = http_wire.buildJsonOkResponse(self.allocator, aw.written()) catch return;
+        defer self.allocator.free(resp);
+        writeStreamAll(client, self.io, resp) catch {};
+    }
+
+    fn handleModels(self: *RouterServer, client: std.Io.net.Stream) void {
+        self.mu.lockUncancelable(self.io);
+        var target: ?http_wire.WorkerSpec = null;
+        for (self.registry.workers.items) |w| {
+            if (!w.health.healthy) continue;
+            if (w.role == .decode or w.role == .both) {
+                if (self.findMetaLocked(w.id)) |m| {
+                    target = m.spec;
+                    break;
+                }
+            }
+        }
+        self.mu.unlock(self.io);
+        const spec = target orelse {
+            self.sendError(client, "503 Service Unavailable", "service_unavailable", "no healthy worker");
+            return;
+        };
+
+        const upstream = connectTcpHostPort(self.io, spec.host, spec.port) catch {
+            self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream connect failed");
+            return;
+        };
+        defer upstream.close(self.io);
+
+        const req = std.fmt.allocPrint(
+            self.allocator,
+            "GET /v1/models HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+            .{ spec.host, spec.port },
+        ) catch return;
+        defer self.allocator.free(req);
+        writeStreamAll(upstream, self.io, req) catch {
+            self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream write failed");
+            return;
+        };
+        _ = self.relayRawResponse(client, upstream, false) catch {};
+    }
+
+    fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) pd_registry.PdRouteRequest {
+        // Use the first healthy decode/both worker's advertised capabilities as
+        // the compatibility anchor when clients don't supply wire-level quant/kv tags.
+        var caps = defaultCaps();
+        for (self.registry.workers.items) |w| {
+            if (w.health.healthy and (w.role == .decode or w.role == .both)) {
+                caps = w.capabilities;
+                break;
+            }
+        }
+        return .{
+            .prompt_tokens = hints.estimated_prompt_tokens,
+            .estimated_kv_bytes = 0,
+            .requires_vision = hints.requires_vision,
+            .prompt_cache_key_hash = hints.prompt_cache_key_hash,
+            .prefix_hash = hints.prefix_hash,
+            .model_fingerprint = caps.model_fingerprint,
+            .quant_kind = caps.quant_kind,
+            .kv_dtype = caps.kv_dtype,
+            .tp_size = caps.tp_size,
+            .steer_salt = caps.steer_salt,
+        };
+    }
+
+    fn recordAffinityLocked(self: *RouterServer, hints: http_wire.PromptHints, worker_id: u32) void {
+        if (hints.prompt_cache_key_hash) |kh| {
+            self.registry.recordCacheKeyOwner(kh, worker_id) catch {};
+        }
+        if (hints.prefix_hash) |ph| {
+            self.registry.recordPrefixOwner(ph, worker_id) catch {};
+        }
+    }
+
+    fn handleInference(self: *RouterServer, client: std.Io.net.Stream, parsed: http_wire.ParsedHttpRequest, body: []const u8) void {
+        _ = self.stats.requests_total.fetchAdd(1, .monotonic);
+        const hints = http_wire.extractPromptHints(self.allocator, body);
+
+        self.mu.lockUncancelable(self.io);
+        const route_req = self.buildRouteRequestLocked(hints);
+        const decision = self.registry.route(route_req) catch {
+            self.mu.unlock(self.io);
+            self.sendError(client, "503 Service Unavailable", "service_unavailable", "no compatible healthy worker");
+            return;
+        };
+        var primary_meta: WorkerMeta = undefined;
+        var decode_meta: WorkerMeta = undefined;
+        switch (decision) {
+            .local => |loc| {
+                primary_meta = self.findMetaLocked(loc.worker_id) orelse {
+                    self.mu.unlock(self.io);
+                    self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker missing");
+                    return;
+                };
+            },
+            .disaggregated => |dis| {
+                primary_meta = self.findMetaLocked(dis.prefill_worker_id) orelse {
+                    self.mu.unlock(self.io);
+                    self.sendError(client, "503 Service Unavailable", "service_unavailable", "prefill worker missing");
+                    return;
+                };
+                decode_meta = self.findMetaLocked(dis.decode_worker_id) orelse {
+                    self.mu.unlock(self.io);
+                    self.sendError(client, "503 Service Unavailable", "service_unavailable", "decode worker missing");
+                    return;
+                };
+            },
+        }
+        self.mu.unlock(self.io);
+
+        switch (decision) {
+            .local => |loc| {
+                _ = self.stats.requests_local.fetchAdd(1, .monotonic);
+                if (loc.reason == .warm_cache_key_affinity or loc.reason == .warm_prefix_affinity) {
+                    _ = self.stats.requests_warm_affinity.fetchAdd(1, .monotonic);
+                } else if (loc.reason == .no_healthy_prefill_worker or loc.reason == .prefill_overloaded) {
+                    _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
+                }
+                const status = self.proxyPost(client, primary_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null) catch {
+                    self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
+                    return;
+                };
+                if (status == 200) {
+                    self.mu.lockUncancelable(self.io);
+                    self.recordAffinityLocked(hints, loc.worker_id);
+                    self.mu.unlock(self.io);
+                }
+            },
+            .disaggregated => |dis| {
+                // Phase 1 (control plane only): ask prefill worker to compute KV+state and
+                // push directly to `decode_meta.pd_ingest_addr` (never via router!).
+                const session_handle = self.invokePdPrefillControl(
+                    primary_meta.spec,
+                    decode_meta.pd_ingest_addr,
+                    parsed.path,
+                    hints,
+                    body,
+                ) catch {
+                    // Graceful local fallback to decode worker when PD handoff fails.
+                    _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
+                    _ = self.stats.requests_local.fetchAdd(1, .monotonic);
+                    const fb_status = self.proxyPost(client, decode_meta.spec, parsed.target, parsed.content_type, body, hints.stream, null, null) catch {
+                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                        return;
+                    };
+                    if (fb_status == 200) {
+                        self.mu.lockUncancelable(self.io);
+                        self.recordAffinityLocked(hints, dis.decode_worker_id);
+                        self.mu.unlock(self.io);
+                    }
+                    return;
+                };
+                defer self.allocator.free(session_handle);
+
+                _ = self.stats.requests_disaggregated.fetchAdd(1, .monotonic);
+
+                // Phase 2 (control plane only): forward decode request carrying X-Hix2-Pd-Session.
+                const dec_status = self.proxyPost(
+                    client,
+                    decode_meta.spec,
+                    parsed.target,
+                    parsed.content_type,
+                    body,
+                    hints.stream,
+                    session_handle,
+                    dis.prefill_worker_id,
+                ) catch {
+                    self.sendError(client, "502 Bad Gateway", "bad_gateway", "decode worker request failed");
+                    return;
+                };
+                if (dec_status == 200) {
+                    self.mu.lockUncancelable(self.io);
+                    self.recordAffinityLocked(hints, dis.decode_worker_id);
+                    self.mu.unlock(self.io);
+                }
+            },
+        }
+    }
+
+    fn invokePdPrefillControl(
+        self: *RouterServer,
+        prefill_spec: http_wire.WorkerSpec,
+        target_decode_addr: []const u8,
+        request_path: []const u8,
+        hints: http_wire.PromptHints,
+        body: []const u8,
+    ) ![]u8 {
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        try w.print(
+            "{{\"target_decode_addr\":\"{s}\",\"request_path\":\"{s}\",\"estimated_prompt_tokens\":{d},\"prompt_cache_key_hash\":",
+            .{ target_decode_addr, request_path, hints.estimated_prompt_tokens },
+        );
+        if (hints.prompt_cache_key_hash) |kh| {
+            try w.print("{d}", .{kh});
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeAll(",\"request_body\":");
+        try w.writeAll(if (body.len > 0) body else "{}");
+        try w.writeAll("}");
+        const payload = aw.written();
+
+        const upstream = try connectTcpHostPort(self.io, prefill_spec.host, prefill_spec.port);
+        defer upstream.close(self.io);
+
+        const req = try std.fmt.allocPrint(
+            self.allocator,
+            "POST /v1/hix2/pd_prefill HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ prefill_spec.host, prefill_spec.port, payload.len, payload },
+        );
+        defer self.allocator.free(req);
+        try writeStreamAll(upstream, self.io, req);
+
+        const resp = try readFullHttpResponse(self.allocator, upstream, self.io, 1024 * 1024);
+        defer self.allocator.free(resp.body);
+        if (resp.status_code != 200) return error.PdPrefillFailed;
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.PdPrefillInvalidResponse;
+        const sh = parsed.value.object.get("session_handle") orelse return error.PdPrefillMissingSession;
+        return switch (sh) {
+            .string => |s| if (s.len > 0) try self.allocator.dupe(u8, s) else error.PdPrefillMissingSession,
+            .integer => |i| try std.fmt.allocPrint(self.allocator, "{d}", .{i}),
+            else => error.PdPrefillInvalidResponse,
+        };
+    }
+
+    fn proxyPost(
+        self: *RouterServer,
+        client: std.Io.net.Stream,
+        spec: http_wire.WorkerSpec,
+        target: []const u8,
+        content_type: []const u8,
+        body: []const u8,
+        stream_requested: bool,
+        pd_session: ?[]const u8,
+        pd_prefill_id: ?u32,
+    ) !u16 {
+        const upstream = try connectTcpHostPort(self.io, spec.host, spec.port);
+        defer upstream.close(self.io);
+
+        var aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer aw.deinit();
+        const w = &aw.writer;
+        try w.print(
+            "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
+            .{ target, spec.host, spec.port, content_type, body.len },
+        );
+        if (pd_session) |sh| {
+            try w.print("X-Hix2-Pd-Session: {s}\r\n", .{sh});
+        }
+        if (pd_prefill_id) |pid| {
+            try w.print("X-Hix2-Pd-Prefill-Worker: {d}\r\n", .{pid});
+        }
+        try w.writeAll("\r\n");
+
+        try writeStreamAll(upstream, self.io, aw.written());
+        if (body.len > 0) try writeStreamAll(upstream, self.io, body);
+
+        return try self.relayRawResponse(client, upstream, stream_requested);
+    }
+
+    const DisconnectWatcher = struct {
+        io: std.Io,
+        client: std.Io.net.Stream,
+        upstream: std.Io.net.Stream,
+        done: std.atomic.Value(bool) = .init(false),
+        aborted: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            var b: [1]u8 = undefined;
+            while (!ctx.done.load(.acquire)) {
+                const n = readStreamSome(ctx.client, ctx.io, &b) catch 0;
+                if (n == 0) {
+                    if (!ctx.done.load(.acquire)) {
+                        ctx.aborted.store(true, .release);
+                        ctx.upstream.shutdown(ctx.io, .both) catch {};
+                    }
+                    return;
+                }
+            }
+        }
+    };
+
+    fn relayRawResponse(
+        self: *RouterServer,
+        client: std.Io.net.Stream,
+        upstream: std.Io.net.Stream,
+        watch_disconnect: bool,
+    ) !u16 {
+        var watcher_ctx = DisconnectWatcher{
+            .io = self.io,
+            .client = client,
+            .upstream = upstream,
+        };
+        var watcher_thr: ?std.Thread = null;
+        if (watch_disconnect) {
+            watcher_thr = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&watcher_ctx}) catch null;
+        }
+        defer {
+            watcher_ctx.done.store(true, .release);
+            if (watcher_thr) |t| {
+                client.shutdown(self.io, .recv) catch {};
+                t.join();
+            }
+            if (watcher_ctx.aborted.load(.acquire)) {
+                _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+            }
+        }
+
+        var head_buf = std.ArrayList(u8).empty;
+        defer head_buf.deinit(self.allocator);
+        var tmp: [4096]u8 = undefined;
+        var parsed_opt: ?http_wire.ParsedHttpResponse = null;
+
+        while (true) {
+            const n = readStreamSome(upstream, self.io, &tmp) catch |err| {
+                if (watcher_ctx.aborted.load(.acquire)) return 0;
+                return err;
+            };
+            if (n == 0) break;
+            if (parsed_opt == null) {
+                try head_buf.appendSlice(self.allocator, tmp[0..n]);
+                if (try http_wire.parseResponseHeaders(head_buf.items)) |pr| {
+                    parsed_opt = pr;
+                    writeStreamAll(client, self.io, head_buf.items) catch {
+                        if (!watcher_ctx.aborted.swap(true, .acq_rel)) {
+                            _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+                        }
+                        upstream.shutdown(self.io, .both) catch {};
+                        return pr.status_code;
+                    };
+                    head_buf.clearAndFree(self.allocator);
+                } else if (head_buf.items.len > http_wire.MAX_HEADER_BYTES) {
+                    return error.HeadersTooLarge;
+                }
+            } else {
+                writeStreamAll(client, self.io, tmp[0..n]) catch {
+                    if (!watcher_ctx.aborted.swap(true, .acq_rel)) {
+                        _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+                    }
+                    upstream.shutdown(self.io, .both) catch {};
+                    return parsed_opt.?.status_code;
+                };
+            }
+        }
+
+        if (parsed_opt) |pr| return pr.status_code;
+        return if (watcher_ctx.aborted.load(.acquire)) 0 else error.InvalidHttpResponse;
+    }
+};
+
+// ===========================================================================
+// Loopback Multi-Mock-Worker Integration Tests
+// ===========================================================================
+
+const MockWorkerMode = enum {
+    both,
+    prefill_ok,
+    prefill_fail,
+    decode,
+    sse_slow,
+};
+
+const MockWorker = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    listener: std.Io.net.Server,
+    port: u16,
+    mode: MockWorkerMode,
+    worker_label: []const u8,
+    healthy: std.atomic.Value(bool) = .init(true),
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    hit_chat: std.atomic.Value(u32) = .init(0),
+    hit_pd_prefill: std.atomic.Value(u32) = .init(0),
+    saw_pd_session: std.atomic.Value(bool) = .init(false),
+    saw_target_decode_addr: std.atomic.Value(bool) = .init(false),
+    sse_aborted_early: std.atomic.Value(bool) = .init(false),
+    thr: ?std.Thread = null,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, mode: MockWorkerMode, label: []const u8) !*MockWorker {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        const listener = try addr.listen(io, .{ .reuse_address = true });
+        const self = try allocator.create(MockWorker);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .listener = listener,
+            .port = listener.socket.address.getPort(),
+            .mode = mode,
+            .worker_label = label,
+        };
+        return self;
+    }
+
+    fn start(self: *MockWorker) !void {
+        self.thr = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn stopAndDeinit(self: *MockWorker) void {
+        self.stop_flag.store(true, .release);
+        if (std.Io.net.IpAddress.parse("127.0.0.1", self.port)) |addr| {
+            if (addr.connect(self.io, .{ .mode = .stream })) |s| s.close(self.io) else |_| {}
+        } else |_| {}
+        if (self.thr) |t| t.join();
+        self.listener.deinit(self.io);
+        self.allocator.destroy(self);
+    }
+
+    fn run(self: *MockWorker) void {
+        while (!self.stop_flag.load(.acquire)) {
+            const client = self.listener.accept(self.io) catch {
+                if (self.stop_flag.load(.acquire)) break;
+                continue;
+            };
+            if (self.stop_flag.load(.acquire)) {
+                client.close(self.io);
+                break;
+            }
+            self.handle(client);
+            client.close(self.io);
+        }
+    }
+
+    fn handle(self: *MockWorker, client: std.Io.net.Stream) void {
+        const req = readFullHttpRequest(self.allocator, client, self.io, 2 * 1024 * 1024) catch return;
+        defer self.allocator.free(req.raw);
+        defer if (req.body_owned) self.allocator.free(req.body);
+
+        const path = req.parsed.path;
+        if (std.mem.eql(u8, path, "/health")) {
+            if (!self.healthy.load(.acquire)) {
+                const r = http_wire.buildJsonErrorResponse(self.allocator, "503 Service Unavailable", "unhealthy", "down") catch return;
+                defer self.allocator.free(r);
+                writeStreamAll(client, self.io, r) catch {};
+                return;
+            }
+            const body = std.fmt.allocPrint(
+                self.allocator,
+                "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"0102030405060708090a0b0c0d0e0f10\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
+                .{self.port},
+            ) catch return;
+            defer self.allocator.free(body);
+            const r = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
+            defer self.allocator.free(r);
+            writeStreamAll(client, self.io, r) catch {};
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/v1/models")) {
+            const body = "{\"object\":\"list\",\"data\":[{\"id\":\"mock-qwen4\",\"object\":\"model\"}]}";
+            const r = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
+            defer self.allocator.free(r);
+            writeStreamAll(client, self.io, r) catch {};
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/v1/hix2/pd_prefill")) {
+            _ = self.hit_pd_prefill.fetchAdd(1, .monotonic);
+            if (std.mem.indexOf(u8, req.body, "\"target_decode_addr\":\"127.0.0.1:") != null) {
+                self.saw_target_decode_addr.store(true, .release);
+            }
+            if (self.mode == .prefill_fail) {
+                const r = http_wire.buildJsonErrorResponse(self.allocator, "500 Internal Server Error", "pd_error", "prefill failed") catch return;
+                defer self.allocator.free(r);
+                writeStreamAll(client, self.io, r) catch {};
+                return;
+            }
+            const body = "{\"session_handle\":\"pd-sess-99\",\"cached_tokens\":65536}";
+            const r = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
+            defer self.allocator.free(r);
+            writeStreamAll(client, self.io, r) catch {};
+            return;
+        }
+
+        _ = self.hit_chat.fetchAdd(1, .monotonic);
+        if (std.mem.indexOf(u8, req.raw, "X-Hix2-Pd-Session: pd-sess-99") != null) {
+            self.saw_pd_session.store(true, .release);
+        }
+
+        if (self.mode == .sse_slow) {
+            const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            writeStreamAll(client, self.io, hdr) catch {
+                self.sse_aborted_early.store(true, .release);
+                return;
+            };
+            var seq: usize = 0;
+            while (seq < 40) : (seq += 1) {
+                const chunk = std.fmt.allocPrint(self.allocator, "data: {{\"tok\":{d}}}\n\n", .{seq}) catch return;
+                defer self.allocator.free(chunk);
+                writeStreamAll(client, self.io, chunk) catch {
+                    self.sse_aborted_early.store(true, .release);
+                    return;
+                };
+                std.Io.sleep(self.io, .fromMilliseconds(20), .awake) catch {};
+            }
+            return;
+        }
+
+        const body = std.fmt.allocPrint(
+            self.allocator,
+            "{{\"worker\":\"{s}\",\"path\":\"{s}\",\"choices\":[{{\"message\":{{\"content\":\"ok\"}}}}]}}",
+            .{ self.worker_label, path },
+        ) catch return;
+        defer self.allocator.free(body);
+        const r = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
+        defer self.allocator.free(r);
+        writeStreamAll(client, self.io, r) catch {};
+    }
+};
+
+fn loopbackHttpGet(allocator: std.mem.Allocator, io: std.Io, port: u16, path: []const u8) ![]u8 {
+    const s = try connectTcpHostPort(io, "127.0.0.1", port);
+    defer s.close(io);
+    const req = try std.fmt.allocPrint(allocator, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", .{path});
+    defer allocator.free(req);
+    try writeStreamAll(s, io, req);
+    const resp = try readFullHttpResponse(allocator, s, io, 2 * 1024 * 1024);
+    return resp.body;
+}
+
+fn loopbackHttpPost(allocator: std.mem.Allocator, io: std.Io, port: u16, path: []const u8, body: []const u8) !struct { status: u16, body: []u8 } {
+    const s = try connectTcpHostPort(io, "127.0.0.1", port);
+    defer s.close(io);
+    const req = try std.fmt.allocPrint(allocator, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ path, body.len, body });
+    defer allocator.free(req);
+    try writeStreamAll(s, io, req);
+    const resp = try readFullHttpResponse(allocator, s, io, 2 * 1024 * 1024);
+    return .{ .status = resp.status_code, .body = resp.body };
+}
+
+test "RouterServer unified pool, warm affinity, /health, /v1/models, and /v1/hix2/router_stats" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w1 = try MockWorker.init(alloc, io, .both, "w1");
+    defer w1.stopAndDeinit();
+    try w1.start();
+    const w2 = try MockWorker.init(alloc, io, .both, "w2");
+    defer w2.stopAndDeinit();
+    try w2.start();
+
+    const url1 = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w1.port});
+    defer alloc.free(url1);
+    const url2 = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w2.port});
+    defer alloc.free(url2);
+    const specs = [_]http_wire.WorkerSpec{
+        try http_wire.parseWorkerSpec(url1),
+        try http_wire.parseWorkerSpec(url2),
+    };
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .pd_threshold_tokens = 16,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    const health = try loopbackHttpGet(alloc, io, srv.bound_port, "/health");
+    defer alloc.free(health);
+    try std.testing.expect(std.mem.indexOf(u8, health, "\"workers_healthy\":2") != null);
+
+    const models = try loopbackHttpGet(alloc, io, srv.bound_port, "/v1/models");
+    defer alloc.free(models);
+    try std.testing.expect(std.mem.indexOf(u8, models, "mock-qwen4") != null);
+
+    const r1 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/chat/completions", "{\"prompt_cache_key\":\"sess-A\",\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"}]}");
+    defer alloc.free(r1.body);
+    try std.testing.expectEqual(@as(u16, 200), r1.status);
+    try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"worker\":\"w1\"") != null);
+
+    // Follow-up Anthropic /v1/messages with same cache key stays pinned locally on w1.
+    const r2 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/messages", "{\"prompt_cache_key\":\"sess-A\",\"messages\":[{\"role\":\"user\",\"content\":\"follow up\"}]}");
+    defer alloc.free(r2.body);
+    try std.testing.expectEqual(@as(u16, 200), r2.status);
+    try std.testing.expect(std.mem.indexOf(u8, r2.body, "\"worker\":\"w1\"") != null);
+
+    const stats = try loopbackHttpGet(alloc, io, srv.bound_port, "/v1/hix2/router_stats");
+    defer alloc.free(stats);
+    try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_local\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_warm_affinity\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats, "\"requests_disaggregated\":0") != null);
+}
+
+test "RouterServer cold PD orchestration, warm follow-up pinning, and graceful local fallback" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const pf = try MockWorker.init(alloc, io, .prefill_ok, "pf");
+    defer pf.stopAndDeinit();
+    try pf.start();
+    const dec = try MockWorker.init(alloc, io, .decode, "dec");
+    defer dec.stopAndDeinit();
+    try dec.start();
+
+    const up = try std.fmt.allocPrint(alloc, "prefill=http://127.0.0.1:{d}", .{pf.port});
+    defer alloc.free(up);
+    const ud = try std.fmt.allocPrint(alloc, "decode=http://127.0.0.1:{d}", .{dec.port});
+    defer alloc.free(ud);
+    const specs = [_]http_wire.WorkerSpec{
+        try http_wire.parseWorkerSpec(up),
+        try http_wire.parseWorkerSpec(ud),
+    };
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .pd_threshold_tokens = 16,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    // 1. Cold prompt >= 16 tokens triggers two-phase PD orchestration (control plane only).
+    const cold_body = "{\"prompt_cache_key\":\"sess-pd\",\"messages\":[{\"role\":\"user\",\"content\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}";
+    const r1 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/chat/completions", cold_body);
+    defer alloc.free(r1.body);
+    try std.testing.expectEqual(@as(u16, 200), r1.status);
+    try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"worker\":\"dec\"") != null);
+    try std.testing.expectEqual(@as(u32, 1), pf.hit_pd_prefill.load(.monotonic));
+    try std.testing.expect(pf.saw_target_decode_addr.load(.acquire));
+    try std.testing.expect(dec.saw_pd_session.load(.acquire));
+
+    // 2. Warm follow-up with same prompt_cache_key stays pinned locally on decode (no PD call!).
+    const r2 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/completions", "{\"prompt_cache_key\":\"sess-pd\",\"prompt\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}");
+    defer alloc.free(r2.body);
+    try std.testing.expectEqual(@as(u16, 200), r2.status);
+    try std.testing.expectEqual(@as(u32, 1), pf.hit_pd_prefill.load(.monotonic));
+
+    // 3. When prefill worker fails PD control call, router gracefully falls back to decode locally.
+    pf.mode = .prefill_fail;
+    const r3 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/chat/completions", "{\"prompt_cache_key\":\"sess-fb\",\"messages\":[{\"role\":\"user\",\"content\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}]}");
+    defer alloc.free(r3.body);
+    try std.testing.expectEqual(@as(u16, 200), r3.status);
+    try std.testing.expect(std.mem.indexOf(u8, r3.body, "\"worker\":\"dec\"") != null);
+
+    // 4. When prefill worker becomes unhealthy, router falls back locally without calling prefill.
+    pf.healthy.store(false, .release);
+    srv.pollAllWorkersOnce();
+    const r4 = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/chat/completions", "{\"prompt_cache_key\":\"sess-down\",\"messages\":[{\"role\":\"user\",\"content\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"}]}");
+    defer alloc.free(r4.body);
+    try std.testing.expectEqual(@as(u16, 200), r4.status);
+    try std.testing.expectEqual(@as(u32, 2), pf.hit_pd_prefill.load(.monotonic));
+
+    try std.testing.expectEqual(@as(u64, 1), srv.stats.requests_disaggregated.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), srv.stats.requests_fallback_local.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), srv.stats.requests_warm_affinity.load(.monotonic));
+}
+
+test "RouterServer SSE streaming passthrough propagates client disconnect abort" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w = try MockWorker.init(alloc, io, .sse_slow, "sse");
+    defer w.stopAndDeinit();
+    try w.start();
+
+    const u = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w.port});
+    defer alloc.free(u);
+    const specs = [_]http_wire.WorkerSpec{try http_wire.parseWorkerSpec(u)};
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    const body = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"stream me\"}]}";
+    const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+    const req = try std.fmt.allocPrint(alloc, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer alloc.free(req);
+    try writeStreamAll(s, io, req);
+
+    // Read the first SSE event, then disconnect immediately.
+    var buf: [512]u8 = undefined;
+    const n = try readStreamSome(s, io, &buf);
+    try std.testing.expect(n > 0);
+    s.close(io);
+
+    // Give the watcher + upstream worker a brief moment to observe abort.
+    var tries: usize = 0;
+    while (tries < 50 and !w.sse_aborted_early.load(.acquire)) : (tries += 1) {
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    try std.testing.expect(w.sse_aborted_early.load(.acquire));
+    try std.testing.expect(srv.stats.requests_aborted_disconnect.load(.monotonic) >= 1);
+}

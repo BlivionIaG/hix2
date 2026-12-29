@@ -1,0 +1,450 @@
+const std = @import("std");
+const pd_registry = @import("../pd/registry.zig");
+
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+pub const WorkerSpec = struct {
+    role: pd_registry.WorkerRole,
+    host: []const u8,
+    port: u16,
+    base_url: []const u8,
+};
+
+pub const ParseWorkerError = error{
+    InvalidWorkerSpec,
+    InvalidRole,
+    InvalidUrl,
+    InvalidPort,
+};
+
+/// Parses `--worker <role>=<url>` where `role` is `both|prefill|decode` and
+/// `url` is `http://<host>:<port>[/]`.
+pub fn parseWorkerSpec(raw: []const u8) ParseWorkerError!WorkerSpec {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const eq_idx = std.mem.indexOfScalar(u8, trimmed, '=') orelse return error.InvalidWorkerSpec;
+    const role_str = std.mem.trim(u8, trimmed[0..eq_idx], " \t");
+    const url_raw = std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \t");
+    const role: pd_registry.WorkerRole = if (std.mem.eql(u8, role_str, "both"))
+        .both
+    else if (std.mem.eql(u8, role_str, "prefill"))
+        .prefill
+    else if (std.mem.eql(u8, role_str, "decode"))
+        .decode
+    else
+        return error.InvalidRole;
+
+    if (!std.mem.startsWith(u8, url_raw, "http://")) return error.InvalidUrl;
+    var rest = url_raw["http://".len..];
+    if (std.mem.endsWith(u8, rest, "/")) {
+        rest = rest[0 .. rest.len - 1];
+    }
+    if (std.mem.indexOfScalar(u8, rest, '/') != null) return error.InvalidUrl;
+    if (rest.len == 0) return error.InvalidUrl;
+
+    var host: []const u8 = "";
+    var port_str: []const u8 = "";
+    if (rest[0] == '[') {
+        const close_idx = std.mem.indexOfScalar(u8, rest, ']') orelse return error.InvalidUrl;
+        host = rest[1..close_idx];
+        if (close_idx + 1 >= rest.len or rest[close_idx + 1] != ':') return error.InvalidPort;
+        port_str = rest[close_idx + 2 ..];
+    } else {
+        const colon_idx = std.mem.lastIndexOfScalar(u8, rest, ':') orelse return error.InvalidPort;
+        host = rest[0..colon_idx];
+        port_str = rest[colon_idx + 1 ..];
+    }
+    if (host.len == 0 or port_str.len == 0) return error.InvalidUrl;
+    const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidPort;
+    if (port == 0) return error.InvalidPort;
+
+    const clean_url = if (std.mem.endsWith(u8, url_raw, "/")) url_raw[0 .. url_raw.len - 1] else url_raw;
+    return .{
+        .role = role,
+        .host = host,
+        .port = port,
+        .base_url = clean_url,
+    };
+}
+
+pub const ParsedHttpRequest = struct {
+    method: []const u8,
+    target: []const u8,
+    path: []const u8,
+    header_end: usize,
+    content_length: ?usize,
+    chunked: bool,
+    content_type: []const u8,
+    keep_alive: bool,
+};
+
+pub const ParsedHttpResponse = struct {
+    status_code: u16,
+    header_end: usize,
+    content_length: ?usize,
+    chunked: bool,
+    content_type: []const u8,
+    is_sse: bool,
+};
+
+pub fn findHeaderEnd(buf: []const u8) ?usize {
+    const idx = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return null;
+    return idx + 4;
+}
+
+pub fn parseRequestHeaders(buf: []const u8) !?ParsedHttpRequest {
+    const header_end = findHeaderEnd(buf) orelse return null;
+    const head = buf[0 .. header_end - 4];
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    const req_line = lines.next() orelse return error.InvalidHttpRequest;
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method = parts.next() orelse return error.InvalidHttpRequest;
+    const target = parts.next() orelse return error.InvalidHttpRequest;
+    const version = parts.next() orelse return error.InvalidHttpRequest;
+    if (method.len == 0 or target.len == 0 or !std.mem.startsWith(u8, version, "HTTP/1.")) {
+        return error.InvalidHttpRequest;
+    }
+
+    const path = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
+    var content_length: ?usize = null;
+    var chunked = false;
+    var content_type: []const u8 = "application/json";
+    var keep_alive = std.mem.eql(u8, version, "HTTP/1.1");
+
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            if (containsIgnoreCase(val, "chunked")) chunked = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            content_type = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            if (containsIgnoreCase(val, "close")) {
+                keep_alive = false;
+            } else if (containsIgnoreCase(val, "keep-alive")) {
+                keep_alive = true;
+            }
+        }
+    }
+
+    return .{
+        .method = method,
+        .target = target,
+        .path = path,
+        .header_end = header_end,
+        .content_length = content_length,
+        .chunked = chunked,
+        .content_type = content_type,
+        .keep_alive = keep_alive,
+    };
+}
+
+pub fn parseResponseHeaders(buf: []const u8) !?ParsedHttpResponse {
+    const header_end = findHeaderEnd(buf) orelse return null;
+    const head = buf[0 .. header_end - 4];
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    const status_line = lines.next() orelse return error.InvalidHttpResponse;
+    var parts = std.mem.splitScalar(u8, status_line, ' ');
+    const version = parts.next() orelse return error.InvalidHttpResponse;
+    if (!std.mem.startsWith(u8, version, "HTTP/1.")) return error.InvalidHttpResponse;
+    const code_str = parts.next() orelse return error.InvalidHttpResponse;
+    const status_code = std.fmt.parseInt(u16, code_str, 10) catch return error.InvalidHttpResponse;
+
+    var content_length: ?usize = null;
+    var chunked = false;
+    var content_type: []const u8 = "";
+
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            if (containsIgnoreCase(val, "chunked")) chunked = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            content_type = val;
+        }
+    }
+
+    return .{
+        .status_code = status_code,
+        .header_end = header_end,
+        .content_length = content_length,
+        .chunked = chunked,
+        .content_type = content_type,
+        .is_sse = containsIgnoreCase(content_type, "text/event-stream"),
+    };
+}
+
+/// Decodes an HTTP/1.1 chunked transfer-encoded body into a contiguous slice.
+/// Returns `null` if the terminating `0\r\n\r\n` chunk has not yet arrived.
+pub fn tryDecodeChunked(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (true) {
+        const line_end = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse {
+            out.deinit(allocator);
+            return null;
+        };
+        const size_field = raw[pos..line_end];
+        const semi = std.mem.indexOfScalar(u8, size_field, ';') orelse size_field.len;
+        const hex = std.mem.trim(u8, size_field[0..semi], " \t");
+        const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.InvalidChunkedEncoding;
+        pos = line_end + 2;
+        if (chunk_len == 0) {
+            if (pos + 2 > raw.len) {
+                out.deinit(allocator);
+                return null;
+            }
+            return try out.toOwnedSlice(allocator);
+        }
+        if (pos + chunk_len + 2 > raw.len) {
+            out.deinit(allocator);
+            return null;
+        }
+        try out.appendSlice(allocator, raw[pos .. pos + chunk_len]);
+        if (!std.mem.eql(u8, raw[pos + chunk_len .. pos + chunk_len + 2], "\r\n")) {
+            return error.InvalidChunkedEncoding;
+        }
+        pos += chunk_len + 2;
+    }
+}
+
+pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+pub const PromptHints = struct {
+    stream: bool = false,
+    prompt_cache_key_hash: ?u64 = null,
+    prefix_hash: ?u64 = null,
+    estimated_prompt_tokens: u64 = 1,
+    requires_vision: bool = false,
+};
+
+fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool) void {
+    switch (val) {
+        .string => |s| {
+            text_bytes.* +%= s.len;
+            const take = @min(s.len, 256);
+            hasher.update(s[0..take]);
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                updatePrefixHashAndBytes(item, hasher, text_bytes, requires_vision);
+            }
+        },
+        .object => |obj| {
+            if (obj.get("type")) |tv| {
+                if (tv == .string) {
+                    if (std.mem.eql(u8, tv.string, "image_url") or
+                        std.mem.eql(u8, tv.string, "input_image") or
+                        std.mem.eql(u8, tv.string, "image"))
+                    {
+                        requires_vision.* = true;
+                    }
+                }
+            }
+            if (obj.get("image_url") != null or obj.get("image") != null) {
+                requires_vision.* = true;
+            }
+            if (obj.get("text")) |txt| {
+                updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision);
+            }
+            if (obj.get("content")) |cnt| {
+                updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision);
+            }
+        },
+        else => {},
+    }
+}
+
+/// Extracts routing hints from an OpenAI or Anthropic JSON request body.
+/// Uses the exact same `Wyhash(0, key)` hash as `openai_anthropic.zig:promptCacheKeyHash`.
+pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) PromptHints {
+    var hints = PromptHints{};
+    if (body.len == 0) return hints;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        hints.estimated_prompt_tokens = @max(@as(u64, 1), body.len / 4);
+        return hints;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return hints;
+    const root = parsed.value.object;
+
+    if (root.get("stream")) |sv| {
+        if (sv == .bool) hints.stream = sv.bool;
+    }
+
+    if (root.get("prompt_cache_key")) |kv| {
+        if (kv == .string and kv.string.len > 0) {
+            hints.prompt_cache_key_hash = std.hash.Wyhash.hash(0, kv.string);
+        }
+    }
+
+    var text_bytes: u64 = 0;
+    var hasher = std.hash.Wyhash.init(0);
+    var saw_prefix_content = false;
+
+    if (root.get("system")) |sys| {
+        saw_prefix_content = true;
+        hasher.update("sys:");
+        updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision);
+    }
+    if (root.get("messages")) |msgs| {
+        if (msgs == .array and msgs.array.items.len > 0) {
+            saw_prefix_content = true;
+            // Hash first message for stable multi-turn prefix affinity while
+            // estimating tokens across all messages.
+            hasher.update("msg0:");
+            updatePrefixHashAndBytes(msgs.array.items[0], &hasher, &text_bytes, &hints.requires_vision);
+            var dummy_hasher = std.hash.Wyhash.init(0);
+            for (msgs.array.items[1..]) |m| {
+                updatePrefixHashAndBytes(m, &dummy_hasher, &text_bytes, &hints.requires_vision);
+            }
+        }
+    }
+    if (root.get("prompt")) |pr| {
+        saw_prefix_content = true;
+        hasher.update("prm:");
+        updatePrefixHashAndBytes(pr, &hasher, &text_bytes, &hints.requires_vision);
+    }
+    if (root.get("input")) |inp| {
+        saw_prefix_content = true;
+        hasher.update("inp:");
+        updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision);
+    }
+
+    if (saw_prefix_content) {
+        hints.prefix_hash = hasher.final();
+    }
+
+    if (root.get("prompt_token_ids")) |tids| {
+        if (tids == .array and tids.array.items.len > 0) {
+            hints.estimated_prompt_tokens = tids.array.items.len;
+            return hints;
+        }
+    }
+
+    if (text_bytes > 0) {
+        hints.estimated_prompt_tokens = @max(@as(u64, 1), (text_bytes + 3) / 4);
+    } else {
+        hints.estimated_prompt_tokens = @max(@as(u64, 1), (body.len + 3) / 4);
+    }
+    return hints;
+}
+
+/// Parses up to 32 hex chars into a 16-byte fingerprint/salt (zero-padded if shorter).
+pub fn parseHex16(hex: []const u8) ?[16]u8 {
+    var out: [16]u8 = @splat(0);
+    if (hex.len == 0 or hex.len > 32 or (hex.len % 2) != 0) return null;
+    const n_bytes = hex.len / 2;
+    for (0..n_bytes) |i| {
+        out[i] = std.fmt.parseInt(u8, hex[i * 2 .. i * 2 + 2], 16) catch return null;
+    }
+    return out;
+}
+
+pub fn buildJsonErrorResponse(
+    allocator: std.mem.Allocator,
+    status_line: []const u8,
+    err_type: []const u8,
+    message: []const u8,
+) ![]u8 {
+    const body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"error\":{{\"type\":\"{s}\",\"message\":\"{s}\"}}}}",
+        .{ err_type, message },
+    );
+    defer allocator.free(body);
+    return try std.fmt.allocPrint(
+        allocator,
+        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ status_line, body.len, body },
+    );
+}
+
+pub fn buildJsonOkResponse(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    return try std.fmt.allocPrint(
+        allocator,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+test "parseWorkerSpec validates roles and HTTP URLs" {
+    const s1 = try parseWorkerSpec("prefill=http://127.0.0.1:8001");
+    try std.testing.expectEqual(pd_registry.WorkerRole.prefill, s1.role);
+    try std.testing.expectEqualStrings("127.0.0.1", s1.host);
+    try std.testing.expectEqual(@as(u16, 8001), s1.port);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8001", s1.base_url);
+
+    const s2 = try parseWorkerSpec("decode=http://10.0.0.5:9000/");
+    try std.testing.expectEqual(pd_registry.WorkerRole.decode, s2.role);
+    try std.testing.expectEqualStrings("http://10.0.0.5:9000", s2.base_url);
+
+    const s3 = try parseWorkerSpec("both=http://[::1]:8080");
+    try std.testing.expectEqual(pd_registry.WorkerRole.both, s3.role);
+    try std.testing.expectEqualStrings("::1", s3.host);
+    try std.testing.expectEqual(@as(u16, 8080), s3.port);
+
+    try std.testing.expectError(error.InvalidWorkerSpec, parseWorkerSpec("http://127.0.0.1:8001"));
+    try std.testing.expectError(error.InvalidRole, parseWorkerSpec("gpu=http://127.0.0.1:8001"));
+    try std.testing.expectError(error.InvalidUrl, parseWorkerSpec("both=https://127.0.0.1:8001"));
+    try std.testing.expectError(error.InvalidPort, parseWorkerSpec("both=http://127.0.0.1:0"));
+}
+
+test "parseRequestHeaders, parseResponseHeaders, and tryDecodeChunked" {
+    const req = "POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    const pr = (try parseRequestHeaders(req)).?;
+    try std.testing.expectEqualStrings("POST", pr.method);
+    try std.testing.expectEqualStrings("/v1/chat/completions", pr.path);
+    try std.testing.expectEqual(@as(?usize, 2), pr.content_length);
+    try std.testing.expect(!pr.keep_alive);
+
+    const resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const presp = (try parseResponseHeaders(resp)).?;
+    try std.testing.expectEqual(@as(u16, 200), presp.status_code);
+    try std.testing.expect(presp.is_sse);
+    try std.testing.expect(presp.chunked);
+
+    const decoded = (try tryDecodeChunked(std.testing.allocator, "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")).?;
+    defer std.testing.allocator.free(decoded);
+    try std.testing.expectEqualStrings("hello world", decoded);
+    try std.testing.expect((try tryDecodeChunked(std.testing.allocator, "5\r\nhel")) == null);
+}
+
+test "extractPromptHints parses cache key, stream, vision, and token estimate" {
+    const alloc = std.testing.allocator;
+    const body =
+        \\{"model":"qwen4","stream":true,"prompt_cache_key":"sess-42","messages":[{"role":"system","content":"sys prompt"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}
+    ;
+    const h = extractPromptHints(alloc, body);
+    try std.testing.expect(h.stream);
+    try std.testing.expect(h.requires_vision);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, "sess-42"), h.prompt_cache_key_hash.?);
+    try std.testing.expect(h.prefix_hash != null);
+    try std.testing.expect(h.estimated_prompt_tokens >= 4);
+
+    const tok_body = "{\"prompt_token_ids\":[1,2,3,4,5,6,7,8]}";
+    const h2 = extractPromptHints(alloc, tok_body);
+    try std.testing.expectEqual(@as(u64, 8), h2.estimated_prompt_tokens);
+}
