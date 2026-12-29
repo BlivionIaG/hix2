@@ -328,7 +328,7 @@ pub const SmartSpecController = struct {
         if (k == 0) return true;
         const budget = self.cfg.slo_itl_budget_ms orelse return true;
         if (!std.math.isFinite(budget) or budget <= 0.0) return false;
-        if (self.ema_verify_ms <= 0.0 or !std.math.isFinite(self.ema_verify_ms)) return true;
+        if (self.ema_verify_ms <= 0.0 or !std.math.isFinite(self.ema_verify_ms)) return false;
         return self.ema_verify_ms * self.relativeStepCost(k, batch_size) <= budget;
     }
 
@@ -910,4 +910,32 @@ test "SmartSpecController blocks over-SLO probes and sheds unprofitable depth du
         try std.testing.expect(dh.held_by_hysteresis);
     }
     try std.testing.expectEqual(shed.optimal_k, up_hold.selectStepDepth(1).active_k);
+}
+
+test "SmartSpecController fails closed while SLO baseline verify latency is unknown" {
+    var ctrl = SmartSpecController.init(.{
+        .max_draft = 7,
+        .initial_ema_accept = 0.90,
+        .initial_draft_cost_ratio = 0.05,
+        .verify_overhead_per_tok = 0.05,
+        .slo_itl_budget_ms = 20.0,
+        .probe_interval = 4,
+    });
+    // Unknown baseline (initial_verify_ms = 0.0) keeps speculation and probes at 0.
+    for (0..6) |_| {
+        const dec = ctrl.selectStepDepth(1);
+        try std.testing.expectEqual(@as(u32, 0), dec.active_k);
+        try std.testing.expect(!dec.is_probe);
+    }
+
+    // Latency telemetry unlocks speculation within budget.
+    ctrl.observeStepCosts(0.5, 10.0);
+    try std.testing.expect(ctrl.selectOptimalK(1).optimal_k > 0);
+    try std.testing.expect(ctrl.selectStepDepth(1).active_k > 0);
+
+    // resetForRequest restores the unknown baseline and fails closed again.
+    ctrl.resetForRequest(null);
+    const after_reset = ctrl.selectStepDepth(1);
+    try std.testing.expectEqual(@as(u32, 0), after_reset.active_k);
+    try std.testing.expect(!after_reset.is_probe);
 }
