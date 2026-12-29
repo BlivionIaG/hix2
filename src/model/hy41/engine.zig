@@ -38,7 +38,12 @@ pub const EngineConfig = struct {
 
 pub const Hy41Telemetry = struct {
     prefill_tokens: u64 = 0,
+    prefill_tokens_saved: u64 = 0,
     decode_tokens: u64 = 0,
+    radix_hits: u64 = 0,
+    radix_evictions: u64 = 0,
+    requests_completed: u64 = 0,
+    requests_cancelled: u64 = 0,
     engram_hits: u64 = 0,
     engram_misses: u64 = 0,
     engram_bytes_read: u64 = 0,
@@ -62,14 +67,22 @@ pub const Hy41Telemetry = struct {
     pub fn formatJson(self: Hy41Telemetry, allocator: std.mem.Allocator) ![]u8 {
         return std.fmt.allocPrint(
             allocator,
-            "{{\"prefill_tokens\":{d},\"decode_tokens\":{d},\"engram_hits\":{d},\"engram_misses\":{d}," ++
+            "{{\"prefill_tokens\":{d},\"prefill_tokens_saved\":{d},\"decode_tokens\":{d}," ++
+                "\"radix_hits\":{d},\"radix_evictions\":{d}," ++
+                "\"requests_completed\":{d},\"requests_cancelled\":{d}," ++
+                "\"engram_hits\":{d},\"engram_misses\":{d}," ++
                 "\"engram_hit_rate\":{d:.4},\"engram_bytes_read\":{d},\"engram_stall_ms\":{d:.3}," ++
                 "\"engram_bcast_bytes\":{d},\"dfly_verify_steps\":{d},\"dfly_proposed\":{d}," ++
                 "\"dfly_accepted\":{d},\"dfly_accept_rate\":{d:.4},\"kfd_evicted_ms_delta\":{d}," ++
                 "\"graph_hits\":{d},\"graph_misses\":{d}}}",
             .{
                 self.prefill_tokens,
+                self.prefill_tokens_saved,
                 self.decode_tokens,
+                self.radix_hits,
+                self.radix_evictions,
+                self.requests_completed,
+                self.requests_cancelled,
                 self.engram_hits,
                 self.engram_misses,
                 self.engramHitRate(),
@@ -181,12 +194,67 @@ pub fn unpackEngramLayerSlice(frame: []const u8, layer_slot: usize) !struct { hd
     return .{ .hdr = hdr, .rows = frame[start..end] };
 }
 
+/// Bounded longest-common-prefix cache tracker for Hy4.1's resident KV sequence.
+/// Tracks committed token positions (`history[0..processed]`) up to `max_cached_tokens`.
+/// Because `Hy41Runtime` uses a flat SWA-512 ring + `idx_tail`, live GPU reuse passes
+/// `require_full_match = true` (exact continuation only); divergent prefixes invalidate
+/// the cached entry on overwrite.
+pub const PrefixCache = struct {
+    tokens: std.ArrayList(u32) = .empty,
+    max_cached_tokens: usize,
+
+    pub fn init(max_cached_tokens: usize) PrefixCache {
+        return .{ .max_cached_tokens = max_cached_tokens };
+    }
+
+    pub fn deinit(self: *PrefixCache, allocator: std.mem.Allocator) void {
+        self.tokens.deinit(allocator);
+    }
+
+    pub fn cachedLen(self: *const PrefixCache) usize {
+        return self.tokens.items.len;
+    }
+
+    /// Return the reusable prefix token count, always leaving at least 1 trailing
+    /// prompt token (`prompt.len -| 1`) so fresh logits are computed.
+    pub fn matchPrefix(self: *const PrefixCache, prompt: []const u32, require_full_match: bool) usize {
+        if (prompt.len <= 1 or self.tokens.items.len == 0) return 0;
+        const max_match = @min(self.tokens.items.len, prompt.len - 1);
+        if (require_full_match) {
+            if (self.tokens.items.len > max_match) return 0;
+            if (std.mem.eql(u32, self.tokens.items, prompt[0..self.tokens.items.len])) {
+                return self.tokens.items.len;
+            }
+            return 0;
+        }
+        var lcp: usize = 0;
+        while (lcp < max_match and self.tokens.items[lcp] == prompt[lcp]) : (lcp += 1) {}
+        return lcp;
+    }
+
+    pub fn record(self: *PrefixCache, allocator: std.mem.Allocator, committed: []const u32) !void {
+        const keep = @min(committed.len, self.max_cached_tokens);
+        self.tokens.clearRetainingCapacity();
+        if (keep == 0) return;
+        try self.tokens.appendSlice(allocator, committed[0..keep]);
+    }
+
+    pub fn invalidate(self: *PrefixCache) bool {
+        if (self.tokens.items.len == 0) return false;
+        self.tokens.clearRetainingCapacity();
+        return true;
+    }
+};
+
 pub const PendingReq = struct {
     req_id: u64,
     prompt_tokens: []u32,
     history: std.ArrayList(u32) = .empty,
     sampling: api.SamplingParams,
     eos_token_id: ?u32,
+    cached_prompt_tokens: usize = 0,
+    prefix_checked: bool = false,
+    has_kv_state: bool = false,
     generated: usize = 0,
     processed: usize = 0,
     last_accepted_slot: u32 = 0,
@@ -202,6 +270,7 @@ pub const Hy41Engine = struct {
     runtime: ?*hy_runner.Hy41Runtime = null,
     owns_runtime: bool = false,
     telemetry: Hy41Telemetry = .{},
+    prefix_cache: PrefixCache,
     next_req_id: u64 = 1,
     queue: std.ArrayList(PendingReq) = .empty,
     ready_deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
@@ -225,6 +294,7 @@ pub const Hy41Engine = struct {
             .model_cfg = model_cfg,
             .plan = plan,
             .dfly = hy_dfly.Dfly21State.init(model_cfg.dfly, dfly_on),
+            .prefix_cache = PrefixCache.init(cfg.max_seq_len),
         };
         return self;
     }
@@ -239,6 +309,7 @@ pub const Hy41Engine = struct {
         }
         self.queue.deinit(self.allocator);
         self.ready_deltas.deinit(self.allocator);
+        self.prefix_cache.deinit(self.allocator);
         if (self.host_logits.len > 0) self.allocator.free(self.host_logits);
         self.allocator.destroy(self);
     }
@@ -355,11 +426,63 @@ pub const Hy41Engine = struct {
         return id;
     }
 
+    fn invalidatePrefixCache(self: *Hy41Engine) void {
+        if (self.prefix_cache.invalidate()) {
+            self.telemetry.radix_evictions += 1;
+        }
+    }
+
+    fn preparePrefixForReq(self: *Hy41Engine, req: *PendingReq) !void {
+        if (req.prefix_checked) return;
+        const require_full = (self.runtime != null and self.step_hook == null);
+        const cached = self.prefix_cache.matchPrefix(req.prompt_tokens, require_full);
+        if (cached < self.prefix_cache.cachedLen()) {
+            self.invalidatePrefixCache();
+        }
+        req.cached_prompt_tokens = cached;
+        req.prefix_checked = true;
+        if (cached > 0) {
+            try req.history.appendSlice(self.allocator, req.prompt_tokens[0..cached]);
+            req.processed = cached;
+            self.telemetry.radix_hits += 1;
+            self.telemetry.prefill_tokens_saved += cached;
+        }
+        req.has_kv_state = true;
+    }
+
+    fn removePendingAt(self: *Hy41Engine, idx: usize) void {
+        var req = self.queue.orderedRemove(idx);
+        req.history.deinit(self.allocator);
+        self.allocator.free(req.prompt_tokens);
+    }
+
+    fn dropPendingDeltasForReq(self: *Hy41Engine, req_id: u64) void {
+        var w: usize = 0;
+        for (self.ready_deltas.items) |d| {
+            if (d.req_id != req_id) {
+                self.ready_deltas.items[w] = d;
+                w += 1;
+            }
+        }
+        self.ready_deltas.shrinkRetainingCapacity(w);
+    }
+
+    fn cancelPendingAt(self: *Hy41Engine, idx: usize) void {
+        const req_id = self.queue.items[idx].req_id;
+        const had_kv = self.queue.items[idx].has_kv_state;
+        self.removePendingAt(idx);
+        self.dropPendingDeltasForReq(req_id);
+        if (had_kv) {
+            self.invalidatePrefixCache();
+        }
+        self.telemetry.requests_cancelled += 1;
+    }
+
     fn vtCancel(ptr: *anyopaque, req_id: u64) bool {
         const self: *Hy41Engine = @ptrCast(@alignCast(ptr));
-        for (self.queue.items) |*r| {
-            if (r.req_id == req_id and !r.cancelled) {
-                r.cancelled = true;
+        for (self.queue.items, 0..) |r, idx| {
+            if (r.req_id == req_id) {
+                self.cancelPendingAt(idx);
                 return true;
             }
         }
@@ -371,12 +494,13 @@ pub const Hy41Engine = struct {
         if (self.queue.items.len == 0) return false;
         var req = &self.queue.items[0];
         if (req.cancelled) {
-            req.history.deinit(self.allocator);
-            self.allocator.free(req.prompt_tokens);
-            _ = self.queue.orderedRemove(0);
+            self.cancelPendingAt(0);
             return self.queue.items.len > 0;
         }
         const was_prefill = (req.generated == 0);
+        if (was_prefill) {
+            try self.preparePrefixForReq(req);
+        }
         const is_greedy = util.sampling.isGreedy(req.sampling);
         const max_toks = self.effectiveMaxTokens(req.prompt_tokens.len, req.sampling.max_tokens);
         if (self.step_hook == null and self.runtime != null) {
@@ -416,6 +540,7 @@ pub const Hy41Engine = struct {
                             .finish_reason = if (hit_eos) "stop" else if (done) "length" else "",
                             .prompt_tokens = req.prompt_tokens.len,
                             .completion_tokens = next_generated,
+                            .cached_prompt_tokens = req.cached_prompt_tokens,
                         });
                         try req.history.append(self.allocator, tok);
                         req.generated = next_generated;
@@ -423,29 +548,39 @@ pub const Hy41Engine = struct {
                         self.telemetry.decode_tokens += 1;
                         if (done) break;
                     }
+                    try self.prefix_cache.record(self.allocator, req.history.items[0..@min(req.processed, req.history.items.len)]);
                     if (done) {
-                        req.history.deinit(self.allocator);
-                        self.allocator.free(req.prompt_tokens);
-                        _ = self.queue.orderedRemove(0);
+                        self.telemetry.requests_completed += 1;
+                        self.removePendingAt(0);
                     }
                     return true;
                 }
             }
         }
         const tok: u32 = if (self.step_hook) |hook| blk: {
-            break :blk try hook(self, req);
+            const t = try hook(self, req);
+            if (req.cancelled) {
+                self.cancelPendingAt(0);
+                return self.queue.items.len > 0;
+            }
+            break :blk t;
         } else if (self.runtime) |rt| blk: {
             if (req.generated == 0) {
-                var pos: usize = 0;
+                // Incremental single-chunk prefill so vtCancel can preempt between chunks.
+                const pos = req.processed;
+                const remaining = req.prompt_tokens.len - pos;
+                const chunk_len = @min(remaining, @as(usize, rt.max_batch));
+                const chunk = req.prompt_tokens[pos .. pos + chunk_len];
+                const is_last_chunk = (pos + chunk_len == req.prompt_tokens.len);
                 var last_tok: [1]u32 = .{0};
-                while (pos < req.prompt_tokens.len) {
-                    const chunk_len = @min(req.prompt_tokens.len - pos, @as(usize, rt.max_batch));
-                    const chunk = req.prompt_tokens[pos .. pos + chunk_len];
-                    try rt.forwardGreedyAll(chunk, req.history.items, @intCast(pos), &last_tok, pos + chunk_len == req.prompt_tokens.len, true);
-                    try req.history.appendSlice(self.allocator, chunk);
-                    pos += chunk_len;
+                try rt.forwardGreedyAll(chunk, req.history.items, @intCast(pos), &last_tok, is_last_chunk, true);
+                try req.history.appendSlice(self.allocator, chunk);
+                req.processed = pos + chunk_len;
+                self.telemetry.prefill_tokens += chunk_len;
+                try self.prefix_cache.record(self.allocator, req.history.items[0..req.processed]);
+                if (!is_last_chunk) {
+                    return true;
                 }
-                req.processed = req.prompt_tokens.len;
                 req.last_accepted_slot = rt.last_target_row;
                 if (is_greedy) break :blk last_tok[0];
                 const full_logits = try self.gatherLogitsFromRuntime(rt, 0);
@@ -471,18 +606,23 @@ pub const Hy41Engine = struct {
             .finish_reason = if (hit_eos) "stop" else if (done) "length" else "",
             .prompt_tokens = req.prompt_tokens.len,
             .completion_tokens = next_generated,
+            .cached_prompt_tokens = req.cached_prompt_tokens,
         });
         if (self.runtime != null and self.step_hook == null) {
             try req.history.append(self.allocator, tok);
+            try self.prefix_cache.record(self.allocator, req.history.items[0..@min(req.processed, req.history.items.len)]);
+        } else if (was_prefill) {
+            self.telemetry.prefill_tokens += req.prompt_tokens.len - req.cached_prompt_tokens;
         }
-        if (was_prefill) self.telemetry.prefill_tokens += req.prompt_tokens.len;
         if (!self.dfly.enabled) self.dfly.recordDisabledStep();
         req.generated = next_generated;
         self.telemetry.decode_tokens += 1;
         if (done) {
-            req.history.deinit(self.allocator);
-            self.allocator.free(req.prompt_tokens);
-            _ = self.queue.orderedRemove(0);
+            if (self.step_hook != null) {
+                try self.prefix_cache.record(self.allocator, req.prompt_tokens);
+            }
+            self.telemetry.requests_completed += 1;
+            self.removePendingAt(0);
         }
         return true;
     }
@@ -508,11 +648,16 @@ pub const Hy41Engine = struct {
             .waiting_requests = if (self.queue.items.len > eff_active_cap) self.queue.items.len - eff_active_cap else 0,
             .max_active_seqs = eff_active_cap,
             .tp_world = self.plan.tp_world,
+            .total_radix_hits = self.telemetry.radix_hits,
+            .total_radix_evictions = self.telemetry.radix_evictions,
+            .total_prefill_tokens_saved = self.telemetry.prefill_tokens_saved,
             .total_prefill_tokens_computed = self.telemetry.prefill_tokens,
             .total_decode_steps = self.telemetry.decode_tokens,
             .total_spec_steps = self.dfly.telemetry.verify_steps,
             .total_spec_proposed = self.dfly.telemetry.proposed_tokens,
             .total_spec_accepted = self.dfly.telemetry.accepted_tokens,
+            .total_requests_completed = self.telemetry.requests_completed,
+            .total_requests_cancelled = self.telemetry.requests_cancelled,
         };
     }
 
@@ -534,7 +679,10 @@ pub const Hy41Engine = struct {
         };
     }
 
-    fn vtClearRadixCache(_: *anyopaque) void {}
+    fn vtClearRadixCache(ptr: *anyopaque) void {
+        const self: *Hy41Engine = @ptrCast(@alignCast(ptr));
+        self.invalidatePrefixCache();
+    }
 
     fn vtFormatProfileJson(ptr: *const anyopaque, allocator: std.mem.Allocator) anyerror!?[]u8 {
         const self: *const Hy41Engine = @ptrCast(@alignCast(ptr));
@@ -605,4 +753,106 @@ test "Hy41Engine non-greedy sampling: greedy fast path, deterministic seed, top_
         const tok = Hy41Engine.sampleLogitsForReq(&peaked, sp_p, step);
         try std.testing.expectEqual(@as(u32, 1), tok);
     }
+}
+
+test "Hy41Engine preemptive vtCancel cleans queued, active, and mid-step requests immediately" {
+    const allocator = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    const eng = try Hy41Engine.init(allocator, .{ .max_seq_len = 64, .max_active_seqs = 1, .speculator_mode = .none }, cfg, 0, 0);
+    defer eng.deinit();
+
+    const Hook = struct {
+        fn next(_: *Hy41Engine, req: *PendingReq) anyerror!u32 {
+            // Simulate async cancel arriving mid-step on request 3.
+            if (req.req_id == 3 and req.generated == 1) req.cancelled = true;
+            return 42;
+        }
+    };
+    eng.step_hook = Hook.next;
+
+    const be = eng.asBackend();
+    const r1 = try be.enqueue(&.{ 1, 2, 3, 4 }, &.{}, .{ .max_tokens = 4 }, null);
+    const r2 = try be.enqueue(&.{ 1, 2, 5, 6 }, &.{}, .{ .max_tokens = 4 }, null);
+    const r3 = try be.enqueue(&.{ 7, 8, 9, 10 }, &.{}, .{ .max_tokens = 4 }, null);
+
+    // Cancel queued request (index 1) immediately — must shrink queue before it ever reaches index 0.
+    try std.testing.expect(be.cancelRequest(r2));
+    try std.testing.expect(!be.cancelRequest(r2));
+    try std.testing.expectEqual(@as(usize, 2), eng.queue.items.len);
+    try std.testing.expectEqual(@as(u64, 1), be.snapshotMetrics().total_requests_cancelled);
+
+    // Step active r1 once (emits delta), then cancel r1 immediately — must purge unsent delta & invalidate KV.
+    try std.testing.expect(try be.step());
+    try std.testing.expectEqual(@as(usize, 1), eng.ready_deltas.items.len);
+    try std.testing.expect(be.cancelRequest(r1));
+    try std.testing.expectEqual(@as(usize, 0), eng.ready_deltas.items.len);
+    try std.testing.expectEqual(@as(usize, 1), eng.queue.items.len);
+    try std.testing.expectEqual(@as(u64, 2), be.snapshotMetrics().total_requests_cancelled);
+
+    // Seed prefix cache, then run r3: step 0 emits token, step 1 triggers mid-step cancel & invalidates cache.
+    try eng.prefix_cache.record(allocator, &.{ 7, 8 });
+    try std.testing.expect(try be.step());
+    const d3 = try be.takeDeltas(allocator);
+    defer allocator.free(d3);
+    try std.testing.expectEqual(@as(usize, 1), d3.len);
+    try std.testing.expectEqual(r3, d3[0].req_id);
+    try std.testing.expectEqual(@as(usize, 2), d3[0].cached_prompt_tokens);
+
+    try std.testing.expect(!(try be.step()));
+    try std.testing.expectEqual(@as(usize, 0), eng.queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), eng.prefix_cache.cachedLen());
+    try std.testing.expectEqual(@as(u64, 3), be.snapshotMetrics().total_requests_cancelled);
+    try std.testing.expect(be.snapshotMetrics().total_radix_evictions >= 1);
+}
+
+test "Hy41Engine prefix cache LCP matching, full-match SWA safety, and overwrite invalidation" {
+    const allocator = std.testing.allocator;
+    const cfg = hy_cfg.Hy41Config.initDefault();
+    const eng = try Hy41Engine.init(allocator, .{ .max_seq_len = 16, .speculator_mode = .none }, cfg, 0, 0);
+    defer eng.deinit();
+
+    // Unit-check PrefixCache bounds and require_full_match contract.
+    var pc = PrefixCache.init(5);
+    defer pc.deinit(allocator);
+    try pc.record(allocator, &.{ 10, 20, 30, 40, 50, 60 });
+    try std.testing.expectEqual(@as(usize, 5), pc.cachedLen());
+    try std.testing.expectEqual(@as(usize, 3), pc.matchPrefix(&.{ 10, 20, 30, 99 }, false));
+    try std.testing.expectEqual(@as(usize, 4), pc.matchPrefix(&.{ 10, 20, 30, 40, 50 }, false)); // leaves 1 trailing token
+    try std.testing.expectEqual(@as(usize, 0), pc.matchPrefix(&.{ 10, 20, 30, 99 }, true));
+    try std.testing.expectEqual(@as(usize, 5), pc.matchPrefix(&.{ 10, 20, 30, 40, 50, 77 }, true));
+
+    // Engine round-trip with step_hook: turn 1 populates cache, turn 2 hits LCP, turn 3 diverges & evicts.
+    const Hook = struct {
+        fn next(_: *Hy41Engine, _: *PendingReq) anyerror!u32 {
+            return 120_025; // immediate EOS
+        }
+    };
+    eng.step_hook = Hook.next;
+    const be = eng.asBackend();
+
+    _ = try be.enqueue(&.{ 1, 2, 3, 4 }, &.{}, .{ .max_tokens = 2 }, null);
+    try std.testing.expect(try be.step());
+    const d1 = try be.takeDeltas(allocator);
+    defer allocator.free(d1);
+    try std.testing.expectEqual(@as(usize, 0), d1[0].cached_prompt_tokens);
+
+    _ = try be.enqueue(&.{ 1, 2, 3, 4, 5, 6 }, &.{}, .{ .max_tokens = 2 }, null);
+    try std.testing.expect(try be.step());
+    const d2 = try be.takeDeltas(allocator);
+    defer allocator.free(d2);
+    try std.testing.expectEqual(@as(usize, 4), d2[0].cached_prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 1), be.snapshotMetrics().total_radix_hits);
+    try std.testing.expectEqual(@as(u64, 4), be.snapshotMetrics().total_prefill_tokens_saved);
+    try std.testing.expectEqual(@as(u64, 6), be.snapshotMetrics().total_prefill_tokens_computed); // 4 + (6 - 4)
+
+    _ = try be.enqueue(&.{ 9, 8, 7 }, &.{}, .{ .max_tokens = 2 }, null);
+    try std.testing.expect(try be.step());
+    const d3 = try be.takeDeltas(allocator);
+    defer allocator.free(d3);
+    try std.testing.expectEqual(@as(usize, 0), d3[0].cached_prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 1), be.snapshotMetrics().total_radix_evictions);
+
+    be.clearRadixCache();
+    try std.testing.expectEqual(@as(usize, 0), eng.prefix_cache.cachedLen());
+    try std.testing.expectEqual(@as(u64, 2), be.snapshotMetrics().total_radix_evictions);
 }
