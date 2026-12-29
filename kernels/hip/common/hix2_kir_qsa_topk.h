@@ -1,13 +1,17 @@
 #pragma once
-// HIX2-KIR Megakernel-Friendly Uint16 Radix Top-K Select & Half-Wave Helpers.
+// HIX2-KIR Megakernel-Friendly Exact-FP32 (Order-Preserving uint32) Radix Top-K
+// Select & Half-Wave Helpers.
 //
 // Zero static __shared__ allocations: all scratch lives in the caller-supplied
-// KirQsaTopkU16Lds struct (16 KiB union — fits inside MegaSmem's existing 26 KiB
-// union with zero LDS growth).
+// KirQsaTopkU32LdsT<MsbBits, CandCap> struct (16 KiB union for <11, 2048>,
+// fitting inside MegaSmem's existing 26 KiB union with zero LDS growth;
+// <10, 1024> fits inside 8.3 KiB for MTP megakernel's <=16 KiB static LDS budget).
 //
-// Replaces scalar 32-bit multi-pass hix2_radix_topk_compact_u32_256 (10 passes
-// over 256 KiB at 256K ctx) with 2 vectorized uint4 passes over 128 KiB using
-// direct LDS histogram atomics and single-barrier atomic scatter.
+// Replaces scalar multi-pass hix2_radix_topk_compact_u32_256 (10 passes over
+// 256 KiB at 256K ctx) with 2 vectorized uint4 passes using direct LDS
+// histogram atomics, exact 31-bit non-negative IEEE FP32 precision, strictly
+// O(cand0_tot) deterministic lowest-index tie-breaking, and parallel LDS bitonic
+// ascending output ordering.
 
 #include "hix2_common.h"
 #include "hix2_kir_math.h"
@@ -15,15 +19,17 @@
 
 namespace hix2_kir {
 
-static constexpr uint32_t kKirQsaTopkCandCap = 2048u;
-
-struct KirQsaTopkU16Lds {
+template <uint32_t MsbBits = 11u, uint32_t CandCap = 2048u>
+struct KirQsaTopkU32LdsT {
+    static constexpr uint32_t kNumBuckets = 1u << MsbBits;
+    static constexpr uint32_t kLowBits = 31u - MsbBits;
+    static constexpr uint32_t kLowMask = (1u << kLowBits) - 1u;
     union {
-        uint32_t s_hist_p1[2][2048];  // 16 KiB
+        uint32_t s_hist_p1[2][kNumBuckets];  // 16 KiB (MsbBits=11) or 8 KiB (MsbBits=10)
         struct {
             uint32_t s_hist_lds[2][16];
-            uint32_t s_cand_idx[kKirQsaTopkCandCap];   // 8 KiB
-            uint16_t s_cand_key[kKirQsaTopkCandCap];   // 4 KiB
+            uint32_t s_cand_idx[CandCap];    // 8 KiB (2048) or 4 KiB (1024)
+            uint32_t s_cand_key[CandCap];    // 8 KiB (2048) or 4 KiB (1024)
         } lds;
     } u;
     uint32_t s_bkt0;
@@ -37,6 +43,9 @@ struct KirQsaTopkU16Lds {
     uint32_t s_eq_c_cnt;
     uint32_t s_wave_scan2[2][8];
 };
+
+using KirQsaTopkU32Lds = KirQsaTopkU32LdsT<11u, 2048u>;
+using KirQsaTopkU32LdsSmall = KirQsaTopkU32LdsT<10u, 1024u>;
 
 __device__ __forceinline__ float kir_qsa_half_wave_sum_f32(float v) {
 #if defined(HIX2_RDNA)
@@ -62,9 +71,8 @@ __device__ __forceinline__ float kir_qsa_dot4_h2_u4(uint4 qv, uint4 kv) {
     return kir_dot2_f16(qv.w, kv.w, d);
 }
 
-__device__ __forceinline__ uint16_t kir_qsa_nonneg_f32_to_u16(float v) {
-    const float c = (v > 0.0f) ? ((v > 65504.0f) ? 65504.0f : v) : 0.0f;
-    return hix2_f2h_bits(c);
+__device__ __forceinline__ uint32_t kir_qsa_nonneg_f32_to_u32(float v) {
+    return hix2_nonneg_f32_to_u32(v);
 }
 
 __device__ __forceinline__ void kir_qsa_topk_lds_barrier() {
@@ -113,61 +121,23 @@ __device__ __forceinline__ void kir_qsa_topk_sort_u32_asc_256(
     }
 }
 
-__device__ __forceinline__ void kir_qsa_topk_exc_scan_pair_256(
-    uint32_t v0,
-    uint32_t v1,
-    uint32_t tid,
-    uint32_t (&s_wave_scratch)[2][8],
-    uint32_t& exc0,
-    uint32_t& exc1,
-    uint32_t* tot0_out,
-    uint32_t* tot1_out) {
-    const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
-    uint32_t w0 = v0;
-    uint32_t w1 = v1;
-    #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t u0 = static_cast<uint32_t>(__shfl_up(static_cast<int>(w0), off, HIX2_WAVE_SIZE));
-        const uint32_t u1 = static_cast<uint32_t>(__shfl_up(static_cast<int>(w1), off, HIX2_WAVE_SIZE));
-        if (lane >= static_cast<uint32_t>(off)) {
-            w0 += u0;
-            w1 += u1;
-        }
-    }
-    if (lane == 31u) {
-        s_wave_scratch[0][wave] = w0;
-        s_wave_scratch[1][wave] = w1;
-    }
-    kir_qsa_topk_lds_barrier();
-    uint32_t base0 = 0u, tot0 = 0u;
-    uint32_t base1 = 0u, tot1 = 0u;
-    #pragma unroll
-    for (uint32_t w = 0u; w < 8u; ++w) {
-        const uint32_t wt0 = s_wave_scratch[0][w];
-        const uint32_t wt1 = s_wave_scratch[1][w];
-        if (w < wave) {
-            base0 += wt0;
-            base1 += wt1;
-        }
-        tot0 += wt0;
-        tot1 += wt1;
-    }
-    kir_qsa_topk_lds_barrier();
-    if (tot0_out != nullptr) *tot0_out = tot0;
-    if (tot1_out != nullptr) *tot1_out = tot1;
-    exc0 = base0 + w0 - v0;
-    exc1 = base1 + w1 - v1;
-}
-
-__device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
-    G_CPTR(uint16_t) scores_u16,
+template <uint32_t MsbBits = 11u, uint32_t CandCap = 2048u>
+__device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
+    G_CPTR(uint32_t) scores_u32,
     uint32_t n_vis,
     uint32_t max_sel,
     uint32_t tid,
     G_PTR(uint32_t) sel_blocks,
     G_PTR(uint32_t) sel_counts,
-    KirQsaTopkU16Lds& s) {
+    KirQsaTopkU32LdsT<MsbBits, CandCap>& s) {
+    constexpr uint32_t kNumBuckets = KirQsaTopkU32LdsT<MsbBits, CandCap>::kNumBuckets;
+    constexpr uint32_t kBktMask = kNumBuckets - 1u;
+    constexpr uint32_t kLowBits = KirQsaTopkU32LdsT<MsbBits, CandCap>::kLowBits;
+    constexpr uint32_t kLowMask = KirQsaTopkU32LdsT<MsbBits, CandCap>::kLowMask;
+    constexpr uint32_t kGrpPerTid = kNumBuckets / 256u;
+    static_assert(MsbBits == 10u || MsbBits == 11u, "MsbBits must be 10 or 11");
+    constexpr int kTopLowShift = static_cast<int>(((kLowBits - 1u) / 4u) * 4u);
+
     if (max_sel == 0u) {
         if (tid == 0u) sel_counts[0] = 0u;
         return;
@@ -181,29 +151,25 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
     }
 
     const uint32_t w_half = tid >> 7;
-    const uint32_t align_u16 = static_cast<uint32_t>((reinterpret_cast<uint64_t>(scores_u16) >> 1) & 7ull);
-    const uint32_t head_raw = (8u - align_u16) & 7u;
+    const uint32_t align_u32 = static_cast<uint32_t>((reinterpret_cast<uint64_t>(scores_u32) >> 2) & 3ull);
+    const uint32_t head_raw = (4u - align_u32) & 3u;
     const uint32_t lead = (head_raw < n_vis) ? head_raw : n_vis;
-    const uint32_t n_vec8 = (n_vis - lead) >> 3;
-    const uint32_t tail0 = lead + (n_vec8 << 3);
-    const uint32_t n_vec_full2 = n_vec8 & ~511u;
-    const uint32_t n_vec_round = (n_vec8 + 255u) & ~255u;
-    G_CPTR(uint4) scores_v4 = reinterpret_cast<G_CPTR(uint4)>(scores_u16 + lead);
+    const uint32_t n_vec4 = (n_vis - lead) >> 2;
+    const uint32_t tail0 = lead + (n_vec4 << 2);
+    const uint32_t n_vec_full2 = n_vec4 & ~511u;
+    const uint32_t n_vec_round = (n_vec4 + 255u) & ~255u;
+    G_CPTR(uint4) scores_v4 = reinterpret_cast<G_CPTR(uint4)>(scores_u32 + lead);
 
     auto hist_p1_full = [&](uint4 v) __attribute__((always_inline)) {
         uint32_t* h = s.u.s_hist_p1[w_half];
-        atomicAdd(&h[(v.x >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.x >> 20) & 2047u], 1u);
-        atomicAdd(&h[(v.y >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.y >> 20) & 2047u], 1u);
-        atomicAdd(&h[(v.z >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.z >> 20) & 2047u], 1u);
-        atomicAdd(&h[(v.w >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.w >> 20) & 2047u], 1u);
+        atomicAdd(&h[(v.x >> kLowBits) & kBktMask], 1u);
+        atomicAdd(&h[(v.y >> kLowBits) & kBktMask], 1u);
+        atomicAdd(&h[(v.z >> kLowBits) & kBktMask], 1u);
+        atomicAdd(&h[(v.w >> kLowBits) & kBktMask], 1u);
     };
 
-    for (uint32_t b = tid; b < 4096u; b += 256u) {
-        s.u.s_hist_p1[b >> 11][b & 2047u] = 0u;
+    for (uint32_t b = tid; b < (kNumBuckets * 2u); b += 256u) {
+        s.u.s_hist_p1[b >> MsbBits][b & kBktMask] = 0u;
     }
     if (tid == 0u) {
         s.s_gt_cnt = 0u;
@@ -214,8 +180,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
     kir_qsa_topk_lds_barrier();
 
     if (tid < lead) {
-        const uint32_t k = static_cast<uint32_t>(scores_u16[tid]);
-        atomicAdd(&s.u.s_hist_p1[w_half][(k >> 4) & 2047u], 1u);
+        atomicAdd(&s.u.s_hist_p1[w_half][(scores_u32[tid] >> kLowBits) & kBktMask], 1u);
     }
     for (uint32_t vi = tid; vi < n_vec_full2; vi += 512u) {
         const uint4 v0 = scores_v4[vi];
@@ -224,18 +189,17 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
         hist_p1_full(v1);
     }
     for (uint32_t vi = n_vec_full2 + tid; vi < n_vec_round; vi += 256u) {
-        if (vi < n_vec8) hist_p1_full(scores_v4[vi]);
+        if (vi < n_vec4) hist_p1_full(scores_v4[vi]);
     }
     if (tail0 + tid < n_vis) {
-        const uint32_t k = static_cast<uint32_t>(scores_u16[tail0 + tid]);
-        atomicAdd(&s.u.s_hist_p1[w_half][(k >> 4) & 2047u], 1u);
+        atomicAdd(&s.u.s_hist_p1[w_half][(scores_u32[tail0 + tid] >> kLowBits) & kBktMask], 1u);
     }
     kir_qsa_topk_lds_barrier();
 
     uint32_t grp_sum = 0u;
     #pragma unroll
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        const uint32_t b = 2047u - (tid * 8u + k);
+    for (uint32_t k = 0u; k < kGrpPerTid; ++k) {
+        const uint32_t b = kBktMask - (tid * kGrpPerTid + k);
         const uint32_t c = s.u.s_hist_p1[0][b] + s.u.s_hist_p1[1][b];
         s.u.s_hist_p1[0][b] = c;
         grp_sum += c;
@@ -244,8 +208,8 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
     if (grp_exc < max_sel && grp_exc + grp_sum >= max_sel) {
         uint32_t cur = grp_exc;
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t b = 2047u - (tid * 8u + k);
+        for (uint32_t k = 0u; k < kGrpPerTid; ++k) {
+            const uint32_t b = kBktMask - (tid * kGrpPerTid + k);
             const uint32_t c = s.u.s_hist_p1[0][b];
             if (cur < max_sel && cur + c >= max_sel) {
                 s.s_bkt0 = b;
@@ -263,118 +227,93 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
     const uint32_t cand0_tot = s.s_cand0_tot;
     const uint32_t rem_k = max_sel - gt0_tot;
 
-    if (cand0_tot == rem_k && max_sel <= kKirQsaTopkCandCap) {
-        auto emit_word_a = [&](uint32_t word, uint32_t bi_base) __attribute__((always_inline)) {
-            if (((word & 0xFFFFu) >> 4) >= bkt0) sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi_base;
-            if ((word >> 20) >= bkt0) sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi_base + 1u;
+    if (cand0_tot == rem_k && max_sel <= CandCap) {
+        auto emit_a = [&](uint32_t k, uint32_t bi) __attribute__((always_inline)) {
+            if ((k >> kLowBits) >= bkt0) sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi;
         };
-        if (tid < lead && (static_cast<uint32_t>(scores_u16[tid]) >> 4) >= bkt0) {
-            sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = tid;
-        }
-        for (uint32_t vi = tid; vi < n_vec8; vi += 256u) {
+        if (tid < lead) emit_a(scores_u32[tid], tid);
+        for (uint32_t vi = tid; vi < n_vec4; vi += 256u) {
             const uint4 v = scores_v4[vi];
-            const uint32_t bi = lead + (vi << 3);
-            emit_word_a(v.x, bi + 0u);
-            emit_word_a(v.y, bi + 2u);
-            emit_word_a(v.z, bi + 4u);
-            emit_word_a(v.w, bi + 6u);
+            const uint32_t bi = lead + (vi << 2);
+            emit_a(v.x, bi + 0u);
+            emit_a(v.y, bi + 1u);
+            emit_a(v.z, bi + 2u);
+            emit_a(v.w, bi + 3u);
         }
-        if (tail0 + tid < n_vis && (static_cast<uint32_t>(scores_u16[tail0 + tid]) >> 4) >= bkt0) {
-            sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = tail0 + tid;
-        }
-        kir_qsa_topk_sort_u32_asc_256(sel_blocks, max_sel, tid, s.u.lds.s_cand_idx, kKirQsaTopkCandCap);
+        if (tail0 + tid < n_vis) emit_a(scores_u32[tail0 + tid], tail0 + tid);
+        kir_qsa_topk_sort_u32_asc_256(sel_blocks, max_sel, tid, s.u.lds.s_cand_idx, CandCap);
         if (tid == 0u) sel_counts[0] = max_sel;
         return;
     }
 
-    if (cand0_tot <= kKirQsaTopkCandCap && max_sel <= kKirQsaTopkCandCap) {
-        auto gather_word_b = [&](uint32_t word, uint32_t bi_base) __attribute__((always_inline)) {
-            const uint32_t k0 = word & 0xFFFFu;
-            const uint32_t h0 = k0 >> 4;
-            if (h0 > bkt0) {
-                sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi_base;
-            } else if (h0 == bkt0) {
+    if (cand0_tot <= CandCap && max_sel <= CandCap) {
+        auto gather_b = [&](uint32_t k, uint32_t bi) __attribute__((always_inline)) {
+            const uint32_t hi = k >> kLowBits;
+            if (hi > bkt0) {
+                sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi;
+            } else if (hi == bkt0) {
                 const uint32_t cp = atomicAdd(&s.s_cand_cnt, 1u);
-                s.u.lds.s_cand_idx[cp] = bi_base;
-                s.u.lds.s_cand_key[cp] = static_cast<uint16_t>(k0 & 15u);
-            }
-            const uint32_t k1 = word >> 16;
-            const uint32_t h1 = k1 >> 4;
-            if (h1 > bkt0) {
-                sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi_base + 1u;
-            } else if (h1 == bkt0) {
-                const uint32_t cp = atomicAdd(&s.s_cand_cnt, 1u);
-                s.u.lds.s_cand_idx[cp] = bi_base + 1u;
-                s.u.lds.s_cand_key[cp] = static_cast<uint16_t>(k1 & 15u);
+                s.u.lds.s_cand_idx[cp] = bi;
+                s.u.lds.s_cand_key[cp] = k & kLowMask;
             }
         };
-        if (tid < lead) {
-            const uint32_t kv = static_cast<uint32_t>(scores_u16[tid]);
-            const uint32_t hi = kv >> 4;
-            if (hi > bkt0) sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = tid;
-            else if (hi == bkt0) {
-                const uint32_t cp = atomicAdd(&s.s_cand_cnt, 1u);
-                s.u.lds.s_cand_idx[cp] = tid;
-                s.u.lds.s_cand_key[cp] = static_cast<uint16_t>(kv & 15u);
-            }
-        }
-        for (uint32_t vi = tid; vi < n_vec8; vi += 256u) {
+        if (tid < lead) gather_b(scores_u32[tid], tid);
+        for (uint32_t vi = tid; vi < n_vec4; vi += 256u) {
             const uint4 v = scores_v4[vi];
-            const uint32_t bi = lead + (vi << 3);
-            gather_word_b(v.x, bi + 0u);
-            gather_word_b(v.y, bi + 2u);
-            gather_word_b(v.z, bi + 4u);
-            gather_word_b(v.w, bi + 6u);
+            const uint32_t bi = lead + (vi << 2);
+            gather_b(v.x, bi + 0u);
+            gather_b(v.y, bi + 1u);
+            gather_b(v.z, bi + 2u);
+            gather_b(v.w, bi + 3u);
         }
-        if (tail0 + tid < n_vis) {
-            const uint32_t idx = tail0 + tid;
-            const uint32_t kv = static_cast<uint32_t>(scores_u16[idx]);
-            const uint32_t hi = kv >> 4;
-            if (hi > bkt0) sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = idx;
-            else if (hi == bkt0) {
-                const uint32_t cp = atomicAdd(&s.s_cand_cnt, 1u);
-                s.u.lds.s_cand_idx[cp] = idx;
-                s.u.lds.s_cand_key[cp] = static_cast<uint16_t>(kv & 15u);
+        if (tail0 + tid < n_vis) gather_b(scores_u32[tail0 + tid], tail0 + tid);
+        kir_qsa_topk_lds_barrier();
+
+        // Exact remaining FP32 mantissa bits via 4-bit MSB radix passes in LDS
+        // (zero precision loss vs uint32_t oracle, strictly O(cand0_tot)).
+        uint32_t prefix = 0u;
+        uint32_t rem = rem_k;
+        uint32_t eq_tot = 0u;
+        for (int shift = kTopLowShift; shift >= 0; shift -= 4) {
+            if (tid < 16u) {
+                s.u.lds.s_hist_lds[0][tid] = 0u;
+                s.u.lds.s_hist_lds[1][tid] = 0u;
             }
-        }
-        kir_qsa_topk_lds_barrier();
-
-        if (tid < 16u) {
-            s.u.lds.s_hist_lds[0][tid] = 0u;
-            s.u.lds.s_hist_lds[1][tid] = 0u;
-        }
-        kir_qsa_topk_lds_barrier();
-
-        for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-            atomicAdd(&s.u.lds.s_hist_lds[w_half][s.u.lds.s_cand_key[j] & 15u], 1u);
-        }
-        kir_qsa_topk_lds_barrier();
-
-        if (tid == 0u) {
-            uint32_t cur = 0u;
-            uint32_t thr4 = 0u;
-            uint32_t need = 0u;
-            for (int b = 15; b >= 0; --b) {
-                const uint32_t c = s.u.lds.s_hist_lds[0][b] + s.u.lds.s_hist_lds[1][b];
-                if (cur < rem_k && cur + c >= rem_k) {
-                    thr4 = static_cast<uint32_t>(b);
-                    need = rem_k - cur;
-                    break;
+            kir_qsa_topk_lds_barrier();
+            for (uint32_t j = tid; j < cand0_tot; j += 256u) {
+                const uint32_t ck = s.u.lds.s_cand_key[j];
+                if (shift == kTopLowShift || (ck >> (shift + 4)) == prefix) {
+                    atomicAdd(&s.u.lds.s_hist_lds[w_half][(ck >> shift) & 15u], 1u);
                 }
-                cur += c;
             }
-            s.s_thresh = thr4;
-            s.s_prefix_ok = need;
+            kir_qsa_topk_lds_barrier();
+            if (tid == 0u) {
+                uint32_t cur = 0u, pick = 0u, pick_cnt = 0u;
+                for (int b = 15; b >= 0; --b) {
+                    const uint32_t c = s.u.lds.s_hist_lds[0][b] + s.u.lds.s_hist_lds[1][b];
+                    if (cur + c >= rem) {
+                        pick = static_cast<uint32_t>(b);
+                        pick_cnt = c;
+                        rem -= cur;
+                        break;
+                    }
+                    cur += c;
+                }
+                s.s_thresh = pick;
+                s.s_prefix_ok = rem;
+                s.s_gt0_tot = pick_cnt;
+            }
+            kir_qsa_topk_lds_barrier();
+            prefix = (prefix << 4) | s.s_thresh;
+            rem = s.s_prefix_ok;
+            eq_tot = s.s_gt0_tot;
         }
-        kir_qsa_topk_lds_barrier();
-
-        const uint32_t low_thresh = s.s_thresh;
-        const uint32_t need_eq = s.s_prefix_ok;
-        const uint32_t eq_tot = s.u.lds.s_hist_lds[0][low_thresh] + s.u.lds.s_hist_lds[1][low_thresh];
+        const uint32_t low_thresh = prefix;
+        const uint32_t need_eq = rem;
         const uint32_t eq_base = max_sel - need_eq;
         if (eq_tot == need_eq) {
             for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-                const uint32_t ck = static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u;
+                const uint32_t ck = s.u.lds.s_cand_key[j];
                 const uint32_t my_idx = s.u.lds.s_cand_idx[j];
                 if (ck > low_thresh) {
                     sel_blocks[gt0_tot + atomicAdd(&s.s_gt_c_cnt, 1u)] = my_idx;
@@ -383,16 +322,14 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
                 }
             }
         } else {
-            // Emit strictly higher candidates first, then find the exact need_eq-th
-            // smallest block index among tied entries in O(cand0_tot) via 4-bit MSB radix.
             for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-                if ((static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u) > low_thresh) {
+                if (s.u.lds.s_cand_key[j] > low_thresh) {
                     sel_blocks[gt0_tot + atomicAdd(&s.s_gt_c_cnt, 1u)] = s.u.lds.s_cand_idx[j];
                 }
             }
             kir_qsa_topk_lds_barrier();
-            uint32_t prefix = 0u;
-            uint32_t rem = need_eq;
+            uint32_t idx_prefix = 0u;
+            uint32_t idx_rem = need_eq;
             for (int shift = 28; shift >= 0; shift -= 4) {
                 if (tid < 16u) {
                     s.u.lds.s_hist_lds[0][tid] = 0u;
@@ -400,9 +337,9 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
                 }
                 kir_qsa_topk_lds_barrier();
                 for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-                    if ((static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u) == low_thresh) {
+                    if (s.u.lds.s_cand_key[j] == low_thresh) {
                         const uint32_t idx = s.u.lds.s_cand_idx[j];
-                        if (shift == 28 || (idx >> (shift + 4)) == prefix) {
+                        if (shift == 28 || (idx >> (shift + 4)) == idx_prefix) {
                             atomicAdd(&s.u.lds.s_hist_lds[w_half][(idx >> shift) & 15u], 1u);
                         }
                     }
@@ -412,21 +349,23 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
                     uint32_t cur = 0u, pick = 0u;
                     for (uint32_t b = 0u; b < 16u; ++b) {
                         const uint32_t c = s.u.lds.s_hist_lds[0][b] + s.u.lds.s_hist_lds[1][b];
-                        if (cur + c >= rem) {
+                        if (cur + c >= idx_rem) {
                             pick = b;
-                            rem -= cur;
+                            idx_rem -= cur;
                             break;
                         }
                         cur += c;
                     }
                     s.s_thresh = pick;
+                    s.s_prefix_ok = idx_rem;
                 }
                 kir_qsa_topk_lds_barrier();
-                prefix = (prefix << 4) | s.s_thresh;
+                idx_prefix = (idx_prefix << 4) | s.s_thresh;
+                idx_rem = s.s_prefix_ok;
             }
-            const uint32_t idx_thresh = prefix;
+            const uint32_t idx_thresh = idx_prefix;
             for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-                if ((static_cast<uint32_t>(s.u.lds.s_cand_key[j]) & 15u) == low_thresh) {
+                if (s.u.lds.s_cand_key[j] == low_thresh) {
                     const uint32_t my_idx = s.u.lds.s_cand_idx[j];
                     if (my_idx <= idx_thresh) {
                         sel_blocks[eq_base + atomicAdd(&s.s_eq_c_cnt, 1u)] = my_idx;
@@ -434,70 +373,15 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
                 }
             }
         }
-        kir_qsa_topk_sort_u32_asc_256(sel_blocks, max_sel, tid, s.u.lds.s_cand_idx, kKirQsaTopkCandCap);
+        kir_qsa_topk_sort_u32_asc_256(sel_blocks, max_sel, tid, s.u.lds.s_cand_idx, CandCap);
         if (tid == 0u) sel_counts[0] = max_sel;
         return;
     }
 
-    // Fallback (> 2048 candidates in bkt0): exact 16-bucket low-4-bit pass + scan compact.
-    for (uint32_t b = tid; b < 32u; b += 256u) {
-        s.u.s_hist_p1[b >> 4][b & 15u] = 0u;
-    }
-    kir_qsa_topk_lds_barrier();
-
-    auto hist_p2 = [&](uint32_t k) __attribute__((always_inline)) {
-        if ((k >> 4) == bkt0) atomicAdd(&s.u.s_hist_p1[w_half][k & 15u], 1u);
-    };
-    if (tid < lead) hist_p2(static_cast<uint32_t>(scores_u16[tid]));
-    for (uint32_t vi = tid; vi < n_vec8; vi += 256u) {
-        const uint4 v = scores_v4[vi];
-        hist_p2(v.x & 0xFFFFu); hist_p2(v.x >> 16);
-        hist_p2(v.y & 0xFFFFu); hist_p2(v.y >> 16);
-        hist_p2(v.z & 0xFFFFu); hist_p2(v.z >> 16);
-        hist_p2(v.w & 0xFFFFu); hist_p2(v.w >> 16);
-    }
-    if (tail0 + tid < n_vis) hist_p2(static_cast<uint32_t>(scores_u16[tail0 + tid]));
-    kir_qsa_topk_lds_barrier();
-
-    if (tid == 0u) {
-        uint32_t cur = 0u, b4 = 0u, need = 0u;
-        for (int b = 15; b >= 0; --b) {
-            const uint32_t c = s.u.s_hist_p1[0][b] + s.u.s_hist_p1[1][b];
-            if (cur < rem_k && cur + c >= rem_k) {
-                b4 = static_cast<uint32_t>(b);
-                need = rem_k - cur;
-                break;
-            }
-            cur += c;
-        }
-        s.s_thresh = (bkt0 << 4) | b4;
-        s.s_prefix_ok = need;
-    }
-    kir_qsa_topk_lds_barrier();
-
-    const uint32_t thresh = s.s_thresh;
-    const uint32_t need_eq = s.s_prefix_ok;
-    uint32_t local_gt = 0u, local_eq = 0u;
-    for (uint32_t i = tid; i < n_vis; i += 256u) {
-        const uint32_t k = static_cast<uint32_t>(scores_u16[i]);
-        if (k > thresh) ++local_gt;
-        else if (k == thresh) ++local_eq;
-    }
-    uint32_t total_gt = 0u, total_eq = 0u, gt_pos = 0u, eq_pos = 0u;
-    kir_qsa_topk_exc_scan_pair_256(local_gt, local_eq, tid, s.s_wave_scan2, gt_pos, eq_pos, &total_gt, &total_eq);
-    const uint32_t eq_limit = total_gt + need_eq;
-    eq_pos += total_gt;
-    if (tid == 0u) {
-        sel_counts[0] = (total_gt + total_eq < max_sel) ? (total_gt + total_eq) : max_sel;
-    }
-    for (uint32_t i = tid; i < n_vis; i += 256u) {
-        const uint32_t k = static_cast<uint32_t>(scores_u16[i]);
-        if (k > thresh) {
-            if (gt_pos < max_sel) sel_blocks[gt_pos++] = i;
-        } else if (k == thresh) {
-            if (eq_pos < eq_limit) sel_blocks[eq_pos++] = i;
-        }
-    }
+    // Exact FP32 fallback (> CandCap candidates in bkt0 or max_sel > CandCap).
+    hix2_radix_topk_compact_u32_256(
+        scores_u32, n_vis, max_sel, tid, sel_blocks, sel_counts,
+        s.u.s_hist_p1[0], &s.s_prefix_ok, &s.s_thresh, &s.s_gt_cnt);
 }
 
 } // namespace hix2_kir
