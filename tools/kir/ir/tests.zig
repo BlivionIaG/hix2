@@ -952,6 +952,31 @@ test "standalone HIP export is self-contained, deterministic, and matches defaul
     const def_idx = std.mem.indexOf(u8, def_a, marker_def) orelse return error.TestUnexpectedResult;
     const sa_idx = std.mem.indexOf(u8, sa_a, marker_def) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(def_a[def_idx..], sa_a[sa_idx..]);
+
+    // Default target_arch is gfx1030 (128 MB MALL); zero-MALL targets (e.g. gfx1150, gfx1011)
+    // emit 0u so has_mall() evaluates to false and loads use the ordinary-load fallback.
+    try std.testing.expect(std.mem.indexOf(u8, sa_a, "inline constexpr TargetArch kTargetArch{32u, 65536u, 128u};") != null);
+
+    const sa_1150 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1150 }, allocator);
+    defer allocator.free(sa_1150);
+    try std.testing.expect(!emit_hip.TargetArch.gfx1150.hasMall());
+    try std.testing.expect(std.mem.indexOf(u8, sa_1150, "target=gfx1150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_1150, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u};") != null);
+    if (containsAny(sa_1150, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in standalone gfx1150 HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+
+    const sa_1011 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1011 }, allocator);
+    defer allocator.free(sa_1011);
+    try std.testing.expect(!emit_hip.TargetArch.gfx1011.hasMall());
+    try std.testing.expect(std.mem.indexOf(u8, sa_1011, "target=gfx1011") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sa_1011, "inline constexpr TargetArch kTargetArch{32u, 65536u, 0u};") != null);
+
+    const sa_1100 = try emit_hip.emitModuleWithOptions(&kernels, .{ .standalone = true, .target_arch = .gfx1100 }, allocator);
+    defer allocator.free(sa_1100);
+    try std.testing.expect(emit_hip.TargetArch.gfx1100.hasMall());
+    try std.testing.expect(std.mem.indexOf(u8, sa_1100, "inline constexpr TargetArch kTargetArch{32u, 65536u, 96u};") != null);
 }
 
 test "emission works cleanly as CLI-free library (optional dump via KIR_IR_DUMP_DIR)" {
