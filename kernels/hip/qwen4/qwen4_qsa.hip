@@ -420,7 +420,7 @@ void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
     G_CPTR(float) acc_base = reinterpret_cast<G_CPTR(float)>(args.partial_acc_va) + base_hs * 256u;
     const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
 
-    if (S <= 64u && ((args.partial_acc_va | args.gate_va | args.out_va) & 15ull) == 0ull) {
+    if (S >= 8u && S <= 64u && ((args.partial_acc_va | args.gate_va | args.out_va) & 15ull) == 0ull) {
         __shared__ float s_w[64];
         __shared__ f32x4 s_acc[64];
         __shared__ float s_tot_l;
