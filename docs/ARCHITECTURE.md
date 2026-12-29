@@ -71,7 +71,7 @@ All execution paths submit work through the `DeviceHAL` interface in `src/hal/ha
 | HIP Thin (`--backend hip`) | `dlopen("libamdhip64.so")` on glibc | Profiler/debugger compatibility only (`rocprofv3` / `rocgdb`); not a production serving backend and omitted from static musl/distroless builds. |
 | CPU SIMD (`--backend cpu`) | Linux and macOS hosts | GPU-free serving, tests, and benchmarks with separate AVX2, AVX-512, and NEON entry points. |
 
-Several foundation modules, including the `XGrammar-2` mask engine, `LeanAttention` Stream-K scheduler, `nvme_pager` direct-storage path, shared `DiT`/`ACE-Music` scaffolding, `minimax_h3` video DiT, `hw_encode`, and `EXLR8 v5`, exist as library-only modules outside the serving CLI. The serving boundary is the DeviceHAL and model engine interfaces described above.
+Additional generators use the same HAL boundary: `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations`, while `minimax_h3` video generation with `hw_encode` runs through `hix2 video`.
 
 ## 3. Memory, weights, and caches
 
