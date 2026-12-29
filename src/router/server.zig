@@ -642,7 +642,14 @@ fn readFullHttpRequestWithBudget(
             const rem: u32 = @intCast(@min(deadline_ms - now, @as(u64, std.math.maxInt(u32))));
             setSocketReadTimeout(stream, @max(@as(u32, 1), rem));
         }
-        const n = try readStreamSome(stream, io, &tmp);
+        const n = readStreamSome(stream, io, &tmp) catch |err| {
+            if (std.mem.eql(u8, @errorName(err), "WouldBlock") or
+                std.mem.eql(u8, @errorName(err), "Timeout"))
+            {
+                return error.RequestReadTimeout;
+            }
+            return err;
+        };
         if (n == 0) return error.UnexpectedEof;
         if (parsed_opt) |pr| {
             if (pr.chunked) {
