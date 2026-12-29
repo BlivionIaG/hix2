@@ -669,10 +669,12 @@ pub const FullDuplexPair = struct {
         const idx = dir.index();
         const ring = self.rings[idx];
         const lane = &self.lanes[idx];
+        self.accountActiveCycles(hooks);
         if (lane.reclaim(ring) > 0 or lane.in_flight < self.max_inflight) return;
 
         const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
         while (lane.in_flight >= self.max_inflight) {
+            self.accountActiveCycles(hooks);
             _ = lane.reclaim(ring);
             if (lane.in_flight < self.max_inflight) return;
             if (hooks.isFaulted) |fault_fn| {
@@ -840,6 +842,7 @@ pub const FullDuplexPair = struct {
 
         const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
         while (true) {
+            self.accountActiveCycles(hooks);
             _ = lane.reclaim(ring);
             if (ticket <= lane.retired_ticket) return;
             if (hooks.isFaulted) |fault_fn| {
@@ -1832,4 +1835,62 @@ test "FullDuplexPair tracks overlapped SDMA0/SDMA1 telemetry counters" {
     try std.testing.expectEqual(@as(u64, 4096), tel.overlapped_bytes_total);
     try std.testing.expect(tel.overlap_cycles_ns > 0);
     try std.testing.expectEqual(@as(u32, 500_000), tel.overlapRatioPpm());
+}
+
+test "FullDuplexPair samples active and overlap cycles in waitTicket before retiring tickets" {
+    var d2h_buf: [256]u32 = @splat(0);
+    var h2d_buf: [256]u32 = @splat(0);
+    var d2h_rptr: u64 = 0;
+    var d2h_wptr: u64 = 0;
+    var d2h_db: u64 = 0;
+    var h2d_rptr: u64 = 0;
+    var h2d_wptr: u64 = 0;
+    var h2d_db: u64 = 0;
+    var d2h_ring = RingState.init(&d2h_buf, &d2h_rptr, &d2h_wptr, &d2h_db, null, 0);
+    var h2d_ring = RingState.init(&h2d_buf, &h2d_rptr, &h2d_wptr, &h2d_db, null, 0);
+    var pair = try FullDuplexPair.init(&d2h_ring, &h2d_ring, 4);
+
+    var d2h_sig: i64 = 0;
+    var h2d_sig: i64 = 0;
+    const seg_d2h = [_]hal.SdmaCopySeg{.{ .dst_va = 0x1000, .src_va = 0x8000, .nbytes = 4096 }};
+    const seg_h2d = [_]hal.SdmaCopySeg{.{ .dst_va = 0x9000, .src_va = 0x2000, .nbytes = 4096 }};
+
+    // Submit both directions at t = 0 (without clock hooks so zero cycles recorded yet).
+    const r = pair.submitPair(
+        .{ .segs = &seg_d2h, .done_sig_va = 0x7008, .done_sig_ptr = &d2h_sig },
+        .{ .segs = &seg_h2d, .done_sig_va = 0x7108, .done_sig_ptr = &h2d_sig },
+        .{},
+    );
+    try std.testing.expect(r.d2h_ticket != null and r.h2d_ticket != null);
+    try std.testing.expectEqual(@as(u64, 0), pair.telemetrySnapshot().overlap_cycles_ns);
+
+    const WaitClock = struct {
+        t: i128 = 1000,
+        d2h_sig: *i64,
+        h2d_sig: *i64,
+        naps: u32 = 0,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            return self.t;
+        }
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.naps += 1;
+            self.t += 5000;
+            if (self.naps >= 1) @atomicStore(i64, self.d2h_sig, 0, .release);
+            if (self.naps >= 2) @atomicStore(i64, self.h2d_sig, 0, .release);
+        }
+    };
+    var clk = WaitClock{ .d2h_sig = &d2h_sig, .h2d_sig = &h2d_sig };
+    const hooks = WaitHooks{ .ctx = &clk, .nowNs = WaitClock.now, .nap = WaitClock.nap };
+
+    // Both lanes remain active across t=1000..6000 before D2H retires; H2D continues to t=11000.
+    try pair.waitTicket(.d2h, r.d2h_ticket.?, hooks);
+    try pair.waitTicket(.h2d, r.h2d_ticket.?, hooks);
+
+    const tel = pair.telemetrySnapshot();
+    try std.testing.expectEqual(@as(u64, 5000), tel.d2h_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 10_000), tel.h2d_active_cycles_ns);
+    try std.testing.expectEqual(@as(u64, 5000), tel.overlap_cycles_ns);
 }

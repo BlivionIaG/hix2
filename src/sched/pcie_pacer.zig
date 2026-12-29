@@ -385,6 +385,23 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             UnknownPeer,
         };
 
+        const CoalesceSeenKey = struct {
+            peer_id: u32 = 0,
+            lane: SdmaLane = .bulk,
+            direction: Direction = .h2d,
+            nbytes: u64 = 0,
+            request_id: u64 = 0,
+
+            fn eql(a: @This(), b: @This()) bool {
+                return a.peer_id == b.peer_id and
+                    a.lane == b.lane and
+                    a.direction == b.direction and
+                    a.nbytes == b.nbytes and
+                    a.request_id == b.request_id;
+            }
+        };
+        const MAX_COALESCE_TRACKED: usize = 32;
+
         const SwitchEntry = struct {
             key: BucketKey = .{ .switch_id = 0 },
             buckets: [2]TokenBucket = .{ .{}, .{} },
@@ -396,6 +413,8 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             last_balanced_lane: SdmaLane = .prefetch,
             coalesce_start_ns: ?u64 = null,
             coalesce_accum_bytes: u64 = 0,
+            coalesce_seen: [MAX_COALESCE_TRACKED]CoalesceSeenKey = @splat(.{}),
+            coalesce_seen_len: usize = 0,
             stats: SwitchStats = .{},
         };
 
@@ -563,28 +582,53 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             return lane == u;
         }
 
-        fn checkCoalesceWindow(self: *const Self, sw: *SwitchEntry, nbytes: u64, now_ns: u64) u64 {
-            if (self.cfg.coalesce_window_ns == 0 or self.cfg.coalesce_min_bytes == 0) return 0;
-            if (nbytes >= self.cfg.coalesce_min_bytes) {
-                sw.coalesce_start_ns = null;
-                sw.coalesce_accum_bytes = 0;
-                sw.stats.coalesced_flushes +|= 1;
+        fn resetCoalesceWindow(sw: *SwitchEntry) void {
+            sw.coalesce_start_ns = null;
+            sw.coalesce_accum_bytes = 0;
+            sw.coalesce_seen_len = 0;
+            sw.stats.coalesced_flushes +|= 1;
+        }
+
+        fn seenCoalesceKey(sw: *const SwitchEntry, key: CoalesceSeenKey) bool {
+            for (sw.coalesce_seen[0..sw.coalesce_seen_len]) |existing| {
+                if (existing.eql(key)) return true;
+            }
+            return false;
+        }
+
+        fn trackCoalesceKey(sw: *SwitchEntry, key: CoalesceSeenKey) bool {
+            if (seenCoalesceKey(sw, key)) return false;
+            if (sw.coalesce_seen_len < MAX_COALESCE_TRACKED) {
+                sw.coalesce_seen[sw.coalesce_seen_len] = key;
+                sw.coalesce_seen_len += 1;
+            }
+            return true;
+        }
+
+        fn checkCoalesceWindow(self: *const Self, sw: *SwitchEntry, req_key: CoalesceSeenKey, now_ns: u64) u64 {
+            if (self.cfg.coalesce_window_ns == 0) return 0;
+            const min_bytes = self.cfg.coalesce_min_bytes;
+            if (min_bytes > 0 and req_key.nbytes >= min_bytes) {
+                resetCoalesceWindow(sw);
                 return 0;
             }
             const t0 = sw.coalesce_start_ns orelse {
                 sw.coalesce_start_ns = now_ns;
-                sw.coalesce_accum_bytes = nbytes;
+                sw.coalesce_seen_len = 0;
+                _ = trackCoalesceKey(sw, req_key);
+                sw.coalesce_accum_bytes = req_key.nbytes;
                 return self.cfg.coalesce_window_ns;
             };
-            const accum = sw.coalesce_accum_bytes +| nbytes;
+            const is_new = trackCoalesceKey(sw, req_key);
+            if (is_new) {
+                sw.coalesce_accum_bytes +|= req_key.nbytes;
+            }
             const elapsed: u64 = if (now_ns > t0) now_ns - t0 else 0;
-            if (accum >= self.cfg.coalesce_min_bytes or elapsed >= self.cfg.coalesce_window_ns) {
-                sw.coalesce_start_ns = null;
-                sw.coalesce_accum_bytes = 0;
-                sw.stats.coalesced_flushes +|= 1;
+            const hit_bytes = min_bytes > 0 and sw.coalesce_accum_bytes >= min_bytes;
+            if (hit_bytes or elapsed >= self.cfg.coalesce_window_ns) {
+                resetCoalesceWindow(sw);
                 return 0;
             }
-            sw.coalesce_accum_bytes = accum;
             return self.cfg.coalesce_window_ns - elapsed;
         }
 
@@ -626,6 +670,22 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
             now_ns: u64,
             other_lane_waiting: bool,
         ) Error!AcquireDecision {
+            return self.tryAcquireWithId(peer_id, lane, direction, nbytes, now_ns, other_lane_waiting, 0);
+        }
+
+        /// Identical to `tryAcquire` but accepts an explicit `request_id` so two
+        /// distinct equal-sized transfers from the same peer count separately in
+        /// the coalescing window while retries of the same ID count only once.
+        pub fn tryAcquireWithId(
+            self: *Self,
+            peer_id: u32,
+            lane: SdmaLane,
+            direction: Direction,
+            nbytes: u64,
+            now_ns: u64,
+            other_lane_waiting: bool,
+            request_id: u64,
+        ) Error!AcquireDecision {
             const sw_idx = self.findSwitchForPeer(peer_id) orelse return error.UnknownPeer;
             const sw = &self.switches[sw_idx];
             const b_idx = self.dirSlot(direction);
@@ -664,8 +724,15 @@ pub fn PciePacerType(comptime max_switches: usize, comptime max_peers: usize) ty
                 }
             }
 
-            if (urgent and self.cfg.coalesce_window_ns > 0 and self.cfg.coalesce_min_bytes > 0) {
-                const coal_wait = self.checkCoalesceWindow(sw, nbytes, now_ns);
+            if (urgent and self.cfg.coalesce_window_ns > 0) {
+                const req_key = CoalesceSeenKey{
+                    .peer_id = peer_id,
+                    .lane = lane,
+                    .direction = direction,
+                    .nbytes = nbytes,
+                    .request_id = request_id,
+                };
+                const coal_wait = self.checkCoalesceWindow(sw, req_key, now_ns);
                 if (coal_wait > 0) {
                     sw.stats.waits_coalesce +|= 1;
                     return .{ .wait = .{
@@ -1105,20 +1172,56 @@ test "PciePacer AdaOffload socket weight scaling and DMA-Latte coalescing window
     try std.testing.expectEqual(base_r0 / 2, pacer.effectiveRateForSwitch(0).?);
     try std.testing.expectEqual(base_r1, pacer.effectiveRateForSwitch(1).?);
 
-    // Small urgent transfer waits for DMA-Latte coalescing window until bytes or time threshold hits.
+    // Small urgent transfer waits for DMA-Latte coalescing window until distinct bytes or time threshold hits.
     const w1 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 10_000, false);
     try std.testing.expect(w1 == .wait);
     try std.testing.expectEqual(WaitReason.coalescing_window, w1.wait.reason);
     try std.testing.expectEqual(@as(u64, 50_000), w1.wait.wait_ns);
 
-    // Still below min bytes (4K + 4K = 8K < 16K) and elapsed < 50us -> keeps coalescing.
-    const w2 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 20_000, false);
+    // Retrying the exact same queued transfer 4 times MUST NOT double-count bytes or open the window early.
+    for ([_]u64{ 15_000, 20_000, 25_000, 30_000 }) |ts| {
+        const wr = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, ts, false);
+        try std.testing.expect(wr == .wait);
+        try std.testing.expectEqual(WaitReason.coalescing_window, wr.wait.reason);
+        try std.testing.expectEqual(@as(u64, 60_000 - ts), wr.wait.wait_ns);
+    }
+
+    // A second distinct 4 KiB transfer (request_id=2) brings total to 8 KiB (< 16 KiB) -> still waiting.
+    const w2 = try pacer.tryAcquireWithId(0, .prefetch, .h2d, 4096, 32_000, false, 2);
     try std.testing.expect(w2 == .wait);
     try std.testing.expectEqual(WaitReason.coalescing_window, w2.wait.reason);
-    try std.testing.expectEqual(@as(u64, 40_000), w2.wait.wait_ns);
 
-    // Reaching min_bytes (8K + 8K = 16K) flushes immediately.
-    const g1 = try pacer.tryAcquire(0, .prefetch, .h2d, 8192, 25_000, false);
+    // A distinct 8 KiB transfer brings total to 16 KiB -> flushes immediately.
+    const g1 = try pacer.tryAcquire(0, .prefetch, .h2d, 8192, 35_000, false);
     try std.testing.expect(g1 == .granted);
+    try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
+}
+
+test "PciePacer honors time-only coalescing window when coalesce_min_bytes == 0" {
+    const peers = [_]PeerTopoDesc{
+        .{ .peer_id = 0, .pcie_switch_id = 0xCC03, .link_bw_gbs = 20.0 },
+    };
+    var pacer = try PciePacer.init(.{
+        .utilization_pct = 100,
+        .burst_bytes_override = 1024 * 1024,
+        .coalesce_window_ns = 25_000,
+        .coalesce_min_bytes = 0,
+        .initial_now_ns = 0,
+    }, &peers);
+
+    const w0 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 10_000, false);
+    try std.testing.expect(w0 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w0.wait.reason);
+    try std.testing.expectEqual(@as(u64, 25_000), w0.wait.wait_ns);
+
+    // Still inside 25 us window -> stays queued even for larger transfers (no byte threshold).
+    const w1 = try pacer.tryAcquire(0, .prefetch, .h2d, 64 * 1024, 25_000, false);
+    try std.testing.expect(w1 == .wait);
+    try std.testing.expectEqual(WaitReason.coalescing_window, w1.wait.reason);
+    try std.testing.expectEqual(@as(u64, 10_000), w1.wait.wait_ns);
+
+    // Window expires at t = 35_000 -> grants immediately.
+    const g0 = try pacer.tryAcquire(0, .prefetch, .h2d, 4096, 35_000, false);
+    try std.testing.expect(g0 == .granted);
     try std.testing.expectEqual(@as(u64, 1), pacer.snapshotSwitchStats(0).?.coalesced_flushes);
 }

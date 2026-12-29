@@ -150,6 +150,28 @@ pub const ReadCompletion = struct {
     err: ?anyerror = null,
 };
 
+/// Accumulates SSD read energy without losing sub-microjoule fractions across small reads.
+/// Maintains exact numerator remainder modulo `1 MiB` (`frac_rem < 1024 * 1024`).
+pub fn accumulateSsdReadEnergy(
+    mj_est: *u64,
+    uj_rem: *u64,
+    frac_rem: *u64,
+    bytes: u64,
+    uj_per_mib: u64,
+) void {
+    if (bytes == 0) return;
+    const mib: u128 = 1024 * 1024;
+    const num: u128 = @as(u128, bytes) * @as(u128, uj_per_mib) + @as(u128, frac_rem.*);
+    const whole_uj: u128 = num / mib;
+    frac_rem.* = @intCast(num % mib);
+
+    const uj_total: u128 = whole_uj + @as(u128, uj_rem.*);
+    const mj_inc: u128 = uj_total / 1000;
+    uj_rem.* = @intCast(uj_total % 1000);
+    const mj_u64: u64 = if (mj_inc > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(mj_inc);
+    mj_est.* +|= mj_u64;
+}
+
 pub const BackendStats = struct {
     batches_submitted: u64 = 0,
     reqs_submitted: u64 = 0,
@@ -163,18 +185,21 @@ pub const BackendStats = struct {
     ssd_read_energy_mj_est: u64 = 0,
     /// Sub-millijoule microjoule remainder retained across small aligned reads.
     ssd_read_energy_uj_rem: u64 = 0,
+    /// Exact sub-microjoule remainder numerator modulo `1 MiB` (1024 * 1024).
+    ssd_read_energy_frac_rem: u64 = 0,
     /// Cumulative bytes read from SSD backing store (TBW / read-wear accounting).
     ssd_tbw_bytes: u64 = 0,
 
     pub fn recordReadEnergy(self: *BackendStats, bytes: u64, uj_per_mib: u64) void {
         if (bytes == 0) return;
         self.ssd_tbw_bytes +|= bytes;
-        const mib: u128 = 1024 * 1024;
-        const uj_total: u128 = (@as(u128, bytes) * @as(u128, uj_per_mib)) / mib + @as(u128, self.ssd_read_energy_uj_rem);
-        const mj_inc: u128 = uj_total / 1000;
-        self.ssd_read_energy_uj_rem = @intCast(uj_total % 1000);
-        const mj_u64: u64 = if (mj_inc > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(mj_inc);
-        self.ssd_read_energy_mj_est +|= mj_u64;
+        accumulateSsdReadEnergy(
+            &self.ssd_read_energy_mj_est,
+            &self.ssd_read_energy_uj_rem,
+            &self.ssd_read_energy_frac_rem,
+            bytes,
+            uj_per_mib,
+        );
     }
 };
 
@@ -910,6 +935,7 @@ pub const AlignedBouncePool = struct {
         payload_bytes: usize,
     ) Error!AcquireResult {
         for (self.slots, 0..) |*s, idx| {
+            if (s.prefill_reserved != for_prefill) continue;
             if ((s.valid or s.in_flight) and s.key.eql(key) and s.storage_id == storage_id and s.offset == offset) {
                 if (s.valid) self.stats.hits += 1;
                 if (!is_scan) {
@@ -1937,18 +1963,20 @@ pub const NvmeExpertSlotRing = struct {
     /// Cumulative estimated SSD read energy in millijoules (Kyung et al., Aug 2025).
     ssd_read_energy_mj_est: u64 = 0,
     ssd_read_energy_uj_rem: u64 = 0,
+    ssd_read_energy_frac_rem: u64 = 0,
     /// Cumulative bytes read from SSD backing store (TBW / wear accounting).
     ssd_tbw_bytes: u64 = 0,
 
     pub fn recordSsdReadBytes(self: *NvmeExpertSlotRing, bytes: u64) void {
         if (bytes == 0) return;
         self.ssd_tbw_bytes +|= bytes;
-        const mib: u128 = 1024 * 1024;
-        const uj_total: u128 = (@as(u128, bytes) * @as(u128, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB)) / mib + @as(u128, self.ssd_read_energy_uj_rem);
-        const mj_inc: u128 = uj_total / 1000;
-        self.ssd_read_energy_uj_rem = @intCast(uj_total % 1000);
-        const mj_u64: u64 = if (mj_inc > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(mj_inc);
-        self.ssd_read_energy_mj_est +|= mj_u64;
+        accumulateSsdReadEnergy(
+            &self.ssd_read_energy_mj_est,
+            &self.ssd_read_energy_uj_rem,
+            &self.ssd_read_energy_frac_rem,
+            bytes,
+            DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB,
+        );
     }
 
     pub fn init(
@@ -2828,4 +2856,75 @@ test "FlashMoE RecencyFreqScorer, Tideway prefill reservation, and SSD energy/TB
     try std.testing.expect(!shouldAdmitFromSsd(1, 2, 8192, 4096));
     try std.testing.expect(!shouldAdmitFromSsd(3, 2, 2048, 4096));
     try std.testing.expect(shouldAdmitFromSsd(2, 2, 4096, 4096));
+}
+
+test "AlignedBouncePool excludes reserved prefill slots from decode cache hits" {
+    const allocator = std.testing.allocator;
+    var pool = try AlignedBouncePool.init(allocator, 2, DISK_ALIGN);
+    defer pool.deinit();
+
+    const k0 = ExpertKey{ .layer_idx = 0, .expert_idx = 0 };
+    const k1 = ExpertKey{ .layer_idx = 0, .expert_idx = 1 };
+
+    // Populate both slots with valid decode entries and unpin them.
+    const a0 = try pool.acquireForRead(k0, false);
+    try pool.markReady(a0.slot_idx);
+    try pool.unpin(a0.slot_idx);
+    const a1 = try pool.acquireForRead(k1, false);
+    try pool.markReady(a1.slot_idx);
+    try pool.unpin(a1.slot_idx);
+
+    // Reserve one slot for prefill (must mark a valid slot since pool has no empty slots).
+    try std.testing.expectEqual(@as(usize, 1), try pool.reservePrefillSlots(1));
+    const reserved_idx = if (pool.slots[a0.slot_idx].prefill_reserved) a0.slot_idx else a1.slot_idx;
+    const reserved_key = pool.slots[reserved_idx].key;
+
+    // Decode lookup for the reserved slot's key must NOT hit or pin the prefill-reserved slot.
+    const dec = try pool.acquireForRead(reserved_key, false);
+    try std.testing.expect(!dec.hit);
+    try std.testing.expect(dec.slot_idx != reserved_idx);
+    try std.testing.expect(!pool.slots[dec.slot_idx].prefill_reserved);
+    try std.testing.expectEqual(@as(u32, 0), pool.slots[reserved_idx].pin_count);
+    try pool.markReady(dec.slot_idx);
+    try pool.unpin(dec.slot_idx);
+
+    // Prefill can still acquire its reserved slot immediately.
+    const pf = try pool.acquireForPrefillReadAt(reserved_key, 0, 0, false);
+    try std.testing.expectEqual(reserved_idx, pf.slot_idx);
+    try std.testing.expect(pf.hit);
+    try pool.unpin(pf.slot_idx);
+}
+
+test "SSD energy telemetry retains exact sub-microjoule fractions across 4 KiB reads" {
+    // 16 * 4 KiB = 64 KiB @ 1200 uJ/MiB = exact 75 uJ (old truncation lost 11 uJ -> 64 uJ).
+    var st = BackendStats{};
+    for (0..16) |_| {
+        st.recordReadEnergy(4096, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
+    }
+    try std.testing.expectEqual(@as(u64, 65536), st.ssd_tbw_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_mj_est);
+    try std.testing.expectEqual(@as(u64, 75), st.ssd_read_energy_uj_rem);
+    try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_frac_rem);
+
+    // 240 more 4 KiB reads => total 256 * 4 KiB = 1 MiB => exact 1 mJ + 200 uJ.
+    for (0..240) |_| {
+        st.recordReadEnergy(4096, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
+    }
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), st.ssd_tbw_bytes);
+    try std.testing.expectEqual(@as(u64, 1), st.ssd_read_energy_mj_est);
+    try std.testing.expectEqual(@as(u64, 200), st.ssd_read_energy_uj_rem);
+    try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_frac_rem);
+
+    // Verify NvmeExpertSlotRing.recordSsdReadBytes uses identical exact accumulation.
+    const allocator = std.testing.allocator;
+    var p_be = try PosixPreadvBackend.init(false, 8);
+    const pool = try AlignedBouncePool.init(allocator, 2, DISK_ALIGN);
+    const hits = try ColdHitTable.init(allocator, 1, 4, 2);
+    var ring = NvmeExpertSlotRing.init(p_be.backend(), pool, hits);
+    defer ring.deinit();
+    for (0..256) |_| ring.recordSsdReadBytes(4096);
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), ring.ssd_tbw_bytes);
+    try std.testing.expectEqual(@as(u64, 1), ring.ssd_read_energy_mj_est);
+    try std.testing.expectEqual(@as(u64, 200), ring.ssd_read_energy_uj_rem);
+    try std.testing.expectEqual(@as(u64, 0), ring.ssd_read_energy_frac_rem);
 }
