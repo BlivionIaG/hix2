@@ -2327,7 +2327,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     if (tid < 32u) {
         uint32_t pid_u = 0xFFFFFFFFu;
-        uint32_t xrow = 0u;
+        uint32_t xrow = 0xFFFFFFFFu;
         float xs = 0.0f;
         if (tid < ci_count) {
             const int32_t pid_i = sorted_ids[tid];
@@ -2371,8 +2371,9 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     const uint32_t a_kt = tid & 3u;
                     const uint32_t kt = kt0 + a_kt;
                     uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                    if (kt < n_kt && s_pid[a_r] != 0xFFFFFFFFu) {
-                        xv = x_u4[static_cast<size_t>(s_xrow[a_r]) * x_row_u4 + kt];
+                    const uint32_t a_xrow = s_xrow[a_r];
+                    if (kt < n_kt && a_xrow != 0xFFFFFFFFu) {
+                        xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
                     }
                     const uint32_t kk = a_kt << 2;
                     *reinterpret_cast<uint4*>(&smem.gemm.sA[a_r][kk]) = xv;
@@ -2455,13 +2456,9 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     const uint32_t kw0 = k4 << 2;
                     const uint4 av4 = *reinterpret_cast<const uint4*>(&smem.gemm.sA[a_m_lane][kw0]);
                     const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
-                    uint4 bv = smem.gemm.sB.load_vec4(kw0, tx);
                     #pragma unroll
                     for (uint32_t k = 0u; k < 4u; ++k) {
-                        const uint4 bc = bv;
-                        if (k + 1u < 4u) {
-                            bv = smem.gemm.sB.load_vec4(kw0 + k + 1u, tx);
-                        }
+                        const uint4 bc = smem.gemm.sB.load_vec4(kw0 + k, tx);
                         const uint32_t a_w = aw[k];
                         #pragma unroll
                         for (int mi = 0; mi < 4; ++mi) {
@@ -2472,8 +2469,8 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                             acc[mi][2] = hix2_kir::kir_dot4_i8(bc.z, av_r, acc[mi][2]);
                             acc[mi][3] = hix2_kir::kir_dot4_i8(bc.w, av_r, acc[mi][3]);
                         }
+                        __builtin_amdgcn_sched_barrier(0);
                     }
-                    __builtin_amdgcn_sched_barrier(0);
                 }
             }
 
@@ -2651,7 +2648,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     v7_moe_sorted_sdot4_bm32_run<false, true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     v7_moe_sorted_sdot4_bm32_run<true, true>(args);
 }
