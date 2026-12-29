@@ -6781,6 +6781,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     for (; b + stride_b < n_vis_first; b += stride_b * 2u) {
                                         const uint4 ka = k_u4[static_cast<uint64_t>(b) * 16u + slane];
                                         const uint4 kb = k_u4[static_cast<uint64_t>(b + stride_b) * 16u + slane];
+                                        #pragma nounroll
                                         for (uint32_t t = 0u; t < m_tokens; ++t) {
                                             const uint4 q0 = smem.topk.s_q_all[t][0][slane];
                                             const uint4 q1 = smem.topk.s_q_all[t][1][slane];
@@ -6807,6 +6808,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     }
                                     for (; b < max_vis; b += stride_b) {
                                         const uint4 kv = k_u4[static_cast<uint64_t>(b) * 16u + slane];
+                                        #pragma nounroll
                                         for (uint32_t t = 0u; t < m_tokens; ++t) {
                                             const uint4 q0 = smem.topk.s_q_all[t][0][slane];
                                             const uint4 q1 = smem.topk.s_q_all[t][1][slane];
