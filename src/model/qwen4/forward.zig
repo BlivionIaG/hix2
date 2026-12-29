@@ -6126,7 +6126,7 @@ pub fn submitLayerPle(
         const conv_gy: u32 = if (!rk.k.is_metal and m_i > 16 and m_i > state_len) @min(target_gy, max_gy) else 1;
         const row_off: u64 = @as(u64, self.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
         var ple_bank_vas: [8]u64 = @splat(0);
-        if (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH and conv_gy == 1 and state_len <= 16) {
+        if (rk.k.ple_conv_add_banked.symbol_ptr != 0 and items.len <= MAX_BANKED_VERIFY_BATCH and conv_gy == 1 and state_len <= 16) {
             if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .ple_conv, lw.ple_idx, &ple_bank_vas)) |vb| {
                 const pca_b = abi.Hix2Qwen4PleConvAddBankedArgs{
                     .h_io_va = rk.scratch.s.va + row_off,
@@ -6423,7 +6423,7 @@ pub fn submitLayerGdn(
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_2d, .{ conv_gx, conv_gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca2d), null, if (bi == 0) gca0_opts else q_par);
             }
         } else {
-            var conv_bank_ok = (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH);
+            var conv_bank_ok = (rk.k.gdn_conv_silu_banked.symbol_ptr != 0 and items.len <= MAX_BANKED_VERIFY_BATCH);
             if (conv_bank_ok) {
                 var probe_vas: [8]u64 = @splat(0);
                 conv_bank_ok = resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, 0, items.len, .gdn_conv, lw.sub_idx, &probe_vas) != null;
@@ -6535,24 +6535,59 @@ pub fn submitLayerGdn(
             if (ran_chunk_nax or use_rec_reg) {
                 const y_off_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4;
                 if (!ran_chunk_nax) {
-                    const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
-                        .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
-                        .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
-                        .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
-                        .a_log_va = gw.a_log.va,
-                        .dt_bias_va = gw.dt_bias.va,
-                        .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
-                        .y_raw_va = y_off_va,
-                        .m_tokens = m_i,
-                        .num_k_heads = h_k,
-                        .num_v_heads = h_v,
-                        .head_dim = d_v,
-                        .update_state = 1,
-                        .eps = mc.rms_norm_eps,
-                        .q_scale = q_scale_gdn,
-                        .pad = 0,
-                    };
-                    try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_reg, .{ h_v, 16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
+                    var rec_bank_vas: [8]u64 = @splat(0);
+                    const metal_rec_vb = if (rk.k.gdn_recurrence_banked.symbol_ptr != 0 and items.len <= MAX_BANKED_VERIFY_BATCH)
+                        resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, bi, items.len, .gdn_rec, lw.sub_idx, &rec_bank_vas)
+                    else
+                        null;
+                    if (metal_rec_vb) |vb| {
+                        const active_m: u32 = verifyItemActiveLen(verify_opt, bi, m_i);
+                        const gra_b = abi.Hix2Qwen4GdnRecurrenceBankedArgs{
+                            .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                            .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                            .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                            .a_log_va = gw.a_log.va,
+                            .dt_bias_va = gw.dt_bias.va,
+                            .y_raw_va = y_off_va,
+                            .state_bank_vas = rec_bank_vas,
+                            .m_tokens = active_m,
+                            .base_bank = vb.base_bank,
+                            .num_banks = vb.num_banks,
+                            .num_k_heads = h_k,
+                            .num_v_heads = h_v,
+                            .head_dim = d_v,
+                            .eps = mc.rms_norm_eps,
+                            .q_scale = q_scale_gdn,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_banked, .{ h_v, 16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, if (bi == 0) q_pipe else q_par);
+                        if (graph_cap) |gc| {
+                            if (items.len == 1) {
+                                try gc.recordPatch(0, @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "base_bank"), .base_bank_u32);
+                            }
+                            if (verify_opt != null) {
+                                try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4GdnRecurrenceBankedArgs, "m_tokens"), .tok_len_u32);
+                            }
+                        }
+                    } else {
+                        const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
+                            .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                            .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                            .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                            .a_log_va = gw.a_log.va,
+                            .dt_bias_va = gw.dt_bias.va,
+                            .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                            .y_raw_va = y_off_va,
+                            .m_tokens = m_i,
+                            .num_k_heads = h_k,
+                            .num_v_heads = h_v,
+                            .head_dim = d_v,
+                            .update_state = 1,
+                            .eps = mc.rms_norm_eps,
+                            .q_scale = q_scale_gdn,
+                            .pad = 0,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_reg, .{ h_v, 16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
+                    }
                 }
                 if (!can_metal_gdn_fwht) {
                     const gna = abi.Hix2Qwen4GdnNormGateArgs{
@@ -7165,7 +7200,7 @@ pub fn submitLayerQsa(
         .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D, .apply_unrot = true },
     }, q_pipe);
 
-    const can_qsa_ring_banked = (!rk.k.is_metal and items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
+    const can_qsa_ring_banked = (rk.k.qsa_idx_ring_commit_banked.symbol_ptr != 0 and items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);
 
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];

@@ -760,9 +760,12 @@ fn loadQwen4KernelsMetal(
     k.hc_up_gate_mix = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.ple_gate = try device.getKernel(q4m_mod, "hix2_qwen4_ple_gate_f16");
     k.ple_conv_add = try device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_f16");
+    k.ple_conv_add_banked = device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
+    k.gdn_conv_silu_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
     k.gdn_rec_reg = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_f32") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_recurrence_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_banked_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_chunk_prep_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_prep_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_chunk_scan_32 = device.getKernel(q4m_mod, "hix2_qwen4_gdn_chunk_scan_nax_32_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_norm_gate = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_norm_gate_f16");
@@ -771,6 +774,7 @@ fn loadQwen4KernelsMetal(
     const qsa_idx_k = try loadQsaIdxBundle(device, q4m_mod);
     k.qsa_idx_prep = qsa_idx_k.qsa_idx_prep;
     k.qsa_idx_ring_commit = qsa_idx_k.qsa_idx_ring_commit;
+    k.qsa_idx_ring_commit_banked = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_ring_commit_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_idx_topk = qsa_idx_k.qsa_idx_topk;
     k.qsa_idx_score_gemm = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_score_gemm_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.qsa_idx_topk_select = device.getKernel(q4m_mod, "hix2_qwen4_qsa_idx_topk_select_f16") catch std.mem.zeroes(hal.KernelDesc);

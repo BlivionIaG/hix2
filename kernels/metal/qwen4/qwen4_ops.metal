@@ -4586,3 +4586,269 @@ kernel void hix2_qwen4_mtp_q4_lm_argmax_part(
         reinterpret_cast<device uint32_t*>(args.part_idx_va)[cta] = c_idx;
     }
 }
+
+// ============================================================================
+// Banked speculative-verify state kernels (PLE conv, GDN conv, GDN rec, QSA ring)
+// Convention: read initial state from bank_vas[base_bank]; after token t, write
+// updated state to bank_vas[(base_bank + t) % num_banks].
+// ============================================================================
+
+struct Hix2Qwen4PleConvAddBankedArgs {
+    uint64_t h_io_va;
+    uint64_t gated_va;
+    uint64_t conv_in_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_bank_vas[8];
+    uint32_t m_tokens;
+    uint32_t total_dim;
+    uint32_t kernel_size;
+    uint32_t dilation;
+    uint32_t base_bank;
+    uint32_t num_banks;
+};
+static_assert(sizeof(Hix2Qwen4PleConvAddBankedArgs) == 120, "Hix2Qwen4PleConvAddBankedArgs size");
+
+struct Hix2Qwen4GdnConvSiluBankedArgs {
+    uint64_t qkv_io_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_bank_vas[8];
+    uint32_t m_tokens;
+    uint32_t channels;
+    uint32_t kernel_size;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t pad;
+};
+static_assert(sizeof(Hix2Qwen4GdnConvSiluBankedArgs) == 104, "Hix2Qwen4GdnConvSiluBankedArgs size");
+
+struct Hix2Qwen4GdnRecurrenceBankedArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t y_raw_va;
+    uint64_t state_bank_vas[8];
+    uint32_t m_tokens;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    float eps;
+    float q_scale;
+};
+static_assert(sizeof(Hix2Qwen4GdnRecurrenceBankedArgs) == 144, "Hix2Qwen4GdnRecurrenceBankedArgs size");
+
+struct Hix2Qwen4QsaIdxRingCommitBankedArgs {
+    uint64_t qk_idx_va;
+    uint64_t ring_vas[8];
+    uint32_t m_tokens;
+    uint32_t pos_start;
+    uint32_t idx_n_heads;
+    uint32_t idx_head_dim;
+    uint32_t compress_ratio;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t pad;
+};
+static_assert(sizeof(Hix2Qwen4QsaIdxRingCommitBankedArgs) == 104, "Hix2Qwen4QsaIdxRingCommitBankedArgs size");
+
+kernel void hix2_qwen4_ple_conv_add_banked_f16(
+    constant Hix2Qwen4PleConvAddBankedArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint c = bg.x * 256u + tid;
+    if (c >= args.total_dim || args.num_banks == 0u) return;
+    const uint M = args.m_tokens;
+    const uint D = args.total_dim;
+    const uint K = args.kernel_size;
+    const uint dil = args.dilation;
+    const uint state_len = (K - 1u) * dil;
+    if (state_len > 16u) return;
+    device uint16_t* h_io = reinterpret_cast<device uint16_t*>(args.h_io_va);
+    const device uint16_t* gated = reinterpret_cast<const device uint16_t*>(args.gated_va);
+    const device uint16_t* conv_in = reinterpret_cast<const device uint16_t*>(args.conv_in_va);
+    const device uint16_t* conv_w = reinterpret_cast<const device uint16_t*>(args.conv_w_va) + uint64_t(c) * K;
+    const device uint16_t* st_init = reinterpret_cast<const device uint16_t*>(args.conv_state_bank_vas[args.base_bank]) + uint64_t(c) * state_len;
+    uint16_t s_old[16];
+    for (uint i = 0u; i < state_len; ++i) s_old[i] = st_init[i];
+    for (uint t = 0u; t < M; ++t) {
+        float y = 0.0f;
+        for (uint k = 0u; k < K; ++k) {
+            const int32_t src_t = int32_t(t) - int32_t((K - 1u - k) * dil);
+            float xv = 0.0f;
+            if (src_t < 0) {
+                const int32_t st_idx = int32_t(state_len) + src_t;
+                if (st_idx >= 0) xv = hix2_h_bits2f(s_old[st_idx]);
+            } else {
+                xv = hix2_h_bits2f(conv_in[uint64_t(src_t) * D + c]);
+            }
+            y += hix2_h_bits2f(conv_w[k]) * xv;
+        }
+        const float yr = hix2_round_f16_f(y);
+        const uint64_t idx = uint64_t(t) * D + c;
+        h_io[idx] = hix2_f2h_bits(hix2_h_bits2f(h_io[idx]) + hix2_h_bits2f(gated[idx]) + q4_silu(yr));
+        if (state_len > 0u) {
+            const uint dst_bank = (args.base_bank + t) % args.num_banks;
+            device uint16_t* st_dst = reinterpret_cast<device uint16_t*>(args.conv_state_bank_vas[dst_bank]) + uint64_t(c) * state_len;
+            for (uint j = 0u; j < state_len; ++j) {
+                const int32_t src_t = int32_t(t + 1u) - int32_t(state_len) + int32_t(j);
+                uint16_t next_b = 0u;
+                if (src_t < 0) {
+                    const int32_t old_idx = int32_t(state_len) + src_t;
+                    if (old_idx >= 0) next_b = s_old[old_idx];
+                } else {
+                    next_b = conv_in[uint64_t(src_t) * D + c];
+                }
+                st_dst[j] = next_b;
+            }
+        }
+    }
+}
+
+kernel void hix2_qwen4_gdn_conv_silu_banked_f16(
+    constant Hix2Qwen4GdnConvSiluBankedArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint c = bg.x * 256u + tid;
+    if (c >= args.channels || args.kernel_size != 4u || args.num_banks == 0u) return;
+    const uint C = args.channels;
+    device uint16_t* qkv = reinterpret_cast<device uint16_t*>(args.qkv_io_va);
+    const device uint16_t* cw = reinterpret_cast<const device uint16_t*>(args.conv_w_va) + uint64_t(c) * 4u;
+    const device uint16_t* st_init = reinterpret_cast<const device uint16_t*>(args.conv_state_bank_vas[args.base_bank]) + uint64_t(c) * 3u;
+    const float w0 = hix2_h_bits2f(cw[0]);
+    const float w1 = hix2_h_bits2f(cw[1]);
+    const float w2 = hix2_h_bits2f(cw[2]);
+    const float w3 = hix2_h_bits2f(cw[3]);
+    uint16_t h0 = st_init[0], h1 = st_init[1], h2 = st_init[2];
+    for (uint t = 0u; t < args.m_tokens; ++t) {
+        const uint64_t idx = uint64_t(t) * C + c;
+        const uint16_t xb = qkv[idx];
+        const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) + w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(xb);
+        h0 = h1;
+        h1 = h2;
+        h2 = xb;
+        qkv[idx] = hix2_f2h_bits(q4_silu(y));
+        const uint dst_bank = (args.base_bank + t) % args.num_banks;
+        device uint16_t* st_dst = reinterpret_cast<device uint16_t*>(args.conv_state_bank_vas[dst_bank]) + uint64_t(c) * 3u;
+        st_dst[0] = h0;
+        st_dst[1] = h1;
+        st_dst[2] = h2;
+    }
+}
+
+kernel void hix2_qwen4_gdn_rec_banked_f32(
+    constant Hix2Qwen4GdnRecurrenceBankedArgs& args [[buffer(0)]],
+    uint3 grid_dim [[threadgroups_per_grid]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_red[8];
+
+    const uint num_banks = args.num_banks & 0xFFu;
+    const uint hv = bg.x;
+    const uint j_blk = bg.y;
+    const uint n_jblk = grid_dim.y;
+    if (hv >= args.num_v_heads || args.head_dim != 128u || n_jblk == 0u || num_banks == 0u) return;
+
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint hk = hv / (args.num_v_heads / args.num_k_heads);
+    const uint k_off = args.num_k_heads * 128u;
+    const uint v_off = 2u * k_off;
+    const uint qkv_stride = v_off + args.num_v_heads * 128u;
+    const uint y_stride = args.num_v_heads * 128u;
+
+    const device uint16_t* qkv_base = reinterpret_cast<const device uint16_t*>(args.qkv_va);
+    const device uint16_t* a_base = reinterpret_cast<const device uint16_t*>(args.a_va);
+    const device uint16_t* b_base = reinterpret_cast<const device uint16_t*>(args.b_va);
+    const device float* a_log_p = reinterpret_cast<const device float*>(args.a_log_va);
+    const device uint16_t* dt_bias_p = reinterpret_cast<const device uint16_t*>(args.dt_bias_va);
+    const uint64_t hv_off = uint64_t(hv) * 128u * 128u;
+    const device float* state_init = reinterpret_cast<const device float*>(args.state_bank_vas[args.base_bank]) + hv_off;
+    device float* y_raw_base = reinterpret_cast<device float*>(args.y_raw_va);
+
+    const float neg_exp_a_log = -exp(a_log_p[hv]);
+    const float dt_b = hix2_h_bits2f(dt_bias_p[hv]);
+
+    const uint total_waves = n_jblk * 4u;
+    const uint j_base = j_blk * 4u + wave;
+    float4 s_reg[4];
+    uint n_owned = 0u;
+    for (uint j = j_base; j < 128u && n_owned < 4u; j += total_waves) {
+        s_reg[n_owned++] = *(reinterpret_cast<const device float4*>(state_init + uint64_t(j) * 128u) + lane);
+    }
+
+    for (uint t = 0u; t < args.m_tokens; ++t) {
+        const device uint16_t* qkv_row = qkv_base + uint64_t(t) * qkv_stride;
+        const float qf = hix2_h_bits2f(qkv_row[hk * 128u + tid]);
+        const float kf = hix2_h_bits2f(qkv_row[k_off + hk * 128u + tid]);
+        const float qw = simd_sum(qf * qf);
+        const float kw = simd_sum(kf * kf);
+        if (lane == 0u) {
+            s_red[wave] = qw;
+            s_red[4u + wave] = kw;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_q = rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + args.eps) * args.q_scale;
+        const float inv_k = rsqrt((s_red[4] + s_red[5] + s_red[6] + s_red[7]) + args.eps);
+        s_q[tid] = qf * inv_q;
+        s_k[tid] = kf * inv_k;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float av = hix2_h_bits2f(a_base[uint64_t(t) * args.num_v_heads + hv]);
+        const float bv = hix2_h_bits2f(b_base[uint64_t(t) * args.num_v_heads + hv]);
+        const float x_dt = av + dt_b;
+        const float sp = (x_dt > 20.0f) ? x_dt : log(1.0f + exp(x_dt));
+        const float decay = exp(neg_exp_a_log * sp);
+        const float beta = 1.0f / (1.0f + exp(-bv));
+
+        const float4 k4 = *reinterpret_cast<const threadgroup float4*>(&s_k[lane * 4u]);
+        const float4 q4 = *reinterpret_cast<const threadgroup float4*>(&s_q[lane * 4u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device uint16_t* v_row = qkv_row + v_off + hv * 128u;
+        device float* y_row = y_raw_base + uint64_t(t) * y_stride + hv * 128u;
+        const uint dst_bank = (args.base_bank + t) % num_banks;
+        device float* state_dst = reinterpret_cast<device float*>(args.state_bank_vas[dst_bank]) + hv_off;
+
+        for (uint r = 0u; r < n_owned; ++r) {
+            const uint j = j_base + r * total_waves;
+            float4 s4 = s_reg[r] * decay;
+            const float v_pred = simd_sum(dot(s4, k4));
+            const float delta = beta * (hix2_h_bits2f(v_row[j]) - v_pred);
+            s4 = fma(float4(delta), k4, s4);
+            s_reg[r] = s4;
+            *(reinterpret_cast<device float4*>(state_dst + uint64_t(j) * 128u) + lane) = s4;
+            const float yj = simd_sum(dot(s4, q4));
+            if (lane == 0u) y_row[j] = yj;
+        }
+    }
+}
+
+kernel void hix2_qwen4_qsa_idx_ring_commit_banked_f16(
+    constant Hix2Qwen4QsaIdxRingCommitBankedArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    if (bg.x != 0u || args.idx_head_dim != 128u || args.num_banks == 0u) return;
+    threadgroup uint16_t s_old[16][128];
+    const uint R = args.compress_ratio;
+    if (R == 0u || R > 16u) return;
+    const uint64_t in_row_stride = uint64_t(args.idx_n_heads + 1u) * 128u;
+    const device uint16_t* qk_base = reinterpret_cast<const device uint16_t*>(args.qk_idx_va) + uint64_t(args.idx_n_heads) * 128u;
+    const device uint16_t* ring_init = reinterpret_cast<const device uint16_t*>(args.ring_vas[args.base_bank]);
+    for (uint u = 0u; u < R; ++u) s_old[u][tid] = ring_init[uint64_t(u) * 128u + tid];
+    for (uint t = 0u; t < args.m_tokens; ++t) {
+        const uint pos_end_t = args.pos_start + t + 1u;
+        const uint tail_start_t = (pos_end_t / R) * R;
+        const uint dst_bank = (args.base_bank + t) % args.num_banks;
+        device uint16_t* ring_dst = reinterpret_cast<device uint16_t*>(args.ring_vas[dst_bank]);
+        for (uint pu = tail_start_t; pu < pos_end_t; ++pu) {
+            const uint16_t val = (pu >= args.pos_start)
+                ? qk_base[uint64_t(pu - args.pos_start) * in_row_stride + tid]
+                : s_old[pu % R][tid];
+            ring_dst[uint64_t(pu % R) * 128u + tid] = val;
+        }
+    }
+}
