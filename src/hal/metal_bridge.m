@@ -27,6 +27,12 @@ typedef struct Hix2MetalQueueObj {
     void* bound_pso_ref;    // unretained borrow matching active pso
     void* last_cmd_ref;     // retained id<MTLCommandBuffer>
     void* pending_refs_ref; // retained NSMutableArray* held until open_cmd completes
+    void* mtl4_queue_ref;   // retained id<MTL4CommandQueue>
+    void* mtl4_alloc_ref;   // retained id<MTL4CommandAllocator>
+    void* mtl4_cb_ref;      // retained id<MTL4CommandBuffer>
+    void* mtl4_arg_tbl_ref; // retained id<MTL4ArgumentTable>
+    void* mtl4_ev_ref;      // retained id<MTLSharedEvent>
+    uint64_t mtl4_ev_val;
     uint32_t active;
 } Hix2MetalQueueObj;
 
@@ -39,6 +45,11 @@ typedef struct Hix2MetalBufEntry {
 
 struct Hix2MetalContext {
     void* device_ref; // retained id<MTLDevice>
+    uint32_t has_metal4;
+    void* res_set_ref;     // retained id<MTLResidencySet>
+    uint32_t res_set_dirty;
+    void* ev_listener_ref; // retained MTLSharedEventListener*
+    dispatch_queue_t ev_queue;
     Hix2MetalBufEntry* bufs;
     size_t num_bufs;
     size_t cap_bufs;
@@ -157,6 +168,37 @@ static int resolve_host_ptr(Hix2MetalContext* ctx, uint64_t va, uint64_t nbytes,
     return -1;
 }
 
+static int resolve_host_gpu_va(Hix2MetalContext* ctx, const uint8_t* ptr, uint64_t* out_va) {
+    if (!ptr) return -1;
+    uintptr_t p = (uintptr_t)ptr;
+    for (size_t i = 0; i < ctx->num_bufs; i++) {
+        if (ctx->bufs[i].buf_ref == NULL || ctx->bufs[i].host_ptr == NULL) continue;
+        uintptr_t base = (uintptr_t)ctx->bufs[i].host_ptr;
+        uint64_t sz = ctx->bufs[i].size;
+        if (p >= base && (uint64_t)(p - base) < sz) {
+            *out_va = ctx->bufs[i].gpu_va + (uint64_t)(p - base);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void wait_mtl4_idle_locked(Hix2MetalQueueObj* q) {
+    if (!q || q->mtl4_ev_ref == NULL || q->mtl4_ev_val == 0) return;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)q->mtl4_ev_ref;
+    uint64_t target = q->mtl4_ev_val;
+    uint32_t spins = 0;
+    while (ev.signaledValue < target) {
+#if defined(__aarch64__) || defined(__arm64__)
+        __builtin_arm_yield();
+#endif
+        if (++spins > 4096) {
+            struct timespec sl = { .tv_sec = 0, .tv_nsec = 10000 };
+            nanosleep(&sl, NULL);
+        }
+    }
+}
+
 static int resolve_mtl_buf(Hix2MetalContext* ctx, uint64_t va, uint64_t nbytes, id<MTLBuffer>* out_buf, NSUInteger* out_off) {
     for (size_t i = 0; i < ctx->num_bufs; i++) {
         if (ctx->bufs[i].buf_ref == NULL) continue;
@@ -247,6 +289,7 @@ static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q,
 }
 
 static int ensure_open_encoder_mode_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q, int concurrent) {
+    wait_mtl4_idle_locked(q);
     if (q->open_cmd_ref == NULL) {
         id<MTLCommandQueue> cq = (__bridge id<MTLCommandQueue>)q->cmd_queue_ref;
         id<MTLCommandBuffer> cmd = [cq commandBuffer];
@@ -278,6 +321,24 @@ Hix2MetalContext* hix2_metal_create(Hix2MetalDeviceInfo* out_info) {
         if (!ctx) return NULL;
         ctx->device_ref = (void*)CFBridgingRetain(dev);
         pthread_mutex_init(&ctx->lock, NULL);
+
+        uint32_t m4 = [dev supportsFamily:(MTLGPUFamily)5002] ? 1u : 0u;
+        if (m4 && [dev respondsToSelector:@selector(newMTL4CommandQueue)]) {
+            if (@available(macOS 26.0, *)) {
+                NSError* rerr = nil;
+                MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+                rsd.initialCapacity = 64;
+                id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&rerr];
+                if (rs != nil) {
+                    ctx->res_set_ref = (void*)CFBridgingRetain(rs);
+                    ctx->res_set_dirty = 0;
+                    ctx->ev_queue = dispatch_queue_create("hix2.metal4.ev", DISPATCH_QUEUE_SERIAL);
+                    MTLSharedEventListener* listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ctx->ev_queue];
+                    ctx->ev_listener_ref = (void*)CFBridgingRetain(listener);
+                    ctx->has_metal4 = 1u;
+                }
+            }
+        }
 
         if (out_info) {
             memset(out_info, 0, sizeof(*out_info));
@@ -322,10 +383,19 @@ void hix2_metal_destroy(Hix2MetalContext* ctx) {
                     [lc waitUntilCompleted];
                     release_cf_slot(&ctx->queues[i].last_cmd_ref);
                 }
+                wait_mtl4_idle_locked(&ctx->queues[i]);
+                release_cf_slot(&ctx->queues[i].mtl4_arg_tbl_ref);
+                release_cf_slot(&ctx->queues[i].mtl4_cb_ref);
+                release_cf_slot(&ctx->queues[i].mtl4_alloc_ref);
+                release_cf_slot(&ctx->queues[i].mtl4_ev_ref);
+                release_cf_slot(&ctx->queues[i].mtl4_queue_ref);
                 release_cf_slot(&ctx->queues[i].cmd_queue_ref);
                 ctx->queues[i].active = 0;
             }
         }
+        release_cf_slot(&ctx->res_set_ref);
+        release_cf_slot(&ctx->ev_listener_ref);
+        ctx->ev_queue = nil;
         for (size_t i = 0; i < ctx->num_signals; i++) {
             Hix2MetalSignalObj* s = ctx->signals[i];
             if (s) {
@@ -394,6 +464,14 @@ int32_t hix2_metal_alloc_buffer(Hix2MetalContext* ctx, uint64_t bytes, Hix2Metal
         ctx->bufs[slot].size = alloc_bytes;
         ctx->bufs[slot].host_ptr = buf.contents;
 
+        if (ctx->has_metal4 && ctx->res_set_ref != NULL) {
+            if (@available(macOS 26.0, *)) {
+                id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)ctx->res_set_ref;
+                [rs addAllocation:buf];
+                ctx->res_set_dirty = 1;
+            }
+        }
+
         for (size_t qi = 0; qi < ctx->num_queues; qi++) {
             if (ctx->queues[qi].active && ctx->queues[qi].open_enc_ref != NULL) {
                 id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)ctx->queues[qi].open_enc_ref;
@@ -416,6 +494,14 @@ void hix2_metal_free_buffer(Hix2MetalContext* ctx, uint64_t handle) {
         pthread_mutex_lock(&ctx->lock);
         size_t idx = (size_t)(handle - 1);
         if (idx < ctx->num_bufs) {
+            if (ctx->has_metal4 && ctx->res_set_ref != NULL && ctx->bufs[idx].buf_ref != NULL) {
+                if (@available(macOS 26.0, *)) {
+                    id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)ctx->res_set_ref;
+                    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)ctx->bufs[idx].buf_ref;
+                    [rs removeAllocation:buf];
+                    ctx->res_set_dirty = 1;
+                }
+            }
             release_cf_slot(&ctx->bufs[idx].buf_ref);
             ctx->bufs[idx].gpu_va = 0;
             ctx->bufs[idx].size = 0;
@@ -542,6 +628,29 @@ int32_t hix2_metal_create_queue(Hix2MetalContext* ctx, uint32_t priority, uint64
         }
         memset(&ctx->queues[slot], 0, sizeof(Hix2MetalQueueObj));
         ctx->queues[slot].cmd_queue_ref = (void*)CFBridgingRetain(cq);
+        if (ctx->has_metal4) {
+            if (@available(macOS 26.0, *)) {
+                NSError* m4err = nil;
+                id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> al4 = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                MTL4ArgumentTableDescriptor* atd = [[MTL4ArgumentTableDescriptor alloc] init];
+                atd.maxBufferBindCount = 4;
+                id<MTL4ArgumentTable> at4 = [dev newArgumentTableWithDescriptor:atd error:&m4err];
+                id<MTLSharedEvent> ev4 = [dev newSharedEvent];
+                if (q4 && al4 && cb4 && at4 && ev4) {
+                    if (ctx->res_set_ref != NULL) {
+                        [q4 addResidencySet:(__bridge id<MTLResidencySet>)ctx->res_set_ref];
+                    }
+                    ctx->queues[slot].mtl4_queue_ref = (void*)CFBridgingRetain(q4);
+                    ctx->queues[slot].mtl4_alloc_ref = (void*)CFBridgingRetain(al4);
+                    ctx->queues[slot].mtl4_cb_ref = (void*)CFBridgingRetain(cb4);
+                    ctx->queues[slot].mtl4_arg_tbl_ref = (void*)CFBridgingRetain(at4);
+                    ctx->queues[slot].mtl4_ev_ref = (void*)CFBridgingRetain(ev4);
+                    ctx->queues[slot].mtl4_ev_val = 0;
+                }
+            }
+        }
         ctx->queues[slot].active = 1;
         pthread_mutex_unlock(&ctx->lock);
         *out_q_handle = (uint64_t)(slot + 1);
@@ -555,9 +664,15 @@ void hix2_metal_destroy_queue(Hix2MetalContext* ctx, uint64_t q_handle) {
         pthread_mutex_lock(&ctx->lock);
         size_t idx = (size_t)(q_handle - 1);
         if (idx < ctx->num_queues && ctx->queues[idx].active) {
+            wait_mtl4_idle_locked(&ctx->queues[idx]);
             commit_open_queue_locked(ctx, &ctx->queues[idx], 0);
             void* wait_ref = ctx->queues[idx].last_cmd_ref;
             ctx->queues[idx].last_cmd_ref = NULL;
+            release_cf_slot(&ctx->queues[idx].mtl4_arg_tbl_ref);
+            release_cf_slot(&ctx->queues[idx].mtl4_cb_ref);
+            release_cf_slot(&ctx->queues[idx].mtl4_alloc_ref);
+            release_cf_slot(&ctx->queues[idx].mtl4_ev_ref);
+            release_cf_slot(&ctx->queues[idx].mtl4_queue_ref);
             release_cf_slot(&ctx->queues[idx].cmd_queue_ref);
             ctx->queues[idx].active = 0;
             pthread_mutex_unlock(&ctx->lock);
@@ -659,6 +774,7 @@ int32_t hix2_metal_wait_signal(Hix2MetalContext* ctx, uint64_t q_handle, uint64_
                 commit_open_queue_locked(ctx, q, 0);
             }
             if (sig_handle == 0) {
+                wait_mtl4_idle_locked(q);
                 id<MTLCommandBuffer> wait_cmd = q->last_cmd_ref ? (__bridge id<MTLCommandBuffer>)q->last_cmd_ref : nil;
                 pthread_mutex_unlock(&ctx->lock);
                 if (wait_cmd != nil) {
@@ -856,6 +972,7 @@ int32_t hix2_metal_submit_copy(
             q->bound_pso_ref = NULL;
         }
         if (q->open_cmd_ref == NULL) {
+            wait_mtl4_idle_locked(q);
             id<MTLCommandQueue> cq = (__bridge id<MTLCommandQueue>)q->cmd_queue_ref;
             id<MTLCommandBuffer> cmd = [cq commandBuffer];
             if (cmd == nil) {
@@ -905,6 +1022,7 @@ int32_t hix2_metal_submit_copy_batch(
             return -2;
         }
         Hix2MetalQueueObj* q = &ctx->queues[q_handle - 1];
+        wait_mtl4_idle_locked(q);
         if (count_va != 0 || q->open_cmd_ref != NULL) {
             commit_open_queue_locked(ctx, q, 0);
         }
@@ -967,6 +1085,7 @@ int32_t hix2_metal_submit_copy_batch(
             q->bound_pso_ref = NULL;
         }
         if (q->open_cmd_ref == NULL) {
+            wait_mtl4_idle_locked(q);
             id<MTLCommandQueue> cq = (__bridge id<MTLCommandQueue>)q->cmd_queue_ref;
             id<MTLCommandBuffer> cmd = [cq commandBuffer];
             if (cmd == nil) {
@@ -1194,10 +1313,14 @@ int32_t hix2_metal_replay_ops(
                             (double)(t_sub - t_enc0) / 1000.0, cb_gpu_us, sum_k_us, (double)(t_done - t_enc0) / 1000.0, tick_to_us);
                     for (size_t i = 0; i < n_agg; i++) {
                         uint64_t kh = sorted[i].kh;
+                        uint32_t nb = 0;
+                        for (size_t j = 0; j < num_ops; j++) {
+                            if (op_kh[j] == kh && (ops[j].pad0 & 1u) != 0u) nb++;
+                        }
                         const char* nm = (ctx->pso_names && kh > 0 && kh <= ctx->num_psos && ctx->pso_names[kh - 1]) ? ctx->pso_names[kh - 1] : "?";
-                        fprintf(stderr, "  %7.1f us (%5.1f%%) | %4u calls | %6.2f us/call | %s\n",
+                        fprintf(stderr, "  %7.1f us (%5.1f%%) | %4u calls | %4u bar | %6.2f us/call | %s\n",
                                 sorted[i].total_us, (sum_k_us > 0.0 ? (100.0 * sorted[i].total_us / sum_k_us) : 0.0),
-                                sorted[i].calls, sorted[i].total_us / (double)sorted[i].calls, nm);
+                                sorted[i].calls, nb, sorted[i].total_us / (double)sorted[i].calls, nm);
                     }
                     fprintf(stderr, "[metal-prof] end\n");
                     free(agg); free(sorted); free(op_kh); free(op_sidx);
@@ -1217,6 +1340,127 @@ int32_t hix2_metal_replay_ops(
         uint64_t prof_t0 = prof ? metal_now_ns() : 0;
         uint32_t prof_kern = 0, prof_blit = 0, prof_bar = 0, prof_bar_emit = 0, prof_bar_skip = 0, prof_pso_sw = 0;
         uint64_t prof_last_kh = 0;
+
+        // Metal 4 fast path: MTL4ComputeCommandEncoder + MTL4ArgumentTable + MTLResidencySet
+        // (zero per-encoder useResources, zero per-dispatch setBytes memcpy, faster barrier encode).
+        uint64_t ka_gpu_va = 0;
+        int has_blit = 0;
+        if (ctx->has_metal4 && q->mtl4_queue_ref != NULL && q->open_enc_ref == NULL && q->open_cmd_ref == NULL &&
+            kernarg_base != NULL && resolve_host_gpu_va(ctx, kernarg_base, &ka_gpu_va) == 0) {
+            for (size_t i = 0; i < num_ops; i++) {
+                if (ops[i].kind == 1 && ops[i].copy_bytes > 0) { has_blit = 1; break; }
+            }
+            if (!has_blit) {
+                if (@available(macOS 26.0, *)) {
+                    // Drain any prior Metal 3 or Metal 4 command buffer before reusing allocator/cb4.
+                    wait_mtl4_idle_locked(q);
+                    if (q->last_cmd_ref != NULL) {
+                        id<MTLCommandBuffer> lc = (__bridge id<MTLCommandBuffer>)q->last_cmd_ref;
+                        if (lc.status < MTLCommandBufferStatusCompleted) [lc waitUntilCompleted];
+                    }
+                    if (ctx->res_set_dirty && ctx->res_set_ref != NULL) {
+                        id<MTLResidencySet> rs = (__bridge id<MTLResidencySet>)ctx->res_set_ref;
+                        [rs commit];
+                        ctx->res_set_dirty = 0;
+                    }
+                    id<MTL4CommandQueue> q4 = (__bridge id<MTL4CommandQueue>)q->mtl4_queue_ref;
+                    id<MTL4CommandAllocator> al4 = (__bridge id<MTL4CommandAllocator>)q->mtl4_alloc_ref;
+                    id<MTL4CommandBuffer> cb4 = (__bridge id<MTL4CommandBuffer>)q->mtl4_cb_ref;
+                    id<MTL4ArgumentTable> at4 = (__bridge id<MTL4ArgumentTable>)q->mtl4_arg_tbl_ref;
+                    id<MTLSharedEvent> ev4 = (__bridge id<MTLSharedEvent>)q->mtl4_ev_ref;
+
+                    [al4 reset];
+                    [cb4 beginCommandBufferWithAllocator:al4];
+                    id<MTL4ComputeCommandEncoder> e4 = [cb4 computeCommandEncoder];
+                    [e4 setArgumentTable:at4];
+                    void* bound_pso = NULL;
+                    int dispatched_since_bar = 0;
+                    for (size_t i = 0; i < num_ops; i++) {
+                        const Hix2MetalReplayOp* op = &ops[i];
+                        if (op->kind == 0) {
+                            if (op->grid[0] == 0 || op->grid[1] == 0 || op->grid[2] == 0) continue;
+                            if (op->kernel_handle == 0 || op->kernel_handle > ctx->num_psos) {
+                                [e4 endEncoding];
+                                [cb4 endCommandBuffer];
+                                pthread_mutex_unlock(&ctx->lock);
+                                return -4;
+                            }
+                            if ((op->pad0 & 1u) != 0u && dispatched_since_bar) {
+                                [e4 barrierAfterEncoderStages:MTLStageDispatch
+                                          beforeEncoderStages:MTLStageDispatch
+                                            visibilityOptions:MTL4VisibilityOptionDevice];
+                                dispatched_since_bar = 0;
+                                if (prof) prof_bar_emit++;
+                            } else if (prof && dispatched_since_bar) {
+                                prof_bar_skip++;
+                            }
+                            if (prof) {
+                                prof_kern++;
+                                if (op->kernel_handle != prof_last_kh) { prof_pso_sw++; prof_last_kh = op->kernel_handle; }
+                            }
+                            void* pso_ref = ctx->pso_refs[op->kernel_handle - 1];
+                            if (bound_pso != pso_ref) {
+                                [e4 setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_ref];
+                                bound_pso = pso_ref;
+                            }
+                            if (op->ka_len > 0) {
+                                [at4 setAddress:(ka_gpu_va + (uint64_t)op->ka_off) atIndex:0];
+                            }
+                            if (op->lds_bytes > 0) {
+                                [e4 setThreadgroupMemoryLength:(NSUInteger)op->lds_bytes atIndex:0];
+                            }
+                            [e4 dispatchThreadgroups:MTLSizeMake(op->grid[0], op->grid[1], op->grid[2])
+                               threadsPerThreadgroup:MTLSizeMake(op->block[0], op->block[1], op->block[2])];
+                            dispatched_since_bar = 1;
+                        } else if (op->kind == 2) {
+                            if (prof) prof_bar++;
+                            if (dispatched_since_bar) {
+                                [e4 barrierAfterEncoderStages:MTLStageDispatch
+                                          beforeEncoderStages:MTLStageDispatch
+                                            visibilityOptions:MTL4VisibilityOptionDevice];
+                                dispatched_since_bar = 0;
+                                if (prof) prof_bar_emit++;
+                            }
+                        }
+                    }
+                    [e4 endEncoding];
+                    [cb4 endCommandBuffer];
+                    uint64_t prof_t1 = prof ? metal_now_ns() : 0;
+                    uint64_t next_ev = ++q->mtl4_ev_val;
+                    Hix2MetalSignalObj* sig = (sig_handle != 0 && sig_handle <= ctx->num_signals) ? ctx->signals[sig_handle - 1] : NULL;
+                    if (sig && sig->active && ctx->ev_listener_ref != NULL) {
+                        atomic_store_explicit(&sig->err, 0, memory_order_release);
+                        atomic_store_explicit(&sig->pending, 1, memory_order_release);
+                        MTLSharedEventListener* listener = (__bridge MTLSharedEventListener*)ctx->ev_listener_ref;
+                        [ev4 notifyListener:listener atValue:next_ev block:^(id<MTLSharedEvent> _Nonnull e, uint64_t v) {
+                            (void)e; (void)v;
+                            pthread_mutex_lock(&sig->mu);
+                            atomic_store_explicit(&sig->pending, 0, memory_order_release);
+                            pthread_cond_broadcast(&sig->cv);
+                            pthread_mutex_unlock(&sig->mu);
+                        }];
+                    }
+                    id<MTL4CommandBuffer> cbs[1] = { cb4 };
+                    [q4 commit:cbs count:1];
+                    [q4 signalEvent:ev4 value:next_ev];
+                    if (prof) {
+                        if (s_replay_cnt < 5 || (s_replay_cnt >= 21 && s_replay_cnt <= 24) || (s_replay_cnt % 64 == 0)) {
+                            wait_mtl4_idle_locked(q);
+                            uint64_t prof_t2 = metal_now_ns();
+                            fprintf(stderr, "[metal-prof] step#%llu ops=%zu kern=%u blit=0 bar=%u bar_emit=%u bar_skip=%u pso_sw=%u mtl4=1 | enc=%.1fus gpu=%.1fus wall=%.1fus\n",
+                                    (unsigned long long)s_replay_cnt, num_ops, prof_kern, prof_bar, prof_bar_emit, prof_bar_skip, prof_pso_sw,
+                                    (double)(prof_t1 - prof_t0) / 1000.0,
+                                    (double)(prof_t2 - prof_t1) / 1000.0,
+                                    (double)(prof_t2 - prof_t0) / 1000.0);
+                        }
+                        s_replay_cnt++;
+                    }
+                    pthread_mutex_unlock(&ctx->lock);
+                    return 0;
+                }
+            }
+        }
+
         const int use_concurrent = (q->open_enc_ref == NULL);
         if (ensure_open_encoder_mode_locked(ctx, q, use_concurrent) != 0) {
             pthread_mutex_unlock(&ctx->lock);
