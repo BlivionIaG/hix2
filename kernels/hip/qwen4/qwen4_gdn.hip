@@ -2253,17 +2253,33 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
                     const uint32_t kw = p * 8u + k_half * 4u;
                     const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t0][kw]);
                     const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t1][kw]);
-                    const uint4 q0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
-                    const uint4 q1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
                     __builtin_amdgcn_sched_barrier(0);
-                    #pragma unroll
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        const uint4 sr = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + r * 4u][kw]);
+                    const uint4 sr0 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + 0u][kw]);
+                    const uint4 sr1 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + 4u][kw]);
+                    hix2_kir::kir_dot_u4_pair_f16(w0, sr0, accW0[0], w1, sr0, accW1[0]);
+                    hix2_kir::kir_dot_u4_pair_f16(w0, sr1, accW0[1], w1, sr1, accW1[1]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    {
+                        const uint4 q0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
+                        const uint4 q1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
                         __builtin_amdgcn_sched_barrier(0);
-                        hix2_kir::kir_dot_u4_pair_f16(w0, sr, accW0[r], w1, sr, accW1[r]);
-                        hix2_kir::kir_dot_u4_pair_f16(q0, sr, accQ0[r], q1, sr, accQ1[r]);
-                        __builtin_amdgcn_sched_barrier(0);
+                        hix2_kir::kir_dot_u4_pair_f16(q0, sr0, accQ0[0], q1, sr0, accQ1[0]);
+                        hix2_kir::kir_dot_u4_pair_f16(q0, sr1, accQ0[1], q1, sr1, accQ1[1]);
                     }
+                    __builtin_amdgcn_sched_barrier(0);
+                    const uint4 sr2 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + 8u][kw]);
+                    const uint4 sr3 = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + 12u][kw]);
+                    hix2_kir::kir_dot_u4_pair_f16(w0, sr2, accW0[2], w1, sr2, accW1[2]);
+                    hix2_kir::kir_dot_u4_pair_f16(w0, sr3, accW0[3], w1, sr3, accW1[3]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    {
+                        const uint4 q0 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
+                        const uint4 q1 = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t1][kw]);
+                        __builtin_amdgcn_sched_barrier(0);
+                        hix2_kir::kir_dot_u4_pair_f16(q0, sr2, accQ0[2], q1, sr2, accQ1[2]);
+                        hix2_kir::kir_dot_u4_pair_f16(q0, sr3, accQ0[3], q1, sr3, accQ1[3]);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
                 }
                 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
