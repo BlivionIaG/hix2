@@ -75,6 +75,44 @@ __device__ __forceinline__ void kir_qsa_topk_lds_barrier() {
 #endif
 }
 
+__device__ __forceinline__ void kir_qsa_topk_sort_u32_asc_256(
+    G_PTR(uint32_t) sel_blocks,
+    uint32_t count,
+    uint32_t tid,
+    uint32_t* s_buf,
+    uint32_t buf_cap) {
+    if (count <= 1u || count > buf_cap) return;
+    __threadfence_block();
+    kir_qsa_topk_lds_barrier();
+    uint32_t n_pad = 1u;
+    while (n_pad < count && n_pad < buf_cap) n_pad <<= 1;
+    for (uint32_t i = tid; i < n_pad; i += 256u) {
+        s_buf[i] = (i < count) ? sel_blocks[i] : 0xFFFFFFFFu;
+    }
+    kir_qsa_topk_lds_barrier();
+    const uint32_t half_n = n_pad >> 1;
+    for (uint32_t k = 2u; k <= n_pad; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            const uint32_t lo_mask = j - 1u;
+            for (uint32_t p = tid; p < half_n; p += 256u) {
+                const uint32_t i = ((p & ~lo_mask) << 1) | (p & lo_mask);
+                const uint32_t ixj = i | j;
+                const uint32_t a = s_buf[i];
+                const uint32_t b = s_buf[ixj];
+                const bool asc = ((i & k) == 0u);
+                if ((a > b) == asc) {
+                    s_buf[i] = b;
+                    s_buf[ixj] = a;
+                }
+            }
+            kir_qsa_topk_lds_barrier();
+        }
+    }
+    for (uint32_t i = tid; i < count; i += 256u) {
+        sel_blocks[i] = s_buf[i];
+    }
+}
+
 __device__ __forceinline__ void kir_qsa_topk_exc_scan_pair_256(
     uint32_t v0,
     uint32_t v1,
@@ -225,7 +263,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
     const uint32_t cand0_tot = s.s_cand0_tot;
     const uint32_t rem_k = max_sel - gt0_tot;
 
-    if (cand0_tot == rem_k) {
+    if (cand0_tot == rem_k && max_sel <= kKirQsaTopkCandCap) {
         auto emit_word_a = [&](uint32_t word, uint32_t bi_base) __attribute__((always_inline)) {
             if (((word & 0xFFFFu) >> 4) >= bkt0) sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi_base;
             if ((word >> 20) >= bkt0) sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = bi_base + 1u;
@@ -244,11 +282,12 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
         if (tail0 + tid < n_vis && (static_cast<uint32_t>(scores_u16[tail0 + tid]) >> 4) >= bkt0) {
             sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = tail0 + tid;
         }
+        kir_qsa_topk_sort_u32_asc_256(sel_blocks, max_sel, tid, s.u.lds.s_cand_idx, kKirQsaTopkCandCap);
         if (tid == 0u) sel_counts[0] = max_sel;
         return;
     }
 
-    if (cand0_tot <= kKirQsaTopkCandCap) {
+    if (cand0_tot <= kKirQsaTopkCandCap && max_sel <= kKirQsaTopkCandCap) {
         auto gather_word_b = [&](uint32_t word, uint32_t bi_base) __attribute__((always_inline)) {
             const uint32_t k0 = word & 0xFFFFu;
             const uint32_t h0 = k0 >> 4;
@@ -395,6 +434,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u16_256(
                 }
             }
         }
+        kir_qsa_topk_sort_u32_asc_256(sel_blocks, max_sel, tid, s.u.lds.s_cand_idx, kKirQsaTopkCandCap);
         if (tid == 0u) sel_counts[0] = max_sel;
         return;
     }
