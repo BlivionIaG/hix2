@@ -490,6 +490,7 @@ pub const DowngradeReason = enum(u8) {
     budget_cap,
     draft_alias,
     low_layer_sensitivity,
+    draft_no_resident,
 };
 
 pub const PrecisionDowngradeConfig = struct {
@@ -595,10 +596,17 @@ pub const PrecisionDowngradePolicy = struct {
         var reason: DowngradeReason = .none_full_precision;
 
         if (input.is_draft_step) {
-            chosen = PlaneDepth.min(self.cfg.draft_depth, effective_cap);
-            chosen = PlaneDepth.max(chosen, .base);
-            reason = .draft_alias;
-            self.telemetry.draft_alias_total +|= 1;
+            if (input.resident_depth == .none) {
+                // Nothing resident in VRAM to alias: avoid fetching or claiming a draft hit.
+                chosen = .none;
+                reason = .draft_no_resident;
+            } else {
+                // Strictly cap BitNest draft alias to the resident prefix (zero fetch).
+                chosen = PlaneDepth.min(self.cfg.draft_depth, PlaneDepth.min(effective_cap, input.resident_depth));
+                chosen = PlaneDepth.max(chosen, .base);
+                reason = .draft_alias;
+                self.telemetry.draft_alias_total +|= 1;
+            }
         } else if (!input.is_cache_miss) {
             // Resident hit: keep at least what is already resident up to budget cap.
             chosen = PlaneDepth.min(PlaneDepth.max(input.resident_depth, min_d), effective_cap);
@@ -1313,19 +1321,53 @@ test "PrecisionDowngradePolicy adapts bitwidth to gate weight, miss pressure, se
     try std.testing.expect(@backingInt(d_press.depth) < @backingInt(PlaneDepth.base_r4));
     try std.testing.expectEqual(DowngradeReason.miss_rate_pressure, d_press.reason);
 
-    // Speculative draft uses BitNest base alias.
+    // Speculative draft uses BitNest base alias strictly within resident prefix (zero fetch).
     const d_draft = policy.decide(.{
         .gate_weight_norm = 0.99,
         .is_draft_step = true,
+        .resident_depth = .base,
         .layout = layout,
     });
     try std.testing.expectEqual(PlaneDepth.base, d_draft.depth);
+    try std.testing.expectEqual(@as(u64, 0), d_draft.bytes_to_fetch);
     try std.testing.expectEqual(DowngradeReason.draft_alias, d_draft.reason);
 
     const t = policy.snapshotTelemetry();
     try std.testing.expectEqual(@as(u64, 4), t.decisions_total);
     try std.testing.expectEqual(@as(u64, 3), t.downgrades_total);
+    try std.testing.expectEqual(@as(u64, 1), t.draft_alias_total);
     try std.testing.expect(t.byteSavingsRatio() > 0.4);
+
+    // Draft alias capped to resident prefix even when draft_depth is deeper (resident=.base < draft=.base_r1),
+    // and no-resident case avoids fetching or claiming a draft_alias hit.
+    var deeper_draft_policy = PrecisionDowngradePolicy.init(.{
+        .target_miss_rate = 0.15,
+        .min_depth = .base,
+        .max_depth = .base_r4,
+        .draft_depth = .base_r1,
+    });
+    const d_capped = deeper_draft_policy.decide(.{
+        .gate_weight_norm = 0.99,
+        .is_draft_step = true,
+        .resident_depth = .base,
+        .layout = layout,
+    });
+    try std.testing.expectEqual(PlaneDepth.base, d_capped.depth);
+    try std.testing.expectEqual(@as(u64, 0), d_capped.bytes_to_fetch);
+    try std.testing.expectEqual(DowngradeReason.draft_alias, d_capped.reason);
+    try std.testing.expectEqual(@as(u64, 1), deeper_draft_policy.snapshotTelemetry().draft_alias_total);
+
+    const d_none = deeper_draft_policy.decide(.{
+        .gate_weight_norm = 0.99,
+        .is_draft_step = true,
+        .resident_depth = .none,
+        .layout = layout,
+    });
+    try std.testing.expectEqual(PlaneDepth.none, d_none.depth);
+    try std.testing.expectEqual(@as(u8, 0), d_none.bits);
+    try std.testing.expectEqual(@as(u64, 0), d_none.bytes_to_fetch);
+    try std.testing.expectEqual(DowngradeReason.draft_no_resident, d_none.reason);
+    try std.testing.expectEqual(@as(u64, 1), deeper_draft_policy.snapshotTelemetry().draft_alias_total);
 }
 
 test "UnifiedImportanceArbitrator prioritizes REAP salience and sheds high residuals before pinned bases" {
