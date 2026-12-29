@@ -2192,88 +2192,149 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     const uint32_t b_row = (wave << 4) + (lane >> 1);
     const uint32_t b_kh = lane & 1u;
 
-    for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
-        if (tid < 128u) {
-            const uint32_t a_r = tid >> 2;
-            const uint32_t a_kt = tid & 3u;
-            const uint32_t kt = kt0 + a_kt;
-            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-            if (kt < n_kt && s_pid[a_r] != 0xFFFFFFFFu) {
-                xv = x_u4[static_cast<size_t>(s_xrow[a_r]) * x_row_u4 + kt];
-            }
-            const uint32_t kk = a_kt << 2;
-            smem.gemm.sA[a_r][kk + 0u] = xv.x;
-            smem.gemm.sA[a_r][kk + 1u] = xv.y;
-            smem.gemm.sA[a_r][kk + 2u] = xv.z;
-            smem.gemm.sA[a_r][kk + 3u] = xv.w;
-        }
+    const bool fast_p3 = (cid == 17u || cid == 18u || cid == 38u) && (n_words <= 32u);
+    const bool fast_tri = (cid == 5u || cid == 6u || cid == 9u) && (n_words <= 32u);
+    const bool fast_tri10 = (cid == 10u);
 
-        const bool rt_ok = (b_rt < n_rt);
-        #pragma unroll 1
-        for (uint32_t ki = 0u; ki < 4u; ++ki) {
-            const uint32_t kt = kt0 + ki;
-            uint32_t q03 = 0u, q47 = 0u;
-            if (rt_ok && kt < n_kt) {
-                if ((cid == 5u || cid == 6u || cid == 9u || cid == 17u || cid == 18u || cid == 38u) && n_words <= 32u) {
-                    const uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane);
-                    if (cid == 17u || cid == 18u || cid == 38u) v7_decode_v6_p3sum_from_w(cid, lane, wc, q03, q47);
-                    else v7_decode_v6_tri_from_w(cid, lane, wc, 0u, q03, q47);
-                } else if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
-                    v7_decode_v6_tri_pair(codes, view, is_soa, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
-                } else if (cid == 17u || cid == 18u || cid == 38u) {
-                    v7_decode_v6_p3sum_pair(codes, view, is_soa, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
-                } else if (cid == HIX2_HI2V7_CID_PLAIN8) {
-                    v7_load_plain8_pair(codes, view, is_soa, use_slc, kt, b_rt, n_rt, lane, q03, q47);
-                } else if (cid == HIX2_HI2V7_CID_W4NL_PERM) {
-                    V7W4nlPolicy p_w4nl{};
-                    p_w4nl.init(desc, lane);
-                    p_w4nl.decode(codes, view, is_soa, aligned_aos, use_slc, cid, 32u, kt, b_rt, n_rt, lane, q03, q47);
-                } else if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K2) {
-                    V7MxfpPolicy<16u, 8u> p_mk2{};
-                    p_mk2.init(desc, lane);
-                    p_mk2.decode(codes, view, is_soa, aligned_aos, use_slc, cid, 16u, kt, b_rt, n_rt, lane, q03, q47);
-                } else if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K3) {
-                    V7MxfpPolicy<24u, 12u> p_mk3{};
-                    p_mk3.init(desc, lane);
-                    p_mk3.decode(codes, view, is_soa, aligned_aos, use_slc, cid, 24u, kt, b_rt, n_rt, lane, q03, q47);
+    auto run_kt_loop = [&](auto mode_tag) {
+        constexpr int kMode = decltype(mode_tag)::value;
+        // kMode: 0=p3sum(n_words<=32), 1=tri(5,6,9,n_words<=32), 2=tri10(10), 3=generic
+        for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+            if (tid < 128u) {
+                const uint32_t a_r = tid >> 2;
+                const uint32_t a_kt = tid & 3u;
+                const uint32_t kt = kt0 + a_kt;
+                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                if (kt < n_kt && s_pid[a_r] != 0xFFFFFFFFu) {
+                    xv = x_u4[static_cast<size_t>(s_xrow[a_r]) * x_row_u4 + kt];
+                }
+                const uint32_t kk = a_kt << 2;
+                smem.gemm.sA[a_r][kk + 0u] = xv.x;
+                smem.gemm.sA[a_r][kk + 1u] = xv.y;
+                smem.gemm.sA[a_r][kk + 2u] = xv.z;
+                smem.gemm.sA[a_r][kk + 3u] = xv.w;
+            }
+
+            const bool rt_ok = (b_rt < n_rt);
+            if constexpr (kMode == 0 || kMode == 1) {
+                uint32_t wc[4];
+                #pragma unroll
+                for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                    const uint32_t kt = kt0 + ki;
+                    wc[ki] = (rt_ok && kt < n_kt)
+                        ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
+                        : 0u;
+                }
+                #pragma unroll
+                for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                    uint32_t q03 = 0u, q47 = 0u;
+                    if (rt_ok && (kt0 + ki) < n_kt) {
+                        if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[ki], q03, q47);
+                        else v7_decode_v6_tri_from_w(cid, lane, wc[ki], 0u, q03, q47);
+                    }
+                    const uint32_t kk = (ki << 2) + (b_kh << 1);
+                    smem.gemm.sB[b_row][kk + 0u] = q03;
+                    smem.gemm.sB[b_row][kk + 1u] = q47;
+                }
+            } else if constexpr (kMode == 2) {
+                uint32_t w_lo[4], w_hi[4];
+                #pragma unroll
+                for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                    const uint32_t kt = kt0 + ki;
+                    if (rt_ok && kt < n_kt) {
+                        v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane, w_lo[ki], w_hi[ki]);
+                    } else {
+                        w_lo[ki] = 0u;
+                        w_hi[ki] = 0u;
+                    }
+                }
+                #pragma unroll
+                for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                    uint32_t q03 = 0u, q47 = 0u;
+                    if (rt_ok && (kt0 + ki) < n_kt) {
+                        hix2_v6_decode_cid10_pre_w(lane, w_lo[ki], w_hi[ki], q03, q47);
+                    }
+                    const uint32_t kk = (ki << 2) + (b_kh << 1);
+                    smem.gemm.sB[b_row][kk + 0u] = q03;
+                    smem.gemm.sB[b_row][kk + 1u] = q47;
+                }
+            } else {
+                #pragma unroll 1
+                for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                    const uint32_t kt = kt0 + ki;
+                    uint32_t q03 = 0u, q47 = 0u;
+                    if (rt_ok && kt < n_kt) {
+                        if (cid == HIX2_HI2V7_CID_PLAIN8) {
+                            v7_load_plain8_pair(codes, view, is_soa, use_slc, kt, b_rt, n_rt, lane, q03, q47);
+                        } else if (cid == HIX2_HI2V7_CID_W4NL_PERM) {
+                            V7W4nlPolicy p_w4nl{};
+                            p_w4nl.init(desc, lane);
+                            p_w4nl.decode(codes, view, is_soa, aligned_aos, use_slc, cid, 32u, kt, b_rt, n_rt, lane, q03, q47);
+                        } else if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K2) {
+                            V7MxfpPolicy<16u, 8u> p_mk2{};
+                            p_mk2.init(desc, lane);
+                            p_mk2.decode(codes, view, is_soa, aligned_aos, use_slc, cid, 16u, kt, b_rt, n_rt, lane, q03, q47);
+                        } else if (cid == HIX2_HI2V7_CID_MXFP_E2M1_K3) {
+                            V7MxfpPolicy<24u, 12u> p_mk3{};
+                            p_mk3.init(desc, lane);
+                            p_mk3.decode(codes, view, is_soa, aligned_aos, use_slc, cid, 24u, kt, b_rt, n_rt, lane, q03, q47);
+                        } else if (cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
+                            v7_decode_v6_tri_pair(codes, view, is_soa, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
+                        } else if (cid == 17u || cid == 18u || cid == 38u) {
+                            v7_decode_v6_p3sum_pair(codes, view, is_soa, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
+                        }
+                    }
+                    const uint32_t kk = (ki << 2) + (b_kh << 1);
+                    smem.gemm.sB[b_row][kk + 0u] = q03;
+                    smem.gemm.sB[b_row][kk + 1u] = q47;
                 }
             }
-            const uint32_t kk = (ki << 2) + (b_kh << 1);
-            smem.gemm.sB[b_row][kk + 0u] = q03;
-            smem.gemm.sB[b_row][kk + 1u] = q47;
+
+            __syncthreads();
+
+            #pragma unroll 2
+            for (int kk = 0; kk < 16; ++kk) {
+                const uint32_t a0 = smem.gemm.sA[ty + 0u][kk];
+                const uint32_t a1 = smem.gemm.sA[ty + 1u][kk];
+                const uint32_t a2 = smem.gemm.sA[ty + 2u][kk];
+                const uint32_t a3 = smem.gemm.sA[ty + 3u][kk];
+                const uint32_t b0 = smem.gemm.sB[tx + 0u][kk];
+                const uint32_t b1 = smem.gemm.sB[tx + 1u][kk];
+                const uint32_t b2 = smem.gemm.sB[tx + 2u][kk];
+                const uint32_t b3 = smem.gemm.sB[tx + 3u][kk];
+                acc[0][0] = hix2_kir::kir_dot4_i8(b0, a0, acc[0][0]);
+                acc[0][1] = hix2_kir::kir_dot4_i8(b1, a0, acc[0][1]);
+                acc[0][2] = hix2_kir::kir_dot4_i8(b2, a0, acc[0][2]);
+                acc[0][3] = hix2_kir::kir_dot4_i8(b3, a0, acc[0][3]);
+                acc[1][0] = hix2_kir::kir_dot4_i8(b0, a1, acc[1][0]);
+                acc[1][1] = hix2_kir::kir_dot4_i8(b1, a1, acc[1][1]);
+                acc[1][2] = hix2_kir::kir_dot4_i8(b2, a1, acc[1][2]);
+                acc[1][3] = hix2_kir::kir_dot4_i8(b3, a1, acc[1][3]);
+                acc[2][0] = hix2_kir::kir_dot4_i8(b0, a2, acc[2][0]);
+                acc[2][1] = hix2_kir::kir_dot4_i8(b1, a2, acc[2][1]);
+                acc[2][2] = hix2_kir::kir_dot4_i8(b2, a2, acc[2][2]);
+                acc[2][3] = hix2_kir::kir_dot4_i8(b3, a2, acc[2][3]);
+                acc[3][0] = hix2_kir::kir_dot4_i8(b0, a3, acc[3][0]);
+                acc[3][1] = hix2_kir::kir_dot4_i8(b1, a3, acc[3][1]);
+                acc[3][2] = hix2_kir::kir_dot4_i8(b2, a3, acc[3][2]);
+                acc[3][3] = hix2_kir::kir_dot4_i8(b3, a3, acc[3][3]);
+            }
+
+            __syncthreads();
         }
-
-        __syncthreads();
-
-        #pragma unroll 2
-        for (int kk = 0; kk < 16; ++kk) {
-            const uint32_t a0 = smem.gemm.sA[ty + 0u][kk];
-            const uint32_t a1 = smem.gemm.sA[ty + 1u][kk];
-            const uint32_t a2 = smem.gemm.sA[ty + 2u][kk];
-            const uint32_t a3 = smem.gemm.sA[ty + 3u][kk];
-            const uint32_t b0 = smem.gemm.sB[tx + 0u][kk];
-            const uint32_t b1 = smem.gemm.sB[tx + 1u][kk];
-            const uint32_t b2 = smem.gemm.sB[tx + 2u][kk];
-            const uint32_t b3 = smem.gemm.sB[tx + 3u][kk];
-            acc[0][0] = hix2_kir::kir_dot4_i8(b0, a0, acc[0][0]);
-            acc[0][1] = hix2_kir::kir_dot4_i8(b1, a0, acc[0][1]);
-            acc[0][2] = hix2_kir::kir_dot4_i8(b2, a0, acc[0][2]);
-            acc[0][3] = hix2_kir::kir_dot4_i8(b3, a0, acc[0][3]);
-            acc[1][0] = hix2_kir::kir_dot4_i8(b0, a1, acc[1][0]);
-            acc[1][1] = hix2_kir::kir_dot4_i8(b1, a1, acc[1][1]);
-            acc[1][2] = hix2_kir::kir_dot4_i8(b2, a1, acc[1][2]);
-            acc[1][3] = hix2_kir::kir_dot4_i8(b3, a1, acc[1][3]);
-            acc[2][0] = hix2_kir::kir_dot4_i8(b0, a2, acc[2][0]);
-            acc[2][1] = hix2_kir::kir_dot4_i8(b1, a2, acc[2][1]);
-            acc[2][2] = hix2_kir::kir_dot4_i8(b2, a2, acc[2][2]);
-            acc[2][3] = hix2_kir::kir_dot4_i8(b3, a2, acc[2][3]);
-            acc[3][0] = hix2_kir::kir_dot4_i8(b0, a3, acc[3][0]);
-            acc[3][1] = hix2_kir::kir_dot4_i8(b1, a3, acc[3][1]);
-            acc[3][2] = hix2_kir::kir_dot4_i8(b2, a3, acc[3][2]);
-            acc[3][3] = hix2_kir::kir_dot4_i8(b3, a3, acc[3][3]);
-        }
-
-        __syncthreads();
+    };
+    struct Tag0 { enum { value = 0 }; };
+    struct Tag1 { enum { value = 1 }; };
+    struct Tag2 { enum { value = 2 }; };
+    struct Tag3 { enum { value = 3 }; };
+    if (fast_p3) {
+        run_kt_loop(Tag0{});
+    } else if (fast_tri) {
+        run_kt_loop(Tag1{});
+    } else if (fast_tri10) {
+        run_kt_loop(Tag2{});
+    } else {
+        run_kt_loop(Tag3{});
     }
 
     G_CPTR(float) row_sc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
