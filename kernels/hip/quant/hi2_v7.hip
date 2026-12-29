@@ -2462,8 +2462,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         const uint32_t a_w = aw[k];
                         #pragma unroll
                         for (int mi = 0; mi < 4; ++mi) {
-                            const uint32_t av_r = hix2_readfirst_u32(
-                                static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                            const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
                             acc[mi][0] = hix2_kir::kir_dot4_i8(bc.x, av_r, acc[mi][0]);
                             acc[mi][1] = hix2_kir::kir_dot4_i8(bc.y, av_r, acc[mi][1]);
                             acc[mi][2] = hix2_kir::kir_dot4_i8(bc.z, av_r, acc[mi][2]);
