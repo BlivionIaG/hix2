@@ -207,7 +207,42 @@ __device__ __forceinline__ void moe_combine_impl(
                 uint4 sv = sh_pre;
                 if (p != tid) sv = sh4[p];
                 float acc[8];
-                combine_u4_chunk_sv<IsEP>(sv, rt4, s_rw, s_owned, K, nv4, p, sg, acc);
+                if (K <= 8u) {
+                    uint4 rbuf[8];
+                    float wbuf[8];
+                    uint32_t cnt = 0u;
+                    for (uint32_t k = 0u; k < K; ++k) {
+                        if constexpr (IsEP) {
+                            if (s_owned[k] == 0u) continue;
+                        }
+                        const float w = s_rw[k];
+                        if (w == 0.0f) continue;
+                        rbuf[cnt] = rt4[static_cast<uint64_t>(k) * nv4 + p];
+                        wbuf[cnt] = w;
+                        ++cnt;
+                    }
+                    const uint32_t sw[4] = { sv.x, sv.y, sv.z, sv.w };
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float a, b;
+                        hix2_unpack_h2_word(sw[j], a, b);
+                        acc[2 * j] = sg * a;
+                        acc[2 * j + 1] = sg * b;
+                    }
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        const uint32_t rwords[4] = { rbuf[i].x, rbuf[i].y, rbuf[i].z, rbuf[i].w };
+                        const float w = wbuf[i];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            float a, b;
+                            hix2_unpack_h2_word(rwords[j], a, b);
+                            acc[2 * j] += w * a;
+                            acc[2 * j + 1] += w * b;
+                        }
+                    }
+                } else {
+                    combine_u4_chunk_sv<IsEP>(sv, rt4, s_rw, s_owned, K, nv4, p, sg, acc);
+                }
                 out4[p] = make_uint4(
                     hix2_pack_h2_bits(acc[0], acc[1]),
                     hix2_pack_h2_bits(acc[2], acc[3]),
