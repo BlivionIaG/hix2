@@ -3777,7 +3777,7 @@ pub const MtpRuntime = struct {
         if (try mrc.prepare(self.allocator, engine.device, caches_g[0..w], engine.tp_queues[0..w], dev_idxs_g[0..w], chain_key)) {
             if (engine.cfg.enforce_zero_eager_decode) {
                 for (0..w) |r| {
-                    if (mrc.entries[r].graph.packets.items.len == 0) return error.EagerDecodeForbidden;
+                    if (!mrc.entries[r].graph.hasRecordedOps()) return error.EagerDecodeForbidden;
                 }
             }
             for (0..w) |r| {
@@ -3958,7 +3958,7 @@ pub const MtpRuntime = struct {
             try mrc.endAndPatchAll(engine.device, engine.tp_queues[0..w], chain_ctxs[0..w]);
             if (engine.cfg.enforce_zero_eager_decode) {
                 for (0..w) |r| {
-                    if (mrc.entries[r].graph.packets.items.len == 0) return error.EagerDecodeForbidden;
+                    if (!mrc.entries[r].graph.hasRecordedOps()) return error.EagerDecodeForbidden;
                 }
             }
             for (0..w) |r| {
