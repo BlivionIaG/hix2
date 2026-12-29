@@ -244,7 +244,7 @@ pub fn estimateStageWeightsVramBytesEx(
     load_mtp: bool,
 ) !?u64 {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
-        return try fitq_loader.estimateFitqStageWeightsVramBytes(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard);
+        return try fitq_loader.estimateFitqStageWeightsVramBytesEx(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard, load_mtp);
     }
     if (isFitq2Pack(pack_path)) {
         return try fitq2_loader.estimateFitq2StageWeightsVramBytesEx(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard, load_mtp);

@@ -4680,6 +4680,10 @@ pub const Qwen4Engine = struct {
         return backend_mod.EngineBackend.from(@This(), self);
     }
 
+    pub fn shouldSyncPpMtp(has_mtp: bool, sampling: api.SamplingParams) bool {
+        return has_mtp and sampling.temperature <= 0.0;
+    }
+
     pub fn setPpChannels(
         self: *Qwen4Engine,
         pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
@@ -4719,7 +4723,9 @@ pub const Qwen4Engine = struct {
             try self.ensureRangeAllRanks(slot_idx, pos_start, tokens.len);
         }
         var out_tok: [1]u32 = .{0};
-        if (self.mtp) |*mt| {
+        const sync_mtp: bool = shouldSyncPpMtp(self.mtp != null, sampling);
+        if (sync_mtp) {
+            const mt = &(self.mtp.?);
             const ms = &mt.slots[slot_idx];
             if (pos_start > 0 and ms.last_req_id == sl.req_id and ms.synced_pos + 1 == pos_start) {
                 const w: usize = @intCast(self.tp_world);
@@ -4740,7 +4746,8 @@ pub const Qwen4Engine = struct {
         }};
         try forward.forwardBatch(self, &item, &out_tok);
         sl.processed_pos = pos_start + tokens.len;
-        if (self.mtp) |*mt| {
+        if (sync_mtp) {
+            const mt = &(self.mtp.?);
             const w: usize = @intCast(self.tp_world);
             const HCH: usize = @as(usize, self.w.mc.hc_count) * @as(usize, self.w.mc.hidden_size);
             if (tokens.len > 1) {
@@ -6659,4 +6666,10 @@ test "Qwen4Engine skips vision loading on non-embedding PP stages" {
     try std.testing.expect(Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[0]));
     try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[1]));
     try std.testing.expect(!Qwen4Engine.shouldLoadVisionForStage(false, true, plan.stages[2]));
+}
+
+test "Qwen4Engine skips PP MTP maintenance for stochastic requests" {
+    try std.testing.expect(Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.0 }));
+    try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(true, .{ .temperature = 0.7 }));
+    try std.testing.expect(!Qwen4Engine.shouldSyncPpMtp(false, .{ .temperature = 0.0 }));
 }

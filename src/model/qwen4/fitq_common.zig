@@ -2416,4 +2416,11 @@ test "fitq_common stage slicing partitions embed, layers, and head for PP=2" {
     const st1_host_emb = try estimateStageWeightsVramBytesFromSource(MockSource, &src, &mc, st1, 1, true, false, opts);
     try std.testing.expect(st0_host_emb < st0_dev_emb);
     try std.testing.expectEqual(st1_dev_emb, st1_host_emb);
+
+    // load_mtp=true on stage 1 (has_head=true, has_embed=false) adds MTP weights and
+    // embedding VRAM when host_embed=false, while host_embed=true subtracts the embedding.
+    const st1_mtp_dev_emb = try estimateStageWeightsVramBytesExFromSource(MockSource, &src, &mc, st1, 1, false, false, true, opts);
+    const st1_mtp_host_emb = try estimateStageWeightsVramBytesExFromSource(MockSource, &src, &mc, st1, 1, true, false, true, opts);
+    try std.testing.expect(st1_mtp_host_emb > st1_host_emb);
+    try std.testing.expect(st1_mtp_dev_emb > st1_mtp_host_emb);
 }
