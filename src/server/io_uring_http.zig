@@ -203,6 +203,19 @@ const EngineEvent = union(enum) {
     },
 };
 
+const StreamedToolCallAcc = struct {
+    id: []u8 = &.{},
+    name: []u8 = &.{},
+    args: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *StreamedToolCallAcc, alloc: std.mem.Allocator) void {
+        if (self.id.len > 0) alloc.free(self.id);
+        if (self.name.len > 0) alloc.free(self.name);
+        self.args.deinit(alloc);
+        self.* = .{};
+    }
+};
+
 const ConnState = struct {
     in_use: bool = false,
     closing: bool = false,
@@ -236,9 +249,11 @@ const ConnState = struct {
     stream_dec: ?tok_mod.BpeTokenizer.StreamDecoder = null,
     native_protocol: bool = false,
     allow_native_tools: bool = false,
+    parallel_tool_calls: bool = true,
     emit_anthropic_thinking: bool = false,
     native_stream: tool_calls_mod.NativeStream = .{},
     reasoning_acc: std.ArrayList(u8) = .empty,
+    responses_calls: std.ArrayList(StreamedToolCallAcc) = .empty,
     stop_sequences: [][]u8 = &.{},
     stop_matcher: api.StopMatcher = .{},
     stop_triggered: bool = false,
@@ -879,6 +894,8 @@ pub const IoUringHttpServer = struct {
         c.audio_acc.deinit(self.allocator);
         c.native_stream.deinit(self.allocator);
         c.reasoning_acc.deinit(self.allocator);
+        for (c.responses_calls.items) |*rc| rc.deinit(self.allocator);
+        c.responses_calls.deinit(self.allocator);
         c.stop_matcher.deinit(self.allocator);
         c.decode_constraint.deinit();
         for (c.stop_sequences) |s| self.allocator.free(s);
@@ -1671,7 +1688,10 @@ pub const IoUringHttpServer = struct {
                 c.audio_acc.clearRetainingCapacity();
                 c.native_protocol = (req.route == .chat_completions or req.route == .responses or req.route == .anthropic_messages);
                 c.allow_native_tools = c.native_protocol and req.allow_native_tools;
+                c.parallel_tool_calls = req.parallel_tool_calls;
                 c.emit_anthropic_thinking = (req.route == .anthropic_messages) and req.emit_anthropic_thinking;
+                for (c.responses_calls.items) |*rc| rc.deinit(self.allocator);
+                c.responses_calls.clearRetainingCapacity();
                 c.native_stream.deinit(self.allocator);
                 c.native_stream = if (c.native_protocol) blk: {
                     var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
@@ -1927,6 +1947,8 @@ pub const IoUringHttpServer = struct {
     fn emitNativeToolDeltas(self: *IoUringHttpServer, c: *ConnState, deltas: []const tool_calls_mod.ToolCallDelta) !void {
         if (!c.stream or !c.allow_native_tools or deltas.len == 0) return;
         for (deltas) |td| {
+            // Honor parallel_tool_calls: false by suppressing calls beyond index 0.
+            if (!c.parallel_tool_calls and td.index > 0) continue;
             if (td.id.len > 0) c.streamed_tool_calls += 1;
             if (c.route == .anthropic_messages) {
                 if (td.id.len > 0) {
@@ -1947,7 +1969,23 @@ pub const IoUringHttpServer = struct {
                     }.run);
                 }
             } else if (c.route == .responses) {
+                while (c.responses_calls.items.len <= td.index) {
+                    try c.responses_calls.append(self.allocator, .{});
+                }
+                var rc = &c.responses_calls.items[td.index];
+                if (td.id.len > 0) {
+                    if (rc.id.len > 0) self.allocator.free(rc.id);
+                    rc.id = try self.allocator.dupe(u8, td.id);
+                    if (rc.name.len > 0) self.allocator.free(rc.name);
+                    rc.name = try self.allocator.dupe(u8, td.name);
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, td.index, rc.id, rc.name }, struct {
+                        fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                            try api.appendResponsesSseOutputItemAdded(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3]);
+                        }
+                    }.run);
+                }
                 if (td.arguments_delta.len > 0) {
+                    try rc.args.appendSlice(self.allocator, td.arguments_delta);
                     try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, td.index, td.arguments_delta }, struct {
                         fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
                             try api.appendResponsesSseFunctionArgsDelta(alloc, out, ctx[0], ctx[1], ctx[2]);
@@ -1969,8 +2007,9 @@ pub const IoUringHttpServer = struct {
         ci: usize,
         c: *ConnState,
         d: backend_mod.TokenDelta,
-        calls: []const mistral5_tools.ToolCall,
+        raw_calls: []const mistral5_tools.ToolCall,
     ) !void {
+        const calls = if (!c.parallel_tool_calls and raw_calls.len > 1) raw_calls[0..1] else raw_calls;
         const has_calls = c.allow_native_tools and (calls.len > 0 or c.streamed_tool_calls > 0);
         if (c.route == .anthropic_messages) {
             try self.closeOpenAnthropicBlock(c);
@@ -2017,10 +2056,29 @@ pub const IoUringHttpServer = struct {
         }
         if (c.route == .responses) {
             const reasoning_content: ?[]const u8 = if (c.reasoning_acc.items.len > 0) c.reasoning_acc.items else null;
+            var assembled_calls = std.ArrayList(mistral5_tools.ToolCall).empty;
+            defer assembled_calls.deinit(self.allocator);
+            if (c.allow_native_tools and c.responses_calls.items.len > 0) {
+                const limit = if (!c.parallel_tool_calls) @min(@as(usize, 1), c.responses_calls.items.len) else c.responses_calls.items.len;
+                for (c.responses_calls.items[0..limit]) |rc| {
+                    if (rc.id.len == 0 or rc.name.len == 0) continue;
+                    try assembled_calls.append(self.allocator, .{
+                        .id = rc.id,
+                        .name = rc.name,
+                        .arguments = rc.args.items,
+                    });
+                }
+            }
+            const resp_calls: []const mistral5_tools.ToolCall = if (assembled_calls.items.len > 0)
+                assembled_calls.items
+            else if (c.allow_native_tools)
+                calls
+            else
+                &.{};
             try appendHttpChunkWith(
                 self.allocator,
                 &c.tx_pending,
-                .{ c.req_id, c.model_name, reasoning_content, c.stream_text_acc.items, if (c.allow_native_tools) calls else &.{}, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens },
+                .{ c.req_id, c.model_name, reasoning_content, c.stream_text_acc.items, resp_calls, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens },
                 struct {
                     fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
                         try api.appendResponsesSseCompleted(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7]);
@@ -2065,8 +2123,9 @@ pub const IoUringHttpServer = struct {
         ci: usize,
         c: *ConnState,
         d: backend_mod.TokenDelta,
-        calls: []const mistral5_tools.ToolCall,
+        raw_calls: []const mistral5_tools.ToolCall,
     ) !void {
+        const calls = if (!c.parallel_tool_calls and raw_calls.len > 1) raw_calls[0..1] else raw_calls;
         const has_calls = c.allow_native_tools and calls.len > 0;
         const reasoning_content: ?[]const u8 = if (c.reasoning_acc.items.len > 0) c.reasoning_acc.items else null;
         if (c.route == .anthropic_messages) {
@@ -6096,4 +6155,163 @@ test "IoUringHttpServer forwards DecodeConstraint to vocab_mask_hook and fails c
         try std.testing.expect(hook_state.saw_enabled_dc);
         try std.testing.expect(hook_state.saw_required_tc);
     }
+}
+
+test "IoUringHttpServer preserves streamed Responses tool calls and enforces parallel_tool_calls=false" {
+    const allocator = std.testing.allocator;
+    const tok_json =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<think>", "special": true},
+        \\    {"id": 1, "content": "</think>", "special": true},
+        \\    {"id": 2, "content": "<tool_call>", "special": true},
+        \\    {"id": 3, "content": "</tool_call>", "special": true}
+        \\  ],
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "<think>": 0, "</think>": 1, "<tool_call>": 2, "</tool_call>": 3,
+        \\      "ok": 4,
+        \\      "\n<function=bash>\n<parameter=command>\nuname -a\n</parameter>\n</function>\n": 5,
+        \\      "\n<function=read>\n<parameter=path>\nsrc/a.zig\n</parameter>\n</function>\n": 6
+        \\    },
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    var tok = try tok_mod.BpeTokenizer.loadFromSlice(allocator, tok_json);
+    defer tok.deinit();
+
+    const MockParallelEngine = struct {
+        next_id: u64 = 1,
+        queue: std.ArrayList(backend_mod.TokenDelta) = .empty,
+
+        pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.queue.deinit(alloc);
+        }
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            const rid = self.next_id;
+            self.next_id += 1;
+            const seq = [_]u32{ 4, 2, 5, 3, 2, 6, 3 };
+            for (seq, 0..) |tid, i| {
+                try self.queue.append(std.heap.page_allocator, .{
+                    .req_id = rid,
+                    .token_id = tid,
+                    .finished = (i + 1 == seq.len),
+                    .finish_reason = "stop",
+                    .prompt_tokens = 10,
+                    .completion_tokens = i + 1,
+                    .cached_prompt_tokens = 4,
+                });
+            }
+            return rid;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return true;
+        }
+        pub fn step(self: *@This()) !bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            const out = try alloc.dupe(backend_mod.TokenDelta, self.queue.items);
+            self.queue.clearRetainingCapacity();
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.queue.items.len > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .arch = .qwen4_moe, .chat_template = .chatml, .max_seq_len = 65536 };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    var mock = MockParallelEngine{};
+    defer mock.deinit(std.heap.page_allocator);
+    const backend = backend_mod.EngineBackend.from(MockParallelEngine, &mock);
+    var srv = if (comptime is_linux)
+        (IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, &tok, .{
+            .served_model_name = "qwen4-test",
+            .chat_template = .chatml,
+        }) catch |err| switch (err) {
+            error.PermissionDenied, error.SystemOutdated => return,
+            else => return err,
+        })
+    else
+        try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, &tok, .{
+            .served_model_name = "qwen4-test",
+            .chat_template = .chatml,
+        });
+    defer srv.deinit();
+
+    const Ctx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const pa = std.heap.page_allocator;
+
+            // 1. Streaming /v1/responses with default parallel_tool_calls=true:
+            //    response.output_item.added precedes deltas, and response.completed includes BOTH function_call items.
+            const b1 = "{\"model\":\"qwen4-test\",\"stream\":true,\"input\":\"run\",\"tools\":[{\"type\":\"function\",\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}},{\"type\":\"function\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}]}";
+            const req1 = std.fmt.allocPrint(pa, "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b1.len, b1 }) catch return;
+            defer pa.free(req1);
+            const r1 = tcpExchange(pa, c.port, req1, "event: response.completed") catch return;
+            defer pa.free(r1);
+            const added_pos = std.mem.indexOf(u8, r1, "event: response.output_item.added") orelse return;
+            const delta_pos = std.mem.indexOf(u8, r1, "event: response.function_call_arguments.delta") orelse return;
+            if (added_pos >= delta_pos) return;
+            if (std.mem.indexOf(u8, r1, "\"name\":\"bash\"") == null) return;
+            if (std.mem.indexOf(u8, r1, "\"name\":\"read\"") == null) return;
+            const comp_pos = std.mem.indexOf(u8, r1, "event: response.completed\ndata: ") orelse return;
+            const comp_tail = r1[comp_pos + "event: response.completed\ndata: ".len ..];
+            if (std.mem.indexOf(u8, comp_tail, "\"type\":\"function_call\"") == null) return;
+            if (std.mem.indexOf(u8, comp_tail, "\"name\":\"bash\"") == null) return;
+            if (std.mem.indexOf(u8, comp_tail, "\"name\":\"read\"") == null) return;
+            if (std.mem.indexOf(u8, comp_tail, "uname -a") == null) return;
+            if (std.mem.indexOf(u8, comp_tail, "src/a.zig") == null) return;
+
+            // 2. Streaming /v1/responses with parallel_tool_calls=false: only bash emitted & completed.
+            const b2 = "{\"model\":\"qwen4-test\",\"stream\":true,\"parallel_tool_calls\":false,\"input\":\"run\",\"tools\":[{\"type\":\"function\",\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}},{\"type\":\"function\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}]}";
+            const req2 = std.fmt.allocPrint(pa, "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b2.len, b2 }) catch return;
+            defer pa.free(req2);
+            const r2 = tcpExchange(pa, c.port, req2, "event: response.completed") catch return;
+            defer pa.free(r2);
+            if (std.mem.indexOf(u8, r2, "\"name\":\"bash\"") == null) return;
+            if (std.mem.indexOf(u8, r2, "\"name\":\"read\"") != null) return;
+            if (std.mem.indexOf(u8, r2, "src/a.zig") != null) return;
+
+            // 3. Non-streaming /v1/chat/completions with parallel_tool_calls=false: max 1 tool call.
+            const b3 = "{\"model\":\"qwen4-test\",\"stream\":false,\"parallel_tool_calls\":false,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"run\"}]}";
+            const req3 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b3.len, b3 }) catch return;
+            defer pa.free(req3);
+            const r3 = tcpExchange(pa, c.port, req3, "\"tool_calls\"") catch return;
+            defer pa.free(r3);
+            if (std.mem.indexOf(u8, r3, "\"name\":\"bash\"") == null) return;
+            if (std.mem.indexOf(u8, r3, "\"name\":\"read\"") != null) return;
+
+            // 4. Streaming /v1/chat/completions with parallel_tool_calls=false: only index 0 streamed.
+            const b4 = "{\"model\":\"qwen4-test\",\"stream\":true,\"parallel_tool_calls\":false,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"run\"}]}";
+            const req4 = std.fmt.allocPrint(pa, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b4.len, b4 }) catch return;
+            defer pa.free(req4);
+            const r4 = tcpExchange(pa, c.port, req4, "data: [DONE]") catch return;
+            defer pa.free(r4);
+            if (std.mem.indexOf(u8, r4, "\"name\":\"bash\"") == null) return;
+            if (std.mem.indexOf(u8, r4, "\"name\":\"read\"") != null) return;
+            if (std.mem.indexOf(u8, r4, "\"index\":1") != null) return;
+
+            c.ok.store(true, .release);
+        }
+    };
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    try std.testing.expect(ctx.ok.load(.acquire));
 }

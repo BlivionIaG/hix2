@@ -3188,6 +3188,26 @@ pub fn appendResponsesSseTextDelta(
     try out.appendSlice(allocator, "}\n\n");
 }
 
+pub fn appendResponsesSseOutputItemAdded(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    output_index: usize,
+    call_id: []const u8,
+    name: []const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_hix2_{d}_{d}\",\"call_id\":",
+        .{ output_index, req_id, output_index },
+    ));
+    try appendJsonEscaped(allocator, out, call_id);
+    try out.appendSlice(allocator, ",\"name\":");
+    try appendJsonEscaped(allocator, out, name);
+    try out.appendSlice(allocator, ",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n");
+}
+
 pub fn appendResponsesSseFunctionArgsDelta(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
