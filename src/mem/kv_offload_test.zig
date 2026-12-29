@@ -1013,6 +1013,8 @@ test "Wave F4 Engram multi-layer lookahead coalescing, NUMA hint, and adaptive i
     defer w.deinit();
     try std.testing.expectEqual(@as(?u16, 1), w.preferredNumaNode());
     try std.testing.expectEqual(@as(?u16, 1), w.snapshotStats().numa_node_hint);
+    try std.testing.expectEqual(@as(u64, 0), w.snapshotStats().bytes_prefetched);
+    try std.testing.expectEqual(@as(u64, 0), w.snapshotStats().bytes_advised);
     try std.testing.expectEqual(engram.IoUringStrategy.madvise, w.activeIoUringStrategy(true));
     try std.testing.expectEqual(engram.IoUringStrategy.read, w.activeIoUringStrategy(false));
 }

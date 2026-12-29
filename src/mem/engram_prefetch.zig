@@ -125,6 +125,7 @@ pub const PrefetchStats = struct {
     batches_dropped_busy: u64 = 0,
     runs_executed: u64 = 0,
     bytes_prefetched: u64 = 0,
+    bytes_advised: u64 = 0,
     pages_skipped_resident: u64 = 0,
     io_uring_batches: u64 = 0,
     io_uring_read_ops: u64 = 0,
@@ -584,6 +585,7 @@ pub const EngramPrefetchWorker = struct {
     fn executeBatch(self: *EngramPrefetchWorker, runs: []const PageRun) void {
         var used_uring = false;
         var batch_bytes: u64 = 0;
+        var advised_bytes: u64 = 0;
         var skipped_pages: u64 = 0;
         var pread_count: u64 = 0;
         var executed_runs: u64 = 0;
@@ -592,7 +594,7 @@ pub const EngramPrefetchWorker = struct {
 
         if (comptime builtin.os.tag == .linux) {
             if (self.cfg.use_io_uring and runs.len > 0) {
-                if (self.tryIoUringBatchLinux(runs, &batch_bytes, &skipped_pages, &executed_runs, &uring_read_ops, &uring_madvise_ops)) {
+                if (self.tryIoUringBatchLinux(runs, &batch_bytes, &advised_bytes, &skipped_pages, &executed_runs, &uring_read_ops, &uring_madvise_ops)) {
                     used_uring = true;
                 }
             }
@@ -649,6 +651,7 @@ pub const EngramPrefetchWorker = struct {
         self.stats.batches_completed += 1;
         self.stats.runs_executed += executed_runs;
         self.stats.bytes_prefetched += batch_bytes;
+        self.stats.bytes_advised += advised_bytes;
         self.stats.pages_skipped_resident += skipped_pages;
         self.stats.pread_ops += pread_count;
         self.stats.io_uring_read_ops += uring_read_ops;
@@ -685,6 +688,7 @@ pub const EngramPrefetchWorker = struct {
         self: *EngramPrefetchWorker,
         runs: []const PageRun,
         batch_bytes: *u64,
+        advised_bytes: *u64,
         skipped_pages: *u64,
         executed_runs: *u64,
         read_ops: *u64,
@@ -704,6 +708,7 @@ pub const EngramPrefetchWorker = struct {
         defer ring.deinit();
 
         var local_bytes: u64 = 0;
+        var local_advised: u64 = 0;
         var local_skipped: u64 = 0;
         var local_executed: u64 = 0;
         var local_reads: u64 = 0;
@@ -735,7 +740,7 @@ pub const EngramPrefetchWorker = struct {
                         sqe.rw_flags = linux.MADV.WILLNEED;
                         sqe.user_data = @intCast(run_idx);
                         inflight_sqes += 1;
-                        local_bytes += chunk_len;
+                        local_advised += chunk_len;
                         local_madvises += 1;
                         moff += chunk_len;
                     }
@@ -782,6 +787,7 @@ pub const EngramPrefetchWorker = struct {
         }
         if (!flushIoUringSqesLinux(&ring, &inflight_sqes, &local_bytes)) return false;
         batch_bytes.* += local_bytes;
+        advised_bytes.* += local_advised;
         skipped_pages.* += local_skipped;
         executed_runs.* += local_executed;
         read_ops.* += local_reads;
