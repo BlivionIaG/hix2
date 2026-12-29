@@ -233,7 +233,7 @@ pub fn readPackVramInfoEx(
 /// Estimates per-stage weight VRAM directly from the pack's stage-filtered entries,
 /// matching `Qwen4Weights.loadFromPackTp` placement rules (without double-charging
 /// embeddings/heads or charging GPU VRAM for host-resident embeddings).
-pub fn estimateStageWeightsVramBytes(
+pub fn estimateStageWeightsVramBytesEx(
     allocator: std.mem.Allocator,
     pack_path: []const u8,
     mc: *const model_config.ModelConfig,
@@ -241,12 +241,13 @@ pub fn estimateStageWeightsVramBytes(
     tp_world: u32,
     host_embed: bool,
     allow_hc_shard: bool,
+    load_mtp: bool,
 ) !?u64 {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.estimateFitqStageWeightsVramBytes(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard);
     }
     if (isFitq2Pack(pack_path)) {
-        return try fitq2_loader.estimateFitq2StageWeightsVramBytes(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard);
+        return try fitq2_loader.estimateFitq2StageWeightsVramBytesEx(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard, load_mtp);
     }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
@@ -259,10 +260,28 @@ pub fn estimateStageWeightsVramBytes(
         .allow_hc_shard = allow_hc_shard,
         .allow_moe_ep = false,
     });
-    const embed_vram_bytes: u64 = if (stage.has_embed and host_embed) types.computeEmbedVramBytes(stream.entries) else 0;
+    const eff_mtp = load_mtp and stage.has_head;
+    const raw_emb: u64 = types.computeEmbedVramBytes(stream.entries);
+    const embed_vram_bytes: u64 = if ((stage.has_embed or eff_mtp) and host_embed) raw_emb else 0;
+    const extra_mtp_emb: u64 = if (eff_mtp and !stage.has_embed) raw_emb else 0;
+    const mtp_bytes: u64 = if (eff_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc_eff, w) + 64 * 1024 else 0;
     const base_vram_bytes: u64 = (try computePreflightWeightVramBytes(stream.entries, &mc_eff, false, w, sh.shard_qsa_kv, sh.hc_sharded, stage)) +|
-        computeHcI8OverheadForLayers(&mc_eff, sh, @intCast(stage.layerCount()));
+        computeHcI8OverheadForLayers(&mc_eff, sh, @intCast(stage.layerCount())) +|
+        extra_mtp_emb +|
+        mtp_bytes;
     return base_vram_bytes -| embed_vram_bytes;
+}
+
+pub fn estimateStageWeightsVramBytes(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    stage: pp_plan.StageSlice,
+    tp_world: u32,
+    host_embed: bool,
+    allow_hc_shard: bool,
+) !?u64 {
+    return estimateStageWeightsVramBytesEx(allocator, pack_path, mc, stage, tp_world, host_embed, allow_hc_shard, false);
 }
 
 pub fn estimateAutoPleRamBytes(ple_ngram_bytes: u64, reserved_extra_bytes: u64) u64 {
@@ -3795,12 +3814,17 @@ pub const Qwen4Weights = struct {
         if (stage.has_head and cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
             return error.MissingMtpWeights;
         }
-        const load_mtp = stage.has_head and (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and
+        const is_full_model = stage.isFullModel(@intCast(num_layers));
+        const load_mtp = stage.has_head and ((is_full_model and cfg.speculator_mode == .auto) or cfg.speculator_mode == .mtp) and
             (cfg.mtp_model_path != null or has_mtp_pack);
 
-        const embed_vram_bytes: usize = if (stage.has_embed and cfg.host_embed) @intCast(types.computeEmbedVramBytes(stream.entries)) else 0;
+        const need_embed = stage.has_embed or load_mtp;
+        const raw_embed_bytes: usize = @intCast(types.computeEmbedVramBytes(stream.entries));
+        const embed_vram_bytes: usize = if (need_embed and cfg.host_embed) raw_embed_bytes else 0;
+        const extra_mtp_embed: usize = if (load_mtp and !stage.has_embed) raw_embed_bytes else 0;
         const base_vram_bytes = types.computeWeightVramBytesTpExStageWithMoeBudget(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv, sh.hc_sharded, cfg.stage, sh.moeShardBudget(&mc)) +
             computeHcI8OverheadForLayers(&mc, sh, @intCast(stage.layerCount())) +
+            extra_mtp_embed +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
         const vram_bytes = base_vram_bytes -| embed_vram_bytes;
 
@@ -3882,7 +3906,7 @@ pub const Qwen4Weights = struct {
         }
 
         const t_emb0 = util.nowNs();
-        if (stage.has_embed) {
+        if (stage.has_embed or load_mtp) {
             const emb_i8_ent = self.stream.?.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
             if (emb_i8_ent.ndim != 2 or
                 emb_i8_ent.shape[0] < @as(usize, @intCast(mc.vocab_size)) or
