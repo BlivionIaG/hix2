@@ -187,12 +187,12 @@ pub const BackendStats = struct {
     ssd_read_energy_uj_rem: u64 = 0,
     /// Exact sub-microjoule remainder numerator modulo `1 MiB` (1024 * 1024).
     ssd_read_energy_frac_rem: u64 = 0,
-    /// Cumulative bytes read from SSD backing store (TBW / read-wear accounting).
-    ssd_tbw_bytes: u64 = 0,
+    /// Cumulative bytes read from SSD backing store (read-volume accounting).
+    ssd_read_bytes: u64 = 0,
 
     pub fn recordReadEnergy(self: *BackendStats, bytes: u64, uj_per_mib: u64) void {
         if (bytes == 0) return;
-        self.ssd_tbw_bytes +|= bytes;
+        self.ssd_read_bytes +|= bytes;
         accumulateSsdReadEnergy(
             &self.ssd_read_energy_mj_est,
             &self.ssd_read_energy_uj_rem,
@@ -1964,12 +1964,12 @@ pub const NvmeExpertSlotRing = struct {
     ssd_read_energy_mj_est: u64 = 0,
     ssd_read_energy_uj_rem: u64 = 0,
     ssd_read_energy_frac_rem: u64 = 0,
-    /// Cumulative bytes read from SSD backing store (TBW / wear accounting).
-    ssd_tbw_bytes: u64 = 0,
+    /// Cumulative bytes read from SSD backing store (read-volume accounting).
+    ssd_read_bytes: u64 = 0,
 
     pub fn recordSsdReadBytes(self: *NvmeExpertSlotRing, bytes: u64) void {
         if (bytes == 0) return;
-        self.ssd_tbw_bytes +|= bytes;
+        self.ssd_read_bytes +|= bytes;
         accumulateSsdReadEnergy(
             &self.ssd_read_energy_mj_est,
             &self.ssd_read_energy_uj_rem,
@@ -2779,7 +2779,7 @@ test "BounceStageMachine validates async transitions, pins, stale generations, a
     try std.testing.expectEqual(@as(u64, 1), sm.stats.stale_completions);
 }
 
-test "FlashMoE RecencyFreqScorer, Tideway prefill reservation, and SSD energy/TBW telemetry" {
+test "FlashMoE RecencyFreqScorer, Tideway prefill reservation, and SSD energy/read-bytes telemetry" {
     const allocator = std.testing.allocator;
 
     // 1. RecencyFreqScorer prefers frequent entry over equally aged 1-hit scan.
@@ -2845,11 +2845,11 @@ test "FlashMoE RecencyFreqScorer, Tideway prefill reservation, and SSD energy/TB
     try std.testing.expect(popped2.key.eql(k0));
     try std.testing.expect(q.isEmpty());
 
-    // 5. SSD read energy & TBW telemetry + RAM-first admission guard.
+    // 5. SSD read energy & read-bytes telemetry + RAM-first admission guard.
     var st = BackendStats{};
     st.recordReadEnergy(1024 * 1024, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
     st.recordReadEnergy(1024 * 1024, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
-    try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), st.ssd_tbw_bytes);
+    try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), st.ssd_read_bytes);
     try std.testing.expectEqual(@as(u64, 2), st.ssd_read_energy_mj_est);
     try std.testing.expectEqual(@as(u64, 400), st.ssd_read_energy_uj_rem);
 
@@ -2901,7 +2901,7 @@ test "SSD energy telemetry retains exact sub-microjoule fractions across 4 KiB r
     for (0..16) |_| {
         st.recordReadEnergy(4096, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
     }
-    try std.testing.expectEqual(@as(u64, 65536), st.ssd_tbw_bytes);
+    try std.testing.expectEqual(@as(u64, 65536), st.ssd_read_bytes);
     try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_mj_est);
     try std.testing.expectEqual(@as(u64, 75), st.ssd_read_energy_uj_rem);
     try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_frac_rem);
@@ -2910,7 +2910,7 @@ test "SSD energy telemetry retains exact sub-microjoule fractions across 4 KiB r
     for (0..240) |_| {
         st.recordReadEnergy(4096, DEFAULT_SSD_READ_ENERGY_UJ_PER_MIB);
     }
-    try std.testing.expectEqual(@as(u64, 1024 * 1024), st.ssd_tbw_bytes);
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), st.ssd_read_bytes);
     try std.testing.expectEqual(@as(u64, 1), st.ssd_read_energy_mj_est);
     try std.testing.expectEqual(@as(u64, 200), st.ssd_read_energy_uj_rem);
     try std.testing.expectEqual(@as(u64, 0), st.ssd_read_energy_frac_rem);
@@ -2923,7 +2923,7 @@ test "SSD energy telemetry retains exact sub-microjoule fractions across 4 KiB r
     var ring = NvmeExpertSlotRing.init(p_be.backend(), pool, hits);
     defer ring.deinit();
     for (0..256) |_| ring.recordSsdReadBytes(4096);
-    try std.testing.expectEqual(@as(u64, 1024 * 1024), ring.ssd_tbw_bytes);
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), ring.ssd_read_bytes);
     try std.testing.expectEqual(@as(u64, 1), ring.ssd_read_energy_mj_est);
     try std.testing.expectEqual(@as(u64, 200), ring.ssd_read_energy_uj_rem);
     try std.testing.expectEqual(@as(u64, 0), ring.ssd_read_energy_frac_rem);
