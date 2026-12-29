@@ -558,4 +558,52 @@ __device__ __forceinline__ void build_moe_unique_groups_cta(
     }
 }
 
+// 4-way load-overlapped FP16 router dot product for single-token (M=1) decode.
+// Gating `USE_SLC` via `hix2_kir::kTargetArch.has_mall()` avoids non-temporal load
+// overhead on RDNA1 while preserving RDNA2/RDNA3 Infinity Cache streaming.
+template <uint32_t USE_SLC>
+__device__ __forceinline__ float router_logits_m1_u4(
+    G_CPTR(uint4) x0,
+    G_CPTR(uint4) gw4,
+    uint32_t h_v4,
+    uint32_t lane) {
+    float acc = 0.0f;
+    uint32_t v = lane;
+    for (; v + 96u < h_v4; v += 128u) {
+        const uint4 g0 = hix2_load_uint4_slc(&gw4[v], USE_SLC);
+        const uint4 g1 = hix2_load_uint4_slc(&gw4[v + 32u], USE_SLC);
+        const uint4 g2 = hix2_load_uint4_slc(&gw4[v + 64u], USE_SLC);
+        const uint4 g3 = hix2_load_uint4_slc(&gw4[v + 96u], USE_SLC);
+        const uint4 q0 = x0[v];
+        const uint4 q1 = x0[v + 32u];
+        const uint4 q2 = x0[v + 64u];
+        const uint4 q3 = x0[v + 96u];
+        acc = hix2_dot2_u32(q0.x, g0.x, acc);
+        acc = hix2_dot2_u32(q0.y, g0.y, acc);
+        acc = hix2_dot2_u32(q0.z, g0.z, acc);
+        acc = hix2_dot2_u32(q0.w, g0.w, acc);
+        acc = hix2_dot2_u32(q1.x, g1.x, acc);
+        acc = hix2_dot2_u32(q1.y, g1.y, acc);
+        acc = hix2_dot2_u32(q1.z, g1.z, acc);
+        acc = hix2_dot2_u32(q1.w, g1.w, acc);
+        acc = hix2_dot2_u32(q2.x, g2.x, acc);
+        acc = hix2_dot2_u32(q2.y, g2.y, acc);
+        acc = hix2_dot2_u32(q2.z, g2.z, acc);
+        acc = hix2_dot2_u32(q2.w, g2.w, acc);
+        acc = hix2_dot2_u32(q3.x, g3.x, acc);
+        acc = hix2_dot2_u32(q3.y, g3.y, acc);
+        acc = hix2_dot2_u32(q3.z, g3.z, acc);
+        acc = hix2_dot2_u32(q3.w, g3.w, acc);
+    }
+    for (; v < h_v4; v += 32u) {
+        const uint4 gq = hix2_load_uint4_slc(&gw4[v], USE_SLC);
+        const uint4 xq = x0[v];
+        acc = hix2_dot2_u32(xq.x, gq.x, acc);
+        acc = hix2_dot2_u32(xq.y, gq.y, acc);
+        acc = hix2_dot2_u32(xq.z, gq.z, acc);
+        acc = hix2_dot2_u32(xq.w, gq.w, acc);
+    }
+    return acc;
+}
+
 }  // namespace hix2_kir_moe_router

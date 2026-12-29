@@ -140,41 +140,7 @@ void hix2_qwen4_router_logits_f32(Hix2Qwen4RouterLogitsArgs args) {
         G_CPTR(uint4) x2 = x0 + ((n_m > 2u) ? 2ull * h_v4 : 0ull);
         G_CPTR(uint4) x3 = x0 + ((n_m > 3u) ? 3ull * h_v4 : 0ull);
         if (n_m == 1u) {
-            uint32_t v = lane;
-            for (; v + 96u < h_v4; v += 128u) {
-                const uint4 g0 = hix2_load_uint4_slc(&gw4[v], kRouterSlc);
-                const uint4 g1 = hix2_load_uint4_slc(&gw4[v + 32u], kRouterSlc);
-                const uint4 g2 = hix2_load_uint4_slc(&gw4[v + 64u], kRouterSlc);
-                const uint4 g3 = hix2_load_uint4_slc(&gw4[v + 96u], kRouterSlc);
-                const uint4 q0 = x0[v];
-                const uint4 q1 = x0[v + 32u];
-                const uint4 q2 = x0[v + 64u];
-                const uint4 q3 = x0[v + 96u];
-                acc[0] = hix2_dot2_u32(q0.x, g0.x, acc[0]);
-                acc[0] = hix2_dot2_u32(q0.y, g0.y, acc[0]);
-                acc[0] = hix2_dot2_u32(q0.z, g0.z, acc[0]);
-                acc[0] = hix2_dot2_u32(q0.w, g0.w, acc[0]);
-                acc[0] = hix2_dot2_u32(q1.x, g1.x, acc[0]);
-                acc[0] = hix2_dot2_u32(q1.y, g1.y, acc[0]);
-                acc[0] = hix2_dot2_u32(q1.z, g1.z, acc[0]);
-                acc[0] = hix2_dot2_u32(q1.w, g1.w, acc[0]);
-                acc[0] = hix2_dot2_u32(q2.x, g2.x, acc[0]);
-                acc[0] = hix2_dot2_u32(q2.y, g2.y, acc[0]);
-                acc[0] = hix2_dot2_u32(q2.z, g2.z, acc[0]);
-                acc[0] = hix2_dot2_u32(q2.w, g2.w, acc[0]);
-                acc[0] = hix2_dot2_u32(q3.x, g3.x, acc[0]);
-                acc[0] = hix2_dot2_u32(q3.y, g3.y, acc[0]);
-                acc[0] = hix2_dot2_u32(q3.z, g3.z, acc[0]);
-                acc[0] = hix2_dot2_u32(q3.w, g3.w, acc[0]);
-            }
-            for (; v < h_v4; v += 32u) {
-                const uint4 gq = hix2_load_uint4_slc(&gw4[v], kRouterSlc);
-                const uint4 xq = x0[v];
-                acc[0] = hix2_dot2_u32(xq.x, gq.x, acc[0]);
-                acc[0] = hix2_dot2_u32(xq.y, gq.y, acc[0]);
-                acc[0] = hix2_dot2_u32(xq.z, gq.z, acc[0]);
-                acc[0] = hix2_dot2_u32(xq.w, gq.w, acc[0]);
-            }
+            acc[0] = hix2_kir_moe_router::router_logits_m1_u4<kRouterSlc>(x0, gw4, h_v4, lane);
         } else {
         for (uint32_t v = lane; v < h_v4; v += 32u) {
             const uint4 gq = hix2_load_uint4_slc(&gw4[v], kRouterSlc);
