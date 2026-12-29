@@ -894,57 +894,101 @@ pub const RouterServer = struct {
         return null;
     }
 
-    /// Polls `/health` on every configured worker once and updates `WorkerRegistry`.
-    pub fn pollAllWorkersOnce(self: *RouterServer) void {
-        var idx: usize = 0;
-        while (true) : (idx += 1) {
+    const PollJob = struct {
+        wid: u32,
+        spec: http_wire.WorkerSpec,
+        prev_entry: ?pd_registry.WorkerEntry,
+    };
+
+    fn pollOneWorker(self: *RouterServer, job: PollJob) void {
+        _ = self.stats.health_polls_total.fetchAdd(1, .monotonic);
+        const res = self.fetchWorkerHealth(job.spec, job.prev_entry) catch {
+            _ = self.stats.health_poll_errors.fetchAdd(1, .monotonic);
             self.mu.lockUncancelable(self.io);
-            if (idx >= self.metas.items.len) {
-                self.mu.unlock(self.io);
+            if (self.findEntryLocked(job.wid)) |cur| {
+                var h = cur.health;
+                h.healthy = false;
+                _ = self.registry.updateHealth(job.wid, h);
+            }
+            self.mu.unlock(self.io);
+            return;
+        };
+        defer if (res.ingest_addr) |ia| self.allocator.free(ia);
+
+        self.mu.lockUncancelable(self.io);
+        var merged_health = res.health;
+        for (self.metas.items) |*m| {
+            if (m.id == job.wid) {
+                m.pd_capable = res.pd_capable;
+                m.accept_prompt_cache_key = res.accept_prompt_cache_key;
+                m.reported_active_seqs = res.health.active_seqs;
+                merged_health.active_seqs = @max(m.reported_active_seqs, m.local_inflight);
+                if (res.ingest_addr) |ia| {
+                    if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
+                    m.pd_ingest_addr = self.allocator.dupe(u8, ia) catch m.pd_ingest_addr;
+                    m.pd_ingest_owned = true;
+                }
                 break;
             }
-            const wid = self.metas.items[idx].id;
-            const spec = self.metas.items[idx].spec;
-            const prev_entry = self.findEntryLocked(wid);
+        }
+        self.registry.upsertWorker(.{
+            .id = job.wid,
+            .role = job.spec.role,
+            .capabilities = res.caps,
+            .health = merged_health,
+        }) catch {};
+        self.mu.unlock(self.io);
+    }
+
+    /// Polls `/health` on every configured worker in parallel (capped at 64
+    /// threads) and updates `WorkerRegistry`.
+    pub fn pollAllWorkersOnce(self: *RouterServer) void {
+        var jobs = std.ArrayList(PollJob).empty;
+        defer jobs.deinit(self.allocator);
+
+        self.mu.lockUncancelable(self.io);
+        jobs.ensureTotalCapacity(self.allocator, self.metas.items.len) catch {
             self.mu.unlock(self.io);
+            return;
+        };
+        for (self.metas.items) |m| {
+            jobs.appendAssumeCapacity(.{
+                .wid = m.id,
+                .spec = m.spec,
+                .prev_entry = self.findEntryLocked(m.id),
+            });
+        }
+        self.mu.unlock(self.io);
 
-            _ = self.stats.health_polls_total.fetchAdd(1, .monotonic);
-            const res = self.fetchWorkerHealth(spec, prev_entry) catch {
-                _ = self.stats.health_poll_errors.fetchAdd(1, .monotonic);
-                self.mu.lockUncancelable(self.io);
-                if (self.findEntryLocked(wid)) |cur| {
-                    var h = cur.health;
-                    h.healthy = false;
-                    _ = self.registry.updateHealth(wid, h);
-                }
-                self.mu.unlock(self.io);
-                continue;
-            };
-            defer if (res.ingest_addr) |ia| self.allocator.free(ia);
+        if (jobs.items.len == 0) return;
+        if (jobs.items.len == 1) {
+            self.pollOneWorker(jobs.items[0]);
+            return;
+        }
 
-            self.mu.lockUncancelable(self.io);
-            var merged_health = res.health;
-            for (self.metas.items) |*m| {
-                if (m.id == wid) {
-                    m.pd_capable = res.pd_capable;
-                    m.accept_prompt_cache_key = res.accept_prompt_cache_key;
-                    m.reported_active_seqs = res.health.active_seqs;
-                    merged_health.active_seqs = @max(m.reported_active_seqs, m.local_inflight);
-                    if (res.ingest_addr) |ia| {
-                        if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
-                        m.pd_ingest_addr = self.allocator.dupe(u8, ia) catch m.pd_ingest_addr;
-                        m.pd_ingest_owned = true;
-                    }
-                    break;
+        const max_poll_threads: usize = 64;
+        const PollBatchCtx = struct {
+            server: *RouterServer,
+            jobs: []const PollJob,
+            next_idx: std.atomic.Value(usize) = .init(0),
+
+            fn run(ctx: *@This()) void {
+                while (true) {
+                    const i = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (i >= ctx.jobs.len) break;
+                    ctx.server.pollOneWorker(ctx.jobs[i]);
                 }
             }
-            self.registry.upsertWorker(.{
-                .id = wid,
-                .role = spec.role,
-                .capabilities = res.caps,
-                .health = merged_health,
-            }) catch {};
-            self.mu.unlock(self.io);
+        };
+        var batch = PollBatchCtx{ .server = self, .jobs = jobs.items };
+        const n_threads = @min(jobs.items.len, max_poll_threads);
+        var threads: [max_poll_threads]?std.Thread = @splat(null);
+        for (0..n_threads - 1) |i| {
+            threads[i] = std.Thread.spawn(.{}, PollBatchCtx.run, .{&batch}) catch null;
+        }
+        batch.run();
+        for (threads[0 .. n_threads - 1]) |t_opt| {
+            if (t_opt) |t| t.join();
         }
     }
 
