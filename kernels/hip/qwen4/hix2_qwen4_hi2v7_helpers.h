@@ -340,7 +340,7 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
                 const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
                 const float val = (dacc[m] + other) * x_sc_base[xr];
                 if (partial_out != nullptr) {
-                    partial_out[m * 16u + dr_in] = val;
+                    partial_out[m * 32u + dr_in] = val;
                 } else {
                     const uint32_t orow = IdentityRows ? m : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
                     qwen4_v7_store_out(out_va, static_cast<uint64_t>(orow) * out_stride + out_off + dr_row, val, out_f32);
@@ -374,7 +374,7 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m(
             const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
             const float val = static_cast<float>(acc[m] + peer) * x_sc_base[xr];
             if (partial_out != nullptr) {
-                partial_out[m * 16u + row_in] = val;
+                partial_out[m * 32u + row_in] = val;
             } else {
                 const uint32_t orow = IdentityRows ? m : static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
                 const uint32_t raw_row = (x_raw_div > 1u) ? (xr / x_raw_div) : xr;
