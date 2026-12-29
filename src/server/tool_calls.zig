@@ -1073,18 +1073,35 @@ fn normalizePythonLiteral(allocator: std.mem.Allocator, trimmed: []const u8) !?[
     return try out.toOwnedSlice(allocator);
 }
 
+/// Returns the exact decimal integer slice for a JSON number token without lossy f64
+/// conversion or `@intFromFloat` traps: accepts plain `i64` integers (e.g. `5`) and
+/// decimal forms with strictly zero fractional digits and no exponent (e.g. `5.0`,
+/// `9007199254740993.0`, `-12.00`). Returns null for fractions or exponents like `1e100`.
+fn parseExactJsonIntString(ns: []const u8) ?[]const u8 {
+    if (ns.len == 0) return null;
+    if (std.fmt.parseInt(i64, ns, 10)) |_| return ns else |_| {}
+    if (std.mem.indexOfAny(u8, ns, "eE") != null) return null;
+    const dot = std.mem.indexOfScalar(u8, ns, '.') orelse return null;
+    const int_part = ns[0..dot];
+    const frac_part = ns[dot + 1 ..];
+    if (frac_part.len == 0) return null;
+    for (frac_part) |ch| {
+        if (ch != '0') return null;
+    }
+    if (std.fmt.parseInt(i64, int_part, 10)) |_| return int_part else |_| {}
+    return null;
+}
+
 fn jsonValueMatchesSchema(val: std.json.Value, schema_type: ParamSchemaType) bool {
     return switch (schema_type) {
         .unknown => true,
         .string => val == .string,
         .integer => switch (val) {
             .integer => true,
-            .float => |f| std.math.isFinite(f) and @trunc(f) == f,
-            .number_string => |ns| blk: {
-                if (std.fmt.parseInt(i64, ns, 10)) |_| break :blk true else |_| {}
-                const f = std.fmt.parseFloat(f64, ns) catch break :blk false;
-                break :blk std.math.isFinite(f) and @trunc(f) == f;
-            },
+            .float => |f| std.math.isFinite(f) and @trunc(f) == f and
+                f >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
+                f < 9223372036854775808.0,
+            .number_string => |ns| parseExactJsonIntString(ns) != null,
             else => false,
         },
         .number => val == .integer or val == .float or val == .number_string,
@@ -1296,19 +1313,11 @@ fn appendTypedJsonParamWithSchema(
         if (std.json.parseFromSlice(std.json.Value, arena.allocator(), trimmed, .{ .parse_numbers = false })) |parsed| {
             if (jsonValueMatchesSchema(parsed.value, schema_type)) {
                 if (schema_type == .integer) {
-                    switch (parsed.value) {
-                        .number_string => |ns| {
-                            if (std.fmt.parseInt(i64, ns, 10)) |_| {
-                                try out.appendSlice(allocator, ns);
-                                return;
-                            } else |_| {}
-                            if (std.fmt.parseFloat(f64, ns)) |f| {
-                                var ibuf: [32]u8 = undefined;
-                                try out.appendSlice(allocator, try std.fmt.bufPrint(&ibuf, "{d}", .{@as(i64, @intFromFloat(f))}));
-                                return;
-                            } else |_| {}
-                        },
-                        else => {},
+                    if (parsed.value == .number_string) {
+                        if (parseExactJsonIntString(parsed.value.number_string)) |exact| {
+                            try out.appendSlice(allocator, exact);
+                            return;
+                        }
                     }
                 }
                 try out.appendSlice(allocator, trimmed);
@@ -1320,6 +1329,12 @@ fn appendTypedJsonParamWithSchema(
                 if (inner.len > 0) {
                     if (std.json.parseFromSlice(std.json.Value, arena.allocator(), inner, .{ .parse_numbers = false })) |ip| {
                         if (jsonValueMatchesSchema(ip.value, schema_type)) {
+                            if (schema_type == .integer and ip.value == .number_string) {
+                                if (parseExactJsonIntString(ip.value.number_string)) |exact| {
+                                    try out.appendSlice(allocator, exact);
+                                    return;
+                                }
+                            }
                             try out.appendSlice(allocator, inner);
                             return;
                         }
@@ -3531,6 +3546,26 @@ test "qwen4 BFCL schema-aware param decoding, Python literals, string preservati
         defer out.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), out.calls.len);
         try std.testing.expectEqualStrings("{\"number\":5}", out.calls[0].arguments);
+    }
+    // 1b. Exact integer coercion: 9007199254740993.0 stays exact (no f64 rounding), 1e100 does not trap
+    {
+        const raw_big = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n9007199254740993.0\n</parameter>\n</function>\n</tool_call>";
+        var out_big = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 10, raw_big, schemas);
+        defer out_big.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_big.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":9007199254740993}", out_big.calls[0].arguments);
+
+        const raw_huge = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n1e100\n</parameter>\n</function>\n</tool_call>";
+        var out_huge = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 11, raw_huge, schemas);
+        defer out_huge.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_huge.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":\"1e100\"}", out_huge.calls[0].arguments);
+
+        const raw_dec = "<tool_call>\n<function=math.factorial>\n<parameter=number>\n\"-12.00\"\n</parameter>\n</function>\n</tool_call>";
+        var out_dec = try parseOutputForTemplateWithSchemas(allocator, .qwen4, 12, raw_dec, schemas);
+        defer out_dec.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), out_dec.calls.len);
+        try std.testing.expectEqualStrings("{\"number\":-12}", out_dec.calls[0].arguments);
     }
     // 2. parallel_3: 3 calls with Python True + prose between calls
     {

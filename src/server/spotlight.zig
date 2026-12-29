@@ -893,7 +893,7 @@ fn appendPromptBoilerplate(
         switch (template) {
             .inkling2 => try prompt.appendSlice(allocator, "<|end|>\n<|start|>assistant\n"),
             .chatml => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n"),
-            .qwen4 => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n"),
+            .qwen4 => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think>"),
             .lfm3 => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think></think>"),
             .mistral5 => try prompt.appendSlice(allocator, "[/INST]"),
             .muse_glimmer => try prompt.appendSlice(allocator, "<|eot|><|start|>assistant to=user<|message|>"),
