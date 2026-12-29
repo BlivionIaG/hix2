@@ -2549,6 +2549,33 @@ pub fn formatChatCompletionJsonWithTools(
 /// Append a streaming OpenAI delta containing complete function calls. Mistral
 /// 5 call payloads are buffered until their JSON object is complete, so each
 /// streamed tool call is self-contained and has a stable index.
+pub fn appendOpenAiSseToolCallDeltaEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    delta: tool_calls_mod.ToolCallDelta,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d}", .{delta.index}));
+    if (delta.id.len > 0) {
+        try out.appendSlice(allocator, ",\"id\":");
+        try appendJsonEscaped(allocator, out, delta.id);
+        try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
+        try appendJsonEscaped(allocator, out, delta.name);
+        try out.appendSlice(allocator, ",\"arguments\":");
+        try appendJsonEscaped(allocator, out, delta.arguments_delta);
+        try out.appendSlice(allocator, "}");
+    } else {
+        try out.appendSlice(allocator, ",\"function\":{\"arguments\":");
+        try appendJsonEscaped(allocator, out, delta.arguments_delta);
+        try out.appendSlice(allocator, "}");
+    }
+    try out.appendSlice(allocator, "}]},\"finish_reason\":null}]}\n\n");
+}
+
 pub fn appendOpenAiSseToolCallsEscaped(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -2904,16 +2931,25 @@ pub fn appendAnthropicSseTextDeltaAt(allocator: std.mem.Allocator, out: *std.Arr
     try out.appendSlice(allocator, "}}\n\n");
 }
 
-pub fn appendAnthropicSseToolUseBlock(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, call: mistral5_tools.ToolCall) !void {
+pub fn appendAnthropicSseToolUseStart(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, id: []const u8, name: []const u8) !void {
     var buf: [128]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":", .{index}));
-    try appendJsonEscaped(allocator, out, call.id);
+    try appendJsonEscaped(allocator, out, id);
     try out.appendSlice(allocator, ",\"name\":");
-    try appendJsonEscaped(allocator, out, call.name);
+    try appendJsonEscaped(allocator, out, name);
     try out.appendSlice(allocator, ",\"input\":{}}}}\n\n");
+}
+
+pub fn appendAnthropicSseInputJsonDelta(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, partial_json: []const u8) !void {
+    var buf: [128]u8 = undefined;
     try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":", .{index}));
-    try appendJsonEscaped(allocator, out, call.arguments);
+    try appendJsonEscaped(allocator, out, partial_json);
     try out.appendSlice(allocator, "}}\n\n");
+}
+
+pub fn appendAnthropicSseToolUseBlock(allocator: std.mem.Allocator, out: *std.ArrayList(u8), index: usize, call: mistral5_tools.ToolCall) !void {
+    try appendAnthropicSseToolUseStart(allocator, out, index, call.id, call.name);
+    try appendAnthropicSseInputJsonDelta(allocator, out, index, call.arguments);
     try appendAnthropicSseBlockStop(allocator, out, index);
 }
 

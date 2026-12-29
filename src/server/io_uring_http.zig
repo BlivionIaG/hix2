@@ -222,7 +222,8 @@ const ConnState = struct {
     stop_sequences: [][]u8 = &.{},
     stop_matcher: api.StopMatcher = .{},
     stop_triggered: bool = false,
-    anth_block_open: enum { none, thinking, text } = .none,
+    streamed_tool_calls: usize = 0,
+    anth_block_open: enum { none, thinking, text, tool_use } = .none,
     anth_block_index: usize = 0,
     anth_any_block_emitted: bool = false,
     prompt_tokens_n: usize = 0,
@@ -1634,10 +1635,11 @@ pub const IoUringHttpServer = struct {
                 c.allow_native_tools = c.native_protocol and req.allow_native_tools;
                 c.emit_anthropic_thinking = (req.route == .anthropic_messages) and req.emit_anthropic_thinking;
                 c.native_stream.deinit(self.allocator);
-                c.native_stream = if (c.native_protocol)
-                    tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream)
-                else
-                    .{};
+                c.native_stream = if (c.native_protocol) blk: {
+                    var ns = tool_calls_mod.NativeStream.init(self.allocator, self.chat_template, c.allow_native_tools, req.prompt_text, !c.stream);
+                    ns.stream_tool_deltas = c.stream and c.allow_native_tools;
+                    break :blk ns;
+                } else .{};
                 c.reasoning_acc.clearRetainingCapacity();
                 c.stop_matcher.deinit(self.allocator);
                 for (c.stop_sequences) |s| self.allocator.free(s);
@@ -1646,6 +1648,7 @@ pub const IoUringHttpServer = struct {
                 req.stop_sequences = &.{};
                 c.stop_matcher = api.StopMatcher.init(@ptrCast(c.stop_sequences));
                 c.stop_triggered = false;
+                c.streamed_tool_calls = 0;
                 c.anth_block_open = .none;
                 c.anth_block_index = 0;
                 c.anth_any_block_emitted = false;
@@ -1868,6 +1871,38 @@ pub const IoUringHttpServer = struct {
         }
     }
 
+    fn emitNativeToolDeltas(self: *IoUringHttpServer, c: *ConnState, deltas: []const tool_calls_mod.ToolCallDelta) !void {
+        if (!c.stream or !c.allow_native_tools or deltas.len == 0) return;
+        for (deltas) |td| {
+            if (td.id.len > 0) c.streamed_tool_calls += 1;
+            if (c.route == .anthropic_messages) {
+                if (td.id.len > 0) {
+                    try self.closeOpenAnthropicBlock(c);
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.anth_block_index, td.id, td.name }, struct {
+                        fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                            try api.appendAnthropicSseToolUseStart(alloc, out, ctx[0], ctx[1], ctx[2]);
+                        }
+                    }.run);
+                    c.anth_block_open = .tool_use;
+                    c.anth_any_block_emitted = true;
+                }
+                if (td.arguments_delta.len > 0) {
+                    try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.anth_block_index, td.arguments_delta }, struct {
+                        fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                            try api.appendAnthropicSseInputJsonDelta(alloc, out, ctx[0], ctx[1]);
+                        }
+                    }.run);
+                }
+            } else {
+                try appendHttpChunkWith(self.allocator, &c.tx_pending, .{ c.req_id, c.escaped_model_name, td }, struct {
+                    fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                        try api.appendOpenAiSseToolCallDeltaEscaped(alloc, out, ctx[0], ctx[1], ctx[2]);
+                    }
+                }.run);
+            }
+        }
+    }
+
     fn finishNativeStream(
         self: *IoUringHttpServer,
         ci: usize,
@@ -1875,7 +1910,7 @@ pub const IoUringHttpServer = struct {
         d: backend_mod.TokenDelta,
         calls: []const mistral5_tools.ToolCall,
     ) !void {
-        const has_calls = c.allow_native_tools and calls.len > 0;
+        const has_calls = c.allow_native_tools and (calls.len > 0 or c.streamed_tool_calls > 0);
         if (c.route == .anthropic_messages) {
             try self.closeOpenAnthropicBlock(c);
             if (has_calls) {
@@ -1920,10 +1955,10 @@ pub const IoUringHttpServer = struct {
             return;
         }
         const finish_reason = if (has_calls) "tool_calls" else d.finish_reason;
-        if (!has_calls) {
-            try self.appendOpenAiChunkedDelta(c, "", d.finish_reason);
-        } else {
+        if (calls.len > 0 and c.allow_native_tools) {
             try self.appendNativeToolCallsChunk(c, calls);
+        } else {
+            try self.appendOpenAiChunkedDelta(c, "", finish_reason);
         }
         if (c.include_usage) {
             try appendHttpChunkWith(
@@ -2033,6 +2068,7 @@ pub const IoUringHttpServer = struct {
                         try self.emitNativeSegments(c, &tmp_seg);
                     }
                 }
+                try self.emitNativeToolDeltas(c, segs.tool_deltas);
             }
             if (stop_hit or d.finished) {
                 if (stop_hit and !d.finished) self.postCancel(d.req_id);
@@ -2060,6 +2096,7 @@ pub const IoUringHttpServer = struct {
                                     try self.emitNativeSegments(c, &tmp_seg);
                                 }
                             }
+                            try self.emitNativeToolDeltas(c, rem_segs.tool_deltas);
                         }
                     }
                     var fin = try c.native_stream.finish(self.allocator, c.req_id);
@@ -2089,6 +2126,7 @@ pub const IoUringHttpServer = struct {
                         try self.emitNativeSegments(c, &tmp_seg);
                     }
                     if (fl.matched) c.stop_triggered = true;
+                    try self.emitNativeToolDeltas(c, fin.segments.tool_deltas);
                     var dd = d;
                     if (c.stop_triggered) dd.finish_reason = "stop";
                     if (c.stream) {
@@ -2117,6 +2155,7 @@ pub const IoUringHttpServer = struct {
             var segs = try c.native_stream.push(self.allocator, c.req_id, piece);
             defer segs.deinit(self.allocator);
             try self.emitNativeSegments(c, segs.segments);
+            try self.emitNativeToolDeltas(c, segs.tool_deltas);
         }
         if (!d.finished) {
             if (c.stream) try self.markDirty(ci);
@@ -2130,6 +2169,7 @@ pub const IoUringHttpServer = struct {
                 var rem_segs = try c.native_stream.push(self.allocator, c.req_id, rem);
                 defer rem_segs.deinit(self.allocator);
                 try self.emitNativeSegments(c, rem_segs.segments);
+                try self.emitNativeToolDeltas(c, rem_segs.tool_deltas);
             }
         }
         var fin = try c.native_stream.finish(self.allocator, c.req_id);
@@ -2139,6 +2179,7 @@ pub const IoUringHttpServer = struct {
             self.allocator.free(fin.calls);
         }
         try self.emitNativeSegments(c, fin.segments.segments);
+        try self.emitNativeToolDeltas(c, fin.segments.tool_deltas);
         if (c.stream) {
             try self.finishNativeStream(ci, c, d, fin.calls);
         } else {
