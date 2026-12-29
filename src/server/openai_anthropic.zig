@@ -4483,7 +4483,7 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
         \\{"model":"m","stream":true,"thinking":{"type":"enabled"},"tools":[{"name":"bash","description":"Run shell","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}],"messages":[{"role":"user","content":"uname"},{"role":"assistant","content":[{"type":"thinking","thinking":"check os"},{"type":"tool_use","id":"tu1","name":"bash","input":{"command":"uname -a"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Linux"}]}]}
     ;
 
-    const templates = [_]ChatTemplate{ .mistral5, .chatml, .lfm3, .deepseek41, .muse_glimmer, .inkling2, .hy41 };
+    const templates = [_]ChatTemplate{ .mistral5, .chatml, .qwen4, .lfm3, .deepseek41, .muse_glimmer, .inkling2, .hy41 };
     for (templates) |tpl| {
         var oai_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "m", tpl);
         defer oai_req.deinit();
@@ -4512,6 +4512,13 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<function=bash>") != null);
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|im_start|>user\n<tool_response>") != null);
+            },
+            .qwen4 => {
+                try std.testing.expect(std.mem.startsWith(u8, oai_req.prompt_text, "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query."));
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<function=bash>") != null);
+                try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<|im_start|>tool\nLinux\n<|im_end|>\n") != null);
+                try std.testing.expect(std.mem.endsWith(u8, oai_req.prompt_text, "<|im_start|>assistant\n<think>"));
             },
             .lfm3 => {
                 try std.testing.expect(std.mem.indexOf(u8, oai_req.prompt_text, "<tools>") != null);
