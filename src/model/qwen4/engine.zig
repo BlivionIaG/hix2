@@ -586,7 +586,8 @@ pub const Qwen4Engine = struct {
         arena: *arena_mod.VramArena,
         vh: *const types.V5WeightHandle,
     ) !u64 {
-        const d = makeHi2V7MegaDesc(vh.v7_mat0.?, vh.v7_desc0.w4nl_lut_words);
+        const m = vh.v7_mat0.?;
+        const d = makeHi2V7MegaDesc(m, m.w4nl_lut_words);
         return (try arena.allocUpload(device, std.mem.asBytes(&d), 256)).va;
     }
 
@@ -595,12 +596,17 @@ pub const Qwen4Engine = struct {
         device: hal.DeviceHAL,
         arena: *arena_mod.VramArena,
         mats: []const hi2_v7_loader.Hi2V7Mat,
+        ep_world: u32,
     ) !u64 {
-        const descs = try allocator.alloc(abi.Hix2Hi2V7Desc, mats.len);
+        const eff_ep: usize = if (ep_world > 1) @intCast(ep_world) else 1;
+        if (mats.len == 0 or mats.len % eff_ep != 0) return error.InvalidMoeEpExpertCount;
+        const n_local = mats.len / eff_ep;
+        const descs = try allocator.alloc(abi.Hix2Hi2V7Desc, n_local);
         defer allocator.free(descs);
-        const def_lut = hi2_v7_loader.hi2_v7.packLut16Words(hi2_v7_loader.hi2_v7.DEFAULT_W4NL_LUT);
-        for (mats, 0..) |m, idx| {
-            descs[idx] = if (m.desc_va == 0) std.mem.zeroes(abi.Hix2Hi2V7Desc) else makeHi2V7MegaDesc(m, def_lut);
+        @memset(descs, std.mem.zeroes(abi.Hix2Hi2V7Desc));
+        for (mats, 0..) |m, e| {
+            if (m.desc_va == 0) continue;
+            descs[e / eff_ep] = makeHi2V7MegaDesc(m, m.w4nl_lut_words);
         }
         return (try arena.allocUpload(device, std.mem.sliceAsBytes(descs), 256)).va;
     }
@@ -1918,8 +1924,8 @@ pub const Qwen4Engine = struct {
                     .attn = attn_in,
                     .moe = .{
                         .gate_va = lw.moe.gate.va,
-                        .w13_descs_va = if (is_hi2v7) try uploadHi2V7MegaExpertArray(self.allocator, self.device, &self.hi2v7_mega_desc_arenas[r].?, lw.moe.v7_w13.?) else lw.moe.w13.descs.va,
-                        .w2_descs_va = if (is_hi2v7) try uploadHi2V7MegaExpertArray(self.allocator, self.device, &self.hi2v7_mega_desc_arenas[r].?, lw.moe.v7_w2.?) else lw.moe.w2.descs.va,
+                        .w13_descs_va = if (is_hi2v7) try uploadHi2V7MegaExpertArray(self.allocator, self.device, &self.hi2v7_mega_desc_arenas[r].?, lw.moe.v7_w13.?, if (rk.w.sh.moe_ep) rk.w.sh.moe_ep_world else 1) else lw.moe.w13.descs.va,
+                        .w2_descs_va = if (is_hi2v7) try uploadHi2V7MegaExpertArray(self.allocator, self.device, &self.hi2v7_mega_desc_arenas[r].?, lw.moe.v7_w2.?, if (rk.w.sh.moe_ep) rk.w.sh.moe_ep_world else 1) else lw.moe.w2.descs.va,
                         .w13_needs_pair_quant = lw.moe.w13.needs_pair_quant,
                         .w13_part_off = lw.moe.w13_part_off,
                         .sh_gate_w_va = lw.moe.sh_gate_w.va,
@@ -2460,10 +2466,12 @@ pub const Qwen4Engine = struct {
                 pvmw.* = null;
             }
         }
-        for (&self.hi2v7_mega_desc_arenas) |*ao| {
-            if (ao.*) |*a| {
-                a.deinit(self.device);
-                ao.* = null;
+        if (gpu_idle) {
+            for (&self.hi2v7_mega_desc_arenas) |*ao| {
+                if (ao.*) |*a| {
+                    a.deinit(self.device);
+                    ao.* = null;
+                }
             }
         }
     }

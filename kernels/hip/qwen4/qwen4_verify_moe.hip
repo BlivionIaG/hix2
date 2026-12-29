@@ -1332,7 +1332,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         }
 #endif
                     } else if (fuse_m3_m4) {
-                        qwen4_verify_moe_fused_m3_m4_row<true, IS_TP>(
+                        qwen4_verify_moe_fused_m3_m4_row<true, IS_TP, IS_HI2V7>(
                             row_in_va, row_in_stride, row_idx,
                             g_rot, g_roff, g_rseed, g_prs_va,
                             u_rot, u_roff, u_rseed, u_prs_va,

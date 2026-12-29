@@ -485,7 +485,7 @@ __device__ __forceinline__ void qwen4_fwht_quant_row_offset(
         0.0f, 0.0f, lds_fwht_flat, s_am, lds_tiles);
 }
 
-template <bool IS_V6 = false, bool IS_TP = false>
+template <bool IS_V6 = false, bool IS_TP = false, bool IS_HI2V7 = false>
 __device__ __forceinline__ void qwen4_verify_moe_fused_m3_m4_row(
     uint64_t x_va,
     uint32_t x_stride_elems,
@@ -534,7 +534,7 @@ __device__ __forceinline__ void qwen4_verify_moe_fused_m3_m4_row(
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     float val = gf[i] * hix2_rademacher_sign(g_seed, g_off + base_c + static_cast<uint32_t>(i));
-                    if (g_prs != nullptr) val = hix2_round_f16_f(val) * g_prs[base_c + static_cast<uint32_t>(i)];
+                    if (g_prs != nullptr) val = (IS_HI2V7 ? (val * 64.0f) : hix2_round_f16_f(val)) * g_prs[base_c + static_cast<uint32_t>(i)];
                     gf[i] = hix2_round_f16_f(val);
                 }
             }
@@ -548,7 +548,7 @@ __device__ __forceinline__ void qwen4_verify_moe_fused_m3_m4_row(
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     float val = uf[i] * hix2_rademacher_sign(u_seed, u_off + base_c + static_cast<uint32_t>(i));
-                    if (u_prs != nullptr) val = hix2_round_f16_f(val) * u_prs[base_c + static_cast<uint32_t>(i)];
+                    if (u_prs != nullptr) val = (IS_HI2V7 ? (val * 64.0f) : hix2_round_f16_f(val)) * u_prs[base_c + static_cast<uint32_t>(i)];
                     uf[i] = hix2_round_f16_f(val);
                 }
             }
