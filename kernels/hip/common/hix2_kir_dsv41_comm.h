@@ -23,6 +23,34 @@ static_assert(kDs41IdxMergeMaxPairs * (sizeof(uint32_t) + sizeof(int32_t)) <=
                   static_cast<uint32_t>(kTargetArch.lds_per_cu_bytes) / 4u,
               "DS41 indexer merge LDS exceeds 1/4 CU budget");
 
+__device__ __forceinline__ G_CPTR(uint16_t) ds41_resolve_premat_row_f16(
+    G_CPTR(uint16_t) main_ptr,
+    G_CPTR(int32_t) sel_ptr,
+    uint32_t m,
+    uint32_t selected_k,
+    uint32_t head_dim,
+    uint32_t s_idx,
+    uint32_t sel_hi) {
+    if (s_idx >= sel_hi) return nullptr;
+    return (sel_ptr[s_idx] >= 0)
+        ? (main_ptr + (static_cast<uint64_t>(m) * selected_k + s_idx) * head_dim)
+        : nullptr;
+}
+
+__device__ __forceinline__ G_CPTR(uint8_t) ds41_resolve_premat_row_i8(
+    G_CPTR(uint8_t) main_i8_ptr,
+    G_CPTR(int32_t) sel_ptr,
+    uint32_t m,
+    uint32_t selected_k,
+    uint32_t rec_bytes,
+    uint32_t s_idx,
+    uint32_t sel_hi) {
+    if (s_idx >= sel_hi) return nullptr;
+    return (sel_ptr[s_idx] >= 0)
+        ? (main_i8_ptr + (static_cast<uint64_t>(m) * selected_k + s_idx) * rec_bytes)
+        : nullptr;
+}
+
 __device__ __forceinline__ int32_t ds41_resolve_mat_src_row(
     const Hix2Ds41MatKvArgs& a,
     uint32_t m,
@@ -161,9 +189,8 @@ __device__ __forceinline__ void ds41_idx_topk_merge_pairs(
     }
 
     G_PTR(int32_t) out_p = reinterpret_cast<G_PTR(int32_t)>(a.out_ids_va);
-    const uint32_t emit = (a.topk_out < n_pad) ? a.topk_out : n_pad;
-    for (uint32_t i = tid; i < emit; i += 256u) {
-        out_p[i] = s_id[i];
+    for (uint32_t i = tid; i < a.topk_out; i += 256u) {
+        out_p[i] = (i < n_pad) ? s_id[i] : -1;
     }
 }
 

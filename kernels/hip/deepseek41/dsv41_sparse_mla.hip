@@ -2874,14 +2874,12 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             G_CPTR(uint16_t) main_ptr = reinterpret_cast<G_CPTR(uint16_t)>(main_kv_va);
             const bool main_aligned16 = (head_dim == 512u) && ((main_kv_va & 15ull) == 0ull);
             auto resolve_f16_row = [&](uint32_t s_idx) __attribute__((always_inline)) -> G_CPTR(uint16_t) {
+                if constexpr (PreMat) {
+                    return hix2_kir::ds41_resolve_premat_row_f16(main_ptr, sel_ptr, m, selected_k, head_dim, s_idx, sel_hi);
+                }
                 if (s_idx >= sel_hi) return nullptr;
                 const int32_t crow = sel_ptr[s_idx];
-                if constexpr (PreMat) {
-                    if (crow >= 0) {
-                        return main_ptr + (static_cast<uint64_t>(m) * selected_k + s_idx) * head_dim;
-                    }
-                    return nullptr;
-                } else if constexpr (UseRing) {
+                if constexpr (UseRing) {
                     if (crow >= 0 && static_cast<uint32_t>(crow) < n_rows && res_va != 0ull) {
                         const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(res_va)[crow];
                         if (slot >= 0 && static_cast<uint32_t>(slot) < n_slots) {
@@ -3004,14 +3002,12 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             G_CPTR(uint8_t) main_i8_ptr = reinterpret_cast<G_CPTR(uint8_t)>(main_kv_va);
 
             auto resolve_i8_rec = [&](uint32_t s_idx) __attribute__((always_inline)) -> G_CPTR(uint8_t) {
+                if constexpr (PreMat) {
+                    return hix2_kir::ds41_resolve_premat_row_i8(main_i8_ptr, sel_ptr, m, selected_k, rec_bytes, s_idx, sel_hi);
+                }
                 if (s_idx >= sel_hi) return nullptr;
                 const int32_t crow = sel_ptr[s_idx];
-                if constexpr (PreMat) {
-                    if (crow >= 0) {
-                        return main_i8_ptr + (static_cast<uint64_t>(m) * selected_k + s_idx) * rec_bytes;
-                    }
-                    return nullptr;
-                } else if constexpr (UseRing) {
+                if constexpr (UseRing) {
                     if (crow >= 0 && static_cast<uint32_t>(crow) < n_rows && res_va != 0ull) {
                         const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(res_va)[crow];
                         if (slot >= 0 && static_cast<uint32_t>(slot) < n_slots) {
