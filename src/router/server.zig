@@ -2196,7 +2196,16 @@ pub const RouterServer = struct {
         const watcher_thread = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&watcher}) catch null;
         defer {
             watcher.done.store(true, .release);
-            if (watcher_thread) |wt| wt.join();
+            if (watcher_thread) |wt| {
+                // On Windows, `DisconnectWatcher` blocks in `stream.read`; wake it
+                // via `shutdown(.recv)` before joining so phase 1 never stalls for
+                // `client_read_timeout_ms` before phase-2 decode starts.
+                // (Linux/POSIX already wake every 25ms via `poll`.)
+                if (comptime builtin.os.tag == .windows) {
+                    client.shutdown(self.io, .recv) catch {};
+                }
+                wt.join();
+            }
         }
 
         // Stream headers + JSON envelope + body directly (zero full-body copy).
