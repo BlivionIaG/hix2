@@ -12098,7 +12098,6 @@ pub fn forwardBatchSubmitAsync(
     items: []const types.BatchSeqItem,
     out_tokens: []u32,
 ) !BatchSubmitOut {
-    if (self.k.is_metal) return error.UnsupportedMetalQwen4Forward;
     var out = BatchSubmitOut{};
     try forwardBatchImpl(self, items, out_tokens, null, &out);
     return out;
@@ -12467,7 +12466,7 @@ fn checkMetalBatchGuards(
     if (!self.k.is_metal) return;
     if (self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
     _ = is_verify;
-    if (is_async) return error.UnsupportedMetalQwen4Forward;
+    _ = is_async;
     if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
     if (self.w.expert_pager != null) return error.UnsupportedMetalQwen4ExpertPager;
     if (self.cpu_tail != null) return error.UnsupportedMetalQwen4CpuTail;
@@ -14396,9 +14395,9 @@ test "Metal Qwen4 forward fail-closed guards reject unsupported TP, async, verif
     try std.testing.expectError(error.UnsupportedMetalQwen4Tp, checkMetalMoeGuards(&s, 2));
     s.tp_world = 1;
 
-    // Unsupported engine modes fail closed before touching GPU queues.
+    // Async batch submit is now supported on Metal 4 TP=1 FP16 KV (double-buffered CB/allocator/arg-table).
     try checkMetalBatchGuards(&s, &items, true, false);
-    try std.testing.expectError(error.UnsupportedMetalQwen4Forward, checkMetalBatchGuards(&s, &items, false, true));
+    try checkMetalBatchGuards(&s, &items, false, true);
 
     s.w.expert_pager = 1;
     try std.testing.expectError(error.UnsupportedMetalQwen4ExpertPager, checkMetalMoeGuards(&s, 1));
