@@ -36,6 +36,7 @@
 #include "hix2_kir_sched.h"
 #include "hix2_wmma.h"
 #include "../common/hix2_kir_reduce.h"
+#include "../common/hix2_kir_tiles.h"
 
 namespace hix2_kir {
 
@@ -3984,20 +3985,24 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
 #else
     __shared__ __attribute__((aligned(16))) union {
         struct {
-            uint32_t s_a[64][36];
-            uint32_t lds_w[32][132];
+            hix2_kir::KirRowMajorU32Tile<64u, 16u, 4u> s_a;
+            hix2_kir::KirTransposedU32Tile<16u, 128u> s_b;
         } pipe;
-        float unrot[32][132];
+        float unrot[SplitK ? 1u : 32u][SplitK ? 1u : 132u];
     } smem_bn128;
     __shared__ float sh_xsc[64];
     __shared__ int32_t sh_xsum[64];
 
-    const uint32_t x_tm = tid >> 2;
-    const uint32_t x_kw4 = (tid & 3u) * 4u;
-    const uint32_t p8_rr0 = tid >> 2;
-    const uint32_t p8_kw4 = (tid & 3u) * 4u;
+    const uint32_t load_r = tid >> 2;
+    const uint32_t load_kt = tid & 3u;
+    const uint32_t kk_base = load_kt << 2;
+    const uint32_t r0_w = rt * 128u + load_r;
+    const uint32_t r1_w = r0_w + 64u;
+    const bool x_m_ok = (load_r < count);
+    const bool w0_ok = (r0_w < ns);
+    const bool w1_ok = (r1_w < ns);
     const uint32_t m_base_wave = wave * 8u;
-    const uint32_t a_m_lane4 = m_base_wave + (lane & 3u);
+    const uint32_t a_m_lane = m_base_wave + (lane & 7u);
     const uint32_t c_col_base = lane * 4u;
 
     float facc[8][4] = {};
@@ -4014,69 +4019,68 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
         }
         const uint32_t kt_b = kb * 8u;
         const uint32_t kt_e = ((kt_b + 8u) < k_tiles) ? (kt_b + 8u) : k_tiles;
-        const uint32_t n_kw_kb = (kt_e - kt_b) * 4u;
 
+        int32_t acc[8][4] = {};
         #pragma unroll 1
         for (uint32_t kh = 0u; kh < 2u; ++kh) {
-            const uint32_t kt_base = kt_b + kh * 4u;
-            if (kt_base >= kt_e) break;
-            const uint32_t n_kt_kh = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
-            const uint32_t n_kw_kh = n_kt_kh * 4u;
-            const uint32_t kw_off = kh * 16u;
+            const uint32_t kt0 = kt_b + kh * 4u;
+            if (kt0 >= kt_e) break;
+            const uint32_t kt = kt0 + load_kt;
+            const bool k_ok = (kt < kt_e);
+            const uint64_t kw_off = static_cast<uint64_t>(kt) * 4u;
 
             uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-            if (x_tm < count && x_kw4 < n_kw_kh) {
+            if (x_m_ok && k_ok) {
                 xv = *reinterpret_cast<G_CPTR(uint4)>(
-                    xi_base + static_cast<uint64_t>(start + x_tm) * k_words +
-                    static_cast<uint64_t>(kt_base) * 4u + x_kw4);
+                    xi_base + static_cast<uint64_t>(start + load_r) * k_words + kw_off);
             }
             uint4 wv0 = make_uint4(0u, 0u, 0u, 0u);
             uint4 wv1 = make_uint4(0u, 0u, 0u, 0u);
-            const uint32_t r0_w = rt * 128u + p8_rr0;
-            const uint32_t r1_w = r0_w + 64u;
-            if (p8_kw4 < n_kw_kh) {
-                if (r0_w < ns) {
+            if (k_ok) {
+                if (w0_ok) {
                     wv0 = *reinterpret_cast<G_CPTR(uint4)>(
-                        wi_base + static_cast<uint64_t>(r0_w) * k_words +
-                        static_cast<uint64_t>(kt_base) * 4u + p8_kw4);
+                        wi_base + static_cast<uint64_t>(r0_w) * k_words + kw_off);
                 }
-                if (r1_w < ns) {
+                if (w1_ok) {
                     wv1 = *reinterpret_cast<G_CPTR(uint4)>(
-                        wi_base + static_cast<uint64_t>(r1_w) * k_words +
-                        static_cast<uint64_t>(kt_base) * 4u + p8_kw4);
+                        wi_base + static_cast<uint64_t>(r1_w) * k_words + kw_off);
                 }
             }
-            *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][kw_off + x_kw4]) = xv;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 0u][p8_rr0] = wv0.x;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 1u][p8_rr0] = wv0.y;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 2u][p8_rr0] = wv0.z;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 3u][p8_rr0] = wv0.w;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 0u][p8_rr0 + 64u] = wv1.x;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 1u][p8_rr0 + 64u] = wv1.y;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 2u][p8_rr0 + 64u] = wv1.z;
-            smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 3u][p8_rr0 + 64u] = wv1.w;
-        }
-        __syncthreads();
+            smem_bn128.pipe.s_a.store_row_u4(load_r, kk_base, xv);
+            smem_bn128.pipe.s_b.store_col_u4(kk_base, load_r, wv0);
+            smem_bn128.pipe.s_b.store_col_u4(kk_base, load_r + 64u, wv1);
+            __syncthreads();
 
-        auto run_sdot_half = [&](auto mi_half_tag) __attribute__((always_inline)) {
-            constexpr uint32_t MI_H = decltype(mi_half_tag)::value;
-            constexpr uint32_t m_half_off = MI_H * 4u;
-            if (m_base_wave + m_half_off >= count) return;
-            int32_t acc[4][4] = {};
-            if (n_kw_kb == 32u) {
+            const uint32_t n_kw_kh = ((kt_e - kt0) < 4u ? (kt_e - kt0) : 4u) * 4u;
+            if (n_kw_kh == 16u) {
                 #pragma unroll 1
-                for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
-                    fitq2_sdot_4x4_k4(
-                        smem_bn128.pipe.lds_w, smem_bn128.pipe.s_a,
-                        k4 * 4u, m_half_off, a_m_lane4, c_col_base, acc);
+                for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
+                    const uint32_t kw0 = k4 << 2;
+                    const uint4 av4 = smem_bn128.pipe.s_a.load_row_u4(a_m_lane, kw0);
+                    const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint32_t a_w = aw[k];
+                        const uint4 bv = smem_bn128.pipe.s_b.load_vec4(kw0 + k, c_col_base);
+                        #pragma unroll
+                        for (int mi = 0; mi < 8; ++mi) {
+                            const uint32_t av_r = hix2_readfirst_u32(
+                                static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                            acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv.x), static_cast<int32_t>(av_r), acc[mi][0]);
+                            acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv.y), static_cast<int32_t>(av_r), acc[mi][1]);
+                            acc[mi][2] = sdot4_i8(static_cast<int32_t>(bv.z), static_cast<int32_t>(av_r), acc[mi][2]);
+                            acc[mi][3] = sdot4_i8(static_cast<int32_t>(bv.w), static_cast<int32_t>(av_r), acc[mi][3]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
                 }
             } else {
                 #pragma unroll 1
-                for (uint32_t kw = 0u; kw < n_kw_kb; ++kw) {
-                    const uint32_t a_w = smem_bn128.pipe.s_a[m_half_off + a_m_lane4][kw];
-                    const uint4 bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw][c_col_base]);
+                for (uint32_t kw = 0u; kw < n_kw_kh; ++kw) {
+                    const uint32_t a_w = smem_bn128.pipe.s_a.data[a_m_lane][kw];
+                    const uint4 bv = smem_bn128.pipe.s_b.load_vec4(kw, c_col_base);
                     #pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
+                    for (int mi = 0; mi < 8; ++mi) {
                         const uint32_t av_r = hix2_readfirst_u32(
                             static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
                         acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv.x), static_cast<int32_t>(av_r), acc[mi][0]);
@@ -4087,23 +4091,19 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
                     __builtin_amdgcn_sched_barrier(0);
                 }
             }
+            if (kh == 0u || kb + 1u < kb_end) __syncthreads();
+        }
+
+        #pragma unroll
+        for (uint32_t mi = 0u; mi < 8u; ++mi) {
+            const uint32_t m_loc = m_base_wave + mi;
+            const float us = unit * sh_xsc[m_loc];
+            const float sc_corr = shift_c * static_cast<float>(sh_xsum[m_loc]);
             #pragma unroll
-            for (uint32_t mi = 0u; mi < 4u; ++mi) {
-                const uint32_t m_loc = m_base_wave + m_half_off + mi;
-                const float us = unit * sh_xsc[m_loc];
-                const float sc_corr = shift_c * static_cast<float>(sh_xsum[m_loc]);
-                #pragma unroll
-                for (uint32_t ci = 0u; ci < 4u; ++ci) {
-                    facc[m_half_off + mi][ci] += (static_cast<float>(acc[mi][ci]) + sc_corr) * us;
-                }
+            for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                facc[mi][ci] += (static_cast<float>(acc[mi][ci]) + sc_corr) * us;
             }
-        };
-        struct MiTag0 { enum : uint32_t { value = 0u }; };
-        struct MiTag1 { enum : uint32_t { value = 1u }; };
-        run_sdot_half(MiTag0{});
-        __builtin_amdgcn_sched_barrier(0);
-        run_sdot_half(MiTag1{});
-        if (kb + 1u < kb_end) __syncthreads();
+        }
     }
 
     const uint32_t col_base = rt * 128u + lane * 4u;
