@@ -100,6 +100,7 @@ pub const mat_kv_min_ctx: u32 = 4096;
 pub const mat_kv_max_ctx: u32 = 65_536;
 pub const mhc_gates_shard_min_m: u32 = 64;
 pub const mhc_gates_cols: usize = 24;
+pub const max_engram_span_bufs: usize = 8;
 
 /// Issue #307 gate: materialize selected compressed latents once per verify step when
 /// multiple KV-sharing consumer layers read the same source selection on TP=4.
@@ -1468,8 +1469,9 @@ pub const RankState = struct {
     } = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     engram_arena: ?VramArena = null,
-    engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
-    engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
+    engram_buf_count: u8 = 2,
+    engram_raw_q_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
+    engram_raw_sc_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
     engram_emb_va: u64 = 0,
     engram_emb_size: usize = 0,
     engram_kv_va: u64 = 0,
@@ -2902,8 +2904,9 @@ pub const Runner = struct {
 
             var engram_arena: ?VramArena = null;
             errdefer if (engram_arena) |*ea| ea.deinit(device);
-            var engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
-            var engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
+            const engram_buf_count: usize = if (!is_metal and span_cap_n > 2) @min(span_cap_n, max_engram_span_bufs) else 2;
+            var engram_raw_q_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
+            var engram_raw_sc_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
             var engram_emb_va: u64 = 0;
             var engram_emb_size: usize = 0;
             var engram_kv_va: u64 = 0;
@@ -2918,13 +2921,13 @@ pub const Runner = struct {
                     const n_cols = er.layout.layers[es].n_hash_cols;
                     max_cols = @max(max_cols, n_cols);
                     if (tbl.packed_rows == null) max_wkv_k = @max(max_wkv_k, n_cols * tbl.projectionRowWidth());
-                    stage_bytes += (m * n_cols * tbl.projectionRowBytes() + m * n_cols * tbl.n_scales + 1024) * 2;
+                    stage_bytes += (m * n_cols * tbl.projectionRowBytes() + m * n_cols * tbl.n_scales + 1024) * engram_buf_count;
                 }
                 max_engram_cols = @max(max_engram_cols, max_cols);
                 const stage_kind: hal.MemKind = if (is_metal) .host_gpu_cached else .host_pinned;
                 var ea = try VramArena.init(device, dev_i, stage_bytes, stage_kind);
                 errdefer ea.deinit(device);
-                for (0..2) |bi| {
+                for (0..engram_buf_count) |bi| {
                     for (0..er.layout.n_layers) |es| {
                         const tbl = er.nvme.tables[es].?;
                         const n_cols = er.layout.layers[es].n_hash_cols;
@@ -2985,6 +2988,7 @@ pub const Runner = struct {
                 .dense_fitq2 = dense_fitq2,
                 .dspark_concat_taps_k = rk_dspark_concat_taps_k,
                 .engram_arena = engram_arena,
+                .engram_buf_count = @intCast(engram_buf_count),
                 .engram_raw_q_s = engram_raw_q_s,
                 .engram_raw_sc_s = engram_raw_sc_s,
                 .engram_emb_va = engram_emb_va,
@@ -3588,7 +3592,7 @@ pub const Runner = struct {
     fn prepareEngramSlot(
         self: *Runner,
         slot: usize,
-        buf_idx: u1,
+        buf_idx: u3,
         tokens: []const u32,
         start_pos: u32,
         ngram_opt: ?*engram_mod.NgramHashState,
@@ -3782,7 +3786,7 @@ pub const Runner = struct {
         rk: *const RankState,
         el: weights_mod.EngramLayerWeights,
         m_tokens: u32,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
     ) !void {
         const er = &rk.w.engram.?;
         const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
@@ -3854,7 +3858,7 @@ pub const Runner = struct {
         self: *Runner,
         li: usize,
         m_tokens: u32,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
     ) !bool {
         if (self.is_metal) return false;
         const tp = if (self.tp_group) |*t| t else return false;
@@ -7634,7 +7638,7 @@ pub const Runner = struct {
         capture_dspark_taps: bool,
         want_all_logits: bool,
         save_verify_comp: bool,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
@@ -7674,7 +7678,7 @@ pub const Runner = struct {
         capture_dspark_taps: bool,
         want_all_logits: bool,
         save_verify_comp: bool,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
@@ -11722,14 +11726,15 @@ pub const Runner = struct {
                 null;
 
             // Phase A: run Engram + attention/MLA/indexer/wo/AR + FFN mHC/router directly in span_* slots (zero-copy).
+            const ebuf_count: usize = @max(@as(usize, 2), rk0.engram_buf_count);
             for (0..n_subs) |si| {
                 const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
                 const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
-                const ebuf: u1 = @intCast(si & 1);
+                const ebuf: u3 = @intCast(si % ebuf_count);
                 if (engram_slot_opt) |eslot| {
-                    // Wait before reusing the same host_pinned Engram staging buffer (2 buffers total).
-                    if (si >= 2) try self.syncAll();
+                    // Only drain before wrapping around the host_pinned Engram staging ring.
+                    if (si >= ebuf_count) try self.syncAll();
                     try self.prepareEngramSlot(eslot, ebuf, sub_toks, sub_pos, ngram_opt);
                 }
                 bindSpanSlot(self.ranks, si, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
