@@ -529,7 +529,6 @@ pub const Qwen4Kernels = struct {
     mtp_moe_gate_up_w8a16: hal.KernelDesc,
     mtp_moe_gate_up_w8a16_r2w4: ?hal.KernelDesc = null,
     mtp_moe_down_w8a16: hal.KernelDesc,
-    mtp_moe_down_w8a16_r4w4: ?hal.KernelDesc = null,
     mtp_q4_lm_argmax_part: hal.KernelDesc,
     mtp_q4_lm_argmax_part_h8k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     mtp_embed_gemma_norm: hal.KernelDesc,
@@ -828,7 +827,6 @@ fn loadQwen4KernelsMetal(
     k.mtp_moe_gate_up_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_moe_gate_up_w8a16_r2w4 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16_r2w4") catch null;
     k.mtp_moe_down_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_down_w8a16") catch std.mem.zeroes(hal.KernelDesc);
-    k.mtp_moe_down_w8a16_r4w4 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_down_w8a16_r4w4") catch null;
     k.mtp_q4_lm_argmax_part = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_q4_lm_argmax_part_h8k = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part_h8k") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_embed_gemma_norm = device.getKernel(q4m_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16") catch std.mem.zeroes(hal.KernelDesc);

@@ -1768,11 +1768,7 @@ pub const MtpRuntime = struct {
                 .hidden_size = H,
                 .inter_size = inter_loc,
             };
-            if (rk.k.is_metal and rk.k.mtp_moe_down_w8a16_r4w4 != null) {
-                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16_r4w4.?, .{ (H + 15) / 16, m_eff * top_k, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
-            } else {
-                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16, .{ (H + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
-            }
+            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16, .{ (H + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
             if (w == 1) {
                 const mhcna = abi.Hix2Qwen4MoeHcCombineNormArgs{
                     .x_va = rk.scratch.blk_in.va,
