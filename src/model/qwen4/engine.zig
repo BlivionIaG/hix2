@@ -737,28 +737,54 @@ pub const Qwen4Engine = struct {
     pub fn supportsPpVerifyMegakernelModel(self: *const Qwen4Engine) bool {
         const st = self.pp_stage orelse return false;
         if (st.isFullModel(@intCast(self.w.layers.len))) return false;
-        if (!self.cfg.enable_megakernel) return false;
-        if (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null or
-            std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null) return false;
+        const env_no_split = std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null;
+        const env_no_graphs = std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null;
         const is_fitq2_cfg = (self.w.mc.quant_format == .fitq and self.w.mc.quant_version == 2);
-        if (!is_fitq2_cfg and !self.w.has_hi2v7) return false;
         const has_banks = (self.mtp != null) or (self.pp_verify_pools[0] != null);
-        if (!has_banks) return false;
         const lm_head_mega_ok = if (st.has_head)
             (!self.w.useVocabHead(&self.k) and (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback))
         else
             true;
         const top_k_cap: u32 = if (MEGA_SUPPORTS_HI2_V6) 16 else 8;
-        return (!self.w.has_hi2v7 or (MEGA_SUPPORTS_HI2_V7 and self.supportsHi2V7Megakernel())) and
-            lm_head_mega_ok and
-            supportsQuantForMegakernel(&self.w.mc) and
-            self.supportsFitq2Megakernel() and
+        const hi2v7_ok = (!self.w.has_hi2v7 or (MEGA_SUPPORTS_HI2_V7 and self.supportsHi2V7Megakernel()));
+        const quant_ok = supportsQuantForMegakernel(&self.w.mc);
+        const fitq2_ok = self.supportsFitq2Megakernel();
+        const ok = self.cfg.enable_megakernel and
+            !env_no_split and !env_no_graphs and
+            (is_fitq2_cfg or self.w.has_hi2v7) and
+            has_banks and lm_head_mega_ok and hi2v7_ok and quant_ok and fitq2_ok and
             self.w.mc.activeMoeTopk() <= top_k_cap and
             self.w.expert_pager == null and
             self.qsa_ws == null and
             self.steer == null and
             self.cfg.moe_adaptive_skip == .off and
             self.cfg.qsa_ws_indexer_budget_override == 0;
+        if (!ok) {
+            std.log.info("qwen4 pp verify_mega disabled: stage={d} has_embed={} has_head={} en_mega={} no_split={} no_graphs={} fitq2_cfg={} has_v7={} qfmt={s} qver={d} has_banks={} lm_ok={} v7_ok={} q_ok={} f2_ok={} topk={d} pager={} ws={} steer={} askip={} wso={d}", .{
+                st.stage_idx,
+                st.has_embed,
+                st.has_head,
+                self.cfg.enable_megakernel,
+                env_no_split,
+                env_no_graphs,
+                is_fitq2_cfg,
+                self.w.has_hi2v7,
+                @tagName(self.w.mc.quant_format),
+                self.w.mc.quant_version,
+                has_banks,
+                lm_head_mega_ok,
+                hi2v7_ok,
+                quant_ok,
+                fitq2_ok,
+                self.w.mc.activeMoeTopk(),
+                self.w.expert_pager != null,
+                self.qsa_ws != null,
+                self.steer != null,
+                @backingInt(self.cfg.moe_adaptive_skip),
+                self.cfg.qsa_ws_indexer_budget_override,
+            });
+        }
+        return ok;
     }
 
     pub fn supportsPpVerifyMegakernelForCall(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
@@ -2287,6 +2313,28 @@ pub const Qwen4Engine = struct {
                 hi2v7_moe_k.symbol_ptr != 0;
             const has_pp_banks = (self.pp_verify_pools[r] != null);
             const pp_slices_ready = (!is_pp_partial) or (if (is_fitq2) fitq2_slices_ok else if (is_hi2v7) hi2v7_slices_ok else false);
+            if (!((has_verify_spec or has_pp_banks or fitq2_slices_ok) and pp_slices_ready and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6 or is_fitq2 or is_hi2v7) and (!is_fitq2 or fitq2_slices_ok) and (!is_hi2v7 or hi2v7_slices_ok))) {
+                if (r == 0 and is_pp_partial) {
+                    std.log.info("qwen4 pp verify_mega init skip: has_embed={} has_head={} is_f2={} is_v7={} f2_ok={} v7_ok={} layout_ok={} l0_qsa={} has_spec={} has_pp_banks={} max_chunk={d} req_m={d} gdn={x} qsa={x} lm={x} moe={x}", .{
+                        has_embed,
+                        has_head,
+                        is_fitq2,
+                        is_hi2v7,
+                        fitq2_slices_ok,
+                        hi2v7_slices_ok,
+                        specialized_layout_ok,
+                        rk.w.layers.len > 0 and rk.w.layers[0].attn == .qsa,
+                        has_verify_spec,
+                        has_pp_banks,
+                        self.cfg.max_chunk,
+                        req_verify_m,
+                        if (is_hi2v7) hi2v7_gdn_k.symbol_ptr else fitq2_gdn_k.symbol_ptr,
+                        if (is_hi2v7) hi2v7_qsa_k.symbol_ptr else fitq2_qsa_k.symbol_ptr,
+                        if (is_hi2v7) hi2v7_lm_k.symbol_ptr else fitq2_lm_k.symbol_ptr,
+                        if (is_hi2v7) hi2v7_moe_k.symbol_ptr else fitq2_moe_k.symbol_ptr,
+                    });
+                }
+            }
             if ((has_verify_spec or has_pp_banks or fitq2_slices_ok) and pp_slices_ready and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6 or is_fitq2 or is_hi2v7) and (!is_fitq2 or fitq2_slices_ok) and (!is_hi2v7 or hi2v7_slices_ok)) {
                 var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
                 bank_sls[0] = sls_in;
