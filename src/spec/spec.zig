@@ -837,25 +837,29 @@ inline fn spSanitizeVec(v: SpF32Vec) SpF32Vec {
     return @select(f32, v == v, v, neg);
 }
 
-inline fn spRawThresholdForDelta(g_max_64: f64, delta_mul_t: f64, softcap: f32) f32 {
+inline fn spRawThresholdForDelta(g_max_64: f64, delta_mul_t: f64, softcap: f32) ?f32 {
     const target_y: f64 = g_max_64 - delta_mul_t;
     var thr: f32 = undefined;
     if (softcap > 0.0) {
         const sc_64: f64 = softcap;
         if (target_y <= -sc_64) return -std.math.inf(f32);
-        if (target_y >= sc_64) return std.math.inf(f32);
+        if (target_y >= sc_64) return null;
         const raw_est: f64 = sc_64 * std.math.atanh(target_y / sc_64);
         if (!std.math.isFinite(raw_est)) return -std.math.inf(f32);
         thr = @floatCast(raw_est);
+        // Fall back unless applySoftcap(thr, softcap) <= target_y is actually established
+        // (very small positive temperatures can leave f32 softcap on a flat plateau).
         var guard: u32 = 0;
         while (guard < 4 and @as(f64, util.sampling.applySoftcap(thr, softcap)) > target_y) : (guard += 1) {
             thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
         }
+        if (!std.math.isFinite(thr) or @as(f64, util.sampling.applySoftcap(thr, softcap)) > target_y) return null;
     } else {
         thr = @floatCast(target_y);
         if (@as(f64, thr) > target_y) {
             thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
         }
+        if (@as(f64, thr) > target_y) return null;
     }
     return thr;
 }
@@ -901,10 +905,10 @@ pub fn tryPrepareSparseProbRowFromLogits(
 
     const g_max_64: f64 = util.sampling.applySoftcap(raw_max, softcap);
     const inv_t: f64 = 1.0 / temp;
-    const t0 = spRawThresholdForDelta(g_max_64, 14.0 * temp, softcap);
-    const t1 = spRawThresholdForDelta(g_max_64, 18.0 * temp, softcap);
-    const t2 = spRawThresholdForDelta(g_max_64, 22.0 * temp, softcap);
-    const t3 = spRawThresholdForDelta(g_max_64, 28.0 * temp, softcap);
+    const t0 = spRawThresholdForDelta(g_max_64, 14.0 * temp, softcap) orelse return false;
+    const t1 = spRawThresholdForDelta(g_max_64, 18.0 * temp, softcap) orelse return false;
+    const t2 = spRawThresholdForDelta(g_max_64, 22.0 * temp, softcap) orelse return false;
+    const t3 = spRawThresholdForDelta(g_max_64, 28.0 * temp, softcap) orelse return false;
     if (!std.math.isFinite(t0)) return false;
 
     const w0_ub: f64 = 8.315287191035688e-7; // exp(-14) * (1 + 1e-12)
@@ -1830,6 +1834,15 @@ test "fast applyTopKTopP and tryPrepareSparseProbRowFromLogits match exact refer
             }
         }
     }
+    // Regression: softcap plateau at tiny temperature must fall back instead of certifying
+    // an incomplete sparse nucleus.
+    var plateau: [1024]f32 = @splat(-50.0);
+    plateau[10] = 300.0;
+    plateau[20] = 300.1;
+    plateau[30] = 300.2;
+    try std.testing.expectEqual(util.sampling.applySoftcap(300.2, 30.0), util.sampling.applySoftcap(300.0, 30.0));
+    var sp_plateau: SparseProbRow = .{};
+    try std.testing.expect(!tryPrepareSparseProbRowFromLogits(&plateau, 30.0, 1.0e-8, 0, 0.95, null, &sp_plateau));
 }
 
 test {

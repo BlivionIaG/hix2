@@ -312,26 +312,29 @@ pub fn argmaxRawLogits(logits: []const f32) struct { val: f32, idx: u32 } {
     return .{ .val = best_v, .idx = firstIndexEqual(logits, best_v) };
 }
 
-inline fn rawThresholdForDelta(g_max_64: f64, delta_mul_t: f64, softcap: f32) f32 {
+inline fn rawThresholdForDelta(g_max_64: f64, delta_mul_t: f64, softcap: f32) ?f32 {
     const target_y: f64 = g_max_64 - delta_mul_t;
     var thr: f32 = undefined;
     if (softcap > 0.0) {
         const sc_64: f64 = softcap;
         if (target_y <= -sc_64) return -std.math.inf(f32);
-        if (target_y >= sc_64) return std.math.inf(f32);
+        if (target_y >= sc_64) return null;
         const raw_est: f64 = sc_64 * std.math.atanh(target_y / sc_64);
         if (!std.math.isFinite(raw_est)) return -std.math.inf(f32);
         thr = @floatCast(raw_est);
-        // Ensure applySoftcap(thr, softcap) <= target_y conservatively.
+        // Ensure applySoftcap(thr, softcap) <= target_y conservatively; fall back if
+        // f32 softcap stays on a plateau (e.g. very small positive temperature).
         var guard: u32 = 0;
         while (guard < 4 and @as(f64, applySoftcap(thr, softcap)) > target_y) : (guard += 1) {
             thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
         }
+        if (!std.math.isFinite(thr) or @as(f64, applySoftcap(thr, softcap)) > target_y) return null;
     } else {
         thr = @floatCast(target_y);
         if (@as(f64, thr) > target_y) {
             thr = std.math.nextAfter(f32, thr, -std.math.inf(f32));
         }
+        if (@as(f64, thr) > target_y) return null;
     }
     return thr;
 }
@@ -367,10 +370,10 @@ pub fn tryFastTopPSample(
     if (!(raw_max > -1.0e29) or !std.math.isFinite(raw_max)) return null;
     const n = logits.len;
     const temp: f64 = sp.temperature;
-    const t0 = rawThresholdForDelta(g_max_64, PRUNE_D0 * temp, softcap);
-    const t1 = rawThresholdForDelta(g_max_64, PRUNE_D1 * temp, softcap);
-    const t2 = rawThresholdForDelta(g_max_64, PRUNE_D2 * temp, softcap);
-    const t3 = rawThresholdForDelta(g_max_64, PRUNE_D3 * temp, softcap);
+    const t0 = rawThresholdForDelta(g_max_64, PRUNE_D0 * temp, softcap) orelse return null;
+    const t1 = rawThresholdForDelta(g_max_64, PRUNE_D1 * temp, softcap) orelse return null;
+    const t2 = rawThresholdForDelta(g_max_64, PRUNE_D2 * temp, softcap) orelse return null;
+    const t3 = rawThresholdForDelta(g_max_64, PRUNE_D3 * temp, softcap) orelse return null;
     if (!std.math.isFinite(t0)) return null;
 
     const Cand = struct { v: f32, w: f64, i: u32 };
@@ -1087,6 +1090,28 @@ test "greedy argmax and softcap sampling basics" {
     try std.testing.expect(tok_k == 1 or tok_k == 3 or tok_k == 6);
     const tok_p = sampleFromLogits(&ties, .{ .temperature = 0.7, .top_k = 0, .top_p = 0.8 }, 10.0, 0.2);
     try std.testing.expect(tok_p == 1 or tok_p == 3 or tok_p == 6);
+
+    // Regression: softcap plateau at tiny temperature must fall back instead of dropping tied plateau tokens.
+    var plateau: [1024]f32 = @splat(-50.0);
+    plateau[10] = 300.0;
+    plateau[20] = 300.1;
+    plateau[30] = 300.2;
+    const sp_tiny = SamplingParams{ .temperature = 1.0e-8, .top_k = 0, .top_p = 0.95 };
+    const max_p = applySoftcap(300.2, 30.0);
+    try std.testing.expectEqual(max_p, applySoftcap(300.0, 30.0));
+    try std.testing.expectEqual(@as(?u32, null), tryFastTopPSample(&plateau, sp_tiny, 30.0, 0.5, 300.2, max_p, 1.0e8, false));
+    try std.testing.expectEqual(
+        sampleFromLogitsReference(&plateau, sp_tiny, 30.0, 0.1),
+        sampleFromLogits(&plateau, sp_tiny, 30.0, 0.1),
+    );
+    try std.testing.expectEqual(
+        sampleFromLogitsReference(&plateau, sp_tiny, 30.0, 0.5),
+        sampleFromLogits(&plateau, sp_tiny, 30.0, 0.5),
+    );
+    try std.testing.expectEqual(
+        sampleFromLogitsReference(&plateau, sp_tiny, 30.0, 0.9),
+        sampleFromLogits(&plateau, sp_tiny, 30.0, 0.9),
+    );
 }
 
 test "cached slow-path sampler picks exactly the reference token" {
