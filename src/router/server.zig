@@ -1722,28 +1722,31 @@ pub const RouterServer = struct {
             self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker compatibility fields missing; cannot safely route across multiple workers");
             return;
         };
-        // When routing with a known-compatibility anchor, temporarily mask out
-        // any workers whose compatibility fields are unknown so stale values
-        // can never match during selection (always restored under `self.mu`).
-        var masked_indices: [64]usize = undefined;
-        var masked_count: usize = 0;
-        if (route_build.found_compat) {
-            for (self.registry.workers.items, 0..) |*w, wi| {
-                if (!w.health.healthy) continue;
-                const m = self.findMetaLocked(w.id) orelse continue;
-                if (!m.compat_known and masked_count < masked_indices.len) {
-                    w.health.healthy = false;
-                    masked_indices[masked_count] = wi;
-                    masked_count += 1;
+        const decision = blk: {
+            // When routing with a known-compatibility anchor, temporarily mask out
+            // any workers whose compatibility fields are unknown so stale values
+            // can never match during selection. Restored by `defer` before `blk`
+            // exits, while `self.mu` is still held.
+            var masked_indices: [64]usize = undefined;
+            var masked_count: usize = 0;
+            if (route_build.found_compat) {
+                for (self.registry.workers.items, 0..) |*w, wi| {
+                    if (!w.health.healthy) continue;
+                    const m = self.findMetaLocked(w.id) orelse continue;
+                    if (!m.compat_known and masked_count < masked_indices.len) {
+                        w.health.healthy = false;
+                        masked_indices[masked_count] = wi;
+                        masked_count += 1;
+                    }
                 }
             }
-        }
-        defer {
-            for (masked_indices[0..masked_count]) |wi| {
-                self.registry.workers.items[wi].health.healthy = true;
+            defer {
+                for (masked_indices[0..masked_count]) |wi| {
+                    self.registry.workers.items[wi].health.healthy = true;
+                }
             }
-        }
-        const decision = self.registry.route(route_build.req) catch {
+            break :blk self.registry.route(route_build.req);
+        } catch {
             self.mu.unlock(self.io);
             self.sendError(client, "503 Service Unavailable", "service_unavailable", "no compatible healthy worker");
             return;
