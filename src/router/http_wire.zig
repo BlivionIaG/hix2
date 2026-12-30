@@ -592,7 +592,11 @@ pub fn hasCredentialHeader(raw_request: []const u8) bool {
         const name = std.mem.trim(u8, line[0..colon], " \t");
         if (std.ascii.eqlIgnoreCase(name, "authorization") or
             std.ascii.eqlIgnoreCase(name, "proxy-authorization") or
-            std.ascii.eqlIgnoreCase(name, "x-api-key"))
+            std.ascii.eqlIgnoreCase(name, "x-api-key") or
+            std.ascii.eqlIgnoreCase(name, "api-key") or
+            std.ascii.eqlIgnoreCase(name, "x-auth-token") or
+            std.ascii.eqlIgnoreCase(name, "x-access-token") or
+            std.ascii.eqlIgnoreCase(name, "cookie"))
         {
             return true;
         }
@@ -873,6 +877,9 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expect(!isLoopbackHost("worker.internal"));
     try std.testing.expect(hasCredentialHeader("POST /v1/models HTTP/1.1\r\nAuthorization: Bearer x\r\n\r\n"));
     try std.testing.expect(hasCredentialHeader("POST /v1/models HTTP/1.1\r\nx-api-key: k\r\n\r\n"));
+    try std.testing.expect(hasCredentialHeader("POST /v1/models HTTP/1.1\r\nCookie: sid=abc\r\n\r\n"));
+    try std.testing.expect(hasCredentialHeader("POST /v1/models HTTP/1.1\r\nx-auth-token: t\r\n\r\n"));
+    try std.testing.expect(hasCredentialHeader("POST /v1/models HTTP/1.1\r\napi-key: k\r\n\r\n"));
     try std.testing.expect(!hasCredentialHeader("GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n"));
 
     const exp_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}";
