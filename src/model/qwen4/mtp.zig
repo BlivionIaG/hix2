@@ -3479,19 +3479,47 @@ pub const MtpRuntime = struct {
         }
     }
 
+    const MTP_OUT_SENTINEL: u32 = std.math.maxInt(u32);
+
+    fn poisonMtpOutSentinels(out_tok_host: hal.GpuBuf, start_idx: usize, count: usize) ?[]u32 {
+        const hp = out_tok_host.host_ptr orelse return null;
+        if (count == 0 or (start_idx + count) * @sizeOf(u32) > out_tok_host.size) return null;
+        const out_ptr: [*]u32 = @ptrCast(@alignCast(hp));
+        const slice = out_ptr[start_idx .. start_idx + count];
+        @memset(slice, MTP_OUT_SENTINEL);
+        return slice;
+    }
+
+    fn mtpOutHasUnwrittenSentinel(slice: []const u32) bool {
+        for (slice) |tok| {
+            if (tok == MTP_OUT_SENTINEL) return true;
+        }
+        return false;
+    }
+
     fn waitMtpMegaRanks(
         self: *MtpRuntime,
         engine: anytype,
         w: usize,
         call_name: []const u8,
+        out_sentinel_slice: ?[]const u32,
     ) !void {
         const t0 = util.common.nowNs();
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
-        if (util.common.nowNs() - t0 >= 1_000_000_000) {
+        spec.driver.acquireHostFence();
+        const sentinel_hit = if (out_sentinel_slice) |s| mtpOutHasUnwrittenSentinel(s) else true;
+        if (sentinel_hit or (util.common.nowNs() - t0) >= 1_000_000_000) {
             try self.checkAndClearMtpMegaAbort(engine, w, call_name);
+            if (out_sentinel_slice != null and sentinel_hit) {
+                std.log.err(
+                    "qwen4 mtp mega output incomplete without barrier abort flag: call={s}",
+                    .{call_name},
+                );
+                return error.BarrierAborted;
+            }
         }
     }
 
@@ -3536,6 +3564,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, total_steps);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
+        const out_sentinel = poisonMtpOutSentinels(self.ranks[0].out_tok_host, tokens.len - 1, next_k);
         spec.driver.releaseHostFence();
 
         const i_comp: u32 = mc.indexer_compress_ratio;
@@ -3574,8 +3603,7 @@ pub const MtpRuntime = struct {
                 q_sys,
             );
         }
-        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceAndDraftMega");
-        spec.driver.acquireHostFence();
+        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceAndDraftMega", out_sentinel);
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         @memcpy(out_toks[0..next_k], out_ptr[tokens.len - 1 .. tokens.len - 1 + next_k]);
         return true;
@@ -3617,6 +3645,7 @@ pub const MtpRuntime = struct {
             try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, tokens.len);
             try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
         }
+        const out_sentinel = poisonMtpOutSentinels(self.ranks[0].out_tok_host, tokens.len - 1, 1);
         spec.driver.releaseHostFence();
 
         const i_comp: u32 = mc.indexer_compress_ratio;
@@ -3655,8 +3684,7 @@ pub const MtpRuntime = struct {
                 q_sys,
             );
         }
-        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceTokensMega");
-        spec.driver.acquireHostFence();
+        try self.waitMtpMegaRanks(engine, w, "mtpAdvanceTokensMega", out_sentinel);
         const out_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
         out_tok.* = out_ptr[tokens.len - 1];
         return true;
@@ -3697,6 +3725,8 @@ pub const MtpRuntime = struct {
 
         const rk0_g = engine.rankAt(0);
         if (all_q4_lm and (try self.supportsMtpDraftMega(engine))) {
+            const out_sentinel = poisonMtpOutSentinels(self.ranks[0].out_tok_host, 0, n_steps);
+            if (out_sentinel != null) spec.driver.releaseHostFence();
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -3728,11 +3758,10 @@ pub const MtpRuntime = struct {
                     q_sys,
                 );
             }
-            try self.waitMtpMegaRanks(engine, w, "mtpDraftChainGreedy");
+            try self.waitMtpMegaRanks(engine, w, "mtpDraftChainGreedy", out_sentinel);
             const rk0_m = engine.rankAt(0);
             const rr0_m = &self.ranks[0];
             if (rr0_m.out_tok_host.host_ptr) |hp| {
-                spec.driver.acquireHostFence();
                 const ptr: [*]const u32 = @ptrCast(@alignCast(hp));
                 @memcpy(out_toks[0..n_steps], ptr[0..n_steps]);
             } else {
@@ -5718,4 +5747,25 @@ test "decodeMtpMegaAbortDiag decodes grid and router abort snapshots" {
     try std.testing.expectEqual(@as(u32, 42), diag.gen);
     try std.testing.expectEqual(@as(u32, 1344), diag.ctr);
     try std.testing.expectEqual(@as(u32, 31), diag.aux);
+}
+
+test "poisonMtpOutSentinels detects unwritten MTP output slots" {
+    var words: [4]u32 = .{ 11, 22, 33, 44 };
+    const buf = hal.GpuBuf{
+        .va = 0,
+        .size = @sizeOf(@TypeOf(words)),
+        .dev_idx = 0,
+        .kind = .host_pinned,
+        .handle = 0,
+        .host_ptr = @ptrCast(&words),
+    };
+    const s = MtpRuntime.poisonMtpOutSentinels(buf, 1, 2).?;
+    try std.testing.expect(MtpRuntime.mtpOutHasUnwrittenSentinel(s));
+    try std.testing.expectEqual(@as(u32, 11), words[0]);
+    try std.testing.expectEqual(@as(u32, 44), words[3]);
+    s[0] = 7;
+    try std.testing.expect(MtpRuntime.mtpOutHasUnwrittenSentinel(s));
+    s[1] = 9;
+    try std.testing.expect(!MtpRuntime.mtpOutHasUnwrittenSentinel(s));
+    try std.testing.expect(MtpRuntime.poisonMtpOutSentinels(buf, 3, 2) == null);
 }
