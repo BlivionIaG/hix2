@@ -885,76 +885,79 @@ pub const MtpWeights = struct {
         if (std.mem.endsWith(u8, model_path, ".hix2pack") or mc.mtp_num_hidden_layers == 0) return .{};
         if (io_opt) |io| {
             if (mc.quant_format == .fitq and mc.quant_version == 2) {
-                var opened = fitq.openFitq2ContainerAndConfig(allocator, io, model_path, .deepseek41, false) catch return .{};
-                defer opened.c.close();
-                const src: fitq.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
-                if (!hasFitq2Mtp(&src)) return .{};
-                var dir = try SafetensorsDir.open(allocator, model_path);
-                defer dir.deinit();
-                const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
-                const last_stage = n_stages - 1;
-                const n_experts = ds41_cfg.dsparkExperts(mc);
-                const ep_plan = planMtpEpSharding(n_experts, tp_world, 0);
-                const top_k = ds41_cfg.dsparkTopK(mc);
-                const block_size: usize = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
-                const n_taps: u32 = try validateDsparkTargets(mc);
-                const markov_rank = if (mc.mtp_markov_rank > 0) mc.mtp_markov_rank else 256;
-                var nb: [256]u8 = undefined;
-                const mp_plan = try fitq2_dense.resolveMat(&src, &nb, "mtp.0.main_proj", .{}, mc.hidden_size, n_taps * mc.hidden_size);
-                const main_norm_tr = try reqMtpTensor(&dir, "mtp.0.main_norm.weight");
-                const final_norm_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
-                const m_emb_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.embed.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
-                const m_head_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.head.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
-                const conf_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
-                var weights_total: u64 = 1024 * 1024 + mp_plan.arenaBytes() + main_norm_tr.bytes.len +
-                    final_norm_res.bytes.len + m_emb_res.bytes.len + m_head_res.bytes.len + conf_res.bytes.len + 8192;
-                var sh_inter: usize = if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mtpInterDim(mc);
-                for (0..n_stages) |si| {
-                    const est = try estimateFitq2StageBytes(&src, &dir, mc, @intCast(si), ep_plan);
-                    weights_total += est.bytes;
-                    sh_inter = @max(sh_inter, est.sh_inter);
-                }
-                const win_cap: u64 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
-                const hd: u64 = mc.head_dim;
-                const taps_elems: u64 = @as(u64, n_taps) * mc.hidden_size;
-                const kv_bytes: u64 = @as(u64, n_stages) * win_cap * hd * 2 + taps_elems * 2 + @as(u64, n_stages) * (MAX_DRAFT_BLOCK + 1) * hd * 2 + 4096;
-                const max_m: u64 = @max(@as(u64, max_prefill_chunk), block_size);
-                const h: u64 = mc.hidden_size;
-                const hc: u64 = @max(mc.hc_count, 4);
-                const n_heads: u64 = mc.num_attention_heads;
-                const o_groups: u64 = ds41_cfg.oGroups(mc);
-                const o_grp_in: u64 = (n_heads * hd) / o_groups;
-                const o_tot: u64 = ds41_cfg.oTotalRank(mc);
-                const inter: u64 = mtpInterDim(mc);
-                const tk: u64 = top_k;
-                const ne: u64 = n_experts;
-                const max_seed_k: usize = @intCast(@max(n_taps * h, @max(h, @max(mc.q_lora_rank, @max(o_grp_in, @max(o_tot, sh_inter))))));
-                var scr: u64 = 0;
-                scr += block_size * 4 + 256;
-                scr += max_m * n_taps * h * 2 + 256;
-                scr += max_m * h * 2 + 256;
-                scr += block_size * hc * h * 4 + 256;
-                scr += block_size * 24 * 4 * 2 + 512;
-                scr += block_size * 64 * 25 * 4 + 256;
-                scr += max_m * h * 4 + max_m * h * 2 * 2 + 1024;
-                scr += block_size * mc.q_lora_rank * 2 + 256;
-                scr += block_size * n_heads * hd * 2 * 2 + 512;
-                scr += max_m * hd * 2 + block_size * hd * 2 + 512;
-                scr += block_size * o_grp_in * 2 + block_size * mc.o_lora_rank * 2 + block_size * o_tot * 2 + 1024;
-                scr += block_size * ne * 4 * 2 + 512;
-                scr += block_size * tk * 4 * 2 + 512;
-                const max_padded = block_size * tk + ne * 32 + 64;
-                scr += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
-                scr += @max(block_size * tk * inter, block_size * sh_inter) * 2 * 2 + 512;
-                scr += block_size * tk * h * 2 + block_size * h * 2 + 512;
-                scr += block_size * h * 2 * 2 + 512;
-                scr += block_size * mc.vocab_size * 4 + 256;
-                scr += block_size * markov_rank * 2 + 256;
-                scr += block_size * 4 + 256;
-                scr += @as(u64, max_m) * (max_seed_k + 8 * ((max_seed_k + 127) / 128)) + 3 * 128;
-                scr += fitq2_experts.Forward.scratchBytes(block_size, top_k, @intCast(h), @intCast(inter));
-                scr += 2 * 1024 * 1024 + 64;
-                return .{ .weights_bytes = weights_total, .kv_bytes = kv_bytes, .scratch_bytes = scr };
+                if (fitq.openFitq2ContainerAndConfig(allocator, io, model_path, .deepseek41, false)) |opened_val| {
+                    var opened = opened_val;
+                    defer opened.c.close();
+                    const src: fitq.Fitq2Source = .{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
+                    if (hasFitq2Mtp(&src)) {
+                        var dir = try SafetensorsDir.open(allocator, model_path);
+                        defer dir.deinit();
+                        const n_stages: usize = @min(@max(@as(usize, mc.mtp_num_hidden_layers), 1), MAX_MTP_STAGES);
+                        const last_stage = n_stages - 1;
+                        const n_experts = ds41_cfg.dsparkExperts(mc);
+                        const ep_plan = planMtpEpSharding(n_experts, tp_world, 0);
+                        const top_k = ds41_cfg.dsparkTopK(mc);
+                        const block_size: usize = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
+                        const n_taps: u32 = try validateDsparkTargets(mc);
+                        const markov_rank = if (mc.mtp_markov_rank > 0) mc.mtp_markov_rank else 256;
+                        var nb: [256]u8 = undefined;
+                        const mp_plan = try fitq2_dense.resolveMat(&src, &nb, "mtp.0.main_proj", .{}, mc.hidden_size, n_taps * mc.hidden_size);
+                        const main_norm_tr = try reqMtpTensor(&dir, "mtp.0.main_norm.weight");
+                        const final_norm_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        const m_emb_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.embed.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        const m_head_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.head.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        const conf_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
+                        var weights_total: u64 = 1024 * 1024 + mp_plan.arenaBytes() + main_norm_tr.bytes.len +
+                            final_norm_res.bytes.len + m_emb_res.bytes.len + m_head_res.bytes.len + conf_res.bytes.len + 8192;
+                        var sh_inter: usize = if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mtpInterDim(mc);
+                        for (0..n_stages) |si| {
+                            const est = try estimateFitq2StageBytes(&src, &dir, mc, @intCast(si), ep_plan);
+                            weights_total += est.bytes;
+                            sh_inter = @max(sh_inter, est.sh_inter);
+                        }
+                        const win_cap: u64 = if (mc.sliding_window_size > 0) mc.sliding_window_size else 128;
+                        const hd: u64 = mc.head_dim;
+                        const taps_elems: u64 = @as(u64, n_taps) * mc.hidden_size;
+                        const kv_bytes: u64 = @as(u64, n_stages) * win_cap * hd * 2 + taps_elems * 2 + @as(u64, n_stages) * (MAX_DRAFT_BLOCK + 1) * hd * 2 + 4096;
+                        const max_m: u64 = @max(@as(u64, max_prefill_chunk), block_size);
+                        const h: u64 = mc.hidden_size;
+                        const hc: u64 = @max(mc.hc_count, 4);
+                        const n_heads: u64 = mc.num_attention_heads;
+                        const o_groups: u64 = ds41_cfg.oGroups(mc);
+                        const o_grp_in: u64 = (n_heads * hd) / o_groups;
+                        const o_tot: u64 = ds41_cfg.oTotalRank(mc);
+                        const inter: u64 = mtpInterDim(mc);
+                        const tk: u64 = top_k;
+                        const ne: u64 = n_experts;
+                        const max_seed_k: usize = @intCast(@max(n_taps * h, @max(h, @max(mc.q_lora_rank, @max(o_grp_in, @max(o_tot, sh_inter))))));
+                        var scr: u64 = 0;
+                        scr += block_size * 4 + 256;
+                        scr += max_m * n_taps * h * 2 + 256;
+                        scr += max_m * h * 2 + 256;
+                        scr += block_size * hc * h * 4 + 256;
+                        scr += block_size * 24 * 4 * 2 + 512;
+                        scr += block_size * 64 * 25 * 4 + 256;
+                        scr += max_m * h * 4 + max_m * h * 2 * 2 + 1024;
+                        scr += block_size * mc.q_lora_rank * 2 + 256;
+                        scr += block_size * n_heads * hd * 2 * 2 + 512;
+                        scr += max_m * hd * 2 + block_size * hd * 2 + 512;
+                        scr += block_size * o_grp_in * 2 + block_size * mc.o_lora_rank * 2 + block_size * o_tot * 2 + 1024;
+                        scr += block_size * ne * 4 * 2 + 512;
+                        scr += block_size * tk * 4 * 2 + 512;
+                        const max_padded = block_size * tk + ne * 32 + 64;
+                        scr += max_padded * 4 + (max_padded / 4 + 16) * 4 + 256;
+                        scr += @max(block_size * tk * inter, block_size * sh_inter) * 2 * 2 + 512;
+                        scr += block_size * tk * h * 2 + block_size * h * 2 + 512;
+                        scr += block_size * h * 2 * 2 + 512;
+                        scr += block_size * mc.vocab_size * 4 + 256;
+                        scr += block_size * markov_rank * 2 + 256;
+                        scr += block_size * 4 + 256;
+                        scr += @as(u64, max_m) * (max_seed_k + 8 * ((max_seed_k + 127) / 128)) + 3 * 128;
+                        scr += fitq2_experts.Forward.scratchBytes(block_size, top_k, @intCast(h), @intCast(inter));
+                        scr += 2 * 1024 * 1024 + 64;
+                        return .{ .weights_bytes = weights_total, .kv_bytes = kv_bytes, .scratch_bytes = scr };
+                    }
+                } else |_| {}
             }
         }
         var dir = try SafetensorsDir.open(allocator, model_path);
@@ -5469,4 +5472,28 @@ test "deepseek41 launchMxfpMatmul prefers 4-wave mxfp8_gemv_m8 on RDNA over 1-wa
     try std.testing.expectEqual(@as(u64, 3), cap.sym);
     try std.testing.expectEqual(@as(u32, 5120), cap.gx);
     try std.testing.expectEqual(@as(u32, 32), cap.bx);
+}
+
+test "estimateDirectoryFootprintWithIoEx falls back to SafetensorsDir for non-FITQ2 companion" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr = "{\"mtp.0.attn.wq_a.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    var st_buf: [256]u8 = undefined;
+    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
+    @memcpy(st_buf[8 .. 8 + hdr.len], hdr);
+    @memset(st_buf[8 + hdr.len .. 8 + hdr.len + 8], 0);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors", .data = st_buf[0 .. 8 + hdr.len + 8] });
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir_path);
+
+    var mc: model_config.ModelConfig = .{};
+    mc.arch = .deepseek41;
+    mc.quant_format = .fitq;
+    mc.quant_version = 2;
+    mc.mtp_num_hidden_layers = 1;
+    mc.dspark_target_layer_ids = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    mc.dspark_target_layer_ids_len = 1;
+    // Non-FITQ2 companion must fall through to SafetensorsDir (missing main_proj -> MissingMtpWeights), NOT return empty .{}.
+    try std.testing.expectError(error.MissingMtpWeights, MtpWeights.estimateDirectoryFootprintWithIoEx(a, std.testing.io, dir_path, &mc, 128, 1));
 }
