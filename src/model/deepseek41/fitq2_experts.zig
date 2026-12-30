@@ -670,18 +670,16 @@ pub const Forward = struct {
         dispatch: Dispatch,
         opts: hal.DispatchOpts,
     ) !void {
+        if (dispatch == .routed) {
+            return self.submitMixedMatmulRouted(device, q, codes, k_cols, args, opts);
+        }
         var pending = codes;
-        var first_dispatch = true;
-        const allow_overlap = (dispatch != .grouped_prefill);
         for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels, bm32: ?hal.KernelDesc }{
             .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo, .bm32 = self.kernels.v4_lo_bm32_bn64 },
             .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi, .bm32 = self.kernels.v4_hi_bm32_bn64 },
         }) |group| {
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
-                var k_opts = opts;
-                if (allow_overlap and !first_dispatch) k_opts.barrier = false;
-                try submitMatmul(device, q, group.kernels, group.bm32, k_cols, args, dispatch, k_opts);
-                first_dispatch = false;
+                try submitMatmul(device, q, group.kernels, group.bm32, args, dispatch, opts);
                 pending &= ~group.mask;
             }
         }
@@ -694,11 +692,62 @@ pub const Forward = struct {
                 self.kernels.v4_hi_bm32_bn64
             else
                 null;
+            try submitMatmul(device, q, self.kernels.forCode(code), bm32, args, dispatch, opts);
+        }
+    }
+
+    fn submitMixedMatmulRouted(
+        self: *const Forward,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        codes: u32,
+        k_cols: u32,
+        args: abi.Hix2FitqGemvA8Args,
+        opts: hal.DispatchOpts,
+    ) !void {
+        var pending = codes;
+        var first_dispatch = true;
+        for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels }{
+            .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo },
+            .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi },
+        }) |group| {
+            if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
+                var k_opts = opts;
+                if (!first_dispatch) k_opts.barrier = false;
+                try submitRoutedGemv(device, q, group.kernels, k_cols, args, k_opts);
+                first_dispatch = false;
+                pending &= ~group.mask;
+            }
+        }
+        while (pending != 0) {
+            const code = @ctz(pending);
+            pending &= pending - 1;
             var k_opts = opts;
-            if (allow_overlap and !first_dispatch) k_opts.barrier = false;
-            try submitMatmul(device, q, self.kernels.forCode(code), bm32, k_cols, args, dispatch, k_opts);
+            if (!first_dispatch) k_opts.barrier = false;
+            try submitRoutedGemv(device, q, self.kernels.forCode(code), k_cols, args, k_opts);
             first_dispatch = false;
         }
+    }
+
+    fn submitRoutedGemv(
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: fitq.Fitq2CodeKernels,
+        k_cols: u32,
+        args: abi.Hix2FitqGemvA8Args,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const use_sk4 = (k_cols >= 512 and kernels.gemv_a8_cta_sk4.symbol_ptr != 0);
+        try device.submitKernelEx(
+            q,
+            if (use_sk4) kernels.gemv_a8_cta_sk4 else kernels.gemv_a8,
+            .{ (args.out_stride + 63) / 64, args.m_tokens, 1 },
+            .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
     }
 
     fn submitMatmul(
@@ -706,7 +755,6 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         kernels: fitq.Fitq2CodeKernels,
         v4_bm32_bn64: ?hal.KernelDesc,
-        k_cols: u32,
         args: abi.Hix2FitqGemvA8Args,
         dispatch: Dispatch,
         opts: hal.DispatchOpts,
@@ -759,17 +807,7 @@ pub const Forward = struct {
                 try device.submitKernelEx(q, kernels.gemm_a8_bm16, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
             }
         } else {
-            const use_sk4 = (k_cols >= 512 and kernels.gemv_a8_cta_sk4.symbol_ptr != 0);
-            try device.submitKernelEx(
-                q,
-                if (use_sk4) kernels.gemv_a8_cta_sk4 else kernels.gemv_a8,
-                .{ (args.out_stride + 63) / 64, args.m_tokens, 1 },
-                .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
-                0,
-                std.mem.asBytes(&args),
-                null,
-                opts,
-            );
+            try device.submitKernelEx(q, kernels.gemv_a8, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
         }
     }
 };
