@@ -1592,7 +1592,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 .hc_sharded_opt = q4_hc_shard_opt,
                 .enable_graphs = true,
                 .enforce_zero_eager_decode = true,
-                .enable_megakernel = false,
+                .enable_megakernel = want_pp_mtp,
                 .speculator_mode = if (want_pp_mtp and st.has_head) .mtp else .none,
                 .mtp_model_path = if (want_pp_mtp and st.has_head) c.mtp_model_spec else null,
                 .moe_topk_override = c.moe_topk,
