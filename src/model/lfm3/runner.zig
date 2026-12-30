@@ -2697,6 +2697,31 @@ pub const Runner = struct {
         try self.device.copyD2H(dst, self.buf, off);
     }
 
+    const MegaSyncCheck = struct {
+        t0: i128,
+        slot: u32,
+        hi4: bool,
+    };
+
+    fn syncMegaDecode(self: *Runner, mc: MegaSyncCheck) !void {
+        self.sync() catch |err| {
+            if (self.readBarrierAbortDiag(mc.slot, mc.hi4)) |d| {
+                mega_diag.logAbort("lfm3 mega", self.q.dev_idx, d);
+                return error.BarrierAborted;
+            }
+            std.log.err("lfm3 mega sync failed: dev={d} slot={d} hi4={} err={s} abort=false", .{
+                self.q.dev_idx, mc.slot, mc.hi4, @errorName(err),
+            });
+            return err;
+        };
+        if (util.common.nowNs() - mc.t0 >= 1_000_000_000) {
+            if (self.readBarrierAbortDiag(mc.slot, mc.hi4)) |d| {
+                mega_diag.logAbort("lfm3 mega", self.q.dev_idx, d);
+                return error.BarrierAborted;
+            }
+        }
+    }
+
     /// Runs a complete decode step (optional embed + 24L + final_norm + lm_head + sampling) in the megakernel.
     pub fn decodeMegaStep(
         self: *Runner,
@@ -2721,24 +2746,9 @@ pub const Runner = struct {
         const used_slot = self.mega_step & 1;
         const used_hi4 = (n == 1 and self.mega_hi4_enabled);
         try self.submitMegaDecode(refs, h, in_toks, embed_mask, do_head, 1);
+        const mc = MegaSyncCheck{ .t0 = util.common.nowNs(), .slot = used_slot, .hi4 = used_hi4 };
         if (all_greedy) {
-            const t0 = util.common.nowNs();
-            self.sync() catch |err| {
-                if (self.readBarrierAbortDiag(used_slot, used_hi4)) |d| {
-                    mega_diag.logAbort("lfm3 mega", self.q.dev_idx, d);
-                    return error.BarrierAborted;
-                }
-                std.log.err("lfm3 mega sync failed: dev={d} slot={d} hi4={} err={s} abort=false", .{
-                    self.q.dev_idx, used_slot, used_hi4, @errorName(err),
-                });
-                return err;
-            };
-            if (util.common.nowNs() - t0 >= 1_000_000_000) {
-                if (self.readBarrierAbortDiag(used_slot, used_hi4)) |d| {
-                    mega_diag.logAbort("lfm3 mega", self.q.dev_idx, d);
-                    return error.BarrierAborted;
-                }
-            }
+            try self.syncMegaDecode(mc);
             const io_buf = self.mega_io_buf.?;
             if (io_buf.host_ptr) |hp| {
                 if (@import("builtin").cpu.arch == .x86_64) {
@@ -2753,7 +2763,7 @@ pub const Runner = struct {
             return;
         }
         if (self.enforce_zero_eager_decode) {
-            return self.sampleRowsGraph(h, false, sps, rand_u01, out_toks);
+            return self.sampleRowsGraph(h, false, sps, rand_u01, out_toks, mc);
         }
         const ba = abi.Hix2BatchedSoftcapArgmaxArgs{ .logits_va = self.logits, .out_tok_va = self.out_tok, .m_batch = @intCast(n), .vocab_size = C.vocab_size, .softcap = 0.0, .pad = 0 };
         try self.submit(self.k.argmax_rows, .{ @intCast(n), 1, 1 }, .{ 256, 1, 1 }, &ba);
@@ -2771,7 +2781,7 @@ pub const Runner = struct {
             };
             try self.submit(self.k.sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &a);
         }
-        try self.sync();
+        try self.syncMegaDecode(mc);
         try self.device.copyD2H(std.mem.sliceAsBytes(out_toks), self.buf, @intCast(self.out_tok - self.buf.va));
     }
 
@@ -3197,6 +3207,7 @@ pub const Runner = struct {
         sps: []const util.sampling.SamplingParams,
         rand_u01: []const f32,
         out: []u32,
+        mega_check: ?MegaSyncCheck,
     ) !void {
         const n = sps.len;
         std.debug.assert(n <= self.max_batch and out.len == n and rand_u01.len == n);
@@ -3275,14 +3286,18 @@ pub const Runner = struct {
             try self.device.replayGraph(self.q, &ent.graph, null);
             _ = try sink.markReplayed(&ent.graph, true);
         }
-        try self.sync();
+        if (mega_check) |mc| {
+            try self.syncMegaDecode(mc);
+        } else {
+            try self.sync();
+        }
         try self.device.copyD2H(std.mem.sliceAsBytes(out), self.buf, @intCast(self.out_tok - self.buf.va));
     }
 
     pub fn sampleDecodeRows(self: *Runner, rows_va: u64, sps: []const util.sampling.SamplingParams, rand_u01: []const f32, out: []u32) !void {
         if (self.enforce_zero_eager_decode) {
             if (a8SimEnabled()) return error.EagerDecodeForbidden;
-            return self.sampleRowsGraph(rows_va, true, sps, rand_u01, out);
+            return self.sampleRowsGraph(rows_va, true, sps, rand_u01, out, null);
         }
         return self.sampleRows(rows_va, sps, rand_u01, out);
     }
