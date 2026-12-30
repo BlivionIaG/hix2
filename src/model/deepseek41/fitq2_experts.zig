@@ -672,13 +672,14 @@ pub const Forward = struct {
     ) !void {
         var pending = codes;
         var first_dispatch = true;
+        const allow_overlap = (dispatch != .grouped_prefill);
         for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels, bm32: ?hal.KernelDesc }{
             .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo, .bm32 = self.kernels.v4_lo_bm32_bn64 },
             .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi, .bm32 = self.kernels.v4_hi_bm32_bn64 },
         }) |group| {
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
                 var k_opts = opts;
-                if (!first_dispatch) k_opts.barrier = false;
+                if (allow_overlap and !first_dispatch) k_opts.barrier = false;
                 try submitMatmul(device, q, group.kernels, group.bm32, k_cols, args, dispatch, k_opts);
                 first_dispatch = false;
                 pending &= ~group.mask;
@@ -694,7 +695,7 @@ pub const Forward = struct {
             else
                 null;
             var k_opts = opts;
-            if (!first_dispatch) k_opts.barrier = false;
+            if (allow_overlap and !first_dispatch) k_opts.barrier = false;
             try submitMatmul(device, q, self.kernels.forCode(code), bm32, k_cols, args, dispatch, k_opts);
             first_dispatch = false;
         }

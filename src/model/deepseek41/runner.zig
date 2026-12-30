@@ -7318,17 +7318,18 @@ pub const Runner = struct {
                     var q_proj = ref;
                     q_proj.prefill = self.fitq2_prefill;
                     try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
+                    const overlap_dense = (m_tokens <= 4);
                     for (shared_buf[0..shared_n], 0..) |item, idx| {
                         var p = item.proj;
                         p.prefill = self.fitq2_prefill;
-                        try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0) });
+                        try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
                     }
                     var first_u = true;
                     for (shared_buf[0..shared_n]) |item| {
                         if (item.proj.desc.rot_out <= 1) continue;
                         var p = item.proj;
                         p.prefill = self.fitq2_prefill;
-                        try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = first_u });
+                        try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (first_u or !overlap_dense) });
                         first_u = false;
                     }
                     for (extra_buf[0..extra_n]) |item| {
