@@ -10584,7 +10584,7 @@ pub const Runner = struct {
     }
 
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
-        if (self.is_metal or kv.kv_ring_active or self.act_prog != null or self.resid_capture != null) return false;
+        if (self.is_metal or kv.kv_ring_active or self.act_prog != null or self.resid_capture != null or self.expert_profile_sampler != null) return false;
         if (self.steer) |*st| {
             if (st.plan.enabled) return false;
         }
@@ -10884,7 +10884,7 @@ pub const Runner = struct {
         const rk0 = &self.ranks[0];
         // FITQ2 dense and staged decode loans run eager until graph replay refreshes their dynamic state.
         const do_cap_resid = capture_resid and (self.resid_capture != null);
-        const allow_graph = !do_cap_resid and (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and
+        const allow_graph = !do_cap_resid and (self.spotlight == null) and !self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and
             (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1) and
             rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null;
         const graph_taps = (self.dspark_taps_va != 0);
@@ -11522,7 +11522,7 @@ pub const Runner = struct {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;

@@ -527,15 +527,36 @@ pub const ExpertProfile = struct {
         return prof;
     }
 
+    fn writeJsonString(out: anytype, s: []const u8) !void {
+        try out.writeByte('"');
+        for (s) |ch| switch (ch) {
+            '"' => try out.writeAll("\\\""),
+            '\\' => try out.writeAll("\\\\"),
+            '\x08' => try out.writeAll("\\b"),
+            '\x0c' => try out.writeAll("\\f"),
+            '\n' => try out.writeAll("\\n"),
+            '\r' => try out.writeAll("\\r"),
+            '\t' => try out.writeAll("\\t"),
+            0...0x07, 0x0b, 0x0e...0x1f => try out.print("\\u{x:0>4}", .{ch}),
+            else => try out.writeByte(ch),
+        };
+        try out.writeByte('"');
+    }
+
     pub fn writeJson(self: *const ExpertProfile, out: anytype) !void {
+        try out.writeAll("{\n  \"format\": ");
+        try writeJsonString(out, FORMAT_TAG);
+        try out.writeAll(",\n  \"model_id\": ");
+        try writeJsonString(out, self.model_id);
+        try out.writeAll(",\n  \"checkpoint_fingerprint\": ");
+        try writeJsonString(out, self.checkpoint_fingerprint);
+        try out.writeAll(",\n  \"arch\": ");
+        try writeJsonString(out, self.arch);
+        try out.writeAll(",\n  \"quant_format\": ");
+        try writeJsonString(out, self.quant_format);
         try out.print(
-            "{{\n  \"format\": \"{s}\",\n  \"model_id\": \"{s}\",\n  \"checkpoint_fingerprint\": \"{s}\",\n  \"arch\": \"{s}\",\n  \"quant_format\": \"{s}\",\n  \"num_layers\": {d},\n  \"n_routed_experts\": {d},\n  \"tp_world\": {d},\n  \"updated_unix\": {d},\n  \"tokens\": {{\"prefill\": {d}, \"decode\": {d}, \"mixed\": {d}, \"draft\": {d}}},\n  \"counts\": {{\n",
+            ",\n  \"num_layers\": {d},\n  \"n_routed_experts\": {d},\n  \"tp_world\": {d},\n  \"updated_unix\": {d},\n  \"tokens\": {{\"prefill\": {d}, \"decode\": {d}, \"mixed\": {d}, \"draft\": {d}}},\n  \"counts\": {{\n",
             .{
-                FORMAT_TAG,
-                self.model_id,
-                self.checkpoint_fingerprint,
-                self.arch,
-                self.quant_format,
                 self.num_layers,
                 self.n_routed_experts,
                 self.tp_world,
@@ -715,6 +736,27 @@ test "ExpertProfile round-trip save, reload, merge, legacy order, and missing-fi
     const fp_b = try computeCheckpointFingerprint(t.allocator, io, dir_b);
     defer t.allocator.free(fp_b);
     try t.expect(!std.mem.eql(u8, fp_a, fp_b));
+
+    // JSON-escaping handles quotes, backslashes, and control characters in model_id.
+    const esc_path = try std.fmt.allocPrint(t.allocator, "{s}/escaped.json", .{base_dir});
+    defer t.allocator.free(esc_path);
+    const id_esc: CheckpointIdentity = .{
+        .model_id = "ds\"41\\v2\n\t\x01",
+        .checkpoint_fingerprint = "0123456789abcdef",
+        .arch = "deepseek41",
+        .quant_format = "fitq2",
+        .num_layers = 2,
+        .n_routed_experts = 4,
+    };
+    var p_esc = try ExpertProfile.initForCheckpoint(t.allocator, id_esc, 4);
+    defer p_esc.deinit();
+    p_esc.recordPhaseTokens(.decode, 2);
+    p_esc.recordSliceMapped(.decode, 0, &.{ 1, 2 }, null, 1);
+    try p_esc.saveAtomicMerge(io, esc_path);
+    var reloaded_esc = (try ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, esc_path, null, id_esc)).?;
+    defer reloaded_esc.deinit();
+    try t.expectEqualStrings(id_esc.model_id, reloaded_esc.model_id);
+    try t.expectEqual(@as(u64, 2), reloaded_esc.tokens.decode);
 
     // 4. Legacy [[u32, ...], ...] JSON order loads cleanly.
     const legacy_raw = "[[3,2,1,0],[1,0,3,2]]";
