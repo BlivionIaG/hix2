@@ -1671,46 +1671,9 @@ pub fn submitV5DenseMatmulGroupUnrot(
             // For M=2..8 on fq6/fq5p5/fq5/fq4p5, nax8_gsk (BM=8, BN=32, BK=128) eliminates scalar char4->f32
             // FMA overhead (1.6-2.6x faster on M=4..8 dense & lm_head).
             // Silicon-tuned Metal 4 M=2..8 dense dispatch (M5U real fitq2_metal cold-DRAM sweep):
-            // - R<=640, K>=2048, M=2..4, fused unrot128: overflow-free short4 t1_sk16_m4_unrot128 (9.9-15.4us
-            //   vs 18.4-19.1us nax8_gsk, zero global partials).
             // - R<=8192, K>=2048 -> nax8_sk=8 (fixes 8192x2048 sk=4 cliff: 62-80us -> 27-32us, 2.28-2.53x!).
             // - K>=512 (incl. down_proj 2048x512) -> nax8_sk=4 (13.6-14.5us -> 8.0-8.6us + eliminates 35 unrot_out).
             // - R<=2048, sk>1 -> nax8_gsk_128db (4-wave decode + double-buf, 1.05x-1.17x on out/o, down, gu).
-            const metal_use_t1_sk16_m4_unrot: bool = rk.k.is_metal and is_v2 and
-                m_tokens >= 2 and m_tokens <= 4 and
-                op.apply_unrot and fd0.rot_out == 128 and
-                fd0.r_total <= 640 and fd0.k_cols >= 2048 and
-                (fd0.r_total & 127) == 0 and (fd0.k_cols & 127) == 0 and (op.out_stride & 3) == 0 and
-                fk.gemv_a8_t1_sk16_m4_unrot128 != null and
-                (fd0.r_total / 128) <= 1024;
-            if (metal_use_t1_sk16_m4_unrot) {
-                fused_unrot[i] = true;
-                const t1_args = abi.Hix2FitqGemvA8Args{
-                    .x_i8_va = op.x_i8_va,
-                    .x_sc_va = op.x_sc_va,
-                    .x_sum_va = op.x_sum_va,
-                    .desc_va = op.vh.descs.va,
-                    .router_ids_va = rk.scratch.fitq2_unrot_ctr.va + @as(u64, i) * 4096,
-                    .out_va = op.out_va,
-                    .m_tokens = m_tokens,
-                    .out_stride = op.out_stride,
-                    .expert_mod = 1,
-                    .x_src_div = 1,
-                    .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = 0,
-                };
-                try self.device.submitKernelEx(
-                    rk.q,
-                    fk.gemv_a8_t1_sk16_m4_unrot128.?,
-                    .{ (fd0.r_total + 15) / 16, 1, 1 },
-                    .{ 256, 1, 1 },
-                    0,
-                    std.mem.asBytes(&t1_args),
-                    null,
-                    opts,
-                );
-                continue;
-            }
             const nax8_sk: u32 = if (fd0.r_total >= 65536)
                 1
             else if (fd0.r_total <= 8192 and fd0.k_cols >= 2048)

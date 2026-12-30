@@ -3717,7 +3717,6 @@ static inline void fitq2_gemv_a8_nax8_gsk_impl(
 
     device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(args.cta_info_va);
     const uint32_t n_b32 = (desc->r_total + 31u) >> 5;
-    const uint32_t n_b128 = desc->r_total >> 7;
     const uint32_t b128 = b32 >> 2;
     const uint32_t col_u = b128 * 128u + lane * 4u;
     hix2_metal::kir_metal_fitq2_nax8_gsk_reduce_unrot(
@@ -3920,134 +3919,6 @@ kernel void hix2_fitq2_##NAME##_gemv_a8_nax8_gsk_128db( \
     threadgroup uint32_t s_last; \
     fitq2_gemv_a8_nax8_gsk_128db_impl<CODE_ID>(args, tg_id, tid, tg_a, tg_b, s_last); \
 }
-
-// Overflow-free short4->int32 M=2..4 16-row/TG dense GEMV (256t, SK=16) with batched atomic unrot128 (Mod=8).
-// Eliminates global partials & atomic_load reduction for small-R projections (512x2048, 640x2048).
-template <uint32_t CodeId>
-static inline void fitq2_gemv_a8_t1_sk16_m4_unrot128_impl(
-    constant Hix2FitqGemvA8Args& args,
-    uint32_t tile_r,
-    uint32_t tid,
-    threadgroup float* tg_red) {
-    device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.desc_va);
-    const uint32_t code = desc->code;
-    if (!fitq2_matches_code<CodeId>(code)) return;
-    const uint32_t m_tokens = (args.m_tokens < 4u) ? args.m_tokens : 4u;
-    if (m_tokens == 0u || tile_r >= (desc->r_total >> 4)) return;
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t r = lane & 15u;
-    const uint32_t kh = lane >> 4;
-    const uint32_t half_base = lane & 16u;
-    const uint32_t skp = wave * 2u + kh;
-    constexpr uint32_t SK = 16u;
-    const uint32_t col = tile_r * 16u + r;
-    const uint32_t k_cols = desc->k_cols;
-    const uint32_t k_tiles = k_cols >> 4;
-    const uint32_t k_blk = (k_cols + 127u) >> 7;
-    const uint32_t n_rt_16 = desc->r_total >> 4;
-    const float unit = fitq2_desc_unit<CodeId>(desc);
-    const float sh_c = Fitq2CodeMeta<CodeId>::kShiftC;
-    const Fitq2LanePlan plan = fitq2_make_lane_plan<CodeId>(r, half_base);
-    device const uint32_t* qdata_u32 = reinterpret_cast<device const uint32_t*>(desc->qdata_va);
-    device const uint4* xi_base = reinterpret_cast<device const uint4*>(args.x_i8_va);
-    device const float* xsc_base = reinterpret_cast<device const float*>(args.x_sc_va);
-    device const int32_t* xsum_base = reinterpret_cast<device const int32_t*>(args.x_sum_va);
-
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (uint32_t kb = skp; kb < k_blk; kb += SK) {
-        const uint32_t kt_begin = kb * 8u;
-        const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
-        int32_t bi[4] = { 0, 0, 0, 0 };
-        for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
-            uint32_t q[4];
-            fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
-            const short4 qs0 = short4(as_type<char4>(q[0]));
-            const short4 qs1 = short4(as_type<char4>(q[1]));
-            const short4 qs2 = short4(as_type<char4>(q[2]));
-            const short4 qs3 = short4(as_type<char4>(q[3]));
-            #pragma unroll
-            for (uint32_t m = 0u; m < 4u; ++m) {
-                if (m < m_tokens) {
-                    const uint4 xv = xi_base[uint64_t(m) * k_tiles + kt];
-                    const short4 p0 = qs0 * short4(as_type<char4>(xv.x));
-                    const short4 p1 = qs1 * short4(as_type<char4>(xv.y));
-                    const short4 p2 = qs2 * short4(as_type<char4>(xv.z));
-                    const short4 p3 = qs3 * short4(as_type<char4>(xv.w));
-                    bi[m] += (int32_t(p0.x) + int32_t(p0.y) + int32_t(p0.z) + int32_t(p0.w))
-                           + (int32_t(p1.x) + int32_t(p1.y) + int32_t(p1.z) + int32_t(p1.w))
-                           + (int32_t(p2.x) + int32_t(p2.y) + int32_t(p2.z) + int32_t(p2.w))
-                           + (int32_t(p3.x) + int32_t(p3.y) + int32_t(p3.z) + int32_t(p3.w));
-                }
-            }
-        }
-        #pragma unroll
-        for (uint32_t m = 0u; m < 4u; ++m) {
-            if (m < m_tokens) {
-                const uint64_t bo = uint64_t(m) * k_blk + kb;
-                acc[m] += (float(bi[m]) + sh_c * float(xsum_base[bo])) * (unit * xsc_base[bo]);
-            }
-        }
-    }
-    #pragma unroll
-    for (uint32_t m = 0u; m < 4u; ++m) {
-        const float partner = simd_shuffle_xor(acc[m], static_cast<ushort>(16u));
-        if (lane < 16u) tg_red[(m * 8u + wave) * 16u + lane] = acc[m] + partner;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (wave == 0u) {
-        if (lane < 16u && col < args.out_stride) {
-            const float sr = reinterpret_cast<device const float*>(desc->eff_scale_va)[col];
-            #pragma unroll
-            for (uint32_t m = 0u; m < 4u; ++m) {
-                if (m < m_tokens) {
-                    float tot = 0.0f;
-                    #pragma unroll
-                    for (uint32_t w = 0u; w < 8u; ++w) tot += tg_red[(m * 8u + w) * 16u + lane];
-                    fitq2_store_elem(args.out_va, uint64_t(m) * args.out_stride + col, args.out_f32, tot * sr);
-                }
-            }
-        }
-        if (desc->rot_out == 128u) {
-            const uint32_t n_b128 = desc->r_total >> 7;
-            const uint32_t b128 = tile_r >> 3;
-            const uint32_t col_u = b128 * 128u + lane * 4u;
-            const uint32_t sw = (desc->out_signs_va != 0ull)
-                ? reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[col_u >> 5]
-                : 0u;
-            hix2_metal::kir_metal_fitq2_atomic_unrot128_multi_wave0_mod<8u>(
-                reinterpret_cast<device atomic_uint*>(args.router_ids_va),
-                b128,
-                m_tokens,
-                lane,
-                [&](uint32_t m, thread float (&v)[4]) {
-                    fitq2_load_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
-                },
-                [&](thread float (&v)[4]) {
-                    if (desc->out_signs_va != 0ull) {
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
-                    }
-                },
-                [&](uint32_t m, thread const float (&v)[4]) {
-                    fitq2_store_vec4(args.out_va, uint64_t(m) * args.out_stride + col_u, args.out_f32, v);
-                });
-        }
-    }
-}
-
-#define HIX2_FITQ2_METAL_DEF_T1_SK16_M4_UNROT(NAME, CODE_ID) \
-kernel void hix2_fitq2_##NAME##_gemv_a8_t1_sk16_m4_unrot128( \
-    constant Hix2FitqGemvA8Args& args [[buffer(0)]], \
-    uint3 tg_id [[threadgroup_position_in_grid]], \
-    uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup float tg_red[4u * 8u * 16u]; \
-    fitq2_gemv_a8_t1_sk16_m4_unrot128_impl<CODE_ID>(args, tg_id.x, tid, tg_red); \
-}
-
-HIX2_FITQ2_METAL_DEF_T1_SK16_M4_UNROT(fq6, HIX2_FITQ_CODE_FQ6)
-HIX2_FITQ2_METAL_DEF_T1_SK16_M4_UNROT(fq5p5, HIX2_FITQ_CODE_FQ5P5)
-HIX2_FITQ2_METAL_DEF_T1_SK16_M4_UNROT(fq5, HIX2_FITQ_CODE_FQ5)
 
 HIX2_FITQ2_METAL_DEF_NAX8_GSK(fq6, HIX2_FITQ_CODE_FQ6)
 HIX2_FITQ2_METAL_DEF_NAX8_GSK(fq5p5, HIX2_FITQ_CODE_FQ5P5)
@@ -4283,7 +4154,7 @@ static inline void fitq2_gemv_a8_cta_sk4_grouped_m4_unrot128_impl(
                 const uint64_t off_u = uint64_t(op0) * args.out_stride + col_u;
                 hix2_metal::kir_metal_fitq2_atomic_unrot128_wave0_mod<2u>(
                     ctr,
-                    g_idx * n_b128 + b128,
+                    (g_idx * 2u) * n_b128 + b128,
                     lane,
                     [&](thread float (&v)[4]) { fitq2_load_vec4(args.out_va, off_u, args.out_f32, v); },
                     [&](thread float (&v)[4]) {
