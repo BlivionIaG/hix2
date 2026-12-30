@@ -285,14 +285,7 @@ static inline void hix2_v7_decode_v6_p3sum_pair(
         uint32_t x0 = 0u, x1 = 0u, f_raw = 0u;
         if (!is_soa) {
             device const uint32_t* wptr = codes + (uint64_t(kt) * n_rt + rt) * n_words;
-            int s9 = static_cast<int>(2u * lane + 1u) * 9 - 24;
-            if (s9 < 0) s9 += 576;
-            const uint32_t wi0 = static_cast<uint32_t>(s9 >> 5);
-            const uint32_t sb0 = static_cast<uint32_t>(s9 & 31);
-            const uint32_t wi1 = (wi0 + 1u < 18u) ? (wi0 + 1u) : 0u;
-            const uint64_t pair64 = uint64_t(wptr[wi1]) | (uint64_t(wptr[wi0]) << 32);
-            x1 = static_cast<uint32_t>(pair64 >> (31u - sb0)) & 0xFFFFFFu;
-            x0 = static_cast<uint32_t>(pair64 >> (40u - sb0)) & 0xFFFFFFu;
+            hix2_metal::kir_metal_hi2_extract_l1_ksc9_pair(wptr, lane, x0, x1);
             f_raw = wptr[18u + (lane >> 2)];
         } else {
             hix2_v6_extract_ksc9_pair(w_lo, lane, x0, x1);
@@ -305,15 +298,7 @@ static inline void hix2_v7_decode_v6_p3sum_pair(
         uint32_t x0 = 0u, x1 = 0u, f_raw = 0u;
         if (!is_soa) {
             device const uint32_t* wptr = codes + (uint64_t(kt) * n_rt + rt) * n_words;
-            int s7 = static_cast<int>(2u * lane + 1u) * 7 - 24;
-            if (s7 < 0) s7 += 448;
-            const uint32_t wi0 = static_cast<uint32_t>(s7 >> 5);
-            const uint32_t sb0 = static_cast<uint32_t>(s7 & 31);
-            const uint32_t wi1 = (wi0 + 1u < 14u) ? (wi0 + 1u) : 0u;
-            const uint64_t pair64 = uint64_t(wptr[wi1]) | (uint64_t(wptr[wi0]) << 32);
-            const uint32_t w31 = static_cast<uint32_t>(pair64 >> (33u - sb0));
-            x0 = (w31 >> 7) & 0xFFFFFFu;
-            x1 = w31 & 0xFFFFFFu;
+            hix2_metal::kir_metal_hi2_extract_l1_ksc7_pair(wptr, lane, x0, x1);
             f_raw = wptr[14u + (lane >> 1)];
         } else {
             hix2_v6_extract_ksc7_pair(w_lo, lane, x0, x1);
@@ -328,22 +313,21 @@ static inline void hix2_v7_decode_v6_p3sum_pair(
         const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
         const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
         const uint32_t wi1 = (wi0 + 1u < 20u) ? (wi0 + 1u) : 0u;
-        uint32_t wa, wb, f_raw;
-        if (!is_soa) {
-            device const uint32_t* wptr = codes + (uint64_t(kt) * n_rt + rt) * n_words;
-            wa = wptr[wi0];
-            wb = wptr[wi1];
-            f_raw = wptr[20u + (lane >> 2)];
-        } else {
-            wa = hix2_v6_shfl_u32(w_lo, wi0);
-            wb = hix2_v6_shfl_u32(w_lo, wi1);
-            f_raw = hix2_v6_shfl_u32(w_lo, 20u + (lane >> 2));
-        }
-        const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
+        uint32_t x0, x1, f_raw;
         const uint32_t sh0 = 40u - sb0;
         const uint32_t sh1 = sh0 - 10u;
-        const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0) & 0xFFFFFFu;
-        const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1) & 0xFFFFFFu;
+        if (!is_soa) {
+            device const uint32_t* wptr = codes + (uint64_t(kt) * n_rt + rt) * n_words;
+            hix2_metal::kir_metal_hi2_extract_l1_ksc10_pair(wptr, wi0, wi1, sh0, sh1, x0, x1);
+            f_raw = wptr[20u + (lane >> 2)];
+        } else {
+            const uint32_t wa = hix2_v6_shfl_u32(w_lo, wi0);
+            const uint32_t wb = hix2_v6_shfl_u32(w_lo, wi1);
+            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
+            x0 = static_cast<uint32_t>(pair64 >> sh0) & 0xFFFFFFu;
+            x1 = static_cast<uint32_t>(pair64 >> sh1) & 0xFFFFFFu;
+            f_raw = hix2_v6_shfl_u32(w_lo, 20u + (lane >> 2));
+        }
         const uint32_t fsb = (lane & 3u) * 2u;
         q03 = hix2_v7_decode_p3_f1_d12(x0, (f_raw >> fsb) & 0x01010101u, k0);
         q47 = hix2_v7_decode_p3_f1_d12(x1, (f_raw >> (fsb + 1u)) & 0x01010101u, k1);
@@ -2722,11 +2706,8 @@ static inline float hix2_v7_run_cid9_f32_u2(
     device const uint32_t* wp = codes + (uint64_t(k_sub) * n_rt + rt) * 32u;
     float4 a0 = float4(0.0f), a1 = float4(0.0f);
     auto one = [&](device const uint32_t* wptr, uint2 xv, thread float4& ac) {
-        const uint32_t cur = wptr[r8];
-        const uint32_t prev = wptr[prev8];
-        const uint64_t pair64 = (uint64_t(prev) << 32) | cur;
-        const uint32_t x0 = h ? (cur >> 8) : static_cast<uint32_t>(pair64 >> 24);
-        const uint32_t x1 = h ? cur : static_cast<uint32_t>(pair64 >> 16);
+        uint32_t x0, x1;
+        hix2_metal::kir_metal_hi2_extract_l1_cid9_pair(wptr, r8, prev8, h, x0, x1);
         const uint32_t fw = wptr[fsrc];
         const uint32_t q0 = hix2_v6_decode_cid9_k(x0, (h ? (fw >> 2) : (fw << 2)) & 0x0C0C0C0Cu, k0);
         const uint32_t q1 = hix2_v6_decode_cid9_k(x1, (h ? (fw >> 4) : fw) & 0x0C0C0C0Cu, k1);
@@ -2767,11 +2748,8 @@ static inline float hix2_v7_run_cid10_f32_u2(
     device const uint32_t* wp = codes + (uint64_t(k_sub) * n_rt + rt) * 34u;
     float4 a0 = float4(0.0f), a1 = float4(0.0f);
     auto one = [&](device const uint32_t* wptr, uint2 xv, thread float4& ac) {
-        const uint32_t wa = wptr[wi0];
-        const uint32_t wb = wptr[wi1];
-        const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-        const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1) & 0xFFFFFFu;
-        const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_64) & 0xFFFFFFu;
+        uint32_t x0, x1;
+        hix2_metal::kir_metal_hi2_extract_l1_dual(wptr, wi0, wi1, sh0_64, sh1, 0xFFFFFFu, x0, x1);
         const uint32_t fr = wptr[fsrc] >> (h * 4u);
         const uint32_t q0 = hix2_v6_decode_cid9_k(x0, (fr << 2) & 0x0C0C0C0Cu, k0);
         const uint32_t q1 = hix2_v6_decode_cid9_k(x1, fr & 0x0C0C0C0Cu, k1);
@@ -2813,11 +2791,8 @@ static inline float hix2_v7_run_cid17_f32_u2(
     device const uint32_t* wp = codes + (uint64_t(k_sub) * n_rt + rt) * 26u;
     float4 a0 = float4(0.0f), a1 = float4(0.0f);
     auto one = [&](device const uint32_t* wptr, uint2 xv, thread float4& ac) {
-        const uint32_t wa = wptr[wi0];
-        const uint32_t wb = wptr[wi1];
-        const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-        const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1) & 0xFFFFFFu;
-        const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_64) & 0xFFFFFFu;
+        uint32_t x0, x1;
+        hix2_metal::kir_metal_hi2_extract_l1_dual(wptr, wi0, wi1, sh0_64, sh1, 0xFFFFFFu, x0, x1);
         const uint32_t fs = wptr[fsrc] >> fsh;
         const uint32_t j0 = ((hix2_v6_umul24(x0, k0) >> 1) & 0x77777777u) | ((fs & 0x01010101u) << 7);
         const uint32_t j1 = ((hix2_v6_umul24(x1, k1) >> 1) & 0x77777777u) | (((fs >> 1) & 0x01010101u) << 7);
@@ -2856,12 +2831,8 @@ static inline float hix2_v7_run_cid18_f32_u2(
     device const uint32_t* wp = codes + (uint64_t(k_sub) * n_rt + rt) * 30u;
     float4 a0 = float4(0.0f), a1 = float4(0.0f);
     auto one = [&](device const uint32_t* wptr, uint2 xv, thread float4& ac) {
-        const uint32_t wa = wptr[wi0];
-        const uint32_t wb = wptr[wi1];
-        const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-        const uint32_t w31 = static_cast<uint32_t>(pair64 >> sh31);
-        const uint32_t x0 = (w31 >> 7) & 0xFFFFFFu;
-        const uint32_t x1 = w31 & 0xFFFFFFu;
+        uint32_t x0, x1;
+        hix2_metal::kir_metal_hi2_extract_l1_dual(wptr, wi0, wi1, sh31 + 7u, sh31, 0xFFFFFFu, x0, x1);
         const uint32_t fs = wptr[fsrc] >> (h * 4u);
         const uint32_t f0 = (fs << 2) & 0x0C0C0C0Cu;
         const uint32_t f1 = fs & 0x0C0C0C0Cu;
@@ -2904,11 +2875,8 @@ static inline float hix2_v7_run_cid38_f32_u2(
     device const uint32_t* wp = codes + (uint64_t(k_sub) * n_rt + rt) * 28u;
     float4 a0 = float4(0.0f), a1 = float4(0.0f);
     auto one = [&](device const uint32_t* wptr, uint2 xv, thread float4& ac) {
-        const uint32_t wa = wptr[wi0];
-        const uint32_t wb = wptr[wi1];
-        const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-        const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0) & 0xFFFFFFu;
-        const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1) & 0xFFFFFFu;
+        uint32_t x0, x1;
+        hix2_metal::kir_metal_hi2_extract_l1_ksc10_pair(wptr, wi0, wi1, sh0, sh1, x0, x1);
         const uint32_t fr = wptr[fsrc];
         const uint32_t j0 = ((hix2_v6_umul24(x0, k0) >> 1) & 0x77777777u) | (((fr >> fsh) & 0x01010101u) << 7);
         const uint32_t j1 = ((hix2_v6_umul24(x1, k1) >> 1) & 0x77777777u) | (((fr >> (fsh + 1u)) & 0x01010101u) << 7);
