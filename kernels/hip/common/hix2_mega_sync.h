@@ -175,18 +175,14 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                             const uint32_t cta = hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x)));
                             const bool allow_timeout = !IsIdleSync || (cta == 0u);
                             if (allow_timeout) {
-                                if constexpr (WallTimeout) {
-                                    hix2_mega_record_abort(
-                                        gen,
-                                        HIX2_MEGA_ABORT_GRID,
-                                        diag_phase,
-                                        cta,
-                                        hix2_load_u32_glc(gen),
-                                        hix2_load_u32_glc(ctr),
-                                        0u);
-                                } else {
-                                    hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, HIX2_MEGA_ABORT_GRID);
-                                }
+                                hix2_mega_record_abort(
+                                    gen,
+                                    HIX2_MEGA_ABORT_GRID,
+                                    diag_phase,
+                                    cta,
+                                    hix2_load_u32_glc(gen),
+                                    hix2_load_u32_glc(ctr),
+                                    0u);
                                 next_lds = next_gen | kHix2MegaAbortBit;
                                 break;
                             }
@@ -325,18 +321,14 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                         const bool allow_timeout = !is_idle_sync ||
                             (hix2_uniform_u32<false>(hix2_phase_u32(cta)) == 0u);
                         if (allow_timeout) {
-                            if constexpr (WallTimeout) {
-                                hix2_mega_record_abort(
-                                    gen,
-                                    HIX2_MEGA_ABORT_GRID,
-                                    diag_phase,
-                                    cta,
-                                    hix2_load_u32_glc(gen),
-                                    hix2_load_u32_glc(g_ctr),
-                                    hix2_load_u32_glc(m_ctr));
-                            } else {
-                                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, HIX2_MEGA_ABORT_GRID);
-                            }
+                            hix2_mega_record_abort(
+                                gen,
+                                HIX2_MEGA_ABORT_GRID,
+                                diag_phase,
+                                cta,
+                                hix2_load_u32_glc(gen),
+                                hix2_load_u32_glc(g_ctr),
+                                hix2_load_u32_glc(m_ctr));
                             aborted = true;
                             break;
                         }
