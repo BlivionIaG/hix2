@@ -2870,7 +2870,10 @@ pub const Runner = struct {
         var prof_session: ?*prof_mod.ProfSession = null;
         errdefer if (prof_session) |ps| ps.deinit(true);
         if (cli_prof_mode == .full and !is_metal and device.vtable.setQueueKernelTrace != null) {
-            prof_session = prof_mod.ProfSession.initOnDevice(allocator, device, ranks[0].q, dev_indices[0], .full) catch null;
+            prof_session = prof_mod.ProfSession.initOnDevice(allocator, device, ranks[0].q, dev_indices[0], .full) catch |err| blk_ps: {
+                std.debug.print("[dsv41-prof] warning: failed to init --profile full kernel trace on dev {d}: {s}\n", .{ dev_indices[0], @errorName(err) });
+                break :blk_ps null;
+            };
         }
         const mega_prof_buf: ?hal.GpuBuf = null;
         const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
@@ -10332,6 +10335,10 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS + 3000) * 1_000_000);
         }
+        if (self.prof_session) |ps| {
+            ps.endKernelTraceStep(self.ranks[0].dev_idx, true);
+            ps.beginKernelTraceStep();
+        }
         if (e0 < nl) {
             try self.runExternalEngramLayer(e0, m_tokens, engram_buf_idx);
         }
@@ -10343,6 +10350,10 @@ pub const Runner = struct {
             }
             for (self.ranks) |*rk| {
                 try self.device.waitSignal(rk.q, rk.sig_ptr, @as(u64, megakernel.MEGA_TIMEOUT_MS + 3000) * 1_000_000);
+            }
+            if (self.prof_session) |ps| {
+                ps.endKernelTraceStep(self.ranks[0].dev_idx, true);
+                ps.beginKernelTraceStep();
             }
         }
         if (e1 < nl) {
@@ -10813,10 +10824,10 @@ pub const Runner = struct {
                 }
                 try self.syncAll();
             }
-            if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, true);
             if (self.prof_phases or self.prof_prefill) {
                 self.last_d2h_sync_ms = @as(f64, @floatFromInt(t_sync0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
             }
+            if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, true);
             if (fitq2_stage) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
             }
@@ -11191,17 +11202,21 @@ pub const Runner = struct {
         } else {
             try self.syncAll();
         }
+        const t_sync_b_done = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         if (ktrace_active) {
             self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
             ktrace_harvested = true;
         }
+        const t_copy_b0 = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_greedy), .{
             .va = rk0.next_tok_s.va,
             .offset = rk0.next_tok_s.offset,
             .size = tokens.len * 4,
         });
         if (do_prof_b) {
-            self.last_d2h_sync_ms = @as(f64, @floatFromInt(t_sync_b.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
+            const sync_ns = t_sync_b.durationTo(t_sync_b_done).nanoseconds;
+            const copy_ns = t_copy_b0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds;
+            self.last_d2h_sync_ms = @as(f64, @floatFromInt(sync_ns + copy_ns)) / 1.0e6;
         }
     }
 

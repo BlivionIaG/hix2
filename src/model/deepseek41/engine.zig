@@ -2155,6 +2155,7 @@ pub const DeepSeek41Engine = struct {
 
             var ckpt_d2h_ms: f64 = 0.0;
             var ckpt_d2h_bytes: usize = 0;
+            var ckpt_failed = false;
             const hit_ckpt_boundary = if (eff_ckpt_interval == 0)
                 false
             else if (has_cold_moe_sweep)
@@ -2181,7 +2182,12 @@ pub const DeepSeek41Engine = struct {
                             var tmp = ck;
                             tmp.deinit(self.allocator);
                         }
-                    } else |_| {}
+                    } else |_| {
+                        if (do_prof_h) {
+                            ckpt_d2h_ms = @as(f64, @floatFromInt(t_ck0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
+                        }
+                        ckpt_failed = true;
+                    }
                 }
             }
 
@@ -2206,9 +2212,10 @@ pub const DeepSeek41Engine = struct {
                 }
             }
             if (do_prof_h) {
+                const ckpt_tag: []const u8 = if (ckpt_failed) ", FAILED" else "";
                 const snap_tag: []const u8 = if (snap_failed) ", FAILED" else "";
                 std.debug.print(
-                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms ckpt_d2h={d:.2}ms ({d:.1}MB) snap_d2h={d:.2}ms ({d:.1}MB{s}) sampling={d:.2}ms d2h_sync={d:.2}ms sched={d:.2}ms\n",
+                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms ckpt_d2h={d:.2}ms ({d:.1}MB{s}) snap_d2h={d:.2}ms ({d:.1}MB{s}) sampling={d:.2}ms d2h_sync={d:.2}ms sched={d:.2}ms\n",
                     .{
                         chunk,
                         start_pos,
@@ -2216,6 +2223,7 @@ pub const DeepSeek41Engine = struct {
                         self.rn.last_engram_host_ms,
                         ckpt_d2h_ms,
                         @as(f64, @floatFromInt(ckpt_d2h_bytes)) / (1024.0 * 1024.0),
+                        ckpt_tag,
                         snap_d2h_ms,
                         @as(f64, @floatFromInt(snap_d2h_bytes)) / (1024.0 * 1024.0),
                         snap_tag,

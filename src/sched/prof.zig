@@ -324,6 +324,7 @@ pub const ProfSession = struct {
     ktrace_sigs: []hal.Signal = &.{},
     ktrace_entries: []hal.KernelTraceEntry = &.{},
     ktrace_buf: ?hal.KernelTraceBuf = null,
+    ktrace_truncated_steps: u64 = 0,
     kernel_stats: std.ArrayList(KernelStat) = .empty,
 
     // Step & concurrency accumulators
@@ -705,6 +706,7 @@ pub const ProfSession = struct {
 
         self.mu.lock();
         defer self.mu.unlock();
+        if (n >= kt.entries.len) self.ktrace_truncated_steps += 1;
         for (kt.entries[0..n]) |ent| {
             const ts = self.device.readSignalTs(&ent.sig);
             const dt: u64 = if (ts.start_ts != 0 and ts.end_ts >= ts.start_ts) ts.end_ts - ts.start_ts else 0;
@@ -1034,7 +1036,11 @@ pub const ProfSession = struct {
             for (self.kernel_stats.items) |ks| total_ticks += ks.gpu_ticks;
             const ticks_per_us: f64 = @as(f64, @floatFromInt(@max(@as(u64, 1), self.gpu_tick_hz))) / 1.0e6;
             const total_us: f64 = @as(f64, @floatFromInt(total_ticks)) / ticks_per_us;
-            out.print("[PROF-KERNELS] unique={d} total_us={d:.1} (top 20 by GPU time):\n", .{ self.kernel_stats.items.len, total_us }) catch {};
+            if (self.ktrace_truncated_steps > 0) {
+                out.print("[PROF-KERNELS] unique={d} total_us={d:.1} truncated_steps={d} (summary partial; cap={d}/step, top 20 by GPU time):\n", .{ self.kernel_stats.items.len, total_us, self.ktrace_truncated_steps, MAX_KTRACE_SIGNALS }) catch {};
+            } else {
+                out.print("[PROF-KERNELS] unique={d} total_us={d:.1} (top 20 by GPU time):\n", .{ self.kernel_stats.items.len, total_us }) catch {};
+            }
             const n_show = @min(self.kernel_stats.items.len, 20);
             var picked: [20]usize = @splat(0);
             for (0..n_show) |rank_i| {
