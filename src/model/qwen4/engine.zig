@@ -5568,7 +5568,7 @@ pub const Qwen4Engine = struct {
             try self.ensureRingCleanBeforeMegakernel();
             var toks_buf: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
             @memcpy(toks_buf[0..ver_n], tokens);
-            const use_sparse: bool = forward.qsaUseSparseForSeqLen(pos_start + @as(u32, @intCast(ver_n)), mc.indexer_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
+            const use_sparse: bool = forward.qsaUseSparseForSeqLen(pos_start + @as(u32, @intCast(ver_n)), mc.indexer_budget, mc.indexer_compress_ratio, @import("util").env.getQsaSharedTopkEnabled());
             const act_bytes: u32 = @intCast(ver_n * @as(usize, mc.hc_count) * @as(usize, mc.hidden_size) * 2);
             var verify_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             for (0..w) |r| {
