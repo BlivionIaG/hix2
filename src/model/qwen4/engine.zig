@@ -2407,6 +2407,10 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp_prof else rk.k.verify_moe_layer_v6_prof)
                 else
                     zero_k;
+                const moe_gemm_128t_k = if (is_fitq2 and !primary_m8 and !verify_prof)
+                    (if (self.tp_world > 1) rk.k.verify_moe_gemm_128t_fitq2_tp else rk.k.verify_moe_gemm_128t_fitq2)
+                else
+                    zero_k;
                 const vmw = try megakernel.Qwen4VerifyMegaWorker.init(
                     self.allocator,
                     self.device,
@@ -2472,6 +2476,7 @@ pub const Qwen4Engine = struct {
                         .lm_slice_prof_k = lm_slice_prof_k,
                         .moe_layer_k = moe_layer_k,
                         .moe_layer_prof_k = moe_layer_prof_k,
+                        .moe_gemm_128t_k = moe_gemm_128t_k,
                         .verify_m8_k = if (dual_m8) verify_m8_k else zero_k,
                         .attn_slice_m8_k = if (dual_m8) attn_slice_m8_k else zero_k,
                         .gdn_slice_m8_k = if (dual_m8) gdn_slice_m8_k else zero_k,

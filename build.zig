@@ -2388,6 +2388,18 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{ DOT2_F16, DOT4_I8, "ds_bpermute_b32", "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_qwen4_verify_moe_gemm_128t_fitq2",
+            .max_vgprs = "96",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_verify_moe_gemm_128t_fitq2_tp",
+            .max_vgprs = "96",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_hi2v7_slice.hip", "qwen4_hi2v7_slice", isa_audit_step, &.{
         .{

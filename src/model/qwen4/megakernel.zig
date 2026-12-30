@@ -387,6 +387,7 @@ pub const VerifyBuildConfig = struct {
     lm_slice_prof_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_layer_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     moe_layer_prof_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    moe_gemm_128t_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     verify_m8_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     attn_slice_m8_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gdn_slice_m8_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1478,6 +1479,8 @@ pub const Qwen4VerifyMegaWorker = struct {
                 qsa_slice_k,
                 lm_slice_k,
                 moe_layer_k,
+                cfg.moe_gemm_128t_k,
+                gpu_info,
             );
         }
 
@@ -1514,6 +1517,8 @@ pub const Qwen4VerifyMegaWorker = struct {
                 qsa_m8_k,
                 lm_m8_k,
                 moe_m8_k,
+                std.mem.zeroes(hal.KernelDesc),
+                gpu_info,
             );
         }
 
@@ -1863,8 +1868,14 @@ pub const Qwen4VerifyMegaWorker = struct {
         qsa_slice_k: hal.KernelDesc,
         lm_slice_k: hal.KernelDesc,
         moe_layer_k: hal.KernelDesc,
+        moe_gemm_128t_k: hal.KernelDesc,
+        gpu_info: hal.GpuInfo,
     ) !hal.AqlGraph {
-        const ka_cap: usize = (layers.len * 2 + 4) * 512;
+        const use_vmoe_128t = (moe_gemm_128t_k.symbol_ptr != 0);
+        const cu_count = @max(@as(u32, 1), gpu_info.simd_count / @max(@as(u32, 1), gpu_info.simd_per_cu));
+        const moe_128t_ctas: u32 = @min(@max(cu_count * 24, 512), 1024);
+        const nodes_per_layer: usize = if (use_vmoe_128t) 5 else 2;
+        const ka_cap: usize = (layers.len * nodes_per_layer + 4) * 512;
         var g = try hal.AqlGraph.init(allocator, device, dev_idx, ka_cap);
         var capture_active = false;
         errdefer {
@@ -1908,24 +1919,63 @@ pub const Qwen4VerifyMegaWorker = struct {
                 (if (layers[l_idx + 1].ple != null) 0 else layers[l_idx + 1].attn_hc.norm_va)
             else
                 final_hc_norm_va;
-            const moe_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
-                .state_va = state_va,
-                .next_norm_va = next_norm,
-                .layer_idx = @intCast(l_idx),
-                .m_tokens = 0,
-                .flags = 0,
-                .pad = 0,
-            };
-            try device.submitKernelEx(
-                q,
-                moe_layer_k,
-                .{ moe_ctas, 1, 1 },
-                .{ 256, 1, 1 },
-                0,
-                std.mem.asBytes(&moe_args),
-                null,
-                .{ .barrier = true },
-            );
+            if (use_vmoe_128t) {
+                const w13_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
+                    .state_va = state_va,
+                    .next_norm_va = next_norm,
+                    .layer_idx = @intCast(l_idx),
+                    .m_tokens = 0,
+                    .flags = 1,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(q, moe_gemm_128t_k, .{ moe_128t_ctas, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, .{ .barrier = true });
+                const m34_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
+                    .state_va = state_va,
+                    .next_norm_va = next_norm,
+                    .layer_idx = @intCast(l_idx),
+                    .m_tokens = 0,
+                    .flags = 1,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(q, moe_layer_k, .{ moe_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&m34_args), null, .{ .barrier = true });
+                const w2_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
+                    .state_va = state_va,
+                    .next_norm_va = next_norm,
+                    .layer_idx = @intCast(l_idx),
+                    .m_tokens = 0,
+                    .flags = 0,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(q, moe_gemm_128t_k, .{ moe_128t_ctas, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, .{ .barrier = true });
+                const m67_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
+                    .state_va = state_va,
+                    .next_norm_va = next_norm,
+                    .layer_idx = @intCast(l_idx),
+                    .m_tokens = 0,
+                    .flags = 2,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(q, moe_layer_k, .{ moe_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&m67_args), null, .{ .barrier = true });
+            } else {
+                const moe_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
+                    .state_va = state_va,
+                    .next_norm_va = next_norm,
+                    .layer_idx = @intCast(l_idx),
+                    .m_tokens = 0,
+                    .flags = 0,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(
+                    q,
+                    moe_layer_k,
+                    .{ moe_ctas, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&moe_args),
+                    null,
+                    .{ .barrier = true },
+                );
+            }
         }
         const lm_args = abi.Hix2Qwen4VerifySliceArgs{
             .state_va = if (lm_disjoint) lm_state_va else state_va,
