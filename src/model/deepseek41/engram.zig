@@ -809,26 +809,6 @@ const LayerNvmeTable = struct {
         return false;
     }
 
-    /// Advises the Linux page cache for this rank's contiguous shard range `[rank/world]`
-    /// to reduce cross-rank folio lock contention on shared NVMe reads.
-    fn adviseRankShard(self: *const LayerNvmeTable, rank: usize, world: usize) void {
-        if (comptime !is_linux) return;
-        if (world <= 1 or rank >= world or self.total_rows == 0) return;
-        const POSIX_FADV_WILLNEED = 3;
-        const rows_per_rank = (self.total_rows + world - 1) / world;
-        const r_start = @min(rank * rows_per_rank, self.total_rows);
-        const r_end = @min((rank + 1) * rows_per_rank, self.total_rows);
-        if (r_end <= r_start) return;
-        const w_off = self.w_file_off + r_start * self.head_dim;
-        const w_len = (r_end - r_start) * self.head_dim;
-        _ = linux.syscall4(.fadvise64, @as(usize, @bitCast(@as(isize, self.w_fd))), w_off, w_len, POSIX_FADV_WILLNEED);
-        if (self.n_scales > 0) {
-            const s_off = self.s_file_off + r_start * self.n_scales;
-            const s_len = (r_end - r_start) * self.n_scales;
-            _ = linux.syscall4(.fadvise64, @as(usize, @bitCast(@as(isize, self.s_fd))), s_off, s_len, POSIX_FADV_WILLNEED);
-        }
-    }
-
     fn gatherRowsWithPool(
         self: *LayerNvmeTable,
         row_ids: []const u64,
@@ -1160,13 +1140,6 @@ pub const EngramNvmeStore = struct {
         self.io_pools[slot] = pool_mod.ThreadPool.init(self.allocator, n_threads) catch null;
     }
 
-    /// Issues rank-sharded `fadvise(WILLNEED)` hints across all registered Engram layer tables.
-    pub fn adviseRankShard(self: *const EngramNvmeStore, rank: usize, world: usize) void {
-        for (self.tables) |t_opt| {
-            if (t_opt) |*t| t.adviseRankShard(rank, world);
-        }
-    }
-
     fn gatherRowsNoInit(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
         if (slot >= self.tables.len) return error.InvalidTableIndex;
         const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
@@ -1175,8 +1148,8 @@ pub const EngramNvmeStore = struct {
 
     pub fn gatherRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
         if (slot >= self.tables.len) return error.InvalidTableIndex;
-        _ = self.tables[slot] orelse return error.MissingEngramWeights;
-        if (row_ids.len >= 2) self.ensureIoPool(slot);
+        const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
+        if (row_ids.len >= 2 and tbl.hasAnyMiss(row_ids)) self.ensureIoPool(slot);
         try self.gatherRowsNoInit(slot, row_ids, out_q, out_sc);
     }
 
@@ -1252,8 +1225,8 @@ pub const EngramNvmeStore = struct {
     /// Stage legacy quantized rows or FP16 FITQ2 rows in row-id order for WKV.
     pub fn gatherProjectionRows(self: *EngramNvmeStore, slot: usize, row_ids: []const u64, out_q: []u8, out_sc: []u8) !void {
         if (slot >= self.tables.len) return error.InvalidTableIndex;
-        _ = self.tables[slot] orelse return error.MissingEngramWeights;
-        if (row_ids.len >= 2) self.ensureIoPool(slot);
+        const tbl = &(self.tables[slot] orelse return error.MissingEngramWeights);
+        if (row_ids.len >= 2 and tbl.hasAnyMiss(row_ids)) self.ensureIoPool(slot);
         try self.gatherProjectionRowsNoInit(slot, row_ids, out_q, out_sc);
     }
 
@@ -1309,14 +1282,15 @@ pub const EngramNvmeStore = struct {
         for (reqs, 0..) |a, i| for (reqs[i + 1 ..]) |b| std.debug.assert(a.slot != b.slot);
         const n = @min(reqs.len, MAX_ENGRAM_LAYERS);
 
-        // Pre-initialize per-layer pools on the caller thread so worker threads never race on allocator.
+        // Pre-initialize per-layer pools on the caller thread only for requests with cache misses,
+        // so all-hit steps never spawn/retain worker threads and workers never race on allocator.
         var miss_idx: [MAX_ENGRAM_LAYERS]usize = undefined;
         var n_miss_reqs: usize = 0;
         for (reqs[0..n], 0..) |r, i| {
             if (r.slot < self.tables.len) {
                 if (self.tables[r.slot]) |*tbl| {
-                    if (r.row_ids.len >= 2) self.ensureIoPool(r.slot);
                     if (tbl.hasAnyMiss(r.row_ids)) {
+                        if (r.row_ids.len >= 2) self.ensureIoPool(r.slot);
                         miss_idx[n_miss_reqs] = i;
                         n_miss_reqs += 1;
                     }
@@ -1881,7 +1855,6 @@ test "deepseek41 EngramNvmeStore gatherRowsMulti pre-inits pools and skips multi
     defer store.deinit();
     try store.registerLayerTableWithBuckets(0, w_path, 0, s_path, 0, rows, hd, ns, 64);
     try store.registerLayerTableWithBuckets(1, w_path, 0, s_path, 0, rows, hd, ns, 64);
-    store.adviseRankShard(0, 4);
 
     // Populate caches via multi-layer gather: pre-inits both io_pools and creates multi_pool.
     const ids0 = [_]u64{ 1, 3, 5, 7 };
@@ -1919,11 +1892,13 @@ test "deepseek41 EngramNvmeStore gatherRowsMulti pre-inits pools and skips multi
     defer store2.deinit();
     try store2.registerLayerTableWithBuckets(0, w_path, 0, s_path, 0, rows, hd, ns, 64);
     try store2.registerLayerTableWithBuckets(1, w_path, 0, s_path, 0, rows, hd, ns, 64);
-    try store2.gatherRows(0, &ids0, &q0, &s0);
-    try store2.gatherRows(1, &ids1, &q1, &s1);
+    for (ids0, 0..) |id, i| try store2.gatherRows(0, &.{id}, q0[i * hd ..][0..hd], s0[i * ns ..][0..ns]);
+    for (ids1, 0..) |id, i| try store2.gatherRows(1, &.{id}, q1[i * hd ..][0..hd], s1[i * ns ..][0..ns]);
     try store2.gatherRowsMulti(&.{
         .{ .slot = 0, .row_ids = &ids0, .out_q = &q0b, .out_sc = &s0b },
         .{ .slot = 1, .row_ids = &ids1, .out_q = &q1b, .out_sc = &s1b },
     });
     try std.testing.expect(store2.multi_pool == null);
+    try std.testing.expect(store2.io_pools[0] == null);
+    try std.testing.expect(store2.io_pools[1] == null);
 }
