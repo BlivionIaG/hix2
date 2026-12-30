@@ -1464,6 +1464,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                         .eff_scale_va = fd0.eff_scale_va,
                         .out_signs_va = fd0.out_signs_va,
                         .scratch_bytes = rk.scratch.v5_splitk_partials[i].size,
+                        .allow_chunk = has_chunk_k,
                     });
                     if (p_opt) |p| {
                         if (p.n_chunk == p.r_total or has_chunk_k) {
