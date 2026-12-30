@@ -3244,12 +3244,29 @@ static inline void fitq2_gemv_a8_t1_impl(
     if (wave > 0u && kh == 0u) tg_red[(wave - 1u) * 16u + r] = acc_f32;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wave == 0u) {
-        if (kh == 0u && col < args.out_stride) {
+        if (kh == 0u) {
             float tot = acc_f32;
             #pragma unroll
             for (uint32_t s = 0u; s < WAVES - 1u; ++s) tot += tg_red[s * 16u + r];
-            const float s_row = reinterpret_cast<device const float*>(desc->eff_scale_va)[col];
-            fitq2_store_elem(args.out_va, uint64_t(pid) * args.out_stride + col, args.out_f32, tot * s_row);
+            const float out_v = (col < args.out_stride)
+                ? (tot * reinterpret_cast<device const float*>(desc->eff_scale_va)[col])
+                : 0.0f;
+            if constexpr (FusedUnrot128) {
+                // On AGXMetalG17X, non-atomic 32B/TG half stores sharing a 64B cacheline with sibling t1 TGs
+                // are not coherent across atomic_thread_fence(seq_cst); route FP16 through atomic_uint*.
+                const float out_nbr = simd_shuffle_xor(out_v, static_cast<ushort>(1u));
+                if (!args.out_f32) {
+                    if ((lane & 1u) == 0u && col + 1u < args.out_stride) {
+                        const uint32_t packed = as_type<uint32_t>(half2(half(out_v), half(out_nbr)));
+                        const uint64_t idx_u32 = (uint64_t(pid) * args.out_stride + col) >> 1;
+                        atomic_store_explicit(reinterpret_cast<device atomic_uint*>(args.out_va) + idx_u32, packed, memory_order_relaxed);
+                    }
+                } else if (col < args.out_stride) {
+                    fitq2_store_elem(args.out_va, uint64_t(pid) * args.out_stride + col, args.out_f32, out_v);
+                }
+            } else if (col < args.out_stride) {
+                fitq2_store_elem(args.out_va, uint64_t(pid) * args.out_stride + col, args.out_f32, out_v);
+            }
         }
         if constexpr (FusedUnrot128) {
             const uint32_t n_b128 = desc->r_total >> 7;
@@ -3260,7 +3277,16 @@ static inline void fitq2_gemv_a8_t1_impl(
                 reinterpret_cast<device atomic_uint*>(args.router_ids_va),
                 pid * n_b128 + b128,
                 lane,
-                [&](thread float (&v)[4]) { fitq2_load_vec4(args.out_va, off_u, args.out_f32, v); },
+                [&](thread float (&v)[4]) {
+                    if (!args.out_f32) {
+                        device atomic_uint* o_u32 = reinterpret_cast<device atomic_uint*>(args.out_va) + (off_u >> 1);
+                        const half2 h0 = as_type<half2>(atomic_load_explicit(o_u32 + 0u, memory_order_relaxed));
+                        const half2 h1 = as_type<half2>(atomic_load_explicit(o_u32 + 1u, memory_order_relaxed));
+                        v[0] = float(h0.x); v[1] = float(h0.y); v[2] = float(h1.x); v[3] = float(h1.y);
+                    } else {
+                        fitq2_load_vec4(args.out_va, off_u, args.out_f32, v);
+                    }
+                },
                 [&](thread float (&v)[4]) {
                     if (desc->out_signs_va != 0ull) {
                         const uint32_t sw = reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[col_u >> 5];
