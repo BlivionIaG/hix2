@@ -5930,6 +5930,11 @@ fn submitHcUpGateMixQuantA8M(
         .hc_count = HC,
         .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
     };
+    if (rk.k.hc_up_gate_mix_1cw_m != null and rk.k.fitq2_quant_a8_wave != null and m_tokens >= 2 and m_tokens <= 8) {
+        try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_1cw_m.?, .{ H >> 3, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+        try self.device.submitKernelEx(rk.q, rk.k.fitq2_quant_a8_wave.?, .{ H >> 7, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+        return;
+    }
     try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_quant_a8_m.?, .{ H >> 5, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
