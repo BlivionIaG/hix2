@@ -9551,7 +9551,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
 #if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
                         if constexpr (SplitSlice && SliceKind == kSliceGdn) {
                             if (uniform_u32(s_loop.v6.site) == 0u || uniform_u32(s_loop.v6.site) == 2u) {
-                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 4u>(
+                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 8u>(
                                     smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                             } else {
                                 qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
@@ -9559,7 +9559,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             }
                         } else if constexpr (SplitSlice && SliceKind == kSliceQsa) {
                             if (uniform_u32(s_loop.v6.site) == 1u || uniform_u32(s_loop.v6.site) == 2u) {
-                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 4u>(
+                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 8u>(
                                     smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                             } else {
                                 qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
