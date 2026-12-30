@@ -420,13 +420,81 @@ fn jsonValueByteLen(val: std.json.Value) u64 {
     };
 }
 
+/// Caps heap memory consumed by untrusted JSON DOM parsing (e.g. structurally
+/// dense request bodies that would otherwise amplify well beyond `body.len`).
+const BudgetAllocator = struct {
+    child: std.mem.Allocator,
+    used: usize = 0,
+    limit: usize,
+
+    fn allocator(self: *BudgetAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        const next = std.math.add(usize, self.used, len) catch return null;
+        if (next > self.limit) return null;
+        const ptr = self.child.vtable.alloc(self.child.ptr, len, alignment, ret_addr) orelse return null;
+        self.used = next;
+        return ptr;
+    }
+
+    fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > buf.len) {
+            const delta = new_len - buf.len;
+            const next = std.math.add(usize, self.used, delta) catch return false;
+            if (next > self.limit) return false;
+            if (!self.child.vtable.resize(self.child.ptr, buf, alignment, new_len, ret_addr)) return false;
+            self.used = next;
+            return true;
+        }
+        if (!self.child.vtable.resize(self.child.ptr, buf, alignment, new_len, ret_addr)) return false;
+        self.used -|= (buf.len - new_len);
+        return true;
+    }
+
+    fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > buf.len) {
+            const delta = new_len - buf.len;
+            const next = std.math.add(usize, self.used, delta) catch return null;
+            if (next > self.limit) return null;
+            const ptr = self.child.vtable.remap(self.child.ptr, buf, alignment, new_len, ret_addr) orelse return null;
+            self.used = next;
+            return ptr;
+        }
+        const ptr = self.child.vtable.remap(self.child.ptr, buf, alignment, new_len, ret_addr) orelse return null;
+        self.used -|= (buf.len - new_len);
+        return ptr;
+    }
+
+    fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *BudgetAllocator = @ptrCast(@alignCast(ctx));
+        self.used -|= buf.len;
+        self.child.vtable.free(self.child.ptr, buf, alignment, ret_addr);
+    }
+};
+
+pub const MAX_HINT_PARSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Extracts routing hints from an OpenAI or Anthropic JSON request body.
 /// Uses the exact same `Wyhash(0, key)` hash as `openai_anthropic.zig:promptCacheKeyHash`.
 pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) PromptHints {
     var hints = PromptHints{};
     if (body.len == 0) return hints;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+    const parse_limit: usize = @min(@max(std.math.mul(usize, body.len, 4) catch MAX_HINT_PARSE_BYTES, 256 * 1024), MAX_HINT_PARSE_BYTES);
+    var budget = BudgetAllocator{ .child = allocator, .limit = parse_limit };
+    var parsed = std.json.parseFromSlice(std.json.Value, budget.allocator(), body, .{}) catch {
         hints.estimated_prompt_tokens = @max(@as(u64, 1), body.len / 4);
         return hints;
     };
@@ -618,33 +686,18 @@ pub fn hasCredentialHeader(raw_request: []const u8) bool {
     return false;
 }
 
-fn isConnectionOption(raw_headers: []const u8, name: []const u8) bool {
-    const head_end = findHeaderEnd(raw_headers) orelse return false;
-    var lines = std.mem.splitSequence(u8, raw_headers[0 .. head_end - 4], "\r\n");
-    _ = lines.next();
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const hname = std.mem.trim(u8, line[0..colon], " \t");
-        if (!std.ascii.eqlIgnoreCase(hname, "connection")) continue;
-        var tokens = std.mem.splitScalar(u8, line[colon + 1 ..], ',');
-        while (tokens.next()) |tok| {
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, tok, " \t"), name)) return true;
-        }
-    }
-    return false;
-}
+pub const MAX_CONNECTION_OPTIONS: usize = 64;
 
 /// Writes end-to-end request headers from `raw_request` to `w`, skipping
 /// hop-by-hop, Connection-nominated, and router-managed headers.
+/// Returns `error.TooManyConnectionOptions` if more than `MAX_CONNECTION_OPTIONS`
+/// custom `Connection:` tokens appear, keeping forwarding strictly O(H).
 pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, skip_content_type: bool, skip_content_encoding: bool) !void {
     const head_end = findHeaderEnd(raw_request) orelse return;
     const header_block = raw_request[0 .. head_end - 4];
 
-    // Precompute Connection-nominated header tokens once so forwarding stays
-    // O(H) even when requests carry many small headers near MAX_HEADER_BYTES.
-    var conn_opts: [64][]const u8 = undefined;
+    var conn_opts: [MAX_CONNECTION_OPTIONS][]const u8 = undefined;
     var conn_opt_count: usize = 0;
-    var conn_overflow = false;
     {
         var scan = std.mem.splitSequence(u8, header_block, "\r\n");
         _ = scan.next();
@@ -661,12 +714,9 @@ pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, 
                 {
                     continue;
                 }
-                if (conn_opt_count < conn_opts.len) {
-                    conn_opts[conn_opt_count] = trimmed;
-                    conn_opt_count += 1;
-                } else {
-                    conn_overflow = true;
-                }
+                if (conn_opt_count >= conn_opts.len) return error.TooManyConnectionOptions;
+                conn_opts[conn_opt_count] = trimmed;
+                conn_opt_count += 1;
             }
         }
     }
@@ -703,9 +753,6 @@ pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, 
                 nominated = true;
                 break;
             }
-        }
-        if (!nominated and conn_overflow) {
-            nominated = isConnectionOption(raw_request, name);
         }
         if (nominated) continue;
         try w.print("{s}: {s}\r\n", .{ name, val });
@@ -985,4 +1032,34 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expect(std.mem.indexOf(u8, fwd, "Expect:") == null);
     try std.testing.expect(std.mem.indexOf(u8, fwd, "Content-Type:") == null);
     try std.testing.expect(std.mem.indexOf(u8, fwd, "X-Hix2-Pd-Session:") == null);
+
+    // >MAX_CONNECTION_OPTIONS custom Connection tokens are rejected in O(H).
+    var many_conn = std.Io.Writer.Allocating.init(alloc);
+    defer many_conn.deinit();
+    try many_conn.writer.writeAll("GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: ");
+    for (0..MAX_CONNECTION_OPTIONS + 1) |i| {
+        if (i > 0) try many_conn.writer.writeAll(", ");
+        try many_conn.writer.print("X-Opt-{d}", .{i});
+    }
+    try many_conn.writer.writeAll("\r\n\r\n");
+    var sink_aw = std.Io.Writer.Allocating.init(alloc);
+    defer sink_aw.deinit();
+    try std.testing.expectError(
+        error.TooManyConnectionOptions,
+        writeForwardedRequestHeaders(&sink_aw.writer, many_conn.written(), false, false),
+    );
+}
+
+test "BudgetAllocator caps dense JSON parsing allocations" {
+    var budget = BudgetAllocator{ .child = std.testing.allocator, .limit = 1024 };
+    const ba = budget.allocator();
+    const big = try std.testing.allocator.alloc(u8, 4096);
+    defer std.testing.allocator.free(big);
+    @memset(big, '[');
+    // Should fail cleanly with OutOfMemory under the 1 KiB cap instead of amplifying.
+    try std.testing.expectError(
+        error.OutOfMemory,
+        std.json.parseFromSlice(std.json.Value, ba, big, .{}),
+    );
+    try std.testing.expectEqual(@as(usize, 0), budget.used);
 }

@@ -1547,6 +1547,14 @@ pub const RouterServer = struct {
         writeStreamAll(client, self.io, resp) catch {};
     }
 
+    fn sendProxyError(self: *RouterServer, client: std.Io.net.Stream, err: anyerror, default_msg: []const u8) void {
+        switch (err) {
+            error.InsecureCredentialTransport => self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker"),
+            error.TooManyConnectionOptions => self.sendError(client, "400 Bad Request", "invalid_request_error", "too many Connection header options"),
+            else => self.sendError(client, "502 Bad Gateway", "bad_gateway", default_msg),
+        }
+    }
+
     fn handleModels(self: *RouterServer, client: std.Io.net.Stream, conn_ctx: ?*ConnThreadCtx, raw_req_headers: []const u8) void {
         self.mu.lockUncancelable(self.io);
         var target: ?http_wire.WorkerSpec = null;
@@ -1590,7 +1598,10 @@ pub const RouterServer = struct {
         defer aw.deinit();
         const w = &aw.writer;
         w.print("GET /v1/models HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n", .{host_hdr}) catch return;
-        http_wire.writeForwardedRequestHeaders(w, raw_req_headers, false, false) catch return;
+        http_wire.writeForwardedRequestHeaders(w, raw_req_headers, false, false) catch |err| {
+            self.sendProxyError(client, err, "upstream request build failed");
+            return;
+        };
         w.writeAll("\r\n") catch return;
         upstream.writeAll(self.io, aw.written()) catch {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream write failed");
@@ -1620,9 +1631,14 @@ pub const RouterServer = struct {
             if (!w.health.healthy or (w.role != .decode and w.role != .both)) continue;
             healthy_decode_count += 1;
             const meta = self.findMetaLocked(w.id) orelse continue;
-            if (meta.compat_known and !found_compat) {
-                caps = w.capabilities;
-                found_compat = true;
+            if (meta.compat_known) {
+                if (!found_compat) {
+                    caps = w.capabilities;
+                    found_compat = true;
+                } else if (!std.mem.eql(u8, &w.capabilities.model_fingerprint, &caps.model_fingerprint)) {
+                    // Do not silently anchor mixed-model pools to the first worker.
+                    return error.MixedModelPool;
+                }
             } else if (!found_compat and healthy_decode_count == 1) {
                 caps = w.capabilities;
             }
@@ -1721,9 +1737,12 @@ pub const RouterServer = struct {
         const hints = http_wire.extractPromptHints(self.allocator, body);
 
         self.mu.lockUncancelable(self.io);
-        const route_build = self.buildRouteRequestLocked(hints) catch {
+        const route_build = self.buildRouteRequestLocked(hints) catch |err| {
             self.mu.unlock(self.io);
-            self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker compatibility fields missing; cannot safely route across multiple workers");
+            switch (err) {
+                error.MixedModelPool => self.sendError(client, "503 Service Unavailable", "service_unavailable", "healthy workers advertise different model fingerprints"),
+                else => self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker compatibility fields missing; cannot safely route across multiple workers"),
+            }
             return;
         };
         const decision = blk: {
@@ -1826,13 +1845,7 @@ pub const RouterServer = struct {
                     .{ .hints = hints, .worker_id = loc.worker_id },
                     &headers_sent,
                 ) catch |err| {
-                    if (!headers_sent) {
-                        if (err == error.InsecureCredentialTransport) {
-                            self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
-                        } else {
-                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
-                        }
-                    }
+                    if (!headers_sent) self.sendProxyError(client, err, "upstream request failed");
                     return;
                 };
             },
@@ -1863,13 +1876,7 @@ pub const RouterServer = struct {
                         .{ .hints = hints, .worker_id = dis.decode_worker_id },
                         &fb_headers_sent,
                     ) catch |err| {
-                        if (!fb_headers_sent) {
-                            if (err == error.InsecureCredentialTransport) {
-                                self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
-                            } else {
-                                self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
-                            }
-                        }
+                        if (!fb_headers_sent) self.sendProxyError(client, err, "fallback decode worker failed");
                         return;
                     };
                     return;
@@ -1889,8 +1896,8 @@ pub const RouterServer = struct {
                         body,
                     );
                 } catch |err| {
-                    if (err == error.InsecureCredentialTransport) {
-                        self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
+                    if (err == error.InsecureCredentialTransport or err == error.TooManyConnectionOptions) {
+                        self.sendProxyError(client, err, "prefill control request failed");
                         return;
                     }
                     // Graceful local fallback to decode worker when PD handoff fails.
@@ -1911,13 +1918,7 @@ pub const RouterServer = struct {
                         .{ .hints = hints, .worker_id = dis.decode_worker_id },
                         &fb_headers_sent,
                     ) catch |fb_err| {
-                        if (!fb_headers_sent) {
-                            if (fb_err == error.InsecureCredentialTransport) {
-                                self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
-                            } else {
-                                self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
-                            }
-                        }
+                        if (!fb_headers_sent) self.sendProxyError(client, fb_err, "fallback decode worker failed");
                         return;
                     };
                     return;
@@ -1942,13 +1943,7 @@ pub const RouterServer = struct {
                     .{ .hints = hints, .worker_id = dis.decode_worker_id },
                     &dec_headers_sent,
                 ) catch |err| {
-                    if (!dec_headers_sent) {
-                        if (err == error.InsecureCredentialTransport) {
-                            self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
-                        } else {
-                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "decode worker request failed");
-                        }
-                    }
+                    if (!dec_headers_sent) self.sendProxyError(client, err, "decode worker request failed");
                     return;
                 };
             },
@@ -2214,6 +2209,7 @@ const MockWorker = struct {
     worker_label: []const u8,
     healthy: std.atomic.Value(bool) = .init(true),
     minimal_health: std.atomic.Value(bool) = .init(false),
+    alt_fingerprint: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
     hit_chat: std.atomic.Value(u32) = .init(0),
     hit_pd_prefill: std.atomic.Value(u32) = .init(0),
@@ -2279,13 +2275,17 @@ const MockWorker = struct {
                 writeStreamAll(client, self.io, r) catch {};
                 return;
             }
+            const fp_hex: []const u8 = if (self.alt_fingerprint.load(.acquire))
+                "ffeeddccbbaa99887766554433221100"
+            else
+                "0102030405060708090a0b0c0d0e0f10";
             const body = if (self.minimal_health.load(.acquire))
                 self.allocator.dupe(u8, "{\"status\":\"ok\",\"max_seq_len\":262144,\"supports_vision\":false}") catch return
             else
                 std.fmt.allocPrint(
                     self.allocator,
-                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"0102030405060708090a0b0c0d0e0f10\",\"steer_salt\":\"00000000000000000000000000000000\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
-                    .{self.port},
+                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"{s}\",\"steer_salt\":\"00000000000000000000000000000000\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
+                    .{ fp_hex, self.port },
                 ) catch return;
             defer self.allocator.free(body);
             const r = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
@@ -2703,4 +2703,47 @@ test "RouterServer rejects multi-worker routing when compatibility fields are om
     defer alloc.free(resp.body);
     try std.testing.expectEqual(@as(u16, 503), resp.status);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "compatibility fields missing") != null);
+}
+
+test "RouterServer rejects mixed model_fingerprint pool with 503" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w1 = try MockWorker.init(alloc, io, .both, "w1");
+    defer w1.stopAndDeinit();
+    try w1.start();
+    const w2 = try MockWorker.init(alloc, io, .both, "w2");
+    defer w2.stopAndDeinit();
+    w2.alt_fingerprint.store(true, .release);
+    try w2.start();
+
+    const url1 = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w1.port});
+    defer alloc.free(url1);
+    const url2 = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w2.port});
+    defer alloc.free(url2);
+    const specs = [_]http_wire.WorkerSpec{
+        try http_wire.parseWorkerSpec(url1),
+        try http_wire.parseWorkerSpec(url2),
+    };
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    const resp = try loopbackHttpPost(alloc, io, srv.bound_port, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    defer alloc.free(resp.body);
+    try std.testing.expectEqual(@as(u16, 503), resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "different model fingerprints") != null);
 }
