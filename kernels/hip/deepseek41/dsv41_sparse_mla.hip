@@ -2,6 +2,7 @@
 #include "hix2_abi.h"
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_kir_dsv41_comm.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_sched.h"
 
@@ -3005,7 +3006,12 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             auto resolve_i8_rec = [&](uint32_t s_idx) __attribute__((always_inline)) -> G_CPTR(uint8_t) {
                 if (s_idx >= sel_hi) return nullptr;
                 const int32_t crow = sel_ptr[s_idx];
-                if constexpr (UseRing) {
+                if constexpr (PreMat) {
+                    if (crow >= 0) {
+                        return main_i8_ptr + (static_cast<uint64_t>(m) * selected_k + s_idx) * rec_bytes;
+                    }
+                    return nullptr;
+                } else if constexpr (UseRing) {
                     if (crow >= 0 && static_cast<uint32_t>(crow) < n_rows && res_va != 0ull) {
                         const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(res_va)[crow];
                         if (slot >= 0 && static_cast<uint32_t>(slot) < n_slots) {
@@ -3405,98 +3411,19 @@ void hix2_ds41_strided_copy_2d(Hix2Ds41StridedCopy2dArgs a) {
         reinterpret_cast<G_CPTR(uint16_t)>(a.src_va)[static_cast<uint64_t>(m) * a.src_stride + c];
 }
 
-// Issue #307: Materialize selected FP16 compressed KV rows once into compact [m_tokens, selected_k, head_dim] scratch.
-// Clean HIX2-KIR reimplementation inspired by opengfx1030/radiance PR #66 (Apache-2.0).
+// Issue #307: Materialize selected FP16 compressed KV rows once via HIX2-KIR.
 // Grid: (selected_k, m_tokens, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128)
 void hix2_ds41_materialize_selected_kv_f16(Hix2Ds41MatKvArgs a) {
-    const uint32_t s_idx = blockIdx.x;
-    const uint32_t m = blockIdx.y;
-    if (s_idx >= a.selected_k || m >= a.m_tokens) return;
-    const uint32_t tid = threadIdx.x;
-    const int32_t crow = reinterpret_cast<G_CPTR(int32_t)>(a.selected_va)[static_cast<uint64_t>(m) * a.selected_stride + s_idx];
-    G_PTR(uint16_t) dst = reinterpret_cast<G_PTR(uint16_t)>(a.out_kv_va) +
-        (static_cast<uint64_t>(m) * a.selected_k + s_idx) * a.head_dim;
-
-    int32_t src_row = -1;
-    if (crow >= 0) {
-        if (a.res_va != 0ull) {
-            if (static_cast<uint32_t>(crow) < a.n_src_rows) {
-                const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(a.res_va)[crow];
-                if (slot >= 0 && static_cast<uint32_t>(slot) < a.n_slots) src_row = slot;
-            }
-        } else {
-            src_row = crow;
-        }
-    }
-
-    const uint32_t n_u2 = a.head_dim >> 2;
-    if (src_row < 0) {
-        G_PTR(uint2) dst2 = reinterpret_cast<G_PTR(uint2)>(dst);
-        for (uint32_t i = tid; i < n_u2; i += 128u) dst2[i] = make_uint2(0u, 0u);
-        for (uint32_t i = (n_u2 << 2) + tid; i < a.head_dim; i += 128u) dst[i] = 0u;
-        return;
-    }
-
-    G_CPTR(uint16_t) src = reinterpret_cast<G_CPTR(uint16_t)>(a.src_kv_va) +
-        static_cast<uint64_t>(static_cast<uint32_t>(src_row)) * a.head_dim;
-    G_CPTR(uint2) src2 = reinterpret_cast<G_CPTR(uint2)>(src);
-    G_PTR(uint2) dst2 = reinterpret_cast<G_PTR(uint2)>(dst);
-    for (uint32_t i = tid; i < n_u2; i += 128u) dst2[i] = src2[i];
-    for (uint32_t i = (n_u2 << 2) + tid; i < a.head_dim; i += 128u) dst[i] = src[i];
+    hix2_kir::ds41_materialize_selected_kv_f16(a, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
-// Issue #307: Materialize + dequantize INT8 per-32 (scale, zp FP16 meta) compressed KV rows once into FP16 scratch.
-// Matches hix2_ds41_sparse_mla_mqa8_splitk_i8 record layout (head_dim bytes + 4*(head_dim/32) bytes meta).
+// Issue #307: Materialize selected packed INT8 per-32 KV records verbatim via HIX2-KIR,
+// preserving exact INT8 query quantization and dot-product semantics in splitk_i8_premat.
 // Grid: (selected_k, m_tokens, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128)
 void hix2_ds41_materialize_selected_kv_i8(Hix2Ds41MatKvArgs a) {
-    const uint32_t s_idx = blockIdx.x;
-    const uint32_t m = blockIdx.y;
-    if (s_idx >= a.selected_k || m >= a.m_tokens) return;
-    const uint32_t tid = threadIdx.x;
-    const int32_t crow = reinterpret_cast<G_CPTR(int32_t)>(a.selected_va)[static_cast<uint64_t>(m) * a.selected_stride + s_idx];
-    G_PTR(uint16_t) dst = reinterpret_cast<G_PTR(uint16_t)>(a.out_kv_va) +
-        (static_cast<uint64_t>(m) * a.selected_k + s_idx) * a.head_dim;
-
-    int32_t src_row = -1;
-    if (crow >= 0) {
-        if (a.res_va != 0ull) {
-            if (static_cast<uint32_t>(crow) < a.n_src_rows) {
-                const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(a.res_va)[crow];
-                if (slot >= 0 && static_cast<uint32_t>(slot) < a.n_slots) src_row = slot;
-            }
-        } else {
-            src_row = crow;
-        }
-    }
-
-    const uint32_t n_u2 = a.head_dim >> 2;
-    if (src_row < 0) {
-        G_PTR(uint2) dst2 = reinterpret_cast<G_PTR(uint2)>(dst);
-        for (uint32_t i = tid; i < n_u2; i += 128u) dst2[i] = make_uint2(0u, 0u);
-        for (uint32_t i = (n_u2 << 2) + tid; i < a.head_dim; i += 128u) dst[i] = 0u;
-        return;
-    }
-
-    const uint32_t rec_bytes = a.head_dim + 4u * (a.head_dim >> 5);
-    G_CPTR(uint8_t) rec = reinterpret_cast<G_CPTR(uint8_t)>(a.src_kv_va) +
-        static_cast<uint64_t>(static_cast<uint32_t>(src_row)) * rec_bytes;
-    G_CPTR(uint32_t) meta_p = reinterpret_cast<G_CPTR(uint32_t)>(rec + a.head_dim);
-    G_CPTR(int8_t) q_p = reinterpret_cast<G_CPTR(int8_t)>(rec);
-
-    for (uint32_t d = tid * 4u; d < a.head_dim; d += 512u) {
-        const uint32_t g = d >> 5;
-        float k_sc = 0.0f, k_zp = 0.0f;
-        hix2_unpack_h2_word(meta_p[g], k_sc, k_zp);
-        uint16_t h0 = hix2_f2h_bits(fmaf(static_cast<float>(q_p[d + 0u]), k_sc, k_zp));
-        uint16_t h1 = hix2_f2h_bits(fmaf(static_cast<float>(q_p[d + 1u]), k_sc, k_zp));
-        uint16_t h2 = hix2_f2h_bits(fmaf(static_cast<float>(q_p[d + 2u]), k_sc, k_zp));
-        uint16_t h3 = hix2_f2h_bits(fmaf(static_cast<float>(q_p[d + 3u]), k_sc, k_zp));
-        const uint32_t lo = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
-        const uint32_t hi = static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16);
-        *reinterpret_cast<G_PTR(uint2)>(dst + d) = make_uint2(lo, hi);
-    }
+    hix2_kir::ds41_materialize_selected_kv_i8_packed(a, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
 // Issue #307: Consumer Split-K 8-head MQA Sparse MLA reading pre-materialized contiguous FP16 selected KV.
@@ -3513,79 +3440,26 @@ void hix2_ds41_sparse_mla_mqa8_splitk_premat(Hix2Ds41SparseMlaMqaArgs a) {
         a.selected_k, a.selected_stride, a.prefill_kv_len, a.split_k, a.scale);
 }
 
-// Issue #308: Deterministic single-workgroup merge of TP-sharded (score, global_id) top-K pairs.
-// Clean HIX2-KIR reimplementation inspired by opengfx1030/radiance PR #65 (Apache-2.0).
-// Uses exact total-order descending sort: higher score wins, ties broken by smaller global_id; id < 0 loses.
+// Issue #307: Consumer Split-K 8-head MQA Sparse MLA reading pre-materialized packed INT8 per-32 selected KV.
+// Preserves exact baseline _i8 query quantization, sdot4 math, and zero-point correction (bit-exact).
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+#if defined(__gfx1011__) || defined(__gfx1030__)
+__attribute__((amdgpu_waves_per_eu(16, 16)))
+#endif
+void hix2_ds41_sparse_mla_mqa8_splitk_i8_premat(Hix2Ds41SparseMlaMqaArgs a) {
+    ds41_sparse_mla_mqa8_impl<true, true, false, true>(
+        a.q_va, a.window_va, a.recent_kv_va, a.main_kv_va, a.selected_va, a.sink_va, a.out_va,
+        a.partial_o_va, a.partial_lse_va,
+        a.m_tokens, a.start_pos, a.n_heads, a.head_dim, a.window_cap, a.ratio,
+        a.selected_k, a.selected_stride, a.prefill_kv_len, a.split_k, a.scale);
+}
+
+// Issue #308: Deterministic single-workgroup merge of TP-sharded (score, global_id) top-K pairs via HIX2-KIR.
 // Grid: (1, 1, 1), Block: (256, 1, 1). Supports world * k_local <= 2048 (16 KiB LDS).
 extern "C" __global__ __launch_bounds__(256)
 void hix2_ds41_idx_topk_merge_pairs(Hix2Ds41IdxTopkMergeArgs a) {
-    constexpr uint32_t kMaxMerge = 2048u;
-    __shared__ uint32_t s_key[kMaxMerge];
-    __shared__ int32_t s_id[kMaxMerge];
-
-    const uint32_t tid = threadIdx.x;
-    const uint32_t total = a.world * a.k_local;
-    uint32_t n_pad = 1u;
-    while (n_pad < total && n_pad < kMaxMerge) n_pad <<= 1u;
-
-    G_CPTR(float) sc_p = reinterpret_cast<G_CPTR(float)>(a.in_scores_va);
-    G_CPTR(int32_t) id_p = reinterpret_cast<G_CPTR(int32_t)>(a.in_ids_va);
-
-    for (uint32_t i = tid; i < n_pad; i += 256u) {
-        if (i < total) {
-            const int32_t id = id_p[i];
-            if (id >= 0) {
-                float s = sc_p[i];
-                if (s == 0.0f) s = 0.0f; // normalize -0.0f to +0.0f
-                const uint32_t bits = __builtin_bit_cast(uint32_t, s);
-                s_key[i] = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-                s_id[i] = id;
-            } else {
-                s_key[i] = 0u;
-                s_id[i] = -1;
-            }
-        } else {
-            s_key[i] = 0u;
-            s_id[i] = -1;
-        }
-    }
-    __syncthreads();
-
-    // Exact bitonic sort descending by (s_key, -s_id); invalid id < 0 always sorts last.
-    for (uint32_t k = 2u; k <= n_pad; k <<= 1u) {
-        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
-            for (uint32_t i = tid; i < n_pad; i += 256u) {
-                const uint32_t ixj = i ^ j;
-                if (ixj > i) {
-                    const bool desc = ((i & k) == 0u);
-                    const uint32_t ki = s_key[i], kj = s_key[ixj];
-                    const int32_t idi = s_id[i], idj = s_id[ixj];
-                    bool i_beats_j = false;
-                    if (idi < 0) {
-                        i_beats_j = false;
-                    } else if (idj < 0) {
-                        i_beats_j = true;
-                    } else if (ki != kj) {
-                        i_beats_j = (ki > kj);
-                    } else {
-                        i_beats_j = (idi < idj);
-                    }
-                    const bool swap = desc ? !i_beats_j : i_beats_j;
-                    if (swap) {
-                        s_key[i] = kj;
-                        s_key[ixj] = ki;
-                        s_id[i] = idj;
-                        s_id[ixj] = idi;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    G_PTR(int32_t) out_p = reinterpret_cast<G_PTR(int32_t)>(a.out_ids_va);
-    const uint32_t emit = (a.topk_out < n_pad) ? a.topk_out : n_pad;
-    for (uint32_t i = tid; i < emit; i += 256u) {
-        out_p[i] = s_id[i];
-    }
+    __shared__ uint32_t s_key[hix2_kir::kDs41IdxMergeMaxPairs];
+    __shared__ int32_t s_id[hix2_kir::kDs41IdxMergeMaxPairs];
+    hix2_kir::ds41_idx_topk_merge_pairs(a, s_key, s_id, threadIdx.x);
 }

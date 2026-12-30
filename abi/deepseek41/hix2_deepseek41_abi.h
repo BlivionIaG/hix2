@@ -1069,7 +1069,7 @@ struct Hix2Mxfp8W13SwigluArgs {
 struct Hix2Ds41MatKvArgs {
     uint64_t src_kv_va;   /* FP16 [rows, head_dim] or INT8 per-32 [rows, head_dim + 4*(head_dim/32)] */
     uint64_t selected_va; /* int32_t[m_tokens, selected_stride] */
-    uint64_t out_kv_va;   /* uint16_t[m_tokens, selected_k, head_dim] */
+    uint64_t out_kv_va;   /* FP16 [m, k, head_dim] (_f16) or packed INT8 per-32 [m, k, rec_bytes] (_i8) */
     uint64_t res_va;      /* optional int32_t[n_src_rows] VRAM ring map (0 => flat) */
     uint32_t m_tokens;
     uint32_t selected_k;
