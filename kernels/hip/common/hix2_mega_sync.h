@@ -268,9 +268,19 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
             const uint32_t mt = __atomic_fetch_add(m_ctr, 1u, __ATOMIC_ACQ_REL);
             if (mt + 1u == next_gen * 8u) {
                 is_last = true;
-                __atomic_thread_fence(__ATOMIC_RELEASE);
                 for (uint32_t k = 0u; k < 8u; ++k) {
-                    __atomic_store_n(gen + k * 32u, next_gen, __ATOMIC_RELEASE);
+                    G_PTR(uint32_t) gk = gen + k * 32u;
+#if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
+                    asm volatile(
+                        "global_store_dword %0, %1, off glc"
+                        :: "v"(gk), "v"(next_gen) : "memory");
+#elif defined(HIX2_RDNA3)
+                    asm volatile(
+                        "global_store_b32 %0, %1, off glc"
+                        :: "v"(gk), "v"(next_gen) : "memory");
+#else
+                    *gk = next_gen;
+#endif
                 }
                 asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
             }
@@ -343,6 +353,14 @@ __device__ __forceinline__ void hix2_mega_barrier_sync_striped(
     uint32_t n_ctas,
     uint32_t* lds_gen,
     uint32_t diag_phase = 0xFFFFu) {
+#if defined(HIX2_RDNA3)
+    // On gfx1100 (ROCm 10.2.0 / clang 24), the 2-level striped barrier wrapper triggered
+    // intermittent wave desync/abort failures in large sliced verify kernels, while the
+    // single-counter barrier matches throughput and passes stress testing cleanly.
+    (void)cta;
+    hix2_mega_barrier_sync<InvVec, InvSmem, IsIdleSync, true, WallTimeout>(ctr, gen, n_ctas, lds_gen, diag_phase);
+    return;
+#else
     if (__builtin_expect(n_ctas <= 96u, 1)) {
         hix2_mega_barrier_sync<InvVec, InvSmem, IsIdleSync, true, WallTimeout>(ctr, gen, n_ctas, lds_gen, diag_phase);
         return;
@@ -360,6 +378,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync_striped(
         *lds_gen = aborted ? (next_gen | kHix2MegaAbortBit) : next_gen;
     }
     __syncthreads();
+#endif
 }
 
 template <
