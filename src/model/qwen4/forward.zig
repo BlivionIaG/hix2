@@ -6258,6 +6258,56 @@ fn submitHcDownPhase(
             }
             return;
         }
+        if (m >= 64 and rk.k.hc_quant_rows_i8_metal != null and rk.k.hc_down_nax_64x128_i8 != null and
+            down_i8_va != 0 and down_sc_va != 0 and (HCH & 127) == 0 and (R_loc & 127) == 0 and
+            rk.scratch.ple_key.size >= @as(usize, m) * HCH + @as(usize, m) * 4 and
+            ((s_hat_va | down_i8_va | down_sc_va | u_out_va | rk.scratch.ple_key.va) & 15) == 0)
+        {
+            const q_i8_va: u64 = rk.scratch.ple_key.va;
+            const q_sc_va: u64 = q_i8_va + @as(u64, m) * HCH;
+            const QuantRowsArgs = extern struct {
+                x_va: u64,
+                out_i8_va: u64,
+                out_sc_va: u64,
+                m_tokens: u32,
+                k_cols: u32,
+            };
+            const qra = QuantRowsArgs{
+                .x_va = s_hat_va,
+                .out_i8_va = q_i8_va,
+                .out_sc_va = q_sc_va,
+                .m_tokens = m,
+                .k_cols = HCH,
+            };
+            const NaxDownArgs = extern struct {
+                x_i8_va: u64,
+                x_sc_va: u64,
+                w_i8_va: u64,
+                w_sc_va: u64,
+                out_va: u64,
+                m_tokens: u32,
+                k_cols: u32,
+                n_rows: u32,
+                inv_hc: f32,
+            };
+            const nda = NaxDownArgs{
+                .x_i8_va = q_i8_va,
+                .x_sc_va = q_sc_va,
+                .w_i8_va = down_i8_va,
+                .w_sc_va = down_sc_va,
+                .out_va = u_out_va,
+                .m_tokens = m,
+                .k_cols = HCH,
+                .n_rows = R_loc,
+                .inv_hc = inv_hc,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8_metal.?, .{ (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qra), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_down_nax_64x128_i8.?, .{ (m + 63) / 64, (R_loc + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nda), null, q_pipe);
+            if (inj_va != 0) {
+                try submitDenseExWithMode(self, rk, s_hat_va, inj_va, rk.scratch.hc_inj.va, m, HC, HCH, true, q_par);
+            }
+            return;
+        }
         try submitDenseExWithMode(self, rk, s_hat_va, down_slice_va, u_out_va, m, R_loc, HCH, true, q_pipe);
         const sda = abi.Hix2Qwen4HcSiluDivArgs{
             .x_io_va = u_out_va,
@@ -6552,6 +6602,59 @@ fn submitHcUpPhase(
             } else {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 31) / 32, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
             }
+            return;
+        }
+        if (m >= 64 and rk.k.hc_quant_rows_i8_metal != null and rk.k.hc_up_nax_64x128_i8 != null and
+            up_i8_va != 0 and up_sc_va != 0 and (R_hc & 127) == 0 and (H & 127) == 0 and HC <= 8 and
+            rk.scratch.ple_key.size >= @as(usize, m) * R_hc + @as(usize, m) * 4 and
+            ((rk.scratch.hc_u.va | up_i8_va | up_sc_va | s_hat_va | out_va | rk.scratch.ple_key.va) & 15) == 0)
+        {
+            const u_i8_va: u64 = rk.scratch.ple_key.va;
+            const u_sc_va: u64 = u_i8_va + @as(u64, m) * R_hc;
+            const QuantRowsArgs = extern struct {
+                x_va: u64,
+                out_i8_va: u64,
+                out_sc_va: u64,
+                m_tokens: u32,
+                k_cols: u32,
+            };
+            const qra = QuantRowsArgs{
+                .x_va = rk.scratch.hc_u.va,
+                .out_i8_va = u_i8_va,
+                .out_sc_va = u_sc_va,
+                .m_tokens = m,
+                .k_cols = R_hc,
+            };
+            const NaxUpArgs = extern struct {
+                s_hat_va: u64,
+                u_i8_va: u64,
+                u_sc_va: u64,
+                up_i8_va: u64,
+                up_sc_va: u64,
+                out_va: u64,
+                m_tokens: u32,
+                hidden_size: u32,
+                hc_count: u32,
+                r_hc: u32,
+                inv_hc: f32,
+                pad: u32,
+            };
+            const nua = NaxUpArgs{
+                .s_hat_va = s_hat_va,
+                .u_i8_va = u_i8_va,
+                .u_sc_va = u_sc_va,
+                .up_i8_va = up_i8_va,
+                .up_sc_va = up_sc_va,
+                .out_va = out_va,
+                .m_tokens = m,
+                .hidden_size = H,
+                .hc_count = HC,
+                .r_hc = R_hc,
+                .inv_hc = inv_hc,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8_metal.?, .{ (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qra), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_up_nax_64x128_i8.?, .{ (m + 63) / 64, (H + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nua), null, q_pipe);
             return;
         }
         try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, true, q_pipe);
