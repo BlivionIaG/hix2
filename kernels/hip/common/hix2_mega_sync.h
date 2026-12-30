@@ -147,6 +147,7 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
         } else {
             uint32_t spins = 0u;
             uint32_t t0_lo = 0u;
+            bool t0_init = false;
             while (true) {
                 const uint32_t cur_g = hix2_load_u32_glc(gen);
                 if (__builtin_expect(static_cast<int32_t>(cur_g - next_gen) >= 0, 1)) break;
@@ -160,8 +161,12 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                         bool wall_timed_out = false;
                         if constexpr (WallTimeout && !IsIdleSync) {
                             const uint32_t now_lo = static_cast<uint32_t>(gpu_wall_clock64());
-                            if (t0_lo == 0u) t0_lo = (now_lo != 0u) ? now_lo : 1u;
-                            wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
+                            if (!t0_init) {
+                                t0_lo = now_lo;
+                                t0_init = true;
+                            } else {
+                                wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
+                            }
                         }
                         if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
                             const uint32_t cta = hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x)));
@@ -288,6 +293,7 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
         if (!is_last) {
             uint32_t spins = 0u;
             uint32_t t0_lo = 0u;
+            bool t0_init = false;
             while (true) {
                 const uint32_t cur_g = hix2_load_u32_glc(g_gen);
                 if (__builtin_expect(static_cast<int32_t>(cur_g - next_gen) >= 0, 1)) break;
@@ -301,8 +307,12 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                     if constexpr (WallTimeout) {
                         if (!is_idle_sync) {
                             const uint32_t now_lo = static_cast<uint32_t>(gpu_wall_clock64());
-                            if (t0_lo == 0u) t0_lo = (now_lo != 0u) ? now_lo : 1u;
-                            wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
+                            if (!t0_init) {
+                                t0_lo = now_lo;
+                                t0_init = true;
+                            } else {
+                                wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
+                            }
                         }
                     }
                     if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {

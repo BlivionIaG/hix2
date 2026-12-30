@@ -733,7 +733,9 @@ pub const Qwen4MegaWorker = struct {
         const argmax_val_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(f32), 256);
         const argmax_idx_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(u32), 256);
         const state_bytes = std.mem.alignForward(usize, @sizeOf(abi.Hix2Qwen4MegaState), 256);
-        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + 8192;
+        const barrier_ctr_bytes = std.mem.alignForward(usize, 2 * abi.HIX2_MEGA_SYNC_BYTES, 256);
+        const barrier_gen_bytes = std.mem.alignForward(usize, 2 * abi.HIX2_MEGA_SYNC_BYTES + 1024, 256);
+        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + barrier_ctr_bytes + barrier_gen_bytes;
 
         var mega_arena = try arena_mod.VramArena.init(device, cfg.dev_idx, total_arena_bytes, mem_kind);
         errdefer mega_arena.deinit(device);
