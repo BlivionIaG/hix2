@@ -275,10 +275,11 @@ pub const PromptHints = struct {
     requires_vision: bool = false,
 };
 
-/// Conservative token budgets added per image/video item when estimating prompt
-/// size for `max_seq_len` compatibility and PD threshold decisions.
+/// Conservative token budgets added per image/video/audio item when estimating
+/// prompt size for `max_seq_len` compatibility and PD threshold decisions.
 pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_024;
 pub const ESTIMATED_TOKENS_PER_VIDEO: u64 = 4_096;
+pub const ESTIMATED_TOKENS_PER_AUDIO: u64 = 512;
 
 fn videoFrameCount(obj: std.json.ObjectMap) u64 {
     if (obj.get("frames")) |fv| {
@@ -318,6 +319,7 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
         .object => |obj| {
             var is_image = false;
             var is_video = false;
+            var is_audio = false;
             if (obj.get("type")) |tv| {
                 if (tv == .string) {
                     if (std.mem.eql(u8, tv.string, "image_url") or
@@ -330,6 +332,11 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
                         std.mem.eql(u8, tv.string, "video"))
                     {
                         is_video = true;
+                    } else if (std.mem.eql(u8, tv.string, "input_audio") or
+                        std.mem.eql(u8, tv.string, "audio_url") or
+                        std.mem.eql(u8, tv.string, "audio"))
+                    {
+                        is_audio = true;
                     }
                 }
             }
@@ -338,6 +345,9 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
             }
             if (obj.get("video_url") != null or obj.get("video") != null) {
                 is_video = true;
+            }
+            if (obj.get("input_audio") != null or obj.get("audio_url") != null or obj.get("audio") != null) {
+                is_audio = true;
             }
             if (is_video) {
                 requires_vision.* = true;
@@ -350,6 +360,8 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
             } else if (is_image) {
                 requires_vision.* = true;
                 media_tokens.* +|= ESTIMATED_TOKENS_PER_IMAGE;
+            } else if (is_audio) {
+                media_tokens.* +|= ESTIMATED_TOKENS_PER_AUDIO;
             }
             if (obj.get("text")) |txt| {
                 updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision, media_tokens);
@@ -528,6 +540,8 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
 
     const base_tokens: u64 = if (text_bytes > 0)
         @max(@as(u64, 1), (text_bytes + 3) / 4)
+    else if (media_tokens > 0)
+        0
     else
         @max(@as(u64, 1), (body.len + 3) / 4);
     hints.estimated_prompt_tokens = base_tokens +| media_tokens;
@@ -810,6 +824,20 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     );
     try std.testing.expect(video_frames_req.requires_vision);
     try std.testing.expect(video_frames_req.estimated_prompt_tokens >= 6 * ESTIMATED_TOKENS_PER_IMAGE);
+
+    // Audio-only payload with large base64 data estimates audio tokens, not raw body bytes.
+    const b64_audio = try alloc.alloc(u8, 20_000);
+    defer alloc.free(b64_audio);
+    @memset(b64_audio, 'A');
+    const audio_json = try std.fmt.allocPrint(
+        alloc,
+        "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"input_audio\",\"input_audio\":{{\"data\":\"{s}\",\"format\":\"wav\"}}}}]}}]}}",
+        .{b64_audio},
+    );
+    defer alloc.free(audio_json);
+    const audio_only = extractPromptHints(alloc, audio_json);
+    try std.testing.expect(!audio_only.requires_vision);
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO, audio_only.estimated_prompt_tokens);
 
     const ok_resp = try buildJsonOkResponse(alloc, "{\"status\":\"ok\"}");
     defer alloc.free(ok_resp);

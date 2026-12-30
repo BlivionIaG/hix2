@@ -104,7 +104,7 @@ const WorkerMeta = struct {
     /// True only when `/health` explicitly advertises `"accept_prompt_cache_key": true`.
     accept_prompt_cache_key: bool = false,
     /// True only when `/health` explicitly reports `model_fingerprint`,
-    /// `quant_kind`, `kv_dtype`, and `tp_size`.
+    /// `quant_kind`, `kv_dtype`, `tp_size`, and `steer_salt`.
     compat_known: bool = false,
     /// Router-tracked active in-flight requests so workers omitting load fields still load-balance.
     local_inflight: u32 = 0,
@@ -1188,6 +1188,7 @@ pub const RouterServer = struct {
         var saw_quant = false;
         var saw_kv = false;
         var saw_tp = false;
+        var saw_steer_salt = false;
         if (resp.status_code == 200 and resp.body.len > 0) {
             if (std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{})) |*parsed| {
                 defer @constCast(parsed).deinit();
@@ -1227,7 +1228,10 @@ pub const RouterServer = struct {
                     }
                     if (obj.get("steer_salt")) |ssv| {
                         if (ssv == .string) {
-                            if (http_wire.parseHex16(ssv.string)) |ss| caps.steer_salt = ss;
+                            if (http_wire.parseHex16(ssv.string)) |ss| {
+                                caps.steer_salt = ss;
+                                saw_steer_salt = true;
+                            }
                         }
                     }
                     if (obj.get("pd_prefill")) |pv| {
@@ -1245,7 +1249,7 @@ pub const RouterServer = struct {
                 }
             } else |_| {}
         }
-        const compat_known = saw_fp and saw_quant and saw_kv and saw_tp;
+        const compat_known = saw_fp and saw_quant and saw_kv and saw_tp and saw_steer_salt;
         return .{ .caps = caps, .health = health, .active_seqs_reported = active_seqs_reported, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key, .compat_known = compat_known };
     }
 
@@ -2280,7 +2284,7 @@ const MockWorker = struct {
             else
                 std.fmt.allocPrint(
                     self.allocator,
-                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"0102030405060708090a0b0c0d0e0f10\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
+                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"0102030405060708090a0b0c0d0e0f10\",\"steer_salt\":\"00000000000000000000000000000000\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
                     .{self.port},
                 ) catch return;
             defer self.allocator.free(body);

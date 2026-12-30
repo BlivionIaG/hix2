@@ -2119,7 +2119,18 @@ pub const PdHealthCapabilities = struct {
     quant_kind: ?u16 = null,
     kv_dtype: ?u16 = null,
     tp_size: ?u16 = null,
+    steer_salt: ?[16]u8 = null,
 };
+
+fn appendHex16JsonField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), key: []const u8, bytes: [16]u8) !void {
+    try out.print(allocator, ",\"{s}\":\"", .{key});
+    const hex = "0123456789abcdef";
+    for (bytes) |b| {
+        try out.append(allocator, hex[b >> 4]);
+        try out.append(allocator, hex[b & 0x0f]);
+    }
+    try out.append(allocator, '"');
+}
 
 pub fn formatHealthJsonWithPdCapabilities(
     allocator: std.mem.Allocator,
@@ -2137,15 +2148,8 @@ pub fn formatHealthJsonWithPdCapabilities(
     if (pd.quant_kind) |qk| try out.print(allocator, ",\"quant_kind\":{d}", .{qk});
     if (pd.kv_dtype) |kv| try out.print(allocator, ",\"kv_dtype\":{d}", .{kv});
     if (pd.tp_size) |tp| try out.print(allocator, ",\"tp_size\":{d}", .{tp});
-    if (pd.model_fingerprint) |fp| {
-        try out.appendSlice(allocator, ",\"model_fingerprint\":\"");
-        const hex = "0123456789abcdef";
-        for (fp) |b| {
-            try out.append(allocator, hex[b >> 4]);
-            try out.append(allocator, hex[b & 0x0f]);
-        }
-        try out.append(allocator, '"');
-    }
+    if (pd.model_fingerprint) |fp| try appendHex16JsonField(allocator, &out, "model_fingerprint", fp);
+    if (pd.steer_salt) |ss| try appendHex16JsonField(allocator, &out, "steer_salt", ss);
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
 }
