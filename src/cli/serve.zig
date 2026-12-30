@@ -2982,9 +2982,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .fitq2_stage_prefill = is_fitq2 and blk_sp: {
             const raw = util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill);
             if (raw == null or std.mem.eql(u8, raw.?, "auto")) {
-                if (c.topo.backend == .metal or c.gpu_ids.len < c.tp_world or (c.tp_world != 2 and c.tp_world != 4)) break :blk_sp false;
-                for (c.gpu_ids[0..c.tp_world]) |gid| {
-                    if (!hal.isRdna2GfxTarget(c.device.gfxTarget(gid))) break :blk_sp false;
+                if (c.topo.backend == .metal or c.topo.num_gpus < c.tp_world or (c.tp_world != 2 and c.tp_world != 4)) break :blk_sp false;
+                var hal_devs_sp: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                const dev_ids_sp = collectHalDevIndices(c.topo, c.tp_world, &hal_devs_sp);
+                for (dev_ids_sp) |did| {
+                    if (!hal.isRdna2GfxTarget(c.device.gfxTarget(did))) break :blk_sp false;
                 }
                 break :blk_sp true;
             }
