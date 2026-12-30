@@ -272,7 +272,7 @@ __device__ __forceinline__ void ink_rkv_rel_attn_core(
     constexpr uint32_t kVRowU2 = kVBytes >> 3;
     constexpr bool kUseDot8 = UseHi4 && hix2_kir::kTargetArch.has_dot8_i4;
     constexpr float kMidBiasK = 0.5f;
-    constexpr float kPVBias = -7.5f;
+    constexpr float kPVBias = kUseDot8 ? -7.5f : -127.5f;
 
     __shared__ uint32_t rel_lds[kInkRkvGqa][kInkRkvDRel >> 1];
     __shared__ __align__(16) uint8_t s_k[2][kInkRkvTileK][kKStride];
