@@ -318,12 +318,14 @@ void hix2_fitq2_i8_gemm_a8_bm64_bn128_splitk(Hix2Fitq2I8GemmA8Args args) {
     hix2_kir::fitq2_i8_gemm_a8_bm64_bn128_impl<true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256)
+static constexpr int kFitq2I8Bm32MinWaves = hix2_kir::kTargetArch.has_wmma_i8 ? 1 : 16;
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kFitq2I8Bm32MinWaves, 16)))
 void hix2_fitq2_i8_gemm_a8_bm32_bn128(Hix2Fitq2I8GemmA8Args args) {
     hix2_kir::fitq2_i8_gemm_a8_bm32_bn128_impl<false>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256)
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kFitq2I8Bm32MinWaves, 16)))
 void hix2_fitq2_i8_gemm_a8_bm32_bn128_splitk(Hix2Fitq2I8GemmA8Args args) {
     hix2_kir::fitq2_i8_gemm_a8_bm32_bn128_impl<true>(args);
 }
