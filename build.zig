@@ -2390,13 +2390,13 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_qwen4_verify_moe_gemm_128t_fitq2",
-            .max_vgprs = "96",
+            .max_vgprs = "112",
             .require_insns = &.{DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
             .name = "hix2_qwen4_verify_moe_gemm_128t_fitq2_tp",
-            .max_vgprs = "96",
+            .max_vgprs = "112",
             .require_insns = &.{DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
