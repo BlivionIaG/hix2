@@ -3895,7 +3895,7 @@ kernel void hix2_qwen4_qsa_attn_2tok_f16(
     // Persistent in-register PV accumulators (pv_cT0/pv_cT1): eliminates PvSpec::store_tg(tg_s)
     // and 4 TG barriers per 32-key tile (1.343x on M5U, diffs=0).
     using QkSpec = hix2_metal::KirMetalNaxTileSpec<16, 32, 128, 8, half, half, float, false, true, true, 1, 0>;
-    using PvSpec = hix2_metal::KirMetalNaxTileSpec<16, 128, 32, 8, half, half, float, true, false, false, 1, 0>;
+    using PvSpec = hix2_metal::KirMetalNaxTileSpec<16, 128, 32, 8, half, half, float, false, false, true, 1, 0>;
     using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
     QkSpec::op_type qk_op;
     PvSpec::op_type pv_op;
@@ -3906,9 +3906,13 @@ kernel void hix2_qwen4_qsa_attn_2tok_f16(
     uint8_t pv_lm[PV_CAP];
     #pragma unroll
     for (uint16_t i = 0u; i < PV_CAP; ++i) {
-        pv_cT0[i] = 0.0f;
-        pv_cT1[i] = 0.0f;
-        pv_lm[i] = uint8_t(pv_cT0.get_multidimensional_index(i)[1]);
+        if (pv_cT0.is_valid_element(i)) {
+            pv_cT0[i] = 0.0f;
+            pv_cT1[i] = 0.0f;
+            pv_lm[i] = uint8_t(pv_cT0.get_multidimensional_index(i)[1]);
+        } else {
+            pv_lm[i] = 0u;
+        }
     }
 
     float m_cur[2] = { -1.0e30f, -1.0e30f };
@@ -3997,6 +4001,7 @@ kernel void hix2_qwen4_qsa_attn_2tok_f16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (!pv_cT0.is_valid_element(i)) continue;
             const float a_r = tg_alpha[pv_lm[i]];
             pv_cT0[i] *= a_r;
             pv_cT1[i] *= a_r;
