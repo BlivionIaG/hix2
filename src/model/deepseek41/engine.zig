@@ -500,7 +500,7 @@ const HostPrefixCache = struct {
         self: *HostPrefixCache,
         allocator: std.mem.Allocator,
         snap_in: HostPrefixSnapshot,
-        pinned_idx: ?usize,
+        pinned_idx: ?*usize,
     ) !void {
         var snap = snap_in;
         if (self.max_bytes == 0 or snap.total_bytes > self.max_bytes) {
@@ -529,12 +529,13 @@ const HostPrefixCache = struct {
                 return;
             }
         }
-        var cur_pin = pinned_idx;
         while (self.used_bytes + snap.total_bytes > self.max_bytes and self.entries.items.len > 0) {
             var victim: ?usize = null;
             var best_lru: u64 = std.math.maxInt(u64);
             for (self.entries.items, 0..) |*e, ei| {
-                if (cur_pin != null and ei == cur_pin.?) continue;
+                if (pinned_idx) |pi| {
+                    if (ei == pi.*) continue;
+                }
                 if (e.last_used < best_lru) {
                     best_lru = e.last_used;
                     victim = ei;
@@ -544,7 +545,7 @@ const HostPrefixCache = struct {
             self.used_bytes -= self.entries.items[vi].total_bytes;
             self.entries.items[vi].deinit(allocator);
             _ = self.entries.orderedRemove(vi);
-            if (cur_pin) |*pi| {
+            if (pinned_idx) |pi| {
                 if (vi < pi.*) pi.* -= 1;
             }
         }
@@ -1220,7 +1221,7 @@ pub const DeepSeek41Engine = struct {
         }
     }
 
-    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?usize) void {
+    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) void {
         if (self.host_prefix_cache.max_bytes == 0 or sl.kv.kv_ring_active) return;
         const pos = sl.processed_pos;
         if (pos < self.host_prefix_cache.min_tokens or pos > sl.history.items.len) return;
@@ -1343,10 +1344,11 @@ pub const DeepSeek41Engine = struct {
             defer self.allocator.free(wr.prompt_tokens);
 
             // Preserve any un-snapshotted evicted prefix (e.g. prompt + generated reply for multi-turn chat)
-            // without evicting the host snapshot we are about to restore.
+            // without evicting or invalidating the host snapshot index we are about to restore.
+            var pinned_entry_idx: usize = if (use_snap) snap_match.?.entry_idx else 0;
             if (use_snap or hit_slot != sl) {
-                const pinned_idx: ?usize = if (use_snap) snap_match.?.entry_idx else null;
-                self.maybeSnapshotSlot(sl, pinned_idx);
+                const pinned_ptr: ?*usize = if (use_snap) &pinned_entry_idx else null;
+                self.maybeSnapshotSlot(sl, pinned_ptr);
             }
             self.clearSlotPendingCkpts(sl);
 
@@ -1387,7 +1389,7 @@ pub const DeepSeek41Engine = struct {
                 self.total_prefill_tokens_saved += hit_len;
             } else if (use_snap) {
                 const sm = snap_match.?;
-                const snap_entry = &self.host_prefix_cache.entries.items[sm.entry_idx];
+                const snap_entry = &self.host_prefix_cache.entries.items[pinned_entry_idx];
                 snap_entry.last_used = self.tick;
                 if (snap_entry.restoreIntoSlot(self.allocator, self.device, &sl.kv, &sl.ngram, sm.ckpt_idx)) |restored_pos| {
                     sl.processed_pos = restored_pos;
@@ -3279,14 +3281,18 @@ test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoi
     const snap2 = try HostPrefixSnapshot.captureFromSlot(a, dev, &src_kv.kv, &p_other, &ng_full, 0x1234, null, 20, &pending);
     const two_fit = cache.entries.items[0].total_bytes + snap2.total_bytes;
     cache.max_bytes = two_fit;
-    try cache.insert(a, snap2, 0);
+    var pin0: usize = 0;
+    try cache.insert(a, snap2, &pin0);
     try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
 
     const p_third = [_]u32{ 30, 31, 32, 33, 34, 35, 36, 37 };
     const snap3 = try HostPrefixSnapshot.captureFromSlot(a, dev, &src_kv.kv, &p_third, &ng_full, 0x1234, null, 30, &pending);
-    // Pin index 1 (snap2); oldest unpinned index 0 must be evicted and cur_pin adjusted cleanly.
-    try cache.insert(a, snap3, 1);
+    // Pin index 1 (snap2); oldest unpinned index 0 must be evicted and pin1 decremented to 0 in place.
+    var pin1: usize = 1;
+    try cache.insert(a, snap3, &pin1);
+    try std.testing.expectEqual(@as(usize, 0), pin1);
     try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    try std.testing.expectEqualSlices(u32, &p_other, cache.entries.items[pin1].tokens);
     try std.testing.expect(cache.hasExact(&p_other, 0x1234));
     try std.testing.expect(cache.hasExact(&p_third, 0x1234));
 }
