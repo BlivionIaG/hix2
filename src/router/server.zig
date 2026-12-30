@@ -1090,12 +1090,11 @@ pub const RouterServer = struct {
     const PollJob = struct {
         wid: u32,
         spec: http_wire.WorkerSpec,
-        prev_entry: ?pd_registry.WorkerEntry,
     };
 
     fn pollOneWorker(self: *RouterServer, job: PollJob) void {
         _ = self.stats.health_polls_total.fetchAdd(1, .monotonic);
-        const res = self.fetchWorkerHealth(job.spec, job.prev_entry) catch {
+        const res = self.fetchWorkerHealth(job.spec) catch {
             _ = self.stats.health_poll_errors.fetchAdd(1, .monotonic);
             self.mu.lockUncancelable(self.io);
             if (self.findEntryLocked(job.wid)) |cur| {
@@ -1115,9 +1114,9 @@ pub const RouterServer = struct {
                 m.pd_capable = res.pd_capable;
                 m.accept_prompt_cache_key = res.accept_prompt_cache_key;
                 m.compat_known = res.compat_known;
-                if (res.active_seqs_reported) |reported| {
-                    m.reported_active_seqs = reported;
-                }
+                // Clear `reported_active_seqs` when a successful poll omits it so
+                // stale worker load never persists while preserving `local_inflight`.
+                m.reported_active_seqs = res.active_seqs_reported orelse 0;
                 merged_health.active_seqs = @max(m.reported_active_seqs, m.local_inflight);
                 if (res.ingest_addr) |ia| {
                     if (!std.mem.eql(u8, m.pd_ingest_addr, ia)) {
@@ -1167,7 +1166,6 @@ pub const RouterServer = struct {
             jobs.appendAssumeCapacity(.{
                 .wid = m.id,
                 .spec = m.spec,
-                .prev_entry = self.findEntryLocked(m.id),
             });
         }
         self.mu.unlock(self.io);
@@ -1219,10 +1217,12 @@ pub const RouterServer = struct {
     fn fetchWorkerHealth(
         self: *RouterServer,
         spec: http_wire.WorkerSpec,
-        prev_entry: ?pd_registry.WorkerEntry,
     ) !HealthResult {
-        var caps = if (prev_entry) |e| e.capabilities else defaultCaps();
-        var health = if (prev_entry) |e| e.health else defaultHealth();
+        // Always start from fresh defaults so omitted `/health` telemetry or
+        // capability fields are cleared on every successful poll instead of
+        // retaining stale values indefinitely.
+        var caps = defaultCaps();
+        var health = defaultHealth();
 
         const upstream = try connectUpstreamTimeout(
             self.io,
@@ -3028,20 +3028,40 @@ test "pollAllWorkersOnce resets pd_ingest_addr to worker host:port when omitted"
     });
     defer srv.deinit();
 
-    // Simulate a previously advertised custom ingest override.
+    // Simulate a previously advertised custom ingest override and stale dynamic load.
     srv.mu.lockUncancelable(io);
     if (srv.metas.items[0].pd_ingest_owned) alloc.free(srv.metas.items[0].pd_ingest_addr);
     srv.metas.items[0].pd_ingest_addr = try alloc.dupe(u8, "10.9.9.9:19999");
     srv.metas.items[0].pd_ingest_owned = true;
+    srv.metas.items[0].reported_active_seqs = 7;
+    try srv.registry.upsertWorker(.{
+        .id = srv.metas.items[0].id,
+        .role = .both,
+        .capabilities = defaultCaps(),
+        .health = .{
+            .healthy = true,
+            .active_seqs = 7,
+            .queued_prefill_tokens = 999_999,
+            .free_kv_bytes = 123,
+            .ewma_itl_p95_ms = 55.0,
+        },
+    });
     srv.mu.unlock(io);
 
-    // Switch MockWorker to minimal health (omits pd_ingest_addr) and poll.
+    // Switch MockWorker to minimal health (omits pd_ingest_addr and telemetry) and poll.
     w.minimal_health.store(true, .release);
     srv.pollAllWorkersOnce();
 
     const expected = try std.fmt.allocPrint(alloc, "127.0.0.1:{d}", .{w.port});
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, srv.metas.items[0].pd_ingest_addr);
+    try std.testing.expectEqual(@as(u32, 0), srv.metas.items[0].reported_active_seqs);
+    const entry = srv.findEntryLocked(srv.metas.items[0].id).?;
+    try std.testing.expect(entry.health.healthy);
+    try std.testing.expectEqual(@as(u32, 0), entry.health.active_seqs);
+    try std.testing.expectEqual(@as(u64, 0), entry.health.queued_prefill_tokens);
+    try std.testing.expectEqual(defaultHealth().free_kv_bytes, entry.health.free_kv_bytes);
+    try std.testing.expectEqual(@as(f32, 0.0), entry.health.ewma_itl_p95_ms);
 }
 
 test "lookupHostBounded deduplicates in-flight (host, port) lookups" {
