@@ -5363,6 +5363,11 @@ pub fn submitQsaAttnExResGridPatchedSide(
     const is_bidir: bool = isSoloSpecBidirActive(self);
     const use_sparse_eff: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
         (if (is_bidir) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
+    if (KvPagerMod.isHi2Kv(self.cfg.kv_mode) and
+        (D != 256 or h_kv == 0 or (h_q % h_kv) != 0 or (h_q / h_kv) == 0 or (h_q / h_kv) > 8))
+    {
+        return error.UnsupportedHi2KvGeometry;
+    }
 
     if (use_split) {
         const n_splits: u32 = computeQsaNumSplits(self.device, @intCast(rk.dev_idx), h_kv, grid_m_tokens, span_i, batch_n);
@@ -8574,7 +8579,8 @@ pub fn submitLayerQsa(
             };
             if (KvPagerMod.isHi2Kv(self.cfg.kv_mode)) {
                 const pk = rk.k.qsa_prep_rkv orelse return error.MissingQsaRkvKernel;
-                const side_va: u64 = if (it.sl.qsa_rkv_side_slot.len > lw.sub_idx) it.sl.qsa_rkv_side_slot[lw.sub_idx].va else 0;
+                const side_arr = if (it.sl.slot_idx < rk.slots.len) rk.slots[it.sl.slot_idx].qsa_rkv_side_slot else &.{};
+                const side_va: u64 = if (side_arr.len > lw.sub_idx) side_arr[lw.sub_idx].va else 0;
                 const qpr = abi.Hix2Qwen4QsaPrepRkvArgs{
                     .base = qpa,
                     .side_slot_va = side_va,
@@ -9135,65 +9141,33 @@ pub fn submitLayerQsa(
                             kv_bytes_per_key,
                             l3_stripe_bytes,
                         );
-                        const side_va_pf: u64 = if (it.sl.qsa_rkv_side_slot.len > lw.sub_idx) it.sl.qsa_rkv_side_slot[lw.sub_idx].va else 0;
-                        const pf_splits: u32 = if (KvPagerMod.isHi2Kv(self.cfg.kv_mode))
-                            try submitQsaAttnExResGridPatchedSide(
-                                self,
-                                rk,
-                                qsa_kv_va,
-                                attn_res_va,
-                                attn_bt_va,
-                                if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
-                                if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
-                                side_va_pf,
-                                toff + sub_off,
-                                sub_m,
-                                sub_m,
-                                it.pos_start + sub_off,
-                                seq_len_total_i,
-                                use_sparse_eff_pf,
-                                max_sel,
-                                span_i,
-                                sub_splits > 1,
-                                false,
-                                0,
-                                q_pipe,
-                                null,
-                                bi,
-                                @intCast(items.len),
-                                .pos_u32,
-                                false,
-                            )
-                        else blk_pf: {
-                            try submitQsaAttnPrefillRes(
-                                self,
-                                rk,
-                                qsa_kv_va,
-                                attn_res_va,
-                                attn_bt_va,
-                                if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
-                                if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
-                                toff + sub_off,
-                                sub_m,
-                                it.pos_start + sub_off,
-                                seq_len_total_i,
-                                use_sparse_eff_pf,
-                                max_sel,
-                                sub_splits,
-                                0,
-                                prefill_threads,
-                                q_pipe,
-                            );
-                            break :blk_pf sub_splits;
-                        };
-                        if (pf_splits > 1) {
+                        try submitQsaAttnPrefillRes(
+                            self,
+                            rk,
+                            qsa_kv_va,
+                            attn_res_va,
+                            attn_bt_va,
+                            if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
+                            if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
+                            toff + sub_off,
+                            sub_m,
+                            it.pos_start + sub_off,
+                            seq_len_total_i,
+                            use_sparse_eff_pf,
+                            max_sel,
+                            sub_splits,
+                            0,
+                            prefill_threads,
+                            q_pipe,
+                        );
+                        if (sub_splits > 1) {
                             try submitQsaAttnReduce(
                                 self,
                                 rk,
                                 toff + sub_off,
                                 sub_m,
                                 0,
-                                pf_splits,
+                                sub_splits,
                                 q_pipe,
                             );
                         }
@@ -9218,7 +9192,8 @@ pub fn submitLayerQsa(
                         4,
                         @intCast(types.qsa_max_splits),
                     ) > 1));
-            const side_va_i: u64 = if (it.sl.qsa_rkv_side_slot.len > lw.sub_idx) it.sl.qsa_rkv_side_slot[lw.sub_idx].va else 0;
+            const side_arr_i = if (it.sl.slot_idx < rk.slots.len) rk.slots[it.sl.slot_idx].qsa_rkv_side_slot else &.{};
+            const side_va_i: u64 = if (side_arr_i.len > lw.sub_idx) side_arr_i[lw.sub_idx].va else 0;
             const n_splits = try submitQsaAttnExResGridPatchedSide(
                 self,
                 rk,

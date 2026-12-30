@@ -1425,6 +1425,15 @@ pub const Qwen4Engine = struct {
         errdefer if (host_ngram_f16.len > 0) allocator.free(host_ngram_f16);
 
         const use_qsa_ws = (tp_world == 1 and w_r0.num_qsa_layers > 0 and cfg.qsa_ws_vram_slots > 0);
+        if (KvPagerMod.isHi2Kv(cfg.kv_mode) and w_r0.num_qsa_layers > 0) {
+            const h_q_loc = w_r0.sh.h_q_local;
+            const h_kv_loc = w_r0.sh.h_kv_local;
+            if (w_r0.mc.head_dim != 256 or h_kv_loc == 0 or (h_q_loc % h_kv_loc) != 0 or
+                (h_q_loc / h_kv_loc) == 0 or (h_q_loc / h_kv_loc) > 8)
+            {
+                return error.UnsupportedHi2KvGeometry;
+            }
+        }
         const snap_n = @max(@as(usize, 1), cfg.max_snapshots);
         const snaps = try allocator.alloc(weights.Qwen4SnapSlot, snap_n);
         errdefer allocator.free(snaps);
