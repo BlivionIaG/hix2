@@ -7643,7 +7643,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             qwen4_router_select_wave0_lds(
                                 s_loop.router_ids, s_loop.router_wts, n_exp, top_k, st->norm_topk_prob, lane, smem.router.s_logits[0]);
                             if (lane == 0u) {
-                                const bool ep_act = (IS_V6 || IS_FITQ2) && IS_TP &&
+                                const bool ep_act = (IS_V6 || IS_FITQ2 || IS_HI2V7) && IS_TP &&
                                     ((st->is_v6 & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                                 const uint32_t ep_w = ep_act ? st->tp_world : 1u;
                                 const uint32_t ep_r = ep_act ? st->tp_rank : 0u;
@@ -7695,7 +7695,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             L_PTR(uint32_t) sort_masks = sort_eids + HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS;
                             L_PTR(uint16_t) sort_pairs = reinterpret_cast<L_PTR(uint16_t)>(sort_masks + HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS);
                             if (tid == 0u) {
-                                const bool ep_act = (IS_V6 || IS_FITQ2) && IS_TP &&
+                                const bool ep_act = (IS_V6 || IS_FITQ2 || IS_HI2V7) && IS_TP &&
                                     ((st->is_v6 & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                                 const uint32_t ep_w = ep_act ? st->tp_world : 1u;
                                 const uint32_t ep_r = ep_act ? st->tp_rank : 0u;
@@ -7784,7 +7784,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 }
 
                 // Phase M1b: pair-quant w13
-                const bool is_moe_ep = (IS_V6 || IS_FITQ2) && IS_TP &&
+                const bool is_moe_ep = (IS_V6 || IS_FITQ2 || IS_HI2V7) && IS_TP &&
                     ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                 const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
                 const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
@@ -7951,7 +7951,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 const uint32_t inter = uniform_u32(qdesc_r_total<IS_V6, IS_FITQ2>(lay->moe_w13_descs_va) >> 1);
                 const uint32_t sh_inter = uniform_u32(qdesc_r_total<IS_V6, IS_FITQ2>(lay->moe_sh_gate_descs_va));
                 const uint32_t pairs = uniform_u32(IsVerify ? (m_tokens * top_k) : top_k);
-                const bool is_moe_ep = (IS_V6 || IS_FITQ2) && IS_TP &&
+                const bool is_moe_ep = (IS_V6 || IS_FITQ2 || IS_HI2V7) && IS_TP &&
                     ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                 const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
                 const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
@@ -8370,7 +8370,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                 const uint32_t n_exp = uniform_u32(st->n_routed_experts);
                 const uint32_t HC = uniform_u32(st->hc_count);
                 const uint32_t pairs = uniform_u32(IsVerify ? (m_tokens * top_k) : top_k);
-                const bool is_moe_ep = (IS_V6 || IS_FITQ2) && IS_TP &&
+                const bool is_moe_ep = (IS_V6 || IS_FITQ2 || IS_HI2V7) && IS_TP &&
                     ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                 const uint32_t ep_w = is_moe_ep ? uniform_u32(st->tp_world) : 1u;
                 const uint32_t ep_r = is_moe_ep ? uniform_u32(st->tp_rank) : 0u;
@@ -9321,7 +9321,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             } else if (site == 3u) {
                                 const uint32_t u0 = uniform_u32(s_loop.v6.u0);
                                 const uint32_t u5 = uniform_u32(s_loop.v6.u5);
-                                const bool ep_act = (IS_V6 || IS_FITQ2) && IS_TP &&
+                                const bool ep_act = (IS_V6 || IS_FITQ2 || IS_HI2V7) && IS_TP &&
                                     ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                                 const uint32_t ep_w = ep_act ? uniform_u32(st->tp_world) : 1u;
                                 if (gt < u5) {
@@ -9347,7 +9347,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 }
                             } else if (site == 4u) {
                                 const uint32_t u3 = uniform_u32(s_loop.v6.u3);
-                                const bool ep_act = (IS_V6 || IS_FITQ2) && IS_TP &&
+                                const bool ep_act = (IS_V6 || IS_FITQ2 || IS_HI2V7) && IS_TP &&
                                     ((uniform_u32(st->is_v6) & HIX2_QWEN4_MEGA_MOE_EP_BIT) != 0u);
                                 const uint32_t ep_w = ep_act ? uniform_u32(st->tp_world) : 1u;
                                 if (gt < u3) {
