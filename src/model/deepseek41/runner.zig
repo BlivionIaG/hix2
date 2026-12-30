@@ -4004,6 +4004,90 @@ pub const Runner = struct {
         try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
     }
 
+    pub const MhcTokenRange = struct {
+        start: u32,
+        len: u32,
+        owned: bool,
+    };
+
+    /// Orders disjoint `mhc_combine` slices across `[0..m_tokens)` so non-owned tokens
+    /// run first and owned `[shard.m_start .. shard.m_start + shard.m_loc)` chunks
+    /// run last in `<= sub_cap` slices immediately before `mhc_gates_p1`, keeping
+    /// the rank's owned `res_va` slice hot in LLC. Returns the number of ranges written.
+    pub fn planShardedMhcCombineRanges(
+        m_tokens: u32,
+        shard: IdxTokenShard,
+        sub_cap: u32,
+        out: []MhcTokenRange,
+    ) usize {
+        if (m_tokens == 0 or sub_cap == 0) return 0;
+        const own_start = @min(shard.m_start, m_tokens);
+        const own_end = @min(shard.m_start +| shard.m_loc, m_tokens);
+        var n: usize = 0;
+
+        const appendChunked = struct {
+            fn go(dst: []MhcTokenRange, idx: *usize, start: u32, end: u32, cap: u32, owned: bool) void {
+                var pos = start;
+                while (pos < end) {
+                    const len = @min(cap, end - pos);
+                    std.debug.assert(idx.* < dst.len);
+                    dst[idx.*] = .{ .start = pos, .len = len, .owned = owned };
+                    idx.* += 1;
+                    pos += len;
+                }
+            }
+        }.go;
+
+        if (own_start > 0) appendChunked(out, &n, 0, own_start, sub_cap, false);
+        if (own_end < m_tokens) appendChunked(out, &n, own_end, m_tokens, sub_cap, false);
+        if (own_end > own_start) appendChunked(out, &n, own_start, own_end, sub_cap, true);
+        return n;
+    }
+
+    pub fn shardedMhcCombineMaxRanges(m_tokens: u32, sub_cap: u32) usize {
+        if (m_tokens == 0 or sub_cap == 0) return 0;
+        return (@as(usize, m_tokens) + sub_cap - 1) / sub_cap + 3;
+    }
+
+    pub fn canUseShardedP1PreMix(
+        has_p1_pre_mix: bool,
+        has_prev_gates: bool,
+        has_pre_mix_out: bool,
+        shard_loc: u32,
+    ) bool {
+        return has_p1_pre_mix and has_prev_gates and has_pre_mix_out and shard_loc > 0;
+    }
+
+    fn submitMhcGatesP1PreMixAndP2(
+        self: *const Runner,
+        rk: *const RankState,
+        m_tokens: u32,
+        args: abi.Hix2Ds41MhcGatesSplitArgs,
+        prev_gates_va: u64,
+        out_va: u64,
+        res_f32: u32,
+    ) !void {
+        try self.sub(rk, rk.k.mhc_gates_p1_pre_mix.?, .{ m_tokens, args.n_chunks, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41MhcGatesPreMixArgs{
+            .res_va = args.res_va,
+            .fn_va = args.fn_va,
+            .base_va = args.base_va,
+            .scale_va = args.scale_va,
+            .part_va = args.part_va,
+            .out_gates_va = args.out_gates_va,
+            .prev_gates_va = prev_gates_va,
+            .out_va = out_va,
+            .m_tokens = m_tokens,
+            .hidden = args.hidden,
+            .n_chunks = args.n_chunks,
+            .sinkhorn_iters = args.sinkhorn_iters,
+            .hc_eps = args.hc_eps,
+            .rms_eps = args.rms_eps,
+            .has_prev = 1,
+            .io_flags = if (res_f32 != 0) 3 else 0,
+        });
+        try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
+    }
+
     fn submitShardedMhcGates(
         self: *Runner,
         li: usize,
@@ -4019,43 +4103,143 @@ pub const Runner = struct {
         sinkhorn_iters: u32,
         hc_eps: f32,
     ) !void {
+        return self.submitShardedMhcGatesEx(
+            li,
+            is_ffn,
+            do_combine_first,
+            cur_gates_vas,
+            out_gates_vas,
+            null,
+            null,
+            m_tokens,
+            hc,
+            h,
+            eps,
+            res_f32,
+            sinkhorn_iters,
+            hc_eps,
+        );
+    }
+
+    fn submitShardedMhcGatesEx(
+        self: *Runner,
+        li: usize,
+        is_ffn: bool,
+        do_combine_first: bool,
+        cur_gates_vas: []const u64,
+        out_gates_vas: []const u64,
+        prev_gates_vas: ?[]const u64,
+        pre_mix_out_vas: ?[]const u64,
+        m_tokens: u32,
+        hc: u32,
+        h: u32,
+        eps: f32,
+        res_f32: u32,
+        sinkhorn_iters: u32,
+        hc_eps: f32,
+    ) !void {
         const w = self.ranks.len;
         const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
         const res_eb: u64 = if (res_f32 != 0) 4 else 2;
         var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var ranges_stack: [32]MhcTokenRange = undefined;
         for (self.ranks, 0..) |*rk, ri| {
-            if (do_combine_first) {
-                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
-                    .res_va = rk.res_va,
-                    .delta_va = rk.delta_va,
-                    .gates_va = cur_gates_vas[ri],
-                    .m_tokens = m_tokens,
-                    .hidden = h,
-                    .res_is_f32 = res_f32,
-                    .pad0 = 0,
-                });
-            }
             const s = computeIdxTokenShard(m_tokens, w, ri);
-            if (s.m_loc > 0) {
-                const lay = &rk.w.layers[li];
-                const hc_w = if (is_ffn) lay.hc_ffn else lay.hc_attn;
-                try self.submitMhcGatesP1AndP2(rk, s.m_loc, .{
-                    .res_va = rk.res_va + @as(u64, s.m_start) * hc * h * res_eb,
-                    .fn_va = hc_w.fn_va,
-                    .base_va = hc_w.base_va,
-                    .scale_va = hc_w.scale_va,
-                    .part_va = rk.mhc_part_va,
-                    .out_gates_va = rk.mhc_gates_shard_va,
-                    .m_tokens = s.m_loc,
-                    .hidden = h,
-                    .n_chunks = 64,
-                    .sinkhorn_iters = sinkhorn_iters,
-                    .hc_eps = hc_eps,
-                    .rms_eps = eps,
-                    .res_is_f32 = res_f32,
-                    .pad0 = 0,
-                });
+            const sub_cap: u32 = if (self.is_metal)
+                m_tokens
+            else
+                deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
+            const lay = &rk.w.layers[li];
+            const hc_w = if (is_ffn) lay.hc_ffn else lay.hc_attn;
+            const prev_g_base: u64 = if (prev_gates_vas) |pg| pg[ri] else 0;
+            const pre_mix_base: u64 = if (pre_mix_out_vas) |pm| pm[ri] else 0;
+            const use_p1_pre_mix = canUseShardedP1PreMix(
+                !self.is_metal and rk.k.mhc_gates_p1_pre_mix != null,
+                prev_g_base != 0,
+                pre_mix_base != 0,
+                s.m_loc,
+            );
+            const runOwnedSlice = struct {
+                fn go(
+                    r: *const Runner,
+                    rank: *const RankState,
+                    hc_weights: anytype,
+                    shard_start: u32,
+                    slice_start: u32,
+                    slice_len: u32,
+                    hc_: u32,
+                    h_: u32,
+                    res_eb_: u64,
+                    res_f32_: u32,
+                    sinkhorn_iters_: u32,
+                    hc_eps_: f32,
+                    eps_: f32,
+                    use_pm: bool,
+                    prev_g: u64,
+                    pm_out: u64,
+                ) !void {
+                    const local_off = slice_start - shard_start;
+                    const split_args = abi.Hix2Ds41MhcGatesSplitArgs{
+                        .res_va = rank.res_va + @as(u64, slice_start) * hc_ * h_ * res_eb_,
+                        .fn_va = hc_weights.fn_va,
+                        .base_va = hc_weights.base_va,
+                        .scale_va = hc_weights.scale_va,
+                        .part_va = rank.mhc_part_va,
+                        .out_gates_va = rank.mhc_gates_shard_va + @as(u64, local_off) * mhc_gates_cols * @sizeOf(f32),
+                        .m_tokens = slice_len,
+                        .hidden = h_,
+                        .n_chunks = 64,
+                        .sinkhorn_iters = sinkhorn_iters_,
+                        .hc_eps = hc_eps_,
+                        .rms_eps = eps_,
+                        .res_is_f32 = res_f32_,
+                        .pad0 = 0,
+                    };
+                    if (use_pm) {
+                        try r.submitMhcGatesP1PreMixAndP2(
+                            rank,
+                            slice_len,
+                            split_args,
+                            prev_g + @as(u64, slice_start) * mhc_gates_cols * @sizeOf(f32),
+                            pm_out + @as(u64, slice_start) * h_ * res_eb_,
+                            res_f32_,
+                        );
+                    } else {
+                        try r.submitMhcGatesP1AndP2(rank, slice_len, split_args);
+                    }
+                }
+            }.go;
+
+            if (do_combine_first) {
+                const need_ranges = shardedMhcCombineMaxRanges(m_tokens, sub_cap);
+                const ranges_buf = if (need_ranges <= ranges_stack.len)
+                    ranges_stack[0..need_ranges]
+                else
+                    try self.allocator.alloc(MhcTokenRange, need_ranges);
+                defer if (need_ranges > ranges_stack.len) self.allocator.free(ranges_buf);
+                const n_ranges = planShardedMhcCombineRanges(m_tokens, s, sub_cap, ranges_buf);
+                for (ranges_buf[0..n_ranges]) |rg| {
+                    try self.sub(rk, rk.k.mhc_combine, .{ rg.len, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                        .res_va = rk.res_va + @as(u64, rg.start) * hc * h * res_eb,
+                        .delta_va = rk.delta_va + @as(u64, rg.start) * h * 2,
+                        .gates_va = cur_gates_vas[ri] + @as(u64, rg.start) * mhc_gates_cols * @sizeOf(f32),
+                        .m_tokens = rg.len,
+                        .hidden = h,
+                        .res_is_f32 = res_f32,
+                        .pad0 = 0,
+                    });
+                    if (rg.owned) {
+                        try runOwnedSlice(self, rk, hc_w, s.m_start, rg.start, rg.len, hc, h, res_eb, res_f32, sinkhorn_iters, hc_eps, eps, use_p1_pre_mix, prev_g_base, pre_mix_base);
+                    }
+                }
+            } else if (s.m_loc > 0) {
+                var off: u32 = 0;
+                while (off < s.m_loc) {
+                    const len = @min(sub_cap, s.m_loc - off);
+                    try runOwnedSlice(self, rk, hc_w, s.m_start, s.m_start + off, len, hc, h, res_eb, res_f32, sinkhorn_iters, hc_eps, eps, use_p1_pre_mix, prev_g_base, pre_mix_base);
+                    off += len;
+                }
             }
             in_vas[ri] = rk.mhc_gates_shard_va;
             out_vas[ri] = out_gates_vas[ri];
@@ -6335,7 +6519,7 @@ pub const Runner = struct {
                     .rope_dim = mc.qk_rope_head_dim,
                     .src_stride = head_dim,
                     .row_start = row_start,
-                    .kv_mode = @intFromEnum(rkv.kv_mode),
+                    .kv_mode = @backingInt(rkv.kv_mode),
                     .row_bytes = rkv.main_kv_row_bytes,
                     .pad0 = 0,
                 });
@@ -7024,7 +7208,7 @@ pub const Runner = struct {
                     .prefill_kv_len = slot_m,
                     .split_k = eff_split_k,
                     .scale = mla_scale,
-                    .kv_mode = @intFromEnum(rkv.kv_mode),
+                    .kv_mode = @backingInt(rkv.kv_mode),
                     .row_bytes = rkv.main_kv_row_bytes,
                     .sink_rows = @intCast(RKV_SINK_ROWS),
                     .pad0 = 0,
@@ -13039,6 +13223,54 @@ test "deepseek41 deriveMhcNormSubChunk keeps res_va within LLC budget on gfx1030
     try std.testing.expectEqual(@as(u32, 1), deriveMhcNormSubChunk(v620, 1, 4, 5120, true));
     // FP16 residual halves footprint so m=2048 fits in one pass.
     try std.testing.expectEqual(@as(u32, 2048), deriveMhcNormSubChunk(v620, 2048, 4, 5120, false));
+}
+
+test "deepseek41 planShardedMhcCombineRanges covers disjointly with owned LLC-hot slices last" {
+    const v620 = arch_spec.specFor(.gfx1030);
+    const Cases = [_]struct { m: u32, w: usize, r: usize }{
+        .{ .m = 2048, .w = 4, .r = 0 },
+        .{ .m = 2048, .w = 4, .r = 1 },
+        .{ .m = 2048, .w = 4, .r = 3 },
+        .{ .m = 2048, .w = 2, .r = 0 },
+        .{ .m = 2048, .w = 2, .r = 1 },
+        .{ .m = 2047, .w = 4, .r = 2 },
+        .{ .m = 5, .w = 4, .r = 3 },
+        .{ .m = 1, .w = 4, .r = 2 },
+    };
+    var buf: [32]Runner.MhcTokenRange = undefined;
+    var covered: [2048]u8 = undefined;
+    for (Cases) |tc| {
+        const cap = deriveMhcNormSubChunk(v620, tc.m, 4, 5120, true);
+        const shard = computeIdxTokenShard(tc.m, tc.w, tc.r);
+        const max_n = Runner.shardedMhcCombineMaxRanges(tc.m, cap);
+        try std.testing.expect(max_n <= buf.len);
+        const n = Runner.planShardedMhcCombineRanges(tc.m, shard, cap, buf[0..max_n]);
+        @memset(covered[0..tc.m], 0);
+        var seen_owned = false;
+        var owned_count: u32 = 0;
+        for (buf[0..n]) |rg| {
+            try std.testing.expect(rg.len > 0);
+            try std.testing.expect(rg.len <= cap);
+            if (rg.owned) {
+                seen_owned = true;
+                owned_count += rg.len;
+                try std.testing.expect(rg.start >= shard.m_start);
+                try std.testing.expect(rg.start + rg.len <= shard.m_start + shard.m_loc);
+            } else {
+                try std.testing.expect(!seen_owned);
+            }
+            for (rg.start..rg.start + rg.len) |idx| {
+                covered[idx] += 1;
+            }
+        }
+        try std.testing.expectEqual(shard.m_loc, owned_count);
+        for (covered[0..tc.m]) |c| try std.testing.expectEqual(@as(u8, 1), c);
+    }
+    try std.testing.expect(Runner.canUseShardedP1PreMix(true, true, true, 512));
+    try std.testing.expect(!Runner.canUseShardedP1PreMix(false, true, true, 512));
+    try std.testing.expect(!Runner.canUseShardedP1PreMix(true, false, true, 512));
+    try std.testing.expect(!Runner.canUseShardedP1PreMix(true, true, false, 512));
+    try std.testing.expect(!Runner.canUseShardedP1PreMix(true, true, true, 0));
 }
 
 test "deepseek41 engramSdot4StagingScOff fits aligned E4M3 + UE8M0 inside engram_emb_va" {
