@@ -874,10 +874,33 @@ pub const EngramPrefetchHint = struct {
 };
 
 pub const BatchSlotRef = struct {
+    // Physical rows are contiguous per sequence for joint verify. The segment head
+    // holds `verify_rows >= 2` and trailing rows hold `0`; standard batch decode uses `1`.
+    verify_rows: u32 = 1,
     kv: *KvState,
     start_pos: u32,
     ngram: ?*engram_mod.NgramHashState = null,
 };
+
+pub fn validateJointBatch(slots: []const BatchSlotRef) !void {
+    if (slots.len < 2 or slots.len > 24) return error.InvalidArgs;
+    var i: usize = 0;
+    while (i < slots.len) {
+        const head = slots[i];
+        const width = head.verify_rows;
+        if (width < 2 or width > 6 or i + width > slots.len) return error.InvalidArgs;
+        for (0..i) |prev| {
+            if (slots[prev].kv == head.kv) return error.InvalidArgs;
+        }
+        for (1..width) |j| {
+            const r = slots[i + j];
+            if (r.verify_rows != 0 or r.kv != head.kv or r.ngram != head.ngram or r.start_pos != head.start_pos + @as(u32, @intCast(j))) {
+                return error.InvalidArgs;
+            }
+        }
+        i += width;
+    }
+}
 
 const PrefetchEngramState = struct {
     active: bool = false,
@@ -2822,7 +2845,7 @@ pub const Runner = struct {
             const mla_part_m: usize = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
             const mla_part_o_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * mc.head_dim * 4, 256)).va;
             const mla_part_lse_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * 8, 256)).va;
-            const mat_kv_va: u64 = if (!is_metal and tp_world == 4 and mc.head_dim == 512)
+            const mat_kv_va: u64 = if (!is_metal and w_ranks.len == 4 and mc.head_dim == 512)
                 (try arena.alloc(8 * 512 * 512 * 2, 256)).va
             else
                 0;
@@ -8189,7 +8212,8 @@ pub const Runner = struct {
 
                     const n_kv_slots: usize = if (batch_slots_opt) |bs| bs.len else 1;
                     for (0..n_kv_slots) |si| {
-                        const slot_m: u32 = if (batch_slots_opt != null) 1 else m_tokens;
+                        const slot_m: u32 = if (batch_slots_opt) |bs| bs[si].verify_rows else m_tokens;
+                        if (slot_m == 0) continue;
                         const slot_tok_off: u32 = if (batch_slots_opt != null) @intCast(si) else 0;
                         const slot_pos: u32 = if (batch_slots_opt) |bs| bs[si].start_pos else start_pos;
                         const slot_kv: *KvState = if (batch_slots_opt) |bs| bs[si].kv else kv;
@@ -8238,6 +8262,22 @@ pub const Runner = struct {
                         if (lay.is_kv_source) {
                             const slot_ckv_va = rk.comp_kv_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
                             const slot_cg_va = rk.comp_gate_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
+                            if (save_verify_comp and ratio > 1 and batch_slots_opt != null and slot_m > 1) {
+                                const cp_elems = slot_m * head_dim;
+                                const saved = slot_kv.verifyCompRow(ri, lay.kv_source_slot.?, 0);
+                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                                    .src_va = slot_ckv_va,
+                                    .dst_va = saved.kv,
+                                    .n_elems = cp_elems,
+                                    .pad0 = 0,
+                                });
+                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                                    .src_va = slot_cg_va,
+                                    .dst_va = saved.gate,
+                                    .n_elems = cp_elems,
+                                    .pad0 = 0,
+                                });
+                            }
                             try self.submitKvPublishSlot(rk, slot_rkv, lay, slot_m, slot_pos, slot_ckv_va, slot_cg_va, patches_out, active_graph);
                         }
                     }
@@ -8271,16 +8311,18 @@ pub const Runner = struct {
                                 try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
 
                                 for (bs, 0..) |bs_ref, si| {
+                                    const seg_m = bs_ref.verify_rows;
+                                    if (seg_m == 0) continue;
                                     const slot_pos = bs_ref.start_pos;
-                                    const max_c_rows_b: u32 = (slot_pos + 1) / ratio;
+                                    const max_c_rows_b: u32 = (slot_pos + seg_m) / ratio;
                                     if (max_c_rows_b == 0) continue;
                                     const rkv = &bs_ref.kv.ranks[ri];
                                     const slot_q_idx_va = rk.q_idx_va + @as(u64, si) * idx_heads * idx_dim * 2;
                                     const slot_sel_va = rk.selected_slots[owner] + @as(u64, si) * idx_topk * 4;
 
-                                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, 1, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, seg_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
                                         .x_va = slot_q_idx_va,
-                                        .m_tokens = 1,
+                                        .m_tokens = seg_m,
                                         .n_heads = idx_heads,
                                         .head_dim = idx_dim,
                                         .rope_dim = mc.qk_rope_head_dim,
@@ -8297,11 +8339,11 @@ pub const Runner = struct {
                                     });
                                     const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
                                     if (use_i8_idx_now) {
-                                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (seg_m * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
                                             .src_f16_va = slot_q_idx_va,
                                             .dst_i8_va = rk.q_idx_i8_va,
                                             .dst_sc_va = rk.q_idx_sc_va,
-                                            .n_rows = idx_heads,
+                                            .n_rows = seg_m * idx_heads,
                                             .head_dim = idx_dim,
                                             .src_stride = idx_dim,
                                             .pad0 = 0,
@@ -8312,7 +8354,7 @@ pub const Runner = struct {
                                         rkv,
                                         lay,
                                         li,
-                                        1,
+                                        seg_m,
                                         slot_pos,
                                         @intCast(si),
                                         slot_q_idx_va,
@@ -8452,6 +8494,8 @@ pub const Runner = struct {
                     // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
                     if (batch_slots_opt) |bs| {
                         for (bs, 0..) |bs_ref, si| {
+                            const seg_m = bs_ref.verify_rows;
+                            if (seg_m == 0) continue;
                             const tok_b: u64 = @intCast(si);
                             const slot_q_va = rk.q_va + tok_b * n_heads_loc * head_dim * 2;
                             const slot_kv_va = rk.kv_va + tok_b * head_dim * 2;
@@ -8462,7 +8506,7 @@ pub const Runner = struct {
                                 bs_ref.kv,
                                 ri,
                                 li,
-                                1,
+                                seg_m,
                                 bs_ref.start_pos,
                                 slot_q_va,
                                 slot_kv_va,
@@ -11662,9 +11706,18 @@ pub const Runner = struct {
             return error.InvalidArgs;
         }
         if (slots.len == 1) {
+            if (slots[0].verify_rows != 1) return error.InvalidArgs;
             const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
+        }
+        if (slots[0].verify_rows > 1) {
+            try validateJointBatch(slots);
+            for (slots) |row| {
+                if (row.verify_rows > 0) try self.saveVerifyBackup(row.kv, row.start_pos, row.verify_rows);
+            }
+        } else {
+            for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
         }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
@@ -11691,9 +11744,18 @@ pub const Runner = struct {
             return error.InvalidArgs;
         }
         if (slots.len == 1) {
+            if (slots[0].verify_rows != 1) return error.InvalidArgs;
             const a0: ?f32 = if (tok_alphas) |ta| ta[0] else null;
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
+        }
+        if (slots[0].verify_rows > 1) {
+            try validateJointBatch(slots);
+            for (slots) |row| {
+                if (row.verify_rows > 0) try self.saveVerifyBackup(row.kv, row.start_pos, row.verify_rows);
+            }
+        } else {
+            for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
         }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
@@ -11743,7 +11805,8 @@ pub const Runner = struct {
         var ktrace_harvested = false;
         if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
         errdefer if (ktrace_active and !ktrace_harvested) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx, false);
+        const is_joint_verify = slots[0].verify_rows > 1;
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, is_joint_verify, 0, async_ptr, true, slots, false, steer_ctx, false);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -12230,6 +12293,30 @@ test "deepseek41 ringSubBatchTokens partitions prefill batches exceeding n_ring_
     const capped_causal = KvState.ringPerTokKeyBound(1024, 64, 512, true);
     try std.testing.expectEqual(@as(usize, 64), capped_causal);
     try std.testing.expectEqual(@as(u32, 4), try KvState.ringSubBatchTokens(256, capped_causal, 8));
+}
+
+test "validateJointBatch checks contiguous segments and rejects aliased kv" {
+    var kv: [4]KvState = undefined;
+    var ng: [4]engram_mod.NgramHashState = undefined;
+    var rows4: [16]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        for (0..4) |j| {
+            rows4[i * 4 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 4 else 0, .start_pos = @intCast(128 + i * 65 + j) };
+        }
+    }
+    try validateJointBatch(&rows4);
+    var rows24: [24]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        for (0..6) |j| {
+            rows24[i * 6 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 6 else 0, .start_pos = @intCast(256 + i * 65 + j) };
+        }
+    }
+    try validateJointBatch(&rows24);
+    rows4[5].start_pos += 1;
+    try std.testing.expectError(error.InvalidArgs, validateJointBatch(&rows4));
+    rows4[5].start_pos -= 1;
+    rows4[4].kv = &kv[0];
+    try std.testing.expectError(error.InvalidArgs, validateJointBatch(&rows4));
 }
 
 test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPARK_TAP on rank 7" {

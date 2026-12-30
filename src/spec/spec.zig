@@ -1881,11 +1881,13 @@ test "fast applyTopKTopP and tryPrepareSparseProbRowFromLogits match exact refer
 
 test "AdaptiveSpecSchedule observeRenewal eliminates Jensen and truncation bias" {
     var s = AdaptiveSpecSchedule{ .ema_accept = 0.72, .decay = 0.85, .min_ema = 0.35 };
-    // Exact geometric(p=0.2) outcomes truncated at drafted=5 => E[acc]/E[trials] = 0.80.
+    // Exact geometric(p=0.2) outcomes truncated at drafted=5 => E[acc]/E[trials] = 0.80,
+    // whereas naive E[acc/drafted] = 0.538 and Jensen-biased E[acc/trials] = 0.635.
     const drafted: u32 = 5;
     const probs = [_]f64{ 0.2, 0.16, 0.128, 0.1024, 0.08192, 0.32768 };
+    var sum_renewal: f64 = 0.0;
     for (0..400) |step| {
-        const u: f64 = @as(f64, @floatFromInt(step % 25)) / 25.0;
+        const u: f64 = @as(f64, @floatFromInt((step * 7) % 25)) / 25.0;
         var cdf: f64 = 0.0;
         var acc: u32 = drafted;
         for (probs, 0..) |p, k| {
@@ -1896,8 +1898,10 @@ test "AdaptiveSpecSchedule observeRenewal eliminates Jensen and truncation bias"
             }
         }
         s.observeRenewal(acc, drafted);
+        if (step >= 300) sum_renewal += s.ema_accept;
     }
-    try std.testing.expect(s.ema_accept > 0.72 and s.ema_accept < 0.88);
+    const mean_renewal = sum_renewal / 100.0;
+    try std.testing.expect(mean_renewal > 0.75 and mean_renewal < 0.85);
     // Low acceptance enters bypass recovery cleanly when a probe succeeds.
     s.resetWithPrior(0.20);
     s.depth0_bypass = true;

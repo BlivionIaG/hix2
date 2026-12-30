@@ -1081,6 +1081,7 @@ pub const DeepSeek41Engine = struct {
             .kv_i8 = eff_kv_i8,
             .kv_mode = eff_kv_mode,
             .enforce_zero_eager_decode = cfg.enforce_zero_eager_decode and (backend_kind != .metal and backend_kind != .cpu),
+            .min_verify_logits_cap = if (tp_world == 4 and cfg.max_active_seqs >= 2) 24 else 1,
         };
         var rn = try ds41_runner.Runner.initEx(
             allocator,
@@ -1775,9 +1776,219 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    pub fn jointDraftCap(limit: usize, steps: u32, acceptance: f64) usize {
+        const depth: usize = if (steps < 4) 3 else if (acceptance < 0.38) 1 else if (acceptance < 0.52) 2 else if (acceptance >= 0.84) 5 else 3;
+        return @min(limit, depth);
+    }
+
+    /// Jointly draft and target-verify 2..4 greedy DSpark sequences in one TP=4 sweep.
+    /// Returns false when ineligible so `stepDecodeTurn` falls back to its existing paths.
+    fn stepJointVerify(self: *DeepSeek41Engine, active_dec: u32) !bool {
+        if (active_dec < 2) return false;
+        const mr = if (self.mtp_rt) |*m| m else return false;
+        if (self.rn.is_metal or self.rn.ranks.len != 4 or mr.peers.len != 3) return false;
+        if (self.rn.rcfg.enforce_zero_eager_decode) return false;
+        const row_budget: usize = @min(@as(usize, 24), @min(self.rn.verify_logits_cap, self.rn.rcfg.max_chunk));
+        if (row_budget < 4) return false;
+
+        const JointSeg = struct {
+            idx: usize,
+            cap: usize,
+            off: usize = 0,
+            width: u32 = 0,
+        };
+        const max_joint_slots: usize = @min(@as(usize, 4), row_budget / 2);
+        var segs: [4]JointSeg = undefined;
+        var n: usize = 0;
+        const n_slots = self.slots.len;
+        for (0..n_slots) |off| {
+            if (n >= max_joint_slots) break;
+            const idx = (self.rr_cursor + off) % n_slots;
+            const sl = &self.slots[idx];
+            if (!slotReadyToDecode(sl)) continue;
+            if (!util.sampling.isGreedy(sl.sampling) or sl.sampling.steer_alpha != null) continue;
+            if (!self.slotWillMtpVerify(sl, active_dec)) continue;
+            const mk = if (sl.mtp_kv) |*m| m else continue;
+            if (!slotMtpWindowReady(sl, mk)) continue;
+            var peers_ok = true;
+            for (0..3) |pi| {
+                if (sl.mtp_kv_peers[pi] == null) {
+                    peers_ok = false;
+                    break;
+                }
+            }
+            if (!peers_ok) continue;
+            const p_pos = sl.processed_pos;
+            const rem_gen: usize = if (sl.sampling.max_tokens > 0)
+                (sl.sampling.max_tokens -| sl.generated_count)
+            else
+                std.math.maxInt(usize);
+            const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
+            const max_kv_draft: usize = @min(@as(usize, sl.kv.max_verify_tokens), @as(usize, sl.kv.window_cap)) -| 1;
+            const max_k_avail: usize = @min(@min(rem_gen -| 1, rem_ctx -| 1), max_kv_draft);
+            const want_limit: usize = if (self.cfg.mtp_steps != .auto)
+                @min(mr.mw.block_size, @as(u32, @backingInt(self.cfg.mtp_steps)))
+            else
+                mr.mw.block_size;
+            const cap_k = @min(max_k_avail, jointDraftCap(want_limit, sl.spec_sched.verify_steps, sl.spec_sched.ema_accept));
+            if (cap_k == 0) continue;
+            segs[n] = .{ .idx = idx, .cap = cap_k };
+            n += 1;
+        }
+        if (n < 2) return false;
+
+        var peer_emb_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var peer_head_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..3) |pi| {
+            peer_emb_vas[pi] = self.w_ranks[pi + 1].embed_va;
+            peer_head_vas[pi] = self.w_ranks[pi + 1].head_va;
+        }
+
+        const use_batch_draft = blk_bd: {
+            if (!(mr.batch_enabled and self.w.quant_mode == .fitq2 and
+                mr.mw.block_size == 5 and mr.head_sharded and mr.tp_group != null and
+                mr.mk.markov_bias_step != null and mr.bk.argmax_pair_f32 != null and
+                (mr.greedy_score_limit == 0 or mr.greedy_score_limit >= 5)))
+                break :blk_bd false;
+            for (mr.peers) |p| {
+                if (p.mk.markov_bias_step == null or p.bk.argmax_pair_f32 == null) break :blk_bd false;
+            }
+            break :blk_bd true;
+        };
+        var drafts: [4]mtp_mod.MtpDraftOutput = undefined;
+        if (use_batch_draft) {
+            var inp: mtp_mod.DraftBatch = .{
+                .n = n,
+                .embeds = undefined,
+                .heads = undefined,
+                .embed_bf16 = self.w.embed_is_bf16,
+                .head_bf16 = self.w.head_is_bf16,
+            };
+            for (0..4) |ri| {
+                inp.embeds[ri] = self.w_ranks[ri].embed_va;
+                inp.heads[ri] = self.w_ranks[ri].head_va;
+            }
+            for (segs[0..n], 0..) |seg, i| {
+                const sl = &self.slots[seg.idx];
+                inp.anchors[i] = sl.history.items[sl.processed_pos];
+                inp.kv[0][i] = &sl.mtp_kv.?;
+                for (0..3) |pi| inp.kv[pi + 1][i] = &sl.mtp_kv_peers[pi].?;
+            }
+            drafts = try mr.draftBatch(&inp);
+        } else {
+            for (segs[0..n], 0..) |seg, i| {
+                const sl = &self.slots[seg.idx];
+                const mk = &sl.mtp_kv.?;
+                var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                for (0..3) |pi| peer_kv_ptrs[pi] = &sl.mtp_kv_peers[pi].?;
+                drafts[i] = try mr.draftBlockEx(
+                    mk,
+                    peer_kv_ptrs[0..3],
+                    sl.history.items[sl.processed_pos],
+                    self.w.embed_va,
+                    peer_emb_vas[0..3],
+                    self.w.embed_is_bf16,
+                    self.w.head_va,
+                    peer_head_vas[0..3],
+                    self.w.head_is_bf16,
+                    sl.sampling,
+                    &sl.draft_prng_state,
+                    null,
+                );
+            }
+        }
+
+        var refs: [24]ds41_runner.BatchSlotRef = undefined;
+        var tokens: [24]u32 = undefined;
+        var greedy: [24]u32 = undefined;
+        var used: usize = 0;
+        var seg_count: usize = 0;
+        for (segs[0..n], 0..) |*seg, i| {
+            const rem_slots = n - i;
+            const rem_rows = row_budget -| used;
+            const reserve_tail = (rem_slots - 1) * 2;
+            if (rem_rows < reserve_tail + 2) break;
+            var eff_k: usize = @min(seg.cap, rem_rows - reserve_tail - 1);
+            for (1..eff_k) |di| {
+                if (drafts[i].confidences[di] < -1.5) {
+                    eff_k = di;
+                    break;
+                }
+            }
+            const sl = &self.slots[seg.idx];
+            const pos = sl.processed_pos;
+            const width: u32 = @intCast(eff_k + 1);
+            seg.off = used;
+            seg.width = width;
+            tokens[used] = sl.history.items[pos];
+            @memcpy(tokens[used + 1 .. used + width], drafts[i].tokens[0..eff_k]);
+            for (0..width) |j| {
+                refs[used + j] = .{
+                    .verify_rows = if (j == 0) width else 0,
+                    .kv = &sl.kv,
+                    .start_pos = @intCast(pos + j),
+                    .ngram = &sl.ngram,
+                };
+            }
+            used += width;
+            seg_count += 1;
+        }
+        if (seg_count < 2) return false;
+
+        try self.rn.forwardBatchStep(refs[0..used], tokens[0..used], greedy[0..used], true);
+
+        for (segs[0..seg_count]) |seg| {
+            const sl = &self.slots[seg.idx];
+            const pos = sl.processed_pos;
+            const k: usize = seg.width - 1;
+            const proposed = tokens[seg.off + 1 ..][0..k];
+            const target = greedy[seg.off..][0..seg.width];
+            const vr = spec.driver.verifyGreedyPreds(proposed, target);
+            const n_acc = vr.n_accepted;
+            const tail_tok = vr.bonus_or_fix_tok;
+            const trim = self.stopTrimAcceptedCount(sl, pos, proposed[0..n_acc]);
+            const keep_acc = trim.keep_acc;
+            sl.spec_sched.observeRenewal(@intCast(n_acc), @intCast(k));
+            self.total_mtp_drafted += k;
+            self.total_mtp_accepted += n_acc;
+            self.total_mtp_verify_steps += 1;
+            self.total_decode_steps += keep_acc + 1;
+
+            if (keep_acc < k) {
+                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(pos), @intCast(keep_acc), @intCast(k));
+                sl.ngram.truncate(pos + keep_acc + 1);
+            }
+            const mk = &sl.mtp_kv.?;
+            var peer_kv: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+            var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            const tap_row_bytes: u64 = @as(u64, mk.taps_elems) * 4;
+            taps_vas[0] = self.rn.rank_dspark_taps_va[0] + @as(u64, seg.off) * tap_row_bytes;
+            for (0..3) |pi| {
+                peer_kv[pi] = &sl.mtp_kv_peers[pi].?;
+                taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + @as(u64, seg.off) * tap_row_bytes;
+            }
+            try mr.seedFromTapsEx(mk, peer_kv[0..3], taps_vas[0..4], @intCast(keep_acc + 1), @intCast(pos));
+
+            sl.processed_pos = pos + keep_acc + 1;
+            var stopped = false;
+            for (0..n_acc) |ai| {
+                if (try self.emitSlotToken(sl, proposed[ai], pos + ai + 1)) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (!stopped and !trim.stopped_in_drafts) {
+                _ = try self.emitSlotToken(sl, tail_tok, pos + n_acc + 1);
+            }
+        }
+        self.rr_cursor = (segs[seg_count - 1].idx + 1) % n_slots;
+        return true;
+    }
+
     fn stepDecodeTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         const active_dec = self.activeDecodeCount();
+        if (try self.stepJointVerify(active_dec)) return true;
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
             const sl = &self.slots[idx];
@@ -3933,4 +4144,14 @@ test "deepseek41 capFitq2AutoDraftK caps offloaded FITQ2 DSpark to k=3" {
     try std.testing.expectEqual(@as(u32, 0), DeepSeek41Engine.capFitq2AutoDraftK(0, true, true));
     try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, true, false));
     try std.testing.expectEqual(@as(u32, 5), DeepSeek41Engine.capFitq2AutoDraftK(5, false, true));
+}
+
+test "deepseek41 jointDraftCap bounds per-slot acceptance depth" {
+    try std.testing.expectEqual(@as(usize, 3), DeepSeek41Engine.jointDraftCap(5, 0, 1.0));
+    try std.testing.expectEqual(@as(usize, 3), DeepSeek41Engine.jointDraftCap(5, 3, 0.0));
+    for (0..6) |limit| {
+        for ([_]f64{ 0.0, 0.38, 0.52, 0.83, 0.84, 1.0 }, [_]usize{ 1, 2, 3, 3, 5, 5 }) |rate, expected| {
+            try std.testing.expectEqual(@min(limit, expected), DeepSeek41Engine.jointDraftCap(limit, 4, rate));
+        }
+    }
 }
