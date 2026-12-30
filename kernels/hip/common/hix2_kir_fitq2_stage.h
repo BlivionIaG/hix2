@@ -249,16 +249,12 @@ __device__ __forceinline__ void copy_fitq2_decode_page(const Hix2Ds41Fitq2Decode
     const uint32_t stride = gridDim.y * blockDim.x;
     uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
     if constexpr (Pipelined) {
-        // Issue independent PCIe reads before waiting to store their results.
-        for (; i + 3u * stride < vectors; i += 4u * stride) {
+        // Issue 2 independent PCIe reads before waiting to store so all 3 RDNA targets stay spill-free (0B scratch).
+        for (; i + stride < vectors; i += 2u * stride) {
             const uint4 a = source[i];
             const uint4 b = source[i + stride];
-            const uint4 c = source[i + 2u * stride];
-            const uint4 d = source[i + 3u * stride];
             dest[i] = a;
             dest[i + stride] = b;
-            dest[i + 2u * stride] = c;
-            dest[i + 3u * stride] = d;
         }
     }
     for (; i < vectors; i += stride) {
