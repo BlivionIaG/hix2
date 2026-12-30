@@ -1346,23 +1346,34 @@ pub const Options = struct {
 
 const VerifiedContainer = struct {
     weights_sha256: [32]u8 = @splat(0),
+    manifest_sha256: [32]u8 = @splat(0),
     shards_digest: [32]u8 = @splat(0),
     total_shard_bytes: u64 = 0,
     shard_count: usize = 0,
+    every: bool = false,
     valid: bool = false,
 };
 var verified_containers_mu: common.FutexMutex = .{};
 var verified_containers: [16]VerifiedContainer = @splat(.{});
 var verified_containers_next: usize = 0;
 
-fn isContainerVerified(weights_sha256: [32]u8, shards_digest: [32]u8, total_shard_bytes: u64, shard_count: usize) bool {
+fn isContainerVerified(
+    weights_sha256: [32]u8,
+    manifest_sha256: [32]u8,
+    shards_digest: [32]u8,
+    total_shard_bytes: u64,
+    shard_count: usize,
+    every: bool,
+) bool {
     verified_containers_mu.lock();
     defer verified_containers_mu.unlock();
     for (verified_containers) |entry| {
         if (entry.valid and
             entry.total_shard_bytes == total_shard_bytes and
             entry.shard_count == shard_count and
+            entry.every == every and
             std.mem.eql(u8, &entry.weights_sha256, &weights_sha256) and
+            std.mem.eql(u8, &entry.manifest_sha256, &manifest_sha256) and
             std.mem.eql(u8, &entry.shards_digest, &shards_digest))
         {
             return true;
@@ -1371,14 +1382,23 @@ fn isContainerVerified(weights_sha256: [32]u8, shards_digest: [32]u8, total_shar
     return false;
 }
 
-fn markContainerVerified(weights_sha256: [32]u8, shards_digest: [32]u8, total_shard_bytes: u64, shard_count: usize) void {
+fn markContainerVerified(
+    weights_sha256: [32]u8,
+    manifest_sha256: [32]u8,
+    shards_digest: [32]u8,
+    total_shard_bytes: u64,
+    shard_count: usize,
+    every: bool,
+) void {
     verified_containers_mu.lock();
     defer verified_containers_mu.unlock();
     for (verified_containers) |entry| {
         if (entry.valid and
             entry.total_shard_bytes == total_shard_bytes and
             entry.shard_count == shard_count and
+            entry.every == every and
             std.mem.eql(u8, &entry.weights_sha256, &weights_sha256) and
+            std.mem.eql(u8, &entry.manifest_sha256, &manifest_sha256) and
             std.mem.eql(u8, &entry.shards_digest, &shards_digest))
         {
             return;
@@ -1386,9 +1406,11 @@ fn markContainerVerified(weights_sha256: [32]u8, shards_digest: [32]u8, total_sh
     }
     verified_containers[verified_containers_next] = .{
         .weights_sha256 = weights_sha256,
+        .manifest_sha256 = manifest_sha256,
         .shards_digest = shards_digest,
         .total_shard_bytes = total_shard_bytes,
         .shard_count = shard_count,
+        .every = every,
         .valid = true,
     };
     verified_containers_next = (verified_containers_next + 1) % verified_containers.len;
@@ -2506,15 +2528,17 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
     }
 
     if (options.verify_payload) {
+        var manifest_sha256: [32]u8 = undefined;
+        Sha256.hash(raw, &manifest_sha256, .{});
         const shards_digest = computeShardsDigest(shards);
         const already_verified = options.reuse_verified and if (shards_digest) |sd|
-            isContainerVerified(pm.head.weights_sha256, sd, pm.head.total_shard_bytes, shards.len)
+            isContainerVerified(pm.head.weights_sha256, manifest_sha256, sd, pm.head.total_shard_bytes, shards.len, options.every)
         else
             false;
         if (!already_verified) {
             try verifyShardsAndEntries(gpa, shards, pm.head.shards, pm.entries, options.threads orelse defaultVerifyThreads(), why);
             if (shards_digest) |sd| {
-                markContainerVerified(pm.head.weights_sha256, sd, pm.head.total_shard_bytes, shards.len);
+                markContainerVerified(pm.head.weights_sha256, manifest_sha256, sd, pm.head.total_shard_bytes, shards.len, options.every);
             }
         }
     }
