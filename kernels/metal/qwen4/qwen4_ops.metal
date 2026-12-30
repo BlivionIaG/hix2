@@ -2566,20 +2566,18 @@ kernel void hix2_qwen4_gdn_chunk_prep_nax_32_f32(
     // waves 4..7 concurrently emit Q_eff/K_end, scale tg_k -> K_beta_g, and overwrite tg_q -> V_beta.
     if (tid < 128u) {
         const uint r0 = wave * 8u;
-        if (lane < 8u) {
-            #pragma unroll
-            for (uint i = 1u; i < 8u; ++i) {
-                if (lane < i && (r0 + i) < c_len) {
-                    float s = tg_m[(r0 + i) * 32u + (r0 + lane)];
-                    for (uint m = lane + 1u; m < i; ++m) {
-                        s = fma(tg_m[(r0 + i) * 32u + (r0 + m)], tg_t[(r0 + m) * 32u + (r0 + lane)], s);
-                    }
-                    const float tv = -s;
-                    tg_t[(r0 + i) * 32u + (r0 + lane)] = tv;
-                    tg_p[(r0 + i) * 32u + (r0 + lane)] = half(tv);
+        #pragma unroll
+        for (uint i = 1u; i < 8u; ++i) {
+            if (lane < i && (r0 + i) < c_len) {
+                float s = tg_m[(r0 + i) * 32u + (r0 + lane)];
+                for (uint m = lane + 1u; m < i; ++m) {
+                    s = fma(tg_m[(r0 + i) * 32u + (r0 + m)], tg_t[(r0 + m) * 32u + (r0 + lane)], s);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                const float tv = -s;
+                tg_t[(r0 + i) * 32u + (r0 + lane)] = tv;
+                tg_p[(r0 + i) * 32u + (r0 + lane)] = half(tv);
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     } else {
         for (uint t = wave - 4u; t < 32u; t += 4u) {
@@ -2622,6 +2620,7 @@ kernel void hix2_qwen4_gdn_chunk_prep_nax_32_f32(
         for (uint k = 0u; k < 8u; ++k) {
             if (k >= lc) z = fma(tg_m[(r0 + lr) * 32u + (c0 + k)], tg_t[(c0 + k) * 32u + (c0 + lc)], z);
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         tg_m[(r0 + lr) * 32u + (c0 + lc)] = z;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2647,6 +2646,7 @@ kernel void hix2_qwen4_gdn_chunk_prep_nax_32_f32(
         for (uint k = 0u; k < 16u; ++k) {
             if (k >= lc) z = fma(tg_m[r * 32u + k], tg_t[k * 32u + c], z);
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         tg_m[r * 32u + c] = z;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
