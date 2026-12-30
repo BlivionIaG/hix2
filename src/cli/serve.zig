@@ -3223,7 +3223,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (!offload_plan.can_fit) {
             ecfg.max_chunk = dsv41_chunk;
             const explicit_span_opt: ?usize = c.prefill_span_opt;
-            const span_enabled_mode: bool = is_fitq2 and ecfg.fitq2_stage_prefill and !has_mtp_active and (c.steer_file == null) and (c.capture_resid_dir == null);
+            const span_enabled_mode: bool = is_fitq2 and ecfg.fitq2_stage_prefill and (c.steer_file == null) and (c.capture_resid_dir == null);
             while (true) {
                 const fl_base = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec);
                 const desired_kv_floor_base = fl_base.scratch +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| (@as(u64, ecfg.max_active_seqs) * fl_base.kv);

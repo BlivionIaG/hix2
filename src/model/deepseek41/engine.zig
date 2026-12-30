@@ -2344,17 +2344,22 @@ pub const DeepSeek41Engine = struct {
             );
             const save_ckpts = (self.prompt_tail == null and self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
             const max_span_sub: usize = self.rn.spanCap();
+            // Reserve a full tail chunk for lossless DSpark window seeding when MTP is active.
+            const mtp_win_keep: usize = if (self.mtp_rt) |*mr|
+                @max(@as(usize, self.cfg.max_chunk), @as(usize, self.w.mc.sliding_window_size) +| mr.mw.block_size)
+            else
+                0;
+            const span_rem = rem -| mtp_win_keep;
             const can_span = !has_dec and
                 self.prompt_tail == null and
                 max_span_sub >= 2 and
                 self.rn.canSpanPrefill() and
-                self.mtp_rt == null and
                 self.rn.resid_capture == null and
-                rem >= @as(usize, self.cfg.max_chunk) * 2;
+                span_rem >= @as(usize, self.cfg.max_chunk) * 2;
             var chunk: usize = 0;
             var use_span = false;
             if (can_span) {
-                var span_toks = @min(rem, @as(usize, self.cfg.max_chunk) * max_span_sub);
+                var span_toks = @min(span_rem, @as(usize, self.cfg.max_chunk) * max_span_sub);
                 if (save_ckpts and rem > span_toks and span_toks >= eff_ckpt_interval) {
                     // Align end to a checkpoint boundary (never clamp back down to a single 2K chunk).
                     const aligned_end = ((sl.processed_pos + span_toks) / eff_ckpt_interval) * eff_ckpt_interval;
@@ -2419,7 +2424,9 @@ pub const DeepSeek41Engine = struct {
                 try self.rn.forwardSpanStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha)
             else
                 try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
-            if (!use_approx_prefix) {
+            if (use_span) {
+                if (self.mtp_rt != null) sl.mtp_window_valid_from = next_pos;
+            } else if (!use_approx_prefix) {
                 if (self.mtp_rt) |*mr| {
                     if (sl.mtp_kv) |*mk| {
                         var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
