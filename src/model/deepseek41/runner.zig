@@ -1945,7 +1945,7 @@ pub const Runner = struct {
             @max(@as(usize, rcfg.nax_row_chunk) * nax_k, o_tot_loc * o_grp_in_sz)
         else
             2048 * nax_k;
-        const gate_buf_bytes: usize = @max(m * tk * inter_loc, @max(@as(usize, 2), m) * sh_inter_loc) * 2;
+        const gate_buf_bytes: usize = @max(m * tk * inter_loc, m * 2 * sh_inter_loc) * 2;
         const up_buf_bytes: usize = @max(m * tk * inter_loc, m * sh_inter_loc) * 2;
         const max_pairs: usize = m * tk;
         const ne: usize = @max(@as(usize, mc.n_routed_experts), 1);
@@ -2206,7 +2206,7 @@ pub const Runner = struct {
             const need_i8_act = (w_r.quant_mode == .hi2_v6 or w_r.quant_mode == .trellismx);
             const max_k_act: usize = @max(h, @max(mc.q_lora_rank, @max(o_tot_loc, @max(inter_loc, sh_inter_loc))));
             const nax_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), @max(inter, sh_inter))));
-            const gate_buf_bytes: usize = @max(m * tk * inter_loc, @max(@as(usize, 2), m) * sh_inter_loc) * 2;
+            const gate_buf_bytes: usize = @max(m * tk * inter_loc, m * 2 * sh_inter_loc) * 2;
             const up_buf_bytes: usize = @max(m * tk * inter_loc, m * sh_inter_loc) * 2;
 
             var arena = try VramArena.init(device, dev_i, scratch_bytes, mem_kind);
