@@ -1815,6 +1815,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2_unrot128 != null) break :blk_occ 3;
                 } else {
                     if (fd0.r_total >= 65536 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
+                    if (fd0.r_total >= 8192 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
                     if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_t1_sk16 != null) break :blk_occ 2;
                     if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
                 }
