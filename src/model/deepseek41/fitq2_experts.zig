@@ -96,7 +96,7 @@ pub const CompactPlacement = struct {
 };
 
 pub fn compactResidencyEnabled() bool {
-    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "0");
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "1");
 }
 
 pub fn hotLoanSlots() u32 {
