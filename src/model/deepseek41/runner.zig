@@ -2141,6 +2141,7 @@ pub const Runner = struct {
             std.debug.print("[dsv41-profile] saveAtomicMerge({s}) failed: {s}\n", .{ ep.save_path, @errorName(err) });
             return;
         };
+        ep.profile.resetCounts();
         ep.samples_since_flush = 0;
     }
 

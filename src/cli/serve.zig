@@ -3040,8 +3040,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             return error.MissingMtpWeights;
         }
         const mem_avail = qwen4_runner.qsa_kvstream.readLinuxMemAvailableBytes();
-        const shared_host_embed = (c.tp_world > 1 and c.topo.backend != .metal and c.topo.backend != .cpu and c.device.vtable.grantHostBufferAccess != null);
-        const host_embed_total_bytes: u64 = if (shared_host_embed) fp.embed_bytes else fp.embed_bytes *| @as(u64, c.tp_world);
+        // Reserve worst-case per-rank host_embed bytes in the RAM planner: on multi-GPU KFD,
+        // tryLoadSharedHostEmbed returns null if grantHostBufferAccess fails and falls back
+        // to one host embedding allocation per rank.
+        const host_embed_total_bytes: u64 = fp.embed_bytes *| @as(u64, c.tp_world);
         const host_embed_fits = resolveDs41HostRamCheck(
             mem_avail,
             c.ram_budget_mb,

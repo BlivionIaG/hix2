@@ -45,7 +45,9 @@ pub const CheckpointIdentity = struct {
 };
 
 /// Computes a deterministic checkpoint fingerprint from `fitq_manifest.json.sha256`
-/// (preferred for FITQ2 checkpoints), falling back to SHA-256 of `config.json`.
+/// (preferred for FITQ2 checkpoints), falling back to a SHA-256 over `config.json`,
+/// optional `model.safetensors.index.json` / `fitq_manifest.json`, and sorted weight
+/// shard filenames + byte sizes (so distinct checkpoints sharing `config.json` diverge).
 pub fn computeCheckpointFingerprint(allocator: std.mem.Allocator, io: std.Io, model_path: []const u8) ![]u8 {
     const cwd = std.Io.Dir.cwd();
     const sha_path = try std.fmt.allocPrint(allocator, "{s}/fitq_manifest.json.sha256", .{model_path});
@@ -59,12 +61,60 @@ pub fn computeCheckpointFingerprint(allocator: std.mem.Allocator, io: std.Io, mo
         }
     } else |_| {}
 
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_path});
     defer allocator.free(cfg_path);
     const cfg_raw = try cwd.readFileAlloc(io, cfg_path, allocator, .limited(2 * 1024 * 1024));
     defer allocator.free(cfg_raw);
+    hasher.update("config.json\x00");
+    hasher.update(cfg_raw);
+
+    inline for ([_][]const u8{ "model.safetensors.index.json", "fitq_manifest.json" }) |meta_name| {
+        const mp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_path, meta_name });
+        defer allocator.free(mp);
+        if (cwd.readFileAlloc(io, mp, allocator, .limited(16 * 1024 * 1024))) |raw| {
+            defer allocator.free(raw);
+            hasher.update("\x00");
+            hasher.update(meta_name);
+            hasher.update("\x00");
+            hasher.update(raw);
+        } else |_| {}
+    }
+
+    var dir = cwd.openDir(io, model_path, .{ .iterate = true }) catch null;
+    if (dir) |*d| {
+        defer d.close(io);
+        const ShardInfo = struct { name: []u8, size: u64 };
+        var shards: std.ArrayList(ShardInfo) = .empty;
+        defer {
+            for (shards.items) |s| allocator.free(s.name);
+            shards.deinit(allocator);
+        }
+        var it = d.iterate();
+        while (it.next(io) catch null) |ent| {
+            if (ent.kind != .file) continue;
+            if (!std.mem.endsWith(u8, ent.name, ".safetensors") and
+                !std.mem.endsWith(u8, ent.name, ".fitq") and
+                !std.mem.endsWith(u8, ent.name, ".hix2pack")) continue;
+            const st = d.statFile(io, ent.name, .{}) catch continue;
+            try shards.append(allocator, .{ .name = try allocator.dupe(u8, ent.name), .size = st.size });
+        }
+        std.mem.sort(ShardInfo, shards.items, {}, struct {
+            fn lt(_: void, a: ShardInfo, b: ShardInfo) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lt);
+        for (shards.items) |s| {
+            hasher.update("\x00shard\x00");
+            hasher.update(s.name);
+            var sz_buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &sz_buf, s.size, .little);
+            hasher.update(&sz_buf);
+        }
+    }
+
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(cfg_raw, &digest, .{});
+    hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
     return allocator.dupe(u8, &hex);
 }
@@ -183,11 +233,26 @@ pub const ExpertProfile = struct {
         {
             return error.ExpertProfileIdentityMismatch;
         }
+        if (expected.model_id.len > 0 and self.model_id.len > 0 and
+            !std.mem.eql(u8, self.model_id, expected.model_id))
+        {
+            return error.ExpertProfileIdentityMismatch;
+        }
         if (expected.checkpoint_fingerprint.len > 0 and
             !std.mem.eql(u8, self.checkpoint_fingerprint, expected.checkpoint_fingerprint))
         {
             return error.ExpertProfileIdentityMismatch;
         }
+    }
+
+    /// Clears accumulated delta counts and token totals after a successful
+    /// `saveAtomicMerge` so subsequent periodic flushes never double-count.
+    pub fn resetCounts(self: *ExpertProfile) void {
+        @memset(self.prefill_counts, 0);
+        @memset(self.decode_counts, 0);
+        @memset(self.draft_counts, 0);
+        self.tokens = .{};
+        self.has_counts = false;
     }
 
     pub fn order(self: *const ExpertProfile) []const []const u32 {
@@ -603,7 +668,27 @@ test "ExpertProfile round-trip save, reload, merge, legacy order, and missing-fi
     try t.expectEqualSlices(u32, &.{ 1, 3, 0, 2 }, reloaded.order()[0]);
     try t.expectEqualSlices(u32, &.{ 2, 0, 1, 3 }, reloaded.order()[1]);
 
-    // Strict checkpoint identity rejects mismatched fingerprint, arch, or quant format.
+    // Repeated flush with resetCounts() must never double-count earlier samples.
+    var p_delta = try ExpertProfile.initForCheckpoint(t.allocator, id_a, 4);
+    defer p_delta.deinit();
+    p_delta.recordPhaseTokens(.decode, 3);
+    p_delta.recordSliceMapped(.decode, 0, &.{ 2, 2 }, null, 1);
+    try p_delta.saveAtomicMerge(io, prof_path);
+    p_delta.resetCounts();
+    p_delta.recordPhaseTokens(.decode, 4);
+    p_delta.recordSliceMapped(.decode, 0, &.{2}, null, 1);
+    try p_delta.saveAtomicMerge(io, prof_path);
+    p_delta.resetCounts();
+
+    var after_delta = (try ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, id_a)).?;
+    defer after_delta.deinit();
+    try t.expectEqual(@as(u64, 17), after_delta.tokens.decode);
+    try t.expectEqual(@as(u64, 3), after_delta.decode_counts[2]);
+
+    // Strict checkpoint identity rejects mismatched fingerprint, model_id, arch, or quant format.
+    var bad_model = id_a;
+    bad_model.model_id = "Different-Checkpoint-Same-Config";
+    try t.expectError(error.ExpertProfileIdentityMismatch, ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, bad_model));
     var bad_fp = id_a;
     bad_fp.checkpoint_fingerprint = "cafebabe99999999";
     try t.expectError(error.ExpertProfileIdentityMismatch, ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, bad_fp));
@@ -613,6 +698,23 @@ test "ExpertProfile round-trip save, reload, merge, legacy order, and missing-fi
     var bad_arch = id_a;
     bad_arch.arch = "qwen4";
     try t.expectError(error.ExpertProfileIdentityMismatch, ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, bad_arch));
+
+    // Fallback fingerprint binds weight shards even when config.json is identical.
+    try tmp.dir.createDirPath(io, "ckpt_a");
+    try tmp.dir.createDirPath(io, "ckpt_b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ckpt_a/config.json", .data = "{\"hidden_size\":128}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ckpt_b/config.json", .data = "{\"hidden_size\":128}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ckpt_a/model.safetensors", .data = "aaaa" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ckpt_b/model.safetensors", .data = "bbbbbbbb" });
+    const dir_a = try std.fmt.allocPrint(t.allocator, "{s}/ckpt_a", .{base_dir});
+    defer t.allocator.free(dir_a);
+    const dir_b = try std.fmt.allocPrint(t.allocator, "{s}/ckpt_b", .{base_dir});
+    defer t.allocator.free(dir_b);
+    const fp_a = try computeCheckpointFingerprint(t.allocator, io, dir_a);
+    defer t.allocator.free(fp_a);
+    const fp_b = try computeCheckpointFingerprint(t.allocator, io, dir_b);
+    defer t.allocator.free(fp_b);
+    try t.expect(!std.mem.eql(u8, fp_a, fp_b));
 
     // 4. Legacy [[u32, ...], ...] JSON order loads cleanly.
     const legacy_raw = "[[3,2,1,0],[1,0,3,2]]";
