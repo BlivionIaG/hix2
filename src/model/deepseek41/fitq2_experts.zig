@@ -158,17 +158,25 @@ test "wide FITQ2 loan reserves space across both banks" {
     try std.testing.expectEqual(@as(usize, 0), prefillBankSlots(0, 40));
 }
 
-test "DecodeStage.selectStageSlots scales to max_slots across both idle banks for multi-token batches" {
+test "DecodeStage.selectStageSlots preserves adaptive LoanCache while expanding free headroom" {
     const t = std.testing;
-    // c=1/2 (pairs <= 16) preserves the 16-slot transient budget.
+    // No LoanCache: c=1/2 stays at 16, c=4/DSpark expands up to max_slots (32) across both idle banks.
     try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlots(8, 44));
     try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlots(16, 44));
     try t.expectEqual(@as(u32, 12), DecodeStage.selectStageSlots(8, 12));
-    // c=4 (pairs=32) and DSpark k=5 (pairs=48) borrow up to max_slots (32) across both idle banks.
     try t.expectEqual(@as(u32, DecodeStage.max_slots), DecodeStage.selectStageSlots(32, 44));
     try t.expectEqual(@as(u32, DecodeStage.max_slots), DecodeStage.selectStageSlots(48, 36));
     try t.expectEqual(@as(u32, DecodeStage.max_slots), DecodeStage.selectStageSlots(48, 24));
     try t.expectEqual(@as(u32, DecodeStage.max_slots), DecodeStage.selectStageSlots(128, 50));
+
+    // With adaptive LoanCache active (e.g. wide_loan=1, 40 layers * 8 = 320 reserved, both_banks=336):
+    // never expand past free headroom (16) so all 320 adaptive LRU slots stay warm across c=4 steps.
+    try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlotsWithReserved(32, 168, 320));
+    try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlotsWithReserved(48, 168, 320));
+    // With extra headroom (e.g. 40 * 2 = 80 reserved, both_banks=108 -> 28 free slots): expand safely to 28.
+    try t.expectEqual(@as(u32, 28), DecodeStage.selectStageSlotsWithReserved(32, 54, 80));
+    // Single-token decode keeps 16-slot transient budget.
+    try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlotsWithReserved(8, 54, 80));
 }
 
 pub fn stagedTableBytes(expert_count: u32) usize {
@@ -394,20 +402,27 @@ pub const DecodeStage = struct {
     /// Number of transient staging slots to use for a decode/verify batch.
     /// Small single-token batches keep the 16-slot budget so any adaptive loan
     /// cache remains intact; multi-token batches (`c=4`, DSpark verify, `m=3..16`)
-    /// borrow up to `max_slots` (64) across both idle prefill banks so unique cold
-    /// experts are deduplicated and staged once per layer without PCIe fallback.
+    /// borrow up to `max_slots` (64) across both idle prefill banks without
+    /// overflowing `reserved` adaptive LoanCache slots.
     pub fn selectStageSlots(pairs: u32, loan_slots: usize) u32 {
+        return selectStageSlotsWithReserved(pairs, loan_slots, 0);
+    }
+
+    pub fn selectStageSlotsWithReserved(pairs: u32, loan_slots: usize, reserved_slots: usize) u32 {
         if (pairs <= default_single_slots) return @intCast(@min(default_single_slots, loan_slots));
         const both_banks = loan_slots *| 2;
+        if (reserved_slots > 0 and reserved_slots +| default_single_slots <= both_banks) {
+            return @intCast(@min(max_slots, both_banks - reserved_slots));
+        }
         return @intCast(@min(max_slots, both_banks));
     }
 
     pub fn wouldClobberLoanCache(self: DecodeStage, pairs: u32, loan_slots: usize, layer: u32) bool {
         const cache = self.loan_cache orelse return false;
         if (layer >= cache.layers) return false;
-        const stage_slots = selectStageSlots(pairs, loan_slots);
-        const n_hot = hotLoanSlots();
-        return stage_slots + cache.layers * n_hot > 2 * loan_slots and stage_slots > default_single_slots;
+        const reserved = cache.layers *| hotLoanSlots();
+        const stage_slots = selectStageSlotsWithReserved(pairs, loan_slots, reserved);
+        return stage_slots +| reserved > loan_slots *| 2 and stage_slots > default_single_slots;
     }
 
     pub fn submit(
@@ -420,6 +435,11 @@ pub const DecodeStage = struct {
         pairs: u32,
     ) !Bank {
         if (bank.cold_pages_va == 0 or pairs > max_pairs) return bank;
+        const n_hot = hotLoanSlots();
+        const reserved = if (self.loan_cache) |cache|
+            if (bank.loan_cache_layer < cache.layers) cache.layers *| n_hot else 0
+        else
+            0;
         const args: abi.Hix2Ds41Fitq2DecodeStageArgs = .{
             .routes_va = eids_va,
             .pages_va = bank.cold_pages_va,
@@ -431,10 +451,9 @@ pub const DecodeStage = struct {
             .copy_list_va = self.copy_list_va,
             .experts = bank.n_experts_local,
             .pairs = pairs,
-            .stage_slots = selectStageSlots(pairs, loan.slots),
+            .stage_slots = selectStageSlotsWithReserved(pairs, loan.slots, reserved),
             .slot_bytes = @intCast(loan.slot_bytes),
         };
-        const n_hot = hotLoanSlots();
         const use_cache = if (self.loan_cache) |cache|
             bank.loan_cache_layer < cache.layers and
                 bank.n_experts_local <= cache.tag_stride - abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS and
