@@ -1485,6 +1485,7 @@ pub const Runner = struct {
         gemv_sk4,
         gemv,
         gemv_m4,
+        gemv_m4_sk4,
         gemv_m8,
         gemm_bm16,
         gemm_bm32,
@@ -1493,8 +1494,28 @@ pub const Runner = struct {
     };
 
     pub fn selectFitq2DispatchRoute(fm: FitqMat, m_tokens: u32, cu_count: u32, has_m4_m8: bool, has_bm64_bn128: bool) Fitq2DispatchRoute {
+        return selectFitq2DispatchRouteEx(fm, m_tokens, cu_count, has_m4_m8, false, has_bm64_bn128, false);
+    }
+
+    pub fn selectFitq2DispatchRouteEx(
+        fm: FitqMat,
+        m_tokens: u32,
+        cu_count: u32,
+        has_m4_m8: bool,
+        has_m4_sk4: bool,
+        has_bm64_bn128: bool,
+        is_metal: bool,
+    ) Fitq2DispatchRoute {
         const fd = fm.desc;
         const g_r = (fd.r_total + 63) / 64;
+        if (!is_metal and m_tokens >= 2 and m_tokens <= 4 and has_m4_sk4 and fd.k_cols >= 512 and g_r >= 64) {
+            return .gemv_m4_sk4;
+        }
+        if (!is_metal and (m_tokens == 3 or m_tokens == 4) and
+            fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r < 64)
+        {
+            return .gemm_bm16;
+        }
         const use_v2_multi = has_m4_m8 and cu_count > 0 and m_tokens > 1 and m_tokens <= 8 and (g_r >= cu_count * 4);
         if (m_tokens <= 4 or use_v2_multi) {
             if (use_v2_multi) return if (m_tokens <= 4) .gemv_m4 else .gemv_m8;
@@ -1551,17 +1572,18 @@ pub const Runner = struct {
         const arch = arch_spec.specForGfxTarget(gfx_tgt);
         const cu_count = prefill_heuristics.cuCount(self.device, dev_idx);
         const fk = self.k.fitq2.forCode(fd.code);
+        const multi_fk = self.k.fitq2.forCodeM4Sk4(fd.code);
         const bn_fk = self.k.fitq2.forCodeBm64Bn128(fd.code);
-        const route = selectFitq2DispatchRoute(fm, m_tokens, cu_count, fk.has_m4_m8, bn_fk.has_bm64_bn128);
+        const route = selectFitq2DispatchRouteEx(fm, m_tokens, cu_count, fk.has_m4_m8, multi_fk.has_m4_sk4, bn_fk.has_bm64_bn128, is_metal);
         var fused_unrot = false;
 
         switch (route) {
-            .gemv_sk4, .gemv, .gemv_m4, .gemv_m8 => {
-                const use_v2_multi = (route == .gemv_m4 or route == .gemv_m8);
-                const use_sk4 = (route == .gemv_sk4);
+            .gemv_sk4, .gemv, .gemv_m4, .gemv_m4_sk4, .gemv_m8 => {
+                const use_v2_multi = (route == .gemv_m4 or route == .gemv_m4_sk4 or route == .gemv_m8);
+                const use_sk4 = (route == .gemv_sk4 or route == .gemv_m4_sk4);
                 const bpw_x16 = fitqBpwX16(true, fd.code);
                 const eff_tile_bm: u32 = if (route == .gemv_m8) 8 else 4;
-                const use_slc: u32 = if (is_metal or arch.l3_infinity_cache_mb == 0)
+                const use_slc: u32 = if (route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
                     0
                 else if (arch_spec.useSlcForMatrix(arch, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                     1
@@ -1582,6 +1604,7 @@ pub const Runner = struct {
                     .use_slc = use_slc,
                 };
                 const dv_kern = switch (route) {
+                    .gemv_m4_sk4 => multi_fk.gemv_a8_m4_cta_sk4,
                     .gemv_m4 => fk.gemv_a8_m4,
                     .gemv_m8 => fk.gemv_a8_m8,
                     .gemv_sk4 => fk.gemv_a8_cta_sk4,
@@ -3390,6 +3413,9 @@ test "Lfm3 FITQ 2.0 dispatch routing, sharing, dual-SwiGLU eligibility, and scra
     try std.testing.expect(Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_V2_PLAIN8));
     try std.testing.expect(!Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_FQ1));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm64, Runner.selectFitq2DispatchRoute(fq2_w, 64, 36, true, false));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_m4_sk4, Runner.selectFitq2DispatchRouteEx(q_proj, 4, 36, true, true, true, false));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(q_proj, 5, 36, true, true, true, false));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_sk4, Runner.selectFitq2DispatchRouteEx(q_proj, 4, 36, true, true, true, true));
 
     // Activation quant sharing and dual SwiGLU fusion eligibility.
     try std.testing.expect(Runner.canShareFitq2ActQuant(gate_proj, q_proj));
