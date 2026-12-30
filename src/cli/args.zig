@@ -801,7 +801,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         };
         if (parsed) |mode| {
             if (kv_conv_pager.isHi2Kv(mode)) {
-                try out.print("Error: --kv-cache '{s}' codec/ABI landed in HI2-KV PR 1, but runtime attention readers land in HI2-KV PR 2/3\n", .{kv});
+                try out.print("Error: --kv-cache '{s}' readers land in HI2-KV PR 2/3\n", .{kv});
                 return error.InvalidArgs;
             }
         }
@@ -1884,9 +1884,11 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
     for ([_][]const u8{ "hi2-8b", "hi2-6b", "hi2-5b", "hi2-4b", "hi4-kv" }) |kv| {
         try std.testing.expect(kv_conv_pager.isHi2Kv((try parseKvCacheMode(kv)).?));
         var c_hi2 = CliConfig{};
+        var hi2_buf: [256]u8 = undefined;
+        var hi2_dw: std.Io.Writer = .fixed(&hi2_buf);
         const argv_hi2 = [_][]const u8{ "serve", "BlivionIaG/DSv4.1", "--kv-cache", kv };
         var it_hi2 = SliceArgIter{ .items = &argv_hi2 };
-        try std.testing.expectError(error.InvalidArgs, applyArgs(&c_hi2, &it_hi2, &dw));
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c_hi2, &it_hi2, &hi2_dw));
     }
 
     // pack <dir> [out]

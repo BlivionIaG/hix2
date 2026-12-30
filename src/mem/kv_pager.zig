@@ -1535,9 +1535,9 @@ pub const rkv_oracle = struct {
         for (0..16) |p| {
             const q0: i32 = if (best_s > 0.0) @intFromFloat(@min(@max(@floor(y[2 * p] * inv), cmin), cmax)) else 0;
             const q1: i32 = if (best_s > 0.0) @intFromFloat(@min(@max(@floor(y[2 * p + 1] * inv), cmin), cmax)) else 0;
-            const u0: u32 = @bitCast(q0);
-            const u1: u32 = @bitCast(q1);
-            row[g * 16 + p] = @intCast((u0 & 15) | ((u1 & 15) << 4));
+            const u_even: u32 = @bitCast(q0);
+            const u_odd: u32 = @bitCast(q1);
+            row[g * 16 + p] = @intCast((u_even & 15) | ((u_odd & 15) << 4));
         }
         for (0..32) |l| {
             const q: i32 = if (best_s > 0.0) @intFromFloat(@min(@max(@floor(y[l] * inv), cmin), cmax)) else 0;

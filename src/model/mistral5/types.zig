@@ -611,6 +611,9 @@ pub inline fn kvDsaLayerBytesPerToken(mode: KvCacheMode, head_dim: u64, idx_dim:
     return switch (mode) {
         .fp16 => head_dim * 2 + head_dim * 2 + idx_dim * 2,
         .int8_per32 => (head_dim + (head_dim / 32) * 2) * 2 + (idx_dim + (idx_dim / 32) * 2),
+        else => kv_pager.headRecordBytesK(mode, @intCast(head_dim)) +
+            kv_pager.headRecordBytesV(mode, @intCast(head_dim)) +
+            kv_pager.mlaLatentRecordBytes(mode, @intCast(idx_dim)),
     };
 }
 
@@ -618,6 +621,7 @@ pub inline fn kvPoolBlockBytes(mode: KvCacheMode, dim: u64) u64 {
     return switch (mode) {
         .fp16 => @as(u64, KV_BLOCK_SIZE) * dim * 2,
         .int8_per32 => @as(u64, KV_BLOCK_SIZE) * (dim + (dim / 32) * 2),
+        else => @as(u64, KV_BLOCK_SIZE) * kv_pager.mlaLatentRecordBytes(mode, @intCast(dim)),
     };
 }
 
@@ -633,6 +637,7 @@ pub inline fn kvO1BlockMode(kv_mode: KvCacheMode) u32 {
     return switch (kv_mode) {
         .fp16 => kv_o1_mod.KV_MODE_FP16,
         .int8_per32 => kv_o1_mod.KV_MODE_INT8_PLANAR_SYM,
+        else => @backingInt(kv_mode),
     };
 }
 
