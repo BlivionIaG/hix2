@@ -104,10 +104,11 @@ pub const MtpSlotState = struct {
     cooldown_pending: u32 = 0,
     last_req_id: u64 = 0,
     token_alpha_ema: f64 = 0.72,
+    alpha_trials_ema: f64 = 1.0,
     initial_alpha: f64 = 0.72,
     alpha_decay: f64 = 0.85,
     min_alpha: f64 = 0.30,
-    alpha_cooldown_interval: u32 = 24,
+    alpha_cooldown_interval: u32 = 12,
     alpha_cooldown_steps: u32 = 0,
     probe_k: u32 = 2,
     verify_steps: u32 = 0,
@@ -146,6 +147,7 @@ pub const MtpSlotState = struct {
         self.prefetched_draft_toks = @splat(0);
         self.cooldown_pending = 0;
         self.token_alpha_ema = prior_alpha;
+        self.alpha_trials_ema = 1.0;
         self.alpha_cooldown_steps = 0;
         self.verify_steps = 0;
         self.depth0_bypass = false;
@@ -156,6 +158,7 @@ pub const MtpSlotState = struct {
     fn depthView(self: *MtpSlotState) mtp_core.MtpDepthState {
         return .{
             .token_alpha_ema = self.token_alpha_ema,
+            .alpha_trials_ema = self.alpha_trials_ema,
             .initial_alpha = self.initial_alpha,
             .alpha_decay = self.alpha_decay,
             .min_alpha = self.min_alpha,
@@ -172,6 +175,7 @@ pub const MtpSlotState = struct {
 
     fn applyDepthView(self: *MtpSlotState, d: mtp_core.MtpDepthState) void {
         self.token_alpha_ema = d.token_alpha_ema;
+        self.alpha_trials_ema = d.alpha_trials_ema;
         self.alpha_cooldown_steps = d.alpha_cooldown_steps;
         self.verify_steps = d.verify_steps;
         self.depth0_bypass = d.depth0_bypass;
@@ -208,6 +212,7 @@ pub const MtpSlotState = struct {
     ) u32 {
         const d: mtp_core.MtpDepthState = .{
             .token_alpha_ema = self.token_alpha_ema,
+            .alpha_trials_ema = self.alpha_trials_ema,
             .initial_alpha = self.initial_alpha,
             .alpha_decay = self.alpha_decay,
             .min_alpha = self.min_alpha,
