@@ -898,10 +898,11 @@ fn submitFitqMoeMatmul(
                     .out_f32 = 0,
                     .use_slc = fitq_slc,
                 };
+                const use_routed_t2_sk8 = rk.k.is_metal and is_v2 and use_sk4 and fd0.r_total <= 16384 and fd0.k_cols >= 512 and fk.gemv_a8_cta_sk8_t2 != null;
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
-                    .{ g_r, pairs, 1 },
+                    if (use_routed_t2_sk8) fk.gemv_a8_cta_sk8_t2.? else if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
+                    .{ if (use_routed_t2_sk8) (fd0.r_total + 31) / 32 else g_r, pairs, 1 },
                     .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
@@ -1559,28 +1560,55 @@ pub fn submitV5DenseMatmulGroupUnrot(
             }
             const fd0 = op.vh.fitq_desc0;
             const fk = if (is_v2) rk.k.fitq2.forCode(fd0.code) else rk.k.fitq.forCode(fd0.code);
+            // Only use multi-row GEMV (m4/m8, gy=1, no split-K) when N already saturates all CUs;
+            // smaller-N projections need cta_sk4 (m<=4) or bm16_splitk (m=5..8) to saturate all CUs.
+            // On Metal 4, t2_sk8 (32 rows/TG, 8-way split-K) keeps all 64 cores saturated for R<=16384
+            // (1.39-1.95x faster than t4_sk4 on 2048-8192); cta_sk4_m4/m8 handles larger R (e.g. lm_head).
+            // When rot_out==128, *_unrot128 uses a self-resetting per-slot atomic counter so all 4 t2_sk8
+            // TGs per 128-row block fuse unrot_out_128 in place with zero extra dispatch or barrier.
+            const metal_use_t2_sk8 = rk.k.is_metal and is_v2 and fd0.r_total <= 16384 and fd0.k_cols >= 512;
+            const can_metal_fused_unrot = metal_use_t2_sk8 and op.apply_unrot and fd0.rot_out == 128 and
+                (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0 and m_tokens <= 8;
+            const metal_t2_unrot_kern: ?hal.KernelDesc = if (can_metal_fused_unrot)
+                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2_unrot128 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4_unrot128 else fk.gemv_a8_cta_sk8_t2_m8_unrot128)
+            else
+                null;
+            const metal_t2_sk8_kern: ?hal.KernelDesc = metal_t2_unrot_kern orelse (if (metal_use_t2_sk8)
+                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4 else if (m_tokens <= 8) fk.gemv_a8_cta_sk8_t2_m8 else null)
+            else
+                null);
+            const metal_sk4_multi_kern: ?hal.KernelDesc = if (metal_t2_sk8_kern != null and m_tokens > 1)
+                metal_t2_sk8_kern
+            else if (rk.k.is_metal and is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8)
+                (if (m_tokens <= 4) fk.gemv_a8_cta_sk4_m4 else fk.gemv_a8_cta_sk4_m8)
+            else
+                null;
             const cbit_dm: u32 = if (fd0.code < 32) (@as(u32, 1) << @intCast(fd0.code)) else 0;
-            const multi_fk = if (is_v2 and rk.k.fitq2.has_v4_split) blk_mfk: {
+            const multi_fk = if (!rk.k.is_metal and is_v2 and rk.k.fitq2.has_v4_split) blk_mfk: {
                 if (fk.has_m4_sk4) break :blk_mfk fk;
                 if ((FITQ2_V4_LO_CODE_MASK & cbit_dm) != 0 and rk.k.fitq2.v4_lo.has_m4_sk4) break :blk_mfk rk.k.fitq2.v4_lo;
                 if ((FITQ2_V4_HI_CODE_MASK & cbit_dm) != 0 and rk.k.fitq2.v4_hi.has_m4_sk4) break :blk_mfk rk.k.fitq2.v4_hi;
                 break :blk_mfk fk;
             } else fk;
-            // Silicon-tuned FITQ 2.0 M=2..8 dense dispatch (RDNA1/2/3):
+            // Silicon-tuned HIP FITQ 2.0 M=2..8 dense dispatch (RDNA1/2/3):
             // - M=2..4 & g_r >= 64: m4_cta_sk4 (gy=1, block=256, 1x weight read, cache-resident use_slc=0).
             // - M=3..4 & 32 <= g_r < 64 (non-plain8): bm16_splitk+reduce beats gy=M cta_sk4 by 1.23-1.56x.
             // - M>=5: bm16_splitk+reduce beats m8_cta_sk4 across all R.
             // - g_r < 32 & M<=4: gy=M cta_sk4 stays fastest (tiny weights stay L2-resident).
-            const use_v2_m4_sk4 = is_v2 and m_tokens >= 2 and m_tokens <= 4 and
+            const use_v2_m4_sk4 = !rk.k.is_metal and is_v2 and m_tokens >= 2 and m_tokens <= 4 and
                 multi_fk.has_m4_sk4 and fd0.k_cols >= 512 and g_r >= 64;
-            const use_v2_bm16_small_m = is_v2 and (m_tokens == 3 or m_tokens == 4) and
+            const use_v2_bm16_small_m = !rk.k.is_metal and is_v2 and (m_tokens == 3 or m_tokens == 4) and
                 fd0.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd0.k_cols >= 512 and g_r >= 32 and g_r < 64;
-            const use_v2_multi = use_v2_m4_sk4 or
+            const use_v2_multi = (metal_sk4_multi_kern != null) or use_v2_m4_sk4 or
                 (is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= cu_count * 4));
             const use_plain8 = is_v2 and fd0.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and rk.k.fitq2.plain8_wave32 != null and
                 types.Fitq2Kernels.canUsePlain8Wave32(self.tp_world, m_tokens, fd0.k_cols, fd0.r_total, op.out_stride);
             if ((!use_v2_bm16_small_m and m_tokens <= 4) or use_v2_multi or use_plain8) {
-                const use_sk4 = if (use_v2_multi) use_v2_m4_sk4 else canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
+                const use_t2_sk8 = (metal_t2_sk8_kern != null);
+                const use_fused_t2_unrot = (metal_t2_unrot_kern != null);
+                if (use_fused_t2_unrot) fused_unrot[i] = true;
+                const use_sk4 = use_t2_sk8 or (metal_sk4_multi_kern != null) or
+                    (if (use_v2_multi) use_v2_m4_sk4 else canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols));
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const model_vram_est: u64 = @as(u64, @max(@as(u32, 1), rk.w.mc.num_hidden_layers)) * 128 * 1024 * 1024;
                 const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
@@ -1589,7 +1617,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .x_sc_va = op.x_sc_va,
                     .x_sum_va = op.x_sum_va,
                     .desc_va = op.vh.descs.va,
-                    .router_ids_va = 0,
+                    .router_ids_va = if (use_fused_t2_unrot) rk.scratch.fitq2_unrot_ctr.va + @as(u64, i) * 4096 else 0,
                     .out_va = op.out_va,
                     .m_tokens = m_tokens,
                     .out_stride = op.out_stride,
@@ -1598,7 +1626,11 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .out_f32 = @intFromBool(op.out_f32),
                     .use_slc = if (use_v2_m4_sk4) 0 else fitqUseSlcForTarget(rk.k.is_metal, fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
                 };
-                const dv_kern = if (use_plain8) rk.k.fitq2.plain8_wave32.? else if (use_v2_m4_sk4)
+                const dv_kern = if (use_plain8) rk.k.fitq2.plain8_wave32.? else if (metal_t2_sk8_kern) |tk|
+                    tk
+                else if (metal_sk4_multi_kern) |mk|
+                    mk
+                else if (use_v2_m4_sk4)
                     multi_fk.gemv_a8_m4_cta_sk4
                 else if (use_v2_multi)
                     (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
@@ -1606,11 +1638,12 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     fk.gemv_a8_cta_sk4
                 else
                     fk.gemv_a8;
+                const dv_gx: u32 = if (use_plain8 or use_t2_sk8) (fd0.r_total + 31) / 32 else g_r;
                 const dv_gy: u32 = if (use_plain8) (m_tokens + 3) / 4 else if (use_v2_multi) 1 else m_tokens;
                 try self.device.submitKernelEx(
                     rk.q,
                     dv_kern,
-                    .{ if (use_plain8) fd0.r_total / 32 else g_r, dv_gy, 1 },
+                    .{ dv_gx, dv_gy, 1 },
                     .{ if (use_plain8) @as(u32, 128) else if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&dv_args),

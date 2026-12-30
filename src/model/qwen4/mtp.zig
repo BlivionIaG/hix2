@@ -3340,7 +3340,7 @@ pub const MtpRuntime = struct {
     /// (the verify output layout) and returning the next draft token in `out_tok`.
     /// Falls back (`false`) when the mega path is unavailable or inputs are not
     /// contiguous in `rk.scratch.s`.
-    fn invalidatePrefetchedDraft(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
+    pub fn invalidatePrefetchedDraft(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
         if (sl_idx >= self.slots.len) return;
         const ms = &self.slots[sl_idx];
         const cnt = ms.prefetched_draft_count;
@@ -3377,7 +3377,7 @@ pub const MtpRuntime = struct {
 
     /// Fuses post-verify token advance (`tokens.len` rows in `rk.scratch.s`) and
     /// `next_k - 1` chained greedy draft steps into a single `pad = 2` persistent launch.
-    fn mtpAdvanceAndDraftMega(
+    pub fn mtpAdvanceAndDraftMega(
         self: *MtpRuntime,
         engine: anytype,
         sl_idx: usize,
@@ -3464,7 +3464,7 @@ pub const MtpRuntime = struct {
         return true;
     }
 
-    fn mtpAdvanceTokensMega(
+    pub fn mtpAdvanceTokensMega(
         self: *MtpRuntime,
         engine: anytype,
         sl_idx: usize,
@@ -4718,6 +4718,13 @@ pub const MtpRuntime = struct {
     ) !bool {
         const MAX_BATCH_SPEC: usize = 64;
         if (!self.batch_spec_enabled or self.force_k0_verify or cands.len < 2 or cands.len > self.batch_work.len or cands.len > MAX_BATCH_SPEC) {
+            return false;
+        }
+        // On Metal FITQ 2.0, batched AR (239.6 agg) beats c>=3 MTP verify (176.9 agg) because
+        // M = B*(K+1) > 8 spills out of dense t2_sk8 GEMV onto tiled GEMM.
+        if (cands.len >= 3 and engine.rankAt(0).k.is_metal and
+            engine.w.mc.quant_format == .fitq and engine.w.mc.quant_version == 2)
+        {
             return false;
         }
         try self.drainAsyncPrefill(engine);
