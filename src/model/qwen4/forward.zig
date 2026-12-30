@@ -4153,11 +4153,12 @@ pub fn submitRoutedMoeWave(
                     lw.moe.w2.fitq_desc0.r_total >= 128 and (H & 3) == 0;
                 const can_w2_noat128 = can_w2_unrot_common and use_grouped and m_tokens <= 8 and
                     w2_noat128_k != null and lw.moe.w2.fitq_desc0.k_cols <= 2048;
+                const w2_ctr_cap: usize = @min(rk.scratch.fitq2_unrot_ctr.size, types.fitq2_af32_acc_offset);
                 const can_w2_grp_unrot = can_w2_unrot_common and use_grouped and m_tokens <= 8 and
-                    (can_w2_noat128 or (w2_grp_unrot_k != null and rk.scratch.fitq2_unrot_ctr.size >= w2_ctr_off + w2_grp_ctr_need));
+                    (can_w2_noat128 or (w2_grp_unrot_k != null and w2_ctr_cap >= w2_ctr_off + w2_grp_ctr_need));
                 const can_w2_sk4_unrot = can_w2_unrot_common and !use_grouped and
                     w2_sk4_k != null and
-                    rk.scratch.fitq2_unrot_ctr.size >= w2_ctr_off + w2_ctr_need;
+                    w2_ctr_cap >= w2_ctr_off + w2_ctr_need;
                 if (can_w2_grp_unrot) {
                     const FitqGemvA8GroupedUnrotArgs = extern struct {
                         base: abi.Hix2FitqGemvA8GroupedArgs,

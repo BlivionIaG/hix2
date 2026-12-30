@@ -3977,10 +3977,11 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
         }
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
     device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(args.cta_info_va);
     if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         const uint32_t old = atomic_fetch_add_explicit(&ctr[b32], 1u, memory_order_relaxed);
         const bool is_last = (old + 1u == sk);
         if (is_last) atomic_store_explicit(&ctr[b32], 0u, memory_order_relaxed);
