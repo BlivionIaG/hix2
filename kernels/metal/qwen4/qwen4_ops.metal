@@ -2172,7 +2172,7 @@ kernel void hix2_qwen4_hc_down_nax_64x128_i8(
     const uint n0 = bg.y * 128u;
     if (m0 >= a.m_tokens || n0 >= a.n_rows || a.m_tokens < 64u) return;
     const uint m_base = (m0 + 64u <= a.m_tokens) ? m0 : (a.m_tokens - 64u);
-    using G = hix2_metal::KirMetalNaxTileSpec<64, 128, 128, 8, int8_t, int8_t, int32_t, false, true, false, 1, 0>;
+    using G = hix2_metal::KirMetalNaxTileSpec<64, 128, 128, 8, int8_t, int8_t, int32_t, false, true, true, 1, 0>;
     typename G::op_type op;
     auto cT = op.template get_destination_cooperative_tensor<typename G::tg_tensor_a, typename G::tg_tensor_b, int32_t>();
     #pragma unroll
@@ -2230,7 +2230,7 @@ kernel void hix2_qwen4_hc_up_gate_mix_nax_64x128_i8(
     const uint R = a.r_hc;
     if (m0 >= a.m_tokens || n0 >= H || a.m_tokens < 64u) return;
     const uint m_base = (m0 + 64u <= a.m_tokens) ? m0 : (a.m_tokens - 64u);
-    using G = hix2_metal::KirMetalNaxTileSpec<64, 128, 128, 8, int8_t, int8_t, int32_t, false, true, false, 1, 0>;
+    using G = hix2_metal::KirMetalNaxTileSpec<64, 128, 128, 8, int8_t, int8_t, int32_t, false, true, true, 1, 0>;
     typename G::op_type op;
     auto cT = op.template get_destination_cooperative_tensor<typename G::tg_tensor_a, typename G::tg_tensor_b, int32_t>();
     using DevT = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
