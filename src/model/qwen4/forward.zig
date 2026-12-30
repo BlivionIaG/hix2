@@ -8223,7 +8223,7 @@ pub fn submitLayerQsa(
 
             const can_split = (!rk.k.is_metal or (rk.k.qsa_attn_split.symbol_ptr != 0 and rk.k.qsa_attn_reduce.symbol_ptr != 0)) and
                 (bi < split_offs.len and split_tok_cursor + pad_len_i <= self.max_split_toks) and
-                ((pad_len_i <= 4 and span_i >= 128) or
+                ((pad_len_i <= (if (rk.k.is_metal) @as(u32, 8) else @as(u32, 4)) and span_i >= 128) or
                     (len_i > 4 and graph_cap == null and prefill_heuristics.computeAttnSplits(
                         cu_count,
                         len_i,
