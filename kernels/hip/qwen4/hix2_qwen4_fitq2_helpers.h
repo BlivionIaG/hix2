@@ -242,9 +242,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
             }
             constexpr bool kSpecLowVgpr =
                 (CodeId == HIX2_FITQ_CODE_FQ3P5) ||
-                (CodeId == HIX2_FITQ_CODE_FQ4) ||
-                (CodeId == HIX2_FITQ_CODE_FQ3) ||
-                (CodeId == HIX2_FITQ_CODE_FQ5P5);
+                (CodeId == HIX2_FITQ_CODE_FQ4);
             constexpr uint32_t kBatch = (MaxM <= 6u)
                 ? (kSpecLowVgpr ? MaxM : (IdentityRows ? 2u : 4u))
                 : (IdentityRows ? 1u : 2u);
@@ -470,37 +468,6 @@ __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
     }
 }
 
-// Out-of-line wrapper for specialized FITQ 2.0 MoE codecs (FQ3P5/FQ4/FQ3 = 90.9% of Qwen4 MoE).
-// Keeps caller SGPR/VGPR pressure and I-cache footprint compact while letting the inner loop
-// use kBatch=MaxM inside its own low-pressure register frame.
-template <uint32_t CodeId, uint32_t MaxM, bool IdentityRows = false, uint32_t OutAccStride = 1u>
-__device__ __attribute__((noinline)) void qwen4_fitq2_gemm_wave_accum_m_spec_ni(
-    G_CPTR(Hix2FitqDesc) desc,
-    uint32_t code,
-    uint32_t rt,
-    uint32_t half,
-    uint32_t m_act,
-    uint64_t xrp,
-    uint64_t orp,
-    uint64_t x_i8_va,
-    uint64_t x_sc_va,
-    uint64_t out_va,
-    uint32_t out_stride,
-    uint64_t out_off,
-    bool out_f32,
-    uint32_t lane,
-    const uint4* __restrict__ lds_xi,
-    uint32_t lds_row_u4,
-    uint32_t sk_part,
-    uint32_t s_splits,
-    float* out_acc,
-    const uint8_t* __restrict__ lds_row_map) {
-    qwen4_fitq2_gemm_wave_accum_m<CodeId, MaxM, IdentityRows, OutAccStride>(
-        desc, code, rt, half, m_act, xrp, orp, x_i8_va, x_sc_va,
-        out_va, out_stride, out_off, out_f32, lane,
-        lds_xi, lds_row_u4, sk_part, s_splits, out_acc, lds_row_map);
-}
-
 template <uint32_t MaxM, bool IdentityRows = false, typename Fn>
 __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
     uint32_t tot_tasks,
@@ -529,9 +496,8 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
             qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
         } else if (code == HIX2_FITQ_CODE_FQ5P5) {
-            qwen4_fitq2_gemm_wave_accum_m_spec_ni<HIX2_FITQ_CODE_FQ5P5, MaxM, IdentityRows>(
-                desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
-                nullptr, 0u, 0u, 1u, nullptr, nullptr);
+            qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ5P5, MaxM, IdentityRows>(
+                desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
         } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
             qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
@@ -595,7 +561,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                         nullptr, 0u, sk_part, s_splits, my_acc, nullptr);
                 } else if (code == HIX2_FITQ_CODE_FQ5P5) {
-                    qwen4_fitq2_gemm_wave_accum_m_spec_ni<HIX2_FITQ_CODE_FQ5P5, MaxM, IdentityRows, 32u>(
+                    qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ5P5, MaxM, IdentityRows, 32u>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                         nullptr, 0u, sk_part, s_splits, my_acc, nullptr);
                 } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
