@@ -1663,7 +1663,7 @@ static inline void fitq2_gemv_a8_multi_dense_impl(
     }
 }
 
-template <uint32_t CodeId, uint32_t CtaSk, uint32_t MMax>
+template <uint32_t CodeId, uint32_t CtaSk, uint32_t MMax, uint32_t TilesPerTg = 4u>
 static inline void fitq2_gemv_a8_grouped_impl(
     constant Hix2FitqGemvA8GroupedArgs& args,
     uint32_t rt,
@@ -1681,7 +1681,9 @@ static inline void fitq2_gemv_a8_grouped_impl(
     device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.desc_va) + eid;
     const uint32_t code = desc->code;
     if (!fitq2_matches_code<CodeId>(code)) return;
-    if (rt >= ((desc->r_total + 63u) >> 6)) return;
+    constexpr uint32_t RowsPerTg = TilesPerTg * 16u;
+    constexpr uint32_t WhCount = TilesPerTg / 2u;
+    if (rt >= ((desc->r_total + RowsPerTg - 1u) / RowsPerTg)) return;
     const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
 
     constexpr uint32_t MChunk = MMax;
@@ -1693,11 +1695,11 @@ static inline void fitq2_gemv_a8_grouped_impl(
 
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t whalf = wave & 1u;
-    const uint32_t sk_part = (CtaSk > 1u) ? (wave >> 1) : 0u;
+    const uint32_t whalf = (WhCount == 1u) ? 0u : (wave & 1u);
+    const uint32_t sk_part = (CtaSk > 1u) ? (wave / WhCount) : 0u;
     const uint32_t half_base = lane & 16u;
     const uint32_t r = lane & 15u;
-    const uint32_t tile_r = rt * 4u + whalf * 2u + (lane >> 4);
+    const uint32_t tile_r = rt * TilesPerTg + whalf * 2u + (lane >> 4);
     const uint32_t col = tile_r * 16u + r;
     const uint32_t n_rt_16 = desc->r_total >> 4;
     const bool tile_valid = (tile_r < n_rt_16);
@@ -1770,7 +1772,7 @@ static inline void fitq2_gemv_a8_grouped_impl(
             if (sk_part > 0u) {
                 #pragma unroll
                 for (uint32_t m = 0u; m < MChunk; ++m) {
-                    if (m < c_cnt) tg_red[((m * (CtaSk - 1u) + (sk_part - 1u)) * 2u + whalf) * 32u + lane] = acc_f32[m];
+                    if (m < c_cnt) tg_red[((m * (CtaSk - 1u) + (sk_part - 1u)) * WhCount + whalf) * 32u + lane] = acc_f32[m];
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1782,7 +1784,7 @@ static inline void fitq2_gemv_a8_grouped_impl(
                         float tot = acc_f32[m];
                         #pragma unroll
                         for (uint32_t s = 0u; s < CtaSk - 1u; ++s) {
-                            tot += tg_red[((m * (CtaSk - 1u) + s) * 2u + whalf) * 32u + lane];
+                            tot += tg_red[((m * (CtaSk - 1u) + s) * WhCount + whalf) * 32u + lane];
                         }
                         fitq2_store_elem(args.out_va, uint64_t(op) * args.out_stride + col, args.out_f32, tot * s_row);
                     }
@@ -2722,6 +2724,13 @@ kernel void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_grouped( \
     threadgroup float tg_red[8u * 3u * 2u * 32u]; \
     fitq2_gemv_a8_grouped_impl<CODE_ID, 4u, 8u>(args, tg_id.x, tg_id.y, tid, tg_red); \
 } \
+kernel void hix2_fitq2_##NAME##_gemv_a8_cta_sk8_t2_grouped( \
+    constant Hix2FitqGemvA8GroupedArgs& args [[buffer(0)]], \
+    uint3 tg_id [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup float tg_red[8u * 7u * 32u]; \
+    fitq2_gemv_a8_grouped_impl<CODE_ID, 8u, 8u, 2u>(args, tg_id.x, tg_id.y, tid, tg_red); \
+} \
 kernel void hix2_fitq2_##NAME##_gemm_a8( \
     constant Hix2FitqGemmA8Args& args [[buffer(0)]], \
     uint3 tg_id [[threadgroup_position_in_grid]], \
@@ -2802,6 +2811,13 @@ kernel void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_grouped_m4( \
     uint tid [[thread_index_in_threadgroup]]) { \
     threadgroup float tg_red[4u * 3u * 2u * 32u]; \
     fitq2_gemv_a8_grouped_impl<CODE_ID, 4u, 4u>(args, tg_id.x, tg_id.y, tid, tg_red); \
+} \
+kernel void hix2_fitq2_##NAME##_gemv_a8_cta_sk8_t2_grouped_m4( \
+    constant Hix2FitqGemvA8GroupedArgs& args [[buffer(0)]], \
+    uint3 tg_id [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup float tg_red[4u * 7u * 32u]; \
+    fitq2_gemv_a8_grouped_impl<CODE_ID, 8u, 4u, 2u>(args, tg_id.x, tg_id.y, tid, tg_red); \
 }
 
 #define HIX2_FITQ2_METAL_DEF_BM64_BN128(NAME, CODE_ID) \

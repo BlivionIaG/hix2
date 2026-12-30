@@ -898,10 +898,11 @@ fn submitFitqMoeMatmul(
                     .out_f32 = 0,
                     .use_slc = fitq_slc,
                 };
+                const use_routed_t2_sk8 = rk.k.is_metal and is_v2 and use_sk4 and fd0.r_total <= 16384 and fd0.k_cols >= 512 and fk.gemv_a8_cta_sk8_t2 != null;
                 try self.device.submitKernelEx(
                     rk.q,
-                    if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
-                    .{ g_r, pairs, 1 },
+                    if (use_routed_t2_sk8) fk.gemv_a8_cta_sk8_t2.? else if (use_sk4) fk.gemv_a8_cta_sk4 else fk.gemv_a8,
+                    .{ if (use_routed_t2_sk8) (fd0.r_total + 31) / 32 else g_r, pairs, 1 },
                     .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
@@ -929,12 +930,16 @@ fn submitFitqMoeMatmul(
                         continue;
                     }
                 }
-                const gk = fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
+                const grp_t2_sk8: ?hal.KernelDesc = if (rk.k.is_metal and is_v2 and use_sk4 and fd0.r_total <= 16384 and fd0.k_cols >= 512)
+                    (if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_grouped_m4 else fk.gemv_a8_cta_sk8_t2_grouped)
+                else
+                    null;
+                const gk = grp_t2_sk8 orelse fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
                 std.debug.assert(gk.symbol_ptr != 0);
                 try self.device.submitKernelEx(
                     rk.q,
                     gk,
-                    .{ g_r, pairs, 1 },
+                    .{ if (grp_t2_sk8 != null) (fd0.r_total + 31) / 32 else g_r, pairs, 1 },
                     .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
