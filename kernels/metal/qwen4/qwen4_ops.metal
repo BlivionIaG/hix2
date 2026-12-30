@@ -5079,25 +5079,23 @@ static inline float hix2_mtp_silu(float x) {
     return x / (1.0f + exp2(-x * HIX2_LOG2E));
 }
 
+static inline float4 hix2_mtp_dot_w8_h4s8_f4(uint4 wv, half4 x0, half4 x1, half4 x2, half4 x3, float4 acc) {
+    half4 p = fma(x0, half4(as_type<char4>(wv.x ^ 0x80808080u)), half4(0.0h));
+    p = fma(x1, half4(as_type<char4>(wv.y ^ 0x80808080u)), p);
+    p = fma(x2, half4(as_type<char4>(wv.z ^ 0x80808080u)), p);
+    p = fma(x3, half4(as_type<char4>(wv.w ^ 0x80808080u)), p);
+    return acc + float4(p);
+}
+
 static inline float hix2_mtp_dot_w8_u4_x2(uint4 wv, uint4 xa, uint4 xb, float acc) {
-    const uint32_t ww[4] = { wv.x, wv.y, wv.z, wv.w };
-    const uint32_t xw[8] = { xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w };
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t wb = ww[i];
-        float x0, x1, x2, x3;
-        hix2_unpack_h2_word(xw[i * 2 + 0], x0, x1);
-        hix2_unpack_h2_word(xw[i * 2 + 1], x2, x3);
-        const float w0 = float(int((wb >> 0) & 0xFFu) - 128);
-        const float w1 = float(int((wb >> 8) & 0xFFu) - 128);
-        const float w2 = float(int((wb >> 16) & 0xFFu) - 128);
-        const float w3 = float(int((wb >> 24) & 0xFFu) - 128);
-        acc = fma(x0, w0, acc);
-        acc = fma(x1, w1, acc);
-        acc = fma(x2, w2, acc);
-        acc = fma(x3, w3, acc);
-    }
-    return acc;
+    const float4 d = hix2_mtp_dot_w8_h4s8_f4(
+        wv,
+        as_type<half4>(xa.xy),
+        as_type<half4>(xa.zw),
+        as_type<half4>(xb.xy),
+        as_type<half4>(xb.zw),
+        float4(0.0f));
+    return acc + ((d.x + d.y) + (d.z + d.w));
 }
 
 static inline void hix2_mtp_dec_u8_u4_f16x8(uint4 wv, thread uint32_t (&d)[8]) {
@@ -5368,6 +5366,61 @@ static inline void mtp_dense_w8_small_m_impl(
         const uint n_v4_w = K >> 4;
         const device uint4* wg4 = reinterpret_cast<const device uint4*>(wg_row);
         const device uint4* wu4 = IsSwiglu ? reinterpret_cast<const device uint4*>(wu_row) : nullptr;
+        if (n_m == 1u) {
+            const device uint4* x4 = reinterpret_cast<const device uint4*>(x_base);
+            float4 ag4 = float4(0.0f), au4 = float4(0.0f);
+            for (uint kw = lane; kw < n_v4_w; kw += 32u) {
+                const uint4 xa = x4[kw * 2u + 0u];
+                const uint4 xb = x4[kw * 2u + 1u];
+                const half4 x0 = as_type<half4>(xa.xy), x1 = as_type<half4>(xa.zw);
+                const half4 x2 = as_type<half4>(xb.xy), x3 = as_type<half4>(xb.zw);
+                ag4 = hix2_mtp_dot_w8_h4s8_f4(wg4[kw], x0, x1, x2, x3, ag4);
+                if (IsSwiglu) {
+                    au4 = hix2_mtp_dot_w8_h4s8_f4(wu4[kw], x0, x1, x2, x3, au4);
+                }
+            }
+            const float sg = simd_sum((ag4.x + ag4.y) + (ag4.z + ag4.w)) * sc_g;
+            const float su = IsSwiglu ? (simd_sum((au4.x + au4.y) + (au4.z + au4.w)) * sc_u) : 0.0f;
+            if (lane == 0u) {
+                out_base[uint64_t(m_base) * n_rows + row] = IsSwiglu
+                    ? hix2_f2h_bits(hix2_mtp_silu(sg) * su)
+                    : hix2_f2h_bits(sg);
+            }
+            return;
+        }
+        if (n_m == 4u) {
+            float4 ag4[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+            float4 au4[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+            for (uint kw = lane; kw < n_v4_w; kw += 32u) {
+                const uint4 gv = wg4[kw];
+                const uint4 uv = IsSwiglu ? wu4[kw] : uint4(0u);
+                #pragma unroll
+                for (uint b = 0u; b < 4u; ++b) {
+                    const device uint4* x4 = reinterpret_cast<const device uint4*>(x_base + uint64_t(b) * K);
+                    const uint4 xa = x4[kw * 2u + 0u];
+                    const uint4 xb = x4[kw * 2u + 1u];
+                    const half4 x0 = as_type<half4>(xa.xy), x1 = as_type<half4>(xa.zw);
+                    const half4 x2 = as_type<half4>(xb.xy), x3 = as_type<half4>(xb.zw);
+                    ag4[b] = hix2_mtp_dot_w8_h4s8_f4(gv, x0, x1, x2, x3, ag4[b]);
+                    if (IsSwiglu) {
+                        au4[b] = hix2_mtp_dot_w8_h4s8_f4(uv, x0, x1, x2, x3, au4[b]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) {
+                const float sg = simd_sum((ag4[b].x + ag4[b].y) + (ag4[b].z + ag4[b].w)) * sc_g;
+                const float su = IsSwiglu ? (simd_sum((au4[b].x + au4[b].y) + (au4[b].z + au4[b].w)) * sc_u) : 0.0f;
+                if (lane == 0u) {
+                    out_base[uint64_t(m_base + b) * n_rows + row] = IsSwiglu
+                        ? hix2_f2h_bits(hix2_mtp_silu(sg) * su)
+                        : hix2_f2h_bits(sg);
+                }
+            }
+            return;
+        }
+        float4 ag4[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+        float4 au4[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
         for (uint kw = lane; kw < n_v4_w; kw += 32u) {
             const uint4 gv = wg4[kw];
             const uint4 uv = IsSwiglu ? wu4[kw] : uint4(0u);
@@ -5375,12 +5428,24 @@ static inline void mtp_dense_w8_small_m_impl(
                 const device uint4* x4 = reinterpret_cast<const device uint4*>(x_base + uint64_t(b) * K);
                 const uint4 xa = x4[kw * 2u + 0u];
                 const uint4 xb = x4[kw * 2u + 1u];
-                acc_g[b] = hix2_mtp_dot_w8_u4_x2(gv, xa, xb, acc_g[b]);
+                const half4 x0 = as_type<half4>(xa.xy), x1 = as_type<half4>(xa.zw);
+                const half4 x2 = as_type<half4>(xb.xy), x3 = as_type<half4>(xb.zw);
+                ag4[b] = hix2_mtp_dot_w8_h4s8_f4(gv, x0, x1, x2, x3, ag4[b]);
                 if (IsSwiglu) {
-                    acc_u[b] = hix2_mtp_dot_w8_u4_x2(uv, xa, xb, acc_u[b]);
+                    au4[b] = hix2_mtp_dot_w8_h4s8_f4(uv, x0, x1, x2, x3, au4[b]);
                 }
             }
         }
+        for (uint b = 0u; b < n_m; ++b) {
+            const float sg = simd_sum((ag4[b].x + ag4[b].y) + (ag4[b].z + ag4[b].w)) * sc_g;
+            const float su = IsSwiglu ? (simd_sum((au4[b].x + au4[b].y) + (au4[b].z + au4[b].w)) * sc_u) : 0.0f;
+            if (lane == 0u) {
+                out_base[uint64_t(m_base + b) * n_rows + row] = IsSwiglu
+                    ? hix2_f2h_bits(hix2_mtp_silu(sg) * su)
+                    : hix2_f2h_bits(sg);
+            }
+        }
+        return;
     } else {
         for (uint k = lane; k < K; k += 32u) {
             const float wg = float(int(wg_row[k]) - 128);
@@ -5601,6 +5666,80 @@ kernel void hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16(
     }
 }
 
+kernel void hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16_r2w4(
+    constant Hix2Qwen4MtpMoeGateUpW8Args& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint pair = bg.y;
+    if (pair >= args.m_tokens * args.top_k) return;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint row0 = bg.x * 8u + wave * 2u;
+    if (row0 >= args.inter_size) return;
+
+    const bool has_r1 = (row0 + 1u < args.inter_size);
+    const uint tok = pair / args.top_k;
+    const uint eid = reinterpret_cast<const device uint32_t*>(args.router_ids_va)[pair];
+    const uint64_t H = args.hidden_size;
+    const uint64_t inter = args.inter_size;
+    const device uint16_t* x_row = reinterpret_cast<const device uint16_t*>(args.x_va) + uint64_t(tok) * H;
+    const device uint8_t* wbase = reinterpret_cast<const device uint8_t*>(args.w13_u8_va) + uint64_t(eid) * (2ull * inter) * H;
+    const bool vec_ok = ((args.hidden_size & 15u) == 0u) &&
+        (((args.x_va | uint64_t(wbase)) & 15ull) == 0ull);
+    float sg0 = 0.0f, su0 = 0.0f, sg1 = 0.0f, su1 = 0.0f;
+    if (vec_ok) {
+        const device uint4* x4 = reinterpret_cast<const device uint4*>(x_row);
+        const device uint4* wg0 = reinterpret_cast<const device uint4*>(wbase + uint64_t(row0) * H);
+        const device uint4* wu0 = reinterpret_cast<const device uint4*>(wbase + uint64_t(inter + row0) * H);
+        const device uint4* wg1 = has_r1 ? reinterpret_cast<const device uint4*>(wbase + uint64_t(row0 + 1u) * H) : wg0;
+        const device uint4* wu1 = has_r1 ? reinterpret_cast<const device uint4*>(wbase + uint64_t(inter + row0 + 1u) * H) : wu0;
+        float4 ag0 = float4(0.0f), au0 = float4(0.0f), ag1 = float4(0.0f), au1 = float4(0.0f);
+        const uint n_v4_w = args.hidden_size >> 4;
+        for (uint kw = lane; kw < n_v4_w; kw += 32u) {
+            const uint4 xa = x4[kw * 2u + 0u];
+            const uint4 xb = x4[kw * 2u + 1u];
+            const half4 x0 = as_type<half4>(xa.xy), x1 = as_type<half4>(xa.zw);
+            const half4 x2 = as_type<half4>(xb.xy), x3 = as_type<half4>(xb.zw);
+            ag0 = hix2_mtp_dot_w8_h4s8_f4(wg0[kw], x0, x1, x2, x3, ag0);
+            au0 = hix2_mtp_dot_w8_h4s8_f4(wu0[kw], x0, x1, x2, x3, au0);
+            if (has_r1) {
+                ag1 = hix2_mtp_dot_w8_h4s8_f4(wg1[kw], x0, x1, x2, x3, ag1);
+                au1 = hix2_mtp_dot_w8_h4s8_f4(wu1[kw], x0, x1, x2, x3, au1);
+            }
+        }
+        sg0 = simd_sum((ag0.x + ag0.y) + (ag0.z + ag0.w));
+        su0 = simd_sum((au0.x + au0.y) + (au0.z + au0.w));
+        if (has_r1) {
+            sg1 = simd_sum((ag1.x + ag1.y) + (ag1.z + ag1.w));
+            su1 = simd_sum((au1.x + au1.y) + (au1.z + au1.w));
+        }
+    } else {
+        for (uint k = lane; k < args.hidden_size; k += 32u) {
+            const float xv = float(as_type<half>(x_row[k]));
+            sg0 = fma(xv, float(int(wbase[uint64_t(row0) * H + k]) - 128), sg0);
+            su0 = fma(xv, float(int(wbase[uint64_t(inter + row0) * H + k]) - 128), su0);
+            if (has_r1) {
+                sg1 = fma(xv, float(int(wbase[uint64_t(row0 + 1u) * H + k]) - 128), sg1);
+                su1 = fma(xv, float(int(wbase[uint64_t(inter + row0 + 1u) * H + k]) - 128), su1);
+            }
+        }
+        sg0 = simd_sum(sg0);
+        su0 = simd_sum(su0);
+        if (has_r1) {
+            sg1 = simd_sum(sg1);
+            su1 = simd_sum(su1);
+        }
+    }
+    if (lane == 0u) {
+        const device float* sc_base = reinterpret_cast<const device float*>(args.w13_scale_va) + uint64_t(eid) * (2ull * inter);
+        device uint16_t* outp = reinterpret_cast<device uint16_t*>(args.out_va) + uint64_t(pair) * inter;
+        outp[row0] = hix2_f2h_bits(hix2_mtp_silu(sg0 * sc_base[row0]) * (su0 * sc_base[inter + row0]));
+        if (has_r1) {
+            outp[row0 + 1u] = hix2_f2h_bits(hix2_mtp_silu(sg1 * sc_base[row0 + 1u]) * (su1 * sc_base[inter + row0 + 1u]));
+        }
+    }
+}
+
 kernel void hix2_qwen4_mtp_moe_down_w8a16(
     constant Hix2Qwen4MtpMoeDownW8Args& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
@@ -5637,6 +5776,84 @@ kernel void hix2_qwen4_mtp_moe_down_w8a16(
     if (lane == 0u) {
         const float sc = reinterpret_cast<const device float*>(args.w2_scale_va)[uint64_t(eid) * H + row];
         reinterpret_cast<device uint16_t*>(args.out_va)[uint64_t(pair) * H + row] = hix2_f2h_bits(acc * sc);
+    }
+}
+
+kernel void hix2_qwen4_mtp_moe_down_w8a16_r4w4(
+    constant Hix2Qwen4MtpMoeDownW8Args& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint pair = bg.y;
+    if (pair >= args.m_tokens * args.top_k) return;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint row0 = bg.x * 16u + wave * 4u;
+    if (row0 >= args.hidden_size) return;
+
+    const uint eid = reinterpret_cast<const device uint32_t*>(args.router_ids_va)[pair];
+    const uint64_t H = args.hidden_size;
+    const uint64_t inter = args.inter_size;
+    const device uint16_t* x_row = reinterpret_cast<const device uint16_t*>(args.x_va) + uint64_t(pair) * inter;
+    const device uint8_t* wbase = reinterpret_cast<const device uint8_t*>(args.w2_u8_va) + uint64_t(eid) * H * inter;
+    const device float* sc_base = reinterpret_cast<const device float*>(args.w2_scale_va) + uint64_t(eid) * H;
+    device uint16_t* outp = reinterpret_cast<device uint16_t*>(args.out_va) + uint64_t(pair) * H;
+
+    const bool full4 = (row0 + 3u < args.hidden_size);
+    const bool vec_ok = ((args.inter_size & 15u) == 0u) &&
+        (((args.x_va | uint64_t(wbase)) & 15ull) == 0ull);
+    if (vec_ok && full4 && args.inter_size <= 512u) {
+        const device uint4* x4 = reinterpret_cast<const device uint4*>(x_row);
+        const uint n_v4_w = args.inter_size >> 4;
+        // At inter_size <= 512 and 32 lanes, each thread processes <= 1 uint4 (<= 4 elems per half4 lane),
+        // so max(|sum|) <= 4 * 127 * |x| = 508 * |x| (no FP16 overflow for |x| <= 128).
+        half4 acc[4] = { half4(0.0h), half4(0.0h), half4(0.0h), half4(0.0h) };
+        for (uint kw = lane; kw < n_v4_w; kw += 32u) {
+            const uint4 xa = x4[kw * 2u + 0u];
+            const uint4 xb = x4[kw * 2u + 1u];
+            const half4 x0 = as_type<half4>(xa.xy), x1 = as_type<half4>(xa.zw);
+            const half4 x2 = as_type<half4>(xb.xy), x3 = as_type<half4>(xb.zw);
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint4 wv = reinterpret_cast<const device uint4*>(wbase + uint64_t(row0 + r) * inter)[kw];
+                acc[r] = fma(x0, half4(as_type<char4>(wv.x ^ 0x80808080u)), acc[r]);
+                acc[r] = fma(x1, half4(as_type<char4>(wv.y ^ 0x80808080u)), acc[r]);
+                acc[r] = fma(x2, half4(as_type<char4>(wv.z ^ 0x80808080u)), acc[r]);
+                acc[r] = fma(x3, half4(as_type<char4>(wv.w ^ 0x80808080u)), acc[r]);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const float4 vf = float4(acc[r]);
+            const float s = simd_sum((vf.x + vf.y) + (vf.z + vf.w)) * sc_base[row0 + r];
+            if (lane == 0u) outp[row0 + r] = hix2_f2h_bits(s);
+        }
+        return;
+    }
+
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint row = row0 + r;
+        if (row >= args.hidden_size) break;
+        const device uint8_t* w_row = wbase + uint64_t(row) * inter;
+        float acc = 0.0f;
+        if (vec_ok) {
+            const device uint4* x4 = reinterpret_cast<const device uint4*>(x_row);
+            const device uint4* w4 = reinterpret_cast<const device uint4*>(w_row);
+            const uint n_v4_w = args.inter_size >> 4;
+            float4 a4 = float4(0.0f);
+            for (uint kw = lane; kw < n_v4_w; kw += 32u) {
+                const uint4 xa = x4[kw * 2u + 0u];
+                const uint4 xb = x4[kw * 2u + 1u];
+                a4 = hix2_mtp_dot_w8_h4s8_f4(
+                    w4[kw], as_type<half4>(xa.xy), as_type<half4>(xa.zw), as_type<half4>(xb.xy), as_type<half4>(xb.zw), a4);
+            }
+            acc = (a4.x + a4.y) + (a4.z + a4.w);
+        } else {
+            for (uint k = lane; k < args.inter_size; k += 32u) {
+                acc = fma(float(as_type<half>(x_row[k])), float(int(w_row[k]) - 128), acc);
+            }
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) outp[row] = hix2_f2h_bits(acc * sc_base[row]);
     }
 }
 

@@ -1749,7 +1749,11 @@ pub const MtpRuntime = struct {
                 .hidden_size = H,
                 .inter_size = inter_loc,
             };
-            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+            if (rk.k.is_metal and rk.k.mtp_moe_gate_up_w8a16_r2w4 != null) {
+                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16_r2w4.?, .{ (inter_loc + 7) / 8, m_eff * top_k, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+            } else {
+                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+            }
             try submitMtpDenseW8(engine, rk, rk.scratch.sh_gu.va, mw.sh_down, rk.scratch.sh_out.va, m_eff, q_par);
             const dn_args = abi.Hix2Qwen4MtpMoeDownW8Args{
                 .x_va = rk.scratch.gu.va,
@@ -1762,7 +1766,11 @@ pub const MtpRuntime = struct {
                 .hidden_size = H,
                 .inter_size = inter_loc,
             };
-            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16, .{ (H + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
+            if (rk.k.is_metal and rk.k.mtp_moe_down_w8a16_r4w4 != null) {
+                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16_r4w4.?, .{ (H + 15) / 16, m_eff * top_k, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
+            } else {
+                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16, .{ (H + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
+            }
             if (w == 1) {
                 const mhcna = abi.Hix2Qwen4MoeHcCombineNormArgs{
                     .x_va = rk.scratch.blk_in.va,
