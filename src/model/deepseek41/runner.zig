@@ -11177,7 +11177,7 @@ pub const Runner = struct {
             try self.syncAll();
         }
         if (do_span_prof and span_ts_len > 1) {
-            var sp_acc: [10]f64 = @splat(0.0);
+            var sp_acc: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
             harvestGpuPhaseSignals(self.device, self.prof_ts_sigs[0..span_ts_len], self.prof_ts_buckets[0..span_ts_len], self.prof_sys_freq, &sp_acc);
             std.debug.print(
                 "[DSV41-SPAN-PROF tokens={d} n_subs={d} pos={d}] phase_a={d:.2}ms wait_cold={d:.2}ms phase_b={d:.2}ms | sum={d:.2}ms\n",
