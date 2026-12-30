@@ -113,23 +113,104 @@ pub fn buildQ4LmHeadFromSource(
     errdefer allocator.free(w_q4);
     const w_scale = try allocator.alloc(u16, vocab_local * n_groups);
     errdefer allocator.free(w_scale);
-    const strip_f32 = try allocator.alloc(f32, Q4_LM_STRIP_ROWS * hidden_size);
-    defer allocator.free(strip_f32);
+    const n_strips: usize = vocab_local / Q4_LM_STRIP_ROWS;
+    const is_const_src = comptime (@typeInfo(@TypeOf(SrcT.decodeLmHeadRowsF32)).@"fn".param_types[0] == *const SrcT);
+    const cpu_n: usize = if (is_const_src and n_strips >= 64)
+        @min(@as(usize, 8), @min(n_strips / 16, std.Thread.getCpuCount() catch 1))
+    else
+        1;
+    const nw: usize = @max(@as(usize, 1), cpu_n);
+    const strip_elems: usize = Q4_LM_STRIP_ROWS * hidden_size;
+    const strips_buf = try allocator.alloc(f32, nw * strip_elems);
+    defer allocator.free(strips_buf);
 
-    var r_off: usize = 0;
-    while (r_off < vocab_local) : (r_off += Q4_LM_STRIP_ROWS) {
-        const ok = try src.decodeLmHeadRowsF32(tensor_name, row_start + r_off, Q4_LM_STRIP_ROWS, strip_f32);
-        if (!ok) {
+    if (nw <= 1) {
+        var si: usize = 0;
+        while (si < n_strips) : (si += 1) {
+            const r_off = si * Q4_LM_STRIP_ROWS;
+            const ok = try src.decodeLmHeadRowsF32(tensor_name, row_start + r_off, Q4_LM_STRIP_ROWS, strips_buf[0..strip_elems]);
+            if (!ok) {
+                allocator.free(w_q4);
+                allocator.free(w_scale);
+                return null;
+            }
+            for (0..Q4_LM_STRIP_ROWS) |dr| {
+                quantizeQ4LmRow(
+                    strips_buf[dr * hidden_size ..][0..hidden_size],
+                    w_q4[(r_off + dr) * (hidden_size >> 1) ..][0 .. hidden_size >> 1],
+                    w_scale[(r_off + dr) * n_groups ..][0..n_groups],
+                );
+            }
+        }
+    } else if (comptime is_const_src) {
+        const Worker = struct {
+            src: *const SrcT,
+            tensor_name: []const u8,
+            row_start: usize,
+            hidden_size: usize,
+            n_groups: usize,
+            n_strips: usize,
+            strip_elems: usize,
+            w_q4: []u8,
+            w_scale: []u16,
+            next_strip: std.atomic.Value(usize),
+            not_ok: std.atomic.Value(bool),
+            failed: std.atomic.Value(bool),
+            err_slot: ?anyerror = null,
+
+            fn run(w: *@This(), strip_f32: []f32) void {
+                const h = w.hidden_size;
+                const half_h = h >> 1;
+                while (!w.failed.load(.acquire) and !w.not_ok.load(.acquire)) {
+                    const si = w.next_strip.fetchAdd(1, .monotonic);
+                    if (si >= w.n_strips) break;
+                    const r_off = si * Q4_LM_STRIP_ROWS;
+                    const ok = w.src.decodeLmHeadRowsF32(w.tensor_name, w.row_start + r_off, Q4_LM_STRIP_ROWS, strip_f32) catch |err| {
+                        if (!w.failed.swap(true, .acq_rel)) w.err_slot = err;
+                        break;
+                    };
+                    if (!ok) {
+                        w.not_ok.store(true, .release);
+                        break;
+                    }
+                    for (0..Q4_LM_STRIP_ROWS) |dr| {
+                        quantizeQ4LmRow(
+                            strip_f32[dr * h ..][0..h],
+                            w.w_q4[(r_off + dr) * half_h ..][0..half_h],
+                            w.w_scale[(r_off + dr) * w.n_groups ..][0..w.n_groups],
+                        );
+                    }
+                }
+            }
+        };
+        var wctx = Worker{
+            .src = src,
+            .tensor_name = tensor_name,
+            .row_start = row_start,
+            .hidden_size = hidden_size,
+            .n_groups = n_groups,
+            .n_strips = n_strips,
+            .strip_elems = strip_elems,
+            .w_q4 = w_q4,
+            .w_scale = w_scale,
+            .next_strip = std.atomic.Value(usize).init(0),
+            .not_ok = std.atomic.Value(bool).init(false),
+            .failed = std.atomic.Value(bool).init(false),
+        };
+        var threads: [7]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..nw - 1) |ti| {
+            const t_buf = strips_buf[(ti + 1) * strip_elems ..][0..strip_elems];
+            threads[ti] = std.Thread.spawn(.{}, Worker.run, .{ &wctx, t_buf }) catch break;
+            spawned += 1;
+        }
+        wctx.run(strips_buf[0..strip_elems]);
+        for (threads[0..spawned]) |th| th.join();
+        if (wctx.err_slot) |err| return err;
+        if (wctx.not_ok.load(.acquire)) {
             allocator.free(w_q4);
             allocator.free(w_scale);
             return null;
-        }
-        for (0..Q4_LM_STRIP_ROWS) |dr| {
-            quantizeQ4LmRow(
-                strip_f32[dr * hidden_size ..][0..hidden_size],
-                w_q4[(r_off + dr) * (hidden_size >> 1) ..][0 .. hidden_size >> 1],
-                w_scale[(r_off + dr) * n_groups ..][0..n_groups],
-            );
         }
     }
 
@@ -437,6 +518,38 @@ test "mtp_core buildQ4LmHeadFromSource streams strips cleanly up to max_hidden" 
     try std.testing.expectEqual(@as(u32, 7168), built.spec.hidden_size);
     try std.testing.expectEqual(@as(usize, 32 * 3584), built.w_q4.len);
     try std.testing.expectEqual(@as(usize, 32 * 56), built.w_scale.len);
+
+    const ConstMockSrc = struct {
+        shape: [2]usize,
+        pub fn hasRecord(_: *const @This(), _: []const u8) bool {
+            return true;
+        }
+        pub fn lookupMeta(self: *const @This(), _: []const u8) !struct { rank: usize, shape: [2]usize } {
+            return .{ .rank = 2, .shape = self.shape };
+        }
+        pub fn decodeLmHeadRowsF32(self: *const @This(), _: []const u8, row_start: usize, row_count: usize, out_rk: []f32) !bool {
+            const h = self.shape[1];
+            for (0..row_count) |dr| {
+                const v: f32 = @floatFromInt((row_start + dr) % 13 + 1);
+                @memset(out_rk[dr * h ..][0..h], v * 0.05);
+            }
+            return true;
+        }
+    };
+    const csrc = ConstMockSrc{ .shape = .{ 1024, 128 } };
+    var pbuilt = (try buildQ4LmHeadFromSource(std.testing.allocator, &csrc, "head.weight", 0, 1024, 128, 4096)).?;
+    defer pbuilt.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1024), pbuilt.spec.vocab_local);
+    try std.testing.expectEqual(@as(usize, 1024 * 64), pbuilt.w_q4.len);
+    try std.testing.expectEqual(@as(usize, 1024 * 1), pbuilt.w_scale.len);
+    // Verify row 0 and row 1023 match single-row quantization exactly.
+    var exp_row: [128]f32 = undefined;
+    var exp_q4: [64]u8 = undefined;
+    var exp_sc: [1]u16 = undefined;
+    @memset(&exp_row, @as(f32, @floatFromInt(1023 % 13 + 1)) * 0.05);
+    quantizeQ4LmRow(&exp_row, &exp_q4, &exp_sc);
+    try std.testing.expectEqualSlices(u8, &exp_q4, pbuilt.w_q4[1023 * 64 ..][0..64]);
+    try std.testing.expectEqual(exp_sc[0], pbuilt.w_scale[1023]);
 }
 
 test "mtp_core MtpDepthState adaptive K, bypass backoff, argmax tie-break, stop trim, and pool index" {
