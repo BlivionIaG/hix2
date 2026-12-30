@@ -10406,6 +10406,10 @@ pub const Runner = struct {
                 self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
+            const ktrace_graph = self.prof_session != null;
+            var ktrace_graph_done = false;
+            if (ktrace_graph) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_graph and !ktrace_graph_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
             if (self.ranks.len == 1) {
                 try self.replaySegmentedGraphRank(&self.ranks[0], &dg.ranks[0], async_ptr);
                 if (has_async) {
@@ -10424,6 +10428,10 @@ pub const Runner = struct {
                     try self.device.waitSignal(rk.q, rk.sig_ptr, 60_000_000_000);
                 }
                 if (self.tp_group) |*tp| try tp.checkAbort();
+            }
+            if (ktrace_graph) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_graph_done = true;
             }
         } else {
             self.last_step_path = .eager;
@@ -10726,6 +10734,10 @@ pub const Runner = struct {
                 self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
+            const ktrace_vg = self.prof_session != null;
+            var ktrace_vg_done = false;
+            if (ktrace_vg) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_vg and !ktrace_vg_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
             if (self.ranks.len == 1) {
                 try self.replaySegmentedGraphRank(rk0, &dg.ranks[0], async_ptr);
                 if (has_async) {
@@ -10745,15 +10757,27 @@ pub const Runner = struct {
                 }
                 if (self.tp_group) |*tp| try tp.checkAbort();
             }
+            if (ktrace_vg) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_vg_done = true;
+            }
         } else {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
+            const ktrace_ve = self.prof_session != null;
+            var ktrace_ve_done = false;
+            if (ktrace_ve) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_ve and !ktrace_ve_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
             try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false, steer_ctx, false);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
                 try self.syncAll();
+            }
+            if (ktrace_ve) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_ve_done = true;
             }
         }
         try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_argmax), .{
