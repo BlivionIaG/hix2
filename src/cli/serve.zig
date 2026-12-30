@@ -3371,7 +3371,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                         eng_ptr.w_ranks.len,
                         eng_ptr.w.layers.len,
                         if (eng_ptr.w.engram != null) "nvme_mxfp8" else "off",
-                        if (eng_ptr.mtp_rt != null) "dspark_mxfp" else "off",
+                        if (eng_ptr.mtp_rt) |*mr| (if (mr.mw.is_fitq2) "dspark_fitq2" else "dspark_mxfp") else "off",
                         if (eng_ptr.cfg.kv_resident_tokens > 0) "ring" else if (eng_ptr.cfg.kv_i8) "i8_g32" else "f16",
                         eng_ptr.cfg.max_seq_len,
                         eng_ptr.cfg.max_chunk,
