@@ -4230,11 +4230,13 @@ static inline void fitq2_gemv_a8_t1_sk16_routed_impl(
     uint32_t tid,
     threadgroup float* tg_red) {
     if (pid >= args.m_tokens) return;
-    int32_t eid = (args.router_ids_va != 0ull)
-        ? reinterpret_cast<device const int32_t*>(args.router_ids_va)[pid]
-        : int32_t(pid);
-    if (eid < 0) return;
-    if (args.expert_mod != 0u) eid = int32_t(uint32_t(eid) % args.expert_mod);
+    int32_t eid = int32_t(pid);
+    if (args.router_ids_va != 0ull) {
+        const uint32_t raw_eid = reinterpret_cast<device const uint32_t*>(args.router_ids_va)[pid];
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+        eid = fitq2_resolve_local_eid(int32_t(raw_eid), args.expert_mod);
+        if (eid < 0) return;
+    }
     device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.desc_va) + eid;
     const uint32_t code = desc->code;
     if (!fitq2_matches_code<CodeId>(code)) return;
