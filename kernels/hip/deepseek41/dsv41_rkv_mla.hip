@@ -747,5 +747,7 @@ void hix2_ds41_sparse_mla_rkv_4b(Hix2Ds41SparseMlaRkvArgs a) {
 extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 12)
 void hix2_ds41_sparse_mla_rkv_hi4(Hix2Ds41SparseMlaRkvArgs a) {
     if (!rkv_mla_valid_geom(a.head_dim, a.rope_dim, HIX2_KV_MODE_HI4_KV)) return;
+    // UseSdot4 keeps only qp[3] live for the k_pe tail (c_dim >= 384 => only b==3 has g >= c_grp).
+    if ((a.head_dim - a.rope_dim) < 384u) return;
     rkv_sparse_mla_mqa8_impl<4u, true>(a);
 }

@@ -338,6 +338,7 @@ pub fn isMlaRkvSupported(mode: kv_pager.KvCacheMode, head_dim: u32, rope_dim: u3
     if (!isMlaRkvMode(mode)) return false;
     if (head_dim == 0 or head_dim > 512 or rope_dim >= head_dim) return false;
     const c_dim = head_dim - rope_dim;
+    if (mode == .hi4_kv and c_dim < 384) return false;
     return (c_dim & 63) == 0 and (rope_dim & 31) == 0;
 }
 
@@ -13781,6 +13782,7 @@ test "HI2-KV DSv4.1 MLA geometry guards, row strides, and 262K VRAM savings" {
     try std.testing.expect(isMlaRkvSupported(.hi2_5b, 512, 64));
     try std.testing.expect(isMlaRkvSupported(.hi2_4b, 512, 64));
     try std.testing.expect(isMlaRkvSupported(.hi4_kv, 512, 64));
+    try std.testing.expect(!isMlaRkvSupported(.hi4_kv, 512, 192));
     try std.testing.expect(!isMlaRkvSupported(.fp16, 512, 64));
     try std.testing.expect(!isMlaRkvSupported(.int8_per32, 512, 64));
     // c_dim must be multiple of 64, rope_dim multiple of 32
