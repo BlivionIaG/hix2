@@ -2103,7 +2103,9 @@ pub const DeepSeek41Engine = struct {
 
             var ckpt_d2h_ms: f64 = 0.0;
             var ckpt_d2h_bytes: usize = 0;
-            const hit_ckpt_boundary = if (has_cold_moe_sweep)
+            const hit_ckpt_boundary = if (eff_ckpt_interval == 0)
+                false
+            else if (has_cold_moe_sweep)
                 crossedCheckpointBoundary(start_pos, sl.processed_pos, eff_ckpt_interval)
             else
                 (sl.processed_pos % eff_ckpt_interval) == 0;
