@@ -566,14 +566,16 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
                 else => null,
             };
             if (parsed_num) |num| {
-                if (std.mem.eql(u8, key, "max_output_tokens")) {
-                    has_max_out = true;
-                    max_out_val = num;
-                } else if (std.mem.eql(u8, key, "max_tokens")) {
-                    has_max_tok = true;
-                    max_tok_val = num;
-                } else {
-                    max_cmp_val = num;
+                if (num > 0) {
+                    if (std.mem.eql(u8, key, "max_output_tokens")) {
+                        has_max_out = true;
+                        max_out_val = num;
+                    } else if (std.mem.eql(u8, key, "max_tokens")) {
+                        has_max_tok = true;
+                        max_tok_val = num;
+                    } else {
+                        max_cmp_val = num;
+                    }
                 }
             }
         } else {
@@ -813,15 +815,17 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     if (max_tok_val) |mv| {
         switch (mv) {
             .integer => |i| {
-                if (i >= 0) {
+                if (i > 0) {
                     hints.max_output_tokens = @intCast(i);
                     hints.max_output_tokens_explicit = true;
                 }
             },
             .number_string => |s| {
                 if (std.fmt.parseInt(u64, s, 10)) |v| {
-                    hints.max_output_tokens = v;
-                    hints.max_output_tokens_explicit = true;
+                    if (v > 0) {
+                        hints.max_output_tokens = v;
+                        hints.max_output_tokens_explicit = true;
+                    }
                 } else |_| {}
             },
             else => {},
@@ -997,6 +1001,24 @@ pub fn isLoopbackHost(host: []const u8) bool {
             .ip6 => |ip6| std.mem.eql(u8, &ip6.bytes, &loopback_v6),
         };
     } else |_| {}
+    return false;
+}
+
+/// Returns true when the raw HTTP request carries a non-`identity` `Content-Encoding`
+/// header (e.g. `gzip` or `zstd`), so compressed bodies are proxied verbatim to decode
+/// instead of embedded into the PD control JSON envelope.
+pub fn hasNonIdentityContentEncoding(raw_request: []const u8) bool {
+    const head_end = findHeaderEnd(raw_request) orelse return false;
+    var lines = std.mem.splitSequence(u8, raw_request[0 .. head_end - 4], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "content-encoding")) continue;
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (val.len > 0 and !std.ascii.eqlIgnoreCase(val, "identity")) return true;
+    }
     return false;
 }
 
@@ -1294,6 +1316,13 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expectEqual(@as(u64, 64), h_null_fallback.max_output_tokens);
     const h_prec = extractPromptHints(alloc, "{\"max_tokens\":128,\"max_completion_tokens\":512}");
     try std.testing.expectEqual(@as(u64, 128), h_prec.max_output_tokens);
+    const h_zero = extractPromptHints(alloc, "{\"max_tokens\":0}");
+    try std.testing.expect(!h_zero.max_output_tokens_explicit);
+    const h_neg = extractPromptHints(alloc, "{\"max_completion_tokens\":-5}");
+    try std.testing.expect(!h_neg.max_output_tokens_explicit);
+    try std.testing.expect(hasNonIdentityContentEncoding("POST /v1/chat/completions HTTP/1.1\r\nContent-Encoding: gzip\r\n\r\n"));
+    try std.testing.expect(!hasNonIdentityContentEncoding("POST /v1/chat/completions HTTP/1.1\r\nContent-Encoding: identity\r\n\r\n"));
+    try std.testing.expect(!hasNonIdentityContentEncoding("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n"));
 
     const no_tools = extractPromptHints(alloc, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
     const with_tools = extractPromptHints(

@@ -1873,8 +1873,10 @@ pub const RouterServer = struct {
                     break :blk stripped_owned orelse body;
                 } else body;
                 // Skip PD control round-trip when the prefill worker has not advertised
-                // PD support or either worker omits required compatibility fields.
-                if (!primary_meta.pd_capable or !primary_meta.compat_known or !decode_meta.compat_known) {
+                // PD support, either worker omits required compatibility fields, or the
+                // request body carries a compressed Content-Encoding (never embed raw
+                // compressed bytes in the JSON control envelope).
+                if (!primary_meta.pd_capable or !primary_meta.compat_known or !decode_meta.compat_known or http_wire.hasNonIdentityContentEncoding(raw_req_headers)) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
