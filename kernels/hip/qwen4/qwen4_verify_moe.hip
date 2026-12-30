@@ -649,7 +649,7 @@ __device__ __forceinline__ void moe_verify_hc_combine_norm(
 }
 
 template <uint32_t MaxM, bool IS_M2, bool IS_FITQ2 = false, bool IS_HI2V7 = false>
-__device__ __forceinline__ bool moe_run_gemv_phase(bool skip_v4_lo = false) {
+__device__ __forceinline__ bool moe_run_gemv_phase() {
     auto& s_meta = moe_meta_ref<MaxM>();
     #pragma nounroll
     for (;;) {
@@ -873,7 +873,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase(bool skip_v4_lo = false) {
                                 G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                                 const uint32_t code = desc->code;
                                 col = blk * 64u + half * 32u + lane;
-                                if (skip_v4_lo && hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
+                                if (IS_FITQ2 && ((s_meta.flags & 3u) != 0u) && hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
                                     // Already computed by non-persistent 128t V4_LO kernel.
                                 } else if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
                                     const uint32_t rp = sk_part;
@@ -943,7 +943,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase(bool skip_v4_lo = false) {
                             resolve_unit(gh >> 1, d_va, blk, m_act, xrp, orp);
                             G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                             const uint32_t code = desc->code;
-                            if (skip_v4_lo && hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) continue;
+                            if (IS_FITQ2 && ((s_meta.flags & 3u) != 0u) && hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) continue;
                             if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
                                 qwen4_fitq2_plain8_gemm_wave_m<MaxM, false>(
                                     desc, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
@@ -1135,14 +1135,11 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
         __syncthreads();
     }
 
-    const uint32_t run_flags = hix2_uniform_u32<true>(s_meta.flags);
-    const bool only_m34 = IS_FITQ2 && ((run_flags & 1u) != 0u);
-    const bool only_m67 = IS_FITQ2 && ((run_flags & 2u) != 0u);
-    if (!only_m67) {
-        if (!moe_run_gemv_phase<MaxM, true, IS_FITQ2, IS_HI2V7>(only_m34)) return;
+    if (!IS_FITQ2 || ((s_meta.flags & 2u) == 0u)) {
+        if (!moe_run_gemv_phase<MaxM, true, IS_FITQ2, IS_HI2V7>()) return;
     }
 
-    if (!only_m67) {
+    if (!IS_FITQ2 || ((s_meta.flags & 2u) == 0u)) {
         // Phase M3+M4 (unrot w13/sh + SwiGLU + FWHT-128 + INT8 quant)
             G_CPTR(Hix2Qwen4VerifyState) st = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(hix2_uniform_u64<true>(s_meta.state_va));
             G_CPTR(Hix2Qwen4MegaLayerDesc) lay = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(st->layers_va) + hix2_uniform_u32<true>(s_meta.layer_idx);
@@ -1378,8 +1375,8 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
             hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 13u, cta, tid);
     }
 
-    if (only_m34) return;
-    if (!moe_run_gemv_phase<MaxM, false, IS_FITQ2, IS_HI2V7>(only_m67)) return;
+    if (IS_FITQ2 && ((s_meta.flags & 1u) != 0u)) return;
+    if (!moe_run_gemv_phase<MaxM, false, IS_FITQ2, IS_HI2V7>()) return;
 
     {
             // Phase M6+M7 (unrot w2/sh_down + sh_gate + moe_comb + P2P AR + HC combine/norm)
