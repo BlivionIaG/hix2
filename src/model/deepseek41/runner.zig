@@ -10367,7 +10367,16 @@ pub const Runner = struct {
                 has_async = false;
                 async_ptr = null;
             }
-            if (try self.tryRunMegaDecodeM1(kv, tokens[0], start_pos, active_buf, true)) |mega_tok| {
+            const ktrace_md = self.prof_session != null;
+            var ktrace_md_done = false;
+            if (ktrace_md) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_md and !ktrace_md_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
+            const mega_opt = try self.tryRunMegaDecodeM1(kv, tokens[0], start_pos, active_buf, true);
+            if (ktrace_md) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, mega_opt != null);
+                ktrace_md_done = true;
+            }
+            if (mega_opt) |mega_tok| {
                 self.last_step_path = .mega;
                 return mega_tok;
             }
@@ -10443,7 +10452,7 @@ pub const Runner = struct {
                 self.syncAll() catch {};
                 for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
             };
-            const ktrace_active = self.prof_session != null and (tokens.len >= 16 or tokens.len == 1);
+            const ktrace_active = self.prof_session != null;
             if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
             errdefer if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, false);
             try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx, do_cap_resid);
@@ -10673,7 +10682,16 @@ pub const Runner = struct {
                 has_async = false;
                 async_ptr = null;
             }
-            if (try self.tryRunMegaVerify(kv, tokens, start_pos, out_logits_rows != null, 0, true, out_argmax)) {
+            const ktrace_mv = self.prof_session != null;
+            var ktrace_mv_done = false;
+            if (ktrace_mv) self.prof_session.?.beginKernelTraceStep();
+            errdefer if (ktrace_mv and !ktrace_mv_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
+            const mv_ok = try self.tryRunMegaVerify(kv, tokens, start_pos, out_logits_rows != null, 0, true, out_argmax);
+            if (ktrace_mv) {
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, mv_ok);
+                ktrace_mv_done = true;
+            }
+            if (mv_ok) {
                 if (out_logits_rows) |lr| {
                     const vocab_sz: usize = rk0.w.mc.vocab_size;
                     if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) {
