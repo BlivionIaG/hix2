@@ -1875,6 +1875,75 @@ pub const Runner = struct {
     spotlight: ?SpotlightHook = null,
     steer: ?DeepSeek41SteerRuntime = null,
     act_prog: ?DeepSeek41ActProgRuntime = null,
+    resid_capture: ?ResidCapture = null,
+
+    pub const ResidCapture = struct {
+        allocator: std.mem.Allocator,
+        dir: []u8,
+        dev_buf: hal.GpuBuf,
+        host_bytes: []u8,
+        num_layers: u32,
+        hc_count: u32,
+        hidden_size: u32,
+        seq: u64 = 0,
+
+        pub fn deinit(self: *ResidCapture, device: hal.DeviceHAL) void {
+            device.freeMem(self.dev_buf);
+            self.allocator.free(self.host_bytes);
+            self.allocator.free(self.dir);
+        }
+    };
+
+    pub fn enableResidCapture(self: *Runner, io: std.Io, dir: []const u8) !void {
+        if (dir.len == 0) return error.InvalidArgs;
+        const rk0 = &self.ranks[0];
+        const mc = &rk0.w.mc;
+        const hc: u32 = @max(mc.hc_count, 4);
+        const nl: u32 = mc.num_hidden_layers;
+        const h: u32 = mc.hidden_size;
+        const total_bytes: usize = @as(usize, nl) * hc * h * @sizeOf(f32);
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+        const dir_dup = try self.allocator.dupe(u8, dir);
+        errdefer self.allocator.free(dir_dup);
+        const host_bytes = try self.allocator.alloc(u8, total_bytes);
+        errdefer self.allocator.free(host_bytes);
+        const dev_buf = try self.device.allocMem(rk0.dev_idx, total_bytes, .device_cached);
+        errdefer self.device.freeMem(dev_buf);
+        if (self.resid_capture) |*old| old.deinit(self.device);
+        self.resid_capture = .{
+            .allocator = self.allocator,
+            .dir = dir_dup,
+            .dev_buf = dev_buf,
+            .host_bytes = host_bytes,
+            .num_layers = nl,
+            .hc_count = hc,
+            .hidden_size = h,
+        };
+        std.debug.print("[hix2-capture] deepseek41 enabled residual capture dir={s} shape=[{d},{d},{d}] f32 ({d} KiB/prompt)\n", .{
+            dir,
+            nl,
+            hc,
+            h,
+            total_bytes / 1024,
+        });
+    }
+
+    fn flushResidCapture(self: *Runner, io: std.Io, prompt_tokens: u32) !void {
+        const rc = if (self.resid_capture) |*r| r else return;
+        try self.device.copyD2H(rc.host_bytes, rc.dev_buf, 0);
+        const path = try std.fmt.allocPrint(self.allocator, "{s}/capture_{d:0>6}.f32", .{ rc.dir, rc.seq });
+        defer self.allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = rc.host_bytes });
+        std.debug.print("[hix2-capture] seq={d} prompt_tokens={d} layers={d} hc={d} hidden={d} file={s}\n", .{
+            rc.seq,
+            prompt_tokens,
+            rc.num_layers,
+            rc.hc_count,
+            rc.hidden_size,
+            path,
+        });
+        rc.seq += 1;
+    }
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
@@ -2646,6 +2715,10 @@ pub const Runner = struct {
         if (self.act_prog) |*ap| {
             ap.deinit();
             self.act_prog = null;
+        }
+        if (self.resid_capture) |*rc| {
+            rc.deinit(self.device);
+            self.resid_capture = null;
         }
         for (&self.engram_async_slots) |*st| st.deinit();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
@@ -6677,6 +6750,7 @@ pub const Runner = struct {
         batch_slots_opt: ?[]const BatchSlotRef,
         fitq2_stage: bool,
         steer_ctx: SteerStepCtx,
+        capture_resid: bool,
     ) !void {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
@@ -9138,6 +9212,15 @@ pub const Runner = struct {
                     }
                 }
             }
+            if (capture_resid) {
+                if (self.resid_capture) |*rc| {
+                    const rk0_c = &self.ranks[0];
+                    const row_bytes: usize = @as(usize, hc) * h * @sizeOf(f32);
+                    const src_va = rk0_c.res_va + @as(u64, m_tokens - 1) * row_bytes;
+                    const dst_va = rc.dev_buf.va + @as(u64, li) * row_bytes;
+                    try self.device.submitCopyAsync(rk0_c.q, dst_va, src_va, row_bytes, null);
+                }
+            }
             if (steer_post_active) {
                 try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .post_layer, li, m_tokens);
             }
@@ -9662,7 +9745,7 @@ pub const Runner = struct {
     }
 
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
-        if (self.is_metal or kv.kv_ring_active or self.act_prog != null) return false;
+        if (self.is_metal or kv.kv_ring_active or self.act_prog != null or self.resid_capture != null) return false;
         if (self.steer) |*st| {
             if (st.plan.enabled) return false;
         }
@@ -9938,10 +10021,25 @@ pub const Runner = struct {
         next_prefetch: ?EngramPrefetchHint,
         req_alpha: ?f32,
     ) !u32 {
+        return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, req_alpha, false);
+    }
+
+    pub fn forwardStepWithPrefetchOpts(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        capture_dspark_taps: bool,
+        next_prefetch: ?EngramPrefetchHint,
+        req_alpha: ?f32,
+        capture_resid: bool,
+    ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
         // FITQ2 dense and staged decode loans run eager until graph replay refreshes their dynamic state.
-        const allow_graph = (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and
+        const do_cap_resid = capture_resid and (self.resid_capture != null);
+        const allow_graph = !do_cap_resid and (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and
             (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1) and
             rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null;
         const graph_taps = (self.dspark_taps_va != 0);
@@ -10006,7 +10104,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, false, steer_ctx);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, false, steer_ctx, false);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -10046,7 +10144,7 @@ pub const Runner = struct {
                 self.syncAll() catch {};
                 for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
             };
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx);
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx, do_cap_resid);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
                 has_async = false;
@@ -10065,6 +10163,9 @@ pub const Runner = struct {
             }
             if (fitq2_stage) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
+            }
+            if (do_cap_resid) {
+                try self.flushResidCapture(self.io, start_pos + @as(u32, @intCast(tokens.len)));
             }
         }
 
@@ -10171,7 +10272,7 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx);
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx, false);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -10294,7 +10395,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, false, steer_ctx);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, false, steer_ctx, false);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -10329,7 +10430,7 @@ pub const Runner = struct {
             if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false, steer_ctx);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false, steer_ctx, false);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
@@ -10873,6 +10974,7 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     self_rn.tp_group = null;
     self_rn.steer = null;
     self_rn.act_prog = null;
+    self_rn.resid_capture = null;
     self_rn.rank_dspark_taps_va = @splat(0);
     self_rn.rank_dspark_taps_va[0] = 0xAAAA0000;
     self_rn.rank_dspark_taps_va[7] = 0x77770000;
@@ -11054,6 +11156,7 @@ test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guar
     rn.prof_phases = true;
     rn.steer = null;
     rn.act_prog = null;
+    rn.resid_capture = null;
     rn.mega_mode = .off;
     rn.verify_logits_cap = 8;
     rn.dspark_taps_va = 0;
@@ -11249,6 +11352,7 @@ test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and resp
     rn.ranks = &ranks;
     rn.steer = null;
     rn.act_prog = null;
+    rn.resid_capture = null;
 
     // Auto stays off on RDNA2 and non-RDNA2; explicit .on enables only when eligible.
     try std.testing.expect(!rn.isMegaEnabled(&kv));
@@ -11710,6 +11814,7 @@ test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_
     rn.rcfg = .{ .max_chunk = 16, .enforce_zero_eager_decode = true };
     rn.steer = null;
     rn.act_prog = null;
+    rn.resid_capture = null;
     var kv0: KvState = undefined;
     var kv1: KvState = undefined;
     const refs = [_]BatchSlotRef{
@@ -11784,6 +11889,7 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     rn.ranks = ranks[0..];
     rn.steer = null;
     rn.act_prog = null;
+    rn.resid_capture = null;
     try std.testing.expect(rn.isMegaEnabled(&kv));
     var mega_st: DeepSeek41SteerRuntime = undefined;
     mega_st.plan.enabled = false;
